@@ -485,6 +485,14 @@ impl Catalog {
     /// ([`KeywordInfo::person`]) goes nowhere either, nor the containing keywords and synonyms it
     /// would have brought (Lightroom Classic's Remove Person Info).
     pub fn export_keywords_with(&self, keywords: &[String], without_people: bool) -> ExportKeywords {
+        self.export_keyword_kinds(keywords, true, !without_people)
+    }
+
+    /// [`Self::export_keywords`] of the keywords marked as a person ([`KeywordInfo::person`]) when `people`, and of
+    /// the others when `others`: a keyword of a kind left out goes nowhere, nor the containing keywords and synonyms
+    /// it would have brought, and is no level of another keyword's path (with people alone, `People|Anna` is written
+    /// `Anna`, and `People` not at all).
+    pub fn export_keyword_kinds(&self, keywords: &[String], others: bool, people: bool) -> ExportKeywords {
         let defaults = KeywordInfo::default();
         let info = |path: &str| self.keyword_info(path).unwrap_or(&defaults);
         let mut out = ExportKeywords::default();
@@ -499,7 +507,7 @@ impl Catalog {
         for k in keywords {
             let path = clean(k);
             let me = info(&path);
-            let left_out = |i: &KeywordInfo| !i.include_on_export || (without_people && i.person);
+            let left_out = |i: &KeywordInfo| !i.include_on_export || if i.person { !people } else { !others };
             if path.is_empty() || left_out(me) {
                 continue;
             }
@@ -1625,6 +1633,24 @@ mod tests {
     fn exported(c: &Catalog, keywords: &[&str]) -> (Vec<String>, Vec<String>) {
         let e = c.export_keywords(&keywords.iter().map(|k| k.to_string()).collect::<Vec<_>>());
         (e.flat, e.hierarchical)
+    }
+
+    /// Keywords by kind (an export's custom metadata selection): people alone write the person keywords and their
+    /// synonyms and no other keyword, also not as a level of a person's path; the others alone are Remove Person Info;
+    /// both are the plain export, neither nothing.
+    #[test]
+    fn keywords_export_by_kind() {
+        let mut c = Catalog::new();
+        let anna = KeywordInfo { person: true, synonyms: vec!["Annie".into()], ..KeywordInfo::default() };
+        c.apply(Op::SetKeyword { path: "People|Anna".into(), info: Some(anna) }).unwrap();
+        let kw: Vec<String> = ["People|Anna", "Places|Rome", "beach"].map(String::from).to_vec();
+        let pair = |e: ExportKeywords| (e.flat, e.hierarchical);
+        let kinds = |others, people| pair(c.export_keyword_kinds(&kw, others, people));
+        assert_eq!(kinds(true, true), pair(c.export_keywords(&kw)));
+        assert_eq!(kinds(true, false), pair(c.export_keywords_with(&kw, true)));
+        assert_eq!(kinds(true, false), (vec!["Rome".into(), "Places".into(), "beach".into()], vec!["Places|Rome".into(), "beach".into()]));
+        assert_eq!(kinds(false, true), (vec!["Anna".into(), "Annie".into()], vec!["Anna".into()]));
+        assert_eq!(kinds(false, false), (vec![], vec![]));
     }
 
     /// By default a keyword is exported as its name together with the keywords containing it (flat,

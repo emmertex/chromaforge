@@ -289,6 +289,50 @@ pub struct Meta {
     /// when unread, so older catalogs read unchanged. Catalog format 25.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_colour: Option<lcc_meta::SourceColour>,
+    /// The camera body's running image number when this photo was taken, as its maker note records it (Nikon
+    /// ShutterCount). Read at import or Reload from Disk. Left out of the catalog JSON when unknown, so older catalogs
+    /// read unchanged. Catalog format 31.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_number: Option<u32>,
+    /// The mechanical shutter's own count, where the body records one. As [`Meta::image_number`]. Catalog format 31.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mechanical_shutter_count: Option<u32>,
+    /// The settings and readings a Nikon body recorded for this frame, shown in the Info panel. Boxed: most photos
+    /// have none. Catalog format 31.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_notes: Option<Box<lcc_meta::CameraNotes>>,
+    /// The body serial the maker note states, for a file whose Exif has none (Nikon DSLRs). Shown and searched
+    /// ([`Meta::serial`]) but not what tells camera bodies apart: sensor maps and default profiles go by
+    /// [`Meta::camera_serial`] and the file name. Catalog format 31.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub maker_serial: String,
+    /// Set when [`Meta::lens`] is the name a maker note gives: see [`Meta::profile_lens`]. Catalog format 31.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_lens: Option<MakerLens>,
+}
+
+/// A lens named by a maker note, and what lens profiles go by instead (the range Exif gives, or nothing).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MakerLens {
+    pub name: String,
+    pub profile_name: String,
+}
+
+impl Meta {
+    /// The camera body's serial number, from Exif or else the maker note.
+    pub fn serial(&self) -> &str {
+        if self.camera_serial.is_empty() { &self.maker_serial } else { &self.camera_serial }
+    }
+
+    /// The lens name lens profiles are matched by loosely: [`Meta::lens`], except that a name only the maker note gives
+    /// does not take part. That name is matched only exactly (the engine's `match_maker_lens`).
+    pub fn profile_lens(&self) -> &str {
+        match &self.maker_lens {
+            Some(m) if m.name == self.lens => &m.profile_name,
+            _ => &self.lens,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -399,6 +443,11 @@ pub struct Photo {
     /// Catalog format 24.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion_jpeg: Option<String>,
+    /// A raw's sensor noise, measured on its mosaic by the decode for the colour noise reduction of process V14 on
+    /// (`lcc_pipeline::sensor_noise`), so the file is measured once. Written for the photo and its virtual copies (they
+    /// share the file); a fact of the file, not an edit (no undo step). Catalog format 30.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor_noise: Option<SensorNoiseRecord>,
     /// Lens corrections embedded in the file (DNG `WarpRectilinear` / `FixVignetteRadial`), applied when
     /// "Enable Profile Corrections" is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1206,7 +1255,7 @@ pub fn relative_wb_format(format: &str) -> bool {
 }
 
 /// Whether a raw of `format` (its extension) carries a lens correction that starts on: DNG, RW2 / RWL and RAF
-/// (see [`Photo::lens_correction_built_in`]).
+/// (see [`Photo::lens_correction_built_in`], which also covers a camera's own correction, marked on the record).
 pub fn lens_built_in_format(format: &str) -> bool {
     ["DNG", "RW2", "RWL", "RAF"].iter().any(|f| format.eq_ignore_ascii_case(f))
 }
@@ -1226,8 +1275,15 @@ pub fn relative_wb_camera(format: &str, camera: &str) -> bool {
 /// [`relative_wb_camera`] for a photo whose camera-profile choice is `choice` (`profile.camera`): a raw
 /// developed through a `.dcp` has colour matrices and edits in Kelvin.
 pub fn relative_wb_camera_as(format: &str, camera: &str, choice: &str) -> bool {
+    relative_wb_camera_with_lens(format, camera, choice, "")
+}
+
+/// [`relative_wb_camera_as`] for a photo taken with `lens` (`Meta::lens`, empty when unknown): the decoder resolves a
+/// calibrated camera profile with the photo's lens, so a camera calibrated lens by lens edits in Kelvin on the photos
+/// of those lenses and the header must say the same before anything is decoded (Auto Sync reads the others' scale from it).
+pub fn relative_wb_camera_with_lens(format: &str, camera: &str, choice: &str, lens: &str) -> bool {
     relative_wb_format(format)
-        && lcc_raw::dcp::resolve_camera(choice, camera).is_none()
+        && lcc_raw::dcp::resolve_camera_lens(choice, camera, Some(lens).filter(|l| !l.is_empty())).is_none()
         && lcc_raw::spectral::find_camera(camera).is_none()
         && !lcc_raw::kelvin_presets::covers_camera(camera)
         && !lcc_camdb::has_matrices_camera(camera)
@@ -1299,6 +1355,7 @@ impl Photo {
             as_shot_wb: None,
             content_hash: None,
             companion_jpeg: None,
+            sensor_noise: None,
             embedded_lens: None,
             copy_of: None,
             copy_name: None,
@@ -1351,17 +1408,22 @@ impl Photo {
         // (a raw developed through a `.dcp` takes its colour from the profile instead)
         self.develops_raw()
             && relative_wb_format(self.colour_format())
-            && lcc_raw::dcp::resolve_camera(&self.develop.profile.camera, &self.meta.camera).is_none()
+            && lcc_raw::dcp::resolve_camera_lens(
+                &self.develop.profile.camera,
+                &self.meta.camera,
+                Some(self.meta.lens.as_str()).filter(|l| !l.is_empty()),
+            )
+            .is_none()
     }
     /// White balance relative to the camera's as-shot look, as for rendered photographs: a
     /// [`Photo::fitted_look`] raw whose camera has no colour matrices measured either
     /// ([`relative_wb_camera`]). Other raws edit white balance in Kelvin.
     pub fn relative_wb(&self) -> bool {
-        self.develops_raw() && relative_wb_camera_as(self.colour_format(), &self.meta.camera, &self.develop.profile.camera)
+        self.develops_raw() && relative_wb_camera_with_lens(self.colour_format(), &self.meta.camera, &self.develop.profile.camera, &self.meta.lens)
     }
     /// What [`Self::relative_wb`] depends on: photos with equal keys have the same answer.
-    pub fn relative_wb_key(&self) -> (bool, &str, &str, &str) {
-        (self.develops_raw(), self.colour_format(), &self.meta.camera, &self.develop.profile.camera)
+    pub fn relative_wb_key(&self) -> (bool, &str, &str, &str, &str) {
+        (self.develops_raw(), self.colour_format(), &self.meta.camera, &self.develop.profile.camera, &self.meta.lens)
     }
     /// The settings the Before view starts from: the one set by the user, else the photo as it
     /// came into the library (its import state), else its import defaults.
@@ -1382,8 +1444,8 @@ impl Photo {
         }
     }
     /// The built-in defaults for this photo, before any user default preset: raws start from
-    /// their as-shot white balance; lens corrections off, except a format whose own correction
-    /// is part of the file ([`Photo::lens_correction_built_in`]). They
+    /// their as-shot white balance; lens corrections off, except one that is built in: a format's own, or a camera's
+    /// ([`Photo::lens_correction_built_in`]). They
     /// carry the photo's own rendering process ([`lcc_develop::ProcessVersion`]): which
     /// process a photo renders with is not an edit, so comparisons with its defaults (edited?
     /// still as imported?) don't change when a newer process exists. A new photo has the latest.
@@ -1417,12 +1479,13 @@ impl Photo {
     /// Whether this photo's lens correction is on before anyone asks for it: the file carries
     /// lens data ([`Photo::embedded_lens`]) and is a DNG (whose opcodes are part of the image),
     /// a Panasonic / Leica RW2 or RWL (Micro Four Thirds and fixed-lens bodies correct
-    /// distortion in camera) or a Fujifilm RAF. Every other raw, including a lens the database
-    /// matches (a Canon CR3, a Nikon NEF, a Sony ARW), starts with "Enable Profile Corrections"
-    /// off, as in Lightroom Classic, so browsing and culling never pay for a warp nobody asked
+    /// distortion in camera) or a Fujifilm RAF, or a record marked at import because its camera applies the
+    /// correction itself (Nikon Z, [`lcc_develop::EmbeddedLens::on_by_default`]). Every other raw, including a
+    /// lens the database matches (a Canon CR3, a Nikon DSLR's NEF, a Sony ARW), starts with "Enable
+    /// Profile Corrections" off, as in Lightroom Classic, so browsing and culling never pay for a warp nobody asked
     /// for; the photo's own edit, a preset or the switch in Develop turns it on.
     pub fn lens_correction_built_in(&self) -> bool {
-        self.embedded_lens.is_some() && lens_built_in_format(&self.format)
+        self.embedded_lens.as_deref().is_some_and(|lens| lens.on_by_default || lens_built_in_format(&self.format))
     }
     /// The file name's extension without the dot, as written (`CR2` for `IMG_0042.CR2`); empty
     /// when the name has none (`README`, a dot file such as `.hidden`).
@@ -1924,6 +1987,27 @@ impl MergeSources {
 
 #[cfg(test)]
 mod merged_colour_tests {
+    /// A correction starts on when the camera applies it itself, or the format's own is part of the image.
+    #[test]
+    fn built_in_correction_is_the_cameras_or_the_formats() {
+        let photo = |format: &str, on_by_default: Option<bool>| {
+            let mut p = Photo::new(PhotoId(1), Source::File { path: "/x".into() }, "x", format, 8, 6, "2026-10-06T00:00:00");
+            p.embedded_lens = on_by_default.map(|on_by_default| Box::new(lcc_develop::EmbeddedLens { on_by_default, ..Default::default() }));
+            p
+        };
+        assert!(photo("NEF", Some(true)).lens_correction_built_in());
+        assert!(photo("NEF", Some(true)).camera_defaults().optics.lens_profile);
+        // a record that had its lens data before, or a database match on a DSLR
+        assert!(!photo("NEF", Some(false)).lens_correction_built_in());
+        assert!(!photo("NEF", Some(false)).camera_defaults().optics.lens_profile);
+        assert!(!photo("NEF", None).lens_correction_built_in());
+        assert!(photo("DNG", Some(false)).lens_correction_built_in());
+        assert!(!photo("DNG", None).lens_correction_built_in());
+        // older catalogs have no mark; it is not written when unset
+        assert!(!serde_json::from_str::<lcc_develop::EmbeddedLens>("{}").unwrap().on_by_default);
+        assert!(!serde_json::to_string(&lcc_develop::EmbeddedLens::default()).unwrap().contains("on_by_default"));
+    }
+
     use super::*;
 
     fn raw(format: &str, camera: &str) -> Photo {
@@ -1953,5 +2037,60 @@ mod merged_colour_tests {
         // the format the library shows and the lens correction it starts with are the DNG's own
         assert_eq!(merged.format, "DNG");
         assert_eq!(dng.colour_format(), "DNG");
+    }
+
+    /// A camera calibrated lens by lens edits white balance in Kelvin on the photos of those lenses, as the decoder
+    /// decides it (it resolves the calibration with the photo's lens): the catalog's header answer must agree, or Auto
+    /// Sync reads the same body's photos on two scales before they are decoded.
+    #[test]
+    fn a_lens_calibrated_camera_is_edited_in_kelvin_on_that_lens_only() {
+        let look = std::sync::Arc::new(lcc_raw::dcp::Dcp {
+            model: "LENSCAL ONE".into(),
+            name: "Look".into(),
+            copyright: String::new(),
+            color: lcc_raw::ColorData::default(),
+        });
+        let others = || lcc_raw::dcp::calibrated().iter().filter(|c| c.make != "LENSCAL").map(|c| (**c).clone()).collect::<Vec<_>>();
+        let mut list = others();
+        list.push(lcc_raw::dcp::Calibrated {
+            make: "LENSCAL".into(),
+            names: vec!["LENSCAL ONE".into()],
+            lens: Some("LENSCAL 24-70mm F2.8".into()),
+            looks: vec![("cal:lenscal-look".into(), look)],
+            default: Some("cal:lenscal-look".into()),
+            own_matrix_only: false,
+        });
+        lcc_raw::dcp::install_calibrated(list);
+        let photo = |lens: &str| {
+            let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.cr3", "CR3", 10, 10, "2026-10-01T00:00:00");
+            p.kind = MediaKind::Raw;
+            p.meta.camera = "LENSCAL CORP LENSCAL ONE".into();
+            p.meta.lens = lens.into();
+            p
+        };
+        let (on_it, on_another, unknown) = (photo("LENSCAL 24-70mm F2.8"), photo("LENSCAL 85mm F1.4"), photo(""));
+        let answers = (on_it.relative_wb(), on_another.relative_wb(), unknown.relative_wb());
+        let fitted = (on_it.fitted_look(), on_another.fitted_look(), unknown.fitted_look());
+        lcc_raw::dcp::install_calibrated(others());
+        assert_eq!(answers, (false, true, true), "Kelvin only where the calibration serves");
+        assert_eq!(fitted, (false, true, true));
+    }
+}
+
+/// A raw's sensor noise as the catalog keeps it ([`Photo::sensor_noise`]): the variance of a black-subtracted sample
+/// `x` (white 1) of its mosaic is `a · x + b`, by the measurement of `version` (the decode measures again when its own
+/// version is newer).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SensorNoiseRecord {
+    pub a: f32,
+    pub b: f32,
+    pub version: u32,
+}
+
+impl SensorNoiseRecord {
+    /// Whether the numbers can be a measurement: finite, not negative, below 1, not both 0.
+    pub fn is_valid(&self) -> bool {
+        let ok = |v: f32| v.is_finite() && (0.0..1.0).contains(&v);
+        ok(self.a) && ok(self.b) && (self.a > 0.0 || self.b > 0.0)
     }
 }

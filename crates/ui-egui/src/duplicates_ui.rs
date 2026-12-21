@@ -391,6 +391,26 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             });
             layout.footer(ui, |ui| {
                 ui.add_space(4.0);
+                if crate::look::dense(ui).is_some() {
+                    // the new look: keys of one size at the right, Close the blue one
+                    let n = marked.len();
+                    let remove = tr_format!("Remove {n} Photo{}", if n == 1 { "" } else { "s" }, n = n).to_string();
+                    let reject = tr_format!("Reject {n}", n = n).to_string();
+                    let keys = [
+                        (remove.as_str(), "button:duplicates.remove", n > 0),
+                        (reject.as_str(), "button:duplicates.reject", n > 0),
+                        ("Stack Groups", "button:duplicates.stack", true),
+                        ("Close", "button:duplicates.close", true),
+                    ];
+                    match crate::dialog_look::foot_keys(ui, &keys) {
+                        Some(0) => action = Some(Action::Remove(marked.clone())),
+                        Some(1) => action = Some(Action::Reject(marked.clone())),
+                        Some(2) => action = Some(Action::Stack(stackable.clone())),
+                        Some(_) => close = true,
+                        None => {}
+                    }
+                    return;
+                }
                 ui.horizontal(|ui| {
                     let n = marked.len();
                     let r = ui.add_enabled(

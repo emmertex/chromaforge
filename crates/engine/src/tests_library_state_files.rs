@@ -11,11 +11,11 @@ use serde_json::json;
 
 use crate::Session;
 
-fn temp_dir(tag: &str) -> lcc_testkit::TempDir {
+pub(crate) fn temp_dir(tag: &str) -> lcc_testkit::TempDir {
     lcc_testkit::TempDir::new(&format!("lc-statefiles-{tag}"))
 }
 
-fn write_png(path: &Path, seed: u8) {
+pub(crate) fn write_png(path: &Path, seed: u8) {
     let (w, h) = (16usize, 12usize);
     let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 9) as u8, (i / w * 13) as u8, seed, 255]).collect();
     let img = lcc_raster::Rgba8 { width: w, height: h, data };
@@ -24,7 +24,7 @@ fn write_png(path: &Path, seed: u8) {
 }
 
 /// The names directly in `dir`, sorted.
-fn names(dir: &Path) -> Vec<String> {
+pub(crate) fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     v.sort();
     v
@@ -38,7 +38,7 @@ fn unclassified(dir: &Path) -> Vec<String> {
 /// A library on disk that has been used for what writes files beside the catalog: import, prefs, presets, watched
 /// folders, a publish service, a taught object, a person's role, an imported profile, an unfinished import and the
 /// view. Returns the sources folder (the library's backups are kept in it), the library folder and the session.
-fn used_library(tag: &str) -> (lcc_testkit::TempDir, lcc_testkit::TempDir, Session) {
+pub(crate) fn used_library(tag: &str) -> (lcc_testkit::TempDir, lcc_testkit::TempDir, Session) {
     let src = temp_dir(&format!("{tag}-src"));
     let lib = temp_dir(&format!("{tag}-lib"));
     let paths: Vec<String> = (0..2)
@@ -114,21 +114,27 @@ fn a_backup_holds_what_the_engine_wrote_and_is_kept_and_nothing_else() {
 /// are the writers that need a model, a scan or a background job to run, which a test of commands doesn't start.
 #[test]
 fn the_names_the_engine_declares_for_a_library_folder_are_classified() {
-    for kept in [crate::people_store::FILE, crate::concepts_store::FILE, lcc_publish::FILE, crate::app_store::PRESETS, crate::app_store::PROFILES_DIR]
-    {
+    for kept in [
+        crate::people_store::FILE,
+        crate::concepts_store::FILE,
+        lcc_publish::FILE,
+        crate::app_store::PRESETS,
+        crate::app_store::PROFILES_DIR,
+        "face-prototypes-model.json",
+        lcc_catalog::library_files::LIGHTROOM_INDEX,
+        crate::genfill::DIR,
+        crate::focus_scan::RECORD_FILE,
+        lcc_catalog::library_files::FACE_SCANNED,
+        "face-embeddings-model.bin",
+        "ml-embeddings-model.bin",
+        crate::subject_store::DIR,
+        crate::denoise::DIR,
+    ] {
         assert_eq!(library_entry(kept), LibraryEntry::Kept, "{kept}");
     }
     let left_out = [
         crate::finishing::FILE,
         crate::skip_record::FILE_NAME,
-        crate::focus_scan::RECORD_FILE,
-        "face-scanned.bin",
-        "face-embeddings-model.bin",
-        "face-prototypes-model.json",
-        "ml-embeddings-model.bin",
-        crate::subject_store::DIR,
-        crate::denoise::DIR,
-        crate::genfill::DIR,
         "thumbs",
         "Smart Previews",
         "fills",
@@ -146,6 +152,15 @@ fn the_names_the_engine_declares_for_a_library_folder_are_classified() {
     }
 }
 
+/// A backup takes only the finished files of the two content-named folders, by the extension the table gives: it has to
+/// be the one the folder's writer uses, or backups and restores would pass the folder by without a word.
+#[test]
+fn the_extensions_a_backup_takes_are_the_ones_the_caches_are_written_with() {
+    use lcc_catalog::library_files::content_named_extension;
+    assert_eq!(content_named_extension(crate::denoise::DIR), Some(crate::denoise::EXT));
+    assert_eq!(content_named_extension(crate::subject_store::DIR), Some(crate::subject_store::EXT));
+}
+
 /// The check can fail: a file nobody classified is reported, whatever it is called.
 #[test]
 fn a_file_nobody_classified_is_reported() {
@@ -154,4 +169,45 @@ fn a_file_nobody_classified_is_reported() {
     std::fs::write(lib.join("new-feature.json"), b"{}").unwrap();
     std::fs::create_dir(lib.join("new-cache")).unwrap();
     assert_eq!(unclassified(&lib), vec!["new-cache".to_string(), "new-feature.json".to_string()]);
+}
+
+/// The generative fills are in a backup whole, every level, and leave it when the user switches them off; the library
+/// says what they take, to show beside that switch.
+#[test]
+fn a_backup_holds_the_generative_fills_until_the_user_switches_them_off() {
+    let (src, lib, mut s) = used_library("genfill-backup");
+    let fills = lib.join(crate::genfill::DIR);
+    std::fs::create_dir_all(fills.join("3").join("edge")).unwrap();
+    std::fs::write(fills.join("3").join("ab12-0.lcpatch"), vec![5u8; 2048]).unwrap();
+    std::fs::write(fills.join("3").join("ab12.json"), b"{}").unwrap();
+    std::fs::write(fills.join("3").join("edge").join("cd34-0.lcpatch"), vec![6u8; 1024]).unwrap();
+    let info = s.execute("catalog.info", &json!({})).unwrap();
+    assert_eq!(info["settings"]["genfillBytes"], 2048 + 2 + 1024, "{info}");
+    assert_eq!(info["settings"]["backupGenfill"], true, "{info}");
+
+    let made = |s: &mut Session, root: &str| {
+        let r = s.execute("catalog.backup", &json!({"dir": src.join(root).to_string_lossy()})).unwrap();
+        PathBuf::from(r["backup"].as_str().unwrap())
+    };
+    let on = made(&mut s, "on");
+    assert_eq!(std::fs::read(on.join("genfill/3/ab12-0.lcpatch")).unwrap(), vec![5u8; 2048]);
+    assert_eq!(std::fs::read(on.join("genfill/3/edge/cd34-0.lcpatch")).unwrap(), vec![6u8; 1024]);
+
+    s.execute("catalog.settings", &json!({"backupGenfill": false})).unwrap();
+    let off = made(&mut s, "off");
+    assert!(!off.join("genfill").exists(), "switched off");
+    assert!(off.join("people.json").is_file(), "the rest is still there");
+    s.close_library().unwrap();
+}
+
+/// The names the engine declares as constants for its own settings folder are classified as the app's, and none of
+/// them is a library's. (Names the engine writes as literals, `ui.json` and the credential files among them, are not
+/// checked here.)
+#[test]
+fn the_names_the_engine_declares_for_the_app_folder_are_classified() {
+    use lcc_catalog::library_files::app_entry;
+    for name in [crate::instance::FILE, crate::app_store::DIR_NAME].into_iter().chain(crate::genfill::GENFILL_FILES) {
+        assert!(matches!(app_entry(name), LibraryEntry::NotKept(_)), "{name} is the app's");
+        assert_eq!(library_entry(name), LibraryEntry::Unknown, "{name} is not a name in a library's folder");
+    }
 }

@@ -23,7 +23,7 @@ Reads maker-note `0xb025` (0 Off; 1 Standard; 2 Adv Auto; 3 Auto; 8–12 Adv Lv1
 
 ## Precedence order & color options (`camera_preview::starting_colour`)
 
-1. File's own matrices (DNG)
+1. File's own matrices (DNG), except a linear DNG without a look (below)
 2. Measured camdb matrices (`native-dng`, `chart`, `manufacturer-doc`) + default tone
 3. Camera profile (bundled/local) + per-file tone/chroma fit
 4. File-local JPEG fit
@@ -31,6 +31,12 @@ Reads maker-note `0xb025` (0 Off; 1 Standard; 2 Adv Auto; 3 Auto; 8–12 Adv Lv1
 6. Neutral fallback (sRGB primaries)
 
 - If steps 3 & 4 fail on a profiled model, keeps profile color + `monochrome_look` (if valid), else pooled profile `tone` (`fit_profile_tone` / `extend_tone`), else default tone (`with_profile_colour`).
+- **Linear DNGs without a look** (`linear_dng_profile`, `linear_dng_look`): a DNG with three samples per pixel and no mosaic, with a sensor's color matrices but no hue/sat map, look table, tone curve or gain table map, holds the camera's own linear RGB. When the Exif `Model` has a camera profile (bundled or local, looked up as for raws), that profile's matrix and hue/sat table replace the file's matrices, with the profile's pooled `tone`, else the default. A file whose own preview passes the DNG tone fit keeps its matrices and that fitted tone instead (a thumbnail does not pass). Reported as `cameraProfile`. Not for mosaic DNGs, DNGs with any look of their own, the app's pixel-shift merges (read as the camera's raw), rendered RGB, or under a `.dcp`/calibration. Kelvin stays the file's scale; WB edits adapt from As Shot, as for fitted raws (no `camera_color`). `profile.camera_colour = colorimetric` selects the file's own matrices. Known limits:
+  - Without a base curve such a file stays paler and often darker than its raws (measured: chroma 0.74-0.92x, up to 7 L*): a raw's tone and chroma curves come from its own camera JPEG, which the linear file does not have. Under a base curve neither is used and the two match (chroma 0.96-1.01x, hue within 0.5 degrees, mean CIE76 below 2).
+  - A raw whose own JPEG fit wins over the profile's color (step 4) has colors the linear file does not get.
+  - Exposure can differ from the raw's by up to about 0.1 EV (see `base-curve-format.md`).
+  - Merge, Enhance or lossy DNG export from a mosaic DNG that has only plain matrices: the result is a linear DNG with those matrices, so it takes the camera profile while its mosaic source does not. Likewise, a DNG copy of a linear DNG whose own preview passes the tone fit does not carry that preview, so the copy takes the camera profile while its source keeps its preview-fitted look.
+- **Caches of linear DNGs** (`crate::linear_dng`): renders of these files carry `linear_dng::VERSION` in their cache keys, so a change that only they see is bumped there and not in `RENDER_CACHE_VERSION`. Whether a file is one is read from its header (a worker thread in the app; a file that goes offline keeps its last answer, one not reached since the start has the key without the version until it can be read); smart previews record the version in their header.
 - **Calibrated camera colour** (`profile.camera_colour`: `auto` | `colorimetric`, `media::LoadOptions`): on raw models with spectral matrices and no own matrices, `colorimetric` jumps to step 5 with default tone (ignores JPEG/DRO/profiles). Synced/presetted via `presets::extract_groups`.
 - **`photo.sourceReport {ids}`**: returns `colour.kind` (`file`, `measuredDatabase`, `cameraJpeg`, `cameraProfile`, `database`, `spectralStandIn`, `neutralFallback`), `tone` origin, `opcodes` (`applied`, `leftOut`, `refused`, `unread`, `mandatoryLeftOut`), preview vs sensor, DNG look tags, DRO flag, lens correction status.
 

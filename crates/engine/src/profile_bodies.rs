@@ -401,6 +401,6 @@ pub fn read_serial(path: &str) -> Option<String> {
     let file = std::fs::File::open(path).ok()?;
     let mut head = Vec::new();
     file.take(SERIAL_HEAD).read_to_end(&mut head).ok()?;
-    let serial: String = lcc_meta::extract(&head).serial_number?.trim().chars().take(64).collect();
+    let serial: String = lcc_meta::extract(&head).serial_number?.trim().chars().take(lcc_meta::MAX_SERIAL).collect();
     (!serial.is_empty()).then_some(serial)
 }

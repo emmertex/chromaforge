@@ -47,6 +47,9 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new(crate::i18n::tr("No photo selected")).color(t.text_dim));
         return;
     }
+    if crate::look::dense(ui).is_some() {
+        return show_dense(app, ui, n);
+    }
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} selected", n = n)).size(11.5).color(t.text_dim));
     let session = &app.session;
     if let Some(p) = choice_row(ui, "qd-preset", "Saved Preset", "Choose…", |ui| {
@@ -107,6 +110,149 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         && let Err(e) = app.run("develop.reset", json!({}))
     {
         app.toast_error(ui.ctx(), e);
+    }
+}
+
+/// The Crop Ratio menu: the ratios, each setting `crop.aspect` on every selected photo.
+fn crop_menu(ui: &mut egui::Ui) -> Option<serde_json::Value> {
+    let mut pick = None;
+    for (v, label) in RATIOS {
+        if ui.button(crate::i18n::tr(label)).clicked() {
+            pick = Some(json!({"aspect": v}));
+        }
+    }
+    pick
+}
+
+/// The Treatment menu.
+fn treatment_menu(ui: &mut egui::Ui) -> Option<serde_json::Value> {
+    let mut pick = None;
+    if ui.button(crate::i18n::tr("Color")).clicked() {
+        pick = Some(json!({"treatment": "color"}));
+    }
+    if ui.button(crate::i18n::tr("Black & White")).clicked() {
+        pick = Some(json!({"treatment": "bw"}));
+    }
+    pick
+}
+
+/// The White Balance menu.
+fn wb_menu(ui: &mut egui::Ui) -> Option<serde_json::Value> {
+    let mut pick = None;
+    for (v, label) in WB {
+        if ui.button(crate::i18n::tr(label)).clicked() {
+            pick = Some(json!({"wb": v}));
+        }
+    }
+    pick
+}
+
+/// The new look: three sunken cards (the choices, white balance, tone), one wide label column, drop-downs and
+/// rows of joined step keys that fill the control column. The ids and the commands are the classic panel's.
+fn show_dense(app: &mut LccApp, ui: &mut egui::Ui, n: usize) {
+    use crate::panels::lib_form as form;
+    let s = crate::look::style_of(ui);
+    let h = s.grid.control_h;
+    let say = crate::i18n::tr_format!("{n} selected", n = n);
+    form::card(ui, Some(&say), |ui| {
+        let session = &app.session;
+        let mut chosen = None;
+        if let Some(p) = dense_choice(ui, "qd-preset", "Saved Preset", "Choose…", |ui| {
+            crate::panels::presets::picker_rows(ui, "qd-preset", session, None).map(|id| json!({"preset": id}))
+        }) {
+            chosen = Some(p);
+        }
+        if let Some(p) = dense_choice(ui, "qd-crop", "Crop Ratio", "Choose…", crop_menu) {
+            chosen = Some(p);
+        }
+        if let Some(p) = dense_choice(ui, "qd-treatment", "Treatment", "Choose…", treatment_menu) {
+            chosen = Some(p);
+        }
+        if let Some(p) = chosen {
+            quick_set(app, ui, p);
+        }
+    });
+    form::card(ui, Some("White Balance"), |ui| {
+        if let Some(p) = dense_choice(ui, "qd-wb", "White Balance", "Choose…", wb_menu) {
+            quick_set(app, ui, p);
+        }
+        dense_steps(app, ui, WB_ROWS);
+    });
+    form::card(ui, Some("Tone Control"), |ui| {
+        let clicked = form::row(ui, "", h, |ui, key| {
+            let r = crate::look::parts::key(ui, key, "qd-autoTone", crate::look::Mark::Text(crate::i18n::tr("Auto Tone")), crate::look::PLAIN);
+            register(ui.ctx(), "button:qd-autoTone", r.rect);
+            r.clicked()
+        });
+        if clicked {
+            quick_set(app, ui, json!({"autoTone": true}));
+        }
+        dense_steps(app, ui, TONE_ROWS);
+        dense_steps(app, ui, PRESENCE_ROWS);
+        let reset = form::row(ui, "", h, |ui, key| {
+            let r = crate::look::parts::key(ui, key, "qd-reset", crate::look::Mark::Text(crate::i18n::tr("Reset All")), crate::look::PLAIN);
+            register(ui.ctx(), "button:qd-reset", r.rect);
+            r.on_hover_text(crate::i18n::tr("Reset the selected photos' edits")).clicked()
+        });
+        if reset && let Err(e) = app.run("develop.reset", json!({})) {
+            app.toast_error(ui.ctx(), e);
+        }
+    });
+}
+
+/// A choice row of the new look: its name in the label column and a drop-down in the control column; the
+/// menu returns the `develop.quickSet` params of the choice.
+fn dense_choice(
+    ui: &mut egui::Ui,
+    id: &str,
+    label: &str,
+    button: &str,
+    menu: impl FnOnce(&mut egui::Ui) -> Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let h = crate::look::style_of(ui).grid.control_h;
+    crate::panels::lib_form::row(ui, label, h, |ui, rect| {
+        let mut out = None;
+        let r = crate::look::parts::dropdown(ui, rect, ("qd", id), crate::i18n::tr(button), crate::look::PLAIN);
+        register(ui.ctx(), format!("button:{id}"), r.rect);
+        egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            if let Some(v) = menu(ui) {
+                out = Some(v);
+                ui.close();
+            }
+        });
+        out
+    })
+}
+
+/// Rows of four joined step keys, as wide as the control column (`button:qd-<control>-<i>`).
+fn dense_steps(app: &mut LccApp, ui: &mut egui::Ui, rows: &[(&str, &str, f64, f64)]) {
+    use crate::icons::Icon;
+    use crate::look::{Draw, Mark, PLAIN, parts};
+    let s = crate::look::style_of(ui);
+    let (h, gap) = (s.grid.control_h, s.grid.step - 1.0);
+    for (label, ctl, small, big) in rows {
+        let clicked = crate::panels::lib_form::row_gap(ui, label, h, gap, |ui, rect| {
+            let d = Draw::of(ui);
+            let joints = d.joined(rect, &[4]);
+            let mut clicked = None;
+            let keys = [(Icon::ChevronDoubleLeft, -big), (Icon::ChevronLeft, -small), (Icon::ChevronRight, *small), (Icon::ChevronDoubleRight, *big)];
+            for (i, ((icon, delta), j)) in keys.into_iter().zip(joints.iter()).enumerate() {
+                let resp = ui.interact(j.content, ui.id().with(("qd-step", ctl, i)), egui::Sense::click());
+                register(ui.ctx(), format!("button:qd-{ctl}-{i}"), j.content);
+                let tip = crate::i18n::tr_format!("{label} {d:+} on every selected photo", d = round(delta), label = crate::i18n::tr(label));
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &tip));
+                d.joint(j, Mark::Icon(icon, ""), parts::state_of(&resp, PLAIN));
+                if resp.on_hover_text(tip).clicked() {
+                    clicked = Some(delta);
+                }
+            }
+            clicked
+        });
+        if let Some(d) = clicked
+            && let Err(e) = app.run("develop.quickAdjust", json!({"control": ctl, "delta": d}))
+        {
+            app.toast_error(ui.ctx(), e);
+        }
     }
 }
 

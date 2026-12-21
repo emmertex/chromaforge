@@ -232,6 +232,9 @@ mod tests {
     #[test]
     fn the_fingerprint_of_a_fixed_photo_is_pinned() {
         let mut p = Photo::new(PhotoId(5), Source::Demo { scene: 0 }, "a.jpg", "JPEG", 10, 10, "2026-01-01T00:00:00");
+        // (the process the values were pinned under: a new photo takes the latest, and a new process changes the
+        // settings of new photos, not the stored ones a stamp was made of)
+        std::sync::Arc::make_mut(&mut p.develop).process = lcc_develop::Process::V13.version();
         assert_eq!(p.xmp_fingerprint(), GOLDEN_BARE, "a bare photo");
         p.rating = 3;
         p.flag = crate::Flag::Pick;

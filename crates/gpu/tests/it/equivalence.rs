@@ -500,7 +500,7 @@ fn joint_colour_noise_reduction_matches() {
     check("joint colour NR 1600 of 6000", &big, &preview, &s, &RenderRequest::fit(1600, 1200));
     let win = lcc_pipeline::PixelWindow { x: 700, y: 400, w: 320, h: 240 };
     check("joint colour NR window", &big, &info, &s, &RenderRequest { window: Some(win), ..RenderRequest::fit(1600, 1200) });
-    // a second window of the frame takes the noise model the first worked out (the tiles of a
+    // another window of the frame takes the noise model the first worked out (the tiles of a
     // zoomed view), and still matches the CPU
     let next = lcc_pipeline::PixelWindow { x: 1020, y: 400, w: 320, h: 240 };
     check("joint colour NR next window", &big, &info, &s, &RenderRequest { window: Some(next), ..RenderRequest::fit(1600, 1200) });
@@ -512,6 +512,52 @@ fn joint_colour_noise_reduction_matches() {
     let (r, texels) = lcc_gpu::try_render_hdr_texels(&big, &info, &s, &req, None, 4.0).expect("the GPU renders HDR texels");
     assert_eq!((r.image.width, r.image.height), (win.w, win.h), "the HDR window's own size");
     assert_eq!(texels.len(), 4 * win.w * win.h, "four texel values per pixel of the window");
+}
+
+/// Process V14: the joint colour NR filters the sensor noise the source carries (`lcc_pipeline::sensor_noise`), and the
+/// speck brake leaves alone colour far beyond it (its ceiling, `nrc_joint::speck_brake_for`). A low-noise picture
+/// strewn with small coloured dots, some within the brake's reach and some past its ceiling, renders the same on the
+/// device as on the CPU, at Color 25 and 100, whole, scaled down and as a zoomed window; V13 of the same source too.
+#[test]
+fn sensor_noise_and_the_speck_ceiling_match() {
+    if !gpu() {
+        return;
+    }
+    let (w, h) = (640usize, 480usize);
+    let hash = |x: usize, y: usize, c: usize| {
+        let n = (x as u32).wrapping_mul(73856093) ^ (y as u32).wrapping_mul(19349663) ^ (c as u32 + 1).wrapping_mul(83492791);
+        (n.wrapping_mul(2654435761).rotate_left(13) >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+    };
+    let src = Arc::new(Rgb32f::from_fn(w, h, |x, y| {
+        let base = [0.09, 0.1, 0.08];
+        // a dot every 9 px: one in three a strong colour (past the ceiling), the others faint (within the brake's reach)
+        let dot = x % 9 == 4 && y % 9 == 4;
+        let tint = match (x / 9 + y / 9) % 3 {
+            0 if dot => [0.06, -0.03, -0.04],
+            _ if dot => [0.004, -0.002, 0.003],
+            _ => [0.0; 3],
+        };
+        std::array::from_fn(|c| base[c] + tint[c] + 0.0015 * hash(x, y, c))
+    }));
+    let carried = lcc_pipeline::sensor_noise::SourceNoise {
+        a: 2e-5,
+        b: 2e-7,
+        develop: lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Ahd),
+        multipliers: [2.0, 1.0, 1.5],
+        matrix: [[1.6, -0.5, -0.1], [-0.15, 1.35, -0.2], [0.03, -0.4, 1.37]],
+        steps: Vec::new(),
+    };
+    let info = SourceInfo { raw: true, sensor_noise: Some(Arc::new(carried)), ..Default::default() };
+    for p in [Process::V13, Process::V14] {
+        for color in [25.0, 100.0] {
+            let mut s = DevelopSettings { process: p.version(), ..Default::default() };
+            s.detail.nr_color = color;
+            check(&format!("sensor noise {color} {p:?}"), &src, &info, &s, &RenderRequest::fit(w, h));
+            check(&format!("sensor noise {color} {p:?} 1/2"), &src, &info, &s, &RenderRequest::fit(w / 2, h / 2));
+            let win = lcc_pipeline::PixelWindow { x: 200, y: 120, w: 240, h: 180 };
+            check(&format!("sensor noise {color} {p:?} window"), &src, &info, &s, &RenderRequest { window: Some(win), ..RenderRequest::fit(w, h) });
+        }
+    }
 }
 
 /// Issue #1718: from V13 the white balance keeps negative values (`local::wb_floors`); the device's `wb_k` floors at zero
@@ -1629,6 +1675,7 @@ fn embedded_lens_perspective_edges_match() {
         }),
         vignette: Some(EmbeddedVignette { k: [0.4, -0.1, 0.02, 0.0, 0.0], center: Point::new(0.5, 0.5), radius: 0.6 }),
         stages: Default::default(),
+        on_by_default: false,
     };
     let info = SourceInfo { lens: Some(lens), ..raw };
     let mut s = DevelopSettings::default();
@@ -2074,8 +2121,9 @@ fn a_zoomed_window_of_a_big_brush_matches_and_is_quick() {
 /// upload with the view's stages counted it against the stage budget on every tick of a drag and
 /// got the stages cleared, and the upload and resampling redone: the window's stages are its own
 /// pixels, not the photo's.
-// (these two share the process's one big source: a test lock keeps them from replacing each other's)
-static BIG_SOURCE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// (these two share the process's one big source: a test lock keeps them from replacing each other's; the fallback test takes it
+// too, since its simulated out-of-memory releases what the device keeps, that source included)
+pub(crate) static BIG_SOURCE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn a_window_does_not_keep_the_whole_source_on_the_device() {
@@ -3022,6 +3070,7 @@ fn vignetting_calibration_matches() {
         warp: Some(EmbeddedWarp { planes: [[1.0, -0.03, 0.01, 0.0, 0.0, 0.0]; 3], center: Point::new(0.5, 0.5), radius: 0.6 }),
         vignette: Some(EmbeddedVignette { k: [0.5, -0.1, 0.0, 0.0, 0.0], center: Point::new(0.5, 0.5), radius: 0.6 }),
         stages: Default::default(),
+        on_by_default: false,
     };
     let lensed = SourceInfo { lens: Some(lens), ..info.clone() };
     s.optics.lens_profile = true;
@@ -3329,4 +3378,274 @@ fn bundled_base_curves_match() {
         check_hdr(&format!("{id} hdr"), &src, &info, &s, 320, 240);
     }
     lcc_develop::base_curve::install_library(vec![]);
+}
+
+/// Process V14's noise model takes the demosaic's response to noise from the CPU's AHD (`lcc_pipeline::sensor_noise`,
+/// measured once per white balance); a full-size decode demosaics on the GPU (`lcc_gpu::demosaic_ahd`). The same noisy
+/// flat mosaics (a grey under typical multipliers, noise with the shot mix and with the read mix of the model) through
+/// both: the noise each passes on has the same per-channel variance (within 3 %), the same correlation between the
+/// channels and the same correlation with the next pixel across and down (within 0.03).
+#[test]
+fn the_gpu_ahd_passes_on_the_noise_the_cpu_ahd_does() {
+    if !gpu() {
+        return;
+    }
+    let n = 256usize;
+    let m = [2.05f32, 1.0, 1.48];
+    let cfa = lcc_raw::Cfa::bayer("RGGB").unwrap();
+    let colour = |x: usize, y: usize| cfa.color_at(x, y) as usize;
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut normal = move || {
+        let mut u = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 40) as f32 + 0.5) / (1u64 << 24) as f32
+        };
+        let (a, b) = (u(), u());
+        (-2.0 * a.ln()).sqrt() * (std::f32::consts::TAU * b).cos()
+    };
+    let clean: Vec<f32> = (0..n * n).map(|i| 0.18 / m[colour(i % n, i / n)]).collect();
+    let planes = |data: &[f32]| {
+        let cpu = lcc_raw::demosaic(
+            &lcc_raw::Normalized { width: n, height: n, cpp: 1, data: data.to_vec(), cfa: Some(cfa.clone()) },
+            lcc_raw::Method::Ahd,
+        );
+        let gpu = lcc_gpu::demosaic_ahd(n, n, data, [0, 1, 1, 2]).expect("the GPU demosaics");
+        (cpu, gpu)
+    };
+    let (cpu_clean, gpu_clean) = planes(&clean);
+    for (mix, sigma) in [("shot", [1.0 / m[0], 1.0 / m[1], 1.0 / m[2]]), ("read", [1.0f32; 3])] {
+        let noisy: Vec<f32> = clean.iter().enumerate().map(|(i, v)| v + 0.02 * sigma[colour(i % n, i / n)].sqrt() * normal()).collect();
+        let (cpu, gpu) = planes(&noisy);
+        // per channel variance, the channels' correlations, and each channel's correlation with the pixel across and down
+        let stats = |noisy: &Rgb32f, clean: &Rgb32f| {
+            let d = |x: usize, y: usize| -> [f64; 3] {
+                let (p, q) = (noisy.data[y * n + x], clean.data[y * n + x]);
+                std::array::from_fn(|c| f64::from(p[c] - q[c]))
+            };
+            let (mut cov, mut across, mut down, mut count) = ([[0.0f64; 3]; 3], [0.0f64; 3], [0.0f64; 3], 0.0);
+            for y in 12..n - 13 {
+                for x in 12..n - 13 {
+                    let (p, r, b) = (d(x, y), d(x + 1, y), d(x, y + 1));
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            cov[i][j] += p[i] * p[j];
+                        }
+                        across[i] += p[i] * r[i];
+                        down[i] += p[i] * b[i];
+                    }
+                    count += 1.0;
+                }
+            }
+            let var: [f64; 3] = std::array::from_fn(|i| cov[i][i] / count);
+            let corr: [f64; 3] = [(0, 1), (0, 2), (1, 2)].map(|(i, j)| cov[i][j] / count / (var[i] * var[j]).sqrt());
+            let lag: [f64; 6] = std::array::from_fn(|k| if k < 3 { across[k] / count / var[k] } else { down[k - 3] / count / var[k - 3] });
+            (var, corr, lag)
+        };
+        let ((cv, cc, cl), (gv, gc, gl)) = (stats(&cpu, &cpu_clean), stats(&gpu, &gpu_clean));
+        eprintln!("AHD {mix} noise: variance gpu / cpu {:.4?}; ", [0, 1, 2].map(|c| gv[c] / cv[c]));
+        eprintln!("  channel correlation cpu {cc:.3?} gpu {gc:.3?}; lag 1 cpu {cl:.3?} gpu {gl:.3?}");
+        for c in 0..3 {
+            assert!((gv[c] / cv[c] - 1.0).abs() < 0.03, "{mix}: channel {c} variance {} on the GPU, {} on the CPU", gv[c], cv[c]);
+        }
+        for (g, c) in gc.iter().chain(&gl).zip(cc.iter().chain(&cl)) {
+            assert!((g - c).abs() < 0.03, "{mix}: correlations {gc:?} {gl:?} on the GPU, {cc:?} {cl:?} on the CPU");
+        }
+    }
+}
+
+// ---- the resample's filter (process V15's clamped Catmull-Rom, `geom.wgsl` `sample_kind`) ------------------------
+
+/// The embedded lens of the warp cases: a distortion that differs a little between the colour planes (lateral colour
+/// fringes), a centre off the middle.
+fn fringed_lens() -> lcc_develop::EmbeddedLens {
+    use lcc_develop::{EmbeddedLens, EmbeddedWarp};
+    EmbeddedLens {
+        warp: Some(EmbeddedWarp {
+            planes: [[1.0, -0.03, 0.01, 0.0, 0.001, -0.002], [1.0, -0.028, 0.01, 0.0, 0.001, -0.002], [1.0, -0.026, 0.01, 0.0, 0.001, -0.002]],
+            center: Point::new(0.52, 0.48),
+            radius: 0.6,
+        }),
+        vignette: None,
+        ..Default::default()
+    }
+}
+
+/// Every warp the resample serves, on both filters: the lens with separate red and blue positions and manual fringes,
+/// perspective, a rotation, a straightening on a crop of fractional pixels, the manual distortion, and a turned frame. The
+/// GPU render equals the CPU's within the suite's bounds (mean 0.5, max 3 levels) under processes V14 (bilinear, as
+/// before) and V15 (clamped Catmull-Rom).
+#[test]
+fn the_resample_matches_the_cpu_under_both_filters() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(2, 900, 600);
+    let with_lens = SourceInfo { lens: Some(fringed_lens()), raw: true, ..Default::default() };
+    let plain = SourceInfo { raw: true, ..Default::default() };
+    type Edit = Box<dyn Fn(&mut DevelopSettings)>;
+    let cases: Vec<(&str, Edit, &SourceInfo)> = vec![
+        (
+            "lens with fringes",
+            Box::new(|s| {
+                s.optics.lens_profile = true;
+                s.optics.ca_red = 30.0;
+                s.optics.ca_blue = -20.0
+            }),
+            &with_lens,
+        ),
+        (
+            "lens turned",
+            Box::new(|s| {
+                s.optics.lens_profile = true;
+                s.orientation = Orientation::Rotate270;
+            }),
+            &with_lens,
+        ),
+        (
+            "perspective",
+            Box::new(|s| {
+                s.geometry.vertical = 25.0;
+                s.geometry.horizontal = -12.0
+            }),
+            &plain,
+        ),
+        ("rotation", Box::new(|s| s.crop.geometry.angle = 3.0), &plain),
+        (
+            "straighten on a fractional crop",
+            Box::new(|s| {
+                s.crop.geometry.angle = -1.1;
+                s.crop.geometry.rect = Rect { x0: 0.0613, y0: 0.0721, x1: 0.9317, y1: 0.9042 }
+            }),
+            &plain,
+        ),
+        ("manual distortion", Box::new(|s| s.optics.distortion = 35.0), &plain),
+        ("shift by a fraction of a pixel", Box::new(|s| s.crop.geometry.rect = Rect { x0: 0.00371, y0: 0.0052, x1: 1.0, y1: 1.0 }), &plain),
+    ];
+    for process in [Process::V14, Process::V15] {
+        for (name, edit, info) in &cases {
+            let mut s = DevelopSettings { process: process.version(), ..DevelopSettings::default() };
+            edit(&mut s);
+            check(&format!("{name} ({process:?})"), &src, info, &s, &RenderRequest::fit(700, 700));
+        }
+    }
+}
+
+/// V15 on the GPU gives a hard step no halo: the render of a checkerboard through a rotation and a lens never leaves the
+/// range of the unwarped render (a plain Catmull-Rom overshoots by about 9 % of the step), and V14 does not either.
+#[test]
+fn the_gpu_clamped_catmull_rom_gives_a_hard_step_no_halo() {
+    if !gpu() {
+        return;
+    }
+    let src = Arc::new(Rgb32f::from_fn(600, 400, |x, y| {
+        let v = if (x / 9 + y / 9) % 2 == 0 { 0.03 } else { 0.9 };
+        [v, v, v]
+    }));
+    // (equal planes: a grey stays grey, so the range of the channels is the range of the picture; the colour fringes of the
+    // other lens move red and blue apart, and the gamut clip then takes a fringe past the grey's range)
+    let mut lens = fringed_lens();
+    if let Some(w) = lens.warp.as_mut() {
+        w.planes = [w.planes[1]; 3];
+    }
+    let info = SourceInfo { lens: Some(lens), raw: true, ..Default::default() };
+    // (what the warp brings in from outside the photo is blank canvas, not a sample: the 24 px along the edges, where it
+    // shows at the corners, are left out)
+    let range = |img: &Rgba8| {
+        let (w, h) = (img.width, img.height);
+        img.data
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| (24..w - 24).contains(&(i % w)) && (24..h - 24).contains(&(i / w)))
+            .flat_map(|(_, p)| p[..3].iter().copied())
+            .fold((255u8, 0u8), |(lo, hi), v| (lo.min(v), hi.max(v)))
+    };
+    let level = |p: Process, edit: &dyn Fn(&mut DevelopSettings)| {
+        let mut s = DevelopSettings { process: p.version(), ..DevelopSettings::default() };
+        // (the sharpening of the finish overshoots at an edge by design, and a warp brings in blank canvas at the corners: only
+        // the resample is under test, on a crop well inside the photo)
+        s.detail.sharpen_amount = 0.0;
+        s.crop.geometry.rect = Rect { x0: 0.15, y0: 0.2, x1: 0.85, y1: 0.8 };
+        edit(&mut s);
+        range(&lcc_gpu::render(&src, &info, &s, &RenderRequest::fit(600, 400), None).expect("gpu render").image)
+    };
+    let (lo, hi) = level(Process::V15, &|_| {});
+    assert!(hi > lo + 100, "the checkerboard has contrast: {lo}..{hi}");
+    for process in [Process::V14, Process::V15] {
+        for (name, edit) in [
+            ("rotation", Box::new(|s: &mut DevelopSettings| s.crop.geometry.angle = 1.9) as Box<dyn Fn(&mut DevelopSettings)>),
+            ("lens", Box::new(|s: &mut DevelopSettings| s.optics.lens_profile = true)),
+        ] {
+            let (l, h) = level(process, &*edit);
+            assert!(l >= lo.saturating_sub(1) && h <= hi.saturating_add(1), "{process:?} {name}: {l}..{h} leaves the unwarped {lo}..{hi}");
+        }
+    }
+}
+
+/// A 24 MP render through a lens warp with separate colour positions: the GPU equals the CPU within the bounds under both
+/// filters, and the time of each (the GPU's best of 5, the CPU's one render) is reported (`--nocapture`).
+#[test]
+fn a_big_warp_matches_the_cpu_under_both_filters_and_reports_its_time() {
+    let _lock = BIG_SOURCE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !gpu() {
+        return;
+    }
+    if lcc_gpu::software_adapter() {
+        lcc_testkit::skip!(Gpu, "a 24 MP source on the device needs a hardware adapter");
+        return;
+    }
+    let (w, h) = (6000usize, 4000usize);
+    let src = scene(2, w, h);
+    let info = SourceInfo { lens: Some(fringed_lens()), raw: true, ..Default::default() };
+    let req = RenderRequest::fit(w, h);
+    for process in [Process::V14, Process::V15] {
+        let mut s = DevelopSettings { process: process.version(), ..DevelopSettings::default() };
+        s.optics.lens_profile = true;
+        let _ = lcc_gpu::render(&src, &info, &s, &req, None);
+        let mut best = f64::MAX;
+        let mut out = None;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let r = lcc_gpu::render(&src, &info, &s, &req, None).expect("gpu render");
+            best = best.min(t.elapsed().as_secs_f64() * 1e3);
+            out = Some(r.image);
+        }
+        let gpu_img = out.expect("rendered");
+        let t = std::time::Instant::now();
+        let cpu = render(&src, &info, &s, &req);
+        let cpu_ms = t.elapsed().as_secs_f64() * 1e3;
+        let (mean, max, over) = diff(&cpu.image, &gpu_img);
+        eprintln!(
+            "WARP 24 MP {process:?}: GPU best of 5 {best:.1} ms, CPU {cpu_ms:.0} ms; CPU vs GPU mean {mean:.4} max {max} >1: {:.4}%",
+            over * 100.0
+        );
+        assert!(mean < mean_lsb() && max <= max_lsb(), "{process:?}: mean {mean:.4} LSB, max {max} LSB");
+    }
+}
+
+/// The kernels differ: the device renders a rotation under V15 with other pixels than under V14, and with the same ones
+/// where the mapping lands on whole pixels.
+#[test]
+fn the_device_has_both_filters() {
+    if !gpu() {
+        return;
+    }
+    let src = scene(2, 900, 600);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let render_with = |p: Process, edit: &dyn Fn(&mut DevelopSettings), size: (usize, usize)| {
+        let mut s = DevelopSettings { process: p.version(), ..DevelopSettings::default() };
+        edit(&mut s);
+        lcc_gpu::render(&src, &info, &s, &RenderRequest::fit(size.0, size.1), None).expect("gpu render").image
+    };
+    let rotated = |s: &mut DevelopSettings| s.crop.geometry.angle = 2.0;
+    assert_ne!(
+        render_with(Process::V14, &rotated, (900, 600)).data,
+        render_with(Process::V15, &rotated, (900, 600)).data,
+        "a rotation reads between pixels"
+    );
+    let whole = |s: &mut DevelopSettings| s.crop.geometry.rect = Rect { x0: 0.1, y0: 0.25, x1: 0.7, y1: 0.75 };
+    // (the device computes the positions in f32: a position a hair off a pixel centre may round a level the other way)
+    let (mean, max, _) = diff(&render_with(Process::V14, &whole, (540, 300)), &render_with(Process::V15, &whole, (540, 300)));
+    assert!(max <= 1 && mean < 0.01, "a crop on whole pixels reads pixel centres: mean {mean}, max {max}");
 }

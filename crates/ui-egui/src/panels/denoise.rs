@@ -24,7 +24,7 @@ pub struct Ui {
     pub epoch: u64,
     dl_watch: Vec<String>,
     list: Option<(u64, f64, Value)>,
-    rejected: Option<String>,
+    pub(crate) rejected: Option<String>,
 }
 
 pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
@@ -115,6 +115,37 @@ fn watch_downloads(app: &mut LccApp, ctx: &egui::Context) {
 }
 
 pub fn detail_toggle(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, on: bool, applicable: bool) {
+    // the new look: the tick box is the name of the card that holds the Amount slider, at the head of the
+    // control column (the card leaves the room for it above the first row)
+    if let Some(s) = crate::look::dense(ui) {
+        let g = &s.grid;
+        let cols = s.cols(ui.max_rect().width());
+        let (left, y) = (ui.max_rect().left() + cols.control_x, ui.cursor().top() - (g.caption_first - g.step) / 2.0);
+        let name = tr("AI Denoise");
+        let mut r = crate::look::parts::tick_as(
+            ui,
+            left,
+            y,
+            "denoise-enabled",
+            name,
+            true,
+            on.then_some(crate::icons::Icon::Check),
+            crate::look::Is { selected: false, enabled: applicable && ui.is_enabled() },
+        );
+        if !applicable && let Some((why, detail)) = not_applicable(app, id) {
+            let tip = match detail {
+                Some(d) => format!("{} {d}", tr(why)),
+                None => tr(why).to_string(),
+            };
+            r = r.on_disabled_hover_text(tip);
+        }
+        register(ui.ctx(), "denoise:enabled", r.rect);
+        if r.clicked() {
+            let params = if app.session.active() == Some(id) { json!({"enabled": !on}) } else { json!({"id": id.0, "enabled": !on}) };
+            let _ = app.run("denoise.toggle", params);
+        }
+        return;
+    }
     let mut enabled = on;
     egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 6, bottom: 2 }, 3, 2)).show(ui, |ui| {
         let mut r = ui.add_enabled(applicable, egui::Checkbox::new(&mut enabled, RichText::new(crate::i18n::tr("Enable")).size(11.0)));
@@ -150,7 +181,9 @@ pub(crate) fn settings_bar(ui: &mut egui::Ui, done: u64, total: u64, text: Strin
 pub fn detail_status(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, amount: f64) {
     let t = Tokens::get(ui.ctx());
     let state = app.session.denoise_photo_state(id);
-    let pad = egui::Margin { left: 12, right: 16, top: 0, bottom: 6 };
+    // (the new look: under the Amount slider, in the control column)
+    let left = crate::look::dense(ui).map_or(12, |s| s.cols(ui.max_rect().width()).control_x as i8);
+    let pad = egui::Margin { left, right: 16, top: 0, bottom: 6 };
     let note = |ui: &mut egui::Ui, text: &str, color: egui::Color32| {
         ui.add(egui::Label::new(RichText::new(crate::i18n::tr(text)).size(11.0).color(color)).wrap());
     };
@@ -264,16 +297,8 @@ pub fn other_models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         .busy(installing)
         .widget("denoise:installFile")
         .show(ui);
-    if r.clicked()
-        && let Some(path) = app.services.pick_denoise_model.as_mut().and_then(|f| f().into_iter().next())
-    {
-        match app.session.execute("denoise.models.inspect", &json!({"path": path})) {
-            Ok(info) => {
-                app.caches.denoise.rejected = None;
-                app.ui.dialog = Some(crate::state::Dialog::DenoiseModel { info, accepted: false });
-            }
-            Err(e) => app.caches.denoise.rejected = Some(plain(&e)),
-        }
+    if r.clicked() {
+        choose_model_file(app, ui.ctx());
     }
     if let Some(why) = &app.caches.denoise.rejected {
         hint(ui, t, why);
@@ -626,6 +651,23 @@ pub fn install(app: &mut LccApp, info: &Value, accepted: bool) -> Result<Value, 
     r
 }
 
+/// `dialog.denoiseModel {path}`: check a model file and open its install dialog; a file the check
+/// refuses is said under Install from file…, and is the command's error.
+pub(crate) fn open_model_file(app: &mut LccApp, path: &str) -> Result<Value, String> {
+    match app.session.execute("denoise.models.inspect", &json!({"path": path})) {
+        Ok(info) => {
+            app.caches.denoise.rejected = None;
+            app.ui.dialog = Some(crate::state::Dialog::DenoiseModel { info: info.clone(), accepted: false });
+            Ok(info)
+        }
+        Err(e) => {
+            let why = plain(&e);
+            app.caches.denoise.rejected = Some(why.clone());
+            Err(why)
+        }
+    }
+}
+
 fn plain(e: &lcc_engine::EngineError) -> String {
     match e {
         lcc_engine::EngineError::BadParams { msg, .. } => msg.clone(),
@@ -777,4 +819,12 @@ pub fn model_dialog(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, info: &Valu
         "The model is kept on this computer only. {app} never uploads or shares it."
     };
     ui.label(RichText::new(tr(closing)).font(t.font(11.5)).color(t.text_dim));
+}
+
+/// Install from file…: the model file comes back as `dialog.denoiseModel`. A file the model check
+/// refuses says why under the button (`open_model_file`), not in a toast.
+pub(crate) fn choose_model_file(app: &mut LccApp, ctx: &egui::Context) {
+    let req = crate::pick::PickRequest::file(tr("Install from file…"), tr("ONNX model"), &["onnx"]);
+    let answer: crate::pick::Answer = |app, _, id, p| drop(app.run(id, p));
+    crate::pick::choose(app, ctx, "dialog.denoiseModel", &json!({}), "path", req, |s| s.pick_denoise_model.as_mut().map(|f| f()), Some(answer));
 }

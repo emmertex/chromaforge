@@ -34,6 +34,7 @@ mod download;
 mod error;
 pub mod http;
 mod multipart;
+pub mod reach;
 mod tls;
 mod url;
 

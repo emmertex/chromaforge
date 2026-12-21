@@ -1,0 +1,2 @@
+### Linear DNGs take the camera's colour
+- A linear (already demosaiced) DNG without a look or a usable preview of its own, such as some panorama or HDR merges, now takes the colour profile of its camera, as the camera's raws do, when the app has one for the model. Before, its plain colour matrices left it far paler than the raws. Such photos you have already edited look more colourful than before; switch on Calibrated camera colour, at the top of the Basic group in Develop, to go back to the file's own matrices.

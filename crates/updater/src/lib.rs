@@ -15,7 +15,8 @@ mod msi;
 mod target;
 
 pub use check::{
-    Cache, Checked, MAX_DOWNLOAD_BYTES, Options, REUSE_AFTER, Update, api_url, check, from_release, manifest_url, release_download_prefix,
+    Cache, Checked, MAX_DOWNLOAD_BYTES, Options, REUSE_AFTER, Update, api_url, check, from_release, manifest_url, network_unreachable,
+    release_download_prefix,
 };
 pub use download::{Downloaded, client, download, hash_file, part_path, recheck, stage_dir};
 pub use error::{NO_KEY, UpdateError};

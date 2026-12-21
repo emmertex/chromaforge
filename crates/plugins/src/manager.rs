@@ -23,7 +23,9 @@ use crate::{Error, Result};
 
 const MAX_LOG: usize = 500;
 const MAX_PLUGINS: usize = 256;
-const MAX_BATCH: usize = 10_000;
+/// The most files, photos or selected ids one plug-in call is given. A caller with more says so (or refuses): the
+/// manager only cuts.
+pub const MAX_BATCH: usize = 10_000;
 const MAX_PREPARE_MESSAGE: usize = 4096;
 const MAX_PREVIOUS_BYTES: u64 = MAX_SETTINGS_BYTES as u64 + 64 * 1024;
 
@@ -48,6 +50,9 @@ pub struct Installed {
     pin: Pin,
     /// The user turned automatic updates on for it (off by default).
     auto_update: bool,
+    /// The version the user went back from ([`Manager::rollback`]): never installed by the automatic
+    /// pass again (a later one can be).
+    declined: Option<String>,
     last_check: Option<LastCheck>,
     /// Its place in the install order ([`Manager::next_order`]; 0: installed before the order was
     /// kept): hooks that chain (`beforeImport`) ask plug-ins in this order, ties by id.
@@ -96,6 +101,7 @@ impl Installed {
             denied: self.denied.clone(),
             signer: self.pin.stored(),
             auto_update: self.auto_update,
+            declined: self.declined.clone(),
             last_check: self.last_check.clone(),
             order: self.order,
             background: self.background(),
@@ -169,6 +175,11 @@ impl Installed {
     /// Whether automatic updates are on for it.
     pub fn auto_update(&self) -> bool {
         self.auto_update
+    }
+
+    /// The version the user went back from: the automatic pass never installs it again.
+    pub fn declined(&self) -> Option<&str> {
+        self.declined.as_deref()
     }
 
     /// The update its feed last offered, when it has a feed and the check was of the version
@@ -426,6 +437,9 @@ struct Entry {
     /// versions saved is read as an unknown field and dropped.
     #[serde(default, rename = "autoUpdate", skip_serializing_if = "std::ops::Not::not")]
     auto_update: bool,
+    /// The version the user went back from: the automatic pass leaves it alone ([`Installed::declined`]).
+    #[serde(default, rename = "declinedVersion", skip_serializing_if = "Option::is_none")]
+    declined: Option<String>,
     #[serde(default, rename = "lastCheck", skip_serializing_if = "Option::is_none")]
     last_check: Option<LastCheck>,
     /// Its place in the install order ([`Installed::order`]).
@@ -917,6 +931,14 @@ fn pin_error(pin: &Pin, file: &Signature) -> String {
     }
 }
 
+/// Why a call of `id` finds nothing loaded: its module file is missing, or it isn't installed.
+fn not_loaded_error(failed: &[Failed], id: &str) -> Error {
+    match failed.iter().find(|f| f.id == id && f.file_missing()) {
+        Some(f) => Error::Failed(format!("{id:?} can't run: its module file {} is missing", f.file)),
+        None => Error::NotFound(id.into()),
+    }
+}
+
 /// A module in the plug-in folder that didn't load.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failed {
@@ -933,6 +955,12 @@ pub struct Failed {
 }
 
 impl Failed {
+    /// The plug-in has an entry in `plugins.json` but its module file is gone ([`Failed::file`] is
+    /// where it would be): nothing is loaded, and its grant is kept.
+    pub fn file_missing(&self) -> bool {
+        !self.id.is_empty() && self.path.is_none()
+    }
+
     /// A failure that isn't a module in the folder (the folder itself couldn't be opened).
     pub fn new(file: String, error: String) -> Failed {
         Failed { file, error, missing: Vec::new(), id: String::new(), path: None }
@@ -1082,6 +1110,7 @@ impl Manager {
             let (enabled, grant, denied) =
                 state.plugins.get(&id).map_or((false, Permissions::default(), Vec::new()), |e| (e.enabled, e.grant.clone(), e.denied.clone()));
             let (auto_update, last_check) = state.plugins.get(&id).map_or((false, None), |e| (e.auto_update, e.last_check.clone()));
+            let declined = state.plugins.get(&id).and_then(|e| e.declined.clone());
             // (0: installed before the order was kept, so before every plug-in that has one)
             let order = state.plugins.get(&id).map_or(0, |e| e.order);
             let background = state.plugins.get(&id).map(|e| e.background.clone().sanitized()).unwrap_or_default();
@@ -1107,6 +1136,7 @@ impl Manager {
                 path: Some(f),
                 pin,
                 auto_update,
+                declined,
                 last_check,
                 order,
                 data_gone: Arc::new(AtomicBool::new(false)),
@@ -1119,6 +1149,29 @@ impl Manager {
             }
             m.plugins.insert(id, installed);
         }
+        // an entry whose module file is gone: listed with its grant kept, never loaded
+        let known: std::collections::BTreeSet<String> =
+            m.plugins.keys().cloned().chain(m.failed.iter().map(|f| f.id.clone())).chain(m.kept.keys().cloned()).collect();
+        for id in state.plugins.keys().filter(|id| !known.contains(*id)) {
+            // an id that can't name a module file (hand-edited plugins.json) is never turned into a path
+            if !crate::manifest::valid_id(id) {
+                m.keep(&state, id);
+                log::warn!("plugins.json: an entry with the id {id:?} is kept as it is: it can't name a module file");
+                continue;
+            }
+            let file = dir.join(format!("{id}.wasm"));
+            // missing only when the folder says so: a file past the most it loads exists, and one that
+            // can't be looked at (no access) is not known to be gone
+            if !matches!(file.try_exists(), Ok(false)) || !m.skipped.is_empty() {
+                m.keep(&state, id);
+                continue;
+            }
+            m.keep(&state, id);
+            let granted = state.plugins.get(id).map(|e| e.grant.requests().iter().map(Request::describe).collect::<Vec<_>>()).unwrap_or_default();
+            let granted = if granted.is_empty() { "nothing granted".to_string() } else { format!("granted: {}", granted.join(", ")) };
+            let error = format!("its module file {} is missing ({granted}); put the file back, or remove the plug-in", file.display());
+            m.failed.push(Failed { file: file.display().to_string(), error, missing: Vec::new(), id: id.clone(), path: None });
+        }
         if pinned_now
             && readable
             && let Err(e) = m.save_over(&state)
@@ -1126,6 +1179,11 @@ impl Manager {
             log::warn!("plug-ins: the signers pinned at start-up couldn't be saved to plugins.json: {e}");
         }
         Ok(m)
+    }
+
+    /// What plug-in `id` was granted, for a module that isn't loaded (its entry is kept).
+    pub fn kept_grant(&self, id: &str) -> Option<&Permissions> {
+        self.kept.get(id).map(|e| &e.grant)
     }
 
     /// Plug-in `id`'s settings: from its file, or in memory without a folder. A damaged file gives
@@ -1393,6 +1451,11 @@ impl Manager {
             .or_else(|| self.kept.get(&id).map(|e| (e.auto_update, e.last_check.clone())))
             .unwrap_or_default();
         let last_check = last_check.filter(|c| c.version == new);
+        // the version a rollback leaves is the one the user declined; any other install keeps what was recorded
+        let declined = match (rollback, self.plugins.get(&id).map(|i| i.plugin.manifest().version.clone())) {
+            (true, Some(left)) => Some(left),
+            _ => self.plugins.get(&id).map(|i| i.declined.clone()).or_else(|| self.kept.get(&id).map(|e| e.declined.clone())).flatten(),
+        };
         let grant = grant.unwrap_or_else(|| previous.clone()).intersect(&plugin.manifest().permissions);
         // a granted program whose entry the update widened is no longer allowed: say why
         let widened: Vec<String> = plugin
@@ -1509,6 +1572,7 @@ impl Manager {
             path,
             pin,
             auto_update,
+            declined,
             last_check,
             order,
             data_gone: Arc::new(AtomicBool::new(false)),
@@ -1866,6 +1930,17 @@ impl Manager {
             return fail(format!("the downloaded file's signature doesn't hold up: {why}"));
         }
         let installed = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        if auto {
+            if let Some(why) = &installed.busy {
+                return Err(Error::Busy(id.into(), why.clone()));
+            }
+            if installed.declined.as_deref() == Some(offer.version.as_str()) {
+                return fail(format!(
+                    "you went back from version {}, so it isn't installed automatically; install it by hand to take it",
+                    offer.version
+                ));
+            }
+        }
         if !installed.pin.matches(&seen.signature) || seen.signature.signer().is_none() {
             return fail(match seen.signature.signer() {
                 Some(s) => {
@@ -2145,7 +2220,7 @@ impl Manager {
         let Lent { files: lent, read: lent_read, dirs: lent_dirs, write_dirs: lent_dirs_rw } = lent;
         let library = self.library.clone();
         let dir = self.dir.clone();
-        let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        let Some(p) = self.plugins.get_mut(id) else { return Err(not_loaded_error(&self.failed, id)) };
         if !p.enabled {
             return Err(Error::Disabled(id.into()));
         }
@@ -2556,7 +2631,7 @@ impl Manager {
         host: &mut dyn HostApi,
         needs: Option<&mut Vec<Request>>,
     ) -> Result<Prepared> {
-        let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        let p = self.plugins.get(id).ok_or_else(|| not_loaded_error(&self.failed, id))?;
         let decl = p.plugin.manifest().command(command).ok_or_else(|| Error::Params(format!("plug-in {id} has no command {command:?}")))?.clone();
         if !decl.prepare {
             return Ok(Prepared::Dialog { fields: decl.dialog, error: None });
@@ -2639,7 +2714,7 @@ impl Manager {
         source: &Value,
         host: &mut dyn HostApi,
     ) -> Result<Begun> {
-        let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        let p = self.plugins.get(id).ok_or_else(|| not_loaded_error(&self.failed, id))?;
         let decl = p.plugin.manifest().command(command).ok_or_else(|| Error::Params(format!("plug-in {id} has no command {command:?}")))?;
         let declared = decl.dialog.clone();
         let job = decl.job.then(|| decl.label.clone());

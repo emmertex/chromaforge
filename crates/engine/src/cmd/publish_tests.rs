@@ -1447,3 +1447,34 @@ fn a_service_can_publish_only_the_top_photo_of_each_stack() {
     s.execute("publish.updateService", &json!({"service": "Disk", "stackTopsOnly": false})).unwrap();
     assert_eq!(s.execute("publish.status", &json!({"collection": coll})).unwrap()["new"], json!([ids[1]]));
 }
+
+/// Changing a publish service's metadata choice marks no photo as modified (only a photo's own changes do), and a custom
+/// selection is the same: a service changed to another selection, to "None" and back to a selection republishes
+/// nothing by itself, and keeps the selection it was given.
+#[test]
+fn changing_a_services_metadata_selection_marks_no_photo_modified() {
+    let (root, mut s) = library("custom-metadata");
+    let ids = import(&mut s, &root, 1);
+    let out = root.join("published");
+    let export = |metadata: Value| {
+        let mut e = json!({"format": "jpeg", "longEdge": 20});
+        e.as_object_mut().unwrap().extend(metadata.as_object().unwrap().clone());
+        e
+    };
+    let first = export(json!({"metadata": "custom", "metadataFields": ["copyright", "gps"]}));
+    s.execute("publish.createService", &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": first})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"].clone();
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    for metadata in [
+        json!({"metadata": "custom", "metadataFields": ["copyright"]}),
+        json!({"metadata": "none"}),
+        json!({"metadata": "custom", "metadataFields": ["gps"]}),
+    ] {
+        s.execute("publish.updateService", &json!({"service": "Disk", "export": export(metadata.clone())})).unwrap();
+        let st = s.execute("publish.status", &json!({"collection": coll})).unwrap();
+        assert_eq!((st["modified"].clone(), st["pending"].clone()), (json!([]), json!(0)), "{metadata}");
+    }
+    let list = s.execute("publish.services", &json!({})).unwrap();
+    assert_eq!(list["services"][0]["export"]["metadataFields"], json!(["gps"]));
+}

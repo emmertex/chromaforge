@@ -9,7 +9,7 @@ Platform hardware support vs. Lightroom. Sources: [gpu-pipeline.md](gpu-pipeline
 | AI on GPU / neural engine | Metal / DirectML / Core ML | Denoise GPU/CPU; SAM 3 Metal (candle); faces CPU/GPU | Denoise CPU/GPU | Denoise CPU/GPU | — | 🟡 no Core ML / Neural Engine / DirectML |
 | HDR (EDR) display | ✅ macOS EDR, Win HDR | ⬜ (table predates 2026-10-14; see Remaining) | ⬜ | ⬜ | ⬜ | ⬜ (`LR-VIEW-HDR-DISPLAY`) |
 | Monitor profile | Auto per display, follows window | 🟡 manual/per-screen | 🟡 | 🟡 | — | 🟡 macOS & X11 (`_ICC_PROFILE_n`/colord) follow window; Wayland first colord only; Windows first WCS registry profile only |
-| Second window / monitor | ✅ Classic | ✅ (`⌘F11`) | ✅ | ✅ | — | ✅ (Classic secondary-window keys missing) |
+| Secondary Display | ✅ Classic | ✅ (`⌘F11`) | ✅ | ✅ | — | ✅ (Classic Secondary Display keys missing) |
 | Pen pressure / tilt | ✅ pressure size/flow | ⬜ winit lacks tablet pressure | 🟡 winit touch force (untested) | ⬜ winit lacks X11/Wayland tablet | 🟡 pointer force | 🟡 Brush ▸ Pen Pressure where winit reports force; no tilt |
 | Trackpad gestures | Pinch zoom, pan | ✅ pinch, 2-finger pan | 🟡 winit | 🟡 | 🟡 | ✅ macOS |
 | Card readers / cameras | ✅ eject after import | ✅ mounted DCIM volumes | ✅ | ✅ | — | 🟡 no eject-after-import check, no MTP/PTP phones |

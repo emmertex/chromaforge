@@ -33,6 +33,8 @@ use crate::icons::Icon;
 use crate::theme::Tokens;
 use crate::widgets::{icon_button, register};
 
+pub(crate) mod dense;
+
 /// The manager's window id (its size lives under it).
 pub const WINDOW: &str = "app-presets-manager";
 /// The list's key (its group headers' widgets, and its drag and drop).
@@ -103,6 +105,8 @@ struct State {
     anchor: Option<String>,
     /// Where a deleted group's own presets would go instead.
     move_to: Option<String>,
+    /// The new look's group list: the group whose presets stand at the right.
+    group: Option<String>,
 }
 
 fn state_id() -> egui::Id {
@@ -122,7 +126,7 @@ enum Row {
 }
 
 /// What the rows were built from (the order's hash and the User-first option last).
-type RowsKey = (u64, String, usize, usize, usize, Option<String>, u64, bool);
+type RowsKey = (u64, String, usize, usize, usize, Option<String>, u64, bool, bool);
 
 fn fold_key(g: &str) -> String {
     format!("presetsManager:{g}")
@@ -145,7 +149,7 @@ fn ordered_groups(app: &LccApp) -> Vec<String> {
 
 /// The list's rows for `needle` (lowercase), the groups in the Presets panel's order;
 /// `confirm`: the group asking before a delete.
-fn build_rows(app: &LccApp, needle: &str, confirm: Option<&str>) -> Vec<Row> {
+fn build_rows(app: &LccApp, needle: &str, confirm: Option<&str>, all_open: bool) -> Vec<Row> {
     let s = &app.session;
     let hidden: HashSet<&str> = s.preset_hidden.iter().map(String::as_str).collect();
     let at_import: HashSet<&str> = s.preset_at_import.iter().map(String::as_str).collect();
@@ -182,7 +186,7 @@ fn build_rows(app: &LccApp, needle: &str, confirm: Option<&str>) -> Vec<Row> {
     let mut out = Vec::new();
     for (g, list, _) in in_order {
         // a search opens what it finds
-        let open = !needle.is_empty() || app.ui.group_is_open(&fold_key(&g), false);
+        let open = all_open || !needle.is_empty() || app.ui.group_is_open(&fold_key(&g), false);
         let builtin = list.iter().any(|i| s.presets.get(*i).is_some_and(|p| p.builtin));
         let all_hidden = !list.is_empty() && list.iter().all(|i| s.presets.get(*i).is_some_and(|p| hidden.contains(p.id.as_str())));
         out.push(Row::Group { name: g.clone(), count: list.len(), open, builtin, all_hidden });
@@ -200,7 +204,7 @@ fn build_rows(app: &LccApp, needle: &str, confirm: Option<&str>) -> Vec<Row> {
 }
 
 /// The rows, rebuilt only when what they are built from changed.
-fn rows(ui: &egui::Ui, app: &LccApp, needle: &str, confirm: Option<&str>) -> Arc<Vec<Row>> {
+fn rows(ui: &egui::Ui, app: &LccApp, needle: &str, confirm: Option<&str>, all_open: bool) -> Arc<Vec<Row>> {
     let open = &app.ui.group_open;
     let key: RowsKey = (
         app.session.presets.generation(),
@@ -211,6 +215,7 @@ fn rows(ui: &egui::Ui, app: &LccApp, needle: &str, confirm: Option<&str>) -> Arc
         confirm.map(str::to_string),
         crate::preset_order::hash(&app.ui.settings.preset_group_order),
         app.ui.settings.user_presets_first,
+        all_open,
     );
     let id = egui::Id::new("presetsManagerRows");
     if let Some((k, rows)) = ui.ctx().data(|d| d.get_temp::<(RowsKey, Arc<Vec<Row>>)>(id))
@@ -218,7 +223,7 @@ fn rows(ui: &egui::Ui, app: &LccApp, needle: &str, confirm: Option<&str>) -> Arc
     {
         return rows;
     }
-    let rows = Arc::new(build_rows(app, needle, confirm));
+    let rows = Arc::new(build_rows(app, needle, confirm, all_open));
     ui.ctx().data_mut(|d| d.insert_temp(id, (key, rows.clone())));
     rows
 }
@@ -244,6 +249,10 @@ pub fn drawn_rows(ctx: &egui::Context) -> Option<(usize, usize)> {
 /// a yes (`preset:<id>`, `group:<group>`, `restore`); `rename`: the row renamed in place and its
 /// text (`preset:<id>`, `group:<group>`, `new` for New Group).
 pub fn body(app: &mut LccApp, ui: &mut egui::Ui, query: &mut String, confirm: &mut Option<String>, rename: &mut Option<(String, String)>) {
+    if crate::look::active(ui.ctx()) {
+        dense::body(app, ui, query, confirm, rename);
+        return;
+    }
     let t = Tokens::get(ui.ctx());
     let mut st: State = ui.ctx().data(|m| m.get_temp(state_id())).unwrap_or_default();
     let mut actions: Vec<(&'static str, Value)> = Vec::new();
@@ -272,7 +281,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, query: &mut String, confirm: &m
     );
     let needle = query.trim().to_lowercase();
     let confirm_group = confirm.as_deref().and_then(|c| c.strip_prefix("group:")).map(str::to_string);
-    let list = rows(ui, app, &needle, confirm_group.as_deref());
+    let list = rows(ui, app, &needle, confirm_group.as_deref(), false);
     let all_groups: Vec<String> = {
         let mut g: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
@@ -432,6 +441,14 @@ fn toolbar(
     actions: &mut Vec<(&'static str, Value)>,
 ) {
     ui.horizontal_wrapped(|ui| {
+        toolbar_files(app, ui, actions);
+        toolbar_groups(app, ui, t, confirm, rename, actions);
+    });
+}
+
+/// Import, Import Folder and the two exports.
+fn toolbar_files(app: &mut LccApp, ui: &mut egui::Ui, actions: &mut Vec<(&'static str, Value)>) {
+    {
         let b = ui.button(tr("Import…"));
         register(ui.ctx(), "button:presetsManagerImport", b.rect);
         if b.clicked() {
@@ -439,10 +456,8 @@ fn toolbar(
         }
         let b = ui.add_enabled(app.services.pick_folder.is_some(), egui::Button::new(tr("Import Folder…")));
         register(ui.ctx(), "button:presetsManagerImportFolder", b.rect);
-        if b.clicked()
-            && let Some(dir) = app.services.pick_folder.as_mut().and_then(|f| f())
-        {
-            actions.push(("file.importPresets", json!({"paths": [dir]})));
+        if b.clicked() {
+            choose_preset_folder(app, ui.ctx());
         }
         let any_user = app.session.presets.iter().any(|p| !p.builtin);
         let b = ui.add_enabled(any_user, egui::Button::new(tr("Export User Presets…")));
@@ -452,12 +467,23 @@ fn toolbar(
         }
         let b = ui.add_enabled(any_user && app.services.pick_folder.is_some(), egui::Button::new(tr("Export for Lightroom…")));
         register(ui.ctx(), "button:presetsManagerExportXmp", b.rect);
-        if b.clicked()
-            && let Some(dir) = app.services.pick_folder.as_mut().and_then(|f| f())
-        {
-            let ids: Vec<String> = app.session.presets.iter().filter(|p| !p.builtin).map(|p| p.id.clone()).collect();
-            actions.push(("preset.exportXmp", json!({"ids": ids, "folder": dir})));
+        if b.clicked() {
+            choose_xmp_folder(app, ui.ctx());
         }
+    }
+}
+
+/// New Group and Restore Built-ins.
+fn toolbar_groups(
+    app: &mut LccApp,
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    confirm: &mut Option<String>,
+    rename: &mut Option<(String, String)>,
+    actions: &mut Vec<(&'static str, Value)>,
+) {
+    let _ = &app;
+    {
         if let Some((_, text)) = rename.as_mut().filter(|(k, _)| k == "new") {
             ui.label(egui::RichText::new(tr("New group:")).color(t.text_label));
             let r = crate::text_field::TextField::singleline("field:presetsManagerNewGroupName", text).width(220.0).show(ui);
@@ -496,7 +522,7 @@ fn toolbar(
                 *confirm = Some("restore".into());
             }
         }
-    });
+    }
 }
 
 /// Asking before group `g` is deleted, in a box under its header: its `count` presets are deleted
@@ -702,6 +728,25 @@ fn preset_row(
     if rr.in_col(ui, Col::Delete, |ui| icon_button(ui, &format!("presetsManagerDelete:{id}"), Icon::Trash, sz, false, !builtin, tip)).clicked() {
         *confirm = Some(row_key);
     }
+}
+
+/// Export for Lightroom…: the folder comes back as `preset.exportXmp` of every user preset.
+pub(crate) fn choose_xmp_folder(app: &mut LccApp, ctx: &egui::Context) {
+    let ids: Vec<String> = app.session.presets.iter().filter(|p| !p.builtin).map(|p| p.id.clone()).collect();
+    let req = crate::pick::PickRequest::folder(tr("Export for Lightroom…"));
+    crate::pick::choose(app, ctx, "preset.exportXmp", &json!({"ids": ids}), "folder", req, crate::pick::folder_now, None);
+}
+
+/// Import Folder…'s chooser: the folder comes back as `file.importPresets` with it as the one path.
+pub(crate) fn choose_preset_folder(app: &mut LccApp, ctx: &egui::Context) {
+    let req = crate::pick::PickRequest::folder(crate::i18n::tr("Import Folder…"));
+    let answer: crate::pick::Answer = |app, ctx, id, p| {
+        let dir = p.get("path").cloned().unwrap_or_default();
+        if let Err(e) = app.run(id, serde_json::json!({"paths": [dir]})) {
+            app.toast_error(ctx, e);
+        }
+    };
+    crate::pick::choose(app, ctx, "file.importPresets", &serde_json::json!({}), "path", req, crate::pick::folder_now, Some(answer));
 }
 
 #[cfg(test)]

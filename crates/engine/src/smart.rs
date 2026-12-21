@@ -73,6 +73,10 @@ const HEADER_MAX: u64 = 4096;
 /// wrote the proxy's pixels (colour matrix and profile are baked into them) and stored tone curve.
 const LOOK_FIELD: &str = "look_version";
 
+/// The header field that records which rendering of linear DNGs ([`crate::linear_dng::VERSION`]) the proxy's pixels are
+/// from; missing in older ones. It only matters for a DNG that [`crate::linear_dng::matches`].
+const LINEAR_FIELD: &str = "linear_dng";
+
 /// The JPEG quality a smart preview's pixels are stored at. The original 92 left the 8×8 DCT's
 /// quantised DC — each block's own mean, luma and chroma — visible as block steps across the frame
 /// and as a small constant colour shift; that is the largest part of what a proxy gets wrong
@@ -111,6 +115,11 @@ struct SmartFacts {
     lens: Option<lcc_develop::EmbeddedLens>,
     camera_color: Option<lcc_pipeline::CameraColor>,
     local_tone: Option<lcc_pipeline::local_tone::LocalTone>,
+    /// The sensor's noise and how the proxy's picture was developed from the mosaic ([`SourceInfo::sensor_noise`]), so an
+    /// offline original's colour NR filters the same noise (process V14 on). Absent from proxies written before it, and
+    /// for sources without one: those keep the noise measured on the render.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sensor_noise: Option<lcc_pipeline::sensor_noise::SourceNoise>,
     /// The semantic mattes whose bytes follow the facts, in this order.
     #[serde(default)]
     mattes: Vec<StoredMatte>,
@@ -195,6 +204,7 @@ pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String
 /// stored mattes longer than a quarter of it (they are smooth; full size they would outweigh the
 /// picture).
 pub fn encode_as(img: &Rgb32f, info: Option<&SourceInfo>, kind: &Proxy) -> Result<Vec<u8>, String> {
+    let source = img;
     use lcc_raster::resample::{Filter, fit};
     let fitted;
     let img = match kind.long_edge {
@@ -211,6 +221,23 @@ pub fn encode_as(img: &Rgb32f, info: Option<&SourceInfo>, kind: &Proxy) -> Resul
             Some(small_mattes.as_ref().unwrap_or(i))
         }
         (i, _) => i,
+    };
+    // a proxy smaller than its source: the sensor noise's development goes on through that fit
+    let resized;
+    let info = match info {
+        Some(i) if (img.width, img.height) != (source.width, source.height) && i.sensor_noise.is_some() => {
+            let mut n = i.sensor_noise.as_deref().cloned();
+            if let Some(n) = n.as_mut() {
+                n.steps.push(lcc_pipeline::sensor_noise::Resample::Resize {
+                    from: (source.width, source.height),
+                    to: (img.width, img.height),
+                    filter: Filter::Lanczos3,
+                });
+            }
+            resized = SourceInfo { sensor_noise: n.map(Arc::new), ..i.clone() };
+            Some(&resized)
+        }
+        i => i,
     };
     encode_pixels(img, info, kind)
 }
@@ -264,6 +291,7 @@ fn encode_pixels(img: &Rgb32f, info: Option<&SourceInfo>, kind: &Proxy) -> Resul
         "scale": scale,
         LOOK_FIELD: crate::camera_preview::LOOK_VERSION,
         ENC_FIELD: ENCODE_VERSION,
+        LINEAR_FIELD: crate::linear_dng::VERSION,
     });
     // The tail: the decoder facts (and the file's semantic mattes) after the JPEG, so the header
     // stays small. `tail` records its byte count from the end of the file, so a header rewritten
@@ -287,6 +315,7 @@ fn encode_pixels(img: &Rgb32f, info: Option<&SourceInfo>, kind: &Proxy) -> Resul
             lens: i.lens,
             camera_color: i.camera_color.as_deref().cloned(),
             local_tone: i.local_tone.as_deref().cloned(),
+            sensor_noise: i.sensor_noise.as_deref().cloned(),
             mattes: matte_list,
         };
         let facts = serde_json::to_vec(&facts).map_err(|e| e.to_string())?;
@@ -334,6 +363,9 @@ pub fn decode_fit(bytes: &[u8], max_edge: Option<usize>) -> Result<(Rgb32f, Opti
     // the decoder undoes the sRGB encoding; the values are the source's own primaries
     let mut img = d.image;
     img.data.iter_mut().for_each(|c| *c = c.map(|v| v * scale));
+    // (the sensor noise describes the proxy at its own size: a picture decoded smaller in the DCT domain has been through
+    // a resampling it does not describe, and keeps the noise measured on the render)
+    let whole = head["w"].as_u64() == u64::try_from(img.width).ok() && head["h"].as_u64() == u64::try_from(img.height).ok();
     let info = stored_facts(&head, bytes).map(|(f, mattes)| SourceInfo {
         raw: f.raw,
         as_shot_temp: f.as_shot_temp,
@@ -345,6 +377,7 @@ pub fn decode_fit(bytes: &[u8], max_edge: Option<usize>) -> Result<(Rgb32f, Opti
         camera_tone: tone,
         mattes: (!mattes.is_empty()).then(|| Arc::new(mattes)),
         local_tone: f.local_tone.map(Arc::new),
+        sensor_noise: f.sensor_noise.filter(|_| whole).map(Arc::new),
         native_long: None,
         // (the fork's own facts: the process's filters, and no colorimetric matrices on record)
         // (a smart preview keeps no transparency: an offline original exports onto white)
@@ -577,20 +610,28 @@ fn header_encode_version(head: &serde_json::Value) -> u64 {
 /// left alone (rebuilding it here would only undo that build's work), as is one that can't be
 /// read: those are [`is_valid`]'s business.
 pub fn is_stale_for(path: &Path, look: bool) -> bool {
-    use std::io::Read;
-    if !is_valid(path) {
-        return false;
-    }
-    let Ok(f) = std::fs::File::open(path) else { return false };
-    let mut head = Vec::with_capacity(1024);
-    if f.take(HEADER_MAX).read_to_end(&mut head).is_err() {
-        return false;
-    }
-    let Some(rest) = head.strip_prefix(MAGIC) else { return false };
-    let Some(nl) = rest.iter().position(|b| *b == b'\n') else { return false };
-    rest.get(..nl).and_then(|h| serde_json::from_slice::<serde_json::Value>(h).ok()).is_some_and(|h| {
+    header_of(path).is_some_and(|h| {
         header_encode_version(&h) < ENCODE_VERSION || (look && header_look_version(&h) < u64::from(crate::camera_preview::LOOK_VERSION))
     })
+}
+
+/// Whether the complete proxy at `path` was made before linear DNGs rendered as this build renders them: out of date when
+/// its photo is one of those ([`crate::linear_dng::matches`], which reads the original's header).
+pub fn precedes_linear_dngs(path: &Path) -> bool {
+    header_of(path).is_some_and(|h| h.get(LINEAR_FIELD).and_then(serde_json::Value::as_u64).unwrap_or(0) < crate::linear_dng::VERSION)
+}
+
+/// The header of the complete proxy at `path`; `None` when there is none to read.
+fn header_of(path: &Path) -> Option<serde_json::Value> {
+    use std::io::Read;
+    if !is_valid(path) {
+        return None;
+    }
+    let mut head = Vec::with_capacity(1024);
+    std::fs::File::open(path).ok()?.take(HEADER_MAX).read_to_end(&mut head).ok()?;
+    let rest = head.strip_prefix(MAGIC)?;
+    let nl = rest.iter().position(|b| *b == b'\n')?;
+    serde_json::from_slice(rest.get(..nl)?).ok()
 }
 
 /// [`is_stale_for`] for a photo that takes the per-file camera look: both conditions apply.
@@ -616,8 +657,10 @@ pub fn look_checked(dir: &Path) -> bool {
     }
     let mut versions = text.split_whitespace();
     let (Some(look), Some(enc)) = (versions.next(), versions.next()) else { return false };
+    // (a marker from before linear DNGs were checked has no third number)
+    let linear = versions.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) >= crate::linear_dng::VERSION;
     match (look.parse::<u64>(), enc.parse::<u64>()) {
-        (Ok(look), Ok(enc)) => look >= u64::from(crate::camera_preview::LOOK_VERSION) && enc >= ENCODE_VERSION,
+        (Ok(look), Ok(enc)) => linear && look >= u64::from(crate::camera_preview::LOOK_VERSION) && enc >= ENCODE_VERSION,
         _ => false,
     }
 }
@@ -626,7 +669,7 @@ pub fn look_checked(dir: &Path) -> bool {
 /// version.
 pub fn mark_look_checked(dir: &Path) -> Result<(), String> {
     let path = dir.join(LOOK_MARKER);
-    let text = format!("{} {}\n", crate::camera_preview::LOOK_VERSION, ENCODE_VERSION);
+    let text = format!("{} {} {}\n", crate::camera_preview::LOOK_VERSION, ENCODE_VERSION, crate::linear_dng::VERSION);
     lcc_catalog::safe_file::write_atomic(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 

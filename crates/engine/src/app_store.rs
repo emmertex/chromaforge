@@ -494,7 +494,7 @@ impl AppStore {
 /// under the library's name).
 fn backup_roots(dir: &Path) -> Vec<PathBuf> {
     #[allow(unused_mut)]
-    let mut roots = vec![dir.join("Backups"), dir.join("backups")];
+    let mut roots: Vec<PathBuf> = lcc_catalog::library_files::backup_root_names().map(|name| dir.join(name)).collect();
     // (the catalog's backup settings exist natively only; the web build has no folders to read)
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1521,6 +1521,9 @@ impl Session {
                 r.skipped = true;
             } else if !crate::library::is_library(dir) {
                 r.problems.push(format!("{} is not a catalog folder", dir.display()));
+            } else if crate::library::restore_unfinished(dir) {
+                // (a half restored library's presets are two libraries' mixed: merged once, they would stay in the store)
+                r.problems.push(format!("{} is a library whose restore did not finish, so it was not merged", dir.display()));
             } else {
                 match read_library(dir) {
                     Ok(theirs) => {
