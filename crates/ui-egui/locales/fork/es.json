@@ -4515,6 +4515,7 @@
   "file (Sony stores them only in scrambled maker-note data on these bodies), the few columns of padding at the right": "archivo (Sony los guarda solo en datos de notas del fabricante cifrados en estos cuerpos), las pocas columnas de relleno del borde derecho",
   "first time you use an AI mask, {app} asks before downloading it, shows the progress, can cancel and resume,": "la primera vez que usas una máscara de IA, {app} pregunta antes de descargarlo, muestra el progreso, puede cancelar y reanudar,",
   "focus|Tracking": "Seguimiento",
+  "folder not found": "carpeta no encontrada",
   "for the session instead of being overwritten with defaults. The app settings (`ui.json`, which remembers your": "durante la sesión en lugar de sobrescribirse con valores predeterminados. Los ajustes de la app (`ui.json`, que recuerda tu",
   "from": "desde",
   "gets -1, -2… instead of being replaced.": "recibe -1, -2… en lugar de ser reemplazado.",

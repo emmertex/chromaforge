@@ -4177,6 +4177,7 @@
   "file (Sony stores them only in scrambled maker-note data on these bodies), the few columns of padding at the right": "fichier (Sony ne les stocke que dans des données maker-note brouillées sur ces boîtiers), les quelques colonnes de remplissage à droite",
   "first time you use an AI mask, {app} asks before downloading it, shows the progress, can cancel and resume,": "la première fois que vous utilisez un masque IA, {app} demande avant de le télécharger, affiche la progression, peut annuler et reprendre,",
   "focus|Tracking": "Suivi",
+  "folder not found": "dossier introuvable",
   "for the session instead of being overwritten with defaults. The app settings (`ui.json`, which remembers your": "pour la session au lieu d’être écrasé par les valeurs par défaut. Les réglages de l’application (`ui.json`, qui mémorise votre",
   "from": "de",
   "gets -1, -2… instead of being replaced.": "reçoit -1, -2… au lieu d’être remplacé.",

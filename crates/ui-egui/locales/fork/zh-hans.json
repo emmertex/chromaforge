@@ -4449,6 +4449,7 @@
   "file (Sony stores them only in scrambled maker-note data on these bodies), the few columns of padding at the right": "文件中读取（Sony 在这些机身上只将其存储在加扰的厂商注释数据中），右侧几列填充",
   "first time you use an AI mask, {app} asks before downloading it, shows the progress, can cancel and resume,": "首次使用 AI 蒙版时，{app} 会在下载前询问，显示进度，可取消和续传，",
   "focus|Tracking": "追踪",
+  "folder not found": "找不到文件夹",
   "for the session instead of being overwritten with defaults. The app settings (`ui.json`, which remembers your": "本次会话使用，而不会被默认值覆盖。应用设置（`ui.json`，它记住你的",
   "from": "从",
   "gets -1, -2… instead of being replaced.": "获得 -1、-2…，而不是被替换。",

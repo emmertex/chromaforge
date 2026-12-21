@@ -4514,6 +4514,7 @@
   "file (Sony stores them only in scrambled maker-note data on these bodies), the few columns of padding at the right": "arquivo (a Sony os guarda só em dados de notas do fabricante embaralhados nesses corpos), as poucas colunas de preenchimento na borda direita",
   "first time you use an AI mask, {app} asks before downloading it, shows the progress, can cancel and resume,": "na primeira vez que você usa uma máscara de IA, o {app} pergunta antes de baixá-lo, mostra o progresso, pode cancelar e retomar,",
   "focus|Tracking": "Rastreamento",
+  "folder not found": "pasta não encontrada",
   "for the session instead of being overwritten with defaults. The app settings (`ui.json`, which remembers your": "durante a sessão em vez de ser sobrescrito com padrões. As configurações do app (`ui.json`, que lembra seu",
   "from": "de",
   "gets -1, -2… instead of being replaced.": "recebe -1, -2… em vez de ser substituído.",

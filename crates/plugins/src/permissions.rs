@@ -425,6 +425,18 @@ impl Permissions {
         Err(format!("{path}: not inside a folder this plug-in may {}", if write { "write" } else { "read" }))
     }
 
+    /// The granted folder that holds resolved path `real` ([`Permissions::check_path`]'s answer)
+    /// for this kind of access and is itself gone, if there is one: a call into it says so instead
+    /// of failing on a path. A folder that is there and grants the same access lets the call
+    /// through (a stale inner folder under an outer one).
+    pub fn missing_root(&self, real: &Path, write: bool) -> Option<&str> {
+        let holds = |r: &&FsRoot| (!write || r.write) && real.starts_with(resolve(Path::new(&r.path)));
+        if self.fs.iter().filter(holds).any(|r| root_exists(&r.path)) {
+            return None;
+        }
+        self.fs.iter().filter(holds).find(|r| !root_exists(&r.path)).map(|r| r.path.as_str())
+    }
+
     /// Whether resolved path `real` ([`Permissions::check_path`]'s answer) is one of the roots
     /// itself, not a path below one.
     pub fn is_root(&self, real: &Path) -> bool {
@@ -792,6 +804,12 @@ fn resolve(p: &Path) -> PathBuf {
         }
     }
     p.to_path_buf()
+}
+
+/// Whether a granted folder is there. A folder that can't be looked at (a permission error)
+/// counts as there: it is not known to be gone.
+pub(crate) fn root_exists(path: &str) -> bool {
+    Path::new(path).try_exists().unwrap_or(true)
 }
 
 #[cfg(test)]

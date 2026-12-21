@@ -4492,6 +4492,7 @@
   "file (Sony stores them only in scrambled maker-note data on these bodies), the few columns of padding at the right": "файла (Sony хранит их только в зашифрованных данных maker-note на этих камерах), несколько столбцов заполнения справа",
   "first time you use an AI mask, {app} asks before downloading it, shows the progress, can cancel and resume,": "при первом использовании ИИ-маски {app} спрашивает перед загрузкой, показывает ход, может отменить и возобновить,",
   "focus|Tracking": "Слежение",
+  "folder not found": "папка не найдена",
   "for the session instead of being overwritten with defaults. The app settings (`ui.json`, which remembers your": "на время сеанса вместо перезаписи значениями по умолчанию. Настройки приложения (`ui.json`, который запоминает ваш",
   "from": "от",
   "gets -1, -2… instead of being replaced.": "получает -1, -2… вместо замены.",

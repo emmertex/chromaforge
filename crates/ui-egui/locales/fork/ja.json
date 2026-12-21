@@ -4517,6 +4517,7 @@
   "file (Sony stores them only in scrambled maker-note data on these bodies), the few columns of padding at the right": "ファイル(Sony はこれらの機種でスクランブルされたメーカーノートにのみ保存)、右端の数列のパディング",
   "first time you use an AI mask, {app} asks before downloading it, shows the progress, can cancel and resume,": "初めて AI マスクを使うとき、{app} はダウンロード前に確認し、進行状況を表示し、キャンセルと再開ができ、",
   "focus|Tracking": "トラッキング",
+  "folder not found": "フォルダーが見つかりません",
   "for the session instead of being overwritten with defaults. The app settings (`ui.json`, which remembers your": "セッション中はデフォルトで上書きされません。アプリ設定(`ui.json`、次を記憶します:",
   "from": "から",
   "gets -1, -2… instead of being replaced.": "は置き換えられず -1、-2… が付きます。",
