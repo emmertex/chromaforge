@@ -249,7 +249,7 @@ pub fn encode_pcm_track(
             let pcm = if out == rate { clean } else { lcc_video::resample(&clean, channels, rate, out) };
             encode_aac(&pcm, channels, out, cancel)
         }
-        ClipFormat::ProResMov => Ok(encode_pcm(&clean, channels, rate)),
+        ClipFormat::ProResMov => encode_pcm(&clean, channels, rate, cancel),
     }
 }
 
@@ -284,7 +284,7 @@ impl Coder {
     fn push(&mut self, pcm: &[f32], cancel: &AtomicBool) -> Result<(), ExportClipError> {
         match self {
             Coder::Aac(a) => a.push(pcm, cancel),
-            Coder::Pcm(p) => p.push(pcm),
+            Coder::Pcm(p) => p.push(pcm, cancel),
         }
     }
 
@@ -385,12 +385,15 @@ impl PcmStream {
         Self { rate, ch, pending: Vec::new(), packets: Vec::new(), bytes: 0 }
     }
 
-    fn push(&mut self, pcm: &[f32]) -> Result<(), ExportClipError> {
+    fn push(&mut self, pcm: &[f32], cancel: &AtomicBool) -> Result<(), ExportClipError> {
         self.pending.extend_from_slice(pcm);
         let chunk = PCM_CHUNK * self.ch;
         let pending = std::mem::take(&mut self.pending);
         let mut taken = 0;
         while pending.len() - taken >= chunk {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ExportClipError::Cancelled);
+            }
             self.packet(pending.get(taken..taken + chunk).unwrap_or(&[]));
             taken += chunk;
         }
@@ -426,11 +429,10 @@ fn encode_aac(pcm: &[f32], ch: usize, rate: u32, cancel: &AtomicBool) -> Result<
     s.finish()
 }
 
-fn encode_pcm(pcm: &[f32], ch: usize, rate: u32) -> EncodedAudioTrack {
+fn encode_pcm(pcm: &[f32], ch: usize, rate: u32, cancel: &AtomicBool) -> Result<EncodedAudioTrack, ExportClipError> {
     let mut s = PcmStream::new(rate, ch);
-    // (a caller's PCM is bounded by `encode_pcm_track` to one read's length: under the encoded-size limit)
-    let _ = s.push(pcm);
-    s.finish()
+    s.push(pcm, cancel)?;
+    Ok(s.finish())
 }
 
 #[cfg(test)]
@@ -463,8 +465,16 @@ mod tests {
 
     #[test]
     fn pcm_chunks_cover_every_frame() {
-        let t = encode_pcm(&vec![0.5; 10_000 * 2], 2, 48_000);
+        let t = encode_pcm(&vec![0.5; 10_000 * 2], 2, 48_000, &AtomicBool::new(false)).unwrap();
         assert_eq!(t.packets.iter().map(|p| p.duration).sum::<u32>(), 10_000);
         assert_eq!(t.packets.iter().map(|p| p.data.len()).sum::<usize>(), 40_000);
+    }
+
+    #[test]
+    fn cancel_stops_the_pcm_path_as_it_does_the_aac_path() {
+        let yes = AtomicBool::new(true);
+        let pcm = vec![0.5f32; 10_000 * 2];
+        assert!(matches!(encode_pcm(&pcm, 2, 48_000, &yes), Err(ExportClipError::Cancelled)));
+        assert!(matches!(encode_pcm_track(&pcm, 2, 48_000, ClipFormat::ProResMov, &yes), Err(ExportClipError::Cancelled)));
     }
 }
