@@ -6,7 +6,7 @@
 //! as subsets, at the style's opacity, with manual kerning applied.
 
 use lcc_layout::render::PhotoSource;
-use lcc_raster::Rgba8;
+use lcc_raster::{Rgba8, SharpenMedium, SharpenStrength};
 use lcc_text::TextEngine;
 
 use crate::render::{Options, export_dims, layout_item, render_page, text_items};
@@ -15,62 +15,49 @@ use crate::{Book, BookError, PageRef, Result, Sharpening};
 /// Called before each page with (done, total); `false` cancels.
 pub use lcc_layout::render::Progress;
 
-/// Radius (pixels) of the unsharp mask's box blur at `ppi`: 1 at 72, 2 at 360, 3 at 600 and over.
-/// Rounded from `ppi / 240`, so the physical radius grows with the resolution.
-fn sharpen_radius(ppi: u32) -> usize {
-    ((ppi as f32 / 240.0).round() as usize).clamp(1, 3)
+/// The resolution the book's sharpening radius is defined at: a 300 ppi page gets the Glossy medium's own radius.
+const SHARPEN_REFERENCE_PPI: f32 = 300.0;
+
+/// The mask radius, in page pixels, of the book's output sharpening at `ppi`. The engine's kernel takes its radius in
+/// output pixels and has no notion of resolution, so the book defines the rule: the Glossy medium's radius
+/// (a book is print) at the 300 ppi reference, growing in proportion to the resolution (the same physical blur), and never
+/// under the Screen medium's radius, so a low-resolution book does not get a sub-pixel kernel that does nothing.
+/// `max(0.8 × ppi / 300, 0.7)`: 0.7 up to 263 ppi (240 ppi: 0.7), 0.8 at 300, 1.6 at 600, 3.2 at 1200.
+pub fn sharpen_sigma_px(ppi: u32) -> f32 {
+    let glossy = SharpenMedium::Glossy.params().0;
+    (glossy * ppi as f32 / SHARPEN_REFERENCE_PPI).max(SharpenMedium::Screen.params().0)
 }
 
-/// Unsharp mask per level; radius scales with resolution. Works in place on a row ring (`2r + 1`
-/// blurred rows), not a blurred copy of the page, so its memory is `O(width)`, not `O(pixels)`.
+/// The mask amount of a [`Sharpening`] level, or `None` for [`Sharpening::Off`]: the Glossy medium's base amount times
+/// the level's strength ([`SharpenStrength`]: Low 0.5, Standard 1.0, High 1.6).
+fn sharpen_amount(level: Sharpening) -> Option<f32> {
+    let strength = match level {
+        Sharpening::Off => return None,
+        Sharpening::Low => SharpenStrength::Low,
+        Sharpening::Standard => SharpenStrength::Standard,
+        Sharpening::High => SharpenStrength::High,
+    };
+    Some(SharpenMedium::Glossy.params().1 * strength.factor())
+}
+
+/// The output sharpening of a page of `w × h` pixels at `ppi`, for budgeting memory: the most bytes
+/// [`sharpen`] holds beyond the page itself (none for [`Sharpening::Off`]). Constant in the page's height past one
+/// band of about half a megapixel ([`lcc_raster::sharpen_working_bytes`]).
+pub fn sharpen_working_bytes(w: usize, h: usize, level: Sharpening, ppi: u32) -> usize {
+    if level == Sharpening::Off { 0 } else { lcc_raster::sharpen_working_bytes(w, h, sharpen_sigma_px(ppi)) }
+}
+
+/// The page's output sharpening at `ppi`: the engine's output sharpening kernel (`lcc_raster::sharpen`, the one every
+/// export uses), so a book is sharpened like any other export: an unsharp mask on luma only (no colour fringes), with
+/// its overshoot limited to a tenth of the local range (no halos), alpha kept. The Glossy medium (a book is print) at
+/// the level's strength ([`Sharpening::Low`], [`Sharpening::Standard`], [`Sharpening::High`]: Low 0.5, Standard 1.0, High
+/// 1.6 of the base amount); [`Sharpening::Off`] leaves `img` alone. The mask radius follows the resolution
+/// ([`sharpen_sigma_px`]). It works in bands of about half a megapixel with a margin of the mask's reach, not on a float copy
+/// of the page, so its memory is [`sharpen_working_bytes`] however big the page is, and the result is the same as
+/// sharpening the whole page at once. A page under 3 pixels either way, or whose data is not its size, is left alone.
 pub fn sharpen(img: &mut Rgba8, level: Sharpening, ppi: u32) {
-    let amount = match level {
-        Sharpening::Off => return,
-        Sharpening::Low => 0.35,
-        Sharpening::Standard => 0.7,
-        Sharpening::High => 1.1,
-    };
-    let r = sharpen_radius(ppi);
-    let (w, h) = (img.width, img.height);
-    if w == 0 || h == 0 || img.data.len() != w.saturating_mul(h) {
-        return;
-    }
-    let slots = 2 * r + 1;
-    let mut ring = vec![[0f32; 3]; w.saturating_mul(slots)];
-    // Horizontal box blur of source row `y` into its ring slot (row `y` is still unmodified: rows are
-    // sharpened in increasing order and a row is blurred before the sharpening reaches it).
-    let blur_row = |data: &[[u8; 4]], ring: &mut [[f32; 3]], y: usize| {
-        let (Some(src), Some(dst)) = (data.get(y * w..(y + 1) * w), ring.get_mut((y % slots) * w..(y % slots + 1) * w)) else { return };
-        for (x, o) in dst.iter_mut().enumerate() {
-            let (x0, x1) = (x.saturating_sub(r), (x + r).min(w - 1));
-            let mut s = [0f32; 3];
-            for p in src.get(x0..=x1).unwrap_or(&[]) {
-                (0..3).for_each(|k| s[k] += f32::from(p[k]));
-            }
-            let n = (x1 - x0 + 1) as f32;
-            *o = s.map(|v| v / n);
-        }
-    };
-    let mut next = 0; // first row not blurred yet
-    for y in 0..h {
-        let (y0, y1) = (y.saturating_sub(r), (y + r).min(h - 1));
-        while next <= y1 {
-            blur_row(&img.data, &mut ring, next);
-            next += 1;
-        }
-        let n = (y1 - y0 + 1) as f32;
-        let Some(row) = img.data.get_mut(y * w..(y + 1) * w) else { return };
-        for (x, o) in row.iter_mut().enumerate() {
-            let mut s = [0f32; 3];
-            for yy in y0..=y1 {
-                let p = ring.get((yy % slots) * w + x).copied().unwrap_or_default();
-                (0..3).for_each(|k| s[k] += p[k]);
-            }
-            for k in 0..3 {
-                let v = f32::from(o[k]);
-                o[k] = (v + (v - s[k] / n) * amount).round().clamp(0.0, 255.0) as u8;
-            }
-        }
+    if let Some(k) = sharpen_amount(level) {
+        lcc_raster::sharpen_rgba8_in_place(img, lcc_raster::SRGB_LUMA, sharpen_sigma_px(ppi), k);
     }
 }
 
@@ -244,16 +231,7 @@ mod tests {
         assert!(out.iter().all(|(_, j)| j.starts_with(&[0xFF, 0xD8])));
     }
 
-    #[test]
-    fn sharpen_is_safe_and_increases_contrast() {
-        let mut img = Rgba8::from_fn(9, 9, |x, _| if x < 4 { [100, 100, 100, 255] } else { [150, 150, 150, 255] });
-        sharpen(&mut img, Sharpening::High, 240);
-        assert!(img.get(3, 4)[0] < 100 && img.get(4, 4)[0] > 150);
-        let mut empty = Rgba8::new(0, 0);
-        sharpen(&mut empty, Sharpening::High, 600);
-    }
-
-    /// A vertical step edge between columns 9 and 10 of a 20×6 image.
+    /// A vertical step edge between columns 9 and 10 of a 20×6 image, grey 100 to 150.
     fn step() -> Rgba8 {
         Rgba8::from_fn(20, 6, |x, _| if x < 10 { [100, 100, 100, 255] } else { [150, 150, 150, 255] })
     }
@@ -263,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn sharpen_off_changes_nothing_and_a_short_buffer_is_left_alone() {
+    fn sharpen_off_changes_nothing_and_a_hostile_buffer_is_left_alone() {
         let before = step();
         let mut img = step();
         sharpen(&mut img, Sharpening::Off, 240);
@@ -272,81 +250,137 @@ mod tests {
         let mut bad = Rgba8 { width: 4, height: 4, data: vec![[9, 9, 9, 255]; 5] };
         sharpen(&mut bad, Sharpening::High, 240);
         assert_eq!(bad.data, vec![[9, 9, 9, 255]; 5]);
+        // pages under 3 pixels either way, at any resolution, including a resolution of 0 and an absurd one
+        for (w, h) in [(0, 0), (1, 1), (2, 7), (7, 2), (0, 5)] {
+            for ppi in [0, 72, 600, u32::MAX] {
+                let mut tiny = Rgba8 { width: w, height: h, data: vec![[50, 60, 70, 255]; w * h] };
+                sharpen(&mut tiny, Sharpening::High, ppi);
+                assert_eq!(tiny.data, vec![[50, 60, 70, 255]; w * h], "{w}x{h} at {ppi} ppi");
+            }
+        }
+        // an absurd resolution on a real page still finishes and keeps the page's size
+        let mut img = step();
+        sharpen(&mut img, Sharpening::High, u32::MAX);
+        assert_eq!((img.width, img.height, img.data.len()), (20, 6, 120));
+    }
+
+    /// A soft pattern (a grey wave of 12 pixels, 60 levels high): the overshoot limit holds a hard edge to the same few
+    /// levels at every strength, but a soft one is sharpened by what the strength and the radius ask for.
+    fn wave() -> Rgba8 {
+        Rgba8::from_fn(48, 8, |x, _| {
+            let v = (128.0 + 60.0 * (x as f32 * std::f32::consts::TAU / 12.0).sin()).round() as u8;
+            [v, v, v, 255]
+        })
+    }
+
+    /// The total change `level` makes to [`wave`] at `ppi`.
+    fn change(level: Sharpening, ppi: u32) -> u32 {
+        let src = wave();
+        let mut img = src.clone();
+        sharpen(&mut img, level, ppi);
+        assert!(img.data.iter().all(|p| p[3] == 255), "alpha untouched");
+        img.data.iter().zip(&src.data).map(|(a, b)| u32::from(a[0].abs_diff(b[0]))).sum()
     }
 
     #[test]
     fn sharpen_levels_rise_and_alpha_is_kept() {
-        let overshoot = |level| {
-            let mut img = step();
-            sharpen(&mut img, level, 240);
-            assert!(img.data.iter().all(|p| p[3] == 255), "alpha untouched");
-            100 - i32::from(img.get(9, 2)[0])
-        };
-        let (low, std, high) = (overshoot(Sharpening::Low), overshoot(Sharpening::Standard), overshoot(Sharpening::High));
+        let (low, std, high) = (change(Sharpening::Low, 300), change(Sharpening::Standard, 300), change(Sharpening::High, 300));
         assert!(0 < low && low < std && std < high, "{low} {std} {high}");
+        // alpha that is not opaque is kept as it is, not sharpened or premultiplied
+        let mut img = Rgba8::from_fn(20, 6, |x, y| if x < 10 { [100, 100, 100, (y * 40) as u8] } else { [150, 150, 150, 7] });
+        let alpha: Vec<u8> = img.data.iter().map(|p| p[3]).collect();
+        sharpen(&mut img, Sharpening::High, 300);
+        assert_eq!(img.data.iter().map(|p| p[3]).collect::<Vec<_>>(), alpha);
     }
 
+    /// The old per-channel mask moved a pure change of hue (equal luma) by a lot at every channel, which showed as a
+    /// coloured rim; the luma-only kernel has no luma step to sharpen there.
     #[test]
-    fn sharpen_radius_follows_resolution_at_its_rounding_boundaries() {
-        // round(ppi / 240) clamped to 1..=3: 0.5 and 1.5 and 2.5 round up
-        for (ppi, r) in [(0, 1), (72, 1), (119, 1), (120, 1), (359, 1), (360, 2), (599, 2), (600, 3), (1200, 3)] {
-            assert_eq!(sharpen_radius(ppi), r, "{ppi} ppi");
-        }
-        // the radius is the width of the sharpened band on each side of an edge
-        for (ppi, r) in [(72u32, 1usize), (360, 2), (600, 3)] {
+    fn a_pure_chroma_edge_is_not_sharpened() {
+        // 0.2126 r + 0.7152 g + 0.0722 b: 121.26 against 121.46
+        let (a, b) = ([200u8, 100, 100, 255], [100u8, 130, 100, 255]);
+        let src = Rgba8::from_fn(24, 8, |x, _| if x < 12 { a } else { b });
+        let mut img = src.clone();
+        sharpen(&mut img, Sharpening::High, 300);
+        let moved = img.data.iter().zip(&src.data).map(|(p, q)| (0..3).map(|c| p[c].abs_diff(q[c])).max().unwrap_or(0)).max().unwrap_or(0);
+        assert!(moved <= 1, "a chroma-only edge moved by {moved}");
+        // …while the same step in luma is sharpened
+        let mut luma_edge = Rgba8::from_fn(24, 8, |x, _| if x < 12 { [100, 100, 100, 255] } else { [160, 160, 160, 255] });
+        let before = luma_edge.clone();
+        sharpen(&mut luma_edge, Sharpening::High, 300);
+        assert!(changed_columns(&before, &luma_edge) > 0);
+        // a luma change moves the three channels together: no colour appears on a grey edge
+        assert!(luma_edge.data.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
+    }
+
+    /// The old mask (a box blur, no limit) drew a rim 18 levels past the dark side of this edge at High, 240 ppi;
+    /// the kernel keeps every value within a tenth of the edge's height (5 of 50) of the two sides.
+    #[test]
+    fn a_hard_edge_is_sharpened_without_a_halo() {
+        for (level, ppi) in [(Sharpening::High, 240), (Sharpening::High, 600), (Sharpening::High, 1200), (Sharpening::Standard, 300)] {
             let mut img = step();
-            sharpen(&mut img, Sharpening::High, ppi);
-            assert_eq!(changed_columns(&step(), &img), 2 * r, "{ppi} ppi");
+            sharpen(&mut img, level, ppi);
+            let (lo, hi) = img.data.iter().fold((255u8, 0u8), |(l, h), p| (l.min(p[0]), h.max(p[0])));
+            assert!(lo >= 95 && hi <= 155, "{level:?} at {ppi} ppi: {lo}..{hi}");
+            assert!(lo < 100 && hi > 150, "{level:?} at {ppi} ppi: the edge is crisper: {lo}..{hi}");
         }
-    }
-
-    /// The blur-a-copy unsharp mask the in-place row-ring version replaced.
-    fn sharpen_reference(img: &mut Rgba8, amount: f32, r: usize) {
-        let (w, h) = (img.width, img.height);
-        let mut tmp = vec![[0f32; 3]; w * h];
-        for y in 0..h {
-            for x in 0..w {
-                let (x0, x1) = (x.saturating_sub(r), (x + r).min(w - 1));
-                let mut s = [0f32; 3];
-                for xx in x0..=x1 {
-                    (0..3).for_each(|k| s[k] += f32::from(img.data[y * w + xx][k]));
-                }
-                tmp[y * w + x] = s.map(|v| v / (x1 - x0 + 1) as f32);
-            }
-        }
-        let mut out = img.data.clone();
-        for y in 0..h {
-            let (y0, y1) = (y.saturating_sub(r), (y + r).min(h - 1));
-            for x in 0..w {
-                let mut s = [0f32; 3];
-                for yy in y0..=y1 {
-                    (0..3).for_each(|k| s[k] += tmp[yy * w + x][k]);
-                }
-                for k in 0..3 {
-                    let v = f32::from(out[y * w + x][k]);
-                    out[y * w + x][k] = (v + (v - s[k] / (y1 - y0 + 1) as f32) * amount).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-        img.data = out;
     }
 
     #[test]
-    fn sharpen_in_place_matches_the_blur_a_copy_mask() {
-        for (w, h) in [(1, 1), (2, 5), (7, 1), (17, 11), (3, 40)] {
-            for (level, amount) in [(Sharpening::Low, 0.35), (Sharpening::Standard, 0.7), (Sharpening::High, 1.1)] {
-                for (ppi, r) in [(72, 1), (360, 2), (600, 3)] {
-                    let src = Rgba8::from_fn(w, h, |x, y| {
-                        let v = ((x * 37 + y * 91 + x * y * 13) % 256) as u8;
-                        [v, v.wrapping_mul(3), 255 - v, 200]
-                    });
-                    let (mut a, mut b) = (src.clone(), src);
-                    sharpen(&mut a, level, ppi);
-                    sharpen_reference(&mut b, amount, r);
-                    assert_eq!(a, b, "{w}×{h} {level:?} {ppi} ppi");
-                }
-            }
+    fn the_radius_follows_the_resolution_by_the_stated_rule() {
+        // max(0.8 × ppi / 300, 0.7): the Screen radius is the floor
+        for (ppi, want) in [(0u32, 0.7f32), (72, 0.7), (240, 0.7), (262, 0.7), (300, 0.8), (600, 1.6), (1200, 3.2)] {
+            assert!((sharpen_sigma_px(ppi) - want).abs() < 1e-5, "{ppi} ppi: {}", sharpen_sigma_px(ppi));
         }
+        // just over the floor's end the rule is the glossy one, so the radius grows with the resolution from there
+        assert!(sharpen_sigma_px(263) > 0.7 && sharpen_sigma_px(264) > sharpen_sigma_px(263));
+        // the physical radius (px / ppi) is no smaller at a high resolution than at a low one
+        assert!(sharpen_sigma_px(1200) / 1200.0 >= sharpen_sigma_px(300) / 300.0 - 1e-6);
+        // the old box blurs of radius 1 (240 ppi) and 3 (600 ppi) are sigma about 0.8 and 2 (a box of radius r: r(r + 1) / 3 variance)
+        assert!(sharpen_sigma_px(240) < 0.8 && sharpen_sigma_px(600) < 2.0);
+        // a wider radius sharpens a soft pattern more, at the same level
+        let (small, glossy, wide) = (change(Sharpening::Standard, 72), change(Sharpening::Standard, 300), change(Sharpening::Standard, 600));
+        assert!(small <= glossy && glossy < wide, "{small} {glossy} {wide}");
+    }
+
+    /// A page of more than one band has its bands sharpened as one picture: the real band height, crossing a seam, is the
+    /// whole-page result bit for bit.
+    #[test]
+    fn a_page_of_several_bands_is_sharpened_like_the_whole_page() {
+        let (w, h) = (1500, 1100); // 1.65 MP: several bands of 349 rows
+        assert!(w * h > lcc_raster::SHARPEN_BAND_PIXELS);
+        let src = Rgba8::from_fn(w, h, |x, y| {
+            let v = ((x * 7 + y * 13 + x * y) % 251) as u8;
+            [v, 255 - v, if (x / 40 + y / 40) % 2 == 0 { 30 } else { 220 }, 255]
+        });
+        let mut got = src.clone();
+        sharpen(&mut got, Sharpening::Standard, 300);
+        let flat: Vec<[f32; 3]> = src.data.iter().map(|p| [f32::from(p[0]), f32::from(p[1]), f32::from(p[2])]).collect();
+        let (sigma, k) = (sharpen_sigma_px(300), SharpenMedium::Glossy.params().1);
+        let out = lcc_raster::unsharp_luma(w, h, &flat, lcc_raster::SRGB_LUMA, sigma, k).unwrap_or_default();
+        let mut want = src.clone();
+        for (p, v) in want.data.iter_mut().zip(out) {
+            (0..3).for_each(|c| p[c] = v[c].round().clamp(0.0, 255.0) as u8);
+        }
+        assert_eq!(got, want);
+        assert_ne!(got, src);
+    }
+
+    /// The memory the sharpening holds beyond the page: nothing off, a band's worth otherwise, however tall the page,
+    /// and far less than the 12 bytes a pixel the page pipeline is budgeted at for a big page.
+    #[test]
+    fn the_sharpening_working_set_is_bounded_by_a_band_not_the_page() {
+        assert_eq!(sharpen_working_bytes(4000, 9000, Sharpening::Off, 300), 0);
+        let (tall, taller) = (sharpen_working_bytes(4000, 9000, Sharpening::High, 300), sharpen_working_bytes(4000, 90_000, Sharpening::High, 300));
+        assert_eq!(tall, taller, "the page's height does not matter past a band");
+        let page = 4000 * 9000;
+        assert!(tall < page * 12 / 4, "{tall} bytes for a {page} px page");
+        // one band of the page's width, with the margins of this radius (3 × 0.8 → 3 rows each side), at the stated cost a pixel
+        let rows = lcc_raster::SHARPEN_BAND_PIXELS / 4000 + 2 * 3;
+        assert_eq!(tall, rows * 4000 * lcc_raster::SHARPEN_BYTES_PER_PIXEL);
+        // a small page holds only its own planes; a page under 3 pixels still has a figure and does not overflow
+        assert_eq!(sharpen_working_bytes(100, 10, Sharpening::Low, 300), 100 * 10 * lcc_raster::SHARPEN_BYTES_PER_PIXEL);
+        assert!(sharpen_working_bytes(usize::MAX, usize::MAX, Sharpening::Standard, u32::MAX) > 0);
     }
 
     /// Facts read from a JPEG's markers: `(width, height)`, JFIF `(units, x density)`, the ICC payload.
