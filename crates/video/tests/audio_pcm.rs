@@ -11,6 +11,9 @@ use std::path::Path;
 use filmcraft_isobmff::{AvcConfig, Brand, CodecConfig, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use lcc_video::AudioReader;
 
+mod common;
+use common::clean;
+
 const W: u32 = 64;
 const H: u32 = 48;
 const FPS: u32 = 25;
@@ -219,8 +222,9 @@ fn silent_mp3_frame() -> Vec<u8> {
     f
 }
 
-#[test]
-fn mp3_in_matroska() {
+/// MP3 in Matroska: `frames` packets of silence at 48 kHz, 1152 samples each; packets
+/// `bad_at..bad_at + bad_run` are junk, and from packet `shift_at` on every timestamp is `shift_ms` later.
+fn mp3_clip(path: &Path, frames: usize, bad_at: usize, bad_run: usize, shift_at: usize, shift_ms: u64) {
     use filmcraft_matroska::{MkvWriter, MuxOptions, TrackKind, TrackSpec};
     let (ps, avcc) = video(filmcraft_h264enc::PacketFormat::LengthPrefixed);
     let frame_ns = 1_000_000_000 / u64::from(FPS);
@@ -234,12 +238,19 @@ fn mp3_in_matroska() {
     for p in &ps {
         w.write_frame(0, p.pts * frame_ns as i64, p.keyframe, &p.data, Some(frame_ns)).unwrap();
     }
-    let frames = 80; // 1.92 s
     for k in 0..frames {
-        w.write_frame(1, (k as u64 * 1152 * 1_000_000_000 / u64::from(SR)) as i64, true, &silent_mp3_frame(), None).unwrap();
+        let ns = k as u64 * 1152 * 1_000_000_000 / u64::from(SR) + if k >= shift_at { shift_ms * 1_000_000 } else { 0 };
+        let data = if (bad_at..bad_at + bad_run).contains(&k) { vec![0u8; 100] } else { silent_mp3_frame() };
+        w.write_frame(1, ns as i64, true, &data, None).unwrap();
     }
+    std::fs::write(path, w.finish().unwrap().into_inner()).unwrap();
+}
+
+#[test]
+fn mp3_in_matroska() {
+    let frames = 80; // 1.92 s
     let path = scratch("silence.mkv");
-    std::fs::write(&path, w.finish().unwrap().into_inner()).unwrap();
+    mp3_clip(&path, frames, 0, 0, usize::MAX, 0);
     let mut r = AudioReader::open(&path).unwrap();
     assert_eq!(r.info().codec, "mp3");
     assert_eq!(r.info().sample_rate, SR);
@@ -250,14 +261,123 @@ fn mp3_in_matroska() {
     assert_eq!(r.read_range(0.0, None).unwrap().len(), frames * 1152 * 2);
 }
 
+/// A run of undecodable packets is skipped, up to MAX_BAD_PACKETS (32) in a row: 31 are survived,
+/// the 32nd is an error. Boundary at, below and above; the good packets after a survived run play.
+#[test]
+fn a_run_of_bad_packets_is_skipped_up_to_32() {
+    let frames = 100;
+    for (run, ok) in [(0usize, true), (1, true), (31, true), (32, false), (33, false)] {
+        let path = scratch(&format!("bad{run}.mkv"));
+        mp3_clip(&path, frames, 10, run, usize::MAX, 0);
+        let mut r = AudioReader::open(&path).unwrap();
+        let got = r.read_range(0.0, None);
+        match (ok, got) {
+            (true, Ok(pcm)) => assert_eq!(pcm.len(), (frames - run) * 1152 * 2, "run of {run}"),
+            (false, Err(lcc_video::VideoError::Decode(_))) => {}
+            (ok, got) => panic!("run of {run}: expected ok = {ok}, got {:?}", got.map(|p| p.len())),
+        }
+    }
+    // two shorter runs separated by a good packet each stay under the limit (the count restarts)
+    let path = scratch("bad-two-runs.mkv");
+    {
+        use filmcraft_matroska::{MkvWriter, MuxOptions, TrackKind, TrackSpec};
+        let (ps, avcc) = video(filmcraft_h264enc::PacketFormat::LengthPrefixed);
+        let frame_ns = 1_000_000_000 / u64::from(FPS);
+        let mut v = TrackSpec::new(TrackKind::Video, "V_MPEG4/ISO/AVC");
+        v.codec_private = avcc;
+        v.video_size = Some((W, H));
+        v.default_duration_ns = Some(frame_ns);
+        let mut a = TrackSpec::new(TrackKind::Audio, "A_MPEG/L3");
+        a.audio = Some((f64::from(SR), 2, None));
+        let mut w = MkvWriter::new(Cursor::new(Vec::new()), vec![v, a], MuxOptions::default()).unwrap();
+        for p in &ps {
+            w.write_frame(0, p.pts * frame_ns as i64, p.keyframe, &p.data, Some(frame_ns)).unwrap();
+        }
+        for k in 0..100usize {
+            let ns = k as u64 * 1152 * 1_000_000_000 / u64::from(SR);
+            let bad = (5..25).contains(&k) || (26..46).contains(&k);
+            w.write_frame(1, ns as i64, true, &if bad { vec![0u8; 100] } else { silent_mp3_frame() }, None).unwrap();
+        }
+        std::fs::write(&path, w.finish().unwrap().into_inner()).unwrap();
+    }
+    assert!(AudioReader::open(&path).unwrap().read_range(0.0, None).is_ok());
+}
+
+/// Timestamps move the running sample count only past 1/50 s (RESYNC_DIV): Matroska rounds to a
+/// millisecond and must not make every packet jump, but a real gap is kept.
+#[test]
+fn timestamp_jitter_is_followed_only_past_a_fiftieth_of_a_second() {
+    let times = |shift_ms: u64| {
+        let path = scratch(&format!("shift{shift_ms}.mkv"));
+        mp3_clip(&path, 60, usize::MAX, 0, 30, shift_ms);
+        let mut r = AudioReader::open(&path).unwrap();
+        let blocks: Vec<f64> = r.samples_from(0.0).map(|b| b.expect("block").time).collect();
+        assert_eq!(blocks.len(), 60);
+        (blocks[29], blocks[30], blocks[59])
+    };
+    let at = |k: usize| k as f64 * 1152.0 / f64::from(SR);
+    // 15 ms later: below 20 ms, the blocks stay where the running count puts them
+    let (before, start, last) = times(15);
+    assert!((before - at(29)).abs() < 1e-3 && (start - at(30)).abs() < 1e-3 && (last - at(59)).abs() < 1e-3, "{before} {start} {last}");
+    // 25 ms later: above 20 ms, the gap is kept from packet 30 on
+    let (before, start, last) = times(25);
+    assert!((before - at(29)).abs() < 1e-3, "{before}");
+    assert!((start - (at(30) + 0.025)).abs() < 1.5e-3 && (last - (at(59) + 0.025)).abs() < 1.5e-3, "{start} {last}");
+}
+
+/// Sample rates outside 8 000..=192 000 Hz and channel counts outside 1..=8 are unsupported; the
+/// limits themselves are fine.
+#[test]
+fn audio_rate_and_channel_limits() {
+    use filmcraft_matroska::{MkvWriter, MuxOptions, TrackKind, TrackSpec};
+    let open = |rate: u32, channels: u32| {
+        let (ps, avcc) = video(filmcraft_h264enc::PacketFormat::LengthPrefixed);
+        let frame_ns = 1_000_000_000 / u64::from(FPS);
+        let mut v = TrackSpec::new(TrackKind::Video, "V_MPEG4/ISO/AVC");
+        v.codec_private = avcc;
+        v.video_size = Some((W, H));
+        v.default_duration_ns = Some(frame_ns);
+        let mut a = TrackSpec::new(TrackKind::Audio, "A_PCM/INT/LIT");
+        a.audio = Some((f64::from(rate), u64::from(channels), Some(16)));
+        let mut w = MkvWriter::new(Cursor::new(Vec::new()), vec![v, a], MuxOptions::default()).unwrap();
+        for (i, p) in ps.iter().enumerate() {
+            w.write_frame(0, p.pts * frame_ns as i64, p.keyframe, &p.data, Some(frame_ns)).unwrap();
+            w.write_frame(1, (i as u64 * frame_ns) as i64, true, &vec![0u8; 2 * channels as usize * 100], None).unwrap();
+        }
+        let path = scratch(&format!("limits-{rate}-{channels}.mkv"));
+        std::fs::write(&path, w.finish().unwrap().into_inner()).unwrap();
+        AudioReader::open(&path).map(|r| (r.info().sample_rate, r.info().channels))
+    };
+    for (rate, ok) in [(7_999, false), (8_000, true), (44_100, true), (192_000, true), (192_001, false)] {
+        match (ok, open(rate, 2)) {
+            (true, Ok(info)) => assert_eq!(info, (rate, 2), "{rate} Hz"),
+            (false, Err(lcc_video::VideoError::Unsupported(m))) => assert!(m.contains("sample rate"), "{m}"),
+            (ok, got) => panic!("{rate} Hz: expected ok = {ok}, got {got:?}"),
+        }
+    }
+    for (channels, ok) in [(0, false), (1, true), (8, true), (9, false)] {
+        match (ok, open(48_000, channels)) {
+            (true, Ok(info)) => assert_eq!(info, (48_000, channels as usize), "{channels} channels"),
+            (false, Err(lcc_video::VideoError::Unsupported(_))) => {}
+            (ok, got) => panic!("{channels} channels: expected ok = {ok}, got {got:?}"),
+        }
+    }
+}
+
 #[test]
 fn damaged_pcm_clips_never_panic() {
     let p = scratch("damaged-src.mov");
     mp4_clip(&p, S24BE, Brand::Mov, Some(b"in24"));
     let m = scratch("damaged-src.mxf");
     mxf_clip(&m);
-    for src in [p, m] {
+    for (name, src) in [("pcm.mov", p), ("pcm.mxf", m)] {
         let bytes = std::fs::read(&src).unwrap();
+        let check = |d: &Path| {
+            if let Some(mut r) = clean("open", AudioReader::open(d)) {
+                clean("range", r.read_range(0.0, None));
+                clean("range", r.read_range(1.0, Some(1.5)));
+            }
+        };
         for cut in [bytes.len() / 3, bytes.len() / 2, bytes.len() - 7] {
             let d = scratch("damaged.bin");
             let mut b = bytes[..cut].to_vec();
@@ -265,10 +385,8 @@ fn damaged_pcm_clips_never_panic() {
                 b[i] ^= 0x5A;
             }
             std::fs::write(&d, &b).unwrap();
-            if let Ok(mut r) = AudioReader::open(&d) {
-                let _ = r.read_range(0.0, None);
-                let _ = r.read_range(1.0, Some(1.5));
-            }
+            check(&d);
         }
+        common::fuzz_clip(&format!("audio-pcm-{name}"), &bytes, 60, check);
     }
 }

@@ -17,6 +17,8 @@ struct Entry<S, R> {
     seq: u64,
     /// May start while a job of its slot that is not one of these runs ([`JobPool::submit_overtaking`]).
     overtakes: bool,
+    /// Cheap whatever its slot is ([`JobPool::submit_cheap`]): the fast lane takes it.
+    cheap: bool,
     job: Job<R>,
 }
 
@@ -221,7 +223,15 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
 
     /// Queue `job` for `slot`, replacing a queued (not yet running) job for the same slot.
     pub fn submit(&mut self, slot: S, key: u64, priority: u32, job: Job<R>) {
-        self.submit_lane(slot, key, priority, false, job);
+        self.submit_lane(slot, key, priority, false, false, job);
+    }
+
+    /// [`Self::submit`] for a job the caller knows to be cheap although its slot's other jobs are
+    /// not (a view whose picture is already cached): the fast lane's workers take it too, so it
+    /// never waits behind raw decodes that hold every other worker for seconds, and it is never
+    /// held back as background work.
+    pub fn submit_cheap(&mut self, slot: S, key: u64, priority: u32, job: Job<R>) {
+        self.submit_lane(slot, key, priority, false, true, job);
     }
 
     /// [`Self::submit`] for a job that need not wait for the job of its slot already running (an
@@ -229,10 +239,10 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
     /// render). It waits only for another overtaking job of its slot; a job submitted with
     /// [`Self::submit`] still waits for every job of its slot, this one included.
     pub fn submit_overtaking(&mut self, slot: S, key: u64, priority: u32, job: Job<R>) {
-        self.submit_lane(slot, key, priority, true, job);
+        self.submit_lane(slot, key, priority, true, false, job);
     }
 
-    fn submit_lane(&mut self, slot: S, key: u64, priority: u32, overtakes: bool, job: Job<R>) {
+    fn submit_lane(&mut self, slot: S, key: u64, priority: u32, overtakes: bool, cheap: bool, job: Job<R>) {
         if self.stopped {
             return; // nothing runs it any more
         }
@@ -241,7 +251,7 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
         let (lock, cv) = (&self.shared.queue, &self.shared.cv);
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         q.retain(|e| e.slot != slot);
-        q.push(Entry { slot, key, priority, seq: self.seq, overtakes, job });
+        q.push(Entry { slot, key, priority, seq: self.seq, overtakes, cheap, job });
         // (all: a fast-lane worker woken for a job it may not take would leave it waiting)
         cv.notify_all();
     }
@@ -313,7 +323,7 @@ fn take<S: PartialEq + Copy, R>(shared: &Shared<S, R>, wait: bool, fast_only: bo
         // (a slot with a job running waits for it: see `Shared::busy`)
         let best = {
             let busy = shared.busy.lock().unwrap_or_else(|e| e.into_inner());
-            let cheap = |e: &Entry<S, R>| shared.is_fast.is_some_and(|f| f(&e.slot));
+            let cheap = |e: &Entry<S, R>| e.cheap || shared.is_fast.is_some_and(|f| f(&e.slot));
             let (below, max) = *shared.background_cap.lock().unwrap_or_else(|e| e.into_inner());
             let room = shared.background_running.load(Ordering::Relaxed) < max;
             // (a cheap job is never held back as background work)

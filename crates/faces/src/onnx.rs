@@ -368,7 +368,8 @@ pub fn probe_reader<R: Read + Seek>(r: &mut R) -> Result<OnnxInfo> {
 
 /// Read an ONNX file's graph inputs and outputs.
 pub fn probe_path(path: &Path) -> Result<OnnxInfo> {
-    probe_reader(&mut io::BufReader::new(std::fs::File::open(path)?))
+    let (file, _) = lcc_readcap::open_read(path, lcc_readcap::Follow::Links).map_err(io::Error::from)?;
+    probe_reader(&mut io::BufReader::new(file))
 }
 
 #[cfg(test)]
@@ -505,5 +506,22 @@ pub(crate) mod tests {
             }
         }
         assert!(probe_reader(&mut Oversized).is_err());
+    }
+}
+
+#[cfg(test)]
+mod tests_hostile_reads {
+    use super::*;
+
+    #[test]
+    fn a_fifo_is_not_opened_to_be_probed() {
+        let dir = lcc_testkit::TempDir::new("lc-faces-probe-fifo");
+        let fifo = dir.join("model.onnx");
+        if !lcc_testkit::make_fifo(&fifo) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let got = lcc_testkit::within(10, move || probe_path(&fifo).map(|_| ())).expect("a FIFO must not be opened");
+        assert!(got.is_err());
     }
 }

@@ -12,12 +12,19 @@ use crate::{LccApp, Services};
 
 const SETTLE: Duration = Duration::from_secs(60);
 
+/// Twelve photos whose files are there but can't be read (a missing file would carry the missing-photo badge, which
+/// is a "!" of its own), with every thumbnail render held until the returned gate opens, and then failed (as an
+/// unreadable file's would): the cells are loading, then unreadable, at the test's say.
 fn app_with_held_thumbnails(view: ViewMode) -> (Headless, Rc<Cell<bool>>) {
     // (the photos have no source colour, so a background reader starts on them and `settle` waits for it)
     lcc_engine::sched::dont_wait_for_other_screens();
     let mut s = Session::new();
+    let dir = std::env::temp_dir().join(format!("lc-loading-cell-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
     for i in 0..12u64 {
-        let path = format!("/loading-cell-test/IMG_{i:03}.jpg");
+        let file = dir.join(format!("IMG_{i:03}.jpg"));
+        std::fs::write(&file, b"not a picture").unwrap();
+        let path = file.to_string_lossy().to_string();
         let p = Photo::new(PhotoId(i + 1), Source::File { path }, &format!("IMG_{i:03}.jpg"), "JPEG", 6000, 4000, "2026-01-01T00:00:00");
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }

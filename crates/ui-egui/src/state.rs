@@ -2417,6 +2417,10 @@ pub struct UiState {
     pub originals: crate::read_originals::OriginalsState,
     #[serde(skip)]
     pub status: String,
+    /// The last refused command's message and how many refusals there have been: the status line keeps such a
+    /// message for [`crate::module::REFUSAL_STATUS_SECS`], and a new identical one restarts that time.
+    #[serde(skip)]
+    pub status_refusal: (String, u64),
     #[serde(skip)]
     pub dialog: Option<Dialog>,
     /// A Settings section to bring into view once (`app.settings {section}`), e.g. `lensProfiles`.
@@ -2429,15 +2433,15 @@ pub struct UiState {
     #[serde(skip)]
     pub lens_pick_make: Option<String>,
     /// Develop ▸ Lens Corrections ▸ Vignetting Calibration: `vignettingCalibration.photo` for (photo, settings hash), so the panel
-    /// reads the raw's header once per change, not every frame.
+    /// reads the raw's header once per change, not every frame; `None` for a reply that was an error (told once).
     #[serde(skip)]
-    pub vignetting_calibration_info: Option<(lcc_catalog::PhotoId, u64, serde_json::Value)>,
+    pub vignetting_calibration_info: Option<(lcc_catalog::PhotoId, u64, Option<crate::panels::edit::CalibrationInfo>)>,
     /// The photo whose raw Create is measuring on a worker thread (its button waits meanwhile).
     #[serde(skip)]
     pub vignetting_calibration_creating: Option<lcc_catalog::PhotoId>,
     /// What the last Create said about its reference (`vignettingCalibration.create`'s result: exposure, fall-off), for that photo.
     #[serde(skip)]
-    pub vignetting_calibration_report: Option<(lcc_catalog::PhotoId, serde_json::Value)>,
+    pub vignetting_calibration_report: Option<(lcc_catalog::PhotoId, crate::panels::edit::CalibrationReport)>,
     /// A Borderline reference Create measured, kept while the Create Anyway question is open (confirming doesn't
     /// measure again).
     #[serde(skip)]
@@ -3619,6 +3623,7 @@ impl Default for UiState {
             rechecked_library: None,
             originals: Default::default(),
             status: String::new(),
+            status_refusal: (String::new(), 0),
             dialog: None,
             settings_section: None,
             whats_new_opens: 0,
@@ -3815,11 +3820,12 @@ impl UiState {
     }
 
     /// The panel to show when the tool panel on show closes: the one shown before it, or none
-    /// when the panel was hidden (Edit when nothing is known).
+    /// (Edit when nothing is known, or when the sidebar was hidden: a tool never leaves it hidden).
     pub fn leave_tool(&mut self) -> RightPanel {
         self.note_right();
+        // (a tool never closes into a hidden sidebar: only the sidebar's own key and menu item hide it)
         let back = self.tool_return.take().unwrap_or(RightPanel::Edit);
-        if back.is_tool() { RightPanel::Edit } else { back }
+        if back.is_tool() || back == RightPanel::None { RightPanel::Edit } else { back }
     }
 
     /// A right-panel section that folds by its title is folded shut.

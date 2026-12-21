@@ -3,11 +3,11 @@
 //! reads and writes are the same as Classic's and Modern's, which keep their own drawing.
 
 use egui::{Color32, Painter, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
-use lcc_develop::{ControlSpec, Mask, Section, Track};
+use lcc_develop::Mask;
 use serde_json::json;
 
 use super::look_rows::{self, Lay};
-use super::masking::{self, MASK_KINDS};
+use super::masking::{self, MaskKind};
 use crate::LccApp;
 use crate::icons::Icon;
 use crate::look::{self, Draw, Is, Mark, PLAIN, parts};
@@ -16,7 +16,8 @@ use crate::widgets::{register, slider};
 /// Create New Mask: the kinds of mask in three columns, the icon beside the name.
 pub(super) fn kinds(app: &mut LccApp, ui: &mut Ui, lay: Lay) {
     let g = lay.s.grid;
-    let n = MASK_KINDS.len();
+    let kinds: Vec<&MaskKind> = masking::offered().collect();
+    let n = kinds.len();
     let rows = n.div_ceil(3);
     let row = lay.row(ui, rows as f32 * g.control_h + g.step);
     let area = lay.whole(row);
@@ -24,14 +25,14 @@ pub(super) fn kinds(app: &mut LccApp, ui: &mut Ui, lay: Lay) {
     let counts: Vec<usize> = (0..rows).map(|r| (n - r * 3).min(3)).collect();
     let d = Draw::of(ui);
     let cells = d.joined(area, &counts);
-    let active: Vec<bool> = MASK_KINDS.iter().map(|(kind, _)| masking::kind_active(app, kind)).collect();
+    let active: Vec<bool> = kinds.iter().map(|k| masking::kind_active(app, k.id)).collect();
     let chosen = active.iter().position(|a| *a);
     let order = (0..cells.len()).filter(|i| Some(*i) != chosen).chain(chosen);
     for i in order {
-        let (Some(cell), Some((kind, label))) = (cells.get(i), MASK_KINDS.get(i)) else { continue };
+        let (Some(cell), Some(&&MaskKind { id: kind, tile: label, .. })) = (cells.get(i), kinds.get(i)) else { continue };
         let on = active.get(i).copied().unwrap_or(false);
         let label = crate::i18n::tr(label);
-        let resp = ui.interact(cell.content, ui.id().with(("maskKind", *kind)), Sense::click());
+        let resp = ui.interact(cell.content, ui.id().with(("maskKind", kind)), Sense::click());
         crate::widgets::announce_selected(&resp, label.to_string(), on);
         register(ui.ctx(), format!("maskNew:{kind}"), cell.content);
         register(ui.ctx(), format!("maskNewLabel:{kind}"), cell.content.shrink2(vec2(g.pad, 0.0)));
@@ -44,7 +45,7 @@ pub(super) fn kinds(app: &mut LccApp, ui: &mut Ui, lay: Lay) {
 
 /// The key that opens the list of kinds for a mask of its own.
 fn new_menu(app: &mut LccApp, ui: &mut Ui) {
-    for (kind, label) in MASK_KINDS {
+    for MaskKind { id: kind, tile: label, .. } in masking::offered().copied() {
         let r = ui.button(crate::i18n::tr(label));
         register(ui.ctx(), format!("maskNewMenu:{kind}"), r.rect);
         if r.clicked() {
@@ -91,7 +92,7 @@ pub(super) fn action_row(app: &mut LccApp, ui: &mut Ui, lay: Lay, m: Option<&Mas
             }
             _ => {
                 if resp.clicked() {
-                    let _ = app.run("mask.invert", json!({}));
+                    app.run_reported(ui.ctx(), "mask.invert", json!({}));
                 }
             }
         }
@@ -101,21 +102,10 @@ pub(super) fn action_row(app: &mut LccApp, ui: &mut Ui, lay: Lay, m: Option<&Mas
 /// Refine Edges and Feather of the chosen mask.
 pub(super) fn refine_card(app: &mut LccApp, ui: &mut Ui, m: &Mask) {
     look_rows::card(ui, None, |ui| {
-        let refine = ControlSpec {
-            id: "refine",
-            label: "Refine Edges",
-            section: Section::Light,
-            min: 0.0,
-            max: 100.0,
-            default: 0.0,
-            step: 1.0,
-            decimals: 0,
-            track: Track::Plain,
-            shade: lcc_develop::Shade::Plain,
-        };
+        let refine = masking::REFINE_EDGES;
         let out = slider(ui, &refine, m.refine, true, None);
         super::edit::apply_slider_out(app, &refine, out, |app, v| app.run("mask.refine", json!({"value": v})));
-        let feather = ControlSpec { id: "maskFeather", label: "Feather", ..refine };
+        let feather = masking::FEATHER;
         let out = slider(ui, &feather, m.feather, true, None);
         super::edit::apply_slider_out(app, &feather, out, |app, v| app.run("mask.feather", json!({"value": v})));
     });
@@ -136,18 +126,13 @@ pub(super) fn overlay_card(app: &mut LccApp, ui: &mut Ui, lay: Lay, shown: Optio
         register(ui.ctx(), "maskOverlay", r.rect);
         register(ui.ctx(), "icon:maskOverlayOn", r.rect);
         if r.clicked() {
-            let _ = app.run("view.maskOverlay", json!({"show": on}));
+            app.run_reported(ui.ctx(), "view.maskOverlay", json!({"show": on}));
         }
         let w = 3.0 * g.form_row;
         let keys = Rect::from_min_size(pos2(ctl.left() + lay.cols.track_w - w, line.top()), vec2(w, g.control_h));
         let [cr, cg, cb] = app.ui.mask_overlay_color;
         let all = app.ui.mask_overlay_all;
-        let all_mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
-        let all_base = crate::i18n::tr("Show all overlays");
-        let all_tip = match crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "view.maskOverlayAll") {
-            Some(sc) => format!("{all_base} ({})", crate::menubar::shortcut_text(sc, all_mac)),
-            None => all_base.to_string(),
-        };
+        let all_tip = masking::overlay_all_tip(app, ui.ctx().os() == egui::os::OperatingSystem::Mac);
         let marks = [
             Mark::Chip(Color32::from_rgb(cr, cg, cb), crate::i18n::tr("Overlay Color and Opacity")),
             Mark::Icon(Icon::Stack, &all_tip),
@@ -164,7 +149,7 @@ pub(super) fn overlay_card(app: &mut LccApp, ui: &mut Ui, lay: Lay, shown: Optio
                 1 => {
                     register(ui.ctx(), "icon:maskOverlayAll", resp.rect);
                     if resp.clicked() {
-                        let _ = app.run("view.maskOverlayAll", json!({}));
+                        app.run_reported(ui.ctx(), "view.maskOverlayAll", json!({}));
                     }
                 }
                 _ => {
@@ -216,22 +201,7 @@ pub(super) fn brush_pair(app: &mut LccApp, ui: &mut Ui, lay: Lay, erasing: bool)
     // what serves both
     look_rows::card(ui, None, |ui| {
         let set = app.ui.brush_set(erasing);
-        let spec = ControlSpec {
-            id: "ui.brushDensity",
-            label: "Density",
-            section: Section::Light,
-            min: 0.0,
-            max: 100.0,
-            default: 0.0,
-            step: 1.0,
-            decimals: 0,
-            track: Track::Plain,
-            shade: lcc_develop::Shade::Plain,
-        };
-        let out = slider(ui, &spec, f64::from(set.density), true, None);
-        if let Some(v) = out.value {
-            app.ui.set_brush_set(erasing, crate::state::BrushPreset { density: v as f32, ..set });
-        }
+        masking::brush_row(app, ui, &masking::BRUSH_DENSITY, masking::BRUSH_DENSITY.id, erasing);
         if set.auto_mask {
             masking::auto_range_slider(app, ui);
         }
@@ -274,76 +244,31 @@ fn brush_half(app: &mut LccApp, ui: &mut Ui, side_erase: bool, erasing: bool) {
             let resps = lay.keys(ui, slots, &[&marks], &["brushA", "brushB"], Some(usize::from(app.ui.brush_slot.min(1))), &|_| true);
             for (slot, r) in resps.iter().enumerate() {
                 if r.clicked() && usize::from(app.ui.brush_slot) != slot {
-                    let _ = app.run("brush.preset", json!({"slot": if slot == 0 { "a" } else { "b" }}));
+                    app.run_reported(ui.ctx(), "brush.preset", json!({"slot": if slot == 0 { "a" } else { "b" }}));
                 }
             }
         }
         let set = app.ui.brush_set(side_erase);
-        let rows: [(&str, &str, f64, f64, f64); 3] = [
-            (
-                if in_use {
-                    "ui.brushSize"
-                } else if side_erase {
-                    "ui.brushSizeErase"
-                } else {
-                    "ui.brushSizePaint"
-                },
-                "Size",
-                1.0,
-                100.0,
-                f64::from(set.size),
-            ),
-            (
-                if in_use {
-                    "ui.brushFeather"
-                } else if side_erase {
-                    "ui.brushFeatherErase"
-                } else {
-                    "ui.brushFeatherPaint"
-                },
-                "Feather",
-                0.0,
-                100.0,
-                f64::from(set.feather),
-            ),
-            (
-                if in_use {
-                    "ui.brushFlow"
-                } else if side_erase {
-                    "ui.brushFlowErase"
-                } else {
-                    "ui.brushFlowPaint"
-                },
-                "Flow",
-                1.0,
-                100.0,
-                f64::from(set.flow),
-            ),
+        // (the half in use keeps the ids the sliders always had; the other side's have its name)
+        let rows = [
+            (&masking::BRUSH_SIZE, ["ui.brushSize", "ui.brushSizeErase", "ui.brushSizePaint"]),
+            (&masking::BRUSH_FEATHER, ["ui.brushFeather", "ui.brushFeatherErase", "ui.brushFeatherPaint"]),
+            (&masking::BRUSH_FLOW, ["ui.brushFlow", "ui.brushFlowErase", "ui.brushFlowPaint"]),
         ];
-        for (n, (id, label, min, max, v)) in rows.into_iter().enumerate() {
-            let spec = ControlSpec {
-                id,
-                label,
-                section: Section::Light,
-                min,
-                max,
-                default: min,
-                step: 1.0,
-                decimals: 0,
-                track: Track::Plain,
-                shade: lcc_develop::Shade::Plain,
-            };
-            let out = slider(ui, &spec, v, true, None);
-            if let Some(v) = out.value {
-                let mut s = app.ui.brush_set(side_erase);
-                let v = v as f32;
-                match n {
-                    0 => s.size = v,
-                    1 => s.feather = v,
-                    _ => s.flow = v,
-                }
-                app.ui.set_brush_set(side_erase, s);
-            }
+        for (row, [used, erase, paint]) in rows {
+            masking::brush_row(
+                app,
+                ui,
+                row,
+                if in_use {
+                    used
+                } else if side_erase {
+                    erase
+                } else {
+                    paint
+                },
+                side_erase,
+            );
         }
         // painting and erasing each keep their own
         let line = lay.line(ui);

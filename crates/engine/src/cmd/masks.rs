@@ -14,6 +14,29 @@ use crate::{Result, Session};
 /// Cap color-range samples: render cost is pixels * samples (automation could pass hundreds).
 const MAX_COLOR_RANGE_SAMPLES: usize = 64;
 
+/// `v` as a fraction of a range (0..1); a number that is not one (NaN, infinity) is 0.
+fn unit(v: f64) -> f64 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// A luminance or depth range's ends and feathers inside 0..1 (their order is left as the handles put it: a drag may
+/// carry one handle past the other).
+fn clamp_range_shape(shape: &mut MaskShape) {
+    match shape {
+        MaskShape::LuminanceRange { lo, hi, lo_feather, hi_feather } => {
+            for v in [lo, hi, lo_feather, hi_feather] {
+                *v = unit(*v);
+            }
+        }
+        MaskShape::DepthRange { lo, hi, feather } => {
+            for v in [lo, hi, feather] {
+                *v = unit(*v);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn cap_color_range_samples(shape: &mut MaskShape) {
     if let MaskShape::ColorRange { samples, .. } = shape {
         samples.truncate(MAX_COLOR_RANGE_SAMPLES);
@@ -38,12 +61,11 @@ pub(crate) fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
         "sky" => MaskShape::Sky,
         "subject" => MaskShape::Subject,
         "background" => MaskShape::Background,
-        "luminanceRange" => MaskShape::LuminanceRange {
-            lo: f64_or(p, "lo", 0.6),
-            hi: f64_or(p, "hi", 1.0),
-            lo_feather: f64_or(p, "loFeather", 0.1),
-            hi_feather: f64_or(p, "hiFeather", 0.1),
-        },
+        "luminanceRange" => {
+            // (their order is left as given: a drag may carry one handle past the other)
+            let (lo, hi) = (unit(f64_or(p, "lo", 0.6)), unit(f64_or(p, "hi", 1.0)));
+            MaskShape::LuminanceRange { lo, hi, lo_feather: unit(f64_or(p, "loFeather", 0.1)), hi_feather: unit(f64_or(p, "hiFeather", 0.1)) }
+        }
         "depthRange" => {
             let lo = f64_or(p, "lo", 0.0).clamp(0.0, 1.0);
             let hi = f64_or(p, "hi", 0.35).clamp(0.0, 1.0);
@@ -770,6 +792,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 let want = mask_id_param(p, "mask.brushStroke")?.or(s.active_mask);
                 // (the next-mask settings are used up only when a new mask is made)
                 let exists = want.is_some_and(|m| s.active().and_then(|id| s.develop_of(id)).is_some_and(|d| d.masks.iter().any(|x| x.id == m)));
+                // a stroke that would make a mask past the limit is refused (before the next-mask settings are used up): the
+                // catalog would otherwise cut the new mask while the selection pointed at it
+                if !exists && s.active().and_then(|id| s.develop_of(id)).is_some_and(|d| d.masks.len() >= MAX_MASKS) {
+                    return Err(bad("mask.brushStroke", format!("a photo holds at most {MAX_MASKS} masks")));
+                }
                 let adjust = if exists { LocalAdjustments::default() } else { super::mask_effects::new_mask_adjust(s, "brush") };
                 // the Brush component armed on the photo: strokes and erasing go into THAT one (its
                 // own Add or Subtract); a component that isn't a Brush, or isn't there, is refused
@@ -833,6 +860,9 @@ pub fn specs() -> Vec<CommandSpec> {
                             _ => strokes.append(&mut new),
                         }
                     } else {
+                        if m.components.len() >= MAX_MASK_COMPONENTS {
+                            return Err(bad("mask.brushStroke", format!("a mask holds at most {MAX_MASK_COMPONENTS} parts")));
+                        }
                         m.components.push(MaskComponent {
                             anchor: None,
                             name: None,
@@ -853,6 +883,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let mut shape: MaskShape =
                 serde_json::from_value(p.get("shape").cloned().unwrap_or_default()).map_err(|e| bad("mask.update", e.to_string()))?;
             cap_color_range_samples(&mut shape);
+            clamp_range_shape(&mut shape);
             let comp = super::index_opt(p, "component", "mask.update")?.unwrap_or(0);
             let mid = mask_id(p, s.active_mask, "mask.update")?;
             masks_edit(s, "mask.update", "Edit Mask", |masks, _| {
@@ -1757,6 +1788,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 let label = if invert { "Duplicate and Invert Mask" } else { "Duplicate Mask" };
                 masks_edit(s, "mask.duplicate", label, |masks, active| {
                     let i = find(masks, mid, "mask.duplicate")?;
+                    // (the catalog cuts a list past the limit from its end: the copy would push the LAST mask out unseen)
+                    if masks.len() >= MAX_MASKS {
+                        return Err(bad("mask.duplicate", format!("a photo holds at most {MAX_MASKS} masks")));
+                    }
                     let mut m = masks[i].clone();
                     m.id = next;
                     // (the copy is a mask of its own: sharing the original's link would make an edit or a delete of
@@ -1806,6 +1841,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         "op" => comp.op = op.ok_or_else(|| bad(c, "missing op"))?,
                         "duplicate" => {
                             let copy = comp.clone();
+                            if comps.len() >= MAX_MASK_COMPONENTS {
+                                return Err(bad(c, format!("a mask holds at most {MAX_MASK_COMPONENTS} parts")));
+                            }
                             comps.insert(k + 1, copy);
                         }
                         _ => {

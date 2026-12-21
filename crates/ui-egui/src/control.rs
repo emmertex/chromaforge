@@ -112,9 +112,11 @@ pub fn all_commands(app: &LccApp) -> Value {
         let mut entry = json!({"id": id, "label": label, "shortcut": sc, "menu": [menu], "enabled": crate::menus::ui_enabled(app, id), "ui": true});
         // the Slideshow module's commands say what they take, as the engine's own commands do
         // and so do the Choose… buttons' commands
-        if let (Some(params), Some(o)) =
-            (crate::slideshow_show::params_doc(id).or_else(|| crate::choose::params_doc(id).map(str::to_string)), entry.as_object_mut())
-        {
+        if let (Some(params), Some(o)) = (
+            crate::slideshow_show::params_doc(id)
+                .or_else(|| crate::choose::params_doc(id).or_else(|| crate::menus::params_doc(id)).map(str::to_string)),
+            entry.as_object_mut(),
+        ) {
             o.insert("params".into(), json!(params));
         }
         v.push(entry);
@@ -152,7 +154,7 @@ pub fn inspect(app: &LccApp, ctx: &egui::Context) -> Value {
     let frame_gaps = json!({"hostFrameMs": app.perf.host_frame_ms, "gapMs": app.perf.gap_ms, "maxGapMs": app.perf.max_gap_ms, "maxGapHostMs": app.perf.max_gap_host_ms});
     // the window's focus/visibility changes and their UI-thread time (issue #1188)
     let focus = json!({"count": app.focus_watch.changes, "lastMs": app.focus_watch.last_ms, "worstMs": app.focus_watch.worst_ms});
-    json!({
+    let mut v = json!({
         "ui": serde_json::to_value(&app.ui).unwrap_or_default(),
         "window": [r.width(), r.height()],
         "pixelsPerPoint": ctx.pixels_per_point(),
@@ -200,7 +202,12 @@ pub fn inspect(app: &LccApp, ctx: &egui::Context) -> Value {
         "fileDialogs": app.pending_picks.iter().map(|p| p.command.clone()).collect::<Vec<_>>(),
         "memory": memory(app),
         "windowFocus": focus,
-    })
+    });
+    // (outside the macro: the object is at its recursion limit)
+    if let Some(perf) = v.get_mut("perf").and_then(Value::as_object_mut) {
+        perf.insert("thumbFirst".into(), serde_json::to_value(app.thumb_first.summary()).unwrap_or_default());
+    }
+    v
 }
 
 /// Bytes held by the engine's caches and the renderer's (`ui.inspect` → `memory`).
@@ -399,6 +406,14 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
             ok(brand_filled(tree))
         }
         "ui.inspect" => ok(inspect(app, ctx)),
+        // grid and filmstrip cells' time to first pixels since the last reset ([`crate::thumb_first`])
+        "ui.thumbFirst" => {
+            let summary = app.thumb_first.summary();
+            if p.get("reset").and_then(Value::as_bool).unwrap_or(false) {
+                app.thumb_first.reset();
+            }
+            ok(serde_json::to_value(summary).unwrap_or_default())
+        }
         "ui.widgets" => {
             let filter = s("filter").unwrap_or("");
             ok(Value::Array(

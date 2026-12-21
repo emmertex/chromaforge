@@ -92,6 +92,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("ui.dock.reset", "Reset Panel Layout", None, "Window>Panels"),
     // {title, hint?, value?, command, params?, key}: asks for one line of text, then runs `command`
     ("ui.prompt", "Ask for a Name", None, ""),
+    // {id, value}: an interface value (a brush, overlay, Remove or spots slider; `params_doc`), the one command those sliders
+    // run; not document state, so not an Undo step. (Not the control channel's `ui.set` request, which takes a whole state.)
+    ("ui.set", "Set Interface Value", None, ""),
     // re-reads midi.toml, so a controller map can be edited without restarting
     ("midi.reload", "Reload MIDI Map", None, ""),
     ("view.photoGrid", "Photo Grid", None, "View"),
@@ -436,6 +439,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("file.backupLibrary", "Back Up Catalog…", None, "File>Catalog"),
     ("file.restoreLibrary", "Restore Catalog from Backup…", None, "File>Catalog"),
     ("photo.locate", "Locate Missing File…", None, ""),
+    // {id?, wait?}: looks for the photo's file near where the rest of the library is now (Auto Locate This Photo)
+    ("photo.autoLocate", "Auto Locate This Photo", None, ""),
     ("dialog.saveMetadataPreset", "Save Metadata Preset…", None, ""),
     // the keywords ⇧K adds or removes, typed with commas between them
     ("dialog.keywordShortcut", "Set Keyword Shortcut…", Some("Cmd+Alt+Shift+K"), ""),
@@ -569,6 +574,11 @@ fn panel(app: &mut LccApp, ctx: &egui::Context, p: RightPanel, name: &str) {
         app.ui.right = match before {
             // a tool opened from another tool closes back to the panel under both
             Some(before) if p.is_tool() && before.is_tool() => app.ui.leave_tool(),
+            // a tool opened with the sidebar hidden leaves it shown, on the sliders panel
+            Some(RightPanel::None) if p.is_tool() => {
+                app.ui.tool_return = None;
+                RightPanel::Edit
+            }
             Some(before) => {
                 app.ui.tool_return = None;
                 before
@@ -832,6 +842,39 @@ fn color_mixer_layout(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"tab": tab, "adjust": app.ui.mixer_adjust, "group": app.ui.mixer_group, "band": app.ui.mixer_mode}))
 }
 
+/// The Edit section `section.<name>` opens: the section of that name, and for the older `section.color` (kept for scripts;
+/// Color is part of the Basic section, which has the id `light`) the one that holds Color, so the command shows something.
+fn edit_section_of(name: &str) -> &str {
+    if name == "color" { "light" } else { name }
+}
+
+/// What the interface commands take, for the command list (`control::all_commands`).
+pub fn params_doc(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "ui.set" => {
+            "{id: ui.brushSize | ui.brushFeather | ui.brushFlow | ui.brushDensity | ui.brushAutoRange | ui.maskOverlayOpacity | ui.spotsThreshold | ui.removeSize | ui.removeFeather | ui.removeOpacity | ui.zoom, value: a number}: moves that interface value (the brush's of the Masking panel, the mask overlay's opacity, Remove's, the zoom in percent), held to its range, as dragging its slider does. Not document state: no Undo step → {id, value: where it is now}"
+        }
+        _ => return None,
+    })
+}
+
+/// `ui.set {id, value}`: puts one interface value (a slider of a panel that is not part of the photo's settings) at `value`,
+/// held to the range its slider has. The same write the sliders make themselves ([`crate::surface::set_ui_value`]), so it can
+/// be driven from a script, MCP or the command palette. No Undo step: nothing a photo's history holds changes.
+fn set_interface_value(app: &mut LccApp, p: &Value) -> Result<Value, String> {
+    let id = p.get("id").and_then(Value::as_str).ok_or("ui.set: missing `id` (an interface value such as ui.brushSize)")?;
+    let known = lcc_surface::targets::target_spec(id).filter(|t| t.kind == lcc_surface::targets::TargetKind::Ui);
+    if known.is_none() {
+        let all: Vec<String> =
+            lcc_surface::targets::all_targets().into_iter().filter(|t| t.kind == lcc_surface::targets::TargetKind::Ui).map(|t| t.id).collect();
+        return Err(format!("ui.set: {id:?} is not an interface value ({})", all.join(", ")));
+    }
+    let value =
+        p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| format!("ui.set: `value` must be a number for {id}"))?;
+    crate::surface::set_ui_value(app, id, value);
+    Ok(json!({"id": id, "value": crate::surface::value(app, id)}))
+}
+
 /// `ui.prompt {title, hint?, value?, command, params?, key}`: the menu-callable way to ask for one
 /// line of text. Opens the name prompt (`Dialog::TextPrompt`) titled `title` (greyed `hint` when
 /// empty, `value` pre-filled); OK runs `command` with `{...params, <key>: <the text, trimmed>}`.
@@ -910,6 +953,9 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
     }
     if id == "ui.prompt" {
         return Some(prompt_command(app, p));
+    }
+    if id == "ui.set" {
+        return Some(set_interface_value(app, p));
     }
     #[cfg(not(target_arch = "wasm32"))]
     if id == lcc_engine::lightroom_publish::COMMAND {
@@ -2362,7 +2408,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             if !UI_COMMANDS.iter().any(|c| c.0 == s) {
                 return Err(format!("{s}: no such Edit section"));
             }
-            crate::module::run_section(app, &s["section.".len()..], solo == Some(true));
+            // Color, split into Color Mixer, Color Grading and the rest, is the Basic section's Color part: it opens that
+            crate::module::run_section(app, edit_section_of(&s["section.".len()..]), solo == Some(true));
             Ok(Value::Null)
         }),
         s if s.starts_with("tool.") => {
@@ -2637,7 +2684,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 (Ok(k), Ok(o)) => (k.to_string(), o.to_string()),
                 (Err(e), _) | (_, Err(e)) => return Some(Err(format!("mask.startComponent: {e}"))),
             };
-            if !crate::panels::masking::MASK_KINDS.iter().any(|(k, _)| *k == kind) {
+            if !crate::panels::masking::kind_offered(&kind) {
                 return Some(Err(format!("mask.startComponent: unknown mask kind `{kind}`")));
             }
             if app.session.active_mask.is_none() {
@@ -3408,6 +3455,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
             r
         }
+        "photo.autoLocate" => crate::auto_locate::run(app, p),
         "photo.locate" => {
             let Some(id) = app.session.active() else { return Some(Err("no photo selected".into())) };
             let path = match p.get("path").and_then(Value::as_str) {

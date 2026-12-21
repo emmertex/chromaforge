@@ -544,7 +544,7 @@ fn shift_wheel_feather(app: &mut LccApp, ui: &egui::Ui, is_brush: bool) -> bool 
         let MaskShape::Radial { center, rx, ry, angle, feather, invert } = shape else { return false };
         let feather = (feather + f64::from(step)).clamp(0.0, 100.0);
         let shape = MaskShape::Radial { center, rx, ry, angle, feather, invert };
-        let _ = app.run("mask.update", json!({"id": mask, "component": comp, "shape": shape}));
+        app.run_reported(ui.ctx(), "mask.update", json!({"id": mask, "component": comp, "shape": shape}));
     } else {
         return false;
     }
@@ -1624,8 +1624,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     // (nor while a cell on screen waits for its first picture: those come before anything bigger;
     // nor while the user's own work runs, an export above all)
     // (nor while the photographer paints: only the photo on screen renders, OneSlips NOTES-1028 note 29)
+    // (nor while Auto Sync carries edits to the photos around: they are prepared once the edits pause)
     if !interacting
         && !app.paint_hold
+        && !app.sync_hold
         && !app.renderer.is_pending(Slot::Main)
         && app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id)
         && !app.pictures_busy(app.renderer.frame())
@@ -1759,7 +1761,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         let q = cheapest_first(app, id, q, want.max(8), !crop_tool, settling);
         app.renderer.request_quick(Slot::Preview, q, 110);
     }
-    if !interacting && let Some(i) = here {
+    if !interacting
+        && !app.sync_hold
+        && let Some(i) = here
+    {
         look_ahead(app, &ids, i, want.max(8), !crop_tool);
     }
     // (held \ peeks only while the main window has the keys: not behind a window that waits over
@@ -2250,7 +2255,9 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     if !guided && !matches!(right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye) {
         general_cursor(app, ui, &resp, img_rect, main_area);
     }
-    if !navigating {
+    // (the White Balance Selector's wheel steps its sample size, not the view: its loupe is drawn on those frames too,
+    // so the grid shows the new size at once instead of vanishing for a frame on each notch)
+    if !navigating || app.ui.tool == "wbPicker" {
         match right {
             RightPanel::Crop => crop_overlay(app, ui, &resp, &map, &frame, &d, id),
             // the Transform section's Guided Upright: the guides over the Edit panel, no crop box
@@ -2304,13 +2311,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     {
         let over = img_rect.intersect(canvas);
         if ai_progress(ui, if over.is_positive() { over } else { canvas }, &what) {
-            let r = if m.components.len() <= 1 {
-                app.run("mask.delete", json!({"id": m.id}))
+            if m.components.len() <= 1 {
+                app.run_reported(ui.ctx(), "mask.delete", json!({"id": m.id}));
             } else {
-                app.run("mask.component", json!({"id": m.id, "component": comp, "action": "delete"}))
-            };
-            if let Err(e) = r {
-                app.toast_error(ui.ctx(), e);
+                crate::panels::masking::delete_component(app, ui.ctx(), m.id, comp);
             }
         }
     }
@@ -3791,6 +3795,7 @@ pub(crate) fn adjusting(app: &LccApp) -> bool {
 /// Slider ids that change what the tool graphics show rather than the photo's look.
 fn shapes_graphics(id: &str) -> bool {
     matches!(id, "refine" | "smoothness" | "edge" | "feather" | "maskFeather" | "ui.removeSize" | "ui.removeFeather")
+        || id == crate::panels::masking::RANGE_DRAG
         || id.starts_with("geometry.")
         || id.starts_with("crop.")
 }
@@ -4942,12 +4947,12 @@ fn finish_brush_gesture(app: &mut LccApp, resp: &egui::Response, map: &CanvasMap
     let shift = resp.ctx.input(|i| i.modifiers.shift);
     let connect = shift && resp.clicked() && points.len() == 1;
     let params = brush_params(app, d, &points, &pressure, &erase, sent, connect, f64::from(map.per_long()));
-    let made = app.run("mask.brushStroke", params);
+    let made = app.run_reported(&resp.ctx, "mask.brushStroke", params);
     if sent > 0 {
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.run_reported(&resp.ctx, "develop.endInteraction", json!({}));
     }
     // the first stroke of a tool armed for a new mask made it: the brush paints on into it
-    if made.is_ok() && app.ui.mask_new.take().is_some() {
+    if made.is_some() && app.ui.mask_new.take().is_some() {
         app.ui.active_mask_component = Some(0);
     }
     if erase.last().copied().unwrap_or(app.ui.brush_erase) {
@@ -5242,9 +5247,7 @@ fn color_range_pick(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, map:
     {
         let n = map.norm(q);
         let add = ui.input(|i| i.modifiers.shift);
-        if let Err(e) = app.run("mask.sampleColor", json!({"x": n.x, "y": n.y, "add": add})) {
-            app.toast_error(ui.ctx(), e);
-        }
+        app.run_reported(ui.ctx(), "mask.sampleColor", json!({"x": n.x, "y": n.y, "add": add}));
     }
 }
 
@@ -5457,9 +5460,9 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     if let Some((mid, ci)) = pin_press
         && Some(mid) != active
         && app.ui.tool != "brush"
-        && (app.ui.mask_new.is_some() || matches!(app.ui.tool.as_str(), "linear" | "radial" | "path" | "lasso" | "colorRange" | "lumRange"))
+        && (app.ui.mask_new.is_some() || crate::panels::masking::pin_press_puts_away(&app.ui.tool))
     {
-        let _ = app.run("mask.select", json!({"id": mid}));
+        app.run_reported(ui.ctx(), "mask.select", json!({"id": mid}));
         app.ui.active_mask_component = Some(ci);
         crate::panels::masking::disarm(app);
     }
@@ -5486,7 +5489,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             let dy = -resp.drag_delta().y;
             if dy != 0.0 {
                 let n = map.norm(q - resp.drag_delta());
-                let _ = app.run("mask.mixerTargeted", json!({"target": group, "x": n.x, "y": n.y, "delta": f64::from(dy) * 0.5}));
+                app.run_reported(ui.ctx(), "mask.mixerTargeted", json!({"target": group, "x": n.x, "y": n.y, "delta": f64::from(dy) * 0.5}));
             }
         }
         return;
@@ -5501,7 +5504,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             && let Some(q) = resp.interact_pointer_pos()
         {
             let n = map.norm(q);
-            if let Ok(r) = app.run("mask.pointColorPick", json!({"x": n.x, "y": n.y})) {
+            if let Some(r) = app.run_reported(ui.ctx(), "mask.pointColorPick", json!({"x": n.x, "y": n.y})) {
                 app.ui.mask_point_color = r.field("index").as_u64().unwrap_or(0) as usize;
             }
             app.ui.tool.clear();
@@ -5525,9 +5528,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             && let Some(q) = resp.interact_pointer_pos()
         {
             let n = map.norm(q);
-            if let Err(e) = app.run("mask.recolorPick", json!({"x": n.x, "y": n.y, "target": target})) {
-                app.toast_error(ui.ctx(), e);
-            }
+            app.run_reported(ui.ctx(), "mask.recolorPick", json!({"x": n.x, "y": n.y, "target": target}));
             app.ui.tool.clear();
         }
         return;
@@ -5544,7 +5545,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             Ok(_) => {
                 app.ui.mask_new = None;
                 // (a Luminance Range's picker is `lumRange`: the click that made the mask goes on to pick the range)
-                app.ui.tool = if kind == "luminanceRange" { "lumRange".into() } else { kind };
+                app.ui.tool = if kind == crate::panels::masking::LUM_ARM { crate::panels::masking::LUM_PICK.into() } else { kind };
                 app.ui.active_mask_component = Some(0);
             }
             Err(e) => {
@@ -5563,7 +5564,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         return;
     }
     // the Luminance Range picker
-    if app.ui.tool == "lumRange" && !pin_press && !((resp.clicked() || resp.drag_started()) && !press_on_photo(ui, resp, map)) {
+    if crate::panels::masking::lum_picking(app) && !pin_press && !((resp.clicked() || resp.drag_started()) && !press_on_photo(ui, resp, map)) {
         if let Some(q) = resp.hover_pos() {
             crate::eyedropper::show(ui.ctx(), q);
         }
@@ -5598,7 +5599,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         {
             if let Some(mid) = other_pin_at(&grips, app.session.active_mask, q) {
                 app.ui.mask_new = None;
-                let _ = app.run("mask.select", json!({"id": mid}));
+                app.run_reported(ui.ctx(), "mask.select", json!({"id": mid}));
                 let has_object =
                     d.masks.iter().find(|m| m.id == mid).is_some_and(|m| m.components.iter().any(|c| matches!(c.shape, MaskShape::Object { .. })));
                 if !has_object {
@@ -5671,7 +5672,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             && let Some((mid, ci)) = pin_target(q)
         {
             if app.session.active_mask != Some(mid) {
-                let _ = app.run("mask.select", json!({"id": mid}));
+                app.run_reported(ui.ctx(), "mask.select", json!({"id": mid}));
             }
             app.brush_live = None;
             app.ui.active_mask_component = Some(ci);
@@ -5682,7 +5683,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                 app.ui.tool.clear();
             }
             if resp.drag_started() && d.masks.iter().find(|m| m.id == mid).and_then(|m| m.components.get(ci)).is_some() {
-                let _ = app.run("develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
+                app.run_reported(ui.ctx(), "develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
                 if let Some(original_shape) = current_shape(app, mid, ci)
                     .or_else(|| d.masks.iter().find(|m| m.id == mid).and_then(|m| m.components.get(ci)).map(|c| c.shape.clone()))
                 {
@@ -5697,7 +5698,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                         let dn = Point::new(n.x - n0.x, n.y - n0.y);
                         let alt = ui.input(|i| i.modifiers.alt);
                         let new_shape = moved_shape(&original_shape, 0, dn, n, map, alt);
-                        let _ = app.run("mask.update", json!({"id": mid, "component": ci, "shape": new_shape}));
+                        app.run_reported(ui.ctx(), "mask.update", json!({"id": mid, "component": ci, "shape": new_shape}));
                     }
                 }
             }
@@ -5752,11 +5753,11 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         {
             let (points, pressure, erase, sent) = (points.clone(), pressure.clone(), erase.clone(), *sent);
             if sent == 0 {
-                let _ = app.run("develop.beginInteraction", json!({"label": "Brush"}));
+                app.run_reported(ui.ctx(), "develop.beginInteraction", json!({"label": "Brush"}));
             }
             let params = brush_params(app, d, &points, &pressure, &erase, sent, false, long);
             let n = params.field("runs").as_array().map_or(1, Vec::len);
-            if app.run("mask.brushStroke", params).is_ok()
+            if app.run_reported(ui.ctx(), "mask.brushStroke", params).is_some()
                 && let Some(Gesture::Brush { sent, .. }) = &mut app.gesture
             {
                 *sent = n;
@@ -5859,7 +5860,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     let clicked_grip = resp.clicked().then(|| resp.interact_pointer_pos().and_then(hit)).flatten();
     if let Some((mid, ci, ..)) = clicked_grip {
         if Some(mid) != active {
-            let _ = app.run("mask.select", json!({"id": mid}));
+            app.run_reported(ui.ctx(), "mask.select", json!({"id": mid}));
         }
         app.ui.active_mask_component = Some(ci);
     }
@@ -5880,10 +5881,10 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             && d.masks.iter().find(|m| m.id == mask).and_then(|m| m.components.get(comp)).is_some()
         {
             if Some(mask) != active {
-                let _ = app.run("mask.select", json!({"id": mask}));
+                app.run_reported(ui.ctx(), "mask.select", json!({"id": mask}));
             }
             app.ui.active_mask_component = Some(comp);
-            let _ = app.run("develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
+            app.run_reported(ui.ctx(), "develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
             // (read after it begins: an old mask is on the photo from then on, in its coordinates)
             if let Some(original_shape) = current_shape(app, mask, comp)
                 .or_else(|| d.masks.iter().find(|m| m.id == mask).and_then(|m| m.components.get(comp)).map(|c| c.shape.clone()))
@@ -5922,11 +5923,11 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         let dn = Point::new(n.x - n0.x, n.y - n0.y);
         let alt = ui.input(|i| i.modifiers.alt);
         let new_shape = moved_shape(&original_shape, handle, dn, n, map, alt);
-        let _ = app.run("mask.update", json!({"id": mask, "component": comp, "shape": new_shape}));
+        app.run_reported(ui.ctx(), "mask.update", json!({"id": mask, "component": comp, "shape": new_shape}));
     }
     if resp.drag_stopped() && matches!(app.gesture, Some(Gesture::MaskHandle { .. })) {
         app.gesture = None;
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.run_reported(ui.ctx(), "develop.endInteraction", json!({}));
     }
 }
 
@@ -5976,7 +5977,7 @@ fn draw_new_gradient(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, map
         } else {
             json!({"kind": kind, "center": [n.x, n.y]})
         };
-        if app.run("mask.add", params).is_ok() {
+        if app.run_reported(ui.ctx(), "mask.add", params).is_some() {
             app.ui.mask_new = None;
             app.ui.active_mask_component = Some(0);
         }
@@ -5992,17 +5993,17 @@ fn draw_new_gradient(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, map
         } else {
             json!({"kind": kind, "center": [o.x, o.y], "rx": 0.005, "ry": 0.005})
         };
-        let _ = app.run("develop.beginInteraction", json!({"label": "Add Mask"}));
-        match app.run("mask.add", params) {
-            Ok(_) => {
+        app.run_reported(ui.ctx(), "develop.beginInteraction", json!({"label": "Add Mask"}));
+        match app.run_reported(ui.ctx(), "mask.add", params) {
+            Some(_) => {
                 if let Some(mid) = app.session.active_mask {
                     app.ui.mask_drawing = Some((mid, 0, o));
                 }
                 app.ui.mask_new = None;
                 app.ui.active_mask_component = Some(0);
             }
-            Err(_) => {
-                let _ = app.run("develop.endInteraction", json!({}));
+            None => {
+                app.run_reported(ui.ctx(), "develop.endInteraction", json!({}));
             }
         }
         return;
@@ -6020,11 +6021,11 @@ fn draw_new_gradient(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, map
             _ => None,
         };
         if let Some(shape) = shape {
-            let _ = app.run("mask.update", json!({"id": mid, "component": comp, "shape": shape}));
+            app.run_reported(ui.ctx(), "mask.update", json!({"id": mid, "component": comp, "shape": shape}));
         }
     }
     if resp.drag_stopped() && app.ui.mask_drawing.take().is_some() {
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.run_reported(ui.ctx(), "develop.endInteraction", json!({}));
     }
 }
 
@@ -6147,13 +6148,13 @@ fn mask_keys(app: &mut LccApp, ui: &mut egui::Ui, map: &CanvasMap, d: &DevelopSe
         let name = mask_handle_name(&mask_name, shape, handle);
         let keys = crate::canvas_keys::handle(ui, &format!("mask:{mid}:{ci}:{handle}"), &name, crate::canvas_keys::position_text(at.x, at.y), q);
         if keys.activated && app.session.active_mask != Some(mid) {
-            let _ = app.run("mask.select", json!({"id": mid}));
+            app.run_reported(ui.ctx(), "mask.select", json!({"id": mid}));
         }
         let Some((dx, dy)) = keys.delta else { continue };
         if app.session.active_mask != Some(mid) {
-            let _ = app.run("mask.select", json!({"id": mid}));
+            app.run_reported(ui.ctx(), "mask.select", json!({"id": mid}));
         }
-        let _ = app.run("develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
+        app.run_reported(ui.ctx(), "develop.beginInteraction", json!({"label": crate::region::SHARP_DRAG}));
         // (read after it begins: an old mask is on the photo from then on, in its coordinates)
         let (shape, map) = match (current_shape(app, mid, ci), current_on_photo(app, mid)) {
             (Some(s), Some(on)) => (s, map.for_mask(on)),
@@ -6162,8 +6163,8 @@ fn mask_keys(app: &mut LccApp, ui: &mut egui::Ui, map: &CanvasMap, d: &DevelopSe
         let at = map.norm(q);
         let to = Point::new(at.x + dx, at.y + dy);
         let new_shape = moved_shape(&shape, handle, Point::new(dx, dy), to, &map, false);
-        let _ = app.run("mask.update", json!({"id": mid, "component": ci, "shape": new_shape}));
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.run_reported(ui.ctx(), "mask.update", json!({"id": mid, "component": ci, "shape": new_shape}));
+        app.run_reported(ui.ctx(), "develop.endInteraction", json!({}));
     }
 }
 
@@ -6194,14 +6195,15 @@ fn brush_keys(app: &mut LccApp, ui: &mut egui::Ui, map: &CanvasMap, d: &DevelopS
         let r = crate::state::brush_core_points(app.ui.brush_set(app.ui.brush_erasing()).size);
         ui.painter().circle_stroke(q, r, Stroke::new(if down { 2.0 } else { 1.0 }, Color32::WHITE));
     }
+    let ctx = ui.ctx().clone();
     let paint = |app: &mut LccApp, points: &[Point]| {
         let erase = vec![app.ui.brush_erase; points.len()];
         let params = brush_params(app, d, points, &[], &erase, 0, false, long);
-        let _ = app.run("develop.beginInteraction", json!({"label": "Brush"}));
-        let made = app.run("mask.brushStroke", params);
-        let _ = app.run("develop.endInteraction", json!({}));
+        app.run_reported(&ctx, "develop.beginInteraction", json!({"label": "Brush"}));
+        let made = app.run_reported(&ctx, "mask.brushStroke", params);
+        app.run_reported(&ctx, "develop.endInteraction", json!({}));
         // the first stroke of a tool armed for a new mask made it: the brush paints on into it
-        if made.is_ok() && app.ui.mask_new.take().is_some() {
+        if made.is_some() && app.ui.mask_new.take().is_some() {
             app.ui.active_mask_component = Some(0);
         }
     };
@@ -7704,7 +7706,10 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                 };
                 let resp = ui.interact(cr, egui::Id::new(("film", id.0)), sense);
                 // asked for first: a failure left by an earlier request is not this tile's verdict once a new one is on its way
-                super::grid::request_thumb(app, *id, thumb_px, 8);
+                // (the tiles drawn ahead of the scroll wait while Auto Sync changes their photos)
+                if local.intersects(vp) || !super::grid::synced_hold(app, *id) {
+                    super::grid::request_thumb(app, *id, thumb_px, 8);
+                }
                 if local.intersects(vp) {
                     super::grid::note_cell(app, *id);
                 }
@@ -7810,6 +7815,8 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                         }
                     }
                 }
+                // the original is missing: a badge saying so, and where the photo was last seen
+                crate::auto_locate::badge(app, ui, *id, picture);
                 if resp.clicked() {
                     let m = ui.input(|i| i.modifiers);
                     let compare = app.ui.view == crate::state::ViewMode::Compare;
@@ -7825,7 +7832,10 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                     } else {
                         // on the picture: the active photo changes, the set stays; on the frame: this photo alone
                         let on_picture = resp.interact_pointer_pos().is_none_or(|at| picture.contains(at));
-                        app.run("library.select", json!({"ids": [id.0], "mode": super::grid::click_mode(m, on_picture)}))
+                        app.run(
+                            "library.select",
+                            json!({"ids": [id.0], "mode": super::grid::click_mode(m, on_picture || app.session.selection.active == Some(*id))}),
+                        )
                     };
                     if compare && let Err(e) = r {
                         app.toast_error(ui.ctx(), e);
@@ -7844,6 +7854,12 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                 // the same photo actions as the grid and loupe (Restore / Delete Permanently in Recently Deleted)
                 super::compare::activate_on_right_click(app, &resp, *id);
                 crate::widgets::context_menu(&resp, |ui| super::grid::context_menu(app, ui, *id));
+            }
+            // the empty space after the last photo clears the selection and the active photo; the gaps between the cells, above
+            // and below them have no click handler, so a stray click there keeps a culling selection
+            let after = Rect::from_min_max(pos2(area.right(), area.top()), pos2(r.right(), area.bottom()));
+            if after.width() > 0.5 && ui.interact(after, egui::Id::new("film-after-last"), Sense::click()).clicked() {
+                let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
             }
         },
     );

@@ -1,7 +1,10 @@
 //! Develop commands. All operate on the active photo unless `ids` are given (sync).
 
 use lcc_catalog::{Op, PhotoId, Version};
-use lcc_develop::{DevelopSettings, Preset, ProcessVersion, Section, SettingsGroup, SettingsPick, Treatment, Upright, WbMode, controls};
+use lcc_develop::{
+    DevelopSettings, Preset, ProcessVersion, Section, SettingsGroup, SettingsPick, Treatment, Upright, WbMode,
+    controls::{self, CROP_ANGLE_MAX},
+};
 use lcc_geom::{CropGeometry, CropHandle, MIN_CROP_FRACTION, Point, Rect, crop_fit_angle, drag_crop};
 use serde_json::{Value, json};
 
@@ -207,7 +210,7 @@ pub(crate) fn set_crop_of(s: &mut Session, id: PhotoId, c: &str, rect: Option<[f
         }
         d.crop.geometry.rect = r;
     }
-    let angle = angle.map(|a| a.clamp(-45.0, 45.0));
+    let angle = angle.map(|a| a.clamp(-CROP_ANGLE_MAX, CROP_ANGLE_MAX));
     d.crop.geometry = match (rect, angle) {
         // a new angle alone turns the crop as Straighten does (issue #742)
         (None, Some(a)) => d.crop.geometry.with_angle(a, w, h),
@@ -1059,7 +1062,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let id = active(s, "crop.straighten")?;
                 let (w, h) = crop_dims(s, id);
-                let angle = f64_req(p, "angle", "crop.straighten")?.clamp(-45.0, 45.0);
+                let angle = f64_req(p, "angle", "crop.straighten")?.clamp(-CROP_ANGLE_MAX, CROP_ANGLE_MAX);
                 edit(s, "crop.straighten", "Straighten", |d| {
                     // keep the current crop if it still fits, else shrink it about its centre until it does
                     // (one that may extend past the photo keeps its reach, issue #861)
@@ -1083,7 +1086,7 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             // Same convention as the crop angle (verified: a horizon descending 6° to the right
             // comes out level with angle = level ≈ −6°).
-            let angle = level.clamp(-45.0, 45.0);
+            let angle = level.clamp(-CROP_ANGLE_MAX, CROP_ANGLE_MAX);
             s.execute("crop.straighten", &json!({"angle": (angle * 100.0).round() / 100.0}))?;
             Ok(json!({"changed": true, "angle": angle}))
         }),

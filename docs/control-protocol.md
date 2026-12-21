@@ -62,6 +62,7 @@ catalog metadata before confirming: stated fields can overwrite catalog values.
 | `engine.commands` | — | List `{id, label, menu, shortcut, params, enabled}` |
 | `ui.menu.list` / `ui.menu.tree` | — | Flat menu list / hierarchical menu bar (`{id, params?, label, shortcut?, enabled, checked?}`) |
 | `ui.inspect` | — | Window, `loupe` (`source`, `pending`, `failed`, `region`, `regionBefore`), `scroll: {grid, filmstrip}`, active/selection, `perf` (`frameMs`, `logicMs`, `updateMs`, `maxUpdateMs`, `frameGaps`, `fps`, `gpu`, `gpuReason`, `gpuFallback`, `gpuWindowDevice`, `screenTextures`, `mainOnGpu`, `adjustQuality`, `loupeSteps`), `memory`, `export`, `notices`, `quitPrompt`, `import`, `tasks`, `activity`, `activityList`, `fileDialogs`, `copied`, `toasts`, `toastAction`, `osd`, `stack` |
+| `ui.thumbFirst` | `{reset?}` | Grid and filmstrip cells on screen since the last reset: how many were `seen`, how many are still `waiting` for a picture, `emptyNow` (empty in the last frame), `emptyCellFrames` (empty cells summed over frames) and the time to first pixels in ms (`p50`, `p90`, `max`; 0 for a cell that had a picture when first drawn). `reset: true` starts counting afresh after answering. Also in `ui.inspect` → `perf.thumbFirst` |
 | `ui.widgets` | `{filter?}` | Visible `{id, rect: [x, y, w, h]}` |
 | `ui.clickWidget` / `ui.dragWidget` / `ui.hoverWidget` | `{id, count?, button?, fx?, fy?}` / `{id, toX?, toY?, dx?, dy?, steps?}` / `{id, fx?, fy?}` | Targeted widget input (`button: "right"` supported) |
 | `ui.move` / `ui.click` / `ui.drag` | `{x, y, count?, button?}` / `{x, y, toX, toY, steps?}` | Raw screen-point input |
@@ -71,7 +72,7 @@ catalog metadata before confirming: stated fields can overwrite catalog values.
 | `ui.toast` | `{text, kind?: message\|error\|action\|sticky, key?, clear?, seconds?, button?, command?, params?}` | Toast control (text ≤500 chars, button ≤40, `seconds` 0.1–600) |
 | `messages.settings` / `notifications.testFire` | `{size?, opacity?, displayMs?, position?, background?}` / `{kind}` | Message styling (`size` 0.5–2, `opacity` 0.1–1, `displayMs` 500–10000); test notification |
 | `ui.clipboard` | `{action: cut\|copy\|paste, text?}` | Focused `TextField` clipboard |
-| `ui.set` / `ui.resize` / `ui.zoomFactor` | partial state / `{width?, height?}` / `{factor}` | Defaults 1600×1000; UI scale 0.5–3 |
+| `ui.set` / `ui.resize` / `ui.zoomFactor` | partial state / `{width?, height?}` / `{factor}` | Defaults 1600×1000; UI scale 0.5–3. (The *command* `ui.set {id, value}`, run with `engine.execute`, is another thing: it moves one interface value such as `ui.brushSize`; see `command_list`) |
 | `ui.dialog.confirm` / `ui.dialog.cancel` | — | Confirm/cancel open dialog |
 | `ui.dropFiles` | `{paths: [...], hover?}` | Simulate OS drag hover (`dropOverlay`) or file drop |
 | `ui.screenshot` / `ui.render` | `{path?, headless?}` / `{id?, size?, path?, inline?}` | Screenshot (CPU fallback after 2 s); photo PNG to file or base64 `png` |

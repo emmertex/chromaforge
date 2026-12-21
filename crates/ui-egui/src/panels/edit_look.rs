@@ -40,26 +40,26 @@ pub(crate) fn treatment_row(app: &mut LccApp, ui: &mut Ui, id: PhotoId, d: &Deve
         let rect = control(row, &cols, row.top(), 0.0, g.control_h, g.control_h);
         register(ui.ctx(), "icon:profileBrowser", rect);
         if parts::key(ui, rect, "profileBrowser", Mark::Icon(Icon::ProfileGrid, crate::i18n::tr("Browse Profiles")), PLAIN).clicked() {
-            let _ = app.run("panel.profiles", json!({}));
+            app.run_reported(ui.ctx(), "panel.profiles", json!({}));
         }
     }
     let w = (cols.control_w - lead - 2.0 * g.step) / 3.0;
     let cell = |i: usize| control(row, &cols, row.top(), lead + (w + g.step) * i as f32, w, g.control_h);
     let applied = app.session.auto_is_current(id);
     if key(ui, cell(0), "auto", crate::i18n::tr("Auto"), Is { selected: false, enabled: !applied && ui.is_enabled() }).clicked() {
-        let _ = app.run("develop.auto", json!({}));
+        app.run_reported(ui.ctx(), "develop.auto", json!({}));
         app.toast(ui.ctx(), crate::i18n::tr("Auto settings applied"));
     }
     let bw = crate::is_bw(d);
     let r = key(ui, cell(1), "treatment-bw", crate::i18n::tr("B&W"), Is { selected: bw, enabled: ui.is_enabled() })
         .on_hover_text(crate::i18n::tr("Black & White"));
     if r.clicked() {
-        let _ = app.run("develop.treatment", json!({"bw": !bw}));
+        app.run_reported(ui.ctx(), "develop.treatment", json!({"bw": !bw}));
     }
     let r = key(ui, cell(2), "hdr", crate::i18n::tr("HDR"), Is { selected: d.hdr.enabled, enabled: ui.is_enabled() })
         .on_hover_text(hdr_button_tip(app.hdr_display_sdr));
     if r.clicked() {
-        let _ = app.run("develop.hdr", json!({"enabled": !d.hdr.enabled}));
+        app.run_reported(ui.ctx(), "develop.hdr", json!({"enabled": !d.hdr.enabled}));
     }
 }
 
@@ -86,7 +86,7 @@ pub(crate) fn tool_row(app: &mut LccApp, ui: &mut Ui) {
     register(ui.ctx(), "icon:toolProfileSettings", gear);
     let r = parts::key(ui, gear, "toolProfileSettings", Mark::Icon(Icon::Gear, crate::i18n::tr("Edit Tool Profiles…")), PLAIN);
     if r.clicked() {
-        let _ = app.run("app.settings", json!({"tab": "develop"}));
+        app.run_reported(ui.ctx(), "app.settings", json!({"tab": "develop"}));
     }
 }
 
@@ -121,7 +121,7 @@ pub(crate) fn wb_row(app: &mut LccApp, ui: &mut Ui, d: &DevelopSettings) {
             }
             if ui.selectable_label(d.wb.mode == m, crate::i18n::tr(m.label())).clicked() {
                 let mode = serde_json::to_value(m).unwrap_or_default();
-                let _ = app.run("develop.wb", json!({"mode": mode}));
+                app.run_reported(ui.ctx(), "develop.wb", json!({"mode": mode}));
             }
         }
     });
@@ -250,13 +250,13 @@ pub(crate) fn mixer(app: &mut LccApp, ui: &mut Ui, d: &DevelopSettings) {
     };
     let all = shown.len() > 1;
     if !all && let Some((_, key)) = shown.first() {
-        target_key(app, ui, row.top(), row, key, &format!("tat:{key}"));
+        target_key(app, ui, row.top(), row, key, &super::tat_tool(key));
     }
     for (label, key) in shown {
         if all {
             // the group's heading with its own target key
             let (hrow, hcols, _) = self::row(ui, g.control_h + g.step);
-            target_key(app, ui, hrow.top(), hrow, key, &format!("tat:{key}"));
+            target_key(app, ui, hrow.top(), hrow, key, &super::tat_tool(key));
             let draw = look::Draw::of(ui);
             let room = Rect::from_min_size(pos2(hrow.left() + hcols.control_x, hrow.top()), vec2(hcols.control_w, g.control_h));
             draw.text(room, egui::Align::Min, room.center().y, draw.strong(), crate::i18n::tr(label));
@@ -300,7 +300,7 @@ pub(crate) fn mixer_by_color(app: &mut LccApp, ui: &mut Ui, d: &DevelopSettings)
     let items: &[(&str, &str)] = if bw { &[("lum", "B&W Mix")] } else { &[("hue", "Hue"), ("sat", "Saturation"), ("lum", "Luminance")] };
     let (trow, tcols, _) = self::row(ui, g.control_h + g.step);
     let strip = control(trow, &tcols, trow.top(), 0.0, tcols.track_w, g.control_h);
-    let at = items.iter().position(|(k, _)| app.ui.tool == format!("tat:{k}"));
+    let at = items.iter().position(|(k, _)| app.ui.tool == super::tat_tool(k));
     let keys: Vec<&str> = items.iter().map(|(k, _)| *k).collect();
     let labels: Vec<&str> = items.iter().map(|(_, l)| *l).collect();
     for (j, k) in look::Draw::of(ui).joined(strip, &[keys.len()]).iter().zip(&keys) {
@@ -310,7 +310,7 @@ pub(crate) fn mixer_by_color(app: &mut LccApp, ui: &mut Ui, d: &DevelopSettings)
     if let Some(i) = parts::segments(ui, strip, "tatMixer", &marks, at, ui.is_enabled())
         && let Some(k) = keys.get(i)
     {
-        let tool = format!("tat:{k}");
+        let tool = super::tat_tool(k);
         let active = app.ui.tool == tool;
         super::set_tat(app, ui.ctx(), &tool, active);
     }
@@ -326,7 +326,7 @@ pub(crate) fn mixer_by_color(app: &mut LccApp, ui: &mut Ui, d: &DevelopSettings)
             .on_hover_text(crate::i18n::tr("Set the mix from the photo's colours"))
             .clicked()
         {
-            let _ = app.run("develop.autoBwMix", json!({}));
+            app.run_reported(ui.ctx(), "develop.autoBwMix", json!({}));
         }
         super::control(app, ui, d, &format!("bw.{b}"), true);
     } else {
@@ -350,26 +350,40 @@ pub(crate) fn pixel_row(app: &mut LccApp, ui: &mut Ui, id: PhotoId, d: &DevelopS
     let r = parts::tick(ui, x, y, "nrOutliers", crate::i18n::tr("Remove Hot Pixels"), false, &mut outliers, is);
     register(ui.ctx(), "check:detail.nrOutliers", r.rect);
     if r.clicked() {
-        let _ = app.run("develop.merge", json!({"settings": {"detail": {"nr_outliers": outliers}}, "label": "Remove Hot Pixels"}));
+        super::edit_pixels(app, ui.ctx(), super::PixelEdit::Outliers(outliers));
     }
     // hot, dead and stuck pixels this camera body has shown (its sensor map) and the clear ones in this photo
     let mut fix = d.sensor.fixes_pixels();
     let r = parts::tick(ui, x + (cols.control_w / 2.0).floor(), y, "pixelFix", crate::i18n::tr("Fix Hot and Dead Pixels"), false, &mut fix, is);
     register(ui.ctx(), "check:sensor.pixelFix", r.rect);
     if r.clicked() {
-        let _ = app.run("develop.set", json!({"control": "sensor.pixelFix", "value": if fix { 1.0 } else { 0.0 }}));
+        super::edit_pixels(app, ui.ctx(), super::PixelEdit::Fix(fix));
     }
-    if let Some(px) = app.session.source_info(id).pixels.filter(|p| p.on) {
-        let label = px.body.as_deref().map(lcc_engine::sensor_maps::body_label).unwrap_or_default();
-        let text = if label.is_empty() {
-            crate::i18n::tr_format!("{} fixed in this photo", px.found)
-        } else {
-            crate::i18n::tr_format!("{} fixed: {} known for camera {}, {} found in this photo", px.from_map + px.found, px.from_map, label, px.found)
-        };
+    if let Some(text) = super::pixel_fix_note(app, id) {
         let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), g.tick_row + g.pad), Sense::hover());
         let draw = look::Draw::of(ui);
         let room = Rect::from_min_max(pos2(line.left() + cols.control_x, line.top()), pos2(line.right() - g.margin, line.top() + g.tick_row));
         draw.text(room, egui::Align::Min, room.center().y, draw.dim(), &text);
+    }
+    highlight_row(app, ui, d);
+}
+
+/// The highlight reconstruction method: "Highlights" in the label column and a drop-down over the control column, as the
+/// Classic block's combo.
+fn highlight_row(app: &mut LccApp, ui: &mut Ui, d: &DevelopSettings) {
+    let (row, cols, s) = row(ui, s_h(ui, |g| g.control_h + g.step));
+    let g = &s.grid;
+    let mid = row.top() + g.control_h / 2.0;
+    look::Draw::of(ui).label(&cols, row.left(), mid, crate::i18n::tr("Highlights"), s.ink);
+    let current = usize::from(d.sensor.highlight_mode());
+    let dd = control(row, &cols, row.top(), 0.0, cols.track_w, g.control_h);
+    let r =
+        parts::dropdown(ui, dd, "sensor.highlightMode", super::highlight_name(current), PLAIN).on_hover_text(crate::i18n::tr(super::HIGHLIGHT_TIP));
+    register(ui.ctx(), "dropdown:sensor.highlightMode", dd);
+    let mut chosen = None;
+    egui::Popup::menu(&r).show(|ui| chosen = super::highlight_menu(ui, current));
+    if let Some(i) = chosen {
+        super::edit_pixels(app, ui.ctx(), super::PixelEdit::Highlight(i));
     }
 }
 
@@ -397,29 +411,25 @@ pub(crate) fn hsl_pick_row(app: &mut LccApp, ui: &mut Ui) {
 /// The Tone Curve's footer: "Point Curve" in the label column, the preset drop-down, and Reset at the end of
 /// the control column.
 pub(crate) fn curve_footer_row(app: &mut LccApp, ui: &mut Ui, d: &DevelopSettings, target: super::CurveTarget) {
-    use lcc_engine::cmd::curves::{all_presets, matching_points_preset};
     let (row, cols, s) = row(ui, s_h(ui, |g| g.control_h + g.step));
     let g = &s.grid;
     let mid = row.top() + g.control_h / 2.0;
     look::Draw::of(ui).label(&cols, row.left(), mid, crate::i18n::tr("Point Curve"), s.ink);
-    let current = matching_points_preset(&app.session, &target.points(d));
-    let builtin = current.as_ref().is_none_or(|name| all_presets(&app.session).iter().any(|p| p.builtin && &p.name == name));
-    let label = crate::i18n::builtin_label(current.as_deref().unwrap_or("Custom"), builtin);
+    let (current, label) = super::curve_preset_state(app, d, target);
     let reset_w = 56.0_f32.min(cols.control_w / 3.0);
     let dd = control(row, &cols, row.top(), 0.0, (cols.control_w - reset_w - g.step).floor(), g.control_h);
     let preset_id = target.widget("Preset");
-    let r = parts::dropdown(ui, dd, &preset_id, label, PLAIN);
+    let r = parts::dropdown(ui, dd, &preset_id, &label, PLAIN);
     register(ui.ctx(), format!("dropdown:{preset_id}"), dd);
     egui::Popup::menu(&r).show(|ui| super::curve_preset_menu(app, ui, target, current.clone()));
     let reset = control(row, &cols, row.top(), cols.control_w - reset_w, reset_w, g.control_h);
     let reset_id = target.widget("Reset");
     register(ui.ctx(), format!("button:{reset_id}"), reset);
-    let tip = match target {
-        super::CurveTarget::Photo => "Reset all curves: point curves (all channels) and parametric (double-click a channel to reset only that one)",
-        super::CurveTarget::Mask(_) => "Reset the mask's curve, all channels (double-click a channel to reset only that one)",
-    };
-    if parts::key(ui, reset, &reset_id, Mark::Text(crate::i18n::tr("Reset")), PLAIN).on_hover_text(crate::i18n::tr(tip)).clicked() {
-        let _ = app.run("curve.reset", target.params(json!({"channel": "all"})));
+    if parts::key(ui, reset, &reset_id, Mark::Text(crate::i18n::tr("Reset")), PLAIN)
+        .on_hover_text(crate::i18n::tr(super::curve_reset_tip(target)))
+        .clicked()
+    {
+        super::reset_curves(app, ui.ctx(), target);
     }
 }
 
@@ -565,19 +575,13 @@ pub(crate) fn point_color(app: &mut LccApp, ui: &mut Ui, d: &DevelopSettings) {
         note(ui, crate::i18n::tr("Pick a colour on the photo"));
         return;
     }
-    for k in ["hueShift", "satShift", "lumShift", "variance"] {
-        super::control(app, ui, d, &format!("pointColor.{sel}.{k}"), true);
-    }
-    super::set_break(ui);
-    for k in ["range", "hueRange", "satRange", "lumRange"] {
-        super::control(app, ui, d, &format!("pointColor.{sel}.{k}"), true);
-    }
+    super::point_color_sliders(app, ui, d, sel);
     let (row, cols, _) = self::row(ui, s_h(ui, |g| g.control_h + g.step));
     let del_w = look::Draw::of(ui).key_w(crate::i18n::tr("Delete"));
     let del = Rect::from_min_size(pos2(row.left() + cols.control_x + cols.track_w - del_w, row.top()), vec2(del_w, g.control_h));
     register(ui.ctx(), "button:pointColorDelete", del);
     if parts::key(ui, del, "pointColorDelete", Mark::Text(crate::i18n::tr("Delete")), PLAIN).clicked() {
-        let _ = app.run("pointColor.delete", json!({"index": sel}));
+        app.run_reported(ui.ctx(), "pointColor.delete", json!({"index": sel}));
     }
     let mut v = app.ui.point_color_visualize;
     let tick = parts::tick(

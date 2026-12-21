@@ -23,13 +23,19 @@ fn tab_of(ui: &egui::Ui) -> usize {
     ui.data(|d| d.get_temp::<usize>(egui::Id::new("levels-tab"))).unwrap_or(0).min(TABS.len() - 1)
 }
 
-fn tint(channel: &str) -> Color32 {
+/// The colour a channel is drawn in: red, green and blue their own; anything else (the master / RGB channel, the parametric
+/// curve) the `neutral` grey of the place that asks (the curve editor, its backdrop and Levels each keep their own grey).
+pub(crate) fn channel_color(channel: &str, neutral: Color32) -> Color32 {
     match channel {
         "red" => hex("#dd3333"),
         "green" => hex("#33bb55"),
         "blue" => hex("#3377ee"),
-        _ => Color32::from_gray(225),
+        _ => neutral,
     }
+}
+
+fn tint(channel: &str) -> Color32 {
+    channel_color(channel, Color32::from_gray(225))
 }
 
 fn input_histogram(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, d: &DevelopSettings) -> Option<lcc_raster::Histogram> {
@@ -115,7 +121,7 @@ fn strip(
         && let Some(i) = press.and_then(|q| nearest(rect, xs, q))
     {
         app.ui.put_away_picker();
-        let _ = app.run("develop.beginInteraction", json!({"label": "Levels"}));
+        app.run_reported(ui.ctx(), "develop.beginInteraction", json!({"label": "Levels"}));
         dragging = Some(i);
     } else if resp.dragged()
         && let (Some(i), Some(q)) = (dragging, resp.interact_pointer_pos())
@@ -243,7 +249,8 @@ pub(crate) fn levels(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
     ui.painter().line_segment([dot, pos2(to_x(mid), plot.bottom())], line);
     ui.painter().circle_filled(dot, 2.5, Color32::from_gray(210));
 
-    register(ui.ctx(), "levels:outStrip", top_strip);
+    let ctx = ui.ctx().clone();
+    register(&ctx, "levels:outStrip", top_strip);
     let out_drag = strip(
         app,
         ui,
@@ -252,11 +259,11 @@ pub(crate) fn levels(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
         &[c.out_black, c.out_white],
         |app, i, pos| {
             let key = if i == 0 { "outBlack" } else { "outWhite" };
-            let _ = app.run("develop.levels", json!({"channel": ch, (key): pos.round()}));
+            app.run_reported(&ctx, "develop.levels", json!({"channel": ch, (key): pos.round()}));
         },
         |app, i| {
             let (key, v) = if i == 0 { ("outBlack", 0.0) } else { ("outWhite", 255.0) };
-            let _ = app.run("develop.levels", json!({"channel": ch, (key): v}));
+            app.run_reported(&ctx, "develop.levels", json!({"channel": ch, (key): v}));
         },
     );
     register(ui.ctx(), "levels:strip", bottom_strip);
@@ -268,14 +275,12 @@ pub(crate) fn levels(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
         "input",
         &[c.black, mid, c.white],
         |app, i, pos| {
-            let _ = match i {
-                0 => app.run("develop.levels", json!({"channel": ch, "black": pos.round()})),
-                2 => app.run("develop.levels", json!({"channel": ch, "white": pos.round()})),
-                _ => {
-                    let at = if (pos - centre).abs() < 0.75 { centre.round() } else { pos };
-                    app.run("develop.levels", json!({"channel": ch, "marker": at}))
-                }
+            let params = match i {
+                0 => json!({"channel": ch, "black": pos.round()}),
+                2 => json!({"channel": ch, "white": pos.round()}),
+                _ => json!({"channel": ch, "marker": if (pos - centre).abs() < 0.75 { centre.round() } else { pos }}),
             };
+            app.run_reported(&ctx, "develop.levels", params);
         },
         |app, i| {
             let (key, v) = match i {
@@ -283,7 +288,7 @@ pub(crate) fn levels(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
                 2 => ("white", 255.0),
                 _ => ("midtone", 0.0),
             };
-            let _ = app.run("develop.levels", json!({"channel": ch, (key): v}));
+            app.run_reported(&ctx, "develop.levels", json!({"channel": ch, (key): v}));
         },
     );
     let p = ui.painter();
@@ -332,7 +337,7 @@ pub(crate) fn levels(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if crate::widgets::text_button(ui, "levelsReset", "Reset", false).clicked() {
-                    let _ = app.run("levels.reset", json!({}));
+                    app.run_reported(ui.ctx(), "levels.reset", json!({}));
                 }
             });
         });
@@ -341,6 +346,6 @@ pub(crate) fn levels(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &Devel
     if let Some((key, n)) = typed.into_iter().next() {
         app.ui.put_away_picker();
         let n = if key == "midtone" { (n * 1000.0).round() / 1000.0 } else { n.round() };
-        let _ = app.run("develop.levels", json!({"channel": ch, (key.as_str()): n}));
+        app.run_reported(ui.ctx(), "develop.levels", json!({"channel": ch, (key.as_str()): n}));
     }
 }

@@ -11,6 +11,7 @@
 pub mod access;
 pub mod advanced_search;
 pub mod album_picker;
+pub mod auto_locate;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod backup_ui;
 pub mod book;
@@ -33,6 +34,7 @@ mod json_ext;
 pub(crate) mod overlay_rule;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod restore_ui;
+pub mod tiny_tier;
 /// Review Comments needs the publish services, which the browser build doesn't have.
 #[cfg(target_arch = "wasm32")]
 pub mod comments_ui {
@@ -130,6 +132,7 @@ pub mod panels;
 pub mod pick;
 pub mod plate;
 mod pointer_repair;
+pub mod popup_guard;
 pub mod popup_typeahead;
 pub mod preset_order;
 pub mod print_ui;
@@ -169,6 +172,7 @@ pub mod tasks;
 pub mod template_browser;
 pub mod text_field;
 pub mod theme;
+pub mod thumb_first;
 pub mod timelapse_ui;
 pub mod titlebar;
 pub mod toast;
@@ -217,6 +221,8 @@ mod tests_breadcrumb_more;
 #[cfg(test)]
 mod tests_browse_active;
 #[cfg(test)]
+mod tests_bulk_timing;
+#[cfg(test)]
 mod tests_button;
 #[cfg(test)]
 mod tests_camera_colour;
@@ -245,6 +251,9 @@ mod tests_compact_layout;
 #[cfg(test)]
 mod tests_compare;
 #[cfg(test)]
+#[cfg(test)]
+mod tests_context_menus;
+#[cfg(test)]
 mod tests_context_targets;
 #[cfg(test)]
 mod tests_copy_paste_dialogs;
@@ -260,6 +269,8 @@ mod tests_crop_open_picture;
 mod tests_crop_rotate;
 #[cfg(test)]
 mod tests_crop_tool;
+#[cfg(test)]
+mod tests_cull_preview;
 #[cfg(test)]
 mod tests_cull_stand_ins;
 #[cfg(test)]
@@ -304,6 +315,8 @@ mod tests_enter_in_dialog_fields;
 mod tests_error_kinds;
 #[cfg(test)]
 mod tests_esc_in_fields;
+#[cfg(test)]
+mod tests_export_custom_metadata;
 #[cfg(test)]
 mod tests_export_preview;
 #[cfg(test)]
@@ -453,6 +466,8 @@ mod tests_merge_preview;
 #[cfg(test)]
 mod tests_midi;
 #[cfg(test)]
+mod tests_missing_photos;
+#[cfg(test)]
 mod tests_module_help;
 #[cfg(test)]
 mod tests_module_panels;
@@ -597,6 +612,8 @@ mod tests_sync_linger;
 #[cfg(test)]
 mod tests_sync_onboarding;
 #[cfg(test)]
+mod tests_sync_renders;
+#[cfg(test)]
 mod tests_tallies;
 #[cfg(test)]
 mod tests_temp_slider;
@@ -606,6 +623,8 @@ mod tests_thumb_churn;
 mod tests_titlebar;
 #[cfg(test)]
 mod tests_toast_sites;
+#[cfg(test)]
+mod tests_tool_exit;
 #[cfg(test)]
 mod tests_tool_overlay;
 #[cfg(test)]
@@ -1186,6 +1205,8 @@ pub struct LccApp {
     pub recording_shortcut: Option<String>,
     /// A text field had the keyboard last frame (Tab then moves focus as usual).
     pub text_focus: bool,
+    /// The custom metadata window was up last frame (the keys stay with it: [`keyboard::modal_open`]).
+    pub custom_metadata_up: bool,
     /// Tab presses held back from egui's focus navigation (their shift state): they toggle panels.
     pub deferred_tabs: Vec<egui::Modifiers>,
     /// The host is [`headless::Headless`] (it answers viewport screenshot commands itself).
@@ -1260,6 +1281,26 @@ pub struct LccApp {
     /// The op (`add`, `subtract`, `intersect`) a People or Remembered picker opened from the selected mask's menu
     /// combines its selection by (`None`: a new mask).
     pub(crate) mask_pick_op: Option<String>,
+    /// While Auto Sync carries a slider's edits to the other selected photos (a drag in progress, and
+    /// [`panels::grid::SYNC_SETTLE_SECS`] after a click, a typed value or a key step), their
+    /// thumbnails keep the picture they have: one render each once the edits pause, never one per
+    /// tick. See [`panels::grid::synced_hold`].
+    pub(crate) sync_hold: bool,
+    /// When the pause after the last click-style synced edit ends (`ctx` time).
+    pub(crate) sync_hold_until: f64,
+    /// A slider drag carried its edits to other photos in the last frame (the release of it ends the hold at once).
+    pub(crate) sync_dragging: bool,
+    /// When the last click-style synced edit was seen (`ctx` time): the first edit of a burst is not held.
+    pub(crate) sync_last_edit: f64,
+    /// [`lcc_engine::Session::synced_edits`] as of the last frame.
+    pub(crate) sync_edits_seen: u64,
+    /// The selected photos whose thumbnails Auto Sync's last edits made out of date and nothing on screen has asked for
+    /// yet (the rows off screen): asked for, [`panels::grid::SYNC_THUMBS_PER_FRAME`] a frame, once the edits settle.
+    pub(crate) sync_catchup: std::collections::VecDeque<lcc_catalog::PhotoId>,
+    /// Synced edits happened and the catch-up queue is not built yet (it is, once they settle).
+    pub(crate) sync_catchup_armed: bool,
+    /// The thumbnail size (px) of the last grid cell drawn: what the catch-up asks for.
+    pub(crate) sync_thumb_px: usize,
     /// Files the control channel (`ui.dropFiles`) holds over the window: every frame reports them
     /// as hovered, as the OS does while a drag is over the window.
     drop_hover: Vec<String>,
@@ -1272,6 +1313,9 @@ pub struct LccApp {
     /// The command a large job's question, or a refusal's offer to use the disk, is about: run again with the answer.
     /// Not in the dialog, which is copied every frame and this may name very many photos.
     pub(crate) pending_job: Option<(String, Value)>,
+    /// The pass ([`egui::Context::cumulative_pass_nr`]) in which [`LccApp::report_once`] last told of a failure: a click or a
+    /// drag that runs several commands is one interaction, and tells of its first failure once.
+    reported_pass: Option<u64>,
     /// The camera roll being listed for `file.addCameraRoll` (`camera_roll::poll`).
     pub(crate) pending_camera_roll: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
     /// The watched camera roll's listing in flight (`camera_roll::watch_tick`), apart from
@@ -1335,6 +1379,8 @@ pub struct LccApp {
     pub loupe_shown: Option<(lcc_catalog::PhotoId, &'static str)>,
     /// When each photo stepped to in the loupe first showed (`ui.inspect` → `perf.loupeSteps`).
     pub loupe_timing: loupe_timing::LoupeTiming,
+    /// How long grid and filmstrip cells wait for their first pixels (`ui.inspect` → `perf.thumbFirst`).
+    pub thumb_first: thumb_first::ThumbFirst,
     /// How the loupe drew its picture last frame ([`panels::detail::LoupeDrawn`]): where the
     /// picture's corners went and the rect it fills (tests check that no part of it is empty).
     pub loupe_drawn: Option<panels::detail::LoupeDrawn>,
@@ -1644,6 +1690,31 @@ impl LccApp {
         }
     }
 
+    /// Auto Sync changed other selected photos: once the edits settle their thumbnails are asked for (the ones on
+    /// screen ask for their own as the grid draws them, first), then every other selected photo's, a few a frame, after
+    /// the cells on screen and before every other background job, so a bulk edit reaches the whole selection in seconds
+    /// whichever rows are in view. A new edit starts the list again (one pending render per photo: the newest settings).
+    fn sync_catchup_step(&mut self, ctx: &egui::Context, edited: bool) {
+        if edited {
+            self.sync_catchup.clear();
+            self.sync_catchup_armed = true;
+        }
+        if self.sync_hold || self.sync_thumb_px == 0 {
+            return;
+        }
+        if self.sync_catchup_armed {
+            self.sync_catchup_armed = false;
+            self.sync_catchup = self.session.selection.ids.iter().copied().collect();
+        }
+        for _ in 0..panels::grid::SYNC_THUMBS_PER_FRAME {
+            let Some(id) = self.sync_catchup.pop_front() else { return };
+            panels::grid::request_thumb(self, id, self.sync_thumb_px, panels::grid::SYNC_THUMB_PRIORITY);
+        }
+        if !self.sync_catchup.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
     /// Whether a picture was missing in frame `pass` or the one before.
     pub fn pictures_busy(&self, pass: u64) -> bool {
         self.pictures_missing_pass.is_some_and(|p| pass.saturating_sub(p) <= 1)
@@ -1710,6 +1781,7 @@ impl LccApp {
             native_shortcuts: Default::default(),
             recording_shortcut: None,
             text_focus: false,
+            custom_metadata_up: false,
             deferred_tabs: Vec::new(),
             headless_host: false,
             notices: vec![],
@@ -1741,6 +1813,14 @@ impl LccApp {
             user_events: vec![],
             paint_hold_until: f64::NEG_INFINITY,
             paint_hold: false,
+            sync_hold: false,
+            sync_hold_until: f64::NEG_INFINITY,
+            sync_dragging: false,
+            sync_last_edit: f64::NEG_INFINITY,
+            sync_edits_seen: 0,
+            sync_catchup: std::collections::VecDeque::new(),
+            sync_catchup_armed: false,
+            sync_thumb_px: 0,
             mask_landing: Default::default(),
             mask_pick_op: None,
             drop_hover: vec![],
@@ -1748,6 +1828,7 @@ impl LccApp {
             copied: None,
             pending_picks: vec![],
             pending_job: None,
+            reported_pass: None,
             pending_camera_roll: None,
             pending_camera_roll_watch: None,
             camera_roll_watch_at: None,
@@ -1775,6 +1856,7 @@ impl LccApp {
             brush_live: None,
             loupe_shown: None,
             loupe_timing: Default::default(),
+            thumb_first: Default::default(),
             loupe_drawn: None,
             look_ahead_made_for: None,
             pictures_missing_pass: None,
@@ -1947,9 +2029,44 @@ impl LccApp {
     }
 
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        // (kept only where a yes would run the command again)
-        let again = (menubar::is_print_job(id) || matches!(id, "export.contactSheet" | "print.render")).then(|| params.clone());
+        let again = Self::asked_again(id, &params);
         self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e))
+    }
+
+    /// What a yes to a large job's question runs again (kept only where it would).
+    fn asked_again(id: &str, params: &Value) -> Option<Value> {
+        (menubar::is_print_job(id) || matches!(id, "export.contactSheet" | "print.render")).then(|| params.clone())
+    }
+
+    /// [`LccApp::run`] for what a person did (a click, a drag, a key): the reply when the command worked; when it failed, the
+    /// error as an error toast (one per interaction, see [`LccApp::report_once`]) and `None`. A cancelled command is not a
+    /// failure and says nothing. The one way a panel runs a command whose failure the person has to hear of: a site that used
+    /// to be `let _ = app.run(id, params);` is `app.run_reported(ctx, id, params);`, and one that goes on with the reply
+    /// (`if let Ok(v) = app.run(..)`) is `if let Some(v) = app.run_reported(ctx, ..)`.
+    ///
+    /// Commands that belong together (begin, set and end of an interaction; a step that only makes sense after the one
+    /// before) are [`LccApp::run_sequence_reported`], which stops at the first failure.
+    pub fn run_reported(&mut self, ctx: &egui::Context, id: &str, params: Value) -> Option<Value> {
+        let again = Self::asked_again(id, &params);
+        match self.run_typed(id, params) {
+            Ok(reply) => Some(reply),
+            Err(e) if e.kind == ErrorKind::Cancelled => None,
+            Err(e) => match self.ask_about(id, again, e) {
+                Ok(reply) => Some(reply),
+                Err(message) => self.report_once(ctx, Err::<Value, String>(message)),
+            },
+        }
+    }
+
+    /// Commands that make one change in steps, run in order: the replies when every step worked; at the first failure the
+    /// error is reported (once) and the later steps are not run. (`develop.beginInteraction` … `develop.endInteraction` is
+    /// not one: the end is sent whether or not the middle worked, so it is a [`LccApp::run_reported`] of its own.)
+    pub fn run_sequence_reported(&mut self, ctx: &egui::Context, steps: Vec<(&str, Value)>) -> Option<Vec<Value>> {
+        let mut replies = Vec::with_capacity(steps.len());
+        for (id, params) in steps {
+            replies.push(self.run_reported(ctx, id, params)?);
+        }
+        Some(replies)
     }
 
     /// Names the photos in `params`, so that an answer is about the photos asked about, not whatever is selected
@@ -2260,6 +2377,7 @@ impl LccApp {
             Err(e) => {
                 log::warn!("{id}: {e}");
                 self.ui.status = e.message.clone();
+                self.ui.status_refusal = (e.message.clone(), self.ui.status_refusal.1.wrapping_add(1));
                 // no detector yet: offer it (its terms first) instead of only saying so
                 if id == "faces.detect" && e.kind == ErrorKind::ModelMissing(AiModel::FaceDetector) {
                     panels::faces::offer_detector(self);
@@ -2717,6 +2835,27 @@ impl LccApp {
         self.toast_as(ctx, ToastKind::Error, text);
     }
 
+    /// [`LccApp::report`] for the several commands of one interaction: a click or a drag whose first command failed would
+    /// otherwise tell of every other failure it causes too (each a toast of its own, with another wording). The first failure of a
+    /// pass tells; later ones in the same pass are logged only, and the same text again in a later pass (a drag that goes on
+    /// failing) is the toast already there, kept.
+    pub fn report_once<T, E: Into<String>>(&mut self, ctx: &egui::Context, result: Result<T, E>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(e) => {
+                let text: String = e.into();
+                let pass = ctx.cumulative_pass_nr();
+                if self.reported_pass == Some(pass) {
+                    log::info!("also failed in this interaction: {text}");
+                } else {
+                    self.reported_pass = Some(pass);
+                    self.toast_error(ctx, text);
+                }
+                None
+            }
+        }
+    }
+
     /// How a command or operation ended, as far as the user must be told: the value when it worked (nothing is
     /// said; the overlay reports what changed), else the error as an error toast. The one way to say a failure.
     pub fn report<T, E: Into<String>>(&mut self, ctx: &egui::Context, result: Result<T, E>) -> Option<T> {
@@ -3087,6 +3226,32 @@ impl LccApp {
         if self.paint_hold {
             ctx.request_repaint_after(std::time::Duration::try_from_secs_f64((self.paint_hold_until - now).clamp(0.0, 2.0)).unwrap_or_default());
         }
+        // Auto Sync: the other selected photos' pictures wait while the edits to them go on (a drag: until it ends;
+        // a click, a typed value, a key step: until they pause), then render once with the final settings
+        let synced = self.session.synced_edits;
+        let synced_now = synced != self.sync_edits_seen;
+        if synced_now {
+            self.sync_edits_seen = synced;
+            // the first edit of a burst (a click, a typed value) reaches the pictures on screen at once; the ones that
+            // follow it within the pause are held until the edits stop
+            if now - self.sync_last_edit < panels::grid::SYNC_SETTLE_SECS {
+                self.sync_hold_until = now + panels::grid::SYNC_SETTLE_SECS;
+            }
+            self.sync_last_edit = now;
+        }
+        let dragging = self.session.interaction.as_ref().is_some_and(|i| !i.others.is_empty() || !i.along.is_empty());
+        // the release of a drag commits its edit to every photo: that is the end of the edits, no pause follows it
+        if synced_now && self.sync_dragging && !dragging {
+            self.sync_hold_until = f64::NEG_INFINITY;
+        }
+        self.sync_dragging = dragging;
+        // (a clock that went back never holds for longer than the pause)
+        let pausing = now < self.sync_hold_until && self.sync_hold_until - now <= 2.0 * panels::grid::SYNC_SETTLE_SECS;
+        self.sync_hold = dragging || pausing;
+        if pausing && !dragging {
+            ctx.request_repaint_after(std::time::Duration::try_from_secs_f64((self.sync_hold_until - now).clamp(0.0, 2.0)).unwrap_or_default());
+        }
+        self.sync_catchup_step(ctx, synced_now);
         widgets::sync_section_folds(ctx, &mut self.ui.section_open);
         let t0 = now_ms();
         // (every part lapped: a slow frame's log names what cost it, issue #2245's "nothing named")
@@ -3877,6 +4042,7 @@ impl LccApp {
         theme::set_slider_text(ctx, self.ui.settings.slider_text);
         theme::set_slider_control(ctx, self.ui.settings.slider_control);
         self.text_focus = self.tasks.repaint.as_ref().is_some_and(|c| c.egui_wants_keyboard_input());
+        self.custom_metadata_up = panels::export_metadata::window_up(ctx);
         if self.ui.frame_rate {
             frame_rate::show(ctx, self);
         } else {
@@ -4043,7 +4209,9 @@ impl LccApp {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         // (issue #1363: at `ui=trace`, a UI thread that hangs here leaves `frame_layout` in the in-flight file)
         let span = lcc_diag::span_at(lcc_diag::Level::Trace, lcc_diag::Subsystem::Ui, "frame_layout", lcc_diag::Class::Top, &[]);
+        let ctx = ui.ctx().clone();
         self.layout(ui);
+        popup_guard::end(self, &ctx);
         popup_typeahead::settle(ui.ctx());
         span.finish(lcc_diag::Outcome::Ok);
     }
@@ -5185,6 +5353,14 @@ mod tests_display_truth;
 mod tests_docking_acceptance;
 #[cfg(test)]
 mod tests_external_control;
+#[cfg(test)]
+mod tests_fix_edit;
+#[cfg(test)]
+mod tests_fix_foundation;
+#[cfg(test)]
+mod tests_fix_masking;
+#[cfg(test)]
+mod tests_fix_right;
 #[cfg(test)]
 mod tests_grid_empty_click;
 #[cfg(test)]

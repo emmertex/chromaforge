@@ -7,7 +7,7 @@ use lcc_raster::Rgba8;
 use crate::PrintSettings;
 use crate::ipp::*;
 use crate::job::builtin_templates;
-use crate::output::{PdfOptions, needed_sizes, to_pdf};
+use crate::output::{PdfOptions, to_pdf};
 use crate::text::ShapedText;
 
 struct Tiny;
@@ -31,7 +31,6 @@ fn hostile_print_settings_never_panic() {
         let _ = st.validate();
         let _ = st.info_line();
         let Ok(doc) = st.build(&photos) else { return };
-        let _ = needed_sizes(&doc, st.job.dpi);
         n += 1;
         // a PDF now and then, at a low resolution (the cost is the raster, not the parsing)
         if n.is_multiple_of(20) {

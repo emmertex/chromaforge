@@ -428,7 +428,9 @@ fn a_command_that_opens_a_section_brings_its_hidden_panel_back() {
     h.step();
     h.step();
     assert!(has(&h, "section:curve") && h.app.ui.section_open("curve"), "the curve's targeted adjustment tool too");
-    // an older command's id with no section panel saves no fold
+    // the older `section.color` folds or unfolds Basic, which holds Color, and saves no fold of its own
+    let basic = h.app.ui.section_open("light");
     exec(&mut h, "section.color", json!({}));
+    assert_ne!(h.app.ui.section_open("light"), basic, "section.color reaches Basic");
     assert!(!serde_json::to_value(&h.app.ui).unwrap().to_string().contains("panel:color"));
 }

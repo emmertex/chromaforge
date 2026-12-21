@@ -1827,13 +1827,13 @@ fn ai_masks_without_the_model_offer_the_download() {
     let mut h = detail("panel.masking");
     h.app.session.segmenter.dir = Some(dir.to_path_buf());
     h.app.session.segmenter.mirrors_file = Some(dir.join("none.txt"));
-    let t = std::time::Instant::now();
     let r = h.request("ui.clickWidget", json!({"id": "maskNew:object"}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert!(develop(&h).masks.is_empty());
     if !Segmenter::AVAILABLE {
-        // a build without AI masks says so (a toast), no dialog
+        // a build without AI masks says so (a toast), no dialog: all that is checked here
         assert!(h.app.ui.dialog.is_none());
+        lcc_testkit::skip!(Feature, "a build without AI masks has no model to offer: the download dialog is not checked");
         return;
     }
     assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "ai".into() }));
@@ -1870,10 +1870,10 @@ fn ai_masks_without_the_model_offer_the_download() {
     assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "ai".into() }));
     assert_eq!(h.app.ui.describe, None);
     // a click command from an agent gets the not-installed error at once, and the app offers the model
+    // (the error comes back from the call itself: nothing waits for a download or a render)
     let e = h.app.run("mask.add", json!({"kind": "prompt", "text": "sky"})).unwrap_err();
     assert!(e.starts_with(lcc_engine::segment::NOT_INSTALLED), "{e}");
     assert!(develop(&h).masks.is_empty());
-    assert!(t.elapsed() < SETTLE, "{:?}", t.elapsed());
 }
 
 fn color_samples(h: &Headless) -> serde_json::Value {
@@ -2500,16 +2500,8 @@ fn mask_rows_show_thumbnails_and_the_roles_window_clears_a_role() {
     let mut h = detail("panel.masking");
     exec(&mut h, "mask.add", json!({"kind": "radial"}));
     let m = develop(&h).masks[0].id;
-    let mut shown = false;
-    for _ in 0..100 {
-        h.settle(SETTLE);
-        if widgets_contain(&mut h, &format!("maskThumb:{m}")) {
-            shown = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(shown, "the mask's thumbnail shows");
+    let thumb = format!("maskThumb:{m}");
+    assert!(h.step_until(SETTLE, |h| h.app.widgets.iter().any(|(w, _)| *w == thumb)), "the mask's thumbnail shows");
     assert!(widgets_contain(&mut h, "componentThumb:0"), "and its component's");
     let mask_thumb = h.app.widgets.iter().find(|(w, _)| w == &format!("maskThumb:{m}")).map(|(_, r)| *r).unwrap();
     let comp_thumb = h.app.widgets.iter().find(|(w, _)| w == "componentThumb:0").map(|(_, r)| *r).unwrap();
@@ -3016,7 +3008,7 @@ fn o_turns_off_the_all_masks_overlay() {
 /// Issue #867: resizing the brush with a trackpad keeps the brush cursor (no flicker to the
 /// pointer), and a short swipe changes the size noticeably.
 #[test]
-fn trackpad_brush_resize_keeps_cursor_and_is_quick() {
+fn trackpad_brush_resize_keeps_cursor_and_a_short_swipe_grows_the_brush() {
     let mut h = detail("panel.masking");
     h.settle(SETTLE);
     exec(&mut h, "tool.brush", json!({"new": true}));

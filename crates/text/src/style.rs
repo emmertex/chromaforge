@@ -162,12 +162,10 @@ pub struct ParagraphRun {
 pub enum TextShape {
     #[default]
     Point,
-    Box {
-        x: f32,
-        y: f32,
-        width: f32,
-        height: f32,
-    },
+    /// `x`, `y`, `width` and `height` are in layout pixels, that is points times the `dpi / 72` the text
+    /// is laid out at (sizes, leading, indents and tracking stay in points). A caller that lays the same
+    /// box out at another dpi scales the box with it; the layout then has the same lines at every dpi.
+    Box { x: f32, y: f32, width: f32, height: f32 },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

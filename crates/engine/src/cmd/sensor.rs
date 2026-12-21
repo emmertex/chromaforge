@@ -19,10 +19,14 @@ use crate::media::RenderJob;
 use crate::sensor_maps::{self, PhotoSensor, PixelOutcome, Refusal, Shot};
 use crate::{FrameRefusal, Result, Session};
 
+/// [`SensorJob::what`] of a batch Remove Dust (the job's `what` on the wire): the Remove panel's pump and the engine's own
+/// "apply the spots when done" step both name the job by this, not by a copy of the text.
+pub const REMOVE_DUST_JOB: &str = "removeDust";
+
 /// A map build or batch Remove Dust in the background.
 #[derive(Default)]
 pub struct SensorJob {
-    /// `pixels` (hot pixel map), `dust` (dust map) or `removeDust`.
+    /// `pixels` (hot pixel map), `dust` (dust map) or [`REMOVE_DUST_JOB`] (`removeDust`).
     pub what: &'static str,
     pub total: usize,
     pub done: AtomicUsize,
@@ -244,7 +248,7 @@ fn start(
     };
     if wait || cfg!(target_arch = "wasm32") {
         body(job.clone(), task);
-        if job.what == "removeDust" {
+        if job.what == REMOVE_DUST_JOB {
             apply_pending(s);
         }
         return Ok(job.json());
@@ -482,7 +486,7 @@ fn remove_dust_batch(s: &mut Session, p: &Value, ids: Vec<PhotoId>) -> Result<Va
     let sensitivity = f64_or(p, "sensitivity", 50.0) as f32;
     let use_map = p.get("useMap").and_then(Value::as_bool).unwrap_or(true);
     let replace = p.get("replace").and_then(Value::as_bool).unwrap_or(true);
-    let job = Arc::new(SensorJob { what: "removeDust", total: items.len() + left_out.len(), replace, ..Default::default() });
+    let job = Arc::new(SensorJob { what: REMOVE_DUST_JOB, total: items.len() + left_out.len(), replace, ..Default::default() });
     job.left_out(left_out);
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
     start(s, c, job, "Removing dust", wait, move |job, task| {
