@@ -312,6 +312,7 @@
   "Clear rating and advance": "Hapus rating lalu lanjut",
   "Cleared History": "Riwayat dihapus",
   "Click Zoom Ratio": "Rasio zoom saat diklik",
+  "Zoom Level Labels": "Label level zoom",
   "Click a shortcut, then press the new keys (Esc cancels).": "Klik pintasan, lalu tekan tombol barunya (Esc untuk membatalkan).",
   "Click a tag to insert it. Examples are for IMG_0042.CR3 taken 14 Jan 2026, 05:58:48.": "Klik tag untuk menyisipkannya. Contoh ini memakai IMG_0042.CR3 yang diambil 14 Jan 2026, 05:58:48.",
   "Click a template to apply it; point at one to preview it on the selected photo. Right-click your own to update, rename, export or delete it.": "Klik templat untuk menerapkannya; arahkan penunjuk ke templat untuk melihat pratinjaunya pada foto yang dipilih. Klik kanan templat milik Anda untuk memperbarui, mengganti nama, mengekspor, atau menghapusnya.",
@@ -2419,5 +2420,6 @@
   "Other platform": "platform lain",
   "TensorRT downloads": "Unduhan TensorRT",
   "TensorRT compatibility matrix": "Matriks kompatibilitas TensorRT",
-  "Configure ONNX Runtime Library": "Konfigurasikan pustaka ONNX Runtime"
+  "Configure ONNX Runtime Library": "Konfigurasikan pustaka ONNX Runtime",
+  "Include": "Sertakan"
 }

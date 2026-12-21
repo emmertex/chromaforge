@@ -1173,6 +1173,27 @@ fn settings_import_starts_with_how_an_import_begins() {
     }
 }
 
+/// Import from checks its remembered folders (Recent) and cards on a worker thread, never in a frame: a
+/// remembered folder on a sleeping NAS, a dropped share or a drive spinning up held the window for seconds while
+/// the Import tab drew. So a folder deleted on disk stays in Recent until the next background check (at most 5 s
+/// later), then goes.
+#[test]
+fn import_from_checks_its_recent_folders_off_the_ui_thread() {
+    let (a, b) = (folder("recentA", 1), folder("recentB", 1));
+    let mut h = app([1400.0, 900.0], "classic");
+    hide_home_places(&mut h);
+    h.settle(SETTLE);
+    exec(&mut h, "library.browse", json!({"path": a.to_string_lossy()}));
+    exec(&mut h, "library.browse", json!({"path": b.to_string_lossy()}));
+    let rows = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("button:importRecent-")).count();
+    assert!(h.step_until(T, |h| rows(h) == 2), "both remembered folders in Recent: {}", rows(&h));
+    std::fs::remove_dir_all(&a).unwrap();
+    h.step();
+    assert_eq!(rows(&h), 2, "the frame didn't look at the disk: the deleted folder stays until the background check");
+    assert!(h.step_until(SETTLE, |h| rows(h) == 1), "the background check drops it: {}", rows(&h));
+    let _ = std::fs::remove_dir_all(&b);
+}
+
 /// Narrow Import settings in Compact (318 and 450 px wide): Copy / Move / Add in place read whole (two rows when the
 /// keys do not fit), and no key or label there ends in "…" unless that is its own text (the full text of a cut one is
 /// its hover text, which is not painted until the pointer is over it).
@@ -1300,4 +1321,40 @@ fn the_how_and_apply_cards_draw_for_copy_and_move_in_compact() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Import tab's columns end at the one maximum width when both are saved wider (a window 1000 wide: 320 each).
+#[test]
+fn the_import_columns_have_one_maximum_width() {
+    for (sources, settings) in [(520.0, 520.0), (520.0, 250.0)] {
+        let mut h = app([1000.0, 800.0], "classic");
+        h.settle(SETTLE);
+        exec(&mut h, "dialog.import", json!({}));
+        h.app.ui.import_sources_width = sources;
+        h.app.ui.import_settings_width = settings;
+        h.settle(SETTLE);
+        let (l, r) =
+            (widget_rect(&h, "panel:importSources").expect("the Folders panel"), widget_rect(&h, "panel:importSettings").expect("the settings"));
+        let (want_l, want_r) = (f32::min(sources, 320.0), f32::min(settings, 320.0));
+        assert!((l.width() - want_l).abs() <= 1.0 && (r.width() - want_r).abs() <= 1.0, "{want_l} and {want_r}: {l:?} {r:?}");
+    }
+}
+
+/// Holding Shift while dragging either Import column's inner edge gives both the width.
+#[test]
+fn shift_dragging_an_import_column_sets_both_columns_to_one_width() {
+    let mut h = app([1400.0, 800.0], "classic");
+    h.settle(SETTLE);
+    exec(&mut h, "dialog.import", json!({}));
+    h.app.ui.import_sources_width = 260.0;
+    h.app.ui.import_settings_width = 340.0;
+    h.settle(SETTLE);
+    let r = widget_rect(&h, "panel:importSettings").expect("the settings");
+    let x = r.left() + 1.0;
+    let ok = h.request("ui.drag", json!({"x": x, "y": 400.0, "toX": x - 40.0, "toY": 400.0, "steps": 12, "shift": true}), SETTLE);
+    assert_eq!(ok["ok"], true, "{ok}");
+    h.step();
+    let (l, r) = (widget_rect(&h, "panel:importSources").expect("the Folders panel"), widget_rect(&h, "panel:importSettings").expect("the settings"));
+    assert!((l.width() - r.width()).abs() <= 1.0 && (r.width() - 380.0).abs() <= 3.0, "{l:?} {r:?}");
+    assert_eq!(h.app.ui.import_sources_width, h.app.ui.import_settings_width);
 }

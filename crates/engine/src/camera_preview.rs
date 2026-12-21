@@ -68,7 +68,8 @@ use lcc_raw::{
 /// lens corrections for an area that is not a multiple of the block, `FixVignetteRadial`'s frame, a Fujifilm RAF's list
 /// order), the DNG tone and colour fits read those pictures, and [`lens_geometry`] refuses a `WarpRectilinear` with
 /// tangential terms, which changes which files get a fitted look at all.
-pub const LOOK_VERSION: u32 = 31;
+/// 32: the in-file distortion correction of ten more Nikon Z bodies is read, so their fits' sensor proxies follow it.
+pub const LOOK_VERSION: u32 = 32;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

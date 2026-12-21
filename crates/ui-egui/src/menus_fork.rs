@@ -24,6 +24,7 @@ pub(super) fn commands() -> impl Iterator<Item = &'static UiCommand> {
         .chain(crate::modern::COMMANDS)
         .chain(crate::modern_library::COMMANDS)
         .chain(crate::modern_sheets::COMMANDS)
+        .chain(crate::choose::COMMANDS)
         .chain(GRADING_COMMANDS)
         .chain(PUBLISH_COMMANDS)
         .chain(WINDOW_COMMANDS)
@@ -106,6 +107,9 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
         return Some(r);
     }
     if let Some(r) = crate::modern_sheets::run(app, id, p) {
+        return Some(r);
+    }
+    if let Some(r) = crate::choose::run(app, id, p) {
         return Some(r);
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -233,11 +237,13 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
             Ok(json!({"format": format.id()}))
         }
         "view.zoomLevel" => {
-            const LEVELS: &str = "fit, fill, 1:4, 1:3, 1:2, 1:1, 2:1, 3:1, 4:1, 8:1 or 11:1";
+            const LEVELS: &str = "fit, fill, 1:16, 1:8, 1:4, 1:3, 1:2, 2:3, 1:1, 2:1, 3:1, 4:1, 8:1 or 16:1";
             let Some(level) = p.get("level").and_then(Value::as_str) else {
                 return Some(Err(format!("view.zoomLevel: level is required ({LEVELS})")));
             };
-            let Some(z) = crate::state::zoom_level(level) else {
+            // chosen as in the zoom control: Fit / Fill set its Fit/Fill choice, a level its percentage
+            // choice (what a click on the photo then zooms to), 1:1 its 100 % button
+            let Some(z) = app.ui.choose_zoom_level(level) else {
                 return Some(Err(format!("view.zoomLevel: unknown level `{level}` ({LEVELS})")));
             };
             app.ui.zoom = z;
@@ -368,6 +374,7 @@ pub(super) fn enabled(app: &LccApp, id: &str) -> Option<bool> {
     }
     crate::module::enabled(app, id)
         .or_else(|| crate::catalog_ui::enabled(app, id))
+        .or_else(|| crate::choose::enabled(app, id))
         .or_else(|| crate::timelapse_ui::enabled(app, id))
         .or_else(|| crate::run_presets_ui::enabled(app, id))
         .or_else(|| crate::email_photo::enabled(app, id))

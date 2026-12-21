@@ -13,6 +13,16 @@ use lcc_raster::resample::{Filter, fit};
 
 use crate::media::{DenoiseSpec, FileLoader, FileProbe, LoadOptions, PairLoader, PreviewLoader, ProbeInfo, ReducedLoader};
 
+fn serial_of(s: &Option<String>) -> String {
+    s.as_deref().map(str::trim).unwrap_or_default().chars().take(lcc_meta::MAX_SERIAL).collect()
+}
+
+/// Set when the lens is named by the maker note alone ([`lcc_catalog::Meta::profile_lens`]).
+fn maker_lens_of(m: &lcc_meta::Metadata) -> Option<lcc_catalog::MakerLens> {
+    let name = m.maker_note_lens.clone().filter(|_| m.lens_model.is_none())?;
+    Some(lcc_catalog::MakerLens { name, profile_name: m.lens_spec.and_then(lcc_meta::lens_spec_name).unwrap_or_default() })
+}
+
 fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
     // the camera's own wording: `1/250`, `1/3`, `0.4`, `0.3571`, `1.3″` (issue #1619: rounding `1/0.4` to `1/2`
     // both showed and exported the wrong time); the exact time is kept beside it for export (upstream #1692)
@@ -24,15 +34,17 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
         camera: lcc_catalog::camera_label(&camera_make, &camera_model),
         camera_make,
         camera_model,
-        camera_serial: m.serial_number.as_deref().map(str::trim).unwrap_or_default().chars().take(64).collect(),
+        camera_serial: serial_of(&m.serial_number),
+        maker_serial: serial_of(&m.maker_note_serial),
         lens_make: m.lens_make.clone().unwrap_or_default(),
         // (a camera that writes no lens name, like Nikon's DSLRs, still says what range the lens covers)
-        lens: m.lens_model.clone().or_else(|| m.lens_spec.and_then(lcc_meta::lens_spec_name)).unwrap_or_default(),
+        lens: m.lens_name().unwrap_or_default(),
+        maker_lens: maker_lens_of(m),
         focal_mm: m.focal_length.map(|f| f as f32),
         aperture: m.f_number.map(|f| f as f32),
         shutter,
         exposure_time,
-        iso: m.iso,
+        iso: m.iso.or(m.maker_note_iso),
         flash: m.flash.as_ref().map(|f| f.fired),
         exposure_bias: m.exposure_bias.map(|v| v as f32).filter(|v| v.is_finite()),
         lens_range: m.lens_spec.map(|s| (s[0] as f32, s[1] as f32)).filter(|(a, b)| a.is_finite() && b.is_finite() && *a > 0.0 && *b >= *a),
@@ -63,6 +75,9 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
         regions: m.regions.clone(),
         focus: m.focus.clone(),
         source_colour: None,
+        image_number: m.image_number,
+        mechanical_shutter_count: m.mechanical_shutter_count,
+        camera_notes: m.camera_notes.clone(),
     };
     (meta, m.capture_time.as_ref().map(|d| d.to_iso()))
 }
@@ -131,7 +146,35 @@ pub fn embedded_lens(raw: &lcc_raw::RawInfo) -> Option<lcc_develop::EmbeddedLens
     if lens.warp.is_none() && lens.vignette.is_none() && !lens.has_stages() {
         return None;
     }
-    Some(lcc_pipeline::optics::reorient_lens(&lens, raw.orientation, cw, ch))
+    let mut lens = lcc_pipeline::optics::reorient_lens(&lens, raw.orientation, cw, ch);
+    // Nikon's in-file correction is one the camera applies to its own JPEGs, as Lightroom does whatever its switch says
+    lens.on_by_default = matches!(raw.format, lcc_raw::RawFormat::Nef);
+    Some(lens)
+}
+
+/// Whether the camera corrects this photo's lens itself (a raw of a checked Nikon Z body): it starts with that
+/// correction, and Adobe's "profile corrections off" does not apply to it.
+pub(crate) fn camera_corrects_lens(extension: &str, model: &str) -> bool {
+    (extension.eq_ignore_ascii_case("nef") || extension.eq_ignore_ascii_case("nefx")) && lcc_raw::nikon_corrects_lens(model)
+}
+
+/// [`camera_corrects_lens`] of a catalogued photo. A catalog import's unread original has no camera model yet: its
+/// record's default says it.
+pub(crate) fn photo_corrects_lens(p: &lcc_catalog::Photo) -> bool {
+    p.embedded_lens.as_deref().is_some_and(|l| l.on_by_default) || camera_corrects_lens(p.extension(), &p.meta.camera_model)
+}
+
+/// The lens record of such a photo before its file has been read (offline, read later, or a raw that can't be decoded
+/// yet): no geometry, on by default. The read replaces it, keeping the default.
+pub(crate) fn unread_camera_lens() -> lcc_develop::EmbeddedLens {
+    lcc_develop::EmbeddedLens { on_by_default: true, ..Default::default() }
+}
+
+/// A camera's correction does not start on for a frame that may not be its whole image area: never checked against
+/// the camera's JPEG there. `active` is the full image's active area.
+fn off_for_a_smaller_area(mut lens: lcc_develop::EmbeddedLens, bytes: &[u8], active: [usize; 2]) -> lcc_develop::EmbeddedLens {
+    lens.on_by_default &= !lcc_raw::read_sensor_window(bytes, active).may_be_a_smaller_area();
+    lens
 }
 
 /// Probe a video clip on disk (native): the content hash and SHA-1 of the whole file, streamed in
@@ -187,25 +230,23 @@ pub(crate) fn apply_video_info(info: &mut ProbeInfo, v: &lcc_video::VideoInfo) {
     info.duration = duration;
     info.captured = v.created.as_deref().and_then(video_date);
     info.meta.gps = v.gps.filter(|(la, lo)| la.is_finite() && lo.is_finite() && la.abs() <= 90.0 && lo.abs() <= 180.0);
-    info.video = Some(lcc_catalog::VideoMeta {
-        duration: duration.unwrap_or(0.0),
-        fps_num: v.fps_num,
-        fps_den: v.fps_den,
-        width: v.width,
-        height: v.height,
-        codec: v.codec.clone(),
-        has_audio: v.has_audio,
-        trim_in: 0.0,
-        trim_out: None,
-        poster_time: None,
-    });
+    // the stream facts the clip's commands use: the one conversion (and acceptance rule) the first-use
+    // probe shares ([`crate::video::VideoInfo::from_probe`]). A clip it refuses (undecodable, no duration
+    // or frame rate) imports described by its file only (`video: None`), and playing it says why; it is
+    // never catalogued with a zero duration, which would refuse every trim and poster time
+    match crate::video::VideoInfo::from_probe(v) {
+        Ok(facts) => info.video = Some(facts.to_meta()),
+        Err(why) => log::debug!("a clip not catalogued as playable ({why})"),
+    }
 }
 
 /// A clip's creation date (QuickTime `creationdate` / `©day`, ISO 8601) in the catalog's capture
 /// date form ([`lcc_meta::DateTime::to_iso`], as photos' Exif dates). `None` when it isn't a date.
 pub(crate) fn video_date(s: &str) -> Option<String> {
     let d = lcc_meta::DateTime::parse_iso(s)?;
-    // a bare year (`2026`) or a zero date is no capture time
+    // a date before 1901 (a zero or epoch-default date) is no capture time. A file whose only date is a
+    // year (lcc-video's last resort) keeps it as the year it is (`2026`, [`lcc_meta::DatePrecision::Year`]):
+    // `to_iso` writes the precision stated, never an invented day
     (d.year > 1900).then(|| d.to_iso())
 }
 
@@ -298,9 +339,10 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         crate::camera_profiles::apply_dcp(&mut raw.color, &raw.metadata);
         m.fill_missing(&raw.metadata);
         if meta.lens.is_empty()
-            && let Some(lens) = m.lens_model.clone().or_else(|| m.lens_spec.and_then(lcc_meta::lens_spec_name))
+            && let Some(lens) = m.lens_name()
         {
             meta.lens = lens;
+            meta.maker_lens = maker_lens_of(&m);
         }
         // (the depth the header probe just read; the raw format is a colour filter array, whatever its container)
         meta.source_colour = Some(lcc_meta::SourceColour {
@@ -315,7 +357,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
         let resolved = crate::lens_profiles::resolve_raw(&raw, window, || m.clone(), None);
         let lens_from_file = matches!(resolved, Some((_, crate::lens_profiles::Applied::Embedded)));
         return Ok(ProbeInfo {
-            embedded_lens: resolved.map(|(l, _)| l),
+            embedded_lens: resolved.map(|(l, _)| off_for_a_smaller_area(l, bytes, [raw.active_area.width, raw.active_area.height])),
             lens_from_file,
             width: w,
             height: h,
@@ -687,11 +729,15 @@ pub struct RawOptions {
     /// Where the file's stored frame sits on the camera's sensor ([`window_place`]; Nikon's crop modes): the body's map
     /// is only used and added to for the same place. `None`: read it from the file.
     pub place: Option<crate::sensor_maps::Place>,
+    /// Correct the clear defects this one photo shows, as well as the body's known ones. Off for the frames of a Pixel Shift
+    /// series ([`repair_for_series`]): a photosite that one frame shows as an outlier may be light that fell on it in that
+    /// frame only, and the series decides across its frames which photosites are defective.
+    pub statistical: bool,
 }
 
 impl Default for RawOptions {
     fn default() -> Self {
-        RawOptions { file_name: None, path: None, pixel_fix: true, learn: true, place: None }
+        RawOptions { file_name: None, path: None, pixel_fix: true, learn: true, place: None, statistical: true }
     }
 }
 
@@ -834,6 +880,75 @@ pub(crate) fn repair_for_merge(raw: &mut lcc_raw::RawImage, bytes: &[u8], path: 
     repair_decoded(raw, bytes, &opts, repair.outliers);
 }
 
+/// [`repair_for_merge`] for a frame of a Pixel Shift series: the body's confirmed pixels (its map, `pixel_fix`) and
+/// nothing a single frame decides. The frames of one series show one scene through a sensor that moves by whole
+/// photosites, so a speck that falls on one photosite in one frame looks exactly like a hot photosite there, and
+/// replacing it (the statistical pixel repair, the outlier pass) punches a hole into the merged speck. The series decides
+/// instead ([`series_defects`]): a photosite that is an outlier in most of its frames is defective, and only those are
+/// replaced ([`lcc_raw::RawImage::replace_photosites`]).
+pub(crate) fn repair_for_series(raw: &mut lcc_raw::RawImage, bytes: &[u8], path: &str, repair: &MosaicRepair) {
+    let opts = RawOptions { learn: false, statistical: false, ..RawOptions::for_path(path, repair.pixel_fix) };
+    repair_decoded(raw, bytes, &opts, false);
+}
+
+/// The share of a series' frames a photosite must be an outlier in to count as defective: three quarters (12 of 16).
+/// Measured on four real 16-shot Z 8 series: the photosites that are an outlier in exactly n frames are tens of thousands
+/// for n = 1 and fall steadily (56 000, 22 000, 8 500, 4 100, 1 800, 900, 400, 230, 94, 35, 22 for n = 1 to 11 in the
+/// series with the most) to nothing: in the other three no photosite is an outlier in more than 7 frames. What stands
+/// out of that tail is the photosites that are hot in (nearly) every frame: 5 at 12 or more frames with the body's map
+/// applied first, 15 without it, 9 of them in all 16. 12 of 16 cuts where the tail ends.
+const SERIES_DEFECT_SHARE: (usize, usize) = (3, 4);
+
+/// How many of `frames` frames a photosite must be an outlier in to be defective ([`SERIES_DEFECT_SHARE`]); at least 2.
+pub(crate) fn series_defect_quorum(frames: usize) -> usize {
+    (frames * SERIES_DEFECT_SHARE.0).div_ceil(SERIES_DEFECT_SHARE.1).max(2)
+}
+
+/// The defective photosites of a series, found across its frames.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SeriesDefects {
+    /// The stored frame's size the sites are in.
+    pub size: [usize; 2],
+    /// `(x, y)`, sorted.
+    pub sites: Vec<(usize, usize)>,
+    /// How many frames were looked at, and how many photosites were an outlier in at least one of them (for the profile).
+    pub frames: usize,
+    pub candidates: usize,
+    /// How many photosites were an outlier in exactly `n` frames, `n` = index (index 0 unused): where the quorum cuts, for the profile.
+    pub by_count: Vec<usize>,
+}
+
+/// Tally the outlier photosites each frame shows (`per_frame`, `(size, sites)` of every frame looked at) and keep those
+/// that at least [`series_defect_quorum`] frames show, in frames of the same size. Pure counting: nothing is read here.
+pub(crate) fn series_defects(per_frame: &[([usize; 2], Vec<(usize, usize)>)]) -> SeriesDefects {
+    // (the size most frames have, the first frame's on a tie: a frame of another size cannot be compared place by place)
+    let mut sizes: Vec<([usize; 2], usize)> = Vec::new();
+    for (s, _) in per_frame {
+        match sizes.iter_mut().find(|(t, _)| t == s) {
+            Some((_, n)) => *n += 1,
+            None => sizes.push((*s, 1)),
+        }
+    }
+    let Some(&(size, _)) = sizes.iter().rev().max_by_key(|(_, n)| *n) else { return SeriesDefects::default() };
+    let same: Vec<&Vec<(usize, usize)>> = per_frame.iter().filter(|(s, _)| *s == size).map(|(_, sites)| sites).collect();
+    let mut seen: std::collections::HashMap<(usize, usize), usize> = std::collections::HashMap::new();
+    for sites in &same {
+        for &p in sites.iter() {
+            *seen.entry(p).or_default() += 1;
+        }
+    }
+    let need = series_defect_quorum(same.len());
+    let mut sites: Vec<(usize, usize)> = seen.iter().filter(|&(_, &n)| n >= need).map(|(&p, _)| p).collect();
+    sites.sort_unstable();
+    let mut by_count = vec![0usize; same.len() + 1];
+    for &n in seen.values() {
+        if let Some(slot) = by_count.get_mut(n) {
+            *slot += 1;
+        }
+    }
+    SeriesDefects { size, sites, frames: same.len(), candidates: seen.len(), by_count }
+}
+
 /// What a photo tells the maps: a fingerprint of its samples and capture facts, and those facts.
 pub fn shot_of(raw: &lcc_raw::RawImage) -> crate::sensor_maps::Shot {
     let m = &raw.metadata;
@@ -879,7 +994,8 @@ pub fn repair_pixels(raw: &mut lcc_raw::RawImage, opts: &RawOptions) -> lcc_pipe
     }
     let t0 = web_time::Instant::now();
     let found = detect(raw, &Thresholds::LEARN);
-    let strict = refine(raw, &found, &Thresholds::CORRECT);
+    // (the clear ones this photo shows, unless the caller leaves that to a comparison of frames)
+    let strict = if opts.statistical { refine(raw, &found, &Thresholds::CORRECT) } else { Vec::new() };
     let mut fixes: Vec<Fix> = strict.iter().map(Fix::from).collect();
     let mut from_map = 0;
     let mut grow_truncated = false;
@@ -972,6 +1088,23 @@ fn gpu_demosaic() -> bool {
     std::env::var(lcc_brand::env_var("GPU_DEMOSAIC")).map_or(true, |v| v.trim() != "0")
 }
 
+/// Loads that fitted a kept photo tone beside the development (`load_bytes_now`, tests).
+#[cfg(test)]
+pub(crate) static TONE_BESIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Tests: fit the kept photo tone before the development, as before CULL-SPEED-TONE-BESIDE.
+#[cfg(test)]
+pub(crate) static TONE_BESIDE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn tone_beside_off() -> bool {
+    TONE_BESIDE_OFF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(test))]
+fn tone_beside_off() -> bool {
+    false
+}
+
 fn load_bytes_now(
     bytes: std::borrow::Cow<'_, [u8]>,
     max_edge: usize,
@@ -1034,7 +1167,13 @@ fn load_bytes_now(
         };
         let full_window = if used_reduced { full_active.and_then(|a| lcc_raw::sensor_window(&bytes, a)) } else { window };
         let (lens, lens_from_file) = match crate::lens_profiles::resolve_raw(&info, window, || lcc_meta::extract(&bytes), None) {
-            Some((l, applied)) => (Some(l), applied == crate::lens_profiles::Applied::Embedded),
+            Some((l, applied)) => (
+                Some(match full_active {
+                    Some(active) => off_for_a_smaller_area(l, &bytes, active),
+                    None => l,
+                }),
+                applied == crate::lens_profiles::Applied::Embedded,
+            ),
             None => (None, false),
         };
         // (the camera look still pairs the sensor with the camera JPEG through the warp the camera applied to it)
@@ -1054,6 +1193,15 @@ fn load_bytes_now(
             !dcp && raw.linear_dng_color().is_some_and(|c| crate::camera_preview::linear_dng_profile(c, raw.metadata.model.as_deref()).is_some());
         // (a DNG of rendered RGB: no camera profile describes it, so the Profiles panel offers none)
         let rendered_rgb = lcc_raw::color::is_rendered_rgb(&raw.color);
+        // The tone a profile without a curve of its own keeps (`own_colour`) is fitted to the camera JPEG (~0.3 s on a
+        // 45 MP raw). Only `camera_tone` reads it, not the development below, so it is fitted beside the development,
+        // on a copy of the mosaic as it is now (CULL-SPEED-TONE-BESIDE). The fit and the starting colour leave each
+        // other's results as they are in either order (they only set the camera database's level overrides, the same
+        // values each time, and put the colour tags back). A DNG whose lens opcodes are put back for the fit keeps the
+        // fit before the starting colour.
+        let tone_beside = own_colour.is_some() && dng_lens_ops.is_none() && !tone_beside_off();
+        let (own_beside, own_colour) = if tone_beside { (own_colour, None) } else { (None, own_colour) };
+        let mut fit_copy = own_beside.as_ref().map(|_| raw.clone());
         let t_colour = web_time::Instant::now();
         // the source's segmentation mattes (DNG semantic masks), read while the starting colour is fitted
         let (((xy, t, camera_look), kept_tone), mattes) = rayon::join(
@@ -1073,7 +1221,6 @@ fn load_bytes_now(
             },
             || dng_mattes(&bytes, &info),
         );
-        drop(bytes);
         lcc_pipeline::meter::add("raw starting colour", t_colour.elapsed());
         if lcc_pipeline::profiling() {
             eprintln!(
@@ -1084,51 +1231,78 @@ fn load_bytes_now(
         }
         // Previews and thumbnails bin the mosaic straight to (about) the size they need; only
         // larger levels (exports, 1:1) demosaic the whole sensor.
+        // (the binning or demosaic, the denoised twin and the sensor's noise read the mosaic; the kept tone's fit runs
+        // beside them on its own copy of it)
         let t0 = web_time::Instant::now();
-        let bin = if options.keep_binned { export_bin_factor(&raw, max_edge) } else { bin_factor(&raw, max_edge) };
-        // (binned: block means, and which colours had a clipped sample in each block)
-        let binned = match bin {
-            Some(k) => raw.develop_binned_masked(k, HIGHLIGHT_CLIP).map_err(|e| e.to_string())?,
-            None => None,
-        };
-        let factor = if binned.is_some() { bin.unwrap_or(1) } else { 1 };
-        let (img, clip_mask) = match binned {
-            Some((img, mask)) => (img, Some(mask)),
-            None => {
-                let img = if max_edge <= 600 {
-                    raw.develop(lcc_raw::Method::Bilinear)
-                } else if gpu_demosaic() {
-                    raw.develop_ahd_with(lcc_gpu::demosaic_ahd)
-                } else {
-                    raw.develop(lcc_raw::Method::Ahd)
-                };
-                (img.map_err(|e| e.to_string())?, None)
+        let develop_mosaic = || -> Result<_, String> {
+            let bin = if options.keep_binned { export_bin_factor(&raw, max_edge) } else { bin_factor(&raw, max_edge) };
+            // (binned: block means, and which colours had a clipped sample in each block)
+            let binned = match bin {
+                Some(k) => raw.develop_binned_masked(k, HIGHLIGHT_CLIP).map_err(|e| e.to_string())?,
+                None => None,
+            };
+            let factor = if binned.is_some() { bin.unwrap_or(1) } else { 1 };
+            let (img, clip_mask) = match binned {
+                Some((img, mask)) => (img, Some(mask)),
+                None => {
+                    let img = if max_edge <= 600 {
+                        raw.develop(lcc_raw::Method::Bilinear)
+                    } else if gpu_demosaic() {
+                        raw.develop_ahd_with(lcc_gpu::demosaic_ahd)
+                    } else {
+                        raw.develop(lcc_raw::Method::Ahd)
+                    };
+                    (img.map_err(|e| e.to_string())?, None)
+                }
+            };
+            // the same development from the denoised mosaic, when the photo has been denoised
+            let twin = denoise.and_then(|spec| denoised_camera_rgb(&raw, spec, factor)).filter(|d| d.width == img.width && d.height == img.height);
+            // The sensor's noise for the colour NR of process V14 on (`lcc_pipeline::sensor_noise`), read off the repaired
+            // mosaic before its samples go: a Bayer mosaic developed whole (not a reduced copy), with no opcode list or pixel
+            // aspect that changes the samples after the development. The catalog's measurement of the file, when it has
+            // one, instead of measuring again.
+            let t_noise = web_time::Instant::now();
+            let noise_ab: Option<(f32, f32)> = (options.sensor_noise
+                && !used_reduced
+                && raw.cfa.as_ref().is_some_and(|c| c.is_bayer())
+                && raw.opcodes.list3.is_empty()
+                && (raw.pixel_aspect - 1.0).abs() < 1e-9)
+                .then(|| match options.known_noise {
+                    Some([a, b]) => Some((f32::from_bits(a), f32::from_bits(b))),
+                    None => raw.normalized_sampler().map(|at| {
+                        let a = raw.active_area;
+                        lcc_denoise_core::builtin::estimate_noise_by(a.width, a.height, &lcc_denoise_core::builtin::NoiseProbe::default(), at)
+                    }),
+                })
+                .flatten()
+                .filter(|&(a, b)| lcc_pipeline::sensor_noise::SensorNoise::new(a, b).is_some());
+            if lcc_pipeline::profiling() && options.sensor_noise {
+                eprintln!("[profile] raw sensor noise: {:.1} ms ({noise_ab:?})", t_noise.elapsed().as_secs_f64() * 1e3);
             }
+            Ok((img, clip_mask, factor, twin, noise_ab))
         };
-        // the same development from the denoised mosaic, when the photo has been denoised
-        let twin = denoise.and_then(|spec| denoised_camera_rgb(&raw, spec, factor)).filter(|d| d.width == img.width && d.height == img.height);
-        // The sensor's noise for the colour NR of process V14 on (`lcc_pipeline::sensor_noise`), read off the repaired
-        // mosaic before its samples go: a Bayer mosaic developed whole (not a reduced copy), with no opcode list or pixel
-        // aspect that changes the samples after the development. The catalog's measurement of the file, when it has
-        // one, instead of measuring again.
-        let t_noise = web_time::Instant::now();
-        let noise_ab: Option<(f32, f32)> = (options.sensor_noise
-            && !used_reduced
-            && raw.cfa.as_ref().is_some_and(|c| c.is_bayer())
-            && raw.opcodes.list3.is_empty()
-            && (raw.pixel_aspect - 1.0).abs() < 1e-9)
-            .then(|| match options.known_noise {
-                Some([a, b]) => Some((f32::from_bits(a), f32::from_bits(b))),
-                None => raw.normalized_sampler().map(|at| {
-                    let a = raw.active_area;
-                    lcc_denoise_core::builtin::estimate_noise_by(a.width, a.height, &lcc_denoise_core::builtin::NoiseProbe::default(), at)
-                }),
-            })
-            .flatten()
-            .filter(|&(a, b)| lcc_pipeline::sensor_noise::SensorNoise::new(a, b).is_some());
-        if lcc_pipeline::profiling() && options.sensor_noise {
-            eprintln!("[profile] raw sensor noise: {:.1} ms ({noise_ab:?})", t_noise.elapsed().as_secs_f64() * 1e3);
-        }
+        let fit_kept_tone = || {
+            let (own, copy) = (own_beside?, fit_copy.as_mut()?);
+            let t = web_time::Instant::now();
+            let mut trace = crate::camera_preview::StartTrace::default();
+            let tone =
+                crate::camera_preview::tone_without_profile(copy, own, &bytes, lens_geometry.as_ref(), lens.as_ref(), options.colour, &mut trace);
+            if lcc_pipeline::profiling() {
+                eprintln!("[profile] kept photo tone fitted beside the development in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+            }
+            tone
+        };
+        let (developed, kept_beside) = if tone_beside {
+            #[cfg(test)]
+            TONE_BESIDE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            rayon::join(develop_mosaic, fit_kept_tone)
+        } else {
+            (develop_mosaic(), None)
+        };
+        drop(fit_copy);
+        drop(bytes);
+        let (img, clip_mask, factor, twin, noise_ab) = developed?;
+        let kept_tone = kept_tone.or(kept_beside);
         let develop = match clip_mask.as_ref() {
             Some(_) => lcc_pipeline::sensor_noise::Develop::Binned(factor),
             None if max_edge <= 600 => lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Bilinear),
@@ -2142,6 +2316,37 @@ pub(crate) mod tests {
         assert_eq!(super::meta_of(&lcc_meta::Metadata::default()).0.lens, "");
     }
 
+    /// What a Nikon maker note states is shown where Exif says nothing, without changing what camera bodies (the Exif
+    /// serial) or lens profiles (the Exif name, else the range) go by.
+    #[test]
+    fn maker_note_values_show_without_changing_bodies_or_profiles() {
+        let m = lcc_meta::Metadata {
+            lens_spec: Some([70.0, 300.0, 4.5, 6.3]),
+            maker_note_lens: Some("AF-P DX Nikkor 70-300mm f/4.5-6.3G ED VR".into()),
+            maker_note_serial: Some(" 2000123 ".into()),
+            maker_note_iso: Some(50),
+            image_number: Some(4321),
+            mechanical_shutter_count: Some(1234),
+            camera_notes: Some(Box::new(lcc_meta::CameraNotes { active_d_lighting: Some(3), roll_degrees: Some(-1.5), ..Default::default() })),
+            ..Default::default()
+        };
+        let meta = super::meta_of(&m).0;
+        assert_eq!(meta.camera_notes, m.camera_notes);
+        // the catalog keeps them, and a record without them reads back with none
+        let json = serde_json::to_string(&meta).unwrap();
+        assert_eq!(serde_json::from_str::<lcc_catalog::Meta>(&json).unwrap().camera_notes, m.camera_notes);
+        assert!(!serde_json::to_string(&super::meta_of(&lcc_meta::Metadata::default()).0).unwrap().contains("camera_notes"));
+        assert_eq!((meta.lens.as_str(), meta.serial(), meta.iso), ("AF-P DX Nikkor 70-300mm f/4.5-6.3G ED VR", "2000123", Some(50)));
+        assert_eq!((meta.image_number, meta.mechanical_shutter_count), (Some(4321), Some(1234)));
+        assert_eq!((meta.camera_serial.as_str(), meta.profile_lens()), ("", "70.0-300.0 mm f/4.5-6.3"));
+        assert_eq!(crate::sensor_maps::body_key(Some(&meta.camera_serial), Some("_BL1234.NEF")).as_deref(), Some("file:BL"));
+        // Exif wins where it speaks
+        let exif = lcc_meta::Metadata { serial_number: Some("77".into()), lens_model: Some("From Exif".into()), iso: Some(200), ..m };
+        let meta = super::meta_of(&exif).0;
+        assert_eq!((meta.lens.as_str(), meta.serial(), meta.iso, meta.profile_lens()), ("From Exif", "77", Some(200), "From Exif"));
+        assert_eq!(meta.maker_lens, None);
+    }
+
     #[test]
     fn imported_keywords_keep_their_hierarchy() {
         let m = lcc_meta::Metadata {
@@ -2857,6 +3062,163 @@ pub(crate) mod tests {
             }
         }
         Some((best.1, best.0))
+    }
+
+    /// A smaller image area than the sensor (DX on a full-frame body) was never checked against the camera's JPEG: its
+    /// correction is read, but does not start on.
+    #[test]
+    fn a_cropped_image_area_does_not_start_on() {
+        let mut raw = lcc_raw::probe_info(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        raw.opcodes.list3 =
+            vec![lcc_raw::Opcode::WarpRectilinear { planes: vec![[1.0, -0.05, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() }];
+        raw.format = lcc_raw::RawFormat::Nef;
+        let window = |origin: [usize; 2], size: [usize; 2]| lcc_raw::SensorWindow { sensor: [8288, 5520], origin, size };
+        for (stated, on) in [(None, true), (Some(window([0, 0], [8288, 5520])), true), (Some(window([1440, 960], [5408, 3600])), false)] {
+            let (lens, _) = crate::lens_profiles::resolve_raw(&raw, stated, Default::default, None).unwrap();
+            assert_eq!(lens.on_by_default, on, "{stated:?}");
+        }
+    }
+
+    /// A small Z 8 NEF with in-file distortion data and a stated sensor window (`CropHiSpeed`: sensor, size, origin).
+    fn z_nef(window: [u16; 6]) -> Vec<u8> {
+        use lcc_tiff::{ByteOrder, IfdBuilder, ImageData, TiffWriter, Value, tags as t};
+        let rational = |v: f64| {
+            let mut b = ((v * f64::from(1 << 20)).round() as i32).to_le_bytes().to_vec();
+            b.extend_from_slice(&(1i32 << 20).to_le_bytes());
+            b
+        };
+        // DistortionInfo: version, mode 3 (on), radius 21.6 mm, 4 terms, three coefficients, no zoom
+        let mut d = vec![0u8; 84];
+        d[..6].copy_from_slice(b"0100\x03\x01");
+        d[8..16].copy_from_slice(&[0x9a, 0x59, 0x01, 0x00, 0x00, 0x10, 0x00, 0x00]);
+        d[16..20].copy_from_slice(&4u32.to_le_bytes());
+        for (at, k) in [(20, 0.02), (28, 0.01), (36, -0.1)] {
+            d[at..at + 8].copy_from_slice(&rational(k));
+        }
+        for at in [44, 52, 64] {
+            d[at..at + 8].copy_from_slice(&rational(0.0));
+        }
+        let mut info = IfdBuilder::new();
+        info.set(0x0005, Value::Undefined(d));
+        let mut nef_info = b"Nikon\0\x01\x03\0\0".to_vec();
+        nef_info.extend(TiffWriter::new(ByteOrder::Little, false).write(&[info]).unwrap());
+        let mut raw = IfdBuilder::new();
+        raw.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
+        raw.set(t::IMAGE_WIDTH, Value::Long(vec![6]));
+        raw.set(t::IMAGE_LENGTH, Value::Long(vec![4]));
+        raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![16]));
+        raw.set(t::COMPRESSION, Value::Short(vec![t::compression::NONE]));
+        raw.set(t::PHOTOMETRIC, Value::Short(vec![t::photometric::CFA]));
+        raw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+        raw.set(t::CFA_PATTERN_EP, Value::Byte(vec![2, 1, 1, 0]));
+        raw.set(0xc7d5, Value::Undefined(nef_info));
+        raw.set_image(ImageData::Strips { rows_per_strip: 4, strips: vec![vec![0u8; 6 * 4 * 2]] });
+        let mut note = IfdBuilder::new();
+        note.set(0x001b, Value::Short([3].into_iter().chain(window).collect()));
+        let mut maker_note = b"Nikon\0\x02\x10\0\0".to_vec();
+        maker_note.extend(TiffWriter::new(ByteOrder::Big, false).write(&[note]).unwrap());
+        let mut exif = IfdBuilder::new();
+        exif.set(t::MAKER_NOTE, Value::Undefined(maker_note));
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set(t::MAKE, Value::Ascii("NIKON CORPORATION".into()));
+        ifd0.set(t::MODEL, Value::Ascii("NIKON Z 8".into()));
+        ifd0.set_child(t::EXIF_IFD, exif);
+        ifd0.add_sub_ifd(raw);
+        TiffWriter::new(ByteOrder::Big, false).write(&[ifd0]).unwrap()
+    }
+
+    /// A probe of the file itself: a checked body's correction starts on for its normal image area, and not where the
+    /// file states a smaller one, also when the stated window can't be matched to the stored frame.
+    #[test]
+    fn a_probed_nef_starts_on_only_for_the_whole_image_area() {
+        for (window, on) in [([6, 4, 6, 4, 0, 0], true), ([100, 80, 6, 4, 36, 0], false), ([100, 80, 8, 4, 36, 0], false)] {
+            let info = super::probe_bytes("a.NEF", &z_nef(window)).unwrap();
+            assert!(info.lens_from_file && info.preview_only.is_none(), "{window:?}: {info:?}");
+            assert_eq!(info.embedded_lens.map(|l| (l.on_by_default, l.warp.is_some())), Some((on, true)), "{window:?}");
+        }
+    }
+
+    /// A checked body's raw that can't be decoded yet imports with the camera's correction on, as its read will confirm.
+    #[test]
+    fn an_undecodable_raw_of_a_checked_body_starts_with_the_correction_on() {
+        // `by`: something else switches the box on itself, so it is not the camera's to take back: no stand-in
+        for (model, preview_only, by, on, stand_in) in [
+            ("NIKON Z 9", true, "", true, true),
+            ("NIKON Z 9", false, "", false, false),
+            ("NIKON D850", true, "", false, false),
+            ("NIKON Z 9", true, "preset", true, false),
+            ("NIKON Z 9", true, "sidecar", true, false),
+        ] {
+            let dir = std::env::temp_dir().join(format!("lcc-pending-lens-{preview_only}-{on}-{by}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a.NEF"), b"raw").unwrap();
+            if by == "sidecar" {
+                let xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:HasSettings="True" crs:LensProfileEnable="1"/></rdf:RDF></x:xmpmeta>"#;
+                std::fs::write(dir.join("a.xmp"), xmp).unwrap();
+            }
+            let mut s = crate::Session::new().with_fs();
+            if by == "preset" {
+                s.presets.push(lcc_develop::Preset {
+                    id: "user.lens".into(),
+                    name: "lens".into(),
+                    group: "User".into(),
+                    settings: serde_json::json!({"optics": {"lens_profile": true}}),
+                    favorite: false,
+                    builtin: false,
+                });
+                // (a raw shown from its embedded picture gets the default for rendered files)
+                s.import_defaults.other_preset = Some("user.lens".into());
+            }
+            s.media.file_probe = Some(std::sync::Arc::new(move |_| {
+                Ok(crate::media::ProbeInfo {
+                    format: "NEF".into(),
+                    kind: lcc_catalog::MediaKind::Raw,
+                    width: 20,
+                    height: 10,
+                    content_hash: Some("h".into()),
+                    preview_only: preview_only.then(|| "not decodable yet".to_string()),
+                    meta: lcc_catalog::Meta { camera_model: model.into(), ..Default::default() },
+                    ..Default::default()
+                })
+            }));
+            s.execute("library.import", &serde_json::json!({"paths": [dir.join("a.NEF").to_string_lossy()]})).unwrap();
+            let p = s.catalog.photos().next().unwrap();
+            assert_eq!(p.develop.optics.lens_profile, on, "{model}, preview only = {preview_only}, {by}");
+            assert_eq!(p.embedded_lens.is_some(), stand_in, "{model}, {by}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_camera_corrects_its_own_lens_only_in_its_raw_from_a_checked_body() {
+        for (extension, model, own) in [
+            ("NEF", "NIKON Z 9", true),
+            ("nef", "NIKON Z 9 ", true),
+            ("NEFX", "NIKON Z f", true),
+            ("JPG", "NIKON Z 9", false),
+            ("", "NIKON Z 9", false),
+            ("NEF", "NIKON D850", false),
+            ("NEF", "", false),
+        ] {
+            assert_eq!(camera_corrects_lens(extension, model), own, "{extension} {model:?}");
+        }
+    }
+
+    /// Only Nikon's own in-file correction is marked as one the camera applies itself.
+    #[test]
+    fn a_nef_correction_starts_on_and_a_dngs_is_not_marked() {
+        let mut raw = lcc_raw::probe_info(&crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        raw.opcodes.list3 =
+            vec![lcc_raw::Opcode::WarpRectilinear { planes: vec![[1.0, -0.05, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() }];
+        for (format, orientation, marked) in [
+            (lcc_raw::RawFormat::Nef, lcc_geom::Orientation::Normal, true),
+            (lcc_raw::RawFormat::Nef, lcc_geom::Orientation::Rotate90, true),
+            (lcc_raw::RawFormat::Dng, lcc_geom::Orientation::Normal, false),
+        ] {
+            (raw.format, raw.orientation) = (format, orientation);
+            assert_eq!(embedded_lens(&raw).unwrap().on_by_default, marked, "{format:?} {orientation:?}");
+        }
     }
 
     #[test]
@@ -3715,6 +4077,34 @@ pub(crate) mod tests {
     /// Issue #10: a raw variant we can't decode imports as "preview only" with the decoder's
     /// reason, is rendered as the rendered JPEG it is (not as raw), says so to agents, survives a
     /// library reopen, and Reload / Relink clear it once the file decodes (undoably).
+    /// An import notes where each photo's lens record came from, so the Optics panel knows without guessing.
+    #[test]
+    fn import_records_whether_the_lens_correction_is_the_files_own() {
+        for from_file in [true, false] {
+            let dir = std::env::temp_dir().join(format!("lcc-lens-source-{from_file}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("a.NEF"), b"raw").unwrap();
+            let mut s = crate::Session::new().with_fs();
+            s.media.file_probe = Some(std::sync::Arc::new(move |_| {
+                Ok(crate::media::ProbeInfo {
+                    format: "NEF".into(),
+                    kind: lcc_catalog::MediaKind::Raw,
+                    width: 20,
+                    height: 10,
+                    content_hash: Some("h".into()),
+                    embedded_lens: Some(lcc_develop::EmbeddedLens { warp: Some(Default::default()), ..Default::default() }),
+                    lens_from_file: from_file,
+                    ..Default::default()
+                })
+            }));
+            s.execute("library.import", &serde_json::json!({"paths": [dir.join("a.NEF").to_string_lossy()]})).unwrap();
+            let id = s.catalog.photos().next().unwrap().id;
+            assert_eq!(s.lens_from_file.get(&id), Some(&from_file));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[test]
     fn unsupported_raw_imports_as_preview_only_and_survives_reopen() {
         use serde_json::json;

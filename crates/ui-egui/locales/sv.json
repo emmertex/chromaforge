@@ -358,6 +358,7 @@
   "Click to restore · double-click to rename": "Klicka för att återställa · dubbelklicka för att byta namn",
   "Click to type a value": "Klicka för att skriva ett värde",
   "Click Zoom Ratio": "Zoomnivå vid klick",
+  "Zoom Level Labels": "Namn på zoomnivåer",
   "Clipped (assisted culling)": "Klippt (assisterad gallring)",
   "Clone": "Klona",
   "Close": "Stäng",
@@ -2507,5 +2508,6 @@
   "Other platform": "annan plattform",
   "TensorRT downloads": "TensorRT-nedladdningar",
   "TensorRT compatibility matrix": "TensorRT-kompatibilitetsmatris",
-  "Configure ONNX Runtime Library": "Konfigurera ONNX Runtime-biblioteket"
+  "Configure ONNX Runtime Library": "Konfigurera ONNX Runtime-biblioteket",
+  "Include": "Inkludera"
 }

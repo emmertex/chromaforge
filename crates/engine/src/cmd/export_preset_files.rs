@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use super::metadata_files::{FreeNames, ext_of, stem_of};
 use super::{CommandSpec, always, bad, cmd, str_param};
 use crate::export::{ExportOptions, ExportPreset, LIMIT_KB_RANGE, OutputSpace, PPI_RANGE, START_NUMBER_RANGE, builtin_presets, subfolder_problem};
-use crate::preset_import::{Lua, delocalize, parse_lua, read_zip};
+use crate::preset_import::{Lua, delocalize, parse_lua};
 use crate::presets::FolderWalk;
 use crate::{Result, Session};
 
@@ -866,7 +866,7 @@ pub fn parse_bytes(file: &str, bytes: &[u8]) -> Option<std::result::Result<Parse
     match ext_of(file).as_str() {
         "lrtemplate" => from_lrtemplate(file, &text()).map(|r| r.map(|f| Parsed { found: vec![f], skipped: Skipped::default() })),
         "zip" => {
-            let entries = read_zip(bytes).ok()?;
+            let entries = crate::preset_import::read_zip_noting(bytes)?;
             let mut out = Parsed::default();
             for (inner, data) in entries {
                 // past the import's cap nothing more is added: one more than it is enough for [`gather`] to say so
@@ -914,8 +914,15 @@ pub(crate) fn gather(found: &mut Vec<Found>, parsed: Parsed, file: &str, failed:
 pub fn add_found(s: &mut Session, found: Vec<Found>, dry: bool) -> Result<Vec<Value>> {
     let builtins: Vec<String> = builtin_presets().into_iter().map(|b| b.name).collect();
     let mut names = FreeNames::new(builtins.iter().map(String::as_str).chain(s.export_presets.iter().map(|x| x.name.as_str())));
-    // a preset as (lower-case name, settings as JSON text: object keys sorted, so equal settings give equal text)
-    let key = |name: &str, params: &Value| (name.to_ascii_lowercase(), params.to_string());
+    // a preset as (lower-case name, settings as JSON text: object keys sorted, so equal settings give equal text; a custom
+    // metadata selection in its fixed order, so the same groups in another order are the same settings)
+    let key = |name: &str, params: &Value| {
+        let mut p = params.clone();
+        if let Some(f) = p.get_mut("metadataFields").filter(|f| f.is_array()) {
+            *f = crate::export::MetadataFields::from_json(Some(f)).to_json();
+        }
+        (name.to_ascii_lowercase(), p.to_string())
+    };
     let mut have: std::collections::HashSet<(String, String)> = s.export_presets.iter().map(|x| key(&x.name, &x.params)).collect();
     let mut rows = Vec::new();
     let mut changed = false;
@@ -1008,10 +1015,12 @@ fn import_with(s: &mut Session, p: &Value, limits: crate::walk::Limits) -> Resul
                 continue;
             }
         };
+        crate::preset_import::forget_unreadable_zip();
         match parse_bytes(&f, &bytes) {
             Some(Ok(parsed)) => gather(&mut found, parsed, &f, &mut failed),
             Some(Err(e)) => failed.push(json!([f, e])),
-            None => failed.push(json!([f, "not an export preset"])),
+            // (a zip that could not be read says why: it is no export preset of the wrong kind)
+            None => failed.push(json!([f, crate::preset_import::take_unreadable_zip().unwrap_or_else(|| "not an export preset".into())])),
         }
     }
     let imported = add_found(s, found, dry)?;

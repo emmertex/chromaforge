@@ -514,14 +514,14 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let limits = crate::state::LEFT_WIDTH;
     let (sources_r, rest) = if wide {
         let mut rest = area;
-        let (r, max) = crate::panels::side_rect(&mut rest, true, app.ui.import_sources_width, limits, crate::state::RIGHT_WIDTH.min);
+        let (r, max) = crate::panels::side_rect(&mut rest, true, app.ui.import_sources_width, limits, Some(area.width()));
         (Some((r, max)), rest)
     } else {
         (None, area)
     };
     let (middle, settings_r) = if wide {
         let mut middle = rest;
-        let (r, max) = crate::panels::side_rect(&mut middle, false, app.ui.import_settings_width, limits, 0.0);
+        let (r, max) = crate::panels::side_rect(&mut middle, false, app.ui.import_settings_width, limits, Some(area.width()));
         (middle, Some((r, max)))
     } else {
         (rest, None)
@@ -548,14 +548,20 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     // the handles after the contents, so a row reaching a column's edge doesn't take the drag
     if let Some((r, max)) = sources_r
-        && let Some(d) = crate::panels::side_handle(ui, r, true, "importSources", limits, max)
+        && let Some(d) = crate::panels::side_handle(ui, r, true, "importSources", limits, max, true)
     {
         app.ui.import_sources_width = d.width;
+        if d.shift {
+            app.ui.import_settings_width = d.width;
+        }
     }
     if let Some((r, max)) = settings_r
-        && let Some(d) = crate::panels::side_handle(ui, r, false, "importSettings", limits, max)
+        && let Some(d) = crate::panels::side_handle(ui, r, false, "importSettings", limits, max, true)
     {
         app.ui.import_settings_width = d.width;
+        if d.shift {
+            app.ui.import_sources_width = d.width;
+        }
     }
     // Library's toolbar under the browsed photos (View ▸ Show Toolbar): view modes, sort, flags,
     // rating, colour labels and thumbnail size, for culling the card in place
@@ -795,8 +801,7 @@ fn sources(app: &mut LccApp, ui: &mut egui::Ui) {
             group(ui, "Cards and Cameras", |ui| {
                 for (i, (name, path)) in cards.iter().enumerate() {
                     // a card opens at its DCIM folder
-                    let dcim = std::path::Path::new(path).join("DCIM");
-                    let open_at = if dcim.is_dir() { dcim.to_string_lossy().to_string() } else { path.clone() };
+                    let open_at = card_folder(ui, path);
                     let on = current.as_deref().is_some_and(|c| crate::panels::left::same_folder(c, &open_at));
                     source_row(app, ui, &format!("importCard-{i}"), name, &open_at, on, Icon::Card);
                 }
@@ -821,7 +826,7 @@ fn sources(app: &mut LccApp, ui: &mut egui::Ui) {
         // the folders browsed lately, newest first
         let mut recent: Vec<(String, String)> = app.session.catalog.browsed_folders().iter().map(|(f, at)| (at.clone(), f.clone())).collect();
         recent.sort_by(|a, b| b.cmp(a));
-        let recent: Vec<String> = recent.into_iter().map(|(_, f)| f).filter(|f| std::path::Path::new(f).is_dir()).take(6).collect();
+        let recent = recent_folders(ui, recent.into_iter().map(|(_, f)| f));
         if !recent.is_empty() {
             group(ui, "Recent", |ui| {
                 for (i, f) in recent.iter().enumerate() {
@@ -860,6 +865,37 @@ fn sources(app: &mut LccApp, ui: &mut egui::Ui) {
             app.toast_error(ui.ctx(), e);
         }
     }
+}
+
+/// Folders the Import tab checks on disk are checked on a worker thread ([`crate::panels::left::fs_cached`],
+/// at most every [`FOLDER_CHECK_EVERY`] s), never in a frame: a remembered folder on a sleeping NAS, a dropped
+/// share or a drive spinning up held the window for seconds (5.4 s seen) while the Import tab drew.
+const FOLDER_CHECK_EVERY: f64 = 5.0;
+
+/// The most remembered folders checked for the Recent list: it shows [`RECENT_SHOWN`], the newest that are still
+/// there, and the check of each runs on a thread of its own.
+const RECENT_CHECKED: usize = 24;
+const RECENT_SHOWN: usize = 6;
+
+fn is_folder(p: &str) -> bool {
+    std::path::Path::new(p).is_dir()
+}
+
+/// Whether `path` is a folder, from the last background check (`None` before the first answer).
+fn folder_known(ui: &egui::Ui, path: &str) -> Option<bool> {
+    crate::panels::left::fs_cached(ui, "is-dir", path, FOLDER_CHECK_EVERY, is_folder)
+}
+
+/// Where a card opens: its DCIM folder once the background check has found one, else the card.
+fn card_folder(ui: &egui::Ui, card: &str) -> String {
+    let dcim = std::path::Path::new(card).join("DCIM").to_string_lossy().to_string();
+    if folder_known(ui, &dcim) == Some(true) { dcim } else { card.to_string() }
+}
+
+/// The Recent list from the remembered folders, newest first: those the background check found still there
+/// (one missing or not yet checked is left out until its answer comes).
+fn recent_folders(ui: &egui::Ui, newest_first: impl Iterator<Item = String>) -> Vec<String> {
+    newest_first.take(RECENT_CHECKED).filter(|f| folder_known(ui, f) == Some(true)).take(RECENT_SHOWN).collect()
 }
 
 /// The bar over the photos: where they come from, what the big button takes and the button. On a
@@ -1193,13 +1229,11 @@ fn choose_source(app: &mut LccApp, ui: &mut egui::Ui) {
     child.add_space(16.0);
     if app.services.pick_folder.is_some()
         && crate::button::Button::new(crate::i18n::tr("Browse Folder…")).primary().widget("importBrowse").show(&mut child).clicked()
-        && let Some(f) = app.services.pick_folder.as_mut().and_then(|f| f())
     {
-        browse(app, child.ctx(), &f);
+        choose_browse_folder(app, child.ctx());
     }
     for (i, (name, path)) in crate::import_screen::devices(child.ctx()).iter().enumerate() {
-        let dcim = std::path::Path::new(path).join("DCIM");
-        let open_at = if dcim.is_dir() { dcim.to_string_lossy().to_string() } else { path.clone() };
+        let open_at = card_folder(&child, path);
         if crate::button::Button::new(name).widget(format!("importCardBig-{i}")).show(&mut child).clicked() {
             browse(app, child.ctx(), &open_at);
         }
@@ -1542,4 +1576,11 @@ fn preset_row(app: &mut LccApp, ui: &mut egui::Ui, s: &mut ImportSettings) {
         *s = ImportSettings::from_preset(&p.name, &p.settings);
         (s.take, s.opts.rename_start) = (take, rename_start);
     }
+}
+
+/// Browse Folder…: the folder comes back as `library.browse`, shown in the Photos pane.
+pub(crate) fn choose_browse_folder(app: &mut LccApp, ctx: &egui::Context) {
+    let req = crate::pick::PickRequest::folder(crate::i18n::tr("Browse Folder…"));
+    let answer: crate::pick::Answer = |app, ctx, _, p| browse(app, ctx, p.get("path").and_then(Value::as_str).unwrap_or_default());
+    crate::pick::choose(app, ctx, "library.browse", &json!({}), "path", req, crate::pick::folder_now, Some(answer));
 }

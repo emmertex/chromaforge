@@ -1968,7 +1968,9 @@ fn merge_series_files(paths: &[String]) -> lcc_raw::RawImage {
 fn a_defective_photosite_in_every_pixel_shift_frame_is_not_a_block_of_outliers_in_the_merge() {
     let _maps = crate::sensor_maps::change_generation();
     let dir = temp_dir("ps-defect");
-    let size = (48usize, 40usize);
+    // (a frame this size gives the outlier pass the samples it fits its noise model to: a series is repaired by that pass across
+    // its frames now, and a frame of 48 × 40 has too few for a model)
+    let size = (160usize, 120usize);
     let clean = merge_series_files(&write_series(&dir, "_Zm-clean", size, None));
     // (the body of `_Zn…` files is `file:Zn`: nothing has a map for it)
     let hot = merge_series_files(&write_series(&dir, "_Zn", size, Some((20, 16))));

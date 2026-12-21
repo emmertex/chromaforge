@@ -1,8 +1,13 @@
 use crate::json_ext::JsonExt as _;
+use lcc_engine::creations::JobOutput;
+use lcc_engine::job_memory::JobBudget;
+use lcc_print::review::SelectionBasis;
+
+use crate::CommandError;
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lcc_catalog::PhotoId;
-use lcc_layout::tokens::{PhotoInfo, expand};
+use lcc_layout::tokens::PhotoInfo;
 use lcc_layout::{Align, CellKind, Document, Fit};
 use lcc_print::job::{PAPERS, builtin_templates};
 use lcc_print::{Destination, LayoutStyle, PrintSettings};
@@ -14,6 +19,13 @@ use crate::theme::Tokens;
 use crate::widgets::register;
 
 const MAX_JOB_PHOTOS: usize = lcc_print::job::MAX_PHOTOS;
+
+/// The ids a print command names (`ids`), if it does.
+fn named_ids(p: &Value) -> Result<Option<Vec<PhotoId>>, String> {
+    let Some(v) = p.get("ids").filter(|v| !v.is_null()) else { return Ok(None) };
+    let list = v.as_array().ok_or("ids must be an array of photo ids")?;
+    list.iter().map(|v| v.as_u64().map(PhotoId).ok_or_else(|| format!("ids must be photo ids, not {v}"))).collect::<Result<_, _>>().map(Some)
+}
 const RULER: f32 = 18.0;
 
 const RESIZE_HANDLE: f32 = 10.0;
@@ -227,6 +239,62 @@ fn sync_trust(pu: &mut PrintUi) {
     pu.trusted_certs = lcc_print::ipp::trusted_certificates();
 }
 
+/// `warnings`, and the one about the renders if there is one.
+fn with_warning(mut warnings: Vec<String>, renders: &Option<String>) -> Vec<String> {
+    warnings.extend(renders.clone());
+    warnings
+}
+
+/// How many photos a print would take, without listing them.
+fn job_count(app: &mut LccApp, one: bool) -> usize {
+    if one {
+        return usize::from(app.session.active().is_some());
+    }
+    let selected = app.session.selection.ids.len();
+    if selected > 0 { selected } else { app.session.visible().len() }
+}
+
+/// Most photos in a saved print: its pages are kept in the catalog, which holds a layout up to a set size.
+const MAX_SAVED_PHOTOS: usize = 5_000;
+
+/// Refuses a print or saved print of more photos than it holds (`max`), rather than leaving some out.
+fn check_job_count(count: usize, what: &str, max: usize) -> Result<(), String> {
+    if count > max {
+        return Err(format!("{count} photos are selected and {what} takes at most {max}: select fewer photos"));
+    }
+    Ok(())
+}
+
+/// The commands that start a print. They come here and not through the module's other commands so that a job too
+/// large for this computer keeps its figures. `None`: not one of them.
+pub(crate) fn job_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, CommandError>> {
+    Some(match id {
+        // File ▸ Print… / Printer…, Print ▸ Print…, ⌘P: the Print module; in it, its Print button (to the printer or
+        // file its Print Job panel names)
+        "dialog.print" if app.ui.module != crate::module::ModuleId::Print => app.run_typed("module.print", json!({})),
+        "dialog.print" => app.run_typed("printui.print", p.clone()),
+        // Print to PDF: the Print module's layout and Print Job settings, as a PDF file
+        "app.print" => {
+            let mut params = p.clone();
+            if !params.is_object() {
+                params = json!({});
+            }
+            *params.field_mut("destination") = json!("pdf");
+            app.run_typed("printui.print", params)
+        }
+        "printui.print" | "printui.printOne" => {
+            ensure_loaded(app);
+            let r = start(app, id, p);
+            if r.is_ok() {
+                persist_reported(app, None);
+            }
+            r
+        }
+        _ => return None,
+    })
+}
+
+/// The photos a print takes: the active one, else the selection, else everything shown.
 pub fn job_photos(app: &mut LccApp, one: bool) -> Vec<PhotoId> {
     if one {
         return app.session.active().into_iter().collect();
@@ -234,9 +302,9 @@ pub fn job_photos(app: &mut LccApp, one: bool) -> Vec<PhotoId> {
 
     let sel = app.session.selection.ids.clone();
     if !sel.is_empty() {
-        return sel.into_iter().take(MAX_JOB_PHOTOS).collect();
+        return sel;
     }
-    app.session.visible().iter().copied().take(MAX_JOB_PHOTOS).collect()
+    app.session.visible().to_vec()
 }
 
 fn ids_text(ids: &[PhotoId]) -> Vec<String> {
@@ -244,7 +312,33 @@ fn ids_text(ids: &[PhotoId]) -> Vec<String> {
 }
 
 fn info_of(app: &LccApp, id: &str) -> PhotoInfo {
-    id.parse::<u64>().ok().and_then(|n| app.session.catalog.photo(PhotoId(n))).map(|p| lcc_engine::creations::photo_info(p)).unwrap_or_default()
+    crate::book::photo_info(app, id)
+}
+
+/// The page of the job the preview shows, its number and how many there are. Only the photos on that page are
+/// listed, so a job of the whole catalog costs no more to preview than a short one.
+fn page_document(app: &mut LccApp, page: usize) -> Result<(Document, usize, usize), String> {
+    let count = job_count(app, false);
+    check_job_count(count, "a print", MAX_JOB_PHOTOS)?;
+    let pages = app.print.settings.page_count(count).map_err(|e| e.to_string())?;
+    let page = page.min(pages.saturating_sub(1));
+    let settings = &app.print.settings;
+    let doc = if app.session.selection.ids.is_empty() {
+        let photos = app.session.visible();
+        settings.build_page(count, page, |range| ids_text(photos.get(range).unwrap_or_default()))
+    } else {
+        let photos = &app.session.selection.ids;
+        settings.build_page(count, page, |range| ids_text(photos.get(range).unwrap_or_default()))
+    }
+    .map_err(|e| e.to_string())?;
+    Ok((doc, page, pages))
+}
+
+/// How many pages the job has, and how many photos.
+fn job_size(app: &mut LccApp) -> Result<(usize, usize), String> {
+    let count = job_count(app, false);
+    check_job_count(count, "a print", MAX_JOB_PHOTOS)?;
+    Ok((app.print.settings.page_count(count).map_err(|e| e.to_string())?, count))
 }
 
 fn document(app: &mut LccApp) -> Result<(Document, Vec<PhotoId>), String> {
@@ -444,8 +538,8 @@ fn persist_reported(app: &mut LccApp, ctx: Option<&egui::Context>) {
 }
 
 fn state_json(app: &mut LccApp) -> Value {
-    let (pages, photos, err) = match document(app) {
-        Ok((d, ids)) => (d.pages.len(), ids.len(), None),
+    let (pages, photos, err) = match job_size(app) {
+        Ok((pages, photos)) => (pages, photos, None),
         Err(e) => (0, 0, Some(e)),
     };
     let pu = &app.print;
@@ -739,7 +833,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             s.validate().map_err(|e| e.to_string())?;
         }
         "printui.page" => {
-            let n = document(app).map(|d| d.0.pages.len()).unwrap_or(1).max(1);
+            let n = job_size(app).map(|s| s.0).unwrap_or(1).max(1);
             let want = match (p.get("page").and_then(Value::as_u64), p.get("delta").and_then(Value::as_i64)) {
                 (Some(pg), _) => (pg as usize).saturating_sub(1),
                 (None, Some(d)) => (app.print.page as i64 + d).clamp(0, n as i64 - 1) as usize,
@@ -988,8 +1082,9 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             #[cfg(target_arch = "wasm32")]
             return Err("printing is not available in the browser".into());
         }
-        "printui.print" | "printui.printOne" => return start(app, id, p),
         "printui.saveCreation" => {
+            let count = job_count(app, false);
+            check_job_count(count, "a saved print", MAX_SAVED_PHOTOS)?;
             let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).ok_or("missing name")?.to_string();
             let (mut doc, ids) = document(app)?;
             if ids.is_empty() {
@@ -1048,7 +1143,7 @@ fn write_checked(
     files.iter().try_for_each(|(path, bytes)| write(path, bytes))
 }
 
-fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
+fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
     if cfg!(target_arch = "wasm32") {
         return Err("printing is not available in the browser".into());
     }
@@ -1060,19 +1155,54 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     if let Some(d) = p.get("destination") {
         settings.destination = serde_json::from_value(d.clone()).map_err(|e| format!("destination: {e}"))?;
     }
-    let ids = job_photos(app, one);
+    let named = named_ids(p)?;
+    check_job_count(named.as_ref().map_or_else(|| job_count(app, one), Vec::len), "a print", MAX_JOB_PHOTOS)?;
+    let basis = if one {
+        SelectionBasis::One
+    } else if named.is_some() || !app.session.selection.ids.is_empty() {
+        SelectionBasis::Selection
+    } else {
+        SelectionBasis::AllVisible
+    };
+    let ids = match named {
+        Some(ids) => ids,
+        None => job_photos(app, one),
+    };
     if ids.is_empty() {
         return Err("no photos to print".into());
     }
+    if let Some(gone) = ids.iter().find(|id| app.session.catalog.photo(**id).is_none()) {
+        return Err(format!("no photo {}", gone.0).into());
+    }
     let printer = p.get("printer").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| app.print.printer_uri.clone());
-    let path = match settings.destination {
-        Destination::Printer => {
-            if printer.trim().is_empty() {
-                return Err("choose a printer (Find Printers, or enter an ipp:// URI or, on Windows, the printer's name)".into());
-            }
-            lcc_print::send::check_printer(&printer).map_err(|e| e.to_string())?;
-            String::new()
+    let doc = settings.build(&ids_text(&ids)).map_err(|e| e.to_string())?;
+    // what needs no file and no printer: the address's form, then whether this computer can hold the job, then
+    // whether a large one is wanted; only then is a file name asked for
+    if settings.destination == Destination::Printer {
+        if printer.trim().is_empty() {
+            return Err("choose a printer (Find Printers, or enter an ipp:// URI or, on Windows, the printer's name)".into());
         }
+        lcc_print::send::check_printer(&printer).map_err(|e| e.to_string())?;
+    }
+    let dpi = if settings.job.draft { settings.job.dpi.min(150.0) } else { settings.job.dpi };
+    let depth = if settings.job.color.bit16 && settings.destination != Destination::Jpeg {
+        lcc_pipeline::OutputDepth::U16
+    } else {
+        lcc_pipeline::OutputDepth::U8
+    };
+    // (pages are drawn at the job's own resolution even in a draft, and a printer may want them as pictures)
+    let output = if settings.destination == Destination::Pdf { JobOutput::Pdf } else { JobOutput::Paged { dpi: settings.job.dpi, bleed: false } };
+    let budget = JobBudget::here(app.session.job_memory_override, None);
+    let refused = |e: lcc_engine::creations::PrepareError| {
+        CommandError::from(e.into_engine("this print", "print fewer photos, or use a smaller paper or a lower resolution"))
+    };
+    let root = app.session.scratch_dir.clone();
+    let asked = lcc_engine::creations::spill_asked(p).map_err(|e| e.to_string())?;
+    let spill = lcc_engine::creations::precheck_print(&doc, dpi, depth, output, &budget, root.as_deref(), asked).map_err(refused)?;
+    let review = lcc_engine::creations::review_of(&app.session, &doc, dpi, settings.destination.clone(), settings.job.copies, basis);
+    lcc_engine::creations::confirmed(p, review)?;
+    let path = match settings.destination {
+        Destination::Printer => String::new(),
         Destination::Pdf | Destination::Jpeg => {
             let given = p.get("path").and_then(Value::as_str).map(str::to_string).filter(|s| !s.trim().is_empty());
             match given {
@@ -1095,7 +1225,6 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             }
         }
     };
-    let doc = settings.build(&ids_text(&ids)).map_err(|e| e.to_string())?;
     // every file this print writes, not only the one the user named: a JPEG print of several
     // pages writes `stem-1.jpg`, `stem-2.jpg`, …, any of which could be an original
     let targets = match settings.destination {
@@ -1108,15 +1237,11 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     }
     let guard = app.session.original_guard();
 
-    let dpi = if settings.job.draft { settings.job.dpi.min(150.0) } else { settings.job.dpi };
-
     let color = lcc_print::color::ColorJob::load(&settings.job.color).map_err(|e| e.to_string())?;
-    let depth = if settings.job.color.bit16 && settings.destination != Destination::Jpeg {
-        lcc_pipeline::OutputDepth::U16
-    } else {
-        lcc_pipeline::OutputDepth::U8
-    };
-    let (jobs, infos) = lcc_engine::creations::prepare_jobs_depth(&mut app.session, &doc, dpi, depth)?;
+    let mut prepared =
+        lcc_engine::creations::prepare_jobs_spilling(&mut app.session, &doc, dpi, depth, output, &budget, "print", spill).map_err(refused)?;
+    let finish = lcc_engine::creations::PrintFinish { sharpening: settings.job.sharpening, media: settings.job.media, color: color.clone() };
+    prepared.set_finish(finish);
     let pages = doc.pages.len();
     let title = app.print.template.clone().unwrap_or_else(|| "Print".into());
     let write = app.services.write_shared.clone();
@@ -1127,9 +1252,17 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = cancel.clone();
     let work = move |handle: lcc_engine::activity::TaskHandle| -> Result<Value, String> {
-        let mut src = lcc_engine::creations::run_jobs_until(jobs, infos, &|| stop.load(std::sync::atomic::Ordering::Relaxed))?;
-        src.sharpen_for_print(settings.job.sharpening, settings.job.media);
-        src.apply_print_color(&color);
+        // memory running short: the row says so, and critical memory pauses it (✕ ends the pause)
+        let say = |note: lcc_engine::pressure_watch::Note| handle.detail(note.text());
+        let stopped = || stop.load(std::sync::atomic::Ordering::Relaxed);
+        let watch = lcc_engine::pressure_watch::Watch::with_row(&say, &stopped);
+        let src = match lcc_engine::creations::run_jobs_on_row(prepared, &watch) {
+            Ok(src) => src,
+            // stopped for memory with nothing written: a result like any other, not an error
+            Err(lcc_engine::creations::RenderStop::Pressure(refusal)) => return Ok(json!({"stopped": "pressure", "held": refusal.needed})),
+            Err(e) => return Err(e.to_string()),
+        };
+        let small = src.warning().map(str::to_string);
         let text = lcc_print::text::ShapedText::with_system_fonts();
         let progress = &mut |page: usize, pages: usize| {
             if page.saturating_add(1) >= pages {
@@ -1160,6 +1293,7 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                         components: 3,
                     }),
                     photo_profile: color.profile.clone(),
+                    page_counts: Vec::new(),
                 };
                 if dest == Destination::Printer {
                     let user = std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_else(|_| "user".into());
@@ -1180,13 +1314,13 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                         "copies": sent.copies,
                         "state": sent.state.as_ref().map(|s| s.label()),
                         "pages": sent.pages,
-                        "warnings": sent.warnings,
+                        "warnings": with_warning(sent.warnings, &small),
                     }));
                 }
                 let out = lcc_print::output::to_pdf(&doc, &settings, &src, &text, &opt, progress).map_err(|e| e.to_string())?;
                 let bytes = out.files.into_iter().next().ok_or("the PDF was not written")?;
                 write_checked(&guard, &[(&path, &bytes)], &write_file)?;
-                Ok(json!({"path": path, "pages": out.pages, "bytes": bytes.len(), "warnings": out.warnings}))
+                Ok(json!({"path": path, "pages": out.pages, "bytes": bytes.len(), "warnings": with_warning(out.warnings, &small)}))
             }
             Destination::Jpeg => {
                 let out = lcc_print::output::to_jpeg_icc(&doc, &settings, &src, &text, color.profile.as_deref().map(Vec::as_slice), progress)
@@ -1195,7 +1329,7 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                 let paths = lcc_engine::creations::page_paths(&path, out.files.len(), 1, Some("jpg"));
                 let files: Vec<(&str, &[u8])> = paths.iter().map(String::as_str).zip(out.files.iter().map(Vec::as_slice)).collect();
                 write_checked(&guard, &files, &write_file)?;
-                Ok(json!({"paths": paths, "pages": out.pages, "warnings": out.warnings}))
+                Ok(json!({"paths": paths, "pages": out.pages, "warnings": with_warning(out.warnings, &small)}))
             }
         }
     };
@@ -1209,12 +1343,19 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             app.print.busy = false;
             sync_trust(&mut app.print);
             match r {
+                Ok(v) if v.get("stopped").and_then(Value::as_str) == Some("pressure") => {
+                    let msg = crate::i18n::tr("Printing stopped: the computer ran short of memory. Nothing was written or sent.").to_string();
+                    app.print.last = Some(v);
+                    app.toast_error(ctx, msg);
+                }
                 Ok(v) => {
-                    let msg = if let Some(j) = v.get("job") {
+                    let mut msg = if let Some(j) = v.get("job") {
                         crate::i18n::tr_format!("Sent {n} page(s) to the printer (job {j})", n = v.field("pages"), j = j)
                     } else {
                         crate::i18n::tr_format!("Printed {n} page(s) to file", n = v.field("pages"))
                     };
+                    let warnings: Vec<&str> = v.field("warnings").as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    msg += &crate::export_task::warnings_note(&warnings);
                     app.print.last = Some(v);
                     app.toast(ctx, msg);
                 }
@@ -1271,11 +1412,16 @@ fn cmd(app: &mut LccApp, ctx: &egui::Context, id: &str, p: Value) {
 
 fn toolbar(ui: &mut egui::Ui, app: &mut LccApp) {
     let t = Tokens::get(ui.ctx());
-    let n = document(app).map(|d| d.0.pages.len()).unwrap_or(0);
-    let photos = job_photos(app, false).len();
+    let n = job_size(app).map(|s| s.0).unwrap_or(0);
+    let photos = job_count(app, false);
     egui::Panel::bottom("print_toolbar")
-        .exact_size(t.bottom_bar_h)
-        .frame(egui::Frame::NONE.fill(t.chrome).inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 0 }))
+        .exact_size(crate::look::dense(ui).map_or(t.bottom_bar_h, |s| s.grid.footer_h))
+        .frame(egui::Frame::NONE.fill(crate::look::dense(ui).map_or(t.chrome, |s| s.panel)).inner_margin(egui::Margin {
+            left: 12,
+            right: 12,
+            top: 0,
+            bottom: 0,
+        }))
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 let ctx = ui.ctx().clone();
@@ -1323,25 +1469,25 @@ fn center(ui: &mut egui::Ui, app: &mut LccApp) {
     ui.allocate_rect(area, Sense::hover());
     register(&ctx, "view:module:print", area);
     let p = ui.painter().clone();
-    // the left column leaves the right one its minimum
-    let right_min = if crate::module::edge_visible(app, Edge::Right) { crate::state::RIGHT_WIDTH.min } else { 0.0 };
+    // both columns, when both are shown, have one maximum width
+    let pair = (crate::module::edge_visible(app, Edge::Left) && crate::module::edge_visible(app, Edge::Right)).then(|| area.width());
     if crate::module::edge_visible(app, Edge::Left) {
-        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, right_min);
+        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, pair);
         p.rect_filled(left, 0.0, t.chrome);
         p.line_segment([left.right_top(), left.right_bottom()], Stroke::new(1.0, t.divider));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(left.shrink(10.0)));
         template_browser(&mut child, app);
-        if let Some(d) = crate::panels::side_handle(ui, left, true, "print:left", crate::state::LEFT_WIDTH, max) {
+        if let Some(d) = crate::panels::side_handle(ui, left, true, "print:left", crate::state::LEFT_WIDTH, max, pair.is_some()) {
             app.ui.set_side_width(true, d);
         }
     }
     if crate::module::edge_visible(app, Edge::Right) {
-        let (right, max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, 0.0);
+        let (right, max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, pair);
         p.rect_filled(right, 0.0, t.chrome);
         p.line_segment([right.left_top(), right.left_bottom()], Stroke::new(1.0, t.divider));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(right.shrink(10.0)));
         settings_panels(&mut child, app);
-        if let Some(d) = crate::panels::side_handle(ui, right, false, "print:right", crate::state::RIGHT_WIDTH, max) {
+        if let Some(d) = crate::panels::side_handle(ui, right, false, "print:right", crate::state::RIGHT_WIDTH, max, pair.is_some()) {
             app.ui.set_side_width(false, d);
         }
     }
@@ -1954,9 +2100,7 @@ fn page_setup_bar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::left_to_right(egui::Align::Center)));
     let s = app.print.settings.page.size;
     let landscape = s.w > s.h;
-    let cur = PAPERS
-        .iter()
-        .find(|p| (p.size.w - s.w.min(s.h)).abs() < 0.5 && (p.size.h - s.w.max(s.h)).abs() < 0.5)
+    let cur = lcc_print::job::paper_for(s)
         .map(|p| crate::i18n::tr(p.label).to_string())
         .unwrap_or_else(|| format!("{:.2} × {:.2} in", s.w / 72.0, s.h / 72.0));
     child.label(crate::i18n::tr("Page Setup:"));
@@ -1998,16 +2142,15 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
     p.rect_filled(area, 0.0, t.canvas);
     let bar = Rect::from_min_size(area.min + vec2(12.0, 6.0), vec2(area.width() - 24.0, 28.0));
     page_setup_bar(ui, app, bar);
-    let (doc, _) = match document(app) {
+    let (doc, shown, n) = match page_document(app, app.print.page) {
         Ok(d) => d,
         Err(e) => {
             p.text(area.center(), Align2::CENTER_CENTER, e, t.font(14.0), t.caution);
             return;
         }
     };
-    let n = doc.pages.len().max(1);
-    app.print.page = app.print.page.min(n - 1);
-    let Some(layout) = doc.pages.get(app.print.page) else { return };
+    app.print.page = shown;
+    let Some(layout) = doc.pages.first() else { return };
     let page = &doc.page;
     let rulers = app.print.rulers;
     let inner = Rect::from_min_max(
@@ -2031,8 +2174,24 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
         let c = rect(&page.content());
         p.rect_stroke(c, 0.0, Stroke::new(1.0, guide.gamma_multiply(0.8)), StrokeKind::Inside);
     }
-    let infos: Vec<Option<PhotoInfo>> =
-        layout.cells.iter().map(|c| c.as_photo().and_then(|ph| ph.photo.as_deref()).map(|id| info_of(app, id))).collect();
+    // (a photo's number in the job is known only to the job: looked up when a text cell asks for it)
+    let numbers: Option<std::collections::HashMap<u64, usize>> = layout
+        .cells
+        .iter()
+        .any(|c| matches!(&c.kind, CellKind::Text(t) if lcc_layout::tokens::uses_token(&t.text, "seq")))
+        .then(|| lcc_engine::creations::first_appearance(job_photos(app, false).iter().map(|id| id.0)));
+    let infos = lcc_layout::tokens::page_infos(
+        layout,
+        &|id| {
+            let mut info = info_of(app, id);
+            if let Some(numbers) = &numbers {
+                info.seq = id.parse::<u64>().ok().and_then(|n| numbers.get(&n).copied()).unwrap_or(0);
+            }
+            info
+        },
+        app.print.page + 1,
+        n,
+    );
     let dimensions = app.print.show && app.print.dimensions;
     let units = app.print.units;
     let show_cells = app.print.show && app.print.cells;
@@ -2079,9 +2238,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
                 }
             }
             CellKind::Text(tc) => {
-                let src = tc.source.and_then(|s| infos.get(s).cloned().flatten()).or_else(|| infos.iter().flatten().next().cloned());
-                let info = PhotoInfo { page: pi + 1, pages: n, ..src.unwrap_or_default() };
-                let s = expand(&tc.text, &info);
+                let s = lcc_layout::tokens::text_of(tc, &infos, pi + 1, n);
                 let c = tc.style.color;
                 let size = (tc.style.size * k).max(1.0);
                 if size < 3.0 {
@@ -2153,9 +2310,7 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
 }
 
 fn paper_text(size: lcc_layout::Size, unit: Unit) -> String {
-    let near = |a: f32, b: f32| (a - b).abs() < 0.6;
-    if let Some(p) = PAPERS.iter().find(|p| (near(p.size.w, size.w) && near(p.size.h, size.h)) || (near(p.size.w, size.h) && near(p.size.h, size.w)))
-    {
+    if let Some(p) = lcc_print::job::paper_for(size) {
         return crate::i18n::tr(p.label).to_string();
     }
     let per = unit.per_inch() as f32 / 72.0;
@@ -2184,10 +2339,7 @@ fn draw_photo(p: &egui::Painter, app: &LccApp, id: PhotoId, r: Rect, ph: &lcc_la
     };
     let [tw, th] = tex.size;
     let (mut iw, mut ih) = (tw as f32, th as f32);
-    let mut turns = ph.rotate % 4;
-    if ph.rotate_to_fit && tw != th && ((tw > th) != (r.width() > r.height())) {
-        turns = (turns + 1) % 4;
-    }
+    let turns = lcc_layout::render::quarter_turns(ph, tw, th, f64::from(r.width()), f64::from(r.height()));
     if turns % 2 == 1 {
         std::mem::swap(&mut iw, &mut ih);
     }
@@ -2204,12 +2356,8 @@ fn draw_photo(p: &egui::Painter, app: &LccApp, id: PhotoId, r: Rect, ph: &lcc_la
 
     let uv = |q: Pos2| -> Pos2 {
         let (u, v) = ((q.x - shown.left()) / shown.width(), (q.y - shown.top()) / shown.height());
-        match turns {
-            1 => pos2(v, 1.0 - u),
-            2 => pos2(1.0 - u, 1.0 - v),
-            3 => pos2(1.0 - v, u),
-            _ => pos2(u, v),
-        }
+        let (u, v) = lcc_layout::render::turn_uv(turns, u, v);
+        pos2(u, v)
     };
     let mut mesh = egui::Mesh::with_texture(tex.id());
     for q in [vis.left_top(), vis.right_top(), vis.right_bottom(), vis.left_bottom()] {

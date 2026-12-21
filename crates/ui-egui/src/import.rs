@@ -1697,6 +1697,14 @@ pub(crate) fn scan_note(d: &ImportDialog) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+/// Copy to / Move to's Choose…: the folder comes back as `import.chooseDestination` (the review's
+/// options, or the Import tab's with `tab`) once the chooser closes.
+pub(crate) fn choose_destination(app: &mut LccApp, ctx: &egui::Context, tab: bool) {
+    let req = crate::pick::PickRequest::folder(crate::i18n::tr("Choose Folder…"));
+    let params = if tab { json!({"tab": true}) } else { json!({}) };
+    crate::pick::choose(app, ctx, "import.chooseDestination", &params, "path", req, crate::pick::folder_now, None);
+}
+
 /// The dialog body: options, then the candidate grid.
 pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
     let t = Tokens::get(ui.ctx());
@@ -1877,11 +1885,8 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             ui.spacing_mut().item_spacing.x = 4.0;
             let shown = if d.destination.trim().is_empty() { crate::i18n::tr("Catalog Originals").to_string() } else { d.destination.clone() };
             ui.label(egui::RichText::new(shown).color(Tokens::get(ui.ctx()).text_label));
-            if app.services.pick_folder.is_some()
-                && crate::widgets::text_button(ui, "importDest", crate::i18n::tr("Choose…"), false).clicked()
-                && let Some(f) = app.services.pick_folder.as_mut().and_then(|f| f())
-            {
-                d.destination = f;
+            if app.services.pick_folder.is_some() && crate::widgets::text_button(ui, "importDest", crate::i18n::tr("Choose…"), false).clicked() {
+                choose_destination(app, ui.ctx(), false);
             }
             if !d.destination.is_empty() && crate::widgets::text_button(ui, "importDestReset", crate::i18n::tr("Library"), false).clicked() {
                 d.destination.clear();

@@ -47,12 +47,16 @@ pub const EXTENSIONS: &[&str] = &[
     "heic", "heif", "avif", // a HEIC without the `heif` feature is reported as failed
     "iiq", "crw", "mrw", "x3f", "kdc", "mos", "erf", "3fr", "fff", "mef", "gpr",
     // FITS, the format of astrophotography cameras and software (issue #1604)
-    "fits", "fit", "fts", // video clips (MediaKind::Video; see VIDEO_EXTENSIONS)
-    "mp4", "m4v", "mov", "mkv", "webm", "mts", "m2ts", "3gp", "mxf",
+    "fits", "fit", "fts", // video clips (MediaKind::Video; the same list as VIDEO_EXTENSIONS, pinned by a test)
+    "mp4", "m4v", "mov", "mkv", "webm", "mts", "m2ts", "3gp", "mxf", "mpg", "mpeg", "vob", "m2v",
 ];
 
-/// Video clip extensions (lower case): imported as [`MediaKind::Video`].
-pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "mts", "m2ts", "3gp", "mxf"];
+/// Video clip extensions (lower case): imported as [`MediaKind::Video`]. The one list of what is a video by
+/// name: file import, dropped bytes and a Lightroom catalog's videos ([`crate::lightroom_catalog`]) all ask it.
+/// It names containers `lcc-video` opens (which sniffs the content, not the extension, so the list is only the
+/// front door): MP4/MOV family, Matroska, MPEG-TS (`.mts`/`.m2ts`; not `.ts`, which is TypeScript's), MPEG program
+/// streams and MXF. AVI and WMV are not here: nothing opens them, so they are not offered.
+pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "mts", "m2ts", "3gp", "mxf", "mpg", "mpeg", "vob", "m2v"];
 
 /// Whether a file name's extension is a video clip's.
 pub fn is_video_name(name: &str) -> bool {
@@ -680,6 +684,16 @@ impl ImportDefaults {
         }
         self.raw_preset.as_deref()
     }
+}
+
+/// Whether import's defaults would turn lens corrections on for `p` without a camera's own correction (a default
+/// preset). Such a photo gets no stand-in record ([`crate::files::unread_camera_lens`]): the switch is not the
+/// camera's, so reading the file must not take it back.
+pub(crate) fn lens_on_without_camera(s: &Session, p: &Photo) -> bool {
+    let mut plain = p.clone();
+    plain.embedded_lens = None;
+    apply_import_defaults(s, &mut plain);
+    plain.develop.optics.lens_profile
 }
 
 /// Give a freshly imported photo its default settings: the camera defaults, then the matching
@@ -3526,6 +3540,8 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                 }
                 p.sha1 = info.sha1.filter(|h| lcc_catalog::is_sha1_hex(h));
                 p.embedded_lens = info.embedded_lens.map(Box::new);
+                // (where it came from, so the Optics panel doesn't have to guess)
+                s.lens_from_file.insert(id, info.lens_from_file);
                 // a merged pixel-shift file says in its own XMP which frames it was made from: those in the library
                 // are found again, when the photos agree with what the file says (a frame that is not there, or whose
                 // photo does not agree, stays in the list as not found; see `Session::restored_merge_sources`)
@@ -3539,6 +3555,16 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                     .and_then(lcc_raw::merge_provenance::Provenance::from_packet)
                     .map(|prov| Box::new(s.restored_merge_sources(&merged_path, &prov)));
                 p.set_preview_only(info.preview_only.clone());
+                // a raw that can't be decoded yet: its camera's own correction still starts on
+                // (not one a sidecar or a default preset switches on itself)
+                if p.embedded_lens.is_none()
+                    && info.preview_only.is_some()
+                    && crate::files::camera_corrects_lens(p.extension(), &p.meta.camera_model)
+                    && !sidecar.as_ref().is_some_and(crate::sidecar::SidecarData::turns_lens_on)
+                    && !lens_on_without_camera(s, &p)
+                {
+                    p.embedded_lens = Some(Box::new(crate::files::unread_camera_lens()));
+                }
                 // a clip's stream facts land with the photo record: one undo step with the import
                 p.video = info.video;
                 p.duration = info.duration;
@@ -3969,6 +3995,26 @@ mod prepared_tests {
         let unique: std::collections::HashSet<_> = calibration.iter().collect();
         assert_eq!(calibration.len(), unique.len(), "a duplicate extension would be walked twice");
         assert!(!calibration.contains(&"dng"), "a DNG carries its own matrices and is not fitted to its preview");
+    }
+
+    /// The list of video extensions is the one source of what a video is by name: the import's list
+    /// carries every entry (the folder scan and pickers read that one), each is lower case and listed
+    /// once, and a name is a video exactly when its extension is listed (AVI and WMV, which nothing
+    /// opens, and TypeScript's `.ts` are not).
+    #[test]
+    fn video_extensions_are_import_extensions() {
+        for ext in VIDEO_EXTENSIONS {
+            assert!(EXTENSIONS.contains(ext), "{ext} is not an import extension");
+            assert_eq!(*ext, ext.to_lowercase(), "{ext} must be lower case");
+            assert!(is_video_name(&format!("clip.{ext}")) && is_video_name(&format!("CLIP.{}", ext.to_uppercase())), "{ext}");
+            assert!(is_supported(Path::new(&format!("clip.{ext}"))), "{ext}");
+        }
+        let unique: std::collections::HashSet<_> = VIDEO_EXTENSIONS.iter().collect();
+        assert_eq!(VIDEO_EXTENSIONS.len(), unique.len());
+        for ext in ["avi", "wmv", "ts", "jpg"] {
+            assert!(!is_video_name(&format!("clip.{ext}")), "{ext}");
+        }
+        assert!(!is_video_name("mp4"), "a name without an extension");
     }
 
     /// Nikon's merged pixel-shift NEFX is a raw the app decodes, whatever case its extension is in.

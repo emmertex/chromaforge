@@ -6,7 +6,7 @@ use lcc_engine::activity::{Cancel, TaskGuard};
 use lcc_engine::export::{AfterExport, Destination, ExportOptions, PreparedExport, run_batch_cancellable, set_video_hooks};
 use serde_json::{Value, json};
 
-use crate::LccApp;
+use crate::{CommandError, LccApp};
 
 pub struct ExportTask {
     pub total: usize,
@@ -205,7 +205,7 @@ fn sheet_reply(doc: &lcc_engine::creations::ContactSheetPdf, path: &str) -> Valu
     reply
 }
 
-pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, String> {
+pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, CommandError> {
     if app.export.is_some() {
         return Err("an export is already running".into());
     }
@@ -219,15 +219,26 @@ pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, St
     let cancel = Arc::new(AtomicBool::new(false));
     let (p, c) = (progress.clone(), cancel.clone());
     let (tx, rx) = channel();
+    // (the row exists before the worker, which says on it when memory runs short and it waits)
+    let row = app.session.activity.start("export", "Exporting contact sheet", Cancel::Flag(cancel.clone()));
+    let handle = row.handle();
     let work = move || {
+        let say = |note: lcc_engine::pressure_watch::Note| handle.detail(note.text());
+        let stopped = || c.load(Ordering::Relaxed);
+        let watch = lcc_engine::pressure_watch::Watch::with_row(&say, &stopped);
         let result = prepared
-            .run(&|done| {
-                if let Ok(mut g) = p.lock() {
-                    g.0 = done;
-                }
-                !c.load(Ordering::Relaxed)
-            })
+            .run_watched(
+                &|done| {
+                    if let Ok(mut g) = p.lock() {
+                        g.0 = done;
+                    }
+                    !c.load(Ordering::Relaxed)
+                },
+                &watch,
+            )
             .and_then(|doc| {
+                // (the renders are done: a note left from the last look at memory is stale)
+                watch.clear();
                 if c.load(Ordering::Relaxed) {
                     return Err("Contact sheet cancelled".into());
                 }
@@ -245,10 +256,14 @@ pub fn start_contact_sheet(app: &mut LccApp, params: &Value) -> Result<Value, St
     std::thread::Builder::new().name("contact-sheet".into()).spawn(work).map_err(|e| e.to_string())?;
     #[cfg(target_arch = "wasm32")]
     work();
-    let row = app.session.activity.start("export", "Exporting contact sheet", Cancel::Flag(cancel.clone()));
     row.progress(0, total as u64);
     app.export = Some(ExportTask { total, progress, cancel, rx, guard: row, plugin_destination: None, limit_from: None });
     Ok(json!({"background": true, "total": total}))
+}
+
+/// What the poll puts on the task's row as its detail: the photo being made, if one is named.
+fn detail_to_show(current: &str) -> Option<&str> {
+    Some(current).filter(|c| !c.is_empty())
 }
 
 pub fn apple_photos_note(outcome: &Value) -> String {
@@ -366,9 +381,7 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
 
                     let warnings: Vec<&str> =
                         files.iter().flat_map(|f| f["warnings"].as_array().into_iter().flatten()).filter_map(Value::as_str).collect();
-                    if let Some(first) = warnings.first() {
-                        m += &format!(" · {} warning{}: {first}", warnings.len(), if warnings.len() == 1 { "" } else { "s" });
-                    }
+                    m += &warnings_note(&warnings);
 
                     if let Some(e) = files.iter().rev().find_map(|f| f.get("email")) {
                         m = crate::email_photo::note(e);
@@ -409,7 +422,10 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
         Err(std::sync::mpsc::TryRecvError::Empty) => {
             let (done, current) = task.progress.lock().map(|g| g.clone()).unwrap_or_default();
             task.guard.progress(done as u64, task.total as u64);
-            task.guard.detail(&current);
+            // (a task that names no photo, a contact sheet, leaves the row's text to its worker: a memory note)
+            if let Some(text) = detail_to_show(&current) {
+                task.guard.detail(text);
+            }
 
             app.export_queue.retain(|q| !q.cancel.load(Ordering::Relaxed));
         }
@@ -418,6 +434,14 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             app.toast_error(ctx, crate::i18n::tr("Export stopped unexpectedly"));
             start_next(app, ctx);
         }
+    }
+}
+
+/// What a finished job's notice adds about its warnings: how many, and the first.
+pub(crate) fn warnings_note(warnings: &[&str]) -> String {
+    match warnings.first() {
+        Some(first) => format!(" · {} warning{}: {first}", warnings.len(), if warnings.len() == 1 { "" } else { "s" }),
+        None => String::new(),
     }
 }
 
@@ -504,12 +528,7 @@ mod contact_sheet_tests {
     #[test]
     fn a_contact_sheet_with_warnings_says_so_when_it_finishes() {
         let sheet = |warnings: &[&str]| {
-            let doc = lcc_engine::creations::ContactSheetPdf {
-                bytes: b"%PDF-".to_vec(),
-                pages: 1,
-                photos: 3,
-                warnings: warnings.iter().map(|w| w.to_string()).collect(),
-            };
+            let doc = lcc_engine::creations::ContactSheetPdf::new(b"%PDF-".to_vec(), 1, 3, warnings.iter().map(|w| w.to_string()).collect());
             let reply = sheet_reply(&doc, "Sheet.pdf");
             assert_eq!(reply["warnings"], json!(warnings), "the reply carries the warnings");
             let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
@@ -633,6 +652,15 @@ mod contact_sheet_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A contact sheet names no photo, and its row's text is the worker's memory note: the poll must not wipe it each frame.
+    #[test]
+    fn the_poll_leaves_a_rows_note_alone_when_no_photo_is_named() {
+        assert_eq!(detail_to_show(""), None);
+        assert_eq!(detail_to_show("IMG_0001.NEF"), Some("IMG_0001.NEF"));
+        // (pinned: a name of only a space is a name)
+        assert_eq!(detail_to_show(" "), Some(" "));
+    }
 
     #[test]
     fn a_size_limit_quality_is_reported_only_when_it_lowered_something() {

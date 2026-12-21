@@ -31,6 +31,8 @@ struct Ctx {
     meta: VideoMeta,
     bounds: (f64, f64),
     fps: f64,
+    /// Where the clip's frames are: its own frame list when the decoder gives one (variable frame rate), else `fps`.
+    grid: player::Grid,
     now: f64,
 }
 
@@ -39,15 +41,17 @@ fn ctx(s: &mut Session, c: &str) -> Result<Ctx> {
     let meta = adapter::meta(s, id)?;
     let bounds = player::bounds(&meta);
     let fps = player::fps(&meta);
+    let times = adapter::backend(s).ok().zip(adapter::clip_path(s, id).ok()).and_then(|(be, path)| be.frame_times(&path).ok());
+    let grid = player::Grid::new(times, fps);
     let now = (s.video.clock)();
     s.video.player.attach(id, bounds);
-    Ok(Ctx { id, meta, bounds, fps, now })
+    Ok(Ctx { id, meta, bounds, fps, grid, now })
 }
 
-/// The default poster time: 10 % into the clip, inside the trim.
+/// The poster time in effect: the chosen one, else the default, inside the trim
+/// ([`lcc_video::poster_time`], shared with the grid thumbnail).
 fn poster_of(m: &VideoMeta) -> f64 {
-    let (tin, out) = player::bounds(m);
-    m.poster_time.filter(|t| t.is_finite()).unwrap_or(m.duration * 0.1).clamp(tin, out)
+    lcc_video::poster_time(m.duration, m.trim_in, m.trim_out, m.poster_time)
 }
 
 fn state(s: &mut Session, x: &Ctx) -> Value {
@@ -66,7 +70,7 @@ fn state(s: &mut Session, x: &Ctx) -> Value {
         // true only in `audio-out` builds for clips with decodable sound (else playback is muted)
         "canPlayAudio": m.has_audio && can_play_audio(s, x.id),
         "current": current,
-        "frame": if x.fps > 0.0 { (current * x.fps + 1e-6).floor() } else { 0.0 },
+        "frame": if x.grid.known() { x.grid.index(current) as f64 } else { 0.0 },
         "playing": p.playing,
         "looping": p.looping,
         "trimIn": x.bounds.0,
@@ -129,7 +133,7 @@ fn seek(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "video.seek";
     let x = ctx(s, C)?;
     let t = super::f64_req(p, "time", C)?;
-    s.video.player.seek(t, x.now, x.bounds, x.fps);
+    s.video.player.seek(t, x.now, x.bounds, &x.grid);
     Ok(state(s, &x))
 }
 
@@ -143,7 +147,7 @@ fn step(s: &mut Session, p: &Value) -> Result<Value> {
     if d.unsigned_abs() > player::MAX_STEP as u64 {
         return Err(bad(C, format!("`delta` {d}: at most {} frames", player::MAX_STEP)));
     }
-    s.video.player.step(d, x.now, x.bounds, x.fps);
+    s.video.player.step(d, x.now, x.bounds, &x.grid);
     Ok(state(s, &x))
 }
 
@@ -179,7 +183,7 @@ fn set_poster(s: &mut Session, p: &Value) -> Result<Value> {
     let x = ctx(s, C)?;
     let time = match p.get("time") {
         Some(Value::Null) => None,
-        _ => Some(player::snap(time_param(p, "time", C, &x.meta)?, x.fps).max(0.0)),
+        _ => Some(x.grid.snap(time_param(p, "time", C, &x.meta)?).max(0.0)),
     };
     if time != x.meta.poster_time {
         adapter::commit_poster(s, x.id, time, "Set Poster Frame")?;
@@ -220,7 +224,7 @@ fn capture(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => s.video.player.tick(x.now, x.bounds),
         Some(_) => time_param(p, "time", C, &x.meta)?,
     };
-    let t = player::snap(t, x.fps).clamp(0.0, x.meta.duration);
+    let t = x.grid.snap(t).clamp(0.0, x.meta.duration);
     let be = adapter::backend(s)?;
     let clip = adapter::clip_path(s, x.id)?;
     let _task =

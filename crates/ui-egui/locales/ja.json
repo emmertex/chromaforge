@@ -214,6 +214,7 @@
   "Clear rating and advance": "評価を解除して次へ",
   "Cleared History": "履歴を消去しました",
   "Click Zoom Ratio": "クリック時の拡大率",
+  "Zoom Level Labels": "ズームレベルの表記",
   "Click a shortcut, then press the new keys (Esc cancels).": "ショートカットをクリックして新しいキーを押します（Esc でキャンセル）。",
   "Click a tag to insert it. Examples are for IMG_0042.CR3 taken 14 Jan 2026, 05:58:48.": "タグをクリックすると挿入できます。例は2026年1月14日05:58:48撮影のIMG_0042.CR3です",
   "Click photos in the grid to toggle the keyword; Esc stops": "グリッドの写真をクリックしてキーワードを付け外し（Escで終了）",
@@ -2915,5 +2916,6 @@
   "Other platform": "その他のプラットフォーム",
   "TensorRT downloads": "TensorRT のダウンロード",
   "TensorRT compatibility matrix": "TensorRT 互換性マトリックス",
-  "Configure ONNX Runtime Library": "ONNX Runtime ライブラリを設定"
+  "Configure ONNX Runtime Library": "ONNX Runtime ライブラリを設定",
+  "Include": "含める"
 }

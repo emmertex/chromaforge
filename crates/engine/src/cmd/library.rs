@@ -85,19 +85,21 @@ impl AutoImportScope {
 /// Hidden entries are left out by [`crate::walk::is_hidden_listed`], the rule tethered capture's
 /// listing uses too.
 pub(crate) fn list_top_level_capped(folder: &str, max_entries: usize) -> std::result::Result<(Vec<(String, lcc_watch::Sig)>, bool), String> {
-    let rd = std::fs::read_dir(folder).map_err(|e| format!("{folder}: {e}"))?;
-    let mut entries = rd.flatten();
-    let files: Vec<(String, lcc_watch::Sig)> = entries
-        .by_ref()
-        .take(max_entries)
+    let listing = lcc_readcap::list_dir_capped(std::path::Path::new(folder), max_entries).map_err(|e| format!("{folder}: {e}"))?;
+    let files: Vec<(String, lcc_watch::Sig)> = listing
+        .entries
+        .iter()
         .filter_map(|e| {
             // through a link: its target's type, size and time
             let m = std::fs::metadata(e.path()).ok()?;
-            (m.is_file() && !crate::walk::is_hidden_listed(&e, &m))
+            (m.is_file() && !crate::walk::is_hidden_listed(e, &m))
                 .then(|| (e.path().to_string_lossy().to_string(), lcc_watch::Sig::new(m.len(), m.modified().ok())))
         })
         .collect();
-    Ok((files, entries.next().is_some()))
+    if listing.unreadable > 0 {
+        log::warn!("watched folder {folder}: {} entries could not be read", listing.unreadable);
+    }
+    Ok((files, listing.truncated))
 }
 
 /// The library's photos by the path of the file they came from (a copy's source is not among them:
@@ -1285,11 +1287,13 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let sets_semantic = p.get("semantic").is_some();
                 let sets_only = p.get("only").is_some();
-                s.filter = f;
+                let before = std::mem::replace(&mut s.filter, f);
                 if sets_semantic {
                     if let Some(q) = s.filter.semantic.clone() {
-                        if !sets_only {
-                            s.apply_semantic_filter("library.filter", Some(&q), None, None)?;
+                        if !sets_only && let Err(e) = s.apply_semantic_filter("library.filter", Some(&q), None, None) {
+                            // (a search that didn't happen is not shown as one: nothing of this call is kept)
+                            s.filter = before;
+                            return Err(e);
                         }
                     } else if !sets_only {
                         s.filter.only.clear();

@@ -145,3 +145,86 @@ fn matroska_audio_exports_to_prores_mov_as_pcm_in_sync() {
     let left: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0).collect();
     check(&left);
 }
+
+/// A Matroska clip of `secs` seconds of grey H.264 at 1 fps with the audio track `audio` (codec id, rate,
+/// channels, bits, one `block` of bytes per second, as Matroska writes frames).
+fn mkv_with_audio(path: &Path, secs: u32, audio: (&str, u32, u8, Option<u32>), block: &[u8]) {
+    use filmcraft_matroska::{MkvWriter, MuxOptions, TrackKind, TrackSpec};
+    let mut cfg = filmcraft_h264enc::EncoderConfig::new(W, H, 1, 1);
+    cfg.format = filmcraft_h264enc::PacketFormat::LengthPrefixed;
+    cfg.aud = false;
+    cfg.keyint = 10;
+    let mut enc = filmcraft_h264enc::Encoder::new(cfg).unwrap();
+    let (y, c) = (vec![126u8; (W * H) as usize], vec![128u8; (W * H / 4) as usize]);
+    let mut ps = Vec::new();
+    for i in 0..secs {
+        let f = filmcraft_h264enc::YuvFrame { y: &y, u: &c, v: &c, y_stride: W as usize, uv_stride: (W / 2) as usize };
+        ps.extend(enc.encode(&f, i64::from(i)).unwrap());
+    }
+    ps.extend(enc.flush());
+    let frame_ns = 1_000_000_000u64;
+    let mut v = TrackSpec::new(TrackKind::Video, "V_MPEG4/ISO/AVC");
+    v.codec_private = enc.avcc();
+    v.video_size = Some((W, H));
+    v.default_duration_ns = Some(frame_ns);
+    let mut at = TrackSpec::new(TrackKind::Audio, audio.0);
+    at.audio = Some((f64::from(audio.1), u64::from(audio.2), audio.3.map(u64::from)));
+    let mut w = MkvWriter::new(Cursor::new(Vec::new()), vec![v, at], MuxOptions::default()).unwrap();
+    for (i, p) in ps.iter().enumerate() {
+        w.write_frame(0, p.pts * frame_ns as i64, p.keyframe, &p.data, Some(frame_ns)).unwrap();
+        if (i as u32) < secs {
+            w.write_frame(1, i as i64 * frame_ns as i64, true, block, None).unwrap();
+        }
+    }
+    std::fs::write(path, w.finish().unwrap().into_inner()).unwrap();
+}
+
+#[test]
+fn sound_the_clip_has_but_cannot_be_decoded_is_reported_not_dropped_silently() {
+    let dir = scratch("undecodable");
+    let src = dir.join("flac.mkv");
+    // FLAC is not decoded here (docs/video.md); the container has the track
+    mkv_with_audio(&src, 4, ("A_FLAC", 48_000, 2, None), &[0u8; 64]);
+    let no = AtomicBool::new(false);
+    let a = lcc_video_export::encode_audio_range(&src, 0.0, 3.0, ClipFormat::H264Mp4, &no).unwrap();
+    assert!(a.track.is_none());
+    let Some(lcc_video_export::AudioNote::Undecodable { reason }) = a.note else { panic!("no note: {:?}", a.note) };
+    assert!(!reason.is_empty());
+    // the export itself still writes the movie, and the report says what it left out
+    let out = dir.join("out.mp4");
+    let opts = ClipExportOptions { format: ClipFormat::H264Mp4, quality: 60, max_side: None, out: out.clone() };
+    let rep = export_clip(&src, (0.0, Some(3.0)), &|_| {}, &opts, &AtomicBool::new(false), &|_| {}).unwrap();
+    assert!(!rep.has_audio && matches!(rep.audio_note, Some(lcc_video_export::AudioNote::Undecodable { .. })), "{rep:?}");
+    assert!(out.exists());
+    // sound with nothing of it in the range is not a loss: no note
+    let silent = dir.join("silent.mp4");
+    let opts = ClipExportOptions { out: silent, ..opts };
+    let src = dir.join("grey.mkv");
+    // (a PCM track whose blocks are empty: nothing of the sound lies in the range, and nothing was lost)
+    mkv_with_audio(&src, 4, ("A_PCM/INT/LIT", 48_000, 2, Some(16)), &[]);
+    let rep = export_clip(&src, (0.0, Some(3.0)), &|_| {}, &opts, &AtomicBool::new(false), &|_| {}).unwrap();
+    assert_eq!(rep.audio_note, None, "{rep:?}");
+}
+
+#[test]
+fn sound_longer_than_one_read_is_exported_whole() {
+    // 3700 s of 8 kHz mono PCM (59 MB), past `MAX_RANGE_SECONDS` (3600 s), which the export used to cut the
+    // sound at, with the picture going on and nothing said
+    let secs = 3700u32;
+    let dir = scratch("long");
+    let src = dir.join("long.mkv");
+    let block: Vec<u8> = (0..8000u32).flat_map(|k| (((k % 100) as i16 - 50) * 100).to_le_bytes()).collect();
+    mkv_with_audio(&src, secs, ("A_PCM/INT/LIT", 8_000, 1, Some(16)), &block);
+    let a = lcc_video_export::encode_audio_range(&src, 0.0, f64::from(secs), ClipFormat::ProResMov, &AtomicBool::new(false)).unwrap();
+    let track = a.track.expect("sound");
+    assert_eq!((track.sample_rate, track.channels), (8_000, 1));
+    let frames: u64 = track.packets.iter().map(|p| u64::from(p.duration)).sum();
+    assert_eq!(frames, u64::from(secs) * 8_000, "every second of the range, past the read limit");
+    assert!(frames > (lcc_video::MAX_RANGE_SECONDS * 8_000.0) as u64);
+    // a cancel is honoured while it runs
+    let stop = AtomicBool::new(true);
+    assert!(matches!(
+        lcc_video_export::encode_audio_range(&src, 0.0, f64::from(secs), ClipFormat::ProResMov, &stop),
+        Err(lcc_video_export::ExportClipError::Cancelled)
+    ));
+}

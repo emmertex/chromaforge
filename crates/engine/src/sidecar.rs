@@ -439,6 +439,17 @@ pub struct SidecarData {
 /// The name [`SidecarData::settings_dropped`] and the warning built from it use for the whole `lc:settings` block.
 const SETTINGS_BLOCK: &str = "lc:settings";
 
+impl SidecarData {
+    /// Whether the sidecar's develop settings turn lens corrections on themselves.
+    pub(crate) fn turns_lens_on(&self) -> bool {
+        match &self.develop {
+            Some(DevelopPatch::Full(d)) => d.optics.lens_profile,
+            Some(DevelopPatch::Readable { kept: v, .. } | DevelopPatch::Partial(v)) => crate::crs::turns_lens_on(v),
+            None => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum DevelopPatch {
     /// Our own complete settings (`lc:settings`).
@@ -839,6 +850,7 @@ pub fn merge_into(p: &mut Photo, sc: &SidecarData, now: &str) -> bool {
         },
         Some(DevelopPatch::Partial(v)) => {
             let mut v = v.clone();
+            crate::crs::keep_own_lens_correction(&mut v, crate::files::photo_corrects_lens(p));
             if p.width > 0 && p.height > 0 {
                 crate::crs_masks::refit_radials(&mut v, crate::crs_masks::DEFAULT_ASPECT, p.width as f64 / p.height as f64);
             }
@@ -1215,7 +1227,8 @@ impl SidecarData {
 /// Exif of their first [`ORIENTATION_SPAN`]; when that part doesn't, the Exif may come later ([`late_orientation`]).
 /// A WebP's chunks are always walked, since its last EXIF chunk is the one that counts ([`webp_orientation`]).
 fn file_orientation(path: &str) -> Option<lcc_meta::Orientation> {
-    let mut file = std::fs::File::open(path).ok()?;
+    // (a FIFO or a device named like a photo is not opened)
+    let (mut file, _) = lcc_readcap::open_read(Path::new(path), lcc_readcap::Follow::Links).ok()?;
     let mut head = Vec::new();
     (&mut file).take(ORIENTATION_SPAN).read_to_end(&mut head).ok()?;
     if (head.len() as u64) < ORIENTATION_SPAN {
@@ -1402,6 +1415,9 @@ fn packet(
     analysis: bool,
 ) -> String {
     use crate::export::MetadataPolicy;
+    if let Some(o) = export.filter(|o| o.metadata == MetadataPolicy::Custom) {
+        return custom_packet(p, cat, o);
+    }
     let nz = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
     // Names in `dc:subject`, paths in `lr:hierarchicalSubject` (`keywords::to_file`); an export
     // writes the keywords its options let out
@@ -1469,27 +1485,7 @@ fn packet(
         };
         meta.software = software;
     }
-    // the pixel-filter stack goes in its own namespace, not in `lc:settings`
-    let filters: Vec<lcc_meta::XmpPluginFilter> = p.develop.plugin_filters.iter().map(crate::cmd::plugin_filters::to_xmp).collect();
-    // (a lens picked from the lens database goes with the settings as `optics.lens`, issue #307)
-    // (`None`: the settings can't be written as JSON, so the packet carries no `lc:settings` rather than an empty one)
-    let settings = if filters.is_empty() {
-        settings_json(&*p.develop)
-    } else {
-        let mut d = (*p.develop).clone();
-        d.plugin_filters.clear();
-        settings_json(&d)
-    };
-    // portable: the flat-field map goes with the settings (another catalog reads it back); settings without one are
-    // written exactly as before
-    let settings = match (settings, p.develop.optics.vignetting_calibration.as_ref().and_then(|id| cat.vignetting_map(id))) {
-        (Some(settings), Some(r)) => {
-            let mut v: Value = serde_json::from_str(&settings).unwrap_or(Value::Null);
-            lcc_develop::embed_portable(&mut v, |_| Some(r.map.clone()));
-            Some(serde_json::to_string(&v).unwrap_or(settings))
-        }
-        (settings, _) => settings,
-    };
+    let (settings, filters) = develop_parts(p, cat);
     let flag = match p.flag {
         Flag::None => "none",
         Flag::Pick => "pick",
@@ -1538,6 +1534,66 @@ fn packet(
     match export {
         None => with_regions(x, p),
         Some(_) => x,
+    }
+}
+
+/// The develop settings of a packet (`lc:settings`, `None` when they can't be written as JSON) and its pixel-filter
+/// stack.
+fn develop_parts(p: &Photo, cat: &lcc_catalog::Catalog) -> (Option<String>, Vec<lcc_meta::XmpPluginFilter>) {
+    // the pixel-filter stack goes in its own namespace, not in `lc:settings`
+    let filters: Vec<lcc_meta::XmpPluginFilter> = p.develop.plugin_filters.iter().map(crate::cmd::plugin_filters::to_xmp).collect();
+    // (a lens picked from the lens database goes with the settings as `optics.lens`, issue #307)
+    // (`None`: the settings can't be written as JSON, so the packet carries no `lc:settings` rather than an empty one)
+    let settings = if filters.is_empty() {
+        settings_json(&*p.develop)
+    } else {
+        let mut d = (*p.develop).clone();
+        d.plugin_filters.clear();
+        settings_json(&d)
+    };
+    // portable: the flat-field map goes with the settings (another catalog reads it back); settings without one are
+    // written exactly as before
+    let settings = match (settings, p.develop.optics.vignetting_calibration.as_ref().and_then(|id| cat.vignetting_map(id))) {
+        (Some(settings), Some(r)) => {
+            let mut v: Value = serde_json::from_str(&settings).unwrap_or(Value::Null);
+            lcc_develop::embed_portable(&mut v, |_| Some(r.map.clone()));
+            Some(serde_json::to_string(&v).unwrap_or(settings))
+        }
+        (settings, _) => settings,
+    };
+    (settings, filters)
+}
+
+/// The packet of a DNG export under a custom metadata selection (an Original refuses one): the ticked groups of
+/// [`crate::export::custom_metadata`], with the rating group the colour label and pick flag, with the place names the
+/// library's location, the develop settings only when ticked; the app's name only with the software group, and no
+/// packet at all (empty) when nothing is left.
+fn custom_packet(p: &Photo, cat: &lcc_catalog::Catalog, o: &crate::export::ExportOptions) -> String {
+    use crate::export::MetadataGroup as G;
+    let has = |g: G| o.metadata_fields.has(g);
+    let mut meta = crate::export::custom_metadata(p, cat, o);
+    if has(G::Rating) {
+        meta.label = p.label.map(|l| cat.label_name(l));
+    }
+    let (settings, filters) = if has(G::DevelopSettings) { develop_parts(p, cat) } else { (None, Vec::new()) };
+    let flag = match p.flag {
+        Flag::None => "none",
+        Flag::Pick => "pick",
+        Flag::Reject => "reject",
+    };
+    let mut lc: Vec<(&str, &str)> = settings.as_deref().map(|j| ("settings", j)).into_iter().collect();
+    if has(G::Rating) {
+        lc.push(("flag", flag));
+    }
+    if has(G::PlaceNames) && !crate::export::removes_location(p, cat, o) && !p.meta.location.trim().is_empty() {
+        lc.push(("location", p.meta.location.as_str()));
+    }
+    if meta == lcc_meta::Metadata::default() && lc.is_empty() && filters.is_empty() {
+        return String::new();
+    }
+    match has(G::Software) {
+        true => lcc_meta::write_xmp_filters(&meta, &lc, &[], &[], &filters),
+        false => lcc_meta::write_xmp_anonymous(&meta, &lc, &filters),
     }
 }
 
@@ -1749,7 +1805,7 @@ fn write_sidecar_unless_changed(path: &Path, data: &[u8], seen: Option<SidecarSt
 /// is not, and a failed write leaves no partial `.bak-*` behind.
 fn backup(path: &Path, stamp: &str) -> std::io::Result<PathBuf> {
     // never a link's target: a sidecar linked to a private file would be copied next to the photo (issue #2122)
-    let bytes = lcc_catalog::safe_file::read_no_follow(path)?;
+    let bytes = lcc_catalog::safe_file::read_no_follow_max(path, SIDECAR_READ_MAX)?;
     let stamp: String = stamp.chars().filter(char::is_ascii_alphanumeric).collect();
     let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     let mut names = (0..1000).map(|k| path.with_file_name(if k == 0 { format!("{name}.bak-{stamp}") } else { format!("{name}.bak-{stamp}-{k}") }));
@@ -2132,7 +2188,7 @@ fn read_packet_at(original: &str, kind: MediaKind, sidecar: Option<PathBuf>) -> 
         return read_capped(&sc, SIDECAR_READ_MAX).ok().and_then(|b| String::from_utf8(b).ok()).map(|s| (s, sc));
     }
     if kind == MediaKind::Raw {
-        let mut file = std::fs::File::open(original).ok();
+        let mut file = lcc_readcap::open_read(Path::new(original), lcc_readcap::Follow::Links).ok().map(|(f, _)| f);
         let x = raw_embedded_xmp(file.as_mut(), || match read_capped(original.as_ref(), crate::bounded_read::MAX_MEDIA_BYTES) {
             Ok(b) => Some(b),
             Err(e) => {
@@ -2143,7 +2199,7 @@ fn read_packet_at(original: &str, kind: MediaKind, sidecar: Option<PathBuf>) -> 
         return Some((x, PathBuf::from(original)));
     }
     if kind == MediaKind::Image {
-        let mut file = std::fs::File::open(original).ok()?;
+        let (mut file, _) = lcc_readcap::open_read(Path::new(original), lcc_readcap::Follow::Links).ok()?;
         let mut soi = [0; 2];
         file.read_exact(&mut soi).ok()?;
         file.seek(SeekFrom::Start(0)).ok()?;
@@ -5239,5 +5295,41 @@ mod tests_write_guards {
         let target = sidecar_target(candidates, preferred, Path::new(&orig));
         assert_eq!(find_sidecar(&orig, SidecarNaming::Full), None, "a read leaves the raw's sidecar to the raw");
         assert_eq!(target, base.join("IMG_1.xmp"), "a save merges into it");
+    }
+
+    /// Lightroom writes "Enable Profile Corrections" off for a camera whose own correction it applies anyway, so that
+    /// "off" is ignored there; its "on" carries over, and the app's own sidecar is applied as written.
+    #[test]
+    fn an_adobe_sidecar_does_not_turn_off_a_cameras_own_correction() {
+        let adobe = |switch: u8| {
+            format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about=""
+                xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Version="15.0" crs:ProcessVersion="11.0" crs:HasSettings="True"
+                crs:Exposure2012="+0.50" crs:LensProfileEnable="{switch}"/></rdf:RDF></x:xmpmeta>"#
+            )
+        };
+        let photo = |marked: bool, model: &str, on: bool| {
+            let source = lcc_catalog::Source::File { path: "/x.nef".into() };
+            let mut p = lcc_catalog::Photo::new(lcc_catalog::PhotoId(1), source, "x.nef", "NEF", 8, 6, "2026-10-06T00:00:00");
+            p.embedded_lens = Some(Box::new(lcc_develop::EmbeddedLens { on_by_default: marked, ..Default::default() }));
+            p.meta.camera_model = model.into();
+            std::sync::Arc::make_mut(&mut p.develop).optics.lens_profile = on;
+            p
+        };
+        let merge = |mut p: lcc_catalog::Photo, xmp: &str| {
+            let sc = super::parse_sidecar(xmp, crate::crs::Target::RawAbsolute).unwrap();
+            super::merge_into(&mut p, &sc, "2026-10-07T00:00:00");
+            p
+        };
+        // a catalog import's unread original (marked, no model), a photo already in the library (the model, unmarked),
+        // and a camera that doesn't correct its own
+        for (marked, model, own) in [(true, "", true), (false, "NIKON Z 6_2", true), (false, "NIKON D850", false)] {
+            let p = merge(photo(marked, model, true), &adobe(0));
+            assert_eq!(p.develop.light.exposure, 0.5);
+            assert_eq!(p.develop.optics.lens_profile, own, "{marked} {model}");
+            assert!(merge(photo(marked, model, false), &adobe(1)).develop.optics.lens_profile, "on carries over: {model}");
+        }
+        let ours = super::sidecar_packet(&photo(true, "NIKON Z 9", false), &lcc_catalog::Catalog::default());
+        assert!(!merge(photo(true, "NIKON Z 9", true), &ours).develop.optics.lens_profile, "{ours}");
     }
 }

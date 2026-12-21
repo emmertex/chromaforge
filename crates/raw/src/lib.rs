@@ -79,7 +79,7 @@ mod vendor;
 mod wb_estimate;
 
 pub use demosaic::{Method, demosaic};
-pub use dngwrite::{DngCompression, DngPreview, DngWriteOptions, write_dng, write_rendered_dng};
+pub use dngwrite::{DngCompression, DngPreview, DngWriteOptions, write_dng, write_dng_anonymous, write_rendered_dng, write_rendered_dng_with};
 pub use lcc_color::Mat3;
 pub use lcc_geom::Orientation;
 pub use lcc_meta::Metadata;
@@ -92,6 +92,7 @@ pub use preview::{
 };
 pub use semantic::{SemanticMask, semantic_masks};
 pub use sensor_window::{SensorWindow, WindowRead, read_sensor_window, sensor_window};
+pub use vendor::corrects_in_camera as nikon_corrects_lens;
 
 /// The sensor's clip level on normalised samples (black subtracted, white = 1): a sample at or above it counts as
 /// clipped. The one number the preview's look fit (`sensor_clip`), the loupe and export's binned development, the

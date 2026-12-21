@@ -23,7 +23,13 @@ use crate::{Error, Result};
 
 const MAX_LOG: usize = 500;
 const MAX_PLUGINS: usize = 256;
-const MAX_BATCH: usize = 10_000;
+/// Most bytes `plugins.json` may have.
+const MAX_STATE_BYTES: u64 = 16 * 1024 * 1024;
+/// Most entries of the plug-ins folder that are looked at (the `.wasm` files among them are then limited to [`MAX_PLUGINS`]).
+const MAX_FOLDER_ENTRIES: usize = 100_000;
+/// The most files, photos or selected ids one plug-in call is given. A caller with more says so (or refuses): the
+/// manager only cuts.
+pub const MAX_BATCH: usize = 10_000;
 const MAX_PREPARE_MESSAGE: usize = 4096;
 const MAX_PREVIOUS_BYTES: u64 = MAX_SETTINGS_BYTES as u64 + 64 * 1024;
 
@@ -420,6 +426,26 @@ pub enum Prepared {
 struct State {
     #[serde(default)]
     plugins: BTreeMap<String, Entry>,
+}
+
+/// The grants kept in `dir/plugins.json` of at most `max` bytes, and whether the file could be used: no file is a first run
+/// (usable); one that doesn't parse, is larger than `max`, or is not a plain file is not read, is said so in the log and
+/// is never written over.
+fn load_state(dir: &Path, max: u64) -> (State, bool) {
+    match lcc_readcap::read(&dir.join("plugins.json"), max) {
+        Ok(b) => match serde_json::from_slice(&b) {
+            Ok(state) => (state, true),
+            Err(e) => {
+                log::warn!("plugins.json is unreadable ({e}); plug-ins load disabled");
+                (State::default(), false)
+            }
+        },
+        Err(lcc_readcap::ReadError::Io(io)) if io.kind() == std::io::ErrorKind::NotFound => (State::default(), true),
+        Err(e) => {
+            log::warn!("plugins.json is unreadable ({e}); plug-ins load disabled");
+            (State::default(), false)
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -929,6 +955,14 @@ fn pin_error(pin: &Pin, file: &Signature) -> String {
     }
 }
 
+/// Why a call of `id` finds nothing loaded: its module file is missing, or it isn't installed.
+fn not_loaded_error(failed: &[Failed], id: &str) -> Error {
+    match failed.iter().find(|f| f.id == id && f.file_missing()) {
+        Some(f) => Error::Failed(format!("{id:?} can't run: its module file {} is missing", f.file)),
+        None => Error::NotFound(id.into()),
+    }
+}
+
 /// A module in the plug-in folder that didn't load.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failed {
@@ -945,6 +979,12 @@ pub struct Failed {
 }
 
 impl Failed {
+    /// The plug-in has an entry in `plugins.json` but its module file is gone ([`Failed::file`] is
+    /// where it would be): nothing is loaded, and its grant is kept.
+    pub fn file_missing(&self) -> bool {
+        !self.id.is_empty() && self.path.is_none()
+    }
+
     /// A failure that isn't a module in the folder (the folder itself couldn't be opened).
     pub fn new(file: String, error: String) -> Failed {
         Failed { file, error, missing: Vec::new(), id: String::new(), path: None }
@@ -1019,29 +1059,19 @@ impl Manager {
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", dir.display()));
         std::fs::create_dir_all(dir).map_err(io)?;
         // unreadable: never written over by the pins set below, so the grants in it aren't lost
-        let mut readable = true;
-        let state: State = match std::fs::read(dir.join("plugins.json")) {
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
-                log::warn!("plugins.json is unreadable ({e}); plug-ins load disabled");
-                readable = false;
-                State::default()
-            }),
-            Err(e) => {
-                readable = e.kind() == std::io::ErrorKind::NotFound;
-                State::default()
-            }
-        };
+        let (state, readable) = load_state(dir, MAX_STATE_BYTES);
         let mut pinned_now = false;
         // run folders a program still used when the app last quit
         #[cfg(not(target_arch = "wasm32"))]
         crate::programs::sweep_old_runs(&crate::programs::runs_root(), crate::programs::STALE_RUN_AGE);
         let mut m = Manager { dir: Some(dir.to_path_buf()), ..Manager::default() };
         m.set_features(features);
-        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
-            .map_err(io)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wasm")))
-            .collect();
+        let listing = lcc_readcap::list_dir_capped(dir, MAX_FOLDER_ENTRIES).map_err(io)?;
+        if listing.truncated {
+            log::warn!("{} holds more than {MAX_FOLDER_ENTRIES} entries; the rest are not looked at for plug-ins", dir.display());
+        }
+        let mut files: Vec<PathBuf> =
+            listing.entries.iter().map(std::fs::DirEntry::path).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wasm"))).collect();
         files.sort();
         m.skipped = files.split_off(files.len().min(MAX_PLUGINS));
         // the first module (by file name) with an id is the one that loads
@@ -1133,6 +1163,29 @@ impl Manager {
             }
             m.plugins.insert(id, installed);
         }
+        // an entry whose module file is gone: listed with its grant kept, never loaded
+        let known: std::collections::BTreeSet<String> =
+            m.plugins.keys().cloned().chain(m.failed.iter().map(|f| f.id.clone())).chain(m.kept.keys().cloned()).collect();
+        for id in state.plugins.keys().filter(|id| !known.contains(*id)) {
+            // an id that can't name a module file (hand-edited plugins.json) is never turned into a path
+            if !crate::manifest::valid_id(id) {
+                m.keep(&state, id);
+                log::warn!("plugins.json: an entry with the id {id:?} is kept as it is: it can't name a module file");
+                continue;
+            }
+            let file = dir.join(format!("{id}.wasm"));
+            // missing only when the folder says so: a file past the most it loads exists, and one that
+            // can't be looked at (no access) is not known to be gone
+            if !matches!(file.try_exists(), Ok(false)) || !m.skipped.is_empty() {
+                m.keep(&state, id);
+                continue;
+            }
+            m.keep(&state, id);
+            let granted = state.plugins.get(id).map(|e| e.grant.requests().iter().map(Request::describe).collect::<Vec<_>>()).unwrap_or_default();
+            let granted = if granted.is_empty() { "nothing granted".to_string() } else { format!("granted: {}", granted.join(", ")) };
+            let error = format!("its module file {} is missing ({granted}); put the file back, or remove the plug-in", file.display());
+            m.failed.push(Failed { file: file.display().to_string(), error, missing: Vec::new(), id: id.clone(), path: None });
+        }
         if pinned_now
             && readable
             && let Err(e) = m.save_over(&state)
@@ -1140,6 +1193,11 @@ impl Manager {
             log::warn!("plug-ins: the signers pinned at start-up couldn't be saved to plugins.json: {e}");
         }
         Ok(m)
+    }
+
+    /// What plug-in `id` was granted, for a module that isn't loaded (its entry is kept).
+    pub fn kept_grant(&self, id: &str) -> Option<&Permissions> {
+        self.kept.get(id).map(|e| &e.grant)
     }
 
     /// Plug-in `id`'s settings: from its file, or in memory without a folder. A damaged file gives
@@ -2176,7 +2234,7 @@ impl Manager {
         let Lent { files: lent, read: lent_read, dirs: lent_dirs, write_dirs: lent_dirs_rw } = lent;
         let library = self.library.clone();
         let dir = self.dir.clone();
-        let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        let Some(p) = self.plugins.get_mut(id) else { return Err(not_loaded_error(&self.failed, id)) };
         if !p.enabled {
             return Err(Error::Disabled(id.into()));
         }
@@ -2587,7 +2645,7 @@ impl Manager {
         host: &mut dyn HostApi,
         needs: Option<&mut Vec<Request>>,
     ) -> Result<Prepared> {
-        let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        let p = self.plugins.get(id).ok_or_else(|| not_loaded_error(&self.failed, id))?;
         let decl = p.plugin.manifest().command(command).ok_or_else(|| Error::Params(format!("plug-in {id} has no command {command:?}")))?.clone();
         if !decl.prepare {
             return Ok(Prepared::Dialog { fields: decl.dialog, error: None });
@@ -2670,7 +2728,7 @@ impl Manager {
         source: &Value,
         host: &mut dyn HostApi,
     ) -> Result<Begun> {
-        let p = self.plugins.get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+        let p = self.plugins.get(id).ok_or_else(|| not_loaded_error(&self.failed, id))?;
         let decl = p.plugin.manifest().command(command).ok_or_else(|| Error::Params(format!("plug-in {id} has no command {command:?}")))?;
         let declared = decl.dialog.clone();
         let job = decl.job.then(|| decl.label.clone());
@@ -3063,16 +3121,47 @@ pub fn duplicate_error(first: &str) -> String {
 
 /// Reads a module file: a regular file within the size limit (refused before it is read).
 pub fn read_module(path: &Path, limits: &Limits) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-    let meta = std::fs::metadata(path).map_err(io)?;
-    if !meta.is_file() {
-        return Err(Error::Io(format!("{} is not a file", path.display())));
+    // (a FIFO or a device named `.wasm` is not opened, and a file that grew past the limit is refused, not cut)
+    lcc_readcap::read(path, limits.max_module_bytes as u64).map_err(|e| match e {
+        lcc_readcap::ReadError::NotAFile => Error::Io(format!("{} is not a file", path.display())),
+        lcc_readcap::ReadError::TooLarge(n) => Error::Module(format!("{} is {} bytes (limit {})", path.display(), n, limits.max_module_bytes)),
+        lcc_readcap::ReadError::Io(e) => Error::Io(format!("{}: {e}", path.display())),
+    })
+}
+
+#[cfg(test)]
+mod tests_hostile_reads {
+    use super::*;
+
+    #[test]
+    fn the_state_file_is_usable_at_its_cap_and_not_past_it_and_missing_is_a_first_run() {
+        let dir = lcc_testkit::TempDir::new("lc-plugins-state");
+        let file = dir.join("plugins.json");
+        assert!(load_state(&dir, 20).1, "no file is a first run");
+        let padded = |len: usize| {
+            let mut text = String::from("{\"plugins\":{}}");
+            text.push_str(&" ".repeat(len - text.len()));
+            text
+        };
+        for (len, usable) in [(19, true), (20, true), (21, false)] {
+            std::fs::write(&file, padded(len)).unwrap();
+            assert_eq!(load_state(&dir, 20).1, usable, "{len} bytes under a cap of 20");
+        }
+        std::fs::write(&file, "not json").unwrap();
+        assert!(!load_state(&dir, 20).1, "a file that does not parse is never written over");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(!load_state(&dir, 20).1, "a folder in its place");
     }
-    if meta.len() > limits.max_module_bytes as u64 {
-        return Err(Error::Module(format!("{} is {} bytes (limit {})", path.display(), meta.len(), limits.max_module_bytes)));
+
+    #[test]
+    fn a_fifo_for_the_state_file_is_not_opened_and_is_not_usable() {
+        let dir = lcc_testkit::TempDir::new("lc-plugins-state-fifo");
+        if !lcc_testkit::make_fifo(&dir.join("plugins.json")) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let d = dir.to_path_buf();
+        assert!(!lcc_testkit::within(10, move || load_state(&d, 1000).1).expect("a FIFO must not be opened"));
     }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path).map_err(io)?.take(limits.max_module_bytes as u64 + 1).read_to_end(&mut bytes).map_err(io)?;
-    Ok(bytes)
 }

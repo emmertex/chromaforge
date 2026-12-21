@@ -11,6 +11,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod model;
+mod strict;
 mod xml;
 
 use std::path::Path;
@@ -23,6 +24,8 @@ pub use model::{Distortion, Tca, Vignetting};
 const MAX_FILE_BYTES: u64 = 16 << 20;
 /// Most files read from one directory.
 const MAX_FILES: usize = 2000;
+/// Most entries of the lens folder that are looked at (the `.xml` files among them are then limited to [`MAX_FILES`]).
+const MAX_FOLDER_ENTRIES: usize = 20_000;
 /// Most bytes of lens names a parsed document may copy: a real database needs about a megabyte.
 const MAX_PROFILE_COPY_BYTES: usize = 32 << 20;
 /// Per copied name, besides its bytes: the `String` slot plus allocator header/rounding.
@@ -115,16 +118,28 @@ pub struct LensDb {
 impl LensDb {
     /// Reads every `*.xml` in `dir`. Bad files are skipped and reported; only an unlistable directory errors.
     pub fn load_dir(dir: &Path) -> Result<(LensDb, Vec<(String, Error)>), Error> {
-        let mut entries: Vec<_> = std::fs::read_dir(dir)
-            .map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml")))
-            .collect();
-        entries.sort();
-        entries.truncate(MAX_FILES);
+        Self::load_dir_within(dir, MAX_FOLDER_ENTRIES, MAX_FILES)
+    }
+
+    /// [`LensDb::load_dir`] looking at no more than `max_entries` entries of the folder and reading no more than
+    /// `max_files` files of them; what was left out is a row of the errors, not a silent gap.
+    fn load_dir_within(dir: &Path, max_entries: usize, max_files: usize) -> Result<(LensDb, Vec<(String, Error)>), Error> {
+        let listing = lcc_readcap::list_dir_capped(dir, max_entries).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
         let mut db = LensDb::default();
         let mut errors = Vec::new();
+        if listing.truncated {
+            errors.push((dir.display().to_string(), Error::Io(format!("more than {max_entries} entries: the rest were not looked at"))));
+        }
+        let mut entries: Vec<_> =
+            listing.entries.iter().map(std::fs::DirEntry::path).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("xml"))).collect();
+        entries.sort();
+        if entries.len() > max_files {
+            errors.push((
+                dir.display().to_string(),
+                Error::Io(format!("{} files, of which only the first {max_files} by name were read", entries.len())),
+            ));
+            entries.truncate(max_files);
+        }
         for path in entries {
             let name = path.display().to_string();
             match read_capped(&path).and_then(|s| LensDb::parse(&s)) {
@@ -291,26 +306,13 @@ fn exif_focal_range(exif: &[String]) -> Option<(f64, f64)> {
 }
 
 fn read_capped(path: &Path) -> Result<String, Error> {
-    use std::io::Read;
-    let io = |e: std::io::Error| Error::Io(e.to_string());
-    // check the path before opening (a FIFO open blocks) and the opened file again, against a swap-in
-    if !std::fs::metadata(path).map_err(io)?.is_file() {
-        return Err(Error::Io(format!("{}: not a regular file", path.display())));
+    // (a FIFO or a device is not opened, and a file that grew past the cap is refused)
+    match lcc_readcap::read(path, MAX_FILE_BYTES) {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(lcc_readcap::ReadError::TooLarge(_)) => Err(Error::TooLarge),
+        Err(lcc_readcap::ReadError::NotAFile) => Err(Error::Io(format!("{}: not a regular file", path.display()))),
+        Err(lcc_readcap::ReadError::Io(e)) => Err(Error::Io(e.to_string())),
     }
-    let file = std::fs::File::open(path).map_err(io)?;
-    let meta = file.metadata().map_err(io)?;
-    if !meta.is_file() {
-        return Err(Error::Io(format!("{}: not a regular file", path.display())));
-    }
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(Error::TooLarge);
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes).map_err(io)?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(Error::TooLarge);
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Lower-case word tokens; letters/digits split ("24-105mm" → 24, 105, mm), decimals kept.
@@ -632,5 +634,9 @@ impl Profile {
     }
 }
 
+#[cfg(test)]
+mod hostile_read_tests;
+#[cfg(test)]
+mod strict_tests;
 #[cfg(test)]
 mod tests;

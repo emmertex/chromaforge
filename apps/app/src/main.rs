@@ -225,6 +225,7 @@ impl eframe::App for App {
         self.0.ui.window = self.1.window_at_exit(self.0.ui.window);
         // and with the catalog (every quit comes here: menu, system, closed window)
         lcc_ui_egui::window_config::flush(&mut self.0);
+        lcc_ui_egui::panel_widths::flush(&mut self.0);
         if let Err(e) = self.1.save(&self.0) {
             log::error!("{e}");
         }
@@ -383,10 +384,13 @@ fn record_gpu_lost(marker: Option<&std::path::Path>, reason: &str) {
 /// `--memory` session, which leaves the disk as it found it).
 fn gpu_lost_check_at(marker: Option<&std::path::Path>, in_memory: bool) -> Option<String> {
     let m = marker?;
-    let reason = std::fs::read_to_string(m).ok()?;
+    let reason = lcc_readcap::read_text(m, 64 << 10, lcc_readcap::Follow::Links);
+    // (removed whether or not it could be read: a marker that is too large or not text would otherwise stay, and fail
+    // the same way at every start)
     if !in_memory {
         let _ = std::fs::remove_file(m);
     }
+    let reason = reason.ok()?;
     Some(format!(
         "{} stopped last time after the graphics driver reset the GPU ({}) while photos rendered on it, so GPU rendering \
          is now off and photos render on the CPU. To try the GPU again, turn on Settings ▸ Performance ▸ Use the GPU for rendering; \
@@ -468,10 +472,13 @@ fn decode_saved_ui(bytes: &[u8]) -> Result<(UiState, bool), String> {
     Ok((ui, recovered))
 }
 
+/// The largest settings file read (a layout is some kilobytes; the file is not trusted).
+const MAX_PREFS_FILE: u64 = 16 * 1024 * 1024;
+
 fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> (Option<UiState>, Option<String>, bool) {
-    let bytes = match std::fs::read(path) {
+    let bytes = match lcc_readcap::read(path, MAX_PREFS_FILE) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None, false),
+        Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return (None, None, false),
         Err(e) => {
             let msg = format!("The app settings ({}) couldn't be read: {e}. Defaults are used, and the file isn't overwritten.", path.display());
             return (None, Some(msg), true);
@@ -887,6 +894,11 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
                         if let Some(n) = &req.file_name {
                             d = d.set_file_name(n);
                         }
+                        if let Some(dir) = req.start_in.and_then(|s| match s {
+                            lcc_ui_egui::pick::StartIn::DisplayProfiles => display_profile_dir(),
+                        }) {
+                            d = d.set_directory(dir);
+                        }
                         let s = |p: std::path::PathBuf| p.to_string_lossy().to_string();
                         match req.kind {
                             PickKind::Files => d.pick_files().unwrap_or_default().into_iter().map(s).collect(),
@@ -1161,11 +1173,12 @@ const MAX_SURFACE_FILE: u64 = 16 * 1024 * 1024;
 
 impl lcc_ui_egui::surface::SurfaceStore for SurfaceFile {
     fn load(&self) -> Result<Option<String>, String> {
-        match std::fs::metadata(&self.0) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        use lcc_readcap::{Follow, ReadError};
+        match lcc_readcap::read_text(&self.0, MAX_SURFACE_FILE, Follow::Links) {
+            Ok(text) => Ok(Some(text)),
+            Err(ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(ReadError::TooLarge(_)) => Err(format!("{} is too large", self.0.display())),
             Err(e) => Err(format!("{}: {e}", self.0.display())),
-            Ok(m) if m.len() > MAX_SURFACE_FILE => Err(format!("{} is too large", self.0.display())),
-            Ok(_) => std::fs::read_to_string(&self.0).map(Some).map_err(|e| format!("{}: {e}", self.0.display())),
         }
     }
 
@@ -1392,7 +1405,7 @@ impl egui::DroppedFile for OpenedFile {
         &self.0
     }
     fn bytes(&self) -> Result<Vec<u8>, String> {
-        std::fs::read(&self.0).map_err(|e| e.to_string())
+        lcc_readcap::read(&self.0, lcc_engine::bounded_read::MAX_MEDIA_BYTES).map_err(|e| e.to_string())
     }
 }
 
@@ -1583,6 +1596,8 @@ fn main() -> std::process::ExitCode {
     if let Some(cli_args) = cli_args(argv0.as_deref(), args) {
         return lcc_cli::main_with(cli_args);
     }
+    // (so that a pressure level is already known when a job first asks)
+    lcc_sysmem::watch_pressure();
     let code = match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         // what returning the error from `main` printed
@@ -1927,6 +1942,12 @@ fn run() -> eframe::Result {
                     let activity = app.session.activity.clone();
                     app.session.lens_db.fetch_on_first_run(&activity);
                 }
+                // scratch files of a print that was cut off by closing the app (they are rendered photos)
+                if let Some(root) = lcc_engine::spill::default_root()
+                    && let Err(e) = std::thread::Builder::new().name("scratch-sweep".into()).spawn(move || lcc_engine::spill::sweep(&root))
+                {
+                    log::warn!("could not clear old scratch files: {e}");
+                }
                 // the window and the app are up: a zip update that put this version here worked
                 lcc_engine::update::confirm_update();
                 app.hdr_display_sdr = !display.is_hdr();
@@ -2000,9 +2021,9 @@ fn run() -> eframe::Result {
                     app.ui.settings.gpu = false;
                     app.notices.push(notice);
                 }
-                let (midi_actions, midi_reload, midi_problem, midi_raw, midi_ports) = midi::start(cc.egui_ctx.clone());
+                let (midi_actions, midi_reload, midi_problem, midi_raw, midi_ports, midi_out) = midi::start(cc.egui_ctx.clone());
                 app.notices.extend(midi_problem);
-                app = app.with_midi(midi_actions, midi_reload).with_midi_surface(midi_raw, midi_ports);
+                app = app.with_midi(midi_actions, midi_reload).with_midi_surface(midi_raw, midi_ports, midi_out);
                 // requests from --control and from the control-surface listener
                 let (control_tx, control_rx) = std::sync::mpsc::channel();
                 let mut control_started = false;

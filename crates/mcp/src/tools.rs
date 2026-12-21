@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
 
-use crate::backend::Backend;
+use crate::backend::{Backend, BackendError};
 use crate::base64::{base64_decode, base64_encode};
 use crate::headless::{encode_image, expand_paths};
 
@@ -41,11 +41,22 @@ impl ToolResult {
         Self { is_error: true, ..Self::text(msg) }
     }
 
-    fn from(r: Result<Value, String>) -> Self {
+    fn from<E: Into<BackendError>>(r: Result<Value, E>) -> Self {
         match r {
             Ok(v) => Self::json(v),
-            Err(e) => Self::error(e),
+            Err(e) => Self::refused(e.into()),
         }
+    }
+
+    /// An error result; a typed error's kind and figures are its structured content.
+    fn refused(e: BackendError) -> Self {
+        let mut r = Self::error(e.message.clone());
+        if e.kind.is_some() {
+            let mut fields = json!({"error": e.message});
+            lcc_engine::add_error_fields(&mut fields, e.kind.as_deref(), e.data.as_ref());
+            r.structured = Some(fields);
+        }
+        r
     }
 
     pub fn to_value(&self) -> Value {
@@ -263,7 +274,8 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "texts": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Answers to the naming template's {text:Label} tags, by label (asked of the user in the app)"},
                     "naming": {"type": "string", "description": "File-name template, e.g. {name}-{seq} or {date:%Y-%m-%d}_{title}_{seq:2} (tokens: {name} {num} {seq} {seq:N} {date} {date:%…} {folder} {camera} {lens} {iso} {rating} {title} {creator} {caption} {headline} {category} {keywords} {copyright} {job_title} {location} {city} {state} {country} {serial} {alt_text} {extended_description} {description_writer} {shutter} {aperture} {focal} {ext}; photo.renameTokens explains each)"},
                     "startNumber": {"type": "integer", "description": "First {seq} value (default 1)"},
-                    "metadata": {"type": "string", "enum": ["all", "allExceptCamera", "copyright", "copyrightContact", "none"]},
+                    "metadata": {"type": "string", "enum": ["all", "allExceptCamera", "copyright", "copyrightContact", "none", "custom"], "description": "custom = only the groups in metadataFields (not with format original, which copies the file unchanged)"},
+                    "metadataFields": {"type": "array", "items": {"type": "string", "enum": ["copyright", "creator", "creatorContact", "gps", "placeNames", "titleCaption", "categories", "keywords", "personKeywords", "captureTime", "camera", "exposure", "rating", "software", "developSettings"]}, "description": "With metadata custom: the metadata groups to write (gps = latitude and longitude); [] writes none. Colour profile, size and the data a format needs are always kept"},
                     "removeLocation": {"type": "boolean"},
                     "removePersonInfo": {"type": "boolean", "description": "Leave out keywords marked as a person (Lightroom's Remove Person Info)"},
                     "colorSpace": {"type": "string", "enum": ["srgb", "displayP3", "adobeRgb", "proPhoto", "rec2020"], "description": "Output colour space (default sRGB; AVIF is always sRGB; lossy JPEG XL writes adobeRgb/proPhoto as rec2020). adobeRgb = Adobe RGB (1998) compatible; the embedded ICC profile is generated from the published primaries"},
@@ -448,12 +460,12 @@ pub fn tool_definitions(backend: &mut dyn Backend, with_commands: bool) -> Vec<V
     v
 }
 
-fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
-    b.call("engine.execute", json!({"command": command, "params": params}))
+fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, BackendError> {
+    b.call_typed("engine.execute", json!({"command": command, "params": params}))
 }
 
 /// Make `args.id` (if any) the active photo.
-fn activate(b: &mut dyn Backend, args: &Value) -> Result<(), String> {
+fn activate(b: &mut dyn Backend, args: &Value) -> Result<(), BackendError> {
     if let Some(id) = photo_id_arg(args)? {
         exec(b, "library.select", json!({"ids": [id], "active": id}))?;
     }
@@ -715,7 +727,9 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                     }
                     Err(e) => {
                         failed += 1;
-                        results.push(json!({"ok": false, "error": e}));
+                        let mut step = json!({"ok": false, "error": e.message});
+                        lcc_engine::add_error_fields(&mut step, e.kind.as_deref(), e.data.as_ref());
+                        results.push(step);
                         if stop {
                             break;
                         }
@@ -788,7 +802,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                 let values = args.get("values").filter(|v| v.as_object().is_some_and(|o| !o.is_empty()));
                 let settings = args.get("settings").filter(|v| v.as_object().is_some_and(|o| !o.is_empty()));
                 if values.is_none() && settings.is_none() {
-                    return Err("give `values` ({controlId: number}) and/or `settings` (partial develop JSON)".to_string());
+                    return Err(BackendError::from("give `values` ({controlId: number}) and/or `settings` (partial develop JSON)"));
                 }
                 if let Some(v) = values {
                     exec(b, "develop.set", json!({"values": v}))?;
@@ -863,6 +877,7 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                         "texts",
                         "startNumber",
                         "metadata",
+                        "metadataFields",
                         "removeLocation",
                         "removePersonInfo",
                         "watermark",

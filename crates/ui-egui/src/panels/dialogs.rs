@@ -317,6 +317,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::SyncSnapshots { .. } => "Synchronize Snapshots",
         Dialog::Export { .. } => "Export",
         Dialog::ContactSheet { .. } => "Contact Sheet PDF",
+        Dialog::JobRefusal { .. } => "Not Enough Memory",
+        Dialog::PrintReview { .. } => "Confirm a Large Job",
         Dialog::Timelapse { .. } => "Timelapse Video",
         Dialog::RunPresets { .. } => "Export with Several Presets",
         Dialog::CropOverlays { .. } => "Choose Overlays to Cycle",
@@ -2182,6 +2184,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     c.on_hover_text(crate::i18n::tr("Settings → Confirm before moving photos to another folder on disk turns it back on"));
                 }
                 d @ Dialog::SynchronizeFolder { .. } => crate::sync::body(app, ui, d),
+                Dialog::JobRefusal { refusal } => job_refusal_body(ui, refusal),
+                Dialog::PrintReview { review } => {
+                    for line in print_review_lines(review) {
+                        ui.label(line);
+                    }
+                }
                 Dialog::LightroomCatalog { folder, catalog } => {
                     ui.label(crate::i18n::tr("This is a Lightroom catalog, not a {app} catalog. Import it into a {app} catalog instead?"));
                     crate::dialog_frame::note(ui, egui::RichText::new(catalog.as_deref().unwrap_or(folder.as_str())).color(t.text_dim));
@@ -2360,9 +2368,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             trailing_button_row(ui, |ui| {
                                 if app.services.pick_files.is_some()
                                     && crate::widgets::text_button(ui, "watermarkDialogChoose", crate::i18n::tr("Choose…"), false).clicked()
-                                    && let Some(f) = app.services.pick_files.as_mut().and_then(|pick| pick().into_iter().next())
                                 {
-                                    wm.image = f;
+                                    choose_watermark_image(app, ui.ctx());
                                 }
                                 confirm_field(ui, crate::text_field::TextField::singleline("field:watermarkImage", &mut wm.image).hint("logo.png").label(crate::i18n::tr("Image")).width(ui.available_width()));
                             });
@@ -2478,6 +2485,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     Dialog::ChartProfile { .. } => "Close",
                     Dialog::SamModel { .. } if sam_running || sam_installed || sam_nowhere => "Close",
                     Dialog::SamModel { .. } => "Not Now",
+                    Dialog::JobRefusal { refusal } if refusal.disk_offer().is_none() => "Close",
                     Dialog::LightroomResult { .. } => "Close",
                     #[cfg(not(target_arch = "wasm32"))]
                     Dialog::PublishRepublish { .. } => "Leave As-Is",
@@ -2500,6 +2508,14 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
                 let add_label;
                 let ok = match &dlg {
+                    Dialog::JobRefusal { refusal } if refusal.disk_offer().is_some() => "Use the Disk",
+                    Dialog::PrintReview { .. } => {
+                        if app.pending_job.as_ref().is_some_and(|(command, _)| matches!(command.as_str(), "app.contactSheet" | "export.contactSheet" | "print.render")) {
+                            "Export"
+                        } else {
+                            "Print"
+                        }
+                    }
                     Dialog::Import { opts } => {
                         #[cfg(not(target_arch = "wasm32"))]
                         let n = if opts.immich { crate::panels::connections::selected_count(app) } else { opts.selected_paths().len() };
@@ -2775,6 +2791,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
     if confirm {
         match confirm_dialog(app, &dlg) {
+            // a job that fails after the yes says why (the question itself is answered)
+            Err(e) if matches!(dlg, Dialog::PrintReview { .. } | Dialog::JobRefusal { .. }) => {
+                app.toast_error(ctx, e);
+                close = true;
+            }
             // the import review stays open on an error (e.g. an unusable folder template), and so
             // does Export (e.g. no folder chosen) so the choices aren't lost, and Edit Capture Time
             // (a time that isn't a date, or a shift it refuses)
@@ -3718,6 +3739,22 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         Dialog::AllMetadata { .. } | Dialog::SystemInfo { .. } | Dialog::DngValidation { .. } | Dialog::WhatsNew | Dialog::AiModels { .. } => {
             Ok(serde_json::Value::Null)
         }
+        Dialog::JobRefusal { refusal } => {
+            let Some((command, mut params)) = app.pending_job.take().filter(|_| refusal.disk_offer().is_some()) else {
+                return Ok(serde_json::Value::Null);
+            };
+            if let Some(o) = params.as_object_mut() {
+                o.insert("spill".into(), true.into());
+            }
+            app.run(&command, params)
+        }
+        Dialog::PrintReview { review } => {
+            let Some((command, mut params)) = app.pending_job.take() else { return Ok(serde_json::Value::Null) };
+            if let Some(o) = params.as_object_mut() {
+                o.insert("confirmReview".into(), serde_json::to_value(review).map_err(|e| e.to_string())?);
+            }
+            app.run(&command, params)
+        }
         Dialog::Cull {
             reject_below,
             pick_best,
@@ -4195,6 +4232,14 @@ pub(crate) fn start_export(
     app.run("app.export", p)
 }
 
+/// A watermark's Graphic Choose… (the Watermark Editor, the Export dialog and module, a publish
+/// service): the image comes back as `watermark.chooseImage` once the chooser closes.
+pub(crate) fn choose_watermark_image(app: &mut LccApp, ctx: &egui::Context) {
+    let req = crate::pick::PickRequest::file(crate::i18n::tr("Choose…"), crate::i18n::tr("Photos"), lcc_engine::import::EXTENSIONS);
+    let now = |s: &mut crate::Services| s.pick_files.as_mut().map(|pick| pick().into_iter().take(1).collect());
+    crate::pick::choose(app, ctx, "watermark.chooseImage", &serde_json::json!({}), "path", req, now, None);
+}
+
 /// `app.exportDialogFolder {dir?}`: put `dir` in the open Export dialog's Folder field; without
 /// `dir`, ask for one (off the UI thread where the host can) and come back with it.
 pub(crate) fn export_dialog_folder(app: &mut LccApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -4243,8 +4288,10 @@ pub(crate) fn export_dialog_params(
     resize: &lcc_engine::export::Resize,
     limit_kb: u32,
 ) -> serde_json::Value {
-    let o =
+    let mut o =
         lcc_engine::export::ExportOptions { resize: (!full_size).then_some(*resize), limit_kb: (limit_kb > 0).then_some(limit_kb), ..opts.clone() };
+    // (a custom choice goes out with the switches off, as its selection without the groups they take out)
+    crate::panels::export_metadata::without_switches(&mut o);
     o.to_json()
 }
 
@@ -4303,7 +4350,13 @@ fn export_body(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, id: egui:
     }
     cols.right(ui, |ui| {
         crate::dialog_frame::form(ui, if two_columns { EXPORT_LABEL_W } else { FORM_LABEL_W + 28.0 }, |ui| {
-            export_settings(app, ui, ExportForm { opts, full_size, resize, preset_name, limit_kb, dir }, !two_columns, false);
+            export_settings(
+                app,
+                ui,
+                ExportForm { opts, full_size, resize, preset_name, limit_kb, dir },
+                !two_columns,
+                crate::panels::export_metadata::Place::Dialog,
+            );
         });
     });
 }
@@ -4670,7 +4723,7 @@ pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
                 limit_kb: &mut limit_kb,
                 dir: &mut dir,
             };
-            let body = |ui: &mut egui::Ui| export_settings(app, ui, f, !roomy, false);
+            let body = |ui: &mut egui::Ui| export_settings(app, ui, f, !roomy, crate::panels::export_metadata::Place::Dialog);
             if stacked {
                 crate::dialog_frame::stacked_form(ui, 120.0, body);
             } else {
@@ -4751,9 +4804,16 @@ fn label_of<V: PartialEq + Copy>(options: &[(V, &str)], value: V) -> String {
 
 /// The Export dialog's settings, in Lightroom Classic's order (see [`export_body`]). `presets_here`:
 /// no preset column beside them (a narrow window), so the Preset menu and the save row are here.
-/// `for_publish`: a publish service's settings (the Publish Service dialog), without Export Location (the service
+/// `shown_in`: where they are shown; [`Place::Publish`](crate::panels::export_metadata::Place::Publish) is a publish service's settings (the Publish Service dialog), without Export Location (the service
 /// decides where) and Post-Processing (a publish has none).
-pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, presets_here: bool, for_publish: bool) {
+pub(crate) fn export_settings(
+    app: &mut LccApp,
+    ui: &mut egui::Ui,
+    f: ExportForm<'_>,
+    presets_here: bool,
+    shown_in: crate::panels::export_metadata::Place,
+) {
+    let for_publish = shown_in == crate::panels::export_metadata::Place::Publish;
     use lcc_engine::export::{
         Conflict as K, DestinationMode as D, ExportFormat as F, MetadataPolicy as M, OutputSpace as C, ResizeMode as R, SharpenAmount as A,
         SharpenFor as S,
@@ -5285,22 +5345,70 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
             (M::CopyrightContact, "Copyright and contact"),
             (M::None, "Nothing"),
         ];
-        let mut summary = label_of(&METADATA, opts.metadata);
-        let all = !matches!(opts.metadata, M::None | M::Copyright | M::CopyrightContact);
+        use crate::panels::export_metadata as custom;
+        let mut st = custom::state(ui.ctx(), shown_in);
+        // (a custom choice stored with a switch on shows as its selection without those groups)
+        custom::settle(opts, &mut st);
+        let is_custom = opts.metadata == M::Custom;
+        let (mut summary, full) =
+            if is_custom { custom::summary(&opts.metadata_fields) } else { (label_of(&METADATA, opts.metadata), String::new()) };
+        // (the switches: under All and No camera only, the choices that write keywords and places)
+        let all = matches!(opts.metadata, M::All | M::AllExceptCamera);
         if all && opts.remove_location {
             summary = format!("{summary}, {}", crate::i18n::tr("Remove location info"));
         }
         if all && opts.remove_person_info {
             summary = format!("{summary}, {}", crate::i18n::tr("Remove person info"));
         }
+        let original = opts.format == F::Original;
+        let header_top = ui.cursor().top();
         if export_section(app, ui, "Metadata", if app.compact() { "Photo info" } else { "Metadata" }, &summary) {
-            choices(ui, if app.compact() { "Include" } else { "Metadata" }, "exportMetadata", &METADATA, &mut opts.metadata);
+            field(ui, if app.compact() { "Include" } else { "Metadata" }, |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (i, (v, l)) in METADATA.iter().enumerate() {
+                    if crate::widgets::text_button(ui, &format!("exportMetadata-{i}"), l, opts.metadata == *v).clicked() {
+                        custom::choose(opts, *v, &mut st);
+                    }
+                }
+                // always opens the window, also when Custom is the choice already
+                // (the row's own ui, disabled for this last button: a child ui wouldn't wrap to the next line)
+                if original {
+                    ui.disable();
+                }
+                let r = crate::widgets::text_button(ui, "exportMetadata-5", "Custom…", is_custom);
+                if original {
+                    r.on_disabled_hover_text(crate::i18n::tr(custom::ORIGINAL_TIP));
+                } else {
+                    let r = if full.is_empty() { r } else { r.on_hover_text(&full) };
+                    if r.clicked() {
+                        custom::open(app, opts, &mut st);
+                    }
+                }
+            });
             if all {
-                // (keywords are written under these two choices only)
                 crate::dialog_frame::checkbox(ui, &mut opts.remove_location, crate::i18n::tr("Remove location info"));
                 crate::dialog_frame::checkbox(ui, &mut opts.remove_person_info, crate::i18n::tr("Remove person info"));
             }
+            // the selection in words, in every layout (the Export screen's cards have no summary on their heading)
+            if is_custom {
+                let r = crate::dialog_frame::note(ui, egui::RichText::new(&summary).color(t.text_dim));
+                crate::widgets::register(ui.ctx(), "label:exportCustomSummary", r.rect);
+                if !full.is_empty() {
+                    r.on_hover_text(&full);
+                }
+            }
+            if is_custom && original {
+                let r = crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr(custom::ORIGINAL_NOTE)).color(t.caution));
+                crate::widgets::register(ui.ctx(), "label:exportCustomOriginal", r.rect);
+            }
         }
+        // the summary's whole list, on the section's header
+        if !full.is_empty() {
+            let header = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), header_top..=header_top + 26.0);
+            ui.interact(header, ui.id().with("exportMetadataSummaryTip"), egui::Sense::hover()).on_hover_text(&full);
+        }
+        custom::window(app, ui.ctx(), opts, &mut st, shown_in);
+        custom::keep(ui.ctx(), shown_in, st);
     }
 
     if rendered {
@@ -5336,9 +5444,8 @@ pub(crate) fn export_settings(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm
                         trailing_button_row(ui, |ui| {
                             if app.services.pick_files.is_some()
                                 && crate::widgets::text_button(ui, "exportWmChoose", crate::i18n::tr("Choose…"), false).clicked()
-                                && let Some(f) = app.services.pick_files.as_mut().and_then(|pick| pick().into_iter().next())
                             {
-                                wm.image = f;
+                                choose_watermark_image(app, ui.ctx());
                             }
                             confirm_field(
                                 ui,
@@ -6242,10 +6349,85 @@ pub fn confirm_style(dlg: &Dialog) -> ConfirmStyle {
 
 /// A dialog that only shows something: one Close, nothing to confirm or cancel. (Synchronize
 /// Folder is one when its folder turned out up to date.)
+/// The lines of the dialog that asks about a large job.
+pub(crate) fn print_review_lines(review: &lcc_print::review::Review) -> Vec<String> {
+    let mut lines = vec![crate::i18n::tr_format!("Photos: {photos}. Pages: {pages}.", photos = review.photos, pages = review.pages)];
+    if review.sheets != review.pages {
+        lines.push(crate::i18n::tr_format!("{sheets} sheets of paper, with the copies.", sheets = review.sheets));
+    }
+    if review.paper_area_mm2 > 0 {
+        let area = format!("{:.1}", review.paper_area_mm2 as f64 / 1e6);
+        lines.push(crate::i18n::tr_format!("About {area} m² of paper.", area = area));
+    }
+    if review.reduced > 0 {
+        lines.push(crate::i18n::tr_format!("Photos printing below the resolution asked for: {count}.", count = review.reduced));
+    }
+    if review.whole_library {
+        lines.push(crate::i18n::tr("This takes in everything shown, not a few chosen photos.").to_string());
+    }
+    lines
+}
+
+/// The lines of the dialog for a job too large for this computer, from the refusal's figures and reasons.
+pub(crate) fn job_refusal_lines(refusal: &lcc_engine::refusal::Refusal) -> Vec<String> {
+    use lcc_engine::refusal::{Advice, Basis, Holder};
+    let mb = |bytes: u64| bytes >> 20;
+    let mut lines = vec![crate::i18n::tr_format!(
+        "This needs about {needed} MB of memory. This computer can give it {granted} MB.",
+        needed = lcc_engine::job_memory::needed_mb(refusal.needed),
+        granted = mb(refusal.granted)
+    )];
+    match (refusal.holder, refusal.basis) {
+        (Some(Holder::Render { bytes }), _) => lines.push(crate::i18n::tr_format!("Other work in progress is holding {mb} MB.", mb = mb(bytes))),
+        (Some(Holder::CacheBudget { bytes }), _) => lines.push(crate::i18n::tr_format!("The photo caches are set to keep {mb} MB.", mb = mb(bytes))),
+        (Some(Holder::Pressure), _) => lines.push(crate::i18n::tr("The system is short of memory.").to_string()),
+        (None, Basis::CgroupHeadroom) => lines.push(crate::i18n::tr("That is all the room left under this container's memory limit.").to_string()),
+        (None, Basis::FreeMemoryVeto) => lines.push(crate::i18n::tr("Little memory is free right now.").to_string()),
+        (None, _) => {}
+    }
+    if refusal.advice.contains(&Advice::FewerPhotos) {
+        lines.push(crate::i18n::tr("Select fewer photos, or make the output smaller.").to_string());
+    }
+    if refusal.advice.contains(&Advice::SmallerCache) {
+        lines.push(crate::i18n::tr("Or lower Memory for caches in Settings → Performance.").to_string());
+    }
+    if refusal.advice.contains(&Advice::CloseOtherApps) {
+        lines.push(crate::i18n::tr("Close other apps and try again.").to_string());
+    }
+    if let Some(scratch) = refusal.disk_offer() {
+        lines.push(crate::i18n::tr_format!(
+            "Or use the disk instead: it is slower, and needs about {mb} MB of free space while it runs.",
+            mb = lcc_engine::job_memory::needed_mb(scratch)
+        ));
+    }
+    if let Some((needed, free)) = refusal.advice.iter().find_map(|a| match a {
+        Advice::FreeDiskSpace { needed_bytes, free_bytes } => Some((*needed_bytes, *free_bytes)),
+        _ => None,
+    }) {
+        lines.push(crate::i18n::tr_format!(
+            "Keeping the photos on disk needs {needed} MB of free space, and {free} MB is free.",
+            needed = lcc_engine::job_memory::needed_mb(needed),
+            free = mb(free)
+        ));
+    }
+    if refusal.advice.contains(&Advice::RaiseOverride) {
+        let var = lcc_brand::env_var(lcc_engine::job_memory::RENDER_MEMORY_ENV);
+        lines.push(crate::i18n::tr_format!("To allow more, set {var} to a number of gigabytes before starting the app.", var = var));
+    }
+    lines
+}
+
+fn job_refusal_body(ui: &mut egui::Ui, refusal: &lcc_engine::refusal::Refusal) {
+    for line in job_refusal_lines(refusal) {
+        ui.label(line);
+    }
+}
+
 fn only_shows(dlg: &Dialog) -> bool {
-    matches!(
-        dlg,
-        Dialog::About
+    matches!(dlg, Dialog::JobRefusal { refusal } if refusal.disk_offer().is_none())
+        || matches!(
+            dlg,
+            Dialog::About
             | Dialog::Shortcuts
             | Dialog::ViewOptions
             | Dialog::Settings { .. }
@@ -6260,7 +6442,8 @@ fn only_shows(dlg: &Dialog) -> bool {
             | Dialog::ProfileManager { .. }
             // the updater has its own buttons in the body; the footer only closes
             | Dialog::Update
-    ) || matches!(dlg, Dialog::SynchronizeFolder { counts: Some(c), .. } if c.up_to_date())
+        )
+        || matches!(dlg, Dialog::SynchronizeFolder { counts: Some(c), .. } if c.up_to_date())
 }
 
 #[cfg(test)]

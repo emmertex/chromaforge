@@ -379,6 +379,7 @@
   "Clear rating and advance": "Zrušit hodnocení a přejít dál",
   "Cleared History": "Historie byla vymazána",
   "Click Zoom Ratio": "Poměr přiblížení po kliknutí",
+  "Zoom Level Labels": "Popisky úrovní přiblížení",
   "Click a shortcut, then press the new keys (Esc cancels).": "Klikněte na zkratku a stiskněte nové klávesy (Esc zruší změnu).",
   "Click a tag to insert it. Examples are for IMG_0042.CR3 taken 14 Jan 2026, 05:58:48.": "Kliknutím vložíte značku. Příklady platí pro IMG_0042.CR3 pořízený 14. ledna 2026 v 05:58:48.",
   "Click photos in the grid to toggle the keyword; Esc stops": "Kliknutím na fotografie v mřížce přidáte nebo odeberete klíčové slovo; Esc ukončí režim",
@@ -2651,5 +2652,6 @@
   "Other platform": "jiná platforma",
   "TensorRT downloads": "Stažení TensorRT",
   "TensorRT compatibility matrix": "Matice kompatibility TensorRT",
-  "Configure ONNX Runtime Library": "Konfigurovat knihovnu ONNX Runtime"
+  "Configure ONNX Runtime Library": "Konfigurovat knihovnu ONNX Runtime",
+  "Include": "Zahrnout"
 }

@@ -14,68 +14,104 @@ use crate::{
     Result, TextPreset, TypeStyle, templates,
 };
 
-/// Every op as `(id, label, params)`.
-pub const OPS: &[(&str, &str, &str)] = &[
-    ("book.new", "New Book", "{name?, size?, kind?: pdf|jpeg, cover?: hardcover|softcover|none}"),
-    ("book.get", "Book Document", "{} → the book JSON"),
+/// Every op as `(id, label, params, keys)`: `params` is the text agents read, `keys` the
+/// parameter names [`apply`] accepts (any other key is an error, so a misspelt one is not
+/// silently ignored). An id outside this table is not an op, whatever [`run`] matches.
+pub const OPS: &[(&str, &str, &str, &[&str])] = &[
+    ("book.new", "New Book", "{name?, size?, kind?: pdf|jpeg, cover?: hardcover|softcover|none}", &["name", "size", "kind", "cover"]),
+    ("book.get", "Book Document", "{} → the book JSON", &[]),
     (
         "book.settings",
         "Book Settings",
         "{name?, kind?, size?: smallSquare|standardLandscape|standardPortrait|largeLandscape|letter|a4|custom, width?, height? (in, custom), cover?, paper?, jpegQuality?, colorProfile?, resolution?, sharpening?: off|low|standard|high, bleed? (pt)}",
+        &["name", "kind", "size", "width", "height", "cover", "paper", "jpegQuality", "colorProfile", "resolution", "sharpening", "bleed"],
     ),
-    ("book.autoLayout", "Auto Layout", "{preset: name, photos: [id]} (the UI passes the filmstrip's photos)"),
-    ("book.clearLayout", "Clear Layout", "{}"),
-    ("book.addPage", "Add Page", "{template?: id (default 1-margin), after?: page, blank?: bool}"),
-    ("book.removePage", "Remove Page", "{page}"),
-    ("book.movePage", "Move Page", "{page, to}"),
-    ("book.template", "Change Page Template", "{page, template}: the page's photos move to the new slots in order"),
-    ("book.place", "Place Photo", "{page, cell, photo: id | null}"),
-    ("book.swap", "Swap Photos", "{from: {page, cell}, to: {page, cell}}"),
+    (
+        "book.autoLayout",
+        "Auto Layout",
+        "{preset: name, photos: [id], custom?: {…} (a preset of your own)} (the UI passes the filmstrip's photos)",
+        &["preset", "photos", "custom"],
+    ),
+    ("book.clearLayout", "Clear Layout", "{}", &[]),
+    ("book.addPage", "Add Page", "{template?: id (default 1-margin), after?: page, blank?: bool}", &["template", "after", "blank"]),
+    ("book.removePage", "Remove Page", "{page}", &["page"]),
+    ("book.movePage", "Move Page", "{page, to}", &["page", "to"]),
+    (
+        "book.template",
+        "Change Page Template",
+        "{page, template}: the page's photos (with their captions) move to the new slots in order, typed text to the new text cells in order; zoom, pan and padding start over. The reply lists unplaced photos and droppedText (text cells with no new text cell)",
+        &["page", "template"],
+    ),
+    ("book.place", "Place Photo", "{page, cell, photo: id | null}", &["page", "cell", "photo"]),
+    ("book.swap", "Swap Photos", "{from: {page, cell}, to: {page, cell}}", &["from", "to"]),
     (
         "book.cell",
         "Cell Settings",
         "{page, cell, zoom? (1–10), pan? [x, y] (−1…1), fill?: bool, padding?: pt | {top, right, bottom, left}, linked?: bool}",
+        &["page", "cell", "zoom", "pan", "fill", "padding", "linked"],
     ),
-    ("book.text", "Set Cell Text", "{page, cell, text}"),
+    ("book.text", "Set Cell Text", "{page, cell, text}", &["page", "cell", "text"]),
     (
         "book.photoText",
         "Photo Text",
         "{page, cell, enabled?: bool, text? (tokens like {Title}), position?: above|below|over, offset? (pt), style?: {…}}",
+        &["page", "cell", "enabled", "text", "position", "offset", "style"],
     ),
-    ("book.pageText", "Page Text", "{page, enabled?: bool, text?, position?: top|bottom, offset? (pt), style?: {…}}"),
+    (
+        "book.pageText",
+        "Page Text",
+        "{page, enabled?: bool, text?, position?: top|bottom, offset? (pt), style?: {…}}",
+        &["page", "enabled", "text", "position", "offset", "style"],
+    ),
     (
         "book.type",
         "Type",
         "{page, cell?, target: cell|photoText|pageText|numbers, preset?: name, style?: {font, style, size, opacity, color, tracking, baseline, leading, kerning, columns, gutter, align, valign, kerns: [{at, amount}]}, kern?: {at: character index, amount: 1/1000 em (0 removes)}, clearKerns?: bool}",
+        &["page", "cell", "target", "preset", "style", "kern", "clearKerns"],
     ),
-    ("book.textPreset", "Text Style Preset", "{name, style?: {…} (save), delete?: bool}"),
+    ("book.textPreset", "Text Style Preset", "{name, style?: {…} (save), delete?: bool}", &["name", "style", "delete"]),
     (
         "book.background",
         "Background",
         "{page? (else the book), applyToAll?: bool, color?: [r,g,b], photo?: id|null, photoOpacity?, graphic?: none|frame|corners|band|lines, graphicColor?, graphicOpacity?, clear?: bool}",
+        &["page", "applyToAll", "color", "photo", "photoOpacity", "graphic", "graphicColor", "graphicOpacity", "clear"],
     ),
-    ("book.guides", "Guides", "{show?, bleed?, textSafe?, photoCells?, fillerText?}"),
+    ("book.guides", "Guides", "{show?, bleed?, textSafe?, photoCells?, fillerText?}", &["show", "bleed", "textSafe", "photoCells", "fillerText"]),
     (
         "book.pageNumbers",
         "Page Numbers",
         "{show?, position?: topCorner|topCenter|bottomCorner|bottomCenter|side, offset?, style?, page?, hide?: bool, applyToAll?: bool}",
+        &["show", "position", "offset", "style", "page", "hide", "applyToAll"],
     ),
-    ("book.favorite", "Favorite Template", "{template, on?: bool}"),
-    ("book.templates", "Page Templates", "{} → [{id, name, group, photos, text, favorite}]"),
-    ("book.presets", "Auto Layout Presets", "{} → [name]"),
+    ("book.favorite", "Favorite Template", "{template, on?: bool}", &["template", "on"]),
+    ("book.templates", "Page Templates", "{} → [{id, name, group, photos, text, favorite}]", &[]),
+    ("book.presets", "Auto Layout Presets", "{} → [name]", &[]),
 ];
 
 fn bad(s: impl Into<String>) -> BookError {
     BookError::Bad(s.into())
 }
 
-fn merge<T: Serialize + DeserializeOwned>(t: &T, patch: &Value) -> Result<T> {
+/// `t` with the keys of `patch` replaced. A key `t` does not have is an error (a misspelt one
+/// would otherwise be dropped and the op report success); `optional` names keys `t` leaves out of
+/// its JSON while empty.
+fn merge<T: Serialize + DeserializeOwned>(t: &T, patch: &Value, optional: &[&str]) -> Result<T> {
     let mut v = serde_json::to_value(t).map_err(|e| BookError::Json(e.to_string()))?;
     let (Some(o), Some(p)) = (v.as_object_mut(), patch.as_object()) else { return Err(bad("expected an object")) };
     for (k, x) in p {
+        if !o.contains_key(k) && !optional.contains(&k.as_str()) {
+            let mut known: Vec<&str> = o.keys().map(String::as_str).chain(optional.iter().copied()).collect();
+            known.sort_unstable();
+            return Err(bad(format!("unknown field \"{k}\" (expected: {})", known.join(", "))));
+        }
         o.insert(k.clone(), x.clone());
     }
     serde_json::from_value(v).map_err(|e| bad(e.to_string()))
+}
+
+/// [`merge`] for a type style (its `kerns` are left out of the JSON while there are none).
+fn merge_style(t: &TypeStyle, patch: &Value) -> Result<TypeStyle> {
+    merge(t, patch, &["kerns"])
 }
 
 fn enum_of<T: DeserializeOwned>(v: &Value, what: &str) -> Result<T> {
@@ -91,26 +127,32 @@ fn index(p: &Value, key: &str) -> Result<usize> {
     p.get(key).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(format!("missing or invalid {key}")))
 }
 
-fn f32_of(p: &Value, key: &str) -> Option<f32> {
-    p.get(key).and_then(Value::as_f64).map(|v| v as f32)
+/// A present, non-null parameter (`null` reads as not given).
+fn given<'a>(p: &'a Value, key: &str) -> Option<&'a Value> {
+    p.get(key).filter(|v| !v.is_null())
 }
 
-fn str_of<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
-    p.get(key).and_then(Value::as_str)
+/// An optional number; a value of another type is an error, not "not given".
+fn f32_of(p: &Value, key: &str) -> Result<Option<f32>> {
+    let Some(v) = given(p, key) else { return Ok(None) };
+    v.as_f64().map(|x| x as f32).filter(|x| x.is_finite()).map(Some).ok_or_else(|| bad(format!("{key} must be a number")))
 }
 
-fn bool_of(p: &Value, key: &str) -> Option<bool> {
-    p.get(key).and_then(Value::as_bool)
+/// An optional string; a value of another type is an error.
+fn str_of<'a>(p: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    let Some(v) = given(p, key) else { return Ok(None) };
+    v.as_str().map(Some).ok_or_else(|| bad(format!("{key} must be text")))
+}
+
+/// An optional flag; a value of another type is an error (`"false"` is not `false`).
+fn bool_of(p: &Value, key: &str) -> Result<Option<bool>> {
+    let Some(v) = given(p, key) else { return Ok(None) };
+    v.as_bool().map(Some).ok_or_else(|| bad(format!("{key} must be true or false")))
 }
 
 fn color_of(v: &Value) -> Result<[u8; 3]> {
     if let Some(s) = v.as_str() {
-        let h = s.trim().trim_start_matches('#');
-        let c = |i: usize| h.get(i..i + 2).and_then(|x| u8::from_str_radix(x, 16).ok());
-        return match (h.len(), c(0), c(2), c(4)) {
-            (6, Some(r), Some(g), Some(b)) => Ok([r, g, b]),
-            _ => Err(bad(format!("invalid colour: {s}"))),
-        };
+        return lcc_color::Rgb8::from_hex(s.trim()).map(|c| [c.0, c.1, c.2]).ok_or_else(|| bad(format!("invalid colour: {s}")));
     }
     enum_of(v, "colour")
 }
@@ -132,8 +174,13 @@ fn slot_photo<'a>(book: &'a mut Book, p: &Value) -> Result<&'a mut Option<String
     }
 }
 
-/// Run one `book.*` op on `book`; unknown ids error.
+/// Run one `book.*` op on `book`; ids outside [`OPS`], parameters not listed for the op and
+/// parameters of the wrong type are errors.
 pub fn apply(book: &mut Book, id: &str, p: &Value) -> Result<Value> {
+    let Some(op) = OPS.iter().find(|o| o.0 == id) else { return Err(bad(format!("unknown book operation: {id}"))) };
+    let none = json!({});
+    let p = if p.is_null() { &none } else { p };
+    check_keys(id, op.3, p)?;
     let before = book.clone();
     let r = run(book, id, p).and_then(|v| book.validate().map(|_| v));
     if r.is_err() {
@@ -142,20 +189,41 @@ pub fn apply(book: &mut Book, id: &str, p: &Value) -> Result<Value> {
     r
 }
 
+/// Every key of `p` is one of `allowed`.
+fn check_keys(what: &str, allowed: &[&str], p: &Value) -> Result<()> {
+    let Some(o) = p.as_object() else { return Err(bad(format!("{what}: the parameters must be an object"))) };
+    match o.keys().find(|k| !allowed.contains(&k.as_str())) {
+        None => Ok(()),
+        Some(k) if allowed.is_empty() => Err(bad(format!("{what}: unknown parameter \"{k}\" (it takes none)"))),
+        Some(k) => Err(bad(format!("{what}: unknown parameter \"{k}\" (expected: {})", allowed.join(", ")))),
+    }
+}
+
+/// `{page, cell}` of a swap side: the page and cell index, after the same checks as any cell.
+fn side(book: &Book, v: &Value, what: &str) -> Result<(PageRef, usize)> {
+    check_keys(what, &["page", "cell"], v)?;
+    let (r, i) = (page_ref(v, "page")?, index(v, "cell")?);
+    let cells = book.page(r).ok_or_else(|| bad(format!("no {}", r.label())))?.cells.len();
+    if i >= cells {
+        return Err(bad(format!("no cell {i} on {}", r.label())));
+    }
+    Ok((r, i))
+}
+
 fn run(book: &mut Book, id: &str, p: &Value) -> Result<Value> {
     match id {
         "book.new" => {
             *book = Book::default();
-            if let Some(n) = str_of(p, "name") {
+            if let Some(n) = str_of(p, "name")? {
                 book.name = n.into();
             }
-            if let Some(s) = str_of(p, "size") {
+            if let Some(s) = str_of(p, "size")? {
                 book.settings.size = BookSize::parse(s).ok_or_else(|| bad(format!("unknown size: {s}")))?;
             }
-            if let Some(k) = p.get("kind") {
+            if let Some(k) = given(p, "kind") {
                 book.settings.kind = enum_of::<BookKind>(k, "kind")?;
             }
-            if let Some(c) = p.get("cover") {
+            if let Some(c) = given(p, "cover") {
                 book.settings.cover = enum_of::<CoverType>(c, "cover")?;
             }
             Ok(json!({"name": book.name}))
@@ -163,48 +231,53 @@ fn run(book: &mut Book, id: &str, p: &Value) -> Result<Value> {
         "book.get" => serde_json::to_value(&*book).map_err(|e| BookError::Json(e.to_string())),
         "book.settings" => {
             let s = &mut book.settings;
-            if let Some(n) = str_of(p, "name") {
+            if let Some(n) = str_of(p, "name")? {
                 book.name = n.into();
             }
-            if let Some(v) = p.get("kind") {
+            if let Some(v) = given(p, "kind") {
                 s.kind = enum_of(v, "kind")?;
             }
-            if let Some(v) = str_of(p, "size") {
+            let (width, height) = (f32_of(p, "width")?, f32_of(p, "height")?);
+            if let Some(v) = str_of(p, "size")? {
                 s.size = if v.eq_ignore_ascii_case("custom") {
                     let cur = s.size.points();
-                    BookSize::Custom { w: f32_of(p, "width").unwrap_or(cur.w / 72.0), h: f32_of(p, "height").unwrap_or(cur.h / 72.0) }
+                    BookSize::Custom { w: width.unwrap_or(cur.w / 72.0), h: height.unwrap_or(cur.h / 72.0) }
+                } else if width.is_some() || height.is_some() {
+                    return Err(bad("width and height apply to size: custom"));
                 } else {
                     BookSize::parse(v).ok_or_else(|| bad(format!("unknown size: {v}")))?
                 };
             } else if let BookSize::Custom { w, h } = s.size {
-                s.size = BookSize::Custom { w: f32_of(p, "width").unwrap_or(w), h: f32_of(p, "height").unwrap_or(h) };
+                s.size = BookSize::Custom { w: width.unwrap_or(w), h: height.unwrap_or(h) };
+            } else if width.is_some() || height.is_some() {
+                return Err(bad("width and height apply to a custom size (size: custom)"));
             }
-            if let Some(v) = p.get("cover") {
+            if let Some(v) = given(p, "cover") {
                 s.cover = enum_of(v, "cover")?;
             }
-            if let Some(v) = str_of(p, "paper") {
+            if let Some(v) = str_of(p, "paper")? {
                 s.paper = v.into();
             }
-            if let Some(v) = p.get("jpegQuality") {
+            if let Some(v) = given(p, "jpegQuality") {
                 s.jpeg_quality = v.as_u64().and_then(|q| u8::try_from(q).ok()).ok_or_else(|| bad("jpegQuality must be 1–100"))?;
             }
-            if let Some(v) = str_of(p, "colorProfile") {
+            if let Some(v) = str_of(p, "colorProfile")? {
                 s.color_profile = v.into();
             }
-            if let Some(v) = p.get("resolution") {
+            if let Some(v) = given(p, "resolution") {
                 s.resolution = v.as_u64().and_then(|q| u32::try_from(q).ok()).ok_or_else(|| bad("resolution must be 72–600"))?;
             }
-            if let Some(v) = p.get("sharpening") {
+            if let Some(v) = given(p, "sharpening") {
                 s.sharpening = enum_of(v, "sharpening")?;
             }
-            if let Some(v) = f32_of(p, "bleed") {
+            if let Some(v) = f32_of(p, "bleed")? {
                 s.bleed = v;
             }
             serde_json::to_value(&book.settings).map_err(|e| BookError::Json(e.to_string()))
         }
         "book.autoLayout" => {
-            let name = str_of(p, "preset").unwrap_or("One Photo Per Page");
-            let preset: AutoPreset = match p.get("custom") {
+            let name = str_of(p, "preset")?.unwrap_or("One Photo Per Page");
+            let preset: AutoPreset = match given(p, "custom") {
                 Some(c) => enum_of(c, "custom preset")?,
                 None => crate::auto::preset(name).ok_or_else(|| bad(format!("unknown preset: {name}")))?,
             };
@@ -227,9 +300,9 @@ fn run(book: &mut Book, id: &str, p: &Value) -> Result<Value> {
             if book.pages.len() >= MAX_PAGES {
                 return Err(bad(format!("a book has at most {MAX_PAGES} pages")));
             }
-            let tid = if bool_of(p, "blank") == Some(true) { "blank" } else { str_of(p, "template").unwrap_or("1-margin") };
+            let tid = if bool_of(p, "blank")? == Some(true) { "blank" } else { str_of(p, "template")?.unwrap_or("1-margin") };
             let page = templates::page(tid).ok_or_else(|| bad(format!("unknown template: {tid}")))?;
-            let at = match p.get("after").map(PageRef::parse) {
+            let at = match given(p, "after").map(PageRef::parse) {
                 None => book.pages.len(),
                 Some(Some(PageRef::Page(i))) if i < book.pages.len() => i + 1,
                 Some(Some(PageRef::Front)) => 0,
@@ -255,25 +328,48 @@ fn run(book: &mut Book, id: &str, p: &Value) -> Result<Value> {
         },
         "book.template" => {
             let r = page_ref(p, "page")?;
-            let tid = str_of(p, "template").ok_or_else(|| bad("missing template"))?;
+            let tid = str_of(p, "template")?.ok_or_else(|| bad("missing template"))?;
             let mut fresh = templates::page(tid).ok_or_else(|| bad(format!("unknown template: {tid}")))?;
             let old = page_mut(book, r)?;
-            let mut photos = old.photos().map(str::to_string).collect::<Vec<_>>().into_iter();
+            // what the old page holds that the new one can take: its photos (each with its caption)
+            // and its typed text, both in cell order
+            let mut photos = Vec::new();
+            let mut texts = Vec::new();
+            for c in &old.cells {
+                match &c.content {
+                    CellContent::Photo { photo: Some(id), text, .. } => photos.push((id.clone(), text.clone())),
+                    CellContent::Text { text, .. } if !text.trim().is_empty() => texts.push(text.clone()),
+                    _ => {}
+                }
+            }
+            let (mut photos, mut texts) = (photos.into_iter(), texts.into_iter());
             for c in &mut fresh.cells {
-                if let CellContent::Photo { photo, .. } = &mut c.content {
-                    *photo = photos.next();
+                match &mut c.content {
+                    CellContent::Photo { photo, text, .. } => {
+                        if let Some((id, caption)) = photos.next() {
+                            *photo = Some(id);
+                            *text = caption;
+                        }
+                    }
+                    CellContent::Text { text, .. } => {
+                        if let Some(t) = texts.next() {
+                            *text = t;
+                        }
+                    }
                 }
             }
             fresh.text = old.text.take();
             fresh.background = old.background.take();
             fresh.hide_number = old.hide_number;
-            let left: Vec<String> = photos.collect();
+            let left: Vec<String> = photos.map(|(id, _)| id).collect();
+            let dropped_text = texts.count();
             *old = fresh;
-            Ok(json!({"template": tid, "unplaced": left}))
+            Ok(json!({"template": tid, "unplaced": left, "droppedText": dropped_text}))
         }
         "book.place" => {
             let photo = match p.get("photo") {
-                None | Some(Value::Null) => None,
+                None => return Err(bad("missing photo (an id, or null to empty the cell)")),
+                Some(Value::Null) => None,
                 Some(Value::String(s)) => Some(s.clone()),
                 Some(v) => Some(v.as_u64().ok_or_else(|| bad("photo must be an id"))?.to_string()),
             };
@@ -282,98 +378,126 @@ fn run(book: &mut Book, id: &str, p: &Value) -> Result<Value> {
         }
         "book.swap" => {
             let (a, b) = (p.get("from").ok_or_else(|| bad("missing from"))?, p.get("to").ok_or_else(|| bad("missing to"))?);
+            let (ka, kb) = (side(book, a, "from")?, side(book, b, "to")?);
+            if ka == kb {
+                // a cell with itself: nothing to swap (reading and writing one slot would empty it)
+                let same = slot_photo(book, a)?.clone();
+                return Ok(json!({"from": same, "to": same}));
+            }
             let pa = slot_photo(book, a)?.take();
             let pb = std::mem::replace(slot_photo(book, b)?, pa.clone());
             *slot_photo(book, a)? = pb.clone();
             Ok(json!({"from": pb, "to": pa}))
         }
         "book.cell" => {
-            if ["zoom", "padding"].iter().any(|k| p.get(*k).is_some_and(|v| v.as_f64().is_none() && !v.is_object())) {
-                return Err(bad("zoom and padding must be numbers"));
+            let (zoom_in, fill_in, linked_in) = (f32_of(p, "zoom")?, bool_of(p, "fill")?, bool_of(p, "linked")?);
+            if given(p, "padding").is_some_and(|v| v.as_f64().is_none() && !v.is_object()) {
+                return Err(bad("padding must be a number or {top, right, bottom, left}"));
             }
             let c = cell_mut(book, p)?;
-            if let Some(v) = p.get("padding") {
+            if let Some(v) = given(p, "padding") {
                 c.padding = match v.as_f64() {
                     Some(x) => Padding::all(x as f32),
-                    None => Padding { linked: false, ..merge(&c.padding, v)? },
+                    None => Padding { linked: false, ..merge(&c.padding, v, &[])? },
                 };
             }
-            if let Some(l) = bool_of(p, "linked") {
+            if let Some(l) = linked_in {
                 c.padding.linked = l;
                 if l {
                     c.padding = Padding::all(c.padding.top);
                 }
             }
             if let CellContent::Photo { zoom, pan, fill, .. } = &mut c.content {
-                if let Some(z) = f32_of(p, "zoom") {
+                if let Some(z) = zoom_in {
                     *zoom = z;
                 }
-                if let Some(v) = p.get("pan") {
+                if let Some(v) = given(p, "pan") {
                     *pan = enum_of(v, "pan")?;
                 }
-                if let Some(f) = bool_of(p, "fill") {
+                if let Some(f) = fill_in {
                     *fill = f;
                 }
-            } else if p.get("zoom").is_some() || p.get("pan").is_some() {
+            } else if given(p, "zoom").is_some() || given(p, "pan").is_some() {
                 return Err(bad("zoom and pan apply to photo cells"));
             }
             serde_json::to_value(&*c).map_err(|e| BookError::Json(e.to_string()))
         }
         "book.text" => {
-            let t = str_of(p, "text").ok_or_else(|| bad("missing text"))?.to_string();
+            let t = str_of(p, "text")?.ok_or_else(|| bad("missing text"))?.to_string();
             match &mut cell_mut(book, p)?.content {
-                CellContent::Text { text, .. } => *text = t,
+                CellContent::Text { text, style } => {
+                    style.remap_kerns(text, &t);
+                    *text = t;
+                }
                 CellContent::Photo { .. } => return Err(bad("that cell holds a photo (use book.photoText)")),
             }
             Ok(json!({}))
         }
         "book.photoText" => {
+            let enabled = bool_of(p, "enabled")?;
             let c = cell_mut(book, p)?;
             let CellContent::Photo { text, .. } = &mut c.content else { return Err(bad("that cell holds text")) };
-            if bool_of(p, "enabled") == Some(false) {
+            if enabled == Some(false) {
                 *text = None;
                 return Ok(json!({"enabled": false}));
             }
-            let mut t = text.take().unwrap_or_default();
+            let old = text.take().unwrap_or_default();
             let mut patch = p.clone();
+            let mut style_patch = None;
             if let Some(o) = patch.as_object_mut() {
                 for k in ["page", "cell", "enabled"] {
                     o.remove(k);
                 }
-                if let Some(s) = o.remove("style") {
-                    t.style = merge(&t.style, &s)?;
-                }
+                style_patch = o.remove("style");
             }
-            let t: PhotoText = merge(&t, &patch)?;
+            let mut t: PhotoText = merge(&old, &patch, &[])?;
+            t.style.remap_kerns(&old.text, &t.text);
+            if let Some(s) = style_patch {
+                t.style = merge_style(&t.style, &s)?;
+            }
             *text = Some(t.clone());
             serde_json::to_value(t).map_err(|e| BookError::Json(e.to_string()))
         }
         "book.pageText" => {
+            let enabled = bool_of(p, "enabled")?;
             let pg = page_mut(book, page_ref(p, "page")?)?;
-            if bool_of(p, "enabled") == Some(false) {
+            if enabled == Some(false) {
                 pg.text = None;
                 return Ok(json!({"enabled": false}));
             }
-            let mut t = pg.text.take().unwrap_or_default();
+            let old = pg.text.take().unwrap_or_default();
             let mut patch = p.clone();
+            let mut style_patch = None;
             if let Some(o) = patch.as_object_mut() {
                 for k in ["page", "enabled"] {
                     o.remove(k);
                 }
-                if let Some(s) = o.remove("style") {
-                    t.style = merge(&t.style, &s)?;
-                }
+                style_patch = o.remove("style");
             }
-            let t: PageText = merge(&t, &patch)?;
+            let mut t: PageText = merge(&old, &patch, &[])?;
+            t.style.remap_kerns(&old.text, &t.text);
+            if let Some(s) = style_patch {
+                t.style = merge_style(&t.style, &s)?;
+            }
             pg.text = Some(t.clone());
             serde_json::to_value(t).map_err(|e| BookError::Json(e.to_string()))
         }
         "book.type" => {
-            let base = match str_of(p, "preset") {
+            let base = match str_of(p, "preset")? {
                 Some(n) => Some(crate::text::find_preset(book, n).ok_or_else(|| bad(format!("unknown text preset: {n}")))?),
                 None => None,
             };
-            let target = str_of(p, "target").unwrap_or("cell");
+            let target = str_of(p, "target")?.unwrap_or("cell");
+            let clear_kerns = bool_of(p, "clearKerns")? == Some(true);
+            let kern = match given(p, "kern") {
+                Some(k) => {
+                    check_keys("kern", &["at", "amount"], k)?;
+                    let at = k.get("at").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).ok_or_else(|| bad("kern.at must be a character index"))?;
+                    let amount = k.get("amount").and_then(Value::as_f64).ok_or_else(|| bad("kern.amount must be a number (1/1000 em)"))?;
+                    Some((at, amount as f32))
+                }
+                None => None,
+            };
             let style: &mut TypeStyle = match target {
                 "numbers" => &mut book.numbers.style,
                 "pageText" => &mut page_mut(book, page_ref(p, "page")?)?.text.get_or_insert_with(PageText::default).style,
@@ -391,28 +515,27 @@ fn run(book: &mut Book, id: &str, p: &Value) -> Result<Value> {
             if let Some(b) = base {
                 *style = TypeStyle { kerns: std::mem::take(&mut style.kerns), ..b };
             }
-            if let Some(s) = p.get("style") {
-                *style = merge(style, s)?;
+            if let Some(s) = given(p, "style") {
+                *style = merge_style(style, s)?;
             }
-            if let Some(k) = p.get("kern") {
-                let at = k.get("at").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).ok_or_else(|| bad("kern.at must be a character index"))?;
-                let amount = k.get("amount").and_then(Value::as_f64).ok_or_else(|| bad("kern.amount must be a number (1/1000 em)"))?;
-                style.set_kern(at, amount as f32)?;
+            if let Some((at, amount)) = kern {
+                style.set_kern(at, amount)?;
             }
-            if bool_of(p, "clearKerns") == Some(true) {
+            if clear_kerns {
                 style.kerns.clear();
             }
             style.validate()?;
             serde_json::to_value(&*style).map_err(|e| BookError::Json(e.to_string()))
         }
         "book.textPreset" => {
-            let name = str_of(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| bad("missing name"))?.to_string();
+            let name = str_of(p, "name")?.filter(|n| !n.trim().is_empty()).ok_or_else(|| bad("missing name"))?.to_string();
+            let delete = bool_of(p, "delete")? == Some(true);
             book.text_presets.retain(|x| !x.name.eq_ignore_ascii_case(&name));
-            if bool_of(p, "delete") == Some(true) {
+            if delete {
                 return Ok(json!({"deleted": name}));
             }
-            let style: TypeStyle = match p.get("style") {
-                Some(s) => TypeStyle { kerns: Vec::new(), ..merge(&TypeStyle::default(), s)? },
+            let style: TypeStyle = match given(p, "style") {
+                Some(s) => TypeStyle { kerns: Vec::new(), ..merge_style(&TypeStyle::default(), s)? },
                 None => return Err(bad("missing style")),
             };
             style.validate()?;
@@ -420,8 +543,9 @@ fn run(book: &mut Book, id: &str, p: &Value) -> Result<Value> {
             Ok(json!({"saved": name}))
         }
         "book.background" => {
-            let page = p.get("page").map(|v| PageRef::parse(v).ok_or_else(|| bad(format!("invalid page: {v}")))).transpose()?;
-            if bool_of(p, "clear") == Some(true) {
+            let page = given(p, "page").map(|v| PageRef::parse(v).ok_or_else(|| bad(format!("invalid page: {v}")))).transpose()?;
+            let apply_all = bool_of(p, "applyToAll")? == Some(true);
+            if bool_of(p, "clear")? == Some(true) {
                 if let Some(r) = page {
                     page_mut(book, r)?.background = None;
                 } else {
@@ -433,7 +557,7 @@ fn run(book: &mut Book, id: &str, p: &Value) -> Result<Value> {
                 Some(r) => book.page(r).ok_or_else(|| bad(format!("no {}", r.label())))?.background.clone().unwrap_or_else(|| book.background.clone()),
                 None => book.background.clone(),
             };
-            if let Some(v) = p.get("color") {
+            if let Some(v) = given(p, "color") {
                 bg.color = color_of(v)?;
             }
             if let Some(v) = p.get("photo") {
@@ -443,22 +567,22 @@ fn run(book: &mut Book, id: &str, p: &Value) -> Result<Value> {
                     v => Some(v.as_u64().ok_or_else(|| bad("photo must be an id"))?.to_string()),
                 };
             }
-            if let Some(v) = f32_of(p, "photoOpacity") {
+            if let Some(v) = f32_of(p, "photoOpacity")? {
                 bg.photo_opacity = v;
             }
-            if let Some(v) = p.get("graphic") {
+            if let Some(v) = given(p, "graphic") {
                 bg.graphic = enum_of(v, "graphic")?;
             }
-            if let Some(v) = p.get("graphicColor") {
+            if let Some(v) = given(p, "graphicColor") {
                 bg.graphic_color = color_of(v)?;
             }
-            if let Some(v) = f32_of(p, "graphicOpacity") {
+            if let Some(v) = f32_of(p, "graphicOpacity")? {
                 bg.graphic_opacity = v;
             }
-            if bool_of(p, "applyToAll") == Some(true) || page.is_none() {
+            if apply_all || page.is_none() {
                 book.background = bg.clone();
-                for pg in book.pages.iter_mut().chain([&mut book.front, &mut book.back]) {
-                    if bool_of(p, "applyToAll") == Some(true) {
+                if apply_all {
+                    for pg in book.pages.iter_mut().chain([&mut book.front, &mut book.back]) {
                         pg.background = None;
                     }
                 }
@@ -471,41 +595,42 @@ fn run(book: &mut Book, id: &str, p: &Value) -> Result<Value> {
             let g = &mut book.guides;
             for (k, f) in [("show", &mut g.show), ("bleed", &mut g.bleed), ("textSafe", &mut g.text_safe), ("photoCells", &mut g.photo_cells), ("fillerText", &mut g.filler_text)]
             {
-                if let Some(v) = bool_of(p, k) {
+                if let Some(v) = bool_of(p, k)? {
                     *f = v;
                 }
             }
             serde_json::to_value(*g).map_err(|e| BookError::Json(e.to_string()))
         }
         "book.pageNumbers" => {
+            let (show, hide, apply_all, offset) = (bool_of(p, "show")?, bool_of(p, "hide")?, bool_of(p, "applyToAll")? == Some(true), f32_of(p, "offset")?);
             let n = &mut book.numbers;
-            if let Some(v) = bool_of(p, "show") {
+            if let Some(v) = show {
                 n.show = v;
             }
-            if let Some(v) = p.get("position") {
+            if let Some(v) = given(p, "position") {
                 n.position = enum_of(v, "position")?;
             }
-            if let Some(v) = f32_of(p, "offset") {
+            if let Some(v) = offset {
                 n.offset = v;
             }
-            if let Some(s) = p.get("style") {
-                n.style = merge(&n.style, s)?;
+            if let Some(s) = given(p, "style") {
+                n.style = merge_style(&n.style, s)?;
             }
-            if let Some(h) = bool_of(p, "hide") {
+            if let Some(h) = hide {
                 page_mut(book, page_ref(p, "page")?)?.hide_number = h;
             }
-            if bool_of(p, "applyToAll") == Some(true) {
+            if apply_all {
                 book.numbers.show = true;
                 book.pages.iter_mut().for_each(|pg| pg.hide_number = false);
             }
             serde_json::to_value(&book.numbers).map_err(|e| BookError::Json(e.to_string()))
         }
         "book.favorite" => {
-            let t = str_of(p, "template").ok_or_else(|| bad("missing template"))?;
+            let t = str_of(p, "template")?.ok_or_else(|| bad("missing template"))?;
             if templates::find(t).is_none() {
                 return Err(bad(format!("unknown template: {t}")));
             }
-            let on = bool_of(p, "on").unwrap_or(!book.favorites.iter().any(|f| f == t));
+            let on = bool_of(p, "on")?.unwrap_or(!book.favorites.iter().any(|f| f == t));
             book.favorites.retain(|f| f != t);
             if on {
                 book.favorites.push(t.into());
@@ -531,6 +656,17 @@ mod tests {
         let mut b = Book::default();
         apply(&mut b, "book.autoLayout", &json!({"preset": "Two Per Page", "photos": ["1", "2", "3", 4]})).unwrap();
         b
+    }
+
+    fn photo(book: &Book, page: usize, cell: usize) -> Option<String> {
+        book.pages[page].cells[cell].photo_id().map(str::to_string)
+    }
+
+    fn photo_cell(book: &Book, page: usize, cell: usize) -> (f32, [f32; 2], bool) {
+        match &book.pages[page].cells[cell].content {
+            CellContent::Photo { zoom, pan, fill, .. } => (*zoom, *pan, *fill),
+            CellContent::Text { .. } => panic!("not a photo cell"),
+        }
     }
 
     #[test]
@@ -570,6 +706,7 @@ mod tests {
             ("book.templates", json!({})),
             ("book.presets", json!({})),
             ("book.get", json!({})),
+            ("book.autoLayout", json!({"preset": "Grid of Four", "photos": ["1", "2"]})),
             ("book.clearLayout", json!({})),
             ("book.new", json!({"size": "smallSquare", "kind": "jpeg", "cover": "none"})),
         ];
@@ -578,8 +715,110 @@ mod tests {
             apply(&mut book, id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
         }
         assert_eq!(book.settings.size, BookSize::SmallSquare);
+        assert_eq!(book.settings.kind, BookKind::Jpeg);
+        assert_eq!(book.settings.cover, CoverType::None);
         let json = book.to_json().unwrap();
         assert_eq!(Book::from_json(&json).unwrap(), book);
+    }
+
+    #[test]
+    fn the_op_table_and_the_dispatch_agree() {
+        let mut seen = std::collections::HashSet::new();
+        for (id, label, doc, keys) in OPS {
+            assert!(seen.insert(*id), "{id} listed twice");
+            assert!(id.starts_with("book.") && !label.is_empty(), "{id}");
+            for k in *keys {
+                assert!(doc.contains(k), "{id}: key {k} is accepted but not documented in its params text");
+            }
+            // every listed op has a dispatch arm (whatever it thinks of empty parameters)
+            let mut book = b();
+            if let Err(e) = run(&mut book, id, &json!({})) {
+                assert!(!e.to_string().starts_with("unknown book operation"), "{id} is listed but run() has no arm for it");
+            }
+        }
+        // an op `run` might still match but the table lacks (or never had) is not an op
+        let mut book = b();
+        for id in ["book.nope", "book.select", "book.undo", ""] {
+            let e = apply(&mut book, id, &json!({})).unwrap_err().to_string();
+            assert!(e.starts_with("unknown book operation"), "{id}: {e}");
+        }
+    }
+
+    #[test]
+    fn op_results_are_the_ones_asked_for() {
+        let mut book = b();
+        // book.cell: zoom, pan, fill and padding each land on the cell
+        apply(&mut book, "book.cell", &json!({"page": 1, "cell": 0, "zoom": 2.5, "pan": [0.5, -0.5], "fill": false, "padding": 6})).unwrap();
+        assert_eq!(photo_cell(&book, 0, 0), (2.5, [0.5, -0.5], false));
+        assert_eq!(book.pages[0].cells[0].padding, Padding::all(6.0));
+        apply(&mut book, "book.cell", &json!({"page": 1, "cell": 0, "padding": {"top": 2}})).unwrap();
+        assert_eq!(
+            (book.pages[0].cells[0].padding.top, book.pages[0].cells[0].padding.left, book.pages[0].cells[0].padding.linked),
+            (2.0, 6.0, false)
+        );
+        // an explicit null is "not given", not a value
+        apply(&mut book, "book.cell", &json!({"page": 1, "cell": 0, "zoom": null})).unwrap();
+        assert_eq!(photo_cell(&book, 0, 0).0, 2.5);
+        // book.movePage: the moved page lands at the target index, the others keep their order
+        let ids: Vec<_> = (0..2).map(|i| photo(&book, i, 0)).collect();
+        apply(&mut book, "book.addPage", &json!({"blank": true})).unwrap();
+        apply(&mut book, "book.movePage", &json!({"page": 3, "to": 1})).unwrap();
+        assert!(book.pages[0].cells.is_empty(), "the blank page moved to the front");
+        assert_eq!((photo(&book, 1, 0), photo(&book, 2, 0)), (ids[0].clone(), ids[1].clone()));
+        let r = apply(&mut book, "book.movePage", &json!({"page": 2, "to": 2})).unwrap();
+        assert_eq!((r["page"].as_u64(), photo(&book, 1, 0)), (Some(2), ids[0].clone()));
+        // book.favorite: on/off are set, absent toggles
+        apply(&mut book, "book.favorite", &json!({"template": "4-grid", "on": true})).unwrap();
+        apply(&mut book, "book.favorite", &json!({"template": "4-grid", "on": true})).unwrap();
+        assert_eq!(book.favorites, ["4-grid"]);
+        apply(&mut book, "book.favorite", &json!({"template": "4-grid", "on": false})).unwrap();
+        assert!(book.favorites.is_empty());
+        apply(&mut book, "book.favorite", &json!({"template": "4-grid"})).unwrap();
+        assert_eq!(book.favorites, ["4-grid"]);
+        apply(&mut book, "book.favorite", &json!({"template": "4-grid"})).unwrap();
+        assert!(book.favorites.is_empty());
+        // book.place: an id, then null empties the slot
+        apply(&mut book, "book.place", &json!({"page": 2, "cell": 0, "photo": 42})).unwrap();
+        assert_eq!(photo(&book, 1, 0).as_deref(), Some("42"));
+        apply(&mut book, "book.place", &json!({"page": 2, "cell": 0, "photo": null})).unwrap();
+        assert_eq!(photo(&book, 1, 0), None);
+        // book.pageNumbers: hide marks one page, applyToAll shows numbers and unhides every page
+        apply(&mut book, "book.pageNumbers", &json!({"page": 2, "hide": true})).unwrap();
+        assert!(book.pages[1].hide_number && !book.numbers.show);
+        apply(&mut book, "book.pageNumbers", &json!({"applyToAll": true})).unwrap();
+        assert!(book.numbers.show && book.pages.iter().all(|p| !p.hide_number));
+        // book.background: one page, then the whole book (which also drops page overrides)
+        apply(&mut book, "book.background", &json!({"page": 2, "color": "#102030"})).unwrap();
+        assert_eq!(book.pages[1].background.as_ref().map(|b| b.color), Some([0x10, 0x20, 0x30]));
+        assert_eq!(book.background.color, [255, 255, 255]);
+        apply(&mut book, "book.background", &json!({"color": "#aabbcc"})).unwrap();
+        assert_eq!(book.background.color, [0xaa, 0xbb, 0xcc]);
+        assert!(book.pages[1].background.is_some(), "without applyToAll a page override stays");
+        apply(&mut book, "book.background", &json!({"photoOpacity": 0.5, "applyToAll": true})).unwrap();
+        assert!(book.pages.iter().all(|p| p.background.is_none()) && book.background.photo_opacity == 0.5);
+    }
+
+    #[test]
+    fn swapping_a_cell_with_itself_keeps_its_photo() {
+        let mut book = b();
+        let before = book.clone();
+        // the same cell written two ways: page 1 as a number and as text
+        let r = apply(&mut book, "book.swap", &json!({"from": {"page": 1, "cell": 0}, "to": {"page": "1", "cell": 0}})).unwrap();
+        assert_eq!(book, before);
+        assert_eq!((&r["from"], &r["to"]), (&json!(photo(&before, 0, 0)), &json!(photo(&before, 0, 0))));
+        // a different cell still swaps, and an empty side moves the photo
+        apply(&mut book, "book.swap", &json!({"from": {"page": 1, "cell": 0}, "to": {"page": 1, "cell": 1}})).unwrap();
+        assert_eq!((photo(&book, 0, 0), photo(&book, 0, 1)), (photo(&before, 0, 1), photo(&before, 0, 0)));
+        apply(&mut book, "book.place", &json!({"page": 1, "cell": 1, "photo": null})).unwrap();
+        apply(&mut book, "book.swap", &json!({"from": {"page": 1, "cell": 0}, "to": {"page": 1, "cell": 1}})).unwrap();
+        assert_eq!((photo(&book, 0, 0), photo(&book, 0, 1)), (None, photo(&before, 0, 1)));
+        // a swap that names a missing cell or page changes nothing
+        let snap = book.clone();
+        for (f, t) in [(json!({"page": 1, "cell": 0}), json!({"page": 1, "cell": 9})), (json!({"page": 9, "cell": 0}), json!({"page": 1, "cell": 0}))]
+        {
+            assert!(apply(&mut book, "book.swap", &json!({"from": f, "to": t})).is_err());
+            assert_eq!(book, snap);
+        }
     }
 
     #[test]
@@ -595,6 +834,74 @@ mod tests {
         assert!(crate::text::find_preset(&book, "K").unwrap().kerns.is_empty());
         let r = apply(&mut book, "book.type", &json!({"target": "pageText", "page": 1, "clearKerns": true})).unwrap();
         assert!(r.get("kerns").is_none());
+    }
+
+    #[test]
+    fn kerns_stay_on_their_letters_when_the_text_is_edited() {
+        let mut book = b();
+        // a cell's text
+        apply(&mut book, "book.addPage", &json!({"template": "text-page"})).unwrap();
+        let tp = json!(book.pages.len());
+        apply(&mut book, "book.text", &json!({"page": tp, "cell": 0, "text": "Hello World"})).unwrap();
+        for at in [4, 6, 8] {
+            apply(&mut book, "book.type", &json!({"page": tp, "cell": 0, "kern": {"at": at, "amount": -30}})).unwrap();
+        }
+        // "Hello World" → "Hello, World": 'o' (4) stays, 'W' (6) is now 7, 'r' (8) is now 9
+        apply(&mut book, "book.text", &json!({"page": tp, "cell": 0, "text": "Hello, World"})).unwrap();
+        let kerns = |book: &Book| match &book.pages.last().unwrap().cells[0].content {
+            CellContent::Text { style, .. } => style.kerns.iter().map(|k| k.at).collect::<Vec<_>>(),
+            CellContent::Photo { .. } => panic!("not a text cell"),
+        };
+        assert_eq!(kerns(&book), [4, 7, 9]);
+        // an edit that rewrites the letter a kern sat on drops that kern only
+        apply(&mut book, "book.text", &json!({"page": tp, "cell": 0, "text": "Hellx, World"})).unwrap();
+        assert_eq!(kerns(&book), [7, 9]);
+        // photo captions and page text go through the same remap
+        apply(&mut book, "book.photoText", &json!({"page": 1, "cell": 0, "text": "Sunset"})).unwrap();
+        apply(&mut book, "book.type", &json!({"target": "photoText", "page": 1, "cell": 0, "kern": {"at": 3, "amount": 20}})).unwrap();
+        apply(&mut book, "book.photoText", &json!({"page": 1, "cell": 0, "text": "The Sunset"})).unwrap();
+        let style = match &book.pages[0].cells[0].content {
+            CellContent::Photo { text: Some(t), .. } => t.style.clone(),
+            _ => panic!("no caption"),
+        };
+        assert_eq!(style.kerns.iter().map(|k| k.at).collect::<Vec<_>>(), [7]);
+        apply(&mut book, "book.pageText", &json!({"page": 1, "text": "Chapter"})).unwrap();
+        apply(&mut book, "book.type", &json!({"target": "pageText", "page": 1, "kern": {"at": 5, "amount": 9}})).unwrap();
+        // the same call may also set the kerns it wants (they are not remapped again)
+        apply(&mut book, "book.pageText", &json!({"page": 1, "text": "Chapters", "style": {"kerns": [{"at": 0, "amount": 4}]}})).unwrap();
+        let k = &book.pages[0].text.as_ref().unwrap().style.kerns;
+        assert_eq!(k.iter().map(|k| k.at).collect::<Vec<_>>(), [0]);
+    }
+
+    #[test]
+    fn a_template_change_carries_photos_captions_and_text_and_reports_the_rest() {
+        let mut book = b();
+        apply(&mut book, "book.addPage", &json!({"template": "1-caption"})).unwrap();
+        let p = book.pages.len();
+        apply(&mut book, "book.place", &json!({"page": p, "cell": 0, "photo": "7"})).unwrap();
+        apply(&mut book, "book.photoText", &json!({"page": p, "cell": 0, "text": "Kept caption"})).unwrap();
+        apply(&mut book, "book.text", &json!({"page": p, "cell": 1, "text": "My own words"})).unwrap();
+        apply(&mut book, "book.pageText", &json!({"page": p, "text": "Page text"})).unwrap();
+        // to a layout with a text cell: the photo, its caption and the typed text all arrive
+        let r = apply(&mut book, "book.template", &json!({"page": p, "template": "1-text-side"})).unwrap();
+        assert_eq!((r["unplaced"].clone(), r["droppedText"].clone()), (json!([]), json!(0)));
+        let pg = &book.pages[p - 1];
+        assert_eq!(pg.template, "1-text-side");
+        assert!(matches!(&pg.cells[0].content, CellContent::Photo { photo: Some(id), text: Some(t), .. } if id == "7" && t.text == "Kept caption"));
+        assert!(matches!(&pg.cells[1].content, CellContent::Text { text, .. } if text == "My own words"));
+        assert_eq!(pg.text.as_ref().map(|t| t.text.as_str()), Some("Page text"));
+        // to a layout with no text cell and fewer photo slots: both losses are reported
+        apply(&mut book, "book.place", &json!({"page": p, "cell": 0, "photo": "7"})).unwrap();
+        let r = apply(&mut book, "book.template", &json!({"page": p, "template": "blank"})).unwrap();
+        assert_eq!((r["unplaced"].clone(), r["droppedText"].clone()), (json!(["7"]), json!(1)));
+        // surplus photos beyond the new slots are listed, in order
+        apply(&mut book, "book.template", &json!({"page": p, "template": "4-grid"})).unwrap();
+        for (i, id) in ["a", "b", "c", "d"].iter().enumerate() {
+            apply(&mut book, "book.place", &json!({"page": p, "cell": i, "photo": id})).unwrap();
+        }
+        let r = apply(&mut book, "book.template", &json!({"page": p, "template": "2-side"})).unwrap();
+        assert_eq!(r["unplaced"], json!(["c", "d"]));
+        assert_eq!((photo(&book, p - 1, 0).as_deref(), photo(&book, p - 1, 1).as_deref()), (Some("a"), Some("b")));
     }
 
     #[test]
@@ -633,6 +940,99 @@ mod tests {
         ] {
             assert!(apply(&mut book, id, &p).is_err(), "{id} {p}");
             assert_eq!(book, snapshot, "{id} changed the book");
+        }
+    }
+
+    #[test]
+    fn a_hex_colour_is_six_hex_digits_and_nothing_else() {
+        for ok in ["#f0e8d8", "f0e8d8", " #F0E8D8 ", "#000000"] {
+            assert!(color_of(&json!(ok)).is_ok(), "{ok}");
+        }
+        assert_eq!(color_of(&json!("#0a0b0c")).unwrap(), [10, 11, 12]);
+        // a sign is accepted by a plain radix parse of each pair ('+f' is 15), but is no digit
+        for bad_colour in ["#+f+f+f", "#-1-1-1", "#+1+2+3", "#fff", "#ff00ff0", "#gggggg", "", "#"] {
+            assert!(color_of(&json!(bad_colour)).is_err(), "{bad_colour:?}");
+        }
+        assert!(color_of(&json!([1, 2, 3])).is_ok());
+        let mut book = b();
+        let snap = book.clone();
+        assert!(apply(&mut book, "book.background", &json!({"color": "#+f+f+f"})).is_err());
+        assert_eq!(book, snap);
+    }
+
+    #[test]
+    fn a_misspelt_or_unknown_parameter_is_an_error_not_a_no_op() {
+        let mut book = b();
+        let snap = book.clone();
+        for (id, p) in [
+            // misspelt top-level keys (a missing `photo` used to empty the cell and report success)
+            ("book.place", json!({"page": 1, "cell": 0, "phto": "5"})),
+            ("book.place", json!({"page": 1, "cell": 0})),
+            ("book.cell", json!({"page": 1, "cell": 0, "zom": 2})),
+            ("book.settings", json!({"jpegQualty": 50})),
+            ("book.settings", json!({"width": 5})),
+            ("book.settings", json!({"size": "a4", "width": 5})),
+            ("book.guides", json!({"shw": false})),
+            ("book.pageNumbers", json!({"shw": true})),
+            ("book.favorite", json!({"template": "4-grid", "onn": true})),
+            ("book.get", json!({"x": 1})),
+            ("book.clearLayout", json!({"x": 1})),
+            ("book.swap", json!({"from": {"page": 1, "cell": 0, "extra": 1}, "to": {"page": 1, "cell": 1}})),
+            ("book.swap", json!({"from": {"page": 1, "cell": 0}, "to": {"page": 1, "cell": 1}, "x": 1})),
+            // misspelt keys inside a style or padding or kern
+            ("book.photoText", json!({"page": 1, "cell": 0, "sizee": 5})),
+            ("book.photoText", json!({"page": 1, "cell": 0, "style": {"sise": 8}})),
+            ("book.pageText", json!({"page": 1, "posiiton": "top"})),
+            ("book.pageText", json!({"page": 1, "style": {"tracing": 5}})),
+            ("book.type", json!({"page": 1, "cell": 0, "style": {"colour": [1, 2, 3]}})),
+            ("book.type", json!({"page": 1, "cell": 0, "kern": {"at": 1, "amnt": 5}})),
+            ("book.type", json!({"target": "numbers", "style": {"colour": [1, 2, 3]}})),
+            ("book.textPreset", json!({"name": "X", "style": {"sise": 5}})),
+            ("book.pageNumbers", json!({"style": {"sise": 5}})),
+            ("book.cell", json!({"page": 1, "cell": 0, "padding": {"topp": 1}})),
+            // parameters that are not an object
+            ("book.cell", json!([1, 2])),
+            ("book.get", json!("x")),
+        ] {
+            assert!(apply(&mut book, id, &p).is_err(), "{id} {p} reported success");
+            assert_eq!(book, snap, "{id} {p} changed the book");
+        }
+        // null parameters are an empty object; known keys are all accepted
+        assert!(apply(&mut book, "book.get", &Value::Null).is_ok());
+        assert!(apply(&mut book, "book.type", &json!({"target": "numbers", "style": {"size": 8, "kerns": []}})).is_ok());
+    }
+
+    #[test]
+    fn a_wrong_typed_parameter_is_an_error_not_an_absent_one() {
+        let mut book = b();
+        let snap = book.clone();
+        for (id, p) in [
+            ("book.favorite", json!({"template": "4-grid", "on": "false"})),
+            ("book.photoText", json!({"page": 1, "cell": 0, "enabled": "false"})),
+            ("book.pageText", json!({"page": 1, "enabled": 0})),
+            ("book.settings", json!({"size": 5})),
+            ("book.settings", json!({"name": 5})),
+            ("book.settings", json!({"paper": 5})),
+            ("book.settings", json!({"colorProfile": []})),
+            ("book.settings", json!({"bleed": "9"})),
+            ("book.cell", json!({"page": 1, "cell": 0, "fill": "false"})),
+            ("book.cell", json!({"page": 1, "cell": 0, "linked": 1})),
+            ("book.guides", json!({"show": "no"})),
+            ("book.pageNumbers", json!({"show": "true"})),
+            ("book.pageNumbers", json!({"offset": "3"})),
+            ("book.pageNumbers", json!({"page": 1, "hide": "yes"})),
+            ("book.background", json!({"photoOpacity": "0.5"})),
+            ("book.background", json!({"clear": "true"})),
+            ("book.background", json!({"applyToAll": 1})),
+            ("book.textPreset", json!({"name": "X", "style": {}, "delete": "true"})),
+            ("book.type", json!({"target": 5, "page": 1})),
+            ("book.type", json!({"target": "numbers", "clearKerns": "true"})),
+            ("book.addPage", json!({"blank": "true"})),
+            ("book.addPage", json!({"template": 4})),
+            ("book.new", json!({"name": 7})),
+        ] {
+            assert!(apply(&mut book, id, &p).is_err(), "{id} {p} reported success");
+            assert_eq!(book, snap, "{id} {p} changed the book");
         }
     }
 }

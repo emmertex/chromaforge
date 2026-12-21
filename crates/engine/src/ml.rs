@@ -173,8 +173,23 @@ struct MlSettings {
     paused: Option<bool>,
 }
 
+/// Most bytes the settings file may have.
+const MAX_SETTINGS_BYTES: u64 = 1 << 20;
+
 fn read_settings(dir: &Path) -> MlSettings {
-    std::fs::read(dir.join(SETTINGS_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    // (a FIFO or a device named for the file is not opened, and a file past the limit is not read)
+    let path = dir.join(SETTINGS_FILE);
+    match lcc_readcap::read(&path, MAX_SETTINGS_BYTES) {
+        Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+            log::warn!("ml: {} is not used: {e}", path.display());
+            MlSettings::default()
+        }),
+        Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => MlSettings::default(),
+        Err(e) => {
+            log::warn!("ml: {} is not used: {e}", path.display());
+            MlSettings::default()
+        }
+    }
 }
 
 fn write_settings(dir: &Path, settings: &MlSettings) -> Result<(), String> {
@@ -455,6 +470,11 @@ pub(crate) struct State {
     pub store: Option<Store>,
     /// Path to `ml-embeddings-<id>.bin` when the library is on disk.
     pub store_path: Option<PathBuf>,
+    /// Why the library's search index isn't loaded (it is too large for this computer, or can't be read). The file is
+    /// left alone while this is set.
+    store_problem: Option<String>,
+    /// Memory the loaded index may take in bytes; `None` for this computer's own figure ([`index_memory_limit`]).
+    pub(crate) store_limit: Option<u64>,
     /// Photos currently waiting or running in `queue`.
     pub in_flight: HashSet<PhotoId>,
     /// Photos `(id, fingerprint)` whose decode/inference failed this session.
@@ -520,6 +540,8 @@ impl Default for State {
             in_flight: HashSet::new(),
             failed_photos: HashSet::new(),
             fail_streak: 0,
+            store_problem: None,
+            store_limit: None,
             unreadable: Arc::default(),
             failures_seen: 0,
             last_saved: None,
@@ -600,6 +622,7 @@ impl State {
         self.paused_row = None;
         self.store = None;
         self.store_path = None;
+        self.store_problem = None;
         self.last_checked = None;
         self.last_query = None;
         self.epoch = self.epoch.wrapping_add(1);
@@ -634,6 +657,25 @@ impl State {
                 self.last_saved = Some(web_time::Instant::now());
             }
         }
+    }
+}
+
+/// Memory the loaded search index may take: half of what this computer has (`None` when that isn't known), the same
+/// share a Lightroom import allows itself.
+pub(crate) fn index_memory_limit() -> Option<u64> {
+    crate::memory::total_ram().map(|bytes| bytes as u64 / 2)
+}
+
+/// Why the index file wasn't loaded, with what can be done about it (the store can't know what the app offers).
+fn refused_index(why: &lcc_ml::store::StoreError) -> String {
+    use lcc_ml::store::StoreError;
+    const CLEAR: &str = "delete it with Clear… under Settings ▸ AI Models ▸ Semantic search, then press Resume";
+    match why {
+        StoreError::OverMachineLimit { .. } => {
+            format!("{why}. To search again, {CLEAR} (as many photos as fit are indexed), or open this library on a computer with more memory")
+        }
+        StoreError::Read { .. } => format!("{why}. Check that the file can be read, or {CLEAR}"),
+        _ => why.to_string(),
     }
 }
 
@@ -855,12 +897,18 @@ fn photo_fingerprint(photo: &Photo) -> u64 {
     fingerprint(&crate::media::content_key(photo))
 }
 
+/// Most entries of the models folder that are looked at.
+const MAX_MODEL_FOLDERS: usize = 4096;
+
 fn installed_manifests(models_dir: &Path) -> Vec<ModelManifest> {
-    let Ok(rd) = std::fs::read_dir(models_dir) else {
+    let Ok(listing) = lcc_readcap::list_dir_capped(models_dir, MAX_MODEL_FOLDERS) else {
         return Vec::new();
     };
+    if listing.truncated {
+        log::warn!("ml: the models folder {} holds more than {MAX_MODEL_FOLDERS} entries; the rest are not looked at", models_dir.display());
+    }
     let mut out = Vec::new();
-    for entry in rd.flatten() {
+    for entry in listing.entries {
         let path = entry.path();
         if !path.is_dir() {
             continue;
@@ -1192,6 +1240,7 @@ impl Session {
             obj.insert("enabled".into(), Value::Bool(self.ml_enabled()));
             obj.insert("paused".into(), progress["paused"].clone());
             obj.insert("state".into(), progress["state"].clone());
+            obj.insert("problem".into(), progress["problem"].clone());
             obj.insert("modelId".into(), model_id.as_ref().map(|s| Value::String(s.clone())).unwrap_or(Value::Null));
             obj.insert("modelInstalled".into(), Value::Bool(model_id.is_some()));
             obj.insert("indexedPhotos".into(), json!(indexed));
@@ -1336,7 +1385,9 @@ impl Session {
                 }
             }
         }
-        // the open model's file comes back empty
+        // the open model's file comes back empty (and an index that couldn't be loaded is gone with its file)
+        self.ml.store_problem = None;
+        self.ml.last_checked = None;
         self.ml.save_store_now();
         #[cfg(not(target_arch = "wasm32"))]
         self.refresh_semantic_filter_from_cache();
@@ -1356,6 +1407,23 @@ impl Session {
         self.ml_progress()
     }
 
+    /// Why there is no index to work with, when its file was refused.
+    fn store_refusal(&self) -> Option<String> {
+        if self.ml.store.is_some() { None } else { self.ml.store_problem.clone() }
+    }
+
+    /// What stops the search index from holding the library, if anything does.
+    fn index_problem(&self, unindexed: usize) -> Option<String> {
+        if let Some(why) = &self.ml.store_problem {
+            return Some(why.clone());
+        }
+        let full = unindexed > 0 && self.ml.store.as_ref().is_some_and(Store::is_full);
+        full.then(|| {
+            let held = self.ml.store.as_ref().map_or(0, Store::len);
+            format!("the search index is full at {held} photos: this computer has no memory for more, so {unindexed} photos are not searchable")
+        })
+    }
+
     /// Where search indexing stands: `off` (semantic search switched off), `paused`, `indexing` (photos left), `complete`
     /// (none left) or `idle` (no model installed, or not looked at yet), with `done` of `total` photos.
     pub(crate) fn ml_progress(&mut self) -> crate::Result<Value> {
@@ -1367,7 +1435,7 @@ impl Session {
             "off"
         } else if self.ml.paused || self.ml.paused_by_user {
             "paused"
-        } else if !ready {
+        } else if !ready || self.index_problem(unindexed).is_some() {
             "idle"
         } else if unindexed > 0 {
             "indexing"
@@ -1382,6 +1450,7 @@ impl Session {
             "total": indexed + unindexed,
             "indexedPhotos": indexed,
             "unindexedPhotos": unindexed,
+            "problem": self.index_problem(unindexed),
         }))
     }
 
@@ -1792,14 +1861,40 @@ impl Session {
         };
         if needs_reload {
             self.ml.save_store_now();
+            // (a refused load leaves no store: nothing is saved over the file, and nothing of another library stays)
+            self.ml.store = None;
+            self.ml.store_path = None;
+            let limit = self.ml.store_limit.or_else(index_memory_limit);
             let store = match &expected_path {
-                Some(path) => Store::load_or_reset(path, tag, dim),
-                None => Store::new(tag, dim).map_err(|e| e.to_string())?,
+                Some(path) => Store::load(path, tag, dim, limit).map_err(|e| refused_index(&e)),
+                None => Store::new(tag, dim)
+                    .map(|mut s| {
+                        s.set_limit(limit);
+                        s
+                    })
+                    .map_err(|e| e.to_string()),
             };
-            self.ml.store = Some(store);
-            self.ml.store_path = expected_path;
+            match store {
+                Ok(store) => {
+                    self.ml.store = Some(store);
+                    self.ml.store_path = expected_path;
+                    self.ml.store_problem = None;
+                }
+                Err(why) => {
+                    if self.ml.store_problem.as_deref() != Some(why.as_str()) {
+                        log::warn!("ml: {why}");
+                    }
+                    // (the model still serves what needs no index; what needs it asks `store_refusal`)
+                    self.ml.store_problem = Some(why);
+                }
+            }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ensure_encoder_for_test(&mut self) -> Result<(), String> {
+        self.ensure_ml_encoder(false).map(|_| ())
     }
 
     /// Drain finished `embed:*` jobs from `ml.queue` into `ml.store`.
@@ -1967,6 +2062,8 @@ impl Session {
             return 0;
         };
         let tag = store.tag().to_string();
+        // a full index takes no new photo (one already in it can still be done again, for a changed file)
+        let full = store.is_full();
         let epoch = self.ml.epoch;
         let candidate_ids: Vec<PhotoId> = match targets {
             Some(ids) => ids.to_vec(),
@@ -1985,7 +2082,7 @@ impl Session {
                 continue;
             }
             let fp = photo_fingerprint(photo);
-            if self.ml.store.as_ref().is_some_and(|st| st.has(id.0, fp)) {
+            if self.ml.store.as_ref().is_some_and(|st| st.has(id.0, fp) || (full && st.get_record(id.0).is_none())) {
                 continue;
             }
             if targets.is_none() && (self.ml.failed_photos.contains(&(id.0, fp)) || self.skips.skips(crate::skip_record::Work::Index, photo)) {
@@ -2116,7 +2213,7 @@ impl Session {
             ready = true;
             // (a library with every photo indexed is not looked through again each second: issue #2245)
             if pace != Pace::Pause {
-                if self.unindexed_photo_count() > 0 {
+                if self.unindexed_photo_count() > 0 && !self.ml.store.as_ref().is_some_and(Store::is_full) {
                     let _ = self.queue_ml_photos(&enc, None, Priority::Background);
                 }
                 // the AI aesthetic score keeps up with the index (#488)
@@ -2205,6 +2302,9 @@ impl Session {
         let budget_ms = p.get("budgetMs").and_then(Value::as_u64).unwrap_or(30_000).clamp(1, 300_000);
 
         let enc = self.ensure_ml_encoder(true).map_err(|e| bad(C, e))?;
+        if let Some(why) = self.store_refusal() {
+            return Err(bad(C, why));
+        }
         self.ml.paused_by_user = false;
         self.ml.pace.store(Pace::Normal as u8, Ordering::Relaxed);
         match &explicit_ids {
@@ -2248,6 +2348,7 @@ impl Session {
             "indexedPhotos": indexed,
             "unindexedPhotos": unindexed,
             "inFlight": self.ml.in_flight.len(),
+            "problem": self.index_problem(unindexed),
         }))
     }
 
@@ -2318,6 +2419,10 @@ impl Session {
     /// Encode `text` using the active ML embedder (reusing `ml.last_query` when the text and model tag match).
     fn encode_query_vec(&mut self, cmd_name: &'static str, text: &str) -> crate::Result<(Arc<dyn Encoder>, String, Vec<f32>)> {
         let enc = self.ensure_ml_encoder(false).map_err(|e| bad(cmd_name, e))?;
+        // (a refused index is said, not searched as an empty one)
+        if let Some(why) = self.store_refusal() {
+            return Err(bad(cmd_name, why));
+        }
         let tag = enc.manifest().tag();
         self.drain_ml_results();
 
@@ -2661,5 +2766,32 @@ impl Session {
             "lastFit": null,
             "libraryPhotos": 0,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests_hostile_reads {
+    use super::*;
+
+    #[test]
+    fn the_ml_settings_file_is_read_to_its_cap_and_a_fifo_is_not_opened() {
+        let dir = lcc_testkit::TempDir::new("lc-ml-settings");
+        let file = dir.join(SETTINGS_FILE);
+        let padded = |len: u64| {
+            let mut text = String::from("{\"enabled\":false}");
+            text.push_str(&" ".repeat(usize::try_from(len).unwrap() - text.len()));
+            text
+        };
+        for (len, used) in [(MAX_SETTINGS_BYTES - 1, true), (MAX_SETTINGS_BYTES, true), (MAX_SETTINGS_BYTES + 1, false)] {
+            std::fs::write(&file, padded(len)).unwrap();
+            assert_eq!(read_settings(&dir).enabled == Some(false), used, "{len} bytes");
+        }
+        std::fs::remove_file(&file).unwrap();
+        if !lcc_testkit::make_fifo(&file) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let d = dir.to_path_buf();
+        assert_eq!(lcc_testkit::within(10, move || read_settings(&d).enabled).expect("a FIFO must not be opened"), None);
     }
 }

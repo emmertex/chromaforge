@@ -69,23 +69,33 @@ pub fn ui_script_order() -> [CjkScript; 4] {
 }
 
 fn detect_locale() -> Option<String> {
-    let env =
-        |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty() && v != "C" && v != "POSIX" && !v.starts_with("C."));
+    locale_from(|k| std::env::var(k).ok(), os_locale)
+}
+
+/// The locale to order CJK scripts by: `LCC_TEXT_LOCALE`, else the OS setting, else the first of
+/// `LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE` (the first entry of a `:` list) that is set and not the
+/// C/POSIX locale. `var` reads one environment variable; `os` is only asked when the override is unset.
+fn locale_from(var: impl Fn(&str) -> Option<String>, os: impl FnOnce() -> Option<String>) -> Option<String> {
+    let env = |k: &str| var(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty() && v != "C" && v != "POSIX" && !v.starts_with("C."));
     if let Some(v) = env("LCC_TEXT_LOCALE") {
         return Some(v);
     }
-    if let Some(v) = os_locale() {
+    if let Some(v) = os() {
         return Some(v);
     }
     ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"].iter().find_map(|k| env(k)).map(|v| v.split(':').next().unwrap_or("").to_string())
 }
+
+/// Largest preferences file read for the OS language (inclusive); only macOS reads one, and the test pins the figure everywhere.
+#[cfg(any(target_os = "macos", test))]
+const MAX_PREFERENCES_BYTES: u64 = 4 << 20;
 
 #[cfg(target_os = "macos")]
 fn os_locale() -> Option<String> {
     let home = std::env::var_os("HOME")?;
     let path = std::path::Path::new(&home).join("Library/Preferences/.GlobalPreferences.plist");
     let meta = std::fs::metadata(&path).ok()?;
-    if meta.len() > 4 << 20 {
+    if meta.len() > MAX_PREFERENCES_BYTES {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
@@ -399,6 +409,92 @@ mod tests {
         }
     }
 
+    /// Every edge of every range `classify` knows, with its neighbour on the other side; a one-off edge
+    /// (`..=` vs `..`) or a shifted bound moves one of these.
+    #[test]
+    fn classify_pins_every_range_edge() {
+        use CjkChar::{Bopomofo as B, Han as H, Hangul as G, Kana as K};
+        #[rustfmt::skip]
+        let edges: &[(u32, Option<CjkChar>)] = &[
+            (0x10FF, None), (0x1100, Some(G)), (0x11FF, Some(G)), (0x1200, None),                    // Hangul Jamo
+            (0x2E7F, None), (0x2E80, Some(H)), (0x2FDF, Some(H)), (0x2FE0, None),                    // CJK radicals, Kangxi
+            (0x2FFF, None), (0x3000, Some(H)), (0x303F, Some(H)),                                    // CJK symbols and punctuation
+            (0x3040, Some(K)), (0x30FF, Some(K)),                                                    // Hiragana, Katakana
+            (0x3100, Some(B)), (0x312F, Some(B)),                                                    // Bopomofo
+            (0x3130, Some(G)), (0x318F, Some(G)),                                                    // Hangul compatibility Jamo
+            (0x3190, Some(H)), (0x319F, Some(H)),                                                    // Kanbun
+            (0x31A0, Some(B)), (0x31BF, Some(B)),                                                    // Bopomofo extended
+            (0x31C0, Some(H)), (0x31EF, Some(H)),                                                    // CJK strokes
+            (0x31F0, Some(K)), (0x31FF, Some(K)),                                                    // Katakana extension
+            (0x3200, Some(H)), (0x33FF, Some(H)), (0x3400, Some(H)), (0x4DBF, Some(H)),              // enclosed CJK, compatibility, Ext A
+            (0x4DC0, None), (0x4DFF, None), (0x4E00, Some(H)), (0x9FFF, Some(H)), (0xA000, None),    // hexagrams, unified ideographs
+            (0xA95F, None), (0xA960, Some(G)), (0xA97F, Some(G)), (0xA980, None),                    // Jamo extended A
+            (0xABFF, None), (0xAC00, Some(G)), (0xD7AF, Some(G)), (0xD7B0, Some(G)), (0xD7FF, Some(G)), // Hangul syllables, Jamo extended B
+            (0xF8FF, None), (0xF900, Some(H)), (0xFAFF, Some(H)), (0xFB00, None),                    // compatibility ideographs
+            (0xFE2F, None), (0xFE30, Some(H)), (0xFE4F, Some(H)), (0xFE50, None),                    // CJK compatibility forms
+            (0xFEFF, None), (0xFF00, Some(H)), (0xFF64, Some(H)),                                    // fullwidth forms up to the halfwidth katakana
+            (0xFF65, Some(K)), (0xFF9F, Some(K)), (0xFFA0, Some(G)), (0xFFDC, Some(G)),              // halfwidth katakana, halfwidth Hangul
+            (0xFFDD, None), (0xFFDF, None), (0xFFE0, Some(H)), (0xFFEF, Some(H)), (0xFFF0, None),    // fullwidth signs
+            (0x1AFFF, None), (0x1B000, Some(K)), (0x1B16F, Some(K)), (0x1B170, None),                // Kana supplement and extended
+            (0x1FFFF, None), (0x20000, Some(H)), (0x3FFFF, Some(H)), (0x40000, None),                // CJK extensions B and later
+        ];
+        for &(cp, want) in edges {
+            let c = char::from_u32(cp).expect("a scalar value");
+            assert_eq!(classify(c), want, "U+{cp:04X}");
+        }
+    }
+
+    fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |k| pairs.iter().find(|(name, _)| *name == k).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn locale_precedence_and_c_locale_filtering() {
+        let os_ja = || Some("ja-JP".to_string());
+        let no_os = || None;
+        // the override beats the OS setting beats the environment
+        let all = lookup(&[("LCC_TEXT_LOCALE", "ko"), ("LC_ALL", "de"), ("LANG", "fr")]);
+        assert_eq!(locale_from(&all, os_ja).as_deref(), Some("ko"));
+        let env_only = lookup(&[("LC_ALL", "de"), ("LANG", "fr")]);
+        assert_eq!(locale_from(&env_only, os_ja).as_deref(), Some("ja-JP"));
+        assert_eq!(locale_from(&env_only, no_os).as_deref(), Some("de"));
+        // the OS is not consulted when the override is set
+        let asked = std::cell::Cell::new(false);
+        assert_eq!(
+            locale_from(&all, || {
+                asked.set(true);
+                None
+            })
+            .as_deref(),
+            Some("ko")
+        );
+        assert!(!asked.get());
+        // LC_ALL, LC_MESSAGES, LANG, LANGUAGE in that order; unset, blank and C/POSIX entries are passed over
+        let order = lookup(&[("LANGUAGE", "ja"), ("LANG", "zh_TW"), ("LC_MESSAGES", "ko")]);
+        assert_eq!(locale_from(&order, no_os).as_deref(), Some("ko"));
+        for c in ["C", "POSIX", "C.UTF-8", "C.utf8", "", "   "] {
+            let pairs = [("LC_ALL", c), ("LANG", "zh_TW.UTF-8")];
+            assert_eq!(locale_from(lookup(&pairs), no_os).as_deref(), Some("zh_TW.UTF-8"), "{c:?} is skipped");
+        }
+        // only a lone "C" prefix is the C locale; "Cs" (Czech) is a language
+        assert_eq!(locale_from(lookup(&[("LANG", "cs_CZ")]), no_os).as_deref(), Some("cs_CZ"));
+        assert_eq!(locale_from(lookup(&[("LANG", " ja_JP ")]), no_os).as_deref(), Some("ja_JP"), "trimmed");
+        // LANGUAGE is a colon list: its first entry
+        assert_eq!(locale_from(lookup(&[("LANGUAGE", "ja:en")]), no_os).as_deref(), Some("ja"));
+        assert_eq!(locale_from(lookup(&[]), no_os), None);
+    }
+
+    #[test]
+    fn preferences_size_limit_and_short_property_lists_are_pinned() {
+        assert_eq!(MAX_PREFERENCES_BYTES, 4 * 1024 * 1024);
+        // a property list shorter than its 32-byte trailer plus header never parses and never panics
+        for n in 0..=48usize {
+            let mut b = b"bplist00".to_vec();
+            b.resize(n.max(8), 0);
+            assert_eq!(bplist_first_language(&b), None, "{n} bytes");
+        }
+    }
+
     #[test]
     fn classify_chars() {
         let order = script_order(Some("en"));
@@ -456,8 +552,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn pingfang_faces_by_name() {
-        let Some(p) = mac_pingfang() else { return };
-        let Ok(bytes) = std::fs::read(p) else { return };
+        let Some(p) = mac_pingfang() else {
+            lcc_testkit::skip!(System, "PingFang is not installed");
+            return;
+        };
+        let Ok(bytes) = std::fs::read(&p) else {
+            lcc_testkit::skip!(System, "{} is unreadable", p.display());
+            return;
+        };
         let sc = face_index_for_family(&bytes, "PingFang SC");
         let tc = face_index_for_family(&bytes, "PingFang TC");
         assert_ne!(sc, tc);

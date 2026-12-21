@@ -101,6 +101,11 @@ impl Module for ExportModule {
         if let Some(d) = app.ui.export_module_folder.take() {
             form.dir = d;
         }
+        if let Some(image) = app.ui.export_module_watermark.take()
+            && let Some(wm) = form.opts.watermark.as_mut()
+        {
+            wm.image = image;
+        }
 
         if !crate::module::edge_visible(app, Edge::Right) {
             let ids = targets(app);
@@ -146,7 +151,7 @@ impl Module for ExportModule {
                     limit_kb: &mut form.limit_kb,
                     dir: &mut form.dir,
                 };
-                crate::panels::dialogs::export_settings(app, ui, f, true, false);
+                crate::panels::dialogs::export_settings(app, ui, f, true, crate::panels::export_metadata::Place::Module);
             });
         });
 
@@ -319,6 +324,20 @@ mod tests {
         asked.lock().unwrap().first().expect("asked").send(Ok(vec![])).unwrap();
         h.settle(SETTLE);
         assert_eq!(shown_folder(&h), "/old");
+    }
+
+    #[test]
+    fn the_watermark_graphic_choose_fills_the_columns_image() {
+        let (mut h, asked) = module_with_picker();
+        let mut form = h.view.ctx.data(|d| d.get_temp::<Form>(form_id())).expect("the module's settings are up");
+        form.opts.watermark = Some(Default::default());
+        h.view.ctx.data_mut(|d| d.insert_temp(form_id(), form));
+        crate::panels::dialogs::choose_watermark_image(&mut h.app, &h.view.ctx);
+        asked.lock().unwrap().first().expect("the host's chooser was asked").send(Ok(vec!["/logo.png".into()])).unwrap();
+        h.settle(SETTLE);
+        let form = h.view.ctx.data(|d| d.get_temp::<Form>(form_id())).expect("the module's settings are up");
+        assert_eq!(form.opts.watermark.map(|w| w.image), Some("/logo.png".to_string()), "the Graphic row shows the chosen image");
+        assert!(h.app.ui.take_toast().is_none(), "no error");
     }
 
     #[test]

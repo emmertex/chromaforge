@@ -119,7 +119,7 @@ fn turns(app: &LccApp, control: &str) -> bool {
         return true;
     }
     match ls::midi::parse_id(control) {
-        Some(("pb", _, _)) => true,
+        Some(("pb" | "nrpn", _, _)) => true,
         Some(("cc", _, _)) => {
             let mode = app.surface.settings().midi.controls.get(control).map(|c| c.mode).or_else(|| app.surface.midi.decoder.guessed(control));
             mode != Some(ls::midi::CcMode::Button)
@@ -655,12 +655,7 @@ fn loupedeck_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32
             }
         }
         if app.services.pick_surface_file.is_some() && button(ui, "surfaceImportLoupedeckFile", "Import a Loupedeck profile…") {
-            let files = app.services.pick_surface_file.as_mut().map(|f| f()).unwrap_or_default();
-            for f in files {
-                let r = app_run_import(app, &f);
-                report(app, r);
-                app.surface.editor.device = "loupedeck-plus".into();
-            }
+            choose_surface_file(app, ui.ctx(), true);
         }
     });
     if let Some(m) = app.surface.editor.message.clone() {
@@ -835,6 +830,16 @@ fn midi_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
         app.surface.runtime.settings_mut().midi.enabled = on;
         app.surface.changed();
     }
+    let mut pickup = app.surface.settings().midi.pickup;
+    if check(ui, "surface.midiPickup", &mut pickup, "Faders take over at the photo's value") {
+        let _ = crate::surface_midi::pickup_command(app, &json!({"on": pickup}));
+    }
+    hint(ui, t, "A fader or knob with ends changes the value once it reaches it, so the edit carries on from where the photo is.");
+    let mut feedback = app.surface.settings().midi.feedback;
+    if check(ui, "surface.midiFeedback", &mut feedback, "Send values back to the controller") {
+        let _ = crate::surface_midi::feedback_command(app, &json!({"on": feedback}));
+    }
+    hint(ui, t, "Motor faders move to the photo's values, and button lights show what is on.");
     // the ports: a known controller is used by itself, any other one when ticked here
     let ports = app.surface.midi.ports.found();
     if ports.is_empty() {
@@ -853,6 +858,16 @@ fn midi_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
                 _ => (false, tr("Left for other programs").to_string()),
             };
             ui.label(RichText::new(text).size(11.0).color(if ok { ok_color() } else { t.text_dim }));
+            // a controller we know: its layout, and a button to add it again
+            if let Some(layout) = ls::midi_layouts::for_port(&port.name) {
+                ui.label(RichText::new(crate::i18n::tr_format!("Built-in layout: {name}", name = layout.name)).size(11.0).color(t.text_dim));
+                if crate::widgets::text_button(ui, &format!("surfaceMidiLayout-{i}"), tr("Add its layout again"), false)
+                    .on_hover_text(tr("Names its controls and binds the ones that have nothing bound."))
+                    .clicked()
+                {
+                    let _ = crate::surface_midi::layout_command(app, &json!({"layout": layout.id}));
+                }
+            }
         });
     }
     ui.add_space(4.0);
@@ -997,6 +1012,37 @@ fn midi_control_editor(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 }
             });
             hint(ui, t, "Turning moves the wrong way or jumps? Try another type.");
+        }
+        // a control that sets a place can cover part of the value's range
+        let own = known.clone().unwrap_or_default();
+        let sets_place = match ls::midi::parse_id(&control) {
+            Some(("pb" | "nrpn", _, _)) => true,
+            Some(("cc", _, _)) => {
+                known.as_ref().map(|c| c.mode).or_else(|| app.surface.midi.decoder.guessed(&control)).unwrap_or_default()
+                    == ls::midi::CcMode::Absolute
+            }
+            _ => false,
+        };
+        if sets_place {
+            let (mut from, mut to) = (own.from * 100.0, own.to * 100.0);
+            let mut moved = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tr("Range")).color(t.text_label));
+                let a = ui.add(egui::DragValue::new(&mut from).range(0.0..=100.0).speed(0.5).max_decimals(1).suffix(" %"));
+                register(ui.ctx(), "drag:surfaceMidiFrom", a.rect);
+                ui.label("–");
+                let b = ui.add(egui::DragValue::new(&mut to).range(0.0..=100.0).speed(0.5).max_decimals(1).suffix(" %"));
+                register(ui.ctx(), "drag:surfaceMidiTo", b.rect);
+                moved = a.changed() || b.changed();
+            });
+            if moved && (to - from).abs() >= ls::midi::MIN_SPAN * 100.0 {
+                let _ = crate::surface_midi::control_command(app, &json!({"control": control, "from": from / 100.0, "to": to / 100.0}));
+            }
+            hint(
+                ui,
+                t,
+                "The control covers this part of the value's range, for finer steps. Put the first number above the second to turn it round.",
+            );
         }
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(tr("Name")).color(t.text_label));
@@ -1878,21 +1924,10 @@ fn profiles(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             report(app, r);
         }
         if app.services.pick_surface_file.is_some() && button(ui, "surfaceImport", "Import…") {
-            let files = app.services.pick_surface_file.as_mut().map(|f| f()).unwrap_or_default();
-            for f in files {
-                let r = app_run_import(app, &f);
-                report(app, r);
-            }
+            choose_surface_file(app, ui.ctx(), false);
         }
         if app.services.save_surface_file.is_some() && button(ui, "surfaceExport", "Export…") {
-            let name = format!("{}.lcsurface", app.surface.settings().profile);
-            if let Some(path) = app.services.save_surface_file.as_mut().and_then(|f| f(&name)) {
-                let r = app.run("surface.export", json!({"path": path}));
-                app.surface.editor.message = Some(match r {
-                    Ok(_) => crate::i18n::tr_format!("Saved {path}", path = path),
-                    Err(e) => e,
-                });
-            }
+            choose_export_file(app, ui.ctx());
         }
     });
     hint(
@@ -1920,6 +1955,30 @@ fn profiles(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
     }
+}
+
+/// Import…'s chooser: the setup file comes back as `surface.import`, reported in the editor (and, for
+/// a Loupedeck profile, the editor shows the Loupedeck).
+pub(crate) fn choose_surface_file(app: &mut LccApp, ctx: &egui::Context, loupedeck: bool) {
+    let answer: crate::pick::Answer = if loupedeck {
+        |app, _, id, p| {
+            let r = app.run(id, p);
+            report(app, r);
+            app.surface.editor.device = "loupedeck-plus".into();
+        }
+    } else {
+        |app, _, id, p| {
+            let r = app.run(id, p);
+            report(app, r);
+        }
+    };
+    let req = crate::pick::PickRequest::file(
+        crate::i18n::tr("Import Control Surface Setup"),
+        crate::i18n::tr("Control surface setups"),
+        &["json", "lp5", "lcsurface"],
+    );
+    let now = |s: &mut crate::Services| s.pick_surface_file.as_mut().map(|f| f());
+    crate::pick::choose(app, ctx, "surface.import", &json!({}), "path", req, now, Some(answer));
 }
 
 fn app_run_import(app: &mut LccApp, path: &str) -> Result<Value, String> {
@@ -2058,4 +2117,25 @@ fn timing_and_readout(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             rt.look.foreground = s.look.foreground;
         }
     }
+}
+
+/// Export…: the file comes back as `surface.export`; the editor says where it was saved.
+pub(crate) fn choose_export_file(app: &mut LccApp, ctx: &egui::Context) {
+    let name = format!("{}.lcsurface", app.surface.settings().profile);
+    let req = crate::pick::PickRequest::save(
+        crate::i18n::tr("Export Control Surface Layout"),
+        crate::i18n::tr("{app} surface layout"),
+        &["lcsurface"],
+        name.clone(),
+    );
+    let answer: crate::pick::Answer = |app, _, id, p| {
+        let path = p.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+        let r = app.run(id, p);
+        app.surface.editor.message = Some(match r {
+            Ok(_) => crate::i18n::tr_format!("Saved {path}", path = path),
+            Err(e) => e,
+        });
+    };
+    let now = move |s: &mut crate::Services| s.save_surface_file.as_mut().map(|f| f(&name).into_iter().collect());
+    crate::pick::choose(app, ctx, "surface.export", &json!({}), "path", req, now, Some(answer));
 }

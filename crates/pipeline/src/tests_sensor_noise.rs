@@ -84,6 +84,10 @@ enum Mapping {
     Shift,
     /// A bilinear sample at a phase that varies over the picture (a scale of 1.03 on top of the resize).
     Varying,
+    /// [`Mapping::Shift`] with a Catmull-Rom sample (process V15: [`lcc_raster::Rgb32f::sample_catmull_rom_clamped`]).
+    ShiftCubic,
+    /// [`Mapping::Varying`] with a Catmull-Rom sample.
+    VaryingCubic,
 }
 
 /// A scene through the development, the colour model and (below scale 1) a Lanczos resize and `mapping`: the picture
@@ -115,6 +119,16 @@ fn render(scene: &Rgb32f, noise: Option<(SensorNoise, u64)>, develop: Develop, s
             let k = 1.03f32;
             let (w2, h2) = ((w as f32 / k) as usize, (h as f32 / k) as usize);
             (Rgb32f::from_fn(w2, h2, |x, y| small.sample_bilinear((x as f32 + 0.5) * k, (y as f32 + 0.5) * k)), steps)
+        }
+        Mapping::ShiftCubic => {
+            steps.push(Resample::ShiftCatmullRom { x: SHIFT.0, y: SHIFT.1 });
+            (Rgb32f::from_fn(w, h, |x, y| small.sample_catmull_rom_clamped(x as f32 + 0.5 + SHIFT.0, y as f32 + 0.5 + SHIFT.1)), steps)
+        }
+        Mapping::VaryingCubic => {
+            steps.push(Resample::CatmullRom);
+            let k = 1.03f32;
+            let (w2, h2) = ((w as f32 / k) as usize, (h as f32 / k) as usize);
+            (Rgb32f::from_fn(w2, h2, |x, y| small.sample_catmull_rom_clamped((x as f32 + 0.5) * k, (y as f32 + 0.5) * k)), steps)
         }
     }
 }
@@ -859,4 +873,105 @@ fn the_v14_model_follows_the_users_white_balance() {
             }
         }
     }
+}
+
+fn transfer_cases_cubic() -> Vec<(Develop, f32, Mapping)> {
+    let mut cases = Vec::new();
+    for develop in [Develop::Demosaic(lcc_raw::Method::Ahd), Develop::Binned(2)] {
+        let scales: &[f32] = if matches!(develop, Develop::Binned(_)) { &[0.5, 0.25] } else { &[0.5, 0.25, 0.125] };
+        for &scale in scales {
+            cases.push((develop, scale, Mapping::ShiftCubic));
+            cases.push((develop, scale, Mapping::VaryingCubic));
+        }
+    }
+    cases
+}
+
+/// Process V15: the model's variances are the ones measured through the real clamped Catmull-Rom sampler (a Monte-Carlo
+/// of noisy and clean renders, as for the bilinear one above), within 10 % at every patch, channel and size. The clamp is
+/// not in the model; on noise it hardly acts.
+#[test]
+fn the_carried_model_is_the_noise_measured_through_the_catmull_rom_sample() {
+    let scene = Rgb32f::from_fn(768, 512, |x, _| if x < 384 { [0.05; 3] } else { [0.25; 3] });
+    let ratios = transfer_ratios(&scene, high_iso(), &transfer_cases_cubic());
+    let worst = ratios.iter().map(|r| (r.1 - 1.0).abs()).fold(0.0, f64::max);
+    for (case, ratio) in &ratios {
+        eprintln!("{case}: measured / model {ratio:.3}");
+    }
+    eprintln!("largest deviation of the model from the measured noise: {:.1} %", 100.0 * worst);
+    let misses: Vec<_> = ratios.iter().filter(|r| (r.1 - 1.0).abs() >= 0.10).collect();
+    assert!(misses.is_empty(), "the model is 10 % or more off: {misses:#?}");
+}
+
+/// The variance a resample leaves of white noise, from the weights alone: per axis the mean over the phases of the sum of
+/// the squared weights, and the two axes multiply. 2 × 2 binning makes the noise white (each output reads its own
+/// samples), so the model's variance with the resample over its variance without it is that gain.
+#[test]
+fn the_model_takes_the_analytic_noise_gain_of_each_sample() {
+    let noise = high_iso();
+    let var_ratio = |steps: &[Resample]| {
+        let with = joint_noise(noise, &chain(Develop::Binned(2), steps)).unwrap();
+        let without = joint_noise(noise, &chain(Develop::Binned(2), &[])).unwrap();
+        for c in 0..3 {
+            let r = f64::from(with.var(c, 0.2)) / f64::from(without.var(c, 0.2));
+            let first = f64::from(with.var(0, 0.2)) / f64::from(without.var(0, 0.2));
+            assert!((r - first).abs() < 1e-3 * first, "every channel gains alike: {r} and {first}");
+        }
+        f64::from(with.var(0, 0.2)) / f64::from(without.var(0, 0.2))
+    };
+    let mean_squares = |taps: &dyn Fn(f64) -> Vec<f64>| {
+        (0..20_000).map(|i| taps((i as f64 + 0.5) / 20_000.0).iter().map(|w| w * w).sum::<f64>()).sum::<f64>() / 20_000.0
+    };
+    let bilinear = mean_squares(&|t| vec![1.0 - t, t]);
+    let catmull = mean_squares(&|t| lcc_raster::sample::catmull_rom_taps(t as f32).iter().map(|&w| f64::from(w)).collect());
+    assert!((bilinear - 2.0 / 3.0).abs() < 1e-6);
+    // (the model spreads 16 phases; the weights' mean over a continuum is what a lens warp gives)
+    for (name, steps, want) in [
+        ("bilinear, varying phase", vec![Resample::Bilinear], bilinear * bilinear),
+        ("Catmull-Rom, varying phase", vec![Resample::CatmullRom], catmull * catmull),
+    ] {
+        let got = var_ratio(&steps);
+        eprintln!("{name}: model variance gain {got:.4}, analytic {want:.4}");
+        assert!((got - want).abs() < 0.004, "{name}: {got} against {want}");
+    }
+    // at one phase everywhere: the sum of the squared weights at it, squared (0.5 for bilinear at half a pixel, 0.641 for
+    // Catmull-Rom); on a whole pixel nothing changes
+    let half = |taps: [f64; 4]| taps.iter().map(|w| w * w).sum::<f64>();
+    let want_half = half([-0.0625, 0.5625, 0.5625, -0.0625]);
+    let got = var_ratio(&[Resample::ShiftCatmullRom { x: 0.5, y: 0.5 }]);
+    assert!((got - want_half * want_half).abs() < 1e-4, "{got} against {}", want_half * want_half);
+    assert!((var_ratio(&[Resample::Shift { x: 0.5, y: 0.5 }]) - 0.25).abs() < 1e-4);
+    assert!((var_ratio(&[Resample::ShiftCatmullRom { x: 0.0, y: 0.0 }]) - 1.0).abs() < 1e-4);
+    assert!((var_ratio(&[Resample::ShiftCatmullRom { x: 1.0, y: -3.0 }]) - 1.0).abs() < 1e-4, "whole pixels move nothing");
+    // and the sharper sample leaves more noise than the bilinear one
+    assert!(var_ratio(&[Resample::CatmullRom]) > 1.4 * var_ratio(&[Resample::Bilinear]));
+}
+
+/// A frame names its resample for the model by its process: bilinear steps up to V14, Catmull-Rom steps from V15, and
+/// nothing where the mapping copies the pixels.
+#[test]
+fn a_frame_carries_the_noise_of_its_own_filter() {
+    use crate::geometry::Frame;
+    use lcc_develop::Process;
+    let steps = |p: Process, edit: &dyn Fn(&mut DevelopSettings), (w, h): (usize, usize)| {
+        let mut s = DevelopSettings { process: p.version(), ..DevelopSettings::default() };
+        edit(&mut s);
+        Frame::new(300, 200, &s, true).noise_steps(300, 200, w, h)
+    };
+    let straighten = |s: &mut DevelopSettings| s.crop.geometry.angle = 1.3;
+    let shifted = |s: &mut DevelopSettings| s.crop.geometry.rect = lcc_geom::Rect { x0: 0.0, y0: 0.0, x1: 299.0 / 300.0, y1: 1.0 };
+    let fractional = |s: &mut DevelopSettings| s.crop.geometry.rect = lcc_geom::Rect { x0: 0.5 / 300.0, y0: 0.5 / 200.0, x1: 1.0, y1: 1.0 };
+    assert_eq!(steps(Process::V14, &|_| {}, (300, 200)), vec![]);
+    assert_eq!(steps(Process::V15, &|_| {}, (300, 200)), vec![]);
+    assert_eq!(steps(Process::V14, &straighten, (280, 190)), vec![Resample::Bilinear]);
+    assert_eq!(steps(Process::V15, &straighten, (280, 190)), vec![Resample::CatmullRom]);
+    let _ = shifted;
+    for (p, cubic) in [(Process::V14, false), (Process::V15, true)] {
+        let s = steps(p, &fractional, (299, 199));
+        assert_eq!(s.len(), 1, "{s:?}");
+        assert_eq!(matches!(s[0], Resample::CatmullRom | Resample::ShiftCatmullRom { .. }), cubic, "{p:?}: {s:?}");
+        assert_eq!(matches!(s[0], Resample::Bilinear | Resample::Shift { .. }), !cubic, "{p:?}: {s:?}");
+    }
+    // a smaller render: the area prefilter, then a copy, whatever the process
+    assert_eq!(steps(Process::V14, &|_| {}, (150, 100)), steps(Process::V15, &|_| {}, (150, 100)));
 }

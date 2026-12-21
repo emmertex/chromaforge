@@ -585,10 +585,8 @@ impl Clip {
         let arch = infer_arch(&st, &manifest)?;
         drop(st);
 
-        let vocab_bytes = std::fs::read(dir.join("vocab.json"))
-            .map_err(|e| TokenizerError::Io { path: dir.join("vocab.json").display().to_string(), message: e.to_string() })?;
-        let merges_str = std::fs::read_to_string(dir.join("merges.txt"))
-            .map_err(|e| TokenizerError::Io { path: dir.join("merges.txt").display().to_string(), message: e.to_string() })?;
+        let vocab_bytes = crate::tokenizer::read_bounded(&dir.join("vocab.json"))?;
+        let merges_str = crate::tokenizer::read_bounded_text(&dir.join("merges.txt"))?;
         let tokenizer = Tokenizer::from_json_and_merges(&vocab_bytes, &merges_str, arch.context_len)?;
         let cpu = load_towers(&weights_path, arch, CandleDevice::Cpu)?;
 
@@ -615,10 +613,8 @@ impl Clip {
         let arch = infer_arch(&st, &manifest)?;
         drop(st);
 
-        let vocab_bytes = std::fs::read(dir.join("vocab.json"))
-            .map_err(|e| TokenizerError::Io { path: dir.join("vocab.json").display().to_string(), message: e.to_string() })?;
-        let merges_str = std::fs::read_to_string(dir.join("merges.txt"))
-            .map_err(|e| TokenizerError::Io { path: dir.join("merges.txt").display().to_string(), message: e.to_string() })?;
+        let vocab_bytes = crate::tokenizer::read_bounded(&dir.join("vocab.json"))?;
+        let merges_str = crate::tokenizer::read_bounded_text(&dir.join("merges.txt"))?;
         let tokenizer = Tokenizer::from_json_and_merges(&vocab_bytes, &merges_str, arch.context_len)?;
 
         Ok(Self {

@@ -1090,11 +1090,10 @@ fn panic_location(file: &str, line: u32, column: u32) -> String {
 
 /// Read a recorder file, refusing one over [`MAX_FILE_BYTES`].
 fn read_capped(path: &Path) -> Result<Vec<u8>, &'static str> {
-    let len = std::fs::metadata(path).map_err(|_| "unreadable")?.len();
-    if len > MAX_FILE_BYTES {
-        return Err("too large");
-    }
-    std::fs::read(path).map_err(|_| "unreadable")
+    lcc_readcap::read(path, MAX_FILE_BYTES).map_err(|e| match e {
+        lcc_readcap::ReadError::TooLarge(_) => "too large",
+        _ => "unreadable",
+    })
 }
 
 /// Keep the newest [`KEEP_CLEAN`] clean and [`KEEP_UNCLEAN`] unclean processes (a hung process never ended, so it

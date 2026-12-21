@@ -249,7 +249,7 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
     use crate::keyboard::{MenuChoice, Owner, menu_choice, owner};
     type Step = fn(&mut Headless);
     // (the ⌘/ shortcuts overlay closes on any key: `tests_module_help` checks that key runs nothing)
-    let rows: [(&str, Step, Step); 27] = [
+    let rows: [(&str, Step, Step); 28] = [
         ("the quit question", |h| h.app.quit_prompt = Some(crate::QuitPrompt::Unsaved("changes not saved".into())), |h| h.app.quit_prompt = None),
         ("the settings-file notice", |h| h.app.notices.push("settings file unreadable".into()), |h| h.app.notices.clear()),
         (
@@ -346,6 +346,18 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
         ("Share the New Collection?", |h| h.app.peer_sync.set_status_for_test(new_collection_undecided()), |h| click(h, "button:syncUndecidedLater")),
         ("Tethered Capture Settings", |h| drop(h.app.run("tether.start", json!({})).unwrap()), |h| click(h, "tether-settings:close")),
         ("a Dialog", |h| drop(h.app.run("dialog.copySettings", json!({})).unwrap()), |h| h.app.ui.dialog = None),
+        (
+            // (over the Export dialog: Esc closes the window and leaves the dialog open)
+            "the custom metadata window",
+            |h| {
+                h.app.ui.group_open.insert("export:Metadata".into(), true);
+                h.app.run("dialog.export", json!({})).unwrap();
+                h.settle(T);
+                click(h, "button:exportMetadata-5");
+                h.step();
+            },
+            |h| h.app.ui.dialog = None,
+        ),
         (
             // (its name has the focus once it is drawn)
             "Edit Smart Collection…",

@@ -182,6 +182,7 @@
   "Clear rating and advance": "Сбросить оценку и перейти дальше",
   "Cleared History": "История очищена",
   "Click Zoom Ratio": "Масштаб по щелчку",
+  "Zoom Level Labels": "Подписи уровней масштаба",
   "Click a shortcut, then press the new keys (Esc cancels).": "Щёлкните сочетание клавиш, затем нажмите новые (Esc отменяет).",
   "Click a tag to insert it. Examples are for IMG_0042.CR3 taken 14 Jan 2026, 05:58:48.": "Щёлкните по тегу, чтобы вставить его. Примеры приведены для IMG_0042.CR3, снятого 14 января 2026 в 05:58:48.",
   "Click photos in the grid to toggle the keyword; Esc stops": "Щёлкайте по фото в сетке, чтобы переключать ключевое слово; Esc останавливает",
@@ -3116,5 +3117,6 @@
   "Other platform": "другая платформа",
   "TensorRT downloads": "Загрузки TensorRT",
   "TensorRT compatibility matrix": "Матрица совместимости TensorRT",
-  "Configure ONNX Runtime Library": "Настроить библиотеку ONNX Runtime"
+  "Configure ONNX Runtime Library": "Настроить библиотеку ONNX Runtime",
+  "Include": "Включить"
 }

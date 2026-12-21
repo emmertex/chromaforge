@@ -1022,12 +1022,12 @@ pub mod job {
         let _ = host::call("job.itemFailed", json!({"why": why}));
     }
 
-    /// True if stopped by user or shutdown ([`stop_reason`]). Subsequent host calls fail; `continue` replies are ignored.
+    /// True if stopped by user, shutdown or catalog switch ([`stop_reason`]). Subsequent host calls fail; `continue` replies are ignored.
     pub fn cancelled() -> bool {
         host::call("job.cancelled", json!({})).ok().and_then(|v| v.as_bool()).unwrap_or(false)
     }
 
-    /// `Some("user")` | `Some("shutdown")` (~2s grace) | `None`.
+    /// `Some("user")` | `Some("shutdown")` (quit, ~2s grace) | `Some("switch")` (catalog closing, same grace) | `None`.
     pub fn stop_reason() -> Option<String> {
         host::call("job.stopReason", json!({})).ok().and_then(|v| v.as_str().map(str::to_string))
     }

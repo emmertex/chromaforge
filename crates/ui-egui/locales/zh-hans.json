@@ -230,6 +230,7 @@
   "Clear rating and advance": "清除星级并前进",
   "Cleared History": "已清除历史记录",
   "Click Zoom Ratio": "单击缩放比例",
+  "Zoom Level Labels": "缩放级别标签",
   "Click a shortcut, then press the new keys (Esc cancels).": "点击快捷键，然后按下新按键（Esc 取消）。",
   "Click a tag to insert it. Examples are for IMG_0042.CR3 taken 14 Jan 2026, 05:58:48.": "单击标签即可插入。示例基于 2026 年 1 月 14 日 05:58:48 拍摄的 IMG_0042.CR3。",
   "Click photos in the grid to toggle the keyword; Esc stops": "在网格中单击照片可切换关键字；按 Esc 结束",
@@ -2764,5 +2765,6 @@
   "Other platform": "其他平台",
   "TensorRT downloads": "TensorRT 下载",
   "TensorRT compatibility matrix": "TensorRT 兼容性矩阵",
-  "Configure ONNX Runtime Library": "配置 ONNX Runtime 库"
+  "Configure ONNX Runtime Library": "配置 ONNX Runtime 库",
+  "Include": "包含"
 }

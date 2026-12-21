@@ -216,6 +216,7 @@
   "Clear rating and advance": "Usuń ocenę i przejdź dalej",
   "Cleared History": "Wyczyszczono historię",
   "Click Zoom Ratio": "Współczynnik powiększenia po kliknięciu",
+  "Zoom Level Labels": "Etykiety poziomów powiększenia",
   "Click a shortcut, then press the new keys (Esc cancels).": "Kliknij skrót, a następnie naciśnij nowe klawisze (Esc anuluje).",
   "Click a tag to insert it. Examples are for IMG_0042.CR3 taken 14 Jan 2026, 05:58:48.": "Kliknij znacznik, aby go wstawić. Przykłady dotyczą pliku IMG_0042.CR3 z 14 stycznia 2026 r., godz. 05:58:48.",
   "Click photos in the grid to toggle the keyword; Esc stops": "Klikaj zdjęcia w siatce, aby przełączać słowo kluczowe; Esc kończy",
@@ -2532,5 +2533,6 @@
   "Other platform": "inna platforma",
   "TensorRT downloads": "Pobieranie TensorRT",
   "TensorRT compatibility matrix": "Macierz zgodności TensorRT",
-  "Configure ONNX Runtime Library": "Konfiguruj bibliotekę ONNX Runtime"
+  "Configure ONNX Runtime Library": "Konfiguruj bibliotekę ONNX Runtime",
+  "Include": "Uwzględnij"
 }

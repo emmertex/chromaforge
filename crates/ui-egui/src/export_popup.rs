@@ -880,7 +880,7 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, id: e
         header(app, ui, &mut f);
         ui.add_space(4.0);
         crate::dialog_frame::form(ui, if two_columns { 150.0 } else { 178.0 }, |ui| {
-            crate::panels::dialogs::export_settings(app, ui, f, !two_columns, false);
+            crate::panels::dialogs::export_settings(app, ui, f, !two_columns, crate::panels::export_metadata::Place::Dialog);
         });
     });
     // the naming box and the popup open the same way next time

@@ -272,6 +272,9 @@ pub(crate) fn run_prototype_training(app: &mut LccApp, ctx: &egui::Context, para
                         people = people
                     ),
                 );
+            } else if let Some(why) = r.field("problem").as_str() {
+                app.caches.faces_maintenance_notified = r.field("taskId").as_u64();
+                app.toast_error(ctx, why.to_string());
             } else if r.field("state").as_str() == Some("scanning") {
                 let total = r.field("total").as_u64().unwrap_or(0);
                 app.toast(ctx, crate::i18n::tr_format!("Training prototypes ({photos} photos to embed)…", photos = total));
@@ -762,21 +765,33 @@ fn tile(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, f: &Face, ppp: f32, more: 
         if more { app.ui.person_selected.contains(&(f.photo, f.index)) } else { app.ui.person_confirmed_selected.contains(&(f.photo, f.index)) };
     let hovered =
         resp.hovered() || x_resp.as_ref().is_some_and(|x| x.hovered()) || above_resp.as_ref().is_some_and(|x| x.hovered()) || tick_resp.hovered();
+    // the new look: the grey of a grid cell round the face, a white border on a picked one
+    let framed = super::grid_look::face_frame(app, ui, r, 3.0, picked, hovered);
+    let face = framed.unwrap_or(r);
     let p = ui.painter();
-    p.rect_filled(r, 3.0, t.canvas);
+    if framed.is_none() {
+        p.rect_filled(r, 3.0, t.canvas);
+    }
     if let Some(job) = app.session.face_job(lcc_catalog::PhotoId(f.photo), f.rect, (r.width() * ppp).ceil() as usize)
         && let Some(tex) = app.renderer.variant(job)
     {
-        p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        p.image(tex.id(), face, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
     // which face this tile is about, when another shares it (#1147)
     super::face_preview::outline(app, p, r, f.photo, f.rect);
-    if hovered {
-        p.rect_stroke(r, 3.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Outside);
+    if framed.is_some() {
+        if picked {
+            super::grid_look::face_border(ui, face);
+        }
+    } else {
+        if hovered {
+            p.rect_stroke(r, 3.0, Stroke::new(1.5, Color32::WHITE), StrokeKind::Outside);
+        }
+        if picked {
+            p.rect_stroke(r, 3.0, Stroke::new(3.0, t.accent), StrokeKind::Inside);
+        }
     }
-    if picked {
-        p.rect_stroke(r, 3.0, Stroke::new(3.0, t.accent), StrokeKind::Inside);
-    }
+    let p = ui.painter();
     if hovered || picked || selecting {
         // the tick that selects: filled when selected
         let c = tick_rect.center();

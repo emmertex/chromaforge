@@ -9,6 +9,9 @@
 //! - [`auto`]: Auto Layout presets and Clear Layout.
 //! - [`ops`]: every edit as a JSON op (`book.addPage`, `book.cell`, …) shared by UI, control
 //!   channel, MCP and CLI.
+//! - [`layoutdoc`]: a book as a shared layout document (a saved creation) and back; the document
+//!   carries the whole book, so a saved book reopens exactly, and [`layoutdoc::open_saved`] says
+//!   when it could not use the book file.
 //! - [`render`]: page → pixels via [`lcc_layout::render::PhotoSource`]; text via `lcc-text`.
 //! - [`export`]: PDF (cover + pages, spreads as single pages, photos as sRGB JPEG, text as
 //!   embedded subset fonts) or one JPEG per page.

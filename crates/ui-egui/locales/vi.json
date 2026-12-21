@@ -290,6 +290,7 @@
   "Clear rating and advance": "Xóa xếp hạng và chuyển tiếp",
   "Cleared History": "Đã xóa lịch sử",
   "Click Zoom Ratio": "Tỷ lệ thu phóng khi nhấp",
+  "Zoom Level Labels": "Nhãn mức thu phóng",
   "Click a shortcut, then press the new keys (Esc cancels).": "Nhấp một phím tắt, rồi nhấn tổ hợp mới (Esc để hủy).",
   "Click a tag to insert it. Examples are for IMG_0042.CR3 taken 14 Jan 2026, 05:58:48.": "Bấm thẻ để chèn. Ví dụ cho IMG_0042.CR3 chụp 14 Jan 2026, 05:58:48.",
   "Click photos in the grid to toggle the keyword; Esc stops": "Nhấp ảnh trên lưới để bật/tắt từ khóa; Esc dừng",
@@ -2313,5 +2314,6 @@
   "Other platform": "nền tảng khác",
   "TensorRT downloads": "Tải xuống TensorRT",
   "TensorRT compatibility matrix": "Ma trận tương thích TensorRT",
-  "Configure ONNX Runtime Library": "Cấu hình thư viện ONNX Runtime"
+  "Configure ONNX Runtime Library": "Cấu hình thư viện ONNX Runtime",
+  "Include": "Bao gồm"
 }

@@ -885,6 +885,9 @@ fn general_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     });
     cards.card(ui, "Dialogs", |ui| {
         check(ui, "settings.closeDialogsOutside", &mut app.ui.settings.close_dialogs_outside, "Close a dialog by clicking outside it");
+        // (⌘W and the close button open Open Catalog on macOS only; elsewhere closing the window already quits)
+        #[cfg(target_os = "macos")]
+        check(ui, "settings.closeWindowQuits", &mut app.ui.settings.close_window_quits, "Closing the window quits the app");
     });
     cards.end(ui);
 }
@@ -1095,11 +1098,8 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 let can = app.services.pick_folder.is_some();
                 let r = ui.add_enabled(can, egui::Button::new(crate::i18n::tr("Choose…")));
                 register(ui.ctx(), "button:settingsAutoFolder", r.rect);
-                if r.clicked()
-                    && let Some(f) = app.services.pick_folder.as_mut().and_then(|f| f())
-                    && let Err(e) = app.run("library.autoImport", json!({"folder": f}))
-                {
-                    app.toast_error(ui.ctx(), e);
+                if r.clicked() {
+                    choose_watched_folder(app, ui.ctx());
                 }
                 if d.auto_folder.is_some() && ui.button(crate::i18n::tr("Turn Off")).clicked() {
                     let _ = app.run("library.autoImport", json!({"folder": null}));
@@ -2153,10 +2153,8 @@ fn smart_previews(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         if app.services.pick_folder.is_some() {
             let r = ui.button(crate::i18n::tr("Choose Folder…"));
             register(ui.ctx(), "button:settingsSmartChoose", r.rect);
-            if r.clicked()
-                && let Some(dir) = app.services.pick_folder.as_mut().and_then(|f| f())
-            {
-                result = Some(app.run("library.smartPreviewsLocation", json!({"path": dir, "existing": existing})));
+            if r.clicked() {
+                choose_smart_folder(app, ui.ctx(), existing);
             }
         }
         let r = ui.add_enabled(custom, egui::Button::new(crate::i18n::tr("Use Catalog Folder")));
@@ -2166,25 +2164,41 @@ fn smart_previews(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         }
     });
     if let Some(r) = result {
-        ui.data_mut(|d| d.remove::<(f64, Value)>(cache));
-        match r {
-            Ok(v) => {
-                let failed = v.field("failed").as_array().map_or(0, Vec::len);
-                let msg = match (existing, v.field("handled").as_u64().unwrap_or(0)) {
-                    (_, 0) => "Smart previews folder changed".to_string(),
-                    ("move", n) => format!("Smart previews folder changed; moved {n}"),
-                    ("discard", n) => format!("Smart previews folder changed; deleted {n}"),
-                    _ => "Smart previews folder changed".to_string(),
-                };
-                app.toast(ui.ctx(), if failed > 0 { crate::i18n::tr_format!("{msg} ({failed} failed)", failed = failed, msg = msg) } else { msg });
-            }
-            Err(e) => app.toast_error(ui.ctx(), e),
-        }
+        smart_location_changed(app, ui.ctx(), existing, r);
     }
     hint(ui, t, crate::i18n::tr("Keep it on a drive with room: smart previews are about 1 MB per photo. The thumbnail cache stays in the catalog."));
 }
 
+/// `library.smartPreviewsLocation`'s result from the Smart Previews tab: the tab reads the
+/// location again, and a toast says what happened to the previews already built.
+#[cfg(not(target_arch = "wasm32"))]
+fn smart_location_changed(app: &mut LccApp, ctx: &egui::Context, existing: &str, r: Result<Value, String>) {
+    ctx.data_mut(|d| d.remove::<(f64, Value)>(egui::Id::new("smart-location")));
+    match r {
+        Ok(v) => {
+            let failed = v.field("failed").as_array().map_or(0, Vec::len);
+            let msg = match (existing, v.field("handled").as_u64().unwrap_or(0)) {
+                (_, 0) => "Smart previews folder changed".to_string(),
+                ("move", n) => format!("Smart previews folder changed; moved {n}"),
+                ("discard", n) => format!("Smart previews folder changed; deleted {n}"),
+                _ => "Smart previews folder changed".to_string(),
+            };
+            app.toast(ctx, if failed > 0 { crate::i18n::tr_format!("{msg} ({failed} failed)", failed = failed, msg = msg) } else { msg });
+        }
+        Err(e) => app.toast_error(ctx, e),
+    }
+}
+
 // ---------------------------------------------------------------------------------- Interface
+
+/// A monitor profile's chooser (Settings ▸ Display, Soft Proofing's Other…), opening in the
+/// system's profile folder: the file comes back as `command` with it as `key`.
+pub(crate) fn choose_display_profile(app: &mut LccApp, ctx: &egui::Context, command: &str, params: Value, key: &'static str) {
+    let req = crate::pick::PickRequest::file(crate::i18n::tr("Choose Monitor Profile"), crate::i18n::tr("ICC Profiles"), &["icc", "icm"])
+        .starting_in(crate::pick::StartIn::DisplayProfiles);
+    let now = |s: &mut crate::Services| s.pick_display_profile.as_mut().map(|pick| pick());
+    crate::pick::choose(app, ctx, command, &params, key, req, now, None);
+}
 
 /// The monitor profile (`app.displayProfile`): previews are shown through the display's ICC
 /// profile, so wide-gamut and calibrated displays show colours as they are.
@@ -2207,10 +2221,8 @@ row(ui, t, "", |ui| {
 let can = app.services.pick_display_profile.is_some();
 let r = ui.add_enabled(can, egui::Button::new(crate::i18n::tr("Choose Profile…")));
 register(ui.ctx(), "button:settingsDisplayProfile", r.rect);
-if r.clicked()
-&& let Some(path) = app.services.pick_display_profile.as_mut().and_then(|pick| pick().into_iter().next())
-{
-app.ui.settings.display_profile = path;
+if r.clicked() {
+choose_display_profile(app, ui.ctx(), "app.displayProfile", json!({}), "path");
 }
 // with no profile chosen, previews follow the screen's own profile where the host knows it
 let none = if app.services.screen_profile.is_some() { crate::i18n::tr("Use Screen Profile") } else { crate::i18n::tr("Use sRGB") };
@@ -2772,15 +2784,46 @@ fn theme_preview(ui: &mut egui::Ui, kind: crate::theme::ThemeKind, width: f32) {
 // ------------------------------------------------------------------------------- Open Library…
 
 /// Switching libraries is refused while an import (or the folder scan before one) is running: its
-/// remaining batches would be committed into the new library (issue #1509).
+/// remaining batches would be committed into the new library (issue #1509). Also while the app waits for tasks to stop
+/// (a switch already under way, or a quit), and while a quit or switch question waits for its answer: a second request
+/// neither restarts the wait nor asks again.
 pub(crate) fn can_switch_library(app: &LccApp) -> Result<(), String> {
+    if let Some(drain) = &app.task_drain {
+        return Err(drain.refusal().into());
+    }
+    match &app.quit_prompt {
+        Some(crate::QuitPrompt::Switch { .. }) => {
+            return Err("another catalog is waiting to open: answer the question about the running tasks first".into());
+        }
+        Some(_) => return Err("the app is asking about quitting: answer that question first".into()),
+        None => {}
+    }
     if crate::lightroom_import::is_running(app) {
         return Err("wait for Lightroom catalog import to finish before switching catalogs".into());
     }
     if app.import.is_some() || app.scan.is_some() {
         return Err("wait for the import to finish before switching catalogs".into());
     }
+    if app.session.restore_running() {
+        return Err("wait for the restore to finish before switching catalogs".into());
+    }
+    if app.session.backup_running() {
+        return Err("wait for the backup to finish, or cancel it, before switching catalogs".into());
+    }
     Ok(())
+}
+
+/// Before a command closes the catalog open (a switch, a rename): `Ok(None)` when it goes on now, `Ok(Some(reply))`
+/// when tasks that closing would cut short are running. Then the question is asked first (Switch Anyway or Cancel,
+/// `panels::notices`), and `command` runs again with `params` (everything already chosen) once they have stopped. Not
+/// asked again for that run ([`LccApp::switch_answered`]).
+pub(crate) fn ask_before_switch(app: &mut LccApp, command: &'static str, params: Value) -> Option<Value> {
+    if app.switch_answered {
+        return None;
+    }
+    let text = crate::panels::notices::switch_question(&app.session.activity)?;
+    app.quit_prompt = Some(crate::QuitPrompt::Switch { text: text.clone(), then: crate::PendingSwitch { command, params } });
+    Some(json!({"opened": false, "asking": true, "tasks": text}))
 }
 
 /// `app.openLibrary {path?}`: close the current library and open (or create) the one at `path`,
@@ -2825,6 +2868,9 @@ pub fn open_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     }
     // `demo`: a newly created library starts with the procedural demo photos (the welcome dialog's choice)
     let demo = p.get("demo").and_then(Value::as_bool).unwrap_or(false);
+    if let Some(asking) = ask_before_switch(app, "app.openLibrary", json!({"path": path, "demo": demo})) {
+        return Ok(asking);
+    }
     switch_library(app, &path, demo)
 }
 
@@ -2841,6 +2887,7 @@ fn switch_library(app: &mut LccApp, path: &str, demo: bool) -> Result<Value, Str
     let previous = previous_dir.as_ref().map(|d| d.to_string_lossy().into_owned());
     // window layout goes with the catalog being left (the next one's is applied once open)
     crate::window_config::flush(app);
+    crate::panel_widths::flush(app);
     app.session.close_library().map_err(|e| e.to_string())?;
     let opened = app.session.open_library(&dir, demo).map(|_| ()).map_err(|e| format!("{path}: {e}"));
     app.lightroom_last = None;
@@ -2935,6 +2982,10 @@ pub fn new_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     if std::fs::read_dir(&dir).is_ok_and(|mut d| d.next().is_some()) {
         return Err(format!("{}: the folder isn't empty; choose an empty folder or a new name", dir.display()));
     }
+    // (before the folder is made: Cancel leaves nothing behind)
+    if let Some(asking) = ask_before_switch(app, "app.newLibrary", json!({"path": dir.to_string_lossy()})) {
+        return Ok(asking);
+    }
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: can't create the catalog folder: {e}", dir.display()))?;
     switch_library(app, &dir.to_string_lossy(), false)
 }
@@ -2974,6 +3025,9 @@ pub fn rename_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let same_folder = matches!((std::fs::canonicalize(&old), std::fs::canonicalize(&new)), (Ok(a), Ok(b)) if a == b);
     if new.exists() && !same_folder {
         return Err(format!("{C}: {} exists already; choose another name", new.display()));
+    }
+    if let Some(asking) = ask_before_switch(app, C, json!({"name": name})) {
+        return Ok(asking);
     }
     let _task = app.session.activity.start(
         "renameCatalog",
@@ -3163,6 +3217,26 @@ fn in_use_text(used: Option<Option<u64>>) -> String {
         Some(None) => crate::i18n::tr("counting…").to_string(),
         None => crate::i18n::tr("memory only").to_string(),
     }
+}
+
+/// Auto Import's Watched folder Choose…: the folder comes back as `library.autoImport`.
+pub(crate) fn choose_watched_folder(app: &mut LccApp, ctx: &egui::Context) {
+    let req = crate::pick::PickRequest::folder(crate::i18n::tr("Choose…"));
+    crate::pick::choose(app, ctx, "library.autoImport", &json!({}), "folder", req, crate::pick::folder_now, None);
+}
+
+/// Smart Previews' Choose Folder…: the folder comes back as `library.smartPreviewsLocation`, with
+/// what to do with the previews already built (`existing`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn choose_smart_folder(app: &mut LccApp, ctx: &egui::Context, existing: &str) {
+    let req = crate::pick::PickRequest::folder(crate::i18n::tr("Choose Folder…"));
+    let answer: crate::pick::Answer = |app, ctx, id, p| {
+        let existing = p.get("existing").and_then(Value::as_str).unwrap_or("move").to_string();
+        let r = app.run(id, p);
+        smart_location_changed(app, ctx, &existing, r);
+    };
+    let params = json!({"existing": existing});
+    crate::pick::choose(app, ctx, "library.smartPreviewsLocation", &params, "path", req, crate::pick::folder_now, Some(answer));
 }
 
 #[cfg(test)]

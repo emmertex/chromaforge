@@ -1,145 +1,24 @@
-//! Minimal ZIP reader (stored/deflate, size-capped) for GeoNames dumps. Own design from PKWARE APPNOTE.
-
-use std::io::Read;
+//! The place-name download is a zip: its one file is taken out by [`lcc_zipread`], which reads the directory strictly
+//! and unpacks no more than the caller allows.
 
 use crate::GeoError;
 
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-fn u16_at(b: &[u8], i: usize) -> Option<u16> {
-    let i2 = i.checked_add(1)?;
-    Some(u16::from_le_bytes([*b.get(i)?, *b.get(i2)?]))
-}
-
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-fn u32_at(b: &[u8], i: usize) -> Option<u32> {
-    let s: [u8; 4] = b.get(i..i.checked_add(4)?)?.try_into().ok()?;
-    Some(u32::from_le_bytes(s))
-}
-
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-fn bad(what: &str) -> GeoError {
-    GeoError::Invalid(format!("not a readable ZIP archive ({what})"))
-}
-
-/// Whether the archive path `entry` is the file `name`: equal to it, or `name` inside folders
-/// (`x/name`, not `xname` or `._name`).
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-fn is_entry(entry: &str, name: &str) -> bool {
-    !name.is_empty() && (entry == name || entry.strip_suffix(name).is_some_and(|dir| dir.ends_with('/')))
-}
-
-/// The first entry of `zip` named `name` (see [`is_entry`]), at most `max` bytes once unpacked.
-/// Every offset is read through `get` with checked arithmetic, and the unpacked size is checked
-/// against both `max` and the size the directory claims, and the CRC-32 against the directory's:
-/// a hostile or damaged archive is an error, never a panic or an allocation larger than `max`.
+/// The file `name` of `zip` (an entry of that name, or one inside folders: `x/name`), at most `max` bytes once unpacked.
+/// A hostile or damaged archive is an error, never a panic or an allocation larger than `max`; two files of the name are
+/// an error too (which one is meant would depend on their order).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn extract(zip: &[u8], name: &str, max: u64) -> Result<Vec<u8>, GeoError> {
-    let too_large = || GeoError::Invalid(format!("{name} is larger than {max} bytes"));
-    // the end-of-directory record sits in the last 22 bytes plus a comment of up to 64 KiB; a
-    // signature inside that comment is not the record, so the comment length it states must be
-    // exactly what follows it
-    let from = zip.len().saturating_sub(65_557);
-    let eocd = (from..zip.len().saturating_sub(21))
-        .rev()
-        .find(|&i| {
-            zip.get(i..i.saturating_add(4)) == Some(b"PK\x05\x06")
-                && i.checked_add(20).and_then(|c| u16_at(zip, c)).map(usize::from) == Some(zip.len().saturating_sub(i.saturating_add(22)))
-        })
-        .ok_or_else(|| bad("no directory"))?;
-    let at16 = |at: usize, off: usize, what: &str| at.checked_add(off).and_then(|i| u16_at(zip, i)).map(usize::from).ok_or_else(|| bad(what));
-    let at32 = |at: usize, off: usize, what: &str| {
-        at.checked_add(off).and_then(|i| u32_at(zip, i)).and_then(|v| usize::try_from(v).ok()).ok_or_else(|| bad(what))
-    };
-    let count = at16(eocd, 10, "directory")?;
-    let mut p = at32(eocd, 16, "directory")?;
-    for _ in 0..count {
-        if zip.get(p..p.saturating_add(4)) != Some(b"PK\x01\x02") {
-            return Err(bad("directory entry"));
-        }
-        let method = at16(p, 10, "entry")?;
-        let crc = p.checked_add(16).and_then(|i| u32_at(zip, i)).ok_or_else(|| bad("entry"))?;
-        let packed = at32(p, 20, "entry")?;
-        let unpacked = u64::try_from(at32(p, 24, "entry")?).map_err(|_| bad("entry"))?;
-        let (nlen, xlen, clen) = (at16(p, 28, "entry")?, at16(p, 30, "entry")?, at16(p, 32, "entry")?);
-        let local = at32(p, 42, "entry")?;
-        let name_at = p.saturating_add(46);
-        let entry = zip.get(name_at..name_at.saturating_add(nlen)).ok_or_else(|| bad("entry name"))?;
-        p = name_at.saturating_add(nlen).saturating_add(xlen).saturating_add(clen);
-        if !is_entry(&String::from_utf8_lossy(entry), name) {
-            continue;
-        }
-        if unpacked > max {
-            return Err(too_large());
-        }
-        if zip.get(local..local.saturating_add(4)) != Some(b"PK\x03\x04") {
-            return Err(bad("local header"));
-        }
-        let start = local.saturating_add(30).saturating_add(at16(local, 26, "local header")?).saturating_add(at16(local, 28, "local header")?);
-        let data = zip.get(start..start.saturating_add(packed)).ok_or_else(|| bad("truncated"))?;
-        let out = match method {
-            0 if u64::try_from(data.len()).unwrap_or(u64::MAX) > max => return Err(too_large()),
-            0 => data.to_vec(),
-            8 => {
-                let mut out = Vec::new();
-                flate2::read::DeflateDecoder::new(data).take(max.saturating_add(1)).read_to_end(&mut out).map_err(|e| bad(&e.to_string()))?;
-                out
-            }
-            m => return Err(bad(&format!("compression method {m}"))),
-        };
-        let len = u64::try_from(out.len()).unwrap_or(u64::MAX);
-        if len > max {
-            return Err(too_large());
-        }
-        if len != unpacked {
-            return Err(bad("unpacked size differs from the directory"));
-        }
-        let mut sum = flate2::Crc::new();
-        sum.update(&out);
-        if sum.sum() != crc {
-            return Err(bad("checksum differs from the directory"));
-        }
-        return Ok(out);
-    }
-    Err(GeoError::Invalid(format!("{name} is not in the archive")))
+    use lcc_zipread::ZipError;
+    lcc_zipread::extract_slice(zip, name, max).map_err(|e| match e {
+        ZipError::Missing(_) => GeoError::Invalid(format!("{name} is not in the archive")),
+        e => GeoError::Invalid(format!("not a readable ZIP archive ({})", e.why())),
+    })
 }
 
 /// A one-entry deflated archive (a test fixture for the place names download).
 #[doc(hidden)]
 pub fn make(name: &str, data: &[u8]) -> Vec<u8> {
-    use std::io::Write;
-    let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-    // writing into a Vec can't fail; an encoder error would give an archive `extract` refuses
-    let c = enc.write_all(data).and_then(|()| enc.finish()).unwrap_or_default();
-    let mut sum = flate2::Crc::new();
-    sum.update(data);
-    let crc = sum.sum().to_le_bytes();
-    let mut z = Vec::new();
-    z.extend_from_slice(b"PK\x03\x04");
-    z.extend_from_slice(&[20, 0, 0, 0, 8, 0, 0, 0, 0, 0]);
-    z.extend_from_slice(&crc);
-    z.extend_from_slice(&u32::try_from(c.len()).unwrap_or(u32::MAX).to_le_bytes());
-    z.extend_from_slice(&u32::try_from(data.len()).unwrap_or(u32::MAX).to_le_bytes());
-    z.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
-    z.extend_from_slice(&[0, 0]);
-    z.extend_from_slice(name.as_bytes());
-    z.extend_from_slice(&c);
-    let cd = z.len();
-    z.extend_from_slice(b"PK\x01\x02");
-    z.extend_from_slice(&[20, 0, 20, 0, 0, 0, 8, 0, 0, 0, 0, 0]);
-    z.extend_from_slice(&crc);
-    z.extend_from_slice(&u32::try_from(c.len()).unwrap_or(u32::MAX).to_le_bytes());
-    z.extend_from_slice(&u32::try_from(data.len()).unwrap_or(u32::MAX).to_le_bytes());
-    z.extend_from_slice(&u16::try_from(name.len()).unwrap_or(u16::MAX).to_le_bytes());
-    z.extend_from_slice(&[0; 12]);
-    z.extend_from_slice(&0u32.to_le_bytes());
-    z.extend_from_slice(name.as_bytes());
-    let cdlen = z.len() - cd;
-    z.extend_from_slice(b"PK\x05\x06");
-    z.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0]);
-    z.extend_from_slice(&u32::try_from(cdlen).unwrap_or(u32::MAX).to_le_bytes());
-    z.extend_from_slice(&u32::try_from(cd).unwrap_or(u32::MAX).to_le_bytes());
-    z.extend_from_slice(&[0, 0]);
-    z
+    lcc_zipread::fixtures::zip(&[(name, data, true)])
 }
 
 #[cfg(test)]
@@ -274,7 +153,7 @@ mod tests {
             assert_eq!(extract(&z, "c.txt", 12).unwrap(), data);
             assert_eq!(extract(&z, "c.txt", 11).unwrap(), data, "exactly max is allowed");
             let e = err(extract(&z, "c.txt", 10));
-            assert!(e.contains("larger than 10 bytes"), "one byte over max: {e}");
+            assert!(e.contains("larger than allowed (10 bytes)"), "one byte over max: {e}");
         }
     }
 
@@ -285,18 +164,18 @@ mod tests {
         let data = b"hello world";
         let lie = |claimed| build(&[E { claimed, ..deflated("c.txt", data) }], b"");
         let z = lie(10);
-        assert!(err(extract(&z, "c.txt", 10)).contains("larger than 10 bytes"), "decoded 11 > max 10");
-        assert!(err(extract(&z, "c.txt", 11)).contains("differs from the directory"), "decoded 11 == max, but the directory said 10");
+        assert!(err(extract(&z, "c.txt", 10)).contains("longer than the list of files says"), "decoded 11 > what the directory said (10)");
+        assert!(err(extract(&z, "c.txt", 11)).contains("longer than the list of files says"), "decoded 11 == max, but the directory said 10");
         let big = vec![b'a'; 4096];
         let z = build(&[E { claimed: 10, ..deflated("c.txt", &big) }], b"");
-        assert!(err(extract(&z, "c.txt", 100)).contains("larger than 100 bytes"), "bounded read, not 4096 bytes kept");
-        // a stored entry whose packed size exceeds both the claim and max is refused before the copy
+        assert!(err(extract(&z, "c.txt", 100)).contains("longer than the list of files says"), "bounded read, not 4096 bytes kept");
+        // a stored entry whose packed size is not the size it claims is refused before the copy
         let z = build(&[E { claimed: 5, ..stored("c.txt", &big) }], b"");
-        assert!(err(extract(&z, "c.txt", 100)).contains("larger than 100 bytes"));
+        assert!(err(extract(&z, "c.txt", 100)).contains("damaged"));
         // an overstated size is refused up front
         let z = build(&[E { claimed: 101, ..deflated("c.txt", data) }], b"");
-        assert!(err(extract(&z, "c.txt", 100)).contains("larger than 100 bytes"));
-        assert!(err(extract(&z, "c.txt", 101)).contains("differs from the directory"));
+        assert!(err(extract(&z, "c.txt", 100)).contains("larger than allowed (100 bytes)"));
+        assert!(err(extract(&z, "c.txt", 101)).contains("size differs"));
     }
 
     #[test]
@@ -329,10 +208,12 @@ mod tests {
         assert_eq!(extract(&z, "cities15000.txt", 100).unwrap(), real, "local header with a 7-byte extra field the directory does not have");
         assert!(extract(&z, "ities15000.txt", 100).is_err(), "a suffix of a name is not the name");
         assert!(err(extract(&z, "", 100)).contains("not in the archive"), "an empty name matches nothing");
-        // inside a folder is fine, but the first whole match wins
+        // inside a folder is fine, but two whole matches are refused: which one is meant would depend on their order
         let z = build(&[stored("old/cities15000.txt", b"one"), stored("cities15000.txt", b"two")], b"");
-        assert_eq!(extract(&z, "cities15000.txt", 100).unwrap(), b"one");
+        assert!(err(extract(&z, "cities15000.txt", 100)).contains("more than one"));
         assert_eq!(extract(&z, "old/cities15000.txt", 100).unwrap(), b"one");
+        let z = build(&[stored("old/cities15000.txt", b"one"), stored("other.txt", b"two")], b"");
+        assert_eq!(extract(&z, "cities15000.txt", 100).unwrap(), b"one");
         // no entries at all, and a zero-byte entry under a zero cap
         let z = build(&[], b"");
         assert!(err(extract(&z, "c.txt", 100)).contains("not in the archive"));

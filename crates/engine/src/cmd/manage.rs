@@ -252,12 +252,10 @@ fn wall_clock_utc(dt: &lcc_meta::DateTime, minutes: i64) -> Option<i64> {
 /// `SubSecTimeOriginal`) as an ISO time; `None` when the file is missing, unreadable, or states none (or only a
 /// partial one).
 fn exif_time(p: &lcc_catalog::Photo) -> Option<String> {
-    use std::io::Read;
     /// Exif lives in the first part of every format we read; a hostile or huge file is not read beyond this.
     const MAX_READ: u64 = 256 << 20;
     let lcc_catalog::Source::File { path } = &p.source else { return None };
-    let mut bytes = Vec::new();
-    std::fs::File::open(path).ok()?.take(MAX_READ).read_to_end(&mut bytes).ok()?;
+    let bytes = lcc_readcap::read_prefix(std::path::Path::new(path), MAX_READ, lcc_readcap::Follow::Links).ok()?;
     let exif = lcc_meta::embedded(&bytes).exif?;
     lcc_meta::read_exif(&exif).capture_time.filter(lcc_meta::DateTime::is_full).map(|d| d.to_iso())
 }

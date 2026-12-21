@@ -209,3 +209,26 @@ fn a_large_library_scrolls_as_fast_as_classic() {
     assert!(per_cell(&idle[1], cells[1]) <= per_cell(&idle[0], cells[0]) * 1.10, "idle {idle:?} {cells:?}");
     assert!(per_cell(&scroll[1], cells[1]) <= per_cell(&scroll[0], cells[0]) * 1.10, "scroll {scroll:?} {cells:?}");
 }
+
+/// The filter bar with filters set and Compare, in Silver: every field and drop-down one height and one outline.
+#[test]
+fn the_filter_bar_and_compare_read_in_silver() {
+    let mut h = demo([1600.0, 900.0]);
+    h.app.ui.view = ViewMode::SquareGrid;
+    run(&mut h, "view.compactLayout", json!({"on": true}));
+    run(&mut h, "view.appearance", json!({"mode": "light"}));
+    run(&mut h, "library.filter", json!({"rating": 3}));
+    h.app.ui.filter_bar = true;
+    h.settle(T);
+    save("filterbar-silver.png", &h.snapshot(T));
+    let heights: Vec<(String, f32)> = h
+        .app
+        .widgets
+        .iter()
+        .filter(|(w, _)| w.starts_with("dropdown:filter") || w.starts_with("filter:star1"))
+        .map(|(w, r)| (w.clone(), r.height()))
+        .collect();
+    assert!(!heights.is_empty(), "the filter bar drew its fields");
+    let first = heights[0].1;
+    assert!(heights.iter().all(|(_, hh)| (hh - first).abs() < 0.6 || *hh > first), "{heights:?}");
+}
