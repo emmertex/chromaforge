@@ -80,6 +80,7 @@ Ranked by user impact then effort. Agents pick the first unassigned gap; update 
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-16 | patch | External ONNX Runtime library: a chosen library or bundle folder is saved even after ONNX Runtime is loaded, with a restart hint, saved-path and in-use path told apart, and no eager runtime loading (#2330) |
 | 2026-12-11 | patch | People list sort (`people.sort`: most photos, name, most recent) (#1691) |
 | 2026-12-07 | patch | Gap 39 narrows: external TensorRT-enabled ONNX Runtime select/probe (#2031); content/shape/runtime/device-keyed FP16 engine caches and checked fallback for desktop ONNX sessions and opted-in face-recognition ONNX models; face detection/FaceMesh remain TFLite |
 | 2026-12-06 | minor | Assisted Culling parity (`LR-LIB-CULL`, #1996); Gap 39 keeps learned aesthetic/expression models |
