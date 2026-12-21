@@ -120,6 +120,10 @@ struct SmartFacts {
     /// for sources without one: those keep the noise measured on the render.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sensor_noise: Option<lcc_pipeline::sensor_noise::SourceNoise>,
+    /// The same for a merge's own noise ([`SourceInfo::linear_noise`], process V16 on): a field of its own, which a build from
+    /// before it skips, reading the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linear_noise: Option<lcc_pipeline::sensor_noise::LinearSourceNoise>,
     /// The semantic mattes whose bytes follow the facts, in this order.
     #[serde(default)]
     mattes: Vec<StoredMatte>,
@@ -225,16 +229,20 @@ pub fn encode_as(img: &Rgb32f, info: Option<&SourceInfo>, kind: &Proxy) -> Resul
     // a proxy smaller than its source: the sensor noise's development goes on through that fit
     let resized;
     let info = match info {
-        Some(i) if (img.width, img.height) != (source.width, source.height) && i.sensor_noise.is_some() => {
-            let mut n = i.sensor_noise.as_deref().cloned();
-            if let Some(n) = n.as_mut() {
-                n.steps.push(lcc_pipeline::sensor_noise::Resample::Resize {
-                    from: (source.width, source.height),
-                    to: (img.width, img.height),
-                    filter: Filter::Lanczos3,
-                });
+        Some(i) if (img.width, img.height) != (source.width, source.height) && (i.sensor_noise.is_some() || i.linear_noise.is_some()) => {
+            let fit = lcc_pipeline::sensor_noise::Resample::Resize {
+                from: (source.width, source.height),
+                to: (img.width, img.height),
+                filter: Filter::Lanczos3,
+            };
+            let mut r = i.clone();
+            if let Some(n) = r.sensor_noise.as_mut() {
+                Arc::make_mut(n).steps.push(fit);
             }
-            resized = SourceInfo { sensor_noise: n.map(Arc::new), ..i.clone() };
+            if let Some(n) = r.linear_noise.as_mut() {
+                Arc::make_mut(n).steps.push(fit);
+            }
+            resized = r;
             Some(&resized)
         }
         i => i,
@@ -316,6 +324,7 @@ fn encode_pixels(img: &Rgb32f, info: Option<&SourceInfo>, kind: &Proxy) -> Resul
             camera_color: i.camera_color.as_deref().cloned(),
             local_tone: i.local_tone.as_deref().cloned(),
             sensor_noise: i.sensor_noise.as_deref().cloned(),
+            linear_noise: i.linear_noise.as_deref().cloned(),
             mattes: matte_list,
         };
         let facts = serde_json::to_vec(&facts).map_err(|e| e.to_string())?;
@@ -378,6 +387,7 @@ pub fn decode_fit(bytes: &[u8], max_edge: Option<usize>) -> Result<(Rgb32f, Opti
         mattes: (!mattes.is_empty()).then(|| Arc::new(mattes)),
         local_tone: f.local_tone.map(Arc::new),
         sensor_noise: f.sensor_noise.filter(|_| whole).map(Arc::new),
+        linear_noise: f.linear_noise.filter(|_| whole).map(Arc::new),
         native_long: None,
         // (the fork's own facts: the process's filters, and no colorimetric matrices on record)
         // (a smart preview keeps no transparency: an offline original exports onto white)

@@ -8,8 +8,10 @@ use lcc_catalog::{MediaKind, Meta};
 use lcc_color::cct::xy_to_temp_tint;
 use lcc_geom::Orientation;
 use lcc_pipeline::SourceInfo;
+use lcc_pipeline::sensor_noise::{LinearNoise, LinearSamples, Structure};
 use lcc_raster::Rgb32f;
 use lcc_raster::resample::{Filter, fit};
+use lcc_raw::linear_source::LinearSource;
 
 use crate::media::{DenoiseSpec, FileLoader, FileProbe, LoadOptions, PairLoader, PreviewLoader, ProbeInfo, ReducedLoader};
 
@@ -627,6 +629,19 @@ pub fn load_bytes(bytes: &[u8], max_edge: usize) -> Result<(Rgb32f, SourceInfo),
     load_bytes_with(bytes, max_edge, LoadOptions::default())
 }
 
+/// The noise of `raw`, a merge of the kind `source`, under the white-balance multipliers `wb` its development applies: measured
+/// on its stored samples as the kind of merge makes them. `None` when they can't say ([`LinearNoise::measure`]).
+fn merge_noise(raw: &lcc_raw::RawImage, source: LinearSource, wb: [f32; 3]) -> Option<LinearNoise> {
+    let view = raw.linear_view()?;
+    let structure = match source {
+        LinearSource::Nefx | LinearSource::PixelShift => Structure::Independent,
+        LinearSource::Hdr | LinearSource::HdrPanorama | LinearSource::Panorama => Structure::DemosaicedWarped,
+    };
+    let sample = |x: usize, y: usize| view.at(x, y);
+    let samples = LinearSamples { width: view.width, height: view.height, multipliers: wb, floor: view.floor(), sample };
+    LinearNoise::measure(&samples, structure)
+}
+
 /// [`load_bytes`] with the photo's settings the decode depends on.
 pub fn load_bytes_with(bytes: &[u8], max_edge: usize, options: LoadOptions) -> Result<(Rgb32f, SourceInfo), String> {
     rayon::scope(|_| load_bytes_now(std::borrow::Cow::Borrowed(bytes), max_edge, None, options, false).map(|(img, _, info, _)| (img, info)))
@@ -1221,6 +1236,9 @@ fn load_bytes_now(
             },
             || dng_mattes(&bytes, &info),
         );
+        // (which merge a file of linear RGB is, for its noise below: from the file alone, never from the edit; read here, while
+        // the file's bytes are still at hand)
+        let merge = if options.linear_noise && !used_reduced { lcc_raw::linear_source::linear_source(&bytes) } else { None };
         lcc_pipeline::meter::add("raw starting colour", t_colour.elapsed());
         if lcc_pipeline::profiling() {
             eprintln!(
@@ -1279,7 +1297,16 @@ fn load_bytes_now(
             if lcc_pipeline::profiling() && options.sensor_noise {
                 eprintln!("[profile] raw sensor noise: {:.1} ms ({noise_ab:?})", t_noise.elapsed().as_secs_f64() * 1e3);
             }
-            Ok((img, clip_mask, factor, twin, noise_ab))
+            // The noise of a merge, for the colour NR of process V16 on: measured on its stored full-size samples, whatever size
+            // was developed, which have no lens correction applied. Under the same conditions as the mosaic's, and for this decode
+            // only.
+            let t_noise = web_time::Instant::now();
+            let merge_noise =
+                merge.filter(|_| raw.opcodes.list3.is_empty() && (raw.pixel_aspect - 1.0).abs() < 1e-9).and_then(|m| merge_noise(&raw, m, t.wb));
+            if lcc_pipeline::profiling() && merge.is_some() {
+                eprintln!("[profile] merge noise: {:.1} ms ({merge:?}, {merge_noise:?})", t_noise.elapsed().as_secs_f64() * 1e3);
+            }
+            Ok((img, clip_mask, factor, twin, noise_ab, merge_noise))
         };
         let fit_kept_tone = || {
             let (own, copy) = (own_beside?, fit_copy.as_mut()?);
@@ -1301,7 +1328,7 @@ fn load_bytes_now(
         };
         drop(fit_copy);
         drop(bytes);
-        let (img, clip_mask, factor, twin, noise_ab) = developed?;
+        let (img, clip_mask, factor, twin, noise_ab, merge_noise) = developed?;
         let kept_tone = kept_tone.or(kept_beside);
         let develop = match clip_mask.as_ref() {
             Some(_) => lcc_pipeline::sensor_noise::Develop::Binned(factor),
@@ -1360,7 +1387,7 @@ fn load_bytes_now(
         let developed = (img.width, img.height);
         let (img, stages) = finish(img);
         // the noise model's description of this development (the fit's resize and the orientation after it)
-        let sensor_noise = noise_ab.map(|(a, b)| {
+        let decoded_by = || {
             let gain = colour.gain;
             let matrix = colour.matrix.to_f32().map(|row| row.map(|v| v * gain));
             let fitted = if raw.orientation.swaps_axes() { (img.height, img.width) } else { (img.width, img.height) };
@@ -1371,10 +1398,18 @@ fn load_bytes_now(
             if raw.orientation != lcc_raw::Orientation::Normal {
                 steps.push(lcc_pipeline::sensor_noise::Resample::Orient(raw.orientation));
             }
+            (matrix, steps)
+        };
+        let sensor_noise = noise_ab.map(|(a, b)| {
+            let (matrix, steps) = decoded_by();
             let n = lcc_pipeline::sensor_noise::SourceNoise { a, b, develop, multipliers: colour.wb, matrix, steps };
             // (a demosaic's response for these multipliers, worked out here, not in a render)
             n.prepare();
             Arc::new(n)
+        });
+        let linear_noise = merge_noise.map(|noise| {
+            let (matrix, steps) = decoded_by();
+            Arc::new(lcc_pipeline::sensor_noise::LinearSourceNoise { noise, binned: factor, multipliers: colour.wb, matrix, steps })
         });
         if lcc_pipeline::meter::on() {
             // (`develop` is the binning or the demosaic, the rest the colour finish of the camera RGB)
@@ -1455,6 +1490,7 @@ fn load_bytes_now(
                 bits_per_sample: Some(raw_bits),
                 float: raw_float,
                 sensor_noise,
+                linear_noise,
             },
             used_reduced,
         ));

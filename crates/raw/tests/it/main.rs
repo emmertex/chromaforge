@@ -12,6 +12,7 @@ mod dng;
 mod dng_digest;
 mod gpr_corpus;
 mod hostile_pixel_shift;
+mod linear_source;
 mod lossy_dng;
 mod merged_dng;
 mod nrw_be16;

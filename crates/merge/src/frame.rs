@@ -68,6 +68,9 @@ pub struct Frame {
     /// The pixels were decoded from integer samples of a display-referred file (JPEG, PNG, 8/16-bit TIFF) through its
     /// transfer curve: the camera's own response curve is still in them ([`crate::response`]).
     pub display_referred: bool,
+    /// A raw whose sensor samples are a Bayer mosaic: the pixels are its demosaic (or its binning), with the noise that leaves.
+    /// What a merge's DNG says of its sources ([`lcc_raw::linear_source::MergeMarker::bayer`]).
+    pub bayer: bool,
 }
 
 impl Frame {
@@ -89,6 +92,7 @@ impl Frame {
             unread_opcodes: 0,
             wb_multipliers: None,
             display_referred: false,
+            bayer: false,
         }
     }
 
@@ -291,6 +295,7 @@ fn load_frame_method(
         unread_opcodes: 0,
         wb_multipliers: None,
         display_referred: !d.float,
+        bayer: false,
     };
     if orient {
         f.orient();
@@ -377,6 +382,7 @@ fn raw_frame(
         unread_opcodes: raw.opcodes.unread,
         wb_multipliers: raw.wb_multipliers,
         display_referred: false,
+        bayer: raw.cfa.as_ref().is_some_and(|c| c.is_bayer()),
     };
     if f.exposure.is_none() {
         f.exposure = exif_exposure(&f.metadata);
