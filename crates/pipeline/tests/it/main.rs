@@ -6,7 +6,7 @@ mod grain_process;
 mod hl_clipped_sky;
 mod noise_model_golden;
 mod preview_save;
-mod process_v16_golden;
+mod process_v17_golden;
 mod process_v1_v8_golden;
 mod process_v8_golden;
 mod process_v9_golden;

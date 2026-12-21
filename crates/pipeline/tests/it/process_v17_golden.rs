@@ -1,10 +1,10 @@
-//! Process V16 (Lightroom Classic's tone: the Highlights pull and clipped-highlight recovery, Shadows / Whites /
-//! Blacks, the tone-curve space, near-white colour) is pinned: merges and refactors must leave a V16 render as it
-//! is. Hashes of the 8-bit CPU renders of procedural pictures, recorded on `fix/hl-gradient` e93ccbd5f, and re-recorded when V16 took V15's Catmull-Rom resample (the 64 hashes moved only through it)  (where this
+//! Process V17 (Lightroom Classic's tone: the Highlights pull and clipped-highlight recovery, Shadows / Whites /
+//! Blacks, the tone-curve space, near-white colour) is pinned: merges and refactors must leave a V17 render as it
+//! is. Hashes of the 8-bit CPU renders of procedural pictures, recorded on `fix/hl-gradient` e93ccbd5f, and re-recorded when V17 took V15's Catmull-Rom resample (the 64 hashes moved only through it)  (where this
 //! look was process V9, before main's released V9 took that number back) by running this test with
 //! `V10_GOLDEN_RECORD=1` (it prints the table instead of checking it). A change that means to move
-//! V16 records the table again and says so in its commit. Re-recorded once: V16 includes V15's Catmull-Rom geometry resample,
-//! which moved 27 of the 64 hashes (the V16 render with the bilinear filter matched the old table).
+//! V17 records the table again and says so in its commit. Re-recorded once: V17 includes V15's Catmull-Rom geometry resample,
+//! which moved 27 of the 64 hashes (the V17 render with the bilinear filter matched the old table).
 
 use lcc_develop::{DevelopSettings, Light, Process, ToneCurve};
 use lcc_geom::Point;
@@ -70,7 +70,7 @@ fn pts(p: &[(f64, f64)]) -> Vec<Point> {
 }
 
 fn edits() -> Vec<(&'static str, DevelopSettings)> {
-    let at = |light: Light, curve: ToneCurve| DevelopSettings { process: Process::V16.version(), light, curve, ..DevelopSettings::default() };
+    let at = |light: Light, curve: ToneCurve| DevelopSettings { process: Process::V17.version(), light, curve, ..DevelopSettings::default() };
     let l = Light::default;
     let c = ToneCurve::default;
     vec![
@@ -200,10 +200,10 @@ fn v10_renders_as_pinned() {
     }
     // (float rounding in the maths library can differ by a level elsewhere; the hashes are this platform's)
     if !cfg!(all(windows, target_arch = "x86_64")) {
-        lcc_testkit::skip!(System, "the V16 golden hashes were recorded on Windows x86_64");
+        lcc_testkit::skip!(System, "the V17 golden hashes were recorded on Windows x86_64");
         return;
     }
     assert_eq!(got.len(), GOLDEN.len());
     let wrong: Vec<_> = got.iter().zip(GOLDEN).filter(|((k, h), (gk, gh))| k != gk || h != gh).map(|((k, _), _)| k.as_str()).collect();
-    assert!(wrong.is_empty(), "V16 renders changed from the pinned ones: {wrong:?}");
+    assert!(wrong.is_empty(), "V17 renders changed from the pinned ones: {wrong:?}");
 }

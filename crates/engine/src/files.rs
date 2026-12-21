@@ -471,7 +471,7 @@ pub(crate) const HIGHLIGHT_HEADROOM: f32 = 0.0;
 
 /// The headroom (stops) a decode with `options` rebuilds clipped highlights with.
 /// A raw file decoded as process number `process` reads it: V1 to V14 keep the levels they read a Sony 12-bit
-/// uncompressed file with ([`lcc_raw::decode_v8_levels`]), V16 takes upstream #3429's.
+/// uncompressed file with ([`lcc_raw::decode_v8_levels`]), V17 takes upstream #3429's.
 pub(crate) fn decode_raw_at(bytes: &[u8], process: u32) -> lcc_raw::Result<lcc_raw::RawImage> {
     crate::raw_decoder::decode_at(bytes, process)
 }
@@ -480,7 +480,7 @@ pub(crate) fn headroom_of(options: &LoadOptions) -> f32 {
     if options.highlight_headroom { HIGHLIGHT_HEADROOM } else { 0.0 }
 }
 
-/// How a decode with `options` rebuilds clipped highlights: process V16's ([`LoadOptions::highlight_headroom`])
+/// How a decode with `options` rebuilds clipped highlights: process V17's ([`LoadOptions::highlight_headroom`])
 /// with its headroom and partly clipped areas in their rim's hue ([`lcc_raw::highlight::Rebuild::rim_hue`]), as
 /// Lightroom Classic does; V1–V9 as before.
 pub(crate) fn rebuild_of(options: &LoadOptions) -> lcc_raw::highlight::Rebuild {
@@ -518,7 +518,7 @@ impl CameraColourModel<'_> {
         lcc_raw::highlight::reconstruct_how(img, self.wb, HIGHLIGHT_CLIP, clipped_white(&self.matrix), how, Some(mask));
     }
 
-    /// [`Self::rebuild_highlights`] (or [`Self::rebuild_highlights_masked`] with a `mask`) followed by process V16's
+    /// [`Self::rebuild_highlights`] (or [`Self::rebuild_highlights_masked`] with a `mask`) followed by process V17's
     /// colour near the clip ([`NearClip`]), whose rims the rebuild reads in their moved colour: a clipped area meets its
     /// unclipped surroundings in the colour they end up with. A pixel with only red clipped keeps its rebuilt red while
     /// green and blue move as an unclipped neighbour's do, so the band where only red clips joins the wall around it
@@ -644,9 +644,9 @@ const NEAR_CLIP_MAGENTA_ONSET: f32 = 0.9;
 /// …as far as green lies this many stops under the lower of red and blue (white-balanced): magenta light.
 const NEAR_CLIP_MAGENTA_SIDE: f32 = 0.3;
 
-/// Lightroom Classic's colour near the sensor's clip (process V16), on warm light (red the brightest white-balanced
+/// Lightroom Classic's colour near the sensor's clip (process V17), on warm light (red the brightest white-balanced
 /// channel): as a raw channel nears the clip, LrC moves the colour toward its brightest channel, by the raw level and
-/// the same at every Exposure. Each linear ProPhoto channel (the space of V16's tone) other than the brightest moves
+/// the same at every Exposure. Each linear ProPhoto channel (the space of V17's tone) other than the brightest moves
 /// toward it by [`NEAR_CLIP_AMOUNT`] × ((raw − [`NEAR_CLIP_ONSET`]) / (1 − [`NEAR_CLIP_ONSET`]))^[`NEAR_CLIP_POWER`],
 /// `raw` the lower of the matching camera channel's level and red's (1 = the file's white level), so nothing under the
 /// onset changes. Fitted on Lightroom Classic exports of 68 R5 C frames, each raw at two to four Exposures from +1 to
@@ -1728,7 +1728,7 @@ fn load_bytes_now(
             let bin = if options.keep_binned { export_bin_factor(&raw, max_edge) } else { bin_factor(&raw, max_edge) };
             // (binned: block means, and which colours had a clipped sample in each block)
             let binned = match bin {
-                // process V16 (`rebuild_of`): the colour planes on the block centres, as a full-size render has them
+                // process V17 (`rebuild_of`): the colour planes on the block centres, as a full-size render has them
                 Some(k) if options.highlight_headroom => raw.develop_binned_masked_aligned(k, HIGHLIGHT_CLIP).map_err(|e| e.to_string())?,
                 Some(k) => raw.develop_binned_masked(k, HIGHLIGHT_CLIP).map_err(|e| e.to_string())?,
                 None => None,
@@ -1740,7 +1740,7 @@ fn load_bytes_now(
                     let img = if max_edge <= 600 {
                         raw.develop(lcc_raw::Method::Bilinear)
                     } else if options.ahd_blend {
-                        // process V16: the AHD blend (no maze in noisy flat areas), on the CPU
+                        // process V17: the AHD blend (no maze in noisy flat areas), on the CPU
                         raw.develop(lcc_raw::Method::AhdBlend)
                     } else if gpu_demosaic() {
                         raw.develop_ahd_with(lcc_gpu::demosaic_ahd)
@@ -1820,7 +1820,7 @@ fn load_bytes_now(
         let own_model = raw.format == lcc_raw::RawFormat::Dng
             && camera_look.as_ref().is_some_and(|l| l.hue_sat.is_none() && l.matrix == lcc_color::Mat3::IDENTITY);
         let has_model = scale.own_matrix && !t.matrix_is_fallback && (camera_look.is_none() || own_model || dcp);
-        // Process V16: the tables wait for the white balance (DNG spec ch. 6 order), which the pipeline applies after
+        // Process V17: the tables wait for the white balance (DNG spec ch. 6 order), which the pipeline applies after
         // re-balancing to the chosen white; only with the camera's own model (the white balance re-develops through
         // it) and no fitted look's hue/saturation step after them
         let defer = options.defer_tables && has_model && tables.is_some() && hue_sat.is_none();
@@ -1855,14 +1855,14 @@ fn load_bytes_now(
         let finish = |mut img: Rgb32f| {
             let mut stages = vec![("develop", t0.elapsed())];
             stages.push(("transform", t0.elapsed()));
-            // process V16 (the Rebuild method): Lightroom Classic's colour near the clip, with the clipped highlights rebuilt to
+            // process V17 (the Rebuild method): Lightroom Classic's colour near the clip, with the clipped highlights rebuilt to
             // meet it; the photo's other methods (and every earlier process) are read by `rebuild_highlights_with`
-            let v16_rebuild = options.highlight_headroom && options.highlight == lcc_raw::highlight::Mode::Rebuild;
-            let near = v16_rebuild.then(|| NearClip::new(colour.wb, &colour.matrix)).flatten();
+            let v17_rebuild = options.highlight_headroom && options.highlight == lcc_raw::highlight::Mode::Rebuild;
+            let near = v17_rebuild.then(|| NearClip::new(colour.wb, &colour.matrix)).flatten();
             match (&near, &clip_mask) {
                 (Some(nc), mask) => colour.rebuild_highlights_near_clip(&mut img, mask.as_deref(), rebuild_of(&options), nc),
-                (None, Some(mask)) if v16_rebuild => colour.rebuild_highlights_masked(&mut img, mask, rebuild_of(&options)),
-                (None, None) if v16_rebuild => colour.rebuild_highlights(&mut img, rebuild_of(&options)),
+                (None, Some(mask)) if v17_rebuild => colour.rebuild_highlights_masked(&mut img, mask, rebuild_of(&options)),
+                (None, None) if v17_rebuild => colour.rebuild_highlights(&mut img, rebuild_of(&options)),
                 _ => colour.rebuild_highlights_with(&mut img, options.highlight, clip_mask.as_deref()),
             }
             stages.push(("highlights", t0.elapsed()));
@@ -4578,7 +4578,7 @@ pub(crate) mod tests {
         let (_, plain_info) = load_bytes(&plain, 64).unwrap();
         assert!(info.local_tone.is_some() && plain_info.local_tone.is_none());
         let req = RenderRequest::fit(64, 64);
-        // (process V8: V16 lifts bright tones under a negative Exposure, `negev_lift`, which would bend the plain
+        // (process V8: V17 lifts bright tones under a negative Exposure, `negev_lift`, which would bend the plain
         // render's columns this test compares)
         let mut s = lcc_develop::DevelopSettings { process: lcc_develop::Process::V8.version(), ..Default::default() };
         // (darker, so that ×4 never reaches white)

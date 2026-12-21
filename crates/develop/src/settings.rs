@@ -350,12 +350,12 @@ pub enum Process {
     V15,
     /// A raw's camera-profile tables (a calibration's or `.dcp`'s hue/saturation map and look table, a DNG's own)
     /// apply after the white balance, at the chosen white, in the order of the DNG specification (chapter 6): white
-    /// balance, matrix, hue/saturation map, exposure, look table. Before V16 they were applied while decoding, at the
+    /// balance, matrix, hue/saturation map, exposure, look table. Before V17 they were applied while decoding, at the
     /// as-shot white, and a white-balance change re-balanced colours the tables had already moved, so a grey picked
     /// neutral stayed tinted (up to 12 b* on a Canon EOS R6 calibration from 5500 K to 3200 K).
     ///
-    /// V16 is V15 plus the Lightroom Classic render stack below; where a step of it replaces one of V10 to V14
-    /// (the Tone Curve: V10's gamma 1.8 ProPhoto curve becomes the stack's sRGB-encoded ProPhoto curve), V16 takes the
+    /// V17 is V15 plus the Lightroom Classic render stack below; where a step of it replaces one of V10 to V14
+    /// (the Tone Curve: V10's gamma 1.8 ProPhoto curve becomes the stack's sRGB-encoded ProPhoto curve), V17 takes the
     /// stack's. V11 to V14 stay on.
     ///
     /// The global Highlights and Shadows follow Lightroom Classic's: one tone curve per picture, its shape taken from
@@ -373,7 +373,7 @@ pub enum Process {
     ///
     /// Calibration moves each ProPhoto primary in CIE xy around white as Lightroom Classic does (hue turns it,
     /// Saturation scales its distance from white), measured on Lightroom Classic's charts.
-    V16,
+    V17,
 }
 
 /// How much of the AI-denoised picture to mix in for a Denoise slider fraction `a` (0 to 1) under
@@ -393,13 +393,13 @@ pub fn denoise_weight(process: Process, a: f32) -> f32 {
         | Process::V13
         | Process::V14
         | Process::V15
-        | Process::V16 => 1.0 - (1.0 - a).powi(3),
+        | Process::V17 => 1.0 - (1.0 - a).powi(3),
     }
 }
 
 impl Process {
     /// Every process, oldest first.
-    pub const ALL: [Process; 16] = [
+    pub const ALL: [Process; 17] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -415,9 +415,9 @@ impl Process {
         Process::V13,
         Process::V14,
         Process::V15,
-        Process::V16,
+        Process::V17,
     ];
-    pub const LATEST: Process = Process::V16;
+    pub const LATEST: Process = Process::V17;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -436,7 +436,7 @@ impl Process {
             Process::V13 => ProcessVersion(13),
             Process::V14 => ProcessVersion(14),
             Process::V15 => ProcessVersion(15),
-            Process::V16 => ProcessVersion(16),
+            Process::V17 => ProcessVersion(17),
         }
     }
 }
