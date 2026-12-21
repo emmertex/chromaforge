@@ -24,7 +24,8 @@
 //! moves files, so it never runs on an id alone. The desktop app asks in its Delete dialog first.
 //!
 //! The trashing holds an activity row ("Deleting from disk", with progress; cancellable between
-//! files: what was moved by then leaves the library, the rest stays).
+//! batches of [`TRASH_BATCH`] files: what was moved by then leaves the library, the rest stays).
+//! One delete runs at a time.
 //!
 //! One undo step brings the catalog records back, pointing at their old paths: put the files back
 //! from the trash and the photos find them again, with their edits.
@@ -52,26 +53,44 @@ pub fn system_trash() -> TrashFn {
     Arc::new(|paths: &[PathBuf]| trash::delete_all(paths).map_err(|e| e.to_string()))
 }
 
+/// The activity row's kind while files go to the trash.
+pub const KIND: &str = "deleteFromDisk";
+
+/// The refusal while another Delete from Disk is moving files.
+pub const STILL_RUNNING: &str = "Delete from Disk is still moving files to the system trash: wait for it to finish";
+
 /// How many files go to the trash in one call. On macOS each call is a Finder request (about a
 /// quarter of a second and a trash sound), so one per file made a 36-photo delete take 9 s and
 /// play the sound 36 times. Cancel and progress act between batches.
 pub const TRASH_BATCH: usize = 50;
 
 /// Sends `paths` to the trash in one call; when that call fails, each file on its own, so each
-/// gets its own outcome. A file no longer where it was after the failed call went to the trash
-/// with it (every path was there before, and nothing else removes them).
+/// gets its own outcome. After the failed call a file no longer where it was went to the trash
+/// with it, but only while its folder is still there: a drive or share that dropped during the
+/// call makes every file read as gone, and those photos must stay. A file at the same path that
+/// isn't the one seen before the call (a new file put there meanwhile) is left alone.
 fn trash_each(trash: &TrashFn, paths: &[PathBuf]) -> Vec<std::result::Result<(), String>> {
     if paths.is_empty() {
         return Vec::new();
     }
+    let before: Vec<_> = paths.iter().map(|p| file_identity(p)).collect();
     if trash(paths).is_ok() {
         return paths.iter().map(|_| Ok(())).collect();
     }
     paths
         .iter()
-        .map(|p| match std::fs::symlink_metadata(p) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            _ => trash(std::slice::from_ref(p)),
+        .zip(before)
+        .map(|(p, was)| match std::fs::symlink_metadata(p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if p.parent().is_some_and(|d| d.as_os_str().is_empty() || d.is_dir()) {
+                    Ok(())
+                } else {
+                    Err("the file's folder is gone too (is its disk still connected?)".into())
+                }
+            }
+            Err(e) => Err(e.to_string()),
+            Ok(_) if file_identity(p) != was => Err("another file is at this path now; it was left alone".into()),
+            Ok(_) => trash(std::slice::from_ref(p)),
         })
         .collect()
 }
@@ -307,18 +326,21 @@ pub struct Outcome {
     cancelled: usize,
 }
 
-/// Which file `path` is: two spellings of one file on a case-insensitive disk give the same answer
-/// (where the platform can say; elsewhere the path itself, and a second spelling then finds the
-/// file gone and counts as moved, see [`trash_each`]).
-fn file_identity(path: &Path) -> (u64, u64, String) {
+/// Which file `path` is (`None`: nothing there): two spellings of one file on a case-insensitive
+/// disk give the same answer, and so does a file renamed in place, but not a new file put at the
+/// path. Where the platform can't say (not Unix), the path and the file's size and modified time.
+fn file_identity(path: &Path) -> Option<(u64, u64, String)> {
+    let m = std::fs::symlink_metadata(path).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if let Ok(m) = std::fs::metadata(path) {
-            return (m.dev(), m.ino(), String::new());
-        }
+        Some((m.dev(), m.ino(), String::new()))
     }
-    (0, 0, path.to_string_lossy().to_string())
+    #[cfg(not(unix))]
+    {
+        let modified = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        Some((m.len(), modified, path.to_string_lossy().to_lowercase()))
+    }
 }
 
 /// `photo.deleteFromDisk`'s checks and plan, on the session thread (nothing is moved yet).
@@ -329,6 +351,11 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<Job> {
     let Some(trash) = s.trash.clone() else {
         return Err(EngineError::Other("Delete from Disk isn't available here: this build can't move files to the system trash".into()));
     };
+    // one at a time, whichever way it was asked for (the app's background run, `wait: true`, the CLI): a second plan
+    // made while the first is moving files would count the first's files as missing
+    if s.activity.list().iter().any(|t| t.kind == KIND) {
+        return Err(EngineError::Other(STILL_RUNNING.into()));
+    }
     let targets = s.targets(p)?;
     if targets.is_empty() {
         return Err(crate::cmd::bad("photo.deleteFromDisk", "no photos to delete"));
@@ -346,9 +373,21 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<Job> {
 /// the file being moved, cancel between batches). Touches no session state, so the app runs it on
 /// a worker (issue #1588, entry 8: on the UI thread a large delete froze the window).
 pub fn trash_files(job: Job, task: &crate::activity::TaskHandle) -> Outcome {
+    let record = std::sync::Mutex::new(Outcome::default());
+    trash_files_into(job, task, &record);
+    record.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// [`trash_files`], writing each file's outcome into `record` as soon as it is known, so a worker
+/// that dies part way leaves a record of what went to the trash: [`finish`] takes those photos out
+/// of the library and leaves the rest (the app's `died` step).
+pub fn trash_files_into(job: Job, task: &crate::activity::TaskHandle, record: &std::sync::Mutex<Outcome>) {
     let Job { plan, mut folders, trash } = job;
     let shown = |path: &Path| path.to_string_lossy().to_string();
-    let mut out = Outcome::default();
+    // held for the whole run: nobody else reads it until the worker is done or dead, and a panic
+    // leaves it poisoned with every outcome recorded so far
+    let mut out = record.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    out.plan = plan.clone();
     let total = u64::try_from(plan.groups.len()).unwrap_or(u64::MAX);
     // the originals that went to the trash, and the stem sidecars (`IMG_1.xmp`) to send after them
     let (mut gone, mut shared_stem) = (HashSet::<PathBuf>::new(), BTreeSet::<PathBuf>::new());
@@ -420,8 +459,9 @@ pub fn trash_files(job: Job, task: &crate::activity::TaskHandle) -> Outcome {
             Err(e) => out.failed.push((shown(sc), e)),
         }
     }
-    out.plan = plan;
-    out
+    if done > 0 {
+        task.progress(u64::try_from(done).unwrap_or(u64::MAX), total);
+    }
 }
 
 /// Takes the photos whose files went out of the library (one undo step) and reports. Photos
@@ -463,7 +503,7 @@ pub fn finish(s: &mut Session, out: Outcome) -> Result<Value> {
 /// trashing on a worker.
 pub(crate) fn delete_from_disk(s: &mut Session, p: &Value) -> Result<Value> {
     let job = prepare(s, p)?;
-    let task = s.activity.start("deleteFromDisk", "Deleting from disk", crate::activity::Cancel::Yes);
+    let task = s.activity.start(KIND, "Deleting from disk", crate::activity::Cancel::Yes);
     let out = trash_files(job, &task.handle());
     drop(task);
     finish(s, out)
@@ -877,7 +917,7 @@ mod tests {
         s.trash = Some(moving_trash(tmp.path.join("bin"), Vec::new(), Arc::new(Mutex::new(Vec::new()))));
         let job = prepare(&mut s, &json!({"ids": [ia.0, ib.0], "confirm": true})).unwrap();
         assert_eq!(job.files(), 2);
-        let task = s.activity.start("deleteFromDisk", "Deleting from disk", crate::activity::Cancel::Yes);
+        let task = s.activity.start(KIND, "Deleting from disk", crate::activity::Cancel::Yes);
         let out = trash_files(job, &task.handle());
         drop(task);
         let op = s.catalog.delete_photos_permanently_ops(&[ib]);
@@ -885,6 +925,128 @@ mod tests {
         let r = finish(&mut s, out).unwrap();
         assert_eq!(r["deleted"], 1, "{r}");
         assert!(s.catalog.photo(ia).is_none());
+    }
+
+    /// `n` photos with files in `dir` (made here), the first one selected.
+    fn photos_in(s: &mut Session, dir: &Path, n: usize) -> (Vec<PathBuf>, Vec<u64>) {
+        std::fs::create_dir_all(dir).unwrap();
+        let files: Vec<PathBuf> = (0..n).map(|i| dir.join(format!("p{i}.jpg"))).collect();
+        let ids = files
+            .iter()
+            .map(|f| {
+                std::fs::write(f, b"x").unwrap();
+                add_test_photo(s, f).0
+            })
+            .collect::<Vec<_>>();
+        s.selection = crate::Selection::single(PhotoId(ids[0]));
+        (files, ids)
+    }
+
+    /// Review of #2454: a drive or share that drops during a batch makes the call fail and every
+    /// file read as gone. Nothing went to the trash, so every photo stays in the library.
+    #[test]
+    fn files_gone_with_their_folder_after_a_failed_batch_keep_their_photos() {
+        let tmp = TempDir::new("drive-dropped");
+        let (src, away) = (tmp.path.join("drive"), tmp.path.join("unplugged"));
+        let mut s = Session::new();
+        let (_, ids) = photos_in(&mut s, &src, 3);
+        let (from, to) = (src.clone(), away.clone());
+        // the call fails with the folder gone (the drive was unplugged), and nothing in the trash
+        s.trash = Some(Arc::new(move |_: &[PathBuf]| {
+            if from.is_dir() {
+                std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
+            }
+            Err("the volume is gone (test)".into())
+        }));
+        let e = s.execute("photo.deleteFromDisk", &json!({"ids": ids, "confirm": true})).unwrap_err().to_string();
+        assert!(e.contains("Nothing was moved") && e.contains("folder is gone"), "{e}");
+        assert!(ids.iter().all(|id| s.catalog.photo(PhotoId(*id)).is_some()), "every photo stays");
+        assert_eq!(std::fs::read_dir(&away).unwrap().count(), 3, "and every file is where the drive has it");
+    }
+
+    /// Review of #2454: after a failed batch, a file at one of its paths that isn't the one seen
+    /// before the call (put there meanwhile) is never sent to the trash, and its photo stays.
+    #[test]
+    fn a_new_file_at_a_path_after_a_failed_batch_is_left_alone() {
+        let tmp = TempDir::new("replaced-meanwhile");
+        let mut s = Session::new();
+        let (files, ids) = photos_in(&mut s, &tmp.path.join("src"), 2);
+        let bin = tmp.path.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let (first, calls) = (files[0].clone(), Arc::new(Mutex::new(Vec::new())));
+        let seen = calls.clone();
+        s.trash = Some(Arc::new(move |paths: &[PathBuf]| {
+            seen.lock().unwrap().push(paths.to_vec());
+            if paths.len() > 1 {
+                // the first file went, then another program wrote a new one at its path, and the call failed
+                std::fs::rename(&first, bin.join("p0.jpg")).map_err(|e| e.to_string())?;
+                std::fs::write(&first, b"someone else's").map_err(|e| e.to_string())?;
+                return Err("interrupted (test)".into());
+            }
+            for p in paths {
+                std::fs::rename(p, bin.join(p.file_name().ok_or("no name")?)).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }));
+        let r = s.execute("photo.deleteFromDisk", &json!({"ids": ids, "confirm": true})).unwrap();
+        assert_eq!(r["deleted"], 1, "only the second photo leaves: {r}");
+        assert!(r["message"].as_str().is_some_and(|m| m.contains("another file is at this path")), "{r}");
+        assert!(s.catalog.photo(PhotoId(ids[0])).is_some());
+        assert_eq!(std::fs::read(&files[0]).unwrap(), b"someone else's", "the new file is untouched");
+        assert_eq!(calls.lock().unwrap().iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 1], "only p1 was sent again");
+    }
+
+    /// Review of #2454: one Delete from Disk at a time, however it was asked for: `wait: true` and
+    /// the CLI are refused while the app's background run moves files.
+    #[test]
+    fn a_second_delete_is_refused_while_one_moves_files() {
+        let tmp = TempDir::new("one-at-a-time");
+        let mut s = Session::new();
+        let (files, ids) = photos_in(&mut s, &tmp.path.join("src"), 1);
+        s.trash = Some(moving_trash(tmp.path.join("bin"), Vec::new(), Arc::new(Mutex::new(Vec::new()))));
+        let running = s.activity.start(KIND, "Deleting from disk", crate::activity::Cancel::Yes);
+        let e = s.execute("photo.deleteFromDisk", &json!({"ids": ids, "confirm": true, "wait": true})).unwrap_err().to_string();
+        assert!(e.contains(STILL_RUNNING), "{e}");
+        assert!(files[0].is_file() && s.catalog.photo(PhotoId(ids[0])).is_some(), "nothing moved");
+        drop(running);
+        let r = s.execute("photo.deleteFromDisk", &json!({"ids": ids, "confirm": true})).unwrap();
+        assert_eq!(r["deleted"], 1, "once the first is done: {r}");
+    }
+
+    /// Review of #2454: a worker that dies part way leaves a record of the batches it moved, and
+    /// `finish` takes exactly those photos out of the library.
+    #[test]
+    fn a_worker_that_dies_part_way_records_what_went() {
+        let tmp = TempDir::new("worker-dies");
+        let mut s = Session::new();
+        let (files, ids) = photos_in(&mut s, &tmp.path.join("src"), TRASH_BATCH + 1);
+        let inner = moving_trash(tmp.path.join("bin"), Vec::new(), Arc::new(Mutex::new(Vec::new())));
+        let calls = Arc::new(Mutex::new(0usize));
+        let seen = calls.clone();
+        // the first batch moves; the second call panics
+        s.trash = Some(Arc::new(move |paths: &[PathBuf]| {
+            let n = {
+                let mut c = seen.lock().unwrap();
+                *c += 1;
+                *c
+            };
+            assert!(n < 2, "the trash panicked (test)");
+            inner(paths)
+        }));
+        let job = prepare(&mut s, &json!({"ids": ids, "confirm": true})).unwrap();
+        let task = s.activity.start(KIND, "Deleting from disk", crate::activity::Cancel::Yes);
+        let handle = task.handle();
+        let record = Arc::new(Mutex::new(Outcome::default()));
+        let r2 = record.clone();
+        let died = std::thread::spawn(move || trash_files_into(job, &handle, &r2)).join();
+        assert!(died.is_err(), "the worker panicked");
+        drop(task);
+        let out = std::mem::take(&mut *record.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let r = finish(&mut s, out).unwrap();
+        assert_eq!(r["deleted"], TRASH_BATCH, "{r}");
+        let left: Vec<u64> = ids.iter().copied().filter(|id| s.catalog.photo(PhotoId(*id)).is_some()).collect();
+        assert_eq!(left.len(), 1, "the photo of the batch that never went stays");
+        assert!(files.iter().filter(|f| f.is_file()).count() == 1);
     }
 
     /// Issue #692: 800 photos in one folder took half an hour, the folder being listed (and every

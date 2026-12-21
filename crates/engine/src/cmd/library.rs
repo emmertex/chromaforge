@@ -8,9 +8,8 @@ use serde_json::{Value, json};
 use super::{CommandSpec, always, bad, bool_or, cmd, has_active, has_library_selection, has_selection, ok, str_param};
 use crate::{CustomOrderSource, LibrarySource, Result, Selection, Session};
 
-/// Update selection after photos leave the view; callers end open edits first so this is its own undo step.
 /// After photos left the view: keep the survivors of the selection, else the nearest photo to the
-/// active one in `before` (the view as it was).
+/// active one in `before` (the view as it was). Callers end open edits first, so this is its own undo step.
 pub fn select_after_deletion(s: &mut Session, before: &[PhotoId]) {
     let at = before.iter().position(|id| Some(*id) == s.selection.active);
     let remaining: std::collections::HashSet<_> = s.visible_cloned().into_iter().collect();
