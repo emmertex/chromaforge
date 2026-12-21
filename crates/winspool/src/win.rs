@@ -147,7 +147,7 @@ fn devmode(name: &[u16], paper_mm: [f32; 2], copies: u32) -> Result<Vec<u64>> {
         p.dmPaperSize = 0;
         p.dmPaperWidth = (short * 10.0).round().clamp(1.0, f32::from(i16::MAX)) as i16;
         p.dmPaperLength = (long * 10.0).round().clamp(1.0, f32::from(i16::MAX)) as i16;
-        p.dmCopies = copies.clamp(1, 999) as i16;
+        p.dmCopies = i16::try_from(crate::clamp_copies(copies)).unwrap_or(1);
         d.dmFields = (d.dmFields & !DM_PAPERSIZE) | DM_ORIENTATION | DM_PAPERWIDTH | DM_PAPERLENGTH | DM_COPIES;
     }
     // SAFETY: input and output are the same valid DEVMODE buffer, which the driver merges in place.

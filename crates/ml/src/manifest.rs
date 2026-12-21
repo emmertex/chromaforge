@@ -203,8 +203,9 @@ fn valid_sha256(s: &str) -> bool {
 
 /// Compute `(size_bytes, lowercase_hex_sha256)` of `path` using a bounded 64 KiB streaming buffer.
 pub fn sha256_file(path: &Path, max_bytes: u64) -> Result<(u64, String), VerifyError> {
-    let file = std::fs::File::open(path).map_err(|e| VerifyError::Io { path: path.display().to_string(), message: e.to_string() })?;
-    let meta_len = file.metadata().map_err(|e| VerifyError::Io { path: path.display().to_string(), message: e.to_string() })?.len();
+    // (a FIFO or a device named for a model file is not opened; the file is streamed, never held)
+    let (file, meta_len) = lcc_readcap::open_read(path, lcc_readcap::Follow::Links)
+        .map_err(|e| VerifyError::Io { path: path.display().to_string(), message: e.to_string() })?;
     if meta_len > max_bytes {
         return Err(VerifyError::FileTooLarge { name: path.file_name().and_then(|s| s.to_str()).unwrap_or_default().to_string(), max: max_bytes });
     }
@@ -248,12 +249,10 @@ impl ModelManifest {
     /// Read `<dir>/manifest.json` without hashing the model files yet.
     pub fn read_dir(dir: &Path) -> Result<Self, VerifyError> {
         let manifest_path = dir.join(MANIFEST_FILE);
-        let file =
-            std::fs::File::open(&manifest_path).map_err(|e| VerifyError::Io { path: manifest_path.display().to_string(), message: e.to_string() })?;
-        let mut bytes = Vec::new();
-        file.take((MAX_MANIFEST_BYTES as u64).saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|e| VerifyError::Io { path: manifest_path.display().to_string(), message: e.to_string() })?;
+        let bytes = lcc_readcap::read(&manifest_path, MAX_MANIFEST_BYTES as u64).map_err(|e| match e {
+            lcc_readcap::ReadError::TooLarge(n) => VerifyError::Manifest(ManifestError::TooLarge(usize::try_from(n).unwrap_or(usize::MAX))),
+            e => VerifyError::Io { path: manifest_path.display().to_string(), message: e.to_string() },
+        })?;
         Ok(Self::parse(&bytes)?)
     }
 

@@ -139,7 +139,7 @@ Feeds [target-app-parity.md](target-app-parity.md); shortfalls ranked in [gaps.m
 - **Measured colour error:**
   - vs camera JPEG: Sony 81/87 accepted, median ΔE 5.1 (rejected neutral fallback: ΔE 18.5, ΔL\* −11, chroma ×0.39); RW2 140/174 median 5.0; NEF 13/13 2.9–7.8; RAF 23/24 (pooled X-H2S 1.62, X-T4 2.34); SRW 2.2–7.6.
   - vs Lightroom: Sony DRO median ΔE76 7.5 → 3.3; Olympus E-1 ΔE00 11.25 → 8.30; ProRAW w/ gain map ΔE00 19. 33 open raw-colour user issues.
-- **Lens profiles:** 0 bundled LCPs (3,635 Adobe). In-file opcodes: DNG opcodes; RW2 distortion (79 photos, 13 bodies, 11 lenses); Sony `0x7037` distortion on ILCE-7RM4A (2 lenses), ILCE-7CR (3 lenses, full-frame 3:2 Auto), ILCE-7RM6 (3 lenses, 54 photos), ZV-E10 (0.64 px worst); Nikon `0xc7d5` distortion on 13 Z bodies, on by default (FTZ ≤ 0.2 px, Z 0.5–1.5 px, wide Z ends up to ~22 px). Maker-note vignetting/CA not applied; manual sliders work.
+- **Lens profiles:** 0 bundled LCPs (3,635 Adobe). In-file opcodes: DNG opcodes; RW2 distortion (79 photos, 13 bodies, 11 lenses); Sony `0x7037` distortion on ILCE-7RM4A (2 lenses), ILCE-7CR (3 lenses, full-frame 3:2 Auto), ILCE-7RM6 (3 lenses, 54 photos), ZV-E10 (0.64 px worst); Nikon `0xc7d5` distortion on 14 Z bodies, on by default (FTZ ≤ 0.2 px, Z 0.5–1.5 px, wide Z ends up to ~22 px). Maker-note vignetting/CA not applied; manual sliders work.
 
 ## Scores & Remaining Work
 

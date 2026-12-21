@@ -703,7 +703,7 @@ fn edited_preview_keys(
     const STEP: usize = 4096;
     let mut keys = Vec::new();
     // (a camera is looked up by name once, not once per photo: most of the time this took)
-    let mut relative: std::collections::HashMap<(bool, &str, &str, &str), bool> = std::collections::HashMap::new();
+    let mut relative: std::collections::HashMap<(bool, &str, &str, &str, &str), bool> = std::collections::HashMap::new();
     for (i, p) in photos.iter().enumerate() {
         if i % STEP == 0 {
             if stop() {

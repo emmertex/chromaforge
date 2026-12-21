@@ -35,6 +35,10 @@ impl VideoBackend for Mock {
     fn can_play_audio(&self, path: &Path) -> bool {
         path.to_string_lossy().contains("sound")
     }
+    /// A clip named `vfr` has frames at irregular times; any other is constant-rate (no list).
+    fn frame_times(&self, path: &Path) -> Result<Arc<[f64]>, String> {
+        if path.to_string_lossy().contains("vfr") { Ok(VFR_TIMES.into()) } else { Err("no frame list".into()) }
+    }
     fn frame_at(&self, _: &Path, t: f64, _: Option<u32>) -> Result<FrameImage, String> {
         self.frames.lock().unwrap().push(t);
         if let Some(a) = self.activity.lock().unwrap().as_ref() {
@@ -44,6 +48,9 @@ impl VideoBackend for Mock {
         Ok(FrameImage::filled(8, 6, [v, 0.5, 1.0 - v]))
     }
 }
+
+/// The frames of the variable-rate test clip (`vfr.mp4`, 10 s, nominally 25 fps).
+const VFR_TIMES: [f64; 6] = [0.0, 0.5, 0.6, 2.0, 2.04, 7.0];
 
 /// A session with clip 900 (and photo 901) active, a mock backend and a clock the test sets (ms).
 fn session(dir: &Path) -> (Session, Arc<AtomicU64>) {
@@ -435,4 +442,69 @@ fn presets_paste_and_sync_keep_only_video_controls() {
     s.execute("develop.sync", &json!({})).unwrap();
     assert_eq!(s.develop_of(clip).unwrap().effects.clarity, 0.0);
     assert_eq!(s.develop_of(PhotoId(901)).unwrap().effects.clarity, 25.0);
+}
+
+#[test]
+fn a_variable_rate_clip_steps_and_snaps_by_its_own_frames() {
+    let dir = tmp("variable-rate");
+    let (mut s, _) = session(&dir);
+    let clip = dir.join("vfr.mp4").to_string_lossy().to_string();
+    let mut p = Photo::new(PhotoId(902), Source::File { path: clip }, "vfr.mp4", "MP4", 8, 6, "");
+    p.kind = MediaKind::Video;
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    select(&mut s, 902);
+    let at = |v: &Value| v["current"].as_f64().unwrap();
+    // a seek lands on the start of the frame shown there; at 25 fps 0.55 would be 0.52 and 2.03 would be 2.0
+    for (ask, frame_at, index) in [(0.55, 0.5, 1.0), (0.6, 0.6, 2.0), (1.99, 0.6, 2.0), (2.03, 2.0, 3.0), (2.04, 2.04, 4.0), (9.0, 7.0, 5.0)] {
+        let v = run(&mut s, "video.seek", json!({"time": ask}));
+        assert!(approx(&v["current"], frame_at), "seek {ask}: {v}");
+        assert_eq!(v["frame"].as_f64(), Some(index), "seek {ask}: {v}");
+    }
+    // stepping moves from frame to frame, over the gaps, and stops at both ends
+    run(&mut s, "video.seek", json!({"time": 0.0}));
+    let mut seen = vec![0.0];
+    for _ in 0..7 {
+        seen.push(at(&run(&mut s, "video.stepFrame", json!({}))));
+    }
+    assert_eq!(seen, [0.0, 0.5, 0.6, 2.0, 2.04, 7.0, 7.0, 7.0]);
+    assert_eq!(at(&run(&mut s, "video.stepFrame", json!({"delta": -2}))), 2.0);
+    assert_eq!(at(&run(&mut s, "video.stepFrame", json!({"delta": -100}))), 0.0);
+    assert_eq!(at(&run(&mut s, "video.stepFrame", json!({"delta": 3}))), 2.0);
+    // the poster snaps to a frame of the list too
+    run(&mut s, "video.setPoster", json!({"time": 0.55}));
+    assert_eq!(s.catalog.photo(PhotoId(902)).unwrap().video.as_ref().unwrap().poster_time, Some(0.5));
+    // a clip without a list keeps stepping at its constant rate (900: 25 fps)
+    select(&mut s, 900);
+    run(&mut s, "video.seek", json!({"time": 0.55}));
+    let v = run(&mut s, "video.stepFrame", json!({}));
+    assert!(approx(&v["current"], 0.56), "{v}");
+}
+
+#[test]
+fn frame_grids_are_total_over_hostile_input() {
+    use super::player::Grid;
+    let times: std::sync::Arc<[f64]> = std::sync::Arc::from(vec![0.5, 1.0]);
+    for g in [
+        Grid::Rate(25.0),
+        Grid::Rate(0.0),
+        Grid::Rate(f64::NAN),
+        Grid::Rate(-1.0),
+        Grid::Rate(f64::INFINITY),
+        Grid::Times(times),
+        Grid::Times(Vec::new().into()),
+    ] {
+        for t in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 0.7, 1e300, f64::MAX] {
+            let _ = (g.snap(t), g.index(t), g.known());
+        }
+        for i in [i64::MIN, -1, 0, 1, 5, i64::MAX] {
+            let _ = g.time_of(i);
+        }
+    }
+    // before the first frame of a list nothing snaps; an empty list is the constant rate
+    let g = Grid::new(Some(vec![0.5, 1.0].into()), 25.0);
+    assert_eq!((g.snap(0.2), g.snap(0.5), g.snap(0.99), g.snap(5.0)), (0.2, 0.5, 0.5, 1.0));
+    assert_eq!(Grid::new(Some(Vec::new().into()), 25.0), Grid::Rate(25.0));
+    // the rate grid at its boundary: frame n at n / fps, a hair of tolerance below it
+    let g = Grid::Rate(25.0);
+    assert_eq!((g.index(0.04), g.index(0.04 - 1e-9), g.index(0.0399)), (1, 1, 0));
 }

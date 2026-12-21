@@ -6,6 +6,7 @@
 //!   ([`sample`]: Lanczos-3 held to its neighbours' range).
 //! - Blur ([`blur`]): separable Gaussian via repeated box filters (O(1) per pixel in the radius).
 //! - Morphology ([`morph`]): square min / max filters (van Herk / Gil-Werman, O(1) per pixel in the radius).
+//! - Output sharpening ([`sharpen`]): the one luma-only unsharp mask every export uses, whole-image or banded.
 //! - [`Histogram`] of display-encoded RGB, luminance and chroma.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -16,8 +17,13 @@ pub mod histogram;
 pub mod morph;
 pub mod resample;
 pub mod sample;
+pub mod sharpen;
 
 pub use coverage::Coverage;
+pub use sharpen::{
+    MAX_SHARPEN_SIGMA, MIN_SHARPEN_SIGMA, SHARPEN_BAND_PIXELS, SHARPEN_BYTES_PER_PIXEL, SHARPEN_OVERSHOOT, SRGB_LUMA, SharpenMedium, SharpenStrength,
+    sharpen_rgba8_in_place, sharpen_working_bytes, unsharp_luma,
+};
 
 /// The largest finite half float, 65504: the brightest a half-float file or an EXR can say, and what the rules below bound
 /// a sample to. (`half::f16::MAX`, pinned equal to it in the tests of the crates that depend on `half`.)

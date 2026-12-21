@@ -1,6 +1,6 @@
 # Nikon embedded distortion corrections
 
-Reads raw SubIFD tag `0xc7d5` (`NikonNEFInfo`) into an `OpcodeList3` `WarpRectilinear` for validated bodies: Z 30, Z 5, Z 50, Z 6, Z 6II (`NIKON Z 6_2`), Z 7, Z 7II (`NIKON Z 7_2`), Z 8, Z 9, Z f, Z fc, Z6III (`NIKON Z6_3`) and ZR (the full 3:2 image area only). Z50II and Z5II are not listed: no files were available to check them.
+Reads raw SubIFD tag `0xc7d5` (`NikonNEFInfo`) into an `OpcodeList3` `WarpRectilinear` for validated bodies: Z 30, Z 5, Z 50, Z 6, Z 6II (`NIKON Z 6_2`), Z 7, Z 7II (`NIKON Z 7_2`), Z 8, Z 9, Z f, Z fc, Z5II (`NIKON Z5_2`), Z6III (`NIKON Z6_3`) and ZR (the full 3:2 image area only). Z50II is not listed: no files were available to check it.
 
 - **Scope:** Distortion only (`0x0006` vignetting and `0x0007` lateral CA unused).
 - **Default state:** Import starts a photo from these bodies with the correction on, since the camera corrects its own JPEGs and Lightroom Classic applies the built-in profile whatever its checkbox says. The record keeps this as `EmbeddedLens::on_by_default` (catalog format 32). Nothing else turns it on: a photo already in a library keeps its setting and its default through decode and Reload. A catalog import's photo whose original is not read yet (and a raw that can't be decoded yet) gets a stand-in record with no geometry, so its settings, History, snapshots and Reset have the correction from the start. The first read of the raw (Reload, Read Originals, a lens refresh or a decode) replaces it. If the file has no camera correction that starts on, the record loses its default and the switch is cleared in the current settings, History, Versions and the Before view; a lens the user picked leaves both as they are. No stand-in is given where something else turns the switch on (Lightroom's setting, a sidecar, or a default preset on a photo without develop settings). The camera is known from the file, or from the Lightroom catalog's `AgInternedExifCameraModel`. An Adobe "off" (`LensProfileEnable = 0`) is ignored for these photos; this app's own sidecars are applied as written. A DX crop on a full-frame body is read but does not start on (never checked against a camera JPEG), nor does a frame whose file states a smaller image area that can't be matched to the stored one.
@@ -69,6 +69,8 @@ One or two frames per body, rendered with the correction off and on and matched 
 | Z f | Tamron 35-150mm | 150 mm | 74 px | 2 / 2 px |
 | Z fc | Z DX 16-50mm | 25 mm | 76 px | 4 / 7 px |
 | Z fc | Z DX 16-50mm | 50 mm | 52 px | 2 / 3 px |
+| Z5II | Z 24-120mm f/4 S | 53 mm | 71 px | 4 / 6 px |
+| Z5II | Z 24-120mm f/4 S | 120 mm | 84 px | 2 / 3 px |
 | Z6III | Z 24-120mm f/4 S | 52 mm | 70 px | 3 / 4 px |
 | ZR | Z 14-30mm f/4 S | 14 mm | 58 px | 2 / 7 px |
 

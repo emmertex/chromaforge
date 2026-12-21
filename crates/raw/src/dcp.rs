@@ -539,14 +539,25 @@ pub fn resolve_camera(choice: &str, camera: &str) -> Option<Arc<Dcp>> {
 /// [`resolve_camera`] for a file that does (`own_matrix`) or doesn't carry colour matrices of its own
 /// ([`resolve_file`]).
 pub fn resolve_camera_file(choice: &str, camera: &str, own_matrix: bool) -> Option<Arc<Dcp>> {
+    resolve_camera_lens_file(choice, camera, None, own_matrix)
+}
+
+/// [`resolve_camera`] for a photo taken with `lens` (its Exif lens model), the way the decoder resolves its profile
+/// ([`resolve_lens`]): a lens's own calibration serves only a photo taken with it.
+pub fn resolve_camera_lens(choice: &str, camera: &str, lens: Option<&str>) -> Option<Arc<Dcp>> {
+    resolve_camera_lens_file(choice, camera, lens, false)
+}
+
+/// [`resolve_camera_file`] for a photo taken with `lens`.
+pub fn resolve_camera_lens_file(choice: &str, camera: &str, lens: Option<&str>, own_matrix: bool) -> Option<Arc<Dcp>> {
     let words: Vec<&str> = camera.split_whitespace().collect();
     if words.is_empty() {
         return None;
     }
     (1..words.len())
         .filter_map(|i| words.split_at_checked(i))
-        .find_map(|(make, model)| resolve_file(choice, Some(&make.join(" ")), &model.join(" "), None, own_matrix))
-        .or_else(|| resolve_file(choice, None, camera, None, own_matrix))
+        .find_map(|(make, model)| resolve_file(choice, Some(&make.join(" ")), &model.join(" "), lens, own_matrix))
+        .or_else(|| resolve_file(choice, None, camera, lens, own_matrix))
 }
 
 /// Write `dcp` as a `.dcp` file (little-endian, `IIRC`): `UniqueCameraModel`, the colour and forward matrices with

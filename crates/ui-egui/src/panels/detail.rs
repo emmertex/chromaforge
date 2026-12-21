@@ -1624,8 +1624,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     // (nor while a cell on screen waits for its first picture: those come before anything bigger;
     // nor while the user's own work runs, an export above all)
     // (nor while the photographer paints: only the photo on screen renders, OneSlips NOTES-1028 note 29)
+    // (nor while Auto Sync carries edits to the photos around: they are prepared once the edits pause)
     if !interacting
         && !app.paint_hold
+        && !app.sync_hold
         && !app.renderer.is_pending(Slot::Main)
         && app.renderer.textures.get(&Slot::Main).is_some_and(|t| t.photo == id)
         && !app.pictures_busy(app.renderer.frame())
@@ -1759,7 +1761,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         let q = cheapest_first(app, id, q, want.max(8), !crop_tool, settling);
         app.renderer.request_quick(Slot::Preview, q, 110);
     }
-    if !interacting && let Some(i) = here {
+    if !interacting
+        && !app.sync_hold
+        && let Some(i) = here
+    {
         look_ahead(app, &ids, i, want.max(8), !crop_tool);
     }
     // (held \ peeks only while the main window has the keys: not behind a window that waits over
@@ -2250,7 +2255,9 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     if !guided && !matches!(right, RightPanel::Crop | RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye) {
         general_cursor(app, ui, &resp, img_rect, main_area);
     }
-    if !navigating {
+    // (the White Balance Selector's wheel steps its sample size, not the view: its loupe is drawn on those frames too,
+    // so the grid shows the new size at once instead of vanishing for a frame on each notch)
+    if !navigating || app.ui.tool == "wbPicker" {
         match right {
             RightPanel::Crop => crop_overlay(app, ui, &resp, &map, &frame, &d, id),
             // the Transform section's Guided Upright: the guides over the Edit panel, no crop box
@@ -7704,7 +7711,10 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                 };
                 let resp = ui.interact(cr, egui::Id::new(("film", id.0)), sense);
                 // asked for first: a failure left by an earlier request is not this tile's verdict once a new one is on its way
-                super::grid::request_thumb(app, *id, thumb_px, 8);
+                // (the tiles drawn ahead of the scroll wait while Auto Sync changes their photos)
+                if local.intersects(vp) || !super::grid::synced_hold(app, *id) {
+                    super::grid::request_thumb(app, *id, thumb_px, 8);
+                }
                 if local.intersects(vp) {
                     super::grid::note_cell(app, *id);
                 }
@@ -7810,6 +7820,8 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                         }
                     }
                 }
+                // the original is missing: a badge saying so, and where the photo was last seen
+                crate::auto_locate::badge(app, ui, *id, picture);
                 if resp.clicked() {
                     let m = ui.input(|i| i.modifiers);
                     let compare = app.ui.view == crate::state::ViewMode::Compare;
@@ -7825,7 +7837,10 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                     } else {
                         // on the picture: the active photo changes, the set stays; on the frame: this photo alone
                         let on_picture = resp.interact_pointer_pos().is_none_or(|at| picture.contains(at));
-                        app.run("library.select", json!({"ids": [id.0], "mode": super::grid::click_mode(m, on_picture)}))
+                        app.run(
+                            "library.select",
+                            json!({"ids": [id.0], "mode": super::grid::click_mode(m, on_picture || app.session.selection.active == Some(*id))}),
+                        )
                     };
                     if compare && let Err(e) = r {
                         app.toast_error(ui.ctx(), e);
@@ -7844,6 +7859,12 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                 // the same photo actions as the grid and loupe (Restore / Delete Permanently in Recently Deleted)
                 super::compare::activate_on_right_click(app, &resp, *id);
                 crate::widgets::context_menu(&resp, |ui| super::grid::context_menu(app, ui, *id));
+            }
+            // the empty space after the last photo clears the selection and the active photo; the gaps between the cells, above
+            // and below them have no click handler, so a stray click there keeps a culling selection
+            let after = Rect::from_min_max(pos2(area.right(), area.top()), pos2(r.right(), area.bottom()));
+            if after.width() > 0.5 && ui.interact(after, egui::Id::new("film-after-last"), Sense::click()).clicked() {
+                let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
             }
         },
     );

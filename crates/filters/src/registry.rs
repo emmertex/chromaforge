@@ -81,12 +81,20 @@ impl Registry {
     /// Installs every `*.wasm` directly in `dir` (not recursive), in file-name order. A bad module
     /// is reported and skipped; the others still load.
     pub fn load_folder(&self, dir: &std::path::Path) -> Result<FolderReport> {
-        let rd = std::fs::read_dir(dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
-        let mut files: Vec<std::path::PathBuf> =
-            rd.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wasm"))).collect();
-        files.sort();
-        files.truncate(1000);
+        let listing = lcc_readcap::list_dir_capped(dir, MAX_FOLDER_ENTRIES).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
         let mut report = FolderReport::default();
+        if listing.truncated {
+            report.failed.push((dir.display().to_string(), format!("more than {MAX_FOLDER_ENTRIES} entries: the rest were not looked at")));
+        }
+        let mut files: Vec<std::path::PathBuf> =
+            listing.entries.iter().map(std::fs::DirEntry::path).filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("wasm"))).collect();
+        files.sort();
+        if files.len() > MAX_MODULES {
+            report
+                .failed
+                .push((dir.display().to_string(), format!("{} modules: only the first {MAX_MODULES} by file name were loaded", files.len())));
+            files.truncate(MAX_MODULES);
+        }
         for f in files {
             match self.install_path(&f) {
                 Ok(p) => report.loaded.push(p.id().to_string()),
@@ -97,18 +105,51 @@ impl Registry {
     }
 }
 
+/// Most entries of a modules folder that are looked at (the `.wasm` files among them are then limited to [`MAX_MODULES`]).
+const MAX_FOLDER_ENTRIES: usize = 100_000;
+/// Most modules loaded from a folder.
+const MAX_MODULES: usize = 1000;
+
 fn load_file(path: &std::path::Path, limits: &Limits) -> Result<Filter> {
-    use std::io::Read;
-    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-    let meta = std::fs::metadata(path).map_err(io)?;
-    if !meta.is_file() {
-        return Err(Error::Io(format!("{} is not a file", path.display())));
-    }
-    if meta.len() > limits.max_module_bytes as u64 {
-        return Err(Error::Module(format!("{} is {} bytes (limit {})", path.display(), meta.len(), limits.max_module_bytes)));
-    }
-    let f = std::fs::File::open(path).map_err(io)?;
-    let mut bytes = Vec::new();
-    f.take(limits.max_module_bytes as u64 + 1).read_to_end(&mut bytes).map_err(io)?;
+    // (a FIFO or a device named `.wasm` is not opened, and a file that grew past the limit is refused, not cut)
+    let bytes = lcc_readcap::read(path, limits.max_module_bytes as u64).map_err(|e| match e {
+        lcc_readcap::ReadError::NotAFile => Error::Io(format!("{} is not a file", path.display())),
+        lcc_readcap::ReadError::TooLarge(n) => Error::Module(format!("{} is {} bytes (limit {})", path.display(), n, limits.max_module_bytes)),
+        lcc_readcap::ReadError::Io(e) => Error::Io(format!("{}: {e}", path.display())),
+    })?;
     Ok(Filter::load(&bytes, limits.clone())?.with_source(path.display().to_string()))
+}
+
+#[cfg(test)]
+mod tests_hostile_reads {
+    use super::*;
+
+    #[test]
+    fn a_fifo_named_wasm_is_refused_without_being_opened_and_the_folder_still_loads() {
+        let dir = lcc_testkit::TempDir::new("lc-filters-fifo");
+        let fifo = dir.join("pipe.wasm");
+        if !lcc_testkit::make_fifo(&fifo) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let (d, f) = (dir.to_path_buf(), fifo.clone());
+        let (one, report) =
+            lcc_testkit::within(10, move || (load_file(&f, &Limits::default()).map(|_| ()), Registry::new(Limits::default()).load_folder(&d)))
+                .expect("a FIFO must not be opened");
+        assert!(matches!(one, Err(Error::Io(ref m)) if m.contains("not a file")), "{one:?}");
+        let report = report.unwrap();
+        assert!(report.loaded.is_empty() && report.failed.len() == 1 && report.failed[0].0.ends_with("pipe.wasm"), "{report:?}");
+    }
+
+    #[test]
+    fn a_module_at_the_size_limit_is_read_and_one_byte_over_is_refused_by_size() {
+        let dir = lcc_testkit::TempDir::new("lc-filters-size");
+        let file = dir.join("big.wasm");
+        let limits = Limits { max_module_bytes: 64, ..Limits::default() };
+        std::fs::write(&file, vec![0u8; 64]).unwrap();
+        // (read whole, then refused as no module: not for its size)
+        assert!(matches!(load_file(&file, &limits), Err(e) if !e.to_string().contains("limit 64")));
+        std::fs::write(&file, vec![0u8; 65]).unwrap();
+        assert!(matches!(load_file(&file, &limits), Err(Error::Module(m)) if m.contains("limit 64")));
+    }
 }
