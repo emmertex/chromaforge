@@ -5644,7 +5644,7 @@ dependencies = [
 
 [[package]]
 name = "lcc-readcap"
-version = "26.50.2"
+version = "26.52.0"
 
 [[package]]
 name = "lcc-scenes"
@@ -5946,7 +5946,7 @@ dependencies = [
 
 [[package]]
 name = "lcc-zipread"
-version = "26.50.2"
+version = "26.52.0"
 dependencies = [
  "crc32fast",
  "miniz_oxide 0.8.9",
