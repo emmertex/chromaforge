@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 # writes CLIP's vision tower as an ONNX model and runs it through ONNX Runtime where the build has it (desktop)
 lcc-onnxrt = { workspace = true }
+# reads the manifest, tokenizer and vocabulary files as plain files up to a size
+lcc-readcap = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -188,8 +188,11 @@ fn scan() -> Vec<Device> {
 pub fn devices_in(parents: &[std::path::PathBuf], extra: Vec<std::path::PathBuf>) -> Vec<Device> {
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
     for parent in parents {
-        if let Ok(rd) = std::fs::read_dir(parent) {
-            let mut v: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+        if let Ok(listing) = lcc_readcap::list_dir_capped(parent, MAX_MOUNT_ENTRIES) {
+            if listing.truncated {
+                log::warn!("devices: {} holds more than {MAX_MOUNT_ENTRIES} entries; the rest are not looked at for a camera card", parent.display());
+            }
+            let mut v: Vec<_> = listing.entries.iter().map(std::fs::DirEntry::path).collect();
             v.sort();
             // the startup disk shows up in /Volumes as a symlink to /
             roots.extend(v.into_iter().filter(|p| !p.is_symlink()));
@@ -216,8 +219,23 @@ pub fn dcim_in(root: &std::path::Path) -> Option<std::path::PathBuf> {
     if cfg!(windows) {
         return None;
     }
-    std::fs::read_dir(root).ok()?.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("DCIM")) && p.is_dir())
+    // (a volume's root may be a network share: a listing of it is limited)
+    let listing = lcc_readcap::list_dir_capped(root, MAX_ROOT_ENTRIES).ok()?;
+    let found =
+        listing.entries.iter().map(std::fs::DirEntry::path).find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("DCIM")) && p.is_dir());
+    if found.is_none() && listing.truncated {
+        log::warn!(
+            "devices: {} holds more than {MAX_ROOT_ENTRIES} entries; a DCIM folder spelled another way past them was not looked for",
+            root.display()
+        );
+    }
+    found
 }
+
+/// Most entries of a mount parent (`/Volumes`, `/media`) that are looked at.
+const MAX_MOUNT_ENTRIES: usize = 4096;
+/// Most entries of a volume's root that are looked at for a `DCIM` folder spelled another way.
+const MAX_ROOT_ENTRIES: usize = 10_000;
 
 #[cfg(test)]
 mod tests {

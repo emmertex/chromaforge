@@ -4939,6 +4939,8 @@ dependencies = [
  "half",
  "lcc-brand",
  "lcc-raster",
+ "lcc-readcap",
+ "lcc-testkit",
  "lcc-zipread",
  "miniz_oxide 0.8.9",
  "proptest",
@@ -5085,6 +5087,7 @@ version = "26.50.2"
 dependencies = [
  "lcc-brand",
  "lcc-onnxrt",
+ "lcc-readcap",
  "lcc-testkit",
  "log",
  "matrixmultiply",
@@ -5120,6 +5123,8 @@ dependencies = [
 name = "lcc-filters"
 version = "26.50.2"
 dependencies = [
+ "lcc-readcap",
+ "lcc-testkit",
  "rayon",
  "serde",
  "serde_json",
@@ -5154,6 +5159,7 @@ dependencies = [
  "lcc-net",
  "lcc-onnxrt",
  "lcc-raster",
+ "lcc-readcap",
  "lcc-testkit",
  "log",
  "miniz_oxide 0.8.9",
@@ -5173,6 +5179,8 @@ dependencies = [
  "lcc-fuzzkit",
  "lcc-meta",
  "lcc-net",
+ "lcc-readcap",
+ "lcc-testkit",
  "lcc-zipread",
  "log",
  "serde",
@@ -5277,6 +5285,7 @@ version = "26.50.2"
 dependencies = [
  "candle-core",
  "lcc-onnxrt",
+ "lcc-readcap",
  "lcc-testkit",
  "log",
  "png 0.18.1",
@@ -5301,6 +5310,8 @@ version = "26.50.2"
 dependencies = [
  "lcc-develop",
  "lcc-geom",
+ "lcc-readcap",
+ "lcc-testkit",
  "quick-xml",
 ]
 
@@ -5373,6 +5384,7 @@ dependencies = [
  "candle-core",
  "lcc-brand",
  "lcc-onnxrt",
+ "lcc-readcap",
  "lcc-testkit",
  "log",
  "serde",
@@ -5408,6 +5420,7 @@ version = "26.50.2"
 dependencies = [
  "half",
  "lcc-brand",
+ "lcc-readcap",
  "lcc-testkit",
  "log",
  "ort",
@@ -5452,6 +5465,7 @@ dependencies = [
  "hkdf 0.12.4",
  "lcc-brand",
  "lcc-fuzzkit",
+ "lcc-readcap",
  "lcc-testkit",
  "log",
  "nix",

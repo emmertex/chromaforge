@@ -2,8 +2,9 @@
 //!
 //! `metadata().len()` then `fs::read` is not a cap: a FIFO, a device or a `/proc` file reports 0 bytes, so opening a FIFO
 //! hangs the caller and reading `/dev/zero` grows until the process aborts; and a file that grows between the check and
-//! the read is read whole. Every place the app reads a file it did not write itself, or must not trust, goes through
-//! here instead:
+//! the read is read whole. The places the app reads a file it did not write itself, or must not trust, go through
+//! here instead (a few stay as they are, each where it says why: a file read in pieces by a program's own library, `/proc`,
+//! a user's model streamed through a hash):
 //!
 //! - the name must be a **plain file** (not a folder, FIFO, device or socket) when looked at, and the file opened must
 //!   still be a plain file (and, where a link is refused, the very file that was looked at: a swap between the look and
@@ -45,6 +46,18 @@ impl std::fmt::Display for ReadError {
 }
 
 impl std::error::Error for ReadError {}
+
+/// The error as an `io::Error` for a caller whose own error type is that (a refused name or a file past the cap has no OS
+/// error of its own: its kind is `InvalidInput`, and its message says which).
+impl From<ReadError> for io::Error {
+    fn from(e: ReadError) -> Self {
+        match e {
+            ReadError::Io(e) => e,
+            ReadError::NotAFile => io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"),
+            ReadError::TooLarge(n) => io::Error::new(io::ErrorKind::InvalidInput, format!("{n} bytes is too large")),
+        }
+    }
+}
 
 impl From<io::Error> for ReadError {
     fn from(e: io::Error) -> Self {

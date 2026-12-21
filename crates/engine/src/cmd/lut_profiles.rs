@@ -157,6 +157,8 @@ fn cube_files(paths: &[String]) -> (Vec<(String, String, Option<String>)>, Vec<V
                     continue;
                 }
             };
+            // (a zip that cannot be read adds no row here: the Import Presets & Profiles flow sends every zip to this import, to the
+            // camera profile import and to the preset import, and the preset import says why)
             for (inner, data) in crate::preset_import::read_zip(&b).unwrap_or_default() {
                 let text = String::from_utf8_lossy(&data);
                 if inner.to_ascii_lowercase().ends_with(".xmp") && crate::xmp_look::is_look(&text) {

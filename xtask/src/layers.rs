@@ -132,8 +132,10 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["brand", "tiff"],
     &["brand", "sysmem"],
     &["brand", "diag"],
-    // the recorder reads its own files up to a cap
+    // the recorder, the model runtime and the pairing file read their own files up to a cap
     &["readcap", "diag"],
+    &["readcap", "onnxrt"],
+    &["readcap", "peer"],
     // the model downloader is a layer over the one HTTP stack
     &["brand", "net", "fetch"],
     &["brand", "onnxrt"],

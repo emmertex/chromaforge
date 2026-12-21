@@ -32,6 +32,35 @@ pub const MAX_ZIP_ENTRY: usize = 256 << 20;
 /// The most a whole preset zip may hold unpacked.
 pub const MAX_ZIP_TOTAL: usize = 1 << 30;
 
+thread_local! {
+    /// Why the last archive [`read_zip_noting`] was given could not be read (on this thread, until the next call).
+    static UNREADABLE_ZIP: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [`read_zip`] for a parser that answers "not mine" (`None`) for what it cannot read: the reason an archive could not be
+/// read is kept on this thread for the importer that called the parser, so it can say why instead of "not a preset" (and
+/// without unpacking the archive a second time to find out). Call [`forget_unreadable_zip`] before the parser and
+/// [`take_unreadable_zip`] after it.
+pub(crate) fn read_zip_noting(bytes: &[u8]) -> Option<Vec<(String, Vec<u8>)>> {
+    match read_zip(bytes) {
+        Ok(entries) => Some(entries),
+        Err(why) => {
+            UNREADABLE_ZIP.with(|w| *w.borrow_mut() = Some(why));
+            None
+        }
+    }
+}
+
+/// Forget what [`read_zip_noting`] kept (before a parser runs on a new file).
+pub(crate) fn forget_unreadable_zip() {
+    UNREADABLE_ZIP.with(|w| *w.borrow_mut() = None);
+}
+
+/// What [`read_zip_noting`] kept since [`forget_unreadable_zip`]: why the archive the parser was given could not be read.
+pub(crate) fn take_unreadable_zip() -> Option<String> {
+    UNREADABLE_ZIP.with(|w| w.borrow_mut().take())
+}
+
 /// The files of a zip archive: (path inside the archive, bytes). Stored and deflated entries;
 /// directories, macOS resource forks and hidden files are skipped. An entry that unpacks past
 /// [`MAX_ZIP_ENTRY`], or an archive past [`MAX_ZIP_TOTAL`], is an error (a zip bomb would make
@@ -961,5 +990,29 @@ text]], z = ZSTR "loc" }"#,
         let d = s.develop_of(id).unwrap();
         assert_eq!((d.light.exposure, d.light.contrast), (0.35, -20.0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests_hostile_reads {
+    use super::*;
+
+    #[test]
+    fn an_archive_that_cannot_be_read_leaves_its_reason_for_the_importer_and_one_that_reads_leaves_none() {
+        let good = lcc_zipread::fixtures::zip(&[("a.txt", b"hello", false)]);
+        let bad = b"PK\x03\x04 this is not a zip".to_vec();
+        forget_unreadable_zip();
+        assert!(read_zip_noting(&good).is_some());
+        assert_eq!(take_unreadable_zip(), None, "a zip that reads");
+        assert!(read_zip_noting(&bad).is_none());
+        assert!(take_unreadable_zip().is_some_and(|why| !why.is_empty()), "a damaged zip says why");
+        assert_eq!(take_unreadable_zip(), None, "taken once");
+        // a reason is kept until it is taken or forgotten: importers forget before each file
+        assert!(read_zip_noting(&bad).is_none());
+        assert!(read_zip_noting(&good).is_some());
+        assert!(take_unreadable_zip().is_some(), "a later good read does not erase it");
+        assert!(read_zip_noting(&bad).is_none());
+        forget_unreadable_zip();
+        assert_eq!(take_unreadable_zip(), None, "forgotten");
     }
 }

@@ -102,14 +102,15 @@ fn settings_path(models_dir: &Path) -> PathBuf {
 }
 
 fn read_settings(models_dir: &Path) -> KeywordSettings {
-    use std::io::Read;
-    let Ok(f) = std::fs::File::open(settings_path(models_dir)) else {
-        return KeywordSettings::default();
+    let bytes = match lcc_readcap::read(&settings_path(models_dir), MAX_SETTINGS_BYTES) {
+        Ok(b) => b,
+        // (no file is no settings; one that is not a plain file, or too large, is not read, and says so)
+        Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return KeywordSettings::default(),
+        Err(e) => {
+            log::warn!("ml: {} is not used: {e}", settings_path(models_dir).display());
+            return KeywordSettings::default();
+        }
     };
-    let mut bytes = Vec::new();
-    if f.take(MAX_SETTINGS_BYTES).read_to_end(&mut bytes).is_err() {
-        return KeywordSettings::default();
-    }
     match serde_json::from_slice::<KeywordSettings>(&bytes) {
         Ok(s) => sanitized(s),
         Err(e) => {
@@ -620,5 +621,37 @@ mod tests {
         assert_eq!(r["written"].as_array().map(Vec::len), Some(1), "{r}");
         assert_eq!(std::fs::read_to_string(&theirs_path).unwrap(), theirs, "left as the other app saved it");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_keyword_settings_file_that_is_a_fifo_or_too_large_is_not_used() {
+        let dir = lcc_testkit::TempDir::new("lc-mltags-settings");
+        let file = settings_path(&dir);
+        std::fs::write(&file, vec![b' '; usize::try_from(MAX_SETTINGS_BYTES).unwrap() + 1]).unwrap();
+        let big = serde_json::to_value(read_settings(&dir)).unwrap();
+        assert_eq!(big, serde_json::to_value(KeywordSettings::default()).unwrap(), "past the cap");
+        std::fs::remove_file(&file).unwrap();
+        if !lcc_testkit::make_fifo(&file) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let d = dir.to_path_buf();
+        let got = lcc_testkit::within(10, move || serde_json::to_value(read_settings(&d)).unwrap()).expect("a FIFO must not be opened");
+        assert_eq!(got, serde_json::to_value(KeywordSettings::default()).unwrap());
+    }
+
+    #[test]
+    fn a_settings_file_of_exactly_the_cap_is_used_and_one_byte_more_is_not() {
+        let dir = lcc_testkit::TempDir::new("lc-mltags-cap");
+        let file = settings_path(&dir);
+        let padded = |len: u64| {
+            let mut text = String::from("{\"parent\":\"Zebra\"}");
+            text.push_str(&" ".repeat(usize::try_from(len).unwrap() - text.len()));
+            text
+        };
+        for (len, used) in [(MAX_SETTINGS_BYTES - 1, true), (MAX_SETTINGS_BYTES, true), (MAX_SETTINGS_BYTES + 1, false)] {
+            std::fs::write(&file, padded(len)).unwrap();
+            assert_eq!(read_settings(&dir).parent == "Zebra", used, "{len} bytes");
+        }
     }
 }

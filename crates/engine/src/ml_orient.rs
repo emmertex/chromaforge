@@ -143,11 +143,7 @@ fn fitted_head_path(models_dir: &std::path::Path, model_id: &str) -> PathBuf {
 }
 
 fn read_capped(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut bytes = Vec::new();
-    f.take(orient::MAX_HEAD_BYTES + 1).read_to_end(&mut bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(bytes)
+    lcc_readcap::read(path, orient::MAX_HEAD_BYTES).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn verdict_json(f: &Found, applied: bool, not_applied: Option<NotApplied>) -> Value {
@@ -1131,5 +1127,21 @@ mod tests {
         assert_eq!(pump["orientFitDone"]["cancelled"], true, "{pump}");
         assert!(!s.ml.orient.busy());
         assert!(!fitted_head_path(&models, "test-clip").exists());
+    }
+
+    #[test]
+    fn a_fitted_orientation_file_is_refused_past_its_cap_and_a_fifo_is_not_opened() {
+        let dir = lcc_testkit::TempDir::new("lc-mlorient-head");
+        let file = dir.join("orientation-x.json");
+        std::fs::write(&file, vec![b' '; usize::try_from(orient::MAX_HEAD_BYTES).unwrap()]).unwrap();
+        assert_eq!(read_capped(&file).unwrap().len() as u64, orient::MAX_HEAD_BYTES, "at the cap");
+        std::fs::write(&file, vec![b' '; usize::try_from(orient::MAX_HEAD_BYTES).unwrap() + 1]).unwrap();
+        assert!(read_capped(&file).is_err(), "one over");
+        std::fs::remove_file(&file).unwrap();
+        if !lcc_testkit::make_fifo(&file) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        assert!(lcc_testkit::within(10, move || read_capped(&file).map(|_| ())).expect("a FIFO must not be opened").is_err());
     }
 }
