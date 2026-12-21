@@ -835,7 +835,8 @@ fn detail_body(app: &mut LccApp, ui: &mut egui::Ui, cx: &Cx, d: &DevelopSettings
     }
     // under "Noise Reduction", as in Lightroom Classic: Luminance, Detail, Contrast, Color, …
     card_group(ui, "Noise Reduction", true, |ui| {
-        for c in ["detail.nrLuminance", "detail.nrDetail", "detail.nrContrast", "detail.nrColor", "detail.nrColorDetail", "detail.nrColorSmoothness"] {
+        for c in ["detail.nrLuminance", "detail.nrDetail", "detail.nrContrast", "detail.nrColor", "detail.nrColorDetail", "detail.nrColorSmoothness"]
+        {
             if c == "detail.nrColor" {
                 set_break(ui);
             }
