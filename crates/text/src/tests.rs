@@ -130,6 +130,143 @@ fn hostile_sizes_do_not_panic() {
     let _ = render(&mut e, &point("x", 12.0), f64::NAN, f64::INFINITY);
 }
 
+/// Text whose ink rectangle would need gigabytes of working memory is refused with a typed reason
+/// (not silently blank, not an allocation abort), and the clipped form draws just the wanted part.
+#[test]
+fn oversized_text_is_refused_not_blank_and_clipping_still_draws() {
+    use crate::render::{Refusal, rasterize_clipped};
+    let mut e = TextEngine::new();
+    // 30000 px glyphs: a ~30000 x 30000 px raster, 18 GB at 20 B/px
+    let huge = point("H", 30_000.0);
+    let (layout, r) = render(&mut e, &huge, 100.0, 40_000.0);
+    assert_eq!(r.refused, Some(Refusal::TooLarge));
+    assert!(r.rgba.is_empty() && r.width == 0 && r.height == 0);
+    // empty text is not a refusal
+    let (_, empty) = render(&mut e, &point("   ", 30_000.0), 0.0, 0.0);
+    assert_eq!(empty.refused, None);
+    // a window onto the huge box draws, and matches the same window of a raster that is big enough to take
+    let xf = Xform([1.0, 0.0, 0.0, 1.0, 100.0, 40_000.0]);
+    let ink = crate::render::ink_rect(&layout, &xf).expect("the H has ink");
+    let clip = [ink[0] + 500, ink[1] + 8_000, ink[0] + 564, ink[1] + 8_048];
+    let part = rasterize_clipped(&layout, &xf, crate::AntiAlias::Smooth, Some(clip));
+    assert_eq!(part.refused, None);
+    assert_eq!(rect(&part), clip);
+    assert!(alpha_sum(&part) > 1.0, "the stem of the H crosses the window");
+    // a window that misses the ink is empty, not refused
+    let miss = rasterize_clipped(&layout, &xf, crate::AntiAlias::Smooth, Some([-500, -500, -400, -400]));
+    assert_eq!((miss.refused, miss.width), (None, 0));
+}
+
+#[test]
+fn clipped_raster_equals_the_same_window_of_the_full_raster() {
+    use crate::render::rasterize_clipped;
+    let mut e = TextEngine::new();
+    let t = styled("Ink gy", CharStyle { size_pt: 40.0, underline: true, ..Default::default() });
+    let xf = Xform([1.0, 0.0, 0.0, 1.0, 10.5, 60.25]);
+    let layout = e.layout(&t, 72.0);
+    let full = crate::render::rasterize(&layout, &xf, crate::AntiAlias::Smooth);
+    let clip = [full.x0 + 7, full.y0 + 3, full.x0 + 40, full.y0 + 31];
+    let part = rasterize_clipped(&layout, &xf, crate::AntiAlias::Smooth, Some(clip));
+    assert_eq!(rect(&part), clip);
+    for y in clip[1]..clip[3] {
+        for x in clip[0]..clip[2] {
+            let a = ((y - full.y0) as usize * full.width + (x - full.x0) as usize) * 4;
+            let b = ((y - part.y0) as usize * part.width + (x - part.x0) as usize) * 4;
+            for k in 0..4 {
+                assert!((full.rgba[a + k] - part.rgba[b + k]).abs() < 1e-4, "pixel {x},{y} channel {k}");
+            }
+        }
+    }
+}
+
+#[test]
+fn run_and_paragraph_lookups_pin_both_sides_of_each_start() {
+    use crate::layout::{index_at, trailing_blank_start};
+    let starts = [0, 3, 3, 7];
+    // at the start, one below, one above; equal starts (a zero-length run) resolve to the last of them
+    let at = |off| index_at(&starts, off);
+    assert_eq!([at(0), at(2), at(3), at(4), at(6), at(7), at(1000)], [0, 0, 2, 2, 2, 3, 3]);
+    assert_eq!(index_at(&[2, 5], 1), 0, "before the first start is the first");
+    assert_eq!(index_at(&[], 5), 0);
+    let ones = |v: &[u8]| trailing_blank_start(v.iter().map(|&b| b == 1));
+    assert_eq!([ones(&[]), ones(&[0]), ones(&[1]), ones(&[0, 1, 1]), ones(&[1, 0, 1]), ones(&[1, 1, 1]), ones(&[1, 1, 0])], [0, 1, 0, 1, 2, 0, 3]);
+}
+
+/// Thousands of runs over many paragraphs (a saved book can have that many manual kerns): the layout
+/// is the same as with one run, so the per-paragraph window onto the runs loses none.
+#[test]
+fn many_runs_across_many_paragraphs_lay_out_like_one_run() {
+    let mut e = TextEngine::new();
+    let text = "Hn\n".repeat(150);
+    let base = CharStyle { size_pt: 20.0, ..Default::default() };
+    let one = e.layout(&styled(&text, base.clone()), 72.0);
+    let runs: Vec<(usize, CharStyle)> = text
+        .chars()
+        .enumerate()
+        .map(|(i, _)| {
+            (
+                1,
+                CharStyle {
+                    color: Color { r: (i % 2) as f32, ..base.color },
+                    caps: if i % 7 == 0 { Caps::SmallCaps } else { Caps::Normal },
+                    ..base.clone()
+                },
+            )
+        })
+        .collect();
+    let many = e.layout(&runs_of(&text, &runs), 72.0);
+    assert_eq!(many.styles.len(), text.len());
+    assert_eq!(many.lines.len(), one.lines.len());
+    assert_eq!(many.glyphs.len(), one.glyphs.len());
+    // small caps change glyph widths only for the lower-case letters; the first letter of each paragraph stays put
+    for (a, b) in many.glyphs.iter().zip(&one.glyphs).step_by(2) {
+        assert!((a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3, "{a:?} vs {b:?}");
+    }
+}
+
+/// The same box in points keeps the same lines at every output dpi (preview, JPEG and PDF disagreed
+/// about a last line within half a pixel of the bottom when the slack was fixed in pixels).
+#[test]
+fn a_box_keeps_the_same_lines_at_every_dpi() {
+    let mut e = TextEngine::new();
+    let base = CharStyle { size_pt: 20.0, ..Default::default() };
+    let dpis = [72.0f32, 96.0, 144.0, 300.0, 600.0];
+    for vertical in [false, true] {
+        let lines_at = |e: &mut TextEngine, dpi: f32, extent_pt: f32| {
+            let k = dpi / 72.0;
+            let shape = if vertical {
+                TextShape::Box { x: -extent_pt * k, y: 0.0, width: extent_pt * k, height: 400.0 * k }
+            } else {
+                TextShape::Box { x: 0.0, y: 0.0, width: 400.0 * k, height: extent_pt * k }
+            };
+            let t = TextLayer {
+                shape,
+                orientation: if vertical { Orientation::Vertical } else { Orientation::Horizontal },
+                ..styled("One\nTwo\nThree\nFour", base.clone())
+            };
+            e.layout(&t, dpi).lines.len()
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut first_full: Vec<f32> = Vec::new();
+        for &dpi in &dpis {
+            let mut first = None;
+            let mut h = 5.0f32;
+            while h < 140.0 {
+                seen.insert(lines_at(&mut e, dpi, h));
+                if first.is_none() && lines_at(&mut e, dpi, h) == 4 {
+                    first = Some(h);
+                }
+                h += 0.05;
+            }
+            first_full.push(first.expect("four lines fit a tall box"));
+        }
+        assert!(seen.len() >= 3, "the sweep crosses several line counts: {seen:?}");
+        // the height at which the fourth line first fits is the same box height in points at every dpi (to the sweep step)
+        let spread = first_full.iter().copied().fold(f32::MIN, f32::max) - first_full.iter().copied().fold(f32::MAX, f32::min);
+        assert!(spread < 0.1, "vertical={vertical}: thresholds in pt differ by dpi: {first_full:?}");
+    }
+}
+
 #[test]
 fn bundled_fonts_cover_latin() {
     let mut e = TextEngine::new();

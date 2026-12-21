@@ -300,6 +300,22 @@ pub fn line_edge(layout: &TextLayout, text: &str, idx: usize, end: bool) -> usiz
     line.map_or(idx, |ln| char_index(text, if end { ln.range.end } else { ln.range.start }))
 }
 
+/// The index of the last entry of `starts` (cumulative run or paragraph starts, ascending) that is at or
+/// before `off`; 0 when `off` precedes them all. A binary search: this runs per character and per cluster.
+pub(crate) fn index_at(starts: &[usize], off: usize) -> usize {
+    starts.partition_point(|&s| s <= off).saturating_sub(1)
+}
+
+/// Where the trailing run of blank slots starts (`len` when the last slot is not blank), in one pass from the end.
+pub(crate) fn trailing_blank_start(blank: impl DoubleEndedIterator<Item = bool> + ExactSizeIterator) -> usize {
+    let len = blank.len();
+    len - blank.rev().take_while(|&b| b).count()
+}
+
+/// How far a line's descent may reach past the box before the line is dropped, in points (scaled to
+/// pixels by the layout's `px_per_pt`), so the same box keeps the same lines at every output dpi.
+pub(crate) const OVERFLOW_SLACK_PT: f32 = 0.5;
+
 const LRM: &str = "\u{200E}";
 const RLM: &str = "\u{200F}";
 pub(crate) const FORCED_LINE_BREAK: char = '\u{3}';
@@ -357,7 +373,7 @@ impl Layouter {
                 Some(s)
             })
             .collect();
-        let style_at = |off: usize| run_starts.iter().rposition(|&s| s <= off).unwrap_or(0);
+        let style_at = |off: usize| index_at(&run_starts, off);
         let para_starts: Vec<usize> = paras
             .iter()
             .scan(0, |a, r| {
@@ -366,7 +382,18 @@ impl Layouter {
                 Some(s)
             })
             .collect();
-        let para_style_at = |off: usize| &paras[para_starts.iter().rposition(|&s| s <= off).unwrap_or(0)].style;
+        let para_style_at = |off: usize| &paras[index_at(&para_starts, off)].style;
+        // Whether the face behind a run has OpenType small caps is a font parse: ask only for runs that
+        // want small caps, once per layout (the styles do not change between paragraphs).
+        let small_caps: Vec<SmallCapsMode> = out
+            .styles
+            .iter()
+            .map(|style| {
+                let has_smcp = style.caps == Caps::SmallCaps
+                    && fonts.selected_face_has_feature(&style.font_family, style.weight, style.italic, Tag::new(b"smcp"));
+                small_caps_mode(style.caps, has_smcp)
+            })
+            .collect();
 
         let text = &t.text;
         let (box_rect, is_box) = match t.shape {
@@ -390,13 +417,6 @@ impl Layouter {
             };
             let mut ptext = String::with_capacity(prefix.len() + content.len());
             ptext.push_str(prefix);
-            let small_caps: Vec<SmallCapsMode> = out
-                .styles
-                .iter()
-                .map(|style| {
-                    small_caps_mode(style.caps, fonts.selected_face_has_feature(&style.font_family, style.weight, style.italic, Tag::new(b"smcp")))
-                })
-                .collect();
             let mut synthetic_small_caps: Vec<(Range<usize>, f32)> = Vec::new();
             for (i, ch) in content.char_indices() {
                 if ch == FORCED_LINE_BREAK {
@@ -423,6 +443,9 @@ impl Layouter {
                 ptext.push(ch);
             }
             let first_style = &out.styles[style_at(prange.start)];
+            // the runs that can overlap this paragraph (the others only cost time on a book with thousands of runs)
+            let runs_from = style_at(prange.start);
+            let runs_end = run_starts.partition_point(|&s| s < content_end).max(runs_from + 1);
             let first_px = first_style.size_pt * k;
             let fallback: Vec<String> = fonts.fallback_stack().map(str::to_string).collect();
             let mut layout: Layout<RunBrush> = {
@@ -435,7 +458,7 @@ impl Layouter {
                 if is_box {
                     b.push_default(StyleProperty::OverflowWrap(parley::style::OverflowWrap::BreakWord));
                 }
-                for (ri, st) in out.styles.iter().enumerate() {
+                for (ri, st) in out.styles.iter().enumerate().take(runs_end).skip(runs_from) {
                     let rs = run_starts[ri];
                     let (a, z) = (rs.max(prange.start), (rs + runs[ri].len).min(content_end));
                     if a >= z {
@@ -484,7 +507,7 @@ impl Layouter {
             // width divided by it (PhotoCraft #5565). Mixed scales break at the largest, so no
             let break_scale = if is_box {
                 let si0 = style_at(prange.start);
-                (0..out.styles.len())
+                (runs_from..runs_end)
                     .filter(|&ri| {
                         let rs = run_starts.get(ri).copied().unwrap_or(0);
                         let end = rs.saturating_add(runs.get(ri).map_or(0, |r| r.len));
@@ -555,7 +578,8 @@ impl Layouter {
                     Some(b) => b + leading + pending_space,
                 };
                 pending_space = 0.0;
-                let overflow = if vertical { baseline + descent > -box_rect.0 + 0.5 } else { baseline + descent > box_rect.1 + box_rect.3 + 0.5 };
+                let slack = OVERFLOW_SLACK_PT * k;
+                let overflow = if vertical { baseline + descent > -box_rect.0 + slack } else { baseline + descent > box_rect.1 + box_rect.3 + slack };
                 if is_box && overflow {
                     stop = true;
                     break;
@@ -597,7 +621,7 @@ impl Layouter {
                 }
                 let mut kern_px: Vec<f32> = vec![0.0; slots.len()];
                 let trailing_growth: f32 =
-                    slots.iter().enumerate().filter(|(j, s)| s.blank && slots[j + 1..].iter().all(|n| n.blank)).map(|(_, s)| s.growth).sum();
+                    slots.get(trailing_blank_start(slots.iter().map(|s| s.blank))..).unwrap_or_default().iter().map(|s| s.growth).sum();
                 for j in 0..slots.len().saturating_sub(1) {
                     let (a, b) = (&slots[j], &slots[j + 1]);
                     if a.start < prefix.len() {
