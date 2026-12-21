@@ -72,7 +72,7 @@ catalog metadata before confirming: stated fields can overwrite catalog values.
 | `ui.toast` | `{text, kind?: message\|error\|action\|sticky, key?, clear?, seconds?, button?, command?, params?}` | Toast control (text ≤500 chars, button ≤40, `seconds` 0.1–600) |
 | `messages.settings` / `notifications.testFire` | `{size?, opacity?, displayMs?, position?, background?}` / `{kind}` | Message styling (`size` 0.5–2, `opacity` 0.1–1, `displayMs` 500–10000); test notification |
 | `ui.clipboard` | `{action: cut\|copy\|paste, text?}` | Focused `TextField` clipboard |
-| `ui.set` / `ui.resize` / `ui.zoomFactor` | partial state / `{width?, height?}` / `{factor}` | Defaults 1600×1000; UI scale 0.5–3 |
+| `ui.set` / `ui.resize` / `ui.zoomFactor` | partial state / `{width?, height?}` / `{factor}` | Defaults 1600×1000; UI scale 0.5–3. (The *command* `ui.set {id, value}`, run with `engine.execute`, is another thing: it moves one interface value such as `ui.brushSize`; see `command_list`) |
 | `ui.dialog.confirm` / `ui.dialog.cancel` | — | Confirm/cancel open dialog |
 | `ui.dropFiles` | `{paths: [...], hover?}` | Simulate OS drag hover (`dropOverlay`) or file drop |
 | `ui.screenshot` / `ui.render` | `{path?, headless?}` / `{id?, size?, path?, inline?}` | Screenshot (CPU fallback after 2 s); photo PNG to file or base64 `png` |

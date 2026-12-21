@@ -33,7 +33,7 @@ pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             let locked = app.crop_tool_aspect().is_some();
             let (icon, label) = if locked { (Icon::Link, "Aspect Locked") } else { (Icon::Unlink, "Lock Aspect") };
             if cmd_icon(app, ui, "cropLock", icon, label, None, locked).clicked() {
-                let _ = app.run("crop.aspect", json!({"aspect": "toggle"}));
+                app.run_reported(ui.ctx(), "crop.aspect", json!({"aspect": "toggle"}));
             }
         });
         ui.add_space(6.0);
@@ -50,7 +50,7 @@ pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             ];
             for (wid, icon, label, command, on) in row {
                 if cmd_icon(app, ui, wid, icon, label, Some(command), on).clicked() {
-                    let _ = app.run(command, json!({}));
+                    app.run_reported(ui.ctx(), command, json!({}));
                 }
             }
         });
@@ -75,7 +75,7 @@ pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         ui.add_space(4.0);
         let mut c = d.geometry.constrain_crop;
         if ui.checkbox(&mut c, crate::i18n::tr("Constrain to Image")).changed() {
-            let _ = app.run("develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain to Image"}));
+            app.run_reported(ui.ctx(), "develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain to Image"}));
         }
         extend_controls(app, ui, &d);
     });
@@ -86,7 +86,7 @@ pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 app.ui.tool = String::new();
             }
             if text_button(ui, "cropReset", crate::i18n::tr("Reset"), false).clicked() {
-                let _ = app.run("crop.reset", json!({}));
+                app.run_reported(ui.ctx(), "crop.reset", json!({}));
             }
         });
     });
@@ -103,7 +103,7 @@ fn extend_controls(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::Develop
     let r = ui.checkbox(&mut e, crate::i18n::tr("Extend Past the Edge"));
     crate::widgets::register(ui.ctx(), "check:cropExtend", r.rect);
     if r.changed() {
-        let _ = app.run("crop.extend", json!({"on": e}));
+        app.run_reported(ui.ctx(), "crop.extend", json!({"on": e}));
     }
     if !d.crop.extend {
         return;
@@ -122,9 +122,10 @@ fn extend_controls(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::Develop
         if text_button(ui, "fillEdgesContentAware", crate::i18n::tr("Content-Aware"), false)
             .on_hover_text(crate::i18n::tr("Fill the area past the photo from the photo itself, on this computer"))
             .clicked()
-            && let Err(e) = app.run("crop.fillEdges", json!({"mode": "contentAware"}))
         {
-            app.toast_error(ui.ctx(), crate::i18n::tr_format!("Fill Edges failed: {e}", e = e));
+            let filled =
+                app.run("crop.fillEdges", json!({"mode": "contentAware"})).map_err(|e| crate::i18n::tr_format!("Fill Edges failed: {e}", e = e));
+            app.report_once(ui.ctx(), filled);
         }
         if text_button(ui, "fillEdgesGenerative", crate::i18n::tr("Generative"), false)
             .on_hover_text(crate::i18n::tr("Fill the area past the photo with your generative fill service (Settings → Generative Fill)"))
@@ -133,7 +134,7 @@ fn extend_controls(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::Develop
             super::super::genfill::fill_edges(app, ui.ctx());
         }
         if d.edge_fill.is_some() && text_button(ui, "fillEdgesClear", crate::i18n::tr("Clear Fill"), false).clicked() {
-            let _ = app.run("crop.clearFill", json!({}));
+            app.run_reported(ui.ctx(), "crop.clearFill", json!({}));
         }
     });
 }
@@ -159,7 +160,11 @@ fn transform_controls(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::Deve
                     ui.add_space(6.0);
                     let mut c = d.geometry.constrain_crop;
                     if ui.checkbox(&mut c, crate::i18n::tr("Constrain Crop")).changed() {
-                        let _ = app.run("develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain Crop"}));
+                        app.run_reported(
+                            ui.ctx(),
+                            "develop.merge",
+                            json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain Crop"}),
+                        );
                     }
                 }
             });
@@ -209,7 +214,7 @@ fn look_upright(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::DevelopSet
         if let Some(i) = chosen
             && let Some((_, mode, key)) = modes.get(i)
         {
-            let _ = app.run("geometry.upright", json!({"mode": key, "again": Some(i) == active}));
+            app.run_reported(ui.ctx(), "geometry.upright", json!({"mode": key, "again": Some(i) == active}));
             app.ui.tool = if *mode == Upright::Guided { "guidedUpright".into() } else { String::new() };
         }
     }
@@ -221,7 +226,7 @@ fn look_upright(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::DevelopSet
         };
         if update && button(ui, "uprightUpdate", "Update", false).clicked() {
             let mode = serde_json::to_value(d.geometry.upright).unwrap_or_default();
-            let _ = app.run("geometry.upright", json!({"mode": mode}));
+            app.run_reported(ui.ctx(), "geometry.upright", json!({"mode": mode}));
         }
         if guided {
             let drawing = app.ui.tool == "guidedUpright";
@@ -229,7 +234,7 @@ fn look_upright(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::DevelopSet
                 app.ui.tool = if drawing { String::new() } else { "guidedUpright".into() };
             }
             if !d.geometry.guides.is_empty() && button(ui, "uprightClear", "Clear Guides", false).clicked() {
-                let _ = app.run("geometry.guides", json!({"guides": []}));
+                app.run_reported(ui.ctx(), "geometry.guides", json!({"guides": []}));
             }
         }
     };
@@ -259,7 +264,7 @@ fn look_upright(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::DevelopSet
         ui.checkbox(&mut c, crate::i18n::tr("Constrain Crop")).changed()
     };
     if changed {
-        let _ = app.run("develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain Crop"}));
+        app.run_reported(ui.ctx(), "develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain Crop"}));
     }
 }
 
@@ -285,20 +290,20 @@ pub(crate) fn upright_controls(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_deve
                 app.ui.tool = String::new();
             } else {
                 if !guided {
-                    let r = app.run("geometry.upright", json!({"mode": "guided"}));
-                    super::upright_note(app, ui.ctx(), r.as_ref().ok());
+                    let r = app.run_reported(ui.ctx(), "geometry.upright", json!({"mode": "guided"}));
+                    super::upright_note(app, ui.ctx(), r.as_ref());
                 }
                 app.ui.tool = "guidedUpright".into();
             }
         }
         if guided {
             if !d.geometry.guides.is_empty() && text_button(ui, "uprightClear", crate::i18n::tr("Clear Guides"), false).clicked() {
-                let _ = app.run("geometry.guides", json!({"guides": []}));
+                app.run_reported(ui.ctx(), "geometry.guides", json!({"guides": []}));
             }
         } else if mode != Upright::Off && text_button(ui, "uprightUpdate", crate::i18n::tr("Update"), false).clicked() {
             let key = serde_json::to_value(mode).unwrap_or_default();
-            let r = app.run("geometry.upright", json!({"mode": key}));
-            super::upright_note(app, ui.ctx(), r.as_ref().ok());
+            let r = app.run_reported(ui.ctx(), "geometry.upright", json!({"mode": key}));
+            super::upright_note(app, ui.ctx(), r.as_ref());
         }
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             let name = modes.iter().find(|(_, m, _)| *m == mode).map_or("Off", |(l, ..)| *l);
@@ -313,8 +318,8 @@ pub(crate) fn upright_controls(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_deve
     if let Some(i) = crate::widgets::segmented(ui, "upright", &items, active, 3)
         && let Some(&(_, picked, key)) = modes.get(i)
     {
-        let r = app.run("geometry.upright", json!({"mode": key, "again": Some(i) == active}));
-        super::upright_note(app, ui.ctx(), r.as_ref().ok());
+        let r = app.run_reported(ui.ctx(), "geometry.upright", json!({"mode": key, "again": Some(i) == active}));
+        super::upright_note(app, ui.ctx(), r.as_ref());
         app.ui.tool = if picked == Upright::Guided { "guidedUpright".into() } else { String::new() };
     }
     if guided {
@@ -361,7 +366,7 @@ fn dense_show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &lcc_develop:
         let locked = app.crop_tool_aspect().is_some();
         let (icon, label) = if locked { (Icon::Link, "Aspect Locked") } else { (Icon::Unlink, "Lock Aspect") };
         if cmd_key(app, ui, lock_rect, "cropLock", icon, label, None, locked) {
-            let _ = app.run("crop.aspect", json!({"aspect": "toggle"}));
+            app.run_reported(ui.ctx(), "crop.aspect", json!({"aspect": "toggle"}));
         }
         // rotate and flip, here as well as in Photo > Rotate & Flip
         let (row, cols, _) = lr::row(ui, g.control_h + g.step);
@@ -378,7 +383,7 @@ fn dense_show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &lcc_develop:
                 egui::vec2(g.control_h, g.control_h),
             );
             if cmd_key(app, ui, r, wid, icon, label, Some(command), on) {
-                let _ = app.run(command, json!({}));
+                app.run_reported(ui.ctx(), command, json!({}));
             }
         }
     });
@@ -400,7 +405,7 @@ fn dense_show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &lcc_develop:
             app.auto_straighten(ui.ctx());
         }
         if let Some(c) = lr::tick_row(ui, "geometry.constrainToImage", crate::i18n::tr("Constrain to Image"), d.geometry.constrain_crop) {
-            let _ = app.run("develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain to Image"}));
+            app.run_reported(ui.ctx(), "develop.merge", json!({"settings": {"geometry": {"constrain_crop": c}}, "label": "Constrain to Image"}));
         }
     });
     // Reset and Close at the track's right end
@@ -419,7 +424,7 @@ fn dense_show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &lcc_develop:
                 app.ui.right = RightPanel::Edit;
                 app.ui.tool = String::new();
             } else {
-                let _ = app.run("crop.reset", json!({}));
+                app.run_reported(ui.ctx(), "crop.reset", json!({}));
             }
         }
     }

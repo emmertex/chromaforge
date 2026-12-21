@@ -2431,15 +2431,15 @@ pub struct UiState {
     #[serde(skip)]
     pub lens_pick_make: Option<String>,
     /// Develop ▸ Lens Corrections ▸ Vignetting Calibration: `vignettingCalibration.photo` for (photo, settings hash), so the panel
-    /// reads the raw's header once per change, not every frame.
+    /// reads the raw's header once per change, not every frame; `None` for a reply that was an error (told once).
     #[serde(skip)]
-    pub vignetting_calibration_info: Option<(lcc_catalog::PhotoId, u64, serde_json::Value)>,
+    pub vignetting_calibration_info: Option<(lcc_catalog::PhotoId, u64, Option<crate::panels::edit::CalibrationInfo>)>,
     /// The photo whose raw Create is measuring on a worker thread (its button waits meanwhile).
     #[serde(skip)]
     pub vignetting_calibration_creating: Option<lcc_catalog::PhotoId>,
     /// What the last Create said about its reference (`vignettingCalibration.create`'s result: exposure, fall-off), for that photo.
     #[serde(skip)]
-    pub vignetting_calibration_report: Option<(lcc_catalog::PhotoId, serde_json::Value)>,
+    pub vignetting_calibration_report: Option<(lcc_catalog::PhotoId, crate::panels::edit::CalibrationReport)>,
     /// A Borderline reference Create measured, kept while the Create Anyway question is open (confirming doesn't
     /// measure again).
     #[serde(skip)]

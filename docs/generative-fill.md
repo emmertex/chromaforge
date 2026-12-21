@@ -10,7 +10,7 @@
 | **Heal** | Gradient-domain (Poisson) blend: source texture + destination boundary tone/colour | Pin (auto-initialized) |
 | **Clone** | Direct source copy with soft edge | Pin |
 
-Panel opens on last-used tool. Painted strokes or existing masks (**Fill Selected Mask** / **Generate into Selected Mask**, `spot.fromMask`) create a dab-based spot and remove the mask (undoable).
+Panel opens on last-used tool. Painted strokes make the spots; the panel has no button that fills or generates into a mask. The `spot.fromMask` command turns an existing mask into a dab-based spot and removes the mask (undoable).
 
 ## Content-Aware (Fill) — `crates/inpaint`
 
