@@ -866,8 +866,10 @@ fn encoded_bytes_per_pixel(quality: u8) -> u64 {
 }
 
 /// What a book export holds, for the memory check: one page at a time takes
-/// [`lcc_book::render::EXPORT_BYTES_PER_PIXEL`] bytes a pixel plus the page's encoded JPEG, and a PDF keeps every
-/// encoded page (twice over while the file is put together). Refuses a page the renderer would refuse, before any
+/// [`lcc_book::render::EXPORT_BYTES_PER_PIXEL`] bytes a pixel plus the page's encoded JPEG (or, for a page where the
+/// sharpening's band of working planes is more than that, the page buffer's 4 bytes a pixel plus those planes,
+/// [`lcc_book::export::sharpen_working_bytes`]), and a PDF keeps every encoded page (twice over while the file is put
+/// together). Refuses a page the renderer would refuse, before any
 /// photo is prepared.
 #[cfg(not(target_arch = "wasm32"))]
 fn export_output(book: &Book, kind: lcc_book::BookKind) -> Result<JobOutput, String> {
@@ -876,7 +878,10 @@ fn export_output(book: &Book, kind: lcc_book::BookKind) -> Result<JobOutput, Str
     let (w, h) = lcc_book::render::export_dims(book, pdf).map_err(|e| e.to_string())?;
     let pixels = (w as u64).saturating_mul(h as u64);
     let encoded = pixels.saturating_mul(encoded_bytes_per_pixel(book.settings.jpeg_quality));
-    let working = pixels.saturating_mul(lcc_book::render::EXPORT_BYTES_PER_PIXEL as u64).saturating_add(encoded);
+    let render = pixels.saturating_mul(lcc_book::render::EXPORT_BYTES_PER_PIXEL as u64);
+    // the sharpening runs on the finished page, after the photo layer is gone, before the encoder
+    let sharpen = lcc_book::export::sharpen_working_bytes(w, h, book.settings.sharpening, book.settings.resolution) as u64;
+    let working = render.max(pixels.saturating_mul(4).saturating_add(sharpen)).saturating_add(encoded);
     Ok(JobOutput::Book { working, kept_per_page: if pdf { encoded.saturating_mul(2) } else { 0 } })
 }
 
@@ -2833,6 +2838,34 @@ mod tests {
         // at least the page pipeline, and no less than the old half a byte a pixel of encoded page + one bitmap
         assert!(pdf_working >= (pw * ph) as u64 * per_px && jpg_working >= (jw * jh) as u64 * per_px);
         assert!(pdf_working > (pw * ph) as u64 * 4 + (pw * ph) as u64 / 2);
+        // The sharpening's band of working planes is counted beside the page pipeline, and only where it is the larger
+        // of the two (they are not live together: the photo layer is gone when the page is sharpened).
+        let old = |book: &Book, w: usize, h: usize| {
+            let px = (w * h) as u64;
+            px * per_px + px * encoded_bytes_per_pixel(book.settings.jpeg_quality)
+        };
+        let working_of = |book: &Book| {
+            let (w, h) = lcc_book::render::export_dims(book, false).unwrap();
+            (held(lcc_book::BookKind::Jpeg, book).0, w, h)
+        };
+        // off: the figure is the pipeline's, as before the sharpening was banded
+        let mut off = book.clone();
+        off.settings.sharpening = lcc_book::Sharpening::Off;
+        let (w, h, wk) = (jw, jh, held(lcc_book::BookKind::Jpeg, &off).0);
+        assert_eq!(wk, old(&off, w, h));
+        // a big page (52 MP): the band is far under the pipeline's 12 bytes a pixel, so the figure is unchanged
+        let mut big = book.clone();
+        big.settings.size = lcc_book::BookSize::Custom { w: 24.0, h: 24.0 };
+        let (wk, w, h) = working_of(&big);
+        assert_eq!(wk, old(&big, w, h), "{w}x{h}");
+        // a small page (3 × 3 in at 100 ppi): the band is the page's own planes and exceeds the pipeline's 12 bytes a pixel
+        let mut small = book.clone();
+        small.settings.size = lcc_book::BookSize::Custom { w: 3.0, h: 3.0 };
+        small.settings.resolution = 100;
+        let (wk, w, h) = working_of(&small);
+        let planes = lcc_book::export::sharpen_working_bytes(w, h, small.settings.sharpening, small.settings.resolution) as u64;
+        assert!(planes > 0 && wk > old(&small, w, h), "{wk} against {}", old(&small, w, h));
+        assert_eq!(wk, (w * h) as u64 * 4 + planes + (w * h) as u64 * encoded_bytes_per_pixel(small.settings.jpeg_quality));
         // a PDF keeps every encoded page; JPEG pages are written as they come
         assert!(pdf_kept > 0 && jpg_kept == 0);
         // a higher quality encodes bigger pages
