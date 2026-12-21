@@ -48,16 +48,16 @@ const WINDOW_COMMANDS: &[UiCommand] = &[
 ];
 
 const EDIT_SECTIONS: &[UiCommand] = &[
-    ("section.levels", "Levels", None, "Window>Edit Sections"),
-    ("section.toneEq", "Tone Equalizer", None, "Window>Edit Sections"),
-    ("section.curve", "Tone Curve", Some("Cmd+2"), "Window>Edit Sections"),
-    ("section.mixer", "Color Mixer", Some("Cmd+3"), "Window>Edit Sections"),
-    ("section.grading", "Color Grading", Some("Cmd+4"), "Window>Edit Sections"),
-    ("section.primaries", "Primaries", None, "Window>Edit Sections"),
-    ("section.hsl", "HSL Curves", None, "Window>Edit Sections"),
-    ("section.lensBlur", "Lens Blur", None, "Window>Edit Sections"),
-    ("section.geometry", "Transform", Some("Cmd+7"), "Window>Edit Sections"),
-    ("section.pluginFilters", "Plug-in Filters", None, "Window>Edit Sections"),
+    ("section.levels", "Levels", None, ""),
+    ("section.toneEq", "Tone Equalizer", None, ""),
+    ("section.curve", "Tone Curve", Some("Cmd+2"), ""),
+    ("section.mixer", "Color Mixer", Some("Cmd+3"), ""),
+    ("section.grading", "Color Grading", Some("Cmd+4"), ""),
+    ("section.primaries", "Primaries", None, ""),
+    ("section.hsl", "HSL Curves", None, ""),
+    ("section.lensBlur", "Lens Blur", None, ""),
+    ("section.geometry", "Transform", Some("Cmd+7"), ""),
+    ("section.pluginFilters", "Plug-in Filters", None, ""),
 ];
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -179,15 +179,7 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
         | "section.geometry"
         | "section.pluginFilters" => {
             let sec = &id["section.".len()..];
-            // in Library there is no Edit panel to open a section of
-            if !crate::module::show_edit_for_section(app) {
-                return Some(Ok(Value::Null));
-            }
-            if p.get("solo").and_then(Value::as_bool) == Some(true) {
-                app.ui.solo_section(sec);
-            } else {
-                app.ui.toggle_section(sec);
-            }
+            crate::module::run_section(app, sec, p.get("solo").and_then(Value::as_bool) == Some(true));
             Ok(Value::Null)
         }
         "app.backgroundClicks" => {

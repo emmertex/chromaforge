@@ -22,7 +22,7 @@ fn edit_panel() -> Headless {
     let id = h.app.session.visible_cloned()[0].0;
     assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id]}}), T)["ok"], true);
     assert_eq!(h.request("ui.set", json!({"view": "detail", "right": "edit"}), T)["ok"], true);
-    h.app.ui.open_sections = vec!["light".to_string()];
+    h.app.ui.only_sections_open(&["light"]);
     h.settle(SETTLE);
     h
 }
@@ -203,7 +203,7 @@ fn raw_edit_panel(open: &[&str], compact: bool) -> Headless {
     assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), T)["ok"], true);
     assert_eq!(h.request("ui.set", json!({"view": "detail", "right": "edit"}), T)["ok"], true);
     h.app.ui.settings.compact_layout = compact;
-    h.app.ui.open_sections = open.iter().map(|s| s.to_string()).collect();
+    h.app.ui.only_sections_open(open);
     h.settle(SETTLE);
     h
 }
@@ -247,7 +247,7 @@ fn both_layouts_offer_the_highlight_method_and_picking_one_sets_it() {
 #[test]
 fn clear_focus_does_nothing_while_lens_blur_is_not_applied() {
     let mut h = edit_panel();
-    h.app.ui.open_sections = vec!["lensBlur".to_string()];
+    h.app.ui.only_sections_open(&["lensBlur"]);
     command(&mut h, "lensBlur.set", json!({"focus": {"x": 0.3, "y": 0.6}}));
     command(&mut h, "lensBlur.set", json!({"enabled": false}));
     let lb = |h: &Headless| develop(h).lens_blur;
@@ -267,7 +267,7 @@ fn clear_focus_does_nothing_while_lens_blur_is_not_applied() {
 #[test]
 fn a_bokeh_shape_is_not_picked_while_lens_blur_is_not_applied() {
     let mut h = edit_panel();
-    h.app.ui.open_sections = vec!["lensBlur".to_string()];
+    h.app.ui.only_sections_open(&["lensBlur"]);
     h.settle(SETTLE);
     assert!(!develop(&h).lens_blur.enabled);
     let before = develop(&h).lens_blur.bokeh;
@@ -340,7 +340,7 @@ fn the_parametric_curve_lists_highlights_first() {
     let mut h = Headless::new(app(), [1400.0, 3200.0], 1.0);
     assert_eq!(h.request("ui.set", json!({"view": "detail", "right": "edit"}), T)["ok"], true);
     h.app.ui.curve_channel = "parametric".into();
-    h.app.ui.open_sections = vec!["curve".to_string()];
+    h.app.ui.only_sections_open(&["curve"]);
     h.settle(SETTLE);
     let top = |id: &str| widget(&h, &format!("slider:curve.{id}")).unwrap_or_else(|| panic!("no slider curve.{id}")).top();
     assert!(top("highlights") < top("lights") && top("lights") < top("darks") && top("darks") < top("shadows"));
@@ -396,7 +396,7 @@ fn both_layouts_list_the_same_point_color_sliders() {
         assert_eq!(h.request("ui.set", json!({"view": "detail", "right": "edit"}), T)["ok"], true);
         command(&mut h, "develop.merge", json!({"settings": {"point_colors": [{"lum": 0.6, "chroma": 0.1, "hue": 30.0}]}}));
         h.app.ui.settings.compact_layout = compact;
-        h.app.ui.open_sections = vec!["mixer".to_string()];
+        h.app.ui.only_sections_open(&["mixer"]);
         if !h.app.ui.flyout_open("pointColor") {
             h.app.ui.toggle_flyout("pointColor");
         }

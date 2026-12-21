@@ -820,9 +820,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
                         (n, _) => crate::i18n::tr_format!("{name} added to {n} photos", name = name, n = n),
                     };
                     app.toast(ctx, text);
-                    if !app.ui.section_open(lcc_develop::PLUGIN_FILTERS_SECTION) {
-                        app.ui.toggle_section(lcc_develop::PLUGIN_FILTERS_SECTION);
-                    }
+                    app.ui.show_section(lcc_develop::PLUGIN_FILTERS_SECTION);
                 }
                 Err(e) => app.toast_error(ctx, e),
             }

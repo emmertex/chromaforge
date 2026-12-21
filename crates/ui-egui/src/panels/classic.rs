@@ -19,13 +19,22 @@ fn state_key(p: PanelId) -> String {
 
 /// Whether a Classic panel is unfolded.
 pub fn is_open(app: &LccApp, p: PanelId) -> bool {
-    !app.ui.sidebar_section_collapsed(&state_key(p))
+    is_open_with_key(app, &state_key(p))
 }
 
 /// Whether the panel folded under `key` is unfolded: a panel drawn in more than one place (the
 /// presets, in the left column and in their own column) keeps a state per place.
 pub fn is_open_with_key(app: &LccApp, key: &str) -> bool {
-    !app.ui.sidebar_section_collapsed(key)
+    match edit_section(key) {
+        // an Edit section's panel: folded unless it is one that starts open (`UiState::section_open`)
+        Some(id) => app.ui.section_open(id),
+        None => !app.ui.sidebar_section_collapsed(key),
+    }
+}
+
+/// The Edit section whose panel folds under `key`, if it is one.
+fn edit_section(key: &str) -> Option<&str> {
+    key.strip_prefix("panel:").filter(|id| PanelId::parse(id).is_some_and(PanelId::is_edit_section))
 }
 
 /// Fold or unfold a Classic panel; in Solo Mode, unfolding one folds the others on its side.
@@ -37,6 +46,11 @@ pub fn set_open(app: &mut LccApp, p: PanelId, open: bool) {
 /// ones Solo Mode folds.
 pub fn set_open_with_key(app: &mut LccApp, p: PanelId, key: &str, open: bool) {
     if open == is_open_with_key(app, key) {
+        return;
+    }
+    if let Some(id) = edit_section(key) {
+        // Solo Mode folds the other sections in there
+        app.ui.set_section_open(id, open);
         return;
     }
     if open && app.ui.single_panel {
@@ -58,6 +72,13 @@ pub fn toggle(app: &mut LccApp, p: PanelId) {
 
 /// The panels of one side, in the user's order, without hidden ones.
 pub fn ordered(app: &LccApp, declared: &[PanelId]) -> Vec<PanelId> {
+    let mut out = ordered_all(app, declared);
+    out.retain(|p| !app.ui.hidden_panels.contains(p));
+    out
+}
+
+/// The panels of one side in the user's order, hidden ones included.
+pub fn ordered_all(app: &LccApp, declared: &[PanelId]) -> Vec<PanelId> {
     let mut out: Vec<PanelId> = app.ui.panel_order.iter().copied().filter(|p| declared.contains(p)).collect();
     // one panel the saved order doesn't know is a panel added since it was saved: it goes where it is declared,
     // before the declared panel after it (the Library's Histogram above Quick Develop). A shorter saved order (an
@@ -69,7 +90,6 @@ pub fn ordered(app: &LccApp, declared: &[PanelId]) -> Vec<PanelId> {
     } else {
         out.extend(missing.into_iter().map(|(_, p)| p));
     }
-    out.retain(|p| !app.ui.hidden_panels.contains(p));
     out
 }
 
@@ -101,6 +121,23 @@ pub fn title(p: PanelId) -> &'static str {
         PanelId::Info => "Info",
         PanelId::Profiles => "Browse Profiles",
         PanelId::Reset => "Reset",
+        PanelId::Custom
+        | PanelId::Light
+        | PanelId::Primaries
+        | PanelId::Hsl
+        | PanelId::Levels
+        | PanelId::ToneEq
+        | PanelId::Curve
+        | PanelId::Mixer
+        | PanelId::Grading
+        | PanelId::Detail
+        | PanelId::Retouch
+        | PanelId::Optics
+        | PanelId::LensBlur
+        | PanelId::Geometry
+        | PanelId::Effects
+        | PanelId::Calibration
+        | PanelId::PluginFilters => super::edit::section_title(p),
     }
 }
 
@@ -171,21 +208,24 @@ pub fn key_layout(ui: &mut egui::Ui, area: Rect) -> egui::Ui {
     keys
 }
 
-/// Where each header of a side was drawn last frame (for dropping a dragged header).
+/// Where each header of a side was drawn, and in which pass (for dropping a dragged header).
 fn rect_id(p: PanelId) -> egui::Id {
     egui::Id::new(("classic-header-rect", p.key()))
 }
 
 /// Drag a header up or down its side to move the panel: an insertion line shows where it lands;
-/// on release the side's new order goes through `panel.order`.
-fn drag_to_reorder(app: &mut LccApp, ui: &egui::Ui, p: PanelId, side: &[PanelId], r: Rect, resp: &egui::Response) {
-    ui.data_mut(|d| d.insert_temp(rect_id(p), r));
+/// on release the side's new order goes through `panel.order`. Only the headers drawn in this pass or the
+/// last count: a panel not drawn (hidden, or an Edit section that doesn't apply to the photo) keeps its place.
+pub(crate) fn drag_to_reorder(app: &mut LccApp, ui: &egui::Ui, p: PanelId, side: &[PanelId], r: Rect, resp: &egui::Response) {
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.data_mut(|d| d.insert_temp(rect_id(p), (r, pass)));
     if !(resp.dragged() || resp.drag_stopped()) {
         return;
     }
     let Some(y) = ui.ctx().pointer_latest_pos().map(|pos| pos.y) else { return };
     let shown = ordered(app, side);
-    let rects: Vec<(PanelId, Rect)> = shown.iter().filter_map(|q| ui.data(|d| d.get_temp::<Rect>(rect_id(*q))).map(|r| (*q, r))).collect();
+    let drawn = |q: PanelId| ui.data(|d| d.get_temp::<(Rect, u64)>(rect_id(q))).filter(|(_, at)| *at + 1 >= pass).map(|(r, _)| r);
+    let rects: Vec<(PanelId, Rect)> = shown.iter().filter_map(|q| drawn(*q).map(|r| (*q, r))).collect();
     // the slot: before the first header whose middle is below the pointer, else at the end
     let slot = rects.iter().position(|(_, r)| y < r.center().y).unwrap_or(rects.len());
     if resp.dragged() {
@@ -197,7 +237,10 @@ fn drag_to_reorder(app: &mut LccApp, ui: &egui::Ui, p: PanelId, side: &[PanelId]
         return;
     }
     let names: Vec<PanelId> = rects.iter().map(|(q, _)| *q).collect();
-    if let Some(order) = reorder(&names, p, slot) {
+    if reorder(&names, p, slot).is_some() {
+        // the panel goes just before the header it was dropped on (or after the last one drawn); every other panel
+        // of the side, drawn or not, keeps its place
+        let order = move_before(&ordered_all(app, side), p, names.get(slot).copied(), names.last().copied());
         // the other sides' panels keep their place in the saved order
         let mut full: Vec<String> = order.iter().map(|q| q.key()).collect();
         full.extend(app.ui.panel_order.iter().filter(|q| !side.contains(q)).map(|q| q.key()));
@@ -218,6 +261,17 @@ pub fn reorder(list: &[PanelId], p: PanelId, slot: usize) -> Option<Vec<PanelId>
     let at = if slot > from { slot - 1 } else { slot };
     out.insert(at.min(out.len()), p);
     Some(out)
+}
+
+/// `all` with `p` taken out and put back just before `before`, or, with no `before`, just after `last`.
+pub fn move_before(all: &[PanelId], p: PanelId, before: Option<PanelId>, last: Option<PanelId>) -> Vec<PanelId> {
+    let mut out: Vec<PanelId> = all.iter().copied().filter(|q| *q != p).collect();
+    let at = match before {
+        Some(b) => out.iter().position(|q| *q == b),
+        None => last.and_then(|l| out.iter().position(|q| *q == l)).map(|i| i + 1),
+    };
+    out.insert(at.unwrap_or(out.len()).min(out.len()), p);
+    out
 }
 
 /// Window edge a side's panels sit on: a module's declared left column (Library/Develop/Map) is left, any other
@@ -249,6 +303,12 @@ pub fn side_menu_items(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId]) {
     if ui.checkbox(&mut solo, crate::i18n::tr("Solo Mode")).changed() {
         let _ = app.run("panel.solo", json!({"on": solo}));
     }
+    fold_and_hide_items(app, ui, side);
+}
+
+/// Expand / collapse all of the side's panels, and the side's hiding mode: the end of a side's header menu
+/// (the Edit sections' menu has its own Solo Mode item before it).
+pub fn fold_and_hide_items(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId]) {
     if ui.button(crate::i18n::tr("Expand All Panels")).clicked() {
         for q in side {
             set_open(app, *q, true);

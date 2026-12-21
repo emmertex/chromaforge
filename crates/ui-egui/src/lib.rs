@@ -302,6 +302,8 @@ mod tests_duplicates_ui;
 #[cfg(test)]
 mod tests_edit_layout;
 #[cfg(test)]
+mod tests_edit_panels;
+#[cfg(test)]
 mod tests_edit_sections;
 #[cfg(test)]
 mod tests_empty_library;

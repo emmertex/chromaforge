@@ -11,13 +11,14 @@ use serde_json::{Value, json};
 
 use crate::LccApp;
 use crate::icons::{Icon, paint};
+use crate::module::{DEVELOP_EDIT, PanelId};
 use crate::render::Slot;
 use crate::state::RightPanel;
 use crate::theme::Tokens;
 /// The Develop rows drawn with the new look (Compact - Dense).
 #[path = "edit_look.rs"]
 pub(crate) mod look_rows;
-use crate::widgets::{BAND_COLORS, SliderOut, divider, flyout_row, hex, register, section_header, slider, text_button};
+use crate::widgets::{BAND_COLORS, SliderOut, divider, flyout_row, hex, register, slider, text_button};
 
 /// What a slider did (drag start, new value, drag end, reset), as commands. The one chokepoint for every slider of the
 /// panels: a command that fails is told of (one error toast per interaction, see [`LccApp::report_once`]), and the
@@ -492,23 +493,23 @@ struct EditSection {
     eye: Eye,
     badge: Option<&'static str>,
     /// Whether the section exists for this photo and mode at all.
-    shown: fn(&LccApp, &Cx, &DevelopSettings) -> bool,
+    shown: fn(&LccApp, &DevelopSettings) -> bool,
     body: Body,
 }
 
-fn always(_: &LccApp, _: &Cx, _: &DevelopSettings) -> bool {
+fn always(_: &LccApp, _: &DevelopSettings) -> bool {
     true
 }
 
-fn custom_shown(_: &LccApp, cx: &Cx, _: &DevelopSettings) -> bool {
-    cx.full && !cx.custom.is_empty()
+fn custom_shown(app: &LccApp, _: &DevelopSettings) -> bool {
+    !app.ui.settings.tool_profiles.active().custom.is_empty()
 }
 
-fn witchcraft_shown(app: &LccApp, _: &Cx, _: &DevelopSettings) -> bool {
+fn witchcraft_shown(app: &LccApp, _: &DevelopSettings) -> bool {
     crate::tool_profiles::witchcraft_shown(app)
 }
 
-fn hsl_shown(app: &LccApp, _: &Cx, d: &DevelopSettings) -> bool {
+fn hsl_shown(app: &LccApp, d: &DevelopSettings) -> bool {
     crate::tool_profiles::witchcraft_shown(app) && !crate::is_bw(d)
 }
 
@@ -532,6 +533,26 @@ const SECTIONS: &[EditSection] = &[
     EditSection { key: "calibration", title: "Calibration", eye: Eye::Own, badge: None, shown: always, body: calibration_body },
     EditSection { key: PLUGIN_FILTERS_SECTION, title: "Plug-in Filters", eye: Eye::Own, badge: None, shown: always, body: plugin_filters_body },
 ];
+
+/// The section a panel of the Edit stack draws.
+fn section_of(p: PanelId) -> Option<&'static EditSection> {
+    let key = p.key();
+    SECTIONS.iter().find(|s| s.key == key)
+}
+
+/// Whether an Edit section's panel is offered for the photo on screen, the mode and the tool profile (Primaries and
+/// HSL Curves only in Witchcraft, HSL Curves not for black and white, Custom only with a tool profile's custom
+/// sliders, none of a group the profile hides).
+pub(crate) fn section_applies(app: &LccApp, p: PanelId) -> bool {
+    let Some(s) = section_of(p) else { return false };
+    let d = app.session.active().and_then(|id| app.session.develop_of(id)).unwrap_or_default();
+    (s.shown)(app, &d) && crate::tool_profiles::group_shown(app, s.key)
+}
+
+/// The title of an Edit section's panel.
+pub(crate) fn section_title(p: PanelId) -> &'static str {
+    section_of(p).map_or("", |s| s.title)
+}
 
 /// The sections of the panel as `(id, title)`, in the order of their bars (the title before translation).
 pub(crate) fn sections() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -614,18 +635,22 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         soft_proofing(app, ui, id);
     }
     ui.ctx().data_mut(|m| m.insert_temp(egui::Id::new(TOOL_FILTER), true));
-    let basic = crate::tool_profiles::group_shown(app, "light");
+    // the profile rows head Basic; with Basic hidden (by the tool profile or its panel) they head the panel
+    let basic = crate::tool_profiles::group_shown(app, "light") && !app.ui.hidden_panels.contains(&PanelId::Light);
     tool_profile_row(app, ui);
     if !basic {
         header_rows(app, ui, id, &d, cx.preview_only.as_deref(), false);
     }
-    for s in SECTIONS {
+    // each section is a panel of the Edit stack, in the user's order; the header menu lists the ones that apply here
+    let applies = |app: &LccApp, p: PanelId| section_of(p).is_some_and(|s| (s.shown)(app, &d) && crate::tool_profiles::group_shown(app, s.key));
+    let menu: Vec<PanelId> = crate::panels::classic::ordered_all(app, DEVELOP_EDIT).into_iter().filter(|p| applies(app, *p)).collect();
+    for p in crate::panels::classic::ordered(app, DEVELOP_EDIT) {
+        let Some(s) = section_of(p).filter(|_| applies(app, p)) else { continue };
         if s.key == "optics" {
             refresh_lens_profiles(app, ui.ctx(), id, &d);
         }
-        if (s.shown)(app, &cx, &d) {
-            section_with(app, ui, &d, s.key, s.title, s.eye.shown(&d), s.badge, |app, ui, d| (s.body)(app, ui, &cx, d));
-        }
+        let head = Head { key: s.key, panel: p, title: s.title, switch: s.eye.shown(&d), badge: s.badge, menu: &menu };
+        section_with(app, ui, &d, &head, |app, ui, d| (s.body)(app, ui, &cx, d));
     }
     ui.add_space(40.0);
     ui.ctx().data_mut(|m| m.remove::<bool>(egui::Id::new(TOOL_FILTER)));
@@ -640,7 +665,7 @@ pub(crate) fn section_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, key
         header_rows(app, ui, id, &d, cx.preview_only.as_deref(), true);
     }
     refresh_lens_profiles(app, ui.ctx(), id, &d);
-    if let Some(s) = SECTIONS.iter().find(|s| s.key == key).filter(|s| (s.shown)(app, &cx, &d)) {
+    if let Some(s) = SECTIONS.iter().find(|s| s.key == key).filter(|s| (s.shown)(app, &d)) {
         let blocked = blocked_for_video(app, key);
         crate::video_ui::video_gate(ui, blocked, |ui| (s.body)(app, ui, &cx, &d));
     }
@@ -1644,21 +1669,34 @@ pub fn group<R>(ui: &mut egui::Ui, title: Option<&str>, add: impl FnOnce(&mut eg
     add(ui)
 }
 
-pub(crate) fn section_with(
+/// An Edit section's header: its section, its panel, and what the header shows.
+struct Head<'a> {
+    key: &'a str,
+    panel: PanelId,
+    title: &'a str,
+    /// The eye switch is on the header.
+    switch: bool,
+    badge: Option<&'a str>,
+    /// The sections the header menu lists with a check (the ones that apply to this photo and mode).
+    menu: &'a [PanelId],
+}
+
+/// A section of the Edit stack: its header (fold, Alt-click solo, the eye, dragged to move the panel, the panels'
+/// menu), then its body while it is open.
+fn section_with(
     app: &mut LccApp,
     ui: &mut egui::Ui,
     d: &DevelopSettings,
-    id: &str,
-    title: &str,
-    switch: bool,
-    badge: Option<&str>,
+    head: &Head,
     body: impl FnOnce(&mut LccApp, &mut egui::Ui, &DevelopSettings),
 ) {
+    let id = head.key;
     if !shown_here_group(app, ui, id) {
         return;
     }
     let open = app.ui.section_open(id);
-    let (resp, toggled) = section_header(ui, id, title, open, switch.then(|| eye_on(d, id)), badge);
+    let (resp, toggled) = crate::widgets::section_header_draggable(ui, id, head.title, open, head.switch.then(|| eye_on(d, id)), head.badge);
+    crate::panels::classic::drag_to_reorder(app, ui, head.panel, DEVELOP_EDIT, resp.rect, &resp);
     let blocked = blocked_for_video(app, id);
     let resp = if blocked { resp.on_hover_text(crate::i18n::tr(crate::video_ui::NOT_FOR_VIDEO)) } else { resp };
     if let Some(on) = toggled.filter(|_| !blocked) {
@@ -1668,7 +1706,27 @@ pub(crate) fn section_with(
         // (`section.<id>` exists for every id of SECTIONS)
         app.run_reported(ui.ctx(), &format!("section.{id}"), json!({"solo": solo}));
     }
-    section_solo_menu(app, &resp, app.ui.single_panel, "sectionMenu:solo", "view.soloSections");
+    crate::widgets::context_menu(&resp, |ui| {
+        // the panels' menu: each section with a check (shown or hidden), Solo Mode, fold all, the column's hiding
+        for q in head.menu {
+            let mut shown = !app.ui.hidden_panels.contains(q);
+            let item = ui.checkbox(&mut shown, crate::i18n::tr(section_title(*q)));
+            register(ui.ctx(), format!("sectionMenu:show:{}", q.key()), item.rect);
+            if item.clicked() {
+                app.run_reported(ui.ctx(), "panel.show", json!({"panel": q.key(), "visible": shown}));
+                ui.close();
+            }
+        }
+        ui.separator();
+        let mut solo = app.ui.single_panel;
+        let item = ui.checkbox(&mut solo, crate::i18n::tr("Solo Mode"));
+        register(ui.ctx(), "sectionMenu:solo", item.rect);
+        if item.clicked() {
+            app.run_reported(ui.ctx(), "view.soloSections", json!({"on": solo}));
+            ui.close();
+        }
+        crate::panels::classic::fold_and_hide_items(app, ui, head.menu);
+    });
     if open {
         // the new look: one pad under the bar
         if let Some(s) = crate::look::dense(ui) {
@@ -3211,9 +3269,7 @@ pub(crate) fn start_tat(app: &mut LccApp, target: &str) -> Result<(), String> {
     };
     app.ui.right = RightPanel::Edit;
     app.ui.view = crate::state::ViewMode::Detail;
-    if !app.ui.section_open(section) {
-        app.ui.toggle_section(section);
-    }
+    app.ui.show_section(section);
     if section == "mixer" {
         if app.ui.flyout_open("pointColor") {
             app.ui.toggle_flyout("pointColor");

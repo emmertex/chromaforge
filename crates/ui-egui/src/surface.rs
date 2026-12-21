@@ -427,7 +427,7 @@ pub fn context_key(app: &LccApp) -> String {
         RightPanel::RedEye => Some("redeye"),
         _ => None,
     };
-    let section = app.ui.open_sections.last().map(String::as_str);
+    let section = app.ui.last_opened_section();
     let tool = match app.ui.tool.as_str() {
         "" => None,
         t => Some(t),

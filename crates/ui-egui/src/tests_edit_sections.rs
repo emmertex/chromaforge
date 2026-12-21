@@ -9,11 +9,11 @@ use serde_json::{Value, json};
 use crate::headless::Headless;
 use crate::{LccApp, Services};
 
-const T: Duration = Duration::from_secs(20);
-const SETTLE: Duration = Duration::from_secs(120);
+pub(crate) const T: Duration = Duration::from_secs(20);
+pub(crate) const SETTLE: Duration = Duration::from_secs(120);
 
 /// A widget each section draws and no other section does.
-const MARKS: &[(&str, &str)] = &[
+pub(crate) const MARKS: &[(&str, &str)] = &[
     ("light", "slider:light.exposure"),
     ("primaries", "wheel:primaries-lift"),
     ("hsl", "curve:hsl"),
@@ -32,25 +32,25 @@ const MARKS: &[(&str, &str)] = &[
     ("pluginFilters", "pluginFilterAddMenu"),
 ];
 
-fn exec(h: &mut Headless, command: &str, params: Value) -> Value {
+pub(crate) fn exec(h: &mut Headless, command: &str, params: Value) -> Value {
     let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
     assert_eq!(r["ok"], true, "{command}: {r}");
     h.settle(SETTLE);
     r["result"].clone()
 }
 
-fn click(h: &mut Headless, id: &str) {
+pub(crate) fn click(h: &mut Headless, id: &str) {
     let r = h.request("ui.clickWidget", json!({"id": id}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
     h.settle(SETTLE);
 }
 
-fn has(h: &Headless, id: &str) -> bool {
+pub(crate) fn has(h: &Headless, id: &str) -> bool {
     h.app.widgets.iter().any(|(w, _)| w == id)
 }
 
 /// The section headers on screen, top to bottom.
-fn sections(h: &Headless) -> Vec<String> {
+pub(crate) fn sections(h: &Headless) -> Vec<String> {
     let mut rows: Vec<(f32, String)> =
         h.app.widgets.iter().filter_map(|(w, r)| w.strip_prefix("section:").map(|k| (r.top(), k.to_string()))).collect();
     rows.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -58,16 +58,16 @@ fn sections(h: &Headless) -> Vec<String> {
 }
 
 /// The marks on screen, of all the sections'.
-fn marks_shown(h: &Headless) -> Vec<&'static str> {
+pub(crate) fn marks_shown(h: &Headless) -> Vec<&'static str> {
     MARKS.iter().filter(|(_, w)| has(h, w)).map(|(k, _)| *k).collect()
 }
 
-fn session() -> lcc_engine::Session {
+pub(crate) fn session() -> lcc_engine::Session {
     lcc_engine::Session::with_demo()
 }
 
 /// Develop's Edit panel on a tall window, so every open section is laid out, in the grading `mode`.
-fn develop(s: lcc_engine::Session, mode: &str, compact: bool) -> Headless {
+pub(crate) fn develop(s: lcc_engine::Session, mode: &str, compact: bool) -> Headless {
     let app = LccApp::new(s, Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1300.0, 6000.0], 1.0);
     let r = h.request("ui.set", json!({"module": "develop", "view": "detail", "right": "edit"}), T);
@@ -80,7 +80,7 @@ fn develop(s: lcc_engine::Session, mode: &str, compact: bool) -> Headless {
 }
 
 /// The Modern layout in Develop, in the grading `mode`.
-fn modern(mode: &str) -> Headless {
+pub(crate) fn modern(mode: &str) -> Headless {
     let app = LccApp::new(session(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1280.0, 4000.0], 1.0);
     let id = h.app.session.visible_cloned()[0].0;
@@ -93,7 +93,7 @@ fn modern(mode: &str) -> Headless {
 }
 
 /// Opens the dock card of `group`'s section `key` and returns the section marks it shows.
-fn card(h: &mut Headless, group: crate::modern_dock::Group, key: &str) -> Vec<&'static str> {
+pub(crate) fn card(h: &mut Headless, group: crate::modern_dock::Group, key: &str) -> Vec<&'static str> {
     exec(h, "modern.group", json!({"group": group.label()}));
     click(h, &format!("modern:more:{key}"));
     h.step();

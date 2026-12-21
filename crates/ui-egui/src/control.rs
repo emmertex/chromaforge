@@ -685,6 +685,11 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
                             u.sidebar.set_collapsed(section, ids.iter().any(|id| id.as_str() == Some(section.id())));
                         }
                     }
+                    // `openSections`, as scripts set it: exactly these Edit sections open, through their panels' folds
+                    if let Some(ids) = p.get("openSections").and_then(Value::as_array) {
+                        let ids: Vec<&str> = ids.iter().filter_map(Value::as_str).take(64).collect();
+                        u.only_sections_open(&ids);
+                    }
                     // the sections' folds now live in `sidebar`; the Classic panels' `panel:*` folds stay
                     u.collapsed_sidebar.retain(|id| crate::sidebar::SidebarSection::from_id(id).is_none());
                     // a script's values get the same range checks as a settings file's

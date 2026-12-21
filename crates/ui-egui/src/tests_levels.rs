@@ -166,7 +166,7 @@ fn settings_saved_by_main_show_and_open_the_levels_section() {
     let saved = json!({"active": "mine", "user": [{"id": "mine", "name": "Mine", "groupsOff": ["detail", "retouch"], "hidden": [], "custom": [], "witchcraft": false}]});
     let mut h = demo();
     h.app.ui.settings.tool_profiles = crate::tool_profiles::ToolProfiles::from_value(&saved);
-    h.app.ui.open_sections = vec!["light".into(), "primaries".into()];
+    h.app.ui.only_sections_open(&["light", "primaries"]);
     assert!(crate::tool_profiles::group_shown(&h.app, "levels"), "a group the profile never heard of is shown");
     let r = h.request("engine.execute", json!({"command": "section.levels"}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -179,7 +179,7 @@ fn settings_saved_by_main_show_and_open_the_levels_section() {
 #[test]
 fn every_section_header_has_its_command() {
     let mut h = demo();
-    h.app.ui.open_sections.clear();
+    h.app.ui.only_sections_open(&[]);
     h.settle(SETTLE);
     let ids: Vec<String> = h.app.widgets.iter().filter_map(|(w, _)| w.strip_prefix("section:").map(str::to_string)).collect();
     assert!(ids.iter().any(|i| i == "levels"), "{ids:?}");

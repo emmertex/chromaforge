@@ -295,15 +295,7 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
         "view.toolProfile" => select(app, p),
         "view.toolProfileEdit" => edit(app, p),
         "section.custom" => {
-            // in Library there is no Edit panel to open a section of
-            if !crate::module::show_edit_for_section(app) {
-                return Some(Ok(Value::Null));
-            }
-            if p.get("solo").and_then(Value::as_bool) == Some(true) {
-                app.ui.solo_section(CUSTOM);
-            } else {
-                app.ui.toggle_section(CUSTOM);
-            }
+            crate::module::run_section(app, CUSTOM, p.get("solo").and_then(Value::as_bool) == Some(true));
             Ok(Value::Null)
         }
         _ => return None,
@@ -327,8 +319,8 @@ fn use_profile(app: &mut LccApp, id: &str) -> Result<(), String> {
     let custom = !profile.custom.is_empty();
     profiles.active = id.to_string();
 
-    if custom && !app.ui.section_open(CUSTOM) {
-        app.ui.open_sections.insert(0, CUSTOM.to_string());
+    if custom {
+        app.ui.open_section_first(CUSTOM);
     }
     Ok(())
 }
@@ -451,8 +443,8 @@ fn edit(app: &mut LccApp, p: &Value) -> Result<Value, String> {
                 return Err("view.toolProfileEdit: custom takes add, remove, up, down or items".into());
             }
             let custom = !profile.custom.is_empty();
-            if custom && profiles.active == target && !app.ui.section_open(CUSTOM) {
-                app.ui.open_sections.insert(0, CUSTOM.to_string());
+            if custom && profiles.active == target {
+                app.ui.open_section_first(CUSTOM);
             }
         }
         "witchcraft" => {
