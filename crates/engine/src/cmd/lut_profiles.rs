@@ -52,13 +52,7 @@ fn read_text(f: &Path) -> std::result::Result<String, String> {
 
 /// `f` as text, when it is at most [`MAX_CUBE_BYTES`].
 fn read_cube(f: &Path) -> Option<String> {
-    use std::io::Read;
-    let mut b = Vec::new();
-    std::fs::File::open(f).ok()?.take(MAX_CUBE_BYTES + 1).read_to_end(&mut b).ok()?;
-    if b.len() as u64 > MAX_CUBE_BYTES {
-        return None;
-    }
-    String::from_utf8(b).ok()
+    String::from_utf8(crate::bounded_read::read_bounded(f, MAX_CUBE_BYTES).ok()?).ok()
 }
 
 /// An imported profile whose table is not registered, and why: it stays listed, but applying it

@@ -611,39 +611,13 @@ fn not_plain(path: &Path) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, format!("{} is a link or not a regular file: not opened", path.display()))
 }
 
-#[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-
-/// The one "open a plain file, never through a link" ([`open_existing`], [`open_regular`]): the name must be a regular
-/// file (not a link, FIFO, device or folder) when looked at, is opened without following a reparse point (Windows), and
-/// must still be the same file once open (Unix: same device and inode; elsewhere: still a regular file), so a swap
-/// between the look and the open is caught too. `NotFound` is an `Err` here; `refused` is the error for a name that is
-/// not a regular file, `swapped` the one for a name that turned into something else while it was opened.
+/// The one "open a plain file, never through a link" ([`open_existing`], [`open_regular`]) is [`lcc_readcap::open_plain`]
+/// with [`lcc_readcap::Follow::Never`]: the name must be a regular file (not a link, FIFO, device or folder) when looked
+/// at, is opened without following a reparse point (Windows), and must still be the same file once open, so a swap
+/// between the look and the open is caught too. `refused` is the error for a name that is not a regular file, `swapped`
+/// the one for a name that turned into something else while it was opened.
 fn open_plain(path: &Path, opts: &OpenOptions, refused: fn(&Path) -> io::Error, swapped: fn(&Path) -> io::Error) -> io::Result<File> {
-    let before = fs::symlink_metadata(path)?;
-    if !before.file_type().is_file() {
-        return Err(refused(path));
-    }
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut opts = opts.clone();
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let f = opts.open(path)?;
-    let after = f.metadata()?;
-    #[cfg(unix)]
-    let same = {
-        use std::os::unix::fs::MetadataExt;
-        after.dev() == before.dev() && after.ino() == before.ino()
-    };
-    #[cfg(not(unix))]
-    let same = after.file_type().is_file();
-    if !same {
-        return Err(swapped(path));
-    }
-    Ok(f)
+    lcc_readcap::open_plain(path, opts, lcc_readcap::Follow::Never, refused, swapped)
 }
 
 /// Open existing regular file without following symlinks, FIFOs, or devices (issue #2122).
@@ -673,14 +647,13 @@ pub fn read_no_follow(path: &Path) -> io::Result<Vec<u8>> {
 }
 
 pub fn read_no_follow_max(path: &Path, max: u64) -> io::Result<Vec<u8>> {
-    use std::io::Read;
-    let f = open_existing(path, OpenOptions::new().read(true))?;
-    let mut b = Vec::new();
-    f.take(max.saturating_add(1)).read_to_end(&mut b)?;
-    if b.len() as u64 > max {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is more than the {max} bytes allowed", path.display())));
-    }
-    Ok(b)
+    lcc_readcap::read_no_follow(path, max).map_err(|e| match e {
+        lcc_readcap::ReadError::Io(e) => e,
+        lcc_readcap::ReadError::NotAFile => not_plain(path),
+        lcc_readcap::ReadError::TooLarge(_) => {
+            io::Error::new(io::ErrorKind::InvalidData, format!("{} is more than the {max} bytes allowed", path.display()))
+        }
+    })
 }
 
 /// True if `a` and `b` refer to the same underlying file (inode/dev on Unix, file_index on Windows, canonical path fallback).

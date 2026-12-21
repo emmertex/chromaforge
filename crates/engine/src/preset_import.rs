@@ -47,73 +47,32 @@ pub(crate) fn read_zip_limited(bytes: &[u8], max_entry: usize, max_total: usize)
 /// [`read_zip_limited`] that adds to `spent` the bytes of each entry as it is unpacked, so they
 /// are counted when a later entry fails; an entry that fails for size spends its whole limit.
 pub(crate) fn read_zip_spending(bytes: &[u8], max_entry: usize, max_total: usize, spent: &mut usize) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let u16_at = |o: usize| bytes.get(o..o.checked_add(2)?).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
-    let u32_at = |o: usize| bytes.get(o..o.checked_add(4)?).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
-    // offsets from the file, added up without overflowing (a 32-bit build reads them too)
-    let add = |a: usize, b: usize| a.checked_add(b).ok_or("bad zip");
-    // end of central directory: the last "PK\x05\x06" within the trailing 64 KiB + 22 bytes
-    let tail = bytes.len().saturating_sub(65_557);
-    let eocd = (tail..bytes.len().saturating_sub(21)).rev().find(|&i| bytes[i..].starts_with(b"PK\x05\x06")).ok_or("not a zip file")?;
-    let count = u16_at(eocd + 10).ok_or("bad zip")?;
-    let mut at = u32_at(eocd + 16).ok_or("bad zip")?;
+    // the reading and every check of the archive is `lcc_zipread`: the directory, the local headers, the sizes and CRC-32s
+    let mut f = std::io::Cursor::new(bytes);
+    let dir = lcc_zipread::read_directory(&mut f, lcc_zipread::MAX_DIRECTORY).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     let total = spent;
-    for _ in 0..count {
-        if !bytes.get(at..).is_some_and(|b| b.starts_with(b"PK\x01\x02")) {
-            return Err("bad zip central directory".into());
-        }
-        let method = u16_at(add(at, 10)?).ok_or("bad zip")?;
-        let csize = u32_at(add(at, 20)?).ok_or("bad zip")?;
-        let usize_ = u32_at(add(at, 24)?).ok_or("bad zip")?;
-        let (nlen, xlen, clen) =
-            (u16_at(add(at, 28)?).ok_or("bad zip")?, u16_at(add(at, 30)?).ok_or("bad zip")?, u16_at(add(at, 32)?).ok_or("bad zip")?);
-        let local = u32_at(add(at, 42)?).ok_or("bad zip")?;
-        let name_at = add(at, 46)?;
-        let name = String::from_utf8_lossy(bytes.get(name_at..add(name_at, nlen)?).ok_or("bad zip")?).replace('\\', "/");
-        at = add(add(add(name_at, nlen)?, xlen)?, clen)?;
+    for entry in &dir.entries {
+        let name = entry.name.replace('\\', "/");
         let skip = name.ends_with('/') || name.split('/').any(|p| p.starts_with('.') || p == "__MACOSX");
         if skip {
             continue;
         }
-        if !bytes.get(local..).is_some_and(|b| b.starts_with(b"PK\x03\x04")) {
-            return Err(format!("{name}: bad local header"));
-        }
-        let data_at = add(add(add(local, 30)?, u16_at(add(local, 26)?).ok_or("bad zip")?)?, u16_at(add(local, 28)?).ok_or("bad zip")?)?;
-        let data = bytes.get(data_at..add(data_at, csize)?).ok_or_else(|| format!("{name}: truncated"))?;
         let left = max_total.saturating_sub(*total);
         let limit = max_entry.min(left);
         let too_big = || format!("{name}: unpacks to more than {} MB, too much for a preset", limit >> 20);
-        let content = match method {
-            0 if data.len() > limit => {
-                *total = total.saturating_add(limit);
-                return Err(too_big());
-            }
-            0 => data.to_vec(),
-            8 => {
-                // the entry's own stated size, with slack, caps the inflate below `limit`
-                let cap = usize_.max(1).saturating_mul(2).saturating_add(1024);
-                match miniz_oxide::inflate::decompress_to_vec_with_limit(data, cap.min(limit)) {
-                    Ok(v) => v,
-                    Err(e) if matches!(e.status, miniz_oxide::inflate::TINFLStatus::HasMoreOutput) && cap < limit => {
-                        // not over the budget: only what was unpacked is spent
-                        *total = total.saturating_add(e.output.len());
-                        return Err(format!("{name}: unpacks to more than its stated size"));
-                    }
-                    Err(e) if matches!(e.status, miniz_oxide::inflate::TINFLStatus::HasMoreOutput) => {
-                        // past the budget (or the entry limit): its whole limit is spent
-                        *total = total.saturating_add(limit);
-                        return Err(too_big());
-                    }
-                    Err(e) => {
-                        // what a corrupt stream unpacked before failing was still unpacked: charge it
-                        *total = total.saturating_add(e.output.len());
-                        return Err(format!("{name}: {:?}", e.status));
-                    }
-                }
-            }
-            m => return Err(format!("{name}: unsupported compression method {m}")),
-        };
+        // the size the directory states is checked against the limit before anything is unpacked, and no more than it
+        // is unpacked: a lie in either direction is an error, never a larger allocation
+        if entry.size > limit as u64 || (entry.method == 0 && entry.compressed > limit as u64) {
+            // past the budget (or the entry limit): its whole limit is spent
+            *total = total.saturating_add(limit);
+            return Err(too_big());
+        }
+        let mut content = Vec::new();
+        let result = lcc_zipread::extract_to(&mut f, &dir, entry, limit as u64, &mut content);
+        // what a bad entry unpacked before it failed was still unpacked: charge it
         *total = total.saturating_add(content.len());
+        result.map_err(|e| format!("{name}: {}", e.why()))?;
         out.push((name, content));
     }
     Ok(out)
@@ -684,44 +643,10 @@ pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
-    /// A zip archive (`deflate`: compress entries) — enough of a writer for the tests.
+    /// A zip archive (`deflate`: compress entries), CRC-32s right.
     pub(crate) fn zip(entries: &[(&str, &[u8])], deflate: bool) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut central = Vec::new();
-        for (name, data) in entries {
-            let (method, body) = if deflate { (8u16, miniz_oxide::deflate::compress_to_vec(data, 6)) } else { (0, data.to_vec()) };
-            let off = out.len() as u32;
-            let head = |sig: &[u8], out: &mut Vec<u8>, central: bool| {
-                out.extend_from_slice(sig);
-                if central {
-                    out.extend_from_slice(&20u16.to_le_bytes());
-                }
-                out.extend_from_slice(&20u16.to_le_bytes());
-                out.extend_from_slice(&0u16.to_le_bytes());
-                out.extend_from_slice(&method.to_le_bytes());
-                out.extend_from_slice(&[0; 8]); // time, date, crc (not checked)
-                out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-                out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                out.extend_from_slice(&(name.len() as u16).to_le_bytes());
-                out.extend_from_slice(&0u16.to_le_bytes());
-            };
-            head(b"PK\x03\x04", &mut out, false);
-            out.extend_from_slice(name.as_bytes());
-            out.extend_from_slice(&body);
-            head(b"PK\x01\x02", &mut central, true);
-            central.extend_from_slice(&[0; 10]); // comment length, disk, internal + external attributes
-            central.extend_from_slice(&off.to_le_bytes());
-            central.extend_from_slice(name.as_bytes());
-        }
-        let cd = out.len() as u32;
-        out.extend_from_slice(&central);
-        out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
-        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
-        out.extend_from_slice(&cd.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out
+        let files: Vec<(&str, &[u8], bool)> = entries.iter().map(|(n, d)| (*n, *d, deflate)).collect();
+        lcc_zipread::fixtures::zip(&files)
     }
 
     /// A template in the classic Lua-table form (written for this test).
@@ -931,15 +856,15 @@ text]], z = ZSTR "loc" }"#,
     }
 
     #[test]
-    fn an_entry_past_its_stated_size_spends_only_what_it_unpacked() {
-        // the stated size (1 byte) caps the inflate at 1026 bytes, far below the 1 MB limit
+    fn an_entry_past_its_stated_size_is_refused_and_spends_no_more_than_it_stated() {
+        // the stated size (1 byte) stops the inflate at 1 byte, far below the 1 MB limit
         let mut lying = zip(&[("a.xmp", &vec![b' '; 10_000])], true);
         let cd = lying.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
         lying[cd + 24..cd + 28].copy_from_slice(&1u32.to_le_bytes());
         let mut spent = 0;
         let e = read_zip_spending(&lying, 1 << 20, 1 << 20, &mut spent).unwrap_err();
-        assert!(e.contains("stated size"), "{e}");
-        assert!(spent > 0 && spent <= 2048, "{spent}");
+        assert!(e.contains("a.xmp") && e.contains("longer than the list of files says"), "{e}");
+        assert!(spent <= 1, "{spent}");
     }
 
     #[test]
@@ -957,11 +882,14 @@ text]], z = ZSTR "loc" }"#,
         // and stored entries
         let stored = zip(&[("s.xmp", &zeros[..2 << 20])], false);
         assert!(read_zip_limited(&stored, 1 << 20, 1 << 30).is_err());
-        // the size an entry states (here 4 GB) no longer sets how much may be unpacked
+        // the size an entry states never sets how much is reserved: 4 GB is over the limit and refused up front, and a
+        // lie that is within the limit is found when the entry's real size is not the stated one
         let mut lying = zip(&[("a.xmp", b"<x:xmpmeta/>")], true);
         let cd = lying.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
         lying[cd + 24..cd + 28].copy_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(read_zip(&lying).unwrap()[0].1, b"<x:xmpmeta/>");
+        assert!(read_zip(&lying).unwrap_err().contains("more than 256 MB"));
+        lying[cd + 24..cd + 28].copy_from_slice(&(100u32 << 20).to_le_bytes());
+        assert!(read_zip(&lying).unwrap_err().contains("size differs"));
         // offsets near the top of a u32 are an error, not an overflow
         let mut far = zip(&[("a.xmp", b"x")], false);
         let cd = far.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
