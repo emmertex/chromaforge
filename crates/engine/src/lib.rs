@@ -1629,8 +1629,9 @@ impl Session {
                     moved.push(*id);
                 }
                 Op::RemovePhoto { id } => invalidated.push(*id),
-                // a video's decoded source is its poster frame: a new poster time (or new stream facts) needs a new one
-                Op::SetVideoPoster { id, .. } | Op::SetVideoMeta { id, .. } => invalidated.push(*id),
+                // a video's decoded source is its poster frame: a new poster time (or new stream facts) needs a new
+                // one, and so does a trim, which moves the default poster into the trimmed range
+                Op::SetVideoPoster { id, .. } | Op::SetVideoMeta { id, .. } | Op::SetVideoTrim { id, .. } => invalidated.push(*id),
                 Op::AddPhoto { photo } => {
                     invalidated.push(photo.id);
                     added_photo = true;

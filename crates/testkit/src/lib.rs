@@ -10,6 +10,28 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 
+/// A named pipe (FIFO) at `path`; `false` where there is no `mkfifo` (Windows), so the test skips:
+/// `if !lcc_testkit::make_fifo(&p) { lcc_testkit::skip!(System, "mkfifo is not available"); return; }`.
+pub fn make_fifo(path: &Path) -> bool {
+    // (not by whether a `mkfifo` is on the PATH: a Unix-like shell on Windows has one that makes no real FIFO)
+    cfg!(unix) && std::process::Command::new("mkfifo").arg(path).status().is_ok_and(|s| s.success())
+}
+
+/// What `f` returns, or an error when it has not returned within `secs` seconds: for a call that must not block (the
+/// open of a FIFO would wait for a writer for good). A call that is stuck stays stuck in its thread, which the test
+/// process ends with itself.
+pub fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(secs)).map_err(|e| match e {
+        std::sync::mpsc::RecvTimeoutError::Timeout => format!("did not return within {secs} s"),
+        // (the thread ended without sending: the call panicked)
+        std::sync::mpsc::RecvTimeoutError::Disconnected => "panicked".to_string(),
+    })
+}
+
 /// Auto-cleaned `<temp>/<name>-<pid>` directory (emptied on `new`, removed on `drop`).
 #[derive(Debug)]
 pub struct TempDir(std::path::PathBuf);

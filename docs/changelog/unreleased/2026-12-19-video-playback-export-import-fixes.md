@@ -1,0 +1,4 @@
+## Fixes
+
+- **Video: sound sync and export:** playback converts 44.1 kHz sound with state carried across blocks (it ran 0.05 % fast on a 48 kHz device, taking the video clock with it) and places blocks by their time (gaps become silence); clip export no longer cuts the sound at one hour or buffers it whole, and a clip whose sound cannot be decoded is reported in the export's warnings instead of silently written without it.
+- **Video: frames, posters and import:** stepping and snapping follow a variable-rate clip's own frame times; the grid's poster of a trimmed clip agrees with the viewer's; a clip with no duration or frame rate, or one that cannot be decoded, is no longer catalogued with a zero length; `.mpg`, `.mpeg`, `.vob` and `.m2v` import, AVI and WMV are not offered; an MP4 whose edit list length is not a whole number of milliseconds no longer loses its last frame (a regression of the edit-list fix above).

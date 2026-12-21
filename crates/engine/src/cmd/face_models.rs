@@ -6,7 +6,6 @@
 //! `settings.json` beside them. Model files and manifests are hostile input: sizes are capped, ids are
 //! validated before they become folder names, and nothing outside a model's own folder is ever touched.
 
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use lcc_faces::catalog::{self, Catalog};
@@ -129,9 +128,7 @@ fn models_dir(s: &Session, cmd: &str) -> Result<PathBuf> {
 
 /// Read at most `max` bytes of a small file.
 fn read_capped(path: &Path, max: usize) -> Option<Vec<u8>> {
-    let mut buf = Vec::new();
-    std::fs::File::open(path).ok()?.take(max as u64 + 1).read_to_end(&mut buf).ok()?;
-    (buf.len() <= max).then_some(buf)
+    crate::bounded_read::read_bounded(path, max as u64).ok()
 }
 
 pub(super) fn read_settings(dir: &Path) -> FaceSettings {

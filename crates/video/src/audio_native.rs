@@ -205,6 +205,19 @@ impl Dec {
         }
     }
 
+    /// How to reorder the decoded channels into WAV / SMPTE order (L R C LFE Ls Rs; 7.1 is
+    /// L R C LFE Lb Rb Ls Rs), the order the consumers (playback downmix, export) assume:
+    /// `out[k] = decoded[order[k]]`. None when the decoder already delivers it
+    /// (AC-3, stereo, mono) or the stream's own layout is unknown (AAC with a program config
+    /// element, Opus mapping families other than 0 and 1, PCM and MP3 as stored).
+    fn wav_order(&self) -> Option<&'static [usize]> {
+        match self {
+            Dec::Aac { dec, .. } => aac_wav_order(dec.config().channel_config),
+            Dec::Opus(d) => opus_wav_order(d.head().mapping_family, d.channels()),
+            Dec::Ac3(_) | Dec::Pcm(_) | Dec::Mp3(_) => None,
+        }
+    }
+
     /// Samples per channel one packet may decode to.
     fn max_samples(&self) -> usize {
         if matches!(self, Dec::Pcm(_)) { MAX_PCM_FRAMES } else { MAX_PACKET_SAMPLES }
@@ -225,6 +238,8 @@ pub struct Reader {
     cursor: i64,
     /// Samples before this one are dropped (the target of the last seek).
     from: i64,
+    /// `out[k] = decoded[wav[k]]`: the decoder's channel order to WAV order (see [`Dec::wav_order`]).
+    wav: Option<&'static [usize]>,
 }
 
 fn unsupported(why: impl Into<String>) -> VideoError {
@@ -329,7 +344,7 @@ impl Reader {
                 let st = file.streams.get(stream).ok_or_else(|| unsupported("no audio stream"))?;
                 let (dec, name) = match st.codec {
                     T::AacAdts => {
-                        let first = file.read_unit(&clip.src, stream, 0).map_err(|e| VideoError::Invalid(e.to_string()))?;
+                        let first = file.read_unit(&clip.src, stream, 0).map_err(demux::ts_error)?;
                         let h = filmcraft_aac::AdtsHeader::parse(&first).map_err(|e| VideoError::Invalid(format!("ADTS: {e}")))?;
                         let dec = filmcraft_aac::Decoder::from_adts(&h).map_err(|e| VideoError::Unsupported(format!("AAC: {e}")))?;
                         (Dec::Aac { dec: Box::new(dec), adts: true }, "aac")
@@ -337,7 +352,7 @@ impl Reader {
                     T::Eac3 => (Dec::Ac3(Box::default()), "eac3"),
                     T::MpegAudio => (Dec::Mp3(Box::new(Mp3::new())), "mp3"),
                     T::LpcmBluray => {
-                        let first = file.read_unit(&clip.src, stream, 0).map_err(|e| VideoError::Invalid(e.to_string()))?;
+                        let first = file.read_unit(&clip.src, stream, 0).map_err(demux::ts_error)?;
                         let (p, rate) = bluray_lpcm(&first).ok_or_else(|| unsupported("Blu-ray LPCM format"))?;
                         lpcm_rate = rate;
                         (Dec::Pcm(p), "pcm")
@@ -379,8 +394,17 @@ impl Reader {
             }
             Container::Es { .. } => return Err(unsupported("audio in this container is not decoded")),
         };
-        let mut r =
-            Reader { clip, track, dec, info: AudioInfo { codec: codec.into(), sample_rate: 0, channels: 0 }, times, next: 0, cursor: 0, from: 0 };
+        let mut r = Reader {
+            clip,
+            track,
+            dec,
+            info: AudioInfo { codec: codec.into(), sample_rate: 0, channels: 0 },
+            times,
+            next: 0,
+            cursor: 0,
+            from: 0,
+            wav: None,
+        };
         r.probe_format(rate, channels)?;
         r.seek(0.0);
         Ok(r)
@@ -424,6 +448,7 @@ impl Reader {
         }
         self.info.sample_rate = rate;
         self.info.channels = channels;
+        self.wav = self.dec.wav_order().filter(|p| p.len() == channels);
         Ok(())
     }
 
@@ -435,12 +460,12 @@ impl Reader {
         let invalid = |e: String| VideoError::Invalid(e);
         match (&self.track, &self.clip.container) {
             (Track::Mp4 { track }, Container::Mp4 { file, .. }) => file.read_sample(&self.clip.src, *track, i).map_err(demux::demux_error),
-            (Track::Mkv { track }, Container::Mkv { file, .. }) => file.read_sample(&self.clip.src, *track, i).map_err(|e| invalid(e.to_string())),
-            (Track::Ts { stream }, Container::Ts { file, .. }) => file.read_unit(&self.clip.src, *stream, i).map_err(|e| invalid(e.to_string())),
+            (Track::Mkv { track }, Container::Mkv { file, .. }) => file.read_sample(&self.clip.src, *track, i).map_err(demux::mkv_error),
+            (Track::Ts { stream }, Container::Ts { file, .. }) => file.read_unit(&self.clip.src, *stream, i).map_err(demux::ts_error),
             (Track::Mxf { track, first, frames }, Container::Mxf { file, .. }) => {
                 let at = (i as u64).saturating_mul(MXF_BLOCK);
                 let n = frames.saturating_sub(at).min(MXF_BLOCK) as usize;
-                let planar = file.read_pcm(&self.clip.src, *track, first.saturating_add(at), n).map_err(|e| invalid(e.to_string()))?;
+                let planar = file.read_pcm(&self.clip.src, *track, first.saturating_add(at), n).map_err(demux::mxf_error)?;
                 let mut bytes = Vec::with_capacity(n * planar.len() * 4);
                 for k in 0..n {
                     for c in &planar {
@@ -461,10 +486,7 @@ impl Reader {
     /// Position before `t` seconds: the next block starts at (or just before) `t`.
     pub fn seek(&mut self, t: f64) {
         let t = if t.is_finite() { t.max(0.0) } else { 0.0 };
-        // last packet starting at or before t (times are increasing; unknown ones are skipped)
-        let k = self.times.partition_point(|x| x.is_none_or(|s| s <= t));
-        let target = k.saturating_sub(1);
-        let start = target.saturating_sub(PREROLL);
+        let start = seek_start(&self.times, t);
         // the nearest known time at or before the start packet anchors the cursor
         self.next = (0..=start).rev().find(|&i| self.times.get(i).copied().flatten().is_some()).unwrap_or(0);
         self.cursor = self.times.get(self.next).copied().flatten().map_or(0, |s| self.to_samples(s));
@@ -518,7 +540,8 @@ impl Reader {
             for k in skip..n {
                 for c in 0..ch {
                     // a packet with fewer channels than the stream (AC-3 mode change): silence
-                    samples.push(planar.get(c).and_then(|p| p.get(k)).copied().unwrap_or(0.0));
+                    let src = self.wav.and_then(|w| w.get(c)).copied().unwrap_or(c);
+                    samples.push(planar.get(src).and_then(|p| p.get(k)).copied().unwrap_or(0.0));
                 }
             }
             let first = start.saturating_add(skip as i64);
@@ -526,6 +549,61 @@ impl Reader {
             return Ok(Some(AudioBlock { time: first as f64 / f64::from(self.info.sample_rate), samples }));
         }
     }
+}
+
+/// AAC delivers channels in MPEG element order (ISO/IEC 14496-3 Table 1.19: the front centre
+/// first, then front L R, side, back, LFE last); `channelConfiguration` -> permutation to WAV order.
+fn aac_wav_order(channel_config: u8) -> Option<&'static [usize]> {
+    match channel_config {
+        // C L R
+        3 => Some(&[1, 2, 0]),
+        // C L R Cs
+        4 => Some(&[1, 2, 0, 3]),
+        // C L R Ls Rs
+        5 => Some(&[1, 2, 0, 3, 4]),
+        // C L R Ls Rs LFE
+        6 => Some(&[1, 2, 0, 5, 3, 4]),
+        // C L R Ls Rs Lb Rb LFE (7 is 7.1 with side pairs, 12 with back pairs: same positions)
+        7 | 12 => Some(&[1, 2, 0, 7, 5, 6, 3, 4]),
+        // C L R Ls Rs Cb LFE
+        11 => Some(&[1, 2, 0, 6, 5, 3, 4]),
+        _ => None,
+    }
+}
+
+/// Opus mapping family 1 delivers channels in Vorbis order (RFC 7845 §5.1.1.2); mono, stereo and
+/// the unspecified family 255 are left as they come.
+fn opus_wav_order(mapping_family: u8, channels: usize) -> Option<&'static [usize]> {
+    if mapping_family != 1 {
+        return None;
+    }
+    match channels {
+        // L C R
+        3 => Some(&[0, 2, 1]),
+        // L C R Ls Rs
+        5 => Some(&[0, 2, 1, 3, 4]),
+        // L C R Ls Rs LFE
+        6 => Some(&[0, 2, 1, 5, 3, 4]),
+        // L C R Ls Rs Cb LFE
+        7 => Some(&[0, 2, 1, 6, 5, 3, 4]),
+        // L C R Ls Rs Lb Rb LFE
+        8 => Some(&[0, 2, 1, 7, 5, 6, 3, 4]),
+        // 1, 2 and 4 (L R Ls Rs) are the same in both orders
+        _ => None,
+    }
+}
+
+/// The packet a seek to `t` seconds starts decoding from: [`PREROLL`] packets before the last one
+/// that may start at or before `t`.
+///
+/// `times` holds None for the audio frames of an MPEG-TS PES packet after its first (only that
+/// one carries a timestamp), so it is not monotone as a whole and cannot be bisected: a search
+/// treating None as "before t" lands past the target whenever a None follows a time beyond `t`.
+/// The scan stops at the first known time after `t`; the unknown packets before it may still
+/// start earlier than `t`, so the packet just before it is the last candidate.
+fn seek_start(times: &[Option<f64>], t: f64) -> usize {
+    let after = times.iter().position(|x| x.is_some_and(|s| s > t)).unwrap_or(times.len());
+    after.saturating_sub(1).saturating_sub(PREROLL)
 }
 
 /// An Opus decoder from an MP4 `dOps` box (pre-skip comes through the edit list).
@@ -577,6 +655,190 @@ mod tests {
         assert!(Pcm::new(16, false, false, true, 0).is_none());
         let f = Pcm::new(32, true, false, true, 1).unwrap();
         assert_eq!(f.decode(&f32::NAN.to_le_bytes()), [vec![0.0]]);
+    }
+
+    /// Every layout the decoders deliver comes out as L R C LFE (Lb Rb) Ls Rs: place each codec's
+    /// channels by role and compare with the WAV order.
+    #[test]
+    fn channels_are_reordered_to_wav_order() {
+        let apply = |roles: &[&'static str], order: Option<&'static [usize]>| -> Vec<&'static str> {
+            match order {
+                Some(o) => o.iter().map(|&i| roles[i]).collect(),
+                None => roles.to_vec(),
+            }
+        };
+        // AAC element order -> WAV
+        assert_eq!(apply(&["C", "L", "R"], aac_wav_order(3)), ["L", "R", "C"]);
+        assert_eq!(apply(&["C", "L", "R", "Cb"], aac_wav_order(4)), ["L", "R", "C", "Cb"]);
+        assert_eq!(apply(&["C", "L", "R", "Ls", "Rs"], aac_wav_order(5)), ["L", "R", "C", "Ls", "Rs"]);
+        assert_eq!(apply(&["C", "L", "R", "Ls", "Rs", "LFE"], aac_wav_order(6)), ["L", "R", "C", "LFE", "Ls", "Rs"]);
+        assert_eq!(apply(&["C", "L", "R", "Ls", "Rs", "Lb", "Rb", "LFE"], aac_wav_order(7)), ["L", "R", "C", "LFE", "Lb", "Rb", "Ls", "Rs"]);
+        assert_eq!(aac_wav_order(12), aac_wav_order(7));
+        assert_eq!(apply(&["C", "L", "R", "Ls", "Rs", "Cb", "LFE"], aac_wav_order(11)), ["L", "R", "C", "LFE", "Cb", "Ls", "Rs"]);
+        // mono, stereo and a program-config layout: as decoded
+        assert_eq!((aac_wav_order(0), aac_wav_order(1), aac_wav_order(2)), (None, None, None));
+        // Opus family 1 (Vorbis order) -> WAV
+        assert_eq!(apply(&["L", "C", "R"], opus_wav_order(1, 3)), ["L", "R", "C"]);
+        assert_eq!(apply(&["L", "R", "Ls", "Rs"], opus_wav_order(1, 4)), ["L", "R", "Ls", "Rs"]);
+        assert_eq!(apply(&["L", "C", "R", "Ls", "Rs", "LFE"], opus_wav_order(1, 6)), ["L", "R", "C", "LFE", "Ls", "Rs"]);
+        assert_eq!(apply(&["L", "C", "R", "Ls", "Rs", "Cb", "LFE"], opus_wav_order(1, 7)), ["L", "R", "C", "LFE", "Cb", "Ls", "Rs"]);
+        assert_eq!(apply(&["L", "C", "R", "Ls", "Rs", "Lb", "Rb", "LFE"], opus_wav_order(1, 8)), ["L", "R", "C", "LFE", "Lb", "Rb", "Ls", "Rs"]);
+        assert_eq!(opus_wav_order(0, 2), None);
+        assert_eq!(opus_wav_order(255, 6), None);
+        // every table is a permutation of its channel count
+        for cfg in 3..=12u8 {
+            if let Some(o) = aac_wav_order(cfg) {
+                let mut sorted = o.to_vec();
+                sorted.sort_unstable();
+                assert_eq!(sorted, (0..o.len()).collect::<Vec<_>>(), "aac {cfg}");
+            }
+        }
+        for n in 1..=8usize {
+            if let Some(o) = opus_wav_order(1, n) {
+                let mut sorted = o.to_vec();
+                sorted.sort_unstable();
+                assert_eq!(sorted, (0..n).collect::<Vec<_>>(), "opus {n}");
+            }
+        }
+    }
+
+    /// MPEG-TS audio: only the first frame of each PES packet has a time, the rest are None.
+    #[test]
+    fn seeking_through_untimed_packets_lands_at_the_target() {
+        // PES packets of 4 frames each, 1 s apart: times at 0, 4, 8, ... and None between
+        let times: Vec<Option<f64>> = (0..40).map(|i| (i % 4 == 0).then_some(f64::from(i / 4))).collect();
+        // t inside the third PES (frames 8..12): the last candidate is frame 11, the one before
+        // the next stamp; a bisection counting each None as "before t" ran on towards the end
+        assert_eq!(seek_start(&times, 2.5), 11 - PREROLL);
+        // at, just below and just above a stamped packet's time
+        assert_eq!(seek_start(&times, 3.0), 15 - PREROLL);
+        assert_eq!(seek_start(&times, 2.999), 11 - PREROLL);
+        assert_eq!(seek_start(&times, 3.001), 15 - PREROLL);
+        // before the first and after the last packet
+        assert_eq!(seek_start(&times, 0.0), 3 - PREROLL);
+        assert_eq!(seek_start(&times, -1.0), 0);
+        assert_eq!(seek_start(&times, 1e9), 39 - PREROLL);
+        // all stamped (MP4, Matroska): the last packet at or before t
+        let all: Vec<Option<f64>> = (0..10).map(|i| Some(f64::from(i))).collect();
+        assert_eq!(seek_start(&all, 6.5), 6 - PREROLL);
+        assert_eq!(seek_start(&[], 1.0), 0);
+        assert_eq!(seek_start(&[None, None], 1.0), 0);
+    }
+
+    fn first(p: &Pcm, bytes: &[u8]) -> Vec<f32> {
+        p.decode(bytes).into_iter().map(|c| c.first().copied().unwrap_or(f32::NAN)).collect()
+    }
+
+    /// Sample widths, signedness, byte order and the float formats, at their full-scale and zero
+    /// points (the container width holds 20-bit samples left-justified in 3 bytes).
+    #[test]
+    fn pcm_sample_formats() {
+        let new = |bits, float, be, signed| Pcm::new(bits, float, be, signed, 1).expect("layout");
+        // 8-bit: unsigned (WAVE) has its zero at 128, signed at 0
+        assert_eq!(first(&new(8, false, false, true), &[0x80]), [-1.0]);
+        assert_eq!(first(&new(8, false, false, true), &[0x7F]), [127.0 / 128.0]);
+        assert_eq!(first(&new(8, false, false, false), &[0x00]), [-1.0]);
+        // 16-bit both orders; the sign bit
+        assert_eq!(first(&new(16, false, false, true), &[0x00, 0x40]), [0.5]);
+        assert_eq!(first(&new(16, false, true, true), &[0x40, 0x00]), [0.5]);
+        assert_eq!(first(&new(16, false, true, true), &[0x80, 0x00]), [-1.0]);
+        assert_eq!(first(&new(16, false, false, true), &[0xFF, 0x7F]), [32767.0 / 32768.0]);
+        // 20 bits sit in 3 bytes, left-justified: the top of the 24-bit word is the signal
+        let p20 = new(20, false, true, true);
+        assert_eq!(p20.bytes, 3);
+        assert_eq!(first(&p20, &[0x80, 0x00, 0x00]), [-1.0]);
+        assert!((first(&p20, &[0x7F, 0xFF, 0xF0])[0] - (1.0 - 2.0f32.powi(-19))).abs() < 1e-7);
+        // 24 and 32 bits
+        assert_eq!(first(&new(24, false, false, true), &[0x00, 0x00, 0x40]), [0.5]);
+        assert_eq!(first(&new(24, false, true, true), &[0xC0, 0x00, 0x00]), [-0.5]);
+        assert_eq!(first(&new(32, false, false, true), &[0x00, 0x00, 0x00, 0x40]), [0.5]);
+        assert_eq!(first(&new(32, false, true, true), &[0x80, 0x00, 0x00, 0x00]), [-1.0]);
+        // floats: both widths and orders; out-of-range clamps, NaN and infinity are silence
+        assert_eq!(first(&new(32, true, false, true), &0.25f32.to_le_bytes()), [0.25]);
+        assert_eq!(first(&new(32, true, true, true), &(-0.5f32).to_be_bytes()), [-0.5]);
+        assert_eq!(first(&new(64, true, true, true), &(-0.5f64).to_be_bytes()), [-0.5]);
+        assert_eq!(first(&new(64, true, false, true), &0.125f64.to_le_bytes()), [0.125]);
+        assert_eq!(first(&new(32, true, false, true), &2.0f32.to_le_bytes()), [1.0]);
+        assert_eq!(first(&new(32, true, false, true), &f32::NEG_INFINITY.to_le_bytes()), [0.0]);
+        assert_eq!(first(&new(64, true, false, true), &f64::NAN.to_le_bytes()), [0.0]);
+    }
+
+    /// Width and channel limits at, below and above: 1..=8 channels, 1..=32-bit integers, 32/64-bit floats.
+    #[test]
+    fn pcm_layout_limits() {
+        for channels in [0usize, 9, 100] {
+            assert!(Pcm::new(16, false, false, true, channels).is_none(), "{channels} channels");
+        }
+        for channels in [1usize, 2, 8] {
+            assert_eq!(Pcm::new(16, false, false, true, channels).map(|p| p.channels), Some(channels));
+        }
+        assert!(Pcm::new(0, false, false, true, 2).is_none());
+        for (bits, ok) in [(1, true), (8, true), (9, true), (24, true), (25, true), (32, true), (33, false), (40, false), (64, false)] {
+            assert_eq!(Pcm::new(bits, false, false, true, 2).is_some(), ok, "{bits}-bit integer");
+        }
+        for (bits, ok) in [(16, false), (24, false), (32, true), (33, false), (64, true), (65, false)] {
+            assert_eq!(Pcm::new(bits, true, false, true, 2).is_some(), ok, "{bits}-bit float");
+        }
+        // many channels are planar in order, and a trailing partial frame is dropped
+        let p = Pcm::new(8, false, false, true, 3).expect("layout");
+        assert_eq!(p.decode(&[0, 64, 128, 0, 0, 0, 7]), [vec![0.0, 0.0], vec![0.5, 0.0], vec![-1.0, 0.0]]);
+    }
+
+    /// Blu-ray LPCM: sample rate, width and channel codes of the 4-byte header, with the padding of
+    /// odd channel counts.
+    #[test]
+    fn bluray_lpcm_formats() {
+        // (header byte 2 = channels << 4 | rate code, byte 3 = width code << 6)
+        for (b2, b3, channels, coded, rate, bytes) in [
+            (0x11u8, 0x40u8, 1usize, 2usize, 48_000u32, 2usize),
+            (0x31, 0x40, 2, 2, 48_000, 2),
+            (0x34, 0x80, 2, 2, 96_000, 3),
+            (0x35, 0xC0, 2, 2, 192_000, 3),
+            (0x91, 0x80, 6, 6, 48_000, 3),
+            (0xB1, 0x80, 8, 8, 48_000, 3),
+            (0x81, 0x40, 5, 6, 48_000, 2),
+            (0xA1, 0x40, 6, 6, 48_000, 2),
+        ] {
+            let (p, r) = bluray_lpcm(&[0, 0, b2, b3]).unwrap_or_else(|| panic!("{b2:#x} {b3:#x}"));
+            assert_eq!((p.channels, p.coded_channels, r, p.bytes, p.skip), (channels, coded, rate, bytes, 4), "{b2:#x} {b3:#x}");
+        }
+        // reserved channel codes, rate codes and width codes
+        for (b2, b3) in [(0x01u8, 0x40u8), (0xC1, 0x40), (0x32, 0x40), (0x30, 0x40), (0x36, 0x40), (0x31, 0x00)] {
+            assert!(bluray_lpcm(&[0, 0, b2, b3]).is_none(), "{b2:#x} {b3:#x}");
+        }
+    }
+
+    /// Opus from an MP4 `dOps` box: mono, stereo and a surround mapping build a decoder, a damaged
+    /// mapping does not; a silent packet decodes to one 20 ms frame per channel.
+    #[test]
+    fn opus_config_from_mp4() {
+        let cfg = |channels: u8, family: u8, mapping: Vec<u8>| filmcraft_isobmff::OpusConfig {
+            output_channels: channels,
+            pre_skip: 312,
+            input_sample_rate: 48_000,
+            output_gain: 0,
+            channel_mapping_family: family,
+            channel_mapping: mapping,
+        };
+        for (channels, ok) in [(1u8, true), (2, true)] {
+            let d = opus_from_mp4(&cfg(channels, 0, vec![]), 2);
+            assert_eq!(d.as_ref().map(|d| d.channels()), ok.then_some(usize::from(channels)));
+        }
+        // the entry's channel count stands in for a dOps that says 0
+        assert_eq!(opus_from_mp4(&cfg(0, 0, vec![]), 2).map(|d| d.channels()), Some(2));
+        // 5.1 (family 1): 4 streams, 2 coupled, mapping 0 1 4 5 2 3
+        let d = opus_from_mp4(&cfg(6, 1, vec![4, 2, 0, 1, 4, 5, 2, 3]), 6).expect("5.1 decoder");
+        assert_eq!(d.channels(), 6);
+        assert_eq!(d.head().mapping_family, 1);
+        // a family-1 box without its stream counts, or with a mapping that does not fit
+        assert!(opus_from_mp4(&cfg(6, 1, vec![]), 6).is_none());
+        assert!(opus_from_mp4(&cfg(6, 1, vec![4]), 6).is_none());
+        assert!(opus_from_mp4(&cfg(6, 1, vec![4, 2, 0, 1]), 6).is_none());
+        // a silent CELT frame (TOC 0xF8: 20 ms, then the silence flag)
+        let mut d = Dec::Opus(opus_from_mp4(&cfg(2, 0, vec![]), 2).expect("decoder"));
+        let planar = d.decode(&[0xF8, 0xFF, 0xFE]).expect("silent packet").expect("samples");
+        assert_eq!((planar.len(), planar.first().map(Vec::len)), (2, Some(960)));
+        assert!(planar.iter().flatten().all(|s| s.abs() < 1e-6));
     }
 
     #[test]

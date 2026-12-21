@@ -772,6 +772,8 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
     });
     let mut viewport_seen = Rect::NOTHING;
+    // a click on the grid's empty space (below the last row, or beside a photo) clears the selection
+    let mut empty_click = false;
     // a pinch keeps the photo under the fingers where they are, whatever the size does to the rows
     let pinch_to = pinch.and_then(|h| {
         let i = ids.iter().position(|p| *p == h.photo)?;
@@ -814,6 +816,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         let (area, area_resp) = ui.allocate_exact_size(vec2(ui.available_width(), total_h), Sense::click());
         // named for screen readers (and the accessibility test): it is the grid itself
         area_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, crate::i18n::tr("Grid")));
+        empty_click = area_resp.clicked();
         let origin = area.min;
         app.grid_scroll = Some(viewport.top());
         if let Some(r) = scroll_to {
@@ -866,6 +869,10 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     });
     // (where the bar is: the viewport is narrower by the bar's width while there is one)
     register(ui.ctx(), "gridViewport", scrolled.inner_rect);
+    if empty_click {
+        // no photo selected and no active photo (Cmd+D clears the active photo too)
+        let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
+    }
     // where the view is in the shoot: "1,234 / 2,233" by the scroll bar while it is dragged or the view scrolls.
     // The phone's fast-scroll handle carries a small date label instead (below).
     if date_label(modern, crate::modern::phone(app)) {
@@ -1659,7 +1666,7 @@ fn cell(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool,
         let m = ui.input(|i| i.modifiers);
         // on the picture: this photo becomes the active one and a selection stays; on the frame: this photo alone
         let on_picture = resp.interact_pointer_pos().is_none_or(|at| img_rect.contains(at));
-        let _ = app.run("library.select", json!({"ids": [id.0], "mode": click_mode(m, on_picture)}));
+        let _ = app.run("library.select", json!({"ids": [id.0], "mode": click_mode(m, on_picture || app.session.selection.active == Some(id))}));
     }
     if resp.double_clicked() {
         open_photo(app, id);

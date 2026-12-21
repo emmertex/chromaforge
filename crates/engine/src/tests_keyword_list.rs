@@ -347,6 +347,29 @@ fn importing_keywords_refuses_what_it_cant_read() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A path that names a FIFO or a folder is refused, not waited on or read: a FIFO with no writer would block an open for
+/// good; a link to a list is followed (a user keeps files behind links).
+#[test]
+fn importing_keywords_reads_only_a_plain_file() {
+    let dir = temp_dir("import-keywords-plain");
+    let mut s = Session::with_demo();
+    let err = s.execute("keyword.import", &json!({"path": dir.to_string_lossy()})).unwrap_err().to_string();
+    assert!(err.contains("not a regular file"), "{err}");
+    #[cfg(unix)]
+    {
+        let fifo = dir.join("pipe");
+        if std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|st| st.success()) {
+            let err = s.execute("keyword.import", &json!({"path": fifo.to_string_lossy()})).unwrap_err().to_string();
+            assert!(err.contains("not a regular file"), "{err}");
+        }
+        std::fs::write(dir.join("real.txt"), "Travel\n").unwrap();
+        std::os::unix::fs::symlink(dir.join("real.txt"), dir.join("link.txt")).unwrap();
+        let r = s.execute("keyword.import", &json!({"path": dir.join("link.txt").to_string_lossy()})).unwrap();
+        assert!(r.to_string().contains("Travel") || r["added"].as_u64().unwrap_or(0) >= 1, "the list behind the link was read: {r}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Import Keywords reads a keyword list file (or text) as one undo step and says what it added;
 /// a file it can't read says which line, and nothing is taken.
 #[test]

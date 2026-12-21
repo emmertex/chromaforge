@@ -816,10 +816,16 @@ pub fn video_placeholder(max_edge: usize) -> Rgb32f {
 /// its poster time too (a new poster frame is new pixels: its thumbnail and view are rendered afresh).
 pub fn pixels_key(p: &Photo) -> String {
     match (&p.video, p.kind) {
-        (Some(v), MediaKind::Video) => match v.poster_time {
-            Some(t) => format!("{}#poster={t}", content_key(p)),
-            None => content_key(p),
-        },
+        (Some(v), MediaKind::Video) => {
+            // the time the poster is decoded at ([`lcc_video::poster_time`]): a chosen one, or the
+            // default pulled into a trim; the plain default (and so every untrimmed clip) keeps the bare key
+            let t = lcc_video::poster_time(v.duration, v.trim_in, v.trim_out, v.poster_time);
+            if v.poster_time.is_none() && t == lcc_video::default_poster_time(v.duration) {
+                content_key(p)
+            } else {
+                format!("{}#poster={t}", content_key(p))
+            }
+        }
         _ => content_key(p),
     }
 }
@@ -1308,7 +1314,10 @@ impl MediaCache {
             && let Source::File { path } = &p.source
         {
             let max_edge = level.max_edge().min(p.width.max(p.height).max(1) as usize);
-            return SourceRef::Video { path: path.clone(), time: p.video.as_ref().and_then(|v| v.poster_time), max_edge };
+            // the poster time in effect (chosen or default, inside the trim, from the stored duration),
+            // the same one the video commands report
+            let time = p.video.as_ref().map(|v| lcc_video::poster_time(v.duration, v.trim_in, v.trim_out, v.poster_time));
+            return SourceRef::Video { path: path.clone(), time, max_edge };
         }
         // a thumbnail of a photo whose preview or full source is decoded (the one in the loupe) is
         // cut from it; not with a denoised picture, which the thumbnail would lose
