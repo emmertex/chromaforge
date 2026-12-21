@@ -17,7 +17,7 @@ const B: f32 = 2e-6;
 
 /// A `w × h` RGGB DNG of a smooth scene (a ramp in brightness, a colour cast per site) with Poissonian-Gaussian noise
 /// `A · x + B` on every site.
-fn noisy_dng(w: usize, h: usize, seed: u64) -> Vec<u8> {
+pub(crate) fn noisy_dng(w: usize, h: usize, seed: u64) -> Vec<u8> {
     let (black, white) = (256.0f32, 16000.0f32);
     let mut state = seed | 1;
     let mut uniform = move || {

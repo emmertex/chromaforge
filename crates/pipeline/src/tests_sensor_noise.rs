@@ -145,7 +145,7 @@ fn yuv(p: [f32; 3]) -> [f32; 3] {
 /// The joint colour NR at the default Color 25 for a render at `scale` of the original, with `noise` (`None`: the model
 /// measured on the picture itself, as renders do today). The carried model renders as process V14 does (the speck brake
 /// with its ceiling), the measured one as V13.
-fn colour_nr(img: &Rgb32f, scale: f32, noise: Option<&JointNoise>) -> Rgb32f {
+pub(crate) fn colour_nr(img: &Rgb32f, scale: f32, noise: Option<&JointNoise>) -> Rgb32f {
     let mut s = DevelopSettings::default();
     s.detail.nr_color = 25.0;
     let p = nrc_params(&s, scale).unwrap();
@@ -165,7 +165,7 @@ fn patches(w: usize, h: usize) -> Rgb32f {
 
 /// Foliage: a green background with soft luminance variation, strewn with small brown and yellow leaves (2 to 24 px
 /// across at full size), each shaded, and dark gaps.
-fn leaves(w: usize, h: usize, seed: u64) -> Rgb32f {
+pub(crate) fn leaves(w: usize, h: usize, seed: u64) -> Rgb32f {
     let mut rng = Rng(seed);
     let mut img = Rgb32f::from_fn(w, h, |x, y| {
         let (xf, yf) = (x as f32, y as f32);
@@ -198,7 +198,7 @@ fn leaves(w: usize, h: usize, seed: u64) -> Rgb32f {
 }
 
 /// Smooth, colourful mid-tones (gradients and a few wide soft blobs): little to mistake for noise.
-fn smooth(w: usize, h: usize, level: f32) -> Rgb32f {
+pub(crate) fn smooth(w: usize, h: usize, level: f32) -> Rgb32f {
     Rgb32f::from_fn(w, h, |x, y| {
         let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
         let blob = (-((u - 0.3).powi(2) + (v - 0.6).powi(2)) * 12.0).exp();
@@ -209,7 +209,7 @@ fn smooth(w: usize, h: usize, level: f32) -> Rgb32f {
 // ---------- measurements ----------
 
 /// Per-pixel variance of Y, R−Y and B−Y of `noisy − clean` over a rectangle, and the clean picture's mean luminance there.
-fn measured(noisy: &Rgb32f, clean: &Rgb32f, (x0, y0, x1, y1): (usize, usize, usize, usize)) -> ([f64; 3], f64) {
+pub(crate) fn measured(noisy: &Rgb32f, clean: &Rgb32f, (x0, y0, x1, y1): (usize, usize, usize, usize)) -> ([f64; 3], f64) {
     let (mut s, mut ss, mut ly, mut n) = ([0.0f64; 3], [0.0f64; 3], 0.0f64, 0.0f64);
     for y in y0..y1 {
         for x in x0..x1 {
@@ -227,7 +227,7 @@ fn measured(noisy: &Rgb32f, clean: &Rgb32f, (x0, y0, x1, y1): (usize, usize, usi
 }
 
 /// The RMS of the band-pass (Gaussian of `fine` minus Gaussian of `coarse` px) of R−Y and B−Y, inside a border.
-fn chroma_band(img: &Rgb32f, fine: f32, coarse: f32) -> f64 {
+pub(crate) fn chroma_band(img: &Rgb32f, fine: f32, coarse: f32) -> f64 {
     let uv = img.map(|p| {
         let q = yuv(p);
         [q[1], q[2], 0.0]
@@ -247,7 +247,7 @@ fn chroma_band(img: &Rgb32f, fine: f32, coarse: f32) -> f64 {
 
 /// The mean chroma magnitude of the linear-light means of `block × block` blocks (what the picture's colour looks like
 /// from a little distance: neither noise nor fine detail moves it).
-fn block_chroma(img: &Rgb32f, block: usize) -> f64 {
+pub(crate) fn block_chroma(img: &Rgb32f, block: usize) -> f64 {
     let (mut s, mut n) = (0.0f64, 0.0f64);
     for by in 0..img.height / block {
         for bx in 0..img.width / block {

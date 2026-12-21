@@ -34,6 +34,11 @@ use lcc_raster::resample::{Filter, weights};
 use crate::local::NrcNoise;
 use crate::nrc_joint::{JointNoise, NOISE_FLOOR};
 
+mod linear;
+#[cfg(test)]
+pub(crate) use linear::green_gain_at;
+pub use linear::{LinearNoise, LinearSamples, LinearSourceNoise, Structure};
+
 /// The version of the sensor noise measurement a decode makes (`lcc_denoise_core::builtin::estimate_noise_by` on the
 /// repaired mosaic): stored with each measurement in the catalog, which measures a file again when its stored
 /// version is older. Raise it whenever the measurement or the decode before it changes what it reads.
@@ -122,10 +127,7 @@ impl SourceNoise {
     /// stages cannot be carried ([`joint_noise`]) or the measurement is not a usable model.
     pub fn joint_noise(&self, then: &[Resample], wb: Option<[[f32; 3]; 3]>) -> Option<JointNoise> {
         let noise = SensorNoise::new(self.a, self.b)?;
-        let matrix = match wb {
-            Some(w) => std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| w[i][k] * self.matrix[k][j]).sum())),
-            None => self.matrix,
-        };
+        let matrix = balanced(self.matrix, wb);
         let steps: Vec<Resample> = self.steps.iter().chain(then).copied().collect();
         joint_noise(noise, &Chain { develop: self.develop, multipliers: self.multipliers, matrix, resample: &steps })
     }
@@ -141,6 +143,14 @@ impl SourceNoise {
     /// The bits a cache key takes of it (every number exactly, the stages as written).
     pub fn key(&self) -> (u32, u32, String) {
         (self.a.to_bits(), self.b.to_bits(), format!("{:?}{:?}{:?}{:?}", self.develop, self.multipliers.map(f32::to_bits), self.matrix, self.steps))
+    }
+}
+
+/// A decode's colour `matrix`, then the render's white balance `wb` on top of it (`None`: as shot).
+fn balanced(matrix: [[f32; 3]; 3], wb: Option<[[f32; 3]; 3]>) -> [[f32; 3]; 3] {
+    match wb {
+        Some(w) => std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| w[i][k] * matrix[k][j]).sum())),
+        None => matrix,
     }
 }
 
@@ -541,8 +551,14 @@ pub fn joint_noise(noise: SensorNoise, chain: &Chain<'_>) -> Option<JointNoise> 
         Develop::Demosaic(method) => (*demosaic_transfer(method, chain.multipliers)?).clone(),
         Develop::Binned(k) => binned_transfer(k, chain.multipliers)?,
     };
+    carried(transfer, (f64::from(noise.a), f64::from(noise.b)), chain.multipliers, chain.matrix, chain.resample)
+}
+
+/// The noise model of a picture whose development passes unit noise on as `transfer`, with the sensor's noise `a · x + b`,
+/// through the colour model (`multipliers`, then `matrix`) and the resamplings ([`Chain`]).
+fn carried(transfer: Transfer, (a, b): (f64, f64), multipliers: [f32; 3], matrix: [[f32; 3]; 3], resample: &[Resample]) -> Option<JointNoise> {
     let (mut shot, mut read) = (transfer.shot, transfer.read);
-    for step in chain.resample {
+    for step in resample {
         let (kx, ky) = match *step {
             Resample::Resize { from, to, filter } => (AxisKernel::resize(from.0, to.0, filter)?, AxisKernel::resize(from.1, to.1, filter)?),
             Resample::Shift { x, y } => (AxisKernel::shift(x), AxisKernel::shift(y)),
@@ -558,8 +574,8 @@ pub fn joint_noise(noise: SensorNoise, chain: &Chain<'_>) -> Option<JointNoise> 
         shot = shot.through(&kx, &ky);
         read = read.through(&kx, &ky);
     }
-    let m = chain.matrix.map(|row| row.map(f64::from));
-    let wb = chain.multipliers.map(f64::from);
+    let m = matrix.map(|row| row.map(f64::from));
+    let wb = multipliers.map(f64::from);
     if !m.iter().flatten().all(|v| v.is_finite()) {
         return None;
     }
@@ -581,7 +597,6 @@ pub fn joint_noise(noise: SensorNoise, chain: &Chain<'_>) -> Option<JointNoise> 
         })
     };
     // a grey of luminance Y has white-balanced value Y / white: its shot noise is a · (Y / white) per unit of `shot`
-    let (a, b) = (f64::from(noise.a), f64::from(noise.b));
     let alpha = through(shot.own()).map(|v| a * v / white);
     let beta = through(read.own()).map(|v| b * v);
     if !alpha.iter().chain(beta.iter()).all(|v| v.is_finite() && *v >= 0.0) {

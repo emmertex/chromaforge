@@ -180,6 +180,10 @@ pub struct SourceInfo {
     /// the joint colour NR's noise model from process V14 ([`colour_noise`]). `None` for every other source (no mosaic, a
     /// layout or development not carried) and for a decode not asked for it (an edit on V13 or earlier).
     pub sensor_noise: Option<Arc<sensor_noise::SourceNoise>>,
+    /// The noise of a merge that holds linear RGB and no mosaic, and how the decode developed it
+    /// ([`sensor_noise::LinearSourceNoise`]): the joint colour NR's noise model from process V16. `None` for every other source
+    /// and for a decode not asked for it. Never together with `sensor_noise`.
+    pub linear_noise: Option<Arc<sensor_noise::LinearSourceNoise>>,
 }
 
 /// Hot, dead and stuck pixels corrected on a raw's mosaic while it was decoded.
@@ -243,6 +247,7 @@ impl Default for SourceInfo {
             bits_per_sample: None,
             float: false,
             sensor_noise: None,
+            linear_noise: None,
         }
     }
 }
@@ -1029,22 +1034,35 @@ fn joint_nr_reach(s: &DevelopSettings, detail_scale: f32) -> f64 {
 }
 
 /// Whether the joint colour NR filters the sensor's noise carried to the render ([`sensor_noise`]) rather than the
-/// noise measured on the render: from process V14, for a source that has it ([`SourceInfo::sensor_noise`]), unless a
+/// noise measured on the render: from process V14, for a source that has it ([`SourceInfo::sensor_noise`]),
+/// from V16 for a merge that has its own ([`SourceInfo::linear_noise`], which V14 leaves alone), unless a
 /// stage before the colour NR changes the noise in a way not carried: the camera's local tone map (a gain that varies
 /// over the picture) and a mix with the AI-denoised picture. (Source plug-in filters keep the measured noise too:
 /// [`colour_noise`] asks before this.)
 pub fn carries_sensor_noise(info: &SourceInfo, s: &DevelopSettings) -> bool {
-    s.process.process() >= lcc_develop::Process::V14 && info.sensor_noise.is_some() && !local_tone::enabled(info, s) && s.denoise_amount() <= 0.0
+    let known = (s.process.process() >= lcc_develop::Process::V14 && info.sensor_noise.is_some()) || linear_noise(info, s).is_some();
+    known && !local_tone::enabled(info, s) && s.denoise_amount() <= 0.0
+}
+
+/// A merge's own noise, for a process that reads it.
+fn linear_noise<'a>(info: &'a SourceInfo, s: &DevelopSettings) -> Option<&'a sensor_noise::LinearSourceNoise> {
+    info.linear_noise.as_deref().filter(|_| s.process.process() >= lcc_develop::Process::V16)
 }
 
 /// The sensor's noise carried to the whole output frame of `p` ([`carries_sensor_noise`]): the source's development
 /// and decode, then the frame's orientation, prefilter and sample to its full size, under the render's white balance.
 fn carried_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc_joint::JointNoise> {
     let s = &*p.settings;
-    let source = info.sensor_noise.as_deref().filter(|_| carries_sensor_noise(info, s))?;
+    if !carries_sensor_noise(info, s) {
+        return None;
+    }
     let (fw, fh) = p.full_size;
     let steps = p.whole_frame.noise_steps(src.width, src.height, fw, fh);
-    source.joint_noise(&steps, local::wb_matrix_for(info, s))
+    let wb = local::wb_matrix_for(info, s);
+    match &info.sensor_noise {
+        Some(mosaic) => mosaic.joint_noise(&steps, wb),
+        None => linear_noise(info, s)?.joint_noise(&steps, wb),
+    }
 }
 
 /// The joint colour NR's noise model of the whole frame. From process V14, for a source that has the sensor's noise,
@@ -1123,7 +1141,7 @@ fn colour_noise_key(
         lum,
         detail_scale.to_bits(),
         // (the sensor's noise, when the model is carried from it)
-        carries_sensor_noise(info, s).then(|| info.sensor_noise.as_ref().map(|n| n.key())),
+        carries_sensor_noise(info, s).then(|| (info.sensor_noise.as_ref().map(|n| n.key()), linear_noise(info, s).map(|n| n.key()))),
     ))
 }
 
@@ -1957,6 +1975,8 @@ mod tests_geometry;
 mod tests_glow;
 #[cfg(test)]
 mod tests_hdr;
+#[cfg(test)]
+mod tests_linear_noise;
 #[cfg(test)]
 mod tests_local_curve;
 #[cfg(test)]

@@ -1835,6 +1835,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast::Saved. Restart {app} to go back to the library beside the app.",
+   "class": "guidance"
+  },
+  {
    "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast_error::<e>#4",
    "class": "failure"
   },
@@ -1859,12 +1863,20 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast::The check above is about the library in use now; the one just saved is in use from the next start of {app}.",
+   "class": "guidance"
+  },
+  {
    "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast_error::<e>#5",
    "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/ml_models.rs::model_row::toast_error::<e>",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::choose_runtime::toast::Saved. Restart {app} to load this ONNX Runtime library.",
+   "class": "guidance"
   },
   {
    "key": "crates/ui-egui/src/panels/ml_models.rs::choose_runtime::toast_error::<e>",
