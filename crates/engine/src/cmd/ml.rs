@@ -227,7 +227,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "AI Caption Model Status",
             [],
             None,
-            "{} → {modelId, installed, path, licence, url, attribution, sizeBytes, download: {state: running | done | failed | cancelled, bytes?, total?, error?} | null, onnxRuntime: {available, reason?}, running: {checked, total} | null, last}: whether the AI caption model (Florence-2-base-ft, MIT, about 275 MB) is installed, its download, and the last photo.aiCaption run. The query never loads ONNX Runtime: `available` says whether this build can use it, and `reason` says why not when it cannot",
+            "{} → {modelId, installed, path, licence, url, attribution, sizeBytes, download: {state: running | done | failed | cancelled, bytes?, total?, error?} | null, onnxRuntime: {available?, reason?}, running: {checked, total} | null, last}: whether the AI caption model (Florence-2-base-ft, MIT, about 275 MB) is installed, its download, and the last photo.aiCaption run. The query never loads ONNX Runtime: `available` says whether this build can use it (it is left out while the runtime has not been loaded yet, because that is not known without loading it), and `reason` says why not when it cannot",
             super::always,
             |s, p| s.ml_captions_status(p)
         ),

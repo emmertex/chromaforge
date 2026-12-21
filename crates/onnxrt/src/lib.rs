@@ -101,12 +101,25 @@ pub fn library_change_pending() -> bool {
         // a library is in this process but did not start: another one cannot be loaded beside it
         return imp::library_in_use();
     };
-    match library_override() {
+    change_pending(library_override().as_deref(), Some(&loaded), imp::loaded_from_override())
+}
+
+/// The decision itself, apart from the process it is made in: the saved path, the library in use, and whether the
+/// library in use came from a path the user chose.
+///
+/// The library in use is `None` when no library is loaded (the saved path is then in force at once). A saved path
+/// that names the library in use is not a change: the same library under another name is the same library.
+fn change_pending(saved: Option<&Path>, loaded: Option<&Path>, from_override: bool) -> bool {
+    let Some(loaded) = loaded else {
+        // no library is loaded: the saved path is in force as soon as it is
+        return false;
+    };
+    match saved {
         // no path saved: the next start looks for the library beside the app, which is not the one in use when the
         // library in use came from a path the user chose
-        None => imp::loaded_from_override(),
-        Some(saved) => match override_library_file(&saved) {
-            Some(file) => !same_file(&file, &loaded),
+        None => from_override,
+        Some(saved) => match override_library_file(saved) {
+            Some(file) => !same_file(&file, loaded),
             // a folder without the library in it: the saved path cannot be the loaded one
             None => true,
         },

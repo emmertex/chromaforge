@@ -189,8 +189,13 @@ fn a_chosen_library_is_saved_and_never_refused() {
     // a file is saved, whatever the runtime is doing
     let change = set_library_override(Some(library.clone())).unwrap();
     assert_eq!(library_override().as_deref(), Some(library.as_path()));
-    // the path waits for the next start only when the library in use is a different one
-    assert_eq!(change, if library_change_pending() { LibraryChange::AfterRestart } else { LibraryChange::Now });
+    // the path waits for the next start only when the library in use is a different one: the answer says which
+    // one it is, and it says the same as the state the process is in
+    let loaded = imp::peek().and_then(|rt| rt.ok()).map(|rt| rt.library.clone());
+    let expected =
+        if change_pending(Some(&library), loaded.as_deref(), imp::loaded_from_override()) { LibraryChange::AfterRestart } else { LibraryChange::Now };
+    assert_eq!(change, expected);
+    assert_eq!(change == LibraryChange::AfterRestart, library_change_pending());
 
     // a folder is saved too, and the library in it is found
     set_library_override(Some(dir.clone())).unwrap();
@@ -208,12 +213,10 @@ fn a_chosen_library_is_saved_and_never_refused() {
 #[test]
 fn a_pending_library_change_is_reported() {
     let _g = LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    // nothing saved: nothing pending (unless another test already loaded a library from a path, which cannot be
-    // swapped in this process either)
+    // nothing saved: nothing pending, unless another test already loaded a library from a path the user chose
+    // (that library cannot be swapped in this process either, so the next start looks elsewhere)
     set_library_override(None).unwrap();
-    if !imp::library_in_use() {
-        assert!(!library_change_pending());
-    }
+    assert_eq!(library_change_pending(), imp::loaded_from_override() && imp::library_in_use());
 
     let dir = std::env::temp_dir().join(format!("onnxrt-pending-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -221,10 +224,10 @@ fn a_pending_library_change_is_reported() {
     let library = dir.join(library_names()[0]);
     std::fs::write(&library, b"").unwrap();
     set_library_override(Some(library.clone())).unwrap();
-    // nothing is loaded in this process (or the runtime is not in this build): the path is in force
-    if !imp::library_in_use() {
-        assert!(!library_change_pending());
-    }
+    // the saved path is in force when nothing is loaded; when a library is in use, the path waits unless it names
+    // that library
+    let loaded = imp::peek().and_then(|rt| rt.ok()).map(|rt| rt.library.clone());
+    assert_eq!(library_change_pending(), change_pending(Some(&library), loaded.as_deref(), imp::loaded_from_override()));
 
     // the same file under another name is the same file
     let link = dir.join("same-library");
@@ -235,6 +238,81 @@ fn a_pending_library_change_is_reported() {
     assert!(!same_file(&library, &dir.join("other")));
     let _ = std::fs::remove_dir_all(&dir);
     set_library_override(None).unwrap();
+}
+
+/// The decision a restart is asked for, for every state the process can be in: the library in use, the saved path,
+/// and whether the library in use came from a path the user chose.
+///
+/// This is the behaviour that matters and cannot be reached without a runtime in the process: a shared library cannot
+/// be swapped, so a path that is not the library in use waits for the next start (#2330).
+#[test]
+fn a_restart_is_asked_for_exactly_when_the_saved_path_is_not_the_library_in_use() {
+    let dir = std::env::temp_dir().join(format!("onnxrt-pending-table-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let loaded = dir.join(library_names()[0]);
+    std::fs::write(&loaded, b"").unwrap();
+    let other = dir.join("another-library");
+    std::fs::write(&other, b"").unwrap();
+    // the same library under another name
+    let link = dir.join("same-library");
+    let _ = std::fs::hard_link(&loaded, &link);
+    let same_under_another_name = link.exists();
+    // the folder holding the library in use
+    let folder = dir.join("bundle");
+    std::fs::create_dir_all(&folder).unwrap();
+    let in_folder = folder.join(library_names()[0]);
+    let _ = std::fs::hard_link(&loaded, &in_folder);
+    if !in_folder.exists() {
+        std::fs::write(&in_folder, b"").unwrap();
+    }
+
+    // no library is loaded: the saved path is in force at once
+    assert!(!change_pending(Some(&loaded), None, false), "nothing is loaded, so nothing waits");
+    assert!(!change_pending(None, None, false), "nothing is loaded and nothing is saved");
+    assert!(!change_pending(None, None, true), "nothing is loaded, so the choice is in force");
+
+    // the library in use is the saved one: no restart
+    assert!(!change_pending(Some(&loaded), Some(&loaded), false), "the saved path is the library in use");
+    assert!(!change_pending(Some(&loaded), Some(&loaded), true), "the saved path is the library in use");
+
+    // a hard link or a symlink to the library in use is the same library: no restart
+    if same_under_another_name {
+        assert!(!change_pending(Some(&link), Some(&loaded), false), "a hard link is the same library");
+        assert!(!change_pending(Some(&loaded), Some(&link), false), "a hard link is the same library");
+    }
+    if cfg!(unix) {
+        let symlink = dir.join("symlinked-library");
+        let _ = std::os::unix::fs::symlink(&loaded, &symlink);
+        if symlink.exists() {
+            assert!(!change_pending(Some(&symlink), Some(&loaded), false), "a symlink is the same library");
+            assert!(!change_pending(Some(&loaded), Some(&symlink), false), "a symlink is the same library");
+        }
+    }
+
+    // the folder holding the library in use: the library in it is the one in use
+    assert!(!change_pending(Some(&folder), Some(&in_folder), false), "the folder holds the library in use");
+    // a folder holding another library waits
+    let other_folder = dir.join("other-bundle");
+    std::fs::create_dir_all(&other_folder).unwrap();
+    std::fs::write(other_folder.join(library_names()[0]), b"").unwrap();
+    assert!(change_pending(Some(&other_folder), Some(&in_folder), false), "another folder waits");
+
+    // another library: a restart, because the one in use cannot be swapped
+    assert!(change_pending(Some(&other), Some(&loaded), false), "another library waits for the next start");
+    assert!(change_pending(Some(&other), Some(&loaded), true), "another library waits for the next start");
+    // a folder without the library in it cannot be the library in use
+    let empty_folder = dir.join("empty-bundle");
+    std::fs::create_dir_all(&empty_folder).unwrap();
+    assert!(change_pending(Some(&empty_folder), Some(&loaded), false), "a folder without the library waits");
+
+    // the choice was cleared while the library in use came from a path the user chose: the next start looks beside
+    // the app again, so a restart is asked for
+    assert!(change_pending(None, Some(&loaded), true), "the choice was cleared: the next start looks elsewhere");
+    // the library in use came with the app, so clearing the choice changes nothing
+    assert!(!change_pending(None, Some(&loaded), false), "the library in use came with the app");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The status says what is saved, what is loaded, and whether the app has to be started again.

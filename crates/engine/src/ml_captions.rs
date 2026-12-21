@@ -254,8 +254,9 @@ impl Session {
         let runtime = match lcc_onnxrt::peek() {
             Some(Ok(_)) => json!({"available": true}),
             Some(Err(e)) => json!({"available": false, "reason": e.to_string()}),
-            // nothing was loaded yet: this build can use ONNX Runtime, it just has not been asked to
-            None if lcc_onnxrt::compiled_in() => json!({"available": true, "reason": "ONNX Runtime is not loaded yet"}),
+            // nothing was loaded yet: this build can use ONNX Runtime, it just has not been asked to. Whether it
+            // really can is not known without loading it, so `available` stays out until it is.
+            None if lcc_onnxrt::compiled_in() => json!({"reason": "ONNX Runtime is not loaded yet"}),
             None => json!({"available": false, "reason": "ONNX Runtime is not available in this build"}),
         };
         let size: u64 = caption::download_files().iter().map(|f| f.size_bytes).sum();
