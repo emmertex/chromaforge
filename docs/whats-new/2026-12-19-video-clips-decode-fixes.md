@@ -1,0 +1,8 @@
+### Video clips: seeking, surround sound, 4:2:2 HEVC, trimmed and HDR clips
+- Seeking inside the sound of an MPEG-TS clip (.ts, .m2ts, .mts) lands at the time you asked for instead of running ahead of it: playback no longer starts late, and a trimmed export no longer starts with silence.
+- 5.1 and 7.1 AAC and Opus sound plays and exports with the channels where they belong: the centre was heard as the left channel and the bass channel as a surround.
+- HEVC video that cannot be decoded (the 10-bit 4:2:2 and 4:4:4 recordings of some cameras) is marked as not playable when you import it, like the H.264 ones already were, instead of failing at the first frame.
+- Scaled previews and exports of a clip come out at the size you asked for: a clip whose size is not a whole multiple of the target used to be decoded at up to half of it and enlarged afterwards, which looked soft.
+- A clip trimmed with an edit list in the file (a QuickTime or phone trim that was not re-encoded) starts at the edit and its duration ends with its last frame, instead of starting up to a second early; clips that start late or have longer sound no longer report a duration past their last frame.
+- HLG and PQ clips whose colour is only written in the video stream are marked as HDR; interlaced ProRes and DNxHD clips are deinterlaced like H.264 and MPEG-2 ones; AV1 clips with SMPTE 170M or DCI-P3 primaries get the right colours.
+- Matroska and WebM clips are dated in your time zone like MP4 clips, so they sort next to photos shot at the same moment; a date tag that is only a year no longer hides the movie header's date; a clip with a zero time scale is refused instead of being read at a made-up 30 fps.

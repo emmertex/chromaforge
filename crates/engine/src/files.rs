@@ -230,25 +230,23 @@ pub(crate) fn apply_video_info(info: &mut ProbeInfo, v: &lcc_video::VideoInfo) {
     info.duration = duration;
     info.captured = v.created.as_deref().and_then(video_date);
     info.meta.gps = v.gps.filter(|(la, lo)| la.is_finite() && lo.is_finite() && la.abs() <= 90.0 && lo.abs() <= 180.0);
-    info.video = Some(lcc_catalog::VideoMeta {
-        duration: duration.unwrap_or(0.0),
-        fps_num: v.fps_num,
-        fps_den: v.fps_den,
-        width: v.width,
-        height: v.height,
-        codec: v.codec.clone(),
-        has_audio: v.has_audio,
-        trim_in: 0.0,
-        trim_out: None,
-        poster_time: None,
-    });
+    // the stream facts the clip's commands use: the one conversion (and acceptance rule) the first-use
+    // probe shares ([`crate::video::VideoInfo::from_probe`]). A clip it refuses (undecodable, no duration
+    // or frame rate) imports described by its file only (`video: None`), and playing it says why; it is
+    // never catalogued with a zero duration, which would refuse every trim and poster time
+    match crate::video::VideoInfo::from_probe(v) {
+        Ok(facts) => info.video = Some(facts.to_meta()),
+        Err(why) => log::debug!("a clip not catalogued as playable ({why})"),
+    }
 }
 
 /// A clip's creation date (QuickTime `creationdate` / `©day`, ISO 8601) in the catalog's capture
 /// date form ([`lcc_meta::DateTime::to_iso`], as photos' Exif dates). `None` when it isn't a date.
 pub(crate) fn video_date(s: &str) -> Option<String> {
     let d = lcc_meta::DateTime::parse_iso(s)?;
-    // a bare year (`2026`) or a zero date is no capture time
+    // a date before 1901 (a zero or epoch-default date) is no capture time. A file whose only date is a
+    // year (lcc-video's last resort) keeps it as the year it is (`2026`, [`lcc_meta::DatePrecision::Year`]):
+    // `to_iso` writes the precision stated, never an invented day
     (d.year > 1900).then(|| d.to_iso())
 }
 

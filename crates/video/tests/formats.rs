@@ -11,6 +11,9 @@ use std::path::Path;
 use filmcraft_isobmff::{Brand, FourCc, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use lcc_video::{FrameReader, VideoError, poster, probe};
 
+mod common;
+use common::clean;
+
 const FRAMES: usize = 12;
 const W: u32 = 64;
 const H: u32 = 48;
@@ -251,15 +254,16 @@ fn check(name: &str, path: &Path, codec: &str) {
 }
 
 fn no_panic(path: &Path) {
-    let _ = probe(path);
-    if let Ok(mut r) = FrameReader::open(path) {
-        let _ = r.frame_at(0.0, Some(16));
-        let _ = r.frame_at(0.3, None);
-        let _ = r.frame_at(0.1, None);
+    clean("probe", probe(path));
+    if let Some(mut r) = clean("open", FrameReader::open(path)) {
+        clean("frame 0", r.frame_at(0.0, Some(16)));
+        clean("frame 0.3", r.frame_at(0.3, None));
+        clean("frame 0.1", r.frame_at(0.1, None));
     }
 }
 
-/// Truncations and random byte corruption of a clip never panic.
+/// Truncations and structured corruption of a clip never panic (a panicking decoder, caught as
+/// `Internal`, fails too).
 fn fuzz(name: &str, good: &[u8]) {
     let p = scratch(&format!("fuzz-{name}"));
     let mut cuts: Vec<usize> = (0..good.len()).step_by((good.len() / 60).max(1)).collect();
@@ -268,22 +272,7 @@ fn fuzz(name: &str, good: &[u8]) {
         std::fs::write(&p, &good[..n.min(good.len())]).expect("write");
         no_panic(&p);
     }
-    let mut s = 0x2545_f491_4f6c_dd1du64;
-    let mut rnd = || {
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        s
-    };
-    for _ in 0..150 {
-        let mut b = good.to_vec();
-        for _ in 0..1 + rnd() % 8 {
-            let i = (rnd() as usize) % b.len();
-            b[i] = rnd() as u8;
-        }
-        std::fs::write(&p, &b).expect("write");
-        no_panic(&p);
-    }
+    common::fuzz_clip(&format!("formats-{name}"), good, 150, no_panic);
 }
 
 #[test]
@@ -297,6 +286,38 @@ fn prores_in_mov() {
 fn dnxhr_in_mov() {
     let b = mp4_intra(SampleEntry::dnx(FourCc(*b"AVdh"), W as u16, H as u16), &dnx_frames());
     check("dnx.mov", &save("dnx.mov", &b), "dnxhd");
+}
+
+/// Interlaced ProRes and DNxHD are reported as interlaced (their scan type is in the frame
+/// header), so the reader deinterlaces them; progressive ones are not. The headers are patched:
+/// a probe reads only the header, so the picture data need not be field-coded.
+#[test]
+fn interlaced_intra_frames_are_reported_as_interlaced() {
+    let mut prores = prores_frames();
+    let progressive = mp4_intra(SampleEntry::prores(FourCc(*b"apch"), W as u16, H as u16), &prores);
+    assert!(!probe(&save("pr-prog.mov", &progressive)).expect("probe").interlaced);
+    // frame size (4), `icpf` (4), header size (2), version (2), encoder id (4), width, height (4):
+    // the next byte holds the chroma format (2 bits), 2 reserved and the interlace mode (2 bits)
+    for f in &mut prores {
+        assert_eq!(&f[4..8], b"icpf");
+        f[20] = (f[20] & !0x0C) | (1 << 2);
+    }
+    let top = mp4_intra(SampleEntry::prores(FourCc(*b"apch"), W as u16, H as u16), &prores);
+    assert!(probe(&save("pr-top.mov", &top)).expect("probe").interlaced);
+    for f in &mut prores {
+        f[20] = (f[20] & !0x0C) | (2 << 2);
+    }
+    let bottom = mp4_intra(SampleEntry::prores(FourCc(*b"apch"), W as u16, H as u16), &prores);
+    assert!(probe(&save("pr-bottom.mov", &bottom)).expect("probe").interlaced);
+
+    let mut dnx = dnx_frames();
+    let progressive = mp4_intra(SampleEntry::dnx(FourCc(*b"AVdh"), W as u16, H as u16), &dnx);
+    assert!(!probe(&save("dnx-prog.mov", &progressive)).expect("probe").interlaced);
+    for f in &mut dnx {
+        f[0x22] |= 4;
+    }
+    let interlaced = mp4_intra(SampleEntry::dnx(FourCc(*b"AVdh"), W as u16, H as u16), &dnx);
+    assert!(probe(&save("dnx-int.mov", &interlaced)).expect("probe").interlaced);
 }
 
 #[test]
@@ -407,6 +428,15 @@ fn interlaced_h264_is_decoded_and_deinterlaced() {
         // the bottom field (235) is rebuilt from the top one: no combing, the frame's own level
         assert_eq!(which(&f.image), k, "frame {k}");
     }
+    // the fields are separated only when the box decimation would not blend them already: by 3
+    // (96 -> 32) the bottom field is rebuilt, by 2 (96 -> 48) the decimation averages the two fields
+    let green = |img: &lcc_raster::Rgb32f| img.data.iter().map(|p| p[1]).sum::<f32>() / img.data.len() as f32;
+    let odd = rd.frame_at(0.0, Some(32)).expect("odd decimation");
+    let even = rd.frame_at(0.0, Some(48)).expect("even decimation");
+    assert_eq!((odd.image.width, odd.image.height), (21, 32));
+    assert_eq!((even.image.width, even.image.height), (32, 48));
+    assert_eq!(which(&odd.image), 0, "no combing at an odd decimation");
+    assert!(green(&even.image) > green(&odd.image) + 0.1, "even decimation blends the fields: {} vs {}", green(&even.image), green(&odd.image));
     assert!(poster(&path, None, 32).is_ok());
     fuzz("h264-paff.ts", &b);
 }
