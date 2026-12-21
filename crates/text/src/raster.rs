@@ -67,7 +67,17 @@ pub struct Coverage {
 
 impl Coverage {
     pub fn new(width: usize, height: usize) -> Self {
-        Self { width, height, acc: vec![0.0; width * height + 2] }
+        Self { width, height, acc: vec![0.0; width.saturating_mul(height).saturating_add(2)] }
+    }
+
+    /// Like [`Coverage::new`] but reports an allocation the size overflows or the allocator refuses
+    /// (`None`) instead of aborting, for sizes derived from input.
+    pub fn try_new(width: usize, height: usize) -> Option<Self> {
+        let n = width.checked_mul(height)?.checked_add(2)?;
+        let mut acc: Vec<f32> = Vec::new();
+        acc.try_reserve_exact(n).ok()?;
+        acc.resize(n, 0.0);
+        Some(Self { width, height, acc })
     }
 
     pub fn line(&mut self, p0: (f64, f64), p1: (f64, f64)) {
@@ -132,15 +142,16 @@ impl Coverage {
         }
     }
 
-    pub fn finish(self) -> Vec<f32> {
+    /// Integrate the accumulated edge deltas into per-pixel coverage, in place (no second buffer).
+    pub fn finish(mut self) -> Vec<f32> {
         let n = self.width * self.height;
-        let mut out = Vec::with_capacity(n);
+        self.acc.truncate(n);
         let mut sum = 0.0f32;
-        for v in &self.acc[..n] {
-            sum += v;
-            out.push(sum.abs().min(1.0));
+        for v in &mut self.acc {
+            sum += *v;
+            *v = sum.abs().min(1.0);
         }
-        out
+        self.acc
     }
 }
 

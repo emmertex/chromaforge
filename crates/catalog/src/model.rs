@@ -550,6 +550,11 @@ pub struct VideoMeta {
     pub poster_time: Option<f64>,
 }
 
+/// The default poster frame sits this far into the clip, as a fraction of its duration. The catalog
+/// (L3) cannot depend on the decoder crate, so this mirrors `lcc_video::DEFAULT_POSTER_FRACTION`
+/// (the decoder's definition); a test in `lcc-engine` (which sees both) keeps the two equal.
+pub const DEFAULT_POSTER_FRACTION: f64 = 0.1;
+
 impl VideoMeta {
     /// Frames per second (`None` when the rate is unknown, `fps_den == 0`).
     pub fn fps(&self) -> Option<f64> {
@@ -559,9 +564,9 @@ impl VideoMeta {
     pub fn trim_end(&self) -> f64 {
         self.trim_out.unwrap_or(self.duration)
     }
-    /// 10 % into the clip.
+    /// [`DEFAULT_POSTER_FRACTION`] into the clip; 0 for a duration that is not a positive number.
     pub fn default_poster_time(&self) -> f64 {
-        self.duration * 0.1
+        if self.duration.is_finite() && self.duration > 0.0 { self.duration * DEFAULT_POSTER_FRACTION } else { 0.0 }
     }
     /// The poster frame's time: the chosen one or the default.
     pub fn poster(&self) -> f64 {

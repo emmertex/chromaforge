@@ -205,13 +205,11 @@ const CAPTURE_ONE_REFUSES: [char; 4] = [';', ',', '<', '>'];
 
 /// A keyword list file's text: at most `MAX_LIST_BYTES`, UTF-8 (with or without a byte-order mark).
 fn read_list(path: &str) -> Result<String> {
-    use std::io::Read;
-    let file = std::fs::File::open(path).map_err(|e| bad("keyword.import", format!("{path}: {e}")))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_LIST_BYTES + 1).read_to_end(&mut bytes).map_err(|e| bad("keyword.import", format!("{path}: {e}")))?;
-    if bytes.len() as u64 > MAX_LIST_BYTES {
-        return Err(bad("keyword.import", format!("{path}: larger than {} MB, not a keyword list", MAX_LIST_BYTES >> 20)));
-    }
+    use crate::bounded_read::{ReadError, read_bounded};
+    let bytes = read_bounded(std::path::Path::new(path), MAX_LIST_BYTES).map_err(|e| match e {
+        ReadError::TooLarge(_) => bad("keyword.import", format!("{path}: larger than {} MB, not a keyword list", MAX_LIST_BYTES >> 20)),
+        e => bad("keyword.import", format!("{path}: {e}")),
+    })?;
     // Notepad and some exporters save UTF-16: say how to get the file in, not just that it isn't
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
         return Err(bad("keyword.import", format!("{path}: UTF-16 text. Save it as UTF-8 and import it again")));

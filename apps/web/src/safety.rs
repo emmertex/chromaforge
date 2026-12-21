@@ -207,9 +207,9 @@ async fn read_range(file: &web_sys::File, start: u64, end: u64) -> Result<Vec<u8
 pub async fn restore(file: web_sys::File, backend: Backend) -> Result<String, String> {
     let len = file.size() as u64;
     let tail = read_range(&file, len - tail_len(len), len).await?;
-    let (cd_offset, cd_size) = find_central(&tail)?;
-    let cd = read_range(&file, cd_offset, cd_offset + cd_size).await?;
-    let entries = parse_central(&cd)?;
+    let end = find_central(&tail, len)?;
+    let cd = read_range(&file, end.dir_offset, end.dir_offset + end.dir_size).await?;
+    let entries = parse_central(&cd, end.entries)?;
     if !entries.iter().any(|e| e.name == "library/catalog.snap" || e.name == "library/catalog.log") {
         return Err(format!("this isn't a {} library backup (no library/catalog files)", lcc_brand::DISPLAY_NAME));
     }

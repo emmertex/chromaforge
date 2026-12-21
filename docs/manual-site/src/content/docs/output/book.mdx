@@ -10,18 +10,19 @@ import NeedsImage from '../../../components/NeedsImage.astro';
 import { Aside } from '@astrojs/starlight/components';
 
 - Open: **Book** in the module bar.
-- **Book Settings**: Name, **Book** PDF or JPEG, **Size** (six presets or custom), **Cover** type, **Paper** note, **JPEG Quality**, **File Resolution**, **Sharpening**, **Colour Profile** (sRGB only), **Bleed**.
+- **Book Settings**: Name, **Book** PDF or JPEG, **Size** (six presets or custom), **Cover** type, **Paper** note, **JPEG Quality**, **File Resolution**, **Sharpening** (Off, Low, Standard, High), **Colour Profile** (sRGB only), **Bleed**.
+- **Sharpening** is the output sharpening every export uses, set for print (the Glossy medium; see [Output Sharpening](../export-size-sharpen/#output-sharpening)): it sharpens brightness only, so edges get no colour fringes and no light or dark rims, and Low, Standard and High are half, full and 1.6 times its amount. The radius grows with **File Resolution** (the same physical blur at 600 ppi as at 300, but never under the 0.7-pixel radius of Screen). Only the exported files are sharpened; the page in the editor is not.
 - **Auto Layout**: presets (one photo per page, left blank, with text, fill, two, four); **Auto Layout** places the selected or filmstrip photos, **Clear Layout** empties.
 - **Page**: **Add Page**, **Add Blank**, **Page Numbers** (position).
-- **Page Templates** (left): 26 templates sorted by photo count, text, blank and cover pages; ★ marks favourites.
+- **Page Templates** (left): 26 templates sorted by photo count, text, blank and cover pages; ★ marks favourites. Changing a page's template moves its photos (with their captions) and its typed text to the new template's slots in order; zoom, pan and padding start over, and photos or text with no slot left are dropped from the page (a message says how many).
 - **Guides**: bleed, text safe area, photo cells, filler text.
 - **Cell**: padding (linked or per side), zoom, pan, fill / fit; drag a cell to swap, or drag from the filmstrip.
 - **Text**: photo text (tokens or custom, above / below / over) and page text.
 - **Type**: font, style, size, opacity, colour, tracking, baseline, leading, kerning, columns, alignment; text presets.
 - **Background**: colour or a photo with opacity, global or per page.
 - Views: **Multi-Page**, **Spread**, **Single Page**, **Zoomed Page**.
-- **Export Book to PDF…**: one PDF with embedded fonts, sRGB profile, trim and bleed boxes; or a JPEG per page. A book too large for the computer's memory is refused with a dialog that says how much it needs and what to do.
-- **Saved Books**: stored as a book collection, plus a lossless book file.
+- **Export Book to PDF…**: one PDF with embedded fonts, sRGB profile, trim and bleed boxes (a photo or graphic that reaches the trim edge carries on into the bleed margin); or a JPEG per page. A book too large for the computer's memory is refused with a dialog that says how much it needs and what to do. A photo that has left the library, or a font this computer lacks, is named before the export starts, and so are the pages with a character that no installed font can draw (it would print as an empty box). Every file the export would write is checked against your originals before the first page is drawn, and each file is written whole (never half there); if an export stops part way, the message names the page files already written. In a JPEG export, a path that is an existing folder (or ends in a slash) gets files named after the book; any other name is the start of the page file names (`/out/MyBook` writes `/out/MyBook-001.jpg`…).
+- **Saved Books**: stored as a book collection, plus a lossless book file. A name is kept by one saved book: saving a different book under a taken name is refused, so no book's file is replaced. Opening a saved book says when it had to use the collection's layout instead of the book file (the layout has no captions or page text), and refuses a file written by a newer version.
 
 <Shot name="book-module" alt="Book module after Auto Layout, with page templates on the left" menu="Window ▸ Modules ▸ Book" />
 

@@ -425,3 +425,33 @@ fn a_newer_windows_webgpu_plug_in_is_refused() {
     assert!(webgpu_refusal(&dir.join("missing.dll"), true, false).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_fifo_an_empty_file_and_a_folder_are_no_model_and_the_fifo_is_not_opened() {
+    let dir = lcc_testkit::TempDir::new("lc-onnxrt-model-fifo");
+    let fifo = dir.join("model.onnx");
+    if !lcc_testkit::make_fifo(&fifo) {
+        lcc_testkit::skip!(System, "mkfifo is not available");
+        return;
+    }
+    let got = lcc_testkit::within(10, move || super::read_model(&fifo)).expect("a FIFO must not be opened");
+    assert!(got.is_err());
+    let empty = dir.join("empty.onnx");
+    std::fs::write(&empty, b"").unwrap();
+    assert!(super::read_model(&empty).is_err(), "an empty file");
+    assert!(super::read_model(&dir).is_err(), "a folder");
+    let fine = dir.join("fine.onnx");
+    std::fs::write(&fine, b"x").unwrap();
+    assert_eq!(super::read_model(&fine).unwrap(), b"x", "one byte is a file");
+}
+
+#[test]
+fn a_version_is_not_read_from_a_fifo() {
+    let dir = lcc_testkit::TempDir::new("lc-onnxrt-pe-fifo");
+    let fifo = dir.join("onnxruntime.dll");
+    if !lcc_testkit::make_fifo(&fifo) {
+        lcc_testkit::skip!(System, "mkfifo is not available");
+        return;
+    }
+    assert_eq!(lcc_testkit::within(10, move || super::pe_file_version(&fifo)).expect("a FIFO must not be opened"), None);
+}

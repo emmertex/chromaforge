@@ -1050,7 +1050,7 @@ fn every_history_section_is_named_and_translated() {
     for (history, bar) in
         [("levels", "levels"), ("curve", "curve"), ("grading", "grading"), ("lensBlur", "lensBlur"), ("basic", "light"), ("lens", "optics")]
     {
-        assert_eq!(right::group_name(history), Some(crate::panels::edit::section_title(bar)), "{history}");
+        assert_eq!(right::group_name(history), crate::panels::edit::sections().find(|(id, _)| *id == bar).map(|(_, t)| t), "{history}");
     }
     assert_eq!(right::group_name("no-such-section"), None);
     assert_eq!(right::group_title(Some("no-such-section"), "", &[]), "no-such-section");

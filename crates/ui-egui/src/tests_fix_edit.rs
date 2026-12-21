@@ -99,18 +99,16 @@ fn a_slider_whose_command_fails_says_so_once_and_closes_its_interaction() {
 /// it is a `section.<id>` command a header click can run (#16).
 #[test]
 fn the_sections_table_agrees_with_the_tool_profile_groups_and_the_section_commands() {
-    use crate::panels::edit::{SECTIONS, section_title};
+    use crate::panels::edit::sections;
     for (id, title) in crate::tool_profiles::GROUPS {
-        assert_eq!(SECTIONS.iter().find(|(s, _)| s == id).map(|(_, t)| *t), Some(*title), "{id} is a section of the panel with the group's title");
+        assert_eq!(sections().find(|(s, _)| s == id).map(|(_, t)| t), Some(*title), "{id} is a section of the panel with the group's title");
     }
     let mut seen = std::collections::HashSet::new();
     let mut app = app();
-    for (id, title) in SECTIONS {
-        assert!(seen.insert(*id), "{id} is listed once");
-        assert_eq!(section_title(id), *title);
+    for (id, _) in sections() {
+        assert!(seen.insert(id), "{id} is listed once");
         assert!(app.run(&format!("section.{id}"), json!({})).is_ok(), "section.{id} is a command");
     }
-    assert_eq!(section_title("noSuchSection"), "noSuchSection", "a section that is not listed is named by its id, not by nothing");
 }
 
 /// #07 (#134): the Basic section's eye reads and switches Basic and Color together: with only Color off (a command, a

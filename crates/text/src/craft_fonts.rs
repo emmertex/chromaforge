@@ -269,6 +269,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The per-file size limit is inclusive: a font file of exactly `MAX_FONT_FILE` bytes loads, one byte more is refused before it is read.
+    #[test]
+    fn load_dir_refuses_a_font_file_one_byte_over_the_limit() {
+        let dir = lcc_testkit::TempDir::new("lcc-text-craft-size");
+        std::fs::create_dir_all(dir.join("fonts")).unwrap();
+        std::fs::write(dir.join("fonts/manifest.txt"), "Big | Regular | fonts/big.ttf | Latn\n").unwrap();
+        let file = std::fs::File::create(dir.join("fonts/big.ttf")).unwrap();
+        file.set_len(MAX_FONT_FILE).unwrap();
+        let fonts = load_dir(&dir).expect("a file at the limit loads");
+        assert_eq!(fonts[0].bytes.as_ref().len() as u64, MAX_FONT_FILE);
+        drop(fonts);
+        file.set_len(MAX_FONT_FILE + 1).unwrap();
+        let err = load_dir(&dir).expect_err("one byte over is refused");
+        assert!(err.contains("too large"), "{err}");
+    }
+
     #[test]
     fn mincho_first_without_craft_fonts_is_identity() {
         let fallback = vec!["Noto Sans".to_string(), "Hiragino Sans".to_string()];

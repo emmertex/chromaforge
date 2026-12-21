@@ -3818,6 +3818,7 @@
   "Some caches were not restored from the backup.": "Niektóre pamięci podręczne nie zostały przywrócone z kopii zapasowej.",
   "Some lines of the place name files could not be read and were left out.": "Nie udało się odczytać niektórych wierszy plików z nazwami miejsc, więc je pominięto.",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "Nie udało się pobrać niektórych plików z nazwami miejsc, więc mogą brakować nazw regionów i krajów. Zaktualizuj nazwy miejsc, aby spróbować ponownie.",
+  "Some text on this page could not be drawn (it is too large, or its font could not be used).": "Nie udało się narysować części tekstu na tej stronie (jest zbyt duży albo nie można użyć jego czcionki).",
   "Sort Collections A–Z": "Sortuj kolekcje A–Z",
   "Soundtrack": "Ścieżka dźwiękowa",
   "Source Code": "Kod źródłowy",

@@ -30,7 +30,7 @@ use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupExisting};
 use eframe::wgpu;
 use lcc_engine::gpu::backend::{self, Backends, WindowRenderer};
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{Read, Seek, Write};
+use std::io::{Seek, Write};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -117,7 +117,7 @@ impl Files {
         self.dir.as_ref().map(|d| d.join("window-renderer-2"))
     }
     fn read(p: Option<PathBuf>) -> Option<WindowRenderer> {
-        std::fs::read_to_string(p?).ok().as_deref().and_then(WindowRenderer::parse)
+        lcc_readcap::read_text(&p?, MARKER_MAX, lcc_readcap::Follow::Links).ok().as_deref().and_then(WindowRenderer::parse)
     }
     fn write(p: Option<PathBuf>, r: WindowRenderer) {
         let Some(p) = p else { return };
@@ -150,7 +150,8 @@ impl Files {
         // through the locked handle (on Windows a lock refuses reads through any other); capped:
         // a renderer name is a few bytes and the file may hold anything
         let mut bytes = Vec::new();
-        let _ = (&mut f).take(MARKER_MAX).read_to_end(&mut bytes);
+        // (what was read before an error is kept, as it always was)
+        let _ = lcc_readcap::read_to_end_at_most(&mut f, &mut bytes, MARKER_MAX);
         if !bytes.is_empty() {
             Self::clear(&f, Some(m));
         }
@@ -250,8 +251,7 @@ fn lost_record(text: &str, version: &str, now: i64) -> LostRecord {
 
 /// A small settings file as text (at most [`MARKER_MAX`] bytes; the file is not trusted).
 fn read_capped(p: &std::path::Path) -> Option<String> {
-    let mut bytes = Vec::new();
-    File::open(p).ok()?.take(MARKER_MAX).read_to_end(&mut bytes).ok()?;
+    let bytes = lcc_readcap::read_prefix(p, MARKER_MAX, lcc_readcap::Follow::Links).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 

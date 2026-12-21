@@ -70,7 +70,15 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/book.rs::op::toast::<said>",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/book.rs::op::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/book.rs::center::toast::<said>",
    "class": "failure"
   },
   {

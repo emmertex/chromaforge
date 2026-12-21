@@ -3468,6 +3468,7 @@
   "Some caches were not restored from the backup.": "Einige Caches wurden aus der Sicherung nicht wiederhergestellt.",
   "Some lines of the place name files could not be read and were left out.": "Einige Zeilen der Ortsnamen-Dateien konnten nicht gelesen werden und wurden ausgelassen.",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "Einige Ortsnamen-Dateien konnten nicht heruntergeladen werden, daher fehlen möglicherweise Bundesländer und Ländernamen. Ortsnamen aktualisieren, um es erneut zu versuchen.",
+  "Some text on this page could not be drawn (it is too large, or its font could not be used).": "Manche Texte auf dieser Seite konnten nicht gezeichnet werden (sie sind zu groß oder ihre Schrift ließ sich nicht verwenden).",
   "Sort Albums A–Z": "Alben A–Z sortieren",
   "Sort Collections A–Z": "Sammlungen A–Z sortieren",
   "Sort Collections by Name": "Sammlungen nach Namen sortieren",

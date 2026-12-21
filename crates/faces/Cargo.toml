@@ -15,6 +15,8 @@ onnxruntime = ["lcc-onnxrt/ort"]
 [dependencies]
 lcc-brand = { workspace = true }
 lcc-onnxrt = { workspace = true }
+# opens a model file only if it is a plain file, and reads it up to a size
+lcc-readcap = { workspace = true }
 log = { workspace = true }
 ndarray = { version = "=0.17.2", default-features = false, features = ["std"] }
 # Rust intrinsics only, CPU-dispatched; no BLAS, cc/assembly or nested threading.

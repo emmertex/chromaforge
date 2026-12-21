@@ -3787,6 +3787,7 @@
   "Some caches were not restored from the backup.": "Sebagian cache tidak dipulihkan dari cadangan.",
   "Some lines of the place name files could not be read and were left out.": "Beberapa baris berkas nama tempat tidak dapat dibaca dan dilewati.",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "Beberapa berkas nama tempat tidak dapat diunduh, sehingga nama negara bagian dan negara mungkin tidak ada. Perbarui nama tempat untuk mencoba lagi.",
+  "Some text on this page could not be drawn (it is too large, or its font could not be used).": "Sebagian teks di halaman ini tidak dapat digambar (terlalu besar, atau fontnya tidak dapat digunakan).",
   "Sort Collections A–Z": "Urutkan koleksi A–Z",
   "Soundtrack": "Musik latar",
   "Source Code": "Kode sumber",

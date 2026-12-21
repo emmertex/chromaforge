@@ -3,7 +3,7 @@ use crate::popup_typeahead::PopupItems;
 use egui::epaint::{Mesh, Vertex};
 use egui::{Align2, Color32, Pos2, Rect, RichText, Sense, Stroke, pos2, vec2};
 use lcc_catalog::PhotoId;
-use lcc_develop::{ControlSpec, DevelopSettings, Section, ToneCurve, Track, WbMode, controls};
+use lcc_develop::{ControlSpec, DevelopSettings, PLUGIN_FILTERS_SECTION, Section, ToneCurve, Track, WbMode, controls};
 use lcc_geom::Point;
 use lcc_pipeline::{PARAM_AMOUNTS, ParametricCurve};
 use lcc_raster::{Clipped, Histogram, HistogramMode, HistogramScale};
@@ -427,439 +427,158 @@ fn floating_histogram(app: &mut LccApp, ctx: &egui::Context, id: PhotoId) {
     }
 }
 
-pub(crate) fn show_section(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, key: &str) {
-    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(ONLY_SECTION), key.to_string()));
-    show_controls(app, ui, id);
-    ui.ctx().data_mut(|d| d.remove::<String>(egui::Id::new(ONLY_SECTION)));
+/// What the sections' bodies share, worked out once a frame: the photo and how the panel is drawn.
+struct Cx {
+    id: PhotoId,
+    raw: bool,
+    video: bool,
+    preview_only: Option<String>,
+    /// The active tool profile's own sliders, for the Custom section.
+    custom: Vec<String>,
+    /// Drawn in the Edit panel, under the section headers; false for one section alone on a card of the Modern
+    /// layout's dock.
+    full: bool,
+    dense: bool,
 }
 
-const ONLY_SECTION: &str = "edit-only-section";
-
-fn only_section(ui: &egui::Ui) -> Option<String> {
-    ui.ctx().data(|d| d.get_temp::<String>(egui::Id::new(ONLY_SECTION)))
-}
-
-/// The Develop panel's sections and rows. Three notions of "dense" meet in it: `Tokens::dense` (the compact tokens:
-/// smaller rows and type, which the new look shares), `look::active(ctx)` / `look::dense(ui)` (the new look itself, the
-/// Compact layout: the kit's rows, cards and bars) and `dense` below (the new look drawn for the whole panel, not for a
-/// single section shown on its own in the dock).
-pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
-    let t = Tokens::get(ui.ctx());
-    let only = only_section(ui);
-    let shows = |key: &str| only.as_deref().is_none_or(|o| o == key);
-    let d = app.session.develop_of(id).unwrap_or_default();
+/// The settings the sections show (a raw's white balance as it renders, a relative one from 6500 K), and what the
+/// bodies share.
+fn prepare(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, full: bool) -> (Cx, std::sync::Arc<DevelopSettings>) {
     let raw = app.session.catalog.photo(id).is_some_and(|p| p.develops_raw() && !p.relative_wb());
-    let mut d = d;
+    let mut d = app.session.develop_of(id).unwrap_or_default();
     let shown = displayed_wb(app, id, &d);
     if shown != (d.wb.temp, d.wb.tint) {
         let wb = &mut std::sync::Arc::make_mut(&mut d).wb;
         (wb.temp, wb.tint) = shown;
     }
-    let preview_only = app.session.catalog.photo(id).and_then(|p| p.preview_only.clone());
+    let cx = Cx {
+        id,
+        raw,
+        video: crate::video_ui::photo_is_video(app, id),
+        preview_only: app.session.catalog.photo(id).and_then(|p| p.preview_only.clone()),
+        custom: app.ui.settings.tool_profiles.active().custom.clone(),
+        full,
+        dense: Tokens::get(ui.ctx()).dense && full,
+    };
+    (cx, d)
+}
 
-    if app.ui.soft_proof && only.is_none() {
-        soft_proofing(app, ui, id);
-    }
-    let full = only.is_none();
-    ui.ctx().data_mut(|m| m.insert_temp(egui::Id::new(TOOL_FILTER), full));
-    let dense = t.dense && full;
-    if !full && shows("profile") {
-        header_rows(app, ui, id, &d, preview_only.as_deref(), true);
-    }
-    let basic = crate::tool_profiles::group_shown(app, "light");
-    if full {
-        tool_profile_row(app, ui);
-        if !basic {
-            header_rows(app, ui, id, &d, preview_only.as_deref(), false);
+/// Whether a section's header has the eye that switches the section off.
+#[derive(Clone, Copy)]
+enum Eye {
+    None,
+    Own,
+    /// Basic's: only while Basic, or the Color section it took in, is switched off.
+    WhenBasicOff,
+}
+
+impl Eye {
+    fn shown(self, d: &DevelopSettings) -> bool {
+        match self {
+            Eye::None => false,
+            Eye::Own => true,
+            Eye::WhenBasicOff => !eye_on(d, "light"),
         }
     }
-    let video = crate::video_ui::photo_is_video(app, id);
-    let custom = app.ui.settings.tool_profiles.active().custom.clone();
-    if full && !custom.is_empty() {
-        section_with(app, ui, &d, crate::tool_profiles::CUSTOM, false, None, |app, ui, d| {
-            ui.push_id("toolProfileCustom", |ui| {
-                for c in &custom {
-                    custom_control(app, ui, d, c, raw);
-                }
-            });
-            ui.add_space(8.0);
-        });
+}
+
+type Body = fn(&mut LccApp, &mut egui::Ui, &Cx, &DevelopSettings);
+
+/// One section of the Edit panel. `key` is its `section.<key>` command, the section its eye switches, and the tool
+/// profile group that hides it.
+struct EditSection {
+    key: &'static str,
+    title: &'static str,
+    eye: Eye,
+    badge: Option<&'static str>,
+    /// Whether the section exists for this photo and mode at all.
+    shown: fn(&LccApp, &Cx, &DevelopSettings) -> bool,
+    body: Body,
+}
+
+fn always(_: &LccApp, _: &Cx, _: &DevelopSettings) -> bool {
+    true
+}
+
+fn custom_shown(_: &LccApp, cx: &Cx, _: &DevelopSettings) -> bool {
+    cx.full && !cx.custom.is_empty()
+}
+
+fn witchcraft_shown(app: &LccApp, _: &Cx, _: &DevelopSettings) -> bool {
+    crate::tool_profiles::witchcraft_shown(app)
+}
+
+fn hsl_shown(app: &LccApp, _: &Cx, d: &DevelopSettings) -> bool {
+    crate::tool_profiles::witchcraft_shown(app) && !crate::is_bw(d)
+}
+
+/// The Edit panel's sections, top to bottom.
+const SECTIONS: &[EditSection] = &[
+    EditSection { key: crate::tool_profiles::CUSTOM, title: "Custom", eye: Eye::None, badge: None, shown: custom_shown, body: custom_body },
+    EditSection { key: "light", title: "Basic", eye: Eye::WhenBasicOff, badge: None, shown: always, body: basic_body },
+    EditSection { key: "primaries", title: "Primaries", eye: Eye::Own, badge: Some("Witchcraft"), shown: witchcraft_shown, body: primaries_body },
+    EditSection { key: "hsl", title: "HSL Curves", eye: Eye::Own, badge: Some("Witchcraft"), shown: hsl_shown, body: hsl_body },
+    EditSection { key: "levels", title: "Levels", eye: Eye::Own, badge: None, shown: always, body: levels_body },
+    EditSection { key: "toneEq", title: "Tone Equalizer", eye: Eye::Own, badge: None, shown: always, body: tone_eq_body },
+    EditSection { key: "curve", title: "Tone Curve", eye: Eye::Own, badge: None, shown: always, body: curve_body },
+    EditSection { key: "mixer", title: "Color Mixer", eye: Eye::Own, badge: None, shown: always, body: mixer_body },
+    EditSection { key: "grading", title: "Color Grading", eye: Eye::Own, badge: None, shown: always, body: grading_body },
+    EditSection { key: "detail", title: "Detail", eye: Eye::Own, badge: None, shown: always, body: detail_body },
+    EditSection { key: "retouch", title: "Retouch", eye: Eye::Own, badge: None, shown: always, body: retouch_body },
+    EditSection { key: "optics", title: "Lens Corrections", eye: Eye::Own, badge: None, shown: always, body: optics_body },
+    EditSection { key: "lensBlur", title: "Lens Blur", eye: Eye::Own, badge: None, shown: always, body: lens_blur_body },
+    EditSection { key: "geometry", title: "Transform", eye: Eye::Own, badge: None, shown: always, body: geometry_body },
+    EditSection { key: "effects", title: "Effects", eye: Eye::Own, badge: None, shown: always, body: effects_body },
+    EditSection { key: "calibration", title: "Calibration", eye: Eye::Own, badge: None, shown: always, body: calibration_body },
+    EditSection { key: PLUGIN_FILTERS_SECTION, title: "Plug-in Filters", eye: Eye::Own, badge: None, shown: always, body: plugin_filters_body },
+];
+
+/// The sections of the panel as `(id, title)`, in the order of their bars (the title before translation).
+pub(crate) fn sections() -> impl Iterator<Item = (&'static str, &'static str)> {
+    SECTIONS.iter().map(|s| (s.key, s.title))
+}
+
+/// The sections one section's eye switches: Basic holds Color's white balance, presence and mixers as well (the `color`
+/// section has no bar of its own), so its eye shows and switches both.
+fn eye_sections(id: &str) -> &'static [&'static str] {
+    match id {
+        "light" => &["light", "color"],
+        _ => &[],
     }
-    // (no eye while Basic is on; one appears when it or Color has been turned off by a command or a sidecar, to turn them on)
-    let basic_switch = !eye_on(&d, "light");
-    section_with(app, ui, &d, "light", basic_switch, None, |app, ui, d| {
-        if full {
-            if let Some(s) = crate::look::dense(ui) {
-                ui.add_space(s.grid.pad - s.grid.step);
-            }
-            header_rows(app, ui, id, d, preview_only.as_deref(), false);
-        }
-        wb_rows(app, ui, d, raw);
-        card_group(ui, "Tone", true, |ui| {
-            crate::video_ui::video_gate(ui, video, |ui| hdr_row(app, ui, d));
-            for c in ["light.exposure", "light.contrast", "light.brightness"] {
-                control(app, ui, d, c, true);
-            }
-            set_break(ui);
-            for c in ["light.highlights", "light.shadows", "light.whites", "light.blacks"] {
-                control(app, ui, d, c, true);
-            }
-            if shown_here(app, ui, "option:contrastMode") {
-                contrast_mode_row(app, ui, d);
-            }
-        });
-        if !dense {
-            ui.add_space(6.0);
-        }
-        card_group(ui, "Presence", true, |ui| {
-            // video takes no local-contrast effects
-            crate::video_ui::video_gate(ui, video, |ui| {
-                for c in ["effects.texture", "effects.clarity", "effects.dehaze"] {
-                    control(app, ui, d, c, true);
-                }
-            });
-            set_break(ui);
-            control(app, ui, d, "color.vibrance", true);
-            control(app, ui, d, "color.saturation", true);
-        });
-        if !dense {
-            ui.add_space(6.0);
-        }
-        if d.hdr.enabled {
-            let open = app.ui.flyout_open("sdrRendition");
-            if fold_row(ui, "sdrRendition", "SDR Rendition", Icon::Sliders, open).clicked() {
-                app.ui.toggle_flyout("sdrRendition");
-            }
-            if open {
-                let sdr_shown = !super::detail::hdr_shown(app);
-                if !sdr_shown {
-                    egui::Frame::NONE
-                        .inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 2, bottom: 4 }, 2, 3))
-                        .show(ui, |ui| {
-                            let t = Tokens::get(ui.ctx());
-                            let r = ui.label(egui::RichText::new(crate::i18n::tr(SDR_SLIDERS_NOTE)).font(t.font(12.0)).color(t.text_dim));
-                            register(ui.ctx(), "note:sdrSlidersHidden", r.rect);
-                        });
-                }
-                crate::widgets::slider_group(ui, "sdrRendition", |ui| {
-                    for c in [
-                        "hdr.sdrBrightness",
-                        "hdr.sdrContrast",
-                        "hdr.sdrHighlights",
-                        "hdr.sdrShadows",
-                        "hdr.sdrWhites",
-                        "hdr.sdrClarity",
-                        "hdr.sdrBlend",
-                    ] {
-                        control(app, ui, d, c, sdr_shown);
-                    }
-                });
-                ui.add_space(6.0);
-            }
-        }
-        end_pad(ui);
-    });
-    if crate::tool_profiles::witchcraft_shown(app) {
-        if shows("primaries") {
-            section_with(app, ui, &d, "primaries", true, Some("Witchcraft"), |app, ui, d| {
-                super::witchcraft::primaries(app, ui, d);
-                end_pad(ui);
-            });
-        }
-        if shows("hsl") && !crate::is_bw(&d) {
-            section_with(app, ui, &d, "hsl", true, Some("Witchcraft"), |app, ui, d| {
-                super::witchcraft::hsl_curves(app, ui, d);
-                end_pad(ui);
-            });
-        }
+}
+
+/// Whether the eye of section `id` reads as on: every section it switches is on.
+fn eye_on(d: &DevelopSettings, id: &str) -> bool {
+    let held = eye_sections(id);
+    if held.is_empty() { d.section_enabled(id) } else { held.iter().all(|s| d.section_enabled(s)) }
+}
+
+/// Turns the sections of `id`'s eye on or off: one command for one section, one undo step for the several of Basic.
+pub(crate) fn set_eye(app: &mut LccApp, ctx: &egui::Context, id: &str, on: bool) {
+    let held = eye_sections(id);
+    if held.is_empty() {
+        app.run_reported(ctx, "develop.sectionEnabled", json!({"section": id, "enabled": on}));
+        return;
     }
-    section(app, ui, &d, "levels", |app, ui, d| {
-        super::levels::levels(app, ui, id, d);
-    });
-    section(app, ui, &d, "toneEq", |app, ui, d| {
-        sub_title(ui, crate::i18n::tr("Exposure by Luminance"));
-        for c in lcc_develop::controls::in_section(lcc_develop::Section::ToneEq).take(lcc_develop::tone_eq::BANDS) {
-            control(app, ui, d, c.id, true);
-        }
-        ui.add_space(6.0);
-        sub_title(ui, crate::i18n::tr("Mask"));
-        for c in ["toneEq.detail", "toneEq.size", "toneEq.edges", "toneEq.smoothing"] {
-            control(app, ui, d, c, true);
-        }
-        ui.add_space(8.0);
-    });
-    section(app, ui, &d, "curve", |app, ui, d| {
-        curve_editor(app, ui, id, d, CurveTarget::Photo);
-        end_pad(ui);
-    });
-    section(app, ui, &d, "mixer", |app, ui, d| {
-        let point = !crate::is_bw(d) && app.ui.flyout_open("pointColor");
-        // the new look: Mixer and Point Color are tabs on the card that holds them
-        if let Some(s) = crate::look::dense(ui) {
-            if crate::is_bw(d) {
-                plain_card(ui, |ui| mixer(app, ui, d));
-            } else {
-                ui.add_space(s.grid.pad);
-                let tabs = [("Mixer", "mixer"), ("Point Color", "pointColor")];
-                let picked = look_rows::tabbed_card(ui, "colorMixerTab", &tabs, usize::from(point), |ui| {
-                    if point {
-                        crate::video_ui::video_gate(ui, video, |ui| point_color(app, ui, d));
-                    } else {
-                        mixer(app, ui, d);
-                    }
-                });
-                if picked.is_some_and(|i| (i == 1) != point) {
-                    app.ui.toggle_flyout("pointColor");
-                }
-                ui.add_space(s.grid.step);
-            }
-            end_pad(ui);
-            return;
-        }
-        if !crate::is_bw(d) {
-            let items = [("Mixer", "mixer"), ("Point Color", "pointColor")];
-            let mut chosen = None;
-            egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 2, bottom: 6 }, 2, 3)).show(
-                ui,
-                |ui| {
-                    chosen = crate::widgets::segmented(ui, "colorMixerTab", &items, Some(usize::from(point)), 2);
-                },
-            );
-            if chosen.is_some_and(|i| (i == 1) != point) {
-                app.ui.toggle_flyout("pointColor");
-            }
-        }
-        if point {
-            crate::video_ui::video_gate(ui, video, |ui| point_color(app, ui, d));
-        } else {
-            mixer(app, ui, d);
-        }
-        end_pad(ui);
-    });
-    section(app, ui, &d, "grading", |app, ui, d| {
-        plain_card(ui, |ui| grading(app, ui, d, id));
-        end_pad(ui);
-    });
-    section(app, ui, &d, "detail", |app, ui, d| {
-        // Compact: the sharpening sliders under their caption, with short names
-        card_group(ui, "Sharpening", false, |ui| {
-            for c in ["detail.sharpenAmount", "detail.sharpenRadius", "detail.sharpenDetail", "detail.sharpenMasking"] {
-                control(app, ui, d, c, c == "detail.sharpenAmount" || d.detail.sharpen_amount > 0.0);
-            }
-        });
-        // AI Denoise is its own tool, apart from the manual noise reduction sliders below it
-        if shown_here(app, ui, "option:aiDenoise") {
-            // AI Denoise: how much of the photo's cleaned picture to mix in (raw files only), and what that picture is doing
-            let applicable = !matches!(app.session.denoise_photo_state(id), lcc_engine::denoise::PhotoState::NotApplicable);
-            let on = d.enhance.denoise_enabled();
-            // (the new look: the tick box is the card's name)
-            card_group(ui, if dense { "" } else { "AI Denoise" }, true, |ui| {
-                super::denoise::detail_toggle(app, ui, id, on, applicable);
-                control(app, ui, d, "enhance.denoise", applicable && on);
-                super::denoise::detail_status(app, ui, id, if on { d.enhance.denoise } else { 0.0 });
-            });
-        }
-        // under "Noise Reduction", as in Lightroom Classic: Luminance, Detail, Contrast, Color, …
-        card_group(ui, "Noise Reduction", true, |ui| {
-            for c in
-                ["detail.nrLuminance", "detail.nrDetail", "detail.nrContrast", "detail.nrColor", "detail.nrColorDetail", "detail.nrColorSmoothness"]
-            {
-                if c == "detail.nrColor" {
-                    set_break(ui);
-                }
-                control_short(app, ui, d, c, true);
-            }
-        });
-        // single outlier photosites, replaced in the raw mosaic (#1345): raws only
-        let raw_hot = app.session.catalog.photo(id).is_some_and(|p| p.develops_raw()) && shown_here(app, ui, "option:hotPixels");
-        if raw_hot && dense {
-            look_rows::pixel_row(app, ui, id, d);
-        } else if raw_hot {
-            egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 4, bottom: 0 }, 3, 0)).show(
-                ui,
-                |ui| {
-                    let mut on = d.detail.nr_outliers;
-                    if super::settings::check(ui, "detail.nrOutliers", &mut on, "Remove Hot Pixels") {
-                        edit_pixels(app, ui.ctx(), PixelEdit::Outliers(on));
-                    }
-                    let mut fix = d.sensor.fixes_pixels();
-                    if super::settings::check(ui, "sensor.pixelFix", &mut fix, "Fix Hot and Dead Pixels") {
-                        edit_pixels(app, ui.ctx(), PixelEdit::Fix(fix));
-                    }
-                    if let Some(text) = pixel_fix_note(app, id) {
-                        ui.label(egui::RichText::new(text).size(11.0).color(Tokens::get(ui.ctx()).text_dim));
-                    } else if fix && !app.session.media.profile_facts(id).known {
-                        ui.label(egui::RichText::new(" ").size(11.0));
-                    }
-                    let current = usize::from(d.sensor.highlight_mode());
-                    ui.horizontal(|ui| {
-                        ui.label(crate::i18n::tr("Highlights"));
-                        let r = crate::widgets::combo_box("sensor.highlightMode")
-                            .selected_text(highlight_name(current))
-                            .show_ui(ui, |ui| highlight_menu(ui, current));
-                        crate::widgets::register(ui.ctx(), "combo:sensor.highlightMode", r.response.rect);
-                        r.response.on_hover_text(crate::i18n::tr(HIGHLIGHT_TIP));
-                        if let Some(i) = r.inner.flatten() {
-                            edit_pixels(app, ui.ctx(), PixelEdit::Highlight(i));
-                        }
-                    });
-                },
-            );
-        }
-        end_pad(ui);
-    });
-    section(app, ui, &d, "retouch", |app, ui, d| super::retouch::panel(app, ui, d, id));
-    if d.optics.lens_profile && app.session.lens_profiles_stale(id) {
-        // (the attempt is recorded in the session whether or not it works, so a failure is told of once, not every frame)
-        let refreshed = app.session.refresh_lens_profiles(&[id]).map_err(|e| e.to_string());
-        app.report_once(ui.ctx(), refreshed);
+    app.run_reported(ctx, "develop.beginInteraction", json!({"label": "Toggle Section"}));
+    for section in held {
+        app.run_reported(ctx, "develop.sectionEnabled", json!({"section": section, "enabled": on}));
     }
-    section(app, ui, &d, "optics", |app, ui, d| {
-        let has_lens = app.session.catalog.photo(id).is_some_and(|p| lcc_engine::media::render_lens(p).is_some());
-        let default_row = shown_here(app, ui, "option:newPhotoDefault");
-        if dense {
-            // the new look: the ticks and the default line in one card, then a card for each group of sliders
-            plain_card(ui, |ui| {
-                lens_checks(app, ui, id, d, has_lens);
-                if default_row {
-                    lens_default_row(app, ui, id);
-                }
-            });
-            if d.optics.lens_profile {
-                card_group(ui, "Profile", true, |ui| {
-                    for c in ["optics.profileDistortion", "optics.profileVignetting"] {
-                        control(app, ui, d, c, has_lens);
-                    }
-                });
-            }
-            vignetting_calibration_section(app, ui, id, d);
-        } else {
-            lens_checks(app, ui, id, d, has_lens);
-            if d.optics.lens_profile {
-                for c in ["optics.profileDistortion", "optics.profileVignetting"] {
-                    control(app, ui, d, c, has_lens);
-                }
-            }
-            vignetting_calibration_section(app, ui, id, d);
-            if default_row {
-                lens_default_row(app, ui, id);
-            }
+    app.run_reported(ctx, "develop.endInteraction", json!({}));
+}
+
+/// The Solo Mode check box in a section header's context menu: `on` is whether it is on now, `reg` its widget id and
+/// `command` the command that turns it on or off (`{on: bool}`); a failure is told of.
+pub(crate) fn section_solo_menu(app: &mut LccApp, resp: &egui::Response, on: bool, reg: &str, command: &str) {
+    crate::widgets::context_menu(resp, |ui| {
+        let mut solo = on;
+        let item = ui.checkbox(&mut solo, crate::i18n::tr("Solo Mode"));
+        register(ui.ctx(), reg.to_string(), item.rect);
+        if item.clicked() {
+            app.run_reported(ui.ctx(), command, json!({"on": solo}));
+            ui.close();
         }
-        card_group(ui, "Manual", true, |ui| {
-            for c in ["optics.distortion", "optics.vignetting"] {
-                control(app, ui, d, c, true);
-            }
-            control(app, ui, d, "optics.vignettingMidpoint", d.optics.vignetting != 0.0);
-        });
-        if !dense {
-            ui.add_space(6.0);
-        }
-        let open = app.ui.flyout_open("defringe");
-        if fold_row(ui, "defringe", crate::i18n::tr("Defringe"), Icon::Picker, open).clicked() {
-            app.ui.toggle_flyout("defringe");
-        }
-        if open {
-            crate::widgets::slider_group(ui, "defringe", |ui| {
-                card_group(ui, "Purple", true, |ui| {
-                    control_short(app, ui, d, "optics.defringePurple", true);
-                    let on = d.optics.defringe_purple_amount > 0.0;
-                    control_short(app, ui, d, "optics.defringePurpleHueLo", on);
-                    control_short(app, ui, d, "optics.defringePurpleHueHi", on);
-                });
-                card_group(ui, "Green", true, |ui| {
-                    control_short(app, ui, d, "optics.defringeGreen", true);
-                    let on = d.optics.defringe_green_amount > 0.0;
-                    control_short(app, ui, d, "optics.defringeGreenHueLo", on);
-                    control_short(app, ui, d, "optics.defringeGreenHueHi", on);
-                });
-                card_group(ui, "Lateral Chromatic Aberration", true, |ui| {
-                    control_short(app, ui, d, "optics.caRed", true);
-                    control_short(app, ui, d, "optics.caBlue", true);
-                });
-            });
-        }
-        end_pad(ui);
     });
-    section(app, ui, &d, "lensBlur", lens_blur_body);
-    section(app, ui, &d, "geometry", |app, ui, _| super::right::transform_body(app, ui, id));
-    section(app, ui, &d, "effects", |app, ui, d| {
-        card_group(ui, "Vignette", true, |ui| {
-            if shown_here(app, ui, "option:vignetteStyle") {
-                use lcc_develop::VignetteStyle as V;
-                let styles = [
-                    (V::HighlightPriority, "Highlight", "highlightPriority"),
-                    (V::ColorPriority, "Color", "colorPriority"),
-                    (V::PaintOverlay, "Paint", "paintOverlay"),
-                ];
-                let items: Vec<(&str, &str)> = styles.iter().map(|(_, l, k)| (*l, *k)).collect();
-                let active = styles.iter().position(|(v, _, _)| *v == d.vignette.style);
-                let chosen = enum_chooser(ui, "vignetteStyle", &items, active, Some("Style"), 3);
-                if let Some((style, ..)) = chosen.and_then(|i| styles.get(i)) {
-                    merge_setting(app, ui.ctx(), &VIGNETTE_STYLE, serde_json::to_value(style).unwrap_or_default());
-                }
-            }
-            for c in ["vignette.amount", "vignette.midpoint", "vignette.feather", "vignette.roundness", "vignette.highlights"] {
-                let enabled = c == "vignette.amount" || d.vignette.amount != 0.0;
-                control(app, ui, d, c, enabled);
-            }
-        });
-        card_group(ui, "Glow", true, |ui| {
-            if shown_here(app, ui, "option:glowComposite") {
-                use lcc_develop::GlowComposite as G;
-                let modes = [(G::Screen, "glow composite|Screen", "screen"), (G::Add, "glow composite|Add", "add")];
-                let items: Vec<(&str, &str)> = modes.iter().map(|(_, l, k)| (*l, *k)).collect();
-                let active = modes.iter().position(|(v, _, _)| *v == d.glow.mode);
-                let chosen = enum_chooser(ui, "glowComposite", &items, active, Some("Mode"), 2);
-                if let Some((mode, ..)) = chosen.and_then(|i| modes.get(i)) {
-                    merge_setting(app, ui.ctx(), &GLOW_MODE, serde_json::to_value(mode).unwrap_or_default());
-                }
-            }
-            for c in ["glow.amount", "glow.threshold", "glow.spread", "glow.gain", "glow.gamma", "glow.ratio", "glow.recovery"] {
-                let enabled = c == "glow.amount" || d.glow.amount != 0.0;
-                control(app, ui, d, c, enabled);
-            }
-        });
-        card_group(ui, "Grain", true, |ui| {
-            // process V7's particle grain has its own controls (OneSlips); earlier processes render the
-            // value-noise grain, which only reads Amount, Size and Roughness
-            let particles = d.process.process() >= lcc_develop::Process::V7;
-            let grain: &[&str] = if particles {
-                &[
-                    "grain.amount",
-                    "grain.size",
-                    "grain.sizeVariation",
-                    "grain.roughness",
-                    "grain.clumping",
-                    "grain.color",
-                    "grain.response",
-                    "grain.seed",
-                ]
-            } else {
-                &["grain.amount", "grain.size", "grain.roughness"]
-            };
-            for c in grain {
-                control(app, ui, d, c, *c == "grain.amount" || d.grain.amount != 0.0);
-            }
-        });
-        end_pad(ui);
-    });
-    section(app, ui, &d, "calibration", |app, ui, d| {
-        card_group(ui, "Shadows", true, |ui| {
-            control_short(app, ui, d, "calibration.shadowsTint", true);
-        });
-        for (title, k) in [("Red Primary", "red"), ("Green Primary", "green"), ("Blue Primary", "blue")] {
-            card_group(ui, title, true, |ui| {
-                control_short(app, ui, d, &format!("calibration.{k}Hue"), true);
-                control_short(app, ui, d, &format!("calibration.{k}Sat"), true);
-            });
-        }
-        end_pad(ui);
-    });
-    if shows("plugins") {
-        super::plugin_filters::show(app, ui, &d);
-    }
-    ui.add_space(40.0);
-    ui.ctx().data_mut(|m| m.remove::<bool>(egui::Id::new(TOOL_FILTER)));
 }
 
 /// A choice among a few named values (Vignette Style, Glow Composite): in the new look the kit's joined keys under the
@@ -873,6 +592,441 @@ fn enum_chooser(ui: &mut egui::Ui, id: &str, items: &[(&str, &str)], active: Opt
         chosen = crate::widgets::segmented(ui, id, items, active, per_row);
     });
     chosen
+}
+
+/// A lens profile matched before the lens database changed is matched again before Lens Corrections draws.
+fn refresh_lens_profiles(app: &mut LccApp, ctx: &egui::Context, id: PhotoId, d: &DevelopSettings) {
+    if d.optics.lens_profile && app.session.lens_profiles_stale(id) {
+        // (the attempt is recorded in the session whether or not it works, so a failure is told of once, not every frame)
+        let refreshed = app.session.refresh_lens_profiles(&[id]).map_err(|e| e.to_string());
+        app.report_once(ctx, refreshed);
+    }
+}
+
+fn blocked_for_video(app: &LccApp, key: &str) -> bool {
+    !crate::video_ui::section_allowed(key) && app.session.active().is_some_and(|p| crate::video_ui::photo_is_video(app, p))
+}
+
+/// The Edit panel: soft proofing, the tool profile row, then each section under its header.
+pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
+    let (cx, d) = prepare(app, ui, id, true);
+    if app.ui.soft_proof {
+        soft_proofing(app, ui, id);
+    }
+    ui.ctx().data_mut(|m| m.insert_temp(egui::Id::new(TOOL_FILTER), true));
+    let basic = crate::tool_profiles::group_shown(app, "light");
+    tool_profile_row(app, ui);
+    if !basic {
+        header_rows(app, ui, id, &d, cx.preview_only.as_deref(), false);
+    }
+    for s in SECTIONS {
+        if s.key == "optics" {
+            refresh_lens_profiles(app, ui.ctx(), id, &d);
+        }
+        if (s.shown)(app, &cx, &d) {
+            section_with(app, ui, &d, s.key, s.title, s.eye.shown(&d), s.badge, |app, ui, d| (s.body)(app, ui, &cx, d));
+        }
+    }
+    ui.add_space(40.0);
+    ui.ctx().data_mut(|m| m.remove::<bool>(egui::Id::new(TOOL_FILTER)));
+}
+
+/// One section's body with no header, as a card of the Modern layout's dock shows it; the tool profile hides none
+/// of it. `profile` is the profile and treatment rows.
+pub(crate) fn section_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, key: &str) {
+    let (cx, d) = prepare(app, ui, id, false);
+    ui.ctx().data_mut(|m| m.insert_temp(egui::Id::new(TOOL_FILTER), false));
+    if key == "profile" {
+        header_rows(app, ui, id, &d, cx.preview_only.as_deref(), true);
+    }
+    refresh_lens_profiles(app, ui.ctx(), id, &d);
+    if let Some(s) = SECTIONS.iter().find(|s| s.key == key).filter(|s| (s.shown)(app, &cx, &d)) {
+        let blocked = blocked_for_video(app, key);
+        crate::video_ui::video_gate(ui, blocked, |ui| (s.body)(app, ui, &cx, &d));
+    }
+    ui.add_space(40.0);
+    ui.ctx().data_mut(|m| m.remove::<bool>(egui::Id::new(TOOL_FILTER)));
+}
+
+fn custom_body(app: &mut LccApp, ui: &mut egui::Ui, cx: &Cx, d: &DevelopSettings) {
+    let raw = cx.raw;
+    ui.push_id("toolProfileCustom", |ui| {
+        for c in &cx.custom {
+            custom_control(app, ui, d, c, raw);
+        }
+    });
+    ui.add_space(8.0);
+}
+
+fn basic_body(app: &mut LccApp, ui: &mut egui::Ui, cx: &Cx, d: &DevelopSettings) {
+    let (id, raw, video, dense, full) = (cx.id, cx.raw, cx.video, cx.dense, cx.full);
+    if full {
+        if let Some(s) = crate::look::dense(ui) {
+            ui.add_space(s.grid.pad - s.grid.step);
+        }
+        header_rows(app, ui, id, d, cx.preview_only.as_deref(), false);
+    }
+    wb_rows(app, ui, d, raw);
+    card_group(ui, "Tone", true, |ui| {
+        crate::video_ui::video_gate(ui, video, |ui| hdr_row(app, ui, d));
+        for c in ["light.exposure", "light.contrast", "light.brightness"] {
+            control(app, ui, d, c, true);
+        }
+        set_break(ui);
+        for c in ["light.highlights", "light.shadows", "light.whites", "light.blacks"] {
+            control(app, ui, d, c, true);
+        }
+        if shown_here(app, ui, "option:contrastMode") {
+            contrast_mode_row(app, ui, d);
+        }
+    });
+    if !dense {
+        ui.add_space(6.0);
+    }
+    card_group(ui, "Presence", true, |ui| {
+        // video takes no local-contrast effects
+        crate::video_ui::video_gate(ui, video, |ui| {
+            for c in ["effects.texture", "effects.clarity", "effects.dehaze"] {
+                control(app, ui, d, c, true);
+            }
+        });
+        set_break(ui);
+        control(app, ui, d, "color.vibrance", true);
+        control(app, ui, d, "color.saturation", true);
+    });
+    if !dense {
+        ui.add_space(6.0);
+    }
+    if d.hdr.enabled {
+        let open = app.ui.flyout_open("sdrRendition");
+        if fold_row(ui, "sdrRendition", "SDR Rendition", Icon::Sliders, open).clicked() {
+            app.ui.toggle_flyout("sdrRendition");
+        }
+        if open {
+            let sdr_shown = !super::detail::hdr_shown(app);
+            if !sdr_shown {
+                egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 2, bottom: 4 }, 2, 3)).show(
+                    ui,
+                    |ui| {
+                        let t = Tokens::get(ui.ctx());
+                        let r = ui.label(egui::RichText::new(crate::i18n::tr(SDR_SLIDERS_NOTE)).font(t.font(12.0)).color(t.text_dim));
+                        register(ui.ctx(), "note:sdrSlidersHidden", r.rect);
+                    },
+                );
+            }
+            crate::widgets::slider_group(ui, "sdrRendition", |ui| {
+                for c in
+                    ["hdr.sdrBrightness", "hdr.sdrContrast", "hdr.sdrHighlights", "hdr.sdrShadows", "hdr.sdrWhites", "hdr.sdrClarity", "hdr.sdrBlend"]
+                {
+                    control(app, ui, d, c, sdr_shown);
+                }
+            });
+            ui.add_space(6.0);
+        }
+    }
+    end_pad(ui);
+}
+
+fn primaries_body(app: &mut LccApp, ui: &mut egui::Ui, _: &Cx, d: &DevelopSettings) {
+    super::witchcraft::primaries(app, ui, d);
+    end_pad(ui);
+}
+
+fn hsl_body(app: &mut LccApp, ui: &mut egui::Ui, _: &Cx, d: &DevelopSettings) {
+    super::witchcraft::hsl_curves(app, ui, d);
+    end_pad(ui);
+}
+
+fn levels_body(app: &mut LccApp, ui: &mut egui::Ui, cx: &Cx, d: &DevelopSettings) {
+    let id = cx.id;
+    super::levels::levels(app, ui, id, d);
+}
+
+fn tone_eq_body(app: &mut LccApp, ui: &mut egui::Ui, _: &Cx, d: &DevelopSettings) {
+    sub_title(ui, crate::i18n::tr("Exposure by Luminance"));
+    for c in lcc_develop::controls::in_section(lcc_develop::Section::ToneEq).take(lcc_develop::tone_eq::BANDS) {
+        control(app, ui, d, c.id, true);
+    }
+    ui.add_space(6.0);
+    sub_title(ui, crate::i18n::tr("Mask"));
+    for c in ["toneEq.detail", "toneEq.size", "toneEq.edges", "toneEq.smoothing"] {
+        control(app, ui, d, c, true);
+    }
+    ui.add_space(8.0);
+}
+
+fn curve_body(app: &mut LccApp, ui: &mut egui::Ui, cx: &Cx, d: &DevelopSettings) {
+    let id = cx.id;
+    curve_editor(app, ui, id, d, CurveTarget::Photo);
+    end_pad(ui);
+}
+
+fn mixer_body(app: &mut LccApp, ui: &mut egui::Ui, cx: &Cx, d: &DevelopSettings) {
+    let video = cx.video;
+    let point = !crate::is_bw(d) && app.ui.flyout_open("pointColor");
+    // the new look: Mixer and Point Color are tabs on the card that holds them
+    if let Some(s) = crate::look::dense(ui) {
+        if crate::is_bw(d) {
+            plain_card(ui, |ui| mixer(app, ui, d));
+        } else {
+            ui.add_space(s.grid.pad);
+            let tabs = [("Mixer", "mixer"), ("Point Color", "pointColor")];
+            let picked = look_rows::tabbed_card(ui, "colorMixerTab", &tabs, usize::from(point), |ui| {
+                if point {
+                    crate::video_ui::video_gate(ui, video, |ui| point_color(app, ui, d));
+                } else {
+                    mixer(app, ui, d);
+                }
+            });
+            if picked.is_some_and(|i| (i == 1) != point) {
+                app.ui.toggle_flyout("pointColor");
+            }
+            ui.add_space(s.grid.step);
+        }
+        end_pad(ui);
+        return;
+    }
+    if !crate::is_bw(d) {
+        let items = [("Mixer", "mixer"), ("Point Color", "pointColor")];
+        let mut chosen = None;
+        egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 2, bottom: 6 }, 2, 3)).show(
+            ui,
+            |ui| {
+                chosen = crate::widgets::segmented(ui, "colorMixerTab", &items, Some(usize::from(point)), 2);
+            },
+        );
+        if chosen.is_some_and(|i| (i == 1) != point) {
+            app.ui.toggle_flyout("pointColor");
+        }
+    }
+    if point {
+        crate::video_ui::video_gate(ui, video, |ui| point_color(app, ui, d));
+    } else {
+        mixer(app, ui, d);
+    }
+    end_pad(ui);
+}
+
+fn grading_body(app: &mut LccApp, ui: &mut egui::Ui, cx: &Cx, d: &DevelopSettings) {
+    let id = cx.id;
+    plain_card(ui, |ui| grading(app, ui, d, id));
+    end_pad(ui);
+}
+
+fn detail_body(app: &mut LccApp, ui: &mut egui::Ui, cx: &Cx, d: &DevelopSettings) {
+    let (id, dense) = (cx.id, cx.dense);
+    // Compact: the sharpening sliders under their caption, with short names
+    card_group(ui, "Sharpening", false, |ui| {
+        for c in ["detail.sharpenAmount", "detail.sharpenRadius", "detail.sharpenDetail", "detail.sharpenMasking"] {
+            control(app, ui, d, c, c == "detail.sharpenAmount" || d.detail.sharpen_amount > 0.0);
+        }
+    });
+    // AI Denoise is its own tool, apart from the manual noise reduction sliders below it
+    if shown_here(app, ui, "option:aiDenoise") {
+        // AI Denoise: how much of the photo's cleaned picture to mix in (raw files only), and what that picture is doing
+        let applicable = !matches!(app.session.denoise_photo_state(id), lcc_engine::denoise::PhotoState::NotApplicable);
+        let on = d.enhance.denoise_enabled();
+        // (the new look: the tick box is the card's name)
+        card_group(ui, if dense { "" } else { "AI Denoise" }, true, |ui| {
+            super::denoise::detail_toggle(app, ui, id, on, applicable);
+            control(app, ui, d, "enhance.denoise", applicable && on);
+            super::denoise::detail_status(app, ui, id, if on { d.enhance.denoise } else { 0.0 });
+        });
+    }
+    // under "Noise Reduction", as in Lightroom Classic: Luminance, Detail, Contrast, Color, …
+    card_group(ui, "Noise Reduction", true, |ui| {
+        for c in ["detail.nrLuminance", "detail.nrDetail", "detail.nrContrast", "detail.nrColor", "detail.nrColorDetail", "detail.nrColorSmoothness"] {
+            if c == "detail.nrColor" {
+                set_break(ui);
+            }
+            control_short(app, ui, d, c, true);
+        }
+    });
+    // single outlier photosites, replaced in the raw mosaic (#1345): raws only
+    let raw_hot = app.session.catalog.photo(id).is_some_and(|p| p.develops_raw()) && shown_here(app, ui, "option:hotPixels");
+    if raw_hot && dense {
+        look_rows::pixel_row(app, ui, id, d);
+    } else if raw_hot {
+        egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 4, bottom: 0 }, 3, 0)).show(
+            ui,
+            |ui| {
+                let mut on = d.detail.nr_outliers;
+                if super::settings::check(ui, "detail.nrOutliers", &mut on, "Remove Hot Pixels") {
+                    edit_pixels(app, ui.ctx(), PixelEdit::Outliers(on));
+                }
+                let mut fix = d.sensor.fixes_pixels();
+                if super::settings::check(ui, "sensor.pixelFix", &mut fix, "Fix Hot and Dead Pixels") {
+                    edit_pixels(app, ui.ctx(), PixelEdit::Fix(fix));
+                }
+                if let Some(text) = pixel_fix_note(app, id) {
+                    ui.label(egui::RichText::new(text).size(11.0).color(Tokens::get(ui.ctx()).text_dim));
+                } else if fix && !app.session.media.profile_facts(id).known {
+                    ui.label(egui::RichText::new(" ").size(11.0));
+                }
+                let current = usize::from(d.sensor.highlight_mode());
+                ui.horizontal(|ui| {
+                    ui.label(crate::i18n::tr("Highlights"));
+                    let r = crate::widgets::combo_box("sensor.highlightMode")
+                        .selected_text(highlight_name(current))
+                        .show_ui(ui, |ui| highlight_menu(ui, current));
+                    crate::widgets::register(ui.ctx(), "combo:sensor.highlightMode", r.response.rect);
+                    r.response.on_hover_text(crate::i18n::tr(HIGHLIGHT_TIP));
+                    if let Some(i) = r.inner.flatten() {
+                        edit_pixels(app, ui.ctx(), PixelEdit::Highlight(i));
+                    }
+                });
+            },
+        );
+    }
+    end_pad(ui);
+}
+
+fn retouch_body(app: &mut LccApp, ui: &mut egui::Ui, cx: &Cx, d: &DevelopSettings) {
+    let id = cx.id;
+    super::retouch::panel(app, ui, d, id);
+}
+
+fn optics_body(app: &mut LccApp, ui: &mut egui::Ui, cx: &Cx, d: &DevelopSettings) {
+    let (id, dense) = (cx.id, cx.dense);
+    let has_lens = app.session.catalog.photo(id).is_some_and(|p| lcc_engine::media::render_lens(p).is_some());
+    let default_row = shown_here(app, ui, "option:newPhotoDefault");
+    if dense {
+        // the new look: the ticks and the default line in one card, then a card for each group of sliders
+        plain_card(ui, |ui| {
+            lens_checks(app, ui, id, d, has_lens);
+            if default_row {
+                lens_default_row(app, ui, id);
+            }
+        });
+        if d.optics.lens_profile {
+            card_group(ui, "Profile", true, |ui| {
+                for c in ["optics.profileDistortion", "optics.profileVignetting"] {
+                    control(app, ui, d, c, has_lens);
+                }
+            });
+        }
+        vignetting_calibration_section(app, ui, id, d);
+    } else {
+        lens_checks(app, ui, id, d, has_lens);
+        if d.optics.lens_profile {
+            for c in ["optics.profileDistortion", "optics.profileVignetting"] {
+                control(app, ui, d, c, has_lens);
+            }
+        }
+        vignetting_calibration_section(app, ui, id, d);
+        if default_row {
+            lens_default_row(app, ui, id);
+        }
+    }
+    card_group(ui, "Manual", true, |ui| {
+        for c in ["optics.distortion", "optics.vignetting"] {
+            control(app, ui, d, c, true);
+        }
+        control(app, ui, d, "optics.vignettingMidpoint", d.optics.vignetting != 0.0);
+    });
+    if !dense {
+        ui.add_space(6.0);
+    }
+    let open = app.ui.flyout_open("defringe");
+    if fold_row(ui, "defringe", crate::i18n::tr("Defringe"), Icon::Picker, open).clicked() {
+        app.ui.toggle_flyout("defringe");
+    }
+    if open {
+        crate::widgets::slider_group(ui, "defringe", |ui| {
+            card_group(ui, "Purple", true, |ui| {
+                control_short(app, ui, d, "optics.defringePurple", true);
+                let on = d.optics.defringe_purple_amount > 0.0;
+                control_short(app, ui, d, "optics.defringePurpleHueLo", on);
+                control_short(app, ui, d, "optics.defringePurpleHueHi", on);
+            });
+            card_group(ui, "Green", true, |ui| {
+                control_short(app, ui, d, "optics.defringeGreen", true);
+                let on = d.optics.defringe_green_amount > 0.0;
+                control_short(app, ui, d, "optics.defringeGreenHueLo", on);
+                control_short(app, ui, d, "optics.defringeGreenHueHi", on);
+            });
+            card_group(ui, "Lateral Chromatic Aberration", true, |ui| {
+                control_short(app, ui, d, "optics.caRed", true);
+                control_short(app, ui, d, "optics.caBlue", true);
+            });
+        });
+    }
+    end_pad(ui);
+}
+
+fn geometry_body(app: &mut LccApp, ui: &mut egui::Ui, cx: &Cx, _: &DevelopSettings) {
+    let id = cx.id;
+    super::right::transform_body(app, ui, id);
+}
+
+fn effects_body(app: &mut LccApp, ui: &mut egui::Ui, _: &Cx, d: &DevelopSettings) {
+    card_group(ui, "Vignette", true, |ui| {
+        if shown_here(app, ui, "option:vignetteStyle") {
+            use lcc_develop::VignetteStyle as V;
+            let styles = [
+                (V::HighlightPriority, "Highlight", "highlightPriority"),
+                (V::ColorPriority, "Color", "colorPriority"),
+                (V::PaintOverlay, "Paint", "paintOverlay"),
+            ];
+            let items: Vec<(&str, &str)> = styles.iter().map(|(_, l, k)| (*l, *k)).collect();
+            let active = styles.iter().position(|(v, _, _)| *v == d.vignette.style);
+            let chosen = enum_chooser(ui, "vignetteStyle", &items, active, Some("Style"), 3);
+            if let Some((style, ..)) = chosen.and_then(|i| styles.get(i)) {
+                merge_setting(app, ui.ctx(), &VIGNETTE_STYLE, serde_json::to_value(style).unwrap_or_default());
+            }
+        }
+        for c in ["vignette.amount", "vignette.midpoint", "vignette.feather", "vignette.roundness", "vignette.highlights"] {
+            let enabled = c == "vignette.amount" || d.vignette.amount != 0.0;
+            control(app, ui, d, c, enabled);
+        }
+    });
+    card_group(ui, "Glow", true, |ui| {
+        if shown_here(app, ui, "option:glowComposite") {
+            use lcc_develop::GlowComposite as G;
+            let modes = [(G::Screen, "glow composite|Screen", "screen"), (G::Add, "glow composite|Add", "add")];
+            let items: Vec<(&str, &str)> = modes.iter().map(|(_, l, k)| (*l, *k)).collect();
+            let active = modes.iter().position(|(v, _, _)| *v == d.glow.mode);
+            let chosen = enum_chooser(ui, "glowComposite", &items, active, Some("Mode"), 2);
+            if let Some((mode, ..)) = chosen.and_then(|i| modes.get(i)) {
+                merge_setting(app, ui.ctx(), &GLOW_MODE, serde_json::to_value(mode).unwrap_or_default());
+            }
+        }
+        for c in ["glow.amount", "glow.threshold", "glow.spread", "glow.gain", "glow.gamma", "glow.ratio", "glow.recovery"] {
+            let enabled = c == "glow.amount" || d.glow.amount != 0.0;
+            control(app, ui, d, c, enabled);
+        }
+    });
+    card_group(ui, "Grain", true, |ui| {
+        // process V7's particle grain has its own controls (OneSlips); earlier processes render the
+        // value-noise grain, which only reads Amount, Size and Roughness
+        let particles = d.process.process() >= lcc_develop::Process::V7;
+        let grain: &[&str] = if particles {
+            &["grain.amount", "grain.size", "grain.sizeVariation", "grain.roughness", "grain.clumping", "grain.color", "grain.response", "grain.seed"]
+        } else {
+            &["grain.amount", "grain.size", "grain.roughness"]
+        };
+        for c in grain {
+            control(app, ui, d, c, *c == "grain.amount" || d.grain.amount != 0.0);
+        }
+    });
+    end_pad(ui);
+}
+
+fn calibration_body(app: &mut LccApp, ui: &mut egui::Ui, _: &Cx, d: &DevelopSettings) {
+    card_group(ui, "Shadows", true, |ui| {
+        control_short(app, ui, d, "calibration.shadowsTint", true);
+    });
+    for (title, k) in [("Red Primary", "red"), ("Green Primary", "green"), ("Blue Primary", "blue")] {
+        card_group(ui, title, true, |ui| {
+            control_short(app, ui, d, &format!("calibration.{k}Hue"), true);
+            control_short(app, ui, d, &format!("calibration.{k}Sat"), true);
+        });
+    }
+    end_pad(ui);
+}
+
+fn plugin_filters_body(app: &mut LccApp, ui: &mut egui::Ui, _: &Cx, d: &DevelopSettings) {
+    super::plugin_filters::section_body(app, ui, d);
 }
 
 /// A tick box row: in the new look in the control column, elsewhere egui's checkbox. True when changed.
@@ -1420,7 +1574,7 @@ pub fn sub_title(ui: &mut egui::Ui, title: &str) {
 /// Why Lens Blur's Clear Focus and Bokeh are off while Apply is unticked: they would switch it on.
 const LENS_BLUR_OFF_TIP: &str = "Tick Apply first: changing this would switch Lens Blur on";
 
-fn lens_blur_body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
+fn lens_blur_body(app: &mut LccApp, ui: &mut egui::Ui, _: &Cx, d: &DevelopSettings) {
     let lb = &d.lens_blur;
     let dim = Tokens::get(ui.ctx()).text_dim;
     egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 4, bottom: 4 }, 3, 3)).show(ui, |ui| {
@@ -1489,112 +1643,22 @@ pub fn group<R>(ui: &mut egui::Ui, title: Option<&str>, add: impl FnOnce(&mut eg
     add(ui)
 }
 
-/// The sections the Develop panel draws, in the order of their bars: the id (what `section.<id>`, the eye, the open
-/// state and the tool profiles call it) and the title on the bar. The one list: [`section`] looks its title up here, and
-/// the tool profiles' groups ([`crate::tool_profiles::GROUPS`]) are held to it by a test.
-pub(crate) const SECTIONS: &[(&str, &str)] = &[
-    (crate::tool_profiles::CUSTOM, "Custom"),
-    ("light", "Basic"),
-    ("primaries", "Primaries"),
-    ("hsl", "HSL Curves"),
-    ("levels", "Levels"),
-    ("toneEq", "Tone Equalizer"),
-    ("curve", "Tone Curve"),
-    ("mixer", "Color Mixer"),
-    ("grading", "Color Grading"),
-    ("detail", "Detail"),
-    ("retouch", "Retouch"),
-    ("optics", "Lens Corrections"),
-    ("lensBlur", "Lens Blur"),
-    ("geometry", "Transform"),
-    ("effects", "Effects"),
-    ("calibration", "Calibration"),
-    (lcc_develop::PLUGIN_FILTERS_SECTION, "Plug-in Filters"),
-];
-
-/// The title of the section `id` (its bar's text, before translation); the id itself for one that is not in
-/// [`SECTIONS`], so a new section is drawn with a visible (if raw) name rather than none.
-pub(crate) fn section_title(id: &str) -> &str {
-    SECTIONS.iter().find(|(s, _)| *s == id).map_or(id, |(_, title)| title)
-}
-
-/// The sections one section's eye switches: Basic holds Color's white balance, presence and mixers as well (the `color`
-/// section has no bar of its own), so its eye shows and switches both.
-fn eye_sections(id: &str) -> &'static [&'static str] {
-    match id {
-        "light" => &["light", "color"],
-        _ => &[],
-    }
-}
-
-/// Whether the eye of section `id` reads as on: every section it switches is on.
-fn eye_on(d: &DevelopSettings, id: &str) -> bool {
-    let held = eye_sections(id);
-    if held.is_empty() { d.section_enabled(id) } else { held.iter().all(|s| d.section_enabled(s)) }
-}
-
-/// Turns the sections of `id`'s eye on or off: one command for one section, one undo step for the several of Basic.
-pub(crate) fn set_eye(app: &mut LccApp, ctx: &egui::Context, id: &str, on: bool) {
-    let held = eye_sections(id);
-    if held.is_empty() {
-        app.run_reported(ctx, "develop.sectionEnabled", json!({"section": id, "enabled": on}));
-        return;
-    }
-    app.run_reported(ctx, "develop.beginInteraction", json!({"label": "Toggle Section"}));
-    for section in held {
-        app.run_reported(ctx, "develop.sectionEnabled", json!({"section": section, "enabled": on}));
-    }
-    app.run_reported(ctx, "develop.endInteraction", json!({}));
-}
-
-/// The Solo Mode check box in a section header's context menu: `on` is whether it is on now, `reg` its widget id and
-/// `command` the command that turns it on or off (`{on: bool}`); a failure is told of.
-pub(crate) fn section_solo_menu(app: &mut LccApp, resp: &egui::Response, on: bool, reg: &str, command: &str) {
-    crate::widgets::context_menu(resp, |ui| {
-        let mut solo = on;
-        let item = ui.checkbox(&mut solo, crate::i18n::tr("Solo Mode"));
-        register(ui.ctx(), reg.to_string(), item.rect);
-        if item.clicked() {
-            app.run_reported(ui.ctx(), command, json!({"on": solo}));
-            ui.close();
-        }
-    });
-}
-
-pub(crate) fn section(
-    app: &mut LccApp,
-    ui: &mut egui::Ui,
-    d: &DevelopSettings,
-    id: &str,
-    body: impl FnOnce(&mut LccApp, &mut egui::Ui, &DevelopSettings),
-) {
-    section_with(app, ui, d, id, true, None, body);
-}
-
-/// One section of the panel: its bar (titled from [`SECTIONS`]; the fold, the eye when `switch`, a badge) and, open, its
-/// body.
 pub(crate) fn section_with(
     app: &mut LccApp,
     ui: &mut egui::Ui,
     d: &DevelopSettings,
     id: &str,
+    title: &str,
     switch: bool,
     badge: Option<&str>,
     body: impl FnOnce(&mut LccApp, &mut egui::Ui, &DevelopSettings),
 ) {
-    if let Some(only) = only_section(ui) {
-        if only == id {
-            let blocked = !crate::video_ui::section_allowed(id) && app.session.active().is_some_and(|p| crate::video_ui::photo_is_video(app, p));
-            crate::video_ui::video_gate(ui, blocked, |ui| body(app, ui, d));
-        }
-        return;
-    }
     if !shown_here_group(app, ui, id) {
         return;
     }
     let open = app.ui.section_open(id);
-    let (resp, toggled) = section_header(ui, id, section_title(id), open, switch.then(|| eye_on(d, id)), badge);
-    let blocked = !crate::video_ui::section_allowed(id) && app.session.active().is_some_and(|p| crate::video_ui::photo_is_video(app, p));
+    let (resp, toggled) = section_header(ui, id, title, open, switch.then(|| eye_on(d, id)), badge);
+    let blocked = blocked_for_video(app, id);
     let resp = if blocked { resp.on_hover_text(crate::i18n::tr(crate::video_ui::NOT_FOR_VIDEO)) } else { resp };
     if let Some(on) = toggled.filter(|_| !blocked) {
         set_eye(app, ui.ctx(), id, on);

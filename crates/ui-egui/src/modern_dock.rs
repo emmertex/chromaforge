@@ -90,7 +90,7 @@ impl Group {
             Group::Tone => &[("levels", "Levels"), ("toneEq", "Tone Equalizer"), ("curve", "Tone Curve")],
             Group::Detail => &[("detail", "Detail"), ("retouch", "Retouch")],
             Group::Optics => &[("optics", "Lens Corrections"), ("geometry", "Transform")],
-            Group::Effects => &[("effects", "Effects"), ("plugins", "Plug-in Filters")],
+            Group::Effects => &[("effects", "Effects"), (lcc_develop::PLUGIN_FILTERS_SECTION, "Plug-in Filters")],
             _ => &[],
         }
     }
@@ -446,14 +446,14 @@ pub(crate) fn card(app: &mut LccApp, ui: &egui::Ui, area: Rect, dock: Rect) {
                 ui.set_width(max_w - 24.0);
                 if let (Some(key), Some(photo)) = (&more, photo) {
                     if *key == "grading" && app.ui.settings.grading_mode == crate::state::GradingMode::Witchcraft {
-                        edit::show_section(app, ui, photo, "primaries");
+                        edit::section_body(app, ui, photo, "primaries");
                         ui.add_space(10.0);
 
                         if !crate::is_bw(&app.session.develop_of(photo).unwrap_or_default()) {
-                            edit::show_section(app, ui, photo, "hsl");
+                            edit::section_body(app, ui, photo, "hsl");
                         }
                     } else {
-                        edit::show_section(app, ui, photo, key);
+                        edit::section_body(app, ui, photo, key);
                     }
                 } else if sliders {
                     let all = specs(app, g);

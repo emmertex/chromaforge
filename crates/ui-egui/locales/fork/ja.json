@@ -3710,6 +3710,7 @@
   "Some caches were not restored from the backup.": "一部のキャッシュはバックアップから復元されませんでした。",
   "Some lines of the place name files could not be read and were left out.": "地名ファイルの一部の行を読み取れず、除外されました。",
   "Some place name files could not be downloaded, so states and country names may be missing. Update the place names to try again.": "一部の地名ファイルをダウンロードできなかったため、州名や国名が表示されない場合があります。地名を更新してもう一度お試しください。",
+  "Some text on this page could not be drawn (it is too large, or its font could not be used).": "このページの一部のテキストを描画できませんでした（大きすぎるか、フォントを使用できません）。",
   "Sony ARWs from before about 2017 (RX100, RX100 II–V, RX10, NEX, SLT, ILCE-6000, A7 / A7 II / A7R II and their": "2017 年頃より前の Sony ARW(RX100、RX100 II–V、RX10、NEX、SLT、ILCE-6000、A7 / A7 II / A7R II とその",
   "Sony ILCE-7M4 downsized lossless ARWs now decode subsampled YCbCr tiles into linear RGB,": "Sony ILCE-7M4 の縮小ロスレス ARW は、サブサンプリングされた YCbCr タイルをリニア RGB にデコードするようになりました。",
   "Sort Albums A–Z": "アルバムを A–Z で並べ替え",

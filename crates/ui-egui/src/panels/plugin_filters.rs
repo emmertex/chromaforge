@@ -1,7 +1,7 @@
 use crate::popup_typeahead::PopupItems;
 use egui::{Color32, RichText};
 use lcc_develop::controls::{ControlSpec, Section, Track};
-use lcc_develop::{DevelopSettings, FilterStage, PLUGIN_FILTERS_SECTION, PluginFilter};
+use lcc_develop::{DevelopSettings, FilterStage, PluginFilter};
 use serde_json::{Map, Value, json};
 
 use crate::LccApp;
@@ -104,15 +104,13 @@ enum Action {
     End,
 }
 
-pub(crate) fn show(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
-    super::edit::section(app, ui, d, PLUGIN_FILTERS_SECTION, |app, ui, d| {
-        // the new look: the filters sit in a card
-        if crate::look::active(ui.ctx()) {
-            super::edit::plain_card(ui, |ui| body(app, ui, d));
-        } else {
-            body(app, ui, d);
-        }
-    });
+/// The Plug-in Filters section's body; the new look puts the filters in a card.
+pub(crate) fn section_body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
+    if crate::look::active(ui.ctx()) {
+        super::edit::plain_card(ui, |ui| body(app, ui, d));
+    } else {
+        body(app, ui, d);
+    }
 }
 
 pub(crate) fn pump(app: &mut LccApp, ctx: &egui::Context) {

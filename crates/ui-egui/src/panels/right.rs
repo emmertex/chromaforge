@@ -2313,10 +2313,9 @@ const GROUP_NAMES: &[(&str, &str)] = &[
 /// the words), else [`GROUP_NAMES`]. `None` for an id neither knows.
 pub(crate) fn group_name(section: &str) -> Option<&str> {
     let panel = panel_section_of(section);
-    super::edit::SECTIONS
-        .iter()
+    super::edit::sections()
         .find(|(id, _)| *id == panel)
-        .map(|(_, title)| *title)
+        .map(|(_, title)| title)
         .or_else(|| GROUP_NAMES.iter().find(|(id, _)| *id == section).map(|(_, name)| *name))
 }
 
