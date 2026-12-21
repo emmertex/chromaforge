@@ -81,7 +81,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Whether `name` is one ordinary file or folder name on this system, which `Path::join` adds
 /// below the path it is joined to.
-fn plain_name(name: &str) -> bool {
+pub(super) fn plain_name(name: &str) -> bool {
     let mut parts = Path::new(name).components();
     matches!((parts.next(), parts.next()), (Some(std::path::Component::Normal(_)), None))
 }
@@ -97,10 +97,12 @@ fn relocate(s: &mut Session, p: &Value) -> Result<Value> {
     // of a catalog made on another system (`C:\…` read on macOS) is found too; each goes to the same
     // place below `to`, joined by the platform
     let dst = PathBuf::from(to);
+    // Every record under the folder goes along: the library's photos, those in Recently Deleted (restoring one must
+    // find its file) and the records browsing left (they point into the folder too). One left behind keeps the old
+    // path, and its file is reported missing.
     let mut ops: Vec<Op> = s
         .catalog
         .photos()
-        .filter(|p| !p.local && !p.deleted)
         .filter_map(|p| {
             let Source::File { path } = &p.source else { return None };
             let rest = lcc_catalog::query::folder_rest(path, &from).filter(|r| !r.is_empty())?;

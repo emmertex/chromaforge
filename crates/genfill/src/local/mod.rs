@@ -128,11 +128,11 @@ impl Model {
             return Err(GenError::Local("FLUX.2 klein is not installed: download it in Settings ▸ AI Models (about 6.7 GB)".into()));
         }
         lcc_onnxrt::runtime().map_err(local)?;
-        let text = std::fs::metadata(dir.join(TOKENIZER)).map_err(local)?;
-        if text.len() > tokenizer::MAX_FILE {
-            return Err(local("the tokenizer file is larger than expected"));
-        }
-        let tokenizer = tokenizer::Tokenizer::from_json(&std::fs::read_to_string(dir.join(TOKENIZER)).map_err(local)?).map_err(local)?;
+        let text = lcc_readcap::read_text(&dir.join(TOKENIZER), tokenizer::MAX_FILE, lcc_readcap::Follow::Links).map_err(|e| match e {
+            lcc_readcap::ReadError::TooLarge(_) => local("the tokenizer file is larger than expected"),
+            e => local(e),
+        })?;
+        let tokenizer = tokenizer::Tokenizer::from_json(&text).map_err(local)?;
         let mut gpu = true;
         let text = session(dir, TEXT_ENCODER, &mut gpu)?;
         let transformer = session(dir, TRANSFORMER, &mut gpu)?;

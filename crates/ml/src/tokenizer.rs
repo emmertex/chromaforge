@@ -7,7 +7,6 @@
 //! `vocab.json`.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::path::Path;
 
 use thiserror::Error;
@@ -205,16 +204,18 @@ impl Tokenizer {
     }
 }
 
+/// A tokenizer file's bytes: a plain file of at most [`MAX_TOKENIZER_FILE_BYTES`] (a FIFO or a device is not opened).
 pub(crate) fn read_bounded(path: &Path) -> Result<Vec<u8>, TokenizerError> {
-    let file = std::fs::File::open(path).map_err(|e| TokenizerError::Io { path: path.display().to_string(), message: e.to_string() })?;
-    let mut bytes = Vec::new();
-    file.take(MAX_TOKENIZER_FILE_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|e| TokenizerError::Io { path: path.display().to_string(), message: e.to_string() })?;
-    if bytes.len() as u64 > MAX_TOKENIZER_FILE_BYTES {
-        return Err(TokenizerError::TooLarge { path: path.display().to_string() });
-    }
-    Ok(bytes)
+    lcc_readcap::read(path, MAX_TOKENIZER_FILE_BYTES).map_err(|e| match e {
+        lcc_readcap::ReadError::TooLarge(_) => TokenizerError::TooLarge { path: path.display().to_string() },
+        e => TokenizerError::Io { path: path.display().to_string(), message: e.to_string() },
+    })
+}
+
+/// [`read_bounded`] as text.
+pub(crate) fn read_bounded_text(path: &Path) -> Result<String, TokenizerError> {
+    let bytes = read_bounded(path)?;
+    String::from_utf8(bytes).map_err(|e| TokenizerError::Io { path: path.display().to_string(), message: e.to_string() })
 }
 
 pub(crate) fn clamp_utf8(s: &str, max_bytes: usize) -> &str {

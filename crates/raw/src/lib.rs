@@ -80,7 +80,7 @@ mod vendor;
 mod wb_estimate;
 
 pub use demosaic::{Method, demosaic};
-pub use dngwrite::{DngCompression, DngPreview, DngWriteOptions, write_dng, write_rendered_dng};
+pub use dngwrite::{DngCompression, DngPreview, DngWriteOptions, write_dng, write_dng_anonymous, write_rendered_dng, write_rendered_dng_with};
 pub use lcc_color::Mat3;
 pub use lcc_geom::Orientation;
 pub use lcc_meta::Metadata;

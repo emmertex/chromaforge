@@ -29,6 +29,7 @@ const VALIDATED: &[&str] = &[
     "NIKON Z 9",
     "NIKON Z f",
     "NIKON Z fc",
+    "NIKON Z5_2",
     "NIKON Z6_3",
     "NIKON ZR",
 ];
@@ -249,12 +250,12 @@ pub(in crate::vendor) mod tests {
         let good = distortion_block(3, 21.6, 4, WIDE.0, WIDE.1);
         assert!(warp("NIKON Z 6_2", &raw_with(&[(DISTORTION_INFO, good.clone())])).is_some());
         // every checked body, spelled as its files spell it
-        for model in ["Z 30", "Z 5", "Z 50", "Z 6", "Z 7", "Z 7_2", "Z 8", "Z 9", "Z f", "Z fc", "Z6_3", "ZR"] {
+        for model in ["Z 30", "Z 5", "Z 50", "Z 6", "Z 7", "Z 7_2", "Z 8", "Z 9", "Z f", "Z fc", "Z5_2", "Z6_3", "ZR"] {
             assert!(warp(&format!("NIKON {model}"), &raw_with(&[(DISTORTION_INFO, good.clone())])).is_some(), "{model}");
         }
         // "On (Optional)" corrects as "On (Required)" does
         assert!(warp("NIKON Z 6_2", &raw_with(&[(DISTORTION_INFO, distortion_block(1, 21.6, 4, WIDE.0, WIDE.1))])).is_some());
-        for model in ["", "NIKON Z 6_3", "NIKON Z50_2", "NIKON Z5_2", "NIKON D850", "NIKON Z 6_2 x"] {
+        for model in ["", "NIKON Z 6_3", "NIKON Z50_2", "NIKON D850", "NIKON Z 6_2 x"] {
             assert!(warp(model, &raw_with(&[(DISTORTION_INFO, good.clone())])).is_none(), "{model}");
         }
         // correction off, a DX radius, another term count, a wild coefficient or zoom, no NEFInfo at all

@@ -1,10 +1,10 @@
 # Video
 
-Milestone M14 (`plan/video-filmcraft.md`, [gaps.md](gaps.md) row 18, `LR-VID-*`). Containers and codecs use [FilmCraft](https://github.com/storytold/filmcraft) (`MIT OR Apache-2.0`) pinned to fork [emmertex/filmcraft](https://github.com/emmertex/filmcraft) rev `10715b24` (0.10.0).
+Milestone M14 (`plan/video-filmcraft.md`, [gaps.md](gaps.md) row 18, `LR-VID-*`). Containers and codecs use [FilmCraft](https://github.com/storytold/filmcraft) (`MIT OR Apache-2.0`) pinned to fork [emmertex/filmcraft](https://github.com/emmertex/filmcraft) rev `4b82c5a1`: one pin, in the root `Cargo.toml` `[workspace.dependencies]` (every crate says `workspace = true`). Credit and licence text for the code written following `filmcraft-codecs`: `NOTICE`.
 
 ## User features & CLI
 
-- **Import / Search**: MP4, MOV, MKV, WebM, MPEG-TS, MXF. Grid shows poster; Info panel shows duration, fps, codec, resolution, audio, trim. Filter via `video:yes`.
+- **Import / Search**: `.mp4 .m4v .mov .3gp .mkv .webm .mts .m2ts .mpg .mpeg .vob .m2v .mxf` (`lcc_engine::import::VIDEO_EXTENSIONS`, the one list: import, dropped files and a Lightroom catalog's videos all ask it). Not offered: AVI and WMV (nothing opens them) and `.ts` (TypeScript's; `lcc-video` still decodes an MPEG-TS file by content). Grid shows poster; Info panel shows duration, fps, codec, resolution, audio, trim. Filter via `video:yes`.
 - **Playback**: Play button or drag playhead to scrub. Keys reach a clip only once its controls have focus (click in frame/bar, `Return`, or `video.focus`; ring around the bar): then `Space` play/pause, `←`/`→` step 1 frame while paused; `Esc`/`Return`, click outside or another photo returns the keys (until then they zoom/change photo). Audio plays on Linux/BSD (PulseAudio/PipeWire) in all builds, on macOS/Windows via `cpal` (or `audio-out` elsewhere; see [Audio](#audio)).
 - **Trim / Poster / Capture**: trim handles = 1 undo step (`Reset Trim` resets); `Set Poster Frame` updates grid thumbnail; `Capture Frame` writes graded JPEG next to clip and stacks it.
 - **Edit / Export**: Light, Color, Tone Curve, Color Mixer, Color Grading supported; Presets apply only those; Masks, Remove, Red Eye, Optics, Detail, Crop greyed out ("Not available for video"). Export encodes H.264 (MP4) or ProRes (MOV) preserving trim, grade, and audio.
@@ -14,21 +14,23 @@ Milestone M14 (`plan/video-filmcraft.md`, [gaps.md](gaps.md) row 18, `LR-VID-*`)
 
 | API | Behaviour |
 |---|---|
-| `probe(path) -> Result<VideoInfo, VideoError>` | Header-only probe: `duration`, `fps_num`/`fps_den`, display `width`/`height` (rotated + PAR), `codec` (`h264`, `hevc`, `vp9`, `av1`, `prores`, `dnxhd`, `apv`, `mpeg2`, or container name), `has_audio`, `created` (QuickTime `creationdate`/`©day`; Matroska `DateUTC` RFC 3339), `gps` (ISO 6709), `rotation`, `hdr`, `decodable`, `coded_width`/`coded_height`, `par_num`/`par_den`, `interlaced` (MPEG-2; H.264 SPS `frame_mbs_only_flag`) |
+| `probe(path) -> Result<VideoInfo, VideoError>` | Header-only probe: `duration`, `fps_num`/`fps_den`, display `width`/`height` (rotated + PAR), `codec` (`h264`, `hevc`, `vp9`, `av1`, `prores`, `dnxhd`, `apv`, `mpeg2`, or container name), `has_audio`, `created` (the first QuickTime `creationdate` / `©day` / `date` tag that names a day, else a Nikon body's own tags, else the MP4 movie header's or Matroska `DateUTC` in this computer's zone, RFC 3339, else a tag that is only a year; MPEG-TS and MXF have none), `gps` (ISO 6709), `rotation`, `hdr`, `decodable`, `coded_width`/`coded_height`, `par_num`/`par_den`, `interlaced` (an interlaced MPEG-2, H.264, ProRes or DNxHD sequence: frames are deinterlaced, the first field kept; for H.264 always the top field) |
 | `FrameReader::open(path)` | Opens first decodable video track (`VideoError::Unsupported` with reason otherwise) |
 | `FrameReader::frame_at(t, max_side) -> Result<Frame, VideoError>` | Frame at `t` s (clamped, NaN→0), box-decimated to `max_side`; returns `Frame { image: lcc_raster::Rgb32f, time }` in linear Rec.709 RGB |
 | `seek(t)` / `next_frame(max_side)` / `frames_from(t, max_side)` | Sequential playback across GOPs without re-seeking; `None` at EOF |
 | `frame_times()` | Sorted presentation timestamps |
-| `poster(path, t, max_side)` | Single frame (`t = None` → `default_poster_time(duration)` = 10%) |
+| `poster(path, t, max_side)` | Single frame (`t = None` → `default_poster_time(duration)` = 10%, `DEFAULT_POSTER_FRACTION`) |
+| `poster_time(duration, trim_in, trim_out, chosen)`, `trim_bounds(...)` | The one rule for the poster time in effect (chosen, else the default, inside the trim) and the play range; the grid thumbnail, `video.get`, the bar and the player all use them (the catalog keeps a copy of the fraction, pinned equal by a test) |
 
 - **Seeking**: unified per-container sample table (decode order, PTS, sync flags; MP4 edit lists applied; open-GOP leading frames step back 1 GOP; B-frames matched by decoder PTS; MPEG-TS/PS & MXF use display positions). Keeps active decoder within GOP.
 - **Colour**: defaults (BT.601 ≤1024×576 else BT.709, limited range) overridden by bitstream (VUI, sequence header) then container (`colr`, `vpcC`, Matroska `Colour`, MXF full-range). Converts BT.2020/P3 → Rec.709; HLG (BT.2100 OOTF, 1000 cd/m²) and PQ tone-mapped to SDR via BT.2390 EETF (203 cd/m² ref white at 1.0). True HDR output deferred to gap Q.
+- **Edit lists**: the one non-empty edit decides which samples are shown; its length (movie timescale) is converted to the media's and rounded to the nearest tick.
 - **Safety**: `VideoError::{Io, Invalid, Unsupported, Decode, Internal}`; FilmCraft calls wrapped in `catch_unwind`, discarding failed decoders.
 
 ## `crates/video-export` (`lcc-video-export`, L3, native)
 
 - `export_clip(src, (trim_in, trim_out), grade, &ClipExportOptions { format, quality, max_side, out }, cancel, progress) -> Result<ClipReport, ExportClipError>`: decodes via `FrameReader`, runs `grade(&mut lcc_raster::Rgb32f)` (linear Rec.709), encodes H.264 High 4:2:0 (`filmcraft-h264enc`, CRF) MP4 or ProRes 422 10-bit (`filmcraft-prores`, HQ/Standard/LT) MOV.
-- `encode_audio_range(src, start, end, format, cancel) -> Result<Option<EncodedAudioTrack>>`: decodes first audio track (AAC, Opus, AC-3/E-AC-3), aligns to first exported frame (gaps → silence), folds to mono/stereo (−3 dB centre/surround), encodes AAC-LC (edit list hides delay; resampled to 48 kHz if needed) for MP4 or 16-bit LE PCM (`sowt`) for MOV. Writes `<out>.partial` and renames on success; cleans up on cancel/error/panic.
+- `encode_audio_range(src, start, end, format, cancel) -> Result<Option<EncodedAudioTrack>>`: decodes first audio track (AAC, Opus, AC-3/E-AC-3), aligns to first exported frame (gaps → silence), folds to mono/stereo (−3 dB centre/surround), encodes AAC-LC (edit list hides delay; resampled to 48 kHz if needed) for MP4 or 16-bit LE PCM (`sowt`) for MOV. Any length: decoded, folded, converted and encoded block by block (the encoded sound, at most 2 GiB, is the memory; longer is an error, not a cut). Returns `ClipAudio { track, note }`: a clip with an audio track this build can't decode (FLAC, ALAC, MP2, DTS, TrueHD, LATM AAC, 24-bit DVD LPCM) is written without sound, `ClipReport::audio_note` says `Undecodable { reason }`, and the engine adds it to the export's warnings. Writes `<out>.partial` and renames on success; cleans up on cancel/error/panic.
 - **Architecture (Spike S3)**: chose option A (~600 lines directly over `isobmff`, `h264enc`, `prores`, `aac`) because `filmcraft-export`'s `FrameRenderer` requires global `fn()` factories and pulls `symphonia` (MPL-2.0, banned by `deny.toml`).
 
 ## Engine playback, trim & commands
@@ -40,8 +42,8 @@ State in `crates/engine/src/video/`, commands in `crates/engine/src/cmd/video.rs
 | `video.get` | — | `{id, duration, fps, frameRate, width, height, codec, hasAudio, canPlayAudio, current, frame, playing, looping, trimIn, trimOut, trimmed, poster, posterSet}` |
 | `video.play` | `{loop?}` | plays from `current` (or `trimIn` if at end) |
 | `video.pause`, `video.togglePlay` | — | |
-| `video.seek` | `{time}` | snaps to frame start inside trim |
-| `video.stepFrame` | `{delta?}` (default 1, max ±1,000,000) | pauses, steps frames within trim |
+| `video.seek` | `{time}` | snaps to frame start inside trim; frames are the clip's own frame times when the decoder lists them (`VideoBackend::frame_times`, so a variable-rate clip steps by its real frames), else `n / fps` |
+| `video.stepFrame` | `{delta?}` (default 1, max ±1,000,000) | pauses, steps frames within trim (same frame grid as `video.seek`) |
 | `video.setTrim` | `{in, out?}` | `0 ≤ in < out ≤ duration`; 1 undo step (`Op::SetVideoTrim`) |
 | `video.resetTrim` | — | 1 undo step if trimmed |
 | `video.setPoster` | `{time \| null}` | snapped to frame; `null` = 10% default; 1 undo (`Op::SetVideoPoster`) |
@@ -52,7 +54,7 @@ Position tracks `session.video.clock` (or `AudioClock` via `follow_audio_clock` 
 ## Loupe playback & GPU LUT
 
 - `lcc_engine::video::playback::Playback::start`: worker decodes sequentially at ≤960 px, bakes `GradeLut` from `video_settings(develop)`, pushes to 8-frame bounded queue (skips frames >1 frame behind `set_target(t)`). `poll(now, slack)` drops late frames. `spawn_still` renders full-quality paused frame (`grade_frame`). UI (`crates/ui-egui/src/video_view.rs`) exposes `ui.inspect` → `loupe.source` (`video` / `video-still`).
-- With `canPlayAudio`, `playback::AudioPlayback` runs an `AudioReader` feeder (~1 s ahead at `default_rate()`, stereo) and syncs clock.
+- With `canPlayAudio`, `playback::AudioPlayback` runs an `AudioReader` feeder (~1 s ahead at `default_rate()`, stereo) and syncs clock. `video/audio_feed.rs` converts with `lcc_video::StreamResampler` (phase carried across blocks: per-block conversion made 44.1 kHz sound run 0.05 % fast on a 48 kHz device) and places each block by its time as export does (a gap is silence, an overlap is dropped, a first block after the playhead starts after it). Source rates outside 1–768 kHz are not played.
 - **GPU playback**: when wgpu + Settings ▸ GPU are active (`Services::video_gpu`, `apps/app/src/video_gpu.rs`), `Playback::start_linear` hands `FramePixels::Linear { image, lut, key }` to `lcc_gpu::video_lut::VideoLut::grade` (`wgsl/video_lut.wgsl` → `Rgba8Unorm` / `Rgba8UnormSrgb`). Falls back to CPU LUT on error; GPU vs CPU ≤2 codes (`gpu_lut_matches_cpu_lut`).
 - **2026-10-12 Radeon/Vulkan bench** (load avg 150–170, ≤960 px, 47 frames): H.264 1080p decode 41.6 ms / CPU LUT 24.9 ms / GPU LUT 3.5 ms; HEVC 1080p 47.2 / 29.9 / 3.9 ms; VP9 1080p 79.2 / 23.9 / 4.1 ms; AV1 1080p 130.9 / 24.0 / 3.6 ms; H.264 720p 25.4 / 20.6 / 2.8 ms; synthetic H.264 2160p 82.0 / 23.1 / 3.2 ms.
 
@@ -88,7 +90,7 @@ Pixel aspect read from container (`pasp`, `DisplayWidth`/`DisplayHeight`, MXF as
 
 ## Audio
 
-- **Decode (`lcc-video`, native)**: `AudioReader::open(path)` → `info()`, `seek(t)`, `next_block()`, `samples_from(t)`, `read_range(start, end)` (capped at `MAX_RANGE_SECONDS`), `resample` (linear). Aligns to first shown frame (MP4 edit lists, Matroska `CodecDelay` within 1 ms).
+- **Decode (`lcc-video`, native)**: `AudioReader::open(path)` → `info()`, `seek(t)`, `next_block()`, `samples_from(t)`, `read_range(start, end)` (capped at `MAX_RANGE_SECONDS`), `resample` (linear, one buffer) and `StreamResampler` (the same conversion fed in blocks, carrying its phase: what playback and export use). Aligns to first shown frame (MP4 edit lists, Matroska `CodecDelay` within 1 ms).
 
 | Container | AAC-LC | Opus | AC-3 / E-AC-3 | MP3 | PCM |
 |---|---|---|---|---|---|
@@ -105,15 +107,15 @@ PCM: 8–32-bit int + f32/f64, LE/BE, ≤`MAX_CHANNELS`, 20-bit left-justified i
 
 ## Licensing rationale
 
-Pinned `emmertex/filmcraft` rev `10715b24` avoids `filmcraft-codecs` (`symphonia` MPL-2.0 banned by `deny.toml`) and adds PAFF/MBAFF H.264 + faster AV1. `lcc-video` depends directly on `filmcraft-{isobmff,matroska,mpegts,mxf,h264,hevc,vp9,av1,prores,dnx,apv,mpeg2v,bitstream,frame,color,time}` (`MIT OR Apache-2.0`, std-only + `thiserror`/`rayon`, no `unsafe`/C). `filmcraft-h264enc` is dev-only in `lcc-video`.
+Pinned `emmertex/filmcraft` rev `4b82c5a1` avoids `filmcraft-codecs` (`symphonia` MPL-2.0 banned by `deny.toml`) and adds PAFF/MBAFF H.264 + faster AV1. `lcc-video` depends directly on `filmcraft-{isobmff,matroska,mpegts,mxf,h264,hevc,vp9,av1,prores,dnx,apv,mpeg2v,bitstream,frame,color,time}` (`MIT OR Apache-2.0`, std-only + `thiserror`/`rayon`, no `unsafe`/C). `filmcraft-h264enc` is dev-only in `lcc-video`.
 
 ## Benchmarks, tests & import
 
 - **Build/size (2026-10-12 32-core Linux)**: cold release build ~8 s (MP4+H.264/HEVC) / ~15 s (all); stripped binary 2.6 → 5.2 MB.
 - **Decode oracle & speed**: BBB 1080p PSNR vs ffmpeg 38.5–38.6 dB (NPS 720p 47.3 dB; libx264 B-frame 48.9 dB). Seek 2 s into 1080p: H.264 ~0.6 s, HEVC ~0.5 s, VP9 ~0.7 s, AV1 ~3.1 s. Sequential `seq_bench` (full → 960 px): H.264 8.8 → 5.7 ms (175 fps), HEVC 10.1 → 6.7 ms (150 fps), VP9 13.6 → 11.3 ms (88 fps), AV1 27.8 → 25.2 ms (40 fps).
 - **Tests**: `tests/clips.rs`, `tests/formats.rs`, `tests/corpus.rs` (`cargo xtask corpus --download`). Examples: `frame_png`, `seq_bench`.
-- **Import (`lcc_engine::files::probe_video_file`)**: 1 MiB chunked content hash + SHA-1, `probe` → `Photo.video` (`VideoMeta`), `Photo.duration`, normalized Exif `YYYY-MM-DDThh:mm:ss[±hh:mm]`, GPS. Undecodable containers still import (`video: None`, 1×1).
-- **Posters (`SourceRef::Video`, `media::video_poster`)**: `lcc_video::poster` at `VideoMeta::poster_time` (10% default), graded via `video_settings`; cache key `media::pixels_key` includes `poster_time`; `Op::SetVideoPoster`/`Op::SetVideoMeta` invalidate decoded sources; undecodable clips show `media::video_placeholder`.
+- **Import (`lcc_engine::files::probe_video_file`)**: 1 MiB chunked content hash + SHA-1, `probe` → `Photo.video` (`VideoMeta`), `Photo.duration`, normalized Exif `YYYY-MM-DDThh:mm:ss[±hh:mm]`, GPS. Containers `lcc-video` can't decode, or that give no positive duration or frame rate, still import (`video: None`, 1×1 unless the container states a size): one conversion, `video::VideoInfo::from_probe`, decides this for import and for the first-use probe alike. A catalog never holds a zero-length clip.
+- **Posters (`SourceRef::Video`, `media::video_poster`)**: `lcc_video::poster` at `lcc_video::poster_time` (the chosen `VideoMeta::poster_time`, else 10% in, inside the trim), graded via `video_settings`; cache key `media::pixels_key` includes the poster time in effect (a trim that moves the default poster is new pixels); `Op::SetVideoPoster`/`Op::SetVideoMeta` invalidate decoded sources; undecodable clips show `media::video_placeholder`.
 
 ## Grading performance
 

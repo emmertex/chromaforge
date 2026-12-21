@@ -429,6 +429,9 @@ pub trait Module: Sync {
 struct Library;
 struct Develop;
 
+/// How long the status line keeps a refused command's message (seconds).
+pub const REFUSAL_STATUS_SECS: f64 = 5.0;
+
 pub const LIBRARY_LEFT: &[PanelId] =
     &[PanelId::Navigator, PanelId::Catalog, PanelId::Folders, PanelId::Collections, PanelId::Versions, PanelId::Publish, PanelId::Local];
 /// Map's left column: the catalog's photo pickers, in Library's order (no Navigator yet).
@@ -1423,28 +1426,36 @@ pub fn module_bar(app: &mut LccApp, ui: &mut egui::Ui) {
             let quick_zone = crate::quick_bar::zone(full, plate.right(), dense_w.map_or(x, |w| full.right() - w));
             let quick_hover = crate::quick_bar::hover(app, ui, quick_zone);
 
+            // the status line beside the plate (imports, exports, builds report here), while no task runs; its time
+            // starts when it is shown, not while a task covers it
+            if busy && !app.ui.status.is_empty() {
+                ui.data_mut(|d| d.remove_temp::<(String, u64, f64)>(egui::Id::new("status-first-seen")));
+            }
             if ip.show_status && !busy && !app.ui.status.is_empty() {
                 let w = (full.width() * 0.3).max(120.0);
                 let status: String = crate::state::plain_toast_text(app.ui.status.clone()).chars().take(120).collect();
                 let g = ui.painter().layout(status, t.font(12.0), t.text_dim, w);
                 let at = pos2(plate.right() + 28.0, full.center().y - g.size().y / 2.0);
-
+                // a message goes away after 15 s, or when clicked; a refused command's after 5 s (a new identical
+                // refusal starts its time again, it does not blink)
                 const STATUS_SECS: f64 = 15.0;
+                let refused = app.ui.status_refusal.0 == app.ui.status;
+                let (secs, stamp) = if refused { (REFUSAL_STATUS_SECS, app.ui.status_refusal.1) } else { (STATUS_SECS, 0) };
                 let now = ui.input(|i| i.time);
                 let key = egui::Id::new("status-first-seen");
-                let (seen_text, since): (String, f64) = ui.data(|d| d.get_temp(key)).unwrap_or_default();
-                let since = if seen_text == app.ui.status { since } else { now };
-                ui.data_mut(|d| d.insert_temp(key, (app.ui.status.clone(), since)));
+                let (seen_text, seen_stamp, since): (String, u64, f64) = ui.data(|d| d.get_temp(key)).unwrap_or_default();
+                let since = if seen_text == app.ui.status && seen_stamp == stamp { since } else { now };
+                ui.data_mut(|d| d.insert_temp(key, (app.ui.status.clone(), stamp, since)));
                 let rect = Rect::from_min_size(at, g.size());
                 register(ui.ctx(), "status:message", rect);
                 let dismiss = ui.interact(rect, egui::Id::new("status-dismiss"), Sense::click());
                 crate::access::button(&dismiss, "Dismiss Message");
                 let dismiss = dismiss.on_hover_text(crate::i18n::tr("Click to dismiss")).clicked();
                 ui.painter().galley(at, g, t.text_dim);
-                if dismiss || now - since >= STATUS_SECS {
+                if dismiss || now - since >= secs {
                     app.ui.status.clear();
                 } else {
-                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((STATUS_SECS - (now - since)).max(0.05)));
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((secs - (now - since)).max(0.05)));
                 }
             }
 

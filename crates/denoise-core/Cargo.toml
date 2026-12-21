@@ -18,16 +18,20 @@ realesrgan-model = []
 [dependencies]
 lcc-brand = { workspace = true }
 lcc-raster = { workspace = true }
+# opens a model file only if it is a plain file
+lcc-readcap = { workspace = true }
+lcc-zipread = { workspace = true }
+miniz_oxide = { workspace = true }
+crc32fast = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-miniz_oxide = { workspace = true }
-crc32fast = { workspace = true }
 half = { workspace = true }
 rayon = { workspace = true }
 web-time = { workspace = true }
 
 [dev-dependencies]
+lcc-testkit = { workspace = true }
 proptest = { workspace = true }
 dhat = { workspace = true }
