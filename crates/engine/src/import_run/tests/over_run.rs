@@ -33,6 +33,9 @@ fn a_whole_import_and_a_whole_start_over_leave_the_library_as_it_was() {
                 let ended = start_over(&mut i.s, i.id, n);
                 assert_eq!((ended.end.clone(), ended.status), (End::Complete, StatusWritten::Written), "{tag}: {ended:?}");
                 assert_eq!(dump(&i.s.catalog), i.was, "{tag}: every whole record is what it was");
+                // (nobody touched anything: a photo that was put back is never read as changed since, by a later turn or the end)
+                assert_eq!(ended.counts.photos_kept_changed_since, 0, "{tag}: {ended:?}");
+                assert_eq!(ended.result.as_ref().map(|r| r.kept_changed_since), Some(0), "{tag}: {ended:?}");
                 assert_eq!(canonical(&i.s.catalog), i.canon_was, "{tag}");
                 assert!(i.s.catalog.imports().is_empty(), "{tag}: the record is dropped");
                 assert!(!i.s.import_active(), "{tag}: the run let go of the library");
@@ -57,7 +60,8 @@ fn updates_in_groups_come_back_whatever_the_size_of_the_import_chunk_and_of_the_
         let ended = start_over(&mut i.s, i.id, turn);
         assert_eq!(ended.end, End::Complete, "{tag}");
         assert_eq!(dump(&i.s.catalog), i.was, "{tag}");
-        assert_eq!(ended.result.as_ref().map(|r| r.restored), Some(130), "{tag}");
+        assert_eq!(ended.result.as_ref().map(|r| (r.restored, r.kept_changed_since)), Some((130, 0)), "{tag}");
+        assert_eq!(ended.counts.photos_kept_changed_since, 0, "{tag}");
     }
 }
 

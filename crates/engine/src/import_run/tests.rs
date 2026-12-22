@@ -160,7 +160,16 @@ pub(super) struct Crafted {
     pub photos: Vec<PhotoId>,
 }
 
-pub(super) fn craft_updates(s: &mut Session, src: &Src, sizes: &[usize], garbled: Option<usize>) -> Crafted {
+/// How a group is made to not unpack.
+#[derive(Clone, Copy)]
+pub(super) enum Garble {
+    /// Its packed bytes are not a compressed stream.
+    Bytes,
+    /// It unpacks, to the photos it names in another order.
+    Ids,
+}
+
+pub(super) fn craft_updates(s: &mut Session, src: &Src, sizes: &[usize], garbled: Option<(usize, Garble)>) -> Crafted {
     use lcc_catalog::imports::{BeforeChunk, ChunkRows, ImportBegin, ImportChunk, PhotoRow};
     let photos: Vec<PhotoId> = src.masters.iter().map(|m| master(s, src, m.id)).collect();
     assert_eq!(photos.len(), sizes.iter().sum::<usize>());
@@ -197,8 +206,10 @@ pub(super) fn craft_updates(s: &mut Session, src: &Src, sizes: &[usize], garbled
     for (g, len) in sizes.iter().enumerate() {
         let slice: Vec<&lcc_catalog::Photo> = befores[at..at + len].iter().collect();
         let mut group = crate::before_group::pack_group(&slice).unwrap();
-        if garbled == Some(g) {
-            group.packed = lcc_catalog::imports::Packed(vec![1, 2, 3, 4]);
+        match garbled {
+            Some((at, Garble::Bytes)) if at == g => group.packed = lcc_catalog::imports::Packed(vec![1, 2, 3, 4]),
+            Some((at, Garble::Ids)) if at == g => group.photos.reverse(),
+            _ => {}
         }
         groups.push(group);
         at += len;
@@ -224,6 +235,59 @@ impl Session {
         let lib = self.library.as_mut().expect("a library");
         lib.journal.snapshot_with_unlogged(&self.catalog, 1).expect("a checkpoint");
     }
+}
+
+/// A copy of a library that is closed (a template made once, opened again for each case).
+pub(super) fn copy_of(dir: &lcc_testkit::TempDir, tag: &str) -> lcc_testkit::TempDir {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let target = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_tree(&e.path(), &target);
+            } else {
+                std::fs::copy(e.path(), &target).unwrap();
+            }
+        }
+    }
+    let to = lcc_testkit::TempDir::new(&format!("ir-copy-{tag}-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    copy_tree(dir.path(), to.path());
+    to
+}
+
+impl Imported {
+    /// Save and close it: what is left is a template for copies, with what it was before the import to compare with.
+    pub(super) fn closed(mut self) -> Template {
+        self.s.persist().unwrap();
+        drop(self.s);
+        Template { dir: self.dir, id: self.id, was: self.was, canon_was: self.canon_was }
+    }
+}
+
+pub(super) struct Template {
+    pub dir: lcc_testkit::TempDir,
+    pub id: ImportId,
+    pub was: Dump,
+    pub canon_was: Value,
+}
+
+impl Template {
+    /// A copy of the library, opened.
+    pub(super) fn open(&self, tag: &str) -> (lcc_testkit::TempDir, Session) {
+        let dir = copy_of(&self.dir, tag);
+        let s = reopen(&dir);
+        (dir, s)
+    }
+}
+
+/// Go on with a start over that was stopped (or begin it again if the record had not become one), in turns of `rows`.
+pub(super) fn go_on(s: &mut Session, id: ImportId, rows: usize) -> OverEnded {
+    let over = s.catalog.import(id).expect("the import").header.kind == lcc_catalog::imports::ImportKind::StartOver;
+    let mut run = if over { s.continue_start_over(id).expect("it continues") } else { s.begin_start_over(id, true).expect("it begins") };
+    run.set_turn_rows(rows);
+    over_finish(s, &mut run)
 }
 
 mod cancel;
