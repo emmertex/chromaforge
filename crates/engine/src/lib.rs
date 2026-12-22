@@ -792,6 +792,8 @@ pub struct Session {
     pub curve_presets: Vec<cmd::curves::CurvePreset>,
     /// The crop tool's saved and hidden aspect ratios (`crop.saveAspect`…), persisted in prefs.json.
     pub crop_aspects: cmd::crop_aspects::CropAspects,
+    /// What the last X on each photo went between (`crop.rotateAspect`), this session only.
+    pub(crate) crop_swaps: std::collections::HashMap<PhotoId, cmd::develop::CropSwap>,
     /// Mask effect presets (the Masking panel's Effect menu).
     pub mask_effects: Vec<cmd::mask_effects::MaskEffect>,
     /// The effect a new mask of each kind (`brush`, `linear`…) starts with: the one last applied
@@ -1214,6 +1216,7 @@ impl Session {
             filter_presets: Vec::new(),
             curve_presets: Vec::new(),
             crop_aspects: Default::default(),
+            crop_swaps: Default::default(),
             mask_effects: Vec::new(),
             mask_tool_effects: Default::default(),
             mask_next: Default::default(),
