@@ -404,6 +404,65 @@ fn ticked_presets_without_a_destination_follow_the_popups_next_to_the_originals(
     }
 }
 
+#[test]
+fn a_ticked_preset_with_its_own_folder_keeps_it() {
+    let dir = lcc_testkit::TempDir::new("cf-ticked-own-folder");
+    let own = lcc_testkit::TempDir::new("cf-ticked-own-folder-target");
+    let paths: Vec<String> = (1..=2)
+        .map(|i| {
+            let mut bytes = Vec::new();
+            image::DynamicImage::new_rgb8(32, 24).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg).unwrap();
+            let path = dir.join(format!("IMG_{i:04}.jpg"));
+            std::fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().to_string()
+        })
+        .collect();
+    let mut h = demo();
+    h.app.session.execute("library.import", &json!({"paths": paths})).unwrap();
+    h.settle(T);
+    h.app.session.execute("library.source", &json!({"kind": "all"})).unwrap();
+    let ids: Vec<u64> = h
+        .app
+        .session
+        .visible_cloned()
+        .iter()
+        .filter(|p| h.app.session.catalog.photo(**p).is_some_and(|ph| ph.file_name.starts_with("IMG_")))
+        .map(|p| p.0)
+        .collect();
+    assert_eq!(ids.len(), 2);
+    select_ids(&mut h, &ids);
+    // (the files are small stand-ins: no decoder is wired into the test app)
+    h.app.session.media.file_loader = Some(Arc::new(|_, _, _| Ok((lcc_raster::Rgb32f::new(48, 32), Default::default()))));
+    let written: Arc<Mutex<Vec<String>>> = Default::default();
+    let out = written.clone();
+    h.app.services.write_shared = Some(Arc::new(move |path: &str, _bytes: &[u8]| {
+        out.lock().unwrap().push(path.to_string());
+        Ok(())
+    }));
+    // one preset holds its own folder and no destination mode, the other names neither
+    save_preset(&mut h, "Own", json!({"format": "png", "longEdge": 200, "dir": own.to_string_lossy()}));
+    save_preset(&mut h, "Plain", json!({"format": "jpeg", "quality": 80, "longEdge": 300}));
+    h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), T);
+    h.step();
+    if let Some(Dialog::Export { opts, .. }) = &mut h.app.ui.dialog {
+        opts.destination_mode = lcc_engine::export::DestinationMode::SameAsOriginal;
+    }
+    h.app.ui.settings.export_popup.ticked = vec!["Own".into(), "Plain".into()];
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    finish(&mut h);
+    let norm = |s: &str| s.replace('\\', "/").to_lowercase();
+    let home = norm(&dir.to_string_lossy());
+    let theirs = norm(&own.to_string_lossy());
+    let files = written.lock().unwrap().clone();
+    assert_eq!(files.len(), 4, "two photos, two presets: {files:?}");
+    for f in &files {
+        let want = if norm(f).ends_with(".png") { &theirs } else { &home };
+        assert!(norm(f).starts_with(want.as_str()), "{f} is written into {want}");
+    }
+    assert_eq!(files.iter().filter(|f| norm(f).ends_with(".png")).count(), 2, "{files:?}");
+}
+
 /// "Save as new preset" under a name that is taken (whatever its case) asks Replace or Cancel
 /// beside the list instead of replacing the preset.
 #[test]
@@ -448,6 +507,37 @@ fn a_taken_preset_name_asks_before_it_is_replaced() {
         assert_eq!(quality(&h), Some(if replace { 90 } else { 50 }), "replace={replace}");
         assert_eq!(h.app.session.export_presets.iter().filter(|p| p.name.eq_ignore_ascii_case("mine")).count(), 1, "one preset of that name");
     }
+}
+
+/// A built-in preset cannot be replaced, so its name is refused at once and the field stays open.
+#[test]
+fn a_built_in_preset_name_is_refused_and_the_field_stays() {
+    let mut h = demo();
+    select(&mut h, 1);
+    // (the name row stands under "My presets", which is listed once it holds a preset)
+    save_preset(&mut h, "Mine", json!({"format": "jpeg", "quality": 50}));
+    let name = h.app.session.all_export_presets().into_iter().find(|(_, built_in)| *built_in).map(|(p, _)| p.name).unwrap();
+    h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), T);
+    h.step();
+    let r = h.request("ui.clickWidget", json!({"id": "button:exportNewPreset"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..4 {
+        h.step();
+    }
+    let r = h.request("ui.clickWidget", json!({"id": "field:exportPresetNew"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let r = h.request("ui.text", json!({"text": name}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let r = h.request("ui.key", json!({"key": "Enter"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(!has(&h, "button:exportReplaceYes"), "nothing to replace");
+    assert_eq!(h.app.session.export_presets.len(), 1, "no preset is saved");
+    assert!(has(&h, "field:exportPresetNew"), "another name can be typed");
 }
 
 fn select_ids(h: &mut Headless, ids: &[u64]) {

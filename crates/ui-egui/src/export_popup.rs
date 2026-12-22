@@ -744,19 +744,19 @@ fn run(
             *edit = None;
         }
         Action::NewPreset(group, name) => {
-            // a preset of that name is there already: ask before replacing it
-            if !name.is_empty() && app.session.all_export_presets().iter().any(|(p, _)| p.name.eq_ignore_ascii_case(&name)) {
+            // a preset of the user's has that name already: ask before replacing it
+            if !name.is_empty() && app.session.export_presets.iter().any(|p| p.name.eq_ignore_ascii_case(&name)) {
                 *edit = Some((Edit::ReplacePreset(group), name));
                 return;
             }
-            if !name.is_empty() {
-                save_new(app, ctx, f, group, name);
+            // (a refused name, such as a built-in preset's, leaves the field open for another)
+            if name.is_empty() || save_new(app, ctx, f, group, name) {
+                *edit = None;
             }
-            *edit = None;
         }
         Action::ReplacePreset(group, name) => {
             // (the saved spelling, so the preset keeps its name)
-            let saved = app.session.all_export_presets().iter().find(|(p, _)| p.name.eq_ignore_ascii_case(&name)).map(|(p, _)| p.name.clone());
+            let saved = app.session.export_presets.iter().find(|p| p.name.eq_ignore_ascii_case(&name)).map(|p| p.name.clone());
             save_new(app, ctx, f, group, saved.unwrap_or(name));
             *edit = None;
         }
@@ -835,15 +835,20 @@ fn run(
 }
 
 /// Saves the popup's settings as the preset `name` in `group` and makes it the loaded one.
-fn save_new(app: &mut LccApp, ctx: &egui::Context, f: &ExportForm<'_>, group: String, name: String) {
+/// Saves the popup's settings as the preset `name`; true when it was saved.
+fn save_new(app: &mut LccApp, ctx: &egui::Context, f: &ExportForm<'_>, group: String, name: String) -> bool {
     let params = preset_params(app, f);
     match app.run("export.savePreset", json!({"name": name, "params": params, "group": group})) {
         Ok(_) => {
             let m = &mut app.ui.settings.export_popup;
             m.loaded = name;
             m.last = false;
+            true
         }
-        Err(e) => app.toast_error(ctx, e),
+        Err(e) => {
+            app.toast_error(ctx, e);
+            false
+        }
     }
 }
 
@@ -1068,15 +1073,20 @@ pub(crate) fn start(app: &mut LccApp, f: &ExportForm<'_>) -> Result<Value, Strin
             if template.contains("{custom}") {
                 *p.field_mut("customText") = json!(f.opts.custom_text);
             }
-            // a preset that names no destination follows the popup: where it says the files go (next to
-            // the originals, a folder, or asked for), and that folder when the preset holds none
+            // a preset with its own folder and no destination means that folder (the engine's
+            // default); one that names neither follows the popup: where it says the files go (next to
+            // the originals, a folder, or asked for)
             if saved.get("destinationMode").is_none() {
-                let here = crate::panels::dialogs::export_dialog_params(f.opts, *f.full_size, f.resize, *f.limit_kb);
-                if let Some(mode) = here.get("destinationMode") {
-                    *p.field_mut("destinationMode") = mode.clone();
-                }
-                if saved.get("dir").is_none() && f.opts.destination_mode == lcc_engine::export::DestinationMode::SpecificFolder {
-                    *p.field_mut("dir") = json!(f.dir);
+                if saved.get("dir").and_then(Value::as_str).is_some_and(|d| !d.is_empty()) {
+                    *p.field_mut("destinationMode") = json!("specificFolder");
+                } else {
+                    let here = crate::panels::dialogs::export_dialog_params(f.opts, *f.full_size, f.resize, *f.limit_kb);
+                    if let Some(mode) = here.get("destinationMode") {
+                        *p.field_mut("destinationMode") = mode.clone();
+                    }
+                    if f.opts.destination_mode == lcc_engine::export::DestinationMode::SpecificFolder {
+                        *p.field_mut("dir") = json!(f.dir);
+                    }
                 }
             }
             runs.push(p);
