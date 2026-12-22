@@ -54,13 +54,13 @@ fn check(f: &mut Fixture, groups: &[G], wrong: &mut Vec<String>) -> Vec<(Kind, V
                 continue;
             }
         };
-        let (got, want) = (fields(&e.bytes), assemble(k, groups, false));
+        let (got, want) = (fields(&e.contents().unwrap()), assemble(k, groups, false));
         if got != want {
             let extra: BTreeSet<_> = got.difference(&want).cloned().collect();
             let missing: BTreeSet<_> = want.difference(&got).cloned().collect();
             wrong.push(format!("{at}\n    appeared: {}\n    missing:  {}", show(&extra), show(&missing)));
         }
-        files.push((k, e.bytes));
+        files.push((k, e.into_contents().unwrap()));
     }
     files
 }
@@ -146,7 +146,7 @@ fn an_empty_selection_writes_no_more_than_none_and_names_no_app() {
     let mut f = fixture("custom-empty");
     let mut wrong = Vec::new();
     for (k, bytes) in check(&mut f, &[], &mut wrong) {
-        let none = fields(&export(&mut f, k, &options(k, M::None, false, false)).unwrap().bytes);
+        let none = fields(&export(&mut f, k, &options(k, M::None, false, false)).unwrap().into_contents().unwrap());
         let more: BTreeSet<_> = fields(&bytes).difference(&none).cloned().collect();
         if !more.is_empty() {
             wrong.push(format!("{k:?}: more than None: {}", show(&more)));
@@ -186,7 +186,7 @@ fn a_photo_with_only_one_of_the_two_writes_only_that_one() {
     let (gps, rights) = (of(G::Gps), of(G::Copyright));
     for k in kinds().into_iter().filter(|k| !matches!(k, Kind::OriginalSidecar | Kind::RawDng)) {
         for (id, has, lacks) in [(ids[0], &gps, &rights), (ids[1], &rights, &gps)] {
-            let got = fields(&export_photo(&mut f.s, id, &custom(k, &[G::Copyright, G::Gps]), 1).unwrap().bytes);
+            let got = fields(&export_photo(&mut f.s, id, &custom(k, &[G::Copyright, G::Gps]), 1).unwrap().into_contents().unwrap());
             assert!(got.intersection(lacks).next().is_none(), "{k:?}: {}", show(&got));
             // a format writes the group where it can hold it (AVIF and OpenEXR hold no copyright status, XMP-only)
             assert!(got.intersection(has).next().is_some(), "{k:?}: {}", show(&got));
@@ -224,11 +224,11 @@ fn technical_records_are_the_same_as_under_all() {
         let dng = |b: &[u8]| lcc_tiff::Tiff::parse(b).ok().map(|t| [274u16, 50708].map(|tag| format!("{:?}", t.ifds[0].value(tag))));
         for groups in [&[G::Copyright, G::Gps][..], &[]] {
             let e = export(&mut f, k, &custom(k, groups)).unwrap();
-            assert_eq!(technical(&e.bytes), technical(&all.bytes), "{k:?} {groups:?}: colour or gain map records");
-            assert_eq!(resolution(&e.bytes), resolution(&all.bytes), "{k:?} {groups:?}: resolution");
+            assert_eq!(technical(&e.contents().unwrap()), technical(&all.contents().unwrap()), "{k:?} {groups:?}: colour or gain map records");
+            assert_eq!(resolution(&e.contents().unwrap()), resolution(&all.contents().unwrap()), "{k:?} {groups:?}: resolution");
             assert_eq!((e.width, e.height), (all.width, all.height), "{k:?} {groups:?}: dimensions");
             if k == Kind::RawDng {
-                assert_eq!(dng(&e.bytes), dng(&all.bytes), "{k:?} {groups:?}: orientation and camera model");
+                assert_eq!(dng(&e.contents().unwrap()), dng(&all.contents().unwrap()), "{k:?} {groups:?}: orientation and camera model");
             }
         }
     }
@@ -245,17 +245,21 @@ fn what_was_ticked_and_not_written_is_said() {
     let rich = f.rich;
     // the switches win
     let e = run(&mut f, rich, &ExportOptions { remove_location: true, ..jpeg(&[G::Gps, G::PlaceNames]) });
-    assert!(!fields(&e.bytes).iter().any(|x| x.contains("GPS") || x.contains("City")), "{:?}", fields(&e.bytes));
+    assert!(!fields(&e.contents().unwrap()).iter().any(|x| x.contains("GPS") || x.contains("City")), "{:?}", fields(&e.contents().unwrap()));
     assert!(e.warnings.iter().any(|w| w.contains("Remove Location Info is on")), "{:?}", e.warnings);
     let e = run(&mut f, rich, &ExportOptions { remove_person_info: true, ..jpeg(&[G::PersonKeywords]) });
-    assert!(!fields(&e.bytes).contains("Kw.Anna Müller") && e.warnings.iter().any(|w| w.contains("Remove Person Info is on")), "{:?}", e.warnings);
+    assert!(
+        !fields(&e.contents().unwrap()).contains("Kw.Anna Müller") && e.warnings.iter().any(|w| w.contains("Remove Person Info is on")),
+        "{:?}",
+        e.warnings
+    );
     // keys this version doesn't know (another case is another key) are named and not exported
     let o = ExportOptions::from_params(
         &json!({"format": "jpeg", "longEdge": 48, "metadata": "custom", "metadataFields": ["gps", "futureGroup", "Copyright"]}),
     )
     .unwrap();
     let e = run(&mut f, rich, &o);
-    assert!(!fields(&e.bytes).contains("Exif.IFD0.Copyright"));
+    assert!(!fields(&e.contents().unwrap()).contains("Exif.IFD0.Copyright"));
     assert!(e.warnings.iter().any(|w| w.contains("futureGroup, Copyright")), "{:?}", e.warnings);
     // a format that can't hold a ticked group says so
     let e = run(&mut f, rich, &custom(Kind::Avif, &[G::CreatorContact]));
@@ -266,7 +270,7 @@ fn what_was_ticked_and_not_written_is_said() {
     // a private place withholds the position and place names
     f.s.execute("map.saveLocation", &json!({"name": "Privat", "lat": LAT, "lon": LON, "radius": 500, "private": true})).unwrap();
     let e = run(&mut f, rich, &jpeg(&[G::Gps, G::PlaceNames]));
-    assert!(!fields(&e.bytes).iter().any(|x| x.contains("GPS") || x.contains("City")), "{:?}", fields(&e.bytes));
+    assert!(!fields(&e.contents().unwrap()).iter().any(|x| x.contains("GPS") || x.contains("City")), "{:?}", fields(&e.contents().unwrap()));
     assert!(e.warnings.iter().any(|w| w.contains("private location")), "{:?}", e.warnings);
 }
 
@@ -292,7 +296,7 @@ fn a_dng_without_develop_settings_carries_nothing_of_the_edit() {
     let edit = ["BaselineMaskName", "BaselinePrompt", "BaselineFlatSerial", "BaselineFlatRef.NEF"];
     for (groups, carried) in [(&[G::Copyright, G::Gps][..], false), (&[G::Copyright, G::DevelopSettings], true)] {
         let e = export_photo(&mut f.s, f.raw, &custom(Kind::RawDng, groups), 1).unwrap();
-        let s = streams(&e.bytes);
+        let s = streams(&e.contents().unwrap());
         for v in edit {
             assert_eq!(holds(&s, v), carried, "{groups:?}: {v}");
         }
@@ -345,7 +349,7 @@ fn presets_combined_with_the_callers_options() {
     f.s.export_presets.push(preset("Rights", json!({"format": "jpeg", "longEdge": 48, "metadata": "copyright"})));
     let params = |s: &crate::Session, own: Value| s.export_params(&own).unwrap();
     let rich = f.rich;
-    let bytes = |f: &mut Fixture, o: &ExportOptions| export_photo(&mut f.s, rich, o, 1).unwrap().bytes;
+    let bytes = |f: &mut Fixture, o: &ExportOptions| export_photo(&mut f.s, rich, o, 1).unwrap().into_contents().unwrap();
     // custom preset, the caller says "all": the stored selection doesn't ride along, the result is plain "all"
     let p = params(&f.s, json!({"preset": "Mine", "metadata": "all"}));
     assert!(p.get("metadataFields").is_none(), "{p}");
@@ -408,6 +412,29 @@ fn the_dialogs_groups_of_a_choice_and_of_a_format_follow_the_field_lists() {
             };
             assert_eq!(to_group(g).held_by(format), want, "{g:?} in {k:?}");
         }
+    }
+}
+
+/// The dialog's "can't hold" note against what is written: OpenEXR and AVIF hold a group exactly when a selection of
+/// that group alone puts something of the photo into the header or the Exif block. (The app's name and the develop
+/// settings are no part of the photo's record.)
+#[test]
+fn a_format_holds_a_group_exactly_when_its_writer_writes_it() {
+    let f = fixture("custom-held-by");
+    let photo = f.s.catalog.photo(f.rich).unwrap();
+    let empty = lcc_meta::Metadata::default();
+    for (g, _) in GROUPS {
+        let g = MetadataGroup::parse(key(g)).unwrap();
+        if matches!(g, MetadataGroup::Software | MetadataGroup::DevelopSettings) {
+            continue;
+        }
+        let o = ExportOptions { metadata: crate::export::MetadataPolicy::Custom, metadata_fields: MetadataFields::of(&[g]), ..Default::default() };
+        let written = crate::export::custom_metadata(photo, &f.s.catalog, &o);
+        assert_ne!(written, empty, "{g:?}: the fixture states it");
+        let exr = lcc_meta::exr_carries(&written) != empty;
+        assert_eq!(g.held_by(crate::export::ExportFormat::Exr), exr, "{g:?} in OpenEXR");
+        let exif = lcc_meta::write_exif(&written).unwrap() != lcc_meta::write_exif(&empty).unwrap();
+        assert_eq!(g.held_by(crate::export::ExportFormat::Avif), exif, "{g:?} in AVIF");
     }
 }
 
@@ -542,7 +569,10 @@ fn the_picture_of_every_hdr_file_is_the_same_as_under_all() {
         let all =
             ExportOptions { format, hdr: true, hdr_mode, hdr_transfer, resize: Some(Resize::long_edge(320)), metadata: M::All, ..Default::default() };
         let chosen = ExportOptions { metadata: M::Custom, metadata_fields: selection(&[G::Copyright, G::Gps]), ..all.clone() };
-        let (a, c) = (export_photo(&mut s, id, &all, 1).unwrap().bytes, export_photo(&mut s, id, &chosen, 1).unwrap().bytes);
+        let (a, c) = (
+            export_photo(&mut s, id, &all, 1).unwrap().into_contents().unwrap(),
+            export_photo(&mut s, id, &chosen, 1).unwrap().into_contents().unwrap(),
+        );
         assert!(all.hdr_output() && fields(&c).len() < fields(&a).len(), "{name}: an HDR file with less metadata");
         let (pa, pc) = (all_but_metadata(&a), all_but_metadata(&c));
         let names = |p: &[(String, Vec<u8>)]| p.iter().map(|x| x.0.clone()).collect::<Vec<_>>();
@@ -576,7 +606,10 @@ fn what_openexr_and_avif_hold_of_a_selection() {
     let mut f = fixture("custom-limits");
     let owner = |f: &mut Fixture, id, groups: &[G]| {
         let e = export_photo(&mut f.s, id, &custom(Kind::Exr, groups), 1).unwrap();
-        (exr_header(&e.bytes).owner.map(|t| String::from_utf8(t.bytes().to_vec()).unwrap()), e.warnings.iter().any(|w| w.contains("creator")))
+        (
+            exr_header(&e.contents().unwrap()).owner.map(|t| String::from_utf8(t.bytes().to_vec()).unwrap()),
+            e.warnings.iter().any(|w| w.contains("creator")),
+        )
     };
     let (rich, other) = (f.rich, f.no_gps);
     assert_eq!(owner(&mut f, rich, &[G::Copyright]), (Some(COPYRIGHT.into()), false));
@@ -588,7 +621,7 @@ fn what_openexr_and_avif_hold_of_a_selection() {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let e = export(&mut f, Kind::Avif, &custom(Kind::Avif, &[G::Copyright, G::TitleCaption])).unwrap();
-        let m = lcc_meta::extract(&e.bytes);
+        let m = lcc_meta::extract(&e.contents().unwrap());
         assert_eq!((m.copyright.as_deref(), m.caption.as_deref()), (Some(COPYRIGHT), Some("Früh am Morgen")));
         assert_eq!((m.usage_terms, m.copyright_url, m.title, m.headline), (None, None, None, None));
         assert!(e.warnings.iter().any(|w| w.contains("AVIF") && w.contains("title")), "{:?}", e.warnings);

@@ -52,7 +52,7 @@ fn export_naming_takes_texts_and_presets_stay_fixed() {
     assert!(ExportOptions::from_params(&json!({"naming": naming, "texts": "R+A"})).is_err());
     let o = ExportOptions::from_params(&json!({"naming": naming, "texts": {"Couple initials": "R+A"}, "format": "jpeg"})).unwrap();
     let photo = crate::rename::sample_photo();
-    assert_eq!(o.file_name_for(&photo, 1), "1_R+A_Wedding.jpg");
+    assert_eq!(o.file_name_for(&photo, &lcc_catalog::Catalog::new(), 1), "1_R+A_Wedding.jpg");
     let mut s = Session::with_demo();
     s.execute("export.savePreset", &json!({"name": "Delivery", "params": {"format": "jpeg", "naming": naming, "texts": {"Couple initials": "R+A"}}}))
         .unwrap();
