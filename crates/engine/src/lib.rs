@@ -3534,6 +3534,8 @@ mod tests_import_local;
 #[cfg(test)]
 mod tests_import_move;
 #[cfg(test)]
+mod tests_import_ops;
+#[cfg(test)]
 mod tests_import_tab;
 #[cfg(test)]
 mod tests_import_trash_copy;
@@ -3638,8 +3640,6 @@ mod tests_profile_manager;
 mod tests_quality_scan;
 #[cfg(test)]
 mod tests_recheck;
-#[cfg(test)]
-mod tests_import_ops;
 #[cfg(test)]
 mod tests_reload_sha1;
 #[cfg(test)]

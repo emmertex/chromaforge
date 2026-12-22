@@ -1,7 +1,8 @@
 //! The import journal's ops that are never logged or undone are refused where the session records an op.
 
 use lcc_catalog::{
-    BeforeChunk, CatalogError, ChunkRows, Cursor, ExceptionChunk, FailKind, ImportBegin, ImportChunk, ImportId, ImportKind, ImportRefusal, ImportStatus, Op,
+    BeforeChunk, CatalogError, ChunkRows, Cursor, ExceptionChunk, FailKind, ImportBegin, ImportChunk, ImportId, ImportKind, ImportRefusal,
+    ImportStatus, Op,
 };
 
 use crate::{EngineError, Session};
