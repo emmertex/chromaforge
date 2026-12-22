@@ -1071,6 +1071,37 @@ fn a_publish_run_drops_an_old_depth_but_refuses_a_key_it_does_not_know() {
     assert!(e.is_err(), "{e:?}");
 }
 
+/// The one reading of a service's stored export settings, which the run and the Publish Service dialog both take
+/// ([`super::read_stored_export`]): what the run sends under, and what the dialog shows.
+#[test]
+fn stored_export_settings_are_read_one_way_for_the_run_and_the_dialog() {
+    use super::read_stored_export;
+    // known settings: both the same options
+    let read = read_stored_export("Disk", &json!({"format": "jpeg", "quality": 77, "longEdge": 1200}));
+    let run = read.run.expect("a run sends under them");
+    assert_eq!((run.quality, run.resize.map(|r| r.value)), (77, Some(1200.0)));
+    assert_eq!(read.shown, run, "the dialog shows what the run sends");
+    // a key this version doesn't know, at the top and in the watermark: the run refuses, naming the service and the key, and
+    // the dialog still has the settings it knows
+    for (stored, key) in [
+        (json!({"format": "png", "removeLocationInfoV2": true}), "removeLocationInfoV2"),
+        (json!({"format": "png", "watermark": {"text": "c", "fromANewerVersion": 1}}), "watermark.fromANewerVersion"),
+    ] {
+        let read = read_stored_export("Disk", &stored);
+        let why = read.run.expect_err("refused").to_string();
+        assert!(why.contains(key) && why.contains("\"Disk\"") && why.contains("nothing was sent"), "{why}");
+        assert_eq!(read.shown.format, crate::export::ExportFormat::Png, "{stored}");
+    }
+    // the depth a format lacks is dropped by both, and a value `from_params` rejects is the run's refusal only
+    let read = read_stored_export("Disk", &json!({"format": "jpeg", "bitDepth": 16}));
+    assert_eq!((read.run.expect("sent").bit_depth, read.shown.bit_depth), (None, None));
+    let read = read_stored_export("Disk", &json!({"format": "jpeg", "quality": "high"}));
+    assert!(read.run.is_err(), "a stored value of the wrong kind is refused by the run");
+    // nothing stored: the defaults, for both
+    let read = read_stored_export("Disk", &json!({}));
+    assert_eq!(read.run.expect("sent"), read.shown);
+}
+
 /// The photos a smart collection holds, sorted.
 fn held(s: &Session, smart: u64) -> Vec<u64> {
     let mut v: Vec<u64> = s.catalog.photos().filter(|p| s.catalog.album_contains(lcc_catalog::AlbumId(smart), p)).map(|p| p.id.0).collect();

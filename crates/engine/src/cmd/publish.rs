@@ -809,30 +809,49 @@ fn unknown_stored_keys(p: &Value) -> Vec<String> {
     out
 }
 
+/// A service's stored export settings, read the one way: by the publish run ([`plan`]) and by the Publish Service dialog
+/// (which opens them to be edited), so what the dialog shows and what a run sends are the same reading.
+pub struct StoredExport {
+    /// What a run sends under: the settings as `from_params` reads them, minus the bit depth a format doesn't have (a
+    /// depth written before issue #1952, the one setting dropped), or why the run refuses: a key this version doesn't
+    /// know (a newer version's, after a downgrade) could be a privacy choice, and dropping it would send what that choice
+    /// keeps out, so nothing is sent under settings this version can't read.
+    pub run: Result<ExportOptions>,
+    /// What the dialog opens with: every setting this version knows, read leniently, so a refused service can still be
+    /// opened and saved again (which writes only what this version knows: the way out of the refusal).
+    pub shown: ExportOptions,
+}
+
+/// Read the stored export settings `stored` of the service called `service` ([`StoredExport`]).
+pub fn read_stored_export(service: &str, stored: &Value) -> StoredExport {
+    const C: &str = "publish.run";
+    let shown = ExportOptions::from_json(&ExportOptions::known_keys_only(stored));
+    let unknown = unknown_stored_keys(stored);
+    let run = if unknown.is_empty() {
+        let mut stored = stored.clone();
+        ExportOptions::drop_unfit_depth(&mut stored, crate::export::ExportFormat::default());
+        ExportOptions::from_params(&stored)
+    } else {
+        Err(bad(
+            C,
+            format!(
+                "the export settings of the service \"{service}\" hold {} this version doesn't know (saved by a newer version?): {}; nothing was sent, as one of them could be a privacy choice. Update the app, or open the service and save its settings again",
+                if unknown.len() == 1 { "a setting" } else { "settings" },
+                unknown.join(", ")
+            ),
+        ))
+    };
+    StoredExport { run, shown }
+}
+
 /// Set up the publish of a collection: its new and modified photos rendered with the service's
 /// export settings, and the photos to remove.
 pub fn plan(s: &mut Session, album: AlbumId) -> Result<Plan> {
     const C: &str = "publish.run";
     let (_, cfg) = load(s, C)?;
     let (svc, coll) = collection(&cfg, &json!({"collection": album.0}), C)?;
-    // stored settings, not the caller's typo: a depth written before #1952 is dropped as the Publish Service dialog and
-    // the export presets drop it, but a key this version doesn't know (a newer version's, after a downgrade) could be a
-    // privacy choice: the run sends nothing under settings it can't read
-    let unknown = unknown_stored_keys(&svc.export);
-    if !unknown.is_empty() {
-        return Err(bad(
-            C,
-            format!(
-                "the export settings of the service \"{}\" hold {} this version doesn't know (saved by a newer version?): {}; nothing was sent, as one of them could be a privacy choice. Update the app, or open the service and save its settings again",
-                svc.name,
-                if unknown.len() == 1 { "a setting" } else { "settings" },
-                unknown.join(", ")
-            ),
-        ));
-    }
-    let mut stored = svc.export.clone();
-    ExportOptions::drop_unfit_depth(&mut stored, crate::export::ExportFormat::default());
-    let opts = ExportOptions::from_params(&stored)?;
+    // stored settings, not the caller's typo: read as the Publish Service dialog reads them ([`read_stored_export`])
+    let opts = read_stored_export(&svc.name, &svc.export).run?;
     let st = counted(s, &svc.id, album);
     let acct = lcc_publish::account_id(&svc.id, album);
     let link = |cat: &Catalog, id: PhotoId| cat.remote_links().get(&(id, lcc_publish::SERVICE.to_string(), acct.clone())).cloned();
