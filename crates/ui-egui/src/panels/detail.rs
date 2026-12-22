@@ -8419,6 +8419,7 @@ mod tests {
             latest: None,
             kept: None,
             placement: None,
+            larger_face_keys: Vec::new(),
             settings: Default::default(),
             request: lcc_pipeline::RenderRequest {
                 max_w: 100,
