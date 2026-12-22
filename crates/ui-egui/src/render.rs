@@ -130,11 +130,15 @@ pub const HDR_LOUPE: u8 = 0;
 pub const HDR_BEFORE: u8 = 1;
 pub const HDR_SECOND: u8 = 2;
 pub const HDR_COMPARE: u8 = 8;
-pub const HDR_ZOOMED: u8 = 32;
+pub const HDR_ZOOMED: u8 = 64;
 /// The first [`crate::HdrOutput::upload`] slot of the zoomed panes' recent windows
 /// ([`HDR_WINDOW_RING`] each, after the views' own slots): a window kept for going back to it
 /// has a texture of its own, so a new window never overwrites one still drawn.
-const HDR_RING_SLOTS: u8 = 64;
+const HDR_RING_SLOTS: u8 = 128;
+// Each range ends before the next begins, with a full Survey: the views of the Compare / Survey
+// photos, the zoomed panes' views, then the upload slots of the zoomed panes' recent windows.
+const _: () = assert!(HDR_COMPARE as usize + crate::panels::compare::SURVEY_MAX <= HDR_ZOOMED as usize);
+const _: () = assert!(HDR_ZOOMED as usize + PANE_COMPARE as usize + crate::panels::compare::SURVEY_MAX <= HDR_RING_SLOTS as usize);
 /// The view whose frame upload slot `slot` ([`Renderer::hdr_upload_slot`]) holds.
 pub fn hdr_slot_view(slot: u8) -> u8 {
     match slot.checked_sub(HDR_RING_SLOTS) {
@@ -3910,6 +3914,27 @@ mod thumbnail_tests {
         for bad in [[f32::NAN, 1.0], [f32::INFINITY, -5.0], [0.0, 0.0]] {
             let fit = hdr_cache_fit(bad, Some(GB));
             assert!(fit.need > 0 && fit.need <= hdr_cache_fit(uhd, None).need, "{bad:?}: {fit:?}");
+        }
+    }
+
+    // A full Survey's photos and their zoomed panes each upload into slots no other view uses:
+    // the 25th photo's view was the first zoomed pane's, and took its ring of windows
+    #[test]
+    fn a_full_surveys_hdr_upload_slots_never_collide() {
+        let mut r = Renderer::default();
+        let photos = 0..crate::panels::compare::SURVEY_MAX as u8;
+        let whole: Vec<u8> =
+            [HDR_LOUPE, HDR_BEFORE, HDR_SECOND, crate::export_preview::HDR_SLOT].into_iter().chain(photos.clone().map(|i| HDR_COMPARE + i)).collect();
+        for &view in &whole {
+            assert_eq!(r.hdr_upload_slot(view, None), view, "view {view}: a whole-frame view has its own slot");
+        }
+        let at = Some(lcc_pipeline::PixelWindow { x: 0, y: 0, w: 64, h: 64 });
+        let mut taken: std::collections::BTreeSet<u8> = whole.iter().copied().collect();
+        for pane in [PANE_AFTER, PANE_BEFORE].into_iter().chain(photos.map(|i| PANE_COMPARE + i)) {
+            let view = HDR_ZOOMED + pane;
+            let slot = r.hdr_upload_slot(view, at);
+            assert!(taken.insert(slot), "pane {pane}: slot {slot} is another view's");
+            assert_eq!(hdr_slot_view(slot), view, "pane {pane}: slot {slot}");
         }
     }
 
