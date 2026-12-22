@@ -607,6 +607,10 @@ impl SourceRef {
         self.load_source().map(|s| s.image)
     }
 
+    /// Decode with no file content named: for a caller that has no photo at hand. Its decode is shared with any other
+    /// content-less decode of the same pixels while one is held, even across a change of the file; a caller that has the
+    /// photo uses [`Self::load_source_of`] with the hash of its [`pixels_key`] (as [`crate::Session::source_now`]
+    /// does).
     pub fn load_source(&self) -> Result<DecodedSource, String> {
         self.load_source_of(None)
     }
@@ -3649,7 +3653,9 @@ impl crate::Session {
     }
 
     /// Accept a finished job's loaded source into the cache. What the decode learnt about the file that the catalog
-    /// has wrong is corrected too ([`Self::learn_as_shot_wb`], [`Self::learn_file_lens`]).
+    /// has wrong is corrected too ([`Self::learn_from_decode`]), and, only here, a sideways recorded size
+    /// ([`Self::learn_upright_size`]): the pixel-statistics decodes ([`Self::source_now`], [`Self::sources_now`]) do not
+    /// turn a record upright.
     pub fn accept(&mut self, r: &RenderResult) {
         if let Some(src) = &r.loaded
             // (a reduced decode above the thumbnail level is a stand-in's: the photo's renders at that level need the
@@ -3660,9 +3666,7 @@ impl crate::Session {
             && self.rendered_photo_of(r.photo).is_none_or(|p| src.serves(&LoadOptions::for_photo(&p)))
         {
             if let Some(info) = &src.info {
-                self.learn_as_shot_wb(r.photo, info);
-                self.learn_file_lens(r.photo, info, src.from_proxy);
-                self.learn_sensor_noise(r.photo, info);
+                self.learn_from_decode(r.photo, info, src.from_proxy);
             }
             if !src.from_proxy {
                 self.learn_upright_size(r.photo, src.image.width, src.image.height);
@@ -3693,11 +3697,16 @@ impl crate::Session {
         self.accept(r);
     }
 
-    /// Record the as-shot white balance a decode of photo `id`'s file read (`info`) when the catalog has another:
-    /// a raw imported before its camera's matrices gave it a Kelvin scale keeps 6500 / 0 (the relative scale's
-    /// reference) until its file is next decoded (issue #730). Bookkeeping, not an undo step; the look does not
-    /// change (the pipeline reads the stored settings against the real as-shot white either way), only what As Shot
-    /// says and what a smart preview renders with. Only for raws edited in Kelvin.
+    /// What a decode of photo `id`'s file (`info`; `from_proxy`: from its smart preview, not the original) teaches the
+    /// catalog about the file: its as-shot white, its own lens correction and its sensor noise. The one place every
+    /// decode that learns (a render's [`Self::accept`], [`Self::source_now`], [`Self::sources_now`]) goes through, so
+    /// they cannot drift apart.
+    fn learn_from_decode(&mut self, id: PhotoId, info: &SourceInfo, from_proxy: bool) {
+        self.learn_as_shot_wb(id, info);
+        self.learn_file_lens(id, info, from_proxy);
+        self.learn_sensor_noise(id, info);
+    }
+
     /// Record the sensor noise a decode of `id`'s file measured ([`SourceInfo::sensor_noise`]) with the photo and every
     /// virtual copy of it (they share the file), so the file is measured once: later decodes take it from the catalog
     /// ([`LoadOptions::known_noise`]). Bookkeeping, not an undo step; nothing is written when the catalog already holds
@@ -3719,6 +3728,11 @@ impl crate::Session {
         }
     }
 
+    /// Record the as-shot white balance a decode of photo `id`'s file read (`info`) when the catalog has another:
+    /// a raw imported before its camera's matrices gave it a Kelvin scale keeps 6500 / 0 (the relative scale's
+    /// reference) until its file is next decoded (issue #730). Bookkeeping, not an undo step; the look does not
+    /// change (the pipeline reads the stored settings against the real as-shot white either way), only what As Shot
+    /// says and what a smart preview renders with. Only for raws edited in Kelvin.
     fn learn_as_shot_wb(&mut self, id: PhotoId, info: &SourceInfo) {
         let Some(p) = self.catalog.photo(id) else { return };
         if !info.raw || info.relative_wb || !p.develops_raw() || p.relative_wb() {
@@ -3743,10 +3757,12 @@ impl crate::Session {
     /// it the other way round: a record a Lightroom catalog gave the stored (sensor) size, or the size turned by
     /// Lightroom's whole orientation rather than the file's (issue #1357). The Crop tool lays the photo out from the
     /// recorded size, so such a photo showed stretched to the wrong shape there. Only a clear swap counts: the decode's
-    /// shape is the record's turned (within 3 %), not the record's own. Bookkeeping, not an undo step.
+    /// shape is the record's turned (within 3 %), not the record's own. Bookkeeping, not an undo step. Never for a
+    /// clip: a poster that could not be decoded is [`video_placeholder`], a 16:9 tile that says nothing about the
+    /// clip's shape, and a portrait clip's recorded size would be turned to landscape by it.
     fn learn_upright_size(&mut self, id: PhotoId, w: usize, h: usize) {
         let Some(p) = self.catalog.photo(id) else { return };
-        if !upright_size_swapped(p.width, p.height, w, h) {
+        if p.kind == MediaKind::Video || !upright_size_swapped(p.width, p.height, w, h) {
             return;
         }
         let op = Op::SetContent {
@@ -3967,12 +3983,12 @@ impl crate::Session {
     /// The source proxy for pixel-statistics commands (auto tone/WB), loading synchronously.
     pub fn source_now(&mut self, id: PhotoId, level: SourceLevel) -> Result<Arc<Rgb32f>, String> {
         let p = self.rendered_photo_of(id).ok_or("no such photo")?;
-        let r = self.media.source_ref(&p, level).load_source()?;
+        // (decoded for this photo's file content, as a render job is: a photo reloaded after its file changed never takes
+        // a still-held decode of the old file)
+        let r = self.media.source_ref(&p, level).load_source_of(Some(source_key_of(&pixels_key(&p))))?;
         let image = r.image.clone();
         if let Some(info) = &r.info {
-            self.learn_as_shot_wb(id, info);
-            self.learn_file_lens(id, info, r.from_proxy);
-            self.learn_sensor_noise(id, info);
+            self.learn_from_decode(id, info, r.from_proxy);
         }
         self.media.insert_source(id, level, r);
         Ok(image)
@@ -3985,19 +4001,22 @@ impl crate::Session {
     /// held decoded until this returns).
     pub(crate) fn sources_now(&mut self, ids: &[PhotoId], level: SourceLevel) -> Vec<(PhotoId, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
         use rayon::prelude::*;
-        let refs: Vec<(PhotoId, Option<SourceRef>)> =
-            ids.iter().map(|&id| (id, self.rendered_photo_of(id).map(|p| self.media.source_ref(&p, level)))).collect();
-        let loaded: Vec<(PhotoId, Result<DecodedSource, String>)> =
-            refs.into_par_iter().map(|(id, r)| (id, r.ok_or_else(|| "no such photo".to_string()).and_then(|r| r.load_source()))).collect();
+        // each with its photo's file content, as a render job's decode is ([`Self::source_now`])
+        let refs: Vec<(PhotoId, Option<(SourceRef, Hash128)>)> = ids
+            .iter()
+            .map(|&id| (id, self.rendered_photo_of(id).map(|p| (self.media.source_ref(&p, level), source_key_of(&pixels_key(&p))))))
+            .collect();
+        let loaded: Vec<(PhotoId, Result<DecodedSource, String>)> = refs
+            .into_par_iter()
+            .map(|(id, r)| (id, r.ok_or_else(|| "no such photo".to_string()).and_then(|(r, content)| r.load_source_of(Some(content)))))
+            .collect();
         loaded
             .into_iter()
             .map(|(id, r)| {
                 let r = r.map(|r| {
                     let image = r.image.clone();
                     if let Some(info) = &r.info {
-                        self.learn_as_shot_wb(id, info);
-                        self.learn_file_lens(id, info, r.from_proxy);
-                        self.learn_sensor_noise(id, info);
+                        self.learn_from_decode(id, info, r.from_proxy);
                     }
                     // read before the insert: the cache's budget may evict this very entry, and
                     // the header facts alone lack the decoder's camera colour
@@ -4468,6 +4487,159 @@ mod thumbnail_hash_tests {
                 assert_eq!(decodes, [""], "no mosaic: the cached source is kept");
             }
         }
+    }
+
+    /// A session with one raw of a camera whose white balance is edited in Kelvin (a DNG), its own file name (see
+    /// [`session`]).
+    fn raw_session() -> crate::Session {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut s = crate::Session::new();
+        let mut p = Photo::new(PhotoId(1), Source::File { path: format!("learn-fixture-{n}.dng") }, "learn.dng", "DNG", 6000, 4000, "2026-01-01");
+        p.kind = MediaKind::Raw;
+        p.meta.camera = "Testmaker Learn 1".into();
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        s
+    }
+
+    /// The facts of a decode that teach the catalog something: an as-shot white, the file's own lens correction and a
+    /// sensor noise measurement.
+    fn teaching_info() -> SourceInfo {
+        let lens = lcc_develop::EmbeddedLens {
+            vignette: Some(lcc_develop::EmbeddedVignette { k: [0.2, 0.0, 0.0, 0.0, 0.0], center: lcc_geom::Point { x: 0.5, y: 0.5 }, radius: 1.0 }),
+            ..Default::default()
+        };
+        let noise = lcc_pipeline::sensor_noise::SourceNoise {
+            a: 0.002,
+            b: 0.0005,
+            develop: lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Ahd),
+            multipliers: [1.0; 3],
+            matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            steps: Vec::new(),
+        };
+        SourceInfo {
+            raw: true,
+            as_shot_temp: 4321.0,
+            as_shot_tint: 7.0,
+            lens: Some(lens),
+            lens_from_file: true,
+            sensor_noise: Some(Arc::new(noise)),
+            ..SourceInfo::default()
+        }
+    }
+
+    /// What a decode taught the catalog about photo 1, in one comparable value.
+    fn learnt(s: &crate::Session) -> (Option<(f64, f64)>, bool, Option<lcc_catalog::SensorNoiseRecord>) {
+        let p = s.catalog.photo(PhotoId(1)).unwrap();
+        (p.as_shot_wb, p.embedded_lens.is_some(), p.sensor_noise)
+    }
+
+    /// What a decode teaches the catalog about the file (as-shot white, the file's own lens correction, sensor noise)
+    /// is the same whichever way the decode came: a render's accepted source, a pixel-statistics decode of one photo,
+    /// or of several (a parity table over the three entry points; they were one copied trio, now one function).
+    #[test]
+    fn every_decode_entry_point_teaches_the_catalog_the_same() {
+        let loader: FileLoader = Arc::new(|_, _, _| Ok((Rgb32f::new(8, 8), teaching_info())));
+        let via_accept = {
+            let mut s = raw_session();
+            s.media.file_loader = Some(loader.clone());
+            let r = s.render_job(PhotoId(1), 64, 64, false, true).unwrap().run();
+            s.accept(&r);
+            learnt(&s)
+        };
+        let via_source_now = {
+            let mut s = raw_session();
+            s.media.file_loader = Some(loader.clone());
+            s.source_now(PhotoId(1), SourceLevel::Thumb).unwrap();
+            learnt(&s)
+        };
+        let via_sources_now = {
+            let mut s = raw_session();
+            s.media.file_loader = Some(loader.clone());
+            let got = s.sources_now(&[PhotoId(1)], SourceLevel::Thumb);
+            assert!(got[0].1.is_ok());
+            learnt(&s)
+        };
+        let record = lcc_catalog::SensorNoiseRecord { a: 0.002, b: 0.0005, version: lcc_pipeline::sensor_noise::MEASUREMENT_VERSION };
+        assert_eq!(via_accept, (Some((4321.0, 7.0)), true, Some(record)), "the render's accepted decode");
+        assert_eq!(via_source_now, via_accept, "source_now");
+        assert_eq!(via_sources_now, via_accept, "sources_now");
+    }
+
+    /// A pixel-statistics decode is made for the photo's file content, as a render's is: after the file changed (a
+    /// Reload: a new content hash) a decode of the old file that something still holds is not taken (D24; the share
+    /// holds decodes weakly, by path and content).
+    #[test]
+    fn a_pixel_statistics_decode_is_shared_only_for_the_same_file_content() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        type Stats = fn(&mut crate::Session) -> Arc<Rgb32f>;
+        let one: Stats = |s| s.source_now(PhotoId(1), SourceLevel::Thumb).unwrap();
+        let several: Stats = |s| s.sources_now(&[PhotoId(1)], SourceLevel::Thumb).remove(0).1.unwrap().0;
+        for (name, stats) in [("source_now", one), ("sources_now", several)] {
+            let mut s = session();
+            let decodes = Arc::new(AtomicUsize::new(0));
+            let n = decodes.clone();
+            s.media.file_loader = Some(Arc::new(move |_, _, _| {
+                n.fetch_add(1, Ordering::SeqCst);
+                Ok((Rgb32f::new(8, 8), SourceInfo::default()))
+            }));
+            // (held: a decode something still holds is what the share hands to a later one)
+            let held = stats(&mut s);
+            assert_eq!(decodes.load(Ordering::SeqCst), 1, "{name}");
+            s.media.forget(PhotoId(1));
+            let same = stats(&mut s);
+            assert_eq!(decodes.load(Ordering::SeqCst), 1, "{name}: the same file content takes the held decode");
+            assert!(Arc::ptr_eq(&held, &same), "{name}");
+            // the file changed on disk and was reloaded
+            s.catalog
+                .apply(Op::SetContent {
+                    id: PhotoId(1),
+                    width: 6000,
+                    height: 4000,
+                    file_size: 99,
+                    content_hash: Some("changed-on-disk".into()),
+                    preview_only: None,
+                    preview_checked: String::new(),
+                })
+                .unwrap();
+            s.media.forget(PhotoId(1));
+            let changed = stats(&mut s);
+            assert_eq!(decodes.load(Ordering::SeqCst), 2, "{name}: a changed file is decoded again, not taken from the old decode");
+            assert!(!Arc::ptr_eq(&held, &changed), "{name}");
+        }
+    }
+
+    /// A clip whose poster could not be decoded is shown as the 16:9 placeholder; that tile says nothing about the
+    /// clip's shape, so a decode of it must not turn a portrait clip's recorded size to landscape (D18).
+    #[test]
+    fn a_placeholder_poster_never_turns_a_portrait_clips_size() {
+        let dir = lcc_testkit::TempDir::new("lcc-learn-placeholder-poster");
+        let clip = dir.join("not-a-video.mp4");
+        std::fs::write(&clip, b"this is not an mp4 container").unwrap();
+        let mut s = crate::Session::new();
+        let mut p = Photo::new(PhotoId(1), Source::File { path: clip.to_string_lossy().into_owned() }, "clip.mp4", "MP4", 1080, 1920, "2026-01-01");
+        p.kind = MediaKind::Video;
+        p.video = Some(lcc_catalog::VideoMeta {
+            duration: 10.0,
+            fps_num: 30,
+            fps_den: 1,
+            width: 1080,
+            height: 1920,
+            codec: "h264".into(),
+            has_audio: false,
+            trim_in: 0.0,
+            trim_out: None,
+            poster_time: None,
+        });
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let r = s.thumb_job(PhotoId(1), 256).unwrap().run();
+        let loaded = r.loaded.as_ref().expect("an undecodable clip still gives its placeholder poster");
+        // (the premise: the placeholder is landscape, the record portrait, the shapes a swap would fire on)
+        assert!(loaded.image.width > loaded.image.height);
+        assert!(upright_size_swapped(1080, 1920, loaded.image.width, loaded.image.height));
+        s.accept(&r);
+        let p = s.catalog.photo(PhotoId(1)).unwrap();
+        assert_eq!((p.width, p.height), (1080, 1920), "the clip's recorded size stays portrait");
     }
 
     /// A raw catalogued before its camera's in-file lens correction was read renders with the correction its decode
