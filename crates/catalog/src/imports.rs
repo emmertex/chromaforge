@@ -657,6 +657,7 @@ impl Catalog {
     }
 
     /// Set by the load of the store: for each import the chunks whose exceptions value it could not read.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_unread_exceptions(&mut self, unread: BTreeMap<ImportId, BTreeSet<ChunkNo>>) {
         self.damaged_imports.unread_exceptions = unread;
     }
