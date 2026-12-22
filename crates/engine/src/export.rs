@@ -6,7 +6,7 @@
 
 use lcc_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, JxlColour, JxlOptions, NamedSpace, Samples, encode, icc};
 pub use lcc_codecs::{JxlEffort, TiffCompression};
-use lcc_meta::{DateTime, Gps, Metadata};
+use lcc_meta::{DateTime, Metadata};
 pub use lcc_pipeline::{DeepImage, DeepSamples, OutputDepth, OutputSpace};
 use lcc_raster::{MIN_SHARPEN_SIGMA, Plane, Rgba8, SharpenMedium, SharpenStrength};
 use serde::{Deserialize, Serialize};
@@ -3127,17 +3127,6 @@ pub fn export_keywords(keywords: &[String], catalog: &lcc_catalog::Catalog, o: &
     catalog.export_keywords_with(keywords, o.remove_person_info)
 }
 
-/// The location the library states for a photo, put into `out`: the fields [`Metadata::has_location`] looks at.
-fn set_location(out: &mut Metadata, m: &lcc_catalog::Meta) {
-    let text = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
-    out.sublocation = text(&m.location);
-    out.city = text(&m.city);
-    out.state = text(&m.state);
-    out.country = text(&m.country);
-    out.country_code = text(&m.country_code);
-    out.gps = m.gps.map(|(latitude, longitude)| Gps { latitude, longitude, altitude: None });
-}
-
 /// What the file name of an export takes of a photo's information: the record the export writes ([`export_metadata`]),
 /// and the same asked of a copy of the photo with every value filled in.
 struct NameRecords {
@@ -3297,7 +3286,7 @@ pub fn export_metadata(photo: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalo
     out.subject_code = m.subject_code.clone();
     out.alt_text = text(&m.alt_text);
     out.extended_description = text(&m.extended_description);
-    set_location(&mut out, m);
+    m.write_location(&mut out);
     let keywords = export_keywords(&m.keywords, catalog, o);
     out.keywords = keywords.flat;
     out.hierarchical_keywords = keywords.hierarchical;
@@ -3483,7 +3472,7 @@ pub fn custom_notes(photo: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog, 
     let has = |g: G| o.metadata_fields.has(g);
     let mut out = Vec::new();
     let mut location = Metadata::default();
-    set_location(&mut location, &photo.meta);
+    photo.meta.write_location(&mut location);
     let located = location.has_location();
     if (has(G::Gps) || has(G::PlaceNames)) && located {
         if o.remove_location {

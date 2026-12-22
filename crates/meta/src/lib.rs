@@ -336,8 +336,9 @@ impl Metadata {
         self.lens_model.clone().or_else(|| self.maker_note_lens.clone()).or_else(|| self.lens_spec.and_then(lens_spec_name))
     }
 
-    /// The place names that make a location ([`Self::has_location`], [`Self::clear_location`]).
-    fn place_names(&self) -> [&Option<String>; 5] {
+    /// The place names that make a location ([`Self::has_location`], [`Self::clear_location`]; a library's fields are
+    /// put into them by `lcc_catalog::Meta::write_location`, which a test holds to this list).
+    pub fn place_names(&self) -> [&Option<String>; 5] {
         [&self.sublocation, &self.city, &self.state, &self.country, &self.country_code]
     }
 

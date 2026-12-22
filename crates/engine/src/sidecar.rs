@@ -1420,11 +1420,6 @@ fn sidecar_record(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, 
         subject_code: p.meta.subject_code.clone(),
         alt_text: nz(&p.meta.alt_text),
         extended_description: nz(&p.meta.extended_description),
-        sublocation: nz(&p.meta.location),
-        city: nz(&p.meta.city),
-        state: nz(&p.meta.state),
-        country: nz(&p.meta.country),
-        country_code: nz(&p.meta.country_code),
         copyright: nz(&p.meta.copyright),
         copyright_marked: p.meta.copyright_status.marked(),
         usage_terms: nz(&p.meta.usage_terms),
@@ -1439,9 +1434,13 @@ fn sidecar_record(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, 
         label: p.label.map(|l| cat.label_name(l)),
         // (never the file's modification time standing in for a capture time nobody stated)
         capture_time: p.captured_stated().and_then(lcc_meta::DateTime::parse_iso),
-        gps: p.meta.gps.filter(|_| gps).map(|(latitude, longitude)| lcc_meta::Gps { latitude, longitude, altitude: None }),
         ..Default::default()
     };
+    // the location fields as every writer takes them; the position only where the caller wants one
+    p.meta.write_location(&mut meta);
+    if !gps {
+        meta.gps = None;
+    }
     if remove_location {
         // the one definition of a location, shared with the rendered export and the Original check (FX-138)
         meta.clear_location();
@@ -5402,5 +5401,40 @@ mod tests_export_record {
         }
         let none = export_record(&p, &s.catalog, &ExportOptions { metadata: MetadataPolicy::None, ..all });
         assert_eq!(none, lcc_meta::Metadata { software: Some(lcc_brand::DISPLAY_NAME.into()), ..Default::default() });
+    }
+
+    /// The library's location reaches a sidecar, a rendered export and a pixel-shift merge as the same record
+    /// (`lcc_catalog::Meta::write_location` is the one mapping): every field `has_location` looks at, a blank name none, and
+    /// a photo with no location none.
+    #[test]
+    fn a_sidecar_an_export_and_a_merge_state_the_same_location() {
+        let s = crate::Session::with_demo();
+        let base = lcc_catalog::Photo::clone(s.catalog.photos().next().unwrap());
+        let location = |m: &lcc_meta::Metadata| (m.place_names().map(|n| n.clone()), m.gps);
+        let mut photos = Vec::new();
+        let mut full = base.clone();
+        (full.meta.location, full.meta.city, full.meta.state) = ("Mill".into(), "Lyon".into(), "Rhone".into());
+        (full.meta.country, full.meta.country_code, full.meta.gps) = ("France".into(), "FR".into(), Some((45.75, 4.85)));
+        photos.push(full);
+        let mut blank = base.clone();
+        (blank.meta.location, blank.meta.city, blank.meta.gps) = (" \t".into(), "Paris".into(), None);
+        photos.push(blank);
+        let mut none = base;
+        (none.meta.location, none.meta.city, none.meta.state, none.meta.country, none.meta.country_code, none.meta.gps) =
+            (String::new(), String::new(), String::new(), String::new(), String::new(), None);
+        photos.push(none);
+        for (n, photo) in photos.into_iter().enumerate() {
+            let mut catalog = lcc_catalog::Catalog::new();
+            let id = photo.id;
+            catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo.clone()) }).unwrap();
+            let sidecar = location(&sidecar_record(&photo, &catalog, false, true));
+            let exported = location(&crate::export::export_metadata(&photo, &catalog, &ExportOptions::default()).unwrap());
+            let merged = location(&crate::merge::pixel_shift_metadata(&catalog, &[id]));
+            assert_eq!(sidecar, exported, "photo {n}: a sidecar and an export");
+            assert_eq!(sidecar, merged, "photo {n}: a sidecar and a merge");
+            if n == 0 {
+                assert!(sidecar.0.iter().all(Option::is_some) && sidecar.1.is_some(), "every field arrives");
+            }
+        }
     }
 }
