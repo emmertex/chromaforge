@@ -378,7 +378,7 @@ fn walk(rec: &ImportRecord, chunk: ChunkNo, index: u64, limit: usize, mut f: imp
                     return Ok(Walked { next: (*no, pos), exhausted: false });
                 }
                 f(photo)?;
-                examined += 1;
+                examined = examined.saturating_add(1);
                 pos = pos.saturating_add(1);
             }
         }
@@ -732,7 +732,9 @@ impl StartOverRun {
                 if bound.advanced {
                     return OverStep::Progress(OverProgress::Advanced { to: after.phase() });
                 }
-                let n = ops.stacks_removed + ops.albums_removed + ops.albums_stripped + ops.photos_removed + ops.restored;
+                let n = [ops.stacks_removed, ops.albums_removed, ops.albums_stripped, ops.photos_removed, ops.restored]
+                    .iter()
+                    .fold(0u64, |n, k| n.saturating_add(*k));
                 OverStep::Progress(OverProgress::Turn { phase, ops: usize::try_from(n).unwrap_or(usize::MAX) })
             }
             TurnOutcome::Wait(w) => OverStep::Waits(w),
