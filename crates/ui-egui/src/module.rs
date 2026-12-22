@@ -813,6 +813,11 @@ pub fn sync(app: &mut LccApp) {
 
 pub fn switch(app: &mut LccApp, to: ModuleId) -> Result<Value, String> {
     app.leave_fullscreen_preview();
+    // in the new look Export is a popup over the module showing
+    if to == ModuleId::Export && app.compact() {
+        app.run("dialog.export", json!({}))?;
+        return Ok(json!({"module": app.ui.module}));
+    }
     if app.ui.module == to {
         return Ok(json!({"module": to}));
     }
@@ -1653,7 +1658,8 @@ pub fn module_bar(app: &mut LccApp, ui: &mut egui::Ui) {
 }
 
 fn picker_menu(app: &mut LccApp, ui: &mut egui::Ui) {
-    for m in ModuleId::ALL {
+    let compact = app.compact();
+    for m in ModuleId::ALL.into_iter().filter(|m| !(compact && *m == ModuleId::Export)) {
         let mut on = !app.ui.hidden_modules.contains(&m);
         if ui.add_enabled(m != app.ui.module, egui::Checkbox::new(&mut on, crate::i18n::tr(m.label()))).changed() {
             let _ = app.run("module.setVisible", json!({"module": m.key(), "visible": on}));

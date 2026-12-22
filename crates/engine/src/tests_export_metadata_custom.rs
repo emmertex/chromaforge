@@ -340,7 +340,7 @@ fn custom_settings_from_a_caller_and_from_stored_settings() {
 #[test]
 fn presets_combined_with_the_callers_options() {
     let mut f = fixture("custom-presets");
-    let preset = |name: &str, params: Value| ExportPreset { name: name.into(), params, unmapped: vec![] };
+    let preset = |name: &str, params: Value| ExportPreset { name: name.into(), params, unmapped: vec![], group: String::new() };
     f.s.export_presets.push(preset("Mine", json!({"format": "jpeg", "longEdge": 48, "metadata": "custom", "metadataFields": ["copyright", "gps"]})));
     f.s.export_presets.push(preset("Rights", json!({"format": "jpeg", "longEdge": 48, "metadata": "copyright"})));
     let params = |s: &crate::Session, own: Value| s.export_params(&own).unwrap();

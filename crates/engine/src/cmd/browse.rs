@@ -584,6 +584,7 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
             from_path: Some(path.clone()),
             to_path: Some(to_s),
             companion,
+            problem: None,
         });
     }
     if !clashes.is_empty() {

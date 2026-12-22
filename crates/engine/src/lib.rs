@@ -775,6 +775,13 @@ pub struct Session {
     pub last_merge: std::collections::BTreeMap<String, serde_json::Value>,
     /// The user's export presets (built-ins: [`export::builtin_presets`]), persisted in prefs.json.
     pub export_presets: Vec<export::ExportPreset>,
+    /// The user's export preset groups, in the order shown (empty ones included). A preset whose
+    /// group is not listed here still shows, after these. Persisted in prefs.json.
+    pub export_groups: Vec<String>,
+    /// What each naming box (`rename`, `export`) held when it was last used: the template, the
+    /// start number and the typed texts. Persisted in prefs.json.
+    pub naming_memory: std::collections::BTreeMap<String, cmd::manage::NamingMemory>,
+    /// Metadata presets (`metadata.*`), persisted in prefs.json.
     pub metadata_presets: Vec<cmd::metadata::MetadataPreset>,
     /// Import presets: named sets of the Import tab's settings (persisted in prefs.json).
     pub import_presets: Vec<cmd::import_tab::ImportPreset>,
@@ -785,6 +792,8 @@ pub struct Session {
     pub curve_presets: Vec<cmd::curves::CurvePreset>,
     /// The crop tool's saved and hidden aspect ratios (`crop.saveAspect`…), persisted in prefs.json.
     pub crop_aspects: cmd::crop_aspects::CropAspects,
+    /// What the last X on each photo went between (`crop.rotateAspect`), this session only.
+    pub(crate) crop_swaps: std::collections::HashMap<PhotoId, cmd::develop::CropSwap>,
     /// Mask effect presets (the Masking panel's Effect menu).
     pub mask_effects: Vec<cmd::mask_effects::MaskEffect>,
     /// The effect a new mask of each kind (`brush`, `linear`…) starts with: the one last applied
@@ -1200,11 +1209,14 @@ impl Session {
             previous_export: Vec::new(),
             last_merge: Default::default(),
             export_presets: Vec::new(),
+            export_groups: Vec::new(),
+            naming_memory: Default::default(),
             metadata_presets: Vec::new(),
             import_presets: Vec::new(),
             filter_presets: Vec::new(),
             curve_presets: Vec::new(),
             crop_aspects: Default::default(),
+            crop_swaps: Default::default(),
             mask_effects: Vec::new(),
             mask_tool_effects: Default::default(),
             mask_next: Default::default(),
@@ -3430,6 +3442,8 @@ mod tests_export_batch;
 mod tests_export_binning;
 #[cfg(test)]
 mod tests_export_group;
+#[cfg(test)]
+mod tests_export_groups;
 #[cfg(test)]
 mod tests_export_metadata_baseline;
 #[cfg(test)]

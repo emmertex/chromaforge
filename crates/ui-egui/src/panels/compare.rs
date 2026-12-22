@@ -438,7 +438,7 @@ fn look_caption(ui: &egui::Ui, s: &'static crate::look::Style, photo: &lcc_catal
         );
         x = placed.rect.right() + g.pad;
     }
-    super::grid_look::foot_marks(&d, foot, x, foot.right() - g.pad, photo, icon, ink, 1.0);
+    super::grid_look::foot_marks(&d, foot, x, foot.right() - g.pad, photo, icon, ink, 1.0, true);
 }
 
 fn slot_index(s: Slot) -> u8 {

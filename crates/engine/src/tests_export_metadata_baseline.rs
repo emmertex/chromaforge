@@ -1100,6 +1100,7 @@ fn stored_export_settings_load_as_before() {
         name: "Future".into(),
         params: json!({"format": "jpeg", "metadata": "customV9"}),
         unmapped: vec![],
+        group: String::new(),
     });
     let p = s.export_params(&json!({"preset": "Future"})).unwrap();
     assert!(ExportOptions::from_params(&p).is_err(), "{p}");
