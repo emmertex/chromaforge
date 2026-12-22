@@ -1552,22 +1552,52 @@ pub fn is_plugin_destination(v: &serde_json::Value) -> bool {
         && v.get("args").is_none_or(|a| a.is_object() || a.is_null())
 }
 
+/// The key of the one size params can give as an object (`{mode, value, height?, dontEnlarge?}`).
+const SIZE_OBJECT_KEY: &str = "resize";
+/// The two keys that name a box (`width` by `height`) or one edge of it.
+const SIZE_BOX_KEYS: [&str; 2] = ["width", "height"];
+/// The size params that give one number, with the mode each means, in the order [`ExportOptions::from_json`] prefers
+/// them when a caller gives more than one. The one table the size reading, the validation of each number and the
+/// key lists below all come from: a size key is added here, nowhere else (a test feeds every key to each reader).
+const SIZE_SINGLE_KEYS: [(&str, ResizeMode); 4] = [
+    ("longEdge", ResizeMode::LongEdge),
+    ("shortEdge", ResizeMode::ShortEdge),
+    ("megapixels", ResizeMode::Megapixels),
+    ("percent", ResizeMode::Percent),
+];
+
+/// Whether the size param `key` is a number of pixels (`Some(true)`), of megapixels or percent (`Some(false)`), or
+/// not a single-number size key at all (`None`): [`SIZE_BOX_KEYS`] and [`SIZE_SINGLE_KEYS`] answer.
+fn size_key_counts_pixels(key: &str) -> Option<bool> {
+    if SIZE_BOX_KEYS.contains(&key) {
+        return Some(true);
+    }
+    SIZE_SINGLE_KEYS.iter().find(|(k, _)| *k == key).map(|(_, mode)| mode.counts_pixels())
+}
+
+/// Every size key, built from the pieces above at compile time.
+const SIZE_PARAMS_ARRAY: [&str; 7] = {
+    let mut out = [SIZE_OBJECT_KEY; 7];
+    out[1] = SIZE_BOX_KEYS[0];
+    out[2] = SIZE_BOX_KEYS[1];
+    let mut i = 0;
+    while i < SIZE_SINGLE_KEYS.len() {
+        out[3 + i] = SIZE_SINGLE_KEYS[i].0;
+        i += 1;
+    }
+    out
+};
+
 /// The params that name an output size ([`ExportOptions::from_json`] reads one form of them, a `resize` object before
 /// `width`/`height` before the rest): a caller who gives any replaces a preset's size, whichever form each used.
-/// (`fit` and `dontEnlarge` qualify a size; they name none.)
-pub const SIZE_PARAMS: &[&str] = &["resize", "longEdge", "shortEdge", "width", "height", "megapixels", "percent"];
+/// (`fit` and `dontEnlarge` qualify a size; they name none.) Derived from the one size table, so it is the keys
+/// `from_json`, `validate` and [`OPTION_PARAMS`] read.
+pub const SIZE_PARAMS: &[&str] = &SIZE_PARAMS_ARRAY;
 
-/// The export option params [`ExportOptions::from_json`] reads (and [`ExportOptions::to_json`] writes).
-pub const OPTION_PARAMS: &[&str] = &[
-    "format",
-    "quality",
-    "resize",
-    "longEdge",
-    "shortEdge",
-    "width",
-    "height",
-    "megapixels",
-    "percent",
+/// The options before the size keys in [`OPTION_PARAMS`].
+const OPTION_PARAMS_BEFORE_SIZE: &[&str] = &["format", "quality"];
+/// The options after them.
+const OPTION_PARAMS_AFTER_SIZE: &[&str] = &[
     "fit",
     "dontEnlarge",
     "ppi",
@@ -1604,6 +1634,38 @@ pub const OPTION_PARAMS: &[&str] = &[
     "videoMaxSide",
     "exrPrimaries",
 ];
+
+/// `a`, `b` and `c` end to end (the length `N` is checked when this is evaluated at compile time).
+const fn concat_params<const N: usize>(a: &[&'static str], b: &[&'static str], c: &[&'static str]) -> [&'static str; N] {
+    assert!(a.len() + b.len() + c.len() == N, "the option key count is out of date");
+    let mut out = [""; N];
+    let mut n = 0;
+    let mut i = 0;
+    while i < a.len() {
+        out[n] = a[i];
+        n += 1;
+        i += 1;
+    }
+    i = 0;
+    while i < b.len() {
+        out[n] = b[i];
+        n += 1;
+        i += 1;
+    }
+    i = 0;
+    while i < c.len() {
+        out[n] = c[i];
+        n += 1;
+        i += 1;
+    }
+    out
+}
+
+const OPTION_PARAMS_ARRAY: [&str; 44] = concat_params(OPTION_PARAMS_BEFORE_SIZE, &SIZE_PARAMS_ARRAY, OPTION_PARAMS_AFTER_SIZE);
+
+/// The export option params [`ExportOptions::from_json`] reads (and [`ExportOptions::to_json`] writes): the size keys
+/// ([`SIZE_PARAMS`]) are part of it by construction.
+pub const OPTION_PARAMS: &[&str] = &OPTION_PARAMS_ARRAY;
 
 /// Why an export can't add its files to Apple Photos on this platform (`None`: it can, when the
 /// session has the runner; see [`crate::Session::after_export`]).
@@ -1856,18 +1918,16 @@ impl ExportOptions {
                         return Err(bad(format!("`{k}` must be 8, 10, 16 or 32")));
                     }
                 }
-                "longEdge" | "shortEdge" | "width" | "height" => {
+                // a size number: the keys come from the one size table ([`SIZE_SINGLE_KEYS`], [`SIZE_BOX_KEYS`])
+                size if size_key_counts_pixels(size).is_some() => {
                     let n = num(k, v, RESIZE_VALUE_RANGE.0, RESIZE_VALUE_RANGE.1)?;
                     // under a pixel would be rounded to a 1 px file (or a box 0 px high)
-                    if n > 0.0 && n < 1.0 {
+                    if size_key_counts_pixels(size) == Some(true) && n > 0.0 && n < 1.0 {
                         return Err(bad(format!("`{k}` must be 0 (full size) or at least 1 pixel")));
                     }
                 }
-                "megapixels" | "percent" => {
-                    num(k, v, RESIZE_VALUE_RANGE.0, RESIZE_VALUE_RANGE.1)?;
-                }
                 "fit" => parses(k, v, |s| fit_bounds_each_edge(s).is_some(), &["dimensions", "widthHeight"])?,
-                "resize" => {
+                SIZE_OBJECT_KEY => {
                     let Some(r) = v.as_object() else { return Err(bad(format!("`{k}` must be an object {{mode, value, height?, dontEnlarge?}}"))) };
                     if let Some(x) = r.keys().find(|x| !matches!(x.as_str(), "mode" | "value" | "height" | "dontEnlarge")) {
                         return Err(bad(unknown_key("resize key", x, &["mode", "value", "height", "dontEnlarge"])));
@@ -2155,31 +2215,25 @@ impl ExportOptions {
     fn resize_from_json(p: &serde_json::Value) -> Option<Resize> {
         use serde_json::Value;
         let f = |k: &str| p.get(k).and_then(Value::as_f64).filter(|v| *v > 0.0);
+        let [width_key, height_key] = SIZE_BOX_KEYS;
         let dont_enlarge = p.get("dontEnlarge").and_then(Value::as_bool).unwrap_or(true);
-        if let Some(r) = p.get("resize").filter(|v| v.is_object()) {
+        if let Some(r) = p.get(SIZE_OBJECT_KEY).filter(|v| v.is_object()) {
             let r: Resize = serde_json::from_value(r.clone()).ok()?;
             return (r.value > 0.0).then_some(Resize { dont_enlarge: p.get("dontEnlarge").and_then(Value::as_bool).unwrap_or(r.dont_enlarge), ..r });
         }
         let r = |mode, value: f64| Resize { mode, value: value.min(65_535.0) as f32, height: 0, dont_enlarge };
         // `fit: widthHeight` binds each edge to its own number; the default fits either orientation
         let bound = p.get("fit").and_then(Value::as_str).and_then(fit_bounds_each_edge) == Some(true);
-        Some(match (f("width"), f("height")) {
+        Some(match (f(width_key), f(height_key)) {
             (Some(w), Some(h)) => {
                 Resize { height: h.min(65_535.0) as u32, ..r(if bound { ResizeMode::WidthHeight } else { ResizeMode::Dimensions }, w) }
             }
             (Some(w), None) => r(ResizeMode::Width, w),
             (None, Some(h)) => r(ResizeMode::Height, h),
             (None, None) => {
-                if let Some(v) = f("longEdge") {
-                    r(ResizeMode::LongEdge, v)
-                } else if let Some(v) = f("shortEdge") {
-                    r(ResizeMode::ShortEdge, v)
-                } else if let Some(v) = f("megapixels") {
-                    r(ResizeMode::Megapixels, v)
-                } else {
-                    let v = f("percent")?;
-                    r(ResizeMode::Percent, v)
-                }
+                // the first single-number key given, in the table's order
+                let (mode, v) = SIZE_SINGLE_KEYS.iter().find_map(|(key, mode)| f(key).map(|v| (*mode, v)))?;
+                r(mode, v)
             }
         })
     }
@@ -8280,6 +8334,36 @@ mod tests {
         assert_eq!(jpeg.file_name_for(&named(" . .jpg"), &catalog, 1), "photo.jpg");
         let original = ExportOptions { format: ExportFormat::Original, ..jpeg };
         assert_eq!(original.file_name_for(&named("..jpg"), &catalog, 1), "photo.jpg");
+    }
+
+    /// The size keys are one definition: every key in `SIZE_PARAMS` is an option, is read by `from_json` as a size, is
+    /// accepted by `validate` with a good value and refused with a bad one; every option `from_json` reads as a size
+    /// is in `SIZE_PARAMS`; and every key `to_json` writes for a size is in it. A size key added to one reader and not
+    /// the others (a preset's old size would then beat the caller's) fails here.
+    #[test]
+    fn every_size_key_is_listed_read_and_checked_alike() {
+        let good = |key: &str| if key == "resize" { json!({"mode": "longEdge", "value": 1000}) } else { json!(1000) };
+        for key in SIZE_PARAMS {
+            assert!(OPTION_PARAMS.contains(key), "{key} is not in OPTION_PARAMS");
+            let p = json!({ *key: good(key) });
+            assert!(ExportOptions::from_json(&p).resize.is_some(), "from_json does not read {key} as a size");
+            assert!(ExportOptions::validate("t", &p).is_ok(), "validate refuses a good {key}");
+            let bad = if *key == "resize" { json!(5) } else { json!(-1) };
+            assert!(ExportOptions::validate("t", &json!({ *key: bad })).is_err(), "validate accepts a bad {key}");
+        }
+        for key in OPTION_PARAMS {
+            let read_as_size = ExportOptions::from_json(&json!({ *key: 1000 })).resize.is_some()
+                || ExportOptions::from_json(&json!({ *key: {"mode": "longEdge", "value": 1000} })).resize.is_some();
+            assert_eq!(read_as_size, SIZE_PARAMS.contains(key), "{key}: read as a size by from_json vs listed in SIZE_PARAMS");
+        }
+        // what the writer gives back is inside the list, for every way of sizing
+        for resize in [None, Some(Resize { mode: ResizeMode::LongEdge, value: 1000.0, height: 0, dont_enlarge: true })] {
+            let written = ExportOptions { resize, ..Default::default() }.to_json();
+            let o = written.as_object().expect("an object");
+            for key in o.keys().filter(|k| ["resize", "longEdge", "shortEdge", "width", "height", "megapixels", "percent"].contains(&k.as_str())) {
+                assert!(SIZE_PARAMS.contains(&key.as_str()), "{key} is written as a size but is not in SIZE_PARAMS");
+            }
+        }
     }
 
     #[test]
