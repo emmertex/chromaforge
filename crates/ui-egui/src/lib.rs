@@ -267,6 +267,8 @@ mod tests_crop_frame;
 #[cfg(test)]
 mod tests_crop_lock_kept;
 #[cfg(test)]
+mod tests_crop_move_box;
+#[cfg(test)]
 mod tests_crop_open_picture;
 #[cfg(test)]
 mod tests_crop_rotate;
@@ -1373,6 +1375,8 @@ pub struct LccApp {
     pub gesture: Option<panels::detail::Gesture>,
     /// The crop tool's view held still while the crop is dragged, rotated or straightened (issue #60).
     pub crop_layout: Option<panels::detail::CropLayout>,
+    /// Where the crop tool holds the photo with the crop box mode.
+    pub crop_hold: Option<panels::detail::CropHold>,
     /// Space is held over a tool on the photo: the view's hand has the pointer ([`space_hand`]).
     pub space_hand: Option<space_hand::SpaceHand>,
     /// A speed-edit key is held in Develop: a drag or scroll on the photo moves its slider ([`speed_edit`]).
@@ -1894,6 +1898,7 @@ impl LccApp {
             widgets: vec![],
             gesture: None,
             crop_layout: None,
+            crop_hold: None,
             space_hand: None,
             speed_edit: None,
             brush_live: None,
