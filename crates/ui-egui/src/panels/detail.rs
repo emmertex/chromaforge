@@ -8402,6 +8402,7 @@ mod tests {
             level: lcc_engine::media::SourceLevel::Full,
             source: lcc_engine::media::SourceRef::File {
                 path: "/tmp/test.jpg".to_string(),
+                content: lcc_preview::Hash128(0),
                 max_edge: 100,
                 loader: None,
                 fallback: None,

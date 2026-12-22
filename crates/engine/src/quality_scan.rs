@@ -408,8 +408,6 @@ struct Frame {
     /// the photo has no face regions): the whole frame is measured then.
     faces: Vec<Rect>,
     source: crate::media::SourceRef,
-    /// What the photo's file content is decoded under ([`crate::media::photo_source_key`]).
-    content: lcc_preview::Hash128,
 }
 
 impl Frame {
@@ -418,7 +416,7 @@ impl Frame {
     /// the whole frame is measured).
     fn of(photo: &Photo, source: crate::media::SourceRef, options: &ScanOptions) -> Frame {
         let faces = if options.face_aware { face_regions(photo) } else { Vec::new() };
-        Frame { id: photo.id, flag: photo.flag, jpeg: blockiness_measured(photo), faces, source, content: crate::media::photo_source_key(photo) }
+        Frame { id: photo.id, flag: photo.flag, jpeg: blockiness_measured(photo), faces, source }
     }
 }
 
@@ -494,7 +492,7 @@ impl Session {
             frames.into_par_iter().for_each_with(tx, |tx, frame| {
                 let measured = frame
                     .source
-                    .load_of(Some(frame.content))
+                    .load()
                     .map_err(|e| format!("can't read the {}: {e}", frame.id.0))
                     .map(|img| score_with_faces(&img, &options, frame.jpeg, &frame.faces));
                 match &measured {

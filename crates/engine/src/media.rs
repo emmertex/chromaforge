@@ -627,6 +627,13 @@ pub enum SourceRef {
     },
     File {
         path: String,
+        /// The file's content, as the photo it was built for names it ([`photo_source_key`]): a decode is shared only with
+        /// a decode of the same content, so a photo reloaded after its file changed under its path never takes a decode of
+        /// the old file that is still running or held (review of upstream PR #3569). It lives here, in the reference the
+        /// decode is made from, and not beside it: every `File` is built by [`MediaCache::origin_ref`] (or the analysis
+        /// decode's own builder) from the photo, and [`SourceRef::load_source`] takes no content argument, so no caller
+        /// can load a file without naming what it is the file of.
+        content: Hash128,
         max_edge: usize,
         loader: Option<FileLoader>,
         /// The photo's smart preview, used when the original can't be read (offline drive). The
@@ -670,24 +677,17 @@ impl SourceRef {
         }
     }
 
-    /// The picture of [`Self::load_source_of`] `content`.
-    pub fn load_of(&self, content: Option<Hash128>) -> Result<Arc<Rgb32f>, String> {
-        self.load_source_of(content).map(|s| s.image)
+    /// The picture of [`Self::load_source`].
+    pub fn load(&self) -> Result<Arc<Rgb32f>, String> {
+        self.load_source().map(|s| s.image)
     }
 
-    /// Decode with no file content named: for a caller that has no photo at hand (no production caller is such: every
-    /// one names its photo's content, [`photo_source_key`], so none takes a decode of the file as it was). Its decode is
-    /// shared with any other content-less decode of the same pixels while one is held, even across a change of the file;
-    /// a caller that has the photo uses [`Self::load_source_of`] with [`photo_source_key`] (as
-    /// [`crate::Session::source_now`] does).
+    /// Decode this reference. A file is decoded for the content it carries ([`SourceRef::File::content`]): a decode is
+    /// shared only with jobs for the same content, so a photo reloaded after its file changed never takes a decode of
+    /// the old file that is still running or held. There is no way to ask for a decode of a file without a content:
+    /// the other kinds (a demo scene, a decoded source fitted down, a source already loaded, a smart preview, a clip's
+    /// poster) have no file content to share a decode under, and take no part in the share.
     pub fn load_source(&self) -> Result<DecodedSource, String> {
-        self.load_source_of(None)
-    }
-
-    /// [`Self::load_source`] for a job whose photo's file content is `content` (its [`RenderJob::source_key`]): a
-    /// decode is shared only with jobs for the same content, so a photo reloaded after its file changed never takes
-    /// a decode of the old file that is still running or held (review of upstream PR #3569).
-    pub fn load_source_of(&self, content: Option<Hash128>) -> Result<DecodedSource, String> {
         let image = match self {
             SourceRef::Loaded(a) => return Ok((**a).clone()),
             SourceRef::Fit { from, max_edge } => {
@@ -706,11 +706,11 @@ impl SourceRef {
                 return Ok(DecodedSource { image: Arc::new(image), denoised: None, info, ..(**from).clone() });
             }
             SourceRef::Demo { scene, max_edge } => crate::demo::scene_pixels(scene, *max_edge)?,
-            SourceRef::File { path, max_edge, loader, fallback, fallback_fit, denoise, options, reduced } => {
+            SourceRef::File { path, content, max_edge, loader, fallback, fallback_fit, denoise, options, reduced } => {
                 // (a job that comes while another decodes the same pixels waits for that decode)
                 let fallback = fallback.as_deref().map(|sp| (sp, *fallback_fit));
                 let decode = || Self::decode_file(path, *max_edge, loader.as_ref(), fallback, denoise.as_ref(), options, reduced.as_ref());
-                return match share_key(path, content, *max_edge, loader.as_ref(), fallback, denoise.as_ref(), options, reduced.as_ref()) {
+                return match share_key(path, *content, *max_edge, loader.as_ref(), fallback, denoise.as_ref(), options, reduced.as_ref()) {
                     Some(key) => {
                         let mut anchors: crate::decode_share::Anchors = Vec::new();
                         if let Some(l) = loader {
@@ -837,7 +837,7 @@ impl SourceRef {
 /// makes the photo's denoised picture first, for an export).
 fn share_key(
     path: &str,
-    content: Option<Hash128>,
+    content: Hash128,
     max_edge: usize,
     loader: Option<&FileLoader>,
     fallback: Option<(&std::path::Path, bool)>,
@@ -1495,14 +1495,14 @@ impl MediaCache {
             if self.availability.is_offline(path) && self.availability.exists(&sp.to_string_lossy()) == Some(true) {
                 return SourceRef::Smart { path: sp, max_edge: self.phone_thumbs.then_some(max_edge) };
             }
-            let mut r = self.origin_ref(&p.source, max_edge);
+            let mut r = self.origin_ref(p, max_edge);
             if let SourceRef::File { fallback, fallback_fit, .. } = &mut r {
                 *fallback = Some(sp);
                 *fallback_fit = self.phone_thumbs;
             }
             return r;
         }
-        self.origin_ref(&p.source, max_edge)
+        self.origin_ref(p, max_edge)
     }
 
     /// Where photo `p`'s stand-in for an original that is not there is looked for: its smart preview, or the thumbnail
@@ -1537,31 +1537,30 @@ impl MediaCache {
         })
     }
 
-    /// How to load `origin` at most `max_edge` pixels long, ignoring decoded sources in memory (a
-    /// render worker in another wasm instance builds its sources from this). Without a photo's load options: they are
-    /// [`Self::source_ref`]'s to add.
-    pub fn origin_ref(&mut self, origin: &Source, max_edge: usize) -> SourceRef {
-        match origin {
-            Source::Demo { scene } => {
-                if self.scenes.is_empty() {
-                    self.scenes = lcc_scenes::demo_library();
-                }
-                match self.scenes.iter().find(|s| s.id == *scene) {
-                    Some(s) => SourceRef::Demo { scene: Box::new(s.clone()), max_edge },
-                    None => SourceRef::File {
-                        path: format!("demo:{scene}"),
-                        max_edge,
-                        loader: None,
-                        fallback: None,
-                        fallback_fit: false,
-                        denoise: None,
-                        options: LoadOptions::default(),
-                        reduced: None,
-                    },
-                }
-            }
+    /// How to load photo `p`'s own source at most `max_edge` pixels long, ignoring decoded sources in memory (a
+    /// render worker in another wasm instance builds its sources from this). Without the photo's load options: they are
+    /// [`Self::source_ref`]'s to add. A file's reference carries the photo's content ([`photo_source_key`]), taken
+    /// here from the photo, which is why this takes the photo and not its [`Source`]: a caller that has only a source
+    /// has no content to name, and a decode of a file with none is not offered ([`Self::demo_ref`] is the one that
+    /// needs no photo, for the scene that has no file).
+    pub fn origin_ref(&mut self, p: &Photo, max_edge: usize) -> SourceRef {
+        let content = photo_source_key(p);
+        match &p.source {
+            Source::Demo { scene } => self.demo_ref(*scene, max_edge).unwrap_or_else(|| SourceRef::File {
+                // (a scene this build does not have: no loader, so the load fails with the reason)
+                path: format!("demo:{scene}"),
+                content,
+                max_edge,
+                loader: None,
+                fallback: None,
+                fallback_fit: false,
+                denoise: None,
+                options: LoadOptions::default(),
+                reduced: None,
+            }),
             Source::File { path } => SourceRef::File {
                 path: path.clone(),
+                content,
                 max_edge,
                 loader: self.file_loader.clone(),
                 fallback: None,
@@ -1573,18 +1572,27 @@ impl MediaCache {
         }
     }
 
+    /// How to load the procedural demo scene `scene` at most `max_edge` pixels long; `None` for a scene this build does
+    /// not have. It has no file and no photo: nothing of it is read from a path, so there is no content for a decode
+    /// to be shared under (the web render worker, which has the scene's name and not the photo, loads it from this).
+    pub fn demo_ref(&mut self, scene: u32, max_edge: usize) -> Option<SourceRef> {
+        if self.scenes.is_empty() {
+            self.scenes = lcc_scenes::demo_library();
+        }
+        self.scenes.iter().find(|s| s.id == scene).map(|s| SourceRef::Demo { scene: Box::new(s.clone()), max_edge })
+    }
+
     /// Picture photo `p`'s per-photo analyses (Subject, scene, depth models, sky) are made from
     /// ([`SourceInfo::analysis`]): its preview-level decode, same as the loupe's (shared while the loupe holds it,
     /// `decode_share`), read only when an analysis is needed. Every render then reads the same masks regardless of
     /// its source size or which render asked first (issue #1938). `None` for non-file stills (demo scene, clip).
     pub fn analysis_source(&self, p: &Photo) -> Option<lcc_pipeline::AnalysisSource> {
         let source = self.analysis_source_ref(p)?;
-        let content = photo_source_key(p);
-        Some(lcc_pipeline::AnalysisSource(Arc::new(move || source.load_source_of(Some(content)).ok().map(|d| d.image))))
+        Some(lcc_pipeline::AnalysisSource(Arc::new(move || source.load().ok())))
     }
 
     /// How [`Self::analysis_source`] loads its picture.
-    fn analysis_source_ref(&self, p: &Photo) -> Option<SourceRef> {
+    pub(crate) fn analysis_source_ref(&self, p: &Photo) -> Option<SourceRef> {
         let Source::File { path } = &p.source else { return None };
         if p.kind == MediaKind::Video {
             return None;
@@ -1596,6 +1604,7 @@ impl MediaCache {
         let fallback = None;
         Some(SourceRef::File {
             path: path.clone(),
+            content: photo_source_key(p),
             max_edge: SourceLevel::Preview.max_edge(),
             loader: self.file_loader.clone(),
             fallback,
@@ -1984,7 +1993,7 @@ impl RenderJob {
     pub(crate) fn run_for_edits(mut self) -> RenderResult {
         lcc_gpu::on_cpu(|| {
             // (not the shared decode: another job may be making that one on the graphics card)
-            if let SourceRef::File { path, max_edge, loader, fallback, fallback_fit, denoise, options, reduced } = &self.source {
+            if let SourceRef::File { path, max_edge, loader, fallback, fallback_fit, denoise, options, reduced, .. } = &self.source {
                 let own = crate::guard::catch("the decode", || {
                     let fallback = fallback.as_deref().map(|proxy| (proxy, *fallback_fit));
                     SourceRef::decode_file(path, *max_edge, loader.as_ref(), fallback, denoise.as_ref(), options, reduced.as_ref())
@@ -2141,7 +2150,7 @@ impl RenderJob {
         let closing = || lcc_gpu::shutting_down().then(|| lcc_gpu::CLOSING.to_string());
         let source = match closing() {
             Some(e) => Err(e),
-            None => self.source.load_source_of(self.source_key).and_then(|s| closing().map_or(Ok(s), Err)),
+            None => self.source.load_source().and_then(|s| closing().map_or(Ok(s), Err)),
         };
         // (on a phone, a grid thumbnail's source decoded from a proxy is not kept either: the proxy decodes again at
         // thumbnail size in a few ms, and a grid's worth of them filled the thumbnail sources' share of the budget)
@@ -3088,7 +3097,7 @@ impl KeyTerms {
 }
 
 /// The in-memory key of a render job: its settings (`settings_hash`), size, crop, source `level`, photo `id`, `content`
-/// ([`content_term`]) and `terms`. The photo id is in it because two photos with the same settings and size must not
+/// ([`photo_content_term`]) and `terms`. The photo id is in it because two photos with the same settings and size must not
 /// share a result (a view slot showing photo A would otherwise look current for photo B), the content because a file
 /// changed on disk (Reload) renders afresh, the terms because a changed denoise, model or arrival must not serve a
 /// stale picture. Both [`Session::render_job`] and [`Session::preview_job`] build theirs here. It never leaves the
@@ -3129,22 +3138,23 @@ pub(crate) fn slot_key(ck: Hash128, terms: KeyTerms) -> u64 {
     (ck.0 as u64) ^ ((ck.0 >> 64) as u64) ^ terms.fold()
 }
 
-/// The part of a pixels' identity that a job's in-memory key and its decode share: the low bits of [`source_key_of`].
-pub(crate) fn content_term(content_key: &str) -> u64 {
-    source_key_of(content_key).0 as u64
-}
-
-/// What a decode of the file with this `content_key` is shared under.
+/// What a decode of the file with this `content_key` is shared under. Only [`photo_source_key`] makes it.
 fn source_key_of(content_key: &str) -> Hash128 {
     Hasher128::new().str(content_key).finish()
 }
 
-/// What a decode of photo `p`'s file is shared under (its [`RenderJob::source_key`]): [`source_key_of`] its
-/// [`pixels_key`]. The one place a caller that has the photo gets the decode's content key (as
-/// [`SourceRef::load_source_of`] takes it), so a job's key, the key [`Session::accept`] checks it against and a
-/// pixel-statistics decode's are one definition (review 6439, F08).
+/// What a decode of photo `p`'s file is shared under (its [`RenderJob::source_key`], and the content its
+/// [`SourceRef::File`] carries): [`source_key_of`] its [`pixels_key`]. The one place the decode's content key is made
+/// from a photo, so a job's key, the key a [`SourceRef`] built from the photo carries, the key [`Session::accept`] checks
+/// a result against and a pixel-statistics decode's are one definition (review 6439, F08).
 pub(crate) fn photo_source_key(p: &Photo) -> Hash128 {
     source_key_of(&pixels_key(p))
+}
+
+/// The part of a photo's pixels' identity that a job's in-memory key folds in: the low bits of [`photo_source_key`], so
+/// the in-memory key and the decode's share cannot name two contents.
+pub(crate) fn photo_content_term(p: &Photo) -> u64 {
+    photo_source_key(p).0 as u64
 }
 
 /// A kept render's cache key of kind `kind` ("view", "variant"): the photo's pixels, its `settings_hash`, a `shape`
@@ -3562,8 +3572,8 @@ impl crate::Session {
         // share a result (a view slot showing photo A would otherwise look current for photo B)
         // …and so is the file's content: a file changed on disk (Reload) renders afresh
         let content_key = pixels_key(&p);
-        let source_key = source_key_of(&content_key);
-        let content = source_key.0 as u64;
+        let source_key = photo_source_key(&p);
+        let content = photo_content_term(&p);
         // Temporary "before" settings must not replace the photo's cached develop hash.
         let settings_hash = if before || uncropped { settings.hash64() } else { self.media.settings_hashes.get(id, &settings) };
         let terms = self.media.key_terms(&p, &settings).at(level);
@@ -3667,7 +3677,7 @@ impl crate::Session {
         // the key of any render of this photo with these settings (the photo, its content and what its render
         // depends on beyond them), not a formula of its own
         let terms = self.media.key_terms(&p, settings).at(job.level);
-        job.key = memory_key(settings.hash64(), max_w, max_h, apply_crop, job.level, id, content_term(&pixels_key(&p)), terms);
+        job.key = memory_key(settings.hash64(), max_w, max_h, apply_crop, job.level, id, photo_content_term(&p), terms);
         Some(job)
     }
 
@@ -4506,9 +4516,9 @@ impl crate::Session {
     /// The source proxy for pixel-statistics commands (auto tone/WB), loading synchronously.
     pub fn source_now(&mut self, id: PhotoId, level: SourceLevel) -> Result<Arc<Rgb32f>, String> {
         let p = self.rendered_photo_of(id).ok_or("no such photo")?;
-        // (decoded for this photo's file content, as a render job is: a photo reloaded after its file changed never takes
-        // a still-held decode of the old file)
-        let r = self.media.source_ref(&p, level).load_source_of(Some(photo_source_key(&p)))?;
+        // (decoded for this photo's file content, which the reference carries: a photo reloaded after its file changed
+        // never takes a still-held decode of the old file)
+        let r = self.media.source_ref(&p, level).load_source()?;
         let image = r.image.clone();
         if let Some(info) = &r.info {
             self.learn_from_decode(id, info, r.from_proxy());
@@ -4524,13 +4534,11 @@ impl crate::Session {
     /// held decoded until this returns).
     pub(crate) fn sources_now(&mut self, ids: &[PhotoId], level: SourceLevel) -> Vec<(PhotoId, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
         use rayon::prelude::*;
-        // each with its photo's file content, as a render job's decode is ([`Self::source_now`])
-        let refs: Vec<(PhotoId, Option<(SourceRef, Hash128)>)> =
-            ids.iter().map(|&id| (id, self.rendered_photo_of(id).map(|p| (self.media.source_ref(&p, level), photo_source_key(&p))))).collect();
-        let loaded: Vec<(PhotoId, Result<DecodedSource, String>)> = refs
-            .into_par_iter()
-            .map(|(id, r)| (id, r.ok_or_else(|| "no such photo".to_string()).and_then(|(r, content)| r.load_source_of(Some(content)))))
-            .collect();
+        // (each reference carries its photo's file content, as [`Self::source_now`]'s does)
+        let refs: Vec<(PhotoId, Option<SourceRef>)> =
+            ids.iter().map(|&id| (id, self.rendered_photo_of(id).map(|p| self.media.source_ref(&p, level)))).collect();
+        let loaded: Vec<(PhotoId, Result<DecodedSource, String>)> =
+            refs.into_par_iter().map(|(id, r)| (id, r.ok_or_else(|| "no such photo".to_string()).and_then(|r| r.load_source()))).collect();
         loaded
             .into_iter()
             .map(|(id, r)| {
@@ -4809,7 +4817,7 @@ mod thumbnail_hash_tests {
             let b = thumb_bucket(edge);
             // Independent original formula: never asks the new hash cache for expected values.
             let settings = p.develop.hash64();
-            let content = content_term(&pixels_key(&p));
+            let content = photo_content_term(&p);
             let expected =
                 settings ^ ((b as u64) << 40) ^ ((b as u64) << 20) ^ 1 ^ p.id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ content.rotate_left(17);
             let disk = Hasher128::new()
@@ -5131,9 +5139,10 @@ mod thumbnail_hash_tests {
     }
 
     /// The content a decode is named for has one definition ([`source_key_of`] of the photo's [`pixels_key`], as
-    /// [`photo_source_key`] says it): the render, thumbnail, variant and face jobs carry it, the pixel-statistics
-    /// decodes and the analysis picture's decode take it, and [`Session::accept`] holds a result to it. Nothing else
-    /// builds it by hand, so a change to it moves every site together (review 6439, F08).
+    /// [`photo_source_key`] says it): the render, thumbnail, variant and face jobs carry it, the analysis picture's decode
+    /// takes it, and [`Session::accept`] holds a result to it. The references a photo's sources are built into carry the
+    /// same key (`tests_source_key`, with the pixel-statistics decodes), so nothing builds it by hand, and a change to it
+    /// moves every site together (review 6439, F08).
     #[test]
     fn every_site_that_names_a_decodes_content_uses_the_one_definition() {
         let (mut s, probe) = crate::tests_source_key::probe_session();
@@ -5145,7 +5154,7 @@ mod thumbnail_hash_tests {
             let p = (**s.catalog.photo(id).unwrap()).clone();
             let want = source_key_of(&pixels_key(&p));
             assert_eq!(photo_source_key(&p), want, "reloaded {reloaded}");
-            assert_eq!(content_term(&pixels_key(&p)), want.0 as u64, "reloaded {reloaded}: the in-memory keys fold its low bits");
+            assert_eq!(photo_content_term(&p), want.0 as u64, "reloaded {reloaded}: the in-memory keys fold its low bits");
             let settings = (*p.develop).clone();
             let face = lcc_geom::Rect { x0: 0.4, y0: 0.3, x1: 0.5, y1: 0.45 };
             let jobs = [
@@ -5158,7 +5167,7 @@ mod thumbnail_hash_tests {
                 assert_eq!(job.expect(name).source_key, Some(want), "reloaded {reloaded}: {name}");
             }
             // the analysis picture's decode is the one a render of the same content holds
-            let held = s.media.analysis_source_ref(&p).unwrap().load_source_of(Some(want)).unwrap();
+            let held = s.media.analysis_source_ref(&p).unwrap().load_source().unwrap();
             let before = probe.decodes.load(std::sync::atomic::Ordering::SeqCst);
             let analysis = s.media.analysis_source(&p).unwrap();
             assert!((analysis.0)().is_some());
@@ -5314,8 +5323,8 @@ mod thumbnail_hash_tests {
         assert_eq!(seen.lock().unwrap().len(), 2, "and the new source is reused");
         // the late job re-decodes with the old option (its source was the cached one: decode it from the file)
         let mut late = late;
-        let path = s.catalog.photo(PhotoId(1)).unwrap().source.clone();
-        late.source = s.media.origin_ref(&path, 64);
+        let p = s.catalog.photo(PhotoId(1)).unwrap().clone();
+        late.source = s.media.origin_ref(&p, 64);
         let late = late.run();
         assert_eq!(late.loaded.as_ref().map(|l| l.options.colour), Some(CameraColour::Auto));
         s.accept(&late);
@@ -5914,6 +5923,7 @@ mod tests {
         let loaded_info = info.clone();
         job.source = SourceRef::File {
             path: "synthetic.arw".into(),
+            content: job.source_key.unwrap(),
             max_edge: 64,
             loader: Some(Arc::new(move |_, _, _| {
                 let mut image = Rgb32f::new(64, 64);
@@ -5951,6 +5961,7 @@ mod tests {
         let mut job = s.render_job(id, 64, 64, false, true).unwrap();
         job.source = SourceRef::File {
             path: "synthetic.arw".into(),
+            content: job.source_key.unwrap(),
             max_edge: 64,
             loader: Some(Arc::new(|_, _, _| Ok((Rgb32f::new(64, 64), SourceInfo::default())))),
             fallback: None,
@@ -5987,6 +5998,7 @@ mod tests {
         let mut job = s.render_job(id, 64, 64, false, true).unwrap();
         job.source = SourceRef::File {
             path: "synthetic-twin.arw".into(),
+            content: job.source_key.unwrap(),
             max_edge: 64,
             loader: Some(Arc::new(|_, _, _| Ok((Rgb32f::new(64, 64), SourceInfo::default())))),
             fallback: None,
@@ -6026,6 +6038,8 @@ mod tests {
             let mut job = s.render_job(id, 64, 64, false, true).unwrap();
             job.source = SourceRef::File {
                 path: "synthetic-content-key.arw".into(),
+                // (the content the reference carries is what the decode is named for)
+                content: Hash128(content),
                 max_edge: 64,
                 loader: Some(loader.clone()),
                 fallback: None,
@@ -6084,6 +6098,7 @@ mod tests {
         let (loaded_info, loaded_pixels) = (decoded.clone(), pixels.clone());
         job.source = SourceRef::File {
             path: "/photos/DSC00001.ARW".into(),
+            content: job.source_key.unwrap(),
             max_edge: 64,
             loader: Some(Arc::new(move |_, _, _| Ok((loaded_pixels.clone(), loaded_info.clone())))),
             fallback: None,

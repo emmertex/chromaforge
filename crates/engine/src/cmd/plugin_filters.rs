@@ -452,8 +452,6 @@ struct Frame {
     entry: PluginFilter,
     settings: DevelopSettings,
     source: crate::media::SourceRef,
-    /// What the photo's file content is decoded under ([`crate::media::photo_source_key`]).
-    content: lcc_preview::Hash128,
     info: lcc_pipeline::SourceInfo,
 }
 
@@ -503,7 +501,7 @@ fn frames(s: &mut Session, p: &Value, c: &str, active: PhotoId, entry: &PluginFi
         let found = found.cloned().ok_or_else(|| bad(c, format!("photo {} has no {} filter", id.0, entry.name)))?;
         let info = s.source_info(id);
         let source = s.media.source_ref(&photo, crate::media::SourceLevel::Preview);
-        out.push(Frame { photo: id, entry: found, settings, source, content: crate::media::photo_source_key(&photo), info });
+        out.push(Frame { photo: id, entry: found, settings, source, info });
     }
     Ok(out)
 }
@@ -601,7 +599,7 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
                 if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
                 }
-                let r = fr.source.load_source_of(Some(fr.content)).and_then(|src| {
+                let r = fr.source.load_source().and_then(|src| {
                     let info = src.info_or(fr.info.clone());
                     measure(&filter, &fr.entry, &src.image, &info, &fr.settings, &cancel)
                 });

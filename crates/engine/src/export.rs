@@ -3687,7 +3687,7 @@ fn render_pair(
     if needs_source(&job) {
         // (for the photo's file content, as every render job's decode is: an export never takes a still-held decode of
         // the file as it was before a Reload)
-        let src = job.source.load_source_of(job.source_key)?;
+        let src = job.source.load_source()?;
         if let Some(hj) = &mut hdr_job {
             hj.source = crate::media::SourceRef::Loaded(Box::new(src.clone()));
         }
@@ -3975,7 +3975,7 @@ impl PreparedExport {
                         let Some(held) = crate::memory::export_gate().acquire_until(weight, stop) else {
                             return Err(CANCELLED.to_string());
                         };
-                        let d = crate::guard::catch(&what, || job.source.load_source_of(job.source_key)).and_then(|r| r).ok();
+                        let d = crate::guard::catch(&what, || job.source.load_source()).and_then(|r| r).ok();
                         drop(held);
                         decodes += usize::from(d.is_some());
                         done.push((job.level, job.source_key, d.clone()));

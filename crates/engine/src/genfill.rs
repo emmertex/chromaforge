@@ -739,8 +739,6 @@ pub struct Work {
     pub spot: Spot,
     pub settings: Arc<DevelopSettings>,
     pub source: crate::media::SourceRef,
-    /// What the photo's file content is decoded under ([`crate::media::photo_source_key`]).
-    pub content: lcc_preview::Hash128,
     pub header: lcc_pipeline::SourceInfo,
     pub prompt: String,
     /// What the tool asked for (never inferred from the prompt text).
@@ -772,7 +770,7 @@ pub fn record_name(id: &str) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run(w: &Work, cancel: &AtomicBool, cache: &PatchCache, progress: &dyn Fn(u32, u32)) -> Result<Generated, String> {
     use lcc_genfill::cloud::{Control, Request, generate};
-    let source = w.source.load_source_of(Some(w.content))?;
+    let source = w.source.load_source()?;
     let src = source.image.clone();
     let info = source.info_or(w.header.clone());
     let lim = Limits::for_provider(w.provider);
@@ -1042,7 +1040,6 @@ impl crate::Session {
             spot: spot.clone(),
             settings: p.develop.clone(),
             source: self.media.source_ref_uncached(&p, crate::media::SourceLevel::Full),
-            content: crate::media::photo_source_key(&p),
             header: crate::media::source_info(&p),
             prompt: prompt.trim().to_string(),
             intent,
@@ -1349,13 +1346,7 @@ impl crate::Session {
         // only the patch: a spot over it (the patch carries its own shape, the spot marks where it is)
         let layer = read_patch(&dir.join(format!("{which}-0.lcpatch"))).ok()?;
         let [x0, y0, x1, y1] = layer.info.rect;
-        let frame = lcc_pipeline::geometry::Frame::with_lens(
-            p.width.max(1) as usize,
-            p.height.max(1) as usize,
-            &p.develop,
-            false,
-            crate::media::render_lens(p),
-        );
+        let frame = crate::media::render_frame(p);
         let (sw, sh) = (f64::from(layer.info.source_w.max(1)), f64::from(layer.info.source_h.max(1)));
         // its centre, oriented (lens corrections and perspective left out: the spot only marks the place)
         let Point { x: cx, y: cy } = frame.source_to_photo(Point::new((x0 + x1) / 2.0, (y0 + y1) / 2.0));

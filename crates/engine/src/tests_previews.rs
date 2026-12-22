@@ -209,6 +209,7 @@ fn preview_build_makes_the_thumbnail_from_the_views_source() {
     assert!(jobs[0].view_cache.is_some(), "the view renders first");
     jobs[1].source = SourceRef::File {
         path: "/nonexistent/photo.arw".into(),
+        content: lcc_preview::Hash128(0),
         max_edge: 512,
         loader: None,
         fallback: None,

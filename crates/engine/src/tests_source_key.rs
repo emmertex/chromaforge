@@ -55,21 +55,34 @@ pub(crate) fn reload(s: &mut Session, id: PhotoId) {
     s.media.forget(id);
 }
 
-/// A decode of the photo's current file content through `source`, as a render job of it makes (what something holds
-/// while a caller decodes the same pixels).
-pub(crate) fn hold(s: &Session, id: PhotoId, source: &SourceRef) -> DecodedSource {
-    let p = s.catalog.photo(id).expect("the photo");
-    source.load_source_of(Some(media::photo_source_key(p))).expect("a decode")
+/// A decode through `source`, as a render job of the photo makes (what something holds while a caller decodes the same
+/// pixels): for the file content the reference carries.
+pub(crate) fn hold(source: &SourceRef) -> DecodedSource {
+    source.load_source().expect("a decode")
 }
 
 /// What a caller that decodes photo `probe.id` through the source `source_of` gives, must do about the file content:
 /// `call` is the caller (the real code path, not a copy of it).
 ///
-/// 1. For the content a render's decode is held for, it takes that decode (it asks for the photo's own content key, not
-///    for no content: a content-less decode never shares with a keyed one).
+/// 1. For the content a render's decode is held for, it takes that decode (the reference it decodes carries the photo's
+///    own content key, so it shares with a decode held for that content and with no other).
 /// 2. After the file was reloaded (the old decode still held), it decodes the new file, not the held old one.
 pub(crate) fn assert_decodes_for_the_photos_content(
     name: &str,
+    s: &mut Session,
+    probe: &Probe,
+    source_of: impl FnMut(&mut Session) -> SourceRef,
+    call: impl FnMut(&mut Session),
+) {
+    assert_decodes_for_the_photos_content_n(name, 1, s, probe, source_of, call);
+}
+
+/// [`assert_decodes_for_the_photos_content`] for a caller that decodes the file `per_call` times when nothing holds a
+/// decode for it (a command that renders the photo and also reads its source: each of the two decodes is made again
+/// once the earlier one is let go).
+pub(crate) fn assert_decodes_for_the_photos_content_n(
+    name: &str,
+    per_call: usize,
     s: &mut Session,
     probe: &Probe,
     mut source_of: impl FnMut(&mut Session) -> SourceRef,
@@ -77,7 +90,7 @@ pub(crate) fn assert_decodes_for_the_photos_content(
 ) {
     let at_start = probe.decodes.load(Ordering::SeqCst);
     let source = source_of(s);
-    let before = hold(s, probe.id, &source);
+    let before = hold(&source);
     assert_eq!(probe.decodes.load(Ordering::SeqCst), at_start + 1, "{name}: the render's decode ran once");
     call(s);
     assert_eq!(probe.decodes.load(Ordering::SeqCst), at_start + 1, "{name}: the same file content takes the decode held for it");
@@ -85,7 +98,7 @@ pub(crate) fn assert_decodes_for_the_photos_content(
     call(s);
     assert_eq!(
         probe.decodes.load(Ordering::SeqCst),
-        at_start + 2,
+        at_start + 1 + per_call,
         "{name}: a reloaded file is decoded again, not taken from the old decode that is still held"
     );
     // (held to here: it is what the share would hand to a caller that named no content)
@@ -169,4 +182,244 @@ fn building_a_smart_preview_decodes_a_photo_for_its_file_content() {
             assert_eq!(r["built"].as_u64(), Some(1), "{r}");
         },
     );
+}
+
+/// Make the probe photo the active one (the commands below act on it).
+fn activate(s: &mut Session, id: PhotoId) {
+    s.execute("library.select", &serde_json::json!({"ids": [id.0]})).expect("select the probe photo");
+    assert_eq!(s.active(), Some(id), "the probe photo is active");
+}
+
+/// The preview-level source of the probe photo, taken fresh from the session (as the commands below resolve it).
+fn preview_source(probe: &Probe) -> impl FnMut(&mut Session) -> SourceRef + use<> {
+    let id = probe.id;
+    move |s: &mut Session| {
+        let p = (**s.catalog.photo(id).expect("the photo")).clone();
+        s.media.source_ref(&p, media::SourceLevel::Preview)
+    }
+}
+
+/// The full-size source of the probe photo, as a job that must not take a decode from memory resolves it.
+fn full_source_uncached(probe: &Probe) -> impl FnMut(&mut Session) -> SourceRef + use<> {
+    let id = probe.id;
+    move |s: &mut Session| {
+        let p = (**s.catalog.photo(id).expect("the photo")).clone();
+        s.media.source_ref_uncached(&p, media::SourceLevel::Full)
+    }
+}
+
+/// Find Film Dust and Hair reads the infrared pass from a preview-level decode made for the photo's file content
+/// ([`crate::cmd::film_dust`]'s `read`): with the file replaced it decodes the new one.
+#[test]
+fn film_dust_decodes_a_photo_for_its_file_content() {
+    let (mut s, probe) = probe_session();
+    activate(&mut s, probe.id);
+    // (the command renders the photo and then reads its preview-level source: two decodes of a file nothing holds)
+    assert_decodes_for_the_photos_content_n("spot.findFilmDust", 2, &mut s, &probe, preview_source(&probe), |s| {
+        // ("only": the preview decode is taken before the error that says the probe photo has no infrared pass)
+        let e = s.execute("spot.findFilmDust", &serde_json::json!({"infrared": "only"})).unwrap_err().to_string();
+        assert!(e.contains("infrared"), "it got as far as the infrared pass: {e}");
+    });
+}
+
+/// Measuring with a plug-in filter (`develop.pluginFilter.analyze`) decodes the photo for its file content.
+#[test]
+fn a_plugin_filter_measurement_decodes_a_photo_for_its_file_content() {
+    let (mut s, probe) = probe_session();
+    activate(&mut s, probe.id);
+    let id = "test.engine.source-key-measure";
+    let manifest = format!(r#"{{"id":"{id}","name":"Measure","kind":"filter"}}"#);
+    crate::tests_plugin_filters::install_bytes(&mut s, id, &crate::tests_plugin_filters::module(&manifest, Some(r#"{"base":[0.8,0.5,0.3]}"#)));
+    let uid = s.execute("develop.pluginFilter.add", &serde_json::json!({"plugin": id})).unwrap()["uid"].as_u64().unwrap();
+    assert_decodes_for_the_photos_content("develop.pluginFilter.analyze", &mut s, &probe, preview_source(&probe), |s| {
+        let r = s.execute("develop.pluginFilter.analyze", &serde_json::json!({"uid": uid, "wait": true})).unwrap();
+        assert_eq!(r["analysis"]["base"][0], 0.8, "the plug-in measured: {r}");
+    });
+    s.execute("plugin.uninstall", &serde_json::json!({"id": id})).unwrap();
+}
+
+/// Fill Edges (content-aware) decodes the full-size photo for its file content ([`crate::expand::run`]).
+#[test]
+fn an_edge_fill_decodes_a_photo_for_its_file_content() {
+    let (mut s, probe) = probe_session();
+    let id = probe.id;
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.crop.extend = true;
+    d.crop.geometry.rect = lcc_geom::Rect::new(-0.25, 0.0, 1.0, 1.0);
+    s.set_develop(id, d, "extend the crop").unwrap();
+    assert_decodes_for_the_photos_content("crop.fillEdges", &mut s, &probe, full_source_uncached(&probe), |s| {
+        // (what the fill makes of the probe's 16-pixel picture is not what is asked: only that it decoded for it)
+        let _ = s.edge_fill_start(id, lcc_develop::EdgeFillKind::ContentAware, None);
+    });
+}
+
+/// Generate (a generative fill) decodes the full-size photo for its file content ([`crate::genfill::run`]).
+#[test]
+fn a_generative_fill_decodes_a_photo_for_its_file_content() {
+    use lcc_genfill::cloud::mock::{MockServer, mean_filler};
+    const KEY: &str = "test-source-key-genfill-key-0123456789";
+    let (mut s, probe) = probe_session();
+    activate(&mut s, probe.id);
+    let dir = lcc_testkit::TempDir::new("lcc-source-key-genfill");
+    let mock = MockServer::start(0, Some(KEY), mean_filler()).unwrap();
+    s.genfill.keys = lcc_genfill::cloud::keys::KeyStore::new(Some(dir.join("genfill-keys.json")));
+    s.genfill.mock = Some(mock.base.clone());
+    s.execute("genfill.consent", &serde_json::json!({"provider": "openai", "accept": true})).unwrap();
+    s.execute("genfill.setKey", &serde_json::json!({"provider": "openai", "key": KEY})).unwrap();
+    s.execute("spot.add", &serde_json::json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.03})).unwrap();
+    assert_decodes_for_the_photos_content("spot.generate", &mut s, &probe, full_source_uncached(&probe), |s| {
+        // (what the service makes of the probe's 16-pixel picture is not what is asked: only that it decoded for it)
+        let _ = s.execute("spot.generate", &serde_json::json!({"provider": "openai"}));
+    });
+}
+
+/// The pixel-statistics decode ([`Session::source_now`]: auto tone, auto white balance) is made for the photo's file
+/// content, and so is each of a selection's ([`Session::sources_now`]).
+#[test]
+fn the_pixel_statistics_decodes_are_made_for_the_photos_file_content() {
+    let (mut s, probe) = probe_session();
+    let id = probe.id;
+    assert_decodes_for_the_photos_content("source_now", &mut s, &probe, thumb_source(&probe), |s| {
+        s.source_now(id, media::SourceLevel::Thumb).expect("a decode");
+    });
+    let (mut s, probe) = probe_session();
+    let id = probe.id;
+    assert_decodes_for_the_photos_content("sources_now", &mut s, &probe, thumb_source(&probe), |s| {
+        let got = s.sources_now(&[id], media::SourceLevel::Thumb);
+        assert!(got.iter().all(|(_, r)| r.is_ok()), "a decode each");
+    });
+}
+
+/// A file replaced under its path by one of the same size and different pixels, and reloaded, is read again by the
+/// pixel-statistics decodes (`source_now`, `sources_now`) while a decode of the old file is still held: they give the
+/// new pixels, and the held decode keeps the old ones. The loader here reads the file itself, so what is checked is
+/// the picture and not a count.
+#[test]
+fn a_replaced_file_is_decoded_afresh_by_the_pixel_statistics_while_the_old_decode_is_held() {
+    let dir = lcc_testkit::TempDir::new("lcc-source-key-replaced");
+    let path = dir.join("photo.bin");
+    let write = |level: u8| std::fs::write(&path, [level; 64]).unwrap();
+    let set_content = |s: &mut Session, id: PhotoId, hash: &str| {
+        s.catalog
+            .apply(Op::SetContent {
+                id,
+                width: 16,
+                height: 16,
+                file_size: 64,
+                content_hash: Some(hash.into()),
+                preview_only: None,
+                preview_checked: String::new(),
+            })
+            .unwrap();
+        s.media.forget(id);
+    };
+    let level_of = |image: &Rgb32f| image.data.first().map(|p| (p[0] * 255.0).round() as u8);
+    for via_sources_now in [false, true] {
+        write(40);
+        let mut s = Session::new();
+        let id = PhotoId(1);
+        let photo = Photo::new(id, Source::File { path: path.to_string_lossy().into_owned() }, "photo.bin", "JPEG", 16, 16, "2026-01-01");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        s.media.file_loader = Some(Arc::new(|path, _, _| {
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let v = f32::from(bytes.first().copied().unwrap_or(0)) / 255.0;
+            let mut image = Rgb32f::new(4, 4);
+            image.data.fill([v; 3]);
+            Ok((image, SourceInfo::default()))
+        }));
+        set_content(&mut s, id, "before");
+        let p = (**s.catalog.photo(id).unwrap()).clone();
+        let held = s.media.source_ref(&p, media::SourceLevel::Thumb).load_source().expect("the old file's decode");
+        assert_eq!(level_of(&held.image), Some(40), "the old file");
+        // replaced by a file of the same size, and reloaded (a new content hash under the same path)
+        write(200);
+        set_content(&mut s, id, "after");
+        let now = if via_sources_now {
+            let got = s.sources_now(&[id], media::SourceLevel::Thumb);
+            got.into_iter().next().expect("one photo").1.expect("a decode").0
+        } else {
+            s.source_now(id, media::SourceLevel::Thumb).expect("a decode")
+        };
+        assert_eq!(level_of(&now), Some(200), "sources_now {via_sources_now}: the new file, not the old decode that is still held");
+        assert_eq!(level_of(&held.image), Some(40), "the held decode is the old file's");
+    }
+}
+
+/// A [`SourceRef::File`] built from a photo carries that photo's content key ([`media::photo_source_key`]), whichever
+/// way it is built, so a caller that loads it names the content without being told to: with the photo as it was and
+/// after its file was reloaded.
+#[test]
+fn a_file_source_built_from_a_photo_carries_that_photos_content_key() {
+    let (mut s, probe) = probe_session();
+    let id = probe.id;
+    for reloaded in [false, true] {
+        if reloaded {
+            reload(&mut s, id);
+        }
+        let p = (**s.catalog.photo(id).unwrap()).clone();
+        let want = media::photo_source_key(&p);
+        let carried = |what: &str, r: SourceRef| match r {
+            SourceRef::File { content, .. } => assert_eq!(content, want, "reloaded {reloaded}: {what}"),
+            _ => panic!("reloaded {reloaded}: {what} is not a file source"),
+        };
+        for level in [media::SourceLevel::Thumb, media::SourceLevel::Preview, media::SourceLevel::Full] {
+            carried(&format!("source_ref {level:?}"), s.media.source_ref(&p, level));
+            carried(&format!("source_ref_uncached {level:?}"), s.media.source_ref_uncached(&p, level));
+        }
+        carried("origin_ref", s.media.origin_ref(&p, 64));
+        carried("analysis_source_ref", s.media.analysis_source_ref(&p).expect("a file photo has one"));
+        // and a job's own source says the same as the key the job is accepted by
+        for (name, job) in [("render_job", s.render_job(id, 64, 64, false, true)), ("thumb_job", s.thumb_job(id, 256))] {
+            let job = job.expect(name);
+            assert_eq!(job.source_key, Some(want), "reloaded {reloaded}: {name}");
+            carried(name, job.source);
+        }
+    }
+}
+
+/// The content in a reference is the photo's as of when the reference was built, and one built before a reload is not
+/// the one built after it: they name different content, so a decode held for one is never shared with the other.
+#[test]
+fn a_reload_changes_the_content_a_new_file_source_carries() {
+    let (mut s, probe) = probe_session();
+    let id = probe.id;
+    let content_of = |s: &mut Session| {
+        let p = (**s.catalog.photo(id).unwrap()).clone();
+        match s.media.source_ref(&p, media::SourceLevel::Thumb) {
+            SourceRef::File { content, .. } => content,
+            _ => panic!("a file source"),
+        }
+    };
+    let before = content_of(&mut s);
+    assert_eq!(before, content_of(&mut s), "the same file, the same content");
+    reload(&mut s, id);
+    assert_ne!(before, content_of(&mut s), "a reloaded file is other content");
+}
+
+/// An import candidate's thumbnail decodes under the content of the file as scanned (its path and size), so a file
+/// replaced under its path by one of another size is never decoded from the old file's still-held decode. A candidate has
+/// no catalog photo, so its job has no key to accept a result by (`source_key` is `None`), but its reference does name
+/// the file's content.
+#[test]
+fn an_import_candidates_thumbnail_decodes_under_the_file_as_scanned() {
+    let mut s = Session::new();
+    let candidate = |size: u64| crate::import::ImportCandidate {
+        path: "/import-candidate-source-key/a.jpg".into(),
+        name: "a.jpg".into(),
+        format: "JPEG".into(),
+        width: 600,
+        height: 400,
+        file_size: size,
+        ..Default::default()
+    };
+    let content = |s: &mut Session, size: u64| {
+        let job = s.candidate_thumb_job(&candidate(size), 192, 0).expect("a thumbnail job").small.expect("a render job");
+        assert_eq!(job.source_key, None, "no catalog photo to accept it by");
+        match job.source {
+            SourceRef::File { content, .. } => content,
+            _ => panic!("a file source"),
+        }
+    };
+    assert_eq!(content(&mut s, 1000), content(&mut s, 1000), "the same file, the same content");
+    assert_ne!(content(&mut s, 1000), content(&mut s, 1001), "a file of another size is other content");
 }

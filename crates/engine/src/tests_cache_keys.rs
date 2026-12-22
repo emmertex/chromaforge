@@ -48,7 +48,7 @@ fn kinds(p: &Photo, settings: &DevelopSettings, terms: KeyTerms) -> Vec<(&'stati
     let content = media::pixels_key(p);
     let wide = |k: u64| Hash128(u128::from(k));
     vec![
-        ("memory", wide(media::memory_key(settings.hash64(), 800, 600, true, level, p.id, media::content_term(&media::pixels_key(p)), at))),
+        ("memory", wide(media::memory_key(settings.hash64(), 800, 600, true, level, p.id, media::photo_content_term(p), at))),
         ("view", Session::view_key(p, true, terms)),
         ("view uncropped", Session::view_key(p, false, terms)),
         ("full view", Session::full_view_key(p, terms)),

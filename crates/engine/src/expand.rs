@@ -181,8 +181,6 @@ pub struct Work {
     pub kind: EdgeFillKind,
     pub settings: Arc<DevelopSettings>,
     pub source: crate::media::SourceRef,
-    /// What the photo's file content is decoded under ([`crate::media::photo_source_key`]).
-    pub content: lcc_preview::Hash128,
     pub header: lcc_pipeline::SourceInfo,
     pub dir: std::path::PathBuf,
     pub id: String,
@@ -201,7 +199,7 @@ pub struct Cloud {
 
 /// Run a Fill Edges job (on any thread): load the full-size source, fill the area past the photo, write the patch.
 pub fn run(w: &Work, cancel: &AtomicBool, cache: &crate::genfill::PatchCache) -> Result<EdgeFill, String> {
-    let source = w.source.load_source_of(Some(w.content))?;
+    let source = w.source.load_source()?;
     let src = &source.image;
     let info = source.info_or(w.header.clone());
     let rect = fill_area(&w.settings, info.lens.as_ref(), src.width, src.height).ok_or(NOTHING_TO_FILL)?;
@@ -384,7 +382,6 @@ impl crate::Session {
             kind,
             settings: p.develop.clone(),
             source: self.media.source_ref_uncached(&p, crate::media::SourceLevel::Full),
-            content: crate::media::photo_source_key(&p),
             header: crate::media::source_info(&p),
             dir: self.edge_fill_dir(id),
             id: crate::genfill::new_id(id.0),
