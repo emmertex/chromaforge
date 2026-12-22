@@ -50,6 +50,8 @@ pub mod restore_lineage;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub mod progress;
 pub mod query;
+pub mod record;
+mod record_hash;
 pub mod remote;
 pub mod rules;
 pub mod safe_file;
@@ -1417,11 +1419,7 @@ impl Catalog {
             }
             Op::SetMeta { id, mut meta } => {
                 let p = self.photo_mut(id)?;
-                meta.gps_removed = match (p.meta.gps, meta.gps) {
-                    (_, Some(_)) => None,
-                    (Some(was), None) => Some(was),
-                    (None, None) => p.meta.gps_removed,
-                };
+                meta.gps_removed = Meta::gps_removed_after(p.meta.gps, meta.gps, p.meta.gps_removed);
                 Op::SetMeta { id, meta: Box::new(std::mem::replace(&mut p.meta, *meta)) }
             }
             Op::SetDeleted { id, deleted } => {
@@ -2379,6 +2377,8 @@ mod tests_open_writes_nothing;
 mod tests_quality;
 #[cfg(test)]
 mod tests_random_worlds;
+#[cfg(test)]
+mod tests_record;
 #[cfg(test)]
 mod tests_repair;
 #[cfg(test)]

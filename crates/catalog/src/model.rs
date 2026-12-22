@@ -161,6 +161,17 @@ pub fn parse_shutter_seconds(s: &str) -> Option<f64> {
 }
 
 impl Meta {
+    /// The [`Meta::gps_removed`] a record has once its position goes from `was` to `now`, given the mark it had (the one
+    /// rule for it: [`crate::Op::SetMeta`] and the merge of an updated photo both read it here). Setting any position
+    /// forgets the mark; clearing a position remembers it; changing nothing keeps what was.
+    pub fn gps_removed_after(was: Option<(f64, f64)>, now: Option<(f64, f64)>, mark: Option<(f64, f64)>) -> Option<(f64, f64)> {
+        match (was, now) {
+            (_, Some(_)) => None,
+            (Some(was), None) => Some(was),
+            (None, None) => mark,
+        }
+    }
+
     /// Exact `exposure_time` if `shutter` still matches it, else parsed `shutter`.
     pub fn shutter_seconds(&self) -> Option<f64> {
         self.exposure_time
