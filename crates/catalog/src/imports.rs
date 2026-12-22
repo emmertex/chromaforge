@@ -583,7 +583,11 @@ impl From<ImportRefusal> for CatalogError {
 /// The imports whose stored values the last open could not read whole, as a set held in memory (never saved). Compares
 /// equal whatever it holds, like the catalog's other notes of how it came to be.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct DamagedImports(pub(crate) BTreeSet<ImportId>);
+pub(crate) struct DamagedImports {
+    pub(crate) damaged: BTreeSet<ImportId>,
+    /// The chunks whose exceptions value could not be read, by import: lines of a report are missing for them.
+    pub(crate) unread_exceptions: BTreeMap<ImportId, BTreeSet<ChunkNo>>,
+}
 
 impl PartialEq for DamagedImports {
     fn eq(&self, _: &Self) -> bool {
@@ -644,12 +648,23 @@ impl Catalog {
     /// exceptions value that could not be read does not count (it costs lines of a report, not data), and an import that
     /// is `Complete` or `Forgotten` is not damaged, whatever of its rows is missing: its way out must stay open.
     pub fn import_is_damaged(&self, id: ImportId) -> bool {
-        self.damaged_imports.0.contains(&id) && self.imports.get(&id).is_some_and(|r| !r.header.status.is_terminal())
+        self.damaged_imports.damaged.contains(&id) && self.imports.get(&id).is_some_and(|r| !r.header.status.is_terminal())
     }
 
     /// Set by the load of the store: the imports it found damaged.
     pub(crate) fn set_damaged_imports(&mut self, damaged: BTreeSet<ImportId>) {
-        self.damaged_imports = DamagedImports(damaged);
+        self.damaged_imports.damaged = damaged;
+    }
+
+    /// Set by the load of the store: for each import the chunks whose exceptions value it could not read.
+    pub(crate) fn set_unread_exceptions(&mut self, unread: BTreeMap<ImportId, BTreeSet<ChunkNo>>) {
+        self.damaged_imports.unread_exceptions = unread;
+    }
+
+    /// The chunks of the import whose exceptions could not be read when the library was opened (never stored): the lines
+    /// they held are missing from any report made from the journal. Empty once the import is over.
+    pub fn import_unread_exceptions(&self, id: ImportId) -> BTreeSet<ChunkNo> {
+        self.damaged_imports.unread_exceptions.get(&id).cloned().unwrap_or_default()
     }
 
     pub(crate) fn import_chunk(&mut self, c: ImportChunk) -> Result<Op> {
@@ -762,7 +777,8 @@ impl Catalog {
             // (what is dropped cannot come back: no inverse, and a batch refuses it)
             rec.before.clear();
             rec.exceptions.clear();
-            self.damaged_imports.0.remove(&import);
+            self.damaged_imports.damaged.remove(&import);
+            self.damaged_imports.unread_exceptions.remove(&import);
             return Ok(Op::Batch { ops: Vec::new() });
         }
         Ok(Op::ImportStatus { import, status: was })
@@ -770,7 +786,8 @@ impl Catalog {
 
     pub(crate) fn import_drop(&mut self, import: ImportId) -> Result<Op> {
         self.imports.remove(&import).ok_or_else(no_import)?;
-        self.damaged_imports.0.remove(&import);
+        self.damaged_imports.damaged.remove(&import);
+        self.damaged_imports.unread_exceptions.remove(&import);
         Ok(Op::Batch { ops: Vec::new() })
     }
 }

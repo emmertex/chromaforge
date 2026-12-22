@@ -1199,6 +1199,12 @@ impl Catalog {
         self.suspect.applying || self.suspect.torn_seen
     }
 
+    /// Say that the records are half changed: for a caller that applied something and then could not take it back (an
+    /// inverse that failed, a panic between an apply and its inverse). The same state a failed rollback leaves.
+    pub fn mark_torn(&mut self) {
+        self.suspect.torn_seen = true;
+    }
+
     /// The catalog was just loaded from what is saved, and replay tolerated a record that failed (as ever): it is what the
     /// library now is.
     pub(crate) fn clear_suspect(&mut self) {

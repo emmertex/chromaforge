@@ -137,6 +137,13 @@ pub(super) fn load(
     unreadable_data.extend(unread.values.keys().filter(|(table, _, _)| *table != ImportTable::Exceptions).map(|(_, id, _)| ImportId(*id)));
     let damaged_imports = found.iter().filter(|(id, rec)| unreadable_data.contains(id) || rec.has_gap()).map(|(id, _)| *id).collect();
     cat.set_damaged_imports(damaged_imports);
+    let mut unread_exceptions: BTreeMap<ImportId, BTreeSet<u64>> = BTreeMap::new();
+    for (table, id, no) in unread.values.keys() {
+        if *table == ImportTable::Exceptions && found.contains_key(&ImportId(*id)) {
+            unread_exceptions.entry(ImportId(*id)).or_default().insert(*no);
+        }
+    }
+    cat.set_unread_exceptions(unread_exceptions);
     cat.imports = found.into_iter().map(|(id, rec)| (id, Arc::new(rec))).collect();
     Ok(())
 }
