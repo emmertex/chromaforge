@@ -275,3 +275,38 @@ fn a_photo_whose_record_is_too_large_to_keep_is_left_out_like_a_rejected_update_
 fn src_rating(_s: &Session, k: i64) -> u8 {
     (k % 6) as u8
 }
+
+#[test]
+fn a_maker_that_hands_over_more_than_the_limit_has_the_chunk_cut_and_is_asked_again_from_the_last_unit_taken() {
+    let src = Src::masters(2501, 0);
+    let (_dir, mut s) = library("cut", &src, &Before::default());
+    let mut run = s.begin_import(begin_source(false), RunOptions::default()).unwrap();
+    let mut synth = Synth::new(src);
+    synth.ignore_limit = true;
+    let ended = finish(&mut s, &mut run, &mut synth);
+    assert_eq!(ended.end, End::Complete);
+    let sizes: Vec<usize> = s.catalog.import(ended.import).unwrap().chunks.values().map(|c| c.len()).collect();
+    assert_eq!(sizes, [CHUNK_ROWS, 1], "cut at 2,500, and the 2,501st is in the next chunk, not lost");
+    assert_eq!(s.catalog.len(), 2501 + 1);
+}
+
+#[test]
+fn the_chunk_that_creates_the_albums_is_exempt_from_the_limit() {
+    let (src, before) = mixed();
+    let (_dir, mut s) = library("exempt", &src, &before);
+    let mut run = s.begin_import(begin_source(true), RunOptions::default()).unwrap();
+    run.set_chunk_rows(2);
+    let mut synth = Synth::new(src.clone());
+    let mut creation = None;
+    loop {
+        match run.step(&mut s, TurnHost::Frame, &mut synth) {
+            Step::Progress(Progress::Chunk { phase: Phase::Albums, units }) if creation.is_none() => creation = Some(units),
+            Step::Ended(e) => {
+                assert_eq!(e.end, End::Complete);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(creation, Some(src.colls.len()), "all four collections in one chunk, with the limit at 2");
+}

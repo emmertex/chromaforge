@@ -206,11 +206,13 @@ pub struct Synth {
     /// Make the cursor of the last unit of each chunk one that no import chunk takes (the catalog then refuses the chunk's
     /// own record, whatever the units are).
     pub corrupt_cursor: bool,
+    /// Hand over every unit that is left, whatever `ask.limit` says: the run must cut the chunk itself.
+    pub ignore_limit: bool,
 }
 
 impl Synth {
     pub fn new(src: Src) -> Synth {
-        Synth { src, not_yet: 0, fail: None, seen: Seen::default(), on_ask: None, after_plan: None, corrupt_cursor: false }
+        Synth { src, not_yet: 0, fail: None, seen: Seen::default(), on_ask: None, after_plan: None, corrupt_cursor: false, ignore_limit: false }
     }
 }
 
@@ -231,6 +233,13 @@ fn line(kind: ExceptionKind, id: i64, name: &str, reason: &str) -> ExceptionLine
 impl UnitSource for Synth {
     fn units(&mut self, ask: &Ask<'_>, ids: &mut Planner<'_>) -> Supply {
         self.seen.asks.push((ask.cursor, ask.skipped.len()));
+        let unlimited;
+        let ask = if self.ignore_limit {
+            unlimited = Ask { limit: usize::MAX, ..*ask };
+            &unlimited
+        } else {
+            ask
+        };
         if let Some(h) = self.on_ask.as_mut() {
             h(ids);
         }
