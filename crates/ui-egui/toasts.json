@@ -2705,6 +2705,14 @@
   {
    "key": "crates/ui-egui/src/naming_box.rs::show::toast_error::<e>#3",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::save_new::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/naming_box.rs::remember::toast_error::<e.to_string()>",
+   "class": "failure"
   }
  ]
 }

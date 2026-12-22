@@ -295,6 +295,7 @@
   "Removing {n} cable{}": "იშორება {n} კაბელი{:.0}",
   "Renames {n} face{} across the catalog. The files are not changed.": "სახეების ({n}){:.0} სახელის შეცვლა მთელ კატალოგში. ფაილები არ იცვლება.",
   "Rendered {ok} of {total} to DNG": "DNG-ში დარენდერდა {ok} / {total}",
+  "Replace “{}”?": "ჩანაცვლდეს „{}“?",
   "Restore Built-in Looks ({n})": "ჩაშენებული იერსახეების აღდგენა ({n})",
   "Restore {} ignored face": "{} უგულებელყოფილი სახის აღდგენა",
   "Restore {} ignored faces": "{} უგულებელყოფილი სახის აღდგენა",

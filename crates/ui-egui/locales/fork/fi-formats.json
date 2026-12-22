@@ -266,6 +266,7 @@
   "Removing dust from {n} photos": "Poistetaan pölyä {n} kuvasta",
   "Removing {n} cable{}": "Poistetaan {n} kaapelia{:.0}",
   "Rendered {ok} of {total} to DNG": "DNG-muotoon muodostettu {ok} / {total}",
+  "Replace “{}”?": "Korvataanko ”{}”?",
   "Restore Built-in Looks ({n})": "Palauta sisäiset tyylit ({n})",
   "Restore {} ignored face": "Palauta {} ohitettu kasvo",
   "Restore {} ignored faces": "Palauta {} ohitettua kasvoa",

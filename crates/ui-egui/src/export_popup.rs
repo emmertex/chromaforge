@@ -38,6 +38,9 @@ enum Edit {
     RenameGroup(String),
     NewGroup,
     NewPreset(String),
+    /// A preset of this name exists already: Replace / Cancel is asked beside the list (the text is
+    /// the name; the field is the group it goes into).
+    ReplacePreset(String),
 }
 
 const EDIT: &str = "export-side-edit";
@@ -376,6 +379,13 @@ pub(crate) fn sidebar(app: &mut LccApp, ui: &mut egui::Ui, f: &mut ExportForm<'_
                         ask_delete(ui, &t, &mut delete, &mut action, false, &p.name);
                     }
                 }
+                // a preset of that name is there: replace it or not
+                if let Some((Edit::ReplacePreset(into), name)) = edit.as_ref()
+                    && *into == g.name
+                    && !g.builtin
+                {
+                    ask_replace(ui, &t, &mut action, into, name);
+                }
                 // a new preset typed under this group
                 if let Some((Edit::NewPreset(into), text)) = edit.as_mut()
                     && *into == g.name
@@ -466,6 +476,7 @@ enum Action {
     RenameGroup(String, String),
     NewGroup(String),
     NewPreset(String, String),
+    ReplacePreset(String, String),
     UpdateWith(String),
     Undo(String),
     Copy(String),
@@ -493,6 +504,23 @@ fn ask_delete(ui: &mut egui::Ui, t: &Tokens, delete: &mut Option<(bool, String)>
         }
         if crate::widgets::text_button(ui, "exportDeleteNo", crate::i18n::tr("Keep"), false).clicked() {
             *action = Some(Action::KeepIt);
+        }
+    });
+}
+
+/// "Replace “name”?" with its two buttons, under the row where the name was typed.
+fn ask_replace(ui: &mut egui::Ui, t: &Tokens, action: &mut Option<Action>, group: &str, name: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(14.0);
+        ui.label(egui::RichText::new(crate::i18n::tr_format!("Replace “{}”?", name)).color(t.caution));
+    });
+    ui.horizontal(|ui| {
+        ui.add_space(14.0);
+        if crate::widgets::text_button(ui, "exportReplaceYes", crate::i18n::tr("Replace"), false).clicked() {
+            *action = Some(Action::ReplacePreset(group.to_string(), name.to_string()));
+        }
+        if crate::widgets::text_button(ui, "exportReplaceNo", crate::i18n::tr("Cancel"), false).clicked() {
+            *action = Some(Action::CancelEdit);
         }
     });
 }
@@ -680,6 +708,10 @@ fn run(
             }
         }
         Action::StartEdit(e) => {
+            // the name is typed in its group's list: a folded group opens for it
+            if let Edit::NewPreset(into) = &e {
+                app.ui.group_open.insert(format!("exportgroup:{into}"), true);
+            }
             let text = match &e {
                 Edit::RenamePreset(n) | Edit::RenameGroup(n) => n.clone(),
                 _ => String::new(),
@@ -712,14 +744,20 @@ fn run(
             *edit = None;
         }
         Action::NewPreset(group, name) => {
-            if !name.is_empty() {
-                let params = preset_params(app, f);
-                if go(app, ctx, "export.savePreset", json!({"name": name, "params": params, "group": group})) {
-                    let m = &mut app.ui.settings.export_popup;
-                    m.loaded = name;
-                    m.last = false;
-                }
+            // a preset of that name is there already: ask before replacing it
+            if !name.is_empty() && app.session.all_export_presets().iter().any(|(p, _)| p.name.eq_ignore_ascii_case(&name)) {
+                *edit = Some((Edit::ReplacePreset(group), name));
+                return;
             }
+            if !name.is_empty() {
+                save_new(app, ctx, f, group, name);
+            }
+            *edit = None;
+        }
+        Action::ReplacePreset(group, name) => {
+            // (the saved spelling, so the preset keeps its name)
+            let saved = app.session.all_export_presets().iter().find(|(p, _)| p.name.eq_ignore_ascii_case(&name)).map(|(p, _)| p.name.clone());
+            save_new(app, ctx, f, group, saved.unwrap_or(name));
             *edit = None;
         }
         Action::UpdateWith(name) => update_preset(app, ctx, f, &name),
@@ -793,6 +831,19 @@ fn run(
             }
             go(app, ctx, "export.moveGroup", p);
         }
+    }
+}
+
+/// Saves the popup's settings as the preset `name` in `group` and makes it the loaded one.
+fn save_new(app: &mut LccApp, ctx: &egui::Context, f: &ExportForm<'_>, group: String, name: String) {
+    let params = preset_params(app, f);
+    match app.run("export.savePreset", json!({"name": name, "params": params, "group": group})) {
+        Ok(_) => {
+            let m = &mut app.ui.settings.export_popup;
+            m.loaded = name;
+            m.last = false;
+        }
+        Err(e) => app.toast_error(ctx, e),
     }
 }
 
@@ -1017,12 +1068,16 @@ pub(crate) fn start(app: &mut LccApp, f: &ExportForm<'_>) -> Result<Value, Strin
             if template.contains("{custom}") {
                 *p.field_mut("customText") = json!(f.opts.custom_text);
             }
-            if saved.get("dir").is_none()
-                && saved.get("destinationMode").is_none()
-                && f.opts.destination_mode == lcc_engine::export::DestinationMode::SpecificFolder
-            {
-                *p.field_mut("dir") = json!(f.dir);
-                *p.field_mut("destinationMode") = json!("specificFolder");
+            // a preset that names no destination follows the popup: where it says the files go (next to
+            // the originals, a folder, or asked for), and that folder when the preset holds none
+            if saved.get("destinationMode").is_none() {
+                let here = crate::panels::dialogs::export_dialog_params(f.opts, *f.full_size, f.resize, *f.limit_kb);
+                if let Some(mode) = here.get("destinationMode") {
+                    *p.field_mut("destinationMode") = mode.clone();
+                }
+                if saved.get("dir").is_none() && f.opts.destination_mode == lcc_engine::export::DestinationMode::SpecificFolder {
+                    *p.field_mut("dir") = json!(f.dir);
+                }
             }
             runs.push(p);
         }

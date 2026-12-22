@@ -260,6 +260,7 @@
   "Removing dust from {n} photos": "Odstraňování prachu z fotek ({n})",
   "Removing {n} cable{}": "Odebírám {n} kabel{:.0}",
   "Rendered {ok} of {total} to DNG": "Do DNG vykresleno {ok} z {total}",
+  "Replace “{}”?": "Nahradit „{}“?",
   "Restore Built-in Looks ({n})": "Obnovit vestavěné vzhledy ({n})",
   "Restore {} ignored face": "Obnovit {} ignorovaný obličej",
   "Restore {} ignored faces": "Obnovit ignorované obličeje: {}",

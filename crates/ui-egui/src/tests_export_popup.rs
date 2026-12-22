@@ -271,13 +271,12 @@ fn old_modules_and_ids_still_resolve() {
     assert!(crate::module::ModuleId::parse("export").is_some(), "the name still parses");
 }
 
-/// Real files: three demo photos, two presets ticked, one press. Files land in a folder under
-/// `EXPORT_POPUP_OUT` when it is set (else a temp folder) and are looked at there.
+/// Real files: three demo photos, two presets ticked, one press. Files land in a temp folder that
+/// goes when the test ends.
 #[test]
 fn two_ticked_presets_write_real_files() {
     let mut h = demo();
-    let out = std::env::var_os("EXPORT_POPUP_OUT").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("cf-export-popup-real"));
-    let _ = std::fs::remove_dir_all(&out);
+    let out = lcc_testkit::TempDir::new("cf-export-popup-real");
     let dir = out.to_string_lossy().to_string();
     // (the test app has no writer of its own: this one puts the files on disk)
     h.app.services.write_shared = Some(Arc::new(|path: &str, bytes: &[u8]| {
@@ -309,9 +308,7 @@ fn two_ticked_presets_write_real_files() {
 /// and pressing it sets the start number so no name is in use.
 #[test]
 fn rename_offers_the_first_free_start_number_for_real_files() {
-    let dir = std::env::temp_dir().join("cf-rename-free-start");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = lcc_testkit::TempDir::new("cf-rename-free-start");
     let jpeg = |name: &str| {
         let mut bytes = Vec::new();
         image::DynamicImage::new_rgb8(32, 24).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg).unwrap();
@@ -341,11 +338,116 @@ fn rename_offers_the_first_free_start_number_for_real_files() {
     assert!(has(&h, "button:renameStartAtFree"), "the key shows when names are in use and a free start exists");
     let r = h.request("ui.clickWidget", json!({"id": "button:renameStartAtFree"}), T);
     assert_eq!(r["ok"], true, "{r}");
+    // (a new summary is planned once the start number has stayed put for a moment)
+    let t0 = std::time::Instant::now();
+    h.step_until(T, |_| t0.elapsed() > Duration::from_millis(800));
     h.settle(T);
     let Some(Dialog::Rename { start, .. }) = &h.app.ui.dialog else { panic!("no Rename dialog") };
     assert_eq!(*start, 4, "names 2 and 3 are taken, so four photos start at 4");
     assert!(!has(&h, "button:renameStartAtFree"), "nothing is in use any more");
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The popup shows "Next to the originals" and two presets are ticked, one of them without a
+/// `destinationMode`: both write next to the originals.
+#[test]
+fn ticked_presets_without_a_destination_follow_the_popups_next_to_the_originals() {
+    let dir = lcc_testkit::TempDir::new("cf-ticked-next-to-originals");
+    let paths: Vec<String> = (1..=2)
+        .map(|i| {
+            let mut bytes = Vec::new();
+            image::DynamicImage::new_rgb8(32, 24).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Jpeg).unwrap();
+            let path = dir.join(format!("IMG_{i:04}.jpg"));
+            std::fs::write(&path, bytes).unwrap();
+            path.to_string_lossy().to_string()
+        })
+        .collect();
+    let mut h = demo();
+    h.app.session.execute("library.import", &json!({"paths": paths})).unwrap();
+    h.settle(T);
+    h.app.session.execute("library.source", &json!({"kind": "all"})).unwrap();
+    let ids: Vec<u64> = h
+        .app
+        .session
+        .visible_cloned()
+        .iter()
+        .filter(|p| h.app.session.catalog.photo(**p).is_some_and(|ph| ph.file_name.starts_with("IMG_")))
+        .map(|p| p.0)
+        .collect();
+    assert_eq!(ids.len(), 2);
+    select_ids(&mut h, &ids);
+    // (the files are small stand-ins: no decoder is wired into the test app)
+    h.app.session.media.file_loader = Some(Arc::new(|_, _, _| Ok((lcc_raster::Rgb32f::new(48, 32), Default::default()))));
+    let written: Arc<Mutex<Vec<String>>> = Default::default();
+    let out = written.clone();
+    h.app.services.write_shared = Some(Arc::new(move |path: &str, _bytes: &[u8]| {
+        out.lock().unwrap().push(path.to_string());
+        Ok(())
+    }));
+    // one preset names no destination at all, the other says where it goes (the originals' folder too)
+    save_preset(&mut h, "Plain", json!({"format": "jpeg", "quality": 80, "longEdge": 300}));
+    save_preset(&mut h, "Same", json!({"format": "png", "longEdge": 200, "destinationMode": "sameAsOriginal"}));
+    h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), T);
+    h.step();
+    if let Some(Dialog::Export { opts, .. }) = &mut h.app.ui.dialog {
+        opts.destination_mode = lcc_engine::export::DestinationMode::SameAsOriginal;
+    }
+    h.app.ui.settings.export_popup.ticked = vec!["Plain".into(), "Same".into()];
+    let r = h.request("ui.dialog.confirm", json!({}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    finish(&mut h);
+    let norm = |s: &str| s.replace('\\', "/").to_lowercase();
+    let home = norm(&dir.to_string_lossy());
+    let files = written.lock().unwrap().clone();
+    assert_eq!(files.len(), 4, "two photos, two presets: {files:?}");
+    for f in &files {
+        assert!(norm(f).starts_with(&home), "{f} is written next to the originals in {home}");
+    }
+}
+
+/// "Save as new preset" under a name that is taken (whatever its case) asks Replace or Cancel
+/// beside the list instead of replacing the preset.
+#[test]
+fn a_taken_preset_name_asks_before_it_is_replaced() {
+    let quality = |h: &Headless| h.app.session.export_params(&json!({"preset": "Mine"})).unwrap()["quality"].as_u64();
+    for replace in [false, true] {
+        let mut h = demo();
+        select(&mut h, 1);
+        save_preset(&mut h, "Mine", json!({"format": "jpeg", "quality": 50}));
+        h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), T);
+        h.step();
+        if let Some(Dialog::Export { opts, .. }) = &mut h.app.ui.dialog {
+            opts.quality = 90;
+        }
+        // New Preset, then the name typed in the list (a name that is taken, in another case)
+        let r = h.request("ui.clickWidget", json!({"id": "button:exportNewPreset"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        for _ in 0..4 {
+            h.step();
+        }
+        assert!(has(&h, "field:exportPresetNew"), "the name row is open");
+        let r = h.request("ui.clickWidget", json!({"id": "field:exportPresetNew"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        let r = h.request("ui.text", json!({"text": "mine"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        let r = h.request("ui.key", json!({"key": "Enter"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        for _ in 0..4 {
+            h.step();
+        }
+        assert!(has(&h, "button:exportReplaceYes") && has(&h, "button:exportReplaceNo"), "it asks");
+        assert_eq!(quality(&h), Some(50), "nothing is replaced before the answer");
+        let id = if replace { "button:exportReplaceYes" } else { "button:exportReplaceNo" };
+        let r = h.request("ui.clickWidget", json!({"id": id}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        for _ in 0..4 {
+            h.step();
+        }
+        assert!(!has(&h, "button:exportReplaceYes") && !has(&h, "button:exportReplaceNo"), "the question is gone");
+        assert_eq!(quality(&h), Some(if replace { 90 } else { 50 }), "replace={replace}");
+        assert_eq!(h.app.session.export_presets.iter().filter(|p| p.name.eq_ignore_ascii_case("mine")).count(), 1, "one preset of that name");
+    }
 }
 
 fn select_ids(h: &mut Headless, ids: &[u64]) {

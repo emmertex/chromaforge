@@ -109,6 +109,10 @@ pub(crate) fn remember(app: &mut LccApp, scope: &str, template: &str, start: u32
         app.ui.naming_dirty = false;
         if let Err(e) = app.session.save_prefs() {
             log::warn!("naming memory: {e}");
+            // the names the box held are not kept for next time: say so
+            if let Some(ctx) = app.tasks.repaint.clone() {
+                app.toast_error(&ctx, e.to_string());
+            }
         }
     }
 }
@@ -477,29 +481,81 @@ fn remember_preset(app: &mut LccApp, scope: &str, preset: &str) {
 pub(crate) const PREVIEW_ROWS: usize = 6;
 
 type Shared = std::sync::Arc<std::sync::Mutex<Option<lcc_engine::rename::RenameSummary>>>;
+type Cancel = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+/// How long the template, start number and photos stay the same before a new summary is planned.
+const SUMMARY_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+/// How often the disk is read again for the names in use while the box is open, in seconds.
+const SUMMARY_RECHECK_SECS: f64 = 5.0;
 
 /// The batch's summary, planned on a worker (which names are taken is read from disk, and the whole
-/// batch is checked), again only when the template, start number, photos or catalog change.
+/// batch is checked). Planned again once the template, start number, photos or catalog have been the
+/// same for [`SUMMARY_DEBOUNCE`], and every [`SUMMARY_RECHECK_SECS`] seconds for the disk. A worker
+/// that a newer plan replaces is told to stop and writes nothing.
 fn summary(app: &mut LccApp, ctx: &egui::Context, template: &str, start: usize) -> (Option<lcc_engine::rename::RenameSummary>, usize) {
     use std::hash::{Hash, Hasher};
+    use std::sync::atomic::Ordering;
     let ids = app.session.selected();
     let photos = lcc_engine::rename::rename_photos(&app.session.catalog, &ids);
     let total = photos.len();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (template, start, app.session.catalog.revision, &ids).hash(&mut h);
-    let key = h.finish();
+    let content = h.finish();
+    // (the disk is read again every few seconds: a name taken or freed meanwhile shows)
+    let bucket = (ctx.input(|i| i.time) / SUMMARY_RECHECK_SECS) as u64;
+    let key = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (content, bucket).hash(&mut h);
+        h.finish()
+    };
     let id = egui::Id::new("rename-summary");
+    let content_id = egui::Id::new("rename-summary-content");
+    let pending_id = egui::Id::new("rename-summary-pending");
     let read = |s: &Shared| s.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-    if let Some((k, s)) = ctx.data(|d| d.get_temp::<(u64, Shared)>(id))
-        && k == key
+    let current = ctx.data(|d| d.get_temp::<(u64, Shared, Cancel)>(id));
+    if let Some((k, s, _)) = &current
+        && *k == key
     {
-        return (read(&s), total);
+        return (read(s), total);
     }
+    let same_content = ctx.data(|d| d.get_temp::<u64>(content_id)) == Some(content);
+    if current.is_some() && !same_content {
+        // typing: wait until the input has stayed the same for a moment
+        let now = std::time::Instant::now();
+        let since = match ctx.data(|d| d.get_temp::<(u64, std::time::Instant)>(pending_id)) {
+            Some((k, t)) if k == key => t,
+            _ => {
+                ctx.data_mut(|d| d.insert_temp(pending_id, (key, now)));
+                now
+            }
+        };
+        let waited = now.saturating_duration_since(since);
+        if waited < SUMMARY_DEBOUNCE {
+            ctx.request_repaint_after(SUMMARY_DEBOUNCE - waited);
+            return (None, total);
+        }
+    }
+    ctx.data_mut(|d| d.remove::<(u64, std::time::Instant)>(pending_id));
+    // the plan this one replaces stops; when only the disk check is due, its summary stays on screen
+    // until the new one is in
     let shared: Shared = Default::default();
-    let (out, template, repaint) = (shared.clone(), template.to_string(), ctx.clone());
+    if let Some((_, old, cancel)) = &current {
+        cancel.store(true, Ordering::Relaxed);
+        if same_content {
+            *shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = read(old);
+        }
+    }
+    let cancel: Cancel = Default::default();
+    let (out, template, repaint, stop) = (shared.clone(), template.to_string(), ctx.clone(), cancel.clone());
     let exists = app.session.media.availability.probe();
     let work = move || {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         let s = lcc_engine::rename::summarize_rename(&photos, &template, start, PREVIEW_ROWS, &|f| exists(f));
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
         *out.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(s);
         repaint.request_repaint();
     };
@@ -509,7 +565,12 @@ fn summary(app: &mut LccApp, ctx: &egui::Context, template: &str, start: usize) 
     }
     #[cfg(target_arch = "wasm32")]
     work();
-    ctx.data_mut(|d| d.insert_temp(id, (key, shared.clone())));
+    ctx.data_mut(|d| {
+        d.insert_temp(id, (key, shared.clone(), cancel));
+        d.insert_temp(content_id, content);
+    });
+    // (the disk check comes round again)
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(SUMMARY_RECHECK_SECS));
     (read(&shared), total)
 }
 

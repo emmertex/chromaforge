@@ -252,6 +252,7 @@
   "Remove {what} from the catalog for good?": "Remover {what} do catálogo definitivamente?",
   "Removed {n} to Recently Deleted. Groups left: {left}": "{n} movidas para Excluídas recentemente. Grupos restantes: {left}",
   "Removing {n} cable{}": "Removendo {n} cabo{}",
+  "Replace “{}”?": "Substituir “{}”?",
   "Restore Built-in Looks ({n})": "Restaurar visuais integrados ({n})",
   "Restore {} ignored face": "Restaurar {} rosto ignorado",
   "Restore {} ignored faces": "Restaurar {} rostos ignorados",

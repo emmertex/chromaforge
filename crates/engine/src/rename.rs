@@ -1450,13 +1450,23 @@ pub struct RenameSummary {
     pub first_free: Option<usize>,
 }
 
-/// How many photos of a batch get a name other than the one the template gives them.
+/// Whether the companion JPEG of `plan` lands under another name than its photo's (`Trip-1.JPG` for
+/// `Trip-1.CR2`): something else is in its way, and `apply_rename` would give it a `-1`.
+fn companion_bumped(plan: &RenamePlan) -> bool {
+    let Some((from, to)) = &plan.companion else { return false };
+    let ext = Path::new(from).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let (to_stem, _) = split_ext(&plan.to);
+    Path::new(to).file_name().is_none_or(|n| n.to_string_lossy() != format!("{to_stem}{ext}"))
+}
+
+/// How many photos of a batch get a name other than the one the template gives them, for the photo or
+/// for its companion JPEG: the same plan `apply_rename` carries out.
 fn names_in_use(photos: &[std::sync::Arc<Photo>], plans: &[RenamePlan], template: &str, start: usize) -> (usize, Option<usize>, Vec<bool>) {
     let mut count = 0;
     let mut last = None;
     let mut flags = Vec::with_capacity(plans.len());
     for (i, (p, plan)) in photos.iter().zip(plans).enumerate() {
-        let taken = plan.to != expand(template, p, start.saturating_add(i));
+        let taken = plan.to != expand(template, p, start.saturating_add(i)) || companion_bumped(plan);
         flags.push(taken);
         if taken {
             count += 1;

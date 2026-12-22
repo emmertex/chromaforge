@@ -9,12 +9,6 @@ use crate::Session;
 use crate::export::{ExportOptions, ExportPreset, export_photo};
 use crate::rename::{Block, join_blocks, split_blocks, summarize_rename};
 
-fn temp(tag: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("lc-engine-groups-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    d
-}
-
 /// A prefs.json written before groups and naming memory existed.
 fn old_prefs() -> serde_json::Value {
     json!({
@@ -28,7 +22,7 @@ fn old_prefs() -> serde_json::Value {
 
 #[test]
 fn old_preset_and_naming_files_load_unchanged() {
-    let dir = temp("old");
+    let dir = lcc_testkit::TempDir::new("lc-engine-groups-old");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("prefs.json"), serde_json::to_vec(&old_prefs()).unwrap()).unwrap();
     let mut s = Session::new();
@@ -49,12 +43,11 @@ fn old_preset_and_naming_files_load_unchanged() {
     let back: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("prefs.json")).unwrap()).unwrap();
     assert_eq!(back["exportPresets"], old_prefs()["exportPresets"]);
     assert_eq!(back["namingPresets"], old_prefs()["namingPresets"]);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn groups_move_rename_delete_and_survive_a_restart() {
-    let dir = temp("groups");
+    let dir = lcc_testkit::TempDir::new("lc-engine-groups-groups");
     let mut s = Session::new();
     s.open_library(&dir, false).unwrap();
     for n in ["A", "B", "C"] {
@@ -85,12 +78,11 @@ fn groups_move_rename_delete_and_survive_a_restart() {
     again.execute("export.deleteGroup", &json!({"name": "Clients"})).unwrap();
     assert!(again.export_presets.iter().all(|p| p.group.is_empty()), "none lost");
     assert_eq!(again.export_presets.len(), 3);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn naming_memory_comes_back_as_it_was_last_used() {
-    let dir = temp("memory");
+    let dir = lcc_testkit::TempDir::new("lc-engine-groups-memory");
     let mut s = Session::new();
     s.open_library(&dir, false).unwrap();
     assert!(s.execute("naming.recall", &json!({"scope": "rename"})).unwrap().is_null());
@@ -109,7 +101,6 @@ fn naming_memory_comes_back_as_it_was_last_used() {
     again.execute("naming.remember", &json!({"scope": "export", "template": "x".repeat(10_000), "start": 4_000_000_000u64})).unwrap();
     let m = again.execute("naming.recall", &json!({"scope": "export"})).unwrap();
     assert!(m["template"].as_str().unwrap().len() <= 500 && m["start"].as_u64().unwrap() <= 999_999);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -162,4 +153,22 @@ fn rename_summary_counts_names_in_use_and_finds_the_first_free_start() {
     let at = some.first_free.unwrap();
     assert_eq!(at, 4);
     assert_eq!(summarize_rename(&photos, "Wedding-{seq:4}", at, 3, &taken).in_use, 0);
+}
+
+#[test]
+fn rename_summary_counts_a_taken_companion_jpeg_name() {
+    use lcc_catalog::{Photo, PhotoId, Source};
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: "/card/R5C_0001.CR3".into() }, "R5C_0001.CR3", "CR3", 1, 1, "2026-01-01T00:00:00");
+    raw.companion_jpeg = Some("/card/R5C_0001.JPG".into());
+    let photos = vec![Arc::new(raw)];
+    // nothing in the way: the pair is free
+    let free = summarize_rename(&photos, "Wedding-{seq:4}", 1, 3, &|_| false);
+    assert_eq!(free.in_use, 0);
+    // only the JPEG's target name is on disk: the raw keeps its name, the JPEG would get -1
+    let jpeg_taken = |p: &str| p.ends_with("Wedding-0001.JPG");
+    let clash = summarize_rename(&photos, "Wedding-{seq:4}", 1, 3, &jpeg_taken);
+    assert_eq!(clash.first.first().map(|r| r.to.as_str()), Some("Wedding-0001.CR3"));
+    assert_eq!(clash.in_use, 1, "the companion's name is in use");
+    assert_eq!(clash.first_bumped, [true]);
+    assert_eq!(clash.first_free, Some(2), "the next number frees both names");
 }

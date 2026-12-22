@@ -270,6 +270,7 @@
   "Removing dust from {n} photos": "Tar bort damm från {n} foton",
   "Removing {n} cable{}": "Tar bort {n} kabel{:.0}",
   "Rendered {ok} of {total} to DNG": "Renderade {ok} av {total} till DNG",
+  "Replace “{}”?": "Ersätta ”{}”?",
   "Restore Built-in Looks ({n})": "Återställ inbyggda looks ({n})",
   "Restore {} ignored face": "Återställ {} ignorerat ansikte",
   "Restore {} ignored faces": "Återställ {} ignorerade ansikten",
