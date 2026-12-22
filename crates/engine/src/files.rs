@@ -5397,10 +5397,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// The memo [`film_inputs_of`] fills is bounded by that cap in fact, not only by the helper's rule: the files it is asked
-    /// about, each at another stamp (so each its own key, undecodable files remembered too), never leave more in the real
-    /// memo than the cap, the oldest are forgotten and the newest is kept. The memo is the process's: only the bound, and
-    /// this test's own keys, are asserted of it.
+    /// The memo [`film_inputs_of`] fills is bounded in fact, not only by the helper's rule. The exact claims (an undecodable
+    /// file is remembered, the oldest are forgotten when it fills, the newest is kept) are made of a memo of this test's
+    /// own, through the function the real lookup is made of, with a small cap: the process's memo is shared with every other
+    /// test that asks about a file, which fill it and restart it at any moment. Of that one only the bound is asserted.
     #[test]
     fn the_film_inputs_the_loaders_remember_stay_within_the_cap() {
         let dir = lcc_testkit::TempDir::new("lc-files-film-cap");
@@ -5409,25 +5409,33 @@ pub(crate) mod tests {
         let p = path.to_string_lossy().into_owned();
         let options = LoadOptions::default();
         let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
-        let held = |key: &str| known_film().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(key);
-        let size = || known_film().lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+        let memo = std::sync::Mutex::new(std::collections::HashMap::new());
+        let cap = 32;
+        let held = |key: &str| memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(key);
+        let size = || memo.lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
         let (mut first, mut last) = (String::new(), String::new());
-        for i in 0..MAX_KNOWN_FILM_INPUTS + 16 {
+        for i in 0..cap + 5 {
             set_mtime(&path, t0 + std::time::Duration::from_secs(i as u64)).unwrap();
             let key = known_film_key(&p, file_stamp(&p).unwrap(), &options, crate::camera_profiles::cache_key());
-            assert_eq!(film_inputs_of(&p, LoadOptions::default()), None, "junk is not a raw");
+            // (a file that does not decode: the look is what `film_inputs_of` makes of a file that is not a raw)
+            assert_eq!(film_inputs_remembered(&memo, cap, key.clone(), || FilmLookup::Undecodable), None, "junk is not a raw");
             if i == 0 {
                 first.clone_from(&key);
                 assert!(held(&first), "an undecodable file is remembered");
             }
             last = key;
-            if i % 256 == 0 {
-                assert!(size() <= MAX_KNOWN_FILM_INPUTS, "{} entries after {i} files", size());
-            }
+            assert!(size() <= cap, "{} entries after {i} files", size());
         }
-        assert!(size() <= MAX_KNOWN_FILM_INPUTS, "{} entries: more than the cap", size());
         assert!(!held(&first), "the first file was forgotten when the memo filled");
         assert!(held(&last), "the newest is kept");
+
+        // the real memo, as `film_inputs_of` fills it: never past its cap, whatever else is filling it
+        for i in 0..4u64 {
+            set_mtime(&path, t0 + std::time::Duration::from_secs(1_000_000 + i)).unwrap();
+            assert_eq!(film_inputs_of(&p, LoadOptions::default()), None, "junk is not a raw");
+            let n = known_film().lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+            assert!(n <= MAX_KNOWN_FILM_INPUTS, "{n} entries: more than the cap");
+        }
     }
 
     /// A tiny RGGB DNG whose as-shot white point is `xy` (the tag is stored as doubles, which, unlike the rationals the
