@@ -729,6 +729,65 @@ fn sidebar_section_param(command: &str, p: &Value) -> Result<crate::sidebar::Sid
     Ok(section)
 }
 
+/// The left panel that shows a sidebar section in Library's and Develop's column.
+fn sidebar_section_panel_id(section: crate::sidebar::SidebarSection) -> Option<crate::module::PanelId> {
+    use crate::module::PanelId;
+    use crate::sidebar::SidebarSection;
+    match section {
+        SidebarSection::Albums => Some(PanelId::Collections),
+        SidebarSection::Local => Some(PanelId::Local),
+        SidebarSection::ByDate => Some(PanelId::Dates),
+        SidebarSection::Folders => Some(PanelId::Folders),
+        SidebarSection::Keywords => None,
+    }
+}
+
+/// `view.sidebarSection` in a module whose left column is panels (Library, Develop): `None` leaves the command to
+/// the older layout; `Some` is its whole answer. The older layout is read only by Develop's My Photos panel, so while
+/// that is shown the command arranges its sections, as it always did. Otherwise a section with a panel in the column
+/// shows, hides or folds that panel (as `panel.show` and its header do), and one without is an error: nothing would
+/// read what it set.
+fn sidebar_section_panel(
+    app: &mut LccApp,
+    command: &str,
+    section: crate::sidebar::SidebarSection,
+    show: Option<bool>,
+    collapsed: Option<bool>,
+) -> Option<Result<Value, String>> {
+    use crate::module::{ModuleId, PanelId};
+    if !matches!(app.ui.module, ModuleId::Library | ModuleId::Develop) {
+        return None;
+    }
+    let left = crate::module::get(app.ui.module).left_panels();
+    if left.contains(&PanelId::Sources) && !app.ui.hidden_panels.contains(&PanelId::Sources) {
+        return None;
+    }
+    let Some(panel) = sidebar_section_panel_id(section).filter(|p| left.contains(p)) else {
+        let here: Vec<String> = left.iter().map(|p| p.key()).collect();
+        return Some(Err(format!(
+            "{command}: there is no `{}` section in this module's left column; use panel.show for one of its panels ({})",
+            section.id(),
+            here.join("|")
+        )));
+    };
+    let shown = !app.ui.hidden_panels.contains(&panel);
+    let show = show.or(if collapsed.is_none() { Some(!shown) } else { None });
+    if let Some(show) = show
+        && let Err(e) = app.run("panel.show", json!({"panel": panel.key(), "visible": show}))
+    {
+        return Some(Err(e));
+    }
+    if let Some(collapsed) = collapsed {
+        crate::panels::classic::set_open(app, panel, !collapsed);
+    }
+    Some(Ok(json!({
+        "section": section.id(),
+        "panel": panel.key(),
+        "show": !app.ui.hidden_panels.contains(&panel),
+        "collapsed": !crate::panels::classic::is_open(app, panel),
+    })))
+}
+
 /// An optional true / false parameter: absent or null is `None`, anything else is refused.
 fn bool_param(command: &str, p: &Value, key: &str) -> Result<Option<bool>, String> {
     match p.get(key) {
@@ -1083,6 +1142,11 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 Ok(args) => args,
                 Err(e) => return Some(Err(e)),
             };
+            // Library's and Develop's left column is made of panels: a section with one is that panel (the same
+            // `panel.show` and fold as its header), and one without is refused rather than set where nothing reads it
+            if let Some(refused) = sidebar_section_panel(app, id, section, show, collapsed) {
+                return Some(refused);
+            }
             let layout = &mut app.ui.sidebar;
             match (show, collapsed) {
                 (None, None) => layout.set_hidden(section, !layout.is_hidden(section)),
