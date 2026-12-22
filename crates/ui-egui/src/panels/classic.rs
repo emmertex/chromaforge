@@ -98,6 +98,7 @@ pub fn title(p: PanelId) -> &'static str {
     match p {
         PanelId::Navigator => "Navigator",
         PanelId::Catalog => "Catalog",
+        PanelId::Dates => "By Date",
         PanelId::Folders => "Folders",
         PanelId::Collections => "Collections",
         PanelId::Publish => "Publish Services",

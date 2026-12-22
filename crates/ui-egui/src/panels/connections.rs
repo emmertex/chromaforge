@@ -67,7 +67,7 @@ pub struct ImmichUi {
     thumbs: HashMap<String, Thumb>,
     thumb_rx: Option<Arc<Mutex<Vec<(String, Option<egui::ColorImage>)>>>>,
     fetch_tried: HashSet<u64>,
-    last_pump: f64,
+    pub(crate) last_pump: f64,
     last: Value,
     awaiting_connect: bool,
     passphrase: String,
@@ -358,6 +358,10 @@ fn confirm_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &s
 pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     versions_ui(app, ctx);
     answers_ui(app, ctx);
+    // (the link work acts on the catalog by itself: not while the launch open is still reading it; the two dialogs above are answers)
+    if !app.catalog_ready() {
+        return;
+    }
     let now = ctx.input(|i| i.time);
     if now - app.immich.last_pump < 0.2 {
         return;
