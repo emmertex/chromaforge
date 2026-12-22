@@ -362,3 +362,65 @@ fn assert_export_grade_matches_cpu(s: &lcc_develop::DevelopSettings) {
     }
     assert!(worst <= 1.0, "export grade vs CPU differ by {worst} 8-bit codes");
 }
+
+/// A movie takes no watermark, output sharpening, still size or photo metadata: the export says which of them it was
+/// written without, and says nothing when there was nothing to leave out.
+#[test]
+fn a_movie_says_what_of_the_export_it_was_written_without() {
+    let dir = scratch("notes");
+    let src = dir.join("clip.mp4");
+    make_clip(&src);
+    let mut s = Session::new();
+    let id = add_clip(&mut s, &src, (0.0, None));
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "copyright": "Me 2026", "creator": "Me"})).unwrap();
+    let mut n = 0;
+    let mut warnings = |s: &mut Session, params: serde_json::Value| -> Vec<String> {
+        n += 1;
+        let o = ExportOptions::from_params(&params).unwrap();
+        let files = export(s, &[id], &o, &dir.join(format!("out{n}")), &VideoHooks::default()).unwrap();
+        files[0]["warnings"].as_array().map(|a| a.iter().filter_map(|w| w.as_str().map(str::to_string)).collect()).unwrap_or_default()
+    };
+    let w = warnings(&mut s, json!({"watermark": "Me", "sharpen": "screen", "longEdge": 32}));
+    let all = w.join("\n");
+    assert!(all.contains("without the watermark, output sharpening, image size"), "{all}");
+    assert!(all.contains("movies are written without photo metadata") && all.contains("copyright") && all.contains("creator"), "{all}");
+    assert!(all.contains("clip.mp4"), "{all}");
+    // nothing asked that the movie lacks: a size that doesn't bite, one the movie has, and no metadata
+    for params in [
+        json!({"metadata": "none"}),
+        json!({"metadata": "none", "longEdge": 64}),
+        json!({"metadata": "none", "longEdge": 2048}),
+        json!({"metadata": "none", "longEdge": 32, "videoMaxSide": 32}),
+    ] {
+        let w = warnings(&mut s, params.clone());
+        assert!(w.is_empty(), "{params}: {w:?}");
+    }
+    // one pixel under the clip's long edge is a size the movie doesn't have
+    let w = warnings(&mut s, json!({"metadata": "none", "longEdge": 63}));
+    assert!(w.len() == 1 && w[0].contains("image size"), "{w:?}");
+}
+
+/// The Export preview of a clip is a still of it, sized as the movie is and without what a movie doesn't take; it used
+/// to fail with "there is no picture to preview" for every clip.
+#[test]
+fn a_clips_preview_is_a_still_of_the_movie() {
+    let dir = scratch("preview");
+    let src = dir.join("clip.mp4");
+    make_clip(&src);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    let mut preview = |params: serde_json::Value| {
+        let o = ExportOptions::from_params(&params).unwrap();
+        crate::export::prepare_preview(&mut s, id, &o).unwrap().preview_until(&|| false).unwrap().sdr
+    };
+    for format in ["jpeg", "tiff", "original"] {
+        let still = preview(json!({"format": format}));
+        assert_eq!((still.width, still.height), (W as usize, H as usize), "{format}");
+    }
+    let plain = preview(json!({}));
+    let marked = preview(json!({"watermark": "WATERMARK", "sharpen": "screen", "longEdge": 32}));
+    assert_eq!(plain, marked, "the movie takes none of these");
+    let small = preview(json!({"videoMaxSide": 32}));
+    assert_eq!((small.width, small.height), (32, 24));
+}

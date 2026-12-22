@@ -2909,3 +2909,150 @@ fn a_run_of_presets_builds_one_guard_over_the_library() {
     drop(prepared);
     assert_eq!(now, made + 1, "one guard for three presets and the photos prepared one by one");
 }
+
+/// A preset's size is one setting however it is spelled: a size of the caller's own replaces it. Before, a preset's
+/// `resize` object or `width`/`height` outranked the caller's `longEdge` (and the rest), and the export reported success
+/// at the preset's size.
+#[test]
+fn a_callers_size_replaces_a_presets_in_whatever_form_each_is() {
+    use crate::export::{Resize, ResizeMode as M};
+    let mut s = Session::new().with_fs();
+    let held = [
+        ("object", json!({"resize": {"mode": "longEdge", "value": 900, "height": 0}, "dontEnlarge": false})),
+        ("object alone", json!({"resize": {"mode": "longEdge", "value": 900, "dontEnlarge": false}})),
+        ("box", json!({"width": 900, "height": 700, "fit": "widthHeight", "dontEnlarge": false})),
+        ("width", json!({"width": 900, "dontEnlarge": false})),
+        ("long", json!({"longEdge": 900, "dontEnlarge": false})),
+    ];
+    for (name, params) in &held {
+        s.execute("export.savePreset", &json!({"name": name, "params": params})).unwrap();
+    }
+    let asked = [
+        (json!({"longEdge": 512}), M::LongEdge, 512.0),
+        (json!({"shortEdge": 300}), M::ShortEdge, 300.0),
+        (json!({"height": 200}), M::Height, 200.0),
+        (json!({"megapixels": 2.0}), M::Megapixels, 2.0),
+        (json!({"percent": 50}), M::Percent, 50.0),
+        (json!({"resize": {"mode": "shortEdge", "value": 77}}), M::ShortEdge, 77.0),
+    ];
+    let size = |s: &Session, preset: &str, own: &serde_json::Value| -> Option<Resize> {
+        let mut call = own.clone();
+        call["preset"] = json!(preset);
+        ExportOptions::from_params(&s.export_params(&call).unwrap()).unwrap().resize
+    };
+    for (preset, _) in &held {
+        for (own, mode, value) in &asked {
+            let r = size(&s, preset, own).unwrap_or_else(|| panic!("{preset} {own}: full size"));
+            assert_eq!((r.mode, r.value), (*mode, *value), "{preset} {own}");
+            // the preset's Don't Enlarge stays (a `resize` of the caller's own says its own: the default here)
+            if own.get("resize").is_none() {
+                assert!(!r.dont_enlarge, "{preset} {own}: the preset's Don't Enlarge");
+            }
+        }
+        // full size, asked
+        assert_eq!(size(&s, preset, &json!({"longEdge": 0})), None, "{preset}");
+        // `null` is not a size: the preset's stays
+        let kept = size(&s, preset, &json!({"longEdge": null, "resize": null})).unwrap();
+        assert_eq!(kept.value, 900.0, "{preset}");
+        // nor is a qualifier
+        assert_eq!(size(&s, preset, &json!({"quality": 50})).unwrap().value, 900.0, "{preset}");
+    }
+    // a preset's `fit` goes with its size: a width and height of the caller's own fit either way round
+    let r = size(&s, "box", &json!({"width": 640, "height": 480})).unwrap();
+    assert_eq!((r.mode, r.value, r.height), (M::Dimensions, 640.0, 480));
+}
+
+/// A watermark graphic that goes away (moved, its volume ejected) or is half written while a batch runs: every file
+/// still carries the mark the export was prepared with. Before, the later files were written without it and reported
+/// as successful.
+#[test]
+fn a_watermark_graphic_that_changes_during_a_batch_is_still_drawn() {
+    let (mut s, id, dir, _src, _) = library_with_jpeg("export-logo-gone");
+    let logo = dir.join("logo.png");
+    let red = lcc_raster::Rgba8::from_fn(16, 16, |_, _| [255, 0, 0, 255]);
+    let png = |img: &lcc_raster::Rgba8| crate::export::encode_image(img, &ExportOptions { format: ExportFormat::Png, ..Default::default() }).unwrap();
+    std::fs::write(&logo, png(&red)).unwrap();
+    let wm = crate::export::Watermark {
+        image: logo.to_string_lossy().into_owned(),
+        image_width: 0.5,
+        opacity: 1.0,
+        ..crate::export::Watermark::default()
+    };
+    let o = ExportOptions { format: ExportFormat::Png, watermark: Some(wm), ..Default::default() };
+    let reds = |bytes: &[u8]| {
+        let img = lcc_codecs::decode(bytes, Default::default()).unwrap().to_srgb8();
+        img.data.iter().filter(|p| p[0] > 240 && p[1] < 16 && p[2] < 16).count()
+    };
+    for (what, gone) in [("removed", true), ("half written", false)] {
+        std::fs::write(&logo, png(&red)).unwrap();
+        let items = crate::export::prepare_batch(&mut s, &[id, id], &o).unwrap();
+        if gone {
+            std::fs::remove_file(&logo).unwrap();
+        } else {
+            std::fs::write(&logo, b"\x89PNG\r\n\x1a\n").unwrap();
+        }
+        for item in items {
+            let e = item.run().unwrap();
+            assert!(reds(&e.bytes) > 100, "{what}: the file has its watermark");
+        }
+        // an export set up now is refused, as before
+        let err = crate::export::prepare_batch(&mut s, &[id], &o).err().unwrap_or_default();
+        assert!(err.contains("watermark graphic"), "{what}: {err}");
+    }
+}
+
+/// A lossy DNG holds the whole frame, so the size asked for is of the cropped picture inside it. Before, the whole
+/// frame was scaled to it and a crop came out smaller than asked.
+#[test]
+fn a_lossy_dng_gives_the_crop_the_size_asked_for() {
+    use crate::export::{DngCompression, Resize};
+    let (mut s, id, _dir) = library_of_one_file("Shot.dng", &synthetic_dng_with(None, Default::default()), "export-lossy-crop");
+    let written = |s: &mut Session, long: u32| {
+        let o = ExportOptions {
+            format: ExportFormat::Dng,
+            dng_compression: DngCompression::Lossy,
+            resize: Some(Resize::long_edge(long)),
+            ..Default::default()
+        };
+        let e = export_photo(s, id, &o, 1).unwrap();
+        let back = lcc_raw::decode(&e.bytes).expect("our DNG decodes");
+        (back.width, back.height)
+    };
+    // uncropped: the frame is the picture (32 x 24), one below, at and above its size
+    assert_eq!(written(&mut s, 16), (16, 12));
+    assert_eq!(written(&mut s, 32), (32, 24));
+    assert_eq!(written(&mut s, 33), (32, 24), "never enlarged");
+    // the left half: 16 x 24, long edge 24
+    let mut d = (*s.develop_of(id).unwrap()).clone();
+    d.crop.geometry.rect = lcc_geom::Rect { x0: 0.0, y0: 0.0, x1: 0.5, y1: 1.0 };
+    s.catalog.apply(lcc_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "Crop".into(), edited: None }).unwrap();
+    assert_eq!(written(&mut s, 12), (16, 12), "half the crop's size is half the frame's");
+    assert_eq!(written(&mut s, 24), (32, 24), "the crop's own size: the whole frame");
+}
+
+/// A PSD with a side past the format's 30,000 px is refused before the photo is rendered, as a WebP past its limit is.
+#[test]
+fn a_psd_larger_than_the_format_takes_is_refused_before_it_renders() {
+    let wide =
+        crate::export::encode_image(&lcc_raster::Rgba8::new(64, 8), &ExportOptions { format: ExportFormat::Png, ..Default::default() }).unwrap();
+    let (mut s, id, _dir) = library_of_one_file("Wide.png", &wide, "export-psd-limit");
+    let o = |long: u32| ExportOptions {
+        format: ExportFormat::Psd,
+        resize: Some(crate::export::Resize { dont_enlarge: false, ..crate::export::Resize::long_edge(long) }),
+        ..Default::default()
+    };
+    let why = crate::export::prepare_export(&mut s, id, &o(30_001), 1).err().unwrap_or_default();
+    assert!(why.contains("Wide.png") && why.contains("PSD files are at most 30000") && why.contains("30001 × "), "{why:?}");
+    assert!(crate::export::prepare_export(&mut s, id, &o(30_000), 1).is_ok(), "at the limit");
+    assert!(crate::export::prepare_export(&mut s, id, &o(29_999), 1).is_ok(), "below it");
+}
+
+/// A naming template that is empty or blank names the file after the photo.
+#[test]
+fn a_blank_naming_template_keeps_the_photos_name() {
+    let (mut s, id, _dir, _src, _) = library_with_jpeg("export-blank-naming");
+    for naming in ["", "   "] {
+        let o = ExportOptions { naming: naming.into(), ..Default::default() };
+        assert_eq!(export_photo(&mut s, id, &o, 1).unwrap().file_name, "IMG_1.jpg", "{naming:?}");
+    }
+}

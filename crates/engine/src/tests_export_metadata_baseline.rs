@@ -676,7 +676,8 @@ pub(crate) fn group_fields(g: G) -> [&'static [&'static str]; 3] {
             &["Xmp.dc:rights", "Xmp.xmpRights:Marked", "Xmp.xmpRights:UsageTerms", "Xmp.xmpRights:WebStatement"],
             &["Exr.owner"],
         ],
-        G::Creator => [&["Exif.IFD0.Artist"], &["Xmp.dc:creator"], &[]],
+        // (OpenEXR's `owner` is the creator's when no copyright notice takes it)
+        G::Creator => [&["Exif.IFD0.Artist"], &["Xmp.dc:creator"], &["Exr.owner"]],
         G::CreatorContact => [&[], CONTACT_XMP, &[]],
         G::Gps => [GPS_EXIF, &["Xmp.exif:GPSLatitude", "Xmp.exif:GPSLongitude"], &["Exr.latitude", "Exr.longitude"]],
         G::PlaceNames => [&[], PLACE_XMP, &[]],

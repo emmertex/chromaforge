@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd};
-use crate::export::{ExportPreset, builtin_presets};
+use crate::export::{ExportOptions, ExportPreset, SIZE_PARAMS, builtin_presets};
 use crate::{Result, Session};
 
 impl Session {
@@ -15,8 +15,8 @@ impl Session {
     }
 
     /// `app.export` params with a named `preset` expanded: the preset's params, overridden by the
-    /// call's own (`preset` itself removed; a `null` keeps the preset's value). Unknown preset
-    /// names are an error.
+    /// call's own (`preset` itself removed; a `null` keeps the preset's value). A size of the call's
+    /// own replaces the preset's size whole. Unknown preset names are an error.
     pub fn export_params(&self, p: &Value) -> std::result::Result<Value, String> {
         self.export_params_or(p, crate::export::ExportFormat::default())
     }
@@ -36,6 +36,16 @@ impl Session {
             // a single-file export (`path`) says where itself
             if own.get("path").is_some_and(|v| !v.is_null()) {
                 o.remove("dir");
+            }
+            // a size is one setting spelled several ways, and `from_json` ranks them: the preset's `resize` or
+            // `width` would beat the caller's `longEdge`. Don't Enlarge stays the preset's (also the one a
+            // `resize` object holds)
+            if ExportOptions::has_size_param(p) {
+                let dont_enlarge = o.get("resize").and_then(|r| r.get("dontEnlarge")).cloned();
+                o.retain(|k, _| !SIZE_PARAMS.contains(&k.as_str()) && k != "fit");
+                if let Some(d) = dont_enlarge {
+                    o.entry("dontEnlarge").or_insert(d);
+                }
             }
             // a choice of the caller's own replaces a custom preset's selection with it
             if own.get("metadata").is_some_and(|v| !v.is_null()) && own.get("metadataFields").is_none_or(Value::is_null) {

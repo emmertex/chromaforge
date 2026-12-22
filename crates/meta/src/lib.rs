@@ -80,6 +80,13 @@ pub struct Gps {
     pub altitude: Option<f64>,
 }
 
+impl Gps {
+    /// Whether the latitude and longitude are a place on the globe (numbers within ±90 and ±180): what is written into a file.
+    pub fn on_globe(&self) -> bool {
+        self.latitude.abs() <= 90.0 && self.longitude.abs() <= 180.0
+    }
+}
+
 /// Exif `Flash` value decoded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Flash {

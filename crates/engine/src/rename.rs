@@ -523,6 +523,9 @@ pub fn token_help_json() -> serde_json::Value {
     })
 }
 
+/// The stem of a file whose template and original name both clean to nothing.
+pub(crate) const FALLBACK_STEM: &str = "photo";
+
 /// Expand `template` for `p` (sequence number `seq`) into a file name with `p`'s extension.
 pub fn expand(template: &str, p: &Photo, seq: usize) -> String {
     let (stem, ext) = split_ext(&p.file_name);
@@ -540,7 +543,7 @@ pub fn expand(template: &str, p: &Photo, seq: usize) -> String {
     // a name over the file system's limit fails at write time; the cut one is what the plan shows
     stem_out = cap_stem_bytes(stem_out, ext.len()).0;
     if stem_out.is_empty() {
-        stem_out = "photo".into();
+        stem_out = FALLBACK_STEM.into();
     }
     if ext.is_empty() { stem_out } else { format!("{stem_out}.{ext}") }
 }

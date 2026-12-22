@@ -411,6 +411,29 @@ fn the_dialogs_groups_of_a_choice_and_of_a_format_follow_the_field_lists() {
     }
 }
 
+/// The dialog's "can't hold" note against what is written: OpenEXR and AVIF hold a group exactly when a selection of
+/// that group alone puts something of the photo into the header or the Exif block. (The app's name and the develop
+/// settings are no part of the photo's record.)
+#[test]
+fn a_format_holds_a_group_exactly_when_its_writer_writes_it() {
+    let f = fixture("custom-held-by");
+    let photo = f.s.catalog.photo(f.rich).unwrap();
+    let empty = lcc_meta::Metadata::default();
+    for (g, _) in GROUPS {
+        let g = MetadataGroup::parse(key(g)).unwrap();
+        if matches!(g, MetadataGroup::Software | MetadataGroup::DevelopSettings) {
+            continue;
+        }
+        let o = ExportOptions { metadata: crate::export::MetadataPolicy::Custom, metadata_fields: MetadataFields::of(&[g]), ..Default::default() };
+        let written = crate::export::custom_metadata(photo, &f.s.catalog, &o);
+        assert_ne!(written, empty, "{g:?}: the fixture states it");
+        let exr = lcc_meta::exr_carries(&written) != empty;
+        assert_eq!(g.held_by(crate::export::ExportFormat::Exr), exr, "{g:?} in OpenEXR");
+        let exif = lcc_meta::write_exif(&written).unwrap() != lcc_meta::write_exif(&empty).unwrap();
+        assert_eq!(g.held_by(crate::export::ExportFormat::Avif), exif, "{g:?} in AVIF");
+    }
+}
+
 /// Every part of an HDR file but its Exif and XMP, in file order: the encoded image data, the gain map image with its
 /// parameters, the colour records, the structure. Only what says where a part sits is taken out, as it moves with the
 /// metadata's length: a JPEG's MPF size of the first image and offset of the second, an AVIF's item offsets (`iloc`,

@@ -4223,7 +4223,15 @@ pub(crate) fn export_dialog_params(
         lcc_engine::export::ExportOptions { resize: (!full_size).then_some(*resize), limit_kb: (limit_kb > 0).then_some(limit_kb), ..opts.clone() };
     // (a custom choice goes out with the switches off, as its selection without the groups they take out)
     crate::panels::export_metadata::without_switches(&mut o);
-    o.to_json()
+    let mut params = o.to_json();
+    // Image Sizing is hidden for an original and a DNG, whose note says size doesn't apply: the hidden value is not
+    // sent (a lossy DNG would be scaled to it)
+    if !opts.format.is_rendered()
+        && let Some(p) = params.as_object_mut()
+    {
+        p.retain(|k, _| !lcc_engine::export::SIZE_PARAMS.contains(&k.as_str()));
+    }
+    params
 }
 
 /// The Export dialog's fields, borrowed from [`Dialog::Export`].

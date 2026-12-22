@@ -138,6 +138,9 @@ impl ExrPrimaries {
 }
 
 impl ExportFormat {
+    /// The name of each format for a message that lists them: every one [`Self::parse`] reads under its own name.
+    pub const NAMES: &'static [&'static str] = &["jpeg", "png", "tiff", "psd", "webp", "avif", "jxl", "exr", "dng", "renderedDng", "original"];
+
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s.to_ascii_lowercase().as_str() {
             "jpeg" | "jpg" => Self::Jpeg,
@@ -298,6 +301,18 @@ pub enum ResizeMode {
     Megapixels,
     /// `value` = percent of the full size.
     Percent,
+}
+
+impl ResizeMode {
+    /// Whether `value` is a number of pixels (else of megapixels or percent).
+    fn counts_pixels(self) -> bool {
+        !matches!(self, Self::Megapixels | Self::Percent)
+    }
+
+    /// Whether the size is a box: `value` by [`Resize::height`].
+    fn is_box(self) -> bool {
+        matches!(self, Self::WidthHeight | Self::Dimensions)
+    }
 }
 
 /// Output size: a mode, its value(s) and whether smaller photos are left at their own size.
@@ -611,6 +626,11 @@ pub struct Watermark {
     /// The colour space the photo is in (set by the encoder; the graphic is converted into it).
     #[serde(skip)]
     pub target: Option<OutputSpace>,
+    /// The graphic as an export read it when it was prepared ([`check_watermark_graphic`]): drawn instead of reading
+    /// [`Self::image`] again, so a file moved, ejected or being saved again during a batch can't leave the later files
+    /// without the mark. `None` outside an export (a preview of the watermark, a slideshow).
+    #[serde(skip)]
+    pub logo: Option<std::sync::Arc<Rgba8>>,
 }
 
 impl Default for Watermark {
@@ -629,6 +649,7 @@ impl Default for Watermark {
             image: String::new(),
             image_width: 0.2,
             target: None,
+            logo: None,
         }
     }
 }
@@ -850,12 +871,13 @@ fn read_watermark_logo(path: &str) -> Result<std::sync::Arc<Rgba8>, String> {
     Ok(img)
 }
 
-/// An export whose watermark is a graphic that can't be read is refused before anything is rendered or written: the
-/// files would otherwise go out without the watermark the user chose (a logo moved or renamed, a preset made on another
-/// computer, an imported `.lcexport` naming a path that isn't here).
-pub(crate) fn check_watermark_graphic(o: &ExportOptions) -> Result<(), String> {
-    let Some(path) = o.watermark.as_ref().map(|w| w.image.trim()).filter(|p| !p.is_empty()) else { return Ok(()) };
-    read_watermark_logo(path).map(|_| ()).map_err(|why| {
+/// The graphic of `o`'s watermark (`None`: no watermark, or a text one). An export whose graphic can't be read is
+/// refused before anything is rendered or written: the files would otherwise go out without the watermark the user
+/// chose (a logo moved or renamed, a preset made on another computer, an imported `.lcexport` naming a path that isn't
+/// here). The export draws the graphic returned here ([`Watermark::logo`]) and never reads the file again.
+pub(crate) fn check_watermark_graphic(o: &ExportOptions) -> Result<Option<std::sync::Arc<Rgba8>>, String> {
+    let Some(path) = o.watermark.as_ref().map(|w| w.image.trim()).filter(|p| !p.is_empty()) else { return Ok(None) };
+    read_watermark_logo(path).map(Some).map_err(|why| {
         format!("the watermark graphic can't be used ({why}); choose it again in the watermark settings, or turn the watermark off, and export again")
     })
 }
@@ -902,7 +924,8 @@ fn read_graphic_within(path: &str, max_pixels: u64, max_bytes: u64) -> Result<Rg
 /// Runs a graphic's decode so a decoder that panics on a hostile file is an error for the asker (layout image,
 /// watermark logo: both via [`read_graphic`]), not an unwind. Where panics abort (web build) there is nothing to catch.
 fn guarded_decode<T>(path: &str, decode: impl FnOnce() -> Result<T, String> + std::panic::UnwindSafe) -> Result<T, String> {
-    std::panic::catch_unwind(decode).unwrap_or_else(|_| Err(format!("can't decode {path}: the decoder failed on this file")))
+    // (the guard logs the panic and keeps its message in the error)
+    crate::guard::catch(&format!("can't decode {path}: the decoder"), decode).and_then(|r| r)
 }
 
 /// The scaled logos [`scaled_logo`] keeps: the most it holds, and the most pixels one of them may have (16 MB each, 64 MB in all).
@@ -947,7 +970,7 @@ fn scaled_logo(logo: &std::sync::Arc<Rgba8>, lw: usize, lh: usize) -> std::sync:
 /// The graphic watermark: scaled (premultiplied, so transparent edges stay clean) to
 /// `image_width` of the photo, placed like the text, blended with its alpha × opacity.
 fn logo_coverage(width: usize, height: usize, wm: &Watermark, mut blend_px: impl FnMut(usize, usize, f32, [u8; 3])) {
-    let Some(logo) = watermark_logo(wm.image.trim()) else {
+    let Some(logo) = wm.logo.clone().or_else(|| watermark_logo(wm.image.trim())) else {
         log::warn!("watermark: can't read {}", wm.image);
         return;
     };
@@ -1128,8 +1151,9 @@ impl MetadataGroup {
         g
     }
 
-    /// Whether a file of `format` holds any of this group: AVIF only what Exif holds, OpenEXR only its standard
-    /// attributes, the develop settings only a DNG of the raw data. An Original holds none (it refuses a selection).
+    /// Whether a file of `format` can hold any of this group: AVIF only what Exif holds, OpenEXR only its standard
+    /// attributes (the creator as `owner`, when no copyright notice takes it: [`lcc_meta::exr_carries`]), the develop
+    /// settings only a DNG of the raw data. An Original holds none (it refuses a selection).
     pub fn held_by(self, format: ExportFormat) -> bool {
         use ExportFormat as F;
         match (self, format) {
@@ -1138,7 +1162,7 @@ impl MetadataGroup {
             (Self::CreatorContact | Self::PlaceNames | Self::Categories | Self::Keywords | Self::PersonKeywords | Self::Rating, F::Avif | F::Exr) => {
                 false
             }
-            (Self::Creator | Self::Camera, F::Exr) => false,
+            (Self::Camera, F::Exr) => false,
             _ => true,
         }
     }
@@ -1151,6 +1175,10 @@ pub const ORIGINAL_CUSTOM: &str =
 /// The neutral `UniqueCameraModel` of a Render to DNG under a custom selection that doesn't name the camera (or whose
 /// source names none): no camera, and not the app.
 pub const NEUTRAL_CAMERA_MODEL: &str = "Rendered DNG";
+
+/// The most keys a `metadataFields` list may hold, and the longest of them in bytes.
+const MAX_METADATA_FIELDS: usize = 64;
+const MAX_METADATA_FIELD_BYTES: usize = 64;
 
 /// The groups of a custom metadata selection, and the keys a newer version wrote that this one doesn't know: those are
 /// kept (a preset opened and saved here keeps them) and never exported.
@@ -1170,13 +1198,20 @@ impl MetadataFields {
     }
 
     /// Read leniently (stored settings): a list of keys; anything else is no group, an item that is not a string is
-    /// dropped, an unknown key is kept as it is.
+    /// dropped, an unknown key is kept as it is, within the limits [`ExportOptions::validate`] holds a caller to
+    /// ([`MAX_METADATA_FIELDS`] keys of up to [`MAX_METADATA_FIELD_BYTES`] bytes; what is past them is dropped).
     pub fn from_json(v: Option<&serde_json::Value>) -> Self {
         let mut out = Self::default();
         for key in v.and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str) {
             match MetadataGroup::parse(key) {
                 Some(g) => drop(out.groups.insert(g)),
-                None if !out.unknown.iter().any(|u| u == key) => out.unknown.push(key.to_string()),
+                None if out.unknown.len() < MAX_METADATA_FIELDS
+                    && !key.is_empty()
+                    && key.len() <= MAX_METADATA_FIELD_BYTES
+                    && !out.unknown.iter().any(|u| u == key) =>
+                {
+                    out.unknown.push(key.to_string())
+                }
                 None => {}
             }
         }
@@ -1405,6 +1440,11 @@ pub fn is_plugin_destination(v: &serde_json::Value) -> bool {
         && v.get("destination").is_some_and(serde_json::Value::is_string)
         && v.get("args").is_none_or(|a| a.is_object() || a.is_null())
 }
+
+/// The params that name an output size ([`ExportOptions::from_json`] reads one form of them, a `resize` object before
+/// `width`/`height` before the rest): a caller who gives any replaces a preset's size, whichever form each used.
+/// (`fit` and `dontEnlarge` qualify a size; they name none.)
+pub const SIZE_PARAMS: &[&str] = &["resize", "longEdge", "shortEdge", "width", "height", "megapixels", "percent"];
 
 /// The export option params [`ExportOptions::from_json`] reads (and [`ExportOptions::to_json`] writes).
 pub const OPTION_PARAMS: &[&str] = &[
@@ -1678,7 +1718,7 @@ impl ExportOptions {
             match k.as_str() {
                 "format" => {
                     if ExportFormat::parse(string(cmd, k, v)?).is_none() {
-                        return Err(bad(format!("`{k}` must be one of jpeg|png|tiff|webp|avif|jxl|exr|dng|original")));
+                        return Err(bad(format!("`{k}` must be one of {}", ExportFormat::NAMES.join("|"))));
                     }
                 }
                 "quality" | "videoQuality" => {
@@ -1705,7 +1745,14 @@ impl ExportOptions {
                         return Err(bad(format!("`{k}` must be 8, 10, 16 or 32")));
                     }
                 }
-                "longEdge" | "shortEdge" | "width" | "height" | "megapixels" | "percent" => {
+                "longEdge" | "shortEdge" | "width" | "height" => {
+                    let n = num(k, v, RESIZE_VALUE_RANGE.0, RESIZE_VALUE_RANGE.1)?;
+                    // under a pixel would be rounded to a 1 px file (or a box 0 px high)
+                    if n > 0.0 && n < 1.0 {
+                        return Err(bad(format!("`{k}` must be 0 (full size) or at least 1 pixel")));
+                    }
+                }
+                "megapixels" | "percent" => {
                     num(k, v, RESIZE_VALUE_RANGE.0, RESIZE_VALUE_RANGE.1)?;
                 }
                 "fit" => parses(k, v, |s| fit_bounds_each_edge(s).is_some(), &["dimensions", "widthHeight"])?,
@@ -1714,7 +1761,16 @@ impl ExportOptions {
                     if let Some(x) = r.keys().find(|x| !matches!(x.as_str(), "mode" | "value" | "height" | "dontEnlarge")) {
                         return Err(bad(unknown_key("resize key", x, &["mode", "value", "height", "dontEnlarge"])));
                     }
-                    serde_json::from_value::<Resize>(v.clone()).map_err(|e| bad(format!("`{k}`: {e}")))?;
+                    let size = serde_json::from_value::<Resize>(v.clone()).map_err(|e| bad(format!("`{k}`: {e}")))?;
+                    // a key left out takes `Resize`'s default, 2048 whatever the mode: not what was asked
+                    let Some(value) = r.get("value") else { return Err(bad(format!("`{k}` needs `value` (0 = full size)"))) };
+                    let value = num("resize.value", value, RESIZE_VALUE_RANGE.0, RESIZE_VALUE_RANGE.1)?;
+                    if size.mode.counts_pixels() && value > 0.0 && value < 1.0 {
+                        return Err(bad("`resize.value` must be 0 (full size) or at least 1 pixel".into()));
+                    }
+                    if size.mode.is_box() && value > 0.0 && (!r.contains_key("height") || size.height < 1) {
+                        return Err(bad("`resize` of a width by height needs `height`, at least 1 pixel".into()));
+                    }
                 }
                 "dontEnlarge" | "removeLocation" | "removePersonInfo" | "background" | "hdr" | "jxlLossless" | "webpLossless" | "jxlProgressive" => {
                     boolean(k, v)?;
@@ -1766,10 +1822,12 @@ impl ExportOptions {
                 )?,
                 "metadataFields" => {
                     // keys this version doesn't know are kept and never exported (a newer version's, or misspelt: the export says so)
-                    let ok =
-                        v.as_array().is_some_and(|a| a.len() <= 64 && a.iter().all(|s| s.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 64)));
+                    let ok = v.as_array().is_some_and(|a| {
+                        a.len() <= MAX_METADATA_FIELDS
+                            && a.iter().all(|s| s.as_str().is_some_and(|s| !s.is_empty() && s.len() <= MAX_METADATA_FIELD_BYTES))
+                    });
                     if !ok {
-                        return Err(bad(format!("`{k}` must be a list of metadata groups (up to 64 names)")));
+                        return Err(bad(format!("`{k}` must be a list of metadata groups (up to {MAX_METADATA_FIELDS} names)")));
                     }
                 }
                 "colorSpace" => {
@@ -2035,9 +2093,9 @@ impl ExportOptions {
         v
     }
 
-    /// Whether `p` names an output size (any of the size params, even 0 = full size).
+    /// Whether `p` names an output size (any of [`SIZE_PARAMS`], even 0 = full size; `null` is "not given").
     pub fn has_size_param(p: &serde_json::Value) -> bool {
-        ["resize", "longEdge", "shortEdge", "width", "height", "megapixels", "percent"].iter().any(|k| p.get(k).is_some())
+        SIZE_PARAMS.iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()))
     }
 
     /// The size params of [`ExportOptions::from_json`] for `resize` (`{}` = full size).
@@ -2176,6 +2234,10 @@ impl ExportOptions {
         if name.trim().is_empty() {
             // every token came out empty (no title, no capture time…): keep the original name
             name = portable_stem(stem);
+        }
+        if name.is_empty() {
+            // nothing of that name is left either (`..jpg`): never a hidden `.jpg`
+            name = crate::rename::FALLBACK_STEM.into();
         }
         let out_ext = if self.format == ExportFormat::Original { ext } else { self.format.extension() };
         let (name, cut) = crate::rename::cap_stem_bytes(name, out_ext.len());
@@ -2933,7 +2995,7 @@ fn encode_deep_with_alpha(
 /// (seconds, UTC = local + offset), the position, and the exposure time, f-number and ISO.
 fn exr_metadata(meta: &Metadata) -> lcc_codecs::ExrMetadata {
     let m = lcc_meta::exr_carries(meta);
-    let date = m.capture_time.map(|t| format!("{:04}:{:02}:{:02} {:02}:{:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second));
+    let date = m.capture_time.map(|t| t.to_exif());
     lcc_codecs::ExrMetadata {
         owner: m.copyright.or(m.artist),
         comments: m.caption,
@@ -3392,11 +3454,25 @@ impl Exported {
 /// The largest movie [`Exported::contents`] reads into memory (a publish upload holds the whole file).
 pub const MAX_MOVIE_IN_MEMORY: u64 = 2 << 30;
 
+/// Photo `p` as developed (cropped) at full resolution, in whole pixels: a crop's float noise (5999.999… for 6000)
+/// must not decide a half-pixel tie.
+fn developed_size(p: &lcc_catalog::Photo) -> (f64, f64) {
+    let (w, h) = lcc_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, crate::media::render_lens(p));
+    (w.round().max(1.0), h.round().max(1.0))
+}
+
+/// The long edge a lossy DNG of `p` is scaled to under `resize`. The DNG holds the whole frame (the crop travels in its
+/// XMP), so the frame is scaled by what the size asks of the cropped picture: the crop then comes out at that size.
+fn lossy_long_edge(p: &lcc_catalog::Photo, resize: &Resize) -> u32 {
+    let (w, h) = developed_size(p);
+    let frame = f64::from(p.width.max(p.height).max(1));
+    // (saturating: a float cast clamps at the ends, and the scale is finite)
+    ((frame * resize.scale(w, h)).round() as u32).max(1)
+}
+
 /// Output size of photo `p` under `o` (its cropped full size when `o.resize` is `None`).
 pub fn output_size(p: &lcc_catalog::Photo, o: &ExportOptions) -> (usize, usize) {
-    let (w, h) = lcc_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, crate::media::render_lens(p));
-    // whole pixels first: a crop's float noise (5999.999… for 6000) must not decide a half-pixel tie
-    let (w, h) = (w.round().max(1.0), h.round().max(1.0));
+    let (w, h) = developed_size(p);
     match &o.resize {
         Some(r) => r.apply(w, h),
         None => (w as usize, h as usize),
@@ -3581,6 +3657,10 @@ fn prepare_as(
             file_name: file_name.clone(),
             hooks: Default::default(),
         };
+        // a movie takes neither these choices nor any photo metadata: said, or a batch writes unmarked, bare movies
+        // beside marked stills and reports success
+        notes.extend(movie_ignored_note(o, p, &file_name));
+        notes.extend(movie_metadata_note(o, p, &session.catalog, &file_name));
         // a decoded frame, its graded copy and the pipeline's planes, plus the encoder's frames
         let weight = px.saturating_mul(96);
         return Ok(PreparedExport {
@@ -3609,16 +3689,16 @@ fn prepare_as(
     };
     let (full_px, long) = ((p.width as usize).saturating_mul(p.height as usize), p.width.max(p.height) as usize);
     let (work, weight) = if o.format.is_rendered() {
-        check_watermark_graphic(o)?;
+        let logo = check_watermark_graphic(o)?;
         let (w, h) = output_size(p, o);
-        let (nw, nh) = lcc_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, crate::media::render_lens(p));
-        let native_px = (nw.round().max(1.0) * nh.round().max(1.0)) as usize;
+        let (nw, nh) = developed_size(p);
+        let native_px = (nw * nh) as usize;
         let label = p.file_name.clone();
-        if o.resize.as_ref().is_some_and(|r| r.cut_by_limits(nw.round().max(1.0), nh.round().max(1.0))) {
+        if o.resize.as_ref().is_some_and(|r| r.cut_by_limits(nw, nh)) {
             notes.push(size_cut_warning(&label, (w, h)));
         }
-        // a WebP side past the format's limit fails after the whole render: refuse before it (FX-226)
-        if let Some(why) = webp_size_refusal(o, (w, h)) {
+        // a side past the format's limit fails after the whole render: refuse before it (FX-226)
+        if let Some(why) = side_limit_refusal(o, (w, h)) {
             return Err(format!("{label}: {why}"));
         }
         let meta = export_metadata(p, &session.catalog, o);
@@ -3644,7 +3724,11 @@ fn prepare_as(
         // stages the two renders share
         let weight = if gain_map { weight.saturating_add(w.saturating_mul(h).saturating_mul(GAIN_MAP_BYTES_PER_PX)) } else { weight };
         let src_px = source_px(full_px, long, job.level);
-        (Work::Render(Box::new(RenderWork { job, hdr_job, sdr_job: None, meta, opts: o.clone(), src_px, preview_scale: 1.0 })), weight)
+        let mut opts = o.clone();
+        if let Some(wm) = &mut opts.watermark {
+            wm.logo = logo;
+        }
+        (Work::Render(Box::new(RenderWork { job, hdr_job, sdr_job: None, meta, opts, src_px, preview_scale: 1.0 })), weight)
     } else {
         let lcc_catalog::Source::File { path } = &p.source else {
             return Err(format!("{} is a generated demo photo: it has no original file to export", p.file_name));
@@ -3670,10 +3754,7 @@ fn prepare_as(
             packet: crate::sidecar::export_packet(p, &session.catalog, o),
             dng,
             quality: o.quality,
-            lossy_edge: o.resize.is_some().then(|| {
-                let (w, h) = output_size(p, o);
-                u32::try_from(w.max(h)).unwrap_or(u32::MAX)
-            }),
+            lossy_edge: o.resize.as_ref().map(|r| lossy_long_edge(p, r)),
             remove_location: removes_location(p, &session.catalog, o),
             gps_cleared: p.meta.gps_removed.is_some(),
             private_places: session.catalog.saved_locations().filter(|l| l.private).cloned().collect(),
@@ -3720,6 +3801,38 @@ fn export_name(o: &ExportOptions, p: &lcc_catalog::Photo, catalog: &lcc_catalog:
         name = format!("{stem}.{}", o.video_format.extension());
     }
     (name, notes)
+}
+
+/// The warning for the choices of `o` that the movie `name` of clip `p` was written without: the movie is graded and
+/// framed like the clip and sized by `videoMaxSide` alone. A size counts when it isn't the one the movie has.
+fn movie_ignored_note(o: &ExportOptions, p: &lcc_catalog::Photo, name: &str) -> Option<String> {
+    let mut ignored: Vec<&str> = Vec::new();
+    if o.watermark.is_some() {
+        ignored.push("watermark");
+    }
+    if o.sharpen != SharpenFor::None {
+        ignored.push("output sharpening");
+    }
+    if o.resize.is_some() {
+        let (w, h) = developed_size(p);
+        let movie = o.video_max_side.map_or(w.max(h), |m| w.max(h).min(f64::from(m)));
+        let (sw, sh) = output_size(p, o);
+        if sw.max(sh) as f64 != movie {
+            ignored.push("image size (a movie's is set under Video)");
+        }
+    }
+    (!ignored.is_empty()).then(|| format!("{name}: a video clip is exported as a movie, so it was written without the {}", ignored.join(", ")))
+}
+
+/// The warning for the photo metadata `o` would have written that the movie `name` of clip `p` holds none of.
+fn movie_metadata_note(o: &ExportOptions, p: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog, name: &str) -> Option<String> {
+    let left = lcc_meta::metadata_fields(&export_metadata(p, catalog, o)?);
+    (!left.is_empty()).then(|| {
+        format!(
+            "{name}: movies are written without photo metadata, so it was written without its {}; export the clip as Original files to keep them in its XMP sidecar",
+            left.join(", ")
+        )
+    })
 }
 
 /// The warning for an Original export under Remove Person Info: its own embedded data is not touched.
@@ -3780,16 +3893,17 @@ fn original_folder(source: &lcc_catalog::Source) -> Option<String> {
     (!dir.is_empty()).then_some(dir)
 }
 
-/// Why a WebP export (`o`) of `out` pixels can't be written, if it can't: a side past the format's limit
-/// (16,383 px for lossy WebP, 16,384 for lossless). Other formats have none here.
-fn webp_size_refusal(o: &ExportOptions, out: (usize, usize)) -> Option<String> {
-    if o.format != ExportFormat::Webp {
-        return None;
-    }
-    let max = lcc_codecs::webp_max_side(o.webp_lossy());
+/// Why an export (`o`) of `out` pixels can't be written, if it can't: a side past the format's limit (16,383 px for
+/// lossy WebP, 16,384 for lossless, 30,000 for PSD). The other formats take any size an export can be.
+fn side_limit_refusal(o: &ExportOptions, out: (usize, usize)) -> Option<String> {
+    let (format, max) = match o.format {
+        ExportFormat::Webp => ("WebP", lcc_codecs::webp_max_side(o.webp_lossy())),
+        ExportFormat::Psd => ("PSD", lcc_codecs::PSD_MAX_SIDE),
+        _ => return None,
+    };
     (out.0.max(out.1) > max as usize).then(|| {
         format!(
-            "WebP files are at most {max} pixels a side and this export would be {} × {}; choose a smaller size (Resize to) or another format",
+            "{format} files are at most {max} pixels a side and this export would be {} × {}; choose a smaller size (Resize to) or another format",
             out.0, out.1
         )
     })
@@ -3982,12 +4096,28 @@ pub const PREVIEW_LONG_EDGE: u32 = 4096;
 
 /// The export of photo `id` for a preview of what it writes ([`PreparedExport::preview_until`]),
 /// through the export's own rendering: where the format has no render of its own ([`ExportFormat::Original`],
-/// [`ExportFormat::Dng`], a video clip), the photo as developed, as a JPEG would be.
+/// [`ExportFormat::Dng`], a video clip), the photo as developed, as a JPEG would be. A clip's is a still of its poster
+/// frame without what a movie doesn't take ([`movie_ignored_note`]), sized as the movie is.
 pub fn prepare_preview(session: &mut crate::Session, id: lcc_catalog::PhotoId, o: &ExportOptions) -> Result<PreparedExport, String> {
     let developed;
     let capped;
     // the preview's size over the file's: 1 unless the preview is made smaller than the file (FX-228)
     let mut preview_scale = 1.0f32;
+    let movie_still;
+    let o = if o.format.is_rendered() && session.catalog.photo(id).is_some_and(|p| p.video.is_some()) {
+        movie_still = ExportOptions {
+            format: ExportFormat::Jpeg,
+            hdr: false,
+            color_space: OutputSpace::Srgb,
+            watermark: None,
+            sharpen: SharpenFor::None,
+            resize: o.video_max_side.map(Resize::long_edge),
+            ..o.clone()
+        };
+        &movie_still
+    } else {
+        o
+    };
     let edge = usize::try_from(PREVIEW_LONG_EDGE).unwrap_or(usize::MAX);
     let too_big =
         if o.format.is_rendered() { session.catalog.photo(id).map(|p| output_size(p, o)).filter(|(w, h)| (*w).max(*h) > edge) } else { None };
@@ -4006,7 +4136,7 @@ pub fn prepare_preview(session: &mut crate::Session, id: lcc_catalog::PhotoId, o
     };
     // (a preview writes nothing: it takes no guard over the library's originals, which the UI thread would build for
     // every refresh, FX-231)
-    let mut prepared = prepare_guarded(session, id, o, 1, std::sync::Arc::new(crate::originals::OriginalGuard::default()))?;
+    let mut prepared = prepare_as(session, id, o, 1, std::sync::Arc::new(crate::originals::OriginalGuard::default()), false)?;
     prepared.set_preview_scale(preview_scale);
     // a PQ or float HDR file renders in HDR only: its SDR rendition is a render of its own
     if let Work::Render(w) = &mut prepared.work
@@ -7553,17 +7683,17 @@ mod tests {
         let o = |format, webp_lossless| ExportOptions { format, webp_lossless, ..Default::default() };
         for (lossless, max) in [(true, 16_384usize), (false, if lcc_codecs::WEBP_LOSSY { 16_383 } else { 16_384 })] {
             let webp = o(ExportFormat::Webp, lossless);
-            assert_eq!(webp_size_refusal(&webp, (max, 100)), None, "lossless {lossless}: at the limit");
-            assert_eq!(webp_size_refusal(&webp, (max - 1, max - 1)), None, "one below");
+            assert_eq!(side_limit_refusal(&webp, (max, 100)), None, "lossless {lossless}: at the limit");
+            assert_eq!(side_limit_refusal(&webp, (max - 1, max - 1)), None, "one below");
             for size in [(max + 1, 100), (100, max + 1), (max + 1, max + 1)] {
-                let why = webp_size_refusal(&webp, size).unwrap_or_default();
+                let why = side_limit_refusal(&webp, size).unwrap_or_default();
                 assert!(why.contains(&max.to_string()) && why.contains(&format!("{} × {}", size.0, size.1)), "{size:?}: {why:?}");
             }
         }
         assert_eq!(lcc_codecs::webp_max_side(true), 16_383);
         assert_eq!(lcc_codecs::webp_max_side(false), 16_384);
         for format in [ExportFormat::Jpeg, ExportFormat::Png, ExportFormat::Tiff, ExportFormat::Original] {
-            assert_eq!(webp_size_refusal(&o(format, false), (60_000, 60_000)), None, "{format:?}");
+            assert_eq!(side_limit_refusal(&o(format, false), (60_000, 60_000)), None, "{format:?}");
         }
     }
 
@@ -7648,6 +7778,90 @@ mod tests {
         assert_eq!(o.file_name_for(&p, &Catalog::new(), 2), "IMG-043.tif");
         let all = ExportOptions { metadata: MetadataPolicy::All, remove_location: false, ..o };
         assert_eq!(all.file_name_for(&p, &Catalog::new(), 2), "20260930-IMG-043.tif");
+    }
+
+    /// A format refusal names every format that is accepted, and each name in the list is one.
+    #[test]
+    fn the_format_refusal_names_every_format() {
+        for name in ExportFormat::NAMES {
+            assert!(ExportFormat::parse(name).is_some(), "{name}");
+        }
+        let why = ExportOptions::from_params(&json!({"format": "gif"})).err().map(|e| e.to_string()).unwrap_or_default();
+        for name in ["jpeg", "png", "tiff", "psd", "webp", "avif", "jxl", "exr", "dng", "renderedDng", "original"] {
+            assert!(why.contains(name), "{name}: {why}");
+        }
+    }
+
+    /// A pixel size under one pixel, a `resize` without its value or a box without its height is refused: each used to
+    /// write a 1 px file, or 2048 px whatever was asked. At one pixel, and at 0 (full size), they are read.
+    #[test]
+    fn a_size_that_would_be_read_as_something_else_is_refused() {
+        let err = |p: serde_json::Value| ExportOptions::from_params(&p).err().map(|e| e.to_string());
+        for key in ["longEdge", "shortEdge", "width", "height"] {
+            assert!(err(json!({ key: 0.5 })).is_some_and(|e| e.contains("at least 1 pixel")), "{key}");
+            assert!(err(json!({ key: 0.999 })).is_some(), "{key}");
+            for ok in [json!(0), json!(1), json!(1.5)] {
+                assert_eq!(err(json!({ key: ok })), None, "{key} {ok}");
+            }
+        }
+        assert!(err(json!({"width": 1000, "height": 0.5})).is_some());
+        assert_eq!(err(json!({"megapixels": 0.5})), None, "megapixels and percent are not pixels");
+        assert_eq!(err(json!({"percent": 0.5})), None);
+        let resize = |r: serde_json::Value| err(json!({ "resize": r }));
+        for mode in ["longEdge", "shortEdge", "width", "height"] {
+            assert!(resize(json!({"mode": mode})).is_some_and(|e| e.contains("needs `value`")), "{mode}");
+            assert!(resize(json!({"mode": mode, "value": 0.5})).is_some(), "{mode}");
+            assert!(resize(json!({"mode": mode, "value": -1})).is_some(), "{mode}");
+            // the height only matters to a box
+            for v in [0, 1] {
+                assert_eq!(resize(json!({"mode": mode, "value": v, "height": 0})), None, "{mode} {v}");
+            }
+        }
+        for mode in ["widthHeight", "dimensions"] {
+            assert!(resize(json!({"mode": mode, "value": 1000, "height": 0})).is_some_and(|e| e.contains("needs `height`")), "{mode}");
+            assert!(resize(json!({"mode": mode, "value": 1000})).is_some(), "{mode}: a height left out");
+            assert!(resize(json!({"mode": mode, "value": 1000, "height": 0.5})).is_some(), "{mode}");
+            assert_eq!(resize(json!({"mode": mode, "value": 1000, "height": 1})), None, "{mode}");
+            assert_eq!(resize(json!({"mode": mode, "value": 0, "height": 0})), None, "{mode}: full size");
+        }
+        for mode in ["megapixels", "percent"] {
+            assert_eq!(resize(json!({"mode": mode, "value": 0.5})), None, "{mode}");
+            assert!(resize(json!({"mode": mode})).is_some(), "{mode}");
+        }
+        assert!(resize(json!({"value": 1.0e10})).is_some(), "past the range");
+    }
+
+    /// Stored metadata field lists are held to the limits a caller's are: keys past them are dropped, not collected.
+    #[test]
+    fn stored_unknown_metadata_fields_are_bounded() {
+        let read = |keys: Vec<String>| MetadataFields::from_json(Some(&json!(keys))).unknown.len();
+        let numbered = |n: usize| (0..n).map(|i| format!("k{i}")).collect::<Vec<_>>();
+        assert_eq!((read(numbered(63)), read(numbered(64)), read(numbered(65))), (63, 64, 64));
+        assert_eq!((read(vec!["k".repeat(63)]), read(vec!["k".repeat(64)]), read(vec!["k".repeat(65)])), (1, 1, 0));
+        assert_eq!(read(vec![String::new()]), 0);
+        // a known group after the limit is still read
+        let mut keys = numbered(80);
+        keys.push("copyright".into());
+        assert!(MetadataFields::from_json(Some(&json!(keys))).has(MetadataGroup::Copyright));
+    }
+
+    /// A photo whose name cleans to nothing (only dots and spaces before the extension) gives a visible file.
+    #[test]
+    fn a_name_that_cleans_to_nothing_is_not_a_hidden_file() {
+        let catalog = Catalog::new();
+        let jpeg = ExportOptions { naming: "{title}".into(), ..Default::default() };
+        assert_eq!(jpeg.file_name_for(&named("..jpg"), &catalog, 1), "photo.jpg");
+        assert_eq!(jpeg.file_name_for(&named(" . .jpg"), &catalog, 1), "photo.jpg");
+        let original = ExportOptions { format: ExportFormat::Original, ..jpeg };
+        assert_eq!(original.file_name_for(&named("..jpg"), &catalog, 1), "photo.jpg");
+    }
+
+    #[test]
+    fn a_null_size_is_not_a_size() {
+        for key in SIZE_PARAMS {
+            assert!(!ExportOptions::has_size_param(&json!({ *key: null })), "{key}");
+            assert!(ExportOptions::has_size_param(&json!({ *key: 0 })), "{key}");
+        }
     }
 
     #[test]
@@ -8895,6 +9109,7 @@ mod graphic_limit_tests {
     fn a_decoder_that_panics_is_an_error_naming_the_file() {
         let why = guarded_decode::<()>("/x/hostile.png", || panic!("the decoder broke")).err().unwrap_or_default();
         assert!(why.contains("/x/hostile.png") && why.contains("decoder failed"), "{why}");
+        assert!(why.contains("the decoder broke"), "the panic's own message is kept: {why}");
         assert_eq!(guarded_decode("p", || Ok(7)), Ok(7));
         assert_eq!(guarded_decode::<u8>("p", || Err("no".into())), Err("no".into()));
     }

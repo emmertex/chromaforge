@@ -826,8 +826,7 @@ fn exif_ifd0(meta: &Metadata) -> lcc_tiff::IfdBuilder {
     ifd0.set_child(t::EXIF_IFD, ex);
     // A position the reader would refuse (a coordinate that is not a number or is off the globe) is not written at all,
     // rather than as a block of saturated garbage; a non-finite altitude is left out of an otherwise good block.
-    if let Some(g) = meta.gps.filter(|g| g.latitude.is_finite() && g.longitude.is_finite() && g.latitude.abs() <= 90.0 && g.longitude.abs() <= 180.0)
-    {
+    if let Some(g) = meta.gps.filter(crate::Gps::on_globe) {
         let dms = |v: f64| {
             let v = v.abs();
             let d = v.floor();

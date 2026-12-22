@@ -11,13 +11,14 @@ use crate::Metadata;
 /// knows them by (several fields share one name: "location", "camera details"), each once, in a fixed order.
 pub fn exif_leaves_out(m: &Metadata) -> Vec<&'static str> {
     let Metadata {
-        // in the Exif block
+        // in the Exif block (each must be listed in `metadata_fields` too, which this destructure can't force)
         make: _,
         model: _,
         software: _,
         lens_make: _,
         lens_model: _,
-        capture_time: _,
+        // in the Exif block when it is a full date (below)
+        capture_time,
         exposure_time: _,
         f_number: _,
         iso: _,
@@ -76,12 +77,14 @@ pub fn exif_leaves_out(m: &Metadata) -> Vec<&'static str> {
     let text = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.trim().is_empty());
     let any_text = |v: &[&Option<String>]| v.iter().any(|s| text(s));
     let list = |v: &[&Vec<String>]| v.iter().any(|l| l.iter().any(|s| !s.trim().is_empty()));
-    let found: [(&'static str, bool); 11] = [
+    let found: [(&'static str, bool); 12] = [
+        // Exif's date can't say a year or a month alone ([`crate::write_exif`] leaves it out)
+        ("capture time", capture_time.is_some_and(|t| !t.is_full())),
         ("title", any_text(&[title, headline])),
         ("description details", any_text(&[description_writer, category, alt_text, extended_description])),
         ("keywords", list(&[keywords, hierarchical_keywords, supplemental_categories, subject_code])),
         ("location", any_text(&[sublocation, city, state, country, country_code])),
-        ("creator contact", *contact != crate::CreatorContact::default()),
+        ("creator contact", !contact.is_empty()),
         ("usage terms", text(usage_terms)),
         ("copyright URL", text(copyright_url)),
         ("copyright status", copyright_marked.is_some()),
@@ -102,6 +105,16 @@ pub fn exif_leaves_out(m: &Metadata) -> Vec<&'static str> {
     found.into_iter().filter(|(_, set)| *set).map(|(name, _)| name).collect()
 }
 
+/// An exposure time or f-number that states one (finite, above zero).
+fn positive(v: Option<f64>) -> Option<f64> {
+    v.filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// An ISO speed that states one.
+fn positive_iso(v: Option<u32>) -> Option<u32> {
+    v.filter(|v| *v > 0)
+}
+
 /// Every set field of `m` that an export's Exif block or XMP packet carries, as short names (each once, the Exif
 /// block's first, then [`exif_leaves_out`]'s): what a file that holds no metadata at all leaves out. The
 /// program's name in Software and the orientation (an export's pixels are upright) are not counted (FX-188).
@@ -116,9 +129,9 @@ pub fn metadata_fields(m: &Metadata) -> Vec<&'static str> {
         (
             "camera details",
             [&m.make, &m.model, &m.lens_make, &m.lens_model].into_iter().any(text)
-                || m.exposure_time.is_some()
-                || m.f_number.is_some()
-                || m.iso.is_some()
+                || positive(m.exposure_time).is_some()
+                || positive(m.f_number).is_some()
+                || positive_iso(m.iso).is_some()
                 || m.focal_length.is_some()
                 || m.exposure_bias.is_some(),
         ),
@@ -145,11 +158,11 @@ pub fn exr_carries(m: &Metadata) -> Metadata {
         copyright,
         caption: text(&m.caption),
         // a date stated only to the year or month would be written as a made-up day and time
-        capture_time: m.capture_time.filter(|t| t.precision == crate::DatePrecision::Full),
-        gps: m.gps.filter(|g| g.latitude.is_finite() && g.longitude.is_finite()).map(|g| crate::Gps { altitude: finite(g.altitude), ..g }),
-        exposure_time: finite(m.exposure_time).filter(|v| *v > 0.0),
-        f_number: finite(m.f_number).filter(|v| *v > 0.0),
-        iso: m.iso.filter(|v| *v > 0),
+        capture_time: m.capture_time.filter(crate::DateTime::is_full),
+        gps: m.gps.filter(crate::Gps::on_globe).map(|g| crate::Gps { altitude: finite(g.altitude), ..g }),
+        exposure_time: positive(m.exposure_time),
+        f_number: positive(m.f_number),
+        iso: positive_iso(m.iso),
         ..Default::default()
     }
 }
@@ -322,5 +335,77 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(exr_carries(&bad), Metadata::default());
+    }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+
+    /// Exif's date can't say a year or a month alone, so such a date is left out and named; a full one is carried.
+    #[test]
+    fn a_year_or_month_capture_date_is_named_as_left_out_of_exif() {
+        for (date, left) in [("1983", true), ("1983-04", true), ("1983-04-05", false), ("1983-04-05T06:07:08", false)] {
+            let m = Metadata { capture_time: crate::DateTime::parse_iso(date), ..Default::default() };
+            assert!(m.capture_time.is_some(), "{date}");
+            let want: &[&str] = if left { &["capture time"] } else { &[] };
+            assert_eq!(exif_leaves_out(&m), want, "{date}");
+            // and it is what the Exif writer does
+            let back = crate::read_exif(&crate::write_exif(&m).unwrap());
+            assert_eq!(back.capture_time.is_none(), left, "{date}");
+            assert_eq!(metadata_fields(&m), ["capture time"], "{date}: named once");
+        }
+    }
+
+    /// A position off the globe is not carried into OpenEXR (nor written by the Exif writer); the edges are on it.
+    #[test]
+    fn only_a_position_on_the_globe_is_carried() {
+        for (latitude, longitude, on) in [
+            (90.0, 180.0, true),
+            (-90.0, -180.0, true),
+            (89.999, 179.999, true),
+            (90.001, 0.0, false),
+            (-90.001, 0.0, false),
+            (0.0, 180.001, false),
+            (0.0, -180.001, false),
+            (f64::NAN, 0.0, false),
+            (0.0, f64::INFINITY, false),
+        ] {
+            let m = Metadata { gps: Some(crate::Gps { latitude, longitude, altitude: None }), ..Default::default() };
+            assert_eq!(exr_carries(&m).gps.is_some(), on, "{latitude} {longitude}");
+            let left: &[&str] = if on { &[] } else { &["location"] };
+            assert_eq!(exr_leaves_out(&m), left, "{latitude} {longitude}");
+            assert_eq!(crate::read_exif(&crate::write_exif(&m).unwrap()).gps.is_some(), on, "{latitude} {longitude}");
+        }
+    }
+
+    /// An exposure time, f-number or ISO of zero or less states nothing: it is not reported as camera details lost.
+    #[test]
+    fn a_zero_or_negative_exposure_value_is_not_a_camera_detail() {
+        for m in [
+            Metadata { exposure_time: Some(0.0), ..Default::default() },
+            Metadata { exposure_time: Some(f64::NAN), ..Default::default() },
+            Metadata { f_number: Some(-1.0), ..Default::default() },
+            Metadata { f_number: Some(0.0), ..Default::default() },
+            Metadata { iso: Some(0), ..Default::default() },
+        ] {
+            assert!(metadata_fields(&m).is_empty(), "{m:?}: {:?}", metadata_fields(&m));
+            assert!(exr_leaves_out(&m).is_empty(), "{m:?}");
+        }
+        for m in [
+            Metadata { exposure_time: Some(1e-6), ..Default::default() },
+            Metadata { f_number: Some(1e-6), ..Default::default() },
+            Metadata { iso: Some(1), ..Default::default() },
+        ] {
+            assert_eq!(metadata_fields(&m), ["camera details"], "{m:?}");
+        }
+    }
+
+    /// A creator contact of blank fields states nothing, so nothing is lost with it.
+    #[test]
+    fn a_blank_creator_contact_is_not_left_out() {
+        let with = |email: &str| Metadata { contact: crate::CreatorContact { email: email.into(), ..Default::default() }, ..Default::default() };
+        assert!(exif_leaves_out(&with("  ")).is_empty());
+        assert_eq!(exif_leaves_out(&with("a@b.c")), ["creator contact"]);
     }
 }
