@@ -101,7 +101,7 @@ pub enum ContinueRefusal {
     /// The caller's `update_existing` is not the stored one.
     UpdateExistingDiffers { stored: bool },
     /// The source changed since the import began: say so, and go on if the caller confirms.
-    NeedsConfirmation(SourceChanged),
+    NeedsConfirmation(Box<SourceChanged>),
 }
 
 impl Session {
@@ -193,7 +193,7 @@ impl Session {
             return Err(ContinueRefusal::UpdateExistingDiffers { stored: h.update_existing });
         }
         if source.stamp != h.source_stamp && !source.confirmed_source_changed {
-            return Err(ContinueRefusal::NeedsConfirmation(SourceChanged { stored: h.source_stamp.clone(), now: source.stamp }));
+            return Err(ContinueRefusal::NeedsConfirmation(Box::new(SourceChanged { stored: h.source_stamp.clone(), now: source.stamp })));
         }
         let mut run = self.new_run(import, None, h.update_existing, h.cursor, State::Resume, options).map_err(ContinueRefusal::Cannot)?;
         run.has_before = rec.before.values().flat_map(|b| b.groups.iter()).flat_map(|g| g.photos.iter().copied()).collect();

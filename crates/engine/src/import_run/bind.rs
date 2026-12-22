@@ -23,8 +23,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use lcc_catalog::imports::{
-    AlbumRow, BeforeChunk, BeforeGroup, COUNTER_EXAMPLE_BYTES_MAX, COUNTER_EXAMPLES_MAX, COUNTER_KEYS_MAX, ChunkRows, ExceptionChunk, ExceptionCounter,
-    ExceptionKind, GROUP_MAX, PhotoRow, StackRow,
+    BeforeChunk, BeforeGroup, COUNTER_EXAMPLE_BYTES_MAX, COUNTER_EXAMPLES_MAX, COUNTER_KEYS_MAX, ChunkRows, ExceptionChunk, ExceptionCounter,
+    ExceptionKind, GROUP_MAX, PhotoRow,
 };
 use lcc_catalog::record::{fp, fp_when_added};
 use lcc_catalog::{AlbumId, Catalog, Op, Photo, PhotoId};
@@ -172,8 +172,8 @@ pub(super) fn rows_of(units: &[Unit]) -> Result<ChunkRows, Unfit> {
             Record::SkippedPhoto { identity } => {
                 rows.photos.push(PhotoRow { identity: identity.clone(), source_id: u.source_id, photo: None, added: false, skipped: true, fp: None });
             }
-            Record::Album { row, .. } => rows.albums.extend(row.iter().map(|r: &AlbumRow| r.clone())),
-            Record::Stack { row, .. } => rows.stacks.extend(row.iter().map(|r: &StackRow| r.clone())),
+            Record::Album { row, .. } => rows.albums.extend(row.iter().cloned()),
+            Record::Stack { row, .. } => rows.stacks.extend(row.iter().cloned()),
             Record::Append { .. } => {}
         }
     }

@@ -731,7 +731,7 @@ impl Run {
         let mut bound = Bound::default();
         let outcome = self.turn(s, host, &work.units, work.cursor_after(work.units.len()), &work.prepacked, &mut bound);
         match outcome {
-            TurnOutcome::Landed => self.landed(s, host, work, bound),
+            TurnOutcome::Landed => self.landed(s, host, *work, bound),
             TurnOutcome::Wait(w) => {
                 self.state = State::Chunk(work);
                 Step::Waits(w)
@@ -760,7 +760,7 @@ impl Run {
         Step::Progress(Progress::Replanned)
     }
 
-    fn landed(&mut self, s: &mut Session, host: TurnHost, work: Box<Work>, bound: Bound) -> Step {
+    fn landed(&mut self, s: &mut Session, host: TurnHost, work: Work, bound: Bound) -> Step {
         let n = work.units.len();
         self.counts.chunks = self.counts.chunks.saturating_add(1);
         self.counts.units = self.counts.units.saturating_add(n as u64);

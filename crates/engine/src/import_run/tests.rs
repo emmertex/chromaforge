@@ -79,11 +79,8 @@ pub(super) fn no_left_out() -> BTreeSet<(char, i64)> {
     BTreeSet::new()
 }
 
-pub(super) fn phase_cursor(s: &Session, import: ImportId) -> Cursor {
-    s.catalog.import(import).expect("the import").header.cursor
-}
-
 mod cancel;
+mod counters;
 mod exceptions;
 mod interrupted;
 mod outcomes;

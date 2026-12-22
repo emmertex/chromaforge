@@ -162,7 +162,7 @@ fn a_source_that_changed_needs_confirmation_and_goes_on_once_confirmed_and_the_s
     for now in [other_len.clone(), other_head, other_wal] {
         assert_eq!(
             s.continue_import(id, source(now.clone(), false), RunOptions::default()).err(),
-            Some(ContinueRefusal::NeedsConfirmation(SourceChanged { stored: stored.clone(), now })),
+            Some(ContinueRefusal::NeedsConfirmation(Box::new(SourceChanged { stored: stored.clone(), now }))),
         );
     }
     // confirmed: it goes on, and the stored stamp is the first one

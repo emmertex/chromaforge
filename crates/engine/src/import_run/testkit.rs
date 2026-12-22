@@ -310,7 +310,7 @@ impl Synth {
             units.push(Unit { source_id: m.id, name: file_name(&m.path).to_string(), record, lines: vec![], counts, after });
         }
         let done = todo.len() <= ask.limit;
-        let cursor = todo.iter().take(ask.limit).last().map_or(Cursor::Masters { after }, |m| Cursor::Masters { after: Some(m.id) });
+        let cursor = todo.iter().take(ask.limit).next_back().map_or(Cursor::Masters { after }, |m| Cursor::Masters { after: Some(m.id) });
         Supply::Ready(Planned { units, cursor, done, exempt: false })
     }
 
@@ -352,7 +352,7 @@ impl Synth {
             units.push(Unit { source_id: c.id, name, record, lines: vec![], counts: vec![], after });
         }
         let done = todo.len() <= ask.limit;
-        let cursor = todo.iter().take(ask.limit).last().map_or(Cursor::Copies { after }, |c| Cursor::Copies { after: Some(c.id) });
+        let cursor = todo.iter().take(ask.limit).next_back().map_or(Cursor::Copies { after }, |c| Cursor::Copies { after: Some(c.id) });
         Supply::Ready(Planned { units, cursor, done, exempt: false })
     }
 
@@ -409,7 +409,7 @@ impl Synth {
             units.push(Unit { source_id: c.id, name: c.name.clone(), record: Record::Append { album, members, keep_before: !was_added }, lines: vec![], counts: vec![], after });
         }
         let done = todo.len() <= ask.limit;
-        let cursor = todo.iter().take(ask.limit).last().map_or(Cursor::Albums { after }, |c| Cursor::Albums { after: Some(c.id) });
+        let cursor = todo.iter().take(ask.limit).next_back().map_or(Cursor::Albums { after }, |c| Cursor::Albums { after: Some(c.id) });
         Supply::Ready(Planned { units, cursor, done, exempt: false })
     }
 
@@ -438,7 +438,7 @@ impl Synth {
             });
         }
         let done = todo.len() <= ask.limit;
-        let cursor = todo.iter().take(ask.limit).last().map_or(Cursor::Stacks { after }, |k| Cursor::Stacks { after: Some(k.id) });
+        let cursor = todo.iter().take(ask.limit).next_back().map_or(Cursor::Stacks { after }, |k| Cursor::Stacks { after: Some(k.id) });
         Supply::Ready(Planned { units, cursor, done, exempt: false })
     }
 }
