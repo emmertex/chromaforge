@@ -330,13 +330,19 @@ fn run_choice(
 
 /// A notice of what the copy `r` reports left out without failing (its `warnings`), named for the file.
 fn say_warnings(app: &mut LccApp, r: &Value) {
-    let warnings: Vec<&str> = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let Some(text) = warnings_notice(r) else { return };
+    let now = app.last_time;
+    app.ui.show_toast(crate::Toast::new(crate::ToastKind::Message, text, now));
+}
+
+/// The notice for the warnings of the copy `r`, named for its file; `None` when it has none.
+pub(crate) fn warnings_notice(r: &Value) -> Option<String> {
+    let warnings = lcc_engine::export_warnings::warnings_of(r);
     if warnings.is_empty() {
-        return;
+        return None;
     }
     let name = r["path"].as_str().and_then(|p| Path::new(p).file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let now = app.last_time;
-    app.ui.show_toast(crate::Toast::new(crate::ToastKind::Message, format!("{name}{}", crate::export_task::warnings_note(&warnings)), now));
+    Some(format!("{name}{}", crate::export_task::warnings_note(&warnings)))
 }
 
 pub(crate) fn after_command(app: &mut LccApp, id: &str, r: &Value) {

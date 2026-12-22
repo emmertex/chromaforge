@@ -459,6 +459,7 @@
   "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.": "Zadania ({n}) wciąż się zatrzymują: {names}. Katalog zostanie zamknięty, gdy się zatrzymają.",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "Zadań, których nie można zatrzymać i które mogą zostać przerwane, jeśli zakończysz teraz: {n}: {names}.",
   "{n} tasks can't be stopped: {names}. The catalog closes once they have finished.": "Zadań ({n}) nie można zatrzymać: {names}. Katalog zostanie zamknięty, gdy się zakończą.",
+  "{n} warning{}: {first}": "Ostrzeżenia: {n}, {first}{:.0}",
   "{n}-shot pixel-shift series are not supported yet": "Serie Pixel Shift z {n} zdjęciami nie są jeszcze obsługiwane",
   "{path} · {count} photos": "{path} · zdjęcia: {count}",
   "{people} people selected ({faces} confirmed faces)": "Zaznaczono {people} osób ({faces} potwierdzonych twarzy)",

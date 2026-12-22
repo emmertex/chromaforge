@@ -694,8 +694,20 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     app.publish_live = Some((live, now));
 }
 
-/// The toast a finished run leaves: what it published, removed and failed, the service's warning, its address.
+/// The toast a finished run leaves: what it published, removed and failed, its warnings, its address.
 fn show_result(app: &mut LccApp, ctx: &egui::Context, r: Value) {
+    let (msg, is_error) = result_message(&r);
+    if is_error {
+        app.toast_error(ctx, msg);
+    } else {
+        app.toast(ctx, msg);
+    }
+}
+
+/// The text of a finished run's toast and whether it is an error: a photo that failed, or a warning (the service's last
+/// step failed (`publish.end`), a record couldn't be saved, a render left something out: how many, and the first, as
+/// every app notice says an export's warnings, [`crate::export_task::warnings_note`]).
+pub(crate) fn result_message(r: &Value) -> (String, bool) {
     let (p, rm, f) = (
         r.field("published").as_array().map(Vec::len).unwrap_or(0),
         r.field("removed").as_array().map(Vec::len).unwrap_or(0),
@@ -706,25 +718,41 @@ fn show_result(app: &mut LccApp, ctx: &egui::Context, r: Value) {
         let first = r.field("failed")[0].field("error").as_str().unwrap_or_default();
         msg.push_str(&format!(" · {} {f}: {first}", crate::i18n::tr("failed")));
     }
-    // the service's last step failed (`publish.end`), or a record couldn't be saved
-    let warning = r.field("warnings")[0].as_str().filter(|w| !w.is_empty());
-    if let Some(w) = warning {
-        msg.push_str(&format!(" · {w}"));
-    }
+    let warnings: Vec<String> = lcc_engine::export_warnings::warnings_of(r).into_iter().filter(|w| !w.is_empty()).collect();
+    msg.push_str(&crate::export_task::warnings_note(&warnings));
     if let Some(url) = r.field("url").as_str().filter(|u| !u.is_empty()) {
         msg.push('\n');
         msg.push_str(&crate::i18n::tr_format!("The collection is at {url}", url = url));
     }
-    if f > 0 || warning.is_some() {
-        app.toast_error(ctx, msg);
-    } else {
-        app.toast(ctx, msg);
-    }
+    (msg, f > 0 || !warnings.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A finished run's notice says what the renders left out and what the service could not finish, as every app notice
+    /// says an export's warnings (how many, and the first), and is an error when a photo failed or anything was left out.
+    #[test]
+    fn a_publish_runs_notice_says_its_warnings_as_every_notice_does() {
+        let run = |warnings: &[&str], failed: usize| {
+            let warnings: Vec<String> = warnings.iter().map(|w| w.to_string()).collect();
+            let failed: Vec<Value> = (0..failed).map(|i| json!({"id": i, "error": "no file"})).collect();
+            result_message(&lcc_engine::export_warnings::with_warnings(
+                json!({"published": [{"id": 1}], "removed": [], "failed": failed, "cancelled": false}),
+                &warnings,
+            ))
+        };
+        let (clean, is_error) = run(&[], 0);
+        assert!(!is_error && !clean.contains("warning"), "{clean}");
+        let (one, is_error) = run(&["the service couldn't finish the run: no route"], 0);
+        assert!(is_error, "a warning is an error notice");
+        assert_eq!(one, format!("{clean} · 1 warning: the service couldn't finish the run: no route"));
+        let (many, _) = run(&["the service couldn't finish the run: no route", "p0.jpg: cut", ""], 0);
+        assert_eq!(many, format!("{clean} · 2 warnings: the service couldn't finish the run: no route"), "an empty warning is not one");
+        let (failed, is_error) = run(&[], 1);
+        assert!(is_error && failed.contains("no file") && !failed.contains("warning"), "{failed}");
+    }
 
     /// In a published collection, Export… at the bottom of the left panel gives way to Publish, and the grid's title row
     /// names the service and has a Publish button, as Lightroom Classic has them; both publish the collection on screen

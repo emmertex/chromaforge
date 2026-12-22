@@ -1142,9 +1142,7 @@ pub fn report(out: &Outcome, mut warnings: Vec<String>) -> Value {
     if let Some(url) = &out.url {
         r["url"] = json!(url);
     }
-    if !warnings.is_empty() {
-        r["warnings"] = json!(warnings);
-    }
+    crate::export_warnings::put_warnings(&mut r, &warnings);
     r
 }
 

@@ -451,6 +451,7 @@
   "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.": "有 {n} 个任务仍在停止：{names}。它们停止后目录才会关闭。",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "有 {n} 个任务无法停止，现在退出可能会将其中断：{names}。",
   "{n} tasks can't be stopped: {names}. The catalog closes once they have finished.": "有 {n} 个任务无法停止：{names}。它们完成后目录才会关闭。",
+  "{n} warning{}: {first}": "{n} 条警告：{first}{:.0}",
   "{n}-shot pixel-shift series are not supported yet": "暂不支持 {n} 张的像素偏移系列",
   "{path} · {count} photos": "{path} · {count} 张照片",
   "{people} people selected ({faces} confirmed faces)": "已选择 {people} 人（{faces} 张已确认人脸）",

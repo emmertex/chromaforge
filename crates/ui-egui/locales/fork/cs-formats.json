@@ -459,6 +459,7 @@
   "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.": "Úlohy ({n}) se ještě zastavují: {names}. Katalog se zavře, jakmile se zastaví.",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "Počet úloh, které nelze zastavit a při ukončení teď mohou být přerušeny: {n}: {names}.",
   "{n} tasks can't be stopped: {names}. The catalog closes once they have finished.": "Úlohy ({n}) nelze zastavit: {names}. Katalog se zavře, až skončí.",
+  "{n} warning{}: {first}": "{n} upozornění: {first}{:.0}",
   "{n}-shot pixel-shift series are not supported yet": "Série Pixel Shift s {n} snímky zatím nejsou podporovány",
   "{path} · {count} photos": "{path} · {count} fotek",
   "{people} people selected ({faces} confirmed faces)": "{people} osob vybráno ({faces} potvrzených obličejů)",

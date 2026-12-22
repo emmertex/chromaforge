@@ -1261,8 +1261,8 @@ fn render(args: &[String]) -> Result<(), String> {
         .unwrap_or_default();
     eprintln!("{CLI}: wrote {written} ({}×{}{limit})", number("width").unwrap_or(0), number("height").unwrap_or(0));
     // what was left out or skipped without failing (metadata that did not fit, a plug-in filter)
-    for w in file.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-        eprintln!("{CLI}: warning: {w}");
+    for line in warning_lines(file) {
+        eprintln!("{line}");
     }
     if let Some(photos) = after.run(&outcome.files, false) {
         if let Some(err) = photos.get("error").and_then(Value::as_str) {
@@ -1271,6 +1271,12 @@ fn render(args: &[String]) -> Result<(), String> {
         eprintln!("{CLI}: added to Apple Photos: {photos}");
     }
     Ok(())
+}
+
+/// The lines `render` prints for the warnings of its file's result: every one, each on a line of its own (an export's
+/// whole set; the apps' notices show a count and the first, a line being all a notice holds).
+fn warning_lines(file: &Value) -> Vec<String> {
+    lcc_engine::export_warnings::warnings_of(file).into_iter().map(|w| format!("{CLI}: warning: {w}")).collect()
 }
 
 fn snapshot(args: &[String]) -> Result<(), String> {
@@ -1628,6 +1634,19 @@ fn denoise_serve(_: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// `render` prints every warning of its file, one line each and in order (the apps' notices show a count and the first;
+    /// the whole set is for a person at a shell), and none for a file with none. Read from the result as every front end does
+    /// (`lcc_engine::export_warnings`); the apps' side is `one_exports_whole_warning_set_reaches_every_app_front_end`.
+    #[test]
+    fn render_prints_every_warning() {
+        let set = ["a.jpg: cut", "b.jpg: metadata left out", "c.jpg: image size"].map(String::from);
+        let file = lcc_engine::export_warnings::with_warnings(serde_json::json!({"path": "/x/a.jpg"}), &set);
+        let cli = super::CLI;
+        let want: Vec<String> = set.iter().map(|w| format!("{cli}: warning: {w}")).collect();
+        assert_eq!(super::warning_lines(&file), want);
+        assert!(super::warning_lines(&serde_json::json!({"path": "/x/a.jpg"})).is_empty());
+    }
+
     /// Settings saved with a UTF-8 BOM keep the same values as an ordinary JSON file.
     #[test]
     fn render_settings_accepts_a_utf8_bom() {

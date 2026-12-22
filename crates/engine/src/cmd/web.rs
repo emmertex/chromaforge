@@ -514,9 +514,7 @@ impl WebJob {
                     "duplicates": r.duplicates, "photos": photos, "expiresAt": options.expires_at, "password": options.password.is_some()})
             }
         };
-        if !warnings.is_empty() {
-            v["warnings"] = json!(warnings);
-        }
+        crate::export_warnings::put_warnings(&mut v, &warnings);
         progress(total, total);
         Ok(v)
     }

@@ -6493,9 +6493,7 @@ impl<'a> Placer<'a> {
                 if let Some(q) = e.limit_quality {
                     entry["quality"] = json!(q);
                 }
-                if !e.warnings.is_empty() {
-                    entry["warnings"] = json!(e.warnings);
-                }
+                crate::export_warnings::put_warnings(&mut entry, &e.warnings);
                 self.out.push(entry);
             }
             Err(err) => {

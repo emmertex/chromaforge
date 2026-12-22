@@ -123,8 +123,7 @@ impl RenderDngJob {
             }
             let to = Destination { dir, exact: None, write_new: Some(writer.0), ..Default::default() };
             let files = run_batch(vec![item], &self.opts, &to, &mut replace, &|path| Path::new(path).exists(), true, &mut |_, _| true);
-            let warnings = files.iter().flatten().filter_map(|f| f.get("warnings").and_then(Value::as_array));
-            let warnings = warnings.flatten().filter_map(|w| w.as_str().map(str::to_string)).collect();
+            let warnings = crate::export_warnings::warnings_of_all(files.iter().flatten());
             let result = files.and_then(|files| {
                 let f = files.first().ok_or("nothing was written")?;
                 written_dng(f)
@@ -170,5 +169,5 @@ pub fn finish(s: &mut Session, done: Vec<Rendered>, cancelled: bool) -> Result<V
     if !new.is_empty() {
         s.selection = crate::Selection { active: new.first().copied(), ids: new };
     }
-    Ok(json!({"copies": copies, "failed": failed, "warnings": warnings, "cancelled": cancelled}))
+    Ok(crate::export_warnings::with_warnings(json!({"copies": copies, "failed": failed, "cancelled": cancelled}), &warnings))
 }

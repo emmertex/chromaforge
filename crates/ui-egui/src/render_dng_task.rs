@@ -57,6 +57,20 @@ pub fn start(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
     Some(Ok(json!({"background": true, "total": total})))
 }
 
+/// The notice for a Render to DNG that ended: how many were rendered, the first failure, whether it was cancelled, and
+/// what the renders left out without failing ([`crate::export_task::warnings_note`]). `r` is [`render_dng::finish`]'s result.
+pub(crate) fn finished_message(r: &Value, total: usize, cancelled: bool) -> String {
+    let ok = r.field("copies").as_array().map_or(0, Vec::len);
+    let mut m = crate::i18n::tr_format!("Rendered {ok} of {total} to DNG", ok = ok, total = total);
+    if let Some(first) = r.field("failed").as_array().and_then(|f| f.first()) {
+        m += &format!(" · {}", first["error"].as_str().unwrap_or("error"));
+    }
+    if cancelled {
+        m += " · cancelled";
+    }
+    m + &crate::export_task::warnings_note(&lcc_engine::export_warnings::warnings_of(r))
+}
+
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     let Some(task) = &app.render_dng else { return };
     match task.rx.try_recv() {
@@ -69,16 +83,7 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             }
             let msg = match render_dng::finish(&mut app.session, done, cancelled) {
                 Ok(r) => {
-                    let ok = r.field("copies").as_array().map_or(0, Vec::len);
-                    let mut m = crate::i18n::tr_format!("Rendered {ok} of {total} to DNG", ok = ok, total = total);
-                    if let Some(first) = r.field("failed").as_array().and_then(|f| f.first()) {
-                        m += &format!(" · {}", first["error"].as_str().unwrap_or("error"));
-                    }
-                    if cancelled {
-                        m += " · cancelled";
-                    }
-                    let warnings: Vec<&str> = r.field("warnings").as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                    m += &crate::export_task::warnings_note(&warnings);
+                    let m = finished_message(&r, total, cancelled);
                     app.last_render_dng = Some(r);
                     m
                 }
@@ -128,5 +133,48 @@ mod worker_died_tests {
         poll(&mut app, &ctx);
         assert!(app.render_dng.is_none());
         assert!(matches!(app.ui.toast().map(|t| t.kind), Some(crate::ToastKind::Error)), "a failure is an error message: {:?}", app.ui.toasts);
+    }
+}
+
+#[cfg(test)]
+mod warnings_tests {
+    use super::*;
+
+    /// What the renders left out without failing is on the notice a Render to DNG ends with: one warning, several (how many,
+    /// and the first), none (nothing added).
+    #[test]
+    fn the_notice_of_a_render_to_dng_says_what_the_renders_left_out() {
+        let result = |warnings: &[&str]| {
+            let warnings: Vec<String> = warnings.iter().map(|w| w.to_string()).collect();
+            lcc_engine::export_warnings::with_warnings(json!({"copies": [{"path": "/p/a.dng"}], "failed": [], "cancelled": false}), &warnings)
+        };
+        assert_eq!(finished_message(&result(&[]), 1, false), "Rendered 1 of 1 to DNG");
+        assert_eq!(finished_message(&result(&["a.jpg: cut"]), 1, false), "Rendered 1 of 1 to DNG · 1 warning: a.jpg: cut");
+        assert_eq!(
+            finished_message(&result(&["a.jpg: cut", "b.jpg: cut", "c.jpg: cut"]), 3, true),
+            "Rendered 1 of 3 to DNG · cancelled · 3 warnings: a.jpg: cut"
+        );
+    }
+
+    /// The same, through the poll that ends the task: the toast the person sees carries the warnings of every photo.
+    #[test]
+    fn a_render_to_dng_that_ends_shows_the_warnings_of_all_its_photos() {
+        let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel::<(Vec<Rendered>, bool)>();
+        let rendered = |id: u64, warnings: &[&str]| Rendered {
+            original: lcc_catalog::PhotoId(id),
+            result: Err("the raw could not be read".into()),
+            warnings: warnings.iter().map(|w| w.to_string()).collect(),
+        };
+        tx.send((vec![rendered(1, &["one: cut", "one: also"]), rendered(2, &["two: cut"])], false)).unwrap();
+        let guard = app.session.activity.start("renderDng", "Rendering to DNG", Cancel::Flag(Arc::new(AtomicBool::new(false))));
+        let library_generation = app.session.library_generation();
+        app.render_dng = Some(RenderDngTask { total: 2, done: Arc::new(AtomicUsize::new(0)), rx, guard, library_generation });
+        poll(&mut app, &ctx);
+        let toast = app.ui.take_toast().expect("a notice").text;
+        assert_eq!(toast, "Rendered 0 of 2 to DNG · the raw could not be read · 3 warnings: one: cut", "{toast}");
+        let kept = app.last_render_dng.as_ref().map(lcc_engine::export_warnings::warnings_of);
+        assert_eq!(kept.as_deref(), Some(&["one: cut".to_string(), "one: also".into(), "two: cut".into()][..]), "the result keeps every warning");
     }
 }

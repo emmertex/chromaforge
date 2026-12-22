@@ -652,7 +652,7 @@ fn background_text(r: Result<Value, String>) -> String {
     }
 }
 
-fn result_text(r: Result<Value, String>) -> String {
+pub(crate) fn result_text(r: Result<Value, String>) -> String {
     match r {
         Ok(v) => {
             let text = match (v.get("url"), v.get("files"), v.get("photos")) {
@@ -661,8 +661,7 @@ fn result_text(r: Result<Value, String>) -> String {
                 _ => v.to_string(),
             };
             // what an image's render left out without failing
-            let warnings: Vec<&str> = v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
-            text + &crate::export_task::warnings_note(&warnings)
+            text + &crate::export_task::warnings_note(&lcc_engine::export_warnings::warnings_of(&v))
         }
         Err(e) => e,
     }

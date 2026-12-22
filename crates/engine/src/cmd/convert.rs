@@ -6,6 +6,7 @@ use lcc_catalog::{MediaKind, Op, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, has_active, has_selection};
+use crate::export_warnings::{warnings_of_all, with_warnings};
 use crate::io_sched::job::{ByteKind, Side};
 use crate::{Result, Session};
 
@@ -215,8 +216,7 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     s.selection = crate::Selection { active: new.first().copied(), ids: new };
     let first = copies.first().cloned().unwrap_or(Value::Null);
     // what any copy's render left out without failing
-    let warnings: Vec<String> =
-        copies.iter().flat_map(|c| c["warnings"].as_array().into_iter().flatten()).filter_map(|w| w.as_str().map(str::to_string)).collect();
+    let warnings = warnings_of_all(&copies);
     Ok(with_warnings(json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies}), &warnings))
 }
 
@@ -247,8 +247,7 @@ fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate:
     let mut replace = |path: &str, _: &[u8]| Err(format!("{path}: an edit copy is only written as a new file"));
     let files = crate::export::export_batch(s, &[id], opts, &to, &mut replace, &|path| Path::new(path).exists()).map_err(|e| bad(cmd, e))?;
     let out = files.iter().find_map(crate::export::FileOutcome::written_path).map(str::to_string).ok_or_else(|| bad(cmd, "nothing was written"))?;
-    let warnings: Vec<String> =
-        files.iter().flat_map(|f| f["warnings"].as_array().into_iter().flatten()).filter_map(|w| w.as_str().map(str::to_string)).collect();
+    let warnings = warnings_of_all(&files);
     let r = s.execute("library.import", &json!({"paths": [out]}))?;
     let Some(new) = r["imported"].get(0).and_then(Value::as_u64) else {
         // the render is the same bytes as a copy the library already has (the last one was never changed): that copy
@@ -287,14 +286,6 @@ fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate:
     };
     stack_on_top(s, new, id.0);
     Ok(with_warnings(json!({"path": out, "id": new, "original": id.0}), &warnings))
-}
-
-/// `result` with `warnings`, when there are any.
-fn with_warnings(mut result: Value, warnings: &[String]) -> Value {
-    if !warnings.is_empty() {
-        result["warnings"] = json!(warnings);
-    }
-    result
 }
 
 /// Whether `copy` is where and as `edit_copy` names the copy of the photo called `original_name` in `dir`: in `dir`, with a
@@ -861,7 +852,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
                 "Render to DNG",
                 ["Photo", "File"],
                 None,
-                "{ids?, colorSpace?: proPhoto (default) | rec2020 | adobeRgb | displayP3 | srgb, dir?}: render each selected photo (or `ids`, at most 500) with its edits as a linear 16-bit float DNG `<name>-Rendered.dng` next to it (a demo photo into `dir`), add each stacked on its original and select them; a batch shows in the activity stack and can be cancelled between photos → {copies: [{path, id, original}], failed: [{id, error}], cancelled}",
+                "{ids?, colorSpace?: proPhoto (default) | rec2020 | adobeRgb | displayP3 | srgb, dir?}: render each selected photo (or `ids`, at most 500) with its edits as a linear 16-bit float DNG `<name>-Rendered.dng` next to it (a demo photo into `dir`), add each stacked on its original and select them; a batch shows in the activity stack and can be cancelled between photos → {copies: [{path, id, original}], failed: [{id, error}], warnings?: [text] (what a render left out without failing; no key when there is none), cancelled}",
                 has_selection,
                 render_to_dng
             )
@@ -1329,6 +1320,14 @@ mod tests {
         let id = s.catalog.photos().find(|p| p.file_name.starts_with("nnn")).unwrap().id;
         let r = s.execute("photo.renderToDng", &json!({"ids": [id.0]})).unwrap();
         assert!(r["warnings"].to_string().contains("cut"), "{r}");
+        // a render with nothing left out has no `warnings` key (one shape for every export result: `export_warnings`)
+        let other = dir.join("other.png");
+        let img = lcc_raster::Rgba8::from_fn(48, 32, |x, y| [(x * 3) as u8, (y * 11) as u8, 20, 255]);
+        std::fs::write(&other, crate::export::encode_image(&img, &crate::export::ExportOptions::default()).unwrap()).unwrap();
+        s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().find(|p| p.file_name == "other.png").unwrap().id;
+        let clean = s.execute("photo.renderToDng", &json!({"ids": [id.0]})).unwrap();
+        assert!(clean.get("warnings").is_none(), "{clean}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, bool_or, cmd, has_active, has_selection, str_param};
+use crate::export_warnings::put_warnings;
 use crate::{Result, Session};
 
 pub mod editor;
@@ -970,9 +971,7 @@ fn edit_in(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(e) = xmp_error {
         out["xmpError"] = json!(e);
     }
-    if !warnings.is_empty() {
-        out["warnings"] = json!(warnings);
-    }
+    put_warnings(&mut out, &warnings);
     Ok(out)
 }
 
@@ -1071,9 +1070,7 @@ fn open_as_layers(s: &mut Session, p: &Value) -> Result<Value> {
         "openWith": {"path": dest.to_string_lossy(), "app": pr.app, "args": pr.args, "reload": [new], "preset": pr.name, "control": pr.control},
         "opened": opened,
     });
-    if !warnings.is_empty() {
-        out["warnings"] = json!(warnings);
-    }
+    put_warnings(&mut out, &warnings);
     Ok(out)
 }
 

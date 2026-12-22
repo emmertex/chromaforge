@@ -714,3 +714,41 @@ fn no_edit_in_write_replaces_a_file_at_its_name() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// One render's warning is in the result of every command that exports (the export's own file entries, Edit In, Edit External,
+/// Render to DNG, the web gallery), under the one key and in the one shape, so every front end reads it the same way
+/// ([`crate::export_warnings`]): present when the render left something out, absent when it left nothing out.
+#[test]
+fn every_export_command_puts_the_renders_warnings_in_its_result() {
+    use crate::export_warnings::warnings_of;
+    let dir = temp_dir("every-warn");
+    let (a, b) = (dir.join("pier.png"), dir.join("mole.png"));
+    write_png(&a, 5, 24, 16);
+    write_png(&b, 90, 24, 16);
+    let mut s = session(&dir);
+    let (first, second) = (import(&mut s, &a), import(&mut s, &b));
+    let want = lens_blur_warning(&mut s, first);
+    let said = |what: &str, r: &serde_json::Value| {
+        let w = warnings_of(r);
+        assert!(w.iter().any(|w| w.contains(&want)), "{what}: {r}");
+        assert!(r["warnings"].as_array().is_some_and(|a| !a.is_empty()), "{what}: the key holds the list: {r}");
+    };
+    let silent = |what: &str, r: &serde_json::Value| assert!(r.get("warnings").is_none() && warnings_of(r).is_empty(), "{what}: {r}");
+    // the export's own file entries
+    let o = crate::export::ExportOptions::from_json(&json!({"longEdge": 16}));
+    let export = |s: &mut Session, id: PhotoId, name: &str| {
+        let items = crate::export::prepare_batch(s, &[id], &o).unwrap();
+        let to = crate::export::Destination { dir: dir.join(name).to_string_lossy().to_string(), exact: None, ..Default::default() };
+        crate::export::run_batch(items, &o, &to, &mut crate::export::write_file, &|p| Path::new(p).exists(), false, &mut |_, _| true).unwrap()
+    };
+    said("an export file", &export(&mut s, first, "out-warned")[0]);
+    silent("an export file with nothing left out", &export(&mut s, second, "out-clean")[0]);
+    // the commands
+    said("Edit In", &s.execute("photo.editIn", &json!({"id": first.0, "preset": "External Editor"})).unwrap());
+    said("Edit External", &s.execute("photo.editExternal", &json!({"ids": [first.0]})).unwrap());
+    said("Render to DNG", &s.execute("photo.renderToDng", &json!({"ids": [first.0]})).unwrap());
+    silent("Render to DNG with nothing left out", &s.execute("photo.renderToDng", &json!({"ids": [second.0]})).unwrap());
+    let site = json!({"dir": dir.join("site").to_string_lossy(), "ids": [first.0], "settings": {"output": {"largeSize": 400}, "appearance": {"thumbSize": 100}}});
+    said("the web gallery", &s.execute("web.export", &site).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -4597,16 +4597,22 @@ fn edit_in_inner(app: &mut LccApp, ctx: &egui::Context, p: &Value, configured: S
         return Ok(r);
     }
     // what a render left out without failing goes on the same notice
-    let warnings: Vec<&str> = r.field("warnings").as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    let note = crate::export_task::warnings_note(&warnings);
-    match copies.as_slice() {
-        [(path, _)] => {
-            let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            app.toast(ctx, crate::i18n::tr_format!("{name} opened for editing; it is stacked with the original", name = name) + &note);
-        }
-        _ => app.toast(ctx, crate::i18n::tr_format!("{n} photos opened for editing; each is stacked with its original", n = copies.len()) + &note),
-    }
+    let paths: Vec<&str> = copies.iter().map(|(path, _)| path.as_str()).collect();
+    app.toast(ctx, edit_external_notice(&paths, &lcc_engine::export_warnings::warnings_of(&r)));
     Ok(r)
+}
+
+/// The notice after Edit External opened `paths` (the copies it made) for editing, with what their renders left out
+/// without failing ([`crate::export_task::warnings_note`]).
+pub(crate) fn edit_external_notice(paths: &[&str], warnings: &[String]) -> String {
+    let note = crate::export_task::warnings_note(warnings);
+    match paths {
+        [path] => {
+            let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            crate::i18n::tr_format!("{name} opened for editing; it is stacked with the original", name = name) + &note
+        }
+        _ => crate::i18n::tr_format!("{n} photos opened for editing; each is stacked with its original", n = paths.len()) + &note,
+    }
 }
 
 /// Most originals one Open Original hands the editor (each starts it once).
@@ -4798,5 +4804,26 @@ mod unplaceable_note_tests {
         assert!(unplaceable_note(&json!({"unplaceable": 2})).contains('2'));
         assert!(unplaceable_note(&json!({"unplaceable": 0})).is_empty());
         assert!(unplaceable_note(&json!({})).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod edit_external_notice_tests {
+    use super::edit_external_notice;
+
+    /// What the copies' renders left out without failing is on the notice Edit External leaves when it opened the editor: for one
+    /// copy and for several, how many and the first.
+    #[test]
+    fn the_notice_of_edit_external_says_what_a_render_left_out() {
+        let said = |paths: &[&str], warnings: &[&str]| {
+            let warnings: Vec<String> = warnings.iter().map(|w| w.to_string()).collect();
+            edit_external_notice(paths, &warnings)
+        };
+        let clean_one = said(&["/p/shore-Edit.tif"], &[]);
+        assert!(clean_one.starts_with("shore-Edit.tif opened for editing") && !clean_one.contains("warning"), "{clean_one}");
+        assert_eq!(said(&["/p/shore-Edit.tif"], &["shore.jpg: cut"]), format!("{clean_one} · 1 warning: shore.jpg: cut"));
+        let clean_two = said(&["/p/a-Edit.tif", "/p/b-Edit.tif"], &[]);
+        assert!(clean_two.starts_with("2 photos opened for editing") && !clean_two.contains("warning"), "{clean_two}");
+        assert_eq!(said(&["/p/a-Edit.tif", "/p/b-Edit.tif"], &["a: cut", "b: cut"]), format!("{clean_two} · 2 warnings: a: cut"));
     }
 }
