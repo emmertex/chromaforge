@@ -250,6 +250,24 @@ fn a_photo_the_user_added_to_an_album_the_import_appended_to_stays_with_the_ones
     assert_eq!(without, was.photos);
 }
 
+#[test]
+fn a_photo_that_was_in_the_library_and_that_the_import_appended_to_an_existing_album_is_taken_out_again() {
+    // master 30 is in the library already (as the source says it), and so is the user's album "Existing" without it: the import
+    // appends it. It is not a photo the import added, so only what the album records of the append says it is to go.
+    let src = Src::small();
+    let before = Before { masters: [(30, Was::Same), (50, Was::Different)].into(), existing_album: Some(("Existing".into(), vec![50])) };
+    let mut i = imported("appended-existing-photo", &src, &before, true, 4);
+    let existing = album_named(&i.s, "Existing").unwrap();
+    let thirty = master(&i.s, &src, 30);
+    assert!(existing.photos.contains(&thirty), "the import appended it");
+    let ended = start_over(&mut i.s, i.id, 3);
+    assert_eq!(ended.end, End::Complete);
+    assert!(ended.counts.albums_stripped >= 1, "{ended:?}");
+    assert_eq!(i.s.catalog.album(existing.id).unwrap().photos, i.was_album("Existing").photos);
+    assert!(i.s.catalog.photo(thirty).is_some(), "the photo itself stays: it was there before");
+    assert_eq!(dump(&i.s.catalog), i.was);
+}
+
 impl Imported {
     /// The album of this name in the library before the import.
     fn was_album(&self, name: &str) -> lcc_catalog::Album {
