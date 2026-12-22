@@ -133,6 +133,24 @@ fn note_album_ops(op: &Op, lists: &mut BTreeMap<AlbumId, Vec<PhotoId>>, depth: u
     }
 }
 
+/// After a batch was applied and taken back (the catalog refused the chunk, or a try of the search was undone), the live records
+/// are the same as they were but are new `Arc`s, so `Arc::ptr_eq` says "changed" for every photo the batch replaced. The records
+/// a unit was planned from are compared by value instead, once, and the unit is pointed at the live `Arc` again. `false`: one is
+/// really different (the user changed it, or it is gone): the units are stale.
+pub(super) fn repin(units: &mut [Unit], cat: &Catalog) -> bool {
+    units.iter_mut().all(|u| match &mut u.record {
+        Record::ReplacePhoto { live, .. } => match cat.photo(live.id) {
+            Some(now) if Arc::ptr_eq(now, live) => true,
+            Some(now) if **now == **live => {
+                *live = now.clone();
+                true
+            }
+            _ => false,
+        },
+        _ => true,
+    })
+}
+
 // ---- rows
 
 /// The rows of the chunk, in the order of the units.

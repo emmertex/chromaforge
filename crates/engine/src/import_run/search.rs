@@ -76,7 +76,11 @@ impl Session {
         *tries = tries.saturating_add(1);
         let ops: Vec<Op> = per_unit.iter().take(k).flatten().cloned().collect();
         let op = self.with_vignetting_maps(Op::Batch { ops });
-        let applied = guard::catch("an import try", || self.catalog.apply_new(op));
+        let applied = guard::catch("an import try", || {
+            #[cfg(any(test, feature = "test-support"))]
+            let _ = lcc_catalog::fault::hit("search.try");
+            self.catalog.apply_new(op)
+        });
         let applied = match applied {
             Ok(a) => a,
             Err(_panic) => return Err(self.torn_by_search()),

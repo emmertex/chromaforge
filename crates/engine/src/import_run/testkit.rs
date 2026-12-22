@@ -198,13 +198,19 @@ pub struct Synth {
     /// Fail the next call with this kind.
     pub fail: Option<FailKind>,
     pub seen: Seen,
-    /// A hook that runs on every call, before it answers (a user who edits between two turns, from a test).
+    /// A hook that runs on every call, before it answers.
     pub on_ask: Option<Box<dyn FnMut(&mut Planner<'_>)>>,
+    /// A hook that runs on every call that has units, after they are made and before they are handed over: a user who
+    /// edits the library between the plan and the bind.
+    pub after_plan: Option<Box<dyn FnMut(&mut Planner<'_>)>>,
+    /// Make the cursor of the last unit of each chunk one that no import chunk takes (the catalog then refuses the chunk's
+    /// own record, whatever the units are).
+    pub corrupt_cursor: bool,
 }
 
 impl Synth {
     pub fn new(src: Src) -> Synth {
-        Synth { src, not_yet: 0, fail: None, seen: Seen::default(), on_ask: None }
+        Synth { src, not_yet: 0, fail: None, seen: Seen::default(), on_ask: None, after_plan: None, corrupt_cursor: false }
     }
 }
 
@@ -235,13 +241,27 @@ impl UnitSource for Synth {
         if let Some(k) = self.fail.take() {
             return Supply::Failed(k);
         }
-        match ask.cursor {
+        let supply = match ask.cursor {
             Cursor::Masters { after } => self.masters(ask, ids, after),
             Cursor::Copies { after } => self.copies(ask, ids, after),
             Cursor::Albums { after } => self.albums(ask, ids, after),
             Cursor::Stacks { after } => self.stacks(ask, ids, after),
             _ => Supply::Failed(FailKind::Internal),
+        };
+        let mut supply = supply;
+        if let Supply::Ready(p) = &mut supply
+            && self.corrupt_cursor
+            && let Some(u) = p.units.last_mut()
+        {
+            u.after = Cursor::RemoveAlbums;
+            p.cursor = Cursor::RemoveAlbums;
         }
+        if let (Supply::Ready(p), Some(h)) = (&supply, self.after_plan.as_mut())
+            && !p.units.is_empty()
+        {
+            h(ids);
+        }
+        supply
     }
 }
 
@@ -398,11 +418,12 @@ impl Synth {
         let mut units = Vec::new();
         for k in todo.iter().take(ask.limit) {
             let after = Cursor::Stacks { after: Some(k.id) };
-            let mut members: Vec<PhotoId> = k.members.iter().filter_map(|m| master_photo(ids.catalog(), ask.import, *m)).collect();
+            let mut members: Vec<PhotoId> = k.members.iter().filter_map(|m| master_photo(ids.catalog(), ask.import, *m)).filter(|p| ids.catalog().photo(*p).is_some()).collect();
             if k.poison {
                 members.push(PhotoId(9_999_999));
             }
-            if members.len() < 2 {
+            // (a source stack that is in the library already: no row, no unit)
+            if members.len() < 2 || members.iter().any(|m| ids.catalog().stacks().any(|k| k.photos.contains(m))) && !k.poison {
                 continue;
             }
             let id: StackId = ids.stack_id();
@@ -574,7 +595,10 @@ pub fn expected(src: &Src, before: &Before, update_existing: bool, left_out: &BT
         let path = path_of(c, left_out);
         let members: Vec<String> = c.members.iter().filter_map(|m| master_in(*m)).map(|m| format!("{}#", m.path)).collect();
         let entry = albums.entry(path).or_insert_with(|| json!({"folder": c.kind == CollKind::Set, "photos": Vec::<String>::new(), "order": Vec::<String>::new()}));
-        if let Some(list) = entry.get_mut("photos").and_then(Value::as_array_mut) {
+        // (a set holds no photos: the catalog refuses them, and the collection is left out of the model's photos)
+        if c.kind == CollKind::Collection
+            && let Some(list) = entry.get_mut("photos").and_then(Value::as_array_mut)
+        {
             for m in members {
                 if !list.contains(&json!(m)) {
                     list.push(json!(m));

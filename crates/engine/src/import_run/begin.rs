@@ -203,12 +203,14 @@ impl Session {
     /// The exceptions file of an import, made from its stored rows now (Forget calls this before it drops them).
     pub fn write_import_exceptions(&self, import: ImportId) -> FileOutcome {
         let (Some(dir), Some(rec)) = (self.catalog_dir(), self.catalog.import(import)) else { return FileOutcome::NotAttempted };
-        match super::exceptions_file::write_exceptions_file(dir, import, rec, &self.catalog.import_unread_exceptions(import)) {
-            Ok(w) => FileOutcome::Written(w),
-            Err(e) => {
+        let unread = self.catalog.import_unread_exceptions(import);
+        match crate::guard::catch("the exceptions file", || super::exceptions_file::write_exceptions_file(dir, import, rec, &unread)) {
+            Ok(Ok(w)) => FileOutcome::Written(w),
+            Ok(Err(e)) => {
                 log::error!("import: {e}");
                 FileOutcome::Failed(e.kind)
             }
+            Err(_panic) => FileOutcome::Failed(FailKind::Internal),
         }
     }
 }

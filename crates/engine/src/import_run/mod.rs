@@ -419,8 +419,35 @@ impl Run {
 
     // ---- the step
 
-    /// Do the next thing: at most one turn. `source` makes the units.
+    /// Do the next thing: at most one turn. `source` makes the units. When the run ends it lets go of the library at once:
+    /// another import may begin while this value is still held.
     pub fn step(&mut self, s: &mut Session, host: TurnHost, source: &mut dyn UnitSource) -> Step {
+        let was_over = self.end.is_some();
+        let step = self.step_inner(s, host, source);
+        if !was_over && matches!(step, Step::Ended(_)) && self.guard.is_current(s) {
+            s.end_import_run();
+        }
+        step
+    }
+
+    /// [`Run::step_logic`], and a panic in it (the maker's, or the run's own) is caught: the catalog is torn and the reopen has
+    /// taken over, or the import ends `Failed(Internal)` with no status written (it reads as interrupted at the next open).
+    fn step_inner(&mut self, s: &mut Session, host: TurnHost, source: &mut dyn UnitSource) -> Step {
+        match crate::guard::catch("an import step", || self.step_logic(s, host, source)) {
+            Ok(step) => step,
+            Err(_panic) => {
+                if s.catalog.is_suspect() {
+                    match s.handed_to_reopen(false) {
+                        TurnOutcome::Torn(t) => return self.torn(t),
+                        _ => return self.ended(End::Failed(FailKind::Internal), StatusWritten::NotWritten, FileOutcome::NotAttempted, None),
+                    }
+                }
+                self.ended(End::Failed(FailKind::Internal), StatusWritten::NotWritten, FileOutcome::NotAttempted, None)
+            }
+        }
+    }
+
+    fn step_logic(&mut self, s: &mut Session, host: TurnHost, source: &mut dyn UnitSource) -> Step {
         if let Some(e) = &self.end {
             return Step::Ended(e.clone());
         }
@@ -761,7 +788,15 @@ impl Run {
 
     /// The catalog refused the chunk: find the record, and stop at it or leave it out.
     fn rejected(&mut self, s: &mut Session, host: TurnHost, mut work: Box<Work>, refused: CatalogError) -> Step {
-        let (index, reason, tries) = match s.search_rejected(&work.units, &mut self.hook) {
+        // (the refused batch was taken back: the records are as they were, but the photos it replaced are new `Arc`s)
+        if !bind::repin(&mut work.units, &s.catalog) {
+            return self.replan(s, host);
+        }
+        let found = s.search_rejected(&work.units, &mut self.hook);
+        if !bind::repin(&mut work.units, &s.catalog) {
+            return self.replan(s, host);
+        }
+        let (index, reason, tries) = match found {
             Searched::Torn(t) => return self.torn(t),
             Searched::Unfit(Unfit::Stale) => return self.replan(s, host),
             Searched::Unfit(Unfit::Internal(why)) => {

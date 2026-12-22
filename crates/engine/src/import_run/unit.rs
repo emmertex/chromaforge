@@ -106,6 +106,12 @@ impl Planner<'_> {
         self.catalog
     }
 
+    /// For tests: the user edits the library between two of the maker's calls.
+    #[cfg(test)]
+    pub(crate) fn catalog_mut(&mut self) -> &mut Catalog {
+        self.catalog
+    }
+
     pub fn photo_id(&mut self) -> PhotoId {
         self.catalog.alloc_photo_id()
     }
