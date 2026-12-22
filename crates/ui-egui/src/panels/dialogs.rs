@@ -13,10 +13,54 @@ use crate::theme::Tokens;
 /// Rows the Rename dialog previews.
 const RENAME_PREVIEW_ROWS: usize = 6;
 
+/// What the Rename preview takes from the catalog for one selection: how many files are renamed and its first rows
+/// (with the companion JPEGs a rename takes along). Reading the companions scans the whole catalog
+/// ([`lcc_engine::rename::with_companions`]), so it is done when the selection or the catalog changes, never when the
+/// template or the start number does (every keystroke).
+#[derive(Clone)]
+struct PreviewSelection {
+    /// What the selection and the catalog's revision were.
+    key: u64,
+    total: usize,
+    first: std::sync::Arc<Vec<std::sync::Arc<lcc_catalog::Photo>>>,
+    /// How many times the catalog was read for this dialog (the one cost of a preview that grows with the catalog).
+    scans: usize,
+}
+
+const PREVIEW_SELECTION: &str = "rename-preview-selection";
+
+/// The [`PreviewSelection`] of `ids`, from the dialog's cache while neither they nor the catalog changed.
+fn preview_selection(ctx: &egui::Context, catalog: &lcc_catalog::Catalog, ids: &[lcc_catalog::PhotoId]) -> PreviewSelection {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (catalog.revision, ids).hash(&mut h);
+    let key = h.finish();
+    let slot = egui::Id::new(PREVIEW_SELECTION);
+    let before = ctx.data(|d| d.get_temp::<PreviewSelection>(slot));
+    if let Some(cached) = before.as_ref().filter(|c| c.key == key) {
+        return cached.clone();
+    }
+    let photos = lcc_engine::rename::rename_photos(catalog, ids);
+    let total = photos.len();
+    let first: Vec<_> = photos.into_iter().take(RENAME_PREVIEW_ROWS).collect();
+    // the companion JPEGs a rename takes along, as the rename itself plans them (once per selection)
+    let first = lcc_engine::rename::with_companions(catalog, first);
+    let made = PreviewSelection { key, total, first: std::sync::Arc::new(first), scans: before.map_or(0, |b| b.scans).saturating_add(1) };
+    ctx.data_mut(|d| d.insert_temp(slot, made.clone()));
+    made
+}
+
+/// Times the open Rename dialog read the catalog for its preview.
+#[cfg(test)]
+fn preview_scans(ctx: &egui::Context) -> usize {
+    ctx.data(|d| d.get_temp::<PreviewSelection>(egui::Id::new(PREVIEW_SELECTION))).map_or(0, |c| c.scans)
+}
+
 /// The Rename dialog's preview: its first rows (`None` while being planned) and how many files
 /// are renamed. Which names are taken is checked on disk, which can block on a slow drive, so the
 /// rows are planned on a worker thread, and only when the template, start number, photos or
-/// catalog change — never once per frame.
+/// catalog change — never once per frame. A template or start-number change plans again but does
+/// not read the catalog again ([`PreviewSelection`]).
 pub(crate) fn rename_preview(
     app: &mut LccApp,
     ctx: &egui::Context,
@@ -26,10 +70,10 @@ pub(crate) fn rename_preview(
     use std::hash::{Hash, Hasher};
     type Rows = std::sync::Arc<std::sync::Mutex<Option<Vec<lcc_engine::rename::RenamePlan>>>>;
     let ids = app.session.selected();
-    let photos = lcc_engine::rename::rename_photos(&app.session.catalog, &ids);
-    let total = photos.len();
+    let selection = preview_selection(ctx, &app.session.catalog, &ids);
+    let total = selection.total;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (template, start, app.session.catalog.revision, &ids).hash(&mut h);
+    (template, start, selection.key).hash(&mut h);
     let key = h.finish();
     let id = egui::Id::new("rename-preview-rows");
     let read = |rows: &Rows| rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
@@ -39,9 +83,7 @@ pub(crate) fn rename_preview(
         return (read(&rows), total);
     }
     let rows: Rows = Default::default();
-    let first: Vec<_> = photos.into_iter().take(RENAME_PREVIEW_ROWS).collect();
-    // the companion JPEGs a rename takes along, as the rename itself plans them (once per preview)
-    let first = lcc_engine::rename::with_companions(&app.session.catalog, first);
+    let first = selection.first;
     let (out, template, repaint) = (rows.clone(), template.to_string(), ctx.clone());
     let exists = app.session.media.availability.probe();
     let work = move || {
@@ -57,6 +99,52 @@ pub(crate) fn rename_preview(
     work();
     ctx.data_mut(|d| d.insert_temp(id, (key, rows.clone())));
     (read(&rows), total)
+}
+
+#[cfg(test)]
+mod rename_preview_tests {
+    use super::*;
+
+    fn app() -> LccApp {
+        LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() })
+    }
+
+    fn select(app: &mut LccApp, ids: &[lcc_catalog::PhotoId]) {
+        let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
+        app.session.execute("library.select", &json!({"ids": ids, "active": ids.first()})).expect("select");
+    }
+
+    /// Typing in the template and changing the start number plan the rows again but never read the catalog again; a
+    /// different selection or a changed catalog does, once. (The rows are planned on a worker; what is asserted is how
+    /// often the interface thread scanned the catalog.)
+    #[test]
+    fn the_rename_preview_reads_the_catalog_once_per_selection_not_per_keystroke() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let all: Vec<_> = app.session.catalog.photos().map(|p| p.id).collect();
+        assert!(all.len() >= 4, "the demo catalog has photos to select");
+        select(&mut app, &all[..3]);
+        for (template, start) in [("a", 1), ("ab", 1), ("ab", 2), ("{name}-{seq}", 7), ("ab", 2)] {
+            let (_, total) = rename_preview(&mut app, &ctx, template, start);
+            assert_eq!(total, 3);
+        }
+        assert_eq!(preview_scans(&ctx), 1, "five template or start-number changes: the catalog was read once");
+        // every frame between keystrokes costs nothing either
+        for _ in 0..10 {
+            rename_preview(&mut app, &ctx, "ab", 2);
+        }
+        assert_eq!(preview_scans(&ctx), 1);
+        // another selection: read again, once
+        select(&mut app, &all[..2]);
+        for template in ["x", "xy"] {
+            assert_eq!(rename_preview(&mut app, &ctx, template, 1).1, 2);
+        }
+        assert_eq!(preview_scans(&ctx), 2);
+        // the catalog changed under the dialog (a revision): the companions are looked up again
+        app.session.execute("photo.rate", &json!({"rating": 4})).expect("rate");
+        rename_preview(&mut app, &ctx, "xy", 1);
+        assert_eq!(preview_scans(&ctx), 3);
+    }
 }
 
 /// The Export dialog's watermark preview: the first exported photo, as wide as the dialog whatever
