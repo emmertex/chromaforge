@@ -370,3 +370,77 @@ fn only_the_active_hdr_photo_is_sharp_on_an_hdr_display() {
     assert!(h.app.renderer.hdr_view.contains_key(&pane(1)));
     assert!(!h.app.renderer.hdr_view.contains_key(&pane(0)));
 }
+
+/// The screen pixels of `area`, keyed by the photo pixel each shows, of a photo drawn 1:1 at `img`.
+fn photo_pixels(h: &Headless, img: Rect, area: Rect) -> std::collections::HashMap<(i64, i64), egui::Color32> {
+    let screen = h.paint();
+    let area = area.intersect(img);
+    let mut out = std::collections::HashMap::new();
+    for y in area.top().ceil() as usize..area.bottom().floor() as usize {
+        for x in area.left().ceil() as usize..area.right().floor() as usize {
+            if let Some(p) = screen.pixels.get(y * screen.size[0] + x) {
+                out.insert(((x as f32 - img.left()).round() as i64, (y as f32 - img.top()).round() as i64), *p);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn survey_at_100_percent_shows_the_loupes_pixels() {
+    let (mut h, ids, _) = survey();
+    let raw: Vec<u64> = ids.iter().map(|p| p.0).collect();
+    let sharp = json!({"light.exposure": 0.4, "detail.sharpenAmount": 120, "detail.sharpenRadius": 1.5,
+        "detail.nrLuminance": 40, "detail.nrColor": 40, "effects.clarity": 40, "effects.texture": 30});
+    // one photo plainly edited, one also cropped, straightened and rotated
+    for (i, id) in raw.iter().take(2).enumerate() {
+        h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id]}}), T);
+        let r = h.request("engine.execute", json!({"command": "develop.set", "params": {"values": sharp}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        if i == 1 {
+            for (command, params) in [("photo.rotateRight", json!({})), ("crop.set", json!({"rect": [0.1, 0.15, 0.8, 0.9], "angle": 3.0}))] {
+                let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+                assert_eq!(r["ok"], true, "{command}: {r}");
+            }
+        }
+    }
+    for i in 0..3 {
+        let pan = (0.3, 0.4);
+        h.request("engine.execute", json!({"command": "library.select", "params": {"ids": raw, "active": raw[i]}}), T);
+        run(&mut h, "view.survey");
+        h.app.survey_zoom.set(ids[i], View { zoom: Zoom::Percent(100.0), pan });
+        h.settle(T);
+        assert!(h.app.survey_zoom.sharp(ids[i]), "photo {i}");
+        // the cell's picture area, clear of the ring around it
+        let cell = widget(&h, &format!("cull:{}", raw[i])).unwrap();
+        let img = h.app.image_rect.unwrap();
+        let canvas = h.app.canvas_rect.unwrap().shrink(14.0);
+        let (cw, ch) = (canvas.width() / 2.0, canvas.height() / 2.0);
+        let cols = crate::panels::compare::survey_columns(4, canvas);
+        assert_eq!(cols, 2);
+        let tile = Rect::from_min_size(pos2(canvas.left() + (i % 2) as f32 * cw, canvas.top() + (i / 2) as f32 * ch), vec2(cw, ch)).shrink(40.0);
+        let survey_px = photo_pixels(&h, img, tile);
+        assert_eq!(cell, img);
+
+        h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [raw[i]]}}), T);
+        h.app.ui.view = ViewMode::Detail;
+        h.settle(T);
+        h.request("engine.execute", json!({"command": "view.navigate", "params": {"zoom": {"percent": 100.0}, "pan": [pan.0, pan.1]}}), T);
+        h.settle(T);
+        let img = h.app.image_rect.unwrap();
+        let loupe_px = photo_pixels(&h, img, h.app.canvas_rect.unwrap().shrink(60.0));
+        let (mut same, mut differ, mut worst) = (0usize, 0usize, 0u8);
+        for (at, a) in &survey_px {
+            let Some(b) = loupe_px.get(at) else { continue };
+            let d = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
+            if d == 0 {
+                same += 1;
+            } else {
+                differ += 1;
+                worst = worst.max(d);
+            }
+        }
+        assert!(same + differ > 20_000, "photo {i}: too little to compare ({})", same + differ);
+        assert!(worst <= 2 && differ * 100 <= same + differ, "photo {i}: {differ} of {} differ, worst {worst}", same + differ);
+    }
+}

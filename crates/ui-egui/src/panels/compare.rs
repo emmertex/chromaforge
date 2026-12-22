@@ -259,7 +259,10 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
     let mut own_aspect = None;
     if let Some(tex) = app.renderer.textures.get(&slot).filter(|x| x.photo == id) {
         let texture_aspect = tex.size[0].max(1) as f32 / tex.size[1].max(1) as f32;
-        display = super::detail::fit_rect(img_area, texture_aspect, zoom, native, ppp, pan_of(app));
+        // a Survey photo's small render has a rounded shape: zoomed, its own pixels decide, or the sharp
+        // detail would be stretched by the difference (the loupe draws by the photo's shape too)
+        let drawn = if survey && crate::region::same_aspect(texture_aspect, aspect) { aspect } else { texture_aspect };
+        display = super::detail::fit_rect(img_area, drawn, zoom, native, ppp, pan_of(app));
         p.image(tex.id(), display, uv, Color32::WHITE);
         own_aspect = Some(texture_aspect);
         if let Some(h) = super::detail::hdr_texture(app, hdr_view, id, hdr_key) {
