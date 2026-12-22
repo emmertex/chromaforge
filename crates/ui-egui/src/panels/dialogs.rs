@@ -111,52 +111,6 @@ const EXPORT_NAMING_TEMPLATES: &[(&str, &str)] = &[
     ("{date:%Y%m%d}-{name}", "Date - Filename"),
 ];
 
-#[cfg(test)]
-mod rename_preview_tests {
-    use super::*;
-
-    fn app() -> LccApp {
-        LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() })
-    }
-
-    fn select(app: &mut LccApp, ids: &[lcc_catalog::PhotoId]) {
-        let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
-        app.session.execute("library.select", &json!({"ids": ids, "active": ids.first()})).expect("select");
-    }
-
-    /// Typing in the template and changing the start number plan the rows again but never read the catalog again; a
-    /// different selection or a changed catalog does, once. (The rows are planned on a worker; what is asserted is how
-    /// often the interface thread scanned the catalog.)
-    #[test]
-    fn the_rename_preview_reads_the_catalog_once_per_selection_not_per_keystroke() {
-        let mut app = app();
-        let ctx = egui::Context::default();
-        let all: Vec<_> = app.session.catalog.photos().map(|p| p.id).collect();
-        assert!(all.len() >= 4, "the demo catalog has photos to select");
-        select(&mut app, &all[..3]);
-        for (template, start) in [("a", 1), ("ab", 1), ("ab", 2), ("{name}-{seq}", 7), ("ab", 2)] {
-            let (_, total) = rename_preview(&mut app, &ctx, template, start);
-            assert_eq!(total, 3);
-        }
-        assert_eq!(preview_scans(&ctx), 1, "five template or start-number changes: the catalog was read once");
-        // every frame between keystrokes costs nothing either
-        for _ in 0..10 {
-            rename_preview(&mut app, &ctx, "ab", 2);
-        }
-        assert_eq!(preview_scans(&ctx), 1);
-        // another selection: read again, once
-        select(&mut app, &all[..2]);
-        for template in ["x", "xy"] {
-            assert_eq!(rename_preview(&mut app, &ctx, template, 1).1, 2);
-        }
-        assert_eq!(preview_scans(&ctx), 2);
-        // the catalog changed under the dialog (a revision): the companions are looked up again
-        app.session.execute("photo.rate", &json!({"rating": 4})).expect("rate");
-        rename_preview(&mut app, &ctx, "xy", 1);
-        assert_eq!(preview_scans(&ctx), 3);
-    }
-}
-
 /// The Export dialog's watermark preview: the first exported photo, as wide as the dialog whatever
 /// its shape, with the watermark drawn on it as the file will have it at size `resize` (`None` =
 /// full size). On a worker thread, once per photo, catalog change and size step, the cached
@@ -7180,5 +7134,51 @@ mod export_settings_tests {
                 assert_eq!(opts.destination_mode, DestinationMode::default());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod rename_preview_tests {
+    use super::*;
+
+    fn app() -> LccApp {
+        LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() })
+    }
+
+    fn select(app: &mut LccApp, ids: &[lcc_catalog::PhotoId]) {
+        let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
+        app.session.execute("library.select", &json!({"ids": ids, "active": ids.first()})).expect("select");
+    }
+
+    /// Typing in the template and changing the start number plan the rows again but never read the catalog again; a
+    /// different selection or a changed catalog does, once. (The rows are planned on a worker; what is asserted is how
+    /// often the interface thread scanned the catalog.)
+    #[test]
+    fn the_rename_preview_reads_the_catalog_once_per_selection_not_per_keystroke() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let all: Vec<_> = app.session.catalog.photos().map(|p| p.id).collect();
+        assert!(all.len() >= 4, "the demo catalog has photos to select");
+        select(&mut app, &all[..3]);
+        for (template, start) in [("a", 1), ("ab", 1), ("ab", 2), ("{name}-{seq}", 7), ("ab", 2)] {
+            let (_, total) = rename_preview(&mut app, &ctx, template, start);
+            assert_eq!(total, 3);
+        }
+        assert_eq!(preview_scans(&ctx), 1, "five template or start-number changes: the catalog was read once");
+        // every frame between keystrokes costs nothing either
+        for _ in 0..10 {
+            rename_preview(&mut app, &ctx, "ab", 2);
+        }
+        assert_eq!(preview_scans(&ctx), 1);
+        // another selection: read again, once
+        select(&mut app, &all[..2]);
+        for template in ["x", "xy"] {
+            assert_eq!(rename_preview(&mut app, &ctx, template, 1).1, 2);
+        }
+        assert_eq!(preview_scans(&ctx), 2);
+        // the catalog changed under the dialog (a revision): the companions are looked up again
+        app.session.execute("photo.rate", &json!({"rating": 4})).expect("rate");
+        rename_preview(&mut app, &ctx, "xy", 1);
+        assert_eq!(preview_scans(&ctx), 3);
     }
 }

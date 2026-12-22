@@ -253,7 +253,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/edit_in.rs::say_warnings::Toast::new::{name}{}",
+   "key": "crates/ui-egui/src/edit_in.rs::say_warnings::Toast::new::<text>",
    "class": "result"
   },
   {
@@ -282,6 +282,30 @@
   },
   {
    "key": "crates/ui-egui/src/edit_in.rs::run_preset::toast_error::<e.clone()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::say::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::say::toast::Saved export preset “{}”",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::save_new::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::update_preset::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::start::toast::Saved export preset “{}”",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::start::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -825,11 +849,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/menus.rs::edit_in_inner::toast::{name} opened for editing; it is stacked with the original",
-   "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/menus.rs::edit_in_inner::toast::{n} photos opened for editing; each is stacked with its original",
+   "key": "crates/ui-egui/src/menus.rs::edit_in_inner::toast::<edit_external_notice(&paths, &lcc_engine::export_warnings::w>",
    "class": "result"
   },
   {
@@ -918,6 +938,26 @@
   },
   {
    "key": "crates/ui-egui/src/modern_sources.rs::picker::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/naming_box.rs::remember::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/naming_box.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/naming_box.rs::show::toast::Saved naming preset “{}”",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/naming_box.rs::show::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/naming_box.rs::show::toast_error::<e>#3",
    "class": "failure"
   },
   {
@@ -2692,50 +2732,6 @@
   },
   {
    "key": "crates/ui-egui/src/web_module.rs::start::toast_error::<e>#2",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/export_popup.rs::say::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/export_popup.rs::say::toast::Saved export preset “{}”",
-   "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/export_popup.rs::update_preset::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/export_popup.rs::start::toast::Saved export preset “{}”",
-   "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/export_popup.rs::start::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/naming_box.rs::show::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/naming_box.rs::show::toast::Saved naming preset “{}”",
-   "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/naming_box.rs::show::toast_error::<e>#2",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/naming_box.rs::show::toast_error::<e>#3",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/export_popup.rs::save_new::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/naming_box.rs::remember::toast_error::<e.to_string()>",
    "class": "failure"
   }
  ]
