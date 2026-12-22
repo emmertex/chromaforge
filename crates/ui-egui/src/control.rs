@@ -1010,18 +1010,10 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         }
         out
     };
-    // remember for Export with Previous (and to prefill the dialog)
-    let mut last = p.clone();
-    if let Some(o) = last.as_object_mut() {
-        o.remove("id");
-        o.remove("ids");
-        o.remove("path");
-        o.insert("dir".into(), json!(dir));
-    }
-    app.session.last_export = Some(last);
-    // the Previous Export source in the Library panel
-    app.session.record_export(&ids);
-    let _ = app.session.save_prefs();
+    // remember for Export with Previous (to prefill the dialog) and the Previous Export source in the Library panel: the
+    // one place every front end does it. The app has no default size (it writes full size: the MCP tool and the
+    // headless backend are the ones that default).
+    app.session.remember_export(p, &dir, false, &ids);
     Ok(out)
 }
 

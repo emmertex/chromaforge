@@ -254,7 +254,7 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "tiffCompression": {"type": "string", "enum": ["none", "lzw", "zip", "packBits"]},
                     "dngCompression": {"type": "string", "enum": ["lossless", "deflate", "uncompressed", "lossy"]},
                     "format": {"type": "string", "enum": lcc_engine::export::ExportFormat::NAMES, "description": "psd = a flat PSD (no layers); exr = scene-linear OpenEXR (bitDepth 16 half, default, or 32 float; exrPrimaries); rendereddng = Render to DNG, a linear 16-bit float DNG of the rendered photo with the edit baked in; original = the file as is + an XMP sidecar with the edits; dng = raw photos as DNG with the edits embedded"},
-                    "longEdge": {"type": "integer", "description": "Output long edge in px. When no size param is given: 3000 (original and dng are written as they are); 0 = full size (cropped, native resolution)"},
+                    "longEdge": {"type": "integer", "description": "Output long edge in px. When no size param is given: 3000 (original and dng are written as they are; a video clip's movie is sized by videoMaxSide); 0 = full size (cropped, native resolution)"},
                     "shortEdge": {"type": "integer", "description": "Output short edge in px"},
                     "width": {"type": "integer", "description": "Output width in px (with height: fit inside width × height, either orientation, unless `fit` says otherwise)"},
                     "height": {"type": "integer", "description": "Output height in px"},
@@ -473,32 +473,32 @@ fn activate(b: &mut dyn Backend, args: &Value) -> Result<(), BackendError> {
 }
 
 /// The `export` tool's documented size: a long edge of 3000 px for a rendered picture when neither the call nor its
-/// preset names one. The headless backend would apply it itself, the desktop app's `app.export` writes full size, so it is said here.
+/// preset names one ([`lcc_engine::export::ExportOptions::default_size`], the one decision the headless backend takes
+/// too). The headless backend would apply it itself; the desktop app's own `app.export` has no default and writes full
+/// size, so the tool says it, once, as a `longEdge` the backend then sees as named. A window-less backend (the headless
+/// one) applies the same decision itself, where it also knows which photos are clips ([`Backend::has_ui`]), so the tool
+/// leaves it alone.
 fn default_export_size(b: &mut dyn Backend, p: &mut Value) -> Result<(), BackendError> {
-    use lcc_engine::export::{ExportFormat, ExportOptions};
-    if ExportOptions::has_size_param(p) {
+    use lcc_engine::export::ExportOptions;
+    if !b.has_ui() {
         return Ok(());
     }
-    let named = |v: &Value| v.get("format").and_then(Value::as_str).map(str::to_string);
-    let mut format = named(p);
-    if let Some(name) = p.get("preset").and_then(Value::as_str).map(|n| n.trim().to_string()) {
-        let presets = exec(b, "export.presets", json!({}))?;
-        let preset = presets.as_array().and_then(|a| a.iter().find(|x| x["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&name))));
-        // a preset that names a size keeps it; an unknown one is the export's to refuse
-        if preset.is_none_or(|x| ExportOptions::has_size_param(&x["params"])) {
-            return Ok(());
+    let preset_params = match p.get("preset").and_then(Value::as_str).map(|n| n.trim().to_string()) {
+        Some(name) => {
+            let presets = exec(b, "export.presets", json!({}))?;
+            let preset = presets.as_array().and_then(|a| a.iter().find(|x| x["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&name))));
+            match preset {
+                Some(x) => Some(x["params"].clone()),
+                // an unknown one is the export's to refuse
+                None => return Ok(()),
+            }
         }
-        format = format.or_else(|| preset.and_then(|x| named(&x["params"])));
+        None => None,
+    };
+    let layers: Vec<&Value> = std::iter::once(&*p).chain(preset_params.as_ref()).collect();
+    if let Some(size) = ExportOptions::default_size(&layers, None) {
+        p["longEdge"] = json!(size.value as u32);
     }
-    // a copy of the original, or a DNG, is written as it is unless a size is asked for
-    let format = format.or_else(|| {
-        let path = p.get("path").and_then(Value::as_str)?;
-        Some(std::path::Path::new(path).extension()?.to_string_lossy().into_owned())
-    });
-    if format.and_then(|f| ExportFormat::parse(&f)).is_some_and(|f| !f.is_rendered()) {
-        return Ok(());
-    }
-    p["longEdge"] = json!(crate::headless::DEFAULT_LONG_EDGE);
     Ok(())
 }
 

@@ -1556,6 +1556,11 @@ pub struct ExportOptions {
     /// OpenEXR: the primaries of the linear samples.
     #[serde(default)]
     pub exr_primaries: ExrPrimaries,
+    /// `resize` is [`DEFAULT_EXPORT_LONG_EDGE`] ([`ExportOptions::apply_default_size`]), not a size the caller asked for:
+    /// a video clip, which a movie is sized by `video_max_side` alone, does not report it as a choice it was written
+    /// without ([`movie_ignored_note`]). Never stored or read back.
+    #[serde(skip)]
+    pub size_is_default: bool,
 }
 
 impl Default for ExportOptions {
@@ -1597,9 +1602,14 @@ impl Default for ExportOptions {
             video_quality: 80,
             video_max_side: None,
             exr_primaries: ExrPrimaries::Rec2020,
+            size_is_default: false,
         }
     }
 }
+
+/// The long edge an export that names no size is written at when it comes through the MCP `export` tool or the
+/// headless backend (the desktop app's own `app.export` with no size writes full size: [`ExportOptions::default_size`]).
+pub const DEFAULT_EXPORT_LONG_EDGE: u32 = 3000;
 
 /// The refusal of a command that runs a whole export on the calling thread while another export is in flight: the
 /// desktop app's own exports run on workers and hold a row of kind `export`, and a second job writing to the same
@@ -2277,6 +2287,7 @@ impl ExportOptions {
                 v.clamp(u64::from(crate::export_video::VIDEO_MAX_SIDE_RANGE.0), u64::from(crate::export_video::VIDEO_MAX_SIDE_RANGE.1)) as u32
             }),
             exr_primaries: s("exrPrimaries").and_then(ExrPrimaries::parse).unwrap_or(d.exr_primaries),
+            size_is_default: false,
         }
     }
 
@@ -2324,6 +2335,55 @@ impl ExportOptions {
             o.retain(|_, v| !v.is_null());
         }
         v
+    }
+
+    /// The size an export gets when it names none, for the MCP `export` tool and the headless backend (the one place
+    /// that decides, so the tool, which forwards the size to a backend that has no default of its own, and the headless
+    /// backend, which applies it itself, agree): [`DEFAULT_EXPORT_LONG_EDGE`] for a rendered picture, and `None` when
+    ///
+    /// - any of `layers` (the call's params, and its preset's params when it names one) names a size (even 0 = full size),
+    /// - the format is not a rendered one: a copy of the original, or a DNG, is written as it is unless a size is asked for,
+    /// - a `path` names a movie (`.mp4`, `.mov`): the file is a clip's movie, which a still's size never applies to.
+    ///
+    /// `format` is the format the export is written in, when the caller has resolved it; `None` reads it from the
+    /// layers (`format`, else the extension of `path`), as the tool does before the backend has.
+    /// A video clip exported to a folder in a rendered format is a movie too: [`ExportOptions::apply_default_size`] marks
+    /// the size as the default, so the clip does not report it as ignored.
+    pub fn default_size(layers: &[&serde_json::Value], format: Option<ExportFormat>) -> Option<Resize> {
+        if layers.iter().any(|l| Self::has_size_param(l)) {
+            return None;
+        }
+        let path = layers.iter().find_map(|l| l.get("path").and_then(serde_json::Value::as_str));
+        if matches!(path.and_then(ExtensionPick::of), Some(ExtensionPick::Movie(_))) {
+            return None;
+        }
+        let format = format.or_else(|| {
+            let named = layers.iter().find_map(|l| l.get("format").and_then(serde_json::Value::as_str));
+            match named {
+                Some(name) => ExportFormat::parse(name),
+                None => match path.and_then(ExtensionPick::of) {
+                    Some(ExtensionPick::Still(f)) => Some(f),
+                    _ => None,
+                },
+            }
+        });
+        if format.is_some_and(|f| !f.is_rendered()) {
+            return None;
+        }
+        Some(Resize::long_edge(DEFAULT_EXPORT_LONG_EDGE))
+    }
+
+    /// Give these options [`ExportOptions::default_size`] of `p` (the call's resolved params), marked as the default.
+    /// Whether it applied.
+    pub fn apply_default_size(&mut self, p: &serde_json::Value) -> bool {
+        match Self::default_size(&[p], Some(self.format)) {
+            Some(resize) => {
+                self.resize = Some(resize);
+                self.size_is_default = true;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Whether `p` names an output size (any of [`SIZE_PARAMS`], even 0 = full size; `null` is "not given").
@@ -4156,7 +4216,8 @@ fn movie_ignored_note(o: &ExportOptions, p: &lcc_catalog::Photo, name: &str) -> 
     if o.sharpen != SharpenFor::None {
         ignored.push("output sharpening");
     }
-    if o.resize.is_some() {
+    // (the default size is nobody's choice: it is never said to have been left out)
+    if o.resize.is_some() && !o.size_is_default {
         let (w, h) = developed_size(p);
         let movie = o.video_max_side.map_or(w.max(h), |m| w.max(h).min(f64::from(m)));
         let (sw, sh) = output_size(p, o);
@@ -8554,6 +8615,46 @@ mod tests {
             assert!(!ExportOptions::has_size_param(&json!({ *key: null })), "{key}");
             assert!(ExportOptions::has_size_param(&json!({ *key: 0 })), "{key}");
         }
+    }
+
+    /// The default size, for the MCP tool and the headless backend alike: a picture's, never a copy's or a movie's, and
+    /// never over a size any layer (the call or its preset) names.
+    #[test]
+    fn the_default_size_applies_to_a_rendered_picture_with_no_size_and_no_movie_path() {
+        let default = Some(Resize::long_edge(DEFAULT_EXPORT_LONG_EDGE));
+        let on = |layers: &[serde_json::Value], format: Option<ExportFormat>| {
+            let refs: Vec<&serde_json::Value> = layers.iter().collect();
+            ExportOptions::default_size(&refs, format)
+        };
+        assert_eq!(on(&[json!({})], None), default, "a call that names nothing");
+        assert_eq!(on(&[json!({"path": "a.png"})], None), default);
+        assert_eq!(on(&[json!({"longEdge": null})], None), default, "null is not given");
+        // a size in any layer: the call's, or its preset's (a size of 0 is full size, named)
+        for size in SIZE_PARAMS {
+            assert_eq!(on(&[json!({ *size: 5 })], None), None, "{size}");
+            assert_eq!(on(&[json!({}), json!({ *size: 0 })], None), None, "a preset's {size}");
+        }
+        // a copy of the original, or a DNG, is written as it is; the format may be the call's, the preset's, or its path's
+        assert_eq!(on(&[json!({"format": "original"})], None), None);
+        assert_eq!(on(&[json!({}), json!({"format": "dng"})], None), None);
+        assert_eq!(on(&[json!({"path": "a.DNG"})], None), None);
+        assert_eq!(on(&[json!({"format": "jpeg"}), json!({"format": "dng"})], None), default, "the call's format wins over its preset's");
+        assert_eq!(on(&[json!({"format": "png", "path": "a.dng"})], None), default, "a format named beats the extension");
+        assert_eq!(on(&[json!({"path": "a.xyz"})], None), default, "an extension that names nothing leaves the format to the export");
+        // a format the caller resolved is the one that counts
+        assert_eq!(on(&[json!({})], Some(ExportFormat::Original)), None);
+        assert_eq!(on(&[json!({})], Some(ExportFormat::Png)), default);
+        // a path that names a movie is a clip's movie, whatever else is said (the extension's case does not matter)
+        for path in ["a.mp4", "a.MOV", "dir.d/a.mp4"] {
+            assert_eq!(on(&[json!({ "path": path })], None), None, "{path}");
+            assert_eq!(on(&[json!({ "path": path, "format": "png" })], Some(ExportFormat::Png)), None, "{path}");
+        }
+        assert_eq!(on(&[json!({"path": "dir.mp4/a.png"})], None), default, "the dots of a folder name are not an extension");
+        // applying it marks the size as nobody's choice
+        let mut o = ExportOptions::default();
+        assert!(o.apply_default_size(&json!({})) && o.size_is_default && o.resize == default);
+        let mut o = ExportOptions::default();
+        assert!(!o.apply_default_size(&json!({"longEdge": 0})) && !o.size_is_default && o.resize.is_none());
     }
 
     #[test]

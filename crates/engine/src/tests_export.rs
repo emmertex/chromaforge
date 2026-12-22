@@ -3140,3 +3140,33 @@ fn a_gain_map_jpeg_keeps_room_for_its_container_description() {
         assert_eq!(e.warnings.iter().any(|w| w.contains("without its caption")), !kept, "{:?}", e.warnings);
     }
 }
+
+/// What every front end remembers of an export for Export with Previous, from the one function they all call: the
+/// params without the photos and the exact file, the folder it went to (or the previous export's when it went to none),
+/// the default size when that was what was written, and the photos as the Previous Export source.
+#[test]
+fn an_export_is_remembered_as_the_one_function_remembers_it() {
+    let mut s = Session::with_demo();
+    let ids: Vec<_> = s.visible_cloned().into_iter().take(2).collect();
+    let remembered = |s: &Session| s.last_export.clone().unwrap();
+    let call = json!({"id": 7, "ids": [1, 2], "path": "/x/a.png", "format": "png", "quality": 70, "dir": "/ignored-by-the-argument"});
+    // the folder is the argument's, not the call's `dir` (the front end resolved it); photos and path are not kept
+    s.remember_export(&call, "/out", false, &ids);
+    assert_eq!(remembered(&s), json!({"format": "png", "quality": 70, "dir": "/out"}));
+    assert_eq!(s.previous_export, ids, "the Previous Export source holds the photos exported");
+    // an export that went to no folder (one path, or each photo's own) keeps the folder of the last
+    s.remember_export(&json!({"format": "jpeg"}), "", false, &ids);
+    assert_eq!(remembered(&s), json!({"format": "jpeg", "dir": "/out"}), "an empty folder is not remembered over a folder");
+    // no folder anywhere: none stored (not an empty one that would blank the dialog's Folder)
+    let mut fresh = Session::with_demo();
+    fresh.remember_export(&json!({"format": "jpeg"}), "", false, &ids);
+    assert_eq!(remembered(&fresh), json!({"format": "jpeg"}));
+    // the default size is remembered as the size written, over any the params held, and only when it was the default
+    s.remember_export(&json!({"format": "png"}), "/out", true, &ids);
+    assert_eq!(remembered(&s)["longEdge"], crate::export::DEFAULT_EXPORT_LONG_EDGE);
+    s.remember_export(&json!({"format": "png", "longEdge": 32}), "/out", false, &ids);
+    assert_eq!(remembered(&s)["longEdge"], 32);
+    // a call that is not an object is remembered as it came (nothing to strip), and does not panic
+    s.remember_export(&json!(null), "/out", true, &ids);
+    assert_eq!(remembered(&s), json!(null));
+}

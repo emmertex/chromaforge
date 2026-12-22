@@ -3456,6 +3456,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&out);
     }
 
+    /// The desktop app's `app.export` remembers an export through the one function every front end calls
+    /// (`Session::remember_export`), as the headless backend does (`lcc-mcp`'s
+    /// `a_headless_export_is_remembered_as_every_front_end_remembers_it`). The two differ in one intended way: the
+    /// app has no default size (an `app.export` with no size writes full size; the MCP tool and the headless backend
+    /// are what default it to 3000 px), so it passes none, and a size-less export remembers no size.
+    #[test]
+    fn an_app_export_is_remembered_as_every_front_end_remembers_it() {
+        let out = lcc_testkit::TempDir::new("lc-export-remembered");
+        let mut h = demo([1200.0, 900.0]);
+        let t = Duration::from_secs(10);
+        h.app.services.write = Some(Box::new(|p: &str, bytes: &[u8]| lcc_engine::export::write_file(p, bytes)));
+        let ids: Vec<lcc_catalog::PhotoId> = h.app.session.visible_cloned().into_iter().take(2).collect();
+        let mut reference = lcc_engine::Session::with_demo();
+        let dir = out.join("folder").to_string_lossy().to_string();
+        let named = json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "dir": dir, "format": "png"});
+        for call in [json!({"longEdge": 32}), json!({})] {
+            let mut p = named.clone();
+            p.as_object_mut().unwrap().extend(call.as_object().unwrap().clone());
+            let r = h.request("engine.execute", json!({"command": "app.export", "params": p.clone()}), t);
+            assert_eq!(r["ok"], true, "{r}");
+            reference.remember_export(&p, &dir, false, &ids);
+            assert_eq!(h.app.session.last_export, reference.last_export, "{p}");
+            assert_eq!(h.app.session.previous_export, reference.previous_export);
+        }
+        assert!(h.app.session.last_export.as_ref().is_some_and(|l| l.get("longEdge").is_none()), "a size-less app export remembers no size");
+        // no folder named: the folder of the last export (the app's own rule), remembered as the folder it went to
+        let p = json!({"ids": [ids[0].0], "format": "png", "longEdge": 32});
+        let r = h.request("engine.execute", json!({"command": "app.export", "params": p.clone()}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        reference.remember_export(&p, &dir, false, &ids[..1]);
+        assert_eq!(h.app.session.last_export, reference.last_export);
+        assert_eq!(h.app.session.last_export.as_ref().and_then(|l| l["dir"].as_str()), Some(dir.as_str()));
+    }
+
     /// #1800: a foreground `app.export` goes on past a photo that fails, as the MCP export does: every other photo is
     /// written and marked exported, and the failed photo has an entry with its error (FX-187 stopped at it). A
     /// single photo that fails is an error.

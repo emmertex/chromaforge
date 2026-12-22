@@ -404,6 +404,107 @@ fn a_clip_exported_to_a_movie_path_takes_the_extensions_movie_format() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A window-less backend the `export` tool talks to as it would a running app: it records what `app.export` is sent.
+#[cfg(not(target_arch = "wasm32"))]
+struct AppStandIn(Arc<std::sync::Mutex<Vec<Value>>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Backend for AppStandIn {
+    fn call(&mut self, _: &str, params: Value) -> Result<Value, String> {
+        match params["command"].as_str() {
+            Some("export.presets") => Ok(json!([])),
+            Some("app.export") => {
+                self.0.lock().unwrap().push(params["params"].clone());
+                Ok(json!({"files": []}))
+            }
+            _ => Ok(json!({})),
+        }
+    }
+    fn has_ui(&self) -> bool {
+        true
+    }
+    fn describe(&self) -> String {
+        "an app".into()
+    }
+}
+
+/// The default export size (a long edge of 3000 px) is one engine decision (`ExportOptions::default_size`) that the
+/// `export` tool (for a running app, which has no default of its own) and the headless backend (which applies it itself)
+/// both take, so they agree: a picture gets it, a copy of the original or a DNG does not, a size named does not, and a
+/// video clip exported as a `.mp4` / `.mov` never does (it used to, and the movie then said it was written without an
+/// image size nobody asked for). A direct desktop `app.export` with no size writes full size (it has no default: the
+/// tool is what says it for a running app), pinned in `ui-egui`'s `export_active` by its own tests.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_default_export_size_is_one_decision_for_the_tool_and_the_headless_backend_and_never_reaches_a_clip() {
+    let dir = std::env::temp_dir().join(format!("lcc-mcp-e2e-default-size-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // a clip wider than the default size (a 4K movie, in effect), and a picture
+    let clip = dir.join("clip.mp4");
+    lcc_video::test_util::write_clip(&clip, 3200, 1600, 3, |_| 120, &[]);
+    let img = lcc_raster::Rgba8 { width: 8, height: 8, data: vec![[20, 3, 9, 255]; 64] };
+    let png = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).unwrap();
+    let still = dir.join("still.png");
+    std::fs::write(&still, png).unwrap();
+    let import = |h: &mut Headless| -> (u64, u64) {
+        let mut ids = |path: &std::path::Path| {
+            let r = h.call("engine.execute", json!({"command": "library.import", "params": {"paths": [path.to_string_lossy()]}})).unwrap();
+            r["imported"][0].as_u64().unwrap_or_else(|| panic!("{path:?}: {r}"))
+        };
+        (ids(&still), ids(&clip))
+    };
+    let out = |name: &str| dir.join(name).to_string_lossy().to_string();
+
+    // what each side decides, per call: (target: photo or clip, the call's own params, a default is applied)
+    let cases = [
+        ("photo", json!({"path": out("p.png")}), true),
+        ("photo", json!({"dir": out("d1")}), true),
+        ("photo", json!({"path": out("p.png"), "longEdge": null}), true),
+        ("photo", json!({"path": out("p.png"), "longEdge": 0}), false),
+        ("photo", json!({"path": out("p.png"), "width": 100}), false),
+        ("photo", json!({"dir": out("d2"), "format": "original"}), false),
+        ("clip", json!({"path": out("c.mp4")}), false),
+        ("clip", json!({"path": out("c.MOV")}), false),
+        ("clip", json!({"path": out("c2.mp4"), "videoFormat": "prores"}), false),
+    ];
+    let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut tool = Server::new(Box::new(AppStandIn(sent.clone())));
+    let mut headless = Headless::default();
+    let (photo, movie) = import(&mut headless);
+    for (target, params, applies) in cases {
+        // the tool, for a running app: the size it forwards
+        let mut args = params.clone();
+        args["id"] = json!(if target == "photo" { photo } else { movie });
+        let r = &session(&mut tool, &[call(1, "export", args)])[0];
+        assert_eq!(r["result"]["isError"], false, "{target} {params}: {r}");
+        let forwarded = sent.lock().unwrap().pop().expect("the tool exported");
+        assert_eq!(forwarded["longEdge"] == 3000, applies, "the tool, {target} {params}: {forwarded}");
+        // the headless backend: the size it remembers is the size it wrote (the default, or the one named)
+        let mut direct = params.clone();
+        direct["id"] = json!(if target == "photo" { photo } else { movie });
+        direct["videoMaxSide"] = json!(64);
+        let r = headless.call("app.export", direct).unwrap_or_else(|e| panic!("{target} {params}: {e}"));
+        let remembered = headless.session.last_export.clone().unwrap();
+        assert_eq!(remembered["longEdge"] == 3000, applies, "headless, {target} {params}: {remembered}");
+        assert!(!r.to_string().contains("image size"), "{target} {params}: a clip says nothing of a size nobody asked for: {r}");
+    }
+
+    // a clip exported into a folder as a rendered format is a movie too: the default is not said to be left out, through the
+    // tool for a window-less backend (which leaves the decision to the backend) as through the backend itself
+    let mut server = Server::new(Box::new(Headless::default()));
+    let imported = session(&mut server, &[call(1, "import", json!({"paths": [clip.to_string_lossy()]}))]);
+    let movie = imported[0]["result"]["structuredContent"]["imported"][0].as_u64().unwrap();
+    let r = &session(&mut server, &[call(2, "export", json!({"id": movie, "dir": out("d3"), "format": "png", "videoMaxSide": 64}))])[0];
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    assert!(!r.to_string().contains("image size"), "{r}");
+    let mut sized = Headless::default();
+    let (_, movie) = import(&mut sized);
+    let r = sized.call("app.export", json!({"id": movie, "dir": out("d4"), "format": "png", "videoMaxSide": 64, "longEdge": 3000})).unwrap();
+    assert!(r.to_string().contains("image size"), "a size the caller asked for is still said to be left out of a movie: {r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// M14: a synthetic clip through the headless MCP server: import, video state, trim, seek,
 /// capture a frame, export as a movie, undo, and photo-only tools refused for the clip.
 #[cfg(not(target_arch = "wasm32"))]
