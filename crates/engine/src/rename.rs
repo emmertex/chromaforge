@@ -1970,7 +1970,8 @@ fn plan_rename_core(
                 (name, None, None)
             }
         };
-        let problem = exhausted.get().then(|| format!("No free name for {} after {} tries", p.file_name, lcc_catalog::safe_file::NUMBERED_NAME_TRIES));
+        let problem =
+            exhausted.get().then(|| format!("No free name for {} after {} tries", p.file_name, lcc_catalog::safe_file::NUMBERED_NAME_TRIES));
         out.push(RenamePlan { id: p.id.0, from: p.file_name.clone(), to, from_path, to_path, companion, problem });
     }
     out
