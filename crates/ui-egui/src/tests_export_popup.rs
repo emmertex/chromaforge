@@ -514,8 +514,6 @@ fn a_taken_preset_name_asks_before_it_is_replaced() {
 fn a_built_in_preset_name_is_refused_and_the_field_stays() {
     let mut h = demo();
     select(&mut h, 1);
-    // (the name row stands under "My presets", which is listed once it holds a preset)
-    save_preset(&mut h, "Mine", json!({"format": "jpeg", "quality": 50}));
     let name = h.app.session.all_export_presets().into_iter().find(|(_, built_in)| *built_in).map(|(p, _)| p.name).unwrap();
     h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), T);
     h.step();
@@ -536,8 +534,38 @@ fn a_built_in_preset_name_is_refused_and_the_field_stays() {
         h.step();
     }
     assert!(!has(&h, "button:exportReplaceYes"), "nothing to replace");
-    assert_eq!(h.app.session.export_presets.len(), 1, "no preset is saved");
+    assert_eq!(h.app.session.export_presets.len(), 0, "no preset is saved");
     assert!(has(&h, "field:exportPresetNew"), "another name can be typed");
+}
+
+/// With no preset of your own yet, "New Preset" still shows its name field, so the first can be saved.
+#[test]
+fn the_first_preset_can_be_named_and_saved() {
+    let mut h = demo();
+    select(&mut h, 1);
+    assert!(h.app.session.export_presets.is_empty());
+    h.request("engine.execute", json!({"command": "dialog.export", "params": {}}), T);
+    h.step();
+    let r = h.request("ui.clickWidget", json!({"id": "button:exportNewPreset"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(has(&h, "field:exportPresetNew"), "the name field is shown");
+    let r = h.request("ui.clickWidget", json!({"id": "field:exportPresetNew"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let r = h.request("ui.text", json!({"text": "First"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    let r = h.request("ui.key", json!({"key": "Enter"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(h.app.session.export_presets.len(), 1, "the preset is saved");
+    assert_eq!(h.app.session.export_presets[0].name, "First");
+    assert!(!has(&h, "field:exportPresetNew"), "the name field is gone");
 }
 
 fn select_ids(h: &mut Headless, ids: &[u64]) {

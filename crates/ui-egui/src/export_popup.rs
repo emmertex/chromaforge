@@ -268,7 +268,7 @@ fn edit_row(ui: &mut egui::Ui, id: &str, text: &mut String, hint: &str) -> Optio
 pub(crate) fn sidebar(app: &mut LccApp, ui: &mut egui::Ui, f: &mut ExportForm<'_>, max_h: f32) {
     let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
-    let list = groups(app);
+    let mut list = groups(app);
     // ticks and the loaded preset never name one that is gone
     {
         let m = &mut app.ui.settings.export_popup;
@@ -276,6 +276,15 @@ pub(crate) fn sidebar(app: &mut LccApp, ui: &mut egui::Ui, f: &mut ExportForm<'_
     }
     let edit_id = egui::Id::new(EDIT);
     let mut edit: Option<(Edit, String)> = ui.data(|d| d.get_temp(edit_id));
+    // My presets is listed once it holds a preset: the first one's name is typed in it
+    if matches!(&edit, Some((Edit::NewPreset(into) | Edit::ReplacePreset(into), _)) if into.is_empty())
+        && !list.iter().any(|g| !g.builtin && g.name.is_empty())
+    {
+        list.insert(
+            0,
+            Group { name: String::new(), label: lcc_engine::cmd::export_groups::MY_PRESETS.to_string(), builtin: false, presets: Vec::new() },
+        );
+    }
     let delete_id = egui::Id::new(DELETE);
     let mut delete: Option<(bool, String)> = ui.data(|d| d.get_temp(delete_id));
     let mut action: Option<Action> = None;
@@ -834,8 +843,7 @@ fn run(
     }
 }
 
-/// Saves the popup's settings as the preset `name` in `group` and makes it the loaded one.
-/// Saves the popup's settings as the preset `name`; true when it was saved.
+/// Saves the popup's settings as the preset `name` in `group` and makes it the loaded one; true when it was saved.
 fn save_new(app: &mut LccApp, ctx: &egui::Context, f: &ExportForm<'_>, group: String, name: String) -> bool {
     let params = preset_params(app, f);
     match app.run("export.savePreset", json!({"name": name, "params": params, "group": group})) {
