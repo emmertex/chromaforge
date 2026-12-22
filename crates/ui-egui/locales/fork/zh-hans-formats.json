@@ -117,6 +117,7 @@
   "Export {n} photo{}": "导出 {n} 张照片{:.0}",
   "Exported the camera profile for {}": "已导出 {} 的相机配置文件",
   "Exported timelapse: {photos} photos, {frames} frames": "已导出延时视频：{photos} 张照片，{frames} 帧",
+  "Exported {date}": "导出于 {date}",
   "Exported {n} export preset{}": "已导出 {n} 个导出预设{:.0}",
   "Exported {n} file(s)": "已导出 {n} 个文件",
   "Exported {n} metadata preset{}": "已导出 {n} 个元数据预设{:.0}",

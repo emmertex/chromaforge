@@ -115,6 +115,7 @@
   "Export {n} photo{}": "Exporter {n} photo{}",
   "Exported the camera profile for {}": "Profil d’appareil exporté pour {}",
   "Exported timelapse: {photos} photos, {frames} frames": "Timelapse exporté : {photos} photos, {frames} images",
+  "Exported {date}": "Exportée le {date}",
   "Exported {n} export preset{}": "Paramètres d’exportation exportés : {n}{:.0}",
   "Exported {n} file(s)": "{n} fichier(s) exporté(s)",
   "Exported {n} metadata preset{}": "Paramètres de métadonnées exportés : {n}{:.0}",

@@ -118,6 +118,7 @@
   "Export {n} photo{}": "Eksportuj zdjęcia: {n}{:.0}",
   "Exported the camera profile for {}": "Wyeksportowano profil aparatu dla: {}",
   "Exported timelapse: {photos} photos, {frames} frames": "Wyeksportowano timelapse: zdjęcia: {photos}, klatki: {frames}",
+  "Exported {date}": "Wyeksportowano {date}",
   "Exported {n} export preset{}": "Wyeksportowane ustawienia eksportu: {n}{:.0}",
   "Exported {n} file(s)": "Wyeksportowane pliki: {n}",
   "Exported {n} metadata preset{}": "Wyeksportowane ustawienia metadanych: {n}{:.0}",

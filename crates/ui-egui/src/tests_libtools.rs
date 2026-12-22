@@ -280,3 +280,49 @@ fn plugin_fields_edit_every_selected_photo() {
     assert_eq!((job(&h, ids[0]), job(&h, ids[1])), (Some(json!("C")), Some(json!("C"))));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An exported photo has a badge on the picture, shown without the pointer, and no second mark in the
+/// cell's foot: nothing else in the cell changes. In both looks, and gone with the badges off.
+#[test]
+fn an_exported_photo_has_a_badge_and_nothing_else_in_its_cell() {
+    for compact in [false, true] {
+        let mut h = app("squareGrid");
+        exec(&mut h, "view.compactLayout", json!({"on": compact}));
+        // the foot's marks on every cell, not only a rated or selected one
+        h.app.ui.settings.grid_badges = crate::state::GridBadges::Always;
+        h.settle(SETTLE);
+        h.step();
+        let id = *h.app.session.visible_cloned().get(1).expect("a second photo");
+        let rect_of = |h: &Headless, key: &str| h.app.widgets.iter().find(|(w, _)| w.as_str() == key).map(|(_, r)| *r);
+        let cell = rect_of(&h, &format!("thumb:{}", id.0)).expect("the photo's cell");
+        let badge_key = format!("badge:exported:{}", id.0);
+        assert!(rect_of(&h, &badge_key).is_none(), "compact {compact}: not exported yet");
+        let before = h.paint();
+        h.app.session.catalog.apply(lcc_catalog::Op::SetExported { id, exported: Some("2026-03-04T05:06:07Z".into()) }).expect("mark exported");
+        h.settle(SETTLE);
+        h.step();
+        let badge = rect_of(&h, &badge_key).unwrap_or_else(|| panic!("compact {compact}: the badge"));
+        let after = h.paint();
+        // the badge row: the photo's other badges move along to make room
+        let row =
+            h.app.widgets.iter().filter(|(w, _)| w.starts_with("badge:") && w.ends_with(&format!(":{}", id.0))).fold(badge, |a, (_, r)| a.union(*r));
+        let w = after.size[0];
+        let mut outside = 0;
+        let mut where_ = egui::Rect::NOTHING;
+        for y in cell.top().ceil() as usize..cell.bottom().floor() as usize {
+            for x in cell.left().ceil() as usize..cell.right().floor() as usize {
+                let i = y * w + x;
+                if before.pixels.get(i) != after.pixels.get(i) && !row.expand(1.0).contains(egui::pos2(x as f32, y as f32)) {
+                    outside += 1;
+                    where_.extend_with(egui::pos2(x as f32, y as f32));
+                }
+            }
+        }
+        assert_eq!(outside, 0, "compact {compact}: only the badge row {row:?} differs in the cell {cell:?}, not {where_:?}");
+        exec(&mut h, "view.gridCellStyle", json!({"badges": false}));
+        h.step();
+        h.step();
+        let widgets = h.request("ui.widgets", json!({}), T);
+        assert!(!widgets.to_string().contains(&badge_key), "compact {compact}: off with the badges");
+    }
+}
