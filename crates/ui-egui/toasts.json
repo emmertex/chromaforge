@@ -2501,10 +2501,6 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/quick_bar.rs::show::toast_error::<e>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/recheck.rs::tick::toast::1 raw can now be developed from its raw data",
    "class": "result"
   },

@@ -183,6 +183,99 @@ impl Drawn {
     }
 }
 
+/// How long a footer switch blinks, and how many times (the Eye Focus switch after the strip's ✕ hides the strip).
+pub(crate) const FLASH_SECS: f64 = 1.6;
+const FLASHES: f64 = 2.0;
+/// A blink asked for while no footer can draw it (a window too narrow, no footer in the module) is dropped after this long, so
+/// it does not fire much later.
+const PENDING_SECS: f64 = 1.0;
+
+/// The footer switch that is blinking, if one is: set by [`flash`], read by the footers when they draw.
+#[derive(Debug, Default)]
+pub(crate) struct Flash {
+    /// Asked for at this time (the clock egui keeps); dropped if no footer starts it within [`PENDING_SECS`].
+    pending: Option<(Switch, f64)>,
+    active: Option<(Switch, f64)>,
+    /// What [`Flash::level`] last returned for the eye switch.
+    last_level: f32,
+}
+
+impl Flash {
+    /// How lit `switch`'s blink is now (0 to 1; two blinks over [`FLASH_SECS`], dark at the end). A blink asked for since the
+    /// last frame starts now; an ended one is dropped. Asks for another frame while any blink runs.
+    pub(crate) fn level(&mut self, ctx: &egui::Context, switch: Switch) -> f32 {
+        let level = self.level_at(ctx.input(|i| i.time), switch);
+        if self.active.is_some() {
+            ctx.request_repaint();
+        }
+        level
+    }
+
+    /// [`Flash::level`] at the time `now`.
+    fn level_at(&mut self, now: f64, switch: Switch) -> f32 {
+        if let Some((s, asked)) = self.pending.take()
+            && now - asked < PENDING_SECS
+        {
+            self.active = Some((s, now));
+        }
+        if self.active.is_some_and(|(_, since)| now - since >= FLASH_SECS) {
+            self.active = None;
+        }
+        let level = match self.active {
+            Some((s, since)) if s == switch => pulse(now - since),
+            _ => 0.0,
+        };
+        self.last_level = level;
+        level
+    }
+
+    /// How lit the blink is now, whichever switch it is on (for the tests, which look at the clock the frames keep).
+    #[cfg(test)]
+    pub(crate) fn level_for_tests(&self) -> f32 {
+        self.last_level
+    }
+
+    /// Whether a blink is on or about to start.
+    #[cfg(test)]
+    pub(crate) fn running(&self) -> bool {
+        self.pending.is_some() || self.active.is_some()
+    }
+}
+
+/// The brightness of a blink `elapsed` seconds in: two blinks, dark in between and at the end.
+pub(crate) fn pulse(elapsed: f64) -> f32 {
+    if !(0.0..FLASH_SECS).contains(&elapsed) {
+        return 0.0;
+    }
+    (0.5 - 0.5 * (std::f64::consts::TAU * FLASHES * elapsed / FLASH_SECS).cos()) as f32
+}
+
+/// How lit the Eye Focus switch's blink is this frame (0 when it isn't blinking); the footers call it once per frame.
+pub(crate) fn eye_blink(app: &mut LccApp, ctx: &egui::Context) -> f32 {
+    app.footer_flash.level(ctx, Switch::EyeFocusStrip)
+}
+
+/// Whether the switch with widget id `id` (a [`Drawn::id`]) is the one that blinks.
+pub(crate) fn blinks(id: &str) -> bool {
+    id == "eyeFocus"
+}
+
+/// An accent ring round `rect`, as bright as `level` (0 to 1) says.
+pub(crate) fn paint_blink(painter: &egui::Painter, rect: egui::Rect, level: f32, colour: egui::Color32) {
+    if level > 0.0 {
+        painter.rect_stroke(rect.expand(1.0), 4.0, egui::Stroke::new(2.0, colour.gamma_multiply(level.clamp(0.0, 1.0))), egui::StrokeKind::Outside);
+    }
+}
+
+/// Make `switch` on the footer blink (at the next frame), and ask for one.
+pub(crate) fn flash(app: &mut LccApp, switch: Switch) {
+    let now = app.tasks.repaint.as_ref().map_or(0.0, |ctx| ctx.input(|i| i.time));
+    app.footer_flash.pending = Some((switch, now));
+    if let Some(ctx) = app.tasks.repaint.as_ref() {
+        ctx.request_repaint();
+    }
+}
+
 /// The contents of the menu that holds the overlay switches the footer has no room for: a check item for each; the
 /// command of the one chosen, which the caller runs.
 pub(crate) fn more_menu(ui: &mut egui::Ui, rest: &[Drawn]) -> Option<&'static str> {
@@ -216,6 +309,30 @@ mod tests {
     use super::*;
 
     const VIEWS: [ViewMode; 7] = [PhotoGrid, SquareGrid, Detail, Compare, Survey, Reference, People];
+
+    #[test]
+    fn a_blink_no_footer_could_draw_is_dropped_not_kept_for_later() {
+        let mut f = Flash { pending: Some((Switch::EyeFocusStrip, 10.0)), ..Flash::default() };
+        // the footer draws the switch again only 30 s later (the window was too narrow until then)
+        assert_eq!(f.level_at(40.0, Switch::EyeFocusStrip), 0.0);
+        assert!(f.active.is_none() && f.pending.is_none());
+        // asked for and drawn at once: it starts
+        f.pending = Some((Switch::EyeFocusStrip, 50.0));
+        assert_eq!(f.level_at(50.1, Switch::EyeFocusStrip), pulse(0.0));
+        assert!(f.level_at(50.1 + FLASH_SECS / 4.0, Switch::EyeFocusStrip) > 0.99);
+        assert_eq!(f.level_at(52.0, Switch::EyeFocusStrip), 0.0);
+    }
+
+    #[test]
+    fn a_blink_goes_twice_and_ends_dark() {
+        assert_eq!(pulse(0.0), 0.0);
+        assert!(pulse(FLASH_SECS / 4.0) > 0.99, "the first blink peaks");
+        assert!(pulse(FLASH_SECS / 2.0) < 0.01, "dark between the blinks");
+        assert!(pulse(FLASH_SECS * 0.75) > 0.99, "the second blink peaks");
+        assert_eq!(pulse(FLASH_SECS), 0.0);
+        assert_eq!(pulse(-1.0), 0.0);
+        assert_eq!(pulse(f64::NAN), 0.0);
+    }
 
     #[test]
     fn keys_that_fit_leave_the_rest_of_the_footer_its_room_and_hold_one_place_for_the_menu() {

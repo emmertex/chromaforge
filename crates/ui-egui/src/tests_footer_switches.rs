@@ -15,7 +15,7 @@ fn footer(h: &Headless) -> Vec<String> {
     v.into_iter().map(|(id, _)| id.clone()).collect()
 }
 
-fn open(compact: bool, module: &str, view: &str) -> Headless {
+pub(crate) fn open(compact: bool, module: &str, view: &str) -> Headless {
     open_sized(compact, module, view, [1600.0, 1000.0])
 }
 
@@ -36,8 +36,11 @@ fn open_sized(compact: bool, module: &str, view: &str, size: [f32; 2]) -> Headle
 /// whichever way it is drawn). The other footer controls (view modes, stars, flags, sort, rotate) are not the
 /// table's business and are left out.
 fn switches(h: &Headless) -> Vec<&'static str> {
-    footer(h)
-        .iter()
+    switches_of(&footer(h))
+}
+
+fn switches_of(ids: &[String]) -> Vec<&'static str> {
+    ids.iter()
         .filter_map(|id| match id.as_str() {
             "icon:autoAdvance" => Some("autoAdvance"),
             "icon:beforeAfter" => Some("beforeAfter"),
@@ -227,5 +230,40 @@ fn in_a_narrow_window_the_overlay_switches_that_do_not_fit_go_into_a_menu() {
         }
         assert!(all > 0, "all five fit in a wide window");
         assert!(menus > 0, "some width is too narrow for all five, so the menu appears");
+    }
+}
+
+/// The same switches as `switches`, from every control drawn anywhere (the docked layout draws its footer inside the canvas
+/// panel, so the footer's own panel is not the one to look in), in a fixed order.
+fn switches_anywhere(h: &Headless) -> Vec<&'static str> {
+    let mut v = switches_of(&h.app.widgets.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>());
+    v.sort_unstable();
+    v
+}
+
+#[test]
+fn the_docked_layouts_footer_shows_the_same_switches_as_the_fixed_layouts() {
+    for compact in [false, true] {
+        for (module, view) in [("library", "detail"), ("library", "compare"), ("library", "survey"), ("develop", "detail")] {
+            // wide, so that the docked canvas (narrower by its panels) has room for every switch too
+            let fixed = switches_anywhere(&open_sized(compact, module, view, [2800.0, 1000.0]));
+            assert!(fixed.contains(&"zoom") || view == "survey", "the fixed footer draws the table's switches ({fixed:?})");
+            // a docked workspace is made by moving a panel; switch to the module and view afterwards
+            let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+            app.ui.left_panel = true;
+            let mut h = Headless::new(app, [2800.0, 1000.0], 1.0);
+            h.settle(std::time::Duration::from_secs(120));
+            run(&mut h, "view.compactLayout", json!({"on": compact}));
+            let docked = h.app.run("ui.dock", json!({"operation": "move", "panel": "tools", "target": "library", "zone": "center"}));
+            assert!(docked.is_ok(), "{docked:?}");
+            run(&mut h, &format!("module.{module}"), json!({}));
+            let r = h.request("ui.set", json!({"view": view}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            for _ in 0..4 {
+                h.step();
+            }
+            assert!(h.app.ui.docking.is_some(), "the docking workspace is on");
+            assert_eq!(switches_anywhere(&h), fixed, "docked, compact {compact}, {module} {view}");
+        }
     }
 }

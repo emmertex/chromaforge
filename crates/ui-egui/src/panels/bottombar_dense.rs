@@ -283,6 +283,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
         );
         if let Some(shown) = shown {
             right -= g.gutter;
+            let blink = footer_table::eye_blink(app, ui.ctx());
             let (now, rest) = overlays.split_at(shown);
             let tips: Vec<String> = now.iter().map(|d| d.tooltip(ui, app)).collect();
             let items: Vec<Item<'_>> = now
@@ -292,13 +293,22 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
                 .collect();
             if !items.is_empty() {
                 let r = place(items.len() as f32 * kh, &mut right);
-                if let Some(d) = group(ui, &d, r, &items, true).and_then(|i| now.get(i)) {
+                let clicked = group(ui, &d, r, &items, true);
+                if let Some(i) = now.iter().position(|d| footer_table::blinks(d.id)) {
+                    // the key's own part of the joined group (the keys are as wide as they are tall, side by side)
+                    let key_rect = Rect::from_min_size(pos2(r.left() + i as f32 * kh, r.top()), vec2(kh, r.height()));
+                    footer_table::paint_blink(ui.painter(), key_rect, blink, s.accent);
+                }
+                if let Some(d) = clicked.and_then(|i| now.get(i)) {
                     app.run_reported(ui.ctx(), d.command, json!({}));
                 }
             }
             if !rest.is_empty() {
                 let r = place(kh, &mut right);
                 let resp = key(ui, &d, r, "icon:moreSwitches", Mark::Icon(Icon::More, "More"), "More", false, true);
+                if rest.iter().any(|d| footer_table::blinks(d.id)) {
+                    footer_table::paint_blink(ui.painter(), r, blink, s.accent);
+                }
                 let mut run = None;
                 egui::Popup::menu(&resp).show(|ui| run = footer_table::more_menu(ui, rest));
                 if let Some(command) = run {

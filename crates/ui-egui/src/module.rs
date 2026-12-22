@@ -1526,9 +1526,6 @@ pub fn module_bar(app: &mut LccApp, ui: &mut egui::Ui) {
             let dense_w =
                 dense.map(|_| (shown.len().max(1) as f32 * crate::look::film::MODULE_W).min((full.right() - plate.right() - 40.0).max(0.0)));
 
-            let quick_zone = crate::quick_bar::zone(full, plate.right(), dense_w.map_or(x, |w| full.right() - w));
-            let quick_hover = crate::quick_bar::hover(app, ui, quick_zone);
-
             // the status line beside the plate (imports, exports, builds report here), while no task runs; its time
             // starts when it is shown, not while a task covers it
             if busy && !app.ui.status.is_empty() {
@@ -1562,7 +1559,6 @@ pub fn module_bar(app: &mut LccApp, ui: &mut egui::Ui) {
                 }
             }
 
-            crate::quick_bar::show(app, ui, quick_zone, quick_hover);
             if let Some(s) = dense {
                 // the new look: one group of keys, the open module lit
                 let g = &s.grid;

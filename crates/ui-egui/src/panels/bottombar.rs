@@ -396,11 +396,17 @@ fn overlay_switches(app: &mut LccApp, child: &mut egui::Ui) {
         return;
     };
     child.add_space(10.0);
+    let blink = footer_table::eye_blink(app, child.ctx());
+    let accent = crate::theme::Tokens::get(child.ctx()).accent;
     let (now, rest) = overlays.split_at(shown);
     // right to left, so the first of the table reads leftmost
     for d in now.iter().rev() {
         let tip = d.tooltip(child, app);
-        if crate::widgets::icon_button_named(child, d.id, d.icon, vec2(30.0, 30.0), d.on, true, crate::i18n::tr(d.label), &tip).clicked() {
+        let resp = crate::widgets::icon_button_named(child, d.id, d.icon, vec2(30.0, 30.0), d.on, true, crate::i18n::tr(d.label), &tip);
+        if footer_table::blinks(d.id) {
+            footer_table::paint_blink(child.painter(), resp.rect, blink, accent);
+        }
+        if resp.clicked() {
             app.run_reported(child.ctx(), d.command, json!({}));
         }
     }
@@ -416,6 +422,9 @@ fn overlay_switches(app: &mut LccApp, child: &mut egui::Ui) {
             crate::i18n::tr("More"),
             crate::i18n::tr("More"),
         );
+        if rest.iter().any(|d| footer_table::blinks(d.id)) {
+            footer_table::paint_blink(child.painter(), more.rect, blink, accent);
+        }
         egui::Popup::menu(&more).show(|ui| run = footer_table::more_menu(ui, rest));
         if let Some(command) = run {
             app.run_reported(child.ctx(), command, json!({}));
