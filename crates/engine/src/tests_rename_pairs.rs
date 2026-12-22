@@ -457,6 +457,71 @@ fn every_rename_comparison_uses_the_one_name_fold() {
     }
 }
 
+/// A companion JPEG recorded in another folder than its raw is planned beside the raw: a rename moves it there under
+/// the new name, and undo and redo take it back and forth. The same when the raw keeps its name and only the companion
+/// moves (a step with no photo file renamed).
+#[test]
+fn a_companion_in_another_folder_follows_its_raw_through_rename_undo_and_redo() {
+    for ci in [false, true] {
+        let files = &[("/p/IMG.CR3", "raw"), ("/q/IMG.JPG", "jpg")];
+        let fs = FakeFs::new(ci, files);
+        let mut s = session(vec![record(1, "/p/IMG.CR3", Some("/q/IMG.JPG"))]);
+        let plan = s.plan_rename_with(&fs, &[PhotoId(1)], "Trip", 1).remove(0);
+        let unslash = |(a, b): &(String, String)| (a.replace('\\', "/"), b.replace('\\', "/"));
+        assert_eq!(plan.companion.as_ref().map(unslash), Some(("/q/IMG.JPG".into(), "/p/Trip.JPG".into())), "ci={ci}");
+        rename(&mut s, &fs, &[1], "Trip").unwrap();
+        let renamed = owned(&[("/p/Trip.CR3", "raw"), ("/p/Trip.JPG", "jpg")]);
+        assert_eq!(fs.listing(), renamed, "ci={ci}");
+        assert_eq!((source(&s, 1), companion(&s, 1)), ("/p/Trip.CR3".into(), Some("/p/Trip.JPG".into())));
+        for _ in 0..2 {
+            s.undo_step_with(&fs).unwrap();
+            assert_eq!(fs.listing(), owned(files), "ci={ci}");
+            assert_eq!((source(&s, 1), companion(&s, 1)), ("/p/IMG.CR3".into(), Some("/q/IMG.JPG".into())));
+            s.redo_step_with(&fs).unwrap();
+            assert_eq!(fs.listing(), renamed, "ci={ci}");
+        }
+
+        // the raw keeps its name: only the companion moves, beside it; the step is still one renamed photo
+        let fs = FakeFs::new(ci, files);
+        let mut s = session(vec![record(1, "/p/IMG.CR3", Some("/q/IMG.JPG"))]);
+        assert_eq!(rename(&mut s, &fs, &[1], "{name}").unwrap(), 1, "ci={ci}");
+        let beside = owned(&[("/p/IMG.CR3", "raw"), ("/p/IMG.JPG", "jpg")]);
+        assert_eq!(fs.listing(), beside, "ci={ci}");
+        assert_eq!((source(&s, 1), companion(&s, 1)), ("/p/IMG.CR3".into(), Some("/p/IMG.JPG".into())));
+        assert_eq!(s.undo.last().map(|e| e.label.as_str()), Some("Rename 1 Photo"));
+        for _ in 0..2 {
+            s.undo_step_with(&fs).unwrap();
+            assert_eq!(fs.listing(), owned(files), "undo of a companion-only step moves the file back, ci={ci}");
+            assert_eq!(companion(&s, 1), Some("/q/IMG.JPG".into()));
+            s.redo_step_with(&fs).unwrap();
+            assert_eq!(fs.listing(), beside, "redo moves it again, ci={ci}");
+            assert_eq!(companion(&s, 1), Some("/p/IMG.JPG".into()));
+        }
+    }
+}
+
+/// A companion keeps its own extension, in the case the file has (`.jpg`, `.Jpeg`), beside a raw whose extension is in
+/// another case, through rename, undo and redo.
+#[test]
+fn a_companions_own_extension_case_is_kept() {
+    for (jpeg, renamed) in [("IMG.jpg", "Trip.jpg"), ("IMG.Jpeg", "Trip.Jpeg"), ("IMG.JPG", "Trip.JPG")] {
+        for ci in [false, true] {
+            let before = [("/p/IMG.cr3", "raw"), (&format!("/p/{jpeg}") as &str, "jpg")];
+            let after = owned(&[("/p/Trip.cr3", "raw"), (&format!("/p/{renamed}") as &str, "jpg")]);
+            let fs = FakeFs::new(ci, &before);
+            let mut s = session(vec![record(1, "/p/IMG.cr3", Some(&format!("/p/{jpeg}")))]);
+            rename(&mut s, &fs, &[1], "Trip").unwrap();
+            assert_eq!(fs.listing(), after, "{jpeg} ci={ci}");
+            assert_eq!(companion(&s, 1), Some(format!("/p/{renamed}")));
+            s.undo_step_with(&fs).unwrap();
+            assert_eq!(fs.listing(), owned(&before), "{jpeg} ci={ci}");
+            assert_eq!(companion(&s, 1), Some(format!("/p/{jpeg}")));
+            s.redo_step_with(&fs).unwrap();
+            assert_eq!(fs.listing(), after, "{jpeg} ci={ci}");
+        }
+    }
+}
+
 /// A sidecar copy that a rollback can't remove is named.
 #[test]
 fn a_copy_left_by_a_rollback_is_reported() {
@@ -612,4 +677,120 @@ fn move_to_folder_refuses_names_that_differ_only_in_composition() {
     let err = s.execute("photo.moveToFolder", &json!({"ids": [1, 2], "folder": to})).unwrap_err().to_string();
     assert!(err.contains("nothing was moved"), "{err}");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A packet's bytes: `len` of `fill`, optionally changed after the first 16 KiB read buffer (`tail`).
+fn packet_bytes(len: usize, fill: u8, tail: Option<u8>) -> Vec<u8> {
+    let mut v = vec![fill; len];
+    if let (Some(t), Some(last)) = (tail, v.last_mut()) {
+        *last = t;
+    }
+    v
+}
+
+/// What decides that a destination sidecar is "the same packet" (so the source one may be dropped) is the content as
+/// the real disk reads it: all of it, however long, and the empty packet too. Same length but another byte, equal in
+/// the first read buffer and different after it, and a file that can't be read are all "not the same".
+#[test]
+fn a_real_disks_packets_are_told_apart_by_their_whole_content() {
+    use crate::rename::RealFs;
+    let dir = temp("packet-version");
+    let buffer = 16 * 1024;
+    // (name, bytes)
+    let files: Vec<(&str, Vec<u8>)> = vec![
+        ("short1", b"edits-A".to_vec()),
+        ("short2", b"edits-B".to_vec()),
+        ("short1-again", b"edits-A".to_vec()),
+        ("first-buffer-1", packet_bytes(buffer + 100, b'x', Some(b'1'))),
+        ("first-buffer-2", packet_bytes(buffer + 100, b'x', Some(b'2'))),
+        ("first-buffer-3", packet_bytes(buffer + 100, b'x', Some(b'1'))),
+        ("prefix-only", packet_bytes(buffer, b'x', None)),
+        ("longer", packet_bytes(buffer + 1, b'x', None)),
+        ("empty1", Vec::new()),
+        ("empty2", Vec::new()),
+    ];
+    for (name, bytes) in &files {
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+    let version = |n: &str| RealFs.packet_version(&dir.join(n)).unwrap_or_else(|e| panic!("{n}: {e}"));
+    assert_ne!(version("short1"), version("short2"), "same length, one different byte");
+    assert_eq!(version("short1"), version("short1-again"), "identical");
+    assert_ne!(version("first-buffer-1"), version("first-buffer-2"), "equal in the first read buffer, different after it");
+    assert_eq!(version("first-buffer-1"), version("first-buffer-3"), "identical, longer than a read buffer");
+    assert_ne!(version("prefix-only"), version("longer"), "the same start, one byte longer");
+    assert_eq!(version("empty1"), version("empty2"), "two empty packets");
+    assert_ne!(version("empty1"), version("short1"), "an empty packet is not a short one");
+    // a version of every file differs from every other of another content (the model of the above, whole)
+    for (a, x) in &files {
+        for (b, y) in &files {
+            assert_eq!(version(a) == version(b), x == y, "{a} vs {b}");
+        }
+    }
+    // nothing readable there: a missing file, a folder
+    assert!(RealFs.packet_version(&dir.join("missing")).is_err());
+    std::fs::create_dir(dir.join("folder.xmp")).unwrap();
+    assert!(RealFs.packet_version(&dir.join("folder.xmp")).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Whether this process reads a file whose permissions are all off (running as root does).
+#[cfg(unix)]
+fn can_read_a_file_without_permission() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp("no-permission-probe");
+    let f = dir.join("f");
+    std::fs::write(&f, b"x").unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read(&f).is_ok();
+    std::fs::remove_dir_all(dir).unwrap();
+    readable
+}
+
+/// Moving `a.jpg` to `b.jpg` with `source` beside it and `there` already at `b.xmp`: whether `a.xmp` was dropped.
+fn source_sidecar_dropped(tag: &str, source: &[u8], there: &[u8], unreadable: Option<&str>) -> bool {
+    let dir = temp(tag);
+    std::fs::write(dir.join("a.jpg"), b"A").unwrap();
+    std::fs::write(dir.join("a.xmp"), source).unwrap();
+    std::fs::write(dir.join("b.xmp"), there).unwrap();
+    #[cfg(unix)]
+    if let Some(name) = unreadable {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = unreadable;
+    crate::rename::move_file(&dir.join("a.jpg").to_string_lossy(), &dir.join("b.jpg").to_string_lossy()).unwrap();
+    assert!(dir.join("b.jpg").is_file() && !dir.join("a.jpg").exists(), "the photo moved");
+    #[cfg(unix)]
+    if let Some(name) = unreadable {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    // the destination's packet is never changed
+    assert_eq!(std::fs::read(dir.join("b.xmp")).unwrap(), there, "{tag}: the packet that was at the destination");
+    let dropped = !dir.join("a.xmp").exists();
+    std::fs::remove_dir_all(dir).unwrap();
+    dropped
+}
+
+/// On a real disk a source sidecar is dropped only when the destination holds the very same packet, whole; any other
+/// content, and a packet that can't be read, leave it where it was (never delete someone's edited sidecar).
+#[test]
+fn a_source_sidecar_is_dropped_only_for_the_identical_packet_on_a_real_disk() {
+    let buffer = 16 * 1024;
+    let long = |tail| packet_bytes(buffer + 100, b'x', Some(tail));
+    assert!(source_sidecar_dropped("drop-same", b"edits-A", b"edits-A", None), "identical");
+    assert!(!source_sidecar_dropped("drop-len", b"edits-A", b"edits-B", None), "same length, different bytes");
+    assert!(!source_sidecar_dropped("drop-shorter", b"edits-A", b"edits-AB", None), "another length");
+    assert!(source_sidecar_dropped("drop-long", &long(b'1'), &long(b'1'), None), "identical, longer than a read buffer");
+    assert!(!source_sidecar_dropped("drop-buffer", &long(b'1'), &long(b'2'), None), "equal in the first read buffer, different after");
+    assert!(source_sidecar_dropped("drop-empty", b"", b"", None), "two empty packets are the same packet");
+    assert!(!source_sidecar_dropped("drop-empty-one", b"", b"edits-A", None), "an empty source is not the destination's packet");
+    assert!(!source_sidecar_dropped("drop-empty-there", b"edits-A", b"", None), "an empty destination is not the source's packet");
+    // a packet that can't be read can't be compared: nothing is dropped, either side
+    #[cfg(unix)]
+    if !can_read_a_file_without_permission() {
+        assert!(!source_sidecar_dropped("drop-unreadable-there", b"edits-A", b"edits-A", Some("b.xmp")), "unreadable destination");
+        assert!(!source_sidecar_dropped("drop-unreadable-source", b"edits-A", b"edits-A", Some("a.xmp")), "unreadable source");
+    }
 }
