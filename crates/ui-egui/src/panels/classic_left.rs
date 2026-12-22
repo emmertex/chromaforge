@@ -183,7 +183,7 @@ fn scrolled_columns(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], total
 /// the Classic column's rows carry longer names than `step_for` leaves room for. A wider step is
 /// taken only when the content would fit at it (as if every level of the deepest row widened), so
 /// the step settles instead of flipping between two bands.
-fn narrowed_step(panel_w: f32, deepest: f32, content: f32, current: f32, scale: f32) -> f32 {
+pub(crate) fn narrowed_step(panel_w: f32, deepest: f32, content: f32, current: f32, scale: f32) -> f32 {
     let levels = deepest / super::INDENT_STEP;
     let scale = scale.max(0.0);
     let mut step = super::step_for(panel_w, deepest);
