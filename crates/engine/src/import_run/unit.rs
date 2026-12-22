@@ -151,7 +151,8 @@ pub enum Supply {
 
 /// Whoever makes units for a run (the Lightroom reader in PR 2; the synthetic driver in the tests).
 pub trait UnitSource {
-    /// Units from `ask.cursor` on. Asked again for the same cursor when a unit went stale (its `live` record changed, an
+    /// Units from `ask.cursor` on, each made from the library **as it is during this call**, one unit for a record (and a photo
+    /// of the library in one unit at most: a second would replace what the first made). Asked again for the same cursor when a unit went stale (its `live` record changed, an
     /// album is gone) and after a record was left out (`ask.skipped`).
     ///
     /// **What depends on a skipped record is the maker's to see.** A skipped record's own unit is replaced by the run (a

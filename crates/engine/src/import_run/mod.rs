@@ -1,6 +1,6 @@
 //! The run of a streamed import: from units, through chunks, to its end.
 //!
-//! A [`Run`] is a state machine that a frame loop steps ([`Run::step`]): **one step does at most one turn**
+//! A [`Run`] is a state machine that a frame loop steps ([`Run::step`]): **one step lands at most one turn**
 //! ([`crate::Session::chunk_turn`] or [`crate::Session::terminal_turn`]) and returns a typed [`Step`]: it waits (a backup, an
 //! interaction, another command), asks for units, made progress, or ended with a typed [`End`]. Looped, the same machine
 //! serves a caller inside a command ([`Run::drive`], with [`crate::import_turn::TurnHost::OwnCommand`]). The run holds the
@@ -19,8 +19,11 @@
 //!   members it appends), what it was planned from (the live record, which bind revalidates with `Arc::ptr_eq`), its name
 //!   (for a rejected record), and its exception lines and counts. The maker allocates ids through [`Planner`], on the owner
 //!   thread.
-//! - The maker is asked **again for the same cursor** when a unit is stale (a record it was planned from changed) and when a
-//!   record was refused and left out ([`Ask::skipped`]).
+//! - **Units are applied in the step that asked for them**, so nothing the user does comes between the two; the maker is not
+//!   asked while a turn could not run. A maker that plans on another thread checks its plan against the live catalog when it
+//!   is asked, and makes the units of records that changed again there and then.
+//! - The maker is asked **again for the same cursor** when a unit is stale (a record it was planned from is not the live one) and
+//!   when a record was refused and left out ([`Ask::skipped`]).
 //! - **What depends on a skipped record is the maker's to see**: see [`UnitSource::units`].
 //! - Source records that need no row cost no turn: leave them out and move the cursor. A phase that has nothing left says
 //!   `done`; the run then makes the zero-row chunk that advances the phase, in a turn of its own.
@@ -46,7 +49,7 @@
 //! |---|---|
 //! | `Landed` | the chunk is in the store: the cursor moves on, `Progress::Chunk` |
 //! | `Queued` | not a chunk's outcome: `Failed(Internal)` |
-//! | `Wait(w)` | `Step::Waits(w)`; nothing is lost, the same turn is tried at the next step |
+//! | `Wait(w)` | `Step::Waits(w)`; a chunk's units are not kept (they would be old by then) but asked for again |
 //! | `Refused(NotRunning)` | the library was closed or opened again: `End::Interrupted`, nothing is written |
 //! | `Refused(NotReady(kind))` | nothing was applied: `Failed(kind)` |
 //! | `Refused(NotAnEnding)` | `Failed(Internal)` |
@@ -87,9 +90,8 @@ use search::{Searched, TryHook};
 /// How many units a chunk takes at most (the chunk that creates all the albums is exempt).
 pub const CHUNK_ROWS: usize = 2_500;
 
-/// How many times in a row the units are asked for again because they went stale, before the import ends `Failed(Internal)`:
-/// a user who keeps changing the records a chunk is made from cannot starve it for ever, but a source that keeps handing
-/// over the same stale record cannot loop for ever either.
+/// How many times in a row the units are asked for again because they were stale, before the import ends `Failed(Internal)`:
+/// units are made in the step that applies them, so it is the maker that hands over old records, and it must not loop for ever.
 pub const MAX_REPLANS: u32 = 5;
 
 /// What to do with a record that nobody foresaw and the catalog refuses.
@@ -206,8 +208,8 @@ pub enum Progress {
     Advanced { to: Phase },
     /// The units went stale and are asked for again.
     Replanned,
-    /// The catalog refused a chunk and the search ran: the unit was left out (`skipped`) or the chunk was shortened.
-    Searched { tries: u32, skipped: bool },
+    /// The catalog refused a chunk, the search found the record, and it is left out: the units are asked for again.
+    Searched { tries: u32 },
 }
 
 /// What one step of a run returns.
@@ -224,10 +226,8 @@ pub enum Step {
 enum State {
     /// Continue: the status and the first checkpoint.
     Resume,
-    /// Ask the source for units.
+    /// Ask the source for units, and apply them.
     Plan,
-    /// A chunk in hand.
-    Chunk(Box<Work>),
     /// The phase is over: the zero-row chunk that advances to this one.
     Advance(Phase),
     /// All phases are done: the exceptions file, then `Complete`.
@@ -249,6 +249,8 @@ struct Work {
     prepacked: Prepacked,
     /// The record the chunk stops at: once it has landed the import ends `Failed(RecordRejected)`.
     stop: Option<Rejected>,
+    /// Updates left out because their before-image is too large.
+    too_large: u64,
 }
 
 impl Work {
@@ -296,6 +298,14 @@ fn first_cursor(phase: Phase) -> Cursor {
         Phase::Copies => Cursor::Copies { after: None },
         Phase::Albums => Cursor::Albums { after: None },
         _ => Cursor::Stacks { after: None },
+    }
+}
+
+/// Where in its phase a cursor of an import stands (`None`: at the start).
+fn position(cursor: Cursor) -> Option<i64> {
+    match cursor {
+        Cursor::Masters { after } | Cursor::Copies { after } | Cursor::Albums { after } | Cursor::Stacks { after } => after,
+        _ => None,
     }
 }
 
@@ -415,7 +425,7 @@ impl Run {
 
     // ---- the step
 
-    /// Do the next thing: at most one turn. `source` makes the units. When the run ends it lets go of the library at once:
+    /// Do the next thing: at most one turn lands. `source` makes the units. When the run ends it lets go of the library at once:
     /// another import may begin while this value is still held.
     pub fn step(&mut self, s: &mut Session, host: TurnHost, source: &mut dyn UnitSource) -> Step {
         let was_over = self.end.is_some();
@@ -456,7 +466,6 @@ impl Run {
         match std::mem::replace(&mut self.state, State::Over) {
             State::Resume => self.step_resume(s, host),
             State::Plan => self.step_plan(s, host, source),
-            State::Chunk(work) => self.step_chunk(s, host, work),
             State::Advance(to) => self.step_advance(s, host, to),
             State::File => self.step_file(s, host),
             State::Terminal => self.step_terminal(s, host),
@@ -512,7 +521,13 @@ impl Run {
         }
     }
 
+    /// Ask for units and apply them, in one step: a plan is never kept while the user can change what it was made from (a
+    /// photo of a stack that is deleted would read as a record the catalog refuses).
     fn step_plan(&mut self, s: &mut Session, host: TurnHost, source: &mut dyn UnitSource) -> Step {
+        if let Some(w) = s.turn_waits(host) {
+            self.state = State::Plan;
+            return Step::Waits(w);
+        }
         let ask = Ask { import: self.id, cursor: self.cursor, limit: self.chunk_rows, update_existing: self.update_existing, skipped: &self.skipped };
         let supply = source.units(&ask, &mut Planner { catalog: &mut s.catalog });
         match supply {
@@ -522,21 +537,16 @@ impl Run {
             }
             Supply::Failed(kind) => self.fail(s, host, kind, None),
             Supply::Ready(planned) => match self.install(planned) {
-                Ok(()) => match std::mem::replace(&mut self.state, State::Over) {
-                    State::Chunk(work) => self.step_chunk(s, host, work),
-                    other => {
-                        self.state = other;
-                        Step::Progress(Progress::Read)
-                    }
-                },
+                Ok(Some(work)) => self.step_chunk(s, host, work),
+                Ok(None) => Step::Progress(Progress::Read),
                 Err(kind) => self.fail(s, host, kind, None),
             },
         }
     }
 
     /// Take what the maker handed over: cut at the limit, replace the units of skipped records, pack the before-images.
-    /// `Err`: the kind of failure.
-    fn install(&mut self, planned: Planned) -> Result<(), FailKind> {
+    /// `None`: no row, so no turn; the state says what is next. `Err`: the kind of failure.
+    fn install(&mut self, planned: Planned) -> Result<Option<Work>, FailKind> {
         let phase = self.cursor.phase();
         let Planned { mut units, cursor, done, exempt } = planned;
         let truncated = !exempt && units.len() > self.chunk_rows;
@@ -550,7 +560,11 @@ impl Run {
             }
             match units.iter_mut().find(|u| u.source_id == skip.record.source_id) {
                 Some(u) => *u = skip_unit(&skip.unit, &skip.record.reason),
-                None => units.insert(0, skip_unit(&skip.unit, &skip.record.reason)),
+                // (in its place: a chunk that is cut later must not leave the cursor before a record it has a row for)
+                None => {
+                    let at = units.iter().position(|u| position(u.after) > position(skip.unit.after)).unwrap_or(units.len());
+                    units.insert(at, skip_unit(&skip.unit, &skip.record.reason));
+                }
             }
         }
         let after_all = if truncated { units.last().map_or(cursor, |u| u.after) } else { cursor };
@@ -560,7 +574,8 @@ impl Run {
             log::error!("import: the source made no progress at {:?}", self.cursor);
             return Err(FailKind::Internal);
         }
-        let mut work = Work { phase, units, cursor: after_all, start: self.cursor, done, prepacked: Prepacked { groups: Vec::new() }, stop: None };
+        let mut work =
+            Work { phase, units, cursor: after_all, start: self.cursor, done, prepacked: Prepacked { groups: Vec::new() }, stop: None, too_large: 0 };
         self.prepare(&mut work)?;
         if work.units.is_empty() && self.begin.is_none() {
             // (no row, no turn: the cursor moves in memory, and a crash reads the stretch again. At the end of a phase the
@@ -571,10 +586,9 @@ impl Run {
                 (true, None) => State::File,
                 (false, _) => State::Plan,
             };
-        } else {
-            self.state = State::Chunk(Box::new(work));
+            return Ok(None);
         }
-        Ok(())
+        Ok(Some(work))
     }
 
     /// Pack the chunk's before-images. A photo whose record is too large for a group is left out, as a rejected update is
@@ -592,7 +606,7 @@ impl Run {
                     for u in &mut work.units {
                         if matches!(&u.record, Record::ReplacePhoto { live, .. } if ids.contains(&live.id)) {
                             *u = skip_unit(u, reason);
-                            self.counts.too_large = self.counts.too_large.saturating_add(1);
+                            work.too_large = work.too_large.saturating_add(1);
                         }
                     }
                 }
@@ -723,19 +737,24 @@ impl Run {
         })
     }
 
-    fn step_chunk(&mut self, s: &mut Session, host: TurnHost, work: Box<Work>) -> Step {
+    fn step_chunk(&mut self, s: &mut Session, host: TurnHost, work: Work) -> Step {
         let mut bound = Bound::default();
         let outcome = self.turn(s, host, &work.units, work.cursor_after(work.units.len()), &work.prepacked, &mut bound);
         match outcome {
-            TurnOutcome::Landed => self.landed(s, host, *work, bound),
+            TurnOutcome::Landed => self.landed(s, host, work, bound),
             TurnOutcome::Wait(w) => {
-                self.state = State::Chunk(work);
+                self.state = State::Plan;
                 Step::Waits(w)
             }
             TurnOutcome::Refused(Refusal::Rejected(e)) => match bound.unfit {
                 Some(Unfit::Stale) => self.replan(s, host),
                 Some(Unfit::Internal(why)) => {
                     log::error!("import: a chunk could not be bound: {why}");
+                    self.fail(s, host, FailKind::Internal, None)
+                }
+                None if work.stop.is_some() => {
+                    // (the search has just applied exactly these units)
+                    log::error!("import: the catalog refused a chunk that it took a moment before: {e}");
                     self.fail(s, host, FailKind::Internal, None)
                 }
                 None => self.rejected(s, host, work, e),
@@ -761,6 +780,7 @@ impl Run {
         self.counts.chunks = self.counts.chunks.saturating_add(1);
         self.counts.units = self.counts.units.saturating_add(n as u64);
         self.counts.skipped = self.counts.skipped.saturating_add(self.skips.len() as u64);
+        self.counts.too_large = self.counts.too_large.saturating_add(work.too_large);
         self.counts.members_gone = self.counts.members_gone.saturating_add(bound.notes.members_gone);
         self.counts.albums_gone = self.counts.albums_gone.saturating_add(bound.notes.albums_gone);
         let newly: Vec<PhotoId> = bind::wanted(&work.units, &self.has_before).iter().map(|p| p.id).collect();
@@ -783,7 +803,7 @@ impl Run {
     }
 
     /// The catalog refused the chunk: find the record, and stop at it or leave it out.
-    fn rejected(&mut self, s: &mut Session, host: TurnHost, mut work: Box<Work>, refused: CatalogError) -> Step {
+    fn rejected(&mut self, s: &mut Session, host: TurnHost, mut work: Work, refused: CatalogError) -> Step {
         // (the refused batch was taken back: the records are as they were, but the photos it replaced are new `Arc`s)
         if !bind::repin(&mut work.units, &s.catalog) {
             return self.replan(s, host);
@@ -813,12 +833,17 @@ impl Run {
         let rejected = Rejected { phase, source_id: unit.source_id, name: unit.name.clone(), reason: reason.clone() };
         let named = self.options.skip_record == Some(SkipRecord { phase, source_id: unit.source_id });
         if self.options.on_rejected == OnRejected::Skip || named {
+            if self.skipped.iter().any(|k| (k.phase, k.source_id) == (phase, unit.source_id)) {
+                // (its unit was replaced and one of the same id is refused again: the maker hands it over twice)
+                log::error!("import: the source hands over record {} of {phase:?} more than once", unit.source_id);
+                return self.fail(s, host, FailKind::Internal, None);
+            }
             let record = SkippedRecord { phase, source_id: unit.source_id, reason };
             self.skips.push(Skip { record: record.clone(), unit: unit.clone() });
             self.skipped.push(record);
             // (the chunk is made again from the source, which sees what depends on the record, and tried as a new attempt)
             self.state = State::Plan;
-            return Step::Progress(Progress::Searched { tries, skipped: true });
+            return Step::Progress(Progress::Searched { tries });
         }
         // stop: what comes before the record is a chunk of its own, then the import ends
         let cursor = work.cursor_after(index);
@@ -830,8 +855,7 @@ impl Run {
             return self.fail(s, host, FailKind::RecordRejected, Some(rejected));
         }
         work.stop = Some(rejected);
-        self.state = State::Chunk(work);
-        Step::Progress(Progress::Searched { tries, skipped: false })
+        self.step_chunk(s, host, work)
     }
 }
 

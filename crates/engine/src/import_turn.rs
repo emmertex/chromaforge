@@ -237,7 +237,7 @@ impl Session {
     // ---- step 1
 
     /// Whether a backup, an interaction or another command holds the library.
-    fn turn_waits(&self, host: TurnHost) -> Option<Wait> {
+    pub(crate) fn turn_waits(&self, host: TurnHost) -> Option<Wait> {
         if self.backup_running() {
             Some(Wait::Backup)
         } else if self.interaction.is_some() {

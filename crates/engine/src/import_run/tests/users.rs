@@ -1,4 +1,5 @@
-//! A user who edits, deletes or undoes between two turns: the import neither fails nor takes the change back unseen.
+//! A user who edits, deletes or undoes between two turns, or while a maker plans: the import neither fails nor takes the
+//! change back unseen.
 //!
 //! What happens, by case (the report says the same):
 //!
@@ -82,15 +83,16 @@ fn an_edit_and_its_undo_between_two_turns_make_the_unit_stale_once_and_the_impor
     let victim = photo_of(&s, 30, &src);
     let mut run = s.begin_import(begin_source(true), RunOptions::default()).unwrap();
     let mut synth = Synth::new(src.clone());
-    // the first step plans, and waits for an interaction: the chunk is in hand
-    s.selection = crate::Selection::single(victim);
-    s.begin_interaction("drag").unwrap();
-    assert_eq!(run.step(&mut s, TurnHost::Frame, &mut synth), Step::Waits(Wait::Interaction));
-    s.end_interaction().unwrap();
-    let was = (**s.catalog.photo(victim).unwrap()).clone();
-    s.commit("edit", Op::SetRating { id: victim, rating: 5 }).unwrap();
-    s.execute("edit.undo", &serde_json::json!({})).unwrap();
-    assert_eq!(**s.catalog.photo(victim).unwrap(), was, "the same record again, in a record of its own");
+    // (a maker that planned before the edit and its undo: the same record again, in a record of its own)
+    let mut done = false;
+    synth.after_plan = Some(Box::new(move |p| {
+        if !std::mem::replace(&mut done, true) {
+            let was = (**p.catalog().photo(victim).unwrap()).clone();
+            let undo = p.catalog_mut().apply(Op::SetRating { id: victim, rating: 5 }).unwrap();
+            p.catalog_mut().apply(undo).unwrap();
+            assert_eq!(**p.catalog().photo(victim).unwrap(), was);
+        }
+    }));
     let ended = finish(&mut s, &mut run, &mut synth);
     assert_eq!((ended.end, ended.counts.replans), (End::Complete, 1));
     assert_eq!(canonical(&s.catalog), expected(&src, &before, true, &no_left_out()));

@@ -200,13 +200,10 @@ fn the_search_leaves_no_trace_in_the_session() {
     let undo = s.undo.len();
     s.selection = crate::Selection::single(PhotoId(1));
     let pending = s.pending_log.len();
-    let mut run = s.begin_import(begin_source(false), RunOptions::default()).unwrap();
+    let mut run = s.begin_import(begin_source(false), RunOptions { on_rejected: OnRejected::Skip, skip_record: None }).unwrap();
     run.set_chunk_rows(10);
     // one step: the plan, the refusal and the search; nothing landed
-    assert_eq!(
-        run.step(&mut s, TurnHost::Frame, &mut Synth::new(src)),
-        Step::Progress(Progress::Searched { tries: tries_for(10, 7) as u32, skipped: false })
-    );
+    assert_eq!(run.step(&mut s, TurnHost::Frame, &mut Synth::new(src)), Step::Progress(Progress::Searched { tries: tries_for(10, 7) as u32 }));
     assert_eq!(s.undo.len(), undo, "no undo step made or cleared");
     assert_eq!(s.pending_log.len(), pending, "nothing queued for the log");
     assert_eq!(s.selection.ids, vec![PhotoId(1)]);
@@ -385,7 +382,7 @@ fn a_photo_dropped_from_a_middle_group_leaves_its_group_packed_again_and_the_chu
     let (_dir, mut s) = library("dropped-skip", &src, &before);
     let mut run = s.begin_import(begin_source(true), RunOptions { on_rejected: OnRejected::Skip, skip_record: None }).unwrap();
     let mut synth = Synth::new(src);
-    assert_eq!(run.step(&mut s, TurnHost::Frame, &mut synth), Step::Progress(Progress::Searched { tries: tries_for(120, 70) as u32, skipped: true }));
+    assert_eq!(run.step(&mut s, TurnHost::Frame, &mut synth), Step::Progress(Progress::Searched { tries: tries_for(120, 70) as u32 }));
     assert!(matches!(run.step(&mut s, TurnHost::Frame, &mut synth), Step::Progress(Progress::Chunk { units: 120, .. })));
     let b = s.catalog.import(run.import()).unwrap().before[&0].clone();
     assert_eq!((b.photo_count(), b.is_well_formed()), (119, true));

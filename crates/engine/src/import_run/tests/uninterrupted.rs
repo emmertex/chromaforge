@@ -139,7 +139,7 @@ fn the_steps_wait_for_an_interaction_a_backup_and_another_command_and_lose_nothi
     .unwrap();
     assert_eq!(out, Some(Step::Waits(Wait::OtherCommand)));
     assert_eq!(dump(&s.catalog), before, "the waits did nothing");
-    assert_eq!(synth.seen.asks.len(), 1, "and the units were made once: the chunk in hand waited");
+    assert!(synth.seen.asks.is_empty(), "and no units were made: they would be old by the time a turn can run");
     // inside the import's own command (the command line, MCP) the same machine, looped, goes on
     let mut out = None;
     s.execute_fn("test.import", |s| {

@@ -223,3 +223,41 @@ fn the_library_closed_under_a_run_ends_it_as_interrupted_and_writes_nothing() {
     assert_eq!(again.end, End::Complete);
     assert_eq!(canonical(&s.catalog), expected(&src, &before, true, &no_left_out()));
 }
+
+#[test]
+fn an_import_that_failed_goes_on_in_the_same_session_once_the_cause_is_gone() {
+    let (src, before) = mixed();
+    let (update, rows) = (true, 4);
+    let (want, want_rows) = uninterrupted(&src, &before, update, rows);
+    let all = passes(&src, &before, update, rows);
+    let names: BTreeSet<&'static str> = all.iter().map(|(p, _)| *p).collect();
+    for point in names {
+        let last = all.iter().filter(|(p, _)| *p == point).count() - 1;
+        for nth in BTreeSet::from([0, last / 2, last]) {
+            for action in [Action::Full, Action::Fail, Action::Panic] {
+                let what = format!("{point}#{nth} {action:?}");
+                let (dir, mut s) = library("same-session", &src, &before);
+                let mut run = s.begin_import(begin_source(update), RunOptions::default()).unwrap();
+                run.set_chunk_rows(rows);
+                fault::arm_point(point, nth, action);
+                let first = finish(&mut s, &mut run, &mut Synth::new(src.clone()));
+                fault::disarm_points();
+                // (an ending that was not durable is over in memory: the next save writes it, there is nothing to continue)
+                let over = s.catalog.import(first.import).is_some_and(|r| r.header.status.is_terminal());
+                if first.end != End::Complete && !over {
+                    let again = go_on(&mut s, &src, update, rows, RunOptions::default());
+                    assert_eq!(again.end, End::Complete, "{what}: {again:?} after {:?}", first.end);
+                }
+                assert_eq!(canonical(&s.catalog), want, "{what}: {:?}", first.end);
+                s.persist().unwrap_or_else(|e| panic!("{what}: {e}"));
+                drop(s);
+                // and what the session showed is what is on disk
+                let s = reopen(&dir);
+                assert_eq!(canonical(&s.catalog), want, "{what}, opened again");
+                assert_eq!(rows_of(&s), want_rows, "{what}, opened again");
+                let status = s.catalog.import(s.catalog.imports().keys().copied().next().unwrap()).unwrap().header.status;
+                assert_eq!((s.catalog.imports().len(), status), (1, ImportStatus::Complete), "{what}");
+            }
+        }
+    }
+}
