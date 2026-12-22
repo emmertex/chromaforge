@@ -67,7 +67,7 @@ pub struct ImmichUi {
     thumbs: HashMap<String, Thumb>,
     thumb_rx: Option<Arc<Mutex<Vec<(String, Option<egui::ColorImage>)>>>>,
     fetch_tried: HashSet<u64>,
-    last_pump: f64,
+    pub(crate) last_pump: f64,
     last: Value,
     awaiting_connect: bool,
     passphrase: String,
@@ -172,7 +172,8 @@ fn versions_ui(app: &mut LccApp, ctx: &egui::Context) {
         }
     }
     let Some(mut ask) = RESAVE.with_borrow(|q| q.first().cloned()) else { return };
-    let (mut go, mut open) = (false, !crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx));
+    let (mut go, mut open) =
+        (false, !crate::dialog_frame::esc_closes_in(app.ui.dialog.is_some(), app.text_focus, ctx, egui::Id::new("immich-resave")));
     let shown = egui::Window::new(crate::i18n::tr("Edited Version Saved Again"))
         .id(egui::Id::new("immich-resave"))
         .title_bar(false)
@@ -357,6 +358,10 @@ fn confirm_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &s
 pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     versions_ui(app, ctx);
     answers_ui(app, ctx);
+    // (the link work acts on the catalog by itself: not while the launch open is still reading it; the two dialogs above are answers)
+    if !app.catalog_ready() {
+        return;
+    }
     let now = ctx.input(|i| i.time);
     if now - app.immich.last_pump < 0.2 {
         return;
@@ -509,7 +514,10 @@ fn start_test(app: &mut LccApp, connect: bool) {
     let params = json!({"url": app.immich.url, "apiKey": app.immich.key, "pinned": app.immich.pinned});
     app.immich.pending = Some((connect, slot));
     app.immich.result = None;
+    let row =
+        app.session.activity.start("immich", "Testing the Immich connection", lcc_engine::activity::Cancel::Drop("a probe that stores nothing"));
     std::thread::spawn(move || {
+        let _row = row;
         let mut s = lcc_engine::Session::new();
         let v = s.execute("immich.test", &params).unwrap_or_else(|e| json!({"ok": false, "error": {"kind": "badParams", "message": e.to_string()}}));
         *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(v);
@@ -1423,7 +1431,13 @@ fn list(app: &mut LccApp) {
     let catalog_sums: HashSet<String> = app.session.catalog.photos().filter_map(|p| p.sha1.clone()).collect();
     let linked: HashSet<String> =
         app.session.catalog.remote_links().iter().filter(|r| r.account_id == account).map(|r| r.remote_id.clone()).collect();
+    let row = app.session.activity.start(
+        "immich",
+        "Listing Immich photos",
+        lcc_engine::activity::Cancel::Drop("a read of the server's list; nothing is stored"),
+    );
     std::thread::spawn(move || {
+        let _row = row;
         let v = match client {
             Err(e) => json!({"ok": false, "error": {"message": e.to_string()}}),
             Ok((_, c)) => browse(&c, &params, &catalog_sums, &linked),
@@ -1487,7 +1501,13 @@ fn load_thumbs(app: &mut LccApp, ids: Vec<String>) {
     for i in &ids {
         app.immich.thumbs.insert(i.clone(), Thumb::Loading);
     }
+    let row = app.session.activity.start(
+        "immich",
+        "Loading Immich thumbnails",
+        lcc_engine::activity::Cancel::Drop("thumbnails shown on screen; nothing is stored"),
+    );
     std::thread::spawn(move || {
+        let _row = row;
         for id in ids {
             let img = client.thumbnail(&id, "thumbnail").ok().and_then(|b| {
                 let d = lcc_codecs::decode(&b, lcc_codecs::DecodeOptions { max_size: Some((256, 256)), ..Default::default() }).ok()?;
@@ -2053,7 +2073,9 @@ pub fn smart_search_box(app: &mut LccApp, ui: &mut egui::Ui) {
         };
         let slot: Slot<Result<Vec<String>, String>> = Arc::new(Mutex::new(None));
         let out = slot.clone();
+        let row = app.session.activity.start("immich", "Searching Immich", lcc_engine::activity::Cancel::Drop("a search whose answer is only shown"));
         std::thread::spawn(move || {
+            let _row = row;
             let q = lcc_immich::types::SmartSearch { query: q, size: Some(250), kind: Some("IMAGE".into()), ..Default::default() };
             let r = client.smart_search(&q).map(|p| p.items.into_iter().map(|a| a.id).collect()).map_err(|e| e.to_string());
             *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);

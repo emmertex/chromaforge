@@ -72,7 +72,7 @@ const PATH_SLIDERS: [ControlSpec; 3] = [
     centered(slider_spec("grow", "Grow", -100.0, 100.0, 0.0)),
     slider_spec("density", "Density", 0.0, 100.0, 100.0),
 ];
-/// The mask overlay's Opacity (an interface value: [`crate::surface::set_ui_value`], the `ui.set` command).
+/// The mask overlay's Opacity (an interface value: [`crate::surface::set_ui_value`], the `ui.setValue` command).
 pub(crate) const OVERLAY_OPACITY: ControlSpec = slider_spec("ui.maskOverlayOpacity", "Opacity", 0.0, 100.0, 50.0);
 /// The brush's Auto Mask range (an interface value too).
 pub(crate) const AUTO_RANGE: ControlSpec =
@@ -3093,11 +3093,11 @@ pub(crate) fn auto_range_slider(app: &mut LccApp, ui: &mut egui::Ui) {
 }
 
 /// What a slider of an interface value (a brush, the overlay: not part of the photo's edit) changed, sent through the one
-/// command that sets them (`ui.set`, the control surfaces' and scripts' way too): nothing is written to the interface
+/// command that sets them (`ui.setValue`, the control surfaces' and scripts' way too): nothing is written to the interface
 /// state from here. `spec.id` is the value's target id; the slider's own reset and typed values land the same way.
 pub(crate) fn set_interface_value(app: &mut LccApp, ctx: &egui::Context, spec: &ControlSpec, out: crate::widgets::SliderOut) {
     if let Some(v) = out.value.filter(|v| v.is_finite()) {
-        app.run_reported(ctx, "ui.set", json!({"id": spec.id, "value": v}));
+        app.run_reported(ctx, "ui.setValue", json!({"id": spec.id, "value": v}));
     }
 }
 
@@ -3163,8 +3163,8 @@ fn brush_settings(app: &mut LccApp, ui: &mut egui::Ui) {
 
 /// Brush slider `row` of the painting (`erase` false) or the eraser's settings, drawn under widget id `id` (the row's own,
 /// or the name the new look's pair gives the half that is not in use). Its default is the brush preset's, what a double
-/// click goes back to. The brush being shown is an interface value and goes through `ui.set`; the other half of the pair is
-/// not one `ui.set` can name, so it is stored directly.
+/// click goes back to. The brush being shown is an interface value and goes through `ui.setValue`; the other half of the pair is
+/// not one `ui.setValue` can name, so it is stored directly.
 pub(crate) fn brush_row(app: &mut LccApp, ui: &mut egui::Ui, row: &BrushSlider, id: &'static str, erase: bool) {
     let spec = ControlSpec { id, ..brush_spec(row) };
     let out = slider(ui, &spec, (row.get)(&app.ui.brush_set(erase)), true, None);

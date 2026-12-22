@@ -298,7 +298,7 @@ fn settings_window(app: &mut LccApp, ctx: &egui::Context) {
         SETTINGS_OPEN.set(false);
         return;
     };
-    let mut open = !crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx);
+    let mut open = !crate::dialog_frame::esc_closes_in(app.ui.dialog.is_some(), app.text_focus, ctx, egui::Id::new("tether-settings"));
     let mut start = false;
     let window_id = egui::Id::new("tether-settings");
     let shown = egui::Window::new(crate::i18n::tr("Tethered Capture Settings"))

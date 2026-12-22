@@ -24,7 +24,7 @@ guard.detail(&file_name);
 ```
 
 - **Guard lifetime**: hold in UI-polled struct or worker thread; drop removes row (even on panic). Workers needing progress-only use `guard.handle()` (`TaskHandle: Clone + Send`).
-- **`kind`**: stable camelCase (`export`, `import`, `scan`, `sync`, `previews`, `download`, `faces`, `cache`, `focus`, `fill`, `sidecars`, `saveMetadata`, `readMetadata`, `mlIndex`…).
+- **`kind`**: stable camelCase (`export`, `import`, `scan`, `sync`, `previews`, `download`, `faces`, `cache`, `focus`, `fill`, `sidecars`, `saveMetadata`, `readMetadata`, `mlIndex`, `immich`, `credentials`, `denoiseInstall`…).
 - **`label` & i18n**: sentence-case English, present in all `crates/ui-egui/locales/` catalogs. Never `format!` un-translatable names into `label`; use `{key}` placeholders + `guard.name(key, value)` (`TaskInfo::templates`, `activity::fill`). Once names are set, detail is translated too (use `{key}` templates, not raw filenames).
 - **`progress(done, total)` & units**: `total == 0` sweeps. `set_unit`: `Unit::Count` (default, `"3 of 25"`), `Unit::Bytes` (`"12 of 340 MB"`), `Unit::Percent` (`"40 %"`).
 - **Cancellation**:

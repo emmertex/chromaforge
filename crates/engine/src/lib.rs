@@ -3690,6 +3690,8 @@ mod tests_vignetting_calibration_portable;
 mod tests_vignetting_calibration_render;
 #[cfg(test)]
 mod tests_wb_pick;
+#[cfg(test)]
+mod tests_worker_rows;
 /// The turn or flip that takes orientation `from` to `to` (`None` when they are the same): what the
 /// masks, on the oriented photo, must follow ([`lcc_pipeline::mask_space::turn`]).
 pub(crate) fn orientation_change(from: lcc_geom::Orientation, to: lcc_geom::Orientation) -> Option<lcc_geom::Orientation> {

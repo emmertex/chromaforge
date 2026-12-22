@@ -62,7 +62,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
     let screen = ctx.content_rect();
     let mut cancel = false;
     let mut go = false;
-    if crate::dialog_frame::esc_closes(false, app.text_focus, ctx) {
+    if crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, egui::Id::new("app-import-dialog")) {
         cancel = true;
     }
     let t = Tokens::get(ctx);
