@@ -35,7 +35,7 @@ impl Geo {
             p.height.max(1) as usize,
             &p.develop,
             false,
-            p.embedded_lens.as_deref(),
+            crate::media::render_lens(p),
         );
         Ok(Geo { ow: frame.ow.max(1.0), oh: frame.oh.max(1.0) })
     }
@@ -100,7 +100,7 @@ fn render_read(
 ) -> std::result::Result<(Vec<[u8; 3]>, usize, usize, lcc_geom::Affine), String> {
     let p = s.catalog.photo(id).ok_or("no photo")?;
     let frame =
-        lcc_pipeline::geometry::Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, false, p.embedded_lens.as_deref());
+        lcc_pipeline::geometry::Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, false, crate::media::render_lens(p));
     settings.spots.clear();
     let mut job = s.render_job(id, READ_EDGE, READ_EDGE, false, false).ok_or("no photo")?;
     let mut h = 0xcbf2_9ce4_8422_2325u64;

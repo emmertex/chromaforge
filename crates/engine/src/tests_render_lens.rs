@@ -69,3 +69,25 @@ fn a_raw_shown_from_its_preview_has_no_lens_in_its_frames_as_in_its_render() {
     }
     assert!(shrunk >= 1, "one sign of the correction shrinks the developed raw's crop");
 }
+
+/// Every other frame drawn without rendering reads the lens through the one rule too: a placement of a raw shown
+/// from its embedded preview (its render has no lens warp) is the placement of the same photo with no lens, while
+/// a developed raw with the lens is placed through the warp.
+#[test]
+fn a_placement_of_a_preview_only_raw_has_no_lens_warp() {
+    let mut differs = 0;
+    for k in [-0.08, 0.08] {
+        let mut s = Session::new();
+        let developed = raw_with_lens(&mut s, k, false);
+        let preview = raw_with_lens(&mut s, k, true);
+        let place = |p: &Photo| crate::placement::Placement::of(p, &p.develop, true);
+        let (dev, prev) = (s.catalog.photo(developed).unwrap(), s.catalog.photo(preview).unwrap());
+        let mut lensless = (**prev).clone();
+        lensless.embedded_lens = None;
+        assert_eq!(place(prev), place(&lensless), "k {k}: a render with no lens warp is placed as one with no lens");
+        if place(dev) != place(&lensless) {
+            differs += 1;
+        }
+    }
+    assert!(differs >= 1, "the developed raw's placement reads its lens (one sign of the correction pulls the crop in)");
+}

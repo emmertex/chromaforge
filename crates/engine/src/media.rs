@@ -162,9 +162,6 @@ impl SourceLevel {
     }
 }
 
-/// Pixels along the source's long edge that an output `out_long` pixels long needs: a crop shows
-/// only part of the photo, so its pixels come from a source that many times larger (the source
-/// level is chosen from this, or a tight crop shown at its own pixels would be a stretched preview).
 /// `s` without its crop box and straighten angle (flips and the aspect lock kept): what an
 /// uncropped render (the crop tool's view) depends on.
 fn without_crop(s: &DevelopSettings) -> DevelopSettings {
@@ -214,8 +211,14 @@ fn rect_within(inner: lcc_geom::Rect, outer: lcc_geom::Rect) -> Option<lcc_geom:
     (r.x1 > r.x0 && r.y1 > r.y0).then_some(r)
 }
 
+/// Pixels along the source's long edge that an output `out_long` pixels long needs: a crop shows
+/// only part of the photo, so its pixels come from a source that many times larger (the source
+/// level is chosen from this, or a tight crop shown at its own pixels would be a stretched preview).
+/// The crop box is normalized to the frame after the user's Rotate Left/Right, so the size it is
+/// multiplied by is turned the same way (the rule of [`Photo::uncropped_size`], for `settings`).
 fn source_edge_needed(p: &Photo, settings: &DevelopSettings, apply_crop: bool, out_long: usize) -> usize {
     let (w, h) = (f64::from(p.width.max(1)), f64::from(p.height.max(1)));
+    let (w, h) = if settings.orientation.swaps_axes() { (h, w) } else { (w, h) };
     let r = settings.crop.geometry.rect;
     let shown = if apply_crop { (r.width() * w).max(r.height() * h) } else { w.max(h) };
     if !shown.is_finite() || shown < 1.0 {
@@ -3040,7 +3043,14 @@ impl crate::Session {
         {
             return *pl;
         }
-        let pl = crate::placement::Placement::of(p, settings, apply_crop);
+        // a clip is drawn through its video sections only (`build_job`, [`lcc_pipeline::grade::video_develop`]):
+        // the placement stored on its render and the one wanted of it must read the same look, or no picture of
+        // the clip would ever stand in for it. (Cached on the caller's settings, not the projection.)
+        let pl = if p.kind == MediaKind::Video {
+            crate::placement::Placement::of(p, &lcc_pipeline::grade::video_develop(settings), apply_crop)
+        } else {
+            crate::placement::Placement::of(p, settings, apply_crop)
+        };
         if self.media.placements.len() >= 2 * SETTINGS_HASH_ENTRIES {
             self.media.placements.clear();
         }
@@ -5787,5 +5797,97 @@ mod tests {
         let pv = s.preview_job(id, 800, 600, true, &a).unwrap();
         assert_ne!(pv.key, s.render_job(id, 800, 600, false, true).unwrap().key);
         assert_eq!(*pv.settings, a);
+    }
+
+    /// A `w × h` JPEG-kind photo whose develop settings turn it by `orient` and crop it to `crop`.
+    fn turned_and_cropped(w: u32, h: u32, orient: lcc_geom::Orientation, crop: lcc_geom::Rect) -> Photo {
+        let mut p = Photo::new(PhotoId(1), Source::File { path: "/nowhere/a.jpg".into() }, "a.jpg", "JPEG", w, h, "");
+        let mut d = DevelopSettings::default();
+        d.orientation = orient;
+        d.crop.geometry.rect = crop;
+        p.develop = Arc::new(d);
+        p
+    }
+
+    /// The crop box is normalized to the frame after the user's Rotate Left/Right, so the source a crop needs depends
+    /// on the turned size: a photo turned a quarter needs what the same picture, stored upright that way, needs.
+    #[test]
+    fn the_source_edge_a_crop_needs_follows_the_photo_s_turn() {
+        use lcc_geom::{Orientation, Rect};
+        let rect = |x1: f64, y1: f64| Rect { x0: 0.0, y0: 0.0, x1, y1 };
+        // the anchor: 6000 × 4000 turned 90°, cropped to the whole width and the upper half of its 4000 × 6000 frame:
+        // a 4000 × 3000 box, so a 1000 px output needs 1000 × 6000 / 4000 source pixels
+        let turned = turned_and_cropped(6000, 4000, Orientation::Rotate90, rect(1.0, 0.5));
+        assert_eq!(source_edge_needed(&turned, &turned.develop, true, 1000), 1500);
+        // every crop and turn agrees with the photo stored in the turned frame and not turned at all
+        for (x1, y1) in [(1.0, 0.5), (0.5, 1.0), (0.25, 0.8), (1.0, 1.0), (0.9, 0.9)] {
+            for orient in [Orientation::Normal, Orientation::Rotate90, Orientation::Rotate180, Orientation::Rotate270, Orientation::Transpose] {
+                let p = turned_and_cropped(6000, 4000, orient, rect(x1, y1));
+                let (w, h) = if orient.swaps_axes() { (4000, 6000) } else { (6000, 4000) };
+                let upright = turned_and_cropped(w, h, Orientation::Normal, rect(x1, y1));
+                for out in [1, 640, 1000, 4000] {
+                    assert_eq!(
+                        source_edge_needed(&p, &p.develop, true, out),
+                        source_edge_needed(&upright, &upright.develop, true, out),
+                        "{orient:?} crop {x1} x {y1} out {out}"
+                    );
+                }
+            }
+        }
+        // an uncropped render, or a crop that is the whole frame, needs just the output's size, turned or not
+        assert_eq!(source_edge_needed(&turned, &turned.develop, false, 1000), 1000);
+        let whole = turned_and_cropped(6000, 4000, Orientation::Rotate90, rect(1.0, 1.0));
+        assert_eq!(source_edge_needed(&whole, &whole.develop, true, 1000), 1000);
+        // a square photo is the same either way
+        let square = turned_and_cropped(3000, 3000, Orientation::Rotate90, rect(1.0, 0.5));
+        let flat = turned_and_cropped(3000, 3000, Orientation::Normal, rect(1.0, 0.5));
+        assert_eq!(source_edge_needed(&square, &square.develop, true, 1000), source_edge_needed(&flat, &flat.develop, true, 1000));
+    }
+
+    /// The session's own questions ([`crate::Session::source_edge_for`]) read the settings the photo has.
+    #[test]
+    fn source_edge_for_a_turned_cropped_photo_counts_its_turned_frame() {
+        let mut s = crate::Session::new();
+        let mut p = turned_and_cropped(6000, 4000, lcc_geom::Orientation::Rotate90, lcc_geom::Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 0.5 });
+        p.id = s.catalog.alloc_photo_id();
+        let id = p.id;
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        assert_eq!(s.source_edge_for(id, 1000), Some(1500));
+    }
+
+    /// A clip is drawn through its video sections only, so the placement stored on its render job and the one wanted
+    /// of it are made from the same look: otherwise no picture of the clip (not even its own latest) stands in for it.
+    #[test]
+    fn a_clip_s_stored_placement_is_the_one_its_wanted_placement_reads() {
+        let mut s = crate::Session::new();
+        let mut clip = Photo::new(PhotoId(1), Source::File { path: "/v/c.mp4".into() }, "c.mp4", "mp4", 64, 48, "");
+        clip.id = s.catalog.alloc_photo_id();
+        clip.kind = MediaKind::Video;
+        // an edit the clip's render doesn't draw (a vignette), and one it does (exposure)
+        let mut d = DevelopSettings::default();
+        d.vignette.amount = -40.0;
+        d.light.exposure = 0.5;
+        clip.develop = Arc::new(d);
+        let id = clip.id;
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(clip) }).unwrap();
+        for apply_crop in [true, false] {
+            let want = s.placement_of(id, apply_crop).unwrap();
+            let stored = s.render_job(id, 256, 256, false, apply_crop).unwrap().placement.unwrap();
+            assert_eq!(stored.look, want.look, "apply_crop {apply_crop}: one look");
+            assert!(crate::placement::may_stand_in(&stored, &want, 0.0), "apply_crop {apply_crop}: its own picture stands in");
+            // the look is the clip's graded one: the vignette is not part of it, the exposure is
+            let mut graded = DevelopSettings::default();
+            graded.light.exposure = 0.5;
+            assert_eq!(want.look, crate::placement::Look { as_shot: want.look.as_shot, ..crate::placement::Look::of(&graded) });
+        }
+        // a photo (not a clip) keeps its whole look: the vignette is part of it
+        let mut photo = Photo::new(PhotoId(2), Source::File { path: "/v/a.jpg".into() }, "a.jpg", "JPEG", 64, 48, "");
+        photo.id = s.catalog.alloc_photo_id();
+        let mut d = DevelopSettings::default();
+        d.vignette.amount = -40.0;
+        photo.develop = Arc::new(d.clone());
+        let pid = photo.id;
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        assert_eq!(s.placement_of(pid, true).unwrap().look.family, crate::placement::Look::of(&d).family);
     }
 }
