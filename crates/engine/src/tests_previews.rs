@@ -100,21 +100,21 @@ fn one_to_one_pixels_equal_full_resolution_export_pixels() {
 // cleanly without them
 #[test]
 fn one_to_one_pixels_equal_export_pixels_on_corpus_raws() {
-    let dir = std::env::var_os("LCC_CORPUS_RAW")
+    let dir = lcc_brand::env_os("CORPUS_RAW")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/raw"));
     let Ok(rd) = std::fs::read_dir(&dir) else {
-        eprintln!("skipped: no raw corpus at {}", dir.display());
+        lcc_testkit::skip!(Corpus, "no raw corpus at {}", dir.display());
         return;
     };
-    // (LCC_CORPUS_RAW_COUNT files, sorted by name; default 3: each is a full-size render)
-    let count = std::env::var("LCC_CORPUS_RAW_COUNT").ok().and_then(|n| n.parse().ok()).unwrap_or(3);
+    // ({ENV_PREFIX}_CORPUS_RAW_COUNT files, sorted by name; default 3: each is a full-size render)
+    let count = lcc_brand::env("CORPUS_RAW_COUNT").and_then(|n| n.parse().ok()).unwrap_or(3);
     let mut files: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     files.sort();
     let step = (files.len() / count.max(1)).max(1);
     let files: Vec<_> = files.into_iter().step_by(step).take(count).collect();
     if files.is_empty() {
-        eprintln!("skipped: empty raw corpus");
+        lcc_testkit::skip!(Corpus, "empty raw corpus at {}", dir.display());
         return;
     }
     // (the filesystem loader: without it no file decodes)

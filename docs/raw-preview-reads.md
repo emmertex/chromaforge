@@ -32,4 +32,4 @@ Unedited raws (`has_import_look`) keep the 512 px embedded JPEG as their final g
 - `crates/raw/src/preview.rs`: header range vs `embedded_preview`, clamped/padded/lying pointers, `a_stand_in_takes_the_smallest_covering_jpeg_of_the_same_shape`.
 - `crates/engine/src/files.rs`: RAF & DNG quick vs whole-file pixel identity, non-raw rejection, orientation fallback, Adobe RGB vs sRGB, `preview_loading_plans_the_smallest_covering_jpeg`.
 - `crates/raw/tests/it/sparse_corpus.rs`: `preview_plan` vs `0x00`/`0xFF`-padded buffers across full corpus.
-- `crates/engine/tests/it/preview_read.rs` (`#[ignore]`): `LC_PREVIEW_RAW=/path/to/file.RAF cargo test --release -p lcc-engine --test it preview_read:: -- --ignored --nocapture`.
+- `crates/engine/tests/it/preview_read.rs` (`#[ignore]`): `CHROMAFORGE_PREVIEW_RAW=/path/to/file.RAF cargo test --release -p lcc-engine --test it preview_read:: -- --ignored --nocapture`.

@@ -2,7 +2,7 @@
 //! a network share. Always checked on a generated RAF (a header pointing at a small JPEG, then megabytes of sensor
 //! data; no committed media); optionally also on a **real file the user has**:
 //!
-//!   LC_PREVIEW_RAW="/run/user/1000/gvfs/smb-share:.../DSCF0001.RAF" \
+//!   CHROMAFORGE_PREVIEW_RAW="/run/user/1000/gvfs/smb-share:.../DSCF0001.RAF" \
 //!     cargo test --release -p lcc-engine --test it preview_read:: -- --nocapture
 //!
 //! Not every raw has a preview the header can point at: a Nikon NEF or NRW keeps its JPEG in the maker note, so
@@ -81,8 +81,8 @@ fn a_generated_raws_preview_reads_only_the_header_and_the_preview() {
 
 #[test]
 fn a_real_files_preview_reads_only_the_header_and_the_preview() {
-    let Ok(path) = std::env::var("LC_PREVIEW_RAW") else {
-        lcc_testkit::skip!(Input, "set LC_PREVIEW_RAW=<path to a raw file> to also check a real raw");
+    let Some(path) = lcc_brand::env("PREVIEW_RAW") else {
+        lcc_testkit::skip!(Input, "set {}=<path to a raw file> to also check a real raw", lcc_brand::env_var("PREVIEW_RAW"));
         return;
     };
     let started = Instant::now();

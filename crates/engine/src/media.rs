@@ -6309,4 +6309,411 @@ mod tests {
             }
         }
     }
+
+    // ---- MF-TESTS-MEDIA: the caps, windows and keys of the media layer, pinned at, below and above ----
+
+    /// A photo carrying `regions` as its metadata's face and other regions.
+    fn photo_with_regions(regions: Vec<lcc_meta::Region>) -> Photo {
+        let mut p = Photo::new(PhotoId(1), Source::File { path: "/photos/a.jpg".into() }, "a.jpg", "JPEG", 600, 400, "");
+        p.meta.regions = regions;
+        p
+    }
+
+    fn region(kind: lcc_meta::RegionKind, [x0, y0, x1, y1]: [f64; 4]) -> lcc_meta::Region {
+        lcc_meta::Region { rect: lcc_geom::Rect { x0, y0, x1, y1 }, kind, name: None, description: None }
+    }
+
+    /// Face number `i`, its first corner naming it (so which faces survive a cap can be read back).
+    fn face(i: usize) -> lcc_meta::Region {
+        region(lcc_meta::RegionKind::Face, [i as f64, 0.0, i as f64 + 1.0, 1.0])
+    }
+
+    /// `source_info`'s avoid list (the faces a content-aware fill never samples) holds at most 256 faces, however many a
+    /// hostile sidecar lists; the ones kept are the first 256, in order; a region that is not a face, and a face whose
+    /// rectangle is not finite, is no face for the list and does not use up a place in it.
+    #[test]
+    fn the_avoid_list_keeps_the_first_256_finite_faces() {
+        let avoid = |regions: Vec<lcc_meta::Region>| source_info(&photo_with_regions(regions)).avoid.map(|a| (*a).clone());
+        // at, below and above the cap (and far above it): never more than 256, never fewer than there are
+        for (n, want) in [(0usize, 0usize), (1, 1), (255, 255), (256, 256), (257, 256), (1000, 256)] {
+            let got = avoid((0..n).map(face).collect());
+            assert_eq!(got.as_ref().map_or(0, Vec::len), want, "{n} faces");
+            assert_eq!(got.is_none(), n == 0, "{n} faces: no faces is no list at all");
+            // (the faces kept are the first ones, in the order they were listed)
+            for (k, f) in got.iter().flatten().enumerate() {
+                assert_eq!(*f, [k as f64, 0.0, k as f64 + 1.0, 1.0], "{n} faces, face {k}");
+            }
+        }
+        // a rectangle with a non-finite corner is dropped before the cap counts: 257 finite faces behind three of them
+        // still give the first 256 finite ones
+        let bad = |r: [f64; 4]| region(lcc_meta::RegionKind::Face, r);
+        let mut regions = vec![bad([f64::NAN, 0.0, 1.0, 1.0]), bad([0.0, f64::INFINITY, 1.0, 1.0]), bad([0.0, 0.0, 1.0, f64::NEG_INFINITY])];
+        regions.extend((0..257).map(face));
+        let got = avoid(regions).expect("faces");
+        assert_eq!((got.len(), got[0][0], got[255][0]), (256, 0.0, 255.0));
+        assert!(got.iter().flatten().all(|v| v.is_finite()));
+        // all of them non-finite: no list
+        assert_eq!(avoid((0..300).map(|_| bad([f64::NAN; 4])).collect()), None);
+        // a pet, a focus point, an ignored face and the rest are no faces, however many: only the 5 faces count
+        let mut regions: Vec<lcc_meta::Region> = (0..300)
+            .map(|i| {
+                let kind = [
+                    lcc_meta::RegionKind::Pet,
+                    lcc_meta::RegionKind::Focus,
+                    lcc_meta::RegionKind::IgnoredFace,
+                    lcc_meta::RegionKind::BarCode,
+                    lcc_meta::RegionKind::Other("x".into()),
+                ][i % 5]
+                    .clone();
+                region(kind, [0.1, 0.1, 0.2, 0.2])
+            })
+            .collect();
+        regions.extend((0..5).map(face));
+        assert_eq!(avoid(regions).map(|a| a.len()), Some(5));
+    }
+
+    /// Every field of [`LoadOptions`], and which decodes serve a change of it ([`DecodedSource::serves`]): a decode serves
+    /// options that leave its pixels alone (a rendered file, a smart preview, a source with no facts has no mosaic for
+    /// any of them), and a raw serves only those that equal its own, apart from the ones that are no setting (`path`,
+    /// `known_noise`), the colour option (only a raw with measured colour has one), and the noise a decode measured (it
+    /// serves a source that wants none, not the other way round).
+    #[test]
+    fn a_decode_serves_exactly_the_options_that_leave_its_pixels_alone() {
+        let base = LoadOptions { colour: lcc_develop::CameraColour::Auto, sensor_noise: false, linear_noise: false, ..LoadOptions::default() };
+        // (every field named: a new field fails to compile here until its row below says what a change of it does)
+        let LoadOptions {
+            colour: _,
+            outliers: _,
+            camera: _,
+            camera_look: _,
+            pixel_fix: _,
+            highlight: _,
+            decoders: _,
+            path: _,
+            keep_binned: _,
+            sensor_noise: _,
+            linear_noise: _,
+            known_noise: _,
+        } = base.clone();
+        let noise = lcc_pipeline::sensor_noise::SourceNoise {
+            a: 0.002,
+            b: 0.0005,
+            develop: lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Ahd),
+            multipliers: [1.0; 3],
+            matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            steps: Vec::new(),
+        };
+        let mosaic = SourceInfo { raw: true, sensor_noise: Some(Arc::new(noise)), ..SourceInfo::default() };
+        let merge = SourceInfo { raw: true, ..SourceInfo::default() };
+        let colorimetric = SourceInfo { raw: true, colorimetric: true, ..SourceInfo::default() };
+        // (the source, serves: a smart preview's stored facts say raw, but it has no mosaic)
+        let sources: Vec<(&str, DecodedSource)> = [
+            ("mosaic raw", Some(mosaic), false),
+            ("merge", Some(merge), false),
+            ("colorimetric raw", Some(colorimetric), false),
+            ("rendered file", Some(SourceInfo::default()), false),
+            ("no facts", None, false),
+            ("smart preview", Some(SourceInfo { raw: true, colorimetric: true, ..SourceInfo::default() }), true),
+        ]
+        .into_iter()
+        .map(|(what, info, from_proxy)| {
+            (what, DecodedSource { from_proxy, options: base.clone(), ..DecodedSource::new(Arc::new(Rgb32f::new(8, 8)), info) })
+        })
+        .collect();
+        let with = |f: &dyn Fn(&mut LoadOptions)| {
+            let mut o = base.clone();
+            f(&mut o);
+            o
+        };
+        // (field, the options with only it changed, does each source above serve them: in the order above)
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(&str, LoadOptions, [bool; 6])> = vec![
+            ("colour", with(&|o| o.colour = lcc_develop::CameraColour::Colorimetric), [true, true, false, true, true, true]),
+            ("outliers", with(&|o| o.outliers = !base.outliers), [false, false, false, true, true, true]),
+            ("camera", with(&|o| o.camera = "lc".into()), [false, false, false, true, true, true]),
+            ("camera_look", with(&|o| o.camera_look = !base.camera_look), [false, false, false, true, true, true]),
+            ("pixel_fix", with(&|o| o.pixel_fix = !base.pixel_fix), [false, false, false, true, true, true]),
+            ("highlight", with(&|o| o.highlight = lcc_raw::highlight::Mode::Opposed), [false, false, false, true, true, true]),
+            ("decoders", with(&|o| o.decoders = base.decoders.wrapping_add(1)), [false, false, false, true, true, true]),
+            ("keep_binned", with(&|o| o.keep_binned = !base.keep_binned), [false, false, false, true, true, true]),
+            // (not settings: no decode is made again for them)
+            ("path", with(&|o| o.path = Some("/photos/a.nef".into())), [true; 6]),
+            ("known_noise", with(&|o| o.known_noise = Some([1, 2])), [true; 6]),
+            // (a decode that measured no noise does not serve a source that wants it, but a source with no mosaic to
+            // measure, and the merge noise of one that has a mosaic's, are no loss)
+            ("sensor_noise", with(&|o| o.sensor_noise = true), [false, false, false, true, true, true]),
+            ("linear_noise", with(&|o| o.linear_noise = true), [true, false, false, true, true, true]),
+        ];
+        assert_eq!(rows.len(), 12, "one row per field");
+        for (field, want, serves) in &rows {
+            assert_ne!(want, &base, "{field}: the row changes something");
+            for ((what, source), expect) in sources.iter().zip(serves) {
+                assert_eq!(source.serves(want), *expect, "{field} changed, {what}");
+            }
+        }
+        // the options a decode was made with are served by it, and a decode that measured noise serves one that wants none
+        let measured = LoadOptions { sensor_noise: true, linear_noise: true, ..base.clone() };
+        for (what, source) in &sources {
+            assert!(source.serves(&base), "{what} serves its own options");
+        }
+        let (_, raw) = &sources[0];
+        let raw = DecodedSource { options: measured.clone(), ..raw.clone() };
+        assert!(raw.serves(&base) && raw.serves(&measured), "the noise measured is not a reason to decode again");
+    }
+
+    /// A cached view `cached_w` × `cached_h` serves a request for `max_w` × `max_h`: not when it would be enlarged by more
+    /// than [`VIEW_REUSE_SLACK`] (1 %: a fit of the same frame into a box one pixel different), by the tighter axis.
+    #[test]
+    fn a_cached_view_serves_a_request_up_to_one_percent_larger_than_it() {
+        assert_eq!(VIEW_REUSE_SLACK, 0.01, "the documented slack");
+        // (cached 10000 × 10000: the request's side in pixels is the enlargement in hundredths of a percent)
+        for (max, serves) in
+            [(5000, true), (9999, true), (10000, true), (10090, true), (10100, true), (10101, false), (10102, false), (13000, false), (20000, false)]
+        {
+            assert_eq!(cached_fits(10000, 10000, max, max), serves, "10000 px asked as {max}");
+            // (the same on the other axis)
+            assert_eq!(cached_fits(10000, 10000, max, usize::MAX), serves, "{max} wide");
+        }
+        // the axis that limits the fit decides (the box is fitted, its aspect kept)
+        assert!(cached_fits(2000, 1000, 2000, 500), "the height has room to shrink into");
+        assert!(cached_fits(2000, 1000, 2000, 1500), "the fit into the box is limited by the width: as it is");
+        assert!(!cached_fits(2000, 1000, 2200, 1500), "the fit is 10 % larger than the picture");
+        assert!(cached_fits(2000, 1000, 1500, 1500), "the width fits down");
+        // hostile sizes: nothing is enlarged by a size that is not a size
+        assert!(!cached_fits(0, 10, 10, 10) && !cached_fits(10, 0, 10, 10) && !cached_fits(10, 10, 0, 10) && !cached_fits(10, 10, 10, 0));
+        assert!(!cached_fits(1, 1, usize::MAX, usize::MAX), "the largest request there is");
+        assert!(cached_fits(usize::MAX, usize::MAX, 1, 1) && cached_fits(usize::MAX, 1, usize::MAX, 1));
+        // (and `fit_cached` hands back what it is served: the cached picture itself when it fits as it is, else a shrunk one)
+        let img = Rgba8::new(1000, 500);
+        assert_eq!(fit_cached(&img, 1010, 505).map(|i| (i.width, i.height)), Some((1000, 500)), "1 % over: as it is");
+        assert!(fit_cached(&img, 1011, 506).is_none(), "above the slack: no stand-in");
+        assert_eq!(fit_cached(&img, 500, 250).map(|i| (i.width, i.height)), Some((500, 250)));
+    }
+
+    fn cache_and_kept(bucket: usize, version: u64) -> (Arc<PreviewCache>, KeptThumb) {
+        let cache = Arc::new(PreviewCache::memory(64 << 20));
+        let kept = KeptThumb {
+            cache: cache.clone(),
+            generation: cache.generation(),
+            alias: Hash128(0xA11A5),
+            content_key: "kept-test".into(),
+            settings_hash: 5,
+            bucket,
+            version,
+            sensor: 3,
+            salt: 9,
+            serve_larger: false,
+        };
+        (cache, kept)
+    }
+
+    /// The renderer versions back a missing photo's thumbnail is looked for: this one and the 8 before it, no more, no
+    /// less (the window is a documented contract, so the number is written here and not read from the constant).
+    #[test]
+    fn a_missing_photos_thumbnail_is_looked_for_eight_versions_back() {
+        assert_eq!(KEPT_VERSIONS, 8, "the documented window");
+        let version = 100u64;
+        for embedded in [false, true] {
+            for bucket in THUMB_SIZES {
+                for back in 0..=12u64 {
+                    let (cache, kept) = cache_and_kept(bucket, version);
+                    let key = thumb_key(&kept.content_key, kept.settings_hash, bucket, version - back, kept.sensor, kept.salt);
+                    cache.put(if embedded { embedded_thumb_key(key) } else { key }, Arc::new(Rgba8::new(7, 5)));
+                    assert_eq!(kept.picture().is_some(), back <= 8, "bucket {bucket}, {back} versions back, camera JPEG {embedded}");
+                }
+            }
+        }
+        // another size of the same look serves too (this size first), at the edge of the window as well
+        let (cache, kept) = cache_and_kept(256, version);
+        cache.put(thumb_key(&kept.content_key, kept.settings_hash, 512, version - 8, kept.sensor, kept.salt), Arc::new(Rgba8::new(512, 3)));
+        assert_eq!(kept.picture().map(|i| i.width), Some(512));
+        cache.put(thumb_key(&kept.content_key, kept.settings_hash, 256, version - 8, kept.sensor, kept.salt), Arc::new(Rgba8::new(256, 3)));
+        assert_eq!(kept.picture().map(|i| i.width), Some(256), "this size first");
+        // a thumbnail of another look, photo, camera profile or sensor map is not this photo's
+        for (what, key) in [
+            ("settings", thumb_key(&kept.content_key, 6, 256, version, kept.sensor, kept.salt)),
+            ("photo", thumb_key("other", kept.settings_hash, 256, version, kept.sensor, kept.salt)),
+            ("sensor", thumb_key(&kept.content_key, kept.settings_hash, 256, version, 4, kept.salt)),
+            ("salt", thumb_key(&kept.content_key, kept.settings_hash, 256, version, kept.sensor, 10)),
+            ("future version", thumb_key(&kept.content_key, kept.settings_hash, 256, version + 1, kept.sensor, kept.salt)),
+        ] {
+            let (cache, kept) = cache_and_kept(256, version);
+            cache.put(key, Arc::new(Rgba8::new(7, 5)));
+            assert!(kept.picture().is_none(), "{what}");
+        }
+        // the kept thumbnail itself wins over every older one
+        let (cache, kept) = cache_and_kept(256, version);
+        cache.put(thumb_key(&kept.content_key, kept.settings_hash, 256, version, kept.sensor, kept.salt), Arc::new(Rgba8::new(1, 1)));
+        cache.put(Hash128(1), Arc::new(Rgba8::new(9, 9)));
+        cache.put_latest(kept.generation, kept.alias, Hash128(1), Arc::new(Rgba8::new(9, 9)), false);
+        assert_eq!(kept.picture().map(|i| i.width), Some(9));
+        // a young app (fewer versions than the window) and the first one: nothing underflows
+        for v in 0..=KEPT_VERSIONS + 1 {
+            let (cache, kept) = cache_and_kept(128, v);
+            assert!(kept.picture().is_none(), "version {v}, nothing cached");
+            cache.put(thumb_key(&kept.content_key, kept.settings_hash, 128, 0, kept.sensor, kept.salt), Arc::new(Rgba8::new(2, 2)));
+            assert_eq!(kept.picture().is_some(), v <= 8, "version {v}: the first version's thumbnail is {v} back");
+        }
+    }
+
+    /// What `keep` writes beside the kept thumbnail: the 16-byte look key and the 8-byte size, and when the kept thumbnail
+    /// is written again (not for the same size or a smaller one of the same look; for a larger one, another look, a missing
+    /// picture, and any record that is not this look's and size).
+    #[test]
+    fn the_kept_thumbnails_record_names_its_look_and_size_and_a_hostile_one_is_replaced() {
+        let img = |w: usize| Arc::new(Rgba8::new(w, 1));
+        let put = |cache: &Arc<PreviewCache>, real: u128, w: usize| {
+            let k = Hash128(real);
+            cache.put(k, img(w));
+            (k, img(w))
+        };
+        let look_of = |k: &KeptThumb| thumb_key(&k.content_key, k.settings_hash, 0, k.version, k.sensor, k.salt).0.to_le_bytes();
+        let (cache, at256) = cache_and_kept(256, 40);
+        let shown = |cache: &Arc<PreviewCache>, k: &KeptThumb| cache.get_latest(k.alias).map(|i| i.width);
+        // written once: its look, then its size
+        let (real, i) = put(&cache, 1, 11);
+        at256.keep(real, i);
+        let mut want = look_of(&at256).to_vec();
+        want.extend_from_slice(&256u64.to_le_bytes());
+        assert_eq!(cache.latest_meta(at256.alias).as_deref(), Some(&want[..]), "look key, then the size as 8 little-endian bytes");
+        assert_eq!(shown(&cache, &at256), Some(11));
+        // the same size again: not written (the size kept is not below this one's)
+        let (real, i) = put(&cache, 2, 12);
+        at256.keep(real, i);
+        assert_eq!(shown(&cache, &at256), Some(11), "equal size keeps the picture it has");
+        // a smaller one: not written
+        let at128 = KeptThumb { bucket: 128, ..at256.clone() };
+        let (real, i) = put(&cache, 3, 13);
+        at128.keep(real, i);
+        assert_eq!(shown(&cache, &at256), Some(11), "a smaller size keeps the larger picture");
+        assert_eq!(cache.latest_meta(at256.alias).as_deref(), Some(&want[..]), "and its record");
+        // a larger one: written, and the record names the larger size
+        let at384 = KeptThumb { bucket: 384, ..at256.clone() };
+        let (real, i) = put(&cache, 4, 14);
+        at384.keep(real, i);
+        assert_eq!(shown(&cache, &at256), Some(14), "a larger size replaces it");
+        assert_eq!(cache.latest_meta(at256.alias).and_then(|r| r.get(16..24).map(<[u8]>::to_vec)), Some(384u64.to_le_bytes().to_vec()));
+        // another look at a smaller size: written, the look is not the kept one's
+        let other_look = KeptThumb { settings_hash: 6, bucket: 128, ..at256.clone() };
+        let (real, i) = put(&cache, 5, 15);
+        other_look.keep(real, i);
+        assert_eq!(shown(&cache, &at256), Some(15), "another look replaces it whatever the sizes");
+        assert_eq!(cache.latest_meta(at256.alias).as_deref().and_then(|r| r.get(..16)), Some(&look_of(&other_look)[..]));
+        // a record that says the right look and size, but whose picture is gone: written again
+        let (cache, at256) = cache_and_kept(256, 40);
+        cache.put_latest_with(at256.generation, at256.alias, Hash128(99), img(1), false, Some(&want_record(&at256, 256)));
+        assert!(!cache.has(at256.alias), "no picture behind the record");
+        let (real, i) = put(&cache, 6, 16);
+        at256.keep(real, i);
+        assert_eq!(shown(&cache, &at256), Some(16), "a record alone keeps nothing");
+        // records that are not this look's and size, whatever else is kept in the store (a placement record, a short or
+        // a garbage one): never read as the look's, replaced by a record of the right length, and nothing panics
+        let mut placement = placement_bytes(Some(&sample_placement())).expect("a placement");
+        placement.truncate(24);
+        let look = look_of(&at256).to_vec();
+        let records: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", Vec::new()),
+            ("1 byte", vec![0]),
+            ("15 bytes of the look", look[..15].to_vec()),
+            ("16 bytes: the look, no size", look.clone()),
+            ("23 bytes: the look, 7 bytes of a size", [&look[..], &256u64.to_le_bytes()[..7]].concat()),
+            ("24 bytes of 0xFF", vec![0xFF; 24]),
+            ("the look and a size below this one's", [&look[..], &255u64.to_le_bytes()[..]].concat()),
+            ("a placement's JSON", placement_bytes(Some(&sample_placement())).expect("a placement")),
+            ("a placement's JSON cut at 24 bytes", placement),
+        ];
+        for (what, record) in records {
+            let (cache, kept) = cache_and_kept(256, 40);
+            let (old, i) = put(&cache, 7, 21);
+            cache.put_latest_with(kept.generation, kept.alias, old, i, false, Some(&record));
+            let (real, i) = put(&cache, 8, 22);
+            kept.keep(real, i);
+            assert_eq!(shown(&cache, &kept), Some(22), "{what}: replaced");
+            let mut want = look_of(&kept).to_vec();
+            want.extend_from_slice(&256u64.to_le_bytes());
+            assert_eq!(cache.latest_meta(kept.alias).as_deref(), Some(&want[..]), "{what}: with a record of its own");
+        }
+    }
+
+    /// (the record `keep` writes for `k` at `size`)
+    fn want_record(k: &KeptThumb, size: u64) -> Vec<u8> {
+        let mut r = thumb_key(&k.content_key, k.settings_hash, 0, k.version, k.sensor, k.salt).0.to_le_bytes().to_vec();
+        r.extend_from_slice(&size.to_le_bytes());
+        r
+    }
+
+    fn sample_placement() -> crate::placement::Placement {
+        crate::placement::Placement {
+            uv_to_norm: [0.5, 0.0, 0.25, 0.0, 0.5, 0.125],
+            warp: 7,
+            look: crate::placement::Look {
+                family: 11,
+                light: [0.5, -0.25, 0.0, 0.0, 0.0, 0.0],
+                wb: [1.0, 5200.0, 8.0],
+                color: [0.0, 0.1],
+                as_shot: false,
+            },
+            aspect: 1.5,
+        }
+    }
+
+    /// The placement kept with a latest picture is read back only when it is whole: every cut of it, other records of the
+    /// store (a kept thumbnail's 24 bytes), garbage and a record with a number that is not one are no placement, and
+    /// a placement that holds a non-finite number is never kept as geometry to stand in with.
+    #[test]
+    fn a_placement_record_is_read_back_whole_or_not_at_all() {
+        let p = sample_placement();
+        let bytes = placement_bytes(Some(&p)).expect("a placement");
+        assert_eq!(placement_from(Some(&bytes)), Some(p), "round trip");
+        assert_eq!((placement_bytes(None), placement_from(None)), (None, None), "none kept, none read");
+        // every strict prefix is unreadable (a record cut short is never applied as the geometry it started to say)
+        for n in 0..bytes.len() {
+            assert_eq!(placement_from(Some(&bytes[..n])), None, "cut at {n} of {}", bytes.len());
+        }
+        // anything after the record spoils it
+        for tail in [&b"x"[..], b"{}", b"\0"] {
+            assert_eq!(placement_from(Some(&[&bytes[..], tail].concat())), None, "{tail:?} appended");
+        }
+        let text = String::from_utf8(bytes.clone()).expect("JSON");
+        let hostile: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", Vec::new()),
+            ("null", b"null".to_vec()),
+            ("an empty object", b"{}".to_vec()),
+            ("an array", b"[]".to_vec()),
+            ("a bare number", b"1.5".to_vec()),
+            ("NaN", b"NaN".to_vec()),
+            ("0xFF", vec![0xFF; 4096]),
+            ("a kept thumbnail's record", [vec![0xAB; 16], 256u64.to_le_bytes().to_vec()].concat()),
+            ("a corner that is not a number", text.replacen("0.5", "\"x\"", 1).into_bytes()),
+            ("a corner that is NaN", text.replacen("0.5", "NaN", 1).into_bytes()),
+            ("a warp below zero", text.replacen("\"warp\":7", "\"warp\":-7", 1).into_bytes()),
+            ("a warp that is a fraction", text.replacen("\"warp\":7", "\"warp\":7.5", 1).into_bytes()),
+            ("no shape", text.replacen(",\"aspect\":1.5", "", 1).into_bytes()),
+            ("the corners one short", text.replacen("[0.5,0.0,0.25,0.0,0.5,0.125]", "[0.5,0.0,0.25,0.0,0.5]", 1).into_bytes()),
+            ("deeply nested", [vec![b'['; 100_000], vec![b']'; 100_000]].concat()),
+        ];
+        for (what, record) in hostile {
+            assert_eq!(placement_from(Some(&record)), None, "{what}");
+        }
+        // a number far out of range is no number or a finite one, never a non-finite corner
+        for huge in ["1e999", "-1e999", "1e308", "123456789012345678901234567890"] {
+            let record = text.replacen("0.25", huge, 1).into_bytes();
+            if let Some(got) = placement_from(Some(&record)) {
+                assert!(got.uv_to_norm.iter().all(|v| v.is_finite()), "{huge}");
+            }
+        }
+        // a placement made of non-finite numbers is written so that it is not read back as one (JSON has no NaN)
+        for (what, bad) in [
+            ("a corner", crate::placement::Placement { uv_to_norm: [f64::NAN, 0.0, 0.0, 0.0, 1.0, 0.0], ..p }),
+            ("the shape", crate::placement::Placement { aspect: f32::INFINITY, ..p }),
+            ("the look", crate::placement::Placement { look: crate::placement::Look { wb: [0.0, f32::NAN, 0.0], ..p.look }, ..p }),
+        ] {
+            let written = placement_bytes(Some(&bad));
+            let back = placement_from(written.as_deref());
+            assert!(
+                back.is_none_or(|b| b.uv_to_norm.iter().all(|v| v.is_finite()) && b.aspect.is_finite() && b.look.wb.iter().all(|v| v.is_finite())),
+                "{what}: {back:?}"
+            );
+        }
+    }
 }

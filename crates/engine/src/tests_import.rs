@@ -4080,7 +4080,7 @@ fn an_unlistable_folder_is_reported_by_the_scan() {
     write_png(&src.join("a.png"), 1);
     write_png(&src.join("locked").join("b.png"), 2);
     let Some(locked) = Unlistable::new(&src.join("locked")) else {
-        eprintln!("skipped: this process can still list a folder it was denied");
+        lcc_testkit::skip!(System, "this process can still list a folder it was denied");
         let _ = std::fs::remove_dir_all(&src);
         return;
     };
