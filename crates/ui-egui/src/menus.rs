@@ -2714,8 +2714,11 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             } else if !targets.is_empty() {
                 // the box opens as it was last used (the template, the couple, the start number),
                 // unless the call names a template itself (Compact layout only)
-                let kept =
-                    if p.get("template").is_some() || !app.compact() { None } else { crate::naming_box::remembered(app, "rename").filter(|m| !m.template.is_empty()) };
+                let kept = if p.get("template").is_some() || !app.compact() {
+                    None
+                } else {
+                    crate::naming_box::remembered(app, "rename").filter(|m| !m.template.is_empty())
+                };
                 let template = match &kept {
                     Some(m) => m.template.clone(),
                     None => p.get("template").and_then(Value::as_str).unwrap_or("{name}").to_string(),

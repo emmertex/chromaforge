@@ -4835,7 +4835,8 @@ pub(crate) fn export_settings(
         // Preset: load a built-in or saved set of options into the dialog
         field(ui, "Preset", |ui| {
             let mut chosen = None;
-            let cur_picked = if compact { app.ui.settings.export_popup.loaded.clone() } else { ui.data(|d| d.get_temp::<String>(picked_id)).unwrap_or_default() };
+            let cur_picked =
+                if compact { app.ui.settings.export_popup.loaded.clone() } else { ui.data(|d| d.get_temp::<String>(picked_id)).unwrap_or_default() };
             let selected = if cur_picked.is_empty() { crate::i18n::tr("Choose…").to_string() } else { cur_picked.clone() };
             let c = crate::widgets::combo_box("exportPreset").width(220.0).selected_text(selected).show_ui(ui, |ui| {
                 let mut builtin = true;
