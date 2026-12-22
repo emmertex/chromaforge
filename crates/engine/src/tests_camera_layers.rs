@@ -299,8 +299,9 @@ fn the_white_scale_of_a_file_is_what_its_decode_sets() {
 
 /// A file that does not decode (a half-copied file, a corrupt one) is remembered for the file as it is, size and
 /// modification time (MF2-FILMINPUTS F06): every render of a photo with a smart-preview source asks, and an unchanged
-/// file is not read and decoded again to fail the same way. The file once rewritten (a new modification time, as a
-/// finished copy has) is decoded again and gives its answer (MF-READCAPS #107).
+/// file is not read and decoded again to fail the same way, within the retry interval (`files::UNDECODABLE_RETRY`: a
+/// failure is not for good, see the files tests for what is asked again after it). The file once rewritten (a new
+/// modification time, as a finished copy has) is decoded again and gives its answer (MF-READCAPS #107).
 #[test]
 fn a_file_that_does_not_decode_is_asked_again_only_once_it_has_changed() {
     use std::io::Write;

@@ -2167,7 +2167,16 @@ impl RenderJob {
                     && !self.settings.profile.base_curve.is_empty()
                     && let lcc_catalog::Source::File { path } = &self.origin
                 {
-                    let (w, p) = crate::files::film_inputs_of(path, LoadOptions::of(&self.settings)).unwrap_or((None, None));
+                    // (the three ways of having no inputs, a file that is not a raw, one that does not decode and one that
+                    // could not be read, all render the same way, as a source with none: deliberately, since a render has
+                    // nothing better to do with any of them. The memo does not hold a failure for good (it is asked again
+                    // after files::UNDECODABLE_RETRY) and logs what it remembered, so a later render may find the inputs)
+                    let (w, p) = match crate::files::film_inputs_lookup(path, LoadOptions::of(&self.settings)) {
+                        crate::files::FilmLookup::Answer(inputs) => inputs,
+                        crate::files::FilmLookup::NotRaw | crate::files::FilmLookup::Undecodable(_) | crate::files::FilmLookup::Unread => {
+                            (None, None)
+                        }
+                    };
                     info.white_scale = w;
                     info.green_probe = p;
                 }
