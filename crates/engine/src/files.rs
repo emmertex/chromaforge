@@ -2225,25 +2225,11 @@ fn quick_image_srgb(header: &[u8], window: &[u8], adobe_rgb: bool, max_edge: usi
 }
 
 /// The filesystem-backed [`PairLoader`]: the file is read and decoded once, and developed as usual and from the photo's
-/// denoised picture. It holds two pictures at once, so it counts for more at the memory gate than a plain load.
+/// denoised picture. It holds two pictures at once, so it counts for more at the memory gate than a plain load
+/// ([`pair_weight`]); otherwise it loads as [`fs_load`] does.
 pub fn fs_pair_loader() -> PairLoader {
     Arc::new(|path: &str, max_edge: usize, spec: &DenoiseSpec, options: LoadOptions| {
-        // as `fs_load`: the file is read under a permit for its size, the decode holds one for what the pixels
-        // take, and between the two the file's bytes are not counted (holding the first while waiting for the second
-        // could wait on itself)
-        let len = gate_len(path);
-        // the photo on screen loads first (#1355)
-        crate::memory::yield_to_foreground(crate::memory::FOREGROUND_YIELD_MAX);
-        let gate = crate::memory::work_gate();
-        let reading = gate_acquire(gate, len);
-        let bytes = crate::bounded_read::read_bounded(std::path::Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES)
-            .map_err(|e| format!("{path}: {e}"))?;
-        let weight = pair_weight(&bytes, max_edge);
-        drop(reading);
-        let _permit = gate_acquire(gate, weight);
-        let r = load_vec_pair(bytes, max_edge, spec, options.at(path));
-        crate::memory::release();
-        r
+        fs_load_weighed(path, max_edge, pair_weight, |bytes| load_vec_pair(bytes, max_edge, spec, options.at(path)))
     })
 }
 
@@ -2381,6 +2367,18 @@ fn gate_acquire(gate: &crate::memory::WorkGate, bytes: usize) -> crate::memory::
 /// can tell (#1476). Between the two the file's bytes are not counted for a moment: holding the first permit while
 /// waiting for the second could wait on itself.
 fn fs_load<T>(path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<T, String>) -> Result<T, String> {
+    fs_load_weighed(path, max_edge, load_weight, load)
+}
+
+/// [`fs_load`] with the rule for what the decode counts at the gate: `weight` of the file's bytes and `max_edge`. This is
+/// the one place the permit protocol is written (the size permit for the read, the weighed one for the decode, the
+/// release after it), whichever decode and weight a loader brings ([`load_weight`], [`pair_weight`]).
+fn fs_load_weighed<T>(
+    path: &str,
+    max_edge: usize,
+    weight: impl FnOnce(&[u8], usize) -> usize,
+    load: impl FnOnce(Vec<u8>) -> Result<T, String>,
+) -> Result<T, String> {
     let len = gate_len(path);
     // the photo on screen loads first (#1355)
     crate::memory::yield_to_foreground(crate::memory::FOREGROUND_YIELD_MAX);
@@ -2389,7 +2387,7 @@ fn fs_load<T>(path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<
     let bytes = lcc_pipeline::meter::time("file read", || {
         crate::bounded_read::read_bounded(std::path::Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))
     })?;
-    let weight = load_weight(&bytes, max_edge);
+    let weight = weight(&bytes, max_edge);
     drop(reading);
     let _permit = gate_acquire(gate, weight);
     let r = load(bytes);
@@ -5032,6 +5030,40 @@ pub(crate) mod tests {
         assert_eq!(read_prefix_at(&mut file, &p, 0, 10).unwrap(), Vec::<u8>::new());
         assert!(read_prefix_at(&mut file, &p, 11, 10).is_err());
         assert!(read_prefix_at(&mut file, &p, u64::MAX, 10).is_err());
+    }
+
+    /// The plain loader and the pair loader share one read-weigh-decode protocol ([`fs_load_weighed`]), differing in the
+    /// weight rule and the decode they bring: the rule sees the bytes just read and the edge asked for, and the decode
+    /// then gets those same bytes. A file that cannot be read is neither weighed nor decoded (nothing to count), and the
+    /// decode's error comes back as it is.
+    #[test]
+    fn the_loaders_read_then_weigh_then_decode_the_same_bytes() {
+        let dir = lcc_testkit::TempDir::new("lc-files-one-protocol");
+        let path = dir.path().join("a.bin");
+        std::fs::write(&path, [9u8; 1000]).unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let steps = std::cell::RefCell::new(Vec::<String>::new());
+        let weigh = |bytes: &[u8], edge: usize| {
+            steps.borrow_mut().push(format!("weigh {} bytes at {edge}", bytes.len()));
+            7
+        };
+        let decode = |bytes: Vec<u8>| {
+            steps.borrow_mut().push(format!("decode {} bytes, first {}", bytes.len(), bytes[0]));
+            Ok::<_, String>(bytes.len())
+        };
+        assert_eq!(fs_load_weighed(&p, 200, weigh, decode), Ok(1000));
+        assert_eq!(*steps.borrow(), ["weigh 1000 bytes at 200", "decode 1000 bytes, first 9"]);
+        // the plain loader's decode gets the same bytes through the same path
+        assert_eq!(fs_load(&p, 200, |bytes| Ok::<_, String>(bytes.len())), Ok(1000));
+        // no such file: an error naming it, neither weighed nor decoded
+        steps.borrow_mut().clear();
+        let missing = dir.path().join("missing.bin").to_string_lossy().into_owned();
+        let e = fs_load_weighed(&missing, 200, weigh, decode).unwrap_err();
+        assert!(e.contains("missing.bin"), "{e}");
+        assert!(steps.borrow().is_empty(), "{:?}", steps.borrow());
+        // the decode's error is the result
+        let failed = fs_load_weighed(&p, 200, weigh, |_| Err::<usize, _>("does not decode".to_string()));
+        assert_eq!(failed, Err("does not decode".to_string()));
     }
 
     /// The memory gate counts a pair load as two pictures: never less than the file times 4 (a thumbnail) or 10, and
