@@ -44,7 +44,7 @@ impl Drop for PollTask {
 pub struct FolderPoll {
     pub task: Option<PollTask>,
 
-    last: Option<(Instant, Arc<()>)>,
+    pub(crate) last: Option<(Instant, Arc<()>)>,
 
     to_add: Vec<FolderChanges>,
 
