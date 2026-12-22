@@ -2299,7 +2299,13 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     crate::speed_edit::interact(app, ui, canvas);
     // Compact (OneSlips 0c58de7ad): the overlay switched on to stay (O) overrides showing it only when useful, so the
     // photo says so; it steps aside while a slider or dial adjusts (the overlay does too)
-    if right == RightPanel::Masking && crate::theme::compact(ui.ctx()) && app.overlay_on() && !adjusting(app) && !fullscreen {
+    if right == RightPanel::Masking
+        && crate::theme::compact(ui.ctx())
+        && app.overlay_choice() == crate::overlay_rule::OverlayChoice::On
+        && app.overlay_on()
+        && !adjusting(app)
+        && !fullscreen
+    {
         overlay_on_hint(ui, canvas, app.ui.mask_overlay_color);
     }
     // drawn and hit-tested above the loupe and its tools: clicks on it pan

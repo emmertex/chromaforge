@@ -500,11 +500,27 @@ pub struct ExportPreset {
     /// counterpart here and need to be configured manually.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unmapped: Vec<String>,
+    /// The group the preset sits in (empty: My presets). Built-in presets are grouped by
+    /// [`builtin_group`]. Files written before groups existed have none and load into My presets.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group: String,
 }
+
+/// The group a built-in preset sits in.
+pub fn builtin_group(name: &str) -> &'static str {
+    match name {
+        "JPEG (Large)" | "Full Resolution Master" => "Full size",
+        "Original + Settings" | "DNG" => "Originals",
+        _ => "Web and social",
+    }
+}
+
+/// The built-in groups, in the order shown.
+pub const BUILTIN_GROUPS: [&str; 3] = ["Full size", "Web and social", "Originals"];
 
 /// The built-in export presets (File → Export with Preset).
 pub fn builtin_presets() -> Vec<ExportPreset> {
-    let p = |name: &str, params: serde_json::Value| ExportPreset { name: name.into(), params, unmapped: Vec::new() };
+    let p = |name: &str, params: serde_json::Value| ExportPreset { name: name.into(), params, ..Default::default() };
     vec![
         p("JPEG (Small)", serde_json::json!({"format": "jpeg", "quality": 85, "longEdge": 2048, "colorSpace": "srgb"})),
         p("JPEG (Large)", serde_json::json!({"format": "jpeg", "quality": 92, "longEdge": 0, "colorSpace": "srgb"})),
