@@ -113,6 +113,17 @@ pub fn take_escape(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("lc-escape-taken"), frame));
 }
 
+/// The modal window on top as the frame is drawn (egui fixes it at the start of each pass from the last one's: a window
+/// drawn later in the frame takes the layer over only for the next). A window that closes on Esc asks [`esc_for`] with it, so one Esc closes only the top one.
+pub fn top_modal(ctx: &egui::Context) -> Option<egui::LayerId> {
+    ctx.memory(|m| m.top_modal_layer())
+}
+
+/// Whether Esc is this window's: nothing else was on top at the start of the frame, or it was this window.
+pub fn esc_for(own: Option<egui::LayerId>, top_before: Option<egui::LayerId>) -> bool {
+    top_before.is_none_or(|t| own == Some(t))
+}
+
 pub fn escape_taken(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<u64>(egui::Id::new("lc-escape-taken"))) == Some(ctx.cumulative_frame_nr())
 }

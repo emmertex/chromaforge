@@ -1074,7 +1074,7 @@ pub fn dialogs(app: &mut LccApp, ctx: &egui::Context) {
         return;
     }
     let Some((album, name)) = undecided(app).into_iter().next() else { return };
-    if crate::dialog_frame::esc_closes(false, app.text_focus, ctx) {
+    if crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, egui::Id::new("syncUndecided")) {
         app.peer_sync.later.insert(album);
         return;
     }
