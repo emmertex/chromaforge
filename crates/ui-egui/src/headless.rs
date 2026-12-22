@@ -3481,6 +3481,16 @@ mod tests {
             assert_eq!(h.app.session.previous_export, reference.previous_export);
         }
         assert!(h.app.session.last_export.as_ref().is_some_and(|l| l.get("longEdge").is_none()), "a size-less app export remembers no size");
+        // ... because it wrote none: the photo at its own full (cropped) size, where the tool and the headless backend write 3000 px
+        let full = lcc_engine::export::output_size(h.app.session.catalog.photo(ids[0]).unwrap(), &lcc_engine::export::ExportOptions::default());
+        let written = h.request(
+            "engine.execute",
+            json!({"command": "app.export", "params": {"ids": [ids[0].0], "dir": dir, "format": "png", "conflict": "overwrite"}}),
+            t,
+        );
+        assert_eq!(written["ok"], true, "{written}");
+        let file = &written["result"]["files"][0];
+        assert_eq!((file["width"].as_u64(), file["height"].as_u64()), (Some(full.0 as u64), Some(full.1 as u64)), "{written}");
         // no folder named: the folder of the last export (the app's own rule), remembered as the folder it went to
         let p = json!({"ids": [ids[0].0], "format": "png", "longEdge": 32});
         let r = h.request("engine.execute", json!({"command": "app.export", "params": p.clone()}), t);
