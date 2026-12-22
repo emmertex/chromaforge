@@ -263,7 +263,7 @@ fn queued_stem_retry_preserves_shared_packet_after_batch_rollback() {
     assert_eq!(std::fs::read(&second).unwrap(), png);
     assert!(!b.exists() && !first.exists());
     assert_eq!(std::fs::read(&shared).unwrap(), bytes);
-    assert_eq!(std::fs::read(&first_packet).unwrap(), bytes);
+    assert!(!first_packet.exists(), "the rollback drops its own copy: a.xmp holds the same packet");
     assert!(!second_packet.exists());
     let pending = queues(&s);
     assert_eq!(pending.len(), 1);
@@ -288,6 +288,6 @@ fn queued_stem_retry_preserves_shared_packet_after_batch_rollback() {
     assert_eq!(catalog_after, catalog_before, "repair must preserve both catalog sources");
     assert_eq!(history_after, history_before);
     assert!(repaired && old_paths_absent);
-    assert_eq!(files, [Ok(jpeg), Ok(png), Ok(bytes.clone()), Ok(bytes.clone())]);
+    assert_eq!(files, [Ok(jpeg), Ok(png), Err(std::io::ErrorKind::NotFound), Ok(bytes.clone())]);
     assert_eq!(retained, Ok(bytes), "queued repair took shared XMP from the photo restored by batch rollback");
 }

@@ -7,7 +7,8 @@ sidebar:
 
 - **Render**: `chromaforge-cli render IN -o OUT` develops one file and writes it with the same encoder as the Export dialog. The format follows the extension (`.jpg`, `.png`, `.tif`, `.webp`, `.avif`, `.jxl`, `.psd`, `.dng`; a video clip exports as `.mp4` / `.mov`).
 - **Options**: `--set CONTROL=VALUE` (repeatable), `--settings FILE` (JSON, `.lcpreset` or XMP preset), `--preset ID`, `--size N` (long edge), `--quality Q`, `--trim IN,OUT` for clips.
-- **Any export option**: `--opt KEY=VALUE`, e.g. `colorSpace=displayP3`, `bitDepth=16`, `percent=50`, `shortEdge=1080`, `metadata=none`.
+- **Any export option**: `--opt KEY=VALUE`, e.g. `colorSpace=displayP3`, `bitDepth=16`, `percent=50`, `shortEdge=1080`, `metadata=none`, `preset=NAME` (an export preset, built in or saved; your own options win over its settings), `conflict=skip` or `conflict=unique` (what to do when `OUT` exists; the default overwrites it). Options about which photos, the folder or the file name (`id`, `ids`, `dir`, `naming`, `subfolder`, `startNumber`, `destinationMode`…) are refused: a render writes its one input to `OUT`.
+- **Result**: what the export left out without failing is printed as `warning:` lines. A still photo given a movie name (`.mp4`, `.mov`), or a video clip given a still-image name, is refused.
 - **Snapshot**: `chromaforge-cli snapshot --demo --script tour.jsonl -o out.png` runs the whole app UI headless and writes PNGs. Scripts are control-channel requests, one per line.
 - Snapshots are CPU-rendered; use them on servers, in CI or when the display is asleep.
 

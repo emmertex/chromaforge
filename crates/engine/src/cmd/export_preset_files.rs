@@ -578,16 +578,20 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
                     o.insert("height".into(), whole(n));
                 }
             }
-            Some("megapixels" | "mp") => {
-                if let Some(mp) = src.num("size_megapixels").filter(|m| *m > 0.0 && *m < 1.0e4) {
+            Some("megapixels" | "mp") => match src.num("size_megapixels") {
+                Some(mp) if mp > 0.0 && mp < 1.0e4 => {
                     o.insert("megapixels".into(), json!(mp));
                 }
-            }
-            Some("percentage" | "percent" | "pct") => {
-                if let Some(pc) = src.num("size_percentage").filter(|m| *m > 0.0 && *m <= 1.0e4) {
+                Some(mp) => unmapped.push(format!("resize to {mp} megapixels (out of range: the size is not carried over)")),
+                None => {}
+            },
+            Some("percentage" | "percent" | "pct") => match src.num("size_percentage") {
+                Some(pc) if pc > 0.0 && pc <= 1.0e4 => {
                     o.insert("percent".into(), json!(pc));
                 }
-            }
+                Some(pc) => unmapped.push(format!("resize to {pc} percent (out of range: the size is not carried over)")),
+                None => {}
+            },
             Some("dimensions" | "dim") => match (w, h) {
                 (Some(w), Some(h)) => {
                     o.insert("width".into(), whole(w));
@@ -653,6 +657,8 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
     }
     // ---- metadata
     let policy = src.str("embeddedMetadataOption").map(|s| s.to_ascii_lowercase());
+    // the option is unknown or unreadable: nothing is embedded, and nothing below loosens that
+    let mut closed = false;
     match policy.as_deref() {
         Some("all") => {
             o.insert("metadata".into(), json!("all"));
@@ -671,16 +677,25 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
         }
         // an option this table doesn't know fails closed: nothing is embedded, and the report says so (FX-184)
         Some(other) => {
+            closed = true;
             o.insert("metadata".into(), json!("none"));
             unmapped.push(format!("metadata `{other}` (not known: no metadata is embedded; choose a setting in the Export dialog)"));
         }
         None if src.get("embeddedMetadataOption").is_some() => {
+            closed = true;
             o.insert("metadata".into(), json!("none"));
             unmapped.push("metadata (not readable: no metadata is embedded; choose a setting in the Export dialog)".into());
         }
         None => {}
     }
-    if src.bool("minimizeEmbeddedMetadata") == Some(true)
+    let minimize = src.bool("minimizeEmbeddedMetadata");
+    // stated but not readable as on or off: taken as on, and the report says so
+    let unreadable = minimize.is_none() && src.get("minimizeEmbeddedMetadata").is_some();
+    if unreadable {
+        unmapped.push("minimize embedded metadata (not readable as on or off: taken as on)".into());
+    }
+    if (minimize == Some(true) || unreadable)
+        && !closed
         && !matches!(policy.as_deref(), Some("copyrightonly" | "copyright" | "copyrightandcontactonly" | "copyrightandcontact" | "none"))
     {
         o.insert("metadata".into(), json!("copyright"));
@@ -773,9 +788,13 @@ pub fn lr_export_params(v: &Lua) -> (Map<String, Value>, Vec<String>) {
 }
 
 /// The export preset in a Lightroom Classic `.lrtemplate`, or `None` when the file is another
-/// kind of template or not Lua at all.
-fn from_lrtemplate(file: &str, text: &str) -> Option<std::result::Result<Found, String>> {
-    let root = parse_lua(text).ok()?;
+/// kind of template. A file that is not Lua at all is its parse error when `wanted` (the person
+/// asked for export presets), else `None`: it may be another kind's to report.
+fn from_lrtemplate(file: &str, text: &str, wanted: bool) -> Option<std::result::Result<Found, String>> {
+    let root = match parse_lua(text) {
+        Ok(root) => root,
+        Err(e) => return wanted.then(|| Err(format!("not readable: {e}"))),
+    };
     let value = root.get("value");
     let kind = root.get("type").and_then(Lua::str).map(str::trim);
     let typed =
@@ -811,11 +830,17 @@ fn from_lrtemplate(file: &str, text: &str) -> Option<std::result::Result<Found, 
 }
 
 /// Our own `.lcexport` file: unknown keys (a newer version's) are dropped and reported, a preset
-/// the exporter would refuse is skipped, and said so with its reason (FX-221).
-fn from_native(file: &str, text: &str) -> Option<std::result::Result<Parsed, String>> {
-    let v: Value = serde_json::from_str(text).ok()?;
+/// the exporter would refuse is skipped, and said so with its reason (FX-221). A `.lcexport` is
+/// ours, so one that can't be read says why; a `.json` does only when `wanted` (else `None`:
+/// it may be anything).
+fn from_native(file: &str, text: &str, wanted: bool) -> Option<std::result::Result<Parsed, String>> {
+    let ours = ext_of(file) == EXPORT_PRESET_EXT;
+    let v: Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(e) => return (ours || wanted).then(|| Err(format!("not readable: {e}"))),
+    };
     if v.get("format").and_then(Value::as_str) != Some(FILE_FORMAT) {
-        return None;
+        return ours.then(|| Err(format!("not an export preset file (its `format` is not `{FILE_FORMAT}`)")));
     }
     let Some(list) = v.get("presets").and_then(Value::as_array) else { return Some(Err("no `presets` list".into())) };
     let mut out = Parsed::default();
@@ -857,11 +882,18 @@ fn from_native(file: &str, text: &str) -> Option<std::result::Result<Parsed, Str
 }
 
 /// The export presets in file `file` (`bytes`) and what was left out, or `None` when it holds
-/// none of either. Zips are looked into (one level).
+/// none of either. Zips are looked into (one level). For an import that also takes other kinds
+/// of preset: a `.json` or `.lrtemplate` that can't be read is left to them.
 pub fn parse_bytes(file: &str, bytes: &[u8]) -> Option<std::result::Result<Parsed, String>> {
+    parse_as(file, bytes, false)
+}
+
+/// [`parse_bytes`]; with `wanted`, the files are meant to be export presets, so every one that
+/// can't be read says why.
+fn parse_as(file: &str, bytes: &[u8], wanted: bool) -> Option<std::result::Result<Parsed, String>> {
     let text = || String::from_utf8_lossy(bytes).trim_start_matches('\u{feff}').to_string();
     match ext_of(file).as_str() {
-        "lrtemplate" => from_lrtemplate(file, &text()).map(|r| r.map(|f| Parsed { found: vec![f], skipped: Skipped::default() })),
+        "lrtemplate" => from_lrtemplate(file, &text(), wanted).map(|r| r.map(|f| Parsed { found: vec![f], skipped: Skipped::default() })),
         "zip" => {
             let entries = crate::preset_import::read_zip_noting(bytes)?;
             let mut out = Parsed::default();
@@ -875,7 +907,7 @@ pub fn parse_bytes(file: &str, bytes: &[u8]) -> Option<std::result::Result<Parse
                     out.skipped.add(at, "a zip inside a zip: export presets in it are not read".into());
                     continue;
                 }
-                match parse_bytes(&at, &data) {
+                match parse_as(&at, &data, wanted) {
                     Some(Ok(p)) => {
                         out.found.extend(p.found);
                         out.skipped.append(p.skipped);
@@ -887,7 +919,7 @@ pub fn parse_bytes(file: &str, bytes: &[u8]) -> Option<std::result::Result<Parse
             }
             (!out.found.is_empty() || !out.skipped.is_empty()).then_some(Ok(out))
         }
-        e if e == EXPORT_PRESET_EXT || e == "json" => from_native(file, &text()),
+        e if e == EXPORT_PRESET_EXT || e == "json" => from_native(file, &text(), wanted),
         _ => None,
     }
 }
@@ -930,8 +962,9 @@ pub fn add_found(s: &mut Session, found: Vec<Found>, dry: bool) -> Result<Vec<Va
         }
         let name = names.claim(&f.preset.name);
         rows.push(json!({"name": name, "file": f.file, "unmapped": f.preset.unmapped, "params": f.preset.params}));
+        // also on a dry run, so it lists what a real import would add
+        have.insert(key(&name, &f.preset.params));
         if !dry {
-            have.insert(key(&name, &f.preset.params));
             s.export_presets.push(ExportPreset { name, params: f.preset.params, unmapped: f.preset.unmapped });
             changed = true;
         }
@@ -1013,7 +1046,7 @@ fn import_with(s: &mut Session, p: &Value, limits: crate::walk::Limits) -> Resul
             }
         };
         crate::preset_import::forget_unreadable_zip();
-        match parse_bytes(&f, &bytes) {
+        match parse_as(&f, &bytes, true) {
             Some(Ok(parsed)) => gather(&mut found, parsed, &f, &mut failed),
             Some(Err(e)) => failed.push(json!([f, e])),
             // (a zip that could not be read says why: it is no export preset of the wrong kind)

@@ -811,6 +811,110 @@ fn render_settings_applies_an_lcpreset_and_refuses_unknown_files() {
     assert!(!out.exists(), "nothing is written when the settings can't be read");
 }
 
+/// Run `render input -o out` with `extra` arguments → (success, stderr).
+fn render_to(input: &std::path::Path, out: &std::path::Path, extra: &[&str]) -> (bool, String) {
+    let o = Command::new(BIN).args(["render", input.to_str().unwrap(), "-o", out.to_str().unwrap()]).args(extra).output().unwrap();
+    (o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())
+}
+
+fn size_of(path: &std::path::Path) -> (usize, usize) {
+    let d = lcc_codecs::decode(&std::fs::read(path).unwrap(), Default::default()).unwrap();
+    (d.width as usize, d.height as usize)
+}
+
+/// `render --opt conflict=…` was accepted and ignored: an existing output was replaced whatever it said.
+#[test]
+fn render_honours_the_conflict_option() {
+    let input = tmp("cf-in.png");
+    gradient_png(&input);
+    let out = tmp("cf-out.png");
+    let dir = out.parent().unwrap().to_path_buf();
+    std::fs::write(&out, b"mine").unwrap();
+    let (ok, err) = render_to(&input, &out, &["--opt", "conflict=skip"]);
+    assert!(ok && err.contains("not written"), "{err}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"mine", "skip leaves the file");
+    let (ok, err) = render_to(&input, &out, &["--opt", "conflict=unique"]);
+    assert!(ok && err.contains("cf-out-2.png"), "{err}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"mine", "unique leaves the file");
+    assert_eq!(size_of(&dir.join("cf-out-2.png")), (120, 80));
+    // the default replaces, as `-o` always has
+    let (ok, err) = render_to(&input, &out, &[]);
+    assert!(ok, "{err}");
+    assert_eq!(size_of(&out), (120, 80));
+}
+
+/// `render --opt preset=NAME` wrote the file without any of the preset's settings.
+#[test]
+fn render_applies_an_export_preset() {
+    let input = tmp("ps-in.png");
+    gradient_png(&input);
+    let out = tmp("ps-out.jpg");
+    let (ok, err) = render_to(&input, &out, &["--opt", "preset=Instagram Feed", "--size", "60"]);
+    assert!(ok, "{err}");
+    assert_eq!(size_of(&out), (60, 40), "--size overrides the preset's long edge");
+    // a preset's format against the output's extension, and a name that is no preset
+    let png = tmp("ps-out.png");
+    let (ok, err) = render_to(&input, &png, &["--opt", "preset=Instagram Feed"]);
+    assert!(!ok && err.contains("Instagram Feed") && !png.exists(), "{err}");
+    let (ok, err) = render_to(&input, &png, &["--opt", "preset=No Such"]);
+    assert!(!ok && err.contains("unknown export preset") && !png.exists(), "{err}");
+    let copy = tmp("ps-copy.png");
+    let (ok, err) = render_to(&input, &copy, &["--opt", "preset=Original + Settings", "--set", "light.exposure=1"]);
+    assert!(ok, "{err}");
+    assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&input).unwrap(), "the preset's format");
+}
+
+/// Options `render` has no use for are an error, never ignored.
+#[test]
+fn render_refuses_options_it_cannot_honour() {
+    let input = tmp("no-in.png");
+    gradient_png(&input);
+    let out = tmp("no-out.jpg");
+    for opt in [
+        "naming=x",
+        "subfolder=x",
+        "startNumber=3",
+        "destinationMode=sameAsOriginal",
+        "customText=x",
+        "texts={}",
+        "dir=x",
+        "path=x",
+        "id=1",
+        "ids=[1]",
+        "background=true",
+        "pluginDestination={}",
+    ] {
+        let (ok, err) = render_to(&input, &out, &["--opt", opt]);
+        let key = opt.split('=').next().unwrap();
+        assert!(!ok && err.contains(&format!("--opt {key}:")), "{opt}: {err}");
+        assert!(!out.exists(), "{opt}: nothing written");
+    }
+}
+
+/// A still photo to `-o out.mp4` / `.mov` wrote JPEG bytes under the movie name, with a success message.
+#[test]
+fn render_refuses_a_movie_name_for_a_still_photo() {
+    let input = tmp("mv-in.png");
+    gradient_png(&input);
+    for (name, extra) in [("mv.mp4", &[][..]), ("mv.MOV", &[][..]), ("mv2.mp4", &["--opt", "format=jpeg"][..])] {
+        let out = tmp(name);
+        let (ok, err) = render_to(&input, &out, extra);
+        assert!(!ok && err.contains("is a still photo"), "{name}: {err}");
+        assert!(!out.exists(), "{name}: nothing written");
+    }
+}
+
+/// What the render reports without failing (metadata it could not write) is printed, not dropped.
+#[test]
+fn render_prints_the_export_warnings() {
+    let input = tmp("wn-in.png");
+    gradient_png(&input);
+    let out = tmp("wn-out.jpg");
+    let (ok, err) = render_to(&input, &out, &["--opt", "metadata=custom", "--opt", r#"metadataFields=["notAGroup"]"#]);
+    assert!(ok, "{err}");
+    assert!(err.contains("warning:") && err.contains("notAGroup"), "{err}");
+}
+
 /// Issue #93: `render IMG -o IMG` replaced its own input with the render.
 #[test]
 fn render_refuses_to_overwrite_its_input() {

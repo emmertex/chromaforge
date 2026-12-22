@@ -3612,6 +3612,8 @@ mod tests_reload_sha1;
 #[cfg(test)]
 mod tests_remove_sel;
 #[cfg(test)]
+mod tests_rename_pairs;
+#[cfg(test)]
 mod tests_render_lens;
 #[cfg(test)]
 mod tests_repair_defaults;

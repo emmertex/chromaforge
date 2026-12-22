@@ -1,0 +1,523 @@
+//! Renaming and moving a raw with its companion JPEG and XMP sidecars: the pair stays whole
+//! through rename, undo, redo and failures, and no file ends up beside another file's packet.
+
+use std::path::{Path, PathBuf};
+
+use lcc_catalog::{Op, Photo, PhotoId, Source};
+use serde_json::json;
+
+use crate::Session;
+use crate::rename::tests::FakeFs;
+use crate::rename::{MoveFs, move_all, plan_rename_photos};
+
+/// A record of the file at `path`, spelled with the host's separator as the planner joins it.
+fn record(id: u64, path: &str, companion: Option<&str>) -> Photo {
+    let host = |p: &str| p.replace('/', std::path::MAIN_SEPARATOR_STR);
+    let name = Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let mut p = Photo::new(PhotoId(id), Source::File { path: host(path) }, &name, "CR3", 1, 1, "2026-01-01T00:00:00");
+    p.companion_jpeg = companion.map(host);
+    p
+}
+
+fn session(photos: Vec<Photo>) -> Session {
+    let mut s = Session::new();
+    for photo in photos {
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+    }
+    s
+}
+
+fn source(s: &Session, id: u64) -> String {
+    match &s.catalog.photo(PhotoId(id)).unwrap().source {
+        Source::File { path } => path.replace('\\', "/"),
+        Source::Demo { .. } => String::new(),
+    }
+}
+
+fn companion(s: &Session, id: u64) -> Option<String> {
+    s.catalog.photo(PhotoId(id)).unwrap().companion_jpeg.as_ref().map(|c| c.replace('\\', "/"))
+}
+
+fn owned(files: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut v: Vec<_> = files.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    v.sort();
+    v
+}
+
+const PAIR: &[(&str, &str)] = &[("/p/IMG.CR3", "raw"), ("/p/IMG.JPG", "jpg"), ("/p/IMG.xmp", "edits")];
+const RENAMED: &[(&str, &str)] = &[("/p/Trip.CR3", "raw"), ("/p/Trip.JPG", "jpg"), ("/p/Trip.xmp", "edits")];
+
+fn pair() -> Session {
+    session(vec![record(1, "/p/IMG.CR3", Some("/p/IMG.JPG"))])
+}
+
+fn rename(s: &mut Session, fs: &dyn MoveFs, ids: &[u64], template: &str) -> crate::Result<usize> {
+    let ids: Vec<PhotoId> = ids.iter().copied().map(PhotoId).collect();
+    let plans = s.plan_rename_with(fs, &ids, template, 1);
+    s.apply_rename_with(fs, &plans)
+}
+
+/// The pair's one `IMG.xmp` goes with it, through rename, undo and redo: nothing stays behind
+/// under either name.
+#[test]
+fn a_pairs_stem_sidecar_moves_with_it_and_comes_back() {
+    for ci in [false, true] {
+        let fs = FakeFs::new(ci, PAIR);
+        let mut s = pair();
+        rename(&mut s, &fs, &[1], "Trip").unwrap();
+        assert_eq!(fs.listing(), owned(RENAMED), "ci={ci}");
+        s.undo_step_with(&fs).unwrap();
+        assert_eq!(fs.listing(), owned(PAIR), "ci={ci}");
+        assert_eq!((source(&s, 1), companion(&s, 1)), ("/p/IMG.CR3".into(), Some("/p/IMG.JPG".into())));
+        s.redo_step_with(&fs).unwrap();
+        assert_eq!(fs.listing(), owned(RENAMED), "ci={ci}");
+    }
+}
+
+/// A destination holding the very same packet takes the source's place; a different one is never
+/// replaced, and the source stays.
+#[test]
+fn only_an_identical_packet_at_the_destination_retires_the_source() {
+    for (there, left) in [("edits", false), ("editz", true)] {
+        let fs = FakeFs::new(false, &[("/p/a.jpg", "A"), ("/p/a.xmp", "edits"), ("/p/b.xmp", there)]);
+        move_all(&fs, &[("/p/a.jpg".into(), "/p/b.jpg".into())]).unwrap();
+        assert_eq!(fs.exists(Path::new("/p/a.xmp")), left, "{there}");
+        assert!(fs.listing().contains(&("/p/b.xmp".into(), there.into())), "{there}");
+    }
+}
+
+/// A volume that can't tell whether two spellings of a sidecar are one file: a change of letter
+/// case never drops the "source", which may be the only packet there is.
+#[test]
+fn a_case_only_rename_never_drops_a_sidecar_it_cant_identify() {
+    struct Unsure(FakeFs);
+    impl MoveFs for Unsure {
+        fn exists(&self, p: &Path) -> bool {
+            self.0.exists(p)
+        }
+        fn is_file(&self, p: &Path) -> bool {
+            self.0.is_file(p)
+        }
+        fn same_file(&self, a: &Path, b: &Path) -> bool {
+            a.extension().is_none_or(|e| !e.eq_ignore_ascii_case("xmp")) && self.0.same_file(a, b)
+        }
+        fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            self.0.rename_no_replace(a, b)
+        }
+        fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            self.0.copy_no_replace(a, b)
+        }
+        fn remove_file(&self, p: &Path) -> std::io::Result<()> {
+            self.0.remove_file(p)
+        }
+        fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
+            self.0.stem_sibling(sidecar)
+        }
+        fn listed(&self, p: &Path) -> bool {
+            self.0.listed(p)
+        }
+        fn packet_version(&self, path: &Path) -> std::io::Result<crate::rename::PacketVersion> {
+            self.0.packet_version(path)
+        }
+    }
+    let fs = Unsure(FakeFs::new(true, &[("/p/img.jpg", "A"), ("/p/img.xmp", "edits")]));
+    crate::rename::move_file_with(&fs, "/p/img.jpg", "/p/IMG.jpg").unwrap();
+    assert!(fs.exists(Path::new("/p/img.xmp")), "{:?}", fs.0.listing());
+}
+
+/// A companion that can't move takes the whole pair back, sidecar copy included.
+#[test]
+fn a_failed_companion_leaves_the_pair_as_it_was() {
+    let fs = FakeFs::new(false, PAIR);
+    fs.fail.borrow_mut().push("IMG.JPG".into());
+    let mut s = pair();
+    assert!(rename(&mut s, &fs, &[1], "Trip").is_err());
+    assert_eq!(fs.listing(), owned(PAIR));
+    assert!(s.undo.is_empty());
+
+    // the companion's own sidecar fails after the shared one was retired: that one comes back
+    let files = &[("/p/IMG.CR3", "raw"), ("/p/IMG.JPG", "jpg"), ("/p/IMG.xmp", "edits"), ("/p/IMG.JPG.xmp", "own")];
+    let fs = FakeFs::new(false, files);
+    fs.fail.borrow_mut().push("IMG.JPG.xmp".into());
+    let mut s = pair();
+    assert!(rename(&mut s, &fs, &[1], "Trip").is_err());
+    assert_eq!(fs.listing(), owned(files));
+
+    // one file, the same packet already at the destination: a later failure leaves both as found
+    let files = &[("/p/a.jpg", "A"), ("/p/a.xmp", "edits"), ("/p/a.jpg.xmp", "own"), ("/p/b.xmp", "edits")];
+    let fs = FakeFs::new(false, files);
+    fs.fail.borrow_mut().push("a.jpg.xmp".into());
+    assert!(move_all(&fs, &[("/p/a.jpg".into(), "/p/b.jpg".into())]).is_err());
+    assert_eq!(fs.listing(), owned(files));
+}
+
+/// A virtual copy shares the raw and its JPEG: undo and redo move each file once.
+#[test]
+fn a_virtual_copy_of_a_pair_undoes_and_redoes() {
+    let fs = FakeFs::new(false, PAIR);
+    let mut s = session(vec![record(1, "/p/IMG.CR3", Some("/p/IMG.JPG")), record(2, "/p/IMG.CR3", Some("/p/IMG.JPG"))]);
+    assert_eq!(rename(&mut s, &fs, &[1, 2], "Trip").unwrap(), 2, "virtual copies count");
+    for _ in 0..2 {
+        s.undo_step_with(&fs).unwrap();
+        assert_eq!(fs.listing(), owned(PAIR));
+        assert_eq!((companion(&s, 1), companion(&s, 2)), (Some("/p/IMG.JPG".into()), Some("/p/IMG.JPG".into())));
+        s.redo_step_with(&fs).unwrap();
+        assert_eq!(fs.listing(), owned(RENAMED));
+        assert_eq!(companion(&s, 2), Some("/p/Trip.JPG".into()));
+    }
+}
+
+/// One pair is one photo in the count and the undo label.
+#[test]
+fn a_pair_counts_as_one_photo() {
+    let fs = FakeFs::new(false, PAIR);
+    let mut s = pair();
+    assert_eq!(rename(&mut s, &fs, &[1], "Trip").unwrap(), 1);
+    assert_eq!(s.undo.last().map(|e| e.label.as_str()), Some("Rename 1 Photo"));
+}
+
+const TWO_PAIRS: &[(&str, &str)] = &[("/p/a.CR3", "A"), ("/p/a.JPG", "a"), ("/p/b.CR3", "B"), ("/p/b.JPG", "b")];
+
+fn two_pairs() -> Session {
+    session(vec![record(1, "/p/a.CR3", Some("/p/a.JPG")), record(2, "/p/b.CR3", Some("/p/b.JPG"))])
+}
+
+/// A companion JPEG that can't be moved back after a failed batch keeps its new name, and its
+/// record follows it; undoing that correction brings it back.
+#[test]
+fn a_stuck_companion_is_followed_by_its_record() {
+    let fs = FakeFs::new(false, TWO_PAIRS);
+    let mut s = two_pairs();
+    fs.fail.borrow_mut().extend(["b.JPG".into(), "Trip-1.JPG".into()]);
+    let err = rename(&mut s, &fs, &[1, 2], "Trip-{seq}").unwrap_err().to_string();
+    assert!(err.contains("the library now points there"), "{err}");
+    assert_eq!((source(&s, 1), companion(&s, 1)), ("/p/a.CR3".into(), Some("/p/Trip-1.JPG".into())));
+    assert_eq!(companion(&s, 2), Some("/p/b.JPG".into()));
+    assert_eq!(s.undo.last().map(|e| e.label.as_str()), Some("Rename 1 Photo (partly)"));
+    fs.fail.borrow_mut().clear();
+    s.undo_step_with(&fs).unwrap();
+    assert_eq!(fs.listing(), owned(TWO_PAIRS));
+    assert_eq!(companion(&s, 1), Some("/p/a.JPG".into()));
+}
+
+/// The same while undoing: the record follows the JPEG that stayed, and undoing again finishes.
+#[test]
+fn a_companion_stuck_during_undo_is_followed_and_retried() {
+    let fs = FakeFs::new(false, TWO_PAIRS);
+    let mut s = two_pairs();
+    rename(&mut s, &fs, &[1, 2], "Trip-{seq}").unwrap();
+    // (undo moves the companions in the reverse order: the second pair's first)
+    fs.fail.borrow_mut().extend(["Trip-1.JPG".into(), "/p/b.JPG".into()]);
+    assert!(s.undo_step_with(&fs).is_err());
+    assert_eq!((source(&s, 2), companion(&s, 2)), ("/p/Trip-2.CR3".into(), Some("/p/b.JPG".into())));
+    assert_eq!(companion(&s, 1), Some("/p/Trip-1.JPG".into()));
+    fs.fail.borrow_mut().clear();
+    s.undo_step_with(&fs).unwrap();
+    assert_eq!(fs.listing(), owned(TWO_PAIRS));
+    assert_eq!((companion(&s, 1), companion(&s, 2)), (Some("/p/a.JPG".into()), Some("/p/b.JPG".into())));
+    s.redo_step_with(&fs).unwrap();
+    assert_eq!((companion(&s, 1), companion(&s, 2)), (Some("/p/Trip-1.JPG".into()), Some("/p/Trip-2.JPG".into())));
+    assert!(fs.exists(Path::new("/p/Trip-1.JPG")) && fs.exists(Path::new("/p/Trip-2.JPG")));
+}
+
+/// Records of one raw can differ in their companion: the JPEG goes along whichever is picked, and
+/// only the record that has it is re-pointed.
+#[test]
+fn the_companion_of_any_record_of_the_raw_goes_along() {
+    for picked in [1, 2] {
+        let fs = FakeFs::new(false, PAIR);
+        let mut s = session(vec![record(1, "/p/IMG.CR3", None), record(2, "/p/IMG.CR3", Some("/p/IMG.JPG"))]);
+        rename(&mut s, &fs, &[picked], "Trip").unwrap();
+        assert_eq!(fs.listing(), owned(RENAMED), "picked {picked}");
+        assert_eq!((companion(&s, 1), companion(&s, 2)), (None, Some("/p/Trip.JPG".into())), "picked {picked}");
+        s.undo_step_with(&fs).unwrap();
+        assert_eq!(fs.listing(), owned(PAIR), "picked {picked}");
+    }
+}
+
+/// A companion that is gone from the disk doesn't stop its raw from being renamed.
+#[test]
+fn a_missing_companion_does_not_stop_the_rename() {
+    let fs = FakeFs::new(false, &[("/p/IMG.CR3", "raw")]);
+    let mut s = pair();
+    assert_eq!(rename(&mut s, &fs, &[1], "Trip").unwrap(), 1);
+    assert_eq!(fs.listing(), owned(&[("/p/Trip.CR3", "raw")]));
+}
+
+/// A JPEG that is also a photo of its own stays with its own record when the raw is renamed, and
+/// renaming both moves it once, the raw's link following it.
+#[test]
+fn a_companion_that_is_its_own_photo_stays_with_its_record() {
+    let records = || session(vec![record(1, "/p/IMG.CR3", Some("/p/IMG.JPG")), record(2, "/p/IMG.JPG", None)]);
+    let fs = FakeFs::new(false, PAIR);
+    let mut s = records();
+    rename(&mut s, &fs, &[1], "Trip").unwrap();
+    // the shared packet is copied: the JPEG still uses the old one
+    assert_eq!(fs.listing(), owned(&[("/p/IMG.JPG", "jpg"), ("/p/IMG.xmp", "edits"), ("/p/Trip.CR3", "raw"), ("/p/Trip.xmp", "edits")]));
+    assert_eq!((source(&s, 2), companion(&s, 1)), ("/p/IMG.JPG".into(), Some("/p/IMG.JPG".into())));
+
+    let fs = FakeFs::new(false, PAIR);
+    let mut s = records();
+    assert_eq!(rename(&mut s, &fs, &[1, 2], "Trip-{seq}").unwrap(), 2);
+    assert_eq!(source(&s, 2), "/p/Trip-2.JPG");
+    assert_eq!(companion(&s, 1), Some("/p/Trip-2.JPG".into()));
+    s.undo_step_with(&fs).unwrap();
+    assert_eq!(fs.listing(), owned(PAIR));
+    assert_eq!(companion(&s, 1), Some("/p/IMG.JPG".into()));
+
+    // renaming only the JPEG: the raw's link follows it
+    let fs = FakeFs::new(false, PAIR);
+    let mut s = records();
+    assert_eq!(rename(&mut s, &fs, &[2], "Other").unwrap(), 1);
+    assert_eq!(companion(&s, 1), Some("/p/Other.JPG".into()));
+    s.undo_step_with(&fs).unwrap();
+    assert_eq!(fs.listing(), owned(PAIR));
+}
+
+/// A change of letter case alone is recorded for the companion too, on either kind of volume.
+#[test]
+fn a_case_only_rename_records_the_companions_new_name() {
+    for ci in [false, true] {
+        let files = &[("/p/img.CR3", "raw"), ("/p/img.JPG", "jpg")];
+        let fs = FakeFs::new(ci, files);
+        let mut s = session(vec![record(1, "/p/img.CR3", Some("/p/img.JPG"))]);
+        rename(&mut s, &fs, &[1], "IMG").unwrap();
+        assert_eq!(fs.listing(), owned(&[("/p/IMG.CR3", "raw"), ("/p/IMG.JPG", "jpg")]), "ci={ci}");
+        assert_eq!(companion(&s, 1), Some("/p/IMG.JPG".into()), "ci={ci}");
+        s.undo_step_with(&fs).unwrap();
+        assert_eq!(fs.listing(), owned(files), "ci={ci}");
+        assert_eq!(companion(&s, 1), Some("/p/img.JPG".into()), "ci={ci}");
+    }
+}
+
+/// Names that differ only in how an accent is composed are one name to APFS: the second of a
+/// batch is numbered.
+#[test]
+fn composed_and_decomposed_names_are_one_name_in_a_batch() {
+    let fs = FakeFs::new(false, &[("/p/1.jpg", "1"), ("/p/2.jpg", "2")]);
+    let mut first = record(1, "/p/1.jpg", None);
+    let mut second = record(2, "/p/2.jpg", None);
+    first.meta.title = "Caf\u{e9}".into();
+    second.meta.title = "Cafe\u{301}".into();
+    let s = session(vec![first, second]);
+    let plans = s.plan_rename_with(&fs, &[PhotoId(1), PhotoId(2)], "{title}", 1);
+    assert_eq!((plans[0].to.as_str(), plans[1].to.as_str()), ("Caf\u{e9}.jpg", "Cafe\u{301}-1.jpg"));
+}
+
+/// With every number taken the planner gives up, and keeps the name as expanded for the move to
+/// refuse.
+#[test]
+fn the_numbering_is_bounded() {
+    let photo = std::sync::Arc::new(record(1, "/p/a.jpg", None));
+    let plans = plan_rename_photos(&[photo], "b", 1, &|_| true);
+    assert_eq!(plans[0].to, "b.jpg");
+}
+
+fn planned(files: &[(&str, &str)], photos: Vec<Photo>, template: &str) -> Vec<(String, Option<String>)> {
+    let fs = FakeFs::new(false, files);
+    let ids: Vec<PhotoId> = photos.iter().map(|p| p.id).collect();
+    let s = session(photos);
+    s.plan_rename_with(&fs, &ids, template, 1).into_iter().map(|p| (p.to, p.companion.map(|(_, to)| to.replace('\\', "/")))).collect()
+}
+
+fn one(files: &[(&str, &str)]) -> String {
+    planned(files, vec![record(1, "/p/a.jpg", None)], "b").remove(0).0
+}
+
+/// A name whose sidecar name holds another file's packet is taken: the photo never lands beside it
+/// leaving its own behind.
+#[test]
+fn a_name_with_another_files_sidecar_is_taken() {
+    let own = [("/p/a.jpg", "A"), ("/p/a.xmp", "mine")];
+    assert_eq!(one(&own), "b.jpg");
+    assert_eq!(one(&[own[0], own[1], ("/p/b.xmp", "stray")]), "b-1.jpg");
+    assert_eq!(one(&[own[0], own[1], ("/p/b.CR3", "raw"), ("/p/b.xmp", "the raw's")]), "b-1.jpg");
+    assert_eq!(one(&[own[0], own[1], ("/p/b.jpg.xmp", "stray")]), "b-1.jpg", "a full name the photo brings nothing to");
+    assert_eq!(one(&[own[0], own[1], ("/p/b.xmp", "mine")]), "b.jpg", "the same packet");
+    // a photo with no sidecar of its own
+    assert_eq!(one(&[own[0], ("/p/b.xmp", "stray")]), "b-1.jpg");
+    assert_eq!(one(&[own[0], ("/p/b.XMP", "stray")]), "b-1.jpg");
+    assert_eq!(one(&[own[0], ("/p/b.jpg.xmp", "stray")]), "b-1.jpg");
+    assert_eq!(one(&[own[0], ("/p/b.CR3", "raw"), ("/p/b.xmp", "the raw's")]), "b.jpg", "beside its raw");
+    // full naming
+    let full = [("/p/a.jpg", "A"), ("/p/a.jpg.xmp", "mine")];
+    assert_eq!(one(&[full[0], full[1], ("/p/b.jpg.xmp", "stray")]), "b-1.jpg");
+}
+
+/// Two photos of a batch can't take different packets to one sidecar name, and a pair is numbered
+/// as one when either file or a sidecar of either is in the way.
+#[test]
+fn the_sidecar_and_companion_names_are_claimed_together() {
+    let files = [("/p/x.CR3", "x"), ("/p/x.xmp", "xs"), ("/p/y.JPG", "y"), ("/p/y.xmp", "ys")];
+    let mut a = record(1, "/p/x.CR3", None);
+    let mut b = record(2, "/p/y.JPG", None);
+    a.rating = 3;
+    b.rating = 3;
+    let names: Vec<String> = planned(&files, vec![a, b], "{rating}").into_iter().map(|p| p.0).collect();
+    assert_eq!(names, ["3.CR3", "3-1.JPG"]);
+
+    let base = [("/p/a.CR3", "raw"), ("/p/a.JPG", "jpg")];
+    let both = |extra: (&str, &str)| planned(&[base[0], base[1], extra], vec![record(1, "/p/a.CR3", Some("/p/a.JPG"))], "b").remove(0);
+    let numbered = ("b-1.CR3".to_string(), Some("/p/b-1.JPG".to_string()));
+    assert_eq!(both(("/p/z", "z")), ("b.CR3".to_string(), Some("/p/b.JPG".to_string())));
+    assert_eq!(both(("/p/b.JPG", "other")), numbered, "the companion's name is taken");
+    assert_eq!(both(("/p/b.CR3", "other")), numbered, "the raw's name is taken");
+    assert_eq!(both(("/p/b.JPG.xmp", "stray")), numbered, "the companion's sidecar name is taken");
+}
+
+/// A sidecar copy that a rollback can't remove is named.
+#[test]
+fn a_copy_left_by_a_rollback_is_reported() {
+    struct KeepsCopies(FakeFs);
+    impl MoveFs for KeepsCopies {
+        fn exists(&self, p: &Path) -> bool {
+            self.0.exists(p)
+        }
+        fn is_file(&self, p: &Path) -> bool {
+            self.0.is_file(p)
+        }
+        fn same_file(&self, a: &Path, b: &Path) -> bool {
+            self.0.same_file(a, b)
+        }
+        fn rename_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            self.0.rename_no_replace(a, b)
+        }
+        fn copy_no_replace(&self, a: &Path, b: &Path) -> std::io::Result<()> {
+            self.0.copy_no_replace(a, b)
+        }
+        fn remove_file(&self, _: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::other("share went away"))
+        }
+        fn stem_sibling(&self, sidecar: &Path) -> Option<String> {
+            self.0.stem_sibling(sidecar)
+        }
+        fn listed(&self, p: &Path) -> bool {
+            self.0.listed(p)
+        }
+    }
+    let fs = KeepsCopies(FakeFs::new(false, &[("/p/A.CR3", "raw"), ("/p/A.JPG", "jpg"), ("/p/A.xmp", "shared"), ("/p/A.CR3.xmp", "own")]));
+    fs.0.fail.borrow_mut().push("A.CR3.xmp".into());
+    let e = crate::rename::move_file_with(&fs, "/p/A.CR3", "/p/B.CR3").unwrap_err();
+    let message = e.message.replace('\\', "/");
+    assert!(message.contains("the sidecar copy /p/B.xmp could not be removed (share went away)"), "{message}");
+    assert!(fs.exists(Path::new("/p/B.xmp")));
+}
+
+// ---- on the disk, through the commands
+
+fn temp(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("lc-rename-pairs-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn write(dir: &Path, files: &[(&str, &str)]) {
+    std::fs::create_dir_all(dir).unwrap();
+    for (name, contents) in files {
+        std::fs::write(dir.join(name), contents).unwrap();
+    }
+}
+
+fn disk_record(id: u64, raw: &Path, companion: Option<&Path>) -> Photo {
+    let name = raw.file_name().unwrap().to_string_lossy().to_string();
+    let mut p = Photo::new(PhotoId(id), Source::File { path: raw.to_string_lossy().into() }, &name, "CR3", 1, 1, "2026-01-01T00:00:00");
+    p.companion_jpeg = companion.map(|c| c.to_string_lossy().into());
+    p
+}
+
+fn run(s: &mut Session, command: &str, params: serde_json::Value) -> crate::Result<serde_json::Value> {
+    s.execute("library.select", &json!({"ids": [1], "active": 1})).unwrap();
+    s.execute(command, &params)
+}
+
+fn step(s: &mut Session, command: &str) {
+    s.execute(command, &json!({})).unwrap();
+}
+
+fn holds(s: &Session, dir: &Path, raw: &str, jpeg: &str) {
+    let p = s.catalog.photo(PhotoId(1)).unwrap();
+    assert_eq!(p.source, Source::File { path: dir.join(raw).to_string_lossy().into() });
+    assert_eq!(p.companion_jpeg.as_deref().map(PathBuf::from), Some(dir.join(jpeg)));
+    assert!(dir.join(raw).is_file() && dir.join(jpeg).is_file(), "{raw} and {jpeg} in {}", dir.display());
+}
+
+/// Renaming or moving a folder takes the companions' records along, so a later rename takes the
+/// JPEG too.
+#[test]
+fn folder_changes_re_point_the_companions() {
+    let root = temp("folders");
+    let (from, renamed, archive) = (root.join("Trip"), root.join("Holiday"), root.join("Archive"));
+    write(&from, &[("IMG.CR3", "raw"), ("IMG.JPG", "jpg")]);
+    std::fs::create_dir_all(&archive).unwrap();
+    let mut s = session(vec![disk_record(1, &from.join("IMG.CR3"), Some(&from.join("IMG.JPG")))]);
+    for (command, params, before, to) in [
+        ("folder.rename", json!({"path": from, "name": "Holiday"}), from.clone(), renamed.clone()),
+        ("folder.move", json!({"path": renamed, "into": archive}), renamed.clone(), archive.join("Holiday")),
+    ] {
+        s.execute(command, &params).unwrap();
+        holds(&s, &to, "IMG.CR3", "IMG.JPG");
+        step(&mut s, "edit.undo");
+        holds(&s, &before, "IMG.CR3", "IMG.JPG");
+        step(&mut s, "edit.redo");
+        holds(&s, &to, "IMG.CR3", "IMG.JPG");
+    }
+    // moved outside the app, then relinked: only the records change, both ways
+    let (at, moved) = (archive.join("Holiday"), root.join("Elsewhere"));
+    std::fs::rename(&at, &moved).unwrap();
+    s.execute("folder.relocate", &json!({"path": at, "to": moved})).unwrap();
+    holds(&s, &moved, "IMG.CR3", "IMG.JPG");
+    step(&mut s, "edit.undo");
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().companion_jpeg.as_deref().map(PathBuf::from), Some(at.join("IMG.JPG")));
+    assert!(moved.join("IMG.JPG").is_file() && !at.exists(), "undoing a relink moves no file");
+    step(&mut s, "edit.redo");
+    run(&mut s, "photo.rename", json!({"ids": [1], "template": "New"})).unwrap();
+    holds(&s, &moved, "New.CR3", "New.JPG");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Move to Folder: a companion that is gone, one that only a virtual copy has, and sidecar names
+/// that are taken.
+#[test]
+fn move_to_folder_minds_companions_and_sidecar_names() {
+    let root = temp("move");
+    let (from, to) = (root.join("from"), root.join("to"));
+    std::fs::create_dir_all(&to).unwrap();
+    write(&from, &[("IMG.CR3", "raw"), ("IMG.xmp", "mine")]);
+    let mut s = session(vec![disk_record(1, &from.join("IMG.CR3"), Some(&from.join("IMG.JPG")))]);
+    // another file's packet under the sidecar name: refused, naming it, and nothing moves
+    write(&to, &[("IMG.xmp", "theirs")]);
+    let err = run(&mut s, "photo.moveToFolder", json!({"ids": [1], "folder": to})).unwrap_err().to_string();
+    assert!(err.contains("IMG.xmp (a sidecar name of IMG.CR3)"), "{err}");
+    assert!(from.join("IMG.CR3").is_file() && !to.join("IMG.CR3").exists());
+    // the same packet is no other file's; the companion that is gone has nothing to move
+    write(&to, &[("IMG.xmp", "mine")]);
+    run(&mut s, "photo.moveToFolder", json!({"ids": [1], "folder": to})).unwrap();
+    assert!(to.join("IMG.CR3").is_file() && !from.join("IMG.xmp").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+
+    std::fs::create_dir_all(&to).unwrap();
+    write(&from, &[("IMG.CR3", "raw"), ("IMG.JPG", "jpg")]);
+    let raw = from.join("IMG.CR3");
+    let mut s = session(vec![disk_record(1, &raw, None), disk_record(2, &raw, Some(&from.join("IMG.JPG")))]);
+    run(&mut s, "photo.moveToFolder", json!({"ids": [1], "folder": to})).unwrap();
+    assert!(to.join("IMG.JPG").is_file() && !from.join("IMG.JPG").exists());
+    assert_eq!(s.catalog.photo(PhotoId(2)).unwrap().companion_jpeg.as_deref().map(PathBuf::from), Some(to.join("IMG.JPG")));
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().companion_jpeg, None);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Move to Folder refuses two files of one batch whose names are one to the volume.
+#[test]
+fn move_to_folder_refuses_names_that_differ_only_in_composition() {
+    let root = temp("compose");
+    let (a, b, to) = (root.join("a"), root.join("b"), root.join("to"));
+    std::fs::create_dir_all(&to).unwrap();
+    write(&a, &[("Caf\u{e9}.jpg", "1")]);
+    write(&b, &[("Cafe\u{301}.jpg", "2")]);
+    let mut s = session(vec![disk_record(1, &a.join("Caf\u{e9}.jpg"), None), disk_record(2, &b.join("Cafe\u{301}.jpg"), None)]);
+    s.execute("library.select", &json!({"ids": [1, 2], "active": 1})).unwrap();
+    let err = s.execute("photo.moveToFolder", &json!({"ids": [1, 2], "folder": to})).unwrap_err().to_string();
+    assert!(err.contains("nothing was moved"), "{err}");
+    std::fs::remove_dir_all(root).unwrap();
+}

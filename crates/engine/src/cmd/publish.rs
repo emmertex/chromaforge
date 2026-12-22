@@ -789,7 +789,7 @@ pub struct Outcome {
     pub cancelled: bool,
     /// Where the collection can be seen, as the service said at the run's end.
     pub url: Option<String>,
-    /// Problems that didn't fail a photo (the service couldn't finish the run).
+    /// Problems that didn't fail a photo: the service couldn't finish the run, or what a sent photo's render left out.
     pub warnings: Vec<String>,
     /// What [`record_live`] recorded during the run: [`record`] skips those links.
     pub live: Live,
@@ -801,7 +801,9 @@ pub fn plan(s: &mut Session, album: AlbumId) -> Result<Plan> {
     const C: &str = "publish.run";
     let (_, cfg) = load(s, C)?;
     let (svc, coll) = collection(&cfg, &json!({"collection": album.0}), C)?;
-    let opts = ExportOptions::from_params(&svc.export)?;
+    // stored settings, not the caller's typo: a newer version's key, or a depth written before #1952, is dropped as
+    // the Publish Service dialog and the export presets drop them
+    let opts = ExportOptions::from_params(&ExportOptions::known_keys_only(&svc.export))?;
     let st = counted(s, &svc.id, album);
     let acct = lcc_publish::account_id(&svc.id, album);
     let link = |cat: &Catalog, id: PhotoId| cat.remote_links().get(&(id, lcc_publish::SERVICE.to_string(), acct.clone())).cloned();
@@ -950,7 +952,8 @@ impl Sent {
             let summary = lcc_publish::RunSummary { results: run_results(&out), cancelled: out.cancelled };
             match svc.finish(&summary) {
                 Ok(url) => out.url = url,
-                Err(e) => out.warnings.push(format!("the service couldn't finish the run: {e}")),
+                // first: it is about the whole run, and a notice may show only the first warning
+                Err(e) => out.warnings.insert(0, format!("the service couldn't finish the run: {e}")),
             }
         }
         out
@@ -995,7 +998,10 @@ fn send(
             if !progress(done, total) {
                 return false;
             }
+            // what the render reported without failing (metadata left out, a filter skipped), kept once it is sent
+            let mut said = Vec::new();
             let r = r.and_then(|x| {
+                said = x.warnings.iter().map(|w| named_warning(&x.file_name, w)).collect();
                 // (a video clip's movie, which its export keeps in a file)
                 let bytes = x.contents()?;
                 let up = Upload { photo, file_name: &x.file_name, bytes: &bytes, sidecars: &x.sidecars, previous: previous.as_deref() };
@@ -1003,6 +1009,7 @@ fn send(
             });
             match r {
                 Ok(p) => {
+                    out.warnings.append(&mut said);
                     live.lock().published.push((photo, p.remote_id.clone(), fingerprint.clone()));
                     out.published.push((photo, p.remote_id, fingerprint, p.sidecars));
                 }
@@ -1013,6 +1020,11 @@ fn send(
     }
     progress(done, total);
     true
+}
+
+/// The warning `w` of the render of the file `name`, naming the file once (some of the export's warnings already do).
+pub(crate) fn named_warning(name: &str, w: &str) -> String {
+    if w.strip_prefix(name).is_some_and(|rest| rest.starts_with(": ")) { w.to_string() } else { format!("{name}: {w}") }
 }
 
 /// Every photo of a run so far, for [`lcc_publish::PublishService::finish`]: failures, removals,

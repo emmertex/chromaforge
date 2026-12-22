@@ -214,7 +214,10 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     let new: Vec<lcc_catalog::PhotoId> = copies.iter().filter_map(|c| c["id"].as_u64()).map(lcc_catalog::PhotoId).collect();
     s.selection = crate::Selection { active: new.first().copied(), ids: new };
     let first = copies.first().cloned().unwrap_or(Value::Null);
-    Ok(json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies}))
+    // what any copy's render left out without failing
+    let warnings: Vec<String> =
+        copies.iter().flat_map(|c| c["warnings"].as_array().into_iter().flatten()).filter_map(|w| w.as_str().map(str::to_string)).collect();
+    Ok(with_warnings(json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies}), &warnings))
 }
 
 const MAX_EDIT_COPIES: usize = 50;
@@ -237,12 +240,15 @@ fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate:
             _ => None,
         })
         .collect();
-    // written durably, as the TIFF becomes a library photo the external editor then changes; and only as a new file
+    // durable and never replacing: the TIFF becomes a library photo the external editor then changes, and a file that
+    // appears under the picked name while it renders is left alone
     let write_new = Some(crate::export::write_file_new_durable as crate::export::NewFileWrite);
     let to = crate::export::Destination { dir: dir.clone(), exact: None, write_new, restores };
-    let results = crate::export::export_batch(s, &[id], opts, &to, &mut crate::export::write_file_durable, &|path| Path::new(path).exists())
-        .map_err(|e| bad(cmd, e))?;
-    let out = results.iter().find_map(crate::export::FileOutcome::written_path).map(str::to_string).ok_or_else(|| bad(cmd, "nothing was written"))?;
+    let mut replace = |path: &str, _: &[u8]| Err(format!("{path}: an edit copy is only written as a new file"));
+    let files = crate::export::export_batch(s, &[id], opts, &to, &mut replace, &|path| Path::new(path).exists()).map_err(|e| bad(cmd, e))?;
+    let out = files.iter().find_map(crate::export::FileOutcome::written_path).map(str::to_string).ok_or_else(|| bad(cmd, "nothing was written"))?;
+    let warnings: Vec<String> =
+        files.iter().flat_map(|f| f["warnings"].as_array().into_iter().flatten()).filter_map(|w| w.as_str().map(str::to_string)).collect();
     let r = s.execute("library.import", &json!({"paths": [out]}))?;
     let Some(new) = r["imported"].get(0).and_then(Value::as_u64) else {
         // the render is the same bytes as a copy the library already has (the last one was never changed): that copy
@@ -274,13 +280,21 @@ fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate:
                 if !shown {
                     stack_on_top(s, copy, id.0);
                 }
-                Ok(json!({"path": path, "id": copy, "original": id.0}))
+                Ok(with_warnings(json!({"path": path, "id": copy, "original": id.0}), &warnings))
             }
             None => Err(bad(cmd, "the edit copy could not be added")),
         };
     };
     stack_on_top(s, new, id.0);
-    Ok(json!({"path": out, "id": new, "original": id.0}))
+    Ok(with_warnings(json!({"path": out, "id": new, "original": id.0}), &warnings))
+}
+
+/// `result` with `warnings`, when there are any.
+fn with_warnings(mut result: Value, warnings: &[String]) -> Value {
+    if !warnings.is_empty() {
+        result["warnings"] = json!(warnings);
+    }
+    result
 }
 
 /// Whether `copy` is where and as `edit_copy` names the copy of the photo called `original_name` in `dir`: in `dir`, with a
@@ -837,7 +851,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
             "Edit Copy for External Editor",
             [],
             None,
-            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?}: render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), copies: [{path, id, original}]} (the app then opens them in the external editor)",
+            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?}: render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), copies: [{path, id, original, warnings?}], warnings?: [text] (what a render left out without failing)} (the app then opens them in the external editor)",
             has_active,
             edit_external
         ),

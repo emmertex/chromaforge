@@ -40,6 +40,8 @@ pub(crate) fn rename_preview(
     }
     let rows: Rows = Default::default();
     let first: Vec<_> = photos.into_iter().take(RENAME_PREVIEW_ROWS).collect();
+    // the companion JPEGs a rename takes along, as the rename itself plans them (once per preview)
+    let first = lcc_engine::rename::with_companions(&app.session.catalog, first);
     let (out, template, repaint) = (rows.clone(), template.to_string(), ctx.clone());
     let exists = app.session.media.availability.probe();
     let work = move || {
@@ -2402,8 +2404,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         trailing_button_row(ui, |ui| {
                             let named = !preset_name.trim().is_empty();
                             if crate::widgets::text_button(ui, "watermarkDialogSavePreset", crate::i18n::tr("Save"), false).clicked() && named {
-                                let mut params = app.session.last_export.clone().unwrap_or_default();
-                                *params.field_mut("watermark") = serde_json::to_value(&wm).unwrap_or_default();
+                                let params = watermark_preset_params(app.session.last_export.as_ref(), wm);
                                 match app.run("export.savePreset", json!({"name": preset_name.trim(), "params": params})) {
                                     Ok(_) => {
                                         app.toast(ui.ctx(), format!("Saved watermark preset “{}”", preset_name.trim()));
@@ -2760,6 +2761,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         | Dialog::KeywordCategories { .. }
                         | Dialog::SynchronizeFolder { .. }
                         | Dialog::SaveEffect { .. }
+                        | Dialog::Watermark { .. }
                         | Dialog::CaptureTime { .. }
                         | Dialog::AdvancedSearch { .. }
                 ) =>
@@ -4052,9 +4054,10 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         Dialog::Watermark { wm, preset_name } => {
             let mut params = app.session.last_export.clone().unwrap_or_default();
             *params.field_mut("watermark") = serde_json::to_value(wm).unwrap_or_default();
-            app.session.last_export = Some(params.clone());
+            app.session.last_export = Some(params);
             if !preset_name.trim().is_empty() {
-                let _ = app.run("export.savePreset", json!({"name": preset_name.trim(), "params": params}));
+                let params = watermark_preset_params(app.session.last_export.as_ref(), wm);
+                app.run("export.savePreset", json!({"name": preset_name.trim(), "params": params}))?;
             }
             Ok(serde_json::Value::Null)
         }
@@ -4223,6 +4226,12 @@ pub(crate) fn export_dialog_params(
         lcc_engine::export::ExportOptions { resize: (!full_size).then_some(*resize), limit_kb: (limit_kb > 0).then_some(limit_kb), ..opts.clone() };
     // (a custom choice goes out with the switches off, as its selection without the groups they take out)
     crate::panels::export_metadata::without_switches(&mut o);
+    // a gain map chosen for AVIF or JPEG XL stays in the dialog while another format is shown, but is not sent for one
+    // that can't carry it: the exporter would refuse it, and no control there shows it
+    use lcc_engine::export::HdrMode;
+    if !(lcc_engine::export::ExportOptions { hdr: true, hdr_mode: HdrMode::GainMap, ..o.clone() }).gain_map() {
+        o.hdr_mode = HdrMode::SingleLayer;
+    }
     let mut params = o.to_json();
     // Image Sizing is hidden for an original and a DNG, whose note says size doesn't apply: the hidden value is not
     // sent (a lossy DNG would be scaled to it)
@@ -4231,6 +4240,16 @@ pub(crate) fn export_dialog_params(
     {
         p.retain(|k, _| !lcc_engine::export::SIZE_PARAMS.contains(&k.as_str()));
     }
+    params
+}
+
+/// What a preset saved in the Watermark editor holds: the last export's settings, read as stored ones are (another
+/// version's keys dropped, and the folder that answered a "Choose folder later" question, which the preset asks
+/// again), with the editor's watermark.
+fn watermark_preset_params(last: Option<&serde_json::Value>, wm: &lcc_engine::export::Watermark) -> serde_json::Value {
+    use lcc_engine::export::ExportOptions;
+    let mut params = last.map(|l| ExportOptions::without_chosen_folder(ExportOptions::known_keys_only(l))).unwrap_or_else(|| json!({}));
+    *params.field_mut("watermark") = serde_json::to_value(wm).unwrap_or_default();
     params
 }
 
@@ -5052,7 +5071,7 @@ pub(crate) fn export_settings(
                 ui,
                 "Compression",
                 "exportTiffCompression",
-                &[(Z::None, "None"), (Z::Lzw, "LZW"), (Z::Deflate, "ZIP")],
+                &[(Z::None, "None"), (Z::Lzw, "LZW"), (Z::Deflate, "ZIP"), (Z::PackBits, "PackBits")],
                 &mut opts.tiff_compression,
             );
             // upstream #2890 (issue #2882 there): LZW stays as picked, with a note on what it costs
@@ -6854,5 +6873,63 @@ mod export_naming_help_tests {
         }
         assert!(TemplateKind::Export.tokens().iter().any(|t| t.tag == "{custom}"));
         assert!(EXPORT_NAMING_TEMPLATES.iter().any(|(t, _)| t.contains("{custom}")), "the menu has Custom Name templates");
+    }
+}
+
+#[cfg(test)]
+mod export_settings_tests {
+    use super::*;
+    use lcc_engine::export::{DestinationMode, ExportFormat, ExportOptions, HdrMode, Watermark};
+
+    fn app() -> LccApp {
+        LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() })
+    }
+
+    /// The Watermark editor's preset takes the last export's settings as stored ones: a key another version wrote does
+    /// not stop it being saved, and a "Choose folder later" export's answered folder is not kept.
+    #[test]
+    fn a_watermark_preset_saves_stored_settings_without_the_chosen_folder() {
+        let mut app = app();
+        app.session.last_export =
+            Some(json!({"format": "jpeg", "destinationMode": "chooseLater", "dir": "/answered", "fromANewerVersion": 1, "bitDepth": 16}));
+        let wm = Watermark { text: "Mine".into(), ..Default::default() };
+        let r = confirm_dialog(&mut app, &Dialog::Watermark { wm: wm.clone(), preset_name: "Signed".into() });
+        assert!(r.is_ok(), "{r:?}");
+        let saved = app.session.export_presets.iter().find(|p| p.name == "Signed").expect("saved").params.clone();
+        assert_eq!((saved["destinationMode"].as_str(), saved["watermark"]["text"].as_str()), (Some("chooseLater"), Some("Mine")), "{saved}");
+        assert!(saved.get("dir").is_none() && saved.get("fromANewerVersion").is_none() && saved.get("bitDepth").is_none(), "{saved}");
+        // Export with Previous keeps the last export as it was, with the watermark
+        let last = app.session.last_export.clone().unwrap();
+        assert_eq!((last["dir"].as_str(), last["watermark"]["text"].as_str()), (Some("/answered"), Some("Mine")), "{last}");
+        // a mode that names its folder keeps it, as other presets do
+        app.session.last_export = Some(json!({"destinationMode": "specificFolder", "dir": "/kept"}));
+        assert_eq!(watermark_preset_params(app.session.last_export.as_ref(), &wm)["dir"], "/kept");
+        assert_eq!(watermark_preset_params(None, &wm)["watermark"]["text"], "Mine");
+        // a preset that cannot be saved says so instead of closing as if it had
+        let r = confirm_dialog(&mut app, &Dialog::Watermark { wm, preset_name: "JPEG (Small)".into() });
+        assert!(r.unwrap_err().contains("built-in"));
+    }
+
+    /// "Gain map" picked for AVIF or JPEG XL is not sent once the format is one that can't carry it (the exporter
+    /// refused the export, and no control showed the choice); going back to AVIF still has it.
+    #[test]
+    fn a_hidden_gain_map_choice_does_not_reach_the_export() {
+        for (format, kept) in [
+            (ExportFormat::Avif, true),
+            (ExportFormat::Jxl, true),
+            (ExportFormat::Jpeg, true),
+            (ExportFormat::Png, false),
+            (ExportFormat::Tiff, false),
+            (ExportFormat::Exr, false),
+        ] {
+            for hdr in [true, false] {
+                let opts = ExportOptions { format, hdr, hdr_mode: HdrMode::GainMap, bit_depth: None, ..Default::default() };
+                let p = export_dialog_params(&opts, true, &Default::default(), 0);
+                assert_eq!(p.get("hdrMode").is_some(), kept, "{format:?} hdr {hdr}: {p}");
+                assert!(ExportOptions::validate("app.export", &p).is_ok(), "{format:?} hdr {hdr}: {p}");
+                assert_eq!(opts.hdr_mode, HdrMode::GainMap, "the dialog keeps the choice");
+                assert_eq!(opts.destination_mode, DestinationMode::default());
+            }
+        }
     }
 }

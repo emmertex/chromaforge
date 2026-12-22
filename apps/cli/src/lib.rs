@@ -105,6 +105,11 @@ USAGE:
                              string), e.g. --opt colorSpace=displayP3 --opt bitDepth=16
                              --opt percent=50 --opt shortEdge=1080 --opt ppi=300
                              --opt format=original (copy + XMP sidecar) --opt metadata=none
+                             --opt preset=NAME (an export preset; the other options override it)
+                             --opt conflict=skip|unique (leave an existing OUT and write nothing,
+                             or add -2, -3…; default: overwrite it)
+                             Options about which photos, the folder or the file name (ids, dir,
+                             naming, subfolder, destinationMode, startNumber…) are refused.
                              --opt addToPhotos=true --opt photosAlbum=NAME (macOS: then add
                              the file to Apple Photos, into that album)
                              --opt metadata=custom --opt 'metadataFields=[\"copyright\",\"gps\"]'
@@ -1066,6 +1071,60 @@ fn not_imported(input: &str, r: &Value) -> String {
     format!("{input}: not a readable photo")
 }
 
+/// `app.export` params that say which photos, or where and under what name: `render` writes its one input to `-o`,
+/// so `--opt` refuses them rather than ignoring them.
+const RENDER_CANNOT: &[&str] =
+    &["id", "ids", "path", "dir", "background", "pluginDestination", "naming", "startNumber", "customText", "texts", "subfolder", "destinationMode"];
+
+/// The export options of `render … -o output` from `given` (`--size`, `--quality`, `--opt`): an export preset
+/// (`preset=NAME`) is expanded under them, the format follows `output`'s extension when neither names one, and an
+/// existing `output` is replaced unless `conflict` says otherwise.
+fn render_options(s: &Session, given: Value, output: &str) -> Result<lcc_engine::export::ExportOptions, String> {
+    use lcc_engine::export::{ExportFormat, ExportOptions};
+    use lcc_engine::export_video::VideoFormat;
+    let mut p = given;
+    // (the preset's format is checked against the file written)
+    crate::set_key(&mut p, "path", json!(output));
+    let mut p = s.export_params(&p)?;
+    let ext = Path::new(output).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+    let movie = VideoFormat::parse(&ext);
+    if p.get("format").is_none_or(Value::is_null) {
+        match ExportFormat::parse(&ext) {
+            // given before validating, so `bitDepth` is checked against the format written (issue #1952)
+            Some(_) => crate::set_key(&mut p, "format", json!(ext)),
+            // a movie (.mp4 / .mov): a video clip exports as one; the format stays a rendered one
+            None if movie.is_some() => {}
+            None => {
+                return Err(format!("{output}: unknown extension (use .jpg .png .tif .webp .avif .jxl .psd .dng .mp4 .mov or --opt format=…)"));
+            }
+        }
+    }
+    if p.get("quality").is_none_or(Value::is_null) {
+        crate::set_key(&mut p, "quality", json!(92));
+    }
+    if p.get("conflict").is_none_or(Value::is_null) {
+        crate::set_key(&mut p, "conflict", json!("overwrite"));
+    }
+    let mut o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;
+    if let Some(v) = movie.filter(|_| p.get("videoFormat").is_none_or(Value::is_null)) {
+        o.video_format = v;
+    }
+    Ok(o)
+}
+
+/// A name that says what the file is not: a movie name for a still photo, or a still picture's name for a video clip
+/// written as a movie, is refused before anything is written.
+fn render_name_fits(input: &str, output: &str, clip: bool, o: &lcc_engine::export::ExportOptions) -> Result<(), String> {
+    let ext = Path::new(output).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
+    if !clip && lcc_engine::export_video::VideoFormat::parse(&ext).is_some() {
+        return Err(format!("render: {output} is a movie name, but {input} is a still photo (use .jpg .png .tif …)"));
+    }
+    if clip && o.format.is_rendered() && lcc_engine::export::ExportFormat::parse(&ext).is_some() {
+        return Err(format!("render: {input} is a video clip, which is written as a movie: use .mp4 or .mov, not {output}"));
+    }
+    Ok(())
+}
+
 fn render(args: &[String]) -> Result<(), String> {
     let mut input = None;
     let mut output = None;
@@ -1073,7 +1132,7 @@ fn render(args: &[String]) -> Result<(), String> {
     let mut settings = None;
     let mut preset = None;
     let mut size: Option<u64> = None;
-    let mut quality = 92u8;
+    let mut quality: Option<u8> = None;
     let mut opts = serde_json::Map::new();
     let mut trim: Option<Value> = None;
     let mut i = 0;
@@ -1101,10 +1160,13 @@ fn render(args: &[String]) -> Result<(), String> {
             "--settings" => settings = Some(read_settings(take_value(args, &mut i, "--settings")?)?),
             "--preset" => preset = Some(take_value(args, &mut i, "--preset")?.to_string()),
             "--size" => size = Some(take_value(args, &mut i, "--size")?.parse().map_err(|_| "--size expects a number")?),
-            "--quality" => quality = take_value(args, &mut i, "--quality")?.parse().map_err(|_| "--quality expects 1..100")?,
+            "--quality" => quality = Some(take_value(args, &mut i, "--quality")?.parse().map_err(|_| "--quality expects 1..100")?),
             "--opt" => {
                 let kv = take_value(args, &mut i, "--opt")?;
                 let (k, v) = kv.split_once('=').ok_or_else(|| format!("--opt expects key=value, got `{kv}`"))?;
+                if RENDER_CANNOT.contains(&k.trim()) {
+                    return Err(format!("--opt {}: render writes its one input to -o OUTPUT and has no use for it", k.trim()));
+                }
                 opts.insert(k.trim().to_string(), serde_json::from_str(v).unwrap_or_else(|_| json!(v)));
             }
             a if a.starts_with('-') => return Err(format!("unknown option `{a}`")),
@@ -1139,49 +1201,61 @@ fn render(args: &[String]) -> Result<(), String> {
     if let Some(t) = trim {
         run(&mut s, "video.setTrim", t).map_err(|e| format!("--trim: {e}"))?;
     }
-    use lcc_engine::export::{ExportFormat, ExportOptions, export_photo};
-    let mut p = json!({"quality": quality});
+    use lcc_engine::export::{BatchStop, Destination, prepare_batch, run_batch_outcome};
+    let mut p = json!({});
+    if let Some(q) = quality {
+        crate::set_key(&mut p, "quality", json!(q));
+    }
     if let Some(n) = size {
         crate::set_key(&mut p, "longEdge", json!(n));
     }
     for (k, v) in opts {
         crate::set_key(&mut p, k, v);
     }
-    let video = if p.get("format").is_none() {
-        let ext = Path::new(&output).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
-        let mut video = None;
-        match (ExportFormat::parse(&ext), lcc_engine::export_video::VideoFormat::parse(&ext)) {
-            // given before validating, so `bitDepth` is checked against the format written (issue #1952)
-            (Some(_), _) => crate::set_key(&mut p, "format", json!(ext)),
-            // a movie (.mp4 / .mov): a video clip exports as one; the format stays a rendered one
-            (None, Some(v)) if p.get("videoFormat").is_none() => video = Some(v),
-            (None, Some(_)) => {}
-            (None, None) => {
-                return Err(format!("{output}: unknown extension (use .jpg .png .tif .webp .avif .jxl .psd .dng .mp4 .mov or --opt format=…)"));
-            }
-        }
-        video
-    } else {
-        None
-    };
-    let mut o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;
-    if let Some(v) = video {
-        o.video_format = v;
-    }
+    let o = render_options(&s, p, &output)?;
+    let id = lcc_engine::catalog::PhotoId(id);
+    render_name_fits(&input, &output, s.catalog.photo(id).is_some_and(|p| p.video.is_some()), &o)?;
     // Add to Apple Photos: refused before anything is written when it can't be done
     let after = s.after_export(&o)?;
-    let e = export_photo(&mut s, lcc_engine::catalog::PhotoId(id), &o, 1)?;
-    // never over the input (or its sidecar), however it is spelled (`render IMG.jpg -o IMG.jpg`), and the sidecars named as
-    // every export names them: the engine's one writer of an export to a path
-    for sc in e.save(&output, &s.original_guard()).map_err(|err| format!("render: {err}"))? {
+    // the engine's one writer of a batch: the conflict policy, sidecars named as every export names them, and never over
+    // the input or its sidecar, however it is spelled (`render IMG.jpg -o IMG.jpg`)
+    let items = prepare_batch(&mut s, &[id], &o)?;
+    let outcome = run_batch_outcome(
+        items,
+        &o,
+        &Destination::on_disk(String::new(), Some(output)),
+        &mut lcc_engine::export::write_file,
+        &|path| Path::new(path).exists(),
+        true,
+        &mut |_, _| true,
+    );
+    if let Some(BatchStop::Failed(e)) = &outcome.stopped {
+        return Err(format!("render: {e}"));
+    }
+    let file = outcome.files.first().ok_or("render: nothing was written")?;
+    let text = |k: &str| file.get(k).and_then(Value::as_str);
+    if let Some(path) = text("skipped") {
+        eprintln!("{CLI}: {path} is already there: not written (conflict=skip)");
+        return Ok(());
+    }
+    let written = text("path").ok_or("render: nothing was written")?;
+    for sc in file.get("sidecars").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
         eprintln!("{CLI}: wrote {sc}");
     }
-    let limit =
-        e.limit_quality.filter(|q| *q < o.quality).zip(o.limit_kb).map(|(q, kb)| format!(", JPEG quality {q} to fit {kb} KB")).unwrap_or_default();
-    eprintln!("{CLI}: wrote {output} ({}×{}{limit})", e.width, e.height);
-    if let Some(photos) = after.run(&[json!({"path": output})], false) {
+    let number = |k: &str| file.get(k).and_then(Value::as_u64);
+    let limit = number("quality")
+        .filter(|q| *q < u64::from(o.quality))
+        .zip(o.limit_kb)
+        .map(|(q, kb)| format!(", JPEG quality {q} to fit {kb} KB"))
+        .unwrap_or_default();
+    eprintln!("{CLI}: wrote {written} ({}×{}{limit})", number("width").unwrap_or(0), number("height").unwrap_or(0));
+    // what was left out or skipped without failing (metadata that did not fit, a plug-in filter)
+    for w in file.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        eprintln!("{CLI}: warning: {w}");
+    }
+    if let Some(photos) = after.run(&outcome.files, false) {
         if let Some(err) = photos.get("error").and_then(Value::as_str) {
-            return Err(format!("render: {output} was written, but {err}"));
+            return Err(format!("render: {written} was written, but {err}"));
         }
         eprintln!("{CLI}: added to Apple Photos: {photos}");
     }
