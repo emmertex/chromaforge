@@ -391,6 +391,10 @@ struct Job {
     total: usize,
     stack: bool,
     guard: TaskGuard,
+    /// The library the job was started in ([`Session::library_generation`]): its results are photos of that one, and are
+    /// imported and stacked by its photo ids, so they are dropped if another is open when they arrive (the library was
+    /// opened again after an internal error, or switched).
+    library: u64,
 }
 
 /// The running Enhance jobs and the outcome of the finished ones.
@@ -586,12 +590,22 @@ impl Session {
                 }
             })
             .map_err(|e| EngineError::Other(format!("could not start {}: {e}", kind.label())))?;
-        self.enhance.jobs.push(Job { kind, rx, left: total, total, stack, guard });
+        self.enhance.jobs.push(Job { kind, rx, left: total, total, stack, guard, library: self.library_generation });
         Ok(json!({"queued": total}))
     }
 
     /// `enhance.pump`: take in finished photos. Cheap when idle.
     pub(crate) fn enhance_pump(&mut self) -> Value {
+        // (a job of another library ends: what it made is never imported into this one)
+        let now = self.library_generation;
+        self.enhance.jobs.retain(|j| {
+            if j.library != now
+                && let Some(flag) = j.guard.cancel_flag()
+            {
+                flag.store(true, Ordering::Relaxed);
+            }
+            j.library == now
+        });
         let mut done = Vec::new();
         let mut i = 0;
         while i < self.enhance.jobs.len() {

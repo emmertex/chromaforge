@@ -4,6 +4,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod advanced_search;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fault;
 pub mod dates;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod db;
@@ -103,6 +105,13 @@ pub enum CatalogError {
     Corrupt(String),
     #[error("catalog storage: {0}")]
     Io(String),
+    /// The drive is full. Told by the I/O error's kind ([`std::io::ErrorKind::StorageFull`]), never by its text.
+    #[error("catalog storage: the drive is full ({0})")]
+    StorageFull(String),
+    /// A catalog in memory that an internal error left half changed ([`Catalog::is_suspect`]) is not written to the
+    /// store, the log, a sidecar or a replica. Nothing was written.
+    #[error("the catalog in memory is not whole after an internal error, so it was not saved")]
+    Suspect,
     /// Written by a newer app version; nothing read or modified.
     #[error("this catalog was written by a newer version of the app ({0}); update the app to open it. The catalog was left unchanged.")]
     Newer(String),
@@ -459,6 +468,27 @@ pub struct Catalog {
     /// does), for the Published Via rule: the names live in `publish.json`, which the catalog never reads.
     #[serde(skip)]
     publish_services: PublishServiceNames,
+    /// Whether an apply left the records half changed ([`Catalog::is_suspect`]). Never saved.
+    #[serde(skip)]
+    suspect: Suspect,
+}
+
+/// The two ways a catalog in memory stops being whole ([`Catalog::is_suspect`]). Compares equal whatever it holds, like
+/// [`Changes`]: two catalogs are the same catalog whatever each remembers of how it got there. Carried by `Clone`: a copy
+/// of a half-changed catalog is half changed.
+#[derive(Clone, Copy, Debug, Default)]
+struct Suspect {
+    /// An apply is under way, or was left under way by a panic: set before the op is applied and cleared after, so a panic
+    /// (caught by whoever runs the command) leaves it set.
+    applying: bool,
+    /// A batch failed and the rollback of what it had applied failed too: some of its ops stayed.
+    torn_seen: bool,
+}
+
+impl PartialEq for Suspect {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// [`Catalog::set_publish_services`]'s names. Compares equal whatever it holds, like [`SmartPreviewSet`].
@@ -1082,11 +1112,18 @@ impl Catalog {
         let broad = self.changes.broad;
         let keyword_list = self.changes.keyword_list;
         self.changes.torn = false;
-        let inv = match self.apply_inner(op) {
+        // (left set when the apply panics: the records are then half changed, whoever catches the panic)
+        self.suspect.applying = true;
+        #[cfg(any(test, feature = "test-support"))]
+        fault::panic_in_apply();
+        let applied = self.apply_inner(op);
+        self.suspect.applying = false;
+        let inv = match applied {
             Ok(inv) => inv,
             Err(e) => {
                 let made = self.revision.saturating_add(1);
                 if self.changes.torn {
+                    self.suspect.torn_seen = true;
                     // (a batch the rollback of which failed changed something and says not what: it makes a
                     // revision, so what is kept for the one before is dropped, and anything may have changed, as
                     // after an op of a wider reach)
@@ -1110,6 +1147,20 @@ impl Catalog {
         self.revision += 1;
         self.changes.seen = self.revision;
         Ok(inv)
+    }
+
+    /// Whether the records in memory may be half changed: an apply panicked, or a batch failed and could not be taken back
+    /// whole. Such a catalog is never written to the store, the log, a sidecar or a replica (the journal's writers refuse
+    /// it with [`CatalogError::Suspect`]); the library is opened again from what is on disk. Cleared by loading, never by
+    /// a later success.
+    pub fn is_suspect(&self) -> bool {
+        self.suspect.applying || self.suspect.torn_seen
+    }
+
+    /// The catalog was just loaded from what is saved, and replay tolerated a record that failed (as ever): it is what the
+    /// library now is.
+    pub(crate) fn clear_suspect(&mut self) {
+        self.suspect = Suspect::default();
     }
 
     /// [`Self::apply`] for a new edit (not an undo, a redo or the replay of a saved log, which bring
@@ -1770,6 +1821,11 @@ impl Catalog {
                         Err(e) => {
                             // roll back what was applied
                             for inv in inverses.into_iter().rev() {
+                                #[cfg(any(test, feature = "test-support"))]
+                                if fault::rollback_fails() {
+                                    self.changes.torn = true;
+                                    continue;
+                                }
                                 if self.apply_inner(inv).is_err() {
                                     self.changes.torn = true;
                                 }
@@ -2249,6 +2305,8 @@ mod tests_import_remap;
 mod tests_index;
 #[cfg(test)]
 mod tests_journal;
+#[cfg(test)]
+mod tests_torn;
 #[cfg(test)]
 mod tests_large_batch;
 #[cfg(test)]

@@ -8,6 +8,10 @@ description = "Library: photos, albums, ratings/flags, search/filter/sort, op-lo
 [lints]
 workspace = true
 
+[features]
+# fault points for tests of other crates (a torn batch, a panic in an apply); never in a build of the app
+test-support = []
+
 [dependencies]
 lcc-brand = { workspace = true }
 lcc-camdb = { workspace = true }

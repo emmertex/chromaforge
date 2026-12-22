@@ -189,6 +189,7 @@ mod sync_same;
 pub mod template_folders;
 pub mod text;
 pub mod timelapse;
+pub mod torn;
 pub mod ui_languages;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod update;
@@ -272,6 +273,14 @@ pub enum EngineError {
     /// The job is large enough to ask about first; nothing ran. `review` says how large.
     #[error("{msg}")]
     NeedsConfirmation { review: lcc_print::review::Review, msg: String },
+    /// The catalog in memory was left half changed by an internal error and was not saved ([`torn`]). `state` says what
+    /// became of the library: a frontend decides on it, not on the message.
+    #[error("{msg}")]
+    LibraryTorn { state: torn::TornState, msg: String },
+    /// The drive is full: the change is applied in memory and queued, as for [`EngineError::NotSaved`], and the app will
+    /// retry. Told by the I/O error's kind, never by its text.
+    #[error("saved in memory but not written to disk: {0}; the app will retry")]
+    DiskFull(String),
     #[error("{0}")]
     Other(String),
 }
@@ -623,6 +632,8 @@ pub struct Session {
     /// A restore being made on a thread of its own ([`Session::start_restore`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) restore: Option<restore_task::RestoreTask>,
+    /// What tears of the catalog left, and whether the user has seen them ([`torn`]).
+    pub(crate) torn: torn::Torn,
     /// Reading focus points for photos imported before they were read (`photo.readFocusPoints`, `focus.pump`).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) focus_scan: focus_scan::FocusScan,
@@ -1136,6 +1147,7 @@ impl Session {
             restore_of_closed: false,
             #[cfg(not(target_arch = "wasm32"))]
             restore: None,
+            torn: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             focus_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1320,6 +1332,10 @@ impl Session {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn closed_for_restore(&self, id: &str) -> EngineError {
+        // (closed by an internal error, not by a restore: its own words, and a typed error)
+        if self.torn_closed().is_some() && self.restore_stopped().is_some() {
+            return self.torn_error(torn::TornState::LeftClosed, &format!("`{id}` was not run"));
+        }
         EngineError::Other(if self.restore_stopped().is_some() {
             format!("the library is closed: its restore did not leave it open. Open it again before `{id}` can run")
         } else {
@@ -1335,6 +1351,9 @@ impl Session {
             return Err(refusal::test_error(params));
         }
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
+        self.command_from_outside();
+        // (a catalog that an internal error left half changed runs nothing until the library is open again)
+        self.refuse_while_torn(id)?;
         // a backup being built is of the library as it was when it started: nothing that changes it runs meanwhile
         #[cfg(not(target_arch = "wasm32"))]
         if self.backup.is_some()
@@ -1371,6 +1390,8 @@ impl Session {
     /// panic guard, auto versions, XMP sidecar auto-write and the durable save (a failed save is
     /// `NotSaved`). Not journaled. The app's import task commits its batches this way.
     pub fn execute_fn(&mut self, id: &str, f: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
+        self.command_from_outside();
+        self.refuse_while_torn(id)?;
         #[cfg(not(target_arch = "wasm32"))]
         if self.backup.is_some() {
             return Err(EngineError::Other(format!("a backup of the catalog is being made; `{id}` can run when it is finished")));
@@ -1386,6 +1407,8 @@ impl Session {
         let log_start = self.pending_log.len();
         let logged_before = self.logged_ops;
         let was_active = self.active();
+        // (a command that runs while the catalog is already suspect is one that changes nothing of it: see `torn`)
+        let suspect_before = self.catalog.is_suspect();
         let (commits_before, silent_before) = (self.commits, self.silent_changes);
         // where the view stood, and the history: a command that changes the view and leaves the history as it was is navigation
         let navigating = (self.depth == 0 && self.record_view_steps).then(|| (self.view_state(), self.undo_mark(), self.redo.len()));
@@ -1393,6 +1416,12 @@ impl Session {
         // last-resort guard: a panic in a command is that command's error, not a crash
         let r = guard::catch(&format!("`{id}`"), || f(self)).unwrap_or_else(|e| Err(EngineError::Other(e)));
         self.depth -= 1;
+        // A torn or panicked apply left the records half changed: nothing of them is saved, written beside the originals
+        // (the automatic version and the sidecar auto-write below would) or sent anywhere. The library is opened again
+        // from what is on disk, if it can be now, and the command did not succeed whatever it said.
+        if self.depth == 0 && self.catalog.is_suspect() && !suspect_before {
+            return Err(self.command_tore_the_catalog(id, &r));
+        }
         // what it changed, for the overlay (before auto versions and follow-ups add their own)
         if self.depth == 0
             && let (Ok(v), Some(params)) = (&r, journal)
@@ -1463,7 +1492,7 @@ impl Session {
             if persisted.is_ok() && produced && self.wait_for_catalog_log {
                 persisted = self.flush_catalog();
             }
-            if let Err(e @ EngineError::NotSaved(_)) = persisted
+            if let Err(e @ (EngineError::NotSaved(_) | EngineError::DiskFull(_))) = persisted
                 && produced
                 && r.is_ok()
             {
@@ -3568,6 +3597,8 @@ mod tests_people_masks;
 mod tests_people_scope;
 #[cfg(test)]
 mod tests_persist;
+#[cfg(test)]
+mod tests_torn;
 #[cfg(test)]
 mod tests_pixel_shift_repair;
 #[cfg(test)]
