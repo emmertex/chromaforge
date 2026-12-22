@@ -3076,6 +3076,13 @@ pub fn render_lens(p: &Photo) -> Option<&lcc_develop::EmbeddedLens> {
     if p.develops_raw() { p.embedded_lens.as_deref() } else { None }
 }
 
+/// The frame of photo `p`'s render at its stored size, uncropped: what the commands that convert positions between the
+/// render and the photo (cable detection, the removal selection, a generative fill's mask) draw it through. Built from
+/// [`render_lens`], so none of them can disagree with the render on whether it has a lens warp.
+pub(crate) fn render_frame(p: &Photo) -> lcc_pipeline::geometry::Frame {
+    lcc_pipeline::geometry::Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, false, render_lens(p))
+}
+
 fn header_info(p: &Photo) -> SourceInfo {
     // A raw shown from its embedded preview is a rendered (display-referred) JPEG: relative white
     // balance and the display tone curve, like any other rendered file.

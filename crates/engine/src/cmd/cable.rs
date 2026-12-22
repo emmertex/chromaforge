@@ -29,9 +29,7 @@ fn luma_render(s: &mut Session, id: PhotoId) -> Result<(usize, usize, Vec<f32>, 
         })
         .collect();
     let p = s.catalog.photo(id).ok_or_else(|| bad("spot.cableDetect", "no photo"))?;
-    let frame =
-        lcc_pipeline::geometry::Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, false, crate::media::render_lens(p));
-    Ok((w, h, luma, frame.out_to_norm(w, h)))
+    Ok((w, h, luma, crate::media::render_frame(p).out_to_norm(w, h)))
 }
 
 /// Cable spot whose dabs follow `cable` (render px), spaced just under one radius.

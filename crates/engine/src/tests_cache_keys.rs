@@ -282,6 +282,38 @@ fn two_photos_with_the_same_settings_and_size_have_different_keys() {
     assert_ne!(pa.key, s.preview_job(a, 800, 600, true, &other).unwrap().key, "other settings");
 }
 
+/// A virtual copy shares its master's pixels, and (made so) its settings and size: what keeps its in-memory pictures
+/// apart from its master's is the photo's id, which the content term cannot supply. Every key that folds the id moves
+/// with it (the job keys of renders, hover previews and grid thumbnails, the quick view's, the kept thumbnail's alias);
+/// what is addressed by content and settings alone is one picture for both, as it should be.
+#[test]
+fn two_photos_with_identical_pixels_and_settings_are_told_apart_by_their_id() {
+    let (mut s, master, _) = two_photos();
+    s.execute("photo.virtualCopy", &serde_json::json!({"ids": [master.0]})).unwrap();
+    let copy = s.catalog.photos().find(|p| p.copy_of == Some(master)).expect("a virtual copy").id;
+    let (pm, pc) = (photo(&s, master), photo(&s, copy));
+    assert_eq!(media::pixels_key(&pm), media::pixels_key(&pc), "the copy has its master's pixels");
+    assert_eq!(pm.develop.hash64(), pc.develop.hash64(), "and its master's settings");
+    assert_eq!((pm.width, pm.height), (pc.width, pc.height));
+    let own = (*pm.develop).clone();
+    let (jm, jc) = (s.render_job(master, 800, 600, false, true).unwrap(), s.render_job(copy, 800, 600, false, true).unwrap());
+    assert_ne!(jm.key, jc.key, "render job");
+    let (pvm, pvc) = (s.preview_job(master, 800, 600, true, &own).unwrap(), s.preview_job(copy, 800, 600, true, &own).unwrap());
+    assert_ne!(pvm.key, pvc.key, "hover preview");
+    let (tm, tc) = (s.thumb_job(master, 256).unwrap(), s.thumb_job(copy, 256).unwrap());
+    assert_ne!(tm.key, tc.key, "grid thumbnail job");
+    let (qm, qc) = (s.quick_view_job(master, 800, true).unwrap(), s.quick_view_job(copy, 800, true).unwrap());
+    assert_ne!(qm.key, qc.key, "quick view");
+    assert_ne!(media::kept_thumb_key(&pm), media::kept_thumb_key(&pc), "the kept thumbnail's alias: a copy shares the pixels, not the look");
+    // the same photo asked twice is the same key (it is the id that moves them, not churn)
+    assert_eq!(jm.key, s.render_job(master, 800, 600, false, true).unwrap().key);
+    assert_eq!(qm.key, s.quick_view_job(master, 800, true).unwrap().key);
+    // what is addressed by pixels and settings is one picture: the copy of a photo is not rendered again for the cache's sake
+    let (vm, vc) = (s.loupe_job(master, 800, 600, true).unwrap(), s.loupe_job(copy, 800, 600, true).unwrap());
+    assert_eq!(vm.view_cache.as_ref().unwrap().1, vc.view_cache.as_ref().unwrap().1, "kept view");
+    assert_eq!(s.variant_job(master, &own, 128).unwrap().cache.unwrap().1, s.variant_job(copy, &own, 128).unwrap().cache.unwrap().1, "variant tile");
+}
+
 /// A hover preview of the photo's own settings is the photo's render under another name: it takes the key the render
 /// of those settings has, whatever the render depends on (it used to build its own, without the photo).
 #[test]

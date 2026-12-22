@@ -2105,6 +2105,8 @@ fn planned_preview(file: &mut std::fs::File, path: &str, total: u64, max_edge: u
         return Ok(None);
     }
     let Ok(len) = usize::try_from(total) else { return Ok(None) };
+    #[cfg(test)]
+    tests::ASKED.with(|r| r.borrow_mut().push(("plan buffer", len as u64)));
     let mut buf = vec![0u8; len];
     let header = read_prefix_at(file, path, PLAN_PREFIX.min(total), total)?;
     let Some(head) = buf.get_mut(..header.len()) else { return Ok(None) };
@@ -2184,6 +2186,8 @@ fn read_prefix_at(file: &mut std::fs::File, path: &str, len: u64, total: u64) ->
         return Err(format!("{path}: asked for {len} bytes of a {total}-byte file"));
     }
     let len = usize::try_from(len).map_err(|_| format!("{path}: file too large"))?;
+    #[cfg(test)]
+    tests::ASKED.with(|r| r.borrow_mut().push(("prefix", len as u64)));
     let mut prefix = vec![0u8; len];
     file.seek(SeekFrom::Start(0)).map_err(|e| format!("{path}: {e}"))?;
     file.read_exact(&mut prefix).map_err(|e| format!("{path}: {e}"))?;
@@ -2388,10 +2392,21 @@ fn fs_load_weighed<T>(
     weight: impl FnOnce(&[u8], usize) -> usize,
     load: impl FnOnce(Vec<u8>) -> Result<T, String>,
 ) -> Result<T, String> {
+    fs_load_on(crate::memory::work_gate(), path, max_edge, weight, load)
+}
+
+/// [`fs_load_weighed`] at `gate` (the process-wide one for every loader; a test passes its own, which no other test's loads
+/// count against).
+fn fs_load_on<T>(
+    gate: &crate::memory::WorkGate,
+    path: &str,
+    max_edge: usize,
+    weight: impl FnOnce(&[u8], usize) -> usize,
+    load: impl FnOnce(Vec<u8>) -> Result<T, String>,
+) -> Result<T, String> {
     let len = gate_len(path);
     // the photo on screen loads first (#1355)
     crate::memory::yield_to_foreground(crate::memory::FOREGROUND_YIELD_MAX);
-    let gate = crate::memory::work_gate();
     let reading = gate_acquire(gate, len);
     let bytes = lcc_pipeline::meter::time("file read", || {
         crate::bounded_read::read_bounded(std::path::Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))
@@ -4962,8 +4977,26 @@ pub(crate) mod tests {
 
     // ---- bounded reads, gate weights and memo hygiene of the loaders (MF-READCAPS) ----
 
+    thread_local! {
+        /// What [`preview_window`] allocated on this thread, by kind ("prefix": a [`read_prefix_at`] read, "plan buffer":
+        /// the planner's buffer of the file's length) and length, in order: the test seam of its bounded reads.
+        pub(super) static ASKED: std::cell::RefCell<Vec<(&'static str, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// What `f` allocated, as [`ASKED`] says.
+    fn asked_during<T>(f: impl FnOnce() -> T) -> (T, Vec<(&'static str, u64)>) {
+        ASKED.with(|r| r.borrow_mut().clear());
+        let out = f();
+        (out, ASKED.with(|r| r.take()))
+    }
+
+    /// What `f` made [`read_prefix_at`] read, by length, in order.
+    fn prefix_reads_during<T>(f: impl FnOnce() -> T) -> (T, Vec<u64>) {
+        let (out, asked) = asked_during(f);
+        (out, asked.into_iter().filter(|(kind, _)| *kind == "prefix").map(|(_, len)| len).collect())
+    }
+
     /// Run `f` on another thread and fail if it does not finish: a FIFO opened the plain way waits for a writer for ever.
-    #[cfg(unix)]
     fn within_5s<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -5000,29 +5033,47 @@ pub(crate) mod tests {
         assert!(preview_window(&dir.path().join("missing.RAF").to_string_lossy(), 512).is_err());
     }
 
-    /// A RAF header declaring a preview far past anything real costs no allocation: the answer is the whole-file
-    /// fallback's cue (`Ok(None)`), and what a preview may declare stops at the cap, with the boundary on the cap's side.
-    #[test]
-    fn a_lying_raf_extent_is_not_allocated() {
-        let dir = lcc_testkit::TempDir::new("lc-files-raf-extent");
-        let (total, extent) = (100u64 << 20, 80u64 << 20);
+    /// A RAF whose header declares a preview ending at `extent`, in a sparse file of `total` bytes.
+    fn raf_declaring(dir: &lcc_testkit::TempDir, name: &str, total: u64, extent: u64) -> String {
+        use std::io::Write;
         let mut head = vec![0u8; 160];
         head[..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
         head[84..88].copy_from_slice(&160u32.to_be_bytes());
         head[88..92].copy_from_slice(&u32::try_from(extent - 160).unwrap().to_be_bytes());
-        let path = dir.path().join("lie.raf");
-        {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&path).unwrap();
-            f.write_all(&head).unwrap();
-            f.set_len(total).unwrap();
-        }
-        let read = preview_window(&path.to_string_lossy(), 512);
+        let path = dir.path().join(name);
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&head).unwrap();
+        f.set_len(total).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// A RAF header declaring a preview far past anything real costs no allocation: `preview_window` asks for the header's
+    /// prefix and nothing more (the whole-file fallback's cue is `Ok(None)`), where a preview within the cap is read to
+    /// its declared end, clamped to the file; and what a preview may declare stops at the cap, with the boundary on the
+    /// cap's side.
+    #[test]
+    fn a_lying_raf_extent_is_not_allocated() {
+        let dir = lcc_testkit::TempDir::new("lc-files-raf-extent");
+        let header = lcc_raw::PREVIEW_PREFIX as u64;
+        let (total, lie) = (100u64 << 20, 80u64 << 20);
+        // the answer alone cannot tell: the unbounded read of 80 MiB of zeros also ends in `Ok(None)`. What was asked for can.
+        let (read, reads) = prefix_reads_during(|| preview_window(&raf_declaring(&dir, "lie.raf", total, lie), 512));
         assert!(matches!(read, Ok(None)), "{read:?}");
+        assert_eq!(reads, [header], "only the header's prefix is read for an extent past the cap, not the {lie} it declares");
+        // one byte past the cap, in a file that holds it
+        let (_, reads) = prefix_reads_during(|| preview_window(&raf_declaring(&dir, "past.raf", total, MAX_RAF_PREVIEW_EXTENT + 1), 512));
+        assert_eq!(reads, [header], "an extent one byte past the cap is not read");
+        // within the cap the prefix is grown to the declared end (the header route is live: the same wiring reads what it may) ...
+        let (_, reads) = prefix_reads_during(|| preview_window(&raf_declaring(&dir, "ok.raf", 2 << 20, 1 << 20), 512));
+        assert_eq!(reads.get(..2), Some(&[header, 1 << 20][..]), "the declared extent is read: {reads:?}");
+        // ... and clamped to the file when the preview is padded past its end
+        let (_, reads) = prefix_reads_during(|| preview_window(&raf_declaring(&dir, "padded.raf", 1 << 20, 3 << 20), 512));
+        assert_eq!(reads.get(..2), Some(&[header, 1 << 20][..]), "an extent past a small file is clamped to the file: {reads:?}");
         // the cap: at it the extent is read, one past it is not; the file's own size still clamps a preview padded past its end
         assert_eq!(raf_prefix_len(MAX_RAF_PREVIEW_EXTENT, total), Some(MAX_RAF_PREVIEW_EXTENT));
         assert_eq!(raf_prefix_len(MAX_RAF_PREVIEW_EXTENT + 1, total), None);
         assert_eq!(raf_prefix_len(MAX_RAF_PREVIEW_EXTENT + 1, 1000), Some(1000));
+        assert_eq!(raf_prefix_len(MAX_RAF_PREVIEW_EXTENT + 1, MAX_RAF_PREVIEW_EXTENT), Some(MAX_RAF_PREVIEW_EXTENT), "a file of exactly the cap");
         assert_eq!(raf_prefix_len(u64::MAX, u64::MAX), None);
         assert_eq!(raf_prefix_len(0, 0), Some(0));
     }
@@ -5094,6 +5145,96 @@ pub(crate) mod tests {
         assert!(pair_weight(&junk, usize::MAX) >= load_weight(&junk, usize::MAX));
     }
 
+    /// What a loader counts for a file before it reads it: its length, and nothing for a file that cannot be statted (the
+    /// read that follows fails before it holds a byte). (A length past `usize` counts as `usize::MAX`: a 32-bit rule the
+    /// 64-bit hosts cannot make a file for.)
+    #[test]
+    fn a_file_counts_at_the_gate_as_its_length_and_one_that_cannot_be_statted_as_nothing() {
+        let dir = lcc_testkit::TempDir::new("lc-files-gate-len");
+        let path = dir.path().join("a.bin");
+        std::fs::write(&path, vec![5u8; 1234]).unwrap();
+        assert_eq!(gate_len(&path.to_string_lossy()), 1234);
+        std::fs::write(&path, []).unwrap();
+        assert_eq!(gate_len(&path.to_string_lossy()), 0, "an empty file counts nothing, as one that is not there");
+        assert_eq!(gate_len(&dir.path().join("missing.bin").to_string_lossy()), 0);
+        assert_eq!(gate_len(""), 0);
+    }
+
+    /// Interactive work is counted at the gate and never waits for room (it is the photo the user is looking at); background
+    /// work (grid thumbnails, prefetch) waits its turn, and is let in when the room is there.
+    #[test]
+    fn interactive_work_is_counted_at_the_gate_and_background_work_waits_for_room() {
+        use crate::memory::WorkGate;
+        let gate = Arc::new(WorkGate::new(100));
+        let held = gate.acquire(80);
+        // not background: the gate is over its limit with this request, and it is counted all the same
+        let g = gate.clone();
+        let counted = within_5s("an interactive acquire", move || {
+            let _permit = gate_acquire(&g, 500);
+            (g.usage().0, g.waits().0)
+        });
+        assert_eq!(counted, (580, 0), "counted beside what is held, and it did not wait");
+        assert_eq!(gate.usage().0, 80, "and given back");
+        // background: waits until what is held is gone
+        let (g, (tx, rx)) = (gate.clone(), std::sync::mpsc::channel());
+        let worker = std::thread::spawn(move || {
+            crate::memory::in_background(|| {
+                let _permit = gate_acquire(&g, 50);
+                tx.send(g.usage().0).unwrap();
+            });
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(rx.try_recv().is_err(), "a background acquire that does not fit waits");
+        assert_eq!(gate.usage().0, 80, "and holds nothing while it does");
+        drop(held);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(30)), Ok(50), "it goes in once the room is there");
+        worker.join().unwrap();
+        assert_eq!(gate.usage().0, 0);
+    }
+
+    /// A load holds one permit at a time: the file's length while it is read, then (the first one given back, so the second
+    /// can never wait on it) the weight of the decode, whichever rule weighs. Nothing is held once it is over, whether the
+    /// decode succeeded, failed, or the file could not be read.
+    #[test]
+    fn a_load_reads_under_the_file_length_and_decodes_under_the_weight_one_permit_at_a_time() {
+        use crate::memory::WorkGate;
+        let dir = lcc_testkit::TempDir::new("lc-files-permits");
+        let path = dir.path().join("a.bin");
+        std::fs::write(&path, vec![9u8; 1000]).unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let gate = WorkGate::new(1 << 30);
+        for (what, rule) in [("the plain rule", load_weight as fn(&[u8], usize) -> usize), ("the pair rule", pair_weight)] {
+            let held = std::cell::RefCell::new(Vec::<(&str, usize)>::new());
+            let at = |step: &'static str| held.borrow_mut().push((step, gate.usage().0));
+            let weight = |bytes: &[u8], edge: usize| {
+                at("weighing");
+                rule(bytes, edge)
+            };
+            let r = fs_load_on(&gate, &p, 1000, weight, |bytes| {
+                at("decoding");
+                Ok::<_, String>(bytes.len())
+            });
+            assert_eq!(r, Ok(1000), "{what}");
+            let weighed = rule(&[9u8; 1000], 1000);
+            assert!(weighed > 1000, "{what}: the fixture is one the rule counts for more than its length ({weighed})");
+            assert_eq!(*held.borrow(), [("weighing", 1000), ("decoding", weighed)], "{what}: read under the length, decoded under the weight alone");
+            assert_eq!(gate.usage().0, 0, "{what}: nothing is held after");
+            // a decode that fails, and a file that is not there, leave nothing held either
+            assert!(fs_load_on(&gate, &p, 1000, rule, |_| Err::<(), _>("no".to_string())).is_err());
+            assert_eq!(gate.usage().0, 0, "{what}: after a failed decode");
+            assert!(fs_load_on(&gate, &dir.path().join("missing").to_string_lossy(), 1000, rule, |_| Ok::<_, String>(())).is_err());
+            assert_eq!(gate.usage().0, 0, "{what}: after a file that could not be read");
+        }
+        // the plain loader counts the weight of the plain rule at the process gate: whatever else holds it, this decode is counted
+        // for at least that much (a loader weighing less would be seen)
+        let big = dir.path().join("big.bin");
+        std::fs::write(&big, vec![9u8; 1 << 20]).unwrap();
+        let bp = big.to_string_lossy().into_owned();
+        let weight = load_weight(&vec![9u8; 1 << 20], 1000);
+        let held = fs_load(&bp, 1000, |_| Ok::<_, String>(crate::memory::work_gate().usage().0)).unwrap();
+        assert!(held >= weight, "the plain loader's decode counts for {weight} at the gate, not {held}");
+    }
+
     /// The film-input memo is keyed by what changes the colour model (the decoders and the installed profiles, not only
     /// the camera choice) and by the file's modification time to the nanosecond, and is emptied at its cap.
     #[test]
@@ -5161,6 +5302,132 @@ pub(crate) mod tests {
             ask(&format!("bad{i}"), 3, || FilmLookup::Undecodable);
             assert!(memo.lock().unwrap().len() <= 3, "{} entries after {i}", memo.lock().unwrap().len());
         }
+    }
+
+    /// What the film-input memo is keyed by is the file's size and its modification time to the nanosecond: a rewrite at
+    /// the same size inside one second is another stamp.
+    #[test]
+    fn a_files_stamp_is_its_size_and_its_time_to_the_nanosecond() {
+        let dir = lcc_testkit::TempDir::new("lc-files-stamp-value");
+        let path = dir.path().join("a.bin");
+        let p = path.to_string_lossy().into_owned();
+        assert_eq!(file_stamp(&dir.path().join("missing.bin").to_string_lossy()), None, "a file that cannot be statted has no stamp");
+        let at = |secs: u64, nanos: u32| std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos);
+        // whether the filesystem kept the time just set (asked of the filesystem, not of the stamp under test)
+        let kept = |t: std::time::SystemTime| std::fs::metadata(&path).and_then(|m| m.modified()).is_ok_and(|m| m == t);
+        std::fs::write(&path, [1u8; 10]).unwrap();
+        set_mtime(&path, at(1_700_000_000, 250_000_000)).unwrap();
+        if !kept(at(1_700_000_000, 250_000_000)) {
+            lcc_testkit::skip!(System, "this filesystem keeps modification times coarser than a quarter second");
+            return;
+        }
+        let first = file_stamp(&p).expect("a file has a stamp");
+        assert_eq!(first, (10, Some(1_700_000_000_250_000_000)));
+        // a rewrite of the same size, another content, within the same second
+        std::fs::write(&path, [2u8; 10]).unwrap();
+        set_mtime(&path, at(1_700_000_000, 750_000_000)).unwrap();
+        let rewritten = file_stamp(&p).unwrap();
+        assert_eq!(rewritten, (10, Some(1_700_000_000_750_000_000)));
+        assert_ne!(first, rewritten, "a same-size rewrite inside one second is a new stamp");
+        // the stamp is the nanosecond, where the filesystem keeps one
+        set_mtime(&path, at(1_700_000_000, 750_000_001)).unwrap();
+        if kept(at(1_700_000_000, 750_000_001)) {
+            assert_eq!(file_stamp(&p), Some((10, Some(1_700_000_000_750_000_001))), "one nanosecond later");
+        } else {
+            lcc_testkit::skip!(System, "this filesystem keeps no time finer than a millisecond");
+        }
+        // the size is in it too, the time the same
+        std::fs::write(&path, [2u8; 11]).unwrap();
+        set_mtime(&path, at(1_700_000_000, 750_000_000)).unwrap();
+        assert_eq!(file_stamp(&p), Some((11, Some(1_700_000_000_750_000_000))));
+    }
+
+    /// A time before 1970 is no time the stamp can hold: it is `None`, which equals itself, so two states of a file at the
+    /// same size that both carry one share a stamp (and so a memo key): the answer for the one is served for the other.
+    /// Pinned as it is: the filesystems that put a file there are rare and a stamp cannot say more than the time it is given.
+    #[test]
+    fn a_files_stamp_has_no_time_before_1970_and_matches_every_state_of_that_size() {
+        let dir = lcc_testkit::TempDir::new("lc-files-stamp-1970");
+        let path = dir.path().join("a.bin");
+        let p = path.to_string_lossy().into_owned();
+        std::fs::write(&path, [1u8; 10]).unwrap();
+        let day = std::time::Duration::from_secs(86_400);
+        if let Err(e) = set_mtime(&path, std::time::UNIX_EPOCH - day) {
+            lcc_testkit::skip!(System, "this filesystem keeps no time before 1970 ({e})");
+            return;
+        }
+        let early = file_stamp(&p).expect("a file has a stamp");
+        assert_eq!(early, (10, None), "no time before 1970");
+        // another content at another early time: the same stamp (the memo cannot tell them apart) ...
+        std::fs::write(&path, [2u8; 10]).unwrap();
+        set_mtime(&path, std::time::UNIX_EPOCH - 2 * day).unwrap();
+        assert_eq!(file_stamp(&p), Some(early), "any pre-1970 state of a size is one stamp");
+        let options = LoadOptions::default();
+        assert_eq!(known_film_key(&p, early, &options, 1), known_film_key(&p, file_stamp(&p).unwrap(), &options, 1));
+        // ... but never a stamp of a file that has a time, nor of another size
+        set_mtime(&path, std::time::UNIX_EPOCH + day).unwrap();
+        assert_ne!(file_stamp(&p), Some(early), "a known time is never the unknown one");
+        std::fs::write(&path, [2u8; 12]).unwrap();
+        set_mtime(&path, std::time::UNIX_EPOCH - day).unwrap();
+        assert_ne!(file_stamp(&p), Some(early), "another size is another stamp");
+    }
+
+    /// The memo holds at most [`MAX_KNOWN_FILM_INPUTS`] files, whatever the cap's neighbours do: below it every entry is
+    /// kept, at it a held key is replaced in place and nothing goes, and one more new key empties the memo and is the
+    /// only one kept. (A cap of nothing keeps only the newest.)
+    #[test]
+    fn the_film_input_memo_empties_at_its_cap_and_not_a_file_before() {
+        let cap = MAX_KNOWN_FILM_INPUTS;
+        let mut memo = std::collections::HashMap::new();
+        for i in 0..cap - 1 {
+            remember_capped(&mut memo, cap, format!("k{i}"), i);
+        }
+        assert_eq!(memo.len(), cap - 1, "one below the cap, none lost");
+        remember_capped(&mut memo, cap, "last".into(), 0);
+        assert_eq!((memo.len(), memo.get("k0")), (cap, Some(&0)), "at the cap, none lost");
+        remember_capped(&mut memo, cap, "k0".into(), 99);
+        assert_eq!((memo.len(), memo.get("k0"), memo.get("last")), (cap, Some(&99), Some(&0)), "a held key is replaced in place at the cap");
+        remember_capped(&mut memo, cap, "past".into(), 1);
+        assert_eq!(memo.len(), 1, "one past the cap: the memo starts again");
+        assert_eq!(memo.get("past"), Some(&1));
+        let mut none = std::collections::HashMap::new();
+        for k in ["a", "b", "c"] {
+            remember_capped(&mut none, 0, k.into(), 1);
+            assert_eq!(none.keys().collect::<Vec<_>>(), [&k.to_string()], "a cap of nothing keeps only the newest");
+        }
+    }
+
+    /// The memo [`film_inputs_of`] fills is bounded by that cap in fact, not only by the helper's rule: the files it is asked
+    /// about, each at another stamp (so each its own key, undecodable files remembered too), never leave more in the real
+    /// memo than the cap, the oldest are forgotten and the newest is kept. The memo is the process's: only the bound, and
+    /// this test's own keys, are asserted of it.
+    #[test]
+    fn the_film_inputs_the_loaders_remember_stay_within_the_cap() {
+        let dir = lcc_testkit::TempDir::new("lc-files-film-cap");
+        let path = dir.path().join("junk.bin");
+        std::fs::write(&path, [0u8; 8]).unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let options = LoadOptions::default();
+        let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        let held = |key: &str| known_film().lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(key);
+        let size = || known_film().lock().unwrap_or_else(std::sync::PoisonError::into_inner).len();
+        let (mut first, mut last) = (String::new(), String::new());
+        for i in 0..MAX_KNOWN_FILM_INPUTS + 16 {
+            set_mtime(&path, t0 + std::time::Duration::from_secs(i as u64)).unwrap();
+            let key = known_film_key(&p, file_stamp(&p).unwrap(), &options, crate::camera_profiles::cache_key());
+            assert_eq!(film_inputs_of(&p, LoadOptions::default()), None, "junk is not a raw");
+            if i == 0 {
+                first.clone_from(&key);
+                assert!(held(&first), "an undecodable file is remembered");
+            }
+            last = key;
+            if i % 256 == 0 {
+                assert!(size() <= MAX_KNOWN_FILM_INPUTS, "{} entries after {i} files", size());
+            }
+        }
+        assert!(size() <= MAX_KNOWN_FILM_INPUTS, "{} entries: more than the cap", size());
+        assert!(!held(&first), "the first file was forgotten when the memo filled");
+        assert!(held(&last), "the newest is kept");
     }
 
     /// A tiny RGGB DNG whose as-shot white point is `xy` (the tag is stored as doubles, which, unlike the rationals the
@@ -5525,8 +5792,16 @@ pub(crate) mod tests {
             let f = std::fs::File::create(&path).unwrap();
             f.set_len(MAX_PREVIEW_PLAN_BYTES + 1).unwrap();
         }
-        let r = preview_window(&p, 512);
+
+        // The answer alone cannot tell the cap from the planner: a file with nothing to plan on is declined either way. What
+        // was allocated can: no buffer of the file's length past the cap, and one at it (the boundary is the cap's side).
+        let (r, asked) = asked_during(|| preview_window(&p, 512));
         assert!(matches!(r, Ok(None)), "{r:?}");
+        assert_eq!(asked, [("prefix", lcc_raw::PREVIEW_PREFIX as u64)], "no buffer of {} bytes", MAX_PREVIEW_PLAN_BYTES + 1);
+        std::fs::File::options().write(true).open(&path).unwrap().set_len(MAX_PREVIEW_PLAN_BYTES).unwrap();
+        let (r, asked) = asked_during(|| preview_window(&p, 512));
+        assert!(matches!(r, Ok(None)), "{r:?}");
+        assert!(asked.contains(&("plan buffer", MAX_PREVIEW_PLAN_BYTES)), "a file of exactly the cap is planned for: {asked:?}");
 
         // empty, a byte, the header's length less one, exactly, and one more: of zeros and of 0xFF (no format magic)
         let prefix = PLAN_PREFIX as usize;
@@ -5729,15 +6004,24 @@ pub(crate) mod tests {
             "noextension",
             "",
         ];
+        // `lcc_codecs` catches a decoder's panic and answers it as an error ("decoder panicked"): that is a crash the user was
+        // spared, not a refusal, and it is a bug to fix, so a refusal must name something else
+        fn not_a_caught_panic<T>(what: &str, r: &Result<T, String>) {
+            if let Err(e) = r {
+                assert!(!e.contains("panicked"), "{what}: a decoder panicked and the guard turned it into an error: {e}");
+            }
+        }
         for (what, bytes) in &inputs {
             for name in names {
                 let probed = probe_bytes(name, bytes);
+                not_a_caught_panic(&format!("{name:?} with {what}"), &probed);
                 if bytes.is_empty() {
                     assert!(probed.is_err(), "{name:?} with {what}: {probed:?}");
                 }
             }
             for edge in [0usize, 1, 64] {
                 let loaded = load_bytes(bytes, edge);
+                not_a_caught_panic(&format!("load at {edge} px of {what}"), &loaded);
                 if bytes.is_empty() {
                     assert!(loaded.is_err(), "load at {edge} px of {what}: refused");
                 }

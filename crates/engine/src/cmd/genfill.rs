@@ -493,9 +493,7 @@ fn spot_from_mask(s: &mut Session, id: crate::PhotoId, mid: u32, mode: SpotMode)
     let step = ((area as f64 / MAX_DABS as f64).sqrt().ceil() as usize).max(3);
     let r = step as f64 * 0.75;
     let p = s.catalog.photo(id).ok_or("no photo")?;
-    let frame =
-        lcc_pipeline::geometry::Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, false, crate::media::render_lens(p));
-    let to_norm = frame.out_to_norm(w, h);
+    let to_norm = crate::media::render_frame(p).out_to_norm(w, h);
     let mut points = Vec::new();
     for y in (step / 2..h).step_by(step) {
         for x in (step / 2..w).step_by(step) {
