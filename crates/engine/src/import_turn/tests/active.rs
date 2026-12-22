@@ -120,12 +120,15 @@ fn closing_is_not_refused_and_stops_the_run_between_two_turns() {
     let run = s.begin_import_run().unwrap();
     assert_eq!(run_chunk(&mut s, &run, TurnHost::Frame, &first_chunk()), TurnOutcome::Landed);
     s.close_library().expect("closing is not refused");
-    assert!(s.import_active(), "the run is its holder's to end");
+    assert!(!s.import_active() && !run.is_current(&s), "closing ends the run, though its holder still holds it");
     assert_eq!(run_chunk(&mut s, &run, TurnHost::Frame, &second_chunk()), TurnOutcome::Refused(Refusal::NotRunning));
-    drop(run);
-    assert!(!s.import_active());
-    // the import reads as interrupted at the next open: a `Running` header that nothing works on
+    // another library, or the same one, can be opened at once: the holder may not have looked yet
+    let other = lcc_testkit::TempDir::new("it-closing-other");
+    s.open_library(&other, false).unwrap();
+    s.close_library().unwrap();
     s.open_library(&dir, false).unwrap();
+    assert_eq!(run_chunk(&mut s, &run, TurnHost::Frame, &second_chunk()), TurnOutcome::Refused(Refusal::NotRunning), "the old run stays ended");
+    // the import reads as interrupted: a `Running` header that nothing works on
     assert_eq!(s.catalog.import(IMP).unwrap().header.status, ImportStatus::Running);
     assert_eq!(s.catalog.import(IMP).unwrap().chunks.len(), 1);
 }

@@ -58,6 +58,26 @@ fn a_chunk_that_appends_to_an_album_that_was_there_clears_undo_and_one_that_fill
 }
 
 #[test]
+fn a_chunk_that_is_applied_and_then_fails_has_cleared_undo_too() {
+    for (point, action) in [("turn.applied", Action::Panic), ("turn.applied", Action::Fail), ("checkpoint.before-commit", Action::Fail)] {
+        let (_d, mut s) = env("undo-not-durable");
+        let run = s.begin_import_run().unwrap();
+        s.commit("album", Op::SetAlbumPhotos { id: AlbumId(1), photos: vec![PhotoId(1)] }).unwrap();
+        edit(&mut s, 2, 4);
+        s.undo_step().unwrap();
+        assert_eq!((s.undo.len(), s.redo.len()), (1, 1));
+        let c = Chunk { first: true, after: 9, members: vec![4], ..Default::default() };
+        fault::arm_point(point, 0, action);
+        let out = run_chunk(&mut s, &run, TurnHost::Frame, &c);
+        fault::disarm_points();
+        assert!(matches!(out, TurnOutcome::NotDurable(_)), "{out:?}");
+        // the rescue will save the chunk: an older step that takes its member out of the album again must be gone
+        assert_eq!((s.undo.len(), s.redo.len()), (0, 0), "{point} {action:?}");
+        assert_eq!(s.catalog.album(AlbumId(1)).unwrap().photos, vec![PhotoId(1), PhotoId(4)]);
+    }
+}
+
+#[test]
 fn a_chunk_that_is_not_applied_leaves_undo_and_redo_alone() {
     let (_d, mut s) = env("undo-refused");
     let run = s.begin_import_run().unwrap();

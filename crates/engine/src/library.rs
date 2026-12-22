@@ -802,6 +802,8 @@ impl Session {
         // The Immich download state lives in `remote`, which the web build does not have.
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // (a closed library takes no more chunks of the import that ran in it)
+            self.end_import_run();
             self.remote.fetching.clear();
             self.remote.fetch_errors.clear();
             self.remote.versions.clear();
@@ -809,9 +811,8 @@ impl Session {
     }
 
     /// For a window that switches libraries or renames the catalog by closing it and opening it again: `Err` while an import
-    /// runs ([`crate::import_turn`]). The window asks before it closes anything, since closing is not refused while an import
-    /// runs and an open that is refused after it would leave the library closed. Always `Ok` on the web, which has no import
-    /// run.
+    /// runs ([`crate::import_turn`]). The window asks before it closes anything, since closing is not refused and would stop
+    /// the import. Always `Ok` on the web, which has no import run.
     pub fn library_change_refusal(&self) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         return self.refuse_while_importing(crate::import_turn::Refused::LibrarySwitch);

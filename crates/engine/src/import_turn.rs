@@ -33,9 +33,9 @@
 //!
 //! **What `import_active` is.** [`Session::begin_import_run`] gives the one [`ImportRun`] that may be live. While it lives, a
 //! restore, a library switch, a second import and every other command that replaces the library or its catalog are refused
-//! ([`Refused`]); closing the library or quitting is not, and stops the run between two turns (the next turn is refused as
-//! [`Refusal::NotRunning`]: closing a library, like opening one, renews its identity, and a run belongs to one). It is held by a guard: it ends when the run is dropped, whichever way that happens, and when
-//! a library is opened or a torn one is let go, a reopen included.
+//! ([`Refused`]); closing the library or quitting is not, and ends the run between two turns (the next turn is refused as
+//! [`Refusal::NotRunning`]). It is held by a guard: it ends when the run is dropped, whichever way that happens, and when the
+//! library is closed, another one is opened, or a torn one is let go, a reopen included.
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
@@ -146,16 +146,12 @@ pub struct RunToken;
 #[derive(Debug)]
 pub struct ImportRun {
     token: Arc<RunToken>,
-    /// The library it began in ([`Session::library_identity`]): closing a library and opening one renew it.
-    library: Arc<()>,
 }
 
 impl ImportRun {
-    /// Whether this run is still the session's, in the library it began in: closing that library, or opening one, ends it.
+    /// Whether this run is still the session's: closing the library it began in, or opening one, ends it.
     pub fn is_current(&self, s: &Session) -> bool {
         Weak::ptr_eq(&s.import_run, &Arc::downgrade(&self.token))
-            && s.import_run.strong_count() > 0
-            && Arc::ptr_eq(&self.library, &s.library_identity)
     }
 }
 
@@ -218,7 +214,7 @@ impl Session {
         }
         let token = Arc::new(RunToken);
         self.import_run = Arc::downgrade(&token);
-        Ok(ImportRun { token, library: Arc::clone(&self.library_identity) })
+        Ok(ImportRun { token })
     }
 
     /// The run, if any, ends now (its guard may still be held: its next turn is refused).
@@ -317,15 +313,17 @@ impl Session {
         // (a new edit: one that would make a smart album include itself is refused, as for any other)
         let _inverse = self.catalog.apply_new(op)?;
         self.chunk_applied = true;
-        point!("turn.applied");
-        self.after_apply(seen);
-        point!("turn.caches");
+        // (at once: whatever fails from here on, the chunk is in the catalog and will be saved, and a step from before it
+        // must not outlive it)
         if clears_undo {
             self.clear_undo_for_import();
         }
         for mut dropped in self.redo.drain(..) {
             self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
         }
+        point!("turn.applied");
+        self.after_apply(seen);
+        point!("turn.caches");
         // (what the view shows follows the catalog's changes by itself; a photo the chunk removed leaves the selection)
         self.drop_gone_from_selection();
         self.reconcile_view();
@@ -469,7 +467,13 @@ impl Session {
         }
         let applied = guard::catch("import status", || self.apply_unrecorded(Op::ImportStatus { import, status }));
         match applied {
-            Err(_panic) => return self.handed_to_reopen(false),
+            Err(_panic) => {
+                if self.catalog.is_suspect() {
+                    return self.handed_to_reopen(false);
+                }
+                // (not in the apply, which would have left the catalog suspect)
+                return TurnOutcome::Refused(Refusal::NotReady(FailKind::Internal));
+            }
             Ok(Err(e)) => {
                 if self.catalog.is_suspect() {
                     return self.handed_to_reopen(false);
