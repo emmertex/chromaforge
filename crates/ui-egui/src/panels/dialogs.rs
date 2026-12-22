@@ -40,6 +40,8 @@ pub(crate) fn rename_preview(
     }
     let rows: Rows = Default::default();
     let first: Vec<_> = photos.into_iter().take(RENAME_PREVIEW_ROWS).collect();
+    // the companion JPEGs a rename takes along, as the rename itself plans them (once per preview)
+    let first = lcc_engine::rename::with_companions(&app.session.catalog, first);
     let (out, template, repaint) = (rows.clone(), template.to_string(), ctx.clone());
     let exists = app.session.media.availability.probe();
     let work = move || {
