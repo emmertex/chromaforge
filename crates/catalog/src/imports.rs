@@ -204,11 +204,49 @@ impl Cursor {
     }
 }
 
+/// The most bytes of the source file's start that a [`SourceStamp`] keeps.
+pub const STAMP_HEAD_MAX: usize = 100;
+/// The most bytes of its write-ahead log's start that a [`SourceStamp`] keeps.
+pub const STAMP_WAL_HEAD_MAX: usize = 32;
+
+/// What the source looked like when the import began, to tell on a later run whether it is still the same (a changed one
+/// may go on, but the user is told). No modification times: a copied or restored source has new ones and is not changed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceStamp {
+    pub len: u64,
+    /// The file's first bytes, at most [`STAMP_HEAD_MAX`].
+    pub head: Packed,
+    /// Its write-ahead log, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal: Option<WalStamp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalStamp {
+    pub len: u64,
+    /// The log's first bytes, at most [`STAMP_WAL_HEAD_MAX`].
+    pub head: Packed,
+}
+
+impl SourceStamp {
+    /// Whether the caps hold.
+    pub fn is_well_formed(&self) -> bool {
+        self.head.0.len() <= STAMP_HEAD_MAX && self.wal.as_ref().is_none_or(|w| w.head.0.len() <= STAMP_WAL_HEAD_MAX)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImportHeader {
     /// What was imported (the source catalog's path).
     pub source: String,
+    /// What the source looked like when the import began. Never changes.
+    pub source_stamp: SourceStamp,
+    /// Whether the import updates photos that are already in the library. Never changes: an import that goes on later
+    /// treats the photos that are left as it treated the first ones.
+    pub update_existing: bool,
     /// When it began (ISO 8601).
     pub started: String,
     /// Orders the imports of a library: each is one more than the largest before it.
@@ -219,9 +257,10 @@ pub struct ImportHeader {
 }
 
 impl ImportHeader {
-    /// Whether the kind and the cursor's phase belong together (a stored header that fails this is unreadable).
+    /// Whether the kind and the cursor's phase belong together, and the source's stamp keeps to its caps (a stored header
+    /// that fails this is unreadable).
     pub fn is_consistent(&self) -> bool {
-        self.cursor.phase().kind() == self.kind
+        self.cursor.phase().kind() == self.kind && self.source_stamp.is_well_formed()
     }
 }
 
@@ -464,6 +503,8 @@ impl ImportRecord {
 #[serde(rename_all = "camelCase")]
 pub struct ImportBegin {
     pub source: String,
+    pub source_stamp: SourceStamp,
+    pub update_existing: bool,
     pub started: String,
 }
 
@@ -498,6 +539,8 @@ pub enum ImportRefusal {
     ImportDamaged,
     /// The header's kind and its cursor's phase do not belong together.
     KindAndPhaseDisagree,
+    /// A source stamp past its caps ([`SourceStamp::is_well_formed`]).
+    BadSourceStamp,
     /// A before-chunk that is not well formed ([`BeforeChunk::is_well_formed`]).
     BadBeforeChunk,
     /// An exception chunk past its caps ([`ExceptionChunk::is_well_formed`]).
@@ -520,6 +563,7 @@ impl std::fmt::Display for ImportRefusal {
             ImportRefusal::ImportEnded => "the import is over",
             ImportRefusal::ImportDamaged => "part of the import's record could not be read, so it cannot go on",
             ImportRefusal::KindAndPhaseDisagree => "the import's kind and its phase do not belong together",
+            ImportRefusal::BadSourceStamp => "the import's source stamp is past its caps",
             ImportRefusal::BadBeforeChunk => "the import's before-images are not well formed",
             ImportRefusal::BadExceptionChunk => "the import's exceptions are past their caps",
             ImportRefusal::NumbersUsedUp => "the import's numbers are used up",
@@ -624,11 +668,23 @@ impl Catalog {
             (Some(_), Some(_)) => return Err(ImportRefusal::ImportExists.into()),
             (None, None) => return Err(no_import()),
             (None, Some(b)) => {
+                if !b.source_stamp.is_well_formed() {
+                    return Err(ImportRefusal::BadSourceStamp.into());
+                }
                 let ordinal = match self.imports.values().map(|r| r.header.ordinal).max() {
                     None => 0,
                     Some(top) => top.checked_add(1).ok_or(ImportRefusal::NumbersUsedUp)?,
                 };
-                let header = ImportHeader { source: b.source, started: b.started, ordinal, kind, status: ImportStatus::Running, cursor };
+                let header = ImportHeader {
+                    source: b.source,
+                    source_stamp: b.source_stamp,
+                    update_existing: b.update_existing,
+                    started: b.started,
+                    ordinal,
+                    kind,
+                    status: ImportStatus::Running,
+                    cursor,
+                };
                 (header, Some(0))
             }
             (Some(rec), None) => {

@@ -59,10 +59,19 @@ fn exceptions(source_id: i64) -> ExceptionChunk {
 }
 
 /// A chunk with `n` photo rows, a before-image for each, and an exception line.
+fn stamp() -> SourceStamp {
+    SourceStamp { len: 1 << 40, head: Packed(vec![0xff; 100]), wal: Some(WalStamp { len: 0, head: Packed(vec![0; 32]) }) }
+}
+
 fn chunk(import: ImportId, begin: bool, first: i64, n: usize) -> ImportChunk {
     ImportChunk {
         import,
-        begin: begin.then(|| ImportBegin { source: "/lr/cat.lrcat".into(), started: "2026-12-22T10:00:00".into() }),
+        begin: begin.then(|| ImportBegin {
+            source: "/lr/cat.lrcat".into(),
+            source_stamp: stamp(),
+            update_existing: true,
+            started: "2026-12-22T10:00:00".into(),
+        }),
         kind: ImportKind::Import,
         cursor: Cursor::Masters { after: Some(first + n as i64) },
         rows: rows(first, n),
@@ -228,6 +237,53 @@ fn a_chunk_that_does_not_fit_is_refused_and_changes_nothing() {
     let twice = ExceptionCounter { kind: ExceptionKind::ApplyRejected, field: "f".into(), count: 1, examples: vec![] };
     let dup = ExceptionChunk { counters: vec![twice.clone(), twice], ..Default::default() };
     assert_eq!(refusal(c.apply(op(ImportChunk { exceptions: dup, ..chunk(A, false, 30, 1) }))), ImportRefusal::BadExceptionChunk);
+}
+
+#[test]
+fn the_source_stamp_and_update_existing_are_set_once_and_stay_through_chunks_a_status_and_a_reopen() {
+    let (s, c) = library("imports-stamp");
+    drop(c);
+    let (mut j, mut c, _) = open(s.path());
+    let holds = |c: &Catalog| {
+        let h = &c.import(A).unwrap().header;
+        (h.source_stamp.clone(), h.update_existing)
+    };
+    assert_eq!(holds(&c), (stamp(), true), "read back from the store");
+    c.apply(op(chunk(A, false, 50, 2))).unwrap();
+    let over = ImportChunk { kind: ImportKind::StartOver, cursor: Cursor::RemoveAlbums, ..chunk(A, false, 60, 1) };
+    c.apply(op(over)).unwrap();
+    c.apply(status(A, ImportStatus::Cancelled)).unwrap();
+    assert_eq!(holds(&c), (stamp(), true));
+    j.snapshot_with_unlogged(&c, 1).unwrap();
+    drop(j);
+    assert_eq!(holds(&open(s.path()).1), (stamp(), true));
+}
+
+#[test]
+fn a_source_stamp_holds_at_most_a_hundred_bytes_and_thirty_two_of_the_log() {
+    let with = |head: usize, wal: Option<usize>| SourceStamp {
+        len: 1,
+        head: Packed(vec![7; head]),
+        wal: wal.map(|n| WalStamp { len: 1, head: Packed(vec![7; n]) }),
+    };
+    for (stamp, fits) in [(with(100, Some(32)), true), (with(101, Some(32)), false), (with(100, Some(33)), false), (with(0, None), true)] {
+        let mut c = Catalog::new();
+        let mut first = chunk(A, true, 1, 1);
+        first.begin.as_mut().unwrap().source_stamp = stamp.clone();
+        let done = c.apply(op(first));
+        if fits {
+            assert!(done.is_ok() && c.import(A).unwrap().header.is_consistent());
+        } else {
+            assert_eq!(refusal(done), ImportRefusal::BadSourceStamp);
+            assert!(c.imports().is_empty());
+            // and a stored header that holds such a stamp is unreadable
+            c.apply(op(chunk(A, true, 1, 1))).unwrap();
+            let h = ImportHeader { source_stamp: stamp, ..(*c.import(A).unwrap().header).clone() };
+            assert!(!h.is_consistent());
+        }
+    }
+    // any difference is another source
+    assert_ne!(with(5, None), with(5, Some(0)), "a log that is there and empty is not one that is not there");
 }
 
 #[test]
@@ -722,6 +778,8 @@ fn numbers_at_the_end_of_their_range_are_refused_not_wrapped() {
     // an import whose ordinal is the largest there is, and one whose last chunk number is
     let header = |ordinal: u64| ImportHeader {
         source: "s".into(),
+        source_stamp: stamp(),
+        update_existing: false,
         started: "t".into(),
         ordinal,
         kind: ImportKind::Import,
@@ -803,7 +861,16 @@ fn a_header_must_hold_a_kind_and_a_phase_that_belong_together() {
     for (n, cursor) in cursors.into_iter().enumerate() {
         for kind in [ImportKind::Import, ImportKind::StartOver] {
             let want = (n < 4) == (kind == ImportKind::Import);
-            let h = ImportHeader { source: String::new(), started: String::new(), ordinal: 0, kind, status: ImportStatus::Running, cursor };
+            let h = ImportHeader {
+                source: String::new(),
+                source_stamp: stamp(),
+                update_existing: false,
+                started: String::new(),
+                ordinal: 0,
+                kind,
+                status: ImportStatus::Running,
+                cursor,
+            };
             assert_eq!(h.is_consistent(), want, "{kind:?} {:?}", cursor.phase());
             assert_eq!(cursor.phase().kind() == kind, want);
         }

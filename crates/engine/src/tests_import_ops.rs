@@ -2,7 +2,7 @@
 
 use lcc_catalog::{
     BeforeChunk, CatalogError, ChunkRows, Cursor, ExceptionChunk, FailKind, ImportBegin, ImportChunk, ImportId, ImportKind, ImportRefusal,
-    ImportStatus, Op,
+    ImportStatus, Op, Packed, SourceStamp,
 };
 
 use crate::{EngineError, Session};
@@ -13,7 +13,12 @@ fn chunk() -> Op {
     Op::ImportChunk {
         chunk: Box::new(ImportChunk {
             import: ID,
-            begin: Some(ImportBegin { source: "s".into(), started: "t".into() }),
+            begin: Some(ImportBegin {
+                source: "s".into(),
+                source_stamp: SourceStamp { len: 1, head: Packed(vec![1]), wal: None },
+                update_existing: false,
+                started: "t".into(),
+            }),
             kind: ImportKind::Import,
             cursor: Cursor::Masters { after: None },
             rows: ChunkRows::default(),

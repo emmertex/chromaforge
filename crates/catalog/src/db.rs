@@ -2346,7 +2346,12 @@ mod tests_store {
         let line = ExceptionLine { kind: ExceptionKind::ApplyRejected, source_id: 2, name: "b".into(), reason: "no".into() };
         ImportChunk {
             import: ImportId(id),
-            begin: Some(ImportBegin { source: "s".into(), started: "t".into() }),
+            begin: Some(ImportBegin {
+                source: "s".into(),
+                source_stamp: SourceStamp { len: 1, head: Packed(vec![1]), wal: None },
+                update_existing: true,
+                started: "t".into(),
+            }),
             kind: ImportKind::Import,
             cursor: Cursor::Masters { after: Some(1) },
             rows: ChunkRows { photos: vec![row], ..Default::default() },

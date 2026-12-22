@@ -76,7 +76,8 @@ pub use facets::FacetPick;
 pub use folders::{FolderNode, FolderRecord};
 pub use imports::{
     AlbumRow, BeforeChunk, BeforeGroup, ChunkNo, ChunkRows, Cursor, ExceptionChunk, ExceptionCounter, ExceptionKind, ExceptionLine, FailKind,
-    ImportBegin, ImportChunk, ImportHeader, ImportId, ImportKind, ImportRecord, ImportRefusal, ImportStatus, Packed, Phase, PhotoRow, StackRow,
+    ImportBegin, ImportChunk, ImportHeader, ImportId, ImportKind, ImportRecord, ImportRefusal, ImportStatus, Packed, Phase, PhotoRow, SourceStamp,
+    StackRow, WalStamp,
 };
 use index::file_path;
 pub use index::{file_name_index_key, folder_index_key, photo_folder_index_key};
