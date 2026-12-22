@@ -218,12 +218,20 @@ impl Synth {
 
 /// The photo of source master `id` in this import: by the rows of the import, then by path in the library.
 fn master_photo(cat: &Catalog, import: lcc_catalog::imports::ImportId, id: i64) -> Option<PhotoId> {
-    cat.import(import)?.chunks.values().flat_map(|c| c.photos.iter()).filter(|r| r.source_id == id && r.identity.starts_with("m:")).filter_map(|r| r.photo).next_back()
+    cat.import(import)?
+        .chunks
+        .values()
+        .flat_map(|c| c.photos.iter())
+        .filter(|r| r.source_id == id && r.identity.starts_with("m:"))
+        .filter_map(|r| r.photo)
+        .next_back()
 }
 
 fn row_exists(cat: &Catalog, import: lcc_catalog::imports::ImportId, album: Option<i64>, stack: Option<i64>) -> bool {
     let Some(rec) = cat.import(import) else { return false };
-    rec.chunks.values().any(|c| album.is_some_and(|a| c.albums.iter().any(|r| r.source_id == a)) || stack.is_some_and(|k| c.stacks.iter().any(|r| r.source_id == k)))
+    rec.chunks
+        .values()
+        .any(|c| album.is_some_and(|a| c.albums.iter().any(|r| r.source_id == a)) || stack.is_some_and(|k| c.stacks.iter().any(|r| r.source_id == k)))
 }
 
 fn line(kind: ExceptionKind, id: i64, name: &str, reason: &str) -> ExceptionLine {
@@ -315,7 +323,11 @@ impl Synth {
                     Record::AddPhoto { identity, photo: Box::new(p) }
                 }
             };
-            let counts = if m.title.is_empty() { vec![Count { kind: ExceptionKind::ApplyRejected, field: "title".into(), example: Some(m.path.clone()) }] } else { Vec::new() };
+            let counts = if m.title.is_empty() {
+                vec![Count { kind: ExceptionKind::ApplyRejected, field: "title".into(), example: Some(m.path.clone()) }]
+            } else {
+                Vec::new()
+            };
             units.push(Unit { source_id: m.id, name: file_name(&m.path).to_string(), record, lines: vec![], counts, after });
         }
         let done = todo.len() <= ask.limit;
@@ -366,7 +378,9 @@ impl Synth {
     }
 
     fn albums(&mut self, ask: &Ask<'_>, ids: &mut Planner<'_>, after: Option<i64>) -> Supply {
-        let cat_has = |name: &str, parent: Option<AlbumId>, cat: &Catalog| cat.albums().find(|a| a.name == name && a.parent == parent && !a.smart.is_some()).map(|a| a.id);
+        let cat_has = |name: &str, parent: Option<AlbumId>, cat: &Catalog| {
+            cat.albums().find(|a| a.name == name && a.parent == parent && !a.smart.is_some()).map(|a| a.id)
+        };
         // the albums that have no row in this import yet, sets first and parents before children: one chunk, exempt
         let missing: Vec<&SrcColl> = self.src.colls.iter().filter(|c| !row_exists(ids.catalog(), ask.import, Some(c.id), None)).collect();
         if !missing.is_empty() {
@@ -382,7 +396,8 @@ impl Synth {
             }
             let mut units = Vec::new();
             for c in ordered {
-                let parent = c.parent.filter(|p| !skipped.contains(p)).and_then(|p| made.get(&p).copied().or_else(|| row_album(ids.catalog(), ask.import, p)));
+                let parent =
+                    c.parent.filter(|p| !skipped.contains(p)).and_then(|p| made.get(&p).copied().or_else(|| row_album(ids.catalog(), ask.import, p)));
                 let found = cat_has(&c.name, parent, ids.catalog());
                 let (row, ops) = match found {
                     Some(a) => (AlbumRow { source_id: c.id, album: Some(a), added: false, skipped: false }, vec![]),
@@ -399,7 +414,14 @@ impl Synth {
                 if let Some(a) = row.album {
                     made.entry(c.id).or_insert(a);
                 }
-                units.push(Unit { source_id: c.id, name: c.name.clone(), record: Record::Album { row: Some(row), ops }, lines: vec![], counts: vec![], after: Cursor::Albums { after } });
+                units.push(Unit {
+                    source_id: c.id,
+                    name: c.name.clone(),
+                    record: Record::Album { row: Some(row), ops },
+                    lines: vec![],
+                    counts: vec![],
+                    after: Cursor::Albums { after },
+                });
             }
             return Supply::Ready(Planned { units, cursor: Cursor::Albums { after }, done: false, exempt: true });
         }
@@ -412,10 +434,20 @@ impl Synth {
             if c.members.is_empty() {
                 continue;
             }
-            let was_added = ids.catalog().import(ask.import).is_some_and(|r| r.chunks.values().flat_map(|k| k.albums.iter()).any(|a| a.source_id == c.id && a.added));
+            let was_added = ids
+                .catalog()
+                .import(ask.import)
+                .is_some_and(|r| r.chunks.values().flat_map(|k| k.albums.iter()).any(|a| a.source_id == c.id && a.added));
             let members: Vec<PhotoId> = c.members.iter().filter_map(|m| master_photo(ids.catalog(), ask.import, *m)).collect();
             // (a set that has members: the catalog refuses a photo in a set)
-            units.push(Unit { source_id: c.id, name: c.name.clone(), record: Record::Append { album, members, keep_before: !was_added }, lines: vec![], counts: vec![], after });
+            units.push(Unit {
+                source_id: c.id,
+                name: c.name.clone(),
+                record: Record::Append { album, members, keep_before: !was_added },
+                lines: vec![],
+                counts: vec![],
+                after,
+            });
         }
         let done = todo.len() <= ask.limit;
         let cursor = todo.iter().take(ask.limit).next_back().map_or(Cursor::Albums { after }, |c| Cursor::Albums { after: Some(c.id) });
@@ -427,7 +459,8 @@ impl Synth {
         let mut units = Vec::new();
         for k in todo.iter().take(ask.limit) {
             let after = Cursor::Stacks { after: Some(k.id) };
-            let mut members: Vec<PhotoId> = k.members.iter().filter_map(|m| master_photo(ids.catalog(), ask.import, *m)).filter(|p| ids.catalog().photo(*p).is_some()).collect();
+            let mut members: Vec<PhotoId> =
+                k.members.iter().filter_map(|m| master_photo(ids.catalog(), ask.import, *m)).filter(|p| ids.catalog().photo(*p).is_some()).collect();
             if k.poison {
                 members.push(PhotoId(9_999_999));
             }
@@ -522,8 +555,10 @@ pub fn rows(cat: &Catalog) -> Value {
             })
             .collect();
         photos.sort_by_key(|v| v.to_string());
-        let albums: Vec<Value> = rec.chunks.values().flat_map(|c| c.albums.iter()).map(|r| json!([r.source_id, r.album.is_some(), r.added, r.skipped])).collect();
-        let stacks: Vec<Value> = rec.chunks.values().flat_map(|c| c.stacks.iter()).map(|r| json!([r.source_id, r.stack.is_some(), r.added, r.skipped])).collect();
+        let albums: Vec<Value> =
+            rec.chunks.values().flat_map(|c| c.albums.iter()).map(|r| json!([r.source_id, r.album.is_some(), r.added, r.skipped])).collect();
+        let stacks: Vec<Value> =
+            rec.chunks.values().flat_map(|c| c.stacks.iter()).map(|r| json!([r.source_id, r.stack.is_some(), r.added, r.skipped])).collect();
         out.push(json!({"status": rec.header.status, "photos": photos, "albums": albums, "stacks": stacks}));
     }
     json!(out)
@@ -603,7 +638,9 @@ pub fn expected(src: &Src, before: &Before, update_existing: bool, left_out: &BT
         }
         let path = path_of(c, left_out);
         let members: Vec<String> = c.members.iter().filter_map(|m| master_in(*m)).map(|m| format!("{}#", m.path)).collect();
-        let entry = albums.entry(path).or_insert_with(|| json!({"folder": c.kind == CollKind::Set, "photos": Vec::<String>::new(), "order": Vec::<String>::new()}));
+        let entry = albums
+            .entry(path)
+            .or_insert_with(|| json!({"folder": c.kind == CollKind::Set, "photos": Vec::<String>::new(), "order": Vec::<String>::new()}));
         // (a set holds no photos: the catalog refuses them, and the collection is left out of the model's photos)
         if c.kind == CollKind::Collection
             && let Some(list) = entry.get_mut("photos").and_then(Value::as_array_mut)

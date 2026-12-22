@@ -23,7 +23,10 @@ fn a_completed_import_has_its_file_before_complete_and_the_file_is_whole() {
     let ids: BTreeSet<i64> = lines.iter().map(|l| l["sourceId"].as_i64().unwrap()).collect();
     assert_eq!(ids, [20, 40].into());
     // no temporary file is left in the folder
-    let names: Vec<_> = std::fs::read_dir(w.s.catalog_dir().unwrap().join("Interop")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    let names: Vec<_> = std::fs::read_dir(w.s.catalog_dir().unwrap().join("Interop"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
     assert_eq!(names, [format!("lightroom-import-{}.exceptions.jsonl", w.ended.import)]);
 }
 
@@ -53,7 +56,12 @@ fn counters_overflow_and_missing_chunks_are_said_in_the_file() {
         1,
         std::sync::Arc::new(ExceptionChunk {
             lines: vec![ExceptionLine { kind: ExceptionKind::SetNotCreated, source_id: 5, name: "Set".into(), reason: "why".into() }],
-            counters: vec![ExceptionCounter { kind: ExceptionKind::ApplyRejected, field: "title".into(), count: 7, examples: vec!["a".into(), "b".into()] }],
+            counters: vec![ExceptionCounter {
+                kind: ExceptionKind::ApplyRejected,
+                field: "title".into(),
+                count: 7,
+                examples: vec!["a".into(), "b".into()],
+            }],
             overflow: 12,
         }),
     );
@@ -70,7 +78,8 @@ fn counters_overflow_and_missing_chunks_are_said_in_the_file() {
 
 #[test]
 fn a_name_with_newlines_quotes_and_odd_characters_is_one_json_line() {
-    let hostile = ["a\nb.cr3", "say \"hi\".cr3", "back\\slash.cr3", "tab\tnull\0.cr3", "\u{202e}rtl.cr3", "\u{fffd}replaced.cr3", "emoji \u{1F4F7}.cr3", ""];
+    let hostile =
+        ["a\nb.cr3", "say \"hi\".cr3", "back\\slash.cr3", "tab\tnull\0.cr3", "\u{202e}rtl.cr3", "\u{fffd}replaced.cr3", "emoji \u{1F4F7}.cr3", ""];
     let mut src = Src::masters(hostile.len(), 0);
     for (m, name) in src.masters.iter_mut().zip(hostile) {
         m.path = format!("/lr/{name}");

@@ -64,7 +64,10 @@ pub(super) fn dump(cat: &Catalog) -> Dump {
 /// A source with a bit of everything, and a library in which some of it already is.
 pub(super) fn mixed() -> (Src, Before) {
     let src = Src::small();
-    let before = Before { masters: [(10, Was::Same), (20, Was::Different), (50, Was::Different), (110, Was::Same)].into(), existing_album: Some(("Existing".into(), vec![50])) };
+    let before = Before {
+        masters: [(10, Was::Same), (20, Was::Different), (50, Was::Different), (110, Was::Same)].into(),
+        existing_album: Some(("Existing".into(), vec![50])),
+    };
     (src, before)
 }
 

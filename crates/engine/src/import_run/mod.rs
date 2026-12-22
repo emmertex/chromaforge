@@ -50,7 +50,7 @@
 //! | `Refused(NotRunning)` | the library was closed or opened again: `End::Interrupted`, nothing is written |
 //! | `Refused(NotReady(kind))` | nothing was applied: `Failed(kind)` |
 //! | `Refused(NotAnEnding)` | `Failed(Internal)` |
-//! | `Refused(Rejected(_))` of a bind that was refused | stale: the units are asked for again (at most [`MAX_REPLANS`] times in a row, then `Failed(Internal)`) |
+//! | `Refused(Rejected(_))` of a bind that was refused | stale: the units are asked for again (at most [`MAX_REPLANS`] times in a row, then `Failed(Internal)`); any other reason: `Failed(Internal)` |
 //! | `Refused(Rejected(_))` of the catalog | the search for the record |
 //! | `NotDurable(kind)` of a chunk | `Failed(kind)`, the status is written |
 //! | `NotDurable(kind)` of a terminal turn | `Failed(kind)` and **no status**: the record stays as applied |
@@ -63,14 +63,14 @@ pub mod unit;
 #[cfg(test)]
 pub(crate) mod testkit;
 
-mod bind;
 mod begin;
+mod bind;
 
 use std::collections::HashSet;
 
 use lcc_catalog::imports::{
-    BeforeChunk, ChunkRows, Cursor, ExceptionChunk, ExceptionKind, ExceptionLine, FailKind, ImportBegin, ImportChunk, ImportId, ImportKind, ImportStatus,
-    Phase,
+    BeforeChunk, ChunkRows, Cursor, ExceptionChunk, ExceptionKind, ExceptionLine, FailKind, ImportBegin, ImportChunk, ImportId, ImportKind,
+    ImportStatus, Phase,
 };
 use lcc_catalog::{CatalogError, Op, PhotoId};
 
@@ -254,11 +254,7 @@ struct Work {
 impl Work {
     /// The cursor after the first `n` units.
     fn cursor_after(&self, n: usize) -> Cursor {
-        if n >= self.units.len() {
-            self.cursor
-        } else {
-            n.checked_sub(1).and_then(|i| self.units.get(i)).map_or(self.start, |u| u.after)
-        }
+        if n >= self.units.len() { self.cursor } else { n.checked_sub(1).and_then(|i| self.units.get(i)).map_or(self.start, |u| u.after) }
     }
 }
 

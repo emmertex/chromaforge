@@ -66,7 +66,17 @@ fn cancel_before_the_first_chunk_writes_nothing_and_cancel_while_waiting_ends_it
     let mut synth = Synth::new(src);
     assert_eq!(run.step(&mut s, TurnHost::Frame, &mut synth), Step::Waits(Wait::Interaction));
     run.cancel();
-    assert_eq!(run.step(&mut s, TurnHost::Frame, &mut synth), Step::Ended(Ended { import: run.import(), end: End::Cancelled, status: StatusWritten::NoRecord, file: FileOutcome::NotAttempted, rejected: None, counts: Counts::default() }));
+    assert_eq!(
+        run.step(&mut s, TurnHost::Frame, &mut synth),
+        Step::Ended(Ended {
+            import: run.import(),
+            end: End::Cancelled,
+            status: StatusWritten::NoRecord,
+            file: FileOutcome::NotAttempted,
+            rejected: None,
+            counts: Counts::default()
+        })
+    );
     s.end_interaction().unwrap();
 }
 

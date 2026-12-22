@@ -142,7 +142,10 @@ fn a_continue_with_another_update_existing_is_refused_and_the_stored_one_goes_on
     run.step(&mut s, TurnHost::Frame, &mut Synth::new(src));
     let id = run.import();
     drop(run);
-    assert_eq!(s.continue_import(id, continue_source(true), RunOptions::default()).err(), Some(ContinueRefusal::UpdateExistingDiffers { stored: false }));
+    assert_eq!(
+        s.continue_import(id, continue_source(true), RunOptions::default()).err(),
+        Some(ContinueRefusal::UpdateExistingDiffers { stored: false })
+    );
 }
 
 #[test]

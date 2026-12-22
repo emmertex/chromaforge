@@ -160,14 +160,35 @@ pub(super) fn rows_of(units: &[Unit]) -> Result<ChunkRows, Unfit> {
         match &u.record {
             Record::AddPhoto { identity, photo } => {
                 let fp = fp_when_added(photo).map_err(|e| Unfit::Internal(e.to_string()))?;
-                rows.photos.push(PhotoRow { identity: identity.clone(), source_id: u.source_id, photo: Some(photo.id), added: true, skipped: false, fp: Some(fp) });
+                rows.photos.push(PhotoRow {
+                    identity: identity.clone(),
+                    source_id: u.source_id,
+                    photo: Some(photo.id),
+                    added: true,
+                    skipped: false,
+                    fp: Some(fp),
+                });
             }
             Record::ReplacePhoto { identity, merged, .. } => {
                 let fp = fp(merged).map_err(|e| Unfit::Internal(e.to_string()))?;
-                rows.photos.push(PhotoRow { identity: identity.clone(), source_id: u.source_id, photo: Some(merged.id), added: false, skipped: false, fp: Some(fp) });
+                rows.photos.push(PhotoRow {
+                    identity: identity.clone(),
+                    source_id: u.source_id,
+                    photo: Some(merged.id),
+                    added: false,
+                    skipped: false,
+                    fp: Some(fp),
+                });
             }
             Record::BoundPhoto { identity, photo } => {
-                rows.photos.push(PhotoRow { identity: identity.clone(), source_id: u.source_id, photo: Some(*photo), added: false, skipped: false, fp: None });
+                rows.photos.push(PhotoRow {
+                    identity: identity.clone(),
+                    source_id: u.source_id,
+                    photo: Some(*photo),
+                    added: false,
+                    skipped: false,
+                    fp: None,
+                });
             }
             Record::SkippedPhoto { identity } => {
                 rows.photos.push(PhotoRow { identity: identity.clone(), source_id: u.source_id, photo: None, added: false, skipped: true, fp: None });
@@ -219,7 +240,11 @@ pub(super) fn prepack(wanted: &[Arc<Photo>], limits: PackLimits) -> Result<Prepa
             // (only a record that is too large by itself can be: a group closes before the record that takes it past its size)
             let too_large: Vec<PhotoId> =
                 refs.iter().filter(|p| matches!(pack_group_with(&[**p], limits), Err(GroupError::TooLarge))).map(|p| p.id).collect();
-            if too_large.is_empty() { Err(PackFault::Internal("a chunk's before-images are too large and no one record is".into())) } else { Err(PackFault::TooLarge(too_large)) }
+            if too_large.is_empty() {
+                Err(PackFault::Internal("a chunk's before-images are too large and no one record is".into()))
+            } else {
+                Err(PackFault::TooLarge(too_large))
+            }
         }
         Err(e) => Err(PackFault::Internal(e.to_string())),
     }

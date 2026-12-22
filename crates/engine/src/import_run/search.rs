@@ -4,7 +4,7 @@
 //! did it: the shortest prefix of the chunk's units that is refused ends with it, since a prefix fails exactly when it
 //! holds the first op that fails. It applies a prefix with `apply_new` (as the commit does: only that refuses a smart album
 //! that would include itself) and at once applies the inverse it returned, halving the range each time: the first try is all
-//! the units (without the chunk's own `ImportChunk`), and at most `1 + ceil(log2 n)` tries follow (13 for 2,500).
+//! the units (without the chunk's own `ImportChunk`), and in all at most `1 + ceil(log2 n)` tries are made (13 for 2,500).
 //!
 //! **A try leaves no trace in the session.** It goes to the catalog directly: nothing is queued for the log, no undo step is
 //! made and none is cleared, redo is not drained, no cache is told of a photo and the selection and the view are not

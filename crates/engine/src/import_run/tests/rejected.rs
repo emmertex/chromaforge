@@ -12,7 +12,11 @@ fn tries_for(n: usize, bad: usize) -> u64 {
     let (mut good, mut refused, mut tries) = (0usize, n, 1u64);
     while refused - good > 1 {
         let mid = good + (refused - good) / 2;
-        if mid > bad { refused = mid } else { good = mid }
+        if mid > bad {
+            refused = mid
+        } else {
+            good = mid
+        }
         tries += 1;
     }
     tries
@@ -147,7 +151,10 @@ fn two_rejected_records_in_one_chunk_are_found_one_after_the_other_and_each_cost
     let one = finish(&mut s, &mut run, &mut Synth::new(src.clone()));
     assert_eq!(one.rejected.as_ref().map(|r| r.source_id), Some(src.masters[2].id));
     let id = the_import(&s);
-    let opt = |i: usize| RunOptions { on_rejected: OnRejected::Stop, skip_record: Some(SkipRecord { phase: Phase::Masters, source_id: src.masters[i].id }) };
+    let opt = |i: usize| RunOptions {
+        on_rejected: OnRejected::Stop,
+        skip_record: Some(SkipRecord { phase: Phase::Masters, source_id: src.masters[i].id }),
+    };
     let mut run = s.continue_import(id, continue_source(false), opt(2)).unwrap();
     run.set_chunk_rows(10);
     let two = finish(&mut s, &mut run, &mut Synth::new(src.clone()));
@@ -196,7 +203,10 @@ fn the_search_leaves_no_trace_in_the_session() {
     let mut run = s.begin_import(begin_source(false), RunOptions::default()).unwrap();
     run.set_chunk_rows(10);
     // one step: the plan, the refusal and the search; nothing landed
-    assert_eq!(run.step(&mut s, TurnHost::Frame, &mut Synth::new(src)), Step::Progress(Progress::Searched { tries: tries_for(10, 7) as u32, skipped: false }));
+    assert_eq!(
+        run.step(&mut s, TurnHost::Frame, &mut Synth::new(src)),
+        Step::Progress(Progress::Searched { tries: tries_for(10, 7) as u32, skipped: false })
+    );
     assert_eq!(s.undo.len(), undo, "no undo step made or cleared");
     assert_eq!(s.pending_log.len(), pending, "nothing queued for the log");
     assert_eq!(s.selection.ids, vec![PhotoId(1)]);
@@ -276,7 +286,11 @@ fn a_tear_in_a_try_or_between_a_try_and_its_inverse_is_a_torn_catalog_nothing_is
         let ended = finish(&mut s, &mut run, &mut synth);
         fault::disarm_points();
         let End::Torn(t) = &ended.end else { panic!("{point} {action:?}: {ended:?}") };
-        assert_eq!((ended.status, t.landed, t.reopened), (StatusWritten::NotWritten, false, Some(crate::torn::TornEnd::Reopened)), "{point} {action:?}");
+        assert_eq!(
+            (ended.status, t.landed, t.reopened),
+            (StatusWritten::NotWritten, false, Some(crate::torn::TornEnd::Reopened)),
+            "{point} {action:?}"
+        );
         assert_eq!(dump(&s.catalog), landed, "{point} {action:?}: the library was opened again, with what landed");
         assert_eq!(s.unfinished_imports().iter().map(|b| b.state).collect::<Vec<_>>(), [ImportState::Interrupted]);
         assert_eq!(the_import(&s), ended.import);
@@ -323,7 +337,8 @@ fn updates_before_a_rejected_record_are_committed_with_their_before_images_in_th
     // (a batch that is refused and taken back leaves every photo it replaced as a new `Arc`: the units are pointed at them again)
     let mut src = Src::masters(6, 0);
     src.master_mut(40).poison = true;
-    let before = Before { masters: [(10, Was::Different), (20, Was::Different), (30, Was::Different), (50, Was::Different)].into(), existing_album: None };
+    let before =
+        Before { masters: [(10, Was::Different), (20, Was::Different), (30, Was::Different), (50, Was::Different)].into(), existing_album: None };
     let (_dir, mut s) = library("updates-then-bad", &src, &before);
     let old = dump(&s.catalog);
     let mut run = s.begin_import(begin_source(true), RunOptions::default()).unwrap();

@@ -45,7 +45,10 @@ fn a_second_import_of_the_same_source_adds_nothing_and_binds_every_row() {
     assert_eq!(ended.end, End::Complete, "{ended:?}");
     assert_eq!(canonical(&w.s.catalog), first, "nothing was added or changed");
     let rec = w.s.catalog.import(ended.import).unwrap();
-    assert!(rec.chunks.values().flat_map(|c| c.photos.iter()).all(|r| !r.added && !r.skipped && r.fp.is_none() && r.photo.is_some()), "bound rows only");
+    assert!(
+        rec.chunks.values().flat_map(|c| c.photos.iter()).all(|r| !r.added && !r.skipped && r.fp.is_none() && r.photo.is_some()),
+        "bound rows only"
+    );
     assert!(rec.chunks.values().flat_map(|c| c.albums.iter()).all(|a| !a.added));
 }
 
@@ -165,7 +168,11 @@ fn a_source_that_is_not_ready_is_waited_for_and_one_that_cannot_be_read_ends_the
     let mut synth = Synth::new(src);
     synth.fail = Some(FailKind::Internal);
     let ended = finish(&mut s, &mut run, &mut synth);
-    assert_eq!((ended.end, ended.status), (End::Failed(FailKind::Internal), StatusWritten::NoRecord), "it ended before its first chunk: there is no record to say it in");
+    assert_eq!(
+        (ended.end, ended.status),
+        (End::Failed(FailKind::Internal), StatusWritten::NoRecord),
+        "it ended before its first chunk: there is no record to say it in"
+    );
     assert!(s.catalog.imports().is_empty());
 }
 
@@ -187,7 +194,9 @@ fn a_chunk_of_1_49_50_and_51_updates_keeps_the_records_as_they_were_in_groups_of
         let mut run = s.begin_import(begin_source(true), RunOptions::default()).unwrap();
         let mut synth = Synth::new(src);
         // the Masters chunk
-        assert!(matches!(run.step(&mut s, TurnHost::Frame, &mut synth), Step::Progress(Progress::Chunk { phase: Phase::Masters, units }) if units == n));
+        assert!(
+            matches!(run.step(&mut s, TurnHost::Frame, &mut synth), Step::Progress(Progress::Chunk { phase: Phase::Masters, units }) if units == n)
+        );
         let rec = s.catalog.import(run.import()).unwrap().clone();
         let b = &rec.before[&0];
         assert_eq!(b.groups.iter().map(|g| g.photos.len()).collect::<Vec<_>>(), want, "{n} updates");

@@ -144,10 +144,19 @@ fn a_photo_the_user_added_to_an_album_that_the_import_appends_to_stays_and_the_m
     assert!(matches!(run.step(&mut s, TurnHost::Frame, &mut synth), Step::Progress(Progress::Chunk { phase: Phase::Albums, .. })));
     let existing = s.catalog.albums().find(|a| a.name == "Existing").unwrap().clone();
     let extra = s.catalog.alloc_photo_id();
-    let photo = lcc_catalog::Photo::new(extra, lcc_catalog::Source::File { path: "/user/extra.jpg".into() }, "extra.jpg", "JPEG", 600, 400, "2026-01-01T00:00:00");
+    let photo = lcc_catalog::Photo::new(
+        extra,
+        lcc_catalog::Source::File { path: "/user/extra.jpg".into() },
+        "extra.jpg",
+        "JPEG",
+        600,
+        400,
+        "2026-01-01T00:00:00",
+    );
     let mut list = existing.photos.clone();
     list.push(extra);
-    s.commit("user", Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(photo) }, Op::SetAlbumPhotos { id: existing.id, photos: list.clone() }] }).unwrap();
+    s.commit("user", Op::Batch { ops: vec![Op::AddPhoto { photo: Box::new(photo) }, Op::SetAlbumPhotos { id: existing.id, photos: list.clone() }] })
+        .unwrap();
     let ended = finish(&mut s, &mut run, &mut synth);
     assert_eq!(ended.end, End::Complete);
     let now = s.catalog.album(existing.id).unwrap();

@@ -99,7 +99,9 @@ pub enum ContinueRefusal {
     /// A start over: continued by the start over's own run.
     StartOver,
     /// The caller's `update_existing` is not the stored one.
-    UpdateExistingDiffers { stored: bool },
+    UpdateExistingDiffers {
+        stored: bool,
+    },
     /// The source changed since the import began: say so, and go on if the caller confirms.
     NeedsConfirmation(Box<SourceChanged>),
 }
@@ -137,7 +139,15 @@ impl Session {
         Ok(())
     }
 
-    fn new_run(&mut self, id: ImportId, begin: Option<ImportBegin>, update_existing: bool, cursor: Cursor, state: State, options: RunOptions) -> Result<Run, Cannot> {
+    fn new_run(
+        &mut self,
+        id: ImportId,
+        begin: Option<ImportBegin>,
+        update_existing: bool,
+        cursor: Cursor,
+        state: State,
+        options: RunOptions,
+    ) -> Result<Run, Cannot> {
         let guard = self.begin_import_run().map_err(|_| Cannot::RunActive)?;
         Ok(Run {
             guard,
@@ -169,7 +179,8 @@ impl Session {
             return Err(BeginRefusal::Unfinished(blocking));
         }
         let id = ImportId::random().map_err(|_| BeginRefusal::Cannot(Cannot::NoId))?;
-        let begin = ImportBegin { source: source.source, source_stamp: source.stamp, update_existing: source.update_existing, started: source.started };
+        let begin =
+            ImportBegin { source: source.source, source_stamp: source.stamp, update_existing: source.update_existing, started: source.started };
         self.new_run(id, Some(begin), source.update_existing, Cursor::Masters { after: None }, State::Plan, options).map_err(BeginRefusal::Cannot)
     }
 

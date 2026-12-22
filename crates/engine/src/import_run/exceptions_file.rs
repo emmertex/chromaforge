@@ -55,7 +55,11 @@ impl std::fmt::Display for FileError {
 }
 
 fn file_error(source: std::io::Error) -> FileError {
-    let kind = if matches!(source.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) { FailKind::DiskFull } else { FailKind::Internal };
+    let kind = if matches!(source.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) {
+        FailKind::DiskFull
+    } else {
+        FailKind::Internal
+    };
     FileError { kind, source }
 }
 
