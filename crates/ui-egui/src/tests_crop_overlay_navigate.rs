@@ -37,6 +37,7 @@ fn modes() -> Vec<Vec<(&'static str, Value)>> {
     let mut probe = open(&[]);
     let box_mode = ("view.cropDragMoves", json!({"to": "box"}));
     let has = probe.request("engine.execute", json!({"command": box_mode.0, "params": box_mode.1}), T)["ok"] == true;
+    assert!(has, "this branch has the crop box mode");
     if has { vec![vec![], vec![box_mode]] } else { vec![vec![]] }
 }
 
@@ -252,61 +253,65 @@ fn click(h: &mut Headless, at: Pos2) {
 
 #[test]
 fn a_click_and_a_double_click_during_a_glide_are_not_lost() {
-    let mut h = open(&[cropped(), zoom(12.5)]);
-    let at = middle_of_canvas(&h);
-    hover(&mut h, at);
-    send(&mut h, Input::Wheel);
-    h.step();
-    let (from, before) = (boxed(&h).center(), crop(&h));
-    hover(&mut h, from);
-    click(&mut h, from);
-    assert_eq!((crop(&h), h.app.ui.right), (before, RightPanel::Crop), "a click changes nothing");
-    h.settle(T);
+    for mode in modes() {
+        let mut h = open(&[mode.clone(), vec![cropped(), zoom(12.5)]].concat());
+        let at = middle_of_canvas(&h);
+        hover(&mut h, at);
+        send(&mut h, Input::Wheel);
+        h.step();
+        let (from, before) = (boxed(&h).center(), crop(&h));
+        hover(&mut h, from);
+        click(&mut h, from);
+        assert_eq!((crop(&h), h.app.ui.right), (before, RightPanel::Crop), "a click changes nothing");
+        h.settle(T);
 
-    let mut h = open(&[cropped(), zoom(12.5)]);
-    hover(&mut h, at);
-    send(&mut h, Input::Wheel);
-    h.step();
-    let from = boxed(&h).center();
-    hover(&mut h, from);
-    click(&mut h, from);
-    click(&mut h, from);
-    h.settle(T);
-    assert_ne!(h.app.ui.right, RightPanel::Crop, "a double-click inside the box applies the crop");
+        let mut h = open(&[mode.clone(), vec![cropped(), zoom(12.5)]].concat());
+        hover(&mut h, at);
+        send(&mut h, Input::Wheel);
+        h.step();
+        let from = boxed(&h).center();
+        hover(&mut h, from);
+        click(&mut h, from);
+        click(&mut h, from);
+        h.settle(T);
+        assert_ne!(h.app.ui.right, RightPanel::Crop, "a double-click inside the box applies the crop");
+    }
 }
 
 /// A new notch while a button is held zooms as before, and a press with the Crop tool closed leaves
 /// the glide running.
 #[test]
 fn only_the_glide_left_over_at_a_press_in_the_crop_tool_is_stopped() {
-    let mut h = open(&[cropped(), zoom(12.5)]);
-    let at = middle_of_canvas(&h);
-    hover(&mut h, at);
-    button(&mut h, at, egui::PointerButton::Primary, true);
-    h.step();
-    let was = photo(&h).size();
-    send(&mut h, Input::Wheel);
-    for _ in 0..24 {
-        h.step();
-    }
-    assert!(photo(&h).width() > was.x + 5.0, "a notch with the button held zooms: {was:?} → {:?}", photo(&h).size());
-    button(&mut h, at, egui::PointerButton::Primary, false);
-    h.settle(T);
-
-    let sizes = |press: bool| {
-        let mut h = open(&[zoom(12.5)]);
-        run(&mut h, "panel.crop", json!({}));
-        assert_ne!(h.app.ui.right, RightPanel::Crop);
+    for mode in modes() {
+        let mut h = open(&[mode.clone(), vec![cropped(), zoom(12.5)]].concat());
+        let at = middle_of_canvas(&h);
         hover(&mut h, at);
+        button(&mut h, at, egui::PointerButton::Primary, true);
+        h.step();
+        let was = photo(&h).size();
         send(&mut h, Input::Wheel);
-        h.step();
-        if press {
-            button(&mut h, at, egui::PointerButton::Primary, true);
+        for _ in 0..24 {
+            h.step();
         }
-        h.step();
-        h.step();
-        h.step();
-        photo(&h).size()
-    };
-    assert!((sizes(true) - sizes(false)).length() < 0.5, "outside the Crop tool a press leaves the zoom as it was");
+        assert!(photo(&h).width() > was.x + 5.0, "a notch with the button held zooms: {was:?} → {:?}", photo(&h).size());
+        button(&mut h, at, egui::PointerButton::Primary, false);
+        h.settle(T);
+
+        let sizes = |press: bool| {
+            let mut h = open(&[mode.clone(), vec![zoom(12.5)]].concat());
+            run(&mut h, "panel.crop", json!({}));
+            assert_ne!(h.app.ui.right, RightPanel::Crop);
+            hover(&mut h, at);
+            send(&mut h, Input::Wheel);
+            h.step();
+            if press {
+                button(&mut h, at, egui::PointerButton::Primary, true);
+            }
+            h.step();
+            h.step();
+            h.step();
+            photo(&h).size()
+        };
+        assert!((sizes(true) - sizes(false)).length() < 0.5, "outside the Crop tool a press leaves the zoom as it was");
+    }
 }
