@@ -706,8 +706,7 @@ fn render_to_dng(s: &mut Session, p: &Value) -> Result<Value> {
     let job = crate::render_dng::prepare(s, p)?;
     let n = job.len();
     let task = (n > 1).then(|| s.activity.start("renderDng", "Rendering to DNG", crate::activity::Cancel::Yes));
-    let write_new = Some(crate::export::write_file_new_durable as crate::export::NewFileWrite);
-    let (done, cancelled) = job.run(&mut |path, bytes| crate::export::write_file_durable(path, bytes), write_new, &mut |i| {
+    let (done, cancelled) = job.run(crate::render_dng::DngWriter::durable(), &mut |i| {
         let Some(t) = &task else { return true };
         t.progress(i as u64, n as u64);
         !t.is_cancelled()
@@ -1318,7 +1317,7 @@ mod tests {
         s.execute("library.import", &json!({"paths": [png.to_string_lossy()]})).unwrap();
         let id = s.catalog.photos().next().unwrap().id;
         let job = crate::render_dng::prepare(&mut s, &json!({"ids": [id.0]})).unwrap();
-        let (done, _) = job.run(&mut crate::export::write_file_durable, Some(rival_then_write), &mut |_| true);
+        let (done, _) = job.run(crate::render_dng::DngWriter::with(rival_then_write), &mut |_| true);
         let path = done[0].result.clone().unwrap();
         assert!(path.ends_with("shot-Rendered-2.dng"), "{path}");
         assert_eq!(std::fs::read(dir.join("shot-Rendered.dng")).unwrap(), b"theirs");
@@ -1330,6 +1329,30 @@ mod tests {
         let id = s.catalog.photos().find(|p| p.file_name.starts_with("nnn")).unwrap().id;
         let r = s.execute("photo.renderToDng", &json!({"ids": [id.0]})).unwrap();
         assert!(r["warnings"].to_string().contains("cut"), "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The command itself writes a DNG as a new file: a name that the look finds free but is taken (a link to nowhere,
+    /// which `exists` can't see and the write can) is left alone, and the DNG takes the next name. This goes through the
+    /// command's own writer, which the test above (a writer handed to the job) does not.
+    #[cfg(unix)]
+    #[test]
+    fn the_render_to_dng_command_never_replaces_what_is_at_the_name() {
+        let dir = scratch("rival-command");
+        let png = dir.join("pier.png");
+        let img = lcc_raster::Rgba8::from_fn(48, 32, |x, y| [(x * 5) as u8, (y * 7) as u8, 90, 255]);
+        std::fs::write(&png, crate::export::encode_image(&img, &crate::export::ExportOptions::default()).unwrap()).unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [png.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        let taken = dir.join("pier-Rendered.dng");
+        let elsewhere = dir.join("elsewhere.dng");
+        std::os::unix::fs::symlink(&elsewhere, &taken).unwrap();
+        let r = s.execute("photo.renderToDng", &json!({"ids": [id.0]})).unwrap();
+        let path = r["copies"][0]["path"].as_str().unwrap();
+        assert!(path.ends_with("pier-Rendered-2.dng"), "{r}");
+        assert!(std::fs::symlink_metadata(&taken).unwrap().file_type().is_symlink() && !elsewhere.exists(), "the link is as it was");
+        assert!(std::fs::metadata(path).is_ok_and(|m| m.len() > 100), "the DNG is at the next name");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

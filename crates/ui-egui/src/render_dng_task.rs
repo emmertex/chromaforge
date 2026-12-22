@@ -18,8 +18,8 @@ pub struct RenderDngTask {
 }
 
 pub fn start(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
-    let write = app.services.write_shared.clone()?;
-    let write_new = app.services.write_new;
+    // (a host with no writer of its own has no disk to write a DNG to)
+    app.services.write_shared.as_ref()?;
     if app.render_dng.is_some() {
         return Some(Err("Render to DNG is already running".into()));
     }
@@ -37,7 +37,8 @@ pub fn start(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
     let (c, d) = (cancel, done.clone());
     let work = move || {
         let run = || {
-            job.run(&mut |path, bytes| write(path, bytes), write_new, &mut |i| {
+            // the same durable writer as the command's: the DNG becomes a library photo as soon as it is written
+            job.run(render_dng::DngWriter::durable(), &mut |i| {
                 d.store(i, Ordering::Relaxed);
                 !c.load(Ordering::Relaxed)
             })

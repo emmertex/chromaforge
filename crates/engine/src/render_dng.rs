@@ -22,6 +22,27 @@ fn bad(msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: COMMAND.into(), msg: msg.into() }
 }
 
+/// How a Render to DNG writes its files: as new files, each synced and read back before it is a library photo
+/// ([`crate::export::write_file_new_durable`]): a DNG that is added to the library the moment it is written can't simply
+/// be rendered again after a crash or a power cut, and one that appears at its name during the render is never replaced.
+/// [`RenderDngJob::run`] takes one, never a missing or a plain writer, and there is one way to make one
+/// ([`Self::durable`]): the command and the desktop app's background task both use it.
+#[derive(Clone, Copy)]
+pub struct DngWriter(NewFileWrite);
+
+impl DngWriter {
+    /// The writer of every Render to DNG.
+    pub fn durable() -> Self {
+        Self(crate::export::write_file_new_durable)
+    }
+
+    /// A stand-in writer, for a test that makes a file appear while the render runs.
+    #[cfg(test)]
+    pub(crate) fn with(write: NewFileWrite) -> Self {
+        Self(write)
+    }
+}
+
 /// The renders of one Render to DNG, set up from the session ([`prepare`]).
 pub struct RenderDngJob {
     /// Per photo: its id, the folder its DNG goes to, its prepared render.
@@ -89,23 +110,19 @@ impl RenderDngJob {
         self.items.is_empty()
     }
 
-    /// Render and write each DNG (never over an existing file: written through `write_new`, which also refuses one
-    /// that appears during the render; `write` is the host's writer, for a host with no new-file writer).
-    /// `progress(done)` is asked before each photo; `false` stops there (cancelled). Returns the outcomes and whether
-    /// it was cancelled.
-    pub fn run(
-        self,
-        write: &mut dyn FnMut(&str, &[u8]) -> std::result::Result<(), String>,
-        write_new: Option<NewFileWrite>,
-        progress: &mut dyn FnMut(usize) -> bool,
-    ) -> (Vec<Rendered>, bool) {
+    /// Render and write each DNG with `writer` ([`DngWriter`]: never over an existing file, also not one that appears
+    /// during the render). `progress(done)` is asked before each photo; `false` stops there (cancelled). Returns the
+    /// outcomes and whether it was cancelled.
+    pub fn run(self, writer: DngWriter, progress: &mut dyn FnMut(usize) -> bool) -> (Vec<Rendered>, bool) {
+        // (every name is written as a new file: this one is only the batch's plain writer, which a Unique run never asks)
+        let mut replace = |path: &str, _: &[u8]| Err(format!("{path}: a rendered DNG is only written as a new file"));
         let mut out = Vec::with_capacity(self.items.len());
         for (i, (original, dir, item)) in self.items.into_iter().enumerate() {
             if !progress(i) {
                 return (out, true);
             }
-            let to = Destination { dir, exact: None, write_new, ..Default::default() };
-            let files = run_batch(vec![item], &self.opts, &to, write, &|path| Path::new(path).exists(), true, &mut |_, _| true);
+            let to = Destination { dir, exact: None, write_new: Some(writer.0), ..Default::default() };
+            let files = run_batch(vec![item], &self.opts, &to, &mut replace, &|path| Path::new(path).exists(), true, &mut |_, _| true);
             let warnings = files.iter().flatten().filter_map(|f| f.get("warnings").and_then(Value::as_array));
             let warnings = warnings.flatten().filter_map(|w| w.as_str().map(str::to_string)).collect();
             let result = files.and_then(|files| {
