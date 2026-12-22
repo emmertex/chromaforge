@@ -103,7 +103,7 @@ fn a_replayed_add_under_an_id_in_use_is_skipped_and_counted() {
     // the library's ops, as they were applied, then the three refusals
     let mut live = |op: Op, c: &mut Catalog| {
         c.apply(op.clone()).unwrap();
-        j.append(&c, &[op]).unwrap();
+        j.append(c, &[op]).unwrap();
     };
     for (i, name) in ["a.jpg", "b.jpg", "c.jpg", "d.jpg", "e.jpg"].into_iter().enumerate() {
         live(Op::AddPhoto { photo: Box::new(photo(i as u64 + 1, name)) }, &mut c);

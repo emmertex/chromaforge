@@ -254,7 +254,7 @@ fn replaying_the_removal_of_a_tested_collection_matches_the_live_apply() {
     let (mut j, mut c, _) = Journal::open(Box::new(m.clone())).unwrap();
     let mut live = |op: Op, c: &mut Catalog| {
         c.apply(op.clone()).unwrap();
-        j.append(&c, &[op]).unwrap();
+        j.append(c, &[op]).unwrap();
     };
     let mut ids = Vec::new();
     for i in 0..3 {

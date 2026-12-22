@@ -1407,7 +1407,7 @@ fn the_facts_of_a_staged_catalog_include_what_only_its_log_holds() {
         let id = p.id.0;
         let op = Op::AddPhoto { photo: Box::new(p) };
         c.apply(op.clone()).unwrap();
-        j.append(&c, &[op]).unwrap();
+        j.append(c, &[op]).unwrap();
         id
     };
     let folded = add(&mut j, &mut c, 0);

@@ -11,7 +11,7 @@
 //! tear before it is dismissed leaves the library closed instead of opening it again for ever.
 
 use egui::{Align2, RichText};
-use lcc_engine::torn::{LeftClosedWhy, TornEnd};
+use lcc_engine::torn::LeftClosedWhy;
 
 use crate::LccApp;
 use crate::i18n::tr;
@@ -58,8 +58,15 @@ pub fn task_stopped(app: &mut LccApp, task: StoppedTask) {
     }
 }
 
+/// Once a frame: take what the engine's reopen left, if it left anything. (The browser build never reopens a library by
+/// itself: it has no folder to open it from.)
+#[cfg(target_arch = "wasm32")]
+pub fn pump(_app: &mut LccApp, _ctx: &egui::Context) {}
+
 /// Once a frame: take what the engine's reopen left, if it left anything.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn pump(app: &mut LccApp, _ctx: &egui::Context) {
+    use lcc_engine::torn::TornEnd;
     let Some(end) = app.session.take_torn_end() else { return };
     crate::restore_ui::library_replaced(app);
     // (what the interface held open was about the old library's records)
@@ -83,6 +90,7 @@ pub fn pump(app: &mut LccApp, _ctx: &egui::Context) {
 
 /// The tasks that hold the old library end: a task that waits for a switch of libraries to finish (`can_switch_library`)
 /// cannot wait for an automatic reopen, and its remaining batches must never be committed into the new library.
+#[cfg(not(target_arch = "wasm32"))]
 fn stop_tasks(app: &mut LccApp) {
     if app.import.take().map(|t| t.stop()).is_some() {
         task_stopped(app, StoppedTask::Import);
@@ -90,7 +98,6 @@ fn stop_tasks(app: &mut LccApp) {
     if app.scan.take().map(|t| t.stop()).is_some() || app.review_pending.take().is_some() {
         task_stopped(app, StoppedTask::FolderScan);
     }
-    #[cfg(not(target_arch = "wasm32"))]
     if crate::lightroom_import::stop_for_reopen(app) {
         task_stopped(app, StoppedTask::LightroomImport);
     }

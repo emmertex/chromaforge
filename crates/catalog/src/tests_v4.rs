@@ -92,7 +92,7 @@ pub(crate) fn fill(j: &mut Journal, c: &mut Catalog, n: u64) {
     for op in &ops {
         c.apply(op.clone()).unwrap();
     }
-    j.append(&c, &ops).unwrap();
+    j.append(c, &ops).unwrap();
 }
 
 fn link(id: PhotoId, remote: &str) -> RemoteIdentity {

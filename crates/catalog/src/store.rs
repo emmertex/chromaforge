@@ -768,7 +768,7 @@ mod tests_sync_dir {
             let id = live.alloc_photo_id();
             let op = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: format!("/p/{}.jpg", id.0) }, "p.jpg", "JPEG", 4, 3, "t")) };
             live.apply(op.clone()).unwrap();
-            j.append(&live, &[op]).unwrap();
+            j.append(live, &[op]).unwrap();
         };
         for _ in 0..5 {
             add(&mut j, &mut live);

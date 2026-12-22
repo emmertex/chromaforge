@@ -1549,7 +1549,7 @@ mod tests_log {
         let p = Photo::new(id, Source::File { path: format!("/p/{}.jpg", id.0) }, "p.jpg", "JPEG", 4, 3, "2026-01-01");
         let op = Op::AddPhoto { photo: Box::new(p) };
         c.apply(op.clone()).unwrap();
-        j.append(&c, &[op]).unwrap();
+        j.append(c, &[op]).unwrap();
         id
     }
 
@@ -1771,7 +1771,7 @@ mod tests_not_durable {
             let p = Photo::new(id, Source::File { path: format!("/p/{i}.jpg") }, "p.jpg", "JPEG", 4, 3, "2026-01-01");
             let op = Op::AddPhoto { photo: Box::new(p) };
             c.apply(op.clone()).unwrap();
-            j.append(&c, &[op]).unwrap();
+            j.append(c, &[op]).unwrap();
         };
         for i in 0..5 {
             add(&mut c, &mut j, i);

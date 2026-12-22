@@ -219,7 +219,7 @@ fn without_a_folder_the_command_fails_typed_and_the_session_stays() {
 /// the app runs by itself in between is not the user's action.
 #[test]
 fn a_second_tear_before_the_notice_is_dismissed_leaves_the_library_closed() {
-    let (_src, lib, mut s) = crate::tests_library_state_files::used_library("torn-second-window");
+    let (_src, lib, mut s) = crate::tests_library_state_files::used_library("torn-second-tear");
     s.set_torn_notice_by_window(true);
     assert!(s.execute_fn("test.tear", tearing).is_err());
     assert_eq!(s.take_torn_end(), Some(TornEnd::Reopened));
