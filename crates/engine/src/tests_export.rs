@@ -3088,3 +3088,29 @@ fn a_waiting_copy_that_must_now_be_read_is_weighed_again() {
     waiting.refresh_privacy(&s);
     assert_eq!(waiting.weight(), size, "read into memory to be checked");
 }
+
+/// A gain map JPEG's XMP segment also takes the container description, so room is kept for it: a caption that would
+/// leave none is left out (and named) rather than failing the export (FX-215).
+#[test]
+fn a_gain_map_jpeg_keeps_room_for_its_container_description() {
+    use lcc_codecs::{encode::JPEG_MAX_XMP, gainmap};
+    let mut s = Session::with_demo();
+    let id = sunset(&mut s);
+    s.execute("develop.hdr", &json!({"enabled": true, "maxEv": 3})).unwrap();
+    let o = ExportOptions::from_json(&json!({"longEdge": 64, "hdr": true}));
+    let set_caption = |s: &mut Session, n: usize| {
+        s.execute("photo.setMeta", &json!({"ids": [id.0], "caption": "x".repeat(n)})).unwrap();
+        let p = s.catalog.photo(id).unwrap();
+        lcc_meta::write_xmp(&crate::export::export_metadata(p, &s.catalog, &o).unwrap(), None).len()
+    };
+    let room = JPEG_MAX_XMP - gainmap::XMP_RESERVE;
+    let around = set_caption(&mut s, 1) - 1;
+    for (caption, kept) in [(room - around, true), (room - around + 1, false)] {
+        assert_eq!(set_caption(&mut s, caption), around + caption, "the packet grows a byte per caption byte");
+        let e = export_photo(&mut s, id, &o, 1).unwrap();
+        let bytes = e.contents().unwrap();
+        assert!(gainmap::is_gain_map_jpeg(&bytes));
+        assert_eq!(lcc_meta::extract(&bytes).caption.map(|c| c.len()), kept.then_some(caption));
+        assert_eq!(e.warnings.iter().any(|w| w.contains("without its caption")), !kept, "{:?}", e.warnings);
+    }
+}

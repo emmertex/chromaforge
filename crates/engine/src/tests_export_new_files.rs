@@ -313,3 +313,48 @@ fn a_new_file_that_cannot_be_removed_again_is_reported() {
         assert_eq!(names(&out), ["IMG_7.jpg"], "no other name was tried");
     }
 }
+
+/// The same for a large Original, which is copied file to file rather than written from memory (#1662): a file that
+/// appears at the destination after the export looked is kept.
+#[test]
+fn a_large_copy_never_replaces_a_file_that_appears_meanwhile() {
+    use crate::export::{Conflict, Destination, export_batch, write_file};
+    use std::cell::Cell;
+    let dir = temp_dir("large-appears-meanwhile");
+    let src = dir.join("src").join("IMG_7.jpg");
+    std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+    std::fs::write(&src, jpeg()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    // (past the size an Original is copied file to file from, sparse)
+    let len = 40u64 << 20;
+    std::fs::OpenOptions::new().write(true).open(&src).unwrap().set_len(len).unwrap();
+    for conflict in [Conflict::Unique, Conflict::Skip] {
+        let out = dir.join(format!("{conflict:?}"));
+        let o = ExportOptions { conflict, format: ExportFormat::Original, ..Default::default() };
+        let to = Destination::on_disk(out.to_string_lossy().into(), None);
+        let planted = Cell::new(false);
+        let exists = |p: &str| {
+            let path = std::path::Path::new(p);
+            if !planted.get() && path.extension().is_some_and(|x| x == "jpg") {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, b"theirs").unwrap();
+                planted.set(true);
+                return false;
+            }
+            path.exists()
+        };
+        let files = export_batch(&mut s, &[id], &o, &to, &mut write_file, &exists).unwrap();
+        assert!(planted.get(), "{conflict:?}: a file appeared");
+        assert_eq!(std::fs::read(out.join("IMG_7.jpg")).unwrap(), b"theirs", "{conflict:?}: the file that appeared is kept");
+        if conflict == Conflict::Skip {
+            assert!(files[0]["skipped"].is_string(), "{files:?}");
+            assert_eq!(names(&out), ["IMG_7.jpg"]);
+        } else {
+            assert!(files[0]["path"].as_str().is_some_and(|p| p.ends_with("IMG_7-2.jpg")), "{files:?}");
+            assert_eq!(std::fs::metadata(out.join("IMG_7-2.jpg")).unwrap().len(), len, "ours is the whole file");
+            assert_eq!(names(&out), ["IMG_7-2.jpg", "IMG_7-2.xmp", "IMG_7.jpg"], "no temp file left");
+        }
+    }
+}

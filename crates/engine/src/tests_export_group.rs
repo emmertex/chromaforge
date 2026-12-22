@@ -278,3 +278,47 @@ fn a_run_never_replaces_its_own_file_under_a_full_case_fold() {
     assert!(second.ends_with("STRASSE-2.jpg"), "{second}");
     assert_eq!(std::fs::read(out.join("stra\u{df}e.jpg")).unwrap(), std::fs::read(&paths[0]).unwrap());
 }
+
+/// Overwrite moving past another program's sidecar also moves past the name of a catalogued original whose file is
+/// gone (FX-185), rather than failing on it.
+#[test]
+fn replacing_files_numbers_past_a_missing_originals_name() {
+    let (mut s, id, dir, _) = library("group-claimed");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("IMG_1.NEF"), b"their raw").unwrap();
+    std::fs::write(out.join("IMG_1.xmp"), b"their edits").unwrap();
+    let missing = out.join("IMG_1-2.jpg");
+    std::fs::write(&missing, jpeg(200)).unwrap();
+    s.execute("library.import", &json!({"paths": [missing.to_string_lossy()]})).unwrap();
+    std::fs::remove_file(&missing).unwrap();
+    let o = ExportOptions { format: ExportFormat::Original, naming: "IMG_1".into(), conflict: Conflict::Overwrite, ..Default::default() };
+    let to = Destination::on_disk(out.to_string_lossy().into(), None);
+    let done = export_batch_outcome(&mut s, &[id], &o, &to, &mut write_file, &|p| std::path::Path::new(p).exists()).unwrap();
+    assert!(done.files[0]["path"].as_str().is_some_and(|p| p.ends_with("IMG_1-3.jpg")), "{:?}", done.files);
+    assert_eq!(names(&out), ["IMG_1-3.jpg", "IMG_1-3.xmp", "IMG_1.NEF", "IMG_1.xmp"]);
+}
+
+/// [`Destination::restores`] lets an export write a missing original again, and no other: while the file is there (it
+/// came back before the export wrote) it is protected as every original is.
+#[test]
+fn an_export_restores_only_an_original_that_is_missing() {
+    let (mut s, first, dir, src) = library("group-restores");
+    let other = dir.join("other").join("IMG_8.jpg");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&other, jpeg(200)).unwrap();
+    s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+    let second = s.catalog.photos().map(|p| p.id).find(|i| *i != first).expect("a second photo");
+    let folder = dir.join("src").to_string_lossy().into_owned();
+    let to = Destination { dir: folder.clone(), restores: vec![format!("{folder}/IMG_7.jpg")], ..Default::default() };
+    let o = ExportOptions { naming: "IMG_7".into(), conflict: Conflict::Overwrite, ..Default::default() };
+    let run = |s: &mut Session| export_batch_outcome(s, &[second], &o, &to, &mut write_file, &|p| std::path::Path::new(p).exists()).unwrap();
+    let original = std::fs::read(&src).unwrap();
+    let refused = run(&mut s);
+    assert!(refused.files[0]["error"].as_str().is_some_and(|e| e.contains("original")), "{:?}", refused.files);
+    assert_eq!(std::fs::read(&src).unwrap(), original, "the original that is there is untouched");
+    std::fs::remove_file(&src).unwrap();
+    let restored = run(&mut s);
+    assert!(restored.files[0]["path"].as_str().is_some_and(|p| p.ends_with("IMG_7.jpg")), "{:?}", restored.files);
+    assert!(std::fs::read(&src).unwrap().starts_with(&[0xff, 0xd8]));
+}

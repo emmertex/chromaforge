@@ -324,3 +324,175 @@ fn a_withheld_leading_tag_leaves_no_separator_in_front() {
     p.meta.title.clear();
     assert_eq!(named(&p, MetadataPolicy::All, "{title}-{seq}"), "-001.jpg");
 }
+
+/// Set or clear the library's position for `id`, as the map does (clearing one marks it removed).
+fn set_position(s: &mut Session, id: lcc_catalog::PhotoId, position: Option<(f64, f64)>) {
+    let mut meta = s.catalog.photo(id).unwrap().meta.clone();
+    meta.gps = position;
+    s.catalog.apply(lcc_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
+}
+
+/// The library held a position for `id` and then cleared it.
+fn clear_position(s: &mut Session, id: lcc_catalog::PhotoId) {
+    set_position(s, id, Some(HOME));
+    set_position(s, id, None);
+    assert!(s.catalog.photo(id).unwrap().meta.gps_removed.is_some(), "the position counts as removed");
+}
+
+/// Grow the imported original past the size an Original is copied file to file from, keeping what it holds.
+fn grow_past_copy_size(dir: &std::path::Path, file: &str) {
+    std::fs::OpenOptions::new().write(true).open(dir.join(file)).unwrap().set_len(40 << 20).unwrap();
+}
+
+/// A position cleared in the library stops a clip's original too, also for an export that was waiting when it was
+/// cleared: the movie still holds it, and no later check reads a movie's location.
+#[test]
+fn a_cleared_position_stops_a_clips_original_from_being_copied() {
+    let dir = temp_dir("privacy-video-cleared");
+    let clip = dir.join("clip.mp4");
+    lcc_video::test_util::write_clip(&clip, 64, 48, 10, |_| 120, &[("©xyz", "+48.8584+002.2945/")]);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [clip.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    set_position(&mut s, id, Some(HOME));
+    let e = export_photo(&mut s, id, &original(), 1).unwrap();
+    assert!(e.contents().unwrap().windows(9).any(|w| w == b"+48.8584+"), "with its position it is copied");
+    let mut waiting = prepare_export(&mut s, id, &original(), 1).unwrap();
+    set_position(&mut s, id, None);
+    let err = export_photo(&mut s, id, &original(), 1).err().expect("refused");
+    assert!(err.contains("video clip") && err.contains("can't remove the location"), "{err}");
+    waiting.refresh_privacy(&s);
+    let err = waiting.run().err().expect("a waiting export too");
+    assert!(err.contains("video clip"), "{err}");
+}
+
+/// FX-243: a position cleared while an Original waited its turn is not copied with it.
+#[test]
+fn a_waiting_original_takes_a_position_cleared_while_it_waited() {
+    let (mut s, id, _dir) = library_of("a.jpg", &jpeg_of(Some(gps(HOME.0, HOME.1)), &[]), "privacy-waiting-cleared");
+    assert!(s.catalog.photo(id).unwrap().meta.gps.is_some(), "the position was imported");
+    let mut waiting = prepare_export(&mut s, id, &original(), 1).unwrap();
+    set_position(&mut s, id, None);
+    waiting.refresh_privacy(&s);
+    let err = waiting.run().err().expect("refused");
+    assert!(err.contains("cleared in the library"), "{err}");
+}
+
+/// FX-243: the sidecar of a waiting Original leaves out a keyword set not to export while it waited.
+#[test]
+fn a_waiting_originals_sidecar_leaves_out_a_keyword_withheld_while_it_waited() {
+    let meta = lcc_meta::Metadata { keywords: vec!["harbour".into(), "secret".into()], ..Default::default() };
+    let (mut s, id, _dir) = library_of("a.jpg", &jpeg_of(None, &[lcc_meta::write_xmp(&meta, None)]), "privacy-waiting-sidecar");
+    let keywords = |e: crate::export::Exported| {
+        assert_eq!(e.sidecars.len(), 1);
+        lcc_meta::parse_xmp(std::str::from_utf8(&e.sidecars[0].1).unwrap()).unwrap().metadata.keywords
+    };
+    let mut waiting = prepare_export(&mut s, id, &original(), 1).unwrap();
+    let as_queued = prepare_export(&mut s, id, &original(), 1).unwrap();
+    s.execute("keyword.edit", &json!({"keyword": "secret", "includeOnExport": false})).unwrap();
+    waiting.refresh_privacy(&s);
+    assert_eq!(keywords(waiting.run().unwrap()), ["harbour"]);
+    assert!(keywords(as_queued.run().unwrap()).iter().any(|k| k == "secret"), "the fixture's sidecar holds it without the refresh");
+}
+
+/// A large Original is copied file to file only when nothing in it has to be checked: with a position cleared in the
+/// library it is read, and the position it still holds refuses it (#1662).
+#[test]
+fn a_large_original_with_a_cleared_position_is_still_checked() {
+    let (mut s, id, dir) = library_of("a.jpg", &jpeg_of(Some(gps(HOME.0, HOME.1)), &[]), "privacy-large-cleared");
+    grow_past_copy_size(&dir, "a.jpg");
+    let e = export_photo(&mut s, id, &original(), 1).unwrap();
+    assert!(matches!(e.body, crate::export::ExportedBody::Copy { .. }), "nothing to check: copied file to file");
+    set_position(&mut s, id, None);
+    let err = export_photo(&mut s, id, &original(), 1).err().expect("refused");
+    assert!(err.contains("cleared in the library"), "{err}");
+}
+
+/// The same with a private place in the library: a large Original taken inside it, moved elsewhere in the library, is
+/// read and refused.
+#[test]
+fn a_large_original_taken_in_a_private_place_is_still_checked() {
+    let (mut s, id, dir) = library_of("a.jpg", &jpeg_of(Some(gps(HOME.0, HOME.1)), &[]), "privacy-large-private");
+    grow_past_copy_size(&dir, "a.jpg");
+    move_away(&mut s, id);
+    let e = export_photo(&mut s, id, &original(), 1).unwrap();
+    assert!(matches!(e.body, crate::export::ExportedBody::Copy { .. }), "no private place: copied file to file");
+    private_home(&mut s);
+    let err = export_photo(&mut s, id, &original(), 1).err().expect("refused");
+    assert!(err.contains("can't remove the location"), "{err}");
+}
+
+/// A position that only the walk over the file's raw XMP finds, so that no metadata reader reports one, still refuses
+/// the copy after the library's position was cleared: one in a second packet, and one whose value doesn't parse.
+#[test]
+fn a_cleared_position_is_looked_for_in_every_xmp_packet() {
+    let city = lcc_meta::write_xmp(&lcc_meta::Metadata { city: Some("Wellington".into()), ..Default::default() }, None);
+    let unreadable = r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:GPSLatitude="45,60N" exif:GPSLongitude="7,0E"/></rdf:RDF>"#;
+    for (case, bytes) in
+        [("second packet", jpeg_of(None, &[city.clone(), packet_at(HOME.0, HOME.1)])), ("unreadable value", jpeg_of(None, &[unreadable.into()]))]
+    {
+        assert!(lcc_meta::try_extract(&bytes).unwrap().gps.is_none(), "{case}: no metadata reader reports a position");
+        let (mut s, id, _dir) = library_of("a.jpg", &bytes, "privacy-cleared-packets");
+        assert!(export_photo(&mut s, id, &original(), 1).is_ok(), "{case}: nothing cleared: copied");
+        clear_position(&mut s, id);
+        let err = export_photo(&mut s, id, &original(), 1).err().unwrap_or_else(|| panic!("{case}: refused"));
+        assert!(err.contains("cleared in the library"), "{case}: {err}");
+    }
+}
+
+/// A PNG with an XMP chunk holding `packet` after its end chunk, where the chunk walk doesn't go.
+fn png_with_xmp_after_its_end(packet: &str) -> Vec<u8> {
+    let img = lcc_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 9) as u8, (y * 11) as u8, 90, 255]);
+    let mut png = crate::export::encode_image(&img, &ExportOptions { format: ExportFormat::Png, ..Default::default() }).unwrap();
+    // keyword, compression flag and method, language, translated keyword, then the text
+    let mut data = b"XML:com.adobe.xmp\0\0\0\0\0".to_vec();
+    data.extend(packet.as_bytes());
+    png.extend((data.len() as u32).to_be_bytes());
+    png.extend(b"iTXt");
+    png.extend(data);
+    png.extend([0u8; 4]);
+    png
+}
+
+/// A file whose chunks can't all be walked may hold a location where the walk doesn't go: its copy is refused, both
+/// under Remove Location and after the position was cleared.
+#[test]
+fn an_original_whose_chunks_cannot_all_be_walked_is_refused() {
+    let bytes = png_with_xmp_after_its_end(&packet_at(HOME.0, HOME.1));
+    assert!(lcc_meta::embedded(&bytes).chunk_walk_incomplete && !lcc_meta::extract(&bytes).has_location(), "the walk misses it");
+    let (mut s, id, _dir) = library_of("a.png", &bytes, "privacy-chunks");
+    assert!(export_photo(&mut s, id, &original(), 1).is_ok(), "nothing to remove: copied");
+    let remove = export_photo(&mut s, id, &ExportOptions { remove_location: true, ..original() }, 1).err().expect("refused");
+    assert!(remove.contains("chunk stream is incomplete"), "{remove}");
+    clear_position(&mut s, id);
+    let cleared = export_photo(&mut s, id, &original(), 1).err().expect("refused");
+    assert!(cleared.contains("chunk stream is incomplete"), "{cleared}");
+}
+
+/// A JPEG whose XMP packet holds `fields` fields under one long-named property: their flattened keys repeat that name.
+fn jpeg_with_long_property_paths(fields: usize) -> Vec<u8> {
+    let parent = format!("x:{}", "p".repeat(20_000));
+    let children: String = (0..fields).map(|i| format!("<x:f{i}>v</x:f{i}>")).collect();
+    let packet = format!(
+        r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:x="urn:example"><rdf:Description><{parent} rdf:parseType="Resource">{children}</{parent}></rdf:Description></rdf:RDF>"#
+    );
+    jpeg_of(None, &[packet])
+}
+
+/// An XMP packet with more properties than are read can't be shown to hold no location: the copy is refused.
+#[test]
+fn an_original_whose_xmp_properties_were_not_all_read_is_refused() {
+    let truncated = |bytes: &[u8]| lcc_meta::parse_xmp(lcc_meta::embedded(bytes).xmp.as_deref().unwrap()).unwrap().properties_truncated;
+    let (few, many) = (jpeg_with_long_property_paths(2), jpeg_with_long_property_paths(100));
+    assert!(!truncated(&few) && truncated(&many), "the fixtures are on either side of the limit");
+    for (bytes, refused) in [(few, false), (many, true)] {
+        let (mut s, id, _dir) = library_of("a.jpg", &bytes, "privacy-truncated");
+        let check = |r: Result<crate::export::Exported, String>| match r {
+            Ok(e) => assert!(!refused && e.contents().unwrap() == bytes, "copied"),
+            Err(err) => assert!(refused && err.contains("property limit was exceeded"), "{err}"),
+        };
+        check(export_photo(&mut s, id, &ExportOptions { remove_location: true, ..original() }, 1));
+        clear_position(&mut s, id);
+        check(export_photo(&mut s, id, &original(), 1));
+    }
+}
