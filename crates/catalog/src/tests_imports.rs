@@ -762,24 +762,23 @@ fn an_import_id_is_exactly_thirty_two_hex_digits() {
 
 #[test]
 fn a_header_must_hold_a_kind_and_a_phase_that_belong_together() {
-    for (kind, phase, ok) in [
-        (ImportKind::Import, Phase::Masters, true),
-        (ImportKind::Import, Phase::Stacks, true),
-        (ImportKind::Import, Phase::RemoveAlbums, false),
-        (ImportKind::StartOver, Phase::RestorePhotos, true),
-        (ImportKind::StartOver, Phase::Albums, false),
-    ] {
-        let cursor = match phase {
-            Phase::Masters => Cursor::Masters { after: None },
-            Phase::Stacks => Cursor::Stacks { after: None },
-            Phase::RemoveAlbums => Cursor::RemoveAlbums,
-            Phase::RestorePhotos => Cursor::RestorePhotos { chunk: 0, index: 0 },
-            Phase::Albums => Cursor::Albums { after: None },
-            _ => unreachable!(),
-        };
-        assert_eq!(cursor.phase(), phase);
-        let h = ImportHeader { source: String::new(), started: String::new(), ordinal: 0, kind, status: ImportStatus::Running, cursor };
-        assert_eq!(h.is_consistent(), ok, "{kind:?} {phase:?}");
+    let cursors = [
+        Cursor::Masters { after: None },
+        Cursor::Copies { after: None },
+        Cursor::Albums { after: None },
+        Cursor::Stacks { after: None },
+        Cursor::RemoveAlbums,
+        Cursor::StripAlbums { after: None },
+        Cursor::RemovePhotos { chunk: 0, row: 0 },
+        Cursor::RestorePhotos { chunk: 0, index: 0 },
+    ];
+    for (n, cursor) in cursors.into_iter().enumerate() {
+        for kind in [ImportKind::Import, ImportKind::StartOver] {
+            let want = (n < 4) == (kind == ImportKind::Import);
+            let h = ImportHeader { source: String::new(), started: String::new(), ordinal: 0, kind, status: ImportStatus::Running, cursor };
+            assert_eq!(h.is_consistent(), want, "{kind:?} {:?}", cursor.phase());
+            assert_eq!(cursor.phase().kind() == kind, want);
+        }
     }
 }
 

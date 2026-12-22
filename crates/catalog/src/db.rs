@@ -2337,19 +2337,21 @@ mod tests_store {
     }
 
     fn import_op(id: u128) -> Op {
+        Op::ImportChunk { chunk: Box::new(import_chunk(id)) }
+    }
+
+    fn import_chunk(id: u128) -> crate::imports::ImportChunk {
         use crate::imports::*;
         let row = PhotoRow { identity: "/p/1".into(), source_id: 1, photo: Some(PhotoId(1)), added: true, skipped: false, fp: Some(u64::MAX) };
         let line = ExceptionLine { kind: ExceptionKind::ApplyRejected, source_id: 2, name: "b".into(), reason: "no".into() };
-        Op::ImportChunk {
-            chunk: Box::new(ImportChunk {
-                import: ImportId(id),
-                begin: Some(ImportBegin { source: "s".into(), started: "t".into() }),
-                kind: ImportKind::Import,
-                cursor: Cursor::Masters { after: Some(1) },
-                rows: ChunkRows { photos: vec![row], ..Default::default() },
-                before: BeforeChunk { groups: vec![BeforeGroup { photos: vec![PhotoId(1)], packed: Packed(vec![0, 127, 255]) }], albums: vec![] },
-                exceptions: ExceptionChunk { lines: vec![line], ..Default::default() },
-            }),
+        ImportChunk {
+            import: ImportId(id),
+            begin: Some(ImportBegin { source: "s".into(), started: "t".into() }),
+            kind: ImportKind::Import,
+            cursor: Cursor::Masters { after: Some(1) },
+            rows: ChunkRows { photos: vec![row], ..Default::default() },
+            before: BeforeChunk { groups: vec![BeforeGroup { photos: vec![PhotoId(1)], packed: Packed(vec![0, 127, 255]) }], albums: vec![] },
+            exceptions: ExceptionChunk { lines: vec![line], ..Default::default() },
         }
     }
 
@@ -2611,9 +2613,7 @@ mod tests_store {
                 "an import's chunk",
                 Box::new(|c: &mut Catalog| {
                     let id = *c.imports.keys().next().unwrap();
-                    let Op::ImportChunk { chunk } = import_op(id.0) else { unreachable!() };
-                    let mut more = *chunk;
-                    more.begin = None;
+                    let more = crate::imports::ImportChunk { begin: None, ..import_chunk(id.0) };
                     c.apply(Op::ImportChunk { chunk: Box::new(more) }).unwrap();
                 }),
             ),
