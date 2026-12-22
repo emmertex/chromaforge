@@ -322,3 +322,38 @@ fn an_export_restores_only_an_original_that_is_missing() {
     assert!(restored.files[0]["path"].as_str().is_some_and(|p| p.ends_with("IMG_7.jpg")), "{:?}", restored.files);
     assert!(std::fs::read(&src).unwrap().starts_with(&[0xff, 0xd8]));
 }
+
+/// The one helper that makes a written file's folder: a missing folder (and its missing parents) is made, an existing one
+/// is left with what is in it, a file where a folder should be is an error naming it, and a path with no folder part
+/// (a bare name, the root) needs none and is no error.
+#[test]
+fn the_parent_folder_of_a_file_to_write_is_made_by_one_helper() {
+    use crate::export::ensure_parent;
+    let dir = temp_dir("ensure-parent");
+    let deep = dir.join("a").join("b").join("c.jpg");
+    ensure_parent(&deep).unwrap();
+    assert!(dir.join("a").join("b").is_dir() && !deep.exists(), "the folder, not the file");
+    std::fs::write(dir.join("a").join("b").join("keep.txt"), b"mine").unwrap();
+    ensure_parent(&deep).unwrap();
+    assert_eq!(std::fs::read(dir.join("a").join("b").join("keep.txt")).unwrap(), b"mine", "an existing folder is left as it is");
+    // a file stands where the folder should be
+    std::fs::write(dir.join("blocked"), b"a file").unwrap();
+    let err = ensure_parent(&dir.join("blocked").join("x.jpg")).unwrap_err();
+    assert!(err.contains("blocked"), "{err}");
+    assert_eq!(std::fs::read(dir.join("blocked")).unwrap(), b"a file");
+    // no folder part
+    ensure_parent(std::path::Path::new("x.jpg")).unwrap();
+    ensure_parent(std::path::Path::new("")).unwrap();
+    ensure_parent(std::path::Path::new("/")).unwrap();
+    // every writer uses it: a file written to a folder that is not there makes the folder, and one blocked says so
+    let bytes = jpeg(5);
+    write_file(&dir.join("w").join("x.jpg").to_string_lossy(), &bytes).unwrap();
+    assert!(dir.join("w").join("x.jpg").is_file());
+    assert!(crate::export::write_file_new(&dir.join("blocked").join("y.jpg").to_string_lossy(), &bytes).unwrap_err().contains("blocked"));
+    assert!(crate::export::write_file(&dir.join("blocked").join("y.jpg").to_string_lossy(), &bytes).unwrap_err().contains("blocked"));
+    let src = dir.join("w").join("x.jpg");
+    let copy = |to: &std::path::Path| crate::export::copy_file(&src, bytes.len() as u64, &to.to_string_lossy(), false, &|| false);
+    copy(&dir.join("made").join("z.jpg")).unwrap();
+    assert!(dir.join("made").join("z.jpg").is_file());
+    assert!(copy(&dir.join("blocked").join("z.jpg")).unwrap_err().contains("blocked"));
+}

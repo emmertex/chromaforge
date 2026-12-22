@@ -97,9 +97,7 @@ impl TempFile {
     /// [`crate::export::copy_file`] makes it, which `stop()` cancels.
     pub fn move_to(&self, dest: &str, stop: &dyn Fn() -> bool) -> Result<(), String> {
         let d = Path::new(dest);
-        if let Some(dir) = d.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
+        crate::export::ensure_parent(d)?;
         if std::fs::rename(&self.0, d).is_ok() {
             return Ok(());
         }
@@ -111,9 +109,7 @@ impl TempFile {
     /// name is taken (the movie stays here).
     pub fn move_new_to(&self, dest: &str, stop: &dyn Fn() -> bool) -> Result<bool, String> {
         let d = Path::new(dest);
-        if let Some(dir) = d.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
+        crate::export::ensure_parent(d)?;
         // same volume: a hard link or a placeholder renamed over (the temp name then goes)
         match lcc_catalog::safe_file::publish_new(&self.0, d) {
             Ok(()) => {

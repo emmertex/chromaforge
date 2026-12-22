@@ -119,6 +119,16 @@ fn size_changed(len: u64, got: u64, at_end: bool) -> Option<&'static str> {
     }
 }
 
+/// The folder of `path`, made (with its parents) if it is not there: the one place a writer makes the folder of a file
+/// it is about to write. A path with no folder part (a bare file name, the root) needs none. A folder that can't be
+/// made (a file stands where a folder should, no permission) is an error naming the folder.
+pub(crate) fn ensure_parent(path: &std::path::Path) -> Result<(), String> {
+    match path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        Some(dir) => std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display())),
+        None => Ok(()),
+    }
+}
+
 /// Copy the `len`-byte file `src` to `dest` (its folder made if needed) as the byte writers write ([`write_file`], or
 /// with `new` [`write_file_new`]), for a file too large to hold in memory (a large Original, a movie from another
 /// volume). It is staged under a temp name nothing else has, so a failure leaves `dest` as it was; a link at `dest` is
@@ -128,9 +138,7 @@ fn size_changed(len: u64, got: u64, at_end: bool) -> Option<&'static str> {
 pub(crate) fn copy_file(src: &std::path::Path, len: u64, dest: &str, new: bool, stop: &dyn Fn() -> bool) -> Result<bool, String> {
     use lcc_catalog::safe_file::{write_atomic_nosync_with, write_new_nosync_with};
     let d = std::path::Path::new(dest);
-    if let Some(dir) = d.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
+    ensure_parent(d)?;
     let mut fill = |w: &mut dyn std::io::Write| pour(src, len, w, stop);
     let done = if new { write_new_nosync_with(d, &mut fill) } else { write_atomic_nosync_with(d, &mut fill) };
     match done {
@@ -5179,9 +5187,7 @@ pub fn write_file_new(path: &str, bytes: &[u8]) -> Result<bool, String> {
 
 fn write_new_with(path: &str, bytes: &[u8], write: fn(&std::path::Path, &[u8]) -> std::io::Result<()>) -> Result<bool, String> {
     let p = std::path::Path::new(path);
-    if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
+    ensure_parent(p)?;
     match write(p, bytes) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -5192,9 +5198,7 @@ fn write_new_with(path: &str, bytes: &[u8], write: fn(&std::path::Path, &[u8]) -
 fn write_with(path: &str, bytes: &[u8], durable: bool) -> Result<(), String> {
     use lcc_catalog::safe_file::{write_atomic, write_atomic_nosync};
     let p = std::path::Path::new(path);
-    if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
+    ensure_parent(p)?;
     if durable { write_atomic(p, bytes) } else { write_atomic_nosync(p, bytes) }.map_err(|e| format!("{path}: {e}"))
 }
 
