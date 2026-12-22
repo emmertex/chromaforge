@@ -236,7 +236,7 @@ fn export_tool_forwards_its_advertised_options() {
 fn export_tool_forwards_jpeg_xl_options() {
     for (lossless, effort, progressive) in [(true, "fast", true), (false, "normal", false)] {
         for id in [None, Some(17)] {
-            let params = json!({"path": "out.jxl", "format": "jxl", "jxlLossless": lossless, "jxlEffort": effort, "jxlProgressive": progressive});
+            let params = json!({"path": "out.jxl", "format": "jxl", "jxlLossless": lossless, "jxlEffort": effort, "jxlProgressive": progressive, "longEdge": 0});
             let mut args = params.clone();
             if let Some(id) = id {
                 args["id"] = json!(id);
@@ -258,7 +258,7 @@ fn export_tool_forwards_jpeg_xl_options() {
 /// `metadata: "custom"`.
 #[test]
 fn export_tool_forwards_a_custom_metadata_selection() {
-    let params = json!({"path": "out.jpg", "metadata": "custom", "metadataFields": ["copyright", "gps"]});
+    let params = json!({"path": "out.jpg", "metadata": "custom", "metadataFields": ["copyright", "gps"], "longEdge": 0});
     let mut b = Recorder(vec![]);
     let result = call_tool(&mut b, "export", &params);
     assert!(!result.is_error, "{result:?}");
@@ -956,4 +956,69 @@ fn a_typed_error_reaches_the_tool_result() {
     assert_eq!(r["results"][0]["errorKind"], "cancelled");
     assert!(r["results"][0].get("errorData").is_none(), "{r}");
     assert!(r["results"][1].get("errorKind").is_none(), "{r}");
+}
+
+/// The `export` tool hands `app.export` every argument its schema offers (WebP lossless, the video options and the
+/// EXR primaries were dropped on the way).
+#[test]
+fn the_export_tool_passes_every_export_argument_on() {
+    let keys = lcc_engine::export::OPTION_PARAMS.iter().chain(lcc_engine::export::TARGET_PARAMS).filter(|k| **k != "id");
+    let args: serde_json::Map<String, Value> = keys.map(|k| (k.to_string(), json!(format!("value of {k}")))).collect();
+    let mut b = Recorder(vec![]);
+    let r = call_tool(&mut b, "export", &Value::Object(args.clone()));
+    assert!(!r.is_error, "{r:?}");
+    let sent = &b.0.iter().find(|(_, p)| p["command"] == "app.export").expect("exported").1["params"];
+    assert_eq!(sent, &Value::Object(args));
+}
+
+/// The documented size (long edge 3000) is in what the `export` tool sends, so a running app writes it too; a size of
+/// the call's or the preset's own is kept.
+#[test]
+fn the_export_tool_applies_its_default_size_on_every_backend() {
+    struct Presets(Vec<Value>);
+    impl Backend for Presets {
+        fn call(&mut self, _: &str, params: Value) -> Result<Value, String> {
+            match params["command"].as_str() {
+                Some("export.presets") => Ok(json!([{"name": "Sized", "params": {"longEdge": 0}}, {"name": "Unsized", "params": {"format": "png"}},
+                    {"name": "Raw", "params": {"format": "dng"}}])),
+                _ => {
+                    self.0.push(params["params"].clone());
+                    Ok(json!({}))
+                }
+            }
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "presets".into()
+        }
+    }
+    let sent = |args: Value| {
+        let mut b = Presets(vec![]);
+        let r = call_tool(&mut b, "export", &args);
+        assert!(!r.is_error, "{r:?}");
+        b.0.pop().expect("exported")
+    };
+    assert_eq!(sent(json!({"path": "a.png"}))["longEdge"], 3000);
+    assert_eq!(sent(json!({"path": "a.png", "longEdge": null}))["longEdge"], 3000);
+    assert_eq!(sent(json!({"path": "a.png", "longEdge": 0}))["longEdge"], 0);
+    for size in ["shortEdge", "width", "height", "megapixels", "percent", "resize"] {
+        let p = sent(json!({"path": "a.png", size: 5}));
+        assert!(p.get("longEdge").is_none(), "{size}: {p}");
+    }
+    assert!(sent(json!({"dir": "d", "preset": "sized"})).get("longEdge").is_none());
+    assert_eq!(sent(json!({"dir": "d", "preset": "Unsized"}))["longEdge"], 3000);
+    assert!(sent(json!({"dir": "d", "preset": "Nowhere"})).get("longEdge").is_none());
+    // a copy of the original, or a DNG, is not resized unless a size is asked for
+    for args in [
+        json!({"dir": "d", "format": "original"}),
+        json!({"dir": "d", "format": "dng"}),
+        json!({"path": "a.DNG"}),
+        json!({"dir": "d", "preset": "Raw"}),
+    ] {
+        assert!(sent(args.clone()).get("longEdge").is_none(), "{args}");
+    }
+    assert_eq!(sent(json!({"dir": "d", "preset": "Raw", "format": "jpeg"}))["longEdge"], 3000, "the call's format wins");
+    assert_eq!(sent(json!({"path": "a.dng", "format": "png"}))["longEdge"], 3000);
 }

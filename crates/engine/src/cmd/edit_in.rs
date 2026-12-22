@@ -449,29 +449,86 @@ fn unique_path_group(dir: &str, stem: &str, exts: &[&str]) -> Result<PathBuf> {
 
 /// [`unique_path_group`] trying the numbers below `below` only.
 fn unique_path_below(dir: &str, stem: &str, exts: &[&str], below: u32) -> Result<PathBuf> {
-    use lcc_catalog::safe_file::{first_free_numbered_below, split_extension};
-    let d = Path::new(dir);
+    copy_names(dir, stem, exts, below)
+        .find(|p| !is_there(p))
+        .ok_or_else(|| bad("photo.editIn", format!("no free file name for {stem}.{} in {dir}", exts.first().copied().unwrap_or_default())))
+}
+
+/// Whether something has the name `path`: a file, a folder, or a link to nowhere.
+fn is_there(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// The names a copy may take, in order: `dir/stem.ext`, `stem-2.ext`, … (numbers below `below`), leaving out those at
+/// which a sidecar (`exts[1..]`) is taken. Whether the file's own name is free is for the caller, or the write, to say.
+fn copy_names<'a>(dir: &'a str, stem: &'a str, exts: &'a [&'a str], below: u32) -> impl Iterator<Item = PathBuf> + 'a {
+    use lcc_catalog::safe_file::{numbered_name, split_extension};
     let first = exts.first().copied().unwrap_or_default();
-    // whether the file `name` (`stem.first`, `stem-N.first`) or a sidecar named for it is there
-    let taken = |name: &str| {
-        let sidecar_stem = split_extension(name).0;
-        d.join(name).exists() || exts.iter().skip(1).any(|x| d.join(format!("{sidecar_stem}.{x}")).exists())
-    };
-    let plain = format!("{stem}.{first}");
-    if !taken(&plain) {
-        return Ok(d.join(plain));
+    std::iter::once(format!("{stem}.{first}")).chain((2..below).map(move |n| numbered_name(stem, Some(first), n))).filter_map(move |name| {
+        let sidecar_stem = split_extension(&name).0;
+        let free = !exts.iter().skip(1).any(|x| is_there(&Path::new(dir).join(format!("{sidecar_stem}.{x}"))));
+        free.then(|| Path::new(dir).join(&name))
+    })
+}
+
+/// Write `bytes` as a new file, synced, under the first free name of [`copy_names`] → its path. Never over a file that
+/// is there, also not one that appeared under the name picked while the copy was rendering.
+fn write_new_copy(dir: &str, stem: &str, exts: &[&str], bytes: &[u8], cmd: &str) -> Result<PathBuf> {
+    if !dir.is_empty() {
+        std::fs::create_dir_all(dir).map_err(|e| bad(cmd, format!("{dir}: {e}")))?;
     }
-    first_free_numbered_below(stem, Some(first), 2, below, |n| !taken(n))
-        .map(|n| d.join(n))
-        .ok_or_else(|| bad("photo.editIn", format!("no free file name for {stem}.{first} in {dir}")))
+    lcc_catalog::safe_file::write_new_unique(&mut copy_names(dir, stem, exts, lcc_catalog::safe_file::NUMBERED_NAME_TRIES), bytes)
+        .map_err(|e| bad(cmd, format!("{}: {e}", Path::new(dir).join(format!("{stem}.{}", exts.first().copied().unwrap_or_default())).display())))
+}
+
+/// How many names an OpenEXR copy tries when another program keeps taking its sidecar's name.
+const SIDECAR_TRIES: usize = 8;
+
+/// [`write_new_copy`] of an OpenEXR and its XMP sidecar (`xmp`, when there is one), both new files of one stem: a
+/// sidecar name taken meanwhile moves the pair to the next name, and a failed sidecar leaves neither.
+fn write_new_with_xmp(dir: &str, stem: &str, bytes: &[u8], xmp: &dyn Fn(&Path) -> Option<String>, cmd: &str) -> Result<PathBuf> {
+    for _ in 0..SIDECAR_TRIES {
+        let dest = write_new_copy(dir, stem, &["exr", "xmp"], bytes, cmd)?;
+        let Some(x) = xmp(&dest).filter(|x| !x.is_empty()) else { return Ok(dest) };
+        let sidecar = dest.with_extension("xmp");
+        let Err(e) = lcc_catalog::safe_file::write_new(&sidecar, x.as_bytes()) else { return Ok(dest) };
+        // (the file just created, not one that was there)
+        std::fs::remove_file(&dest).map_err(|r| bad(cmd, format!("{}: {e}; {} could not be removed: {r}", sidecar.display(), dest.display())))?;
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(bad(cmd, format!("{}: {e}", sidecar.display())));
+        }
+    }
+    Err(bad(cmd, format!("no free file name for {stem}.exr and its .xmp in {dir}")))
+}
+
+/// [`crate::export::write_file_new`], synced to disk: the no-replace writer for a file that becomes a library photo
+/// (the export placer calls it for an Edit In copy). `Ok(false)` when the name is taken.
+pub(crate) fn write_file_new_durable(path: &str, bytes: &[u8]) -> std::result::Result<bool, String> {
+    let p = Path::new(path);
+    if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    match lcc_catalog::safe_file::write_new(p, bytes) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(format!("{path}: {e}")),
+    }
 }
 
 /// The file name stem (no extension) of the copy an editor gets of `ph`, from the naming template:
-/// a name every file system takes ([`crate::rename::portable_name`]); `{stem}-Edit` when nothing is left.
+/// a name every file system takes ([`crate::rename::portable_name`], no longer than [`capped_stem`] leaves it);
+/// `{stem}-Edit` when nothing is left.
 pub(crate) fn edit_stem(naming: &str, ph: &lcc_catalog::Photo) -> String {
-    let stem = crate::rename::expand_tokens(naming, ph, 1, 3).replace("{name}", &stem_of(&ph.file_name));
+    // (`{name}` is one of the expansion's tokens: a `{name}` inside a title or caption stays as it is)
+    let stem = crate::rename::expand_tokens(naming, ph, 1, 3);
     let stem = crate::rename::portable_name(&stem, '_');
-    if stem.is_empty() { format!("{}-Edit", crate::rename::portable_name(&stem_of(&ph.file_name), '_')) } else { stem }
+    capped_stem(if stem.is_empty() { format!("{}-Edit", crate::rename::portable_name(&stem_of(&ph.file_name), '_')) } else { stem })
+}
+
+/// `stem` cut to fit a file system's name length with the longest extension a copy takes (four bytes: `tiff`, `webp`)
+/// and what is added after naming ([`crate::rename::cap_stem_bytes`]).
+fn capped_stem(stem: String) -> String {
+    crate::rename::cap_stem_bytes(stem, 4).0
 }
 
 fn stem_of(file_name: &str) -> String {
@@ -590,7 +647,21 @@ struct Rendered16 {
     icc: Option<Vec<u8>>,
 }
 
-fn render16(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, cmd: &str) -> Result<Rendered16> {
+/// [`crate::export::export_photo`] for a copy Edit In makes: what the export reports without failing (a plug-in filter
+/// or Lens Blur skipped, metadata left out) goes to `warnings`, for the command's result.
+fn render_export(
+    s: &mut Session,
+    id: PhotoId,
+    opts: &crate::export::ExportOptions,
+    warnings: &mut Vec<String>,
+    cmd: &str,
+) -> Result<crate::export::Exported> {
+    let mut e = crate::export::export_photo(s, id, opts, 1).map_err(|e| bad(cmd, e))?;
+    warnings.append(&mut e.warnings);
+    Ok(e)
+}
+
+fn render16(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, warnings: &mut Vec<String>, cmd: &str) -> Result<Rendered16> {
     let opts = crate::export::ExportOptions {
         format: crate::export::ExportFormat::Tiff,
         bit_depth: Some(16),
@@ -599,7 +670,7 @@ fn render16(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, cmd:
         metadata: crate::export::MetadataPolicy::None,
         ..Default::default()
     };
-    let e = crate::export::export_photo(s, id, &opts, 1).map_err(|e| bad(cmd, e))?;
+    let e = render_export(s, id, &opts, warnings, cmd)?;
     decode_tiff16(&e.bytes).map_err(|e| bad(cmd, format!("photo {}: {e}", id.0)))
 }
 
@@ -634,7 +705,7 @@ struct RenderedF32 {
     icc: Option<Vec<u8>>,
 }
 
-fn render32(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, cmd: &str) -> Result<RenderedF32> {
+fn render32(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, warnings: &mut Vec<String>, cmd: &str) -> Result<RenderedF32> {
     let opts = crate::export::ExportOptions {
         format: crate::export::ExportFormat::Tiff,
         bit_depth: Some(32),
@@ -643,7 +714,7 @@ fn render32(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, cmd:
         metadata: crate::export::MetadataPolicy::None,
         ..Default::default()
     };
-    let e = crate::export::export_photo(s, id, &opts, 1).map_err(|e| bad(cmd, e))?;
+    let e = render_export(s, id, &opts, warnings, cmd)?;
     decode_tiff_f32(&e.bytes).map_err(|e| bad(cmd, format!("photo {}: {e}", id.0)))
 }
 
@@ -736,7 +807,15 @@ fn linked_xmp(s: &Session, id: PhotoId, seed: &str) -> Option<String> {
 
 /// A TIFF of `id` rendered with its edits (8 or 16 bits in `space`, or 32-bit float linear), with
 /// the export metadata (EXIF) and the linked XMP packet.
-fn linked_tiff(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, depth: u8, seed: &str, cmd: &str) -> Result<Vec<u8>> {
+fn linked_tiff(
+    s: &mut Session,
+    id: PhotoId,
+    space: lcc_pipeline::OutputSpace,
+    depth: u8,
+    seed: &str,
+    warnings: &mut Vec<String>,
+    cmd: &str,
+) -> Result<Vec<u8>> {
     let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad(cmd, "no photo"))?;
     let meta = crate::export::export_metadata(&ph, &s.catalog, &crate::export::ExportOptions::default());
     let exif = crate::export::exif_block(meta.as_ref()).map_err(|e| bad(cmd, e))?;
@@ -744,12 +823,12 @@ fn linked_tiff(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, d
     if depth == 32 {
         // 32-bit float TIFF is linear light (as an editor's float files are): rendered through
         // the float export and encoded with the metadata
-        let r = render32(s, id, space, cmd)?;
+        let r = render32(s, id, space, warnings, cmd)?;
         let embedded = crate::export::Embedded::new(space, r.icc.clone(), exif, xmp, None);
         let img = lcc_codecs::EncodeImage::new(r.width, r.height, 3, lcc_codecs::Samples::F32(&r.rgb));
         return lcc_codecs::encode_tiff(&img, lcc_codecs::TiffCompression::Deflate, &embedded.encode_meta()).map_err(|e| bad(cmd, e.to_string()));
     }
-    let r = render16(s, id, space, cmd)?;
+    let r = render16(s, id, space, warnings, cmd)?;
     let embedded = crate::export::Embedded::new(space, r.icc.clone(), exif, xmp, None);
     let eight: Vec<u8>;
     let img = if depth == 8 {
@@ -763,8 +842,16 @@ fn linked_tiff(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, d
 
 /// A PNG of `id` rendered with its edits (8 or 16 bits in `space`), with the export metadata
 /// (EXIF) and the linked XMP packet embedded.
-fn linked_png(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, depth: u8, seed: &str, cmd: &str) -> Result<Vec<u8>> {
-    let r = render16(s, id, space, cmd)?;
+fn linked_png(
+    s: &mut Session,
+    id: PhotoId,
+    space: lcc_pipeline::OutputSpace,
+    depth: u8,
+    seed: &str,
+    warnings: &mut Vec<String>,
+    cmd: &str,
+) -> Result<Vec<u8>> {
+    let r = render16(s, id, space, warnings, cmd)?;
     let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad(cmd, "no photo"))?;
     let meta = crate::export::export_metadata(&ph, &s.catalog, &crate::export::ExportOptions::default());
     let exif = crate::export::exif_block(meta.as_ref()).map_err(|e| bad(cmd, e))?;
@@ -783,7 +870,7 @@ fn linked_png(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, de
 /// A scene-linear OpenEXR of `id` with its edits: Rec. 2020 primaries (the pipeline's working
 /// space), 16-bit half or 32-bit float. The colour space choice doesn't apply (a float render is
 /// linear).
-fn exr_copy(s: &mut Session, id: PhotoId, depth: u8, cmd: &str) -> Result<Vec<u8>> {
+fn exr_copy(s: &mut Session, id: PhotoId, depth: u8, warnings: &mut Vec<String>, cmd: &str) -> Result<Vec<u8>> {
     let opts = crate::export::ExportOptions {
         format: crate::export::ExportFormat::Exr,
         bit_depth: Some(depth),
@@ -792,16 +879,14 @@ fn exr_copy(s: &mut Session, id: PhotoId, depth: u8, cmd: &str) -> Result<Vec<u8
         metadata: crate::export::MetadataPolicy::None,
         ..Default::default()
     };
-    let e = crate::export::export_photo(s, id, &opts, 1).map_err(|e| bad(cmd, e))?;
-    Ok(e.bytes)
+    Ok(render_export(s, id, &opts, warnings, cmd)?.bytes)
 }
 
 /// The raw data as a DNG, the edits in its XMP (the export's DNG path). A raw only: a rendered
 /// photo has no raw data to keep.
-fn dng_copy(s: &mut Session, id: PhotoId, cmd: &str) -> Result<Vec<u8>> {
+fn dng_copy(s: &mut Session, id: PhotoId, warnings: &mut Vec<String>, cmd: &str) -> Result<Vec<u8>> {
     let opts = crate::export::ExportOptions { format: crate::export::ExportFormat::Dng, ..Default::default() };
-    let e = crate::export::export_photo(s, id, &opts, 1).map_err(|e| bad(cmd, e))?;
-    Ok(e.bytes)
+    Ok(render_export(s, id, &opts, warnings, cmd)?.bytes)
 }
 
 /// The mode Lightroom suggests for a photo: Edit Original for a PSD or TIFF (most likely an
@@ -813,10 +898,6 @@ pub fn suggested_mode(file_name: &str) -> Mode {
     }
 }
 
-fn write_durable(path: &Path, bytes: &[u8], cmd: &str) -> Result<()> {
-    crate::export::write_file_durable(&path.to_string_lossy(), bytes).map_err(|e| bad(cmd, e))
-}
-
 fn edit_in(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.editIn";
     let pr = resolve(s, p, C)?;
@@ -826,64 +907,54 @@ fn edit_in(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
     let stem = edit_stem(&pr.naming, &ph);
+    let mut warnings = Vec::new();
     let (path, new) = match pr.mode {
         Mode::Original => (PathBuf::from(editable_path(s, id, C)?), None),
         Mode::Source => (source_path(s, id, C)?, None),
         Mode::Copy => {
             let src = editable_path(s, id, C)?;
             let ext = Path::new(&src).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
-            let dest = unique_path(&out_dir(&ph.source, p, C)?, &stem, &ext)?;
+            let dir = out_dir(&ph.source, p, C)?;
             let bytes = std::fs::read(&src).map_err(|e| bad(C, format!("can't read {src}: {e}")))?;
-            write_durable(&dest, &bytes, C)?;
+            let dest = write_new_copy(&dir, &stem, &[&ext], &bytes, C)?;
             let n = add_copy(s, &ph, &dest, pr.stack)?;
             (dest, Some(n))
         }
         Mode::CopyWithAdjustments => {
             let space = space(&pr.color_space).map_err(|e| bad(C, e))?;
             let dir = out_dir(&ph.source, p, C)?;
+            // (the name picked before the render seeds the copy's document id; the write picks again, so a file that
+            // appeared meanwhile is left alone)
+            let picked = |ext: &str| unique_path(&dir, &stem, ext).map(|p| p.to_string_lossy().to_string());
+            let w = &mut warnings;
             let dest = match pr.format {
                 Format::Tiff => {
-                    let dest = unique_path(&dir, &stem, "tif")?;
-                    let bytes = linked_tiff(s, id, space, pr.bit_depth, &dest.to_string_lossy(), C)?;
-                    write_durable(&dest, &bytes, C)?;
-                    dest
+                    let bytes = linked_tiff(s, id, space, pr.bit_depth, &picked("tif")?, w, C)?;
+                    write_new_copy(&dir, &stem, &["tif"], &bytes, C)?
                 }
                 Format::Png => {
-                    let dest = unique_path(&dir, &stem, "png")?;
-                    let bytes = linked_png(s, id, space, pr.bit_depth, &dest.to_string_lossy(), C)?;
-                    write_durable(&dest, &bytes, C)?;
-                    dest
+                    let bytes = linked_png(s, id, space, pr.bit_depth, &picked("png")?, w, C)?;
+                    write_new_copy(&dir, &stem, &["png"], &bytes, C)?
                 }
                 Format::Exr => {
-                    // (the sidecar's name is reserved with the file's: the link goes with the file it is named for)
-                    let dest = unique_path_group(&dir, &stem, &["exr", "xmp"])?;
-                    let bytes = exr_copy(s, id, pr.bit_depth, C)?;
-                    write_durable(&dest, &bytes, C)?;
-                    // EXR carries no metadata packet: the linked XMP goes to a sidecar beside it
-                    if let Some(x) = linked_xmp(s, id, &dest.to_string_lossy())
-                        && !x.is_empty()
-                    {
-                        write_durable(&dest.with_extension("xmp"), x.as_bytes(), C)?;
-                    }
-                    dest
+                    let bytes = exr_copy(s, id, pr.bit_depth, w, C)?;
+                    // EXR carries no metadata packet: the linked XMP goes to a sidecar beside it (its name is
+                    // reserved with the file's: the link goes with the file it is named for)
+                    write_new_with_xmp(&dir, &stem, &bytes, &|dest| linked_xmp(s, id, &dest.to_string_lossy()), C)?
                 }
                 Format::Dng => {
                     if ph.kind != lcc_catalog::MediaKind::Raw {
                         return Err(bad(C, "a DNG copy keeps the raw data: give a raw photo, or choose TIFF, PSD, PNG or OpenEXR"));
                     }
-                    let dest = unique_path(&dir, &stem, "dng")?;
-                    let bytes = dng_copy(s, id, C)?;
-                    write_durable(&dest, &bytes, C)?;
-                    dest
+                    let bytes = dng_copy(s, id, w, C)?;
+                    write_new_copy(&dir, &stem, &["dng"], &bytes, C)?
                 }
                 Format::Psd => {
-                    let r = render16(s, id, space, C)?;
+                    let r = render16(s, id, space, w, C)?;
                     let icc = r.icc.clone();
-                    let dest = unique_path(&dir, &stem, "psd")?;
-                    let xmp = linked_xmp(s, id, &dest.to_string_lossy());
+                    let xmp = linked_xmp(s, id, &picked("psd")?);
                     let bytes = layered_psd(&[(stem_of(&ph.file_name), r)], pr.bit_depth, icc, xmp).map_err(|e| bad(C, e))?;
-                    write_durable(&dest, &bytes, C)?;
-                    dest
+                    write_new_copy(&dir, &stem, &["psd"], &bytes, C)?
                 }
             };
             let n = add_and_stack(s, &dest, id, pr.stack, C)?;
@@ -912,6 +983,9 @@ fn edit_in(s: &mut Session, p: &Value) -> Result<Value> {
     });
     if let Some(e) = xmp_error {
         out["xmpError"] = json!(e);
+    }
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
     }
     Ok(out)
 }
@@ -982,9 +1056,13 @@ fn open_as_layers(s: &mut Session, p: &Value) -> Result<Value> {
     // the first selected photo ends up on top
     let mut layers = Vec::with_capacity(ids.len());
     let mut icc = None;
+    let mut warnings = Vec::new();
     for id in ids.iter().rev() {
         let name = s.catalog.photo(*id).map(|x| stem_of(&x.file_name)).unwrap_or_default();
-        let r = render16(s, *id, space, C)?;
+        let mut said = Vec::new();
+        let r = render16(s, *id, space, &mut said, C)?;
+        // (which layer it is about)
+        warnings.extend(said.into_iter().map(|w| format!("{name}: {w}")));
         icc = icc.or_else(|| r.icc.clone());
         layers.push((name, r));
     }
@@ -992,20 +1070,25 @@ fn open_as_layers(s: &mut Session, p: &Value) -> Result<Value> {
     if stem.contains(['/', '\\']) || stem.trim().is_empty() {
         return Err(bad(C, "`name` must be a plain file name"));
     }
-    let dest = unique_path(&dir, &stem, "psd")?;
-    let xmp = linked_xmp(s, on, &dest.to_string_lossy());
+    let stem = capped_stem(stem);
+    let seed = unique_path(&dir, &stem, "psd")?;
+    let xmp = linked_xmp(s, on, &seed.to_string_lossy());
     let bytes = layered_psd(&layers, depth, icc, xmp).map_err(|e| bad(C, e))?;
     drop(layers);
-    write_durable(&dest, &bytes, C)?;
+    let dest = write_new_copy(&dir, &stem, &["psd"], &bytes, C)?;
     let new = add_and_stack(s, &dest, on, bool_or(p, "stack", true), C)?;
     let opened = hand_over(s, &pr, &dest, new, p, C)?;
-    Ok(json!({
+    let mut out = json!({
         "path": dest.to_string_lossy(),
         "id": new,
         "layers": ids.len(),
         "openWith": {"path": dest.to_string_lossy(), "app": pr.app, "args": pr.args, "reload": [new], "preset": pr.name, "control": pr.control},
         "opened": opened,
-    }))
+    });
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
+    }
+    Ok(out)
 }
 
 /// Open the file in the editor when asked (`launch: true`): over PhotoCraft's control channel when
@@ -1155,7 +1238,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
                 "Edit In…",
                 ["Photo", "Edit In"],
                 None,
-                "{id?, preset?: name (default \"External Editor\"), mode?, format?: tiff|psd|png|exr|dng, colorSpace?: srgb|adobeRgb|displayP3|proPhoto|rec2020, bitDepth?: 8|16|32 (as the format takes), app?, args?, naming?, stack?, xmp?: false, dir?, launch?: false, wait?: false}: Edit In with Lightroom's options: copyWithAdjustments renders the photo with its edits (TIFF, a layered PSD, PNG, scene-linear OpenEXR in Rec. 2020, or a raw's DNG with the edits in its XMP), copy copies the original file, original edits the file itself (copy/original: JPEG, TIFF, PNG, PSD, WebP only), sourceFile opens the photo's own file, a raw included. xmp (copy/original) writes an XMP sidecar beside the file the editor gets, merged into one that is there. A new file is added to the library, stacked directly above the photo it was made from (inside that photo's stack when it has one) and selected; TIFF, PSD and PNG copies carry an xmpMM:DerivedFrom link to it (OpenEXR's beside the file), so a re-import stacks them again. launch opens it in the preset's application (or over PhotoCraft's control channel); app and args (and a preset's control) choose a program, so they're for the command line and the Edit In Presets dialog only: over MCP, the control channel or in an action, name a saved preset instead; wait (with launch) starts the application with --wait, returns when it exits and reloads the photo → {path, id, original, mode, openWith: {path, app, args, reload, preset, control}, opened, xmpError?}",
+                "{id?, preset?: name (default \"External Editor\"), mode?, format?: tiff|psd|png|exr|dng, colorSpace?: srgb|adobeRgb|displayP3|proPhoto|rec2020, bitDepth?: 8|16|32 (as the format takes), app?, args?, naming?, stack?, xmp?: false, dir?, launch?: false, wait?: false}: Edit In with Lightroom's options: copyWithAdjustments renders the photo with its edits (TIFF, a layered PSD, PNG, scene-linear OpenEXR in Rec. 2020, or a raw's DNG with the edits in its XMP), copy copies the original file, original edits the file itself (copy/original: JPEG, TIFF, PNG, PSD, WebP only), sourceFile opens the photo's own file, a raw included. xmp (copy/original) writes an XMP sidecar beside the file the editor gets, merged into one that is there. A new file is added to the library, stacked directly above the photo it was made from (inside that photo's stack when it has one) and selected; TIFF, PSD and PNG copies carry an xmpMM:DerivedFrom link to it (OpenEXR's beside the file), so a re-import stacks them again. launch opens it in the preset's application (or over PhotoCraft's control channel); app and args (and a preset's control) choose a program, so they're for the command line and the Edit In Presets dialog only: over MCP, the control channel or in an action, name a saved preset instead; wait (with launch) starts the application with --wait, returns when it exits and reloads the photo → {path, id, original, mode, openWith: {path, app, args, reload, preset, control}, opened, xmpError?, warnings?: [text] (what the render left out without failing)}; a copy never replaces a file (the next free numbered name)",
                 has_active,
                 edit_in
             )
@@ -1165,7 +1248,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Open as Layers in PhotoCraft…",
             ["Photo", "Edit In"],
             None,
-            "{ids?, preset?: \"PhotoCraft\", colorSpace?, bitDepth?: 8|16, name?, dir?, stack?: true, launch?: false} (app, args and control choose a program: command line only, never over MCP, the control channel or in an action): one layered PSD (16-bit unless the preset or bitDepth says 8) from the selected photos (2–64), each rendered with its edits as a layer named after it (the first selected on top), added to the library and stacked on the active photo → {path, id, layers, openWith, opened}",
+            "{ids?, preset?: \"PhotoCraft\", colorSpace?, bitDepth?: 8|16, name?, dir?, stack?: true, launch?: false} (app, args and control choose a program: command line only, never over MCP, the control channel or in an action): one layered PSD (16-bit unless the preset or bitDepth says 8) from the selected photos (2–64), each rendered with its edits as a layer named after it (the first selected on top), added to the library and stacked on the active photo → {path, id, layers, openWith, opened, warnings?: [text] (what a layer's render left out without failing)}",
             has_selection,
             open_as_layers
         ),
@@ -1207,6 +1290,54 @@ mod tests {
         assert!(unique_path_below(&dir, "lake-Edit", &["tif"], 7).is_err(), "every number below the bound is taken");
         assert!(unique_path_below(&dir, "lake-Edit", &["tif"], 8).is_ok(), "one more number to try");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A copy is a new file: what is at the first name (a file that appeared while the copy rendered) stays, and an
+    /// OpenEXR whose sidecar name is taken between the two writes moves to the next name, leaving nothing half.
+    #[test]
+    fn a_copy_is_never_written_over_a_file_that_appeared() {
+        let d = std::env::temp_dir().join(format!("lcc-editin-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let dir = d.to_string_lossy().to_string();
+        let read = |n: &str| std::fs::read_to_string(d.join(n)).unwrap();
+        std::fs::write(d.join("lake-Edit.tif"), "theirs").unwrap();
+        assert_eq!(write_new_copy(&dir, "lake-Edit", &["tif"], b"ours", "t").unwrap(), d.join("lake-Edit-2.tif"));
+        assert_eq!((read("lake-Edit.tif").as_str(), read("lake-Edit-2.tif").as_str()), ("theirs", "ours"));
+        // another program takes the sidecar's name after the EXR is written
+        let took = std::cell::Cell::new(false);
+        let xmp = |dest: &Path| {
+            if !took.replace(true) {
+                std::fs::write(dest.with_extension("xmp"), "theirs").unwrap();
+            }
+            Some("ours".to_string())
+        };
+        assert_eq!(write_new_with_xmp(&dir, "bay-Edit", b"exr", &xmp, "t").unwrap(), d.join("bay-Edit-2.exr"));
+        assert_eq!((read("bay-Edit.xmp").as_str(), read("bay-Edit-2.xmp").as_str()), ("theirs", "ours"));
+        assert!(!d.join("bay-Edit.exr").exists(), "the file without its sidecar is removed");
+        // no sidecar to write: the file alone
+        assert_eq!(write_new_with_xmp(&dir, "cay-Edit", b"exr", &|_| None, "t").unwrap(), d.join("cay-Edit.exr"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The stem leaves room for the longest extension a copy takes: at the limit it stays, one byte over it is cut, in
+    /// both branches (the template's and the `-Edit` fallback); a `{name}` inside a title is the title's text.
+    #[test]
+    fn a_copy_name_fits_a_file_system_and_keeps_literal_braces() {
+        let mut p = crate::rename::sample_photo();
+        let room = crate::rename::MAX_NAME_BYTES - crate::rename::NAME_SPARE_BYTES - ".tiff".len();
+        for (len, want) in [(room - 1, room - 1), (room, room), (room + 1, room)] {
+            p.meta.title = "t".repeat(len);
+            assert_eq!(edit_stem("{title}", &p).len(), want, "title of {len} bytes");
+        }
+        // nothing left of the expansion: the file's own stem and `-Edit`
+        p.meta.title = String::new();
+        p.file_name = format!("{}.NEF", "s".repeat(250));
+        assert_eq!(edit_stem("{title}", &p), "s".repeat(room));
+        p.file_name = "IMG_1.NEF".into();
+        p.meta.title = "the {name} sign".into();
+        assert_eq!(edit_stem("{title}", &p), "the {name} sign");
+        assert_eq!(edit_stem("{name}-Edit", &p), "IMG_1-Edit");
     }
 
     #[test]

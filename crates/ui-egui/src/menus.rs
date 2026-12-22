@@ -4532,12 +4532,15 @@ fn edit_in_inner(app: &mut LccApp, ctx: &egui::Context, p: &Value, configured: S
         app.toast_error(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e));
         return Ok(r);
     }
+    // what a render left out without failing goes on the same notice
+    let warnings: Vec<&str> = r.field("warnings").as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let note = crate::export_task::warnings_note(&warnings);
     match copies.as_slice() {
         [(path, _)] => {
             let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            app.toast(ctx, crate::i18n::tr_format!("{name} opened for editing; it is stacked with the original", name = name));
+            app.toast(ctx, crate::i18n::tr_format!("{name} opened for editing; it is stacked with the original", name = name) + &note);
         }
-        _ => app.toast(ctx, crate::i18n::tr_format!("{n} photos opened for editing; each is stacked with its original", n = copies.len())),
+        _ => app.toast(ctx, crate::i18n::tr_format!("{n} photos opened for editing; each is stacked with its original", n = copies.len()) + &note),
     }
     Ok(r)
 }

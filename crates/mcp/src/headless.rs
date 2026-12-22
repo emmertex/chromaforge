@@ -10,6 +10,9 @@ use serde_json::{Value, json};
 
 use crate::backend::{Backend, BackendError, ProgressHook};
 
+/// The long edge an export with no size is written at (the MCP `export` tool's documented default).
+pub(crate) const DEFAULT_LONG_EDGE: u32 = 3000;
+
 /// Headless backend: a [`Session`] with filesystem hooks.
 pub struct Headless {
     pub session: Session,
@@ -96,9 +99,6 @@ impl Headless {
         let p = &self.session.export_params_or(p, ExportFormat::Png)?;
         // PNG for a `path` that names no format; `bitDepth` is checked against the format written
         let mut opts = ExportOptions::from_params_or(p, ExportFormat::Png).map_err(|e| e.to_string())?;
-        if !ExportOptions::has_size_param(p) {
-            opts.resize = Some(Resize::long_edge(3000));
-        }
         let exact = p.get("path").and_then(Value::as_str);
         if let (Some(path), None) = (exact, p.get("format")) {
             let ext = Path::new(path).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
@@ -107,6 +107,11 @@ impl Headless {
             if let (None, Some(v)) = (p.get("videoFormat"), lcc_engine::export_video::VideoFormat::parse(&ext)) {
                 opts.video_format = v;
             }
+        }
+        // the default size is a rendered picture's: a copy of the original, or a DNG, is written as it is unless asked
+        let default_size = opts.format.is_rendered() && !ExportOptions::has_size_param(p);
+        if default_size {
+            opts.resize = Some(Resize::long_edge(DEFAULT_LONG_EDGE));
         }
         let ids: Vec<_> = match p.get("ids").and_then(Value::as_array) {
             Some(a) => a
@@ -166,6 +171,25 @@ impl Headless {
         let stopped = outcome.stopped.as_ref().map(BatchStop::name);
         let files = outcome.files;
         lcc_engine::export::mark_exported(&mut self.session, &files);
+        // remember for Export with Previous and the Previous Export source, as the desktop app does
+        let mut last = p.clone();
+        if let Some(o) = last.as_object_mut() {
+            o.remove("id");
+            o.remove("ids");
+            o.remove("path");
+            let last_dir = self.session.last_export.as_ref().and_then(|l| l.get("dir")).and_then(Value::as_str).unwrap_or("");
+            let dir = if dir.is_empty() { last_dir } else { dir };
+            if !dir.is_empty() {
+                o.insert("dir".into(), json!(dir));
+            }
+            if default_size {
+                o.insert("longEdge".into(), json!(DEFAULT_LONG_EDGE));
+            }
+        }
+        self.session.last_export = Some(last);
+        self.session.record_export(&ids);
+        // (the files are written: a settings file that can't be is not the export's failure)
+        let _ = self.session.save_prefs();
         // Single-photo exports also report path/width/height at the top level (back-compat); a
         // per-file error is never promoted to the top level.
         let mut out = files.first().filter(|file| file.get("error").is_none()).cloned().unwrap_or_else(|| json!({}));
@@ -447,6 +471,38 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&out);
         }
+    }
+
+    /// A headless export is remembered as the desktop app remembers it: Export with Previous and the Previous Export
+    /// source.
+    #[test]
+    fn a_headless_export_is_remembered() {
+        let dir = std::env::temp_dir().join(format!("lc-mcp-export-previous-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut h = Headless::demo();
+        let ids: Vec<u64> = h.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+        h.call("app.export", json!({"ids": ids, "dir": dir.to_string_lossy(), "format": "png"})).unwrap();
+        let last = h.session.last_export.clone().unwrap();
+        assert_eq!((last["dir"].as_str(), last["format"].as_str()), (Some(dir.to_string_lossy().as_ref()), Some("png")), "{last}");
+        assert_eq!(last["longEdge"], 3000, "the size written is the size remembered: {last}");
+        assert!(last.get("ids").is_none() && last.get("path").is_none(), "{last}");
+        h.call("engine.execute", json!({"command": "library.source", "params": {"kind": "previousExport"}})).unwrap();
+        let shown: Vec<u64> = h.session.visible_cloned().iter().map(|p| p.0).collect();
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert!(ids.iter().all(|i| shown.contains(i)), "{shown:?}");
+        // an export to one path remembers the folder of the last export, not the path
+        h.call("app.export", json!({"id": ids[0], "path": dir.join("one.png").to_string_lossy(), "longEdge": 32})).unwrap();
+        let last = h.session.last_export.clone().unwrap();
+        assert_eq!((last["dir"].as_str(), last["longEdge"].as_u64()), (Some(dir.to_string_lossy().as_ref()), Some(32)), "{last}");
+        assert!(last.get("path").is_none() && last.get("id").is_none(), "{last}");
+        // a copy of an original takes no default size, so none is remembered
+        let out =
+            h.call("engine.execute", json!({"command": "library.import", "params": {"paths": [dir.join("one.png").to_string_lossy()]}})).unwrap();
+        let copy = dir.join("copies");
+        h.call("app.export", json!({"ids": [out["imported"][0]], "dir": copy.to_string_lossy(), "format": "original"})).unwrap();
+        let last = h.session.last_export.clone().unwrap();
+        assert!(last.get("longEdge").is_none(), "{last}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Upstream #4737 (issue #4714): a missing original in a headless export is reported per file, and later photos still export.

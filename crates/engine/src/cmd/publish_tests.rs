@@ -980,6 +980,61 @@ fn begin_failures_fail_every_photo_and_finish_failures_warn() {
     assert_eq!(s.execute("publish.status", &json!({"collection": r["collection"]})).unwrap()["pending"], 0, "the photos stay published");
 }
 
+/// What a sent photo's render left out without failing (here Lens Blur with no depth model) is in the run's warnings,
+/// named for the file; the service's own failure to finish comes first.
+#[test]
+fn a_publish_run_reports_what_a_render_left_out() {
+    let (root, mut s) = library("render-warnings");
+    let ids = import(&mut s, &root, 2);
+    let out = root.join("published");
+    s.execute("publish.createService", &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "naming": "{name}"}}))
+        .unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0]], "active": ids[0]})).unwrap();
+    s.execute("lensBlur.set", &json!({"amount": 60})).unwrap();
+    let st = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web"})).unwrap();
+    let coll = st["collection"].as_u64().unwrap();
+    s.execute("album.addPhotos", &json!({"id": coll, "ids": ids})).unwrap();
+    let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    let run = &r["runs"][0];
+    assert_eq!(run["published"].as_array().unwrap().len(), 2, "{r}");
+    let want = format!("p0.jpg: {}", lcc_pipeline::lens_blur::NO_MODEL_WARNING);
+    assert_eq!(run["warnings"], json!([want]), "{r}");
+    // a warning that names the file already names it once
+    assert_eq!(super::named_warning("a.jpg", "a.jpg: left out"), "a.jpg: left out");
+    assert_eq!(super::named_warning("a.jpg", "a.jpg left out"), "a.jpg: a.jpg left out");
+
+    let (_root, mut s, plan, _log) = recorded_plan("warning-order", 1, false, true);
+    let mut sent = plan.send_photos(&mut |_, _| true);
+    sent.out.warnings.push("p0.jpg: a photo's".into());
+    let r = super::apply(&mut s, sent.finish()).unwrap();
+    assert!(r["warnings"][0].as_str().unwrap().contains("index not written"), "{r}");
+    assert_eq!(r["warnings"][1], "p0.jpg: a photo's", "{r}");
+}
+
+/// A service's stored export settings may hold another version's key, or a depth its format lacks (written before
+/// #1952): the run drops them, as the dialog that shows them does, instead of failing.
+#[test]
+fn a_publish_run_reads_stored_settings_leniently() {
+    let (root, mut s) = library("stored-settings");
+    let ids = import(&mut s, &root, 1);
+    let out = root.join("published");
+    s.execute("publish.createService", &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "naming": "{name}"}}))
+        .unwrap();
+    let st = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web"})).unwrap();
+    let coll = st["collection"].as_u64().unwrap();
+    s.execute("album.addPhotos", &json!({"id": coll, "ids": ids})).unwrap();
+    let file = root.join("lib").join("publish.json");
+    let mut cfg: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    cfg["services"][0]["export"]["fromANewerVersion"] = json!(true);
+    cfg["services"][0]["export"]["bitDepth"] = json!(16);
+    std::fs::write(&file, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert_eq!(r["runs"][0]["published"].as_array().unwrap().len(), 1, "{r}");
+    // what a caller types is still checked
+    let e = s.execute("publish.createService", &json!({"name": "Two", "dir": out.to_string_lossy(), "export": {"fromANewerVersion": true}}));
+    assert!(e.is_err(), "{e:?}");
+}
+
 /// The photos a smart collection holds, sorted.
 fn held(s: &Session, smart: u64) -> Vec<u64> {
     let mut v: Vec<u64> = s.catalog.photos().filter(|p| s.catalog.album_contains(lcc_catalog::AlbumId(smart), p)).map(|p| p.id.0).collect();

@@ -523,6 +523,79 @@ fn edit_in_copy_formats_png_float_tiff_exr_and_dng() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Lens Blur with no depth model: every render of the photo warns that it used the subject instead.
+fn lens_blur_warning(s: &mut Session, id: PhotoId) -> String {
+    s.selection = crate::Selection::single(id);
+    s.execute("lensBlur.set", &json!({"amount": 60})).unwrap();
+    lcc_pipeline::lens_blur::NO_MODEL_WARNING.to_string()
+}
+
+fn warnings_of(r: &serde_json::Value) -> String {
+    r["warnings"].as_array().cloned().unwrap_or_default().iter().filter_map(|w| w.as_str()).collect::<Vec<_>>().join(" | ")
+}
+
+/// What a render leaves out without failing is in the result of every Edit In command: every copy format, the layered
+/// PSD and the external editor's copy (they reported a clean success).
+#[test]
+fn edit_in_results_carry_the_render_warnings() {
+    let dir = temp_dir("warn");
+    let (a, b) = (dir.join("pier.png"), dir.join("mole.png"));
+    write_png(&a, 5, 24, 16);
+    write_png(&b, 90, 24, 16);
+    let mut s = session(&dir);
+    let (first, second) = (import(&mut s, &a), import(&mut s, &b));
+    let clean = s.execute("photo.editIn", &json!({"id": second.0, "preset": "External Editor"})).unwrap();
+    assert!(clean.get("warnings").is_none(), "{clean}");
+    let want = lens_blur_warning(&mut s, first);
+    for (format, depth) in [("tiff", 16), ("tiff", 32), ("png", 8), ("exr", 16), ("psd", 16)] {
+        let r = s.execute("photo.editIn", &json!({"id": first.0, "preset": "External Editor", "format": format, "bitDepth": depth})).unwrap();
+        assert!(warnings_of(&r).contains(&want), "{format} {depth}: {r}");
+    }
+    let r = s.execute("photo.openAsLayers", &json!({"ids": [first.0, second.0]})).unwrap();
+    assert!(warnings_of(&r).contains(&format!("pier: {want}")), "names the layer: {r}");
+    let r = s.execute("photo.editExternal", &json!({"ids": [second.0, first.0]})).unwrap();
+    assert!(warnings_of(&r).contains(&want), "{r}");
+    assert!(warnings_of(&r["copies"][1]).contains(&want) && r["copies"][0].get("warnings").is_none(), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The external editor's copy is written as a new file: a name the look before the render found free but the write
+/// does not (here a link to nowhere) is left alone and the next number taken.
+#[cfg(unix)]
+#[test]
+fn an_external_editor_copy_never_replaces_what_is_at_the_name() {
+    let dir = temp_dir("noreplace");
+    let src = dir.join("cove.png");
+    write_png(&src, 5, 24, 16);
+    let mut s = session(&dir);
+    let id = import(&mut s, &src);
+    let taken = dir.join("cove-Edit.tif");
+    let elsewhere = dir.join("elsewhere.tif");
+    std::os::unix::fs::symlink(&elsewhere, &taken).unwrap();
+    let r = s.execute("photo.editExternal", &json!({"ids": [id.0]})).unwrap();
+    assert!(r["path"].as_str().unwrap().ends_with("cove-Edit-2.tif"), "{r}");
+    assert!(std::fs::symlink_metadata(&taken).unwrap().file_type().is_symlink() && !elsewhere.exists(), "the link is as it was");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A title longer than a file system's name no longer fails Edit In with "File name too long".
+#[test]
+fn a_long_title_in_the_naming_still_gives_a_file() {
+    let dir = temp_dir("long");
+    let src = dir.join("quay.png");
+    write_png(&src, 5, 24, 16);
+    let mut s = session(&dir);
+    let id = import(&mut s, &src);
+    s.selection = crate::Selection::single(id);
+    s.execute("photo.setMeta", &json!({"title": "é".repeat(200)})).unwrap();
+    let r = s.execute("photo.editIn", &json!({"id": id.0, "preset": "External Editor", "naming": "{title}"})).unwrap();
+    let name = Path::new(r["path"].as_str().unwrap()).file_name().unwrap().to_string_lossy().to_string();
+    assert!(name.ends_with(".tif") && name.len() <= crate::rename::MAX_NAME_BYTES, "{} bytes", name.len());
+    let r = s.execute("photo.openAsLayers", &json!({"ids": [id.0, id.0], "name": "n".repeat(300)})).unwrap();
+    assert!(Path::new(r["path"].as_str().unwrap()).is_file(), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A tiny RGGB DNG the library imports as a raw (the DNG copy keeps its data).
 fn test_dng() -> Vec<u8> {
     let (w, h) = (64usize, 48usize);
