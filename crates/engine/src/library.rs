@@ -425,6 +425,7 @@ impl Library {
     /// An import's chunk (or ending) is applied to the catalog and its checkpoint did not land: it counts as a lost change, which
     /// the engine's rescue snapshot saves, the chunk and its journal rows together, and nothing else can save a part of it: an
     /// append is refused while a change is lost ([`Journal::append`]), so an edit made meanwhile waits for that snapshot too.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn note_unsaved_chunk(&mut self, why: &str) {
         self.journal.note_unsaved(1);
         self.last_error = Some(why.to_string());
@@ -433,6 +434,7 @@ impl Library {
     }
 
     /// An import's chunk is in the store: whatever was said of the last save no longer holds.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn note_chunk_saved(&mut self) {
         self.last_error = None;
         self.unsaved_error = None;
@@ -804,6 +806,17 @@ impl Session {
             self.remote.fetch_errors.clear();
             self.remote.versions.clear();
         }
+    }
+
+    /// For a window that switches libraries or renames the catalog by closing it and opening it again: `Err` while an import
+    /// runs ([`crate::import_turn`]). The window asks before it closes anything, since closing is not refused while an import
+    /// runs and an open that is refused after it would leave the library closed. Always `Ok` on the web, which has no import
+    /// run.
+    pub fn library_change_refusal(&self) -> Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.refuse_while_importing(crate::import_turn::Refused::LibrarySwitch);
+        #[cfg(target_arch = "wasm32")]
+        Ok(())
     }
 
     /// Take over what the thumbnail cache wrote under its name of before (`.jpg` files, which

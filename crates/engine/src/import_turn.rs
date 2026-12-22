@@ -226,20 +226,16 @@ impl Session {
         self.import_run = Weak::new();
     }
 
-    /// `Err` while an import runs: the one check that every command that replaces the library or its catalog makes, and that
-    /// a second import makes. The commands are listed in [`Session::library_change_refusal`].
+    /// `Err` while an import runs: the one check that every command that replaces the library or its catalog makes
+    /// (`open_library`, `open_library_in`, and the restore in all its forms: `close_for_restore`, `claim_closed`,
+    /// `catalog.restoreFinish` and `catalog.restoreRollback`) and that a second import makes (`begin_import_run`,
+    /// `LightroomJob::new`, which the eager Lightroom import, the app's and Capture One's begin with, `commit_prepared`, and
+    /// `catalog.import`). A window asks it before it closes anything: [`Session::library_change_refusal`].
     pub(crate) fn refuse_while_importing(&self, what: Refused) -> Result<()> {
         if self.import_active() {
             return Err(EngineError::Other(format!("an import is running, so {}; wait for it to end or stop it", what.text())));
         }
         Ok(())
-    }
-
-    /// For a window that switches libraries or renames the catalog by closing it and opening it again: `Err` while an import
-    /// runs. The window asks before it closes anything, since closing is not refused and an open that is refused after it
-    /// would leave the library closed.
-    pub fn library_change_refusal(&self) -> Result<()> {
-        self.refuse_while_importing(Refused::LibrarySwitch)
     }
 
     // ---- step 1
