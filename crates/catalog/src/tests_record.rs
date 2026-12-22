@@ -489,7 +489,7 @@ fn the_hash_of_a_fixed_record_is_pinned() {
     p.meta.iso = Some(100); // kept: not in the value
     p.history = vec![step("Exposure +1", 1.0)];
     p.versions = vec![version("Lightroom", 1.0, false), version("auto", 2.0, true)];
-    assert_eq!(fp(&p).unwrap(), 0x24ce_27ce_4481_316a, "{:#018x}", fp(&p).unwrap());
+    assert_eq!(fp(&p).unwrap(), 0xcae3_2762_395d_7158, "{:#018x}", fp(&p).unwrap());
 }
 
 #[test]

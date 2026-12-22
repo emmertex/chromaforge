@@ -40,8 +40,8 @@ use std::hash::Hasher as _;
 use serde::ser::{self, Serialize};
 use siphasher::sip128::{Hasher128 as _, SipHasher13};
 
-const KEY0: u64 = 0x6368_726f_6d61_6670; // "chromafp"
-const KEY1: u64 = 0x7265_636f_7264_0001; // "record" and the number of this encoding
+const KEY0: u64 = 0x7265_636f_7264_6670; // "recordfp"
+const KEY1: u64 = 0x0000_0000_0000_0001; // the number of this encoding: another number is another hash of every record
 
 /// A node of the encoding: its hash, and whether it is empty (left out of a struct that holds it).
 #[derive(Clone, Copy, Debug)]
@@ -375,6 +375,49 @@ mod tests {
     fn h<T: Serialize>(v: &T) -> u64 {
         node(v).unwrap().fold()
     }
+
+    #[test]
+    fn the_value_of_each_kind_of_node_is_pinned() {
+        // the encoding of the module docs, node by node: a change of a tag, of the keys or of the byte order shows here
+        #[derive(Serialize)]
+        struct S {
+            a: u8,
+            b: &'static str,
+        }
+        #[derive(Serialize)]
+        enum E {
+            Unit,
+            New(u8),
+        }
+        let got = [
+            h(&true),
+            h(&1u8),
+            h(&-1i64),
+            h(&1.5f64),
+            h(&"a"),
+            h(&Some(1u8)),
+            h(&vec![1u8, 2]),
+            h(&BTreeMap::from([("k", 1u8)])),
+            h(&S { a: 1, b: "x" }),
+            h(&E::Unit),
+            h(&E::New(1)),
+        ];
+        assert_eq!(got, EXPECTED);
+    }
+
+    const EXPECTED: [u64; 11] = [
+        0x37dd_3a9a_f669_1ebf,
+        0x8ade_c587_5a1d_3caa,
+        0xe6d2_116e_7bb4_6ace,
+        0x8ed3_a2f5_be40_2106,
+        0xac23_171c_bf6c_3496,
+        0x8ade_c587_5a1d_3caa,
+        0x5083_c5a9_2656_9c6f,
+        0x7a4a_3155_eb03_036f,
+        0x1da1_e0dc_18df_b013,
+        0x098b_7353_59b7_a4f8,
+        0xf21d_83ca_08ec_66d0,
+    ];
 
     #[test]
     fn field_order_and_map_order_are_not_in_the_value() {

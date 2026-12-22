@@ -11,7 +11,9 @@
 //!
 //! Why `develop` is not compared: the app rewrites it by itself after an import (the background Upright analysis, Find
 //! Skin, Find Retouch Parts, the lens refresh, the profile move after a store merge, merged background results), each
-//! time with the old `edited` and no History step, while an edit by the user sets `edited` and adds a step. So a change of
+//! time with the old `edited` and no History step (with two exceptions that do change a compared field and so make the photo
+//! read as changed, the safe direction: a merged background result is also put into the History steps that hold the same
+//! thing, and dropping a wrong lens stand-in rewrites History), while an edit by the user sets `edited` and adds a step. So a change of
 //! `develop` that has no change of `edited` or `history` beside it is the app's, and is not "changed since".
 //!
 //! Three things are built on it, none of which names a field again:
@@ -532,7 +534,7 @@ fn own<T: Clone>(v: &T) -> T {
 /// Why no hash could be made of a record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FpError {
-    /// A part of the record could not be reduced (a `Serialize` that failed). Nothing in a [`Photo`] does today.
+    /// A part of the record could not be reduced (a `Serialize` that failed).
     #[error("the record could not be reduced to a hash")]
     Unreducible,
 }
@@ -543,7 +545,7 @@ pub enum FpError {
 /// SipHash-1-3 (128-bit output, fixed keys, folded to 64 bits) over a canonical encoding that does not depend on the
 /// order fields are declared or maps are walked in, on how a number is written, or on the integer width of a field; see
 /// [`crate::record_hash`] for the encoding and for what a change to [`Photo`] does to it. The same record gives the same
-/// value in every build, on every platform and across restarts (the fixed vector in this module's tests pins it).
+/// value in every build, on every platform and across restarts (fixed vectors in the catalog's tests pin it).
 ///
 /// The hash is of the record **as given**: a photo that is about to be added with more than [`crate::HISTORY_LIMIT`]
 /// History steps has them cut by `AddPhoto`, so hash it with [`fp_when_added`].
