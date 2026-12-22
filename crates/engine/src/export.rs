@@ -4551,7 +4551,19 @@ impl PreparedExport {
                         let metadata = lcc_meta::try_extract(&bytes)
                             .map_err(|e| format!("{label}: can't verify location metadata in this original file: {e}"))?;
                         check()?;
-                        if metadata.gps.is_some() || original_embeds_xmp_location(&bytes, &label, lcc_meta::is_gps_property)? {
+                        // (the last one reads the positions inside the IPTC Extension's location structures, as the
+                        // private-places check does; after the other so that its errors say what is wrong with the file)
+                        if metadata.gps.is_some()
+                            || original_embeds_xmp_location(&bytes, &label, lcc_meta::is_gps_property)?
+                            || !lcc_meta::stated_positions(&bytes)
+                                .map_err(|e| {
+                                    format!(
+                                        "{label}: can't verify that this original file holds no GPS position: {e}; export as {} instead",
+                                        instead()
+                                    )
+                                })?
+                                .is_empty()
+                        {
                             return Err(format!(
                                 "{label}: its GPS position was cleared in the library, but this original file still holds one; export as {} instead",
                                 instead()

@@ -496,3 +496,29 @@ fn an_original_whose_xmp_properties_were_not_all_read_is_refused() {
         check(export_photo(&mut s, id, &original(), 1));
     }
 }
+
+/// A packet whose IPTC Extension location structure `property` holds `fields`.
+fn location_structure(property: &str, fields: &str) -> String {
+    format!(
+        r#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:Iptc4xmpExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/" xmlns:exif="http://ns.adobe.com/exif/1.0/"><Iptc4xmpExt:{property}><rdf:Bag><rdf:li rdf:parseType="Resource">{fields}</rdf:li></rdf:Bag></Iptc4xmpExt:{property}></rdf:Description></rdf:RDF>"#
+    )
+}
+
+/// A position stated only inside an IPTC Extension location structure is still a position the original holds: after
+/// the library's was cleared, the copy is refused. A structure that names a place without one doesn't stop it.
+#[test]
+fn a_cleared_position_is_looked_for_in_location_structures() {
+    let position = "<exif:GPSLatitude>48,51.5040N</exif:GPSLatitude><exif:GPSLongitude>2,17.6700E</exif:GPSLongitude>";
+    let name_only = "<Iptc4xmpExt:City>Paris</Iptc4xmpExt:City>";
+    for (property, fields, refused) in [("LocationCreated", position, true), ("LocationShown", position, true), ("LocationCreated", name_only, false)]
+    {
+        let bytes = jpeg_of(None, &[location_structure(property, fields)]);
+        let (mut s, id, _dir) = library_of("a.jpg", &bytes, "privacy-cleared-structures");
+        assert!(export_photo(&mut s, id, &original(), 1).is_ok(), "{property}: nothing cleared: copied");
+        clear_position(&mut s, id);
+        match export_photo(&mut s, id, &original(), 1) {
+            Ok(e) => assert!(!refused && e.contents().unwrap() == bytes, "{property} {fields}: copied"),
+            Err(err) => assert!(refused && err.contains("cleared in the library"), "{property} {fields}: {err}"),
+        }
+    }
+}
