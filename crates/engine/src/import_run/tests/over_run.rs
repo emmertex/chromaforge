@@ -351,3 +351,103 @@ fn a_users_virtual_copy_of_a_photo_that_goes_stays_as_it_does_when_the_app_delet
     assert_eq!(kept.copy_of, Some(m), "its `copy_of` names a photo that is not there, as after the app's Delete Permanently");
     assert!(i.s.catalog.photo(m).is_none());
 }
+
+// ---- albums and stacks at the edges of the turn size, and what is left alone
+
+/// A source of `n` collections that hold nothing, and a stack for each pair of its masters.
+fn with_albums(n: usize) -> Src {
+    let mut src = Src::masters(2 * n.max(1), 0);
+    src.colls = (1..=n as i64)
+        .map(|k| SrcColl { id: k, name: format!("Album {k}"), parent: None, kind: CollKind::Collection, members: vec![], poison: false })
+        .collect();
+    src
+}
+
+#[test]
+fn albums_at_zero_one_below_at_and_above_the_turn_size_are_removed_in_as_many_turns() {
+    const LIMIT: usize = 4;
+    for n in [0usize, 1, LIMIT - 1, LIMIT, LIMIT + 1, 2 * LIMIT, 2 * LIMIT + 1] {
+        let src = with_albums(n);
+        let mut i = imported(&format!("edge-albums-{n}"), &src, &Before::default(), false, 50);
+        let (ended, by) = turns_of(&mut i.s, i.id, LIMIT);
+        assert_eq!(ended.end, End::Complete, "{n}");
+        assert_eq!(ended.counts.albums_removed, n as u64, "{n}");
+        assert_eq!(by.get("RemoveAlbums").map_or(0, Vec::len), n.div_ceil(LIMIT), "{n}");
+        assert_eq!(dump(&i.s.catalog), i.was, "{n}");
+    }
+}
+
+#[test]
+fn a_folder_goes_in_the_turn_of_what_is_inside_it_or_a_later_one_never_before() {
+    // four albums inside each other: with room for all, one turn removes them, the deepest first
+    let mut src = Src::masters(3, 0);
+    src.colls = vec![
+        SrcColl { id: 1, name: "A".into(), parent: None, kind: CollKind::Set, members: vec![], poison: false },
+        SrcColl { id: 2, name: "B".into(), parent: Some(1), kind: CollKind::Set, members: vec![], poison: false },
+        SrcColl { id: 3, name: "C".into(), parent: Some(2), kind: CollKind::Set, members: vec![], poison: false },
+        SrcColl { id: 4, name: "D".into(), parent: Some(3), kind: CollKind::Collection, members: vec![10, 20], poison: false },
+    ];
+    for (turn, turns) in [(100usize, 1usize), (2, 2), (1, 4), (3, 2)] {
+        let mut i = imported(&format!("nested-{turn}"), &src, &Before::default(), false, 50);
+        let (ended, by) = turns_of(&mut i.s, i.id, turn);
+        assert_eq!(ended.end, End::Complete, "{turn}: {ended:?}");
+        assert_eq!(by["RemoveAlbums"].len(), turns, "{turn}: the albums that are inside go in the same turn as the one they are in");
+        assert_eq!(dump(&i.s.catalog), i.was, "{turn}");
+    }
+}
+
+#[test]
+fn albums_with_something_to_take_out_at_the_turn_size_are_stripped_one_set_of_photos_each_and_smart_albums_and_folders_are_left_alone() {
+    const LIMIT: usize = 4;
+    for n in [1usize, LIMIT - 1, LIMIT, LIMIT + 1, 2 * LIMIT + 1] {
+        let src = Src::masters(3, 0);
+        let mut i = imported(&format!("edge-strip-{n}"), &src, &Before::default(), false, 50);
+        let photo = master(&i.s, &src, 10);
+        let mut users = Vec::new();
+        for k in 0..n {
+            let id = i.s.catalog.alloc_album_id();
+            let mut a = lcc_catalog::Album::new(id, format!("Mine {k}"));
+            a.photos = vec![photo, mine_photo(&i.s)];
+            i.s.commit("user album", Op::AddAlbum { album: a }).unwrap();
+            users.push(id);
+        }
+        // a smart album and a folder of theirs: they hold no photos of their own
+        let smart_id = i.s.catalog.alloc_album_id();
+        let mut smart = lcc_catalog::Album::new(smart_id, "Smart");
+        smart.smart = Some(Box::new(lcc_catalog::Filter::default()));
+        i.s.commit("user smart", Op::AddAlbum { album: smart.clone() }).unwrap();
+        let folder_id = i.s.catalog.alloc_album_id();
+        let mut folder = lcc_catalog::Album::new(folder_id, "Folder");
+        folder.folder = true;
+        i.s.commit("user folder", Op::AddAlbum { album: folder.clone() }).unwrap();
+        let (ended, by) = turns_of(&mut i.s, i.id, LIMIT);
+        assert_eq!(ended.end, End::Complete, "{n}");
+        assert_eq!(ended.counts.albums_stripped, n as u64, "{n}");
+        assert_eq!(by.get("StripAlbums").map_or(0, Vec::len), n.div_ceil(LIMIT), "{n}");
+        for id in &users {
+            assert_eq!(i.s.catalog.album(*id).unwrap().photos, [mine_photo(&i.s)], "{n}: each album once, whole");
+        }
+        assert_eq!(i.s.catalog.album(smart_id), Some(&smart), "{n}");
+        assert_eq!(i.s.catalog.album(folder_id), Some(&folder), "{n}");
+    }
+}
+
+fn mine_photo(s: &Session) -> PhotoId {
+    s.catalog.photos().find(|p| matches!(&p.source, lcc_catalog::Source::File { path } if path == "/user/mine.jpg")).unwrap().id
+}
+
+#[test]
+fn a_stack_the_import_made_goes_whole_also_when_it_holds_photos_that_were_there_before() {
+    // a stack of three, two of them in the library already: taking the added one out would leave a stack of the other two
+    let mut src = Src::masters(4, 0);
+    src.stacks = vec![SrcStack { id: 1, members: vec![10, 20, 30], poison: false }];
+    let before = Before { masters: [(20, Was::Same), (30, Was::Same)].into(), existing_album: None };
+    let mut i = imported("stack-whole", &src, &before, false, 50);
+    assert_eq!(i.s.catalog.stacks().count(), 1);
+    let c = start_over_counts(&i.s.catalog, i.id, &AtomicBool::new(false)).unwrap().unwrap();
+    assert_eq!(c.stacks_to_remove, 1);
+    let ended = start_over(&mut i.s, i.id, 10);
+    assert_eq!((ended.end, ended.counts.stacks_removed), (End::Complete, 1));
+    assert_eq!(i.s.catalog.stacks().count(), 0);
+    assert_eq!(dump(&i.s.catalog), i.was);
+}

@@ -87,7 +87,7 @@ pub(super) fn no_left_out() -> BTreeSet<(char, i64)> {
 
 /// Step a start over until it is over.
 pub(super) fn over_finish(s: &mut Session, run: &mut StartOverRun) -> OverEnded {
-    for _ in 0..100_000 {
+    for _ in 0..20_000 {
         if let OverStep::Ended(e) = run.step(s, TurnHost::Frame) {
             return e;
         }
