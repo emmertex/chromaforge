@@ -430,3 +430,64 @@ fn background_readers_wait_for_the_launch_open() {
     assert!(h.app.caches.ml_next_pump > 0.0, "the indexer's pump runs once the open is over");
     release.store(true, std::sync::atomic::Ordering::Relaxed);
 }
+
+/// The starters that act on the catalog by themselves (the faces scan, the Immich link pump, device sync, the folder
+/// watch, Auto Import) wait for the launch open, then run.
+#[test]
+fn the_starters_that_act_on_the_catalog_wait_for_the_launch_open() {
+    let dir = lcc_testkit::TempDir::new("lc-ui-starters-wait");
+    let _ = std::fs::remove_dir_all(&dir);
+    let watched = dir.join("watched");
+    std::fs::create_dir_all(&watched).unwrap();
+    let mut app = LccApp::new(lcc_engine::Session::new().with_fs(), Services::default());
+    app.session.import_defaults.auto_folder = Some(watched.to_string_lossy().into_owned());
+    app.session.folder_watch.poll = true;
+    let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let wait = {
+        let release = release.clone();
+        move || {
+            while !release.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    };
+    // (labelled as the real open is: a window whose open has no running task is ended as a stopped worker)
+    crate::tasks::spawn(&mut app, "Open catalog", crate::tasks::Row::None("a stand-in that only keeps the window up"), wait, |_, _, _| {}).unwrap();
+    app.library_problem = Some(LibraryProblem { opening: true, ..LibraryProblem::new("/nowhere", "") });
+    let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
+    // (longer than the slowest timer among them: Auto Import's first listing comes 3 s after the start)
+    h.step_until(Duration::from_secs(5), |_| false);
+    assert!(h.app.library_problem.as_ref().is_some_and(|p| p.opening));
+    // (all of them are looked at before any fails, so a broken gate says which starters it lets through)
+    let mut ran_early = Vec::new();
+    if h.app.caches.faces_next_pump != 0.0 {
+        ran_early.push("the faces scan");
+    }
+    if h.app.immich.last_pump != 0.0 {
+        ran_early.push("the Immich pump");
+    }
+    if h.app.peer_sync.started {
+        ran_early.push("device sync");
+    }
+    if h.app.folder_poll.last.is_some() {
+        ran_early.push("the folder watch");
+    }
+    if h.app.ui.auto_import_at != 0.0 {
+        ran_early.push("Auto Import");
+    }
+    assert!(ran_early.is_empty(), "these ran while the catalog was opening: {ran_early:?}");
+
+    h.app.library_problem = Some(LibraryProblem::new("/nowhere", "unreadable"));
+    for _ in 0..8 {
+        h.step();
+    }
+    assert!(h.app.caches.faces_next_pump > 0.0, "the faces scan runs once the open is over");
+    assert!(h.app.immich.last_pump > 0.0, "the Immich pump runs once the open is over");
+    assert!(h.app.peer_sync.started, "device sync starts once the open is over");
+    assert!(h.app.folder_poll.last.is_some(), "the folder watch polls once the open is over");
+    // (its first listing comes 3 s of the app's clock after the start)
+    assert!(h.step_until(Duration::from_secs(10), |h| h.app.ui.auto_import_at > 0.0), "Auto Import lists the watched folder once the open is over");
+    release.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
