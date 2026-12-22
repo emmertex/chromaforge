@@ -93,20 +93,22 @@ impl Headless {
 
     /// The UI command `app.export`, emulated with the same parameters as the desktop app
     /// (see `lcc_engine::export::ExportOptions::from_json`, plus `ids`, `dir`, `path`).
-    /// With `path` and no `format`, the format follows the path's extension.
+    /// With `path` and no `format`, the format follows the path's extension ([`ExtensionPick`]); a path that names none
+    /// is written as a PNG.
     fn export(&mut self, p: &Value) -> Result<Value, String> {
-        use lcc_engine::export::{BatchStop, Destination, ExportFormat, ExportOptions, Resize, prepare_batch, run_batch_outcome};
+        use lcc_engine::export::{BatchStop, Destination, ExportFormat, ExportOptions, ExtensionPick, Resize, prepare_batch, run_batch_outcome};
         let p = &self.session.export_params_or(p, ExportFormat::Png)?;
-        // PNG for a `path` that names no format; `bitDepth` is checked against the format written
+        // `bitDepth` is checked against the format written
         let mut opts = ExportOptions::from_params_or(p, ExportFormat::Png).map_err(|e| e.to_string())?;
         let exact = p.get("path").and_then(Value::as_str);
-        if let (Some(path), None) = (exact, p.get("format")) {
-            let ext = Path::new(path).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
-            opts.format = ExportFormat::parse(&ext).unwrap_or(ExportFormat::Png);
-            // a movie path: the clip's movie format (the format stays a rendered one)
-            if let (None, Some(v)) = (p.get("videoFormat"), lcc_engine::export_video::VideoFormat::parse(&ext)) {
-                opts.video_format = v;
-            }
+        // the extension of a path picks the format (`from_params_or`, by [`ExtensionPick`], as for the command line's
+        // `render`; a path that names none is written as a PNG here, the fallback this backend has always had and
+        // pins in `export_checks_the_depth_of_the_format_a_bare_path_gets`: `render` refuses it instead). A movie path
+        // picks the clip's movie format, the format staying a rendered one.
+        if let (Some(path), None, None) = (exact, p.get("format"), p.get("videoFormat"))
+            && let Some(ExtensionPick::Movie(video)) = ExtensionPick::of(path)
+        {
+            opts.video_format = video;
         }
         // the default size is a rendered picture's: a copy of the original, or a DNG, is written as it is unless asked
         let default_size = opts.format.is_rendered() && !ExportOptions::has_size_param(p);
@@ -475,6 +477,31 @@ mod tests {
 
     /// A headless export is remembered as the desktop app remembers it: Export with Previous and the Previous Export
     /// source.
+    /// An export to one `path` takes its format from the extension (case and spelling as the command line's `render`
+    /// reads it, one engine reading, `ExtensionPick`); a path that names none is written as a PNG, the pinned fallback
+    /// of this backend (`render` refuses it).
+    #[test]
+    fn the_extension_of_a_path_picks_the_format_and_an_unknown_one_is_a_png() {
+        let dir = std::env::temp_dir().join(format!("lc-mcp-export-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut h = Headless::demo();
+        let id = h.session.visible_cloned()[0].0;
+        for (name, magic) in [
+            ("a.JPG", &b"\xff\xd8"[..]),
+            ("a.jpeg", b"\xff\xd8"),
+            ("a.png", b"\x89PNG"),
+            ("a.bin", b"\x89PNG"),
+            ("noextension", b"\x89PNG"),
+            ("a.", b"\x89PNG"),
+        ] {
+            h.call("app.export", json!({"id": id, "path": dir.join(name).to_string_lossy(), "longEdge": 32}))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            assert!(bytes.starts_with(magic), "{name}: {:?}", &bytes[..4.min(bytes.len())]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_headless_export_is_remembered() {
         let dir = std::env::temp_dir().join(format!("lc-mcp-export-previous-{}", std::process::id()));

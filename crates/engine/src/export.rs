@@ -218,6 +218,55 @@ pub enum ExportFormat {
     Exr,
 }
 
+const NAMES_OF_ALL: [&str; 11] = {
+    let mut out = [""; 11];
+    let mut i = 0;
+    while i < ExportFormat::ALL.len() {
+        out[i] = ExportFormat::ALL[i].name();
+        i += 1;
+    }
+    out
+};
+
+/// What the extension of an export's file name picks: a still format, or (`.mp4`, `.mov`) a movie format for a video
+/// clip. The one reading of "the extension names the format" for the command line's `render -o` and the headless
+/// `export` with a `path`, so they agree on what each extension means and on refusing one that means nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionPick {
+    Still(ExportFormat),
+    Movie(crate::export_video::VideoFormat),
+}
+
+impl ExtensionPick {
+    /// What the extension of `path` names (any case; the dots of a folder name are not an extension); `None` for no
+    /// extension or one that names nothing exported.
+    pub fn of(path: &str) -> Option<Self> {
+        let ext = std::path::Path::new(path).extension()?.to_str()?;
+        match (ExportFormat::parse(ext), crate::export_video::VideoFormat::parse(ext)) {
+            (Some(f), _) => Some(Self::Still(f)),
+            (None, Some(v)) => Some(Self::Movie(v)),
+            (None, None) => None,
+        }
+    }
+
+    /// The refusal for a `path` whose extension picks nothing, naming every extension that does (built from the
+    /// formats, so a new one is listed) and `or_name_it`: how the caller can name the format instead.
+    pub fn refusal(path: &str, or_name_it: &str) -> String {
+        let mut exts: Vec<&str> = Vec::new();
+        for ext in ExportFormat::ALL
+            .iter()
+            .map(|f| f.extension())
+            .chain([crate::export_video::VideoFormat::H264, crate::export_video::VideoFormat::ProRes].map(|v| v.extension()))
+        {
+            if !ext.is_empty() && !exts.contains(&ext) {
+                exts.push(ext);
+            }
+        }
+        let list = exts.iter().map(|e| format!(".{e}")).collect::<Vec<_>>().join(" ");
+        format!("{path}: unknown extension (use {list} or {or_name_it})")
+    }
+}
+
 /// The primaries of an OpenEXR export (the samples are always linear).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -248,8 +297,31 @@ impl ExrPrimaries {
 }
 
 impl ExportFormat {
-    /// The name of each format for a message that lists them: every one [`Self::parse`] reads under its own name.
-    pub const NAMES: &'static [&'static str] = &["jpeg", "png", "tiff", "psd", "webp", "avif", "jxl", "exr", "dng", "renderedDng", "original"];
+    /// Every format, in the order messages and schemas list them. The one list: [`Self::NAMES`] is built from it, and a
+    /// test checks it holds every variant, each name [`Self::parse`] reads back, and the spelling serde writes.
+    pub const ALL: [ExportFormat; 11] =
+        [Self::Jpeg, Self::Png, Self::Tiff, Self::Psd, Self::Webp, Self::Avif, Self::Jxl, Self::Exr, Self::Dng, Self::RenderedDng, Self::Original];
+
+    /// The name of each format of [`Self::ALL`], as `to_json` writes it and a message or schema lists it (every one
+    /// [`Self::parse`] reads under its own name, in any case).
+    pub const NAMES: &'static [&'static str] = &NAMES_OF_ALL;
+
+    /// This format's own name (what serde writes into a preset or `app.export` params).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpeg",
+            Self::Png => "png",
+            Self::Tiff => "tiff",
+            Self::Psd => "psd",
+            Self::Webp => "webp",
+            Self::Avif => "avif",
+            Self::Jxl => "jxl",
+            Self::Original => "original",
+            Self::Dng => "dng",
+            Self::RenderedDng => "rendereddng",
+            Self::Exr => "exr",
+        }
+    }
 
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s.to_ascii_lowercase().as_str() {
@@ -1596,7 +1668,7 @@ pub const SIZE_PARAMS: &[&str] = &SIZE_PARAMS_ARRAY;
 
 /// The options before the size keys in [`OPTION_PARAMS`].
 const OPTION_PARAMS_BEFORE_SIZE: &[&str] = &["format", "quality"];
-/// The options after them.
+/// The options after them that describe the picture or the file written (not where, or under what name).
 const OPTION_PARAMS_AFTER_SIZE: &[&str] = &[
     "fit",
     "dontEnlarge",
@@ -1604,12 +1676,6 @@ const OPTION_PARAMS_AFTER_SIZE: &[&str] = &[
     "limitKb",
     "sharpen",
     "sharpenAmount",
-    "naming",
-    "startNumber",
-    "customText",
-    "texts",
-    "destinationMode",
-    "subfolder",
     "conflict",
     "tiffCompression",
     "dngCompression",
@@ -1635,36 +1701,34 @@ const OPTION_PARAMS_AFTER_SIZE: &[&str] = &[
     "exrPrimaries",
 ];
 
-/// `a`, `b` and `c` end to end (the length `N` is checked when this is evaluated at compile time).
-const fn concat_params<const N: usize>(a: &[&'static str], b: &[&'static str], c: &[&'static str]) -> [&'static str; N] {
-    assert!(a.len() + b.len() + c.len() == N, "the option key count is out of date");
+/// The options that choose a batch's folder and file names. An export to one exact `path` (the command line's
+/// `render -o OUT`) names its file itself, so it has no use for them and refuses them rather than ignoring them. Every
+/// option is in this list or the picture's: an option is added to [`OPTION_PARAMS`] by choosing one, so the command
+/// line takes or refuses it by rule, not by a second list.
+pub const PLACEMENT_PARAMS: &[&str] = &["naming", "startNumber", "customText", "texts", "subfolder", "destinationMode"];
+
+/// `parts` end to end (the length `N` is checked when this is evaluated at compile time).
+const fn concat_params<const N: usize>(parts: &[&[&'static str]]) -> [&'static str; N] {
     let mut out = [""; N];
     let mut n = 0;
-    let mut i = 0;
-    while i < a.len() {
-        out[n] = a[i];
-        n += 1;
-        i += 1;
+    let mut p = 0;
+    while p < parts.len() {
+        let mut i = 0;
+        while i < parts[p].len() {
+            out[n] = parts[p][i];
+            n += 1;
+            i += 1;
+        }
+        p += 1;
     }
-    i = 0;
-    while i < b.len() {
-        out[n] = b[i];
-        n += 1;
-        i += 1;
-    }
-    i = 0;
-    while i < c.len() {
-        out[n] = c[i];
-        n += 1;
-        i += 1;
-    }
+    assert!(n == N, "the option key count is out of date");
     out
 }
 
-const OPTION_PARAMS_ARRAY: [&str; 44] = concat_params(OPTION_PARAMS_BEFORE_SIZE, &SIZE_PARAMS_ARRAY, OPTION_PARAMS_AFTER_SIZE);
+const OPTION_PARAMS_ARRAY: [&str; 44] = concat_params(&[OPTION_PARAMS_BEFORE_SIZE, &SIZE_PARAMS_ARRAY, OPTION_PARAMS_AFTER_SIZE, PLACEMENT_PARAMS]);
 
 /// The export option params [`ExportOptions::from_json`] reads (and [`ExportOptions::to_json`] writes): the size keys
-/// ([`SIZE_PARAMS`]) are part of it by construction.
+/// ([`SIZE_PARAMS`]) and the [`PLACEMENT_PARAMS`] are part of it by construction.
 pub const OPTION_PARAMS: &[&str] = &OPTION_PARAMS_ARRAY;
 
 /// Why an export can't add its files to Apple Photos on this platform (`None`: it can, when the
@@ -1850,7 +1914,11 @@ impl ExportOptions {
         use serde_json::Value;
         match (p.get("format"), p.get("path").and_then(Value::as_str)) {
             (Some(f), _) => f.as_str().and_then(ExportFormat::parse).unwrap_or_default(),
-            (None, Some(path)) => std::path::Path::new(path).extension().and_then(|e| e.to_str()).and_then(ExportFormat::parse).unwrap_or(fallback),
+            (None, Some(path)) => match ExtensionPick::of(path) {
+                Some(ExtensionPick::Still(format)) => format,
+                // a movie name or one that names nothing: the caller's fallback (a clip's format is its `videoFormat`)
+                Some(ExtensionPick::Movie(_)) | None => fallback,
+            },
             (None, None) => ExportFormat::default(),
         }
     }
@@ -3628,17 +3696,16 @@ pub enum ExportedBody {
 
 impl Exported {
     /// Write the export to `path` with its sidecars (named like the Placer names them, [`sidecar_path`]), replacing
-    /// earlier files of those names: the one writer for an export to a single path outside a batch (the CLI's
-    /// `render`). `guard` is asked about every file first, so nothing is written over a catalogued original or its
+    /// earlier files of those names: a writer for an export to a single path outside a batch (the CLI's `render` goes
+    /// through the batch writer instead, with [`Destination::exact_refuses_another_files_sidecar`], which refuses
+    /// with the same text). `guard` is asked about every file first, so nothing is written over a catalogued original or its
     /// sidecar, however it is spelled; nor over a sidecar that is another file's ([`another_files_sidecar`]); and a
     /// failure writes nothing the caller didn't see ([`write_group_replacing`]). Returns the sidecars written.
     pub fn save(&self, path: &str, guard: &crate::originals::OriginalGuard) -> Result<Vec<String>, String> {
         let files = group_files(self, path);
         check_targets(guard, &files, &|_| false)?;
         if let Some(theirs) = another_files_sidecar(&files, &|p| std::path::Path::new(p).exists()) {
-            return Err(format!(
-                "{path}: not written: {theirs} belongs to another file of that name in the folder and would be replaced; choose another file name"
-            ));
+            return Err(another_files_sidecar_refusal(path, theirs));
         }
         write_group_replacing(&mut write_file, self, &files, true, &|| false).map_err(|f| f.error)
     }
@@ -4939,6 +5006,10 @@ pub struct Destination {
     /// gone, which the import then relinks. The originals guard lets exactly these paths through (FX-185 refuses any
     /// other missing original's path). Empty for every other export.
     pub restores: Vec<String>,
+    /// With `exact` under Overwrite: a file name whose sidecar is another file's ([`another_files_sidecar`]) is
+    /// refused, naming that file, where a batch takes the next number. For a caller whose one file name is the
+    /// whole request (the CLI's `render ... -o OUT`): writing `OUT-2` and saying nothing would be a different file.
+    pub exact_refuses_another_files_sidecar: bool,
 }
 
 /// Writes a new file ([`write_file_new`]): `Ok(false)` when the name is taken.
@@ -4948,7 +5019,7 @@ impl Destination {
     /// A destination on this computer's disk: folder `dir`, or the file `exact`, with
     /// [`write_file_new`] for the files that must be new.
     pub fn on_disk(dir: String, exact: Option<String>) -> Self {
-        Destination { dir, exact, write_new: Some(write_file_new), restores: Vec::new() }
+        Destination { dir, exact, write_new: Some(write_file_new), restores: Vec::new(), exact_refuses_another_files_sidecar: false }
     }
 }
 
@@ -5271,6 +5342,12 @@ fn write_with(path: &str, bytes: &[u8], durable: bool) -> Result<(), String> {
 pub(crate) fn another_files_sidecar<'a>(files: &'a [String], exists: &dyn Fn(&str) -> bool) -> Option<&'a String> {
     let (main, sidecars) = files.split_first()?;
     sidecars.iter().find(|p| exists(p)).filter(|_| another_file_of_its_stem(main))
+}
+
+/// The refusal for the file name `path` whose sidecar `theirs` belongs to another file: the one text of every caller that
+/// refuses rather than numbers ([`Exported::save`], a [`Destination`] with `exact_refuses_another_files_sidecar`).
+fn another_files_sidecar_refusal(path: &str, theirs: &str) -> String {
+    format!("{path}: not written: {theirs} belongs to another file of that name in the folder and would be replaced; choose another file name")
 }
 
 /// Whether the folder of the exported file `main` holds another file of its stem (compared as the volume compares names,
@@ -6234,6 +6311,9 @@ impl<'a> Placer<'a> {
             another_files_sidecar(&files, exists).is_none()
                 && !files.iter().any(|p| taken.contains(p) || appeared.borrow().contains(p) || guard.claims(std::path::Path::new(p)))
         };
+        // (looked up only for a caller that asked to be told: it lists the folder)
+        let theirs_in_the_way =
+            || exact.filter(|_| self.to.exact_refuses_another_files_sidecar).and_then(|_| another_files_sidecar(&group(&requested), exists).cloned());
         let path = if let Err(err) = refused {
             Err(err)
         } else if !busy(&requested) {
@@ -6243,6 +6323,8 @@ impl<'a> Placer<'a> {
                 // Overwrite replaces files from earlier runs, never another photo of this
                 // same batch: a name already written by this batch gets the next free one
                 Conflict::Overwrite if ours(&requested) => unique(),
+                // a caller whose one file name is the request is told, not given `-2` ([`Destination`])
+                Conflict::Overwrite if let Some(theirs) = theirs_in_the_way() => Err(another_files_sidecar_refusal(&requested, &theirs)),
                 Conflict::Overwrite if !replaceable(&requested) && !group(&requested).iter().any(|p| guard.claims(std::path::Path::new(p))) => {
                     next_name(&replaceable)
                 }
@@ -8260,14 +8342,71 @@ mod tests {
         assert_eq!(all.file_name_for(&p, &Catalog::new(), 2), "20260930-IMG-043.tif");
     }
 
-    /// A format refusal names every format that is accepted, and each name in the list is one.
+    /// The format list is one list: it holds every variant once, each name reads back as its own format and is the
+    /// spelling serde writes (what `to_json` and a preset hold, what the MCP schema offers), the refusal names every
+    /// format, and an extension picks its format whatever the case.
+    #[test]
+    fn the_format_list_holds_every_format_and_agrees_with_parse_and_serde() {
+        // an exhaustive match: a variant added to the enum stops this compiling until it has an index here, and
+        // `ALL` must then hold it at that index
+        fn index(f: ExportFormat) -> usize {
+            match f {
+                ExportFormat::Jpeg => 0,
+                ExportFormat::Png => 1,
+                ExportFormat::Tiff => 2,
+                ExportFormat::Psd => 3,
+                ExportFormat::Webp => 4,
+                ExportFormat::Avif => 5,
+                ExportFormat::Jxl => 6,
+                ExportFormat::Exr => 7,
+                ExportFormat::Dng => 8,
+                ExportFormat::RenderedDng => 9,
+                ExportFormat::Original => 10,
+            }
+        }
+        let mut seen = vec![false; ExportFormat::ALL.len()];
+        for f in ExportFormat::ALL {
+            assert!(!std::mem::replace(&mut seen[index(f)], true), "{f:?} is listed twice");
+            assert_eq!(ExportFormat::parse(f.name()), Some(f), "{}", f.name());
+            assert_eq!(ExportFormat::parse(&f.name().to_ascii_uppercase()), Some(f));
+            assert_eq!(serde_json::to_value(f).ok(), Some(json!(f.name())), "serde spells {f:?} differently from its name");
+        }
+        assert!(seen.iter().all(|s| *s), "a format is missing from ExportFormat::ALL: {seen:?}");
+        assert_eq!(ExportFormat::NAMES, ExportFormat::ALL.map(ExportFormat::name));
+        assert_eq!(ExportFormat::NAMES.len(), 11);
+    }
+
+    /// An extension picks a still format or a movie format, in any case; one that names nothing is refused with the
+    /// extensions that do work.
+    #[test]
+    fn an_extension_picks_a_format_or_is_refused_with_the_extensions_that_work() {
+        use crate::export_video::VideoFormat;
+        for (path, pick) in [
+            ("a.jpg", Some(ExtensionPick::Still(ExportFormat::Jpeg))),
+            ("/x.png/a.TIF", Some(ExtensionPick::Still(ExportFormat::Tiff))),
+            ("a.dng", Some(ExtensionPick::Still(ExportFormat::Dng))),
+            ("a.mp4", Some(ExtensionPick::Movie(VideoFormat::H264))),
+            ("a.MOV", Some(ExtensionPick::Movie(VideoFormat::ProRes))),
+            ("a.xyz", None),
+            ("a", None),
+            ("a.", None),
+            ("/x.png/a", None),
+        ] {
+            assert_eq!(ExtensionPick::of(path), pick, "{path}");
+        }
+        let why = ExtensionPick::refusal("a.bin", "name the format");
+        assert!(why.starts_with("a.bin: unknown extension") && why.ends_with("or name the format)"), "{why}");
+        for f in ExportFormat::ALL.iter().filter(|f| **f != ExportFormat::Original) {
+            assert!(why.contains(&format!(".{}", f.extension())), "{f:?}: {why}");
+        }
+        assert!(why.contains(".mp4") && why.contains(".mov"), "{why}");
+    }
+
+    /// A format refusal names every format that is accepted.
     #[test]
     fn the_format_refusal_names_every_format() {
-        for name in ExportFormat::NAMES {
-            assert!(ExportFormat::parse(name).is_some(), "{name}");
-        }
         let why = ExportOptions::from_params(&json!({"format": "gif"})).err().map(|e| e.to_string()).unwrap_or_default();
-        for name in ["jpeg", "png", "tiff", "psd", "webp", "avif", "jxl", "exr", "dng", "renderedDng", "original"] {
+        for name in ExportFormat::NAMES {
             assert!(why.contains(name), "{name}: {why}");
         }
     }
@@ -8364,6 +8503,25 @@ mod tests {
                 assert!(SIZE_PARAMS.contains(&key.as_str()), "{key} is written as a size but is not in SIZE_PARAMS");
             }
         }
+    }
+
+    /// The option list has no key twice and shares none with the targets, and holds what it held before it was built
+    /// from parts (an option dropped from it would be refused as unknown).
+    #[test]
+    fn the_option_list_is_whole_and_apart_from_the_targets() {
+        let mut seen = std::collections::HashSet::new();
+        for key in OPTION_PARAMS {
+            assert!(seen.insert(*key), "{key} is listed twice");
+            assert!(!TARGET_PARAMS.contains(key), "{key} is both an option and a target");
+        }
+        for key in PLACEMENT_PARAMS.iter().chain(SIZE_PARAMS) {
+            assert!(OPTION_PARAMS.contains(key), "{key}");
+        }
+        // every key `to_json` writes for the default options is an option
+        for key in ExportOptions::default().to_json().as_object().into_iter().flat_map(|o| o.keys()) {
+            assert!(OPTION_PARAMS.contains(&key.as_str()), "to_json writes {key}, which is not in OPTION_PARAMS");
+        }
+        assert_eq!(OPTION_PARAMS.len(), 44);
     }
 
     #[test]

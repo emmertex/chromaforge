@@ -375,6 +375,35 @@ fn export_without_token_finishes_after_eof() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A clip exported to one `path` takes the movie format of the extension (`.mp4` H.264, `.mov` ProRes, the one engine
+/// reading the command line's `render` uses too), unless `videoFormat` says otherwise.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_clip_exported_to_a_movie_path_takes_the_extensions_movie_format() {
+    let dir = std::env::temp_dir().join(format!("lcc-mcp-e2e-video-ext-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let clip = dir.join("clip.mp4");
+    lcc_video::test_util::write_clip(&clip, 64, 48, 12, |_| 120, &[]);
+    let mut server = Server::new(Box::new(Headless::default()));
+    let imported = session(&mut server, &[call(1, "import", json!({"paths": [clip.to_string_lossy()]}))]);
+    let id = imported[0]["result"]["structuredContent"]["imported"][0].as_u64().unwrap();
+    for (name, extra, codec) in [
+        ("a.mp4", json!({}), "h264"),
+        ("b.MOV", json!({}), "prores"),
+        ("c.mov", json!({"videoFormat": "h264"}), "h264"),
+        ("d.mp4", json!({"videoFormat": "prores"}), "prores"),
+    ] {
+        let mut args = json!({"id": id, "path": dir.join(name).to_string_lossy(), "videoMaxSide": 32});
+        args.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let r = &session(&mut server, &[call(2, "export", args)])[0];
+        assert_eq!(r["result"]["isError"], false, "{name}: {r}");
+        let written = dir.join(name);
+        assert_eq!(lcc_video::probe(&written).unwrap().codec, codec, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// M14: a synthetic clip through the headless MCP server: import, video state, trim, seek,
 /// capture a frame, export as a movie, undo, and photo-only tools refused for the clip.
 #[cfg(not(target_arch = "wasm32"))]

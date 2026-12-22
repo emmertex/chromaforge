@@ -243,7 +243,7 @@ fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate:
     // durable and never replacing: the TIFF becomes a library photo the external editor then changes, and a file that
     // appears under the picked name while it renders is left alone
     let write_new = Some(crate::export::write_file_new_durable as crate::export::NewFileWrite);
-    let to = crate::export::Destination { dir: dir.clone(), exact: None, write_new, restores };
+    let to = crate::export::Destination { dir: dir.clone(), exact: None, write_new, restores, exact_refuses_another_files_sidecar: false };
     let mut replace = |path: &str, _: &[u8]| Err(format!("{path}: an edit copy is only written as a new file"));
     let files = crate::export::export_batch(s, &[id], opts, &to, &mut replace, &|path| Path::new(path).exists()).map_err(|e| bad(cmd, e))?;
     let out = files.iter().find_map(crate::export::FileOutcome::written_path).map(str::to_string).ok_or_else(|| bad(cmd, "nothing was written"))?;

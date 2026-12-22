@@ -526,6 +526,12 @@ fn core_tools_have_hints_and_reject_unknown_keys() {
         for key in lcc_engine::export::OPTION_PARAMS.iter().chain(lcc_engine::export::TARGET_PARAMS) {
             assert!(export["inputSchema"]["properties"].get(*key).is_some(), "missing export argument {key}");
         }
+        // the formats offered are the engine's list, spelled as it parses and writes them
+        let offered: Vec<&str> = export["inputSchema"]["properties"]["format"]["enum"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(offered, lcc_engine::export::ExportFormat::NAMES);
+        for name in &offered {
+            assert!(lcc_engine::export::ExportFormat::parse(name).is_some_and(|f| f.name() == *name), "{name}");
+        }
         let before = rpc(&mut s, 2, "resources/read", json!({"uri":"lcc://library"}));
         let image = rpc(&mut s, 2, "tools/call", json!({"name":"render_preview","arguments":{"max_side":64}}));
         assert_eq!(image["result"]["isError"], false, "{image}");

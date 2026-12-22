@@ -864,31 +864,53 @@ fn render_applies_an_export_preset() {
     assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&input).unwrap(), "the preset's format");
 }
 
-/// Options `render` has no use for are an error, never ignored.
+/// Options `render` has no use for are an error, never ignored: every target but `preset`, and every option that
+/// chooses a batch's folder or file names, from the engine's own lists (so none is left out of a hand-typed copy).
 #[test]
 fn render_refuses_options_it_cannot_honour() {
+    use lcc_engine::export::{PLACEMENT_PARAMS, TARGET_PARAMS};
     let input = tmp("no-in.png");
     gradient_png(&input);
     let out = tmp("no-out.jpg");
-    for opt in [
-        "naming=x",
-        "subfolder=x",
-        "startNumber=3",
-        "destinationMode=sameAsOriginal",
-        "customText=x",
-        "texts={}",
-        "dir=x",
-        "path=x",
-        "id=1",
-        "ids=[1]",
-        "background=true",
-        "pluginDestination={}",
-    ] {
-        let (ok, err) = render_to(&input, &out, &["--opt", opt]);
-        let key = opt.split('=').next().unwrap();
+    let refused: Vec<&str> = TARGET_PARAMS.iter().filter(|k| **k != "preset").chain(PLACEMENT_PARAMS).copied().collect();
+    assert!(refused.len() >= 12, "the engine lists the targets and the naming options: {refused:?}");
+    for key in refused {
+        let opt = format!("{key}=1");
+        let (ok, err) = render_to(&input, &out, &["--opt", &opt]);
         assert!(!ok && err.contains(&format!("--opt {key}:")), "{opt}: {err}");
         assert!(!out.exists(), "{opt}: nothing written");
     }
+}
+
+/// `render -o OUT` beside another program's `OUT.NEF` and its `OUT.xmp`, as an Original export (which writes `OUT.xmp`
+/// too): refused, as the manual says, naming the sidecar in the way. Before, the batch writer numbered it and wrote
+/// `OUT-2.png`, a different file than the one asked for, and exited 0.
+#[test]
+fn render_refuses_a_name_whose_sidecar_is_another_files() {
+    let input = tmp("sx-in.png");
+    gradient_png(&input);
+    let dir = input.parent().unwrap().to_path_buf();
+    let out = dir.join("sx-out.png");
+    std::fs::write(dir.join("sx-out.NEF"), b"another program's raw").unwrap();
+    std::fs::write(dir.join("sx-out.xmp"), b"its sidecar").unwrap();
+    let (ok, err) = render_to(&input, &out, &["--opt", "format=original"]);
+    assert!(!ok, "{err}");
+    assert!(err.contains("sx-out.xmp") && err.contains("belongs to another file"), "{err}");
+    assert!(!out.exists() && !dir.join("sx-out-2.png").exists() && !dir.join("sx-out-2.xmp").exists(), "nothing was written");
+    assert_eq!(std::fs::read(dir.join("sx-out.xmp")).unwrap(), b"its sidecar", "their sidecar is untouched");
+    // with no other file of the name beside it, the sidecar is the render's own and is replaced, as asked
+    std::fs::remove_file(dir.join("sx-out.NEF")).unwrap();
+    let (ok, err) = render_to(&input, &out, &["--opt", "format=original"]);
+    assert!(ok, "{err}");
+    assert!(out.exists() && !dir.join("sx-out-2.png").exists());
+    assert_ne!(std::fs::read(dir.join("sx-out.xmp")).unwrap(), b"its sidecar");
+    // Add number is the person's own choice of numbering, and still numbers
+    std::fs::write(dir.join("sx-out.NEF"), b"another program's raw").unwrap();
+    std::fs::write(dir.join("sx-out.xmp"), b"its sidecar").unwrap();
+    std::fs::remove_file(&out).unwrap();
+    let (ok, err) = render_to(&input, &out, &["--opt", "format=original", "--opt", "conflict=unique"]);
+    assert!(ok, "{err}");
+    assert!(dir.join("sx-out-2.png").exists(), "numbered when the person asked for numbers");
 }
 
 /// A still photo to `-o out.mp4` / `.mov` wrote JPEG bytes under the movie name, with a success message.
