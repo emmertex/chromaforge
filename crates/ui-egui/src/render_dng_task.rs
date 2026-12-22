@@ -76,6 +76,8 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
                     if cancelled {
                         m += " · cancelled";
                     }
+                    let warnings: Vec<&str> = r.field("warnings").as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                    m += &crate::export_task::warnings_note(&warnings);
                     app.last_render_dng = Some(r);
                     m
                 }

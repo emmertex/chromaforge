@@ -253,6 +253,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/edit_in.rs::say_warnings::Toast::new::{name}{}",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/edit_in.rs::after_command::Toast::new::Couldn't open the editor: {e}",
    "class": "failure"
   },
