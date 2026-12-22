@@ -114,6 +114,7 @@
   "Export {n} photo{}": "{n} 枚の写真を書き出し{:.0}",
   "Exported the camera profile for {}": "{} のカメラプロファイルを書き出しました",
   "Exported timelapse: {photos} photos, {frames} frames": "タイムラプスを書き出しました：写真 {photos} 枚、{frames} フレーム",
+  "Exported {date}": "書き出し日: {date}",
   "Exported {n} export preset{}": "書き出しプリセットを {n} 件書き出しました{:.0}",
   "Exported {n} file(s)": "{n} 個のファイルを書き出しました",
   "Exported {n} metadata preset{}": "メタデータプリセットを {n} 件書き出しました{:.0}",

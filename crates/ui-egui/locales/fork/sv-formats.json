@@ -119,6 +119,7 @@
   "Export {n} photo{}": "Exportera foton: {n}{:.0}",
   "Exported the camera profile for {}": "Exporterade kameraprofilen för {}",
   "Exported timelapse: {photos} photos, {frames} frames": "Timelapse exporterad: {photos} foton, {frames} bildrutor",
+  "Exported {date}": "Exporterad {date}",
   "Exported {n} export preset{}": "Exporterade exportförinställningar: {n}{:.0}",
   "Exported {n} file(s)": "Exporterade filer: {n}",
   "Exported {n} metadata preset{}": "Exporterade metadataförinställningar: {n}{:.0}",

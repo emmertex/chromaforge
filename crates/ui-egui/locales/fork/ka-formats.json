@@ -132,6 +132,7 @@
   "Exported the camera profile for {}": "კამერის პროფილი ექსპორტირებულია: {}",
   "Exported timelapse: {photos} photos, {frames} frames": "ტაიმლაფსი ექსპორტირებულია: {photos} ფოტო, {frames} კადრი",
   "Exported to {path}": "ექსპორტირებულია: {path}",
+  "Exported {date}": "ექსპორტირებულია {date}",
   "Exported {n} export preset{}": "ექსპორტირებული ექსპორტის პრესეტები: {n}{:.0}",
   "Exported {n} file(s)": "ექსპორტირებულია {n} ფაილი",
   "Exported {n} metadata preset{}": "ექსპორტირებული მეტამონაცემების პრესეტები: {n}{:.0}",

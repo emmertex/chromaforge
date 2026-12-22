@@ -115,6 +115,7 @@
   "Export {n} photo{}": "Exportovat fotky: {n}{:.0}",
   "Exported the camera profile for {}": "Profil fotoaparátu exportován pro: {}",
   "Exported timelapse: {photos} photos, {frames} frames": "Exportován časosběr: {photos} fotek, {frames} snímků",
+  "Exported {date}": "Exportováno {date}",
   "Exported {n} export preset{}": "Exportované předvolby exportu: {n}{:.0}",
   "Exported {n} file(s)": "Exportováno souborů: {n}",
   "Exported {n} metadata preset{}": "Exportované předvolby metadat: {n}{:.0}",

@@ -116,6 +116,7 @@
   "Export {n} photo{}": "Ekspor {n} foto{:.0}",
   "Exported the camera profile for {}": "Profil kamera untuk {} diekspor",
   "Exported timelapse: {photos} photos, {frames} frames": "Timelapse diekspor: {photos} foto, {frames} frame",
+  "Exported {date}": "Diekspor {date}",
   "Exported {n} export preset{}": "{n} preset ekspor diekspor{:.0}",
   "Exported {n} file(s)": "{n} file diekspor",
   "Exported {n} metadata preset{}": "{n} preset metadata diekspor{:.0}",

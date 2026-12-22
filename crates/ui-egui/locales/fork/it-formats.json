@@ -115,6 +115,7 @@
   "Export {n} photo{}": "Esporta {n} foto{:.0}",
   "Exported the camera profile for {}": "Profilo fotocamera esportato per {}",
   "Exported timelapse: {photos} photos, {frames} frames": "Timelapse esportato: {photos} foto, {frames} fotogrammi",
+  "Exported {date}": "Esportata il {date}",
   "Exported {n} export preset{}": "Predefiniti di esportazione esportati: {n}{:.0}",
   "Exported {n} file(s)": "{n} file esportati",
   "Exported {n} metadata preset{}": "Predefiniti metadati esportati: {n}{:.0}",

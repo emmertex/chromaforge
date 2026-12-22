@@ -114,6 +114,7 @@
   "Export {n} photo{}": "匯出 {n} 張照片{:.0}",
   "Exported the camera profile for {}": "已匯出 {} 的相機描述檔",
   "Exported timelapse: {photos} photos, {frames} frames": "已輸出縮時影片：{photos} 張照片，{frames} 個影格",
+  "Exported {date}": "匯出於 {date}",
   "Exported {n} export preset{}": "已轉存 {n} 個轉存預設集{:.0}",
   "Exported {n} file(s)": "已輸出 {n} 個檔案",
   "Exported {n} metadata preset{}": "已轉存 {n} 個中繼資料預設集{:.0}",

@@ -117,6 +117,7 @@
   "Export {n} photo{}": "Vie kuvia: {n}{:.0}",
   "Exported the camera profile for {}": "Kameraprofiili viety: {}",
   "Exported timelapse: {photos} photos, {frames} frames": "Aikaviive viety: kuvia {photos}, ruutuja {frames}",
+  "Exported {date}": "Viety {date}",
   "Exported {n} export preset{}": "Viety vientiesiasetuksia: {n}{:.0}",
   "Exported {n} file(s)": "Viety tiedostoja: {n}",
   "Exported {n} metadata preset{}": "Viety metatietoesiasetuksia: {n}{:.0}",
