@@ -1616,6 +1616,13 @@ pub struct LccApp {
 }
 
 impl LccApp {
+    /// Whether work that starts by itself may begin: not while the launch's catalog read or format upgrade is still in
+    /// flight, when there is no catalog yet to start it on. True with a catalog open, with a problem window waiting
+    /// for a choice, and in a session that has no catalog.
+    pub fn catalog_ready(&self) -> bool {
+        !self.library_problem.as_ref().is_some_and(|p| p.opening || p.upgrading)
+    }
+
     /// A close the host started (⌘W, the close button) is answered by Open Catalog over the library on show, and the
     /// window stays. Not while a quit question is up or the quit is under way, with no library open (a catalog that
     /// couldn't be opened has its own window), or when switching catalogs isn't possible now (an import running):
@@ -3568,8 +3575,11 @@ impl LccApp {
         self.lap(&mut lap, "logic.dust");
         panels::faces::pump(self, ctx);
         self.lap(&mut lap, "logic.faces");
-        // (lapped inside: focus points, source colours, search indexing)
-        focus_scan::pump(self, ctx);
+        // (lapped inside: focus points, source colours, search indexing; they start work on their own, so not
+        // while the launch open is still reading the catalog)
+        if self.catalog_ready() {
+            focus_scan::pump(self, ctx);
+        }
         lap = now_ms();
         eye_strip::reject_pump(self);
         self.faces_detect_pump();
