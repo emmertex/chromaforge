@@ -344,6 +344,33 @@ impl LoadOptions {
     pub fn at(self, path: &str) -> LoadOptions {
         LoadOptions { path: Some(path.to_string()), ..self }
     }
+
+    /// A key for the options that change a raw's colour model (what `SourceInfo::white_scale` and `green_probe` are
+    /// worked out from): the camera choice and its look, the colour to start from, and which decoder reads each
+    /// camera. Two options with the same key give the same colour model for one file; this is the one definition of
+    /// which options those are (`crate::files::film_inputs_of` remembers its answers by it).
+    ///
+    /// Every field is named: a new field fails to compile here until it is decided whether it changes the colour
+    /// model. The others do not: they change the pixels (outliers, pixel repair, highlights, binning) or what is
+    /// measured on them (noise), or are no setting (`path`, `known_noise`), and the colour model is read from the
+    /// file's tags and the white balance alone.
+    pub(crate) fn colour_model_key(&self) -> String {
+        let LoadOptions {
+            colour,
+            camera,
+            camera_look,
+            decoders,
+            outliers: _,
+            pixel_fix: _,
+            highlight: _,
+            path: _,
+            keep_binned: _,
+            sensor_noise: _,
+            linear_noise: _,
+            known_noise: _,
+        } = self;
+        format!("{camera}\u{1}{camera_look}\u{1}{colour:?}\u{1}{decoders}")
+    }
 }
 
 /// [`FileLoader`] for a thumbnail: a raw file that keeps smaller copies of its raw image (Lightroom's merged DNGs)
@@ -6633,6 +6660,53 @@ mod tests {
         let (_, raw) = &sources[0];
         let raw = DecodedSource { options: measured.clone(), ..raw.clone() };
         assert!(raw.serves(&base) && raw.serves(&measured), "the noise measured is not a reason to decode again");
+    }
+
+    /// Every field of [`LoadOptions`], and whether a change of it changes the colour model the film inputs are remembered by
+    /// ([`LoadOptions::colour_model_key`]): the camera choice, its look, the colour to start from and the decoders do, and
+    /// nothing else does (a new field fails to compile here until its row says which).
+    #[test]
+    fn the_colour_model_key_changes_with_exactly_the_options_that_change_the_colour_model() {
+        let base = LoadOptions::default();
+        let LoadOptions {
+            colour: _,
+            outliers: _,
+            camera: _,
+            camera_look: _,
+            pixel_fix: _,
+            highlight: _,
+            decoders: _,
+            path: _,
+            keep_binned: _,
+            sensor_noise: _,
+            linear_noise: _,
+            known_noise: _,
+        } = base.clone();
+        let with = |f: &dyn Fn(&mut LoadOptions)| {
+            let mut o = base.clone();
+            f(&mut o);
+            o
+        };
+        // (field, the options with only it changed, whether the key changes)
+        let rows: Vec<(&str, LoadOptions, bool)> = vec![
+            ("colour", with(&|o| o.colour = lcc_develop::CameraColour::Colorimetric), true),
+            ("camera", with(&|o| o.camera = "lc".into()), true),
+            ("camera_look", with(&|o| o.camera_look = !base.camera_look), true),
+            ("decoders", with(&|o| o.decoders = base.decoders.wrapping_add(1)), true),
+            ("outliers", with(&|o| o.outliers = !base.outliers), false),
+            ("pixel_fix", with(&|o| o.pixel_fix = !base.pixel_fix), false),
+            ("highlight", with(&|o| o.highlight = lcc_raw::highlight::Mode::Opposed), false),
+            ("path", with(&|o| o.path = Some("/photos/a.nef".into())), false),
+            ("keep_binned", with(&|o| o.keep_binned = !base.keep_binned), false),
+            ("sensor_noise", with(&|o| o.sensor_noise = !base.sensor_noise), false),
+            ("linear_noise", with(&|o| o.linear_noise = !base.linear_noise), false),
+            ("known_noise", with(&|o| o.known_noise = Some([1, 2])), false),
+        ];
+        assert_eq!(rows.len(), 12, "one row per field");
+        for (field, changed, moves) in &rows {
+            assert_ne!(changed, &base, "{field}: the row changes something");
+            assert_eq!(changed.colour_model_key() != base.colour_model_key(), *moves, "{field} changed");
+        }
     }
 
     /// A cached view `cached_w` × `cached_h` serves a request for `max_w` × `max_h`: not when it would be enlarged by more
