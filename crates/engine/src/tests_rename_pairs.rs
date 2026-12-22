@@ -617,6 +617,43 @@ fn a_dropped_sidecar_comes_back_on_undo_on_a_real_disk() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The one pair planner a rename and a move to a folder both call claims a photo and its companion together, with the
+/// sidecar names each brings, so a caller cannot take the companion's names out of the account: a second pair is
+/// blocked on the first pair's companion name and on a sidecar name the first pair claimed, and the block says whether
+/// the photo's or the companion's names met it.
+#[test]
+fn the_pair_planner_claims_the_companion_and_its_sidecar_names() {
+    use crate::rename::{Blocked, Claims, ListedSources};
+    let fs = FakeFs::new(
+        false,
+        &[("/p/a.CR3", "a"), ("/p/a.JPG", "aj"), ("/q/b.CR3", "b"), ("/q/a.JPG", "bj"), ("/r/z.CR3", "z"), ("/r/z.png", "zp"), ("/r/z.xmp", "zs")],
+    );
+    let disk = ListedSources::new(&fs, &[]);
+    let exists = |p: &Path| fs.exists(p);
+    let mut claims = Claims::default();
+    let first = ("/p/a.CR3", "/t/a.CR3");
+    let first_companion = Some(("/p/a.JPG", "/t/a.JPG"));
+    assert_eq!(claims.pair_blocker(&disk, &exists, first, first_companion), None, "nothing is claimed yet");
+    claims.claim_pair(&disk, first, first_companion);
+    let blocked = |photo, companion| claims.pair_blocker(&disk, &exists, photo, companion);
+    // a second pair whose raw is free but whose companion would take the first companion's name
+    assert_eq!(
+        blocked(("/q/b.CR3", "/t/b.CR3"), Some(("/q/a.JPG", "/t/a.JPG"))),
+        Some(Blocked::Companion(PathBuf::from("/t/a.JPG"))),
+        "the companion's name was claimed with the pair"
+    );
+    // a raw on the first raw's name: the photo's block, whatever its companion does
+    assert_eq!(blocked(("/q/b.CR3", "/t/a.CR3"), None), Some(Blocked::Photo(PathBuf::from("/t/a.CR3"))));
+    // a companion with a sidecar of its own, on a name that is free but whose stem sidecar name is claimed
+    assert_eq!(
+        blocked(("/r/z.CR3", "/t/z.CR3"), Some(("/r/z.png", "/t/a.png"))),
+        Some(Blocked::Companion(PathBuf::from("/t/a.xmp"))),
+        "the sidecar name a claimed pair brings is taken"
+    );
+    // names nothing claimed: free
+    assert_eq!(blocked(("/r/z.CR3", "/t/z.CR3"), Some(("/r/z.png", "/t/z.png"))), None);
+}
+
 /// A sidecar copy that a rollback can't remove is named.
 #[test]
 fn a_copy_left_by_a_rollback_is_reported() {
@@ -756,6 +793,33 @@ fn move_to_folder_minds_companions_and_sidecar_names() {
     assert!(to.join("IMG.JPG").is_file() && !from.join("IMG.JPG").exists());
     assert_eq!(s.catalog.photo(PhotoId(2)).unwrap().companion_jpeg.as_deref().map(PathBuf::from), Some(to.join("IMG.JPG")));
     assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().companion_jpeg, None);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Move to Folder claims each photo's companion with it, as a rename does: two raws from two folders whose companion
+/// JPEGs have one name are refused (the second's companion is named), and nothing moves. Photos whose companions have
+/// different names move together.
+#[test]
+fn move_to_folder_refuses_two_companions_of_one_name() {
+    let root = temp("move-companions");
+    let (a, b, to) = (root.join("a"), root.join("b"), root.join("to"));
+    std::fs::create_dir_all(&to).unwrap();
+    write(&a, &[("X.CR3", "1"), ("X.JPG", "1j")]);
+    write(&b, &[("Y.CR3", "2"), ("X.JPG", "2j")]);
+    let mut s = session(vec![disk_record(1, &a.join("X.CR3"), Some(&a.join("X.JPG"))), disk_record(2, &b.join("Y.CR3"), Some(&b.join("X.JPG")))]);
+    s.execute("library.select", &json!({"ids": [1, 2], "active": 1})).unwrap();
+    let err = s.execute("photo.moveToFolder", &json!({"ids": [1, 2], "folder": to})).unwrap_err().to_string();
+    assert!(err.contains("X.JPG (the companion JPEG of Y.CR3, or its sidecar)") && err.contains("nothing was moved"), "{err}");
+    assert!(a.join("X.JPG").is_file() && b.join("X.JPG").is_file() && b.join("Y.CR3").is_file());
+    assert_eq!(std::fs::read_dir(&to).unwrap().count(), 0, "nothing moved");
+    // another name for the second companion: both pairs move, and undo takes them back
+    std::fs::rename(b.join("X.JPG"), b.join("Y.JPG")).unwrap();
+    let mut s = session(vec![disk_record(1, &a.join("X.CR3"), Some(&a.join("X.JPG"))), disk_record(2, &b.join("Y.CR3"), Some(&b.join("Y.JPG")))]);
+    s.execute("library.select", &json!({"ids": [1, 2], "active": 1})).unwrap();
+    s.execute("photo.moveToFolder", &json!({"ids": [1, 2], "folder": to})).unwrap();
+    assert_eq!(std::fs::read_dir(&to).unwrap().count(), 4);
+    step(&mut s, "edit.undo");
+    assert!(a.join("X.JPG").is_file() && b.join("Y.JPG").is_file() && std::fs::read_dir(&to).unwrap().count() == 0);
     std::fs::remove_dir_all(root).unwrap();
 }
 

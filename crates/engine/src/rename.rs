@@ -1674,7 +1674,7 @@ impl Claims {
     /// sidecar it brings can go there. A sidecar name is taken when another file's packet is, or
     /// will be, under it: the move would otherwise leave this file's own behind and put the photo
     /// beside the wrong one.
-    pub(crate) fn blocker(&self, fs: &ListedSources<'_>, exists: &dyn Fn(&Path) -> bool, from: &str, to: &str) -> Option<PathBuf> {
+    fn blocker(&self, fs: &ListedSources<'_>, exists: &dyn Fn(&Path) -> bool, from: &str, to: &str) -> Option<PathBuf> {
         let (f, t) = (Path::new(from), Path::new(to));
         if self.names.contains(to) {
             return Some(t.to_path_buf());
@@ -1717,7 +1717,7 @@ impl Claims {
     }
 
     /// Claim `to` and the sidecar names `from` brings there.
-    pub(crate) fn claim(&mut self, fs: &dyn MoveFs, from: &str, to: &str) {
+    fn claim(&mut self, fs: &dyn MoveFs, from: &str, to: &str) {
         let mut names = vec![to.to_string()];
         for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
             let dst = sidecar_name(to, naming, false);
@@ -1725,6 +1725,50 @@ impl Claims {
             names.push(dst.to_string_lossy().to_string());
         }
         self.names.extend(names);
+    }
+}
+
+/// What stands in the way of a photo, with its companion JPEG, taking new paths ([`Claims::pair_blocker`]).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Blocked {
+    /// The taken name: the photo's new path, or one of its sidecars'.
+    Photo(PathBuf),
+    /// The taken name: the companion JPEG's new path, or one of its sidecars'.
+    Companion(PathBuf),
+}
+
+impl Claims {
+    /// The companion JPEG of the photo at `path` that a rename or a move takes along, from the one recorded for it
+    /// (`recorded`): a companion that is a file on the disk and is not the photo itself (spelled another way). `None`
+    /// when there is none to move: a missing companion has nothing to take.
+    pub(crate) fn companion_to_move<'a>(fs: &dyn MoveFs, path: &str, recorded: Option<&'a str>) -> Option<&'a str> {
+        recorded.filter(|c| folded_path(c) != folded_path(path) && fs.is_file(Path::new(c)))
+    }
+
+    /// What stops the pair `photo` (from, to) and its `companion` (from, to) becoming those paths: the photo's names
+    /// first, then the companion's, each with the sidecar names it brings ([`Claims::blocker`]). The one check for a rename
+    /// and for a move to another folder, so neither can leave the companion's names out of it.
+    pub(crate) fn pair_blocker(
+        &self,
+        fs: &ListedSources<'_>,
+        exists: &dyn Fn(&Path) -> bool,
+        photo: (&str, &str),
+        companion: Option<(&str, &str)>,
+    ) -> Option<Blocked> {
+        if let Some(taken) = self.blocker(fs, exists, photo.0, photo.1) {
+            return Some(Blocked::Photo(taken));
+        }
+        let (from, to) = companion?;
+        self.blocker(fs, exists, from, to).map(Blocked::Companion)
+    }
+
+    /// Claim the paths of the pair [`Claims::pair_blocker`] cleared: the photo's and the companion's, with the sidecar
+    /// names each brings.
+    pub(crate) fn claim_pair(&mut self, fs: &dyn MoveFs, photo: (&str, &str), companion: Option<(&str, &str)>) {
+        if let Some((from, to)) = companion {
+            self.claim(fs, from, to);
+        }
+        self.claim(fs, photo.0, photo.1);
     }
 }
 
@@ -1771,20 +1815,18 @@ fn plan_rename_core(
                 // the companion JPEG (issue #1692) follows the photo's new name, keeping its own
                 // extension: `Trip-1.CR2` puts `Trip-1.JPG` beside it, so a name is free only for
                 // both. One that isn't on disk has nothing to move.
-                let c_from = p.companion_jpeg.as_deref().filter(|c| folded_path(c) != folded_path(path) && fs.is_file(Path::new(c)));
+                let c_from = Claims::companion_to_move(&fs, path, p.companion_jpeg.as_deref());
                 let c_ext = c_from.and_then(|c| Path::new(c).extension()).map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
                 let c_name = |name: &str| format!("{}{c_ext}", split_ext(name).0);
+                let c_target = |name: &str| c_from.map(|_| beside(&c_name(name)));
                 let name = pick(&|name| {
-                    claims.blocker(&fs, exists, path, &beside(name)).is_none()
-                        && c_from.is_none_or(|c| claims.blocker(&fs, exists, c, &beside(&c_name(name))).is_none())
+                    let (to_path, c_to) = (beside(name), c_target(name));
+                    claims.pair_blocker(&fs, exists, (path, &to_path), c_from.zip(c_to.as_deref())).is_none()
                 });
                 let to_path = beside(&name);
-                if let Some(c) = c_from {
-                    let c_to = beside(&c_name(&name));
-                    claims.claim(&fs, c, &c_to);
-                    companion = Some((c.to_string(), c_to));
-                }
-                claims.claim(&fs, path, &to_path);
+                let c_to = c_target(&name);
+                claims.claim_pair(&fs, (path, &to_path), c_from.zip(c_to.as_deref()));
+                companion = c_from.zip(c_to).map(|(c, to)| (c.to_string(), to));
                 (name, Some(path.clone()), Some(to_path))
             }
             Source::Demo { .. } => {

@@ -570,28 +570,25 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
         let name_of = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         // the raw's companion JPEG (issue #1692) moves with it, keeping its own name; one that
         // isn't on disk has nothing to move
-        let companion = companions
-            .get(path.as_str())
-            .map(String::as_str)
-            .filter(|from| Path::new(from).is_file())
+        let companion = crate::rename::Claims::companion_to_move(&disk, path, companions.get(path.as_str()).map(String::as_str))
             .and_then(|from| Path::new(from).file_name().map(|n| (from.to_string(), dir.join(n).to_string_lossy().to_string())));
-        // what is taken in `folder`: the file's own name, or a sidecar's (another file's packet,
-        // which this photo's own could not then follow it to)
-        if let Some(taken) = claims.blocker(&disk, &exists, path, &to_s) {
-            let taken = name_of(&taken);
-            clashes.push(if taken == name_of(&to) { taken } else { format!("{taken} (a sidecar name of {})", name_of(&to)) });
+        let pair = companion.as_ref().map(|(from, to)| (from.as_str(), to.as_str()));
+        // what is taken in `folder`: the file's own name or the companion's, or a sidecar's (another file's packet,
+        // which this photo's own could not then follow it to). The same check a rename makes, so a move cannot leave
+        // the companion's names out of it; a name taken is reported here, where a rename numbers it until it is free.
+        if let Some(blocked) = claims.pair_blocker(&disk, &exists, (path.as_str(), to_s.as_str()), pair) {
+            clashes.push(match blocked {
+                crate::rename::Blocked::Photo(taken) => {
+                    let taken = name_of(&taken);
+                    if taken == name_of(&to) { taken } else { format!("{taken} (a sidecar name of {})", name_of(&to)) }
+                }
+                crate::rename::Blocked::Companion(taken) => {
+                    format!("{} (the companion JPEG of {}, or its sidecar)", name_of(&taken), name_of(&to))
+                }
+            });
             continue;
         }
-        if let Some((from, c_to)) = &companion
-            && let Some(taken) = claims.blocker(&disk, &exists, from, c_to)
-        {
-            clashes.push(format!("{} (the companion JPEG of {}, or its sidecar)", name_of(&taken), name_of(&to)));
-            continue;
-        }
-        claims.claim(&disk, path, &to_s);
-        if let Some((from, c_to)) = &companion {
-            claims.claim(&disk, from, c_to);
-        }
+        claims.claim_pair(&disk, (path.as_str(), to_s.as_str()), pair);
         let name = ph.file_name.clone();
         plans.push(crate::rename::RenamePlan {
             id: id.0,
