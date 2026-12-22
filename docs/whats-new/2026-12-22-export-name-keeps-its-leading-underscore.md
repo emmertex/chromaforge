@@ -1,0 +1,2 @@
+### An export name keeps the underscore a camera puts first
+- When a naming tag is left empty by the metadata choice (a `{title}` under Copyright Only), the export no longer cuts a leading `_` or `-` off the photo's own file name: `{title}-{name}` on `_DSC0001.NEF` gives `_DSC0001.jpg`, not `DSC0001.jpg`, which could collide with another photo. Only the separators the empty tag itself left in front are dropped.

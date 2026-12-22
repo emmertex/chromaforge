@@ -462,6 +462,7 @@
   "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.": "{n} tareas todavía se están deteniendo: {names}. El catálogo se cierra cuando se detengan.",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "{n} tareas no se pueden detener y pueden quedar interrumpidas si sales ahora: {names}.",
   "{n} tasks can't be stopped: {names}. The catalog closes once they have finished.": "{n} tareas no se pueden detener: {names}. El catálogo se cierra cuando terminen.",
+  "{n} warning{}: {first}": "{n} aviso(s): {first}{:.0}",
   "{n}-shot pixel-shift series are not supported yet": "Las series Pixel Shift de {n} disparos aún no son compatibles",
   "{path} · {count} photos": "{path} · {count} fotos",
   "{people} people selected ({faces} confirmed faces)": "{people} personas seleccionadas ({faces} caras confirmadas)",

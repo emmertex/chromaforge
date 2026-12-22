@@ -177,12 +177,7 @@ pub(crate) fn pixel_shift_metadata(catalog: &lcc_catalog::Catalog, ids: &[PhotoI
         out.subject_code = m.subject_code.clone();
         out.alt_text = text(&m.alt_text);
         out.extended_description = text(&m.extended_description);
-        out.sublocation = text(&m.location);
-        out.city = text(&m.city);
-        out.state = text(&m.state);
-        out.country = text(&m.country);
-        out.country_code = text(&m.country_code);
-        out.gps = m.gps.map(|(latitude, longitude)| lcc_meta::Gps { latitude, longitude, altitude: None });
+        m.write_location(&mut out);
     }
     out
 }

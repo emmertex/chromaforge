@@ -804,3 +804,36 @@ fn screenshots_for_review() {
     click(&mut h, "button:exportCustomCancel");
     h.app.ui.language = crate::i18n::Locale::En;
 }
+
+/// The dialog hides Image Sizing for DNG and originals and says size doesn't apply: it sends none, so a lossy DNG is
+/// written at full size, not at the hidden 2048 px. A rendered format sends the size shown.
+#[test]
+fn the_dialog_sends_no_size_for_a_dng_or_an_original() {
+    use lcc_engine::export::{DngCompression, Resize, SIZE_PARAMS};
+    let resize = Resize::long_edge(2048);
+    for format in [F::Dng, F::Original, F::Jpeg, F::RenderedDng] {
+        let opts = ExportOptions { format, dng_compression: DngCompression::Lossy, ..Default::default() };
+        let p = crate::panels::dialogs::export_dialog_params(&opts, false, &resize, 0);
+        let sent: Vec<&str> = SIZE_PARAMS.iter().copied().filter(|k| p.get(*k).is_some()).collect();
+        let read = ExportOptions::from_params(&p).unwrap().resize;
+        if format.is_rendered() {
+            assert_eq!(read, Some(resize), "{format:?}: {p}");
+        } else {
+            assert!(sent.is_empty(), "{format:?}: {p}");
+            assert_eq!(read, None, "{format:?}");
+        }
+    }
+}
+
+/// OpenEXR writes the creator as `owner` when no copyright notice takes it: the window no longer says it can't hold the
+/// creator, and says when it does.
+#[test]
+fn the_openexr_note_on_the_creator_says_what_is_written() {
+    use crate::panels::export_metadata::notes;
+    let creator = "OpenEXR holds the creator only for a photo with no copyright notice.";
+    let alone = notes(F::Exr, &MetadataFields::of(&[G::Creator]));
+    assert!(!alone.iter().any(|n| n.contains("can't hold") || n == creator), "{alone:?}");
+    let both = notes(F::Exr, &MetadataFields::of(&[G::Creator, G::Copyright]));
+    assert!(both.iter().any(|n| n == creator) && !both.iter().any(|n| n.contains("can't hold")), "{both:?}");
+    assert!(!notes(F::Avif, &MetadataFields::of(&[G::Creator, G::Copyright])).iter().any(|n| n == creator));
+}

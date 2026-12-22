@@ -105,6 +105,11 @@ USAGE:
                              string), e.g. --opt colorSpace=displayP3 --opt bitDepth=16
                              --opt percent=50 --opt shortEdge=1080 --opt ppi=300
                              --opt format=original (copy + XMP sidecar) --opt metadata=none
+                             --opt preset=NAME (an export preset; the other options override it)
+                             --opt conflict=skip|unique (leave an existing OUT and write nothing,
+                             or add -2, -3…; default: overwrite it)
+                             Options about which photos, the folder or the file name (ids, dir,
+                             naming, subfolder, destinationMode, startNumber…) are refused.
                              --opt addToPhotos=true --opt photosAlbum=NAME (macOS: then add
                              the file to Apple Photos, into that album)
                              --opt metadata=custom --opt 'metadataFields=[\"copyright\",\"gps\"]'
@@ -1066,6 +1071,70 @@ fn not_imported(input: &str, r: &Value) -> String {
     format!("{input}: not a readable photo")
 }
 
+/// The `app.export` targets `render` takes: `preset` starts from an export preset. Every other target says which
+/// photos or where to, and `render` writes its one input to `-o`.
+const RENDER_TAKES_TARGETS: &[&str] = &["preset"];
+
+/// Whether `render --opt key=…` has no use for `key`: a target that is not [`RENDER_TAKES_TARGETS`], or one of the
+/// options that choose a batch's folder and file names ([`PLACEMENT_PARAMS`](lcc_engine::export::PLACEMENT_PARAMS)).
+/// Both come from the engine's own lists, so an option or target the engine gains is refused or taken by rule, not
+/// by a copy that drifts: a picture option is taken, a new target or placement option is refused.
+fn render_cannot_take(key: &str) -> bool {
+    use lcc_engine::export::{PLACEMENT_PARAMS, TARGET_PARAMS};
+    (TARGET_PARAMS.contains(&key) && !RENDER_TAKES_TARGETS.contains(&key)) || PLACEMENT_PARAMS.contains(&key)
+}
+
+/// The export options of `render … -o output` from `given` (`--size`, `--quality`, `--opt`): an export preset
+/// (`preset=NAME`) is expanded under them, the format follows `output`'s extension when neither names one, an
+/// existing `output` is replaced unless `conflict` is given on the command line (a preset saved from the Export
+/// dialog carries its own, usually Add number, which does not decide here), and a movie name's extension picks the
+/// movie format over a preset's unless `videoFormat` is given.
+fn render_options(s: &Session, given: Value, output: &str) -> Result<lcc_engine::export::ExportOptions, String> {
+    use lcc_engine::export::{ExportOptions, ExtensionPick};
+    let mut p = given;
+    // (the preset's format is checked against the file written)
+    crate::set_key(&mut p, "path", json!(output));
+    let own_video_format = p.get("videoFormat").is_some_and(|v| !v.is_null());
+    // given before the preset is expanded, so it beats the preset's: `render … -o out.jpg` replaces `out.jpg` every time
+    if p.get("conflict").is_none_or(Value::is_null) {
+        crate::set_key(&mut p, "conflict", json!("overwrite"));
+    }
+    let mut p = s.export_params(&p)?;
+    let pick = ExtensionPick::of(output);
+    if p.get("format").is_none_or(Value::is_null) {
+        match pick {
+            // given before validating, so `bitDepth` is checked against the format written (issue #1952)
+            Some(ExtensionPick::Still(f)) => crate::set_key(&mut p, "format", json!(f.name())),
+            // a movie (.mp4 / .mov): a video clip exports as one; the format stays a rendered one
+            Some(ExtensionPick::Movie(_)) => {}
+            None => return Err(ExtensionPick::refusal(output, "--opt format=…")),
+        }
+    }
+    if p.get("quality").is_none_or(Value::is_null) {
+        crate::set_key(&mut p, "quality", json!(92));
+    }
+    let mut o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;
+    if let Some(ExtensionPick::Movie(v)) = pick.filter(|_| !own_video_format) {
+        o.video_format = v;
+    }
+    Ok(o)
+}
+
+/// A name that says what the file is not: a movie name for a still photo, or a still picture's name for a video clip
+/// written as a movie, is refused before anything is written.
+fn render_name_fits(input: &str, output: &str, clip: bool, o: &lcc_engine::export::ExportOptions) -> Result<(), String> {
+    use lcc_engine::export::ExtensionPick;
+    match ExtensionPick::of(output) {
+        Some(ExtensionPick::Movie(_)) if !clip => {
+            Err(format!("render: {output} is a movie name, but {input} is a still photo (use .jpg .png .tif …)"))
+        }
+        Some(ExtensionPick::Still(_)) if clip && o.format.is_rendered() => {
+            Err(format!("render: {input} is a video clip, which is written as a movie: use .mp4 or .mov, not {output}"))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn render(args: &[String]) -> Result<(), String> {
     let mut input = None;
     let mut output = None;
@@ -1073,7 +1142,7 @@ fn render(args: &[String]) -> Result<(), String> {
     let mut settings = None;
     let mut preset = None;
     let mut size: Option<u64> = None;
-    let mut quality = 92u8;
+    let mut quality: Option<u8> = None;
     let mut opts = serde_json::Map::new();
     let mut trim: Option<Value> = None;
     let mut i = 0;
@@ -1101,10 +1170,13 @@ fn render(args: &[String]) -> Result<(), String> {
             "--settings" => settings = Some(read_settings(take_value(args, &mut i, "--settings")?)?),
             "--preset" => preset = Some(take_value(args, &mut i, "--preset")?.to_string()),
             "--size" => size = Some(take_value(args, &mut i, "--size")?.parse().map_err(|_| "--size expects a number")?),
-            "--quality" => quality = take_value(args, &mut i, "--quality")?.parse().map_err(|_| "--quality expects 1..100")?,
+            "--quality" => quality = Some(take_value(args, &mut i, "--quality")?.parse().map_err(|_| "--quality expects 1..100")?),
             "--opt" => {
                 let kv = take_value(args, &mut i, "--opt")?;
                 let (k, v) = kv.split_once('=').ok_or_else(|| format!("--opt expects key=value, got `{kv}`"))?;
+                if render_cannot_take(k.trim()) {
+                    return Err(format!("--opt {}: render writes its one input to -o OUTPUT and has no use for it", k.trim()));
+                }
                 opts.insert(k.trim().to_string(), serde_json::from_str(v).unwrap_or_else(|_| json!(v)));
             }
             a if a.starts_with('-') => return Err(format!("unknown option `{a}`")),
@@ -1139,53 +1211,72 @@ fn render(args: &[String]) -> Result<(), String> {
     if let Some(t) = trim {
         run(&mut s, "video.setTrim", t).map_err(|e| format!("--trim: {e}"))?;
     }
-    use lcc_engine::export::{ExportFormat, ExportOptions, export_photo};
-    let mut p = json!({"quality": quality});
+    use lcc_engine::export::{BatchStop, Destination, prepare_batch, run_batch_outcome};
+    let mut p = json!({});
+    if let Some(q) = quality {
+        crate::set_key(&mut p, "quality", json!(q));
+    }
     if let Some(n) = size {
         crate::set_key(&mut p, "longEdge", json!(n));
     }
     for (k, v) in opts {
         crate::set_key(&mut p, k, v);
     }
-    let video = if p.get("format").is_none() {
-        let ext = Path::new(&output).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
-        let mut video = None;
-        match (ExportFormat::parse(&ext), lcc_engine::export_video::VideoFormat::parse(&ext)) {
-            // given before validating, so `bitDepth` is checked against the format written (issue #1952)
-            (Some(_), _) => crate::set_key(&mut p, "format", json!(ext)),
-            // a movie (.mp4 / .mov): a video clip exports as one; the format stays a rendered one
-            (None, Some(v)) if p.get("videoFormat").is_none() => video = Some(v),
-            (None, Some(_)) => {}
-            (None, None) => {
-                return Err(format!("{output}: unknown extension (use .jpg .png .tif .webp .avif .jxl .psd .dng .mp4 .mov or --opt format=…)"));
-            }
-        }
-        video
-    } else {
-        None
-    };
-    let mut o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;
-    if let Some(v) = video {
-        o.video_format = v;
-    }
+    let o = render_options(&s, p, &output)?;
+    let id = lcc_engine::catalog::PhotoId(id);
+    render_name_fits(&input, &output, s.catalog.photo(id).is_some_and(|p| lcc_engine::export::is_video_clip(p)), &o)?;
     // Add to Apple Photos: refused before anything is written when it can't be done
     let after = s.after_export(&o)?;
-    let e = export_photo(&mut s, lcc_engine::catalog::PhotoId(id), &o, 1)?;
-    // never over the input (or its sidecar), however it is spelled (`render IMG.jpg -o IMG.jpg`), and the sidecars named as
-    // every export names them: the engine's one writer of an export to a path
-    for sc in e.save(&output, &s.original_guard()).map_err(|err| format!("render: {err}"))? {
+    // the engine's one writer of a batch: the conflict policy, sidecars named as every export names them, and never over
+    // the input or its sidecar, however it is spelled (`render IMG.jpg -o IMG.jpg`)
+    let items = prepare_batch(&mut s, &[id], &o)?;
+    let outcome = run_batch_outcome(
+        items,
+        &o,
+        // (a name whose sidecar is another file's is refused: `OUT-2` is not what `-o OUT` asked for)
+        &Destination { exact_refuses_another_files_sidecar: true, ..Destination::on_disk(String::new(), Some(output)) },
+        &mut lcc_engine::export::write_file,
+        &|path| Path::new(path).exists(),
+        true,
+        &mut |_, _| true,
+    );
+    if let Some(BatchStop::Failed(e)) = &outcome.stopped {
+        return Err(format!("render: {e}"));
+    }
+    let file = outcome.files.first().ok_or("render: nothing was written")?;
+    let text = |k: &str| file.get(k).and_then(Value::as_str);
+    if let Some(path) = text("skipped") {
+        eprintln!("{CLI}: {path} is already there: not written (conflict=skip)");
+        return Ok(());
+    }
+    let written = text("path").ok_or("render: nothing was written")?;
+    for sc in file.get("sidecars").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
         eprintln!("{CLI}: wrote {sc}");
     }
-    let limit =
-        e.limit_quality.filter(|q| *q < o.quality).zip(o.limit_kb).map(|(q, kb)| format!(", JPEG quality {q} to fit {kb} KB")).unwrap_or_default();
-    eprintln!("{CLI}: wrote {output} ({}×{}{limit})", e.width, e.height);
-    if let Some(photos) = after.run(&[json!({"path": output})], false) {
+    let number = |k: &str| file.get(k).and_then(Value::as_u64);
+    let limit = number("quality")
+        .filter(|q| *q < u64::from(o.quality))
+        .zip(o.limit_kb)
+        .map(|(q, kb)| format!(", JPEG quality {q} to fit {kb} KB"))
+        .unwrap_or_default();
+    eprintln!("{CLI}: wrote {written} ({}×{}{limit})", number("width").unwrap_or(0), number("height").unwrap_or(0));
+    // what was left out or skipped without failing (metadata that did not fit, a plug-in filter)
+    for line in warning_lines(file) {
+        eprintln!("{line}");
+    }
+    if let Some(photos) = after.run(&outcome.files, false) {
         if let Some(err) = photos.get("error").and_then(Value::as_str) {
-            return Err(format!("render: {output} was written, but {err}"));
+            return Err(format!("render: {written} was written, but {err}"));
         }
         eprintln!("{CLI}: added to Apple Photos: {photos}");
     }
     Ok(())
+}
+
+/// The lines `render` prints for the warnings of its file's result: every one, each on a line of its own (an export's
+/// whole set; the apps' notices show a count and the first, a line being all a notice holds).
+fn warning_lines(file: &Value) -> Vec<String> {
+    lcc_engine::export_warnings::warnings_of(file).into_iter().map(|w| format!("{CLI}: warning: {w}")).collect()
 }
 
 fn snapshot(args: &[String]) -> Result<(), String> {
@@ -1543,6 +1634,19 @@ fn denoise_serve(_: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// `render` prints every warning of its file, one line each and in order (the apps' notices show a count and the first;
+    /// the whole set is for a person at a shell), and none for a file with none. Read from the result as every front end does
+    /// (`lcc_engine::export_warnings`); the apps' side is `one_exports_whole_warning_set_reaches_every_app_front_end`.
+    #[test]
+    fn render_prints_every_warning() {
+        let set = ["a.jpg: cut", "b.jpg: metadata left out", "c.jpg: image size"].map(String::from);
+        let file = lcc_engine::export_warnings::with_warnings(serde_json::json!({"path": "/x/a.jpg"}), &set);
+        let cli = super::CLI;
+        let want: Vec<String> = set.iter().map(|w| format!("{cli}: warning: {w}")).collect();
+        assert_eq!(super::warning_lines(&file), want);
+        assert!(super::warning_lines(&serde_json::json!({"path": "/x/a.jpg"})).is_empty());
+    }
+
     /// Settings saved with a UTF-8 BOM keep the same values as an ordinary JSON file.
     #[test]
     fn render_settings_accepts_a_utf8_bom() {
@@ -1565,6 +1669,62 @@ mod tests {
     }
 
     use super::*;
+
+    /// `render` takes or refuses each export param by the engine's own lists: every target but `preset` and every
+    /// option that chooses a batch's folder or file names is refused; every other option is taken. A param the engine
+    /// gains lands on one side of that rule (placement options are a list of their own in the engine) with no list here
+    /// to forget.
+    #[test]
+    fn render_takes_or_refuses_every_engine_param_by_rule() {
+        use lcc_engine::export::{OPTION_PARAMS, PLACEMENT_PARAMS, TARGET_PARAMS};
+        for key in TARGET_PARAMS {
+            assert_eq!(render_cannot_take(key), *key != "preset", "target {key}");
+        }
+        for key in OPTION_PARAMS {
+            assert_eq!(render_cannot_take(key), PLACEMENT_PARAMS.contains(key), "option {key}");
+        }
+        // what a caller can type that is no engine param at all is not this rule's to refuse (the engine's own check says so)
+        assert!(!render_cannot_take("nonsense"));
+        // a preset saved from the Export dialog holds every option: none of them is refused here but the placement ones
+        let saved = lcc_engine::export::ExportOptions::default().to_json();
+        for key in saved.as_object().into_iter().flat_map(|o| o.keys()) {
+            assert_eq!(render_cannot_take(key), PLACEMENT_PARAMS.contains(&key.as_str()), "{key}");
+        }
+    }
+
+    /// A preset saved from the Export dialog carries every option, `conflict: unique` and a movie format among them.
+    /// `render -o OUT` still replaces `OUT` (the default of the help and the manual) and a movie name still picks its
+    /// movie format, unless the person gave `conflict` / `videoFormat` on the command line; before, the preset's saved
+    /// value beat both and every re-run wrote `OUT-2`.
+    #[test]
+    fn render_defaults_beat_a_saved_presets_but_not_the_command_line() {
+        use lcc_engine::export::{Conflict, ExportOptions, ExportPreset};
+        use lcc_engine::export_video::VideoFormat;
+        let mut s = Session::new();
+        let saved = ExportOptions { conflict: Conflict::Unique, video_format: VideoFormat::ProRes, quality: 70, ..Default::default() };
+        let params = saved.to_json();
+        assert!(params.get("conflict").is_some() && params.get("videoFormat").is_some(), "a saved preset holds both: {params}");
+        s.export_presets.push(ExportPreset { name: "Mine".into(), params, unmapped: Vec::new(), group: String::new() });
+        let opts = |given: Value, out: &str| render_options(&s, given, out).unwrap();
+        // the conflict: the preset's Add number does not decide; the command line does
+        assert_eq!(opts(json!({"preset": "Mine"}), "/x/out.jpg").conflict, Conflict::Overwrite);
+        assert_eq!(opts(json!({"preset": "Mine", "conflict": "skip"}), "/x/out.jpg").conflict, Conflict::Skip);
+        assert_eq!(opts(json!({"preset": "Mine", "conflict": "unique"}), "/x/out.jpg").conflict, Conflict::Unique);
+        assert_eq!(opts(json!({"preset": "Mine", "conflict": null}), "/x/out.jpg").conflict, Conflict::Overwrite, "null is not given");
+        // the rest of the preset still applies
+        assert_eq!(opts(json!({"preset": "Mine"}), "/x/out.jpg").quality, 70);
+        // the movie format: the extension wins over the preset's, an explicit videoFormat over the extension
+        assert_eq!(opts(json!({"preset": "Mine"}), "/x/out.mp4").video_format, VideoFormat::H264);
+        assert_eq!(opts(json!({"preset": "Mine"}), "/x/out.MOV").video_format, VideoFormat::ProRes);
+        assert_eq!(opts(json!({"preset": "Mine", "videoFormat": "prores"}), "/x/out.mp4").video_format, VideoFormat::ProRes);
+        // without a preset: as before
+        assert_eq!(opts(json!({}), "/x/out.jpg").conflict, Conflict::Overwrite);
+        assert_eq!(opts(json!({}), "/x/out.mov").video_format, VideoFormat::ProRes);
+        // an extension that names nothing is refused with the ones that work, a preset's own format excepted
+        let why = render_options(&s, json!({}), "/x/out.bin").unwrap_err();
+        assert!(why.contains("unknown extension") && why.contains(".jpg") && why.contains(".mp4"), "{why}");
+        assert!(render_options(&s, json!({"preset": "Mine"}), "/x/out.bin").is_ok());
+    }
 
     // `--library @app` finds the library the app opens: its saved Settings → Open Library…
     // choice, unless the environment names one, else the default; anything else is passed through

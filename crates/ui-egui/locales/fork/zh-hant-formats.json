@@ -462,6 +462,7 @@
   "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.": "有 {n} 個工作仍在停止中：{names}。它們停止後目錄才會關閉。",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "有 {n} 個工作無法停止，現在結束可能會將其中斷：{names}。",
   "{n} tasks can't be stopped: {names}. The catalog closes once they have finished.": "有 {n} 個工作無法停止：{names}。它們完成後目錄才會關閉。",
+  "{n} warning{}: {first}": "{n} 則警告：{first}{:.0}",
   "{n}-shot pixel-shift series are not supported yet": "尚不支援 {n} 張的像素位移系列",
   "{path} · {count} photos": "{path} · {count} 張相片",
   "{people} people selected ({faces} confirmed faces)": "已選取 {people} 人（{faces} 張已確認人臉）",

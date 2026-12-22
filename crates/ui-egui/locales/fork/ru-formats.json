@@ -463,6 +463,7 @@
   "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.": "Задачи ({n}) ещё останавливаются: {names}. Каталог закроется, когда они остановятся.",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "Задач, которые нельзя остановить и которые могут прерваться при выходе сейчас: {n}: {names}.",
   "{n} tasks can't be stopped: {names}. The catalog closes once they have finished.": "Задачи ({n}) нельзя остановить: {names}. Каталог закроется, когда они завершатся.",
+  "{n} warning{}: {first}": "Предупреждений: {n}, первое: {first}{:.0}",
   "{n}-shot pixel-shift series are not supported yet": "Серии Pixel Shift из {n} снимков пока не поддерживаются",
   "{path} · {count} photos": "{path} · фото: {count}",
   "{people} people selected ({faces} confirmed faces)": "Выбрано людей: {people} (подтверждённых лиц: {faces})",

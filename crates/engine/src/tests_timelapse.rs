@@ -225,6 +225,24 @@ fn a_bigger_frame_or_render_box_needs_more() {
     assert_eq!(movie_need(u64::MAX, u64::MAX, u64::MAX, u64::MAX), u64::MAX, "saturates");
 }
 
+/// A movie exported on the calling thread is refused while another export is in flight, as the preset runs and the
+/// contact sheet are.
+#[test]
+fn a_timelapse_is_refused_while_another_export_runs() {
+    let dir = scratch("busy");
+    let mut s = Session::new().with_fs();
+    let ids = six(&mut s, &dir);
+    let out = dir.join("tl.mp4");
+    let params = json!({"path": out, "ids": ids_json(&ids), "size": "32x32"});
+    let row = s.activity.start("export", "Exporting", crate::activity::Cancel::MustFinish("test"));
+    let e = s.execute("export.timelapse", &params).unwrap_err().to_string();
+    assert!(e.contains("already running"), "{e}");
+    assert!(!out.exists(), "nothing is written");
+    drop(row);
+    s.execute("export.timelapse", &params).unwrap();
+    assert!(out.is_file());
+}
+
 /// A bad request is still `badParams`, as it was before the memory check was added to `prepare`.
 #[test]
 fn a_bad_timelapse_request_is_still_bad_params() {

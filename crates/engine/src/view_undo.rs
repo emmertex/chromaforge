@@ -161,6 +161,8 @@ impl Session {
             profile: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            moves_companions: false,
+            kept_sidecars: Vec::new(),
             view: Some(step),
             selection: None,
         });

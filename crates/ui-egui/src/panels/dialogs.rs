@@ -13,10 +13,54 @@ use crate::theme::Tokens;
 /// Rows the Rename dialog previews.
 const RENAME_PREVIEW_ROWS: usize = 6;
 
+/// What the Rename preview takes from the catalog for one selection: how many files are renamed and its first rows
+/// (with the companion JPEGs a rename takes along). Reading the companions scans the whole catalog
+/// ([`lcc_engine::rename::with_companions`]), so it is done when the selection or the catalog changes, never when the
+/// template or the start number does (every keystroke).
+#[derive(Clone)]
+struct PreviewSelection {
+    /// What the selection and the catalog's revision were.
+    key: u64,
+    total: usize,
+    first: std::sync::Arc<Vec<std::sync::Arc<lcc_catalog::Photo>>>,
+    /// How many times the catalog was read for this dialog (the one cost of a preview that grows with the catalog).
+    scans: usize,
+}
+
+const PREVIEW_SELECTION: &str = "rename-preview-selection";
+
+/// The [`PreviewSelection`] of `ids`, from the dialog's cache while neither they nor the catalog changed.
+fn preview_selection(ctx: &egui::Context, catalog: &lcc_catalog::Catalog, ids: &[lcc_catalog::PhotoId]) -> PreviewSelection {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (catalog.revision, ids).hash(&mut h);
+    let key = h.finish();
+    let slot = egui::Id::new(PREVIEW_SELECTION);
+    let before = ctx.data(|d| d.get_temp::<PreviewSelection>(slot));
+    if let Some(cached) = before.as_ref().filter(|c| c.key == key) {
+        return cached.clone();
+    }
+    let photos = lcc_engine::rename::rename_photos(catalog, ids);
+    let total = photos.len();
+    let first: Vec<_> = photos.into_iter().take(RENAME_PREVIEW_ROWS).collect();
+    // the companion JPEGs a rename takes along, as the rename itself plans them (once per selection)
+    let first = lcc_engine::rename::with_companions(catalog, first);
+    let made = PreviewSelection { key, total, first: std::sync::Arc::new(first), scans: before.map_or(0, |b| b.scans).saturating_add(1) };
+    ctx.data_mut(|d| d.insert_temp(slot, made.clone()));
+    made
+}
+
+/// Times the open Rename dialog read the catalog for its preview.
+#[cfg(test)]
+fn preview_scans(ctx: &egui::Context) -> usize {
+    ctx.data(|d| d.get_temp::<PreviewSelection>(egui::Id::new(PREVIEW_SELECTION))).map_or(0, |c| c.scans)
+}
+
 /// The Rename dialog's preview: its first rows (`None` while being planned) and how many files
 /// are renamed. Which names are taken is checked on disk, which can block on a slow drive, so the
 /// rows are planned on a worker thread, and only when the template, start number, photos or
-/// catalog change — never once per frame.
+/// catalog change — never once per frame. A template or start-number change plans again but does
+/// not read the catalog again ([`PreviewSelection`]).
 pub(crate) fn rename_preview(
     app: &mut LccApp,
     ctx: &egui::Context,
@@ -26,10 +70,10 @@ pub(crate) fn rename_preview(
     use std::hash::{Hash, Hasher};
     type Rows = std::sync::Arc<std::sync::Mutex<Option<Vec<lcc_engine::rename::RenamePlan>>>>;
     let ids = app.session.selected();
-    let photos = lcc_engine::rename::rename_photos(&app.session.catalog, &ids);
-    let total = photos.len();
+    let selection = preview_selection(ctx, &app.session.catalog, &ids);
+    let total = selection.total;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (template, start, app.session.catalog.revision, &ids).hash(&mut h);
+    (template, start, selection.key).hash(&mut h);
     let key = h.finish();
     let id = egui::Id::new("rename-preview-rows");
     let read = |rows: &Rows| rows.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
@@ -39,7 +83,7 @@ pub(crate) fn rename_preview(
         return (read(&rows), total);
     }
     let rows: Rows = Default::default();
-    let first: Vec<_> = photos.into_iter().take(RENAME_PREVIEW_ROWS).collect();
+    let first = selection.first;
     let (out, template, repaint) = (rows.clone(), template.to_string(), ctx.clone());
     let exists = app.session.media.availability.probe();
     let work = move || {
@@ -2430,8 +2474,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         trailing_button_row(ui, |ui| {
                             let named = !preset_name.trim().is_empty();
                             if crate::widgets::text_button(ui, "watermarkDialogSavePreset", crate::i18n::tr("Save"), false).clicked() && named {
-                                let mut params = app.session.last_export.clone().unwrap_or_default();
-                                *params.field_mut("watermark") = serde_json::to_value(&wm).unwrap_or_default();
+                                let params = watermark_preset_params(app.session.last_export.as_ref(), wm);
                                 match app.run("export.savePreset", json!({"name": preset_name.trim(), "params": params})) {
                                     Ok(_) => {
                                         app.toast(ui.ctx(), format!("Saved watermark preset “{}”", preset_name.trim()));
@@ -2818,6 +2861,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         | Dialog::KeywordCategories { .. }
                         | Dialog::SynchronizeFolder { .. }
                         | Dialog::SaveEffect { .. }
+                        | Dialog::Watermark { .. }
                         | Dialog::CaptureTime { .. }
                         | Dialog::AdvancedSearch { .. }
                 ) =>
@@ -4126,9 +4170,10 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         Dialog::Watermark { wm, preset_name } => {
             let mut params = app.session.last_export.clone().unwrap_or_default();
             *params.field_mut("watermark") = serde_json::to_value(wm).unwrap_or_default();
-            app.session.last_export = Some(params.clone());
+            app.session.last_export = Some(params);
             if !preset_name.trim().is_empty() {
-                let _ = app.run("export.savePreset", json!({"name": preset_name.trim(), "params": params}));
+                let params = watermark_preset_params(app.session.last_export.as_ref(), wm);
+                app.run("export.savePreset", json!({"name": preset_name.trim(), "params": params}))?;
             }
             Ok(serde_json::Value::Null)
         }
@@ -4297,7 +4342,31 @@ pub(crate) fn export_dialog_params(
         lcc_engine::export::ExportOptions { resize: (!full_size).then_some(*resize), limit_kb: (limit_kb > 0).then_some(limit_kb), ..opts.clone() };
     // (a custom choice goes out with the switches off, as its selection without the groups they take out)
     crate::panels::export_metadata::without_switches(&mut o);
-    o.to_json()
+    // a gain map chosen for AVIF or JPEG XL stays in the dialog while another format is shown, but is not sent for one
+    // that can't carry it: the exporter would refuse it, and no control there shows it
+    use lcc_engine::export::HdrMode;
+    if !(lcc_engine::export::ExportOptions { hdr: true, hdr_mode: HdrMode::GainMap, ..o.clone() }).gain_map() {
+        o.hdr_mode = HdrMode::SingleLayer;
+    }
+    let mut params = o.to_json();
+    // Image Sizing is hidden for an original and a DNG, whose note says size doesn't apply: the hidden value is not
+    // sent (a lossy DNG would be scaled to it)
+    if !opts.format.is_rendered()
+        && let Some(p) = params.as_object_mut()
+    {
+        p.retain(|k, _| !lcc_engine::export::SIZE_PARAMS.contains(&k.as_str()));
+    }
+    params
+}
+
+/// What a preset saved in the Watermark editor holds: the last export's settings, read as stored ones are (another
+/// version's keys dropped, and the folder that answered a "Choose folder later" question, which the preset asks
+/// again), with the editor's watermark.
+fn watermark_preset_params(last: Option<&serde_json::Value>, wm: &lcc_engine::export::Watermark) -> serde_json::Value {
+    use lcc_engine::export::ExportOptions;
+    let mut params = last.map(|l| ExportOptions::without_chosen_folder(ExportOptions::known_keys_only(l))).unwrap_or_else(|| json!({}));
+    *params.field_mut("watermark") = serde_json::to_value(wm).unwrap_or_default();
+    params
 }
 
 /// The Export dialog's fields, borrowed from [`Dialog::Export`].
@@ -4992,7 +5061,7 @@ pub(crate) fn export_settings(
 
     // ---- File Naming: the first photo's name as the summary
     let first = app.session.selection.ids.first().copied().or_else(|| app.session.active());
-    let example = first.and_then(|id| app.session.catalog.photo(id)).map(|p| opts.file_name_for(p, 1)).unwrap_or_default();
+    let example = first.and_then(|id| app.session.catalog.photo(id)).map(|p| opts.file_name_for(p, &app.session.catalog, 1)).unwrap_or_default();
     if app.compact() && export_section(app, ui, "Naming", "File name", &example) {
         let mut start = opts.start_number;
         let mut texts = opts.texts.clone();
@@ -5185,7 +5254,7 @@ pub(crate) fn export_settings(
                 ui,
                 "Compression",
                 "exportTiffCompression",
-                &[(Z::None, "None"), (Z::Lzw, "LZW"), (Z::Deflate, "ZIP")],
+                &[(Z::None, "None"), (Z::Lzw, "LZW"), (Z::Deflate, "ZIP"), (Z::PackBits, "PackBits")],
                 &mut opts.tiff_compression,
             );
             // upstream #2890 (issue #2882 there): LZW stays as picked, with a note on what it costs
@@ -7007,5 +7076,109 @@ mod export_naming_help_tests {
         }
         assert!(TemplateKind::Export.tokens().iter().any(|t| t.tag == "{custom}"));
         assert!(EXPORT_NAMING_TEMPLATES.iter().any(|(t, _)| t.contains("{custom}")), "the menu has Custom Name templates");
+    }
+}
+
+#[cfg(test)]
+mod export_settings_tests {
+    use super::*;
+    use lcc_engine::export::{DestinationMode, ExportFormat, ExportOptions, HdrMode, Watermark};
+
+    fn app() -> LccApp {
+        LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() })
+    }
+
+    /// The Watermark editor's preset takes the last export's settings as stored ones: a key another version wrote does
+    /// not stop it being saved, and a "Choose folder later" export's answered folder is not kept.
+    #[test]
+    fn a_watermark_preset_saves_stored_settings_without_the_chosen_folder() {
+        let mut app = app();
+        app.session.last_export =
+            Some(json!({"format": "jpeg", "destinationMode": "chooseLater", "dir": "/answered", "fromANewerVersion": 1, "bitDepth": 16}));
+        let wm = Watermark { text: "Mine".into(), ..Default::default() };
+        let r = confirm_dialog(&mut app, &Dialog::Watermark { wm: wm.clone(), preset_name: "Signed".into() });
+        assert!(r.is_ok(), "{r:?}");
+        let saved = app.session.export_presets.iter().find(|p| p.name == "Signed").expect("saved").params.clone();
+        assert_eq!((saved["destinationMode"].as_str(), saved["watermark"]["text"].as_str()), (Some("chooseLater"), Some("Mine")), "{saved}");
+        assert!(saved.get("dir").is_none() && saved.get("fromANewerVersion").is_none() && saved.get("bitDepth").is_none(), "{saved}");
+        // Export with Previous keeps the last export as it was, with the watermark
+        let last = app.session.last_export.clone().unwrap();
+        assert_eq!((last["dir"].as_str(), last["watermark"]["text"].as_str()), (Some("/answered"), Some("Mine")), "{last}");
+        // a mode that names its folder keeps it, as other presets do
+        app.session.last_export = Some(json!({"destinationMode": "specificFolder", "dir": "/kept"}));
+        assert_eq!(watermark_preset_params(app.session.last_export.as_ref(), &wm)["dir"], "/kept");
+        assert_eq!(watermark_preset_params(None, &wm)["watermark"]["text"], "Mine");
+        // a preset that cannot be saved says so instead of closing as if it had
+        let r = confirm_dialog(&mut app, &Dialog::Watermark { wm, preset_name: "JPEG (Small)".into() });
+        assert!(r.unwrap_err().contains("built-in"));
+    }
+
+    /// "Gain map" picked for AVIF or JPEG XL is not sent once the format is one that can't carry it (the exporter
+    /// refused the export, and no control showed the choice); going back to AVIF still has it.
+    #[test]
+    fn a_hidden_gain_map_choice_does_not_reach_the_export() {
+        for (format, kept) in [
+            (ExportFormat::Avif, true),
+            (ExportFormat::Jxl, true),
+            (ExportFormat::Jpeg, true),
+            (ExportFormat::Png, false),
+            (ExportFormat::Tiff, false),
+            (ExportFormat::Exr, false),
+        ] {
+            for hdr in [true, false] {
+                let opts = ExportOptions { format, hdr, hdr_mode: HdrMode::GainMap, bit_depth: None, ..Default::default() };
+                let p = export_dialog_params(&opts, true, &Default::default(), 0);
+                assert_eq!(p.get("hdrMode").is_some(), kept, "{format:?} hdr {hdr}: {p}");
+                assert!(ExportOptions::validate("app.export", &p).is_ok(), "{format:?} hdr {hdr}: {p}");
+                assert_eq!(opts.hdr_mode, HdrMode::GainMap, "the dialog keeps the choice");
+                assert_eq!(opts.destination_mode, DestinationMode::default());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod rename_preview_tests {
+    use super::*;
+
+    fn app() -> LccApp {
+        LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() })
+    }
+
+    fn select(app: &mut LccApp, ids: &[lcc_catalog::PhotoId]) {
+        let ids: Vec<u64> = ids.iter().map(|i| i.0).collect();
+        app.session.execute("library.select", &json!({"ids": ids, "active": ids.first()})).expect("select");
+    }
+
+    /// Typing in the template and changing the start number plan the rows again but never read the catalog again; a
+    /// different selection or a changed catalog does, once. (The rows are planned on a worker; what is asserted is how
+    /// often the interface thread scanned the catalog.)
+    #[test]
+    fn the_rename_preview_reads_the_catalog_once_per_selection_not_per_keystroke() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let all: Vec<_> = app.session.catalog.photos().map(|p| p.id).collect();
+        assert!(all.len() >= 4, "the demo catalog has photos to select");
+        select(&mut app, &all[..3]);
+        for (template, start) in [("a", 1), ("ab", 1), ("ab", 2), ("{name}-{seq}", 7), ("ab", 2)] {
+            let (_, total) = rename_preview(&mut app, &ctx, template, start);
+            assert_eq!(total, 3);
+        }
+        assert_eq!(preview_scans(&ctx), 1, "five template or start-number changes: the catalog was read once");
+        // every frame between keystrokes costs nothing either
+        for _ in 0..10 {
+            rename_preview(&mut app, &ctx, "ab", 2);
+        }
+        assert_eq!(preview_scans(&ctx), 1);
+        // another selection: read again, once
+        select(&mut app, &all[..2]);
+        for template in ["x", "xy"] {
+            assert_eq!(rename_preview(&mut app, &ctx, template, 1).1, 2);
+        }
+        assert_eq!(preview_scans(&ctx), 2);
+        // the catalog changed under the dialog (a revision): the companions are looked up again
+        app.session.execute("photo.rate", &json!({"rating": 4})).expect("rate");
+        rename_preview(&mut app, &ctx, "xy", 1);
+        assert_eq!(preview_scans(&ctx), 3);
     }
 }

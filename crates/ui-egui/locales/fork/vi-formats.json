@@ -524,6 +524,7 @@
   "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.": "Còn {n} tác vụ đang dừng: {names}. Catalog sẽ đóng khi các tác vụ đã dừng.",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "{n} tác vụ không thể dừng và có thể bị cắt ngang nếu bạn thoát bây giờ: {names}.",
   "{n} tasks can't be stopped: {names}. The catalog closes once they have finished.": "{n} tác vụ không thể dừng: {names}. Catalog sẽ đóng khi các tác vụ xong.",
+  "{n} warning{}: {first}": "{n} cảnh báo: {first}{:.0}",
   "{n}-shot pixel-shift series are not supported yet": "Chưa hỗ trợ chuỗi Pixel Shift {n} lần chụp",
   "{path} · {count} photos": "{path} · {count} ảnh",
   "{people} people selected ({faces} confirmed faces)": "Đã chọn {people} người ({faces} khuôn mặt đã xác nhận)",
