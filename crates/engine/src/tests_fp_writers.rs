@@ -2,7 +2,7 @@
 //!
 //! An import stores the `fp` of each photo it added or updated and compares it with the live record later, to tell a
 //! photo the user changed since from one that the app only touched. The record holds `develop` outside that comparison
-//! because the app rewrites it by itself: the writers below are the ones the design names, each run through the real
+//! because the app rewrites it by itself: the writers below are the known ones, each run through the real
 //! function that lands its result (not an op written by hand), and the ones that are a user's action, which must change
 //! the hash.
 

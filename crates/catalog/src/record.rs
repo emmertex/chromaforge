@@ -7,7 +7,7 @@
 //! |---|---|---|---|
 //! | [`Compared`] | what the user (or an import) says about the photo: rating, flag, keywords, GPS, the edit history, ... and **every field nobody classified** | yes | the before-image |
 //! | [`Restored`] | `develop` and `local_baseline`: put back, but not compared, because a compared field stands guard (`develop`: `edited`, `history`, `history_cursor`; `local_baseline`: `local`) | no | the before-image |
-//! | [`Kept`] | facts about the file and the app's own scans and links: where the file is, its size, what the camera said, analyses, export times, the sidecar's state | no | the current record |
+//! | [`Kept`] | which photo it is; facts about the file and the app's own scans and links: where the file is, its size, what the camera said, analyses, export times, the sidecar's state | no | the current record |
 //!
 //! Why `develop` is not compared: the app rewrites it by itself after an import (the background Upright analysis, Find
 //! Skin, Find Retouch Parts, the lens refresh, the profile move after a store merge, merged background results), each
@@ -121,7 +121,6 @@ impl Serialize for OptSettings<'_> {
 
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Compared<'a> {
-    pub id: &'a PhotoId,
     pub captured: &'a Option<String>,
     pub captured_fallback: &'a Option<String>,
     pub imported: &'a String,
@@ -152,6 +151,8 @@ pub struct Restored<'a> {
 
 #[derive(Debug)]
 pub struct Kept<'a> {
+    /// Which photo it is, not something said about it: an import hashes a planned record before its id is given out.
+    pub id: &'a PhotoId,
     pub source: &'a Source,
     pub file_name: &'a String,
     pub kind: &'a MediaKind,
@@ -332,7 +333,6 @@ pub fn split(p: &Photo) -> Parts<'_> {
     } = meta;
     Parts {
         compared: Compared {
-            id,
             captured,
             captured_fallback,
             imported,
@@ -381,6 +381,7 @@ pub fn split(p: &Photo) -> Parts<'_> {
         },
         restored: Restored { develop, local_baseline },
         kept: Kept {
+            id,
             source,
             file_name,
             kind,
@@ -432,7 +433,7 @@ pub fn split(p: &Photo) -> Parts<'_> {
 /// A photo record made of the compared and restored fields of `c` and `r` and the kept fields of `k`.
 pub fn join(c: &Compared<'_>, r: &Restored<'_>, k: &Kept<'_>) -> Photo {
     Photo {
-        id: own(c.id),
+        id: own(k.id),
         source: own(k.source),
         file_name: own(k.file_name),
         kind: own(k.kind),

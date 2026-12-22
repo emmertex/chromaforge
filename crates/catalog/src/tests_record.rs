@@ -55,7 +55,7 @@ struct Field {
     /// The key in the record's JSON (`meta.title` for a field of the metadata).
     name: &'static str,
     class: Class,
-    /// Whether the spec's own list of classes names the field (a field it does not name is compared by default).
+    /// Whether someone chose the field's class (a field nobody chose one for is compared).
     named: bool,
     /// Gives the field value `v` (1 or 2: two different, non-empty values).
     set: fn(&mut Photo, u8),
@@ -80,7 +80,7 @@ fn fields() -> Vec<Field> {
     let _ = (Compared, Restored, Kept);
     vec![
         // ---- Photo
-        f!(Compared, false, id, |p, v| p.id = PhotoId(7 + u64::from(v))),
+        f!(Kept, true, id, |p, v| p.id = PhotoId(7 + u64::from(v))),
         f!(Kept, true, source, |p, v| p.source = Source::File { path: format!("/moved/{v}.jpg") }),
         f!(Kept, true, file_name, |p, v| p.file_name = format!("renamed{v}.jpg")),
         f!(Kept, true, kind, |p, v| p.kind = if v == 1 { MediaKind::Raw } else { MediaKind::Video }),
@@ -258,16 +258,11 @@ fn each_compared_field_changes_fp_and_comes_from_the_before_image() {
         (f.set)(&mut changed, 2);
         assert_ne!(fp(&base).unwrap(), fp(&changed).unwrap(), "{}: changed", f.name);
         // and it is a change an update sees
-        if f.name != "id" {
-            assert!(!is_unchanged(&base, &changed), "{}: unchanged?", f.name);
-            // a restore (before-image `base`, the photo has been changed since) brings the before-image's value back
-            let back = restored(&base, &changed).unwrap();
-            assert_eq!((f.get)(&back), (f.get)(&base), "{}: a restore takes it from the before-image", f.name);
-            assert_eq!(fp(&back).unwrap(), fp(&base).unwrap(), "{}", f.name);
-        } else {
-            assert_eq!(restored(&base, &changed), Err(MergeError::DifferentPhotos { from: base.id, current: changed.id }));
-            assert_eq!(updated(&base, &changed), Err(MergeError::DifferentPhotos { from: base.id, current: changed.id }));
-        }
+        assert!(!is_unchanged(&base, &changed), "{}: unchanged?", f.name);
+        // a restore (before-image `base`, the photo has been changed since) brings the before-image's value back
+        let back = restored(&base, &changed).unwrap();
+        assert_eq!((f.get)(&back), (f.get)(&base), "{}: a restore takes it from the before-image", f.name);
+        assert_eq!(fp(&back).unwrap(), fp(&base).unwrap(), "{}", f.name);
     }
 }
 
@@ -279,6 +274,12 @@ fn each_kept_field_leaves_fp_and_comes_from_the_current_record() {
         (f.set)(&mut changed, 2);
         assert_eq!(fp(&base).unwrap(), fp(&changed).unwrap(), "{}: kept, so not in fp", f.name);
         assert!(is_unchanged(&base, &changed), "{}: kept, so not an update", f.name);
+        if f.name == "id" {
+            // (a planned record is hashed before it has its id; but a record is never put on another photo)
+            assert_eq!(restored(&base, &changed), Err(MergeError::DifferentPhotos { from: base.id, current: changed.id }));
+            assert_eq!(updated(&base, &changed), Err(MergeError::DifferentPhotos { from: base.id, current: changed.id }));
+            continue;
+        }
         let back = restored(&base, &changed).unwrap();
         assert_eq!((f.get)(&back), (f.get)(&changed), "{}: a restore keeps the current value", f.name);
         assert_ne!((f.get)(&back), (f.get)(&base), "{}", f.name);
@@ -329,12 +330,12 @@ fn develop_is_guarded_by_edited_history_and_the_cursor_and_local_baseline_by_loc
 }
 
 #[test]
-fn the_spec_names_these_fields_and_the_rest_are_compared_by_default() {
-    // the fields that no class of the spec names: each is compared. Pinned here so that a change is seen.
+fn a_field_nobody_chose_a_class_for_is_compared() {
+    // pinned here so that a change is seen
     let unnamed: Vec<&str> = fields().iter().filter(|f| !f.named).map(|f| f.name).collect();
     assert_eq!(
         unnamed,
-        ["id", "captured_fallback", "imported", "copy_of", "copy_name", "import_look", "import_state", "merge_sources", "video", "meta.gps_removed"]
+        ["captured_fallback", "imported", "copy_of", "copy_name", "import_look", "import_state", "merge_sources", "video", "meta.gps_removed"]
     );
     assert!(fields().iter().filter(|f| !f.named).all(|f| f.class == Class::Compared));
 }
@@ -489,7 +490,7 @@ fn the_hash_of_a_fixed_record_is_pinned() {
     p.meta.iso = Some(100); // kept: not in the value
     p.history = vec![step("Exposure +1", 1.0)];
     p.versions = vec![version("Lightroom", 1.0, false), version("auto", 2.0, true)];
-    assert_eq!(fp(&p).unwrap(), 0xcae3_2762_395d_7158, "{:#018x}", fp(&p).unwrap());
+    assert_eq!(fp(&p).unwrap(), 0xa0da_1788_7673_a979, "{:#018x}", fp(&p).unwrap());
 }
 
 #[test]
