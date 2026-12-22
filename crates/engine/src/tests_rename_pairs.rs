@@ -522,6 +522,101 @@ fn a_companions_own_extension_case_is_kept() {
     }
 }
 
+/// A rename whose destination already held the very same packet drops the source sidecar. That packet may be another
+/// file's (the raw's, or one of a file that is not listed), so undo must not take it away from there: undo, redo and
+/// undo again put the world back as it was, each time, whichever way the sidecar is named.
+#[test]
+fn undo_and_redo_of_a_rename_that_dropped_a_sidecar_put_the_world_back() {
+    // (what is on the disk, what it holds after renaming a.jpg to b.jpg)
+    type Layout = (&'static str, &'static [(&'static str, &'static str)], &'static [(&'static str, &'static str)]);
+    let layouts: [Layout; 4] = [
+        ("a packet nobody owns, stem named", &[("/p/a.jpg", "A"), ("/p/a.xmp", "E"), ("/p/b.xmp", "E")], &[("/p/b.jpg", "A"), ("/p/b.xmp", "E")]),
+        (
+            "a packet nobody owns, named after the file",
+            &[("/p/a.jpg", "A"), ("/p/a.jpg.xmp", "E"), ("/p/b.jpg.xmp", "E")],
+            &[("/p/b.jpg", "A"), ("/p/b.jpg.xmp", "E")],
+        ),
+        (
+            "the raw's packet",
+            &[("/p/a.jpg", "A"), ("/p/a.xmp", "E"), ("/p/b.CR3", "raw"), ("/p/b.xmp", "E")],
+            &[("/p/b.CR3", "raw"), ("/p/b.jpg", "A"), ("/p/b.xmp", "E")],
+        ),
+        (
+            "both namings at once",
+            &[("/p/a.jpg", "A"), ("/p/a.xmp", "E"), ("/p/a.jpg.xmp", "F"), ("/p/b.xmp", "E"), ("/p/b.jpg.xmp", "F")],
+            &[("/p/b.jpg", "A"), ("/p/b.xmp", "E"), ("/p/b.jpg.xmp", "F")],
+        ),
+    ];
+    for (what, before, after) in layouts {
+        for ci in [false, true] {
+            let fs = FakeFs::new(ci, before);
+            let mut s = session(vec![record(1, "/p/a.jpg", None)]);
+            rename(&mut s, &fs, &[1], "b").unwrap();
+            assert_eq!(fs.listing(), owned(after), "{what} ci={ci}: renamed");
+            for round in 0..2 {
+                s.undo_step_with(&fs).unwrap();
+                assert_eq!(fs.listing(), owned(before), "{what} ci={ci}: undone (round {round})");
+                assert_eq!(source(&s, 1), "/p/a.jpg");
+                s.redo_step_with(&fs).unwrap();
+                assert_eq!(fs.listing(), owned(after), "{what} ci={ci}: redone (round {round})");
+            }
+        }
+    }
+}
+
+/// What undo copies back is what the step it reverses dropped, nothing older: when the packet that was at the
+/// destination is gone before Redo, Redo drops nothing, and its Undo moves the sidecar back like any other.
+#[test]
+fn what_undo_copies_back_is_only_what_the_step_it_reverses_dropped() {
+    let fs = FakeFs::new(false, &[("/p/a.jpg", "A"), ("/p/a.xmp", "E"), ("/p/b.xmp", "E")]);
+    let mut s = session(vec![record(1, "/p/a.jpg", None)]);
+    rename(&mut s, &fs, &[1], "b").unwrap();
+    s.undo_step_with(&fs).unwrap();
+    assert_eq!(fs.listing(), owned(&[("/p/a.jpg", "A"), ("/p/a.xmp", "E"), ("/p/b.xmp", "E")]));
+    // the stray packet at the new name is deleted before the rename is redone
+    fs.remove_file(Path::new("/p/b.xmp")).unwrap();
+    s.redo_step_with(&fs).unwrap();
+    assert_eq!(fs.listing(), owned(&[("/p/b.jpg", "A"), ("/p/b.xmp", "E")]), "nothing was dropped: the packet moved");
+    s.undo_step_with(&fs).unwrap();
+    assert_eq!(fs.listing(), owned(&[("/p/a.jpg", "A"), ("/p/a.xmp", "E")]), "so undo moves it back and leaves no copy");
+}
+
+/// A batch that fails after one of its moves dropped a source sidecar puts every file back, the dropped sidecar and the
+/// packet that was at the destination included.
+#[test]
+fn a_failed_batch_puts_back_the_sidecar_an_earlier_move_dropped() {
+    let before = &[("/p/a.jpg", "A"), ("/p/a.xmp", "E"), ("/p/b.xmp", "E"), ("/p/c.jpg", "C")];
+    let fs = FakeFs::new(false, before);
+    fs.fail.borrow_mut().push("c.jpg".into());
+    let moves = [("/p/a.jpg".to_string(), "/p/b.jpg".to_string()), ("/p/c.jpg".to_string(), "/p/d.jpg".to_string())];
+    assert!(move_all(&fs, &moves).is_err());
+    assert_eq!(fs.listing(), owned(before));
+}
+
+/// The same on a real disk, through the commands: Rename Photos onto a name whose sidecar holds the same packet, then
+/// Undo, Redo and Undo.
+#[test]
+fn a_dropped_sidecar_comes_back_on_undo_on_a_real_disk() {
+    let dir = temp("retired-undo");
+    write(&dir, &[("a.CR3", "raw"), ("a.xmp", "edits"), ("b.xmp", "edits")]);
+    let mut s = session(vec![disk_record(1, &dir.join("a.CR3"), None)]);
+    run(&mut s, "photo.rename", json!({"ids": [1], "template": "b"})).unwrap();
+    let names = |d: &Path| {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(names(&dir), ["b.CR3", "b.xmp"]);
+    for _ in 0..2 {
+        step(&mut s, "edit.undo");
+        assert_eq!(names(&dir), ["a.CR3", "a.xmp", "b.xmp"]);
+        assert_eq!(std::fs::read_to_string(dir.join("b.xmp")).unwrap(), "edits");
+        step(&mut s, "edit.redo");
+        assert_eq!(names(&dir), ["b.CR3", "b.xmp"]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A sidecar copy that a rollback can't remove is named.
 #[test]
 fn a_copy_left_by_a_rollback_is_reported() {

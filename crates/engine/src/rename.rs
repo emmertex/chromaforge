@@ -729,6 +729,16 @@ pub(crate) trait MoveFs {
         }
         Some(names)
     }
+    /// The sidecar `sidecar`, which a move is about to take to the new name of its photo, is copied instead of moved
+    /// when this says so: a step being undone or redone is told (by the history entry) that the step it reverses dropped
+    /// a source sidecar beside this one, a packet that was already there and may be another file's, so moving it would
+    /// not put the world back as it was.
+    fn keeps(&self, _sidecar: &Path) -> bool {
+        false
+    }
+    /// A move dropped its source sidecar `source` because the destination `kept` already held the very same packet.
+    /// [`ListedSources`] records those a batch did not make itself.
+    fn retired(&self, _source: &Path, _kept: &Path) {}
     /// Content observed in a packet, independent of its pathname or inode. Model volumes
     /// override this; disk implementations stream a bounded buffer without retaining the XML.
     fn packet_version(&self, path: &Path) -> std::io::Result<PacketVersion> {
@@ -1244,8 +1254,9 @@ pub(crate) fn move_file_with(fs: &dyn MoveFs, from: &str, to: &str) -> std::resu
     let mut done: Vec<(SidecarMove, bool)> = Vec::new();
     let mut remaining = sidecars(from).into_iter().filter(present).map(|(sc, naming, upper)| {
         let dst = sidecar_name(to, naming, upper);
-        // A stem sidecar another photo still uses is copied, not taken away (issue #92).
-        let copied = naming == SidecarNaming::Stem && fs.stem_sibling(&sc).is_some();
+        // A stem sidecar another photo still uses is copied, not taken away (issue #92); so is one the history says
+        // the step being reversed dropped a source beside ([`MoveFs::keeps`]).
+        let copied = (naming == SidecarNaming::Stem && fs.stem_sibling(&sc).is_some()) || fs.keeps(&sc);
         SidecarMove { from: sc, to: dst, copied, companions: Vec::new() }
     });
     while let Some(m) = remaining.next() {
@@ -1310,6 +1321,9 @@ pub(crate) fn move_file_with(fs: &dyn MoveFs, from: &str, to: &str) -> std::resu
             return Err(MoveError { message, moved: false, pending_sidecars });
         }
         advance_packets(&mut packets, &aliases, &m.to, m.copied, fs);
+        if dropped {
+            fs.retired(&m.from, &m.to);
+        }
         done.push((m, dropped));
     }
     Ok(())
@@ -1345,6 +1359,13 @@ pub(crate) struct ListedSources<'a> {
     inner: &'a dyn MoveFs,
     /// folder → the `.xmp` names in it, lower-cased.
     folders: std::cell::RefCell<HashMap<PathBuf, HashSet<String>>>,
+    /// Sidecars to copy rather than move ([`MoveFs::keeps`]), by [`crate::sidecar_owner::path_key`]: those the history
+    /// entry named, and while a failed batch is undone those it retired itself.
+    keep: std::cell::RefCell<HashSet<String>>,
+    /// Where a file arrived in this batch (path keys): a packet the batch itself copied there was not another file's.
+    made: std::cell::RefCell<HashSet<String>>,
+    /// The destination sidecars the batch found already holding the source's packet, and so dropped the source.
+    retired: std::cell::RefCell<Vec<PathBuf>>,
 }
 
 impl<'a> ListedSources<'a> {
@@ -1376,7 +1397,25 @@ impl<'a> ListedSources<'a> {
                 folders.insert(dir.to_path_buf(), xmp);
             }
         }
-        ListedSources { inner, folders: std::cell::RefCell::new(folders) }
+        ListedSources {
+            inner,
+            folders: std::cell::RefCell::new(folders),
+            keep: Default::default(),
+            made: Default::default(),
+            retired: Default::default(),
+        }
+    }
+
+    /// Copy, never move, the sidecars at `paths` ([`MoveFs::keeps`]).
+    fn keeping(self, paths: &[PathBuf]) -> Self {
+        *self.keep.borrow_mut() = paths.iter().map(|p| crate::sidecar_owner::path_key(&p.to_string_lossy())).collect();
+        self
+    }
+
+    /// From now on also copy, never move, the sidecars this batch retired: undoing a failed batch must put them back.
+    fn keep_what_was_retired(&self) {
+        let retired = self.retired.borrow();
+        self.keep.borrow_mut().extend(retired.iter().map(|p| crate::sidecar_owner::path_key(&p.to_string_lossy())));
     }
 
     /// Whether the listing shows `p`, a sidecar name, is not there.
@@ -1422,6 +1461,7 @@ impl MoveFs for ListedSources<'_> {
         let moved = self.inner.rename_no_replace(a, b);
         if moved.is_ok() {
             self.arrived(b);
+            self.made.borrow_mut().insert(crate::sidecar_owner::path_key(&b.to_string_lossy()));
         }
         moved
     }
@@ -1429,8 +1469,19 @@ impl MoveFs for ListedSources<'_> {
         let copied = self.inner.copy_no_replace(a, b);
         if copied.is_ok() {
             self.arrived(b);
+            self.made.borrow_mut().insert(crate::sidecar_owner::path_key(&b.to_string_lossy()));
         }
         copied
+    }
+    fn keeps(&self, sidecar: &Path) -> bool {
+        self.keep.borrow().contains(&crate::sidecar_owner::path_key(&sidecar.to_string_lossy())) || self.inner.keeps(sidecar)
+    }
+    fn retired(&self, source: &Path, kept: &Path) {
+        // (a packet this batch copied to the name was ours: dropping its source loses nothing and undoing it moves it back)
+        if !self.made.borrow().contains(&crate::sidecar_owner::path_key(&kept.to_string_lossy())) {
+            self.retired.borrow_mut().push(kept.to_path_buf());
+        }
+        self.inner.retired(source, kept);
     }
     fn remove_file(&self, p: &Path) -> std::io::Result<()> {
         self.inner.remove_file(p)
@@ -1451,8 +1502,16 @@ impl MoveFs for ListedSources<'_> {
 
 /// Move the files `moves` names, all or nothing: after a failure the earlier moves are undone.
 /// Moves that can't be undone (e.g. the network share went away) are reported, not ignored.
+#[cfg(test)]
 pub(crate) fn move_all(fs: &dyn MoveFs, moves: &[(String, String)]) -> std::result::Result<(), BatchMoveError> {
-    let listed = ListedSources::new(fs, moves);
+    move_all_keeping(fs, moves, &[]).map(|_| ())
+}
+
+/// [`move_all`] that copies, never moves, the sidecars at `keep` ([`MoveFs::keeps`]), and answers the destination sidecars
+/// it found already holding the source's packet (so it dropped the source: the batch can only be undone by copying
+/// those back, the history entry of the reverse step says so).
+pub(crate) fn move_all_keeping(fs: &dyn MoveFs, moves: &[(String, String)], keep: &[PathBuf]) -> std::result::Result<Vec<PathBuf>, BatchMoveError> {
+    let listed = ListedSources::new(fs, moves).keeping(keep);
     let fs: &dyn MoveFs = &listed;
     let mut done: Vec<&(String, String)> = Vec::new();
     for m in moves {
@@ -1466,6 +1525,8 @@ pub(crate) fn move_all(fs: &dyn MoveFs, moves: &[(String, String)]) -> std::resu
         if e.moved {
             stuck.push(m.clone());
         }
+        // the earlier moves go back, and the packets they dropped sources beside come back by copy
+        listed.keep_what_was_retired();
         for d in done.iter().rev() {
             if let Err(mut e) = move_file_with(fs, &d.1, &d.0) {
                 message.push_str(&format!("; {} could not be moved back to {}: {}", d.1, d.0, e.message));
@@ -1477,7 +1538,7 @@ pub(crate) fn move_all(fs: &dyn MoveFs, moves: &[(String, String)]) -> std::resu
         }
         return Err(BatchMoveError { message, stuck, pending_sidecars });
     }
-    Ok(())
+    Ok(listed.retired.take())
 }
 
 /// Final `SetFile` and `SetCompanion` per photo (nested batches included), filtered by destination
@@ -1852,16 +1913,17 @@ impl Session {
                 ops.push(Op::SetCompanion { id: p.id, companion: Some(to.to_string()) });
             }
         }
-        self.name_companion_files(&mut ops);
         let n = photos_named(&ops);
         let commit = !ops.is_empty();
         let op = Op::Batch { ops };
-        if let Err(e) = move_all(fs, &moves) {
-            return Err(EngineError::Other(self.follow_stuck(&op, e, true).0));
-        }
-        if commit && let Err(err) = self.commit(&label(n), op) {
+        let retired = match move_all_keeping(fs, &moves, &[]) {
+            Ok(retired) => retired,
+            Err(e) => return Err(EngineError::Other(self.follow_stuck(&op, e, true).0)),
+        };
+        if commit && let Err(err) = self.commit_file_step(&label(n), op, retired.clone()) {
+            // (the sidecars the move dropped come back by copy)
             let back: Vec<(String, String)> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
-            if let Err(e) = move_all(fs, &back) {
+            if let Err(e) = move_all_keeping(fs, &back, &retired) {
                 return Err(EngineError::Other(format!("{err}; the renamed files could not all be moved back: {}", e.message)));
             }
             return Err(err);
@@ -1882,7 +1944,6 @@ impl Session {
         let to: HashSet<&str> = e.stuck.iter().map(|m| m.1.as_str()).collect();
         let mut keep = Vec::new();
         file_ops_to(op, &to, &mut keep);
-        self.name_companion_files(&mut keep);
         let photos = photos_named(&keep);
         let list: Vec<String> = e.stuck.iter().map(|(a, b)| format!("{a} → {b}")).collect();
         let n = e.stuck.len();
@@ -1895,7 +1956,7 @@ impl Session {
             } else {
                 format!("Rename {photos} Photo{} (partly)", if photos == 1 { "" } else { "s" })
             };
-            self.commit(&label, fix).map(|()| {
+            self.commit_file_step(&label, fix, Vec::new()).map(|()| {
                 if let Some(entry) = self.undo.last_mut() {
                     entry.retry_sidecars.extend(pending_sidecars);
                 }
@@ -1925,52 +1986,56 @@ impl Session {
         (msg, inverses)
     }
 
-    /// A step that moves only companion JPEGs also names their photos' files, unchanged: a
-    /// `SetCompanion` in a step without any `SetFile` only re-points a record, and undoing or
-    /// redoing it moves nothing ([`Session::file_moves`]).
-    fn name_companion_files(&self, ops: &mut Vec<Op>) {
-        if ops.iter().any(|o| matches!(o, Op::SetFile { .. })) {
-            return;
+    /// [`Session::commit`] of a step that moves files (Rename Photos, Move to Folder, and the correction after one of them
+    /// failed halfway): its entry says so, so that undoing and redoing it move its `SetCompanion` records' companion JPEGs
+    /// too ([`Session::file_moves`]), also when no photo file of the step changes its name. `kept` are the destination
+    /// sidecars the move found holding the source's packet already, which undo copies back instead of moving
+    /// ([`move_all_keeping`]).
+    pub(crate) fn commit_file_step(&mut self, label: &str, op: Op, kept: Vec<PathBuf>) -> Result<()> {
+        self.commit(label, op)?;
+        if let Some(entry) = self.undo.last_mut() {
+            entry.moves_companions = true;
+            entry.kept_sidecars = kept;
         }
-        let same: Vec<Op> = ops
-            .iter()
-            .filter_map(|o| if let Op::SetCompanion { id, .. } = o { self.catalog.photo(*id) } else { None })
-            .map(|p| Op::SetFile { id: p.id, file_name: p.file_name.clone(), source: p.source.clone() })
-            .collect();
-        ops.splice(0..0, same);
+        Ok(())
+    }
+
+    /// [`Session::file_moves`] of a history step.
+    pub(crate) fn file_moves_of(&self, entry: &crate::UndoEntry) -> Vec<(String, String)> {
+        self.file_moves(&entry.op, entry.moves_companions)
     }
 
     /// Physical moves to the final `SetFile` destination of each photo. A merged history
     /// batch can rename the same photo repeatedly; intermediate catalog paths need no file.
-    pub(crate) fn file_moves(&self, op: &Op) -> Vec<(String, String)> {
+    /// `companions`: the step moves files ([`UndoEntry::moves_companions`]), so its `SetCompanion` records are file
+    /// moves of the companion JPEGs too; otherwise (an import, a folder rename, move or relink) they only re-point a
+    /// record at a companion that is already there.
+    pub(crate) fn file_moves(&self, op: &Op, companions: bool) -> Vec<(String, String)> {
         let mut pending = vec![op];
         let mut order = Vec::new();
         let mut targets = HashMap::new();
         // companions (issue #1692): their own moves, in op order after the photos'
-        let mut companions = Vec::new();
+        let mut companion_ops = Vec::new();
         while let Some(op) = pending.pop() {
             match op {
                 Op::Batch { ops } => pending.extend(ops.iter().rev()),
                 Op::SetFile { id, source, .. } if targets.insert(*id, source).is_none() => {
                     order.push(*id);
                 }
-                Op::SetCompanion { id, companion: Some(c) } => companions.push((*id, c.clone())),
+                Op::SetCompanion { id, companion: Some(c) } => companion_ops.push((*id, c.clone())),
                 _ => {}
             }
         }
-        let renames = !targets.is_empty();
         let photos = order.into_iter().filter_map(|id| {
             let Source::File { path: to } = targets.get(&id).copied()? else { return None };
             let Source::File { path: from } = &self.catalog.photo(id)?.source else { return None };
             Some((from.clone(), to.clone()))
         });
-        // Only a step that names photo files moves any: an import or a folder relink re-points a
-        // record at a companion that is already there.
-        let companions = companions.into_iter().filter(|_| renames).filter_map(|(id, to)| {
+        let companion_moves = companion_ops.into_iter().filter(|_| companions).filter_map(|(id, to)| {
             let from = self.catalog.photo(id)?.companion_jpeg.clone()?;
             Some((from, to))
         });
-        once_each(photos.chain(companions))
+        once_each(photos.chain(companion_moves))
     }
 }
 
@@ -2495,7 +2560,7 @@ pub(crate) mod tests {
         assert!(s.undo.is_empty());
         move_file_with(&fs, "N:/photos/IMG.jpg", "N:/photos\\IMG.jpg").unwrap();
         let separator_only = Op::SetFile { id: PhotoId(1), file_name: "IMG.jpg".into(), source: Source::File { path: "N:/photos\\IMG.jpg".into() } };
-        assert!(s.file_moves(&separator_only).is_empty());
+        assert!(s.file_moves(&separator_only, true).is_empty());
 
         // A batch may combine that no-op with a genuine rename, without touching IMG or its sidecar.
         let mut batch = plans;
@@ -2510,7 +2575,7 @@ pub(crate) mod tests {
             ]
         );
         let undo = &s.undo.last().unwrap().op;
-        let moves = s.file_moves(undo);
+        let moves = s.file_moves_of(s.undo.last().unwrap());
         assert_eq!(moves.len(), 1);
         assert_eq!(Path::new(&moves[0].1), Path::new("N:/photos/other.jpg"));
         move_all(&fs, &moves).unwrap();

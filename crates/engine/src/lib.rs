@@ -328,6 +328,15 @@ pub struct UndoEntry {
     pub(crate) retry_inverse: Vec<Op>,
     /// Sidecars still separated from their photo after a failed move or rollback.
     pub(crate) retry_sidecars: Vec<rename::SidecarMove>,
+    /// The step moves files (Rename Photos, Move to Folder): its `SetCompanion` ops are moves of the companion JPEG
+    /// files, also in a step where no photo file changes its name. A folder rename, move or relink, and an import,
+    /// re-point records at companions that are already there and move nothing ([`Session::file_moves`]).
+    pub(crate) moves_companions: bool,
+    /// Destination sidecars (an XMP packet) that the step this one reverses found holding its source sidecar's packet
+    /// already, and so dropped the source beside it. A packet that was there before may be another file's, so applying
+    /// this step copies those back to the source's name rather than moving them, and the world is as it was before the
+    /// step ([`rename::move_all_keeping`]). Replaced by the same list for the step that reverses this one.
+    pub(crate) kept_sidecars: Vec<std::path::PathBuf>,
     /// A navigation step (a new source, filter or selection): the view to put back, and the one
     /// that undoes that. `op` is then empty: nothing in the catalog changes ([`view_undo`]).
     pub(crate) view: Option<view_undo::ViewStep>,
@@ -1575,6 +1584,8 @@ impl Session {
             profile: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            moves_companions: false,
+            kept_sidecars: Vec::new(),
             view: None,
             selection: None,
         });
@@ -1834,9 +1845,12 @@ impl Session {
             return;
         }
         // Folder moves and partially applied file steps stay on their own.
-        if entries.iter().any(|e| e.folder.is_some() || e.profile.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty()) {
+        if entries.iter().any(|e| {
+            e.folder.is_some() || e.profile.is_some() || !e.retry_inverse.is_empty() || !e.retry_sidecars.is_empty() || !e.kept_sidecars.is_empty()
+        }) {
             return;
         }
+        let moves_companions = entries.iter().any(|e| e.moves_companions);
         let (moves, tail): (Vec<_>, Vec<_>) = self.undo.split_off(self.undo.len() - n).into_iter().partition(UndoEntry::is_navigation);
         // the folded step puts back the selection the first of them was made on, and Redo the last one's
         let selection = match (tail.first().and_then(|e| e.selection.as_ref()), tail.last().and_then(|e| e.selection.as_ref())) {
@@ -1851,6 +1865,8 @@ impl Session {
             profile: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            moves_companions,
+            kept_sidecars: Vec::new(),
             view: None,
             selection,
         });
@@ -1917,6 +1933,8 @@ impl Session {
             profile: swapped,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            moves_companions: e.moves_companions,
+            kept_sidecars: std::mem::take(&mut e.kept_sidecars),
             view: None,
             selection: e.selection.as_ref().map(view_undo::SelectionMemo::reversed),
         });
@@ -1973,6 +1991,8 @@ impl Session {
             profile: swapped,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            moves_companions: e.moves_companions,
+            kept_sidecars: std::mem::take(&mut e.kept_sidecars),
             view: None,
             selection: e.selection.as_ref().map(view_undo::SelectionMemo::reversed),
         });
@@ -2023,7 +2043,7 @@ impl Session {
         rename::validate_sidecars(fs, &entry.retry_sidecars).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         // Repair discarded file steps before another path change can stale their exact paths.
         // Unrelated metadata history must remain usable while a sidecar is still unwritable.
-        if entry.folder.is_some() || !entry.retry_sidecars.is_empty() || !self.file_moves(&entry.op).is_empty() {
+        if entry.folder.is_some() || !entry.retry_sidecars.is_empty() || !self.file_moves_of(entry).is_empty() {
             self.repair_sidecars_with(fs).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
         }
         rename::retry_sidecars(fs, &mut entry.retry_sidecars).map_err(|e| EngineError::Other(format!("can't move the files back: {e}")))?;
@@ -2037,24 +2057,29 @@ impl Session {
                 let _ = cmd::folders::folder_on_disk(&f.to, &f.from);
             }
         };
-        let moves = self.file_moves(op);
-        if let Err(mut e) = rename::move_all(fs, &moves) {
-            entry.retry_sidecars.append(&mut e.pending_sidecars);
-            if e.stuck.is_empty() {
-                undo_folder();
+        let moves = self.file_moves_of(entry);
+        let retired = match rename::move_all_keeping(fs, &moves, &entry.kept_sidecars) {
+            Ok(retired) => retired,
+            Err(mut e) => {
+                entry.retry_sidecars.append(&mut e.pending_sidecars);
+                if e.stuck.is_empty() {
+                    undo_folder();
+                }
+                let (message, mut inverses) = self.follow_stuck(op, e, false);
+                // A later successful retry observes the corrected paths. Retain their old paths
+                // now, so the opposite history direction still restores the entire original step.
+                inverses.append(&mut entry.retry_inverse);
+                entry.retry_inverse = inverses;
+                return Err(EngineError::Other(format!("can't move the files back: {message}")));
             }
-            let (message, mut inverses) = self.follow_stuck(op, e, false);
-            // A later successful retry observes the corrected paths. Retain their old paths
-            // now, so the opposite history direction still restores the entire original step.
-            inverses.append(&mut entry.retry_inverse);
-            entry.retry_inverse = inverses;
-            return Err(EngineError::Other(format!("can't move the files back: {message}")));
-        }
+        };
         match self.apply_catalog(op.clone()) {
             Ok(inv) => {
                 if let Some(f) = folder.filter(|f| !f.from.is_empty() && !f.to.is_empty()) {
                     cmd::browse::follow_folder(self, &f.from, &f.to);
                 }
+                // the step that reverses this one copies back what this one dropped sources beside
+                entry.kept_sidecars = retired;
                 if entry.retry_inverse.is_empty() {
                     Ok(inv)
                 } else {
@@ -2068,7 +2093,7 @@ impl Session {
             }
             Err(e) => {
                 let back: Vec<(String, String)> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
-                if let Err(mut be) = rename::move_all(fs, &back) {
+                if let Err(mut be) = rename::move_all_keeping(fs, &back, &retired) {
                     entry.retry_sidecars.append(&mut be.pending_sidecars);
                     return Err(EngineError::Other(format!("{e}; the files could not all be moved back: {}", be.message)));
                 }
