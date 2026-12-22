@@ -83,6 +83,7 @@
   "A secret is stored": "シークレットが保存されています",
   "A sleeping NAS, a dropped network share or a USB drive spinning up no longer freezes the window (issue #104):": "スリープ中の NAS、切断されたネットワーク共有、起動中の USB ドライブでウィンドウが固まらなくなりました(issue #104):",
   "A slide stays up for its duration, its fade in included. A fade of 0 cuts.": "スライドはフェードインを含めて表示時間のあいだ表示されます。フェードが 0 ならカットで切り替わります。",
+  "A tag for information that the export's metadata settings leave out of the file gives nothing.": "書き出しのメタデータ設定でファイルに含めない情報のタグは、何も入りません。",
   "A test persistent warning. It stays until you dismiss it.": "テスト用の常駐警告です。閉じるまで表示され続けます。",
   "A tool profile picks the groups and sliders the Develop panel shows. Default and Witchcraft are built in and can't be changed: make a new profile, or duplicate one, to make your own.": "ツールプロファイルは、現像パネルに表示するグループとスライダーを選びます。デフォルトと Witchcraft は組み込みで変更できません。新しいプロファイルを作るか、既存のものを複製して自分用にしてください。",
   "A video clip is exported as a movie: the preview shows a still of the frame.": "ビデオクリップはムービーとして書き出されます。プレビューにはコマの静止画が表示されます。",

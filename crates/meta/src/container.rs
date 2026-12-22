@@ -235,7 +235,7 @@ const MAX_EXTENDED_XMP: u32 = 64 << 20;
 
 /// The GUID the main XMP packet names in `xmpNote:HasExtendedXMP` (32 upper-case hex digits, the
 /// MD5 of the extended packet), as an attribute or an element. `None` when it names none.
-fn extended_guid(xmp: &str) -> Option<[u8; 32]> {
+pub(crate) fn extended_guid(xmp: &str) -> Option<[u8; 32]> {
     let at = xmp.find("HasExtendedXMP")?;
     let rest = xmp.get(at..)?.get("HasExtendedXMP".len()..)?;
     let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '=' | '"' | '\'' | '>'));

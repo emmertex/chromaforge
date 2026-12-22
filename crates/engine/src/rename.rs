@@ -347,6 +347,7 @@ pub const EXPORT_NOTES: &[&str] = &[
     "Missing metadata ({camera}, {title}…) leaves an empty gap; a name that comes out empty keeps the original name.",
     "Unknown tags stay as typed, so check the preview for a {typo}.",
     "Characters not allowed in file names (/ \\ : * ? \" < > |) become _; a name over 255 bytes is cut.",
+    "A tag for information that the export's metadata settings leave out of the file gives nothing.",
     "With If file exists set to Add number, a name already taken gets -2, -3….",
 ];
 
@@ -403,17 +404,25 @@ impl TemplateKind {
             Self::Export => expand_tokens_with(tag, &p, 1, 1, &custom_token("x")),
         };
         let mut out = Vec::new();
-        let mut rest = template;
-        while let Some(i) = rest.find('{') {
-            let Some(j) = rest[i..].find('}') else { break };
-            let tag = &rest[i..i + j + 1];
+        for tag in template_tags(template) {
             if expand(tag) == tag && !out.iter().any(|t| t == tag) {
                 out.push(tag.to_string());
             }
-            rest = &rest[i + j + 1..];
         }
         out
     }
+}
+
+/// The `{…}` tags of `template`, braces included, in order.
+pub(crate) fn template_tags(template: &str) -> impl Iterator<Item = &str> {
+    let mut rest = template;
+    std::iter::from_fn(move || {
+        let i = rest.find('{')?;
+        let j = rest.get(i..)?.find('}')?;
+        let tag = rest.get(i..=i + j)?;
+        rest = rest.get(i + j + 1..)?;
+        Some(tag)
+    })
 }
 
 /// The tokens as one line (`{name} {num} {seq} …`), for compact hints.
@@ -1886,7 +1895,7 @@ pub(crate) mod tests {
                 };
                 let got = match built {
                     "export" => crate::export::ExportOptions { naming: "{title}".into(), ..Default::default() }
-                        .file_name_for(&p, 1)
+                        .file_name_for(&p, &lcc_catalog::Catalog::new(), 1)
                         .trim_end_matches(".jpg")
                         .to_string(),
                     "rename" => expand("{title}", &p, 1).trim_end_matches(".NEF").to_string(),

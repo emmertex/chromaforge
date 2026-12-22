@@ -4890,7 +4890,7 @@ pub(crate) fn export_settings(
 
     // ---- File Naming: the first photo's name as the summary
     let first = app.session.selection.ids.first().copied().or_else(|| app.session.active());
-    let example = first.and_then(|id| app.session.catalog.photo(id)).map(|p| opts.file_name_for(p, 1)).unwrap_or_default();
+    let example = first.and_then(|id| app.session.catalog.photo(id)).map(|p| opts.file_name_for(p, &app.session.catalog, 1)).unwrap_or_default();
     if export_section(app, ui, "Naming", "File Naming", &example) {
         // Lightroom Classic's File Naming templates; any other template is "Custom"
         let current = EXPORT_NAMING_TEMPLATES.iter().find(|(t, _)| *t == opts.naming).map_or("Custom", |(_, l)| *l);

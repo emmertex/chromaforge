@@ -853,8 +853,11 @@ pub(crate) fn assemble(k: Kind, groups: &[G], preset: bool) -> BTreeSet<String> 
                     }
                 }
                 if k == Kind::RawDng {
-                    // the raw's camera in IFD0 under every choice
-                    add(&["Exif.IFD0.Make", "Exif.IFD0.Model", "Exif.IFD0.UniqueCameraModel", "Exif.IFD0.Orientation", "Exif.IFD0.Software"]);
+                    add(&["Exif.IFD0.UniqueCameraModel", "Exif.IFD0.Orientation", "Exif.IFD0.Software"]);
+                    // Make and Model only under a choice that writes the camera
+                    if has(G::Camera) {
+                        add(&["Exif.IFD0.Make", "Exif.IFD0.Model"]);
+                    }
                 }
             } else {
                 // a custom selection (an Original refuses one): its groups, the label and flag with the rating, the
