@@ -60,7 +60,15 @@ pub const MODEL_EDGE: usize = 1036;
 
 /// Install (or with `None` remove) the depth model; cached depth maps are dropped.
 pub fn set_depth_model(m: Option<Arc<DepthModel>>) {
+    set_depth_model_identified(m, crate::auto_mask::MODEL_IDENTITY_UNKNOWN);
+}
+
+/// [`set_depth_model`] for a model whose stable `identity` the installer took
+/// ([`crate::auto_mask::set_subject_model_identified`]).
+pub fn set_depth_model_identified(m: Option<Arc<DepthModel>>, identity: u64) {
+    let installed = m.is_some();
     *MODEL.write().unwrap_or_else(PoisonError::into_inner) = m;
+    crate::auto_mask::record_identity(crate::auto_mask::ModelSlot::Depth, installed.then_some(identity));
     crate::auto_mask::clear_cache();
     // (the failures too: a model installed again is asked again at once)
     CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();

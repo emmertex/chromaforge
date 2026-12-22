@@ -54,6 +54,8 @@ fn install(dir: &Path, activity: Activity) {
 
     use lcc_segment::depth::DepthModel;
 
+    // (the model's name for the render caches is taken here, once: the files' lengths and times as they are now)
+    let identity = super::identity::model_identity(dir, lcc_segment::models::DEPTH_FILES.iter().map(|f| f.name));
     let dir = dir.to_path_buf();
     let model: Mutex<Option<DepthModel>> = Mutex::new(None);
     let run = move |rgb: &[u8], w: usize, h: usize| -> Option<lcc_raster::Plane> {
@@ -83,7 +85,7 @@ fn install(dir: &Path, activity: Activity) {
             }
         }
     };
-    lcc_pipeline::depth_model::set_depth_model(Some(Arc::new(run)));
+    lcc_pipeline::depth_model::set_depth_model_identified(Some(Arc::new(run)), identity);
 }
 
 #[cfg(not(feature = "sam"))]

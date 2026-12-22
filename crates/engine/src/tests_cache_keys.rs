@@ -2,7 +2,7 @@
 //! grid thumbnail, and its kept view, 1:1 view, variant and face-tile keys all fold in the photo (or its pixels), its
 //! settings and what the render depends on beyond them ([`KeyTerms`]), so a changed one is never answered with a
 //! picture made before it. The terms are of two kinds: those a launch can recompute from persisted content or state
-//! (a denoised picture's name, the fill network, the linear-DNG renderer, which AI models are installed) are in every
+//! (a denoised picture's name, the fill network, the linear-DNG renderer, which AI models are installed and which files they are) are in every
 //! key; the counters that start again at 0 in each launch (the arrival number, the auto-mask model generation) are
 //! only in keys that never leave the process, because a key written to the disk cache must read the same next time.
 
@@ -244,13 +244,17 @@ fn the_stable_states_are_each_set_term_as_it_was_before_in_every_combination() {
     for want in [two, KeyTerms { denoise: 0, ..two }, KeyTerms { linear_dng: 0, ..two }, KeyTerms { denoise: 0, linear_dng: 0, ..two }] {
         assert!(states.contains(&want), "{want:?}");
     }
-    // (every term set, to values no network has: the most states there are, each a key of its own)
+    // (every term set, to values no network has, and every AI model installed: the most states there are, each a key of its
+    // own)
+    let models = crate::tests_model_keys::Models::take();
+    models.install_all();
     let mut all = KeyTerms::default();
     for (_, set) in stable() {
         set(&mut all, 0x7777);
     }
     let states = all.stable_states();
     assert_eq!(states.len(), KeyTerms::max_stable_states(), "a term has fewer earlier values than its row allows for, or more");
+    assert_eq!(states.len(), 240, "2 (denoise) * 4 (fill) * 2 (linear DNG) * 5 (no model, each of three alone) * 3 (stand-in)");
     assert!(states.len() <= media::MAX_STABLE_STATES);
     assert_eq!(states[0], all);
     let mut keys: Vec<u64> = states.iter().map(|t| t.persisted()).collect();
@@ -537,7 +541,7 @@ fn discarding_one_to_one_previews_finds_those_built_before_a_term_appeared() {
     assert!(s.media.rendered.contains(now), "the picture of the earlier product stays for the cache's own eviction");
 }
 
-/// What the terms are made of: a Subject mask (the model generation, and which models are installed) and a Content-Aware
+/// What the terms are made of: a Subject mask (the model generation, and which models are installed and which files they are) and a Content-Aware
 /// fill (the fill network) each add terms, the same settings the same ones, and plain settings none.
 #[test]
 fn the_terms_follow_the_models_and_the_fill() {
@@ -557,7 +561,7 @@ fn the_terms_follow_the_models_and_the_fill() {
     assert_eq!(t(&masked).fill, 0);
     assert_ne!(t(&filled).fill, 0, "a Content-Aware fill follows its network");
     assert_ne!(t(&filled).persisted(), 0, "and that is a term a key kept on disk has");
-    assert_eq!((t(&filled).model_generation, t(&filled).models_installed), (0, 0), "no AI mask, no model term");
+    assert_eq!((t(&filled).model_generation, t(&filled).models_identity), (0, 0), "no AI mask, no model term");
     assert_ne!(t(&masked), t(&filled));
     // and they reach the keys through the same path as the rest
     let pf = kinds(&p, &filled, t(&filled));
@@ -645,7 +649,7 @@ const GOLDEN: &[(&str, [u128; 7])] = &[
         ],
     ),
     (
-        "models_installed",
+        "models_identity",
         [
             0x03e9_0081_7dba_1f71,
             0xf828_f1df_ac21_f8cd_babb_68c8_760c_0e72,

@@ -389,6 +389,85 @@ pub fn model_generation() -> u64 {
     MODEL_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// The three AI models an automatic selection can come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelSlot {
+    Subject,
+    Scene,
+    Depth,
+}
+
+impl ModelSlot {
+    /// Every slot, in the order [`models_identity_of`] mixes them.
+    pub const ALL: [ModelSlot; 3] = [ModelSlot::Subject, ModelSlot::Scene, ModelSlot::Depth];
+
+    fn index(self) -> usize {
+        match self {
+            ModelSlot::Subject => 0,
+            ModelSlot::Scene => 1,
+            ModelSlot::Depth => 2,
+        }
+    }
+}
+
+/// What an installer gives for a model whose identity it does not know: installed, but no more is known of it (the
+/// bit the keys followed before models had identities); a real identity is any other number.
+pub const MODEL_IDENTITY_UNKNOWN: u64 = 1;
+
+/// What each slot's installed model is, 0 for none: written by the installers in [`record_identity`], read in whole by
+/// [`models_identity`].
+static MODEL_IDENTITIES: [std::sync::atomic::AtomicU64; 3] =
+    [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+/// Note which model `slot` now holds: `identity` is the installer's stable name for the model it installs (a hash of
+/// its path, file length and modification time, taken once, where it was installed), `None` for a removed one. Called
+/// BEFORE [`clear_cache`] by every installer, so whoever sees the generation move sees the identity that goes with it.
+pub(crate) fn record_identity(slot: ModelSlot, identity: Option<u64>) {
+    // (an installed model is never 0, which is "none")
+    let value = identity.map_or(0, |i| i.max(MODEL_IDENTITY_UNKNOWN));
+    MODEL_IDENTITIES[slot.index()].store(value, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The identity of the model installed in `slot`: 0 when there is none.
+pub fn model_identity(slot: ModelSlot) -> u64 {
+    MODEL_IDENTITIES[slot.index()].load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// One number for the three models' `identities` (as [`ModelSlot::ALL`] orders them), 0 when none is installed. Each
+/// slot enters with its own tag, so the same model in another slot is another number, and a slot with no model is left
+/// out, so the number of one model alone does not depend on the others being absent in some other way.
+pub fn models_identity_of(identities: [u64; 3]) -> u64 {
+    fn scramble(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+    let mut mixed = None;
+    for (slot, id) in identities.iter().enumerate() {
+        if *id != 0 {
+            let tagged = scramble(id.wrapping_add((slot as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+            mixed = Some(scramble(mixed.unwrap_or(0x243f_6a88_85a3_08d3) ^ tagged));
+        }
+    }
+    mixed.map_or(0, |m| m | 1)
+}
+
+/// Which AI models are installed and which they are, as one number that is the same in every launch that has the same
+/// model files installed in the same places (0 when no model is). Unlike [`model_generation`], a counter that starts at 0
+/// in each launch, it is a stable name: a picture kept on disk under it is found again by the next launch, and a model
+/// replaced by another (another path, another file) moves it.
+pub fn models_identity() -> u64 {
+    models_identity_of(ModelSlot::ALL.map(model_identity))
+}
+
+/// [`models_identity`] as it was while only the model of `slot` was installed, 0 when `slot` has none: one of the
+/// states a picture made before the other models came was kept under.
+pub fn models_identity_alone(slot: ModelSlot) -> u64 {
+    let mut only = [0; 3];
+    only[slot.index()] = model_identity(slot);
+    models_identity_of(only)
+}
+
 /// A segmentation model for the Subject (and, inverted, Background) selection: given the whole
 /// uncropped, oriented photo as 8-bit sRGB (`w × h`, row-major RGB), a `0..1` grid of any size
 /// covering the same frame, or `None` when it can't (the photo analysis is used then). The engine
@@ -463,9 +542,18 @@ fn remember_subject(stamp: u64, key: u64, p: &Plane) -> bool {
     keep(&mut c, CACHE_LEN, stamp, key, p.clone())
 }
 
-/// Install (or with `None` remove) the subject model; cached model selections are dropped.
+/// Install (or with `None` remove) the subject model; cached model selections are dropped. The model has no identity
+/// of its own ([`MODEL_IDENTITY_UNKNOWN`]): the engine installs with [`set_subject_model_identified`].
 pub fn set_subject_model(m: Option<Arc<SubjectModel>>) {
+    set_subject_model_identified(m, MODEL_IDENTITY_UNKNOWN);
+}
+
+/// [`set_subject_model`] for a model whose stable `identity` the installer took (see [`record_identity`]): which model
+/// it is moves the keys of what was kept from the old one, in this launch and in the next.
+pub fn set_subject_model_identified(m: Option<Arc<SubjectModel>>, identity: u64) {
+    let installed = m.is_some();
     *SUBJECT_MODEL.write().unwrap_or_else(PoisonError::into_inner) = m;
+    record_identity(ModelSlot::Subject, installed.then_some(identity));
     clear_cache();
     SUBJECT_CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
 }
@@ -860,6 +948,24 @@ fn landscape(lab: &[[f32; 3]], smoothness: &[f32], sky: &Sky, w: usize, h: usize
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_models_identity_names_each_model_in_its_own_slot() {
+        assert_eq!(models_identity_of([0, 0, 0]), 0, "no model, no identity");
+        let m = 0x1234_5678_9abc_def1;
+        let (subject, scene, depth) = (models_identity_of([m, 0, 0]), models_identity_of([0, m, 0]), models_identity_of([0, 0, m]));
+        for id in [subject, scene, depth] {
+            assert_ne!(id, 0, "a model installed is never 'none'");
+        }
+        assert!(subject != scene && scene != depth && subject != depth, "the same model in another slot is another state");
+        assert_ne!(models_identity_of([m, 1, 0]), models_identity_of([1, m, 0]), "which model is in which slot matters");
+        assert_ne!(models_identity_of([m, 0, 0]), models_identity_of([m + 2, 0, 0]), "another model in the slot");
+        assert_ne!(models_identity_of([m, 5, 0]), models_identity_of([m, 0, 0]), "a second model is a new state");
+        assert_ne!(models_identity_of([MODEL_IDENTITY_UNKNOWN, 0, 0]), 0, "an installer that knows nothing of its model still installs one");
+        // A key kept on disk is read by the next release: the number of a given set of models is pinned.
+        assert_eq!(models_identity_of([m, 0, 0]), 0x341a_5d62_bca0_90a3, "the way identities are mixed changed: a kept picture's key moves");
+        assert_eq!(models_identity_of([1, 2, 3]), 0xde60_cd8f_e1f3_e23f, "the way identities are mixed changed: a kept picture's key moves");
+    }
+
     use super::*;
 
     /// A photo whose depth model gave nothing is not stuck without a depth grid for as long as its analysis stays

@@ -3556,6 +3556,8 @@ mod tests_merge;
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_ml;
 #[cfg(test)]
+mod tests_model_keys;
+#[cfg(test)]
 mod tests_move_to_share;
 #[cfg(test)]
 mod tests_naming;

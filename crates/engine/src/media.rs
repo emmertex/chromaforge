@@ -1377,7 +1377,7 @@ impl MediaCache {
 
     /// The [`KeyTerms`] of a render of photo `p` with `settings`: the one place they are put together.
     pub(crate) fn key_terms(&self, p: &Photo, settings: &DevelopSettings) -> KeyTerms {
-        // (AI masks on an automatic selection re-render when the Subject or scene model changes)
+        // (AI masks on an automatic selection re-render when a model is installed, removed or replaced by another)
         let masks = lcc_pipeline::auto_mask::needed(settings);
         KeyTerms {
             denoise: self.denoise_salt(p.id, settings),
@@ -1385,7 +1385,7 @@ impl MediaCache {
             fill: lcc_pipeline::spots::fill_model_stamp(&settings.spots),
             // (a linear DNG whose render an update of the app changed)
             linear_dng: crate::linear_dng::cache_term(p),
-            models_installed: if masks { models_installed() } else { 0 },
+            models_identity: if masks { lcc_pipeline::auto_mask::models_identity() } else { 0 },
             model_generation: if masks { lcc_pipeline::auto_mask::model_generation().wrapping_add(1) } else { 0 },
             // (a smart preview where a thumbnail stood in, or the original back: what is kept of the stand-in is not
             // this render's picture, and is found by no key that has the other value)
@@ -2818,15 +2818,6 @@ fn with_term(mut k: Hasher128, term: u64) -> Hash128 {
     k.finish()
 }
 
-/// Which of the Subject, scene and depth models are installed, as bits: 0 when none is. The picture an AI mask makes
-/// follows whether a model is there to make it (an install or a removal re-renders it); it does not follow which
-/// model replaced which, which only [`lcc_pipeline::auto_mask::model_generation`] sees, and that is per process.
-fn models_installed() -> u64 {
-    u64::from(lcc_pipeline::auto_mask::has_subject_model())
-        | u64::from(lcc_pipeline::scene_model::has_scene_model()) << 1
-        | u64::from(lcc_pipeline::depth_model::has_depth_model()) << 2
-}
-
 /// How a term of [`KeyTerms`] may enter a key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
@@ -2879,6 +2870,15 @@ fn other_fill_networks(_: u64) -> Vec<u64> {
     lcc_pipeline::spots::fill_model_stamps()
 }
 
+/// The models a picture may have been made under before the ones installed now ([`lcc_pipeline::auto_mask::models_identity`]):
+/// none, and each installed model alone (the state before the others came), the one now left out. A model that was
+/// replaced by another is not here: the old one's identity is not kept, so a picture made under it is not found by a
+/// discard (the cache's size limit takes it).
+fn other_model_sets(_: u64) -> Vec<u64> {
+    let alone = lcc_pipeline::auto_mask::ModelSlot::ALL.into_iter().map(lcc_pipeline::auto_mask::models_identity_alone);
+    std::iter::once(0).chain(alone.filter(|v| *v != 0)).collect()
+}
+
 /// The stand-ins a picture may have been made from before this one ([`StandIn::term`]): the other two of the three
 /// (the photo's own file, the thumbnail, the smart preview), the one now left out.
 fn other_stand_ins(now: u64) -> Vec<u64> {
@@ -2898,10 +2898,14 @@ macro_rules! key_terms {
         /// here reaches all of them.
         ///
         /// There are two kinds ([`Class`]), and a key takes the kind that fits where it lives:
-        /// - **stable** terms come from persisted content or state (a denoised picture's name, the Content-Aware fill
-        ///   network, the linear-DNG renderer, which models are installed), so the same photo in the same state has them
-        ///   in every launch. A key that may be written to the disk cache (kept view, 1:1, variant and face tile, grid
-        ///   thumbnail, [`kept_key`], [`thumb_key`]) takes these alone ([`Self::persisted`]).
+        /// - **stable** terms are computed from persisted content or state (a denoised picture's name, the Content-Aware
+        ///   fill network, the linear-DNG renderer, which AI models are installed and which files they are), so a launch
+        ///   that knows them has the same value as the last one for the same photo in the same state. A launch may not
+        ///   know one yet: the linear-DNG term is 0 until a header of the photo has been read in this process, and the
+        ///   models' term is 0 until the models are installed (they load after the session starts), so early in a launch
+        ///   the same photo can have another key and miss once (a miss, not a stale picture). A key that may be written
+        ///   to the disk cache (kept view, 1:1, variant and face tile, grid thumbnail, [`kept_key`], [`thumb_key`]) takes
+        ///   these alone ([`Self::persisted`]).
         /// - **per-process** terms are counters that restart at 0 with every launch (the peer-sync arrival number, the
         ///   auto-mask model generation). In a persisted key one launch's value would be another launch's for a
         ///   different state (a stale picture served), and a picture made under one would never be found again. They
@@ -2937,8 +2941,11 @@ key_terms! {
     Stable fill = 0x02, at_thumb Keep, earlier other_fill_networks, up_to 3;
     /// Stable: the linear-DNG renderer ([`crate::linear_dng::cache_term`]). 0 for any other photo, or one not read yet.
     Stable linear_dng = 0x03, at_thumb Keep, earlier cleared, up_to 1;
-    /// Stable: which AI models are installed ([`models_installed`]), for a photo whose masks use an automatic selection.
-    Stable models_installed = 0x04, at_thumb Keep, earlier cleared, up_to 1;
+    /// Stable: which AI models are installed ([`lcc_pipeline::auto_mask::models_identity`]: a hash of each model's path,
+    /// file length and modification time, taken when it was installed), for a photo whose masks use an automatic
+    /// selection. 0 for any other photo, or when no model is installed. Another model (replaced in place or by another
+    /// path) is another value, in every launch.
+    Stable models_identity = 0x04, at_thumb Keep, earlier other_model_sets, up_to 4;
     /// Stable: what backed the render ([`StandIn::term`], [`MediaCache::predicted_stand_in`]): 0 for the photo's own file,
     /// 1 when the thumbnail device sync brought stood in for it, 2 when its smart preview did. A picture made from a
     /// stand-in is kept under its value and found only by a job that expects the same stand-in, so the better file's
@@ -2959,8 +2966,11 @@ pub(crate) const TERM_PERSISTED: u64 = 0x08;
 
 /// The most states [`KeyTerms::stable_states`] may give for one photo: each is a key looked for on disk per photo when old
 /// 1:1 previews are discarded, and every stable term multiplies the count. A new stable term, or one with more earlier
-/// values, that takes it past this stops the build ([`KeyTerms::max_stable_states`]).
-pub(crate) const MAX_STABLE_STATES: usize = 128;
+/// values, that takes it past this stops the build ([`KeyTerms::max_stable_states`]). It is 256 since the AI models'
+/// term has an earlier value for none and each model alone (up to 4), which makes the worst case 240: a photo with a
+/// denoised picture, a fill network, a linear DNG, a model and a stand-in all at once, each in every earlier state. A
+/// photo with one of them has 2 to 5 states; the worst case costs 240 hashes per photo, only for such a photo.
+pub(crate) const MAX_STABLE_STATES: usize = 256;
 
 const _: () = assert!(
     KeyTerms::max_stable_states() <= MAX_STABLE_STATES,
@@ -2986,13 +2996,15 @@ impl KeyTerms {
     }
 
     /// The stable terms as one number, 0 when there are none: what a key that is kept on disk mixes in (only when it is
-    /// not 0). It is the same in every launch for a photo in the same state.
+    /// not 0). It is the same in every launch for a photo in the same state, once the launch knows each term (see
+    /// [`KeyTerms`]).
     pub(crate) fn persisted(self) -> u64 {
         tagged(self.tagged_of(Class::Stable))
     }
 
     /// All the terms as one number, 0 when there are none: what a key that stays in memory mixes in. It moves with an
-    /// arrival and with a model install, which a persisted key does not.
+    /// arrival and with any model install or removal (the model generation), which a persisted key does not follow:
+    /// that moves with which models are installed, not with how many times one was.
     pub(crate) fn fold(self) -> u64 {
         tagged(std::iter::once((TERM_PERSISTED, self.persisted())).chain(self.tagged_of(Class::PerProcess)))
     }

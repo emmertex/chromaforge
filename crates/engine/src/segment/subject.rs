@@ -126,7 +126,9 @@ fn install(dir: &Path, activity: Activity) {
             }
         }
     };
-    lcc_pipeline::auto_mask::set_subject_model(Some(Arc::new(run)));
+    // (the model's name for the render caches is taken here, once: the files' lengths and times as they are now)
+    let identity = super::identity::model_identity(dir, lcc_segment::fetch::BIREFNET_FILES.iter().map(|f| f.name));
+    lcc_pipeline::auto_mask::set_subject_model_identified(Some(Arc::new(run)), identity);
 }
 
 /// Runs the subject model on the graphics cards — one model per card, each photo on the card that would finish it

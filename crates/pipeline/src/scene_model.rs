@@ -71,7 +71,15 @@ impl Drop for Run {
 
 /// Install (or with `None` remove) the scene model; cached selections are dropped.
 pub fn set_scene_model(m: Option<Arc<SceneModel>>) {
+    set_scene_model_identified(m, crate::auto_mask::MODEL_IDENTITY_UNKNOWN);
+}
+
+/// [`set_scene_model`] for a model whose stable `identity` the installer took
+/// ([`crate::auto_mask::set_subject_model_identified`]).
+pub fn set_scene_model_identified(m: Option<Arc<SceneModel>>, identity: u64) {
+    let installed = m.is_some();
     *MODEL.write().unwrap_or_else(PoisonError::into_inner) = m;
+    crate::auto_mask::record_identity(crate::auto_mask::ModelSlot::Scene, installed.then_some(identity));
     crate::auto_mask::clear_cache();
     CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
 }

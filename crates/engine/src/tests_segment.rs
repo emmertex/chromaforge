@@ -578,6 +578,7 @@ fn the_content_aware_network_is_a_setting() {
 /// automatic selection (their render key moves on), and only those.
 #[test]
 fn a_model_change_re_renders_ai_masks_at_once() {
+    let _models = crate::tests_model_keys::Models::take();
     let mut s = Session::with_demo();
     let plain = s.catalog.photos().map(|p| p.id).find(|p| Some(*p) != s.active()).unwrap();
     let id = s.active().unwrap();
