@@ -3639,6 +3639,8 @@ mod tests_quality_scan;
 #[cfg(test)]
 mod tests_recheck;
 #[cfg(test)]
+mod tests_import_ops;
+#[cfg(test)]
 mod tests_reload_sha1;
 #[cfg(test)]
 mod tests_remove_sel;
