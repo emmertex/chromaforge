@@ -326,6 +326,7 @@
   "Stacking bursts stopped: {n} signatures cached": "სერიების დასტა შეჩერდა: ქეშშია {n} ხელმოწერა",
   "Step {n} of {total}": "ნაბიჯი {n} / {total}",
   "Stop waiting: {task}?": "ლოდინის შეწყვეტა: {task}?",
+  "Stopped, and not carried on into the reopened catalog: {tasks}": "შეჩერდა და ხელახლა გახსნილ კატალოგში არ გაგრძელდა: {tasks}",
   "Style {n}": "სტილი {n}",
   "Suggested Category {n}": "შემოთავაზებული კატეგორია {n}",
   "Suggested as {name}: {percent:.0}%": "შემოთავაზებულია როგორც {name}: {percent:.0}%",

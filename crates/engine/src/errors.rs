@@ -101,7 +101,8 @@ impl ErrorKind {
     /// The `errorKind` a reply carries: only the kinds a caller acts on have one. Every other error reply is the
     /// message alone.
     pub fn sent_name(self) -> Option<&'static str> {
-        matches!(self, Self::Cancelled | Self::ModelMissing(_) | Self::ResourceLimit | Self::NeedsConfirmation | Self::LibraryTorn).then(|| self.wire_name())
+        matches!(self, Self::Cancelled | Self::ModelMissing(_) | Self::ResourceLimit | Self::NeedsConfirmation | Self::LibraryTorn)
+            .then(|| self.wire_name())
     }
 }
 

@@ -296,6 +296,7 @@
   "Stacking bursts stopped: {n} signatures cached": "Stapling av serier stoppad: {n} signaturer cachade",
   "Step {n} of {total}": "Steg {n} av {total}",
   "Stop waiting: {task}?": "Sluta vänta: {task}?",
+  "Stopped, and not carried on into the reopened catalog: {tasks}": "Stoppad och inte fortsatt i den återöppnade katalogen: {tasks}",
   "Style {n}": "Stil {n}",
   "Suggested Category {n}": "Föreslagen kategori {n}",
   "Suggested as {name}: {percent:.0}%": "Föreslagen som {name}: {percent:.0}%",

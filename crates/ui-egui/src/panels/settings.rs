@@ -2807,7 +2807,9 @@ pub(crate) fn can_switch_library(app: &LccApp) -> Result<(), String> {
     if app.session.restore_running() {
         return Err("wait for the restore to finish before switching catalogs".into());
     }
-    if app.session.backup_running() {
+    // (a catalog an internal error left half changed waits for the backup to end to be opened again; opening another one
+    // is not held back by it: the switch stops the backup and writes nothing of that catalog)
+    if app.session.backup_running() && !app.session.is_torn() {
         return Err("wait for the backup to finish, or cancel it, before switching catalogs".into());
     }
     Ok(())

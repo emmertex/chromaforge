@@ -316,6 +316,7 @@
   "Stacking bursts stopped: {n} signatures cached": "Đã dừng xếp chồng loạt ảnh: đã lưu đệm {n} chữ ký",
   "Step {n} of {total}": "Bước {n}/{total}",
   "Stop waiting: {task}?": "Dừng chờ: {task}?",
+  "Stopped, and not carried on into the reopened catalog: {tasks}": "Đã dừng và không tiếp tục sang danh mục vừa mở lại: {tasks}",
   "Style {n}": "Kiểu {n}",
   "Suggested Category {n}": "Danh mục được đề xuất {n}",
   "Suggested as {name}: {percent:.0}%": "Được đề xuất là {name}: {percent:.0}%",

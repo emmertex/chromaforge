@@ -4,12 +4,12 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod advanced_search;
-#[cfg(any(test, feature = "test-support"))]
-pub mod fault;
 pub mod dates;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod db;
 pub mod facets;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fault;
 mod finite;
 pub mod folders;
 pub mod incoming;
@@ -2306,8 +2306,6 @@ mod tests_index;
 #[cfg(test)]
 mod tests_journal;
 #[cfg(test)]
-mod tests_torn;
-#[cfg(test)]
 mod tests_large_batch;
 #[cfg(test)]
 mod tests_local;
@@ -2347,6 +2345,8 @@ mod tests_search_text;
 mod tests_sort_cache;
 #[cfg(test)]
 mod tests_tally;
+#[cfg(test)]
+mod tests_torn;
 #[cfg(test)]
 mod tests_torn_append;
 #[cfg(test)]

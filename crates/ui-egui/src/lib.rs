@@ -178,6 +178,7 @@ pub mod timelapse_ui;
 pub mod titlebar;
 pub mod toast;
 pub mod tool_profiles;
+pub mod torn_notice;
 pub mod video_ui;
 pub mod video_view;
 pub mod view_state;
@@ -634,6 +635,8 @@ mod tests_tool_pan;
 mod tests_tool_profiles;
 #[cfg(test)]
 mod tests_tool_row;
+#[cfg(test)]
+mod tests_torn_notice;
 #[cfg(test)]
 mod tests_touch_feel;
 #[cfg(test)]
@@ -1442,6 +1445,11 @@ pub struct LccApp {
     pub import: Option<import::ImportTask>,
     /// The last import's XMP warnings (File ▸ More Imports ▸ Import Warnings…).
     pub import_report: Option<import_report::Report>,
+    /// The notice that the engine opened the library again after an internal error, shown until it is dismissed
+    /// ([`torn_notice`]).
+    pub torn_notice: Option<torn_notice::TornNotice>,
+    /// Tasks that were stopped by such a reopen before its notice was up.
+    pub(crate) torn_stopped: Vec<torn_notice::StoppedTask>,
     /// The Find Duplicates window (Library ▸ Find Duplicates…).
     pub duplicates: Option<duplicates_ui::Finder>,
     /// Library ▸ Review Comments.
@@ -1785,6 +1793,8 @@ impl LccApp {
     }
 
     pub fn new(mut session: Session, services: Services) -> Self {
+        // the window shows the notice of a reopen after an internal error, and says when it is dismissed
+        session.set_torn_notice_by_window(true);
         if cfg!(test) {
             // unit tests never open the file manager or start other programs
             session.desktop = std::sync::Arc::new(lcc_engine::desktop::Recorder::default());
@@ -1924,6 +1934,8 @@ impl LccApp {
             enhance: enhance_ui::EnhanceUi::default(),
             import: None,
             import_report: None,
+            torn_notice: None,
+            torn_stopped: Vec::new(),
             duplicates: None,
             review_comments: comments_ui::View::default(),
             scan: None,
@@ -3599,6 +3611,7 @@ impl LccApp {
         }
         self.lap(&mut lap, "logic.cards");
         self.session.persist_if_dirty();
+        torn_notice::pump(self, ctx);
         self.lap(&mut lap, "logic.save");
         // an import being finished: kept in the library until done, taken up again after a restart
         if self.session.finishing_tick() {
@@ -4379,6 +4392,7 @@ impl LccApp {
         panels::second::show(self, &ctx);
         panels::notices::show(self, &ctx);
         import_report::show(self, &ctx);
+        torn_notice::show(self, &ctx);
         duplicates_ui::show(self, &ctx);
         comments_ui::show(self, &ctx);
         panels::dialogs::show(self, &ctx);

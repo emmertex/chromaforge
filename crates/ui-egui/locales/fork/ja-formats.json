@@ -276,6 +276,7 @@
   "Stacking bursts stopped: {n} signatures cached": "連写スタックを停止しました: {n} 件の特徴量をキャッシュ",
   "Step {n} of {total}": "ステップ {n} / {total}",
   "Stop waiting: {task}?": "待機を中止しますか: {task}",
+  "Stopped, and not carried on into the reopened catalog: {tasks}": "停止しました（開き直したカタログには引き継がれません）: {tasks}",
   "Style {n}": "スタイル {n}",
   "Suggested Category {n}": "提案カテゴリ {n}",
   "Suggested as {name}: {percent:.0}%": "{name} として提案: {percent:.0}%",

@@ -292,6 +292,7 @@
   "Stacking bursts stopped: {n} signatures cached": "Sarjojen pinoaminen pysäytetty: {n} tunnistetta välimuistissa",
   "Step {n} of {total}": "Vaihe {n}/{total}",
   "Stop waiting: {task}?": "Lopetetaanko odottaminen: {task}?",
+  "Stopped, and not carried on into the reopened catalog: {tasks}": "Pysäytetty, eikä jatkettu uudelleen avattuun luetteloon: {tasks}",
   "Style {n}": "Tyyli {n}",
   "Suggested Category {n}": "Ehdotettu luokka {n}",
   "Suggested as {name}: {percent:.0}%": "Ehdotettu henkilöksi {name}: {percent:.0} %",

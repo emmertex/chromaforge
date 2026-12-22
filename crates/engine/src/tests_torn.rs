@@ -196,7 +196,12 @@ fn quitting_during_the_wait_for_a_backup_writes_nothing() {
 fn without_a_folder_the_command_fails_typed_and_the_session_stays() {
     let mut s = Session::new();
     s.open_library_in(
-        crate::library::LibraryStores { dir: "mem".into(), catalog: Box::new(lcc_catalog::MemStore::new()), files: Box::new(lcc_catalog::MemStore::new()), on_disk: false },
+        crate::library::LibraryStores {
+            dir: "mem".into(),
+            catalog: Box::new(lcc_catalog::MemStore::new()),
+            files: Box::new(lcc_catalog::MemStore::new()),
+            on_disk: false,
+        },
         true,
     )
     .unwrap();

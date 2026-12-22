@@ -3598,8 +3598,6 @@ mod tests_people_scope;
 #[cfg(test)]
 mod tests_persist;
 #[cfg(test)]
-mod tests_torn;
-#[cfg(test)]
 mod tests_pixel_shift_repair;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
@@ -3690,6 +3688,8 @@ mod tests_target_params;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_timelapse;
+#[cfg(test)]
+mod tests_torn;
 #[cfg(test)]
 mod tests_turn_stores;
 #[cfg(test)]

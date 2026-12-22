@@ -1350,11 +1350,14 @@ impl Session {
         }
         // (a catalog an internal error left half changed is not saved; the library is opened again from what is on disk)
         if self.catalog.is_suspect() {
-            return Err(self.torn_error(if self.library.as_ref().is_some_and(|l| l.on_disk) {
-                crate::torn::TornState::ReopenPending
-            } else {
-                crate::torn::TornState::NotReopenable
-            }, "it was not saved"));
+            return Err(self.torn_error(
+                if self.library.as_ref().is_some_and(|l| l.on_disk) {
+                    crate::torn::TornState::ReopenPending
+                } else {
+                    crate::torn::TornState::NotReopenable
+                },
+                "it was not saved",
+            ));
         }
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {

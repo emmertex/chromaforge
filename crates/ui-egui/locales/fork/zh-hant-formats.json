@@ -276,6 +276,7 @@
   "Stacking bursts stopped: {n} signatures cached": "連拍堆疊已停止：已快取 {n} 個特徵簽章",
   "Step {n} of {total}": "第 {n} 步，共 {total} 步",
   "Stop waiting: {task}?": "停止等待：{task}？",
+  "Stopped, and not carried on into the reopened catalog: {tasks}": "已停止，不會繼續進入重新開啟的目錄：{tasks}",
   "Style {n}": "樣式 {n}",
   "Suggested Category {n}": "建議分類 {n}",
   "Suggested as {name}: {percent:.0}%": "建議為 {name}：{percent:.0}%",

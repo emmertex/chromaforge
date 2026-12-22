@@ -301,7 +301,10 @@ impl Store for ThreadedLog {
     fn log_progress(&self, name: &str) -> Option<lcc_catalog::store::LogProgress> {
         (name == lcc_catalog::journal::LOG).then(|| {
             let p = self.progress.lock().unwrap();
-            lcc_catalog::store::LogProgress { durable_len: p.0, failed: p.1.clone().map(|why| lcc_catalog::store::LogFailure::new(std::io::ErrorKind::Other, why)) }
+            lcc_catalog::store::LogProgress {
+                durable_len: p.0,
+                failed: p.1.clone().map(|why| lcc_catalog::store::LogFailure::new(std::io::ErrorKind::Other, why)),
+            }
         })
     }
 }

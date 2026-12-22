@@ -341,7 +341,8 @@ impl Store for FsStore {
                     Some(f) => (f.kind, format!("the catalog log writer stopped: {}", f.why)),
                     None => (io::ErrorKind::Other, "the catalog log writer stopped".to_string()),
                 };
-                self.stopped = Some((name.to_string(), LogProgress { durable_len: last.durable_len, failed: Some(LogFailure::new(kind, why.clone())) }));
+                self.stopped =
+                    Some((name.to_string(), LogProgress { durable_len: last.durable_len, failed: Some(LogFailure::new(kind, why.clone())) }));
                 self.log = None;
                 return Err(io::Error::new(kind, why));
             }

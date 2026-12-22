@@ -269,6 +269,7 @@
   "Stacking bursts stopped: {n} signatures cached": "Об’єднання серій зупинено: кешовано {n} сигнатур",
   "Step {n} of {total}": "Крок {n} з {total}",
   "Stop waiting: {task}?": "Припинити очікування: {task}?",
+  "Stopped, and not carried on into the reopened catalog: {tasks}": "Зупинено й не продовжено у знову відкритому каталозі: {tasks}",
   "Style {n}": "Стиль {n}",
   "Suggested Category {n}": "Запропонована категорія {n}",
   "Suggested as {name}: {percent:.0}%": "Запропоновано як {name}: {percent:.0}%",

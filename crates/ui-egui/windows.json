@@ -7,6 +7,7 @@
     "with it, the UI tests fail on a modal shown while `keyboard::modal_open` is false. `cargo xtask windows` (a step of `ci`) checks the list."
   ],
   "windows": [
+    { "name": "Catalog Opened Again", "file": "src/torn_notice.rs", "function": "show", "kind": "modal", "id": ["torn-notice"], "survey": "the reopen notice" },
     { "name": "Add Your Camera Roll?", "file": "src/camera_roll.rs", "function": "prompt", "kind": "modal", "id": ["camera-roll-prompt"], "survey": "the camera-roll question" },
     {
       "name": "Catalog dialogs (New Catalog, Catalog Settings, Export as Catalog, Import from Another Catalog, the XMP conflict, Refine Photos, Welcome)",

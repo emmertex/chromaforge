@@ -850,7 +850,11 @@ impl Journal {
                          the drive has free space and can be written to, then open the library again",
                         failed.why
                     );
-                    return Err(if failed.kind == std::io::ErrorKind::StorageFull { CatalogError::StorageFull(said) } else { CatalogError::Io(said) });
+                    return Err(if failed.kind == std::io::ErrorKind::StorageFull {
+                        CatalogError::StorageFull(said)
+                    } else {
+                        CatalogError::Io(said)
+                    });
                 }
                 j.log_bytes = good_end as u64 + 1;
             } else {

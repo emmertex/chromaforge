@@ -281,6 +281,7 @@
   "Stacking bursts stopped: {n} signatures cached": "Zatrzymano stosowanie serii: zapisano w pamięci podręcznej {n} sygnatur",
   "Step {n} of {total}": "Krok {n} z {total}",
   "Stop waiting: {task}?": "Przestać czekać: {task}?",
+  "Stopped, and not carried on into the reopened catalog: {tasks}": "Zatrzymano i nie kontynuowano w ponownie otwartym katalogu: {tasks}",
   "Style {n}": "Styl {n}",
   "Suggested Category {n}": "Sugerowana kategoria {n}",
   "Suggested as {name}: {percent:.0}%": "Sugerowana osoba: {name} ({percent:.0}%)",

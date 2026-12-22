@@ -247,7 +247,7 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
     use crate::keyboard::{MenuChoice, Owner, menu_choice, owner};
     type Step = fn(&mut Headless);
     // (the ⌘/ shortcuts overlay closes on any key: `tests_module_help` checks that key runs nothing)
-    let rows: [(&str, Step, Step); 28] = [
+    let rows: [(&str, Step, Step); 29] = [
         ("the quit question", |h| h.app.quit_prompt = Some(crate::QuitPrompt::Unsaved("changes not saved".into())), |h| h.app.quit_prompt = None),
         ("the settings-file notice", |h| h.app.notices.push("settings file unreadable".into()), |h| h.app.notices.clear()),
         (
@@ -287,6 +287,12 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
             "Import Warnings",
             |h| h.app.import_report = Some(crate::import_report::Report { open: true, ..crate::import_report::Report::new(1, &[]) }),
             |h| click(h, "button:importWarnings.close"),
+        ),
+        (
+            // (it must be dismissed: Esc leaves it up)
+            "the reopen notice",
+            |h| h.app.torn_notice = Some(crate::torn_notice::TornNotice::default()),
+            |h| click(h, "button:tornNoticeDismiss"),
         ),
         (
             "the camera-roll question",

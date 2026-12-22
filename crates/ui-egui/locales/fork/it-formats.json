@@ -282,6 +282,7 @@
   "Stacking bursts stopped: {n} signatures cached": "Impilamento raffiche interrotto: {n} firme in cache",
   "Step {n} of {total}": "Passo {n} di {total}",
   "Stop waiting: {task}?": "Smettere di attendere: {task}?",
+  "Stopped, and not carried on into the reopened catalog: {tasks}": "Interrotto e non proseguito nel catalogo riaperto: {tasks}",
   "Style {n}": "Stile {n}",
   "Suggested Category {n}": "Categoria suggerita {n}",
   "Suggested as {name}: {percent:.0}%": "Suggerito come {name}: {percent:.0}%",

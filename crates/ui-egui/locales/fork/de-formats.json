@@ -276,6 +276,7 @@
   "Stacking bursts stopped: {n} signatures cached": "Serienstapelung gestoppt: {n} Signaturen zwischengespeichert",
   "Step {n} of {total}": "Schritt {n} von {total}",
   "Stop waiting: {task}?": "Warten beenden: {task}?",
+  "Stopped, and not carried on into the reopened catalog: {tasks}": "Angehalten und nicht in den neu geöffneten Katalog übernommen: {tasks}",
   "Style {n}": "Stil {n}",
   "Suggested Category {n}": "Vorgeschlagene Kategorie {n}",
   "Suggested as {name}: {percent:.0}%": "Vorgeschlagen als {name}: {percent:.0} %",
