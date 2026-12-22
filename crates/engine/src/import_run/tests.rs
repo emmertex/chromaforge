@@ -148,7 +148,11 @@ pub(super) fn imported_with(tag: &str, src: &Src, before: &Before, update_existi
 /// The photo of source master `id` in the library (the copies of it are not).
 pub(super) fn master(s: &Session, src: &Src, id: i64) -> PhotoId {
     let path = &src.masters.iter().find(|m| m.id == id).expect("a master of the source").path;
-    s.catalog.photos().find(|p| p.copy_of.is_none() && matches!(&p.source, lcc_catalog::Source::File { path: q } if q == path)).expect("it is in the library").id
+    s.catalog
+        .photos()
+        .find(|p| p.copy_of.is_none() && matches!(&p.source, lcc_catalog::Source::File { path: q } if q == path))
+        .expect("it is in the library")
+        .id
 }
 
 /// An import record made by hand over `n` photos of the library (masters 10, 20, ..., all there with another rating and title):
@@ -217,7 +221,12 @@ pub(super) fn craft_updates(s: &mut Session, src: &Src, sizes: &[usize], garbled
     let id = ImportId(0xC0FFEE);
     let chunk = ImportChunk {
         import: id,
-        begin: Some(ImportBegin { source: "/lr/cat.lrcat".into(), source_stamp: stamp(1000), update_existing: true, started: "2026-12-22T10:00:00".into() }),
+        begin: Some(ImportBegin {
+            source: "/lr/cat.lrcat".into(),
+            source_stamp: stamp(1000),
+            update_existing: true,
+            started: "2026-12-22T10:00:00".into(),
+        }),
         kind: lcc_catalog::imports::ImportKind::Import,
         cursor: Cursor::Masters { after: Some(1000) },
         rows,
@@ -293,6 +302,7 @@ pub(super) fn go_on(s: &mut Session, id: ImportId, rows: usize) -> OverEnded {
 mod cancel;
 mod counters;
 mod exceptions;
+mod forget;
 mod held;
 mod interrupted;
 mod outcomes;
@@ -301,7 +311,6 @@ mod over_interrupted;
 mod over_refusals;
 mod over_run;
 mod over_users;
-mod forget;
 mod refusals;
 mod rejected;
 mod uninterrupted;

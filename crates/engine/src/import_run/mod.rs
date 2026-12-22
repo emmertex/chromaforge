@@ -488,7 +488,8 @@ impl Run {
             self.state = State::Plan;
             return Step::Waits(w);
         }
-        let ask = Ask { import: self.core.id, cursor: self.cursor, limit: self.chunk_rows, update_existing: self.update_existing, skipped: &self.skipped };
+        let ask =
+            Ask { import: self.core.id, cursor: self.cursor, limit: self.chunk_rows, update_existing: self.update_existing, skipped: &self.skipped };
         let supply = source.units(&ask, &mut Planner { catalog: &mut s.catalog });
         match supply {
             Supply::NotYet => {

@@ -147,7 +147,11 @@ fn the_counts_before_a_start_over_are_what_it_then_does() {
                 (o.photos_removed, o.photos_already_gone, o.albums_removed, o.stacks_removed),
                 "{tag}"
             );
-            assert_eq!((c.photos_to_restore, c.photos_kept_changed_since, c.photos_to_restore_gone), (r.restored, r.kept_changed_since, r.passed_over_gone), "{tag}");
+            assert_eq!(
+                (c.photos_to_restore, c.photos_kept_changed_since, c.photos_to_restore_gone),
+                (r.restored, r.kept_changed_since, r.passed_over_gone),
+                "{tag}"
+            );
             assert_eq!(c.albums_kept, r.albums_kept, "{tag}");
             assert_eq!((c.photos_to_remove_changed_since, c.albums_to_remove_with_other_photos), (0, c.albums_to_remove_with_other_photos), "{tag}");
             assert_eq!(c.photos_to_remove_changed_since, 0, "{tag}: nobody touched anything");
@@ -230,7 +234,8 @@ fn the_cursor_of_a_removal_stands_just_after_the_last_photo_of_a_chunk_and_goes_
 fn chunks_without_before_images_between_chunks_that_have_them_are_passed_without_a_stop() {
     // chunks of 2: updates in chunks 0 and 2, only adds in chunk 1
     let src = Src::masters(6, 0);
-    let before = Before { masters: [(10, Was::Different), (20, Was::Different), (50, Was::Different), (60, Was::Different)].into(), existing_album: None };
+    let before =
+        Before { masters: [(10, Was::Different), (20, Was::Different), (50, Was::Different), (60, Was::Different)].into(), existing_album: None };
     let mut i = imported("between", &src, &before, true, 2);
     let rec = i.s.catalog.import(i.id).unwrap().clone();
     assert_eq!(rec.before.keys().copied().collect::<Vec<_>>(), [0, 2], "the middle chunk has no before-image");
@@ -290,16 +295,36 @@ fn a_row_that_is_skipped_or_not_added_is_not_removed() {
     for k in 0..3 {
         let id = s.catalog.alloc_photo_id();
         photos.push(id);
-        let mut p = lcc_catalog::Photo::new(id, lcc_catalog::Source::File { path: format!("/x/{k}.jpg") }, &format!("{k}.jpg"), "JPEG", 10, 10, "2026-01-01T00:00:00");
+        let mut p = lcc_catalog::Photo::new(
+            id,
+            lcc_catalog::Source::File { path: format!("/x/{k}.jpg") },
+            &format!("{k}.jpg"),
+            "JPEG",
+            10,
+            10,
+            "2026-01-01T00:00:00",
+        );
         p.rating = 1;
         ops.push(Op::AddPhoto { photo: Box::new(p) });
     }
     s.commit("seed", Op::Batch { ops }).unwrap();
-    let row = |i: usize, added: bool, skipped: bool| PhotoRow { identity: format!("i{i}"), source_id: i as i64, photo: Some(photos[i]), added, skipped, fp: Some(1) };
+    let row = |i: usize, added: bool, skipped: bool| PhotoRow {
+        identity: format!("i{i}"),
+        source_id: i as i64,
+        photo: Some(photos[i]),
+        added,
+        skipped,
+        fp: Some(1),
+    };
     let import = ImportId(0xAB);
     let chunk = ImportChunk {
         import,
-        begin: Some(ImportBegin { source: "/lr/x.lrcat".into(), source_stamp: stamp(1), update_existing: false, started: "2026-12-22T10:00:00".into() }),
+        begin: Some(ImportBegin {
+            source: "/lr/x.lrcat".into(),
+            source_stamp: stamp(1),
+            update_existing: false,
+            started: "2026-12-22T10:00:00".into(),
+        }),
         kind: lcc_catalog::imports::ImportKind::Import,
         cursor: Cursor::Masters { after: Some(3) },
         // (0: added and not skipped; 1: skipped; 2: bound, not added)

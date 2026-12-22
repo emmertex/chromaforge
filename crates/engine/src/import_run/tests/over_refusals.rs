@@ -186,7 +186,9 @@ fn a_turn_that_is_not_durable_ends_failed_with_the_kind_of_the_error_and_a_later
         let (src, before) = mixed();
         imported("not-durable", &src, &before, true, 4).closed()
     };
-    for (nth, action, kind) in [(0usize, Action::Full, FailKind::DiskFull), (3, Action::Fail, FailKind::LogWriteFailed), (7, Action::Full, FailKind::DiskFull)] {
+    for (nth, action, kind) in
+        [(0usize, Action::Full, FailKind::DiskFull), (3, Action::Fail, FailKind::LogWriteFailed), (7, Action::Full, FailKind::DiskFull)]
+    {
         let (dir, mut s) = t.open(&format!("nd-{nth}"));
         let mut run = s.begin_start_over(t.id, true).unwrap();
         run.set_turn_rows(3);

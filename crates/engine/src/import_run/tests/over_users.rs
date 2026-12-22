@@ -76,11 +76,8 @@ fn a_moved_or_renamed_file_keeps_its_new_path_and_is_restored() {
     let mut i = imported("moved", &src, &before, true, 4);
     let id = master(&i.s, &src, 20);
     let was = i.was.photos.iter().find(|p| p.id == id).unwrap().clone();
-    i.s.commit(
-        "user",
-        Op::Relink { id, file_name: "renamed.cr3".into(), source: Source::File { path: "/moved/renamed.cr3".into() }, format: None },
-    )
-    .unwrap();
+    i.s.commit("user", Op::Relink { id, file_name: "renamed.cr3".into(), source: Source::File { path: "/moved/renamed.cr3".into() }, format: None })
+        .unwrap();
     let c = start_over_counts(&i.s.catalog, i.id, &AtomicBool::new(false)).unwrap().unwrap();
     assert_eq!((c.photos_kept_changed_since, c.photos_to_restore), (0, 2), "a moved file is not a change of what the import compares");
     assert_eq!(start_over(&mut i.s, i.id, 3).end, End::Complete);
@@ -290,7 +287,10 @@ fn a_users_stack_holding_imported_photos_loses_them_and_goes_when_one_is_left() 
     i.s.commit("user", Op::AddStack { stack: Stack { id: user_stack, photos: vec![other, third, fourth], collapsed: false } }).unwrap();
     assert_eq!(start_over(&mut i.s, i.id, 3).end, End::Complete);
     assert!(i.s.catalog.photo(kept_photo).is_some());
-    assert!(i.s.catalog.stacks().all(|k| k.photos.len() >= 2 && k.photos.iter().all(|p| i.s.catalog.photo(*p).is_some())), "no stack holds a photo that is gone");
+    assert!(
+        i.s.catalog.stacks().all(|k| k.photos.len() >= 2 && k.photos.iter().all(|p| i.s.catalog.photo(*p).is_some())),
+        "no stack holds a photo that is gone"
+    );
     assert_eq!(dump(&i.s.catalog), i.was, "the user's stacks went with the photos they were made of");
 }
 

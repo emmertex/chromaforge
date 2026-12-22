@@ -146,9 +146,7 @@ pub(super) fn count(cat: &Catalog, import: ImportId, t: &mut Ticker<'_>) -> Opti
     let added = added_photos(rec, t)?;
     let newest = newest_fps(rec, None, t)?;
     // whether the live record is what the import's newest row says: if not, it changed since
-    let unchanged = |id: PhotoId| -> bool {
-        cat.photo(id).is_some_and(|p| fp(p).ok().is_some_and(|now| newest.get(&id) == Some(&now)))
-    };
+    let unchanged = |id: PhotoId| -> bool { cat.photo(id).is_some_and(|p| fp(p).ok().is_some_and(|now| newest.get(&id) == Some(&now))) };
 
     // the photos that go
     let mut going: HashSet<PhotoId> = HashSet::new();

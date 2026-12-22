@@ -17,12 +17,12 @@
 //!
 //! For a start over that failed, the outcome says what was left ([`StartOverLeft`]), by the cursor.
 
-use lcc_catalog::imports::{Cursor, FailKind, ImportId, ImportKind, ImportStatus};
 use lcc_catalog::Op;
+use lcc_catalog::imports::{Cursor, FailKind, ImportId, ImportKind, ImportStatus};
 
+use super::FileOutcome;
 use super::begin::Cannot;
 use super::plan::removable_from;
-use super::FileOutcome;
 use crate::Session;
 use crate::import_turn::{Refusal, Torn, TurnHost, TurnOutcome, Wait};
 

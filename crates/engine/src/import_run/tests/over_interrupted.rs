@@ -19,7 +19,8 @@ fn tiny() -> (Src, Before) {
         SrcColl { id: 3, name: "Existing".into(), parent: None, kind: CollKind::Collection, members: vec![40, 50], poison: false },
     ];
     src.stacks = vec![SrcStack { id: 1, members: vec![50, 60], poison: false }];
-    let before = Before { masters: [(10, Was::Different), (20, Was::Different), (40, Was::Same)].into(), existing_album: Some(("Existing".into(), vec![10])) };
+    let before =
+        Before { masters: [(10, Was::Different), (20, Was::Different), (40, Was::Same)].into(), existing_album: Some(("Existing".into(), vec![10])) };
     (src, before)
 }
 

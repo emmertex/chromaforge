@@ -201,13 +201,8 @@ pub(super) struct StacksPlan {
 }
 
 pub(super) fn stacks_plan(cat: &Catalog, rec: &ImportRecord) -> StacksPlan {
-    let mut added: Vec<StackId> = rec
-        .chunks
-        .values()
-        .flat_map(|c| c.stacks.iter())
-        .filter(|r| r.added && !r.skipped)
-        .filter_map(|r| r.stack)
-        .collect();
+    let mut added: Vec<StackId> =
+        rec.chunks.values().flat_map(|c| c.stacks.iter()).filter(|r| r.added && !r.skipped).filter_map(|r| r.stack).collect();
     added.sort_unstable();
     added.dedup();
     let (live, gone): (Vec<StackId>, Vec<StackId>) = added.into_iter().partition(|s| cat.stack(*s).is_some());
@@ -230,16 +225,23 @@ pub(super) fn stripped(album: &Album, going: &HashSet<PhotoId>, appended: &HashM
 /// The photos to remove from a place in the rows on: row `row` of chunk `chunk` (a chunk that is not there is passed over, a
 /// row past the end of its chunk too), in the order of the rows, each once. A row that is `skipped`, or not `added`, is not one.
 /// `Some(photo)` is the live photo; `None` is one that is not in the library any more.
-pub(super) fn removable_from<'a>(rec: &'a ImportRecord, cat: &'a Catalog, chunk: ChunkNo, row: u64) -> impl Iterator<Item = (ChunkNo, usize, PhotoId, bool)> + 'a {
+pub(super) fn removable_from<'a>(
+    rec: &'a ImportRecord,
+    cat: &'a Catalog,
+    chunk: ChunkNo,
+    row: u64,
+) -> impl Iterator<Item = (ChunkNo, usize, PhotoId, bool)> + 'a {
     let mut seen: HashSet<PhotoId> = HashSet::new();
-    rec.chunks.range(chunk..).flat_map(move |(no, rows)| {
-        let start = if *no == chunk { usize::try_from(row).unwrap_or(usize::MAX) } else { 0 };
-        rows.photos.iter().enumerate().skip(start).map(move |(i, r)| (*no, i, r))
-    })
-    .filter_map(move |(no, i, r)| {
-        let id = r.photo?;
-        (r.added && !r.skipped && seen.insert(id)).then(|| (no, i, id, cat.photo(id).is_some()))
-    })
+    rec.chunks
+        .range(chunk..)
+        .flat_map(move |(no, rows)| {
+            let start = if *no == chunk { usize::try_from(row).unwrap_or(usize::MAX) } else { 0 };
+            rows.photos.iter().enumerate().skip(start).map(move |(i, r)| (*no, i, r))
+        })
+        .filter_map(move |(no, i, r)| {
+            let id = r.photo?;
+            (r.added && !r.skipped && seen.insert(id)).then(|| (no, i, id, cat.photo(id).is_some()))
+        })
 }
 
 /// The photos that have a before-image from a place on: the `index`th through chunk `chunk` (counting the photos of the chunk's

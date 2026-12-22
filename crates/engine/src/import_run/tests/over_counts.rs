@@ -38,7 +38,12 @@ fn craft_big(s: &mut Session, photos: usize, albums: usize, members: usize) -> I
     let import = ImportId(0xB16);
     let chunk = ImportChunk {
         import,
-        begin: Some(ImportBegin { source: "/lr/big.lrcat".into(), source_stamp: stamp(1), update_existing: false, started: "2026-12-22T10:00:00".into() }),
+        begin: Some(ImportBegin {
+            source: "/lr/big.lrcat".into(),
+            source_stamp: stamp(1),
+            update_existing: false,
+            started: "2026-12-22T10:00:00".into(),
+        }),
         kind: ImportKind::Import,
         cursor: Cursor::Masters { after: Some(1_000_000) },
         rows,
@@ -122,7 +127,11 @@ fn counts_of_a_start_over_that_was_stopped_are_what_is_left_and_never_judge_a_re
         assert!(c.photos_to_remove <= last.photos_to_remove && c.photos_to_restore <= last.photos_to_restore, "{cursor:?}: {c:?}");
         assert_eq!((c.photos_kept_changed_since, c.photos_to_remove_changed_since), (0, 0), "{cursor:?}: nobody touched anything");
         if kind == ImportKind::StartOver {
-            let live_added = i.s.catalog.photos().filter(|p| p.copy_of.is_some() || src.masters.iter().any(|m| matches!(&p.source, Source::File{path} if *path == m.path))).count();
+            let live_added =
+                i.s.catalog
+                    .photos()
+                    .filter(|p| p.copy_of.is_some() || src.masters.iter().any(|m| matches!(&p.source, Source::File{path} if *path == m.path)))
+                    .count();
             let _ = live_added;
             match cursor {
                 Cursor::RemoveAlbums => assert_eq!(c.photos_to_remove, first.photos_to_remove),
