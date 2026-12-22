@@ -658,22 +658,64 @@ pub fn white_scale_of(path: &str, options: LoadOptions) -> Option<f32> {
 }
 
 /// [`white_scale_of`] and `SourceInfo::green_probe` of the file (one decode, remembered together).
+///
+/// The file is read like any load ([`fs_load`]: a regular file only, under the memory gate, at most
+/// [`crate::bounded_read::MAX_MEDIA_BYTES`]). What is remembered is an answer, never a failure: a file that cannot be
+/// read, or whose decode fails (memory pressure, a half-copied file), is asked again next time.
 pub fn film_inputs_of(path: &str, options: LoadOptions) -> Option<(Option<f32>, Option<[f32; 3]>)> {
-    type Known = (Option<f32>, Option<[f32; 3]>);
-    static KNOWN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Option<Known>>>> = std::sync::OnceLock::new();
-    let stamp = std::fs::metadata(path)
-        .ok()
-        .map(|m| (m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs())))?;
-    let key = format!("{path}\u{1}{stamp:?}\u{1}{}\u{1}{}\u{1}{:?}", options.camera, options.camera_look, options.colour);
-    let known = KNOWN.get_or_init(Default::default);
+    let stamp = file_stamp(path)?;
+    let key = known_film_key(path, stamp, &options, crate::camera_profiles::cache_key());
+    let known = known_film();
     if let Some(v) = known.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
         return *v;
     }
-    let bytes = std::fs::read(path).ok()?;
     let options = LoadOptions { path: Some(path.to_string()), ..options };
-    let scale = load_bytes_with(&bytes, 96, options).ok().filter(|(_, info)| info.raw).map(|(_, info)| (info.white_scale, info.green_probe));
-    known.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, scale);
+    // (the outer error is the read's, the inner one the decode's: neither is remembered)
+    let (_, info) = fs_load(path, 96, |bytes| Ok::<_, String>(load_bytes_with(&bytes, 96, options))).ok()?.ok()?;
+    // a decoded file that is not a raw has no colour model to ask about: that is an answer, and is remembered
+    let scale = info.raw.then_some((info.white_scale, info.green_probe));
+    remember_capped(&mut known.lock().unwrap_or_else(std::sync::PoisonError::into_inner), MAX_KNOWN_FILM_INPUTS, key, scale);
     scale
+}
+
+/// How many files [`film_inputs_of`] remembers before it forgets them all and starts again: a library of tens of
+/// thousands of raws with base curves would otherwise grow the memo for the life of the process.
+const MAX_KNOWN_FILM_INPUTS: usize = 4096;
+
+type KnownFilm = (Option<f32>, Option<[f32; 3]>);
+
+/// What [`film_inputs_of`] remembers, by [`known_film_key`].
+fn known_film() -> &'static std::sync::Mutex<std::collections::HashMap<String, Option<KnownFilm>>> {
+    static KNOWN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Option<KnownFilm>>>> = std::sync::OnceLock::new();
+    KNOWN.get_or_init(Default::default)
+}
+
+/// The key a [`film_inputs_of`] answer is remembered under: the file as it was (`stamp`: [`file_stamp`]) and everything
+/// that changes the colour model it is decoded with: the camera choice and look, the colour, which decoder reads each
+/// camera (`options.decoders`) and the installed camera profiles (`profiles`: [`crate::camera_profiles::cache_key`]).
+fn known_film_key(path: &str, stamp: (u64, Option<u128>), options: &LoadOptions, profiles: u64) -> String {
+    format!(
+        "{path}\u{1}{stamp:?}\u{1}{}\u{1}{}\u{1}{:?}\u{1}{}\u{1}{profiles}",
+        options.camera, options.camera_look, options.colour, options.decoders
+    )
+}
+
+/// Insert into a memo that holds at most `cap` entries: a full one is emptied first (the entries are cheap to work out
+/// again; remembering the newest matters more than which old ones go).
+fn remember_capped<V>(map: &mut std::collections::HashMap<String, V>, cap: usize, key: String, value: V) {
+    if map.len() >= cap && !map.contains_key(&key) {
+        map.clear();
+    }
+    map.insert(key, value);
+}
+
+/// The file's size and modification time to the nanosecond: what a memo of something worked out from the file's
+/// contents is keyed by (a rewrite of the same size within one second still changes it). `None`: the file can't be
+/// statted. A filesystem that doesn't say gives `None` for the time, which then matches only itself.
+fn file_stamp(path: &str) -> Option<(u64, Option<u128>)> {
+    let m = std::fs::metadata(path).ok()?;
+    let nanos = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
+    Some((m.len(), nanos))
 }
 
 /// [`load_bytes`] taking the file's bytes: a raw file's bytes are freed as soon as it is decoded
@@ -1842,17 +1884,25 @@ fn fit_box(max_edge: usize) -> lcc_codecs::DecodeOptions {
 /// the whole file, which is what the decode of one can hold.
 pub fn fs_preview_loader() -> PreviewLoader {
     Arc::new(|path: &str, max_edge: usize| {
-        let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
         let gate = crate::memory::work_gate();
-        let _permit = if crate::memory::is_background() { gate.acquire(len.saturating_mul(2)) } else { gate.acquire_urgent(len.saturating_mul(2)) };
-        if let Some(image) = preview_window(path, max_edge)
-            .ok()
-            .flatten()
-            .and_then(|(header, window, read)| quick_image_srgb(&header, &window, read.adobe_rgb, max_edge))
-        {
-            return Some(image);
+        let _permit = gate_acquire(gate, gate_len(path).saturating_mul(2));
+        // why the quick path declined is worth knowing when a preview is slow or missing: the fall-through to the
+        // whole file is designed, so it is a debug line and not an error
+        match preview_window(path, max_edge) {
+            Ok(Some((header, window, read))) => match quick_image_srgb(&header, &window, read.adobe_rgb, max_edge) {
+                Some(image) => return Some(image),
+                None => log::debug!("{path}: the quick preview did not decode; reading the whole file"),
+            },
+            Ok(None) => log::debug!("{path}: no preview the header points at; reading the whole file"),
+            Err(e) => log::debug!("quick preview: {e}; reading the whole file"),
         }
-        embedded_preview_srgb(&crate::bounded_read::read_bounded(std::path::Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES).ok()?, max_edge)
+        match crate::bounded_read::read_bounded(std::path::Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES) {
+            Ok(bytes) => embedded_preview_srgb(&bytes, max_edge),
+            Err(e) => {
+                log::debug!("{path}: {e}");
+                None
+            }
+        }
     })
 }
 
@@ -1899,8 +1949,8 @@ impl PreviewRead {
 pub fn preview_window(path: &str, max_edge: usize) -> Result<Option<(Vec<u8>, Vec<u8>, PreviewRead)>, String> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-    let total = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
+    // a plain file only: a FIFO named `x.RAF` would wait for a writer, a device would never end
+    let (mut file, total) = lcc_readcap::open_read(std::path::Path::new(path), lcc_readcap::Follow::Links).map_err(|e| format!("{path}: {e}"))?;
     let mut prefix = read_prefix(&mut file, path, total)?;
 
     // What the header itself declares, before the container reader is asked: it clamps a slice to
@@ -1911,7 +1961,10 @@ pub fn preview_window(path: &str, max_edge: usize) -> Result<Option<(Vec<u8>, Ve
     if let Some(extent) = raf_preview_extent(&prefix)
         && extent > prefix.len() as u64
     {
-        prefix = read_prefix_at(&mut file, path, extent.min(total))?;
+        // a header that declares a preview past the cap lies (or is no preview): the whole-file path, itself bounded,
+        // takes it from here rather than allocating what the header asks for
+        let Some(want) = raf_prefix_len(extent, total) else { return Ok(None) };
+        prefix = read_prefix_at(&mut file, path, want, total)?;
     }
     let Some(range) = lcc_raw::bounded_preview(&prefix) else {
         // The header carries no pointer this path reads — a Canon CR3's boxes, a TIFF raw whose
@@ -1991,7 +2044,7 @@ fn planned_preview(file: &mut std::fs::File, path: &str, total: u64, max_edge: u
     }
     let Ok(len) = usize::try_from(total) else { return Ok(None) };
     let mut buf = vec![0u8; len];
-    let header = read_prefix_at(file, path, PLAN_PREFIX.min(total))?;
+    let header = read_prefix_at(file, path, PLAN_PREFIX.min(total), total)?;
     let Some(head) = buf.get_mut(..header.len()) else { return Ok(None) };
     head.copy_from_slice(&header);
     let mut loaded = lcc_raw::sparse::Ranges::new();
@@ -2058,17 +2111,33 @@ fn planned_preview(file: &mut std::fs::File, path: &str, total: u64, max_edge: u
 /// which is what every format [`lcc_raw::bounded_preview`] covers keeps its pointer in.
 fn read_prefix(file: &mut std::fs::File, path: &str, total: u64) -> Result<Vec<u8>, String> {
     let len = lcc_raw::PREVIEW_PREFIX.min(usize::try_from(total).unwrap_or(usize::MAX));
-    read_prefix_at(file, path, len as u64)
+    read_prefix_at(file, path, len as u64, total)
 }
 
-/// The file's first `len` bytes, read from the start.
-fn read_prefix_at(file: &mut std::fs::File, path: &str, len: u64) -> Result<Vec<u8>, String> {
+/// The file's first `len` bytes, read from the start. `total` is the file's size: a `len` past it is refused, so what
+/// is allocated never exceeds the file the caller already holds a permit for.
+fn read_prefix_at(file: &mut std::fs::File, path: &str, len: u64, total: u64) -> Result<Vec<u8>, String> {
     use std::io::{Read, Seek, SeekFrom};
+    if len > total {
+        return Err(format!("{path}: asked for {len} bytes of a {total}-byte file"));
+    }
     let len = usize::try_from(len).map_err(|_| format!("{path}: file too large"))?;
     let mut prefix = vec![0u8; len];
     file.seek(SeekFrom::Start(0)).map_err(|e| format!("{path}: {e}"))?;
     file.read_exact(&mut prefix).map_err(|e| format!("{path}: {e}"))?;
     Ok(prefix)
+}
+
+/// The most a RAF header's declared preview extent may make [`preview_window`] read and hold: the metadata crate's own
+/// reader caps the same JPEG at 64 MiB (`meta/fuji.rs` `MAX_JPEG`), and a real RAF preview is a few megabytes.
+const MAX_RAF_PREVIEW_EXTENT: u64 = 64 << 20;
+
+/// How many bytes to read for a RAF whose header declares a preview ending at `extent`, in a file of `total` bytes: the
+/// extent clamped to the file (a preview at the file's end may be padded past it), or `None` past
+/// [`MAX_RAF_PREVIEW_EXTENT`].
+fn raf_prefix_len(extent: u64, total: u64) -> Option<u64> {
+    let want = extent.min(total);
+    (want <= MAX_RAF_PREVIEW_EXTENT).then_some(want)
 }
 
 /// The end of a Fuji RAF's preview block, from the two big-endian u32s every RAF header carries at
@@ -2106,16 +2175,32 @@ fn quick_image_srgb(header: &[u8], window: &[u8], adobe_rgb: bool, max_edge: usi
 /// denoised picture. It holds two pictures at once, so it counts for more at the memory gate than a plain load.
 pub fn fs_pair_loader() -> PairLoader {
     Arc::new(|path: &str, max_edge: usize, spec: &DenoiseSpec, options: LoadOptions| {
-        let len = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
-        let weight = len * if max_edge <= crate::media::SourceLevel::Thumb.max_edge() { 4 } else { 10 };
+        // as `fs_load`: the file is read under a permit for its size, the decode holds one for what the pixels
+        // take, and between the two the file's bytes are not counted (holding the first while waiting for the second
+        // could wait on itself)
+        let len = gate_len(path);
+        // the photo on screen loads first (#1355)
+        crate::memory::yield_to_foreground(crate::memory::FOREGROUND_YIELD_MAX);
         let gate = crate::memory::work_gate();
-        let _permit = if crate::memory::is_background() { gate.acquire(weight) } else { gate.acquire_urgent(weight) };
+        let reading = gate_acquire(gate, len);
         let bytes = crate::bounded_read::read_bounded(std::path::Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES)
             .map_err(|e| format!("{path}: {e}"))?;
+        let weight = pair_weight(&bytes, max_edge);
+        drop(reading);
+        let _permit = gate_acquire(gate, weight);
         let r = load_vec_pair(bytes, max_edge, spec, options.at(path));
         crate::memory::release();
         r
     })
+}
+
+/// What a [`fs_pair_loader`] decode counts at the memory gate: two pictures are held at once, so the file's size
+/// times 4 (a thumbnail) or 10 (anything larger), the figure this loader always used, and never less than a plain load
+/// of the same file ([`load_weight`], which sees the pixels the header declares: a small, well-compressed file of a
+/// huge image must not count as small).
+fn pair_weight(bytes: &[u8], max_edge: usize) -> usize {
+    let per_byte = if max_edge <= crate::media::SourceLevel::Thumb.max_edge() { 4 } else { 10 };
+    load_weight(bytes, max_edge).max(bytes.len().saturating_mul(per_byte))
 }
 
 /// Filesystem-backed hooks (native). On the web the host installs bytes-based hooks instead.
@@ -2141,7 +2226,7 @@ pub fn fs_hooks() -> (FileLoader, FileProbe) {
             info.file_modified = file_modified(path);
             return Ok(info);
         }
-        let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
+        let len = gate_len(path);
         // (as an I/O scheduler job: the wait ends when the job is abandoned, or when memory held by
         // abandoned reads means this file can never fit)
         let _permit = crate::memory::work_gate().acquire_for_job(len).map_err(|e| format!("{path}: {e}"))?;
@@ -2215,24 +2300,37 @@ pub(crate) fn load_weight(bytes: &[u8], max_edge: usize) -> usize {
     len.saturating_add(decode).max(floor)
 }
 
+/// The size the memory gate counts for the file at `path` before it is read: its length (a length past `usize` counts
+/// as `usize::MAX`, so the gate holds everything else back for it). A file that can't be statted counts nothing:
+/// the read that follows fails for the same reason before it holds a byte, so there is nothing to count. Every loader
+/// here counts a file this way, so a failed stat never weighs differently from one loader to the next.
+fn gate_len(path: &str) -> usize {
+    std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0)
+}
+
+/// Hold `bytes` at the [`crate::memory::work_gate`]: background work (grid thumbnails, neighbour prefetch) waits its
+/// turn, an interactive load is counted and never waits ([`fs_hooks`] explains).
+fn gate_acquire(gate: &crate::memory::WorkGate, bytes: usize) -> crate::memory::Permit<'_> {
+    if crate::memory::is_background() { gate.acquire(bytes) } else { gate.acquire_urgent(bytes) }
+}
+
 /// Read `path` and `load` it, waiting on [`crate::memory::work_gate`] as [`fs_hooks`] explains.
 ///
 /// The file is read under a permit for its size; the decode then holds one for [`load_weight`], which the header
 /// can tell (#1476). Between the two the file's bytes are not counted for a moment: holding the first permit while
 /// waiting for the second could wait on itself.
 fn fs_load<T>(path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<T, String>) -> Result<T, String> {
-    let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
+    let len = gate_len(path);
     // the photo on screen loads first (#1355)
     crate::memory::yield_to_foreground(crate::memory::FOREGROUND_YIELD_MAX);
     let gate = crate::memory::work_gate();
-    let acquire = |bytes: usize| if crate::memory::is_background() { gate.acquire(bytes) } else { gate.acquire_urgent(bytes) };
-    let reading = acquire(len);
+    let reading = gate_acquire(gate, len);
     let bytes = lcc_pipeline::meter::time("file read", || {
         crate::bounded_read::read_bounded(std::path::Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))
     })?;
     let weight = load_weight(&bytes, max_edge);
     drop(reading);
-    let _permit = acquire(weight);
+    let _permit = gate_acquire(gate, weight);
     let r = load(bytes);
     // the file, the samples and the intermediate images are gone: give their pages back
     lcc_pipeline::meter::time("memory release", crate::memory::release);
@@ -4756,5 +4854,132 @@ pub(crate) mod tests {
         assert!(at_100 > 0.01, "the fixture develops to a visible level: {at_100}");
         let ratio = at_50 / at_100;
         assert!((ratio - 0.5).abs() < 0.01, "ISO 50 / ISO 100 = {ratio}");
+    }
+
+    // ---- bounded reads, gate weights and memo hygiene of the loaders (MF-READCAPS) ----
+
+    /// Run `f` on another thread and fail if it does not finish: a FIFO opened the plain way waits for a writer for ever.
+    #[cfg(unix)]
+    fn within_5s<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_else(|_| panic!("{what} must not hang"))
+    }
+
+    #[cfg(unix)]
+    fn fifo_named(dir: &lcc_testkit::TempDir, name: &str) -> String {
+        let fifo = dir.path().join(name);
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        fifo.to_string_lossy().into_owned()
+    }
+
+    /// A FIFO, a directory and a missing file named like a raw are refused (not opened, not waited for, not read) by the
+    /// file-reading entry points of the loaders: the film inputs and the quick preview.
+    #[cfg(unix)]
+    #[test]
+    fn the_loaders_read_plain_files_only() {
+        let dir = lcc_testkit::TempDir::new("lc-files-plain-only");
+        let (nef, raf) = (fifo_named(&dir, "x.NEF"), fifo_named(&dir, "x.RAF"));
+        let (n, o) = (nef.clone(), LoadOptions::default());
+        assert_eq!(within_5s("the film inputs of a FIFO", move || film_inputs_of(&n, o)), None);
+        let r = within_5s("the preview of a FIFO", move || preview_window(&raf, 512));
+        assert!(r.is_err(), "{r:?}");
+        let fs_preview = fs_preview_loader();
+        assert!(within_5s("the preview loader on a FIFO", move || fs_preview(&nef, 512)).is_none());
+        let subdir = dir.path().join("d.RAF");
+        std::fs::create_dir(&subdir).unwrap();
+        let sub = subdir.to_string_lossy().into_owned();
+        assert_eq!(film_inputs_of(&sub, LoadOptions::default()), None);
+        assert!(preview_window(&sub, 512).is_err());
+        assert!(preview_window(&dir.path().join("missing.RAF").to_string_lossy(), 512).is_err());
+    }
+
+    /// A RAF header declaring a preview far past anything real costs no allocation: the answer is the whole-file
+    /// fallback's cue (`Ok(None)`), and what a preview may declare stops at the cap, with the boundary on the cap's side.
+    #[test]
+    fn a_lying_raf_extent_is_not_allocated() {
+        let dir = lcc_testkit::TempDir::new("lc-files-raf-extent");
+        let (total, extent) = (100u64 << 20, 80u64 << 20);
+        let mut head = vec![0u8; 160];
+        head[..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+        head[84..88].copy_from_slice(&160u32.to_be_bytes());
+        head[88..92].copy_from_slice(&u32::try_from(extent - 160).unwrap().to_be_bytes());
+        let path = dir.path().join("lie.raf");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&head).unwrap();
+            f.set_len(total).unwrap();
+        }
+        let read = preview_window(&path.to_string_lossy(), 512);
+        assert!(matches!(read, Ok(None)), "{read:?}");
+        // the cap: at it the extent is read, one past it is not; the file's own size still clamps a preview padded past its end
+        assert_eq!(raf_prefix_len(MAX_RAF_PREVIEW_EXTENT, total), Some(MAX_RAF_PREVIEW_EXTENT));
+        assert_eq!(raf_prefix_len(MAX_RAF_PREVIEW_EXTENT + 1, total), None);
+        assert_eq!(raf_prefix_len(MAX_RAF_PREVIEW_EXTENT + 1, 1000), Some(1000));
+        assert_eq!(raf_prefix_len(u64::MAX, u64::MAX), None);
+        assert_eq!(raf_prefix_len(0, 0), Some(0));
+    }
+
+    /// A prefix longer than the file is refused rather than allocated.
+    #[test]
+    fn a_prefix_is_never_longer_than_the_file() {
+        let dir = lcc_testkit::TempDir::new("lc-files-prefix");
+        let path = dir.path().join("a.bin");
+        std::fs::write(&path, [1u8; 10]).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let p = path.to_string_lossy();
+        assert_eq!(read_prefix_at(&mut file, &p, 10, 10).unwrap(), vec![1u8; 10]);
+        assert_eq!(read_prefix_at(&mut file, &p, 0, 10).unwrap(), Vec::<u8>::new());
+        assert!(read_prefix_at(&mut file, &p, 11, 10).is_err());
+        assert!(read_prefix_at(&mut file, &p, u64::MAX, 10).is_err());
+    }
+
+    /// The memory gate counts a pair load as two pictures: never less than the file times 4 (a thumbnail) or 10, and
+    /// never less than a plain load of the same pixels; the thumbnail edge itself is a thumbnail.
+    #[test]
+    fn a_pair_load_weighs_the_pixels_and_the_file() {
+        let (w, h) = (1600u32, 1200u32);
+        let flat = vec![90u8; (w * h * 3) as usize];
+        let png = lcc_codecs::encode_png(&EncodeImage::new(w, h, 3, Samples::U8(&flat)), &EncodeMeta::default()).unwrap();
+        assert!(png.len() * 10 < (w * h) as usize, "the fixture is small for its pixels");
+        assert!(pair_weight(&png, usize::MAX) >= (w * h) as usize * 15, "pixels, not file size");
+        // a file the header can't describe counts its size times the pair factor, and the factor changes just past the thumbnail edge
+        let junk = vec![7u8; 1000];
+        let edge = crate::media::SourceLevel::Thumb.max_edge();
+        assert_eq!(pair_weight(&junk, edge), 4000);
+        assert_eq!(pair_weight(&junk, edge + 1), 10_000);
+        assert_eq!(pair_weight(&junk, 0), 4000);
+        assert_eq!(pair_weight(&[], usize::MAX), 0);
+        assert!(pair_weight(&junk, usize::MAX) >= load_weight(&junk, usize::MAX));
+    }
+
+    /// The film-input memo is keyed by what changes the colour model (the decoders and the installed profiles, not only
+    /// the camera choice) and by the file's modification time to the nanosecond, and is emptied at its cap.
+    #[test]
+    fn the_film_input_memo_is_keyed_by_the_decode_and_bounded() {
+        let base = LoadOptions::default();
+        let stamp = (10u64, Some(1_000_000_001u128));
+        let key = |o: &LoadOptions, profiles: u64, stamp| known_film_key("/a/b.dng", stamp, o, profiles);
+        let k = key(&base, 1, stamp);
+        assert_eq!(k, key(&base.clone(), 1, stamp), "the same decode is the same key");
+        assert_ne!(k, key(&LoadOptions { decoders: base.decoders ^ 1, ..base.clone() }, 1, stamp), "decoders");
+        assert_ne!(k, key(&base, 2, stamp), "installed profiles");
+        assert_ne!(k, key(&LoadOptions { camera: "dcp:x".into(), ..base.clone() }, 1, stamp), "camera");
+        assert_ne!(k, key(&base, 1, (10, Some(1_000_000_002))), "a rewrite within the same second");
+        assert_ne!(k, key(&base, 1, (11, Some(1_000_000_001))), "size");
+
+        let mut memo = std::collections::HashMap::new();
+        for i in 0..7 {
+            remember_capped(&mut memo, 3, format!("k{i}"), i);
+            assert!(memo.len() <= 3, "{} entries after {i}", memo.len());
+        }
+        // the newest is kept, and re-remembering a held key does not empty the memo
+        assert_eq!(memo.get("k6"), Some(&6));
+        let before = memo.len();
+        remember_capped(&mut memo, 3, "k6".into(), 60);
+        assert_eq!((memo.len(), memo.get("k6")), (before, Some(&60)));
     }
 }

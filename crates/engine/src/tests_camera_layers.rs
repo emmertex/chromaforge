@@ -297,6 +297,34 @@ fn the_white_scale_of_a_file_is_what_its_decode_sets() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A film-input lookup that failed (the file didn't decode: a half-copied file, memory pressure) is not remembered: the
+/// same file, same size and modification time, asked again once it reads, gives its answer (MF-READCAPS #107).
+#[test]
+fn a_failed_film_input_lookup_is_asked_again() {
+    use std::io::Write;
+    let _lock = install();
+    let bytes = dng_with_camera_jpeg();
+    let dir = std::env::temp_dir().join(format!("white-scale-retry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("c.dng");
+    let p = path.to_string_lossy().into_owned();
+    let zeros = vec![0u8; bytes.len()];
+    assert!(crate::files::load_bytes_with(&zeros, 96, LoadOptions::default()).is_err(), "the stand-in for a half-copied file fails");
+    std::fs::write(&path, &zeros).unwrap();
+    let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(crate::files::white_scale_of(&p, LoadOptions::default()), None);
+    // the file is complete now, with the size and time it had
+    let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.write_all(&bytes).unwrap();
+    f.set_modified(stamp).unwrap();
+    drop(f);
+    let want = crate::files::load_bytes_with(&bytes, 96, LoadOptions::default()).unwrap().1.white_scale;
+    assert!(want.is_some());
+    assert_eq!(crate::files::white_scale_of(&p, LoadOptions::default()), want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The tone a matrix-only profile keeps is fitted beside the development (CULL-SPEED-TONE-BESIDE, about 0.3 s of a
 /// 45 MP raw's 1.3 s load): the picture, the tone and the colour are the same as with the fit before the development.
 #[test]
