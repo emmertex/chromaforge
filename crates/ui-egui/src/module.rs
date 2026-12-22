@@ -914,7 +914,7 @@ pub const SHELL_COMMANDS: &[crate::menus::UiCommand] = &[
     ("module.slideshow", "Slideshow", None, "Window>Modules"),
     ("module.print", "Print", None, "Window>Modules"),
     ("module.web", "Web", None, "Window>Modules"),
-    ("module.export", "Export", None, ""),
+    ("module.export", "Export", None, "Window>Modules"),
     ("module.previous", "Go Back to Previous Module", None, "Window"),
     ("module.help", "Module Shortcuts", None, "Help"),
     ("module.setVisible", "Show Module in Picker", None, ""),
@@ -1646,7 +1646,8 @@ pub fn module_bar(app: &mut LccApp, ui: &mut egui::Ui) {
 }
 
 fn picker_menu(app: &mut LccApp, ui: &mut egui::Ui) {
-    for m in ModuleId::ALL.into_iter().filter(|m| *m != ModuleId::Export) {
+    let compact = app.compact();
+    for m in ModuleId::ALL.into_iter().filter(|m| !(compact && *m == ModuleId::Export)) {
         let mut on = !app.ui.hidden_modules.contains(&m);
         if ui.add_enabled(m != app.ui.module, egui::Checkbox::new(&mut on, crate::i18n::tr(m.label()))).changed() {
             let _ = app.run("module.setVisible", json!({"module": m.key(), "visible": on}));

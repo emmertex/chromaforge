@@ -173,8 +173,7 @@ fn panel_state_is_per_module_and_persists() {
 #[test]
 fn every_module_has_its_bar_the_picker_hides_modules_and_the_identity_plate_is_checked() {
     let mut h = demo();
-    // (Export is a popup now: its command opens that and the module stays)
-    for m in ModuleId::ALL.into_iter().filter(|m| *m != ModuleId::Export) {
+    for m in ModuleId::ALL {
         run(&mut h, m.command(), json!({}));
         h.settle(SETTLE);
         assert!(has_widget(&h, "region:moduleBar") && has_widget(&h, "region:identityPlate"), "{m:?}");
@@ -742,4 +741,20 @@ fn compact_masking_with_no_mask_shows_no_overlay_chip() {
         h.step();
     }
     assert!(h.app.widgets.iter().any(|(w, _)| w == "canvas:overlayOn"), "the chip shows once the overlay is pinned");
+}
+
+/// Classic and Modern keep the Export module: `module.export` switches to it (no popup), and it
+/// stays listed under Window > Modules.
+#[test]
+fn classic_and_modern_keep_the_export_module() {
+    let mut h = demo();
+    assert!(!h.app.compact(), "the default layout is not Compact");
+    run(&mut h, "module.export", json!({}));
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.module, ModuleId::Export, "module.export switches to the Export module");
+    assert!(h.app.ui.dialog.is_none(), "no popup opens over it");
+    assert!(
+        crate::module::SHELL_COMMANDS.iter().any(|(id, _, _, menu)| *id == "module.export" && *menu == "Window>Modules"),
+        "module.export is in the Window > Modules menu"
+    );
 }
