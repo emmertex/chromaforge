@@ -34,8 +34,8 @@ fn full_size_export_of_a_cropped_photo_is_not_upscaled() {
     let e = export_photo(&mut s, id, &o, 1).unwrap();
     assert_eq!(e.width.max(e.height), 200);
     // the print resolution lands in the file
-    let i = e.bytes.windows(4).position(|w| w == b"pHYs").expect("pHYs");
-    assert_eq!(u32::from_be_bytes(e.bytes[i + 4..i + 8].try_into().unwrap()), 9449, "240 ppi");
+    let i = e.contents().unwrap().windows(4).position(|w| w == b"pHYs").expect("pHYs");
+    assert_eq!(u32::from_be_bytes(e.contents().unwrap()[i + 4..i + 8].try_into().unwrap()), 9449, "240 ppi");
 }
 
 #[test]
@@ -54,14 +54,14 @@ fn original_export_copies_the_file_and_writes_its_edits_beside_it() {
         let o = ExportOptions::from_json(&json!({"format": "original", "naming": "{name}-{seq}"}));
         let e = export_photo(&mut s, id, &o, 3).unwrap();
         assert_eq!(e.file_name, "Shot-003.dng");
-        assert_eq!(e.bytes, dng, "the original, byte for byte");
+        assert_eq!(e.contents().unwrap(), dng, "the original, byte for byte");
         assert_eq!(e.sidecars.len(), 1);
         let (ext, xmp) = &e.sidecars[0];
         assert_eq!(*ext, "xmp");
         let name = "Shot-003.xmp";
         let copy = dir.join("copy");
         std::fs::create_dir_all(&copy).unwrap();
-        std::fs::write(copy.join(&e.file_name), &e.bytes).unwrap();
+        std::fs::write(copy.join(&e.file_name), e.contents().unwrap()).unwrap();
         std::fs::write(copy.join(name), xmp).unwrap();
         let mut s2 = Session::new().with_fs();
         s2.execute("library.import", &json!({"paths": [copy.join(&e.file_name).to_string_lossy()]})).unwrap();
@@ -72,12 +72,12 @@ fn original_export_copies_the_file_and_writes_its_edits_beside_it() {
         let e = export_photo(&mut s, id, &o, 1).unwrap();
         assert_eq!(e.file_name, "Shot.dng");
         assert!(e.sidecars.is_empty());
-        let back = lcc_raw::decode(&e.bytes).expect("our DNG decodes");
+        let back = lcc_raw::decode(&e.contents().unwrap()).expect("our DNG decodes");
         let orig = lcc_raw::decode(&dng).unwrap();
         assert_eq!((back.width, back.height), (orig.width, orig.height));
         assert_eq!(back.data, orig.data, "lossless");
         let out = dir.join("out.dng");
-        std::fs::write(&out, &e.bytes).unwrap();
+        std::fs::write(&out, e.contents().unwrap()).unwrap();
         let mut s2 = Session::new().with_fs();
         s2.execute("library.import", &json!({"paths": [out.to_string_lossy()]})).unwrap();
         assert_eq!(s2.catalog.photos().next().unwrap().develop.light.exposure, 0.7, "edits embedded in the DNG are read back");
@@ -118,7 +118,7 @@ fn a_preset_depth_is_judged_against_the_format_written() {
         let p = s.export_params(&json!({"preset": "deep", "path": "/out/a.png"})).unwrap();
         let o = ExportOptions::from_params(&p).unwrap();
         assert_eq!((o.format, o.bit_depth), (ExportFormat::Png, Some(16)));
-        assert_eq!(export_photo(&mut s, id, &o, 1).unwrap().bytes[24], 16, "a 16-bit PNG");
+        assert_eq!(export_photo(&mut s, id, &o, 1).unwrap().into_contents().unwrap()[24], 16, "a 16-bit PNG");
         let p = s.export_params(&json!({"preset": "deep", "path": "/out/a.jpg"})).unwrap();
         assert_eq!(ExportOptions::from_params(&p).unwrap().bit_depth, None);
         let p = s.export_params(&json!({"preset": "deep", "path": "/out/a.jpg", "bitDepth": 16})).unwrap();
@@ -246,14 +246,14 @@ fn a_null_in_the_call_keeps_the_presets_setting() {
     assert!(o.remove_location, "removeLocation: null keeps the preset's `true`");
     assert_eq!(o.metadata, crate::export::MetadataPolicy::Copyright, "metadata: null keeps the preset's choice");
     let e = export_photo(&mut s, id, &o, 1).unwrap();
-    let back = lcc_meta::extract(&e.bytes);
+    let back = lcc_meta::extract(&e.contents().unwrap());
     assert_eq!((back.gps, back.city, back.caption), (None, None, None), "the private preset's export carries no location or caption");
 
     // a value the call passes itself still overrides the preset
     let p = s.export_params(&json!({"preset": "Private", "removeLocation": false, "metadata": "all"})).unwrap();
     let o = ExportOptions::from_params(&p).unwrap();
     assert_eq!((o.remove_location, o.metadata), (false, crate::export::MetadataPolicy::All));
-    let back = lcc_meta::extract(&export_photo(&mut s, id, &o, 1).unwrap().bytes);
+    let back = lcc_meta::extract(&export_photo(&mut s, id, &o, 1).unwrap().into_contents().unwrap());
     assert!(back.gps.is_some() && back.city.as_deref() == Some("NullParis"), "the caller's own choice");
     // and without a preset the call's params are passed on as they are (validation reads `null` as not given)
     let p = s.export_params(&json!({"removeLocation": null})).unwrap();
@@ -387,7 +387,7 @@ fn export_falls_back_to_the_cpu_when_gpu_work_is_lost() {
         d.data.iter().map(|p| (p[0] + p[1] + p[2]) as f64).sum::<f64>() / (3 * d.data.len()) as f64
     };
     let gpu = lcc_gpu::available();
-    let healthy = mean(&export_photo(&mut s, id, &o, 1).unwrap().bytes);
+    let healthy = mean(&export_photo(&mut s, id, &o, 1).unwrap().into_contents().unwrap());
     lcc_gpu::inject_fault(lcc_gpu::Fault::DropWork);
     let faulted = export_photo(&mut s, id, &o, 1).unwrap();
     if gpu {
@@ -407,8 +407,8 @@ fn export_falls_back_to_the_cpu_when_gpu_work_is_lost() {
     lcc_gpu::reset_failures();
     assert_eq!(lcc_gpu::available(), gpu, "reset_failures gives this thread the GPU back");
     let px = |b: &[u8]| lcc_codecs::decode(b, Default::default()).unwrap().image.data;
-    assert!(px(&faulted.bytes) == px(&cpu.bytes), "the fallback is the CPU render");
-    let m = mean(&faulted.bytes);
+    assert!(px(&faulted.contents().unwrap()) == px(&cpu.contents().unwrap()), "the fallback is the CPU render");
+    let m = mean(&faulted.contents().unwrap());
     assert!(m > 0.02, "not black: mean {m}");
     assert!((m - healthy).abs() < 0.01, "GPU {healthy} vs CPU {m}");
 }
@@ -472,7 +472,7 @@ fn an_original_export_stops_within_a_large_file_when_cancelled() {
         let mut items = crate::export::prepare_batch(s, &[id], &o).unwrap();
         let asked = std::sync::atomic::AtomicUsize::new(0);
         let r = items.remove(0).run_until(&|| asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= stop_after);
-        (r.map(|e| e.bytes.len()), asked.load(std::sync::atomic::Ordering::Relaxed))
+        (r.map(|e| e.contents().unwrap().len()), asked.load(std::sync::atomic::Ordering::Relaxed))
     };
     let (whole, _) = run(&mut s, usize::MAX);
     assert_eq!(whole, Ok(big.len()), "not cancelled: the whole file");
@@ -492,7 +492,7 @@ fn a_large_original_export_is_copied_file_to_file() {
     std::fs::write(&src, &big).unwrap();
     let o = ExportOptions { format: ExportFormat::Original, naming: "{name}".into(), ..Default::default() };
     let e = crate::export::prepare_batch(&mut s, &[id], &o).unwrap().remove(0).run_until(&|| false).unwrap();
-    assert!(e.bytes.is_empty(), "nothing of the file is held in memory");
+    assert!(matches!(e.body, crate::export::ExportedBody::Copy { .. }), "nothing of the file is held in memory");
     assert_eq!(e.len(), big.len() as u64);
     assert_eq!(e.contents().unwrap().len(), big.len(), "a publish upload still reads it");
     let out = dir.join("out");
@@ -508,13 +508,20 @@ fn a_large_original_export_is_copied_file_to_file() {
     assert!(leftovers.is_empty(), "no temporary copy is left: {leftovers:?}");
     let skipped = disk_batch(&mut s, id, &ExportOptions { conflict: Conflict::Skip, ..o.clone() }, &to).unwrap();
     assert!(skipped[0]["skipped"].is_string(), "{skipped:?}");
+    // the size is the one it had when exported, also once the source can't be read
+    let away = dir.join("away.jpg");
+    let e = crate::export::prepare_batch(&mut s, &[id], &o).unwrap().remove(0).run_until(&|| false).unwrap();
+    std::fs::rename(&src, &away).unwrap();
+    assert_eq!(e.len(), big.len() as u64);
+    assert!(e.contents().is_err());
+    std::fs::rename(&away, &src).unwrap();
     // a location check reads the file, as before
     let e = crate::export::prepare_batch(&mut s, &[id], &ExportOptions { remove_location: true, ..o.clone() })
         .unwrap()
         .remove(0)
         .run_until(&|| false)
         .unwrap();
-    assert_eq!(e.bytes.len(), big.len());
+    assert_eq!(e.contents().unwrap().len(), big.len());
     assert_eq!(std::fs::read(&src).unwrap(), big, "the original is untouched");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -578,7 +585,7 @@ fn a_dng_export_keeps_the_gain_table_map() {
     for dng_compression in [DngCompression::Lossless, DngCompression::Deflate, DngCompression::Uncompressed] {
         let o = ExportOptions { format: ExportFormat::Dng, dng_compression, ..Default::default() };
         let e = export_photo(&mut s, id, &o, 1).unwrap();
-        let back = lcc_raw::decode(&e.bytes).expect("our DNG decodes");
+        let back = lcc_raw::decode(&e.contents().unwrap()).expect("our DNG decodes");
         assert_eq!(back.color.profile.gain_table_map.as_ref(), Some(&map), "{dng_compression:?}: the map is kept");
     }
 }
@@ -593,7 +600,7 @@ fn a_dng_export_polls_the_cancel_between_its_stages() {
     let mut run = |after: usize| {
         let polls = AtomicUsize::new(0);
         let r = crate::export::prepare_batch(&mut s, &[id], &o).unwrap().remove(0).run_until(&|| polls.fetch_add(1, Ordering::Relaxed) >= after);
-        (r.map(|e| e.bytes.len()), polls.load(Ordering::Relaxed))
+        (r.map(|e| e.contents().unwrap().len()), polls.load(Ordering::Relaxed))
     };
     let (done, polls) = run(usize::MAX);
     assert!(done.is_ok(), "{done:?}");
@@ -1072,13 +1079,13 @@ fn a_waiting_export_takes_the_privacy_choices_made_while_it_waited() {
     render.refresh_privacy(&s);
     copy.refresh_privacy(&s);
     let e = render.run_until(&|| false).unwrap();
-    let read = lcc_meta::extract(&e.bytes);
+    let read = lcc_meta::extract(&e.contents().unwrap());
     assert!(read.gps.is_none(), "the position marked private stays out");
     assert!(!read.keywords.iter().any(|k| k == "secret"), "the keyword set not to export stays out: {:?}", read.keywords);
     let err = copy.run_until(&|| false).err().expect("the original holds the private position");
     assert!(err.contains("can't remove the location"), "{err}");
     // (without the refresh, the decisions it was queued with: what staging wrote before)
-    let stale = lcc_meta::extract(&untouched.run_until(&|| false).unwrap().bytes);
+    let stale = lcc_meta::extract(&untouched.run_until(&|| false).unwrap().into_contents().unwrap());
     assert!(stale.gps.is_some() && stale.keywords.iter().any(|k| k == "secret"), "{stale:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1170,26 +1177,26 @@ fn hdr_jpeg_export_writes_a_gain_map_and_sdr_edits_stay_plain() {
     assert!(o.hdr_output());
     // no HDR edit: an ordinary JPEG even with HDR output asked for
     let plain = export_photo(&mut s, id, &o, 1).unwrap();
-    assert!(!gainmap::is_gain_map_jpeg(&plain.bytes));
+    assert!(!gainmap::is_gain_map_jpeg(&plain.contents().unwrap()));
 
     let r = s.execute("develop.hdr", &json!({"enabled": true, "maxEv": 3})).unwrap();
     assert_eq!(r["enabled"], true);
     let e = export_photo(&mut s, id, &o, 1).unwrap();
-    assert!(gainmap::is_gain_map_jpeg(&e.bytes));
-    let gm = gainmap::read_jpeg(&e.bytes).unwrap();
+    assert!(gainmap::is_gain_map_jpeg(&e.contents().unwrap()));
+    let gm = gainmap::read_jpeg(&e.contents().unwrap()).unwrap();
     assert!(gm.meta.alternate_headroom > 0.5 && gm.meta.alternate_headroom <= 3.05, "headroom {}", gm.meta.alternate_headroom);
     // the base is the edit's SDR rendition: the same pixels as an SDR export of the same HDR edit (the decoders
     // agree). Not the HDR-off export: the SDR rendition rolls highlights off instead of clipping them (#69).
     let sdr = export_photo(&mut s, id, &ExportOptions::from_json(&json!({"longEdge": 320, "hdr": false})), 1).unwrap();
-    assert!(!gainmap::is_gain_map_jpeg(&sdr.bytes), "no HDR output asked for: a plain JPEG");
-    let a = lcc_codecs::decode(&e.bytes, Default::default()).unwrap();
-    let b = lcc_codecs::decode(&sdr.bytes, Default::default()).unwrap();
+    assert!(!gainmap::is_gain_map_jpeg(&sdr.contents().unwrap()), "no HDR output asked for: a plain JPEG");
+    let a = lcc_codecs::decode(&e.contents().unwrap(), Default::default()).unwrap();
+    let b = lcc_codecs::decode(&sdr.contents().unwrap(), Default::default()).unwrap();
     assert_eq!((a.width, a.height), (b.width, b.height));
     let diff = a.image.data.iter().zip(&b.image.data).map(|(p, q)| (p[1] - q[1]).abs()).fold(0.0f32, f32::max);
     assert!(diff < 0.02, "base differs from the SDR export by {diff}");
     // HDR off again: the gain map goes away
     s.execute("develop.hdr", &json!({"enabled": false})).unwrap();
-    assert!(!gainmap::is_gain_map_jpeg(&export_photo(&mut s, id, &o, 1).unwrap().bytes));
+    assert!(!gainmap::is_gain_map_jpeg(&export_photo(&mut s, id, &o, 1).unwrap().into_contents().unwrap()));
 }
 
 /// An HDR edit exported with `hdrMode: gainMap`: AVIF and JPEG XL carry the edit's SDR rendition as an
@@ -1209,17 +1216,17 @@ fn hdr_gain_map_avif_and_jxl_exports() {
         assert!(o.gain_map(), "{format}");
         // no HDR edit: an ordinary SDR file even with HDR output asked for
         let plain = export_photo(&mut s, id, &o, 1).unwrap();
-        assert!(read(&plain.bytes).is_none(), "{format}");
+        assert!(read(&plain.contents().unwrap()).is_none(), "{format}");
 
         s.execute("develop.hdr", &json!({"enabled": true, "maxEv": 3})).unwrap();
         let e = export_photo(&mut s, id, &o, 1).unwrap();
-        let gm = read(&e.bytes).unwrap_or_else(|| panic!("{format}: a gain map file"));
+        let gm = read(&e.contents().unwrap()).unwrap_or_else(|| panic!("{format}: a gain map file"));
         assert!(gm.meta.alternate_headroom > 0.5 && gm.meta.alternate_headroom <= 3.05, "{format}: headroom {}", gm.meta.alternate_headroom);
         // the base is the edit's SDR rendition: the same pixels as an SDR export of the same HDR edit
         let sdr = export_photo(&mut s, id, &ExportOptions::from_json(&json!({"longEdge": 160, "format": format, "hdr": false})), 1).unwrap();
-        assert!(read(&sdr.bytes).is_none(), "{format}: no HDR output asked for");
-        let a = lcc_codecs::decode(&e.bytes, Default::default()).unwrap();
-        let b = lcc_codecs::decode(&sdr.bytes, Default::default()).unwrap();
+        assert!(read(&sdr.contents().unwrap()).is_none(), "{format}: no HDR output asked for");
+        let a = lcc_codecs::decode(&e.contents().unwrap(), Default::default()).unwrap();
+        let b = lcc_codecs::decode(&sdr.contents().unwrap(), Default::default()).unwrap();
         assert_eq!((a.width, a.height), (b.width, b.height), "{format}");
         let mean = a.image.data.iter().zip(&b.image.data).map(|(p, q)| (p[1] - q[1]).abs()).sum::<f32>() / a.image.data.len() as f32;
         // (both are lossy encodes at quality 70: they agree to codec noise, not to the bit)
@@ -1228,7 +1235,7 @@ fn hdr_gain_map_avif_and_jxl_exports() {
 
         // HDR off again: the gain map goes away
         s.execute("develop.hdr", &json!({"enabled": false})).unwrap();
-        assert!(read(&export_photo(&mut s, id, &o, 1).unwrap().bytes).is_none(), "{format}");
+        assert!(read(&export_photo(&mut s, id, &o, 1).unwrap().into_contents().unwrap()).is_none(), "{format}");
     }
 }
 
@@ -1258,16 +1265,16 @@ fn hdr_exports_are_pq_or_hlg_rec2020_and_sdr_edits_stay_plain() {
 
     // a photo without an HDR edit exports as ordinary SDR files, even with HDR output asked for
     let sdr = export_photo(&mut s, id, &avif, 1).unwrap();
-    assert!(nclx(&sdr.bytes).is_none_or(|c| c[3] != 16), "an ordinary (sRGB) AVIF");
+    assert!(nclx(&sdr.contents().unwrap()).is_none_or(|c| c[3] != 16), "an ordinary (sRGB) AVIF");
     let sdr = export_photo(&mut s, id, &png, 1).unwrap();
-    assert!(!has(&sdr.bytes, b"cICP"), "an ordinary PNG");
-    assert_eq!(sdr.bytes[24], 8, "8-bit");
+    assert!(!has(&sdr.contents().unwrap(), b"cICP"), "an ordinary PNG");
+    assert_eq!(sdr.contents().unwrap()[24], 8, "8-bit");
     let sdr = export_photo(&mut s, id, &jxl, 1).unwrap();
-    let (c, _) = jxl_encoding(&sdr.bytes);
+    let (c, _) = jxl_encoding(&sdr.contents().unwrap());
     assert!(!c.contains("Pq"), "{c}");
     // JPEG XL metadata: the title in the XMP box, an EXIF box
     let e = export_photo(&mut s, id, &ExportOptions::from_json(&json!({"longEdge": 120, "format": "jxl", "quality": 80})), 1).unwrap();
-    let d = lcc_codecs::decode(&e.bytes, Default::default()).unwrap();
+    let d = lcc_codecs::decode(&e.contents().unwrap(), Default::default()).unwrap();
     assert_eq!(d.width.max(d.height), 120);
     assert!(d.xmp.as_deref().is_some_and(|x| x.contains("Golden horizon")), "title in the XMP box");
     assert!(d.exif.is_some(), "EXIF box");
@@ -1275,34 +1282,34 @@ fn hdr_exports_are_pq_or_hlg_rec2020_and_sdr_edits_stay_plain() {
     s.execute("develop.hdr", &json!({"enabled": true, "maxEv": 2})).unwrap();
     // AVIF: BT.2020 primaries (9), PQ (16), BT.2020 NCL (9), full range, with a content light level box
     let e = export_photo(&mut s, id, &avif, 1).unwrap();
-    assert_eq!(nclx(&e.bytes).expect("colr nclx box"), vec![0, 9, 0, 16, 0, 9, 0x80]);
-    assert!(has(&e.bytes, b"clli"), "content light level box");
+    assert_eq!(nclx(&e.contents().unwrap()).expect("colr nclx box"), vec![0, 9, 0, 16, 0, 9, 0x80]);
+    assert!(has(&e.contents().unwrap(), b"clli"), "content light level box");
     // HLG (18): no content light level box
     let e = export_photo(&mut s, id, &hlg, 1).unwrap();
-    assert_eq!(nclx(&e.bytes).expect("colr nclx box"), vec![0, 9, 0, 18, 0, 9, 0x80]);
-    assert!(!has(&e.bytes, b"clli"));
+    assert_eq!(nclx(&e.contents().unwrap()).expect("colr nclx box"), vec![0, 9, 0, 18, 0, 9, 0x80]);
+    assert!(!has(&e.contents().unwrap(), b"clli"));
     // PNG: 16-bit with a cICP chunk
     let e = export_photo(&mut s, id, &png, 1).unwrap();
-    let at = e.bytes.windows(4).position(|w| w == b"cICP").expect("cICP chunk");
-    assert_eq!(&e.bytes[at + 4..at + 8], &[9, 16, 0, 1], "BT.2020, PQ, RGB, full range");
-    assert_eq!(e.bytes[24], 16, "16-bit");
+    let at = e.contents().unwrap().windows(4).position(|w| w == b"cICP").expect("cICP chunk");
+    assert_eq!(&e.contents().unwrap()[at + 4..at + 8], &[9, 16, 0, 1], "BT.2020, PQ, RGB, full range");
+    assert_eq!(e.contents().unwrap()[24], 16, "16-bit");
     // the highlights above SDR white are there: MaxCLL beyond the 203 cd/m² of SDR white
-    let at = e.bytes.windows(4).position(|w| w == b"cLLI").expect("cLLI chunk");
-    let max_cll = u32::from_be_bytes(e.bytes[at + 4..at + 8].try_into().unwrap()) as f32 / 10_000.0;
+    let at = e.contents().unwrap().windows(4).position(|w| w == b"cLLI").expect("cLLI chunk");
+    let max_cll = u32::from_be_bytes(e.contents().unwrap()[at + 4..at + 8].try_into().unwrap()) as f32 / 10_000.0;
     assert!(max_cll > 250.0 && max_cll <= 4.0 * 203.0 + 1.0, "MaxCLL {max_cll}");
     // HDR output off: the HDR edit exports its SDR rendition
     let plain = export_photo(&mut s, id, &ExportOptions::from_json(&json!({"longEdge": 160, "format": "png"})), 1).unwrap();
-    assert!(!has(&plain.bytes, b"cICP"));
+    assert!(!has(&plain.contents().unwrap(), b"cICP"));
     // JPEG XL
     let e = export_photo(&mut s, id, &jxl, 1).unwrap();
-    let (c, bits) = jxl_encoding(&e.bytes);
+    let (c, bits) = jxl_encoding(&e.contents().unwrap());
     assert!(c.contains("Bt2100") && c.contains("Pq"), "{c}");
     assert_eq!(bits, 16);
     // float TIFF
     let max_of = |s: &mut Session, hdr: bool| {
         let o = ExportOptions::from_json(&json!({"longEdge": 240, "format": "tiff", "bitDepth": 32, "hdr": hdr}));
         let e = export_photo(s, id, &o, 1).unwrap();
-        let d = lcc_codecs::decode(&e.bytes, Default::default()).unwrap();
+        let d = lcc_codecs::decode(&e.contents().unwrap(), Default::default()).unwrap();
         d.image.data.iter().flat_map(|p| p.iter().copied()).fold(0.0f32, f32::max)
     };
     let hdr = max_of(&mut s, true);
@@ -1324,10 +1331,14 @@ fn lossless_hdr_jpeg_xl_says_pq() {
         let o = ExportOptions::from_json(&json!({"longEdge": 96, "format": "jxl", "hdr": true, "quality": 90, "jxlLossless": lossless}));
         assert_eq!(o.jxl_lossless, lossless);
         let e = export_photo(&mut s, id, &o, 1).unwrap();
-        let img = jxl_oxide::JxlImage::builder().read(std::io::Cursor::new(&e.bytes)).unwrap();
+        let img = jxl_oxide::JxlImage::builder().read(std::io::Cursor::new(&e.contents().unwrap())).unwrap();
         let c = format!("{:?}", img.image_header().metadata.colour_encoding);
         assert!(c.contains("Bt2100") && c.contains("Pq") && !c.contains("IccProfile"), "lossless {lossless}: {c}");
-        assert_eq!(lcc_meta::extract(&e.bytes).title.as_deref(), Some("Golden horizon"), "lossless {lossless}: the title in the XMP box");
+        assert_eq!(
+            lcc_meta::extract(&e.contents().unwrap()).title.as_deref(),
+            Some("Golden horizon"),
+            "lossless {lossless}: the title in the XMP box"
+        );
     }
 }
 
@@ -1365,7 +1376,7 @@ fn an_imported_long_exposure_survives_the_trip_to_the_export() {
     assert_eq!(s.catalog.photo(id).unwrap().meta.shutter, "0.8", "the catalog shows the file's own step");
 
     let e = export_photo(&mut s, id, &o, 1).unwrap();
-    let back = lcc_meta::extract(&e.bytes);
+    let back = lcc_meta::extract(&e.contents().unwrap());
     let t = back.exposure_time.expect("the export kept an exposure time");
     assert!((t - 0.8).abs() < 0.01, "0.8 s in, {t} s out");
     let _ = std::fs::remove_dir_all(&dir);
@@ -1402,14 +1413,14 @@ fn remove_location_holds_for_original_and_dng_exports() {
 
     // dng: the embedded packet
     let e = export_photo(&mut s, rid, &opts("dng", false), 1).unwrap();
-    assert!(lcc_meta::extract(&e.bytes).gps.is_some());
+    assert!(lcc_meta::extract(&e.contents().unwrap()).gps.is_some());
     let e = export_photo(&mut s, rid, &opts("dng", true), 1).unwrap();
-    let m = lcc_meta::extract(&e.bytes);
+    let m = lcc_meta::extract(&e.contents().unwrap());
     assert!(m.gps.is_none() && m.city.is_none(), "{m:?}");
 
     // original JPEG embedding GPS: copied as is normally, refused when the location must go
     let e = export_photo(&mut s, jid, &opts("original", false), 1).unwrap();
-    assert!(lcc_meta::extract(&e.bytes).gps.is_some());
+    assert!(lcc_meta::extract(&e.contents().unwrap()).gps.is_some());
     let err = export_photo(&mut s, jid, &opts("original", true), 1).err().unwrap();
     assert!(err.contains("can't remove the location") && err.contains("export as JPEG"), "{err}");
     assert!(!err.contains("DNG"), "a JPEG can't be exported as DNG: {err}");
@@ -1580,13 +1591,13 @@ fn remove_location_allows_original_without_embedded_location() {
 
         let keep = ExportOptions { format: ExportFormat::Original, ..Default::default() };
         let kept = export_photo(&mut session, embedded_id, &keep, 1).unwrap();
-        assert_eq!(kept.bytes, embedded, "removeLocation=false still copies the source byte for byte");
-        assert_eq!(lcc_meta::try_extract(&kept.bytes).unwrap().city.as_deref(), Some("Embedded Place"));
+        assert_eq!(kept.contents().unwrap(), embedded, "removeLocation=false still copies the source byte for byte");
+        assert_eq!(lcc_meta::try_extract(&kept.contents().unwrap()).unwrap().city.as_deref(), Some("Embedded Place"));
 
         let remove = ExportOptions { format: ExportFormat::Original, remove_location: true, ..Default::default() };
         for (id, source) in [(no_location_id, &no_location), (blank_id, &blank)] {
             let exported = export_photo(&mut session, id, &remove, 1).unwrap();
-            assert_eq!(&exported.bytes, source);
+            assert_eq!(&exported.contents().unwrap(), source);
         }
 
         session.execute("photo.setMeta", &json!({"ids": [no_location_id.0], "city": "Catalog-only Place"})).unwrap();
@@ -1661,7 +1672,7 @@ fn metadata_none_in_any_case_exports_no_metadata() {
         for (k, v) in extra.as_object().unwrap() {
             p[k] = v.clone();
         }
-        lcc_meta::extract(&export_photo(s, id, &ExportOptions::from_params(&p).unwrap(), 1).unwrap().bytes)
+        lcc_meta::extract(&export_photo(s, id, &ExportOptions::from_params(&p).unwrap(), 1).unwrap().into_contents().unwrap())
     };
     let all = export(&mut s, json!({}));
     assert!(all.gps.is_some() && all.city.is_some(), "the default keeps everything: {all:?}");
@@ -1728,7 +1739,7 @@ fn remove_location_refuses_a_heic_whose_gps_cannot_be_ruled_out() {
                 _ => {}
             }
             std::fs::write(&path, &bytes).unwrap();
-            assert_eq!(export_photo(&mut s, id, &opts(false), 1).unwrap().bytes, bytes, "location may stay: {damage}");
+            assert_eq!(export_photo(&mut s, id, &opts(false), 1).unwrap().into_contents().unwrap(), bytes, "location may stay: {damage}");
             let err = export_photo(&mut s, id, &opts(true), 1).err().expect("unresolved GPS must not be copied");
             assert!(err.contains("can't remove the location") && err.contains("export as JPEG or TIFF"), "{damage}: {err}");
         }
@@ -1739,7 +1750,7 @@ fn remove_location_refuses_a_heic_whose_gps_cannot_be_ruled_out() {
             spec.exif = exif;
             let bytes = lcc_heif::testdata::build(&spec);
             std::fs::write(&path, &bytes).unwrap();
-            assert_eq!(export_photo(&mut s, id, &opts(true), 1).unwrap().bytes, bytes);
+            assert_eq!(export_photo(&mut s, id, &opts(true), 1).unwrap().into_contents().unwrap(), bytes);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1784,7 +1795,7 @@ fn assert_incomplete_catalog_refused(original: &[u8], label: &str) {
         }
         assert_eq!(&bytes[idat..], &original[idat..], "GPS bytes retained");
         std::fs::write(&path, &bytes).unwrap();
-        assert_eq!(export_photo(&mut s, id, &opts(false), 1).unwrap().bytes, bytes, "location may stay: {damage}");
+        assert_eq!(export_photo(&mut s, id, &opts(false), 1).unwrap().into_contents().unwrap(), bytes, "location may stay: {damage}");
         let result = export_photo(&mut s, id, &opts(true), 1);
         assert!(result.is_err(), "Remove location copied the original with {damage}");
         let err = result.err().unwrap();
@@ -2330,7 +2341,7 @@ fn transparent_sources_keep_their_alpha_in_png_tiff_and_webp() {
             // (exact colours: WebP lossless here; the lossy WebP default is checked below)
             let o = ExportOptions::from_json(&json!({"format": format, "bitDepth": depth, "webpLossless": true}));
             let e = export_photo(&mut s, id, &o, 1).unwrap();
-            let d = lcc_codecs::decode(&e.bytes, Default::default()).unwrap();
+            let d = lcc_codecs::decode(&e.contents().unwrap(), Default::default()).unwrap();
             assert!(d.has_alpha, "{format} {depth}-bit keeps alpha");
             assert_eq!((d.width, d.height), (300, 200), "{format} {depth}-bit");
             let a = d.alpha.as_ref().unwrap();
@@ -2344,12 +2355,12 @@ fn transparent_sources_keep_their_alpha_in_png_tiff_and_webp() {
             assert!(edge[0].abs_diff(200) <= 2 && edge[1].abs_diff(40) <= 2 && edge[2].abs_diff(30) <= 2, "{format} {depth}-bit edge {edge:?}");
             if format == "tiff" {
                 // ExtraSamples (338), SHORT, count 1, value 1: associated alpha
-                assert!(e.bytes.windows(10).any(|w| w == [0x52, 0x01, 3, 0, 1, 0, 0, 0, 1, 0]), "{depth}-bit TIFF alpha is associated");
+                assert!(e.contents().unwrap().windows(10).any(|w| w == [0x52, 0x01, 3, 0, 1, 0, 0, 0, 1, 0]), "{depth}-bit TIFF alpha is associated");
             }
         }
         // lossy WebP (the default where libwebp is built in) keeps the alpha too, with the colour close
         let e = export_photo(&mut s, id, &ExportOptions::from_json(&json!({"format": "webp"})), 1).unwrap();
-        let d = lcc_codecs::decode(&e.bytes, Default::default()).unwrap();
+        let d = lcc_codecs::decode(&e.contents().unwrap(), Default::default()).unwrap();
         assert!(d.has_alpha, "lossy webp keeps alpha");
         let a = d.alpha.as_ref().unwrap();
         assert!(a.get(2, 2) < 0.02 && a.get(150, 100) > 0.98, "lossy webp: transparent corner, opaque middle");
@@ -2364,7 +2375,7 @@ fn transparent_sources_keep_their_alpha_in_png_tiff_and_webp() {
         // (AVIF is left out: it composites onto white too, but this build can't decode one to check)
         for format in ["jpeg", "psd", "jxl"] {
             let e = export_photo(&mut s, id, &ExportOptions::from_json(&json!({"format": format})), 1).unwrap();
-            let d = lcc_codecs::decode(&e.bytes, Default::default()).unwrap();
+            let d = lcc_codecs::decode(&e.contents().unwrap(), Default::default()).unwrap();
             assert!(!d.has_alpha, "{format}");
             let corner = d.to_srgb8().get(2, 2);
             assert!(corner.iter().take(3).all(|&c| c >= 250), "{format} corner on white: {corner:?}");
@@ -2375,7 +2386,7 @@ fn transparent_sources_keep_their_alpha_in_png_tiff_and_webp() {
         s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
         let opaque = s.catalog.photos().map(|p| p.id).find(|&p| p != id).unwrap();
         let e = export_photo(&mut s, opaque, &ExportOptions::from_json(&json!({"format": "png"})), 1).unwrap();
-        assert_eq!(e.bytes[25], 2, "PNG IHDR declares RGB");
+        assert_eq!(e.contents().unwrap()[25], 2, "PNG IHDR declares RGB");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -2389,7 +2400,7 @@ fn exported_alpha_follows_rotate_crop_and_resize() {
     s.execute("photo.rotateRight", &json!({})).unwrap();
     s.execute("crop.set", &json!({"rect": [0.0, 0.0, 0.5, 1.0]})).unwrap();
     let e = export_photo(&mut s, id, &ExportOptions::from_json(&json!({"format": "png", "longEdge": 150})), 1).unwrap();
-    let d = lcc_codecs::decode(&e.bytes, Default::default()).unwrap();
+    let d = lcc_codecs::decode(&e.contents().unwrap(), Default::default()).unwrap();
     assert_eq!((d.width, d.height), (50, 150));
     let px = d.to_srgb8();
     for (x, y) in [(30, 75), (45, 40), (45, 110)] {
@@ -2432,8 +2443,8 @@ fn opaque_sources_export_exactly_as_before() {
             let meta = crate::export::export_metadata(s.catalog.photo(id).unwrap(), &s.catalog, &o);
             let job = s.export_job(id, w, h, o.effective_space(), o.effective_depth()).unwrap();
             let before = crate::export::encode_rendered(&job.run().rendered.unwrap(), &o, meta.as_ref()).unwrap();
-            assert!(e.bytes == before, "{format} {depth}-bit: identical to the render without transparency");
-            let d = lcc_codecs::decode(&e.bytes, Default::default()).unwrap();
+            assert!(e.contents().unwrap() == before, "{format} {depth}-bit: identical to the render without transparency");
+            let d = lcc_codecs::decode(&e.contents().unwrap(), Default::default()).unwrap();
             assert!(!d.has_alpha, "{format} {depth}-bit: no alpha");
             if (format, depth) == ("png", 8) {
                 // the keystone brings in the light grey outside the photo at the bottom corners
@@ -2469,7 +2480,7 @@ fn soft_edges_keep_their_colour_through_crop_straighten_and_exposure() {
         // (exact colours: WebP lossless; lossy WebP subsamples the colour of a soft edge)
         let o = ExportOptions::from_json(&json!({"format": format, "webpLossless": true}));
         let e = export_photo(&mut s, id, &o, 1).unwrap();
-        let d = lcc_codecs::decode(&e.bytes, Default::default()).unwrap();
+        let d = lcc_codecs::decode(&e.contents().unwrap(), Default::default()).unwrap();
         assert!(d.has_alpha, "{format}");
         let px = d.to_srgb8();
         let (w, h) = (px.width, px.height);
@@ -2738,7 +2749,7 @@ fn remove_location_refuses_a_video_clips_original() {
     assert!(err.contains("video clip") && err.contains("another format"), "{err}");
     // without Remove Location it is copied as before
     let e = export_photo(&mut s, id, &ExportOptions { format: ExportFormat::Original, ..Default::default() }, 1).unwrap();
-    assert!(e.bytes.windows(9).any(|w| w == b"+48.8584+"), "the copy is the file");
+    assert!(e.contents().unwrap().windows(9).any(|w| w == b"+48.8584+"), "the copy is the file");
 }
 
 /// FX-140: for an Original, the file's own position decides, not the library's. A position moved
@@ -2785,7 +2796,7 @@ fn an_original_never_carries_a_position_cleared_or_moved_in_the_library() {
     assert!(err.contains("cleared in the library") && err.contains("export as JPEG or TIFF"), "{err}");
     // the rendered export carries no position either way
     let e = export_photo(&mut s, cleared, &ExportOptions::default(), 1).unwrap();
-    assert!(lcc_meta::extract(&e.bytes).gps.is_none());
+    assert!(lcc_meta::extract(&e.contents().unwrap()).gps.is_none());
 
     // a cleared position whose file holds only a place name: nothing to bring back
     let city = id(&s, "CityOnly.jpg");
@@ -2836,7 +2847,7 @@ fn a_caption_too_long_for_a_jpeg_is_left_out_with_a_warning_naming_it() {
     s.catalog.apply(lcc_catalog::Op::SetMeta { id, meta: Box::new(meta) }).unwrap();
 
     let e = export_photo(&mut s, id, &ExportOptions::default(), 1).expect("a JPEG export of a long caption");
-    let back = lcc_meta::extract(&e.bytes);
+    let back = lcc_meta::extract(&e.contents().unwrap());
     assert_eq!(back.caption, None, "the caption did not fit one XMP segment");
     assert_eq!(back.copyright.as_deref(), Some("(c) The Photographer"));
     assert_eq!(back.keywords, ["tern", "harbour"], "what fits stays");
@@ -2847,7 +2858,7 @@ fn a_caption_too_long_for_a_jpeg_is_left_out_with_a_warning_naming_it() {
     let o = ExportOptions { format: ExportFormat::Png, ..Default::default() };
     let e = export_photo(&mut s, id, &o, 1).unwrap();
     // (the trailing space of the last word is trimmed on the way in)
-    assert!(lcc_meta::extract(&e.bytes).caption.is_some_and(|c| c.len() >= 69_990), "the whole caption");
+    assert!(lcc_meta::extract(&e.contents().unwrap()).caption.is_some_and(|c| c.len() >= 69_990), "the whole caption");
     assert!(e.warnings.is_empty(), "{:?}", e.warnings);
 
     // under Metadata: None there is nothing to leave out
@@ -2993,7 +3004,7 @@ fn a_watermark_graphic_that_changes_during_a_batch_is_still_drawn() {
         }
         for item in items {
             let e = item.run().unwrap();
-            assert!(reds(&e.bytes) > 100, "{what}: the file has its watermark");
+            assert!(reds(&e.contents().unwrap()) > 100, "{what}: the file has its watermark");
         }
         // an export set up now is refused, as before
         let err = crate::export::prepare_batch(&mut s, &[id], &o).err().unwrap_or_default();
@@ -3015,7 +3026,8 @@ fn a_lossy_dng_gives_the_crop_the_size_asked_for() {
             ..Default::default()
         };
         let e = export_photo(s, id, &o, 1).unwrap();
-        let back = lcc_raw::decode(&e.bytes).expect("our DNG decodes");
+        let back = lcc_raw::decode(&e.contents().unwrap()).expect("our DNG decodes");
+        assert_eq!((e.width, e.height), (back.width, back.height), "the size reported is the file's");
         (back.width, back.height)
     };
     // uncropped: the frame is the picture (32 x 24), one below, at and above its size
@@ -3055,4 +3067,24 @@ fn a_blank_naming_template_keeps_the_photos_name() {
         let o = ExportOptions { naming: naming.into(), ..Default::default() };
         assert_eq!(export_photo(&mut s, id, &o, 1).unwrap().file_name, "IMG_1.jpg", "{naming:?}");
     }
+}
+
+/// A queued copy of a large Original holds none of its bytes; when a private place appears while it waits, the copy
+/// reads the file to check it, and holds it in the export memory gate.
+#[test]
+fn a_waiting_copy_that_must_now_be_read_is_weighed_again() {
+    let (mut s, id, _dir, src, _original) = library_with_jpeg("export-weight-refresh");
+    std::fs::OpenOptions::new().write(true).open(&src).unwrap().set_len(40 << 20).unwrap();
+    let p = s.catalog.photo(id).cloned().unwrap();
+    let size = p.file_size as usize;
+    assert!(size > 0);
+    // (the library's size of the file is what the gate is asked for; the file on disk is past the copy threshold)
+    let o = ExportOptions { format: ExportFormat::Original, ..Default::default() };
+    let mut waiting = crate::export::prepare_export(&mut s, id, &o, 1).unwrap();
+    assert_eq!(waiting.weight(), 0, "copied file to file");
+    waiting.refresh_privacy(&s);
+    assert_eq!(waiting.weight(), 0, "nothing changed");
+    s.execute("map.saveLocation", &json!({"name": "Home", "lat": 48.8566, "lon": 2.3522, "radius": 2000, "private": true})).unwrap();
+    waiting.refresh_privacy(&s);
+    assert_eq!(waiting.weight(), size, "read into memory to be checked");
 }

@@ -10,7 +10,7 @@ use std::path::Path;
 use lcc_catalog::{PhotoId, Source};
 use serde_json::{Value, json};
 
-use crate::export::{Conflict, Destination, ExportFormat, ExportOptions, PreparedExport, run_batch};
+use crate::export::{Conflict, Destination, ExportFormat, ExportOptions, NewFileWrite, PreparedExport, run_batch};
 use crate::{EngineError, Result, Session};
 
 pub const COMMAND: &str = "photo.renderToDng";
@@ -34,6 +34,8 @@ pub struct RenderDngJob {
 pub struct Rendered {
     pub original: PhotoId,
     pub result: std::result::Result<String, String>,
+    /// What the render reported without failing (a plug-in filter skipped, a file name cut).
+    pub warnings: Vec<String>,
 }
 
 /// Check `p` (`ids?`, `colorSpace?`, `dir?`) and set up each target photo's render.
@@ -87,11 +89,14 @@ impl RenderDngJob {
         self.items.is_empty()
     }
 
-    /// Render and write each DNG (never over an existing file). `progress(done)` is asked before
-    /// each photo; `false` stops there (cancelled). Returns the outcomes and whether it was cancelled.
+    /// Render and write each DNG (never over an existing file: written through `write_new`, which also refuses one
+    /// that appears during the render; `write` is the host's writer, for a host with no new-file writer).
+    /// `progress(done)` is asked before each photo; `false` stops there (cancelled). Returns the outcomes and whether
+    /// it was cancelled.
     pub fn run(
         self,
         write: &mut dyn FnMut(&str, &[u8]) -> std::result::Result<(), String>,
+        write_new: Option<NewFileWrite>,
         progress: &mut dyn FnMut(usize) -> bool,
     ) -> (Vec<Rendered>, bool) {
         let mut out = Vec::with_capacity(self.items.len());
@@ -99,14 +104,15 @@ impl RenderDngJob {
             if !progress(i) {
                 return (out, true);
             }
-            // (`write` is the host's; Unique's check-then-write window remains here, see FX-143)
-            let to = Destination { dir, exact: None, write_new: None, ..Default::default() };
+            let to = Destination { dir, exact: None, write_new, ..Default::default() };
             let files = run_batch(vec![item], &self.opts, &to, write, &|path| Path::new(path).exists(), true, &mut |_, _| true);
+            let warnings = files.iter().flatten().filter_map(|f| f.get("warnings").and_then(Value::as_array));
+            let warnings = warnings.flatten().filter_map(|w| w.as_str().map(str::to_string)).collect();
             let result = files.and_then(|files| {
                 let f = files.first().ok_or("nothing was written")?;
                 written_dng(f)
             });
-            out.push(Rendered { original, result });
+            out.push(Rendered { original, result, warnings });
         }
         (out, false)
     }
@@ -122,13 +128,15 @@ pub(crate) fn written_dng(f: &Value) -> std::result::Result<String, String> {
 }
 
 /// Add each written DNG to the library stacked (expanded) on top of its original and select them →
-/// `{copies: [{path, id, original}], failed: [{id, error}], cancelled}`. A single photo that failed
+/// `{copies: [{path, id, original}], failed: [{id, error}], warnings: [text], cancelled}`. A single photo that failed
 /// is an error.
 pub fn finish(s: &mut Session, done: Vec<Rendered>, cancelled: bool) -> Result<Value> {
     let single = done.len() == 1 && !cancelled;
     let mut copies = Vec::new();
     let mut failed = Vec::new();
+    let mut warnings = Vec::new();
     for r in done {
+        warnings.extend(r.warnings);
         let added = r.result.and_then(|path| {
             let imported = s.execute("library.import", &json!({"paths": [path]})).map_err(|e| e.to_string())?;
             let new = imported["imported"].get(0).and_then(Value::as_u64).ok_or("the DNG could not be added")?;
@@ -145,5 +153,5 @@ pub fn finish(s: &mut Session, done: Vec<Rendered>, cancelled: bool) -> Result<V
     if !new.is_empty() {
         s.selection = crate::Selection { active: new.first().copied(), ids: new };
     }
-    Ok(json!({"copies": copies, "failed": failed, "cancelled": cancelled}))
+    Ok(json!({"copies": copies, "failed": failed, "warnings": warnings, "cancelled": cancelled}))
 }

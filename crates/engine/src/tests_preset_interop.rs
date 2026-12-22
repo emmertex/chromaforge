@@ -443,7 +443,7 @@ fn exported_files_carry_the_applied_metadata_preset() {
         let o = ExportOptions::from_params(&params).unwrap();
         for id in &ids {
             let e = export_photo(&mut s, *id, &o, 1).unwrap();
-            let m = lcc_meta::extract(&e.bytes);
+            let m = lcc_meta::extract(&e.contents().unwrap());
             assert_eq!(m.artist.as_deref(), Some("Ann Lee"), "{format}: {m:?}");
             assert_eq!(m.copyright.as_deref(), Some("© 2026 Ann Lee"), "{format}");
             assert_eq!(m.usage_terms.as_deref(), Some("Editorial use only"), "{format}");
@@ -458,7 +458,7 @@ fn exported_files_carry_the_applied_metadata_preset() {
     }
     // "copyright only" leaves the contact details out
     let o = ExportOptions::from_params(&json!({"format": "jpeg", "longEdge": 32, "metadata": "copyright"})).unwrap();
-    let m = lcc_meta::extract(&export_photo(&mut s, ids[0], &o, 1).unwrap().bytes);
+    let m = lcc_meta::extract(&export_photo(&mut s, ids[0], &o, 1).unwrap().into_contents().unwrap());
     assert!(m.contact.is_empty() && m.copyright.is_some(), "{m:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

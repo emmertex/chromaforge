@@ -264,7 +264,7 @@ fn an_original_is_checked_against_private_places_in_every_packet() {
         let (mut s, id, _dir) = library_of("a.jpg", &bytes, "privacy-elsewhere");
         private_home(&mut s);
         let e = export_photo(&mut s, id, &original(), 1).unwrap_or_else(|e| panic!("{case}: {e}"));
-        assert_eq!(e.bytes, bytes, "{case}: copied byte for byte");
+        assert_eq!(e.contents().unwrap(), bytes, "{case}: copied byte for byte");
     }
 }
 
@@ -281,7 +281,7 @@ fn a_dng_export_without_the_camera_writes_no_make_or_model() {
         (MetadataPolicy::None, false),
     ] {
         let o = ExportOptions { format: ExportFormat::Dng, metadata, ..Default::default() };
-        let bytes = export_photo(&mut s, id, &o, 1).unwrap().bytes;
+        let bytes = export_photo(&mut s, id, &o, 1).unwrap().into_contents().unwrap();
         let tiff = lcc_tiff::Tiff::parse(&bytes).unwrap();
         let ifd = &tiff.ifds[0];
         assert_eq!(ifd.string(lcc_tiff::tags::MAKE).is_some(), camera, "{metadata:?}: Make");

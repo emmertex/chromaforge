@@ -26,7 +26,7 @@ fn scratch(name: &str) -> lcc_testkit::TempDir {
 }
 
 /// A 2 s, 25 fps, 64×48 flat grey H.264 clip.
-fn make_clip(path: &Path) {
+pub(crate) fn make_clip(path: &Path) {
     let mut cfg = filmcraft_h264enc::EncoderConfig::new(W, H, FPS, 1);
     cfg.format = filmcraft_h264enc::PacketFormat::LengthPrefixed;
     cfg.aud = false;
@@ -58,7 +58,7 @@ fn make_clip(path: &Path) {
     mux.finish().unwrap();
 }
 
-fn add_clip(s: &mut Session, path: &Path, trim: (f64, Option<f64>)) -> PhotoId {
+pub(crate) fn add_clip(s: &mut Session, path: &Path, trim: (f64, Option<f64>)) -> PhotoId {
     let id = s.catalog.alloc_photo_id();
     let name = path.file_name().unwrap().to_string_lossy().to_string();
     let mut p = Photo::new(id, Source::File { path: path.to_string_lossy().to_string() }, &name, "mp4", W, H, "2026-10-12T00:00:00");
@@ -105,6 +105,8 @@ fn clip_exports_trimmed_graded_and_cropped() {
     let plain = PathBuf::from(files[0]["path"].as_str().unwrap());
     assert_eq!(plain.extension().unwrap(), "mp4", "{files:?}");
     assert_eq!(files[0]["video"], true);
+    // (the size of the file, also after the movie was moved there)
+    assert_eq!(files[0]["bytes"].as_u64(), Some(std::fs::metadata(&plain).unwrap().len()), "{files:?}");
     let mut d = (*s.develop_of(id).unwrap()).clone();
     d.light.exposure = 1.0;
     s.catalog.apply(Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "Exposure".into(), edited: None }).unwrap();
@@ -423,4 +425,64 @@ fn a_clips_preview_is_a_still_of_the_movie() {
     assert_eq!(plain, marked, "the movie takes none of these");
     let small = preview(json!({"videoMaxSide": 32}));
     assert_eq!((small.width, small.height), (32, 24));
+}
+
+/// The computer test throws its files away, so it must write none: a movie is moved into place past the writer that
+/// discards them, so clips are left out of it (and of the photos it is given).
+#[test]
+fn the_computer_test_writes_no_movie() {
+    let dir = scratch("tuned");
+    let clip = dir.join("clip.mp4");
+    make_clip(&clip);
+    let png = dir.join("photo.png");
+    let img = lcc_raster::Rgba8::from_fn(96, 64, |x, y| [(x * 2) as u8, (y * 3) as u8, 80, 255]);
+    std::fs::write(&png, crate::export::encode_image(&img, &ExportOptions::default()).unwrap()).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [png.to_string_lossy(), clip.to_string_lossy()]})).unwrap();
+    let ids: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
+    assert_eq!(ids.len(), 2);
+    // (no folder: a file that did get written would land in the working folder under this name)
+    let o = ExportOptions { naming: "thrown-away-{name}".into(), ..Default::default() };
+    let done = crate::export::export_batch_tuned(&mut s, &ids, &o, 1, false, false).unwrap();
+    let stray: Vec<_> =
+        std::fs::read_dir(".").unwrap().flatten().filter(|f| f.file_name().to_string_lossy().starts_with("thrown-away-")).map(|f| f.path()).collect();
+    for f in &stray {
+        let _ = std::fs::remove_file(f);
+    }
+    assert!(stray.is_empty(), "written to the working folder: {stray:?}");
+    assert_eq!(done.len(), 1, "{done:?}");
+    let test =
+        crate::machine_test::TestOptions { paths: vec![clip.to_string_lossy().into_owned()], lanes: vec![1], quick: true, long_edge: Some(64) };
+    let r = crate::machine_test::run_test(&test, &mut |_, _, _| true);
+    assert_eq!(r.err().as_deref(), Some("no photos to test with"));
+}
+
+/// Cancelling Export with Several Presets stops the clip being encoded, and the run says how far it was.
+#[test]
+fn a_cancelled_presets_run_stops_the_clip_being_encoded() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let dir = scratch("presets-cancel");
+    let clip = dir.join("clip.mp4");
+    make_clip(&clip);
+    let mut s = Session::new();
+    let id = add_clip(&mut s, &clip, (0.0, None));
+    let out = dir.join("out");
+    s.execute("export.savePreset", &json!({"name": "Web", "params": {"dir": out.to_string_lossy()}})).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let told = Arc::new(AtomicUsize::new(0));
+    let (stop, calls) = (cancel.clone(), told.clone());
+    let report = crate::run_presets::prepare(&mut s, &json!({"presetIds": ["Web"], "ids": [id.0]}))
+        .unwrap()
+        .on_video_progress(Arc::new(move |_: &str, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            stop.store(true, Ordering::SeqCst);
+        }))
+        .run(&cancel, &mut |_, _| {});
+    assert!(report.cancelled, "{}", report.json());
+    // the encode would otherwise go on by itself, telling of every further frame
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let calls = told.load(Ordering::SeqCst);
+    assert!((1..10).contains(&calls), "the clip was encoded on after the cancel: {calls} steps of {FRAMES}");
+    assert!(!out.exists() || std::fs::read_dir(&out).unwrap().next().is_none(), "nothing written");
 }

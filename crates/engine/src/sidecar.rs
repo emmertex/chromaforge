@@ -1404,31 +1404,12 @@ pub fn export_packet(p: &Photo, cat: &lcc_catalog::Catalog, o: &crate::export::E
     packet(p, cat, crate::export::removes_location(p, cat, o), true, Some(o), false)
 }
 
-/// [`sidecar_packet_with`]; the GPS position is left out unless `gps` is set. With `export`, the
-/// metadata follows that export's choices ([`export_packet`]).
-fn packet(
-    p: &Photo,
-    cat: &lcc_catalog::Catalog,
-    remove_location: bool,
-    gps: bool,
-    export: Option<&crate::export::ExportOptions>,
-    analysis: bool,
-) -> String {
-    use crate::export::MetadataPolicy;
-    if let Some(o) = export.filter(|o| o.metadata == MetadataPolicy::Custom) {
-        return custom_packet(p, cat, o);
-    }
+/// The photo's own metadata as its sidecar states it.
+fn sidecar_record(p: &Photo, cat: &lcc_catalog::Catalog, remove_location: bool, gps: bool) -> lcc_meta::Metadata {
     let nz = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
-    // Names in `dc:subject`, paths in `lr:hierarchicalSubject` (`keywords::to_file`); an export
-    // writes the keywords its options let out
-    let keywords = match export {
-        None => lcc_catalog::keywords::to_file(&p.meta.keywords),
-        Some(o) => {
-            let k = crate::export::export_keywords(&p.meta.keywords, cat, o);
-            lcc_catalog::keywords::FileKeywords { flat: k.flat, hierarchical: k.hierarchical }
-        }
-    };
-    let meta = lcc_meta::Metadata {
+    // Names in `dc:subject`, paths in `lr:hierarchicalSubject` (`keywords::to_file`)
+    let keywords = lcc_catalog::keywords::to_file(&p.meta.keywords);
+    let mut meta = lcc_meta::Metadata {
         software: Some(lcc_brand::DISPLAY_NAME.into()),
         title: nz(&p.meta.title),
         headline: nz(&p.meta.headline),
@@ -1453,38 +1434,61 @@ fn packet(
         keywords: keywords.flat,
         hierarchical_keywords: keywords.hierarchical,
         // a reject as other apps write and read it (Lightroom's -1), its stars kept in `lc:rating` (issue #1589,
-        // entry 2); an export states the stars
-        rating: Some(if p.flag == Flag::Reject && export.is_none() { -1 } else { file_rating(p.rating) }),
+        // entry 2)
+        rating: Some(if p.flag == Flag::Reject { -1 } else { file_rating(p.rating) }),
         label: p.label.map(|l| cat.label_name(l)),
         // (never the file's modification time standing in for a capture time nobody stated)
         capture_time: p.captured_stated().and_then(lcc_meta::DateTime::parse_iso),
         gps: p.meta.gps.filter(|_| gps).map(|(latitude, longitude)| lcc_meta::Gps { latitude, longitude, altitude: None }),
         ..Default::default()
     };
-    let mut meta = meta;
     if remove_location {
         // the one definition of a location, shared with the rendered export and the Original check (FX-138)
         meta.clear_location();
     }
-    // an export's Metadata choice: what is left of the photo's own fields (the edits stay)
-    let policy = export.map_or(MetadataPolicy::All, |o| o.metadata);
-    let all = matches!(policy, MetadataPolicy::All | MetadataPolicy::AllExceptCamera);
-    if !all {
-        let software = meta.software.take();
-        meta = match policy {
-            MetadataPolicy::Copyright | MetadataPolicy::CopyrightContact => lcc_meta::Metadata {
-                copyright: meta.copyright.take(),
-                copyright_marked: meta.copyright_marked,
-                usage_terms: meta.usage_terms.take(),
-                copyright_url: meta.copyright_url.take(),
-                artist: meta.artist.take(),
-                contact: if policy == MetadataPolicy::CopyrightContact { std::mem::take(&mut meta.contact) } else { Default::default() },
-                ..Default::default()
-            },
-            _ => lcc_meta::Metadata::default(),
-        };
-        meta.software = software;
+    meta
+}
+
+/// The metadata an export under `o` puts beside an Original or into a raw DNG: what a rendered file gets
+/// ([`crate::export::export_metadata`], the one reading of the Metadata choice, keywords and Remove Location), without
+/// what is the file's own (the camera's facts, the orientation of its pixels), plus, under All, the rating (an export
+/// states the stars, also none) and the colour label.
+fn export_record(p: &Photo, cat: &lcc_catalog::Catalog, o: &crate::export::ExportOptions) -> lcc_meta::Metadata {
+    use crate::export::{ExportOptions, MetadataPolicy};
+    let without_camera = match o.metadata {
+        MetadataPolicy::All => &ExportOptions { metadata: MetadataPolicy::AllExceptCamera, ..o.clone() },
+        _ => o,
+    };
+    let mut meta = crate::export::export_metadata(p, cat, without_camera)
+        .unwrap_or_else(|| lcc_meta::Metadata { software: Some(lcc_brand::DISPLAY_NAME.into()), ..Default::default() });
+    meta.orientation = None;
+    if matches!(o.metadata, MetadataPolicy::All | MetadataPolicy::AllExceptCamera) {
+        meta.rating = Some(file_rating(p.rating));
+        meta.label = p.label.map(|l| cat.label_name(l));
     }
+    meta
+}
+
+/// [`sidecar_packet_with`]; the GPS position is left out unless `gps` is set. With `export`, the
+/// metadata follows that export's choices ([`export_packet`]).
+fn packet(
+    p: &Photo,
+    cat: &lcc_catalog::Catalog,
+    remove_location: bool,
+    gps: bool,
+    export: Option<&crate::export::ExportOptions>,
+    analysis: bool,
+) -> String {
+    use crate::export::MetadataPolicy;
+    if let Some(o) = export.filter(|o| o.metadata == MetadataPolicy::Custom) {
+        return custom_packet(p, cat, o);
+    }
+    let meta = match export {
+        None => sidecar_record(p, cat, remove_location, gps),
+        Some(o) => export_record(p, cat, o),
+    };
+    // an export's Metadata choice: under All the rest of a sidecar goes too
+    let all = matches!(export.map_or(MetadataPolicy::All, |o| o.metadata), MetadataPolicy::All | MetadataPolicy::AllExceptCamera);
     let (settings, filters) = develop_parts(p, cat);
     let flag = match p.flag {
         Flag::None => "none",
@@ -1591,7 +1595,7 @@ fn custom_packet(p: &Photo, cat: &lcc_catalog::Catalog, o: &crate::export::Expor
     if meta == lcc_meta::Metadata::default() && lc.is_empty() && filters.is_empty() {
         return String::new();
     }
-    match has(G::Software) {
+    match o.names_the_app() {
         true => lcc_meta::write_xmp_filters(&meta, &lc, &[], &[], &filters),
         false => lcc_meta::write_xmp_anonymous(&meta, &lc, &filters),
     }
@@ -5331,5 +5335,72 @@ mod tests_write_guards {
         }
         let ours = super::sidecar_packet(&photo(true, "NIKON Z 9", false), &lcc_catalog::Catalog::default());
         assert!(!merge(photo(true, "NIKON Z 9", true), &ours).develop.optics.lens_profile, "{ours}");
+    }
+}
+
+#[cfg(test)]
+mod tests_export_record {
+    use super::*;
+    use crate::export::{ExportOptions, MetadataPolicy};
+
+    /// The metadata beside an exported Original is the export's own reading of the Metadata choice: under All, what the
+    /// photo's sidecar states (the stars as they are, also for a reject); under any other choice, what a rendered file
+    /// gets.
+    #[test]
+    fn an_exports_packet_record_follows_the_one_metadata_rule() {
+        let s = crate::Session::with_demo();
+        let mut p = lcc_catalog::Photo::clone(s.catalog.photos().next().unwrap());
+        let m = &mut p.meta;
+        for (k, field) in [
+            &mut m.title,
+            &mut m.headline,
+            &mut m.caption,
+            &mut m.description_writer,
+            &mut m.category,
+            &mut m.alt_text,
+            &mut m.extended_description,
+            &mut m.location,
+            &mut m.city,
+            &mut m.state,
+            &mut m.country,
+            &mut m.country_code,
+            &mut m.copyright,
+            &mut m.usage_terms,
+            &mut m.copyright_url,
+            &mut m.creator,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            *field = format!("field {k}");
+        }
+        m.supplemental_categories = vec!["more".into()];
+        m.subject_code = vec!["04000000".into()];
+        m.keywords = vec!["harbour".into(), "Boats|Sail".into()];
+        m.gps = Some((48.8, 2.3));
+        p.rating = 4;
+        p.flag = Flag::Reject;
+        p.label = Some(lcc_catalog::ColorLabel::Red);
+        let all = ExportOptions::default();
+        let mut sidecar = sidecar_record(&p, &s.catalog, false, true);
+        assert_eq!(sidecar.rating, Some(-1));
+        sidecar.rating = Some(4);
+        let mut beside = export_record(&p, &s.catalog, &all);
+        // (an export lists the same keywords in its own order)
+        beside.keywords.sort();
+        sidecar.keywords.sort();
+        assert_eq!(beside, sidecar);
+        for metadata in [MetadataPolicy::Copyright, MetadataPolicy::CopyrightContact, MetadataPolicy::AllExceptCamera] {
+            let o = ExportOptions { metadata, ..all.clone() };
+            let rendered = crate::export::export_metadata(&p, &s.catalog, &o).unwrap();
+            let beside = export_record(&p, &s.catalog, &o);
+            assert_eq!(beside.copyright, rendered.copyright, "{metadata:?}");
+            assert_eq!(beside.title, rendered.title, "{metadata:?}");
+            assert_eq!(beside.gps, rendered.gps, "{metadata:?}");
+            assert_eq!(beside.contact, rendered.contact, "{metadata:?}");
+            assert_eq!(beside.orientation, None);
+        }
+        let none = export_record(&p, &s.catalog, &ExportOptions { metadata: MetadataPolicy::None, ..all });
+        assert_eq!(none, lcc_meta::Metadata { software: Some(lcc_brand::DISPLAY_NAME.into()), ..Default::default() });
     }
 }

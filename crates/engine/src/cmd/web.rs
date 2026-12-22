@@ -459,7 +459,8 @@ impl WebJob {
                 return Err("web gallery cancelled".into());
             }
             let e = im.work.run().map_err(|e| format!("{}: {e}", im.path))?;
-            rendered.push((im.path, e.bytes, im.created));
+            let file = e.into_contents().map_err(|e| format!("{}: {e}", im.path))?;
+            rendered.push((im.path, file, im.created));
         }
         progress(total.saturating_sub(1), total);
         let v = match target {

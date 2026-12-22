@@ -228,14 +228,6 @@ fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate:
             None => return Err(bad(cmd, "a generated demo photo has no folder: give `dir`")),
         },
     };
-    let mut written = Vec::new();
-    let mut write = |path: &str, bytes: &[u8]| -> std::result::Result<(), String> {
-        // durable: the TIFF becomes a library photo the external editor then changes
-        crate::export::write_file_durable(path, bytes)?;
-        written.push(path.to_string());
-        Ok(())
-    };
-    // (written durably through `write`, which records the file: no separate new-file writer)
     // the photo's own `-Edit` copies whose file is gone may be written again: the import below relinks them (FX-185)
     let restores = s
         .catalog
@@ -245,10 +237,12 @@ fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate:
             _ => None,
         })
         .collect();
-    let to = crate::export::Destination { dir: dir.clone(), exact: None, write_new: None, restores };
-    crate::export::export_batch(s, &[id], opts, &to, &mut write, &|path| Path::new(path).exists()).map_err(|e| bad(cmd, e))?;
-    let ext = format!(".{}", opts.format.extension());
-    let out = written.into_iter().find(|w| w.ends_with(&ext)).ok_or_else(|| bad(cmd, "nothing was written"))?;
+    // written durably, as the TIFF becomes a library photo the external editor then changes; and only as a new file
+    let write_new = Some(crate::export::write_file_new_durable as crate::export::NewFileWrite);
+    let to = crate::export::Destination { dir: dir.clone(), exact: None, write_new, restores };
+    let results = crate::export::export_batch(s, &[id], opts, &to, &mut crate::export::write_file_durable, &|path| Path::new(path).exists())
+        .map_err(|e| bad(cmd, e))?;
+    let out = results.iter().find_map(crate::export::FileOutcome::written_path).map(str::to_string).ok_or_else(|| bad(cmd, "nothing was written"))?;
     let r = s.execute("library.import", &json!({"paths": [out]}))?;
     let Some(new) = r["imported"].get(0).and_then(Value::as_u64) else {
         // the render is the same bytes as a copy the library already has (the last one was never changed): that copy
@@ -698,7 +692,8 @@ fn render_to_dng(s: &mut Session, p: &Value) -> Result<Value> {
     let job = crate::render_dng::prepare(s, p)?;
     let n = job.len();
     let task = (n > 1).then(|| s.activity.start("renderDng", "Rendering to DNG", crate::activity::Cancel::Yes));
-    let (done, cancelled) = job.run(&mut |path, bytes| crate::export::write_file_durable(path, bytes), &mut |i| {
+    let write_new = Some(crate::export::write_file_new_durable as crate::export::NewFileWrite);
+    let (done, cancelled) = job.run(&mut |path, bytes| crate::export::write_file_durable(path, bytes), write_new, &mut |i| {
         let Some(t) = &task else { return true };
         t.progress(i as u64, n as u64);
         !t.is_cancelled()
@@ -1287,6 +1282,40 @@ mod tests {
         let second = again["copies"][0]["path"].as_str().unwrap();
         assert_ne!(second, path);
         assert!(std::path::Path::new(second).exists() && std::path::Path::new(path).exists(), "both DNGs are on disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Render to DNG writes a new file only: one that appears at the name after the export looked is kept, and the DNG
+    /// takes the next name. What the render reports is part of the command's result.
+    #[test]
+    fn render_to_dng_keeps_a_file_that_appears_and_reports_warnings() {
+        use std::io::Write as _;
+        fn rival_then_write(path: &str, bytes: &[u8]) -> std::result::Result<bool, String> {
+            if !path.contains("-Rendered-") && !std::path::Path::new(path).exists() {
+                std::fs::write(path, b"theirs").map_err(|e| e.to_string())?;
+            }
+            crate::export::write_file_new_durable(path, bytes)
+        }
+        let dir = scratch("rival");
+        let png = dir.join("shot.png");
+        let img = lcc_raster::Rgba8::from_fn(48, 32, |x, y| [(x * 5) as u8, (y * 7) as u8, 90, 255]);
+        std::fs::write(&png, crate::export::encode_image(&img, &crate::export::ExportOptions::default()).unwrap()).unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [png.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        let job = crate::render_dng::prepare(&mut s, &json!({"ids": [id.0]})).unwrap();
+        let (done, _) = job.run(&mut crate::export::write_file_durable, Some(rival_then_write), &mut |_| true);
+        let path = done[0].result.clone().unwrap();
+        assert!(path.ends_with("shot-Rendered-2.dng"), "{path}");
+        assert_eq!(std::fs::read(dir.join("shot-Rendered.dng")).unwrap(), b"theirs");
+        // a file name so long that the DNG's has to be cut: said in the result
+        let long = dir.join(format!("{}.png", "n".repeat(240)));
+        std::fs::copy(&png, &long).unwrap();
+        std::fs::OpenOptions::new().append(true).open(&long).unwrap().write_all(b"x").unwrap();
+        s.execute("library.import", &json!({"paths": [long.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().find(|p| p.file_name.starts_with("nnn")).unwrap().id;
+        let r = s.execute("photo.renderToDng", &json!({"ids": [id.0]})).unwrap();
+        assert!(r["warnings"].to_string().contains("cut"), "{r}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

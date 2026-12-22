@@ -600,7 +600,7 @@ fn render16(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, cmd:
         ..Default::default()
     };
     let e = crate::export::export_photo(s, id, &opts, 1).map_err(|e| bad(cmd, e))?;
-    decode_tiff16(&e.bytes).map_err(|e| bad(cmd, format!("photo {}: {e}", id.0)))
+    decode_tiff16(&e.contents().map_err(|e| bad(cmd, e))?).map_err(|e| bad(cmd, format!("photo {}: {e}", id.0)))
 }
 
 /// Our own 16-bit RGB(A) TIFF back to samples (alpha dropped).
@@ -644,7 +644,7 @@ fn render32(s: &mut Session, id: PhotoId, space: lcc_pipeline::OutputSpace, cmd:
         ..Default::default()
     };
     let e = crate::export::export_photo(s, id, &opts, 1).map_err(|e| bad(cmd, e))?;
-    decode_tiff_f32(&e.bytes).map_err(|e| bad(cmd, format!("photo {}: {e}", id.0)))
+    decode_tiff_f32(&e.contents().map_err(|e| bad(cmd, e))?).map_err(|e| bad(cmd, format!("photo {}: {e}", id.0)))
 }
 
 /// Our own 32-bit float RGB(A) TIFF back to samples (alpha dropped).
@@ -793,7 +793,7 @@ fn exr_copy(s: &mut Session, id: PhotoId, depth: u8, cmd: &str) -> Result<Vec<u8
         ..Default::default()
     };
     let e = crate::export::export_photo(s, id, &opts, 1).map_err(|e| bad(cmd, e))?;
-    Ok(e.bytes)
+    e.into_contents().map_err(|e| bad(cmd, e))
 }
 
 /// The raw data as a DNG, the edits in its XMP (the export's DNG path). A raw only: a rendered
@@ -801,7 +801,7 @@ fn exr_copy(s: &mut Session, id: PhotoId, depth: u8, cmd: &str) -> Result<Vec<u8
 fn dng_copy(s: &mut Session, id: PhotoId, cmd: &str) -> Result<Vec<u8>> {
     let opts = crate::export::ExportOptions { format: crate::export::ExportFormat::Dng, ..Default::default() };
     let e = crate::export::export_photo(s, id, &opts, 1).map_err(|e| bad(cmd, e))?;
-    Ok(e.bytes)
+    e.into_contents().map_err(|e| bad(cmd, e))
 }
 
 /// The mode Lightroom suggests for a photo: Edit Original for a PSD or TIFF (most likely an

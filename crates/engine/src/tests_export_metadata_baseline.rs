@@ -916,10 +916,10 @@ fn every_format_writes_what_each_choice_lets_out() {
                     Kind::OriginalSidecar => {
                         // the file is the original byte for byte under every choice (current behaviour); the
                         // sidecar follows the choice
-                        assert!(e.bytes == f.source, "{at}: the copy differs from the original");
+                        assert!(e.contents().unwrap() == f.source, "{at}: the copy differs from the original");
                         fields(&e.sidecars.iter().find(|(x, _)| *x == "xmp").expect("a sidecar").1)
                     }
-                    _ => fields(&e.bytes),
+                    _ => fields(&e.contents().unwrap()),
                 };
                 let want = expected(k, m, loc, person);
                 if got != want {
@@ -950,7 +950,7 @@ fn copyright_creator_and_position_read_back_unchanged() {
             }
             let at = format!("{k:?}, photo with{} a position", if gps { "" } else { "out" });
             let e = export_photo(&mut f.s, id, &options(k, M::All, false, false), 1).unwrap_or_else(|e| panic!("{at}: {e}"));
-            let bytes = if k == Kind::OriginalSidecar { e.sidecars[0].1.clone() } else { e.bytes };
+            let bytes = if k == Kind::OriginalSidecar { e.sidecars[0].1.clone() } else { e.into_contents().unwrap() };
             if k == Kind::Exr {
                 let a = exr_header(&bytes);
                 // stored as UTF-8 bytes (the exr crate shows text as Latin-1)

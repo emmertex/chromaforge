@@ -19,6 +19,7 @@ pub struct RenderDngTask {
 
 pub fn start(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
     let write = app.services.write_shared.clone()?;
+    let write_new = app.services.write_new;
     if app.render_dng.is_some() {
         return Some(Err("Render to DNG is already running".into()));
     }
@@ -36,7 +37,7 @@ pub fn start(app: &mut LccApp, p: &Value) -> Option<Result<Value, String>> {
     let (c, d) = (cancel, done.clone());
     let work = move || {
         let run = || {
-            job.run(&mut |path, bytes| write(path, bytes), &mut |i| {
+            job.run(&mut |path, bytes| write(path, bytes), write_new, &mut |i| {
                 d.store(i, Ordering::Relaxed);
                 !c.load(Ordering::Relaxed)
             })
@@ -103,7 +104,7 @@ mod worker_died_tests {
         let ctx = egui::Context::default();
         let (tx, rx) = std::sync::mpsc::channel::<(Vec<Rendered>, bool)>();
         let original = lcc_catalog::PhotoId(1);
-        tx.send((vec![Rendered { original, result: Err("the raw could not be read".into()) }], false)).unwrap();
+        tx.send((vec![Rendered { original, result: Err("the raw could not be read".into()), warnings: Vec::new() }], false)).unwrap();
         let guard = app.session.activity.start("renderDng", "Rendering to DNG", Cancel::Flag(Arc::new(AtomicBool::new(false))));
         let library_generation = app.session.library_generation();
         app.render_dng = Some(RenderDngTask { total: 1, done: Arc::new(AtomicUsize::new(0)), rx, guard, library_generation });
