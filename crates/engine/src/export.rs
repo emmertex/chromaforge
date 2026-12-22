@@ -150,27 +150,33 @@ pub(crate) fn copy_file(src: &std::path::Path, len: u64, dest: &str, new: bool, 
     }
 }
 
-/// [`copy_file`]'s bytes: `src` into `w`, a chunk at a time.
+/// [`copy_file`]'s bytes: `src` into `w`, a chunk at a time by the engine's one chunked copy
+/// ([`crate::import_move::copy_in_chunks_checked`]: also what an import and a rename copy with, and the one that tells
+/// the I/O scheduler how far a copy is). `stop()` is asked before each chunk; a source that grows past `len` ends the
+/// copy at the next chunk, and one that ends short of it is an error ([`size_changed`]).
 fn pour(src: &std::path::Path, len: u64, w: &mut dyn std::io::Write, stop: &dyn Fn() -> bool) -> std::io::Result<()> {
     use std::io::{Error, Read};
+    /// A source whose read errors name it.
+    struct Named<'a, R>(R, &'a std::path::Display<'a>);
+    impl<R: Read> Read for Named<'_, R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf).map_err(|e| Error::new(e.kind(), format!("{}: {e}", self.1)))
+        }
+    }
     let name = src.display();
-    let (mut f, _) = lcc_readcap::open_read(src, lcc_readcap::Follow::Links).map_err(|e| Error::other(format!("{name}: {e}")))?;
-    let mut chunk = Vec::new();
-    let mut got = 0u64;
-    loop {
+    let (f, _) = lcc_readcap::open_read(src, lcc_readcap::Follow::Links).map_err(|e| Error::other(format!("{name}: {e}")))?;
+    let got = crate::import_move::copy_in_chunks_checked(&mut Named(f, &name), w, &mut |got| {
         if stop() {
             return Err(Error::other(CANCELLED));
         }
-        chunk.clear();
-        let n = (&mut f).take(SOURCE_READ_CHUNK).read_to_end(&mut chunk).map_err(|e| Error::new(e.kind(), format!("{name}: {e}")))?;
-        got = got.saturating_add(n as u64);
-        if let Some(why) = size_changed(len, got, n == 0) {
-            return Err(Error::other(format!("{name}: {why}")));
+        match size_changed(len, got, false) {
+            Some(why) => Err(Error::other(format!("{name}: {why}"))),
+            None => Ok(()),
         }
-        if n == 0 {
-            return Ok(());
-        }
-        w.write_all(&chunk)?;
+    })?;
+    match size_changed(len, got, true) {
+        Some(why) => Err(Error::other(format!("{name}: {why}"))),
+        None => Ok(()),
     }
 }
 
