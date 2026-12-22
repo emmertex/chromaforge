@@ -372,6 +372,8 @@ pub(crate) const OFFERS: usize = 8;
 pub(crate) struct Offers {
     pub keywords: Vec<String>,
     pub create: Option<String>,
+    /// Return creates it: no keyword has that name, so Return gives what was typed.
+    pub create_on_return: bool,
 }
 
 pub(crate) fn typing(text: &str) -> &str {
@@ -380,7 +382,7 @@ pub(crate) fn typing(text: &str) -> &str {
 
 pub(crate) fn typed_before(catalog: &Catalog, text: &str) -> Vec<String> {
     let Some((before, _)) = text.rsplit_once(',') else { return Vec::new() };
-    before.split(',').map(|s| catalog.typed_keyword(s)).filter(|s| !s.is_empty()).collect()
+    before.split(',').map(|s| catalog.keyword_on_return(s)).filter(|s| !s.is_empty()).collect()
 }
 
 pub(crate) fn offers(catalog: &Catalog, current: &[String], typed: &str) -> Offers {
@@ -392,11 +394,13 @@ pub(crate) fn offers(catalog: &Catalog, current: &[String], typed: &str) -> Offe
     let mut seen = std::collections::HashSet::new();
     let mut keywords = catalog.keyword_suggestions(current, typed, OFFERS);
     keywords.retain(|k| seen.insert(k.to_lowercase()));
+    let nameless = catalog.keyword_named(&name).is_none();
     let create = (!catalog.has_keyword(&name)).then(|| match catalog.default_keyword_parent() {
         Some(parent) if !name.contains(SEP) => format!("{parent}{SEP}{name}"),
         _ => name,
     });
-    Offers { keywords, create }
+    let create_on_return = create.is_some() && nameless;
+    Offers { keywords, create, create_on_return }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -490,7 +494,7 @@ pub(crate) fn offers_below(ui: &egui::Ui, below: egui::Rect, offers: &Offers, at
                 let small = t.font(11.5);
                 ui.painter().text(pos2(r.rect.right() - 8.0, r.rect.center().y), Align2::RIGHT_CENTER, place, small, t.text_label);
                 register(ui.ctx(), "kwCompleteCreate", r.rect);
-                let r = if at.is_none() {
+                let r = if at.is_none() && offers.create_on_return {
                     r.on_hover_text(crate::i18n::tr("Return creates this keyword and gives it to the selected photos"))
                 } else {
                     r

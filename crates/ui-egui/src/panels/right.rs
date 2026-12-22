@@ -1682,7 +1682,12 @@ pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
                 Some(kws)
             }
             Some(super::keywording::Picked::Typed) => Some(as_typed(app, &text)),
-            None if returned => Some(as_typed(app, &text)),
+            // Return takes the one keyword of a typed name, wherever it sits; the "new keyword" line
+            // (`Picked::Typed`) is how to make another of that name
+            None if returned => {
+                let catalog = &app.session.catalog;
+                Some(text.split(',').map(|s| catalog.keyword_on_return(s)).filter(|s| !s.is_empty()).collect())
+            }
             None => None,
         };
         if let Some(kws) = adding
