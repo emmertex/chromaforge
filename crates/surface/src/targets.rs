@@ -102,7 +102,7 @@ const MASK: &[Static] = &[
     st("mask.amount", "Amount", "Mask", 0.0, 200.0, 100.0, 1.0, 0),
 ];
 
-/// The interface values a control surface or `ui.set` can move, with the range and starting value each slider of the
+/// The interface values a control surface or `ui.setValue` can move, with the range and starting value each slider of the
 /// panels has (the Masking brush's are the app's `BrushPreset::default()`: a double-click on a slider and a surface's
 /// reset go to the same value, which the app's tests hold these to).
 const UI: &[Static] = &[
@@ -217,7 +217,7 @@ mod tests {
     }
 
     /// Every interface target is inside its own range at its starting value, and the ones the Masking panel's sliders also
-    /// show use the panel's range (the app's `ui.set` test holds the brush ones to `BrushPreset::default()`).
+    /// show use the panel's range (the app's `ui.setValue` test holds the brush ones to `BrushPreset::default()`).
     #[test]
     fn interface_targets_start_inside_their_range() {
         for t in all_targets().into_iter().filter(|t| t.kind == TargetKind::Ui) {

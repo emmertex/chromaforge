@@ -93,8 +93,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // {title, hint?, value?, command, params?, key}: asks for one line of text, then runs `command`
     ("ui.prompt", "Ask for a Name", None, ""),
     // {id, value}: an interface value (a brush, overlay, Remove or spots slider; `params_doc`), the one command those sliders
-    // run; not document state, so not an Undo step. (Not the control channel's `ui.set` request, which takes a whole state.)
-    ("ui.set", "Set Interface Value", None, ""),
+    // run; not document state, so not an Undo step. (The control channel's `ui.set` request takes a whole
+    // state, and a request of that name never reaches a command.)
+    ("ui.setValue", "Set Interface Value", None, ""),
     // re-reads midi.toml, so a controller map can be edited without restarting
     ("midi.reload", "Reload MIDI Map", None, ""),
     ("view.photoGrid", "Photo Grid", None, "View"),
@@ -851,26 +852,26 @@ fn edit_section_of(name: &str) -> &str {
 /// What the interface commands take, for the command list (`control::all_commands`).
 pub fn params_doc(id: &str) -> Option<&'static str> {
     Some(match id {
-        "ui.set" => {
+        "ui.setValue" => {
             "{id: ui.brushSize | ui.brushFeather | ui.brushFlow | ui.brushDensity | ui.brushAutoRange | ui.maskOverlayOpacity | ui.spotsThreshold | ui.removeSize | ui.removeFeather | ui.removeOpacity | ui.zoom, value: a number}: moves that interface value (the brush's of the Masking panel, the mask overlay's opacity, Remove's, the zoom in percent), held to its range, as dragging its slider does. Not document state: no Undo step → {id, value: where it is now}"
         }
         _ => return None,
     })
 }
 
-/// `ui.set {id, value}`: puts one interface value (a slider of a panel that is not part of the photo's settings) at `value`,
+/// `ui.setValue {id, value}`: puts one interface value (a slider of a panel that is not part of the photo's settings) at `value`,
 /// held to the range its slider has. The same write the sliders make themselves ([`crate::surface::set_ui_value`]), so it can
 /// be driven from a script, MCP or the command palette. No Undo step: nothing a photo's history holds changes.
 fn set_interface_value(app: &mut LccApp, p: &Value) -> Result<Value, String> {
-    let id = p.get("id").and_then(Value::as_str).ok_or("ui.set: missing `id` (an interface value such as ui.brushSize)")?;
+    let id = p.get("id").and_then(Value::as_str).ok_or("ui.setValue: missing `id` (an interface value such as ui.brushSize)")?;
     let known = lcc_surface::targets::target_spec(id).filter(|t| t.kind == lcc_surface::targets::TargetKind::Ui);
     if known.is_none() {
         let all: Vec<String> =
             lcc_surface::targets::all_targets().into_iter().filter(|t| t.kind == lcc_surface::targets::TargetKind::Ui).map(|t| t.id).collect();
-        return Err(format!("ui.set: {id:?} is not an interface value ({})", all.join(", ")));
+        return Err(format!("ui.setValue: {id:?} is not an interface value ({})", all.join(", ")));
     }
     let value =
-        p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| format!("ui.set: `value` must be a number for {id}"))?;
+        p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| format!("ui.setValue: `value` must be a number for {id}"))?;
     crate::surface::set_ui_value(app, id, value);
     Ok(json!({"id": id, "value": crate::surface::value(app, id)}))
 }
@@ -954,7 +955,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
     if id == "ui.prompt" {
         return Some(prompt_command(app, p));
     }
-    if id == "ui.set" {
+    if id == "ui.setValue" {
         return Some(set_interface_value(app, p));
     }
     #[cfg(not(target_arch = "wasm32"))]
