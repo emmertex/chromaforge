@@ -160,6 +160,26 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/disk_delete.rs::command::toast::{n} rejected photos moved to the trash",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/disk_delete.rs::command::toast_error::<partial>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/disk_delete.rs::command::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/disk_delete.rs::command::toast_error::<crate::i18n::tr(DIED)>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/disk_delete.rs::apply::toast_error::<crate::i18n::tr(OTHER_LIBRARY)>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/dng_update_task.rs::poll::toast::DNG previews were updated in a different catalog",
    "class": "result"
   },

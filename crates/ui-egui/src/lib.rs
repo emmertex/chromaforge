@@ -63,6 +63,7 @@ mod cull_scan;
 pub mod date_picker;
 pub mod dialog_frame;
 pub mod dialog_look;
+pub mod disk_delete;
 pub mod display_set;
 pub mod dng_update_task;
 pub mod docking;
@@ -1643,6 +1644,37 @@ impl LccApp {
             return false;
         }
         panels::library_problem::offer_list(self).is_ok()
+    }
+
+    /// A close the host started (⌘W, the close button) with a dialog or window over the photos open is Esc for the one
+    /// on top: the close is cancelled and the dialog gets the Esc, so it is cancelled exactly as Esc would, or stays
+    /// up when it can't be (one waiting for a running task). The catalog and the window are left alone. Not while the
+    /// quit is under way, with Open Catalog's list up (its own ⌘W rule, [`Self::close_opens_catalogs`]), or off macOS,
+    /// where the window's × is how the app is quit.
+    fn close_goes_to_dialog(&mut self) -> bool {
+        // (the quit questions, the tasks being stopped and the settings-file notice take no Esc: the close is theirs as before)
+        if !cfg!(target_os = "macos")
+            || self.quit_confirmed
+            || self.quit_prompt.is_some()
+            || self.task_drain.is_some()
+            || !self.notices.is_empty()
+            || self.session.restore_running()
+        {
+            return false;
+        }
+        if self.library_problem.as_ref().is_some_and(|p| p.chooser.is_some()) || !keyboard::modal_open(self) {
+            return false;
+        }
+        for pressed in [true, false] {
+            self.synthetic.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        true
     }
 
     /// (other systems: the close is a quit, as it always was)
@@ -3326,7 +3358,8 @@ impl LccApp {
             let own = std::mem::take(&mut self.app_closing);
             let allowed = std::mem::take(&mut self.quit_closing);
             // (on macOS ⌘W and the close button leave the app running: Open Catalog comes over the catalog)
-            if !allowed && ((!own && self.close_opens_catalogs()) || !panels::notices::may_close(self)) {
+            // (a dialog open takes the close as its Esc, before the rules for the catalog and the window)
+            if !allowed && ((!own && (self.close_goes_to_dialog() || self.close_opens_catalogs())) || !panels::notices::may_close(self)) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
         }

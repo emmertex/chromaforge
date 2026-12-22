@@ -25,7 +25,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 /// The test's folder in Temp, removed when the test ends.
-fn scratch(tag: &str) -> lcc_testkit::TempDir {
+pub(crate) fn scratch(tag: &str) -> lcc_testkit::TempDir {
     lcc_testkit::TempDir::new(&format!("lcc-immich-{tag}"))
 }
 
@@ -41,7 +41,7 @@ fn b64(bytes: &[u8]) -> String {
 }
 
 #[derive(Default)]
-struct Fake {
+pub(crate) struct Fake {
     assets: Vec<(Value, Vec<u8>)>,
     /// Asset id → the XMP sidecar the server holds for it.
     sidecars: std::collections::HashMap<String, Vec<u8>>,
@@ -91,7 +91,7 @@ fn resp(status: &str, ctype: &str, body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn serve(fake: Fake) -> (String, Arc<Mutex<Vec<String>>>) {
+pub(crate) fn serve(fake: Fake) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -232,14 +232,14 @@ pub(crate) fn asset(id: &str, name: &str, bytes: &[u8], extra: Value) -> Value {
     a
 }
 
-fn session() -> Session {
+pub(crate) fn session() -> Session {
     let mut s = Session::new().with_fs();
     s.set_secret_store(Arc::new(MemorySecrets::default()));
     s
 }
 
 /// Pump until `done` says so (background threads), at most 10 s.
-fn pump_until(s: &mut Session, mut done: impl FnMut(&Session, &Value) -> bool) -> Value {
+pub(crate) fn pump_until(s: &mut Session, mut done: impl FnMut(&Session, &Value) -> bool) -> Value {
     let t = Instant::now();
     loop {
         let v = s.execute("remote.pump", &json!({})).unwrap();
