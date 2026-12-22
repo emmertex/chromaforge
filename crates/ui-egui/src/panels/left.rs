@@ -2122,64 +2122,6 @@ fn is_within(app: &LccApp, id: lcc_catalog::AlbumId, ancestor: lcc_catalog::Albu
 // folder: its photos and those of the folders inside it fill the grid. The triangle opens a
 // level. Only folders holding imported photos are listed; every folder on disk is under Local.
 
-/// A plain collapsible section header (Classic's panels): the title and its disclosure triangle;
-/// a click folds it. Returns the header's rect and whether the section is open.
-fn sidebar_section_header(app: &mut LccApp, ui: &mut egui::Ui, id: &str, title: &str) -> (Rect, bool) {
-    let t = Tokens::get(ui.ctx());
-    let title = crate::i18n::tr(title);
-    if let Some(s) = crate::look::dense(ui) {
-        return dense_group_header(app, ui, s, id, title);
-    }
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-    register(ui.ctx(), format!("sidebarSection:{id}"), r);
-    let section = crate::sidebar::SidebarSection::from_id(id);
-    if resp.clicked()
-        && let Some(s) = section
-    {
-        app.ui.sidebar.toggle_collapsed(s);
-    }
-    let open = !app.ui.sidebar_section_collapsed(id);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
-    let text = ui.painter().text(pos2(r.left() + 18.0, r.center().y), Align2::LEFT_CENTER, title, t.semibold(13.5), t.text_label);
-    let c = pos2(text.right() + 10.0, r.center().y);
-    let col = if resp.hovered() { t.text } else { t.text_dim };
-    let pts = if open {
-        vec![c + vec2(-4.0, -2.0), c + vec2(4.0, -2.0), c + vec2(0.0, 3.0)]
-    } else {
-        vec![c + vec2(-2.0, -4.0), c + vec2(3.0, 0.0), c + vec2(-2.0, 4.0)]
-    };
-    ui.painter().add(egui::Shape::convex_polygon(pts, col, egui::Stroke::NONE));
-    (r, open)
-}
-
-/// A group's name inside a panel (By Date) in the new look: the fold chevron at the margin as every row has it, then
-/// the group name in bold; a click folds it.
-fn dense_group_header(app: &mut LccApp, ui: &mut egui::Ui, s: &'static crate::look::Style, id: &str, title: &str) -> (Rect, bool) {
-    use crate::look::Draw;
-    let g = &s.grid;
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), g.list_row + g.step), Sense::click());
-    register(ui.ctx(), format!("sidebarSection:{id}"), r);
-    if resp.clicked()
-        && let Some(section) = crate::sidebar::SidebarSection::from_id(id)
-    {
-        app.ui.sidebar.toggle_collapsed(section);
-    }
-    let open = !app.ui.sidebar_section_collapsed(id);
-    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
-    let edge = r.right().min(visible_right(ui));
-    let d = Draw::of(ui);
-    let y = r.center().y + g.step / 2.0;
-    d.icon(
-        pos2(r.left() + g.margin + g.tick / 2.0, y),
-        g.tick,
-        if open { Icon::ChevronDown } else { Icon::ChevronRight },
-        if resp.hovered() { s.ink } else { s.icon },
-    );
-    let room = Rect::from_min_max(pos2(r.left() + g.margin + g.tick + g.step, r.top()), pos2(edge - g.margin, r.bottom()));
-    d.text(room, egui::Align::Min, y, crate::look::parts::Text { strong: true, ..d.body() }, title);
-    (r, open)
-}
-
 /// Classic's Local panel: the folders on disk, shown in place without being imported, under a line saying so.
 pub(crate) fn local_body(app: &mut LccApp, ui: &mut egui::Ui) {
     let Some(now) = local_now(app, ui) else { return };

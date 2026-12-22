@@ -674,16 +674,27 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
             })
             .collect(),
         "Sidebar Sections" => {
-            // one checkable item per section, in the order the sidebar lists them
-            let layout = &app.ui.sidebar;
-            let mut v: Vec<MenuNode> = layout
-                .sections()
-                .iter()
-                .filter(|s| s.id.available())
-                .map(|s| item("view.sidebarSection", json!({"section": s.id.id()}), s.id.title(), None, true, Some(!s.hidden)))
+            // the left panels of the module on screen, in the user's order, each checked while shown: the same
+            // `panel.show` the panels' header menu runs, so the two agree
+            let left = crate::module::get(app.ui.module).left_panels();
+            let mut v: Vec<MenuNode> = crate::panels::classic::ordered_all(app, left)
+                .into_iter()
+                .map(|p| {
+                    item(
+                        "panel.show",
+                        json!({"panel": p.key()}),
+                        crate::panels::classic::title(p),
+                        None,
+                        true,
+                        Some(!app.ui.hidden_panels.contains(&p)),
+                    )
+                })
                 .collect();
-            v.push(MenuNode::Separator);
-            v.push(item("view.sidebarReset", Value::Null, "Reset Sidebar Sections", None, !layout.is_default(), None));
+            // the older layout is read only by My Photos' column: its reset is offered where that is drawn
+            if left.contains(&crate::module::PanelId::Sources) && !app.ui.hidden_panels.contains(&crate::module::PanelId::Sources) {
+                v.push(MenuNode::Separator);
+                v.push(item("view.sidebarReset", Value::Null, "Reset Sidebar Sections", None, !app.ui.sidebar.is_default(), None));
+            }
             v
         }
         "Appearance" => {

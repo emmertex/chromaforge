@@ -213,7 +213,11 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, viewport: Rect, side: &[PanelId]
                 if crate::panels::classic::header(app, ui, p, side).1 {
                     tray(ui, |ui| catalog_section(app, ui, total, picks, deleted, true));
                     tray_gap(ui);
-                    tray(ui, |ui| dates_section(app, ui));
+                }
+            }
+            PanelId::Dates => {
+                if crate::panels::classic::header(app, ui, p, side).1 {
+                    tray(ui, |ui| dates_body(app, ui));
                 }
             }
             PanelId::Folders => {
@@ -339,9 +343,8 @@ fn recently_deleted_row(app: &mut LccApp, ui: &mut egui::Ui, deleted: usize) {
     });
 }
 
-fn dates_section(app: &mut LccApp, ui: &mut egui::Ui) {
-    let (_, dates_open) = super::sidebar_section_header(app, ui, "byDate", "By Date");
-    let groups = if dates_open { app.caches.date_groups(&app.session.catalog) } else { Default::default() };
+fn dates_body(app: &mut LccApp, ui: &mut egui::Ui) {
+    let groups = app.caches.date_groups(&app.session.catalog);
     for g in groups.iter() {
         if super::date_row(app, ui, &g.year, &crate::i18n::date_group_label(&g.year, true), g.count, 0.0) {
             for (m, n) in &g.months {
