@@ -38,7 +38,9 @@ pub(super) fn dump(s: &Session) -> Dump {
 
 /// A library with photos 1 to 5 and an album holding 1 and 2, saved; its session.
 pub(super) fn env(tag: &str) -> (lcc_testkit::TempDir, Session) {
-    let dir = lcc_testkit::TempDir::new(&format!("it-{tag}"));
+    // (a folder of its own: tests that run side by side share a process id)
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let dir = lcc_testkit::TempDir::new(&format!("it-{tag}-{}", N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let mut s = Session::new().with_fs();
     s.open_library(&dir, false).unwrap();
     for id in 1..=5 {

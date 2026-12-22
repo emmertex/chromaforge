@@ -33,8 +33,8 @@
 //!
 //! **What `import_active` is.** [`Session::begin_import_run`] gives the one [`ImportRun`] that may be live. While it lives, a
 //! restore, a library switch, a second import and every other command that replaces the library or its catalog are refused
-//! ([`Refused`]); closing the library or quitting is not, and stops the run between two turns (the next turn finds the library
-//! gone: [`Refusal::NotRunning`]). It is held by a guard: it ends when the run is dropped, whichever way that happens, and when
+//! ([`Refused`]); closing the library or quitting is not, and stops the run between two turns (the next turn is refused as
+//! [`Refusal::NotRunning`]: closing a library, like opening one, renews its identity, and a run belongs to one). It is held by a guard: it ends when the run is dropped, whichever way that happens, and when
 //! a library is opened or a torn one is let go, a reopen included.
 
 use std::collections::BTreeSet;
@@ -399,7 +399,7 @@ impl Session {
     }
 
     /// One turn for the ending of an import: `ImportStatus(Complete | Forgotten)` or `ImportDrop`, applied alone and
-    /// checkpointed. When it is not durable no status is written ([`Session::terminal_turn`] module docs).
+    /// checkpointed. When it is not durable no status is written (see the module's account of an ending).
     pub fn terminal_turn(&mut self, run: &ImportRun, host: TurnHost, op: Op) -> TurnOutcome {
         let ending = match &op {
             Op::ImportDrop { .. } => true,
