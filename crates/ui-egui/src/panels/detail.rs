@@ -660,29 +660,57 @@ pub(crate) fn navigate_gesture(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui:
 
     // A notched mouse wheel (line/page units, no modifier) zooms around the pointer, through egui's smoothed wheel
     // delta like Ctrl+wheel (so it glides instead of jumping); trackpads report points and still pan.
-    let wheel_id = egui::Id::new("loupe-wheel-zoom");
-    if notches != 0.0 {
-        ui.data_mut(|d| d.insert_temp(wheel_id, true));
-    }
-    if ui.data(|d| d.get_temp::<bool>(wheel_id)).unwrap_or(false) {
-        let smooth = ui.input(|i| i.smooth_scroll_delta.y);
-        let speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
-        if smooth == 0.0 {
-            ui.data_mut(|d| d.remove_temp::<bool>(wheel_id));
-        } else {
-            factor *= (speed * smooth).exp();
-            delta = egui::Vec2::ZERO;
-        }
-    }
+    wheel_glide(ui, notches != 0.0, ui.input(|i| i.smooth_scroll_delta.y), &mut factor, &mut delta);
     if !factor.is_finite() || factor <= 0.0 || !delta.is_finite() || (factor == 1.0 && delta == egui::Vec2::ZERO) {
         return false;
     }
     let Some(anchor) = anchor.filter(|p| area.contains(*p)) else { return false };
-    let ppp = ui.ctx().pixels_per_point();
+    let (zoom, pan) = zoomed_about(area, img, native, ui.ctx().pixels_per_point(), app.ui.zoom, factor, delta, anchor);
+    let _ = app.run("view.navigate", json!({"zoom": zoom, "pan": pan}));
+    ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+    ui.ctx().request_repaint();
+    true
+}
+
+/// Turn a mouse wheel's notches into zoom: from the frame that has a notch (`notched`) until egui's
+/// smoothed scroll (`smooth`, points) comes to rest, that scroll multiplies `factor` and doesn't pan.
+/// Returns whether such a glide is under way.
+pub(crate) fn wheel_glide(ui: &egui::Ui, notched: bool, smooth: f32, factor: &mut f32, delta: &mut egui::Vec2) -> bool {
+    let wheel_id = egui::Id::new("loupe-wheel-zoom");
+    if notched {
+        ui.data_mut(|d| d.insert_temp(wheel_id, true));
+    }
+    if !ui.data(|d| d.get_temp::<bool>(wheel_id)).unwrap_or(false) {
+        return false;
+    }
+    if smooth == 0.0 {
+        ui.data_mut(|d| d.remove_temp::<bool>(wheel_id));
+        return false;
+    }
+    let speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
+    *factor *= (speed * smooth).exp();
+    *delta = egui::Vec2::ZERO;
+    true
+}
+
+/// The zoom and pan of a photo drawn as `img` in `area` after scaling it by `factor` about `anchor`
+/// and then moving it by `delta`. `zoom` is what it is shown at, kept when `factor` is 1; a scale at
+/// or below the Fit is [`Zoom::Fit`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn zoomed_about(
+    area: Rect,
+    img: Rect,
+    native: [usize; 2],
+    ppp: f32,
+    zoom: Zoom,
+    factor: f32,
+    delta: egui::Vec2,
+    anchor: egui::Pos2,
+) -> (Zoom, (f32, f32)) {
     let aspect = img.width() / img.height().max(1.0);
     let fit = fit_rect(area, aspect, Zoom::Fit, native, ppp, (0.5, 0.5));
     let fit_pct = fit.width() * ppp * 100.0 / native[0].max(1) as f32;
-    let mut zoom = app.ui.zoom;
+    let mut zoom = zoom;
     let size = if factor != 1.0 {
         // Start at the displayed scale (including Fit/Fill and an interrupted click animation).
         let pct = (img.width() * ppp * 100.0 / native[0].max(1) as f32 * factor).clamp(fit_pct.min(crate::state::MAX_ZOOM), crate::state::MAX_ZOOM);
@@ -695,10 +723,7 @@ pub(crate) fn navigate_gesture(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui:
     let point = (anchor - img.min) / img.size();
     let offset = area.center() - anchor - delta;
     let pan = bounded_pan(area, size, (point.x + offset.x / size.x.max(1.0), point.y + offset.y / size.y.max(1.0)));
-    let _ = app.run("view.navigate", json!({"zoom": zoom, "pan": pan}));
-    ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
-    ui.ctx().request_repaint();
-    true
+    (zoom, pan)
 }
 
 /// The largest texture the GPU behind `ctx` takes (egui reports it; 2048 until it does, the
@@ -8465,6 +8490,27 @@ mod wheel_zoom_tests {
         assert_eq!(wheel_notches(&[wheel(egui::MouseWheelUnit::Point, 40.0, m)]), 0.0);
         assert_eq!(wheel_notches(&[wheel(egui::MouseWheelUnit::Line, 1.0, egui::Modifiers::CTRL)]), 0.0);
         assert_eq!(wheel_notches(&[wheel(egui::MouseWheelUnit::Line, f32::NAN, m)]), 0.0);
+    }
+
+    #[test]
+    fn zoomed_about_keeps_the_point_under_the_pointer() {
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0));
+        let native = [4000, 3000];
+        let img = fit_rect(area, 4.0 / 3.0, Zoom::Fit, native, 1.0, (0.5, 0.5));
+        let anchor = pos2(100.0, 75.0);
+        let (zoom, pan) = zoomed_about(area, img, native, 1.0, Zoom::Fit, 5.0, egui::Vec2::ZERO, anchor);
+        assert_eq!(zoom, Zoom::Percent(50.0));
+        let after = fit_rect(area, 4.0 / 3.0, zoom, native, 1.0, pan);
+        let at = |r: Rect| (anchor - r.min) / r.size();
+        assert!((at(after) - at(img)).length() < 1e-3, "{:?} {:?}", at(after), at(img));
+        // back past the Fit
+        let (zoom, pan) = zoomed_about(area, after, native, 1.0, zoom, 0.01, egui::Vec2::ZERO, anchor);
+        assert_eq!((zoom, pan), (Zoom::Fit, (0.5, 0.5)));
+        // a scroll alone pans and keeps the zoom
+        let (zoom, pan) = zoomed_about(area, after, native, 1.0, Zoom::Percent(50.0), 1.0, vec2(-40.0, 0.0), anchor);
+        let moved = fit_rect(area, 4.0 / 3.0, zoom, native, 1.0, pan);
+        assert_eq!(zoom, Zoom::Percent(50.0));
+        assert!((moved.min.x - after.min.x + 40.0).abs() < 1e-2);
     }
 
     #[test]
