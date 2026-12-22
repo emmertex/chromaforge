@@ -3649,6 +3649,8 @@ mod tests_sidecar_owner;
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_source_colour_scan;
 #[cfg(test)]
+mod tests_source_key;
+#[cfg(test)]
 mod tests_source_report;
 #[cfg(test)]
 mod tests_spots;

@@ -976,9 +976,11 @@ pub(crate) fn refresh_jobs_of(s: &mut Session, ids: &[lcc_catalog::PhotoId]) {
 /// One photo's smart preview to build or discard: (photo, its file in the smart previews folder,
 /// how to load the original at preview size, whether the photo can take a preview-fitted look:
 /// vendor raws and DNGs (whose tone can come from their preview); only those proxies go stale when
-/// the fit changes; an older encoding makes any proxy stale).
+/// the fit changes; an older encoding makes any proxy stale), and the photo's file content
+/// ([`crate::media::photo_source_key`]: the original is decoded for that content, so a proxy is never built from a
+/// still-held decode of the file as it was before a Reload).
 #[cfg(not(target_arch = "wasm32"))]
-type SmartJob = (lcc_catalog::PhotoId, std::path::PathBuf, Option<crate::media::SourceRef>, bool);
+type SmartJob = (lcc_catalog::PhotoId, std::path::PathBuf, Option<crate::media::SourceRef>, bool, lcc_preview::Hash128);
 
 /// DNG tone fits also go stale, although DNGs keep their own matrix and Kelvin white-balance scale.
 /// So do preview-only raws: their proxy is the embedded JPEG, read in the colour space the raw
@@ -1063,7 +1065,7 @@ fn smart_run(
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
     }
-    for (id, path, source, look) in jobs {
+    for (id, path, source, look, content) in jobs {
         if state.is_some_and(|(st, _)| st.cancel.load(Ordering::Relaxed)) {
             break;
         }
@@ -1093,7 +1095,7 @@ fn smart_run(
                 // is offline, when it is the only copy — the sync is small next to the decode
                 let r = source
                     .ok_or_else(|| "nothing to build from".to_string())
-                    .and_then(|s| s.load_source())
+                    .and_then(|s| s.load_source_of(Some(content)))
                     .and_then(|src| {
                         let info = src.info_or(Default::default());
                         crate::smart::encode(&src.image, Some(&info))
@@ -1168,7 +1170,7 @@ fn smart(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let path = crate::smart::sharded_file_path(&dir, &ph);
         let source = (!discard).then(|| s.media.source_ref(&ph, crate::media::SourceLevel::Preview));
-        jobs.push((id, path, source, preview_fitted_look(&ph)));
+        jobs.push((id, path, source, preview_fitted_look(&ph), crate::media::photo_source_key(&ph)));
     }
     let custom = s.smart_previews_dir.is_some();
     if background {
@@ -1215,7 +1217,15 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
     let photos: Vec<_> = s.catalog.photos().filter(|p| matches!(p.source, lcc_catalog::Source::File { .. })).collect();
     let jobs: Vec<SmartJob> = photos
         .iter()
-        .map(|p| (p.id, crate::smart::sharded_file_path(&dir, p), Some(s.media.origin_ref(&p.source, max_edge)), preview_fitted_look(p)))
+        .map(|p| {
+            (
+                p.id,
+                crate::smart::sharded_file_path(&dir, p),
+                Some(s.media.origin_ref(&p.source, max_edge)),
+                preview_fitted_look(p),
+                crate::media::photo_source_key(p),
+            )
+        })
         .collect();
     let row = s.activity.start(
         "previews",
@@ -1239,8 +1249,8 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
 fn refresh_stale(dir: &std::path::Path, jobs: Vec<SmartJob>) {
     let stale: Vec<SmartJob> = jobs
         .into_iter()
-        .map(|(id, path, source, look)| (id, crate::smart::existing_file_path(dir, path), source, look))
-        .filter(|(_, path, source, look)| smart_is_stale(path, source.as_ref(), *look))
+        .map(|(id, path, source, look, content)| (id, crate::smart::existing_file_path(dir, path), source, look, content))
+        .filter(|(_, path, source, look, _)| smart_is_stale(path, source.as_ref(), *look))
         .collect();
     if !stale.is_empty() {
         // `custom`: the folder is there already, and must not be recreated if it went away since

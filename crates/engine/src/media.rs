@@ -610,14 +610,16 @@ impl SourceRef {
         }
     }
 
-    pub fn load(&self) -> Result<Arc<Rgb32f>, String> {
-        self.load_source().map(|s| s.image)
+    /// The picture of [`Self::load_source_of`] `content`.
+    pub fn load_of(&self, content: Option<Hash128>) -> Result<Arc<Rgb32f>, String> {
+        self.load_source_of(content).map(|s| s.image)
     }
 
-    /// Decode with no file content named: for a caller that has no photo at hand. Its decode is shared with any other
-    /// content-less decode of the same pixels while one is held, even across a change of the file; a caller that has the
-    /// photo uses [`Self::load_source_of`] with the hash of its [`pixels_key`] (as [`crate::Session::source_now`]
-    /// does).
+    /// Decode with no file content named: for a caller that has no photo at hand (no production caller is such: every
+    /// one names its photo's content, [`photo_source_key`], so none takes a decode of the file as it was). Its decode is
+    /// shared with any other content-less decode of the same pixels while one is held, even across a change of the file;
+    /// a caller that has the photo uses [`Self::load_source_of`] with [`photo_source_key`] (as
+    /// [`crate::Session::source_now`] does).
     pub fn load_source(&self) -> Result<DecodedSource, String> {
         self.load_source_of(None)
     }
@@ -1505,7 +1507,7 @@ impl MediaCache {
     /// its source size or which render asked first (issue #1938). `None` for non-file stills (demo scene, clip).
     pub fn analysis_source(&self, p: &Photo) -> Option<lcc_pipeline::AnalysisSource> {
         let source = self.analysis_source_ref(p)?;
-        let content = Hasher128::new().str(&pixels_key(p)).finish();
+        let content = photo_source_key(p);
         Some(lcc_pipeline::AnalysisSource(Arc::new(move || source.load_source_of(Some(content)).ok().map(|d| d.image))))
     }
 
@@ -2862,6 +2864,14 @@ fn source_key_of(content_key: &str) -> Hash128 {
     Hasher128::new().str(content_key).finish()
 }
 
+/// What a decode of photo `p`'s file is shared under (its [`RenderJob::source_key`]): [`source_key_of`] its
+/// [`pixels_key`]. The one place a caller that has the photo gets the decode's content key (as
+/// [`SourceRef::load_source_of`] takes it), so a job's key, the key [`Session::accept`] checks it against and a
+/// pixel-statistics decode's are one definition (review 6439, F08).
+pub(crate) fn photo_source_key(p: &Photo) -> Hash128 {
+    source_key_of(&pixels_key(p))
+}
+
 /// A kept render's cache key of kind `kind` ("view", "variant"): the photo's pixels, its `settings_hash`, a `shape`
 /// (the crop flag of a view, the edge of a tile), the renderer version, the camera profiles, its sensor maps and its
 /// `terms` ([`KeyTerms::persisted`], mixed in only when not 0: it is kept on disk, so it takes the terms that read the
@@ -3318,7 +3328,7 @@ impl crate::Session {
             on_screen: false,
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            source_key: Some(Hasher128::new().str(&pixels_key(&p)).finish()),
+            source_key: Some(photo_source_key(&p)),
             photo: id,
             level,
             source,
@@ -3390,7 +3400,7 @@ impl crate::Session {
             on_screen: false,
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            source_key: Some(Hasher128::new().str(&pixels_key(&p)).finish()),
+            source_key: Some(photo_source_key(&p)),
             photo: id,
             level,
             source,
@@ -3777,7 +3787,7 @@ impl crate::Session {
             // (a reduced decode above the thumbnail level is a stand-in's: the photo's renders at that level need the
             // whole image)
             && (!src.reduced || r.level == SourceLevel::Thumb)
-            && r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| Hasher128::new().str(&pixels_key(p)).finish() == key))
+            && r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| photo_source_key(p) == key))
             // (not a source decoded with settings the photo no longer has: one decoded for them replaces it)
             && self.rendered_photo_of(r.photo).is_none_or(|p| src.serves(&LoadOptions::for_photo(&p)))
         {
@@ -4101,7 +4111,7 @@ impl crate::Session {
         let p = self.rendered_photo_of(id).ok_or("no such photo")?;
         // (decoded for this photo's file content, as a render job is: a photo reloaded after its file changed never takes
         // a still-held decode of the old file)
-        let r = self.media.source_ref(&p, level).load_source_of(Some(source_key_of(&pixels_key(&p))))?;
+        let r = self.media.source_ref(&p, level).load_source_of(Some(photo_source_key(&p)))?;
         let image = r.image.clone();
         if let Some(info) = &r.info {
             self.learn_from_decode(id, info, r.from_proxy);
@@ -4118,10 +4128,8 @@ impl crate::Session {
     pub(crate) fn sources_now(&mut self, ids: &[PhotoId], level: SourceLevel) -> Vec<(PhotoId, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
         use rayon::prelude::*;
         // each with its photo's file content, as a render job's decode is ([`Self::source_now`])
-        let refs: Vec<(PhotoId, Option<(SourceRef, Hash128)>)> = ids
-            .iter()
-            .map(|&id| (id, self.rendered_photo_of(id).map(|p| (self.media.source_ref(&p, level), source_key_of(&pixels_key(&p))))))
-            .collect();
+        let refs: Vec<(PhotoId, Option<(SourceRef, Hash128)>)> =
+            ids.iter().map(|&id| (id, self.rendered_photo_of(id).map(|p| (self.media.source_ref(&p, level), photo_source_key(&p))))).collect();
         let loaded: Vec<(PhotoId, Result<DecodedSource, String>)> = refs
             .into_par_iter()
             .map(|(id, r)| (id, r.ok_or_else(|| "no such photo".to_string()).and_then(|(r, content)| r.load_source_of(Some(content)))))
@@ -4404,7 +4412,7 @@ mod thumbnail_hash_tests {
             let b = thumb_bucket(edge);
             // Independent original formula: never asks the new hash cache for expected values.
             let settings = p.develop.hash64();
-            let content = Hasher128::new().str(&pixels_key(&p)).finish().0 as u64;
+            let content = content_term(&pixels_key(&p));
             let expected =
                 settings ^ ((b as u64) << 40) ^ ((b as u64) << 20) ^ 1 ^ p.id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ content.rotate_left(17);
             let disk = Hasher128::new()
@@ -4722,6 +4730,57 @@ mod thumbnail_hash_tests {
             let changed = stats(&mut s);
             assert_eq!(decodes.load(Ordering::SeqCst), 2, "{name}: a changed file is decoded again, not taken from the old decode");
             assert!(!Arc::ptr_eq(&held, &changed), "{name}");
+        }
+    }
+
+    /// The content a decode is named for has one definition ([`source_key_of`] of the photo's [`pixels_key`], as
+    /// [`photo_source_key`] says it): the render, thumbnail, variant and face jobs carry it, the pixel-statistics
+    /// decodes and the analysis picture's decode take it, and [`Session::accept`] holds a result to it. Nothing else
+    /// builds it by hand, so a change to it moves every site together (review 6439, F08).
+    #[test]
+    fn every_site_that_names_a_decodes_content_uses_the_one_definition() {
+        let (mut s, probe) = crate::tests_source_key::probe_session();
+        let id = probe.id;
+        for reloaded in [false, true] {
+            if reloaded {
+                crate::tests_source_key::reload(&mut s, id);
+            }
+            let p = (**s.catalog.photo(id).unwrap()).clone();
+            let want = source_key_of(&pixels_key(&p));
+            assert_eq!(photo_source_key(&p), want, "reloaded {reloaded}");
+            assert_eq!(content_term(&pixels_key(&p)), want.0 as u64, "reloaded {reloaded}: the in-memory keys fold its low bits");
+            let settings = (*p.develop).clone();
+            let face = lcc_geom::Rect { x0: 0.4, y0: 0.3, x1: 0.5, y1: 0.45 };
+            let jobs = [
+                ("render_job", s.render_job(id, 64, 64, false, true)),
+                ("thumb_job", s.thumb_job(id, 256)),
+                ("variant_job", s.variant_job(id, &settings, 128)),
+                ("face_job", s.face_job(id, face, 256)),
+            ];
+            for (name, job) in jobs {
+                assert_eq!(job.expect(name).source_key, Some(want), "reloaded {reloaded}: {name}");
+            }
+            // the analysis picture's decode is the one a render of the same content holds
+            let held = s.media.analysis_source_ref(&p).unwrap().load_source_of(Some(want)).unwrap();
+            let before = probe.decodes.load(std::sync::atomic::Ordering::SeqCst);
+            let analysis = s.media.analysis_source(&p).unwrap();
+            assert!((analysis.0)().is_some());
+            assert_eq!(
+                probe.decodes.load(std::sync::atomic::Ordering::SeqCst),
+                before,
+                "reloaded {reloaded}: the analysis decode takes the held one"
+            );
+            drop(held);
+            // accept holds a result to it: the render's own key is taken, any other is not
+            let mut r = s.thumb_job(id, 256).unwrap().run();
+            assert_eq!(r.source_key, Some(want));
+            s.media.forget(id);
+            s.accept(&r);
+            assert!(s.media.has_source(id, r.level), "reloaded {reloaded}: the result of this content is accepted");
+            s.media.forget(id);
+            r.source_key = Some(Hash128(want.0 ^ 1));
+            s.accept(&r);
+            assert!(!s.media.has_source(id, r.level), "reloaded {reloaded}: the result of other content is not");
         }
     }
 

@@ -3685,7 +3685,9 @@ fn render_pair(
     // thread: other photos render on the GPU meanwhile (the turn used to cover
     // the decode and the encode too, so photos side by side took turns at an idle card).
     if needs_source(&job) {
-        let src = job.source.load_source()?;
+        // (for the photo's file content, as every render job's decode is: an export never takes a still-held decode of
+        // the file as it was before a Reload)
+        let src = job.source.load_source_of(job.source_key)?;
         if let Some(hj) = &mut hdr_job {
             hj.source = crate::media::SourceRef::Loaded(Box::new(src.clone()));
         }
@@ -8732,5 +8734,32 @@ mod graphic_limit_tests {
         f.set_len(GRAPHIC_MAX_FILE_BYTES).unwrap_or_else(|e| panic!("{e}"));
         let why = read_graphic(&path.to_string_lossy()).err().unwrap_or_default();
         assert!(!why.contains("MB limit for a graphic"), "{why}");
+    }
+}
+
+#[cfg(test)]
+mod source_key_tests {
+    use super::*;
+    use crate::tests_source_key::{assert_decodes_for_the_photos_content, probe_session};
+
+    /// An export decodes for the photo's file content (review 6439, F05): the decode a render of the same content
+    /// holds is the one it takes, and after a Reload it is never a still-held decode of the file as it was.
+    #[test]
+    fn an_export_decodes_a_photo_for_its_file_content() {
+        let (mut s, probe) = probe_session();
+        let id = probe.id;
+        let o = ExportOptions::default();
+        assert_decodes_for_the_photos_content(
+            "export",
+            &mut s,
+            &probe,
+            |s| match prepare_batch(s, &[id], &o).unwrap().remove(0).work {
+                Work::Render(w) => w.job.source.clone(),
+                _ => panic!("a still photo exports through a render"),
+            },
+            |s| {
+                prepare_batch(s, &[id], &o).unwrap().remove(0).run_until(&|| false).unwrap();
+            },
+        );
     }
 }

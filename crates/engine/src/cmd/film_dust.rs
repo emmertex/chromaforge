@@ -89,7 +89,8 @@ fn read(s: &mut Session, c: &str, id: crate::PhotoId, source: Source) -> Result<
         // the preview-level decode and the facts of that same decode (a plane the size of another
         // level's pixels would not fit)
         let photo = s.catalog.photo(id).cloned().ok_or_else(|| bad(c, "no photo"))?;
-        let decoded = s.media.source_ref(&photo, SourceLevel::Preview).load_source().map_err(|e| bad(c, e))?;
+        let decoded =
+            s.media.source_ref(&photo, SourceLevel::Preview).load_source_of(Some(crate::media::photo_source_key(&photo))).map_err(|e| bad(c, e))?;
         let src = decoded.image.clone();
         let info = decoded.info_or(crate::media::source_info(&photo));
         let mut uncropped = settings.clone();

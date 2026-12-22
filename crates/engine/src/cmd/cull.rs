@@ -1135,7 +1135,7 @@ fn spawn_analyze_batch(
         frames.into_par_iter().for_each_with(tx, |tx, frame| {
             let id = frame.photo.id;
             let stamp = frame.stamp;
-            let result = match frame.source.load() {
+            let result = match frame.source.load_of(Some(crate::media::photo_source_key(&frame.photo))) {
                 Ok(src) => {
                     let er = cached_eye_report(&rendered, eye_dir.as_deref(), &frame.photo);
                     let has_cached_eyes = er.as_ref().is_some_and(|r| !r.eyes.is_empty());
@@ -1822,6 +1822,8 @@ struct StackFrame {
     id: PhotoId,
     stamp: String,
     source: crate::media::SourceRef,
+    /// What the photo's file content is decoded under ([`crate::media::photo_source_key`]), as `stamp` names it.
+    content: lcc_preview::Hash128,
 }
 
 struct StackOutcome {
@@ -1906,7 +1908,7 @@ fn spawn_stack_batch(frames: Vec<StackFrame>, handle: TaskHandle) -> std::result
     let spawned = std::thread::Builder::new().name("cull-stack-bursts".into()).spawn(move || {
         use rayon::prelude::*;
         frames.into_par_iter().for_each_with(tx, |tx, frame| {
-            let result = match frame.source.load() {
+            let result = match frame.source.load_of(Some(frame.content)) {
                 Ok(src) => {
                     let sig = lcc_pipeline::cull::signature(&src);
                     worker_handle.item_done();
@@ -2010,7 +2012,7 @@ impl Session {
                 };
                 let stamp = crate::media::content_key(&photo);
                 let source = self.media.source_ref(&photo, crate::media::SourceLevel::Thumb);
-                frames.push(StackFrame { id, stamp, source });
+                frames.push(StackFrame { id, stamp, source, content: crate::media::photo_source_key(&photo) });
             }
             if frames.is_empty() {
                 continue;
@@ -2335,7 +2337,7 @@ fn frame_signature(frame: &StackFrame, cache: &PreviewCache) -> std::result::Res
             return Ok(sig);
         }
     }
-    let src = frame.source.load()?;
+    let src = frame.source.load_of(Some(frame.content))?;
     let sig = lcc_pipeline::cull::signature(&src);
     if cache.disk().is_some() {
         cache.put_data(key, &sig.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
@@ -2402,7 +2404,7 @@ fn find_similar(s: &mut Session, p: &Value) -> Result<Value> {
         let stamp = crate::media::content_key(photo);
         if !s.signatures.contains_key(&stamp) && keys.insert(stamp.clone()) {
             let source = s.media.source_ref(photo, crate::media::SourceLevel::Thumb);
-            frames.push(StackFrame { id: photo.id, stamp, source });
+            frames.push(StackFrame { id: photo.id, stamp, source, content: crate::media::photo_source_key(photo) });
         }
     }
     if !frames.is_empty() {

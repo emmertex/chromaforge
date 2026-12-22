@@ -739,6 +739,8 @@ pub struct Work {
     pub spot: Spot,
     pub settings: Arc<DevelopSettings>,
     pub source: crate::media::SourceRef,
+    /// What the photo's file content is decoded under ([`crate::media::photo_source_key`]).
+    pub content: lcc_preview::Hash128,
     pub header: lcc_pipeline::SourceInfo,
     pub prompt: String,
     /// What the tool asked for (never inferred from the prompt text).
@@ -770,7 +772,7 @@ pub fn record_name(id: &str) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run(w: &Work, cancel: &AtomicBool, cache: &PatchCache, progress: &dyn Fn(u32, u32)) -> Result<Generated, String> {
     use lcc_genfill::cloud::{Control, Request, generate};
-    let source = w.source.load_source()?;
+    let source = w.source.load_source_of(Some(w.content))?;
     let src = source.image.clone();
     let info = source.info_or(w.header.clone());
     let lim = Limits::for_provider(w.provider);
@@ -1040,6 +1042,7 @@ impl crate::Session {
             spot: spot.clone(),
             settings: p.develop.clone(),
             source: self.media.source_ref_uncached(&p, crate::media::SourceLevel::Full),
+            content: crate::media::photo_source_key(&p),
             header: crate::media::source_info(&p),
             prompt: prompt.trim().to_string(),
             intent,

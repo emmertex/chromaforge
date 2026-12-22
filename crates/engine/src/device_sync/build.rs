@@ -51,6 +51,9 @@ pub(crate) struct Task {
     pub id: PhotoId,
     /// Its original (at the size the largest proxy needs).
     pub source: SourceRef,
+    /// What the photo's file content is decoded under ([`crate::media::photo_source_key`]): a proxy is never made from a
+    /// still-held decode of the file as it was before a Reload.
+    pub content: lcc_preview::Hash128,
     pub thumb: Option<PathBuf>,
     pub smart: Option<PathBuf>,
     /// Whether the photo takes the per-file camera look (a proxy of an older fit is stale).
@@ -365,7 +368,7 @@ fn make(task: &Task) -> (Vec<PathBuf>, Vec<PathBuf>) {
         *max_edge = (*max_edge).min(crate::smart::THUMB.long_edge.unwrap_or(usize::MAX));
     }
     let all: Vec<PathBuf> = thumb.into_iter().chain(smart).cloned().collect();
-    let src = match source.load_source() {
+    let src = match source.load_source_of(Some(task.content)) {
         Ok(s) => s,
         Err(e) => {
             log::info!("sync: no proxy of photo {} for other devices: {e}", task.id.0);
@@ -467,7 +470,7 @@ fn task(s: &mut Session, b: &Builder, id: PhotoId, want: (bool, bool), urgent: b
         }
         r
     };
-    Some(Task { id, source, thumb, smart, look, smart_custom: s.smart_previews_dir.is_some() })
+    Some(Task { id, source, content: crate::media::photo_source_key(&p), thumb, smart, look, smart_custom: s.smart_previews_dir.is_some() })
 }
 
 /// The builder of the open catalogue, started on first use.
@@ -644,7 +647,15 @@ mod tests {
 
     fn demo(id: u64, w: usize, h: usize) -> Task {
         let scene = Box::new(lcc_scenes::demo_library()[0].clone());
-        Task { id: PhotoId(id), source: SourceRef::Demo { scene, max_edge: w.max(h) }, thumb: None, smart: None, look: false, smart_custom: false }
+        Task {
+            id: PhotoId(id),
+            source: SourceRef::Demo { scene, max_edge: w.max(h) },
+            content: lcc_preview::Hash128(0),
+            thumb: None,
+            smart: None,
+            look: false,
+            smart_custom: false,
+        }
     }
 
     /// The builder makes what is missing, leaves what is complete and current (and never looks at a
@@ -764,6 +775,36 @@ mod tests {
         assert!(crate::smart::is_current(&again, false));
         assert!(b.made_thumbs.load(Ordering::Relaxed) > made);
         assert!(activity.list().is_empty());
+        b.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A proxy for other devices is made from a decode of the photo's file content (review 6439, F05): the decode a
+    /// render of the same content holds is the one it takes, and after a Reload a still-held decode of the file as it
+    /// was is not.
+    #[test]
+    fn a_proxy_is_made_from_a_decode_of_the_photos_file_content() {
+        let (mut s, probe) = crate::tests_source_key::probe_session();
+        let dir = temp("content");
+        // (a smart preview: a thumbnail alone is decoded at a smaller size, which no render holds)
+        s.media.smart_dir = Some(dir.join("Smart Previews"));
+        let b = Builder::new(1, Activity::default());
+        let id = probe.id;
+        crate::tests_source_key::assert_decodes_for_the_photos_content(
+            "device sync proxy",
+            &mut s,
+            &probe,
+            |s| task(s, &b, id, (false, true), true).expect("a task for a photo on disk").source,
+            |s| {
+                let t = task(s, &b, id, (false, true), true).expect("a task for a photo on disk");
+                // (made again: the proxy of an earlier call is current and is never decoded for)
+                for target in t.targets() {
+                    let _ = std::fs::remove_file(target);
+                }
+                let (made, failed) = make(&t);
+                assert!(failed.is_empty() && made.len() == 1, "made {made:?}, failed {failed:?}");
+            },
+        );
         b.close();
         let _ = std::fs::remove_dir_all(&dir);
     }

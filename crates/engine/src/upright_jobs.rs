@@ -188,7 +188,8 @@ impl Session {
             let src = self.media.source_ref(&p, SourceLevel::Preview);
             let info = self.source_info(id);
             let basis = lcc_pipeline::upright::analysis_basis(&info, &d);
-            jobs.push((id, mode, basis, src, info, d));
+            // (decoded for the photo's file content, as `upright_now`'s is)
+            jobs.push((id, mode, basis, src, crate::media::photo_source_key(&p), info, d));
         }
         if jobs.is_empty() {
             return;
@@ -208,12 +209,12 @@ impl Session {
         let guard = uj.guard.get_or_insert_with(|| self.activity.start_batch("upright", "Upright", Cancel::Flag(cancel.clone())));
         guard.progress(0, total);
         let spawned = std::thread::Builder::new().name("upright".into()).spawn(move || {
-            for (id, mode, basis, src, info, d) in jobs {
+            for (id, mode, basis, src, content, info, d) in jobs {
                 if cancel.load(Ordering::Relaxed) {
                     let _ = tx.send(Found { id, mode, basis, result: Err("cancelled".into()) });
                     continue;
                 }
-                let result = src.load_source().map(|r| {
+                let result = src.load_source_of(Some(content)).map(|r| {
                     let aux = lcc_pipeline::source_stage::aux_source(&r.image, &info, &d);
                     let a = lcc_pipeline::upright::analyze_source(aux.as_deref().unwrap_or(&r.image), &info, &d);
                     lcc_pipeline::upright::solve(mode, &a)
