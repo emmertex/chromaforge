@@ -107,6 +107,170 @@ fn no_naming_tag_gets_past_metadata_none() {
     }
 }
 
+/// A photo whose every value of a naming tag is a word of its own, so that what a name holds is traced to the field it
+/// came from (and compared with what the exported record holds there).
+fn sentinel_photo() -> lcc_catalog::Photo {
+    let mut p = sample_photo();
+    let m = &mut p.meta;
+    m.title = "Stitle".into();
+    m.headline = "Sheadline".into();
+    m.caption = "Scaption".into();
+    m.description_writer = "Swriter".into();
+    m.category = "Scategory".into();
+    m.alt_text = "Salttext".into();
+    m.extended_description = "Sextended".into();
+    m.copyright = "Scopyright".into();
+    m.creator = "Screator".into();
+    m.contact.job_title = "Sjobtitle".into();
+    m.location = "Ssublocation".into();
+    m.city = "Scity".into();
+    m.state = "Sstate".into();
+    m.country = "Scountry".into();
+    m.keywords = vec!["Skeyword".into()];
+    m.camera = "Scamera".into();
+    m.camera_make = "Smake".into();
+    m.camera_model = "Smodel".into();
+    m.camera_serial = "Sserial".into();
+    m.lens = "Slens".into();
+    p
+}
+
+/// Every metadata choice an export has: the policies, a custom selection of each group alone, of none and of all.
+fn every_metadata_choice() -> Vec<(String, ExportOptions)> {
+    let with = |metadata| ExportOptions { metadata, ..Default::default() };
+    let mut out = vec![("the default".to_string(), ExportOptions::default())];
+    for policy in
+        [MetadataPolicy::All, MetadataPolicy::AllExceptCamera, MetadataPolicy::Copyright, MetadataPolicy::CopyrightContact, MetadataPolicy::None]
+    {
+        out.push((format!("{policy:?}"), with(policy)));
+    }
+    let custom = |groups: &[MetadataGroup]| ExportOptions {
+        metadata: MetadataPolicy::Custom,
+        metadata_fields: MetadataFields::of(groups),
+        ..Default::default()
+    };
+    out.push(("custom, nothing ticked".into(), custom(&[])));
+    out.push(("custom, everything ticked".into(), custom(&MetadataGroup::ALL.map(|(g, _)| g))));
+    for (group, key) in MetadataGroup::ALL {
+        out.push((format!("custom, only {key}"), custom(&[group])));
+    }
+    let hidden = ExportOptions { remove_location: true, ..ExportOptions::default() };
+    out.push(("the default without location".into(), hidden));
+    out
+}
+
+/// The file name's value for every naming tag under every metadata choice is what the exported record holds for it:
+/// the name has the tag's value exactly when the file does, from the field the tag stands for, and a field the choice
+/// leaves out of the file never appears in the name. (The oracle is the record itself, `export_metadata`: a tag mapped
+/// to another tag's field, or left out of the table, is found under the choice that tells the two apart.)
+#[test]
+fn every_naming_tag_has_what_the_exported_record_holds_under_every_metadata_choice() {
+    let s = Session::with_demo();
+    let p = sentinel_photo();
+    // not information a metadata choice leaves out of a file
+    let own = ["name", "num", "seq", "folder", "ext"];
+    let mut checked = 0;
+    let mut non_empty_under_a_restriction = 0;
+    for (case, o) in every_metadata_choice() {
+        let record = crate::export::export_metadata(&p, &s.catalog, &o).unwrap_or_default();
+        let shown = format!("{record:?}");
+        for token in TOKENS.iter().filter(|t| !t.tag.starts_with("{text:")) {
+            for tag in std::iter::once(&token.tag).chain(token.aliases) {
+                let word = tag.trim_start_matches('{').trim_end_matches('}').split(':').next().unwrap_or_default().to_ascii_lowercase();
+                let value = crate::rename::expand_tokens(tag, &p, 1, 3);
+                let expected = match word.as_str() {
+                    w if own.contains(&w) || w == "filename" || w == "n" => value.clone(),
+                    // the formatted values: the photo's own, when the record has the field they come from
+                    "date" => {
+                        if record.capture_time.is_some() {
+                            value.clone()
+                        } else {
+                            String::new()
+                        }
+                    }
+                    "camera" | "serial" => {
+                        if record.make.is_some() || record.model.is_some() {
+                            value.clone()
+                        } else {
+                            String::new()
+                        }
+                    }
+                    "lens" => {
+                        if record.lens_model.is_some() {
+                            value.clone()
+                        } else {
+                            String::new()
+                        }
+                    }
+                    "iso" => {
+                        if record.iso.is_some() {
+                            value.clone()
+                        } else {
+                            String::new()
+                        }
+                    }
+                    "aperture" => {
+                        if record.f_number.is_some() {
+                            value.clone()
+                        } else {
+                            String::new()
+                        }
+                    }
+                    "shutter" => {
+                        if record.exposure_time.is_some() {
+                            value.clone()
+                        } else {
+                            String::new()
+                        }
+                    }
+                    "focal" => {
+                        if record.focal_length.is_some() {
+                            value.clone()
+                        } else {
+                            String::new()
+                        }
+                    }
+                    "rating" => {
+                        if record.rating.is_some() {
+                            value.clone()
+                        } else {
+                            String::new()
+                        }
+                    }
+                    // the text values: the sentinel of the tag's own field, when the record holds that very word
+                    "title"
+                    | "headline"
+                    | "caption"
+                    | "description_writer"
+                    | "category"
+                    | "alt_text"
+                    | "extended_description"
+                    | "copyright"
+                    | "creator"
+                    | "job_title"
+                    | "location"
+                    | "city"
+                    | "state"
+                    | "country"
+                    | "keywords" => {
+                        assert!(value.starts_with('S'), "{case}: {tag} has no sentinel in the fixture: {value:?}");
+                        if shown.contains(&format!("\"{value}\"")) { value.clone() } else { String::new() }
+                    }
+                    other => panic!("{case}: the naming tag {{{other}}} has no oracle here: say which field of the record it stands for"),
+                };
+                let got = name(&o, &s, &p, tag);
+                assert_eq!(got, crate::export::portable_stem(&expected), "{case}: {tag}");
+                checked += 1;
+                if !got.is_empty() && !own.contains(&word.as_str()) && case != "the default" && case != "All" {
+                    non_empty_under_a_restriction += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 600, "every tag, every spelling, every choice: {checked}");
+    assert!(non_empty_under_a_restriction > 50, "the walk finds values kept as well as values left out: {non_empty_under_a_restriction}");
+}
+
 /// The export says which tags it left empty, and a waiting export takes its name again (FX-243): a place marked
 /// private while it waited does not stay in the file name.
 #[test]

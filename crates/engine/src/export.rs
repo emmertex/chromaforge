@@ -3107,74 +3107,128 @@ fn set_location(out: &mut Metadata, m: &lcc_catalog::Meta) {
     out.gps = m.gps.map(|(latitude, longitude)| Gps { latitude, longitude, altitude: None });
 }
 
-/// What `o` lets out of the values naming tags hold: [`export_metadata`] itself, asked about a copy of `p` with
-/// every such value filled in, so a field that comes out empty is one the settings take out (never one the photo
-/// merely lacks). The position and keywords stay the photo's own: a private place and the keyword list's options
-/// decide by them.
-fn name_fields(p: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog, o: &ExportOptions) -> Metadata {
-    let mut probe = p.clone();
-    probe.rating = 1;
-    probe.captured = Some("2000-01-02T03:04:05".into());
-    probe.captured_fallback = None;
-    let m = &mut probe.meta;
-    for field in [
-        &mut m.title,
-        &mut m.headline,
-        &mut m.caption,
-        &mut m.description_writer,
-        &mut m.category,
-        &mut m.alt_text,
-        &mut m.extended_description,
-        &mut m.copyright,
-        &mut m.creator,
-        &mut m.contact.job_title,
-        &mut m.location,
-        &mut m.city,
-        &mut m.state,
-        &mut m.country,
-        &mut m.camera,
-        &mut m.camera_make,
-        &mut m.camera_model,
-        &mut m.lens,
-    ] {
-        *field = "x".into();
-    }
-    (m.iso, m.aperture, m.focal_mm, m.shutter) = (Some(1), Some(1.0), Some(1.0), "1".into());
-    export_metadata(&probe, catalog, o).unwrap_or_default()
+/// What the file name of an export takes of a photo's information: the record the export writes ([`export_metadata`]),
+/// and the same asked of a copy of the photo with every value filled in.
+struct NameRecords {
+    /// What the export writes for the photo itself: the source of the text a naming tag gives.
+    record: Metadata,
+    /// What it writes for a copy of the photo holding every value ([`NameValue::Formatted`]'s `fill`), so that a field
+    /// that comes out empty is one the settings take out, never one the photo merely lacks (the date of a photo with no
+    /// capture time is its import time, as the record has none).
+    probe: Metadata,
 }
 
-/// What naming tag `token` gives in an export's file name when the export decides it, given what it lets out
-/// ([`name_fields`]): nothing for a value it leaves out of the file, and for `{keywords}` the keywords it writes.
-/// `None` leaves the tag to the rename tokens (the photo's own value). (The camera's serial number is never written
-/// into a file; in a name it goes with the camera's make and model.)
-fn name_tag_override(token: &str, kept: &Metadata) -> Option<String> {
-    let there = match token {
-        "date" => kept.capture_time.is_some(),
-        "camera" | "serial" => kept.make.is_some() || kept.model.is_some(),
-        "lens" => kept.lens_model.is_some(),
-        "iso" => kept.iso.is_some(),
-        "aperture" => kept.f_number.is_some(),
-        "shutter" => kept.exposure_time.is_some(),
-        "focal" => kept.focal_length.is_some(),
-        "rating" => kept.rating.is_some(),
-        "title" => kept.title.is_some(),
-        "headline" => kept.headline.is_some(),
-        "caption" => kept.caption.is_some(),
-        "description_writer" => kept.description_writer.is_some(),
-        "category" => kept.category.is_some(),
-        "alt_text" => kept.alt_text.is_some(),
-        "extended_description" => kept.extended_description.is_some(),
-        "copyright" => kept.copyright.is_some(),
-        "creator" => kept.artist.is_some(),
-        "job_title" => !kept.contact.job_title.is_empty(),
-        "location" => kept.sublocation.is_some(),
-        "city" => kept.city.is_some(),
-        "state" => kept.state.is_some(),
-        "country" => kept.country.is_some(),
-        "keywords" => return Some(kept.hierarchical_keywords.join(" ")),
-        _ => return None,
+/// How a naming tag takes its value in an export's file name.
+enum NameValue {
+    /// Nothing a metadata setting can leave out of a file: the file's own name, a number, the folder, the extension,
+    /// a text typed for the export. The rename tokens answer.
+    Own,
+    /// The text the exported record holds for it (empty when the record has none): the name has exactly what the file
+    /// has, from the same field.
+    Text(fn(&Metadata) -> Option<&str>),
+    /// A value the rename tokens format (a date, a shutter speed, the camera's label): the photo's own, when the
+    /// record holds it. `fill` gives the probe copy a value for it, and `held` says whether the probe's record has one.
+    Formatted { fill: fn(&mut lcc_catalog::Photo), held: fn(&Metadata) -> bool },
+    /// The keywords the record writes (the keyword list's options and Remove Person Info decide which).
+    Keywords,
+}
+
+/// One naming tag (and its other spellings) of an export's file name.
+struct NameTag {
+    tokens: &'static [&'static str],
+    value: NameValue,
+}
+
+/// Every naming tag, once: the single table both file names ([`name_tag_override`], [`name_fields`]) and the
+/// exported metadata (through [`NameRecords`]) go by, so a tag can't be given one field in the name and another in the
+/// file. A tag the rename tokens know that isn't here gives nothing (`name_tag_override`), and a test walks the rename
+/// tokens and every metadata choice against it. (The camera's serial number is never written into a file; in a name it
+/// goes with the camera's make and model.)
+const NAME_TAGS: &[NameTag] = &[
+    NameTag { tokens: &["name", "filename", "num", "seq", "n", "folder", "ext", "text", "custom"], value: NameValue::Own },
+    NameTag {
+        tokens: &["date"],
+        value: NameValue::Formatted {
+            fill: |p| {
+                p.captured = Some("2000-01-02T03:04:05".into());
+                p.captured_fallback = None;
+            },
+            held: |m| m.capture_time.is_some(),
+        },
+    },
+    NameTag {
+        tokens: &["camera", "serial"],
+        value: NameValue::Formatted {
+            fill: |p| {
+                for field in [&mut p.meta.camera, &mut p.meta.camera_make, &mut p.meta.camera_model] {
+                    *field = "x".into();
+                }
+            },
+            held: |m| m.make.is_some() || m.model.is_some(),
+        },
+    },
+    NameTag { tokens: &["lens"], value: NameValue::Formatted { fill: |p| p.meta.lens = "x".into(), held: |m| m.lens_model.is_some() } },
+    NameTag { tokens: &["iso"], value: NameValue::Formatted { fill: |p| p.meta.iso = Some(1), held: |m| m.iso.is_some() } },
+    NameTag { tokens: &["aperture"], value: NameValue::Formatted { fill: |p| p.meta.aperture = Some(1.0), held: |m| m.f_number.is_some() } },
+    NameTag { tokens: &["shutter"], value: NameValue::Formatted { fill: |p| p.meta.shutter = "1".into(), held: |m| m.exposure_time.is_some() } },
+    NameTag { tokens: &["focal"], value: NameValue::Formatted { fill: |p| p.meta.focal_mm = Some(1.0), held: |m| m.focal_length.is_some() } },
+    NameTag { tokens: &["rating"], value: NameValue::Formatted { fill: |p| p.rating = 1, held: |m| m.rating.is_some() } },
+    NameTag { tokens: &["title"], value: NameValue::Text(|m| m.title.as_deref()) },
+    NameTag { tokens: &["headline"], value: NameValue::Text(|m| m.headline.as_deref()) },
+    NameTag { tokens: &["caption"], value: NameValue::Text(|m| m.caption.as_deref()) },
+    NameTag { tokens: &["description_writer"], value: NameValue::Text(|m| m.description_writer.as_deref()) },
+    NameTag { tokens: &["category"], value: NameValue::Text(|m| m.category.as_deref()) },
+    NameTag { tokens: &["alt_text"], value: NameValue::Text(|m| m.alt_text.as_deref()) },
+    NameTag { tokens: &["extended_description"], value: NameValue::Text(|m| m.extended_description.as_deref()) },
+    NameTag { tokens: &["copyright"], value: NameValue::Text(|m| m.copyright.as_deref()) },
+    NameTag { tokens: &["creator"], value: NameValue::Text(|m| m.artist.as_deref()) },
+    NameTag { tokens: &["job_title"], value: NameValue::Text(|m| Some(m.contact.job_title.as_str()).filter(|s| !s.is_empty())) },
+    NameTag { tokens: &["location"], value: NameValue::Text(|m| m.sublocation.as_deref()) },
+    NameTag { tokens: &["city"], value: NameValue::Text(|m| m.city.as_deref()) },
+    NameTag { tokens: &["state"], value: NameValue::Text(|m| m.state.as_deref()) },
+    NameTag { tokens: &["country"], value: NameValue::Text(|m| m.country.as_deref()) },
+    NameTag { tokens: &["keywords"], value: NameValue::Keywords },
+];
+
+/// What `o` lets out of the values naming tags hold: [`export_metadata`] itself, for the photo and for a copy of it with
+/// every value a [`NameValue::Formatted`] tag formats filled in. The position and keywords stay the photo's own: a
+/// private place and the keyword list's options decide by them.
+fn name_fields(p: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog, o: &ExportOptions) -> NameRecords {
+    let mut probe = p.clone();
+    for tag in NAME_TAGS {
+        if let NameValue::Formatted { fill, .. } = &tag.value {
+            fill(&mut probe);
+        }
+    }
+    NameRecords { record: export_metadata(p, catalog, o).unwrap_or_default(), probe: export_metadata(&probe, catalog, o).unwrap_or_default() }
+}
+
+/// Whether the rename tokens give `token` a value of their own (the photo's), rather than leaving it as typed.
+fn rename_gives_a_value(token: &str) -> bool {
+    let tag = format!("{{{token}}}");
+    crate::rename::expand_tokens(&tag, &crate::rename::sample_photo(), 1, 1) != tag
+}
+
+/// What naming tag `token` gives in an export's file name when the export decides it: what the exported record holds
+/// ([`NAME_TAGS`]), so nothing for a value the export leaves out of the file. `None` leaves the tag to the rename tokens
+/// (the photo's own value): for the tags that aren't information about the photo, and for a tag nothing knows, which
+/// stays as typed. A tag the rename tokens know but the table doesn't gives nothing: a new rename token can't put the
+/// photo's value into a name before it is given its field.
+fn name_tag_override(token: &str, kept: &NameRecords) -> Option<String> {
+    name_tag_in(NAME_TAGS, token, kept)
+}
+
+/// [`name_tag_override`] by `table` (a test's table can lack a tag the rename tokens know).
+fn name_tag_in(table: &[NameTag], token: &str, kept: &NameRecords) -> Option<String> {
+    let Some(tag) = table.iter().find(|t| t.tokens.contains(&token)) else {
+        return rename_gives_a_value(token).then(String::new);
     };
-    (!there).then(String::new)
+    match &tag.value {
+        NameValue::Own => None,
+        NameValue::Text(get) => Some(get(&kept.record).unwrap_or_default().to_string()),
+        NameValue::Formatted { held, .. } => (!held(&kept.probe)).then(String::new),
+        NameValue::Keywords => Some(kept.record.hierarchical_keywords.join(" ")),
+    }
 }
 
 /// The metadata to embed for `photo` under `o.metadata` / `o.remove_location`. `None` = embed nothing.
@@ -6211,6 +6265,43 @@ mod tests {
     use super::*;
     use lcc_catalog::Catalog;
     use serde_json::json;
+
+    /// The tokens of the rename language, with their spellings and the export's own: each is in the table the file name
+    /// is made by, and the table has nothing else.
+    #[test]
+    fn the_naming_table_lists_every_rename_token_and_nothing_else() {
+        let rename = crate::rename::TemplateKind::Export.tokens();
+        let mut wanted: Vec<String> = Vec::new();
+        for t in &rename {
+            for tag in std::iter::once(&t.tag).chain(t.aliases) {
+                let name = tag.trim_start_matches('{').trim_end_matches('}').split(':').next().unwrap_or_default().trim().to_ascii_lowercase();
+                if !wanted.contains(&name) {
+                    wanted.push(name);
+                }
+            }
+        }
+        let listed: Vec<&str> = NAME_TAGS.iter().flat_map(|t| t.tokens.iter().copied()).collect();
+        for name in &wanted {
+            assert_eq!(listed.iter().filter(|l| *l == name).count(), 1, "{{{name}}} is in the naming table once");
+        }
+        for name in &listed {
+            assert!(wanted.iter().any(|w| w == name), "{{{name}}} is a token of the rename language");
+        }
+    }
+
+    /// A tag the rename tokens give the photo's value to that the table doesn't list gives nothing, whatever the export
+    /// leaves out; a tag nothing knows stays as typed, and a listed one answers as its entry says.
+    #[test]
+    fn a_naming_tag_missing_from_the_table_gives_nothing() {
+        let records = NameRecords { record: Metadata { title: Some("kept".into()), ..Default::default() }, probe: Metadata::default() };
+        let without_title: Vec<NameTag> = vec![NameTag { tokens: &["name"], value: NameValue::Own }];
+        assert_eq!(name_tag_in(&without_title, "title", &records), Some(String::new()), "known to rename, not to the table: nothing");
+        assert_eq!(name_tag_in(&without_title, "typo", &records), None, "known to no one: left as typed");
+        assert_eq!(name_tag_in(&without_title, "name", &records), None, "not information: the rename token's");
+        assert_eq!(name_tag_override("title", &records), Some("kept".into()), "listed: what the record holds");
+        assert_eq!(name_tag_override("city", &records), Some(String::new()), "listed: the record has none");
+        assert_eq!(name_tag_override("typo", &records), None);
+    }
 
     fn test_image() -> Rgba8 {
         let mut img = Rgba8::new(96, 64);
