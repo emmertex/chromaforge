@@ -1247,6 +1247,18 @@ pub(crate) fn pane_sharp(app: &LccApp, id: PhotoId, pane: u8, view: &crate::regi
     })
 }
 
+/// [`pane_sharp`] for an HDR edit shown in HDR, which draws its pane's HDR window instead of tiles:
+/// whether the newest one asked for has arrived and holds everything `visible` shows.
+pub(crate) fn hdr_pane_sharp(app: &LccApp, id: PhotoId, pane: u8, view: &crate::region::RegionView, img: Rect, visible: Rect) -> bool {
+    let hdr = crate::render::HDR_ZOOMED.saturating_add(pane);
+    !app.renderer.is_pending(Slot::HdrView(hdr))
+        && app
+            .renderer
+            .hdr_view
+            .get(&hdr)
+            .is_some_and(|f| f.photo == id && f.window.is_some_and(|w| covers(view.full, visible_px(view.full, img, visible), w)))
+}
+
 /// Draw the tiles of `view` that are on screen over the whole-frame render: each its own render,
 /// or (in a drag) the newest of its place, or its part of the 1:1 preview. The pane's drag window
 /// goes under them while it shows the current settings, and alone while a slider drags; a drag's

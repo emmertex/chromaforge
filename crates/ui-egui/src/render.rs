@@ -1851,7 +1851,8 @@ impl Renderer {
 
     /// Whether a tile or window render of `pane` is queued or running.
     pub fn pane_pending(&self, pane: u8) -> bool {
-        self.pending.keys().any(|s| matches!(s, Slot::Tile { pane: p, .. } | Slot::Window(p) if *p == pane))
+        let hdr = Slot::HdrView(HDR_ZOOMED.saturating_add(pane));
+        self.pending.keys().any(|s| *s == hdr || matches!(s, Slot::Tile { pane: p, .. } | Slot::Window(p) if *p == pane))
     }
 
     /// Free what zoomed pane `pane` holds: its tiles, its window and their stage cache, and drop
@@ -1865,6 +1866,23 @@ impl Renderer {
         self.pending.remove(&window);
         self.requests.remove(&window);
         self.release(window);
+        self.release_hdr_pane(pane);
+    }
+
+    /// Forget the HDR frames of zoomed pane `pane` and its queued HDR render: nothing shows them
+    /// any more (their textures are handed back by [`Self::hdr_unused_slots`]).
+    fn release_hdr_pane(&mut self, pane: u8) {
+        let view = HDR_ZOOMED.saturating_add(pane);
+        let slot = Slot::HdrView(view);
+        self.pool.reprioritize(|s, p| (*s != slot).then_some(p));
+        self.queue.retain(|q| q.slot != slot);
+        self.pending.remove(&slot);
+        self.requests.remove(&slot);
+        self.hdr_view.remove(&view);
+        self.hdr_kept.remove(&view);
+        self.hdr_view_result.remove(&view);
+        self.hdr_geometry.remove(&view);
+        self.stages.remove(&slot);
     }
 
     /// Tile renders queued or running.

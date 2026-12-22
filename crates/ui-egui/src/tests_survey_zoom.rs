@@ -261,3 +261,112 @@ fn a_cropped_and_rotated_photo_zooms_to_its_own_pixels() {
     assert!((img.width() - native[0] as f32).abs() < 2.0, "{} {native:?}", img.width());
     assert!(h.app.survey_zoom.sharp(ids[0]));
 }
+
+fn widget(h: &Headless, id: &str) -> Option<Rect> {
+    h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r)
+}
+
+fn marked(h: &Headless, ids: &[PhotoId]) -> Vec<bool> {
+    ids.iter().map(|id| widget(h, &format!("surveySoft:{}", id.0)).is_some()).collect()
+}
+
+#[test]
+fn fit_all_shows_only_while_zoomed_and_moves_no_photo() {
+    let (mut h, ids, r) = survey();
+    assert!(widget(&h, "surveyFitAll").is_none());
+    click(&mut h, at(r[0], 0.5, 0.5), false);
+    assert!(widget(&h, "surveyFitAll").is_some());
+    for (i, id) in ids.iter().enumerate().skip(1) {
+        assert_eq!(widget(&h, &format!("cull:{}", id.0)), Some(r[i]), "photo {i} stays where it was");
+    }
+    click(&mut h, at(r[1], 0.5, 0.5), true);
+    let p = widget(&h, "surveyFitAll").unwrap().center();
+    let active = h.app.session.selection.active;
+    click(&mut h, p, false);
+    assert_eq!(views(&h, &ids), [FIT; 4]);
+    assert_eq!(h.app.session.selection.active, active, "the button is not a click on a photo");
+    assert!(widget(&h, "surveyFitAll").is_none());
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(widget(&h, &format!("cull:{}", id.0)), Some(r[i]), "photo {i}");
+    }
+}
+
+#[test]
+fn a_zoomed_photo_is_marked_until_it_is_sharp() {
+    let (mut h, ids, r) = survey();
+    assert_eq!(marked(&h, &ids), [false; 4]);
+    let p = at(r[0], 0.5, 0.5);
+    h.request("ui.click", json!({"x": p.x, "y": p.y, "shift": true}), T);
+    let zoomed_at_once = |h: &Headless| ids.iter().all(|id| h.app.survey_zoom.zoomed(*id));
+    for _ in 0..20 {
+        if zoomed_at_once(&h) {
+            break;
+        }
+        h.step();
+    }
+    assert!(zoomed_at_once(&h));
+    assert!(marked(&h, &ids).contains(&true), "not all four are rendered in the click's own frame");
+    h.settle(T);
+    assert_eq!(marked(&h, &ids), [false; 4]);
+}
+
+#[test]
+fn the_remove_button_stays_in_its_cell_when_zoomed() {
+    let (mut h, ids, r) = survey();
+    click(&mut h, at(r[0], 0.5, 0.5), true);
+    h.request("ui.move", json!({"x": r[0].center().x, "y": r[0].center().y}), T);
+    h.settle(T);
+    let x = widget(&h, &format!("surveyRemove:{}", ids[0].0)).expect("the × button");
+    // (the cells meet half way between two neighbours' middles)
+    let edge = (r[0].center().x + r[1].center().x) / 2.0;
+    assert!(x.right() < edge && x.left() > r[0].left() && x.top() >= r[0].top() - 40.0, "{x:?} {:?} {edge}", r[0]);
+    let p = x.center();
+    click(&mut h, p, false);
+    assert!(!h.app.session.selection.contains(ids[0]));
+    assert_eq!(views(&h, &ids), [FIT; 4], "another group");
+}
+
+#[test]
+fn only_the_active_hdr_photo_is_sharp_on_an_hdr_display() {
+    struct Display;
+    impl crate::HdrOutput for Display {
+        fn headroom(&mut self) -> Option<f32> {
+            Some(4.0)
+        }
+        fn upload(&mut self, slot: u8, _: usize, _: usize, _: &[f32]) -> Result<egui::TextureId, String> {
+            Ok(egui::TextureId::User(1000 + u64::from(slot)))
+        }
+    }
+    let services = Services { png: None, hdr_output: Some(Box::new(Display)), ..Default::default() };
+    let app = LccApp::new(lcc_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    let ids: Vec<PhotoId> = h.app.session.visible_cloned().into_iter().take(3).collect();
+    let raw: Vec<u64> = ids.iter().map(|p| p.0).collect();
+    for id in &raw[..2] {
+        h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id]}}), T);
+        let r = h.request("engine.execute", json!({"command": "develop.hdr", "params": {"enabled": true}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": raw, "active": raw[0]}}), T);
+    h.request("engine.execute", json!({"command": "view.survey"}), T);
+    h.settle(T);
+    assert!(crate::panels::detail::hdr_shown(&h.app));
+    let first = widget(&h, &format!("cull:{}", raw[1])).unwrap();
+    for id in &ids {
+        h.app.survey_zoom.set(*id, View { zoom: Zoom::Percent(100.0), pan: (0.5, 0.5) });
+    }
+    h.settle(T);
+    assert_eq!(marked(&h, &ids), [false, true, false]);
+    assert!(h.app.survey_zoom.sharp(ids[0]) && h.app.survey_zoom.sharp(ids[2]));
+    let pane = |i: u8| crate::render::HDR_ZOOMED + crate::render::PANE_COMPARE + i;
+    assert!(h.app.renderer.hdr_view.contains_key(&pane(0)));
+    assert!(!h.app.renderer.hdr_view.contains_key(&pane(1)));
+
+    // the other HDR photo becomes active: it is sharpened, the first one let go
+    let cell = first.center();
+    click(&mut h, cell, false);
+    assert_eq!(h.app.session.selection.active, Some(ids[1]));
+    assert_eq!(marked(&h, &ids), [true, false, false]);
+    assert!(h.app.renderer.hdr_view.contains_key(&pane(1)));
+    assert!(!h.app.renderer.hdr_view.contains_key(&pane(0)));
+}

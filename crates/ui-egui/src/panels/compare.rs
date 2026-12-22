@@ -277,6 +277,11 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
         zoomed_tiles(app, ui.ctx(), &p, id, pane, photo.develop.hash64(), aspect, native, display, img_area, own_aspect, gesturing, None);
     } else if survey
         && let Slot::Compare(i) = slot
+        && super::survey_zoom::soft_hdr(app, id)
+    {
+        super::survey_zoom::set_soft(app, usize::from(i), id);
+    } else if survey
+        && let Slot::Compare(i) = slot
         && let Some(d) = super::survey_zoom::detail(app, usize::from(i), id)
     {
         let detail = SurveyDetail { d, whole_long: want as f32, slot };
@@ -540,8 +545,14 @@ pub fn show_survey(app: &mut LccApp, ui: &mut egui::Ui) {
         if resp.clicked() {
             app.session.navigating(|s| s.selection.active = Some(*id));
         }
+        // the part of the picture inside its cell: a zoomed one reaches far past it
+        let shown = img.intersect(cell);
+        let shown = if shown.is_positive() { shown } else { cell };
+        if app.survey_zoom.zoomed(*id) && !app.survey_zoom.sharp(*id) {
+            soft_mark(app, ui, *id, shown);
+        }
         if resp.contains_pointer() && photos.len() > 1 {
-            let xr = Rect::from_min_size(pos2(img.right() - 26.0, img.top() + 6.0), vec2(20.0, 20.0));
+            let xr = Rect::from_min_size(pos2(shown.right() - 26.0, shown.top() + 6.0), vec2(20.0, 20.0));
             let xresp = ui.interact(xr, egui::Id::new(("survey-x", id.0)), Sense::click()).on_hover_text(crate::i18n::tr("Remove from survey"));
             crate::widgets::announce(&xresp, crate::i18n::tr("Remove from survey"));
             crate::widgets::register(ui.ctx(), format!("surveyRemove:{}", id.0), xr);
@@ -554,6 +565,9 @@ pub fn show_survey(app: &mut LccApp, ui: &mut egui::Ui) {
         activate_on_right_click(app, &resp, *id);
         crate::widgets::context_menu(&resp, |ui| super::grid::context_menu(app, ui, *id));
     }
+    if app.survey_zoom.any_zoomed() {
+        fit_all_button(app, ui, canvas);
+    }
     let n = photos.len();
     let msg = if app.session.selection.ids.len() > SURVEY_MAX {
         crate::i18n::tr_format!("Showing {n} of {}", app.session.selection.ids.len(), n = n)
@@ -562,6 +576,33 @@ pub fn show_survey(app: &mut LccApp, ui: &mut egui::Ui) {
     };
     if !msg.is_empty() {
         ui.painter().text(pos2(canvas.right() - 16.0, canvas.top() + 10.0), Align2::RIGHT_TOP, msg, t.font(12.0), t.text_dim);
+    }
+}
+
+/// The mark on a zoomed Survey photo that isn't drawn from its own pixels yet, so it isn't taken
+/// for a blurred one.
+fn soft_mark(app: &LccApp, ui: &mut egui::Ui, id: PhotoId, shown: Rect) {
+    let t = Tokens::get(ui.ctx());
+    let text = ui.painter().layout_no_wrap(crate::i18n::tr("Preview").to_string(), t.font(11.0), Color32::from_white_alpha(220));
+    let r = Rect::from_min_size(shown.min + vec2(6.0, 6.0), text.size() + vec2(10.0, 4.0));
+    let why = if super::survey_zoom::soft_hdr(app, id) { "HDR photos are sharp only while active" } else { "Sharp detail is not ready yet" };
+    // (hover only: a click on it is a click on the photo)
+    let resp = ui.interact(r, egui::Id::new(("survey-soft", id.0)), Sense::hover()).on_hover_text(crate::i18n::tr(why));
+    crate::widgets::announce(&resp, crate::i18n::tr(why));
+    register(ui.ctx(), format!("surveySoft:{}", id.0), r);
+    ui.painter().rect_filled(r, 3.0, Color32::from_black_alpha(150));
+    ui.painter().galley(r.min + vec2(5.0, 2.0), text, Color32::from_white_alpha(220));
+}
+
+/// Fit All, over the top margin of Survey: it takes no room, so no photo moves when it comes and
+/// goes.
+fn fit_all_button(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect) {
+    let r = Rect::from_center_size(pos2(canvas.center().x, canvas.top() + 13.0), vec2(72.0, 22.0));
+    let resp = ui.put(r, egui::Button::new(crate::i18n::tr("Fit All"))).on_hover_text(crate::i18n::tr("Show every photo whole again"));
+    register(ui.ctx(), "surveyFitAll".to_string(), r);
+    if resp.clicked() {
+        super::survey_zoom::fit_all(app);
+        ui.ctx().request_repaint();
     }
 }
 
@@ -680,8 +721,10 @@ fn zoomed_tiles(
         && !holding
     {
         // (a window refused or not drawable is not sharp, whatever the reason)
-        let ready =
-            shown_aspect.is_some() && view.as_ref().map_or(wanted_edge.is_none(), |view| super::detail::pane_sharp(app, id, pane, view, img, area));
+        // an HDR edit shown in HDR draws its pane's HDR window in place of tiles
+        let hdr = super::detail::hdr_shown(app) && app.session.catalog.photo(id).is_some_and(|p| p.develop.hdr.enabled);
+        let sharp = if hdr { super::detail::hdr_pane_sharp } else { super::detail::pane_sharp };
+        let ready = shown_aspect.is_some() && view.as_ref().map_or(wanted_edge.is_none(), |view| sharp(app, id, pane, view, img, area));
         // (without its whole frame there is nothing to draw over yet; a failed one is not waited for)
         let waiting = app.renderer.pane_pending(pane) || (shown_aspect.is_none() && app.renderer.is_pending(s.slot));
         super::survey_zoom::set_ready(app, id, ready, waiting);
