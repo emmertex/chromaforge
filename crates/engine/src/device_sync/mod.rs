@@ -32,6 +32,8 @@ pub(crate) mod roll;
 pub mod testing;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_fp;
 mod wire;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
