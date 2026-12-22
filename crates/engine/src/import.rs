@@ -2213,9 +2213,13 @@ impl ImportJob {
     }
 
     /// The number the next file would get for `{seq}`: one above the highest assigned so far.
-    /// `None` while none has been assigned (no rename template, an import that adds in place, or only
-    /// duplicates so far) and once the last representable number is used.
+    /// `None` while none has been assigned (no rename template or one without `{seq}`, an import that
+    /// adds in place, or only duplicates so far) and once the last representable number is used.
     pub(crate) fn rename_next(&self) -> Option<usize> {
+        // (every renamed file counts `seq` up, but only a template with `{seq}` writes it)
+        if !self.opts.rename.as_deref().is_some_and(crate::rename::uses_seq) {
+            return None;
+        }
         self.seq.filter(|n| *n > self.opts.rename_start.max(1))
     }
 

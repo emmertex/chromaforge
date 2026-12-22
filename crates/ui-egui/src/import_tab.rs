@@ -73,6 +73,14 @@ impl ImportSettings {
         ImportSettings { take: "selected".into(), previews: previews.to_string(), preset_name: name.to_string(), opts: settings_only(opts) }
     }
 
+    /// Take over an import preset's settings. What to take stays, and so does the number the last
+    /// import left (a preset carries neither).
+    pub fn apply_preset(&mut self, name: &str, v: &Value) {
+        let (take, rename_start) = (std::mem::take(&mut self.take), self.opts.rename_start);
+        *self = ImportSettings::from_preset(name, v);
+        (self.take, self.opts.rename_start) = (take, rename_start);
+    }
+
     /// What an import preset keeps of these settings (not what to take, nor any file).
     pub fn to_preset(&self) -> Value {
         let mut v = serde_json::to_value(settings_only(self.opts.clone())).unwrap_or_default();
@@ -352,17 +360,27 @@ pub(crate) fn end_without_import(app: &mut LccApp) {
     }
 }
 
+/// Keep what the settings column changed this frame. A changed option drops the preset's name, except
+/// the start number (no preset holds it) and the changes that choosing a preset itself makes.
+fn keep(app: &mut LccApp, mut s: ImportSettings) {
+    let old = &app.ui.settings.import_tab;
+    if s == *old {
+        return;
+    }
+    let mut was = old.opts.clone();
+    was.rename_start = s.opts.rename_start;
+    if s.preset_name == old.preset_name && s.opts != was {
+        s.preset_name.clear();
+    }
+    app.ui.settings.import_tab = s;
+}
+
 /// Apply an import preset to the Import tab's settings (`import.usePreset {name}`).
 pub fn use_preset(app: &mut LccApp, name: &str) -> Result<Value, String> {
     let Some(p) = app.session.import_presets.iter().find(|p| p.name.eq_ignore_ascii_case(name)).cloned() else {
         return Err(format!("no import preset `{name}`"));
     };
-    let take = app.ui.settings.import_tab.take.clone();
-    // (a preset doesn't carry the numbering: the one the last import left stays)
-    let rename_start = app.ui.settings.import_tab.opts.rename_start;
-    app.ui.settings.import_tab = ImportSettings::from_preset(&p.name, &p.settings);
-    app.ui.settings.import_tab.opts.rename_start = rename_start;
-    app.ui.settings.import_tab.take = take;
+    app.ui.settings.import_tab.apply_preset(&p.name, &p.settings);
     Ok(json!({"name": p.name}))
 }
 
@@ -1285,12 +1303,7 @@ fn settings(app: &mut LccApp, ui: &mut egui::Ui) {
         });
         ui.add_space(16.0);
     });
-    if s != app.ui.settings.import_tab {
-        if s.opts != app.ui.settings.import_tab.opts {
-            s.preset_name.clear();
-        }
-        app.ui.settings.import_tab = s;
-    }
+    keep(app, s);
 }
 
 /// The settings in the new look: cards under one title, one label column (`panels::lib_form`), every field on the
@@ -1342,12 +1355,7 @@ fn settings_dense(app: &mut LccApp, ui: &mut egui::Ui) {
         ui.add_space(16.0);
     });
     crate::dialog_frame::set_lib_form(ui.ctx(), was);
-    if s != app.ui.settings.import_tab {
-        if s.opts != app.ui.settings.import_tab.opts {
-            s.preset_name.clear();
-        }
-        app.ui.settings.import_tab = s;
-    }
+    keep(app, s);
 }
 
 /// The import preset's rows in the new look: choose one, or keep the settings as one.
@@ -1399,9 +1407,7 @@ fn preset_dense(app: &mut LccApp, ui: &mut egui::Ui, s: &mut ImportSettings) {
     if let Some(n) = chosen
         && let Some(p) = app.session.import_presets.iter().find(|p| p.name == n)
     {
-        let take = s.take.clone();
-        *s = ImportSettings::from_preset(&p.name, &p.settings);
-        s.take = take;
+        s.apply_preset(&p.name, &p.settings);
     }
 }
 
@@ -1572,9 +1578,7 @@ fn preset_row(app: &mut LccApp, ui: &mut egui::Ui, s: &mut ImportSettings) {
     if let Some(n) = chosen
         && let Some(p) = app.session.import_presets.iter().find(|p| p.name == n)
     {
-        let (take, rename_start) = (s.take.clone(), s.opts.rename_start);
-        *s = ImportSettings::from_preset(&p.name, &p.settings);
-        (s.take, s.opts.rename_start) = (take, rename_start);
+        s.apply_preset(&p.name, &p.settings);
     }
 }
 
