@@ -63,7 +63,7 @@ fn a_start_over_is_refused_for_an_import_that_is_over_damaged_or_already_a_start
     drop(run);
     assert_eq!(i.s.catalog.import(i.id).unwrap().header.kind, ImportKind::StartOver);
     assert_eq!(i.s.begin_start_over(i.id, true).err(), Some(StartOverRefusal::AlreadyStartOver));
-    // and Continue of an import refuses it, typed, as stage 4a made it
+    // and Continue of an import refuses it, typed
     assert_eq!(i.s.continue_import(i.id, continue_source(true), RunOptions::default()).err(), Some(ContinueRefusal::StartOver));
     // a new import is refused while it is unfinished, and names it
     match i.s.begin_import(begin_source(false), RunOptions::default()) {
