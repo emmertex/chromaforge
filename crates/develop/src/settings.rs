@@ -348,6 +348,11 @@ pub enum Process {
     /// 92 %, and its result stays inside the range of the four pixels nearest to the sample, so a hard edge gets no halo.
     /// Masks keep the bilinear sample. See `lcc_pipeline::geometry::WarpFilter`.
     V15,
+    /// The colour noise reduction filters the sensor's noise in merges too: for a file that holds linear RGB and no mosaic (a
+    /// pixel-shift merge, the app's or the camera maker's, an HDR, a panorama) the noise is measured on the merge's own
+    /// full-size samples, with the correlation its making gives it (`lcc_pipeline::sensor_noise::LinearNoise`), and carried
+    /// to the render as V14 carries a mosaic's.
+    V16,
 }
 
 /// How much of the AI-denoised picture to mix in for a Denoise slider fraction `a` (0 to 1) under
@@ -366,13 +371,14 @@ pub fn denoise_weight(process: Process, a: f32) -> f32 {
         | Process::V12
         | Process::V13
         | Process::V14
-        | Process::V15 => 1.0 - (1.0 - a).powi(3),
+        | Process::V15
+        | Process::V16 => 1.0 - (1.0 - a).powi(3),
     }
 }
 
 impl Process {
     /// Every process, oldest first.
-    pub const ALL: [Process; 15] = [
+    pub const ALL: [Process; 16] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -388,8 +394,9 @@ impl Process {
         Process::V13,
         Process::V14,
         Process::V15,
+        Process::V16,
     ];
-    pub const LATEST: Process = Process::V15;
+    pub const LATEST: Process = Process::V16;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -408,6 +415,7 @@ impl Process {
             Process::V13 => ProcessVersion(13),
             Process::V14 => ProcessVersion(14),
             Process::V15 => ProcessVersion(15),
+            Process::V16 => ProcessVersion(16),
         }
     }
 }

@@ -660,6 +660,19 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
             v.push(item("dialog.labelNames", Value::Null, "Edit Label Names…", None, true, None));
             v
         }
+        // Develop's Edit section panels, in their order: each folds or unfolds its section (checked while open) and
+        // shows a hidden one again; no other module has them
+        "Edit Panels" if app.ui.module != crate::module::ModuleId::Develop => Vec::new(),
+        "Edit Panels" => crate::panels::classic::ordered_all(app, crate::module::DEVELOP_EDIT)
+            .into_iter()
+            .filter(|p| crate::panels::edit::section_applies(app, *p))
+            .map(|p| {
+                let id = format!("section.{}", p.key());
+                let open = app.ui.section_open(&p.key()) && !app.ui.hidden_panels.contains(&p);
+                let key = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, &id);
+                item(&id, Value::Null, crate::panels::edit::section_title(p), key, has, Some(open))
+            })
+            .collect(),
         "Sidebar Sections" => {
             // one checkable item per section, in the order the sidebar lists them
             let layout = &app.ui.sidebar;
@@ -1156,9 +1169,9 @@ impl Build<'_> {
 
     /// The items of a submenu shown as `label` in menu `title`, gathering path `menu>path`.
     fn submenu(&mut self, title: &str, label: &str, menu: &str, path: &str) -> Vec<MenuNode> {
-        // Zoom's generated choices (Space Zooms To) and the saved Edit In presets follow their
-        // submenu's commands
-        let after = matches!(path, "Zoom" | "Edit In");
+        // Zoom's generated choices (Space Zooms To), the saved Edit In presets and Develop's Edit section panels
+        // follow their submenu's commands
+        let after = matches!(path, "Zoom" | "Edit In" | "Edit Panels");
         let generated = expanded(self.app, path).unwrap_or_default();
         let mut children = if after { Vec::new() } else { generated.clone() };
         children.push(MenuNode::Separator);

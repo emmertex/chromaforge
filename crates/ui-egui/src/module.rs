@@ -179,6 +179,25 @@ pub enum PanelId {
     Profiles,
 
     Reset,
+
+    // Develop's Edit sections, each a panel of the Edit stack ([`DEVELOP_EDIT`]); the key is the section's id
+    Custom,
+    Light,
+    Primaries,
+    Hsl,
+    Levels,
+    ToneEq,
+    Curve,
+    Mixer,
+    Grading,
+    Detail,
+    Retouch,
+    Optics,
+    LensBlur,
+    Geometry,
+    Effects,
+    Calibration,
+    PluginFilters,
 }
 
 impl PanelId {
@@ -216,8 +235,30 @@ impl PanelId {
             | PanelId::KeywordList
             | PanelId::Metadata
             | PanelId::Profiles
-            | PanelId::Reset => return None,
+            | PanelId::Reset
+            | PanelId::Custom
+            | PanelId::Light
+            | PanelId::Primaries
+            | PanelId::Hsl
+            | PanelId::Levels
+            | PanelId::ToneEq
+            | PanelId::Curve
+            | PanelId::Mixer
+            | PanelId::Grading
+            | PanelId::Detail
+            | PanelId::Retouch
+            | PanelId::Optics
+            | PanelId::LensBlur
+            | PanelId::Geometry
+            | PanelId::Effects
+            | PanelId::Calibration
+            | PanelId::PluginFilters => return None,
         })
+    }
+
+    /// One of Develop's Edit sections, drawn in the Edit stack ([`DEVELOP_EDIT`]) rather than a side column.
+    pub fn is_edit_section(self) -> bool {
+        DEVELOP_EDIT.contains(&self)
     }
 }
 
@@ -441,6 +482,27 @@ pub const LIBRARY_RIGHT: &[PanelId] = &[PanelId::QuickDevelop, PanelId::Keywordi
 pub const DEVELOP_LEFT: &[PanelId] =
     &[PanelId::Navigator, PanelId::Presets, PanelId::Versions, PanelId::History, PanelId::Collections, PanelId::Sources];
 const DEVELOP_RIGHT: &[PanelId] = &[PanelId::Edit, PanelId::Crop, PanelId::Remove, PanelId::RedEye, PanelId::Masking];
+/// The panels of Develop's Edit stack, one per Edit section, in their default order (`panels::edit::SECTIONS`).
+/// The user's order, hidden ones and folds live with the other panels' (`panel.order`, `panel.show`, `panel:<key>`).
+pub const DEVELOP_EDIT: &[PanelId] = &[
+    PanelId::Custom,
+    PanelId::Light,
+    PanelId::Primaries,
+    PanelId::Hsl,
+    PanelId::Levels,
+    PanelId::ToneEq,
+    PanelId::Curve,
+    PanelId::Mixer,
+    PanelId::Grading,
+    PanelId::Detail,
+    PanelId::Retouch,
+    PanelId::Optics,
+    PanelId::LensBlur,
+    PanelId::Geometry,
+    PanelId::Effects,
+    PanelId::Calibration,
+    PanelId::PluginFilters,
+];
 
 pub const LIBRARY_KEYS: &[ModuleKey] = &[
     ("\\", "view.filterBar", "{}"),
@@ -612,6 +674,26 @@ pub fn show_edit_for_section(app: &mut LccApp) -> bool {
     app.ui.hidden_panels.retain(|h| h.right_panel() != Some(RightPanel::Edit));
     true
 }
+/// `section.<id>`: folds or unfolds an Edit section (⌥ / `solo`: opens it alone), from the Edit panel's header,
+/// Window ▸ Edit Panels and ⌘1–9. A section whose panel is hidden is shown again, open. In Library there is no Edit
+/// panel to open a section of: nothing happens.
+pub fn run_section(app: &mut LccApp, id: &str, solo: bool) {
+    if !show_edit_for_section(app) {
+        return;
+    }
+    // an id with no section panel (an older command's) has nothing to fold
+    let Some(p) = PanelId::parse(id).filter(|p| p.is_edit_section()) else { return };
+    let hidden = app.ui.hidden_panels.contains(&p);
+    if solo {
+        app.ui.hidden_panels.retain(|h| *h != p);
+        app.ui.solo_section(id);
+    } else if hidden {
+        app.ui.show_section(id);
+    } else {
+        app.ui.toggle_section(id);
+    }
+}
+
 fn implied(module: ModuleId, view: ViewMode, right: RightPanel) -> ModuleId {
     let editing = right.is_edit_tool() || (right == RightPanel::None && module == ModuleId::Develop);
     if view == ViewMode::Reference || (view == ViewMode::Detail && editing) { ModuleId::Develop } else { ModuleId::Library }
@@ -1113,7 +1195,9 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             Ok(edges_json(app))
         }
         "panel.solo" => {
-            app.ui.single_panel = bool_param(p, "on").unwrap_or(!app.ui.single_panel);
+            // the one Solo Mode, the Edit sections' too (`view.soloSections`): turning it on keeps the one opened last
+            let on = bool_param(p, "on").unwrap_or(!app.ui.single_panel);
+            app.ui.set_single_panel(on);
             Ok(edges_json(app))
         }
         "panel.show" => {
@@ -1145,6 +1229,8 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         "panel.state" => Ok(json!({
             "edges": edges_json(app),
             "rightGroup": right_group(app).iter().map(|p| p.key()).collect::<Vec<_>>(),
+            // Develop's Edit stack: its section panels in the user's order, hidden ones left out
+            "editPanels": crate::panels::classic::ordered(app, DEVELOP_EDIT).iter().map(|p| p.key()).collect::<Vec<_>>(),
             "hidden": app.ui.hidden_panels,
             "layouts": app.ui.layouts,
             "screenMode": app.ui.screen_mode,

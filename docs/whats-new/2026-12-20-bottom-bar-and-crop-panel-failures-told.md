@@ -1,0 +1,2 @@
+### Bottom bar, Keywords, History and Crop: a refused command says so
+- The keys of the bottom bar (views, painter, rating, flag, colour label, Copy and Paste settings, zoom, sort), the Crop panel's keys and the keyword, Versions and History controls now tell you when the app refuses what they ask, once per click, instead of doing nothing. The Copy / Paste Edit Settings key says "Settings pasted" or "Edit settings copied" only when it was done.

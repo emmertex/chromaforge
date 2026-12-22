@@ -1,5 +1,5 @@
 ### Video clips: seeking, surround sound, 4:2:2 HEVC, trimmed and HDR clips
-- Seeking inside the sound of an MPEG-TS clip (.ts, .m2ts, .mts) lands at the time you asked for instead of running ahead of it: playback no longer starts late, and a trimmed export no longer starts with silence.
+- Seeking inside the sound of an MPEG-TS clip (.m2ts, .mts) lands at the time you asked for instead of running ahead of it: playback no longer starts late, and a trimmed export no longer starts with silence.
 - 5.1 and 7.1 AAC and Opus sound plays and exports with the channels where they belong: the centre was heard as the left channel and the bass channel as a surround.
 - HEVC video that cannot be decoded (the 10-bit 4:2:2 and 4:4:4 recordings of some cameras) is marked as not playable when you import it, like the H.264 ones already were, instead of failing at the first frame.
 - Scaled previews and exports of a clip come out at the size you asked for: a clip whose size is not a whole multiple of the target used to be decoded at up to half of it and enlarged afterwards, which looked soft.

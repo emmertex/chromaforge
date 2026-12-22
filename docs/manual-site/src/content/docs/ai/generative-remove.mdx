@@ -9,13 +9,13 @@ import Shot from '../../../components/Shot.astro';
 import NeedsImage from '../../../components/NeedsImage.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<Shot name="ai-remove" menu="the Remove tool in the Develop panels" alt="Remove tool with Fill Selected Mask and Generate into Selected Mask" />
+<Shot name="ai-remove" menu="the Remove tool in the Develop panels" alt="The Remove tool in its Generative mode" />
 
 <Aside type="caution" title="Local or online: your choice">
 With **This computer** (FLUX.2 klein) nothing leaves your computer and nothing is paid for. The online services upload a crop of your photo (never the whole photo or its metadata) to the service you pick; they cost money on your account and some may train on uploads. The consent dialog shows an online service's cost and policy before its first use.
 </Aside>
 
-- **Where**: Edit ▸ **Remove**, the Generative tool (cloud icon). Paint over the area, then choose what happens inside it: **Remove** erases it (leave the text box empty) or follows your text as an instruction ("remove the glare", "make the shirt white"); **Generate** adds what your text says ("add a tree", "add a shadow", "add sun flare"). Either one changes only the area you painted. Or select a mask and click **Generate into Selected Mask**.
+- **Where**: Edit ▸ **Remove**, the Generative tool (cloud icon). Paint over the area, then choose what happens inside it: **Remove** erases it (leave the text box empty) or follows your text as an instruction ("remove the glare", "make the shirt white"); **Generate** adds what your text says ("add a tree", "add a shadow", "add sun flare"). Either one changes only the area you painted. The Remove panel acts only on what you paint in it: it has no button that generates into a mask.
 - **Off until set up**: either download **FLUX.2 klein 4B** in Settings ▸ **AI Models** (about 6.7 GB, once) and check **Enable** under **Settings ▸ Generative Fill ▸ This computer**, or paste an API key per online service in Settings ▸ **Generative Fill** and **Save Key**. The Remove panel offers only what is set up.
 - **This computer (FLUX.2 klein)**: an open model (Apache-2.0) run through ONNX Runtime, on the graphics card when it can. It does all three jobs, needs no key or consent and costs nothing. It is quick with about 8 GB of graphics memory; on the processor alone a fill takes minutes. It works at up to 1024 px per fill, so large areas come out softer, and it is less exact than the online services. The first fill after starting the app loads the model, which takes a little longer.
 - **Online services**: OpenAI (default) and Black Forest Labs do all three jobs (erase, follow your text, add from your text). Stability AI and fal.ai erase only; a text request needs OpenAI or Black Forest Labs. Settings ▸ Generative Fill lists what each is best at, its limits, price per fill, whether it trains on uploads and what marks it adds. Model names live in one table in the source, so a service's newer model is a one-line change.

@@ -92,6 +92,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("ui.dock.reset", "Reset Panel Layout", None, "Window>Panels"),
     // {title, hint?, value?, command, params?, key}: asks for one line of text, then runs `command`
     ("ui.prompt", "Ask for a Name", None, ""),
+    // {id, value}: an interface value (a brush, overlay, Remove or spots slider; `params_doc`), the one command those sliders
+    // run; not document state, so not an Undo step. (Not the control channel's `ui.set` request, which takes a whole state.)
+    ("ui.set", "Set Interface Value", None, ""),
     // re-reads midi.toml, so a controller map can be edited without restarting
     ("midi.reload", "Reload MIDI Map", None, ""),
     ("view.photoGrid", "Photo Grid", None, "View"),
@@ -251,19 +254,20 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("panel.collapseRight", "Show/Hide Right Panel", None, "Window>Panels"),
     // {solo?}: true opens just that section (⌥-click on its header); otherwise opens or closes it
     // Lightroom Classic's ⌘1–⌘9, top to bottom (the fork's Tone Curve, Color Mixer, Color Grading and Transform are
-    // in `menus_fork`; Color, split into those, stays a command for older scripts)
-    ("section.light", "Basic", Some("Cmd+1"), "Window>Edit Sections"),
+    // in `menus_fork`; Color, split into those, stays a command for older scripts). Window ▸ Edit Panels lists them in
+    // Develop, in the panels' order (`menubar::expanded`)
+    ("section.light", "Basic", Some("Cmd+1"), ""),
     ("section.color", "Color", None, ""),
-    ("section.effects", "Effects", Some("Cmd+8"), "Window>Edit Sections"),
-    ("section.detail", "Detail", Some("Cmd+5"), "Window>Edit Sections"),
-    ("section.optics", "Lens Corrections", Some("Cmd+6"), "Window>Edit Sections"),
-    ("section.calibration", "Calibration", Some("Cmd+9"), "Window>Edit Sections"),
-    ("section.retouch", "Retouch", None, "Window>Edit Sections"),
+    ("section.effects", "Effects", Some("Cmd+8"), ""),
+    ("section.detail", "Detail", Some("Cmd+5"), ""),
+    ("section.optics", "Lens Corrections", Some("Cmd+6"), ""),
+    ("section.calibration", "Calibration", Some("Cmd+9"), ""),
+    ("section.retouch", "Retouch", None, ""),
     // {on?}; no params toggles. Opening one Edit section closes the others.
-    ("view.soloSections", "Solo Mode", None, "Window>Edit Sections"),
+    ("view.soloSections", "Solo Mode", None, "Window>Edit Panels"),
     // {on?} (no params toggles) or {section}: Light, Color, Color Grading, Effects, Detail in the
     // Masking panel; opening one folds the others (issue #1305)
-    ("mask.solo", "Solo Mode in Masks", None, "Window>Edit Sections"),
+    ("mask.solo", "Solo Mode in Masks", None, "Window>Edit Panels"),
     ("tool.brush", "Brush", Some("B"), "Window>Tools"),
     ("tool.linear", "Linear Gradient", Some("L"), "Window>Tools"),
     ("tool.radial", "Radial Gradient", Some("R"), "Window>Tools"),
@@ -833,11 +837,42 @@ fn color_mixer_layout(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     crate::panels::edit::drop_hidden_mixer_tool(app);
     app.ui.right = RightPanel::Edit;
     app.ui.view = ViewMode::Detail;
-    if !app.ui.section_open("mixer") {
-        app.ui.toggle_section("mixer");
-    }
+    app.ui.show_section("mixer");
     let tab = if app.ui.flyout_open("pointColor") { "point" } else { "mixer" };
     Ok(json!({"tab": tab, "adjust": app.ui.mixer_adjust, "group": app.ui.mixer_group, "band": app.ui.mixer_mode}))
+}
+
+/// The Edit section `section.<name>` opens: the section of that name, and for the older `section.color` (kept for scripts;
+/// Color is part of the Basic section, which has the id `light`) the one that holds Color, so the command shows something.
+fn edit_section_of(name: &str) -> &str {
+    if name == "color" { "light" } else { name }
+}
+
+/// What the interface commands take, for the command list (`control::all_commands`).
+pub fn params_doc(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "ui.set" => {
+            "{id: ui.brushSize | ui.brushFeather | ui.brushFlow | ui.brushDensity | ui.brushAutoRange | ui.maskOverlayOpacity | ui.spotsThreshold | ui.removeSize | ui.removeFeather | ui.removeOpacity | ui.zoom, value: a number}: moves that interface value (the brush's of the Masking panel, the mask overlay's opacity, Remove's, the zoom in percent), held to its range, as dragging its slider does. Not document state: no Undo step → {id, value: where it is now}"
+        }
+        _ => return None,
+    })
+}
+
+/// `ui.set {id, value}`: puts one interface value (a slider of a panel that is not part of the photo's settings) at `value`,
+/// held to the range its slider has. The same write the sliders make themselves ([`crate::surface::set_ui_value`]), so it can
+/// be driven from a script, MCP or the command palette. No Undo step: nothing a photo's history holds changes.
+fn set_interface_value(app: &mut LccApp, p: &Value) -> Result<Value, String> {
+    let id = p.get("id").and_then(Value::as_str).ok_or("ui.set: missing `id` (an interface value such as ui.brushSize)")?;
+    let known = lcc_surface::targets::target_spec(id).filter(|t| t.kind == lcc_surface::targets::TargetKind::Ui);
+    if known.is_none() {
+        let all: Vec<String> =
+            lcc_surface::targets::all_targets().into_iter().filter(|t| t.kind == lcc_surface::targets::TargetKind::Ui).map(|t| t.id).collect();
+        return Err(format!("ui.set: {id:?} is not an interface value ({})", all.join(", ")));
+    }
+    let value =
+        p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| format!("ui.set: `value` must be a number for {id}"))?;
+    crate::surface::set_ui_value(app, id, value);
+    Ok(json!({"id": id, "value": crate::surface::value(app, id)}))
 }
 
 /// `ui.prompt {title, hint?, value?, command, params?, key}`: the menu-callable way to ask for one
@@ -918,6 +953,9 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
     }
     if id == "ui.prompt" {
         return Some(prompt_command(app, p));
+    }
+    if id == "ui.set" {
+        return Some(set_interface_value(app, p));
     }
     #[cfg(not(target_arch = "wasm32"))]
     if id == lcc_engine::lightroom_publish::COMMAND {
@@ -2370,16 +2408,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             if !UI_COMMANDS.iter().any(|c| c.0 == s) {
                 return Err(format!("{s}: no such Edit section"));
             }
-            let sec = &s["section.".len()..];
-            // in Library there is no Edit panel to open a section of
-            if !crate::module::show_edit_for_section(app) {
-                return Ok(Value::Null);
-            }
-            if solo == Some(true) {
-                app.ui.solo_section(sec);
-            } else {
-                app.ui.toggle_section(sec);
-            }
+            // Color, split into Color Mixer, Color Grading and the rest, is the Basic section's Color part: it opens that
+            crate::module::run_section(app, edit_section_of(&s["section.".len()..]), solo == Some(true));
             Ok(Value::Null)
         }),
         s if s.starts_with("tool.") => {
@@ -2654,7 +2684,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 (Ok(k), Ok(o)) => (k.to_string(), o.to_string()),
                 (Err(e), _) | (_, Err(e)) => return Some(Err(format!("mask.startComponent: {e}"))),
             };
-            if !crate::panels::masking::MASK_KINDS.iter().any(|(k, _)| *k == kind) {
+            if !crate::panels::masking::kind_offered(&kind) {
                 return Some(Err(format!("mask.startComponent: unknown mask kind `{kind}`")));
             }
             if app.session.active_mask.is_none() {

@@ -314,7 +314,6 @@ const WINDOW: &[&str] = &[
     "---",
     "@Modules",
     "@Edit Panels",
-    "@Edit Sections",
     "@Tools",
     "@Sidebar Sections",
     "@Appearance",

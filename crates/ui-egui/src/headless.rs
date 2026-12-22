@@ -681,7 +681,7 @@ mod tests {
         let widgets = |h: &mut Headless| h.request("ui.widgets", json!({}), t).to_string();
         h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);
         h.request("ui.set", json!({"module": "develop", "view": "detail", "right": "edit"}), t);
-        h.app.ui.open_sections = vec!["detail".to_string()];
+        h.app.ui.only_sections_open(&["detail"]);
         h.settle(SETTLE);
         h.step();
         h.step();
@@ -737,7 +737,7 @@ mod tests {
         let jpeg = add(&mut h, 2, "IMG_0002.jpg", "JPEG", MediaKind::Image, None);
         let raw = add(&mut h, 3, "DSC_0003.NEF", "NEF", MediaKind::Raw, None);
         h.request("ui.set", json!({"module": "develop", "view": "detail", "right": "edit"}), t);
-        h.app.ui.open_sections = vec!["detail".to_string()];
+        h.app.ui.only_sections_open(&["detail"]);
         let shown = |h: &mut Headless, id: PhotoId| {
             h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);
             h.settle(SETTLE);
@@ -775,7 +775,7 @@ mod tests {
         p.kind = MediaKind::Image;
         h.app.session.commit("setup", Op::AddPhoto { photo: Box::new(p) }).unwrap();
         h.request("ui.set", json!({"view": "detail"}), t);
-        h.app.ui.open_sections = vec!["detail".to_string()];
+        h.app.ui.only_sections_open(&["detail"]);
         h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);
         h.settle(SETTLE);
         h.step();
@@ -4598,7 +4598,7 @@ mod tests {
         h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
         let r = h.request("engine.execute", json!({"command": "develop.set", "params": {"values": {"grain.amount": 40.0}}}), t);
         assert_eq!(r["ok"], true, "{r}");
-        h.app.ui.open_sections = vec!["effects".to_string()];
+        h.app.ui.only_sections_open(&["effects"]);
         h.settle(SETTLE);
         let amount = |h: &Headless| h.app.session.develop_of(h.app.session.active().unwrap()).unwrap().grain.amount;
         let slider = h.app.widgets.iter().find(|(id, _)| id == "slider:grain.amount").map(|(_, r)| *r).expect("the Grain slider");

@@ -15,11 +15,10 @@ use crate::state::{ViewMode, Zoom};
 use crate::widgets::register;
 
 /// Whether the toolbar shows its Auto Sync switch. In Develop the panel with the sliders carries its own,
-/// so the toolbar's goes while that panel is open.
-pub(crate) fn auto_sync_in_bar(app: &LccApp) -> bool {
-    let develop = app.ui.module == crate::module::ModuleId::Develop;
-    let sliders_open = develop && app.ui.right.is_edit_tool() && crate::module::edge_visible(app, crate::module::Edge::Right);
-    !app.importing() && !sliders_open
+/// so the toolbar's goes only where that switch was drawn in this pass (the rule of the Classic bar, from one source: with
+/// Develop open and no photo there is no panel switch, so this one stays).
+pub(crate) fn auto_sync_in_bar(app: &LccApp, ctx: &egui::Context) -> bool {
+    !app.importing() && !super::right::sync_switch_on_screen(ctx)
 }
 
 /// One key of a group: its registered id, what it shows, its tooltip.
@@ -106,7 +105,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
             *right -= w;
             at(*right, w)
         };
-        if auto_sync_in_bar(app) && bar.width() >= 360.0 {
+        if auto_sync_in_bar(app, ui.ctx()) && bar.width() >= 360.0 {
             let on = app.session.auto_sync;
             let name = crate::i18n::tr("Auto Sync");
             let w = d.wide(name) + g.step + g.switch_w;
@@ -119,10 +118,8 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
             d.switch(sw, on, state);
             d.text(Rect::from_min_max(r.min, pos2(sw.left() - g.step, r.bottom())), egui::Align::Min, cy, d.body(), name);
             let tip = if on { "Auto Sync is on: edits change every selected photo" } else { "Auto Sync is off: edits change the active photo only" };
-            if resp.on_hover_text(crate::i18n::tr(tip)).clicked()
-                && let Err(e) = app.run("develop.autoSync", json!({"on": !on}))
-            {
-                app.toast_error(ui.ctx(), e);
+            if resp.on_hover_text(crate::i18n::tr(tip)).clicked() {
+                app.run_reported(ui.ctx(), "develop.autoSync", json!({"on": !on}));
             }
             right -= g.gutter;
         }
@@ -142,7 +139,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
             )
             .clicked()
             {
-                let _ = app.run("view.autoAdvance", json!({}));
+                app.run_reported(ui.ctx(), "view.autoAdvance", json!({}));
             }
             right -= g.step;
         }
@@ -181,7 +178,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
                     Some("icon:faceBoxes") => "view.faceBoxes",
                     _ => "view.beforeAfter",
                 };
-                let _ = app.run(cmd, json!({}));
+                app.run_reported(ui.ctx(), cmd, json!({}));
             }
             right -= g.gutter;
             let list = 2.0 * g.number_w;
@@ -243,7 +240,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
                 if let Some(i) = group(ui, &d, r, &items, true) {
                     let cmd = ["view.slideshow", "library.next", "library.previous", "photo.rotateRight", "photo.rotateLeft"];
                     if let Some(c) = cmd.get(i) {
-                        let _ = app.run(c, json!({}));
+                        app.run_reported(ui.ctx(), c, json!({}));
                     }
                 }
             }
@@ -262,7 +259,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
             if let Some(i) = group(ui, &d, r, &items, true)
                 && let Some((id, ..)) = VIEW_MODES.get(i)
             {
-                let _ = app.run(&format!("view.{id}"), json!({}));
+                app.run_reported(ui.ctx(), &format!("view.{id}"), json!({}));
             }
             x = r.right() + g.gutter;
             let grid = library_grid(app);
@@ -270,7 +267,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
                 let r = at(x, kh);
                 if key(ui, &d, r, "icon:painter", Mark::Icon(Icon::Brush, "Painter"), "Painter (⌥⌘K)", app.ui.lib.painter.is_some(), true).clicked()
                 {
-                    let _ = app.run("tool.painter", json!({}));
+                    app.run_reported(ui.ctx(), "tool.painter", json!({}));
                 }
                 x = r.right() + g.step;
             }
@@ -296,7 +293,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
             egui::Popup::menu(&resp).show(|ui| {
                 for &(id, _, mode, label) in VIEW_MODES {
                     if ui.selectable_label(app.ui.view == mode, crate::i18n::tr(label)).clicked() {
-                        let _ = app.run(&format!("view.{id}"), json!({}));
+                        app.run_reported(ui.ctx(), &format!("view.{id}"), json!({}));
                         ui.close();
                     }
                 }
@@ -351,7 +348,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
         if let Some(r) = set {
             let mut params = json!({"rating": r});
             super::compare::target_active(app, &mut params);
-            let _ = app.run("photo.rate", params);
+            app.run_reported(ui.ctx(), "photo.rate", params);
         }
         cx = srect.right() + g.gutter;
         if with_flags {
@@ -366,7 +363,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
                 let f = ["none", "pick", "reject"].get(i).copied().unwrap_or("none");
                 let mut params = json!({"flag": f});
                 super::compare::target_active(app, &mut params);
-                let _ = app.run("photo.flag", params);
+                app.run_reported(ui.ctx(), "photo.flag", params);
             }
             cx = r.right() + g.gutter;
         }
@@ -394,17 +391,16 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
             {
                 let mut params = json!({"label": if label == Some(*l) { "none" } else { key }});
                 super::compare::target_active(app, &mut params);
-                let _ = app.run("photo.label", params);
+                app.run_reported(ui.ctx(), "photo.label", params);
             }
         } else if with_flags && with_tail && !library {
             let r = at(cx, copy_w);
             if key(ui, &d, r, "button:copySettings", Mark::Text(copy_text), copy_text, false, active.is_some()).clicked() {
-                let _ = if has_clip { app.run("develop.paste", json!({})) } else { app.run("develop.copy", json!({})) };
-                app.toast(ui.ctx(), crate::i18n::tr(if has_clip { "Settings pasted" } else { "Edit settings copied" }));
+                super::bottombar::copy_or_paste_settings(app, ui.ctx(), has_clip);
             }
             let r = at(r.right() + g.step, kh);
             if key(ui, &d, r, "icon:copyGear", Mark::Icon(Icon::Gear, "Copy Settings…"), "Copy Settings…", false, true).clicked() {
-                let _ = app.run("dialog.copySettings", json!({}));
+                app.run_reported(ui.ctx(), "dialog.copySettings", json!({}));
             }
         }
     });

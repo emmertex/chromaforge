@@ -257,20 +257,9 @@ fn mask_with(app: &LccApp, op: &str) -> Vec<MenuNode> {
     let on = app.session.active_mask.is_some() && app.session.active().is_some();
     choices(
         "mask.startComponent",
-        crate::panels::masking::MASK_KINDS.iter().filter(|(kind, _)| !(*kind == "brush" && op == "intersect")).map(|(kind, label)| {
-            let label = match *kind {
-                "prompt" => "Describe…",
-                "linear" => "Linear Gradient",
-                "radial" => "Radial Gradient",
-                "luminanceRange" => "Luminance Range",
-                "colorRange" => "Color Range",
-                "depthRange" => "Depth Range",
-                "people" => "People…",
-                "concept" => "Remembered…",
-                _ => label,
-            };
-            Choice::new(label, json!({"kind": kind, "op": op}), false).enabled(on).plain()
-        }),
+        crate::panels::masking::offered()
+            .filter(|k| k.intersects || op != "intersect")
+            .map(|k| Choice::new(k.menu, json!({"kind": k.id, "op": op}), false).enabled(on).plain()),
     )
 }
 
@@ -497,7 +486,7 @@ mod tests {
         };
         assert_eq!(components(&a), 1);
 
-        let kinds = crate::panels::masking::MASK_KINDS.len();
+        let kinds = crate::panels::masking::offered().count();
         assert_eq!(rows(&a, "Add to Mask with").len(), kinds);
         assert_eq!(rows(&a, "Subtract from Mask with").len(), kinds);
         assert_eq!(rows(&a, "Intersect Mask with").len(), kinds - 1);
