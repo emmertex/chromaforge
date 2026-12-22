@@ -34,6 +34,20 @@ pub const UNPACKED_MAX: usize = 256 << 20;
 /// a run of big records must not make one of hundreds of MB. A record that is bigger by itself gets a group of its own.
 pub const GROUP_CLOSES_AT: usize = 32 << 20;
 
+/// The two sizes that bound a group: where [`pack_groups_with`] closes a group early, and the most a group may unpack to.
+/// The constants above are the defaults; a test lowers them rather than build a record of 256 MB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackLimits {
+    pub closes_at: usize,
+    pub unpacked_max: usize,
+}
+
+impl Default for PackLimits {
+    fn default() -> Self {
+        PackLimits { closes_at: GROUP_CLOSES_AT, unpacked_max: UNPACKED_MAX }
+    }
+}
+
 /// The compression level.
 const LEVEL: u8 = 6;
 
@@ -85,14 +99,19 @@ fn check_ids(ids: &[PhotoId]) -> Result<(), GroupError> {
 
 /// Packs 1 to [`GROUP_MAX`] records, each of a different photo, into one group (the ids in the order given).
 pub fn pack_group(photos: &[&Photo]) -> Result<BeforeGroup, GroupError> {
-    let ids: Vec<PhotoId> = photos.iter().map(|p| p.id).collect();
-    check_ids(&ids)?;
-    pack_json(ids, &serde_json::to_vec(photos).map_err(|_| GroupError::Unwritable)?)
+    pack_group_with(photos, PackLimits::default())
 }
 
-fn pack_json(ids: Vec<PhotoId>, json: &[u8]) -> Result<BeforeGroup, GroupError> {
+/// [`pack_group`] with other limits.
+pub fn pack_group_with(photos: &[&Photo], limits: PackLimits) -> Result<BeforeGroup, GroupError> {
+    let ids: Vec<PhotoId> = photos.iter().map(|p| p.id).collect();
+    check_ids(&ids)?;
+    pack_json(ids, &serde_json::to_vec(photos).map_err(|_| GroupError::Unwritable)?, limits.unpacked_max)
+}
+
+fn pack_json(ids: Vec<PhotoId>, json: &[u8], unpacked_max: usize) -> Result<BeforeGroup, GroupError> {
     // what is packed can always be unpacked
-    if json.len() > UNPACKED_MAX {
+    if json.len() > unpacked_max {
         return Err(GroupError::TooLarge);
     }
     Ok(BeforeGroup { photos: ids, packed: Packed(compress_to_vec_zlib(json, LEVEL)) })
@@ -102,10 +121,15 @@ fn pack_json(ids: Vec<PhotoId>, json: &[u8]) -> Result<BeforeGroup, GroupError> 
 /// record that would take it past [`GROUP_CLOSES_AT`] bytes. No record: no group. A photo twice in the list is an error
 /// (a photo has one before-image).
 pub fn pack_groups(photos: &[&Photo]) -> Result<Vec<BeforeGroup>, GroupError> {
-    pack_groups_closing_at(photos, GROUP_CLOSES_AT)
+    pack_groups_with(photos, PackLimits::default())
 }
 
-fn pack_groups_closing_at(photos: &[&Photo], closes_at: usize) -> Result<Vec<BeforeGroup>, GroupError> {
+/// [`pack_groups`] with other limits.
+pub fn pack_groups_with(photos: &[&Photo], limits: PackLimits) -> Result<Vec<BeforeGroup>, GroupError> {
+    pack_groups_closing_at(photos, limits.closes_at, limits.unpacked_max)
+}
+
+fn pack_groups_closing_at(photos: &[&Photo], closes_at: usize, unpacked_max: usize) -> Result<Vec<BeforeGroup>, GroupError> {
     let mut seen = std::collections::BTreeSet::new();
     if let Some(twice) = photos.iter().find(|p| !seen.insert(p.id)) {
         return Err(GroupError::DuplicatePhoto(twice.id));
@@ -115,7 +139,7 @@ fn pack_groups_closing_at(photos: &[&Photo], closes_at: usize) -> Result<Vec<Bef
     let mut close = |ids: &mut Vec<PhotoId>, json: &mut Vec<u8>| -> Result<(), GroupError> {
         if !ids.is_empty() {
             json.push(b']');
-            groups.push(pack_json(std::mem::take(ids), &std::mem::take(json))?);
+            groups.push(pack_json(std::mem::take(ids), &std::mem::take(json), unpacked_max)?);
         }
         Ok(())
     };
@@ -361,7 +385,7 @@ mod tests {
         let photos = many(4);
         let refs = refs(&photos);
         let lens = |closes_at: usize| -> Vec<usize> {
-            let groups = pack_groups_closing_at(&refs, closes_at).unwrap();
+            let groups = pack_groups_closing_at(&refs, closes_at, UNPACKED_MAX).unwrap();
             assert_eq!(groups.iter().flat_map(|g| unpack_group(g).unwrap()).collect::<Vec<_>>(), photos, "every record, in order");
             groups.iter().map(|g| g.photos.len()).collect()
         };
@@ -454,9 +478,9 @@ mod tests {
         assert!(g.packed.0.len() < 1 << 20, "it is small packed: {}", g.packed.0.len());
         assert_eq!(unpack_group(&g), Err(GroupError::TooLarge));
         assert_eq!(unpack_group(&BeforeGroup { photos: (1..=50).map(PhotoId).collect(), ..g }), Err(GroupError::TooLarge));
-        assert_eq!(pack_json(vec![PhotoId(1)], &bomb), Err(GroupError::TooLarge), "what could not be unpacked is not packed");
+        assert_eq!(pack_json(vec![PhotoId(1)], &bomb, UNPACKED_MAX), Err(GroupError::TooLarge), "what could not be unpacked is not packed");
         // exactly at the cap (read: and not records)
-        assert!(pack_json(vec![PhotoId(1)], &bomb[1..]).is_ok());
+        assert!(pack_json(vec![PhotoId(1)], &bomb[1..], UNPACKED_MAX).is_ok());
         assert_eq!(unpack_group(&stored(&[1], &bomb[1..])), Err(GroupError::NotRecords));
         // the injected cap is the one used
         assert_eq!(unpack_capped(&stored(&[1], &[b' '; 100]), 99), Err(GroupError::TooLarge));

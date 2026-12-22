@@ -91,7 +91,7 @@ pub enum Refusal {
 }
 
 /// What a catalog left half changed hands over to ([`crate::torn`]).
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Torn {
     /// The chunk (or ending) was durable before the catalog tore, in the follow-ups after it: the store has it.
     pub landed: bool,
@@ -571,7 +571,7 @@ impl Session {
     }
 
     /// (c): the catalog is not whole. The reopen of [`crate::torn`] takes over; the import reads as interrupted.
-    fn handed_to_reopen(&mut self, landed: bool) -> TurnOutcome {
+    pub(crate) fn handed_to_reopen(&mut self, landed: bool) -> TurnOutcome {
         self.chunk_applied = false;
         let reopened = self.reopen_torn_library();
         TurnOutcome::Torn(Torn { landed, reopened })

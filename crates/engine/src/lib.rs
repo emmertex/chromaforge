@@ -102,6 +102,8 @@ pub mod identity;
 pub mod import;
 mod import_move;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod import_run;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod import_turn;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod instance;
