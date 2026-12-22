@@ -90,6 +90,18 @@ pub const RENDER_CACHE_VERSION: u64 = 98;
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
 
+/// The long edge of the `Thumb` source level: the largest of [`THUMB_SIZES`].
+const THUMB_SOURCE_EDGE: usize = THUMB_SIZES[THUMB_SIZES.len() - 1];
+
+/// The long edge of the `Preview` source level (the loupe's 2560 px).
+const PREVIEW_SOURCE_EDGE: usize = 2560;
+
+/// An output this long or shorter is served from the `Thumb` source ([`SourceLevel::for_size`]), which is
+/// [`THUMB_SOURCE_EDGE`] long, so an output of 513..=520 px is upscaled from the 512 px source (a few pixels of slack
+/// past the source; no reason is recorded for the 8). Pinned as it is; to hold it to 512, set this to
+/// [`THUMB_SOURCE_EDGE`] and update `thumb_level_boundaries_are_pinned`.
+const THUMB_UPSCALE_SLACK_EDGE: usize = 520;
+
 /// Face tiles are rendered at a multiple of this many pixels ([`crate::Session::face_job`]): the
 /// tile's size follows the thumbnail slider and the screen's scale, and without steps every size
 /// in between would render (and cache) every face again.
@@ -102,7 +114,7 @@ pub fn face_edge(edge: usize) -> usize {
 }
 
 pub fn thumb_bucket(long_edge: usize) -> usize {
-    THUMB_SIZES.iter().copied().find(|s| *s >= long_edge).unwrap_or(512)
+    THUMB_SIZES.iter().copied().find(|s| *s >= long_edge).unwrap_or(THUMB_SOURCE_EDGE)
 }
 
 /// Memory budgets.
@@ -133,17 +145,19 @@ pub enum SourceLevel {
 impl SourceLevel {
     pub fn max_edge(self) -> usize {
         match self {
-            SourceLevel::Thumb => 512,
-            SourceLevel::Preview => 2560,
+            SourceLevel::Thumb => THUMB_SOURCE_EDGE,
+            SourceLevel::Preview => PREVIEW_SOURCE_EDGE,
             SourceLevel::Full => usize::MAX,
         }
     }
     /// Smallest level that can serve an output of `long_edge` pixels.
     pub fn for_size(long_edge: usize) -> SourceLevel {
-        match long_edge {
-            0..=520 => SourceLevel::Thumb,
-            521..=2560 => SourceLevel::Preview,
-            _ => SourceLevel::Full,
+        if long_edge <= THUMB_UPSCALE_SLACK_EDGE {
+            SourceLevel::Thumb
+        } else if long_edge <= PREVIEW_SOURCE_EDGE {
+            SourceLevel::Preview
+        } else {
+            SourceLevel::Full
         }
     }
 }
@@ -3366,7 +3380,7 @@ impl crate::Session {
     /// see the camera JPEG").
     pub fn quick_view_job(&mut self, id: PhotoId, max_edge: usize, apply_crop: bool) -> Option<QuickJob> {
         let p = self.rendered_photo_of(id)?;
-        let small = self.thumb_job(id, THUMB_SIZES[THUMB_SIZES.len() - 1])?;
+        let small = self.thumb_job(id, THUMB_SOURCE_EDGE)?;
         // (the thumbnail job itself starts with the cached thumbnail, after the sharper embedded preview)
         let mut cached = vec![(self.media.rendered.clone(), Self::view_key(&p, apply_crop))];
         // a 1:1 preview (Build 1:1 Previews) stands in when there is no standard one
@@ -5422,6 +5436,34 @@ mod tests {
         let t = waiting(&g);
         drop(huge);
         assert_eq!(t.join().unwrap(), 1);
+    }
+
+    /// Where each source level starts and stops, with the numbers written out (not the constants): an output up to 520
+    /// px is cut from the 512 px thumbnail source (513..=520 upscaled from it), up to 2560 from the preview.
+    #[test]
+    fn thumb_level_boundaries_are_pinned() {
+        for (edge, level) in [
+            (0, SourceLevel::Thumb),
+            (512, SourceLevel::Thumb),
+            (513, SourceLevel::Thumb),
+            (520, SourceLevel::Thumb),
+            (521, SourceLevel::Preview),
+            (2560, SourceLevel::Preview),
+            (2561, SourceLevel::Full),
+            (usize::MAX, SourceLevel::Full),
+        ] {
+            assert_eq!(SourceLevel::for_size(edge), level, "for_size({edge})");
+        }
+        assert_eq!(SourceLevel::Thumb.max_edge(), 512);
+        assert_eq!(SourceLevel::Preview.max_edge(), 2560);
+        assert_eq!(SourceLevel::Full.max_edge(), usize::MAX);
+        // the thumbnail source is the largest bucket, so the largest bucket serves from it
+        assert_eq!(THUMB_SIZES.last().copied(), Some(SourceLevel::Thumb.max_edge()));
+        for (edge, bucket) in
+            [(0, 128), (128, 128), (129, 256), (256, 256), (257, 384), (384, 384), (385, 512), (512, 512), (513, 512), (usize::MAX, 512)]
+        {
+            assert_eq!(thumb_bucket(edge), bucket, "thumb_bucket({edge})");
+        }
     }
 
     #[test]

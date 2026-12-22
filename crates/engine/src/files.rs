@@ -472,6 +472,17 @@ pub(crate) fn preview_reason(bytes: &[u8], e: lcc_raw::RawError) -> Result<Strin
     }
 }
 
+/// The longest output edge that is demosaiced bilinearly: a thumbnail-sized picture does not show AHD's extra detail and
+/// is cheaper without it. Longer ones (larger exports, 1:1) get AHD. It applies to exports too: a small export of a
+/// raw that is not binned (X-Trans, say) is bilinear while a larger one is AHD.
+const THUMB_DEMOSAIC_MAX_EDGE: usize = 600;
+
+/// The method that develops a mosaic whose picture is `max_edge` long: the one choice the demosaic and the sensor-noise
+/// model's [`lcc_pipeline::sensor_noise::Develop::Demosaic`] must agree on.
+fn demosaic_method_for(max_edge: usize) -> lcc_raw::Method {
+    if max_edge <= THUMB_DEMOSAIC_MAX_EDGE { lcc_raw::Method::Bilinear } else { lcc_raw::Method::Ahd }
+}
+
 /// Sensor clip level (normalised) for highlight reconstruction: [`lcc_raw::SENSOR_CLIP_LEVEL`], the one level the
 /// preview, the export, the denoiser and the merge frames all call clipped.
 pub(crate) const HIGHLIGHT_CLIP: f32 = lcc_raw::SENSOR_CLIP_LEVEL;
@@ -554,8 +565,11 @@ impl CameraColourModel<'_> {
 /// noise, so pushed shadows and dark frames came out magenta (a black frame pushed 4 EV rendered at sRGB (64, 28, 65)
 /// in its darkest 40%, (2, 4, 4) without the clamp). Moving each such colour toward its luminance instead still left
 /// it pink, at (34, 14, 22): any per-pixel rule that treats pixels by the sign of their noise biases the mean.
+///
+/// Each channel goes through `lcc_raster::finite_sample`, the one "finite, else bound" rule for float samples of a
+/// picture: NaN and −∞ are 0, +∞ is the largest finite half float (a blown highlight stays bright, never black).
 fn finite(rgb: [f32; 3]) -> [f32; 3] {
-    rgb.map(|v| if v.is_finite() { v } else { 0.0 })
+    rgb.map(lcc_raster::finite_sample)
 }
 
 /// The white-balanced camera RGB that `model` (white-balanced camera RGB → linear Rec.2020) renders
@@ -1303,6 +1317,8 @@ fn load_bytes_now(
         // (the binning or demosaic, the denoised twin and the sensor's noise read the mosaic; the kept tone's fit runs
         // beside them on its own copy of it)
         let t0 = web_time::Instant::now();
+        // (the demosaic below and the sensor-noise model's `Develop::Demosaic` after it both read this one choice)
+        let method = demosaic_method_for(max_edge);
         let develop_mosaic = || -> Result<_, String> {
             let bin = if options.keep_binned { export_bin_factor(&raw, max_edge) } else { bin_factor(&raw, max_edge) };
             // (binned: block means, and which colours had a clipped sample in each block)
@@ -1314,12 +1330,9 @@ fn load_bytes_now(
             let (img, clip_mask) = match binned {
                 Some((img, mask)) => (img, Some(mask)),
                 None => {
-                    let img = if max_edge <= 600 {
-                        raw.develop(lcc_raw::Method::Bilinear)
-                    } else if gpu_demosaic() {
-                        raw.develop_ahd_with(lcc_gpu::demosaic_ahd)
-                    } else {
-                        raw.develop(lcc_raw::Method::Ahd)
+                    let img = match method {
+                        lcc_raw::Method::Ahd if gpu_demosaic() => raw.develop_ahd_with(lcc_gpu::demosaic_ahd),
+                        m => raw.develop(m),
                     };
                     (img.map_err(|e| e.to_string())?, None)
                 }
@@ -1383,8 +1396,7 @@ fn load_bytes_now(
         let kept_tone = kept_tone.or(kept_beside);
         let develop = match clip_mask.as_ref() {
             Some(_) => lcc_pipeline::sensor_noise::Develop::Binned(factor),
-            None if max_edge <= 600 => lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Bilinear),
-            None => lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Ahd),
+            None => lcc_pipeline::sensor_noise::Develop::Demosaic(method),
         };
         // the samples aren't needed any more (the colour model below reads only the tags)
         let raw_float = matches!(raw.data, lcc_raw::RawData::F32(_));
@@ -3688,7 +3700,43 @@ pub(crate) mod tests {
     #[test]
     fn decoding_keeps_negative_channels_and_zeroes_non_finite_ones() {
         assert_eq!(finite([0.6, 0.05, -0.04]), [0.6, 0.05, -0.04]);
-        assert_eq!(finite([f32::NAN, -0.1, f32::INFINITY]), [0.0, -0.1, 0.0]);
+        // +infinity is the brightest a picture can hold (a blown highlight stays bright), NaN and -infinity are 0
+        assert_eq!(finite([f32::NAN, -0.1, f32::INFINITY]), [0.0, -0.1, lcc_raster::HALF_MAX]);
+        assert_eq!(finite([f32::NEG_INFINITY, f32::INFINITY, 0.0]), [0.0, lcc_raster::HALF_MAX, 0.0]);
+    }
+
+    /// The colour model's finite rule is the shared one (`lcc_raster::finite_sample`), for every kind of value it can
+    /// meet; and a decode's blown highlight (a channel the colour matrix sends to +infinity) is not turned black.
+    #[test]
+    fn colour_model_finite_rule_is_the_shared_one() {
+        for v in [0.0, -0.0, 0.25, -0.1, 1.0, 65504.0, 1e30, f32::MAX, f32::MIN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let got = finite([v, 0.5, v]);
+            let want = lcc_raster::finite_sample(v);
+            assert_eq!(got[0].to_bits(), want.to_bits(), "{v}");
+            assert_eq!(got[2].to_bits(), want.to_bits(), "{v}");
+            assert_eq!(got[1], 0.5);
+        }
+        // (an all-positive matrix: a +infinite channel reaches every output channel as +infinity, a blown highlight)
+        let matrix = lcc_color::Mat3([[0.6, 0.3, 0.1], [0.2, 0.7, 0.1], [0.1, 0.2, 0.7]]);
+        let colour = CameraColourModel { wb: [1.0; 3], matrix, gain: 1.0, tables: None, hue_sat: None };
+        let mut img = Rgb32f::from_fn(2, 1, |x, _| if x == 0 { [f32::INFINITY, 0.5, 0.5] } else { [f32::NAN, 0.5, 0.5] });
+        colour.apply(&mut img);
+        assert_eq!(img.data[0], [lcc_raster::HALF_MAX; 3], "a blown highlight stays the brightest value");
+        assert_eq!(img.data[1], [0.0; 3], "NaN is black");
+    }
+
+    /// Bilinear at and below 600 px, AHD above: pinned at, below and above the boundary, and for the degenerate edges.
+    #[test]
+    fn demosaic_method_follows_the_thumbnail_boundary() {
+        for (edge, method) in [
+            (0, lcc_raw::Method::Bilinear),
+            (599, lcc_raw::Method::Bilinear),
+            (600, lcc_raw::Method::Bilinear),
+            (601, lcc_raw::Method::Ahd),
+            (usize::MAX, lcc_raw::Method::Ahd),
+        ] {
+            assert_eq!(demosaic_method_for(edge), method, "max_edge {edge}");
+        }
     }
 
     /// Dark sensor noise through a saturating camera matrix (a NIKON D780 profile's) averages to a neutral colour: the
