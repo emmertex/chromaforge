@@ -1,0 +1,2 @@
+### Esc closes only the top window
+- With a dialog or window open over another (a dialog over a catalog dialog, the Plug-in Manager over a catalog dialog, and so on), Esc now closes only the one on top, and the next Esc closes the one beneath. Before, one Esc closed both. A question about quitting (such as the backup question) is on top of Settings or any other window, and Esc no longer closes the window behind it.

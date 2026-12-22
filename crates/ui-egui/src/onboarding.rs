@@ -430,6 +430,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             });
         });
     crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|s| s.response.rect));
+    let own_layer = shown.as_ref().map(|s| s.response.layer_id);
     if let Some(s) = shown.as_ref() {
         ctx.memory_mut(|m| m.set_modal_layer(s.response.layer_id));
     }
@@ -438,7 +439,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
     app.onboarding.wizard = Some(w);
 
-    if !popup_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !popup_open && crate::widgets::esc_for(own_layer, crate::widgets::top_modal(ctx)) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         nav = Some("skip");
     }
     if let Some(t) = topic

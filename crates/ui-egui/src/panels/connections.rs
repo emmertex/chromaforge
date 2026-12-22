@@ -172,7 +172,8 @@ fn versions_ui(app: &mut LccApp, ctx: &egui::Context) {
         }
     }
     let Some(mut ask) = RESAVE.with_borrow(|q| q.first().cloned()) else { return };
-    let (mut go, mut open) = (false, !crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx));
+    let (mut go, mut open) =
+        (false, !crate::dialog_frame::esc_closes_in(app.ui.dialog.is_some(), app.text_focus, ctx, egui::Id::new("immich-resave")));
     let shown = egui::Window::new(crate::i18n::tr("Edited Version Saved Again"))
         .id(egui::Id::new("immich-resave"))
         .title_bar(false)
