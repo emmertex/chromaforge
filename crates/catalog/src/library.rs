@@ -1001,7 +1001,7 @@ pub struct IntegrityReport {
     pub stored_photos: u64,
     pub photos: u64,
     pub dangling_refs: usize,
-    /// Records of the store the load could not read (of any kind: photos, collections, stacks, previews), as counted
+    /// Records of the store the load could not read (of any kind: photos, collections, stacks, previews, import journal), as counted
     /// when the library opened. They are left out of what the library shows and kept as they are in the store.
     pub unreadable_records: usize,
 }

@@ -12,6 +12,7 @@ pub mod facets;
 pub mod fault;
 mod finite;
 pub mod folders;
+pub mod imports;
 pub mod incoming;
 mod index;
 pub mod journal;
@@ -71,6 +72,10 @@ use std::sync::Arc;
 pub use dates::{DateRun, GroupBy};
 pub use facets::FacetPick;
 pub use folders::{FolderNode, FolderRecord};
+pub use imports::{
+    AlbumRow, BeforeChunk, BeforeGroup, ChunkNo, ChunkRows, Cursor, ExceptionChunk, ExceptionCounter, ExceptionKind, ExceptionLine, FailKind,
+    ImportBegin, ImportChunk, ImportHeader, ImportId, ImportKind, ImportRecord, ImportRefusal, ImportStatus, Packed, Phase, PhotoRow, StackRow,
+};
 use index::file_path;
 pub use index::{file_name_index_key, folder_index_key, photo_folder_index_key};
 pub use journal::{Journal, LoadReport, PersistStats, SnapshotPolicy, SnapshotTiming};
@@ -112,6 +117,9 @@ pub enum CatalogError {
     /// store, the log, a sidecar or a replica. Nothing was written.
     #[error("the catalog in memory is not whole after an internal error, so it was not saved")]
     Suspect,
+    /// An op of the import journal was refused ([`imports`]); nothing changed.
+    #[error("import journal: {0}")]
+    Import(ImportRefusal),
     /// Written by a newer app version; nothing read or modified.
     #[error("this catalog was written by a newer version of the app ({0}); update the app to open it. The catalog was left unchanged.")]
     Newer(String),
@@ -408,6 +416,28 @@ pub enum Op {
         id: lcc_develop::VignettingMapId,
         withdrawn: bool,
     },
+    /// A streamed import's chunk: its rows, before-images and exceptions, and where the import stands after it. Never
+    /// logged (its chunk's checkpoint writes it) and never an undo step; its inverse is [`Op::ImportUnchunk`]. Format v33.
+    ImportChunk {
+        chunk: Box<ImportChunk>,
+    },
+    /// The inverse of [`Op::ImportChunk`], for a batch's rollback only (`header: None` removes the record the chunk
+    /// created). Never logged. Format v33.
+    ImportUnchunk {
+        import: ImportId,
+        header: Option<Arc<ImportHeader>>,
+        chunk: Option<ChunkNo>,
+    },
+    /// An import's status. `Complete` and `Forgotten` also drop its before-images and exceptions: applied alone, never
+    /// logged, no inverse, refused in a batch. Format v33.
+    ImportStatus {
+        import: ImportId,
+        status: ImportStatus,
+    },
+    /// Removes an import's record: applied alone, never logged, no inverse, refused in a batch. Format v33.
+    ImportDrop {
+        import: ImportId,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -471,6 +501,13 @@ pub struct Catalog {
     /// Whether an apply left the records half changed ([`Catalog::is_suspect`]). Never saved.
     #[serde(skip)]
     suspect: Suspect,
+    /// The journal of streamed imports ([`imports`]; format version 33). Kept in the store's own tables, not in the JSON
+    /// form of a catalog (only a library in a folder has any).
+    #[serde(skip)]
+    imports: BTreeMap<ImportId, Arc<ImportRecord>>,
+    /// The imports found damaged when the library was opened ([`Catalog::import_is_damaged`]). Never saved.
+    #[serde(skip)]
+    damaged_imports: imports::DamagedImports,
 }
 
 /// The two ways a catalog in memory stops being whole ([`Catalog::is_suspect`]). Compares equal whatever it holds, like
@@ -1298,6 +1335,8 @@ impl Catalog {
             | Op::SetBrowsed { .. }
             | Op::SetFolderRecord { .. }
             | Op::SetSavedLocation { .. } => self.changes.broad = self.revision.saturating_add(1),
+            // (the import journal: nothing a filter, tally or sort reads)
+            Op::ImportChunk { .. } | Op::ImportUnchunk { .. } | Op::ImportStatus { .. } | Op::ImportDrop { .. } => {}
             // (no photo matches, counts or sorts by it: only lists of keywords change)
             Op::SetKeyword { .. } => self.changes.keyword_list = self.revision.saturating_add(1),
             // (its reference photo matches the library filter and the smart-collection rule by it; the photos that
@@ -1815,7 +1854,15 @@ impl Catalog {
                 }
                 None => Op::Batch { ops: Vec::new() },
             },
+            Op::ImportChunk { chunk } => self.import_chunk(*chunk)?,
+            Op::ImportUnchunk { import, header, chunk } => self.import_unchunk(import, header, chunk)?,
+            Op::ImportStatus { import, status } => self.import_status(import, status)?,
+            Op::ImportDrop { import } => self.import_drop(import)?,
             Op::Batch { ops } => {
+                // (no inverse could bring back what these drop: refused before anything is applied)
+                if ops.iter().any(Op::ends_an_import) {
+                    return Err(ImportRefusal::EndInBatch.into());
+                }
                 let mut inverses = Vec::with_capacity(ops.len());
                 for op in ops {
                     match self.apply_inner(op) {
@@ -2115,7 +2162,11 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::SetXmpStamp { .. }
         | Op::SetSha1 { .. }
         | Op::AddVignettingMap { .. }
-        | Op::SetVignettingMapState { .. } => false,
+        | Op::SetVignettingMapState { .. }
+        | Op::ImportChunk { .. }
+        | Op::ImportUnchunk { .. }
+        | Op::ImportStatus { .. }
+        | Op::ImportDrop { .. } => false,
     }
 }
 
@@ -2303,6 +2354,8 @@ mod tests_format_version;
 mod tests_id_guards;
 #[cfg(test)]
 mod tests_import_remap;
+#[cfg(test)]
+mod tests_imports;
 #[cfg(test)]
 mod tests_index;
 #[cfg(test)]

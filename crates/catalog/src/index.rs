@@ -87,6 +87,10 @@ impl Indexes {
                 | Op::SetAnalysis { .. }
                 | Op::SetCullReport { .. }
                 | Op::Batch { .. }
+                | Op::ImportChunk { .. }
+                | Op::ImportUnchunk { .. }
+                | Op::ImportStatus { .. }
+                | Op::ImportDrop { .. }
         );
         if !keeps_keywords {
             self.keywords = OnceLock::new();
@@ -113,6 +117,10 @@ impl Indexes {
                 | Op::SetAnalysis { .. }
                 | Op::SetCullReport { .. }
                 | Op::Batch { .. }
+                | Op::ImportChunk { .. }
+                | Op::ImportUnchunk { .. }
+                | Op::ImportStatus { .. }
+                | Op::ImportDrop { .. }
         );
         if !keeps_references {
             self.vignetting_references = OnceLock::new();

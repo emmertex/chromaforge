@@ -82,6 +82,7 @@
 //! | 30 | the colour noise reduction of process V14 filters the sensor's noise, measured once per raw file by its decode and kept with the photo and its virtual copies | `Op::SetSensorNoise`, `Photo.sensor_noise` |
 //! | 31 | what a Nikon body records in its maker note: image number, mechanical shutter count, the serial and lens name it states, and its per-frame settings and readings | `Meta.image_number`, `Meta.mechanical_shutter_count`, `Meta.maker_serial`, `Meta.maker_lens` |
 //! | 32 | a lens correction the camera applies itself (Nikon Z) starts on for photos imported with it, which the record keeps | `EmbeddedLens.on_by_default` |
+//! | 33 | the journal of a streamed import (a catalog import that can stop and go on) | `Op::ImportChunk`, `Op::ImportUnchunk`, `Op::ImportStatus`, `Op::ImportDrop`, `Catalog.imports` (store tables `import_header`, `import_chunk`, `import_before`, `import_exceptions`; not in the JSON form) |
 //!
 //! Rules:
 //! - **Bump [`VERSION`]** (and add a row above) in the change that adds an [`Op`] variant or a
@@ -117,7 +118,7 @@ pub(crate) const FORMAT: &str = "lcc-catalog";
 pub(crate) const V4_FORMAT: &str = "lcc-catalog-db";
 /// The catalog format this build writes (and the newest it reads). See the module docs →
 /// *Format versions*; bump it whenever an [`Op`] variant or a serialized field is added.
-pub const VERSION: u32 = 32;
+pub const VERSION: u32 = 33;
 
 /// When [`Journal::wants_snapshot`] says it's time to compact the log.
 #[derive(Clone, Copy, Debug)]
@@ -901,6 +902,8 @@ impl Journal {
         if catalog.is_suspect() {
             return Err(CatalogError::Suspect);
         }
+        // (the import journal's chunks and endings are written by their own checkpoint, or not at all)
+        ops.iter().try_for_each(Op::check_recordable)?;
         if ops.is_empty() {
             return Ok(());
         }

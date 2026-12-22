@@ -1590,6 +1590,8 @@ impl Session {
     /// itself is refused here, whichever command, task or caller asked ([`Catalog::apply_new`]);
     /// undo, redo and opening a library bring back what was and are not held to that.
     pub fn commit(&mut self, label: &str, op: Op) -> Result<()> {
+        // (an import's chunk or ending is saved by its own checkpoint turn, never as an undo step)
+        op.check_recordable()?;
         // the flat-field maps the edit's settings came with go in first (`vignetting_calibration_io`)
         let mut op = self.with_vignetting_maps(op);
         self.mark_batch(&mut op);
@@ -1762,6 +1764,7 @@ impl Session {
     /// scan, a raw's as-shot white read by a decode, raws rechecked after an update): journaled like any op, but not
     /// an undo step, and it leaves the redo stack alone.
     pub(crate) fn apply_system(&mut self, op: Op) -> Result<()> {
+        op.check_recordable()?;
         let fwd = op.clone();
         self.catalog.apply(op)?;
         self.pending_log.push(fwd);
@@ -1888,6 +1891,7 @@ impl Session {
 
     /// Apply and journal (so it is saved) without an undo step: a change the app made by itself, not the user.
     pub(crate) fn apply_unrecorded(&mut self, op: Op) -> Result<()> {
+        op.check_recordable()?;
         let fwd = op.clone();
         self.catalog.apply(op)?;
         self.pending_log.push(fwd);
