@@ -426,6 +426,11 @@ pub(crate) fn begin(showing: bool) -> View {
     View { s, list, actions }
 }
 
+/// The signer question is up over the Plug-in Manager: the manager answers its Esc (below).
+pub(crate) fn asking(v: &View) -> bool {
+    v.s.ask.is_some()
+}
+
 /// Esc on the open Plug-in Manager: cancels the signer question if up (and says so); otherwise closes the window.
 pub(crate) fn esc_answers(v: &mut View) -> bool {
     v.s.ask.take().is_some()

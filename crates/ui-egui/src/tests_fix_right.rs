@@ -424,7 +424,7 @@ fn the_two_looks_special_sections_do_the_same_things() {
         h.app.ui.visualize_spots = true;
         h.step();
         let ran = click_logging(&mut h, "button:findDust");
-        exec(&mut h, "ui.set", json!({"id": "ui.spotsThreshold", "value": 80.0}));
+        exec(&mut h, "ui.setValue", json!({"id": "ui.spotsThreshold", "value": 80.0}));
         h.step();
         let ran_reset = double_click_label(&mut h, "ui.spotsThreshold");
         seen.push((
@@ -432,7 +432,7 @@ fn the_two_looks_special_sections_do_the_same_things() {
             off,
             visualize,
             ran.iter().filter(|c| c.starts_with("spot.")).cloned().collect::<Vec<_>>(),
-            ran_reset.iter().filter(|c| *c == "ui.set").count() > 0,
+            ran_reset.iter().filter(|c| *c == "ui.setValue").count() > 0,
             h.app.ui.spots_threshold,
         ));
     }
@@ -489,7 +489,7 @@ fn the_remove_sliders_are_the_engines_range_and_defaults() {
     assert_eq!(size.spec.default, def.size * right::REMOVE_SIZE_SCALE);
     assert_eq!((feather.spec.min, feather.spec.max, feather.spec.default), (0.0, 100.0, def.feather));
     assert_eq!((opacity.spec.min, opacity.spec.max, opacity.spec.default), (0.0, 100.0, def.opacity));
-    // the panel's own starting values, and what `ui.set` holds them to
+    // the panel's own starting values, and what `ui.setValue` holds them to
     let ui = crate::state::UiState::default();
     assert!(((size.of_panel)(&ui) - size.spec.default).abs() < 1e-3, "{} vs {}", (size.of_panel)(&ui), size.spec.default);
     assert_eq!((feather.of_panel)(&ui), feather.spec.default);
@@ -501,7 +501,7 @@ fn the_remove_sliders_are_the_engines_range_and_defaults() {
         ("ui.removeFeather", 500.0, 100.0),
         ("ui.removeOpacity", -1.0, 0.0),
     ] {
-        let r = exec(&mut h, "ui.set", json!({"id": id, "value": value}));
+        let r = exec(&mut h, "ui.setValue", json!({"id": id, "value": value}));
         assert!((r["value"].as_f64().expect("a number") - shown).abs() < 1e-6, "{id}: {r}");
     }
     assert_eq!(h.app.ui.remove_size, SPOT_SIZE.0 as f32, "the last value set, held to the range");
@@ -511,7 +511,7 @@ fn the_remove_sliders_are_the_engines_range_and_defaults() {
     assert_eq!((size.key, feather.key, opacity.key), ("size", "feather", "opacity"));
 }
 
-// #66: the Remove sliders and the Threshold are set by `ui.set`, in both looks, and a double click goes back to the default
+// #66: the Remove sliders and the Threshold are set by `ui.setValue`, in both looks, and a double click goes back to the default
 #[test]
 fn the_remove_sliders_are_set_through_ui_set_in_both_looks() {
     for compact in [false, true] {
@@ -521,7 +521,7 @@ fn the_remove_sliders_are_set_through_ui_set_in_both_looks() {
         for (id, set_to, read) in
             [("ui.removeSize", 90.0, 0.0), ("ui.removeFeather", 10.0, 50.0), ("ui.removeOpacity", 20.0, 100.0), ("ui.spotsThreshold", 80.0, 50.0)]
         {
-            exec(&mut h, "ui.set", json!({"id": id, "value": set_to}));
+            exec(&mut h, "ui.setValue", json!({"id": id, "value": set_to}));
             h.step();
             let ran = double_click_label(&mut h, id);
             let now = match id {
@@ -532,7 +532,7 @@ fn the_remove_sliders_are_set_through_ui_set_in_both_looks() {
             };
             let want = if id == "ui.removeSize" { 20.0 } else { read };
             assert!((now - want).abs() < 1e-3, "compact {compact}: {id} went back to {want}, not {now}");
-            assert!(ran.iter().any(|r| r == "ui.set"), "compact {compact}: {id} was set by the `ui.set` command: {ran:?}");
+            assert!(ran.iter().any(|r| r == "ui.setValue"), "compact {compact}: {id} was set by the `ui.setValue` command: {ran:?}");
         }
     }
 }
@@ -546,7 +546,7 @@ fn a_remove_slider_of_a_picked_spot_edits_the_spot_and_the_next_strokes_value() 
     h.step();
     h.step();
     let ran = double_click_label(&mut h, "ui.removeFeather");
-    assert!(ran.iter().any(|r| r == "ui.set") && ran.iter().any(|r| r == "spot.update"), "{ran:?}");
+    assert!(ran.iter().any(|r| r == "ui.setValue") && ran.iter().any(|r| r == "spot.update"), "{ran:?}");
     assert_eq!(develop_of(&h).spots[0].feather, 50.0);
     exec(&mut h, "spot.update", json!({"index": 0, "feather": 20.0}));
     h.step();
