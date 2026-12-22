@@ -3024,28 +3024,48 @@ fn a_watermark_graphic_that_changes_during_a_batch_is_still_drawn() {
 fn a_lossy_dng_gives_the_crop_the_size_asked_for() {
     use crate::export::{DngCompression, Resize};
     let (mut s, id, _dir) = library_of_one_file("Shot.dng", &synthetic_dng_with(None, Default::default()), "export-lossy-crop");
-    let written = |s: &mut Session, long: u32| {
-        let o = ExportOptions {
-            format: ExportFormat::Dng,
-            dng_compression: DngCompression::Lossy,
-            resize: Some(Resize::long_edge(long)),
-            ..Default::default()
-        };
+    let written_as = |s: &mut Session, resize: Option<Resize>| {
+        let o = ExportOptions { format: ExportFormat::Dng, dng_compression: DngCompression::Lossy, resize, ..Default::default() };
         let e = export_photo(s, id, &o, 1).unwrap();
         let back = lcc_raw::decode(&e.contents().unwrap()).expect("our DNG decodes");
         assert_eq!((e.width, e.height), (back.width, back.height), "the size reported is the file's");
         (back.width, back.height)
+    };
+    let written = |s: &mut Session, long: u32| written_as(s, Some(Resize::long_edge(long)));
+    let crop = |s: &mut Session, rect: lcc_geom::Rect, angle: f64| {
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        d.crop.geometry.rect = rect;
+        d.crop.geometry.angle = angle;
+        s.catalog.apply(lcc_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "Crop".into(), edited: None }).unwrap();
     };
     // uncropped: the frame is the picture (32 x 24), one below, at and above its size
     assert_eq!(written(&mut s, 16), (16, 12));
     assert_eq!(written(&mut s, 32), (32, 24));
     assert_eq!(written(&mut s, 33), (32, 24), "never enlarged");
     // the left half: 16 x 24, long edge 24
-    let mut d = (*s.develop_of(id).unwrap()).clone();
-    d.crop.geometry.rect = lcc_geom::Rect { x0: 0.0, y0: 0.0, x1: 0.5, y1: 1.0 };
-    s.catalog.apply(lcc_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(d), label: "Crop".into(), edited: None }).unwrap();
+    crop(&mut s, lcc_geom::Rect { x0: 0.0, y0: 0.0, x1: 0.5, y1: 1.0 }, 0.0);
     assert_eq!(written(&mut s, 12), (16, 12), "half the crop's size is half the frame's");
     assert_eq!(written(&mut s, 24), (32, 24), "the crop's own size: the whole frame");
+    // above the crop's own long edge: never enlarged, whatever the distance above it
+    for long in [25, 40, 1000] {
+        assert_eq!(written(&mut s, long), (32, 24), "long edge {long} is more than the crop's own 24");
+    }
+    // no size (what `longEdge: 0` gives, see below): the whole frame, the crop at its native resolution
+    assert_eq!(ExportOptions::from_json(&serde_json::json!({"longEdge": 0})).resize, None, "0 is no size at all");
+    assert_eq!(written_as(&mut s, None), (32, 24));
+    // CURRENT BEHAVIOUR, pinned and not asked for: a `Resize` whose value is 0 (no parameter builds one; `longEdge: 0` is
+    // no resize) is not "full size": it is the smallest picture the one-pixel floor and the encoder allow (2 x 2)
+    assert_eq!(written(&mut s, 0), (2, 2));
+    // a straightened crop (5 degrees): its rectangle is in the rotated frame, and turning the frame keeps distances, so
+    // the size asked for is of the rectangle (19 x 14 of the 32 x 24 frame) all the same, as for an upright crop
+    crop(&mut s, lcc_geom::Rect { x0: 0.2, y0: 0.2, x1: 0.8, y1: 0.8 }, 5.0);
+    let photo = s.catalog.photo(id).unwrap().clone();
+    assert_eq!(crate::export::output_size(&photo, &ExportOptions::default()), (19, 14), "the crop's own size");
+    assert_eq!(written(&mut s, 6), (10, 8), "about a third of the crop: a third of the frame");
+    assert_eq!(written(&mut s, 12), (20, 15));
+    assert_eq!(written(&mut s, 19), (32, 24), "the crop's own long edge: the whole frame");
+    assert_eq!(written(&mut s, 40), (32, 24), "never enlarged");
+    assert_eq!(written_as(&mut s, None), (32, 24));
 }
 
 /// A PSD with a side past the format's 30,000 px is refused before the photo is rendered, as a WebP past its limit is.
