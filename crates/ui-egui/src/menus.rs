@@ -998,6 +998,12 @@ pub(crate) fn contact_sheet_command(app: &mut LccApp, p: &Value) -> Result<Value
 
 /// Handle UI commands; `None` means "not a UI command — send it to the engine".
 pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    // in Survey the zoom commands are the active photo's own, not the loupe's
+    if app.ui.view == ViewMode::Survey
+        && let Some(r) = crate::panels::survey_zoom::command(app, id)
+    {
+        return Some(r);
+    }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id == "ui.dock.reset", p));
     }

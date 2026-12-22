@@ -1849,6 +1849,24 @@ impl Renderer {
         }
     }
 
+    /// Whether a tile or window render of `pane` is queued or running.
+    pub fn pane_pending(&self, pane: u8) -> bool {
+        self.pending.keys().any(|s| matches!(s, Slot::Tile { pane: p, .. } | Slot::Window(p) if *p == pane))
+    }
+
+    /// Free what zoomed pane `pane` holds: its tiles, its window and their stage cache, and drop
+    /// its queued renders.
+    pub fn release_pane(&mut self, pane: u8) {
+        self.cancel_tiles(|s| !matches!(s, Slot::Tile { pane: p, .. } if p == pane));
+        self.tiles.retain(|k| k.pane != pane);
+        let window = Slot::Window(pane);
+        self.pool.reprioritize(|s, p| (*s != window).then_some(p));
+        self.queue.retain(|q| q.slot != window);
+        self.pending.remove(&window);
+        self.requests.remove(&window);
+        self.release(window);
+    }
+
     /// Tile renders queued or running.
     pub fn tiles_pending(&self) -> usize {
         self.pending.keys().filter(|s| matches!(s, Slot::Tile { .. })).count()
@@ -3838,6 +3856,8 @@ mod thumbnail_tests {
         app.session.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edit), label: "hdr".into(), edited: None }).unwrap();
         app.session.media.file_loader = Some(Arc::new(|_, _, _| Err("simulated decode failure".into())));
         let c = WindowCtx {
+            boost: 0,
+            may_render: None,
             spot_base: None,
             id: PhotoId(1),
             frame_edge: Some(8),

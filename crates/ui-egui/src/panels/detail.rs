@@ -417,7 +417,7 @@ pub(crate) fn snap_fit_rect(rect: Rect, ppp: f32) -> Rect {
 }
 
 /// Keep the viewport inside the photo; axes smaller than the viewport stay centred.
-fn bounded_pan(area: Rect, size: egui::Vec2, pan: (f32, f32)) -> (f32, f32) {
+pub(crate) fn bounded_pan(area: Rect, size: egui::Vec2, pan: (f32, f32)) -> (f32, f32) {
     let bound = |visible: f32, image: f32, centre: f32| {
         let centre = if centre.is_finite() { centre } else { 0.5 };
         if image > visible.max(0.0) {
@@ -856,6 +856,10 @@ fn brief_info(app: &mut LccApp, ctx: &egui::Context, id: PhotoId) {
 /// What the tiles of a zoomed view (the loupe, a Compare / Reference photo) need to know about
 /// the view they belong to.
 pub(crate) struct WindowCtx {
+    /// Added to the renders' priority: the active photo of several zoomed ones goes first.
+    pub boost: u32,
+    /// Survey: whether it is this photo's turn to render (`None`: the loupe's own rule).
+    pub may_render: Option<bool>,
     pub(crate) id: PhotoId,
     /// Long edge of the frame the tiles are cut from (`None`: no tiles).
     pub(crate) frame_edge: Option<usize>,
@@ -1046,7 +1050,7 @@ pub(crate) fn request_window(
             // renders nothing again
             let tiles = (c.still && full_quality && frame == full && !app.ui.settings.high_quality_adjustment_previews).then_some((look, side));
             let geom = crate::render::WindowGeom { photo: c.id, full: frame, window: rendered, look: c.look, key: look, full_quality, tiles };
-            app.renderer.request_window(v.pane, job, geom, TILE_PRIORITY);
+            app.renderer.request_window(v.pane, job, geom, TILE_PRIORITY.saturating_add(c.boost));
         }
         wanted.push(Slot::Window(v.pane));
         return Some(crate::region::RegionView { photo: c.id, before: v.before, key: look, full, window, settings: look, tile: side });
@@ -1059,7 +1063,13 @@ pub(crate) fn request_window(
     // the original is decoded once: until it is held, one tile at a time asks for it (each worker
     // would decode its own copy), the After side first
     let original_held = app.session.media.has_source(c.id, lcc_engine::SourceLevel::for_size(full.0.max(full.1)));
-    let mut budget = if original_held {
+    let mut budget = if let Some(may) = c.may_render {
+        match (may, original_held) {
+            (false, _) => 0,
+            (true, true) => usize::MAX,
+            (true, false) => 1,
+        }
+    } else if original_held {
         usize::MAX
     } else if app.renderer.tiles_pending() > 0 || (v.before && app.region_view.is_some_and(|w| w.photo == c.id)) {
         0
@@ -1109,8 +1119,10 @@ pub(crate) fn request_window(
     }
     // Nothing on screen is there with this look: the part on screen as one window at full quality,
     // in the pane's own slot, whose stage cache a drag has kept warm
+    // (not in Survey: a pane's window keeps a stage cache for slider drags, the whole original with it, and many
+    // photos are zoomed at once there; tiles keep none)
     let window_failed = app.renderer.failure_of(Slot::Window(v.pane), c.id).is_some();
-    if missing.len() == ids.len() && sdr && !window_failed {
+    if missing.len() == ids.len() && sdr && !window_failed && c.may_render.is_none() {
         let vis = visible_px(full, v.target, v.visible);
         if budget > 0
             && let Some(win) = crate::region::window_for(full.0, full.1, vis, crate::region::max_span(c.texture_side))
@@ -1123,7 +1135,7 @@ pub(crate) fn request_window(
             };
             let geom =
                 crate::render::WindowGeom { photo: c.id, full, window: win, look: c.look, key: look, full_quality: true, tiles: Some((look, side)) };
-            app.renderer.request_window(v.pane, job, geom, TILE_PRIORITY + 1);
+            app.renderer.request_window(v.pane, job, geom, TILE_PRIORITY.saturating_add(c.boost).saturating_add(1));
             wanted.push(Slot::Window(v.pane));
             return Some(crate::region::RegionView { photo: c.id, before: v.before, key: look, full, window, settings: look, tile: side });
         }
@@ -1156,7 +1168,7 @@ pub(crate) fn request_window(
             return None;
         };
         let cut = batch.iter().filter_map(|&t| Some((key_of(t), crate::region::tile_rect(full, side, t)?))).collect();
-        if let Some(slot) = app.renderer.request_tiles(job, render, cut, TILE_PRIORITY) {
+        if let Some(slot) = app.renderer.request_tiles(job, render, cut, TILE_PRIORITY.saturating_add(c.boost)) {
             budget -= 1;
             wanted.push(slot);
         }
@@ -1218,6 +1230,21 @@ fn draw_held(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v: &WindowView,
         p.image(tex, place_in(v.img, full, window), all, Color32::WHITE);
     }
     draw_tiles(&over);
+}
+
+/// Whether everything of `view` that `visible` shows of the photo drawn at `img` is rendered at full
+/// quality: by its tiles or by the pane's window.
+pub(crate) fn pane_sharp(app: &LccApp, id: PhotoId, pane: u8, view: &crate::region::RegionView, img: Rect, visible: Rect) -> bool {
+    let full = view.full;
+    let window = app
+        .renderer
+        .window_texture(pane)
+        .filter(|(_, g)| g.photo == id && g.full == full && g.key == view.key && g.full_quality)
+        .and_then(|(_, g)| crate::region::accurate_part(full, g.window));
+    crate::region::tiles_for(full, view.tile, visible_px(full, img, visible), 0).into_iter().all(|(tile, _)| {
+        app.renderer.tiles.has_render(&crate::region::TileKey { photo: id, pane, full, tile, look: view.settings })
+            || crate::region::tile_rect(full, view.tile, tile).is_some_and(|r| window.is_some_and(|w| crate::region::holds(w, r)))
+    })
 }
 
 /// Draw the tiles of `view` that are on screen over the whole-frame render: each its own render,
@@ -1836,6 +1863,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         h.finish()
     };
     let window_ctx = WindowCtx {
+        boost: 0,
+        may_render: None,
         id,
         spot_base: Some(spot_base),
         frame_edge,

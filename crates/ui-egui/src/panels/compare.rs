@@ -209,7 +209,11 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
     );
     let aspect = frame.aspect() as f32;
     let native = super::detail::output_px(&frame);
-    let mut img = super::detail::fit_rect(img_area, aspect, zoom, native, ppp, app.ui.pan);
+    // Survey: each photo has its own zoom and place
+    let survey = app.ui.view == ViewMode::Survey;
+    let pan_of = |app: &LccApp| if survey { app.survey_zoom.view(id).pan } else { app.ui.pan };
+    let mut zoom = if survey { app.survey_zoom.view(id).zoom } else { zoom };
+    let mut img = super::detail::fit_rect(img_area, aspect, zoom, native, ppp, pan_of(app));
     let side_by_side = matches!(app.ui.view, ViewMode::Compare | ViewMode::Reference);
     let mut gesturing = false;
     if side_by_side {
@@ -219,8 +223,15 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
         } else if resp.dragged() {
             super::detail::pan_image(app, img_area, img, resp.drag_delta());
         }
+    } else if survey {
+        gesturing = super::survey_zoom::interact(app, ui, &resp, id, img_area, img, native);
+        zoom = app.survey_zoom.view(id).zoom;
+        img = super::detail::fit_rect(img_area, aspect, zoom, native, ppp, pan_of(app));
     }
-    let want = (img.width().max(img.height()).min(img_area.width().max(img_area.height()) * 4.0) * ppp)
+    // the whole-frame render is the size drawn; a Survey photo's stays at its Fit, with sharp
+    // detail over it when zoomed
+    let sized = if survey { super::detail::fit_rect(img_area, aspect, Zoom::Fit, native, ppp, (0.5, 0.5)) } else { img };
+    let want = (sized.width().max(sized.height()).min(img_area.width().max(img_area.height()) * 4.0) * ppp)
         .min(2560.0_f32.min(super::detail::texture_side(ui.ctx()) as f32)) as usize;
     let (rw, rh) = if aspect >= 1.0 { (want, (want as f32 / aspect) as usize) } else { ((want as f32 * aspect) as usize, want) };
     let hdr_view = match slot {
@@ -229,7 +240,7 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
     };
     let mut hdr_key = None;
     if let Some(job) = app.session.render_job(id, rw.max(8), rh.max(8), false, true) {
-        if !gesturing {
+        if !gesturing || survey {
             hdr_key = super::detail::request_hdr(app, hdr_view, job.clone(), true, 58);
         }
         super::detail::upload_hdr_views(app);
@@ -248,7 +259,7 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
     let mut own_aspect = None;
     if let Some(tex) = app.renderer.textures.get(&slot).filter(|x| x.photo == id) {
         let texture_aspect = tex.size[0].max(1) as f32 / tex.size[1].max(1) as f32;
-        display = super::detail::fit_rect(img_area, texture_aspect, zoom, native, ppp, app.ui.pan);
+        display = super::detail::fit_rect(img_area, texture_aspect, zoom, native, ppp, pan_of(app));
         p.image(tex.id(), display, uv, Color32::WHITE);
         own_aspect = Some(texture_aspect);
         if let Some(h) = super::detail::hdr_texture(app, hdr_view, id, hdr_key) {
@@ -256,14 +267,34 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
         }
     } else if let Some(tex) = app.renderer.textures.get(&Slot::Thumb(id)) {
         let texture_aspect = tex.size[0].max(1) as f32 / tex.size[1].max(1) as f32;
-        display = super::detail::fit_rect(img_area, texture_aspect, zoom, native, ppp, app.ui.pan);
+        display = super::detail::fit_rect(img_area, texture_aspect, zoom, native, ppp, pan_of(app));
         p.image(tex.id(), display, uv, Color32::WHITE);
     } else {
         p.rect_filled(img.intersect(img_area), 0.0, t.skeleton);
     }
     if side_by_side && let Slot::Compare(i) = slot {
         let pane = crate::render::PANE_COMPARE.saturating_add(i);
-        zoomed_tiles(app, ui.ctx(), &p, id, pane, photo.develop.hash64(), aspect, native, display, img_area, own_aspect, gesturing);
+        zoomed_tiles(app, ui.ctx(), &p, id, pane, photo.develop.hash64(), aspect, native, display, img_area, own_aspect, gesturing, None);
+    } else if survey
+        && let Slot::Compare(i) = slot
+        && let Some(d) = super::survey_zoom::detail(app, usize::from(i), id)
+    {
+        let detail = SurveyDetail { d, whole_long: want as f32, slot };
+        zoomed_tiles(
+            app,
+            ui.ctx(),
+            &p,
+            id,
+            detail.d.pane,
+            photo.develop.hash64(),
+            aspect,
+            native,
+            display,
+            img_area,
+            own_aspect,
+            gesturing,
+            Some(detail),
+        );
     }
     if photo.flag == Flag::Reject {
         p.rect_filled(display, 0.0, Color32::from_black_alpha(110));
@@ -417,7 +448,16 @@ pub fn prepare(app: &mut LccApp) {
         app.renderer.release(Slot::Compare(0));
         app.renderer.release(Slot::Compare(1));
     }
-    let n = if app.ui.view == ViewMode::Compare || (app.ui.view == ViewMode::Reference && reference_shown) { 2 } else { 1 };
+    if app.ui.view != ViewMode::Survey {
+        super::survey_zoom::leave(app);
+    }
+    let n = if app.ui.view == ViewMode::Compare || (app.ui.view == ViewMode::Reference && reference_shown) {
+        2
+    } else if app.ui.view == ViewMode::Survey {
+        super::survey_zoom::capacity(app)
+    } else {
+        1
+    };
     app.session.media.set_full_capacity(n);
 }
 
@@ -489,6 +529,7 @@ pub fn show_survey(app: &mut LccApp, ui: &mut egui::Ui) {
     let cols = survey_columns(photos.len(), area);
     let rows = photos.len().div_ceil(cols);
     let (cw, ch) = (area.width() / cols as f32, area.height() / rows as f32);
+    super::survey_zoom::begin(app, &photos);
     for (i, id) in photos.iter().enumerate() {
         let (c, r) = (i % cols, i / cols);
         let cell = Rect::from_min_size(pos2(area.left() + c as f32 * cw, area.top() + r as f32 * ch), vec2(cw, ch)).shrink(6.0);
@@ -498,10 +539,6 @@ pub fn show_survey(app: &mut LccApp, ui: &mut egui::Ui) {
         }
         if resp.clicked() {
             app.session.navigating(|s| s.selection.active = Some(*id));
-        }
-        if resp.double_clicked() {
-            let _ = app.run("library.select", json!({"ids": [id.0]}));
-            app.ui.view = ViewMode::Detail;
         }
         if resp.contains_pointer() && photos.len() > 1 {
             let xr = Rect::from_min_size(pos2(img.right() - 26.0, img.top() + 6.0), vec2(20.0, 20.0));
@@ -560,6 +597,15 @@ pub fn show_reference(app: &mut LccApp, ui: &mut egui::Ui) {
     }
 }
 
+/// What [`zoomed_tiles`] is told about a zoomed Survey photo.
+struct SurveyDetail {
+    d: super::survey_zoom::Detail,
+    /// The long edge of its whole-frame render.
+    whole_long: f32,
+    /// The slot of that render.
+    slot: Slot,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn zoomed_tiles(
     app: &mut LccApp,
@@ -574,6 +620,7 @@ fn zoomed_tiles(
     area: Rect,
     shown_aspect: Option<f32>,
     holding: bool,
+    survey: Option<SurveyDetail>,
 ) {
     use super::detail::{WindowCtx, WindowView};
     let ppp = ctx.pixels_per_point();
@@ -587,12 +634,24 @@ fn zoomed_tiles(
         windows: true,
         fit_long: None,
     };
-    let frame_edge = crate::region::plan(&app.ui.settings, sizes)
-        .window_edge
+    // Survey's whole-frame render is only the Fit's size, so it needs detail as soon as it is drawn
+    // noticeably bigger than that, not only past the loupe's preview-sized frame
+    let edge = match &survey {
+        Some(s) => {
+            let edge = app.ui.settings.window_frame_edge(sizes.drawn_long, sizes.native_long);
+            (edge as f32 > s.whole_long * crate::region::WINDOW_RATIO).then_some(edge)
+        }
+        None => crate::region::plan(&app.ui.settings, sizes).window_edge,
+    };
+    let wanted_edge = edge;
+    let frame_edge = edge
         .filter(|edge| app.window_refused != Some((id, look, *edge)))
         .filter(|_| shown_aspect.is_some_and(|a| crate::region::same_aspect(a, aspect)));
     let memory_id = egui::Id::new(("cull-region", pane));
+    let visible = if survey.is_some() { super::survey_zoom::with_margin(area, ppp) } else { area };
     let c = WindowCtx {
+        boost: survey.as_ref().map_or(0, |s| u32::from(s.d.active) * 2),
+        may_render: survey.as_ref().map(|s| s.d.may_render),
         spot_base: None,
         id,
         frame_edge,
@@ -607,12 +666,25 @@ fn zoomed_tiles(
         proof: None,
         full_preview: None,
     };
-    let v = WindowView { pane, before: false, img, target: img, visible: area };
+    let v = WindowView { pane, before: false, img, target: img, visible };
     let prev = ctx.data(|d| d.get_temp::<crate::region::RegionView>(memory_id));
     let mut wanted = Vec::new();
     let view = super::detail::request_window(app, &c, &v, prev, &mut wanted, ctx);
     if !holding {
         app.renderer.cancel_tiles(|s| !matches!(s, Slot::Tile { pane: q, .. } if q == pane) || wanted.contains(&s));
+    } else if survey.is_some() {
+        // a new zoom is on its way: what is still queued for the old one is not wanted
+        app.renderer.cancel_tiles(|s| !matches!(s, Slot::Tile { pane: q, .. } if q == pane));
+    }
+    if let Some(s) = &survey
+        && !holding
+    {
+        // (a window refused or not drawable is not sharp, whatever the reason)
+        let ready =
+            shown_aspect.is_some() && view.as_ref().map_or(wanted_edge.is_none(), |view| super::detail::pane_sharp(app, id, pane, view, img, area));
+        // (without its whole frame there is nothing to draw over yet; a failed one is not waited for)
+        let waiting = app.renderer.pane_pending(pane) || (shown_aspect.is_none() && app.renderer.is_pending(s.slot));
+        super::survey_zoom::set_ready(app, id, ready, waiting);
     }
     match view {
         Some(view) => {

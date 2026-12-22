@@ -1,0 +1,263 @@
+//! Zoom in Survey: clicks, drags, the wheel and the zoom commands, photo by photo and all together.
+use std::time::Duration;
+
+use egui::{Pos2, Rect, pos2, vec2};
+use lcc_catalog::PhotoId;
+use serde_json::json;
+
+use crate::headless::Headless;
+use crate::panels::survey_zoom::{FIT, View};
+use crate::state::{ViewMode, Zoom};
+use crate::{LccApp, Services};
+
+const T: Duration = Duration::from_secs(120);
+
+/// Four demo photos in Survey, the first active, and where each is drawn at Fit.
+fn survey() -> (Headless, Vec<PhotoId>, Vec<Rect>) {
+    let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    let ids: Vec<PhotoId> = h.app.session.visible_cloned().into_iter().take(4).collect();
+    let raw: Vec<u64> = ids.iter().map(|p| p.0).collect();
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": raw, "active": raw[0]}}), T);
+    h.request("engine.execute", json!({"command": "view.survey"}), T);
+    h.settle(T);
+    let rects = ids.iter().map(|id| h.app.widgets.iter().find(|(w, _)| *w == format!("cull:{}", id.0)).map(|(_, r)| *r).expect("tile")).collect();
+    (h, ids, rects)
+}
+
+fn at(r: Rect, u: f32, v: f32) -> Pos2 {
+    pos2(r.left() + r.width() * u, r.top() + r.height() * v)
+}
+
+fn click(h: &mut Headless, p: Pos2, shift: bool) {
+    h.request("ui.click", json!({"x": p.x, "y": p.y, "shift": shift}), T);
+    h.settle(T);
+}
+
+fn drag(h: &mut Headless, from: Pos2, to: Pos2, shift: bool) {
+    h.request("ui.drag", json!({"x": from.x, "y": from.y, "toX": to.x, "toY": to.y, "steps": 8, "shift": shift}), T);
+    h.settle(T);
+}
+
+fn wheel(h: &mut Headless, p: Pos2, delta: egui::Vec2, modifiers: egui::Modifiers) {
+    h.request("ui.move", json!({"x": p.x, "y": p.y}), T);
+    h.app.synthetic.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta, phase: egui::TouchPhase::Move, modifiers });
+    h.settle(T);
+}
+
+fn run(h: &mut Headless, command: &str) {
+    let r = h.request("engine.execute", json!({"command": command}), T);
+    assert_eq!(r["ok"], true, "{command}: {r}");
+    h.settle(T);
+}
+
+fn views(h: &Headless, ids: &[PhotoId]) -> Vec<View> {
+    ids.iter().map(|id| h.app.survey_zoom.view(*id)).collect()
+}
+
+fn percent(v: View) -> f32 {
+    match v.zoom {
+        Zoom::Percent(p) => p,
+        _ => panic!("not zoomed: {v:?}"),
+    }
+}
+
+/// What Survey must never touch.
+fn elsewhere(h: &Headless) -> (Vec<PhotoId>, Zoom, (f32, f32)) {
+    let mut ids = h.app.session.selection.ids.clone();
+    ids.sort();
+    (ids, h.app.ui.zoom, h.app.ui.pan)
+}
+
+#[test]
+fn a_click_activates_then_toggles_100_percent_and_a_double_click_is_two_clicks() {
+    let (mut h, ids, r) = survey();
+    let before = elsewhere(&h);
+
+    click(&mut h, at(r[1], 0.5, 0.5), false);
+    assert_eq!(h.app.session.selection.active, Some(ids[1]));
+    assert_eq!(views(&h, &ids), [FIT; 4], "another photo only becomes active");
+
+    click(&mut h, at(r[1], 0.25, 0.75), false);
+    let v = h.app.survey_zoom.view(ids[1]);
+    assert_eq!(v.zoom, Zoom::Percent(100.0));
+    assert!((v.pan.0 - 0.25).abs() < 0.02 && (v.pan.1 - 0.75).abs() < 0.02, "at the clicked spot: {:?}", v.pan);
+    assert_eq!([views(&h, &ids)[0], views(&h, &ids)[2]], [FIT, FIT]);
+
+    // another photo, zoomed or not, only becomes active
+    click(&mut h, at(r[2], 0.5, 0.5), false);
+    click(&mut h, at(r[1], 0.5, 0.5), false);
+    assert_eq!(h.app.survey_zoom.view(ids[1]), v, "activating a zoomed photo keeps its zoom");
+    click(&mut h, at(r[1], 0.5, 0.5), false);
+    assert_eq!(h.app.survey_zoom.view(ids[1]), FIT, "the active zoomed photo returns to Fit");
+
+    // a double-click is two clicks: activate, then zoom; Survey stays
+    let p = at(r[3], 0.5, 0.5);
+    for _ in 0..2 {
+        h.request("ui.click", json!({"x": p.x, "y": p.y}), T);
+        h.step();
+    }
+    h.settle(T);
+    assert_eq!(h.app.ui.view, ViewMode::Survey);
+    assert_eq!(h.app.survey_zoom.view(ids[3]).zoom, Zoom::Percent(100.0));
+    assert_eq!(elsewhere(&h), before);
+}
+
+#[test]
+fn a_drag_pans_one_photo_and_is_never_a_click() {
+    let (mut h, ids, r) = survey();
+    let before = elsewhere(&h);
+    drag(&mut h, at(r[0], 0.5, 0.5), at(r[0], 0.3, 0.3), false);
+    assert_eq!(views(&h, &ids), [FIT; 4], "a drag at Fit does nothing");
+    click(&mut h, at(r[0], 0.5, 0.5), false);
+    let zoomed = h.app.survey_zoom.view(ids[0]);
+    drag(&mut h, at(r[0], 0.6, 0.6), at(r[0], 0.4, 0.4), false);
+    let v = h.app.survey_zoom.view(ids[0]);
+    assert_eq!(v.zoom, Zoom::Percent(100.0));
+    assert!(v.pan.0 > zoomed.pan.0 && v.pan.1 > zoomed.pan.1, "{:?} → {:?}", zoomed.pan, v.pan);
+    // a drag shorter than a click's time but longer than its distance
+    drag(&mut h, at(r[0], 0.5, 0.5), at(r[0], 0.5, 0.5) + vec2(10.0, 0.0), false);
+    assert_eq!(h.app.survey_zoom.view(ids[0]).zoom, Zoom::Percent(100.0));
+    assert_eq!(views(&h, &ids)[1..], [FIT; 3]);
+    assert_eq!(elsewhere(&h), before);
+}
+
+#[test]
+fn shift_click_and_shift_drag_move_all_photos_together() {
+    let (mut h, ids, r) = survey();
+    let before = elsewhere(&h);
+    click(&mut h, at(r[2], 0.25, 0.25), true);
+    assert_eq!(h.app.session.selection.active, Some(ids[2]), "a click still activates");
+    let all = views(&h, &ids);
+    assert!(all.iter().all(|v| *v == all[0] && v.zoom == Zoom::Percent(100.0)), "{all:?}");
+
+    drag(&mut h, at(r[1], 0.6, 0.6), at(r[1], 0.4, 0.4), true);
+    let moved = views(&h, &ids);
+    assert!(moved.iter().all(|v| *v == moved[0]) && moved[0] != all[0], "{moved:?}");
+
+    // a plain drag parts one from the others
+    drag(&mut h, at(r[1], 0.4, 0.4), at(r[1], 0.6, 0.6), false);
+    let parted = views(&h, &ids);
+    assert_ne!(parted[1], moved[1]);
+    assert_eq!([parted[0], parted[2], parted[3]], [moved[0], moved[2], moved[3]]);
+
+    click(&mut h, at(r[1], 0.5, 0.5), true);
+    assert_eq!(views(&h, &ids), [FIT; 4]);
+    assert_eq!(elsewhere(&h), before);
+}
+
+#[test]
+fn the_wheel_zooms_one_photo_and_with_shift_all_of_them_either_way_egui_turns_it() {
+    let (mut h, ids, r) = survey();
+    let before = elsewhere(&h);
+    let none = egui::Modifiers::NONE;
+    let shift = egui::Modifiers::SHIFT;
+    wheel(&mut h, at(r[1], 0.3, 0.3), vec2(0.0, 3.0), none);
+    let one = h.app.survey_zoom.view(ids[1]);
+    assert!(percent(one) < 100.0 && one.pan.0 < 0.5 && one.pan.1 < 0.5, "gradual, at the pointer: {one:?}");
+    assert_eq!([views(&h, &ids)[0], views(&h, &ids)[2], views(&h, &ids)[3]], [FIT; 3]);
+    assert_eq!(h.app.session.selection.active, Some(ids[0]), "the wheel doesn't change the active photo");
+
+    wheel(&mut h, at(r[1], 0.3, 0.3), vec2(0.0, 1.0), shift);
+    let all = views(&h, &ids);
+    assert!(all.iter().all(|v| *v == all[1]) && percent(all[1]) > percent(one), "{all:?}");
+    // a mouse driver that turns Shift+wheel sideways itself
+    wheel(&mut h, at(r[1], 0.3, 0.3), vec2(1.0, 0.0), shift);
+    let more = views(&h, &ids);
+    assert!(more.iter().all(|v| *v == more[1]) && percent(more[1]) > percent(all[1]), "{more:?}");
+
+    wheel(&mut h, at(r[1], 0.3, 0.3), vec2(0.0, -40.0), shift);
+    assert_eq!(views(&h, &ids), [FIT; 4]);
+    assert_eq!(elsewhere(&h), before);
+}
+
+#[test]
+fn pinch_zooms_one_and_with_shift_held_all() {
+    let (mut h, ids, r) = survey();
+    let p = at(r[0], 0.5, 0.5);
+    h.request("ui.move", json!({"x": p.x, "y": p.y}), T);
+    h.request("ui.zoom", json!({"factor": 3.0}), T);
+    h.settle(T);
+    percent(h.app.survey_zoom.view(ids[0]));
+    assert_eq!(views(&h, &ids)[1..], [FIT; 3]);
+    let m = egui::Modifiers::SHIFT;
+    h.app.synthetic.push(egui::Event::Key { key: egui::Key::F13, physical_key: None, pressed: true, repeat: false, modifiers: m });
+    h.app.synthetic.push(egui::Event::Zoom(1.5));
+    h.settle(T);
+    let all = views(&h, &ids);
+    assert!(all.iter().all(|v| *v == all[0] && percent(*v) > 0.0), "{all:?}");
+}
+
+#[test]
+fn zoom_commands_act_on_the_active_photo_only() {
+    let (mut h, ids, _) = survey();
+    let before = elsewhere(&h);
+    for (command, want) in [("view.zoom100", Some(100.0)), ("view.zoomFit", None), ("view.zoomToggle", Some(100.0)), ("view.zoomToggle", None)] {
+        run(&mut h, command);
+        let v = h.app.survey_zoom.view(ids[0]);
+        match want {
+            Some(p) => assert_eq!(v.zoom, Zoom::Percent(p), "{command}"),
+            None => assert_eq!(v, FIT, "{command}"),
+        }
+        assert_eq!(views(&h, &ids)[1..], [FIT; 3], "{command}");
+    }
+    run(&mut h, "view.zoomIn");
+    let first = percent(h.app.survey_zoom.view(ids[0]));
+    run(&mut h, "view.zoomIn");
+    assert!(percent(h.app.survey_zoom.view(ids[0])) > first);
+    for _ in 0..20 {
+        run(&mut h, "view.zoomOut");
+    }
+    assert_eq!(h.app.survey_zoom.view(ids[0]), FIT);
+    assert_eq!(elsewhere(&h), before);
+    assert_eq!(h.app.ui.view, ViewMode::Survey);
+}
+
+#[test]
+fn zoom_stays_with_the_group_and_is_forgotten_with_another() {
+    let (mut h, ids, r) = survey();
+    click(&mut h, at(r[0], 0.3, 0.3), false);
+    let v = h.app.survey_zoom.view(ids[0]);
+    let loupe = h.app.ui.zoom;
+    h.app.ui.view = ViewMode::Detail;
+    h.settle(T);
+    assert_eq!(h.app.ui.zoom, loupe, "the loupe does not take Survey's zoom");
+    run(&mut h, "view.survey");
+    assert_eq!(h.app.survey_zoom.view(ids[0]), v);
+    assert!(h.app.survey_zoom.sharp(ids[0]), "and it is sharp again");
+
+    // one photo removed
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [ids[3].0], "mode": "toggle"}}), T);
+    h.settle(T);
+    assert_eq!(views(&h, &ids), [FIT; 4]);
+}
+
+#[test]
+fn zoomed_photos_become_sharp_and_free_their_detail_at_fit() {
+    let (mut h, ids, r) = survey();
+    click(&mut h, at(r[2], 0.5, 0.5), true);
+    for (i, id) in ids.iter().enumerate() {
+        assert!(h.app.survey_zoom.sharp(*id), "photo {i}");
+    }
+    let panes: Vec<u8> = (0..4).map(|i| crate::render::PANE_COMPARE + i).collect();
+    let detail = |h: &Headless, pane: u8| h.app.renderer.window_texture(pane).is_some() || h.app.renderer.tiles.bytes() > 0;
+    assert!(panes.iter().all(|&p| detail(&h, p)));
+    click(&mut h, at(r[2], 0.5, 0.5), true);
+    assert_eq!(h.app.renderer.tiles.bytes(), 0);
+    assert!(panes.iter().all(|&p| h.app.renderer.window_texture(p).is_none()));
+}
+
+#[test]
+fn a_cropped_and_rotated_photo_zooms_to_its_own_pixels() {
+    let (mut h, ids, _) = survey();
+    h.request("engine.execute", json!({"command": "photo.rotateLeft", "params": {"ids": [ids[0].0]}}), T);
+    h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.0, 0.0, 0.5, 1.0]}}), T);
+    h.settle(T);
+    run(&mut h, "view.zoom100");
+    let p = h.app.session.catalog.photo(ids[0]).unwrap();
+    let frame = lcc_pipeline::geometry::Frame::with_lens(p.width as usize, p.height as usize, &p.develop, true, lcc_engine::media::render_lens(p));
+    let native = crate::panels::detail::output_px(&frame);
+    let img = h.app.image_rect.unwrap();
+    assert!((img.width() - native[0] as f32).abs() < 2.0, "{} {native:?}", img.width());
+    assert!(h.app.survey_zoom.sharp(ids[0]));
+}
