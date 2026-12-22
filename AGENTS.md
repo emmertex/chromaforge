@@ -59,7 +59,7 @@ Malformed inputs, bad args, corrupt catalog/settings, full disk → actionable e
 - `cargo xtask run -- --control 7980`: app + JSON-lines control server ([`docs/control-protocol.md`](docs/control-protocol.md)). Never use OS-level synthetic input (osascript/cliclick/accessibility).
 - Headless: `cargo run --release -p lcc-cli -- snapshot --demo --script tour.jsonl -o out.png --size 1600x1000`. Compare UI against `plan/lightroom/screenshots/`.
 - MCP: `cargo run -p lcc-cli -- mcp` (`--demo`/`--connect`; [`docs/mcp.md`](docs/mcp.md)). Quick render: `cargo run -p lcc-cli -- render in.jpg -o out.jpg --set light.exposure=1`.
-- Export via `lcc_engine::export`; UI-only commands in `crates/ui-egui/src/menus.rs`; text boxes use `TextField` (`crates/ui-egui/src/text_field.rs`), not `egui::TextEdit`; unique widget ids; new `egui::Window`s in `crates/ui-egui/windows.json` (`cargo xtask windows`).
+- Export via `lcc_engine::export`; UI-only commands in `crates/ui-egui/src/menus.rs`; text boxes use `TextField` (`crates/ui-egui/src/text_field.rs`), not `egui::TextEdit`; unique widget ids; new `egui::Window`s in `crates/ui-egui/windows.json` (`cargo xtask windows`); a new thread start gets an activity row (`docs/background-tasks.md`) or an entry in `crates/engine/threads.json` saying why not (`cargo xtask threads`).
 - Shell: use `/bin/mv -f` and `/bin/cp -f` (`mv`/`cp` are interactive aliases).
 - Nix: `nix build` / `nix develop`.
 - Parallel agents: own git worktree, `CARGO_TARGET_DIR=target/agent-<name>`, control port `18000–19999` (never `7980`), own scratch folder; never `rm -rf` shared paths; delete target dir after; keep every `Cargo.toml` valid (`crates/*` glob).

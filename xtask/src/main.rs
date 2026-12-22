@@ -23,6 +23,7 @@ mod quarantine;
 mod rename;
 mod skip_gate;
 mod stats;
+mod threads;
 mod toasts;
 mod update_key;
 mod upstream;
@@ -78,6 +79,10 @@ commands:
   onnxruntime fetch --dest DIR [--platform P]
                   ONNX Runtime and its WebGPU plug-in for a desktop package: Microsoft's PyPI builds, pinned
                   by sha256, unpacked with their licences into DIR (docs/onnxruntime.md)
+  threads [--check | --list]
+                  every thread started in crates/ and apps/ outside test code is listed in
+                  crates/engine/threads.json, sorted row / caller / scoped / infra (infra and caller say
+                  why); --list prints each start with the key its entry uses (docs/background-tasks.md)
   toasts [--check | --list]
                   every place the app raises an on-screen message is on the list in
                   crates/ui-egui/toasts.json, every entry still has its place, and no text that came from an
@@ -179,6 +184,7 @@ fn main() -> ExitCode {
         Some("docs") => docs::run(&root(), rest.contains(&"--check")),
         Some("notes") => notes::run(&root(), &rest),
         Some("i18n") => i18n::run(&root(), &rest),
+        Some("threads") => threads::run(&root(), &rest),
         Some("toasts") => toasts::run(&root(), &rest),
         Some("windows") => windows::run(&root(), &rest),
         Some("deny") => cmd_deny(),
@@ -810,7 +816,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
             "clippy" | "test" | "wasm" => p.rust(),
             "heif" => p.heif,
             "parity" => p.parity,
-            "toasts" => p.toasts,
+            "toasts" | "threads" => p.toasts,
             _ => true,
         },
     };
@@ -830,6 +836,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         ("i18n", Box::new(|| i18n::check(&root))),
         ("windows", Box::new(|| windows::check(&root))),
         ("toasts", Box::new(|| toasts::check(&root))),
+        ("threads", Box::new(|| threads::check(&root))),
         (
             "clippy",
             Box::new(|| {
