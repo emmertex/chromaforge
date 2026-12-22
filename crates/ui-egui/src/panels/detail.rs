@@ -8438,6 +8438,7 @@ mod tests {
             key: 0,
             cache: None,
             view_cache: None,
+            kept_keys: Default::default(),
             stages: None,
             display: None,
             preview_cut: None,

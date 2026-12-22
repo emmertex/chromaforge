@@ -408,7 +408,21 @@ pub fn dir(library: &Path) -> PathBuf {
 /// Where a library keeps the thumbnails device sync brings or makes ([`THUMB`]): beside the smart
 /// previews, named and sharded the same way ([`sharded_file_path`]), so a photo can hold both.
 pub fn thumb_dir(library: &Path) -> PathBuf {
-    library.join("Thumbnails")
+    library.join(THUMB_DIR_NAME)
+}
+
+/// The name of a library's thumbnails folder ([`thumb_dir`]).
+const THUMB_DIR_NAME: &str = "Thumbnails";
+
+/// What the proxy at `path` is, as the picture that stands in for an original: a thumbnail device sync brought (in a
+/// `Thumbnails` folder, sharded or not, [`thumb_dir`]) or a smart preview. The one place the two are told apart: what
+/// a decode records of its source ([`load_fit`]) and what a job's cache keys predict of it
+/// ([`crate::media::MediaCache::predicted_stand_in`]) both read it, so they cannot name two different stand-ins for
+/// one file.
+pub fn stand_in_of(path: &Path) -> crate::media::StandIn {
+    let folder = |d: Option<&Path>| d.and_then(Path::file_name).is_some_and(|n| n == THUMB_DIR_NAME);
+    let parent = path.parent();
+    if folder(parent) || folder(parent.and_then(Path::parent)) { crate::media::StandIn::SyncThumb } else { crate::media::StandIn::SmartPreview }
 }
 
 /// The thumbnail that stands in for the smart preview at `smart` when that one is missing: the same
@@ -697,7 +711,7 @@ pub fn load_fit(path: &Path, max_edge: Option<usize>) -> Result<crate::media::De
         camera_tone,
         denoised: None,
         options: Default::default(),
-        from_proxy: true,
+        stand_in: stand_in_of(path),
         reduced: false,
     })
 }

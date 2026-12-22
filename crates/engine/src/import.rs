@@ -3889,6 +3889,7 @@ impl Session {
             cache: None,
             stages: None,
             view_cache: None,
+            kept_keys: Default::default(),
             display: None,
             preview_cut: None,
             display_fit: None,

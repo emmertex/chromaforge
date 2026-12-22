@@ -3655,6 +3655,8 @@ mod tests_source_report;
 #[cfg(test)]
 mod tests_spots;
 #[cfg(test)]
+mod tests_stand_in_keys;
+#[cfg(test)]
 mod tests_sync;
 #[cfg(test)]
 mod tests_sync_copies;

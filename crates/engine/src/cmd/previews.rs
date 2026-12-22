@@ -298,7 +298,9 @@ pub(crate) fn jobs_for(s: &mut Session, id: lcc_catalog::PhotoId, edge: Option<u
         && let Some(j) = view.as_mut()
         && let Some((_, key)) = j.view_cache.as_mut()
     {
-        *key = Session::full_view_key(&p, s.view_terms(&p));
+        let full = Session::full_view_kept(&p, s.view_terms(&p));
+        *key = full.predicted();
+        j.kept_keys.view = Some(full);
     }
     // the larger render goes first: the one after it renders from the source it loaded (see
     // `run_photo`), which must not be smaller than what it needs
@@ -427,11 +429,13 @@ fn run_photo_jobs(jobs: Vec<RenderJob>) -> bool {
         // not left to the cache's deferred writer: a built preview is on disk, for this session
         // and the next. (Taken out of the job: it would only queue the write, and would serve a
         // smaller cached view.)
-        let keep = j.view_cache.take().map(|v| (v, j.cache_generation));
+        // (under the key of what backs the render: the source it was given, which a stand-in may be)
+        let stand_in = j.loaded_stand_in();
+        let keep = j.view_key_for(stand_in).zip(j.view_cache.take()).map(|(key, (cache, _))| ((cache, key), j.cache_generation));
         // (and the photo's latest view / thumbnail, on disk before the photo counts as built: the
         // picture an edited photo shows once its settings change again)
         let latest = j.latest.take();
-        let thumb = j.cache.as_ref().map(|c| c.1);
+        let thumb = j.cache_key_for(stand_in);
         let generation = j.cache_generation;
         let r = j.run();
         if let Ok(img) = r.rendered.as_ref() {
@@ -1042,7 +1046,7 @@ fn original_only(source: crate::media::SourceRef) -> Option<crate::media::Source
         SourceRef::File { path, max_edge, loader, denoise, options, .. } => {
             Some(SourceRef::File { path, max_edge, loader, fallback: None, fallback_fit: false, denoise, options, reduced: None })
         }
-        SourceRef::Loaded(d) if d.info.is_some() && !d.from_proxy && !d.reduced => Some(SourceRef::Loaded(d)),
+        SourceRef::Loaded(d) if d.info.is_some() && !d.from_proxy() && !d.reduced => Some(SourceRef::Loaded(d)),
         _ => None,
     }
 }

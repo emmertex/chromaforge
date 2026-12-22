@@ -441,31 +441,38 @@ fn a_denoised_picture_changes_every_kind_of_key() {
     assert_eq!(b_off, snap(&mut s, b), "no Denoise, no term");
 }
 
-/// A file that arrived from another device moves the keys that stay in memory (the job's, the hover preview's) and no
-/// key that is kept on disk: those would not read the same in the next launch. What was kept of the photo's views is
-/// dropped instead.
+/// A file that arrived from another device moves the keys that stay in memory (the job's, the hover preview's, the
+/// slot of a variant or face tile) and no key that is kept on disk: those would not read the same in the next launch,
+/// and what was made from what stood in for the file is told apart by the stand-in's own term instead
+/// (`tests_stand_in_keys`). Nothing is removed by the arrival. For a photo whose original is there the arrival changes
+/// no kept key at all; its slot keys still move, so a view that shows the tile asks again.
 #[test]
-fn an_arrived_file_changes_the_in_memory_keys_and_drops_the_kept_views() {
+fn an_arrived_file_moves_the_slot_keys_and_no_key_kept_on_disk() {
     let (mut s, a, b) = two_photos();
     let own = (*s.develop_of(a).unwrap()).clone();
     let p = photo(&s, a);
+    // (a face small in the photo: its tile reads the preview level, where an arrival counts)
+    let face_rect = lcc_geom::Rect { x0: 0.30, y0: 0.30, x1: 0.31, y1: 0.31 };
+    // (the slot key `.key` is what a view keeps its texture under; `.cache` is the kept picture's key)
     let snap = |s: &mut Session| {
+        let (variant, face) = (s.variant_job(a, &own, 128).unwrap(), s.face_job(a, face_rect, 128).unwrap());
         (
             s.render_job(a, 800, 600, false, true).unwrap().key,
             s.preview_job(a, 800, 600, true, &own).unwrap().key,
             s.loupe_job(a, 800, 600, true).unwrap().view_cache.unwrap().1,
             Session::full_view_key(&p, s.view_terms(&p)),
-            s.variant_job(a, &own, 128).unwrap().cache.unwrap().1,
+            (variant.key, variant.cache.unwrap().1),
+            (face.key, face.cache.unwrap().1),
             s.thumb_job(a, 256).unwrap().cache.unwrap().1,
         )
     };
+    assert_eq!(s.face_job(a, face_rect, 128).unwrap().level, SourceLevel::Preview, "the face tile reads the preview level");
     let before = snap(&mut s);
     let other = s.render_job(b, 800, 600, false, true).unwrap().key;
-    // what was kept before the file came: the photo's views and 1:1, its tile and thumbnail, another photo's view
-    let kept = [before.2, Session::view_key(&p, false, s.view_terms(&p)), before.3, before.4, before.5];
-    let pb = photo(&s, b);
-    let others = Session::view_key(&pb, true, s.view_terms(&pb));
-    for key in kept.iter().copied().chain([others]) {
+    let (other_variant, other_face) = (s.variant_job(b, &own, 128).unwrap().key, s.face_job(b, face_rect, 128).unwrap().key);
+    // what was kept before the file came
+    let kept = [before.2, Session::view_key(&p, false, s.view_terms(&p)), before.3, before.4.1, before.5.1, before.6];
+    for key in kept {
         s.media.rendered.put(key, std::sync::Arc::new(lcc_raster::Rgba8::new(2, 2)));
     }
     // (what the device-sync handler does when a file arrives)
@@ -476,17 +483,26 @@ fn an_arrived_file_changes_the_in_memory_keys_and_drops_the_kept_views() {
     assert_ne!(before.1, after.1, "preview");
     assert_eq!(before.2, after.2, "kept view");
     assert_eq!(before.3, after.3, "1:1 view");
-    assert_eq!(before.4, after.4, "variant tile (thumbnail-level source)");
-    assert_eq!(before.5, after.5, "grid thumbnail (thumbnail-level source)");
+    // the slot keys move with the arrival, the kept keys of the same tiles do not (R41: `^ terms.fold()`)
+    assert_eq!(before.4.0, after.4.0, "variant tile (thumbnail level): the better file changes little of it");
+    assert_eq!(before.4.1, after.4.1, "variant tile: its kept picture's key is the same");
+    assert_ne!(before.5.0, after.5.0, "face tile: the slot asks again");
+    assert_eq!(before.5.1, after.5.1, "face tile: the kept picture's key is the same");
+    assert_eq!(before.6, after.6, "grid thumbnail");
+    // the slot key of a tile follows each counter (the arrival above, and the auto-mask model generation, which only an
+    // install moves: the pure function of the tile's kept key and terms is asserted, not a process-wide counter)
+    let ck = Hash128(0x1234_5678_9abc_def0_1234_5678_9abc_def0);
+    let slot = |t: KeyTerms| media::slot_key(ck, t);
+    assert_ne!(slot(KeyTerms { model_generation: 1, ..KeyTerms::default() }), slot(KeyTerms { model_generation: 2, ..KeyTerms::default() }));
+    assert_ne!(slot(KeyTerms { arrival: 1, ..KeyTerms::default() }), slot(KeyTerms::default()));
+    assert_eq!(slot(KeyTerms::default()), (ck.0 as u64) ^ ((ck.0 >> 64) as u64), "no term, the kept key's own two halves");
+    // another photo's keys are its own, and nothing was removed
     assert_eq!(other, s.render_job(b, 800, 600, false, true).unwrap().key, "another photo's key stays");
-    // the pictures made from the stand-in are gone from the memory and the disk cache, so the loupe renders afresh
-    assert!(!s.media.rendered.contains(kept[0]), "the loupe view");
-    assert!(!s.media.rendered.contains(kept[1]), "the loupe view without the crop");
-    assert!(!s.media.rendered.contains(kept[2]), "the 1:1 preview");
-    // and nothing else: a tile and a thumbnail read the thumbnail level anyway, another photo's view is its own
-    assert!(s.media.rendered.contains(kept[3]), "the variant tile stays");
-    assert!(s.media.rendered.contains(kept[4]), "the grid thumbnail stays");
-    assert!(s.media.rendered.contains(others), "another photo's view stays");
+    assert_eq!(other_variant, s.variant_job(b, &own, 128).unwrap().key);
+    assert_eq!(other_face, s.face_job(b, face_rect, 128).unwrap().key);
+    for key in kept {
+        assert!(s.media.rendered.contains(key), "an arrival removes nothing");
+    }
 }
 
 /// A 1:1 preview built before a denoised picture, a model or a fill network came to the photo is still found by a
@@ -641,6 +657,18 @@ const GOLDEN: &[(&str, [u128; 7])] = &[
         ],
     ),
     (
+        "stand_in",
+        [
+            0x2e5b_0278_96b0_ea13,
+            0xf049_3663_0556_57a2_3a5f_25f2_19bf_63b6,
+            0x9632_846f_261f_033f_4f41_7cae_a526_06ed,
+            0x7172_fbce_cbbb_4ff1_8de0_f5c0_e77c_c42b,
+            0x89da_b725_1f5d_6fa7_149d_5f0f_3957_5109,
+            0x32cb_38bc_fd50_aaf9_c4fb_380a_f7ec_55eb,
+            0xdaa0_2927_2569_4c2a_6a2f_1a42_94ea_67df,
+        ],
+    ),
+    (
         "none",
         [
             0x0000_0000_0000_0000,
@@ -653,7 +681,7 @@ const GOLDEN: &[(&str, [u128; 7])] = &[
         ],
     ),
     (
-        "all",
+        "all but stand_in",
         [
             0x14af_adbf_00c1_38ef,
             0x110e_0788_d3d5_4a85_c9d1_8fa7_94c3_e3a2,
@@ -662,6 +690,18 @@ const GOLDEN: &[(&str, [u128; 7])] = &[
             0x6cf6_b4a6_1676_09b5_c4c1_f34a_084b_01c1,
             0xf25f_67d9_11e4_1f13_671c_2e5e_7394_fee7,
             0xb8ea_cb27_5952_faa7_4464_8757_5790_c6fb,
+        ],
+    ),
+    (
+        "all",
+        [
+            0x91aa_f1fd_2b1a_c527,
+            0xd392_a163_77ab_1d01_0f56_a7f3_981a_4d2b,
+            0xa49b_c3cc_7fb9_9009_d83c_7bbd_7fc6_2ad1,
+            0xc62b_5924_4891_950a_937e_7658_95ed_897a,
+            0x6cf6_b4a6_1676_09b5_c4c1_f34a_084b_01c1,
+            0x15c4_d431_ad70_662c_c140_1902_a791_593a,
+            0xf60b_d44b_e8ab_1247_1e5d_738c_12d6_ea7b,
         ],
     ),
 ];
@@ -674,16 +714,26 @@ fn the_kept_keys_layout_is_pinned_by_golden_keys_of_the_renderer_version() {
         "RENDER_CACHE_VERSION moved: regenerate GOLDEN at the new version (and set GOLDEN_VERSION) from golden_of"
     );
     let golden = |name: &str| GOLDEN.iter().find(|(n, _)| *n == name).map(|(_, keys)| *keys);
-    let mut all = KeyTerms::default();
+    let (mut all, mut all_but_stand_in) = (KeyTerms::default(), KeyTerms::default());
     for (name, set) in stable() {
         let alone = with(set, GOLDEN_VALUE);
         assert_eq!(Some(golden_of(alone)), golden(name), "{name} alone: the layout of a kept key changed without a version bump");
         set(&mut all, GOLDEN_VALUE);
+        if name != "stand_in" {
+            set(&mut all_but_stand_in, GOLDEN_VALUE);
+        }
     }
     assert_eq!(Some(golden_of(KeyTerms::default())), golden("none"), "no term");
     assert_eq!(Some(golden_of(all)), golden("all"), "every stable term");
+    // The invariant that keeps every ordinary picture hitting: the stand-in term is left out of a key when it is 0 (the
+    // photo's own file), so the keys of a photo whose original is there are those of the layout before the term existed.
+    // These literals were taken before it was added and have not moved since.
+    assert_eq!(Some(golden_of(all_but_stand_in)), golden("all but stand_in"), "the terms there were before the stand-in's");
+    assert_eq!(golden_of(KeyTerms { stand_in: 0, ..all }), golden_of(all_but_stand_in), "a stand-in of 0 is no term");
+    // (a thumbnail from the thumbnail-level source never has it: grid thumbnails are what they were)
+    assert_eq!(golden("stand_in").map(|k| k[4]), golden("none").map(|k| k[4]), "a grid thumbnail from the thumbnail level has no stand-in");
     // (a row for each term and no other: a term is added with its golden keys)
-    assert_eq!(GOLDEN.len(), stable().len() + 2, "a row for every stable term, none and all");
+    assert_eq!(GOLDEN.len(), stable().len() + 3, "a row for every stable term, none, all, and all but the stand-in's");
     // (a counter is no part of a kept key)
     let counted = KeyTerms { model_generation: 9, arrival: 4, ..all };
     assert_eq!(golden_of(counted), golden_of(all), "a per-process counter reached a kept key");

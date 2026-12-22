@@ -246,6 +246,16 @@ impl Availability {
         cached.map(|kept| kept.there)
     }
 
+    /// What is known of `path` without asking anyone to find out: the cached answer (`None` while unknown), and queues
+    /// no check. For what is worked out of many files at once (a catalogue's worth of cache keys), which must not queue
+    /// a check for each. Synchronous mode checks now, as [`Self::exists`] does.
+    pub fn peek(&self, path: &str) -> Option<bool> {
+        if self.background.is_none() {
+            return Some((self.probe)(path));
+        }
+        lock(&self.state).known.get(path).map(|kept| kept.there)
+    }
+
     /// `path` was just written here (a file another device sent): it is there now, whatever was kept
     /// for it a moment ago, instead of when its answer is next checked. No effect in synchronous mode,
     /// which checks at every question.

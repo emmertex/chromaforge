@@ -1336,9 +1336,6 @@ pub(crate) fn arrived_file(media: &mut crate::media::MediaCache, p: &lcc_catalog
     if old == Depth::Thumb && depth >= Depth::Preview {
         media.forget(p.id);
     }
-    // what was kept of its loupe views was made from what stood in for the file (no kept key has the arrival: it
-    // would not read the same after a restart)
-    media.forget_kept_views(p);
 }
 
 fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {
