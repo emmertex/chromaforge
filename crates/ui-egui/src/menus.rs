@@ -203,6 +203,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // {overlays: [guide names]}: which crop guides Cycle Crop Overlay visits (at least one)
     ("view.cropOverlays", "Set Crop Overlays to Cycle", None, ""),
     ("view.cropMaskOpacity", "Crop Mask Opacity", None, ""),
+    // {to: "photo" | "box"}: what a drag inside the crop box moves
+    ("view.cropDragMoves", "Set What a Crop Drag Moves", None, ""),
     ("photo.rate0", "Clear Rating", Some("0"), ""),
     ("photo.rate1", "Rate ★", Some("1"), ""),
     ("photo.rate2", "Rate ★★", Some("2"), ""),
@@ -1765,6 +1767,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "view.zoomFit" => {
             // the zoom control's Fit choice (and what a click on a zoomed photo goes back to)
             app.ui.zoom = app.ui.choose_zoom_level("fit").unwrap_or(Zoom::Fit);
+            // (a crop tool that holds the photo still fits it again)
+            app.crop_hold = None;
             Ok(Value::Null)
         }
         "view.zoom100" => {
@@ -1926,6 +1930,9 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 },
                 None => app.ui.pan,
             };
+            if zoom == Zoom::Fit && p.get("zoom").is_some() {
+                app.crop_hold = None;
+            }
             app.ui.zoom = zoom;
             app.ui.pan = pan;
             app.ui.zoom_anim = false;
@@ -2268,6 +2275,13 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
             app.ui.crop_overlay_cycle = CropOverlay::ALL.into_iter().filter(|o| picked.contains(o)).collect();
             Ok(json!({"overlays": app.ui.crop_overlay_cycle}))
+        }
+        "view.cropDragMoves" => {
+            let Some(to) = p.get("to").and_then(|v| serde_json::from_value::<crate::state::CropDragMoves>(v.clone()).ok()) else {
+                return Some(Err("view.cropDragMoves: to must be \"photo\" or \"box\"".into()));
+            };
+            app.ui.settings.crop_drag_moves = to;
+            Ok(json!({"to": to}))
         }
         "view.cropMaskOpacity" => {
             let level = p
