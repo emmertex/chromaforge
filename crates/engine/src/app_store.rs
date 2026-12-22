@@ -517,6 +517,16 @@ fn unix_secs() -> u64 {
     web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// `settings` with its camera profile id moved through `remap` (old id to new id, [`Session::library_profile_remap`]): `None`
+/// when it names none of the ids the store renamed. The one place that moves a profile id, for the photos of a library and for
+/// a record put back from an older copy.
+pub(crate) fn moved_profile(settings: &lcc_develop::DevelopSettings, remap: &BTreeMap<String, String>) -> Option<lcc_develop::DevelopSettings> {
+    let to = remap.get(&settings.profile.id)?;
+    let mut d = settings.clone();
+    d.profile.id = to.clone();
+    Some(d)
+}
+
 /// `a` and `b` name the same folder.
 pub fn same_path(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
@@ -1743,13 +1753,25 @@ impl Session {
         )
     }
 
+    /// The record of the merge of the open library into the shared store, when the library uses the store.
+    fn library_merge(&self) -> Option<Merged> {
+        let dir = self.library.as_ref().filter(|_| self.uses_app_store()).map(|l| l.dir.clone())?;
+        self.app_store.as_ref().and_then(|s| s.merged.iter().find(|m| same_path(Path::new(&m.library), &dir)).cloned())
+    }
+
+    /// The profile ids that the shared store renamed when the open library was merged into it, old id to new id (`None`: the
+    /// library keeps its own store, or the merge renamed none). The one map: [`Session::apply_store_remap`] moves the photos
+    /// of the library through it once, and a record that comes back from an old copy (a restored before-image of an import)
+    /// is moved through it by whoever puts it back ([`moved_profile`]).
+    pub(crate) fn library_profile_remap(&self) -> Option<BTreeMap<String, String>> {
+        self.library_merge().map(|m| m.remap).filter(|r| !r.is_empty())
+    }
+
     /// The open library's photos that name a profile id the store changed when it was merged move to
     /// the new id (once; not an undo step, saved with the library).
     pub(crate) fn apply_store_remap(&mut self) {
         let Some(dir) = self.library.as_ref().filter(|_| self.uses_app_store()).map(|l| l.dir.clone()) else { return };
-        let Some(m) = self.app_store.as_ref().and_then(|s| s.merged.iter().find(|m| same_path(Path::new(&m.library), &dir)).cloned()) else {
-            return;
-        };
+        let Some(m) = self.library_merge() else { return };
         if m.remapped || m.remap.is_empty() {
             return;
         }
@@ -1757,9 +1779,7 @@ impl Session {
             .catalog
             .photos()
             .filter_map(|p| {
-                let to = m.remap.get(&p.develop.profile.id)?;
-                let mut d = (*p.develop).clone();
-                d.profile.id = to.clone();
+                let d = moved_profile(&p.develop, &m.remap)?;
                 Some(lcc_catalog::Op::SetDevelop {
                     id: p.id,
                     settings: std::sync::Arc::new(d),

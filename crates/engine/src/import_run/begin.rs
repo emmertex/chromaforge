@@ -6,7 +6,7 @@
 //! forget). A start over that is unfinished is one too.
 //!
 //! **Continue** is refused, typed, when the import is unknown, is over (`Complete` or `Forgotten`), is damaged, is a start over
-//! (4b continues those: see [`Session::continue_import`]), or when the caller's `update_existing` is not the stored one
+//! (its own entry is [`Session::continue_start_over`]), or when the caller's `update_existing` is not the stored one
 //! (never silently ignored). A source whose stamp is not the stored one is [`ContinueRefusal::NeedsConfirmation`], and goes on
 //! once the caller says so; the stored stamp never changes.
 
@@ -14,6 +14,7 @@ use std::collections::HashSet;
 
 use lcc_catalog::imports::{Cursor, FailKind, ImportBegin, ImportId, ImportKind, ImportStatus, SourceStamp};
 
+use super::ending::Core;
 use super::{Counts, FileOutcome, Run, RunOptions, State};
 use crate::Session;
 use crate::before_group::PackLimits;
@@ -150,8 +151,7 @@ impl Session {
     ) -> Result<Run, Cannot> {
         let guard = self.begin_import_run().map_err(|_| Cannot::RunActive)?;
         Ok(Run {
-            guard,
-            id,
+            core: Core { guard, id },
             begin,
             options,
             update_existing,
@@ -197,7 +197,7 @@ impl Session {
             return Err(ContinueRefusal::Damaged);
         }
         if h.kind == ImportKind::StartOver {
-            // (the one place a start over is continued from: its four phases belong to the start over's own run)
+            // (its four phases belong to the start over's own run: [`Session::continue_start_over`])
             return Err(ContinueRefusal::StartOver);
         }
         if source.update_existing != h.update_existing {

@@ -63,11 +63,17 @@ pub mod exceptions_file;
 pub mod search;
 pub mod unit;
 
+mod counts;
+mod forget;
+mod plan;
+mod start_over;
+
 #[cfg(test)]
 pub(crate) mod testkit;
 
 mod begin;
 mod bind;
+mod ending;
 
 use std::collections::HashSet;
 
@@ -78,13 +84,17 @@ use lcc_catalog::imports::{
 use lcc_catalog::{CatalogError, Op, PhotoId};
 
 pub use begin::{BeginRefusal, BeginSource, Blocking, Cannot, ContinueRefusal, ContinueSource, ImportState, SourceChanged};
+pub use counts::{CountsRefusal, StartOverCounts, start_over_counts};
 pub use exceptions_file::{FileError, Written, exceptions_path};
+pub use forget::{ForgetOutcome, ForgetRefusal, Forgotten, StartOverLeft};
+pub use start_over::{OverCounts, OverEnded, OverFinal, OverProgress, OverStep, StartOverRefusal, StartOverRun};
 pub use unit::{Ask, Count, Planned, Planner, Record, SkippedRecord, Supply, Unit, UnitSource};
 
 use crate::Session;
 use crate::before_group::PackLimits;
-use crate::import_turn::{ImportRun, Refusal, Torn, TurnHost, TurnOutcome, Wait};
+use crate::import_turn::{Refusal, Torn, TurnHost, TurnOutcome, Wait};
 use bind::{PackFault, Prepacked, Unfit};
+use ending::{Closed, Core};
 use search::{Searched, TryHook};
 
 /// How many units a chunk takes at most (the chunk that creates all the albums is exempt).
@@ -268,8 +278,7 @@ struct Skip {
 
 /// One run of an import.
 pub struct Run {
-    guard: ImportRun,
-    id: ImportId,
+    core: Core,
     /// `Some` until the first chunk lands: that chunk creates the record.
     begin: Option<ImportBegin>,
     options: RunOptions,
@@ -321,7 +330,7 @@ fn next_phase(phase: Phase) -> Option<Phase> {
 
 impl Run {
     pub fn import(&self) -> ImportId {
-        self.id
+        self.core.id
     }
 
     pub fn counts(&self) -> &Counts {
@@ -359,68 +368,33 @@ impl Run {
     // ---- the end
 
     fn ended(&mut self, end: End, status: StatusWritten, file: FileOutcome, rejected: Option<Rejected>) -> Step {
-        let e = Ended { import: self.id, end, status, file, rejected, counts: self.counts.clone() };
+        let e = Ended { import: self.core.id, end, status, file, rejected, counts: self.counts.clone() };
         self.state = State::Over;
         self.end = Some(e.clone());
         Step::Ended(e)
     }
 
-    fn interrupted(&mut self) -> Step {
-        self.ended(End::Interrupted, StatusWritten::NotWritten, FileOutcome::NotAttempted, None)
-    }
-
-    fn torn(&mut self, t: Torn) -> Step {
-        self.ended(End::Torn(t), StatusWritten::NotWritten, FileOutcome::NotAttempted, None)
-    }
-
     /// The exceptions file from the stored rows of the import.
     fn write_file(&self, s: &Session) -> FileOutcome {
-        s.write_import_exceptions(self.id)
+        s.write_import_exceptions(self.core.id)
     }
 
-    /// Apply a logged status, with no checkpoint (the next save writes it).
-    fn queue_status(&mut self, s: &mut Session, host: TurnHost, status: ImportStatus) -> Result<StatusWritten, Torn> {
-        if s.catalog.import(self.id).is_none() {
-            return Ok(StatusWritten::NoRecord);
-        }
-        match s.set_import_status(&self.guard, host, self.id, status, false) {
-            TurnOutcome::Queued | TurnOutcome::Landed => {
-                if let Err(e) = s.persist() {
-                    log::warn!("import: the status could not be saved yet: {e}");
-                }
-                Ok(StatusWritten::Written)
-            }
-            TurnOutcome::Torn(t) => Err(t),
-            other => {
-                log::error!("import: the status {status:?} was not applied: {other:?}");
-                Ok(StatusWritten::NotWritten)
-            }
-        }
+    /// End as `closed` says (the exceptions file is made when the way it ended wants one).
+    fn close(&mut self, s: &Session, closed: Closed, rejected: Option<Rejected>) -> Step {
+        let file = if closed.file_wanted { self.write_file(s) } else { FileOutcome::NotAttempted };
+        self.ended(closed.end, closed.status, file, rejected)
     }
 
     /// End `Failed(kind)`: the status is written (not after a terminal turn that was not durable), then the exceptions file,
     /// whose failure does not change the end.
     fn fail(&mut self, s: &mut Session, host: TurnHost, kind: FailKind, rejected: Option<Rejected>) -> Step {
-        let status = match self.queue_status(s, host, ImportStatus::Failed(kind)) {
-            Ok(w) => w,
-            Err(t) => return self.torn(t),
-        };
-        let file = if status == StatusWritten::NoRecord { FileOutcome::NotAttempted } else { self.write_file(s) };
-        self.ended(End::Failed(kind), status, file, rejected)
-    }
-
-    /// End `Failed(kind)` after a terminal turn that was not durable: no status.
-    fn fail_without_status(&mut self, kind: FailKind) -> Step {
-        self.ended(End::Failed(kind), StatusWritten::NotWritten, FileOutcome::NotAttempted, None)
+        let closed = self.core.fail(s, host, kind);
+        self.close(s, closed, rejected)
     }
 
     fn cancelled(&mut self, s: &mut Session, host: TurnHost) -> Step {
-        let status = match self.queue_status(s, host, ImportStatus::Cancelled) {
-            Ok(w) => w,
-            Err(t) => return self.torn(t),
-        };
-        let file = if status == StatusWritten::NoRecord { FileOutcome::NotAttempted } else { self.write_file(s) };
-        self.ended(End::Cancelled, status, file, None)
+        let closed = self.core.cancelled(s, host);
+        self.close(s, closed, None)
     }
 
     // ---- the step
@@ -430,8 +404,8 @@ impl Run {
     pub fn step(&mut self, s: &mut Session, host: TurnHost, source: &mut dyn UnitSource) -> Step {
         let was_over = self.end.is_some();
         let step = self.step_inner(s, host, source);
-        if !was_over && matches!(step, Step::Ended(_)) && self.guard.is_current(s) {
-            s.end_import_run();
+        if !was_over && matches!(step, Step::Ended(_)) {
+            self.core.release(s);
         }
         step
     }
@@ -442,13 +416,8 @@ impl Run {
         match crate::guard::catch("an import step", || self.step_logic(s, host, source)) {
             Ok(step) => step,
             Err(_panic) => {
-                if s.catalog.is_suspect() {
-                    match s.handed_to_reopen(false) {
-                        TurnOutcome::Torn(t) => return self.torn(t),
-                        _ => return self.ended(End::Failed(FailKind::Internal), StatusWritten::NotWritten, FileOutcome::NotAttempted, None),
-                    }
-                }
-                self.ended(End::Failed(FailKind::Internal), StatusWritten::NotWritten, FileOutcome::NotAttempted, None)
+                let closed = self.core.after_panic(s);
+                self.close(s, closed, None)
             }
         }
     }
@@ -457,8 +426,8 @@ impl Run {
         if let Some(e) = &self.end {
             return Step::Ended(e.clone());
         }
-        if !self.guard.is_current(s) {
-            return self.interrupted();
+        if !self.core.is_current(s) {
+            return self.close(s, Core::interrupted(), None);
         }
         if self.cancel {
             return self.cancelled(s, host);
@@ -491,10 +460,10 @@ impl Run {
     }
 
     fn step_resume(&mut self, s: &mut Session, host: TurnHost) -> Step {
-        match s.set_import_status(&self.guard, host, self.id, ImportStatus::Running, true) {
+        match s.set_import_status(&self.core.guard, host, self.core.id, ImportStatus::Running, true) {
             TurnOutcome::Landed | TurnOutcome::Queued => {
                 // (what the follow-ups of any chunk had not finished: for every photo the import touched, not only the last chunk's)
-                s.follow_ups_for_import(self.id);
+                s.follow_ups_for_import(self.core.id);
                 self.state = State::Plan;
                 Step::Progress(Progress::Resumed)
             }
@@ -508,17 +477,8 @@ impl Run {
 
     /// The outcomes that every turn ends the same way for.
     fn after_other(&mut self, s: &mut Session, host: TurnHost, outcome: TurnOutcome) -> Step {
-        match outcome {
-            TurnOutcome::Torn(t) => self.torn(t),
-            TurnOutcome::Refused(Refusal::NotRunning) => self.interrupted(),
-            TurnOutcome::Refused(Refusal::NotReady(kind)) | TurnOutcome::NotDurable(kind) => self.fail(s, host, kind, None),
-            TurnOutcome::Refused(Refusal::NotAnEnding) | TurnOutcome::Refused(Refusal::Rejected(_)) => {
-                log::error!("import: a turn was refused: {outcome:?}");
-                self.fail(s, host, FailKind::Internal, None)
-            }
-            // (neither is what a chunk, a status with a checkpoint or an ending ends with)
-            TurnOutcome::Landed | TurnOutcome::Queued | TurnOutcome::Wait(_) => self.fail(s, host, FailKind::Internal, None),
-        }
+        let closed = self.core.after_other(s, host, outcome);
+        self.close(s, closed, None)
     }
 
     /// Ask for units and apply them, in one step: a plan is never kept while the user can change what it was made from (a
@@ -528,7 +488,7 @@ impl Run {
             self.state = State::Plan;
             return Step::Waits(w);
         }
-        let ask = Ask { import: self.id, cursor: self.cursor, limit: self.chunk_rows, update_existing: self.update_existing, skipped: &self.skipped };
+        let ask = Ask { import: self.core.id, cursor: self.cursor, limit: self.chunk_rows, update_existing: self.update_existing, skipped: &self.skipped };
         let supply = source.units(&ask, &mut Planner { catalog: &mut s.catalog });
         match supply {
             Supply::NotYet => {
@@ -647,9 +607,9 @@ impl Run {
             }
             FileOutcome::Failed(kind) => {
                 // (the lines must not be dropped unwritten: the import is not completed, and Continue tries again)
-                let status = match self.queue_status(s, host, ImportStatus::Failed(kind)) {
+                let status = match self.core.queue_status(s, host, ImportStatus::Failed(kind)) {
                     Ok(w) => w,
-                    Err(t) => return self.torn(t),
+                    Err(t) => return self.close(s, Core::torn(t), None),
                 };
                 self.ended(End::Failed(kind), status, FileOutcome::Failed(kind), None)
             }
@@ -657,7 +617,7 @@ impl Run {
     }
 
     fn step_terminal(&mut self, s: &mut Session, host: TurnHost) -> Step {
-        let outcome = s.terminal_turn(&self.guard, host, Op::ImportStatus { import: self.id, status: ImportStatus::Complete });
+        let outcome = s.terminal_turn(&self.core.guard, host, Op::ImportStatus { import: self.core.id, status: ImportStatus::Complete });
         match outcome {
             TurnOutcome::Landed => {
                 let file = std::mem::replace(&mut self.file, FileOutcome::NotAttempted);
@@ -669,7 +629,7 @@ impl Run {
             }
             // (no status: the before-images are already dropped in memory, and a `Failed` saved over them would leave an import
             // that a start over can no longer take back)
-            TurnOutcome::NotDurable(kind) => self.fail_without_status(kind),
+            TurnOutcome::NotDurable(kind) => self.close(s, Core::fail_without_status(kind), None),
             other => self.after_other(s, host, other),
         }
     }
@@ -715,8 +675,8 @@ fn skip_unit(u: &Unit, reason: &str) -> Unit {
 impl Run {
     /// One turn: `units` as a chunk that leaves the import at `cursor` (no unit: a phase advance, or the first chunk of an import).
     fn turn(&self, s: &mut Session, host: TurnHost, units: &[Unit], cursor: Cursor, prepacked: &Prepacked, bound: &mut Bound) -> TurnOutcome {
-        let (id, begin, has_before, pack) = (self.id, self.begin.clone(), &self.has_before, self.pack);
-        s.chunk_turn(&self.guard, host, |cat| {
+        let (id, begin, has_before, pack) = (self.core.id, self.begin.clone(), &self.has_before, self.pack);
+        s.chunk_turn(&self.core.guard, host, |cat| {
             let unfit = |bound: &mut Bound, e: Unfit| {
                 bound.unfit = Some(e);
                 CatalogError::Invalid("the import's units could not be bound to the library as it is".into())
@@ -813,7 +773,7 @@ impl Run {
             return self.replan(s, host);
         }
         let (index, reason, tries) = match found {
-            Searched::Torn(t) => return self.torn(t),
+            Searched::Torn(t) => return self.close(s, Core::torn(t), None),
             Searched::Unfit(Unfit::Stale) => return self.replan(s, host),
             Searched::Unfit(Unfit::Internal(why)) => {
                 log::error!("import: a chunk could not be bound: {why}");
