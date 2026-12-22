@@ -599,6 +599,7 @@ impl Updater {
         self.error = None;
         let (tx, rx) = std::sync::mpsc::channel();
         let feed = self.test_feed.clone();
+        // (no row: the check runs by itself after each start and answers in a moment; it only reads the release feed)
         let spawned = std::thread::Builder::new().name("lc-update-check".into()).spawn(move || {
             let checked = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lcc_updater::check(&opts, feed.as_deref(), None))) {
                 Ok(Ok(Some(u))) => lcc_updater::Checked::Found(Box::new(u)),

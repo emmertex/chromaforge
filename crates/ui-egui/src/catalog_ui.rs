@@ -330,6 +330,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
     let Some(mut dlg) = app.catalog_ui.dialog.clone() else { return };
     let welcoming = matches!(dlg, CatalogDialog::Welcome { .. });
+    let top_before = crate::widgets::top_modal(ctx);
 
     if welcoming && app.ui.dialog.is_some() {
         return;
@@ -446,6 +447,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|w| w.response.rect));
 
     // which leaves the app alone (a notice from the first start stays clickable)
+    let own_layer = shown.as_ref().map(|w| w.response.layer_id);
     if let Some(w) = shown.as_ref().filter(|_| !welcoming) {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
     }
@@ -454,7 +456,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
 
     // a question in front (tasks still running) takes the keys: the window stays behind it until it's answered
-    if !welcoming && app.quit_prompt.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !welcoming && app.quit_prompt.is_none() && crate::widgets::esc_for(own_layer, top_before) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         close = true;
     }
     if close {

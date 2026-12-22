@@ -588,6 +588,10 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&
             });
         });
     crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|w| w.response.rect));
+    // the card is the top modal window: Esc isn't taken by a window behind it (which would close it unanswered)
+    if let Some(w) = &shown {
+        ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
+    }
     chosen
 }
 
