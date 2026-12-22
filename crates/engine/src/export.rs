@@ -2458,14 +2458,15 @@ impl ExportOptions {
         // however often the template repeats it; like a `{text:…}` text, it is at most `MAX_TEXT` characters
         let custom = crate::rename::custom_token(&self.custom_text);
         let kept = name_fields(p, catalog, self);
-        let name =
-            crate::rename::expand_tokens_with(&base, p, n, 3, &|token, arg, tag| custom(token, arg, tag).or_else(|| name_tag_override(token, &kept)));
+        // a leading tag the settings left empty would leave its separator in front, and a name starting "-" reads as an
+        // option to command-line tools: the template's own front (the withheld tags and the separators after them) is
+        // left out, decided by what the template put there, never by trimming the expanded text, which would also eat
+        // a leading `_` or `-` of the photo's own name (a template that itself starts with a separator keeps it)
+        let template = base.get(leading_withheld_len(&base, &self.withheld_name_tags(p, catalog))..).unwrap_or(&base);
+        let name = crate::rename::expand_tokens_with(template, p, n, 3, &|token, arg, tag| {
+            custom(token, arg, tag).or_else(|| name_tag_override(token, &kept))
+        });
         let mut name = portable_stem(&name);
-        // a leading tag that was left empty would leave its separator in front, and a name starting "-" reads as an
-        // option to command-line tools (a template that itself starts with one keeps it)
-        if !base.starts_with(['-', '_']) && !self.withheld_name_tags(p, catalog).is_empty() {
-            name = portable_stem(name.trim_start_matches(['-', '_', ' ']));
-        }
         let (stem, ext) = p.file_name.rsplit_once('.').unwrap_or((&p.file_name, ""));
         // the catalog's own file name is cleaned like the expansion: a supplied catalog may hold separators
         let ext = crate::rename::one_path_segment(ext, '_');
@@ -2487,6 +2488,29 @@ impl ExportOptions {
             (format!("{name}.{}", self.format.extension()), cut)
         }
     }
+}
+
+/// The length in bytes of the front of `template` that withheld tags leave behind: the tags of `withheld` (as the template
+/// writes them, braces included) and, once one has been left out, the `-`, `_` and spaces after it. A separator before
+/// the first withheld tag is the template's own and stays; so does everything from the first other tag or text on.
+fn leading_withheld_len(template: &str, withheld: &[String]) -> usize {
+    let mut at = 0;
+    let mut left_out = false;
+    while let Some(rest) = template.get(at..) {
+        if rest.starts_with('{') {
+            let Some(tag) = rest.find('}').and_then(|end| rest.get(..=end)) else { break };
+            if !withheld.iter().any(|w| w == tag) {
+                break;
+            }
+            left_out = true;
+            at += tag.len();
+        } else if left_out && rest.starts_with(['-', '_', ' ']) {
+            at += 1;
+        } else {
+            break;
+        }
+    }
+    at
 }
 
 /// A file name stem every file system takes ([`crate::rename::portable_name`], forbidden characters

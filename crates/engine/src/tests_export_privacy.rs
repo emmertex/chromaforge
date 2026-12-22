@@ -632,6 +632,38 @@ fn a_withheld_leading_tag_leaves_no_separator_in_front() {
     assert_eq!(named(&p, MetadataPolicy::All, "{title}-{seq}"), "-001.jpg");
 }
 
+/// What a withheld tag leaves in front is decided by the template, not by the expanded text: a photo whose own name starts
+/// with `_` or `-` keeps it. Before, the whole expansion had its leading `-`, `_` and spaces trimmed, so a camera's
+/// `_DSC0001.NEF` came out as `DSC0001` and collided with the camera's `DSC0001`.
+#[test]
+fn a_withheld_tag_never_trims_the_photos_own_leading_separator() {
+    let s = Session::with_demo();
+    let mut p = sample_photo();
+    let copyright = MetadataPolicy::Copyright;
+    let named = |p: &lcc_catalog::Photo, metadata, naming: &str| {
+        ExportOptions { metadata, naming: naming.into(), ..Default::default() }.file_name_for(p, &s.catalog, 1)
+    };
+    assert!(p.meta.title.len() > 1 && p.meta.city.len() > 1, "the sample photo has values for the tags withheld below");
+    for (file, stem) in [("_DSC0001.NEF", "_DSC0001"), ("-1.NEF", "-1"), ("__a_b.NEF", "__a_b")] {
+        p.file_name = file.into();
+        // the title is withheld at the front, with the separator after it: the name's own start is kept
+        assert_eq!(named(&p, copyright, "{title}-{name}"), format!("{stem}.jpg"), "{file}");
+        assert_eq!(named(&p, copyright, "{title}_{city} {name}"), format!("{stem}.jpg"), "{file}: two withheld tags, separators between and after");
+        assert_eq!(named(&p, copyright, "{title}{name}"), format!("{stem}.jpg"), "{file}: no separator between");
+        // nothing withheld: the name as it always was
+        assert_eq!(named(&p, MetadataPolicy::All, "{name}"), format!("{stem}.jpg"), "{file}");
+        // every tag withheld: the original name, whatever it starts with
+        assert_eq!(named(&p, copyright, "{title}-{city}"), format!("{stem}.jpg"), "{file}: all empty");
+        // a withheld tag after the name leaves its separator behind (as `trip_{city}` does): the front is untouched
+        assert_eq!(named(&p, copyright, "{name}-{title}"), format!("{stem}-.jpg"), "{file}");
+        // only the separators after the withheld tag go; the template's own text after them stays
+        assert_eq!(named(&p, copyright, "{title}-v2-{name}"), format!("v2-{stem}.jpg"), "{file}");
+        // a separator the template starts with, or one before a withheld tag, is the template's
+        assert_eq!(named(&p, copyright, "_{title}{name}"), format!("_{stem}.jpg"), "{file}");
+        assert_eq!(named(&p, copyright, "x-{title}-{name}"), format!("x--{stem}.jpg"), "{file}");
+    }
+}
+
 /// Set or clear the library's position for `id`, as the map does (clearing one marks it removed).
 fn set_position(s: &mut Session, id: lcc_catalog::PhotoId, position: Option<(f64, f64)>) {
     let mut meta = s.catalog.photo(id).unwrap().meta.clone();
