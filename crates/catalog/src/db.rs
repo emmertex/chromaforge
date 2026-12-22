@@ -1713,6 +1713,8 @@ impl CatalogDb {
         let (records, new_settings) = self.encode(&changed)?;
         stats.encode_ms = t0.elapsed().as_secs_f64() * 1e3;
         let t1 = web_time::Instant::now();
+        #[cfg(any(test, feature = "test-support"))]
+        crate::fault::io("checkpoint.encoded").map_err(dberr)?;
 
         let db = self.handle()?;
         let txn = db.begin_write().map_err(dberr)?;
@@ -1803,6 +1805,9 @@ impl CatalogDb {
             }
             stats.photos_written = records.len();
             stats.photos_removed = removed.len();
+            // (the transaction holds the photos and not yet the import's rows: dropped, it holds neither)
+            #[cfg(any(test, feature = "test-support"))]
+            crate::fault::io("checkpoint.half").map_err(dberr)?;
 
             sync_map(&mut txn.open_table(COLLECTIONS).map_err(dberr)?, T_COLLECTIONS, &self.base.albums, &cat.albums, |k| k.0, full)?;
             sync_map(&mut txn.open_table(STACKS).map_err(dberr)?, T_STACKS, &self.base.stacks, &cat.stacks, |k| k.0, full)?;
@@ -1840,6 +1845,8 @@ impl CatalogDb {
                 }
             }
         }
+        #[cfg(any(test, feature = "test-support"))]
+        crate::fault::io("checkpoint.before-commit").map_err(dberr)?;
         txn.commit().map_err(dberr)?;
         drop(db);
         // the values of an import's end that were deleted were unreadable ones too: the store no longer holds them
@@ -1876,6 +1883,9 @@ impl CatalogDb {
         self.base.imports.clone_from(&cat.imports);
         self.base.head = Head::of(cat);
         self.last = stats;
+        // (the store holds it, and this struct knows it: whatever the call returns now, it landed)
+        #[cfg(any(test, feature = "test-support"))]
+        crate::fault::io("checkpoint.landed").map_err(dberr)?;
         Ok(stats)
     }
 

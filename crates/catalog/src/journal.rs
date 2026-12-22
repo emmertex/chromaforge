@@ -1019,6 +1019,8 @@ impl Journal {
         if let Err(e) = self.wait() {
             log::warn!("catalog: background snapshot failed ({e}); writing one now");
         }
+        #[cfg(any(test, feature = "test-support"))]
+        crate::fault::io("checkpoint.begin").map_err(io)?;
         // a failed log write is folded in first: the ops it lost are counted with `unlogged`
         let _ = self.check_log();
         let t0 = web_time::Instant::now();
@@ -1055,8 +1057,12 @@ impl Journal {
         // A crash here leaves old records in the log; they are skipped by seq on load.
         // (A log that is empty already is left as it is: replacing it with another empty file gives it a new inode and
         // modification time, which a backup copies again.)
+        #[cfg(any(test, feature = "test-support"))]
+        let reset_fault = crate::fault::io("checkpoint.log-reset");
+        #[cfg(not(any(test, feature = "test-support")))]
+        let reset_fault = Ok(());
         if !self.log_is_empty()
-            && let Err(e) = self.store.write_atomic(LOG, b"")
+            && let Err(e) = reset_fault.and_then(|()| self.store.write_atomic(LOG, b""))
         {
             // emptied, but the folder entry may not survive a power cut: the old log (records all `<= seq`) returns and
             // is skipped on load, so the reset still counts; say so
@@ -1379,6 +1385,13 @@ impl Journal {
     /// Ops a failed log write lost (saved by the next snapshot, which counts them).
     pub fn lost(&self) -> u64 {
         self.lost
+    }
+
+    /// `n` ops are applied to the catalog that neither the log nor a checkpoint has (an import's chunk whose checkpoint did not
+    /// land): they count as lost, so the next snapshot, which writes the whole catalog, counts and saves them
+    /// ([`Journal::wants_snapshot`] is true until then), and an append is refused until it has ([`Journal::append`]).
+    pub fn note_unsaved(&mut self, n: u64) {
+        self.lost = self.lost.saturating_add(n);
     }
 
     /// The log is long enough to be worth compacting.

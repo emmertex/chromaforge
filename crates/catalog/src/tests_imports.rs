@@ -972,3 +972,64 @@ fn a_library_of_a_newer_format_is_refused_untouched() {
     assert!(matches!(e, CatalogError::Newer(_)), "{e:?}");
     assert_eq!(std::fs::read(s.path().join(DB_FILE)).unwrap(), before);
 }
+
+#[test]
+fn a_change_noted_as_not_saved_is_written_by_the_next_snapshot_and_no_append_goes_past_it() {
+    let s = Scratch::new("imports-note-unsaved");
+    let (mut j, mut c, _) = open(s.path());
+    fill(&mut j, &mut c, 4);
+    j.snapshot(&c).unwrap();
+    // a chunk applied whose checkpoint did not land
+    c.apply(op(chunk(A, true, 1, 2))).unwrap();
+    j.note_unsaved(1);
+    assert_eq!((j.lost(), j.wants_snapshot()), (1, true));
+    // an edit after it cannot be appended: the log would hold it without the chunk the edit may be about
+    let rating = Op::SetRating { id: PhotoId(1), rating: 3 };
+    c.apply(rating.clone()).unwrap();
+    assert!(j.append(&c, std::slice::from_ref(&rating)).is_err());
+    assert_eq!(j.log_records(), 0);
+    // the snapshot that every save then makes counts it, and writes the chunk, its rows and the edit together
+    j.snapshot_with_unlogged(&c, 1).unwrap();
+    assert_eq!((j.lost(), j.log_records()), (0, 0));
+    let want = (c.imports().clone(), c.photo(PhotoId(1)).map(|p| p.rating));
+    drop(j);
+    let (_j, back, _) = open(s.path());
+    assert_eq!((back.imports().clone(), back.photo(PhotoId(1)).map(|p| p.rating)), want);
+}
+
+#[test]
+fn the_checkpoint_lists_the_points_it_passed_and_a_point_armed_stops_it_there_with_nothing_half_written() {
+    use crate::fault::{self, Action};
+    let s = Scratch::new("imports-fault-points");
+    let (mut j, mut c, _) = open(s.path());
+    fill(&mut j, &mut c, 4);
+    j.snapshot(&c).unwrap();
+    c.apply(op(chunk(A, true, 1, 2))).unwrap();
+    fault::start_listing();
+    j.snapshot_with_unlogged(&c, 1).unwrap();
+    let passed = fault::take_passed();
+    let order = ["checkpoint.begin", "checkpoint.encoded", "checkpoint.half", "checkpoint.before-commit", "checkpoint.landed"];
+    let at: Vec<usize> = order.iter().map(|p| passed.iter().position(|q| q == p).unwrap_or_else(|| panic!("{p} not passed: {passed:?}"))).collect();
+    assert!(at.windows(2).all(|w| w[0] < w[1]), "in the order of the steps: {passed:?}");
+    // (nothing is listed unless asked)
+    j.snapshot(&c).unwrap();
+    assert!(fault::take_passed().is_empty());
+
+    // a fault in the middle of the transaction leaves the store as it was
+    c.apply(op(chunk(A, false, 3, 2))).unwrap();
+    for point in ["checkpoint.encoded", "checkpoint.half", "checkpoint.before-commit"] {
+        fault::arm_point(point, 0, Action::Fail);
+        assert!(j.snapshot_with_unlogged(&c, 1).is_err(), "{point}");
+        fault::disarm_points();
+        let (_j2, back, _) = open(s.path());
+        assert_eq!(back.import(A).map(|r| r.chunks.len()), Some(1), "{point}: the store holds the chunk before it, and none of the later one");
+    }
+    // full drive: typed
+    fault::arm_point("checkpoint.half", 0, Action::Full);
+    assert!(matches!(j.snapshot_with_unlogged(&c, 1), Err(CatalogError::StorageFull(_))));
+    fault::disarm_points();
+    // the nth pass
+    fault::arm_point("checkpoint.begin", 1, Action::Fail);
+    j.snapshot_with_unlogged(&c, 1).expect("the first pass goes by");
+    fault::disarm_points();
+}
