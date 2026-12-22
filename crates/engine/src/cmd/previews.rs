@@ -781,8 +781,10 @@ pub struct Discarded {
 /// Discard the 1:1 previews of `ids` (memory and disk): all of them, or with `older_than` only
 /// those not built or shown for that long. A preview held only in memory (no library on disk) has
 /// no age and is kept unless all go. A photo's 1:1 preview is looked for under its key now and under the keys it had
-/// before a denoised picture, a model or a fill network came to it ([`Session::full_view_keys`]); one made under
-/// settings the photo no longer has is not found, as for any edit.
+/// in an earlier state of what its render depends on ([`Session::full_view_keys`], `KeyTerms::stable_states`): before
+/// its denoised picture was made, before its linear-DNG renderer was known, before any AI model was installed, with the
+/// Content-Aware fill on another network or none. One made under settings the photo no longer has is not found, as for
+/// any edit, nor one made under an AI model that another has since replaced, or under an earlier denoised picture.
 pub fn discard_full(s: &Session, ids: &[lcc_catalog::PhotoId], older_than: Option<std::time::Duration>) -> Discarded {
     let keys: Vec<_> = ids.iter().filter_map(|id| s.catalog.photo(*id)).flat_map(|p| Session::full_view_keys(p, s.view_terms(p))).collect();
     discard_keys(&s.media.rendered, &keys, older_than)

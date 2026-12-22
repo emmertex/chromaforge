@@ -11,7 +11,7 @@ use lcc_develop::{DevelopSettings, MaskComponent, MaskOp, MaskShape, Spot, SpotM
 use lcc_preview::Hash128;
 
 use crate::Session;
-use crate::media::{self, DenoiseSpec, KeyTerms, SourceLevel};
+use crate::media::{self, Class, DenoiseSpec, KeyTerms, SourceLevel};
 
 /// A demo session and two of its photos, which have different pixels (and so different content keys).
 fn two_photos() -> (Session, PhotoId, PhotoId) {
@@ -60,14 +60,19 @@ fn kinds(p: &Photo, settings: &DevelopSettings, terms: KeyTerms) -> Vec<(&'stati
 /// Setting one named term of a [`KeyTerms`].
 type Setter = fn(&mut KeyTerms, u64);
 
-/// The terms a launch can recompute from persisted state, and the counters that start at 0 in each launch.
-const STABLE: [(&str, Setter); 4] = [
-    ("denoise", |t, v| t.denoise = v),
-    ("fill", |t, v| t.fill = v),
-    ("linear_dng", |t, v| t.linear_dng = v),
-    ("models_installed", |t, v| t.models_installed = v),
-];
-const PER_PROCESS: [(&str, Setter); 2] = [("model_generation", |t, v| t.model_generation = v), ("arrival", |t, v| t.arrival = v)];
+/// The terms a launch can recompute from persisted state, and the counters that start at 0 in each launch: the two
+/// lists are the table's own ([`KeyTerms::TERMS`]), so a term added to it is in every test that goes over them.
+fn terms_of(class: Class) -> Vec<(&'static str, Setter)> {
+    KeyTerms::TERMS.iter().filter(|t| t.class == class).map(|t| (t.name, t.set)).collect()
+}
+
+fn stable() -> Vec<(&'static str, Setter)> {
+    terms_of(Class::Stable)
+}
+
+fn per_process() -> Vec<(&'static str, Setter)> {
+    terms_of(Class::PerProcess)
+}
 
 fn with(set: Setter, value: u64) -> KeyTerms {
     let mut t = KeyTerms::default();
@@ -84,7 +89,7 @@ fn every_key_kind_folds_the_stable_terms_and_only_the_in_memory_one_the_counters
     let settings = (*p.develop).clone();
     let plain = kinds(&p, &settings, KeyTerms::default());
     assert_eq!(plain.len(), 6);
-    for (term, set) in STABLE {
+    for (term, set) in stable() {
         let changed = kinds(&p, &settings, with(set, 0x1234_5678_9abc_def1));
         let other = kinds(&p, &settings, with(set, 0x1234_5678_9abc_def2));
         for (i, (name, key)) in plain.iter().enumerate() {
@@ -92,7 +97,7 @@ fn every_key_kind_folds_the_stable_terms_and_only_the_in_memory_one_the_counters
             assert_ne!(changed[i].1, other[i].1, "{name}: {term} 1 vs 2");
         }
     }
-    for (term, set) in PER_PROCESS {
+    for (term, set) in per_process() {
         let counted = kinds(&p, &settings, with(set, 7));
         let again = kinds(&p, &settings, with(set, 9));
         for (i, (name, key)) in plain.iter().enumerate() {
@@ -175,7 +180,7 @@ fn no_two_term_states_share_a_key() {
     assert_ne!(state(0, 1).fold(), state(1, 2).fold());
     assert_ne!(state(1, 2).fold(), state(2, 3).fold());
     // two terms of one value, whichever two, are not the absence of both
-    let all: Vec<(&str, Setter)> = STABLE.into_iter().chain(PER_PROCESS).collect();
+    let all: Vec<(&str, Setter)> = stable().into_iter().chain(per_process()).collect();
     for value in [1, 2, 0x2545_f491_4f6c_dd1d, u64::MAX] {
         for (i, (first, set_first)) in all.iter().enumerate() {
             for (second, set_second) in &all[i + 1..] {
@@ -190,8 +195,9 @@ fn no_two_term_states_share_a_key() {
     }
     // the stable terms alone are the same pairs, in the key kept on disk
     for value in [1, 0x2545_f491_4f6c_dd1d] {
-        for (i, (first, set_first)) in STABLE.iter().enumerate() {
-            for (second, set_second) in &STABLE[i + 1..] {
+        let stable = stable();
+        for (i, (first, set_first)) in stable.iter().enumerate() {
+            for (second, set_second) in &stable[i + 1..] {
                 let mut both = KeyTerms::default();
                 set_first(&mut both, value);
                 set_second(&mut both, value);
@@ -221,29 +227,76 @@ fn a_thumbnail_from_the_preview_source_is_cached_apart_and_no_counter_is_in_it()
     assert_eq!(KeyTerms { arrival: 1, model_generation: 5, ..KeyTerms::default() }.persisted(), 0, "a counter is not a stable term");
 }
 
-/// The states a photo's stable terms may have been in: each term set now, there or not yet. The current state is first.
+/// The states a photo's stable terms may have been in: each term set now, as it is or as it was before, in every
+/// combination. The current state is first.
 #[test]
-fn the_stable_states_are_each_set_term_there_or_not_yet() {
+fn the_stable_states_are_each_set_term_as_it_was_before_in_every_combination() {
     let none = KeyTerms::default();
     assert_eq!(none.stable_states(), vec![none], "nothing set, one state");
     let counters = KeyTerms { arrival: 3, model_generation: 2, ..none };
     assert_eq!(counters.stable_states(), vec![counters], "the counters are no part of it");
     let one = KeyTerms { denoise: 5, ..none };
     assert_eq!(one.stable_states(), vec![one, none]);
-    let two = KeyTerms { denoise: 5, fill: 6, arrival: 3, ..none };
+    let two = KeyTerms { denoise: 5, linear_dng: 6, arrival: 3, ..none };
     let states = two.stable_states();
     assert_eq!(states.len(), 4);
     assert_eq!(states[0], two, "the current state is first");
-    for want in [two, KeyTerms { denoise: 0, ..two }, KeyTerms { fill: 0, ..two }, KeyTerms { denoise: 0, fill: 0, ..two }] {
+    for want in [two, KeyTerms { denoise: 0, ..two }, KeyTerms { linear_dng: 0, ..two }, KeyTerms { denoise: 0, linear_dng: 0, ..two }] {
         assert!(states.contains(&want), "{want:?}");
     }
-    let all = KeyTerms { denoise: 1, fill: 2, linear_dng: 3, models_installed: 4, ..none };
+    // (every term set, to values no network has: the most states there are, each a key of its own)
+    let mut all = KeyTerms::default();
+    for (_, set) in stable() {
+        set(&mut all, 0x7777);
+    }
     let states = all.stable_states();
-    assert_eq!(states.len(), 16);
+    assert_eq!(states.len(), KeyTerms::max_stable_states(), "a term has fewer earlier values than its row allows for, or more");
+    assert!(states.len() <= media::MAX_STABLE_STATES);
+    assert_eq!(states[0], all);
     let mut keys: Vec<u64> = states.iter().map(|t| t.persisted()).collect();
     keys.sort_unstable();
     keys.dedup();
-    assert_eq!(keys.len(), 16, "every state is a key of its own");
+    assert_eq!(keys.len(), states.len(), "every state is a key of its own");
+}
+
+/// A term's earlier values are never cut short by its row's `up_to` (a value dropped is a 1:1 preview a discard does
+/// not find), whatever the term is now: each row's count holds for a value the term cannot have and for each it can.
+#[test]
+fn no_earlier_value_of_a_term_is_dropped_by_its_bound() {
+    for term in KeyTerms::TERMS {
+        let stamps = lcc_pipeline::spots::fill_model_stamps();
+        for now in [1, 0x7777, u64::MAX].into_iter().chain(stamps) {
+            let mut earlier = (term.earlier)(now);
+            earlier.retain(|v| *v != now);
+            earlier.sort_unstable();
+            earlier.dedup();
+            assert!(earlier.len() <= term.max_earlier, "{}: {} earlier values of {now:#x}, up to {}", term.name, earlier.len(), term.max_earlier);
+            if term.class == Class::PerProcess {
+                assert!(earlier.is_empty() && term.max_earlier == 0, "{}: a counter has no earlier state", term.name);
+            }
+        }
+    }
+    assert!(KeyTerms::max_stable_states() <= media::MAX_STABLE_STATES);
+}
+
+/// The fill network a photo's 1:1 preview was made with may be any the app has (none installed, either network): the
+/// states hold each, whichever is in use now.
+#[test]
+fn the_stable_states_hold_every_fill_network() {
+    let stamps = lcc_pipeline::spots::fill_model_stamps();
+    assert!(stamps.len() >= 2 && !stamps.contains(&0), "a stamp for no network and each network, none of them 'no term'");
+    let mut distinct = stamps.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), stamps.len());
+    for now in &stamps {
+        let states = KeyTerms { fill: *now, ..KeyTerms::default() }.stable_states();
+        assert_eq!(states.len(), stamps.len(), "this one and each other");
+        assert_eq!(states[0].fill, *now);
+        for stamp in &stamps {
+            assert!(states.iter().any(|t| t.fill == *stamp), "now {now:#x}: {stamp:#x}");
+        }
+    }
 }
 
 /// Two photos with the same settings and size never share a key, of any kind a photo's identity is in: the
@@ -499,4 +552,213 @@ fn the_terms_follow_the_models_and_the_fill() {
     let pm = kinds(&p, &masked, t(&masked));
     let pm0 = kinds(&p, &masked, t(&plain));
     assert_ne!(pm[0].1, pm0[0].1, "the in-memory key follows the model generation");
+}
+
+/// The renderer version the golden numbers below were taken at.
+const GOLDEN_VERSION: u64 = 99;
+
+/// The value each stable term has in the golden states (no tag or other term can stand for it).
+const GOLDEN_VALUE: u64 = 0x2545_f491_4f6c_dd1d;
+
+/// What a state's keys are, in this order: the stable terms as one number, a kept view (cropped, uncropped), a variant
+/// tile, and a grid thumbnail made from each source level (thumbnail, preview, original).
+fn golden_of(terms: KeyTerms) -> [u128; 7] {
+    let mut p =
+        Photo::new(PhotoId(7), lcc_catalog::Source::File { path: "/golden.jpg".into() }, "golden.jpg", "jpeg", 100, 80, "2026-01-01T00:00:00");
+    p.content_hash = Some("golden-content".into());
+    // (the machine's own camera profiles and sensor maps are given: only the layout is pinned here)
+    let (profiles, sensor, settings_hash) = (0x1111_2222_3333_4444, 0x5555_6666_7777_8888, 0x0123_4567_89ab_cdef);
+    let kept = |kind: &str, shape: u64| media::kept_key_of(&p, kind, settings_hash, shape, profiles, sensor, terms).0;
+    let thumb = |level: SourceLevel| {
+        media::thumb_key_of("golden-content", settings_hash, 256, GOLDEN_VERSION, profiles, sensor, terms.at(level).thumb_salt(level)).0
+    };
+    [
+        u128::from(terms.persisted()),
+        kept("view", 1),
+        kept("view", 0),
+        kept("variant", 128),
+        thumb(SourceLevel::Thumb),
+        thumb(SourceLevel::Preview),
+        thumb(SourceLevel::Full),
+    ]
+}
+
+/// The keys of the golden states, as taken at [`GOLDEN_VERSION`]: each stable term alone (by its name in
+/// [`KeyTerms::TERMS`]), none, and all of them.
+///
+/// A key kept on disk is read by the next launch, so its layout (the order of what [`media::kept_key_of`] and
+/// [`media::thumb_key_of`] mix in, each term's tag, how the terms are folded to one number, the tag of a source level) is
+/// a promise to every picture already kept. These numbers pin it: when one of them changes the layout has, which
+/// must be accompanied by a bump of `RENDER_CACHE_VERSION` (so what was kept is not read as the new layout's) and a
+/// regeneration of this table at the new version, in the same commit. A new stable term is one more row.
+const GOLDEN: &[(&str, [u128; 7])] = &[
+    (
+        "denoise",
+        [
+            0x69ac_632e_14c1_cd93,
+            0x7824_e10f_5c07_a778_a54c_1f17_13ea_814b,
+            0x568f_b799_9405_7979_5851_6820_4d48_bcf5,
+            0x8a6b_87e1_04b2_68da_c381_f1e0_e94d_de1a,
+            0x613d_1c2c_743c_45b5_21ec_e2e7_500a_8053,
+            0x0aa3_b6c4_6fee_928c_e3a9_db81_915d_3258,
+            0xee57_700f_693b_e318_a380_d2ac_a2f6_0993,
+        ],
+    ),
+    (
+        "fill",
+        [
+            0x23a3_1747_5684_b1cd,
+            0xddfc_9965_84ec_266b_2209_5cdb_9d60_90a2,
+            0x7eb4_4544_e1ec_f1c8_8334_529a_e16b_b510,
+            0xa472_f384_0e10_c1bd_6763_6e63_0f72_58e9,
+            0xbb72_3a65_e8e5_cba2_488d_0b86_9bf6_fec1,
+            0x1061_82c5_0832_3183_b5aa_0734_cae4_34c3,
+            0x30c9_16f7_0b48_1fc4_17aa_f383_2cf5_6d3a,
+        ],
+    ),
+    (
+        "linear_dng",
+        [
+            0x9dec_293f_5933_4791,
+            0xd7c0_c81e_9c84_2a75_1a99_112b_a8f1_2032,
+            0x452d_b5aa_55d1_e889_af6e_cb17_6691_72cf,
+            0xf26e_9911_699e_0807_693e_2ce2_4611_3bcc,
+            0xc2e1_38ba_53ef_7874_5abb_fa5f_3242_02f9,
+            0x4bc9_da12_2464_45ed_e099_a7e5_4332_52d8,
+            0xe6fa_2bb4_4953_bcaa_c61d_d4ed_6e13_9831,
+        ],
+    ),
+    (
+        "models_installed",
+        [
+            0x03e9_0081_7dba_1f71,
+            0xf828_f1df_ac21_f8cd_babb_68c8_760c_0e72,
+            0x80c1_d719_ee0b_c798_6fb4_2b46_0465_dc99,
+            0x53a2_b559_a273_ad42_dc71_334d_8b69_a442,
+            0xd17c_02a4_e035_0df0_0ff7_888c_0e07_92a6,
+            0x0ea0_5a79_64f6_af98_9784_2c76_ccf4_2c03,
+            0x177b_b87f_58c4_5cb8_f21d_e7b7_c0c2_f606,
+        ],
+    ),
+    (
+        "none",
+        [
+            0x0000_0000_0000_0000,
+            0x826d_63e4_00fd_13ec_c092_5729_6184_b28b,
+            0xbbb0_8201_0413_683d_8bea_1f75_4c62_cf88,
+            0xde90_998a_c878_3601_1ad2_1b79_bdc5_ebd5,
+            0x89da_b725_1f5d_6fa7_149d_5f0f_3957_5109,
+            0xdf81_6f56_6934_4d41_0924_cb7e_dd10_91f0,
+            0x8eb5_4b3d_9aa3_ba51_de8c_7d6b_d7ea_a307,
+        ],
+    ),
+    (
+        "all",
+        [
+            0x14af_adbf_00c1_38ef,
+            0x110e_0788_d3d5_4a85_c9d1_8fa7_94c3_e3a2,
+            0xfab2_44a2_d051_6166_8173_1323_6e64_70d7,
+            0x430b_237e_b838_4412_bbf7_7ee1_eb5b_241b,
+            0x6cf6_b4a6_1676_09b5_c4c1_f34a_084b_01c1,
+            0xf25f_67d9_11e4_1f13_671c_2e5e_7394_fee7,
+            0xb8ea_cb27_5952_faa7_4464_8757_5790_c6fb,
+        ],
+    ),
+];
+
+#[test]
+fn the_kept_keys_layout_is_pinned_by_golden_keys_of_the_renderer_version() {
+    assert_eq!(
+        media::RENDER_CACHE_VERSION,
+        GOLDEN_VERSION,
+        "RENDER_CACHE_VERSION moved: regenerate GOLDEN at the new version (and set GOLDEN_VERSION) from golden_of"
+    );
+    let golden = |name: &str| GOLDEN.iter().find(|(n, _)| *n == name).map(|(_, keys)| *keys);
+    let mut all = KeyTerms::default();
+    for (name, set) in stable() {
+        let alone = with(set, GOLDEN_VALUE);
+        assert_eq!(Some(golden_of(alone)), golden(name), "{name} alone: the layout of a kept key changed without a version bump");
+        set(&mut all, GOLDEN_VALUE);
+    }
+    assert_eq!(Some(golden_of(KeyTerms::default())), golden("none"), "no term");
+    assert_eq!(Some(golden_of(all)), golden("all"), "every stable term");
+    // (a row for each term and no other: a term is added with its golden keys)
+    assert_eq!(GOLDEN.len(), stable().len() + 2, "a row for every stable term, none and all");
+    // (a counter is no part of a kept key)
+    let counted = KeyTerms { model_generation: 9, arrival: 4, ..all };
+    assert_eq!(golden_of(counted), golden_of(all), "a per-process counter reached a kept key");
+}
+
+/// Two different terms with the same value are not the same key (a tag used twice, or a term that stands for another
+/// once it is folded), whatever the value, in every key that carries it.
+#[test]
+fn no_two_different_terms_with_the_same_value_give_the_same_key() {
+    let terms: Vec<(&str, Class, Setter)> = KeyTerms::TERMS.iter().map(|t| (t.name, t.class, t.set)).collect();
+    assert!(terms.len() >= 6);
+    for value in [1, 2, 7, 0x2545_f491_4f6c_dd1d, u64::MAX] {
+        for (i, (first, first_class, set_first)) in terms.iter().enumerate() {
+            for (second, second_class, set_second) in &terms[i + 1..] {
+                let (a, b) = (with(*set_first, value), with(*set_second, value));
+                assert_ne!(a.fold(), b.fold(), "{first} and {second} at {value:#x}: the in-memory number");
+                if *first_class == Class::Stable && *second_class == Class::Stable {
+                    assert_ne!(a.persisted(), b.persisted(), "{first} and {second} at {value:#x}: the persisted number");
+                    for level in [SourceLevel::Thumb, SourceLevel::Preview, SourceLevel::Full] {
+                        assert_ne!(a.thumb_salt(level), b.thumb_salt(level), "{first} and {second} at {value:#x}: a thumbnail from {level:?}");
+                    }
+                    assert_ne!(golden_of(a), golden_of(b), "{first} and {second} at {value:#x}: a kept key");
+                }
+            }
+        }
+    }
+    // the tags themselves: no two terms share one, and neither is a source level's or the stable part's
+    let mut tags: Vec<u64> = KeyTerms::TERMS.iter().map(|t| t.tag).chain([media::TERM_LEVEL, media::TERM_PERSISTED]).collect();
+    let count = tags.len();
+    tags.sort_unstable();
+    tags.dedup();
+    assert_eq!(tags.len(), count, "a tag is used twice");
+    assert!(!tags.contains(&0));
+}
+
+/// What `golden_of` takes for the first photo is also what is asked of a photo's key by the loupe, the 1:1 view and the
+/// tile (their keys are made by `kept_key`, which is `kept_key_of` with the machine's own two numbers).
+#[test]
+fn a_kept_key_is_its_layout_with_the_machines_own_profiles_and_sensor_maps() {
+    let (s, a, _) = two_photos();
+    let p = photo(&s, a);
+    let terms = KeyTerms { denoise: 3, fill: 5, ..KeyTerms::default() };
+    let at = |profiles: u64, sensor: u64| media::kept_key_of(&p, "view", 9, 1, profiles, sensor, terms);
+    assert_eq!(media::kept_key(&p, "view", 9, 1, terms), at(crate::camera_profiles::cache_key(), media::sensor_key(&p)));
+    assert_ne!(at(1, 2), at(2, 2), "the camera profiles");
+    assert_ne!(at(1, 2), at(1, 3), "the sensor maps");
+}
+
+/// A 1:1 preview built when the photo's Content-Aware fill used another network, or none was installed, is found by a
+/// discard, whichever network is in use now.
+#[test]
+fn discarding_one_to_one_previews_finds_those_built_with_another_fill_network() {
+    let (mut s, a, _) = two_photos();
+    let mut d = (*s.develop_of(a).unwrap()).clone();
+    d.spots = vec![Spot { mode: SpotMode::Fill, ..Default::default() }];
+    s.set_develop(a, d, "test").unwrap();
+    let p = photo(&s, a);
+    let now = s.view_terms(&p);
+    assert_ne!(now.fill, 0, "a Content-Aware fill has a network's stamp");
+    let img = || std::sync::Arc::new(lcc_raster::Rgba8::new(2, 2));
+    // a 1:1 preview kept under each network state there is (the one in use now among them)
+    let keys: Vec<Hash128> =
+        lcc_pipeline::spots::fill_model_stamps().into_iter().map(|fill| Session::full_view_key(&p, KeyTerms { fill, ..now })).collect();
+    for key in &keys {
+        s.media.rendered.put(*key, img());
+    }
+    assert!(keys.contains(&Session::full_view_key(&p, now)), "the one now is among them");
+    let r = crate::cmd::previews::discard_full(&s, &[a], None);
+    assert_eq!(r.removed, keys.len(), "one built with each network, or none, is found");
+    for key in &keys {
+        assert!(!s.media.rendered.contains(*key));
+    }
+    // and one made under a value no network has is not guessed
+    let odd = Session::full_view_key(&p, KeyTerms { fill: 0x1234, ..now });
+    s.media.rendered.put(odd, img());
+    assert_eq!(crate::cmd::previews::discard_full(&s, &[a], None).removed, 0);
+    assert!(s.media.rendered.contains(odd));
 }

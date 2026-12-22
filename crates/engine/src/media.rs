@@ -2745,82 +2745,174 @@ fn models_installed() -> u64 {
         | u64::from(lcc_pipeline::depth_model::has_depth_model()) << 2
 }
 
-/// What a render of a photo with some settings depends on beyond its pixels, its settings and its size: the one
-/// place those terms are collected ([`MediaCache::key_terms`]) and the one way they enter a key ([`Self::persisted`],
-/// [`Self::fold`]). Every cache key of a render takes its terms from here, so a term added here reaches all of them.
-///
-/// There are two kinds, and a key takes the kind that fits where it lives:
-/// - **stable** terms come from persisted content or state (a denoised picture's name, the Content-Aware fill network,
-///   the linear-DNG renderer, which models are installed), so the same photo in the same state has them in every
-///   launch. A key that may be written to the disk cache (kept view, 1:1, variant and face tile, grid thumbnail,
-///   [`kept_key`], [`thumb_key`]) takes these alone ([`Self::persisted`]).
-/// - **per-process** terms are counters that restart at 0 with every launch (the peer-sync arrival number, the
-///   auto-mask model generation). In a persisted key one launch's value would be another launch's for a different
-///   state (a stale picture served), and a picture made under one would never be found again. They enter only keys
-///   that never leave the process ([`memory_key`], the quick view's job key), through [`Self::fold`].
-///
-/// Each term enters a key through its own tag, so no two values can cancel and none stands for another.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct KeyTerms {
-    /// Stable: the key of the photo's denoised product ([`MediaCache::denoise_salt`]). 0 when it uses none.
-    pub denoise: u64,
-    /// Stable: the Content-Aware fill network ([`lcc_pipeline::spots::fill_model_stamp`]). 0 when no spot uses one.
-    pub fill: u64,
-    /// Stable: the linear-DNG renderer ([`crate::linear_dng::cache_term`]). 0 for any other photo, or one not read yet.
-    pub linear_dng: u64,
-    /// Stable: which AI models are installed ([`models_installed`]), for a photo whose masks use an automatic selection.
-    pub models_installed: u64,
-    /// Per process: the auto-mask model generation plus one (so a fresh process is not 0), for such a photo.
-    pub model_generation: u64,
-    /// Per process: the last arrival of the photo's file from another device ([`MediaCache::arrival`]): 0 for none, and
-    /// for a render from the thumbnail-level source ([`Self::at`]).
-    pub arrival: u64,
+/// How a term of [`KeyTerms`] may enter a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Class {
+    /// Recomputed from persisted content or state in every launch: in every key, the ones kept on disk too.
+    Stable,
+    /// A counter that starts again at 0 in each launch: only in a key that never leaves the process.
+    PerProcess,
 }
 
-/// The tag each term (and a source level) has in a key: never reused, never reordered.
-const TERM_DENOISE: u64 = 0x01;
-const TERM_FILL: u64 = 0x02;
-const TERM_LINEAR_DNG: u64 = 0x03;
-const TERM_MODELS_INSTALLED: u64 = 0x04;
-const TERM_MODEL_GENERATION: u64 = 0x05;
-const TERM_ARRIVAL: u64 = 0x06;
-const TERM_LEVEL: u64 = 0x07;
-const TERM_PERSISTED: u64 = 0x08;
+/// What a term is at the thumbnail-level source ([`KeyTerms::at`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtThumb {
+    /// As it is.
+    Keep,
+    /// 0: a render from the thumbnail level does not take it.
+    Zero,
+}
+
+/// One term of [`KeyTerms`]: what [`key_terms!`] makes of each line of its definition.
+pub(crate) struct Term {
+    /// The field's name.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub name: &'static str,
+    /// The tag it has in a key: never reused, never reordered ([`TERM_LEVEL`] and [`TERM_PERSISTED`] are two more).
+    pub tag: u64,
+    pub class: Class,
+    pub at_thumb: AtThumb,
+    pub get: fn(&KeyTerms) -> u64,
+    pub set: fn(&mut KeyTerms, u64),
+    /// The values the term may have had before `now` (not 0): what [`KeyTerms::stable_states`] tries, at most
+    /// `max_earlier` of them. Only a stable term has any.
+    pub earlier: fn(now: u64) -> Vec<u64>,
+    pub max_earlier: usize,
+}
+
+/// The values a term that is only there or not (a denoised picture made, a header read, a model installed) had before:
+/// not there yet.
+fn cleared(_: u64) -> Vec<u64> {
+    vec![0]
+}
+
+/// The values of a counter's earlier states are not guessed (a counter is not in a kept key).
+fn never(_: u64) -> Vec<u64> {
+    Vec::new()
+}
+
+/// The Content-Aware fill network the picture may have been made with before this one: every state the fill's model
+/// can be in ([`lcc_pipeline::spots::fill_model_stamps`]: none installed, each network), the one now left out.
+fn other_fill_networks(_: u64) -> Vec<u64> {
+    lcc_pipeline::spots::fill_model_stamps()
+}
+
+/// Defines [`KeyTerms`]: the struct and the one table of its terms ([`KeyTerms::TERMS`]) are made from the same lines,
+/// so a term cannot be in one and not the other, and every use of the terms ([`KeyTerms::persisted`], [`KeyTerms::fold`],
+/// [`KeyTerms::at`], [`KeyTerms::stable_states`], the tests' lists) goes through the table. A new term is one line here
+/// (its class, its field, its tag, what it is at the thumbnail level, its earlier values and how many at most) and its
+/// value where [`MediaCache::key_terms`] builds the struct (which names every field).
+macro_rules! key_terms {
+    ($($(#[$doc:meta])* $class:ident $field:ident = $tag:literal, at_thumb $thumb:ident, earlier $earlier:expr, up_to $max:literal;)*) => {
+        /// What a render of a photo with some settings depends on beyond its pixels, its settings and its size: the one
+        /// place those terms are collected ([`MediaCache::key_terms`]) and the one way they enter a key
+        /// ([`Self::persisted`], [`Self::fold`]). Every cache key of a render takes its terms from here, so a term added
+        /// here reaches all of them.
+        ///
+        /// There are two kinds ([`Class`]), and a key takes the kind that fits where it lives:
+        /// - **stable** terms come from persisted content or state (a denoised picture's name, the Content-Aware fill
+        ///   network, the linear-DNG renderer, which models are installed), so the same photo in the same state has them
+        ///   in every launch. A key that may be written to the disk cache (kept view, 1:1, variant and face tile, grid
+        ///   thumbnail, [`kept_key`], [`thumb_key`]) takes these alone ([`Self::persisted`]).
+        /// - **per-process** terms are counters that restart at 0 with every launch (the peer-sync arrival number, the
+        ///   auto-mask model generation). In a persisted key one launch's value would be another launch's for a
+        ///   different state (a stale picture served), and a picture made under one would never be found again. They
+        ///   enter only keys that never leave the process ([`memory_key`], the quick view's job key), through
+        ///   [`Self::fold`].
+        ///
+        /// Each term enters a key through its own tag, so no two values can cancel and none stands for another.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub(crate) struct KeyTerms {
+            $($(#[$doc])* pub $field: u64,)*
+        }
+
+        impl KeyTerms {
+            /// The terms, in the order their tags enter a key.
+            pub(crate) const TERMS: &'static [Term] = &[$(Term {
+                name: stringify!($field),
+                tag: $tag,
+                class: Class::$class,
+                at_thumb: AtThumb::$thumb,
+                get: |t| t.$field,
+                set: |t, v| t.$field = v,
+                earlier: $earlier,
+                max_earlier: $max,
+            },)*];
+        }
+    };
+}
+
+key_terms! {
+    /// Stable: the key of the photo's denoised product ([`MediaCache::denoise_salt`]). 0 when it uses none.
+    Stable denoise = 0x01, at_thumb Keep, earlier cleared, up_to 1;
+    /// Stable: the Content-Aware fill network ([`lcc_pipeline::spots::fill_model_stamp`]). 0 when no spot uses one.
+    Stable fill = 0x02, at_thumb Keep, earlier other_fill_networks, up_to 3;
+    /// Stable: the linear-DNG renderer ([`crate::linear_dng::cache_term`]). 0 for any other photo, or one not read yet.
+    Stable linear_dng = 0x03, at_thumb Keep, earlier cleared, up_to 1;
+    /// Stable: which AI models are installed ([`models_installed`]), for a photo whose masks use an automatic selection.
+    Stable models_installed = 0x04, at_thumb Keep, earlier cleared, up_to 1;
+    /// Per process: the auto-mask model generation plus one (so a fresh process is not 0), for such a photo.
+    PerProcess model_generation = 0x05, at_thumb Keep, earlier never, up_to 0;
+    /// Per process: the last arrival of the photo's file from another device ([`MediaCache::arrival`]): 0 for none, and
+    /// for a render from the thumbnail-level source ([`Self::at`]).
+    PerProcess arrival = 0x06, at_thumb Zero, earlier never, up_to 0;
+}
+
+/// The tag a source level has in a key (the terms' are in [`KeyTerms::TERMS`]).
+pub(crate) const TERM_LEVEL: u64 = 0x07;
+/// The tag the stable terms have, as one number, in [`KeyTerms::fold`].
+pub(crate) const TERM_PERSISTED: u64 = 0x08;
+
+/// The most states [`KeyTerms::stable_states`] may give for one photo: each is a key looked for on disk per photo when old
+/// 1:1 previews are discarded, and every stable term multiplies the count. A new stable term, or one with more earlier
+/// values, that takes it past this stops the build ([`KeyTerms::max_stable_states`]).
+pub(crate) const MAX_STABLE_STATES: usize = 128;
+
+const _: () = assert!(
+    KeyTerms::max_stable_states() <= MAX_STABLE_STATES,
+    "the stable terms have more states than MAX_STABLE_STATES: lower a term's `up_to` or raise the cap knowing what it costs"
+);
 
 /// `terms` (tag, value) as one number: 0 when every value is 0 (no term), else a hash of the tagged values that is
 /// never 0. A term whose value is 0 is left out, so it is not in a key it does not apply to.
-fn tagged(terms: &[(u64, u64)]) -> u64 {
+fn tagged(terms: impl IntoIterator<Item = (u64, u64)>) -> u64 {
     let mut k = Hasher128::new();
     let mut any = false;
-    for (tag, value) in terms.iter().filter(|(_, v)| *v != 0) {
-        k.u64(*tag).u64(*value);
+    for (tag, value) in terms.into_iter().filter(|(_, v)| *v != 0) {
+        k.u64(tag).u64(value);
         any = true;
     }
     if any { k.finish().0 as u64 | 1 } else { 0 }
 }
 
 impl KeyTerms {
+    /// The terms of one class, as (tag, value).
+    fn tagged_of(&self, class: Class) -> impl Iterator<Item = (u64, u64)> + '_ {
+        Self::TERMS.iter().filter(move |t| t.class == class).map(|t| (t.tag, (t.get)(self)))
+    }
+
     /// The stable terms as one number, 0 when there are none: what a key that is kept on disk mixes in (only when it is
     /// not 0). It is the same in every launch for a photo in the same state.
     pub(crate) fn persisted(self) -> u64 {
-        tagged(&[
-            (TERM_DENOISE, self.denoise),
-            (TERM_FILL, self.fill),
-            (TERM_LINEAR_DNG, self.linear_dng),
-            (TERM_MODELS_INSTALLED, self.models_installed),
-        ])
+        tagged(self.tagged_of(Class::Stable))
     }
 
     /// All the terms as one number, 0 when there are none: what a key that stays in memory mixes in. It moves with an
     /// arrival and with a model install, which a persisted key does not.
     pub(crate) fn fold(self) -> u64 {
-        tagged(&[(TERM_PERSISTED, self.persisted()), (TERM_MODEL_GENERATION, self.model_generation), (TERM_ARRIVAL, self.arrival)])
+        tagged(std::iter::once((TERM_PERSISTED, self.persisted())).chain(self.tagged_of(Class::PerProcess)))
     }
 
     /// The terms of a render reading `level`: a file another device sent renders afresh, not what is made from the
     /// thumbnail level (grid thumbnails are cached by their own key and the better file changes little of them).
     pub(crate) fn at(self, level: SourceLevel) -> Self {
-        if level == SourceLevel::Thumb { Self { arrival: 0, ..self } } else { self }
+        let mut at = self;
+        if level == SourceLevel::Thumb {
+            for term in Self::TERMS.iter().filter(|t| t.at_thumb == AtThumb::Zero) {
+                (term.set)(&mut at, 0);
+            }
+        }
+        at
     }
 
     /// The salt of a grid thumbnail's [`thumb_key`] made from `level`: a thumbnail read from the preview source is
@@ -2828,27 +2920,53 @@ impl KeyTerms {
     /// #1197 render again). Only the stable terms are in it: a thumbnail is kept on disk.
     pub(crate) fn thumb_salt(self, level: SourceLevel) -> u64 {
         let stable = self.persisted();
-        if level == SourceLevel::Thumb { stable } else { tagged(&[(TERM_PERSISTED, stable), (TERM_LEVEL, level as u64 + 1)]) }
+        if level == SourceLevel::Thumb { stable } else { tagged([(TERM_PERSISTED, stable), (TERM_LEVEL, level as u64 + 1)]) }
     }
 
-    /// The states these terms' stable part may have been in on its way to now, now included: each term that is set now
-    /// either as it is or not yet there (a denoised picture made later, a model installed later, a header read later).
-    /// A picture kept before a term appeared is under the key of such a state, which is how one finds it again
-    /// ([`Session::full_view_keys`]). A term that was another value, or was set and has gone, is not guessed.
+    /// The most states [`Self::stable_states`] can give: one for each choice of every stable term's value, now or one
+    /// of its `max_earlier` earlier ones. Held to [`MAX_STABLE_STATES`] at compile time.
+    pub(crate) const fn max_stable_states() -> usize {
+        let mut states = 1usize;
+        let mut rest = Self::TERMS;
+        while let [term, tail @ ..] = rest {
+            if matches!(term.class, Class::Stable) {
+                states = states.saturating_mul(1 + term.max_earlier);
+            }
+            rest = tail;
+        }
+        states
+    }
+
+    /// The states these terms' stable part may have been in on its way to now, now included and first: each term that
+    /// is set now is, in turn, as it is or one of the values it had before (`earlier` of its row in [`Self::TERMS`]:
+    /// a denoised picture, a model, a header not there yet; the fill network another one or none), all combinations.
+    /// A picture kept before a term appeared or changed is under the key of such a state, which is how one finds it
+    /// again ([`Session::full_view_keys`]). What the term's row does not list is not guessed, and there are at most
+    /// [`Self::max_stable_states`] of them.
     pub(crate) fn stable_states(self) -> Vec<Self> {
         let mut states = vec![self];
-        // (each set term doubles the states: with it, and without it)
-        if self.denoise != 0 {
-            states.extend(states.clone().into_iter().map(|t| Self { denoise: 0, ..t }));
-        }
-        if self.fill != 0 {
-            states.extend(states.clone().into_iter().map(|t| Self { fill: 0, ..t }));
-        }
-        if self.linear_dng != 0 {
-            states.extend(states.clone().into_iter().map(|t| Self { linear_dng: 0, ..t }));
-        }
-        if self.models_installed != 0 {
-            states.extend(states.clone().into_iter().map(|t| Self { models_installed: 0, ..t }));
+        for term in Self::TERMS.iter().filter(|t| t.class == Class::Stable) {
+            let now = (term.get)(&self);
+            if now == 0 {
+                continue;
+            }
+            let mut before: Vec<u64> = Vec::new();
+            for value in (term.earlier)(now) {
+                if value != now && !before.contains(&value) && before.len() < term.max_earlier {
+                    before.push(value);
+                }
+            }
+            let more: Vec<Self> = states
+                .iter()
+                .flat_map(|state| {
+                    before.iter().map(move |value| {
+                        let mut earlier = *state;
+                        (term.set)(&mut earlier, *value);
+                        earlier
+                    })
+                })
+                .collect();
+            states.extend(more);
         }
         states
     }
@@ -2905,14 +3023,14 @@ pub(crate) fn photo_source_key(p: &Photo) -> Hash128 {
 /// same in the next launch and not the per-process ones). The view, the 1:1 view (built on it), the variant and the
 /// face tile keys are all made here.
 pub(crate) fn kept_key(p: &Photo, kind: &str, settings_hash: u64, shape: u64, terms: KeyTerms) -> Hash128 {
+    kept_key_of(p, kind, settings_hash, shape, crate::camera_profiles::cache_key(), sensor_key(p), terms)
+}
+
+/// [`kept_key`] with the two numbers that come from the machine (the `profiles` key, the `sensor` key) given: what its
+/// on-disk layout is made of, which a test can pin without the machine's camera profiles in it.
+pub(crate) fn kept_key_of(p: &Photo, kind: &str, settings_hash: u64, shape: u64, profiles: u64, sensor: u64, terms: KeyTerms) -> Hash128 {
     let mut k = Hasher128::new();
-    k.str(&pixels_key(p))
-        .str(kind)
-        .u64(settings_hash)
-        .u64(shape)
-        .u64(RENDER_CACHE_VERSION)
-        .u64(crate::camera_profiles::cache_key())
-        .u64(sensor_key(p));
+    k.str(&pixels_key(p)).str(kind).u64(settings_hash).u64(shape).u64(RENDER_CACHE_VERSION).u64(profiles).u64(sensor);
     with_term(k, terms.persisted())
 }
 
@@ -2920,8 +3038,13 @@ pub(crate) fn kept_key(p: &Photo, kind: &str, settings_hash: u64, shape: u64, te
 /// `version`, the camera profiles, the `sensor` maps ([`sensor_key`]), and its `salt` ([`KeyTerms::thumb_salt`]: the
 /// stable terms only, it is kept on disk).
 pub(crate) fn thumb_key(content_key: &str, settings_hash: u64, bucket: usize, version: u64, sensor: u64, salt: u64) -> Hash128 {
+    thumb_key_of(content_key, settings_hash, bucket, version, crate::camera_profiles::cache_key(), sensor, salt)
+}
+
+/// [`thumb_key`] with the camera `profiles` key given (as [`kept_key_of`]).
+pub(crate) fn thumb_key_of(content_key: &str, settings_hash: u64, bucket: usize, version: u64, profiles: u64, sensor: u64, salt: u64) -> Hash128 {
     let mut k = Hasher128::new();
-    k.str(content_key).u64(settings_hash).u64(bucket as u64).u64(version).u64(crate::camera_profiles::cache_key()).u64(sensor);
+    k.str(content_key).u64(settings_hash).u64(bucket as u64).u64(version).u64(profiles).u64(sensor);
     // (only a render that has a term has it in its key, so every other thumbnail stays valid)
     with_term(k, salt)
 }
@@ -3497,7 +3620,8 @@ impl crate::Session {
 
     /// The keys a 1:1 preview of `p` may be under: [`Self::full_view_key`] for each state `terms` may have been in
     /// ([`KeyTerms::stable_states`]), the current one first. What discarding 1:1 previews looks under, so one built
-    /// before a denoised picture, a model or a fill network arrived is found too.
+    /// before the photo's denoised picture was made, with the fill on another network, or with no AI model installed is
+    /// found too (what the states do not hold is left to the cache's own eviction).
     pub(crate) fn full_view_keys(p: &Photo, terms: KeyTerms) -> Vec<Hash128> {
         terms.stable_states().into_iter().map(|state| Self::full_view_key(p, state)).collect()
     }
