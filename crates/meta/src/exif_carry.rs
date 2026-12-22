@@ -151,7 +151,6 @@ pub fn metadata_fields(m: &Metadata) -> Vec<&'static str> {
 /// ([`exr_leaves_out`]); the encoder writes exactly the fields set here, so the two can't disagree.
 pub fn exr_carries(m: &Metadata) -> Metadata {
     let text = |s: &Option<String>| s.clone().filter(|s| !s.trim().is_empty());
-    let finite = |v: Option<f64>| v.filter(|v| v.is_finite());
     let copyright = text(&m.copyright);
     Metadata {
         artist: if copyright.is_none() { text(&m.artist) } else { None },
@@ -159,7 +158,7 @@ pub fn exr_carries(m: &Metadata) -> Metadata {
         caption: text(&m.caption),
         // a date stated only to the year or month would be written as a made-up day and time
         capture_time: m.capture_time.filter(crate::DateTime::is_full),
-        gps: m.gps.filter(crate::Gps::on_globe).map(|g| crate::Gps { altitude: finite(g.altitude), ..g }),
+        gps: m.writable_gps(),
         exposure_time: positive(m.exposure_time),
         f_number: positive(m.f_number),
         iso: positive_iso(m.iso),

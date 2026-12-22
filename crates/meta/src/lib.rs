@@ -83,7 +83,13 @@ pub struct Gps {
 impl Gps {
     /// Whether the latitude and longitude are a place on the globe (numbers within ±90 and ±180): what is written into a file.
     pub fn on_globe(&self) -> bool {
-        self.latitude.abs() <= 90.0 && self.longitude.abs() <= 180.0
+        Self::within_globe(self.latitude, self.longitude)
+    }
+
+    /// [`Self::on_globe`] for a latitude and longitude not yet made into a position (a number that is not one is not
+    /// on the globe). The one range test every reader and writer of a position takes.
+    pub fn within_globe(latitude: f64, longitude: f64) -> bool {
+        latitude.abs() <= 90.0 && longitude.abs() <= 180.0
     }
 }
 
@@ -339,6 +345,13 @@ impl Metadata {
     /// sublocation, city, state, country or country code). What [`Self::clear_location`] removes.
     pub fn has_location(&self) -> bool {
         self.gps.is_some() || self.place_names().into_iter().flatten().any(|value| !value.trim().is_empty())
+    }
+
+    /// The position every writer puts in a file ([`write_exif`], [`write_xmp`] and its sidecars, the OpenEXR header):
+    /// `gps` when it is a place on the globe ([`Gps::on_globe`]), else none, with an altitude that is not a finite
+    /// number left out. One rule for all of them, so a coordinate the readers refuse is written by none.
+    pub fn writable_gps(&self) -> Option<Gps> {
+        self.gps.filter(Gps::on_globe).map(|g| Gps { altitude: g.altitude.filter(|a| a.is_finite()), ..g })
     }
 
     /// Remove the location: GPS coordinates and every place name [`Self::has_location`] looks at.
@@ -872,6 +885,46 @@ mod tests {
         assert!(!is_location_property("photoshop:CityX") && !is_location_property("dc:title"));
         assert!(GPS_XMP_PROPERTIES.iter().all(|k| LOCATION_XMP_PROPERTIES.contains(k) && is_gps_property(k)), "a position is a location");
         assert!(!is_gps_property("photoshop:City"));
+    }
+
+    /// B08: a position that is not a place on the globe is written by none of the writers (Exif, XMP and its sidecars,
+    /// the OpenEXR header), and one that is, by all of them: they take the one rule, [`Metadata::writable_gps`].
+    #[test]
+    fn the_writers_agree_on_which_positions_are_written() {
+        let wrote = |m: &Metadata| {
+            let exif = lcc_tiff::Tiff::parse(&write_exif(m).unwrap()).unwrap().gps().is_some();
+            let xmp = parse_xmp(&write_xmp(m, None)).unwrap().states(is_gps_property);
+            let anonymous = parse_xmp(&write_xmp_anonymous(m, &[], &[])).unwrap().states(is_gps_property);
+            (exif, xmp, anonymous, exr_carries(m).gps.is_some())
+        };
+        let with = |latitude: f64, longitude: f64| Metadata { gps: Some(Gps { latitude, longitude, altitude: Some(12.0) }), ..Default::default() };
+        for (latitude, longitude) in [(90.0, 180.0), (-90.0, -180.0), (0.0, 0.0), (89.999, 179.999)] {
+            assert_eq!(wrote(&with(latitude, longitude)), (true, true, true, true), "{latitude}, {longitude} is a place");
+        }
+        for (latitude, longitude) in [
+            (90.001, 0.0),
+            (-90.001, 0.0),
+            (0.0, 180.001),
+            (0.0, -180.001),
+            (f64::NAN, 0.0),
+            (0.0, f64::NAN),
+            (f64::INFINITY, 0.0),
+            (0.0, f64::NEG_INFINITY),
+            (1.0e300, 1.0e300),
+        ] {
+            assert_eq!(wrote(&with(latitude, longitude)), (false, false, false, false), "{latitude}, {longitude} is none");
+        }
+        // an altitude that is no number is left out of a position that is written, by all of them
+        let high = Metadata { gps: Some(Gps { latitude: 1.0, longitude: 2.0, altitude: Some(f64::INFINITY) }), ..Default::default() };
+        assert_eq!(high.writable_gps(), Some(Gps { latitude: 1.0, longitude: 2.0, altitude: None }));
+        assert_eq!(wrote(&high), (true, true, true, true));
+        assert!(!parse_xmp(&write_xmp(&high, None)).unwrap().states(|k| k == "exif:GPSAltitude"));
+        assert_eq!(exr_carries(&high).gps.and_then(|g| g.altitude), None);
+        assert_eq!(read_exif(&write_exif(&high).unwrap()).gps.and_then(|g| g.altitude), None);
+        // the range test every reader takes is the same one: the edge of the globe is in it, the next number out is not
+        assert!(Gps::within_globe(90.0, 180.0) && Gps::within_globe(-90.0, -180.0));
+        assert!(!Gps::within_globe(90.0 + f64::EPSILON * 100.0, 0.0) && !Gps::within_globe(0.0, 180.0 + f64::EPSILON * 400.0));
+        assert!(!Gps::within_globe(f64::NAN, 0.0) && !Gps::within_globe(0.0, f64::NAN));
     }
 
     #[test]

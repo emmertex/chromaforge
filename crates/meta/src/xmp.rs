@@ -547,7 +547,7 @@ fn parse_gps_coord(s: &str) -> Option<f64> {
 /// The position two XMP GPS coordinates give, when both read and are in range.
 pub(crate) fn gps_of(latitude: Option<&str>, longitude: Option<&str>) -> Option<Gps> {
     let (latitude, longitude) = (parse_gps_coord(latitude?)?, parse_gps_coord(longitude?)?);
-    ((-90.0..=90.0).contains(&latitude) && (-180.0..=180.0).contains(&longitude)).then_some(Gps { latitude, longitude, altitude: None })
+    Some(Gps { latitude, longitude, altitude: None }).filter(Gps::on_globe)
 }
 
 /// `mwg-rs:Regions` → every region in its `RegionList`, converted to the full-image normalized frame.
@@ -1019,7 +1019,8 @@ fn write_packet(
     push("xmpRights:Marked", meta.copyright_marked.map(|m| if m { "True" } else { "False" }.to_string()));
     push("xmpRights:WebStatement", meta.copyright_url.clone());
     push("photoshop:AuthorsPosition", Some(meta.contact.job_title.trim().to_string()).filter(|v| !v.is_empty()));
-    if let Some(g) = meta.gps {
+    // (the position every writer takes: one that is not on the globe is not written, as the readers refuse it)
+    if let Some(g) = meta.writable_gps() {
         push("exif:GPSLatitude", Some(fmt_gps_coord(g.latitude, 'N', 'S')));
         push("exif:GPSLongitude", Some(fmt_gps_coord(g.longitude, 'E', 'W')));
         if let Some(a) = g.altitude {
