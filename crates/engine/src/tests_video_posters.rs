@@ -270,3 +270,53 @@ fn import_and_first_use_probe_accept_the_same_clips() {
     crate::files::apply_video_info(&mut info, &lcc_video::VideoInfo { decodable: false, ..probed(2.0) });
     assert_eq!((info.width, info.height, info.duration, info.video.is_none()), (320, 240, Some(2.0), true));
 }
+
+#[test]
+fn a_clip_of_no_length_has_no_duration() {
+    // `info.duration` follows the rule the stream facts do: finite and above zero. A zero (or less) is not a length a
+    // listing should show or a sort should rank by
+    for (what, d, want) in [
+        ("zero", 0.0, None),
+        ("negative zero", -0.0, None),
+        ("negative", -1.0, None),
+        ("nan", f64::NAN, None),
+        ("infinite", f64::INFINITY, None),
+        ("negative infinite", f64::NEG_INFINITY, None),
+        ("smallest", f64::MIN_POSITIVE, Some(f64::MIN_POSITIVE)),
+        ("ordinary", 2.0, Some(2.0)),
+    ] {
+        let mut info = crate::media::ProbeInfo::default();
+        crate::files::apply_video_info(&mut info, &probed(d));
+        assert_eq!(info.duration, want, "{what}");
+        assert_eq!(info.duration.is_some(), info.video.is_some(), "{what}: a length is recorded for exactly the clips that are playable");
+    }
+}
+
+#[test]
+fn a_clips_location_is_kept_only_when_it_is_on_the_earth() {
+    let gps_of = |gps: (f64, f64)| {
+        let mut info = crate::media::ProbeInfo::default();
+        crate::files::apply_video_info(&mut info, &lcc_video::VideoInfo { gps: Some(gps), ..probed(2.0) });
+        info.meta.gps
+    };
+    // the edges themselves are places; a hair past them are not
+    for kept in [(90.0, 0.0), (-90.0, 0.0), (0.0, 180.0), (0.0, -180.0), (90.0, 180.0), (-90.0, -180.0), (0.0, 0.0), (48.8584, 2.2945)] {
+        assert_eq!(gps_of(kept), Some(kept), "{kept:?}");
+    }
+    let (bad_lat, bad_lon) = (
+        [90.0001, -90.0001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300],
+        [180.0001, -180.0001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300],
+    );
+    for b in bad_lat {
+        assert_eq!(gps_of((b, 0.0)), None, "latitude {b}");
+    }
+    for b in bad_lon {
+        assert_eq!(gps_of((0.0, b)), None, "longitude {b}");
+    }
+    // (a longitude is valid out to 180, a latitude only to 90)
+    assert_eq!(gps_of((0.0, 120.0)), Some((0.0, 120.0)));
+    assert_eq!(gps_of((120.0, 0.0)), None);
+    let mut info = crate::media::ProbeInfo::default();
+    crate::files::apply_video_info(&mut info, &probed(2.0));
+    assert_eq!(info.meta.gps, None, "a clip with no location has none");
+}
