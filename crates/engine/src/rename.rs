@@ -492,6 +492,12 @@ pub fn expand_folder(template: &str, p: &Photo, seq: usize) -> Vec<String> {
         .collect()
 }
 
+/// Whether `template` writes the sequence number (`{seq}`, `{n}`, with or without a width).
+pub fn uses_seq(template: &str) -> bool {
+    let p = Photo::new(lcc_catalog::PhotoId(0), lcc_catalog::Source::File { path: String::new() }, "", "", 0, 0, "");
+    expand_tokens(template, &p, 1, 1) != expand_tokens(template, &p, 2, 1)
+}
+
 /// The `{…}` tags in `template` that aren't tokens (they stay as typed), for a warning
 /// ([`TemplateKind::unknown_tokens`] for Rename Photos and import renaming).
 pub fn unknown_tokens(template: &str) -> Vec<String> {
