@@ -174,6 +174,10 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
 - **Keywords of the selection**: whole names, or grouped by parent.
 - **List User Presets first**, and whether this catalog keeps its own presets, profiles and habits.
 
+### Dragging a crop
+- **When dragging a crop, move**: **Photo** (the default) or **Crop box**. What a drag inside the crop box moves; see
+  [Crop and straighten](../../develop/crop/).
+
 ### Detail view and eye focus strip
 - **Show the Navigator while zoomed in**, **Hide filter text in Develop mode** and the **Info overlay** (Off, Info 1,
   Info 2; View ▸ View Options chooses the lines).

@@ -1704,7 +1704,7 @@ mod tests {
         let saved = ExportOptions { conflict: Conflict::Unique, video_format: VideoFormat::ProRes, quality: 70, ..Default::default() };
         let params = saved.to_json();
         assert!(params.get("conflict").is_some() && params.get("videoFormat").is_some(), "a saved preset holds both: {params}");
-        s.export_presets.push(ExportPreset { name: "Mine".into(), params, unmapped: Vec::new() });
+        s.export_presets.push(ExportPreset { name: "Mine".into(), params, unmapped: Vec::new(), group: String::new() });
         let opts = |given: Value, out: &str| render_options(&s, given, out).unwrap();
         // the conflict: the preset's Add number does not decide; the command line does
         assert_eq!(opts(json!({"preset": "Mine"}), "/x/out.jpg").conflict, Conflict::Overwrite);

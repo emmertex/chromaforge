@@ -73,6 +73,14 @@ impl ImportSettings {
         ImportSettings { take: "selected".into(), previews: previews.to_string(), preset_name: name.to_string(), opts: settings_only(opts) }
     }
 
+    /// Take over an import preset's settings. What to take stays, and so does the number the last
+    /// import left (a preset carries neither).
+    pub fn apply_preset(&mut self, name: &str, v: &Value) {
+        let (take, rename_start) = (std::mem::take(&mut self.take), self.opts.rename_start);
+        *self = ImportSettings::from_preset(name, v);
+        (self.take, self.opts.rename_start) = (take, rename_start);
+    }
+
     /// What an import preset keeps of these settings (not what to take, nor any file).
     pub fn to_preset(&self) -> Value {
         let mut v = serde_json::to_value(settings_only(self.opts.clone())).unwrap_or_default();
@@ -352,17 +360,27 @@ pub(crate) fn end_without_import(app: &mut LccApp) {
     }
 }
 
+/// Keep what the settings column changed this frame. A changed option drops the preset's name, except
+/// the start number (no preset holds it) and the changes that choosing a preset itself makes.
+fn keep(app: &mut LccApp, mut s: ImportSettings) {
+    let old = &app.ui.settings.import_tab;
+    if s == *old {
+        return;
+    }
+    let mut was = old.opts.clone();
+    was.rename_start = s.opts.rename_start;
+    if s.preset_name == old.preset_name && s.opts != was {
+        s.preset_name.clear();
+    }
+    app.ui.settings.import_tab = s;
+}
+
 /// Apply an import preset to the Import tab's settings (`import.usePreset {name}`).
 pub fn use_preset(app: &mut LccApp, name: &str) -> Result<Value, String> {
     let Some(p) = app.session.import_presets.iter().find(|p| p.name.eq_ignore_ascii_case(name)).cloned() else {
         return Err(format!("no import preset `{name}`"));
     };
-    let take = app.ui.settings.import_tab.take.clone();
-    // (a preset doesn't carry the numbering: the one the last import left stays)
-    let rename_start = app.ui.settings.import_tab.opts.rename_start;
-    app.ui.settings.import_tab = ImportSettings::from_preset(&p.name, &p.settings);
-    app.ui.settings.import_tab.opts.rename_start = rename_start;
-    app.ui.settings.import_tab.take = take;
+    app.ui.settings.import_tab.apply_preset(&p.name, &p.settings);
     Ok(json!({"name": p.name}))
 }
 
@@ -792,62 +810,64 @@ fn sources(app: &mut LccApp, ui: &mut egui::Ui) {
     let body = Rect::from_min_max(full.min, pos2(full.right(), full.bottom() - foot_h));
     let mut scroll = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
     scroll.spacing_mut().item_spacing.y = 0.0;
-    egui::ScrollArea::vertical().id_salt("import-tab-sources-scroll").auto_shrink([false, false]).show(&mut scroll, |ui| {
-        if dense.is_some() {
-            ui.add_space(crate::look::style_of(ui).grid.step);
-        }
-        let cards = crate::import_screen::devices(ui.ctx());
-        if !cards.is_empty() {
-            group(ui, "Cards and Cameras", |ui| {
-                for (i, (name, path)) in cards.iter().enumerate() {
-                    // a card opens at its DCIM folder
-                    let open_at = card_folder(ui, path);
-                    let on = current.as_deref().is_some_and(|c| crate::panels::left::same_folder(c, &open_at));
-                    source_row(app, ui, &format!("importCard-{i}"), name, &open_at, on, Icon::Card);
-                }
-            });
-        }
-        // This PC: every drive, each a folder tree to open down to the folder to import from
-        group(ui, "This PC", |ui| {
-            let drives = crate::panels::left::fs_cached(ui, "import-drives", "", 5.0, list_drives).unwrap_or_default();
-            if drives.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.add_space(18.0);
-                    ui.label(egui::RichText::new(crate::i18n::tr("Looking for drives…")).color(t.text_dim));
+    crate::panels::left::in_own_column(&mut scroll, body, |scroll| {
+        egui::ScrollArea::vertical().id_salt("import-tab-sources-scroll").auto_shrink([false, false]).show(scroll, |ui| {
+            if dense.is_some() {
+                ui.add_space(crate::look::style_of(ui).grid.step);
+            }
+            let cards = crate::import_screen::devices(ui.ctx());
+            if !cards.is_empty() {
+                group(ui, "Cards and Cameras", |ui| {
+                    for (i, (name, path)) in cards.iter().enumerate() {
+                        // a card opens at its DCIM folder
+                        let open_at = card_folder(ui, path);
+                        let on = current.as_deref().is_some_and(|c| crate::panels::left::same_folder(c, &open_at));
+                        source_row(app, ui, &format!("importCard-{i}"), name, &open_at, on, Icon::Card);
+                    }
                 });
             }
-            for (label, path) in &drives {
-                // each drive its own tree (`place` = the drive): a card lies inside the disk it is mounted on too,
-                // and its two rows must not share an arrow (issue #1234)
-                crate::panels::left::folder_tree(app, ui, &format!("drives:{path}"), label, path, 0.0, current.as_deref(), true, false);
+            // This PC: every drive, each a folder tree to open down to the folder to import from
+            group(ui, "This PC", |ui| {
+                let drives = crate::panels::left::fs_cached(ui, "import-drives", "", 5.0, list_drives).unwrap_or_default();
+                if drives.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(18.0);
+                        ui.label(egui::RichText::new(crate::i18n::tr("Looking for drives…")).color(t.text_dim));
+                    });
+                }
+                for (label, path) in &drives {
+                    // each drive its own tree (`place` = the drive): a card lies inside the disk it is mounted on too,
+                    // and its two rows must not share an arrow (issue #1234)
+                    crate::panels::left::folder_tree(app, ui, &format!("drives:{path}"), label, path, 0.0, current.as_deref(), true, false);
+                }
+            });
+            group(ui, "Folders", |ui| crate::panels::left::local_body(app, ui));
+            // the folders browsed lately, newest first
+            let mut recent: Vec<(String, String)> = app.session.catalog.browsed_folders().iter().map(|(f, at)| (at.clone(), f.clone())).collect();
+            recent.sort_by(|a, b| b.cmp(a));
+            let recent = recent_folders(ui, recent.into_iter().map(|(_, f)| f));
+            if !recent.is_empty() {
+                group(ui, "Recent", |ui| {
+                    for (i, f) in recent.iter().enumerate() {
+                        let name = std::path::Path::new(f).file_name().map_or_else(|| f.clone(), |n| n.to_string_lossy().to_string());
+                        let on = current.as_deref().is_some_and(|c| crate::panels::left::same_folder(c, f));
+                        source_row(app, ui, &format!("importRecent-{i}"), &name, f, on, Icon::Folder);
+                    }
+                });
+            }
+            if dense.is_none() {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    if crate::button::Button::new(crate::i18n::tr("Import Individual Files…")).widget("importFiles").show(ui).clicked()
+                        && let Err(e) = app.run("file.addPhotos", json!({}))
+                    {
+                        app.toast_error(ui.ctx(), e);
+                    }
+                });
+                ui.add_space(16.0);
             }
         });
-        group(ui, "Folders", |ui| crate::panels::left::local_body(app, ui));
-        // the folders browsed lately, newest first
-        let mut recent: Vec<(String, String)> = app.session.catalog.browsed_folders().iter().map(|(f, at)| (at.clone(), f.clone())).collect();
-        recent.sort_by(|a, b| b.cmp(a));
-        let recent = recent_folders(ui, recent.into_iter().map(|(_, f)| f));
-        if !recent.is_empty() {
-            group(ui, "Recent", |ui| {
-                for (i, f) in recent.iter().enumerate() {
-                    let name = std::path::Path::new(f).file_name().map_or_else(|| f.clone(), |n| n.to_string_lossy().to_string());
-                    let on = current.as_deref().is_some_and(|c| crate::panels::left::same_folder(c, f));
-                    source_row(app, ui, &format!("importRecent-{i}"), &name, f, on, Icon::Folder);
-                }
-            });
-        }
-        if dense.is_none() {
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.add_space(12.0);
-                if crate::button::Button::new(crate::i18n::tr("Import Individual Files…")).widget("importFiles").show(ui).clicked()
-                    && let Err(e) = app.run("file.addPhotos", json!({}))
-                {
-                    app.toast_error(ui.ctx(), e);
-                }
-            });
-            ui.add_space(16.0);
-        }
     });
     if let Some(s) = dense {
         let g = &s.grid;
@@ -1285,12 +1305,7 @@ fn settings(app: &mut LccApp, ui: &mut egui::Ui) {
         });
         ui.add_space(16.0);
     });
-    if s != app.ui.settings.import_tab {
-        if s.opts != app.ui.settings.import_tab.opts {
-            s.preset_name.clear();
-        }
-        app.ui.settings.import_tab = s;
-    }
+    keep(app, s);
 }
 
 /// The settings in the new look: cards under one title, one label column (`panels::lib_form`), every field on the
@@ -1342,12 +1357,7 @@ fn settings_dense(app: &mut LccApp, ui: &mut egui::Ui) {
         ui.add_space(16.0);
     });
     crate::dialog_frame::set_lib_form(ui.ctx(), was);
-    if s != app.ui.settings.import_tab {
-        if s.opts != app.ui.settings.import_tab.opts {
-            s.preset_name.clear();
-        }
-        app.ui.settings.import_tab = s;
-    }
+    keep(app, s);
 }
 
 /// The import preset's rows in the new look: choose one, or keep the settings as one.
@@ -1399,9 +1409,7 @@ fn preset_dense(app: &mut LccApp, ui: &mut egui::Ui, s: &mut ImportSettings) {
     if let Some(n) = chosen
         && let Some(p) = app.session.import_presets.iter().find(|p| p.name == n)
     {
-        let take = s.take.clone();
-        *s = ImportSettings::from_preset(&p.name, &p.settings);
-        s.take = take;
+        s.apply_preset(&p.name, &p.settings);
     }
 }
 
@@ -1572,9 +1580,7 @@ fn preset_row(app: &mut LccApp, ui: &mut egui::Ui, s: &mut ImportSettings) {
     if let Some(n) = chosen
         && let Some(p) = app.session.import_presets.iter().find(|p| p.name == n)
     {
-        let (take, rename_start) = (s.take.clone(), s.opts.rename_start);
-        *s = ImportSettings::from_preset(&p.name, &p.settings);
-        (s.take, s.opts.rename_start) = (take, rename_start);
+        s.apply_preset(&p.name, &p.settings);
     }
 }
 

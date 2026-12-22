@@ -48,6 +48,41 @@ fn note_width(ui: &egui::Ui, w: f32) {
     });
 }
 
+/// Sidebar rows drawn in a column that is not the Library's or Develop's sidebar (the Import tab's
+/// sources): they end at `column`'s right edge and take the indent step its own width gives, not
+/// what a sidebar left behind. What the sidebars keep is put back afterwards.
+pub(crate) fn in_own_column(ui: &mut egui::Ui, column: egui::Rect, rows: impl FnOnce(&mut egui::Ui)) {
+    let kept = ["left-visible-right", "left-indent-step", "left-content-width-next", "left-deepest-indent-next"].map(egui::Id::new);
+    let [right, step, content, deepest] = kept;
+    let before = ui.data(|d| kept.map(|id| d.get_temp::<f32>(id)));
+    // this column's own step, worked out last frame
+    let own = egui::Id::new("own-column-indent-step");
+    let now = ui.data(|d| d.get_temp::<f32>(own)).unwrap_or(INDENT_STEP);
+    ui.data_mut(|d| {
+        d.insert_temp(right, column.right());
+        d.insert_temp(step, now);
+        d.insert_temp(content, 0.0f32);
+        d.insert_temp(deepest, 0.0f32);
+    });
+    rows(ui);
+    let (wide, deep) = ui.data(|d| (d.get_temp::<f32>(content).unwrap_or(0.0), d.get_temp::<f32>(deepest).unwrap_or(0.0)));
+    let next = classic::narrowed_step(column.width(), deep, wide, now, dense_scale(ui.ctx()));
+    if next != now {
+        ui.data_mut(|d| d.insert_temp(own, next));
+        ui.ctx().request_repaint();
+    }
+    ui.data_mut(|d| {
+        for (id, value) in kept.into_iter().zip(before) {
+            match value {
+                Some(v) => {
+                    d.insert_temp(id, v);
+                }
+                None => d.remove::<f32>(id),
+            }
+        }
+    });
+}
+
 /// One level of a sidebar tree when the panel has room: callers pass `indent` in these steps.
 pub(crate) const INDENT_STEP: f32 = 16.0;
 
