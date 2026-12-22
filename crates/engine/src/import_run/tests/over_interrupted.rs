@@ -40,6 +40,7 @@ fn reference(t: &Template) -> (usize, OverEnded) {
         if let OverStep::Ended(e) = run.step(&mut s, TurnHost::Frame) {
             assert_eq!(e.end, End::Complete, "{e:?}");
             assert_eq!(dump(&s.catalog), t.was);
+            assert_eq!(canonical(&s.catalog), t.canon_was);
             return (n, e);
         }
     }

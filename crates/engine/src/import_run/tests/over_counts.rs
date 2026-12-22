@@ -166,14 +166,14 @@ fn the_counts_of_an_import_with_nothing_in_it_are_all_zero() {
 #[test]
 fn counts_are_refused_for_an_unknown_an_ended_and_a_damaged_import() {
     let (src, before) = mixed();
-    let mut i = imported("counts-refused", &src, &before, true, 4);
+    let i = imported("counts-refused", &src, &before, true, 4);
     let no = AtomicBool::new(false);
     assert_eq!(start_over_counts(&i.s.catalog, ImportId(5), &no), Err(CountsRefusal::NoSuchImport));
     // damaged: a chunk value that cannot be read
-    let id = i.id;
-    drop(std::mem::replace(&mut i.s, Session::new()));
-    damage_chunk(&i.dir, id, 0);
-    let s = reopen(&i.dir);
+    let (dir, id) = (i.dir, i.id);
+    drop(i.s);
+    damage_chunk(&dir, id, 0);
+    let s = reopen(&dir);
     assert_eq!(start_over_counts(&s.catalog, id, &no), Err(CountsRefusal::Damaged));
     // over
     let mut i = imported("counts-ended", &src, &before, true, 4);
