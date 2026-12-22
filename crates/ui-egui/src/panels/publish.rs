@@ -623,10 +623,12 @@ pub fn publish(app: &mut LccApp, ctx: &egui::Context, album: u64) {
         app.toast(ctx, crate::i18n::tr("A publish is already running"));
         return;
     }
-    let plan = match lcc_engine::cmd::publish::plan(&mut app.session, lcc_catalog::AlbumId(album)) {
+    let mut plan = match lcc_engine::cmd::publish::plan(&mut app.session, lcc_catalog::AlbumId(album)) {
         Ok(p) => p,
         Err(e) => return app.toast_error(ctx, e.to_string()),
     };
+    // the privacy choices as the library has them as the run starts (FX-243)
+    plan.refresh_privacy(&app.session);
     if plan.is_empty() && plan.failed.is_empty() {
         return app.toast(ctx, crate::i18n::tr("Nothing to publish"));
     }

@@ -196,6 +196,13 @@ pub fn prepare(s: &mut crate::Session, p: &Value) -> Result<Prepared, String> {
 }
 
 impl Prepared {
+    /// Take the privacy decisions of every export of the run again, from the session as it is as the run starts
+    /// ([`crate::export::refresh_privacy_all`]). The run itself goes photo by photo on a worker, which has no session:
+    /// what changes after it has started is not seen by it.
+    pub fn refresh_privacy(&mut self, s: &crate::Session) {
+        crate::export::refresh_privacy_all(self.steps.iter_mut().flat_map(|step| step.items.iter_mut().map(|(_, item)| item)), s);
+    }
+
     /// Photos in the run.
     pub fn len(&self) -> usize {
         self.steps.len()
@@ -310,7 +317,8 @@ impl Prepared {
 /// refused by [`prepare`]) and Export with Previous (`last_export` holds one preset's options, and a run has several).
 pub fn run_command(s: &mut crate::Session, p: &Value) -> Result<Value, String> {
     crate::export::ensure_none_running(&s.activity)?;
-    let prepared = prepare(s, p)?;
+    let mut prepared = prepare(s, p)?;
+    prepared.refresh_privacy(s);
     let (photos, destination) = (prepared.photos(), prepared.plugin_destination().cloned());
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let row = s.activity.start_batch("export", "Exporting", crate::activity::Cancel::Flag(cancel.clone()));
@@ -410,6 +418,33 @@ mod tests {
         // list over the cap
         let twice = prepare(&mut s, &json!({"presetIds": vec![names[0].as_str(); MAX_PRESETS + 1], "ids": [id]})).err().unwrap();
         assert!(twice.contains("at most 32"), "the cap is checked first: {twice}");
+    }
+
+    /// A run takes its exports' privacy choices again as it starts (FX-243): a place marked private between `prepare`
+    /// and the run is out of every file name and metadata record of every preset.
+    #[test]
+    fn a_prepared_run_takes_the_privacy_choices_it_starts_with() {
+        let dir = lcc_testkit::TempDir::new("lcc-run-presets-privacy");
+        let mut s = Session::with_demo();
+        let id = s.visible_cloned()[0].0;
+        s.execute("photo.setMeta", &json!({"ids": [id], "gps": [48.8566, 2.3522], "city": "Paris"})).unwrap();
+        for name in ["Small", "Smaller"] {
+            let d = dir.join(name);
+            s.execute(
+                "export.savePreset",
+                &json!({"name": name, "params": {"format": "jpeg", "longEdge": 48, "naming": "trip_{city}", "dir": d.to_string_lossy()}}),
+            )
+            .unwrap();
+        }
+        let mut prepared = prepare(&mut s, &json!({"presetIds": ["Small", "Smaller"], "ids": [id]})).unwrap();
+        let items = |p: &Prepared| p.steps.iter().flat_map(|st| st.items.iter().map(|(_, i)| i.name_and_notes().0)).collect::<Vec<_>>();
+        assert_eq!(items(&prepared), ["trip_Paris.jpg", "trip_Paris.jpg"]);
+        s.execute("map.saveLocation", &json!({"name": "Home", "lat": 48.8566, "lon": 2.3522, "radius": 2000, "private": true})).unwrap();
+        prepared.refresh_privacy(&s);
+        assert_eq!(items(&prepared), ["trip_.jpg", "trip_.jpg"]);
+        let metadata: Vec<bool> =
+            prepared.steps.iter().flat_map(|st| st.items.iter().map(|(_, i)| i.render_metadata().is_some_and(|m| m.gps.is_some()))).collect();
+        assert_eq!(metadata, [false, false], "the position is out of both");
     }
 
     /// Previous Export holds each photo of a run once, in the run's order, however many presets exported it (and

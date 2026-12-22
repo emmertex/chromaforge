@@ -529,7 +529,9 @@ fn start(app: &mut LccApp, id: &str, engine_id: &'static str, p: &Value) -> Resu
             crate::pick::Picked::Unavailable => Err(crate::i18n::tr("No folder dialog here: use web.export {dir}").to_string().into()),
         };
     }
-    let job = lcc_engine::cmd::web::prepare(&mut app.session, engine_id, p).map_err(CommandError::from)?;
+    let mut job = lcc_engine::cmd::web::prepare(&mut app.session, engine_id, p).map_err(CommandError::from)?;
+    // the privacy choices as the library has them as the run starts (FX-243)
+    job.refresh_privacy(&app.session);
     let open_index = (p.get("openInBrowser").and_then(Value::as_bool) == Some(true))
         .then(|| p.get("dir").and_then(Value::as_str).map(|d| std::path::Path::new(d).join("index.html")))
         .flatten();

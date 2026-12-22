@@ -79,7 +79,9 @@ pub fn start(app: &mut LccApp, params: &Value) -> Result<Value, String> {
     if app.export.is_some() {
         return Err("an export is already running".into());
     }
-    let prepared = lcc_engine::run_presets::prepare(&mut app.session, params)?;
+    let mut prepared = lcc_engine::run_presets::prepare(&mut app.session, params)?;
+    // the privacy choices as the library has them as the run starts (FX-243)
+    prepared.refresh_privacy(&app.session);
     let total = prepared.len();
     let (photos, destination) = (prepared.photos(), prepared.plugin_destination().cloned());
     let progress = Arc::new(Mutex::new((0, String::new())));

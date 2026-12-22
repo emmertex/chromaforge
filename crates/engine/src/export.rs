@@ -3851,9 +3851,8 @@ fn prepare_as(
             hooks: Default::default(),
         };
         // a movie takes neither these choices nor any photo metadata: said, or a batch writes unmarked, bare movies
-        // beside marked stills and reports success
-        notes.extend(movie_ignored_note(o, p, &file_name));
-        notes.extend(movie_metadata_note(o, p, &session.catalog, &file_name));
+        // beside marked stills and reports success (with the privacy choices, so said again when a waiting export starts)
+        let metadata_notes = movie_notes(o, p, &session.catalog, &file_name);
         // a decoded frame, its graded copy and the pipeline's planes, plus the encoder's frames
         let weight = px.saturating_mul(96);
         return Ok(PreparedExport {
@@ -3867,7 +3866,7 @@ fn prepare_as(
             gpu: export_gpu(),
             want_hdr: true,
             notes,
-            metadata_notes: Vec::new(),
+            metadata_notes,
             name_notes,
             named,
         });
@@ -3990,6 +3989,13 @@ fn export_name(o: &ExportOptions, p: &lcc_catalog::Photo, catalog: &lcc_catalog:
         name = format!("{stem}.{}", o.video_format.extension());
     }
     (name, notes)
+}
+
+/// What is said of the movie `name` of clip `p` under `o`: the choices it was written without
+/// ([`movie_ignored_note`]) and the photo metadata it holds none of ([`movie_metadata_note`], which depends on the
+/// privacy choices, and both name the file). Taken again when a waiting export starts ([`PreparedExport::refresh_privacy`]).
+fn movie_notes(o: &ExportOptions, p: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog, name: &str) -> Vec<String> {
+    movie_ignored_note(o, p, name).into_iter().chain(movie_metadata_note(o, p, catalog, name)).collect()
 }
 
 /// The warning for the choices of `o` that the movie `name` of clip `p` was written without: the movie is graded and
@@ -4299,6 +4305,17 @@ impl ExportPreview {
     }
 }
 
+/// Take the privacy decisions again for every item of a run that prepared its items before it starts (FX-243): the one
+/// call every such path makes as its run begins, with the session as it is then, so a place marked private, a position
+/// cleared or a keyword set not to export while the run waited stays out of the files, their names and their warnings
+/// ([`PreparedExport::refresh_privacy`]). The paths: the app's export queue, a publish ([`crate::cmd::publish::Plan`]), a
+/// web gallery ([`crate::cmd::web::WebJob`]) and a run of several presets ([`crate::run_presets::Prepared`]).
+pub fn refresh_privacy_all<'a>(items: impl IntoIterator<Item = &'a mut PreparedExport>, session: &crate::Session) {
+    for item in items {
+        item.refresh_privacy(session);
+    }
+}
+
 /// The long edge of the largest render a preview makes ([`prepare_preview`]).
 pub const PREVIEW_LONG_EDGE: u32 = 4096;
 
@@ -4401,6 +4418,21 @@ impl PreparedExport {
         }
     }
 
+    /// The file name it will be written under, and everything it will say besides what the run reports.
+    #[cfg(test)]
+    pub(crate) fn name_and_notes(&self) -> (String, Vec<String>) {
+        (self.file_name.clone(), self.metadata_notes.iter().chain(&self.name_notes).chain(&self.notes).cloned().collect())
+    }
+
+    /// The metadata a render will write.
+    #[cfg(test)]
+    pub(crate) fn render_metadata(&self) -> Option<&Metadata> {
+        match &self.work {
+            Work::Render(r) => r.meta.as_ref(),
+            _ => None,
+        }
+    }
+
     /// How many originals the guard it checks against protects.
     #[cfg(test)]
     pub(crate) fn guarded_originals(&self) -> usize {
@@ -4430,12 +4462,12 @@ impl PreparedExport {
         // the name too: a tag may hold what is private now
         let (name_opts, seq) = &*self.named;
         (self.file_name, self.name_notes) = export_name(name_opts, p, &session.catalog, *seq, self.is_video());
-        let opts = match &self.work {
-            Work::Render(r) => Some(&r.opts),
-            Work::File { opts, .. } => Some(&**opts),
-            Work::Video(_) => None,
+        // what is said of the metadata too: a custom selection's notes, a movie's (which name the file as it is now)
+        self.metadata_notes = match &self.work {
+            Work::Render(r) => custom_notes(p, &session.catalog, &r.opts, &p.file_name),
+            Work::File { opts, .. } => custom_notes(p, &session.catalog, opts, &p.file_name),
+            Work::Video(_) => movie_notes(name_opts, p, &session.catalog, &self.file_name),
         };
-        self.metadata_notes = opts.map(|o| custom_notes(p, &session.catalog, o, &p.file_name)).unwrap_or_default();
         match &mut self.work {
             Work::Render(r) => r.meta = export_metadata(p, &session.catalog, &r.opts),
             Work::Video(w) => w.file_name = self.file_name.clone(),

@@ -439,6 +439,13 @@ pub fn prepare(s: &mut Session, c: &str, p: &Value) -> Result<WebJob> {
 const SHARE_DEVICE: &str = "desktop-share";
 
 impl WebJob {
+    /// Take the privacy decisions of every image again, from the session as it is as the run starts
+    /// ([`crate::export::refresh_privacy_all`]). The gallery's pages were written at [`prepare`] and are not made
+    /// again; the images are rendered later on a worker, which has no session.
+    pub fn refresh_privacy(&mut self, s: &Session) {
+        crate::export::refresh_privacy_all(self.images.iter_mut().map(|im| &mut im.work), s);
+    }
+
     /// Steps [`Self::run`] reports progress over (images to render, plus one for writing / sending).
     pub fn steps(&self) -> usize {
         self.images.len().saturating_add(1)
@@ -516,7 +523,8 @@ impl WebJob {
 }
 
 fn run_now(s: &mut Session, c: &str, p: &Value) -> Result<Value> {
-    let job = prepare(s, c, p)?;
+    let mut job = prepare(s, c, p)?;
+    job.refresh_privacy(s);
     job.run(&mut |_, _| true).map_err(|e| bad(c, e))
 }
 
@@ -685,6 +693,28 @@ mod tests {
         s.remote.connections_path = Some(dir.join("connections.json"));
         s.set_secret_store(Arc::new(MemorySecrets::default()));
         (dir, s)
+    }
+
+    /// A gallery takes its images' privacy choices again as its run starts (FX-243): with all metadata kept, a place
+    /// marked private between `prepare` and the run leaves the position out of the large image.
+    #[test]
+    fn a_prepared_gallery_takes_the_privacy_choices_it_starts_with() {
+        let (dir, mut s) = session("privacy");
+        let id = s.visible().first().map(|i| i.0).unwrap();
+        s.execute("photo.setMeta", &json!({"ids": [id], "gps": [48.8566, 2.3522]})).unwrap();
+        let out = dir.join("site");
+        let mut job = super::prepare(
+            &mut s,
+            "web.export",
+            &json!({"dir": out.to_string_lossy(), "ids": [id], "settings": {"output": {"metadata": "all", "largeSize": 400}}}),
+        )
+        .unwrap();
+        let positions =
+            |job: &super::WebJob| job.images.iter().map(|im| im.work.render_metadata().is_some_and(|m| m.gps.is_some())).filter(|p| *p).count();
+        assert_eq!(positions(&job), 1, "the thumbnail carries no metadata, the large image all of it");
+        s.execute("map.saveLocation", &json!({"name": "Home", "lat": 48.8566, "lon": 2.3522, "radius": 2000, "private": true})).unwrap();
+        job.refresh_privacy(&s);
+        assert_eq!(positions(&job), 0, "the private place's position is out");
     }
 
     /// An image is as large as its photo or the long edge asks, whichever is less: the sides at, one below and one

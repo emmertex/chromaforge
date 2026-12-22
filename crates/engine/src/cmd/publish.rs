@@ -860,6 +860,14 @@ fn hard_drive_opener(
 }
 
 impl Plan {
+    /// Take the privacy decisions of every photo to send again, from the session as it is as the run starts: a place
+    /// marked private, a position cleared or a keyword withheld since [`plan`] stays out of the files, their names and
+    /// their warnings ([`crate::export::refresh_privacy_all`]). Photos are rendered later on a worker, which has no
+    /// session: what changes after the run has started is not seen by it.
+    pub fn refresh_privacy(&mut self, s: &Session) {
+        crate::export::refresh_privacy_all(self.jobs.iter_mut().map(|j| &mut j.prepared), s);
+    }
+
     /// Photos to send plus photos to remove.
     pub fn len(&self) -> usize {
         self.jobs.len() + self.removals.len()
@@ -1163,7 +1171,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut runs = Vec::new();
     for a in albums {
-        let plan = plan(s, a)?;
+        let mut plan = plan(s, a)?;
+        plan.refresh_privacy(s);
         // a row of its own, so the run can be stopped; a stopped run ends the ones after it too
         let row = s.activity.start("publish", "Publish", crate::activity::Cancel::Flag(Default::default()));
         let out = plan.execute_tracked(&row.handle());

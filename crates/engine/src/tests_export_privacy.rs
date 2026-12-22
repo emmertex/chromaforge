@@ -470,6 +470,45 @@ fn a_clip_that_cannot_be_probed_is_a_clip_for_every_export_decision() {
     assert!(export_photo(&mut s, id, &rendered, 1).is_ok());
 }
 
+/// A waiting video clip takes its privacy choices again as a photo does: its file name and what is said of the movie
+/// (which names the file, and lists the metadata the movie went without) follow the place marked private meanwhile, so
+/// no warning keeps the old name with the place in it.
+#[test]
+fn a_waiting_movies_notes_are_made_again_with_its_name() {
+    let dir = temp_dir("privacy-waiting-movie");
+    let clip = dir.join("clip.mp4");
+    lcc_video::test_util::write_clip(&clip, 64, 48, 10, |_| 120, &[]);
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [clip.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    assert!(s.catalog.photo(id).unwrap().video.is_some(), "the fixture is a probed clip");
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "gps": [HOME.0, HOME.1], "city": "Paris", "caption": "Pont"})).unwrap();
+    let o = ExportOptions { naming: "trip_{city}".into(), ..Default::default() };
+    let mut waiting = prepare_export(&mut s, id, &o, 1).unwrap();
+    let (name, notes) = waiting.name_and_notes();
+    assert_eq!(name, "trip_Paris.mp4");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.starts_with("trip_Paris.mp4: movies are written without photo metadata") && n.contains("location") && n.contains("caption")),
+        "{notes:?}"
+    );
+    private_home(&mut s);
+    waiting.refresh_privacy(&s);
+    let (name, notes) = waiting.name_and_notes();
+    assert_eq!(name, "trip_.mp4", "the place is out of the name");
+    assert!(notes.iter().all(|n| !n.contains("Paris")), "no note keeps the old name: {notes:?}");
+    assert!(
+        notes.iter().any(|n| n.starts_with("trip_.mp4: movies are written without photo metadata")),
+        "the notes name the file as it is: {notes:?}"
+    );
+    // what the movie was written without no longer lists the position that is private now
+    assert!(notes.iter().any(|n| n.contains("caption") && !n.contains("location")), "{notes:?}");
+    let said = |notes: &[String]| notes.iter().find(|n| n.contains("movies are written without photo metadata")).cloned().unwrap_or_default();
+    let before = prepare_export(&mut s, id, &o, 1).unwrap().name_and_notes().1;
+    assert_eq!(said(&before), said(&notes), "a fresh preparation says the same as a refreshed one");
+}
+
 fn jpeg_of(exif: Option<lcc_meta::Gps>, packets: &[String]) -> Vec<u8> {
     let pixels = [96u8; 12];
     let image = lcc_codecs::EncodeImage::new(2, 2, 3, lcc_codecs::Samples::U8(&pixels));

@@ -1011,6 +1011,28 @@ fn a_publish_run_reports_what_a_render_left_out() {
     assert_eq!(r["warnings"][1], "p0.jpg: a photo's", "{r}");
 }
 
+/// A publish takes its photos' privacy choices again as its run starts: a place marked private between the plan and
+/// the run is out of the file names and the metadata (FX-243).
+#[test]
+fn a_planned_publish_takes_the_privacy_choices_it_starts_with() {
+    let (root, mut s) = library("plan-privacy");
+    let ids = import(&mut s, &root, 1);
+    s.execute("photo.setMeta", &json!({"ids": ids, "gps": [48.8566, 2.3522], "city": "Paris"})).unwrap();
+    let out = root.join("published");
+    s.execute("publish.createService", &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "naming": "trip_{city}"}}))
+        .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let st = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap();
+    let mut plan = super::plan(&mut s, lcc_catalog::AlbumId(st["collection"].as_u64().unwrap())).unwrap();
+    let job = |plan: &super::Plan| plan.jobs[0].prepared.name_and_notes().0;
+    assert_eq!(job(&plan), "trip_Paris.jpg");
+    assert!(plan.jobs[0].prepared.render_metadata().is_some_and(|m| m.gps.is_some() && m.city.as_deref() == Some("Paris")));
+    s.execute("map.saveLocation", &json!({"name": "Home", "lat": 48.8566, "lon": 2.3522, "radius": 2000, "private": true})).unwrap();
+    plan.refresh_privacy(&s);
+    assert_eq!(job(&plan), "trip_.jpg");
+    assert!(plan.jobs[0].prepared.render_metadata().is_some_and(|m| m.gps.is_none() && m.city.is_none()), "the position and place names are out");
+}
+
 /// A service's stored export settings may hold another version's key, or a depth its format lacks (written before
 /// #1952): the run drops them, as the dialog that shows them does, instead of failing.
 #[test]
