@@ -300,7 +300,7 @@ fn a_close_after_a_chunk_that_is_not_saved_saves_it_whole() {
 }
 
 #[test]
-fn a_backup_made_after_a_chunk_that_is_not_saved_holds_the_chunk_and_its_rows_or_neither() {
+fn a_backup_made_after_a_chunk_that_is_not_saved_holds_the_chunk_with_its_rows() {
     let (dir, mut s) = env("backup-after");
     let run = s.begin_import_run().unwrap();
     fault::arm_point("checkpoint.before-commit", 0, Action::Fail);
@@ -323,19 +323,19 @@ fn a_backup_made_after_a_chunk_that_is_not_saved_holds_the_chunk_and_its_rows_or
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
-    // (whether the backup was made or refused, the library and the store are not left holding half)
+    // (the backup starts with a checkpoint of the whole catalog, which is the rescue: it is made, and holds both)
+    assert!(started.is_ok() && made.is_some());
     s.persist_if_dirty();
     s.persist().unwrap();
     if let Some(folder) = made {
         let copy = lcc_testkit::TempDir::new("it-backup-after-copy");
         let mut other = Session::new().with_fs();
         copy_dir(&folder, &copy);
-        if other.open_library(&copy, false).is_ok() {
-            let d = dump(&other);
-            let has_photos = d.photos.iter().any(|p| p.id == PhotoId(101));
-            let has_rows = d.imports.get(&IMP).is_some_and(|r| !r.chunks.is_empty());
-            assert_eq!(has_photos, has_rows, "the backup holds the chunk and its rows, or neither");
-        }
+        other.open_library(&copy, false).unwrap();
+        let d = dump(&other);
+        let has_photos = d.photos.iter().any(|p| p.id == PhotoId(101));
+        let has_rows = d.imports.get(&IMP).is_some_and(|r| !r.chunks.is_empty());
+        assert!(has_photos && has_rows, "the backup holds the chunk and its rows");
     }
     drop(run);
     let after = dump(&s);
@@ -409,4 +409,25 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
             std::fs::copy(e.path(), target).unwrap();
         }
     }
+}
+
+#[test]
+fn the_failed_status_written_after_a_chunk_that_is_not_saved_is_saved_with_it() {
+    let (dir, mut s) = env("failed-status");
+    let run = s.begin_import_run().unwrap();
+    fault::arm_point("checkpoint.before-commit", 0, Action::Full);
+    let out = run_chunk(&mut s, &run, TurnHost::Frame, &first_chunk());
+    fault::disarm_points();
+    let TurnOutcome::NotDurable(kind) = out else { panic!("{out:?}") };
+    assert_eq!(kind, FailKind::DiskFull);
+    assert_eq!(s.set_import_status(&run, TurnHost::Frame, IMP, ImportStatus::Failed(kind), false), TurnOutcome::Queued);
+    s.persist().unwrap();
+    let after = dump(&s);
+    drop(run);
+    drop(s);
+    let s = reopen(&dir);
+    assert_eq!(dump(&s), after);
+    let rec = s.catalog.import(IMP).unwrap();
+    assert_eq!((rec.header.status, rec.chunks.len()), (ImportStatus::Failed(FailKind::DiskFull), 1), "the chunk, its rows and the status");
+    assert!(s.catalog.photo(PhotoId(101)).is_some());
 }

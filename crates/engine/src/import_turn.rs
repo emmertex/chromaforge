@@ -125,7 +125,6 @@ pub enum Refused {
     Restore,
     LibrarySwitch,
     SecondImport,
-    CatalogReplaced,
 }
 
 impl Refused {
@@ -134,7 +133,6 @@ impl Refused {
             Refused::Restore => "a catalog can't be restored",
             Refused::LibrarySwitch => "another catalog can't be opened",
             Refused::SecondImport => "another import can't be started",
-            Refused::CatalogReplaced => "the catalog can't be replaced",
         }
     }
 }
@@ -305,14 +303,16 @@ impl Session {
     /// - the undo step: an import is not undone, and a chunk's inverse (`Catalog::apply` returns one) is dropped;
     /// - the follow-ups at the end of `commit` (`upright_after`, `skin_after`, `vignetting_after`): they queue ops, which the
     ///   checkpoint would include and the log replay again. They are step 5 ([`Session::follow_ups_for_photos`]).
+    /// - `commits`, which counts undo steps (a chunk is none), `trim_undo` (nothing is pushed) and the end of a run's hold on
+    ///   the history (the chunk is not an edit made between a run's steps; when it touches records that were there the history
+    ///   is cleared, which ends any folding).
     ///
     /// and with this added: [`Session::chunk_applied`] is set the moment the catalog has taken the op, before any cache is
     /// refreshed, so that whatever fails after that is told from a refusal; and undo is cleared when the op touches photos,
     /// albums or stacks that were there (an older undo step would put back a state without what the chunk did to them: undoing
     /// an older `SetAlbumPhotos` would drop the members the import appended); redo is drained, as `commit` does.
     pub(crate) fn commit_unrecorded_chunk(&mut self, op: Op) -> Result<()> {
-        // (an import's chunk takes no other op in its place: a nested ending would drop what no inverse can bring back, and
-        // `Catalog::apply` refuses it in a batch)
+        // (`Catalog::apply` refuses an op that ends an import inside a batch: the chunk's batch cannot carry one)
         let mut op = self.with_vignetting_maps(op);
         self.mark_batch(&mut op);
         let clears_undo = touches_existing(&op, &mut BTreeSet::new(), &mut BTreeSet::new(), 0);
@@ -616,9 +616,12 @@ impl Session {
     }
 
     /// What `Session::commit` starts at its end for an edit of develop settings: the background Upright analysis, Smooth
-    /// Skin's search and the retouch parts, and the flat-field library's record of a withdrawn map. A chunk holds no
-    /// `SetDevelop`, which is what they look at, so they are asked from the photos' own settings. Idempotent: a photo that has its
-    /// analysis is passed over. What they queue is saved by the next turn's save; a crash loses it and a later run asks again.
+    /// Skin's search and the retouch parts. A chunk holds no `SetDevelop`, which is what they look at, so they are asked from the
+    /// photos' own settings. Idempotent: a photo that has its analysis is passed over. What they queue is saved by the next
+    /// turn's save; a crash loses it and a later run asks again.
+    ///
+    /// The third call of `commit`, `vignetting_after`, is not made: it looks only at `SetVignettingMapState`, which a chunk never
+    /// holds (a chunk adds maps, it does not withdraw them).
     pub fn follow_ups_for_photos(&mut self, photos: &[PhotoId]) {
         let ops: Vec<Op> = photos
             .iter()
@@ -631,7 +634,6 @@ impl Session {
         let seen = Op::Batch { ops };
         self.upright_after(&seen);
         self.skin_after(&seen);
-        self.vignetting_after(&seen);
     }
 
     /// [`Session::follow_ups_for_photos`] for every photo that an import added or updated, over all its chunks (the analyses run in
