@@ -13,6 +13,14 @@ fn private_home(s: &mut Session) {
     s.execute("map.saveLocation", &json!({"name": "Home", "lat": HOME.0, "lon": HOME.1, "radius": 2000, "private": true})).unwrap();
 }
 
+/// A saved place of the Map module, private or not.
+fn save_place(s: &mut Session, name: &str, at: (f64, f64), private: bool) {
+    s.execute("map.saveLocation", &json!({"name": name, "lat": at.0, "lon": at.1, "radius": 2000, "private": private})).unwrap();
+}
+
+const WORK: (f64, f64) = (51.5074, -0.1278);
+const PARK: (f64, f64) = (40.7829, -73.9654);
+
 /// A library whose keyword list keeps `secret` out of exports and knows `Anna` as a person.
 fn keyword_library() -> Session {
     let mut s = Session::with_demo();
@@ -364,6 +372,102 @@ fn a_private_place_stops_a_clips_original_from_being_copied() {
     assert!(err.contains("private places") && err.contains("another format"), "{err}");
     waiting.refresh_privacy(&s);
     assert!(waiting.run().is_err(), "a waiting export too");
+}
+
+/// A clip's original is refused when ANY saved place is private, however many places the library holds that are not:
+/// the usual library has Home private beside others that are plain names.
+#[test]
+fn a_private_place_beside_a_plain_one_still_stops_a_clips_original() {
+    let (mut s, id, _dir) = library_of("clip.mp4", b"not a movie at all", "privacy-clip-private-and-plain");
+    save_place(&mut s, "Park", PARK, false);
+    assert!(export_photo(&mut s, id, &original(), 1).is_ok(), "only a plain place: copied");
+    private_home(&mut s);
+    let err = export_photo(&mut s, id, &original(), 1).err().expect("refused");
+    assert!(err.contains("private places"), "{err}");
+    // and the other way round: the private place is not the only one, nor the first by name
+    let (mut s, id, _dir) = library_of("clip.mp4", b"not a movie at all", "privacy-clip-plain-first");
+    save_place(&mut s, "Park", PARK, false);
+    save_place(&mut s, "Work", WORK, true);
+    save_place(&mut s, "Zoo", (-33.8, 151.2), false);
+    assert!(export_photo(&mut s, id, &original(), 1).err().expect("refused").contains("private places"));
+}
+
+/// A file positioned in the second of two private places is refused, as one in the first is: the check asks whether
+/// the position is inside ANY private place.
+#[test]
+fn a_position_in_any_of_several_private_places_stops_an_original() {
+    let bytes = jpeg_of(Some(gps(WORK.0, WORK.1)), &[]);
+    let (mut s, id, _dir) = library_of("a.jpg", &bytes, "privacy-two-places");
+    move_away(&mut s, id);
+    private_home(&mut s);
+    // a plain place beside them changes nothing
+    save_place(&mut s, "Park", PARK, false);
+    assert!(export_photo(&mut s, id, &original(), 1).is_ok(), "the file is in none of the private places");
+    save_place(&mut s, "Work", WORK, true);
+    let err = export_photo(&mut s, id, &original(), 1).err().expect("refused: it is in the second private place");
+    assert!(err.contains("can't remove the location"), "{err}");
+    // the first as well
+    let (mut s, id, _dir) = library_of("a.jpg", &jpeg_of(Some(gps(HOME.0, HOME.1)), &[]), "privacy-two-places-first");
+    move_away(&mut s, id);
+    private_home(&mut s);
+    save_place(&mut s, "Work", WORK, true);
+    assert!(export_photo(&mut s, id, &original(), 1).is_err());
+}
+
+/// Every reason an Original is read for ([`crate::export::LocationReason`]) refuses a file that is too large to be
+/// copied unread and holds a location: none can be skipped by the branch that takes the file's bytes.
+#[test]
+fn every_reason_to_read_a_large_original_refuses_the_location_it_finds() {
+    use crate::export::LocationReason;
+    for reason in LocationReason::ALL {
+        let (mut s, id, dir) = library_of("a.jpg", &jpeg_of(Some(gps(HOME.0, HOME.1)), &[]), "privacy-large-reasons");
+        grow_past_copy_size(&dir, "a.jpg");
+        let mut o = original();
+        move_away(&mut s, id);
+        let copied = export_photo(&mut s, id, &o, 1).unwrap();
+        assert!(matches!(copied.body, crate::export::ExportedBody::Copy { .. }), "{reason:?}: no reason yet: copied file to file");
+        match reason {
+            LocationReason::Removed => o.remove_location = true,
+            LocationReason::PrivatePlaces => private_home(&mut s),
+            LocationReason::Cleared => clear_position(&mut s, id),
+        }
+        let err = export_photo(&mut s, id, &o, 1).err().unwrap_or_else(|| panic!("{reason:?}: refused"));
+        assert!(err.contains("location") || err.contains("GPS position"), "{reason:?}: {err}");
+    }
+}
+
+/// The reasons are each listed on their own, and none for a file nothing is asked of.
+#[test]
+fn the_reasons_to_read_an_original_are_listed_one_by_one() {
+    use crate::export::{LocationReason, location_reasons};
+    let home = lcc_geo::SavedLocation::new("Home", HOME.0, HOME.1, 100.0, true).unwrap();
+    assert!(location_reasons(false, false, &[]).is_empty());
+    assert_eq!(location_reasons(true, false, &[]), [LocationReason::Removed]);
+    assert_eq!(location_reasons(false, true, &[]), [LocationReason::Cleared]);
+    assert_eq!(location_reasons(false, false, std::slice::from_ref(&home)), [LocationReason::PrivatePlaces]);
+    assert_eq!(location_reasons(true, true, &[home]), [LocationReason::Removed, LocationReason::PrivatePlaces, LocationReason::Cleared]);
+}
+
+/// A clip that couldn't be probed is a clip for every decision of an export: it is refused as an Original that must not
+/// carry a location, and a rendered export (or its preview) of it is refused too, rather than written as a picture of
+/// a placeholder.
+#[test]
+fn a_clip_that_cannot_be_probed_is_a_clip_for_every_export_decision() {
+    let (mut s, id, _dir) = library_of("clip.mp4", b"not a movie at all", "privacy-unprobed-agree");
+    assert!(crate::export::is_video_clip(s.catalog.photo(id).unwrap()), "decided by its kind, probed or not");
+    let rendered = ExportOptions::default();
+    for (what, err) in [
+        ("export", export_photo(&mut s, id, &rendered, 1).err()),
+        ("prepare", prepare_export(&mut s, id, &rendered, 1).err()),
+        ("preview", crate::export::prepare_preview(&mut s, id, &rendered).err()),
+    ] {
+        let err = err.unwrap_or_else(|| panic!("{what}: refused"));
+        assert!(err.contains("clip.mp4") && err.contains("video clip") && err.contains("can't be decoded"), "{what}: {err}");
+    }
+    // a photo is no clip
+    let (mut s, id, _dir) = library_of("a.jpg", &jpeg_of(None, &[]), "privacy-photo-is-no-clip");
+    assert!(!crate::export::is_video_clip(s.catalog.photo(id).unwrap()));
+    assert!(export_photo(&mut s, id, &rendered, 1).is_ok());
 }
 
 fn jpeg_of(exif: Option<lcc_meta::Gps>, packets: &[String]) -> Vec<u8> {

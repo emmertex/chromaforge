@@ -1214,7 +1214,7 @@ fn render(args: &[String]) -> Result<(), String> {
     }
     let o = render_options(&s, p, &output)?;
     let id = lcc_engine::catalog::PhotoId(id);
-    render_name_fits(&input, &output, s.catalog.photo(id).is_some_and(|p| p.video.is_some()), &o)?;
+    render_name_fits(&input, &output, s.catalog.photo(id).is_some_and(|p| lcc_engine::export::is_video_clip(p)), &o)?;
     // Add to Apple Photos: refused before anything is written when it can't be done
     let after = s.after_export(&o)?;
     // the engine's one writer of a batch: the conflict policy, sidecars named as every export names them, and never over

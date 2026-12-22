@@ -43,10 +43,41 @@ const SOURCE_READ_CHUNK: u64 = 8 << 20;
 /// (Tests use a smaller size so they don't write hundreds of megabytes; [`SOURCE_READ_CHUNK`]'s tests stay below it.)
 const ORIGINAL_COPY_FROM: u64 = if cfg!(test) { 32 << 20 } else { 256 << 20 };
 
-/// Whether an export of a file as it is must read it to check the location it holds: one that must not carry a
-/// location, a position cleared in the library, or private places its own position could be in.
+/// Why an export of a file as it is must read the file to check the location it holds: the one list of reasons.
+/// [`location_reasons`] decides which apply, and the Original branch of a run ([`PreparedExport::run`]) walks what it
+/// returns and does what each reason says, so a reason is never one the file is read for and then not checked. (A test
+/// walks [`LocationReason::ALL`] with a file too large to be copied unread.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LocationReason {
+    /// The file must not carry a location: Remove Location, or a photo inside a private place.
+    Removed,
+    /// The library has private places its own position could be in.
+    PrivatePlaces,
+    /// The position was cleared in the library: the copy must not bring it back.
+    Cleared,
+}
+
+impl LocationReason {
+    /// Every reason, in the order the Original branch checks them (the stricter first).
+    pub(crate) const ALL: [Self; 3] = [Self::Removed, Self::PrivatePlaces, Self::Cleared];
+}
+
+/// The reasons an export of a file as it is must read it: one that must not carry a location, private places its own
+/// position could be in, a position cleared in the library.
+pub(crate) fn location_reasons(remove_location: bool, gps_cleared: bool, private_places: &[lcc_geo::SavedLocation]) -> Vec<LocationReason> {
+    LocationReason::ALL
+        .into_iter()
+        .filter(|reason| match reason {
+            LocationReason::Removed => remove_location,
+            LocationReason::PrivatePlaces => !private_places.is_empty(),
+            LocationReason::Cleared => gps_cleared,
+        })
+        .collect()
+}
+
+/// Whether an export of a file as it is must read it ([`location_reasons`] has one).
 fn reads_for_location(remove_location: bool, gps_cleared: bool, private_places: &[lcc_geo::SavedLocation]) -> bool {
-    remove_location || gps_cleared || !private_places.is_empty()
+    !location_reasons(remove_location, gps_cleared, private_places).is_empty()
 }
 
 /// Whether an Original export of `path` is copied file to file ([`ORIGINAL_COPY_FROM`]): from this computer's disk, as
@@ -3788,7 +3819,10 @@ fn prepare_as(
     movie: bool,
 ) -> Result<PreparedExport, String> {
     let p = session.catalog.photo(id).ok_or("no such photo")?;
-    let as_movie = movie && p.video.is_some() && o.format.is_rendered();
+    let as_movie = movie && is_video_clip(p) && o.format.is_rendered();
+    if as_movie && let Some(why) = unprobed_clip_refusal(p) {
+        return Err(why);
+    }
     let (file_name, name_notes) = export_name(o, p, &session.catalog, seq, as_movie);
     let named = Box::new((o.clone(), seq));
     // (also for stored settings, a publish service and saved presets, which skip the check of `app.export`)
@@ -3997,13 +4031,32 @@ fn person_info_kept_warning(name: &str) -> String {
     )
 }
 
+/// Whether `p` is a video clip, for every decision an export makes about one: its media kind, or the facts of a clip
+/// that was probed ([`lcc_catalog::Photo::video`]). A clip that couldn't be probed is a clip all the same (its file is
+/// as much a movie as any, so its original is never copied when it must not carry a location); it just can't be
+/// decoded here, so it has no movie or poster to write ([`unprobed_clip_refusal`]).
+pub fn is_video_clip(p: &lcc_catalog::Photo) -> bool {
+    p.kind == lcc_catalog::MediaKind::Video || p.video.is_some()
+}
+
+/// Why a video clip that couldn't be probed (it has no [`lcc_catalog::Photo::video`]) can't be exported as a picture or a
+/// movie: nothing can decode it here, so its poster frame would be a placeholder and no movie can be written from it.
+fn unprobed_clip_refusal(p: &lcc_catalog::Photo) -> Option<String> {
+    (is_video_clip(p) && p.video.is_none()).then(|| {
+        format!(
+            "{}: this video clip can't be decoded here (no size or length could be read from it), so it can't be exported as a picture or a movie; export it as Original files to copy the file",
+            p.file_name
+        )
+    })
+}
+
 /// Why video clip `p`'s original file can't be copied under `o`: a movie's location can sit in places no reader here
 /// checks in full (QuickTime and Matroska tags, a camera's GPS track), so its file is never copied when it must not
 /// carry one: Remove Location, a position cleared or private in the library, or any private place at all, as the clip's
 /// own position can't be shown to lie outside it. Decided by the media kind: a clip that couldn't be probed has no
 /// [`lcc_catalog::Photo::video`] and is as much a movie.
 fn video_location_refusal(p: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog, o: &ExportOptions) -> Option<String> {
-    if p.kind != lcc_catalog::MediaKind::Video {
+    if !is_video_clip(p) {
         return None;
     }
     let why = if removes_location(p, catalog, o) || p.meta.gps_removed.is_some() {
@@ -4259,7 +4312,13 @@ pub fn prepare_preview(session: &mut crate::Session, id: lcc_catalog::PhotoId, o
     // the preview's size over the file's: 1 unless the preview is made smaller than the file (FX-228)
     let mut preview_scale = 1.0f32;
     let movie_still;
-    let o = if o.format.is_rendered() && session.catalog.photo(id).is_some_and(|p| p.video.is_some()) {
+    if o.format.is_rendered()
+        && let Some(why) = session.catalog.photo(id).and_then(|p| unprobed_clip_refusal(p))
+    {
+        // (as the export itself refuses it)
+        return Err(why);
+    }
+    let o = if o.format.is_rendered() && session.catalog.photo(id).is_some_and(|p| is_video_clip(p)) {
         movie_still = ExportOptions {
             format: ExportFormat::Jpeg,
             hdr: false,
@@ -4546,7 +4605,8 @@ impl PreparedExport {
                 if let Some(why) = refusal {
                     return Err(why);
                 }
-                let location_checked = reads_for_location(remove_location, gps_cleared, &private_places);
+                let reasons = location_reasons(remove_location, gps_cleared, &private_places);
+                let location_checked = !reasons.is_empty();
                 if copies_original(&path, read.is_some(), dng.is_some(), location_checked) {
                     // copied file to file when written: a long movie is never held in memory, and nothing reads it here
                     let len = std::fs::metadata(&path).map_err(|e| format!("{path}: {e}"))?.len();
@@ -4573,22 +4633,9 @@ impl PreparedExport {
                     // library's may have been moved out of a private place, or cleared.
                     // DNG only for what the DNG export below takes
                     let instead = || if lcc_raw::probe(&bytes).is_some() { "JPEG, TIFF or DNG" } else { "JPEG or TIFF" };
-                    // (every position the file states, in any packet or item: one that can't be read as
-                    // coordinates could be inside a private place. Remove Location refuses any location anyway)
-                    let in_private_place = !remove_location
-                        && !private_places.is_empty()
-                        && lcc_meta::stated_positions(&bytes)
-                            .map_err(|e| {
-                                format!(
-                                    "{label}: can't verify that this original file's position is outside your private places: {e}; export as {} instead",
-                                    instead()
-                                )
-                            })?
-                            .iter()
-                            .any(|g| private_places.iter().any(|l| l.contains(lcc_geo::LatLon::new(g.latitude, g.longitude))));
-                    check()?;
-                    if remove_location || in_private_place {
-                        // fail closed: a PSD whose metadata can't be read might hide a location
+                    // The file refused for any location it holds (fail closed: a PSD whose metadata can't be read
+                    // might hide one); `in_private_place`: it is refused whatever else it holds.
+                    let refuse_any_location = |in_private_place: bool| -> Result<(), String> {
                         let metadata = lcc_meta::try_extract(&bytes)
                             .map_err(|e| format!("{label}: can't verify location metadata in this original file: {e}"))?;
                         check()?;
@@ -4600,29 +4647,58 @@ impl PreparedExport {
                                 instead()
                             ));
                         }
-                    } else if gps_cleared {
-                        // the position was cleared in the library: the copy must not bring it back
-                        let metadata = lcc_meta::try_extract(&bytes)
-                            .map_err(|e| format!("{label}: can't verify location metadata in this original file: {e}"))?;
-                        check()?;
-                        // (the last one reads the positions inside the IPTC Extension's location structures, as the
-                        // private-places check does; after the other so that its errors say what is wrong with the file)
-                        if metadata.gps.is_some()
-                            || original_embeds_xmp_location(&bytes, &label, lcc_meta::is_gps_property)?
-                            || !lcc_meta::stated_positions(&bytes)
-                                .map_err(|e| {
-                                    format!(
-                                        "{label}: can't verify that this original file holds no GPS position: {e}; export as {} instead",
+                        Ok(())
+                    };
+                    // each reason the file was read for is checked here: the list is `location_reasons`'s, and the
+                    // match has no arm left out
+                    for reason in &reasons {
+                        match reason {
+                            LocationReason::Removed => refuse_any_location(false)?,
+                            // (Remove Location refuses any location, a private place's included)
+                            LocationReason::PrivatePlaces if reasons.contains(&LocationReason::Removed) => {}
+                            LocationReason::PrivatePlaces => {
+                                // (every position the file states, in any packet or item: one that can't be read as
+                                // coordinates could be inside a private place)
+                                let in_private_place = lcc_meta::stated_positions(&bytes)
+                                    .map_err(|e| {
+                                        format!(
+                                            "{label}: can't verify that this original file's position is outside your private places: {e}; export as {} instead",
+                                            instead()
+                                        )
+                                    })?
+                                    .iter()
+                                    .any(|g| private_places.iter().any(|l| l.contains(lcc_geo::LatLon::new(g.latitude, g.longitude))));
+                                check()?;
+                                if in_private_place {
+                                    refuse_any_location(true)?;
+                                }
+                            }
+                            LocationReason::Cleared => {
+                                // the position was cleared in the library: the copy must not bring it back
+                                let metadata = lcc_meta::try_extract(&bytes)
+                                    .map_err(|e| format!("{label}: can't verify location metadata in this original file: {e}"))?;
+                                check()?;
+                                // (the last one reads the positions inside the IPTC Extension's location structures, as the
+                                // private-places check does; after the other so that its errors say what is wrong with the file)
+                                if metadata.gps.is_some()
+                                    || original_embeds_xmp_location(&bytes, &label, lcc_meta::is_gps_property)?
+                                    || !lcc_meta::stated_positions(&bytes)
+                                        .map_err(|e| {
+                                            format!(
+                                                "{label}: can't verify that this original file holds no GPS position: {e}; export as {} instead",
+                                                instead()
+                                            )
+                                        })?
+                                        .is_empty()
+                                {
+                                    return Err(format!(
+                                        "{label}: its GPS position was cleared in the library, but this original file still holds one; export as {} instead",
                                         instead()
-                                    )
-                                })?
-                                .is_empty()
-                        {
-                            return Err(format!(
-                                "{label}: its GPS position was cleared in the library, but this original file still holds one; export as {} instead",
-                                instead()
-                            ));
+                                    ));
+                                }
+                            }
                         }
+                        check()?;
                     }
                     return Ok(Exported {
                         file_name,
