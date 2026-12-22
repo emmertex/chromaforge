@@ -37,6 +37,7 @@ mod nikon;
 mod nikon_af_points;
 mod nikon_lens_ids;
 mod nikon_notes;
+mod positions;
 mod psd;
 pub mod tags;
 mod xmp;
@@ -56,6 +57,7 @@ pub use iptc::parse_iptc;
 pub use jpeg_xmp_write::{JpegXmpWriteError, merge_jpeg_xmp};
 pub use lcc_geom::{Orientation, Rect};
 pub use nikon_notes::CameraNotes;
+pub use positions::{UnverifiablePosition, stated_positions};
 pub use tags::{TagRow, file_tag_rows, tag_rows};
 pub use xmp::{
     CRS_NS, FILTERS_PREFIX, IGNORED_FACE_TYPE, LC_NS, MAX_FILTER_PART, VIDEO_PREFIX, XmpData, XmpError, XmpPluginFilter, XmpValue, parse_xmp,

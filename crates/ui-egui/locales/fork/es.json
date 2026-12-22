@@ -83,6 +83,7 @@
   "A secret is stored": "Hay un secreto guardado",
   "A sleeping NAS, a dropped network share or a USB drive spinning up no longer freezes the window (issue #104):": "Un NAS en reposo, una carpeta de red caída o una unidad USB arrancando ya no congelan la ventana (issue #104):",
   "A slide stays up for its duration, its fade in included. A fade of 0 cuts.": "Una diapositiva se muestra durante su duración, fundido de entrada incluido. Un fundido de 0 corta.",
+  "A tag for information that the export's metadata settings leave out of the file gives nothing.": "Una etiqueta de información que los ajustes de metadatos de la exportación dejan fuera del archivo no escribe nada.",
   "A test persistent warning. It stays until you dismiss it.": "Una advertencia persistente de prueba. Permanece hasta que la cierre.",
   "A tool profile picks the groups and sliders the Develop panel shows. Default and Witchcraft are built in and can't be changed: make a new profile, or duplicate one, to make your own.": "Un perfil de herramientas elige los grupos y controles deslizantes que muestra el panel Revelar. Predeterminado y Witchcraft vienen integrados y no se pueden cambiar: crea un perfil nuevo, o duplica uno, para tener el tuyo.",
   "A video clip is exported as a movie: the preview shows a still of the frame.": "Un clip de vídeo se exporta como película: la vista previa muestra un fotograma fijo.",

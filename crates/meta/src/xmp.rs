@@ -544,6 +544,12 @@ fn parse_gps_coord(s: &str) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
+/// The position two XMP GPS coordinates give, when both read and are in range.
+pub(crate) fn gps_of(latitude: Option<&str>, longitude: Option<&str>) -> Option<Gps> {
+    let (latitude, longitude) = (parse_gps_coord(latitude?)?, parse_gps_coord(longitude?)?);
+    ((-90.0..=90.0).contains(&latitude) && (-180.0..=180.0).contains(&longitude)).then_some(Gps { latitude, longitude, altitude: None })
+}
+
 /// `mwg-rs:Regions` → every region in its `RegionList`, converted to the full-image normalized frame.
 /// Malformed or out-of-range entries are skipped rather than rejecting the whole list: one bad region
 /// (from Lightroom, digiKam, Picasa, or a hand-edited file) shouldn't hide the rest.
@@ -805,13 +811,9 @@ pub fn parse_xmp(s: &str) -> Result<XmpData, XmpError> {
             | (b("exif:Flash/exif:RedEyeMode") as u16) << 6;
         m.flash = Some(Flash { fired, raw });
     }
-    if let (Some(lat), Some(lon)) =
-        (first("exif:GPSLatitude").and_then(|s| parse_gps_coord(&s)), first("exif:GPSLongitude").and_then(|s| parse_gps_coord(&s)))
-        && (-90.0..=90.0).contains(&lat)
-        && (-180.0..=180.0).contains(&lon)
-    {
+    if let Some(position) = gps_of(first("exif:GPSLatitude").as_deref(), first("exif:GPSLongitude").as_deref()) {
         let altitude = num("exif:GPSAltitude").map(|a| if first("exif:GPSAltitudeRef").as_deref() == Some("1") { -a } else { a });
-        m.gps = Some(Gps { latitude: lat, longitude: lon, altitude });
+        m.gps = Some(Gps { altitude, ..position });
     }
     m.regions = values.get("mwg-rs:Regions").map(parse_regions).unwrap_or_default();
     let lc_settings = props.get("lc:settings").and_then(|v| v.first()).cloned();

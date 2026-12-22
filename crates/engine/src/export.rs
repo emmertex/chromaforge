@@ -2116,23 +2116,59 @@ impl ExportOptions {
         JxlOptions { quality: self.quality, lossless: self.jxl_lossless, effort: self.jxl_effort, progressive: self.jxl_progressive, colour }
     }
 
-    /// Output file name for photo `p` at 1-based position `seq` in a batch (the original's
-    /// extension is kept for [`ExportFormat::Original`]).
-    pub fn file_name_for(&self, p: &lcc_catalog::Photo, seq: usize) -> String {
-        self.file_name_and_cut(p, seq).0
+    /// Whether these settings put the camera's make and model in the file.
+    fn writes_camera(&self) -> bool {
+        match self.metadata {
+            MetadataPolicy::All => true,
+            MetadataPolicy::Custom => self.metadata_fields.has(MetadataGroup::Camera),
+            MetadataPolicy::AllExceptCamera | MetadataPolicy::None | MetadataPolicy::Copyright | MetadataPolicy::CopyrightContact => false,
+        }
+    }
+
+    /// The naming tags of `p`'s file name that hold a value and give nothing, because these settings leave it out of
+    /// the file ([`name_tag_override`]).
+    fn withheld_name_tags(&self, p: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog) -> Vec<String> {
+        let kept = name_fields(p, catalog, self);
+        let mut out: Vec<String> = Vec::new();
+        for tag in crate::rename::template_tags(&self.naming) {
+            let token = tag.trim_start_matches('{').trim_end_matches('}');
+            let name = token.split(':').next().unwrap_or_default().trim().to_ascii_lowercase();
+            if name_tag_override(&name, &kept).is_some_and(|v| v.is_empty())
+                && !crate::rename::expand_tokens(tag, p, 1, 1).is_empty()
+                && !out.iter().any(|t| t == tag)
+            {
+                out.push(tag.to_string());
+            }
+        }
+        out
+    }
+
+    /// Output file name for photo `p` of `catalog` at 1-based position `seq` in a batch (the original's
+    /// extension is kept for [`ExportFormat::Original`]). A naming tag never puts into the name what these
+    /// settings keep out of the file ([`name_tag_override`]).
+    pub fn file_name_for(&self, p: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog, seq: usize) -> String {
+        self.file_name_and_cut(p, catalog, seq).0
     }
 
     /// [`Self::file_name_for`], and whether the name had to be cut to fit a file system's name length
     /// ([`crate::rename::MAX_NAME_BYTES`], less what is added after naming): a long `{title}`, `{creator}`
     /// or `{folder}` would otherwise fail at write time with a bare "File name too long" (FX-224).
-    pub fn file_name_and_cut(&self, p: &lcc_catalog::Photo, seq: usize) -> (String, bool) {
+    pub fn file_name_and_cut(&self, p: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog, seq: usize) -> (String, bool) {
         let base = if self.naming.trim().is_empty() { "{name}" } else { self.naming.as_str() };
         let n = seq + self.start_number.max(1) as usize - 1;
         let base = crate::rename::fill_texts(base, &|l| self.texts.get(l).cloned());
         // `{custom}` is one of the expansion's tokens, so its text counts toward the expansion's cap
         // however often the template repeats it; like a `{text:…}` text, it is at most `MAX_TEXT` characters
-        let name = crate::rename::expand_tokens_with(&base, p, n, 3, &crate::rename::custom_token(&self.custom_text));
+        let custom = crate::rename::custom_token(&self.custom_text);
+        let kept = name_fields(p, catalog, self);
+        let name =
+            crate::rename::expand_tokens_with(&base, p, n, 3, &|token, arg, tag| custom(token, arg, tag).or_else(|| name_tag_override(token, &kept)));
         let mut name = portable_stem(&name);
+        // a leading tag that was left empty would leave its separator in front, and a name starting "-" reads as an
+        // option to command-line tools (a template that itself starts with one keeps it)
+        if !base.starts_with(['-', '_']) && !self.withheld_name_tags(p, catalog).is_empty() {
+            name = portable_stem(name.trim_start_matches(['-', '_', ' ']));
+        }
         let (stem, ext) = p.file_name.rsplit_once('.').unwrap_or((&p.file_name, ""));
         // the catalog's own file name is cleaned like the expansion: a supplied catalog may hold separators
         let ext = ext.replace(['/', '\\', ':', '\0'], "_");
@@ -2926,6 +2962,87 @@ pub fn export_keywords(keywords: &[String], catalog: &lcc_catalog::Catalog, o: &
     catalog.export_keywords_with(keywords, o.remove_person_info)
 }
 
+/// The location the library states for a photo, put into `out`: the fields [`Metadata::has_location`] looks at.
+fn set_location(out: &mut Metadata, m: &lcc_catalog::Meta) {
+    let text = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
+    out.sublocation = text(&m.location);
+    out.city = text(&m.city);
+    out.state = text(&m.state);
+    out.country = text(&m.country);
+    out.country_code = text(&m.country_code);
+    out.gps = m.gps.map(|(latitude, longitude)| Gps { latitude, longitude, altitude: None });
+}
+
+/// What `o` lets out of the values naming tags hold: [`export_metadata`] itself, asked about a copy of `p` with
+/// every such value filled in, so a field that comes out empty is one the settings take out (never one the photo
+/// merely lacks). The position and keywords stay the photo's own: a private place and the keyword list's options
+/// decide by them.
+fn name_fields(p: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog, o: &ExportOptions) -> Metadata {
+    let mut probe = p.clone();
+    probe.rating = 1;
+    probe.captured = Some("2000-01-02T03:04:05".into());
+    probe.captured_fallback = None;
+    let m = &mut probe.meta;
+    for field in [
+        &mut m.title,
+        &mut m.headline,
+        &mut m.caption,
+        &mut m.description_writer,
+        &mut m.category,
+        &mut m.alt_text,
+        &mut m.extended_description,
+        &mut m.copyright,
+        &mut m.creator,
+        &mut m.contact.job_title,
+        &mut m.location,
+        &mut m.city,
+        &mut m.state,
+        &mut m.country,
+        &mut m.camera,
+        &mut m.camera_make,
+        &mut m.camera_model,
+        &mut m.lens,
+    ] {
+        *field = "x".into();
+    }
+    (m.iso, m.aperture, m.focal_mm, m.shutter) = (Some(1), Some(1.0), Some(1.0), "1".into());
+    export_metadata(&probe, catalog, o).unwrap_or_default()
+}
+
+/// What naming tag `token` gives in an export's file name when the export decides it, given what it lets out
+/// ([`name_fields`]): nothing for a value it leaves out of the file, and for `{keywords}` the keywords it writes.
+/// `None` leaves the tag to the rename tokens (the photo's own value). (The camera's serial number is never written
+/// into a file; in a name it goes with the camera's make and model.)
+fn name_tag_override(token: &str, kept: &Metadata) -> Option<String> {
+    let there = match token {
+        "date" => kept.capture_time.is_some(),
+        "camera" | "serial" => kept.make.is_some() || kept.model.is_some(),
+        "lens" => kept.lens_model.is_some(),
+        "iso" => kept.iso.is_some(),
+        "aperture" => kept.f_number.is_some(),
+        "shutter" => kept.exposure_time.is_some(),
+        "focal" => kept.focal_length.is_some(),
+        "rating" => kept.rating.is_some(),
+        "title" => kept.title.is_some(),
+        "headline" => kept.headline.is_some(),
+        "caption" => kept.caption.is_some(),
+        "description_writer" => kept.description_writer.is_some(),
+        "category" => kept.category.is_some(),
+        "alt_text" => kept.alt_text.is_some(),
+        "extended_description" => kept.extended_description.is_some(),
+        "copyright" => kept.copyright.is_some(),
+        "creator" => kept.artist.is_some(),
+        "job_title" => !kept.contact.job_title.is_empty(),
+        "location" => kept.sublocation.is_some(),
+        "city" => kept.city.is_some(),
+        "state" => kept.state.is_some(),
+        "country" => kept.country.is_some(),
+        "keywords" => return Some(kept.hierarchical_keywords.join(" ")),
+        _ => return None,
+    };
+    (!there).then(String::new)
+}
+
 /// The metadata to embed for `photo` under `o.metadata` / `o.remove_location`. `None` = embed nothing.
 /// Keywords follow the catalog's keyword list ([`export_keywords`]).
 pub fn export_metadata(photo: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog, o: &ExportOptions) -> Option<Metadata> {
@@ -2961,11 +3078,7 @@ pub fn export_metadata(photo: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalo
     out.subject_code = m.subject_code.clone();
     out.alt_text = text(&m.alt_text);
     out.extended_description = text(&m.extended_description);
-    out.sublocation = text(&m.location);
-    out.city = text(&m.city);
-    out.state = text(&m.state);
-    out.country = text(&m.country);
-    out.country_code = text(&m.country_code);
+    set_location(&mut out, m);
     let keywords = export_keywords(&m.keywords, catalog, o);
     out.keywords = keywords.flat;
     out.hierarchical_keywords = keywords.hierarchical;
@@ -2975,12 +3088,11 @@ pub fn export_metadata(photo: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalo
     out.rating = (photo.rating > 0).then(|| crate::sidecar::file_rating(photo.rating));
     // Pixels are exported upright: orientation is baked in.
     out.orientation = Some(lcc_meta::Orientation::Normal);
-    out.gps = m.gps.map(|(latitude, longitude)| Gps { latitude, longitude, altitude: None });
     if removes_location(photo, catalog, o) {
         // the one definition of a location, shared with the sidecar and the Original check (FX-138)
         out.clear_location();
     }
-    if o.metadata == MetadataPolicy::All {
+    if o.writes_camera() {
         // Make and Model as read (issue #1618); catalogs from before they were kept separately
         // only have the label, which stands in for the Model.
         let (make, model) = if m.camera_make.is_empty() && m.camera_model.is_empty() {
@@ -3151,8 +3263,9 @@ pub fn custom_notes(photo: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog, 
     }
     let has = |g: G| o.metadata_fields.has(g);
     let mut out = Vec::new();
-    let located = photo.meta.gps.is_some()
-        || [&photo.meta.location, &photo.meta.city, &photo.meta.state, &photo.meta.country].iter().any(|s| !s.trim().is_empty());
+    let mut location = Metadata::default();
+    set_location(&mut location, &photo.meta);
+    let located = location.has_location();
     if (has(G::Gps) || has(G::PlaceNames)) && located {
         if o.remove_location {
             out.push(format!("{label}: Remove Location Info is on, so its ticked GPS position and place names were not exported"));
@@ -3323,6 +3436,11 @@ pub struct PreparedExport {
     notes: Vec<String>,
     /// What a custom metadata selection did not write of what was ticked ([`custom_notes`]): said in the warnings.
     metadata_notes: Vec<String>,
+    /// What is said about [`Self::file_name`] ([`export_name`]).
+    name_notes: Vec<String>,
+    /// The settings and batch position the file was named with, to name it again when a waiting export starts
+    /// ([`Self::refresh_privacy`]).
+    named: Box<(ExportOptions, usize)>,
 }
 
 struct RenderWork {
@@ -3435,19 +3553,23 @@ fn prepare_as(
     movie: bool,
 ) -> Result<PreparedExport, String> {
     let p = session.catalog.photo(id).ok_or("no such photo")?;
-    let (mut file_name, cut) = o.file_name_and_cut(p, seq);
+    let as_movie = movie && p.video.is_some() && o.format.is_rendered();
+    let (file_name, name_notes) = export_name(o, p, &session.catalog, seq, as_movie);
+    let named = Box::new((o.clone(), seq));
     // (also for stored settings, a publish service and saved presets, which skip the check of `app.export`)
     if o.format == ExportFormat::Original && o.metadata == MetadataPolicy::Custom {
         return Err(format!("{}: {ORIGINAL_CUSTOM}", p.file_name));
     }
-    let mut notes: Vec<String> = cut.then(|| name_cut_warning(&p.file_name, &file_name)).into_iter().collect();
+    let mut notes: Vec<String> = Vec::new();
+    // an Original is the file itself: names of people stored inside it can't be taken out of it
+    if o.format == ExportFormat::Original && o.remove_person_info {
+        notes.push(person_info_kept_warning(&p.file_name));
+    }
     let source_dir = original_folder(&p.source);
     if let Some(v) = p.video.as_ref().filter(|_| movie && o.format.is_rendered()) {
         let lcc_catalog::Source::File { path } = &p.source else {
             return Err(format!("{}: a video clip without a file", p.file_name));
         };
-        let stem = file_name.strip_suffix(o.format.extension()).unwrap_or(&file_name).trim_end_matches('.');
-        file_name = format!("{stem}.{}", o.video_format.extension());
         let px = (v.width as usize).saturating_mul(v.height as usize);
         let work = crate::export_video::VideoWork {
             src: std::path::PathBuf::from(path),
@@ -3473,6 +3595,8 @@ fn prepare_as(
             want_hdr: true,
             notes,
             metadata_notes: Vec::new(),
+            name_notes,
+            named,
         });
     }
     // HDR output only for photos edited in HDR; the rest of the batch exports as usual
@@ -3572,19 +3696,61 @@ fn prepare_as(
         want_hdr: true,
         notes,
         metadata_notes: session.catalog.photo(id).map(|p| custom_notes(p, &session.catalog, o, &p.file_name)).unwrap_or_default(),
+        name_notes,
+        named,
     })
+}
+
+/// The name `o` gives photo `p`'s export (`movie`: a video clip written as a new movie, which has the movie format's
+/// extension) and what is said about it: a name cut to fit (FX-224), and naming tags left empty because the export
+/// leaves their information out.
+fn export_name(o: &ExportOptions, p: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog, seq: usize, movie: bool) -> (String, Vec<String>) {
+    let (mut name, cut) = o.file_name_and_cut(p, catalog, seq);
+    let mut notes: Vec<String> = cut.then(|| name_cut_warning(&p.file_name, &name)).into_iter().collect();
+    let withheld = o.withheld_name_tags(p, catalog);
+    if !withheld.is_empty() {
+        notes.push(format!(
+            "{}: the file name tags {} were left empty, as this export's metadata settings leave that information out of the file",
+            p.file_name,
+            withheld.join(", ")
+        ));
+    }
+    if movie {
+        let stem = name.strip_suffix(o.format.extension()).unwrap_or(&name).trim_end_matches('.');
+        name = format!("{stem}.{}", o.video_format.extension());
+    }
+    (name, notes)
+}
+
+/// The warning for an Original export under Remove Person Info: its own embedded data is not touched.
+fn person_info_kept_warning(name: &str) -> String {
+    format!(
+        "{name}: Remove Person Info does not change an original file, so any names of people stored inside it (keywords, face regions) were copied as they are; export as JPEG or TIFF to leave them out"
+    )
 }
 
 /// Why video clip `p`'s original file can't be copied under `o`: a movie's location can sit in places no reader here
 /// checks in full (QuickTime and Matroska tags, a camera's GPS track), so its file is never copied when it must not
-/// carry one.
+/// carry one: Remove Location, a position cleared or private in the library, or any private place at all, as the clip's
+/// own position can't be shown to lie outside it. Decided by the media kind: a clip that couldn't be probed has no
+/// [`lcc_catalog::Photo::video`] and is as much a movie.
 fn video_location_refusal(p: &lcc_catalog::Photo, catalog: &lcc_catalog::Catalog, o: &ExportOptions) -> Option<String> {
-    (p.video.is_some() && (removes_location(p, catalog, o) || p.meta.gps_removed.is_some())).then(|| {
-        format!(
-            "{}: can't remove the location from a video clip's original file; export it in another format instead, which writes a new movie",
-            p.file_name
-        )
-    })
+    if p.kind != lcc_catalog::MediaKind::Video {
+        return None;
+    }
+    let why = if removes_location(p, catalog, o) || p.meta.gps_removed.is_some() {
+        "can't remove the location from a video clip's original file"
+    } else if catalog.saved_locations().any(|l| l.private) {
+        "can't check that a video clip's original file holds no position inside your private places"
+    } else {
+        return None;
+    };
+    let instead = if p.video.is_some() {
+        "export it in another format instead, which writes a new movie"
+    } else {
+        "and this clip can't be decoded here to write a new movie from it"
+    };
+    Some(format!("{}: {why}; {instead}", p.file_name))
 }
 
 /// The warning for a resize that asked for more than is written ([`Resize::cut_by_limits`]).
@@ -3917,6 +4083,9 @@ impl PreparedExport {
     /// library keeps what it was prepared with.
     pub fn refresh_privacy(&mut self, session: &crate::Session) {
         let Some(p) = session.catalog.photo(self.photo) else { return };
+        // the name too: a tag may hold what is private now
+        let (name_opts, seq) = &*self.named;
+        (self.file_name, self.name_notes) = export_name(name_opts, p, &session.catalog, *seq, self.is_video());
         let opts = match &self.work {
             Work::Render(r) => Some(&r.opts),
             Work::File { opts, .. } => Some(&**opts),
@@ -3925,7 +4094,7 @@ impl PreparedExport {
         self.metadata_notes = opts.map(|o| custom_notes(p, &session.catalog, o, &p.file_name)).unwrap_or_default();
         match &mut self.work {
             Work::Render(r) => r.meta = export_metadata(p, &session.catalog, &r.opts),
-            Work::Video(_) => {}
+            Work::Video(w) => w.file_name = self.file_name.clone(),
             Work::File { packet, remove_location, gps_cleared, private_places, opts, refusal, .. } => {
                 *packet = crate::sidecar::export_packet(p, &session.catalog, opts);
                 *remove_location = removes_location(p, &session.catalog, opts);
@@ -4002,8 +4171,10 @@ impl PreparedExport {
     pub fn run_until(mut self, stop: &dyn Fn() -> bool) -> Result<Exported, String> {
         let notes = std::mem::take(&mut self.notes);
         let metadata_notes = std::mem::take(&mut self.metadata_notes);
+        let name_notes = std::mem::take(&mut self.name_notes);
         let mut done = self.run_named(stop)?;
         done.warnings.extend(metadata_notes);
+        done.warnings.extend(name_notes);
         done.warnings.extend(notes);
         Ok(done)
     }
@@ -4112,10 +4283,19 @@ impl PreparedExport {
                     // library's may have been moved out of a private place, or cleared.
                     // DNG only for what the DNG export below takes
                     let instead = || if lcc_raw::probe(&bytes).is_some() { "JPEG, TIFF or DNG" } else { "JPEG or TIFF" };
-                    let in_private_place = !private_places.is_empty()
-                        && lcc_meta::extract(&bytes)
-                            .gps
-                            .is_some_and(|g| private_places.iter().any(|l| l.contains(lcc_geo::LatLon::new(g.latitude, g.longitude))));
+                    // (every position the file states, in any packet or item: one that can't be read as
+                    // coordinates could be inside a private place. Remove Location refuses any location anyway)
+                    let in_private_place = !remove_location
+                        && !private_places.is_empty()
+                        && lcc_meta::stated_positions(&bytes)
+                            .map_err(|e| {
+                                format!(
+                                    "{label}: can't verify that this original file's position is outside your private places: {e}; export as {} instead",
+                                    instead()
+                                )
+                            })?
+                            .iter()
+                            .any(|g| private_places.iter().any(|l| l.contains(lcc_geo::LatLon::new(g.latitude, g.longitude))));
                     check()?;
                     if remove_location || in_private_place {
                         // fail closed: a PSD whose metadata can't be read might hide a location
@@ -4124,7 +4304,7 @@ impl PreparedExport {
                         check()?;
                         let embeds_xmp_location = original_embeds_xmp_location(&bytes, &label, lcc_meta::is_location_property)?;
                         check()?;
-                        if metadata.has_location() || embeds_xmp_location || lcc_meta::embeds_location(&bytes) {
+                        if in_private_place || metadata.has_location() || embeds_xmp_location || lcc_meta::embeds_location(&bytes) {
                             return Err(format!(
                                 "{label}: can't remove the location from this original file: it contains GPS or place names, or its location metadata could not be fully checked; export as {} instead",
                                 instead()
@@ -4175,27 +4355,24 @@ impl PreparedExport {
                 // the raw's own geometry is written as it is, so the look (a gain table map included) goes with it whole:
                 // `write_dng` takes it through `for_picture(ActiveArea)`; the lossy compression frames its own picture
                 // (every compression but the lossy one refuses a raw whose opcode lists were not read whole)
-                let dng = if opts.metadata == MetadataPolicy::Custom {
-                    // a custom selection: the camera's make and model only when ticked (its UniqueCameraModel always, which
-                    // the colour depends on), no packet when nothing is left, the app's name only with the software group
-                    let mut unique_camera_model = None;
-                    if !opts.metadata_fields.has(MetadataGroup::Camera) {
-                        let (make, model) = (raw.metadata.make.take().unwrap_or_default(), raw.metadata.model.take().unwrap_or_default());
-                        let name = lcc_raw::dngwrite::unique_camera_model(make.trim(), model.trim());
-                        unique_camera_model = Some(if name.trim().is_empty() { NEUTRAL_CAMERA_MODEL.to_string() } else { name });
-                    }
-                    let o = lcc_raw::DngWriteOptions {
-                        xmp: (!packet.is_empty()).then_some(packet),
-                        compression,
-                        unique_camera_model,
-                        ..Default::default()
-                    };
-                    match opts.metadata_fields.has(MetadataGroup::Software) {
-                        true => lcc_raw::write_dng(&raw, &o),
-                        false => lcc_raw::write_dng_anonymous(&raw, &o),
-                    }
-                } else {
-                    lcc_raw::write_dng(&raw, &lcc_raw::DngWriteOptions { xmp: Some(packet), compression, ..Default::default() })
+                // a choice without the camera: no make and model (the UniqueCameraModel always, which the colour depends on)
+                let mut unique_camera_model = None;
+                if !opts.writes_camera() {
+                    let (make, model) = (raw.metadata.make.take().unwrap_or_default(), raw.metadata.model.take().unwrap_or_default());
+                    let name = lcc_raw::dngwrite::unique_camera_model(make.trim(), model.trim());
+                    unique_camera_model = Some(if name.trim().is_empty() { NEUTRAL_CAMERA_MODEL.to_string() } else { name });
+                }
+                // a custom selection: no packet when nothing is left, the app's name only with the software group
+                let custom = opts.metadata == MetadataPolicy::Custom;
+                let o = lcc_raw::DngWriteOptions {
+                    xmp: (!custom || !packet.is_empty()).then_some(packet),
+                    compression,
+                    unique_camera_model,
+                    ..Default::default()
+                };
+                let dng = match !custom || opts.metadata_fields.has(MetadataGroup::Software) {
+                    true => lcc_raw::write_dng(&raw, &o),
+                    false => lcc_raw::write_dng_anonymous(&raw, &o),
                 }
                 .map_err(|e| format!("{label}: {e}"))?;
                 Ok(Exported {
@@ -5759,6 +5936,7 @@ mod tests_two_cards {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lcc_catalog::Catalog;
     use serde_json::json;
 
     fn test_image() -> Rgba8 {
@@ -7234,12 +7412,12 @@ mod tests {
         assert_eq!(o.format, ExportFormat::Jpeg);
         assert_eq!(o.quality, 100);
         assert_eq!(o.resize, Some(Resize { dont_enlarge: true, height: 0, ..Resize::long_edge(2048) }));
-        assert_eq!(o.file_name_for(&named("IMG/1.png"), 7), "IMG_1-007.jpg");
+        assert_eq!(o.file_name_for(&named("IMG/1.png"), &Catalog::new(), 7), "IMG_1-007.jpg");
         assert_eq!(o.ppi, 240);
         let orig = ExportOptions { format: ExportFormat::Original, naming: "{name}-{seq}".into(), ..Default::default() };
-        assert_eq!(orig.file_name_for(&named("DSC_1.NEF"), 2), "DSC_1-002.NEF");
-        assert_eq!(orig.file_name_for(&named("noext"), 1), "noext-001");
-        assert_eq!(ExportOptions { format: ExportFormat::Dng, ..Default::default() }.file_name_for(&named("a.cr2"), 1), "a.dng");
+        assert_eq!(orig.file_name_for(&named("DSC_1.NEF"), &Catalog::new(), 2), "DSC_1-002.NEF");
+        assert_eq!(orig.file_name_for(&named("noext"), &Catalog::new(), 1), "noext-001");
+        assert_eq!(ExportOptions { format: ExportFormat::Dng, ..Default::default() }.file_name_for(&named("a.cr2"), &Catalog::new(), 1), "a.dng");
     }
 
     /// Titles become file names Windows can create: no forbidden or control characters, no trailing
@@ -7260,7 +7438,7 @@ mod tests {
             ("Console", "Console.jpg"),
         ] {
             p.meta.title = title.into();
-            assert_eq!(o.file_name_for(&p, 1), want, "{title:?}");
+            assert_eq!(o.file_name_for(&p, &Catalog::new(), 1), want, "{title:?}");
         }
     }
 
@@ -7278,13 +7456,13 @@ mod tests {
         p.meta.title = "Harbour".into();
         p.rating = 5;
         let o = |naming: &str| ExportOptions { naming: naming.into(), start_number: 9, ..Default::default() };
-        assert_eq!(o("{date:%Y-%m-%d}_{title}_{seq:2}").file_name_for(&p, 1), "2026-09-30_Harbour_09.jpg");
-        assert_eq!(o("{camera}-{num}-{rating}").file_name_for(&p, 1), "Model X_2-0815-5.jpg", "path separators become _");
-        assert_eq!(o("{name}-{seq}").file_name_for(&p, 3), "DSC_0815-011.jpg", "a bare {{seq}} keeps its 3 digits");
-        assert_eq!(o("{ext}_{name}").file_name_for(&p, 1), "NEF_DSC_0815.jpg");
+        assert_eq!(o("{date:%Y-%m-%d}_{title}_{seq:2}").file_name_for(&p, &Catalog::new(), 1), "2026-09-30_Harbour_09.jpg");
+        assert_eq!(o("{camera}-{num}-{rating}").file_name_for(&p, &Catalog::new(), 1), "Model X_2-0815-5.jpg", "path separators become _");
+        assert_eq!(o("{name}-{seq}").file_name_for(&p, &Catalog::new(), 3), "DSC_0815-011.jpg", "a bare {{seq}} keeps its 3 digits");
+        assert_eq!(o("{ext}_{name}").file_name_for(&p, &Catalog::new(), 1), "NEF_DSC_0815.jpg");
         // nothing left after expanding: the original name
         p.meta.title.clear();
-        assert_eq!(o("{title}").file_name_for(&p, 1), "DSC_0815.jpg");
+        assert_eq!(o("{title}").file_name_for(&p, &Catalog::new(), 1), "DSC_0815.jpg");
     }
 
     /// A template's custom text counts toward the expansion's length cap however often the
@@ -7295,11 +7473,11 @@ mod tests {
         use crate::rename::{MAX_EXPANDED_BYTES, MAX_TEXT};
         let p = named("a.jpg");
         let o = |naming: String, custom_text: String| ExportOptions { naming, custom_text, ..Default::default() };
-        let name = o("{custom}".repeat(1000), "x".repeat(4096)).file_name_for(&p, 1);
+        let name = o("{custom}".repeat(1000), "x".repeat(4096)).file_name_for(&p, &Catalog::new(), 1);
         assert!(name.len() <= MAX_EXPANDED_BYTES + ".jpg".len(), "a name of {} bytes (cap {MAX_EXPANDED_BYTES})", name.len());
-        assert_eq!(o("{custom}-{seq}".into(), "y".repeat(500)).file_name_for(&p, 1), format!("{}-001.jpg", "y".repeat(MAX_TEXT)));
-        assert_eq!(o("{custom}".into(), "  Trip {name} ".into()).file_name_for(&p, 1), "Trip {name}.jpg");
-        assert_eq!(o("{Custom}_{name}".into(), "Trip".into()).file_name_for(&p, 1), "Trip_a.jpg", "tokens ignore case");
+        assert_eq!(o("{custom}-{seq}".into(), "y".repeat(500)).file_name_for(&p, &Catalog::new(), 1), format!("{}-001.jpg", "y".repeat(MAX_TEXT)));
+        assert_eq!(o("{custom}".into(), "  Trip {name} ".into()).file_name_for(&p, &Catalog::new(), 1), "Trip {name}.jpg");
+        assert_eq!(o("{Custom}_{name}".into(), "Trip".into()).file_name_for(&p, &Catalog::new(), 1), "Trip_a.jpg", "tokens ignore case");
         for (naming, custom) in [
             ("{custom}".repeat(200_000), "é".repeat(MAX_TEXT * 4)),
             ("{custom}{".repeat(10_000), "{custom}".repeat(500)),
@@ -7308,7 +7486,7 @@ mod tests {
             ("{custom}".into(), " ".repeat(10_000)),
             ("{custom:5}{text:{custom}}".into(), "z".into()),
         ] {
-            let name = o(naming.clone(), custom).file_name_for(&p, 1);
+            let name = o(naming.clone(), custom).file_name_for(&p, &Catalog::new(), 1);
             assert!(name.len() <= MAX_EXPANDED_BYTES + ".jpg".len() && !name.contains(['/', '\\', '\0']), "{} bytes", name.len());
         }
     }
@@ -7325,7 +7503,7 @@ mod tests {
         let room = MAX_NAME_BYTES - NAME_SPARE_BYTES - ".jpg".len();
         let mut at = |title: String| {
             p.meta.title = title;
-            o.file_name_and_cut(&p, 1)
+            o.file_name_and_cut(&p, &Catalog::new(), 1)
         };
         let (name, cut) = at("x".repeat(room));
         assert_eq!((name.len(), cut), (room + 4, false), "exactly the room: kept whole");
@@ -7347,12 +7525,12 @@ mod tests {
             let mut p = named("DSC_1.NEF");
             p.meta.title = "t".repeat(1 << 20);
             p.meta.creator = "ü".repeat(1 << 19);
-            let (name, cut) = o.file_name_and_cut(&p, 1);
+            let (name, cut) = o.file_name_and_cut(&p, &Catalog::new(), 1);
             assert!(cut && name.len() <= MAX_NAME_BYTES - NAME_SPARE_BYTES, "{format:?}: {} bytes", name.len());
-            assert_eq!(o.file_name_for(&p, 1), name);
+            assert_eq!(o.file_name_for(&p, &Catalog::new(), 1), name);
         }
         // a name that never reaches the limit is not reported
-        assert!(!ExportOptions::default().file_name_and_cut(&named("a.jpg"), 1).1);
+        assert!(!ExportOptions::default().file_name_and_cut(&named("a.jpg"), &Catalog::new(), 1).1);
     }
 
     /// A subfolder name is refused past the 255 bytes a file system takes (FX-224): at, below and above the limit, and a
@@ -7411,10 +7589,10 @@ mod tests {
         let p = named("a.jpg");
         let o = |start_number| ExportOptions { naming: "{seq}".into(), start_number, ..Default::default() };
         for seq in [1, 2, 3] {
-            assert_eq!(o(0).file_name_for(&p, seq), o(1).file_name_for(&p, seq), "seq {seq}");
+            assert_eq!(o(0).file_name_for(&p, &Catalog::new(), seq), o(1).file_name_for(&p, &Catalog::new(), seq), "seq {seq}");
         }
         assert_eq!(
-            (o(0).file_name_for(&p, 1), o(0).file_name_for(&p, 2), o(2).file_name_for(&p, 1)),
+            (o(0).file_name_for(&p, &Catalog::new(), 1), o(0).file_name_for(&p, &Catalog::new(), 2), o(2).file_name_for(&p, &Catalog::new(), 1)),
             ("001.jpg".into(), "002.jpg".into(), "002.jpg".into())
         );
     }
@@ -7427,7 +7605,7 @@ mod tests {
         use crate::rename::{TemplateKind, sample_photo};
         let p = sample_photo();
         let name = |naming: &str, custom: &str| {
-            ExportOptions { naming: naming.into(), custom_text: custom.into(), ..Default::default() }.file_name_for(&p, 1)
+            ExportOptions { naming: naming.into(), custom_text: custom.into(), ..Default::default() }.file_name_for(&p, &Catalog::new(), 1)
         };
         for tag in ["{seq}", "{seq:2}", "{custom}", "{name}", "{date}", "{title}", "{ext}"] {
             assert_eq!(name(tag, "Gallery"), format!("{}.jpg", TemplateKind::Export.example(tag)), "{tag}");
@@ -7436,7 +7614,7 @@ mod tests {
         let mut titled = sample_photo();
         titled.meta.title = "About {custom} {Custom}".into();
         let o = ExportOptions { naming: "{title}-{custom}".into(), custom_text: "Trip".into(), ..Default::default() };
-        assert_eq!(o.file_name_for(&titled, 1), "About {custom} {Custom}-Trip.jpg", "the literal text in a title stays");
+        assert_eq!(o.file_name_for(&titled, &Catalog::new(), 1), "About {custom} {Custom}-Trip.jpg", "the literal text in a title stays");
     }
 
     #[test]
@@ -7466,7 +7644,10 @@ mod tests {
         assert!(ExportOptions::has_size_param(&full.to_json()), "full size is explicit");
         let mut p = named("IMG.png");
         p.captured = Some("2026-09-30T10:00:00".into());
-        assert_eq!(o.file_name_for(&p, 2), "20260930-IMG-043.tif");
+        // (Copyright Only writes no capture date, so the name holds none either)
+        assert_eq!(o.file_name_for(&p, &Catalog::new(), 2), "IMG-043.tif");
+        let all = ExportOptions { metadata: MetadataPolicy::All, remove_location: false, ..o };
+        assert_eq!(all.file_name_for(&p, &Catalog::new(), 2), "20260930-IMG-043.tif");
     }
 
     #[test]

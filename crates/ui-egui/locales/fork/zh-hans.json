@@ -83,6 +83,7 @@
   "A secret is stored": "已存储机密",
   "A sleeping NAS, a dropped network share or a USB drive spinning up no longer freezes the window (issue #104):": "休眠的 NAS、断开的网络共享或正在启动的 USB 驱动器不再冻结窗口（issue #104）：",
   "A slide stays up for its duration, its fade in included. A fade of 0 cuts.": "每张幻灯片按其时长显示，包括淡入时间。淡入淡出为 0 时直接切换。",
+  "A tag for information that the export's metadata settings leave out of the file gives nothing.": "如果导出的元数据设置不将某项信息写入文件，对应的标记为空。",
   "A test persistent warning. It stays until you dismiss it.": "常驻测试警告。它会一直显示，直到你关闭它。",
   "A tool profile picks the groups and sliders the Develop panel shows. Default and Witchcraft are built in and can't be changed: make a new profile, or duplicate one, to make your own.": "工具配置决定“修改照片”面板显示哪些分组和滑块。“默认”和 Witchcraft 为内置配置，无法更改：新建一个配置或复制一个，即可拥有自己的配置。",
   "A video clip is exported as a movie: the preview shows a still of the frame.": "视频片段将导出为影片：预览显示其中一帧的静帧。",
