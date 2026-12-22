@@ -6075,8 +6075,7 @@ mod tests {
     /// A `w × h` JPEG-kind photo whose develop settings turn it by `orient` and crop it to `crop`.
     fn turned_and_cropped(w: u32, h: u32, orient: lcc_geom::Orientation, crop: lcc_geom::Rect) -> Photo {
         let mut p = Photo::new(PhotoId(1), Source::File { path: "/nowhere/a.jpg".into() }, "a.jpg", "JPEG", w, h, "");
-        let mut d = DevelopSettings::default();
-        d.orientation = orient;
+        let mut d = DevelopSettings { orientation: orient, ..Default::default() };
         d.crop.geometry.rect = crop;
         p.develop = Arc::new(d);
         p
