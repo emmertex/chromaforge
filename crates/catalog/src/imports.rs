@@ -493,6 +493,9 @@ pub enum ImportRefusal {
     ImportExists,
     /// The import is over (`Complete` or `Forgotten`): it takes no chunk and no other status.
     ImportEnded,
+    /// The import is damaged ([`Catalog::import_is_damaged`]): it takes no chunk, which could get the number of one that
+    /// could not be read and be written over it.
+    ImportDamaged,
     /// The header's kind and its cursor's phase do not belong together.
     KindAndPhaseDisagree,
     /// A before-chunk that is not well formed ([`BeforeChunk::is_well_formed`]).
@@ -515,6 +518,7 @@ impl std::fmt::Display for ImportRefusal {
             ImportRefusal::NoSuchImport => "there is no such import in the library",
             ImportRefusal::ImportExists => "that import already exists",
             ImportRefusal::ImportEnded => "the import is over",
+            ImportRefusal::ImportDamaged => "part of the import's record could not be read, so it cannot go on",
             ImportRefusal::KindAndPhaseDisagree => "the import's kind and its phase do not belong together",
             ImportRefusal::BadBeforeChunk => "the import's before-images are not well formed",
             ImportRefusal::BadExceptionChunk => "the import's exceptions are past their caps",
@@ -630,6 +634,9 @@ impl Catalog {
             (Some(rec), None) => {
                 if rec.header.status.is_terminal() {
                     return Err(ImportRefusal::ImportEnded.into());
+                }
+                if self.import_is_damaged(import) {
+                    return Err(ImportRefusal::ImportDamaged.into());
                 }
                 let next = if rows.is_empty() && before.is_empty() && exceptions.is_empty() {
                     None

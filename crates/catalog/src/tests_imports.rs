@@ -538,6 +538,31 @@ fn one_damaged_value_in_each_of_the_four_tables() {
 }
 
 #[test]
+fn a_damaged_import_takes_no_chunk_so_an_unreadable_last_chunk_is_not_written_over() {
+    let (s, _) = library("imports-damaged-last");
+    // (the last one: its number is the one after the largest that could be read)
+    put(s.path(), CHUNK, (A.0, 2), DAMAGED);
+    let (_j, mut c, r) = open_damaged(&s);
+    assert_eq!((r.unreadable, c.import(A).unwrap().next_chunk()), (1, Some(2)));
+    let before = c.clone();
+    let more = chunk(A, false, 20, 2);
+    // (nor one that only moves the header: a start over begins with one)
+    let turn = ImportChunk {
+        kind: ImportKind::StartOver,
+        cursor: Cursor::RemoveAlbums,
+        rows: ChunkRows::default(),
+        before: BeforeChunk::default(),
+        exceptions: ExceptionChunk::default(),
+        ..more.clone()
+    };
+    for c_ in [more, turn] {
+        assert_eq!(refusal(c.apply(op(c_))), ImportRefusal::ImportDamaged);
+    }
+    assert!(c == before, "a refused chunk changes nothing");
+    c.apply(status(A, ImportStatus::Forgotten)).unwrap();
+}
+
+#[test]
 fn a_gap_in_the_chunk_numbers_is_damage_and_a_missing_last_chunk_cannot_be_told() {
     let (s, _) = library("imports-gap");
     delete(s.path(), CHUNK, (A.0, 2));
@@ -717,6 +742,9 @@ fn numbers_at_the_end_of_their_range_are_refused_not_wrapped() {
     let (_j, mut c, r) = open(s.path());
     assert_eq!(r.unreadable, 0);
     assert_eq!(refusal(c.apply(op(chunk(ImportId(0xC), true, 1, 1)))), ImportRefusal::NumbersUsedUp, "the next ordinal would wrap");
+    assert_eq!(refusal(c.apply(op(chunk(A, false, 1, 1)))), ImportRefusal::ImportDamaged, "from the store such a number is a gap");
+    // the number is checked for itself too
+    c.set_damaged_imports(Default::default());
     assert_eq!(refusal(c.apply(op(chunk(A, false, 1, 1)))), ImportRefusal::NumbersUsedUp, "the next chunk number would wrap");
     // but a chunk that stores nothing needs no number
     let advance =
