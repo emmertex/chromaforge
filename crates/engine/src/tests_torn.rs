@@ -132,6 +132,29 @@ fn a_nested_command_that_ignores_the_tear_writes_no_sidecar() {
     s.close_library().unwrap();
 }
 
+/// The same with a panic, and a change the outer command commits itself afterwards: one that goes through does not make the
+/// catalog whole.
+#[test]
+fn a_commit_after_a_nested_panic_does_not_save_the_torn_catalog() {
+    let (_src, lib, mut s) = crate::tests_library_state_files::used_library("torn-nested-panic");
+    s.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    let (id, on_disk) = (s.selection.active.unwrap(), files_of(&lib));
+    let e = s
+        .execute_fn("test.outer", |s| {
+            fault::arm(Fault::PanicInApply);
+            let inner = s.execute_fn("test.inner", |s| s.commit("Rate", Op::SetRating { id, rating: 4 }).map(|()| json!({})));
+            fault::disarm();
+            assert!(inner.is_err(), "the panic is the nested command's error");
+            s.commit("Rate", Op::SetRating { id, rating: 5 })?;
+            Ok(json!({}))
+        })
+        .unwrap_err();
+    assert_eq!(torn_state(&e), TornState::Reopened);
+    assert_eq!(rating_of(&s, id), 2, "what was saved before");
+    assert_eq!(files_of(&lib), on_disk);
+    s.close_library().unwrap();
+}
+
 /// The reopen waits for a running backup: meanwhile nothing is saved, no command runs, and closing writes nothing.
 #[test]
 fn a_tear_during_a_backup_waits_for_it_and_closing_writes_nothing() {

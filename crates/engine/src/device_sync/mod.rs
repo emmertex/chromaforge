@@ -982,7 +982,12 @@ fn load_replica(dir: &Path, device: &str) -> Replica {
     }
 }
 
-fn save_replica(lib: &mut Lib) {
+/// Writes the replica of `catalog`'s library. Not while an internal error has left that catalog half changed: the replica
+/// was told of records that are not in the library that is opened again.
+fn save_replica(lib: &mut Lib, catalog: &lcc_catalog::Catalog) {
+    if catalog.is_suspect() {
+        return;
+    }
     lib.saved_at = Instant::now();
     lib.kept.save(&lib.dir);
     if !lib.dirty {
@@ -1020,7 +1025,7 @@ pub(crate) fn ensure_lib(s: &mut Session) {
         return;
     }
     if let Some(mut old) = s.device_sync.lib.take() {
-        save_replica(&mut old);
+        save_replica(&mut old, &s.catalog);
     }
     let (Some(dir), Some(device)) = (dir, s.device_sync.device_id()) else { return };
     let replica = load_replica(&dir, &device);
@@ -1036,8 +1041,14 @@ pub(crate) fn ensure_lib(s: &mut Session) {
 /// Writes the replica now (the catalogue is being closed, or the app quits).
 pub(crate) fn flush(s: &mut Session) {
     if let Some(lib) = &mut s.device_sync.lib {
-        save_replica(lib);
+        save_replica(lib, &s.catalog);
     }
+}
+
+/// Lets the replica in memory go without writing it (its catalog was left half changed by an internal error): the next
+/// use reads the one on disk, as after a crash. Kept, it would take what the reopened library lacks for changes made here.
+pub(crate) fn drop_replica(s: &mut Session) {
+    s.device_sync.lib = None;
 }
 
 fn group_err(lib: Option<&Lib>) -> EngineError {
@@ -1315,7 +1326,7 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
             lib.changed_at = None;
         }
         if (lib.dirty || lib.kept.dirty) && lib.saved_at.elapsed() >= SAVE_EVERY {
-            save_replica(lib);
+            save_replica(lib, &s.catalog);
         }
     }
     Ok(json!({"running": true, "jobs": handled, "started": started}))

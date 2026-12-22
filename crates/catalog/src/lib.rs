@@ -1112,7 +1112,9 @@ impl Catalog {
         let broad = self.changes.broad;
         let keyword_list = self.changes.keyword_list;
         self.changes.torn = false;
-        // (left set when the apply panics: the records are then half changed, whoever catches the panic)
+        // (left set when the apply panics: the records are then half changed, whoever catches the panic; an op that goes
+        // through afterwards does not make them whole, so what an earlier one left set is remembered)
+        self.suspect.torn_seen |= self.suspect.applying;
         self.suspect.applying = true;
         #[cfg(any(test, feature = "test-support"))]
         fault::panic_in_apply();

@@ -63,6 +63,20 @@ fn a_panic_in_an_apply_leaves_it_suspect_whoever_catches_it() {
     assert!(c.is_suspect());
 }
 
+/// A caller that catches the panic and goes on (a command that ignores a nested one's error) does not make it whole.
+#[test]
+fn an_op_that_goes_through_after_a_panic_does_not_clear_it() {
+    let (mut c, id) = catalog_with_photo();
+    fault::arm(Fault::PanicInApply);
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| c.apply(Op::SetRating { id, rating: 3 })));
+    fault::disarm();
+    assert!(caught.is_err(), "the fault point panics");
+    c.apply(Op::SetRating { id, rating: 2 }).unwrap();
+    assert!(c.is_suspect(), "after one that went through");
+    assert!(c.apply(failing_batch(id, 4)).is_err());
+    assert!(c.is_suspect(), "after a batch that failed and was taken back whole");
+}
+
 #[test]
 fn the_flags_are_carried_by_clone_but_not_compared_or_saved() {
     let (mut c, id) = catalog_with_photo();

@@ -197,7 +197,7 @@ impl Session {
     ///
     /// Built from the restore's parts (the stores forget what they hold, the lock is handed over, the library opens as it is
     /// in its folder), and not from `close_library`: that writes the queued sidecars and the device-sync replica from
-    /// memory, and a checkpoint of the records. Queued sidecar writes are dropped and the replica is not flushed. (The ML
+    /// memory, and a checkpoint of the records. Queued sidecar writes are dropped, and so is the replica in memory (the one on disk is read again). (The ML
     /// store is still saved: it comes from pixels, keyed by photo id, and is harmless.)
     ///
     /// The window learns of it through [`Session::take_torn_end`]. A second tear before the first has been seen leaves
@@ -248,6 +248,9 @@ impl Session {
     #[cfg(not(target_arch = "wasm32"))]
     fn let_the_library_go(&mut self, dir: std::path::PathBuf) -> Option<lcc_catalog::lock::LibraryLock> {
         self.drop_sidecar_writes();
+        crate::device_sync::drop_replica(self);
+        // (the presets are not the catalog's and are sound: a save on its way lands before the file is read again)
+        let _ = self.flush_presets();
         self.pending_log.clear();
         self.interaction = None;
         self.forget_library_files();
@@ -280,8 +283,15 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.drop_sidecar_writes();
+            crate::device_sync::drop_replica(self);
             self.ml.save_store_now();
             self.skips.save();
+        }
+        // the presets are not the catalog's and are sound: a save on its way lands, and the saver, which outlives this
+        // library, must not trust in the next one what it knew of this one's file
+        let _ = self.flush_presets();
+        if let Some(saver) = self.presets_saver.as_ref() {
+            saver.forget_hashes();
         }
         self.pending_log.clear();
         self.interaction = None;
@@ -290,6 +300,7 @@ impl Session {
         {
             log::error!("library: closing: the catalog log could not be flushed: {e}");
         }
+        self.renew_library_identity();
         log::warn!("library: closed without saving: the catalog in memory was left half changed by an internal error");
         Ok(())
     }

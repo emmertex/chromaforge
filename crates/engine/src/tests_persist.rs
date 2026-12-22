@@ -688,6 +688,21 @@ fn closing_the_library_makes_the_saver_forget_what_it_cached() {
     assert_eq!(cached(&s), 0, "the closed library's file is not trusted by the next one");
 }
 
+/// So does closing one whose catalog an internal error left half changed: its presets are sound, and are on disk.
+#[test]
+fn closing_a_torn_library_saves_its_presets_and_makes_the_saver_forget_them() {
+    let (mut s, files) = background_session();
+    s.execute("preset.create", &json!({"name": "A"})).unwrap();
+    lcc_catalog::fault::arm(lcc_catalog::fault::Fault::PanicInApply);
+    let op = lcc_catalog::Op::SetRating { id: lcc_catalog::PhotoId(1), rating: 1 };
+    let torn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.catalog.apply(op)));
+    lcc_catalog::fault::disarm();
+    assert!(torn.is_err() && s.is_torn());
+    s.close_library().unwrap();
+    assert!(stored_presets(&files).contains("\"A\""));
+    assert_eq!(s.presets_saver.as_ref().expect("the saver started").cached_hashes(), 0);
+}
+
 /// A library whose own presets.json (`presets`, or none) is read by a session that had another library open.
 fn switch_to(s: &mut Session, name: &str, presets: Option<serde_json::Value>) -> MemStore {
     s.close_library().unwrap();
