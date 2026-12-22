@@ -130,6 +130,15 @@ pub fn cap_stem_bytes(stem: String, ext_bytes: usize) -> (String, bool) {
     cap_name_bytes(stem, room)
 }
 
+/// `text` with every character that would take it out of one path segment (or name an alternate stream or a
+/// volume) replaced by `replacement`: the separators `/` and `\`, `:` and NUL. The one rule for text that comes from
+/// outside and is joined into a path whole without going through [`portable_name`]: the extension of a catalog's
+/// file name (Rename Photos and export) and a stored export subfolder. A name that is cleaned as a whole uses
+/// [`portable_name`], which holds this set and more.
+pub fn one_path_segment(text: &str, replacement: char) -> String {
+    text.replace(['/', '\\', ':', '\0'], replacement.encode_utf8(&mut [0; 4]))
+}
+
 /// Rename Photos and import folder levels replace a forbidden character with `-`.
 fn sanitize(s: &str) -> String {
     portable_name(s, '-')
@@ -531,7 +540,7 @@ pub(crate) const FALLBACK_STEM: &str = "photo";
 pub fn expand(template: &str, p: &Photo, seq: usize) -> String {
     let (stem, ext) = split_ext(&p.file_name);
     // a supplied catalog's file name may hold separators: the extension must not leave the folder
-    let ext = ext.replace(['/', '\\', '\0'], "-");
+    let ext = one_path_segment(ext, '-');
     let ext = ext.as_str();
     let out = expand_tokens(template, p, seq, 1);
     let mut stem_out = sanitize(&out);
@@ -970,10 +979,9 @@ fn is_respelling(fs: &dyn MoveFs, from: &Path, to: &Path) -> bool {
     from != to && folded_path(&from.to_string_lossy()) == folded_path(&to.to_string_lossy()) && fs.exists(to) && fs.same_file(from, to)
 }
 
-/// `path` folded as every name comparison in the engine folds ([`crate::sidecar_owner::fold`]: letter case and Unicode
-/// form); Windows accepts both separators, so those are one too. A spelling difference must not hide file identity.
+/// `path` as the one key every path comparison in rename uses ([`crate::sidecar_owner::path_key`]).
 fn folded_path(path: &str) -> String {
-    crate::sidecar_owner::fold(&if cfg!(windows) { path.replace('\\', "/") } else { path.to_string() })
+    crate::sidecar_owner::path_key(path)
 }
 
 /// Rename `a` to `b` without ever replacing a file; a change of letter case only goes through a
@@ -2180,11 +2188,36 @@ pub(crate) mod tests {
     fn a_hostile_extension_stays_out_of_the_path() {
         let mut p = sample_photo();
         for (name, want) in
-            [("IMG.a/b", "IMG.a-b"), ("IMG.a\\b", "IMG.a-b"), ("IMG.a\0b", "IMG.a-b"), ("IMG./etc", "IMG.-etc"), ("IMG.C:R", "IMG.C:R")]
+            [("IMG.a/b", "IMG.a-b"), ("IMG.a\\b", "IMG.a-b"), ("IMG.a\0b", "IMG.a-b"), ("IMG./etc", "IMG.-etc"), ("IMG.C:R", "IMG.C-R")]
         {
             p.file_name = name.into();
             assert_eq!(expand("{name}", &p, 1), want, "{name:?}");
         }
+    }
+
+    /// Rename Photos and export both keep a catalog file name's extension inside one path segment, and by one rule
+    /// ([`one_path_segment`]): the same hostile extensions come out the same (up to the replacement character each
+    /// uses, `-` and `_`), and neither leaves a separator, a colon or a NUL in the name.
+    #[test]
+    fn rename_and_export_clean_a_hostile_extension_by_one_rule() {
+        use crate::export::{ExportFormat, ExportOptions};
+        let hostile = ["a/b", "a\\b", "a:b", "a\0b", "", "/", "\\", ":", "\0", "C:\\x", "é/ß", "x/../y", "/etc/passwd", "..", "a\u{301}:b", "CON:"];
+        let export = ExportOptions { naming: "{name}".into(), format: ExportFormat::Original, ..Default::default() };
+        for ext in hostile {
+            let mut p = sample_photo();
+            p.file_name = format!("IMG.{ext}");
+            let renamed = expand("{name}", &p, 1);
+            let exported = export.file_name_for(&p, &lcc_catalog::Catalog::new(), 1);
+            for (who, name) in [("rename", &renamed), ("export", &exported)] {
+                assert!(!name.contains(['/', '\\', ':', '\0']), "{who} {ext:?}: {name:?}");
+            }
+            // the stem is `IMG` in both (no `-` or `_` of its own), so the replacement is the only difference
+            assert_eq!(renamed.replace('-', "_"), exported, "{ext:?}");
+        }
+        // the rule itself: the set, and the character put in its place
+        assert_eq!(one_path_segment("a/b\\c:d\0e", '_'), "a_b_c_d_e");
+        assert_eq!(one_path_segment("é-ß.x", '-'), "é-ß.x", "nothing else is touched");
+        assert_eq!(one_path_segment("", '-'), "");
     }
 
     /// A folder entry that can't be read leaves a name not yet seen unknown, never absent.

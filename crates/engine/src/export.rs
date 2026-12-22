@@ -2105,7 +2105,7 @@ impl ExportOptions {
             destination_mode: s("destinationMode").and_then(DestinationMode::parse).unwrap_or(d.destination_mode),
             // stored prefs are read leniently: a subfolder that is a path becomes one folder name
             subfolder: s("subfolder").map_or(d.subfolder, |v| {
-                let v = v.trim().replace(['/', '\\', ':', '\0'], "_");
+                let v = crate::rename::one_path_segment(v.trim(), '_');
                 if subfolder_problem(&v).is_some() { String::new() } else { v }
             }),
             conflict: s("conflict").and_then(Conflict::parse).unwrap_or(d.conflict),
@@ -2346,7 +2346,7 @@ impl ExportOptions {
         }
         let (stem, ext) = p.file_name.rsplit_once('.').unwrap_or((&p.file_name, ""));
         // the catalog's own file name is cleaned like the expansion: a supplied catalog may hold separators
-        let ext = ext.replace(['/', '\\', ':', '\0'], "_");
+        let ext = crate::rename::one_path_segment(ext, '_');
         let ext = ext.as_str();
         if name.trim().is_empty() {
             // every token came out empty (no title, no capture time…): keep the original name
@@ -5926,10 +5926,10 @@ impl TakenNames {
         self.0.extend(paths.into_iter().map(|p| Self::key(&p)));
     }
 
-    /// `path` folded as a case- and normalisation-insensitive volume compares it ([`crate::sidecar_owner::fold`], the one
-    /// way the engine compares file names: export, rename planning and the sidecar owner rule all use it).
+    /// `path` as a case- and normalisation-insensitive volume compares it ([`crate::sidecar_owner::path_key`], the one
+    /// way the engine compares paths: export and rename planning both use it).
     fn key(path: &str) -> String {
-        crate::sidecar_owner::fold(path)
+        crate::sidecar_owner::path_key(path)
     }
 }
 

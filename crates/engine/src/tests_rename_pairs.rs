@@ -410,6 +410,53 @@ fn the_sidecar_and_companion_names_are_claimed_together() {
     assert_eq!(both(("/p/b.JPG.xmp", "stray")), numbered, "the companion's sidecar name is taken");
 }
 
+/// Spellings a volume that ignores letter case and Unicode form takes for one name, and a case-sensitive volume for two:
+/// the full fold (`ß` is `ss`) and the composition of an accent, which lower-casing alone does not see.
+const SPELLINGS: [(&str, &str); 3] = [("Stra\u{df}e", "STRASSE"), ("Caf\u{e9}", "CAFE\u{301}"), ("stra\u{df}e", "Strasse")];
+
+/// Every comparison in rename decides "the same name" by the one key ([`crate::sidecar_owner::path_key`]): a respelling
+/// of a file is a respelling (not "already exists"), a sidecar is the file's own through it (and its only packet is not
+/// dropped as "already there"), a name claimed in a batch is taken in any spelling, a file named in its own other
+/// spelling is not numbered, and a companion that is another record's file in another spelling stays with that record.
+#[test]
+fn every_rename_comparison_uses_the_one_name_fold() {
+    for (a, b) in SPELLINGS {
+        // is_respelling, already_there, needed: a respelled file and its one sidecar, both kept under the new spelling
+        let fs = FakeFs::new(true, &[(&format!("/p/{a}.jpg"), "photo"), (&format!("/p/{a}.xmp"), "edits")]);
+        crate::rename::move_file_with(&fs, &format!("/p/{a}.jpg"), &format!("/p/{b}.jpg")).unwrap_or_else(|e| panic!("{a} -> {b}: {e:?}"));
+        assert_eq!(fs.listing(), owned(&[(&format!("/p/{b}.jpg"), "photo"), (&format!("/p/{b}.xmp"), "edits")]), "{a} -> {b}");
+
+        // blocker, same file: planned to its own other spelling the photo keeps the name as expanded, on a volume that
+        // ignores case; on one that tells names apart it is another name that is free, so also not numbered
+        for ci in [true, false] {
+            let fs = FakeFs::new(ci, &[(&format!("/p/{a}.jpg"), "photo")]);
+            let mut photo = record(1, &format!("/p/{a}.jpg"), None);
+            photo.meta.title = b.into();
+            let plans = session(vec![photo]).plan_rename_with(&fs, &[PhotoId(1)], "{title}", 1);
+            assert_eq!(plans[0].to, format!("{b}.jpg"), "{a} -> {b} ci={ci}");
+        }
+
+        // claimed names: the second photo of a batch is numbered when its name is the first's in another spelling
+        let fs = FakeFs::new(false, &[("/p/1.jpg", "1"), ("/p/2.jpg", "2")]);
+        let (mut first, mut second) = (record(1, "/p/1.jpg", None), record(2, "/p/2.jpg", None));
+        (first.meta.title, second.meta.title) = (a.into(), b.into());
+        let plans = session(vec![first, second]).plan_rename_with(&fs, &[PhotoId(1), PhotoId(2)], "{title}", 1);
+        assert_eq!((plans[0].to.as_str(), plans[1].to.as_str()), (format!("{a}.jpg").as_str(), format!("{b}-1.jpg").as_str()), "{a} / {b}");
+
+        // travelling_companions: a JPEG that is a photo of its own (spelled the other way) is not the raw's to take
+        let files: std::collections::HashSet<&str> = ["/p/R.CR3"].into_iter().collect();
+        let own = session(vec![record(1, "/p/R.CR3", Some(&format!("/p/{a}.JPG"))), record(2, &format!("/p/{b}.JPG"), None)]);
+        assert!(crate::rename::travelling_companions(&own.catalog, &files).is_empty(), "{a} / {b}: its own photo's file");
+        let alone = session(vec![record(1, "/p/R.CR3", Some(&format!("/p/{a}.JPG")))]);
+        assert_eq!(crate::rename::travelling_companions(&alone.catalog, &files).len(), 1, "{a}: a companion nothing else is");
+
+        // the companion that is the photo's own file in another spelling is no companion
+        let fs = FakeFs::new(true, &[(&format!("/p/{a}.jpg"), "photo")]);
+        let photo = record(1, &format!("/p/{a}.jpg"), Some(&format!("/p/{b}.jpg")));
+        assert_eq!(session(vec![photo]).plan_rename_with(&fs, &[PhotoId(1)], "x", 1)[0].companion, None, "{a} / {b}");
+    }
+}
+
 /// A sidecar copy that a rollback can't remove is named.
 #[test]
 fn a_copy_left_by_a_rollback_is_reported() {

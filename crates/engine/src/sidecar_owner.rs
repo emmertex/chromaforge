@@ -25,6 +25,14 @@ pub(crate) fn fold(name: &str) -> String {
     name.nfd().flat_map(char::to_lowercase).flat_map(char::to_uppercase).flat_map(char::to_lowercase).nfc().collect()
 }
 
+/// `path` as one key of a volume that ignores letter case and Unicode form ([`fold`]); Windows accepts both separators,
+/// so those are one too. The one way any code in the engine decides that two paths are one path: the export placer's
+/// taken names ([`crate::export::TakenNames`]), the rename planner's claims and its same-file tests all compare through
+/// it, so a spelling difference (`ß`/`SS`, composed/decomposed, `/` and a backslash) cannot be one name in one place and two in another.
+pub(crate) fn path_key(path: &str) -> String {
+    fold(&if cfg!(windows) { path.replace('\\', "/") } else { path.to_string() })
+}
+
 /// A file name's stem and extension (`IMG_1`, `CR3`); a name with no dot is all stem.
 fn split(name: &str) -> (&str, &str) {
     match name.rsplit_once('.') {
