@@ -795,15 +795,44 @@ pub struct Outcome {
     pub live: Live,
 }
 
+/// The keys of stored export settings `p` that this version doesn't know ([`ExportOptions::known_keys`] would drop
+/// them), a `watermark` key as `watermark.key`. A run that sends photos away refuses to go on with them ([`plan`]): a
+/// key from a newer version could be a privacy choice, and dropping it would send what that choice keeps out.
+fn unknown_stored_keys(p: &Value) -> Vec<String> {
+    let known = ExportOptions::known_keys(p);
+    let Some(stored) = p.as_object() else { return Vec::new() };
+    let mut out: Vec<String> = stored.keys().filter(|k| known.get(k.as_str()).is_none()).cloned().collect();
+    if let Some(w) = stored.get("watermark").and_then(Value::as_object) {
+        let kept = known.get("watermark").and_then(Value::as_object);
+        out.extend(w.keys().filter(|k| !kept.is_some_and(|kept| kept.contains_key(k.as_str()))).map(|k| format!("watermark.{k}")));
+    }
+    out
+}
+
 /// Set up the publish of a collection: its new and modified photos rendered with the service's
 /// export settings, and the photos to remove.
 pub fn plan(s: &mut Session, album: AlbumId) -> Result<Plan> {
     const C: &str = "publish.run";
     let (_, cfg) = load(s, C)?;
     let (svc, coll) = collection(&cfg, &json!({"collection": album.0}), C)?;
-    // stored settings, not the caller's typo: a newer version's key, or a depth written before #1952, is dropped as
-    // the Publish Service dialog and the export presets drop them
-    let opts = ExportOptions::from_params(&ExportOptions::known_keys_only(&svc.export))?;
+    // stored settings, not the caller's typo: a depth written before #1952 is dropped as the Publish Service dialog and
+    // the export presets drop it, but a key this version doesn't know (a newer version's, after a downgrade) could be a
+    // privacy choice: the run sends nothing under settings it can't read
+    let unknown = unknown_stored_keys(&svc.export);
+    if !unknown.is_empty() {
+        return Err(bad(
+            C,
+            format!(
+                "the export settings of the service \"{}\" hold {} this version doesn't know (saved by a newer version?): {}; nothing was sent, as one of them could be a privacy choice. Update the app, or open the service and save its settings again",
+                svc.name,
+                if unknown.len() == 1 { "a setting" } else { "settings" },
+                unknown.join(", ")
+            ),
+        ));
+    }
+    let mut stored = svc.export.clone();
+    ExportOptions::drop_unfit_depth(&mut stored, crate::export::ExportFormat::default());
+    let opts = ExportOptions::from_params(&stored)?;
     let st = counted(s, &svc.id, album);
     let acct = lcc_publish::account_id(&svc.id, album);
     let link = |cat: &Catalog, id: PhotoId| cat.remote_links().get(&(id, lcc_publish::SERVICE.to_string(), acct.clone())).cloned();

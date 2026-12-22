@@ -1033,10 +1033,11 @@ fn a_planned_publish_takes_the_privacy_choices_it_starts_with() {
     assert!(plan.jobs[0].prepared.render_metadata().is_some_and(|m| m.gps.is_none() && m.city.is_none()), "the position and place names are out");
 }
 
-/// A service's stored export settings may hold another version's key, or a depth its format lacks (written before
-/// #1952): the run drops them, as the dialog that shows them does, instead of failing.
+/// A service's stored export settings may hold a depth its format lacks (written before #1952): the run drops that
+/// one and goes on. A key this version doesn't know (a newer version's privacy choice, after a downgrade) stops the run,
+/// naming it: photos are never sent without a setting that could not be read.
 #[test]
-fn a_publish_run_reads_stored_settings_leniently() {
+fn a_publish_run_drops_an_old_depth_but_refuses_a_key_it_does_not_know() {
     let (root, mut s) = library("stored-settings");
     let ids = import(&mut s, &root, 1);
     let out = root.join("published");
@@ -1046,11 +1047,24 @@ fn a_publish_run_reads_stored_settings_leniently() {
     let coll = st["collection"].as_u64().unwrap();
     s.execute("album.addPhotos", &json!({"id": coll, "ids": ids})).unwrap();
     let file = root.join("lib").join("publish.json");
-    let mut cfg: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    cfg["services"][0]["export"]["fromANewerVersion"] = json!(true);
-    cfg["services"][0]["export"]["bitDepth"] = json!(16);
-    std::fs::write(&file, serde_json::to_vec(&cfg).unwrap()).unwrap();
-    let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    let stored = |s: &mut Session, edit: &dyn Fn(&mut Value)| {
+        let mut cfg: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        edit(&mut cfg["services"][0]["export"]);
+        std::fs::write(&file, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        s.execute("publish.run", &json!({"collection": coll}))
+    };
+    // a key from a newer version: refused, by name, with nothing sent
+    let e = stored(&mut s, &|x| x["removeLocationInfoV2"] = json!(true)).expect_err("refused").to_string();
+    assert!(e.contains("removeLocationInfoV2") && e.contains("doesn't know"), "{e}");
+    assert!(!out.exists() || std::fs::read_dir(&out).unwrap().next().is_none(), "nothing was sent");
+    let e = stored(&mut s, &|x| x["watermark"] = json!({"text": "c", "fromANewerVersion": 1})).expect_err("refused").to_string();
+    assert!(e.contains("fromANewerVersion"), "{e}");
+    // a depth the format doesn't have is the one thing a run drops
+    let r = stored(&mut s, &|x| {
+        x.as_object_mut().unwrap().retain(|k, _| matches!(k.as_str(), "format" | "naming"));
+        x["bitDepth"] = json!(16);
+    })
+    .unwrap();
     assert_eq!(r["runs"][0]["published"].as_array().unwrap().len(), 1, "{r}");
     // what a caller types is still checked
     let e = s.execute("publish.createService", &json!({"name": "Two", "dir": out.to_string_lossy(), "export": {"fromANewerVersion": true}}));
