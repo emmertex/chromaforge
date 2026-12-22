@@ -1357,7 +1357,17 @@ impl MediaCache {
             let max_edge = level.max_edge().min(p.width.max(p.height).max(1) as usize);
             // the poster time in effect (chosen or default, inside the trim, from the stored duration),
             // the same one the video commands report
-            let time = p.video.as_ref().map(|v| lcc_video::poster_time(v.duration, v.trim_in, v.trim_out, v.poster_time));
+            // (a clip catalogued with no length (older catalogs) and no chosen frame: the decoder's own default, from the
+            // length it reads from the file. That is the frame [`pixels_key`] stands for with its bare key: a stored
+            // zero would decode frame 0 under a key that cached the 10 % one)
+            let time = p.video.as_ref().and_then(|v| {
+                let unmeasured = !(v.duration.is_finite() && v.duration > 0.0);
+                if unmeasured && v.poster_time.is_none() {
+                    None
+                } else {
+                    Some(lcc_video::poster_time(v.duration, v.trim_in, v.trim_out, v.poster_time))
+                }
+            });
             return SourceRef::Video { path: path.clone(), time, max_edge };
         }
         // a thumbnail of a photo whose preview or full source is decoded (the one in the loupe) is
@@ -1379,28 +1389,9 @@ impl MediaCache {
         // used here (no file-system call on the UI thread in the app); an original not known to
         // be offline is tried first and its smart preview is the render worker's fallback.
         #[cfg(not(target_arch = "wasm32"))]
-        if let (Source::File { path }, Some(dir)) = (&p.source, &self.smart_dir) {
-            let sharded = crate::smart::sharded_file_path(dir, p);
-            let legacy = dir.join(crate::smart::file_name(p));
-            // (an answer not known yet is no "not there": the sharded place is where a proxy is made, and the worker
-            // looks for an older flat one beside it when it is not there: `smart::resolve`)
-            let sp = if self.availability.exists(&legacy.to_string_lossy()) == Some(true)
-                && self.availability.exists(&sharded.to_string_lossy()) != Some(true)
-            {
-                legacy
-            } else {
-                sharded
-            };
-            // no smart preview, and an original not known to be here: a thumbnail device sync brought
-            // stands in the same way (a smart preview, when there is one, wins). Looked for only
-            // then, so a desktop with its originals never asks after thumbnails.
-            let sp = match &self.thumb_dir {
-                Some(td) if self.availability.exists(path) != Some(true) && self.availability.exists(&sp.to_string_lossy()) == Some(false) => {
-                    let thumb = crate::smart::sharded_file_path(td, p);
-                    if self.availability.exists(&thumb.to_string_lossy()) == Some(true) { thumb } else { sp }
-                }
-                _ => sp,
-            };
+        if let Source::File { path } = &p.source
+            && let Some(sp) = self.offline_fallback(p, path)
+        {
             // (a proxy cut short fails to load, like the offline original; the worker's fallback
             // in `SourceRef::load` only uses a proxy that passes `smart::is_valid`)
             if self.availability.is_offline(path) && self.availability.exists(&sp.to_string_lossy()) == Some(true) {
@@ -1414,6 +1405,37 @@ impl MediaCache {
             return r;
         }
         self.origin_ref(&p.source, max_edge)
+    }
+
+    /// Where photo `p`'s stand-in for an original that is not there is looked for: its smart preview, or the thumbnail
+    /// a device sync brought; `None` without a smart previews folder. The one decision both [`Self::source_ref`] (the
+    /// loupe's and the grid's decode) and [`Self::analysis_source`] (the same picture, so the same masks) take, so they
+    /// cannot name two different files for one photo. Only cached answers are used (no file-system call on the UI
+    /// thread in the app).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn offline_fallback(&self, p: &Photo, original: &str) -> Option<std::path::PathBuf> {
+        let dir = self.smart_dir.as_ref()?;
+        let sharded = crate::smart::sharded_file_path(dir, p);
+        let legacy = dir.join(crate::smart::file_name(p));
+        // (an answer not known yet is no "not there": the sharded place is where a proxy is made, and the worker
+        // looks for an older flat one beside it when it is not there: `smart::resolve`)
+        let sp = if self.availability.exists(&legacy.to_string_lossy()) == Some(true)
+            && self.availability.exists(&sharded.to_string_lossy()) != Some(true)
+        {
+            legacy
+        } else {
+            sharded
+        };
+        // no smart preview, and an original not known to be here: a thumbnail device sync brought
+        // stands in the same way (a smart preview, when there is one, wins). Looked for only
+        // then, so a desktop with its originals never asks after thumbnails.
+        Some(match &self.thumb_dir {
+            Some(td) if self.availability.exists(original) != Some(true) && self.availability.exists(&sp.to_string_lossy()) == Some(false) => {
+                let thumb = crate::smart::sharded_file_path(td, p);
+                if self.availability.exists(&thumb.to_string_lossy()) == Some(true) { thumb } else { sp }
+            }
+            _ => sp,
+        })
     }
 
     /// How to load `origin` at most `max_edge` pixels long, ignoring decoded sources in memory (a
@@ -1457,19 +1479,23 @@ impl MediaCache {
     /// `decode_share`), read only when an analysis is needed. Every render then reads the same masks regardless of
     /// its source size or which render asked first (issue #1938). `None` for non-file stills (demo scene, clip).
     pub fn analysis_source(&self, p: &Photo) -> Option<lcc_pipeline::AnalysisSource> {
+        let source = self.analysis_source_ref(p)?;
+        let content = Hasher128::new().str(&pixels_key(p)).finish();
+        Some(lcc_pipeline::AnalysisSource(Arc::new(move || source.load_source_of(Some(content)).ok().map(|d| d.image))))
+    }
+
+    /// How [`Self::analysis_source`] loads its picture.
+    fn analysis_source_ref(&self, p: &Photo) -> Option<SourceRef> {
         let Source::File { path } = &p.source else { return None };
         if p.kind == MediaKind::Video {
             return None;
         }
-        // (the smart preview stands in when the original is unreadable, as for the loupe's decode)
+        // (the smart preview stands in when the original is unreadable, as for the loupe's decode: the same choice)
         #[cfg(not(target_arch = "wasm32"))]
-        let fallback = self.smart_dir.as_ref().map(|dir| {
-            let sharded = crate::smart::sharded_file_path(dir, p);
-            if self.availability.exists(&sharded.to_string_lossy()) == Some(true) { sharded } else { dir.join(crate::smart::file_name(p)) }
-        });
+        let fallback = self.offline_fallback(p, path);
         #[cfg(target_arch = "wasm32")]
         let fallback = None;
-        let source = SourceRef::File {
+        Some(SourceRef::File {
             path: path.clone(),
             max_edge: SourceLevel::Preview.max_edge(),
             loader: self.file_loader.clone(),
@@ -1478,9 +1504,7 @@ impl MediaCache {
             denoise: self.denoise.get(p.id).map(|(spec, loader)| (spec.clone(), loader.clone())),
             options: LoadOptions::for_photo(p),
             reduced: None,
-        };
-        let content = Hasher128::new().str(&pixels_key(p)).finish();
-        Some(lcc_pipeline::AnalysisSource(Arc::new(move || source.load_source_of(Some(content)).ok().map(|d| d.image))))
+        })
     }
 }
 
@@ -5966,5 +5990,151 @@ mod tests {
         let pid = photo.id;
         s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
         assert_eq!(s.placement_of(pid, true).unwrap().look.family, crate::placement::Look::of(&d).family);
+    }
+
+    /// The file a loupe/grid decode (`source_ref`) and the analysis decode (`analysis_source_ref`) would take for `p`'s
+    /// stand-in of a missing original.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stand_in_of(r: &SourceRef) -> Option<std::path::PathBuf> {
+        match r {
+            SourceRef::Smart { path, .. } => Some(path.clone()),
+            SourceRef::File { fallback, .. } => fallback.clone(),
+            _ => None,
+        }
+    }
+
+    /// The smart preview an offline photo's picture is made from is one decision: the loupe and the grid
+    /// (`source_ref`) and the analyses (Subject, sky, scene masks: `analysis_source`) name the same file in every state
+    /// of what is known about the disk. Before, the analysis took the sharded place only when it was known to be there
+    /// and the flat one of an older release otherwise: for a proxy whose answer had not come yet, a file `smart::resolve`
+    /// never maps back, so an offline photo's masks failed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_loupe_and_the_analysis_take_the_same_stand_in_for_a_missing_original() {
+        #[derive(Clone, Copy, Debug)]
+        enum Known {
+            /// Answers come from the disk, at once.
+            Disk,
+            /// No answer has come yet for anything.
+            Unknown,
+            /// The sharded place is known to be empty, the flat one is not known yet.
+            ShardedGone,
+        }
+        use Known::*;
+        // (case, sharded proxy on disk, flat proxy on disk, thumbnail on disk, what is known, expected)
+        #[derive(Clone, Copy, Debug)]
+        enum Want {
+            Sharded,
+            Flat,
+            Thumb,
+        }
+        let cases = [
+            ("sharded known", true, false, false, Disk, Want::Sharded),
+            ("flat known", false, true, false, Disk, Want::Flat),
+            ("both known: the sharded one", true, true, false, Disk, Want::Sharded),
+            ("neither known: where one is made", false, false, false, Disk, Want::Sharded),
+            ("not known yet: where one is made", true, false, false, Unknown, Want::Sharded),
+            ("not known yet, only a flat one there", false, true, false, Unknown, Want::Sharded),
+            ("sharded gone, flat not known yet", false, true, false, ShardedGone, Want::Sharded),
+            ("thumbnail stands in when there is no proxy", false, false, true, Disk, Want::Thumb),
+            ("a proxy wins over the thumbnail", true, false, true, Disk, Want::Sharded),
+        ];
+        for (n, (what, sharded_there, flat_there, thumb_there, known, want)) in cases.into_iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!("lcc-offline-fallback-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let p =
+                Photo::new(PhotoId(1), Source::File { path: dir.join("Gone/a.jpg").to_string_lossy().to_string() }, "a.jpg", "JPEG", 3000, 2000, "");
+            let (smart_dir, thumb_dir) = (crate::smart::dir(&dir), crate::smart::thumb_dir(&dir));
+            let sharded = crate::smart::sharded_file_path(&smart_dir, &p);
+            let flat = smart_dir.join(crate::smart::file_name(&p));
+            let thumb = crate::smart::sharded_file_path(&thumb_dir, &p);
+            for (there, path) in [(sharded_there, &sharded), (flat_there, &flat), (thumb_there, &thumb)] {
+                if there {
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, b"x").unwrap();
+                }
+            }
+            let mut s = crate::Session::new();
+            s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+            s.media.smart_dir = Some(smart_dir);
+            s.media.thumb_dir = Some(thumb_dir);
+            let _slow = match known {
+                Disk => None,
+                Unknown | ShardedGone => {
+                    let probe = SlowProbe::install(&mut s);
+                    s.media.availability.run_in_background(Arc::new(|| {}));
+                    if matches!(known, ShardedGone) {
+                        s.media.availability.removed(&sharded.to_string_lossy());
+                    }
+                    Some(probe)
+                }
+            };
+            let expected = match want {
+                Want::Sharded => sharded.clone(),
+                Want::Flat => flat.clone(),
+                Want::Thumb => thumb.clone(),
+            };
+            let loupe = stand_in_of(&s.media.source_ref(&p, SourceLevel::Preview));
+            let analysis = stand_in_of(&s.media.analysis_source_ref(&p).expect("a file photo has an analysis source"));
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(loupe.as_deref(), Some(expected.as_path()), "{what}: the loupe's stand-in");
+            assert_eq!(analysis, loupe, "{what}: the analysis takes the loupe's stand-in");
+        }
+    }
+
+    /// A clip photo with `duration` and `poster_time` as stored.
+    fn clip_with(duration: f64, poster_time: Option<f64>) -> Photo {
+        let mut clip = Photo::new(PhotoId(1), Source::File { path: "/v/c.mp4".into() }, "c.mp4", "mp4", 64, 48, "");
+        clip.kind = MediaKind::Video;
+        clip.video = Some(lcc_catalog::VideoMeta {
+            duration,
+            fps_num: 30,
+            fps_den: 1,
+            width: 64,
+            height: 48,
+            codec: "h264".into(),
+            has_audio: false,
+            trim_in: 0.0,
+            trim_out: None,
+            poster_time,
+        });
+        clip
+    }
+
+    /// A clip catalogued with no length (older catalogs) and no chosen frame decodes the decoder's own default frame,
+    /// the one [`pixels_key`]'s bare key stands for; a stored zero decoded frame 0 under the key that had cached the
+    /// 10 % frame. A chosen frame, and any clip with a length, are as before.
+    #[test]
+    fn a_clip_without_a_stored_length_decodes_the_default_poster_its_key_stands_for() {
+        let time_of = |p: &Photo| match crate::Session::new().media.source_ref(p, SourceLevel::Thumb) {
+            SourceRef::Video { time, .. } => time,
+            _ => panic!("a clip is decoded as one"),
+        };
+        // (duration, chosen, decode time, bare key)
+        let table: [(&str, f64, Option<f64>, Option<f64>, bool); 9] = [
+            ("zero length", 0.0, None, None, true),
+            ("negative length", -1.0, None, None, true),
+            ("not a number", f64::NAN, None, None, true),
+            ("infinite", f64::INFINITY, None, None, true),
+            ("tiny length", f64::MIN_POSITIVE, None, Some(f64::MIN_POSITIVE * 0.1), true),
+            ("ordinary length", 10.0, None, Some(1.0), true),
+            // (a chosen frame wins; with no length to hold it inside, it is the start: key and decode agree)
+            ("zero length, chosen", 0.0, Some(3.0), Some(0.0), false),
+            ("chosen", 10.0, Some(3.0), Some(3.0), false),
+            ("chosen at the default", 10.0, Some(1.0), Some(1.0), false),
+        ];
+        for (what, duration, chosen, want, bare) in table {
+            let p = clip_with(duration, chosen);
+            let t = time_of(&p);
+            match want {
+                Some(w) => assert!((t.expect("a time") - w).abs() <= w.abs() * 1e-9, "{what}: {t:?}"),
+                None => assert_eq!(t, None, "{what}"),
+            }
+            assert_eq!(pixels_key(&p) == content_key(&p), bare, "{what}: {}", pixels_key(&p));
+            // the key of a decode at a time names that time
+            if !bare {
+                assert!(pixels_key(&p).ends_with(&format!("#poster={}", t.expect("a time"))), "{what}: {}", pixels_key(&p));
+            }
+        }
     }
 }
