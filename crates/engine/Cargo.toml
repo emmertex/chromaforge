@@ -139,7 +139,7 @@ own-model = ["denoise", "lcc-denoise/own-model", "lcc-denoise-core/own-model"]
 # Tests of other crates only: `Updater::trust_test_key` (the UI's update dialog), so they can stand in
 # a throwaway update key for the brand's; `filter_plugins::install_in_memory` (the Plug-in Manager), so
 # they install a pixel filter without a file in the plug-ins folder. Never enabled by an app build.
-test-support = []
+test-support = ["lcc-catalog/test-support"]
 # LibRaw as a raw decoder a camera can be set to (`raw_decoder`): links the LibRaw C++ library when its build finds
 # one (`LIBRAW_DIR` / `LIBRAW_SYSTEM=1`, crates/libraw/build.rs), otherwise a stub. Desktop app and CLI only.
 libraw = ["dep:lcc-libraw"]

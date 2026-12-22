@@ -1,0 +1,71 @@
+//! Undo and redo around chunks that touch records that were there and chunks that do not.
+
+use lcc_catalog::{Op, PhotoId};
+
+use super::*;
+
+fn edit(s: &mut Session, id: u64, rating: u8) {
+    s.commit("rate", Op::SetRating { id: PhotoId(id), rating }).unwrap();
+}
+
+#[test]
+fn a_chunk_that_only_adds_leaves_undo_as_it_was_and_drains_redo() {
+    let (_d, mut s) = env("undo-adds");
+    let run = s.begin_import_run().unwrap();
+    edit(&mut s, 1, 3);
+    edit(&mut s, 2, 4);
+    s.undo_step().unwrap(); // photo 2 back to 0, redo holds one
+    assert_eq!((s.undo.len(), s.redo.len()), (1, 1));
+    let c = Chunk { first: true, after: 5, adds: vec![101, 102], ..Default::default() };
+    assert_eq!(run_chunk(&mut s, &run, TurnHost::Frame, &c), TurnOutcome::Landed);
+    assert_eq!((s.undo.len(), s.redo.len()), (1, 0), "the step before it is still good; what was undone cannot be redone");
+    // the older step still undoes, and the chunk's photos stay
+    s.undo_step().unwrap();
+    assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().rating, 0);
+    assert!(s.catalog.photo(PhotoId(101)).is_some());
+    // an edit after the chunk undoes as usual
+    edit(&mut s, 101, 5);
+    s.undo_step().unwrap();
+    assert_eq!(s.catalog.photo(PhotoId(101)).unwrap().rating, 0);
+}
+
+#[test]
+fn a_chunk_that_changes_a_photo_that_was_there_clears_undo() {
+    let (_d, mut s) = env("undo-update");
+    let run = s.begin_import_run().unwrap();
+    edit(&mut s, 3, 3);
+    let c = Chunk { first: true, after: 5, updates: vec![3], ..Default::default() };
+    assert_eq!(run_chunk(&mut s, &run, TurnHost::Frame, &c), TurnOutcome::Landed);
+    assert!(s.undo.is_empty(), "undoing the older rating would put back a record without what the import did to the photo");
+    assert_eq!(s.catalog.photo(PhotoId(3)).unwrap().rating, 4);
+}
+
+#[test]
+fn a_chunk_that_appends_to_an_album_that_was_there_clears_undo_and_one_that_fills_its_own_does_not() {
+    let (_d, mut s) = env("undo-album");
+    let run = s.begin_import_run().unwrap();
+    s.commit("album", Op::SetAlbumPhotos { id: AlbumId(1), photos: vec![PhotoId(1)] }).unwrap();
+    assert_eq!(s.undo.len(), 1);
+    // an album the chunk makes and fills: nothing there was touched
+    let c = Chunk { first: true, after: 5, adds: vec![101], new_album: true, ..Default::default() };
+    assert_eq!(run_chunk(&mut s, &run, TurnHost::Frame, &c), TurnOutcome::Landed);
+    assert_eq!(s.undo.len(), 1);
+    // undoing the older `SetAlbumPhotos` after a chunk that appended members would drop them: so undo is cleared
+    let c = Chunk { first: false, after: 9, members: vec![4], ..Default::default() };
+    assert_eq!(run_chunk(&mut s, &run, TurnHost::Frame, &c), TurnOutcome::Landed);
+    assert!(s.undo.is_empty());
+    assert_eq!(s.catalog.album(AlbumId(1)).unwrap().photos, vec![PhotoId(1), PhotoId(4)]);
+}
+
+#[test]
+fn a_chunk_that_is_not_applied_leaves_undo_and_redo_alone() {
+    let (_d, mut s) = env("undo-refused");
+    let run = s.begin_import_run().unwrap();
+    edit(&mut s, 1, 3);
+    edit(&mut s, 2, 4);
+    s.undo_step().unwrap();
+    let bad = Chunk { first: true, after: 5, updates: vec![3], adds: vec![3], ..Default::default() };
+    let out = run_chunk(&mut s, &run, TurnHost::Frame, &bad);
+    assert!(matches!(out, TurnOutcome::Refused(Refusal::Rejected(_))), "{out:?}");
+    assert_eq!((s.undo.len(), s.redo.len()), (1, 1));
+}

@@ -293,6 +293,10 @@ pub struct LightroomJob {
 impl LightroomJob {
     /// Snapshot session state only.  This constructor performs no filesystem work.
     pub fn new(s: &mut crate::Session, path: PathBuf, update_existing: bool) -> crate::Result<Self> {
+        // (the eager importer and the streamed one write the same photos, albums and stacks: one at a time. This is where
+        // `library.importLightroom`, the app's import and the Capture One import all begin)
+        #[cfg(not(target_arch = "wasm32"))]
+        s.refuse_while_importing(crate::import_turn::Refused::SecondImport)?;
         // a photo deleted here stays deleted: the catalog's record is matched, not restored
         let opts = ImportOptions {
             mode: ImportMode::Add,
@@ -397,6 +401,12 @@ pub fn commit_prepared(s: &mut crate::Session, prepared: PreparedLightroom) -> c
 }
 
 fn commit_prepared_inner(s: &mut crate::Session, mut prepared: PreparedLightroom) -> crate::Result<LightroomCompletion> {
+    // (a job made before a streamed import began is not committed beside it)
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(e) = s.refuse_while_importing(crate::import_turn::Refused::SecondImport) {
+        prepared.normal.rollback();
+        return Err(e);
+    }
     if prepared.cancelled {
         prepared.normal.rollback();
         return Err(cancelled());

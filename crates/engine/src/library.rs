@@ -218,7 +218,7 @@ pub struct Library {
     /// The library is a real directory: photos can be copied into `Originals/` and thumbnails are
     /// cached in `thumbs/`.
     pub on_disk: bool,
-    journal: Journal,
+    pub(crate) journal: Journal,
     /// The activity-stack row of the background compaction in flight (issue #448): held exactly
     /// while [`Journal::snapshot_running`], by [`Session::sync_compaction_row`].
     compaction_row: Option<crate::activity::TaskGuard>,
@@ -422,6 +422,23 @@ fn not_saved(why: &lcc_catalog::CatalogError, reason: String) -> EngineError {
 }
 
 impl Library {
+    /// An import's chunk (or ending) is applied to the catalog and its checkpoint did not land: it counts as a lost change, which
+    /// the engine's rescue snapshot saves, the chunk and its journal rows together, and nothing else can save a part of it: an
+    /// append is refused while a change is lost ([`Journal::append`]), so an edit made meanwhile waits for that snapshot too.
+    pub(crate) fn note_unsaved_chunk(&mut self, why: &str) {
+        self.journal.note_unsaved(1);
+        self.last_error = Some(why.to_string());
+        self.unsaved_error = Some(why.to_string());
+        self.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+    }
+
+    /// An import's chunk is in the store: whatever was said of the last save no longer holds.
+    pub(crate) fn note_chunk_saved(&mut self) {
+        self.last_error = None;
+        self.unsaved_error = None;
+        self.retry_at = None;
+    }
+
     /// A presets.json save failed (`why`): presets count as unsaved; the frame loop retries after a backoff. Arms both,
     /// for every writer of the file (saver thread, inline write).
     fn presets_failed(&mut self, why: impl std::fmt::Display) {
@@ -864,6 +881,9 @@ impl Session {
     /// created ([`crate::lightroom_folder`]); a library of the app always opens, whatever else
     /// its folder holds.
     pub fn open_library(&mut self, dir: impl AsRef<Path>, seed_demo: bool) -> Result<&LoadReport> {
+        // (an import's remaining chunks would be committed into the new library)
+        #[cfg(not(target_arch = "wasm32"))]
+        self.refuse_while_importing(crate::import_turn::Refused::LibrarySwitch)?;
         let dir = dir.as_ref().to_path_buf();
         if let Some(place) = crate::lightroom_folder::lightroom_catalog_at(&dir) {
             return Err(EngineError::LightroomCatalog { path: dir, catalog: place.catalog });
@@ -895,6 +915,8 @@ impl Session {
     /// this session's catalog. Not locked: the host guards against a second opener (see
     /// [`Session::open_library`] for directories).
     pub fn open_library_in(&mut self, stores: LibraryStores, seed_demo: bool) -> Result<&LoadReport> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.refuse_while_importing(crate::import_turn::Refused::LibrarySwitch)?;
         self.open_stores(stores, seed_demo, &mut None, None)?;
         self.loaded_report()
     }
@@ -968,6 +990,10 @@ impl Session {
         self.unsaved_sidecars.clear();
         self.catalog = catalog;
         self.torn.library_opened();
+        // (the run of an import belongs to the library it began in: a library opened under it, a reopen after a tear included,
+        // ends it)
+        #[cfg(not(target_arch = "wasm32"))]
+        self.end_import_run();
         // (nothing of the list the last library showed is this one's)
         self.refresh_view();
         self.library_generation = crate::LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

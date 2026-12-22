@@ -102,6 +102,8 @@ pub mod identity;
 pub mod import;
 mod import_move;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod import_turn;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod instance;
 mod io_sched;
 pub mod job_memory;
@@ -549,6 +551,15 @@ pub struct Session {
     /// Set by a command whose change must not rewrite the photo's XMP sidecar even with auto-write on
     /// (a catalog-only edit of data the sidecar writer does not emit); consumed when the command ends.
     pub(crate) skip_auto_write: bool,
+    /// The import run that holds the library, while there is one ([`import_turn::ImportRun`]): in memory only, never stored. It is
+    /// what refuses a restore, a library switch and a second import; it ends when the run is dropped, or when a library is
+    /// opened (a reopen after a tear included).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) import_run: std::sync::Weak<import_turn::RunToken>,
+    /// An import's chunk or ending is in the catalog, and nothing yet says whether the store has it: whatever fails from here
+    /// on, the records are changed ([`import_turn`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) chunk_applied: bool,
     /// Photos whose sidecar the command's automatic write leaves out: a sidecar was just read onto them (their own
     /// ones: [`Session::commit_sidecar_reads`]), where `skip_auto_write` leaves out every photo of the command; consumed
     /// when the command ends.
@@ -1101,6 +1112,10 @@ impl Session {
             change_seq: 0,
             silent_changes: 0,
             skip_auto_write: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            import_run: std::sync::Weak::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            chunk_applied: false,
             skip_auto_write_of: Vec::new(),
             people: Default::default(),
             concepts: Default::default(),
@@ -1637,42 +1652,52 @@ impl Session {
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
     /// was), then forget what the session cached of the photos it replaced.
     fn apply_through(&mut self, op: Op, apply: fn(&mut Catalog, Op) -> std::result::Result<Op, lcc_catalog::CatalogError>) -> Result<Op> {
+        let seen = self.before_apply(&op)?;
+        let inv = apply(&mut self.catalog, op)?;
+        self.after_apply(seen);
+        Ok(inv)
+    }
+
+    /// What `apply_through` does before the catalog takes an op: settle the sidecar writes that the op could race, and note
+    /// which photos' caches the op will leave stale. (Split from the rest so that an import's chunk can say that it is applied
+    /// between the two: [`import_turn`].)
+    fn before_apply(&mut self, op: &Op) -> Result<Applying> {
         // a sidecar write still queued for a photo whose file moves, goes or changes would land at the old place
-        if op_moves_files(&op) {
+        if op_moves_files(op) {
             self.settle_sidecar_writes()?;
         }
         // Retain only cache IDs while the catalog consumes the operation. Cloning an import
         // batch here also cloned every photo, although commit already keeps the journal copy.
-        let mut invalidated = Vec::new();
-        // photos whose file was replaced: the faces and ML embeddings made from the old pixels go too (issue #1524)
-        let mut replaced = Vec::new();
-        let mut added_photo = false;
-        // photos whose file moved: a preview build's jobs for them are made again with the new path
-        let mut moved = Vec::new();
-        let mut pending = vec![&op];
+        let mut seen = Applying::default();
+        let mut pending = vec![op];
         while let Some(op) = pending.pop() {
             match op {
                 Op::SetContent { id, .. } => {
-                    invalidated.push(*id);
-                    replaced.push(*id);
+                    seen.invalidated.push(*id);
+                    seen.replaced.push(*id);
                 }
                 Op::SetFile { id, .. } | Op::Relink { id, .. } => {
-                    invalidated.push(*id);
-                    moved.push(*id);
+                    seen.invalidated.push(*id);
+                    seen.moved.push(*id);
                 }
-                Op::RemovePhoto { id } => invalidated.push(*id),
+                Op::RemovePhoto { id } => seen.invalidated.push(*id),
                 // a video's decoded source is its poster frame: a new poster time (or new stream facts) needs a new
                 // one, and so does a trim, which moves the default poster into the trimmed range
-                Op::SetVideoPoster { id, .. } | Op::SetVideoMeta { id, .. } | Op::SetVideoTrim { id, .. } => invalidated.push(*id),
+                Op::SetVideoPoster { id, .. } | Op::SetVideoMeta { id, .. } | Op::SetVideoTrim { id, .. } => seen.invalidated.push(*id),
                 Op::AddPhoto { photo } => {
-                    invalidated.push(photo.id);
-                    added_photo = true;
+                    seen.invalidated.push(photo.id);
+                    seen.added_photo = true;
                 }
                 Op::Batch { ops } => pending.extend(ops),
                 _ => {}
             }
         }
-        let inv = apply(&mut self.catalog, op)?;
+        Ok(seen)
+    }
+
+    /// What `apply_through` does after the catalog took an op: forget what the session cached of the photos it replaced.
+    fn after_apply(&mut self, seen: Applying) {
+        let Applying { invalidated, replaced, moved, added_photo } = seen;
         for id in invalidated {
             self.media.forget(id);
         }
@@ -1693,7 +1718,6 @@ impl Session {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = replaced;
-        Ok(inv)
     }
 
     /// [`Session::commit`] for an op that goes with a folder already renamed on disk; the undo
@@ -3348,6 +3372,18 @@ pub fn json_delta(old: &Value, new: &Value) -> Option<Value> {
         (a, b) if a == b => None,
         (_, b) => Some(b.clone()),
     }
+}
+
+/// What an op that is about to be applied will leave stale in the session's caches ([`Session::before_apply`]).
+#[derive(Default)]
+struct Applying {
+    /// Photos the op replaces or removes: their decoded sources go.
+    invalidated: Vec<PhotoId>,
+    /// Photos whose file was replaced: the faces and ML embeddings made from the old pixels go too (issue #1524).
+    replaced: Vec<PhotoId>,
+    /// Photos whose file moved: a preview build's jobs for them are made again with the new path.
+    moved: Vec<PhotoId>,
+    added_photo: bool,
 }
 
 /// Whether `op` changes where a photo's file is, or removes or replaces it.

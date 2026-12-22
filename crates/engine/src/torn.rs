@@ -253,6 +253,8 @@ impl Session {
         let _ = self.flush_presets();
         self.pending_log.clear();
         self.interaction = None;
+        // (an import that ran in it reads as interrupted at the next open: its run ends here, whether the reopen works or not)
+        self.end_import_run();
         self.forget_library_files();
         let lock = self.take_library_lock();
         // (the journal's drop waits for a snapshot in flight, which holds a whole earlier state)
