@@ -1046,11 +1046,19 @@ fn import_with(s: &mut Session, p: &Value, limits: crate::walk::Limits) -> Resul
             }
         };
         crate::preset_import::forget_unreadable_zip();
-        match parse_as(&f, &bytes, true) {
+        // a file the person named is meant to be an export preset, so one that can't be read says why. A file a folder walk
+        // found only has a preset's extension (a `.json` of a project, a `.lrtemplate` of another kind, a sidecar `.xmp`):
+        // when it is not an export preset it is skipped without a row, as the manual says
+        let named = !expanded.walked.contains(&f);
+        match parse_as(&f, &bytes, named) {
             Some(Ok(parsed)) => gather(&mut found, parsed, &f, &mut failed),
             Some(Err(e)) => failed.push(json!([f, e])),
             // (a zip that could not be read says why: it is no export preset of the wrong kind)
-            None => failed.push(json!([f, crate::preset_import::take_unreadable_zip().unwrap_or_else(|| "not an export preset".into())])),
+            None => match crate::preset_import::take_unreadable_zip() {
+                Some(why) => failed.push(json!([f, why])),
+                None if named => failed.push(json!([f, "not an export preset"])),
+                None => {}
+            },
         }
     }
     let imported = add_found(s, found, dry)?;

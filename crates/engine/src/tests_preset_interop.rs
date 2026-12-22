@@ -1508,6 +1508,50 @@ fn an_export_preset_import_reports_what_the_folder_walk_left_out() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Files a folder walk finds only because they have a preset's extension (a `.lrtemplate` that is not Lua, a sidecar
+/// `.xmp`, a zip of other things) are skipped without a row, as the manual says; the same files named in the import
+/// say why they are no export preset. A damaged `.lcexport` is ours either way and is reported.
+#[test]
+fn a_folder_import_skips_what_is_no_preset_but_a_named_file_says_why() {
+    let dir = temp_dir("export-preset-walk-not-presets");
+    let folder = dir.join("project");
+    std::fs::create_dir_all(folder.join("deeper")).unwrap();
+    two_export_presets(&folder.join("two.lcexport"));
+    // (a Lightroom template cut in half: Lua that does not parse)
+    let lua = lr_export("/tmp/x");
+    let not_lua = lua.get(..lua.len() / 2).unwrap_or_default();
+    std::fs::write(folder.join("notes.lrtemplate"), not_lua).unwrap();
+    std::fs::write(folder.join("deeper").join("also.lrtemplate"), not_lua).unwrap();
+    std::fs::write(folder.join("IMG_1.xmp"), "<x:xmpmeta/>").unwrap();
+    // a zip that holds other things, one of them a `.json` with comments and one a `.lrtemplate` that is not Lua
+    let others: &[(&str, &[u8])] =
+        &[("package.json", b"{ // a comment\n \"name\": 1 }"), ("old.lrtemplate", not_lua.as_bytes()), ("README.txt", b"hi")];
+    std::fs::write(folder.join("things.zip"), crate::preset_import::tests::zip(others, true)).unwrap();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [folder.to_string_lossy()]})).unwrap();
+    assert_eq!(s.export_presets.len(), 2, "{r}");
+    assert_eq!(r["failed"], json!([]), "files a walk found that are no export preset are not failed rows: {r}");
+    // a damaged `.lcexport` is an export preset file, found by a walk or not
+    std::fs::write(folder.join("broken.lcexport"), "{ not json").unwrap();
+    let r = Session::new().execute("export.importPresets", &json!({"paths": [folder.to_string_lossy()]})).unwrap();
+    let lines = failed_lines(&r);
+    assert!(lines.len() == 1 && lines[0].contains("broken.lcexport") && lines[0].contains("not readable"), "{lines:?}");
+    std::fs::remove_file(folder.join("broken.lcexport")).unwrap();
+    // the same files named: each says why
+    for (file, why) in [("notes.lrtemplate", "not readable"), ("IMG_1.xmp", "not an export preset"), ("things.zip", "")] {
+        let path = folder.join(file).to_string_lossy().to_string();
+        let r = Session::new().execute("export.importPresets", &json!({"paths": [path]})).unwrap();
+        let lines = failed_lines(&r);
+        assert!(!lines.is_empty() && lines.iter().all(|l| l.contains(why)), "{file} named: {lines:?}");
+    }
+    let json_file = dir.join("package.json");
+    std::fs::write(&json_file, "{ // a comment\n \"name\": 1 }").unwrap();
+    let r = Session::new().execute("export.importPresets", &json!({"paths": [json_file.to_string_lossy()]})).unwrap();
+    let lines = failed_lines(&r);
+    assert!(lines.len() == 1 && lines[0].contains("package.json") && lines[0].contains("not readable"), "{lines:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A folder inside the import's folder that can't be listed is counted in the report, not silently left out.
 #[cfg(unix)]
 #[test]
