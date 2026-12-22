@@ -48,7 +48,7 @@ pub struct PeerSyncUi {
     polled: f64,
     seen: f64,
     pub(crate) finding: Option<f64>,
-    started: bool,
+    pub(crate) started: bool,
     name: String,
     name_loaded: bool,
     pub(crate) errors: BTreeMap<String, String>,

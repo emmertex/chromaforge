@@ -3412,7 +3412,11 @@ impl LccApp {
         self.preview_build_status(ctx);
         self.save_status(ctx);
         self.lap(&mut lap, "logic.status");
-        panels::faces::pump(self, ctx);
+        // (the starters that act on the catalog by themselves wait for the launch open: `catalog_ready`)
+        let ready = self.catalog_ready();
+        if ready {
+            panels::faces::pump(self, ctx);
+        }
         self.lap(&mut lap, "logic.faces");
         #[cfg(not(target_arch = "wasm32"))]
         panels::connections::pump(self, ctx);
@@ -3420,7 +3424,9 @@ impl LccApp {
         #[cfg(not(target_arch = "wasm32"))]
         panels::publish::pump(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        panels::peer_sync::pump(self, ctx);
+        if ready {
+            panels::peer_sync::pump(self, ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         panels::peer_sync::dialogs(self, ctx);
         self.lap(&mut lap, "logic.deviceSync");
@@ -3434,7 +3440,9 @@ impl LccApp {
                 self.toast(ctx, crate::i18n::tr("Updated the edits saved in the external editor"));
             }
         }
-        folder_poll::tick(self, ctx, focused && !self.ui.was_focused);
+        if ready {
+            folder_poll::tick(self, ctx, focused && !self.ui.was_focused);
+        }
         camera_roll::watch_tick(self, ctx, focused && !self.ui.was_focused);
         if let Some(url) = self.pending_link.take() {
             folder_poll::follow_link(self, ctx, &url);
@@ -3453,7 +3461,8 @@ impl LccApp {
         if let Some(folder) = self.session.import_defaults.auto_active_folder().cloned() {
             const LABEL: &str = "Auto Import";
             let now = ctx.input(|i| i.time);
-            if now - self.ui.auto_import_at >= 3.0
+            if ready
+                && now - self.ui.auto_import_at >= 3.0
                 && !import::running(self)
                 && self.sync_run.is_none()
                 && self.lightroom.is_none()
@@ -3573,11 +3582,13 @@ impl LccApp {
         self.lap(&mut lap, "logic.cullScan");
         panels::right::dust_pump(self, ctx);
         self.lap(&mut lap, "logic.dust");
-        panels::faces::pump(self, ctx);
+        if ready {
+            panels::faces::pump(self, ctx);
+        }
         self.lap(&mut lap, "logic.faces");
         // (lapped inside: focus points, source colours, search indexing; they start work on their own, so not
         // while the launch open is still reading the catalog)
-        if self.catalog_ready() {
+        if ready {
             focus_scan::pump(self, ctx);
         }
         lap = now_ms();
