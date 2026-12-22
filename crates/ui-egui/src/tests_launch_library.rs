@@ -672,6 +672,71 @@ fn closing_the_window_quits_when_the_setting_is_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// ⌘W (the same host request as the close button) with a dialog over the photos is Esc for the dialog: it closes, and
+/// the catalog, Open Catalog and the app are left as they were. A second ⌘W, with none left, is the plain close.
+#[cfg(target_os = "macos")]
+#[test]
+fn closing_the_window_with_a_dialog_open_closes_only_the_dialog() {
+    use crate::state::Dialog;
+    let dir = temp("close-dialog");
+    let (mut h, first, _) = opened_last(&dir);
+    settle(&mut h);
+    let on_show = |h: &Headless| h.app.session.library.as_ref().map(|l| l.dir.to_string_lossy().into_owned());
+    let open: [(&str, fn(&mut Headless), fn(&Headless) -> bool); 4] = [
+        ("a dialog", |h| h.app.ui.dialog = Some(Dialog::RenameAlbum { id: 1, name: "x".into() }), |h| h.app.ui.dialog.is_some()),
+        ("a catalog dialog", |h| h.app.run("catalog.new", json!({})).map(drop).unwrap(), |h| h.app.catalog_ui.dialog.is_some()),
+        ("the help", |h| h.app.help.open = true, |h| h.app.help.open),
+        (
+            "the Plug-in Manager",
+            |h| drop(h.request("engine.execute", json!({"command": "plugins.manager", "params": {"open": true}}), T)),
+            |h| crate::keyboard::plugin_window_open(&h.app),
+        ),
+    ];
+    for (what, show, is_up) in open {
+        show(&mut h);
+        settle(&mut h);
+        assert!(is_up(&h), "{what} is up");
+        h.window_commands.clear();
+        close_from_host(&mut h);
+        assert!(kept_open(&h), "{what}: the close is cancelled");
+        assert!(!is_up(&h), "{what}: ⌘W closes it");
+        assert!(h.app.library_problem.is_none(), "{what}: Open Catalog doesn't come over the catalog");
+        assert!(!h.quit_requested(), "{what}: the app keeps running");
+        assert_eq!(on_show(&h), Some(first.clone()), "{what}: the catalog is untouched");
+    }
+    // a quit question takes no Esc, so the close isn't turned into one: it is the plain close it was
+    h.app.quit_prompt = Some(crate::QuitPrompt::Unsaved("x".into()));
+    assert!(!h.app.close_goes_to_dialog(), "a quit question keeps the close");
+    h.app.quit_prompt = None;
+    // with none left, ⌘W is what it was: Open Catalog over the catalog
+    h.window_commands.clear();
+    close_from_host(&mut h);
+    assert!(h.app.library_problem.as_ref().is_some_and(|p| p.chooser.is_some()), "no dialog: Open Catalog shows");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With "Closing the window quits the app" on and a dialog open, ⌘W closes the dialog and doesn't quit; the next one quits.
+#[cfg(target_os = "macos")]
+#[test]
+fn closing_the_window_with_a_dialog_open_does_not_quit_when_the_setting_is_on() {
+    let dir = temp("close-dialog-quits");
+    let (mut h, _, _) = opened_last(&dir);
+    settle(&mut h);
+    h.app.ui.settings.close_window_quits = true;
+    h.app.exit_backup = Some(false);
+    h.app.help.open = true;
+    settle(&mut h);
+    h.window_commands.clear();
+    close_from_host(&mut h);
+    assert!(kept_open(&h) && !h.app.help.open && !h.quit_requested(), "the dialog closes, the app stays");
+    h.window_commands.clear();
+    close_from_host(&mut h);
+    assert!(!kept_open(&h), "the next ⌘W is the quit");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The setting is saved under its own key, off when a settings file doesn't have it, and read back.
 #[test]
 fn the_close_setting_is_saved_and_read_back() {
