@@ -2418,8 +2418,6 @@ impl crate::Session {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    /// A raw cut short (still being copied) and a temporary name are refused by the file probe as
-    /// still being written (issue #123), which the scans and imports skip.
     /// Make and Model are kept separately for exports; the label drops a repeated maker (upstream #1618).
     #[test]
     fn imported_camera_keeps_make_and_model() {
@@ -2431,6 +2429,8 @@ pub(crate) mod tests {
         assert_eq!(super::meta_of(&m).0.camera, "Sony A7 IV");
     }
 
+    /// A raw cut short (still being copied) and a temporary name are refused by the file probe as
+    /// still being written (issue #123), which the scans and imports skip.
     #[test]
     fn files_still_being_copied_are_left_for_a_later_scan() {
         let dir = std::env::temp_dir().join(format!("copy-skip-{}", std::process::id()));
@@ -2465,9 +2465,6 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Keywords from a file keep their hierarchy: the paths of `lr:hierarchicalSubject`, not the
-    /// flat names of `dc:subject` that the app's exports (and Lightroom Classic) write besides
-    /// them; an exported `travel|Italy|Rome` comes back as itself.
     #[test]
     fn a_lens_without_a_name_is_shown_by_its_range() {
         // a Nikon DSLR raw: no LensModel, the range from the maker note
@@ -2510,6 +2507,9 @@ pub(crate) mod tests {
         assert_eq!(meta.maker_lens, None);
     }
 
+    /// Keywords from a file keep their hierarchy: the paths of `lr:hierarchicalSubject`, not the
+    /// flat names of `dc:subject` that the app's exports (and Lightroom Classic) write besides
+    /// them; an exported `travel|Italy|Rome` comes back as itself.
     #[test]
     fn imported_keywords_keep_their_hierarchy() {
         let m = lcc_meta::Metadata {
@@ -3048,9 +3048,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Issue #367: probes read headers, not pixels, and report what the decode-based probe did:
-    /// oriented dimensions (EXIF orientation 6 swaps them), metadata, the error for a truncated
-    /// file or one that isn't an image.
     /// The memory gate counts a well-compressed image by its pixels, not its file size (#1476); a JPEG decoded at a
     /// DCT scale counts less, and junk counts its size.
     #[test]
@@ -3072,6 +3069,9 @@ pub(crate) mod tests {
         assert_eq!(load_weight(&png[..png.len() / 2], usize::MAX), png.len() / 2 * 6);
     }
 
+    /// Issue #367: probes read headers, not pixels, and report what the decode-based probe did:
+    /// oriented dimensions (EXIF orientation 6 swaps them), metadata, the error for a truncated
+    /// file or one that isn't an image.
     #[test]
     fn image_probe_reads_headers_like_the_decode_did() {
         let (w, h) = (300u32, 200u32);
@@ -5266,5 +5266,361 @@ pub(crate) mod tests {
             }
             Err(e) => lcc_testkit::skip!(System, "this filesystem keeps no time before 1970 ({e})"),
         }
+    }
+
+    /// A TIFF-family raw whose preview the planner locates: the JPEG strip is padded past the plan's header (so IFD0's table
+    /// is out of the header's reach and a range must be named) by `pad` more bytes, and `tail` bytes of sensor strip follow.
+    fn planned_dng(pad: usize, tail: usize) -> Vec<u8> {
+        let (w, h) = (48u32, 32u32);
+        let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 29 % 241) as u8).collect();
+        let img = EncodeImage::new(w, h, 3, Samples::U8(&rgb));
+        let mut strip = encode_jpeg(&img, 90, ChromaSubsampling::S420, &EncodeMeta::default()).unwrap();
+        strip.extend(std::iter::repeat_n(0u8, PLAN_PREFIX as usize + pad));
+        tiff_with_preview_strip(&strip, tail, Fixture { dng: true, ..Default::default() })
+    }
+
+    /// What the plan asks of a file in total: the bytes it holds (the header it starts from) plus the ranges it names, as
+    /// the most the planner route has to weigh against the file's length, found by asking the planner the way the route does.
+    fn plan_demand(file: &[u8]) -> u64 {
+        let total = file.len() as u64;
+        let mut buf = vec![0u8; file.len()];
+        let head = PLAN_PREFIX.min(total) as usize;
+        buf[..head].copy_from_slice(&file[..head]);
+        let mut loaded = lcc_raw::sparse::Ranges::new();
+        loaded.insert(0, head as u64);
+        let mut most = 0;
+        for _ in 0..MAX_PREVIEW_PLAN_ROUNDS {
+            match lcc_raw::sparse::preview_plan(&buf, &loaded) {
+                lcc_raw::sparse::HeaderPlan::Need(ranges) => {
+                    most = most.max(loaded.total() + ranges.total());
+                    for &(a, b) in ranges.spans() {
+                        buf[a as usize..b as usize].copy_from_slice(&file[a as usize..b as usize]);
+                    }
+                    loaded.extend(ranges.spans().iter().copied());
+                }
+                lcc_raw::sparse::HeaderPlan::Ready => return most,
+                lcc_raw::sparse::HeaderPlan::Whole(_) => panic!("the fixture is a plan the planner can answer"),
+            }
+        }
+        panic!("the fixture's plan does not settle in {MAX_PREVIEW_PLAN_ROUNDS} rounds");
+    }
+
+    /// A plan that asks for more than six tenths of the file is given up for the whole-file read, one that asks for exactly
+    /// six tenths is not. The same structure is made longer, by sensor data the plan never reads, until the plan stops being
+    /// declined: that file is the one whose length the plan's demand is exactly 6/10 of, which pins both the share and which
+    /// side of it the boundary falls on.
+    #[test]
+    fn a_plan_that_wants_most_of_the_file_is_declined() {
+        let dir = lcc_testkit::TempDir::new("lc-files-plan-share");
+        let path = dir.path().join("a.dng");
+        let path_str = path.to_string_lossy().into_owned();
+        let planned = |file: &[u8]| {
+            std::fs::write(&path, file).unwrap();
+            preview_window(&path_str, 512).expect("a plain file reads").map(|(_, _, read)| {
+                assert!(read.planned, "the plan route is what answered: {read:?}");
+            })
+        };
+        // The sensor strip is left unread once it is past the planner's own bulk size (256 KiB: smaller, it is read as a
+        // source the preview might be in), and the preview strip is read whole, so a strip of 300 KB is a plan that wants
+        // most of a file of 560 KB. Which padding makes the demand a multiple of 6 bytes, so that 6/10 of a file is a whole
+        // (and even, as the writer aligns) number of bytes and the boundary itself is a file that can be made.
+        const BULK: usize = 256 * 1024;
+        let (pad, demand) = (300_000..300_024usize)
+            .map(|pad| (pad, plan_demand(&planned_dng(pad, BULK))))
+            .find(|(_, demand)| demand % 6 == 0)
+            .expect("some padding makes the plan's demand a multiple of 6");
+        assert!(planned(&planned_dng(pad, 4 * BULK)).is_some(), "a file far longer than the demand is planned");
+        assert!(planned(&planned_dng(pad, BULK)).is_none(), "a file the demand is most of is declined");
+        // the smallest sensor strip that leaves the plan kept (the answer only ever turns from declined to planned as the file grows)
+        // (in whole words: the writer aligns each strip to two bytes, and an odd strip's padding byte is a byte more the plan asks for)
+        let (mut declined, mut kept) = (BULK / 2, 2 * BULK);
+        while kept - declined > 1 {
+            let mid = (declined + kept) / 2;
+            if planned(&planned_dng(pad, 2 * mid)).is_some() { kept = mid } else { declined = mid }
+        }
+        let (declined, kept) = (planned_dng(pad, 2 * declined), planned_dng(pad, 2 * kept));
+        assert_eq!((plan_demand(&declined), plan_demand(&kept)), (demand, demand), "the fixture's demand does not move with its length");
+        let (declined, kept) = (declined.len() as u64, kept.len() as u64);
+        // (the literal 6 of the documented "six tenths", not the constant: the constant is what is under test)
+        assert!(declined * 6 < demand * 10, "a file of {declined} bytes is declined for a demand of {demand}: the demand is more than 6/10 of it");
+        assert!(kept * 6 >= demand * 10, "a file of {kept} bytes is kept for a demand of {demand}: the demand is at most 6/10 of it");
+        assert_eq!(kept * 6, demand * 10, "the boundary itself is a file that can be made, and the plan is kept at it: `>`, not `>=`");
+    }
+
+    /// The planner route is bounded and gives way to the whole-file read (`Ok(None)`) without a panic or an error for a
+    /// file too big for it, one with nothing to plan on, and one shorter than the header it starts from.
+    #[test]
+    fn the_plan_route_declines_what_it_cannot_plan_on() {
+        let dir = lcc_testkit::TempDir::new("lc-files-plan-hostile");
+        let path = dir.path().join("a.dng");
+        let p = path.to_string_lossy().into_owned();
+
+        // past the cap the buffer is never allocated: a sparse file reports its length, holds nothing, and is declined
+        {
+            let f = std::fs::File::create(&path).unwrap();
+            f.set_len(MAX_PREVIEW_PLAN_BYTES + 1).unwrap();
+        }
+        let r = preview_window(&p, 512);
+        assert!(matches!(r, Ok(None)), "{r:?}");
+
+        // empty, a byte, the header's length less one, exactly, and one more: of zeros and of 0xFF (no format magic)
+        let prefix = PLAN_PREFIX as usize;
+        for len in [0usize, 1, 3, 15, 16, 4095, 4096, 4097, prefix - 1, prefix, prefix + 1] {
+            for fill in [0u8, 0xFF] {
+                std::fs::write(&path, vec![fill; len]).unwrap();
+                let r = preview_window(&p, 512);
+                assert!(matches!(r, Ok(None)), "{len} bytes of {fill:#x}: {r:?}");
+            }
+        }
+
+        // a real structure cut short at every length around the header's end and inside the first IFD: declined or
+        // answered, never an error or a panic
+        let whole = planned_dng(0, 4000);
+        for len in [4, 7, 8, 9, 15, 16, 100, 4096, 20_000, prefix - 1, prefix, prefix + 1, whole.len() - 1] {
+            std::fs::write(&path, &whole[..len]).unwrap();
+            let r = preview_window(&p, 512);
+            assert!(r.is_ok(), "the first {len} of {} bytes: {r:?}", whole.len());
+        }
+    }
+
+    /// A RAF header's preview extent as the quick path reads it, next to what `lcc_raw` reads from the same bytes.
+    /// The two are known to differ (the engine's reader exists to grow the prefix before the container reader runs):
+    /// `lcc_raw` wants the 108-byte header and clamps to the buffer it is given, the engine wants the 92 bytes the two
+    /// numbers sit in and reports what the header declares. Where both answer for a buffer that holds the whole
+    /// declared range they agree; every other row pins the difference rather than lets it widen.
+    #[test]
+    fn a_rafs_preview_extent_agrees_with_the_raw_reader_where_it_can() {
+        fn raf_header(len: usize, offset: u32, jpeg_len: u32) -> Vec<u8> {
+            let mut h = vec![0u8; len];
+            let magic = b"FUJIFILMCCD-RAW ";
+            h[..len.min(magic.len())].copy_from_slice(&magic[..len.min(magic.len())]);
+            if len >= 92 {
+                h[84..88].copy_from_slice(&offset.to_be_bytes());
+                h[88..92].copy_from_slice(&jpeg_len.to_be_bytes());
+            }
+            h
+        }
+        // what lcc_raw's reader says: where the preview ends in the buffer it was given
+        let raw_end = |h: &[u8]| lcc_raw::bounded_preview(h).map(|r| r.offset + r.window_len);
+        let engine = raf_preview_extent;
+        let with_body = |len: usize, offset: u32, jpeg_len: u32| {
+            let mut h = raf_header(len, offset, jpeg_len);
+            h.resize(len.max(offset as usize + jpeg_len as usize), 0);
+            h
+        };
+
+        // buffers that hold the whole declared range: the two agree
+        for (offset, jpeg_len) in [(160u32, 1000u32), (108, 1), (120, 4096), (1, 1), (20, 8), (107, 5000)] {
+            let h = with_body(108, offset, jpeg_len);
+            let want = u64::from(offset) + u64::from(jpeg_len);
+            assert_eq!(engine(&h), Some(want), "engine: offset {offset} length {jpeg_len}");
+            assert_eq!(raw_end(&h), Some(want), "lcc_raw: offset {offset} length {jpeg_len}");
+        }
+        // a zero offset or a zero length is no preview, whichever of the two it is (not `||` for `&&`)
+        for (offset, jpeg_len) in [(0u32, 0u32), (0, 1000), (160, 0)] {
+            let h = with_body(160, offset, jpeg_len);
+            assert_eq!(engine(&h), None, "engine: offset {offset} length {jpeg_len}");
+            assert_eq!(raw_end(&h), None, "lcc_raw: offset {offset} length {jpeg_len}");
+        }
+        // not a RAF: no magic, a partial magic, nothing
+        let mut not_raf = raf_header(160, 160, 1000);
+        not_raf[0] = b'X';
+        assert_eq!((engine(&not_raf), raw_end(&not_raf)), (None, None));
+        assert_eq!((engine(&b"FUJIFILMCCD-RAW"[..14]), raw_end(&b"FUJIFILMCCD-RAW"[..14])), (None, None));
+        assert_eq!((engine(&[]), raw_end(&[])), (None, None));
+
+        // DIFFERENCE: the header's length. lcc_raw refuses a buffer under 108 bytes; the engine needs only the 92 that hold the numbers
+        for len in [91usize, 92, 100, 107, 108] {
+            let h = raf_header(len, 160, 1000);
+            let (e, r) = (engine(&h), raw_end(&h));
+            if len < 92 {
+                assert_eq!((e, r), (None, None), "{len}-byte header: too short for either");
+            } else if len < 108 {
+                assert_eq!((e, r), (Some(1160), None), "{len}-byte header: the engine reads the numbers, lcc_raw wants 108 bytes");
+            } else {
+                assert_eq!(e, Some(1160), "{len}-byte header");
+                // (the buffer stops at the header: lcc_raw's range reaches past it, so it declines; see the next rows)
+                assert_eq!(r, None, "{len}-byte header: the declared range is past the buffer");
+            }
+        }
+        // DIFFERENCE: a buffer that stops inside the declared range. The engine reports the declared end (that is what the
+        // prefix is grown to); lcc_raw clamps to what it was given and so answers with the buffer's own end
+        let mut cut = raf_header(160, 160, 1000);
+        cut.resize(400, 0);
+        assert_eq!(engine(&cut), Some(1160));
+        assert_eq!(raw_end(&cut), Some(400), "lcc_raw clamps a range that runs past the buffer (it cannot see the rest)");
+        // DIFFERENCE: a range beyond a 32-bit sum. The engine adds in 64 bits and reports it (the caller's cap refuses it);
+        // lcc_raw has no buffer that holds it and answers None
+        let huge = raf_header(160, u32::MAX, u32::MAX);
+        assert_eq!(engine(&huge), Some(2 * u64::from(u32::MAX)), "no overflow: the sum is a u64");
+        assert_eq!(raw_end(&huge), None);
+        let edge = raf_header(160, u32::MAX, 1);
+        assert_eq!(engine(&edge), Some(u64::from(u32::MAX) + 1));
+        assert_eq!(raw_end(&edge), None);
+    }
+
+    /// What the memory gate counts for a file is its own pixels at the route's per-pixel cost: the dearer cost when the
+    /// file seems to carry a profile (its `acsp` signature in the first [`ICC_SCAN`] bytes, whole), the cheaper one when
+    /// it does not (the signature starting at the last byte scanned, or past it), and the raw's size times its expansion
+    /// for a raw whatever its pixels say.
+    #[test]
+    fn the_load_weight_counts_a_profile_only_within_the_scan() {
+        let (w, h) = (1600u32, 1200u32);
+        let flat = vec![90u8; (w * h * 3) as usize];
+        let png = lcc_codecs::encode_png(&EncodeImage::new(w, h, 3, Samples::U8(&flat)), &EncodeMeta::default()).unwrap();
+        let pixels = u64::from(w) * u64::from(h);
+        assert!(!png.windows(4).any(|x| x == b"acsp"), "the fixture carries no signature of its own");
+        let weight_with_sig_at = |at: Option<usize>| {
+            let mut bytes = png.clone();
+            bytes.resize(ICC_SCAN + 64, 0);
+            if let Some(at) = at {
+                bytes[at..at + 4].copy_from_slice(b"acsp");
+            }
+            (load_weight(&bytes, usize::MAX) as u64, bytes.len() as u64)
+        };
+        let (plain, len) = weight_with_sig_at(None);
+        assert_eq!(plain, len + pixels * DECODE_BYTES_PER_PIXEL, "no profile: the cheap route");
+        // the last window of the scan holds the signature whole, one byte later it straddles the end of the scan
+        for (at, found) in [(100, true), (ICC_SCAN - 5, true), (ICC_SCAN - 4, true), (ICC_SCAN - 3, false), (ICC_SCAN, false), (ICC_SCAN + 60, false)]
+        {
+            let (weight, len) = weight_with_sig_at(Some(at));
+            let want = if found { CMS_DECODE_BYTES_PER_PIXEL } else { DECODE_BYTES_PER_PIXEL };
+            assert_eq!(weight, len + pixels * want, "signature at {at} (the scan ends at {ICC_SCAN}): {}", if found { "found" } else { "not seen" });
+        }
+        // a file shorter than the scan is scanned to its end
+        let mut short = png.clone();
+        short.extend_from_slice(b"acsp");
+        assert_eq!(
+            load_weight(&short, usize::MAX) as u64,
+            short.len() as u64 + pixels * CMS_DECODE_BYTES_PER_PIXEL,
+            "a signature in the file's last 4 bytes"
+        );
+
+        // a raw counts its size times the expansion (3 for a thumbnail, 6 otherwise), however many pixels its header names
+        let raf = raf_with_embedded_jpeg(&[0xFF, 0xD8, 0xFF, 0xD9], 1000);
+        assert!(lcc_raw::probe(&raf).is_some(), "the fixture is a raw");
+        let edge = crate::media::SourceLevel::Thumb.max_edge();
+        assert_eq!(load_weight(&raf, edge), raf.len() * 3);
+        assert_eq!(load_weight(&raf, edge + 1), raf.len() * 6);
+    }
+
+    /// Hostile bytes of every kind a raw or an image arrives as — nothing, one byte, a block of 0xFF or zeros, and a real
+    /// header cut at each length around where its fields end — are described or refused by the probe and the loader, never a
+    /// panic; and what is empty is refused by both.
+    #[test]
+    fn hostile_bytes_are_refused_not_crashed_on() {
+        let jpeg = {
+            let rgb = vec![50u8; 16 * 16 * 3];
+            encode_jpeg(&EncodeImage::new(16, 16, 3, Samples::U8(&rgb)), 90, ChromaSubsampling::S420, &EncodeMeta::default()).unwrap()
+        };
+        let png = lcc_codecs::encode_png(&EncodeImage::new(16, 16, 3, Samples::U8(&vec![50u8; 16 * 16 * 3])), &EncodeMeta::default()).unwrap();
+        let raf = raf_with_embedded_jpeg(&jpeg, 64);
+        let dng = planned_dng(0, 64);
+        let mut inputs: Vec<(String, Vec<u8>)> = vec![
+            ("empty".into(), vec![]),
+            ("one byte".into(), vec![0xFF]),
+            ("4096 x 0xFF".into(), vec![0xFF; 4096]),
+            ("4096 x 0".into(), vec![0; 4096]),
+        ];
+        for (kind, whole, cuts) in [
+            ("RAF", &raf, vec![1usize, 15, 16, 83, 84, 87, 88, 91, 92, 107, 108, 159, 160, 161]),
+            ("DNG", &dng, vec![1, 2, 3, 4, 7, 8, 9, 15, 16, 100, 1000, 4096]),
+            ("JPEG", &jpeg, vec![1, 2, 3, 4, 10, 20, 100]),
+            ("PNG", &png, vec![1, 7, 8, 12, 16, 23, 24, 32, 33, 40]),
+        ] {
+            for cut in cuts {
+                inputs.push((format!("{kind} cut at {cut}"), whole[..cut.min(whole.len())].to_vec()));
+            }
+            inputs.push((format!("{kind} whole"), whole.to_vec()));
+        }
+        let names = [
+            "a.NEF",
+            "a.nrw",
+            "a.ARW",
+            "a.cr2",
+            "a.CR3",
+            "a.crw",
+            "a.DNG",
+            "a.RAF",
+            "a.rw2",
+            "a.ORF",
+            "a.pef",
+            "a.srw",
+            "a.3fr",
+            "a.iiq",
+            "a.x3f",
+            "a.mos",
+            "a.fff",
+            "a.gpr",
+            "a.fits",
+            "a.jpg",
+            "a.png",
+            "a.tif",
+            "a.heic",
+            "a.psd",
+            "a.webp",
+            "a.bmp",
+            "a.gif",
+            "noextension",
+            "",
+        ];
+        for (what, bytes) in &inputs {
+            for name in names {
+                let probed = probe_bytes(name, bytes);
+                if bytes.is_empty() {
+                    assert!(probed.is_err(), "{name:?} with {what}: {probed:?}");
+                }
+            }
+            for edge in [0usize, 1, 64] {
+                let loaded = load_bytes(bytes, edge);
+                if bytes.is_empty() {
+                    assert!(loaded.is_err(), "load at {edge} px of {what}: refused");
+                }
+            }
+        }
+        // the shapes that must also describe themselves: the whole fixtures probe and load
+        for (name, whole) in [("a.jpg", &jpeg), ("a.png", &png)] {
+            let info = probe_bytes(name, whole).expect("the whole file probes");
+            assert_eq!((info.width, info.height), (16, 16), "{name}");
+            assert!(load_bytes(whole, 64).is_ok(), "{name}");
+        }
+    }
+
+    /// A header that fits no preview, and a window that is no image, give no picture (the caller's cue to read the file
+    /// whole), whatever the box asked for: nothing, two bytes, a lone JPEG start, a box of 0.
+    #[test]
+    fn the_quick_preview_gives_no_picture_for_what_is_not_one() {
+        let rgb = vec![80u8; 24 * 16 * 3];
+        let jpeg = encode_jpeg(&EncodeImage::new(24, 16, 3, Samples::U8(&rgb)), 90, ChromaSubsampling::S420, &EncodeMeta::default()).unwrap();
+        for window in [&[][..], &[0xFF, 0xD8][..], &[0xFF][..], &[0u8; 64][..], &jpeg[..jpeg.len() / 2]] {
+            for adobe in [false, true] {
+                for edge in [0usize, 1, 512] {
+                    let r = quick_image_srgb(&[], window, adobe, edge);
+                    assert!(r.is_none(), "a {}-byte window, adobe {adobe}, edge {edge}", window.len());
+                }
+            }
+        }
+        // a real picture at a box of 0 or 1 comes back no bigger than the box asks for (never a zero-size picture handed on as one)
+        for edge in [1usize, 2, 8] {
+            let picture = quick_image_srgb(&[], &jpeg, false, edge).expect("a whole JPEG decodes");
+            assert!(picture.width.max(picture.height) <= edge.max(1), "edge {edge}: {}x{}", picture.width, picture.height);
+            assert!(picture.width > 0 && picture.height > 0);
+        }
+        let zero = quick_image_srgb(&[], &jpeg, false, 0);
+        assert!(zero.is_none_or(|p| p.width > 0 && p.height > 0), "a box of 0 gives no picture or a real one");
+    }
+
+    /// A prefix is read from the start of the file, and a file shorter than the size it was said to have is an error (a file
+    /// that shrank under us), not a short answer.
+    #[test]
+    fn a_prefix_of_a_file_that_shrank_is_an_error() {
+        let dir = lcc_testkit::TempDir::new("lc-files-prefix-shrunk");
+        let path = dir.path().join("a.bin");
+        std::fs::write(&path, [9u8; 10]).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let p = path.to_string_lossy();
+        assert!(read_prefix_at(&mut file, &p, 15, 20).is_err(), "said to be 20 bytes, is 10");
+        assert!(read_prefix_at(&mut file, &p, 10, 20).is_ok());
+        assert!(read_prefix_at(&mut file, &p, 10, 10).is_ok(), "and again, the offset is rewound");
     }
 }
