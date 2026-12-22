@@ -1324,7 +1324,7 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
 /// A thumbnail or smart preview of `p` came from another device: the cache of what is there learns of it at
 /// once (not at its next look), and the decoded sources of a photo that had only its thumbnail go, so the
 /// open editor renders from the better file (`old`: what the photo held; `depth`: what came).
-fn arrived_file(media: &mut crate::media::MediaCache, p: &lcc_catalog::Photo, old: Depth, depth: Depth) {
+pub(crate) fn arrived_file(media: &mut crate::media::MediaCache, p: &lcc_catalog::Photo, old: Depth, depth: Depth) {
     let dir = match depth {
         Depth::Thumb => media.thumb_dir.clone(),
         Depth::Preview => media.smart_dir.clone(),
@@ -1336,6 +1336,9 @@ fn arrived_file(media: &mut crate::media::MediaCache, p: &lcc_catalog::Photo, ol
     if old == Depth::Thumb && depth >= Depth::Preview {
         media.forget(p.id);
     }
+    // what was kept of its loupe views was made from what stood in for the file (no kept key has the arrival: it
+    // would not read the same after a restart)
+    media.forget_kept_views(p);
 }
 
 fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {

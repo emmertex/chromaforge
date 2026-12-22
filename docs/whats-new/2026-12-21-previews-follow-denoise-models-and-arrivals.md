@@ -1,3 +1,5 @@
 ### A denoised, re-modelled or newly arrived photo no longer shows its old picture
-- The loupe, the 1:1 preview and the preset and face tiles of a photo that uses AI Denoise, an AI mask or a Content-Aware fill are drawn again once the denoised picture is ready or the model changes, instead of showing the picture made before.
-- A photo whose file arrived from another device shows its new picture in the loupe, and two photos with the same settings no longer show each other's hover preview.
+- The loupe, the 1:1 preview and the preset and face tiles of a photo that uses AI Denoise, an AI mask or a Content-Aware fill are drawn again once the denoised picture is ready, an AI model is installed or removed, or the fill network changes, instead of showing the picture made before. They are kept under names that read the same after a restart, so the new picture is also the one found the next time the app starts.
+- A photo whose file arrived from another device drops the loupe view and 1:1 preview made while a smaller picture stood in for it, and shows its new picture; two photos with the same settings no longer show each other's hover preview.
+- Discarding 1:1 previews also removes those built before a denoised picture, an AI model or a fill network came to the photo.
+- Previews and thumbnails are drawn once more after this update, because blown-out highlights, a clip's poster frame and a turned and cropped photo's sharpness changed.

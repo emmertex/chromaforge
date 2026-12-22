@@ -780,9 +780,11 @@ pub struct Discarded {
 
 /// Discard the 1:1 previews of `ids` (memory and disk): all of them, or with `older_than` only
 /// those not built or shown for that long. A preview held only in memory (no library on disk) has
-/// no age and is kept unless all go.
+/// no age and is kept unless all go. A photo's 1:1 preview is looked for under its key now and under the keys it had
+/// before a denoised picture, a model or a fill network came to it ([`Session::full_view_keys`]); one made under
+/// settings the photo no longer has is not found, as for any edit.
 pub fn discard_full(s: &Session, ids: &[lcc_catalog::PhotoId], older_than: Option<std::time::Duration>) -> Discarded {
-    let keys: Vec<_> = ids.iter().filter_map(|id| s.catalog.photo(*id)).map(|p| Session::full_view_key(p, s.view_terms(p))).collect();
+    let keys: Vec<_> = ids.iter().filter_map(|id| s.catalog.photo(*id)).flat_map(|p| Session::full_view_keys(p, s.view_terms(p))).collect();
     discard_keys(&s.media.rendered, &keys, older_than)
 }
 
@@ -822,7 +824,7 @@ fn old_full_previews(s: &Session) -> Option<OldFullPreviews> {
     let age = s.preview_prefs.discard_full.max_age()?;
     Some(OldFullPreviews {
         cache: s.media.rendered.clone(),
-        keys: s.catalog.photos().map(|p| Session::full_view_key(p, s.view_terms(p))).collect(),
+        keys: s.catalog.photos().flat_map(|p| Session::full_view_keys(p, s.view_terms(p))).collect(),
         age,
     })
 }
