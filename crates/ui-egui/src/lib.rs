@@ -269,6 +269,8 @@ mod tests_crop_lock_kept;
 #[cfg(test)]
 mod tests_crop_open_picture;
 #[cfg(test)]
+mod tests_crop_overlay_navigate;
+#[cfg(test)]
 mod tests_crop_rotate;
 #[cfg(test)]
 mod tests_crop_tool;
