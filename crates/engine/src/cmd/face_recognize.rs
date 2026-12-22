@@ -66,9 +66,24 @@ fn ignore_faces(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"changed": count, "ignored": ignored}))
 }
 
+/// Load the active recognition model's on-disk face embedding index into `s.faces.index`
+/// (without loading the ONNX network) so `Session::face_view` uses the detector view boxes.
+/// No-op when no recognition model is configured/installed or on wasm32.
+pub(crate) fn load_face_index(s: &mut Session) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = imp::current_manifest(s, "faces.buildThumbnails", true);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = s;
+    }
+}
+
 /// `faces.ignored`: paged ignored faces in catalog order.
 fn ignored_faces(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "faces.ignored";
+    load_face_index(s);
     let offset = match p.get("offset") {
         None => 0,
         Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(C, "`offset` must be a non-negative index"))?,
@@ -1020,7 +1035,7 @@ mod imp {
 
     /// The chosen recognition model's manifest, with the face index reset to it when it changed, without loading the
     /// ONNX network. `fresh` looks at the models folder again; otherwise a look made in the last second is trusted.
-    fn current_manifest(s: &mut Session, cmd: &str, fresh: bool) -> Result<lcc_faces::ModelManifest> {
+    pub(super) fn current_manifest(s: &mut Session, cmd: &str, fresh: bool) -> Result<lcc_faces::ModelManifest> {
         if !fresh && s.faces.checked.is_some_and(|t| t.elapsed() < RECHECK) {
             return s
                 .faces
@@ -4176,7 +4191,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Build Face Thumbnails",
             [],
             None,
-            "{edge?: 256, lanes?: 1..8 (2 in the background, with wait an eighth of the threads up to 4), wait?: bool, status?: bool, cancel?: bool}: render a tile of every face in the library (the ignored ones aside) at one tile edge into the thumbnail cache, memory and disk, so the People view shows them without rendering while it scrolls; `edge` is the size the frontend's tiles are now, else 256, and tiles cached already cost a lookup. Runs in the background (an activity row, cancellable); `wait` runs it now; `status` reports the last run; `cancel` stops it → {active, done, total, built, failed, cancelled, edge, ms?, lanes?}",
+            "{edge?: 256, lanes?: 1..8 (2 in the background, with wait an eighth of the threads up to 4), wait?: bool, status?: bool, cancel?: bool}: render a tile of every face in the library (the ignored ones aside) at one tile edge into the thumbnail cache, memory and disk, so the People view shows them without rendering while it scrolls; loads the active recognition model's face index first so cache keys match the People view; `edge` is the size the frontend's tiles are now, else 256; cached tiles and larger cached tiles (reused for smaller edges) cost a lookup. Runs in the background (an activity row, cancellable); `wait` runs it now; `status` reports the last run; `cancel` stops it → {active, done, total, built, cached, reused, rendered, failed, cancelled, edge, indexEntries, ms?, lanes?}",
             super::always,
             crate::face_thumbs::build
         ),
