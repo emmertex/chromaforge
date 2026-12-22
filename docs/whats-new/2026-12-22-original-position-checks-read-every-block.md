@@ -1,0 +1,3 @@
+### Private locations and Original exports
+- An **Original** photo is now checked against private locations in every Exif block it holds (a file with a second one is read in both) and for a GPS destination as well as its own position; a destination's bearing or distance no longer makes a file look as if it held GPS that can't be read.
+- An **Original** whose metadata this app can't read, such as a raw that doesn't parse, a Fujifilm or Minolta raw with a damaged embedded block, a Canon CR3 with a damaged Exif block or a file type it doesn't know, is refused while the library has a private location, with JPEG or TIFF offered instead. Before, it was copied unchecked. A GIF or bitmap, which can't hold a position, is still copied.

@@ -672,7 +672,14 @@ impl XmpData {
 /// The XMP properties of a GPS position, part of [`LOCATION_XMP_PROPERTIES`]: what a position
 /// cleared in the library ([`Metadata::gps`] alone) means.
 pub const GPS_XMP_PROPERTIES: &[&str] =
-    &["exif:GPSLatitude", "exif:GPSLongitude", "exif:GPSAltitude", "exif:GPSDestLatitude", "exif:GPSDestLongitude", "exif:GPSAreaInformation"];
+    &["exif:GPSLatitude", "exif:GPSLongitude", XMP_GPS_ALTITUDE, XMP_GPS_DEST_LATITUDE, XMP_GPS_DEST_LONGITUDE, "exif:GPSAreaInformation"];
+
+/// The altitude of a position: with the map datum it is no place by itself, so it is the one of
+/// [`GPS_XMP_PROPERTIES`] the private-places check does not take for one.
+pub(crate) const XMP_GPS_ALTITUDE: &str = "exif:GPSAltitude";
+/// The two coordinates of a destination (the place the camera pointed at, a second position in the file).
+pub(crate) const XMP_GPS_DEST_LATITUDE: &str = "exif:GPSDestLatitude";
+pub(crate) const XMP_GPS_DEST_LONGITUDE: &str = "exif:GPSDestLongitude";
 
 /// Whether the flattened XMP property `key` is part of a GPS position ([`GPS_XMP_PROPERTIES`]).
 pub fn is_gps_property(key: &str) -> bool {
@@ -918,7 +925,7 @@ mod tests {
         let high = Metadata { gps: Some(Gps { latitude: 1.0, longitude: 2.0, altitude: Some(f64::INFINITY) }), ..Default::default() };
         assert_eq!(high.writable_gps(), Some(Gps { latitude: 1.0, longitude: 2.0, altitude: None }));
         assert_eq!(wrote(&high), (true, true, true, true));
-        assert!(!parse_xmp(&write_xmp(&high, None)).unwrap().states(|k| k == "exif:GPSAltitude"));
+        assert!(!parse_xmp(&write_xmp(&high, None)).unwrap().states(|k| k == XMP_GPS_ALTITUDE));
         assert_eq!(exr_carries(&high).gps.and_then(|g| g.altitude), None);
         assert_eq!(read_exif(&write_exif(&high).unwrap()).gps.and_then(|g| g.altitude), None);
         // the range test every reader takes is the same one: the edge of the globe is in it, the next number out is not

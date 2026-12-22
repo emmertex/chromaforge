@@ -189,6 +189,19 @@ fn read_position(g: &Ifd, (lat_tag, lat_ref): (u16, u16), (lon_tag, lon_ref): (u
     Some(Gps { latitude: lat, longitude: lon, altitude: None }).filter(Gps::on_globe)
 }
 
+/// The destination (the place the camera pointed at: `GPSDestLatitude` and `GPSDestLongitude`) a block's GPS IFD states.
+/// `None` when it states none; `Some(None)` when one is stated that doesn't read as a position (a coordinate that is no
+/// number, a missing or invalid hemisphere ref, one off the globe, or one coordinate without the other); the position
+/// otherwise. A bearing or a distance alone is no place and is not looked at.
+pub(crate) fn gps_destination(block: &[u8]) -> Option<Option<Gps>> {
+    let tiff = Tiff::parse(strip_exif_header(block)).ok()?;
+    let g = tiff.gps()?;
+    if g.value(t::GPS_DEST_LATITUDE).is_none() && g.value(t::GPS_DEST_LONGITUDE).is_none() {
+        return None;
+    }
+    Some(read_position(g, (t::GPS_DEST_LATITUDE, t::GPS_DEST_LATITUDE_REF), (t::GPS_DEST_LONGITUDE, t::GPS_DEST_LONGITUDE_REF)))
+}
+
 /// Panasonic maker note tag `0x0051` (LensType in the ExifTool Panasonic tag names): the lens name, ASCII.
 const PANASONIC_LENS_TYPE: u16 = 0x0051;
 /// RW2/RWL IFD0 tag `0x002E` (JpgFromRaw): a JPEG whose APP1 holds the full Exif, maker note included.
