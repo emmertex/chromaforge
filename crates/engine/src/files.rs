@@ -25,6 +25,15 @@ fn maker_lens_of(m: &lcc_meta::Metadata) -> Option<lcc_catalog::MakerLens> {
     Some(lcc_catalog::MakerLens { name, profile_name: m.lens_spec.and_then(lcc_meta::lens_spec_name).unwrap_or_default() })
 }
 
+/// A number read from a file as the `f32` the catalog keeps, when that is a finite number: a finite `f64` past
+/// `f32::MAX` (a Double-typed Exif focal length, `<exif:FocalLength>1e300`) rounds to an infinity under `as`, which the
+/// catalog refuses, and an import is one operation for every photo in it, so one such file would fail them all. `None`
+/// for it, and for an infinity or NaN.
+fn finite_f32(v: f64) -> Option<f32> {
+    let f = v as f32;
+    f.is_finite().then_some(f)
+}
+
 fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
     // the camera's own wording: `1/250`, `1/3`, `0.4`, `0.3571`, `1.3″` (issue #1619: rounding `1/0.4` to `1/2`
     // both showed and exported the wrong time); the exact time is kept beside it for export (upstream #1692)
@@ -42,13 +51,13 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
         // (a camera that writes no lens name, like Nikon's DSLRs, still says what range the lens covers)
         lens: m.lens_name().unwrap_or_default(),
         maker_lens: maker_lens_of(m),
-        focal_mm: m.focal_length.map(|f| f as f32),
-        aperture: m.f_number.map(|f| f as f32),
+        focal_mm: m.focal_length.and_then(finite_f32),
+        aperture: m.f_number.and_then(finite_f32),
         shutter,
         exposure_time,
         iso: m.iso.or(m.maker_note_iso),
         flash: m.flash.as_ref().map(|f| f.fired),
-        exposure_bias: m.exposure_bias.map(|v| v as f32).filter(|v| v.is_finite()),
+        exposure_bias: m.exposure_bias.and_then(finite_f32),
         lens_range: m.lens_spec.map(|s| (s[0] as f32, s[1] as f32)).filter(|(a, b)| a.is_finite() && b.is_finite() && *a > 0.0 && *b >= *a),
         location: m.sublocation.clone().unwrap_or_default(),
         city: m.city.clone().unwrap_or_default(),
@@ -1075,7 +1084,7 @@ pub fn shot_of(raw: &lcc_raw::RawImage) -> crate::sensor_maps::Shot {
     for b in facts {
         h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
     }
-    crate::sensor_maps::Shot { fingerprint: h, captured, exposure: m.exposure_time, iso: m.iso, f_number: m.f_number.map(|f| f as f32) }
+    crate::sensor_maps::Shot { fingerprint: h, captured, exposure: m.exposure_time, iso: m.iso, f_number: m.f_number.and_then(finite_f32) }
 }
 
 /// Hot, dead and stuck pixels of a decoded raw, before anything reads its samples: look for them (at the learning
@@ -5208,6 +5217,56 @@ pub(crate) mod tests {
         });
         assert!(patched, "the white point entry is found in the DNG the writer made");
         bytes
+    }
+
+    /// A JPEG whose XMP packet gives the focal length and f-number as written (`exif:FocalLength="…"`).
+    fn jpeg_with_lens_numbers(focal: &str, f_number: &str) -> Vec<u8> {
+        let xmp = format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:FocalLength="{focal}" exif:FNumber="{f_number}"/></rdf:RDF></x:xmpmeta>"#
+        );
+        let pixels = [96u8; 12];
+        let image = EncodeImage::new(2, 2, 3, Samples::U8(&pixels));
+        let meta = EncodeMeta { xmp: Some(&xmp), ..Default::default() };
+        lcc_codecs::encode_jpeg(&image, 90, lcc_codecs::ChromaSubsampling::S444, &meta).unwrap()
+    }
+
+    /// A focal length or f-number that is finite as a number but past what an `f32` holds (`1e300`: an XMP value, or an
+    /// Exif Double) is not kept, and the file still probes: it would otherwise become an infinity, which the catalog
+    /// refuses, and one such file would fail the import of every photo in the same run. The boundary is the `f32` the
+    /// number rounds to: `f32::MAX` is kept, the first number that rounds past it is not.
+    #[test]
+    fn a_focal_length_too_large_for_f32_is_not_probed_and_does_not_sink_the_file() {
+        // (at: f32::MAX itself; just above it, still rounding down to it; the first double that rounds to infinity)
+        let max = f64::from(f32::MAX);
+        let overflow = max + 2f64.powi(103);
+        assert_eq!(finite_f32(max), Some(f32::MAX));
+        assert_eq!(finite_f32(max / 2.0), Some(f32::MAX / 2.0));
+        assert_eq!(finite_f32(max + 1e30), Some(f32::MAX), "rounds down to the largest finite value");
+        assert_eq!(finite_f32(overflow), None);
+        assert_eq!(finite_f32(overflow * 2.0), None);
+        assert_eq!(finite_f32(-overflow), None);
+        assert_eq!(finite_f32(1e300), None);
+        assert_eq!(finite_f32(f64::MAX), None);
+        assert_eq!(finite_f32(f64::INFINITY), None);
+        assert_eq!(finite_f32(f64::NAN), None);
+        assert_eq!(finite_f32(0.0), Some(0.0));
+        assert_eq!(finite_f32(50.0), Some(50.0));
+
+        // through the probe, as the import runs it
+        let sane = probe_bytes("a.jpg", &jpeg_with_lens_numbers("50", "1.8")).expect("a sane file probes");
+        assert_eq!((sane.meta.focal_mm, sane.meta.aperture), (Some(50.0), Some(1.8)));
+        for (focal, f_number) in [("1e300", "1e300"), ("1e300", "2.8"), ("50", "1e300"), ("1e39", "1e39")] {
+            let info = probe_bytes("a.jpg", &jpeg_with_lens_numbers(focal, f_number)).expect("an absurd lens number still probes");
+            let (want_focal, want_f) = (focal.parse::<f32>().ok().filter(|v| v.is_finite()), f_number.parse::<f32>().ok().filter(|v| v.is_finite()));
+            assert_eq!((info.meta.focal_mm, info.meta.aperture), (want_focal, want_f), "{focal} / {f_number}");
+            assert!(info.meta.focal_mm.is_none_or(f32::is_finite) && info.meta.aperture.is_none_or(f32::is_finite));
+        }
+        // the largest finite f32 is kept; the first number past it is not
+        let at = probe_bytes("a.jpg", &jpeg_with_lens_numbers(&format!("{max:e}"), "2.8")).unwrap();
+        assert_eq!(at.meta.focal_mm, Some(f32::MAX));
+        let past = probe_bytes("a.jpg", &jpeg_with_lens_numbers(&format!("{overflow:e}"), "2.8")).unwrap();
+        assert_eq!(past.meta.focal_mm, None);
+        assert_eq!(past.meta.aperture, Some(2.8));
     }
 
     /// A white balance the catalog would refuse (an infinite or NaN number) is not kept: one such file would otherwise
