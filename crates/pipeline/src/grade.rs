@@ -141,12 +141,12 @@ pub fn video_takes_panel(id: &str) -> bool {
 /// Primaries, HSL curves, Glow, Smooth Skin, Retouch, film dust, plug-in filters, edge fill);
 /// the orientation, crop, optics and geometry are framing ([`video_framing`]), not grade.
 ///
-/// Video stays at most at process V14: V17's Highlights / Shadows curve follows each picture's own histogram, which
+/// Video stays at most at process V16 (staging's latest): V17's Highlights / Shadows curve follows each picture's own histogram, which
 /// would flicker from frame to frame, and its measured Exposure response is not a linear gain.
 pub fn video_settings(s: &DevelopSettings) -> DevelopSettings {
     let mut out = video_subset(s, VideoUse::in_grade);
     if out.process.process() >= Process::V17 {
-        out.process = Process::V14.version();
+        out.process = Process::V16.version();
     }
     out
 }
@@ -384,9 +384,9 @@ mod tests {
     fn graded_frame_matches_photo_pipeline() {
         let img = frame();
         let s = allowed();
-        // a photo under the process video is held to (V14)
+        // a photo under the process video is held to (V16)
         let mut p = s.clone();
-        p.process = Process::V14.version();
+        p.process = Process::V16.version();
         let photo = crate::render(&img, &SourceInfo::default(), &p, &RenderRequest::fit(320, 180)).image;
         assert_eq!(grade_frame(&img, &s, Quality::Full), photo);
     }
@@ -822,7 +822,7 @@ mod tests {
         assert!(a.data.iter().all(|p| p.iter().all(|c| c.is_finite())));
     }
 
-    /// A clip edited under V17 grades as under V14: the same frame, the same pixels.
+    /// A clip edited under V17 grades as under V16: the same frame, the same pixels.
     #[test]
     fn video_grades_with_v7s_tone() {
         let img = frame();
@@ -834,7 +834,7 @@ mod tests {
         s.curve.darks = -100.0;
         s.process = Process::V17.version();
         let new = grade_frame(&img, &s, Quality::Draft);
-        s.process = Process::V14.version();
+        s.process = Process::V16.version();
         let old = grade_frame(&img, &s, Quality::Draft);
         assert_eq!(new.data, old.data);
     }
