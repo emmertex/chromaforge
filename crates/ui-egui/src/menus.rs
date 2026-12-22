@@ -93,8 +93,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // {title, hint?, value?, command, params?, key}: asks for one line of text, then runs `command`
     ("ui.prompt", "Ask for a Name", None, ""),
     // {id, value}: an interface value (a brush, overlay, Remove or spots slider; `params_doc`), the one command those sliders
-    // run; not document state, so not an Undo step. (Not the control channel's `ui.set` request, which takes a whole state.)
-    ("ui.set", "Set Interface Value", None, ""),
+    // run; not document state, so not an Undo step. (The control channel's `ui.set` request takes a whole
+    // state, and a request of that name never reaches a command.)
+    ("ui.setValue", "Set Interface Value", None, ""),
     // re-reads midi.toml, so a controller map can be edited without restarting
     ("midi.reload", "Reload MIDI Map", None, ""),
     ("view.photoGrid", "Photo Grid", None, "View"),
@@ -728,6 +729,65 @@ fn sidebar_section_param(command: &str, p: &Value) -> Result<crate::sidebar::Sid
     Ok(section)
 }
 
+/// The left panel that shows a sidebar section in Library's and Develop's column.
+fn sidebar_section_panel_id(section: crate::sidebar::SidebarSection) -> Option<crate::module::PanelId> {
+    use crate::module::PanelId;
+    use crate::sidebar::SidebarSection;
+    match section {
+        SidebarSection::Albums => Some(PanelId::Collections),
+        SidebarSection::Local => Some(PanelId::Local),
+        SidebarSection::ByDate => Some(PanelId::Dates),
+        SidebarSection::Folders => Some(PanelId::Folders),
+        SidebarSection::Keywords => None,
+    }
+}
+
+/// `view.sidebarSection` in a module whose left column is panels (Library, Develop): `None` leaves the command to
+/// the older layout; `Some` is its whole answer. The older layout is read only by Develop's My Photos panel, so while
+/// that is shown the command arranges its sections, as it always did. Otherwise a section with a panel in the column
+/// shows, hides or folds that panel (as `panel.show` and its header do), and one without is an error: nothing would
+/// read what it set.
+fn sidebar_section_panel(
+    app: &mut LccApp,
+    command: &str,
+    section: crate::sidebar::SidebarSection,
+    show: Option<bool>,
+    collapsed: Option<bool>,
+) -> Option<Result<Value, String>> {
+    use crate::module::{ModuleId, PanelId};
+    if !matches!(app.ui.module, ModuleId::Library | ModuleId::Develop) {
+        return None;
+    }
+    let left = crate::module::get(app.ui.module).left_panels();
+    if left.contains(&PanelId::Sources) && !app.ui.hidden_panels.contains(&PanelId::Sources) {
+        return None;
+    }
+    let Some(panel) = sidebar_section_panel_id(section).filter(|p| left.contains(p)) else {
+        let here: Vec<String> = left.iter().map(|p| p.key()).collect();
+        return Some(Err(format!(
+            "{command}: there is no `{}` section in this module's left column; use panel.show for one of its panels ({})",
+            section.id(),
+            here.join("|")
+        )));
+    };
+    let shown = !app.ui.hidden_panels.contains(&panel);
+    let show = show.or(if collapsed.is_none() { Some(!shown) } else { None });
+    if let Some(show) = show
+        && let Err(e) = app.run("panel.show", json!({"panel": panel.key(), "visible": show}))
+    {
+        return Some(Err(e));
+    }
+    if let Some(collapsed) = collapsed {
+        crate::panels::classic::set_open(app, panel, !collapsed);
+    }
+    Some(Ok(json!({
+        "section": section.id(),
+        "panel": panel.key(),
+        "show": !app.ui.hidden_panels.contains(&panel),
+        "collapsed": !crate::panels::classic::is_open(app, panel),
+    })))
+}
+
 /// An optional true / false parameter: absent or null is `None`, anything else is refused.
 fn bool_param(command: &str, p: &Value, key: &str) -> Result<Option<bool>, String> {
     match p.get(key) {
@@ -851,26 +911,26 @@ fn edit_section_of(name: &str) -> &str {
 /// What the interface commands take, for the command list (`control::all_commands`).
 pub fn params_doc(id: &str) -> Option<&'static str> {
     Some(match id {
-        "ui.set" => {
+        "ui.setValue" => {
             "{id: ui.brushSize | ui.brushFeather | ui.brushFlow | ui.brushDensity | ui.brushAutoRange | ui.maskOverlayOpacity | ui.spotsThreshold | ui.removeSize | ui.removeFeather | ui.removeOpacity | ui.zoom, value: a number}: moves that interface value (the brush's of the Masking panel, the mask overlay's opacity, Remove's, the zoom in percent), held to its range, as dragging its slider does. Not document state: no Undo step → {id, value: where it is now}"
         }
         _ => return None,
     })
 }
 
-/// `ui.set {id, value}`: puts one interface value (a slider of a panel that is not part of the photo's settings) at `value`,
+/// `ui.setValue {id, value}`: puts one interface value (a slider of a panel that is not part of the photo's settings) at `value`,
 /// held to the range its slider has. The same write the sliders make themselves ([`crate::surface::set_ui_value`]), so it can
 /// be driven from a script, MCP or the command palette. No Undo step: nothing a photo's history holds changes.
 fn set_interface_value(app: &mut LccApp, p: &Value) -> Result<Value, String> {
-    let id = p.get("id").and_then(Value::as_str).ok_or("ui.set: missing `id` (an interface value such as ui.brushSize)")?;
+    let id = p.get("id").and_then(Value::as_str).ok_or("ui.setValue: missing `id` (an interface value such as ui.brushSize)")?;
     let known = lcc_surface::targets::target_spec(id).filter(|t| t.kind == lcc_surface::targets::TargetKind::Ui);
     if known.is_none() {
         let all: Vec<String> =
             lcc_surface::targets::all_targets().into_iter().filter(|t| t.kind == lcc_surface::targets::TargetKind::Ui).map(|t| t.id).collect();
-        return Err(format!("ui.set: {id:?} is not an interface value ({})", all.join(", ")));
+        return Err(format!("ui.setValue: {id:?} is not an interface value ({})", all.join(", ")));
     }
     let value =
-        p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| format!("ui.set: `value` must be a number for {id}"))?;
+        p.get("value").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| format!("ui.setValue: `value` must be a number for {id}"))?;
     crate::surface::set_ui_value(app, id, value);
     Ok(json!({"id": id, "value": crate::surface::value(app, id)}))
 }
@@ -954,7 +1014,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
     if id == "ui.prompt" {
         return Some(prompt_command(app, p));
     }
-    if id == "ui.set" {
+    if id == "ui.setValue" {
         return Some(set_interface_value(app, p));
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -965,6 +1025,12 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
     if id == "photo.reload" {
         // the files are read in the background (a raw's decode takes a second or more)
         return crate::reload::command(app, p);
+    }
+    if matches!(id, "photo.deleteFromDisk" | "library.deleteRejected")
+        && let Some(r) = crate::disk_delete::command(app, id, p)
+    {
+        // the files go to the trash in the background (one Finder call per batch on macOS)
+        return Some(r);
     }
     if id == "midi.reload" {
         let ctx = app.tasks.repaint.clone().unwrap_or_default();
@@ -1076,6 +1142,11 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 Ok(args) => args,
                 Err(e) => return Some(Err(e)),
             };
+            // Library's and Develop's left column is made of panels: a section with one is that panel (the same
+            // `panel.show` and fold as its header), and one without is refused rather than set where nothing reads it
+            if let Some(refused) = sidebar_section_panel(app, id, section, show, collapsed) {
+                return Some(refused);
+            }
             let layout = &mut app.ui.sidebar;
             match (show, collapsed) {
                 (None, None) => layout.set_hidden(section, !layout.is_hidden(section)),

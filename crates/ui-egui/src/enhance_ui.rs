@@ -134,7 +134,14 @@ fn spawn(app: &mut LccApp, kind: EnhanceKind) -> Result<PreviewTask, String> {
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = channel();
     let flag = cancel.clone();
+    // (no ✕: the dialog starts the preview again at once; a preview writes nothing, so Quit may cut it off)
+    let row = app.session.activity.start(
+        "enhancePreview",
+        "Previewing the enhancement",
+        lcc_engine::activity::Cancel::Drop("a preview that writes nothing"),
+    );
     let job = move || {
+        let _row = row;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.preview(&|| flag.load(Ordering::Relaxed))))
             .unwrap_or_else(|_| Err("the preview failed unexpectedly".into()));
         let _ = tx.send(r);

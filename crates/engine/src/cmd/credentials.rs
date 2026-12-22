@@ -96,7 +96,9 @@ fn unlock(s: &mut Session, p: &Value) -> Result<Value> {
         s.remote.unlocking = true;
         s.remote.unlock_error = None;
         let tx = s.remote.sender();
+        let row = s.activity.start("credentials", "Unlocking the key file", crate::activity::Cancel::Drop("a key derivation that writes nothing"));
         std::thread::spawn(move || {
+            let _row = row;
             let _ = tx.send(Msg::FileUnlocked(FileStore::open(&path, &pass)));
         });
         return Ok(json!({"started": true, "created": created}));
@@ -147,7 +149,9 @@ fn unlock_system(s: &mut Session, _: &Value) -> Result<Value> {
     s.remote.unlocking = true;
     s.remote.unlock_error = None;
     let tx = s.remote.sender();
+    let row = s.activity.start("credentials", "Unlocking the keychain", crate::activity::Cancel::Drop("the system's own prompt; nothing is written"));
     std::thread::spawn(move || {
+        let _row = row;
         let _ = tx.send(Msg::SystemUnlocked(store.unlock()));
     });
     Ok(json!({"started": true}))
