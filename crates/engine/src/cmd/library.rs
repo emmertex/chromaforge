@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 use super::{CommandSpec, always, bad, bool_or, cmd, has_active, has_library_selection, has_selection, ok, str_param};
 use crate::{CustomOrderSource, LibrarySource, Result, Selection, Session};
 
-/// Update selection after photos leave the view; callers end open edits first so this is its own undo step.
-fn select_after_deletion(s: &mut Session, before: &[PhotoId]) {
+/// After photos left the view: keep the survivors of the selection, else the nearest photo to the
+/// active one in `before` (the view as it was). Callers end open edits first, so this is its own undo step.
+pub fn select_after_deletion(s: &mut Session, before: &[PhotoId]) {
     let at = before.iter().position(|id| Some(*id) == s.selection.active);
     let remaining: std::collections::HashSet<_> = s.visible_cloned().into_iter().collect();
     s.selection.ids.retain(|id| remaining.contains(id));
@@ -224,6 +225,12 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
     };
     let album_name = str_param(p, "albumName").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     Ok(ImportRequest { paths, opts, album, album_name })
+}
+
+/// The view's rejected photos that `library.deleteRejected` takes (browsed photos not in the
+/// library are never deleted: LR-IMP-NODELETE).
+pub fn rejected_in_view(s: &mut Session) -> Vec<u64> {
+    s.visible_cloned().into_iter().filter(|id| s.catalog.photo(*id).is_some_and(|ph| ph.flag == Flag::Reject && !ph.local)).map(|id| id.0).collect()
 }
 
 /// Why a browsed photo can't be deleted (OneSlips LR-IMP-NODELETE).
@@ -2252,7 +2259,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete from Disk",
             ["Photo", "File"],
             None,
-            "{ids?}: moves the photos' files to the system trash and removes them from the library (refused for browsed photos not in the library: their files are never touched)",
+            "{ids?, confirm: true, wait?: false}: moves the photos' files to the system trash and removes them from the library (refused for browsed photos not in the library: their files are never touched); in the app the files are moved in the background (activity row `deleteFromDisk`, cancellable between batches) and the reply is {background: true, files} unless `wait: true` → {deleted, trashed, kept, failed, cancelled, message?}",
             has_selection,
             |s, p| {
                 let before = s.visible_cloned();
@@ -2272,20 +2279,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Rejected Photos",
             ["Photo", "File"],
             None,
-            "{files?: keep (default) | recycle, confirm?: bool}: every rejected photo of the view in one go: keep removes them from the library to Recently Deleted (one undo step, the files stay on disk); recycle moves their files (and the sidecars that are theirs alone) to the system trash as Delete from Disk does, and needs confirm: true → {deleted, files} (recycle: also Delete from Disk's trashed, kept, failed, cancelled and message)",
+            "{files?: keep (default) | recycle, confirm?: bool}: every rejected photo of the view in one go: keep removes them from the library to Recently Deleted (one undo step, the files stay on disk); recycle moves their files (and the sidecars that are theirs alone) to the system trash as Delete from Disk does (in the app in the background, unless wait: true), and needs confirm: true → {deleted, files} (recycle: also Delete from Disk's trashed, kept, failed, cancelled and message; in the app {background: true, files})",
             always,
             |s, p| {
                 let files = str_param(p, "files").unwrap_or("keep");
                 if !matches!(files, "keep" | "recycle") {
                     return Err(bad("library.deleteRejected", format!("unknown files `{files}` (keep|recycle)")));
                 }
-                let rejected: Vec<u64> = s
-                    .visible_cloned()
-                    .into_iter()
-                    // (browsed photos not in the library are never deleted: LR-IMP-NODELETE)
-                    .filter(|id| s.catalog.photo(*id).is_some_and(|ph| ph.flag == Flag::Reject && !ph.local))
-                    .map(|id| id.0)
-                    .collect();
+                let rejected = rejected_in_view(s);
                 if rejected.is_empty() {
                     return Ok(json!({"deleted": 0, "files": files}));
                 }

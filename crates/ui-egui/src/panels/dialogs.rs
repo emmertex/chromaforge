@@ -4029,7 +4029,10 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         Dialog::VignettingReplace { photo, .. } => crate::panels::edit::replace_vignetting_calibration(app, *photo),
         Dialog::DeleteRejected { recycle, .. } => {
             let r = app.run("library.deleteRejected", json!({"files": if *recycle { "recycle" } else { "keep" }, "confirm": true}));
-            if let Ok(v) = &r {
+            // (moved in the background: the task says how many went when it finishes)
+            if let Ok(v) = &r
+                && v.get("background") != Some(&serde_json::Value::Bool(true))
+            {
                 let n = v["deleted"].as_u64().unwrap_or(0);
                 let text = if *recycle {
                     crate::i18n::tr_format!("{n} rejected photos moved to the trash", n = n)

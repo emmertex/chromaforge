@@ -850,7 +850,8 @@ fn hard_drive_opener(
             .with_published_names(published)
             .with_guard(std::sync::Arc::new(move |p: &std::path::Path| guard.check(p)));
         if let Some(trash) = trash {
-            hd = hd.with_trash(trash);
+            // (the Hard Drive service moves one file at a time)
+            hd = hd.with_trash(std::sync::Arc::new(move |p: &std::path::Path| trash(&[p.to_path_buf()])));
         }
         Ok(Box::new(hd) as Box<dyn lcc_publish::PublishService>)
     }))
