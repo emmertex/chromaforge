@@ -935,7 +935,9 @@ fn export_never_overwrites_an_original() {
 
 /// FX-183: an Original export's stem-named sidecar (`IMG_1.xmp`) never replaces another program's sidecar of that stem
 /// under Overwrite. With `IMG_1.NEF` and its `IMG_1.xmp` in the folder but no `IMG_1.jpg`, the export goes to the next
-/// name; a second Overwrite run replaces that earlier export of its own (file and sidecar both there), not a third name.
+/// name; a second Overwrite run replaces that earlier export of its own (file and sidecar both there), not a third name,
+/// and a file at `IMG_1.jpg` does not make the raw's sidecar replaceable either (it is another file's whether or not the
+/// exported file's own name is taken).
 /// (A sidecar with no file of its stem beside it is still replaced: `explicit_export_paths_follow_the_conflict_policy`.)
 #[test]
 fn an_original_export_never_takes_over_another_programs_sidecar() {
@@ -955,11 +957,15 @@ fn an_original_export_never_takes_over_another_programs_sidecar() {
         assert!(out.join("IMG_1-2.xmp").exists(), "run {run}: the export's own sidecar");
         assert!(!out.join("IMG_1-3.jpg").exists(), "run {run}: Overwrite replaced its own earlier export");
     }
-    // a pair this export left (file and sidecar both there) is Overwrite's to replace, as before
-    std::fs::write(out.join("IMG_1.jpg"), b"an earlier export").unwrap();
+    // a file at the export's own name changes nothing: the sidecar is still the raw's, so the name stays taken and the
+    // export goes on replacing its own earlier export at the next one (a file of the same name is no proof the sidecar
+    // beside it is that file's)
+    std::fs::write(out.join("IMG_1.jpg"), b"a file of that name").unwrap();
     let files = disk_batch(&mut s, id, &o, &to).unwrap();
-    assert!(files[0]["path"].as_str().is_some_and(|p| p.ends_with("IMG_1.jpg")), "{files:?}");
-    assert_eq!(std::fs::read(out.join("IMG_1.jpg")).unwrap(), original);
+    assert!(files[0]["path"].as_str().is_some_and(|p| p.ends_with("IMG_1-2.jpg")), "{files:?}");
+    assert_eq!(std::fs::read(out.join("IMG_1.jpg")).unwrap(), b"a file of that name");
+    assert_eq!(std::fs::read(out.join("IMG_1.xmp")).unwrap(), b"another program's edits");
+    assert_eq!(std::fs::read(out.join("IMG_1-2.jpg")).unwrap(), original);
     assert_eq!(std::fs::read(&src).unwrap(), original);
     let _ = std::fs::remove_dir_all(&dir);
 }

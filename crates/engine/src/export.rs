@@ -5208,31 +5208,24 @@ fn write_with(path: &str, bytes: &[u8], durable: bool) -> Result<(), String> {
     if durable { write_atomic(p, bytes) } else { write_atomic_nosync(p, bytes) }.map_err(|e| format!("{path}: {e}"))
 }
 
-/// The sidecar among `files` (an export's main file first) that another file owns: it is there while the file it would
-/// go with isn't, beside another file of that stem (another program's `IMG_1.NEF` and its `IMG_1.xmp`). An earlier
-/// export of this one would not have left it, so replacing files never replaces it (FX-183). A sidecar with no file of
-/// its stem beside it is replaced, as asked (issue #93).
-fn another_files_sidecar<'a>(files: &'a [String], exists: &dyn Fn(&str) -> bool) -> Option<&'a String> {
+/// The sidecar among `files` (an export's main file first) that another file owns: it is there beside another file of
+/// its stem (another program's `IMG_1.NEF` and its `IMG_1.xmp`), whether or not the exported main file's own name is
+/// taken (a camera's `IMG_1.JPG` beside the `IMG_1.NEF` and the `IMG_1.xmp` that is the raw's). An earlier export of
+/// this one would not have left it beside another file of that stem, so replacing files never replaces it (FX-183). A
+/// sidecar with no other file of its stem beside it is replaced, as asked (issue #93), also when the main file is
+/// there: it is the main file's own.
+pub(crate) fn another_files_sidecar<'a>(files: &'a [String], exists: &dyn Fn(&str) -> bool) -> Option<&'a String> {
     let (main, sidecars) = files.split_first()?;
-    if exists(main) {
-        return None;
-    }
     sidecars.iter().find(|p| exists(p)).filter(|_| another_file_of_its_stem(main))
 }
 
-/// Whether the folder of the exported file `main` holds another file of its stem (any case or Unicode form, as
-/// [`TakenNames`] compares; not an `.xmp`): `IMG_1.NEF` beside `IMG_1.jpg`. A folder that can't be listed (not a local
-/// one) answers no.
+/// Whether the folder of the exported file `main` holds another file of its stem (compared as the volume compares names,
+/// [`crate::sidecar_owner::fold`]; the rule the rename planner asks too, [`crate::sidecar_owner::stem_user_beside`]):
+/// `IMG_1.NEF` beside `IMG_1.jpg`. A folder that can't be listed (not a local one) answers no.
 fn another_file_of_its_stem(main: &str) -> bool {
-    let (folder, stem, _) = split_file_name(main);
-    let own = &main[folder.len()..];
-    let Ok(listing) = std::fs::read_dir(if folder.is_empty() { "." } else { folder }) else { return false };
-    let (stem, own) = (TakenNames::key(stem), TakenNames::key(own));
-    listing.flatten().any(|e| {
-        let name = e.file_name().to_string_lossy().to_string();
-        let (_, their_stem, ext) = split_file_name(&name);
-        TakenNames::key(their_stem) == stem && TakenNames::key(&name) != own && !ext.is_some_and(|x| x.eq_ignore_ascii_case("xmp"))
-    })
+    let (folder, _, _) = split_file_name(main);
+    let Some(names) = crate::sidecar_owner::list(std::path::Path::new(if folder.is_empty() { "." } else { folder })) else { return false };
+    crate::sidecar_owner::stem_user_beside(&main[folder.len()..], &names).is_some()
 }
 
 /// The path of the sidecar with extension `ext` of the exported file `main`.
@@ -5933,12 +5926,10 @@ impl TakenNames {
         self.0.extend(paths.into_iter().map(|p| Self::key(&p)));
     }
 
-    /// `path` case-folded and composed (NFC), as a case- and normalisation-insensitive volume compares it. Lower, upper,
-    /// lower gives the full fold such a volume uses (`ß` and `ẞ` are `ss`, a final sigma is a sigma, a long s an s),
-    /// which lower-casing alone does not. The one way export compares file names.
+    /// `path` folded as a case- and normalisation-insensitive volume compares it ([`crate::sidecar_owner::fold`], the one
+    /// way the engine compares file names: export, rename planning and the sidecar owner rule all use it).
     fn key(path: &str) -> String {
-        use unicode_normalization::UnicodeNormalization;
-        path.nfd().flat_map(char::to_lowercase).flat_map(char::to_uppercase).flat_map(char::to_lowercase).nfc().collect()
+        crate::sidecar_owner::fold(path)
     }
 }
 

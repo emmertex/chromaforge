@@ -970,9 +970,10 @@ fn is_respelling(fs: &dyn MoveFs, from: &Path, to: &Path) -> bool {
     from != to && folded_path(&from.to_string_lossy()) == folded_path(&to.to_string_lossy()) && fs.exists(to) && fs.same_file(from, to)
 }
 
-/// Windows accepts both separators; spelling differences must not hide file identity.
+/// `path` folded as every name comparison in the engine folds ([`crate::sidecar_owner::fold`]: letter case and Unicode
+/// form); Windows accepts both separators, so those are one too. A spelling difference must not hide file identity.
 fn folded_path(path: &str) -> String {
-    if cfg!(windows) { path.replace('\\', "/").to_lowercase() } else { path.to_lowercase() }
+    crate::sidecar_owner::fold(&if cfg!(windows) { path.replace('\\', "/") } else { path.to_string() })
 }
 
 /// Rename `a` to `b` without ever replacing a file; a change of letter case only goes through a

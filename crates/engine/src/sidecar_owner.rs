@@ -1,7 +1,8 @@
 //! Which XMP sidecar in a folder is whose: the one rule Import → Move, photo renames and Delete from
 //! Disk decide by, from the folder's listing (issue #1588, entry 1; Andrew's decision 2026-12-11).
 //!
-//! - **Names match ignoring letter case** (`img_1.xmp` is `IMG_1.PNG`'s), except that a spelling
+//! - **Names match as a volume that ignores letter case and Unicode form compares them** ([`fold`]: `img_1.xmp` is
+//!   `IMG_1.PNG`'s, a decomposed `é` is a composed one), except that a spelling
 //!   that is exactly another file's in the folder is that file's (a case-sensitive volume holding
 //!   `IMG_1.JPG` and `img_1.jpg` gives `img_1.jpg.xmp` to `img_1.jpg`).
 //! - **`<file>.xmp`** (`IMG_1.CR3.xmp`) belongs to that file alone.
@@ -13,6 +14,16 @@
 //!   unshared.
 
 use std::path::{Path, PathBuf};
+
+/// `name` folded as a volume that ignores letter case and Unicode form compares names (APFS, HFS+, NTFS, exFAT and SMB
+/// shares all do): decomposed, lower-cased, upper-cased and lower-cased again (the full fold such a volume uses: `ß` and
+/// `ẞ` are `ss`, a final sigma is a sigma, a long s an s, which lower-casing alone does not), and composed. The one way
+/// any code in the engine decides that two file names are one name: the export placer's taken names
+/// ([`crate::export::TakenNames`]), the rename planner's claims and this module's owner rule all compare through it.
+pub(crate) fn fold(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.nfd().flat_map(char::to_lowercase).flat_map(char::to_uppercase).flat_map(char::to_lowercase).nfc().collect()
+}
 
 /// A file name's stem and extension (`IMG_1`, `CR3`); a name with no dot is all stem.
 fn split(name: &str) -> (&str, &str) {
@@ -32,17 +43,18 @@ fn rank(name: &str) -> (bool, String, &str) {
     (!crate::import::is_raw_pair_name(name), name.to_lowercase(), name)
 }
 
-/// The photo files of a folder listing (`names`) that share `stem` (compared without case).
+/// The photo files of a folder listing (`names`) that share `stem` (compared as [`fold`] compares). The one test of "a
+/// file beside this stem's sidecar": [`stem_user`] and [`stem_user_beside`] are both this.
 fn sharing<'a>(stem: &str, names: &'a [String]) -> impl Iterator<Item = &'a str> {
-    let stem = stem.to_lowercase();
-    names.iter().map(String::as_str).filter(move |n| !is_xmp(n) && crate::import::is_supported(Path::new(n)) && split(n).0.to_lowercase() == stem)
+    let stem = fold(stem);
+    names.iter().map(String::as_str).filter(move |n| !is_xmp(n) && crate::import::is_supported(Path::new(n)) && fold(split(n).0) == stem)
 }
 
 /// Whether listed entry `n` is the file `name` names: the same spelling, or the same letters in another case while
 /// the listing doesn't hold `name`'s own spelling (one file answering to two spellings on a case-insensitive volume;
 /// a case-sensitive folder holding `IMG.JPG` and `img.jpg` lists both, and they are two files).
 fn is_entry_of(n: &str, name: &str, names: &[String]) -> bool {
-    n == name || (n.to_lowercase() == name.to_lowercase() && !names.iter().any(|m| m == name))
+    n == name || (fold(n) == fold(name) && !names.iter().any(|m| m == name))
 }
 
 /// Whether `name` (a photo file of the folder listed as `names`) owns its stem's sidecar.
@@ -58,14 +70,21 @@ pub(crate) fn stem_user<'a>(sidecar: &str, names: &'a [String], leaving: &[&str]
     sharing(split(sidecar).0, names).find(|n| !leaving.contains(n))
 }
 
+/// A photo file in the listing `names` that shares the stem of `file` (a photo file of that folder, or one about to be
+/// written there) and is not `file` itself ([`is_entry_of`]): another file that stem's sidecar may be the owner of
+/// (`IMG_1.NEF` for an export named `IMG_1.jpg`). The export placer asks this before it replaces a sidecar.
+pub(crate) fn stem_user_beside<'a>(file: &str, names: &'a [String]) -> Option<&'a str> {
+    sharing(split(file).0, names).find(|n| !is_entry_of(n, file, names))
+}
+
 /// The sidecars among `names` (one folder's listing) that are `name`'s: `(sidecar, named after the stem)`.
 /// `<file>.xmp` always; `<stem>.xmp` only when `name` owns it ([`owns_stem`]) or `with_shared_stem`.
 pub(crate) fn sidecars_of<'a>(name: &str, names: &'a [String], with_shared_stem: bool) -> Vec<(&'a str, bool)> {
     // the photo as the folder lists it (a catalog path may spell it in another case on a case-insensitive volume)
     let name = names.iter().map(String::as_str).find(|n| !is_xmp(n) && is_entry_of(n, name, names)).unwrap_or(name);
     let (stem, ext) = split(name);
-    let lower = name.to_lowercase();
-    let stem_lower = stem.to_lowercase();
+    let lower = fold(name);
+    let stem_lower = fold(stem);
     // a spelling that is exactly another photo file's, or its stem's, is that file's
     let others: Vec<&str> = names.iter().map(String::as_str).filter(|n| !is_entry_of(n, name, names) && !is_xmp(n)).collect();
     let owns = with_shared_stem || owns_stem(name, names);
@@ -78,12 +97,12 @@ pub(crate) fn sidecars_of<'a>(name: &str, names: &'a [String], with_shared_stem:
             let base = split(n).0;
             let (b_stem, b_ext) = split(base);
             // `IMG_1.cr3.xmp` names `IMG_1.CR3` too: some apps lower-case the photo's extension
-            let whole = base.to_lowercase() == lower || (!ext.is_empty() && b_stem.to_lowercase() == stem_lower && b_ext.eq_ignore_ascii_case(ext));
+            let whole = fold(base) == lower || (!ext.is_empty() && fold(b_stem) == stem_lower && b_ext.eq_ignore_ascii_case(ext));
             if whole {
                 let theirs = base != name && others.contains(&base);
                 return (!theirs).then_some((n, false));
             }
-            if base.to_lowercase() == stem_lower && owns {
+            if fold(base) == stem_lower && owns {
                 let theirs = base != stem && others.iter().any(|o| split(o).0 == base);
                 return (!theirs).then_some((n, true));
             }

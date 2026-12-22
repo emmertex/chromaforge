@@ -323,6 +323,49 @@ fn an_export_restores_only_an_original_that_is_missing() {
     assert!(std::fs::read(&src).unwrap().starts_with(&[0xff, 0xd8]));
 }
 
+/// A camera's `IMG_1.jpg` beside its raw `IMG_1.NEF` and the raw's `IMG_1.xmp`, and an Overwrite export named `IMG_1.jpg`:
+/// the main name is taken, but the sidecar is the raw's and is no more replaced for that, by either writer. The batch
+/// takes the next free name; a save to the one path says why not. The same names with no raw beside them are an earlier
+/// export of this photo, which an Overwrite export replaces, sidecar and all.
+#[test]
+fn a_taken_main_name_does_not_make_a_raws_sidecar_replaceable() {
+    let (mut s, id, dir, _) = library("foreign-sidecar-taken-main");
+    let o = ExportOptions { format: ExportFormat::Original, naming: "IMG_1".into(), conflict: Conflict::Overwrite, ..Default::default() };
+    let layout = |out: &std::path::Path, raw: bool| {
+        std::fs::create_dir_all(out).unwrap();
+        std::fs::write(out.join("IMG_1.jpg"), b"their jpeg").unwrap();
+        std::fs::write(out.join("IMG_1.xmp"), b"their edits").unwrap();
+        if raw {
+            std::fs::write(out.join("IMG_1.NEF"), b"their raw").unwrap();
+        }
+    };
+    let exists = |p: &str| std::path::Path::new(p).exists();
+    // the raw's sidecar: the batch
+    let out = dir.join("batch");
+    layout(&out, true);
+    let to = Destination::on_disk(out.to_string_lossy().into(), None);
+    let done = export_batch_outcome(&mut s, &[id], &o, &to, &mut write_file, &exists).unwrap();
+    assert!(done.files[0]["path"].as_str().is_some_and(|p| p.ends_with("IMG_1-2.jpg")), "{:?}", done.files);
+    assert_eq!(std::fs::read(out.join("IMG_1.xmp")).unwrap(), b"their edits");
+    assert_eq!(std::fs::read(out.join("IMG_1.jpg")).unwrap(), b"their jpeg");
+    // the raw's sidecar: one path
+    let out = dir.join("save");
+    layout(&out, true);
+    let e = export_photo(&mut s, id, &o, 1).unwrap();
+    let err = e.save(&out.join("IMG_1.jpg").to_string_lossy(), &s.original_guard()).unwrap_err();
+    assert!(err.contains("IMG_1.xmp") && err.contains("choose another file name"), "{err}");
+    assert_eq!(std::fs::read(out.join("IMG_1.xmp")).unwrap(), b"their edits");
+    assert_eq!(std::fs::read(out.join("IMG_1.jpg")).unwrap(), b"their jpeg");
+    // no raw beside them: an earlier export of this photo, replaced as asked
+    let out = dir.join("again");
+    layout(&out, false);
+    let to = Destination::on_disk(out.to_string_lossy().into(), None);
+    let done = export_batch_outcome(&mut s, &[id], &o, &to, &mut write_file, &exists).unwrap();
+    assert!(done.files[0]["path"].as_str().is_some_and(|p| p.ends_with("IMG_1.jpg")), "{:?}", done.files);
+    assert_ne!(std::fs::read(out.join("IMG_1.xmp")).unwrap(), b"their edits", "the earlier export's sidecar is replaced");
+    assert_eq!(names(&out), ["IMG_1.jpg", "IMG_1.xmp"]);
+}
+
 /// The one helper that makes a written file's folder: a missing folder (and its missing parents) is made, an existing one
 /// is left with what is in it, a file where a folder should be is an error naming it, and a path with no folder part
 /// (a bare name, the root) needs none and is no error.

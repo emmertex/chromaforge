@@ -344,6 +344,51 @@ fn a_name_with_another_files_sidecar_is_taken() {
     assert_eq!(one(&[full[0], full[1], ("/p/b.jpg.xmp", "stray")]), "b-1.jpg");
 }
 
+/// Whose a stem sidecar is, asked of the two places that must say it alike: the export placer (an Overwrite export never
+/// replaces a sidecar that another file's) and the rename planner (a photo is renamed to a name that another file's
+/// sidecar is at only when it joins that file, as a raw's JPEG does). One folder, the files in every spelling a volume
+/// that ignores letter case and Unicode form takes for one: both answer the same.
+#[test]
+fn the_export_placer_and_the_rename_planner_agree_whose_a_sidecar_is() {
+    use crate::sidecar_owner::fold;
+    // (what is in the folder, the stem the photo is exported or renamed to, another file's sidecar is at it)
+    let layouts: [(&[&str], &str, bool); 9] = [
+        (&["IMG_1.NEF", "IMG_1.xmp"], "IMG_1", true),
+        (&["img_1.nef", "IMG_1.xmp"], "IMG_1", true),
+        (&["IMG_1.NEF", "img_1.XMP"], "IMG_1", true),
+        // a decomposed \u{e9} in the raw's name, a composed one in the target's
+        (&["cafe\u{301}.NEF", "caf\u{e9}.xmp"], "caf\u{e9}", true),
+        (&["caf\u{e9}.NEF", "cafe\u{301}.xmp"], "caf\u{e9}", true),
+        (&["STRASSE.NEF", "stra\u{df}e.xmp"], "stra\u{df}e", true),
+        // a sidecar nothing is beside, or only something that is not a photo
+        (&["IMG_1.xmp"], "IMG_1", false),
+        (&["IMG_1.XMP"], "IMG_1", false),
+        (&["IMG_1.txt", "IMG_1.xmp"], "IMG_1", false),
+    ];
+    for (n, (files, stem, owned)) in layouts.into_iter().enumerate() {
+        let dir = crate::tests_xmp::temp_dir(&format!("whose-sidecar-{n}"));
+        for f in files {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let photo = dir.join("a.jpg");
+        std::fs::write(&photo, b"x").unwrap();
+        let folder = dir.to_string_lossy().to_string();
+        // a volume that ignores letter case and Unicode form answers for any spelling of a name that is there
+        let listed: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| fold(&e.unwrap().file_name().to_string_lossy())).collect();
+        let exists = |p: &str| Path::new(p).file_name().is_some_and(|f| listed.contains(&fold(&f.to_string_lossy())));
+        // the export placer: the photo's file is free, its sidecar is at the name
+        let main = dir.join(format!("{stem}.jpg")).to_string_lossy().to_string();
+        let sidecar = dir.join(format!("{stem}.xmp")).to_string_lossy().to_string();
+        let files = [main, sidecar];
+        let refused = crate::export::another_files_sidecar(&files, &exists).is_some();
+        // the rename planner: the photo takes the name when the sidecar is a file's it joins, and is numbered when it is not
+        let plans = plan_rename_photos(&[std::sync::Arc::new(record(1, &photo.to_string_lossy(), None))], stem, 1, &exists);
+        let joins = plans[0].to == format!("{stem}.jpg");
+        assert_eq!(refused, owned, "{files:?} beside {folder}: the export placer");
+        assert_eq!(joins, owned, "{files:?} beside {folder}: the rename planner ({})", plans[0].to);
+    }
+}
+
 /// Two photos of a batch can't take different packets to one sidecar name, and a pair is numbered
 /// as one when either file or a sidecar of either is in the way.
 #[test]
