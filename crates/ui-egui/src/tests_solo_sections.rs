@@ -14,7 +14,7 @@ fn edit_open() -> Headless {
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.app.ui.right = crate::state::RightPanel::Edit;
-    h.app.ui.open_sections = vec!["light".into()];
+    h.app.ui.only_sections_open(&["light"]);
     h.step();
     h.step();
     h

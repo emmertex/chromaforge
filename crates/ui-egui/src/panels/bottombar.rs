@@ -61,7 +61,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                         for &(id, icon, mode, name) in VIEW_MODES {
                             let command = format!("view.{id}");
                             if command_button(app, ui, id, icon, vec2(32.0, 32.0), app.ui.view == mode, name, &command).clicked() {
-                                let _ = app.run(&command, json!({}));
+                                app.run_reported(ui.ctx(), &command, json!({}));
                             }
                         }
                         ui.add_space(10.0);
@@ -82,7 +82,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                             )
                             .clicked()
                         {
-                            let _ = app.run("tool.painter", json!({}));
+                            app.run_reported(ui.ctx(), "tool.painter", json!({}));
                         }
                         if library_grid && left_rect.width() >= 520.0 {
                             ui.add_space(6.0);
@@ -105,7 +105,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                         egui::Popup::menu(&more).show(|ui| {
                             for &(id, _, mode, label) in VIEW_MODES {
                                 if ui.pick_label(app.ui.view == mode, crate::i18n::tr(label)).clicked() {
-                                    let _ = app.run(&format!("view.{id}"), json!({}));
+                                    app.run_reported(ui.ctx(), &format!("view.{id}"), json!({}));
                                     ui.close();
                                 }
                             }
@@ -191,7 +191,7 @@ fn centre(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) {
     if let Some(r) = crate::rating::Rating::new("bottom", rating).show(&mut pill_ui) {
         let mut params = json!({"rating": r});
         crate::panels::compare::target_active(app, &mut params);
-        let _ = app.run("photo.rate", params);
+        app.run_reported(ui.ctx(), "photo.rate", params);
     }
     pill_ui.add_space(6.0);
     let flag = active.as_ref().map(|p| p.flag).unwrap_or_default();
@@ -220,7 +220,7 @@ fn centre(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) {
         if resp.clicked() {
             let mut params = json!({"flag": match f { Flag::Pick => "pick", Flag::Reject => "reject", Flag::None => "none" }});
             crate::panels::compare::target_active(app, &mut params);
-            let _ = app.run("photo.flag", params);
+            app.run_reported(ui.ctx(), "photo.flag", params);
         }
     }
     if labels {
@@ -245,7 +245,7 @@ fn centre(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) {
             if resp.clicked() {
                 let mut params = json!({"label": if current == Some(l) { "none" } else { key }});
                 crate::panels::compare::target_active(app, &mut params);
-                let _ = app.run("photo.label", params);
+                app.run_reported(ui.ctx(), "photo.label", params);
             }
         }
     }
@@ -259,9 +259,7 @@ fn centre(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) {
     ui.painter().rect_filled(copy_r, t.radius(15.0), if cresp.hovered() { t.hover } else { t.canvas });
     ui.painter().text(copy_r.center(), Align2::CENTER_CENTER, label, t.font(13.0), if active.is_some() { t.text_label } else { t.text_disabled });
     if cresp.clicked() && active.is_some() {
-        let _ = if has_clip { app.run("develop.paste", json!({})) } else { app.run("develop.copy", json!({})) };
-        let msg = if has_clip { "Settings pasted" } else { "Edit settings copied" };
-        app.toast(ui.ctx(), crate::i18n::tr(msg));
+        copy_or_paste_settings(app, ui.ctx(), has_clip);
     }
     let gear_r = Rect::from_min_size(pos2(copy_r.right() + 4.0, pill.top()), vec2(30.0, 30.0));
     let gresp = ui.interact(gear_r, egui::Id::new("copy-gear"), Sense::click());
@@ -270,11 +268,20 @@ fn centre(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, from: f32, to: f32) {
     ui.painter().rect_filled(gear_r, t.radius(15.0), if gresp.hovered() { t.hover } else { t.canvas });
     paint(ui.painter(), gear_r.shrink(7.0), Icon::Gear, t.icon);
     if gresp.clicked() {
-        let _ = app.run("dialog.copySettings", json!({}));
+        app.run_reported(ui.ctx(), "dialog.copySettings", json!({}));
     }
 }
 
 /// A window too narrow for the zoom control beside the view buttons: it is in the overflow menu then.
+/// The key beside the rating pill (both looks): Copy Edit Settings, or Paste when the session holds a copy. The note that it
+/// was done is shown only when it was: a refused copy or paste says why and claims nothing.
+pub(crate) fn copy_or_paste_settings(app: &mut LccApp, ctx: &egui::Context, has_clip: bool) {
+    let (command, done) = if has_clip { ("develop.paste", "Settings pasted") } else { ("develop.copy", "Edit settings copied") };
+    if app.run_reported(ctx, command, json!({})).is_some() {
+        app.toast(ctx, crate::i18n::tr(done));
+    }
+}
+
 fn narrow_zoom(full: Rect) -> bool {
     full.width() < 360.0
 }
@@ -294,10 +301,8 @@ fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, labelled: bool) -
     if footer_switch_shown(app, child.ctx()) && full.width() >= 360.0 {
         let on = app.session.auto_sync;
         label_drawn = labelled;
-        if auto_sync_switch(&mut child, &t, on, labelled).clicked()
-            && let Err(e) = app.run("develop.autoSync", json!({"on": !on}))
-        {
-            app.toast_error(child.ctx(), e);
+        if auto_sync_switch(&mut child, &t, on, labelled).clicked() {
+            app.run_reported(child.ctx(), "develop.autoSync", json!({"on": !on}));
         }
         child.add_space(10.0);
         let (sep, _) = child.allocate_exact_size(vec2(1.0, 22.0), Sense::hover());
@@ -317,7 +322,7 @@ fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, labelled: bool) -
         )
         .clicked()
     {
-        let _ = app.run("view.autoAdvance", json!({}));
+        app.run_reported(ui.ctx(), "view.autoAdvance", json!({}));
     }
     if app.ui.view == ViewMode::Survey {
         survey_film_slider(app, &mut child, &t);
@@ -334,16 +339,16 @@ fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, labelled: bool) -
         )
         .clicked()
         {
-            let _ = app.run("view.beforeAfter", json!({}));
+            app.run_reported(ui.ctx(), "view.beforeAfter", json!({}));
         }
         if app.ui.view == ViewMode::Detail
             && command_button(app, &mut child, "faceBoxes", Icon::FaceBox, vec2(30.0, 30.0), app.ui.face_boxes, "Face boxes", "view.faceBoxes")
                 .clicked()
         {
-            let _ = app.run("view.faceBoxes", json!({}));
+            app.run_reported(ui.ctx(), "view.faceBoxes", json!({}));
         }
         if command_button(app, &mut child, "filmstrip", Icon::Filmstrip, vec2(30.0, 30.0), app.ui.filmstrip, "Filmstrip", "panel.bottom").clicked() {
-            let _ = app.run("panel.bottom", json!({}));
+            app.run_reported(ui.ctx(), "panel.bottom", json!({}));
         }
         child.add_space(10.0);
         // in a narrow window the control moves into the overflow menu (`zoom_control::overflow_menu`)
@@ -364,7 +369,7 @@ fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, labelled: bool) -
                 ("rotateLeft", Icon::RotateLeft, "Rotate Left", "photo.rotateLeft"),
             ] {
                 if command_button(app, &mut child, id, icon, vec2(26.0, 26.0), false, tip, command).clicked() {
-                    let _ = app.run(command, json!({}));
+                    app.run_reported(ui.ctx(), command, json!({}));
                 }
             }
         }
@@ -460,7 +465,7 @@ fn thumb_slider(app: &mut LccApp, child: &mut egui::Ui, t: &Tokens) {
 pub(super) fn click_zoom_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     for pct in crate::state::CLICK_ZOOMS {
         if ui.pick_label(app.ui.click_zoom_whole == pct, format!("{pct}%")).clicked() {
-            let _ = app.run("view.clickZoom", json!({"ratio": pct / 100}));
+            app.run_reported(ui.ctx(), "view.clickZoom", json!({"ratio": pct / 100}));
         }
     }
 }
@@ -482,32 +487,32 @@ pub(super) fn sort_menu(app: &mut LccApp, ui: &mut egui::Ui) {
         ("AI Aesthetic", AiAesthetic, "aiAesthetic"),
     ] {
         if ui.pick_label(cur.key == key, crate::i18n::tr(label)).clicked() {
-            let _ = app.run("library.sort", json!({"key": k}));
+            app.run_reported(ui.ctx(), "library.sort", json!({"key": k}));
         }
     }
     let can_custom = crate::panels::grid::custom_order_source(app).is_some();
     ui.add_enabled_ui(can_custom, |ui| {
         if ui.pick_label(cur.key == Custom && can_custom, crate::i18n::tr("Custom Order")).clicked() {
-            let _ = app.run("library.sort", json!({"key": "custom"}));
+            app.run_reported(ui.ctx(), "library.sort", json!({"key": "custom"}));
         }
     });
     if cur.key == Random && ui.button(crate::i18n::tr("Reshuffle")).clicked() {
-        let _ = app.run("library.shuffle", json!({}));
+        app.run_reported(ui.ctx(), "library.shuffle", json!({}));
     }
     if app.session.hold_view {
         let r = ui.button(crate::i18n::tr("Refresh View"));
         crate::widgets::register(ui.ctx(), "button:refreshView", r.rect);
         if r.clicked() {
-            let _ = app.run("library.refresh", json!({}));
+            app.run_reported(ui.ctx(), "library.refresh", json!({}));
         }
     }
     ui.separator();
     ui.add_enabled_ui(cur.key != Random, |ui| {
         if ui.pick_label(cur.key != Random && cur.ascending, crate::i18n::tr("Ascending")).clicked() {
-            let _ = app.run("library.sort", json!({"ascending": true}));
+            app.run_reported(ui.ctx(), "library.sort", json!({"ascending": true}));
         }
         if ui.pick_label(cur.key != Random && !cur.ascending, crate::i18n::tr("Descending")).clicked() {
-            let _ = app.run("library.sort", json!({"ascending": false}));
+            app.run_reported(ui.ctx(), "library.sort", json!({"ascending": false}));
         }
     });
     ui.separator();
@@ -520,7 +525,7 @@ pub(super) fn sort_menu(app: &mut LccApp, ui: &mut egui::Ui) {
         ("None", GroupBy::None, "none"),
     ] {
         if ui.pick_label(cur.group == g, crate::i18n::tr(label)).clicked() {
-            let _ = app.run("library.sort", json!({"group": k}));
+            app.run_reported(ui.ctx(), "library.sort", json!({"group": k}));
         }
     }
 }

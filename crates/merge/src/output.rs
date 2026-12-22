@@ -16,6 +16,7 @@ use lcc_color::{D50, D65, Mat3, bradford};
 use lcc_geom::Orientation;
 use lcc_meta::Metadata;
 use lcc_raster::Rgb32f;
+use lcc_raw::linear_source::MergeMarker;
 use lcc_raw::profile::PictureFraming;
 use lcc_raw::{BlackLevel, ColorData, DngCompression, DngWriteOptions, Opcode, OpcodeLists, RawData, RawFormat, RawImage, Rect};
 use rayon::prelude::*;
@@ -87,6 +88,22 @@ pub fn write_linear_dng(
     lens: &[Opcode],
     unread_opcodes: usize,
 ) -> Result<Vec<u8>> {
+    write_photo_merge_dng(img, color, orientation, metadata, baseline_exposure, samples, lens, unread_opcodes, None)
+}
+
+/// [`write_linear_dng`] with a Photo Merge result's `marker` in its XMP: what merge it is, for readers that need its noise's
+/// structure ([`lcc_raw::linear_source`]).
+pub fn write_photo_merge_dng(
+    img: &Rgb32f,
+    color: &FrameColor,
+    orientation: Orientation,
+    metadata: &Metadata,
+    baseline_exposure: f64,
+    samples: DngSamples,
+    lens: &[Opcode],
+    unread_opcodes: usize,
+    marker: Option<&MergeMarker>,
+) -> Result<Vec<u8>> {
     let (w, h) = (img.width, img.height);
     if w == 0 || h == 0 {
         return Err(MergeError::Output("empty image".into()));
@@ -136,7 +153,8 @@ pub fn write_linear_dng(
         lens_metadata: Default::default(),
     };
     let compression = DngCompression::Deflate { tile: 256, half: samples == DngSamples::Half };
-    lcc_raw::write_dng(&raw, &DngWriteOptions { compression, ..Default::default() }).map_err(MergeError::from_dng_write)
+    let xmp = marker.map(|m| m.add_to_packet(&lcc_meta::write_xmp(&raw.metadata, None)));
+    lcc_raw::write_dng(&raw, &DngWriteOptions { compression, xmp, ..Default::default() }).map_err(MergeError::from_dng_write)
 }
 
 #[cfg(test)]

@@ -289,7 +289,7 @@ fn updates_json(p: &lcc_plugins::Installed, features: &[String]) -> Value {
     v
 }
 
-fn list(_: &mut Session, _: &Value) -> Result<Value> {
+fn list(s: &mut Session, _: &Value) -> Result<Value> {
     let mut listing = with_manager(|m| {
         let mut plugins: Vec<Value> = m
             .list()
@@ -345,6 +345,18 @@ fn list(_: &mut Session, _: &Value) -> Result<Value> {
         let skipped = m.skipped.iter().filter(|p| !filter_files.contains(&p.display().to_string())).count();
         Ok(json!({"dir": m.dir(), "host": host, "plugins": plugins, "failed": failed, "skipped": skipped}))
     })?;
+    // each declared program: is it installed here (left out while the desktop is still looking)
+    if let Some(rows) = listing["plugins"].as_array_mut() {
+        for p in rows.iter_mut() {
+            let decls = p["requested"]["programs"].as_array().cloned().unwrap_or_default();
+            for r in p["requests"].as_array_mut().into_iter().flatten().filter(|r| r["group"] == "programs") {
+                let Some(decl) = decls.iter().find(|d| d["id"] == r["value"]) else { continue };
+                if let Some(found) = find_program(s, decl) {
+                    r["installed"] = json!(!found.is_empty());
+                }
+            }
+        }
+    }
     // the index and the marketplace's store are read with the manager's lock released
     if let Some(rows) = listing["plugins"].as_array_mut() {
         super::marketplace::annotate_updates(rows);
@@ -2652,7 +2664,7 @@ pub(crate) fn sync_fields_with(s: &mut Session, write_sidecars: bool) -> usize {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "plugin.list", "Plug-ins", [], None, "{} → {dir, host: {abi, features}, plugins: [{id, name, version, requires, enabled, requested, granted, requests: [{group, value?: host, folder or program id, write?: (fs), state: allowed|denied|never|refused, deniedOn?: YYYY-MM-DD, reason?: why a folder can't be granted}, then each server certificate the user trusted for it: {group: certificate, value: \"<host> <fingerprint>\", host, fingerprint, state: allowed}, and each SSH host key: {group: hostKey, value: \"<host>:<port> SHA256:…\", host, port, fingerprint, state: allowed}], commands, hooks, publish, about: {homepage?, repository?, changelog?, license?, issues?: the GitHub repository's issues page}, moduleHash: sha256 of the module, settingsRevision: changes when a setting does, signer: the fingerprint of the author key pinned for it | null (unsigned), previousVersion: the version plugin.rollback goes back to | null, updates: {auto: automatic updates are on, available: it has an update feed, reason: why not | null, source: feed | index | null (where its update comes from: its feed when it has one, else the marketplace), checkedAt?, checkedAgo?, error?: why the last feed check failed, offer: {version, source, url?, sha256?, requires?, permissions?, changelog, notes, adds: permission groups it adds, missing: host features this version lacks} | null, waiting: {version, why} | null: an update the automatic pass left for the user}, background: [{kind: watch, id, path, recursive, patterns, state} | {kind: timer, id, everySeconds, state}]: the folders it watches and timers it runs, state active or why not (disabled, noHook, notGranted), plugin.stopBackground stops one}], failed: [{file, error, id?: to remove it with plugin.uninstall, missing?: features this version lacks, fileMissing?: true when its entry has no module file (file is where it belongs; nothing is loaded, calls fail naming it), granted?: what that entry had been granted}], skipped: modules in the folder past the most it loads (256 plug-ins counting every module, 1,000 pixel filters), not looked at}", always, list),
+        cmd!(query "plugin.list", "Plug-ins", [], None, "{} → {dir, host: {abi, features}, plugins: [{id, name, version, requires, enabled, requested, granted, requests: [{group, value?: host, folder or program id, write?: (fs), state: allowed|denied|never|refused, deniedOn?: YYYY-MM-DD, reason?: why a folder can't be granted, exists?: (fs) the folder is there, installed?: (programs) it is installed here, absent while the desktop is still looking}, then each server certificate the user trusted for it: {group: certificate, value: \"<host> <fingerprint>\", host, fingerprint, state: allowed}, and each SSH host key: {group: hostKey, value: \"<host>:<port> SHA256:…\", host, port, fingerprint, state: allowed}], commands, hooks, publish, about: {homepage?, repository?, changelog?, license?, issues?: the GitHub repository's issues page}, moduleHash: sha256 of the module, settingsRevision: changes when a setting does, signer: the fingerprint of the author key pinned for it | null (unsigned), previousVersion: the version plugin.rollback goes back to | null, updates: {auto: automatic updates are on, available: it has an update feed, reason: why not | null, source: feed | index | null (where its update comes from: its feed when it has one, else the marketplace), checkedAt?, checkedAgo?, error?: why the last feed check failed, offer: {version, source, url?, sha256?, requires?, permissions?, changelog, notes, adds: permission groups it adds, missing: host features this version lacks} | null, waiting: {version, why} | null: an update the automatic pass left for the user}, background: [{kind: watch, id, path, recursive, patterns, state} | {kind: timer, id, everySeconds, state}]: the folders it watches and timers it runs, state active or why not (disabled, noHook, notGranted), plugin.stopBackground stops one}], failed: [{file, error, id?: to remove it with plugin.uninstall, missing?: features this version lacks, fileMissing?: true when its entry has no module file (file is where it belongs; nothing is loaded, calls fail naming it), granted?: what that entry had been granted}], skipped: modules in the folder past the most it loads (256 plug-ins counting every module, 1,000 pixel filters), not looked at}", always, list),
         cmd!(query "plugin.setAutoUpdate", "Update Plug-in Automatically", [], None, "{id, on: bool}: turns automatic updates on or off for one installed plug-in (off by default; pixel filters have none). With it on for any plug-in, the app checks for updates when it starts and once a day while it runs (marketplace.autoUpdate), and installs one by itself only when it is the file its feed or the marketplace names, asks for nothing the installed version didn't (no new permission, host, folder or program), and is signed as the installed version is; anything else waits for the user on the Installed tab (plugin.list → updates.waiting) → {id, autoUpdate}", always, set_auto_update),
         cmd!(query "plugin.inspectFile", "Inspect Plug-in File", [], None, "{path, verify?: false}: reads a .wasm without installing it. A plug-in stamped with its manifest (a photo-plugin.manifest section) is read from the section without running it: source: \"section\", verified: false (the file's claim; install checks it against lcc_manifest). One without a section, or any plug-in with verify: true, is loaded in the sandbox and read through lcc_manifest (a section that differs is an error naming the fields): source: \"export\", verified: true → {manifest, source, verified, installed: {version, granted, same: the installed version and code are this file's (installing it changes nothing), loaded?: false (it needs features this version lacks)} | null, missing: [features this version lacks], versionError: why `version` isn't semver | null, downgrade: older than the installed version (pixel filters too), conflict: why a module of the other kind (plug-in or pixel filter) with this id stops it | null, unknownFields: manifest fields this version doesn't know, by path (they're ignored; installing still goes ahead), dropped: manifest values this version can't use, each with why (`homepage: not an https:// link`; left out, installing still goes ahead)}; manifest.about: {homepage?, repository?, changelog?, license?, issues?}; plugin.install refuses each of these (a downgrade only without allowDowngrade); signature: \"none\" | \"valid\" | \"invalid\" (the author signature, a photo-plugin.signature section; read without running the module; invalid: install refuses it, signatureError says why), signer: the valid signature's key fingerprint | null, signerKey: that key in base64 (what acceptSigner says yes to exactly) | null, pinned: {signer: the fingerprint pinned for the installed plug-in | null (installed unsigned), readable: false when plugins.json's pin can't be read} | null (not installed), matchesPin: installing this file needs no acceptSigner/acceptUnsigned (true when the installed plug-in is unsigned) | null (not installed). A file over the install size limit is refused as install refuses it. The install dialog inspects with verify: true and lists the permissions it may ask for", always, inspect_file),
         cmd!(query "plugin.install", "Install Plug-in", [], None, "{path: .wasm, grant?: {catalog, metadataWrite, network: [hosts], fs: [{path, write}], programs: [entries as plugin.list gives them]}, allowDowngrade?: bool = false, acceptSigner?: the file's signerKey or its fingerprint, acceptUnsigned?: bool = false}: installs or updates. Nothing is granted: a fresh install has no permissions, and the plug-in asks the user for each as it needs it; an update keeps what the user allowed (cut back to what the new version asks for) and what they denied. `grant` may repeat or leave out what the installed version has, never add to it (an error, nothing installed): only the user allows. A module whose code differs from the installed one keeps none of its programs (its log says so). Refused: features in `requires` this version lacks, a `version` that isn't semver, an older version than the installed one unless allowDowngrade (pixel filters too), an id an installed module of the other kind (plug-in or pixel filter) has; an invalid author signature (a photo-plugin.signature section that doesn't hold up). The first signed install pins its signer (plugin.list `signer`); a later file signed by another key, unsigned, or over a pin plugins.json can't read is refused, naming both signers, unless acceptSigner gives that file's signerKey or fingerprint (pins it) or acceptUnsigned: true for an unsigned file (no pin) → plugin", always, install),
@@ -4297,5 +4309,54 @@ pub(crate) mod tests {
             assert!(r.as_ref().is_err_and(|e| e != HOOK_NO_RUN), "attended: {attended}: {:?}", r.map(|r| r.code));
         }
         let _ = std::fs::remove_dir_all(&runs);
+    }
+    /// A desktop that finds no program, and starts none.
+    struct NoPrograms;
+    impl crate::desktop::Desktop for NoPrograms {
+        fn reveal(&self, _: &std::path::Path) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn launch(&self, _: &[String]) -> std::result::Result<(), String> {
+            Ok(())
+        }
+        fn run_and_wait(&self, _: &[String]) -> std::result::Result<bool, String> {
+            Ok(true)
+        }
+        fn find_program(&self, _: &lcc_plugins::ProgramDecl) -> Vec<lcc_plugins::Found> {
+            Vec::new()
+        }
+        fn start_program(
+            &self,
+            _: &lcc_plugins::Found,
+            _: &[String],
+            _: &std::path::Path,
+        ) -> std::result::Result<Box<dyn lcc_plugins::Running>, String> {
+            Err("nothing to start".into())
+        }
+    }
+
+    /// `plugin.list` says, on a program's request, whether it is installed here.
+    #[test]
+    fn plugin_list_says_whether_a_declared_program_is_installed() {
+        let _test_plugins = super::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = turn();
+        let mut s = Session::with_demo();
+        let decl = json!({"programs": [{"id": "conv", "name": "Converter", "linuxExe": "conv", "windowsExe": "conv.exe", "macBundleIds": ["org.example.conv"]}]});
+        manager()
+            .get_or_insert_with(Manager::in_memory)
+            .install_bytes_by_user(&program_module(), Some(serde_json::from_value(decl).unwrap()), false)
+            .unwrap();
+        let installed = |s: &mut Session| {
+            let listed = s.execute("plugin.list", &json!({})).unwrap();
+            let p = listed["plugins"].as_array().unwrap().iter().find(|p| p["id"] == "test.prog").cloned().unwrap();
+            p["requests"].as_array().unwrap().iter().find(|r| r["group"] == "programs").map(|r| r["installed"].clone()).unwrap()
+        };
+        s.desktop = std::sync::Arc::new(NoPrograms);
+        let missing = installed(&mut s);
+        s.desktop = std::sync::Arc::new(crate::desktop::Recorder::default());
+        let present = installed(&mut s);
+        manager().get_or_insert_with(Manager::in_memory).uninstall("test.prog").unwrap();
+        assert_eq!(missing, json!(false), "a program this machine lacks is listed as not installed");
+        assert_eq!(present, json!(true), "and one it has as installed");
     }
 }

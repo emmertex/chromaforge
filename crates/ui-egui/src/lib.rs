@@ -302,6 +302,8 @@ mod tests_duplicates_ui;
 #[cfg(test)]
 mod tests_edit_layout;
 #[cfg(test)]
+mod tests_edit_panels;
+#[cfg(test)]
 mod tests_edit_sections;
 #[cfg(test)]
 mod tests_empty_library;
@@ -1311,6 +1313,9 @@ pub struct LccApp {
     /// The command a large job's question, or a refusal's offer to use the disk, is about: run again with the answer.
     /// Not in the dialog, which is copied every frame and this may name very many photos.
     pub(crate) pending_job: Option<(String, Value)>,
+    /// The pass ([`egui::Context::cumulative_pass_nr`]) in which [`LccApp::report_once`] last told of a failure: a click or a
+    /// drag that runs several commands is one interaction, and tells of its first failure once.
+    reported_pass: Option<u64>,
     /// The camera roll being listed for `file.addCameraRoll` (`camera_roll::poll`).
     pub(crate) pending_camera_roll: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
     /// The watched camera roll's listing in flight (`camera_roll::watch_tick`), apart from
@@ -1823,6 +1828,7 @@ impl LccApp {
             copied: None,
             pending_picks: vec![],
             pending_job: None,
+            reported_pass: None,
             pending_camera_roll: None,
             pending_camera_roll_watch: None,
             camera_roll_watch_at: None,
@@ -2023,9 +2029,44 @@ impl LccApp {
     }
 
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        // (kept only where a yes would run the command again)
-        let again = (menubar::is_print_job(id) || matches!(id, "export.contactSheet" | "print.render")).then(|| params.clone());
+        let again = Self::asked_again(id, &params);
         self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e))
+    }
+
+    /// What a yes to a large job's question runs again (kept only where it would).
+    fn asked_again(id: &str, params: &Value) -> Option<Value> {
+        (menubar::is_print_job(id) || matches!(id, "export.contactSheet" | "print.render")).then(|| params.clone())
+    }
+
+    /// [`LccApp::run`] for what a person did (a click, a drag, a key): the reply when the command worked; when it failed, the
+    /// error as an error toast (one per interaction, see [`LccApp::report_once`]) and `None`. A cancelled command is not a
+    /// failure and says nothing. The one way a panel runs a command whose failure the person has to hear of: a site that used
+    /// to be `let _ = app.run(id, params);` is `app.run_reported(ctx, id, params);`, and one that goes on with the reply
+    /// (`if let Ok(v) = app.run(..)`) is `if let Some(v) = app.run_reported(ctx, ..)`.
+    ///
+    /// Commands that belong together (begin, set and end of an interaction; a step that only makes sense after the one
+    /// before) are [`LccApp::run_sequence_reported`], which stops at the first failure.
+    pub fn run_reported(&mut self, ctx: &egui::Context, id: &str, params: Value) -> Option<Value> {
+        let again = Self::asked_again(id, &params);
+        match self.run_typed(id, params) {
+            Ok(reply) => Some(reply),
+            Err(e) if e.kind == ErrorKind::Cancelled => None,
+            Err(e) => match self.ask_about(id, again, e) {
+                Ok(reply) => Some(reply),
+                Err(message) => self.report_once(ctx, Err::<Value, String>(message)),
+            },
+        }
+    }
+
+    /// Commands that make one change in steps, run in order: the replies when every step worked; at the first failure the
+    /// error is reported (once) and the later steps are not run. (`develop.beginInteraction` … `develop.endInteraction` is
+    /// not one: the end is sent whether or not the middle worked, so it is a [`LccApp::run_reported`] of its own.)
+    pub fn run_sequence_reported(&mut self, ctx: &egui::Context, steps: Vec<(&str, Value)>) -> Option<Vec<Value>> {
+        let mut replies = Vec::with_capacity(steps.len());
+        for (id, params) in steps {
+            replies.push(self.run_reported(ctx, id, params)?);
+        }
+        Some(replies)
     }
 
     /// Names the photos in `params`, so that an answer is about the photos asked about, not whatever is selected
@@ -2792,6 +2833,27 @@ impl LccApp {
     /// A toast for an error the user has to read and act on. For a `Result`, use [`LccApp::report`].
     pub fn toast_error(&mut self, ctx: &egui::Context, text: impl Into<String>) {
         self.toast_as(ctx, ToastKind::Error, text);
+    }
+
+    /// [`LccApp::report`] for the several commands of one interaction: a click or a drag whose first command failed would
+    /// otherwise tell of every other failure it causes too (each a toast of its own, with another wording). The first failure of a
+    /// pass tells; later ones in the same pass are logged only, and the same text again in a later pass (a drag that goes on
+    /// failing) is the toast already there, kept.
+    pub fn report_once<T, E: Into<String>>(&mut self, ctx: &egui::Context, result: Result<T, E>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(e) => {
+                let text: String = e.into();
+                let pass = ctx.cumulative_pass_nr();
+                if self.reported_pass == Some(pass) {
+                    log::info!("also failed in this interaction: {text}");
+                } else {
+                    self.reported_pass = Some(pass);
+                    self.toast_error(ctx, text);
+                }
+                None
+            }
+        }
     }
 
     /// How a command or operation ended, as far as the user must be told: the value when it worked (nothing is
@@ -5291,6 +5353,14 @@ mod tests_display_truth;
 mod tests_docking_acceptance;
 #[cfg(test)]
 mod tests_external_control;
+#[cfg(test)]
+mod tests_fix_edit;
+#[cfg(test)]
+mod tests_fix_foundation;
+#[cfg(test)]
+mod tests_fix_masking;
+#[cfg(test)]
+mod tests_fix_right;
 #[cfg(test)]
 mod tests_grid_empty_click;
 #[cfg(test)]

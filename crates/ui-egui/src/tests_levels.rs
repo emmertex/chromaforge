@@ -106,7 +106,11 @@ fn the_section_is_in_the_modern_dock_tone_card_and_the_tool_profiles() {
     assert!(crate::modern_dock::Group::Tone.sections().iter().any(|(id, _)| *id == "levels"));
     assert!(crate::tool_profiles::GROUPS.iter().any(|(id, _)| *id == "levels"));
     assert_eq!(crate::tool_profiles::group_of("levels.master.black"), Some("levels"));
-    assert!(crate::tool_profiles::sliders_of("levels").count() == 20);
+    // every `levels.` control is in the group and the group holds nothing else (no count to bump when a control is added)
+    let in_group: Vec<&str> = crate::tool_profiles::sliders_of("levels").map(|c| c.id).collect();
+    let named: Vec<&str> = lcc_develop::controls::CONTROLS.iter().map(|c| c.id).filter(|id| id.starts_with("levels.")).collect();
+    assert!(!in_group.is_empty(), "the group has sliders");
+    assert_eq!(in_group, named, "the group's sliders are the levels. controls, in the same order");
 }
 
 #[test]
@@ -130,8 +134,7 @@ fn history_names_the_levels_group() {
     run(&mut h, "develop.levels", json!({"black": 60}));
     let id = h.app.session.active().unwrap();
     assert!(h.app.session.develop_of(id).unwrap().levels.master.black == 60.0);
-    let title = crate::panels::right::group_title(Some("levels"), "Levels", &[]);
-    assert_eq!(title, "Levels");
+    assert_eq!(h.app.session.undo.last().map(|s| s.label.as_str()), Some("Levels"), "the step the History shows is named by the group");
 }
 
 #[test]
@@ -150,7 +153,12 @@ fn reset_brings_the_levels_back() {
 #[test]
 fn the_midtone_dot_and_markers_share_the_plot_width() {
     let h = demo();
-    assert!(has(&h, "levels:outStrip") && has(&h, "levels:strip"));
+    let rect = |id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("{id} is drawn"));
+    let (plot, top, bottom) = (rect("levels:plot"), rect("levels:outStrip"), rect("levels:strip"));
+    for (name, strip) in [("output", top), ("input", bottom)] {
+        assert_eq!((strip.left(), strip.right()), (plot.left(), plot.right()), "the {name} strip spans the plot");
+    }
+    assert!(top.bottom() <= plot.top() + 0.5 && bottom.top() >= plot.bottom() - 0.5, "one above, one below: {top:?} {plot:?} {bottom:?}");
 }
 
 #[test]
@@ -158,7 +166,7 @@ fn settings_saved_by_main_show_and_open_the_levels_section() {
     let saved = json!({"active": "mine", "user": [{"id": "mine", "name": "Mine", "groupsOff": ["detail", "retouch"], "hidden": [], "custom": [], "witchcraft": false}]});
     let mut h = demo();
     h.app.ui.settings.tool_profiles = crate::tool_profiles::ToolProfiles::from_value(&saved);
-    h.app.ui.open_sections = vec!["light".into(), "primaries".into()];
+    h.app.ui.only_sections_open(&["light", "primaries"]);
     assert!(crate::tool_profiles::group_shown(&h.app, "levels"), "a group the profile never heard of is shown");
     let r = h.request("engine.execute", json!({"command": "section.levels"}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -171,7 +179,7 @@ fn settings_saved_by_main_show_and_open_the_levels_section() {
 #[test]
 fn every_section_header_has_its_command() {
     let mut h = demo();
-    h.app.ui.open_sections.clear();
+    h.app.ui.only_sections_open(&[]);
     h.settle(SETTLE);
     let ids: Vec<String> = h.app.widgets.iter().filter_map(|(w, _)| w.strip_prefix("section:").map(str::to_string)).collect();
     assert!(ids.iter().any(|i| i == "levels"), "{ids:?}");

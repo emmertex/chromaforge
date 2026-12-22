@@ -21,6 +21,11 @@ use lcc_video::{AudioBlock, StreamResampler};
 /// the reader's own re-anchoring threshold.
 const TOLERANCE_SECONDS: f64 = 1.0 / 50.0;
 
+/// The longest silence (seconds) a block's time may ask for. A real track's gap is a dropped packet or a lead-in of
+/// moments; a longer one is a corrupt time stamp, and queueing it would hold the sound back for that long (or for
+/// good), so a block that claims one is taken as continuing the track, as a time that is not a number is.
+const MAX_GAP_SECONDS: f64 = 3600.0;
+
 /// What to queue for the device.
 #[derive(Debug, PartialEq)]
 pub enum Piece {
@@ -61,7 +66,7 @@ impl Feeder {
         // where the block belongs on the device's timeline (frames from the playhead); a time that is not
         // a number is taken as continuing the track
         let at = (block.time - self.t) * rate;
-        let at = if at.is_finite() { at.round() as i64 } else { queued };
+        let at = if at.is_finite() && at - (queued as f64) <= MAX_GAP_SECONDS * rate { at.round() as i64 } else { queued };
         // the first block is placed exactly, later ones only past the reader's own rounding
         let tolerance = if self.first { 0 } else { (rate * TOLERANCE_SECONDS) as i64 };
         let diff = at.saturating_sub(queued);
@@ -161,6 +166,18 @@ mod tests {
         let mut f = Feeder::new(2.0, 2, 24_000, 48_000);
         let frames = pcm_frames(&f.feed(&block(1.99, 480)));
         assert!((470..=480).contains(&frames), "{frames}");
+    }
+
+    #[test]
+    fn a_corrupt_time_stamp_does_not_queue_a_silence_of_hours() {
+        let mut f = Feeder::new(0.0, 2, 1000, 1000);
+        // a day ahead of the playhead: taken as continuing the track, so no silence at all
+        assert_eq!(f.feed(&block(86_400.0, 10)), [Piece::Pcm(vec![0.25; 20])]);
+        // an hour is the longest gap that is believed (to the frame), a second more is not
+        let mut f = Feeder::new(0.0, 2, 1000, 1000);
+        assert_eq!(f.feed(&block(3600.0, 10)), [Piece::Silence(3_600_000), Piece::Pcm(vec![0.25; 20])]);
+        let mut f = Feeder::new(0.0, 2, 1000, 1000);
+        assert_eq!(f.feed(&block(3601.0, 10)), [Piece::Pcm(vec![0.25; 20])]);
     }
 
     #[test]

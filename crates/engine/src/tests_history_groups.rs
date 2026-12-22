@@ -133,3 +133,24 @@ fn a_rewrite_is_one_undo_step() {
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(dev(&s).light.exposure, 2.0);
 }
+
+/// Review b64b #117: the panel titles a History group from its section id, so the ids are a published, closed list: each once,
+/// and every section a real step lands on (a section's eye makes a `visibility` group) is in it.
+#[test]
+fn the_history_section_ids_are_listed_once_and_cover_what_steps_land_on() {
+    let ids = crate::history_groups::section_ids();
+    let mut sorted = ids.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), ids.len(), "each id once: {ids:?}");
+    assert!(ids.contains(&"visibility") && ids.contains(&"basic") && ids.contains(&"pluginFilters"), "{ids:?}");
+
+    let mut s = Session::with_demo();
+    let before = dev(&s);
+    s.execute("develop.sectionEnabled", &json!({"section": "curve", "enabled": false})).unwrap();
+    let after = dev(&s);
+    assert_ne!(*before, *after, "the eye changed the settings");
+    let at = crate::history_groups::section_of("Section Visibility", Some(&before), &after);
+    assert_eq!(at.as_deref(), Some("visibility"), "a step that only switches a section off is a visibility group");
+    assert!(ids.contains(&at.unwrap().as_str()));
+}

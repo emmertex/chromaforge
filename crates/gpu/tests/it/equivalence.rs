@@ -608,15 +608,31 @@ fn sensor_noise_and_the_speck_ceiling_match() {
         matrix: [[1.6, -0.5, -0.1], [-0.15, 1.35, -0.2], [0.03, -0.4, 1.37]],
         steps: Vec::new(),
     };
+    // process V16: the same for a merge's own noise, measured per colour
+    let merge = lcc_pipeline::sensor_noise::LinearSourceNoise {
+        noise: lcc_pipeline::sensor_noise::LinearNoise {
+            a: [2e-5, 1e-5, 3e-5],
+            b: [2e-7; 3],
+            structure: lcc_pipeline::sensor_noise::Structure::Independent,
+        },
+        binned: 2,
+        multipliers: carried.multipliers,
+        matrix: carried.matrix,
+        steps: Vec::new(),
+    };
     let info = SourceInfo { raw: true, sensor_noise: Some(Arc::new(carried)), ..Default::default() };
-    for p in [Process::V13, Process::V14] {
+    let merged = SourceInfo { raw: true, linear_noise: Some(Arc::new(merge)), ..Default::default() };
+    for (p, info) in [(Process::V13, &info), (Process::V14, &info), (Process::V15, &merged), (Process::V16, &merged)] {
         for color in [25.0, 100.0] {
             let mut s = DevelopSettings { process: p.version(), ..Default::default() };
             s.detail.nr_color = color;
-            check(&format!("sensor noise {color} {p:?}"), &src, &info, &s, &RenderRequest::fit(w, h));
-            check(&format!("sensor noise {color} {p:?} 1/2"), &src, &info, &s, &RenderRequest::fit(w / 2, h / 2));
+            check(&format!("sensor noise {color} {p:?}"), &src, info, &s, &RenderRequest::fit(w, h));
+            check(&format!("sensor noise {color} {p:?} 1/2"), &src, info, &s, &RenderRequest::fit(w / 2, h / 2));
             let win = lcc_pipeline::PixelWindow { x: 200, y: 120, w: 240, h: 180 };
-            check(&format!("sensor noise {color} {p:?} window"), &src, &info, &s, &RenderRequest { window: Some(win), ..RenderRequest::fit(w, h) });
+            check(&format!("sensor noise {color} {p:?} window"), &src, info, &s, &RenderRequest { window: Some(win), ..RenderRequest::fit(w, h) });
+            // straightened: the noise carried through the geometry's own resample
+            s.crop.geometry.angle = 2.0;
+            check(&format!("sensor noise {color} {p:?} straightened"), &src, info, &s, &RenderRequest::fit(w, h));
         }
     }
 }
@@ -3829,7 +3845,7 @@ fn fringed_lens() -> lcc_develop::EmbeddedLens {
 /// Every warp the resample serves, on both filters: the lens with separate red and blue positions and manual fringes,
 /// perspective, a rotation, a straightening on a crop of fractional pixels, the manual distortion, and a turned frame. The
 /// GPU render equals the CPU's within the suite's bounds (mean 0.5, max 3 levels) under processes V14 (bilinear, as
-/// before) and V15 (clamped Catmull-Rom).
+/// before), V15 (clamped Catmull-Rom) and V16 (V15's).
 #[test]
 fn the_resample_matches_the_cpu_under_both_filters() {
     if !gpu() {
@@ -3877,7 +3893,7 @@ fn the_resample_matches_the_cpu_under_both_filters() {
         ("manual distortion", Box::new(|s| s.optics.distortion = 35.0), &plain),
         ("shift by a fraction of a pixel", Box::new(|s| s.crop.geometry.rect = Rect { x0: 0.00371, y0: 0.0052, x1: 1.0, y1: 1.0 }), &plain),
     ];
-    for process in [Process::V14, Process::V15] {
+    for process in [Process::V14, Process::V15, Process::V16] {
         for (name, edit, info) in &cases {
             let mut s = DevelopSettings { process: process.version(), ..DevelopSettings::default() };
             edit(&mut s);

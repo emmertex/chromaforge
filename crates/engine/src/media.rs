@@ -88,7 +88,7 @@ const DROP_PROXY_THUMB_SOURCES: bool = cfg!(target_os = "android");
 ///
 /// 99: process V17, the Lightroom Classic render stack (`LoadOptions::process` and its decode switches are part of what a
 /// decoded raw serves; the look fit of 33 is V17's). Photos on V1 to V15 render as they did at 98.
-pub const RENDER_CACHE_VERSION: u64 = 99;
+pub const RENDER_CACHE_VERSION: u64 = 100;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -275,6 +275,10 @@ pub struct LoadOptions {
     /// noise reduction of process V14 on, which filters that noise. Off for an edit on V13 or earlier, which never pays
     /// for it; a source decoded without it does not serve an edit that wants it.
     pub sensor_noise: bool,
+    /// Measure the noise of a merge that holds linear RGB and no mosaic ([`lcc_raw::linear_source`]) while it is decoded, for
+    /// the colour noise reduction of process V16 on. Measured on every decode that wants it and never recorded in the catalog,
+    /// whose sensor noise is a mosaic's. A source decoded without it does not serve an edit that wants it.
+    pub linear_noise: bool,
     /// The sensor noise the catalog holds for the file (`Photo::sensor_noise`, of this build's measurement), as the bits
     /// of `a` and `b`: taken instead of measuring again. Not a setting: [`DecodedSource::serves`] ignores it.
     pub known_noise: Option<[u32; 2]>,
@@ -314,6 +318,7 @@ impl LoadOptions {
             path: None,
             keep_binned: false,
             sensor_noise: s.process.process() >= lcc_develop::Process::V14,
+            linear_noise: s.process.process() >= lcc_develop::Process::V16,
             known_noise: None,
         }
     }
@@ -491,7 +496,9 @@ impl DecodedSource {
                 // (an export's binned source is not the size a view's level is)
                 && (self.options.keep_binned == options.keep_binned || !info.is_some_and(|i| i.raw))
                 // (a decode that measured the sensor noise serves one that does not want it, not the other way round)
-                && (self.options.sensor_noise || !options.sensor_noise || !info.is_some_and(|i| i.raw)))
+                && (self.options.sensor_noise || !options.sensor_noise || !info.is_some_and(|i| i.raw))
+                // (the same for a merge's own noise; a source that has a mosaic's is no merge and has nothing more to measure)
+                && (self.options.linear_noise || !options.linear_noise || !info.is_some_and(|i| i.raw && i.sensor_noise.is_none())))
     }
 
     /// The picture to develop for a Denoise `amount` (0 to 1, see [`DevelopSettings::denoise_amount`]): the plain one,

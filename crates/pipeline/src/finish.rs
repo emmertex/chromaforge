@@ -598,6 +598,7 @@ impl FinishParams {
             | Process::V13
             | Process::V14
             | Process::V15
+            | Process::V16
             | Process::V17 => true,
         };
         let particles = if effects && finite_frame && v7 { crate::grain::GrainParams::new(&s.grain, px_per_long) } else { None };
@@ -826,7 +827,7 @@ fn base_tone_at(s: &DevelopSettings, info: &SourceInfo, peak: f32, lrc_hdr: bool
         }
         // a raw's tone curve rolls off into white in stops: a camera curve past its last knot, the
         // generic curve from half a stop below its white point instead of clipping (upstream #3783)
-        Process::V8 | Process::V9 | Process::V10 | Process::V11 | Process::V12 | Process::V13 | Process::V14 | Process::V15 => {
+        Process::V8 | Process::V9 | Process::V10 | Process::V11 | Process::V12 | Process::V13 | Process::V14 | Process::V15 | Process::V16 => {
             match info.camera_tone.as_ref().filter(|_| raw) {
                 Some(curve) => ToneMap::camera_rolloff_hdr(curve, contrast, l.whites, blacks, peak),
                 None if raw => ToneMap::rolloff_hdr(contrast, l.whites, blacks, peak),

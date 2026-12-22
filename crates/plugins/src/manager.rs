@@ -263,6 +263,7 @@ impl Installed {
                 let mut v = json!({"group": r.group, "value": r.value});
                 if r.group == crate::Group::Fs {
                     v["write"] = json!(requested.fs.iter().any(|f| Some(&f.path) == r.value.as_ref() && f.write));
+                    v["exists"] = json!(r.value.as_deref().is_none_or(crate::permissions::root_exists));
                 }
                 match self.state(&r) {
                     RequestState::Allowed => v["state"] = json!("allowed"),
@@ -332,6 +333,9 @@ impl Installed {
                 _ => continue,
             };
             row["setting"] = json!(f.key);
+            if let (crate::FieldKind::Folder { .. }, Some(path)) = (&f.kind, row["value"].as_str()) {
+                row["exists"] = json!(crate::permissions::root_exists(path));
+            }
             match self.refused.iter().find(|(p, _)| f.kind != crate::FieldKind::Host && Some(p.as_str()) == row["value"].as_str()) {
                 Some((_, why)) => {
                     row["state"] = json!("refused");
@@ -953,6 +957,15 @@ fn pin_error(pin: &Pin, file: &Signature) -> String {
         ),
         _ => "the signer pinned for it in plugins.json can't be read; install it again to choose whether to trust its signer".to_string(),
     }
+}
+
+/// Plug-in `id`'s data under `dir` (in memory without one), and a log note when its file isn't
+/// there: a plug-in starts empty then, and nothing is written until it saves something.
+fn open_store(dir: Option<&Path>, id: &str) -> Result<(NamespaceStore, Option<String>)> {
+    let Some(d) = dir else { return Ok((NamespaceStore::in_memory(), None)) };
+    let path = d.join("data").join(format!("{id}.json"));
+    let note = matches!(path.try_exists(), Ok(false)).then(|| format!("no data file yet ({}): starting with empty data", path.display()));
+    Ok((NamespaceStore::open(path)?, note))
 }
 
 /// Why a call of `id` finds nothing loaded: its module file is missing, or it isn't installed.
@@ -2242,10 +2255,11 @@ impl Manager {
             return Err(Error::Busy(id.into(), why.clone()));
         }
         if p.store.is_none() {
-            p.store = Some(match &dir {
-                Some(d) => NamespaceStore::open(d.join("data").join(format!("{id}.json")))?,
-                None => NamespaceStore::in_memory(),
-            });
+            let (store, note) = open_store(dir.as_deref(), id)?;
+            p.store = Some(store);
+            if let Some(note) = note {
+                p.push_log(note);
+            }
         }
         if let Some(store) = p.store.as_mut() {
             scope(store, &library);
@@ -2877,10 +2891,11 @@ impl Manager {
             return Err(Error::Busy(id.into(), why.clone()));
         }
         if p.store.is_none() {
-            p.store = Some(match &dir {
-                Some(d) => NamespaceStore::open(d.join("data").join(format!("{id}.json")))?,
-                None => NamespaceStore::in_memory(),
-            });
+            let (store, note) = open_store(dir.as_deref(), id)?;
+            p.store = Some(store);
+            if let Some(note) = note {
+                p.push_log(note);
+            }
         }
         if let Some(store) = p.store.as_mut() {
             scope(store, &library);

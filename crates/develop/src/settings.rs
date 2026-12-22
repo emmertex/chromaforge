@@ -348,13 +348,18 @@ pub enum Process {
     /// 92 %, and its result stays inside the range of the four pixels nearest to the sample, so a hard edge gets no halo.
     /// Masks keep the bilinear sample. See `lcc_pipeline::geometry::WarpFilter`.
     V15,
+    /// The colour noise reduction filters the sensor's noise in merges too: for a file that holds linear RGB and no mosaic (a
+    /// pixel-shift merge, the app's or the camera maker's, an HDR, a panorama) the noise is measured on the merge's own
+    /// full-size samples, with the correlation its making gives it (`lcc_pipeline::sensor_noise::LinearNoise`), and carried
+    /// to the render as V14 carries a mosaic's.
+    V16,
     /// A raw's camera-profile tables (a calibration's or `.dcp`'s hue/saturation map and look table, a DNG's own)
     /// apply after the white balance, at the chosen white, in the order of the DNG specification (chapter 6): white
     /// balance, matrix, hue/saturation map, exposure, look table. Before V17 they were applied while decoding, at the
     /// as-shot white, and a white-balance change re-balanced colours the tables had already moved, so a grey picked
     /// neutral stayed tinted (up to 12 b* on a Canon EOS R6 calibration from 5500 K to 3200 K).
     ///
-    /// V17 is V15 plus the Lightroom Classic render stack below; where a step of it replaces one of V10 to V14
+    /// V17 is V16 plus the Lightroom Classic render stack below; where a step of it replaces one of V10 to V14
     /// (the Tone Curve: V10's gamma 1.8 ProPhoto curve becomes the stack's sRGB-encoded ProPhoto curve), V17 takes the
     /// stack's. V11 to V14 stay on.
     ///
@@ -393,6 +398,7 @@ pub fn denoise_weight(process: Process, a: f32) -> f32 {
         | Process::V13
         | Process::V14
         | Process::V15
+        | Process::V16
         | Process::V17 => 1.0 - (1.0 - a).powi(3),
     }
 }
@@ -415,6 +421,7 @@ impl Process {
         Process::V13,
         Process::V14,
         Process::V15,
+        Process::V16,
         Process::V17,
     ];
     pub const LATEST: Process = Process::V17;
@@ -436,6 +443,7 @@ impl Process {
             Process::V13 => ProcessVersion(13),
             Process::V14 => ProcessVersion(14),
             Process::V15 => ProcessVersion(15),
+            Process::V16 => ProcessVersion(16),
             Process::V17 => ProcessVersion(17),
         }
     }

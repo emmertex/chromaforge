@@ -247,7 +247,7 @@ impl DevelopSettings {
             *p = lcc_geom::Point::new(unit(p.x, 0.0), unit(p.y, -1.0));
         }
         let g = &mut self.crop.geometry;
-        g.angle = clamp_finite(g.angle, -45.0, 45.0, 0.0);
+        g.angle = clamp_finite(g.angle, -controls::CROP_ANGLE_MAX, controls::CROP_ANGLE_MAX, 0.0);
         if g.angle == 0.0 {
             g.rect = g.rect.intersect(&lcc_geom::Rect::UNIT);
         }

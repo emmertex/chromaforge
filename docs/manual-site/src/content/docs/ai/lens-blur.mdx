@@ -29,7 +29,7 @@ Paint over the depth where it gets something wrong, for example a strand of hair
 - Click a brush to arm it, then paint on the photo. Click it again to put it away. Hold Alt to erase that brush's strokes.
 - **Amount** sets how far a stroke goes. **Size**, **Feather**, **Flow** and **Auto Mask** are shared with the Masking brush.
 - **Reset** removes the strokes of both brushes. Each stroke is one undo step.
-- The brushes work only while Lens Blur is switched on.
+- The brushes work only while Lens Blur is switched on. So do **Clear Focus** and the **Bokeh** shapes: they are dimmed while **Apply** is unticked.
 
 <NeedsImage what="The Brush Refinement rows of the Lens Blur section (Focus, Blur, Reset, Auto Mask, Amount, Size, Feather, Flow) with a green Focus stroke being painted over hair" />
 
@@ -61,7 +61,7 @@ Every mask has a **Lens Blur** block under its adjustment sections. It blurs by 
 - `lensBlur.brushStroke {mode: "focus" | "blur", points, size, feather, flow, amount, erase, autoMask}` paints one stroke. `lensBlur.brushReset {mode?}` removes one brush's strokes, or both.
 - A mask's block: `mask.adjust {values: {lens_blur, lens_blur_boost, lens_blur_outside, lens_blur_off}}`.
 - The sliders are develop controls: `lensBlur.amount`, `lensBlur.boost`, `lensBlur.focalDistance`, `lensBlur.focalRange`, `lensBlur.focusSize`.
-- `section.lensBlur` opens the section (Window ▸ Edit Sections ▸ Lens Blur).
+- `section.lensBlur` opens the section (Window ▸ Edit Panels ▸ Lens Blur).
 
 ## Limits
 

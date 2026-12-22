@@ -1262,7 +1262,7 @@ mod tests {
 
     #[test]
     fn movie_header_dates_and_hostile_boxes() {
-        let path = std::env::temp_dir().join(format!("lcc-mvhd-{}.mp4", std::process::id()));
+        let path = lcc_testkit::TempFile::new("lcc-mvhd", "clip.mp4");
         let created = |bytes: &[u8]| {
             std::fs::write(&path, bytes).unwrap();
             mvhd_created(&FileSource::open(&path).unwrap(), 0)
@@ -1295,14 +1295,13 @@ mod tests {
         assert_eq!(created(&moov(&[&u32::MAX.to_be_bytes()[..], b"free"].concat())), None);
         assert_eq!(created(&[&u64::MAX.to_be_bytes()[..], &v0].concat()), None);
         assert_eq!(created(b"moov"), None);
-        let _ = std::fs::remove_file(&path);
     }
 
     /// Nikon clips are dated by the camera's own tags, with its zone, before the movie header,
     /// which D750 and D5300 bodies fill with their clock time as if it were UTC.
     #[test]
     fn nikon_tags_date_the_clip_before_the_movie_header() {
-        let path = std::env::temp_dir().join(format!("lcc-nctg-{}.mov", std::process::id()));
+        let path = lcc_testkit::TempFile::new("lcc-nctg", "clip.mov");
         let created = |bytes: &[u8]| {
             std::fs::write(&path, bytes).unwrap();
             header_created(&FileSource::open(&path).unwrap(), 0)
@@ -1348,7 +1347,6 @@ mod tests {
         assert_eq!(mvhd_only(&date[..20]), mvhd_time);
         assert_eq!(mvhd_only(&tag(0x11, 2, u16::MAX, b"2024:04:18 22:15:27\0")), mvhd_time);
         assert_eq!(mvhd_only(&[0; 7]), mvhd_time);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1375,7 +1373,7 @@ mod tests {
     /// under the header refused.
     #[test]
     fn box_headers_follow_filmcraft() {
-        let path = std::env::temp_dir().join(format!("lcc-boxhdr-{}.bin", std::process::id()));
+        let path = lcc_testkit::TempFile::new("lcc-boxhdr", "clip.bin");
         let header = |bytes: &[u8], end: u64| {
             std::fs::write(&path, bytes).unwrap();
             box_header(&FileSource::open(&path).unwrap(), 0, end)
@@ -1391,7 +1389,6 @@ mod tests {
         assert_eq!(header(&[&4u32.to_be_bytes()[..], b"free"].concat(), 8), None);
         assert_eq!(header(&[0, 0, 0], 3), None);
         assert_eq!(header(&[], 0), None);
-        let _ = std::fs::remove_file(&path);
     }
 
     /// A read failure is an I/O error whatever the container: a truncated or vanished file used to
@@ -1437,14 +1434,14 @@ mod tests {
     }
 
     /// An MP4 whose video track is HEVC with the given SPS, one dummy sample.
-    fn hevc_mp4(name: &str, sps: Vec<u8>) -> std::path::PathBuf {
+    fn hevc_mp4(name: &str, sps: Vec<u8>) -> lcc_testkit::TempFile {
         use filmcraft_isobmff::{Brand, HevcConfig, HevcNalArray, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
         let cfg =
             HevcConfig { length_size: 4, arrays: vec![HevcNalArray { completeness: true, nal_type: 33, nalus: vec![sps] }], ..Default::default() };
         let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).unwrap();
         let t = mux.add_track(TrackConfig::new(SampleEntry::hevc(cfg, 64, 64), 30)).unwrap();
         mux.write_sample(t, WriteSample { data: &[0, 0, 0, 2, 0x26, 0x01], duration: 1, composition_offset: 0, is_sync: true }).unwrap();
-        let path = std::env::temp_dir().join(format!("lcc-hevc-{name}-{}.mp4", std::process::id()));
+        let path = lcc_testkit::TempFile::new(&format!("lcc-hevc-{name}"), "clip.mp4");
         std::fs::write(&path, mux.finish().unwrap().into_inner()).unwrap();
         path
     }
@@ -1463,8 +1460,6 @@ mod tests {
         assert!(!clip.info.decodable && clip.codec.is_none());
         assert!(clip.unsupported.as_deref().is_some_and(|w| w.contains("chroma_format_idc 2")), "{:?}", clip.unsupported);
         assert!(matches!(crate::native::Reader::open(&no), Err(VideoError::Unsupported(_))));
-        let _ = std::fs::remove_file(ok);
-        let _ = std::fs::remove_file(no);
     }
 
     /// Sample entries that carry MPEG-1/2 video (the table is hand-typed: pin it at both ends).
