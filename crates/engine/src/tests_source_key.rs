@@ -184,6 +184,55 @@ fn building_a_smart_preview_decodes_a_photo_for_its_file_content() {
     );
 }
 
+/// The same, with what the test above cannot tell. There the reloaded file's decode is also told apart by its smart
+/// preview's path (a file name made from the photo's content, which is part of what a decode is shared under), so a reference
+/// that named no content, or the same one whatever the file, still passes. Here the decode held is made from the
+/// reference the command will make for the reloaded photo, differing from it in the content alone: one held for the file
+/// as it was is not taken (the build decodes the file as it is), and one held for the file as it is now is (the
+/// reference the command makes names that content, and no other). Each in a session of its own: a build leaves a proxy
+/// behind, which changes what the next one is built from.
+#[test]
+fn building_a_smart_preview_names_the_content_in_its_reference() {
+    // (a reloaded photo, and the reference of its Preview-level decode with `content` for the file content it names)
+    let reloaded = || {
+        let (mut s, probe) = probe_session();
+        let dir = lcc_testkit::TempDir::new("lcc-source-key-smart-named");
+        s.media.smart_dir = Some(dir.join("Smart Previews"));
+        let before = media::photo_source_key(&(**s.catalog.photo(probe.id).unwrap()).clone());
+        reload(&mut s, probe.id);
+        let now = media::photo_source_key(&(**s.catalog.photo(probe.id).unwrap()).clone());
+        assert_ne!(before, now, "the reload is another file content");
+        (s, probe, dir, before, now)
+    };
+    let reference = |s: &mut Session, id: PhotoId, content: lcc_preview::Hash128| {
+        let p = (**s.catalog.photo(id).unwrap()).clone();
+        let mut r = s.media.source_ref(&p, media::SourceLevel::Preview);
+        let SourceRef::File { content: named, .. } = &mut r else { panic!("a file's reference") };
+        *named = content;
+        r
+    };
+    let build = |s: &mut Session, id: PhotoId| {
+        let r = s.execute("library.smartPreviews", &serde_json::json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["built"].as_u64(), Some(1), "{r}");
+    };
+
+    // a decode held for the file as it was is not taken by the build of the file as it is
+    let (mut s, probe, _dir, before, _) = reloaded();
+    let old = hold(&reference(&mut s, probe.id, before));
+    assert_eq!(probe.decodes.load(Ordering::SeqCst), 1, "the old file's decode ran once");
+    build(&mut s, probe.id);
+    assert_eq!(probe.decodes.load(Ordering::SeqCst), 2, "the build decodes the file as it is, not the old one still held");
+    assert!(old.image.width > 0);
+
+    // a decode held for the file as it is now is taken
+    let (mut s, probe, _dir, _, now) = reloaded();
+    let current = hold(&reference(&mut s, probe.id, now));
+    assert_eq!(probe.decodes.load(Ordering::SeqCst), 1, "the current file's decode ran once");
+    build(&mut s, probe.id);
+    assert_eq!(probe.decodes.load(Ordering::SeqCst), 1, "the build takes the decode held for the same file content");
+    assert!(current.image.width > 0);
+}
+
 /// Make the probe photo the active one (the commands below act on it).
 fn activate(s: &mut Session, id: PhotoId) {
     s.execute("library.select", &serde_json::json!({"ids": [id.0]})).expect("select the probe photo");

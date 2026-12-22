@@ -149,3 +149,24 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests_render_lens::{LENSES, crop_the_middle, demo_raw, near};
+
+    /// The detector's render is mapped back to the photo through the whole (uncropped) frame the render draws, whatever the
+    /// photo's crop and lens (a frame drawn cropped would put the render's corners on the crop's).
+    #[test]
+    fn the_detectors_render_is_mapped_through_the_uncropped_frame() {
+        for k in LENSES {
+            let mut s = Session::new();
+            let id = demo_raw(&mut s, k, crop_the_middle);
+            let (w, h, luma, to_norm) = luma_render(&mut s, id).unwrap();
+            assert_eq!(luma.len(), w * h, "k {k:?}");
+            assert!((w as f64 / h as f64 - 1.5).abs() < 0.01, "k {k:?}: the render is the whole photo, not its crop: {w}x{h}");
+            near(to_norm.apply(Point::new(0.0, 0.0)), 0.0, 0.0, "the render's first corner");
+            near(to_norm.apply(Point::new(w as f64, h as f64)), 1.0, 1.0, "the render's last corner");
+        }
+    }
+}

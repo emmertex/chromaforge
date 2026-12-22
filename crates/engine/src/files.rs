@@ -734,11 +734,17 @@ pub type KnownFilm = (Option<f32>, Option<[f32; 3]>);
 /// A file that cannot be read is not remembered: it is asked again next time. A file whose stamp changed while it was
 /// read (replaced between the stat and the read) is answered but not remembered under the stamp it had before.
 pub fn film_inputs_lookup(path: &str, options: LoadOptions) -> FilmLookup {
+    film_inputs_lookup_in(known_film(), path, options)
+}
+
+/// [`film_inputs_lookup`] against `memo`: the process's own is the only one outside a test, and a test's is what lets the
+/// memo's bound be driven past its cap without every other test's files in it. The cap is set here and nowhere else.
+fn film_inputs_lookup_in(memo: &FilmMemo, path: &str, options: LoadOptions) -> FilmLookup {
     let Some(stamp) = file_stamp(path) else { return FilmLookup::Unread };
     let key = known_film_key(path, stamp, &options, crate::camera_profiles::cache_key());
     let options = LoadOptions { path: Some(path.to_string()), ..options };
     film_inputs_remembered(
-        known_film(),
+        memo,
         MAX_KNOWN_FILM_INPUTS,
         key,
         std::time::Instant::now(),
@@ -2349,8 +2355,17 @@ fn quick_image_srgb(header: &[u8], window: &[u8], adobe_rgb: bool, max_edge: usi
 /// denoised picture. It holds two pictures at once, so it counts for more at the memory gate than a plain load
 /// ([`pair_weight`]); otherwise it loads as [`fs_load`] does.
 pub fn fs_pair_loader() -> PairLoader {
-    Arc::new(|path: &str, max_edge: usize, spec: &DenoiseSpec, options: LoadOptions| {
-        fs_load_weighed(path, max_edge, pair_weight, |bytes| load_vec_pair(bytes, max_edge, spec, options.at(path)))
+    pair_loader_on(crate::memory::work_gate(), load_vec_pair)
+}
+
+/// [`fs_pair_loader`] at `gate` with `decode` for the decode (the process-wide gate and [`load_vec_pair`] for the loader
+/// the session uses; a test passes a gate of its own and a decode that reports what the gate holds while it runs).
+fn pair_loader_on(
+    gate: &'static crate::memory::WorkGate,
+    decode: impl Fn(Vec<u8>, usize, &DenoiseSpec, LoadOptions) -> Result<(Rgb32f, Option<Rgb32f>, SourceInfo), String> + Send + Sync + 'static,
+) -> PairLoader {
+    Arc::new(move |path: &str, max_edge: usize, spec: &DenoiseSpec, options: LoadOptions| {
+        fs_load_on(gate, path, max_edge, pair_weight, |bytes| decode(bytes, max_edge, spec, options.at(path)))
     })
 }
 
@@ -2488,23 +2503,18 @@ fn gate_acquire(gate: &crate::memory::WorkGate, bytes: usize) -> crate::memory::
 /// can tell (#1476). Between the two the file's bytes are not counted for a moment: holding the first permit while
 /// waiting for the second could wait on itself.
 fn fs_load<T>(path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<T, String>) -> Result<T, String> {
-    fs_load_weighed(path, max_edge, load_weight, load)
+    fs_load_at(crate::memory::work_gate(), path, max_edge, load)
 }
 
-/// [`fs_load`] with the rule for what the decode counts at the gate: `weight` of the file's bytes and `max_edge`. This is
-/// the one place the permit protocol is written (the size permit for the read, the weighed one for the decode, the
-/// release after it), whichever decode and weight a loader brings ([`load_weight`], [`pair_weight`]).
-fn fs_load_weighed<T>(
-    path: &str,
-    max_edge: usize,
-    weight: impl FnOnce(&[u8], usize) -> usize,
-    load: impl FnOnce(Vec<u8>) -> Result<T, String>,
-) -> Result<T, String> {
-    fs_load_on(crate::memory::work_gate(), path, max_edge, weight, load)
+/// [`fs_load`] at `gate`: the plain loader's weight rule ([`load_weight`]) at a gate of the caller's (a test's own).
+fn fs_load_at<T>(gate: &crate::memory::WorkGate, path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<T, String>) -> Result<T, String> {
+    fs_load_on(gate, path, max_edge, load_weight, load)
 }
 
-/// [`fs_load_weighed`] at `gate` (the process-wide one for every loader; a test passes its own, which no other test's loads
-/// count against).
+/// [`fs_load`] with the rule for what the decode counts at the gate: `weight` of the file's bytes and `max_edge`, at `gate`
+/// (the process-wide one for every loader; a test passes its own, which no other test's loads count against). This is the
+/// one place the permit protocol is written (the size permit for the read, the weighed one for the decode, the release
+/// after it), whichever decode and weight a loader brings ([`load_weight`], [`pair_weight`]).
 fn fs_load_on<T>(
     gate: &crate::memory::WorkGate,
     path: &str,
@@ -5200,7 +5210,7 @@ pub(crate) mod tests {
         assert!(read_prefix_at(&mut file, &p, u64::MAX, 10).is_err());
     }
 
-    /// The plain loader and the pair loader share one read-weigh-decode protocol ([`fs_load_weighed`]), differing in the
+    /// The plain loader and the pair loader share one read-weigh-decode protocol ([`fs_load_on`]), differing in the
     /// weight rule and the decode they bring: the rule sees the bytes just read and the edge asked for, and the decode
     /// then gets those same bytes. A file that cannot be read is neither weighed nor decoded (nothing to count), and the
     /// decode's error comes back as it is.
@@ -5219,18 +5229,18 @@ pub(crate) mod tests {
             steps.borrow_mut().push(format!("decode {} bytes, first {}", bytes.len(), bytes[0]));
             Ok::<_, String>(bytes.len())
         };
-        assert_eq!(fs_load_weighed(&p, 200, weigh, decode), Ok(1000));
+        assert_eq!(fs_load_on(crate::memory::work_gate(), &p, 200, weigh, decode), Ok(1000));
         assert_eq!(*steps.borrow(), ["weigh 1000 bytes at 200", "decode 1000 bytes, first 9"]);
         // the plain loader's decode gets the same bytes through the same path
         assert_eq!(fs_load(&p, 200, |bytes| Ok::<_, String>(bytes.len())), Ok(1000));
         // no such file: an error naming it, neither weighed nor decoded
         steps.borrow_mut().clear();
         let missing = dir.path().join("missing.bin").to_string_lossy().into_owned();
-        let e = fs_load_weighed(&missing, 200, weigh, decode).unwrap_err();
+        let e = fs_load_on(crate::memory::work_gate(), &missing, 200, weigh, decode).unwrap_err();
         assert!(e.contains("missing.bin"), "{e}");
         assert!(steps.borrow().is_empty(), "{:?}", steps.borrow());
         // the decode's error is the result
-        let failed = fs_load_weighed(&p, 200, weigh, |_| Err::<usize, _>("does not decode".to_string()));
+        let failed = fs_load_on(crate::memory::work_gate(), &p, 200, weigh, |_| Err::<usize, _>("does not decode".to_string()));
         assert_eq!(failed, Err("does not decode".to_string()));
     }
 
@@ -5341,6 +5351,48 @@ pub(crate) mod tests {
         let weight = load_weight(&vec![9u8; 1 << 20], 1000);
         let held = fs_load(&bp, 1000, |_| Ok::<_, String>(crate::memory::work_gate().usage().0)).unwrap();
         assert!(held >= weight, "the plain loader's decode counts for {weight} at the gate, not {held}");
+    }
+
+    /// The two loaders ask the gate for their own weights (R34): the plain one for [`load_weight`] and the pair loader for
+    /// [`pair_weight`] (more: it holds two pictures), each exactly, alone (the read's permit given back before the decode's
+    /// is taken), and each gives it all back. The file is one the two rules count differently, so a loader that weighed with
+    /// the other's rule is seen. The pair loader's gate and decode are this test's own ([`pair_loader_on`], which
+    /// [`fs_pair_loader`] is made of at the process's gate); the decode reports what the gate holds while it runs.
+    #[test]
+    fn each_loader_asks_the_gate_for_its_own_weight_and_gives_it_back() {
+        use crate::memory::WorkGate;
+        let dir = lcc_testkit::TempDir::new("lc-files-loader-weights");
+        let path = dir.path().join("a.bin");
+        let bytes = vec![9u8; 1000];
+        std::fs::write(&path, &bytes).unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let edge = 1000;
+        let (plain, pair) = (load_weight(&bytes, edge), pair_weight(&bytes, edge));
+        assert!(plain > bytes.len() && pair > plain, "the fixture is one the rules count differently: {plain} and {pair}");
+
+        // the plain loader, at a gate of the test's own
+        let gate = WorkGate::new(1 << 30);
+        let held = fs_load_at(&gate, &p, edge, |_| Ok::<_, String>(gate.usage().0)).unwrap();
+        assert_eq!(held, plain, "the plain loader's decode is counted for its own weight, alone");
+        assert_eq!(gate.usage().0, 0, "and given back");
+
+        // the pair loader, through the one `fs_pair_loader` is made of
+        static GATE: std::sync::OnceLock<WorkGate> = std::sync::OnceLock::new();
+        let gate = GATE.get_or_init(|| WorkGate::new(1 << 30));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let record = seen.clone();
+        let loader = pair_loader_on(gate, move |_, _, _, _| {
+            record.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(gate.usage().0);
+            Err("stops here".to_string())
+        });
+        let r = loader(&p, edge, &DenoiseSpec::default(), LoadOptions::default());
+        assert_eq!(r.err().as_deref(), Some("stops here"), "the decode is the one the loader was given");
+        assert_eq!(
+            *seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            [pair],
+            "the pair loader's decode is counted for its own weight, alone"
+        );
+        assert_eq!(gate.usage().0, 0, "and given back, a failed decode too");
     }
 
     /// The film-input memo is keyed by what changes the colour model (the decoders and the installed profiles, not only
@@ -5701,6 +5753,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// The cap the real lookup keeps its memo to is [`MAX_KNOWN_FILM_INPUTS`] (R33): `film_inputs_lookup` is driven, with real
+    /// files, through a memo of this test's own (the process's is shared with every other test that asks about a file, which
+    /// fill it and restart it at any moment, so nothing can be asserted of its size), one file past the cap. Every file
+    /// is remembered up to the cap, and the one past it starts the memo again. (A cap of `usize::MAX` never starts it again; a cap
+    /// of nothing or of a few keeps too few before it does.)
+    #[test]
+    fn the_real_lookup_keeps_the_cap_it_names() {
+        let dir = lcc_testkit::TempDir::new("lc-files-film-real-cap");
+        let path = dir.path().join("a.png");
+        let png = lcc_codecs::encode_png(&EncodeImage::new(8, 8, 3, Samples::U8(&[90u8; 8 * 8 * 3])), &EncodeMeta::default()).unwrap();
+        std::fs::write(&path, &png).unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        let memo = FilmMemo::default();
+        for i in 0..=MAX_KNOWN_FILM_INPUTS {
+            // (one file, a new stamp each time: a new key each time)
+            set_mtime(&path, t0 + std::time::Duration::from_secs(i as u64)).unwrap();
+            assert_eq!(film_inputs_lookup_in(&memo, &p, LoadOptions::default()), FilmLookup::NotRaw, "a png is not a raw");
+            let expected = if i < MAX_KNOWN_FILM_INPUTS { i + 1 } else { 1 };
+            assert_eq!(memo.len(), expected, "after {} files", i + 1);
+        }
+    }
+
     /// A tiny RGGB DNG whose as-shot white point is `xy` (the tag is stored as doubles, which, unlike the rationals the
     /// writer makes, can hold an infinity: the writer's tag is patched in place, same size, entry type RATIONAL -> DOUBLE).
     fn dng_with_white_point(xy: [f64; 2]) -> Vec<u8> {
@@ -5805,6 +5880,74 @@ pub(crate) mod tests {
         let past = probe_bytes("a.jpg", &jpeg_with_lens_numbers(&format!("{overflow:e}"), "2.8")).unwrap();
         assert_eq!(past.meta.focal_mm, None);
         assert_eq!(past.meta.aperture, Some(2.8));
+    }
+
+    /// A JPEG whose XMP packet gives the exposure compensation as written (`exif:ExposureBiasValue="…"`).
+    fn jpeg_with_exposure_bias(bias: &str) -> Vec<u8> {
+        let xmp = format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:ExposureBiasValue="{bias}"/></rdf:RDF></x:xmpmeta>"#
+        );
+        let pixels = [96u8; 12];
+        let image = EncodeImage::new(2, 2, 3, Samples::U8(&pixels));
+        let meta = EncodeMeta { xmp: Some(&xmp), ..Default::default() };
+        lcc_codecs::encode_jpeg(&image, 90, lcc_codecs::ChromaSubsampling::S444, &meta).unwrap()
+    }
+
+    /// An exposure compensation that is a finite number but past what an `f32` holds (`1e300`, an XMP value) is not kept, as
+    /// the focal length and f-number are not (R44): it would otherwise be an infinity, which the catalog refuses, and one
+    /// such file would fail the import of every photo in the same run. Through the probe, as the import runs it. A number
+    /// that is not finite as written (`inf`, `NaN`) is not kept either; the compensations a camera writes are.
+    #[test]
+    fn an_exposure_compensation_too_large_for_f32_is_not_probed_and_does_not_sink_the_file() {
+        for bias in ["-0.67", "0", "3", "1e38"] {
+            let kept = probe_bytes("a.jpg", &jpeg_with_exposure_bias(bias)).expect("a sane compensation probes");
+            assert_eq!(kept.meta.exposure_bias, bias.parse::<f32>().ok(), "{bias}");
+        }
+        for bias in ["1e300", "-1e300", "1e39", "-1e39", "inf", "-inf", "NaN"] {
+            let info = probe_bytes("a.jpg", &jpeg_with_exposure_bias(bias)).expect("an absurd compensation still probes");
+            assert_eq!(info.meta.exposure_bias, None, "{bias}: not kept");
+        }
+    }
+
+    /// A tiny raw with `metadata`, what [`shot_of`] is asked about.
+    fn raw_with_metadata(metadata: lcc_meta::Metadata) -> lcc_raw::RawImage {
+        let (w, h) = (8usize, 8usize);
+        lcc_raw::RawImage {
+            format: lcc_raw::RawFormat::Dng,
+            width: w,
+            height: h,
+            cpp: 1,
+            data: lcc_raw::RawData::U16((0..w * h).map(|i| 1000 + (i % 7) as u16 * 40).collect()),
+            cfa: lcc_raw::Cfa::bayer("RGGB"),
+            bits: 14,
+            black: lcc_raw::BlackLevel::uniform(512.0),
+            white: vec![16000.0],
+            active_area: lcc_raw::Rect::new(0, 0, w, h),
+            crop: lcc_raw::Rect::new(0, 0, w, h),
+            orientation: lcc_raw::Orientation::Normal,
+            color: Default::default(),
+            wb_multipliers: None,
+            linearized: false,
+            pixel_aspect: 1.0,
+            opcodes: Default::default(),
+            metadata,
+            lens_metadata: Default::default(),
+        }
+    }
+
+    /// What a raw tells the sensor maps keeps its f-number as a finite `f32` (R44): a Double-typed `1e300`, or an infinity or
+    /// NaN, is no f-number (it would be an infinity once narrowed, and the map file the shot is written into refuses it), while
+    /// the largest `f32` and an ordinary f-number are kept.
+    #[test]
+    fn the_f_number_a_shot_keeps_is_finite() {
+        let shot = |f_number: Option<f64>| shot_of(&raw_with_metadata(lcc_meta::Metadata { f_number, ..Default::default() })).f_number;
+        let max = f64::from(f32::MAX);
+        assert_eq!(shot(None), None);
+        assert_eq!(shot(Some(2.8)), Some(2.8f32));
+        assert_eq!(shot(Some(max)), Some(f32::MAX), "the largest f32 is kept");
+        for absurd in [max + 2f64.powi(103), 1e300, -1e300, f64::MAX, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(shot(Some(absurd)), None, "{absurd}");
+        }
     }
 
     /// A white balance the catalog would refuse (an infinite or NaN number) is not kept: one such file would otherwise

@@ -541,6 +541,78 @@ fn discarding_one_to_one_previews_finds_those_built_before_a_term_appeared() {
     assert!(s.media.rendered.contains(now), "the picture of the earlier product stays for the cache's own eviction");
 }
 
+/// Every file of the disk cache in `dir`, made `days` days old (what a 1:1 preview kept that long ago looks like on disk).
+fn age_the_cache_files(dir: &std::path::Path, days: u64) {
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 3600);
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            age_the_cache_files(&path, days);
+        } else {
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(then).unwrap();
+        }
+    }
+}
+
+/// The library's automatic discard ("discard 1:1 previews after"; `old_full_previews`, the second place that looks for a
+/// photo's 1:1 previews under the keys of its earlier states, beside `discard_full`) finds a preview that is old enough
+/// though it was made before a denoised picture or a fill network came to the photo, and leaves one that is recent. (A
+/// discard that looked only under the photo's key now would find neither.)
+#[test]
+fn the_automatic_discard_finds_old_one_to_one_previews_made_before_a_term_appeared() {
+    let cache = lcc_testkit::TempDir::new("lc-cache-keys-auto-discard");
+    let (mut s, a, b) = two_photos();
+    s.media.attach_disk_cache(cache.path(), 1 << 30);
+    assert_eq!(s.preview_prefs.discard_full, crate::cmd::previews::DiscardAfter::Month, "the default: a month");
+    let img = || std::sync::Arc::new(lcc_raster::Rgba8::new(2, 2));
+    let key = |s: &Session, id: PhotoId| {
+        let p = photo(s, id);
+        Session::full_view_key(&p, s.view_terms(&p))
+    };
+
+    // a: before its denoised picture was made; b: before it was a Content-Aware fill on any network but the one in use
+    with_denoise(&mut s, a, 60.0);
+    let a_early = key(&s, a);
+    let mut d = (*s.develop_of(b).unwrap()).clone();
+    d.spots = vec![Spot { mode: SpotMode::Fill, ..Default::default() }];
+    s.set_develop(b, d, "test").unwrap();
+    let pb = photo(&s, b);
+    let b_now_terms = s.view_terms(&pb);
+    let b_other: Vec<Hash128> = lcc_pipeline::spots::fill_model_stamps()
+        .into_iter()
+        .filter(|fill| *fill != b_now_terms.fill)
+        .map(|fill| Session::full_view_key(&pb, KeyTerms { fill, ..b_now_terms }))
+        .collect();
+    assert!(!b_other.is_empty(), "there is a network state other than the one in use (none installed, at least)");
+    s.media.rendered.put(a_early, img());
+    for k in &b_other {
+        s.media.rendered.put(*k, img());
+    }
+    age_the_cache_files(cache.path(), 40);
+    // (made since, so not old: the one under each photo's key now)
+    ready_denoise(&mut s, a, "product-1");
+    let a_now = key(&s, a);
+    assert_ne!(a_early, a_now);
+    s.media.rendered.put(a_now, img());
+    let b_now = key(&s, b);
+    assert!(!b_other.contains(&b_now));
+    s.media.rendered.put(b_now, img());
+
+    let r = crate::cmd::previews::auto_discard(&s);
+    assert_eq!(r.removed, 1 + b_other.len(), "the old one made before the denoised picture, and each old one made on another network");
+    assert_eq!(r.kept, 2, "the two recent ones, one under each photo's key now");
+    assert!(!s.media.rendered.contains(a_early));
+    assert!(b_other.iter().all(|k| !s.media.rendered.contains(*k)));
+    assert!(s.media.rendered.contains(a_now) && s.media.rendered.contains(b_now), "a recent one stays");
+
+    // and when 1:1 previews never expire, nothing is looked for
+    s.preview_prefs.discard_full = crate::cmd::previews::DiscardAfter::Never;
+    s.media.rendered.put(a_early, img());
+    age_the_cache_files(cache.path(), 400);
+    assert_eq!(crate::cmd::previews::auto_discard(&s), Default::default());
+    assert!(s.media.rendered.contains(a_early));
+}
+
 /// What the terms are made of: a Subject mask (the model generation, and which models are installed and which files they are) and a Content-Aware
 /// fill (the fill network) each add terms, the same settings the same ones, and plain settings none.
 #[test]

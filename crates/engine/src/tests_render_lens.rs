@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use lcc_catalog::{MediaKind, Photo, PhotoId, Source};
-use lcc_develop::{EmbeddedLens, EmbeddedWarp};
-use lcc_geom::Point;
+use lcc_develop::{DevelopSettings, EmbeddedLens, EmbeddedWarp};
+use lcc_geom::{Point, Rect};
 
 use crate::Session;
 use crate::export::{ExportOptions, output_size};
@@ -177,4 +177,103 @@ fn an_edge_fill_of_a_preview_only_raw_has_no_lens_warp_to_fill_for() {
         fillable += usize::from(area(&s, developed).is_some());
     }
     assert!(fillable >= 1, "one sign of the correction bends the developed raw's edges in: its crop has an area to fill");
+}
+
+// ---- the sites that draw the render's frame to convert positions (R45) ----------------------------------------------------
+//
+// The three commands that convert positions between a render and the photo (cable detection, the removal selection, a
+// generative fill's mask spot) and the generative fill's patch-only recovery draw the photo's frame through
+// `media::render_frame`, which is built from `render_lens`. What they read of the frame is its size, its orientation and the
+// affine from a render pixel to the photo's normalized frame (`out_to_norm`, `norm_to_out`): none of which the lens enters
+// (the lens is the frame's `warp`, which the maps do not go through, and constraining the crop to the corrected picture is
+// only for a cropped frame, which these sites do not draw). So a site that passed no lens, or a wrong one, gives the same
+// answers for every `k` of either sign: `a_lens_is_in_the_frame_but_not_in_the_maps_the_sites_read` pins that, and the tests
+// below pin what each site does read (the uncropped frame, the user's turn) on a photo that has a lens of each sign.
+
+/// The lenses these tests give a raw: a correction of each sign, a mild and a strong one, and none.
+pub(crate) const LENSES: [Option<f64>; 5] = [Some(-0.3), Some(-0.08), Some(0.08), Some(0.3), None];
+
+/// A raw of the demo scene (a photo that renders without a file) with the lens of `k`, as [`raw_holding`] has it, and
+/// `edit` applied to its settings.
+pub(crate) fn demo_raw(s: &mut Session, k: Option<f64>, edit: impl FnOnce(&mut DevelopSettings)) -> PhotoId {
+    let id = s.catalog.alloc_photo_id();
+    let scene = lcc_scenes::demo_library().first().expect("the demo has scenes").id;
+    let mut p = Photo::new(id, Source::Demo { scene }, "a.nef", "NEF", SIZE.0, SIZE.1, "now");
+    p.kind = MediaKind::Raw;
+    p.embedded_lens = k.map(|k| Box::new(lens(k)));
+    let mut d = (*p.develop).clone();
+    d.optics.lens_profile = true;
+    edit(&mut d);
+    p.develop = Arc::new(d);
+    s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    id
+}
+
+/// The crop of the middle of the photo, which a frame drawn cropped would show in the corners of every map.
+pub(crate) fn crop_the_middle(d: &mut DevelopSettings) {
+    d.crop.geometry.rect = Rect::new(0.3, 0.2, 0.9, 0.8);
+}
+
+pub(crate) fn near(a: Point, x: f64, y: f64, what: &str) {
+    assert!((a.x - x).abs() < 1e-6 && (a.y - y).abs() < 1e-6, "{what}: {a:?}, not ({x}, {y})");
+}
+
+#[test]
+fn a_lens_is_in_the_frame_but_not_in_the_maps_the_sites_read() {
+    for k in LENSES.into_iter().flatten() {
+        let mut s = Session::new();
+        let (developed, bare) = (demo_raw(&mut s, Some(k), |_| {}), demo_raw(&mut s, None, |_| {}));
+        let frame = |id| crate::media::render_frame(s.catalog.photo(id).unwrap());
+        let (f, g) = (frame(developed), frame(bare));
+        assert!(f.warp.is_some() && g.warp.is_none(), "k {k}: the lens is in the frame of the raw that has one");
+        assert_eq!((f.ow, f.oh), (g.ow, g.oh), "k {k}: its size");
+        assert_eq!(f.out_to_norm(1024, 683), g.out_to_norm(1024, 683), "k {k}: the map from a render's pixel to the photo");
+        assert_eq!(f.norm_to_out(1024, 683), g.norm_to_out(1024, 683), "k {k}: and back");
+    }
+}
+
+/// A spot made from a mask covers it where the mask is on the photo: the render the mask is read from is the whole photo,
+/// and its pixels are mapped back through the whole frame, so a radial mask at the photo's centre makes dabs about its centre
+/// whatever the crop and lens.
+#[test]
+fn a_spot_made_from_a_mask_is_placed_through_the_uncropped_frame() {
+    for k in LENSES {
+        let mut s = Session::new();
+        let id = demo_raw(&mut s, k, crop_the_middle);
+        s.execute("library.select", &serde_json::json!({"ids": [id.0]})).unwrap();
+        let r = s.execute("mask.add", &serde_json::json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.1, "ry": 0.1, "feather": 0})).unwrap();
+        let mid = r["id"].as_u64().or(s.active_mask.map(u64::from)).unwrap();
+        let r = s.execute("spot.fromMask", &serde_json::json!({"mask": mid, "confirm": true})).unwrap();
+        let spots = s.develop_of(id).unwrap().spots.clone();
+        let sp = &spots[r["index"].as_u64().unwrap() as usize];
+        assert!(sp.points.len() > 20, "k {k:?}: dabs over the mask: {}", sp.points.len());
+        let n = sp.points.len() as f64;
+        let (cx, cy) = (sp.points.iter().map(|p| p.x).sum::<f64>() / n, sp.points.iter().map(|p| p.y).sum::<f64>() / n);
+        assert!((cx - 0.5).abs() < 0.02 && (cy - 0.5).abs() < 0.02, "k {k:?}: the dabs are about the mask's centre, not ({cx}, {cy})");
+    }
+}
+
+/// A generated fill found only by its patch (no record, no history) is marked on the photo where the patch is, as the user
+/// has turned the photo: the patch's centre is on the source as the camera stored it, and the turn is the frame's.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_generated_fill_found_by_its_patch_alone_is_placed_as_the_photo_is_turned() {
+    use lcc_genfill::{PatchInfo, PatchLayer};
+    let which = "00000000000000ab";
+    for k in LENSES {
+        let mut s = Session::new();
+        let turn = lcc_geom::Orientation::Rotate90;
+        let id = demo_raw(&mut s, k, |d| d.orientation = turn);
+        let info = PatchInfo { rect: [0.1, 0.2, 0.3, 0.4], source_w: SIZE.0, source_h: SIZE.1, provider: "mock".into(), ..Default::default() };
+        let layer = PatchLayer::new(info, lcc_raster::Rgb32f::from_fn(4, 4, |_, _| [0.2; 3]), lcc_raster::Plane::from_fn(4, 4, |_, _| 1.0)).unwrap();
+        let path = s.genfill_dir(id).join(format!("{which}-0.lcpatch"));
+        crate::genfill::write_patch(&path, &layer).unwrap();
+        let index = s.genfill_restore(id, which).unwrap();
+        let spots = s.develop_of(id).unwrap().spots.clone();
+        let at = spots[index].points[0];
+        let (x, y) = turn.map(0.2, 0.3, 1.0, 1.0);
+        assert!((at.x - x).abs() < 1e-6 && (at.y - y).abs() < 1e-6, "k {k:?}: the patch's centre as the photo is turned, ({x}, {y}), not {at:?}");
+        assert!((x - 0.2).abs() > 0.1, "the fixture's turn moves the point");
+        let _ = std::fs::remove_dir_all(s.genfill_dir(id));
+    }
 }
