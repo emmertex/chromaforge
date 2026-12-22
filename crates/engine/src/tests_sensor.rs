@@ -815,7 +815,8 @@ fn a_body_map_changes_only_that_bodys_preview_keys() {
     let keys = |s: &mut Session, id| {
         let p = s.catalog.photo(id).unwrap().clone();
         let thumb = s.thumb_job(id, 256).unwrap().cache.unwrap().1;
-        (thumb, Session::full_view_key(&p), Session::variant_key(&p, &p.develop, 128))
+        let terms = s.view_terms(&p);
+        (thumb, Session::full_view_key(&p, terms), Session::variant_key(&p, &p.develop, 128, terms))
     };
     let all = |s: &mut Session| [serial_a, serial_b, named_a, named_b].map(|id| keys(s, id));
     let differ = |a: &(lcc_preview::Hash128, lcc_preview::Hash128, lcc_preview::Hash128),

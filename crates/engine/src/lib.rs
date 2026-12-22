@@ -3374,6 +3374,8 @@ mod tests_brightness;
 #[cfg(test)]
 mod tests_browse_profile;
 #[cfg(test)]
+mod tests_cache_keys;
+#[cfg(test)]
 mod tests_camera_layers;
 #[cfg(test)]
 mod tests_camera_profile_defaults;

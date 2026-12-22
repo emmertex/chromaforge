@@ -266,8 +266,13 @@ fn only_the_files_the_rules_match_get_new_cache_keys() {
             // (the key without the term: that of the same photo read as a camera raw)
             let camera = Photo { format: "NEF".into(), ..p.clone() };
             assert_eq!(cache_term(&camera), 0, "{name} as a camera raw");
-            assert_eq!(Session::variant_key(&p, &p.develop, 128) == Session::variant_key(&camera, &p.develop, 128), !concerned, "{name}");
-            assert_eq!(Session::full_view_key(&p) == Session::full_view_key(&camera), !concerned, "{name}");
+            let (terms, camera_terms) = (s.view_terms(&p), s.view_terms(&camera));
+            assert_eq!(
+                Session::variant_key(&p, &p.develop, 128, terms) == Session::variant_key(&camera, &p.develop, 128, camera_terms),
+                !concerned,
+                "{name}"
+            );
+            assert_eq!(Session::full_view_key(&p, terms) == Session::full_view_key(&camera, camera_terms), !concerned, "{name}");
         }
         // the app's own pixel-shift merge is read as the camera's raw
         p.merge_sources = Some(Default::default());

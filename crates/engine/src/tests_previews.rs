@@ -136,7 +136,7 @@ fn one_to_one_previews_are_discarded_on_their_own() {
     let id = ids[0];
     let p = s.catalog.photo(id).unwrap().clone();
     s.execute("library.buildPreviews", &json!({"size": "full", "ids": [id.0], "wait": true})).unwrap();
-    let full = Session::full_view_key(&p);
+    let full = Session::full_view_key(&p, s.view_terms(&p));
     // (the view preview is written once the render hands it over)
     assert!(s.media.rendered.contains(full), "1:1 preview built");
     let img = s.media.rendered.get(full).unwrap();

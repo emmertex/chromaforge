@@ -298,7 +298,7 @@ pub(crate) fn jobs_for(s: &mut Session, id: lcc_catalog::PhotoId, edge: Option<u
         && let Some(j) = view.as_mut()
         && let Some((_, key)) = j.view_cache.as_mut()
     {
-        *key = Session::full_view_key(&p);
+        *key = Session::full_view_key(&p, s.view_terms(&p));
     }
     // the larger render goes first: the one after it renders from the source it loaded (see
     // `run_photo`), which must not be smaller than what it needs
@@ -782,7 +782,7 @@ pub struct Discarded {
 /// those not built or shown for that long. A preview held only in memory (no library on disk) has
 /// no age and is kept unless all go.
 pub fn discard_full(s: &Session, ids: &[lcc_catalog::PhotoId], older_than: Option<std::time::Duration>) -> Discarded {
-    let keys: Vec<_> = ids.iter().filter_map(|id| s.catalog.photo(*id)).map(|p| Session::full_view_key(p)).collect();
+    let keys: Vec<_> = ids.iter().filter_map(|id| s.catalog.photo(*id)).map(|p| Session::full_view_key(p, s.view_terms(p))).collect();
     discard_keys(&s.media.rendered, &keys, older_than)
 }
 
@@ -820,7 +820,11 @@ pub(crate) struct OldFullPreviews {
 /// What [`auto_discard`] would look at, or `None` when 1:1 previews never expire.
 fn old_full_previews(s: &Session) -> Option<OldFullPreviews> {
     let age = s.preview_prefs.discard_full.max_age()?;
-    Some(OldFullPreviews { cache: s.media.rendered.clone(), keys: s.catalog.photos().map(|p| Session::full_view_key(p)).collect(), age })
+    Some(OldFullPreviews {
+        cache: s.media.rendered.clone(),
+        keys: s.catalog.photos().map(|p| Session::full_view_key(p, s.view_terms(p))).collect(),
+        age,
+    })
 }
 
 /// The caches [`OldFullPreviews::discard`] ran for, and the thread it ran on (tests).

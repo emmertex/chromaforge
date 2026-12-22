@@ -1302,6 +1302,23 @@ impl MediaCache {
         }
     }
 
+    /// The [`KeyTerms`] of a render of photo `p` with `settings`: the one place they are put together.
+    pub(crate) fn key_terms(&self, p: &Photo, settings: &DevelopSettings) -> KeyTerms {
+        // (AI masks on an automatic selection re-render when the Subject or scene model changes)
+        let models = if lcc_pipeline::auto_mask::needed(settings) {
+            lcc_pipeline::auto_mask::model_generation().wrapping_add(1).wrapping_mul(0x2545_f491_4f6c_dd1d)
+        } else {
+            0
+        };
+        // (and a Content-Aware spot when its network is switched, arrives or goes)
+        // (and a linear DNG whose render an update of the app changed)
+        let salt =
+            self.denoise_salt(p.id, settings) ^ models ^ lcc_pipeline::spots::fill_model_stamp(&settings.spots) ^ crate::linear_dng::cache_term(p);
+        // (a file another device sent, a smart preview where a thumbnail stood in, renders afresh: what is shown from
+        // the old one is not this key's picture any more)
+        KeyTerms { salt, arrival: self.arrival(p.id) }
+    }
+
     /// How to load photo `p` at `level`: from the cache when its source is there, else from its file (with its denoised
     /// picture beside it when it has one), its smart preview or the demo scene.
     pub fn source_ref(&mut self, p: &Photo, level: SourceLevel) -> SourceRef {
@@ -2641,17 +2658,102 @@ fn with_term(mut k: Hasher128, term: u64) -> Hash128 {
     k.finish()
 }
 
+/// What a render of a photo with some settings depends on beyond its pixels, its settings and its size: the one
+/// place those terms are collected ([`MediaState::key_terms`]) and the one way they enter a key ([`Self::fold`]). Every
+/// cache key of a render (the in-memory job key [`memory_key`], the grid thumbnail's [`thumb_key`], and the kept
+/// view, 1:1 view and variant or face tile keys [`kept_key`]) takes its terms from here, so a term added here
+/// reaches all of them, and a picture made before it changed is not served for the one after.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeyTerms {
+    /// The picture the render reads or makes with: its denoised product ([`MediaState::denoise_salt`]), the auto-mask
+    /// model generation, the Content-Aware fill model and the linear-DNG renderer term. 0 when it uses none.
+    pub salt: u64,
+    /// The last arrival of the photo's file from another device ([`MediaState::arrival`]): 0 for none, and for a
+    /// render from the thumbnail-level source ([`Self::at`]).
+    pub arrival: u64,
+}
+
+impl KeyTerms {
+    /// The terms as one number, 0 when there are none: what a key mixes in (only when it is not 0, so a render that
+    /// has no term keeps the key it had before there were any).
+    pub(crate) fn fold(self) -> u64 {
+        self.salt ^ self.arrival.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    /// The terms of a render reading `level`: a file another device sent renders afresh, not what is made from the
+    /// thumbnail level (grid thumbnails are cached by their own key and the better file changes little of them).
+    pub(crate) fn at(self, level: SourceLevel) -> Self {
+        if level == SourceLevel::Thumb { Self { arrival: 0, ..self } } else { self }
+    }
+
+    /// The salt of a grid thumbnail's [`thumb_key`] made from `level`: a thumbnail read from the preview source is
+    /// cached apart from one read from the thumbnail source (blurry thumbnails cached for tight crops before issue
+    /// #1197 render again). The arrival is not in it ([`Self::at`]).
+    pub(crate) fn thumb_salt(self, level: SourceLevel) -> u64 {
+        if level == SourceLevel::Thumb { self.salt } else { self.salt ^ (level as u64).wrapping_mul(0x5851_f42d_4c95_7f2d) }
+    }
+}
+
+/// The in-memory key of a render job: its settings (`settings_hash`), size, crop, source `level`, photo `id`, `content`
+/// ([`content_term`]) and `terms`. The photo id is in it because two photos with the same settings and size must not
+/// share a result (a view slot showing photo A would otherwise look current for photo B), the content because a file
+/// changed on disk (Reload) renders afresh, the terms because a changed denoise, model or arrival must not serve a
+/// stale picture. Both [`Session::render_job`] and [`Session::preview_job`] build theirs here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn memory_key(
+    settings_hash: u64,
+    max_w: usize,
+    max_h: usize,
+    apply_crop: bool,
+    level: SourceLevel,
+    id: PhotoId,
+    content: u64,
+    terms: KeyTerms,
+) -> u64 {
+    settings_hash
+        ^ ((max_w as u64) << 40)
+        ^ ((max_h as u64) << 20)
+        ^ (apply_crop as u64)
+        ^ (level as u64) << 60
+        ^ id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ content.rotate_left(17)
+        ^ terms.fold()
+}
+
+/// The part of a pixels' identity that a job's in-memory key and its decode share: the low bits of [`source_key_of`].
+pub(crate) fn content_term(content_key: &str) -> u64 {
+    source_key_of(content_key).0 as u64
+}
+
+/// What a decode of the file with this `content_key` is shared under.
+fn source_key_of(content_key: &str) -> Hash128 {
+    Hasher128::new().str(content_key).finish()
+}
+
+/// A kept render's cache key of kind `kind` ("view", "variant"): the photo's pixels, its `settings_hash`, a `shape`
+/// (the crop flag of a view, the edge of a tile), the renderer version, the camera profiles, its sensor maps and its
+/// `terms` ([`KeyTerms`]; mixed in only when not 0, so the keys of renders without a term stay valid). The view,
+/// the 1:1 view (built on it), the variant and the face tile keys are all made here.
+pub(crate) fn kept_key(p: &Photo, kind: &str, settings_hash: u64, shape: u64, terms: KeyTerms) -> Hash128 {
+    let mut k = Hasher128::new();
+    k.str(&pixels_key(p))
+        .str(kind)
+        .u64(settings_hash)
+        .u64(shape)
+        .u64(RENDER_CACHE_VERSION)
+        .u64(crate::camera_profiles::cache_key())
+        .u64(sensor_key(p));
+    with_term(k, terms.fold())
+}
+
 /// A grid thumbnail's cache key: the photo's pixels (`content_key`), its settings, the bucket, the renderer
-/// `version`, the camera profiles, the `sensor` maps ([`sensor_key`]), and (a render from a denoised picture) its
-/// `salt`.
-fn thumb_key(content_key: &str, settings_hash: u64, bucket: usize, version: u64, sensor: u64, salt: u64) -> Hash128 {
+/// `version`, the camera profiles, the `sensor` maps ([`sensor_key`]), and its `salt` ([`KeyTerms::thumb_salt`]; no
+/// arrival, which a thumbnail's key leaves out on purpose, [`KeyTerms::at`]).
+pub(crate) fn thumb_key(content_key: &str, settings_hash: u64, bucket: usize, version: u64, sensor: u64, salt: u64) -> Hash128 {
     let mut k = Hasher128::new();
     k.str(content_key).u64(settings_hash).u64(bucket as u64).u64(version).u64(crate::camera_profiles::cache_key()).u64(sensor);
-    // (only a render that uses a denoised picture has it in its key, so every other thumbnail stays valid)
-    if salt != 0 {
-        k.u64(salt);
-    }
-    k.finish()
+    // (only a render that has a term has it in its key, so every other thumbnail stays valid)
+    with_term(k, salt)
 }
 
 /// How many renderer versions back a missing photo's thumbnail is looked for ([`KeptThumb::picture`]).
@@ -2948,39 +3050,15 @@ impl crate::Session {
         // share a result (a view slot showing photo A would otherwise look current for photo B)
         // …and so is the file's content: a file changed on disk (Reload) renders afresh
         let content_key = pixels_key(&p);
-        let source_key = Hasher128::new().str(&content_key).finish();
+        let source_key = source_key_of(&content_key);
         let content = source_key.0 as u64;
         // Temporary "before" settings must not replace the photo's cached develop hash.
         let settings_hash = if before || uncropped { settings.hash64() } else { self.media.settings_hashes.get(id, &settings) };
-        // (AI masks on an automatic selection re-render when the Subject or scene model changes)
-        let models = if lcc_pipeline::auto_mask::needed(&settings) {
-            lcc_pipeline::auto_mask::model_generation().wrapping_add(1).wrapping_mul(0x2545_f491_4f6c_dd1d)
-        } else {
-            0
-        };
-        // (and a Content-Aware spot when its network is switched, arrives or goes)
-        // (and a linear DNG whose render an update of the app changed)
-        let salt = self.media.denoise_salt(id, &settings)
-            ^ models
-            ^ lcc_pipeline::spots::fill_model_stamp(&settings.spots)
-            ^ crate::linear_dng::cache_term(&p);
-        let key = settings_hash
-            ^ ((max_w as u64) << 40)
-            ^ ((max_h as u64) << 20)
-            ^ (apply_crop as u64)
-            ^ (level as u64) << 60
-            ^ id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            ^ content.rotate_left(17)
-            ^ salt
-            // a file another device sent (a smart preview where a thumbnail stood in) renders afresh: what is
-            // shown from the old one is not this key's picture any more. Not for grid thumbnails (cached by
-            // their own key, and the better file changes little of them)
-            ^ if level == SourceLevel::Thumb { 0 } else { self.media.arrival(id).wrapping_mul(0x2545_f491_4f6c_dd1d) };
+        let terms = self.media.key_terms(&p, &settings).at(level);
+        let key = memory_key(settings_hash, max_w, max_h, apply_crop, level, id, content, terms);
         let version = self.media.thumb_version;
         let sensor = sensor_key(&p);
-        // (a thumbnail read from the preview source is cached apart from one read from the thumbnail
-        // source: blurry thumbnails cached for tight crops before issue #1197 render again)
-        let thumb_salt = if level == SourceLevel::Thumb { salt } else { salt ^ (level as u64).wrapping_mul(0x5851_f42d_4c95_7f2d) };
+        let thumb_salt = terms.thumb_salt(level);
         let cache = thumb_bucket.map(|b| (self.media.rendered.clone(), thumb_key(&content_key, settings_hash, b, version, sensor, thumb_salt)));
         // a thumbnail of the photo's own settings is its latest grid picture too, and the one its cell
         // keeps showing while the original is missing
@@ -3062,11 +3140,15 @@ impl crate::Session {
     /// temporary preview while hovering a preset or profile; nothing is committed or cached).
     pub fn preview_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool, settings: &DevelopSettings) -> Option<RenderJob> {
         let mut job = self.render_job(id, max_w, max_h, false, apply_crop)?;
+        let p = self.rendered_photo_of(id)?;
         job.settings = Arc::new(settings.clone());
         job.latest = None;
         job.kept = None;
         job.placement = None;
-        job.key = settings.hash64() ^ ((max_w as u64) << 40) ^ ((max_h as u64) << 20) ^ (apply_crop as u64) ^ (job.level as u64) << 60;
+        // the key of any render of this photo with these settings (the photo, its content and what its render
+        // depends on beyond them), not a formula of its own
+        let terms = self.media.key_terms(&p, settings).at(job.level);
+        job.key = memory_key(settings.hash64(), max_w, max_h, apply_crop, job.level, id, content_term(&pixels_key(&p)), terms);
         Some(job)
     }
 
@@ -3080,17 +3162,10 @@ impl crate::Session {
         Some(job)
     }
 
-    /// Cache key of a variant thumbnail ([`Self::variant_job`]).
-    pub fn variant_key(p: &Photo, settings: &DevelopSettings, edge: usize) -> Hash128 {
-        let mut k = Hasher128::new();
-        k.str(&pixels_key(p))
-            .str("variant")
-            .u64(settings.hash64())
-            .u64(edge as u64)
-            .u64(RENDER_CACHE_VERSION)
-            .u64(crate::camera_profiles::cache_key())
-            .u64(sensor_key(p));
-        with_term(k, crate::linear_dng::cache_term(p))
+    /// Cache key of a variant thumbnail ([`Self::variant_job`]): `terms` are those of its render
+    /// ([`MediaState::key_terms`] of `settings`, [`KeyTerms::at`] the source level it reads).
+    pub(crate) fn variant_key(p: &Photo, settings: &DevelopSettings, edge: usize, terms: KeyTerms) -> Hash128 {
+        kept_key(p, "variant", settings.hash64(), edge as u64, terms)
     }
 
     /// A thumbnail of `id` rendered with `settings` instead of its own (profile and preset
@@ -3103,7 +3178,7 @@ impl crate::Session {
         let edge = edge.clamp(16, SourceLevel::Thumb.max_edge());
         let level = SourceLevel::Thumb;
         let source = self.media.source_ref(&p, level);
-        let ck = Self::variant_key(&p, settings, edge);
+        let ck = Self::variant_key(&p, settings, edge, self.media.key_terms(&p, settings).at(level));
         Some(RenderJob {
             drawn_view_cache: false,
             on_screen: false,
@@ -3172,7 +3247,7 @@ impl crate::Session {
         let needed = (edge as f64 * w.max(h) / side).ceil().min(SourceLevel::Preview.max_edge() as f64);
         let level = SourceLevel::for_size(needed as usize);
         let source = self.media.source_ref(&p, level);
-        let ck = Self::variant_key(&p, &settings, edge);
+        let ck = Self::variant_key(&p, &settings, edge, self.media.key_terms(&p, &settings).at(level));
         let preview_cut = self.face_preview_cut(&p, rect, edge, needed as usize);
         Some(RenderJob {
             drawn_view_cache: false,
@@ -3219,23 +3294,23 @@ impl crate::Session {
         Some(crate::face_tiles::PreviewCut { path, loader, want, min, rect, aspect, edge })
     }
 
-    /// Size-independent cache key of a photo's view render (loupe) for its current settings.
-    fn view_key(p: &Photo, apply_crop: bool) -> Hash128 {
-        let mut k = Hasher128::new();
-        k.str(&pixels_key(p))
-            .str("view")
-            .u64(if apply_crop { p.develop.hash64() } else { without_crop(&p.develop).hash64() })
-            .u64(apply_crop as u64)
-            .u64(RENDER_CACHE_VERSION)
-            .u64(crate::camera_profiles::cache_key())
-            .u64(sensor_key(p));
-        with_term(k, crate::linear_dng::cache_term(p))
+    /// The [`KeyTerms`] of a view render of `p` (the loupe's, its 1:1 preview): of its own settings, from a source
+    /// above the thumbnail level. What [`Self::view_key`] and [`Self::full_view_key`] are made with.
+    pub(crate) fn view_terms(&self, p: &Photo) -> KeyTerms {
+        self.media.key_terms(p, &p.develop)
+    }
+
+    /// Size-independent cache key of a photo's view render (loupe) for its current settings; `terms` are
+    /// [`Self::view_terms`].
+    pub(crate) fn view_key(p: &Photo, apply_crop: bool, terms: KeyTerms) -> Hash128 {
+        let settings_hash = if apply_crop { p.develop.hash64() } else { without_crop(&p.develop).hash64() };
+        kept_key(p, "view", settings_hash, apply_crop as u64, terms)
     }
 
     /// Key of the photo's 1:1 preview (Build 1:1 Previews): kept apart from the standard view
     /// preview so it can be discarded on its own (`library.discardPreviews`).
-    pub(crate) fn full_view_key(p: &Photo) -> Hash128 {
-        let v = Self::view_key(p, true).0;
+    pub(crate) fn full_view_key(p: &Photo, terms: KeyTerms) -> Hash128 {
+        let v = Self::view_key(p, true, terms).0;
         Hasher128::new().u64(v as u64).u64((v >> 64) as u64).str("1:1").finish()
     }
 
@@ -3244,7 +3319,7 @@ impl crate::Session {
     pub fn loupe_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool) -> Option<RenderJob> {
         let mut job = self.render_job(id, max_w, max_h, false, apply_crop)?;
         let p = self.rendered_photo_of(id)?;
-        job.view_cache = Some((self.media.rendered.clone(), Self::view_key(&p, apply_crop)));
+        job.view_cache = Some((self.media.rendered.clone(), Self::view_key(&p, apply_crop, self.view_terms(&p))));
         job.latest = Some((self.media.rendered.clone(), latest_view_key(&p, apply_crop)));
         Some(job)
     }
@@ -3366,7 +3441,7 @@ impl crate::Session {
     /// `load`, one held only on disk is read into memory on a background thread for next time.
     pub fn full_preview_in_memory(&self, id: PhotoId, load: bool) -> Option<Arc<lcc_raster::Rgba8>> {
         let p = self.rendered_photo_of(id)?;
-        let key = Self::full_view_key(&p);
+        let key = Self::full_view_key(&p, self.view_terms(&p));
         if let Some(img) = self.media.rendered.get_in_memory(key) {
             return Some(img);
         }
@@ -3392,13 +3467,15 @@ impl crate::Session {
         let p = self.rendered_photo_of(id)?;
         let small = self.thumb_job(id, THUMB_SOURCE_EDGE)?;
         // (the thumbnail job itself starts with the cached thumbnail, after the sharper embedded preview)
-        let mut cached = vec![(self.media.rendered.clone(), Self::view_key(&p, apply_crop))];
+        let terms = self.view_terms(&p);
+        let mut cached = vec![(self.media.rendered.clone(), Self::view_key(&p, apply_crop, terms))];
         // a 1:1 preview (Build 1:1 Previews) stands in when there is no standard one
         if apply_crop {
-            cached.push((self.media.rendered.clone(), Self::full_view_key(&p)));
+            cached.push((self.media.rendered.clone(), Self::full_view_key(&p, terms)));
         }
-        let h = Hasher128::new().str(&pixels_key(&p)).str("quick").u64(p.develop.hash64()).u64(apply_crop as u64).finish();
-        let key = h.0 as u64;
+        let mut h = Hasher128::new();
+        h.str(&pixels_key(&p)).str("quick").u64(p.id.0).u64(p.develop.hash64()).u64(apply_crop as u64);
+        let key = with_term(h, terms.fold()).0 as u64;
         let as_shot = crate::import::looks_as_shot(&p);
         let want = self.placement_with(&p, &p.develop, apply_crop);
         // its last view, else its last grid thumbnail (an edited photo's: its edit, if older); browsed or imported,
