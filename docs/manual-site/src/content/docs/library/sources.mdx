@@ -15,7 +15,7 @@ import Shot from '../../../components/Shot.astro';
 
 - **Catalog**: **All Photographs**, **Quick Collection**, **Previous Import**, **Recently Added**, **Picks**, **On This Day**, **Recently Deleted**; **Missing** and **Previous Export** appear when they apply. Counts show beside each.
 - **On This Day**: photos and videos captured on today's month/day in earlier years, grouped by year. Under the grid's header, in every layout, step to the previous or next calendar day, enter any `MM-DD` (including `02-29`) and press Enter, and play the visible memories as a slideshow. The filters and the sort apply as in any other view, and leaving **On This Day** brings back the sort you had. The **View ▸ Open On This Day Memories** command opens today's memories. Capture dates come from the catalog; items without a known capture date are not included.
-- **By Date**: year, month, day tree from capture time.
+- **By Date**: year, month, day tree from capture time. It is a panel of its own under **Catalog**: fold it from its header, or hide it from **Window ▸ Sidebar Sections** or the panel menu.
 - **Folders**: the folders your photos were imported from, with counts including subfolders. Each disk is a row of its own.
   - Right-click: **Rename Folder…**, **Move Folder To…** (on disk; photos relinked; undoable), **New Folder on Disk…**, **Show in File Manager**, **Synchronize**, **Remove**, a colour **Label**.
   - A folder made with **New Folder on Disk…** (or **+ ▸ Create Folder…** in the Folders header) is listed and shown at once, before any photo is in it.
@@ -27,8 +27,8 @@ import Shot from '../../../components/Shot.astro';
   - A folder that cannot be listed shows the reason instead of an empty "No photos in this folder".
 - **Local**: browse any folder on disk without importing; see [Import](../import/). A folder under Local shows every photo in it, including those already in the library.
 - **Quick Collection** (`B` toggles a photo in): **Cmd/Ctrl+B** shows it, **Cmd/Ctrl+Alt+B** clears it, **Cmd/Ctrl+Shift+B** saves it as a collection.
-- **Move to Folder**, **Show in file manager**, **Delete** (to Recently Deleted), **Restore**, **Delete Permanently**, **Delete from Disk** (moves the files to the system trash; the Delete dialog acts on the photos it asked about, even if the selection changes while it is open, a sidecar a raw and its JPEG share goes only when both files went, and a sidecar spelled like another file's on a case-sensitive disk stays with that file. XMP writes still waiting are made first. When some files can't go to the trash, a message says how many; their photos stay in the library).
-- **Delete Rejected** removes every rejected photo; **Hide Rejected Photos** just filters them out.
+- **Move to Folder**, **Show in file manager**, **Delete** (to Recently Deleted), **Restore**, **Delete Permanently**, **Delete from Disk** (moves the files to the system trash; the Delete dialog acts on the photos it asked about, even if the selection changes while it is open, a sidecar a raw and its JPEG share goes only when both files went, and a sidecar spelled like another file's on a case-sensitive disk stays with that file. XMP writes still waiting are made first. The files go to the trash in the background, in batches (on a Mac, one Finder request and one trash sound per batch), so the window stays usable; the activity row shows the progress and its ✕ stops between batches, and the photos whose files went leave the library when it finishes. When some files can't go to the trash, a message says how many; their photos stay in the library).
+- **Delete Rejected** removes every rejected photo (with **Move to Trash**, their files go as with Delete from Disk); **Hide Rejected Photos** just filters them out.
 - Drag the left-panel sections to reorder; show or hide them with **View ▸ Show Sidebar Section**.
 
 <Aside type="note" title="Modern layout">

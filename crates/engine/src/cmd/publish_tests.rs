@@ -35,10 +35,13 @@ fn library(tag: &str) -> (lcc_testkit::TempDir, Session) {
     let mut s = Session::new().with_fs();
     s.open_library(root.join("lib"), false).unwrap();
     let bin = root.join("trash");
-    s.trash = Some(std::sync::Arc::new(move |p: &Path| {
+    s.trash = Some(std::sync::Arc::new(move |paths: &[std::path::PathBuf]| {
         std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
-        let name = p.file_name().ok_or("no file name")?;
-        std::fs::rename(p, bin.join(name)).map_err(|e| e.to_string())
+        for p in paths {
+            let name = p.file_name().ok_or("no file name")?;
+            std::fs::rename(p, bin.join(name)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }));
     (root, s)
 }

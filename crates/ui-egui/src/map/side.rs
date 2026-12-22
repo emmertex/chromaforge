@@ -68,6 +68,7 @@ pub fn search_online(app: &mut LccApp, q: &str) -> Result<Value, String> {
         let endpoint = app.map.prefs.endpoint.clone();
         let query = q.to_string();
         let (tx, rx) = std::sync::mpsc::channel();
+        // (no row: one short query, over in a moment)
         let spawned = std::thread::Builder::new().name("map-search".into()).spawn(move || {
             let r =
                 lcc_geo::geocode::Nominatim::new(&endpoint).and_then(|n| n.search(lcc_geo::geocode::Consent::Granted, &query)).map_err(|e| match e {
@@ -91,6 +92,9 @@ pub(crate) fn go_to_location(app: &mut LccApp, name: &str) {
     app.map.active_location = Some(l.name);
     app.map.location_matches.clear();
 }
+
+/// What a stopped online lookup sends back in place of its places: nothing to apply, nothing to report.
+const CANCELLED: &str = "cancelled";
 
 pub fn lookup(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let overwrite = p.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
@@ -121,10 +125,19 @@ pub fn lookup(app: &mut LccApp, p: &Value) -> Result<Value, String> {
                 }
                 let endpoint = app.map.prefs.endpoint.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
+                // (the row can be stopped: the lookup asks it before each photo, and a stopped run applies nothing)
+                let row = app.session.activity.start("geocode", "Looking up places", lcc_engine::activity::Cancel::Yes);
                 let spawned = std::thread::Builder::new().name("map-geocode".into()).spawn(move || {
-                    // the same loop as `map.reverseGeocode` provider online ([`online::lookup`]), then the places are
+                    // the same loop as `map.reverseGeocode` provider online ([`online::lookup_watched`]), then the places are
                     // applied on the UI thread by that command's `given` provider, `stopped` included
-                    let r = online::lookup(&endpoint, &batch.todo).map(|found| found.given_params(overwrite)).map_err(|e| e.to_string());
+                    let total = batch.todo.len() as u64;
+                    let r = online::lookup_watched(&endpoint, &batch.todo, &mut |n| {
+                        row.progress(n as u64, total);
+                        !row.is_cancelled()
+                    })
+                    .map_err(|e| e.to_string())
+                    .and_then(|found| if found.cancelled { Err(CANCELLED.to_string()) } else { Ok(found.given_params(overwrite)) });
+                    drop(row);
                     let _ = tx.send(r);
                 });
                 spawned.map_err(|e| e.to_string())?;
@@ -186,6 +199,7 @@ pub fn poll_jobs(app: &mut LccApp, ctx: &egui::Context) {
                     Ok(v) => report_lookup(app, ctx, &v),
                     Err(e) => app.toast_error(ctx, e),
                 },
+                Ok(Err(e)) if e == CANCELLED => {}
                 Ok(Err(e)) => app.toast_error(ctx, e),
                 Err(TryRecvError::Empty) => keep.push(Job::Geocode(rx)),
                 Err(TryRecvError::Disconnected) => {}

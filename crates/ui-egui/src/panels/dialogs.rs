@@ -234,6 +234,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         return;
     }
     let Some(mut dlg) = app.ui.dialog.clone() else { return };
+    let top_before = crate::widgets::top_modal(ctx);
     let at_start = dlg.clone();
     // Esc with a popup open in the dialog (a dropdown, a date picker's calendar) closes the popup
     // only: claimed before the dialog is drawn, since the popup is gone once it has handled the key
@@ -2721,6 +2722,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             close = true;
         }
     }
+    let own_layer = shown.as_ref().map(|w| w.response.layer_id);
     if let Some(w) = shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
         ctx.move_to_top(w.response.layer_id);
@@ -2728,7 +2730,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
     // (while the shortcuts editor records a key, it takes Esc itself to cancel; an open popup in
     // the dialog, such as a date picker's calendar, takes it to close itself)
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !crate::widgets::escape_taken(ctx) {
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !crate::widgets::escape_taken(ctx) && crate::widgets::esc_for(own_layer, top_before) {
         close = true;
     }
     if confirm {
@@ -4029,7 +4031,10 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         Dialog::VignettingReplace { photo, .. } => crate::panels::edit::replace_vignetting_calibration(app, *photo),
         Dialog::DeleteRejected { recycle, .. } => {
             let r = app.run("library.deleteRejected", json!({"files": if *recycle { "recycle" } else { "keep" }, "confirm": true}));
-            if let Ok(v) = &r {
+            // (moved in the background: the task says how many went when it finishes)
+            if let Ok(v) = &r
+                && v.get("background") != Some(&serde_json::Value::Bool(true))
+            {
                 let n = v["deleted"].as_u64().unwrap_or(0);
                 let text = if *recycle {
                     crate::i18n::tr_format!("{n} rejected photos moved to the trash", n = n)
@@ -4504,7 +4509,7 @@ pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
     let roomy = screen.width() >= crate::settings_screen::ROOMY;
-    let mut cancel = crate::dialog_frame::esc_closes(false, app.text_focus, ctx);
+    let mut cancel = crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, egui::Id::new("app-export-dialog"));
     let mut go = false;
     let n = export_targets(app).len().max(1);
     // last frame's section tops, for the rail's highlight

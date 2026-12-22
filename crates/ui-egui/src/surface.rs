@@ -248,8 +248,8 @@ fn zoom_percent(app: &LccApp) -> f64 {
 
 /// Puts interface value `target` (a [`ls::targets::TargetKind::Ui`] target: a brush, overlay, Remove or spots slider, the
 /// zoom) at `v`, held to the target's range. Not document state: nothing is recorded for Undo. The one place the panels'
-/// sliders for these values write, and what the `ui.set` command runs (so a script, MCP and a control surface move the
-/// same value a drag does). An id that is no such target changes nothing (`ui.set` refuses it first).
+/// sliders for these values write, and what the `ui.setValue` command runs (so a script, MCP and a control surface move the
+/// same value a drag does). An id that is no such target changes nothing (`ui.setValue` refuses it first).
 pub(crate) fn set_ui_value(app: &mut LccApp, target: &str, v: f64) {
     let Some(spec) = ls::targets::target_spec(target).filter(|s| s.kind == TargetKind::Ui) else { return };
     let v = spec.clamp(v) as f32;

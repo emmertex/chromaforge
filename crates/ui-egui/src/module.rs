@@ -158,6 +158,9 @@ pub enum PanelId {
 
     Catalog,
 
+    /// By Date: the catalog's photos by year, month and day (Library's and Map's left column, after Catalog).
+    Dates,
+
     Folders,
 
     Collections,
@@ -225,6 +228,7 @@ impl PanelId {
             | PanelId::History
             | PanelId::Navigator
             | PanelId::Catalog
+            | PanelId::Dates
             | PanelId::Folders
             | PanelId::Local
             | PanelId::Collections
@@ -473,10 +477,18 @@ struct Develop;
 /// How long the status line keeps a refused command's message (seconds).
 pub const REFUSAL_STATUS_SECS: f64 = 5.0;
 
-pub const LIBRARY_LEFT: &[PanelId] =
-    &[PanelId::Navigator, PanelId::Catalog, PanelId::Folders, PanelId::Collections, PanelId::Versions, PanelId::Publish, PanelId::Local];
+pub const LIBRARY_LEFT: &[PanelId] = &[
+    PanelId::Navigator,
+    PanelId::Catalog,
+    PanelId::Dates,
+    PanelId::Folders,
+    PanelId::Collections,
+    PanelId::Versions,
+    PanelId::Publish,
+    PanelId::Local,
+];
 /// Map's left column: the catalog's photo pickers, in Library's order (no Navigator yet).
-pub const MAP_LEFT: &[PanelId] = &[PanelId::Catalog, PanelId::Folders, PanelId::Collections];
+pub const MAP_LEFT: &[PanelId] = &[PanelId::Catalog, PanelId::Dates, PanelId::Folders, PanelId::Collections];
 pub const LIBRARY_RIGHT: &[PanelId] = &[PanelId::QuickDevelop, PanelId::Keywording, PanelId::KeywordList, PanelId::Metadata];
 
 pub const DEVELOP_LEFT: &[PanelId] =

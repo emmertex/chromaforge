@@ -1237,9 +1237,19 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
             (p.id, crate::smart::sharded_file_path(&dir, p), Some(source), proxy_look(p), proxy_headroom(p))
         })
         .collect();
+    let row = s.activity.start(
+        "previews",
+        "Refreshing smart previews",
+        crate::activity::Cancel::Drop(
+            "each proxy is replaced whole, and the folder is marked checked only when all are done: the next opening tries again",
+        ),
+    );
     std::thread::Builder::new()
         .name("lc-smart-look".into())
-        .spawn(move || refresh_stale(&dir, jobs))
+        .spawn(move || {
+            let _row = row;
+            refresh_stale(&dir, jobs);
+        })
         .map_err(|e| log::warn!("smart previews: could not start the look refresh: {e}"))
         .ok()
 }
