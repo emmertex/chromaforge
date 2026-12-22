@@ -671,3 +671,46 @@ fn a_preset_depth_is_checked_against_its_format() {
     assert!(e.contains("16, 32"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Every way Edit In writes a new file leaves a file that is already at the name alone and takes the next number: Edit a
+/// Copy of the file, and a rendered TIFF, PNG, OpenEXR, DNG, PSD, and the layered PSD of Open as Layers (seven writes,
+/// one call each: one switched back to a replacing writer replaces the file the test planted).
+#[test]
+fn no_edit_in_write_replaces_a_file_at_its_name() {
+    // (tag, the photo's file, the command and its params, the rival's name, what the next name ends in)
+    type Case = (&'static str, &'static str, &'static str, serde_json::Value, &'static str, &'static str);
+    let cases: [Case; 7] = [
+        ("copy", "pic.png", "photo.editIn", json!({"mode": "copy"}), "pic-Edit.png", "pic-Edit-2.png"),
+        ("tiff", "pic.png", "photo.editIn", json!({"format": "tiff"}), "pic-Edit.tif", "pic-Edit-2.tif"),
+        ("png", "pic.png", "photo.editIn", json!({"format": "png"}), "pic-Edit.png", "pic-Edit-2.png"),
+        ("exr", "pic.png", "photo.editIn", json!({"format": "exr", "bitDepth": 16}), "pic-Edit.exr", "pic-Edit-2.exr"),
+        ("dng", "pic.dng", "photo.editIn", json!({"format": "dng"}), "pic-Edit.dng", "pic-Edit-2.dng"),
+        ("psd", "pic.png", "photo.editIn", json!({"format": "psd"}), "pic-Edit.psd", "pic-Edit-2.psd"),
+        ("layers", "pic.png", "photo.openAsLayers", json!({}), "pic-Layers.psd", "pic-Layers-2.psd"),
+    ];
+    for (tag, file, cmd, params, rival, next) in cases {
+        let dir = temp_dir(&format!("rival-{tag}"));
+        let src = dir.join(file);
+        if file.ends_with(".dng") {
+            std::fs::write(&src, test_dng()).unwrap();
+        } else {
+            write_png(&src, 9, 24, 16);
+        }
+        let mut s = session(&dir);
+        let id = import(&mut s, &src);
+        s.selection = crate::Selection::single(id);
+        std::fs::write(dir.join(rival), b"theirs").unwrap();
+        let mut p = params;
+        p["preset"] = json!("External Editor");
+        if cmd == "photo.openAsLayers" {
+            p["ids"] = json!([id.0, id.0]);
+        } else {
+            p["id"] = json!(id.0);
+        }
+        let r = s.execute(cmd, &p).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        assert!(r["path"].as_str().is_some_and(|w| w.ends_with(next)), "{tag}: {r}");
+        assert_eq!(std::fs::read(dir.join(rival)).unwrap(), b"theirs", "{tag}: the file that was there is as it was");
+        assert!(dir.join(next).metadata().is_ok_and(|m| m.len() > 6), "{tag}: the copy is at the next name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
