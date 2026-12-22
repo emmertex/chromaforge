@@ -107,19 +107,44 @@ pub fn start_over_counts(cat: &Catalog, import: ImportId, cancel: &AtomicBool) -
     if cat.import_is_damaged(import) {
         return Err(CountsRefusal::Damaged);
     }
-    Ok(count(cat, import, cancel))
+    Ok(count(cat, import, &mut Ticker::new(Some(cancel))))
 }
 
-fn count(cat: &Catalog, import: ImportId, cancel: &AtomicBool) -> Option<StartOverCounts> {
+/// Whether all of `photos` are in `set`, counted item by item (`None`: the flag was raised).
+fn all_in(photos: &[PhotoId], set: &HashSet<PhotoId>, t: &mut Ticker<'_>) -> Option<bool> {
+    for p in photos {
+        if t.tick() {
+            return None;
+        }
+        if !set.contains(p) {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// Whether any of `photos` is in `set`, counted item by item (`None`: the flag was raised).
+fn any_in(photos: &[PhotoId], set: &HashSet<PhotoId>, t: &mut Ticker<'_>) -> Option<bool> {
+    for p in photos {
+        if t.tick() {
+            return None;
+        }
+        if set.contains(p) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+pub(super) fn count(cat: &Catalog, import: ImportId, t: &mut Ticker<'_>) -> Option<StartOverCounts> {
     let rec = cat.import(import)?;
     let todo = left(rec.header.kind, rec.header.cursor);
-    let mut t = Ticker::new(Some(cancel));
     let mut c = StartOverCounts::default();
     if t.stopped() {
         return None;
     }
-    let added = added_photos(rec, &mut t)?;
-    let newest = newest_fps(rec, None, &mut t)?;
+    let added = added_photos(rec, t)?;
+    let newest = newest_fps(rec, None, t)?;
     // whether the live record is what the import's newest row says: if not, it changed since
     let unchanged = |id: PhotoId| -> bool {
         cat.photo(id).is_some_and(|p| fp(p).ok().is_some_and(|now| newest.get(&id) == Some(&now)))
@@ -161,7 +186,7 @@ fn count(cat: &Catalog, import: ImportId, cancel: &AtomicBool) -> Option<StartOv
     }
 
     // albums and stacks
-    let plan = albums_plan(cat, rec, &mut t)?;
+    let plan = albums_plan(cat, rec, t)?;
     c.albums_kept = plan.kept.len() as u64;
     c.albums_gone = plan.gone;
     let stacks = stacks_plan(cat, rec);
@@ -173,7 +198,11 @@ fn count(cat: &Catalog, import: ImportId, cancel: &AtomicBool) -> Option<StartOv
             if t.tick() {
                 return None;
             }
-            let holds_other = cat.album(*a).is_some_and(|al| al.photos.iter().any(|p| !added.contains(p)));
+            // (a member that the import did not add: the user's own)
+            let holds_other = match cat.album(*a) {
+                Some(al) => !all_in(&al.photos, &added, t)?,
+                None => false,
+            };
             if holds_other {
                 c.albums_to_remove_with_other_photos = c.albums_to_remove_with_other_photos.saturating_add(1);
             }
@@ -190,7 +219,7 @@ fn count(cat: &Catalog, import: ImportId, cancel: &AtomicBool) -> Option<StartOv
             if import_albums.contains(&a.id) || a.folder || a.smart.is_some() {
                 continue;
             }
-            if a.photos.iter().any(|p| going.contains(p)) {
+            if any_in(&a.photos, &going, t)? {
                 c.other_albums_holding_removed = c.other_albums_holding_removed.saturating_add(1);
             }
         }

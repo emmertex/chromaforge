@@ -63,19 +63,18 @@ fn updates_in_groups_come_back_whatever_the_size_of_the_import_chunk_and_of_the_
 
 #[test]
 fn a_group_that_is_not_fifty_long_is_restored_by_its_place_not_by_dividing() {
-    // a photo that leaves the middle group (its update is refused and skipped): groups of 50, 49 and 20, and a turn whose border
-    // is inside the second
-    let (mut src, before) = all_different(120);
-    src.masters[60].poison = true;
-    for turn in [30, 49, 50, 51, 99, 100] {
+    // groups of 50, 49 and 21 (a photo that left the middle one), and turns whose border is inside the second
+    let (src, before) = all_different(120);
+    for turn in [30, 49, 50, 51, 99, 100, 120] {
         let tag = format!("uneven-{turn}");
-        let mut i = imported_with(&tag, &src, &before, true, 120, RunOptions { on_rejected: OnRejected::Skip, skip_record: None });
-        let sizes: Vec<usize> = i.s.catalog.import(i.id).unwrap().before.values().flat_map(|b| b.groups.iter().map(|g| g.photos.len())).collect();
-        assert_eq!(sizes, [50, 49, 20], "{tag}: the groups are not 50 long");
-        let ended = start_over(&mut i.s, i.id, turn);
-        assert_eq!(ended.end, End::Complete, "{tag}");
-        assert_eq!(dump(&i.s.catalog), i.was, "{tag}");
-        assert_eq!(ended.result.as_ref().map(|r| r.restored), Some(119), "{tag}");
+        let (_dir, mut s) = library(&tag, &src, &before);
+        let c = craft_updates(&mut s, &src, &[50, 49, 21], None);
+        assert_ne!(dump(&s.catalog), c.was);
+        let ended = start_over(&mut s, c.id, turn);
+        assert_eq!(ended.end, End::Complete, "{tag}: {ended:?}");
+        assert_eq!(dump(&s.catalog), c.was, "{tag}");
+        assert_eq!(ended.result.as_ref().map(|r| r.restored), Some(120), "{tag}");
+        assert_eq!(ended.counts.photos_restored, 120, "{tag}");
     }
 }
 

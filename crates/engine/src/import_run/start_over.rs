@@ -685,6 +685,7 @@ impl StartOverRun {
 
     /// One turn of the phase the cursor is in. The ops are made inside the turn, from the live catalog.
     fn step_work(&mut self, s: &mut Session, host: TurnHost) -> OverStep {
+        self.state = State::Work;
         let (id, limit, cursor) = (self.core.id, self.turn_rows, self.cursor);
         let remap = s.library_profile_remap();
         let mut bound = Bound::default();
@@ -756,6 +757,7 @@ impl StartOverRun {
 
     /// A stretch of the final counts: the live records against the before-images (no turn).
     fn step_count(&mut self, s: &mut Session, host: TurnHost) -> OverStep {
+        self.state = State::Count;
         let Some(rec) = s.catalog.import(self.core.id).cloned() else { return self.fail(s, host, FailKind::Internal) };
         let cat = &s.catalog;
         let added = match self.cache.restore(&rec) {

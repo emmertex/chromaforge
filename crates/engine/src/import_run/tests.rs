@@ -110,7 +110,8 @@ pub(super) struct Imported {
     /// The library before the import.
     pub was: Dump,
     pub canon_was: Value,
-    pub src: Src,
+    /// The catalog before the import.
+    pub was_cat: Catalog,
 }
 
 pub(super) fn imported(tag: &str, src: &Src, before: &Before, update_existing: bool, rows: usize) -> Imported {
@@ -131,7 +132,7 @@ pub(super) fn imported_with(tag: &str, src: &Src, before: &Before, update_existi
         n
     };
     let (dir, mut s) = library(tag, src, before);
-    let (was, canon_was) = (dump(&s.catalog), canonical(&s.catalog));
+    let (was, canon_was, was_cat) = (dump(&s.catalog), canonical(&s.catalog), s.catalog.clone());
     let mut run = s.begin_import(begin_source(update_existing), options).unwrap();
     run.set_chunk_rows(rows);
     let mut synth = Synth::new(src.clone());
@@ -141,13 +142,88 @@ pub(super) fn imported_with(tag: &str, src: &Src, before: &Before, update_existi
     run.cancel();
     let ended = finish(&mut s, &mut run, &mut synth);
     assert_eq!(ended.end, End::Cancelled, "{ended:?}");
-    Imported { dir, s, id: ended.import, was, canon_was, src: src.clone() }
+    Imported { dir, s, id: ended.import, was, canon_was, was_cat }
 }
 
 /// The photo of source master `id` in the library (the copies of it are not).
 pub(super) fn master(s: &Session, src: &Src, id: i64) -> PhotoId {
     let path = &src.masters.iter().find(|m| m.id == id).expect("a master of the source").path;
     s.catalog.photos().find(|p| p.copy_of.is_none() && matches!(&p.source, lcc_catalog::Source::File { path: q } if q == path)).expect("it is in the library").id
+}
+
+/// An import record made by hand over `n` photos of the library (masters 10, 20, ..., all there with another rating and title):
+/// each is updated, in one chunk, with its before-image packed in groups of the lengths `sizes` (which add up to `n`). For the
+/// shapes that the run itself does not make: a group of 49 in the middle, a group that does not unpack (`garbled`: its index).
+pub(super) struct Crafted {
+    pub id: ImportId,
+    pub was: Dump,
+    pub photos: Vec<PhotoId>,
+}
+
+pub(super) fn craft_updates(s: &mut Session, src: &Src, sizes: &[usize], garbled: Option<usize>) -> Crafted {
+    use lcc_catalog::imports::{BeforeChunk, ChunkRows, ImportBegin, ImportChunk, PhotoRow};
+    let photos: Vec<PhotoId> = src.masters.iter().map(|m| master(s, src, m.id)).collect();
+    assert_eq!(photos.len(), sizes.iter().sum::<usize>());
+    let was = dump(&s.catalog);
+    let befores: Vec<lcc_catalog::Photo> = photos.iter().map(|id| (**s.catalog.photo(*id).unwrap()).clone()).collect();
+    let merged: Vec<lcc_catalog::Photo> = befores
+        .iter()
+        .map(|b| {
+            let mut m = b.clone();
+            m.rating = (b.rating + 1) % 6;
+            m.meta.title = "Imported".into();
+            m
+        })
+        .collect();
+    let ops: Vec<Op> = merged.iter().map(|m| s.catalog.replace_photo_ops(m.clone()).unwrap()).collect();
+    s.commit("craft", Op::Batch { ops }).unwrap();
+    let rows = ChunkRows {
+        photos: merged
+            .iter()
+            .enumerate()
+            .map(|(i, m)| PhotoRow {
+                identity: format!("m{i}"),
+                source_id: i as i64,
+                photo: Some(m.id),
+                added: false,
+                skipped: false,
+                fp: Some(lcc_catalog::record::fp(m).unwrap()),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut groups = Vec::new();
+    let mut at = 0;
+    for (g, len) in sizes.iter().enumerate() {
+        let slice: Vec<&lcc_catalog::Photo> = befores[at..at + len].iter().collect();
+        let mut group = crate::before_group::pack_group(&slice).unwrap();
+        if garbled == Some(g) {
+            group.packed = lcc_catalog::imports::Packed(vec![1, 2, 3, 4]);
+        }
+        groups.push(group);
+        at += len;
+    }
+    let id = ImportId(0xC0FFEE);
+    let chunk = ImportChunk {
+        import: id,
+        begin: Some(ImportBegin { source: "/lr/cat.lrcat".into(), source_stamp: stamp(1000), update_existing: true, started: "2026-12-22T10:00:00".into() }),
+        kind: lcc_catalog::imports::ImportKind::Import,
+        cursor: Cursor::Masters { after: Some(1000) },
+        rows,
+        before: BeforeChunk { groups, albums: Vec::new() },
+        exceptions: Default::default(),
+    };
+    s.catalog.apply(Op::ImportChunk { chunk: Box::new(chunk) }).unwrap();
+    s.checkpoint_now();
+    Crafted { id, was, photos }
+}
+
+impl Session {
+    /// A whole checkpoint of the catalog, as a turn makes it (a chunk is never in the log).
+    pub(super) fn checkpoint_now(&mut self) {
+        let lib = self.library.as_mut().expect("a library");
+        lib.journal.snapshot_with_unlogged(&self.catalog, 1).expect("a checkpoint");
+    }
 }
 
 mod cancel;

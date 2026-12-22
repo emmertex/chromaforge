@@ -42,6 +42,12 @@ impl<'a> Ticker<'a> {
     pub fn stopped(&self) -> bool {
         self.stopped
     }
+
+    /// How many items were counted: the work done (for a test that says the work is linear, which a clock cannot).
+    #[cfg(test)]
+    pub fn ticks(&self) -> usize {
+        self.n
+    }
 }
 
 /// The photos that the import added (a row that is `added` and not `skipped`, and names a photo).
