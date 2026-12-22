@@ -2907,14 +2907,17 @@ mod tests {
         let book = three_pages("My Trip");
         let at = |p: &str| export_targets(&book, lcc_book::BookKind::Jpeg, p);
         let d = dir.display();
+        // On Windows the files are joined with `\` after the `/` the test writes, so both sides are compared with
+        // every separator as `/`. The comparison stays exact otherwise, so a stray separator or name still fails.
+        let same = |got: &str, want: String| assert_eq!(got.replace('\\', "/"), want.replace('\\', "/"));
         // an existing folder, or a name ending in a separator: the files are named after the book
-        assert_eq!(at(&format!("{d}/exists"))[0], format!("{d}/exists/My Trip-001.jpg"));
-        assert_eq!(at(&format!("{d}/new/"))[0], format!("{d}/new/My Trip-001.jpg"));
+        same(&at(&format!("{d}/exists"))[0], format!("{d}/exists/My Trip-001.jpg"));
+        same(&at(&format!("{d}/new/"))[0], format!("{d}/new/My Trip-001.jpg"));
         // anything else is the prefix of the page files, written beside it (the extension is dropped)
-        assert_eq!(at(&format!("{d}/MyBook"))[0], format!("{d}/MyBook-001.jpg"));
-        assert_eq!(at(&format!("{d}/MyBook.jpg"))[2], format!("{d}/MyBook-003.jpg"));
+        same(&at(&format!("{d}/MyBook"))[0], format!("{d}/MyBook-001.jpg"));
+        same(&at(&format!("{d}/MyBook.jpg"))[2], format!("{d}/MyBook-003.jpg"));
         // and a PDF gets its extension
-        assert_eq!(export_targets(&book, lcc_book::BookKind::Pdf, &format!("{d}/b"))[0], format!("{d}/b.pdf"));
+        same(&export_targets(&book, lcc_book::BookKind::Pdf, &format!("{d}/b"))[0], format!("{d}/b.pdf"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
