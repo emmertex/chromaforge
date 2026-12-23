@@ -129,8 +129,8 @@ pub fn tick(app: &mut LccApp) {
     let work = move |task: lcc_engine::activity::TaskHandle| {
         task.progress(done_before, total);
         let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
-        let results = reader.read(batch, &next, &worker_cancel, &|done| task.progress(done_before.saturating_add(done as u64).min(total), total));
-        let sidecars = read_originals::read_sidecars(&results, &plan, &worker_cancel);
+        let mut results = reader.read(batch, &next, &worker_cancel, &|done| task.progress(done_before.saturating_add(done as u64).min(total), total));
+        let sidecars = read_originals::read_sidecars(&mut results, &plan, &worker_cancel);
         // (which of the files that couldn't be read aren't there: looked at here, off the UI thread)
         let away = read_originals::away(&results);
         (results, away, sidecars)

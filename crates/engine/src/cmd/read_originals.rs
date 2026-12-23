@@ -114,19 +114,22 @@ pub struct SidecarSeen {
     data: Option<crate::sidecar::SidecarData>,
 }
 
-/// The sidecars of the photos of `plan` among `results` that were read (stopping once `cancel` is set: the rest are
-/// left as they were). Reads files: call it where the originals were read, off the thread that owns the library.
+/// The sidecars of the photos of `plan` among `results` that were read. Once `cancel` is set no more are read, and an
+/// original whose sidecar was not looked at counts as not read: recorded as read it would not be listed again, and its
+/// sidecar would never be compared. Reads files: call it where the originals were read, off the thread that owns the
+/// library.
 pub fn read_sidecars(
-    results: &[(Unread, std::result::Result<ProbeInfo, String>)],
+    results: &mut [(Unread, std::result::Result<ProbeInfo, String>)],
     plan: &SidecarPlan,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Vec<SidecarSeen> {
     let mut out = Vec::new();
-    for (item, info) in results {
+    for (item, result) in results {
+        let (Ok(info), Some(naming)) = (&*result, plan.get(&item.id)) else { continue };
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
+            *result = Err("not probed".to_string());
+            continue;
         }
-        let (Ok(info), Some(naming)) = (info, plan.get(&item.id)) else { continue };
         if let Some((stat, data)) = crate::sidecar::read_beside(&item.path, *naming, info) {
             out.push(SidecarSeen { id: item.id, stat, data });
         }
@@ -515,8 +518,8 @@ fn read_originals(s: &mut Session, p: &Value) -> Result<Value> {
         checked = checked.saturating_add(batch.len());
         tried.extend(batch.iter().map(|u| u.id));
         let plan = sidecar_plan(s, &batch);
-        let results = reader.read(batch, &next, &cancel, &|_| {});
-        let sidecars = read_sidecars(&results, &plan, &cancel);
+        let mut results = reader.read(batch, &next, &cancel, &|_| {});
+        let sidecars = read_sidecars(&mut results, &plan, &cancel);
         let gone = away(&results);
         remember_away(s, &gone);
         let r = apply(s, results, sidecars)?;

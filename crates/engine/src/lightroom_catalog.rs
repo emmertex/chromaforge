@@ -6663,7 +6663,7 @@ pub(crate) mod tests {
 
     /// Importing a catalog and reading its originals later ends with the same metadata status for each photo as an
     /// import that reads them at once: in step where the sidecar agrees, a conflict where it says something else,
-    /// none where there is no sidecar, in step where it can't be read.
+    /// none where there is no sidecar, changed in the catalog where it can't be read.
     #[test]
     fn originals_read_later_end_with_the_metadata_status_of_an_import_that_reads_first() {
         use SqlValue::{Integer as I, Null as N, Text as T};

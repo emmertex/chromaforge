@@ -152,13 +152,37 @@ fn a_sidecar_saved_after_it_was_read_is_not_recorded_in_step() {
     let plan = r::sidecar_plan(&f.s, &batch);
     let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut reader = r::OriginalsReader::new(r::file_probe(&f.s).expect("file access"));
-    let results = reader.read(batch, &next, &cancel, &|_| {});
-    let seen = r::read_sidecars(&results, &plan, &cancel);
+    let mut results = reader.read(batch, &next, &cancel, &|_| {});
+    let seen = r::read_sidecars(&mut results, &plan, &cancel);
     // another app saves it (a longer file: the size says so whatever the clock does)
     std::fs::write(f.sidecar(f.agree), format!("{}\n<!-- saved elsewhere -->", packet(CATALOG_RATING))).unwrap();
     r::apply(&mut f.s, results, seen).unwrap();
     assert_eq!(f.s.xmp_status(f.agree), XmpStatus::ChangedOnDisk);
     assert_eq!(f.s.xmp_status(f.differ), XmpStatus::Conflict, "the others are as the read left them");
+}
+
+/// Stopping the reading between the originals and their sidecars leaves those photos unread: they are listed again, and
+/// their sidecars are compared then. A photo whose sidecar isn't looked at (it has a stamp) is recorded as read.
+#[test]
+fn a_read_stopped_before_the_sidecars_leaves_the_photos_for_the_next_one() {
+    use crate::cmd::read_originals as r;
+    let mut f = Later::new("later-stopped", false);
+    let (batch, next) = r::next_batch(&f.s.catalog, &Default::default(), 256, usize::MAX);
+    let plan = r::sidecar_plan(&f.s, &batch);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut reader = r::OriginalsReader::new(r::file_probe(&f.s).expect("file access"));
+    let mut results = reader.read(batch, &next, &cancel, &|_| {});
+    assert!(results.iter().all(|(_, info)| info.is_ok()), "every original was read");
+    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    let seen = r::read_sidecars(&mut results, &plan, &cancel);
+    assert!(seen.is_empty());
+    let done = r::apply(&mut f.s, results, seen).unwrap();
+    assert_eq!(done.updated, [f.stamped]);
+    assert_eq!(r::count_unread(&f.s.catalog), 4);
+
+    f.read();
+    assert_eq!(f.s.xmp_status(f.agree), XmpStatus::InSync);
+    assert_eq!(f.s.xmp_status(f.differ), XmpStatus::Conflict);
 }
 
 impl Later {
