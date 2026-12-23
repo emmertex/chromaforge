@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lcc_catalog::{Op, Photo, PhotoId, Source, XmpStamp, XmpStatus};
+use lcc_catalog::{MediaKind, Op, Photo, PhotoId, Source, XmpStamp, XmpStatus};
 use serde_json::json;
 
 use crate::Session;
@@ -159,4 +159,79 @@ fn a_sidecar_saved_after_it_was_read_is_not_recorded_in_step() {
     r::apply(&mut f.s, results, seen).unwrap();
     assert_eq!(f.s.xmp_status(f.agree), XmpStatus::ChangedOnDisk);
     assert_eq!(f.s.xmp_status(f.differ), XmpStatus::Conflict, "the others are as the read left them");
+}
+
+impl Later {
+    fn edit(&mut self, id: PhotoId, rating: u8) {
+        self.s.execute("photo.rate", &json!({"rating": rating, "ids": [id.0]})).unwrap();
+        self.s.flush_sidecar_writes();
+    }
+}
+
+fn read_marker(id: PhotoId) -> Op {
+    Op::SetContent { id, width: 40, height: 24, file_size: 1, content_hash: Some("read".into()), preview_only: None, preview_checked: String::new() }
+}
+
+/// With automatic writing on, a photo whose original is not read yet is passed over (the sidecar beside it has not
+/// been compared with the library): an edit writes nothing, in the command and on the background writer alike. Once
+/// the original is read the next edit writes, unless the sidecar disagrees (a conflict, which the edit made before the
+/// read has made of it too).
+#[test]
+fn automatic_writing_waits_until_the_original_is_read() {
+    for background in [false, true] {
+        let mut f = Later::new(&format!("later-hold-{background}"), true);
+        f.s.set_background_sidecar_writes(background);
+        let before = f.sidecars();
+        for id in [f.agree, f.differ, f.bare, f.cut_off] {
+            f.edit(id, 2);
+        }
+        assert!(f.sidecars() == before, "background = {background}: nothing is written before the original is read");
+        assert_eq!(f.s.unsaved_sidecars(), 0, "and nothing waits for a retry");
+        assert!(f.s.catalog.photos().all(|p| p.id == f.stamped || p.xmp.is_none()), "no photo was stamped by the edit");
+
+        f.read();
+        assert!(f.sidecars() == before, "reading writes nothing either");
+        // the edit made before the read differs from the sidecar that agreed with the catalog before it
+        assert_eq!(f.s.xmp_status(f.agree), XmpStatus::Conflict);
+        assert_eq!(f.s.xmp_status(f.differ), XmpStatus::Conflict);
+
+        // after the read: a photo without a sidecar gets one at its next edit, with the earlier edit in it
+        f.edit(f.bare, 3);
+        let written = std::fs::read_to_string(f.sidecar(f.bare)).expect("a sidecar after the read");
+        assert!(written.contains("<xmp:Rating>3</xmp:Rating>"), "{written}");
+        // a conflict is left as it is, edit after edit
+        let before = f.sidecars();
+        f.edit(f.agree, 5);
+        f.edit(f.differ, 1);
+        assert!(f.sidecars()[..2] == before[..2], "background = {background}: a conflicting sidecar is not written over");
+        f.s.set_background_sidecar_writes(false);
+    }
+}
+
+/// Save Metadata to File is the person's own command: it writes before the original is read, and the photo is then in
+/// step with what it wrote.
+#[test]
+fn save_metadata_to_file_writes_before_the_original_is_read() {
+    let mut f = Later::new("later-hold-explicit", true);
+    f.edit(f.bare, 2);
+    assert!(!f.sidecar(f.bare).exists());
+    f.s.selection.ids = vec![f.bare];
+    f.s.execute("photo.saveMetadataToFile", &json!({"ids": [f.bare.0]})).unwrap();
+    let written = std::fs::read_to_string(f.sidecar(f.bare)).expect("the explicit save wrote");
+    assert!(written.contains("<xmp:Rating>2</xmp:Rating>"), "{written}");
+    assert_eq!(f.s.xmp_status(f.bare), XmpStatus::InSync);
+}
+
+/// Photos that are never "unread" are written as before: one whose original was read, and a video (its probe need not
+/// hash it).
+#[test]
+fn read_photos_and_videos_are_written_as_before() {
+    let mut f = Later::new("later-hold-exempt", true);
+    f.s.catalog.apply(read_marker(f.bare)).unwrap();
+    f.edit(f.bare, 2);
+    assert!(std::fs::read_to_string(f.sidecar(f.bare)).unwrap().contains("<xmp:Rating>2</xmp:Rating>"));
+    f.s.catalog.apply(Op::SetKind { id: f.cut_off, kind: MediaKind::Video, format: "MP4".into() }).unwrap();
+    std::fs::remove_file(f.sidecar(f.cut_off)).unwrap();
+    f.edit(f.cut_off, 2);
+    assert!(f.sidecar(f.cut_off).exists(), "a video has no content hash to wait for");
 }

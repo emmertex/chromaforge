@@ -2154,6 +2154,14 @@ fn stem_key_into(key: &mut String, original: &str) {
     }
 }
 
+/// Whether automatic writing leaves photo `p` alone for now: its original was never read (a catalog import added it
+/// from the catalog alone) and it has never been in step with a sidecar. A sidecar beside it may say something the
+/// catalog doesn't; reading the original compares the two ([`crate::cmd::read_originals`]), and an edit made until then
+/// shows as a conflict if the sidecar differs. Written at the next edit after the read. Save Metadata to File still writes.
+fn held_until_read(p: &Photo) -> bool {
+    p.xmp.is_none() && crate::cmd::read_originals::is_unread(p)
+}
+
 pub(crate) fn file_path(p: &Photo) -> Option<&str> {
     match &p.source {
         Source::File { path } => Some(path),
@@ -3035,6 +3043,9 @@ impl Session {
                 let Some(p) = self.catalog.photo(id).filter(|p| file_path(p).is_some() && p.copy_of.is_none() && (browsed_too || !p.local)) else {
                     continue;
                 };
+                if held_until_read(p) {
+                    continue;
+                }
                 // a conflict already marked waits for the person to settle it (Read or Save Metadata)
                 if p.xmp.is_some_and(|x| x.disagrees) {
                     log::warn!("auto-write XMP: photo {} has a metadata conflict; its sidecar is left as it is", id.0);
@@ -3079,7 +3090,11 @@ impl Session {
             return;
         }
         for id in ids {
-            if self.catalog.photo(id).is_some_and(|p| file_path(p).is_some() && p.copy_of.is_none() && (browsed_too || !p.local)) {
+            if self
+                .catalog
+                .photo(id)
+                .is_some_and(|p| file_path(p).is_some() && p.copy_of.is_none() && (browsed_too || !p.local) && !held_until_read(p))
+            {
                 // a failure is kept for a retry once the file is reachable: a network share that dropped out mustn't
                 // leave the sidecar silently behind the edit
                 if let Err(e) = self.auto_save_sidecar(id, &owners) {
