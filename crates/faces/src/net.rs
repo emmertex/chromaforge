@@ -180,7 +180,7 @@ impl Net {
         *self.accelerator.write().unwrap_or_else(PoisonError::into_inner) = Some(accelerator);
         // the first run also uploads the weights and builds the kernels: time a second one
         let fast = self.run(probe.clone()).map_err(|e| e.to_string());
-        let eff_tol = if acc.precision() == "fp16" { tolerance.max(1e-2) } else { tolerance };
+        let eff_tol = effective_tolerance(acc.precision(), tolerance);
         let mut verdict = match fast {
             Err(e) => Err(e),
             Ok(_) if self.accelerator().is_none() => Err("the device failed on the test input".into()),
@@ -394,8 +394,50 @@ impl Net {
     }
 }
 
+/// How far a device's values are from the CPU's, relative to the CPU's largest magnitude. The gate every
+/// accelerator passes before a net or model uses it (`lcc-tflite` consumes the same one).
+#[derive(Clone, Copy, Debug)]
+pub struct Deviation {
+    /// The largest absolute difference; infinite when the lengths differ or any device value is not finite.
+    pub worst: f32,
+    /// The CPU's largest magnitude (at least `1e-6`).
+    pub scale: f32,
+}
+
+impl Deviation {
+    /// Whether the device agrees: the worst difference is at most `tolerance` of the scale. A boundary value agrees
+    /// (`<=`); a NaN or infinite device value never does.
+    pub fn within(self, tolerance: f32) -> bool {
+        // (a tolerance so large that `tolerance * scale` overflows must not let an infinite difference through)
+        self.worst.is_finite() && self.worst <= tolerance * self.scale
+    }
+
+    /// The worst difference as a fraction of the scale.
+    pub fn relative(self) -> f32 {
+        self.worst / self.scale
+    }
+}
+
+/// How far `device`'s values are from the CPU's `cpu`. NaN is not skipped (`f32::max` ignores it): a device value
+/// that is not finite makes the deviation infinite.
+pub fn deviation(cpu: &[f32], device: &[f32]) -> Deviation {
+    let scale = cpu.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+    let mut worst = if cpu.len() == device.len() { 0f32 } else { f32::INFINITY };
+    for (c, d) in cpu.iter().zip(device) {
+        worst = if d.is_finite() { worst.max((c - d).abs()) } else { f32::INFINITY };
+    }
+    Deviation { worst, scale }
+}
+
+/// The tolerance an accelerator is held to: half-precision arithmetic cannot reach a tighter one than 1e-2.
+pub fn effective_tolerance(precision: &str, tolerance: f32) -> f32 {
+    if precision == "fp16" { tolerance.max(FP16_TOLERANCE_FLOOR) } else { tolerance }
+}
+
+const FP16_TOLERANCE_FLOOR: f32 = 1e-2;
+
 /// Whether two runs' outputs agree: same names and shapes, values within `tolerance` of each other relative to the
-/// output's largest magnitude.
+/// output's largest magnitude, and no device value that is not finite.
 fn agree(a: &[(String, Tensor)], b: &[(String, Tensor)], tolerance: f32) -> std::result::Result<(), String> {
     if a.len() != b.len() {
         return Err("the device gave a different number of outputs".into());
@@ -404,10 +446,9 @@ fn agree(a: &[(String, Tensor)], b: &[(String, Tensor)], tolerance: f32) -> std:
         if name != other || x.shape != y.shape {
             return Err(format!("the device gave `{other}` a different shape"));
         }
-        let scale = x.data.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
-        let worst = x.data.iter().zip(&y.data).fold(0f32, |m, (p, q)| m.max((p - q).abs()));
-        if worst.is_nan() || worst > tolerance * scale {
-            return Err(format!("the device's `{name}` differs from the CPU's by {:.2e} (of {scale:.2e})", worst));
+        let d = deviation(&x.data, &y.data);
+        if !d.within(tolerance) {
+            return Err(format!("the device's `{name}` differs from the CPU's by {:.2e} (of {:.2e})", d.worst, d.scale));
         }
     }
     Ok(())
@@ -831,6 +872,46 @@ mod tests {
         assert!(net.attach_checked(wrong, &x, 1e-4, false).is_err());
         assert!(net.accelerator().is_none(), "a device that disagrees is not used");
         assert_eq!(net.run(x).unwrap(), cpu);
+    }
+
+    #[test]
+    fn a_device_value_that_is_not_finite_never_agrees() {
+        // `f32::max` skips NaN, so a fold over the differences alone would read these as "no difference"
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let d = deviation(&[1.0, 2.0, 3.0], &[1.0, bad, 3.0]);
+            assert!(!d.within(f32::MAX), "{bad} agreed");
+            assert!(!d.within(1e9), "{bad} agreed");
+            let cpu = [("y".to_string(), Tensor { shape: vec![3], data: vec![1.0, 2.0, 3.0] })];
+            let dev = [("y".to_string(), Tensor { shape: vec![3], data: vec![bad, 2.0, 3.0] })];
+            assert!(agree(&cpu, &dev, 1.0).is_err(), "{bad} in the first value agreed");
+        }
+        // lengths that differ never agree either
+        assert!(!deviation(&[1.0, 2.0], &[1.0]).within(1.0));
+        assert!(!deviation(&[1.0], &[1.0, 2.0]).within(1.0));
+    }
+
+    #[test]
+    fn the_tolerance_boundary_agrees_and_the_scale_has_a_floor() {
+        // worst 0.5 of a scale of 2.0: a tolerance of 0.25 is exactly met
+        let d = deviation(&[2.0, -1.0], &[2.5, -1.0]);
+        assert_eq!((d.worst, d.scale), (0.5, 2.0));
+        assert!(d.within(0.25), "at the tolerance");
+        assert!(d.within(0.2501), "just above the tolerance");
+        assert!(!d.within(0.2499), "just below the tolerance");
+        // the scale is the CPU's largest magnitude, taken over negative values too
+        assert_eq!(deviation(&[-4.0, 1.0], &[-4.0, 1.0]).scale, 4.0);
+        // all-zero CPU output: the scale floor of 1e-6 keeps a tiny difference from being judged against zero
+        assert!(deviation(&[0.0, 0.0], &[1e-7, 0.0]).within(0.5));
+        assert!(!deviation(&[0.0, 0.0], &[1e-5, 0.0]).within(0.5));
+        assert!(deviation(&[0.0], &[0.0]).within(0.0), "identical values agree at tolerance zero");
+    }
+
+    #[test]
+    fn half_precision_is_held_to_no_tighter_than_one_percent() {
+        assert_eq!(effective_tolerance("fp16", 1e-4), 1e-2);
+        assert_eq!(effective_tolerance("fp16", 1e-2), 1e-2);
+        assert_eq!(effective_tolerance("fp16", 5e-2), 5e-2, "a looser tolerance is kept");
+        assert_eq!(effective_tolerance("fp32", 1e-4), 1e-4, "single precision keeps the caller's tolerance");
     }
 
     #[test]
