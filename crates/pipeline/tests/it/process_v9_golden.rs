@@ -189,7 +189,7 @@ const GOLDEN: &[(&str, u64)] = &[
 #[test]
 fn v9_renders_as_on_main() {
     let got = renders();
-    if std::env::var_os("V9_GOLDEN_RECORD").is_some() {
+    if lcc_brand::env_is_set("V9_GOLDEN_RECORD") {
         for (k, h) in &got {
             println!("    (\"{k}\", 0x{h:016x}),");
         }

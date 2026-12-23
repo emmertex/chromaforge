@@ -1,7 +1,7 @@
 //! Process V8 (dither, raw tone roll-off, joint colour NR) is released: a photo kept on V8 renders exactly as it
 //! did on main before process V17 (Lightroom Classic's Highlights / Shadows, region curve and display tone) was
 //! added. Hashes of the 8-bit CPU renders of procedural pictures, recorded on main 7b2ee8bd9 by running this test
-//! there with `V8_GOLDEN_RECORD=1` (it prints the table instead of checking it).
+//! there with `V8_GOLDEN_RECORD=1` with the app's env prefix (it prints the table instead of checking it).
 //!
 //! One hash moved with CF staging, not with this work: `display|regions` (a JPEG with Tone Curve regions). CF's PIPE2-04
 //! (4de2edca1e) computes the parametric curve table in f64 and rounds it once to f32, so a table entry can land one level
@@ -119,7 +119,7 @@ const GOLDEN: &[(&str, u64)] = &[
 #[test]
 fn v8_renders_exactly_as_mains_v8() {
     let got = renders();
-    if std::env::var_os("V8_GOLDEN_RECORD").is_some() {
+    if lcc_brand::env_is_set("V8_GOLDEN_RECORD") {
         for (k, h) in &got {
             println!("    (\"{k}\", 0x{h:016x}),");
         }

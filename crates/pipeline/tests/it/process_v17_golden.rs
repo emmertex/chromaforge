@@ -1,10 +1,11 @@
 //! Process V17 (Lightroom Classic's tone: the Highlights pull and clipped-highlight recovery, Shadows / Whites /
 //! Blacks, the tone-curve space, near-white colour) is pinned: merges and refactors must leave a V17 render as it
-//! is. Hashes of the 8-bit CPU renders of procedural pictures, recorded on `fix/hl-gradient` e93ccbd5f, and re-recorded when V17 took V15's Catmull-Rom resample (the 64 hashes moved only through it)  (where this
+//! is. Hashes of the 8-bit CPU renders of procedural pictures, recorded on `fix/hl-gradient` e93ccbd5f (where this
 //! look was process V9, before main's released V9 took that number back) by running this test with
-//! `V10_GOLDEN_RECORD=1` (it prints the table instead of checking it). A change that means to move
-//! V17 records the table again and says so in its commit. Re-recorded once: V17 includes V15's Catmull-Rom geometry resample,
-//! which moved 27 of the 64 hashes (the V17 render with the bilinear filter matched the old table).
+//! `V17_GOLDEN_RECORD=1` with the app's env prefix (it prints the table instead of checking it). A change that
+//! means to move V17 records the table again and says so in its commit. Re-recorded once: V17 includes V15's
+//! Catmull-Rom geometry resample, which moved 27 of the 64 hashes (the V17 render with the bilinear filter matched
+//! the old table).
 
 use lcc_develop::{DevelopSettings, Light, Process, ToneCurve};
 use lcc_geom::Point;
@@ -190,9 +191,9 @@ const GOLDEN: &[(&str, u64)] = &[
 ];
 
 #[test]
-fn v10_renders_as_pinned() {
+fn v17_renders_as_pinned() {
     let got = renders();
-    if std::env::var_os("V10_GOLDEN_RECORD").is_some() {
+    if lcc_brand::env_is_set("V17_GOLDEN_RECORD") {
         for (k, h) in &got {
             println!("    (\"{k}\", 0x{h:016x}),");
         }
