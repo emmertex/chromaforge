@@ -32,13 +32,9 @@ fn open(setup: &[(&str, Value)]) -> Headless {
 }
 
 /// The ways the crop tool itself can be set up to move things: as it is, and with the crop box over a
-/// still photo where the app has that choice.
+/// still photo.
 fn modes() -> Vec<Vec<(&'static str, Value)>> {
-    let mut probe = open(&[]);
-    let box_mode = ("view.cropDragMoves", json!({"to": "box"}));
-    let has = probe.request("engine.execute", json!({"command": box_mode.0, "params": box_mode.1}), T)["ok"] == true;
-    assert!(has, "this branch has the crop box mode");
-    if has { vec![vec![], vec![box_mode]] } else { vec![vec![]] }
+    vec![vec![], vec![("view.cropDragMoves", json!({"to": "box"}))]]
 }
 
 fn cropped() -> (&'static str, Value) {
