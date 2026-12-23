@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use lcc_catalog::{MediaKind, Op, Photo, PhotoId, Source, XmpStamp, XmpStatus};
+use lcc_catalog::{Op, Photo, PhotoId, Source, XmpStamp, XmpStatus};
 use serde_json::json;
 
 use crate::Session;
@@ -112,12 +112,51 @@ fn reading_originals_never_writes_a_sidecar() {
     }
 }
 
-#[allow(dead_code)]
-fn status(s: &Session, id: PhotoId) -> XmpStatus {
-    s.xmp_status(id)
+/// Reading an original also reads its sidecar and compares it with the catalog's values, as an import that reads at
+/// once does: in step where they agree, a conflict where the sidecar says something else, no status where there is no
+/// sidecar. A photo that has a stamp keeps it. The catalog's values stay as they are.
+#[test]
+fn a_later_read_compares_sidecars_with_the_catalog() {
+    let mut f = Later::new("later-compare", false);
+    let before = f.sidecars();
+    let r = f.read();
+    assert_eq!(r["sidecarsDisagree"], 1, "{r}");
+    let st = |id| f.s.xmp_status(id);
+    assert_eq!(st(f.agree), XmpStatus::InSync);
+    assert_eq!(st(f.differ), XmpStatus::Conflict);
+    assert_eq!(st(f.bare), XmpStatus::Unknown);
+    assert!(f.s.catalog.photo(f.bare).unwrap().xmp.is_none(), "a photo without a sidecar stays unstamped");
+    // a sidecar that can't be read is neither a disagreement nor left out: it shows as changed in the catalog, as
+    // after an import that reads at once (it is not claimed to be in step with what was not read)
+    assert_eq!(st(f.cut_off), XmpStatus::ChangedInCatalog);
+    assert!(!f.s.catalog.photo(f.cut_off).unwrap().xmp.unwrap().disagrees);
+    // the stamp it had is the one it keeps, though its sidecar says another rating
+    let kept = f.s.catalog.photo(f.stamped).unwrap().xmp;
+    assert_eq!(kept, Some(XmpStamp { fingerprint: 7, file: None, disagrees: false }));
+    assert!(f.sidecars() == before, "reading changes no sidecar");
+    assert_eq!(f.s.catalog.photo(f.differ).unwrap().rating, CATALOG_RATING, "the catalog's values stay");
+    // nothing reads the conflict automatically; Read Metadata from File settles it with the sidecar's values
+    f.s.selection.ids = vec![f.differ];
+    f.s.execute("photo.readMetadataFromFile", &json!({"ids": [f.differ.0]})).unwrap();
+    assert_eq!(f.s.catalog.photo(f.differ).unwrap().rating, CATALOG_RATING + 1);
+    assert_eq!(f.s.xmp_status(f.differ), XmpStatus::InSync);
 }
 
-#[allow(dead_code)]
-fn is_video(p: &Photo) -> bool {
-    p.kind == MediaKind::Video
+/// The sidecar is recorded as it was when it was read: one another app saves before the results are applied is not
+/// taken for read, it shows as changed on disk.
+#[test]
+fn a_sidecar_saved_after_it_was_read_is_not_recorded_in_step() {
+    use crate::cmd::read_originals as r;
+    let mut f = Later::new("later-changed-after-read", false);
+    let (batch, next) = r::next_batch(&f.s.catalog, &Default::default(), 256, usize::MAX);
+    let plan = r::sidecar_plan(&f.s, &batch);
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut reader = r::OriginalsReader::new(r::file_probe(&f.s).expect("file access"));
+    let results = reader.read(batch, &next, &cancel, &|_| {});
+    let seen = r::read_sidecars(&results, &plan, &cancel);
+    // another app saves it (a longer file: the size says so whatever the clock does)
+    std::fs::write(f.sidecar(f.agree), format!("{}\n<!-- saved elsewhere -->", packet(CATALOG_RATING))).unwrap();
+    r::apply(&mut f.s, results, seen).unwrap();
+    assert_eq!(f.s.xmp_status(f.agree), XmpStatus::ChangedOnDisk);
+    assert_eq!(f.s.xmp_status(f.differ), XmpStatus::Conflict, "the others are as the read left them");
 }

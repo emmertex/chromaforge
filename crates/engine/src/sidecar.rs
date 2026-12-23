@@ -1208,6 +1208,15 @@ impl SidecarData {
         SidecarData { orientation: file.or(sc.orientation), ..sc }
     }
 
+    /// The sidecar in the frame an import puts it in, for a file probed as `info`: the file's orientation, and another
+    /// editor's turn and crop put in the app's frame ([`SidecarData::turn_from`], [`SidecarData::crop_from`]).
+    pub(crate) fn in_frame_of(self, info: &crate::media::ProbeInfo) -> Self {
+        SidecarData {
+            orientation: info.orientation.or(self.orientation),
+            ..self.turn_from(info.orientation).crop_from(info.orientation, (info.width, info.height))
+        }
+    }
+
     /// What reading this sidecar onto photo `id` (file `original`) could not carry over whole: its own warnings and the
     /// unreadable-settings one ([`SidecarData::settings_warning`]; `file` names the sidecar for the log), each typed as an
     /// import's are, with `path` the photo's file and `photo` its id. The one list every reader reports.
@@ -2233,6 +2242,32 @@ fn read_packet_at(original: &str, kind: MediaKind, sidecar: Option<PathBuf>) -> 
     None
 }
 
+/// The sidecar beside `original` for a read of the original that was made without the library at hand (the read
+/// that follows a catalog import): its stat, taken before the file is read, and what it says in the import's frame
+/// (`None`: it could not be read or parsed). `None` when there is no sidecar file, which includes XMP embedded in the
+/// original. Reads files: call it off the thread that owns the library.
+pub(crate) fn read_beside(original: &str, naming: SidecarNaming, info: &crate::media::ProbeInfo) -> Option<(SidecarStat, Option<SidecarData>)> {
+    let found = find_sidecar(original, naming)?;
+    let stat = stat_file(&found)?;
+    let data = match read_packet_at(original, info.kind, Some(found.clone())) {
+        Some((packet, from)) => {
+            let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
+            match parse_sidecar(&packet, target) {
+                Ok(sc) => Some(sc.in_frame_of(info)),
+                Err(e) => {
+                    log::warn!("read originals: {}: {e}", from.display());
+                    None
+                }
+            }
+        }
+        None => {
+            log::warn!("read originals: {}: the sidecar could not be read", found.display());
+            None
+        }
+    };
+    Some((stat, data))
+}
+
 /// A raw's embedded XMP. A TIFF-based raw (DNG, NEF, CR2, ARW, ORF...) keeps it in IFD0, so only that is read from `file`
 /// (a folder of 100 MB raws read for Read Metadata from File was 100 MB of I/O each); any other raw container (CR3, RAF,
 /// MRW...), or a `file` that couldn't be opened, takes `whole` (the file's bytes) and the shared reader, as before.
@@ -2919,16 +2954,37 @@ impl Session {
     pub(crate) fn stamp_against_sidecars(&mut self, read: Vec<(PhotoId, SidecarData)>) -> usize {
         let ids: Vec<PhotoId> = read.iter().map(|(id, _)| *id).collect();
         let namings = self.sidecar_namings(&ids);
+        // (the stat is taken here, on the thread that owns the library, as the import has always taken it)
+        let items = read
+            .into_iter()
+            .zip(namings)
+            .filter(|((id, _), _)| self.catalog.photo(*id).is_some_and(|p| p.copy_of.is_none() && !p.local))
+            .filter_map(|((id, sc), naming)| Some((id, self.sidecar_stat_named(id, naming)?, Some(sc))))
+            .collect();
+        self.stamp_compared(items)
+    }
+
+    /// [`Session::stamp_against_sidecars`] with each sidecar's stat already taken, as it was when the sidecar was read
+    /// (a sidecar saved since is then seen as changed on disk, not taken for read), and a sidecar that could not be read
+    /// (`None`) shown as changed in the catalog, as an import leaves one it could not read. Returns how many disagree.
+    pub(crate) fn stamp_compared(&mut self, items: Vec<(PhotoId, SidecarStat, Option<SidecarData>)>) -> usize {
         let now = (self.clock)();
         let mut disagree = 0usize;
-        for ((id, sc), naming) in read.into_iter().zip(namings) {
+        for (id, stat, sc) in items {
             let Some(p) = self.catalog.photo(id).filter(|p| p.copy_of.is_none() && !p.local) else { continue };
-            let Some(stat) = self.sidecar_stat_named(id, naming) else { continue };
-            let mut read_back = (**p).clone();
-            merge_into(&mut read_back, &sc, &now);
-            let disagrees = !same_xmp_values(p, &read_back);
+            let unread = sc.is_none();
+            let disagrees = sc.is_some_and(|sc| {
+                let mut read_back = (**p).clone();
+                merge_into(&mut read_back, &sc.resolve_label(&self.catalog), &now);
+                !same_xmp_values(p, &read_back)
+            });
             disagree = disagree.saturating_add(usize::from(disagrees));
-            let stamp = Some(lcc_catalog::XmpStamp { disagrees, ..p.xmp_stamp_now(Some(stat)) });
+            let mut stamp = lcc_catalog::XmpStamp { disagrees, ..p.xmp_stamp_now(Some(stat)) };
+            if unread {
+                // (not in step with what could not be read: the photo shows as changed in the catalog, as after an import)
+                stamp.fingerprint = !stamp.fingerprint;
+            }
+            let stamp = Some(stamp);
             if p.xmp == stamp {
                 continue;
             }
