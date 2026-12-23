@@ -314,11 +314,6 @@ pub fn try_merge(out: &Output, threshold: f32) -> Result<Option<Prediction>> {
     Ok(merged.map(|logits| Prediction { logits, score: best }))
 }
 
-/// [`try_merge`] with a read error reported as "nothing found".
-pub fn merge(out: &Output, threshold: f32) -> Option<Prediction> {
-    try_merge(out, threshold).ok().flatten()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,7 +367,6 @@ mod tests {
             semantic: vec![],
         };
         assert!(try_merge(&out, 0.5).is_err(), "detection 1 has no mask row");
-        assert!(merge(&out, 0.5).is_none());
         assert!(try_merge(&out, 0.999).unwrap().is_none(), "nothing above the threshold is not an error");
     }
 
@@ -397,11 +391,11 @@ mod tests {
             semantic: semantic.to_vec(),
         };
         let semantic = [5.0, 6.0, 4.0, 6.0, 5.0];
-        let merged = merge(&output([4.0, 4.0, -6.0], &semantic), 0.5).unwrap();
+        let merged = try_merge(&output([4.0, 4.0, -6.0], &semantic), 0.5).unwrap().unwrap();
         assert_eq!(merged.logits, semantic, "sure inside both and across where they touch");
 
-        let plain = merge(&output([4.0, 4.0, -6.0], &[]), 0.5).unwrap();
+        let plain = try_merge(&output([4.0, 4.0, -6.0], &[]), 0.5).unwrap().unwrap();
         assert_eq!(plain.logits, [2.0, 1.0, -0.5, 1.0, 2.0]);
-        assert!(merge(&output([-6.0; 3], &semantic), 0.5).is_none(), "nothing found");
+        assert!(try_merge(&output([-6.0; 3], &semantic), 0.5).unwrap().is_none(), "nothing found");
     }
 }

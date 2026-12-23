@@ -260,7 +260,7 @@ impl Sam3 {
         let f = enc.detector.as_ref().ok_or_else(|| Error::Model("detector features".into()))?;
         let (ids, valid) = tok.encode(text);
         let out = det.predict(f, &ids, &valid)?;
-        Ok(detector::merge(&out, threshold))
+        detector::try_merge(&out, threshold)
     }
 
     pub fn detect(&mut self, enc: &mut Encoded, text: &str) -> Result<detector::Output> {
