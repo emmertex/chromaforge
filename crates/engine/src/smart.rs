@@ -707,6 +707,7 @@ pub fn load_fit(path: &Path, max_edge: Option<usize>, stand_in: crate::media::St
         options: Default::default(),
         stand_in,
         stand_in_version: version,
+        built_on_arrival: None,
         reduced: false,
     })
 }

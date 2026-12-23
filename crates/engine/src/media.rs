@@ -711,6 +711,11 @@ impl Learning {
     pub(crate) fn report(&self, actual: Backing) {
         self.memo.learn(self.photo, self.basis, self.guessed, actual);
     }
+
+    /// The arrival of a file from another device that the prediction was made after ([`Basis::arrival`]).
+    pub(crate) fn arrival(&self) -> u64 {
+        self.basis.arrival
+    }
 }
 
 /// What a render of a photo is expected to be made from, and what to tell the memo when it is done.
@@ -746,6 +751,10 @@ pub struct DecodedSource {
     /// replaced meanwhile reads as the older one): 0 for the photo's own file, or when the file could not be statted. What
     /// a picture made from this is kept under ([`Backing`]), so a thumbnail sent again over a thumbnail is another key.
     pub stand_in_version: u64,
+    /// The arrival of a file from another device ([`MediaCache::arrival`]) that the job that decoded this was built
+    /// after, when it knew ([`Learning`]): [`Session::accept`] does not keep a stand-in's decode that a later arrival
+    /// has outdated.
+    pub built_on_arrival: Option<u64>,
     /// Developed from a smaller copy of the raw image that the file keeps ([`ReducedLoader`]), not from the image
     /// itself: good for a thumbnail, never for an export.
     pub reduced: bool,
@@ -761,6 +770,7 @@ impl DecodedSource {
             options: LoadOptions::default(),
             stand_in: StandIn::Own,
             stand_in_version: 0,
+            built_on_arrival: None,
             reduced: false,
         }
     }
@@ -1056,6 +1066,7 @@ impl SourceRef {
                             options: options.clone(),
                             stand_in: StandIn::Own,
                             stand_in_version: 0,
+                            built_on_arrival: None,
                             reduced: false,
                         })
                     })
@@ -2251,6 +2262,12 @@ impl RenderJob {
         }
     }
 
+    /// The arrival of a file from another device that this job was built after, when its prediction says
+    /// ([`DecodedSource::built_on_arrival`]).
+    fn built_on_arrival(&self) -> Option<u64> {
+        self.learnings().next().map(Learning::arrival)
+    }
+
     /// What a cached view of this job's photo must serve: the drawn size, else the asked-for one.
     fn cached_view_size(&self) -> (usize, usize) {
         self.display_fit.unwrap_or((self.request.max_w, self.request.max_h))
@@ -2551,7 +2568,8 @@ impl RenderJob {
         let source = match closing() {
             Some(e) => Err(e),
             None => self.source.load_source().and_then(|s| closing().map_or(Ok(s), Err)),
-        };
+        }
+        .map(|source| DecodedSource { built_on_arrival: self.built_on_arrival(), ..source });
         // (on a phone, a grid thumbnail's source decoded from a proxy is not kept either: the proxy decodes again at
         // thumbnail size in a few ms, and a grid's worth of them filled the thumbnail sources' share of the budget)
         let keep_source = keep_source && !(DROP_PROXY_THUMB_SOURCES && self.cache.is_some() && source.as_ref().is_ok_and(DecodedSource::from_proxy));
@@ -4090,8 +4108,12 @@ impl crate::Session {
         // Temporary "before" settings must not replace the photo's cached develop hash.
         let settings_hash = if before || uncropped { settings.hash64() } else { self.media.settings_hashes.get(id, &settings) };
         let (terms, learning) = self.media.key_terms_and_learning(&p, &settings);
+        // (a view's slot follows every term its kept picture is keyed by ([`Session::view_terms`]): what stands in for the
+        // photo is one of them, and a loupe small enough to read the thumbnail level is drawn from the better file once
+        // it is there. A grid thumbnail's does not: its picture is kept under the terms of its level)
+        let slot_terms = if thumb_bucket.is_some() { terms.at(level) } else { terms };
         let terms = terms.at(level);
-        let key = memory_key(settings_hash, max_w, max_h, apply_crop, level, id, content, terms);
+        let key = memory_key(settings_hash, max_w, max_h, apply_crop, level, id, content, slot_terms);
         let version = self.media.thumb_version;
         let sensor = sensor_key(&p);
         let cache_kept = thumb_bucket.map(|b| thumb_kept(&content_key, settings_hash, b, version, sensor, terms, level));
@@ -4185,7 +4207,7 @@ impl crate::Session {
         job.placement = None;
         // the key of any render of this photo with these settings (the photo, its content and what its render
         // depends on beyond them), not a formula of its own
-        let terms = self.media.key_terms(&p, settings).at(job.level);
+        let terms = self.media.key_terms(&p, settings);
         job.key = memory_key(settings.hash64(), max_w, max_h, apply_crop, job.level, id, photo_content_term(&p), terms);
         Some(job)
     }
@@ -4725,6 +4747,9 @@ impl crate::Session {
             // whole image)
             && (!src.reduced || r.level == SourceLevel::Thumb)
             && r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| photo_source_key(p) == key))
+            // (not a stand-in's decode that a file from another device has outdated since the job was built: the arrival
+            // dropped what was held of the photo, and this one, made while it came, would put it back)
+            && src.built_on_arrival.is_none_or(|built| !src.from_proxy() || built == self.media.arrival(r.photo))
             // (not a source decoded with settings the photo no longer has: one decoded for them replaces it)
             && self.rendered_photo_of(r.photo).is_none_or(|p| src.serves(&LoadOptions::for_photo(&p)))
         {

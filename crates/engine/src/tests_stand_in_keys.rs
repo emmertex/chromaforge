@@ -1178,6 +1178,54 @@ fn the_original_arriving_is_known_to_be_there_at_once() {
     assert_eq!(lib.s.media.predicted_stand_in(&p), StandIn::Own, "so nothing stands in for it");
 }
 
+/// A render that finishes after a file arrived, made from the stand-in that was there when it began, is not kept as the
+/// photo's decoded source: the arrival dropped what was held of the photo, and the late result would put it back (the photo
+/// then keeps being drawn from the thumbnail).
+#[test]
+fn a_stand_ins_decode_that_an_arrival_outdated_is_not_kept_by_the_session() {
+    let mut lib = Synced::new("accept");
+    let id = lib.id;
+    lib.thumbnail_arrives();
+    let job = loupe(&mut lib.s, id);
+    let level = job.level;
+    // the preview arrives while the job runs
+    lib.preview_arrives();
+    lib.s.media.note_arrived(id);
+    let p = lib.photo();
+    crate::device_sync::arrived_file(&mut lib.s.media, &p, lcc_sync::pill::Depth::Thumb, lcc_sync::pill::Depth::Preview);
+    let r = job.run();
+    assert_eq!(r.loaded.as_ref().map(|s| s.stand_in), Some(StandIn::SyncThumb), "made from the thumbnail");
+    lib.s.accept(&r);
+    assert!(!lib.s.media.has_source(id, level), "the thumbnail's decode is not held again");
+    // a job built after the arrival is made from the preview, and its decode is kept
+    let r = loupe(&mut lib.s, id).run();
+    assert_eq!(r.loaded.as_ref().map(|s| s.stand_in), Some(StandIn::SmartPreview));
+    lib.s.accept(&r);
+    assert!(lib.s.media.has_source(id, level), "the preview's decode is");
+}
+
+/// The loupe's slot key follows what stands in for the photo at every size, as its kept view's key does: a loupe small
+/// enough to read the thumbnail level is drawn from the smart preview once it has arrived, and the slot is asked again.
+/// A grid thumbnail's does not (its picture is kept under the thumbnail level's terms).
+#[test]
+fn the_loupes_slot_key_moves_with_the_file_that_stands_in_at_every_size() {
+    let mut lib = Synced::new("slot");
+    let id = lib.id;
+    lib.thumbnail_arrives();
+    let small = loupe(&mut lib.s, id);
+    assert_eq!(small.level, media::SourceLevel::Thumb, "the loupe reads the thumbnail level at this size");
+    let big = lib.s.loupe_job(id, 2000, 1500, true).unwrap();
+    assert_ne!(big.level, media::SourceLevel::Thumb);
+    let grid = lib.s.thumb_job(id, 256).unwrap();
+    lib.preview_arrives();
+    let (small_after, big_after) = (loupe(&mut lib.s, id), lib.s.loupe_job(id, 2000, 1500, true).unwrap());
+    assert_ne!(small_after.key, small.key, "the small loupe is asked for again");
+    assert_ne!(big_after.key, big.key, "and the big one");
+    assert_eq!(lib.s.thumb_job(id, 256).unwrap().key, grid.key, "a grid thumbnail is what it was");
+    // (the kept view's key moved as well: the two follow the same terms)
+    assert_ne!(view_key(&small_after), view_key(&small));
+}
+
 /// A face tile cut from the camera's preview (not read from a stand-in) is kept for the photo's own file, whatever the job
 /// expected: a photo whose original does not decode is predicted to be stood in for, and its tile cut from the file's own
 /// embedded preview is under the file's key.
