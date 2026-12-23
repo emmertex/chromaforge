@@ -493,7 +493,7 @@ pub const LIBRARY_RIGHT: &[PanelId] = &[PanelId::QuickDevelop, PanelId::Keywordi
 
 pub const DEVELOP_LEFT: &[PanelId] =
     &[PanelId::Navigator, PanelId::Presets, PanelId::Versions, PanelId::History, PanelId::Collections, PanelId::Sources];
-const DEVELOP_RIGHT: &[PanelId] = &[PanelId::Edit, PanelId::Crop, PanelId::Remove, PanelId::RedEye, PanelId::Masking];
+pub const DEVELOP_RIGHT: &[PanelId] = &[PanelId::Edit, PanelId::Crop, PanelId::Remove, PanelId::RedEye, PanelId::Masking];
 /// The panels of Develop's Edit stack, one per Edit section, in their default order (`panels::edit::SECTIONS`).
 /// The user's order, hidden ones and folds live with the other panels' (`panel.order`, `panel.show`, `panel:<key>`).
 pub const DEVELOP_EDIT: &[PanelId] = &[
@@ -515,6 +515,78 @@ pub const DEVELOP_EDIT: &[PanelId] = &[
     PanelId::Calibration,
     PanelId::PluginFilters,
 ];
+
+/// One ordered group of panels: the blocks a column (or a stack, or the tool strip) arranges among themselves. The
+/// order is saved per module and per group, and `panel.order` takes a group, so a move in one leaves the others.
+pub struct PanelGroup {
+    /// `<module>.<group>`, what `panel.order`'s `group` and the catalog's settings name it by.
+    pub name: &'static str,
+    pub module: ModuleId,
+    pub members: &'static [PanelId],
+}
+
+/// Every group, by module. Develop's right column and its tool strip are one group (`develop.tools`): the same panels
+/// drawn two ways, the strip's list being the longer one.
+pub fn groups() -> [PanelGroup; 6] {
+    [
+        PanelGroup { name: "library.left", module: ModuleId::Library, members: LIBRARY_LEFT },
+        PanelGroup { name: "library.right", module: ModuleId::Library, members: LIBRARY_RIGHT },
+        PanelGroup { name: "develop.left", module: ModuleId::Develop, members: DEVELOP_LEFT },
+        PanelGroup { name: "develop.tools", module: ModuleId::Develop, members: crate::panels::strip::strip_declared(ModuleId::Develop) },
+        PanelGroup { name: "develop.edit", module: ModuleId::Develop, members: DEVELOP_EDIT },
+        PanelGroup { name: "map.left", module: ModuleId::Map, members: MAP_LEFT },
+    ]
+}
+
+/// The group a declared list of panels (a column, the Edit stack or the tool strip) belongs to.
+pub fn group_of(declared: &[PanelId]) -> Option<PanelGroup> {
+    let declared = if declared == DEVELOP_RIGHT { crate::panels::strip::strip_declared(ModuleId::Develop) } else { declared };
+    groups().into_iter().find(|g| g.members == declared)
+}
+
+/// A group's panels in the order `saved` (a module's flat list) holds them. A panel the list doesn't know is one added
+/// since it was saved: it goes where it is declared, before the declared panel after it (the Library's Histogram above
+/// Quick Develop). A shorter list (an agent's "this one first") keeps the rest after it, as declared.
+pub fn arrange(saved: &[PanelId], members: &[PanelId]) -> Vec<PanelId> {
+    let mut out: Vec<PanelId> = Vec::new();
+    for p in saved {
+        if members.contains(p) && !out.contains(p) {
+            out.push(*p);
+        }
+    }
+    let missing: Vec<(usize, PanelId)> = members.iter().copied().enumerate().filter(|(_, p)| !out.contains(p)).collect();
+    if let [(i, p)] = missing[..] {
+        let at = members.get(i + 1..).unwrap_or_default().iter().find_map(|q| out.iter().position(|o| o == q)).unwrap_or(out.len());
+        out.insert(at, p);
+    } else {
+        out.extend(missing.into_iter().map(|(_, p)| p));
+    }
+    out
+}
+
+/// `flat` with one group's panels put in `wanted` order: the panels named come first, in that order, and the rest of
+/// the group follows as it was (an agent's "this one first"). Panels of other groups are not touched.
+pub fn place_group(flat: &[PanelId], members: &[PanelId], wanted: &[PanelId]) -> Vec<PanelId> {
+    let mut group: Vec<PanelId> = Vec::new();
+    for p in wanted {
+        if members.contains(p) && !group.contains(p) {
+            group.push(*p);
+        }
+    }
+    let rest: Vec<PanelId> = arrange(flat, members).into_iter().filter(|p| !group.contains(p)).collect();
+    group.extend(rest);
+    let mut out: Vec<PanelId> = flat.iter().copied().filter(|p| !members.contains(p)).collect();
+    out.extend(group);
+    out
+}
+
+/// `group`, a group's whole order, with the panels of `named` (some of it) taking the places the named ones held: a
+/// column that shows only part of a group (Develop's right column is five of the tool strip's seven) reorders its
+/// own panels and leaves the others where they are.
+pub fn fill_places(group: &[PanelId], named: &[PanelId]) -> Vec<PanelId> {
+    let mut incoming = named.iter().copied().filter(|p| group.contains(p));
+    group.iter().map(|p| if named.contains(p) { incoming.next().unwrap_or(*p) } else { *p }).collect()
+}
 
 pub const LIBRARY_KEYS: &[ModuleKey] = &[
     ("\\", "view.filterBar", "{}"),
@@ -1234,6 +1306,36 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                 if !order.contains(&panel) {
                     order.push(panel);
                 }
+            }
+            if let Some(name) = p.get("group") {
+                // one group: its panels take the order, every other group keeps its own
+                let name = name.as_str().ok_or("group is a string")?;
+                let all = groups();
+                let group = all
+                    .iter()
+                    .find(|g| g.name == name)
+                    .ok_or_else(|| format!("unknown group: {name} (one of {})", all.iter().map(|g| g.name).collect::<Vec<_>>().join(", ")))?;
+                if let Some(bad) = order.iter().find(|q| !group.members.contains(q)) {
+                    return Err(format!("{} is not in group {name}", bad.key()));
+                }
+                // (a module not yet visited gets the layout it would have been entered with, the one on show's: a
+                // default one would reset the columns on the first visit)
+                if group.module != app.ui.module && !app.ui.layouts.contains_key(&group.module) {
+                    let mut seed = capture(app);
+                    // (the order it holds is the module on show's: this module's own starts empty)
+                    seed.order.clear();
+                    app.ui.layouts.insert(group.module, seed);
+                }
+                let flat = if group.module == app.ui.module {
+                    &mut app.ui.panel_order
+                } else {
+                    match app.ui.layouts.get_mut(&group.module) {
+                        Some(l) => &mut l.order,
+                        None => return Err("the module has no layout".into()),
+                    }
+                };
+                *flat = place_group(flat, group.members, &order);
+                return Ok(json!({"group": name, "order": arrange(flat, group.members).iter().map(|p| p.key()).collect::<Vec<_>>()}));
             }
             app.ui.panel_order = order;
             Ok(json!({"order": right_group(app).iter().map(|p| p.key()).collect::<Vec<_>>()}))

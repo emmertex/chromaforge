@@ -493,6 +493,7 @@
   "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.": "{n} uppgifter håller fortfarande på att stoppas: {names}. Katalogen stängs när de har stoppats.",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "{n} uppgifter kan inte stoppas och kan avbrytas om du avslutar nu: {names}.",
   "{n} tasks can't be stopped: {names}. The catalog closes once they have finished.": "{n} uppgifter kan inte stoppas: {names}. Katalogen stängs när de är klara.",
+  "{n} warning{}: {first}": "Varningar: {n}, {first}{:.0}",
   "{n}-shot pixel-shift series are not supported yet": "Pixel Shift-serier med {n} bilder stöds inte ännu",
   "{path} · {count} photos": "{path} · {count} foton",
   "{people} people selected ({faces} confirmed faces)": "{people} personer markerade ({faces} bekräftade ansikten)",

@@ -465,6 +465,7 @@
   "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.": "{n}件のタスクが停止中です：{names}。停止してからカタログを閉じます。",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "停止できないタスクが{n}件あり、今終了すると中断される可能性があります：{names}。",
   "{n} tasks can't be stopped: {names}. The catalog closes once they have finished.": "停止できないタスクが{n}件あります：{names}。完了してからカタログを閉じます。",
+  "{n} warning{}: {first}": "警告 {n} 件: {first}{:.0}",
   "{n}-shot pixel-shift series are not supported yet": "{n}枚のピクセルシフトシリーズにはまだ対応していません",
   "{path} · {count} photos": "{path} · {count} 枚",
   "{people} people selected ({faces} confirmed faces)": "{people} 人を選択中 ({faces} 個の確定済みの顔)",

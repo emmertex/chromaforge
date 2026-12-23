@@ -534,10 +534,9 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(C, "no photos to move: select some or give ids"));
     }
-    let mut plans: Vec<crate::rename::RenamePlan> = Vec::new();
-    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // each file once: a virtual copy goes with its photo
     let mut moving: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    let mut clashes: Vec<String> = Vec::new();
+    let mut photos = Vec::new();
     for id in ids {
         let ph = s.catalog.photo(id).ok_or_else(|| bad(C, format!("no photo {}", id.0)))?;
         if ph.local {
@@ -546,9 +545,18 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
         let lcc_catalog::Source::File { path } = &ph.source else {
             return Err(bad(C, format!("{} has no file on disk", ph.file_name)));
         };
-        if !moving.insert(path.as_str()) {
-            continue; // a virtual copy of a photo already moving
+        if moving.insert(path.as_str()) {
+            photos.push((id, ph, path));
         }
+    }
+    let companions = crate::rename::travelling_companions(&s.catalog, &moving);
+    let leaving: Vec<(String, String)> = photos.iter().map(|(_, _, path)| ((*path).clone(), (*path).clone())).collect();
+    let disk = crate::rename::ListedSources::new(&crate::rename::RealFs, &leaving);
+    let exists = |p: &Path| crate::rename::MoveFs::exists(&disk, p);
+    let mut claims = crate::rename::Claims::default();
+    let mut plans: Vec<crate::rename::RenamePlan> = Vec::new();
+    let mut clashes: Vec<String> = Vec::new();
+    for (id, ph, path) in photos {
         let src = Path::new(path);
         if !src.is_file() {
             return Err(bad(C, format!("{path} is missing or offline: find it first (Find Missing Photos)")));
@@ -559,24 +567,29 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let to = dir.join(file);
         let to_s = to.to_string_lossy().to_string();
-        if to.exists() || !taken.insert(to_s.to_lowercase()) {
-            clashes.push(file.to_string_lossy().to_string());
+        let name_of = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        // the raw's companion JPEG (issue #1692) moves with it, keeping its own name; one that
+        // isn't on disk has nothing to move
+        let companion = crate::rename::Claims::companion_to_move(&disk, path, companions.get(path.as_str()).map(String::as_str))
+            .and_then(|from| Path::new(from).file_name().map(|n| (from.to_string(), dir.join(n).to_string_lossy().to_string())));
+        let pair = companion.as_ref().map(|(from, to)| (from.as_str(), to.as_str()));
+        // what is taken in `folder`: the file's own name or the companion's, or a sidecar's (another file's packet,
+        // which this photo's own could not then follow it to). The same check a rename makes, so a move cannot leave
+        // the companion's names out of it; a name taken is reported here, where a rename numbers it until it is free.
+        if let Some(blocked) = claims.pair_blocker(&disk, &exists, (path.as_str(), to_s.as_str()), pair) {
+            clashes.push(match blocked {
+                crate::rename::Blocked::Photo(taken) => {
+                    let taken = name_of(&taken);
+                    if taken == name_of(&to) { taken } else { format!("{taken} (a sidecar name of {})", name_of(&to)) }
+                }
+                crate::rename::Blocked::Companion(taken) => {
+                    format!("{} (the companion JPEG of {}, or its sidecar)", name_of(&taken), name_of(&to))
+                }
+            });
             continue;
         }
+        claims.claim_pair(&disk, (path.as_str(), to_s.as_str()), pair);
         let name = ph.file_name.clone();
-        // the raw's companion JPEG (issue #1692) moves with it, keeping its own name
-        let companion = match ph.companion_jpeg.as_deref() {
-            Some(from) => {
-                let Some(c_file) = Path::new(from).file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
-                let c_to = dir.join(&c_file).to_string_lossy().to_string();
-                if Path::new(from) != Path::new(&c_to) && (Path::new(&c_to).exists() || !taken.insert(c_to.to_lowercase())) {
-                    clashes.push(format!("{c_file} (the companion JPEG of {})", file.to_string_lossy()));
-                    continue;
-                }
-                Some((from.to_string(), c_to))
-            }
-            None => None,
-        };
         plans.push(crate::rename::RenamePlan {
             id: id.0,
             from: name.clone(),
@@ -681,6 +694,24 @@ fn case_only_rest(path: &Path, lib: &Path) -> Option<std::path::PathBuf> {
     Some(names.as_path().to_path_buf())
 }
 
+/// The companion JPEGs (issue #1692) of the photos `relinks` moves from folder `from` to `to`,
+/// where they are inside it too: each record is re-pointed beside its raw, in the same step. No
+/// file moves for these ([`crate::Session::file_moves`]).
+pub(crate) fn companions_follow(s: &Session, relinks: &[Op], from: &str, to: &Path) -> Vec<Op> {
+    relinks
+        .iter()
+        .filter_map(|op| {
+            let Op::Relink { id, .. } = op else { return None };
+            let companion = s.catalog.photo(*id)?.companion_jpeg.as_deref()?;
+            let rest = lcc_catalog::query::folder_rest(companion, from).filter(|r| !r.is_empty())?;
+            rest.iter().all(|name| super::folders::plain_name(name)).then(|| {
+                let moved = rest.iter().fold(to.to_path_buf(), |d, name| d.join(name));
+                Op::SetCompanion { id: *id, companion: Some(moved.to_string_lossy().to_string()) }
+            })
+        })
+        .collect()
+}
+
 /// Rename or move a folder on disk (everything in it goes along, sidecars included) and relink
 /// the photos inside, as one undo step: undo renames the folder back and restores the photos'
 /// paths, redo repeats the move — each refused (and reported) when the destination is taken.
@@ -731,6 +762,7 @@ pub(crate) fn move_folder(s: &mut Session, from: &str, to: &str) -> std::result:
         })
         .collect();
     let n = ops.len();
+    ops.extend(companions_follow(s, &ops, from, dst));
     // what the library knows about the folder (and those inside it) goes along, in the same step
     ops.extend(s.catalog.folder_records_follow(from, to));
     let name = Path::new(to).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();

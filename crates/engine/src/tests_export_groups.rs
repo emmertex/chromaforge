@@ -117,10 +117,10 @@ fn a_group_changes_nothing_an_export_writes() {
     let (a, b) = (write(&s, "Plain"), write(&s, "Grouped"));
     assert_eq!(a.to_json(), b.to_json());
     let (ea, eb) = (export_photo(&mut s, id, &a, 1).unwrap(), export_photo(&mut s, id, &b, 1).unwrap());
-    assert_eq!((ea.width, ea.height, &ea.bytes), (eb.width, eb.height, &eb.bytes), "same pixels, same file");
+    assert_eq!((ea.width, ea.height, ea.contents().unwrap()), (eb.width, eb.height, eb.contents().unwrap()), "same pixels, same file");
     // the same through the preset the way it was saved before groups existed
     let direct = ExportOptions::from_params(&params).unwrap();
-    assert_eq!(export_photo(&mut s, id, &direct, 1).unwrap().bytes, ea.bytes);
+    assert_eq!(export_photo(&mut s, id, &direct, 1).unwrap().contents().unwrap(), ea.contents().unwrap());
 }
 
 #[test]
@@ -158,16 +158,24 @@ fn rename_summary_counts_names_in_use_and_finds_the_first_free_start() {
 #[test]
 fn rename_summary_counts_a_taken_companion_jpeg_name() {
     use lcc_catalog::{Photo, PhotoId, Source};
-    let mut raw = Photo::new(PhotoId(1), Source::File { path: "/card/R5C_0001.CR3".into() }, "R5C_0001.CR3", "CR3", 1, 1, "2026-01-01T00:00:00");
-    raw.companion_jpeg = Some("/card/R5C_0001.JPG".into());
+    // the companion is a file on the disk (a missing one has nothing to move, so it is never planned)
+    let dir = lcc_testkit::TempDir::new("lc-engine-groups-companion");
+    let (raw_path, jpeg_path) =
+        (dir.path().join("R5C_0001.CR3").to_string_lossy().to_string(), dir.path().join("R5C_0001.JPG").to_string_lossy().to_string());
+    std::fs::write(&jpeg_path, b"jpeg").unwrap();
+    let mut raw = Photo::new(PhotoId(1), Source::File { path: raw_path }, "R5C_0001.CR3", "CR3", 1, 1, "2026-01-01T00:00:00");
+    raw.companion_jpeg = Some(jpeg_path);
     let photos = vec![Arc::new(raw)];
     // nothing in the way: the pair is free
     let free = summarize_rename(&photos, "Wedding-{seq:4}", 1, 3, &|_| false);
     assert_eq!(free.in_use, 0);
-    // only the JPEG's target name is on disk: the raw keeps its name, the JPEG would get -1
+    // only the JPEG's target name is on disk: a name is free only for the photo and its companion
+    // together, so the pair takes -1 and stays a pair (`Wedding-0001-1.CR3` + `Wedding-0001-1.JPG`)
     let jpeg_taken = |p: &str| p.ends_with("Wedding-0001.JPG");
     let clash = summarize_rename(&photos, "Wedding-{seq:4}", 1, 3, &jpeg_taken);
-    assert_eq!(clash.first.first().map(|r| r.to.as_str()), Some("Wedding-0001.CR3"));
+    assert_eq!(clash.first.first().map(|r| r.to.as_str()), Some("Wedding-0001-1.CR3"));
+    let companion = clash.first.first().and_then(|r| r.companion.as_ref()).map(|(_, to)| to.rsplit('/').next().unwrap_or_default().to_string());
+    assert_eq!(companion.as_deref(), Some("Wedding-0001-1.JPG"), "the companion follows the photo's name");
     assert_eq!(clash.in_use, 1, "the companion's name is in use");
     assert_eq!(clash.first_bumped, [true]);
     assert_eq!(clash.first_free, Some(2), "the next number frees both names");

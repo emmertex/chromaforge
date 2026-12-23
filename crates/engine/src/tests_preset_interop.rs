@@ -443,7 +443,7 @@ fn exported_files_carry_the_applied_metadata_preset() {
         let o = ExportOptions::from_params(&params).unwrap();
         for id in &ids {
             let e = export_photo(&mut s, *id, &o, 1).unwrap();
-            let m = lcc_meta::extract(&e.bytes);
+            let m = lcc_meta::extract(&e.contents().unwrap());
             assert_eq!(m.artist.as_deref(), Some("Ann Lee"), "{format}: {m:?}");
             assert_eq!(m.copyright.as_deref(), Some("© 2026 Ann Lee"), "{format}");
             assert_eq!(m.usage_terms.as_deref(), Some("Editorial use only"), "{format}");
@@ -458,7 +458,7 @@ fn exported_files_carry_the_applied_metadata_preset() {
     }
     // "copyright only" leaves the contact details out
     let o = ExportOptions::from_params(&json!({"format": "jpeg", "longEdge": 32, "metadata": "copyright"})).unwrap();
-    let m = lcc_meta::extract(&export_photo(&mut s, ids[0], &o, 1).unwrap().bytes);
+    let m = lcc_meta::extract(&export_photo(&mut s, ids[0], &o, 1).unwrap().into_contents().unwrap());
     assert!(m.contact.is_empty() && m.copyright.is_some(), "{m:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1508,6 +1508,50 @@ fn an_export_preset_import_reports_what_the_folder_walk_left_out() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Files a folder walk finds only because they have a preset's extension (a `.lrtemplate` that is not Lua, a sidecar
+/// `.xmp`, a zip of other things) are skipped without a row, as the manual says; the same files named in the import
+/// say why they are no export preset. A damaged `.lcexport` is ours either way and is reported.
+#[test]
+fn a_folder_import_skips_what_is_no_preset_but_a_named_file_says_why() {
+    let dir = temp_dir("export-preset-walk-not-presets");
+    let folder = dir.join("project");
+    std::fs::create_dir_all(folder.join("deeper")).unwrap();
+    two_export_presets(&folder.join("two.lcexport"));
+    // (a Lightroom template cut in half: Lua that does not parse)
+    let lua = lr_export("/tmp/x");
+    let not_lua = lua.get(..lua.len() / 2).unwrap_or_default();
+    std::fs::write(folder.join("notes.lrtemplate"), not_lua).unwrap();
+    std::fs::write(folder.join("deeper").join("also.lrtemplate"), not_lua).unwrap();
+    std::fs::write(folder.join("IMG_1.xmp"), "<x:xmpmeta/>").unwrap();
+    // a zip that holds other things, one of them a `.json` with comments and one a `.lrtemplate` that is not Lua
+    let others: &[(&str, &[u8])] =
+        &[("package.json", b"{ // a comment\n \"name\": 1 }"), ("old.lrtemplate", not_lua.as_bytes()), ("README.txt", b"hi")];
+    std::fs::write(folder.join("things.zip"), crate::preset_import::tests::zip(others, true)).unwrap();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [folder.to_string_lossy()]})).unwrap();
+    assert_eq!(s.export_presets.len(), 2, "{r}");
+    assert_eq!(r["failed"], json!([]), "files a walk found that are no export preset are not failed rows: {r}");
+    // a damaged `.lcexport` is an export preset file, found by a walk or not
+    std::fs::write(folder.join("broken.lcexport"), "{ not json").unwrap();
+    let r = Session::new().execute("export.importPresets", &json!({"paths": [folder.to_string_lossy()]})).unwrap();
+    let lines = failed_lines(&r);
+    assert!(lines.len() == 1 && lines[0].contains("broken.lcexport") && lines[0].contains("not readable"), "{lines:?}");
+    std::fs::remove_file(folder.join("broken.lcexport")).unwrap();
+    // the same files named: each says why
+    for (file, why) in [("notes.lrtemplate", "not readable"), ("IMG_1.xmp", "not an export preset"), ("things.zip", "")] {
+        let path = folder.join(file).to_string_lossy().to_string();
+        let r = Session::new().execute("export.importPresets", &json!({"paths": [path]})).unwrap();
+        let lines = failed_lines(&r);
+        assert!(!lines.is_empty() && lines.iter().all(|l| l.contains(why)), "{file} named: {lines:?}");
+    }
+    let json_file = dir.join("package.json");
+    std::fs::write(&json_file, "{ // a comment\n \"name\": 1 }").unwrap();
+    let r = Session::new().execute("export.importPresets", &json!({"paths": [json_file.to_string_lossy()]})).unwrap();
+    let lines = failed_lines(&r);
+    assert!(lines.len() == 1 && lines[0].contains("package.json") && lines[0].contains("not readable"), "{lines:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A folder inside the import's folder that can't be listed is counted in the report, not silently left out.
 #[cfg(unix)]
 #[test]
@@ -1564,4 +1608,108 @@ fn a_zip_that_cannot_be_read_is_reported_with_its_reason_by_every_preset_importe
     assert!(rows[0][0].as_str().unwrap().ends_with("bad.zip"), "{r}");
     let r = s.execute("mask.importEffects", &json!({"paths": [plain.to_string_lossy()]})).unwrap();
     assert_eq!(r["failed"][0][1], "not a local adjustment preset", "{r}");
+}
+
+/// The settings of a Lightroom export preset's table `body`, and the report rows.
+fn lr_table(body: &str) -> (serde_json::Map<String, Value>, Vec<String>) {
+    let v = crate::preset_import::parse_lua(&format!("{{ {body} }}")).unwrap();
+    export_preset_files::lr_export_params(&v)
+}
+
+/// A truncated or unparsable export preset file says why in `failed`, at the top level and inside a zip (it was "not an
+/// export preset", or nothing at all); the import of every kind of preset still leaves a file it can't read to the others.
+#[test]
+fn an_unreadable_export_preset_file_is_named_with_its_parse_error() {
+    let dir = temp_dir("export-truncated");
+    let good = export_preset_file(vec![json!({"name": "Good", "params": {"format": "jpeg"}})]);
+    let cut = &good[..good.len() / 2];
+    let lua = lr_export("/tmp/x");
+    let cut_lua = &lua.as_bytes()[..lua.len() / 2];
+    let broken: &[(&str, &[u8])] = &[("cut.lcexport", cut), ("cut.json", cut), ("cut.lrtemplate", cut_lua), ("other.lcexport", b"{}")];
+    for (name, bytes) in broken {
+        let f = dir.join(name);
+        std::fs::write(&f, bytes).unwrap();
+        let r = Session::new().execute("export.importPresets", &json!({"paths": [f.to_string_lossy()]})).unwrap();
+        let lines = failed_lines(&r);
+        assert!(lines.len() == 1 && lines[0].contains(name) && lines[0].contains("not "), "{name}: {lines:?}");
+        assert!(!lines[0].ends_with("not an export preset"), "{name} says why: {lines:?}");
+    }
+    let mut entries = broken.to_vec();
+    entries.push(("good.lcexport", &good));
+    entries.push(("notes.json", b"{\"some\": \"other app\"}"));
+    let z = dir.join("bundle.zip");
+    std::fs::write(&z, crate::preset_import::tests::zip(&entries, true)).unwrap();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [z.to_string_lossy()]})).unwrap();
+    assert_eq!(s.export_presets.len(), 1, "{r}");
+    let lines = failed_lines(&r).join("\n");
+    for (name, _) in broken {
+        assert!(lines.contains(&format!("bundle.zip/{name}: ")), "missing {name}: {lines}");
+    }
+    assert!(!lines.contains("notes.json"), "a readable file of another kind is not a failure: {lines}");
+    // the import of every kind: a file that may be another kind's is left to it, ours is not
+    for (name, bytes) in [("cut.json", cut), ("cut.lrtemplate", cut_lua)] {
+        assert!(export_preset_files::parse_bytes(name, bytes).is_none(), "{name}");
+    }
+    assert!(export_preset_files::parse_bytes("cut.lcexport", cut).unwrap().is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A metadata option that is unknown or unreadable embeds nothing, and "minimize" doesn't undo that; an unreadable
+/// "minimize" is taken as on, never loosening a stricter option.
+#[test]
+fn lightroom_metadata_settings_that_cannot_be_read_stay_strict() {
+    for option in ["\"somethingNew\"", "5"] {
+        for minimize in ["true", "false", "\"perhaps\""] {
+            let (o, unmapped) = lr_table(&format!("format = \"JPEG\", embeddedMetadataOption = {option}, minimizeEmbeddedMetadata = {minimize}"));
+            assert_eq!(o["metadata"], "none", "{option} {minimize}: {unmapped:?}");
+            assert!(unmapped.iter().any(|u| u.contains("no metadata is embedded")), "{unmapped:?}");
+        }
+    }
+    for (option, want) in [("\"all\"", "copyright"), ("\"copyrightAndContactOnly\"", "copyrightContact"), ("\"none\"", "none")] {
+        let (o, unmapped) = lr_table(&format!("format = \"JPEG\", embeddedMetadataOption = {option}, minimizeEmbeddedMetadata = \"perhaps\""));
+        assert_eq!(o["metadata"], want, "{option}");
+        assert!(unmapped.iter().any(|u| u.contains("minimize embedded metadata")), "{option}: {unmapped:?}");
+    }
+    let (o, unmapped) = lr_table("format = \"JPEG\", minimizeEmbeddedMetadata = {}");
+    assert_eq!(o["metadata"], "copyright", "no option stated: {unmapped:?}");
+    let (o, unmapped) = lr_table("format = \"JPEG\", embeddedMetadataOption = \"all\", minimizeEmbeddedMetadata = false");
+    assert_eq!(o["metadata"], "all");
+    assert!(!unmapped.iter().any(|u| u.contains("minimize")), "{unmapped:?}");
+}
+
+/// A megapixel or percentage size outside what the exporter takes is reported, not dropped without a word.
+#[test]
+fn lightroom_sizes_out_of_range_are_reported() {
+    for (kind, key, ours, value, kept) in [
+        ("megapixels", "size_megapixels", "megapixels", "9999.5", true),
+        ("megapixels", "size_megapixels", "megapixels", "10000", false),
+        ("megapixels", "size_megapixels", "megapixels", "0", false),
+        ("percentage", "size_percentage", "percent", "10000", true),
+        ("percentage", "size_percentage", "percent", "10000.5", false),
+        ("percentage", "size_percentage", "percent", "-1", false),
+    ] {
+        let (o, unmapped) = lr_table(&format!("format = \"JPEG\", size_doConstrain = true, size_resizeType = \"{kind}\", {key} = {value}"));
+        assert_eq!(o.contains_key(ours), kept, "{kind} {value}: {o:?}");
+        assert_eq!(unmapped.iter().any(|u| u.contains("out of range")), !kept, "{kind} {value}: {unmapped:?}");
+    }
+}
+
+/// A dry run lists what a real import would add: the second of two identical presets is skipped in both.
+#[test]
+fn a_dry_run_skips_duplicates_as_the_import_does() {
+    let dir = temp_dir("export-dry");
+    let f = dir.join("twice.lcexport");
+    let one = json!({"name": "Twice", "params": {"format": "jpeg"}});
+    std::fs::write(&f, export_preset_file(vec![one.clone(), one])).unwrap();
+    let mut s = Session::new();
+    let listed = |r: &Value| -> Vec<(String, bool)> {
+        r["imported"].as_array().unwrap().iter().map(|x| (x["name"].as_str().unwrap().to_string(), x["skipped"] == true)).collect()
+    };
+    let dry = s.execute("export.importPresets", &json!({"paths": [f.to_string_lossy()], "dryRun": true})).unwrap();
+    assert!(s.export_presets.is_empty());
+    let real = s.execute("export.importPresets", &json!({"paths": [f.to_string_lossy()]})).unwrap();
+    assert_eq!(listed(&dry), listed(&real));
+    assert_eq!(listed(&dry), [("Twice".to_string(), false), ("Twice".to_string(), true)]);
+    let _ = std::fs::remove_dir_all(&dir);
 }

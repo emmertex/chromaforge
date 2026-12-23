@@ -940,13 +940,13 @@ mod tests {
             let o = ExportOptions { resize: Some(crate::export::Resize::long_edge(256)), ..ExportOptions::default() };
             let inside = export_photo(&mut s, ids[0], &o, 1).unwrap();
             let outside = export_photo(&mut s, ids[1], &o, 2).unwrap();
-            assert!(lcc_meta::extract(&outside.bytes).gps.is_some(), "a public photo keeps its GPS");
-            let m = lcc_meta::extract(&inside.bytes);
+            assert!(lcc_meta::extract(&outside.contents().unwrap()).gps.is_some(), "a public photo keeps its GPS");
+            let m = lcc_meta::extract(&inside.contents().unwrap());
             assert!(m.gps.is_none(), "GPS stripped inside a private location");
-            assert!(!String::from_utf8_lossy(&inside.bytes).contains("48.85"), "no coordinates anywhere in the file");
+            assert!(!String::from_utf8_lossy(&inside.contents().unwrap()).contains("48.85"), "no coordinates anywhere in the file");
             // not private any more: the same photo exports with its location
             s.execute("map.saveLocation", &json!({"name": "Home", "private": false})).unwrap();
-            assert!(lcc_meta::extract(&export_photo(&mut s, ids[0], &o, 3).unwrap().bytes).gps.is_some());
+            assert!(lcc_meta::extract(&export_photo(&mut s, ids[0], &o, 3).unwrap().into_contents().unwrap()).gps.is_some());
         }
         // private locations strip gps from original and dng exports
         // A private location also holds for Original (sidecar; an original embedding GPS is
@@ -965,7 +965,7 @@ mod tests {
             let side = lcc_meta::parse_xmp(std::str::from_utf8(&e.sidecars[0].1).unwrap()).unwrap().metadata;
             assert!(side.gps.is_none(), "{side:?}");
             let e = export_photo(&mut s, id, &ExportOptions::from_json(&json!({"format": "dng"})), 1).unwrap();
-            assert!(lcc_meta::extract(&e.bytes).gps.is_none());
+            assert!(lcc_meta::extract(&e.contents().unwrap()).gps.is_none());
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

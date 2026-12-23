@@ -457,6 +457,7 @@
   "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.": "Завдання ({n}) ще зупиняються: {names}. Каталог закриється, коли вони зупиняться.",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "Завдань, які не можна зупинити і які можуть перерватися під час виходу зараз: {n}: {names}.",
   "{n} tasks can't be stopped: {names}. The catalog closes once they have finished.": "Завдання ({n}) не можна зупинити: {names}. Каталог закриється, коли вони завершаться.",
+  "{n} warning{}: {first}": "Попереджень: {n}, перше: {first}{:.0}",
   "{n}-shot pixel-shift series are not supported yet": "Серії Pixel Shift із {n} знімків поки не підтримуються",
   "{path} · {count} photos": "{path} · фото: {count}",
   "{people} people selected ({faces} confirmed faces)": "Вибрано людей: {people} (підтверджених облич: {faces})",

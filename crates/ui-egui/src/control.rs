@@ -864,7 +864,7 @@ pub fn default_export_dir() -> String {
 
 /// Export the selected photos (UI command `app.export`). Params: see
 /// [`lcc_engine::export::ExportOptions::from_json`], plus `dir` (output folder) or `path`
-/// (exact output file, single photo), `ids` (default: the selection, else the active photo).
+/// (exact output file, single photo), `ids` or `id` (default: the selection, else the active photo).
 pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     use lcc_engine::export::{BatchStop, Destination, ExportOptions};
     let asked = p;
@@ -879,6 +879,10 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             .iter()
             .map(|v| v.as_u64().map(lcc_catalog::PhotoId).ok_or("app.export: `ids` must be photo ids (whole numbers)"))
             .collect::<Result<_, _>>()?,
+        // one photo named by `id`, as the headless command takes it
+        None if p.get("id").is_some_and(|v| !v.is_null()) => {
+            vec![p.get("id").and_then(Value::as_u64).map(lcc_catalog::PhotoId).ok_or("app.export: `id` must be a photo id (a whole number)")?]
+        }
         None if !app.session.selection.ids.is_empty() => {
             // Batch order (and `{seq}`) follows the grid order.
             let sel: std::collections::HashSet<_> = app.session.selection.ids.iter().copied().collect();
@@ -900,7 +904,8 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let exact = p.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).map(str::to_string);
     // "Choose folder later": ask for the folder now, then run again with it (and these photos,
     // whatever is selected by the time the folder dialog closes)
-    if opts.destination_mode == lcc_engine::export::DestinationMode::ChooseLater && exact.is_none() && p.get("dir").is_none() {
+    // (a `dir` of null is one not given)
+    if opts.destination_mode == lcc_engine::export::DestinationMode::ChooseLater && exact.is_none() && p.get("dir").is_none_or(Value::is_null) {
         let mut again = asked.clone();
         if let Some(o) = again.as_object_mut() {
             o.insert("ids".into(), json!(ids));
@@ -1005,17 +1010,10 @@ pub fn export_active(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         }
         out
     };
-    // remember for Export with Previous (and to prefill the dialog)
-    let mut last = p.clone();
-    if let Some(o) = last.as_object_mut() {
-        o.remove("ids");
-        o.remove("path");
-        o.insert("dir".into(), json!(dir));
-    }
-    app.session.last_export = Some(last);
-    // the Previous Export source in the Library panel
-    app.session.record_export(&ids);
-    let _ = app.session.save_prefs();
+    // remember for Export with Previous (to prefill the dialog) and the Previous Export source in the Library panel: the
+    // one place every front end does it. The app has no default size (it writes full size: the MCP tool and the
+    // headless backend are the ones that default).
+    app.session.remember_export(p, &dir, false, &ids);
     Ok(out)
 }
 
@@ -1134,6 +1132,63 @@ mod hostile_gesture_tests {
         assert_eq!(r["ok"], true, "{r}");
         let presses = app.synthetic.iter().filter(|e| matches!(e, egui::Event::PointerButton { .. })).count();
         assert_eq!(presses, 2, "one press and one release");
+    }
+
+    /// An app whose exports are written nowhere, with the names they would have had.
+    fn exporting_app() -> (LccApp, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let mut app = app();
+        let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let w = written.clone();
+        app.services.write = Some(Box::new(move |p: &str, _: &[u8]| {
+            w.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(p.to_string());
+            Ok(())
+        }));
+        (app, written)
+    }
+
+    /// `app.export {id}` exports that photo, as the headless command does, not the selection.
+    #[test]
+    fn export_takes_a_single_id() {
+        let (mut app, written) = exporting_app();
+        let ids: Vec<u64> = app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+        app.session.execute("library.select", &json!({"ids": [ids[0], ids[1]]})).unwrap();
+        let p = json!({"id": ids[2], "dir": "/nonexistent-lc-test", "longEdge": 32});
+        let r = export_active(&mut app, &p).unwrap();
+        assert_eq!(r["files"].as_array().map(Vec::len), Some(1), "{r}");
+        assert_eq!(r["files"][0]["photo"].as_u64(), Some(ids[2]), "{r}");
+        assert_eq!(written.lock().unwrap().len(), 1);
+        assert!(app.session.last_export.as_ref().unwrap().get("id").is_none(), "Export with Previous takes the photos chosen then");
+        assert!(export_active(&mut app, &json!({"id": "three", "dir": "/nonexistent-lc-test"})).is_err());
+        let r = export_active(&mut app, &json!({"id": null, "dir": "/nonexistent-lc-test", "longEdge": 32})).unwrap();
+        assert_eq!(r["files"].as_array().map(Vec::len), Some(2), "a null id is none: {r}");
+    }
+
+    /// "Choose folder later" asks for the folder when `dir` is null, as when it is left out.
+    #[test]
+    fn a_null_dir_still_asks_for_the_folder_of_a_choose_later_export() {
+        let (mut app, written) = exporting_app();
+        for p in [json!({"destinationMode": "chooseLater", "longEdge": 32}), json!({"destinationMode": "chooseLater", "dir": null, "longEdge": 32})] {
+            let e = export_active(&mut app, &p).unwrap_err();
+            assert!(e.contains("pass `dir`"), "{p}: {e}");
+        }
+        assert!(written.lock().unwrap().is_empty());
+        // with a folder dialog, what it answers is where the files go
+        let w = written.clone();
+        let mut app = LccApp::new(
+            lcc_engine::Session::with_demo(),
+            crate::Services {
+                png: None,
+                write: Some(Box::new(move |p: &str, _: &[u8]| {
+                    w.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(p.to_string());
+                    Ok(())
+                })),
+                pick_folder: Some(Box::new(|| Some("/nonexistent-lc-picked".to_string()))),
+                ..Default::default()
+            },
+        );
+        export_active(&mut app, &json!({"destinationMode": "chooseLater", "dir": null, "longEdge": 32})).unwrap();
+        assert!(written.lock().unwrap().iter().all(|w| w.starts_with("/nonexistent-lc-picked/")));
+        assert!(!written.lock().unwrap().is_empty());
     }
 
     #[test]

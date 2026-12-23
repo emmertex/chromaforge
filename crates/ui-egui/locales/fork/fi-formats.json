@@ -488,6 +488,7 @@
   "{n} tasks are still stopping: {names}. The catalog closes once they have stopped.": "Tehtäviä on yhä pysähtymässä: {n}: {names}. Katalogi suljetaan, kun ne ovat pysähtyneet.",
   "{n} tasks can't be stopped and may be cut off if you quit now: {names}.": "{n} tehtävää ei voi pysäyttää, ja ne voivat katketa, jos lopetat nyt: {names}.",
   "{n} tasks can't be stopped: {names}. The catalog closes once they have finished.": "Tehtäviä ei voi pysäyttää: {n}: {names}. Katalogi suljetaan, kun ne ovat valmiit.",
+  "{n} warning{}: {first}": "Varoituksia: {n}, {first}{:.0}",
   "{n}-shot pixel-shift series are not supported yet": "{n} kuvan Pixel Shift -sarjoja ei vielä tueta",
   "{path} · {count} photos": "{path} · kuvia: {count}",
   "{people} people selected ({faces} confirmed faces)": "{people} henkilöä valittu ({faces} vahvistettua kasvoa)",
