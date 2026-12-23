@@ -8,6 +8,12 @@
 //! every column reads them as before), and `ui.json` keeps writing them: the last-used catalog's pair, which a column
 //! with no width of its own starts from.
 //!
+//! The same object holds the panels' order, under one `"order"` key (not a `<module>:left` kind of key, which reads as
+//! a width): `{"order": {"<module>.<group>": ["<panel>", …]}}`, a group being a column, the Edit stack or the tool strip
+//! (`crate::module::groups`). Only a group that differs from its declared order, or was saved before, is written. A
+//! module entered (or a catalog opened) gets its groups' saved orders; a group with none keeps the order it has, the
+//! last-used catalog's (`ui.json`). An entry that names no group or no panel of its group is dropped on read.
+//!
 //! Every value is read on its own: one that is not a number is the default width, one outside the limits is brought
 //! into them, and a key that names nothing is kept as it is.
 
@@ -16,7 +22,7 @@ use std::path::PathBuf;
 use serde_json::{Map, Value};
 
 use crate::LccApp;
-use crate::module::ModuleId;
+use crate::module::{ModuleId, PanelId};
 use crate::state::{LEFT_WIDTH, RIGHT_WIDTH};
 
 /// Seconds a change waits before it is saved, so a drag writes the file about once a second, not every frame.
@@ -24,6 +30,7 @@ const SAVE_SECONDS: f64 = 1.0;
 
 const IMPORT_SOURCES: &str = "import:sources";
 const IMPORT_SETTINGS: &str = "import:settings";
+const ORDER: &str = "order";
 
 fn left_key(module: ModuleId) -> String {
     format!("{}:left", module.key())
@@ -53,6 +60,8 @@ pub struct PanelWidths {
     /// The module whose pair `ui` holds, and the widths as last compared.
     module: Option<ModuleId>,
     seen: Widths,
+    /// Each module's flat panel order as last compared (an empty one for a module with none yet).
+    seen_order: std::collections::BTreeMap<ModuleId, Vec<PanelId>>,
     /// Since when a change has waited to be saved.
     dirty_since: Option<f64>,
     failing: bool,
@@ -63,12 +72,52 @@ fn read(value: Option<&Value>) -> Map<String, Value> {
     let Some(Value::Object(map)) = value else { return Map::new() };
     map.iter()
         .map(|(key, v)| {
+            if key == ORDER {
+                return (key.clone(), read_order(v));
+            }
             let limits = if key.ends_with(":right") || key == IMPORT_SETTINGS { RIGHT_WIDTH } else { LEFT_WIDTH };
             let known = key.ends_with(":left") || key.ends_with(":right") || key == IMPORT_SOURCES || key == IMPORT_SETTINGS;
             let v = if known { number(limits.clamp(v.as_f64().map_or(f32::NAN, |w| w as f32))) } else { v.clone() };
             (key.clone(), v)
         })
         .collect()
+}
+
+/// The modules whose panels are in groups (`crate::module::groups`).
+fn ordered_modules() -> Vec<ModuleId> {
+    let mut out: Vec<ModuleId> = Vec::new();
+    for g in crate::module::groups() {
+        if !out.contains(&g.module) {
+            out.push(g.module);
+        }
+    }
+    out
+}
+
+/// `module`'s flat panel order: the interface's if it is on show, else the one its layout was left with.
+fn flat_of(app: &LccApp, module: ModuleId) -> Vec<PanelId> {
+    if module == app.ui.module { Some(&app.ui.panel_order) } else { app.ui.layouts.get(&module).map(|l| &l.order) }.cloned().unwrap_or_default()
+}
+
+fn orders_of(app: &LccApp) -> std::collections::BTreeMap<ModuleId, Vec<PanelId>> {
+    ordered_modules().into_iter().map(|m| (m, flat_of(app, m))).collect()
+}
+
+/// The saved orders as `value` holds them: a group that exists, with the panels of it that exist, each once.
+fn read_order(value: &Value) -> Value {
+    let Value::Object(map) = value else { return Value::Object(Map::new()) };
+    let mut out = Map::new();
+    for group in crate::module::groups() {
+        let Some(Value::Array(list)) = map.get(group.name) else { continue };
+        let mut keep: Vec<PanelId> = Vec::new();
+        for p in list.iter().filter_map(Value::as_str).filter_map(PanelId::parse) {
+            if group.members.contains(&p) && !keep.contains(&p) {
+                keep.push(p);
+            }
+        }
+        out.insert(group.name.to_string(), Value::Array(keep.iter().map(|p| Value::String(p.key())).collect()));
+    }
+    Value::Object(out)
 }
 
 fn number(width: f32) -> Value {
@@ -102,6 +151,52 @@ impl PanelWidths {
         }
     }
 
+    /// The panel order the catalog holds for `module`'s groups is the interface's now (the module on show's).
+    fn apply_order(&self, app: &mut LccApp, module: ModuleId) {
+        let Some(Value::Object(saved)) = self.entries.get(ORDER) else { return };
+        for group in crate::module::groups().into_iter().filter(|g| g.module == module) {
+            let Some(Value::Array(list)) = saved.get(group.name) else { continue };
+            let wanted: Vec<PanelId> = list.iter().filter_map(Value::as_str).filter_map(PanelId::parse).collect();
+            app.ui.panel_order = crate::module::place_group(&app.ui.panel_order, group.members, &wanted);
+        }
+    }
+
+    /// `module`'s groups, as the interface holds them, are what the catalog holds. `flat` is the module's flat order
+    /// (the module on show's, or the one its layout was left with).
+    fn take_order(&mut self, flat: &[PanelId], before: &[PanelId], module: ModuleId) {
+        let mut saved = match self.entries.remove(ORDER) {
+            Some(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        // the first time a catalog saves an order for a module, every group of it that is not as declared goes in: the
+        // arrangement a person had from before (one list for the module) is split by group and kept
+        let first = !crate::module::groups().iter().any(|g| g.module == module && saved.contains_key(g.name));
+        for group in crate::module::groups().into_iter().filter(|g| g.module == module) {
+            let now = crate::module::arrange(flat, group.members);
+            // (a group whose order did not change is left as the catalog holds it)
+            let changed = now != crate::module::arrange(before, group.members) || (first && now != group.members);
+            if !changed {
+                continue;
+            }
+            saved.insert(group.name.to_string(), Value::Array(now.iter().map(|p| Value::String(p.key())).collect()));
+        }
+        if !saved.is_empty() {
+            self.entries.insert(ORDER.to_string(), Value::Object(saved));
+        }
+    }
+
+    /// A module whose order changed since it was last looked at (a drag, `panel.order`, a layout left behind) is what
+    /// the catalog holds now; `except` is the module just entered, whose order is what it was given.
+    fn sync_order(&mut self, app: &LccApp, except: Option<ModuleId>) {
+        for module in ordered_modules().into_iter().filter(|m| Some(*m) != except) {
+            let flat = flat_of(app, module);
+            if self.seen_order.get(&module) != Some(&flat) {
+                let before = self.seen_order.get(&module).cloned().unwrap_or_default();
+                self.take_order(&flat, &before, module);
+            }
+        }
+    }
+
     /// The interface's widths are what the catalog holds for `module` and the Import tab.
     fn take(&mut self, app: &LccApp, module: ModuleId) {
         let [left, right, sources, settings] = widths_of(app);
@@ -130,13 +225,23 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context, now: f64) {
         if let Some(left) = pw.module {
             pw.take(app, left);
         }
+        // (the order the module left was kept with its layout when it was left)
+        // (an order changed since the module was left is the catalog's before the saved one is laid over it; one
+        // never visited has no layout yet, and the order it shows is the module left's)
+        let entered = if app.ui.layouts.contains_key(&module) { None } else { Some(module) };
+        pw.sync_order(app, entered);
         pw.module = Some(module);
         pw.apply(app);
+        pw.apply_order(app, module);
         pw.take(app, module);
-    } else if pw.seen != widths {
-        pw.take(app, module);
+    } else {
+        if pw.seen != widths {
+            pw.take(app, module);
+        }
+        pw.sync_order(app, None);
     }
     pw.seen = widths_of(app);
+    pw.seen_order = orders_of(app);
     let changed = Some(Value::Object(pw.entries.clone())) != pw.written && !(pw.entries.is_empty() && pw.written.is_none());
     // (nothing is waiting to be saved where nothing can be: no catalog on disk, a library that saves nothing, or a
     // settings file that was just refused; no frame is asked for then)
@@ -163,7 +268,9 @@ fn opened(app: &mut LccApp, dir: Option<PathBuf>) {
     let mut pw =
         PanelWidths { dir, loaded: true, entries: read(stored.as_ref()), written: stored, module: Some(app.ui.module), ..PanelWidths::default() };
     pw.apply(app);
+    pw.apply_order(app, app.ui.module);
     pw.seen = widths_of(app);
+    pw.seen_order = orders_of(app);
     app.panel_widths = pw;
 }
 
@@ -185,6 +292,10 @@ pub fn flush(app: &mut LccApp) {
     if pw.module == Some(module) && pw.seen != widths {
         pw.take(app, module);
         pw.seen = widths;
+    }
+    if pw.module == Some(module) {
+        pw.sync_order(app, None);
+        pw.seen_order = orders_of(app);
     }
     app.panel_widths = pw;
     let value = Value::Object(app.panel_widths.entries.clone());

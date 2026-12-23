@@ -250,8 +250,9 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
 
 ### Tool Row and Masking
 - **Tool Row**: show or hide each button under the histogram (Crop, Remove, Red Eye, Masking, Browse Profiles, and
-  the Compact layout's Reset). Edit always stays. Right-click the row to do the same, or to move a button left or
-  right (`panel.show`, `panel.order`).
+  the Compact layout's Reset). Edit always stays. Right-click the row to do the same (`panel.show`). Drag a button
+  along the row to move it, in the Classic and Compact layouts alike; a line shows where it lands (`panel.order`).
+  The order is saved with the catalog.
 - **Detach the mask list** (off by default): the masks show in a window of their own over the photo, which you can
   move and resize. Feather, Refine Edges and the mask's sliders stay in the panel. Right-click the window, or a mask,
   to dock it again (`view.masksDetached {on}`).

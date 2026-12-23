@@ -499,6 +499,8 @@ mod tests_overlay_on;
 #[cfg(test)]
 mod tests_panel_keys;
 #[cfg(test)]
+mod tests_panel_order;
+#[cfg(test)]
 mod tests_panel_restore;
 #[cfg(test)]
 mod tests_panel_widths;
