@@ -21,12 +21,14 @@
 //!   focal length in millimetres. `ROWORDER = 'BOTTOM-UP'` says the file keeps its bottom row first.
 use crate::Metadata;
 use lcc_geom::Orientation;
+use std::collections::BTreeMap;
 
 /// Bytes in a header or data block, and in a card.
 pub const BLOCK: usize = 2880;
 pub const CARD: usize = 80;
-/// Header blocks read looking for `END`.
-const MAX_BLOCKS: usize = 4096;
+/// Header blocks read looking for `END` (a header whose `END` is in block `MAX_BLOCKS` is read; one that ends later is
+/// [`Problem::TooLong`]).
+pub const MAX_BLOCKS: usize = 4096;
 /// Header units walked looking for an image.
 pub const MAX_UNITS: usize = 256;
 
@@ -36,23 +38,22 @@ pub fn is_fits(bytes: &[u8]) -> bool {
 }
 
 /// A header unit's keyword cards: each keyword with the text of its value. A keyword that appears twice is a
-/// malformed header; the first one is kept, as every reader keeps it.
+/// malformed header; the first one is kept, as every reader keeps it. (Keyed, so that a header of any number of cards
+/// costs a number of lookups in proportion to it: the cards are read from files that may be hostile.)
 #[derive(Debug, Default)]
 pub struct Cards<'a> {
-    entries: Vec<(&'a str, &'a str)>,
+    entries: BTreeMap<&'a str, &'a str>,
 }
 
 impl<'a> Cards<'a> {
     fn push(&mut self, card: &'a str) {
         let Some((key, value)) = split_card(card) else { return };
-        if !self.entries.iter().any(|(k, _)| *k == key) {
-            self.entries.push((key, value));
-        }
+        self.entries.entry(key).or_insert(value);
     }
 
     /// The text of a card's value, without its comment.
     pub fn get(&self, key: &str) -> Option<&'a str> {
-        self.entries.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+        self.entries.get(key).copied()
     }
 
     /// A logical value.
@@ -383,6 +384,42 @@ mod tests {
         {
             assert_eq!(metadata(&fits(&[text("ROWORDER", order)])).unwrap().orientation, upright, "{order}");
         }
+    }
+
+    /// A header of `blocks` blocks holding `SIMPLE` and then cards with distinct keywords (`K0000000`, ...), `END` the
+    /// last card of the last block.
+    fn crowded_header(blocks: usize) -> Vec<u8> {
+        let slots = blocks * (BLOCK / CARD);
+        let mut out = Vec::with_capacity(blocks * BLOCK);
+        out.extend_from_slice(card("SIMPLE  =                    T").as_bytes());
+        for n in 1..slots - 1 {
+            out.extend_from_slice(kw(&format!("K{n:07}"), n).as_bytes());
+        }
+        out.extend_from_slice(card("END").as_bytes());
+        out
+    }
+
+    /// D032: a header is read in time in proportion to its cards. Without a keyed index the longest header there is
+    /// (147 456 distinct keywords) took ~10^10 string comparisons, tens of seconds, for every read of the file.
+    #[test]
+    fn a_header_of_the_most_distinct_keywords_is_read_in_a_blink() {
+        let header = crowded_header(MAX_BLOCKS);
+        assert_eq!(header.len(), MAX_BLOCKS * BLOCK);
+        let started = std::time::Instant::now();
+        let (cards, data) = unit_header(&header, 0).unwrap();
+        let took = started.elapsed();
+        assert_eq!(data, MAX_BLOCKS * BLOCK, "END in the last block allowed is found");
+        assert_eq!(cards.int("K0000001"), Some(1));
+        assert_eq!(cards.int(&format!("K{:07}", MAX_BLOCKS * BLOCK / CARD - 2)), Some((MAX_BLOCKS * BLOCK / CARD - 2) as i64));
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+        // one block more than are read: a limit, however the cards go
+        assert_eq!(unit_header(&crowded_header(MAX_BLOCKS + 1), 0).err(), Some(Problem::TooLong));
+    }
+
+    #[test]
+    fn a_keyword_stated_twice_keeps_its_first_value() {
+        let m = metadata(&fits(&[text("OBJECT", "first"), text("OBJECT", "second"), kw("EXPTIME", 1), kw("EXPTIME", 2)])).unwrap();
+        assert_eq!((m.title.as_deref(), m.exposure_time), (Some("first"), Some(1.0)));
     }
 
     #[test]
