@@ -500,6 +500,29 @@ impl StandIn {
     }
 }
 
+/// A file that stands in for an original that is not there, and which kind of stand-in it is: chosen where the file is
+/// chosen ([`MediaCache::offline_fallback_with`], [`crate::smart::thumb_beside`]) from the folder it was looked for in,
+/// and carried with the path from there to the decode ([`SourceRef::File::fallback`], [`SourceRef::Smart`]) and the key
+/// prediction ([`MediaCache::predicted_stand_in`]), so no step has to work out from a folder's name what a path is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proxy {
+    pub path: std::path::PathBuf,
+    /// [`StandIn::SyncThumb`] or [`StandIn::SmartPreview`] (never [`StandIn::Own`]: this is not the photo's file).
+    pub stand_in: StandIn,
+}
+
+impl Proxy {
+    /// The photo's smart preview at `path`.
+    pub fn smart(path: std::path::PathBuf) -> Self {
+        Proxy { path, stand_in: StandIn::SmartPreview }
+    }
+
+    /// The thumbnail device sync brought, at `path`.
+    pub fn thumb(path: std::path::PathBuf) -> Self {
+        Proxy { path, stand_in: StandIn::SyncThumb }
+    }
+}
+
 /// Pixels and the source interpretation learned while decoding; they must be cached together.
 #[derive(Clone)]
 pub struct DecodedSource {
@@ -636,9 +659,10 @@ pub enum SourceRef {
         content: Hash128,
         max_edge: usize,
         loader: Option<FileLoader>,
-        /// The photo's smart preview, used when the original can't be read (offline drive). The
-        /// UI thread never checks whether the original is there; the render worker finds out.
-        fallback: Option<std::path::PathBuf>,
+        /// The photo's smart preview (or the thumbnail device sync brought, when it has no smart preview), used when
+        /// the original can't be read (offline drive). The UI thread never checks whether the original is there; the
+        /// render worker finds out.
+        fallback: Option<Proxy>,
         /// The `fallback` is decoded at `max_edge` (a phone's grid thumbnail: [`MediaCache::phone_thumbs`]), not whole.
         fallback_fit: bool,
         /// The photo has a cached denoised picture: load it with the plain one (see [`PairLoader`]).
@@ -652,7 +676,7 @@ pub enum SourceRef {
     /// (the level's: a grid thumbnail's 512 px, never the proxy's whole 2560 px, [`crate::smart::load_fit`];
     /// [`MediaCache::phone_thumbs`]).
     Smart {
-        path: std::path::PathBuf,
+        proxy: Proxy,
         max_edge: Option<usize>,
     },
     /// A video clip: its poster frame at `time` (`None`: [`lcc_video::default_poster_time`]),
@@ -717,7 +741,7 @@ impl SourceRef {
             SourceRef::Demo { scene, max_edge } => crate::demo::scene_pixels(scene, *max_edge)?,
             SourceRef::File { path, content, max_edge, loader, fallback, fallback_fit, denoise, options, reduced } => {
                 // (a job that comes while another decodes the same pixels waits for that decode)
-                let fallback = fallback.as_deref().map(|sp| (sp, *fallback_fit));
+                let fallback = fallback.as_ref().map(|proxy| (proxy, *fallback_fit));
                 let decode = || Self::decode_file(path, *max_edge, loader.as_ref(), fallback, denoise.as_ref(), options, reduced.as_ref());
                 return match share_key(path, *content, *max_edge, loader.as_ref(), fallback, denoise.as_ref(), options, reduced.as_ref()) {
                     Some(key) => {
@@ -738,7 +762,7 @@ impl SourceRef {
             }
             SourceRef::Video { path, time, max_edge } => Arc::new(video_poster(path, *time, *max_edge)?),
             #[cfg(not(target_arch = "wasm32"))]
-            SourceRef::Smart { path, max_edge } => return crate::smart::load_fit(path, *max_edge),
+            SourceRef::Smart { proxy, max_edge } => return crate::smart::load_fit(&proxy.path, *max_edge, proxy.stand_in),
             #[cfg(target_arch = "wasm32")]
             SourceRef::Smart { .. } => return Err("smart previews are not available here".into()),
         };
@@ -750,7 +774,7 @@ impl SourceRef {
         path: &str,
         max_edge: usize,
         loader: Option<&FileLoader>,
-        fallback: Option<(&std::path::Path, bool)>,
+        fallback: Option<(&Proxy, bool)>,
         denoise: Option<&(DenoiseSpec, PairLoader)>,
         options: &LoadOptions,
         reduced: Option<&ReducedLoader>,
@@ -822,19 +846,20 @@ impl SourceRef {
         // An offline original renders from its smart preview (no decoder facts: header ones).
         match (r, fallback) {
             #[cfg(not(target_arch = "wasm32"))]
-            (Err(e), Some((sp, fit))) if denoise.is_none_or(|(spec, _)| spec.make.is_none()) => {
-                let sp = crate::smart::resolve(sp);
-                // no smart preview: a thumbnail device sync brought, beside it, stands in the same way
-                let sp = if crate::smart::is_valid(&sp) {
-                    sp
+            (Err(e), Some((proxy, fit))) if denoise.is_none_or(|(spec, _)| spec.make.is_none()) => {
+                let sp = crate::smart::resolve(&proxy.path);
+                // no smart preview: a thumbnail device sync brought, beside it, stands in the same way (and is the
+                // thumbnail whatever folder the smart preview was looked for in: it is found in the library's own)
+                let (sp, stand_in) = if crate::smart::is_valid(&sp) {
+                    (sp, proxy.stand_in)
                 } else {
                     match crate::smart::thumb_beside(&sp).filter(|t| crate::smart::is_valid(t)) {
-                        Some(t) => t,
+                        Some(t) => (t, StandIn::SyncThumb),
                         None => return Err(e),
                     }
                 };
                 // (on a phone at the size the original was to be decoded at: a grid thumbnail's, not the proxy's own)
-                crate::smart::load_fit(&sp, fit.then_some(max_edge)).map_err(|e2| format!("{e}; smart preview: {e2}"))
+                crate::smart::load_fit(&sp, fit.then_some(max_edge), stand_in).map_err(|e2| format!("{e}; smart preview: {e2}"))
             }
             (r, _) => r,
         }
@@ -849,7 +874,7 @@ fn share_key(
     content: Hash128,
     max_edge: usize,
     loader: Option<&FileLoader>,
-    fallback: Option<(&std::path::Path, bool)>,
+    fallback: Option<(&Proxy, bool)>,
     denoise: Option<&(DenoiseSpec, PairLoader)>,
     options: &LoadOptions,
     reduced: Option<&ReducedLoader>,
@@ -1418,9 +1443,9 @@ impl MediaCache {
             && let Source::File { path } = &p.source
             && self.availability.peek(path) == Some(false)
             && let Some(file) = self.offline_fallback_with(p, path, |f| self.availability.peek(f))
-            && self.availability.peek(&file.to_string_lossy()) == Some(true)
+            && self.availability.peek(&file.path.to_string_lossy()) == Some(true)
         {
-            return crate::smart::stand_in_of(&file);
+            return file.stand_in;
         }
         let _ = p;
         StandIn::Own
@@ -1501,8 +1526,8 @@ impl MediaCache {
         {
             // (a proxy cut short fails to load, like the offline original; the worker's fallback
             // in `SourceRef::load` only uses a proxy that passes `smart::is_valid`)
-            if self.availability.is_offline(path) && self.availability.exists(&sp.to_string_lossy()) == Some(true) {
-                return SourceRef::Smart { path: sp, max_edge: self.phone_thumbs.then_some(max_edge) };
+            if self.availability.is_offline(path) && self.availability.exists(&sp.path.to_string_lossy()) == Some(true) {
+                return SourceRef::Smart { proxy: sp, max_edge: self.phone_thumbs.then_some(max_edge) };
             }
             let mut r = self.origin_ref(p, max_edge);
             if let SourceRef::File { fallback, fallback_fit, .. } = &mut r {
@@ -1520,14 +1545,14 @@ impl MediaCache {
     /// cannot name two different files for one photo. Only cached answers are used (no file-system call on the UI
     /// thread in the app).
     #[cfg(not(target_arch = "wasm32"))]
-    fn offline_fallback(&self, p: &Photo, original: &str) -> Option<std::path::PathBuf> {
+    fn offline_fallback(&self, p: &Photo, original: &str) -> Option<Proxy> {
         self.offline_fallback_with(p, original, |f| self.availability.exists(f))
     }
 
     /// [`Self::offline_fallback`] with the answers about a file's presence taken from `known` (the availability's cached
     /// ones, or those that queue a check for what they do not know).
     #[cfg(not(target_arch = "wasm32"))]
-    fn offline_fallback_with(&self, p: &Photo, original: &str, known: impl Fn(&str) -> Option<bool>) -> Option<std::path::PathBuf> {
+    fn offline_fallback_with(&self, p: &Photo, original: &str, known: impl Fn(&str) -> Option<bool>) -> Option<Proxy> {
         let dir = self.smart_dir.as_ref()?;
         let sharded = crate::smart::sharded_file_path(dir, p);
         let legacy = dir.join(crate::smart::file_name(p));
@@ -1540,9 +1565,9 @@ impl MediaCache {
         Some(match &self.thumb_dir {
             Some(td) if known(original) != Some(true) && known(&sp.to_string_lossy()) == Some(false) => {
                 let thumb = crate::smart::sharded_file_path(td, p);
-                if known(&thumb.to_string_lossy()) == Some(true) { thumb } else { sp }
+                if known(&thumb.to_string_lossy()) == Some(true) { Proxy::thumb(thumb) } else { Proxy::smart(sp) }
             }
-            _ => sp,
+            _ => Proxy::smart(sp),
         })
     }
 
@@ -2024,7 +2049,7 @@ impl RenderJob {
             // (not the shared decode: another job may be making that one on the graphics card)
             if let SourceRef::File { path, max_edge, loader, fallback, fallback_fit, denoise, options, reduced, .. } = &self.source {
                 let own = crate::guard::catch("the decode", || {
-                    let fallback = fallback.as_deref().map(|proxy| (proxy, *fallback_fit));
+                    let fallback = fallback.as_ref().map(|proxy| (proxy, *fallback_fit));
                     SourceRef::decode_file(path, *max_edge, loader.as_ref(), fallback, denoise.as_ref(), options, reduced.as_ref())
                 });
                 match own.and_then(|r| r) {
@@ -5593,7 +5618,7 @@ mod tests {
             .unwrap();
         // known: the original and the smart preview are missing, the thumbnail is there (synchronous checks)
         match s.media.source_ref(&p, SourceLevel::Preview) {
-            SourceRef::Smart { path, .. } => assert_eq!(path, thumb),
+            SourceRef::Smart { proxy, .. } => assert_eq!(proxy, Proxy::thumb(thumb.clone())),
             _ => panic!("the thumbnail is the source"),
         }
         assert_eq!(s.media.source_ref(&p, SourceLevel::Preview).load_source().unwrap().image.width, 512);
@@ -5603,7 +5628,7 @@ mod tests {
         std::fs::write(&smart, crate::smart::encode(&lcc_scenes::demo_library()[0].render(160, 100), None).unwrap()).unwrap();
         s.media.availability = Default::default();
         match s.media.source_ref(&p, SourceLevel::Preview) {
-            SourceRef::Smart { path, .. } => assert_eq!(path, smart),
+            SourceRef::Smart { proxy, .. } => assert_eq!(proxy, Proxy::smart(smart.clone())),
             _ => panic!("the smart preview is the source"),
         }
         std::fs::remove_file(&smart).unwrap();
@@ -5637,7 +5662,7 @@ mod tests {
         std::fs::write(&smart, crate::smart::encode(&lcc_scenes::demo_library()[0].render(2560, 1920), None).unwrap()).unwrap();
         // (and where the render worker's fallback looks while the sharded one is not known to be there)
         std::fs::copy(&smart, crate::smart::dir(&dir).join(crate::smart::file_name(&p))).unwrap();
-        assert_eq!(crate::smart::load(&smart).unwrap().image.width, 2560, "the preview itself is 2560 px");
+        assert_eq!(crate::smart::load(&smart, StandIn::SmartPreview).unwrap().image.width, 2560, "the preview itself is 2560 px");
         let session = || {
             let mut s = crate::Session::new();
             s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
@@ -6852,8 +6877,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn stand_in_of(r: &SourceRef) -> Option<std::path::PathBuf> {
         match r {
-            SourceRef::Smart { path, .. } => Some(path.clone()),
-            SourceRef::File { fallback, .. } => fallback.clone(),
+            SourceRef::Smart { proxy, .. } => Some(proxy.path.clone()),
+            SourceRef::File { fallback, .. } => fallback.as_ref().map(|f| f.path.clone()),
             _ => None,
         }
     }

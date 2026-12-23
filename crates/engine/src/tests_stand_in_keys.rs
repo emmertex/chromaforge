@@ -138,7 +138,7 @@ fn a_loupe_render_finishing_after_the_preview_arrived_is_not_served_to_a_view_bu
     let id = lib.id;
     lib.thumbnail_arrives();
     let job = loupe(&mut lib.s, id);
-    assert!(matches!(&job.source, SourceRef::Smart { path, .. } if crate::smart::stand_in_of(path) == StandIn::SyncThumb), "built on the thumbnail");
+    assert!(matches!(&job.source, SourceRef::Smart { proxy, .. } if proxy.stand_in == StandIn::SyncThumb), "built on the thumbnail");
     let on_thumbnail = view_key(&job);
     // the preview arrives while the job runs
     lib.preview_arrives();
@@ -478,4 +478,135 @@ fn the_original_is_kept_under_the_key_a_job_expecting_the_original_asks_under() 
     let back = face(&mut lib.s, id);
     assert_eq!(written(&back), asked(&back));
     assert_eq!(written(&tile), asked(&back), "the original's tile is under one key, whichever job it was asked by");
+}
+
+/// Which kind of stand-in a file is comes from where it was looked for (the smart previews folder, the thumbnails
+/// folder), not from what its folder is called: a smart preview kept in a folder the person named `Thumbnails` (whole, or
+/// sharded, or one level inside such a folder) is a smart preview, and a thumbnail in a folder called `Smart Previews`
+/// or anything else is a thumbnail, both in what the decode records of its source and in what the keys expect of it,
+/// whether the file is known to be there (the proxy is the source) or the render worker finds it (the original is tried
+/// first).
+#[test]
+fn a_stand_in_is_what_it_was_chosen_as_whatever_its_folder_is_called() {
+    let base = std::env::temp_dir().join(format!("lcc-stand-in-kinds-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let original = base.join("Synced/a.jpg").to_string_lossy().to_string();
+    let photo = Photo::new(PhotoId(1), Source::File { path: original }, "a.jpg", "JPEG", 3000, 2000, "");
+    let scene = lcc_scenes::demo_library()[0].render(1500, 1000);
+    let write_smart = |path: &Path| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, crate::smart::encode(&scene, None).unwrap()).unwrap();
+    };
+    let write_thumb = |path: &Path| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, crate::smart::encode_as(&scene, None, &crate::smart::THUMB).unwrap()).unwrap();
+    };
+    let sharded = |dir: &Path| crate::smart::sharded_file_path(dir, &photo);
+    let flat = |dir: &Path| dir.join(crate::smart::file_name(&photo));
+    #[derive(Clone, Copy)]
+    enum Stored {
+        Smart,
+        FlatSmart,
+        Thumb,
+    }
+    // (what is stored where the smart previews or the thumbnails are kept, and what stands in)
+    let layouts = [
+        ("smart previews in a folder named Thumbnails", "Thumbnails", "Pics", Stored::Smart, StandIn::SmartPreview),
+        ("flat smart previews in a folder named Thumbnails", "Thumbnails", "Pics", Stored::FlatSmart, StandIn::SmartPreview),
+        ("smart previews inside a folder named Thumbnails", "Thumbnails/previews", "Pics", Stored::Smart, StandIn::SmartPreview),
+        ("flat smart previews inside a folder named Thumbnails", "Thumbnails/previews", "Pics", Stored::FlatSmart, StandIn::SmartPreview),
+        ("the library's own smart previews", "lib/Smart Previews", "lib/Thumbnails", Stored::Smart, StandIn::SmartPreview),
+        ("a thumbnail in the library's folder", "lib/Smart Previews", "lib/Thumbnails", Stored::Thumb, StandIn::SyncThumb),
+        ("a thumbnail in a folder with another name", "lib2/Previews", "lib2/Pics", Stored::Thumb, StandIn::SyncThumb),
+        ("a thumbnail in a folder named Smart Previews", "lib3/Previews", "lib3/Smart Previews", Stored::Thumb, StandIn::SyncThumb),
+    ];
+    for (what, smart_rel, thumb_rel, stored, expected) in layouts {
+        let (smart_dir, thumb_dir) = (base.join(smart_rel), base.join(thumb_rel));
+        match stored {
+            Stored::Smart => write_smart(&sharded(&smart_dir)),
+            Stored::FlatSmart => write_smart(&flat(&smart_dir)),
+            Stored::Thumb => write_thumb(&sharded(&thumb_dir)),
+        }
+        let session = |known: bool| {
+            let mut s = Session::new();
+            s.media.smart_dir = Some(smart_dir.clone());
+            s.media.thumb_dir = Some(thumb_dir.clone());
+            s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo.clone()) }).unwrap();
+            if !known {
+                // (the probe does not answer until it is released: what is on the disk is not known yet)
+                s.media.availability.set_probe(Arc::new(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    false
+                }));
+                s.media.availability.run_in_background(Arc::new(|| {}));
+            }
+            s
+        };
+        // known: the proxy is the source, and the keys expect it
+        let mut s = session(true);
+        let p = (**s.catalog.photo(PhotoId(1)).unwrap()).clone();
+        assert_eq!(s.media.predicted_stand_in(&p), expected, "{what}: expected");
+        assert_eq!(s.media.key_terms(&p, &p.develop).stand_in, expected.term(), "{what}: in the key");
+        let source = s.media.source_ref(&p, media::SourceLevel::Preview);
+        assert!(matches!(&source, SourceRef::Smart { proxy, .. } if proxy.stand_in == expected), "{what}: chosen as {expected:?}");
+        assert_eq!(source.load_source().unwrap().stand_in, expected, "{what}: decoded as {expected:?}");
+        // not known yet: the original is tried first and the worker finds the proxy, which is what it was found as. (The
+        // worker looks beside the smart preview's place for a thumbnail only in the library's own layout, where the
+        // thumbnails are beside the smart previews: thumbnails kept elsewhere are found once they are known.)
+        if matches!(stored, Stored::Thumb) && !smart_rel.ends_with("Smart Previews") {
+            let _ = std::fs::remove_dir_all(&base);
+            continue;
+        }
+        let mut s = session(false);
+        let source = s.media.source_ref(&p, media::SourceLevel::Preview);
+        assert!(matches!(&source, SourceRef::File { fallback: Some(_), .. }), "{what}: the original is tried first");
+        assert_eq!(source.load_source().unwrap().stand_in, expected, "{what}: the worker decoded it as {expected:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    // the library's own thumbnail stands in for a smart preview that is not valid (cut short): what the worker decodes is
+    // a thumbnail, whatever the file it was sent for was
+    let (smart_dir, thumb_dir) = (base.join("cut/Smart Previews"), base.join("cut/Thumbnails"));
+    std::fs::create_dir_all(sharded(&smart_dir).parent().unwrap()).unwrap();
+    std::fs::write(sharded(&smart_dir), b"cut short").unwrap();
+    write_thumb(&sharded(&thumb_dir));
+    let mut s = Session::new();
+    s.media.smart_dir = Some(smart_dir.clone());
+    s.media.thumb_dir = Some(thumb_dir);
+    let source = s.media.origin_ref(&photo, 512);
+    let source = match source {
+        SourceRef::File { path, content, max_edge, loader, fallback_fit, denoise, options, reduced, .. } => SourceRef::File {
+            path,
+            content,
+            max_edge,
+            loader,
+            fallback: Some(media::Proxy::smart(sharded(&smart_dir))),
+            fallback_fit,
+            denoise,
+            options,
+            reduced,
+        },
+        other => other,
+    };
+    assert_eq!(source.load_source().unwrap().stand_in, StandIn::SyncThumb, "a thumbnail stands in for a smart preview cut short");
+    // the worker is sent a thumbnail (the smart preview is known to be missing, the original not known to be): it
+    // decodes what it was sent as what it was sent, in a folder called anything
+    for (what, folder, proxy, expected) in [
+        ("a thumbnail", "sent/Smart Previews", media::Proxy::thumb as fn(PathBuf) -> media::Proxy, StandIn::SyncThumb),
+        ("a smart preview", "sent/Thumbnails", media::Proxy::smart, StandIn::SmartPreview),
+    ] {
+        let at = sharded(&base.join(folder));
+        if expected == StandIn::SyncThumb {
+            write_thumb(&at)
+        } else {
+            write_smart(&at)
+        }
+        let sent = match s.media.origin_ref(&photo, 512) {
+            SourceRef::File { path, content, max_edge, loader, fallback_fit, denoise, options, reduced, .. } => {
+                SourceRef::File { path, content, max_edge, loader, fallback: Some(proxy(at)), fallback_fit, denoise, options, reduced }
+            }
+            other => other,
+        };
+        assert_eq!(sent.load_source().unwrap().stand_in, expected, "{what} sent to the worker");
+    }
+    let _ = std::fs::remove_dir_all(&base);
 }
