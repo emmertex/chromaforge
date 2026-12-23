@@ -562,6 +562,8 @@ fn lightroom_settings(ctx: &MapContext<'_>, src: &CatalogPhoto, frame: Frame, ti
     if !steps.is_empty() {
         m.history_steps = steps.len();
         m.photo.history = steps;
+        // (the position was one in the History that is replaced; the photo is at the new one's end)
+        m.photo.history_cursor = None;
     }
     let (versions, skipped) =
         snapshot_versions(&src.snapshots, &base, ctx.now, |t| own(mapped_settings(t, target, aspect, orientation, stored_aspect)));

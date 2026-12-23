@@ -2465,6 +2465,9 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             ops.push(Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Lightroom catalog".into(), edited: p.edited.clone() });
             if !mapped.keep_develop && !src.history.is_empty() {
                 ops.push(Op::SetHistory { id: p.id, history: p.history.clone() });
+                if old.history_cursor != p.history_cursor {
+                    ops.push(Op::SetHistoryCursor { id: p.id, cursor: p.history_cursor });
+                }
             }
             if !mapped.keep_develop && !src.snapshots.is_empty() {
                 ops.push(Op::SetVersions { id: p.id, versions: p.versions.clone() });
@@ -3178,6 +3181,50 @@ pub(crate) mod tests {
         assert_eq!(*master.history[1].settings, *master.develop);
         assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("1 Lightroom history step")));
         assert_eq!(r["historySteps"], 4, "2 master steps + the copy's 1 step and its final state");
+    }
+
+    /// A photo the user had stepped back in its History: when an import replaces that History, the position in the old one
+    /// goes with it, or the next edit would cut Lightroom's steps after it. Where the import leaves the History alone, the
+    /// position stays too. Undo brings both back.
+    #[test]
+    fn a_replaced_history_drops_the_position_in_the_old_one() {
+        let step = |id: i64, text: &str| row(json!({"id_local": id, "name": format!("New {id}"), "dateCreated": id as f64, "text": text}));
+        let good = "s = { Exposure2012 = 0.5 }";
+        // (the new steps, Update Existing, whether they replace the History)
+        let cases = [
+            (vec![step(20, good), step(21, good), step(22, good)], true, true),
+            (vec![step(20, good), step(21, good), step(22, good)], false, false),
+            (vec![step(20, "not lua {")], true, false),
+            (vec![], true, false),
+        ];
+        for (n, (history, update_existing, replaced)) in cases.into_iter().enumerate() {
+            let mut s = crate::Session::new();
+            let mut data = sample();
+            data.photos.retain(|p| p.source_id == 1);
+            data.photos[0].history = vec![step(10, good), step(11, "s = { Exposure2012 = 1 }")];
+            let r = apply(&mut s, data.clone(), false).unwrap();
+            let id = PhotoId(r["mapping"]["1"].as_u64().unwrap());
+            s.commit("Step back", Op::SetHistoryCursor { id, cursor: Some(0) }).unwrap();
+            let before = s.catalog.photo(id).unwrap().clone();
+            assert!(before.is_edited() && before.history.len() > 1, "case {n}: a photo that was edited here, at its first step");
+
+            data.photos[0].history = history;
+            apply(&mut s, data, update_existing).unwrap();
+            let after = s.catalog.photo(id).unwrap().clone();
+            assert_eq!(after.history != before.history, replaced, "case {n}");
+            assert_eq!(after.history_cursor, if replaced { None } else { Some(0) }, "case {n}");
+            if replaced {
+                assert_eq!(after.history_index(), Some(after.history.len() - 1), "the photo is at the end of the new History");
+                let settings = Arc::new(lcc_develop::apply_partial(&after.develop, &json!({"light": {"contrast": 5.0}}), 1.0));
+                s.commit("Edit", Op::PushHistory { id, step: lcc_catalog::HistoryStep { label: "Edit".into(), settings, batch: None } }).unwrap();
+                let edited = s.catalog.photo(id).unwrap();
+                assert_eq!(edited.history[..after.history.len()], after.history[..], "the next edit cuts none of Lightroom's steps");
+                s.execute("edit.undo", &json!({})).unwrap();
+            }
+            s.execute("edit.undo", &json!({})).unwrap();
+            let undone = s.catalog.photo(id).unwrap();
+            assert_eq!((&undone.history, undone.history_cursor), (&before.history, before.history_cursor), "case {n}: undone");
+        }
     }
 
     /// The history steps of a catalog file written with `steps`, read with a settings budget of 1 MiB.
