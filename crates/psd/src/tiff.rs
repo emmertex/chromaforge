@@ -305,13 +305,18 @@ pub mod transcode {
         }
     }
 
-    fn height(top: i32, bottom: i32) -> usize {
-        usize::try_from(bottom.saturating_sub(top)).unwrap_or(0)
+    /// The rows of a rectangle (what an RLE count table spans), or `None` for an inverted one:
+    /// a count table with no known size cannot be converted, and that is an error where one is
+    /// met (`channel_data`), not a table silently copied as it is.
+    type Rows = Option<usize>;
+
+    fn height(top: i32, bottom: i32) -> Rows {
+        usize::try_from(bottom.saturating_sub(top)).ok()
     }
 
     /// Per layer record: the channel (id, length) list and the heights of the layer, mask and
     /// real-mask rects.
-    type RecordShape = (Vec<(i16, u64)>, [usize; 3]);
+    type RecordShape = (Vec<(i16, u64)>, [Rows; 3]);
 
     struct Tx<'a> {
         r: Reader<'a>,
@@ -398,6 +403,24 @@ pub mod transcode {
         fn rest(&mut self) -> Result<()> {
             let n = self.remaining();
             self.raw(n)
+        }
+
+        /// The next four bytes as a canonical key, without consuming them.
+        fn peek_key(&self) -> Option<[u8; 4]> {
+            let mut k: [u8; 4] = self.r.peek_rest().get(..4)?.try_into().ok()?;
+            if self.from.is_little() {
+                k.reverse();
+            }
+            Some(k)
+        }
+
+        /// Copies the rest as stored, for a structure whose layout is not known: its numbers
+        /// are not converted, so a conversion between orders says so.
+        fn copy_unknown_layout(&mut self, what: &str) -> Result<()> {
+            if !self.same_order() {
+                self.warnings.push(format!("{what}: {} bytes of unknown layout copied without byte-order conversion", self.remaining()));
+            }
+            self.rest()
         }
 
         /// A four-character signature or key: stored reversed in little-endian data. Returns the
@@ -589,9 +612,10 @@ pub mod transcode {
         /// Encoded channel data for a plane of `rows` rows: the compression field, then the RLE
         /// row counts (container order; 4 bytes each in a PSB or when `long_counts`) and the
         /// samples (always big-endian: copied).
-        fn channel_data(&mut self, rows: usize, long_counts: bool) -> Result<()> {
+        fn channel_data(&mut self, rows: Rows, long_counts: bool) -> Result<()> {
             let compression = self.u16()?;
             if compression == 1 {
+                let rows = rows.ok_or_else(|| PsdError::invalid("RLE channel data for a rectangle with a negative height"))?;
                 self.rle_counts(rows, long_counts || self.version.is_psb())?;
             }
             self.rest()
@@ -912,10 +936,15 @@ pub mod transcode {
                         }
                         self.u16()?;
                     }
-                    if self.remaining() >= 4 {
-                        self.key()?;
+                    // The extension: `Lvls` and its records. Anything else is not walked as if it were.
+                    if self.remaining() >= 4 && self.peek_key() != Some(*b"Lvls") {
+                        self.copy_unknown_layout("levl extension")?;
+                    } else {
+                        if self.remaining() >= 4 {
+                            self.key()?;
+                        }
+                        self.u16s_to_end()?;
                     }
-                    self.u16s_to_end()?;
                 }
                 b"curv" => self.curves()?,
                 b"hue2" => {
@@ -1079,10 +1108,10 @@ pub mod transcode {
                 for _ in 0..4 {
                     self.u8()?;
                 }
-                let mut heights = [height(top, bottom), 0, 0];
-                let mut mask_heights = (0usize, 0usize);
+                let layer_rows = height(top, bottom);
+                let mut mask_heights = (None, None);
                 self.sized_region(false, |t| {
-                    let mut mh = (0, 0);
+                    let mut mh = (None, None);
                     t.sized_region(false, |m| {
                         mh = m.mask()?;
                         Ok(())
@@ -1096,9 +1125,10 @@ pub mod transcode {
                     t.pascal(4)?;
                     t.blocks()
                 })?;
-                heights[1] = mask_heights.0;
-                heights[2] = mask_heights.1;
-                records.push((chans, heights));
+                // The rectangle each channel's pixels cover, as `LayerRecord::channel_rect`: a
+                // missing mask (or real mask) falls back to the next one out.
+                let (mask_rows, real_rows) = mask_heights;
+                records.push((chans, [layer_rows, mask_rows.unwrap_or(layer_rows), real_rows.or(mask_rows).unwrap_or(layer_rows)]));
             }
             for (chans, heights) in &records {
                 for &(id, len) in chans {
@@ -1119,11 +1149,12 @@ pub mod transcode {
             self.rest()
         }
 
-        /// A layer mask record. Returns the heights of the mask and real-mask rects.
-        fn mask(&mut self) -> Result<(usize, usize)> {
+        /// A layer mask record. Returns the rows of the mask and real-mask rects, `None` for a
+        /// rect the record does not have.
+        fn mask(&mut self) -> Result<(Option<Rows>, Option<Rows>)> {
             let whole = self.r.peek_rest();
             if whole.is_empty() {
-                return Ok((0, 0));
+                return Ok((None, None));
             }
             let top = self.i32()?;
             self.i32()?;
@@ -1131,9 +1162,9 @@ pub mod transcode {
             self.i32()?;
             self.u8()?;
             let flags = self.u8()?;
-            let mut real_h = 0;
+            let mut real_h = None;
             if self.remaining() <= 2 {
-                return Ok((height(top, bottom), 0));
+                return Ok((Some(height(top, bottom)), None));
             }
             let has_parameters = flags & LayerMask::FLAG_PARAMETERS != 0;
             // The helper only looks at lengths and the parameter-flags byte, so it reads the
@@ -1147,7 +1178,7 @@ pub mod transcode {
                     t.i32()?;
                     let rb = t.i32()?;
                     t.i32()?;
-                    real_h = height(rt, rb);
+                    real_h = Some(height(rt, rb));
                 }
                 Ok(())
             };
@@ -1176,7 +1207,7 @@ pub mod transcode {
             if !real_first {
                 read_real(self)?;
             }
-            Ok((height(top, bottom), real_h))
+            Ok((Some(height(top, bottom)), real_h))
         }
 
         // ---- descriptors ----
@@ -1421,7 +1452,8 @@ pub mod transcode {
                         let comp = c.u8()?;
                         if comp == 1 {
                             // A pattern's counts are 2 bytes whatever the file's version.
-                            c.rle_counts(height(ct, cb), false)?;
+                            let rows = height(ct, cb).ok_or_else(|| PsdError::invalid("RLE pattern channel with a negative height"))?;
+                            c.rle_counts(rows, false)?;
                         }
                         Ok(())
                     })?;
@@ -1472,7 +1504,7 @@ pub mod transcode {
             })
         }
 
-        fn effects_plane(&mut self, rows: usize) -> Result<()> {
+        fn effects_plane(&mut self, rows: Rows) -> Result<()> {
             self.sized_region(true, |p| p.channel_data(rows, true))
         }
 
@@ -1561,7 +1593,8 @@ pub mod transcode {
                                 colour(t)?;
                             }
                         }
-                        _ => {}
+                        // The seven keys the format defines are handled above.
+                        _ => t.copy_unknown_layout(&format!("lrFX effect {}", String::from_utf8_lossy(&key)))?,
                     }
                     Ok(())
                 })?;
@@ -1585,7 +1618,9 @@ pub mod transcode {
                 let n = self.u16()?;
                 self.u16s(usize::from(n) * 2)?;
             }
-            if self.remaining() >= 10 {
+            if self.remaining() >= 10 && self.peek_key() != Some(*b"Crv ") {
+                self.copy_unknown_layout("curv extension")?;
+            } else if self.remaining() >= 10 {
                 self.key()?;
                 self.u16()?;
                 let n = self.u32()?;
@@ -2377,6 +2412,140 @@ mod tests {
         assert_eq!(back_again.global_layer_mask, back.global_layer_mask);
     }
 
+    /// A one-layer, one-channel layer-info body (PSD): the layer's rows are `top..bottom`, the
+    /// channel has id `id`, and its data is a compression field followed by `data`.
+    fn one_channel_layer(top: i32, bottom: i32, id: i16, compression: u16, data: &[u8]) -> Vec<u8> {
+        let mut v = 1i16.to_be_bytes().to_vec();
+        for n in [top, 0, bottom, 4] {
+            v.put_i32(n);
+        }
+        v.put_u16(1);
+        v.put_i16(id);
+        v.put_u32(2 + data.len() as u32);
+        v.put(b"8BIMnorm");
+        v.put(&[255, 0, 0, 0]);
+        v.put_u32(12); // extra data: no mask, no blending ranges, an empty name
+        v.put_u32(0);
+        v.put_u32(0);
+        v.put_u32(0);
+        v.put_u16(compression);
+        v.put(data);
+        v
+    }
+
+    /// An RLE count table whose size is not known (an inverted rectangle) cannot be converted:
+    /// that is an error, where it used to be a table copied as it was.
+    #[test]
+    fn an_rle_channel_in_an_inverted_rect_is_refused_not_copied() {
+        let table_and_row = [0, 3, 1, 2, 3];
+        // Two rows: the count table has two entries.
+        let rle = [&[0u8, 3, 0, 3][..], &[1, 2, 3, 1, 2, 3]].concat();
+        let good = one_channel_layer(0, 2, 0, 1, &rle);
+        let (little, w) = transcode_layer_info(&good, Version::Psd, ByteOrder::Big, ByteOrder::Little).unwrap();
+        assert!(w.is_empty());
+        assert!(little.windows(4).any(|x| x == [3, 0, 3, 0]), "the count table is swapped");
+        for (top, bottom) in [(5, 2), (0, -1), (i32::MAX, i32::MIN)] {
+            let bad = one_channel_layer(top, bottom, 0, 1, &table_and_row);
+            let err = transcode_layer_info(&bad, Version::Psd, ByteOrder::Big, ByteOrder::Little).unwrap_err();
+            assert!(err.to_string().contains("negative height"), "{top}..{bottom}: {err}");
+            // Raw data needs no row count: an inverted rect is no reason to refuse it.
+            let raw = one_channel_layer(top, bottom, 0, 0, &table_and_row);
+            assert!(transcode_layer_info(&raw, Version::Psd, ByteOrder::Big, ByteOrder::Little).is_ok(), "{top}..{bottom}");
+        }
+    }
+
+    /// A mask channel of a layer with no mask record covers the layer's rectangle, as
+    /// `LayerRecord::channel_rect` says: its count table is swapped like any other.
+    #[test]
+    fn a_mask_channel_without_a_mask_record_uses_the_layer_rows() {
+        let rle = [&[0u8, 3, 0, 3][..], &[1, 2, 3, 1, 2, 3]].concat();
+        for id in [-2i16, -3] {
+            let data = one_channel_layer(0, 2, id, 1, &rle);
+            let (little, w) = transcode_layer_info(&data, Version::Psd, ByteOrder::Big, ByteOrder::Little).unwrap();
+            assert!(w.is_empty());
+            assert!(little.windows(4).any(|x| x == [3, 0, 3, 0]), "channel {id}: the count table is swapped");
+        }
+    }
+
+    /// Bytes after the fixed fields of `levl` / `curv` that do not start with the extension's
+    /// key are not walked as that extension (their numbers would be swapped at the wrong
+    /// places): they are copied as stored and the conversion says so.
+    #[test]
+    fn an_unknown_extension_of_levels_or_curves_is_copied_and_reported() {
+        let tail = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let mut lv = vec![0, 2];
+        lv.extend(std::iter::repeat_n(0u8, 29 * 5 * 2));
+        lv.put(b"Zzzz");
+        lv.put(&tail);
+        let mut cv = vec![0u8, 0, 1];
+        cv.put_u32(0);
+        cv.put(b"Zzzz");
+        cv.put(&tail);
+        for (key, data, what) in [(*b"levl", lv, "levl extension"), (*b"curv", cv, "curv extension")] {
+            let d = ImageSourceData { global_blocks: vec![TaggedBlock::new(key, data.clone())], ..Default::default() };
+            let (little, w) = d.to_bytes(ByteOrder::Little).unwrap();
+            assert_eq!(w.len(), 1, "{what}: {w:?}");
+            assert!(w[0].starts_with(what), "{}", w[0]);
+            assert!(little.windows(tail.len()).any(|x| x == tail), "{what}: the bytes are copied as they were");
+            assert!(little.windows(4).any(|x| x == b"Zzzz"), "{what}: the unknown key is not reversed");
+            // A big-endian write needs no conversion and says nothing.
+            assert!(d.to_bytes(ByteOrder::Big).unwrap().1.is_empty());
+        }
+    }
+
+    /// An effect key the format does not define cannot be converted: it is reported, not
+    /// silently left in the wrong byte order.
+    #[test]
+    fn an_unknown_legacy_effect_is_copied_and_reported() {
+        let mut fx = Vec::new();
+        fx.put_u16(0);
+        fx.put_u16(1);
+        fx.put(b"8BIMzzzz");
+        fx.put_u32(6);
+        fx.put(&[1, 2, 3, 4, 5, 6]);
+        let d = ImageSourceData { global_blocks: vec![TaggedBlock::new(*b"lrFX", fx)], ..Default::default() };
+        let (little, w) = d.to_bytes(ByteOrder::Little).unwrap();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("lrFX effect zzzz: 6 bytes"), "{}", w[0]);
+        assert!(little.windows(6).any(|x| x == [1, 2, 3, 4, 5, 6]));
+        assert!(d.to_bytes(ByteOrder::Big).unwrap().1.is_empty());
+    }
+
+    /// An indexed-colour pattern (mode 2): the 768-byte palette, with and without the 4 extra
+    /// bytes some writers put after it (the transcoder guesses it from what follows, as
+    /// `patterns.rs` does).
+    #[test]
+    fn indexed_pattern_blocks_convert_with_and_without_extra_palette_bytes() {
+        let plane: Vec<u8> = (0..16u8).collect();
+        let p = crate::patterns::PsdPattern {
+            mode: 2,
+            width: 4,
+            height: 4,
+            name: "idx".into(),
+            id: "abc".into(),
+            palette: Some((0..=255u8).flat_map(|i| [i, 255 - i, i / 2]).collect()),
+            depth: 8,
+            channels: vec![plane],
+            alpha: None,
+        };
+        let plain = crate::patterns::write_pattern_block(std::slice::from_ref(&p)).unwrap();
+        // The palette ends before the array-list version (3): splice 4 other bytes in there.
+        let at = plain.windows(4).position(|w| w == [0, 0, 0, 3]).unwrap();
+        let mut extra = plain.clone();
+        extra.splice(at..at, [9, 9, 9, 9]);
+        let len = u32::from_be_bytes(extra[..4].try_into().unwrap()) + 4;
+        extra[..4].copy_from_slice(&len.to_be_bytes());
+        for (name, data) in [("plain", plain), ("extra bytes", extra)] {
+            let parsed = crate::patterns::parse_pattern_block(&data).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (_, little) = block_rt(*b"Patt", data.clone());
+            let d = ImageSourceData { global_blocks: vec![TaggedBlock::new(*b"Patt", data)], ..Default::default() };
+            let (back, w) = ImageSourceData::from_bytes(&little).unwrap();
+            assert!(w.is_empty(), "{name}: {w:?}");
+            assert_eq!(crate::patterns::parse_pattern_block(&back.global_blocks[0].data).unwrap(), parsed, "{name}");
+            assert_eq!(d.to_bytes(ByteOrder::Little).unwrap().1.len(), 0, "{name}");
+        }
+    }
+
     #[test]
     fn type_block_layout() {
         let mut data = Vec::new();
@@ -2941,6 +3110,39 @@ mod tests {
         huge.extend_from_slice(&u32::MAX.to_be_bytes());
         assert!(ImageSourceData::from_bytes(&huge).is_err());
         assert!(resources_from_bytes(b"8BIM\x03\xed\x00").is_err());
+    }
+
+    /// `malformed_input_errors_without_panicking` only runs the parser; this pins what it must
+    /// answer. A block cut short is an error in either byte order, a header cut short is too,
+    /// and whatever a corrupted file still parses to is a model its own writer can write and
+    /// its own reader can read again.
+    #[test]
+    fn damaged_data_is_an_error_or_a_model_that_writes_and_reads_again() {
+        let d = sample_layers();
+        for order in [ByteOrder::Big, ByteOrder::Little] {
+            let (bytes, _) = d.to_bytes(order).unwrap();
+            for cut in 0..36 {
+                assert!(ImageSourceData::from_bytes(&bytes[..cut]).is_err(), "{order:?}: the header cut at {cut}");
+            }
+            let len =
+                bytes[44..48].try_into().map(|b: [u8; 4]| if order.is_little() { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) }).unwrap();
+            let first_block_end = 48 + len as usize;
+            assert!(first_block_end < bytes.len(), "the sample has more than one block");
+            for cut in 48..first_block_end {
+                assert!(ImageSourceData::from_bytes(&bytes[..cut]).is_err(), "{order:?}: the first block cut at {cut} of {first_block_end}");
+            }
+            // A cut that leaves whole blocks is a valid, shorter file.
+            assert!(ImageSourceData::from_bytes(&bytes[..first_block_end]).is_ok());
+            for at in (36..bytes.len()).step_by(11) {
+                for flip in [0xff, 0x80, 0x01] {
+                    let mut damaged = bytes.clone();
+                    damaged[at] ^= flip;
+                    let Ok((model, _)) = ImageSourceData::from_bytes(&damaged) else { continue };
+                    let Ok((again, _)) = model.to_bytes(model.byte_order) else { continue };
+                    assert!(ImageSourceData::from_bytes(&again).is_ok(), "{order:?}: byte {at} ^ {flip:#x}: the model's own bytes do not parse");
+                }
+            }
+        }
     }
 
     #[test]
