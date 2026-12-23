@@ -2406,6 +2406,10 @@ fn interface_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         check(ui, "settings.userPresetsFirst", &mut app.ui.settings.user_presets_first, "List User Presets first in the Presets panel");
         shared_store(app, ui, t);
     });
+    cards.card(ui, "When dragging a crop, move", |ui| {
+        use crate::state::CropDragMoves as M;
+        choices(ui, "cropDragMoves", &[(M::Photo, "Photo"), (M::Box, "Crop box")], &mut app.ui.settings.crop_drag_moves);
+    });
     cards.card_help(ui, "Detail View", "detailView", |ui| {
         check(ui, "settings.navigator", &mut app.ui.navigator, "Show the Navigator while zoomed in");
         check(ui, "settings.hideFilterInDevelop", &mut app.ui.settings.hide_filter_in_develop, "Hide filter text in Develop mode");

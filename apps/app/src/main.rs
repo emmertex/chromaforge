@@ -1363,6 +1363,8 @@ OPTIONS:
                    (surface formats, colour spaces, display headroom) to stderr and logs/hdr-probe.log
   --version, --help
 
+COMMAND-LINE TOOL: {cli}, or {bin} {opt} <command> … as the first arguments.
+
 ENVIRONMENT:
   {P}_CONFIG_DIR=DIR   use this settings folder instead of the platform default (empty = no settings folder).
                    Without it, a portable.txt file next to the program puts the folder beside it
@@ -1378,10 +1380,24 @@ ENVIRONMENT:
                    <settings folder>/logs/{bin}.log (previous runs: {bin}.1.log, {bin}.2.log)
 ";
 
+/// The error for an option the app doesn't know. A command meant for the command-line tool lands here when
+/// the program was started under another name (a resolved link), so it says how to reach the tool.
+fn unknown_option_text(option: &str) -> String {
+    format!(
+        "{bin}: unknown option `{option}`\nIf this is a command for the command-line tool, run `{cli}`, or start {bin} with `{opt}` first: `{bin} {opt} <command> …`.\n\n{help}",
+        bin = lcc_brand::BINARY,
+        cli = lcc_brand::CLI_BINARY,
+        opt = CLI_OPTION,
+        help = help(),
+    )
+}
+
 fn help() -> String {
     HELP.replace("{bin}", lcc_brand::BINARY)
         .replace("{scheme}", lcc_brand::URL_SCHEME)
         .replace("{lib}", lcc_brand::LIBRARY_DEFAULT)
+        .replace("{cli}", lcc_brand::CLI_BINARY)
+        .replace("{opt}", CLI_OPTION)
         .replace("{P}", lcc_brand::ENV_PREFIX)
         .replace("{app}", lcc_brand::DISPLAY_NAME)
 }
@@ -1679,7 +1695,7 @@ fn run() -> eframe::Result {
                 return Ok(());
             }
             o if o.starts_with("--") => {
-                eprintln!("{}: unknown option `{o}`\n\n{}", lcc_brand::BINARY, help());
+                eprintln!("{}", unknown_option_text(o));
                 std::process::exit(2);
             }
             // one of the app's links (`<scheme>://sync?path=…`): followed once the window is up

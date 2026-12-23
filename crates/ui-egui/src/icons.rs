@@ -135,6 +135,9 @@ icons! {
     Slideshow,
     Globe,
 
+    /// Exported: a box with an arrow leaving it (unlike Share, which marks a published photo).
+    Exported,
+
     MapPin,
 
     GradeAll,
@@ -457,6 +460,9 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.line(&[(12.2, 12.2), (16.5, 16.5)]);
         }
         Filter => pen.closed(&[(3.0, 4.0), (17.0, 4.0), (11.5, 10.5), (11.5, 16.0), (8.5, 14.5), (8.5, 10.5)]),
+        Exported => {
+            lucide!(pen, ["M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4", "m16 17 5-5-5-5", "M21 12H9"]);
+        }
         Bell => {
             lucide!(pen, ["M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9", "M10.3 21a1.94 1.94 0 0 0 3.4 0"]);
         }

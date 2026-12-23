@@ -739,6 +739,9 @@ pub struct AppSettings {
     /// drawn at, up to the photo's own pixels and [`LOUPE_EDGE_CEILING`]). Not the old
     /// `previewEdge` key: its 2560 px default was the soft-image bug (issue #323).
     pub preview_limit: u32,
+    /// Settings ▸ Interface: what a drag inside the crop box moves.
+    #[serde(deserialize_with = "lenient")]
+    pub crop_drag_moves: CropDragMoves,
     /// Keep settled rendering quality during adjustments instead of adaptive drafts.
     pub high_quality_adjustment_previews: bool,
     /// Zoomed HDR views keep their last few windows in GPU memory, so panning back or zooming in
@@ -1038,6 +1041,7 @@ impl Default for AppSettings {
             accept_background_clicks: default_accept_background_clicks(),
             hdr_display: true,
             preview_limit: 0,
+            crop_drag_moves: CropDragMoves::default(),
             high_quality_adjustment_previews: false,
             hdr_zoom_cache: true,
             messages: crate::toast::MessageSettings::default(),
@@ -1593,6 +1597,16 @@ pub const CROP_MASK_OPACITY_LEVELS: [u8; 6] = [0, 20, 50, 60, 80, 100];
 /// The strength a fresh settings file starts with (close to the former fixed alpha of 150).
 pub const DEFAULT_CROP_MASK_OPACITY: u8 = 60;
 
+/// What a drag inside the crop box moves: the photo under a still box (as in Lightroom, the default),
+/// or the box over a still photo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CropDragMoves {
+    #[default]
+    Photo,
+    Box,
+}
+
 /// The mask colour alpha (0..=255) for a strength in percent; anything above 100 counts as 100.
 pub fn crop_mask_alpha(percent: u8) -> u8 {
     (u16::from(percent.min(100)) * 255 / 100) as u8
@@ -1664,6 +1678,9 @@ pub struct UiState {
     /// The library view the Library tab goes back to when the Import tab browsed a folder.
     #[serde(skip)]
     pub library_source: Option<lcc_engine::LibrarySource>,
+    /// The sources shown together with [`Self::library_source`] (its first), when there were several.
+    #[serde(skip)]
+    pub library_union: Vec<lcc_engine::UnionMember>,
     /// The view showed a browsed folder last frame ([`crate::import_tab::keep_in_step`]).
     #[serde(skip)]
     pub import_was_browsing: bool,
@@ -3382,6 +3399,7 @@ impl Default for UiState {
             modern: crate::modern::ModernUi::default(),
             tab: Default::default(),
             library_source: None,
+            library_union: Vec::new(),
             import_was_browsing: false,
             import_develop: false,
             import_shelved_filter: false,

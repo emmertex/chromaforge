@@ -38,7 +38,7 @@ pub mod export_groups;
 pub mod export_preset_files;
 pub(crate) mod face_detect;
 mod face_models;
-mod face_recognize;
+pub(crate) mod face_recognize;
 pub(crate) mod facets;
 pub mod film_dust;
 pub mod filters;

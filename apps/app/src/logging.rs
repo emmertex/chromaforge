@@ -4,7 +4,7 @@
 //! desktop menu or the Dock has no terminal, so the file is what a bug report can attach:
 //! `<settings folder>/logs/<binary>.log`, next to `ui.json` (`config_dir` in `main.rs`; Linux
 //! `$XDG_CONFIG_HOME/<settings dir>/logs`, by default `~/.config/<settings dir>/logs`). Never in the
-//! library folder. Each start moves the previous log to `<binary>.1.log` (and that one to `.2`),
+//! library folder. Each start shifts the previous logs up one (`<binary>.1.log` … `<binary>.<KEEP>.log`),
 //! so the log of a run that crashed survives the next launch. Runs with `<PREFIX>_NO_PREFS`
 //! (tests, scripts) log to standard error only, so they don't rotate away the user's own logs.
 //!
@@ -35,7 +35,7 @@ pub fn log_file() -> String {
     format!("{}.log", lcc_brand::BINARY)
 }
 /// How many previous logs are kept (`<binary>.1.log` … `<binary>.<KEEP>.log`).
-pub const KEEP: usize = 2;
+pub const KEEP: usize = 9;
 /// The log file stops growing past this size (a runaway warning can't fill the disk).
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Records kept in memory until the log file is attached.
@@ -511,16 +511,18 @@ mod tests {
     #[test]
     fn rotation_keeps_the_previous_logs_and_starts_an_empty_file() {
         let dir = temp_dir("rotate");
-        for run in 1..=4 {
+        let total_runs = KEEP + 2;
+        for run in 1..=total_runs {
             let (path, _file) = rotate(&dir).expect("rotate");
             assert_eq!(path, dir.join(log_file()));
             assert_eq!(read(&path), "");
             std::fs::write(&path, format!("run {run}")).expect("write");
         }
-        assert_eq!(read(&dir.join(log_file())), "run 4");
-        assert_eq!(read(&dir.join(numbered_name(1))), "run 3");
-        assert_eq!(read(&dir.join(numbered_name(2))), "run 2");
-        assert!(!dir.join(numbered_name(3)).exists(), "only {KEEP} old logs are kept");
+        assert_eq!(read(&dir.join(log_file())), format!("run {total_runs}"));
+        for n in 1..=KEEP {
+            assert_eq!(read(&dir.join(numbered_name(n))), format!("run {}", total_runs - n));
+        }
+        assert!(!dir.join(numbered_name(KEEP + 1)).exists(), "only {KEEP} old logs are kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

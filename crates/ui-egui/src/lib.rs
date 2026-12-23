@@ -162,6 +162,7 @@ pub mod slideshow_show;
 pub mod slideshow_ui;
 pub mod soft_keyboard;
 pub mod softpaint;
+mod source_pick;
 pub mod space_hand;
 pub mod speed_edit;
 pub mod stack;
@@ -267,6 +268,8 @@ mod tests_crop_frame;
 #[cfg(test)]
 mod tests_crop_lock_kept;
 #[cfg(test)]
+mod tests_crop_move_box;
+#[cfg(test)]
 mod tests_crop_open_picture;
 #[cfg(test)]
 mod tests_crop_rotate;
@@ -326,6 +329,8 @@ mod tests_export_popup;
 mod tests_export_preview;
 #[cfg(test)]
 mod tests_eye_blink;
+#[cfg(test)]
+mod tests_export_preview_screen;
 #[cfg(test)]
 mod tests_film_strip;
 #[cfg(test)]
@@ -503,6 +508,8 @@ mod tests_overlay_on;
 #[cfg(test)]
 mod tests_panel_keys;
 #[cfg(test)]
+mod tests_panel_order;
+#[cfg(test)]
 mod tests_panel_restore;
 #[cfg(test)]
 mod tests_panel_widths;
@@ -598,6 +605,8 @@ mod tests_slider_reset;
 mod tests_slideshow_show;
 #[cfg(test)]
 mod tests_solo_sections;
+#[cfg(test)]
+mod tests_source_union_ui;
 #[cfg(test)]
 mod tests_space_hand;
 #[cfg(test)]
@@ -1375,6 +1384,8 @@ pub struct LccApp {
     pub gesture: Option<panels::detail::Gesture>,
     /// The crop tool's view held still while the crop is dragged, rotated or straightened (issue #60).
     pub crop_layout: Option<panels::detail::CropLayout>,
+    /// Where the crop tool holds the photo with the crop box mode.
+    pub crop_hold: Option<panels::detail::CropHold>,
     /// Space is held over a tool on the photo: the view's hand has the pointer ([`space_hand`]).
     pub space_hand: Option<space_hand::SpaceHand>,
     /// A speed-edit key is held in Develop: a drag or scroll on the photo moves its slider ([`speed_edit`]).
@@ -1896,6 +1907,7 @@ impl LccApp {
             widgets: vec![],
             gesture: None,
             crop_layout: None,
+            crop_hold: None,
             space_hand: None,
             speed_edit: None,
             brush_live: None,
