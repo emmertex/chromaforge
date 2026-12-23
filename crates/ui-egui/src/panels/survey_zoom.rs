@@ -131,8 +131,8 @@ impl SurveyZoom {
 }
 
 /// Wheel notches and trackpad points of this frame's scroll, plain or with Shift, and whether Shift
-/// was held. The raw events are
-/// read: egui turns a Shift scroll sideways, and some mouse drivers do the same themselves.
+/// was held. The raw events are read: egui turns a Shift scroll sideways, and some mouse drivers do
+/// the same themselves.
 fn scroll(events: &[egui::Event]) -> (f32, Vec2, bool) {
     let mut notches = 0.0;
     let mut points = Vec2::ZERO;

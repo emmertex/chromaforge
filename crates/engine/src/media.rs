@@ -4650,9 +4650,6 @@ mod tests {
         (s, p.id, w, h)
     }
 
-    /// A photo with no original (a synced one) but a smart preview in the sharded place gets its grid thumbnail
-    /// from that preview even while the app has not yet learned (the availability cache answers `None`) that the
-    /// original is gone or the preview is there: the render worker finds the proxy itself.
     #[test]
     fn kept_originals_outlast_the_budget_and_are_given_up_last() {
         let img = |w: usize| Arc::new(Rgb32f::new(w, w));
@@ -4674,6 +4671,9 @@ mod tests {
         assert_eq!(held(&m), [1]);
     }
 
+    /// A photo with no original (a synced one) but a smart preview in the sharded place gets its grid thumbnail
+    /// from that preview even while the app has not yet learned (the availability cache answers `None`) that the
+    /// original is gone or the preview is there: the render worker finds the proxy itself.
     #[test]
     fn a_thumbnail_of_a_photo_without_original_is_built_from_its_smart_preview_before_availability_is_known() {
         let dir = std::env::temp_dir().join(format!("lcc-thumb-smart-{}", std::process::id()));
