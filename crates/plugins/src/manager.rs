@@ -244,13 +244,22 @@ impl Installed {
     pub fn state(&self, r: &Request) -> RequestState {
         if let Some((_, why)) = self.refused.iter().find(|(p, _)| r.group == crate::Group::Fs && r.value.as_deref() == Some(p)) {
             RequestState::Refused(why.clone())
-        } else if self.effective().holds(r) {
+        } else if self.effective().holds(r) && self.write_allowed(r) {
             RequestState::Allowed
         } else if let Some(d) = self.denied.iter().find(|d| d.request == *r) {
             RequestState::Denied(d.on.clone())
         } else {
             RequestState::Never
         }
+    }
+
+    /// Whether a folder `r` that is held is held as asked: a root the manifest wants writable (an
+    /// update can turn a read-only one into that) only counts with its `write` granted. True for
+    /// every other request.
+    fn write_allowed(&self, r: &Request) -> bool {
+        let (crate::Group::Fs, Some(path)) = (r.group, r.value.as_deref()) else { return true };
+        let asked = self.requested().fs.iter().any(|f| f.path == path && f.write);
+        !asked || self.effective().fs.iter().any(|f| f.path == path && f.write)
     }
 
     /// Each request of the manifest with its state, as `plugin.list` gives them.
@@ -2107,7 +2116,7 @@ impl Manager {
         if !p.plugin.manifest().permissions.asks_for(r) {
             return Err(Error::Params(format!("{id} doesn't ask for `{r}`")));
         }
-        p.grant = p.grant.without(r);
+        p.grant = p.grant.without(r).without_unreachable(&p.chosen());
         p.denied.retain(|d| d.request != *r);
         p.denied.push(Denial { request: r.clone(), on: on.to_string() });
         p.share_effective();
@@ -2130,7 +2139,7 @@ impl Manager {
                 s.save()?;
             }
         }
-        p.grant = p.grant.without(r);
+        p.grant = p.grant.without(r).without_unreachable(&p.chosen());
         p.share_effective();
         p.push_log(format!("revoked {r}"));
         let e = p.effective();
@@ -2488,10 +2497,13 @@ impl Manager {
         p.store = Some(store);
         p.busy = None;
         // the watches and timers it started or stopped are kept for the next start
-        if background_changed && let Err(e) = self.save() {
-            log::warn!("plug-in {id}: its background work couldn't be saved to plugins.json: {e}");
-        }
+        let unsaved = if background_changed { self.save().err() } else { None };
         let Some(p) = self.plugins.get_mut(&id) else { return Err(Error::NotFound(id)) };
+        if let Some(e) = unsaved {
+            // the call already answered that they started: the plug-in's log, not only the app's, says they won't resume
+            log::warn!("plug-in {id}: its background work couldn't be saved to plugins.json: {e}");
+            p.push_log(format!("its watches and timers couldn't be saved to plugins.json ({e}): they stop when the app quits"));
+        }
         let Some(outcome) = outcome else {
             saved?;
             return Err(Error::Failed("cancelled".into()));

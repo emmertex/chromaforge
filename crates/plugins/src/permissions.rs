@@ -1,5 +1,8 @@
 //! Plug-in capability requests (manifest) and user grants.
-//! Effective permissions = `grant.intersect(request)` so grants never widen manifest requests.
+//! Effective permissions = `grant.intersect(request)`: a grant never widens what the manifest asks
+//! for, with one exception by design. `certificates`, `host_keys` and `saved_servers` are
+//! grant-only (a manifest can't ask for them, [`Permissions::validate`] refuses it): the user's
+//! trust in one server, kept only while the manifest still reaches the host ([`Permissions::intersect`]).
 
 use std::path::{Component, Path, PathBuf};
 
@@ -9,6 +12,11 @@ use crate::programs::ProgramDecl;
 
 pub const MAX_HOSTS: usize = 32;
 pub const MAX_ROOTS: usize = 16;
+/// The longest path a plug-in's call may name, in bytes. Well above any real path (Linux `PATH_MAX`
+/// is 4,096 bytes, macOS 1,024, Windows long paths 32,767 UTF-16 units), so a longer one is refused
+/// before anything walks it ([`Permissions::check_path_lent`]); `fs.*`, `watch.start` and every
+/// other path of a call should check it first.
+pub const MAX_CALL_PATH_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -70,49 +78,11 @@ pub fn local_network_host(host: &str) -> bool {
         let first = ip.segments().first().copied().unwrap_or(0);
         return ip.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80;
     }
-    if inet_aton(&h).is_some() {
-        return false;
-    }
-    let name_ok = !h.is_empty() && h.len() <= 253 && h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
-    // a name of digits and dots that isn't an address is not a local name
-    name_ok
+    // a name of digits and dots that isn't an address is not a local name; the other spellings the C
+    // library reads as an IPv4 address (`0x7f000001`, `2130706433`) end in none of the suffixes below
+    host_name_ok(&h)
         && !h.bytes().all(|b| b.is_ascii_digit() || b == b'.')
         && (h == "localhost" || [".localhost", ".local", ".home.arpa", ".lan"].iter().any(|s| h.ends_with(s)))
-}
-
-/// `h` as the C library's `inet_aton` (which `getaddrinfo` falls back to) reads an IPv4 address:
-/// 1-4 parts split by dots, each decimal, octal (a leading `0`) or hex (`0x`), the last filling
-/// the bytes the others leave. None when it isn't one.
-fn inet_aton(h: &str) -> Option<std::net::Ipv4Addr> {
-    let parts: Vec<&str> = h.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 {
-        return None;
-    }
-    let mut nums: Vec<u64> = Vec::with_capacity(parts.len());
-    for p in &parts {
-        let n = if let Some(x) = p.strip_prefix("0x") {
-            if x.is_empty() { 0 } else { u64::from_str_radix(x, 16).ok()? }
-        } else if p.len() > 1 && p.starts_with('0') {
-            u64::from_str_radix(p.get(1..)?, 8).ok()?
-        } else {
-            p.parse::<u64>().ok()?
-        };
-        nums.push(n);
-    }
-    let (last, head) = nums.split_last()?;
-    if head.iter().any(|n| *n > 255) {
-        return None;
-    }
-    // the last part fills the bytes the others leave: 4 bytes after none, 1 after three
-    let room = 4usize.saturating_sub(head.len());
-    if *last > (u64::MAX >> (64 - 8 * room as u32)) {
-        return None;
-    }
-    let mut v: u64 = *last;
-    for (i, n) in head.iter().enumerate() {
-        v |= n << (24 - 8 * i as u32);
-    }
-    u32::try_from(v).ok().map(std::net::Ipv4Addr::from)
 }
 
 /// A host as grants keep it for certificates: lower-case, an IPv6 address (no brackets) in its
@@ -165,7 +135,8 @@ pub fn host_key_key(host: &str, port: u16, fingerprint: &str) -> Option<String> 
 fn host_matches(patterns: &[String], host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     patterns.iter().any(|p| match p.strip_prefix("*.") {
-        Some(domain) => host.strip_suffix(domain).is_some_and(|rest| rest.len() > 1 && rest.ends_with('.')),
+        // what is in front of the domain: `<name>.` with a name ([`host_name_ok`]), so `.cdn.org` and `..cdn.org` are no sub-domains
+        Some(domain) => host.strip_suffix(domain).and_then(|rest| rest.strip_suffix('.')).is_some_and(host_name_ok),
         None => *p == host,
     })
 }
@@ -199,13 +170,29 @@ pub struct FsRoot {
     pub write: bool,
 }
 
+/// Whether `h` is a host name as manifests and calls spell one: lower-case letters, digits, `-` and
+/// `.`, at most 253 bytes, no empty label (`a..b`) and no leading or trailing `-` or `.`. The one
+/// rule, shared with the `host` setting ([`crate::manifest::host_setting`]); other host-name tests
+/// of this crate (`sftp.*`'s `host_name`) should consume it.
+pub fn host_name_ok(h: &str) -> bool {
+    crate::manifest::host_setting(h).is_some_and(|n| n == h)
+}
+
+/// A host pattern of a manifest: a host name ([`host_name_ok`]) or `*.` and a host name. A name that
+/// ends in digits or `0x...` is an address, and then only a canonical IPv4 address (`127.0.0.1`,
+/// never `127.1`, `0x7f000001` or `2130706433`, which the resolver reads as one but a request's
+/// host never spells that way) and no wildcard.
 fn valid_host_pattern(h: &str) -> bool {
-    let h = h.strip_prefix("*.").unwrap_or(h);
-    !h.is_empty()
-        && h.len() <= 253
-        && h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
-        && !h.starts_with('.')
-        && !h.ends_with('.')
+    let (wild, name) = match h.strip_prefix("*.") {
+        Some(rest) => (true, rest),
+        None => (false, h),
+    };
+    if !host_name_ok(name) {
+        return false;
+    }
+    let last = name.rsplit('.').next().unwrap_or(name);
+    let numeric = last.bytes().all(|b| b.is_ascii_digit()) || last.starts_with("0x");
+    !numeric || (!wild && name.parse::<std::net::Ipv4Addr>().is_ok())
 }
 
 impl Permissions {
@@ -228,6 +215,15 @@ impl Permissions {
         }
         if let Some(r) = self.fs.iter().find(|r| !Path::new(&r.path).is_absolute() || has_parent_refs(Path::new(&r.path))) {
             return Err(format!("filesystem root {:?} must be an absolute path without `..`", r.path));
+        }
+        // as long as a `folder` setting's path may be
+        if let Some(r) = self.fs.iter().find(|r| r.path.len() > crate::manifest::MAX_FOLDER_BYTES) {
+            return Err(format!(
+                "filesystem root {}... is {} bytes, more than the {} a folder path may have",
+                head(&r.path),
+                r.path.len(),
+                crate::manifest::MAX_FOLDER_BYTES
+            ));
         }
         if !self.certificates.is_empty() {
             return Err("`certificates` can't be asked for: the user trusts a server's certificate when a request meets it".into());
@@ -285,23 +281,43 @@ impl Permissions {
 
     /// True when nothing is allowed.
     pub fn is_empty(&self) -> bool {
-        !self.catalog
-            && !self.metadata_write
-            && !self.library_add
-            && !self.library_remove
-            && !self.library_import
-            && !self.pixels
-            && !self.crop
-            && !self.virtual_copy
-            && !self.secrets
-            && self.network.is_empty()
-            && self.fs.is_empty()
-            && self.programs.is_empty()
-            && self.certificates.is_empty()
-            && self.sftp.is_empty()
-            && self.host_keys.is_empty()
-            && self.saved_servers.is_empty()
-            && !self.print
+        // every field named, none left to `..`: a field added to the struct stops this compiling
+        let Permissions {
+            catalog,
+            metadata_write,
+            library_add,
+            library_remove,
+            library_import,
+            pixels,
+            crop,
+            virtual_copy,
+            secrets,
+            network,
+            fs,
+            programs,
+            certificates,
+            sftp,
+            host_keys,
+            saved_servers,
+            print,
+        } = self;
+        !(*catalog
+            || *metadata_write
+            || *library_add
+            || *library_remove
+            || *library_import
+            || *pixels
+            || *crop
+            || *virtual_copy
+            || *secrets
+            || *print)
+            && network.is_empty()
+            && fs.is_empty()
+            && programs.is_empty()
+            && certificates.is_empty()
+            && sftp.is_empty()
+            && host_keys.is_empty()
+            && saved_servers.is_empty()
     }
 
     /// Whether the user may trust a server certificate of `host` for the plug-in: a host it may
@@ -391,6 +407,10 @@ impl Permissions {
         lent_dirs: &[PathBuf],
         write_dirs: &[PathBuf],
     ) -> std::result::Result<PathBuf, String> {
+        // before anything walks it: a plug-in may send a path as long as a message
+        if path.len() > MAX_CALL_PATH_BYTES {
+            return Err(format!("{}...: the path is {} bytes, more than the {MAX_CALL_PATH_BYTES} a path may have", head(path), path.len()));
+        }
         // a verbatim Windows path the host lent, with names joined by `/`
         let p = &crate::paths::from_plugin(path);
         if !p.is_absolute() || has_parent_refs(p) {
@@ -418,7 +438,10 @@ impl Permissions {
             if write && !root.write {
                 continue;
             }
-            if real.starts_with(resolve(Path::new(&root.path))) {
+            // `starts_with("")` is true: a root that isn't an absolute path (a grant file edited by
+            // hand) holds nothing
+            let root = Path::new(&root.path);
+            if root.is_absolute() && real.starts_with(resolve(root)) {
                 return Ok(real);
             }
         }
@@ -531,8 +554,10 @@ impl Group {
     }
 }
 
-/// One thing a manifest asks for, as the user allows or denies it: a group, and for `network`,
-/// `fs` and `programs` the host, folder or program id.
+/// One thing a manifest asks for, as the user allows or denies it: a group, and for the groups that
+/// take a value ([`Group::has_values`]: `network`, `fs`, `programs`, `sftp` and the grant-only
+/// `certificate`, `hostKey` and `savedServer`) the host, folder, program id, `"<host> <fingerprint>"`,
+/// `"<host>:<port> SHA256:..."` or server name.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Request {
@@ -569,26 +594,46 @@ impl Permissions {
     /// Each thing this set (a manifest's request) asks for, one per boolean group and one per
     /// host, folder and program.
     pub fn requests(&self) -> Vec<Request> {
+        // every field named, none left to `..`: a field added to the struct stops this compiling
+        let Permissions {
+            catalog,
+            metadata_write,
+            library_add,
+            library_remove,
+            library_import,
+            pixels,
+            crop,
+            virtual_copy,
+            secrets,
+            network,
+            fs,
+            programs,
+            certificates,
+            sftp,
+            host_keys,
+            saved_servers,
+            print,
+        } = self;
         let flags = [
-            (self.catalog, Group::Catalog),
-            (self.metadata_write, Group::MetadataWrite),
-            (self.library_add, Group::LibraryAdd),
-            (self.library_remove, Group::LibraryRemove),
-            (self.library_import, Group::LibraryImport),
-            (self.pixels, Group::Pixels),
-            (self.crop, Group::Crop),
-            (self.virtual_copy, Group::VirtualCopy),
-            (self.secrets, Group::Secrets),
-            (self.print, Group::Print),
+            (*catalog, Group::Catalog),
+            (*metadata_write, Group::MetadataWrite),
+            (*library_add, Group::LibraryAdd),
+            (*library_remove, Group::LibraryRemove),
+            (*library_import, Group::LibraryImport),
+            (*pixels, Group::Pixels),
+            (*crop, Group::Crop),
+            (*virtual_copy, Group::VirtualCopy),
+            (*secrets, Group::Secrets),
+            (*print, Group::Print),
         ];
         let mut out: Vec<Request> = flags.into_iter().filter(|(on, _)| *on).map(|(_, g)| Request::group(g)).collect();
-        out.extend(self.network.iter().map(|h| Request::value(Group::Network, h.clone())));
-        out.extend(self.fs.iter().map(|r| Request::value(Group::Fs, r.path.clone())));
-        out.extend(self.programs.iter().map(|p| Request::value(Group::Programs, p.id.clone())));
-        out.extend(self.certificates.iter().map(|c| Request::value(Group::Certificate, c.clone())));
-        out.extend(self.sftp.iter().map(|h| Request::value(Group::Sftp, h.clone())));
-        out.extend(self.host_keys.iter().map(|k| Request::value(Group::HostKey, k.clone())));
-        out.extend(self.saved_servers.iter().map(|n| Request::value(Group::SavedServer, n.clone())));
+        out.extend(network.iter().map(|h| Request::value(Group::Network, h.clone())));
+        out.extend(fs.iter().map(|r| Request::value(Group::Fs, r.path.clone())));
+        out.extend(programs.iter().map(|p| Request::value(Group::Programs, p.id.clone())));
+        out.extend(certificates.iter().map(|c| Request::value(Group::Certificate, c.clone())));
+        out.extend(sftp.iter().map(|h| Request::value(Group::Sftp, h.clone())));
+        out.extend(host_keys.iter().map(|k| Request::value(Group::HostKey, k.clone())));
+        out.extend(saved_servers.iter().map(|n| Request::value(Group::SavedServer, n.clone())));
         out
     }
 
@@ -626,7 +671,9 @@ impl Permissions {
     }
 
     /// This set plus `r`, as `requested` (the manifest) asks for it: a folder with its `write`, a
-    /// program with its entry. Nothing changes when `requested` doesn't ask for `r`.
+    /// program with its entry. What `requested` doesn't ask for is not added; `r`'s own entries
+    /// (every value of its group when it names none) are replaced, so `r` not asked for is
+    /// [`Permissions::without`].
     pub fn with(&self, r: &Request, requested: &Permissions) -> Permissions {
         let mut out = self.without(r);
         let v = r.value.as_deref();
@@ -715,40 +762,61 @@ impl Permissions {
     /// The first thing `self` holds that `granted` doesn't (a folder's `write` and a program's
     /// wider entry count as more): what a grant from a command may not add.
     pub fn more_than(&self, granted: &Permissions) -> Option<Request> {
+        // every field named, none left to `..`: a field added to the struct stops this compiling,
+        // so none is left out of the check that keeps a command's grant from adding to a plug-in's
+        let Permissions {
+            catalog,
+            metadata_write,
+            library_add,
+            library_remove,
+            library_import,
+            pixels,
+            crop,
+            virtual_copy,
+            secrets,
+            network,
+            fs,
+            programs,
+            certificates,
+            sftp,
+            host_keys,
+            saved_servers,
+            print,
+        } = self;
         let flags = [
-            (self.catalog && !granted.catalog, Group::Catalog),
-            (self.metadata_write && !granted.metadata_write, Group::MetadataWrite),
-            (self.library_add && !granted.library_add, Group::LibraryAdd),
-            (self.library_remove && !granted.library_remove, Group::LibraryRemove),
-            (self.library_import && !granted.library_import, Group::LibraryImport),
-            (self.pixels && !granted.pixels, Group::Pixels),
-            (self.crop && !granted.crop, Group::Crop),
-            (self.virtual_copy && !granted.virtual_copy, Group::VirtualCopy),
-            (self.secrets && !granted.secrets, Group::Secrets),
-            (self.print && !granted.print, Group::Print),
+            (*catalog && !granted.catalog, Group::Catalog),
+            (*metadata_write && !granted.metadata_write, Group::MetadataWrite),
+            (*library_add && !granted.library_add, Group::LibraryAdd),
+            (*library_remove && !granted.library_remove, Group::LibraryRemove),
+            (*library_import && !granted.library_import, Group::LibraryImport),
+            (*pixels && !granted.pixels, Group::Pixels),
+            (*crop && !granted.crop, Group::Crop),
+            (*virtual_copy && !granted.virtual_copy, Group::VirtualCopy),
+            (*secrets && !granted.secrets, Group::Secrets),
+            (*print && !granted.print, Group::Print),
         ];
         if let Some((_, g)) = flags.into_iter().find(|(more, _)| *more) {
             return Some(Request::group(g));
         }
-        if let Some(h) = self.network.iter().find(|h| !granted.network.contains(h)) {
+        if let Some(h) = network.iter().find(|h| !granted.network.contains(h)) {
             return Some(Request::value(Group::Network, h.clone()));
         }
-        if let Some(f) = self.fs.iter().find(|f| !granted.fs.iter().any(|g| g.path == f.path && (g.write || !f.write))) {
+        if let Some(f) = fs.iter().find(|f| !granted.fs.iter().any(|g| g.path == f.path && (g.write || !f.write))) {
             return Some(Request::value(Group::Fs, f.path.clone()));
         }
-        if let Some(p) = self.programs.iter().find(|p| !granted.programs.iter().any(|g| p.within(g))) {
+        if let Some(p) = programs.iter().find(|p| !granted.programs.iter().any(|g| p.within(g))) {
             return Some(Request::value(Group::Programs, p.id.clone()));
         }
-        if let Some(c) = self.certificates.iter().find(|c| !granted.holds(&Request::value(Group::Certificate, (*c).clone()))) {
+        if let Some(c) = certificates.iter().find(|c| !granted.holds(&Request::value(Group::Certificate, (*c).clone()))) {
             return Some(Request::value(Group::Certificate, c.clone()));
         }
-        if let Some(h) = self.sftp.iter().find(|h| !granted.sftp.contains(h)) {
+        if let Some(h) = sftp.iter().find(|h| !granted.sftp.contains(h)) {
             return Some(Request::value(Group::Sftp, h.clone()));
         }
-        if let Some(k) = self.host_keys.iter().find(|k| !granted.holds(&Request::value(Group::HostKey, (*k).clone()))) {
+        if let Some(k) = host_keys.iter().find(|k| !granted.holds(&Request::value(Group::HostKey, (*k).clone()))) {
             return Some(Request::value(Group::HostKey, k.clone()));
         }
-        self.saved_servers
+        saved_servers
             .iter()
             .find(|n| !granted.holds(&Request::value(Group::SavedServer, (*n).clone())))
             .map(|n| Request::value(Group::SavedServer, n.clone()))
@@ -758,6 +826,18 @@ impl Permissions {
     pub fn without_refused(&self, refused: impl Fn(&str) -> bool) -> Permissions {
         let mut out = self.clone();
         out.fs.retain(|f| !refused(&f.path));
+        out
+    }
+
+    /// This set without the certificates and host keys of hosts it (with `chosen`, the hosts the
+    /// user picked in its settings) no longer reaches: what a revoked or denied host leaves behind.
+    /// Each entry is the user's trust in one fingerprint, to be decided again if the host is allowed
+    /// again, not restored with it.
+    pub fn without_unreachable(&self, chosen: &Permissions) -> Permissions {
+        let reach = self.with_chosen(chosen);
+        let mut out = self.clone();
+        out.certificates.retain(|c| cert_value(c).is_some_and(|(host, _)| reach.may_trust_certificate(&host)));
+        out.host_keys.retain(|k| host_key_value(k).is_some_and(|(host, _, _)| reach.allows_sftp(&host)));
         out
     }
 }
@@ -781,29 +861,45 @@ fn has_parent_refs(p: &Path) -> bool {
     p.components().any(|c| matches!(c, Component::ParentDir))
 }
 
+/// The start of `text` for a message: a path can be as long as a message.
+fn head(text: &str) -> String {
+    text.chars().take(64).collect()
+}
+
 /// `p` with its longest existing prefix canonicalised (symbolic links resolved) and the missing
-/// rest appended.
+/// rest appended. A path over [`MAX_CALL_PATH_BYTES`] is returned as it is (nothing can open it).
 fn resolve(p: &Path) -> PathBuf {
-    let mut existing = p.to_path_buf();
-    let mut rest = Vec::new();
-    // bounded: one step per component
-    for _ in 0..4096 {
-        if let Ok(c) = existing.canonicalize() {
-            let mut out = c;
-            for r in rest.iter().rev() {
-                out.push(r);
-            }
-            return out;
-        }
-        match (existing.file_name().map(|n| n.to_os_string()), existing.parent().map(Path::to_path_buf)) {
-            (Some(name), Some(parent)) => {
-                rest.push(name);
-                existing = parent;
-            }
-            _ => break,
+    resolve_with(p, |q| q.canonicalize().ok())
+}
+
+/// [`resolve`] with `canon` (`Path::canonicalize`, `None` when it fails) as the look at the disk.
+/// The whole path first, the common case; else a binary search over the number of leading
+/// components, since if a prefix can be canonicalised so can every shorter one: about `log2(n)`
+/// looks for `n` components, whatever the path, where stepping up one component at a time copied
+/// the path once per step.
+fn resolve_with(p: &Path, mut canon: impl FnMut(&Path) -> Option<PathBuf>) -> PathBuf {
+    if p.as_os_str().len() > MAX_CALL_PATH_BYTES {
+        return p.to_path_buf();
+    }
+    if let Some(c) = canon(p) {
+        return c;
+    }
+    let parts: Vec<Component> = p.components().collect();
+    // `lo` leading components are known to exist (0: none known), `hi` is known not to
+    let (mut lo, mut hi) = (0usize, parts.len());
+    let mut found = None;
+    while hi.saturating_sub(lo) > 1 {
+        let mid = lo + (hi - lo) / 2;
+        match canon(&parts.iter().take(mid).collect::<PathBuf>()) {
+            Some(c) => (lo, found) = (mid, Some(c)),
+            None => hi = mid,
         }
     }
-    p.to_path_buf()
+    let Some(mut out) = found else { return p.to_path_buf() };
+    for rest in parts.iter().skip(lo) {
+        out.push(rest);
+    }
+    out
 }
 
 /// Whether a granted folder is there. A folder that can't be looked at (a permission error)
@@ -1088,5 +1184,355 @@ mod tests {
         assert!(Permissions { network: vec!["Bad Host".into()], ..Default::default() }.validate().is_err());
         assert!(Permissions { fs: vec![FsRoot { path: "rel".into(), write: false }], ..Default::default() }.validate().is_err());
         assert!(Permissions { network: vec!["*.ok.com".into()], ..Default::default() }.validate().is_ok());
+    }
+
+    /// `*.domain` takes any sub-domain with a name: not the domain itself, and not an empty first
+    /// label (`.cdn.org`), which is the boundary `rest.len() > 1` draws.
+    #[test]
+    fn a_wildcard_needs_a_non_empty_label_in_front() {
+        let p = vec!["*.cdn.org".to_string()];
+        assert!(host_matches(&p, "a.cdn.org"));
+        assert!(host_matches(&p, "a.b.cdn.org"), "deeper names are sub-domains too");
+        assert!(host_matches(&p, "A.CDN.org"));
+        assert!(!host_matches(&p, ".cdn.org"), "an empty label is no sub-domain");
+        assert!(!host_matches(&p, "..cdn.org"));
+        assert!(!host_matches(&p, "cdn.org"));
+        assert!(!host_matches(&p, "acdn.org"));
+        assert!(!host_matches(&p, ""));
+        assert!(!host_matches(&p, "a.cdn.org.evil.com"));
+    }
+
+    fn hosts(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("h{i}.example.com")).collect()
+    }
+
+    fn roots(n: usize) -> Vec<FsRoot> {
+        (0..n).map(|i| FsRoot { path: format!("/r{i}"), write: false }).collect()
+    }
+
+    /// The limits sit where `MAX_HOSTS` / `MAX_ROOTS` say: the cap itself is allowed, one more isn't.
+    #[test]
+    fn validate_limits_hold_at_the_cap_and_one_over() {
+        let net = |n| Permissions { network: hosts(n), ..Default::default() };
+        let sftp = |n| Permissions { sftp: hosts(n), ..Default::default() };
+        let fs = |n| Permissions { fs: roots(n), ..Default::default() };
+        assert!(net(MAX_HOSTS - 1).validate().is_ok() && net(MAX_HOSTS).validate().is_ok());
+        assert!(net(MAX_HOSTS + 1).validate().is_err());
+        assert!(sftp(MAX_HOSTS - 1).validate().is_ok() && sftp(MAX_HOSTS).validate().is_ok());
+        assert!(sftp(MAX_HOSTS + 1).validate().is_err());
+        assert!(fs(MAX_ROOTS - 1).validate().is_ok() && fs(MAX_ROOTS).validate().is_ok());
+        assert!(fs(MAX_ROOTS + 1).validate().is_err());
+        // the length of one host, at 253 bytes
+        let label = |n: usize| format!("{}.{}.{}.{}", "a".repeat(63), "b".repeat(63), "c".repeat(63), "d".repeat(n));
+        assert_eq!(label(61).len(), 253);
+        assert!(Permissions { network: vec![label(61)], ..Default::default() }.validate().is_ok());
+        assert!(Permissions { network: vec![label(62)], ..Default::default() }.validate().is_err(), "254 bytes");
+        // the length of one root: a folder setting's limit
+        let long = |n: usize| format!("/{}", "a".repeat(n - 1));
+        let max = crate::manifest::MAX_FOLDER_BYTES;
+        let one = |path: String| Permissions { fs: vec![FsRoot { path, write: false }], ..Default::default() };
+        assert!(one(long(max)).validate().is_ok());
+        let e = one(long(max + 1)).validate().unwrap_err();
+        assert!(e.contains(&(max + 1).to_string()) && e.len() < 400, "says the size, doesn't echo the path: {e}");
+        // the root `/` and a trailing slash are roots like any other
+        assert!(one("/".into()).validate().is_ok() && one("/a/".into()).validate().is_ok());
+        assert!(one(String::new()).validate().is_err());
+    }
+
+    /// One host-name rule for the manifest's patterns, the local-network test and the `host`
+    /// setting: the same inputs get the same answer.
+    #[test]
+    fn every_host_name_test_agrees() {
+        for (h, ok) in [
+            ("a.example.com", true),
+            ("localhost", true),
+            ("a-b.example.com", true),
+            ("xn--bcher-kva.example", true),
+            ("127.0.0.1", true),
+            ("", false),
+            ("a..b", false),
+            ("-a.example.com", false),
+            ("a.example.com-", false),
+            (".a.example.com", false),
+            ("a.example.com.", false),
+            ("A.example.com", false),
+            ("a b.example.com", false),
+            ("a_b.example.com", false),
+            ("a:8080", false),
+            ("\u{e9}.example.com", false),
+        ] {
+            assert_eq!(host_name_ok(h), ok, "{h:?}");
+            assert_eq!(valid_host_pattern(h), ok, "{h:?} as a pattern");
+            assert_eq!(valid_host_pattern(&format!("*.{h}")), ok && h != "127.0.0.1", "*.{h:?}");
+            assert_eq!(crate::manifest::host_setting(h).as_deref() == Some(h), ok, "{h:?} as a host setting");
+            if !ok {
+                assert!(!local_network_host(h), "{h:?}");
+            }
+        }
+        assert!(local_network_host("printer.local") && local_network_host("a-b.lan"));
+        assert!(!local_network_host("a..lan") && !local_network_host("-a.lan"), "an empty or hyphen-edged label is no name");
+    }
+
+    /// An address a manifest pattern may name is the canonical one: `127.1`, `0x7f000001` and
+    /// `2130706433` are read as loopback by a resolver but never match a request's host.
+    #[test]
+    fn host_patterns_that_are_addresses_are_canonical() {
+        for ok in ["127.0.0.1", "10.0.0.7", "a.example.com", "example.com", "v1.example.com", "a1.b2"] {
+            assert!(valid_host_pattern(ok), "{ok}");
+        }
+        for bad in ["127.1", "0x7f000001", "0x7f.1", "2130706433", "1.2.3.4.5", "256.1.1.1", "010.1.1.1", "host.123", "*.127.0.0.1", "*.127.1"] {
+            assert!(!valid_host_pattern(bad), "{bad}");
+        }
+    }
+
+    /// Every field of the struct has a group, and every group a field: JSON keys of a set holding
+    /// everything are exactly the keys named here, so a field added without a group (or a group
+    /// without a field) fails this test as it fails the exhaustive destructuring.
+    #[test]
+    fn every_field_has_a_group() {
+        let key = "A".repeat(43);
+        let all = Permissions {
+            catalog: true,
+            metadata_write: true,
+            library_add: true,
+            library_remove: true,
+            library_import: true,
+            pixels: true,
+            crop: true,
+            virtual_copy: true,
+            secrets: true,
+            network: vec!["a.example.com".into()],
+            fs: vec![FsRoot { path: "/x".into(), write: true }],
+            programs: vec![serde_json::from_value(serde_json::json!({"id": "p", "name": "P", "linuxExe": "p"})).unwrap()],
+            certificates: vec![cert_key("a.example.com", &"ab".repeat(32)).unwrap()],
+            sftp: vec!["f.example.com".into()],
+            host_keys: vec![host_key_key("f.example.com", 22, &format!("SHA256:{key}")).unwrap()],
+            saved_servers: vec!["box".into()],
+            print: true,
+        };
+        let json = serde_json::to_value(&all).unwrap();
+        let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        // the field's JSON key and the group that holds it
+        let by_key = [
+            ("catalog", Group::Catalog),
+            ("metadataWrite", Group::MetadataWrite),
+            ("libraryAdd", Group::LibraryAdd),
+            ("libraryRemove", Group::LibraryRemove),
+            ("libraryImport", Group::LibraryImport),
+            ("pixels", Group::Pixels),
+            ("crop", Group::Crop),
+            ("virtualCopy", Group::VirtualCopy),
+            ("secrets", Group::Secrets),
+            ("network", Group::Network),
+            ("fs", Group::Fs),
+            ("programs", Group::Programs),
+            ("certificates", Group::Certificate),
+            ("sftp", Group::Sftp),
+            ("hostKeys", Group::HostKey),
+            ("savedServers", Group::SavedServer),
+            ("print", Group::Print),
+        ];
+        let mut named: Vec<&str> = by_key.iter().map(|(k, _)| *k).collect();
+        named.sort_unstable();
+        assert_eq!(keys, named, "a field with no group, or a group named for no field");
+        let mut groups: Vec<Group> = by_key.iter().map(|(_, g)| *g).collect();
+        groups.sort();
+        let mut every = Group::ALL.to_vec();
+        every.sort();
+        assert_eq!(groups, every, "every group holds one field");
+        // each group, one at a time, through every walk over the fields
+        let requested = all.clone();
+        for (key, group) in by_key {
+            let asked = requested.requests().into_iter().find(|r| r.group == group);
+            let asked = asked.unwrap_or_else(|| panic!("{key}: `requests` lists it"));
+            let one = Permissions::default().with(&asked, &requested);
+            assert!(!one.is_empty(), "{group:?}: `with` grants it");
+            let rs = one.requests();
+            assert!(!rs.is_empty() && rs.iter().all(|r| r.group == group), "{group:?}: {rs:?}");
+            assert!(one.holds(&Request::group(group)), "{group:?}: holds");
+            assert!(one.more_than(&Permissions::default()).is_some_and(|r| r.group == group), "{group:?}: a command's grant of it is more");
+            assert_eq!(one.more_than(&one), None, "{group:?}: and not more than itself");
+            assert_eq!(one.intersect(&requested), one, "{group:?}: kept while asked for");
+            assert!(one.without(&Request::group(group)).is_empty(), "{group:?}: `without` takes it away");
+            assert!(requested.asks_for(&rs[0]), "{group:?}: the manifest side asks for it");
+        }
+        assert_eq!(all.requests().len(), 10 + 1 + 1 + 1 + 1 + 1 + 1 + 1, "every value of `all` is one request");
+        assert!(!all.is_empty() && Permissions::default().is_empty());
+        assert_eq!(all.more_than(&all), None);
+    }
+
+    /// `Group::ALL` lists every variant once, `name()` is the camelCase serde writes, and `parse`
+    /// reads it back: a variant added to the enum is added here by the exhaustive match, or the
+    /// test doesn't compile.
+    #[test]
+    fn the_group_list_is_complete_and_its_names_agree_with_serde() {
+        fn ordinal(g: Group) -> usize {
+            match g {
+                Group::Catalog => 0,
+                Group::MetadataWrite => 1,
+                Group::LibraryAdd => 2,
+                Group::LibraryRemove => 3,
+                Group::LibraryImport => 4,
+                Group::Pixels => 5,
+                Group::Crop => 6,
+                Group::VirtualCopy => 7,
+                Group::Secrets => 8,
+                Group::Network => 9,
+                Group::Fs => 10,
+                Group::Programs => 11,
+                Group::Certificate => 12,
+                Group::Sftp => 13,
+                Group::HostKey => 14,
+                Group::Print => 15,
+                Group::SavedServer => 16,
+            }
+        }
+        const VARIANTS: usize = 17;
+        let mut seen = [false; VARIANTS];
+        for g in Group::ALL {
+            let i = ordinal(g);
+            assert!(!seen[i], "{g:?} twice");
+            seen[i] = true;
+            assert_eq!(serde_json::to_value(g).unwrap(), serde_json::Value::String(g.name().into()), "{g:?}: the manifest name and serde's differ");
+            assert_eq!(Group::parse(g.name()), Some(g));
+        }
+        assert!(seen.iter().all(|s| *s), "a variant missing from Group::ALL: {seen:?}");
+        assert_eq!(Group::parse("nope"), None);
+        assert_eq!(Group::parse("Catalog"), None, "names are case-sensitive");
+    }
+
+    #[test]
+    fn saved_server_names_are_limited_to_128_characters() {
+        assert_eq!(saved_server_value(&"x".repeat(128)).map(|v| v.len()), Some(128));
+        assert_eq!(saved_server_value(&"x".repeat(129)), None);
+        assert_eq!(saved_server_value(&"\u{e9}".repeat(128)).map(|v| v.chars().count()), Some(128), "characters, not bytes");
+        assert_eq!(saved_server_value(&"\u{e9}".repeat(129)), None);
+        assert_eq!(saved_server_value("  Box  "), Some("box".into()));
+        assert_eq!(saved_server_value(""), None);
+        assert_eq!(saved_server_value("   "), None);
+        assert_eq!(saved_server_value("a\tb"), None, "a control character");
+    }
+
+    #[test]
+    fn host_key_values_pin_their_length_port_and_padding() {
+        let b64 = |n: usize| "x".repeat(n);
+        let at = |tail: &str| host_key_value(&format!("nas.local{tail}"));
+        assert!(at(&format!(" SHA256:{}", b64(43))).is_some());
+        assert!(at(&format!(" SHA256:{}", b64(42))).is_none(), "one short");
+        assert!(at(&format!(" SHA256:{}", b64(44))).is_none(), "one long");
+        assert_eq!(at(&format!(" SHA256:{}=", b64(43))).map(|k| k.2), Some(format!("SHA256:{}", b64(43))), "padding dropped");
+        assert_eq!(at(&format!(" SHA256:{}==", b64(43))).map(|k| k.2), Some(format!("SHA256:{}", b64(43))));
+        assert_eq!(at(&format!(":65535 SHA256:{}", b64(43))).map(|k| k.1), Some(65535));
+        assert_eq!(at(&format!(":1 SHA256:{}", b64(43))).map(|k| k.1), Some(1));
+        assert!(at(&format!(":0 SHA256:{}", b64(43))).is_none());
+        assert!(at(&format!(":65536 SHA256:{}", b64(43))).is_none());
+    }
+
+    /// A path a call names is refused when it is longer than any real one, before anything walks
+    /// it, and says so without echoing it; a long path under the limit is checked as usual.
+    #[test]
+    fn an_over_long_path_is_refused_before_it_is_walked() {
+        let base = std::env::temp_dir().join(format!("lcc-plugins-longpath-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let p = Permissions { fs: vec![FsRoot { path: base.display().to_string(), write: true }], ..Default::default() };
+        let root = base.display().to_string();
+        let long = |bytes: usize| format!("{root}/{}", "a".repeat(bytes.saturating_sub(root.len() + 1)));
+        // at the limit: walked, and (a single name this long can't exist) inside the root as far as the check goes
+        let at = long(MAX_CALL_PATH_BYTES);
+        assert_eq!(at.len(), MAX_CALL_PATH_BYTES);
+        assert!(p.check_path(&at, false, &[]).is_ok(), "at the limit");
+        let over = long(MAX_CALL_PATH_BYTES + 1);
+        let e = p.check_path(&over, false, &[]).unwrap_err();
+        assert!(e.contains(&over.len().to_string()) && e.contains(&MAX_CALL_PATH_BYTES.to_string()), "{e}");
+        assert!(e.len() < 400, "the path is not echoed: {} bytes", e.len());
+        // a 16 MiB path: refused at once
+        let huge = format!("{root}/{}", "a/".repeat(8 << 20));
+        let t = std::time::Instant::now();
+        assert!(p.check_path(&huge, true, &[]).is_err());
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "{:?}", t.elapsed());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A disk where the first `n` components of any path exist, found under /real; counts its looks.
+    fn disk(n: usize, looks: &std::cell::Cell<usize>) -> impl FnMut(&Path) -> Option<PathBuf> + '_ {
+        move |q: &Path| {
+            looks.set(looks.get() + 1);
+            (q.components().count() <= n).then(|| PathBuf::from("/real").join(q.strip_prefix("/").unwrap_or(q)))
+        }
+    }
+
+    /// The look at the disk is one per bisection step, not one per component: a path of 10,000
+    /// components under the limit costs about `log2(n)` looks, and resolves as before.
+    #[test]
+    fn resolving_a_many_component_path_looks_at_the_disk_a_few_times() {
+        use std::cell::Cell;
+        let deep = format!("/exists/here/{}", "d/".repeat(10_000));
+        assert!(deep.len() <= MAX_CALL_PATH_BYTES);
+        let looks = Cell::new(0);
+        let out = resolve_with(Path::new(&deep), disk(5_003, &looks));
+        // the first 5,003 components (`/`, exists, here, 5,000 d) canonicalised, the other 5,000 kept
+        assert_eq!(out, PathBuf::from("/real").join(deep.trim_start_matches('/')));
+        assert!(looks.get() <= 20, "{} looks for 10,003 components", looks.get());
+        // nothing exists: handed back as it is
+        let looks = Cell::new(0);
+        assert_eq!(resolve_with(Path::new("/nothing/at/all"), disk(0, &looks)), PathBuf::from("/nothing/at/all"));
+        assert!(looks.get() <= 4, "{}", looks.get());
+        // everything exists: one look
+        let looks = Cell::new(0);
+        assert_eq!(resolve_with(Path::new("/exists/here/a/b"), disk(99, &looks)), PathBuf::from("/real/exists/here/a/b"));
+        assert_eq!(looks.get(), 1);
+        // the longest existing prefix of an absolute path, the rest appended as it is
+        let looks = Cell::new(0);
+        assert_eq!(resolve_with(Path::new("/exists/here/new/x"), disk(3, &looks)), PathBuf::from("/real/exists/here/new/x"));
+        // a relative or empty path that doesn't exist
+        assert_eq!(resolve_with(Path::new(""), |_| None), PathBuf::new());
+        assert_eq!(resolve_with(Path::new("rel/x"), |_| None), PathBuf::from("rel/x"));
+        // over the limit: no look at all
+        let looks = Cell::new(0);
+        let big = PathBuf::from(format!("/{}", "a".repeat(MAX_CALL_PATH_BYTES)));
+        assert_eq!(resolve_with(&big, disk(99, &looks)), big);
+        assert_eq!(looks.get(), 0);
+    }
+
+    /// A grant file edited by hand to name a root that isn't a path holds nothing (`""` would be
+    /// a prefix of every path).
+    #[test]
+    fn a_root_that_is_not_an_absolute_path_holds_nothing() {
+        let base = std::env::temp_dir().join(format!("lcc-plugins-badroot-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let inside = base.join("a.txt").display().to_string();
+        for bad in ["", "rel", "."] {
+            let p = Permissions { fs: vec![FsRoot { path: bad.into(), write: true }], ..Default::default() };
+            assert!(p.check_path(&inside, false, &[]).is_err(), "{bad:?}");
+            assert!(p.check_path(&inside, true, &[]).is_err(), "{bad:?}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A revoked host takes the certificates and host keys the user trusted for it along.
+    #[test]
+    fn what_a_revoked_host_leaves_behind_is_dropped() {
+        let key = format!("SHA256:{}", "A".repeat(43));
+        let grant = Permissions {
+            network: vec!["a.example.com".into(), "b.example.com".into()],
+            sftp: vec!["f.example.com".into(), "g.example.com".into()],
+            certificates: vec![cert_key("a.example.com", &"ab".repeat(32)).unwrap(), cert_key("b.example.com", &"cd".repeat(32)).unwrap()],
+            host_keys: vec![host_key_key("f.example.com", 22, &key).unwrap(), host_key_key("g.example.com", 22, &key).unwrap()],
+            ..Default::default()
+        };
+        let none = Permissions::default();
+        let g = grant.without(&Request::value(Group::Network, "a.example.com")).without_unreachable(&none);
+        assert_eq!(g.certificates, vec![cert_key("b.example.com", &"cd".repeat(32)).unwrap()]);
+        assert_eq!(g.host_keys.len(), 2, "the other kind is untouched");
+        let g = grant.without(&Request::value(Group::Sftp, "g.example.com")).without_unreachable(&none);
+        assert_eq!(g.host_keys, vec![host_key_key("f.example.com", 22, &key).unwrap()]);
+        assert_eq!(g.certificates.len(), 2);
+        // a host the user chose in its settings still reaches
+        let chosen = Permissions { network: vec!["a.example.com".into()], ..Default::default() };
+        let g = grant.without(&Request::value(Group::Network, "a.example.com")).without_unreachable(&chosen);
+        assert_eq!(g.certificates.len(), 2);
+        // everything revoked
+        assert!(grant.without(&Request::group(Group::Network)).without(&Request::group(Group::Sftp)).without_unreachable(&none).is_empty());
     }
 }
