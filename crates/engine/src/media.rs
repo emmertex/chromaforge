@@ -867,6 +867,10 @@ pub struct MediaCache {
     /// reduced decode or nothing (`Err`), never a second full decode; `None`: no such picture.
     pub draft_loader: Option<ReducedLoader>,
     pub file_probe: Option<FileProbe>,
+    /// What browsing a folder in the Import tab describes files with (issue #2522): a header probe that reads a
+    /// TIFF-based raw without the inside of its image data and hashes nothing, so a card's photos show at a fraction
+    /// of the reads. `None`: [`Self::file_probe`]. An import reads each file again with that one.
+    pub browse_probe: Option<FileProbe>,
     pub preview_loader: Option<PreviewLoader>,
     /// Reads a photo file's bytes (Photo Merge); `None` = the local file system.
     pub file_bytes: Option<crate::merge::ByteReader>,
@@ -986,6 +990,7 @@ impl Default for MediaCache {
             reduced_loader: None,
             draft_loader: None,
             file_probe: None,
+            browse_probe: None,
             preview_loader: None,
             file_bytes: None,
             smart_dir: None,

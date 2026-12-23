@@ -183,6 +183,7 @@ mod source_colour;
 #[cfg(not(target_arch = "wasm32"))]
 mod source_colour_scan;
 pub mod source_report;
+pub mod sparse_read;
 pub mod spill;
 pub mod subject_store;
 pub mod sync;
@@ -3562,6 +3563,8 @@ mod tests_backup_quiesce;
 mod tests_backup_task;
 #[cfg(test)]
 mod tests_brightness;
+#[cfg(test)]
+mod tests_browse_hashes;
 #[cfg(test)]
 mod tests_browse_profile;
 #[cfg(test)]

@@ -276,8 +276,14 @@ pub fn lens_for_bytes(bytes: &[u8], picked: Option<&crate::lens_profiles::GivenL
 /// ([`lcc_codecs::read_header`], which refuses truncated files but can't see damage inside
 /// compressed data that is all there: such a file imports and shows as unreadable when rendered).
 pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
-    let content_hash = Some(lcc_preview::hash_bytes(bytes).to_string());
-    let sha1 = Some(lcc_hash::sha1_bytes(bytes).to_hex());
+    probe_bytes_hashed(name, bytes, true)
+}
+
+/// [`probe_bytes`], with the content hash and SHA-1 only when `hashed`: a browse's header probe
+/// ([`fs_browse_probe`]) hashes nothing, since its bytes may be a sparse read of the file.
+pub fn probe_bytes_hashed(name: &str, bytes: &[u8], hashed: bool) -> Result<ProbeInfo, String> {
+    let content_hash = hashed.then(|| lcc_preview::hash_bytes(bytes).to_string());
+    let sha1 = hashed.then(|| lcc_hash::sha1_bytes(bytes).to_hex());
     if crate::import::is_video_name(name) {
         // A video clip: catalogued as MediaKind::Video. Its stream facts (size, duration, codec) come from
         // the video backend's probe, which fills `Photo::video`; until then it is described by its file only.
@@ -2262,6 +2268,61 @@ pub(crate) fn probe_still_valid(path: &str, info: &ProbeInfo) -> bool {
     }
 }
 
+/// The Import tab's browse probe (issue #2522): a file described as [`fs_hooks`]' probe describes it, but a
+/// TIFF-based raw (CR2, NEF, ARW, DNG, ORF…) is read without the inside of its image data
+/// ([`crate::sparse_read`]) and nothing is hashed. Anything else, or a raw whose directories don't parse or whose
+/// sparse read the probe refuses, is read whole (still unhashed). The import that takes a browsed file reads it
+/// again with the full probe, so what joins the library carries its hashes.
+pub fn fs_browse_probe() -> FileProbe {
+    let (_, full) = fs_hooks();
+    Arc::new(move |path: &str| {
+        if crate::import::is_video_name(path) || lcc_catalog::incoming::still_being_written(std::path::Path::new(path)) {
+            return full(path).map(unhashed);
+        }
+        // (the sparse buffer is the file's size, as the full probe's read: the same memory gate)
+        let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
+        let permit = crate::memory::work_gate().acquire_for_job(len).map_err(|e| format!("{path}: {e}"))?;
+        let sparse = match crate::sparse_read::read(std::path::Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES) {
+            Ok(Some(s)) => s,
+            // not a classic TIFF: the full probe (which takes its own permit), its hashes dropped
+            Ok(None) => {
+                drop(permit);
+                return full(path).map(unhashed);
+            }
+            Err(e) => return Err(format!("{path}: {e}")),
+        };
+        // (as the full probe: a short file still being written is left for a later scan)
+        if lcc_catalog::incoming::declared_end_past(&sparse.bytes, sparse.bytes.len() as u64)
+            && lcc_catalog::incoming::recently_modified(std::path::Path::new(path))
+        {
+            return Err(format!("{path}: {}", lcc_catalog::incoming::STILL_BEING_WRITTEN));
+        }
+        let probed = {
+            let _computing = crate::memory::computing();
+            probe_bytes_hashed(path, &sparse.bytes, false)
+        };
+        match probed {
+            Ok(mut info) => {
+                info.file_modified = file_modified(path);
+                Ok(info)
+            }
+            // (a file the sparse read can't describe may still be one the whole file describes)
+            Err(_) => {
+                drop(sparse);
+                drop(permit);
+                full(path).map(unhashed)
+            }
+        }
+    })
+}
+
+/// A probe without its hashes: a browse shows a file, it doesn't vouch for its bytes.
+fn unhashed(mut info: ProbeInfo) -> ProbeInfo {
+    info.content_hash = None;
+    info.sha1 = None;
+    info
+}
+
 impl crate::Session {
     /// Install the filesystem file hooks (desktop, CLI, MCP headless), and on macOS the Apple Photos
     /// runner ([`crate::apple_photos::osascript`]; installed, not run).
@@ -2275,6 +2336,7 @@ impl crate::Session {
         self.media.reduced_loader = Some(fs_reduced_loader());
         self.media.draft_loader = Some(fs_draft_loader());
         self.media.file_probe = Some(p);
+        self.media.browse_probe = Some(fs_browse_probe());
         self.media.preview_loader = Some(fs_preview_loader());
         self.media.denoise.loader = Some(fs_pair_loader());
         #[cfg(target_os = "macos")]
