@@ -19,6 +19,11 @@
 //!   states a zone; older files write a space where the standard has `T`), `EXPTIME` the exposure in seconds,
 //!   `INSTRUME` the instrument (for a camera, its model), `OBJECT` the target (the picture's title), `FOCALLEN` the
 //!   focal length in millimetres. `ROWORDER = 'BOTTOM-UP'` says the file keeps its bottom row first.
+//! - The observing site (`OBSGEO-*`, `SITELAT` / `SITELONG` / `SITEELEV`, `LAT-OBS` / `LONG-OBS` / `ALT-OBS`) is the
+//!   photographer's own position: it is read as the photo's GPS position, and a site card that gives none is reported
+//!   ([`Site`]). Other cards (`TELESCOP`, `OBSERVER`, `GAIN`, `FILTER`, `IMAGETYP`, binning, `CCD-TEMP`) have no
+//!   photo-metadata field to go in and are not read; a malformed `NAXIS`, `BITPIX` or `PCOUNT` says so, but any other
+//!   malformed value reads as absent. A string continued with `CONTINUE` is read as its first card.
 use crate::Metadata;
 use lcc_geom::Orientation;
 use std::borrow::Cow;
@@ -48,10 +53,17 @@ pub fn is_fits(bytes: &[u8]) -> bool {
 #[derive(Debug, Default)]
 pub struct Cards<'a> {
     entries: BTreeMap<&'a str, Cow<'a, str>>,
+    /// A `HIERARCH` card named a position ([`HIERARCH_SITE_WORDS`]).
+    hierarch_site: bool,
 }
 
 impl<'a> Cards<'a> {
     fn push(&mut self, raw: &'a [u8]) {
+        if raw.starts_with(b"HIERARCH") {
+            let name = raw.split(|&b| b == b'=').next().unwrap_or_default().to_ascii_uppercase();
+            let name = String::from_utf8_lossy(&name);
+            self.hierarch_site |= HIERARCH_SITE_WORDS.iter().any(|w| name.contains(w));
+        }
         match std::str::from_utf8(raw) {
             Ok(card) => {
                 if let Some((key, value)) = split_card(card) {
@@ -218,12 +230,18 @@ pub struct Image<'a> {
 /// The header unit of a file's image: the primary unit's, or when that has no data (`NAXIS` 0), the first `IMAGE`
 /// extension's. A tile-compressed image (`ZIMAGE`) is found too, and said so.
 pub fn image_header(bytes: &[u8]) -> Result<Image<'_>, Problem> {
+    walk(bytes, |_| {})
+}
+
+/// [`image_header`], with `visit` given the cards of every header unit walked (the image's last).
+fn walk<'a>(bytes: &'a [u8], mut visit: impl FnMut(&Cards<'a>)) -> Result<Image<'a>, Problem> {
     if !is_fits(bytes) {
         return Err(Problem::NotFits);
     }
     let mut at = 0usize;
     for index in 0..MAX_UNITS {
         let (cards, data) = unit_header(bytes, at)?;
+        visit(&cards);
         if index == 0 && cards.flag("SIMPLE") != Some(true) {
             return Err(Problem::NotStandard);
         }
@@ -251,6 +269,163 @@ pub fn image_header(bytes: &[u8]) -> Result<Image<'_>, Problem> {
     Err(Problem::NoImage)
 }
 
+// ---- the observing site ----
+//
+// A FITS header has no GPS block, but capture software writes where the telescope stands: the standard's
+// `OBSGEO-B` / `-L` / `-H` (geodetic latitude, longitude, height) and `OBSGEO-X` / `-Y` / `-Z` (geocentric, metres),
+// and by convention `SITELAT` / `SITELONG` / `SITEELEV` (N.I.N.A., MaxIm DL), `LAT-OBS` / `LONG-OBS` / `ALT-OBS`
+// (IRAF) and `LATITUDE` / `LONGITUD`. It is the photographer's own position, and read as one (issue: the check that a
+// file copied byte for byte holds none inside a private place reads it; `crate::stated_positions`).
+
+/// The cards that state a site's latitude and longitude, each pair in degrees (a decimal number, or a string of
+/// degrees, minutes and seconds); east longitude positive.
+const SITE_COORDINATES: &[(&str, &str)] = &[("OBSGEO-B", "OBSGEO-L"), ("SITELAT", "SITELONG"), ("LAT-OBS", "LONG-OBS"), ("LATITUDE", "LONGITUD")];
+/// The cards that state a site's height above sea level, in metres. (A height is no place by itself: one with no
+/// coordinates states no position.)
+const SITE_HEIGHTS: &[&str] = &["OBSGEO-H", "SITEELEV", "ALT-OBS"];
+/// The geocentric cartesian coordinates of the site (ITRS, metres).
+const SITE_CARTESIAN: [&str; 3] = ["OBSGEO-X", "OBSGEO-Y", "OBSGEO-Z"];
+/// A `HIERARCH` card's name that says where the site is (`HIERARCH ESO TEL GEOLAT`): its value is not read (the
+/// card is not one of the 80-column keywords above), so the file's position is one this code can't give.
+const HIERARCH_SITE_WORDS: &[&str] = &["GEOLAT", "GEOLON", "SITELAT", "SITELONG", "LATITUDE", "LONGITUDE"];
+
+/// The positions a FITS file's headers state for where the picture was taken.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Site {
+    /// Every position stated, in the order of the header units (the first is the one shown as the photo's).
+    pub positions: Vec<crate::Gps>,
+    /// A site card is there whose value gives no position (not a number, off the globe, a latitude with no longitude).
+    pub unreadable: bool,
+}
+
+/// A card's number: its absence, its value, or a value that is not one. A blank value (an undefined one, as the
+/// standard allows) and an empty string are absence.
+enum Stated {
+    Absent,
+    Value(f64),
+    Unreadable,
+}
+
+impl Cards<'_> {
+    /// `key` as a number: a decimal one, or when the value is a string, degrees (and minutes, seconds) as
+    /// [`sexagesimal`] reads them.
+    fn angle(&self, key: &str) -> Stated {
+        let Some(raw) = self.get(key).map(str::trim).filter(|r| !r.is_empty() && *r != "''") else { return Stated::Absent };
+        let value = if raw.starts_with('\'') { self.text(key).as_deref().and_then(sexagesimal) } else { self.real(key) };
+        value.map_or(Stated::Unreadable, Stated::Value)
+    }
+}
+
+/// An angle as degrees: `-12.5`, `12 30 00`, `-12:30:00.5`, `12d30m`, `12°30'00"`, with a hemisphere letter before or
+/// after it (`N`, `S`, `E`, `W`; not with a minus sign). `None` for anything else.
+fn sexagesimal(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let first = text.chars().next()?;
+    let last = text.chars().next_back()?;
+    // (capitals are hemispheres; the units of `12d30m10s` are lower case)
+    let (body, hemisphere) = if matches!(last, 'N' | 'S' | 'E' | 'W') {
+        (text.get(..text.len().checked_sub(last.len_utf8())?)?, Some(last))
+    } else if matches!(first, 'N' | 'S' | 'E' | 'W') {
+        (text.get(first.len_utf8()..)?, Some(first))
+    } else {
+        (text, None)
+    };
+    let body = body.trim();
+    let negative = body.starts_with('-');
+    if negative && hemisphere.is_some() {
+        return None;
+    }
+    let separated: String =
+        body.chars().map(|c| if matches!(c, ':' | '\u{b0}' | '\'' | '"' | '\u{2032}' | '\u{2033}' | 'd' | 'm' | 's') { ' ' } else { c }).collect();
+    let parts = separated.split_whitespace().map(|p| p.parse::<f64>().ok().filter(|v| v.is_finite())).collect::<Option<Vec<f64>>>()?;
+    let (degrees, minutes, seconds) = match parts.as_slice() {
+        [d] => (*d, 0.0, 0.0),
+        [d, m] => (*d, *m, 0.0),
+        [d, m, s] => (*d, *m, *s),
+        _ => return None,
+    };
+    // (only the degrees carry a sign: `-0 30 00` is -0.5)
+    if minutes < 0.0 || seconds < 0.0 || (parts.len() > 1 && (minutes >= 60.0 || seconds >= 60.0)) {
+        return None;
+    }
+    let magnitude = degrees.abs() + minutes / 60.0 + seconds / 3600.0;
+    let south_or_west = matches!(hemisphere, Some('S' | 'W'));
+    Some(if negative || south_or_west { -magnitude } else { magnitude })
+}
+
+/// A place from latitude and longitude in degrees: a longitude of 180 to 360 is east longitude written that way. `None`
+/// for a latitude or a longitude that is no place on the globe.
+fn place(latitude: f64, longitude: f64, altitude: Option<f64>) -> Option<crate::Gps> {
+    let longitude = if longitude > 180.0 && longitude <= 360.0 { longitude - 360.0 } else { longitude };
+    let gps = crate::Gps { latitude, longitude, altitude: altitude.filter(|a| a.is_finite()) };
+    gps.on_globe().then_some(gps)
+}
+
+/// WGS 84 latitude, longitude (degrees) and height (metres) of a geocentric cartesian position (ITRS, metres): `None`
+/// for one that is not near the Earth (a radius of under 1,000 km or over 10,000 km).
+fn geodetic(x: f64, y: f64, z: f64) -> Option<crate::Gps> {
+    const A: f64 = 6_378_137.0;
+    const F: f64 = 1.0 / 298.257_223_563;
+    let e2 = F * (2.0 - F);
+    let p = x.hypot(y);
+    if !(1.0e6..=1.0e7).contains(&p.hypot(z)) {
+        return None;
+    }
+    let mut latitude = z.atan2(p * (1.0 - e2));
+    // (a fixed number of rounds: it converges to a nanometre in four)
+    for _ in 0..10 {
+        let sin = latitude.sin();
+        let n = A / (1.0 - e2 * sin * sin).sqrt();
+        latitude = (z + e2 * n * sin).atan2(p);
+    }
+    let (sin, cos) = latitude.sin_cos();
+    let height = p * cos + z * sin - A * (1.0 - e2 * sin * sin).sqrt();
+    place(latitude.to_degrees(), y.atan2(x).to_degrees(), Some(height))
+}
+
+impl Site {
+    /// Adds what one header unit's cards state.
+    fn absorb(&mut self, cards: &Cards<'_>) {
+        let altitude = SITE_HEIGHTS.iter().find_map(|key| match cards.angle(key) {
+            Stated::Value(v) => Some(v),
+            _ => None,
+        });
+        let push = |site: &mut Site, gps: Option<crate::Gps>| match gps {
+            Some(gps) if !site.positions.contains(&gps) => site.positions.push(gps),
+            Some(_) => {}
+            None => site.unreadable = true,
+        };
+        if cards.hierarch_site {
+            self.unreadable = true;
+        }
+        for (latitude, longitude) in SITE_COORDINATES {
+            match (cards.angle(latitude), cards.angle(longitude)) {
+                (Stated::Absent, Stated::Absent) => {}
+                (Stated::Value(la), Stated::Value(lo)) => push(self, place(la, lo, altitude)),
+                // a latitude with no longitude, or a card that is no number: a position that can't be given
+                _ => self.unreadable = true,
+            }
+        }
+        let [x, y, z] = SITE_CARTESIAN.map(|key| cards.angle(key));
+        match (x, y, z) {
+            (Stated::Absent, Stated::Absent, Stated::Absent) => {}
+            (Stated::Value(x), Stated::Value(y), Stated::Value(z)) => push(self, geodetic(x, y, z)),
+            _ => self.unreadable = true,
+        }
+    }
+}
+
+/// Where a FITS file's headers say it was taken (the primary header's and the image's; an extension after the image is
+/// not read). `None` for a file that is no FITS file, or whose header can't be read (the same as [`metadata`]: a file
+/// with no image, but a readable header, still has a site).
+pub fn observing_site(bytes: &[u8]) -> Option<Site> {
+    let mut site = Site::default();
+    match walk(bytes, |cards| site.absorb(cards)) {
+        Ok(_) | Err(Problem::NoImage) => Some(site),
+        Err(_) => None,
+    }
+}
+
 /// `DATE-OBS` as the capture time: `YYYY-MM-DD`, `YYYY-MM-DDThh:mm:ss`, with a fraction of a second. With no time
 /// zone of its own it is UTC (the standard's). Older files write a space where the standard has `T`.
 fn capture_time(card: &str) -> Option<crate::DateTime> {
@@ -266,14 +441,13 @@ fn capture_time(card: &str) -> Option<crate::DateTime> {
 }
 
 /// What a FITS file's image header states as photo metadata: pixel size, capture time (`DATE-OBS`), exposure
-/// (`EXPTIME`), camera model (`INSTRUME`), title (`OBJECT`), focal length (`FOCALLEN`) and, for a file that keeps its
-/// bottom row first (`ROWORDER`), the turn that makes it upright. `None` for any other file and for a FITS file whose
+/// (`EXPTIME`), camera model (`INSTRUME`), title (`OBJECT`), focal length (`FOCALLEN`), the position of the site
+/// ([`observing_site`]'s first) and, for a file that keeps its bottom row first (`ROWORDER`), the turn that makes it
+/// upright. `None` for any other file and for a FITS file whose
 /// image header cannot be read.
 pub fn metadata(bytes: &[u8]) -> Option<Metadata> {
-    if !is_fits(bytes) {
-        return None;
-    }
-    let image = image_header(bytes).ok()?;
+    let mut site = Site::default();
+    let image = walk(bytes, |cards| site.absorb(cards)).ok()?;
     let cards = &image.cards;
     // (a compressed image's axes count table rows and the bytes in them, not pixels)
     let (width, height) = match (image.compressed, image.axes.as_slice()) {
@@ -288,6 +462,7 @@ pub fn metadata(bytes: &[u8]) -> Option<Metadata> {
         model: cards.text("INSTRUME").filter(|s| !s.is_empty()),
         title: cards.text("OBJECT").filter(|s| !s.is_empty()),
         focal_length: cards.real("FOCALLEN").filter(|f| f.is_finite() && *f > 0.0),
+        gps: site.positions.first().copied(),
         orientation: cards.text("ROWORDER").filter(|o| o.eq_ignore_ascii_case("BOTTOM-UP")).map(|_| Orientation::FlipV),
         ..Default::default()
     })
@@ -476,6 +651,138 @@ mod tests {
         // blanks before a string in a free-format card: the `/` inside it is no comment
         let m = metadata(&fits(&[card("OBJECT  =    'M 31 / Andromeda'  / the galaxy")])).unwrap();
         assert_eq!(m.title.as_deref(), Some("M 31 / Andromeda"));
+    }
+
+    fn gps(latitude: f64, longitude: f64, altitude: Option<f64>) -> crate::Gps {
+        crate::Gps { latitude, longitude, altitude }
+    }
+
+    fn site_of(extra: &[String]) -> Site {
+        observing_site(&fits(extra)).unwrap()
+    }
+
+    /// D039, I013, M5-IB07: the observing site the header states is a position of the file.
+    #[test]
+    fn the_site_cards_state_the_position() {
+        let near = |got: crate::Gps, want: crate::Gps| {
+            assert!((got.latitude - want.latitude).abs() < 1e-9 && (got.longitude - want.longitude).abs() < 1e-9, "{got:?} != {want:?}");
+            assert_eq!(got.altitude.map(|a| (a * 1e3).round()), want.altitude.map(|a| (a * 1e3).round()), "{got:?} != {want:?}");
+        };
+        let one = |extra: &[String]| {
+            let site = site_of(extra);
+            assert!(!site.unreadable, "{extra:?}");
+            let [only] = site.positions[..] else { panic!("{:?}", site.positions) };
+            near(only, metadata(&fits(extra)).unwrap().gps.unwrap());
+            only
+        };
+        // numbers (N.I.N.A. writes them so), with the height
+        near(one(&[kw("SITELAT", 47.5), kw("SITELONG", -122.3), kw("SITEELEV", 55.5)]), gps(47.5, -122.3, Some(55.5)));
+        near(one(&[kw("OBSGEO-B", 47.5), kw("OBSGEO-L", -122.3), kw("OBSGEO-H", 10)]), gps(47.5, -122.3, Some(10.0)));
+        near(one(&[kw("LAT-OBS", -33.25), kw("LONG-OBS", 151.5), kw("ALT-OBS", 3)]), gps(-33.25, 151.5, Some(3.0)));
+        near(one(&[kw("LATITUDE", 1), kw("LONGITUD", 2)]), gps(1.0, 2.0, None));
+        // strings of degrees, minutes and seconds, in the forms astrophotography software writes
+        for (latitude, longitude) in [
+            ("+47 30 00", "-122 18 00"),
+            ("47:30:00.0", "-122:18:00"),
+            ("47 30 00 N", "122 18 00 W"),
+            ("N 47 30", "W 122 18"),
+            ("47d30m00s", "-122d18m00s"),
+            ("47\u{b0}30'00\"", "-122\u{b0}18'00\""),
+            ("47.5", "-122.3"),
+        ] {
+            near(one(&[text("SITELAT", latitude), text("SITELONG", longitude)]), gps(47.5, -122.3, None));
+        }
+        // east longitude counted to 360
+        near(one(&[kw("SITELAT", 10), kw("SITELONG", 237.7)]), gps(10.0, -122.3, None));
+        // a card of a larger comment, a blank one, a height alone: none, and nothing unreadable
+        assert_eq!(site_of(&[]), Site::default());
+        assert_eq!(site_of(&[kw("SITEELEV", 100), kw("OBSGEO-H", 1)]), Site::default(), "a height is no place");
+        assert_eq!(site_of(&[card("SITELAT =                      / not known"), card("SITELONG= ''")]), Site::default());
+        // geocentric coordinates, as the standard's `OBSGEO-X` / `-Y` / `-Z`: the forward formula of the ellipsoid, then back
+        for (lat, lon, height) in [(47.5f64, -122.3f64, 120.0f64), (-33.9, 18.4, 2000.0), (0.0, 0.0, 0.0), (89.99, 45.0, 10.0), (-89.9, -170.0, 0.0)]
+        {
+            let (a, f) = (6_378_137.0f64, 1.0 / 298.257_223_563);
+            let e2 = f * (2.0 - f);
+            let (sin, cos) = lat.to_radians().sin_cos();
+            let n = a / (1.0 - e2 * sin * sin).sqrt();
+            let (x, y, z) =
+                ((n + height) * cos * lon.to_radians().cos(), (n + height) * cos * lon.to_radians().sin(), (n * (1.0 - e2) + height) * sin);
+            near(one(&[kw("OBSGEO-X", x), kw("OBSGEO-Y", y), kw("OBSGEO-Z", z)]), gps(lat, lon, Some(height)));
+        }
+        // the site in the primary header of a file whose picture is an extension
+        let mut f = unit(&[card("SIMPLE  =                    T"), kw("BITPIX", 8), kw("NAXIS", 0), kw("SITELAT", 10), kw("SITELONG", 20)], &[]);
+        let mut picture = image(6, 5);
+        picture.insert(0, text("XTENSION", "IMAGE"));
+        f.extend(unit(&picture, &[0; 60]));
+        assert_eq!(observing_site(&f).unwrap().positions, vec![gps(10.0, 20.0, None)]);
+        assert_eq!(metadata(&f).unwrap().gps, Some(gps(10.0, 20.0, None)));
+        // ... and a file with no picture (a table alone) has a site too
+        let mut g = unit(&[card("SIMPLE  =                    T"), kw("BITPIX", 8), kw("NAXIS", 0), kw("SITELAT", 10), kw("SITELONG", 20)], &[]);
+        g.extend(unit(&[text("XTENSION", "BINTABLE"), kw("BITPIX", 8), kw("NAXIS", 2), kw("NAXIS1", 8), kw("NAXIS2", 3)], &[0; 24]));
+        assert!(metadata(&g).is_none());
+        assert_eq!(observing_site(&g).unwrap().positions, vec![gps(10.0, 20.0, None)]);
+        // two headers that state different places state both
+        let mut h = unit(&[card("SIMPLE  =                    T"), kw("BITPIX", 8), kw("NAXIS", 0), kw("SITELAT", 10), kw("SITELONG", 20)], &[]);
+        picture.push(kw("SITELAT", 30));
+        picture.push(kw("SITELONG", 40));
+        h.extend(unit(&picture, &[0; 60]));
+        assert_eq!(observing_site(&h).unwrap().positions, vec![gps(10.0, 20.0, None), gps(30.0, 40.0, None)]);
+        // not FITS, and a header that can't be read: no answer
+        assert_eq!(observing_site(b"II*\0\0\x08\0\0"), None);
+        assert_eq!(observing_site(&fits(&[])[..100]), None);
+    }
+
+    /// A site card that gives no position is said so, not passed over.
+    #[test]
+    fn a_site_card_that_gives_no_position_is_unreadable() {
+        let hierarch = card("HIERARCH ESO TEL GEOLAT = -24.6253 / telescope latitude");
+        for (what, cards) in [
+            ("a latitude alone", vec![kw("SITELAT", 10)]),
+            ("a longitude alone", vec![kw("OBSGEO-L", 10)]),
+            ("a latitude that is no number", vec![text("SITELAT", "far north"), kw("SITELONG", 10)]),
+            ("a latitude off the globe", vec![kw("SITELAT", 90.5), kw("SITELONG", 10)]),
+            ("a longitude off the globe", vec![kw("SITELAT", 10), kw("SITELONG", 360.5)]),
+            ("a number that is not finite", vec![kw("SITELAT", "NaN"), kw("SITELONG", 10)]),
+            ("minutes of 60", vec![text("SITELAT", "10 60 00"), kw("SITELONG", 10)]),
+            ("a hemisphere and a minus sign", vec![text("SITELAT", "-10 30 S"), kw("SITELONG", 10)]),
+            ("one of the three coordinates", vec![kw("OBSGEO-X", 4_000_000), kw("OBSGEO-Y", 3_000_000)]),
+            ("coordinates not on the Earth", vec![kw("OBSGEO-X", 0), kw("OBSGEO-Y", 0), kw("OBSGEO-Z", 0)]),
+            ("coordinates out in space", vec![kw("OBSGEO-X", 1.0e9), kw("OBSGEO-Y", 0), kw("OBSGEO-Z", 0)]),
+            ("a card in a name the standard has no value for", vec![hierarch]),
+        ] {
+            let site = site_of(&cards);
+            assert!(site.unreadable && site.positions.is_empty(), "{what}: {site:?}");
+            assert_eq!(metadata(&fits(&cards)).unwrap().gps, None, "{what}");
+        }
+        // one that reads beside one that does not: the position is kept, the file still can't be vouched for
+        let site = site_of(&[kw("SITELAT", 10), kw("SITELONG", 20), kw("LAT-OBS", "x"), kw("LONG-OBS", 1)]);
+        assert!(site.unreadable);
+        assert_eq!(site.positions, vec![gps(10.0, 20.0, None)]);
+    }
+
+    /// The edges of the angle reader: where a minute or a second stops being one, and the signs.
+    #[test]
+    fn angles_are_read_at_their_edges() {
+        assert_eq!(sexagesimal("10 59 59"), Some(10.0 + 59.0 / 60.0 + 59.0 / 3600.0));
+        assert_eq!(sexagesimal("10 60 00"), None);
+        assert_eq!(sexagesimal("10 00 60"), None);
+        assert_eq!(sexagesimal("10 -5 00"), None);
+        assert_eq!(sexagesimal("-0 30 00"), Some(-0.5), "the sign of a zero degree counts");
+        assert_eq!(sexagesimal("0 30 00 S"), Some(-0.5));
+        assert_eq!(sexagesimal("S 0 30"), Some(-0.5));
+        assert_eq!(sexagesimal("E 10"), Some(10.0));
+        assert_eq!(sexagesimal("-10 N"), None);
+        assert_eq!(sexagesimal("10 20 30 40"), None);
+        assert_eq!(sexagesimal(""), None);
+        assert_eq!(sexagesimal("N"), None);
+        assert_eq!(sexagesimal("inf"), None);
+        assert_eq!(sexagesimal("1e400"), None);
+        // 10.0 is within the globe, 90 and 180 are too, and just past is not
+        assert!(place(90.0, 180.0, None).is_some() && place(-90.0, -180.0, None).is_some());
+        assert!(place(90.000_1, 0.0, None).is_none() && place(0.0, 360.000_1, None).is_none());
+        assert_eq!(place(0.0, 180.0, None).map(|g| g.longitude), Some(180.0), "180 is the date line, not 360 back");
+        assert_eq!(place(0.0, 180.5, None).map(|g| g.longitude), Some(-179.5));
+        assert_eq!(place(0.0, 360.0, None).map(|g| g.longitude), Some(0.0));
     }
 
     #[test]
