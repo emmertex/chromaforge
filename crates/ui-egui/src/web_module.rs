@@ -99,7 +99,11 @@ impl Module for WebModule {
         &[]
     }
     fn right_panels(&self) -> &'static [PanelId] {
-        &[]
+        crate::module::WEB_RIGHT
+    }
+    // `center` places the one column beside the preview, as it always did
+    fn own_sides(&self) -> bool {
+        true
     }
     fn single_panel(&self) -> bool {
         true
@@ -141,10 +145,18 @@ impl Module for WebModule {
         ui.painter().rect_filled(col_rect, 0.0, t.chrome);
         ui.painter().vline(col_rect.left(), col_rect.y_range(), egui::Stroke::new(1.0, t.divider));
         preview(ui, app, &st.settings, preview_rect);
-        let mut col = ui.new_child(egui::UiBuilder::new().max_rect(col_rect.shrink2(vec2(10.0, 8.0))).id_salt("web-settings"));
-        egui::ScrollArea::vertical().id_salt("web-settings-scroll").auto_shrink([false, false]).show(&mut col, |ui| {
-            settings_column(ui, app, &mut st);
-        });
+        let mut col = ui.new_child(egui::UiBuilder::new().max_rect(col_rect).id_salt("web-settings"));
+        status_line(&mut col, &st);
+        crate::panels::classic::stack(
+            app,
+            &mut col,
+            crate::module::WEB_RIGHT,
+            "web-settings-scroll",
+            |_, _| true,
+            |app, ui, p| {
+                settings_panel(ui, app, &mut st, p);
+            },
+        );
         if let Some(d) = crate::panels::side_handle(ui, col_rect, false, "web:settings", crate::state::RIGHT_WIDTH, col_max, false) {
             app.ui.set_side_width(false, d);
         }
@@ -306,16 +318,6 @@ fn refresh_lists(app: &mut LccApp, st: &mut WebUi) {
     }
 }
 
-fn heading(ui: &mut egui::Ui, text: &str) {
-    if crate::dialog_look::section_head(ui, text) {
-        return;
-    }
-    let t = Tokens::get(ui.ctx());
-    ui.add_space(10.0);
-    ui.label(egui::RichText::new(crate::i18n::tr(text)).font(t.semibold(12.5)).color(t.text));
-    ui.add_space(2.0);
-}
-
 fn field(ui: &mut egui::Ui, id: &str, label: &str, text: &mut String) {
     ui.label(crate::i18n::tr(label));
     let r = TextField::singleline(&format!("field:web:{id}"), text).width(ui.available_width()).show(ui);
@@ -334,133 +336,145 @@ fn color_row(ui: &mut egui::Ui, label: &str, hex: &mut String) {
     });
 }
 
-fn settings_column(ui: &mut egui::Ui, app: &mut LccApp, st: &mut WebUi) {
-    let s = &mut st.settings;
-    heading(ui, "Template Browser");
-
-    SHOWN.with(|x| *x.borrow_mut() = Some(s.clone()));
-    crate::web_templates::browser(ui, app);
-    let s = &mut st.settings;
-
-    heading(ui, "Site Info");
-    field(ui, "title", "Site title", &mut s.site.title);
-    field(ui, "collection", "Collection title", &mut s.site.collection_title);
-    field(ui, "description", "Collection description", &mut s.site.description);
-    field(ui, "contact", "Contact info", &mut s.site.contact);
-    field(ui, "link", "Web or mail link", &mut s.site.link);
-
-    heading(ui, "Color Palette");
-    color_row(ui, "Background", &mut s.palette.background);
-    color_row(ui, "Text", &mut s.palette.text);
-    color_row(ui, "Detail text", &mut s.palette.detail_text);
-    color_row(ui, "Cells", &mut s.palette.cell);
-    color_row(ui, "Rollover", &mut s.palette.cell_hover);
-    color_row(ui, "Grid lines", &mut s.palette.border);
-    color_row(ui, "Links", &mut s.palette.accent);
-
-    heading(ui, "Appearance");
-    ui.add(egui::Slider::new(&mut s.appearance.columns, 2..=10).text(crate::i18n::tr("Columns")));
-    ui.add(egui::Slider::new(&mut s.appearance.thumb_size, 80..=400).text(crate::i18n::tr("Thumbnail size")));
-    ui.checkbox(&mut s.appearance.cell_numbers, crate::i18n::tr("Show cell numbers"));
-    ui.checkbox(&mut s.appearance.photo_borders, crate::i18n::tr("Photo borders"));
-    ui.add(egui::Slider::new(&mut s.appearance.border_width, 0..=20).text(crate::i18n::tr("Border width")));
-    ui.add(egui::Slider::new(&mut s.appearance.image_page_size, 300..=4096).text(crate::i18n::tr("Image page size")));
-    ui.checkbox(&mut s.appearance.thumb_captions, crate::i18n::tr("Captions under thumbnails"));
-
-    heading(ui, "Image Info");
-    field(ui, "imageTitle", "Title", &mut s.image_info.title);
-    field(ui, "imageCaption", "Caption", &mut s.image_info.caption);
-    ui.label(egui::RichText::new(lcc_webgallery::tokens::KNOWN.iter().map(|k| format!("{{{k}}}")).collect::<Vec<_>>().join(" ")).small().weak());
-
-    heading(ui, "Output Settings");
-    ui.add(egui::Slider::new(&mut s.output.large_size, 300..=4096).text(crate::i18n::tr("Large image size")));
-    ui.add(egui::Slider::new(&mut s.output.quality, 1..=100).text(crate::i18n::tr("Quality")));
-    ui.horizontal(|ui| {
-        ui.label(crate::i18n::tr("Metadata"));
-        ui.pick_value(&mut s.output.metadata, MetadataMode::All, crate::i18n::tr("All"));
-        ui.pick_value(&mut s.output.metadata, MetadataMode::CopyrightOnly, crate::i18n::tr("Copyright only"));
-    });
-    field(ui, "watermark", "Watermark text", &mut s.output.watermark);
-    ui.checkbox(&mut s.output.sharpen, crate::i18n::tr("Sharpen for screen"));
-
-    ui.add_space(8.0);
-    if ui.button(crate::i18n::tr("Export…")).clicked() {
-        export(app, st);
-    }
-
-    heading(ui, "Upload Settings");
-    let sv = &mut st.server;
-    field(ui, "serverName", "Server name", &mut sv.name);
-    field(ui, "host", "Host", &mut sv.host);
-    let mut port = if sv.port == 0 { "22".to_string() } else { sv.port.to_string() };
-    field(ui, "port", "Port", &mut port);
-    sv.port = port.trim().parse().unwrap_or(22);
-    field(ui, "user", "User", &mut sv.user);
-    field(ui, "path", "Server path", &mut sv.path);
-    field(ui, "keyFile", "Private key file (optional)", &mut sv.key_file);
-    ui.label(crate::i18n::tr("Password or key passphrase"));
-    let r = ui.add(egui::TextEdit::singleline(&mut st.password).password(true).desired_width(ui.available_width()));
-    crate::access::label(&r, "Password or key passphrase");
-    ui.horizontal(|ui| {
-        if ui.button(crate::i18n::tr("Save Server")).clicked() {
-            let mut p = json!({"server": st.server});
-            if !st.password.is_empty() {
-                *p.field_mut("password") = json!(st.password);
-            }
-            st.status = match app.session.execute("web.saveServer", &p) {
-                Ok(_) => crate::i18n::tr("Server saved").to_string(),
-                Err(e) => e.to_string(),
-            };
-            refresh_lists(app, st);
+/// One block of the settings column: what it holds is what the column always held.
+fn settings_panel(ui: &mut egui::Ui, app: &mut LccApp, st: &mut WebUi, p: PanelId) {
+    match p {
+        PanelId::WebTemplates => {
+            SHOWN.with(|x| *x.borrow_mut() = Some(st.settings.clone()));
+            crate::web_templates::browser(ui, app);
         }
-        if ui.button(crate::i18n::tr("Upload")).clicked() {
-            upload(app, st);
+        PanelId::WebSite => {
+            let s = &mut st.settings;
+            field(ui, "title", "Site title", &mut s.site.title);
+            field(ui, "collection", "Collection title", &mut s.site.collection_title);
+            field(ui, "description", "Collection description", &mut s.site.description);
+            field(ui, "contact", "Contact info", &mut s.site.contact);
+            field(ui, "link", "Web or mail link", &mut s.site.link);
         }
-    });
-    host_key_row(ui, app, st);
-    if !st.servers.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            for x in st.servers.clone() {
-                if ui.small_button(&x.name).clicked() {
-                    st.server = x;
-                }
-            }
-        });
-    }
+        PanelId::WebPalette => {
+            let s = &mut st.settings;
+            color_row(ui, "Background", &mut s.palette.background);
+            color_row(ui, "Text", &mut s.palette.text);
+            color_row(ui, "Detail text", &mut s.palette.detail_text);
+            color_row(ui, "Cells", &mut s.palette.cell);
+            color_row(ui, "Rollover", &mut s.palette.cell_hover);
+            color_row(ui, "Grid lines", &mut s.palette.border);
+            color_row(ui, "Links", &mut s.palette.accent);
+        }
+        PanelId::WebAppearance => {
+            let s = &mut st.settings;
+            ui.add(egui::Slider::new(&mut s.appearance.columns, 2..=10).text(crate::i18n::tr("Columns")));
+            ui.add(egui::Slider::new(&mut s.appearance.thumb_size, 80..=400).text(crate::i18n::tr("Thumbnail size")));
+            ui.checkbox(&mut s.appearance.cell_numbers, crate::i18n::tr("Show cell numbers"));
+            ui.checkbox(&mut s.appearance.photo_borders, crate::i18n::tr("Photo borders"));
+            ui.add(egui::Slider::new(&mut s.appearance.border_width, 0..=20).text(crate::i18n::tr("Border width")));
+            ui.add(egui::Slider::new(&mut s.appearance.image_page_size, 300..=4096).text(crate::i18n::tr("Image page size")));
+            ui.checkbox(&mut s.appearance.thumb_captions, crate::i18n::tr("Captions under thumbnails"));
+        }
+        PanelId::WebImageInfo => {
+            let s = &mut st.settings;
+            field(ui, "imageTitle", "Title", &mut s.image_info.title);
+            field(ui, "imageCaption", "Caption", &mut s.image_info.caption);
+            ui.label(
+                egui::RichText::new(lcc_webgallery::tokens::KNOWN.iter().map(|k| format!("{{{k}}}")).collect::<Vec<_>>().join(" ")).small().weak(),
+            );
+        }
+        PanelId::WebOutput => {
+            let s = &mut st.settings;
+            ui.add(egui::Slider::new(&mut s.output.large_size, 300..=4096).text(crate::i18n::tr("Large image size")));
+            ui.add(egui::Slider::new(&mut s.output.quality, 1..=100).text(crate::i18n::tr("Quality")));
+            ui.horizontal(|ui| {
+                ui.label(crate::i18n::tr("Metadata"));
+                ui.pick_value(&mut s.output.metadata, MetadataMode::All, crate::i18n::tr("All"));
+                ui.pick_value(&mut s.output.metadata, MetadataMode::CopyrightOnly, crate::i18n::tr("Copyright only"));
+            });
+            field(ui, "watermark", "Watermark text", &mut s.output.watermark);
+            ui.checkbox(&mut s.output.sharpen, crate::i18n::tr("Sharpen for screen"));
 
-    share_section(ui, app, st);
-
-    heading(ui, "Saved Galleries");
-    field(ui, "galleryName", "Name", &mut st.gallery_name);
-    if ui.button(crate::i18n::tr("Save Gallery")).clicked() {
-        let r = app.session.execute("web.saveGallery", &json!({"name": st.gallery_name, "settings": st.settings}));
-        st.status = match r {
-            Ok(_) => crate::i18n::tr("Gallery saved").to_string(),
-            Err(e) => e.to_string(),
-        };
-        refresh_lists(app, st);
-    }
-    for name in st.galleries.clone() {
-        ui.horizontal(|ui| {
-            if ui.small_button(crate::i18n::tr("Load")).clicked()
-                && let Ok(Value::Array(all)) = app.session.execute("web.galleries", &json!({}))
-            {
-                let found = all.iter().find(|g| g["name"] == json!(name)).map(|g| g["settings"].clone());
-                if let Some(g) = found.and_then(|x| GallerySettings::from_json(&x).ok()) {
-                    st.settings = g;
-                    st.gallery_name = name.clone();
-                }
+            ui.add_space(8.0);
+            if ui.button(crate::i18n::tr("Export…")).clicked() {
+                export(app, st);
             }
-            if ui.small_button(crate::i18n::tr("Delete")).clicked() {
-                let _ = app.session.execute("web.deleteGallery", &json!({"name": name}));
+        }
+        PanelId::WebUpload => {
+            let sv = &mut st.server;
+            field(ui, "serverName", "Server name", &mut sv.name);
+            field(ui, "host", "Host", &mut sv.host);
+            let mut port = if sv.port == 0 { "22".to_string() } else { sv.port.to_string() };
+            field(ui, "port", "Port", &mut port);
+            sv.port = port.trim().parse().unwrap_or(22);
+            field(ui, "user", "User", &mut sv.user);
+            field(ui, "path", "Server path", &mut sv.path);
+            field(ui, "keyFile", "Private key file (optional)", &mut sv.key_file);
+            ui.label(crate::i18n::tr("Password or key passphrase"));
+            let r = ui.add(egui::TextEdit::singleline(&mut st.password).password(true).desired_width(ui.available_width()));
+            crate::access::label(&r, "Password or key passphrase");
+            ui.horizontal(|ui| {
+                if ui.button(crate::i18n::tr("Save Server")).clicked() {
+                    let mut p = json!({"server": st.server});
+                    if !st.password.is_empty() {
+                        *p.field_mut("password") = json!(st.password);
+                    }
+                    st.status = match app.session.execute("web.saveServer", &p) {
+                        Ok(_) => crate::i18n::tr("Server saved").to_string(),
+                        Err(e) => e.to_string(),
+                    };
+                    refresh_lists(app, st);
+                }
+                if ui.button(crate::i18n::tr("Upload")).clicked() {
+                    upload(app, st);
+                }
+            });
+            host_key_row(ui, app, st);
+            if !st.servers.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for x in st.servers.clone() {
+                        if ui.small_button(&x.name).clicked() {
+                            st.server = x;
+                        }
+                    }
+                });
+            }
+        }
+        PanelId::WebGalleries => {
+            field(ui, "galleryName", "Name", &mut st.gallery_name);
+            if ui.button(crate::i18n::tr("Save Gallery")).clicked() {
+                let r = app.session.execute("web.saveGallery", &json!({"name": st.gallery_name, "settings": st.settings}));
+                st.status = match r {
+                    Ok(_) => crate::i18n::tr("Gallery saved").to_string(),
+                    Err(e) => e.to_string(),
+                };
                 refresh_lists(app, st);
             }
-            ui.label(&name);
-        });
+            for name in st.galleries.clone() {
+                ui.horizontal(|ui| {
+                    if ui.small_button(crate::i18n::tr("Load")).clicked()
+                        && let Ok(Value::Array(all)) = app.session.execute("web.galleries", &json!({}))
+                    {
+                        let found = all.iter().find(|g| g["name"] == json!(name)).map(|g| g["settings"].clone());
+                        if let Some(g) = found.and_then(|x| GallerySettings::from_json(&x).ok()) {
+                            st.settings = g;
+                            st.gallery_name = name.clone();
+                        }
+                    }
+                    if ui.small_button(crate::i18n::tr("Delete")).clicked() {
+                        let _ = app.session.execute("web.deleteGallery", &json!({"name": name}));
+                        refresh_lists(app, st);
+                    }
+                    ui.label(&name);
+                });
+            }
+        }
+        PanelId::WebShare => share_section(ui, app, st),
+        _ => {}
     }
+}
+
+fn status_line(ui: &mut egui::Ui, st: &WebUi) {
     if !st.status.is_empty() {
-        ui.add_space(8.0);
-        ui.label(egui::RichText::new(&st.status).small());
+        egui::Frame::NONE.inner_margin(egui::Margin { left: 10, right: 10, top: 8, bottom: 4 }).show(ui, |ui| {
+            ui.label(egui::RichText::new(&st.status).small());
+        });
     }
 }
 
@@ -529,7 +543,9 @@ fn start(app: &mut LccApp, id: &str, engine_id: &'static str, p: &Value) -> Resu
             crate::pick::Picked::Unavailable => Err(crate::i18n::tr("No folder dialog here: use web.export {dir}").to_string().into()),
         };
     }
-    let job = lcc_engine::cmd::web::prepare(&mut app.session, engine_id, p).map_err(CommandError::from)?;
+    let mut job = lcc_engine::cmd::web::prepare(&mut app.session, engine_id, p).map_err(CommandError::from)?;
+    // the privacy choices as the library has them as the run starts (FX-243)
+    job.refresh_privacy(&app.session);
     let open_index = (p.get("openInBrowser").and_then(Value::as_bool) == Some(true))
         .then(|| p.get("dir").and_then(Value::as_str).map(|d| std::path::Path::new(d).join("index.html")))
         .flatten();
@@ -650,19 +666,22 @@ fn background_text(r: Result<Value, String>) -> String {
     }
 }
 
-fn result_text(r: Result<Value, String>) -> String {
+pub(crate) fn result_text(r: Result<Value, String>) -> String {
     match r {
-        Ok(v) => match (v.get("url"), v.get("files"), v.get("photos")) {
-            (Some(Value::String(u)), _, _) => crate::i18n::tr_format!("{n} photos shared: {u}", n = v.field("uploaded"), u = u),
-            (_, Some(f), Some(p)) => crate::i18n::tr_format!("{p} photos, {f} files", p = p, f = f),
-            _ => v.to_string(),
-        },
+        Ok(v) => {
+            let text = match (v.get("url"), v.get("files"), v.get("photos")) {
+                (Some(Value::String(u)), _, _) => crate::i18n::tr_format!("{n} photos shared: {u}", n = v.field("uploaded"), u = u),
+                (_, Some(f), Some(p)) => crate::i18n::tr_format!("{p} photos, {f} files", p = p, f = f),
+                _ => v.to_string(),
+            };
+            // what an image's render left out without failing
+            text + &crate::export_task::warnings_note(&lcc_engine::export_warnings::warnings_of(&v))
+        }
         Err(e) => e,
     }
 }
 
 fn share_section(ui: &mut egui::Ui, app: &mut LccApp, st: &mut WebUi) {
-    heading(ui, "Share via Immich");
     field(ui, "shareAccount", "Account (blank: the connected one)", &mut st.share_account);
     field(ui, "shareAlbum", "Album name (blank: the collection title)", &mut st.share_album);
     ui.spacing_mut().slider_width = 90.0;
@@ -694,6 +713,16 @@ fn share_section(ui: &mut egui::Ui, app: &mut LccApp, st: &mut WebUi) {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use serde_json::json;
+
+    /// What the gallery's renders left out is on the notice after an export, upload or share.
+    #[test]
+    fn a_result_with_warnings_says_so() {
+        let clean = super::result_text(Ok(json!({"files": 3, "photos": 1})));
+        let warned = super::result_text(Ok(json!({"files": 3, "photos": 1, "warnings": ["a.jpg: left out", "b.jpg: left out"]})));
+        assert_eq!(warned, format!("{clean} · 2 warnings: a.jpg: left out"));
+        let shared = super::result_text(Ok(json!({"url": "https://h/s", "uploaded": 1, "warnings": ["a.jpg: left out"]})));
+        assert!(shared.ends_with(" · 1 warning: a.jpg: left out"), "{shared}");
+    }
 
     use crate::LccApp;
     use crate::headless::Headless;

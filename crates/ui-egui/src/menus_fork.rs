@@ -29,7 +29,7 @@ pub(super) fn commands() -> impl Iterator<Item = &'static UiCommand> {
         .chain(PUBLISH_COMMANDS)
         .chain(WINDOW_COMMANDS)
         .chain(crate::tool_profiles::COMMANDS)
-        .chain(crate::quick_bar::COMMANDS)
+        .chain(crate::overlay_commands::COMMANDS)
         .chain(crate::help_link::COMMANDS)
         .chain(crate::onboarding::COMMANDS)
         .chain(crate::video_ui::COMMANDS)
@@ -151,7 +151,7 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
     if let Some(r) = crate::libtools::run(app, id, p) {
         return Some(r);
     }
-    if let Some(r) = crate::quick_bar::run(app, id, p) {
+    if let Some(r) = crate::overlay_commands::run(app, id, p) {
         return Some(r);
     }
     if let Some(r) = crate::help_link::run(app, id, p) {
@@ -238,6 +238,9 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
             let Some(z) = app.ui.choose_zoom_level(level) else {
                 return Some(Err(format!("view.zoomLevel: unknown level `{level}` ({LEVELS})")));
             };
+            if z == crate::state::Zoom::Fit {
+                app.crop_hold = None;
+            }
             app.ui.zoom = z;
             app.ui.zoom_anim = true;
             Ok(json!({"zoom": z}))

@@ -613,6 +613,23 @@ impl LightTheme {
     }
 }
 
+/// What the Export popup keeps between openings.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExportPopupMemory {
+    /// The loaded preset (empty: none loaded).
+    pub loaded: String,
+    /// Whether "Last export" is what was loaded.
+    pub last: bool,
+    /// The presets ticked to run together.
+    pub ticked: Vec<String>,
+    /// Whether a preset saved from the popup keeps its folder.
+    pub remember_folder: bool,
+    /// The settings on screen as `app.export` params, with `dir`; opens the popup again as it was left.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<serde_json::Value>,
+}
+
 /// App-level preferences (Settings dialog). They belong to the app, not a library, and are
 /// saved with the UI state in the app's config folder (`ui.json`, key `settings`); library
 /// preferences (import defaults, XMP, cache size) live in the library's `prefs.json`.
@@ -643,6 +660,9 @@ pub struct AppSettings {
     /// Ask before photos dropped on a Folders row move there on disk (the dialog's "Don't ask
     /// again" turns it off).
     pub ask_before_move: bool,
+    /// The Export popup as it was left: the loaded preset, the ticked ones and the settings
+    /// on screen, so it opens again "like you never left", also after Cancel or a restart.
+    pub export_popup: ExportPopupMemory,
     /// A click on the dimmed backdrop around a dialog closes it, like Esc (off: a stray click
     /// never throws away a dialog's choices).
     pub close_dialogs_outside: bool,
@@ -719,6 +739,9 @@ pub struct AppSettings {
     /// drawn at, up to the photo's own pixels and [`LOUPE_EDGE_CEILING`]). Not the old
     /// `previewEdge` key: its 2560 px default was the soft-image bug (issue #323).
     pub preview_limit: u32,
+    /// Settings ▸ Interface: what a drag inside the crop box moves.
+    #[serde(deserialize_with = "lenient")]
+    pub crop_drag_moves: CropDragMoves,
     /// Keep settled rendering quality during adjustments instead of adaptive drafts.
     pub high_quality_adjustment_previews: bool,
     /// Zoomed HDR views keep their last few windows in GPU memory, so panning back or zooming in
@@ -995,6 +1018,7 @@ impl Default for AppSettings {
             startup_view: StartupView::Last,
             confirm_delete: true,
             ask_before_move: true,
+            export_popup: ExportPopupMemory::default(),
             close_dialogs_outside: false,
             close_window_quits: false,
             external_control: false,
@@ -1017,6 +1041,7 @@ impl Default for AppSettings {
             accept_background_clicks: default_accept_background_clicks(),
             hdr_display: true,
             preview_limit: 0,
+            crop_drag_moves: CropDragMoves::default(),
             high_quality_adjustment_previews: false,
             hdr_zoom_cache: true,
             messages: crate::toast::MessageSettings::default(),
@@ -1572,6 +1597,16 @@ pub const CROP_MASK_OPACITY_LEVELS: [u8; 6] = [0, 20, 50, 60, 80, 100];
 /// The strength a fresh settings file starts with (close to the former fixed alpha of 150).
 pub const DEFAULT_CROP_MASK_OPACITY: u8 = 60;
 
+/// What a drag inside the crop box moves: the photo under a still box (as in Lightroom, the default),
+/// or the box over a still photo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CropDragMoves {
+    #[default]
+    Photo,
+    Box,
+}
+
 /// The mask colour alpha (0..=255) for a strength in percent; anything above 100 counts as 100.
 pub fn crop_mask_alpha(percent: u8) -> u8 {
     (u16::from(percent.min(100)) * 255 / 100) as u8
@@ -1643,6 +1678,9 @@ pub struct UiState {
     /// The library view the Library tab goes back to when the Import tab browsed a folder.
     #[serde(skip)]
     pub library_source: Option<lcc_engine::LibrarySource>,
+    /// The sources shown together with [`Self::library_source`] (its first), when there were several.
+    #[serde(skip)]
+    pub library_union: Vec<lcc_engine::UnionMember>,
     /// The view showed a browsed folder last frame ([`crate::import_tab::keep_in_step`]).
     #[serde(skip)]
     pub import_was_browsing: bool,
@@ -2423,6 +2461,9 @@ pub struct UiState {
     pub status_refusal: (String, u64),
     #[serde(skip)]
     pub dialog: Option<Dialog>,
+    /// A naming box holds something the library's preferences file doesn't have yet.
+    #[serde(skip)]
+    pub naming_dirty: bool,
     /// A Settings section to bring into view once (`app.settings {section}`), e.g. `lensProfiles`.
     #[serde(skip)]
     pub settings_section: Option<String>,
@@ -2496,8 +2537,12 @@ impl Dialog {
     }
     /// A fresh face-maintenance dialog scoped to the user's current selection, album, or folder when possible.
     pub fn face_maintenance(s: &lcc_engine::Session) -> Dialog {
+        // several sources shown: the view's photos (no one album or folder is the view)
+        let several = s.union().is_some();
         let scope = if !s.selected().is_empty() {
             "selected"
+        } else if several {
+            "visible"
         } else {
             match s.source {
                 lcc_engine::LibrarySource::Album(_) => "album",
@@ -2506,6 +2551,7 @@ impl Dialog {
             }
         };
         let (folders, album_ids) = match s.source {
+            _ if several => (String::new(), Vec::new()),
             lcc_engine::LibrarySource::Folder => (s.browse.as_ref().map(|b| b.path.clone()).unwrap_or_default(), Vec::new()),
             lcc_engine::LibrarySource::LibraryFolder => (s.library_folder.clone().unwrap_or_default(), Vec::new()),
             lcc_engine::LibrarySource::Album(album) => (String::new(), vec![album.0]),
@@ -3358,6 +3404,7 @@ impl Default for UiState {
             modern: crate::modern::ModernUi::default(),
             tab: Default::default(),
             library_source: None,
+            library_union: Vec::new(),
             import_was_browsing: false,
             import_develop: false,
             import_shelved_filter: false,
@@ -3625,6 +3672,7 @@ impl Default for UiState {
             status: String::new(),
             status_refusal: (String::new(), 0),
             dialog: None,
+            naming_dirty: false,
             settings_section: None,
             whats_new_opens: 0,
             lens_pick_make: None,

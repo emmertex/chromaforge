@@ -3324,7 +3324,7 @@ fn heic_imports_as_a_normal_photo_or_says_why_not() {
         let d = lcc_codecs::decode(png, Default::default()).unwrap();
         d.image.data.iter().map(|p| p[1]).sum::<f32>() / d.image.data.len() as f32
     };
-    assert!(mean(&brighter.bytes) > mean(&plain.bytes) * 1.3, "exposure +1 brightens the HEIC");
+    assert!(mean(&brighter.contents().unwrap()) > mean(&plain.contents().unwrap()) * 1.3, "exposure +1 brightens the HEIC");
     let _ = std::fs::remove_dir_all(&src);
 }
 

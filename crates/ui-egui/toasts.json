@@ -253,6 +253,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/edit_in.rs::say_warnings::Toast::new::<text>",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/edit_in.rs::after_command::Toast::new::Couldn't open the editor: {e}",
    "class": "failure"
   },
@@ -278,6 +282,30 @@
   },
   {
    "key": "crates/ui-egui/src/edit_in.rs::run_preset::toast_error::<e.clone()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::say::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::say::toast::Saved export preset “{}”",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::save_new::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::update_preset::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::start::toast::Saved export preset “{}”",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::start::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -796,13 +824,19 @@
    "class": "guidance"
   },
   {
-   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast::Removed {what} from {name}",
+   "key": "crates/ui-egui/src/menus.rs::toast_removed::toast::Removed {what} from {name}",
    "class": "result",
    "note": "album.removePhotos: check whether the pill reports an album change"
   },
   {
+   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast_error::<why>",
+   "class": "failure",
+   "note": "the sources shown refuse the key (source_rules: a collection among other kinds of source): the first refusing source's reason"
+  },
+  {
    "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast_error::<e>",
-   "class": "failure"
+   "class": "failure",
+   "note": "album.removePhotos failed on the collections shown"
   },
   {
    "key": "crates/ui-egui/src/menus.rs::ask_delete_rejected::toast::No rejected photos here",
@@ -821,11 +855,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/menus.rs::edit_in_inner::toast::{name} opened for editing; it is stacked with the original",
-   "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/menus.rs::edit_in_inner::toast::{n} photos opened for editing; each is stacked with its original",
+   "key": "crates/ui-egui/src/menus.rs::edit_in_inner::toast::<edit_external_notice(&paths, &lcc_engine::export_warnings::w>",
    "class": "result"
   },
   {
@@ -913,8 +943,32 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/modern_sources.rs::picker::report::<result>",
+   "key": "crates/ui-egui/src/source_pick.rs::clicked::report::<result>",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/naming_box.rs::remember::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/naming_box.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/naming_box.rs::show::toast::Saved naming preset “{}”",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/naming_box.rs::show::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/naming_box.rs::show::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/source_pick.rs::clicked::toast::“{}” can't be shown with other sources: it is shown alone",
+   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/notes_view.rs::open_link::toast_error::<e>",
@@ -2501,10 +2555,6 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/quick_bar.rs::show::toast_error::<e>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/recheck.rs::tick::toast::1 raw can now be developed from its raw data",
    "class": "result"
   },
@@ -2611,11 +2661,11 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/slideshow_ui.rs::left_column::toast_error::<e>",
+   "key": "crates/ui-egui/src/slideshow_ui.rs::templates_panel::toast_error::<e>",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/slideshow_ui.rs::left_column::toast_error::<e>#2",
+   "key": "crates/ui-egui/src/slideshow_ui.rs::saved_panel::toast_error::<e>",
    "class": "failure"
   },
   {

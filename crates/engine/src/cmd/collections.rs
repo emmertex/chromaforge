@@ -172,7 +172,14 @@ impl Importer<'_> {
         let mut album = Album { parent, ..Album::new(id, name) };
         match d.kind.as_str() {
             "set" => album.folder = true,
-            "smart" => album.smart = Some(Box::new(d.rules.clone().ok_or_else(|| format!("“{name}”: a smart collection without rules"))?)),
+            "smart" => {
+                let rules = d.rules.clone().ok_or_else(|| format!("“{name}”: a smart collection without rules"))?;
+                // the sources of a view of several are the view's, never a rule's
+                if !rules.any_of.is_empty() {
+                    return Err(format!("“{name}”: a smart collection's rules can't hold anyOf"));
+                }
+                album.smart = Some(Box::new(rules));
+            }
             _ => {
                 for r in d.photos.iter().take(MAX_PHOTOS) {
                     match self.find(r) {

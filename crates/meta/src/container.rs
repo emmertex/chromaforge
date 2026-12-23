@@ -23,6 +23,10 @@ use lcc_tiff::{Tiff, tags};
 pub struct Embedded {
     /// TIFF-structured Exif block (without the `Exif\0\0` prefix).
     pub exif: Option<Vec<u8>>,
+    /// Every further Exif block the container holds beyond [`Embedded::exif`], in file order (a JPEG's second `Exif`
+    /// APP1, an earlier `eXIf` chunk of a PNG or `EXIF` chunk of a WebP, which keep the last). The standards allow one
+    /// block; a file that holds two states what it states in both, which the check of every position reads.
+    pub exif_extra: Vec<Vec<u8>>,
     /// XMP packet (the main one; extended XMP is appended by [`Embedded::xmp_extended`]).
     pub xmp: Option<String>,
     /// Extended XMP (JPEG only), reassembled.
@@ -39,40 +43,73 @@ pub fn embedded(bytes: &[u8]) -> Embedded {
     if bytes.starts_with(b"8BPS") {
         return crate::psd::embedded(bytes);
     }
+    match locate(bytes) {
+        Located::Found(e) => e,
+        Located::NoExif | Located::Unreadable => Embedded::default(),
+    }
+}
+
+/// What the container sniffer made of a file ([`locate`]).
+enum Located {
+    /// The container is one this code reads: its blocks (none when it holds none).
+    Found(Embedded),
+    /// A type that cannot carry Exif or XMP at all (GIF, BMP and the like), or nothing.
+    NoExif,
+    /// A container that could hold Exif or XMP this code can't read: a TIFF-based raw that doesn't parse, a Fujifilm RAF
+    /// or Minolta MRW whose embedded block is not where it says, a Canon CR3 whose Exif blocks don't merge, or a type
+    /// it doesn't know.
+    Unreadable,
+}
+
+/// The one container sniff: which file type `bytes` is, and its blocks. [`embedded`] and [`try_positions_embedded`] both
+/// read it, so a file type is recognised in one place and what a reader gives up on is said once.
+fn locate(bytes: &[u8]) -> Located {
+    if bytes.is_empty() {
+        return Located::NoExif;
+    }
     if bytes.starts_with(b"FUJIFILMCCD-RAW") {
         // Fujifilm RAF: metadata lives in the embedded JPEG whose (offset, length) are big-endian u32s at byte 84
         let be = |i: usize| bytes.get(i..i + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]) as usize);
         return match (be(84), be(88)) {
-            (Some(o), Some(l)) if o > 0 => bytes.get(o..o.saturating_add(l).min(bytes.len())).map(jpeg_segments).unwrap_or_default(),
-            _ => Embedded::default(),
+            (Some(o), Some(l)) if o > 0 => match bytes.get(o..o.saturating_add(l).min(bytes.len())) {
+                Some(jpeg) if jpeg.starts_with(&[0xff, 0xd8]) => Located::Found(jpeg_segments(jpeg)),
+                _ => Located::Unreadable,
+            },
+            _ => Located::Unreadable,
         };
     }
     if let Some(m) = crate::mrw::parse(bytes) {
         // Minolta MRW: the `TTW` block is a complete TIFF with the Exif data
-        return m
-            .block(b"TTW")
-            .filter(|t| Tiff::parse(t).is_ok())
-            .map(|t| Embedded { exif: Some(t.to_vec()), ..Default::default() })
-            .unwrap_or_default();
+        return match m.block(b"TTW").filter(|t| Tiff::parse(t).is_ok()) {
+            Some(t) => Located::Found(Embedded { exif: Some(t.to_vec()), ..Default::default() }),
+            None => Located::Unreadable,
+        };
     }
     if let Some(c) = crate::cr3::parse_cr3(bytes) {
-        return Embedded { exif: crate::cr3::merged_exif(&c), xmp: c.xmp.map(|b| String::from_utf8_lossy(b).into_owned()), ..Default::default() };
+        let exif = crate::cr3::merged_exif(&c);
+        // (a file with no Canon metadata box has no Exif to read; one whose blocks are there and don't read has: the
+        // merge leaves out a damaged GPS block, or all of them, without a word)
+        let damaged = [0, 1, 3].into_iter().any(|slot| c.cmt.get(slot).copied().flatten().is_some_and(|b| Tiff::parse(b).is_err()));
+        if damaged || (exif.is_none() && c.cmt.iter().any(Option::is_some)) {
+            return Located::Unreadable;
+        }
+        return Located::Found(Embedded { exif, xmp: c.xmp.map(|b| String::from_utf8_lossy(b).into_owned()), ..Default::default() });
     }
     if let Some(e) = crate::heif::embedded(bytes) {
-        return e;
+        return Located::Found(e);
     }
     if crate::jxl::is_jxl_container(bytes) {
-        return crate::jxl::metadata(bytes);
+        return Located::Found(crate::jxl::metadata(bytes));
     }
     if bytes.starts_with(&[0xff, 0xd8]) {
-        jpeg_segments(bytes)
+        Located::Found(jpeg_segments(bytes))
     } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        png_chunks(bytes)
+        Located::Found(png_chunks(bytes))
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        webp_chunks(bytes)
+        Located::Found(webp_chunks(bytes))
     } else if let Ok(t) = Tiff::parse(bytes) {
-        let ifd0 = &t.ifds[0];
-        Embedded {
+        let Some(ifd0) = t.ifds.first() else { return Located::Unreadable };
+        Located::Found(Embedded {
             exif: Some(bytes.to_vec()),
             xmp: ifd0.bytes(tags::XMP).map(|b| String::from_utf8_lossy(b).into_owned()),
             xmp_extended: None,
@@ -81,10 +118,42 @@ pub fn embedded(bytes: &[u8]) -> Embedded {
                 lcc_tiff::Value::Byte(b) | lcc_tiff::Value::Undefined(b) => b.clone(),
                 other => lcc_tiff::writer::encode(t.order, other),
             }),
-            chunk_walk_incomplete: false,
-        }
+            ..Default::default()
+        })
+    } else if cannot_carry_exif(bytes) {
+        Located::NoExif
     } else {
-        Embedded::default()
+        Located::Unreadable
+    }
+}
+
+/// Whether `bytes` are an image type that has no place for Exif or XMP: a GIF, a Windows bitmap, a QOI picture, a
+/// Netpbm file. (A file that is none of these and that this code does not read could carry a position: [`Located::Unreadable`].)
+fn cannot_carry_exif(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || bytes.starts_with(b"qoif")
+        // a bitmap's file header: `BM`, its own size, two reserved words that are zero
+        || (bytes.starts_with(b"BM") && bytes.get(6..10) == Some(&[0, 0, 0, 0]))
+        // Netpbm: `P1`..`P7` then white space
+        || (bytes.first() == Some(&b'P') && bytes.get(1).is_some_and(|d| (b'1'..=b'7').contains(d)) && bytes.get(2).is_some_and(u8::is_ascii_whitespace))
+}
+
+/// The error of [`try_positions_embedded`]: the file could hold a position this code can't read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Unlocatable;
+
+/// The blocks of `bytes` for the check of every position a file states ([`crate::stated_positions`]): as
+/// [`try_embedded`], and an error for a container that could hold Exif or XMP that [`embedded`] gave up on (it yields
+/// nothing for those). A type that cannot carry Exif at all answers no blocks.
+pub(crate) fn try_positions_embedded(bytes: &[u8]) -> Result<Embedded, Unlocatable> {
+    if bytes.starts_with(b"8BPS") {
+        return crate::psd::parse(bytes).ok_or(Unlocatable);
+    }
+    match locate(bytes) {
+        Located::Found(e) => Ok(e),
+        Located::NoExif => Ok(Embedded::default()),
+        Located::Unreadable => Err(Unlocatable),
     }
 }
 
@@ -146,7 +215,11 @@ fn jpeg_segments_inner(b: &[u8], collect_all_xmp: bool) -> (Embedded, Vec<String
         let end = declared_end.min(b.len());
         let Some(payload) = b.get(start..end) else { break };
         match marker {
-            0xe1 if payload.starts_with(b"Exif\0") && out.exif.is_none() => out.exif = Some(payload.get(6..).unwrap_or(&[]).to_vec()),
+            0xe1 if payload.starts_with(b"Exif\0") => {
+                let block = payload.get(6..).unwrap_or(&[]).to_vec();
+                // (the first is the file's Exif; a second block is kept for the readers of every position)
+                if out.exif.is_none() { out.exif = Some(block) } else { out.exif_extra.push(block) }
+            }
             0xe1 if payload.starts_with(XMP_SIG) && out.xmp.is_none() => {
                 let packet = String::from_utf8_lossy(payload.get(XMP_SIG.len()..).unwrap_or(&[])).into_owned();
                 if collect_all_xmp {
@@ -235,7 +308,7 @@ const MAX_EXTENDED_XMP: u32 = 64 << 20;
 
 /// The GUID the main XMP packet names in `xmpNote:HasExtendedXMP` (32 upper-case hex digits, the
 /// MD5 of the extended packet), as an attribute or an element. `None` when it names none.
-fn extended_guid(xmp: &str) -> Option<[u8; 32]> {
+pub(crate) fn extended_guid(xmp: &str) -> Option<[u8; 32]> {
     let at = xmp.find("HasExtendedXMP")?;
     let rest = xmp.get(at..)?.get("HasExtendedXMP".len()..)?;
     let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '=' | '"' | '\'' | '>'));
@@ -325,7 +398,7 @@ pub fn png_chunks(b: &[u8]) -> Embedded {
             break;
         };
         match typ {
-            b"eXIf" => out.exif = Some(crate::strip_exif_header(data).to_vec()),
+            b"eXIf" => out.exif_extra.extend(out.exif.replace(crate::strip_exif_header(data).to_vec())),
             b"iTXt" if data.starts_with(b"XML:com.adobe.xmp\0") => {
                 // keyword\0 compression-flag compression-method language\0 translated\0 text
                 let rest = &data[18..];
@@ -411,7 +484,7 @@ pub fn webp_chunks(b: &[u8]) -> Embedded {
             break;
         };
         match id {
-            b"EXIF" => out.exif = Some(crate::strip_exif_header(data).to_vec()),
+            b"EXIF" => out.exif_extra.extend(out.exif.replace(crate::strip_exif_header(data).to_vec())),
             b"XMP " => out.xmp = Some(String::from_utf8_lossy(data).into_owned()),
             b"ICCP" => out.icc = Some(data.to_vec()),
             _ => {}

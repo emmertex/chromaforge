@@ -74,6 +74,7 @@ pub mod email_photo;
 mod enhance_pump;
 pub mod enhance_ui;
 pub mod export_module;
+pub mod export_popup;
 mod export_preview;
 pub mod export_task;
 pub mod eye_strip;
@@ -124,10 +125,12 @@ mod modern_sources;
 mod modern_swipe;
 pub mod module;
 pub mod motion;
+pub mod naming_box;
 mod notes_view;
 pub mod notifications;
 pub mod onboarding;
 pub mod overlay;
+pub mod overlay_commands;
 pub mod panel_widths;
 pub mod panels;
 pub mod pick;
@@ -139,7 +142,6 @@ pub mod preset_order;
 pub mod print_ui;
 pub mod progress;
 mod quality_scan;
-pub mod quick_bar;
 pub mod rating;
 pub mod read_originals;
 pub mod recheck;
@@ -160,6 +162,7 @@ pub mod slideshow_show;
 pub mod slideshow_ui;
 pub mod soft_keyboard;
 pub mod softpaint;
+mod source_pick;
 pub mod space_hand;
 pub mod speed_edit;
 pub mod stack;
@@ -265,6 +268,8 @@ mod tests_crop_frame;
 #[cfg(test)]
 mod tests_crop_lock_kept;
 #[cfg(test)]
+mod tests_crop_move_box;
+#[cfg(test)]
 mod tests_crop_open_picture;
 #[cfg(test)]
 mod tests_crop_rotate;
@@ -319,7 +324,15 @@ mod tests_esc_in_fields;
 #[cfg(test)]
 mod tests_export_custom_metadata;
 #[cfg(test)]
+mod tests_export_popup;
+#[cfg(test)]
 mod tests_export_preview;
+#[cfg(test)]
+mod tests_export_preview_screen;
+#[cfg(test)]
+mod tests_extend_keys;
+#[cfg(test)]
+mod tests_eye_blink;
 #[cfg(test)]
 mod tests_film_strip;
 #[cfg(test)]
@@ -336,6 +349,8 @@ mod tests_folder_add;
 mod tests_folder_drop;
 #[cfg(test)]
 mod tests_folder_poll;
+#[cfg(test)]
+mod tests_footer_switches;
 #[cfg(test)]
 mod tests_footer_tooltips;
 #[cfg(test)]
@@ -495,6 +510,8 @@ mod tests_overlay_on;
 #[cfg(test)]
 mod tests_panel_keys;
 #[cfg(test)]
+mod tests_panel_order;
+#[cfg(test)]
 mod tests_panel_restore;
 #[cfg(test)]
 mod tests_panel_widths;
@@ -538,8 +555,6 @@ mod tests_profiles_layout;
 mod tests_progress;
 #[cfg(test)]
 mod tests_quality_scan_ui;
-#[cfg(test)]
-mod tests_quick_bar;
 #[cfg(test)]
 mod tests_quit_unsaved;
 #[cfg(test)]
@@ -585,6 +600,8 @@ mod tests_settings_tab_row;
 #[cfg(test)]
 mod tests_settings_window;
 #[cfg(test)]
+mod tests_side_column_panels;
+#[cfg(test)]
 mod tests_slider_drag;
 #[cfg(test)]
 mod tests_slider_reset;
@@ -592,6 +609,10 @@ mod tests_slider_reset;
 mod tests_slideshow_show;
 #[cfg(test)]
 mod tests_solo_sections;
+#[cfg(test)]
+mod tests_source_rules_ui;
+#[cfg(test)]
+mod tests_source_union_ui;
 #[cfg(test)]
 mod tests_space_hand;
 #[cfg(test)]
@@ -1369,6 +1390,8 @@ pub struct LccApp {
     pub gesture: Option<panels::detail::Gesture>,
     /// The crop tool's view held still while the crop is dragged, rotated or straightened (issue #60).
     pub crop_layout: Option<panels::detail::CropLayout>,
+    /// Where the crop tool holds the photo with the crop box mode.
+    pub crop_hold: Option<panels::detail::CropHold>,
     /// Space is held over a tool on the photo: the view's hand has the pointer ([`space_hand`]).
     pub space_hand: Option<space_hand::SpaceHand>,
     /// A speed-edit key is held in Develop: a drag or scroll on the photo moves its slider ([`speed_edit`]).
@@ -1418,8 +1441,8 @@ pub struct LccApp {
     pub(crate) hq_drag: region::HqDrag,
     /// The eye focus strip's results and crops (`view.eyeFocus`).
     pub(crate) eye_strip: eye_strip::EyeStrip,
-    /// The quick settings bar in the module bar (`quick_bar`): its fade and the entry it flashes.
-    pub(crate) quick_bar: quick_bar::QuickBar,
+    /// The footer switch that blinks (the Eye Focus switch after the strip's ✕ hides the strip).
+    pub(crate) footer_flash: panels::footer_table::Flash,
     /// Where the activity stack ended last frame (None: not shown), so overlays under it keep clear.
     pub(crate) activity_bottom: Option<f32>,
     /// The eye job key of the photo the strip shows (for `ui.inspect`).
@@ -1890,6 +1913,7 @@ impl LccApp {
             widgets: vec![],
             gesture: None,
             crop_layout: None,
+            crop_hold: None,
             space_hand: None,
             speed_edit: None,
             brush_live: None,
@@ -1912,7 +1936,7 @@ impl LccApp {
             still_refine: Default::default(),
             hq_drag: Default::default(),
             eye_strip: Default::default(),
-            quick_bar: Default::default(),
+            footer_flash: Default::default(),
             activity_bottom: None,
             eye_key: None,
             whole_since: None,
@@ -3314,6 +3338,10 @@ impl LccApp {
         // the Export screen's preview (its renders, its HDR texture) goes with the screen
         if !matches!(self.ui.dialog, Some(state::Dialog::Export { .. })) {
             export_preview::forget(self, ctx);
+        }
+        // a session saved on the Export module opens on Library in the new look, where Export is a popup
+        if self.ui.module == module::ModuleId::Export && self.compact() {
+            let _ = self.run("module.library", serde_json::json!({}));
         }
         self.lap(&mut lap, "logic.display");
         self.logic_inner(ctx);

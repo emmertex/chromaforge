@@ -669,8 +669,10 @@ fn shift_arrows_extend_the_grid_selection() {
     select(&mut h, middle);
     view(&mut h, json!({ "view": "detail" }));
     press(&mut h, "Right", &["shift"]);
-    assert_eq!(h.app.session.selection.ids, vec![middle], "the loupe has no grid extension key");
+    assert_eq!(h.app.session.selection.ids, vec![middle, next], "the loupe extends by one photo too");
+    assert_eq!(h.app.session.active(), Some(next), "the added photo becomes active there as well");
 
+    select(&mut h, middle);
     view(&mut h, json!({ "view": "photoGrid" }));
     h.app.run("app.setShortcut", json!({"id": "view.survey", "shortcut": "Shift+Right"})).unwrap();
     press(&mut h, "Right", &["shift"]);
@@ -743,7 +745,10 @@ fn shift_up_down_extend_the_grid_selection_by_a_row() {
     select(&mut h, middle);
     view(&mut h, json!({ "view": "detail" }));
     press(&mut h, "Down", &["shift"]);
-    assert_eq!(h.app.session.selection.ids, vec![middle], "the loupe has no grid extension key");
+    assert_eq!(h.app.session.active(), Some(reached), "the loupe extends by the row of the grid last laid out, as the grid did");
+    let mut got = h.app.session.selection.ids.clone();
+    got.sort_by_key(|p| p.0);
+    assert_eq!(got, want, "and selects the same photos as the grid did");
 }
 
 #[test]
