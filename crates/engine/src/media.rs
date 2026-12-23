@@ -537,6 +537,69 @@ impl Proxy {
     }
 }
 
+/// What backed a render of a photo, down to the file: which stand-in ([`StandIn`]) and which version of its file
+/// ([`crate::files::file_version`]; 0 for the photo's own file, and for a stand-in whose file's version is not known
+/// yet). A kept picture is stored under it ([`KeyTerms::stand_in`] and [`KeyTerms::stand_in_file`]), so a picture made
+/// from a thumbnail is not served for what the smart preview makes, nor for what a thumbnail sent again over it makes.
+/// The one pair the prediction, the memo of what renders reported, the decoded source and the key written under all
+/// hold, so no two of them can name the file in two ways.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Backing {
+    pub stand_in: StandIn,
+    pub version: u64,
+}
+
+impl Backing {
+    /// The photo's own file.
+    pub const OWN: Backing = Backing { stand_in: StandIn::Own, version: 0 };
+
+    /// `stand_in` at `version` of its file. The photo's own file has no version (it is the file the photo is, whatever
+    /// its content: [`pixels_key`] names that).
+    pub const fn of(stand_in: StandIn, version: u64) -> Self {
+        match stand_in {
+            StandIn::Own => Self::OWN,
+            _ => Backing { stand_in, version },
+        }
+    }
+
+    /// `stand_in` with its file's version not known.
+    pub const fn unversioned(stand_in: StandIn) -> Self {
+        Self::of(stand_in, 0)
+    }
+}
+
+/// What a render turned out to be made from and under when it ran, as against what the job that ran it was built
+/// expecting: the file that backed it ([`Backing`]), the AI models installed while it ran, the denoised picture it took.
+/// A job is built, waits, and runs: a model installed, replaced or removed, a better file that arrived or a denoised
+/// picture that was redone in between would put the picture it makes under a key of the state it was built in, which a
+/// later request in that state would be served. What a picture is kept under is made from this ([`KeptKey::for_made`]),
+/// by [`RenderJob::made_by`] where the render runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Made {
+    pub backing: Backing,
+    /// [`lcc_pipeline::auto_mask::models_identity`] when the render began, for a render whose masks use an automatic
+    /// selection (`None`: it uses none, or this is not known: the job's own).
+    models: Option<u64>,
+    /// [`lcc_pipeline::auto_mask::model_generation`] before the models' identity was read: a render during which it moved
+    /// may have used either model, and is kept under neither ([`Self::keepable`]).
+    generation: Option<u64>,
+    /// The denoise term of the picture the render took, when the source says which it is (`None`: the job's own).
+    denoise: Option<u64>,
+}
+
+impl Made {
+    /// A render backed by `backing`, with nothing else known of what it ran under: the job's own terms stand for them.
+    pub const fn of(backing: Backing) -> Self {
+        Made { backing, models: None, generation: None, denoise: None }
+    }
+
+    /// Whether what a render made is to be kept: not when the AI models changed while it ran (it may have used the
+    /// one that was removed or the one that came, and either key would name the other's picture).
+    pub(crate) fn keepable(&self) -> bool {
+        self.generation.is_none_or(|before| before == lcc_pipeline::auto_mask::model_generation())
+    }
+}
+
 /// What a prediction of a photo's stand-in was made on: the photo's file (its [`photo_source_key`]), the last arrival of a
 /// file of it from another device ([`MediaCache::arrival`]), and what was known of its original (there, missing, or not
 /// asked yet). A stand-in a render reported ([`StandInMemo`]) is believed only while all three are as they were, so a
@@ -564,32 +627,51 @@ pub(crate) const MEMO_PHOTOS: usize = 65_536;
 /// say ([`MediaCache::prediction`]): an original that is there and does not decode (a raw this build cannot read, a file
 /// cut short) is stood in for by its smart preview though nothing says it is missing; a decoded source held in memory
 /// from the original still backs a render of a photo found offline since; a thumbnail kept in a folder the worker finds
-/// and the cache does not know. A prediction made from the files alone is wrong for each of them again at every request;
-/// one made from the last render's report is right from the second. Only in memory and only per photo: it is bounded
-/// (a full one starts again, which costs each photo one render), is dropped with the photo's decoded sources
-/// ([`MediaCache::forget`]), and an entry whose [`Basis`] no longer holds is never used, so a stale one cannot serve a
-/// wrong picture. Shared with the jobs, which report from their worker threads.
+/// and the cache does not know; and, for any stand-in, which version of its file it was (which the files known to be there
+/// cannot say without reading it). A prediction made from the files alone is wrong for each of them again at every
+/// request; one made from the last render's report is right from the second. Only in memory and only per photo: it is
+/// bounded (a full one starts again, which costs each photo one render), is dropped with the photo's decoded sources
+/// ([`MediaCache::forget`]), and an entry is believed only while what it was made on still holds (its [`Basis`], and the
+/// answer the files gave then), so a stale one cannot serve a wrong picture. Shared with the jobs, which report from their
+/// worker threads.
 #[derive(Default)]
 pub(crate) struct StandInMemo {
-    learned: std::sync::Mutex<HashMap<PhotoId, (Basis, StandIn)>>,
+    learned: std::sync::Mutex<HashMap<PhotoId, Learned>>,
+}
+
+/// What the last render of a photo reported, and what it was held against.
+#[derive(Clone, Copy)]
+struct Learned {
+    basis: Basis,
+    /// What the files known to be there said when the render's job was built.
+    guessed: Backing,
+    /// What the render was made from.
+    actual: Backing,
 }
 
 impl StandInMemo {
-    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<PhotoId, (Basis, StandIn)>> {
+    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<PhotoId, Learned>> {
         self.learned.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// What the last render of photo `id` reported, if it was made on `basis`.
+    /// What the last render of photo `id` reported, if it was made on `basis` and the files said `guessed` then as now.
     // (the browser build predicts no stand-in: nothing there asks)
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    pub(crate) fn recall(&self, id: PhotoId, basis: Basis) -> Option<StandIn> {
-        self.held().get(&id).filter(|(was, _)| *was == basis).map(|(_, stand_in)| *stand_in)
+    pub(crate) fn recall(&self, id: PhotoId, basis: Basis, guessed: Backing) -> Option<Backing> {
+        self.held().get(&id).filter(|l| l.basis == basis && l.guessed == guessed).map(|l| l.actual)
+    }
+
+    /// What the last render of photo `id` reported, whatever it was made on: the file a picture of it may have been kept
+    /// under, which a discard looks for ([`MediaCache::discard_terms`]). Not a prediction: the entry may be of a state
+    /// that has since ended.
+    pub(crate) fn last(&self, id: PhotoId) -> Option<Backing> {
+        self.held().get(&id).map(|l| l.actual)
     }
 
     /// A render of photo `id` predicted `guessed` from the files, on `basis`, and was backed by `actual`. A photo is
     /// held only once the files have been wrong about it, and then it is kept up to date (an entry is not dropped when
     /// the files are right again: the files' answer may only be right while the answers about them last).
-    pub(crate) fn learn(&self, id: PhotoId, basis: Basis, guessed: StandIn, actual: StandIn) {
+    pub(crate) fn learn(&self, id: PhotoId, basis: Basis, guessed: Backing, actual: Backing) {
         let mut learned = self.held();
         if actual == guessed && !learned.contains_key(&id) {
             return;
@@ -597,7 +679,7 @@ impl StandInMemo {
         if learned.len() >= MEMO_PHOTOS && !learned.contains_key(&id) {
             learned.clear();
         }
-        learned.insert(id, (basis, actual));
+        learned.insert(id, Learned { basis, guessed, actual });
     }
 
     fn forget(&self, id: PhotoId) {
@@ -622,19 +704,26 @@ pub(crate) struct Learning {
     photo: PhotoId,
     basis: Basis,
     /// What the files known to be there said, which the render is held against.
-    guessed: StandIn,
+    guessed: Backing,
 }
 
 impl Learning {
-    pub(crate) fn report(&self, actual: StandIn) {
+    pub(crate) fn report(&self, actual: Backing) {
         self.memo.learn(self.photo, self.basis, self.guessed, actual);
     }
 }
 
 /// What a render of a photo is expected to be made from, and what to tell the memo when it is done.
 pub(crate) struct Prediction {
-    pub(crate) stand_in: StandIn,
+    pub(crate) backing: Backing,
     pub(crate) learning: Option<Learning>,
+}
+
+/// What a denoised picture made with `key` ([`DenoiseSpec::key`]) is in a cache key ([`KeyTerms::denoise`]): the one place
+/// the term is made from a product's key, for the key a job asks under ([`MediaCache::denoise_salt`]) and the one it
+/// keeps its picture under ([`Made`]).
+fn denoise_term(key: &str) -> u64 {
+    Hasher128::new().str(key).finish().0 as u64 | 1
 }
 
 /// Pixels and the source interpretation learned while decoding; they must be cached together.
@@ -653,6 +742,10 @@ pub struct DecodedSource {
     /// original. A refresh must never rebuild a proxy from itself ([`Self::from_proxy`]): that would stamp its older
     /// look as current. Set where the stand-in is decoded ([`crate::smart::load_fit`]).
     pub stand_in: StandIn,
+    /// Which version of the stand-in's file was read ([`crate::files::file_version`], taken before it was read, so a file
+    /// replaced meanwhile reads as the older one): 0 for the photo's own file, or when the file could not be statted. What
+    /// a picture made from this is kept under ([`Backing`]), so a thumbnail sent again over a thumbnail is another key.
+    pub stand_in_version: u64,
     /// Developed from a smaller copy of the raw image that the file keeps ([`ReducedLoader`]), not from the image
     /// itself: good for a thumbnail, never for an export.
     pub reduced: bool,
@@ -660,7 +753,21 @@ pub struct DecodedSource {
 
 impl DecodedSource {
     pub fn new(image: Arc<Rgb32f>, info: Option<SourceInfo>) -> Self {
-        DecodedSource { image, info, camera_tone: None, denoised: None, options: LoadOptions::default(), stand_in: StandIn::Own, reduced: false }
+        DecodedSource {
+            image,
+            info,
+            camera_tone: None,
+            denoised: None,
+            options: LoadOptions::default(),
+            stand_in: StandIn::Own,
+            stand_in_version: 0,
+            reduced: false,
+        }
+    }
+
+    /// What backed these pixels, with the version of its file: what [`Learning`] reports and a kept picture is keyed by.
+    pub(crate) fn backing(&self) -> Backing {
+        Backing::of(self.stand_in, self.stand_in_version)
     }
 
     /// These pixels came from a stand-in (the smart preview or a thumbnail), not from the photo's file.
@@ -948,6 +1055,7 @@ impl SourceRef {
                             denoised: twin.map(|t| Arc::new(Twin::from_product(Arc::new(t), &spec.key))),
                             options: options.clone(),
                             stand_in: StandIn::Own,
+                            stand_in_version: 0,
                             reduced: false,
                         })
                     })
@@ -1523,7 +1631,7 @@ impl MediaCache {
     /// it uses one (the Denoise amount is above 0 and the photo has a cached denoised picture).
     pub fn denoise_salt(&self, id: PhotoId, s: &DevelopSettings) -> u64 {
         match self.denoise.spec(id) {
-            Some(spec) if s.denoise_amount() > 0.0 => Hasher128::new().str(&spec.key).finish().0 as u64 | 1,
+            Some(spec) if s.denoise_amount() > 0.0 => denoise_term(&spec.key),
             _ => 0,
         }
     }
@@ -1536,9 +1644,15 @@ impl MediaCache {
     /// [`Self::key_terms`] and what a job built on them tells the memo of stand-ins when it has rendered
     /// ([`Prediction::learning`]): made from the one prediction, so what is reported is held against what the key says.
     pub(crate) fn key_terms_and_learning(&self, p: &Photo, settings: &DevelopSettings) -> (KeyTerms, Option<Learning>) {
+        let prediction = self.prediction(p);
+        (self.key_terms_backed(p, settings, prediction.backing), prediction.learning)
+    }
+
+    /// The [`KeyTerms`] of a render of photo `p` with `settings` that is made from `backing`: the one place the terms
+    /// are put together, whoever knows what backs the render (the prediction of a job, a discard that predicts nothing).
+    fn key_terms_backed(&self, p: &Photo, settings: &DevelopSettings, backing: Backing) -> KeyTerms {
         // (AI masks on an automatic selection re-render when a model is installed, removed or replaced by another)
         let masks = lcc_pipeline::auto_mask::needed(settings);
-        let prediction = self.prediction(p);
         let terms = KeyTerms {
             denoise: self.denoise_salt(p.id, settings),
             // (a Content-Aware spot when its network is switched, arrives or goes)
@@ -1547,14 +1661,29 @@ impl MediaCache {
             linear_dng: crate::linear_dng::cache_term(p),
             models_identity: if masks { lcc_pipeline::auto_mask::models_identity() } else { 0 },
             model_generation: if masks { lcc_pipeline::auto_mask::model_generation().wrapping_add(1) } else { 0 },
-            // (a smart preview where a thumbnail stood in, or the original back: what is kept of the stand-in is not
-            // this render's picture, and is found by no key that has the other value)
-            stand_in: prediction.stand_in.term(),
+            // (what stood in, and the file as it was, are put in below: [`KeyTerms::backed_by`])
+            stand_in: 0,
+            stand_in_file: 0,
             // (a file another device sent, a smart preview where a thumbnail stood in, renders afresh: what is shown
             // from the old one is not this key's picture any more)
             arrival: self.arrival(p.id),
         };
-        (terms, prediction.learning)
+        // (a smart preview where a thumbnail stood in, or the original back, or another file of the same kind: what is
+        // kept of the stand-in is not this render's picture, and is found by no key that has another value)
+        terms.backed_by(backing)
+    }
+
+    /// The terms a discard of photo `p`'s pictures starts from, each to be taken through [`KeyTerms::stable_states`]: those
+    /// of its own settings made from its own file (so what the session thinks backs the photo now, and the availability
+    /// check that takes in a synchronous run, are no part of which pictures a discard looks for: the states say which
+    /// stand-in each could have been made from), and, for a photo whose last render reported a stand-in's file, those of
+    /// a render made from that file. The version of a stand-in's file is what a picture is kept under and is known only from
+    /// a render of it in this launch: one made in an earlier launch of a stand-in that has not been rendered since has
+    /// no version to look under, and is left to the cache's size limit.
+    pub(crate) fn discard_terms(&self, p: &Photo) -> Vec<KeyTerms> {
+        let own = self.key_terms_backed(p, &p.develop, Backing::OWN);
+        let last = self.learned_stand_ins.last(p.id).filter(|b| *b != Backing::OWN);
+        std::iter::once(own).chain(last.map(|b| own.backed_by(b))).collect()
     }
 
     /// How many photos the memo of stand-ins holds.
@@ -1566,7 +1695,14 @@ impl MediaCache {
     /// What a render of photo `p` is expected to be made from ([`Self::prediction`]'s `stand_in`).
     #[cfg(test)]
     pub(crate) fn predicted_stand_in(&self, p: &Photo) -> StandIn {
-        self.prediction(p).stand_in
+        self.prediction(p).backing.stand_in
+    }
+
+    /// What a render of photo `p` is expected to be made from, with the version of that file when it is known
+    /// ([`Self::prediction`]'s `backing`).
+    #[cfg(test)]
+    pub(crate) fn predicted_backing(&self, p: &Photo) -> Backing {
+        self.prediction(p).backing
     }
 
     /// What a render of photo `p` is expected to be made from: what its last render reported when that was made on the
@@ -1582,12 +1718,12 @@ impl MediaCache {
             let original = self.availability.peek(path);
             let by_files = self.stand_in_by_files(p, path, original);
             let basis = Basis { source: photo_source_key(p), arrival: self.arrival(p.id), original };
-            let stand_in = self.learned_stand_ins.recall(p.id, basis).unwrap_or(by_files);
+            let backing = self.learned_stand_ins.recall(p.id, basis, by_files).unwrap_or(by_files);
             let learning = Learning { memo: self.learned_stand_ins.clone(), photo: p.id, basis, guessed: by_files };
-            return Prediction { stand_in, learning: Some(learning) };
+            return Prediction { backing, learning: Some(learning) };
         }
         let _ = p;
-        Prediction { stand_in: StandIn::Own, learning: None }
+        Prediction { backing: Backing::OWN, learning: None }
     }
 
     /// What the files known to be there say a render of photo `p` is made from, given what is known of its original
@@ -1600,14 +1736,16 @@ impl MediaCache {
     /// then falls back on the stand-in), nor which file a worker finds that the cache does not know: that is what the
     /// renders report.
     #[cfg(not(target_arch = "wasm32"))]
-    fn stand_in_by_files(&self, p: &Photo, path: &str, original: Option<bool>) -> StandIn {
+    fn stand_in_by_files(&self, p: &Photo, path: &str, original: Option<bool>) -> Backing {
         if original != Some(false) {
-            return StandIn::Own;
+            return Backing::OWN;
         }
         let known = |f: &str| if f == path { original } else { self.availability.peek(f) };
         match self.offline_fallback_with(p, path, known) {
-            Some(file) if self.availability.peek(&file.path.to_string_lossy()) == Some(true) => file.stand_in,
-            _ => StandIn::Own,
+            // (which version of the file stands in is known from a render of it, not from the files known to be there:
+            // reading it would be a call on the file system for every photo a frame asks about)
+            Some(file) if self.availability.peek(&file.path.to_string_lossy()) == Some(true) => Backing::unversioned(file.stand_in),
+            _ => Backing::OWN,
         }
     }
 
@@ -2038,11 +2176,12 @@ impl RenderJob {
         Some((fit_cached(&img, w, h)?, img))
     }
 
-    /// The key this job keeps its [`Self::cache`] picture under when `stand_in` backed the render (`None`: not known,
-    /// the one it asked under). The key of the stand-in's own picture, not the one a lookup built since the better file
-    /// arrived asks under, so a render that was running while it arrived leaves nothing a later one is served.
-    pub fn cache_key_for(&self, stand_in: Option<StandIn>) -> Option<Hash128> {
-        Some(self.cache.as_ref()?.under(stand_in))
+    /// The key this job keeps its [`Self::cache`] picture under when the render was `made` as that says (`None`: not
+    /// known, the one it asked under). The key of what the render was made from and with, not the one a lookup built
+    /// since the better file arrived or the models changed asks under, so a render that was running meanwhile leaves
+    /// nothing a later one is served.
+    pub fn cache_key_for(&self, made: Option<Made>) -> Option<Hash128> {
+        Some(self.cache.as_ref()?.under(made))
     }
 
     /// The cache and key a render made from the photo's own file keeps its picture under ([`StandIn::Own`]): for an
@@ -2052,12 +2191,12 @@ impl RenderJob {
     /// built on a stand-in, whose picture is not the file's.
     pub fn kept_for_original(&self) -> Option<(Arc<PreviewCache>, Hash128)> {
         let c = self.cache.as_ref()?;
-        Some((c.cache.clone(), c.under(Some(StandIn::Own))))
+        Some((c.cache.clone(), c.under(Some(Made::of(Backing::OWN)))))
     }
 
     /// [`Self::cache_key_for`] for [`Self::view_cache`].
-    pub fn view_key_for(&self, stand_in: Option<StandIn>) -> Option<Hash128> {
-        Some(self.view_cache.as_ref()?.under(stand_in))
+    pub fn view_key_for(&self, made: Option<Made>) -> Option<Hash128> {
+        Some(self.view_cache.as_ref()?.under(made))
     }
 
     /// Content identity for validating a decoded source returned after a reload, and for sharing one decode among jobs
@@ -2068,17 +2207,46 @@ impl RenderJob {
         self.source.content().or(self.content)
     }
 
-    /// Tell the memo of stand-ins what backed this job's render ([`JobCache::learning`]).
-    fn report_stand_in(&self, stand_in: StandIn) {
-        for learning in [&self.cache, &self.view_cache].into_iter().flatten().filter_map(|c| c.learning.as_ref()) {
-            learning.report(stand_in);
+    /// The memo of stand-ins' learning of this job's prediction ([`JobCache::learning`]), of whichever of its caches has one.
+    fn learnings(&self) -> impl Iterator<Item = &Learning> {
+        [&self.cache, &self.view_cache].into_iter().flatten().filter_map(|c| c.learning.as_ref())
+    }
+
+    /// Tell the memo of stand-ins what backed this job's render.
+    fn report_backing(&self, backing: Backing) {
+        for learning in self.learnings() {
+            learning.report(backing);
         }
     }
 
-    /// What the source this job holds decoded is backed by; `None` for one not decoded yet.
-    pub fn loaded_stand_in(&self) -> Option<StandIn> {
+    /// What a render of this job taking `source` is made from and with, as it runs now ([`Made`]): what backed it, the
+    /// models installed this moment (and the generation they were read at, before them), and the denoised picture
+    /// the source holds. The keys it keeps its pictures under are made from this where the render runs
+    /// ([`Self::run_unguarded`]) and where a batch decodes first and renders after ([`crate::cmd::previews`]), never from
+    /// what the job was built with.
+    pub fn made_by(&self, source: &DecodedSource) -> Made {
+        let masks = lcc_pipeline::auto_mask::needed(&self.settings);
+        // (the generation before the identity: an installer records its identity before it moves the generation, so a
+        // generation that has not moved when the render is done means the identity read here is the one it ran with)
+        let generation = masks.then(lcc_pipeline::auto_mask::model_generation);
+        let models = masks.then(lcc_pipeline::auto_mask::models_identity);
+        // (a stand-in has no denoised picture: its key keeps the term the job asked under; the photo's own file is kept
+        // under the picture it actually took: none when the saved one could not be read)
+        let denoise = if source.from_proxy() || self.settings.denoise_amount() <= 0.0 {
+            None
+        } else {
+            match source.denoised.as_ref() {
+                None => Some(0),
+                Some(twin) => twin.key.as_deref().map(denoise_term),
+            }
+        };
+        Made { backing: source.backing(), models, generation, denoise }
+    }
+
+    /// What the source this job holds decoded was made from; `None` for one not decoded yet.
+    pub fn loaded_made(&self) -> Option<Made> {
         match &self.source {
-            SourceRef::Loaded(d) => Some(d.stand_in),
+            SourceRef::Loaded(d) => Some(self.made_by(d)),
             _ => None,
         }
     }
@@ -2392,13 +2560,16 @@ impl RenderJob {
                 RenderResult { loaded: keep_source.then_some(source), ..self.failed(SUPERSEDED.into()) }
             }
             Ok(source) => {
-                // what backed this render (the photo's file, or the smart preview or thumbnail that stood in for it)
-                let stand_in = source.stand_in;
+                // what this render is made from and with, as it runs now: the file that backed it (the photo's own, or the
+                // smart preview or thumbnail that stood in for it, and which version of it), the AI models installed
+                // and the denoised picture it took
+                let made = self.made_by(&source);
                 // (and what the key it asked under expected of it: told to the next prediction, so a stand-in the files
                 // did not show, or the original after all, is asked under at the next request)
-                self.report_stand_in(stand_in);
+                self.report_backing(made.backing);
                 let source_key = self.source_key();
-                let (cache_key, view_key) = (self.cache_key_for(Some(stand_in)), self.view_key_for(Some(stand_in)));
+                let (cache_key, view_key) = (self.cache_key_for(Some(made)), self.view_key_for(Some(made)));
+
                 // the plain picture, or (Denoise amount above 0 and a denoised picture cached) the mix the amount asks for
                 let src = &source.image_for(self.settings.denoise_amount());
                 // (the result if the transparency can't follow the render, made before `self.info` moves)
@@ -2545,9 +2716,12 @@ impl RenderJob {
                 let full_quality = self.request.quality == Quality::Full;
                 let meta = placement_bytes(self.placement.as_ref());
                 // (kept under what actually backed this render, not what the job expected when it was made: the
-                // better file may have come since)
+                // better file may have come since; and not at all when the AI models changed while it ran: either key
+                // would name the other model's picture)
+                let keepable = made.keepable();
                 if let Some(cache) = self.cache.as_ref().map(JobCache::cache)
                     && let Some(key) = cache_key
+                    && keepable
                 {
                     let img = Arc::new(rendered.image.clone());
                     cache.put_at(self.cache_generation, key, img.clone());
@@ -2560,6 +2734,7 @@ impl RenderJob {
                 }
                 if let Some(cache) = self.view_cache.as_ref().map(JobCache::cache)
                     && let Some(key) = view_key
+                    && keepable
                     && full_quality
                     && (display.is_none() || srgb.is_some())
                 {
@@ -3213,6 +3388,13 @@ key_terms! {
     /// arrival (or the original's return) finds none of them. 0 at the thumbnail level, which the better file changes
     /// little of.
     Stable stand_in = 0x09, at_thumb Zero, earlier other_stand_ins, up_to OTHER_STAND_INS;
+    /// Stable: which version of the stand-in's file was read ([`Backing::version`], [`crate::files::file_version`]): 0
+    /// for the photo's own file, and for a stand-in whose file's version is not known yet. A thumbnail sent again over
+    /// a thumbnail, or a smart preview made again over a smart preview, is the same kind and another version, so what
+    /// was kept of the old file is found by no key of the new. Its earlier values are not listed (a version is kept
+    /// apart from the others by being one of too many to name): a discard looks under the one the photo's last render
+    /// reported ([`MediaCache::discard_terms`]).
+    Stable stand_in_file = 0x0A, at_thumb Zero, earlier never, up_to 0;
     /// Per process: the auto-mask model generation plus one (so a fresh process is not 0), for such a photo.
     PerProcess model_generation = 0x05, at_thumb Keep, earlier never, up_to 0;
     /// Per process: the last arrival of the photo's file from another device ([`MediaCache::arrival`]): 0 for none, and
@@ -3251,6 +3433,12 @@ fn tagged(terms: impl IntoIterator<Item = (u64, u64)>) -> u64 {
 }
 
 impl KeyTerms {
+    /// These terms for a render made from `backing`: its stand-in and the version of its file, the one place the pair is
+    /// put in (the prediction of a job and the key a render keeps its picture under both take it from here).
+    pub(crate) fn backed_by(self, backing: Backing) -> Self {
+        KeyTerms { stand_in: backing.stand_in.term(), stand_in_file: Backing::of(backing.stand_in, backing.version).version, ..self }
+    }
+
     /// The terms of one class, as (tag, value).
     fn tagged_of(&self, class: Class) -> impl Iterator<Item = (u64, u64)> + '_ {
         Self::TERMS.iter().filter(move |t| t.class == class).map(|t| (t.tag, (t.get)(self)))
@@ -3497,10 +3685,24 @@ impl KeptKey {
         self.finish(self.terms)
     }
 
-    /// The key of the same picture made from `stand_in`: where a render that was backed by it keeps what it made.
-    pub fn for_stand_in(&self, stand_in: StandIn) -> Hash128 {
-        let actual = KeyTerms { stand_in: stand_in.term(), ..self.terms };
+    /// The key of the same picture as `made` says it was made: where a render keeps what it made. The terms the job
+    /// predicted, but for the ones the render found otherwise (what backed it, the models and the denoised picture it
+    /// used when it ran).
+    pub fn for_made(&self, made: &Made) -> Hash128 {
+        let mut actual = self.terms.backed_by(made.backing);
+        if let Some(models) = made.models {
+            actual.models_identity = models;
+        }
+        if let Some(denoise) = made.denoise {
+            actual.denoise = denoise;
+        }
         self.finish(self.level.map_or(actual, |level| actual.at(level)))
+    }
+
+    /// The key of the same picture made from `stand_in`, its file's version not known: [`Self::for_made`] of nothing
+    /// else being different.
+    pub fn for_stand_in(&self, stand_in: StandIn) -> Hash128 {
+        self.for_made(&Made::of(Backing::unversioned(stand_in)))
     }
 }
 
@@ -3555,9 +3757,9 @@ impl JobCache {
         (self.cache.clone(), self.asked)
     }
 
-    /// The key a picture is kept under when `stand_in` backed the render (`None`: not known, the one asked under).
-    pub fn under(&self, stand_in: Option<StandIn>) -> Hash128 {
-        stand_in.map_or(self.asked, |stand_in| self.key.for_stand_in(stand_in))
+    /// The key a picture is kept under when the render was `made` as that says (`None`: not known, the one asked under).
+    pub fn under(&self, made: Option<Made>) -> Hash128 {
+        made.map_or(self.asked, |made| self.key.for_made(&made))
     }
 }
 
@@ -4176,6 +4378,21 @@ impl crate::Session {
     /// [`Self::full_view_key`] as a [`KeptKey`].
     pub(crate) fn full_view_kept(p: &Photo, terms: KeyTerms) -> KeptKey {
         Self::view_kept(p, true, terms, KeptEnd::FullView)
+    }
+
+    /// The keys a 1:1 preview of photo `p` may be under, for a discard: [`Self::full_view_keys`] of each of the starting
+    /// terms [`MediaCache::discard_terms`] gives, which do not depend on what the session thinks stands in for the photo
+    /// now (a prediction is made for a render, from what the files known to be there say, and asks the file system in a
+    /// synchronous run for each photo).
+    pub(crate) fn full_view_keys_of(&self, p: &Photo) -> Vec<Hash128> {
+        let mut keys: Vec<Hash128> = Vec::new();
+        for key in self.media.discard_terms(p).into_iter().flat_map(|terms| Self::full_view_keys(p, terms)) {
+            // (the states of the starting terms overlap: a key is looked for once)
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys
     }
 
     /// The keys a 1:1 preview of `p` may be under: [`Self::full_view_key`] for each state `terms` may have been in

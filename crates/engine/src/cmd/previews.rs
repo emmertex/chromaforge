@@ -427,16 +427,18 @@ fn run_photo_jobs(jobs: Vec<RenderJob>) -> bool {
         // not left to the cache's deferred writer: a built preview is on disk, for this session
         // and the next. (Taken out of the job: it would only queue the write, and would serve a
         // smaller cached view.)
-        // (under the key of what backs the render: the source it was given, which a stand-in may be)
-        let stand_in = j.loaded_stand_in();
-        let keep = j.view_key_for(stand_in).zip(j.view_cache.take()).map(|(key, view)| ((view.cache().clone(), key), j.cache_generation));
+        // (under the key of what the render is made from and with: the source it was given, which a stand-in may be, and
+        // the AI models installed now)
+        let made = j.loaded_made();
+        let keep = j.view_key_for(made).zip(j.view_cache.take()).map(|(key, view)| ((view.cache().clone(), key), j.cache_generation));
         // (and the photo's latest view / thumbnail, on disk before the photo counts as built: the
         // picture an edited photo shows once its settings change again)
         let latest = j.latest.take();
-        let thumb = j.cache_key_for(stand_in);
+        let thumb = j.cache_key_for(made);
         let generation = j.cache_generation;
         let r = j.run();
-        if let Ok(img) = r.rendered.as_ref() {
+        // (a render during which the AI models changed is not kept: either key would name the other model's picture)
+        if let (Ok(img), true) = (r.rendered.as_ref(), made.is_none_or(|m| m.keepable())) {
             let img = Arc::new(img.image.clone());
             let real = match keep {
                 Some(((cache, key), generation)) => {
@@ -785,10 +787,14 @@ pub struct Discarded {
 /// no age and is kept unless all go. A photo's 1:1 preview is looked for under its key now and under the keys it had
 /// in an earlier state of what its render depends on ([`Session::full_view_keys`], `KeyTerms::stable_states`): before
 /// its denoised picture was made, before its linear-DNG renderer was known, before any AI model was installed, with the
-/// Content-Aware fill on another network or none. One made under settings the photo no longer has is not found, as for
-/// any edit, nor one made under an AI model that another has since replaced, or under an earlier denoised picture.
+/// Content-Aware fill on another network or none. A photo this launch has rendered from a stand-in's file is looked for
+/// under that file too, whatever stands in for it (or the original, back) now ([`crate::media::MediaCache::discard_terms`]:
+/// the session's expectation of the photo, which asks the file system in a synchronous run, is no part of what is looked
+/// for). One made under settings the photo no longer has is not found, as for any edit, nor one made under an AI model
+/// that another has since replaced, or under an earlier denoised picture, or from a stand-in's file this launch has not
+/// read.
 pub fn discard_full(s: &Session, ids: &[lcc_catalog::PhotoId], older_than: Option<std::time::Duration>) -> Discarded {
-    let keys: Vec<_> = ids.iter().filter_map(|id| s.catalog.photo(*id)).flat_map(|p| Session::full_view_keys(p, s.view_terms(p))).collect();
+    let keys: Vec<_> = ids.iter().filter_map(|id| s.catalog.photo(*id)).flat_map(|p| s.full_view_keys_of(p)).collect();
     discard_keys(&s.media.rendered, &keys, older_than)
 }
 
@@ -826,11 +832,7 @@ pub(crate) struct OldFullPreviews {
 /// What [`auto_discard`] would look at, or `None` when 1:1 previews never expire.
 fn old_full_previews(s: &Session) -> Option<OldFullPreviews> {
     let age = s.preview_prefs.discard_full.max_age()?;
-    Some(OldFullPreviews {
-        cache: s.media.rendered.clone(),
-        keys: s.catalog.photos().flat_map(|p| Session::full_view_keys(p, s.view_terms(p))).collect(),
-        age,
-    })
+    Some(OldFullPreviews { cache: s.media.rendered.clone(), keys: s.catalog.photos().flat_map(|p| s.full_view_keys_of(p)).collect(), age })
 }
 
 /// The caches [`OldFullPreviews::discard`] ran for, and the thread it ran on (tests).

@@ -890,10 +890,26 @@ fn remember_capped<V>(map: &mut std::collections::HashMap<String, V>, cap: usize
 /// changes it; a FAT-family one keeps two seconds, so it does not). `None`: the file can't be statted. The time is `None`
 /// where the filesystem gives none or it is before 1970, and that matches every state of the file at that size: a rewrite
 /// at the same size is then not told apart, which a memo of a failure bounds by a retry interval ([`UNDECODABLE_RETRY`]).
-fn file_stamp(path: &str) -> Option<(u64, Option<u128>)> {
+fn file_stamp(path: impl AsRef<std::path::Path>) -> Option<(u64, Option<u128>)> {
     let m = std::fs::metadata(path).ok()?;
     let nanos = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
     Some((m.len(), nanos))
+}
+
+/// Which version of the file at `path` this is, as the one number a cache key holds ([`file_stamp`] hashed): another
+/// number when the file is rewritten or replaced, the same one while it is not. 0 when the file can't be statted (never a
+/// version, so "no version known" and "a version" cannot be taken for each other). What a picture made from a file that
+/// stands in for an original is kept under ([`crate::media::KeyTerms::stand_in_file`]): the same definition of "the same
+/// file" the film-input memo uses.
+pub(crate) fn file_version(path: impl AsRef<std::path::Path>) -> u64 {
+    let Some((len, nanos)) = file_stamp(path) else { return 0 };
+    let mut k = lcc_preview::Hasher128::new();
+    k.u64(len);
+    match nanos {
+        Some(n) => k.u64(1).u64(n as u64).u64((n >> 64) as u64),
+        None => k.u64(0),
+    };
+    k.finish().0 as u64 | 1
 }
 
 /// [`load_bytes`] taking the file's bytes: a raw file's bytes are freed as soon as it is decoded
@@ -5625,7 +5641,7 @@ pub(crate) mod tests {
         let dir = lcc_testkit::TempDir::new("lc-files-stamp-value");
         let path = dir.path().join("a.bin");
         let p = path.to_string_lossy().into_owned();
-        assert_eq!(file_stamp(&dir.path().join("missing.bin").to_string_lossy()), None, "a file that cannot be statted has no stamp");
+        assert_eq!(file_stamp(&*dir.path().join("missing.bin").to_string_lossy()), None, "a file that cannot be statted has no stamp");
         let at = |secs: u64, nanos: u32| std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos);
         // whether the filesystem kept the time just set (asked of the filesystem, not of the stamp under test)
         let kept = |t: std::time::SystemTime| std::fs::metadata(&path).and_then(|m| m.modified()).is_ok_and(|m| m == t);

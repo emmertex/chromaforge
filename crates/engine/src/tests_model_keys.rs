@@ -430,3 +430,122 @@ fn the_installers_record_the_identity_of_the_files_they_install() {
     depth.sync(None, &activity);
     assert_eq!(auto_mask::models_identity(), 0, "removed: no model");
 }
+
+/// A job is built, waits, and runs: the picture it makes is kept under the models installed when it ran, not those it was
+/// built with. A job built before a model was installed (the first renders of a launch: the models come after the session
+/// starts) that runs after it would otherwise leave the new model's picture under the key of no model, which a later
+/// request with no model (the model not installed yet in the next launch) is served.
+#[test]
+fn a_render_is_kept_under_the_models_installed_when_it_ran_not_when_it_was_built() {
+    let models = Models::take();
+    let cache = Scratch::new("late-install");
+    let (mut s, a, _) = launch(&cache.0);
+    // built with no model installed
+    let early = Kept::of(&mut s, a);
+    let early_keys = early.keys().map(|(_, k)| k);
+    models.install(ModelSlot::Subject, 0xA);
+    let installed = Kept::of(&mut s, a);
+    let installed_keys = installed.keys().map(|(_, k)| k);
+    for (early, installed) in early_keys.iter().zip(installed_keys).take(3) {
+        assert_ne!(*early, installed, "the model is in the keys");
+    }
+    for job in [early.loupe, early.tile, early.thumb] {
+        let r = job.run();
+        assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
+    }
+    for (kind, hit) in installed.hits(&s).into_iter().take(3) {
+        assert!(hit, "{kind}: made with the model, found by a job built with it");
+    }
+    for ((kind, key), asked) in installed.keys().into_iter().zip(early_keys).take(3) {
+        assert!(!s.media.rendered.contains(asked) || key == asked, "{kind}: nothing is kept under the key of no model");
+    }
+    // the same the other way: a model removed while the job waited
+    let (mut s, a, _) = launch(&cache.0);
+    models.install(ModelSlot::Subject, 0xB);
+    let waiting = Kept::of(&mut s, a);
+    let waiting_keys = waiting.keys().map(|(_, k)| k);
+    auto_mask::set_subject_model_identified(None, 0);
+    let removed = Kept::of(&mut s, a);
+    for job in [waiting.loupe, waiting.tile, waiting.thumb] {
+        assert!(job.run().rendered.is_ok());
+    }
+    for (kind, hit) in removed.hits(&s).into_iter().take(3) {
+        assert!(hit, "{kind}: made with no model, found by a job built with none");
+    }
+    for (kind, key) in waiting_keys.iter().zip(["loupe view", "variant tile", "grid thumbnail"]).map(|(k, n)| (n, *k)).take(3) {
+        assert!(!s.media.rendered.contains(key), "{kind}: nothing is kept under the key of the model that was removed");
+    }
+}
+
+/// A model that goes (removed, with no identity of its own) leaves no identity behind: what is kept with none installed
+/// is under the key of none, in every slot.
+#[test]
+fn a_removed_model_leaves_no_identity() {
+    let models = Models::take();
+    assert_eq!(auto_mask::models_identity(), 0, "none installed");
+    for slot in ModelSlot::ALL {
+        models.install(slot, 0x31);
+        assert_ne!(auto_mask::model_identity(slot), 0, "{slot:?}: installed");
+        match slot {
+            ModelSlot::Subject => auto_mask::set_subject_model_identified(None, 0),
+            ModelSlot::Scene => lcc_pipeline::scene_model::set_scene_model_identified(None, 0),
+            ModelSlot::Depth => lcc_pipeline::depth_model::set_depth_model_identified(None, 0),
+        }
+        assert_eq!(auto_mask::model_identity(slot), 0, "{slot:?}: removed");
+    }
+    assert_eq!(auto_mask::models_identity(), 0, "all removed");
+}
+
+/// A render during which the models changed may have used either one: it is shown, and kept under neither key (the key of
+/// the one that was there when it began would name a picture that may be the other's).
+#[test]
+fn a_render_during_which_a_model_was_installed_is_kept_nowhere() {
+    let models = Models::take();
+    let cache = Scratch::new("during");
+    let (mut s, a, _) = launch(&cache.0);
+    // the Subject model installs the scene model when the render asks it for a selection
+    let installing = || {
+        auto_mask::set_subject_model_identified(
+            Some(Arc::new(|_: &[u8], _: usize, _: usize| {
+                lcc_pipeline::scene_model::set_scene_model_identified(Some(Arc::new(|_: &[u8], _: usize, _: usize| None)), 0x99);
+                None
+            })),
+            0xC,
+        );
+    };
+    installing();
+    let before = Kept::of(&mut s, a);
+    let before_keys = before.keys().map(|(_, k)| k);
+    let generation = auto_mask::model_generation();
+    // (a tile: kept at once, where a view is queued for the disk after a quiet moment)
+    let r = before.tile.run();
+    assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
+    assert_ne!(auto_mask::model_generation(), generation, "the render asked the model, which installed the other");
+    assert!(!s.media.rendered.contains(before_keys[1]), "the tile is not kept under the key of the models it began with");
+    drop(models);
+}
+
+/// The same for a build of 1:1 previews, which decodes first and renders after (its keys are made from the decoded source
+/// before the render runs): one during which a model was installed keeps nothing.
+#[test]
+fn a_one_to_one_build_during_which_a_model_was_installed_keeps_nothing() {
+    let models = Models::take();
+    let cache = Scratch::new("during-build");
+    let (mut s, a, _) = launch(&cache.0);
+    auto_mask::set_subject_model_identified(
+        Some(Arc::new(|_: &[u8], _: usize, _: usize| {
+            lcc_pipeline::scene_model::set_scene_model_identified(Some(Arc::new(|_: &[u8], _: usize, _: usize| None)), 0x99);
+            None
+        })),
+        0xC,
+    );
+    let p = photo(&s, a);
+    let asked = Session::full_view_key(&p, s.view_terms(&p));
+    let generation = auto_mask::model_generation();
+    let build = crate::cmd::previews::jobs_for(&mut s, a, None);
+    assert!(!build.is_empty(), "a photo to build");
+    crate::cmd::previews::run_photo(build);
+    assert_ne!(auto_mask::model_generation(), generation, "the render asked the model, which installed the other");
+    assert!(!s.media.rendered.contains(asked), "the 1:1 preview is not kept under the key of the models it began with");
+    drop(models);
+}

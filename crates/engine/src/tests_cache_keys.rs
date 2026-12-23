@@ -794,6 +794,18 @@ const GOLDEN: &[(&str, [u128; 7])] = &[
         ],
     ),
     (
+        "stand_in_file",
+        [
+            0xa746_bcb4_94a3_0f79,
+            0x7391_9f62_aaa0_19bb_056f_8f0e_72c9_2d6a,
+            0xef5a_f826_36f2_01ce_67ca_3946_6376_c209,
+            0xc551_56c1_98a9_f496_393b_f290_7d0a_a1fb,
+            0x89da_b725_1f5d_6fa7_149d_5f0f_3957_5109,
+            0x70ef_ec5c_1a16_988e_3489_ae42_6221_f36d,
+            0xf409_04bf_738c_8ea9_7efa_1db4_cc64_707f,
+        ],
+    ),
+    (
         "none",
         [
             0x0000_0000_0000_0000,
@@ -820,13 +832,13 @@ const GOLDEN: &[(&str, [u128; 7])] = &[
     (
         "all",
         [
-            0x91aa_f1fd_2b1a_c527,
-            0xd392_a163_77ab_1d01_0f56_a7f3_981a_4d2b,
-            0xa49b_c3cc_7fb9_9009_d83c_7bbd_7fc6_2ad1,
-            0xc62b_5924_4891_950a_937e_7658_95ed_897a,
+            0x4688_044a_1cb2_b827,
+            0x68d5_e4c7_1749_1eaf_883f_e48e_ad21_57bf,
+            0x785d_bc9b_5ff1_b61f_0146_9168_8b86_801f,
+            0xc0f0_b108_2ffe_e21b_2b62_fed5_2c03_dffc,
             0x6cf6_b4a6_1676_09b5_c4c1_f34a_084b_01c1,
-            0x15c4_d431_ad70_662c_c140_1902_a791_593a,
-            0xf60b_d44b_e8ab_1247_1e5d_738c_12d6_ea7b,
+            0xefa4_c5aa_20e4_c05d_150b_1f2c_4aa9_2bbe,
+            0xf70a_9843_4434_be4b_133d_2d14_dba5_a9f2,
         ],
     ),
 ];
@@ -844,7 +856,7 @@ fn the_kept_keys_layout_is_pinned_by_golden_keys_of_the_renderer_version() {
         let alone = with(set, GOLDEN_VALUE);
         assert_eq!(Some(golden_of(alone)), golden(name), "{name} alone: the layout of a kept key changed without a version bump");
         set(&mut all, GOLDEN_VALUE);
-        if name != "stand_in" {
+        if name != "stand_in" && name != "stand_in_file" {
             set(&mut all_but_stand_in, GOLDEN_VALUE);
         }
     }
@@ -854,9 +866,11 @@ fn the_kept_keys_layout_is_pinned_by_golden_keys_of_the_renderer_version() {
     // photo's own file), so the keys of a photo whose original is there are those of the layout before the term existed.
     // These literals were taken before it was added and have not moved since.
     assert_eq!(Some(golden_of(all_but_stand_in)), golden("all but stand_in"), "the terms there were before the stand-in's");
-    assert_eq!(golden_of(KeyTerms { stand_in: 0, ..all }), golden_of(all_but_stand_in), "a stand-in of 0 is no term");
+    assert_eq!(golden_of(KeyTerms { stand_in: 0, stand_in_file: 0, ..all }), golden_of(all_but_stand_in), "a stand-in of 0 is no term");
     // (a thumbnail from the thumbnail-level source never has it: grid thumbnails are what they were)
-    assert_eq!(golden("stand_in").map(|k| k[4]), golden("none").map(|k| k[4]), "a grid thumbnail from the thumbnail level has no stand-in");
+    for name in ["stand_in", "stand_in_file"] {
+        assert_eq!(golden(name).map(|k| k[4]), golden("none").map(|k| k[4]), "a grid thumbnail from the thumbnail level has no {name}");
+    }
     // (a row for each term and no other: a term is added with its golden keys)
     assert_eq!(GOLDEN.len(), stable().len() + 3, "a row for every stable term, none, all, and all but the stand-in's");
     // (a counter is no part of a kept key)
@@ -936,4 +950,52 @@ fn discarding_one_to_one_previews_finds_those_built_with_another_fill_network() 
     s.media.rendered.put(odd, img());
     assert_eq!(crate::cmd::previews::discard_full(&s, &[a], None).removed, 0);
     assert!(s.media.rendered.contains(odd));
+}
+
+/// A picture is kept under the denoised picture it took, as its source says, not under the one the job was built asking for:
+/// a denoised picture redone between the job's building and its run (the key it asked under is the old product's) is kept
+/// under the new product's, where a request that is made now asks; a source that took none (the saved picture could not
+/// be read) is kept as one with no denoise; a stand-in, which has no denoised picture, keeps what it asked under.
+#[test]
+fn a_picture_is_kept_under_the_denoised_picture_it_took_not_the_one_the_job_was_built_with() {
+    use lcc_raster::Rgb32f;
+    use std::sync::Arc;
+
+    let (mut s, a, _) = two_photos();
+    with_denoise(&mut s, a, 0.5);
+    ready_denoise(&mut s, a, "old");
+    let job = s.thumb_job(a, 256).unwrap();
+    // the denoised picture was redone while the job waited
+    ready_denoise(&mut s, a, "new");
+    let on_new = s.thumb_job(a, 256).unwrap().cache.as_ref().unwrap().asked();
+    assert_ne!(job.cache.as_ref().unwrap().asked(), on_new, "the product is in the key");
+    let image = || Arc::new(Rgb32f::new(8, 8));
+    let took = |twin: Option<&str>| {
+        let mut source = media::DecodedSource::new(image(), None);
+        source.denoised = twin.map(|key| Arc::new(media::Twin::from_product(image(), key)));
+        source
+    };
+    let kept = |source: &media::DecodedSource| job.cache_key_for(Some(job.made_by(source))).unwrap();
+    assert_eq!(kept(&took(Some("new"))), on_new, "the picture it took is the new product's");
+    assert_ne!(kept(&took(Some("old"))), on_new, "and a job that took the old one is kept under the old one's key");
+    assert_eq!(kept(&took(Some("old"))), job.cache.as_ref().unwrap().asked(), "(as it asked)");
+    // no denoised picture was read: kept as a render with none
+    s.media.denoise = Default::default();
+    let on_none = s.thumb_job(a, 256).unwrap().cache.as_ref().unwrap().asked();
+    assert_ne!(on_none, on_new);
+    assert_eq!(kept(&took(None)), on_none, "a render that took none is not kept as the denoised one");
+    // a stand-in has none to take: it keeps what the job asked under
+    let mut proxy = took(None);
+    proxy.stand_in = media::StandIn::SmartPreview;
+    assert_eq!(kept(&proxy), job.cache_key_for(Some(media::Made::of(proxy.backing()))).unwrap());
+    assert_eq!(job.made_by(&proxy), media::Made::of(proxy.backing()), "nothing else is known of a stand-in's render");
+}
+
+/// The 1:1 preview's key is made from the view's by one rule, which is kept on disk: a literal pins it.
+#[test]
+fn the_one_to_one_key_is_made_from_the_view_key_by_a_pinned_rule() {
+    let view = Hash128(0x0123_4567_89ab_cdef_fedc_ba98_7654_3210);
+    let full = media::full_of_view(view);
+    assert_ne!(full, view);
+    assert_eq!(full, Hash128(0x6f44_9e05_2551_084c_004f_7ead_cf2c_f88c), "the layout of a 1:1 preview's key changed without a version bump");
 }

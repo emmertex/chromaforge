@@ -1321,21 +1321,39 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
     Ok(json!({"running": true, "jobs": handled, "started": started}))
 }
 
-/// A thumbnail or smart preview of `p` came from another device: the cache of what is there learns of it at
-/// once (not at its next look), and the decoded sources of a photo that had only its thumbnail go, so the
-/// open editor renders from the better file (`old`: what the photo held; `depth`: what came).
+/// A thumbnail, smart preview or original of `p` came from another device: the cache of what is there learns of it at
+/// once (not at its next look), and the decoded sources of a photo that were made from what stood in for it go, so the
+/// open editor renders from the better (or newer) file (`old`: what the photo held; `depth`: what came).
+///
+/// Nothing kept is deleted: what was kept of the photo's views was made from the file that stood in, and is under the key
+/// of that file's version ([`crate::media::KeyTerms::stand_in_file`]), which the new file does not have. The photo's
+/// next request is made without what a render had reported of it (the arrival moves its [`crate::media::Basis`]), so it
+/// asks under the file as the files say, finds none, and renders from the new file.
 pub(crate) fn arrived_file(media: &mut crate::media::MediaCache, p: &lcc_catalog::Photo, old: Depth, depth: Depth) {
-    let dir = match depth {
-        Depth::Thumb => media.thumb_dir.clone(),
-        Depth::Preview => media.smart_dir.clone(),
+    let found = match depth {
+        Depth::Thumb => media.thumb_dir.as_ref().map(|dir| crate::smart::sharded_file_path(dir, p)),
+        Depth::Preview => media.smart_dir.as_ref().map(|dir| crate::smart::sharded_file_path(dir, p)),
+        // (the original is written to the photo's own path: the file that was missing is there)
+        Depth::Full => match &p.source {
+            lcc_catalog::Source::File { path } => Some(std::path::PathBuf::from(path)),
+            lcc_catalog::Source::Demo { .. } => None,
+        },
         _ => None,
     };
-    if let Some(dir) = dir {
-        media.availability.found(&crate::smart::sharded_file_path(&dir, p).to_string_lossy());
+    if let Some(file) = found {
+        media.availability.found(&file.to_string_lossy());
     }
-    if old == Depth::Thumb && depth >= Depth::Preview {
+    if replaces_held_sources(old, depth) {
         media.forget(p.id);
     }
+}
+
+/// Whether a file of `depth` arriving where the photo held `old` outdates the decoded sources held of it: the original
+/// came (whatever stood in for it before), a better stand-in came than the thumbnail held, or the same kind of file came
+/// again (a thumbnail sent over a thumbnail, a smart preview made again). One that is no better than what is held (a
+/// thumbnail while the smart preview is held) changes what stands in for nothing.
+fn replaces_held_sources(old: Depth, depth: Depth) -> bool {
+    depth == Depth::Full || depth == old || (old == Depth::Thumb && depth >= Depth::Preview)
 }
 
 fn answer_job(s: &mut Session, hub: &Arc<Hub>, job: Job) {

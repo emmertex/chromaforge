@@ -11,7 +11,7 @@ use lcc_catalog::{Photo, PhotoId, Source};
 use lcc_preview::Hash128;
 
 use crate::Session;
-use crate::media::{self, KeyTerms, SourceRef, StandIn};
+use crate::media::{self, Backing, KeyTerms, Made, SourceRef, StandIn};
 
 /// A synced photo (its original is on no disk), its library folder, and a session with a disk cache in it.
 struct Synced {
@@ -138,6 +138,17 @@ fn cache_key(job: &media::RenderJob) -> Hash128 {
     job.cache.as_ref().unwrap().asked()
 }
 
+/// The key `job` keeps its view under when its render `r` is done: what it was made from and with, as the render says
+/// (`Made`), which the key it asked under (made from the files' answer before the file was read) may not be.
+fn kept_view_key(job: &media::RenderJob, r: &media::RenderResult) -> Hash128 {
+    job.view_key_for(r.loaded.as_ref().map(|s| Made::of(s.backing()))).expect("the job keeps a view")
+}
+
+/// [`kept_view_key`] of the job's own cache.
+fn kept_cache_key(job: &media::RenderJob, r: &media::RenderResult) -> Hash128 {
+    job.cache_key_for(r.loaded.as_ref().map(|s| Made::of(s.backing()))).expect("the job is cached")
+}
+
 /// Wait for the cache's writer thread to write `key` (a view is written after a quiet moment, to disk), and say
 /// whether it did.
 fn written(s: &Session, key: Hash128) -> bool {
@@ -161,12 +172,16 @@ fn a_loupe_render_finishing_after_the_preview_arrived_is_not_served_to_a_view_bu
     lib.thumbnail_arrives();
     let job = loupe(&mut lib.s, id);
     assert!(matches!(&job.source, SourceRef::Smart { proxy, .. } if proxy.stand_in == StandIn::SyncThumb), "built on the thumbnail");
-    let on_thumbnail = view_key(&job);
+    let asked = view_key(&job);
+    let ran_as = job.clone();
     // the preview arrives while the job runs
     lib.preview_arrives();
     let r = job.run();
     assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
     assert_eq!(r.loaded.as_ref().map(|s| s.stand_in), Some(StandIn::SyncThumb), "it was made from the thumbnail");
+    // (kept under the thumbnail file's version, which the key it asked under, made before the file was read, does not name)
+    let on_thumbnail = kept_view_key(&ran_as, &r);
+    assert_ne!(on_thumbnail, asked, "the version of the file the render read is in the key it keeps under");
     let after = loupe(&mut lib.s, id);
     assert_ne!(view_key(&after), on_thumbnail, "a view built after the arrival asks under the preview's key");
     assert!(after.cached_view().is_none(), "the picture the thumbnail made is not served to it");
@@ -180,7 +195,8 @@ fn a_loupe_render_finishing_after_the_preview_arrived_is_not_served_to_a_view_bu
     let again = loupe(&mut next, id);
     assert_eq!(view_key(&again), view_key(&after), "the key reads the same in the next launch");
     assert!(again.cached_view().is_none());
-    // (the picture is there for a lookup that expects the thumbnail: the test can tell a kept view from no view)
+    // (the picture is there for a lookup that expects the thumbnail: the test can tell a kept view from no view. What
+    // the render reported of the thumbnail's file is still believed: the files are as they were when it ran)
     lib.preview_goes();
     let on_thumbnail_again = loupe(&mut lib.s, id);
     assert_eq!(view_key(&on_thumbnail_again), on_thumbnail);
@@ -201,8 +217,10 @@ fn a_face_tile_made_from_the_thumbnail_is_not_served_after_the_preview_arrives_n
     lib.thumbnail_arrives();
     let job = face(&mut lib.s, id);
     assert_eq!(job.level, media::SourceLevel::Preview, "the face is small in the photo: the preview level");
-    let on_thumbnail = cache_key(&job);
-    assert_eq!(job.run().loaded.map(|s| s.stand_in), Some(StandIn::SyncThumb));
+    let ran_as = job.clone();
+    let r = job.run();
+    assert_eq!(r.loaded.as_ref().map(|s| s.stand_in), Some(StandIn::SyncThumb));
+    let on_thumbnail = kept_cache_key(&ran_as, &r);
     assert!(lib.s.media.rendered.contains(on_thumbnail), "the tile is kept");
     // the preview arrives: the same tile is asked for under another key, and is rendered from the preview
     lib.preview_arrives();
@@ -216,9 +234,10 @@ fn a_face_tile_made_from_the_thumbnail_is_not_served_after_the_preview_arrives_n
     assert_eq!(cache_key(&relaunched), on_preview, "the key reads the same in the next launch");
     assert!(!next.media.rendered.contains(on_preview), "nothing under it yet");
     assert!(next.media.rendered.contains(on_thumbnail), "(the thumbnail's tile is on disk: the test can tell)");
+    let ran_as = relaunched.clone();
     let r = relaunched.run();
-    assert_eq!(r.loaded.map(|s| s.stand_in), Some(StandIn::SmartPreview), "rendered afresh, from the preview");
-    assert!(next.media.rendered.contains(on_preview), "and kept under its own key");
+    assert_eq!(r.loaded.as_ref().map(|s| s.stand_in), Some(StandIn::SmartPreview), "rendered afresh, from the preview");
+    assert!(next.media.rendered.contains(kept_cache_key(&ran_as, &r)), "and kept under its own key");
 }
 
 /// The settings the photo had before an edit (an undo), and a virtual copy that shares the file, do not find a view
@@ -234,8 +253,17 @@ fn views_of_earlier_settings_and_of_a_virtual_copy_are_not_served_after_the_arri
     let copy = lib.s.catalog.photos().find(|p| p.copy_of == Some(id)).expect("a virtual copy").id;
     // a view under the settings it has, and a view under an edit
     let first = loupe(&mut lib.s, id);
-    let first_key = view_key(&first);
-    assert_eq!(first.run().loaded.map(|s| s.stand_in), Some(StandIn::SyncThumb));
+    let ran_as = first.clone();
+    let r = first.run();
+    assert_eq!(r.loaded.as_ref().map(|s| s.stand_in), Some(StandIn::SyncThumb));
+    let first_key = kept_view_key(&ran_as, &r);
+    // (the copy has not rendered yet: what its master's render reported is the master's. Its first request asks under
+    // the files' answer and renders once; the same file at the same version, then it shares its master's view)
+    let copy_first = loupe(&mut lib.s, copy);
+    assert!(copy_first.cached_view().is_none(), "the copy's first request does not know the file's version");
+    let ran_as = copy_first.clone();
+    let r = copy_first.run();
+    assert_eq!(kept_view_key(&ran_as, &r), first_key, "a copy and its master share their kept view");
     assert!(loupe(&mut lib.s, copy).cached_view().is_some(), "(the copy shares its master's view while the thumbnail stands in: the test can tell)");
     let full_before = {
         let p = lib.photo();
@@ -356,11 +384,16 @@ fn a_stand_in_picture_is_never_kept_under_the_files_own_key() {
     assert_eq!(view_key(&fresh), own, "a launch that has not rendered it asks under the file's own");
     assert!(fresh.cached_view().is_none(), "and finds nothing, and renders");
     unanswered.store(true, std::sync::atomic::Ordering::Release);
-    // known now: the picture the thumbnail made is found by a lookup that expects the thumbnail
+    // known now (the answers are the file system's): the files' answer says the thumbnail stands in, and not which version
+    // of it, which only a render that read it knows: this is the one request that does not find the picture the thumbnail
+    // made, and what it renders is the same file and so the same keys
     lib.s.media.availability = Default::default();
     let known = loupe(&mut lib.s, id);
     assert_ne!(view_key(&known), own);
-    assert!(known.cached_view().is_some(), "found once the availability is known");
+    assert!(known.cached_view().is_none(), "the first request after the answer does not know the file's version");
+    assert!(known.run().rendered.is_ok());
+    let known = loupe(&mut lib.s, id);
+    assert!(known.cached_view().is_some(), "found once the availability is known and a render has read the file");
     let p = lib.photo();
     assert!(lib.s.media.rendered.contains(Session::full_view_key(&p, lib.s.view_terms(&p))), "so is the 1:1 preview a build made");
     let tile_now = cache_key(&face(&mut lib.s, id));
@@ -400,27 +433,54 @@ fn the_expected_stand_in_follows_the_files_and_a_grid_thumbnail_ignores_it() {
     assert_ne!(view_key(&loupe(&mut lib.s, id)), on_preview);
 }
 
-/// A discard of 1:1 previews finds those made while the file, or the other stand-in, was what backed the photo, not only
-/// those made from the stand-in it has now.
+/// A discard of 1:1 previews finds the one made from the stand-in that backed the photo when the original is back (the
+/// stand-in the session thinks backs the photo now is not what a discard looks under: it is the original), and the one
+/// made from the file's own. What was made in an earlier launch from a stand-in that this launch has not rendered is
+/// under a version of the file that nothing here can name, and is left to the cache's size limit.
 #[test]
-fn discarding_one_to_one_previews_finds_those_made_from_another_stand_in() {
-    let lib = Synced::new("discard");
+fn discarding_one_to_one_previews_finds_the_one_made_from_the_stand_in_after_the_original_is_back() {
+    let mut lib = Synced::new("discard");
+    let id = lib.id;
     lib.thumbnail_arrives();
-    let (p, id) = (lib.photo(), lib.id);
-    let now = lib.s.view_terms(&p);
-    assert_eq!(now.stand_in, StandIn::SyncThumb.term());
-    let keys: Vec<Hash128> = [StandIn::Own, StandIn::SyncThumb, StandIn::SmartPreview]
-        .into_iter()
-        .map(|from| Session::full_view_key(&p, KeyTerms { stand_in: from.term(), ..now }))
-        .collect();
-    for key in &keys {
-        lib.s.media.rendered.put(*key, Arc::new(lcc_raster::Rgba8::new(2, 2)));
-    }
+    // a 1:1 build while the thumbnail stands in
+    let build = crate::cmd::previews::jobs_for(&mut lib.s, id, None);
+    let made_from_thumbnail = build[0].view_key_for(Some(Made::of(Backing::of(StandIn::SyncThumb, 0)))).unwrap();
+    assert!(crate::cmd::previews::run_photo(build), "a 1:1 build");
+    let p = lib.photo();
+    let kept: Vec<Hash128> = lib.s.media.discard_terms(&p).iter().map(|t| Session::full_view_key(&p, *t)).collect();
+    assert_eq!(kept.len(), 2, "the file's own, and what the last render of the photo reported");
+    let on_thumbnail = kept[1];
+    assert_ne!(on_thumbnail, made_from_thumbnail, "the version of the thumbnail's file is in it");
+    assert!(lib.s.media.rendered.contains(on_thumbnail), "the build kept its 1:1 preview under the thumbnail file's version");
+    // one more made while the original was there
+    let own = kept[0];
+    lib.s.media.rendered.put(own, Arc::new(lcc_raster::Rgba8::new(2, 2)));
+    // the original is back: nothing the session expects of the photo is a stand-in's any more
+    lib.original_returns();
+    assert_eq!(lib.s.media.predicted_stand_in(&p), StandIn::Own);
     let r = crate::cmd::previews::discard_full(&lib.s, &[id], None);
-    assert_eq!(r.removed, keys.len(), "one made from each: the file's own, the thumbnail and the preview");
-    for key in &keys {
-        assert!(!lib.s.media.rendered.contains(*key));
-    }
+    assert_eq!(r.removed, 2, "the file's own and the thumbnail's");
+    assert!(!lib.s.media.rendered.contains(own));
+    assert!(!lib.s.media.rendered.contains(on_thumbnail), "the one made from the thumbnail is found though the original is back");
+}
+
+/// What was made in an earlier launch from a stand-in is under a version of the file that this launch, which has not
+/// rendered the photo, cannot name: a discard does not find it (it is left to the cache's size limit, which is the
+/// pin of what is not done here, not a promise).
+#[test]
+fn a_discard_does_not_find_a_stand_in_picture_of_an_earlier_launch_that_this_one_has_not_rendered() {
+    let mut lib = Synced::new("discard-earlier");
+    let id = lib.id;
+    lib.thumbnail_arrives();
+    assert!(crate::cmd::previews::run_photo(crate::cmd::previews::jobs_for(&mut lib.s, id, None)));
+    let p = lib.photo();
+    let earlier = Session::full_view_key(&p, lib.s.media.discard_terms(&p)[1]);
+    assert!(lib.s.media.rendered.contains(earlier), "the first launch built it");
+    let next = lib.relaunch();
+    assert!(next.media.rendered.contains(earlier), "(it is on disk: the test can tell)");
+    let r = crate::cmd::previews::discard_full(&next, &[id], None);
+    assert_eq!(r.removed, 0, "this launch has not read the thumbnail: it has no version to look under");
+    assert!(next.media.rendered.contains(earlier));
 }
 
 /// The original known to be missing, and nothing known yet of what would stand in for it: no stand-in is expected (what is
@@ -482,10 +542,14 @@ fn a_job_keeps_under_the_key_its_own_maker_makes_for_what_backed_the_render() {
     for (what, cache, key_of) in jobs {
         assert_eq!(cache.asked(), key_of(StandIn::SyncThumb), "{what}: asks under the expected stand-in's key");
         for from in [StandIn::Own, StandIn::SyncThumb, StandIn::SmartPreview] {
-            assert_eq!(cache.under(Some(from)), key_of(from), "{what}: kept under the key of {from:?}");
+            assert_eq!(cache.under(Some(Made::of(Backing::unversioned(from)))), key_of(from), "{what}: kept under the key of {from:?}");
         }
         assert_eq!(cache.under(None), cache.asked(), "{what}: not knowing what backed it is the key asked");
-        assert_ne!(cache.under(Some(StandIn::Own)), cache.under(Some(StandIn::SmartPreview)), "{what}: the files differ");
+        assert_ne!(
+            cache.under(Some(Made::of(Backing::OWN))),
+            cache.under(Some(Made::of(Backing::unversioned(StandIn::SmartPreview)))),
+            "{what}: the files differ"
+        );
     }
 }
 
@@ -790,24 +854,32 @@ fn a_held_source_made_from_the_original_backs_a_photo_found_offline_since() {
 fn the_memo_of_stand_ins_is_bounded_and_holds_only_what_the_files_got_wrong() {
     let memo = media::StandInMemo::default();
     let basis = |n: u64| media::Basis::of_test(n);
+    let kind = Backing::unversioned;
     for n in 0..10u64 {
-        memo.learn(PhotoId(n), basis(1), StandIn::Own, StandIn::Own);
+        memo.learn(PhotoId(n), basis(1), kind(StandIn::Own), kind(StandIn::Own));
     }
     assert_eq!(memo.len(), 0, "the files were right: nothing is held");
-    memo.learn(PhotoId(1), basis(1), StandIn::Own, StandIn::SmartPreview);
-    assert_eq!(memo.recall(PhotoId(1), basis(1)), Some(StandIn::SmartPreview));
-    assert_eq!(memo.recall(PhotoId(1), basis(2)), None, "another state: not believed");
+    memo.learn(PhotoId(1), basis(1), kind(StandIn::Own), kind(StandIn::SmartPreview));
+    assert_eq!(memo.recall(PhotoId(1), basis(1), kind(StandIn::Own)), Some(kind(StandIn::SmartPreview)));
+    assert_eq!(memo.recall(PhotoId(1), basis(2), kind(StandIn::Own)), None, "another state: not believed");
+    assert_eq!(memo.recall(PhotoId(1), basis(1), kind(StandIn::SyncThumb)), None, "the files say something else now: not believed");
     // right again later: the entry stays, as it is kept up to date
-    memo.learn(PhotoId(1), basis(1), StandIn::SmartPreview, StandIn::SyncThumb);
-    assert_eq!(memo.recall(PhotoId(1), basis(1)), Some(StandIn::SyncThumb));
-    memo.learn(PhotoId(1), basis(1), StandIn::SyncThumb, StandIn::SyncThumb);
-    assert_eq!(memo.recall(PhotoId(1), basis(1)), Some(StandIn::SyncThumb), "right again: still held");
+    memo.learn(PhotoId(1), basis(1), kind(StandIn::SmartPreview), kind(StandIn::SyncThumb));
+    assert_eq!(memo.recall(PhotoId(1), basis(1), kind(StandIn::SmartPreview)), Some(kind(StandIn::SyncThumb)));
+    memo.learn(PhotoId(1), basis(1), kind(StandIn::SyncThumb), kind(StandIn::SyncThumb));
+    assert_eq!(memo.recall(PhotoId(1), basis(1), kind(StandIn::SyncThumb)), Some(kind(StandIn::SyncThumb)), "right again: still held");
+    // the file's version is learned too: the files' guess has none, so a stand-in is held at once
+    let file = Backing::of(StandIn::SyncThumb, 77);
+    memo.learn(PhotoId(2), basis(1), kind(StandIn::SyncThumb), file);
+    assert_eq!(memo.recall(PhotoId(2), basis(1), kind(StandIn::SyncThumb)), Some(file));
+    assert_eq!(memo.last(PhotoId(2)), Some(file), "and is what a discard looks under, whatever the state now");
+    assert_eq!(memo.recall(PhotoId(2), basis(2), kind(StandIn::SyncThumb)), None);
     for n in 0..media::MEMO_PHOTOS as u64 + 5 {
-        memo.learn(PhotoId(1000 + n), basis(1), StandIn::Own, StandIn::SmartPreview);
+        memo.learn(PhotoId(1000 + n), basis(1), kind(StandIn::Own), kind(StandIn::SmartPreview));
         assert!(memo.len() <= media::MEMO_PHOTOS, "bounded");
     }
     let newest = PhotoId(1000 + media::MEMO_PHOTOS as u64 + 4);
-    assert_eq!(memo.recall(newest, basis(1)), Some(StandIn::SmartPreview), "the newest is kept");
+    assert_eq!(memo.recall(newest, basis(1), kind(StandIn::Own)), Some(kind(StandIn::SmartPreview)), "the newest is kept");
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -914,7 +986,11 @@ fn the_stand_in_a_key_asks_under_is_the_one_the_render_is_made_from_for_every_st
                     let after = lib.s.media.predicted_stand_in(&lib.photo());
                     assert_eq!(after, expected, "{what}: the request after the render");
                     let next = loupe(&mut lib.s, id);
-                    assert_eq!(next.view_cache.as_ref().map(|c| c.under(Some(expected))), Some(view_key(&next)), "{what}: asked under its kept key");
+                    assert_eq!(
+                        next.view_cache.as_ref().map(|c| c.under(ran.loaded.as_ref().map(|s| Made::of(s.backing())))),
+                        Some(view_key(&next)),
+                        "{what}: asked under its kept key"
+                    );
                     assert!(next.cached_view().is_some(), "{what}: the picture is found");
                     release.store(true, std::sync::atomic::Ordering::Release);
                 }
@@ -988,14 +1064,152 @@ fn every_kind_of_job_reports_what_backed_its_render() {
     }
 }
 
-/// A photo the files are right about is not held by the memo, and the photo's file changing does not hold the old
-/// report.
+/// A photo whose original is there is not held by the memo; one a stand-in backs is held with the version of its file
+/// (which the files known to be there cannot say), and the photo's file changing does not hold the old report.
 #[test]
-fn a_render_the_files_predicted_leaves_nothing_in_the_memo() {
+fn a_render_of_the_files_own_leaves_nothing_in_the_memo_and_a_stand_ins_leaves_the_version_of_its_file() {
     let mut lib = Synced::new("right");
     let id = lib.id;
     lib.preview_arrives();
     assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::SmartPreview, "the original is away");
+    assert_eq!(lib.s.media.predicted_backing(&lib.photo()), Backing::unversioned(StandIn::SmartPreview), "the files do not say which version");
     assert_eq!(loupe(&mut lib.s, id).run().loaded.map(|s| s.stand_in), Some(StandIn::SmartPreview));
+    assert_eq!(lib.s.media.learned_stand_in_count(), 1, "the render says which version of the file it read");
+    let version = lib.s.media.predicted_backing(&lib.photo());
+    assert_eq!(version.stand_in, StandIn::SmartPreview);
+    assert_ne!(version.version, 0, "a file that is there has a version");
+    // the original is there: the files are right, and nothing of it is held for another photo
+    let mut lib = Synced::new("right-own");
+    lib.original_returns();
+    assert_eq!(loupe(&mut lib.s, lib.id).run().loaded.map(|s| s.stand_in), Some(StandIn::Own));
     assert_eq!(lib.s.media.learned_stand_in_count(), 0, "the files said it");
+}
+
+/// A thumbnail sent again over a thumbnail, or a smart preview made again over one, is the same kind of stand-in and
+/// another file: what was kept of the old one is found by no key of the new, in this launch and the next, and is not
+/// removed (a photo that goes back to the old file finds it).
+#[test]
+fn a_thumbnail_sent_again_is_another_file_and_what_was_kept_of_the_old_one_is_not_served() {
+    let mut lib = Synced::new("resent");
+    let id = lib.id;
+    lib.thumbnail_arrives();
+    let job = loupe(&mut lib.s, id);
+    let ran_as = job.clone();
+    let r = job.run();
+    assert_eq!(r.loaded.as_ref().map(|s| s.stand_in), Some(StandIn::SyncThumb));
+    let old = kept_view_key(&ran_as, &r);
+    let before = loupe(&mut lib.s, id);
+    assert_eq!(view_key(&before), old, "the next request asks under the file it read");
+    assert!(before.cached_view().is_some());
+    // the same kind of file arrives again, a different one
+    let p = lib.photo();
+    let path = crate::smart::sharded_file_path(&crate::smart::thumb_dir(&lib.dir), &p);
+    let img = lcc_scenes::demo_library()[0].render(1200, 800);
+    std::fs::write(&path, crate::smart::encode_as(&img, None, &crate::smart::THUMB).unwrap()).unwrap();
+    lib.s.media.note_arrived(id);
+    crate::device_sync::arrived_file(&mut lib.s.media, &p, lcc_sync::pill::Depth::Thumb, lcc_sync::pill::Depth::Thumb);
+    assert_eq!(lib.s.media.predicted_stand_in(&p), StandIn::SyncThumb, "the same kind");
+    let after = loupe(&mut lib.s, id);
+    assert_ne!(view_key(&after), old, "another key");
+    assert!(after.cached_view().is_none(), "the old file's picture is not served");
+    let ran_as = after.clone();
+    let r = after.run();
+    let new = kept_view_key(&ran_as, &r);
+    assert_ne!(new, old, "kept under the new file's version");
+    assert!(loupe(&mut lib.s, id).cached_view().is_some(), "and found by the request after");
+    assert!(lib.s.media.rendered.contains(old), "the old file's picture is not removed");
+    // the next launch: the same file, the same versions: nothing of the old is served, and a render finds the new one
+    let mut next = lib.relaunch();
+    let again = loupe(&mut next, id);
+    assert!(again.cached_view().is_none(), "a launch that has not read the file does not know its version");
+    let ran_as = again.clone();
+    let r = again.run();
+    assert_eq!(kept_view_key(&ran_as, &r), new, "it reads the file there is: the new version");
+    assert!(loupe(&mut next, id).cached_view().is_some());
+}
+
+/// What an arrival outdates is dropped: the decoded sources made from a file that the arrival replaced or bettered (the
+/// original, the same kind of stand-in again, the better stand-in), not those it leaves as they were (a thumbnail that
+/// comes while the smart preview is held, or while nothing is).
+#[test]
+fn an_arrival_drops_the_decoded_sources_it_outdates_and_only_those() {
+    use lcc_sync::pill::Depth;
+    let mut lib = Synced::new("drops");
+    let id = lib.id;
+    lib.thumbnail_arrives();
+    let job = loupe(&mut lib.s, id);
+    let level = job.level;
+    let held = job.run().loaded.expect("a decoded source");
+    let p = lib.photo();
+    for (old, came, drops) in [
+        (Depth::Thumb, Depth::Thumb, true),
+        (Depth::Preview, Depth::Preview, true),
+        (Depth::Thumb, Depth::Preview, true),
+        (Depth::Preview, Depth::Full, true),
+        (Depth::Thumb, Depth::Full, true),
+        (Depth::Full, Depth::Full, true),
+        (Depth::Preview, Depth::Thumb, false),
+        (Depth::None, Depth::Thumb, false),
+        (Depth::None, Depth::Preview, false),
+    ] {
+        lib.s.media.insert_source(id, level, held.clone());
+        assert!(lib.s.media.has_source(id, level));
+        crate::device_sync::arrived_file(&mut lib.s.media, &p, old, came);
+        assert_eq!(!lib.s.media.has_source(id, level), drops, "{came:?} arriving where {old:?} was held");
+    }
+}
+
+/// The original arriving at the photo's own path is known to be there at once, not when its answer is next checked (until
+/// then a loupe asked under the stand-in's key and was served its picture while the decode read the original).
+#[test]
+fn the_original_arriving_is_known_to_be_there_at_once() {
+    let mut lib = Synced::new("original-arrives");
+    lib.preview_arrives();
+    let path = lib.original();
+    lib.s.media.availability.run_in_background(Arc::new(|| {}));
+    lib.s.media.availability.removed(&path);
+    assert_eq!(lib.s.media.availability.peek(&path), Some(false), "known to be gone");
+    let p = lib.photo();
+    // (the preview and the thumbnail arriving say nothing of the original)
+    crate::device_sync::arrived_file(&mut lib.s.media, &p, lcc_sync::pill::Depth::None, lcc_sync::pill::Depth::Preview);
+    assert_eq!(lib.s.media.availability.peek(&path), Some(false));
+    crate::device_sync::arrived_file(&mut lib.s.media, &p, lcc_sync::pill::Depth::Preview, lcc_sync::pill::Depth::Full);
+    assert_eq!(lib.s.media.availability.peek(&path), Some(true), "the original is there now");
+    assert_eq!(lib.s.media.predicted_stand_in(&p), StandIn::Own, "so nothing stands in for it");
+}
+
+/// A face tile cut from the camera's preview (not read from a stand-in) is kept for the photo's own file, whatever the job
+/// expected: a photo whose original does not decode is predicted to be stood in for, and its tile cut from the file's own
+/// embedded preview is under the file's key.
+#[test]
+fn a_face_tile_cut_from_the_files_own_preview_is_kept_under_the_files_own_key() {
+    let mut lib = Synced::new("cut");
+    let id = lib.id;
+    lib.preview_arrives();
+    lib.original_does_not_decode();
+    // the render reports what stood in (the smart preview): the tile's job expects it from now on
+    assert_eq!(loupe(&mut lib.s, id).run().loaded.map(|s| s.stand_in), Some(StandIn::SmartPreview));
+    let mut tile = face(&mut lib.s, id);
+    assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::SmartPreview);
+    let (w, h) = (3000, 2000);
+    tile.preview_cut = Some(crate::face_tiles::PreviewCut {
+        path: lib.original(),
+        loader: Arc::new(move |_, _| Some(lcc_raster::Rgba8::new(w, h))),
+        want: 512,
+        min: 100,
+        rect: lcc_geom::Rect { x0: 0.45, y0: 0.45, x1: 0.49, y1: 0.50 },
+        aspect: 1.5,
+        edge: 128,
+    });
+    let asked = cache_key(&tile);
+    assert!(!lib.s.media.rendered.contains(asked), "(nothing is under it yet)");
+    let r = tile.run();
+    assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
+    assert!(r.loaded.is_none(), "cut, not rendered");
+    assert!(!lib.s.media.rendered.contains(asked), "not under the key of the stand-in it expected");
+    // the key a job that expects the file asks under (what the render reported is forgotten: the files say it is there)
+    lib.s.media.forget(id);
+    let own = cache_key(&face(&mut lib.s, id));
+    assert_ne!(own, asked, "the job expected the stand-in, whose key is not the file's");
+    assert!(lib.s.media.rendered.contains(own), "kept for the file's own");
 }

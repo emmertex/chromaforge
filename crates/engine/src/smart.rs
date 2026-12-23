@@ -695,6 +695,9 @@ pub fn load(path: &Path, stand_in: crate::media::StandIn) -> Result<crate::media
 /// size). `stand_in` is which kind of stand-in the file at `path` is (a smart preview or a thumbnail device sync
 /// brought), as the caller chose it ([`crate::media::Proxy`]): the decode records it as what its pixels came from.
 pub fn load_fit(path: &Path, max_edge: Option<usize>, stand_in: crate::media::StandIn) -> Result<crate::media::DecodedSource, String> {
+    // (the version is taken before the file is read: one replaced in between has the older version with the newer pixels,
+    // where one taken after would have the newer version with the older pixels, which a later request would be served)
+    let version = crate::files::file_version(path);
     let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     decode_fit(&b, max_edge).map(|(image, camera_tone, info)| crate::media::DecodedSource {
         image: Arc::new(image),
@@ -703,6 +706,7 @@ pub fn load_fit(path: &Path, max_edge: Option<usize>, stand_in: crate::media::St
         denoised: None,
         options: Default::default(),
         stand_in,
+        stand_in_version: version,
         reduced: false,
     })
 }
