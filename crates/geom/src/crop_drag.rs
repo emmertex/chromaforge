@@ -1068,8 +1068,6 @@ mod tests {
         assert!(overlaps_turned_photo(Rect::new(W - 1e-3, 0.0, W + 10.0, H), 0.0, W, H), "a sliver is");
     }
 
-    /// A move takes the frame by `pointer - grab` (right/down positive); swapping the two moves it the opposite way by
-    /// the same amount (loupe pointer drag swaps them; arrow keys don't).
     fn drawn(from: Point, to: Point, aspect: Option<f64>, angle: f64, extend: bool) -> CropGeometry {
         draw_crop(CropGeometry { angle, ..Default::default() }, from, to, W, H, aspect, extend)
     }
@@ -1168,6 +1166,8 @@ mod tests {
         assert!(draw_portrait(Some(true), f64::NAN, 1.0));
     }
 
+    /// A move takes the frame by `pointer - grab` (right/down positive); swapping the two moves it the opposite way by
+    /// the same amount (loupe pointer drag swaps them; arrow keys don't).
     #[test]
     fn a_move_goes_the_way_from_grab_to_pointer() {
         let start = geo(0.4, 0.4, 0.6, 0.6);
