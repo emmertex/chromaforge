@@ -353,9 +353,9 @@ impl Session {
     fn queue_keyword_words(&mut self, enc: &Arc<dyn Encoder>, words: Vec<String>, key: u64, row: &TaskGuard) -> crate::Result<()> {
         let enc = Arc::clone(enc);
         let handle = row.handle();
-        let mut words = Some(words);
+        // The queue runs a job again on the CPU when the graphics card fails it (`JobError::Device`), so the list is
+        // kept, not taken, and the vectors are made afresh.
         let job = Job::new(WORDS_KEY, move |ctx: &Ctx| -> Result<Output, JobError> {
-            let words = words.take().ok_or_else(|| JobError::Failed("the word list was already used".into()))?;
             let mut vectors = Vec::with_capacity(words.len());
             for w in &words {
                 ctx.check()?;
@@ -368,7 +368,7 @@ impl Session {
                 }
                 vectors.push(v);
             }
-            Ok(Box::new(WordsOutput { tag: enc.manifest().tag(), key, words, vectors }))
+            Ok(Box::new(WordsOutput { tag: enc.manifest().tag(), key, words: words.clone(), vectors }))
         })
         .name("Word list")
         .priority(Priority::Interactive);
@@ -620,6 +620,38 @@ mod tests {
         assert_eq!(r["leftAsIs"], json!([a.0]), "{r}");
         assert_eq!(r["written"].as_array().map(Vec::len), Some(1), "{r}");
         assert_eq!(std::fs::read_to_string(&theirs_path).unwrap(), theirs, "left as the other app saved it");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The queue runs a job again on the CPU when the graphics card fails it: the word list, taken by the first run,
+    /// must still be there for the second (N03), so a failing card does not end the run.
+    #[test]
+    fn a_word_list_the_graphics_card_fails_is_finished_on_the_cpu() {
+        let d = std::env::temp_dir().join(format!("lc-aikw-gpufails-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (src, photos, models) = (d.join("synthetic-src"), d.join("photos"), d.join("ml-models"));
+        std::fs::create_dir_all(&photos).unwrap();
+        lcc_ml::Clip::write_synthetic_dir(&src, "test-clip").unwrap();
+        crate::tests_xmp::write_png(&photos.join("a.png"), 3);
+        let mut s = Session::new().with_fs();
+        s.ml_models_dir = Some(models.clone());
+        s.open_library(d.join("lib"), false).unwrap();
+        s.execute("library.import", &json!({"paths": [photos.to_string_lossy()]})).unwrap();
+        s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
+        s.ml_queue_with(lcc_ml::Config::default(), Box::new(|| Ok("Test GPU".into())));
+        let clip = lcc_ml::Clip::load_lazy(&models.join("test-clip")).unwrap();
+        let tag = clip.manifest().tag();
+        s.ml.encoder = Some((tag, Arc::new(crate::tests_ml::FailsOnGpu(Arc::new(clip)))));
+        s.execute(
+            "ml.keywords.settings",
+            &json!({"builtin": false, "extra": "golden sunset, deep blue ocean, green forest, purple flower", "minScore": -1, "minZ": 0}),
+        )
+        .unwrap();
+        let a = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+        let r = s.execute("photo.aiKeywords", &json!({"ids": [a.0], "wait": true})).unwrap();
+        assert_eq!(r["done"], true, "{r}");
+        assert!(r.get("error").is_none(), "the word list was made on the CPU: {r}");
+        assert_eq!(r["taggedCount"], 1, "{r}");
         let _ = std::fs::remove_dir_all(&d);
     }
 
