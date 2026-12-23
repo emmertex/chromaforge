@@ -27,6 +27,9 @@ pub const MAX_MODEL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum number of files a single model manifest may declare.
 pub const MAX_MANIFEST_FILES: usize = 16;
 
+/// The largest embedding a model, or a head fitted on its embeddings ([`crate::aesthetic`], [`crate::orient`]), may have.
+pub const MAX_EMBED_DIM: usize = 4096;
+
 /// Which task in the AI stack this model serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -135,7 +138,7 @@ pub enum ManifestError {
     InvalidId(String),
     #[error("model name must not be empty")]
     EmptyName,
-    #[error("embedding dimension {0} is out of range (expected 1..=4096)")]
+    #[error("embedding dimension {0} is out of range (expected 1..={MAX_EMBED_DIM})")]
     InvalidEmbedDim(u32),
     #[error("invalid input dimensions {width}x{height} (expected 16..=2048)")]
     InvalidInputDimensions { width: u32, height: u32 },
@@ -153,6 +156,8 @@ pub enum ManifestError {
     InvalidSha256 { name: String, sha256: String },
     #[error("licence spdx identifier must not be empty")]
     EmptyLicence,
+    #[error("the manifest does not list {0:?}, which this model needs: it would be loaded without being size- or hash-checked")]
+    MissingFile(String),
 }
 
 /// Errors encountered when reading and verifying a model directory on disk.
@@ -301,7 +306,7 @@ impl ModelManifest {
         if self.name.trim().is_empty() {
             return Err(ManifestError::EmptyName);
         }
-        if self.embed_dim == 0 || self.embed_dim > 4096 {
+        if self.embed_dim == 0 || self.embed_dim as usize > MAX_EMBED_DIM {
             return Err(ManifestError::InvalidEmbedDim(self.embed_dim));
         }
         if !(16..=2048).contains(&self.input.width) || !(16..=2048).contains(&self.input.height) {
@@ -331,6 +336,16 @@ impl ModelManifest {
             return Err(ManifestError::EmptyLicence);
         }
         Ok(())
+    }
+
+    /// Fails unless every file in `names` is listed in [`Self::files`]. A loader that opens files by fixed name calls this
+    /// after [`Self::verify_dir`] / [`Self::verify_dir_sizes`], which only check what the manifest lists: a manifest that
+    /// leaves one out would otherwise pass as "verified" while that file is read unchecked.
+    pub fn require_files(&self, names: &[&str]) -> Result<(), ManifestError> {
+        match names.iter().find(|n| !self.files.iter().any(|f| f.name == **n)) {
+            Some(missing) => Err(ManifestError::MissingFile((*missing).to_string())),
+            None => Ok(()),
+        }
     }
 
     /// Sum of all declared file sizes in bytes (saturating).
@@ -419,5 +434,28 @@ mod tests {
         let mut m = sample_manifest();
         m.files[0].sha256 = "ABCD".into();
         assert!(matches!(m.validate(), Err(ManifestError::InvalidSha256 { .. })));
+    }
+
+    #[test]
+    fn the_embedding_dimension_limit_is_inclusive() {
+        let mut m = sample_manifest();
+        m.embed_dim = MAX_EMBED_DIM as u32;
+        assert_eq!(m.validate(), Ok(()));
+        m.embed_dim = MAX_EMBED_DIM as u32 + 1;
+        assert_eq!(m.validate(), Err(ManifestError::InvalidEmbedDim(MAX_EMBED_DIM as u32 + 1)));
+        m.embed_dim = 0;
+        assert_eq!(m.validate(), Err(ManifestError::InvalidEmbedDim(0)));
+        m.embed_dim = 1;
+        assert_eq!(m.validate(), Ok(()));
+    }
+
+    #[test]
+    fn require_files_names_the_first_file_the_manifest_leaves_out() {
+        let m = sample_manifest();
+        assert_eq!(m.require_files(&[]), Ok(()));
+        assert_eq!(m.require_files(&["model.safetensors"]), Ok(()));
+        assert_eq!(m.require_files(&["model.safetensors", "vocab.json", "merges.txt"]), Err(ManifestError::MissingFile("vocab.json".into())));
+        // a prefix of a listed name is not the listed name
+        assert_eq!(m.require_files(&["model.safetensor"]), Err(ManifestError::MissingFile("model.safetensor".into())));
     }
 }
