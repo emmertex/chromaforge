@@ -114,6 +114,12 @@ pub enum Gesture {
         start_angle: f64,
         a0: f32,
     },
+    /// Crop tool, Alt + drag: a new crop drawn from where the button went down (`at`, on screen). Nothing is changed
+    /// until the pointer is [`CROP_DRAW_MIN`] from there.
+    CropDraw {
+        at: Pos2,
+        drawing: Option<CropDrawing>,
+    },
     Pan {
         start: (f32, f32),
         at: Pos2,
@@ -4344,6 +4350,26 @@ pub(crate) fn click_zoom_and_pan(app: &mut LccApp, resp: &egui::Response, img: R
 
 // ------------------------------------------------------------------------ crop
 
+/// A crop being drawn, once the drag has gone far enough to draw one.
+#[derive(Clone, Debug)]
+pub struct CropDrawing {
+    /// The crop there was, as shown.
+    start: lcc_geom::Rect,
+    angle: f64,
+    /// The view as the drawing started.
+    map: CanvasMap,
+    /// With a locked ratio: whether the box stands upright (it turns only past [`lcc_geom::DRAW_TURN_DELAY_DEG`]).
+    portrait: Option<bool>,
+}
+
+/// How far (screen points) an Alt + drag goes before it draws: less is a click.
+const CROP_DRAW_MIN: f32 = 6.0;
+
+/// Alt alone (not with Ctrl, which AltGr also holds, nor Cmd) makes a drag in the crop tool draw a new crop.
+fn draw_modifier(m: egui::Modifiers) -> bool {
+    m.alt && !m.ctrl && !m.command
+}
+
 /// The crop tool on the photo: drawn, and (with `input`) acting on the pointer and the keys.
 #[allow(clippy::too_many_arguments)]
 fn crop_overlay(
@@ -4439,7 +4465,7 @@ fn crop_overlay(
     };
     // a crop drag cut short (the tool closed before the release) leaves its gesture behind: with no
     // button held it is over
-    if matches!(app.gesture, Some(Gesture::CropRotate { .. } | Gesture::CropHandle { .. }))
+    if matches!(app.gesture, Some(Gesture::CropRotate { .. } | Gesture::CropHandle { .. } | Gesture::CropDraw { .. }))
         && !resp.drag_stopped()
         && !ui.input(|i| i.pointer.any_down())
     {
@@ -4450,7 +4476,14 @@ fn crop_overlay(
     let pointer = resp.hover_pos().or_else(|| if rotating { ui.input(|i| i.pointer.latest_pos()) } else { None });
     // with ⌘ held a drag draws a level line (the straighten crosshair, set above), not a rotation
     let straightening = !rotating && ui.input(|i| i.modifiers.command);
-    if let Some(hq) = pointer.filter(|_| !straightening) {
+    // with Alt held a drag draws a new crop (not by touch). A button already down without it began another drag,
+    // which keeps its own pointer
+    let drawing = matches!(app.gesture, Some(Gesture::CropDraw { .. }))
+        || app.gesture.is_none() && ui.input(|i| draw_modifier(i.modifiers) && !i.any_touches() && !i.pointer.any_down());
+    if drawing && pointer.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+    if let Some(hq) = pointer.filter(|_| !straightening && !drawing) {
         // a move or resize drag keeps its pointer wherever it goes, even past the box
         let held = match app.gesture {
             Some(Gesture::CropHandle { handle, .. }) => Some(usize::from(handle)),
@@ -4496,6 +4529,15 @@ fn crop_overlay(
     {
         let zone = crop_zone(&pts, q, inside(q));
         ui.data_mut(|m| m.insert_temp(zone_key, zone));
+        // (Alt counts as it is when the button goes down, whatever it does afterwards)
+        if ui.input(|i| draw_modifier(i.modifiers) && !i.any_touches()) {
+            app.gesture = Some(Gesture::CropDraw { at: q, drawing: None });
+        }
+    }
+    if let Some(Gesture::CropDraw { at, drawing }) = app.gesture.clone() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        crop_draw(app, ui, resp, map, frame, id, at, drawing);
+        return;
     }
     if resp.drag_started()
         && let Some(q) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
@@ -4566,6 +4608,59 @@ fn crop_overlay(
     if let Some(at) = readout_at {
         // the canvas (the loupe's own rect), not the photo: rotating happens in the margin around it
         angle_readout(ui, at, shown_angle, resp.rect);
+    }
+}
+
+/// An Alt + drag that started at `at`: the new crop follows the pointer once it is [`CROP_DRAW_MIN`] away, and the
+/// release ends it. A click, or a smaller drag, changes nothing.
+#[allow(clippy::too_many_arguments)]
+fn crop_draw(
+    app: &mut LccApp,
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    map: &CanvasMap,
+    frame: &Frame,
+    id: PhotoId,
+    at: Pos2,
+    mut drawing: Option<CropDrawing>,
+) {
+    if resp.dragged()
+        && let Some(q) = resp.interact_pointer_pos()
+    {
+        if drawing.is_none() && q.distance(at) >= CROP_DRAW_MIN {
+            if let Err(e) =
+                app.run("develop.beginInteraction", json!({"label": "Crop"})).and_then(|_| app.begin_crop().map(|_| serde_json::Value::Null))
+            {
+                app.ui.status = e;
+                let _ = app.session.cancel_interaction();
+                app.gesture = None;
+                return;
+            }
+            let g = shown_crop(&app.session.develop_of(id).unwrap_or_default(), frame);
+            drawing = Some(CropDrawing { start: g.rect, angle: g.angle, map: map.clone(), portrait: None });
+            // the photo stays where it is while the box is drawn
+            app.crop_layout = (app.ui.settings.crop_drag_moves == CropDragMoves::Photo).then(|| CropLayout::Frozen(map.clone()));
+        }
+        if let Some(d) = &mut drawing {
+            let by = q - at;
+            let portrait = lcc_geom::draw_portrait(d.portrait, f64::from(by.x), f64::from(by.y));
+            d.portrait = Some(portrait);
+            let (from, to) = (to_straight(d.map.norm(at), d.angle, frame), to_straight(d.map.norm(q), d.angle, frame));
+            let r = d.start;
+            let _ = app.run(
+                "crop.drag",
+                json!({"handle": "new", "from": [from.x, from.y], "to": [to.x, to.y], "start": [r.x0, r.y0, r.x1, r.y1], "portrait": portrait}),
+            );
+        }
+        app.gesture = Some(Gesture::CropDraw { at, drawing: drawing.clone() });
+    }
+    // (a click ends without a drag)
+    if resp.drag_stopped() || !ui.input(|i| i.pointer.any_down()) {
+        app.gesture = None;
+        app.crop_layout = None;
+        if drawing.is_some() {
+            let _ = app.run("develop.endInteraction", json!({}));
+        }
     }
 }
 
