@@ -305,19 +305,35 @@ pub fn check(paths: &[String], album: &str) -> Result<String, String> {
 /// ([`MAX_ALBUM_BYTES`]) and the script stay below a quarter of that.
 pub const BATCH: usize = 200;
 
+/// What an import has got done: kept as each batch ends, so a failure (or a panic) in a later one
+/// doesn't lose the media items Photos already added.
+#[derive(Debug, Default)]
+struct Progress {
+    /// The media items the finished batches added.
+    ids: Vec<String>,
+    /// Files in those batches (all of them were sent to Photos; duplicates it skipped add no item).
+    files_sent: usize,
+}
+
+fn progress_of(p: &Mutex<Progress>) -> std::sync::MutexGuard<'_, Progress> {
+    p.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Run osascript for a checked request (`album` trimmed; see [`check`]): [`BATCH`] files at a
 /// time, all within [`timeout_for`] the whole request. The first run makes the album when it is
-/// missing; the others find it.
-fn execute(runner: &Runner, paths: &[String], album: &str) -> Result<Imported, String> {
+/// missing; the others find it. `progress` gets each finished batch's items, so the caller still
+/// has them when a later batch fails.
+fn execute(runner: &Runner, paths: &[String], album: &str, progress: &Mutex<Progress>) -> Result<Imported, String> {
     let limit = timeout_for(paths.len());
     let deadline = std::time::Instant::now() + limit;
-    let mut ids = Vec::new();
     for (i, batch) in paths.chunks(BATCH).enumerate() {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         let out = if left.is_zero() { Err(RunError::Timeout(limit)) } else { runner(&osascript_args(album, batch), left) };
         let failed = match out {
             Ok(out) if out.status == Some(0) => {
-                ids.extend(parse_ids(&out.stdout));
+                let mut g = progress_of(progress);
+                g.ids.extend(parse_ids(&out.stdout));
+                g.files_sent = g.files_sent.saturating_add(batch.len());
                 continue;
             }
             Ok(out) => explain(&out, album),
@@ -328,16 +344,25 @@ fn execute(runner: &Runner, paths: &[String], album: &str) -> Result<Imported, S
         if i == 0 {
             return Err(failed);
         }
-        return Err(format!("{failed} (Photos had added {} of the {} files before that.)", ids.len(), paths.len()));
+        let g = progress_of(progress);
+        let rest = paths.len().saturating_sub(g.files_sent);
+        return Err(format!(
+            "{failed} (Photos had added {} item(s) for the first {} of the {} files before that; the other {rest} were not sent. export.photosImports lists the items it added.)",
+            g.ids.len(),
+            g.files_sent,
+            paths.len()
+        ));
     }
+    let ids = std::mem::take(&mut progress_of(progress).ids);
     Ok(Imported { ids, requested: paths.len(), album: (!album.is_empty()).then(|| album.to_string()) })
 }
 
 /// Add `paths` (absolute paths of existing files) to Photos, into `album` when it isn't blank,
-/// here and now.
+/// here and now. Not for the product's own paths: it takes no import slot, so it can run beside
+/// another import (those use [`import_job`] or a [`Reservation`]); it is what the tests call.
 pub fn import(runner: &Runner, paths: &[String], album: &str) -> Result<Imported, String> {
     let album = check(paths, album)?;
-    execute(runner, paths, &album)
+    execute(runner, paths, &album, &Mutex::new(Progress::default()))
 }
 
 /// How an import ended.
@@ -370,6 +395,8 @@ pub struct ImportJob {
     announced: AtomicBool,
     /// When Photos was asked (the import started): `None` while an export still writes its files.
     started: Mutex<Option<std::time::Instant>>,
+    /// What the finished batches got done: reported when a later batch fails.
+    progress: Mutex<Progress>,
 }
 
 impl ImportJob {
@@ -425,7 +452,8 @@ impl ImportJob {
     }
 
     /// `{job, running, requested, album}` (`exporting: true` while an export is still writing its
-    /// files), and once finished `{imported, ids, warning?}`, `{error}` or `{skipped}`.
+    /// files), and once finished `{imported, ids, warning?}`, `{error}` (plus `{imported, ids, filesSent}`
+    /// when earlier batches had already been added) or `{skipped}`.
     pub fn json(&self) -> Value {
         let mut v = json!({"job": self.id, "running": true, "requested": self.requested(), "album": self.album});
         if self.exporting.load(Ordering::Relaxed) {
@@ -442,6 +470,14 @@ impl ImportJob {
             Some(Outcome::Failed(e)) => {
                 v["running"] = json!(false);
                 v["error"] = json!(e);
+                // a later batch failed after earlier ones were added: say what Photos has, and how
+                // many of the files (in request order) were sent, so a retry can leave them out
+                let done = progress_of(&self.progress);
+                if done.files_sent > 0 {
+                    v["imported"] = json!(done.ids.len());
+                    v["ids"] = json!(done.ids);
+                    v["filesSent"] = json!(done.files_sent);
+                }
             }
             Some(Outcome::Skipped { why, cancelled }) => {
                 v["running"] = json!(false);
@@ -499,6 +535,7 @@ impl Imports {
             outcome: Mutex::new(None),
             announced: AtomicBool::new(false),
             started: Mutex::new(None),
+            progress: Mutex::new(Progress::default()),
         });
         g.1.push(job.clone());
         let excess = g.1.len().saturating_sub(KEPT_JOBS);
@@ -641,7 +678,7 @@ impl Drop for Completion<'_> {
 /// caller.
 fn run_to_completion(runner: &Runner, job: &ImportJob, paths: &[String], album: &str) {
     let _done = Completion(job);
-    let out = crate::guard::catch("the Apple Photos import", || execute(runner, paths, album)).unwrap_or_else(|_| Err(STOPPED.into()));
+    let out = crate::guard::catch("the Apple Photos import", || execute(runner, paths, album, &job.progress)).unwrap_or_else(|_| Err(STOPPED.into()));
     job.finish(out.map_or_else(Outcome::Failed, Outcome::Imported));
 }
 
@@ -831,6 +868,11 @@ mod tests {
         (r, calls)
     }
 
+    /// [`execute`] without a job to keep its progress.
+    fn run(runner: &Runner, paths: &[String], album: &str) -> Result<Imported, String> {
+        execute(runner, paths, album, &Mutex::new(Progress::default()))
+    }
+
     fn ok(stdout: &str) -> Result<Output, RunError> {
         Ok(Output { status: Some(0), stdout: stdout.into(), stderr: String::new() })
     }
@@ -979,7 +1021,7 @@ mod tests {
             r.lock().unwrap().push((files, args.iter().map(|a| a.len() + 1).sum(), limit));
             Ok(Output { status: Some(0), stdout: (0..files).map(|i| format!("ID-{i}\n")).collect(), stderr: String::new() })
         });
-        let got = execute(&runner, &paths, "Big").unwrap();
+        let got = run(&runner, &paths, "Big").unwrap();
         assert_eq!((got.ids.len(), got.requested, got.warning()), (10_000, 10_000, None));
         let runs = runs.lock().unwrap().clone();
         assert_eq!(runs.len(), 10_000 / BATCH);
@@ -1001,8 +1043,11 @@ mod tests {
             }
             Ok(Output { status: Some(0), stdout: (0..files).map(|i| format!("ID-{i}\n")).collect(), stderr: String::new() })
         });
-        let e = execute(&runner, &paths[..450], "Big").unwrap_err();
-        assert!(e.contains("cancelled") && e.contains("200 of the 450 files"), "{e}");
+        let e = run(&runner, &paths[..450], "Big").unwrap_err();
+        assert!(
+            e.contains("cancelled") && e.contains("200 item(s) for the first 200 of the 450 files") && e.contains("the other 250 were not sent"),
+            "{e}"
+        );
         assert_eq!(*calls.lock().unwrap(), 2, "nothing more is sent after a failed batch");
 
         // the batches share the request's one deadline: time a batch takes comes off the next one's
@@ -1014,12 +1059,75 @@ mod tests {
             let files = args.len() - args.iter().position(|a| a == MARKER).unwrap() - 2;
             Ok(Output { status: Some(0), stdout: (0..files).map(|i| format!("ID-{i}\n")).collect(), stderr: String::new() })
         });
-        execute(&runner, &paths[..450], "Big").unwrap();
+        run(&runner, &paths[..450], "Big").unwrap();
         let limits = limits.lock().unwrap().clone();
         assert_eq!(limits.len(), 3);
         let whole = timeout_for(450);
         assert!(limits[0] <= whole && limits[0] > whole - Duration::from_millis(250), "{limits:?}");
         assert!(limits[1] <= whole - Duration::from_millis(300) && limits[2] <= whole - Duration::from_millis(600), "{limits:?}");
+    }
+
+    /// Review dd71 D004: a batch that fails after earlier ones were added keeps their items on the
+    /// job (`export.photosImports`), however it fails: the request is not lost to a bare count, and a
+    /// retry can leave out the files already sent.
+    #[test]
+    fn a_later_batch_failing_keeps_what_the_earlier_ones_added() {
+        let (dir, paths) = files("partial", 2 * BATCH + 50);
+        let imports = Imports::default();
+        let answer = |args: &[String], call: usize| {
+            let at = args.iter().position(|a| a == MARKER).unwrap();
+            let files = args.len() - at - 2;
+            Output { status: Some(0), stdout: (0..files).map(|i| format!("B{call}-{i}\n")).collect(), stderr: String::new() }
+        };
+        // batch 2 fails with a Photos error: the first batch's 200 items are on the job
+        let calls = Arc::new(Mutex::new(0));
+        let c = calls.clone();
+        let runner: Runner = Arc::new(move |args: &[String], _| {
+            let n = {
+                let mut g = c.lock().unwrap();
+                *g += 1;
+                *g
+            };
+            Ok(if n == 2 { failed("execution error: User canceled. (-128)") } else { answer(args, n) })
+        });
+        let job = import_job(&runner, &imports, paths.clone(), "Trip", false, None).unwrap();
+        let v = job.json();
+        assert_eq!(
+            (v["running"].as_bool(), v["imported"].as_u64(), v["filesSent"].as_u64(), v["requested"].as_u64()),
+            (Some(false), Some(200), Some(200), Some(450)),
+            "{v}"
+        );
+        assert_eq!(v["ids"].as_array().map(Vec::len), Some(200));
+        assert_eq!((v["ids"][0].as_str(), v["ids"][199].as_str()), (Some("B1-0"), Some("B1-199")));
+        let e = v["error"].as_str().unwrap();
+        assert!(e.contains("cancelled") && e.contains("200 item(s) for the first 200 of the 450") && e.contains("export.photosImports"), "{e}");
+        // the same when the runner panics in the third batch
+        let calls = Arc::new(Mutex::new(0));
+        let c = calls.clone();
+        let runner: Runner = Arc::new(move |args: &[String], _| {
+            let n = {
+                let mut g = c.lock().unwrap();
+                *g += 1;
+                *g
+            };
+            if n == 3 {
+                panic!("runner exploded");
+            }
+            Ok(answer(args, n))
+        });
+        let job = import_job(&runner, &imports, paths.clone(), "Trip", false, None).unwrap();
+        let v = job.json();
+        assert_eq!((v["imported"].as_u64(), v["filesSent"].as_u64()), (Some(400), Some(400)), "{v}");
+        assert!(v["error"].as_str().unwrap().contains("stopped unexpectedly"), "{v}");
+        // a failure of the first batch has nothing to keep, and says nothing of progress
+        let (bad, _) = fake(Ok(failed("execution error: User canceled. (-128)")));
+        let v = import_job(&bad, &imports, paths.clone(), "", false, None).unwrap().json();
+        assert!(v["error"].is_string() && v.get("ids").is_none() && v.get("filesSent").is_none(), "{v}");
+        // a success reports its items as before, and no progress fields beyond them
+        let (good, _) = fake(ok("A\n"));
+        let v = import_job(&good, &imports, paths[..3].to_vec(), "", false, None).unwrap().json();
+        assert_eq!((v["imported"].as_u64(), v.get("filesSent")), (Some(1), None), "{v}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1089,7 +1197,7 @@ mod tests {
         let runs_for = |n: usize| {
             let (runner, calls) = fake(ok("ID\n"));
             let paths: Vec<String> = (0..n).map(|i| format!("/x/{i}.jpg")).collect();
-            execute(&runner, &paths, "").unwrap();
+            run(&runner, &paths, "").unwrap();
             let sizes: Vec<usize> = calls.lock().unwrap().iter().map(|a| a.len() - a.iter().position(|x| x == MARKER).unwrap() - 2).collect();
             sizes
         };
