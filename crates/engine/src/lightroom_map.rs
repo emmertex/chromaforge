@@ -399,7 +399,13 @@ pub(crate) fn map_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, started: Start
             curve.is_none() && p.relative_wb() || curve.is_some() && lcc_catalog::relative_wb_camera_as(p.colour_format(), &p.meta.camera, "lc");
         p.develop = Arc::new(p.camera_defaults_as(relative));
     }
+    // a new record (a virtual copy, a duplicate) doesn't inherit a time an earlier import stored unchecked, and the packet's
+    // own is read as if there were none
+    let is_date = |c: &str| lcc_catalog::dates::normalize_iso(&lcc_catalog::dates::capture_start(c)).is_some();
+    let inherited = if existing { None } else { m.photo.captured.take_if(|c| !is_date(c)) };
     merge_packet(ctx, src, frame, &mut m);
+    // (it dates what it puts settings on, at the import)
+    let packet_dated = m.photo.edited != previous_develop.1;
     let p = &mut m.photo;
     // Lightroom's own caption, over the cached packet's (which can lack it or be older)
     if !src.caption.is_empty() {
@@ -425,15 +431,18 @@ pub(crate) fn map_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, started: Start
     // out with a warning (the catalog's value stays in the import archive). A year or a month
     // alone (`1983`, `1983-04`: a scanned print's date, from its XMP) is kept as stated.
     let captured = text(&src.image, "captureTime");
-    let is_date = |c: &str| lcc_catalog::dates::normalize_iso(&lcc_catalog::dates::capture_start(c)).is_some();
     if is_date(captured) {
         p.captured = Some(captured.into());
     } else if !captured.is_empty() {
         m.notes.push(MapNote::CaptureTime(captured.into()));
     }
-    // a new record (a virtual copy, a duplicate) doesn't inherit a time an earlier import stored unchecked
-    if !existing && let Some(inherited) = p.captured.take_if(|c| !is_date(c)) {
-        m.notes.push(MapNote::InheritedCaptureTime(inherited));
+    // (nor does a new record keep one of the packet's that is no date)
+    if !existing && let Some(dropped) = p.captured.take_if(|c| !is_date(c)).or(inherited.filter(|_| p.captured.is_none())) {
+        m.notes.push(MapNote::InheritedCaptureTime(dropped));
+    }
+    // (nor, with a position of its own, the mark that its original's was taken away)
+    if !existing && p.meta.gps.is_some() {
+        p.meta.gps_removed = None;
     }
     if !src.keywords.is_empty() {
         p.meta.keywords = src.keywords.clone();
@@ -448,7 +457,7 @@ pub(crate) fn map_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, started: Start
     let dated = if keep_develop {
         false
     } else if !src.settings.is_empty() {
-        lightroom_settings(ctx, src, frame, &time, &mut m)
+        lightroom_settings(ctx, src, frame, fresh, &time, &mut m)
     } else if let Some(c1) = src.capture_one.as_deref() {
         capture_one_settings(ctx, c1, curve.as_deref(), fresh, &time, &mut m, tally)
     } else {
@@ -462,6 +471,12 @@ pub(crate) fn map_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, started: Start
             None if time.untouched => {}
             None => m.untimed = true,
         }
+    }
+    // The cached packet's date stays only if the catalog has none to give and the import did change the settings: what the
+    // packet changed, the settings after it can have changed back.
+    let from_catalog = if dated { !time.untouched } else { !library_edits && time.touched.is_some() };
+    if packet_dated && !fresh && !from_catalog && m.photo.develop == previous_develop.0 {
+        m.photo.edited = previous_develop.1.clone();
     }
     if keep_develop {
         (m.photo.develop, m.photo.edited) = previous_develop;
@@ -489,43 +504,65 @@ pub(crate) fn keep_unsettable_capture_time(stored: Option<&str>, p: &mut Photo) 
     note
 }
 
-/// The packet the catalog keeps a copy of (`Adobe_AdditionalMetadata`), as a sidecar's is read.
-fn merge_packet(ctx: &MapContext<'_>, src: &CatalogPhoto, frame: Frame, m: &mut Mapped) {
+/// The packet the catalog keeps a copy of (`Adobe_AdditionalMetadata`), read as a sidecar's is for photo `p`. `None`: there is
+/// none.
+fn packet(src: &CatalogPhoto, frame: Frame, p: &Photo) -> Option<Result<crate::sidecar::SidecarData, String>> {
     if src.xmp.is_empty() {
-        return;
+        return None;
     }
-    let p = &mut m.photo;
-    match lcc_meta::parse_xmp(&src.xmp).map(|mut d| {
-        // Lightroom's "not set" value (-999999) in the cached packet means no value, as in the develop text:
-        // removed before the settings are read, because an old process version's field (Shadows) is
-        // converted on reading and would no longer be recognisable afterwards (Blacks +100)
-        strip_unset_crs_fields(&mut d);
-        crate::sidecar::sidecar_from_xmp(&d, crate::crs::Target::for_photo(p))
-    }) {
-        Ok(mut sc) => {
+    let mut sc = match lcc_meta::parse_xmp(&src.xmp) {
+        Ok(mut d) => {
+            // Lightroom's "not set" value (-999999) in the cached packet means no value, as in the develop text:
+            // removed before the settings are read, because an old process version's field (Shadows) is
+            // converted on reading and would no longer be recognisable afterwards (Blacks +100)
+            strip_unset_crs_fields(&mut d);
+            crate::sidecar::sidecar_from_xmp(&d, crate::crs::Target::for_photo(p))
+        }
+        Err(e) => return Some(Err(e.to_string())),
+    };
+    if let Some(crate::sidecar::DevelopPatch::Partial(partial)) = &mut sc.develop {
+        strip_xmp_sentinels(partial);
+        // its crop, spots and masks are on the stored image, as in the develop text
+        let photo_aspect = f64::from(p.width) / f64::from(p.height);
+        crate::sidecar::orient_lightroom_patch(partial, frame.orientation, frame.stored_aspect, photo_aspect);
+    }
+    Some(Ok(sc))
+}
+
+/// Put the cached packet on the record.
+fn merge_packet(ctx: &MapContext<'_>, src: &CatalogPhoto, frame: Frame, m: &mut Mapped) {
+    match packet(src, frame, &m.photo) {
+        Some(Ok(sc)) => {
             // (the cached packet's own saved settings that could not be read: the typed warning in the report's
             // `settingsWarnings` and the plain line among its `warnings`)
             if let Some(mut w) = sc.settings_warning(|| format!("Lightroom catalog image {}", src.source_id)) {
                 w.path = format!("image {}", src.source_id);
-                w.photo = Some(p.id.0);
+                w.photo = Some(m.photo.id.0);
                 m.settings_warning = Some(w);
                 m.notes.extend(sc.settings_problem(&format!("image {} XMP", src.source_id)).map(MapNote::PacketSettings));
             }
-            if let Some(crate::sidecar::DevelopPatch::Partial(partial)) = &mut sc.develop {
-                strip_xmp_sentinels(partial);
-                // its crop, spots and masks are on the stored image, as in the develop text
-                let photo_aspect = f64::from(p.width) / f64::from(p.height);
-                crate::sidecar::orient_lightroom_patch(partial, frame.orientation, frame.stored_aspect, photo_aspect);
-            }
-            crate::sidecar::merge_into(p, &sc, ctx.now);
+            crate::sidecar::merge_into(&mut m.photo, &sc, ctx.now);
         }
-        Err(e) => m.notes.push(MapNote::PacketUnreadable(e.to_string())),
+        Some(Err(e)) => m.notes.push(MapNote::PacketUnreadable(e)),
+        None => {}
     }
+}
+
+/// What a History step or a snapshot says nothing of: the camera's defaults with the cached packet on them, which is what the
+/// catalog's settings go onto the first time it is imported. Not the settings the photo (or a copy's master) has now: a step
+/// that leaves a setting out had it at zero, and importing the catalog again would give it today's value.
+fn steps_base(ctx: &MapContext<'_>, src: &CatalogPhoto, frame: Frame, p: &Photo) -> Arc<lcc_develop::DevelopSettings> {
+    let mut plain = p.clone();
+    plain.develop = Arc::new(p.camera_defaults());
+    if let Some(Ok(sc)) = packet(src, frame, &plain) {
+        crate::sidecar::merge_into(&mut plain, &sc, ctx.now);
+    }
+    plain.develop
 }
 
 /// Lightroom's develop settings, History and snapshots. Returns whether the settings could be applied, and so dated the
 /// photo.
-fn lightroom_settings(ctx: &MapContext<'_>, src: &CatalogPhoto, frame: Frame, time: &EditTime, m: &mut Mapped) -> bool {
+fn lightroom_settings(ctx: &MapContext<'_>, src: &CatalogPhoto, frame: Frame, fresh: bool, time: &EditTime, m: &mut Mapped) -> bool {
     let Frame { orientation, stored_aspect } = frame;
     let target = crate::crs::Target::for_photo(&m.photo);
     let aspect = m.photo.width.max(1) as f64 / m.photo.height.max(1) as f64;
@@ -541,6 +578,8 @@ fn lightroom_settings(ctx: &MapContext<'_>, src: &CatalogPhoto, frame: Frame, ti
     let mapped = mapped_settings_from(&src.settings, src.as_shot_white, target, aspect, orientation, stored_aspect);
     // Lightroom's own switch, on: the photo's edit, not the camera's default
     let adobe_on = mapped.as_ref().is_ok_and(|(v, _)| crate::crs::turns_lens_on(v));
+    let has_steps = !(src.history.is_empty() && src.snapshots.is_empty());
+    let steps_base = if has_steps && !fresh && mapped.is_ok() { steps_base(ctx, src, frame, &m.photo) } else { base.clone() };
     let mut dated = false;
     match apply_mapped(&base, own(mapped)) {
         Ok((develop, unknown)) => {
@@ -552,7 +591,7 @@ fn lightroom_settings(ctx: &MapContext<'_>, src: &CatalogPhoto, frame: Frame, ti
         Err(e) => m.notes.push(MapNote::SettingsUnreadable(e)),
     }
     let (steps, skipped, left_out) =
-        history_steps(&src.history, &base, &m.photo.develop, |t| own(mapped_settings(t, target, aspect, orientation, stored_aspect)));
+        history_steps(&src.history, &steps_base, &m.photo.develop, |t| own(mapped_settings(t, target, aspect, orientation, stored_aspect)));
     if skipped > 0 {
         m.notes.push(MapNote::HistoryUnreadable(skipped));
     }
@@ -566,7 +605,7 @@ fn lightroom_settings(ctx: &MapContext<'_>, src: &CatalogPhoto, frame: Frame, ti
         m.photo.history_cursor = None;
     }
     let (versions, skipped) =
-        snapshot_versions(&src.snapshots, &base, ctx.now, |t| own(mapped_settings(t, target, aspect, orientation, stored_aspect)));
+        snapshot_versions(&src.snapshots, &steps_base, ctx.now, |t| own(mapped_settings(t, target, aspect, orientation, stored_aspect)));
     if skipped > 0 {
         m.notes.push(MapNote::SnapshotsUnreadable(skipped));
     }

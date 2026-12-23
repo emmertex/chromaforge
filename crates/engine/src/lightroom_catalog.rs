@@ -76,7 +76,7 @@ pub(crate) fn number_for_job(r: &Row, k: &str) -> i64 {
 /// The photo a side-table row (develop settings, XMP, keywords, history, snapshots, collection members) belongs to:
 /// its `image` as a whole number, or `None` when that is missing, NULL, text or a fraction. [`number`] would read
 /// those as 0, giving the row to a photo whose `id_local` is 0, and 2.5 as 2, giving it to photo 2.
-fn image_of(r: &Row) -> Option<i64> {
+pub(crate) fn image_of(r: &Row) -> Option<i64> {
     id_of(r, "image")
 }
 /// The record a row's `k` column names: its value as a whole number, or `None` when that is missing, NULL, text, a
@@ -3224,6 +3224,129 @@ pub(crate) mod tests {
             s.execute("edit.undo", &json!({})).unwrap();
             let undone = s.catalog.photo(id).unwrap();
             assert_eq!((&undone.history, undone.history_cursor), (&before.history, before.history_cursor), "case {n}: undone");
+        }
+    }
+
+    /// Lightroom leaves a setting at zero out of a step's text. Importing the catalog again gives the same steps and snapshots
+    /// as the first time: what a step leaves out is not filled in with what the photo has now, from Lightroom or from the user.
+    #[test]
+    fn importing_again_gives_the_same_history_and_snapshots() {
+        let step = |id: i64, text: &str| row(json!({"id_local": id, "name": format!("S{id}"), "dateCreated": id as f64, "text": text}));
+        let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Shadows2012="30" crs:HasSettings="True"/></rdf:RDF></x:xmpmeta>"#;
+        for xmp in ["", packet] {
+            let mut s = crate::Session::new();
+            let mut data = sample();
+            for p in &mut data.photos {
+                p.settings = "s = { Exposure2012 = 1.25, Contrast2012 = 17 }".into();
+                p.history = vec![step(10, "s = { Exposure2012 = 0.5 }"), step(11, "s = { Contrast2012 = 9 }")];
+                p.snapshots = vec![step(20, "s = { Contrast2012 = 5 }")];
+                p.xmp = xmp.into();
+            }
+            let r = apply(&mut s, data.clone(), true).unwrap();
+            let first = s.catalog.clone();
+            let id = PhotoId(r["mapping"]["1"].as_u64().unwrap());
+            let p = first.photo(id).unwrap();
+            assert_eq!((p.history[1].settings.light.exposure, p.versions[0].settings.light.exposure), (0.0, 0.0), "what the texts leave out");
+            assert_eq!(p.versions[0].settings.light.shadows, if xmp.is_empty() { 0.0 } else { 30.0 });
+            apply(&mut s, data.clone(), true).unwrap();
+            for p in first.photos() {
+                let q = s.catalog.photo(p.id).unwrap();
+                assert_eq!((&q.history, &q.versions, &q.develop), (&p.history, &p.versions, &p.develop), "{}", p.file_name);
+            }
+            // an edit made here is in no step of Lightroom's
+            let edited = Arc::new(lcc_develop::apply_partial(&p.develop, &json!({"effects": {"clarity": 40.0}}), 1.0));
+            s.commit("Edit", Op::SetDevelop { id, settings: edited, label: "Edit".into(), edited: Some("2026-01-01T00:00:00".into()) }).unwrap();
+            apply(&mut s, data, true).unwrap();
+            let q = s.catalog.photo(id).unwrap();
+            assert_eq!((&q.history[..2], &q.versions), (&p.history[..2], &p.versions));
+        }
+    }
+
+    /// A photo Lightroom has no edit time for, whose cached packet and develop text differ: the packet's settings go on first
+    /// and date the photo at the import, and the text's go over them. Update Existing leaves the date when that ends in the
+    /// settings the photo has, and dates it anew when it changes them.
+    #[test]
+    fn an_import_that_changes_no_settings_leaves_the_edit_date() {
+        let mut s = crate::Session::new();
+        let mut data = sample();
+        data.photos.retain(|p| p.source_id == 1);
+        let photo = &mut data.photos[0];
+        photo.image.insert("touchTime".into(), json!(0));
+        photo.image.insert("touchCount".into(), json!(0));
+        photo.settings = "s = { Exposure2012 = 1.25 }".into();
+        photo.xmp = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="0.7" crs:HasSettings="True"/></rdf:RDF></x:xmpmeta>"#.into();
+        let r = apply(&mut s, data.clone(), true).unwrap();
+        let id = PhotoId(r["mapping"]["1"].as_u64().unwrap());
+        let first = s.catalog.photo(id).unwrap().clone();
+        assert!(first.edited.is_some());
+        assert_eq!(first.develop.light.exposure, 1.25);
+        s.clock = Box::new(|| "2027-01-01T00:00:00".into());
+        apply(&mut s, data.clone(), true).unwrap();
+        assert_eq!(s.catalog.photo(id).unwrap().edited, first.edited);
+        // (an edit made here, which the catalog's settings write over)
+        let edited = Arc::new(lcc_develop::apply_partial(&first.develop, &json!({"light": {"exposure": 2.0}}), 1.0));
+        s.commit("Edit", Op::SetDevelop { id, settings: edited, label: "Edit".into(), edited: Some("2026-01-01T00:00:00".into()) }).unwrap();
+        apply(&mut s, data, true).unwrap();
+        let p = s.catalog.photo(id).unwrap();
+        assert_eq!((p.develop.light.exposure, p.edited.as_deref()), (1.25, Some("2027-01-01T00:00:00")));
+    }
+
+    /// A virtual copy that the catalog gives a position does not take over its original's mark of one that was removed here:
+    /// no photo has both, and the next import would write the copy again to take the mark off.
+    #[test]
+    fn a_new_copy_with_a_position_has_no_mark_of_a_removed_one() {
+        let packet = |gps: &str| {
+            format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" {gps}/></rdf:RDF></x:xmpmeta>"#
+            )
+        };
+        for (gps, marked) in [("exif:GPSLatitude=\"51,30.5N\" exif:GPSLongitude=\"0,7.5W\"", false), ("", true)] {
+            let mut s = crate::Session::new();
+            let mut data = sample();
+            let copies: Vec<CatalogPhoto> = data.photos.extract_if(.., |p| number(&p.image, "masterImage") != 0).collect();
+            assert!(!copies.is_empty());
+            for p in &mut data.photos {
+                p.xmp.clear();
+            }
+            apply(&mut s, data.clone(), true).unwrap();
+            let originals: Vec<Photo> = s.catalog.photos().map(|p| (**p).clone()).collect();
+            for mut p in originals {
+                (p.meta.gps, p.meta.gps_removed) = (None, Some((1.0, 2.0)));
+                s.commit("Remove", s.catalog.replace_photo_ops(p).unwrap()).unwrap();
+            }
+            data.photos.extend(copies.into_iter().map(|mut p| {
+                p.xmp = packet(gps);
+                p
+            }));
+            apply(&mut s, data, true).unwrap();
+            let copy = s.catalog.photos().find(|p| p.copy_of.is_some()).unwrap();
+            assert_eq!((copy.meta.gps.is_some(), copy.meta.gps_removed.is_some()), (!marked, marked));
+        }
+    }
+
+    /// A new copy of a photo whose stored capture time is no date: it has the time in its cached packet, as it would have if
+    /// its original had none. (Else the next import, which finds it without one, would change it.)
+    #[test]
+    fn a_new_copy_of_a_photo_with_no_usable_capture_time_has_its_packets() {
+        let packet = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:DateTimeOriginal="2019-01-02T03:04:05"/></rdf:RDF></x:xmpmeta>"#;
+        for (xmp, want) in [(packet, Some("2019-01-02T03:04:05")), ("", None)] {
+            let mut s = crate::Session::new();
+            let mut data = sample();
+            let mut copy = data.photos.extract_if(.., |p| number(&p.image, "masterImage") != 0).next().unwrap();
+            data.photos.retain(|p| p.source_id == number(&copy.image, "masterImage"));
+            data.photos[0].image.insert("captureTime".into(), json!(""));
+            data.photos[0].xmp.clear();
+            apply(&mut s, data.clone(), true).unwrap();
+            let mut p = s.catalog.photos().next().map(|p| (**p).clone()).unwrap();
+            p.kind = lcc_catalog::MediaKind::Image;
+            p.captured = Some("not a date".into());
+            s.commit("Old", s.catalog.replace_photo_ops(p).unwrap()).unwrap();
+            copy.image.insert("captureTime".into(), json!(""));
+            copy.xmp = xmp.into();
+            data.photos.push(copy);
+            apply(&mut s, data, true).unwrap();
+            let copies: Vec<_> = s.catalog.photos().filter(|p| p.copy_of.is_some()).map(|p| p.captured.as_deref()).collect();
+            assert_eq!(copies, [want]);
         }
     }
 
