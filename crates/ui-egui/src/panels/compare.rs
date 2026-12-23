@@ -573,6 +573,7 @@ pub fn show_survey(app: &mut LccApp, ui: &mut egui::Ui) {
         fit_all_button(app, ui, canvas);
     }
     super::survey_ahead::step(app, ui.ctx(), &photos);
+    super::survey_zoom::wake(app, ui.ctx());
     let n = photos.len();
     let msg = if app.session.selection.ids.len() > SURVEY_MAX {
         crate::i18n::tr_format!("Showing {n} of {}", app.session.selection.ids.len(), n = n)

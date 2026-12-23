@@ -1,4 +1,6 @@
 //! Zoom in Survey: clicks, drags, the wheel and the zoom commands, photo by photo and all together.
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use egui::{Pos2, Rect, pos2, vec2};
@@ -564,4 +566,43 @@ fn leaving_survey_stops_the_decoding_ahead() {
     // (the one being decoded may have arrived before the view changed, and the loupe decodes its own photo ahead:
     // nothing else is started)
     assert_eq!(originals_held(&h, &ids)[2..], [false, false], "{:?}", originals_held(&h, &ids));
+}
+
+/// Draw frames only when the app asks for one (`asked`), as in a window nobody touches, until
+/// `done`: a frame nobody asked for is what the queue must not wait for.
+fn untouched(h: &mut Headless, asked: &AtomicBool, what: &str, done: impl Fn(&Headless) -> bool) {
+    let t0 = std::time::Instant::now();
+    while !done(h) {
+        assert!(asked.swap(false, Ordering::SeqCst), "{what}: no frame asked for, the app sleeps");
+        assert!(t0.elapsed() < T, "{what}: timed out");
+        std::thread::sleep(Duration::from_millis(2));
+        h.step();
+    }
+}
+
+#[test]
+fn survey_finishes_its_queue_without_input_and_then_goes_idle() {
+    let (mut h, ids) = selected(plenty, None);
+    let asked = Arc::new(AtomicBool::new(false));
+    let seen = asked.clone();
+    // (a second or more is housekeeping, not the next frame of the queue)
+    h.view.ctx.set_request_repaint_callback(move |i| {
+        if i.delay < Duration::from_secs(1) {
+            seen.store(true, Ordering::SeqCst);
+        }
+    });
+    h.request("engine.execute", json!({"command": "view.survey"}), T);
+    untouched(&mut h, &asked, "loading ahead", |h| originals_held(h, &ids) == [true; 4]);
+    for id in &ids {
+        h.app.survey_zoom.set(*id, View { zoom: Zoom::Percent(100.0), pan: (0.5, 0.5) });
+    }
+    // the frame of the input that zoomed
+    h.step();
+    untouched(&mut h, &asked, "sharpening", |h| ids.iter().all(|id| h.app.survey_zoom.sharp(*id)));
+    let mut frames = 0;
+    while asked.swap(false, Ordering::SeqCst) {
+        h.step();
+        frames += 1;
+        assert!(frames < 100, "still asking for frames with nothing to do");
+    }
 }

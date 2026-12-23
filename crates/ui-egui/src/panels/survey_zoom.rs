@@ -390,6 +390,16 @@ pub(crate) fn set_ready(app: &mut LccApp, id: PhotoId, ready: bool, waiting: boo
     }
 }
 
+/// After a frame of Survey has asked for its pictures: see that the frames that take them up are
+/// drawn, with no input. The renderer's poll asks only for what was out when the frame began.
+pub(crate) fn wake(app: &LccApp, ctx: &egui::Context) {
+    app.renderer.keep_polling(ctx);
+    // a turn just ended with photos still waiting: the next frame picks the next one
+    if app.survey_zoom.turn.is_none() && app.survey_zoom.unready().next().is_some() {
+        ctx.request_repaint();
+    }
+}
+
 /// The part of a cell detail is rendered for: the cell and a margin around it.
 pub(crate) fn with_margin(area: Rect, ppp: f32) -> Rect {
     let m = MARGIN_PX / ppp.max(0.1);
