@@ -155,6 +155,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(query "library.state", "Library State", [], None, "{}", always, |s, _| {
             let label = match (s.source, s.library_folder.as_deref()) {
+                _ if s.union().is_some() => format!("{} sources", s.union().map_or(0, <[_]>::len)),
                 (LibrarySource::LibraryFolder, Some(path)) => lcc_catalog::folders::folder_label(path),
                 _ => s.source.label(&s.catalog),
             };
@@ -163,6 +164,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 "source": s.source,
                 "libraryFolder": s.library_folder.as_ref().filter(|_| s.source == LibrarySource::LibraryFolder),
                 "sourceLabel": label,
+                // the sources shown together (library.source {sources}), the first being `source`
+                "sources": s.union().map(|m| m.iter().map(crate::UnionMember::params).collect::<Vec<_>>()),
                 "memoriesDay": (s.source == LibrarySource::Memories).then(|| s.memories_day().to_string()),
                 "filter": s.filter,
                 "sort": s.sort,
