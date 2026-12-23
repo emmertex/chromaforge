@@ -14,10 +14,13 @@ use std::time::SystemTime;
 #[cfg(test)]
 static AFTER_DATABASE_INIT_HOOK: std::sync::Mutex<Vec<(PathBuf, fn(&Path))>> = std::sync::Mutex::new(Vec::new());
 
+use crate::lightroom_map::{CaptureOneTally, MapContext, StartFrom, keep_unsettable_capture_time, map_photo, settable_capture_time, start_photo};
 #[cfg(test)]
 use crate::lightroom_sqlite::wal_checksum;
 use crate::lightroom_sqlite::{Database, Value as SqlValue};
-use lcc_catalog::{Album, Flag, Op, Photo, PhotoId, Source};
+#[cfg(test)]
+use lcc_catalog::Flag;
+use lcc_catalog::{Album, Op, Photo, PhotoId, Source};
 use lcc_geom::{Affine, Orientation, Point, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -29,7 +32,7 @@ fn error(why: impl Into<String>) -> crate::EngineError {
     crate::EngineError::BadParams { cmd: COMMAND.into(), msg: why.into() }
 }
 
-fn text<'a>(r: &'a Row, k: &str) -> &'a str {
+pub(crate) fn text<'a>(r: &'a Row, k: &str) -> &'a str {
     r.get(k).and_then(Value::as_str).unwrap_or("")
 }
 /// Whether a collection row is a smart collection: its `creationId` names one (`com.adobe.ag.library.smart_collection`).
@@ -51,7 +54,7 @@ const LIGHTROOM_EPOCH: i64 = 978_307_200;
 /// When Lightroom last changed the image (`Adobe_images.touchTime`: seconds since 2001-01-01T00:00:00Z, also for
 /// metadata changes), as the library writes times. `None` when it is missing, not a number, not after 2001 or past
 /// the years a date holds.
-fn touch_time(image: &Row) -> Option<String> {
+pub(crate) fn touch_time(image: &Row) -> Option<String> {
     let secs = image.get("touchTime").and_then(Value::as_f64).filter(|t| t.is_finite() && *t > 0.0)?;
     // (a cast saturates: a huge time fails the checked add or the year check)
     lcc_catalog::dates::local((secs.floor() as i64).checked_add(LIGHTROOM_EPOCH)?)
@@ -59,11 +62,11 @@ fn touch_time(image: &Row) -> Option<String> {
 /// Whether Lightroom never touched the image: `Adobe_images.touchTime` and `touchCount` are both 0 (Lightroom 6 to
 /// Lightroom Classic 16 write that for a photo imported and left alone). A 0 time with a count above 0, or with no
 /// count in the catalog, is not this: the time is then one that can't be read.
-fn never_touched(image: &Row) -> bool {
+pub(crate) fn never_touched(image: &Row) -> bool {
     let zero = |k: &str| image.get(k).and_then(Value::as_f64) == Some(0.0);
     zero("touchTime") && zero("touchCount")
 }
-fn number(r: &Row, k: &str) -> i64 {
+pub(crate) fn number(r: &Row, k: &str) -> i64 {
     r.get(k).and_then(Value::as_f64).filter(|n| n.is_finite()).unwrap_or(0.0) as i64
 }
 
@@ -122,7 +125,7 @@ const UNREAD_TABLES: [(&str, &str); 5] = [
 
 /// The key an image row carries its Exif camera model under, where that camera corrects its lens itself
 /// ([`Reader::own_lens_cameras`]). Not `cameraModel`: that fills the record's camera fields.
-const EXIF_CAMERA_MODEL: &str = "exifCameraModel";
+pub(crate) const EXIF_CAMERA_MODEL: &str = "exifCameraModel";
 
 /// The columns the import reads of each table it reads, as Lightroom 6 to Lightroom Classic 16 define them: one
 /// that is missing reads as blank or 0, so [`Reader::report_schema`] names it (issue #1590, entry 4).
@@ -1883,7 +1886,7 @@ pub(crate) fn ensure_read_active(cancel: &AtomicBool) -> Result<(), String> {
 /// photo is. A step whose settings the develop engine rejects is skipped and counted the same way.
 /// Past [`lcc_catalog::HISTORY_LIMIT`] the oldest entries are left out; the third value counts them,
 /// so the caller can say so (the report's `historySteps` counts only what was kept).
-fn history_steps(
+pub(crate) fn history_steps(
     rows: &[Row],
     base: &Arc<lcc_develop::DevelopSettings>,
     current: &Arc<lcc_develop::DevelopSettings>,
@@ -1924,7 +1927,7 @@ fn history_steps(
 /// `id_local`), each mapped onto `base` like the photo's current settings. A snapshot that can't
 /// be read, or whose settings the develop engine rejects, is skipped and counted; an unnamed one is
 /// called "Lightroom snapshot".
-fn snapshot_versions(
+pub(crate) fn snapshot_versions(
     rows: &[Row],
     base: &Arc<lcc_develop::DevelopSettings>,
     now: &str,
@@ -1957,7 +1960,7 @@ fn snapshot_versions(
 /// A photo's mapped Lightroom settings (`mapped`, with the keys that didn't map) applied onto `base`. A partial the
 /// develop engine rejects is an error like one that couldn't be mapped, so the photo is neither changed nor marked
 /// edited, and the caller warns.
-fn apply_mapped(
+pub(crate) fn apply_mapped(
     base: &Arc<lcc_develop::DevelopSettings>,
     mapped: Result<(Value, Vec<String>), String>,
 ) -> Result<(lcc_develop::DevelopSettings, Vec<String>), String> {
@@ -1968,7 +1971,7 @@ fn apply_mapped(
     Ok((develop, unknown))
 }
 
-fn mapped_settings(
+pub(crate) fn mapped_settings(
     text: &str,
     target: crate::crs::Target,
     aspect: f64,
@@ -1979,7 +1982,7 @@ fn mapped_settings(
 }
 
 /// [`mapped_settings`] with `as_shot`, the white a Custom Kelvin is measured from, when the catalog's history gave one.
-fn mapped_settings_from(
+pub(crate) fn mapped_settings_from(
     text: &str,
     as_shot: Option<(f64, f64)>,
     target: crate::crs::Target,
@@ -2047,7 +2050,7 @@ fn custom_as_shot(reader: &Reader, develops: &HashMap<i64, String>, cancel: &Ato
 /// The id of the installed base curve whose file stem is `stem` (a Capture One film curve's file name), or `None`
 /// when no such curve file is installed. The folder is read when nothing is installed yet, and once more per import
 /// when a curve is missing but its file is in the folder (it was added since the last scan).
-fn capture_one_curve_installed(stem: &str, rescanned: &mut bool) -> Option<String> {
+pub(crate) fn capture_one_curve_installed(stem: &str, rescanned: &mut bool) -> Option<String> {
     use lcc_develop::base_curve;
     if base_curve::library().is_empty() {
         crate::base_curves::install_once();
@@ -2067,7 +2070,7 @@ fn capture_one_curve_installed(stem: &str, rescanned: &mut bool) -> Option<Strin
 /// Lightroom's `Adobe_images.orientation`: where the stored image's top-left and top-right corners
 /// land in the displayed photo, naming the displayed corners A, B, C, D clockwise from the top left
 /// (`AB` upright, `BC` a quarter turn clockwise, `DA` a quarter turn counter-clockwise, `BA` mirrored).
-fn lightroom_orientation(code: &str) -> Option<Orientation> {
+pub(crate) fn lightroom_orientation(code: &str) -> Option<Orientation> {
     const ALL: [Orientation; 8] = [
         Orientation::Normal,
         Orientation::FlipH,
@@ -2138,13 +2141,13 @@ fn strip_lua_sentinels(value: &mut crate::preset_import::Lua) -> usize {
 
 /// Remove the `crs:` fields of a parsed packet whose value is Lightroom's "not set" (-999999), from both the flat and
 /// the structured properties, so they read as absent.
-fn strip_unset_crs_fields(d: &mut lcc_meta::XmpData) {
+pub(crate) fn strip_unset_crs_fields(d: &mut lcc_meta::XmpData) {
     let unset = |s: &str| s.trim().parse::<f64>().is_ok_and(|v| v == -999999.0);
     d.properties.retain(|k, v| !(k.starts_with("crs:") && v.len() == 1 && v.iter().all(|s| unset(s))));
     d.values.retain(|k, v| !(k.starts_with("crs:") && matches!(v, lcc_meta::XmpValue::Text(s) if unset(s))));
 }
 
-fn strip_xmp_sentinels(value: &mut Value) {
+pub(crate) fn strip_xmp_sentinels(value: &mut Value) {
     match value {
         Value::Object(fields) => fields.retain(|_, value| {
             if value.as_f64() == Some(-999999.0) {
@@ -2332,26 +2335,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     let mut imported = files.imported.len();
     let mut promoted = HashSet::new();
     let mut unmapped = BTreeMap::new();
-    // Capture One white balances applied on the relative scale (`crate::capture_one_develop`): approximate
-    let mut capture_one_wb_approximate = 0usize;
-    // Capture One exposures on rendered files above its highlight shoulder's start (`crate::capture_one_develop`): approximate
-    let mut capture_one_exposure_approximate = 0usize;
-    // Capture One tone settings that are only approximate (`crate::capture_one_develop::approximate`): a negative
-    // Highlight, a positive Shadow, a positive Saturation on a raw (as Vibrance), a negative Saturation on a rendered file
-    let mut capture_one_highlight_approximate = 0usize;
-    let mut capture_one_shadow_approximate = 0usize;
-    let mut capture_one_saturation_as_vibrance = 0usize;
-    let mut capture_one_saturation_rendered = 0usize;
-    // a positive Saturation on a rendered file, which isn't imported
-    let mut capture_one_saturation_unimported = 0usize;
-    // Capture One film curves whose base curve file isn't installed, by file stem, with the photos using each
-    let mut capture_one_missing_curves: BTreeMap<String, usize> = BTreeMap::new();
-    // (the curve folder is scanned again once per import, when a curve is missing but its file is in the folder)
-    let mut capture_one_rescanned = false;
-    // Capture One photos with a film curve that weren't developed as raws (a file the app can't develop, or not read)
-    let mut capture_one_not_raw = 0usize;
-    // Capture One images that share their original with an earlier image of the import, and so its record
-    let mut capture_one_shared_originals = 0usize;
+    let mut tally = CaptureOneTally::default();
     let mut records_seen: HashSet<PhotoId> = HashSet::new();
     let mut preserved = 0;
     let mut history_imported = 0usize;
@@ -2406,395 +2390,64 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             && let Some(id) = existing_id
             && !records_seen.insert(id)
         {
-            capture_one_shared_originals = capture_one_shared_originals.saturating_add(1);
+            tally.shared_originals = tally.shared_originals.saturating_add(1);
         }
-        // a record made here from the catalog alone: an original that is missing, or not read yet (issue #1303)
-        let mut catalog_only = false;
-        let mut p = if let Some(id) = existing_id.and_then(|id| s.catalog.photo(id)) {
-            (**id).clone()
-        } else if master != 0 {
-            let master_id = ids.get(&master).copied().ok_or_else(|| error(format!("virtual copy {}: missing master", src.source_id)))?;
-            let from = if is_capture_one { unmerged_masters.get(&master_id) } else { planned.get(&master_id) };
-            let mut p = from
-                .cloned()
-                .or_else(|| s.catalog.photo(master_id).map(|p| (**p).clone()))
-                .ok_or_else(|| error("virtual copy master is unavailable"))?;
-            p.id = s.catalog.alloc_photo_id();
-            p.copy_of = Some(master_id);
-            if is_capture_one {
-                // nothing of the master's own edits comes along: the copy has the camera's defaults, and only its own
-                // variant's settings go on top
-                p.develop = Arc::new(p.camera_defaults());
-                p.import_look = None;
-                p.import_state = None;
-                p.before = None;
-                p.edited = None;
-                p.history.clear();
-                p.history_cursor = None;
-                p.versions.clear();
-            }
-            p
-        } else if let Some(duplicate) = duplicates.get(&key(&src.path)).and_then(|id| s.catalog.photo(*id)) {
-            // Catalogs can contain distinct originals with identical bytes and independent edits.
-            let mut p = (**duplicate).clone();
-            p.id = s.catalog.alloc_photo_id();
-            p.source = Source::File { path: src.path.clone() };
-            p.file_name = Path::new(&src.path).file_name().map(|n| n.to_string_lossy().into()).unwrap_or_else(|| src.path.clone());
-            p
+        let live = existing_id.and_then(|id| s.catalog.photo(id).cloned());
+        let from = if let Some(live) = &live {
+            StartFrom::Library { live, added_now: added.contains(&live.id) }
         } else {
             let id = s.catalog.alloc_photo_id();
-            let name = Path::new(&src.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| src.path.clone());
-            // Lightroom stores the file's stored size; a record's size is upright, as a probe of the file gives it (a
-            // turned photo's crop is oriented against it below, and reading the original later must not turn it)
-            let side = |k: &str| number(&src.image, k).clamp(0, i64::from(u32::MAX)) as u32;
-            let (w, h) = (side("fileWidth"), side("fileHeight"));
-            let turned = lightroom_orientation(text(&src.image, "orientation")).is_some_and(|o| o.swaps_axes());
-            let (upright_w, upright_h) = if turned { (h, w) } else { (w, h) };
-            let mut p = Photo::new(id, Source::File { path: src.path.clone() }, &name, text(&src.image, "fileFormat"), upright_w, upright_h, &now);
-            // (a Capture One variant with a camera model and a film curve of a raw is one, whatever its extension)
-            let c1_raw = src.capture_one.as_deref().is_some_and(|c| c.film_curve.is_some());
-            if c1_raw || ["RAW", "DNG", "ARW", "CR2", "CR3", "NEF", "NRW", "RAF", "ORF", "RW2", "PEF"].contains(&p.format.to_uppercase().as_str()) {
-                p.kind = lcc_catalog::MediaKind::Raw;
+            if master != 0 {
+                let master_id = ids.get(&master).copied().ok_or_else(|| error(format!("virtual copy {}: missing master", src.source_id)))?;
+                let from = if is_capture_one { unmerged_masters.get(&master_id) } else { planned.get(&master_id) };
+                let master = from.or_else(|| s.catalog.photo(master_id).map(|p| &**p)).ok_or_else(|| error("virtual copy master is unavailable"))?;
+                StartFrom::Master { id, master }
+            } else if let Some(twin) = duplicates.get(&key(&src.path)).and_then(|id| s.catalog.photo(*id)) {
+                StartFrom::SameContent { id, twin }
+            } else {
+                StartFrom::Catalog { id }
             }
-            catalog_only = true;
-            p
         };
-        // Lightroom gives any photo a Copy Name, not only a virtual copy (some use it as a short title).
-        let copy_name = text(&src.image, "copyName");
-        p.copy_name = if master != 0 { Some(copy_name.to_string()) } else { Some(copy_name.to_string()).filter(|n| !n.is_empty()) };
-        // Offline videos bypass file probing; Lightroom's format still identifies their kind.
-        if text(&src.image, "fileFormat").eq_ignore_ascii_case("VIDEO") {
-            p.kind = lcc_catalog::MediaKind::Video;
-        }
-        // it starts as a photo the add step makes would: its camera (from the catalog, as a probe gives it), then the
-        // import defaults (Constrain Crop, a default preset, copyright), so reading its original later changes nothing
-        if catalog_only {
-            fill_camera(&mut p.meta, &src.image);
-            // a camera's own correction starts on before the file is read, so these defaults, Lightroom's settings,
-            // History and snapshots, and Reset all have it
-            let model = Some(text(&src.image, EXIF_CAMERA_MODEL)).filter(|m| !m.is_empty()).unwrap_or(&p.meta.camera_model);
-            if p.kind == lcc_catalog::MediaKind::Raw
-                && crate::files::camera_corrects_lens(p.extension(), model)
-                // (develop settings replace a default preset's; without them a preset that switches the box on keeps it)
-                && !(src.settings.is_empty() && crate::import::lens_on_without_camera(s, &p))
-            {
-                p.embedded_lens = Some(Box::new(crate::files::unread_camera_lens()));
-            }
-            crate::import::apply_import_defaults(s, &mut p);
-        }
-        ids.insert(src.source_id, p.id);
-        index.photos.insert(identity(&data, src), p.id.0);
+        let ctx =
+            MapContext { catalog: &s.catalog, look: crate::import::NewPhotoLook::of(s), now: &now, update_existing, capture_one: is_capture_one };
+        let started = start_photo(&ctx, src, from);
+        let photo_id = started.photo.id;
+        ids.insert(src.source_id, photo_id);
+        index.photos.insert(identity(&data, src), photo_id.0);
         if is_capture_one && copy_masters.contains(&src.source_id) {
-            unmerged_masters.insert(p.id, p.clone());
+            unmerged_masters.insert(photo_id, started.photo.clone());
         }
-        // A record this import added, or a Local one untouched since browsing (an offline original
-        // never reaches the add step, so it is judged here), holds no edits of the library's own.
-        let new_variant_copy = is_capture_one && master != 0 && existing_id.is_none();
-        let fresh = catalog_only
-            || new_variant_copy
-            || existing_id.is_some_and(|id| added.contains(&id) || s.catalog.photo(id).is_some_and(|q| q.untouched_local()));
-        // Every photo Lightroom has carries its edit date (below), so a date alone doesn't say the library edited it:
-        // its settings or its History do.
-        let library_edits = existing_id.is_some() && !fresh && p.edited.is_some() && (p.is_edited() || !p.history.is_empty());
-        let keep_develop = library_edits && !update_existing;
-        // A photo the library already had keeps its own rating, flag, label, keywords and caption unless Update
-        // Existing is on: changes made in Lightroom since come in only when asked (issue #1591, entry 1; Andrew's
-        // decision 2026-12-11). Counted as kept only where they differ from the catalog's.
-        let kept_marks = (existing_id.is_some() && !fresh && !update_existing)
-            .then(|| (p.rating, p.flag, p.label, p.meta.keywords.clone(), p.meta.caption.clone()));
-        let touched = touch_time(&src.image);
-        // (no edit date to give it, and nothing to warn about)
-        let untouched = never_touched(&src.image);
-        // dated from the catalog's develop settings (below); otherwise from `touched` alone
-        let mut dated = false;
-        let previous_develop = (p.develop.clone(), p.edited.clone());
-        let orientation = lightroom_orientation(text(&src.image, "orientation")).unwrap_or_default();
-        let stored_aspect = number(&src.image, "fileWidth") as f64 / number(&src.image, "fileHeight") as f64;
-        // Lightroom leaves some settings at zero (Clarity, Texture) out of its develop text, so the
-        // catalog's settings start from the camera's defaults, not from what the file's XMP (or a
-        // default import preset) gave the photo. With no develop text, or one that can't be read,
-        // there is nothing to replace them with.
-        if fresh
-            && !src.settings.is_empty()
-            && mapped_settings(
-                &src.settings,
-                crate::crs::Target::for_photo(&p),
-                p.width.max(1) as f64 / p.height.max(1) as f64,
-                orientation,
-                stored_aspect,
-            )
-            .is_ok()
-        {
-            p.develop = Arc::new(p.camera_defaults());
+        let mapped = map_photo(&ctx, src, started, &mut tally);
+        preserved += usize::from(mapped.kept);
+        history_imported += mapped.history_steps;
+        snapshots_imported += mapped.snapshots;
+        settings_warnings.extend(mapped.settings_warning);
+        warnings.extend(mapped.notes.iter().map(|n| n.line(src.source_id, source_name)));
+        if mapped.untimed {
+            untimed.push(src.source_id);
         }
-        // a raw's Capture One film curve becomes the base curve of the same name when that file is installed, and the
-        // raw is then developed with the app's own colour; otherwise it keeps the default base tone and colour, and the
-        // curve is reported (a photo that isn't developed as a raw is reported on its own line)
-        let curve = match src.capture_one.as_deref() {
-            Some(c1) if src.settings.is_empty() && !keep_develop && !p.develops_raw() && c1.film_curve.is_some() => {
-                capture_one_not_raw = capture_one_not_raw.saturating_add(1);
-                None
-            }
-            Some(c1) if src.settings.is_empty() && !keep_develop && p.develops_raw() => c1.film_curve.as_deref().and_then(|stem| {
-                let found = capture_one_curve_installed(stem, &mut capture_one_rescanned);
-                if found.is_none() {
-                    let count = capture_one_missing_curves.entry(stem.to_string()).or_default();
-                    *count = count.saturating_add(1);
-                }
-                found
-            }),
-            _ => None,
-        };
-        // a Capture One variant's settings (partial: what it uses) start from the camera's defaults too
-        if fresh && src.settings.is_empty() && src.capture_one.as_deref().is_some_and(|c| !c.is_empty()) {
-            let relative =
-                curve.is_none() && p.relative_wb() || curve.is_some() && lcc_catalog::relative_wb_camera_as(p.colour_format(), &p.meta.camera, "lc");
-            p.develop = Arc::new(p.camera_defaults_as(relative));
+        if !mapped.unmapped.is_empty() {
+            unmapped.insert(src.source_id, mapped.unmapped);
         }
-        if !src.xmp.is_empty() {
-            match lcc_meta::parse_xmp(&src.xmp).map(|mut d| {
-                // Lightroom's "not set" value (-999999) in the cached packet means no value, as in the develop text:
-                // removed before the settings are read, because an old process version's field (Shadows) is
-                // converted on reading and would no longer be recognisable afterwards (Blacks +100)
-                strip_unset_crs_fields(&mut d);
-                crate::sidecar::sidecar_from_xmp(&d, crate::crs::Target::for_photo(&p))
-            }) {
-                Ok(mut sc) => {
-                    // (the cached packet's own saved settings that could not be read: the typed warning in the report's
-                    // `settingsWarnings` and the plain line among its `warnings`)
-                    if let Some(mut w) = sc.settings_warning(|| format!("Lightroom catalog image {}", src.source_id)) {
-                        w.path = format!("image {}", src.source_id);
-                        w.photo = Some(p.id.0);
-                        settings_warnings.push(w);
-                        warnings.extend(sc.settings_problem(&format!("image {} XMP", src.source_id)));
-                    }
-                    if let Some(crate::sidecar::DevelopPatch::Partial(partial)) = &mut sc.develop {
-                        strip_xmp_sentinels(partial);
-                        // its crop, spots and masks are on the stored image, as in the develop text
-                        let photo_aspect = f64::from(p.width) / f64::from(p.height);
-                        crate::sidecar::orient_lightroom_patch(partial, orientation, stored_aspect, photo_aspect);
-                    }
-                    crate::sidecar::merge_into(&mut p, &sc, &now);
-                }
-                Err(e) => warnings.push(format!("image {} XMP: {e}", src.source_id)),
-            }
-        }
-        // Lightroom's own caption, over the cached packet's (which can lack it or be older)
-        if !src.caption.is_empty() {
-            p.meta.caption = src.caption.clone();
-        }
-        // and its copyright notice and creator (issue #1591, entry 6)
-        if !src.rights.copyright.is_empty() {
-            p.meta.copyright = src.rights.copyright.clone();
-        }
-        if !src.rights.creator.is_empty() {
-            p.meta.creator = src.rights.creator.clone();
-        }
-        p.rating = number(&src.image, "rating").clamp(0, 5) as u8;
-        p.flag = match number(&src.image, "pick") {
-            1 => Flag::Pick,
-            -1 => Flag::Reject,
-            _ => Flag::None,
-        };
-        p.label = s.catalog.label_from_name(text(&src.image, "colorLabels"));
-        fill_camera(&mut p.meta, &src.image);
-        // A capture time the library can't hold would fail the whole batch at `SetCaptured`, and an
-        // impossible date (2026-02-30) would roll over to another day in date grouping: it is left
-        // out with a warning (the catalog's value stays in the import archive). A year or a month
-        // alone (`1983`, `1983-04`: a scanned print's date, from its XMP) is kept as stated.
-        let captured = text(&src.image, "captureTime");
-        let is_date = |c: &str| lcc_catalog::dates::normalize_iso(&lcc_catalog::dates::capture_start(c)).is_some();
-        if is_date(captured) {
-            p.captured = Some(captured.into());
-        } else if !captured.is_empty() {
-            warnings.push(format!("image {}: capture time “{captured}” is not a date; imported without it", src.source_id));
-        }
-        // a new record (a virtual copy, a duplicate) doesn't inherit a time an earlier import stored unchecked
-        if s.catalog.photo(p.id).is_none()
-            && let Some(inherited) = p.captured.take_if(|c| !is_date(c))
-        {
-            warnings.push(format!("image {}: inherited capture time “{inherited}” is not a date; imported without it", src.source_id));
-        }
-        if !src.keywords.is_empty() {
-            p.meta.keywords = src.keywords.clone();
-        }
-        // (develop settings count as kept when the library edited them since the catalog's last edit time it took)
-        let mut kept_any = keep_develop && p.edited != touched;
-        if let Some((rating, flag, label, keywords, caption)) = kept_marks {
-            kept_any |= p.rating != rating || p.flag != flag || p.label != label || p.meta.keywords != keywords || p.meta.caption != caption;
-            (p.rating, p.flag, p.label, p.meta.keywords, p.meta.caption) = (rating, flag, label, keywords, caption);
-        }
-        if kept_any {
-            preserved += 1;
-        }
-        if !src.settings.is_empty() && !keep_develop {
-            let target = crate::crs::Target::for_photo(&p);
-            let aspect = p.width.max(1) as f64 / p.height.max(1) as f64;
-            let base = p.develop.clone();
-            // (the current settings, every History step and every snapshot alike)
-            let own_lens = crate::files::photo_corrects_lens(&p);
-            let own = |mapped: Result<(Value, Vec<String>), String>| {
-                mapped.map(|(mut partial, unknown)| {
-                    crate::crs::keep_own_lens_correction(&mut partial, own_lens);
-                    (partial, unknown)
-                })
-            };
-            let mapped = mapped_settings_from(&src.settings, src.as_shot_white, target, aspect, orientation, stored_aspect);
-            // Lightroom's own switch, on: the photo's edit, not the camera's default
-            let adobe_on = mapped.as_ref().is_ok_and(|(v, _)| crate::crs::turns_lens_on(v));
-            match apply_mapped(&base, own(mapped)) {
-                Ok((develop, unknown)) => {
-                    p.develop = Arc::new(develop);
-                    if !untouched {
-                        if touched.is_none() {
-                            untimed.push(src.source_id);
-                        }
-                        p.edited = Some(touched.clone().unwrap_or_else(|| now.clone()));
-                    }
-                    dated = true;
-                    if !unknown.is_empty() {
-                        unmapped.insert(src.source_id, unknown);
-                    }
-                }
-                Err(e) => warnings.push(format!("image {} settings: {e}", src.source_id)),
-            }
-            let (steps, skipped, left_out) =
-                history_steps(&src.history, &base, &p.develop, |t| own(mapped_settings(t, target, aspect, orientation, stored_aspect)));
-            if skipped > 0 {
-                warnings
-                    .push(format!("image {}: {skipped} Lightroom history step(s) could not be read or applied; left out of History", src.source_id));
-            }
-            if left_out > 0 {
-                warnings.push(format!(
-                    "image {}: History keeps the newest {} steps; the oldest {left_out} Lightroom step(s) were left out",
-                    src.source_id,
-                    lcc_catalog::HISTORY_LIMIT
-                ));
-            }
-            if !steps.is_empty() {
-                history_imported += steps.len();
-                p.history = steps;
-            }
-            let (versions, skipped) =
-                snapshot_versions(&src.snapshots, &base, &now, |t| own(mapped_settings(t, target, aspect, orientation, stored_aspect)));
-            if skipped > 0 {
-                warnings.push(format!("image {}: {skipped} Lightroom snapshot(s) could not be read or applied; left out of Versions", src.source_id));
-            }
-            if !versions.is_empty() {
-                snapshots_imported += versions.len();
-                p.versions = versions;
-            }
-            // (kept until here so History and snapshots read the photo as one whose camera corrects it)
-            if adobe_on && p.embedded_lens.as_deref() == Some(&crate::files::unread_camera_lens()) {
-                p.embedded_lens = None;
-            }
-        } else if let Some(c1) = src.capture_one.as_deref()
-            && !keep_develop
-        {
-            // what the variant uses that isn't imported is reported for it, settings applied or not
-            let target = if curve.is_some() { crate::crs::Target::for_photo_as(&p, "lc") } else { crate::crs::Target::for_photo(&p) };
-            // (a rendered file's exposure is converted: Capture One's acts on its encoded values; a raw's, even one shown from
-            // its preview, is taken as it is)
-            let rendered = p.kind == lcc_catalog::MediaKind::Image;
-            // (a photo that gets a curve is developed as the app's own colour, not through a profile of the user's: its
-            // white balance is converted through the camera database alone, not measured against an as-shot white the
-            // app may have read under such a profile)
-            let as_shot = if curve.is_some() { None } else { p.as_shot_wb };
-            let (mut partial, unknown) = crate::capture_one_develop::partial_for(c1, target, as_shot, rendered);
-            if rendered && c1.exposure.is_some_and(crate::capture_one_develop::exposure_is_approximate) {
-                capture_one_exposure_approximate = capture_one_exposure_approximate.saturating_add(1);
-            }
-            let approximate = crate::capture_one_develop::approximate(c1, rendered);
-            capture_one_highlight_approximate = capture_one_highlight_approximate.saturating_add(usize::from(approximate.highlight));
-            capture_one_shadow_approximate = capture_one_shadow_approximate.saturating_add(usize::from(approximate.shadow));
-            capture_one_saturation_as_vibrance = capture_one_saturation_as_vibrance.saturating_add(usize::from(approximate.saturation_as_vibrance));
-            capture_one_saturation_rendered = capture_one_saturation_rendered.saturating_add(usize::from(approximate.saturation_rendered));
-            if unknown.iter().any(|u| u == crate::capture_one_develop::SATURATION_POSITIVE_RENDERED) {
-                capture_one_saturation_unimported = capture_one_saturation_unimported.saturating_add(1);
-            }
-            if let Some(id) = &curve {
-                let profile = serde_json::json!({"profile": {"camera": "lc", "base_curve": id}});
-                if fresh || !p.is_edited() {
-                    // Capture One's base look for a raw, the camera's own curve with the app's colour (and the as-shot
-                    // white balance that goes with it), is the photo's baseline, not an edit: Reset returns to it, and
-                    // a photo with nothing else imported stays unedited. A curve the variant chose itself goes on top
-                    // of it as an edit; when the camera's own curve isn't installed the baseline has the colour only.
-                    let baseline = if c1.film_curve_own {
-                        c1.film_curve_default.as_deref().and_then(|stem| capture_one_curve_installed(stem, &mut capture_one_rescanned))
-                    } else {
-                        Some(id.clone())
-                    };
-                    let mut base_profile = serde_json::json!({"camera": "lc"});
-                    if let (Some(base), Some(m)) = (&baseline, base_profile.as_object_mut()) {
-                        m.insert("base_curve".into(), base.clone().into());
-                    }
-                    let relative = lcc_catalog::relative_wb_camera_as(p.colour_format(), &p.meta.camera, "lc");
-                    let look =
-                        Arc::new(lcc_develop::apply_partial(&p.camera_defaults_as(relative), &serde_json::json!({"profile": base_profile}), 1.0));
-                    p.import_look = Some(look.clone());
-                    p.develop = look;
-                    if baseline.as_ref() != Some(id)
-                        && let Some(map) = partial.as_object_mut()
-                    {
-                        map.insert("profile".into(), serde_json::json!({"base_curve": id}));
-                    }
-                } else if let (Some(map), Some(extra)) = (partial.as_object_mut(), profile.as_object()) {
-                    // a photo edited here that is updated: the curve and colour are applied as edits
-                    map.extend(extra.clone());
-                }
-            }
-            if target == crate::crs::Target::RawRelative && partial.get("wb").is_some() {
-                capture_one_wb_approximate = capture_one_wb_approximate.saturating_add(1);
-            }
-            if partial.as_object().is_some_and(|o| !o.is_empty()) {
-                p.develop = Arc::new(lcc_develop::apply_partial(&p.develop, &partial, 1.0));
-                if !untouched {
-                    if touched.is_none() {
-                        untimed.push(src.source_id);
-                    }
-                    p.edited = Some(touched.clone().unwrap_or_else(|| now.clone()));
-                }
-                dated = true;
-            }
-            if !unknown.is_empty() {
-                unmapped.insert(src.source_id, unknown);
-            }
-        }
-        // Lightroom dates every photo at its last edit, settings or not (or settings that can't be read); one edited
-        // in the library keeps its own date.
-        if !dated && !library_edits {
-            match &touched {
-                Some(t) => p.edited = Some(t.clone()),
-                None if untouched => {}
-                None => untimed.push(src.source_id),
-            }
-        }
-        if keep_develop {
-            (p.develop, p.edited) = previous_develop;
-        }
-        // Missing files bypass normal-file preparation, including its Local promotion.
-        // Import still joins the library, and a virtual copy must inherit that membership.
-        let was_local = p.local;
-        p.local = false;
-        let photo_id = p.id;
+        let mut p = mapped.photo;
         // Only virtual-copy masters need a second owned photo while operations are staged.
         // Keeping every photo here doubled the new-record working set on large catalogs.
         if copy_masters.contains(&src.source_id) {
             planned.insert(photo_id, p.clone());
         }
-        if let Some(old) = s.catalog.photo(p.id) {
+        if let Some(old) = live {
             if old.kind != p.kind || old.copy_name != p.copy_name || old.import_look != p.import_look {
                 // Repair older imports, bring a changed Copy Name across, and give a photo the import look that is
                 // Capture One's base look (no op sets these), with existing reversible operations. Removing just the
                 // record leaves album/stack membership intact; the enclosing batch is atomic. The record's cached
                 // previews go with it, so they render again.
-                let mut repaired = (**old).clone();
+                let mut repaired = (*old).clone();
                 repaired.kind = p.kind;
                 repaired.copy_name = p.copy_name.clone();
                 repaired.import_look = p.import_look.clone();
                 ops.extend([Op::RemovePhoto { id: p.id }, Op::AddPhoto { photo: Box::new(repaired) }]);
             }
-            if was_local && promoted.insert(p.id) {
+            if mapped.was_local && promoted.insert(p.id) {
                 imported += 1;
                 ops.push(Op::SetLocal { id: p.id, local: false });
             }
@@ -2804,24 +2457,16 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 Op::SetLabel { id: p.id, label: p.label },
                 Op::SetMeta { id: p.id, meta: Box::new(p.meta.clone()) },
             ]);
-            // A record an earlier import gave a time that isn't a date keeps it: `SetCaptured` refuses
-            // such a time, so setting it would fail the batch, and replacing it would leave an undo
-            // that can't put it back.
-            let settable = |c: Option<&str>| c.is_none_or(lcc_catalog::dates::is_capture_time);
-            let stored = s.catalog.photo(p.id).and_then(|old| old.captured.clone());
-            if settable(stored.as_deref()) && settable(p.captured.as_deref()) {
+            let stored = old.captured.as_deref();
+            warnings.extend(keep_unsettable_capture_time(stored, &mut p).map(|n| n.line(src.source_id, source_name)));
+            if settable_capture_time(stored) {
                 ops.push(Op::SetCaptured { id: p.id, captured: p.captured.clone() });
-            } else if let (Some(stored), true) = (&stored, p.captured != stored) {
-                warnings.push(format!(
-                    "image {}: the library's capture time “{stored}” is not a date, so {source_name}'s was not applied (undoing the import could not restore it)",
-                    src.source_id
-                ));
             }
             ops.push(Op::SetDevelop { id: p.id, settings: p.develop.clone(), label: "Lightroom catalog".into(), edited: p.edited.clone() });
-            if !keep_develop && !src.history.is_empty() {
+            if !mapped.keep_develop && !src.history.is_empty() {
                 ops.push(Op::SetHistory { id: p.id, history: p.history.clone() });
             }
-            if !keep_develop && !src.snapshots.is_empty() {
+            if !mapped.keep_develop && !src.snapshots.is_empty() {
                 ops.push(Op::SetVersions { id: p.id, versions: p.versions.clone() });
             }
         } else {
@@ -2834,69 +2479,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
             commit_part(s, step, &mut ops, undo0)?;
         }
     }
-    if capture_one_exposure_approximate > 0 {
-        warnings.push(format!(
-            "Capture One Exposure: approximate on {capture_one_exposure_approximate} photo(s); on a rendered file the exposure is converted, and above +{} EV Capture One's highlight shoulder isn't reproduced",
-            crate::capture_one_develop::EXPOSURE_SHOULDER_EV
-        ));
-    }
-    if capture_one_highlight_approximate > 0 {
-        warnings.push(format!(
-            "Capture One Highlight: approximate on {capture_one_highlight_approximate} photo(s); strong negative values stay lighter than in Capture One in very bright areas"
-        ));
-    }
-    if capture_one_shadow_approximate > 0 {
-        warnings.push(format!(
-            "Capture One Shadow: approximate on {capture_one_shadow_approximate} photo(s); positive values are imported at twice their value, held to the app's 100, and strong lifts stay darker than in Capture One"
-        ));
-    }
-    if capture_one_saturation_as_vibrance > 0 {
-        warnings.push(format!(
-            "Capture One Saturation: positive values on {capture_one_saturation_as_vibrance} photo(s) are imported as Vibrance, which is approximate; skin tones stay less saturated than in Capture One, and strongly saturated colours are boosted a little less"
-        ));
-    }
-    if capture_one_saturation_rendered > 0 {
-        warnings.push(format!(
-            "Capture One Saturation: approximate on {capture_one_saturation_rendered} rendered file(s); negative values are imported one to one, and the most saturated colours don't darken as much as in Capture One"
-        ));
-    }
-    if capture_one_saturation_unimported > 0 {
-        warnings.push(format!(
-            "Capture One Saturation (positive values): used on {capture_one_saturation_unimported} rendered file(s), not imported yet (the photos keep the rest of their settings)"
-        ));
-    }
-    if capture_one_wb_approximate > 0 {
-        warnings.push(format!(
-            "Capture One White Balance: approximate on {capture_one_wb_approximate} photo(s); their raws are edited on the \
-             relative white balance scale, where Capture One's change can only be approximated"
-        ));
-    }
-    if !capture_one_missing_curves.is_empty() {
-        let photos = capture_one_missing_curves.values().fold(0usize, |a, n| a.saturating_add(*n));
-        // the most used first
-        let mut by_use: Vec<(&String, &usize)> = capture_one_missing_curves.iter().collect();
-        by_use.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-        let named: Vec<&str> = by_use.iter().take(3).map(|(stem, _)| stem.as_str()).collect();
-        let n = by_use.len();
-        warnings.push(format!(
-            "Capture One base curve: {photos} photo(s) use a curve file that isn't installed ({n} curve{}, e.g. {}); they use the default \
-             base tone. After adding the file, import the catalog again: photos with nothing else imported pick the curve up; photos that got \
-             other Capture One settings keep theirs. To give them the curve, import into a new library with the file in place",
-            if n == 1 { "" } else { "s" },
-            named.join(", ")
-        ));
-    }
-    if capture_one_shared_originals > 0 {
-        warnings.push(format!(
-            "Capture One: {capture_one_shared_originals} catalog image(s) point to the same original as an earlier image and were put on its record; the record keeps the settings of the last image that points to it"
-        ));
-    }
-    if capture_one_not_raw > 0 {
-        warnings.push(format!(
-            "Capture One base curve: {capture_one_not_raw} photo(s) have a film curve but were not set up as raws (a file the app can't develop \
-             yet, or one that couldn't be read); no curve or colour was set for them"
-        ));
-    }
+    warnings.extend(tally.warnings());
     // (a Capture One catalog has no usable edit time for an image: its photos with settings are dated at the import and the line would
     // only repeat that for nearly every photo)
     if let Some(first) = untimed.first().filter(|_| !is_capture_one) {
@@ -3173,7 +2756,7 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
 /// The camera and lens a catalog row names (`cameraMake`, `cameraModel`, `lens`: the Capture One
 /// read has them; Lightroom's rows don't), for what the photo's file didn't give: an offline
 /// original is never read, a file that was read keeps its own.
-fn fill_camera(m: &mut lcc_catalog::Meta, row: &Row) {
+pub(crate) fn fill_camera(m: &mut lcc_catalog::Meta, row: &Row) {
     let mut filled = false;
     for (key, field) in [("cameraMake", &mut m.camera_make), ("cameraModel", &mut m.camera_model), ("lens", &mut m.lens)] {
         let value = text(row, key).trim();

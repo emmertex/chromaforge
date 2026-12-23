@@ -118,6 +118,7 @@ mod lightroom_archive;
 pub mod lightroom_catalog;
 pub mod lightroom_folder;
 pub mod lightroom_job;
+mod lightroom_map;
 mod lightroom_print;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod lightroom_publish;
