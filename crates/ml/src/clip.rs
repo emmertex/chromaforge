@@ -25,7 +25,7 @@ const LAYER_NORM_EPS: f64 = 1e-5;
 
 /// The files a CLIP model directory is read from, by fixed name. The manifest must list every one, so each is size- and
 /// hash-checked before it is read ([`ModelManifest::require_files`]).
-pub const WEIGHTS_FILE: &str = "model.safetensors";
+pub const WEIGHTS_FILE: &str = crate::manifest::WEIGHTS_FILE;
 pub const VOCAB_FILE: &str = "vocab.json";
 pub const MERGES_FILE: &str = "merges.txt";
 const REQUIRED_FILES: [&str; 3] = [WEIGHTS_FILE, VOCAB_FILE, MERGES_FILE];

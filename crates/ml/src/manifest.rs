@@ -30,6 +30,10 @@ pub const MAX_MANIFEST_FILES: usize = 16;
 /// The largest embedding a model, or a head fitted on its embeddings ([`crate::aesthetic`], [`crate::orient`]), may have.
 pub const MAX_EMBED_DIM: usize = 4096;
 
+/// The name of the weights file in a model directory: the file a loader reads by fixed name, and so the one the cache
+/// [`ModelManifest::tag`] must follow.
+pub const WEIGHTS_FILE: &str = "model.safetensors";
+
 /// Which task in the AI stack this model serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -353,13 +357,16 @@ impl ModelManifest {
         self.files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size_bytes))
     }
 
-    /// SHA-256 of the primary weights file (first file in `files`).
+    /// SHA-256 of the primary weights file: the entry named [`WEIGHTS_FILE`], wherever it is listed (the loader reads
+    /// that file by name, so the tag must follow it, not whichever file comes first). A manifest with no such entry
+    /// (not a weights directory this crate loads) falls back to its first file.
     pub fn primary_sha256(&self) -> &str {
-        self.files.first().map(|f| f.sha256.as_str()).unwrap_or("")
+        self.files.iter().find(|f| f.name == WEIGHTS_FILE).or_else(|| self.files.first()).map(|f| f.sha256.as_str()).unwrap_or("")
     }
 
     /// Versioned cache tag (`<id>@<first 16 hex chars of primary sha256>`) stored in the embedding cache header so
-    /// upgrading or switching models invalidates stale embeddings cleanly.
+    /// upgrading or switching models invalidates stale embeddings cleanly. It follows the weights file only: another
+    /// file of the model (vocabulary, merges) changing is caught by [`Self::verify_dir`], not by the tag.
     pub fn tag(&self) -> String {
         let sha = self.primary_sha256();
         let short = sha.get(..16).unwrap_or(sha);
@@ -393,6 +400,35 @@ mod tests {
             },
             notes: String::new(),
         }
+    }
+
+    /// The tag follows the weights file, wherever the manifest lists it: a vocabulary listed first must not become the
+    /// cache key (the weights could then change under an unchanged tag and keep stale embeddings "current").
+    #[test]
+    fn the_cache_tag_follows_the_weights_file_not_the_first_file() {
+        let weights = sample_manifest();
+        let sha = |c: char| c.to_string().repeat(64);
+        let other = |name: &str, c: char| ModelFile { name: name.into(), sha256: sha(c), size_bytes: 10 };
+
+        let mut vocab_first = weights.clone();
+        vocab_first.files.insert(0, other("vocab.json", 'a'));
+        assert_eq!(vocab_first.tag(), weights.tag());
+        assert_eq!(vocab_first.primary_sha256(), weights.primary_sha256());
+
+        // Changing the weights changes the tag; changing the vocabulary does not.
+        let mut new_weights = vocab_first.clone();
+        new_weights.files[1].sha256 = sha('b');
+        assert_ne!(new_weights.tag(), vocab_first.tag());
+        let mut new_vocab = vocab_first.clone();
+        new_vocab.files[0].sha256 = sha('c');
+        assert_eq!(new_vocab.tag(), vocab_first.tag());
+
+        // No weights entry: the first file, as before.
+        let mut no_weights = weights.clone();
+        no_weights.files = vec![other("head.json", 'd'), other("vocab.json", 'e')];
+        assert_eq!(no_weights.primary_sha256(), sha('d'));
+        no_weights.files.clear();
+        assert_eq!(no_weights.primary_sha256(), "");
     }
 
     #[test]
