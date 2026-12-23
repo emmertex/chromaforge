@@ -2,7 +2,10 @@
 //! model, so it is keyed by which model that is (`KeyTerms::models_identity`: a hash of the installed model's folder,
 //! file lengths and modification times, taken once by the installer). A model replaced by another while one was
 //! installed (the installed bits did not change) renders those photos again, in this launch and in the next, and a
-//! launch that has the same model files reads the same keys and finds what the last one kept.
+//! launch that has the same model files reads the same keys and finds what the last one kept. The files are statted
+//! once, when the installer installs: a model file replaced in place while the app runs is noticed at the next launch
+//! (which installs from its new stat), not before, and until then what is made with the new file is kept under the
+//! old file's name.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -332,7 +335,7 @@ fn discarding_one_to_one_previews_finds_those_built_before_the_other_models_came
     let img = || Arc::new(lcc_raster::Rgba8::new(2, 2));
     let under = |identity: u64| Session::full_view_key(&p, KeyTerms { models_identity: identity, ..now });
     let (none, subject_alone, scene_alone) =
-        (under(0), under(auto_mask::models_identity_alone(ModelSlot::Subject)), under(auto_mask::models_identity_alone(ModelSlot::Scene)));
+        (under(0), under(media::models_identity_alone(ModelSlot::Subject)), under(media::models_identity_alone(ModelSlot::Scene)));
     assert!(none != subject_alone && subject_alone != scene_alone && scene_alone != under(now.models_identity), "four states, four keys");
     for key in [none, subject_alone, scene_alone, under(now.models_identity)] {
         s.media.rendered.put(key, img());
@@ -428,7 +431,7 @@ fn the_installers_record_the_identity_of_the_files_they_install() {
     subject.sync(&activity);
     scene.sync(None, &activity);
     depth.sync(None, &activity);
-    assert_eq!(auto_mask::models_identity(), 0, "removed: no model");
+    assert_eq!(media::models_identity(), 0, "removed: no model");
 }
 
 /// A job is built, waits, and runs: the picture it makes is kept under the models installed when it ran, not those it was
@@ -482,7 +485,7 @@ fn a_render_is_kept_under_the_models_installed_when_it_ran_not_when_it_was_built
 #[test]
 fn a_removed_model_leaves_no_identity() {
     let models = Models::take();
-    assert_eq!(auto_mask::models_identity(), 0, "none installed");
+    assert_eq!(media::models_identity(), 0, "none installed");
     for slot in ModelSlot::ALL {
         models.install(slot, 0x31);
         assert_ne!(auto_mask::model_identity(slot), 0, "{slot:?}: installed");
@@ -493,7 +496,7 @@ fn a_removed_model_leaves_no_identity() {
         }
         assert_eq!(auto_mask::model_identity(slot), 0, "{slot:?}: removed");
     }
-    assert_eq!(auto_mask::models_identity(), 0, "all removed");
+    assert_eq!(media::models_identity(), 0, "all removed");
 }
 
 /// A render during which the models changed may have used either one: it is shown, and kept under neither key (the key of
@@ -547,5 +550,72 @@ fn a_one_to_one_build_during_which_a_model_was_installed_keeps_nothing() {
     crate::cmd::previews::run_photo(build);
     assert_ne!(auto_mask::model_generation(), generation, "the render asked the model, which installed the other");
     assert!(!s.media.rendered.contains(asked), "the 1:1 preview is not kept under the key of the models it began with");
+    drop(models);
+}
+
+/// The number the keys hold for the models installed names each model in its own slot, and is built by the one fold
+/// every key term uses (`media::models_identity_of` is `media::tagged` over the slots' tags).
+#[test]
+fn the_models_identity_names_each_model_in_its_own_slot() {
+    use media::models_identity_of;
+    assert_eq!(models_identity_of([0, 0, 0]), 0, "no model, no identity");
+    let m = 0x1234_5678_9abc_def1;
+    let (subject, scene, depth) = (models_identity_of([m, 0, 0]), models_identity_of([0, m, 0]), models_identity_of([0, 0, m]));
+    for id in [subject, scene, depth] {
+        assert_ne!(id, 0, "a model installed is never 'none'");
+    }
+    assert!(subject != scene && scene != depth && subject != depth, "the same model in another slot is another state");
+    assert_ne!(models_identity_of([m, 1, 0]), models_identity_of([1, m, 0]), "which model is in which slot matters");
+    assert_ne!(models_identity_of([m, 0, 0]), models_identity_of([m + 2, 0, 0]), "another model in the slot");
+    assert_ne!(models_identity_of([m, 5, 0]), models_identity_of([m, 0, 0]), "a second model is a new state");
+    assert_ne!(models_identity_of([auto_mask::MODEL_IDENTITY_UNKNOWN, 0, 0]), 0, "an installer that knows nothing of its model still installs one");
+    // A key kept on disk is read by the next release: the number of a given set of models is pinned. (The values
+    // moved once, when the mixing became the keys' own fold: the release that has this has not shipped.)
+    assert_eq!(models_identity_of([m, 0, 0]), GOLDEN_ONE, "the way identities are mixed changed: a kept picture's key moves");
+    assert_eq!(models_identity_of([1, 2, 3]), GOLDEN_ALL, "the way identities are mixed changed: a kept picture's key moves");
+}
+
+const GOLDEN_ONE: u64 = 0x7fea_1fab_b14e_fd65;
+const GOLDEN_ALL: u64 = 0x8b2f_5193_9e70_a0b9;
+
+/// The installers of the three models (the part of each that does not need the model code, so it runs in a build
+/// without AI masks too) name the model they install by the files they installed it from, and installing or removing one
+/// moves the generation (which empties every cache of the model's results). A model installed without its files'
+/// identity (the unidentified setter) would pass every test that installs by the pipeline's setters.
+#[test]
+fn the_installers_name_the_model_by_its_files_and_move_the_generation() {
+    use crate::segment::identity::model_identity;
+    use crate::segment::{depth, scene, subject};
+
+    let models = Models::take();
+    let dir = Scratch::new("installer-default");
+    std::fs::write(dir.0.join("model.safetensors"), vec![3u8; 64]).unwrap();
+    std::fs::write(dir.0.join("config.json"), b"{}").unwrap();
+    let files = ["config.json", "model.safetensors"];
+    let subject_run = |_: &[u8], _: usize, _: usize| None;
+    let installs: [(ModelSlot, &dyn Fn()); 3] = [
+        (ModelSlot::Subject, &|| subject::install_run(&dir.0, files, Arc::new(subject_run))),
+        (ModelSlot::Scene, &|| scene::install_run(&dir.0, files, Arc::new(|_: &[u8], _: usize, _: usize| None))),
+        (ModelSlot::Depth, &|| depth::install_run(&dir.0, files, Arc::new(|_: &[u8], _: usize, _: usize| None))),
+    ];
+    let named = model_identity(&dir.0, files);
+    assert!(named != 0 && named != auto_mask::MODEL_IDENTITY_UNKNOWN);
+    for (slot, install) in installs {
+        let before = auto_mask::model_generation();
+        assert!(!auto_mask::has_model(slot), "{slot:?}: none installed yet");
+        install();
+        assert_eq!(auto_mask::model_identity(slot), named, "{slot:?}: named by the identity of the files it was installed from");
+        assert!(auto_mask::has_model(slot), "{slot:?}: installed");
+        assert!(auto_mask::model_generation() > before, "{slot:?}: installing moved the generation");
+    }
+    assert_eq!(auto_mask::model_identities(), [named; 3], "each slot has its own record");
+    assert_eq!(media::models_identity(), media::models_identity_of([named; 3]), "and the keys follow the records");
+    // another file in the folder is another model, installed again over the first
+    std::fs::write(dir.0.join("model.safetensors"), vec![3u8; 65]).unwrap();
+    let other = model_identity(&dir.0, files);
+    assert_ne!(other, named);
+    subject::install_run(&dir.0, files, Arc::new(subject_run));
+    assert_eq!(auto_mask::model_identity(ModelSlot::Subject), other, "installed again over the first: the new files' name");
+    assert_eq!(auto_mask::model_identity(ModelSlot::Scene), named, "the other slots are as they were");
     drop(models);
 }

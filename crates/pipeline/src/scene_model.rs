@@ -77,16 +77,14 @@ pub fn set_scene_model(m: Option<Arc<SceneModel>>) {
 /// [`set_scene_model`] for a model whose stable `identity` the installer took
 /// ([`crate::auto_mask::set_subject_model_identified`]).
 pub fn set_scene_model_identified(m: Option<Arc<SceneModel>>, identity: u64) {
-    let installed = m.is_some();
-    *MODEL.write().unwrap_or_else(PoisonError::into_inner) = m;
-    crate::auto_mask::record_identity(crate::auto_mask::ModelSlot::Scene, installed.then_some(identity));
-    crate::auto_mask::clear_cache();
-    CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    crate::auto_mask::install_model(crate::auto_mask::ModelSlot::Scene, &MODEL, m, identity, || {
+        CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    });
 }
 
 /// Whether a scene model is installed.
 pub fn has_scene_model() -> bool {
-    MODEL.read().unwrap_or_else(PoisonError::into_inner).is_some()
+    crate::auto_mask::has_model(crate::auto_mask::ModelSlot::Scene)
 }
 
 fn usable(p: &Plane) -> bool {
@@ -140,6 +138,19 @@ mod tests {
 
     fn plane(w: usize, h: usize, v: f32) -> Plane {
         Plane { width: w, height: h, data: vec![v; w * h] }
+    }
+
+    /// An install or removal empties the scene model's own selections too (with the analyses', [`crate::auto_mask`]).
+    #[test]
+    fn installing_a_scene_model_empties_its_selections() {
+        let _caches = crate::depth_model::GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+        let plane = || Plane { width: 1, height: 1, data: vec![0.5] };
+        for present in [true, false] {
+            let sel = SceneSelection { sky: plane(), water: plane(), vegetation: plane(), person: plane(), terrain: Vec::new() };
+            CACHE.lock().unwrap_or_else(PoisonError::into_inner).push((1, Arc::new(sel)));
+            set_scene_model_identified(present.then(|| Arc::new(|_: &[u8], _: usize, _: usize| None) as Arc<SceneModel>), 7);
+            assert!(CACHE.lock().unwrap_or_else(PoisonError::into_inner).is_empty(), "present {present}: the selections are forgotten");
+        }
     }
 
     #[test]

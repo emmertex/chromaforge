@@ -54,8 +54,7 @@ fn install(dir: &Path, activity: Activity) {
 
     use lcc_segment::depth::DepthModel;
 
-    // (the model's name for the render caches is taken here, once: the files' lengths and times as they are now)
-    let identity = super::identity::model_identity(dir, lcc_segment::models::DEPTH_FILES.iter().map(|f| f.name));
+    let named_in = dir;
     let dir = dir.to_path_buf();
     let model: Mutex<Option<DepthModel>> = Mutex::new(None);
     let run = move |rgb: &[u8], w: usize, h: usize| -> Option<lcc_raster::Plane> {
@@ -85,7 +84,15 @@ fn install(dir: &Path, activity: Activity) {
             }
         }
     };
-    lcc_pipeline::depth_model::set_depth_model_identified(Some(Arc::new(run)), identity);
+    install_run(named_in, lcc_segment::models::DEPTH_FILES.iter().map(|f| f.name), Arc::new(run));
+}
+
+/// Install `run` as the pipeline's depth model, named for the render caches by the files of `files` in `dir` as they are
+/// now (taken here, once: [`super::identity::model_identity`]). See [`super::subject::install_run`].
+#[cfg(any(feature = "sam", test))]
+pub(crate) fn install_run<'a>(dir: &Path, files: impl IntoIterator<Item = &'a str>, run: std::sync::Arc<lcc_pipeline::depth_model::DepthModel>) {
+    let identity = super::identity::model_identity(dir, files);
+    lcc_pipeline::depth_model::set_depth_model_identified(Some(run), identity);
 }
 
 #[cfg(not(feature = "sam"))]

@@ -125,9 +125,15 @@ fn install(dir: &Path, activity: Activity) {
             }
         }
     };
-    // (the model's name for the render caches is taken here, once: the files' lengths and times as they are now)
-    let identity = super::identity::model_identity(dir, lcc_segment::models::SCENE_FILES.iter().map(|f| f.name));
-    lcc_pipeline::scene_model::set_scene_model_identified(Some(Arc::new(run)), identity);
+    install_run(dir, lcc_segment::models::SCENE_FILES.iter().map(|f| f.name), Arc::new(run));
+}
+
+/// Install `run` as the pipeline's scene model, named for the render caches by the files of `files` in `dir` as they are
+/// now (taken here, once: [`super::identity::model_identity`]). See [`super::subject::install_run`].
+#[cfg(any(feature = "sam", test))]
+pub(crate) fn install_run<'a>(dir: &Path, files: impl IntoIterator<Item = &'a str>, run: std::sync::Arc<lcc_pipeline::scene_model::SceneModel>) {
+    let identity = super::identity::model_identity(dir, files);
+    lcc_pipeline::scene_model::set_scene_model_identified(Some(run), identity);
 }
 
 /// Runs the scene model on the graphics cards (one per card, each photo on the card that would finish it first, like the subject model) and on

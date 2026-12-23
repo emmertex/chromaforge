@@ -1,35 +1,29 @@
 //! Which model an installer installed, as a number that is the same in every launch for the same files and another
 //! when a file is replaced: what the render caches key a picture made with an AI model by
-//! ([`lcc_pipeline::auto_mask::models_identity`]).
+//! (`media::models_identity` mixes what the installers record: [`lcc_pipeline::auto_mask::install_model`]).
 
 use std::path::Path;
-use std::time::UNIX_EPOCH;
 
 use lcc_preview::Hasher128;
 
 /// The identity of the model whose `files` (names) are in `dir`: a hash of the folder's path and, for each file, its
-/// name, length and modification time (in nanoseconds). One `stat` per file, taken by the installer when it installs
-/// (never by a render or the session's keys, which only read the number the installer recorded). A file that cannot be
-/// read is part of it as missing, so a model that is there again is another identity.
+/// name and version ([`crate::files::file_version`]: the length and modification time in nanoseconds, the one
+/// definition of "the same file" the film-input memo and the stand-in keys use). One `stat` per file, taken by the
+/// installer when it installs (never by a render or the session's keys, which only read the number the installer
+/// recorded). A file that cannot be read has version 0, which no file has, so a model that is there again is another
+/// identity.
 ///
 /// The same files in the same place read the same in every launch; a file replaced in place (another length, or the
-/// same length written later) is another identity. A model the installer loads lazily is the one it saw here: a file
-/// swapped between the install and the first run is named by its new stat in the next launch.
+/// same length written later) is another identity, where the file system keeps a modification time. One that keeps
+/// none (or has one before 1970) has the version of its length alone, tagged as a file with no time so it is never
+/// taken for one written at the epoch, and a replacement of the same length is not another identity: the limit of the
+/// stamp. A model the installer loads lazily is the one it saw here, and a file replaced while the app runs is not
+/// looked at again: it is named by its new stat in the next launch.
 pub(crate) fn model_identity<'a>(dir: &Path, files: impl IntoIterator<Item = &'a str>) -> u64 {
     let mut h = Hasher128::new();
     h.str(&dir.to_string_lossy());
     for name in files {
-        h.str(name);
-        match std::fs::metadata(dir.join(name)) {
-            Ok(m) => {
-                let (secs, nanos) =
-                    m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
-                h.u64(1).u64(m.len()).u64(secs).u64(u64::from(nanos));
-            }
-            Err(_) => {
-                h.u64(0);
-            }
-        }
+        h.str(name).u64(crate::files::file_version(dir.join(name)));
     }
     h.finish().0 as u64
 }
@@ -88,6 +82,33 @@ mod tests {
         assert_eq!(model_identity(&dir, FILES), first, "put back as it was: the model it was (a picture kept under it is found)");
         std::fs::write(dir.join("config.json"), b"{ }").unwrap();
         assert_ne!(model_identity(&dir, FILES), first, "any file of the model counts");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A model file whose modification time is before 1970 (the file system keeps none that this code can read) is not
+    /// the same as one written at the epoch: the missing time is tagged, as an unreadable file is, so a model replaced
+    /// by another does not keep the identity of one stamped at the epoch's second.
+    #[test]
+    fn a_file_without_a_readable_time_is_not_one_written_at_the_epoch() {
+        let dir = folder("no-time", 100);
+        let weights = dir.join("model.safetensors");
+        let day = Duration::from_secs(86_400);
+        set_time(&dir.join("config.json"), std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        set_time(&weights, std::time::UNIX_EPOCH);
+        let at_epoch = model_identity(&dir, FILES);
+        let before = std::fs::File::options().write(true).open(&weights).unwrap().set_modified(std::time::UNIX_EPOCH - day);
+        if let Err(e) = before {
+            lcc_testkit::skip!(System, "this filesystem keeps no time before 1970 ({e})");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let no_time = model_identity(&dir, FILES);
+        assert_ne!(no_time, at_epoch, "no readable time is not the epoch");
+        assert_eq!(no_time, model_identity(&dir, FILES), "and it reads the same every time (the same launch and the next)");
+        // the limit of such a stamp: the length alone is what is seen, so another length is another model
+        std::fs::write(&weights, vec![7u8; 101]).unwrap();
+        set_time(&weights, std::time::UNIX_EPOCH - day);
+        assert_ne!(model_identity(&dir, FILES), no_time, "another length still counts");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

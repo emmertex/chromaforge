@@ -211,21 +211,19 @@ fn cache_key_slot() -> &'static Mutex<Option<u64>> {
 
 fn cache_key_for(directory: Option<&Path>) -> u64 {
     let entries = directory.and_then(|d| std::fs::read_dir(d).ok());
-    let mut files: Vec<(String, u64, std::time::Duration)> = entries
+    // (each file by its version, [`crate::files::file_version`]: the one definition of "the same file", where a file with
+    // no readable time is told from one written at the epoch and is still part of the key, not left out of it)
+    let mut files: Vec<(String, u64)> = entries
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json" || x.eq_ignore_ascii_case("dcp")))
-        .filter_map(|e| {
-            let meta = e.metadata().ok()?;
-            let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-            Some((e.file_name().to_string_lossy().into_owned(), meta.len(), modified))
-        })
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), crate::files::file_version(e.path())))
         .collect();
     files.sort();
     let mut h = lcc_preview::Hasher128::new();
-    for (name, len, modified) in &files {
-        h.str(name).u64(*len).u64(modified.as_secs()).u64(u64::from(modified.subsec_nanos()));
+    for (name, version) in &files {
+        h.str(name).u64(*version);
     }
     for (model, json) in BUNDLED {
         h.str(model).str(json);
@@ -234,9 +232,7 @@ fn cache_key_for(directory: Option<&Path>) -> u64 {
         h.str(name).str(json);
     }
     for p in dev_calibrations_dir().map(|d| json_files(&d)).unwrap_or_default() {
-        let meta = std::fs::metadata(&p).ok();
-        let modified = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
-        h.str(&p.to_string_lossy()).u64(meta.map_or(0, |m| m.len())).u64(modified.as_secs()).u64(u64::from(modified.subsec_nanos()));
+        h.str(&p.to_string_lossy()).u64(crate::files::file_version(&p));
     }
     h.finish().0 as u64
 }
@@ -702,6 +698,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
 
         assert_ne!(before_key, after_key, "a changed profile must not reuse the previous render cache");
+    }
+
+    /// A profile file whose modification time is before 1970 (no time the stamp can read) is still part of the key: its
+    /// presence moves it, and it is not taken for a file written at the epoch (the same definition of "the same file" as
+    /// every other key: [`crate::files::file_version`]).
+    #[test]
+    fn a_profile_with_no_readable_time_still_counts_in_the_render_cache_key() {
+        let dir = lcc_testkit::TempDir::new("lc-camera-profile-no-time");
+        let empty = cache_key_for(Some(dir.path()));
+        let path = save(&profile(), dir.path()).unwrap();
+        let set = |t: std::time::SystemTime| std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(t);
+        let day = std::time::Duration::from_secs(86_400);
+        set(std::time::UNIX_EPOCH).unwrap();
+        let at_epoch = cache_key_for(Some(dir.path()));
+        if let Err(e) = set(std::time::UNIX_EPOCH - day) {
+            lcc_testkit::skip!(System, "this filesystem keeps no time before 1970 ({e})");
+            return;
+        }
+        let no_time = cache_key_for(Some(dir.path()));
+        assert_ne!(no_time, empty, "a profile with no readable time is still a profile");
+        assert_ne!(no_time, at_epoch, "and is not one written at the epoch");
     }
 
     #[test]

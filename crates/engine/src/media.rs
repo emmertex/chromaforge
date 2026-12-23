@@ -577,7 +577,7 @@ impl Backing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Made {
     pub backing: Backing,
-    /// [`lcc_pipeline::auto_mask::models_identity`] when the render began, for a render whose masks use an automatic
+    /// [`models_identity`] when the render began, for a render whose masks use an automatic
     /// selection (`None`: it uses none, or this is not known: the job's own).
     models: Option<u64>,
     /// [`lcc_pipeline::auto_mask::model_generation`] before the models' identity was read: a render during which it moved
@@ -1677,7 +1677,7 @@ impl MediaCache {
             fill: lcc_pipeline::spots::fill_model_stamp(&settings.spots),
             // (a linear DNG whose render an update of the app changed)
             linear_dng: crate::linear_dng::cache_term(p),
-            models_identity: if masks { lcc_pipeline::auto_mask::models_identity() } else { 0 },
+            models_identity: if masks { models_identity() } else { 0 },
             model_generation: if masks { lcc_pipeline::auto_mask::model_generation().wrapping_add(1) } else { 0 },
             // (what stood in, and the file as it was, are put in below: [`KeyTerms::backed_by`])
             stand_in: 0,
@@ -2253,7 +2253,7 @@ impl RenderJob {
         // (the generation before the identity: an installer records its identity before it moves the generation, so a
         // generation that has not moved when the render is done means the identity read here is the one it ran with)
         let generation = masks.then(lcc_pipeline::auto_mask::model_generation);
-        let models = masks.then(lcc_pipeline::auto_mask::models_identity);
+        let models = masks.then(models_identity);
         // (a stand-in has no denoised picture: its key keeps the term the job asked under; the photo's own file is kept
         // under the picture it actually took: none when the saved one could not be read)
         let denoise = if source.from_proxy() || self.settings.denoise_amount() <= 0.0 {
@@ -3338,12 +3338,12 @@ fn other_fill_networks(_: u64) -> Vec<u64> {
     lcc_pipeline::spots::fill_model_stamps()
 }
 
-/// The models a picture may have been made under before the ones installed now ([`lcc_pipeline::auto_mask::models_identity`]):
+/// The models a picture may have been made under before the ones installed now ([`models_identity`]):
 /// none, and each installed model alone (the state before the others came), the one now left out. A model that was
 /// replaced by another is not here: the old one's identity is not kept, so a picture made under it is not found by a
 /// discard (the cache's size limit takes it).
 fn other_model_sets(_: u64) -> Vec<u64> {
-    let alone = lcc_pipeline::auto_mask::ModelSlot::ALL.into_iter().map(lcc_pipeline::auto_mask::models_identity_alone);
+    let alone = lcc_pipeline::auto_mask::ModelSlot::ALL.into_iter().map(models_identity_alone);
     std::iter::once(0).chain(alone.filter(|v| *v != 0)).collect()
 }
 
@@ -3416,10 +3416,11 @@ key_terms! {
     Stable fill = 0x02, at_thumb Keep, earlier other_fill_networks, up_to 3;
     /// Stable: the linear-DNG renderer ([`crate::linear_dng::cache_term`]). 0 for any other photo, or one not read yet.
     Stable linear_dng = 0x03, at_thumb Keep, earlier cleared, up_to 1;
-    /// Stable: which AI models are installed ([`lcc_pipeline::auto_mask::models_identity`]: a hash of each model's path,
+    /// Stable: which AI models are installed ([`models_identity`]: a hash of each model's path,
     /// file length and modification time, taken when it was installed), for a photo whose masks use an automatic
-    /// selection. 0 for any other photo, or when no model is installed. Another model (replaced in place or by another
-    /// path) is another value, in every launch.
+    /// selection. 0 for any other photo, or when no model is installed. Another model (another path, or a file with
+    /// another size or time) is another value, in every launch; a file replaced under a running launch is read by the
+    /// next one (the installer reads its version once).
     Stable models_identity = 0x04, at_thumb Keep, earlier other_model_sets, up_to 4;
     /// Stable: what backed the render ([`StandIn::term`], [`MediaCache::prediction`]): 0 for the photo's own file,
     /// 1 when the thumbnail device sync brought stood in for it, 2 when its smart preview did. A picture made from a
@@ -3469,6 +3470,33 @@ fn tagged(terms: impl IntoIterator<Item = (u64, u64)>) -> u64 {
         any = true;
     }
     if any { k.finish().0 as u64 | 1 } else { 0 }
+}
+
+/// One number for the models' `identities` (as [`lcc_pipeline::auto_mask::ModelSlot::ALL`] orders them), 0 when none is
+/// installed: each slot enters as a (slot tag, identity) term of [`tagged`], the one fold every key term uses, so the
+/// same model in another slot is another number and a slot with no model is left out (the number of one model alone
+/// does not depend on the others being absent in some other way).
+pub(crate) fn models_identity_of(identities: [u64; lcc_pipeline::auto_mask::ModelSlot::ALL.len()]) -> u64 {
+    tagged(lcc_pipeline::auto_mask::ModelSlot::ALL.iter().zip(identities).map(|(slot, id)| (slot.tag(), id)))
+}
+
+/// Which AI models are installed and which they are, as one number that is the same in every launch that has the same
+/// model files installed in the same places (0 when no model is). Unlike [`lcc_pipeline::auto_mask::model_generation`],
+/// a counter that starts at 0 in each launch, it is a stable name: a picture kept on disk under it is found again by
+/// the next launch, and a model replaced by another (another path, another file) moves it. A model file replaced in
+/// place under a running launch is not noticed before the next launch: the installer read its version once.
+pub(crate) fn models_identity() -> u64 {
+    models_identity_of(lcc_pipeline::auto_mask::model_identities())
+}
+
+/// [`models_identity`] as it was while only the model of `slot` was installed, 0 when `slot` has none: one of the
+/// states a picture made before the other models came was kept under.
+pub(crate) fn models_identity_alone(slot: lcc_pipeline::auto_mask::ModelSlot) -> u64 {
+    let mut only = [0; lcc_pipeline::auto_mask::ModelSlot::ALL.len()];
+    if let Some(one) = only.get_mut(slot.index()) {
+        *one = lcc_pipeline::auto_mask::model_identity(slot);
+    }
+    models_identity_of(only)
 }
 
 impl KeyTerms {

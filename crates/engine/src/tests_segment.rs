@@ -315,6 +315,9 @@ fn a_running_model_download_shows_in_activity_and_cancels() {
 /// runs show in the activity stack, and Subject masks take its selection.
 #[test]
 fn subject_model_is_optional_and_used_once_installed() {
+    // (the Subject model is process-wide: held like every test that installs or removes one, so it cannot disturb the
+    // keys of a test that has a model installed, nor see its model)
+    let _models = crate::tests_model_keys::Models::take();
     let mut s = Session::with_demo();
     let st = s.execute("segment.subject.status", &json!({})).unwrap();
     assert_eq!((st["installed"].as_bool(), st["active"].as_bool()), (Some(false), Some(false)));
