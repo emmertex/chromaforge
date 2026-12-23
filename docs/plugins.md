@@ -7,7 +7,7 @@ Sandboxed WebAssembly modules executed via `wasmi` (`crates/plugins`, `lcc-plugi
 | Contribution | Manifest | Hook request / behaviour |
 |---|---|---|
 | Menu commands | `commands: [{id, label, menu?, dialog?, prepare?, job?, quickAction?}]` | `{"hook":"command","command","args","selection","source"}`; with `prepare: true`, first `{"hook":"command.prepare","command","selection","source"}` |
-| Quick settings bar | `quickAction: true` (max 4/plug-in, `MAX_QUICK_ACTIONS`; feature `quickActions`) | Runs same `command` hook (`plugins.runItem {plugin, command}`); `view.quickSettings` lists `plugin:<id>/<command>`; dropped first if bar too narrow |
+| Quick settings bar (gone) | `quickAction: true` (max 4/plug-in, `MAX_QUICK_ACTIONS`; feature `quickActions`) | The bar this button sat in was removed when the footer toolbar took over the view switches; the field is still accepted and listed by `plugin.commands`, and shows nowhere until the footer takes plug-in buttons |
 | Settings | `settings: [{key, label, type, …, prepare?}]` (max 32; feature `settings`) | `{"hook":"settings.prepare"}` if `prepare: true`; read via `settings.get` |
 | Export hook | `hooks.export: true` | `{"hook":"export","files":[{path, photo}]}`; files lent read/write; at most 10,000 (the app says how many more there were) |
 | Metadata suggestions | `hooks.metadata: true` | `{"hook":"metadata","photos":[photo.inspect JSON]}` → `{"suggestions":[{photo, fields?, keywords?}]}` |

@@ -430,7 +430,7 @@ impl Module for MapModule {
         true
     }
     fn right_panels(&self) -> &'static [PanelId] {
-        &[]
+        crate::module::MAP_RIGHT
     }
     fn toolbar(&self, _ui: &mut egui::Ui, _app: &mut LccApp) {}
     fn center(&self, ui: &mut egui::Ui, app: &mut LccApp) {

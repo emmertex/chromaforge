@@ -908,10 +908,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     if app.session.catalog.any_cull_scanned() {
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
-                            let active_col = match app.session.source {
-                                lcc_engine::LibrarySource::Album(id) => Some(id.0),
-                                _ => None,
-                            };
+                            let active_col = lcc_engine::source_rules::collection_shown_alone(&app.session).map(|a| a.0);
                             let b_reeval = crate::widgets::text_button(ui, "cullReevalNow", crate::i18n::tr("Re-evaluate Cached"), false);
                             crate::widgets::register(ui.ctx(), "button:cullReevalNow", b_reeval.rect);
                             if b_reeval.clicked() {
@@ -1488,22 +1485,32 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     }
                 }
                 Dialog::NewSmartAlbum { name, .. } => {
-                    if dialog_field(ui, "field:smartAlbumName", name, "Name") {
+                    if dialog_field(ui, "field:smartAlbumName", name, "Name") && app.session.union().is_none() {
                         confirm = true;
                     }
-                    let rules = app.session.view_rules();
-                    // counted when the library or the rules change (or, for "in the last…" rules, the minute), not every frame
-                    let now = (app.session.clock)();
-                    let minute = if rules.depends_on_now() { now.get(..16).unwrap_or(&now) } else { "" };
-                    let n = app.caches.dialog_count(&app.session.catalog, ("smartAlbum", format!("{rules:?}"), minute), || {
-                        lcc_catalog::rules::set_now(Some(now.clone()));
-                        app.session.catalog.query(&rules, &Default::default()).len()
-                    });
-                    ui.label(egui::RichText::new(crate::i18n::tr_format!("Matches: {}", crate::i18n::filter_label(&rules, &app.session.catalog))).color(t.text_label));
-                    crate::dialog_frame::note(ui,
-                        egui::RichText::new(crate::i18n::tr_format!("{n} photo{} now · updates automatically as photos change", if n == 1 { "" } else { "s" }, n = n))
-                            .color(t.text_dim),
-                    );
+                    // several sources shown: smart rules can't say "any of these sources" yet (album.createSmart refuses),
+                    // so the dialog says why instead of counting what it would save
+                    if app.session.union().is_some() {
+                        crate::dialog_frame::note(
+                            ui,
+                            egui::RichText::new(crate::i18n::tr("Several sources are shown: show one of them to save the view as a smart collection"))
+                                .color(t.text_dim),
+                        );
+                    } else {
+                        let rules = app.session.view_rules();
+                        // counted when the library or the rules change (or, for "in the last…" rules, the minute), not every frame
+                        let now = (app.session.clock)();
+                        let minute = if rules.depends_on_now() { now.get(..16).unwrap_or(&now) } else { "" };
+                        let n = app.caches.dialog_count(&app.session.catalog, ("smartAlbum", format!("{rules:?}"), minute), || {
+                            lcc_catalog::rules::set_now(Some(now.clone()));
+                            app.session.catalog.query(&rules, &Default::default()).len()
+                        });
+                        ui.label(egui::RichText::new(crate::i18n::tr_format!("Matches: {}", crate::i18n::filter_label(&rules, &app.session.catalog))).color(t.text_label));
+                        crate::dialog_frame::note(ui,
+                            egui::RichText::new(crate::i18n::tr_format!("{n} photo{} now · updates automatically as photos change", if n == 1 { "" } else { "s" }, n = n))
+                                .color(t.text_dim),
+                        );
+                    }
                 }
                 Dialog::CaptureTime { mode, time, days, hours, minutes, zone, each } => {
                     let n = app.session.selected().len();
@@ -2294,6 +2301,13 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         egui::RichText::new(crate::i18n::tr("They move to Recently Deleted and can be restored; no file on disk is touched."))
                             .color(t.text_dim),
                     );
+                    // the folder clicked is one of several sources shown: it goes, the others shown stay (source_rules)
+                    if app.session.union().is_some() && crate::source_pick::folder_shown(&app.session, path, crate::panels::left::same_folder) {
+                        crate::dialog_frame::note(
+                            ui,
+                            egui::RichText::new(crate::i18n::tr("Only this folder is removed: the other sources shown stay as they are.")).color(t.text_dim),
+                        );
+                    }
                 }
                 Dialog::About => {
                     ui.label(egui::RichText::new(lcc_brand::DISPLAY_NAME).font(t.semibold(20.0)).color(t.text));
@@ -2676,8 +2690,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             || (mode != "reset" && scope == "confirmed" && ((confirmed_faces.is_empty() && people.is_empty()) || !matches!(mode.as_str(), "trainPrototypes" | "rebuildNamed")))
                             || (mode == "clear" && scope != "people")
                 );
+                // a smart collection from the view, while several sources are shown (said in the dialog)
+                let smart_from_union = matches!(&dlg, Dialog::NewSmartAlbum { .. }) && app.session.union().is_some();
                 let can_confirm = !rename_blocked
                     && !face_maintenance_blocked
+                    && !smart_from_union
                     && (informational
                         || !matches!(
                             &dlg,
@@ -3841,10 +3858,7 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             if *rescan {
                 *params.field_mut("rescan") = json!(true);
             }
-            let active_col = match app.session.source {
-                lcc_engine::LibrarySource::Album(id) => Some(id.0),
-                _ => None,
-            };
+            let active_col = lcc_engine::source_rules::collection_shown_alone(&app.session).map(|a| a.0);
             attach_cull_apply_targets(
                 &mut params,
                 select_label,

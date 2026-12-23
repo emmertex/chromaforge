@@ -997,14 +997,71 @@ pub(crate) fn check_memories_fields(f: &Filter) -> Result<()> {
     }
 }
 
-/// Why Remove from Collection without an `id` is off while several sources are shown: which collection it means is not
-/// one answer yet.
-const REMOVE_ON_UNION: &str = "several sources are shown: pick one collection";
-
-/// Remove from Collection's menu item and shortcut: photos selected, and one collection shown (not a union).
+/// Remove from Collection's menu item and shortcut: photos selected, and the sources shown allow it
+/// ([`crate::source_rules`]: one collection, or several sources that are all collections).
 fn can_remove_from_collection(s: &Session) -> std::result::Result<(), String> {
     has_selection(s)?;
-    if s.union().is_some() { Err(REMOVE_ON_UNION.into()) } else { Ok(()) }
+    remove_targets(s).map(|_| ())
+}
+
+/// Why the sources shown refuse `action`, a command on the selected photos, if they do ([`crate::source_rules`]).
+fn source_refusal(s: &Session, action: crate::source_rules::SourceAction) -> std::result::Result<(), String> {
+    match crate::source_rules::decide(s, action) {
+        crate::source_rules::Decision::Refused(why) => Err(why),
+        _ => Ok(()),
+    }
+}
+
+/// Delete Photo's menu item: photos selected, and the sources shown allow it.
+fn can_delete(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    source_refusal(s, crate::source_rules::SourceAction::Delete)
+}
+
+/// Remove from Catalog's menu item: photos selected, and the sources shown allow it.
+fn can_remove_from_catalog(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    source_refusal(s, crate::source_rules::SourceAction::RemoveFromCatalog)
+}
+
+/// The collections Remove from Collection without an `id` takes the photos out of, or why it can't.
+fn remove_targets(s: &Session) -> std::result::Result<Vec<lcc_catalog::AlbumId>, String> {
+    use crate::source_rules::{Decision, NO_ALBUM, SourceAction, decide};
+    match decide(s, SourceAction::RemoveFromCollection) {
+        Decision::Collections(albums) => Ok(albums),
+        Decision::Refused(why) => Err(why),
+        Decision::Photos | Decision::Nothing => Err(NO_ALBUM.into()),
+    }
+}
+
+/// Remove from Collection on several collections shown together: each selected photo (or each of `ids`) out of
+/// every one of `albums` that holds it, in one undo step, with the count per collection.
+fn remove_from_collections(s: &mut Session, p: &Value, albums: &[lcc_catalog::AlbumId]) -> Result<Value> {
+    let targets = match super::photo_ids(p, "album.removePhotos")? {
+        Some(ids) => ids,
+        None => {
+            has_selection(s).map_err(|why| crate::EngineError::Disabled("album.removePhotos".into(), why))?;
+            s.selected()
+        }
+    };
+    let targets: std::collections::HashSet<PhotoId> = targets.into_iter().collect();
+    let mut ops = Vec::new();
+    let mut per = Vec::new();
+    let mut gone: std::collections::HashSet<PhotoId> = std::collections::HashSet::new();
+    for id in albums {
+        let al = s.catalog.album(*id).ok_or_else(|| bad("album.removePhotos", "no such collection"))?;
+        let photos: Vec<PhotoId> = al.photos.iter().copied().filter(|x| !targets.contains(x)).collect();
+        let removed = al.photos.len().saturating_sub(photos.len());
+        gone.extend(al.photos.iter().copied().filter(|x| targets.contains(x)));
+        per.push(json!({"kind": "album", "id": id.0, "name": al.name, "removed": removed}));
+        if removed > 0 {
+            ops.push(Op::SetAlbumPhotos { id: *id, photos });
+        }
+    }
+    if !ops.is_empty() {
+        s.commit("Remove from Collection", Op::Batch { ops })?;
+    }
+    Ok(json!({"removed": gone.len(), "sources": per}))
 }
 
 /// Why the view can't be saved as smart collection rules while several sources are shown: rules say no union of
@@ -2378,16 +2435,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Photo",
             ["Photo"],
             Some("Delete"),
-            "{ids?}: moves to Recently Deleted (browsed photos not in the library are left alone: reject them instead; a selection of nothing else is refused)",
-            has_selection,
+            "{ids?}: moves to Recently Deleted (browsed photos not in the library are left alone: reject them instead; a selection of nothing else is refused) → {changed}; with several sources shown also sources: [{…the source's library.source params, name, photos}], the sources shown that held them (a photo in two counts in both)",
+            can_delete,
             |s, p| {
+                // (asked here too: `ids` skip the menu item's check)
+                source_refusal(s, crate::source_rules::SourceAction::Delete).map_err(|why| bad("photo.delete", why))?;
                 let before = s.visible_cloned();
                 let targets = not_browsed(s, s.targets(p)?, "photo.delete")?;
+                // which of several sources shown hold them, asked while they still do
+                let held = crate::source_rules::holders(s, &targets);
                 // an open drag ends first, as its own undo step (the selection moves on)
                 s.end_interaction()?;
                 let n = mark_deleted(s, &targets, "Delete")?;
                 select_after_deletion(s, &before);
-                Ok(json!({"changed": n}))
+                let mut r = json!({"changed": n});
+                if let Some(held) = held {
+                    r["sources"] = held;
+                }
+                Ok(r)
             }
         ),
         CommandSpec {
@@ -2437,16 +2502,22 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Photo from Catalog",
             ["Photo"],
             None,
-            "{ids?}: removes the photos from the library without asking; the files stay on disk. One undo step (browsed photos not in the library are left alone) → {deleted}",
-            has_selection,
+            "{ids?}: removes the photos from the library without asking; the files stay on disk. One undo step (browsed photos not in the library are left alone) → {deleted}; with several sources shown also sources: [{…the source's library.source params, name, photos}], the sources shown that held them",
+            can_remove_from_catalog,
             |s, p| {
+                source_refusal(s, crate::source_rules::SourceAction::RemoveFromCatalog).map_err(|why| bad("photo.removeFromCatalog", why))?;
                 let before = s.visible_cloned();
                 let t = not_browsed(s, s.targets(p)?, "photo.removeFromCatalog")?;
+                let held = crate::source_rules::holders(s, &t);
                 s.end_interaction()?;
                 let op = s.catalog.delete_photos_permanently_ops(&t);
                 s.commit("Remove from Catalog", op)?;
                 select_after_deletion(s, &before);
-                Ok(json!({"deleted": t.len()}))
+                let mut r = json!({"deleted": t.len()});
+                if let Some(held) = held {
+                    r["sources"] = held;
+                }
+                Ok(r)
             }
         ),
         cmd!(
@@ -2466,6 +2537,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(r)
             }
         ),
+        cmd!(query "library.sourceRules", "Source Rules", [], None, "{} → {actions: [{action, label, severalSources, kinds: [{kind, label, rule, refused?}]}]}: what each command that depends on the source shown does for each kind of source, and for several shown together (docs/source-rules.md)", always, |_, _| {
+            Ok(crate::source_rules::table())
+        }),
         cmd!(query "library.tally", "Culling Counts", [], None, "{} → {total, picks, rejects, unflagged, stars: [0★..5★], labels: [red, yellow, green, blue, purple], unlabeled}: the view's photos by culling mark, counted without the stars / flags / labels filter itself", always, |s, _| {
             Ok(serde_json::to_value(s.tally()).unwrap_or_default())
         }),
@@ -3287,16 +3361,18 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Remove from Collection",
                 ["Photo"],
                 None,
-                "{id?: albumId (default: the album on screen), ids?}: takes the photos out of the album only: they stay in the library and in their folders (issue #1805; photo.delete removes them from the library) → {removed, album: name}",
+                "{id?: albumId (default: the album on screen), ids?}: takes the photos out of the album only: they stay in the library and in their folders (issue #1805; photo.delete removes them from the library) → {removed, album: name}. Several sources shown and no `id`: runs on every collection shown, in one undo step, when every source is a plain collection, else refused with the first refusing source's reason (library.sourceRules) → {removed, sources: [{kind, id, name, removed}]}",
                 can_remove_from_collection,
                 |s, p| {
                     let id = match p.get("id") {
                         Some(_) => album_param(p, "id", "album.removePhotos")?,
-                        None if s.union().is_some() => return Err(bad("album.removePhotos", REMOVE_ON_UNION)),
-                        None => match s.source {
-                            LibrarySource::Album(a) => a,
-                            _ => return Err(bad("album.removePhotos", "no album: pass `id` or show an album")),
-                        },
+                        None => {
+                            let albums = remove_targets(s).map_err(|why| bad("album.removePhotos", why))?;
+                            match albums.as_slice() {
+                                [one] if s.union().is_none() => *one,
+                                _ => return remove_from_collections(s, p, &albums),
+                            }
+                        }
                     };
                     // (`id` is the album's: selection check runs here, only when no `ids` name the photos)
                     let targets = match super::photo_ids(p, "album.removePhotos")? {

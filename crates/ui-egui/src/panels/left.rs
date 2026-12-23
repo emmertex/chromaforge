@@ -2109,6 +2109,12 @@ fn folder_menu(app: &mut LccApp, resp: &egui::Response, a: &Album) {
         register(ui.ctx(), format!("albumDelete:{}", a.id.0), delete.rect);
         let delete =
             delete.on_hover_text(crate::i18n::tr("Photos stay in All Photos. Deleting a folder also deletes its albums. You can undo this."));
+        // several sources shown, this one among them: the row's command is the row's alone (source_rules)
+        let delete = if crate::source_pick::album_shown(&app.session, a.id) && app.session.union().is_some() {
+            delete.on_hover_text(crate::i18n::tr("Only this collection is deleted: the other sources shown stay as they are."))
+        } else {
+            delete
+        };
         if delete.clicked() {
             match app.run("album.delete", json!({"id": a.id.0})) {
                 // smart collections that tested what went list fewer photos now: say which, with Undo at hand
