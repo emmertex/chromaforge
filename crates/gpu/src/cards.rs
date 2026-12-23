@@ -111,9 +111,18 @@ impl fmt::Display for AdapterKey {
     }
 }
 
-/// wgpu's backend name in lower case (`dx12`, `vulkan`, `metal`, `gl`).
+/// wgpu's backend name in lower case (`dx12`, `vulkan`, `metal`, `gl`). Part of the saved key text, so each is spelled
+/// out here rather than taken from wgpu's `Debug` output; a new wgpu backend is a compile error until it is named.
 pub fn backend_name(b: wgpu::Backend) -> String {
-    format!("{b:?}").to_ascii_lowercase()
+    match b {
+        wgpu::Backend::Noop => "noop",
+        wgpu::Backend::Vulkan => "vulkan",
+        wgpu::Backend::Metal => "metal",
+        wgpu::Backend::Dx12 => "dx12",
+        wgpu::Backend::Gl => "gl",
+        wgpu::Backend::BrowserWebGpu => "browserwebgpu",
+    }
+    .to_string()
 }
 
 /// What kind of card it is, in the words the settings use.
@@ -283,11 +292,10 @@ pub fn resolve_card(entries: &[AdapterEntry], variable: Option<&str>, saved: Opt
         if let Some(i) = entries.iter().position(|e| e.usable && crate::backend::adapter_name_matches(w, &e.name)) {
             return Resolution { index: Some(i), how: How::Variable, missing };
         }
-        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         log::warn!(
-            "gpu: {}={w} names none of the graphics cards ({}); using the default choice",
+            "gpu: {}={w} names none of the usable graphics cards ({}); using the default choice",
             lcc_brand::env_var("GPU_ADAPTER"),
-            names.join(", ")
+            listing(entries)
         );
     }
     if let Some(k) = saved {
@@ -362,7 +370,13 @@ impl HelperChoice {
         }
         match HelperWord::of(t) {
             Some(word) => word.choice(),
-            None => AdapterKey::parse(t).map_or(HelperChoice::Auto, HelperChoice::Card),
+            None => AdapterKey::parse(t).map_or_else(
+                || {
+                    log::warn!("gpu: the saved second-card setting {t:?} is not a card; using Automatic");
+                    HelperChoice::Auto
+                },
+                HelperChoice::Card,
+            ),
         }
     }
 
@@ -408,6 +422,9 @@ pub fn resolve_helper(entries: &[AdapterEntry], primary: Option<usize>, choice: 
             found.filter(other)
         }
         HelperChoice::Named(n) => {
+            if !entries.iter().any(|e| e.usable && crate::backend::adapter_name_matches(n, &e.name)) {
+                log::warn!("gpu: the second card {n:?} names none of the usable graphics cards; cards: {}", listing(entries));
+            }
             (0..entries.len()).filter(other).find(|i| entries.get(*i).is_some_and(|e| e.usable && crate::backend::adapter_name_matches(n, &e.name)))
         }
         HelperChoice::Auto if variable_pins => None,
@@ -664,6 +681,18 @@ mod tests {
         let weak = [(info("Old Card", 1, 2, DiscreteGpu), 8, None)];
         let e = entries_from(&weak, None);
         assert!(!e[0].usable && e[0].why_not.as_deref().is_some_and(|w| w.contains("storage buffers")));
+    }
+
+    /// The backend text is part of every saved key: these spellings are what earlier versions wrote.
+    #[test]
+    fn the_backend_names_in_saved_keys_are_stable() {
+        use wgpu::Backend::{BrowserWebGpu, Dx12, Gl, Metal, Noop, Vulkan};
+        for (backend, text) in [(Noop, "noop"), (Vulkan, "vulkan"), (Metal, "metal"), (Dx12, "dx12"), (Gl, "gl"), (BrowserWebGpu, "browserwebgpu")] {
+            assert_eq!(backend_name(backend), text);
+            let key = AdapterKey::of(&on(backend, "Card", 0x10de, 0x1, wgpu::DeviceType::DiscreteGpu), 1);
+            assert_eq!(key.to_string(), format!("{text}:10de:0001:Card#1"));
+            assert_eq!(AdapterKey::parse(&key.to_string()), Some(key));
+        }
     }
 
     #[test]
