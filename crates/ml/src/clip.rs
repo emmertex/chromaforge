@@ -1504,4 +1504,290 @@ mod tests {
         assert_eq!(prompt_variants(&caption), vec![caption.clone()]);
         assert_eq!(prompt_variants(&caption.to_uppercase()), vec![caption.to_uppercase()], "the prefix is matched without case");
     }
+    // ---- the CPU towers against an independent reference ----
+    //
+    // The synthetic checkpoint zeroes q and k, so its attention is uniform and its layer norms see round numbers: it
+    // cannot tell a wrong attention scale, head split, layer-norm epsilon or GELU. These tests run the towers on random
+    // weights and compare them with a plain `f64` forward pass written separately from the paper's equations.
+
+    mod reference {
+        use crate::accel::BlockWeights;
+
+        /// erf by its Maclaurin series (exact to about 1e-9 for |x| <= 4; 1 beyond, where it is within 2e-8 of it).
+        pub fn erf(x: f64) -> f64 {
+            if x.abs() > 4.0 {
+                return x.signum();
+            }
+            let (mut term, mut sum) = (x, x);
+            for n in 1..200 {
+                let n = f64::from(n);
+                term *= -x * x / n;
+                sum += term / (2.0 * n + 1.0);
+            }
+            sum * 2.0 / std::f64::consts::PI.sqrt()
+        }
+
+        pub fn layer_norm(x: &[f64], w: &[f32], b: &[f32], eps: f64) -> Vec<f64> {
+            let n = x.len() as f64;
+            let mean = x.iter().sum::<f64>() / n;
+            let var = x.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / n;
+            let inv = 1.0 / (var + eps).sqrt();
+            x.iter().zip(w.iter().zip(b)).map(|(v, (w, b))| (v - mean) * inv * f64::from(*w) + f64::from(*b)).collect()
+        }
+
+        /// `y = W x + b`, `W` stored `[out, in]`.
+        pub fn linear(x: &[f64], w: &[f32], b: Option<&[f32]>, out: usize) -> Vec<f64> {
+            let inp = x.len();
+            (0..out)
+                .map(|o| {
+                    let row = &w[o * inp..(o + 1) * inp];
+                    row.iter().zip(x).map(|(w, x)| f64::from(*w) * x).sum::<f64>() + b.map_or(0.0, |b| f64::from(b[o]))
+                })
+                .collect()
+        }
+
+        /// One pre-norm transformer block over `x` (`[seq][hidden]`), with the causal mask when `causal`.
+        pub fn block(x: &mut [Vec<f64>], b: &BlockWeights, heads: usize, inter: usize, eps: f64, causal: bool) {
+            let (n, d) = (x.len(), x[0].len());
+            let hd = d / heads;
+            let normed: Vec<Vec<f64>> = x.iter().map(|r| layer_norm(r, &b.ln1_w, &b.ln1_b, eps)).collect();
+            let q: Vec<Vec<f64>> = normed.iter().map(|r| linear(r, &b.q_w, Some(&b.q_b), d)).collect();
+            let k: Vec<Vec<f64>> = normed.iter().map(|r| linear(r, &b.k_w, Some(&b.k_b), d)).collect();
+            let v: Vec<Vec<f64>> = normed.iter().map(|r| linear(r, &b.v_w, Some(&b.v_b), d)).collect();
+            let mut ctx = vec![vec![0.0f64; d]; n];
+            for h in 0..heads {
+                let span = h * hd..(h + 1) * hd;
+                for i in 0..n {
+                    let last = if causal { i + 1 } else { n };
+                    let scores: Vec<f64> = (0..last)
+                        .map(|j| q[i][span.clone()].iter().zip(&k[j][span.clone()]).map(|(a, b)| a * b).sum::<f64>() / (hd as f64).sqrt())
+                        .collect();
+                    let top = scores.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    let exps: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
+                    let total: f64 = exps.iter().sum();
+                    for (j, e) in exps.iter().enumerate() {
+                        for t in span.clone() {
+                            ctx[i][t] += e / total * v[j][t];
+                        }
+                    }
+                }
+            }
+            for (row, c) in x.iter_mut().zip(&ctx) {
+                for (r, a) in row.iter_mut().zip(linear(c, &b.o_w, Some(&b.o_b), d)) {
+                    *r += a;
+                }
+            }
+            for row in x.iter_mut() {
+                let h = linear(&layer_norm(row, &b.ln2_w, &b.ln2_b, eps), &b.fc1_w, Some(&b.fc1_b), inter);
+                let g: Vec<f64> = h.iter().map(|x| 0.5 * x * (1.0 + erf(x / std::f64::consts::SQRT_2))).collect();
+                for (r, m) in row.iter_mut().zip(linear(&g, &b.fc2_w, Some(&b.fc2_b), d)) {
+                    *r += m;
+                }
+            }
+        }
+    }
+
+    /// The largest `|got - want|`, in units of `1 + max|want|`.
+    fn worst_gap(got: &[f32], want: &[f64]) -> f64 {
+        assert_eq!(got.len(), want.len());
+        let scale = want.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        got.iter().zip(want).map(|(g, w)| (f64::from(*g) - w).abs()).fold(0.0, f64::max) / (1.0 + scale)
+    }
+
+    /// CLIP's vision tower on `images` (`[b, 3, h, w]` planar), from its equations.
+    fn reference_vision(v: &VisionTowerWeights, images: &[f32], b: usize) -> Vec<f64> {
+        let (p, d) = (v.patch_size, v.hidden);
+        let (gw, gh) = (v.img_w / p, v.img_h / p);
+        let mut out = Vec::new();
+        for img in images.chunks_exact(3 * v.img_h * v.img_w).take(b) {
+            let pixel = |c: usize, y: usize, x: usize| f64::from(img[(c * v.img_h + y) * v.img_w + x]);
+            let mut x: Vec<Vec<f64>> = vec![v.class_embedding.iter().map(|e| f64::from(*e)).collect()];
+            for (gy, gx) in (0..gh).flat_map(|gy| (0..gw).map(move |gx| (gy, gx))) {
+                x.push(
+                    (0..d)
+                        .map(|o| {
+                            let mut s = 0.0;
+                            for c in 0..3 {
+                                for ky in 0..p {
+                                    for kx in 0..p {
+                                        s += f64::from(v.patch_weight[((o * 3 + c) * p + ky) * p + kx]) * pixel(c, gy * p + ky, gx * p + kx);
+                                    }
+                                }
+                            }
+                            s
+                        })
+                        .collect(),
+                );
+            }
+            for (t, row) in x.iter_mut().enumerate() {
+                for (i, r) in row.iter_mut().enumerate() {
+                    *r += f64::from(v.position_embedding[t * d + i]);
+                }
+            }
+            let mut x: Vec<Vec<f64>> = x.iter().map(|r| reference::layer_norm(r, &v.pre_ln_w, &v.pre_ln_b, f64::from(v.eps))).collect();
+            for blk in &v.blocks {
+                reference::block(&mut x, blk, v.heads, v.intermediate, f64::from(v.eps), false);
+            }
+            let cls = reference::layer_norm(&x[0], &v.post_ln_w, &v.post_ln_b, f64::from(v.eps));
+            let zero_bias = vec![0.0f32; v.embed_dim];
+            out.extend(reference::linear(&cls, &v.projection, Some(&zero_bias), v.embed_dim));
+        }
+        out
+    }
+
+    fn vision_gap(input_scale: f32) -> f64 {
+        let v = crate::onnx::tests::random_tower_scaled(input_scale);
+        let (tower, _) = cpu_tower_of(&v);
+        let (b, h, w) = (3usize, v.img_h, v.img_w);
+        let img: Vec<f32> = (0..b * 3 * h * w).map(|i| ((i as f32) * 0.37).sin()).collect();
+        let got = run_cpu_vision(&tower, &img, b, h, w, None).unwrap();
+        worst_gap(&got, &reference_vision(&v, &img, b))
+    }
+
+    /// With the round-number activations of ordinary weights: the attention scale, the head split and the GELU.
+    #[test]
+    fn the_cpu_vision_tower_matches_the_reference_on_random_weights() {
+        let gap = vision_gap(1.0);
+        assert!(gap < 2e-5, "{gap}");
+    }
+
+    /// With activations as small as the layer norm's epsilon, so that a wrong epsilon changes the answer.
+    #[test]
+    fn the_cpu_vision_tower_matches_the_reference_where_layer_norm_epsilon_matters() {
+        let gap = vision_gap(0.004);
+        assert!(gap < 2e-5, "{gap}");
+    }
+
+    /// A random text tower (2 blocks, 2 heads, 8 positions) and its `.safetensors` names.
+    fn random_text_tower() -> TextTowerWeights {
+        let mut seed = 0x7f4a_7c15_u32;
+        let mut r = |n: usize, s: f32| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    ((seed as f32 / u32::MAX as f32) - 0.5) * 2.0 * s
+                })
+                .collect()
+        };
+        let (d, inter, vocab, ctx, e) = (16usize, 32usize, 20usize, 8usize, 6usize);
+        let mut block = || BlockWeights {
+            ln1_w: r(d, 0.1).iter().map(|v| 1.0 + v).collect(),
+            ln1_b: r(d, 0.1),
+            q_w: r(d * d, 0.4),
+            q_b: r(d, 0.1),
+            k_w: r(d * d, 0.4),
+            k_b: r(d, 0.1),
+            v_w: r(d * d, 0.3),
+            v_b: r(d, 0.1),
+            o_w: r(d * d, 0.3),
+            o_b: r(d, 0.1),
+            ln2_w: r(d, 0.1).iter().map(|v| 1.0 + v).collect(),
+            ln2_b: r(d, 0.1),
+            fc1_w: r(inter * d, 0.4),
+            fc1_b: r(inter, 0.1),
+            fc2_w: r(d * inter, 0.3),
+            fc2_b: r(d, 0.1),
+        };
+        let blocks = vec![block(), block()];
+        TextTowerWeights {
+            hidden: d,
+            intermediate: inter,
+            heads: 2,
+            eps: 1e-5,
+            embed_dim: e,
+            vocab_size: vocab,
+            context_len: ctx,
+            token_embedding: r(vocab * d, 0.6),
+            position_embedding: r(ctx * d, 0.6),
+            blocks,
+            final_ln_w: r(d, 0.1).iter().map(|v| 1.0 + v).collect(),
+            final_ln_b: r(d, 0.1),
+            projection: r(e * d, 0.5),
+        }
+    }
+
+    fn text_tower_of(t: &TextTowerWeights) -> TextTower {
+        let d = t.hidden;
+        let mut named: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
+            ("text_model.embeddings.token_embedding.weight".into(), vec![t.vocab_size, d], t.token_embedding.clone()),
+            ("text_model.embeddings.position_embedding.weight".into(), vec![t.context_len, d], t.position_embedding.clone()),
+            ("text_model.final_layer_norm.weight".into(), vec![d], t.final_ln_w.clone()),
+            ("text_model.final_layer_norm.bias".into(), vec![d], t.final_ln_b.clone()),
+            ("text_projection.weight".into(), vec![t.embed_dim, d], t.projection.clone()),
+        ];
+        for (i, b) in t.blocks.iter().enumerate() {
+            push_block(&mut named, &format!("text_model.encoder.layers.{i}"), d, t.intermediate, b);
+        }
+        let refs: Vec<(&str, &[usize], &[f32])> = named.iter().map(|(n, s, d)| (n.as_str(), s.as_slice(), d.as_slice())).collect();
+        let dir = std::env::temp_dir().join(format!("lcc-ml-text-tower-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(WEIGHTS_FILE);
+        std::fs::write(&path, encode_f32_safetensors(&refs)).unwrap();
+        let arch = ArchSpec {
+            embed_dim: t.embed_dim,
+            vision_hidden: 0,
+            vision_intermediate: 0,
+            vision_layers: 0,
+            vision_heads: 0,
+            patch_size: 0,
+            num_positions: 0,
+            vocab_size: t.vocab_size,
+            context_len: t.context_len,
+            text_hidden: d,
+            text_intermediate: t.intermediate,
+            text_layers: t.blocks.len(),
+            text_heads: t.heads,
+        };
+        let mut st = SafetensorsFile::open(&path).unwrap();
+        let tower = load_text_tower(&mut st, arch, CandleDevice::Cpu).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        tower
+    }
+
+    /// CLIP's text tower: the causal mask, the layer norm over every position, the pooled position, the projection.
+    fn reference_text(t: &TextTowerWeights, ids: &[u32], eot: &[u32], b: usize) -> Vec<f64> {
+        let (d, seq) = (t.hidden, t.context_len);
+        let mut out = Vec::new();
+        for (row, e) in ids.chunks_exact(seq).take(b).zip(eot) {
+            let mut x: Vec<Vec<f64>> = row
+                .iter()
+                .enumerate()
+                .map(|(pos, id)| {
+                    (0..d).map(|i| f64::from(t.token_embedding[*id as usize * d + i]) + f64::from(t.position_embedding[pos * d + i])).collect()
+                })
+                .collect();
+            for blk in &t.blocks {
+                reference::block(&mut x, blk, t.heads, t.intermediate, f64::from(t.eps), true);
+            }
+            let pooled = reference::layer_norm(&x[*e as usize], &t.final_ln_w, &t.final_ln_b, f64::from(t.eps));
+            out.extend(reference::linear(&pooled, &t.projection, None, t.embed_dim));
+        }
+        out
+    }
+
+    #[test]
+    fn the_cpu_text_tower_matches_the_reference_on_random_weights() {
+        let t = random_text_tower();
+        let tower = text_tower_of(&t);
+        let ids: Vec<u32> = (0..2 * t.context_len).map(|i| ((i * 7 + 3) % t.vocab_size) as u32).collect();
+        // two texts that end at different positions
+        let eot = [3u32, 7];
+        let got = run_cpu_text(&tower, &ids, &eot, 2, t.context_len, t.hidden, None).unwrap();
+        let gap = worst_gap(&got, &reference_text(&t, &ids, &eot, 2));
+        assert!(gap < 2e-5, "{gap}");
+        // the mask is what keeps later words out of an earlier position: changing the tokens after the pooled
+        // position leaves that text's embedding alone
+        let mut later = ids.clone();
+        later[5] = (later[5] + 1) % t.vocab_size as u32;
+        let again = run_cpu_text(&tower, &later, &eot, 2, t.context_len, t.hidden, None).unwrap();
+        assert_eq!(got, again, "tokens after the pooled position leaked in");
+        // while one before it does change it (and leaves the other text alone)
+        let mut earlier = ids.clone();
+        earlier[2] = (earlier[2] + 1) % t.vocab_size as u32;
+        let changed = run_cpu_text(&tower, &earlier, &eot, 2, t.context_len, t.hidden, None).unwrap();
+        assert_ne!(got[..t.embed_dim], changed[..t.embed_dim]);
+        assert_eq!(got[t.embed_dim..], changed[t.embed_dim..]);
+    }
 }
