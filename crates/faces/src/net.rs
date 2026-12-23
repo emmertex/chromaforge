@@ -1,6 +1,7 @@
 //! Checked single-thread float32 CPU interpreter for ONNX conv/affine/pool/shape ops (used by YuNet and SFace/AuraFace).
 //! Rejects unsupported ops, attributes, and shapes at load time.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, PoisonError, RwLock};
@@ -162,6 +163,8 @@ impl Net {
     /// output value within `tolerance` of the CPU's, relative to that output's largest magnitude) and, with
     /// `require_faster`, ran it faster than the CPU did (a GPU's per-layer round trip can cost more than a small
     /// model's layers). Returns why it was not used, so the caller can say so; the net then stays on the CPU.
+    /// The checks run on `accelerator` itself: it is published to the net (and so to every thread that runs it)
+    /// only once it has passed them.
     pub fn attach_checked(
         &self,
         accelerator: Arc<dyn Accelerator>,
@@ -170,56 +173,50 @@ impl Net {
         require_faster: bool,
     ) -> std::result::Result<(), String> {
         self.detach();
-        let cpu = self.run(probe.clone()).map_err(|e| e.to_string())?;
+        let cpu = self.run_with(vec![probe.clone()], &Device::cpu()).map_err(|e| e.to_string())?.pop().ok_or("the run gave nothing")?;
         let prog_fp = self.program(&probe.shape).ok().flatten().map(|p| p.fingerprint());
         let cached = prog_fp.and_then(|fp| accelerator.cached_plan(fp));
         if require_faster && cached == Some(false) {
             return Err("the device was previously measured slower than the CPU for this model".into());
         }
-        let acc = accelerator.clone();
-        *self.accelerator.write().unwrap_or_else(PoisonError::into_inner) = Some(accelerator);
-        // the first run also uploads the weights and builds the kernels: time a second one
-        let fast = self.run(probe.clone()).map_err(|e| e.to_string());
-        let eff_tol = effective_tolerance(acc.precision(), tolerance);
-        let mut verdict = match fast {
-            Err(e) => Err(e),
-            Ok(_) if self.accelerator().is_none() => Err("the device failed on the test input".into()),
-            Ok(fast) => agree(&cpu, &fast, eff_tol),
-        };
-        if verdict.is_ok() && require_faster && cached != Some(true) {
-            // Measure batch throughput rather than single-face driver launch latency.
-            // Face recognition in production batches faces (up to 16 per dispatch).
-            const BENCH_BATCH: usize = 8;
-            let batch = vec![probe.clone(); BENCH_BATCH];
-            let fast_started = web_time::Instant::now();
-            let again = self.run_batch(batch.clone()).map_err(|e| e.to_string());
-            let fast_time = fast_started.elapsed();
-            verdict = match again {
-                Err(e) => Err(e),
-                Ok(_) if self.accelerator().is_none() => Err("the device failed on the test input".into()),
-                Ok(_) => {
-                    let cpu_started = web_time::Instant::now();
-                    for input in batch {
-                        self.run_one(input).map_err(|e| e.to_string())?;
-                    }
-                    let cpu_time = cpu_started.elapsed();
-                    let fast_ms = fast_time.as_secs_f64() * 1000.0;
-                    let cpu_ms = cpu_time.as_secs_f64() * 1000.0;
-                    if let Some(fp) = prog_fp {
-                        acc.record_plan(fp, fast_time < cpu_time, fast_ms, cpu_ms);
-                    }
-                    if fast_time >= cpu_time {
-                        Err(format!(
-                            "the device is not faster for this model ({fast_ms:.0} ms against {cpu_ms:.0} ms on the CPU for {BENCH_BATCH} faces)"
-                        ))
-                    } else {
-                        Ok(())
-                    }
+        let eff_tol = effective_tolerance(accelerator.precision(), tolerance);
+        let candidate = Device::on(&accelerator);
+        let verdict = (|| {
+            // the first run also uploads the weights and builds the kernels: time a second one
+            let fast = self.run_with(vec![probe.clone()], &candidate).map_err(|e| e.to_string())?.pop().ok_or("the run gave nothing")?;
+            if candidate.lost.get() {
+                return Err("the device failed on the test input".to_string());
+            }
+            agree(&cpu, &fast, eff_tol)?;
+            if require_faster && cached != Some(true) {
+                // Measure batch throughput rather than single-face driver launch latency.
+                // Face recognition in production batches faces (up to 16 per dispatch).
+                const BENCH_BATCH: usize = 8;
+                let batch = vec![probe.clone(); BENCH_BATCH];
+                let fast_started = web_time::Instant::now();
+                self.run_with(batch.clone(), &candidate).map_err(|e| e.to_string())?;
+                let fast_time = fast_started.elapsed();
+                if candidate.lost.get() {
+                    return Err("the device failed on the test input".to_string());
                 }
-            };
-        }
-        if verdict.is_err() {
-            self.detach();
+                let cpu_started = web_time::Instant::now();
+                self.run_with(batch, &Device::cpu()).map_err(|e| e.to_string())?;
+                let cpu_time = cpu_started.elapsed();
+                let fast_ms = fast_time.as_secs_f64() * 1000.0;
+                let cpu_ms = cpu_time.as_secs_f64() * 1000.0;
+                if let Some(fp) = prog_fp {
+                    accelerator.record_plan(fp, fast_time < cpu_time, fast_ms, cpu_ms);
+                }
+                if fast_time >= cpu_time {
+                    return Err(format!(
+                        "the device is not faster for this model ({fast_ms:.0} ms against {cpu_ms:.0} ms on the CPU for {BENCH_BATCH} faces)"
+                    ));
+                }
+            }
+            Ok(())
+        })();
+        if verdict.is_ok() {
+            *self.accelerator.write().unwrap_or_else(PoisonError::into_inner) = Some(accelerator);
         }
         verdict
     }
@@ -229,15 +226,28 @@ impl Net {
         *self.accelerator.write().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// A convolution on the accelerator, if one is attached and takes it. A failing accelerator is dropped.
-    fn accelerated_conv(&self, layer: usize, node: &Node, x: &Tensor) -> Result<Option<Tensor>> {
-        let Some(accelerator) = self.accelerator() else { return Ok(None) };
+    /// Stop using `acc` if it is the published accelerator (one still being verified is not published), and note
+    /// in `device` that this run lost it.
+    fn lose(&self, device: &Device, acc: &Arc<dyn Accelerator>) {
+        device.lost.set(true);
+        let mut slot = self.accelerator.write().unwrap_or_else(PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|published| Arc::ptr_eq(published, acc)) {
+            *slot = None;
+        }
+    }
+
+    /// A convolution on the device, if the run has one and it takes it. A failing device, or one giving values of
+    /// the wrong size or that are not finite, is dropped.
+    fn accelerated_conv(&self, device: &Device, layer: usize, node: &Node, x: &Tensor) -> Result<Option<Tensor>> {
+        let Some(accelerator) = device.usable() else { return Ok(None) };
         let job = kernels::conv_job(layer, node, &x.shape, &x.data, &self.graph)?;
         match accelerator.conv(&job) {
-            Ok(Some(out)) if out.len() == job.cout * job.oh * job.ow => Ok(Some(Tensor::new(vec![1, job.cout, job.oh, job.ow], out)?)),
+            Ok(Some(out)) if out.len() == job.cout * job.oh * job.ow && out.iter().all(|v| v.is_finite()) => {
+                Ok(Some(Tensor::new(vec![1, job.cout, job.oh, job.ow], out)?))
+            }
             Ok(None) => Ok(None),
             Ok(Some(_)) | Err(_) => {
-                self.detach();
+                self.lose(device, accelerator);
                 Ok(None)
             }
         }
@@ -262,19 +272,25 @@ impl Net {
     /// Run the network on each of `inputs`; an accelerator that keeps the values on its device runs inputs of one shape
     /// together (one upload and one read-back for all of them).
     pub fn run_batch(&self, inputs: Vec<Tensor>) -> Result<Vec<Vec<(String, Tensor)>>> {
+        let published = self.accelerator();
+        self.run_with(inputs, &Device { acc: published.as_ref(), lost: Cell::new(false) })
+    }
+
+    /// `run_batch` on the accelerator `device` names (the published one, a candidate being verified, or none).
+    fn run_with(&self, inputs: Vec<Tensor>, device: &Device) -> Result<Vec<Vec<(String, Tensor)>>> {
         for input in &inputs {
             shape::tensor(&input.shape, input.data.len(), &input.data)?;
         }
-        if let Some(out) = self.run_on_device(&inputs)? {
+        if let Some(out) = self.run_on_device(&inputs, device)? {
             return Ok(out);
         }
-        inputs.into_iter().map(|input| self.run_one(input)).collect()
+        inputs.into_iter().map(|input| self.run_one(input, device)).collect()
     }
 
     /// The whole batch on the attached accelerator, or `None` to run it on the CPU path. A failing or misbehaving
     /// accelerator is dropped.
-    fn run_on_device(&self, inputs: &[Tensor]) -> Result<Option<Vec<Vec<(String, Tensor)>>>> {
-        let (Some(accelerator), Some(first)) = (self.accelerator(), inputs.first()) else { return Ok(None) };
+    fn run_on_device(&self, inputs: &[Tensor], device: &Device) -> Result<Option<Vec<Vec<(String, Tensor)>>>> {
+        let (Some(accelerator), Some(first)) = (device.usable(), inputs.first()) else { return Ok(None) };
         if inputs.iter().any(|t| t.shape != first.shape) {
             return Ok(None);
         }
@@ -285,7 +301,7 @@ impl Net {
             Ok(Some(outs)) => outs,
             Ok(None) => return Ok(None),
             Err(_) => {
-                self.detach();
+                self.lose(device, accelerator);
                 return Ok(None);
             }
         };
@@ -298,7 +314,12 @@ impl Net {
                                 values
                                     .into_iter()
                                     .zip(&program.outputs)
-                                    .map(|(data, (name, _, shape))| Tensor::new(shape.clone(), data).ok().map(|t| (name.clone(), t)))
+                                    .map(|(data, (name, _, shape))| {
+                                        Tensor::new(shape.clone(), data)
+                                            .ok()
+                                            .filter(|t| t.data.iter().all(|v| v.is_finite()))
+                                            .map(|t| (name.clone(), t))
+                                    })
                                     .collect::<Option<Vec<_>>>()
                             })
                             .flatten()
@@ -311,12 +332,12 @@ impl Net {
         }
         if gathered.is_none() {
             // wrong sizes or values that are not finite: the device is not trusted any more
-            self.detach();
+            self.lose(device, accelerator);
         }
         Ok(gathered)
     }
 
-    fn run_one(&self, input: Tensor) -> Result<Vec<(String, Tensor)>> {
+    fn run_one(&self, input: Tensor, device: &Device) -> Result<Vec<(String, Tensor)>> {
         self.validate_input(&input.shape)?;
         let mut scratch = kernels::Scratch::default();
         let profile = lcc_brand::env_is_set("PROFILE");
@@ -349,7 +370,7 @@ impl Net {
             let out = match node.op.as_str() {
                 "Conv" => {
                     let x = get(0)?;
-                    match self.accelerated_conv(i, node, &x)? {
+                    match self.accelerated_conv(device, i, node, &x)? {
                         Some(out) => out,
                         None => kernels::conv(node, &x, g, &mut scratch)?,
                     }
@@ -394,6 +415,29 @@ impl Net {
     }
 }
 
+/// The accelerator one run uses: the net's published one, a candidate still being verified, or none (the CPU). A
+/// candidate is never published while it is checked, so the run carries it instead of reading the net's slot.
+struct Device<'a> {
+    acc: Option<&'a Arc<dyn Accelerator>>,
+    /// Set when the run dropped the device (it failed, or gave unusable values).
+    lost: Cell<bool>,
+}
+
+impl<'a> Device<'a> {
+    fn cpu() -> Device<'static> {
+        Device { acc: None, lost: Cell::new(false) }
+    }
+
+    fn on(acc: &'a Arc<dyn Accelerator>) -> Device<'a> {
+        Device { acc: Some(acc), lost: Cell::new(false) }
+    }
+
+    /// The device, until the run has lost it.
+    fn usable(&self) -> Option<&'a Arc<dyn Accelerator>> {
+        if self.lost.get() { None } else { self.acc }
+    }
+}
+
 /// How far a device's values are from the CPU's, relative to the CPU's largest magnitude. The gate every
 /// accelerator passes before a net or model uses it (`lcc-tflite` consumes the same one).
 #[derive(Clone, Copy, Debug)]
@@ -421,7 +465,7 @@ impl Deviation {
 /// How far `device`'s values are from the CPU's `cpu`. NaN is not skipped (`f32::max` ignores it): a device value
 /// that is not finite makes the deviation infinite.
 pub fn deviation(cpu: &[f32], device: &[f32]) -> Deviation {
-    let scale = cpu.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+    let scale = cpu.iter().fold(0f32, |m, v| m.max(v.abs())).max(SCALE_FLOOR);
     let mut worst = if cpu.len() == device.len() { 0f32 } else { f32::INFINITY };
     for (c, d) in cpu.iter().zip(device) {
         worst = if d.is_finite() { worst.max((c - d).abs()) } else { f32::INFINITY };
@@ -435,6 +479,10 @@ pub fn effective_tolerance(precision: &str, tolerance: f32) -> f32 {
 }
 
 const FP16_TOLERANCE_FLOOR: f32 = 1e-2;
+
+/// The smallest scale a difference is judged against: an all-zero CPU output must not make every device value that
+/// is not exactly zero disagree.
+const SCALE_FLOOR: f32 = 1e-6;
 
 /// Whether two runs' outputs agree: same names and shapes, values within `tolerance` of each other relative to the
 /// output's largest magnitude, and no device value that is not finite.
@@ -823,6 +871,8 @@ mod tests {
     /// An accelerator built on the slow reference convolution, optionally wrong or failing.
     struct Fake {
         skew: f32,
+        /// What every value is multiplied by (1.0 for an exact device).
+        scale: f32,
         fail_after: std::sync::atomic::AtomicUsize,
     }
     impl Accelerator for Fake {
@@ -838,7 +888,7 @@ mod tests {
             let zero = vec![0.0; j.cout];
             let dims = [j.cout, j.cin / j.groups, j.kh, j.kw];
             let out = reference_conv(&x, j.weights, dims, j.bias.unwrap_or(&zero), j.sh, j.pt, j.groups);
-            Ok(Some(out.data.iter().map(|v| v + self.skew).collect()))
+            Ok(Some(out.data.iter().map(|v| v * self.scale + self.skew).collect()))
         }
     }
 
@@ -864,11 +914,11 @@ mod tests {
         let (g, x) = two_convs();
         let net = Net::new(g).unwrap();
         let cpu = net.run(x.clone()).unwrap();
-        let good = Arc::new(Fake { skew: 0.0, fail_after: usize::MAX.into() });
+        let good = Arc::new(Fake { skew: 0.0, scale: 1.0, fail_after: usize::MAX.into() });
         net.attach_checked(good, &x, 1e-4, false).unwrap();
         assert!(net.accelerator().is_some());
         assert_eq!(net.run(x.clone()).unwrap()[0].1.shape, cpu[0].1.shape);
-        let wrong = Arc::new(Fake { skew: 0.5, fail_after: usize::MAX.into() });
+        let wrong = Arc::new(Fake { skew: 0.5, scale: 1.0, fail_after: usize::MAX.into() });
         assert!(net.attach_checked(wrong, &x, 1e-4, false).is_err());
         assert!(net.accelerator().is_none(), "a device that disagrees is not used");
         assert_eq!(net.run(x).unwrap(), cpu);
@@ -903,6 +953,16 @@ mod tests {
         // all-zero CPU output: the scale floor of 1e-6 keeps a tiny difference from being judged against zero
         assert!(deviation(&[0.0, 0.0], &[1e-7, 0.0]).within(0.5));
         assert!(!deviation(&[0.0, 0.0], &[1e-5, 0.0]).within(0.5));
+        // ... and the floor is 1e-6: half of it agrees at 0.5 and a little more than half does not, whether the
+        // CPU's largest value is zero or already at the floor; below the floor it still judges against the floor
+        let floor = 1e-6f32;
+        for cpu in [0.0, 5e-7, floor] {
+            assert!(deviation(&[cpu], &[cpu + 0.4e-6]).within(0.5), "cpu {cpu}: a difference of 0.4e-6 is within half of the floor");
+            assert!(!deviation(&[cpu], &[cpu + 0.6e-6]).within(0.5), "cpu {cpu}: a difference of 0.6e-6 is more than half of the floor");
+        }
+        assert!(deviation(&[0.0], &[0.5e-6]).within(0.5), "at the boundary: half of the floor, exactly");
+        // above the floor the scale is the CPU's largest value, not the floor
+        assert!(!deviation(&[2e-6], &[2e-6 + 1.2e-6]).within(0.5));
         assert!(deviation(&[0.0], &[0.0]).within(0.0), "identical values agree at tolerance zero");
     }
 
@@ -920,7 +980,7 @@ mod tests {
         let net = Net::new(g).unwrap();
         let cpu = net.run(x.clone()).unwrap();
         // agrees on the probe (two convs), then fails on the second conv of the next run
-        net.attach_checked(Arc::new(Fake { skew: 0.0, fail_after: 3.into() }), &x, 1e-4, false).unwrap();
+        net.attach_checked(Arc::new(Fake { skew: 0.0, scale: 1.0, fail_after: 3.into() }), &x, 1e-4, false).unwrap();
         let out = net.run(x).unwrap();
         assert!(net.accelerator().is_none());
         for (a, b) in out[0].1.data.iter().zip(&cpu[0].1.data) {
@@ -1131,6 +1191,132 @@ mod tests {
         ] {
             assert!(run(g, x.clone()).is_err(), "{what}");
         }
+    }
+
+    /// Wraps an accelerator and calls `hook` whenever the network runs on it, so a test can look at the net from
+    /// "another thread's" point of view in the middle of the check.
+    struct Watched {
+        inner: Arc<dyn Accelerator>,
+        fp16: bool,
+        hook: Box<dyn Fn() + Send + Sync>,
+        runs: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Watched {
+        fn new(inner: Arc<dyn Accelerator>, hook: impl Fn() + Send + Sync + 'static) -> Arc<Watched> {
+            Arc::new(Watched { inner, fp16: false, hook: Box::new(hook), runs: 0.into() })
+        }
+
+        fn seen(&self) -> usize {
+            self.runs.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl Accelerator for Watched {
+        fn device(&self) -> String {
+            self.inner.device()
+        }
+        fn conv(&self, job: &ConvJob) -> std::result::Result<Option<Vec<f32>>, String> {
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (self.hook)();
+            self.inner.conv(job)
+        }
+        fn run_program(&self, p: &program::Program, inputs: &[&[f32]]) -> std::result::Result<Option<Vec<Vec<Vec<f32>>>>, String> {
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            (self.hook)();
+            self.inner.run_program(p, inputs)
+        }
+        fn precision(&self) -> &'static str {
+            if self.fp16 { "fp16" } else { "fp32" }
+        }
+        fn cached_plan(&self, fp: u64) -> Option<bool> {
+            self.inner.cached_plan(fp)
+        }
+    }
+
+    /// A hook that records whether `net` ever showed an accelerator to a thread asking for it.
+    fn watch(net: &Arc<Net>, seen: &Arc<std::sync::atomic::AtomicBool>) -> impl Fn() + Send + Sync + 'static {
+        let (weak, seen) = (Arc::downgrade(net), seen.clone());
+        move || {
+            if weak.upgrade().is_some_and(|net| net.accelerator().is_some()) {
+                seen.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_device_is_not_published_to_other_threads_until_it_has_passed() {
+        let flag = || Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // the convolution-at-a-time path
+        let (g, x) = two_convs();
+        let net = Arc::new(Net::new(g).unwrap());
+        let seen = flag();
+        let wrong = Watched::new(Arc::new(Fake { skew: 0.5, scale: 1.0, fail_after: usize::MAX.into() }), watch(&net, &seen));
+        assert!(net.attach_checked(wrong.clone(), &x, 1e-4, false).is_err());
+        assert!(wrong.seen() >= 1, "the check did not run the device");
+        assert!(!seen.load(std::sync::atomic::Ordering::Relaxed), "an unverified device was the net's device while it was checked");
+        assert!(net.accelerator().is_none());
+        let right = Watched::new(Arc::new(Fake { skew: 0.0, scale: 1.0, fail_after: usize::MAX.into() }), watch(&net, &seen));
+        net.attach_checked(right.clone(), &x, 1e-4, false).unwrap();
+        assert!(right.seen() >= 1);
+        assert!(!seen.load(std::sync::atomic::Ordering::Relaxed), "an unverified device was the net's device while it was checked");
+        assert!(net.accelerator().is_some(), "a device that passed is published");
+
+        // the whole-program path, with the timing run too, and a device whose values are not finite
+        let net = Arc::new(Net::new(crate::synthetic::every_operator_graph()).unwrap());
+        let x = every_operator_input(3);
+        let seen = flag();
+        let nan = Watched::new(Arc::new(ProgramFake { calls: 0.into(), poison: true, cached: None }), watch(&net, &seen));
+        assert!(net.attach_checked(nan.clone(), &x, 1e-5, true).is_err());
+        assert!(nan.seen() >= 1);
+        assert!(!seen.load(std::sync::atomic::Ordering::Relaxed), "an unverified device was the net's device while it was checked");
+        assert!(net.accelerator().is_none());
+        let good = Watched::new(Arc::new(ProgramFake { calls: 0.into(), poison: false, cached: None }), watch(&net, &seen));
+        // (it is not faster than the interpreter on this tiny net, so the benchmark may refuse it: the point is that
+        // nothing saw it while that was being decided)
+        let verdict = net.attach_checked(good.clone(), &x, 1e-5, true);
+        assert!(good.seen() >= 2, "the check and the timing run both ran the device");
+        assert!(!seen.load(std::sync::atomic::Ordering::Relaxed), "an unverified device was the net's device while it was checked");
+        assert_eq!(net.accelerator().is_some(), verdict.is_ok());
+    }
+
+    #[test]
+    fn half_precision_is_held_to_no_tighter_than_one_percent_and_a_looser_tolerance_stays() {
+        let (g, x) = two_convs();
+        let net = Net::new(g).unwrap();
+        // two convolutions in a row: an output scaled by `scale` per layer is off by about twice that in the result
+        for (fp16, scale, tolerance, accepted) in
+            [(false, 1.003, 1e-4, false), (true, 1.003, 1e-4, true), (true, 1.02, 1e-4, false), (true, 1.02, 0.1, true), (false, 1.0, 1e-4, true)]
+        {
+            let acc = Arc::new(Watched {
+                inner: Arc::new(Fake { skew: 0.0, scale, fail_after: usize::MAX.into() }),
+                fp16,
+                hook: Box::new(|| {}),
+                runs: 0.into(),
+            });
+            let got = net.attach_checked(acc, &x, tolerance, false);
+            assert_eq!(got.is_ok(), accepted, "fp16 {fp16}, off by {scale}, tolerance {tolerance}: {got:?}");
+            assert_eq!(net.accelerator().is_some(), accepted);
+        }
+    }
+
+    #[test]
+    fn a_published_device_that_gives_values_that_are_not_finite_or_of_the_wrong_size_is_dropped_and_the_run_still_answers() {
+        let (g, x) = two_convs();
+        let net = Net::new(g).unwrap();
+        let cpu = net.run(x.clone()).unwrap();
+        let publish = |acc: Arc<dyn Accelerator>| *net.accelerator.write().unwrap() = Some(acc);
+        for scale in [f32::NAN, f32::INFINITY] {
+            publish(Arc::new(Fake { skew: 0.0, scale, fail_after: usize::MAX.into() }));
+            assert_eq!(net.run(x.clone()).unwrap(), cpu, "{scale}: the run falls back to the CPU instead of failing");
+            assert!(net.accelerator().is_none(), "{scale}: the device is dropped");
+        }
+        let (g, x) = (crate::synthetic::every_operator_graph(), every_operator_input(1));
+        let net = Net::new(g).unwrap();
+        let cpu = net.run(x.clone()).unwrap();
+        *net.accelerator.write().unwrap() = Some(Arc::new(ProgramFake { calls: 0.into(), poison: true, cached: None }));
+        assert_eq!(net.run(x).unwrap(), cpu);
+        assert!(net.accelerator().is_none());
     }
 
     #[test]
