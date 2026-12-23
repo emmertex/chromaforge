@@ -17,8 +17,6 @@ use crate::state::{Zoom, zoom_step};
 /// Rendered around the visible part of a zoomed photo (physical px), so a small pan shows sharp
 /// pixels at once and reads no original again.
 pub const MARGIN_PX: f32 = 256.0;
-/// The most full-size originals kept for zoomed photos.
-pub const MAX_ORIGINALS: usize = 6;
 /// A decoded original holds this much per pixel (linear RGB floats).
 const ORIGINAL_BYTES_PER_PX: u64 = 12;
 
@@ -48,6 +46,12 @@ pub struct SurveyZoom {
     tried: HashSet<PhotoId>,
     /// Zoomed photos whose visible part is sharp.
     ready: HashSet<PhotoId>,
+    /// Originals decoded ahead of a zoom.
+    pub(crate) ahead: super::survey_ahead::Ahead,
+    /// A wheel or pinch zoom is under way this frame.
+    pub(crate) gesturing: bool,
+    /// Stands in for the system's free memory (tests).
+    pub(crate) free_memory: Option<fn() -> Option<u64>>,
 }
 
 impl SurveyZoom {
@@ -94,7 +98,18 @@ impl SurveyZoom {
             self.ready.clear();
             self.tried.clear();
             self.turn = None;
+            self.ahead = Default::default();
         }
+    }
+
+    /// The photo whose detail may be rendered now.
+    pub(crate) fn turn(&self) -> Option<PhotoId> {
+        self.turn
+    }
+
+    /// The zoomed photos still to be sharpened.
+    pub(crate) fn unready(&self) -> impl Iterator<Item = PhotoId> {
+        self.views.keys().copied().filter(|id| !self.ready.contains(id) && !self.tried.contains(id))
     }
 
     /// Give every surveyed photo `view`. With `clamp`, a photo for which that zoom is no more than
@@ -241,28 +256,26 @@ pub(crate) fn command(app: &mut LccApp, id: &str) -> Option<Result<Value, String
     Some(Ok(json!({"photo": active.0, "zoom": next.zoom, "pan": next.pan})))
 }
 
-/// Bytes of the largest original among the zoomed photos.
-fn largest_original(app: &LccApp) -> u64 {
-    app.survey_zoom
-        .views
-        .keys()
-        .filter_map(|id| app.session.catalog.photo(*id))
-        .map(|p| u64::from(p.width).saturating_mul(u64::from(p.height)).saturating_mul(ORIGINAL_BYTES_PER_PX))
-        .max()
-        .unwrap_or(0)
+/// The bytes photo `id`'s original takes decoded.
+pub(crate) fn original_bytes(app: &LccApp, id: PhotoId) -> u64 {
+    app.session.catalog.photo(id).map_or(0, |p| u64::from(p.width).saturating_mul(u64::from(p.height)).saturating_mul(ORIGINAL_BYTES_PER_PX))
 }
 
-/// How many full-size originals to keep in Survey: one per zoomed photo, up to [`MAX_ORIGINALS`]
-/// and to what fits in four fifths of the engine's caches (`cache` bytes).
-pub fn originals(zoomed: usize, original_bytes: u64, cache: usize) -> usize {
-    let room = (cache as u64 / 5).saturating_mul(4);
-    let fit = room.checked_div(original_bytes).map_or(MAX_ORIGINALS, |n| usize::try_from(n).unwrap_or(MAX_ORIGINALS));
-    zoomed.min(fit).clamp(1, MAX_ORIGINALS)
+/// What originals may take of the engine's caches (`cache` bytes): four fifths.
+pub(crate) fn originals_room(cache: usize) -> u64 {
+    (cache as u64 / 5).saturating_mul(4)
 }
 
-/// [`originals`] for what is zoomed now.
+/// How many full-size originals to keep in Survey: one per surveyed photo, as far as they fit.
+pub fn originals(photos: usize, original_bytes: u64, cache: usize) -> usize {
+    let fit = originals_room(cache).checked_div(original_bytes).map_or(photos, |n| usize::try_from(n).unwrap_or(photos));
+    photos.min(fit).max(1)
+}
+
+/// [`originals`] for the surveyed photos.
 pub(crate) fn capacity(app: &LccApp) -> usize {
-    originals(app.survey_zoom.views.len(), largest_original(app), app.session.media.budget())
+    let largest = app.survey_zoom.group.iter().map(|id| original_bytes(app, *id)).max().unwrap_or(0);
+    originals(app.survey_zoom.group.len(), largest, app.session.media.budget())
 }
 
 fn pane_of(index: usize) -> u8 {
@@ -279,6 +292,7 @@ fn release(app: &mut LccApp, pane: u8) {
 /// and decide whose detail may be rendered.
 pub(crate) fn begin(app: &mut LccApp, photos: &[PhotoId]) {
     app.survey_zoom.sync(photos);
+    app.survey_zoom.gesturing = false;
     let stale: Vec<u8> = app
         .survey_zoom
         .panes
@@ -326,6 +340,7 @@ pub(crate) fn fit_all(app: &mut LccApp) {
 
 /// Leaving Survey: the detail is freed, the views stay for coming back.
 pub(crate) fn leave(app: &mut LccApp) {
+    super::survey_ahead::stop(app);
     let panes: Vec<u8> = app.survey_zoom.panes.keys().copied().collect();
     for pane in panes {
         release(app, pane);
@@ -381,10 +396,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn originals_are_held_to_the_cache_and_the_cap() {
+    fn originals_are_held_to_the_cache() {
         let mp45 = 8256 * 5504 * 12;
-        // 8 GB budget, 4 GB cache: six 45 MP originals
+        // 8 GB budget, 4 GB cache: six 45 MP originals, however many are surveyed; a bigger budget, more
         assert_eq!(originals(12, mp45, 4 << 30), 6);
+        assert_eq!(originals(12, mp45, 8 << 30), 12);
         assert_eq!(originals(4, mp45, 4 << 30), 4);
         // 2 GB budget, 1 GB cache: one
         assert_eq!(originals(4, mp45, 1 << 30), 1);

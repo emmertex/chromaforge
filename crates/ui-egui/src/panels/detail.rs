@@ -8623,6 +8623,7 @@ mod tests {
             hdr_texels: None,
             superseded: None,
             discard_source: false,
+            load_only: false,
             latest: None,
             kept: None,
             placement: None,

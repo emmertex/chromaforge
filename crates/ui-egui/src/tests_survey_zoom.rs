@@ -444,3 +444,96 @@ fn survey_at_100_percent_shows_the_loupes_pixels() {
         assert!(worst <= 2 && differ * 100 <= same + differ, "photo {i}: {differ} of {} differ, worst {worst}", same + differ);
     }
 }
+
+/// Four demo photos selected, `free` as the system's free memory; `budget` for the caches, in originals' worth.
+fn selected(free: fn() -> Option<u64>, room: Option<usize>) -> (Headless, Vec<PhotoId>) {
+    let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    let ids: Vec<PhotoId> = h.app.session.visible_cloned().into_iter().take(4).collect();
+    let raw: Vec<u64> = ids.iter().map(|p| p.0).collect();
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": raw, "active": raw[0]}}), T);
+    h.settle(T);
+    h.app.survey_zoom.free_memory = Some(free);
+    if let Some(n) = room {
+        let p = h.app.session.catalog.photo(ids[0]).unwrap();
+        let one = p.width as usize * p.height as usize * 12;
+        // (originals get four fifths of the caches)
+        h.app.session.media.set_budget(one * n * 5 / 4 + one / 2);
+    }
+    (h, ids)
+}
+
+/// [`selected`], then into Survey.
+fn fresh_survey(free: fn() -> Option<u64>, room: Option<usize>) -> (Headless, Vec<PhotoId>) {
+    let (mut h, ids) = selected(free, room);
+    run(&mut h, "view.survey");
+    (h, ids)
+}
+
+fn originals_held(h: &Headless, ids: &[PhotoId]) -> Vec<bool> {
+    ids.iter().map(|id| h.app.session.media.has_source(*id, lcc_engine::SourceLevel::Full)).collect()
+}
+
+fn plenty() -> Option<u64> {
+    Some(u64::MAX)
+}
+
+#[test]
+fn originals_are_decoded_ahead_once_survey_has_stood_still() {
+    let (mut h, ids) = fresh_survey(plenty, None);
+    assert!(h.step_until(T, |h| originals_held(h, &ids) == [true; 4]), "{:?}", originals_held(&h, &ids));
+    // decoded once: a zoom takes what is there
+    let held: Vec<_> = ids.iter().map(|id| h.app.session.media.get(*id, lcc_engine::SourceLevel::Full).unwrap()).collect();
+    for id in &ids {
+        h.app.survey_zoom.set(*id, View { zoom: Zoom::Percent(100.0), pan: (0.5, 0.5) });
+    }
+    h.settle(T);
+    for (id, before) in ids.iter().zip(&held) {
+        assert!(std::sync::Arc::ptr_eq(before, &h.app.session.media.get(*id, lcc_engine::SourceLevel::Full).unwrap()));
+    }
+}
+
+#[test]
+fn the_memory_limit_holds_how_many_are_decoded_ahead() {
+    let (mut h, ids) = fresh_survey(plenty, Some(2));
+    assert!(h.step_until(T, |h| originals_held(h, &ids) == [true, true, false, false]), "{:?}", originals_held(&h, &ids));
+    for _ in 0..60 {
+        h.step();
+    }
+    assert_eq!(originals_held(&h, &ids), [true, true, false, false]);
+    // the rest are decoded when zoomed
+    h.app.survey_zoom.set(ids[3], View { zoom: Zoom::Percent(100.0), pan: (0.5, 0.5) });
+    h.settle(T);
+    assert!(h.app.survey_zoom.sharp(ids[3]));
+}
+
+#[test]
+fn nothing_is_decoded_ahead_when_memory_is_short_and_zooming_still_works() {
+    let (mut h, ids) = fresh_survey(|| Some(1 << 30), None);
+    for _ in 0..90 {
+        h.step();
+    }
+    h.settle(T);
+    // (the loupe may have decoded the active photo before Survey was entered)
+    assert_eq!(originals_held(&h, &ids)[1..], [false; 3]);
+    h.app.survey_zoom.set(ids[0], View { zoom: Zoom::Percent(100.0), pan: (0.5, 0.5) });
+    h.settle(T);
+    assert!(h.app.survey_zoom.sharp(ids[0]));
+}
+
+#[test]
+fn leaving_survey_stops_the_decoding_ahead() {
+    let (mut h, ids) = selected(plenty, None);
+    // (not settled: the decoding ahead must still be going on)
+    h.request("engine.execute", json!({"command": "view.survey"}), T);
+    assert!(h.step_until(T, |h| h.app.renderer.loading_original()), "started");
+    run(&mut h, "view.detail");
+    assert!(!h.app.renderer.loading_original());
+    for _ in 0..90 {
+        h.step();
+    }
+    h.settle(T);
+    // (the one being decoded may have arrived before the view changed, and the loupe decodes its own photo ahead:
+    // nothing else is started)
+    assert_eq!(originals_held(&h, &ids)[2..], [false, false], "{:?}", originals_held(&h, &ids));
+}

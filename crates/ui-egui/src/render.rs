@@ -657,6 +657,8 @@ pub const BIG_UPLOAD_BYTES: usize = 32 << 20;
 
 /// The [`Slot::Prefetch`] of the open photo's full-resolution source, decoded ahead of a zoom to 1:1.
 pub const FULL_SOURCE_PREFETCH: u8 = 2;
+/// The [`Slot::Prefetch`] of a surveyed photo's original, decoded ahead of a zoom.
+pub const SURVEY_ORIGINAL_PREFETCH: u8 = u8::MAX;
 
 /// After this long without renders the GPU renderer's pool of recycled buffers is freed. On a phone,
 /// whose GPU buffers are RAM the system wants back, a second and a half: 820 MB sat idle in its pool,
@@ -1663,12 +1665,41 @@ impl Renderer {
         );
     }
 
+    /// Decode an original ahead of a zoom in Survey ([`RenderJob::load_only`]), behind everything else. `false`: not
+    /// here (an offload's workers keep their own sources).
+    pub fn load_original(&mut self, job: RenderJob, priority: u32) -> bool {
+        if self.offload.is_some() {
+            return false;
+        }
+        let slot = Slot::Prefetch(SURVEY_ORIGINAL_PREFETCH);
+        let mut job = job.load_only();
+        job.request_id = lcc_preview::next_tick();
+        self.pending.insert(slot, (job.key, priority));
+        self.requests.insert(slot, Requested { id: job.request_id, source: Some(job.origin.clone()) });
+        let key = job.key;
+        self.pool.submit(slot, key, priority, Box::new(move || Self::run_for(slot, || lcc_engine::memory::in_background(|| job.run()), &None, None)));
+        true
+    }
+
+    /// An original is being decoded ahead.
+    pub fn loading_original(&self) -> bool {
+        self.pending.contains_key(&Slot::Prefetch(SURVEY_ORIGINAL_PREFETCH))
+    }
+
+    /// The decode ahead isn't wanted any more: not started if it still waits, its result dropped if it runs.
+    pub fn cancel_original(&mut self) {
+        let slot = Slot::Prefetch(SURVEY_ORIGINAL_PREFETCH);
+        self.pool.reprioritize(|s, p| (*s != slot).then_some(p));
+        self.pending.remove(&slot);
+        self.requests.remove(&slot);
+    }
+
     /// Prepared-ahead jobs of the photos around the one on screen ([`Slot::Prefetch`]) queued or
     /// running. Not the open photo's full-resolution source ([`FULL_SOURCE_PREFETCH`]): a slow
     /// decode for a zoom that may never come, which must neither take a neighbour's turn nor hold
     /// the background preparation back (it held it for 20 s while a wedding folder was read).
     pub fn prefetches_pending(&self) -> usize {
-        self.pending.keys().filter(|s| matches!(s, Slot::Prefetch(n) if *n != FULL_SOURCE_PREFETCH)).count()
+        self.pending.keys().filter(|s| matches!(s, Slot::Prefetch(n) if *n != FULL_SOURCE_PREFETCH && *n != SURVEY_ORIGINAL_PREFETCH)).count()
     }
 
     /// Slots of photos prepared around the one on screen asked for since the renderer last forgot
@@ -1680,7 +1711,8 @@ impl Renderer {
     /// The jobs asked for in the slots of photos prepared around the one on screen (queued,
     /// running or made).
     pub fn prefetch_keys(&self) -> Vec<u64> {
-        self.prefetched.iter().filter(|(s, _)| matches!(s, Slot::Prefetch(n) if *n != FULL_SOURCE_PREFETCH)).map(|(_, k)| *k).collect()
+        let neighbour = |s: &Slot| matches!(s, Slot::Prefetch(n) if *n != FULL_SOURCE_PREFETCH && *n != SURVEY_ORIGINAL_PREFETCH);
+        self.prefetched.iter().filter(|(s, _)| neighbour(s)).map(|(_, k)| *k).collect()
     }
 
     /// Whether `slot` was last asked for the job of `key` (queued, running or done).
@@ -4872,6 +4904,7 @@ mod extended_linear_tests {
             hdr_texels: None,
             superseded: None,
             discard_source: false,
+            load_only: false,
             latest: None,
             kept: None,
             placement: None,

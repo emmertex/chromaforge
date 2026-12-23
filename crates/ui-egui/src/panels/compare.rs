@@ -225,6 +225,7 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
         }
     } else if survey {
         gesturing = super::survey_zoom::interact(app, ui, &resp, id, img_area, img, native);
+        app.survey_zoom.gesturing |= gesturing;
         zoom = app.survey_zoom.view(id).zoom;
         img = super::detail::fit_rect(img_area, aspect, zoom, native, ppp, pan_of(app));
     }
@@ -571,6 +572,7 @@ pub fn show_survey(app: &mut LccApp, ui: &mut egui::Ui) {
     if app.survey_zoom.any_zoomed() {
         fit_all_button(app, ui, canvas);
     }
+    super::survey_ahead::step(app, ui.ctx(), &photos);
     let n = photos.len();
     let msg = if app.session.selection.ids.len() > SURVEY_MAX {
         crate::i18n::tr_format!("Showing {n} of {}", app.session.selection.ids.len(), n = n)
