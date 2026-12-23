@@ -130,6 +130,7 @@ mod notes_view;
 pub mod notifications;
 pub mod onboarding;
 pub mod overlay;
+pub mod overlay_commands;
 pub mod panel_widths;
 pub mod panels;
 pub mod pick;
@@ -141,7 +142,6 @@ pub mod preset_order;
 pub mod print_ui;
 pub mod progress;
 mod quality_scan;
-pub mod quick_bar;
 pub mod rating;
 pub mod read_originals;
 pub mod recheck;
@@ -332,6 +332,8 @@ mod tests_export_preview_screen;
 #[cfg(test)]
 mod tests_extend_keys;
 #[cfg(test)]
+mod tests_eye_blink;
+#[cfg(test)]
 mod tests_film_strip;
 #[cfg(test)]
 mod tests_filmstrip;
@@ -347,6 +349,8 @@ mod tests_folder_add;
 mod tests_folder_drop;
 #[cfg(test)]
 mod tests_folder_poll;
+#[cfg(test)]
+mod tests_footer_switches;
 #[cfg(test)]
 mod tests_footer_tooltips;
 #[cfg(test)]
@@ -551,8 +555,6 @@ mod tests_profiles_layout;
 mod tests_progress;
 #[cfg(test)]
 mod tests_quality_scan_ui;
-#[cfg(test)]
-mod tests_quick_bar;
 #[cfg(test)]
 mod tests_quit_unsaved;
 #[cfg(test)]
@@ -1435,8 +1437,8 @@ pub struct LccApp {
     pub(crate) hq_drag: region::HqDrag,
     /// The eye focus strip's results and crops (`view.eyeFocus`).
     pub(crate) eye_strip: eye_strip::EyeStrip,
-    /// The quick settings bar in the module bar (`quick_bar`): its fade and the entry it flashes.
-    pub(crate) quick_bar: quick_bar::QuickBar,
+    /// The footer switch that blinks (the Eye Focus switch after the strip's ✕ hides the strip).
+    pub(crate) footer_flash: panels::footer_table::Flash,
     /// Where the activity stack ended last frame (None: not shown), so overlays under it keep clear.
     pub(crate) activity_bottom: Option<f32>,
     /// The eye job key of the photo the strip shows (for `ui.inspect`).
@@ -1930,7 +1932,7 @@ impl LccApp {
             still_refine: Default::default(),
             hq_drag: Default::default(),
             eye_strip: Default::default(),
-            quick_bar: Default::default(),
+            footer_flash: Default::default(),
             activity_bottom: None,
             eye_key: None,
             whole_since: None,
