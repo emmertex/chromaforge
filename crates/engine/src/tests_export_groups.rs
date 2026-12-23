@@ -174,7 +174,11 @@ fn rename_summary_counts_a_taken_companion_jpeg_name() {
     let jpeg_taken = |p: &str| p.ends_with("Wedding-0001.JPG");
     let clash = summarize_rename(&photos, "Wedding-{seq:4}", 1, 3, &jpeg_taken);
     assert_eq!(clash.first.first().map(|r| r.to.as_str()), Some("Wedding-0001-1.CR3"));
-    let companion = clash.first.first().and_then(|r| r.companion.as_ref()).map(|(_, to)| to.rsplit('/').next().unwrap_or_default().to_string());
+    let companion = clash
+        .first
+        .first()
+        .and_then(|r| r.companion.as_ref())
+        .and_then(|(_, to)| Some(std::path::Path::new(to).file_name()?.to_string_lossy().to_string()));
     assert_eq!(companion.as_deref(), Some("Wedding-0001-1.JPG"), "the companion follows the photo's name");
     assert_eq!(clash.in_use, 1, "the companion's name is in use");
     assert_eq!(clash.first_bumped, [true]);
