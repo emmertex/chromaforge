@@ -181,6 +181,12 @@ pub(crate) mod tests {
 
     /// A small random tower (2 blocks, 2 heads) shaped like CLIP's.
     pub(crate) fn random_tower() -> VisionTowerWeights {
+        random_tower_scaled(1.0)
+    }
+
+    /// [`random_tower`] with the patch, class and position weights (what the first layer norm sees) scaled by
+    /// `input_scale`: a small one makes that layer norm's variance comparable to its epsilon, so a wrong epsilon shows.
+    pub(crate) fn random_tower_scaled(input_scale: f32) -> VisionTowerWeights {
         let mut seed = 0x9e37_79b9_u32;
         let mut r = |n: usize, s: f32| -> Vec<f32> {
             (0..n)
@@ -223,9 +229,9 @@ pub(crate) mod tests {
             num_positions: np,
             img_w: img,
             img_h: img,
-            patch_weight: r(d * 3 * p * p, 0.3),
-            class_embedding: r(d, 0.5),
-            position_embedding: r(np * d, 0.5),
+            patch_weight: r(d * 3 * p * p, 0.3 * input_scale),
+            class_embedding: r(d, 0.5 * input_scale),
+            position_embedding: r(np * d, 0.5 * input_scale),
             pre_ln_w: vec![1.0; d],
             pre_ln_b: vec![0.0; d],
             blocks,
@@ -245,9 +251,28 @@ pub(crate) mod tests {
     fn the_export_writes_a_model_and_refuses_bad_shapes() {
         let v = random_tower();
         let bytes = vision_tower_onnx(&v).unwrap();
-        // every weight ends up in the file
-        let weights = v.patch_weight.len() + v.position_embedding.len() + v.blocks.len() * (4 * 16 * 16 + 2 * 16 * 32);
-        assert!(bytes.len() > weights * 4);
+        // every weight ends up in the file, as its own little-endian floats (a graph without them, or with them
+        // zeroed or shuffled, is smaller or different, which a size check alone would not see)
+        let contains = |w: &[f32]| {
+            let needle: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            bytes.windows(needle.len()).any(|win| win == needle.as_slice())
+        };
+        assert!(contains(&v.patch_weight) && contains(&v.position_embedding) && contains(&v.class_embedding));
+        let d = v.hidden;
+        for b in &v.blocks {
+            // (a linear layer is stored transposed, `[in, out]`)
+            for (w, rows, cols) in
+                [(&b.q_w, d, d), (&b.k_w, d, d), (&b.v_w, d, d), (&b.o_w, d, d), (&b.fc1_w, v.intermediate, d), (&b.fc2_w, d, v.intermediate)]
+            {
+                assert!(contains(&transpose(w, rows, cols).unwrap()));
+            }
+            assert!(contains(&b.ln1_w) && contains(&b.ln2_b) && contains(&b.q_b) && contains(&b.fc2_b));
+        }
+        assert!(contains(&transpose(&v.projection, v.embed_dim, d).unwrap()));
+        // and a different weight is a different file
+        let mut other = random_tower();
+        other.blocks[1].v_w[3] += 1.0;
+        assert_ne!(vision_tower_onnx(&other).unwrap(), bytes);
         let mut bad = random_tower();
         bad.heads = 3;
         assert!(vision_tower_onnx(&bad).is_err());
