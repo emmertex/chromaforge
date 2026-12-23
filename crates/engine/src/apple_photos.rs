@@ -243,6 +243,40 @@ impl Imported {
     }
 }
 
+/// The longest path [`check`] accepts, in bytes: macOS opens no file at a longer one (its
+/// `PATH_MAX` is 1,024 including the terminator), so a request carrying one is wrong, and each
+/// path in an osascript run's arguments is bounded for [`BATCH`].
+pub const MAX_PATH_BYTES: usize = 1024;
+
+/// The longest album name [`check_album`] accepts, in bytes (4,096: far above any name a person
+/// types, whose characters take at most four bytes each). The name is a process argument of every
+/// osascript run, so it counts against the limit [`BATCH`] keeps within.
+pub const MAX_ALBUM_BYTES: usize = 4096;
+
+/// How much of a path or name an error message quotes: a hostile request must not be echoed back
+/// whole.
+const SHOWN_CHARS: usize = 200;
+
+/// `text` for an error message: at most [`SHOWN_CHARS`] characters, then `…`.
+fn shown(text: &str) -> String {
+    let mut it = text.chars();
+    let head: String = it.by_ref().take(SHOWN_CHARS).collect();
+    if it.next().is_some() { format!("{head}…") } else { head }
+}
+
+/// An album name checked for an import (`""`: no album): trimmed, without a NUL character, at most
+/// [`MAX_ALBUM_BYTES`] long.
+pub fn check_album(album: &str) -> Result<String, String> {
+    let album = album.trim();
+    if album.contains('\0') {
+        return Err("an album name can't contain a NUL character".into());
+    }
+    if album.len() > MAX_ALBUM_BYTES {
+        return Err(format!("the album name is too long ({} bytes; at most {MAX_ALBUM_BYTES}). Use a shorter name.", album.len()));
+    }
+    Ok(album.to_string())
+}
+
 /// `paths` (absolute paths of existing files) and `album` checked for an import; the album name
 /// trimmed. Nothing is started for a bad request.
 pub fn check(paths: &[String], album: &str) -> Result<String, String> {
@@ -250,24 +284,25 @@ pub fn check(paths: &[String], album: &str) -> Result<String, String> {
         return Err("no files to add to Apple Photos".into());
     }
     if let Some(p) = paths.iter().find(|p| !std::path::Path::new(p.as_str()).is_absolute()) {
-        return Err(format!("not an absolute path: {p}"));
+        return Err(format!("not an absolute path: {}", shown(p)));
     }
     if let Some(p) = paths.iter().find(|p| p.contains('\0')) {
-        return Err(format!("a path can't contain a NUL character: {}", p.escape_debug()));
+        return Err(format!("a path can't contain a NUL character: {}", shown(p).escape_debug()));
     }
-    if let Some(p) = paths.iter().find(|p| !std::path::Path::new(p.as_str()).is_file()) {
-        return Err(format!("no such file: {p}"));
+    if let Some(p) = paths.iter().find(|p| p.len() > MAX_PATH_BYTES) {
+        return Err(format!("a path is too long ({} bytes; macOS opens none over {MAX_PATH_BYTES}): {}", p.len(), shown(p)));
     }
-    let album = album.trim();
-    if album.contains('\0') {
-        return Err("an album name can't contain a NUL character".into());
+    // a file: a folder (or anything else) is not something Photos can import
+    if let Some(p) = paths.iter().find(|p| !std::fs::metadata(p.as_str()).is_ok_and(|m| m.is_file())) {
+        let what = if std::path::Path::new(p.as_str()).exists() { "not a file" } else { "no such file" };
+        return Err(format!("{what}: {}", shown(p)));
     }
-    Ok(album.to_string())
+    check_album(album)
 }
 
 /// Files per osascript run. The paths are arguments, and macOS limits a process's arguments to
-/// 1 MiB in all: 200 paths of the longest length macOS opens (1,024 bytes; [`check`] finds no
-/// file at a longer one) stay below a quarter of that.
+/// 1 MiB in all: 200 paths of at most [`MAX_PATH_BYTES`] (what [`check`] accepts), the album name
+/// ([`MAX_ALBUM_BYTES`]) and the script stay below a quarter of that.
 pub const BATCH: usize = 200;
 
 /// Run osascript for a checked request (`album` trimmed; see [`check`]): [`BATCH`] files at a
@@ -475,12 +510,9 @@ impl Imports {
     /// the export hands them over ([`Reservation::run`] / [`Reservation::start`]) or ends (the
     /// reservation dropped), other imports are refused. An error while one is reserved or running.
     pub fn reserve(&self, runner: Runner, album: &str) -> Result<Reservation, String> {
-        let album = album.trim();
-        if album.contains('\0') {
-            return Err("an album name can't contain a NUL character".into());
-        }
-        let job = self.begin(0, album, true)?;
-        Ok(Reservation { runner, album: album.to_string(), job: Some(job), activity: None })
+        let album = check_album(album)?;
+        let job = self.begin(0, &album, true)?;
+        Ok(Reservation { runner, album, job: Some(job), activity: None })
     }
 
     /// [`Imports::wait_idle_within`] with the [`WaitLimits::default`].
@@ -999,8 +1031,78 @@ mod tests {
         assert!(import(&runner, &[format!("{}/missing.jpg", dir.display())], "").unwrap_err().contains("no such file"));
         assert!(import(&runner, &[format!("{}/a\0b.jpg", dir.display())], "").unwrap_err().contains("NUL"));
         assert!(import(&runner, &paths, "a\0b").unwrap_err().contains("NUL"));
+        // a folder is not a file Photos can import (review dd71 T27: `exists()` instead of `is_file()` passed it)
+        let e = import(&runner, &[dir.display().to_string()], "").unwrap_err();
+        assert!(e.starts_with("not a file: "), "{e}");
+        assert!(import(&runner, &[paths[0].clone(), dir.display().to_string()], "").unwrap_err().starts_with("not a file: "));
         assert!(calls.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Review dd71 D003/I002/M4-IB05: the path and album name are process arguments of every
+    /// osascript run, so each is bounded and refused by `check` (before anything is started), at a
+    /// pinned boundary: the limit itself passes, one byte over does not.
+    #[test]
+    fn paths_and_album_names_are_bounded() {
+        // a path of exactly MAX_PATH_BYTES passes the length rule (and is then missing); one more is too long
+        let at = format!("/{}", "a".repeat(MAX_PATH_BYTES - 1));
+        let over = format!("/{}", "a".repeat(MAX_PATH_BYTES));
+        assert_eq!((at.len(), over.len()), (MAX_PATH_BYTES, MAX_PATH_BYTES + 1));
+        assert!(check(&[at], "").unwrap_err().starts_with("no such file"));
+        assert!(check(&[over], "").unwrap_err().contains("too long"));
+        // bytes, not characters: 512 two-byte characters are 1,024 bytes (+ the slash) and too long
+        let wide = format!("/{}", "é".repeat(MAX_PATH_BYTES / 2));
+        assert!(check(&[wide], "").unwrap_err().contains("too long"));
+        // an error never echoes a hostile path whole
+        let huge = format!("/{}", "x".repeat(2_000_000));
+        let e = check(&[huge.clone()], "").unwrap_err();
+        assert!(e.len() < 1000 && e.contains("2000001 bytes"), "{}", e.len());
+        let e = check(&["y".repeat(2_000_000)], "").unwrap_err();
+        assert!(e.len() < 1000, "{}", e.len());
+        let e = check(&[format!("{huge}\0")], "").unwrap_err();
+        assert!(e.len() < 1000 && e.contains("NUL"), "{}", e.len());
+
+        // an album name: the limit passes (trimmed first; bytes, not characters), one byte over does not
+        let (dir, paths) = files("album-cap", 1);
+        let name = "n".repeat(MAX_ALBUM_BYTES);
+        assert_eq!(check(&paths, &format!("  {name}  ")).unwrap(), name);
+        assert!(check(&paths, &format!("{name}n")).unwrap_err().contains("album name is too long"));
+        let wide = "é".repeat(MAX_ALBUM_BYTES / 2);
+        assert_eq!(check(&paths, &wide).unwrap(), wide);
+        assert!(check(&paths, &format!("{wide}é")).unwrap_err().contains("4098 bytes"));
+        let e = check(&paths, &"z".repeat(900_000)).unwrap_err();
+        assert!(e.len() < 200, "{e}");
+        // an export reserves with the album before it writes: refused there too, nothing reserved
+        let (runner, calls) = fake(ok(""));
+        let imports = Imports::default();
+        assert!(imports.reserve(runner.clone(), &format!("{name}n")).err().unwrap().contains("too long"));
+        assert!(imports.running().is_none() && imports.all().is_empty());
+        assert!(imports.reserve(runner.clone(), &name).is_ok());
+        assert!(import(&runner, &paths, &format!("{name}n")).is_err() && calls.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Review dd71 D012: files per osascript run and the limit's cap, at / just below / just above
+    /// their boundaries.
+    #[test]
+    fn batch_and_timeout_boundaries_are_pinned() {
+        let runs_for = |n: usize| {
+            let (runner, calls) = fake(ok("ID\n"));
+            let paths: Vec<String> = (0..n).map(|i| format!("/x/{i}.jpg")).collect();
+            execute(&runner, &paths, "").unwrap();
+            let sizes: Vec<usize> = calls.lock().unwrap().iter().map(|a| a.len() - a.iter().position(|x| x == MARKER).unwrap() - 2).collect();
+            sizes
+        };
+        assert_eq!(runs_for(BATCH - 1), vec![BATCH - 1]);
+        assert_eq!(runs_for(BATCH), vec![BATCH]);
+        assert_eq!(runs_for(BATCH + 1), vec![BATCH, 1]);
+        assert_eq!(runs_for(2 * BATCH), vec![BATCH, BATCH]);
+        assert_eq!(runs_for(2 * BATCH + 1), vec![BATCH, BATCH, 1]);
+        // 600 s + 5 s a file reaches the two-hour cap at 1,320 files: below it grows, at it is the cap, above it stays
+        assert_eq!(timeout_for(0), Duration::from_secs(600));
+        assert_eq!(timeout_for(1319), Duration::from_secs(7195));
+        assert_eq!(timeout_for(1320), Duration::from_secs(7200));
+        assert_eq!(timeout_for(1321), Duration::from_secs(7200));
     }
 
     #[test]
