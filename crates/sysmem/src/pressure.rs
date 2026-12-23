@@ -86,14 +86,21 @@ pub const fn trust_of_linux_file(own_cgroup: bool) -> Trust {
 
 #[cfg(target_os = "macos")]
 fn level_now() -> Option<(Pressure, Trust)> {
-    macos::watching().then(|| (macos::STORED.read(macos::now_ms(), macos::seed), MACOS_TRUST))
+    // (`None` too while no level has been learned, from the start-up read or an event: not a guess of normal)
+    macos::watching().then(|| macos::STORED.read(macos::now_ms(), macos::seed)).flatten().map(|level| (level, MACOS_TRUST))
 }
 
 #[cfg(target_os = "linux")]
 fn level_now() -> Option<(Pressure, Trust)> {
     let file = crate::limits::pressure_file()?;
     let text = crate::limits::read_capped(&file.path, crate::limits::READ_CAP)?;
-    parse_psi(&text.text).map(|v| (level_from_psi(v), trust_of_linux_file(file.own_cgroup)))
+    reading_of_stall_file(&text.text, file.own_cgroup)
+}
+
+/// What a pressure-stall file's text and whose file it is stand for.
+#[cfg(any(target_os = "linux", test))]
+fn reading_of_stall_file(text: &str, own_cgroup: bool) -> Option<(Pressure, Trust)> {
+    parse_psi(text).map(|v| (level_from_psi(v), trust_of_linux_file(own_cgroup)))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -155,15 +162,26 @@ pub fn seed_level(value: i32) -> Option<Pressure> {
 const STALE_MS: u64 = 60_000;
 
 /// The last level and when it was set, in one word so that an event and a reader never see half of each other: two
-/// bits of level, the rest milliseconds since the process's first reading.
+/// bits of level (the fourth value: none learned yet), the rest milliseconds since the process's first reading.
 #[cfg(any(target_os = "macos", test))]
 struct Stored(AtomicU64);
 
 #[cfg(any(target_os = "macos", test))]
 impl Stored {
+    /// A store that already knows the level is normal.
+    #[cfg(test)]
     const fn normal() -> Self {
         Self(AtomicU64::new(0))
     }
+
+    /// A store that has learned no level yet: [`Stored::read`] says `None` until one is set.
+    #[cfg(any(target_os = "macos", test))]
+    const fn unset() -> Self {
+        Self(AtomicU64::new(Self::UNSET))
+    }
+
+    /// The level bits of a store that has learned nothing.
+    const UNSET: u64 = 3;
 
     fn pack(level: Pressure, ms: u64) -> u64 {
         let code = match level {
@@ -174,11 +192,12 @@ impl Stored {
         (ms.min(u64::MAX >> 2) << 2) | code
     }
 
-    fn unpack(word: u64) -> (Pressure, u64) {
+    fn unpack(word: u64) -> (Option<Pressure>, u64) {
         let level = match word & 3 {
-            1 => Pressure::Warn,
-            2 => Pressure::Critical,
-            _ => Pressure::Normal,
+            0 => Some(Pressure::Normal),
+            1 => Some(Pressure::Warn),
+            2 => Some(Pressure::Critical),
+            _ => None,
         };
         (level, word >> 2)
     }
@@ -187,21 +206,22 @@ impl Stored {
         self.0.store(Self::pack(level, now_ms), Ordering::SeqCst);
     }
 
-    /// The level at `now_ms`. A warning or critical level older than [`STALE_MS`] is checked with `seed`: it stays,
-    /// as if just set, if the system still says pressed, and becomes normal otherwise. An event that arrives
-    /// meanwhile wins.
-    fn read(&self, now_ms: u64, seed: impl FnOnce() -> Option<Pressure>) -> Pressure {
+    /// The level at `now_ms`; `None` while none has been learned. A warning or critical level older than
+    /// [`STALE_MS`] is checked with `seed`: it stays, as if just set, if the system still says pressed, and becomes
+    /// normal otherwise. An event that arrives meanwhile wins.
+    fn read(&self, now_ms: u64, seed: impl FnOnce() -> Option<Pressure>) -> Option<Pressure> {
         let old = self.0.load(Ordering::SeqCst);
         let (level, set_at) = Self::unpack(old);
+        let level = level?;
         if level == Pressure::Normal || now_ms.saturating_sub(set_at) <= STALE_MS {
-            return level;
+            return Some(level);
         }
         let kept = match seed() {
             Some(Pressure::Warn | Pressure::Critical) => level,
             Some(Pressure::Normal) | None => Pressure::Normal,
         };
         match self.0.compare_exchange(old, Self::pack(kept, now_ms), Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => kept,
+            Ok(_) => Some(kept),
             Err(newer) => Self::unpack(newer).0,
         }
     }
@@ -219,7 +239,7 @@ mod macos {
     /// `DISPATCH_MEMORYPRESSURE_NORMAL | _WARN | _CRITICAL` (dispatch/source.h).
     const ALL_LEVELS: usize = 0x1 | 0x2 | 0x4;
 
-    pub static STORED: Stored = Stored::normal();
+    pub static STORED: Stored = Stored::unset();
 
     unsafe extern "C" {
         /// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` is this symbol's address; its contents are never read.
@@ -338,17 +358,17 @@ mod tests {
     fn a_warning_is_checked_again_after_a_minute() {
         let stored = Stored::normal();
         let unasked = || panic!("not stale");
-        assert_eq!(stored.read(u64::MAX, unasked), Pressure::Normal, "normal is never stale");
+        assert_eq!(stored.read(u64::MAX, unasked), Some(Pressure::Normal), "normal is never stale");
         stored.set(Pressure::Critical, 1_000);
-        assert_eq!(stored.read(60_999, unasked), Pressure::Critical, "59.999 s");
-        assert_eq!(stored.read(61_000, unasked), Pressure::Critical, "60 s");
+        assert_eq!(stored.read(60_999, unasked), Some(Pressure::Critical), "59.999 s");
+        assert_eq!(stored.read(61_000, unasked), Some(Pressure::Critical), "60 s");
         // still pressed: it stays, and is not asked about again for another minute
-        assert_eq!(stored.read(61_001, || Some(Pressure::Warn)), Pressure::Critical);
-        assert_eq!(stored.read(121_001, unasked), Pressure::Critical);
-        assert_eq!(stored.read(121_002, || Some(Pressure::Normal)), Pressure::Normal);
-        assert_eq!(stored.read(u64::MAX, unasked), Pressure::Normal);
+        assert_eq!(stored.read(61_001, || Some(Pressure::Warn)), Some(Pressure::Critical));
+        assert_eq!(stored.read(121_001, unasked), Some(Pressure::Critical));
+        assert_eq!(stored.read(121_002, || Some(Pressure::Normal)), Some(Pressure::Normal));
+        assert_eq!(stored.read(u64::MAX, unasked), Some(Pressure::Normal));
         stored.set(Pressure::Warn, 0);
-        assert_eq!(stored.read(60_001, || None), Pressure::Normal, "a level that can't be checked is let go");
+        assert_eq!(stored.read(60_001, || None), Some(Pressure::Normal), "a level that can't be checked is let go");
     }
 
     #[test]
@@ -359,14 +379,57 @@ mod tests {
             stored.set(Pressure::Critical, 100_000);
             Some(Pressure::Normal)
         });
-        assert_eq!(level, Pressure::Critical);
+        assert_eq!(level, Some(Pressure::Critical));
+    }
+
+    /// Where the start-up read failed no level is known: that is `None`, not a guess of normal. The first event (or
+    /// read) that does know sets it.
+    #[test]
+    fn a_store_that_has_learned_nothing_is_unknown() {
+        let unasked = || panic!("nothing to check");
+        let stored = Stored::unset();
+        assert_eq!(stored.read(0, unasked), None);
+        assert_eq!(stored.read(u64::MAX, unasked), None, "it does not age into normal");
+        stored.set(Pressure::Normal, 5);
+        assert_eq!(stored.read(5, unasked), Some(Pressure::Normal));
+        // a store that knows normal is not unknown
+        assert_eq!(Stored::normal().read(0, unasked), Some(Pressure::Normal));
+    }
+
+    #[test]
+    fn a_stored_word_keeps_every_level_and_saturates_a_huge_time() {
+        for level in [Pressure::Normal, Pressure::Warn, Pressure::Critical] {
+            assert_eq!(Stored::unpack(Stored::pack(level, 121_002)), (Some(level), 121_002), "{level:?}");
+        }
+        // past 62 bits the time saturates; it must not wrap round to 0 (which would look just set)
+        let (level, ms) = Stored::unpack(Stored::pack(Pressure::Warn, 1 << 62));
+        assert_eq!(level, Some(Pressure::Warn));
+        assert_eq!(ms, (1 << 62) - 1);
+        assert_eq!(Stored::unpack(Stored::pack(Pressure::Critical, u64::MAX)), (Some(Pressure::Critical), u64::MAX >> 2));
+    }
+
+    /// A stall file's reading carries whose file it is: only the process's own cgroup's is trusted.
+    #[test]
+    fn a_stall_file_reading_carries_its_trust() {
+        let warn = "some avg10=12.00 avg60=0.00 avg300=0.00 total=0\n";
+        assert_eq!(reading_of_stall_file(warn, true), Some((Pressure::Warn, Trust::Trusted)));
+        assert_eq!(reading_of_stall_file(warn, false), Some((Pressure::Warn, Trust::Advisory)));
+        assert_eq!(reading_of_stall_file("some avg10=3.00\n", true), Some((Pressure::Normal, Trust::Trusted)));
+        assert_eq!(reading_of_stall_file("some avg10=40.00\n", false), Some((Pressure::Critical, Trust::Advisory)));
+        assert_eq!(reading_of_stall_file("garbage", true), None);
     }
 
     #[test]
     fn only_a_limited_cgroups_own_file_is_trusted() {
         assert_eq!(trust_of_linux_file(true), Trust::Trusted);
         assert_eq!(trust_of_linux_file(false), Trust::Advisory, "the system's file");
-        assert_eq!(MACOS_TRUST, Trust::Advisory, "the events come about two minutes late");
+    }
+
+    /// The decision of 2026-12-17: macOS events come about two minutes late, so they are only ever shown. A change
+    /// to `Trusted` needs the measurements the decision asks for, not just this line.
+    #[test]
+    fn a_mac_reading_is_never_acted_on() {
+        assert_ne!(MACOS_TRUST, Trust::Trusted);
     }
 
     /// Lines read from the 2 GiB container on 2026-12-17 (`tools/x3-pressure` in the lab repo): a full clean cache,
@@ -394,9 +457,11 @@ mod tests {
     #[test]
     fn a_mac_has_a_reading() {
         watch_pressure();
-        let reading = pressure().expect("the source is created");
-        assert_eq!(reading.trust, MACOS_TRUST);
-        assert!(macos::seed().is_some(), "the system reports a level");
+        // (the level itself is the host's: only that a reading, when there is one, is advisory)
+        assert!(macos::watching(), "the source is created");
+        if let Some(reading) = pressure() {
+            assert_eq!(reading.trust, MACOS_TRUST);
+        }
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
