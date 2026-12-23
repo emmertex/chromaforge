@@ -791,6 +791,22 @@ mod tests {
         assert_eq!(too_few_storage_buffers(9).as_deref(), Some("too few storage buffers per shader stage (9 < 10)"));
     }
 
+    /// Automatic takes a dedicated card first, then any other that is not a virtual machine's adapter.
+    #[test]
+    fn automatic_never_helps_with_a_virtual_adapter() {
+        use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu, VirtualGpu};
+        let primary = (info("NVIDIA GeForce RTX 5070", 0x10de, 0x2f04, DiscreteGpu), 64, None);
+        let vm = (info("Virtual Display", 0x1af4, 0x1050, VirtualGpu), 64, None);
+        let igpu = (info("Intel(R) UHD Graphics 770", 0x8086, 0x4680, IntegratedGpu), 64, None);
+        let only_virtual = entries_from(&[primary.clone(), vm.clone()], None);
+        assert!(only_virtual[1].usable, "listed and usable, yet not a helper");
+        assert_eq!(resolve_helper(&only_virtual, Some(0), &HelperChoice::Auto, false), None);
+        // named outright, a virtual adapter still counts
+        assert_eq!(resolve_helper(&only_virtual, Some(0), &HelperChoice::Named("virtual".into()), false), Some(1));
+        let both = entries_from(&[primary, vm, igpu], None);
+        assert_eq!(resolve_helper(&both, Some(0), &HelperChoice::Auto, false), Some(2), "the built-in GPU, not the virtual one");
+    }
+
     #[test]
     fn helper_settings_and_variable_parse() {
         assert_eq!(HelperChoice::parse_setting(""), HelperChoice::Auto);
