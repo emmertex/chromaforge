@@ -1,0 +1,5 @@
+### Zoom in Survey
+- Zoom into the photos of a Survey to compare their sharpness: the wheel or a pinch at the pointer, a drag to move, a click on the active photo for 100 %.
+- With `Shift`, every photo zooms and moves together. **Fit All** shows them all whole again.
+- The originals load ahead as far as memory allows, so zooming in is quicker. A higher **Memory for caches** (Settings ▸ Performance) lets more load ahead.
+- A double-click in Survey no longer opens the loupe; press `D`.
