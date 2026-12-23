@@ -3906,6 +3906,8 @@ mod tests_view_follow;
 #[cfg(test)]
 mod tests_view_reconcile;
 #[cfg(test)]
+mod tests_read_originals_sidecars;
+#[cfg(test)]
 mod tests_xmp;
 
 #[cfg(test)]
