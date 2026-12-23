@@ -8538,7 +8538,7 @@ mod tests {
             on_screen: false,
             cache_generation: 0,
             request_id: 1,
-            source_key: None,
+            content: None,
             photo: lcc_catalog::PhotoId(42),
             level: lcc_engine::media::SourceLevel::Full,
             source: lcc_engine::media::SourceRef::File {
@@ -8581,7 +8581,6 @@ mod tests {
             key: 0,
             cache: None,
             view_cache: None,
-            kept_keys: Default::default(),
             stages: None,
             display: None,
             preview_cut: None,

@@ -109,11 +109,11 @@ fn face(s: &mut Session, id: PhotoId) -> media::RenderJob {
 }
 
 fn view_key(job: &media::RenderJob) -> Hash128 {
-    job.view_cache.as_ref().unwrap().1
+    job.view_cache.as_ref().unwrap().asked()
 }
 
 fn cache_key(job: &media::RenderJob) -> Hash128 {
-    job.cache.as_ref().unwrap().1
+    job.cache.as_ref().unwrap().asked()
 }
 
 /// Wait for the cache's writer thread to write `key` (a view is written after a quiet moment, to disk), and say
@@ -303,7 +303,7 @@ fn a_stand_in_picture_is_never_kept_under_the_files_own_key() {
     let tile = face(&mut lib.s, id);
     let tile_own = cache_key(&tile);
     let build = crate::cmd::previews::jobs_for(&mut lib.s, id, None);
-    let full_own = build[0].view_cache.as_ref().unwrap().1;
+    let full_own = build[0].view_cache.as_ref().unwrap().asked();
     let r = job.run();
     assert_eq!(tile.run().loaded.map(|s| s.stand_in), Some(StandIn::SyncThumb));
     assert!(crate::cmd::previews::run_photo(build), "a 1:1 build");
@@ -403,4 +403,79 @@ fn a_stand_in_not_yet_known_to_be_there_is_not_expected() {
     let expected = lib.s.media.predicted_stand_in(&lib.photo());
     stop.store(true, std::sync::atomic::Ordering::Release);
     assert_eq!(expected, StandIn::Own, "the files that would stand in are not known to be there yet");
+}
+
+/// Every kind of job that asks the cache under a key keeps its picture under the key of what backed the render, made by
+/// the same maker as the key it asked under (the job holds one maker, [`media::JobCache`], not a key and a maker set
+/// apart): the loupe's view, the 1:1 build's view and a tile, each expecting the thumbnail, are kept under the thumbnail's
+/// key when the thumbnail backed them, under the smart preview's when that did, and under the file's own when it did; a
+/// render that does not know what backed it keeps under the key it asked.
+#[test]
+fn a_job_keeps_under_the_key_its_own_maker_makes_for_what_backed_the_render() {
+    let mut lib = Synced::new("makers");
+    let id = lib.id;
+    lib.thumbnail_arrives();
+    let p = lib.photo();
+    let terms = lib.s.view_terms(&p);
+    assert_eq!(terms.stand_in, StandIn::SyncThumb.term(), "the thumbnail is expected");
+    let with = |from: StandIn| KeyTerms { stand_in: from.term(), ..terms };
+    let view = |from: StandIn| Session::view_key(&p, true, with(from));
+    let full = |from: StandIn| Session::full_view_key(&p, with(from));
+    let loupe_job = loupe(&mut lib.s, id);
+    let build = crate::cmd::previews::jobs_for(&mut lib.s, id, None);
+    let one_to_one = build.iter().find_map(|j| j.view_cache.clone()).expect("a 1:1 build keeps a view");
+    let tile = face(&mut lib.s, id);
+    assert_eq!(tile.level, media::SourceLevel::Preview, "a tile above the thumbnail level has the term in its key");
+    let tile = tile.cache.clone().expect("a tile is cached");
+    let loupe_cache = loupe_job.view_cache.clone().expect("the loupe keeps a view");
+    // (a tile's maker is its own: the one `variant_kept` makes, for the settings and edge of the job)
+    let tile_job = face(&mut lib.s, id);
+    let tile_with = |from: StandIn| {
+        let t = KeyTerms { stand_in: from.term(), ..lib.s.media.key_terms(&p, &tile_job.settings).at(tile_job.level) };
+        Session::variant_kept(&p, &tile_job.settings, tile_job.request.max_w, t, Some(tile_job.level)).predicted()
+    };
+    type KeyOf<'a> = &'a dyn Fn(StandIn) -> Hash128;
+    let jobs: [(&str, &media::JobCache, KeyOf); 3] =
+        [("the loupe's view", &loupe_cache, &view), ("the 1:1 preview", &one_to_one, &full), ("a tile", &tile, &tile_with)];
+    for (what, cache, key_of) in jobs {
+        assert_eq!(cache.asked(), key_of(StandIn::SyncThumb), "{what}: asks under the expected stand-in's key");
+        for from in [StandIn::Own, StandIn::SyncThumb, StandIn::SmartPreview] {
+            assert_eq!(cache.under(Some(from)), key_of(from), "{what}: kept under the key of {from:?}");
+        }
+        assert_eq!(cache.under(None), cache.asked(), "{what}: not knowing what backed it is the key asked");
+        assert_ne!(cache.under(Some(StandIn::Own)), cache.under(Some(StandIn::SmartPreview)), "{what}: the files differ");
+    }
+}
+
+/// What an executor that decodes nothing but the file's own original (the browser build's render worker) keeps its
+/// picture under: the key the maker makes for the original, which is the key asked under for a job that expects the file
+/// (the only job the browser build makes: no stand-in is ever expected there), so the worker's write and a later lookup
+/// agree. A job built on a stand-in, as the desktop makes them, is kept for the original under another key than it asked
+/// under, which is why the worker takes the maker's key and not the asked one.
+#[test]
+fn the_original_is_kept_under_the_key_a_job_expecting_the_original_asks_under() {
+    let mut lib = Synced::new("worker");
+    let id = lib.id;
+    let written = |job: &media::RenderJob| job.kept_for_original().map(|(_, key)| key);
+    let asked = |job: &media::RenderJob| job.cache.as_ref().map(media::JobCache::asked);
+    // nothing stands in: every job expects the file, and the worker writes where the lookup looks
+    let own = (*lib.s.develop_of(id).unwrap()).clone();
+    for (what, job) in [
+        ("grid thumbnail", lib.s.thumb_job(id, 256).unwrap()),
+        ("variant tile", lib.s.variant_job(id, &own, 128).unwrap()),
+        ("face tile", face(&mut lib.s, id)),
+    ] {
+        assert!(asked(&job).is_some(), "{what} is cached");
+        assert_eq!(written(&job), asked(&job), "{what}: the key of the original is the key asked");
+    }
+    // a thumbnail stands in: the tile (above the thumbnail level) expects it, and the original's picture is not under the
+    // key it asks
+    lib.thumbnail_arrives();
+    let tile = face(&mut lib.s, id);
+    assert_ne!(written(&tile), asked(&tile), "a tile built on the thumbnail is not kept for the original under its key");
+    // and it is the key a tile built when the original is there asks under
+    lib.original_returns();
+    let back = face(&mut lib.s, id);
+    assert_eq!(written(&back), asked(&back));
+    assert_eq!(written(&tile), asked(&back), "the original's tile is under one key, whichever job it was asked by");
 }

@@ -420,7 +420,7 @@ fn a_file_source_built_from_a_photo_carries_that_photos_content_key() {
         // and a job's own source says the same as the key the job is accepted by
         for (name, job) in [("render_job", s.render_job(id, 64, 64, false, true)), ("thumb_job", s.thumb_job(id, 256))] {
             let job = job.expect(name);
-            assert_eq!(job.source_key, Some(want), "reloaded {reloaded}: {name}");
+            assert_eq!(job.source_key(), Some(want), "reloaded {reloaded}: {name}");
             carried(name, job.source);
         }
     }
@@ -447,8 +447,9 @@ fn a_reload_changes_the_content_a_new_file_source_carries() {
 
 /// An import candidate's thumbnail decodes under the content of the file as scanned (its path and size), so a file
 /// replaced under its path by one of another size is never decoded from the old file's still-held decode. A candidate has
-/// no catalog photo, so its job has no key to accept a result by (`source_key` is `None`), but its reference does name
-/// the file's content.
+/// no catalog photo, but its reference names the file's content, and that is the key of its job
+/// ([`media::RenderJob::source_key`]): a result of it is held to a catalog photo that is not there, so the session does
+/// not keep its decoded source under the candidate's made-up id (the job used to say `None`, which accepted it).
 #[test]
 fn an_import_candidates_thumbnail_decodes_under_the_file_as_scanned() {
     let mut s = Session::new();
@@ -463,12 +464,54 @@ fn an_import_candidates_thumbnail_decodes_under_the_file_as_scanned() {
     };
     let content = |s: &mut Session, size: u64| {
         let job = s.candidate_thumb_job(&candidate(size), 192, 0).expect("a thumbnail job").small.expect("a render job");
-        assert_eq!(job.source_key, None, "no catalog photo to accept it by");
-        match job.source {
-            SourceRef::File { content, .. } => content,
+        let content = match &job.source {
+            SourceRef::File { content, .. } => *content,
             _ => panic!("a file source"),
-        }
+        };
+        assert_eq!(job.source_key(), Some(content), "the job is for the content its reference names");
+        let result = media::RenderResult {
+            request_id: 0,
+            source_key: job.source_key(),
+            photo: job.photo,
+            level: job.level,
+            key: job.key,
+            rendered: Err(String::new()),
+            gpu_fallback: None,
+            loaded: Some(media::DecodedSource::new(std::sync::Arc::new(lcc_raster::Rgb32f::new(4, 4)), None)),
+            quick: None,
+            display: None,
+            hdr_texels: None,
+            frame: None,
+            placement: None,
+        };
+        s.accept(&result);
+        assert!(!s.media.has_source(job.photo, job.level), "no catalog photo to keep a decode for");
+        content
     };
     assert_eq!(content(&mut s, 1000), content(&mut s, 1000), "the same file, the same content");
     assert_ne!(content(&mut s, 1000), content(&mut s, 1001), "a file of another size is other content");
+}
+
+/// A job's key is the content its file source names, whatever the job was made with: a source set on it afterwards
+/// (a job built for one photo and pointed at the file of the same photo's other level, a worker's rebuilt reference)
+/// decides it, so the key a result is accepted by and the key a shared decode is found by cannot differ from the file
+/// that is actually decoded. A source with no file (a decoded one, a proxy) leaves the content the job was made with.
+#[test]
+fn a_jobs_key_follows_the_file_its_source_is_replaced_by() {
+    let (mut s, probe) = probe_session();
+    let id = probe.id;
+    let made_with = media::photo_source_key(&(**s.catalog.photo(id).unwrap()).clone());
+    let mut job = s.render_job(id, 64, 64, false, true).unwrap();
+    assert_eq!(job.source_key(), Some(made_with));
+    let other = lcc_preview::Hash128(made_with.0 ^ 1);
+    match &mut job.source {
+        SourceRef::File { content, .. } => *content = other,
+        _ => panic!("a file source"),
+    }
+    assert_eq!(job.source_key(), Some(other), "the replaced reference decides, there is no second copy to disagree");
+    let loaded = media::DecodedSource::new(std::sync::Arc::new(lcc_raster::Rgb32f::new(2, 2)), None);
+    job.source = SourceRef::Loaded(Box::new(loaded));
+    assert_eq!(job.source_key(), Some(made_with), "a source with no file takes the content the job was made for");
+    job.content = None;
+    assert_eq!(job.source_key(), None, "a job of no photo");
 }

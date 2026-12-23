@@ -4744,7 +4744,7 @@ impl PreparedExport {
                 if matches!(job.source, SourceRef::Loaded(_)) {
                     continue;
                 }
-                let shared = match done.iter().find(|(l, k, _)| *l == job.level && *k == job.source_key) {
+                let shared = match done.iter().find(|(l, k, _)| *l == job.level && *k == job.source_key()) {
                     Some((_, _, d)) => d.clone(),
                     None => {
                         if stop() {
@@ -4757,7 +4757,7 @@ impl PreparedExport {
                         let d = crate::guard::catch(&what, || job.source.load_source()).and_then(|r| r).ok();
                         drop(held);
                         decodes += usize::from(d.is_some());
-                        done.push((job.level, job.source_key, d.clone()));
+                        done.push((job.level, job.source_key(), d.clone()));
                         d
                     }
                 };

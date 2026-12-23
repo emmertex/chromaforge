@@ -137,12 +137,12 @@ fn a_photos_kept_keys_do_not_depend_on_what_a_launch_has_counted() {
         let p = photo(s, a);
         let terms = s.view_terms(&p);
         (
-            s.loupe_job(a, 800, 600, true).unwrap().view_cache.unwrap().1,
-            s.loupe_job(a, 800, 600, false).unwrap().view_cache.unwrap().1,
+            s.loupe_job(a, 800, 600, true).unwrap().view_cache.unwrap().asked(),
+            s.loupe_job(a, 800, 600, false).unwrap().view_cache.unwrap().asked(),
             Session::full_view_key(&p, terms),
-            s.variant_job(a, &own, 128).unwrap().cache.unwrap().1,
-            s.face_job(a, lcc_geom::Rect { x0: 0.3, y0: 0.3, x1: 0.5, y1: 0.5 }, 128).unwrap().cache.unwrap().1,
-            s.thumb_job(a, 256).unwrap().cache.unwrap().1,
+            s.variant_job(a, &own, 128).unwrap().cache.unwrap().asked(),
+            s.face_job(a, lcc_geom::Rect { x0: 0.3, y0: 0.3, x1: 0.5, y1: 0.5 }, 128).unwrap().cache.unwrap().asked(),
+            s.thumb_job(a, 256).unwrap().cache.unwrap().asked(),
         )
     };
     assert_eq!(kept(&mut s1), kept(&mut s2), "the same state, the same keys, whatever each launch counted");
@@ -318,14 +318,14 @@ fn two_photos_with_the_same_settings_and_size_have_different_keys() {
     assert_ne!(pa.key, pb.key, "hover preview");
     let (va, vb) = (s.variant_job(a, &same, 128).unwrap(), s.variant_job(b, &same, 128).unwrap());
     assert_ne!(va.key, vb.key, "variant tile");
-    assert_ne!(va.cache.as_ref().unwrap().1, vb.cache.as_ref().unwrap().1, "variant tile (cache)");
+    assert_ne!(va.cache.as_ref().unwrap().asked(), vb.cache.as_ref().unwrap().asked(), "variant tile (cache)");
     let (la, lb) = (s.loupe_job(a, 800, 600, true).unwrap(), s.loupe_job(b, 800, 600, true).unwrap());
-    assert_ne!(la.view_cache.as_ref().unwrap().1, lb.view_cache.as_ref().unwrap().1, "kept view");
+    assert_ne!(la.view_cache.as_ref().unwrap().asked(), lb.view_cache.as_ref().unwrap().asked(), "kept view");
     let (ta, tb) = (s.thumb_job(a, 256).unwrap(), s.thumb_job(b, 256).unwrap());
-    assert_ne!(ta.cache.as_ref().unwrap().1, tb.cache.as_ref().unwrap().1, "grid thumbnail");
+    assert_ne!(ta.cache.as_ref().unwrap().asked(), tb.cache.as_ref().unwrap().asked(), "grid thumbnail");
     let face = lcc_geom::Rect { x0: 0.3, y0: 0.3, x1: 0.5, y1: 0.5 };
     let (fa, fb) = (s.face_job(a, face, 128).unwrap(), s.face_job(b, face, 128).unwrap());
-    assert_ne!(fa.cache.as_ref().unwrap().1, fb.cache.as_ref().unwrap().1, "face tile");
+    assert_ne!(fa.cache.as_ref().unwrap().asked(), fb.cache.as_ref().unwrap().asked(), "face tile");
     let (qa, qb) = (s.quick_view_job(a, 800, true).unwrap(), s.quick_view_job(b, 800, true).unwrap());
     assert_ne!(qa.key, qb.key, "quick view");
     let (xa, xb) = (photo(&s, a), photo(&s, b));
@@ -367,8 +367,12 @@ fn two_photos_with_identical_pixels_and_settings_are_told_apart_by_their_id() {
     assert_eq!(qm.key, s.quick_view_job(master, 800, true).unwrap().key);
     // what is addressed by pixels and settings is one picture: the copy of a photo is not rendered again for the cache's sake
     let (vm, vc) = (s.loupe_job(master, 800, 600, true).unwrap(), s.loupe_job(copy, 800, 600, true).unwrap());
-    assert_eq!(vm.view_cache.as_ref().unwrap().1, vc.view_cache.as_ref().unwrap().1, "kept view");
-    assert_eq!(s.variant_job(master, &own, 128).unwrap().cache.unwrap().1, s.variant_job(copy, &own, 128).unwrap().cache.unwrap().1, "variant tile");
+    assert_eq!(vm.view_cache.as_ref().unwrap().asked(), vc.view_cache.as_ref().unwrap().asked(), "kept view");
+    assert_eq!(
+        s.variant_job(master, &own, 128).unwrap().cache.unwrap().asked(),
+        s.variant_job(copy, &own, 128).unwrap().cache.unwrap().asked(),
+        "variant tile"
+    );
 }
 
 /// A hover preview of the photo's own settings is the photo's render under another name: it takes the key the render
@@ -405,11 +409,11 @@ fn a_denoised_picture_changes_every_kind_of_key() {
         (
             s.render_job(id, 800, 600, false, true).unwrap().key,
             s.preview_job(id, 800, 600, true, &own).unwrap().key,
-            s.variant_job(id, &own, 128).unwrap().cache.unwrap().1,
-            s.face_job(id, lcc_geom::Rect { x0: 0.3, y0: 0.3, x1: 0.5, y1: 0.5 }, 128).unwrap().cache.unwrap().1,
-            s.loupe_job(id, 800, 600, true).unwrap().view_cache.unwrap().1,
+            s.variant_job(id, &own, 128).unwrap().cache.unwrap().asked(),
+            s.face_job(id, lcc_geom::Rect { x0: 0.3, y0: 0.3, x1: 0.5, y1: 0.5 }, 128).unwrap().cache.unwrap().asked(),
+            s.loupe_job(id, 800, 600, true).unwrap().view_cache.unwrap().asked(),
             Session::full_view_key(&p, terms),
-            s.thumb_job(id, 256).unwrap().cache.unwrap().1,
+            s.thumb_job(id, 256).unwrap().cache.unwrap().asked(),
             s.quick_view_job(id, 800, true).unwrap().key,
         )
     };
@@ -463,11 +467,11 @@ fn an_arrived_file_moves_the_slot_keys_and_no_key_kept_on_disk() {
         (
             s.render_job(a, 800, 600, false, true).unwrap().key,
             s.preview_job(a, 800, 600, true, &own).unwrap().key,
-            s.loupe_job(a, 800, 600, true).unwrap().view_cache.unwrap().1,
+            s.loupe_job(a, 800, 600, true).unwrap().view_cache.unwrap().asked(),
             Session::full_view_key(&p, s.view_terms(&p)),
-            (variant.key, variant.cache.unwrap().1),
-            (face.key, face.cache.unwrap().1),
-            s.thumb_job(a, 256).unwrap().cache.unwrap().1,
+            (variant.key, variant.cache.unwrap().asked()),
+            (face.key, face.cache.unwrap().asked()),
+            s.thumb_job(a, 256).unwrap().cache.unwrap().asked(),
         )
     };
     assert_eq!(s.face_job(a, face_rect, 128).unwrap().level, SourceLevel::Preview, "the face tile reads the preview level");

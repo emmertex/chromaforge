@@ -84,7 +84,7 @@ impl WireJob {
         };
         WireJob {
             cache_generation: job.cache_generation,
-            source_identity: job.source_key.map(|key| key.to_string()),
+            source_identity: job.source_key().map(|key| key.to_string()),
             level: job.level,
             origin: job.origin.clone(),
             max_edge,
@@ -104,7 +104,7 @@ impl WireJob {
             max_h: job.request.max_h,
             draft: job.request.quality == Quality::Draft,
             apply_crop: job.request.apply_crop,
-            thumb: job.cache.as_ref().map(|(_, k)| k.to_string()),
+            thumb: job.cache.as_ref().map(|c| c.asked().to_string()),
             thumb_cached,
             stages: job.stages.is_some().then(|| view.to_string()),
             overlay: job.request.overlay.to_parts(),

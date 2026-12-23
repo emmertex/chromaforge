@@ -98,9 +98,9 @@ fn thumbnail_is_the_graded_poster_and_a_new_poster_invalidates_it() {
     s.execute("edit.undo", &json!({})).unwrap();
 
     // a poster in the bright half: a new key, a new (brighter) thumbnail
-    let k0 = s.thumb_job(id, 256).unwrap().cache.unwrap().1;
+    let k0 = s.thumb_job(id, 256).unwrap().cache.unwrap().asked();
     s.commit("Set Poster Frame", Op::SetVideoPoster { id, time: Some(0.8) }).unwrap();
-    let k1 = s.thumb_job(id, 256).unwrap().cache.unwrap().1;
+    let k1 = s.thumb_job(id, 256).unwrap().cache.unwrap().asked();
     assert_ne!(k0, k1);
     let later = mean(&thumb(&mut s));
     assert!(later > base_mean + 20.0, "{base_mean} → {later}");
@@ -178,7 +178,7 @@ fn trimmed_clip_without_a_chosen_poster_shows_a_frame_inside_the_trim() {
     let id = import_one(&mut s, &clip);
     let thumb = |s: &mut Session| {
         let job = s.thumb_job(id, 256).unwrap();
-        let key = job.cache.clone().unwrap().1;
+        let key = job.cache.as_ref().unwrap().asked();
         let r = job.run();
         s.accept(&r);
         (key, mean(&r.rendered.unwrap().image))

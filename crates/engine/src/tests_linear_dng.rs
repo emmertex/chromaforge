@@ -288,7 +288,7 @@ fn only_the_files_the_rules_match_get_new_cache_keys() {
     let job = s.thumb_job(p.id, 256).unwrap();
     std::fs::write(dir.join("profiled.dng"), linear_dng(&SCENE, 1.0, 0.0, Some("Linear Test 1"))).unwrap();
     let other = s.thumb_job(p.id, 256).unwrap();
-    assert!(job.key != other.key && job.cache.unwrap().1 != other.cache.unwrap().1);
+    assert!(job.key != other.key && job.cache.unwrap().asked() != other.cache.unwrap().asked());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -127,15 +127,15 @@ impl Kept {
     }
 
     fn view(&self) -> Hash128 {
-        self.loupe.view_cache.as_ref().unwrap().1
+        self.loupe.view_cache.as_ref().unwrap().asked()
     }
 
     fn tile_key(&self) -> Hash128 {
-        self.tile.cache.as_ref().unwrap().1
+        self.tile.cache.as_ref().unwrap().asked()
     }
 
     fn thumb_key(&self) -> Hash128 {
-        self.thumb.cache.as_ref().unwrap().1
+        self.thumb.cache.as_ref().unwrap().asked()
     }
 
     /// The four kept keys, by name (the in-memory key is apart: it moves with every install).

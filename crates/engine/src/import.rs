@@ -3885,9 +3885,9 @@ impl Session {
             on_screen: false,
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            // (None: no catalog photo of this id to check a returned result against ([`Session::accept`]); the
-            // decode itself is named for the content the source reference carries, set from `p` above)
-            source_key: None,
+            // (None: no catalog photo of this id; the content the decode is named for, and a returned result is held
+            // to, is the one the source reference carries, set from `p` above: [`RenderJob::source_key`])
+            content: None,
             photo: id,
             level,
             source,
@@ -3899,7 +3899,6 @@ impl Session {
             cache: None,
             stages: None,
             view_cache: None,
-            kept_keys: Default::default(),
             display: None,
             preview_cut: None,
             display_fit: None,

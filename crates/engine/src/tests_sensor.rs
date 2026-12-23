@@ -814,7 +814,7 @@ fn a_body_map_changes_only_that_bodys_preview_keys() {
     }
     let keys = |s: &mut Session, id| {
         let p = s.catalog.photo(id).unwrap().clone();
-        let thumb = s.thumb_job(id, 256).unwrap().cache.unwrap().1;
+        let thumb = s.thumb_job(id, 256).unwrap().cache.unwrap().asked();
         let terms = s.view_terms(&p);
         (thumb, Session::full_view_key(&p, terms), Session::variant_key(&p, &p.develop, 128, terms))
     };

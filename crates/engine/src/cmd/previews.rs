@@ -296,11 +296,9 @@ pub(crate) fn jobs_for(s: &mut Session, id: lcc_catalog::PhotoId, edge: Option<u
     // a 1:1 preview is kept under its own key, to be discarded on its own
     if edge.is_none()
         && let Some(j) = view.as_mut()
-        && let Some((_, key)) = j.view_cache.as_mut()
+        && let Some(view) = j.view_cache.as_ref()
     {
-        let full = Session::full_view_kept(&p, s.view_terms(&p));
-        *key = full.predicted();
-        j.kept_keys.view = Some(full);
+        j.view_cache = Some(view.rekeyed(Session::full_view_kept(&p, s.view_terms(&p))));
     }
     // the larger render goes first: the one after it renders from the source it loaded (see
     // `run_photo`), which must not be smaller than what it needs
@@ -313,11 +311,11 @@ pub(crate) fn jobs_for(s: &mut Session, id: lcc_catalog::PhotoId, edge: Option<u
 pub(crate) fn already_built(jobs: &[RenderJob]) -> bool {
     !jobs.is_empty()
         && jobs.iter().all(|j| {
-            if let Some((cache, key)) = &j.view_cache {
+            if let Some(view) = &j.view_cache {
                 let want = j.request.max_w.max(j.request.max_h) as f64;
-                cache.dims(*key).is_some_and(|(w, h)| w.max(h) as f64 >= want * 0.99)
-            } else if let Some((cache, key)) = &j.cache {
-                cache.dims(*key).is_some()
+                view.cache().dims(view.asked()).is_some_and(|(w, h)| w.max(h) as f64 >= want * 0.99)
+            } else if let Some(thumb) = &j.cache {
+                thumb.cache().dims(thumb.asked()).is_some()
             } else {
                 false
             }
@@ -356,7 +354,7 @@ pub struct Building((usize, u64));
 impl Building {
     /// `id` of `jobs` (the cache their results go to tells sessions apart).
     fn take(id: u64, jobs: &[RenderJob]) -> Option<Building> {
-        let cache = jobs.iter().find_map(|j| j.view_cache.as_ref().or(j.cache.as_ref())).map_or(0, |(c, _)| Arc::as_ptr(c) as usize);
+        let cache = jobs.iter().find_map(|j| j.view_cache.as_ref().or(j.cache.as_ref())).map_or(0, |c| Arc::as_ptr(c.cache()) as usize);
         let id = (cache, id);
         let mut b = BUILDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if b.contains(&id) {
@@ -431,7 +429,7 @@ fn run_photo_jobs(jobs: Vec<RenderJob>) -> bool {
         // smaller cached view.)
         // (under the key of what backs the render: the source it was given, which a stand-in may be)
         let stand_in = j.loaded_stand_in();
-        let keep = j.view_key_for(stand_in).zip(j.view_cache.take()).map(|(key, (cache, _))| ((cache, key), j.cache_generation));
+        let keep = j.view_key_for(stand_in).zip(j.view_cache.take()).map(|(key, view)| ((view.cache().clone(), key), j.cache_generation));
         // (and the photo's latest view / thumbnail, on disk before the photo counts as built: the
         // picture an edited photo shows once its settings change again)
         let latest = j.latest.take();

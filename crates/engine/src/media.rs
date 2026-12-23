@@ -677,6 +677,15 @@ impl SourceRef {
         }
     }
 
+    /// The content a file reference names ([`SourceRef::File::content`]); `None` for every other kind, which has no file
+    /// to name a decode for.
+    pub fn content(&self) -> Option<Hash128> {
+        match self {
+            SourceRef::File { content, .. } => Some(*content),
+            _ => None,
+        }
+    }
+
     /// The picture of [`Self::load_source`].
     pub fn load(&self) -> Result<Arc<Rgb32f>, String> {
         self.load_source().map(|s| s.image)
@@ -1625,8 +1634,10 @@ pub struct RenderJob {
     /// Assigned by a frontend to distinguish late completions, even for an identical render key.
     pub request_id: u64,
     pub cache_generation: u64,
-    /// Content identity for validating a decoded source returned after a reload.
-    pub source_key: Option<Hash128>,
+    /// The content of the photo this job is for, when its [`Self::source`] names none (a decoded source, a proxy, a
+    /// scene, a clip): [`Self::source_key`] is what everything reads, and a file's own reference decides it, so the two
+    /// never name different contents. `None` for a job of no catalog photo.
+    pub content: Option<Hash128>,
     pub photo: PhotoId,
     pub level: SourceLevel,
     pub source: SourceRef,
@@ -1639,16 +1650,13 @@ pub struct RenderJob {
     /// Identifies the result for caching: hash of settings + request.
     pub key: u64,
     /// Rendered-thumbnail cache and this job's key in it: the one it asks under. What it keeps is kept under the key of
-    /// what actually backed the render ([`Self::kept_keys`]).
-    pub cache: Option<(Arc<PreviewCache>, Hash128)>,
+    /// what actually backed the render ([`JobCache::under`]).
+    pub cache: Option<JobCache>,
     /// Intermediate results of this view's previous renders (set by the frontend for the loupe):
     /// slider drags then only redo the stages the changed setting feeds.
     pub stages: Option<Arc<StageCache>>,
     /// Keep a full-quality result here as the photo's view preview ([`crate::Session::loupe_job`]).
-    pub view_cache: Option<(Arc<PreviewCache>, Hash128)>,
-    /// How [`Self::cache`]'s and [`Self::view_cache`]'s keys are made from the stand-in that backs the render, which is
-    /// known only when the source is decoded ([`Self::cache_key_for`], [`Self::view_key_for`]).
-    pub kept_keys: KeptKeys,
+    pub view_cache: Option<JobCache>,
     /// Keep a full-quality result also as the photo's latest picture of its kind, whatever its
     /// settings ([`PreviewCache::put_latest_with`]; the alias, [`latest_view_key`] or
     /// [`latest_thumb_key`]): what an edited photo shows while the render for its current settings
@@ -1832,11 +1840,11 @@ impl RenderJob {
     /// result's (the size a render would have had before a display fit, as a render's histogram is;
     /// as in OneSlips' `cached_view_with_histogram`).
     fn cached_view_parts(&self) -> Option<(Rgba8, Arc<Rgba8>)> {
-        let (cache, key) = self.view_cache.as_ref()?;
+        let view = self.view_cache.as_ref()?;
         if !self.cached_view_allowed() {
             return None;
         }
-        let img = cache.get_at(self.cache_generation, *key)?;
+        let img = view.cache().get_at(self.cache_generation, view.asked())?;
         // the loupe at rest asks for at least the preview level (2560 px) and shrinks the result to
         // the drawn size ([`Self::display_fit`]): a cached view as big as the drawn size serves it (a
         // 2048 px built preview for a ~1 300 px canvas), as in OneSlips (PERF-PREVIEW-REUSE). Measured
@@ -1849,14 +1857,30 @@ impl RenderJob {
     /// the one it asked under). The key of the stand-in's own picture, not the one a lookup built since the better file
     /// arrived asks under, so a render that was running while it arrived leaves nothing a later one is served.
     pub fn cache_key_for(&self, stand_in: Option<StandIn>) -> Option<Hash128> {
-        let (_, asked) = self.cache.as_ref()?;
-        Some(kept_under(self.kept_keys.cache.as_ref(), *asked, stand_in))
+        Some(self.cache.as_ref()?.under(stand_in))
+    }
+
+    /// The cache and key a render made from the photo's own file keeps its picture under ([`StandIn::Own`]): for an
+    /// executor that decodes nothing else (a web worker decodes the original it was sent; a face tile is cut from the
+    /// camera's preview of the file). The key is the maker's, not the one asked under: they agree when the job expects
+    /// the file ([`MediaCache::predicted_stand_in`] is [`StandIn::Own`], always in the browser build) and differ for a job
+    /// built on a stand-in, whose picture is not the file's.
+    pub fn kept_for_original(&self) -> Option<(Arc<PreviewCache>, Hash128)> {
+        let c = self.cache.as_ref()?;
+        Some((c.cache.clone(), c.under(Some(StandIn::Own))))
     }
 
     /// [`Self::cache_key_for`] for [`Self::view_cache`].
     pub fn view_key_for(&self, stand_in: Option<StandIn>) -> Option<Hash128> {
-        let (_, asked) = self.view_cache.as_ref()?;
-        Some(kept_under(self.kept_keys.view.as_ref(), *asked, stand_in))
+        Some(self.view_cache.as_ref()?.under(stand_in))
+    }
+
+    /// Content identity for validating a decoded source returned after a reload, and for sharing one decode among jobs
+    /// of the same file ([`crate::export::PreparedExport`]): what the file this job decodes says it is the file of
+    /// ([`SourceRef::content`], so a source replaced after the job was made is not contradicted by a second copy), else
+    /// [`Self::content`].
+    pub fn source_key(&self) -> Option<Hash128> {
+        self.source.content().or(self.content)
     }
 
     /// What the source this job holds decoded is backed by; `None` for one not decoded yet.
@@ -1887,11 +1911,12 @@ impl RenderJob {
     /// The frontend runs such a job on a worker of the fast lane, so it never waits behind raw
     /// decodes that hold every other worker for seconds.
     pub fn cached_view_ready(&self) -> bool {
-        let Some((cache, key)) = self.view_cache.as_ref() else { return false };
+        let Some(view) = self.view_cache.as_ref() else { return false };
+        let (cache, key) = (view.cache(), view.asked());
         if !self.cached_view_allowed() || cache.generation() != self.cache_generation {
             return false;
         }
-        let dims = cache.get_in_memory(*key).map(|i| (i.width, i.height)).or_else(|| cache.disk()?.dims(*key));
+        let dims = cache.get_in_memory(key).map(|i| (i.width, i.height)).or_else(|| cache.disk()?.dims(key));
         let (w, h) = self.cached_view_size();
         dims.is_some_and(|(iw, ih)| cached_fits(iw, ih, w, h))
     }
@@ -2041,7 +2066,7 @@ impl RenderJob {
     fn failed(&self, e: String) -> RenderResult {
         RenderResult {
             request_id: self.request_id,
-            source_key: self.source_key,
+            source_key: self.source_key(),
             placement: self.placement,
             photo: self.photo,
             level: self.level,
@@ -2074,7 +2099,7 @@ impl RenderJob {
             let histogram = Histogram::of_srgb8(&full);
             return RenderResult {
                 request_id: self.request_id,
-                source_key: self.source_key,
+                source_key: self.source_key(),
                 placement: self.placement,
                 photo: self.photo,
                 level: self.level,
@@ -2090,9 +2115,10 @@ impl RenderJob {
         }
         // (a thumbnail of these settings stored at a larger size serves a cell that needs less: fitted down;
         // a face tile likewise reuses a larger cached tile of the same face instead of re-rendering)
-        let stored = self.cache.as_ref().and_then(|(cache, key)| {
-            if let Some(img) = cache.get_at(self.cache_generation, *key) {
-                return Some((*key, img, None));
+        let stored = self.cache.as_ref().and_then(|jc| {
+            let (cache, key) = (jc.cache(), jc.asked());
+            if let Some(img) = cache.get_at(self.cache_generation, key) {
+                return Some((key, img, None));
             }
             if let Some(kept) = self.kept.as_ref().filter(|k| k.serve_larger)
                 && let Some((real, img)) = kept.larger_keys().find_map(|k| cache.get_at(self.cache_generation, k).map(|img| (k, img)))
@@ -2118,7 +2144,7 @@ impl RenderJob {
             let histogram = Histogram::of_srgb8(&image);
             return RenderResult {
                 request_id: self.request_id,
-                source_key: self.source_key,
+                source_key: self.source_key(),
                 placement: self.placement,
                 photo: self.photo,
                 level: self.level,
@@ -2136,15 +2162,13 @@ impl RenderJob {
         // (the sensor data is never read for it), else rendered from `source` below
         if let Some(image) = self.preview_cut.as_ref().and_then(|c| c.cut()) {
             // (cut from the photo's own file: the cut is made only of an original not known to be missing)
-            if let Some((cache, _)) = &self.cache
-                && let Some(key) = self.cache_key_for(Some(StandIn::Own))
-            {
+            if let Some((cache, key)) = self.kept_for_original() {
                 cache.put_at(self.cache_generation, key, Arc::new(image.clone()));
             }
             let histogram = Histogram::of_srgb8(&image);
             return RenderResult {
                 request_id: self.request_id,
-                source_key: self.source_key,
+                source_key: self.source_key(),
                 placement: self.placement,
                 photo: self.photo,
                 level: self.level,
@@ -2178,6 +2202,7 @@ impl RenderJob {
             Ok(source) => {
                 // what backed this render (the photo's file, or the smart preview or thumbnail that stood in for it)
                 let stand_in = source.stand_in;
+                let source_key = self.source_key();
                 let (cache_key, view_key) = (self.cache_key_for(Some(stand_in)), self.view_key_for(Some(stand_in)));
                 // the plain picture, or (Denoise amount above 0 and a denoised picture cached) the mix the amount asks for
                 let src = &source.image_for(self.settings.denoise_amount());
@@ -2216,7 +2241,7 @@ impl RenderJob {
                 if let Err(e) = lcc_pipeline::check_brush_budget(src, &info, &self.settings, &self.request) {
                     return RenderResult {
                         request_id: self.request_id,
-                        source_key: self.source_key,
+                        source_key,
                         placement: self.placement,
                         photo: self.photo,
                         level: self.level,
@@ -2262,7 +2287,7 @@ impl RenderJob {
                             Some(OnScreen::Frame(frame, histogram)) => {
                                 return RenderResult {
                                     request_id: self.request_id,
-                                    source_key: self.source_key,
+                                    source_key,
                                     placement: self.placement,
                                     photo: self.photo,
                                     level: self.level,
@@ -2326,7 +2351,7 @@ impl RenderJob {
                 let meta = placement_bytes(self.placement.as_ref());
                 // (kept under what actually backed this render, not what the job expected when it was made: the
                 // better file may have come since)
-                if let Some((cache, _)) = &self.cache
+                if let Some(cache) = self.cache.as_ref().map(JobCache::cache)
                     && let Some(key) = cache_key
                 {
                     let img = Arc::new(rendered.image.clone());
@@ -2338,7 +2363,7 @@ impl RenderJob {
                         latest.put_latest_with(self.cache_generation, *alias, key, img, false, meta.as_deref());
                     }
                 }
-                if let Some((cache, _)) = &self.view_cache
+                if let Some(cache) = self.view_cache.as_ref().map(JobCache::cache)
                     && let Some(key) = view_key
                     && full_quality
                     && (display.is_none() || srgb.is_some())
@@ -2361,7 +2386,7 @@ impl RenderJob {
                 }
                 RenderResult {
                     request_id: self.request_id,
-                    source_key: self.source_key,
+                    source_key,
                     placement: self.placement,
                     photo: self.photo,
                     level: self.level,
@@ -2693,8 +2718,8 @@ impl QuickJob {
             return done(rendered(fitted(img.clone())), Some(QuickSource::Last), *have);
         }
         if let Some(job) = self.small.as_deref()
-            && let Some((cache, k)) = &job.cache
-            && let Some(img) = cache.get_at(job.cache_generation, *k)
+            && let Some(jc) = &job.cache
+            && let Some(img) = jc.cache().get_at(job.cache_generation, jc.asked())
         {
             return done(rendered(Arc::unwrap_or_clone(img)), Some(QuickSource::Small), want.or(job.placement));
         }
@@ -3139,15 +3164,6 @@ pub(crate) fn memory_key(
         ^ terms.fold()
 }
 
-/// The key a picture is kept under: `kept` made from `stand_in`, when the job's key `asked` is still the one `kept` makes
-/// (a job whose key was set without its maker, or changed since, is kept under the key it has: nothing is guessed).
-fn kept_under(kept: Option<&KeptKey>, asked: Hash128, stand_in: Option<StandIn>) -> Hash128 {
-    match (kept, stand_in) {
-        (Some(k), Some(stand_in)) if k.predicted() == asked => k.for_stand_in(stand_in),
-        _ => asked,
-    }
-}
-
 /// The in-memory key of a variant or face tile's slot: its kept key `ck` (which has the stable terms only) and the rest of
 /// the `terms`, so the view that shows it asks again when one of those moves.
 pub(crate) fn slot_key(ck: Hash128, terms: KeyTerms) -> u64 {
@@ -3206,11 +3222,13 @@ fn kept_prefix(p: &Photo, kind: &str, settings_hash: u64, shape: u64, profiles: 
 /// A grid thumbnail's cache key: the photo's pixels (`content_key`), its settings, the bucket, the renderer
 /// `version`, the camera profiles, the `sensor` maps ([`sensor_key`]), and its `salt` ([`KeyTerms::thumb_salt`]: the
 /// stable terms only, it is kept on disk).
+#[cfg(test)]
 pub(crate) fn thumb_key(content_key: &str, settings_hash: u64, bucket: usize, version: u64, sensor: u64, salt: u64) -> Hash128 {
     thumb_key_of(content_key, settings_hash, bucket, version, crate::camera_profiles::cache_key(), sensor, salt)
 }
 
 /// [`thumb_key`] with the camera `profiles` key given (as [`kept_key_of`]).
+#[cfg(test)]
 pub(crate) fn thumb_key_of(content_key: &str, settings_hash: u64, bucket: usize, version: u64, profiles: u64, sensor: u64, salt: u64) -> Hash128 {
     // (only a render that has a term has it in its key, so every other thumbnail stays valid)
     with_term(thumb_prefix(content_key, settings_hash, bucket, version, profiles, sensor), salt)
@@ -3221,6 +3239,17 @@ fn thumb_prefix(content_key: &str, settings_hash: u64, bucket: usize, version: u
     let mut k = Hasher128::new();
     k.str(content_key).u64(settings_hash).u64(bucket as u64).u64(version).u64(profiles).u64(sensor);
     k
+}
+
+/// The maker of a grid thumbnail's key: `terms` taken at source `level` ([`KeyTerms::at`]), for `bucket` and the renderer
+/// `version`. The one place a thumbnail's key is put together ([`Session::thumb_job`], [`KeptThumb`]'s lookups).
+fn thumb_kept(content_key: &str, settings_hash: u64, bucket: usize, version: u64, sensor: u64, terms: KeyTerms, level: SourceLevel) -> KeptKey {
+    KeptKey {
+        prefix: thumb_prefix(content_key, settings_hash, bucket, version, crate::camera_profiles::cache_key(), sensor),
+        terms,
+        level: Some(level),
+        end: KeptEnd::Thumb(level),
+    }
 }
 
 /// How a [`KeptKey`] ends: what is done with its terms once the prefix is hashed.
@@ -3278,13 +3307,47 @@ pub(crate) fn full_of_view(v: Hash128) -> Hash128 {
     Hasher128::new().u64(v.0 as u64).u64((v.0 >> 64) as u64).str("1:1").finish()
 }
 
-/// The kept keys of a [`RenderJob`] that depend on what backs its render: the one of [`RenderJob::cache`] and the one of
-/// [`RenderJob::view_cache`], each beside the key the job asks under. A key set on the job without its maker here is
-/// kept under the key it has ([`RenderJob::cache_key_for`]).
-#[derive(Clone, Debug, Default)]
-pub struct KeptKeys {
-    pub(crate) cache: Option<KeptKey>,
-    pub(crate) view: Option<KeptKey>,
+/// A cache a [`RenderJob`] reads and keeps pictures in, with the one [`KeptKey`] that makes every key it uses there: the
+/// key it asks under ([`Self::asked`], what [`MediaCache::predicted_stand_in`] expects to back the render) and the key it
+/// keeps what it made under ([`Self::under`], remade from what actually backed it). The two are made by the one maker
+/// and the key is not stored apart from it, so a job cannot ask under a key whose maker it lacks, and nothing can set one
+/// of them to another value.
+#[derive(Clone)]
+pub struct JobCache {
+    cache: Arc<PreviewCache>,
+    key: KeptKey,
+    asked: Hash128,
+}
+
+impl JobCache {
+    pub(crate) fn new(cache: Arc<PreviewCache>, key: KeptKey) -> Self {
+        let asked = key.predicted();
+        JobCache { cache, key, asked }
+    }
+
+    /// The same cache, with another maker of the key (a 1:1 preview is kept apart from the view).
+    pub(crate) fn rekeyed(&self, key: KeptKey) -> Self {
+        Self::new(self.cache.clone(), key)
+    }
+
+    pub fn cache(&self) -> &Arc<PreviewCache> {
+        &self.cache
+    }
+
+    /// The key a job looks for its picture under: the one its prediction makes.
+    pub fn asked(&self) -> Hash128 {
+        self.asked
+    }
+
+    /// The cache and [`Self::asked`] (where a lookup is made).
+    pub fn asking(&self) -> (Arc<PreviewCache>, Hash128) {
+        (self.cache.clone(), self.asked)
+    }
+
+    /// The key a picture is kept under when `stand_in` backed the render (`None`: not known, the one asked under).
+    pub fn under(&self, stand_in: Option<StandIn>) -> Hash128 {
+        stand_in.map_or(self.asked, |stand_in| self.key.for_stand_in(stand_in))
+    }
 }
 
 /// How many renderer versions back a missing photo's thumbnail is looked for ([`KeptThumb::picture`]).
@@ -3306,21 +3369,42 @@ pub struct KeptThumb {
     bucket: usize,
     version: u64,
     sensor: u64,
-    salt: u64,
+    /// The terms the job predicted and the source level they were taken at: with the fields above, what [`Self::kept_at`]
+    /// makes every thumbnail key of this photo from, the job's own included ([`KeptKey`], the one maker).
+    terms: KeyTerms,
+    level: SourceLevel,
     /// A thumbnail of this look stored at a larger size serves this job, fitted down ([`Self::larger_keys`]): a
     /// phone's ([`MediaCache::phone_thumbs`]). A computer renders each size.
     serve_larger: bool,
 }
 
 impl KeptThumb {
+    /// The salt of the keys this job asks under ([`KeyTerms::thumb_salt`]).
+    #[cfg(test)]
+    fn salt(&self) -> u64 {
+        self.terms.thumb_salt(self.level)
+    }
+
+    /// The maker of this photo's thumbnail key at `bucket`, as the renderer of `version` made it ([`thumb_kept`]).
+    fn kept_at(&self, bucket: usize, version: u64) -> KeptKey {
+        thumb_kept(&self.content_key, self.settings_hash, bucket, version, self.sensor, self.terms, self.level)
+    }
+
+    /// The keys a thumbnail of this photo at `bucket` made by the renderer of `version` may be under, the most likely
+    /// first: made from the photo's own file (what an original that was there made, and what an offline photo shows
+    /// while its original is away), and made from what this job expects to back it (a stand-in's, when it is offline
+    /// now). The two are one key for a photo whose original is there and for a thumbnail-level render.
+    fn keys_at(&self, bucket: usize, version: u64) -> impl Iterator<Item = Hash128> {
+        let kept = self.kept_at(bucket, version);
+        let (own, expected) = (kept.for_stand_in(StandIn::Own), kept.predicted());
+        std::iter::once(own).chain((expected != own).then_some(expected))
+    }
+
     /// The cache keys of this thumbnail (the same settings, version, camera profiles, sensor maps and source level)
     /// at the larger sizes, smallest first: each is this picture rendered larger, so one stored serves this job
     /// fitted down (a phone's cell that needs 384 px where a 512 px thumbnail was rendered before).
     fn larger_keys(&self) -> impl Iterator<Item = Hash128> + '_ {
-        THUMB_SIZES
-            .into_iter()
-            .filter(|b| *b > self.bucket)
-            .map(|b| thumb_key(&self.content_key, self.settings_hash, b, self.version, self.sensor, self.salt))
+        THUMB_SIZES.into_iter().filter(|b| *b > self.bucket).flat_map(|b| self.keys_at(b, self.version))
     }
 
     /// `img`, this job's thumbnail kept under `real` (just rendered, or shown from the cache), is also the photo's
@@ -3330,7 +3414,7 @@ impl KeptThumb {
     /// names its look and size. (The copy itself is looked for too: the disk cache may have let it go and kept the
     /// record.)
     fn keep(&self, real: Hash128, img: Arc<Rgba8>) {
-        let mut record = thumb_key(&self.content_key, self.settings_hash, 0, self.version, self.sensor, self.salt).0.to_le_bytes().to_vec();
+        let mut record = self.kept_at(0, self.version).predicted().0.to_le_bytes().to_vec();
         let look = record.clone();
         record.extend_from_slice(&(self.bucket as u64).to_le_bytes());
         let has = self.cache.latest_meta(self.alias);
@@ -3356,7 +3440,7 @@ impl KeptThumb {
         (0..=KEPT_VERSIONS)
             .filter_map(|back| self.version.checked_sub(back))
             .flat_map(|v| buckets.iter().map(move |b| (v, *b)))
-            .map(|(v, b)| thumb_key(&self.content_key, self.settings_hash, b, v, self.sensor, self.salt))
+            .flat_map(|(v, b)| self.keys_at(b, v))
             .flat_map(|k| [k, embedded_thumb_key(k)])
             .filter(|k| self.cache.has(*k))
             .find_map(|k| self.cache.get(k))
@@ -3596,27 +3680,22 @@ impl crate::Session {
         let key = memory_key(settings_hash, max_w, max_h, apply_crop, level, id, content, terms);
         let version = self.media.thumb_version;
         let sensor = sensor_key(&p);
-        let thumb_salt = terms.thumb_salt(level);
-        let cache_kept = thumb_bucket.map(|b| KeptKey {
-            prefix: thumb_prefix(&content_key, settings_hash, b, version, crate::camera_profiles::cache_key(), sensor),
-            terms,
-            level: Some(level),
-            end: KeptEnd::Thumb(level),
-        });
-        let cache = cache_kept.as_ref().map(|k| (self.media.rendered.clone(), k.predicted()));
+        let cache_kept = thumb_bucket.map(|b| thumb_kept(&content_key, settings_hash, b, version, sensor, terms, level));
+        let cache = cache_kept.map(|k| JobCache::new(self.media.rendered.clone(), k));
         // a thumbnail of the photo's own settings is its latest grid picture too, and the one its cell
         // keeps showing while the original is missing
-        let latest = cache.as_ref().filter(|_| !before).map(|(c, _)| (c.clone(), latest_thumb_key(&p)));
-        let kept = cache.as_ref().zip(thumb_bucket).filter(|_| !before && apply_crop).map(|((c, _), bucket)| KeptThumb {
-            cache: c.clone(),
-            generation: c.generation(),
+        let latest = cache.as_ref().filter(|_| !before).map(|c| (c.cache().clone(), latest_thumb_key(&p)));
+        let kept = cache.as_ref().zip(thumb_bucket).filter(|_| !before && apply_crop).map(|(c, bucket)| KeptThumb {
+            cache: c.cache().clone(),
+            generation: c.cache().generation(),
             alias: kept_thumb_key(&p),
             content_key: content_key.clone(),
             settings_hash,
             bucket,
             version,
             sensor,
-            salt: thumb_salt,
+            terms,
+            level,
             serve_larger: self.media.phone_thumbs,
         });
         let placement = (!before).then(|| self.placement_with(&p, &settings, apply_crop));
@@ -3625,7 +3704,7 @@ impl crate::Session {
             on_screen: false,
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            source_key: Some(source_key),
+            content: Some(source_key),
             photo: id,
             level,
             source,
@@ -3637,7 +3716,6 @@ impl crate::Session {
             cache,
             stages: None,
             view_cache: None,
-            kept_keys: KeptKeys { cache: cache_kept, view: None },
             latest,
             kept,
             placement,
@@ -3738,7 +3816,7 @@ impl crate::Session {
             on_screen: false,
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            source_key: Some(photo_source_key(&p)),
+            content: Some(photo_source_key(&p)),
             photo: id,
             level,
             source,
@@ -3748,10 +3826,9 @@ impl crate::Session {
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
             // (the picture is kept under `ck`, which has the stable terms only; the slot that shows it follows the rest too)
             key: slot_key(ck.predicted(), terms),
-            cache: Some((self.media.rendered.clone(), ck.predicted())),
+            cache: Some(JobCache::new(self.media.rendered.clone(), ck)),
             stages: None,
             view_cache: None,
-            kept_keys: KeptKeys { cache: Some(ck), view: None },
             display: None,
             preview_cut: None,
             display_fit: None,
@@ -3816,7 +3893,7 @@ impl crate::Session {
             on_screen: false,
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            source_key: Some(photo_source_key(&p)),
+            content: Some(photo_source_key(&p)),
             photo: id,
             level,
             source,
@@ -3826,10 +3903,9 @@ impl crate::Session {
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
             // (the picture is kept under `ck`, which has the stable terms only; the slot that shows it follows the rest too)
             key: slot_key(ck.predicted(), terms),
-            cache: Some((self.media.rendered.clone(), ck.predicted())),
+            cache: Some(JobCache::new(self.media.rendered.clone(), ck)),
             stages: None,
             view_cache: None,
-            kept_keys: KeptKeys { cache: Some(ck), view: None },
             display: None,
             preview_cut,
             display_fit: None,
@@ -3902,8 +3978,7 @@ impl crate::Session {
         let mut job = self.render_job(id, max_w, max_h, false, apply_crop)?;
         let p = self.rendered_photo_of(id)?;
         let view = Self::view_kept(&p, apply_crop, self.view_terms(&p), KeptEnd::Persisted);
-        job.view_cache = Some((self.media.rendered.clone(), view.predicted()));
-        job.kept_keys.view = Some(view);
+        job.view_cache = Some(JobCache::new(self.media.rendered.clone(), view));
         job.latest = Some((self.media.rendered.clone(), latest_view_key(&p, apply_crop)));
         Some(job)
     }
@@ -4150,7 +4225,7 @@ impl crate::Session {
         if !crate::import::looks_as_shot(&p) {
             let c = self.media.rendered.clone();
             let latest = vec![(c.clone(), latest_thumb_key(&p)), (c.clone(), latest_view_key(&p, true))];
-            let exact = job.cache.clone();
+            let exact = job.cache.as_ref().map(JobCache::asking);
             // not rendered with these settings yet: a fast draft with them from the camera JPEG (a
             // raw), after a latest picture that may stand in (one with another look may not); with
             // neither, its render is its first picture
@@ -4193,11 +4268,11 @@ impl crate::Session {
             request_id: 0,
             photo: job.photo,
             key: job.key,
-            cached: job.cache.clone().into_iter().collect(),
+            cached: job.cache.as_ref().map(JobCache::asking).into_iter().collect(),
             embedded: Some((path, l, edge)),
             // the camera JPEG is this thumbnail (an unedited raw): kept with the rendered ones, under
             // a key of its own, so the folder's next visit reads it from the thumbnail cache
-            embedded_cache: job.cache.as_ref().map(|(c, k)| (c.clone(), embedded_thumb_key(*k))),
+            embedded_cache: job.cache.as_ref().map(|c| (c.cache().clone(), embedded_thumb_key(c.asked()))),
             embedded_on_disk: true,
             small: Some(Box::new(job.clone())),
             latest: Vec::new(),
@@ -4853,7 +4928,7 @@ mod thumbnail_hash_tests {
                 .finish();
             let job = s.thumb_job(p.id, edge).unwrap();
             assert_eq!(job.key, expected);
-            assert_eq!(job.cache.unwrap().1, disk);
+            assert_eq!(job.cache.unwrap().asked(), disk);
         }
         s.catalog.apply(Op::SetRating { id: PhotoId(1), rating: 4 }).unwrap();
         s.thumb_job(PhotoId(1), 256).unwrap();
@@ -4878,7 +4953,7 @@ mod thumbnail_hash_tests {
         let keys = |s: &mut crate::Session| {
             let open = s.loupe_job(PhotoId(1), 800, 600, false).unwrap();
             let shut = s.loupe_job(PhotoId(1), 800, 600, true).unwrap();
-            (open.key, open.view_cache.unwrap().1, shut.key)
+            (open.key, open.view_cache.unwrap().asked(), shut.key)
         };
         let before = keys(&mut s);
         let mut edit = (*s.catalog.photo(PhotoId(1)).unwrap().develop).clone();
@@ -5187,7 +5262,7 @@ mod thumbnail_hash_tests {
                 ("face_job", s.face_job(id, face, 256)),
             ];
             for (name, job) in jobs {
-                assert_eq!(job.expect(name).source_key, Some(want), "reloaded {reloaded}: {name}");
+                assert_eq!(job.expect(name).source_key(), Some(want), "reloaded {reloaded}: {name}");
             }
             // the analysis picture's decode is the one a render of the same content holds
             let held = s.media.analysis_source_ref(&p).unwrap().load_source().unwrap();
@@ -5374,7 +5449,7 @@ mod thumbnail_hash_tests {
         s.media.file_loader = Some(Arc::new(|_, _, _| panic!("decoder bug")));
         let mut job = s.thumb_job(PhotoId(1), 256).unwrap();
         job.request_id = 42;
-        let (key, level, source_key) = (job.key, job.level, job.source_key);
+        let (key, level, source_key) = (job.key, job.level, job.source_key());
         let r = job.run();
         assert_eq!((r.request_id, r.photo, r.key, r.level, r.source_key), (42, PhotoId(1), key, level, source_key));
         assert_eq!(r.rendered.err().as_deref(), Some("the render failed unexpectedly: decoder bug"));
@@ -5746,7 +5821,7 @@ mod tests {
         // the photo's view preview keeps the render, not the drawn size (on the GPU the fit is
         // made there, and the full image read back too for it)
         let job = s.loupe_job(id, 1024, 1024, true).unwrap().with_display_fit(400, 400);
-        let (cache, key) = job.view_cache.clone().expect("a loupe job keeps the view preview");
+        let (cache, key) = job.view_cache.as_ref().expect("a loupe job keeps the view preview").asking();
         let shown = job.run().rendered.unwrap().image;
         assert_eq!(shown.width.max(shown.height), 400);
         let kept = cache.get_in_memory(key).expect("the view preview is cached");
@@ -5766,7 +5841,7 @@ mod tests {
         let mut s = crate::Session::with_demo();
         let id = s.active().unwrap();
         let built = s.loupe_job(id, 640, 640, true).unwrap();
-        let (cache, key) = built.view_cache.clone().expect("a loupe job keeps the view preview");
+        let (cache, key) = built.view_cache.as_ref().expect("a loupe job keeps the view preview").asking();
         let kept = built.run().rendered.unwrap().image;
         let t0 = std::time::Instant::now();
         while cache.get_in_memory(key).is_none() && t0.elapsed() < std::time::Duration::from_secs(10) {
@@ -5797,7 +5872,7 @@ mod tests {
         let monitor =
             Arc::new(crate::display::Display::from_bytes("p3.icc", &lcc_codecs::icc::write_named(lcc_codecs::NamedSpace::DisplayP3)).unwrap());
         let job = s.loupe_job(id, 1024, 1024, true).unwrap().with_display(Some(monitor.clone()));
-        let (cache, key) = job.view_cache.clone().expect("a loupe job keeps the view preview");
+        let (cache, key) = job.view_cache.as_ref().expect("a loupe job keeps the view preview").asking();
         let first = job.run();
         assert_eq!(first.display, Some(monitor.id()), "the first visit renders for the monitor");
         let t0 = std::time::Instant::now();
@@ -5826,7 +5901,7 @@ mod tests {
         let id = s.active().unwrap();
         let job = s.loupe_job(id, 1024, 1024, true).unwrap();
         assert!(!job.cached_view_ready(), "nothing kept yet");
-        let (cache, key) = job.view_cache.clone().expect("a loupe job keeps the view preview");
+        let (cache, key) = job.view_cache.as_ref().expect("a loupe job keeps the view preview").asking();
         let _ = job.run();
         let t0 = std::time::Instant::now();
         while cache.get_in_memory(key).is_none() && t0.elapsed() < std::time::Duration::from_secs(10) {
@@ -5847,7 +5922,7 @@ mod tests {
         let mut s = crate::Session::with_demo();
         let id = s.active().unwrap();
         let job = s.loupe_job(id, 1024, 1024, true).unwrap();
-        let (cache, key) = job.view_cache.clone().expect("a loupe job keeps the view preview");
+        let (cache, key) = job.view_cache.as_ref().expect("a loupe job keeps the view preview").asking();
         let plain = job.run().rendered.unwrap().image;
         let t0 = std::time::Instant::now();
         while cache.get_in_memory(key).is_none() && t0.elapsed() < std::time::Duration::from_secs(10) {
@@ -5946,7 +6021,7 @@ mod tests {
         let loaded_info = info.clone();
         job.source = SourceRef::File {
             path: "synthetic.arw".into(),
-            content: job.source_key.unwrap(),
+            content: job.source_key().unwrap(),
             max_edge: 64,
             loader: Some(Arc::new(move |_, _, _| {
                 let mut image = Rgb32f::new(64, 64);
@@ -5984,7 +6059,7 @@ mod tests {
         let mut job = s.render_job(id, 64, 64, false, true).unwrap();
         job.source = SourceRef::File {
             path: "synthetic.arw".into(),
-            content: job.source_key.unwrap(),
+            content: job.source_key().unwrap(),
             max_edge: 64,
             loader: Some(Arc::new(|_, _, _| Ok((Rgb32f::new(64, 64), SourceInfo::default())))),
             fallback: None,
@@ -6021,7 +6096,7 @@ mod tests {
         let mut job = s.render_job(id, 64, 64, false, true).unwrap();
         job.source = SourceRef::File {
             path: "synthetic-twin.arw".into(),
-            content: job.source_key.unwrap(),
+            content: job.source_key().unwrap(),
             max_edge: 64,
             loader: Some(Arc::new(|_, _, _| Ok((Rgb32f::new(64, 64), SourceInfo::default())))),
             fallback: None,
@@ -6071,7 +6146,6 @@ mod tests {
                 options: Default::default(),
                 reduced: None,
             };
-            job.source_key = Some(Hash128(content));
             job
         };
         let (a, same, changed) = (job(1), job(1), job(2));
@@ -6121,7 +6195,7 @@ mod tests {
         let (loaded_info, loaded_pixels) = (decoded.clone(), pixels.clone());
         job.source = SourceRef::File {
             path: "/photos/DSC00001.ARW".into(),
-            content: job.source_key.unwrap(),
+            content: job.source_key().unwrap(),
             max_edge: 64,
             loader: Some(Arc::new(move |_, _, _| Ok((loaded_pixels.clone(), loaded_info.clone())))),
             fallback: None,
@@ -6660,14 +6734,14 @@ mod tests {
         assert_ne!(ja.key, s.variant_job(id, &a, 256).unwrap().key, "and per size");
         assert_ne!(ja.key, s.thumb_job(id, 128).unwrap().key, "not the photo's own thumbnail");
         assert_eq!(ja.level, SourceLevel::Thumb);
-        let (cache, ck) = ja.cache.clone().unwrap();
+        let (cache, ck) = ja.cache.as_ref().unwrap().asking();
         assert!(cache.get(ck).is_none());
         let r = ja.run();
         s.accept(&r);
         let first = r.rendered.unwrap().image;
         assert!(first.width.max(first.height) <= 128);
         assert!(cache.get(ck).is_some(), "rendered variants are cached");
-        assert!(cache.get(jb.cache.as_ref().unwrap().1).is_none());
+        assert!(cache.get(jb.cache.as_ref().unwrap().asked()).is_none());
         // a second job for the same variant is served from the cache, pixel for pixel
         let again = s.variant_job(id, &a, 128).unwrap().run();
         assert!(again.loaded.is_none());
@@ -7164,7 +7238,8 @@ mod tests {
             bucket,
             version,
             sensor: 3,
-            salt: 9,
+            terms: KeyTerms { denoise: 9, ..Default::default() },
+            level: SourceLevel::Thumb,
             serve_larger: false,
         };
         (cache, kept)
@@ -7180,7 +7255,7 @@ mod tests {
             for bucket in THUMB_SIZES {
                 for back in 0..=12u64 {
                     let (cache, kept) = cache_and_kept(bucket, version);
-                    let key = thumb_key(&kept.content_key, kept.settings_hash, bucket, version - back, kept.sensor, kept.salt);
+                    let key = kept.kept_at(bucket, version - back).predicted();
                     cache.put(if embedded { embedded_thumb_key(key) } else { key }, Arc::new(Rgba8::new(7, 5)));
                     assert_eq!(kept.picture().is_some(), back <= 8, "bucket {bucket}, {back} versions back, camera JPEG {embedded}");
                 }
@@ -7188,17 +7263,17 @@ mod tests {
         }
         // another size of the same look serves too (this size first), at the edge of the window as well
         let (cache, kept) = cache_and_kept(256, version);
-        cache.put(thumb_key(&kept.content_key, kept.settings_hash, 512, version - 8, kept.sensor, kept.salt), Arc::new(Rgba8::new(512, 3)));
+        cache.put(kept.kept_at(512, version - 8).predicted(), Arc::new(Rgba8::new(512, 3)));
         assert_eq!(kept.picture().map(|i| i.width), Some(512));
-        cache.put(thumb_key(&kept.content_key, kept.settings_hash, 256, version - 8, kept.sensor, kept.salt), Arc::new(Rgba8::new(256, 3)));
+        cache.put(kept.kept_at(256, version - 8).predicted(), Arc::new(Rgba8::new(256, 3)));
         assert_eq!(kept.picture().map(|i| i.width), Some(256), "this size first");
         // a thumbnail of another look, photo, camera profile or sensor map is not this photo's
         for (what, key) in [
-            ("settings", thumb_key(&kept.content_key, 6, 256, version, kept.sensor, kept.salt)),
-            ("photo", thumb_key("other", kept.settings_hash, 256, version, kept.sensor, kept.salt)),
-            ("sensor", thumb_key(&kept.content_key, kept.settings_hash, 256, version, 4, kept.salt)),
+            ("settings", thumb_key(&kept.content_key, 6, 256, version, kept.sensor, kept.salt())),
+            ("photo", thumb_key("other", kept.settings_hash, 256, version, kept.sensor, kept.salt())),
+            ("sensor", thumb_key(&kept.content_key, kept.settings_hash, 256, version, 4, kept.salt())),
             ("salt", thumb_key(&kept.content_key, kept.settings_hash, 256, version, kept.sensor, 10)),
-            ("future version", thumb_key(&kept.content_key, kept.settings_hash, 256, version + 1, kept.sensor, kept.salt)),
+            ("future version", kept.kept_at(256, version + 1).predicted()),
         ] {
             let (cache, kept) = cache_and_kept(256, version);
             cache.put(key, Arc::new(Rgba8::new(7, 5)));
@@ -7206,7 +7281,7 @@ mod tests {
         }
         // the kept thumbnail itself wins over every older one
         let (cache, kept) = cache_and_kept(256, version);
-        cache.put(thumb_key(&kept.content_key, kept.settings_hash, 256, version, kept.sensor, kept.salt), Arc::new(Rgba8::new(1, 1)));
+        cache.put(kept.kept_at(256, version).predicted(), Arc::new(Rgba8::new(1, 1)));
         cache.put(Hash128(1), Arc::new(Rgba8::new(9, 9)));
         cache.put_latest(kept.generation, kept.alias, Hash128(1), Arc::new(Rgba8::new(9, 9)), false);
         assert_eq!(kept.picture().map(|i| i.width), Some(9));
@@ -7214,9 +7289,53 @@ mod tests {
         for v in 0..=KEPT_VERSIONS + 1 {
             let (cache, kept) = cache_and_kept(128, v);
             assert!(kept.picture().is_none(), "version {v}, nothing cached");
-            cache.put(thumb_key(&kept.content_key, kept.settings_hash, 128, 0, kept.sensor, kept.salt), Arc::new(Rgba8::new(2, 2)));
+            cache.put(kept.kept_at(128, 0).predicted(), Arc::new(Rgba8::new(2, 2)));
             assert_eq!(kept.picture().is_some(), v <= 8, "version {v}: the first version's thumbnail is {v} back");
         }
+    }
+
+    /// A thumbnail read from the preview source (a tight crop) has the stand-in in its key, and an offline photo expects a
+    /// stand-in's: the pictures its original made while it was there are under the key of the photo's own file, and are
+    /// found there, in the window of versions and at the other sizes too; so is a larger one that serves a phone's cell. A
+    /// picture of another stand-in than the one expected, or from a newer version, is not this photo's picture.
+    #[test]
+    fn an_offline_photos_thumbnail_at_the_preview_level_finds_the_pictures_its_original_made() {
+        let version = 100u64;
+        for expected in [StandIn::SyncThumb, StandIn::SmartPreview] {
+            let (cache, mut kept) = cache_and_kept(256, version);
+            kept.level = SourceLevel::Preview;
+            kept.terms = KeyTerms { stand_in: expected.term(), ..kept.terms };
+            kept.serve_larger = true;
+            let at = |bucket: usize, back: u64, from: StandIn| kept.kept_at(bucket, version - back).for_stand_in(from);
+            assert_ne!(at(256, 0, StandIn::Own), kept.kept_at(256, version).predicted(), "{expected:?}: the keys differ at this level");
+            assert!(kept.picture().is_none(), "{expected:?}: nothing kept");
+            let other = if expected == StandIn::SyncThumb { StandIn::SmartPreview } else { StandIn::SyncThumb };
+            cache.put(at(256, 0, other), Arc::new(Rgba8::new(3, 3)));
+            assert!(kept.picture().is_none(), "{expected:?}: the picture of another stand-in is not this photo's");
+            for back in [0, 5, 8] {
+                let (cache, mut kept) = cache_and_kept(256, version);
+                kept.level = SourceLevel::Preview;
+                kept.terms = KeyTerms { stand_in: expected.term(), ..kept.terms };
+                cache.put(kept.kept_at(256, version - back).for_stand_in(StandIn::Own), Arc::new(Rgba8::new(7, 5)));
+                assert!(kept.picture().is_some(), "{expected:?}: made by the original {back} versions back");
+                let (cache, mut kept) = cache_and_kept(256, version);
+                kept.level = SourceLevel::Preview;
+                kept.terms = KeyTerms { stand_in: expected.term(), ..kept.terms };
+                cache.put(kept.kept_at(256, version - back).predicted(), Arc::new(Rgba8::new(7, 5)));
+                assert!(kept.picture().is_some(), "{expected:?}: made by the stand-in expected, {back} versions back");
+            }
+            let larger: Vec<Hash128> = kept.larger_keys().collect();
+            for bucket in THUMB_SIZES.into_iter().filter(|b| *b > 256) {
+                for from in [StandIn::Own, expected] {
+                    assert!(larger.contains(&kept.kept_at(bucket, version).for_stand_in(from)), "{expected:?}: {bucket} px made from {from:?}");
+                }
+            }
+            assert!(!larger.contains(&at(256, 0, StandIn::Own)), "only the larger sizes");
+        }
+        // at the thumbnail level the term is not in a key: the two are one key, looked for once
+        let (_, kept) = cache_and_kept(256, version);
+        assert_eq!(kept.kept_at(256, version).for_stand_in(StandIn::Own), kept.kept_at(256, version).predicted());
+        assert_eq!(kept.keys_at(256, version).count(), 1);
     }
 
     /// What `keep` writes beside the kept thumbnail: the 16-byte look key and the 8-byte size, and when the kept thumbnail
@@ -7230,7 +7349,7 @@ mod tests {
             cache.put(k, img(w));
             (k, img(w))
         };
-        let look_of = |k: &KeptThumb| thumb_key(&k.content_key, k.settings_hash, 0, k.version, k.sensor, k.salt).0.to_le_bytes();
+        let look_of = |k: &KeptThumb| thumb_key(&k.content_key, k.settings_hash, 0, k.version, k.sensor, k.salt()).0.to_le_bytes();
         let (cache, at256) = cache_and_kept(256, 40);
         let shown = |cache: &Arc<PreviewCache>, k: &KeptThumb| cache.get_latest(k.alias).map(|i| i.width);
         // written once: its look, then its size
@@ -7300,7 +7419,7 @@ mod tests {
 
     /// (the record `keep` writes for `k` at `size`)
     fn want_record(k: &KeptThumb, size: u64) -> Vec<u8> {
-        let mut r = thumb_key(&k.content_key, k.settings_hash, 0, k.version, k.sensor, k.salt).0.to_le_bytes().to_vec();
+        let mut r = thumb_key(&k.content_key, k.settings_hash, 0, k.version, k.sensor, k.salt()).0.to_le_bytes().to_vec();
         r.extend_from_slice(&size.to_le_bytes());
         r
     }
