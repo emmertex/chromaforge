@@ -13,22 +13,22 @@ fn corrupt(why: &str) -> RawError {
     RawError::Corrupt(format!("ARW6 VLD: {why}"))
 }
 
-/// One bit, failing when the reader has run past the `source_bits` of its half.
+/// One bit, failing when the reader has run past the end of its half (the slice it reads: `Bits::overrun`).
 #[inline(always)]
-fn bit(bits: &mut Bits<'_>, source_bits: usize) -> Result<u32> {
+fn bit(bits: &mut Bits<'_>) -> Result<u32> {
     let b = bits.get(1);
-    if bits.consumed_bits() > source_bits {
+    if bits.overrun() {
         return Err(corrupt("past the end of its half"));
     }
     Ok(b)
 }
 
 /// Count zero bits up to and including the terminating 1 (the `0^n 1` codes), bounded by `MAX_DPT`.
-fn zeros_then_one(bits: &mut Bits<'_>, source_bits: usize) -> Result<u32> {
+fn zeros_then_one(bits: &mut Bits<'_>) -> Result<u32> {
     // the next MAX_DPT + 1 bits at once (more zeros than that is corrupt either way)
     let n = bits.peek(MAX_DPT + 1).leading_zeros() - (32 - (MAX_DPT + 1));
     bits.skip((n + 1).min(MAX_DPT + 1));
-    if bits.consumed_bits() > source_bits {
+    if bits.overrun() {
         return Err(corrupt("past the end of its half"));
     }
     if n > MAX_DPT {
@@ -37,15 +37,26 @@ fn zeros_then_one(bits: &mut Bits<'_>, source_bits: usize) -> Result<u32> {
     Ok(n)
 }
 
+/// Values `vld_decode_line` reserves up front (1 << 16 = 256 KiB): above any real line (real planes are a few thousand
+/// samples wide), so a real line never regrows, and small enough that a hostile width reserves little before a bit is read.
+const PREALLOC_VALUES: usize = 1 << 16;
+
 /// Decode one coefficient line of `width.div_ceil(4)` sets (RDD 34 §6.3.6) and return exactly `width` values.
-pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, source_bits: usize, width: usize) -> Result<Vec<i32>> {
+/// `bits` reads one half's slice; reading past its end (the reader supplies zeros there) is `Corrupt`.
+///
+/// A line wider than the crate's [`crate::MAX_SAMPLES`] (the most any image may have) is a `Limit` error, so the set
+/// arithmetic below cannot overflow; a line within it only grows its output as values are decoded.
+pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, width: usize) -> Result<Vec<i32>> {
     if width == 0 {
         return Ok(Vec::new()); // no sets: the state machine below would never terminate
+    }
+    if width > crate::MAX_SAMPLES {
+        return Err(RawError::Limit("ARW6 coefficient line too wide"));
     }
     let sets = width.div_ceil(4);
     let (mut abs, mut dpt, mut cnt, mut dpts) = ([0u32; 4], 0u32, sets, 0u8);
     let (mut abs_v, mut abs_e, mut dpt_v, mut dpt_e, mut zr) = (false, false, true, false, 0u64);
-    let mut out: Vec<i32> = Vec::with_capacity(sets * 4);
+    let mut out: Vec<i32> = Vec::with_capacity((sets * 4).min(PREALLOC_VALUES));
     loop {
         // DPT value decoding (Figure 6.6).
         if cnt == 0 {
@@ -59,18 +70,18 @@ pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, source_bits: usize, width: us
         if dpt_v {
             match dpts {
                 0 => {
-                    if bit(bits, source_bits)? == 0 {
+                    if bit(bits)? == 0 {
                         // Sony deviation 1, oracle-verified in Phase 0: a zero code at DPT 0 is a zero set entering run mode.
                         if dpt == 0 {
                             dpts = 1;
                         }
-                    } else if bit(bits, source_bits)? == 0 {
+                    } else if bit(bits)? == 0 {
                         // "1 0 0^n 1": DPT up by n+1.
-                        dpt = dpt.saturating_add(zeros_then_one(bits, source_bits)? + 1);
+                        dpt = dpt.saturating_add(zeros_then_one(bits)? + 1);
                     } else {
                         // "1 1 0^n 1" (DPT down by n+1) or "1 1 0^(DPT-1)" (DPT to 0).
                         let mut n = 0;
-                        while n + 1 < dpt && bit(bits, source_bits)? == 0 {
+                        while n + 1 < dpt && bit(bits)? == 0 {
                             n += 1;
                         }
                         if n + 1 >= dpt {
@@ -82,9 +93,9 @@ pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, source_bits: usize, width: us
                     }
                 }
                 1 => {
-                    if bit(bits, source_bits)? == 1 {
+                    if bit(bits)? == 1 {
                         // "1 0^n 1": leave run mode at DPT n+1.
-                        dpt = zeros_then_one(bits, source_bits)? + 1;
+                        dpt = zeros_then_one(bits)? + 1;
                         dpts = 0;
                     } else {
                         // Run code of ceil(log2(Cnt+2)) bits (Figure 6.6).
@@ -93,7 +104,7 @@ pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, source_bits: usize, width: us
                             return Err(corrupt("line too wide"));
                         }
                         let mut m = 1;
-                        while m < lim && bit(bits, source_bits)? == 0 {
+                        while m < lim && bit(bits)? == 0 {
                             m += 1;
                         }
                         if m == lim {
@@ -102,7 +113,7 @@ pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, source_bits: usize, width: us
                         } else {
                             zr = 1;
                             for _ in 0..m {
-                                zr = (zr << 1) | bit(bits, source_bits)? as u64;
+                                zr = (zr << 1) | bit(bits)? as u64;
                             }
                         }
                         dpts = 2;
@@ -111,7 +122,7 @@ pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, source_bits: usize, width: us
                 _ => {
                     // Sony deviation 2, oracle-verified in Phase 0: the run ends at ZR == 1 (RDD 34 says 0).
                     if zr == 1 {
-                        dpt = zeros_then_one(bits, source_bits)? + 1;
+                        dpt = zeros_then_one(bits)? + 1;
                         dpts = 0;
                     }
                 }
@@ -124,7 +135,7 @@ pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, source_bits: usize, width: us
         if abs_v {
             for v in abs {
                 let v = v as i32;
-                out.push(if v != 0 && bit(bits, source_bits)? == 1 { -v } else { v });
+                out.push(if v != 0 && bit(bits)? == 1 { -v } else { v });
             }
         }
         if abs_e {
@@ -138,7 +149,7 @@ pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, source_bits: usize, width: us
             for a in abs.iter_mut() {
                 *a = bits.get(dpt);
             }
-            if bits.consumed_bits() > source_bits {
+            if bits.overrun() {
                 return Err(corrupt("past the end of its half"));
             }
         }
@@ -165,8 +176,19 @@ pub(crate) struct Plane {
 }
 
 impl Plane {
+    /// A zero plane of `width x height`; more than [`crate::MAX_SAMPLES`] samples (or an overflowing product), or an
+    /// allocation the system refuses, is a `Limit` error rather than an abort.
+    pub fn try_zeros(width: usize, height: usize) -> Result<Plane> {
+        let n = width.checked_mul(height).filter(|&n| n <= crate::MAX_SAMPLES).ok_or(RawError::Limit("ARW6 plane too large"))?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(n).map_err(|_| RawError::Limit("out of memory for an ARW6 plane"))?;
+        data.resize(n, 0);
+        Ok(Plane { width, height, data })
+    }
+    /// [`Plane::try_zeros`] for tests, where the sizes are known small.
+    #[cfg(test)]
     pub fn zeros(width: usize, height: usize) -> Plane {
-        Plane { width, height, data: vec![0; width.saturating_mul(height)] }
+        Plane { width, height, data: vec![0; width * height] }
     }
     pub fn row(&self, y: usize) -> Option<&[i32]> {
         let start = y.checked_mul(self.width)?;
@@ -188,6 +210,34 @@ fn sat(v: i64) -> i32 {
     v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
+/// The error for band extents that are not the `band_rows` split of one signal.
+fn band_mismatch() -> RawError {
+    RawError::Corrupt("ARW6 wavelet: band sizes do not match".into())
+}
+
+/// The one band-size rule of the inverse lift: `phase` is 0 or 1 and `nl`/`nh` are exactly what [`band_rows`] gives for
+/// their sum. Every entry point checks it through here, before any short-circuit.
+fn check_bands(nl: usize, nh: usize, phase: u8) -> Result<()> {
+    let n = nl.checked_add(nh).ok_or_else(band_mismatch)?;
+    if phase > 1 || band_rows(n, phase) != (nl, nh) {
+        return Err(band_mismatch());
+    }
+    Ok(())
+}
+
+/// The inverse 5/3 update step: the even sample from its low-pass value and the two neighbouring high-pass values.
+/// The single copy of the arithmetic: [`inverse_lift`] and [`lift_row`] differ only in how they fetch the neighbours.
+#[inline]
+fn lift_even(l: i32, a: i64, b: i64) -> i32 {
+    sat(i64::from(l) - ((a + b + 2) >> 2))
+}
+
+/// The inverse 5/3 predict step: the odd sample from its high-pass value and the two neighbouring even samples.
+#[inline]
+fn lift_odd(h: i32, a: i64, b: i64) -> i32 {
+    sat(i64::from(h) + ((a + b) >> 1))
+}
+
 /// Sample `i` (`w` values wide) of a band of `n` samples, clamped into range (the whole-sample symmetric extension);
 /// `zeros` for an empty band.
 #[inline]
@@ -205,35 +255,36 @@ fn band_sample<'a>(v: &'a [i32], w: usize, n: usize, i: isize, zeros: &'a [i32])
 fn inverse_lift(l: &[i32], h: &[i32], w: usize, phase: u8) -> Result<Vec<i32>> {
     use rayon::prelude::*;
     let w = w.max(1);
-    let (nl, nh) = (l.len() / w, h.len() / w);
-    let (n, p) = (nl + nh, isize::from(phase));
-    if band_rows(n, phase) != (nl, nh) || phase > 1 {
-        return Err(RawError::Corrupt("ARW6 wavelet: band sizes do not match".into()));
+    if !l.len().is_multiple_of(w) || !h.len().is_multiple_of(w) {
+        return Err(band_mismatch());
     }
+    let (nl, nh) = (l.len() / w, h.len() / w);
+    check_bands(nl, nh, phase)?;
+    let (n, p) = (nl + nh, isize::from(phase));
     let zeros = vec![0; w];
     let mut even = vec![0; nl * w];
     even.par_chunks_exact_mut(w).zip(l.par_chunks_exact(w)).enumerate().for_each(|(j, (e, lv))| {
         let (a, b) = (band_sample(h, w, nh, j as isize - 1 + p, &zeros), band_sample(h, w, nh, j as isize + p, &zeros));
         for (((e, &lv), &a), &b) in e.iter_mut().zip(lv).zip(a).zip(b) {
-            *e = sat(i64::from(lv) - ((i64::from(a) + i64::from(b) + 2) >> 2));
+            *e = lift_even(lv, i64::from(a), i64::from(b));
         }
     });
     let mut out = vec![0; n * w];
     let lo = usize::from(phase);
-    out.par_chunks_exact_mut(w).enumerate().for_each(|(t, o)| {
+    out.par_chunks_exact_mut(w).enumerate().try_for_each(|(t, o)| -> Result<()> {
         if t % 2 == lo {
-            if let Some(e) = even.get((t - lo) / 2 * w..((t - lo) / 2 + 1) * w) {
-                o.copy_from_slice(e);
-            }
-            return;
+            let e = even.get((t - lo) / 2 * w..((t - lo) / 2 + 1) * w).ok_or_else(band_mismatch)?;
+            o.copy_from_slice(e);
+            return Ok(());
         }
         let k = (t - (1 - lo)) / 2;
-        let Some(hv) = h.get(k * w..(k + 1) * w) else { return };
+        let hv = h.get(k * w..(k + 1) * w).ok_or_else(band_mismatch)?;
         let (a, b) = (band_sample(&even, w, nl, k as isize - p, &zeros), band_sample(&even, w, nl, k as isize + 1 - p, &zeros));
         for (((o, &hv), &a), &b) in o.iter_mut().zip(hv).zip(a).zip(b) {
-            *o = sat(i64::from(hv) + ((i64::from(a) + i64::from(b)) >> 1));
+            *o = lift_odd(hv, i64::from(a), i64::from(b));
         }
-    });
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -243,7 +294,7 @@ fn lift_row(l: &[i32], h: &[i32], phase: u8, even: &mut Vec<i32>, out: &mut [i32
     let (nl, nh, p) = (l.len(), h.len(), isize::from(phase));
     let hs = |i: isize| if nh == 0 { 0 } else { h.get(i.clamp(0, nh as isize - 1) as usize).map_or(0, |&v| i64::from(v)) };
     even.clear();
-    even.extend(l.iter().enumerate().map(|(j, &lv)| sat(i64::from(lv) - ((hs(j as isize - 1 + p) + hs(j as isize + p) + 2) >> 2))));
+    even.extend(l.iter().enumerate().map(|(j, &lv)| lift_even(lv, hs(j as isize - 1 + p), hs(j as isize + p))));
     let even = &*even;
     let es = |i: isize| if nl == 0 { 0 } else { even.get(i.clamp(0, nl as isize - 1) as usize).map_or(0, |&v| i64::from(v)) };
     let (lo, hi) = (usize::from(phase), 1 - usize::from(phase));
@@ -251,7 +302,7 @@ fn lift_row(l: &[i32], h: &[i32], phase: u8, even: &mut Vec<i32>, out: &mut [i32
         *o = e;
     }
     for (k, (o, &hv)) in out.iter_mut().skip(hi).step_by(2).zip(h).enumerate() {
-        *o = sat(i64::from(hv) + ((es(k as isize - p) + es(k as isize + 1 - p)) >> 1));
+        *o = lift_odd(hv, es(k as isize - p), es(k as isize + 1 - p));
     }
 }
 
@@ -266,24 +317,23 @@ fn lines(low: &Plane, high: &Plane, phase: u8, vertical: bool) -> Result<Plane> 
         return Err(RawError::Corrupt("ARW6 wavelet: band sizes do not match".into()));
     }
     let (nl, nh) = if vertical { (low.height, high.height) } else { (low.width, high.width) };
+    // validated before the empty-plane shortcut, so a zero-sized band cannot smuggle mismatched extents through
+    check_bands(nl, nh, phase)?;
     let n = nl + nh;
     let (w, h) = if vertical { (across_l, n) } else { (n, across_l) };
     if across_l == 0 {
-        return Ok(Plane::zeros(w, h));
+        return Plane::try_zeros(w, h);
     }
     if vertical {
         return Ok(Plane { width: w, height: h, data: inverse_lift(&low.data, &high.data, w, phase)? });
     }
-    if band_rows(n, phase) != (nl, nh) || phase > 1 {
-        return Err(RawError::Corrupt("ARW6 wavelet: band sizes do not match".into()));
-    }
     use rayon::prelude::*;
-    let mut out = Plane::zeros(w, h);
-    out.data.par_chunks_exact_mut(w.max(1)).enumerate().for_each_init(Vec::new, |even, (i, r)| {
-        if let (Some(l), Some(hi)) = (low.row(i), high.row(i)) {
-            lift_row(l, hi, phase, even, r);
-        }
-    });
+    let mut out = Plane::try_zeros(w, h)?;
+    out.data.par_chunks_exact_mut(w.max(1)).enumerate().try_for_each_init(Vec::new, |even, (i, r)| -> Result<()> {
+        let (l, hi) = low.row(i).zip(high.row(i)).ok_or_else(band_mismatch)?;
+        lift_row(l, hi, phase, even, r);
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -342,7 +392,7 @@ mod tests {
     fn line(s: &str, width: usize) -> (Vec<i32>, usize) {
         let src = bits_of(s);
         let mut b = Bits::new(&src);
-        let v = vld_decode_line(&mut b, src.len() * 8, width).unwrap();
+        let v = vld_decode_line(&mut b, width).unwrap();
         (v, b.consumed_bits())
     }
 
@@ -392,20 +442,95 @@ mod tests {
         }
     }
     #[test]
+    fn a_line_wider_than_any_image_is_a_limit_error_before_anything_is_reserved() {
+        let src = [0xffu8; 8];
+        for width in [crate::MAX_SAMPLES + 1, usize::MAX / 4 + 1, usize::MAX - 1, usize::MAX] {
+            let mut b = Bits::new(&src);
+            assert!(matches!(vld_decode_line(&mut b, width), Err(RawError::Limit(_))), "width {width}");
+            assert_eq!(b.consumed_bits(), 0, "no bit is read for width {width}");
+        }
+        // the cap itself is decoded, not refused: this stream is rejected as corrupt on its first code ("1 0", then more
+        // than MAX_DPT zeros), having reserved only the bounded up-front allocation
+        let mut climb = vec![0u8; 16];
+        climb[0] = 0x80;
+        let mut b = Bits::new(&climb);
+        assert!(matches!(vld_decode_line(&mut b, crate::MAX_SAMPLES), Err(RawError::Corrupt(_))));
+    }
+    #[test]
+    fn planes_beyond_the_sample_cap_are_refused_not_allocated() {
+        assert!(matches!(Plane::try_zeros(usize::MAX, 2), Err(RawError::Limit(_)))); // product overflows
+        assert!(matches!(Plane::try_zeros(crate::MAX_SAMPLES, 2), Err(RawError::Limit(_))));
+        assert!(matches!(Plane::try_zeros(crate::MAX_SAMPLES + 1, 1), Err(RawError::Limit(_))));
+        let p = Plane::try_zeros(3, 4).unwrap();
+        assert_eq!((p.width, p.height, p.data.len()), (3, 4, 12));
+        // an empty plane of any other extent is fine
+        assert_eq!(Plane::try_zeros(0, usize::MAX).unwrap().data.len(), 0);
+        assert_eq!(Plane::try_zeros(usize::MAX, 0).unwrap().data.len(), 0);
+    }
+    #[test]
     fn hostile_input_errors_instead_of_panicking() {
         let mut climb = vec![0u8; 64];
         climb[0] = 0x80; // "1 0 0^n 1" with n > MAX_DPT
         let mut b = Bits::new(&climb);
-        assert!(matches!(vld_decode_line(&mut b, 512, 16), Err(RawError::Corrupt(_))));
+        assert!(matches!(vld_decode_line(&mut b, 16), Err(RawError::Corrupt(_))));
         let short = bits_of("10"); // needs more bits than it has
         let mut b = Bits::new(&short);
-        assert!(matches!(vld_decode_line(&mut b, 2, 16), Err(RawError::Corrupt(_))));
+        assert!(matches!(vld_decode_line(&mut b, 16), Err(RawError::Corrupt(_))));
+    }
+    /// A line coding DPT `dpt` (the "1 0 0^n 1" climb from DPT 0, or after a zero set the "1 0^n 1" re-entry) for four zero
+    /// values per set: the stream is `prefix`, `0^(dpt-1)`, `1`, then `4 * dpt` zero bits of magnitudes.
+    fn dpt_line(prefix: &str, dpt: usize, width: usize) -> Result<Vec<i32>> {
+        let s = format!("{prefix}{}1{}", "0".repeat(dpt - 1), "0".repeat(4 * dpt));
+        let src = bits_of(&s);
+        let mut b = Bits::new(&src);
+        vld_decode_line(&mut b, width)
+    }
+    #[test]
+    fn dpt_24_is_the_last_depth_a_stream_may_select() {
+        // `>` against MAX_DPT, not `>=`: the climb code at DPT 0 and the post-run re-entry code both
+        for (prefix, width) in [("10", 4), ("01", 8)] {
+            assert_eq!(dpt_line(prefix, MAX_DPT as usize, width).unwrap(), vec![0; width], "DPT {MAX_DPT} via {prefix}");
+            for dpt in [MAX_DPT as usize + 1, MAX_DPT as usize + 2] {
+                assert!(matches!(dpt_line(prefix, dpt, width), Err(RawError::Corrupt(_))), "DPT {dpt} via {prefix}");
+            }
+            assert!(dpt_line(prefix, MAX_DPT as usize - 1, width).is_ok());
+        }
+    }
+    #[test]
+    fn a_stream_ending_exactly_at_its_half_is_accepted_and_one_byte_short_is_not() {
+        // `consumed > end`, not `>=`: bits up to and including the last of the slice are in range, one past is not.
+        // Lines are encoded, then kept when they end on the last bit of their last byte.
+        use crate::vendor::arw6_testenc::{BitWriter, vld_encode_line};
+        let mut s = 0x1234_5678_9abc_def1u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut exact = 0;
+        for _ in 0..600 {
+            let width = 1 + (next() % 24) as usize;
+            let vals: Vec<i32> = (0..width).map(|_| if next() % 3 == 0 { (next() % 15) as i32 - 7 } else { 0 }).collect();
+            let mut w = BitWriter::default();
+            vld_encode_line(&vals, width, &mut w);
+            let bytes = w.finish();
+            let mut b = Bits::new(&bytes);
+            assert_eq!(vld_decode_line(&mut b, width).unwrap(), vals);
+            if b.consumed_bits() != bytes.len() * 8 {
+                continue;
+            }
+            exact += 1;
+            let mut short = Bits::new(&bytes[..bytes.len() - 1]);
+            assert!(matches!(vld_decode_line(&mut short, width), Err(RawError::Corrupt(_))), "{vals:?}");
+        }
+        assert!(exact >= 20, "only {exact} lines ended on a byte boundary");
     }
     proptest::proptest! {
         #[test]
         fn random_bits_never_panic(src in proptest::collection::vec(proptest::num::u8::ANY, 0..256), width in 0usize..300) {
             let mut b = Bits::new(&src);
-            let _ = vld_decode_line(&mut b, src.len() * 8, width);
+            let _ = vld_decode_line(&mut b, width);
         }
     }
 
@@ -512,6 +637,50 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn the_two_lifts_agree_on_extreme_coefficients_too() {
+        // the clamping is shared arithmetic: hostile i32 extremes must saturate identically along rows and down columns
+        let pool = [i32::MIN, i32::MAX, 0, 1, -1, i32::MAX - 1, i32::MIN + 1, 4095];
+        let mut s = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            pool[(s % pool.len() as u64) as usize]
+        };
+        for n in 1..10usize {
+            for phase in 0..2u8 {
+                let ((nl, nh), rows) = (band_rows(n, phase), 4);
+                let low = Plane { width: nl, height: rows, data: (0..nl * rows).map(|_| next()).collect() };
+                let high = Plane { width: nh, height: rows, data: (0..nh * rows).map(|_| next()).collect() };
+                let across = inverse_53_1d_cols(&low, &high, phase).unwrap();
+                for r in 0..rows {
+                    let down = inverse_53_1d_rows(&col(low.row(r).unwrap()), &col(high.row(r).unwrap()), phase).unwrap();
+                    assert_eq!(across.row(r).unwrap(), &down.data[..], "n {n}, phase {phase}, row {r}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn a_band_that_is_not_a_whole_number_of_samples_is_rejected() {
+        // 3 low values and 2 high values at w = 2 used to be read as one sample each, silently dropping the odd values
+        assert!(matches!(inverse_lift(&[1, 2, 3], &[1, 2], 2, 0), Err(RawError::Corrupt(_))));
+        assert!(matches!(inverse_lift(&[1, 2], &[1, 2, 3], 2, 0), Err(RawError::Corrupt(_))));
+        assert_eq!(inverse_lift(&[1, 2], &[1, 2], 2, 0).unwrap().len(), 4);
+    }
+    #[test]
+    fn empty_bands_are_checked_like_any_other() {
+        let flat = |w: usize, h: usize| Plane { width: w, height: h, data: vec![0; w * h] };
+        // a zero-width pair whose heights are not the band_rows split of their sum (3 + 1 is not 2 + 2) used to pass
+        assert!(inverse_53_1d_rows(&flat(0, 3), &flat(0, 1), 0).is_err());
+        assert!(inverse_53_1d_cols(&flat(3, 0), &flat(1, 0), 0).is_err());
+        assert!(inverse_53_1d_rows(&flat(0, 2), &flat(0, 2), 2).is_err()); // a phase of 2 is not a phase
+        // the consistent split still gives the empty plane of the summed size
+        let ok = inverse_53_1d_rows(&flat(0, 2), &flat(0, 2), 0).unwrap();
+        assert_eq!((ok.width, ok.height, ok.data.len()), (0, 4, 0));
+        let ok = inverse_53_1d_cols(&flat(2, 0), &flat(2, 0), 0).unwrap();
+        assert_eq!((ok.width, ok.height, ok.data.len()), (4, 0, 0));
     }
     #[test]
     fn inverse_53_rejects_mismatched_bands() {
