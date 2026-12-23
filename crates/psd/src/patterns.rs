@@ -741,4 +741,17 @@ mod tests {
         set_i32(&mut block, vma + 8, 0);
         assert!(parse_pattern_block(&block).is_err());
     }
+
+    #[test]
+    fn a_name_longer_than_the_readers_limit_is_cut_by_the_writer_not_refused_on_read() {
+        let mut p = pat(8, false);
+        p.name = "n".repeat(70_000);
+        let back = parse_pat_file(&write_pat_file(std::slice::from_ref(&p)).unwrap()).unwrap();
+        assert_eq!(back[0].name.len(), 65_535);
+        // The reader's own limit is 65,536 units counting the NUL: one more is refused.
+        let mut bytes = write_pat_file(&[pat(8, false)]).unwrap();
+        let name_len_at = 10 + 4 + 4 + 2 + 2; // signature, version, count, then version, mode, height, width
+        bytes[name_len_at..name_len_at + 4].copy_from_slice(&65_537u32.to_be_bytes());
+        assert!(matches!(parse_pat_file(&bytes), Err(PsdError::LimitExceeded(_))));
+    }
 }
