@@ -4,7 +4,7 @@
 //! cards that say when a picture was taken and with what are read here; `lcc-raw` (`vendor/fits.rs`) decodes the pixels
 //! and finds the image's header through this module too.
 //!
-//! Sources: the FITS standard, read as a reference (the header cards, the order of the data, `BITPIX`, `PCOUNT`). The
+//! Sources: the FITS standard, read as a reference (the header cards, the order of the data, `BITPIX`, `PCOUNT`, `GCOUNT`). The
 //! `ROWORDER` card is not in the standard: it is a convention of astrophotography software (KStars reads it), read as
 //! KStars' reader documents it. No decoder source was copied.
 //!
@@ -22,7 +22,7 @@
 //! - The observing site (`OBSGEO-*`, `SITELAT` / `SITELONG` / `SITEELEV`, `LAT-OBS` / `LONG-OBS` / `ALT-OBS`) is the
 //!   photographer's own position: it is read as the photo's GPS position, and a site card that gives none is reported
 //!   ([`Site`]). Other cards (`TELESCOP`, `OBSERVER`, `GAIN`, `FILTER`, `IMAGETYP`, binning, `CCD-TEMP`) have no
-//!   photo-metadata field to go in and are not read; a malformed `NAXIS`, `BITPIX` or `PCOUNT` says so, but any other
+//!   photo-metadata field to go in and are not read; a malformed `NAXIS`, `BITPIX`, `PCOUNT` or `GCOUNT` says so, but any other
 //!   malformed value reads as absent. A string continued with `CONTINUE` is read as its first card.
 use crate::Metadata;
 use lcc_geom::Orientation;
@@ -192,25 +192,41 @@ fn unit_header(bytes: &[u8], at: usize) -> Result<(Cards<'_>, usize), Problem> {
     Err(Problem::TooLong)
 }
 
-/// The bytes a header unit's data takes, in whole blocks: its data array (one cell for every point of its axes) and
-/// its `PCOUNT` supplementary cells (a table's heap), `BITPIX` bits each.
-fn unit_bytes(axes: &[usize], bitpix: i64, pcount: Option<i64>) -> Result<usize, Problem> {
+/// A header unit's `PCOUNT` or `GCOUNT`: `absent` when the card is not there, an error when it is not a whole number
+/// or is negative.
+fn count(cards: &Cards<'_>, key: &str, absent: u64, malformed: &'static str, negative: &'static str) -> Result<u64, Problem> {
+    match cards.get(key).map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(absent),
+        Some(_) => u64::try_from(cards.int(key).ok_or(Problem::Card(malformed))?).map_err(|_| Problem::Card(negative)),
+    }
+}
+
+/// The bytes a header unit's data takes, in whole blocks: `GCOUNT` groups of its data array (one cell for every point of
+/// its axes) and its `PCOUNT` supplementary cells (a table's heap), `BITPIX` bits each.
+fn unit_bytes(axes: &[usize], bitpix: i64, pcount: u64, gcount: u64) -> Result<usize, Problem> {
     let bits = match bitpix {
         8 | 16 | 32 | 64 | -32 | -64 => bitpix.unsigned_abs(),
         _ => return Err(Problem::Card("BITPIX is not 8, 16, 32, 64, -32 or -64")),
     };
     let mut array = 1u64;
     for &axis in axes {
-        array = array.checked_mul(axis as u64).ok_or(Problem::TooLarge)?;
+        array = array.checked_mul(u64::try_from(axis).map_err(|_| Problem::TooLarge)?).ok_or(Problem::TooLarge)?;
     }
     // a header with no axes has no data array
     let array = if axes.is_empty() { 0 } else { array };
-    let pcount = u64::try_from(pcount.unwrap_or(0)).map_err(|_| Problem::Card("PCOUNT is negative"))?;
-    let cells = array.checked_add(pcount).ok_or(Problem::TooLarge)?;
-    let block = u64::try_from(BLOCK).unwrap_or(2880);
+    let cells = array.checked_add(pcount).and_then(|n| n.checked_mul(gcount)).ok_or(Problem::TooLarge)?;
+    let block = u64::try_from(BLOCK).map_err(|_| Problem::TooLarge)?;
     let bytes = cells.checked_mul(bits.div_ceil(8)).ok_or(Problem::TooLarge)?;
     let padded = bytes.checked_add(block.saturating_sub(1)).and_then(|n| n.checked_div(block)).and_then(|n| n.checked_mul(block));
-    usize::try_from(padded.ok_or(Problem::TooLarge)?).map_err(|_| Problem::Card("the data is larger than this build reads"))
+    usize::try_from(padded.ok_or(Problem::TooLarge)?).map_err(|_| Problem::TooLarge)
+}
+
+/// A card that must be a whole number: missing, or there but not one, are different things to say.
+fn required_int(cards: &Cards<'_>, key: &str, missing: &'static str, malformed: &'static str) -> Result<i64, Problem> {
+    match cards.get(key) {
+        None => Err(Problem::Card(missing)),
+        Some(_) => cards.int(key).ok_or(Problem::Card(malformed)),
+    }
 }
 
 /// An image's header unit.
@@ -245,14 +261,14 @@ fn walk<'a>(bytes: &'a [u8], mut visit: impl FnMut(&Cards<'a>)) -> Result<Image<
         if index == 0 && cards.flag("SIMPLE") != Some(true) {
             return Err(Problem::NotStandard);
         }
-        let naxis = cards.int("NAXIS").ok_or(Problem::Card("the header has no NAXIS"))?;
-        let bitpix = cards.int("BITPIX").ok_or(Problem::Card("the header has no BITPIX"))?;
+        let naxis = required_int(&cards, "NAXIS", "the header has no NAXIS", "NAXIS is not a whole number")?;
+        let bitpix = required_int(&cards, "BITPIX", "the header has no BITPIX", "BITPIX is not a whole number")?;
         if !(0..=999).contains(&naxis) {
             return Err(Problem::Card("NAXIS is not between 0 and 999"));
         }
         let mut axes: Vec<usize> = Vec::with_capacity(usize::try_from(naxis).unwrap_or(0));
         for i in 1..=naxis {
-            let axis = cards.int(&format!("NAXIS{i}")).ok_or(Problem::Card("an axis has no length"))?;
+            let axis = required_int(&cards, &format!("NAXIS{i}"), "an axis has no length", "an axis length is not a whole number")?;
             axes.push(usize::try_from(axis).map_err(|_| Problem::Card("an axis length is negative or too large"))?);
         }
         let compressed = cards.flag("ZIMAGE") == Some(true);
@@ -260,7 +276,9 @@ fn walk<'a>(bytes: &'a [u8], mut visit: impl FnMut(&Cards<'a>)) -> Result<Image<
         if image && !axes.is_empty() {
             return Ok(Image { cards, bitpix, axes, data, compressed });
         }
-        at = data.checked_add(unit_bytes(&axes, bitpix, cards.int("PCOUNT"))?).ok_or(Problem::TooLarge)?;
+        let pcount = count(&cards, "PCOUNT", 0, "PCOUNT is not a whole number", "PCOUNT is negative")?;
+        let gcount = count(&cards, "GCOUNT", 1, "GCOUNT is not a whole number", "GCOUNT is negative")?;
+        at = data.checked_add(unit_bytes(&axes, bitpix, pcount, gcount)?).ok_or(Problem::TooLarge)?;
         // a well-formed file may end here (a primary header without data and no extensions)
         if at >= bytes.len() {
             break;
@@ -450,14 +468,18 @@ pub fn metadata(bytes: &[u8]) -> Option<Metadata> {
     let image = walk(bytes, |cards| site.absorb(cards)).ok()?;
     let cards = &image.cards;
     // (a compressed image's axes count table rows and the bytes in them, not pixels)
+    // (a length of nothing, or one that is not a pixel size, is not stated)
+    let size = |axis: usize| u32::try_from(axis).ok().filter(|n| *n > 0);
     let (width, height) = match (image.compressed, image.axes.as_slice()) {
-        (false, [w, h, ..]) => (Some(u32::try_from(*w).unwrap_or(u32::MAX)), Some(u32::try_from(*h).unwrap_or(u32::MAX))),
+        (false, [w, h, ..]) => (size(*w), size(*h)),
         _ => (None, None),
     };
     Some(Metadata {
         width,
         height,
-        capture_time: cards.text("DATE-OBS").as_deref().and_then(capture_time),
+        // (`DATE-BEG`, the start of the exposure, when `DATE-OBS` is missing or is not a date)
+        capture_time: ["DATE-OBS", "DATE-BEG"].iter().find_map(|key| cards.text(key).as_deref().and_then(capture_time)),
+        // (an exposure of 0 s, a bias frame's, states none: a time of nothing is not shown as one)
         exposure_time: cards.real("EXPTIME").filter(|e| e.is_finite() && *e > 0.0),
         model: cards.text("INSTRUME").filter(|s| !s.is_empty()),
         title: cards.text("OBJECT").filter(|s| !s.is_empty()),
@@ -785,6 +807,122 @@ mod tests {
         assert_eq!(place(0.0, 360.0, None).map(|g| g.longitude), Some(0.0));
     }
 
+    /// A primary header with no data, then `rest`.
+    fn after_empty_primary(rest: &[&[u8]]) -> Vec<u8> {
+        let mut f = unit(&[card("SIMPLE  =                    T"), kw("BITPIX", 8), kw("NAXIS", 0), kw("EXTEND", "T")], &[]);
+        for unit in rest {
+            f.extend_from_slice(unit);
+        }
+        f
+    }
+
+    fn picture_extension() -> Vec<u8> {
+        let mut picture = image(6, 5);
+        picture.insert(0, text("XTENSION", "IMAGE"));
+        unit(&picture, &[0; 60])
+    }
+
+    /// D034, M5-IB12, M5-IB13: a unit that is passed over is measured as the standard says (`GCOUNT` groups of the
+    /// array and the heap), so the next one is found; a count that is no number says so, not "0".
+    #[test]
+    fn a_unit_with_more_than_one_group_is_measured_whole() {
+        let table = |gcount: i64| {
+            unit(
+                &[text("XTENSION", "BINTABLE"), kw("BITPIX", 8), kw("NAXIS", 1), kw("NAXIS1", BLOCK), kw("PCOUNT", 0), kw("GCOUNT", gcount)],
+                &vec![0x5a; BLOCK * gcount as usize],
+            )
+        };
+        let f = after_empty_primary(&[&table(2), &picture_extension()]);
+        // primary, the table's header and its two groups, then the picture's header
+        assert_eq!(image_header(&f).unwrap().data, 5 * BLOCK);
+        // the same with a group of one (and no GCOUNT card at all)
+        assert_eq!(image_header(&after_empty_primary(&[&table(1), &picture_extension()])).unwrap().data, 4 * BLOCK);
+        let heap = |extra: &[String]| {
+            let mut cards = vec![text("XTENSION", "BINTABLE"), kw("BITPIX", 8), kw("NAXIS", 1), kw("NAXIS1", 4)];
+            cards.extend_from_slice(extra);
+            after_empty_primary(&[&unit(&cards, &[0; 4]), &picture_extension()])
+        };
+        assert_eq!(image_header(&heap(&[])).unwrap().data, 4 * BLOCK);
+        let problem = |extra: &[String]| image_header(&heap(extra)).err();
+        assert_eq!(problem(&[kw("PCOUNT", "2.5")]), Some(Problem::Card("PCOUNT is not a whole number")));
+        assert_eq!(problem(&[text("PCOUNT", "two")]), Some(Problem::Card("PCOUNT is not a whole number")));
+        assert_eq!(problem(&[kw("GCOUNT", "1.0")]), Some(Problem::Card("GCOUNT is not a whole number")));
+        assert_eq!(problem(&[kw("GCOUNT", -1)]), Some(Problem::Card("GCOUNT is negative")));
+        // a blank count is no count (an undefined value); a count of 0 is a unit with no data
+        assert_eq!(problem(&[card("PCOUNT  =")]), None);
+        assert_eq!(unit_bytes(&[4], 8, 0, 0), Ok(0));
+        // the sizes multiply without wrapping
+        assert_eq!(problem(&[kw("PCOUNT", i64::MAX), kw("GCOUNT", i64::MAX)]), Some(Problem::TooLarge));
+    }
+
+    /// M5-IB10: a number that is not a whole number is not "missing".
+    #[test]
+    fn a_count_that_is_not_a_whole_number_is_not_called_missing() {
+        let card_problem = |cards: &[String]| match image_header(&unit(cards, &[0; 8])) {
+            Err(Problem::Card(what)) => what,
+            other => panic!("{other:?}"),
+        };
+        let simple = card("SIMPLE  =                    T");
+        assert_eq!(card_problem(&[simple.clone(), kw("BITPIX", "16.0"), kw("NAXIS", 0)]), "BITPIX is not a whole number");
+        assert_eq!(card_problem(&[simple.clone(), kw("BITPIX", 16)]), "the header has no NAXIS");
+        assert_eq!(card_problem(&[simple.clone(), kw("BITPIX", 16), kw("NAXIS", 1), text("NAXIS1", "wide")]), "an axis length is not a whole number");
+    }
+
+    /// D036, T29: NAXIS 999 is read and 1000 is not; the 256th unit is searched for an image and the 257th is not.
+    #[test]
+    fn the_limits_on_axes_and_units_sit_where_they_are_said_to() {
+        let many_axes = |naxis: i64| {
+            let mut cards = vec![card("SIMPLE  =                    T"), kw("BITPIX", 8), kw("NAXIS", naxis)];
+            cards.extend((1..=naxis).map(|i| kw(&format!("NAXIS{i}"), 1)));
+            unit(&cards, &[0; 8])
+        };
+        assert_eq!(image_header(&many_axes(999)).unwrap().axes.len(), 999);
+        assert_eq!(image_header(&many_axes(1000)).err(), Some(Problem::Card("NAXIS is not between 0 and 999")));
+        assert_eq!(image_header(&many_axes(-1)).err(), Some(Problem::Card("NAXIS is not between 0 and 999")));
+        // (the first unit is the primary: the image is the extension after `n` empty ones, at unit `n + 1`)
+        let table = unit(&[text("XTENSION", "BINTABLE"), kw("BITPIX", 8), kw("NAXIS", 0)], &[]);
+        let image_at_unit = |index: usize| {
+            let mut rest: Vec<&[u8]> = vec![&table; index - 1];
+            let picture = picture_extension();
+            rest.push(&picture);
+            after_empty_primary(&rest)
+        };
+        assert_eq!(image_header(&image_at_unit(MAX_UNITS - 1)).unwrap().axes, vec![6, 5], "the last unit walked");
+        assert_eq!(image_header(&image_at_unit(MAX_UNITS)).err(), Some(Problem::NoImage), "one past it");
+    }
+
+    /// D037, D042, M5-IB14, T29: a size that is no size is not stated.
+    #[test]
+    fn a_length_that_is_no_pixel_size_is_not_stated() {
+        let size = |naxis: &[(&str, i64)]| {
+            let mut cards = vec![card("SIMPLE  =                    T"), kw("BITPIX", 8), kw("NAXIS", naxis.len())];
+            cards.extend(naxis.iter().map(|(k, v)| kw(k, v)));
+            let m = metadata(&unit(&cards, &[0; 8])).unwrap();
+            (m.width, m.height)
+        };
+        assert_eq!(size(&[("NAXIS1", 7), ("NAXIS2", 5)]), (Some(7), Some(5)));
+        assert_eq!(size(&[("NAXIS1", 7), ("NAXIS2", 5), ("NAXIS3", 3)]), (Some(7), Some(5)));
+        assert_eq!(size(&[("NAXIS1", 0), ("NAXIS2", 5)]), (None, Some(5)), "a random-groups record, an empty axis");
+        assert_eq!(size(&[("NAXIS1", 7), ("NAXIS2", 0)]), (Some(7), None));
+        assert_eq!(size(&[("NAXIS1", 4_294_967_295), ("NAXIS2", 1)]), (Some(u32::MAX), Some(1)), "the largest that fits");
+        assert_eq!(size(&[("NAXIS1", 4_294_967_296), ("NAXIS2", 1)]), (None, Some(1)), "one more does not");
+        assert_eq!(size(&[("NAXIS1", 7)]), (None, None), "a row of values is no picture");
+    }
+
+    /// M5-IB15, T29: the exposure and the start of it.
+    #[test]
+    fn the_exposure_and_its_start_are_read_at_their_edges() {
+        let exposure = |v: &str| metadata(&fits(&[kw("EXPTIME", v)])).unwrap().exposure_time;
+        assert_eq!(exposure("0.0"), None, "a bias frame states no exposure");
+        assert_eq!(exposure("0.000001"), Some(0.000_001));
+        assert_eq!(exposure("-0.5"), None);
+        let time = |cards: &[String]| metadata(&fits(cards)).unwrap().capture_time.map(|t| (t.day, t.hour));
+        assert_eq!(time(&[text("DATE-BEG", "2026-11-28T01:00:00")]), Some((28, 1)));
+        assert_eq!(time(&[text("DATE-OBS", "2026-11-27T02:00:00"), text("DATE-BEG", "2026-11-28T01:00:00")]), Some((27, 2)), "DATE-OBS first");
+        assert_eq!(time(&[text("DATE-OBS", "yesterday"), text("DATE-BEG", "2026-11-28T01:00:00")]), Some((28, 1)));
+        assert_eq!(time(&[text("DATE-OBS", "yesterday"), text("DATE-BEG", "last night")]), None);
+    }
+
     #[test]
     fn a_keyword_stated_twice_keeps_its_first_value() {
         let m = metadata(&fits(&[text("OBJECT", "first"), text("OBJECT", "second"), kw("EXPTIME", 1), kw("EXPTIME", 2)])).unwrap();
@@ -885,7 +1023,7 @@ mod tests {
         );
         let mut bad = base.clone();
         bad[2] = card("NAXIS   =                    2.0");
-        assert_eq!(card_problem(&bad), "the header has no NAXIS");
+        assert_eq!(card_problem(&bad), "NAXIS is not a whole number");
         let mut bad = base.clone();
         bad[4] = kw("NAXIS2", -2);
         assert_eq!(card_problem(&bad), "an axis length is negative or too large");
@@ -911,13 +1049,13 @@ mod tests {
         assert_eq!(image_header(endless.as_bytes()).err(), Some(Problem::NoEnd));
         let endless = [card("SIMPLE  =                    T"), comments.repeat(BLOCK / CARD * MAX_BLOCKS)].concat();
         assert_eq!(image_header(endless.as_bytes()).err(), Some(Problem::TooLong));
-        // every truncation of a good file is an error, never a panic; the bytes before `END` are not enough
+        // no truncation of a good file panics; a cut inside the header's block is an error (the block is read whole), a
+        // cut at or after its end still places the image (its data is the decoder's to find short)
         let good = fits(&[]);
         for cut in 0..good.len() {
-            let _ = image_header(&good[..cut]);
-            let _ = metadata(&good[..cut]);
+            let image = image_header(&good[..cut]);
+            assert_eq!(image.is_ok(), cut >= BLOCK, "cut at {cut}");
+            assert_eq!(metadata(&good[..cut]).is_some(), cut >= BLOCK, "cut at {cut}");
         }
-        assert!(image_header(&good[..BLOCK - CARD]).is_err());
-        assert!(image_header(&good[..BLOCK]).is_ok(), "the header alone places the data");
     }
 }
