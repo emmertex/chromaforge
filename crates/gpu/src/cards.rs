@@ -173,6 +173,13 @@ pub struct AdapterEntry {
 /// Fewest storage buffers per shader stage the render kernels need.
 pub const MIN_STORAGE_BUFFERS: u32 = 10;
 
+/// Why a card with `storage` storage buffers per shader stage can't render (fewer than [`MIN_STORAGE_BUFFERS`]);
+/// `None` when it has enough. The one place the limit is compared and worded, for the listing here and for opening
+/// a device.
+pub fn too_few_storage_buffers(storage: u32) -> Option<String> {
+    (storage < MIN_STORAGE_BUFFERS).then(|| format!("too few storage buffers per shader stage ({storage} < {MIN_STORAGE_BUFFERS})"))
+}
+
 /// The window's card, as its adapter describes it (any backend: the window may draw with Vulkan
 /// while compute uses DX12, so only the ids and the name are compared).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -227,10 +234,8 @@ pub fn entries_from(adapters: &[(wgpu::AdapterInfo, u32, Option<u64>)], screen: 
         let kind = AdapterKind::of(info.device_type);
         let why_not = if kind == AdapterKind::Software {
             Some("a software renderer: the processor is faster".to_string())
-        } else if *storage < MIN_STORAGE_BUFFERS {
-            Some(format!("too few storage buffers per shader stage ({storage} < {MIN_STORAGE_BUFFERS})"))
         } else {
-            None
+            too_few_storage_buffers(*storage)
         };
         out.push(AdapterEntry {
             name: key.name.clone(),
@@ -319,16 +324,45 @@ pub enum HelperChoice {
     Named(String),
 }
 
+/// The words the helper's setting and `<PREFIX>_GPU_HELPER` both take: the one table [`HelperChoice::parse_setting`]
+/// and [`HelperChoice::parse_variable`] read, which differ only in what text that is no word means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelperWord {
+    Auto,
+    Off,
+    /// (never offered in Settings: tests and benchmarks of two devices on one card)
+    Same,
+}
+
+impl HelperWord {
+    fn of(text: &str) -> Option<HelperWord> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "automatic" => Some(HelperWord::Auto),
+            "off" | "none" | "no" | "0" | "false" => Some(HelperWord::Off),
+            "same" => Some(HelperWord::Same),
+            _ => None,
+        }
+    }
+
+    fn choice(self) -> HelperChoice {
+        match self {
+            HelperWord::Auto => HelperChoice::Auto,
+            HelperWord::Off => HelperChoice::Off,
+            HelperWord::Same => HelperChoice::Same,
+        }
+    }
+}
+
 impl HelperChoice {
     /// The setting's text: `""` Automatic, `off`, or a card's key. Unknown text is Automatic.
     pub fn parse_setting(s: &str) -> HelperChoice {
         let t = s.trim();
-        match t.to_ascii_lowercase().as_str() {
-            "" | "auto" | "automatic" => HelperChoice::Auto,
-            "off" | "none" | "no" | "0" | "false" => HelperChoice::Off,
-            // (never offered in Settings: tests and benchmarks of two devices on one card)
-            "same" => HelperChoice::Same,
-            _ => AdapterKey::parse(t).map_or(HelperChoice::Auto, HelperChoice::Card),
+        if t.is_empty() {
+            return HelperChoice::Auto;
+        }
+        match HelperWord::of(t) {
+            Some(word) => word.choice(),
+            None => AdapterKey::parse(t).map_or(HelperChoice::Auto, HelperChoice::Card),
         }
     }
 
@@ -338,11 +372,9 @@ impl HelperChoice {
         if t.is_empty() {
             return None;
         }
-        Some(match t.to_ascii_lowercase().as_str() {
-            "auto" | "automatic" => HelperChoice::Auto,
-            "off" | "none" | "no" | "0" | "false" => HelperChoice::Off,
-            "same" => HelperChoice::Same,
-            _ => AdapterKey::parse(t).map_or_else(|| HelperChoice::Named(t.to_string()), HelperChoice::Card),
+        Some(match HelperWord::of(t) {
+            Some(word) => word.choice(),
+            None => AdapterKey::parse(t).map_or_else(|| HelperChoice::Named(t.to_string()), HelperChoice::Card),
         })
     }
 
@@ -695,6 +727,39 @@ mod tests {
             Some(&screen_5070()),
         );
         assert_eq!(resolve_helper(&mixed, Some(0), &HelperChoice::Auto, false), Some(1));
+    }
+
+    /// The setting and the variable share one vocabulary; they differ only for no text and for text that is no word.
+    #[test]
+    fn the_setting_and_the_variable_share_their_words() {
+        for word in ["auto", "Automatic", "off", "none", "NO", "0", "False", "same", " SAME "] {
+            assert_eq!(HelperChoice::parse_variable(word), Some(HelperChoice::parse_setting(word)), "{word:?}");
+        }
+        assert_eq!(HelperChoice::parse_setting("none"), HelperChoice::Off);
+        assert_eq!(HelperChoice::parse_setting("same"), HelperChoice::Same);
+        // what differs: nothing at all, and text that is no word
+        assert_eq!(HelperChoice::parse_setting(""), HelperChoice::Auto);
+        assert_eq!(HelperChoice::parse_variable(""), None);
+        assert_eq!(HelperChoice::parse_setting("4070"), HelperChoice::Auto);
+        assert_eq!(HelperChoice::parse_variable("4070"), Some(HelperChoice::Named("4070".into())));
+        // a card key means the same card in both
+        let k = "vulkan:10de:2783:NVIDIA GeForce RTX 4070 SUPER#2";
+        assert_eq!(HelperChoice::parse_variable(k), Some(HelperChoice::parse_setting(k)));
+    }
+
+    /// 10 storage buffers per shader stage is the line: 10 renders, 9 does not (the kernels bind that many, and
+    /// opening a device compares the same figure).
+    #[test]
+    fn a_card_needs_ten_storage_buffers() {
+        use wgpu::DeviceType::DiscreteGpu;
+        for (storage, usable) in [(0, false), (8, false), (9, false), (10, true), (11, true), (u32::MAX, true)] {
+            let e = entries_from(&[(info("Card", 1, 2, DiscreteGpu), storage, None)], None);
+            assert_eq!(e[0].usable, usable, "{storage} storage buffers");
+            assert_eq!(e[0].why_not.is_none(), usable, "{storage}");
+            assert_eq!(too_few_storage_buffers(storage).is_none(), usable, "{storage}");
+        }
+        assert_eq!(MIN_STORAGE_BUFFERS, 10);
+        assert_eq!(too_few_storage_buffers(9).as_deref(), Some("too few storage buffers per shader stage (9 < 10)"));
     }
 
     #[test]
