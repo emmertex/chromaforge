@@ -6488,10 +6488,12 @@ pub(crate) mod tests {
         let rewritten = file_stamp(&p).unwrap();
         assert_eq!(rewritten, (10, Some(1_700_000_000_750_000_000)));
         assert_ne!(first, rewritten, "a same-size rewrite inside one second is a new stamp");
-        // the stamp is the nanosecond, where the filesystem keeps one
-        set_mtime(&path, at(1_700_000_000, 750_000_001)).unwrap();
-        if kept(at(1_700_000_000, 750_000_001)) {
-            assert_eq!(file_stamp(&p), Some((10, Some(1_700_000_000_750_000_001))), "one nanosecond later");
+        // the stamp is the nanosecond, where the filesystem keeps one; Windows counts time in steps of 100 (`SystemTime` too,
+        // so a finer time is rounded before `kept` compares it)
+        let step: u32 = if cfg!(windows) { 100 } else { 1 };
+        set_mtime(&path, at(1_700_000_000, 750_000_000 + step)).unwrap();
+        if kept(at(1_700_000_000, 750_000_000 + step)) {
+            assert_eq!(file_stamp(&p), Some((10, Some(1_700_000_000_750_000_000 + u128::from(step)))), "the smallest step later");
         } else {
             lcc_testkit::skip!(System, "this filesystem keeps no time finer than a millisecond");
         }
