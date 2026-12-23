@@ -90,6 +90,28 @@ impl Synced {
     }
 }
 
+impl Synced {
+    /// The original is there, and no decoder reads it (a raw this build cannot read, a file cut short).
+    fn original_does_not_decode(&mut self) {
+        let path = self.original();
+        std::fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
+        std::fs::write(&path, b"cut short").unwrap();
+        self.s.media.file_loader = Some(Arc::new(|_path: &str, _max_edge: usize, _options| Err("this file does not decode".to_string())));
+    }
+
+    /// The photo's smart preview, thumbnail and original (`path`s of the files, in the library's own layout).
+    fn files(&self) -> Vec<String> {
+        let p = self.photo();
+        let smart = crate::smart::dir(&self.dir);
+        vec![
+            self.original(),
+            crate::smart::sharded_file_path(&smart, &p).to_string_lossy().to_string(),
+            smart.join(crate::smart::file_name(&p)).to_string_lossy().to_string(),
+            crate::smart::sharded_file_path(&crate::smart::thumb_dir(&self.dir), &p).to_string_lossy().to_string(),
+        ]
+    }
+}
+
 impl Drop for Synced {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -313,7 +335,27 @@ fn a_stand_in_picture_is_never_kept_under_the_files_own_key() {
     assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
     assert_eq!(r.loaded.as_ref().map(|s| s.stand_in), Some(StandIn::SyncThumb), "the worker's fallback found the thumbnail");
     assert!(!lib.s.media.rendered.contains(own), "nothing is kept under the file's own key");
-    assert!(loupe(&mut lib.s, id).cached_view().is_none(), "a lookup that does not know yet finds nothing, and renders");
+    // the render said what stood in, so the next lookup (the availability still not known) asks under it and finds the
+    // picture; a launch that has not rendered the photo yet knows nothing of it, asks under the file's own and renders
+    let next = loupe(&mut lib.s, id);
+    assert_ne!(view_key(&next), own, "it asks under the thumbnail's key now");
+    assert!(next.cached_view().is_some(), "and finds what the render made, though the availability is not known yet");
+    let mut other_launch = lib.relaunch();
+    let unanswered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    other_launch.media.availability.set_probe(Arc::new({
+        let flag = unanswered.clone();
+        move |_| {
+            while !flag.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            false
+        }
+    }));
+    other_launch.media.availability.run_in_background(Arc::new(|| {}));
+    let fresh = loupe(&mut other_launch, id);
+    assert_eq!(view_key(&fresh), own, "a launch that has not rendered it asks under the file's own");
+    assert!(fresh.cached_view().is_none(), "and finds nothing, and renders");
+    unanswered.store(true, std::sync::atomic::Ordering::Release);
     // known now: the picture the thumbnail made is found by a lookup that expects the thumbnail
     lib.s.media.availability = Default::default();
     let known = loupe(&mut lib.s, id);
@@ -609,4 +651,351 @@ fn a_stand_in_is_what_it_was_chosen_as_whatever_its_folder_is_called() {
         assert_eq!(sent.load_source().unwrap().stand_in, expected, "{what} sent to the worker");
     }
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// An original that is there and does not decode is stood in for by its smart preview though nothing says it is missing:
+/// the files predict the file's own, the render reports what stood in, and every request after it asks under that
+/// (before, the ask was always the file's own and the write always the stand-in's, so a loupe, a 1:1 preview and a
+/// build redid the photo at every request).
+#[test]
+fn an_original_that_is_there_and_does_not_decode_is_asked_for_under_what_stood_in_after_the_first_render() {
+    let mut lib = Synced::new("undecodable");
+    let id = lib.id;
+    lib.preview_arrives();
+    lib.original_does_not_decode();
+    assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::Own, "the files say the original is there");
+    let job = loupe(&mut lib.s, id);
+    let own = view_key(&job);
+    let tile = face(&mut lib.s, id);
+    let tile_own = cache_key(&tile);
+    let r = job.run();
+    assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
+    assert_eq!(r.loaded.map(|s| s.stand_in), Some(StandIn::SmartPreview), "the smart preview stood in");
+    assert_eq!(tile.run().loaded.map(|s| s.stand_in), Some(StandIn::SmartPreview));
+    assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::SmartPreview, "the render said so");
+    let again = loupe(&mut lib.s, id);
+    assert_ne!(view_key(&again), own);
+    assert!(again.cached_view().is_some(), "the next request finds the picture");
+    let tile_now = cache_key(&face(&mut lib.s, id));
+    assert_ne!(tile_now, tile_own);
+    assert!(lib.s.media.rendered.contains(tile_now), "so does a tile");
+    // a 1:1 build: made once, and then there already
+    assert!(crate::cmd::previews::run_photo(crate::cmd::previews::jobs_for(&mut lib.s, id, None)));
+    assert!(crate::cmd::previews::already_built(&crate::cmd::previews::jobs_for(&mut lib.s, id, None)), "the build is not redone");
+}
+
+/// What a render reported is believed while the state it was made in holds, and no longer: a file of the photo that
+/// arrived from another device, the file replaced (a new content), and the photo's sources forgotten each end it, so the
+/// prediction is the files' again and no picture of the old state is served.
+#[test]
+fn what_a_render_reported_is_believed_only_while_the_state_it_was_made_in_holds() {
+    let reported = |tag: &str| {
+        let mut lib = Synced::new(tag);
+        lib.preview_arrives();
+        lib.original_does_not_decode();
+        assert!(loupe(&mut lib.s, lib.id).run().rendered.is_ok());
+        assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::SmartPreview, "{tag}: reported");
+        lib
+    };
+    // a file arrived
+    let mut lib = reported("memo-arrival");
+    lib.s.media.note_arrived(lib.id);
+    assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::Own, "an arrival ends it");
+    // the file was replaced
+    let mut lib = reported("memo-replaced");
+    lib.s
+        .catalog
+        .apply(lcc_catalog::Op::SetContent {
+            id: lib.id,
+            width: 3000,
+            height: 2000,
+            file_size: 99,
+            content_hash: Some("changed-on-disk".into()),
+            preview_only: None,
+            preview_checked: String::new(),
+        })
+        .unwrap();
+    assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::Own, "a new content ends it");
+    // the sources of the photo were forgotten (its file changed)
+    let mut lib = reported("memo-forgotten");
+    lib.s.media.forget(lib.id);
+    assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::Own, "forgetting the photo ends it");
+    // another photo's report is not this one's
+    let mut lib = reported("memo-other");
+    lib.s.media.forget(PhotoId(2));
+    assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::SmartPreview, "forgetting another photo changes nothing here");
+}
+
+/// The files cannot say which file a worker finds when the cache does not know yet, and a decoded source made from the
+/// original may back a render of a photo found offline since: the render's report stands for the files' answer, whatever
+/// the cache knows of the files meanwhile (an answer forgotten past its limit does not flip the key), and ends when the
+/// original is known to be back.
+#[test]
+fn a_report_stands_for_the_files_answer_until_the_original_is_known_to_be_back() {
+    let mut lib = Synced::new("report");
+    let id = lib.id;
+    lib.preview_arrives();
+    let path = lib.original();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stop.clone();
+    // (no answer about any file but the original, which is told: the smart preview is not known to be there)
+    lib.s.media.availability.set_probe(Arc::new(move |_| {
+        while !flag.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }));
+    lib.s.media.availability.run_in_background(Arc::new(|| {}));
+    lib.s.media.availability.removed(&path);
+    assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::Own, "nothing known of the files that would stand in");
+    let r = loupe(&mut lib.s, id).run();
+    assert_eq!(r.loaded.map(|s| s.stand_in), Some(StandIn::SmartPreview), "the worker found it");
+    assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::SmartPreview, "reported, though still not known to be there");
+    // the original is back (found by the next check): the report was of the original being away
+    lib.s.media.availability.found(&path);
+    assert_eq!(lib.s.media.availability.peek(&path), Some(true));
+    assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::Own, "the original is back: what stood in is not expected");
+    // and gone again: the report of that state holds again
+    lib.s.media.availability.removed(&path);
+    assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::SmartPreview);
+    stop.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// A decoded source made from the original that is still held backs a render of a photo found offline since: the render
+/// is made from the file and says so, so the requests after it ask under the file's own key and hit (they asked under the
+/// smart preview's, and missed at every request until the source was let go).
+#[test]
+fn a_held_source_made_from_the_original_backs_a_photo_found_offline_since() {
+    let mut lib = Synced::new("held");
+    let id = lib.id;
+    lib.preview_arrives();
+    lib.original_returns();
+    let job = loupe(&mut lib.s, id);
+    let level = job.level;
+    let first = job.run();
+    assert_eq!(first.loaded.as_ref().map(|s| s.stand_in), Some(StandIn::Own));
+    lib.s.media.insert_source(id, level, first.loaded.unwrap());
+    std::fs::remove_file(lib.original()).unwrap();
+    let held = loupe(&mut lib.s, id);
+    assert!(matches!(held.source, SourceRef::Loaded(_)), "the held source is used");
+    assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::SmartPreview, "the files say the original is away");
+    let ran = held.run();
+    assert!(ran.rendered.is_ok(), "{:?}", ran.rendered.err());
+    assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::Own, "it was made from the file");
+    assert!(loupe(&mut lib.s, id).cached_view().is_some(), "and the next request finds it");
+}
+
+/// What the memo holds is bounded, holds a photo only once the files were wrong about it, and keeps the newest.
+#[test]
+fn the_memo_of_stand_ins_is_bounded_and_holds_only_what_the_files_got_wrong() {
+    let memo = media::StandInMemo::default();
+    let basis = |n: u64| media::Basis::of_test(n);
+    for n in 0..10u64 {
+        memo.learn(PhotoId(n), basis(1), StandIn::Own, StandIn::Own);
+    }
+    assert_eq!(memo.len(), 0, "the files were right: nothing is held");
+    memo.learn(PhotoId(1), basis(1), StandIn::Own, StandIn::SmartPreview);
+    assert_eq!(memo.recall(PhotoId(1), basis(1)), Some(StandIn::SmartPreview));
+    assert_eq!(memo.recall(PhotoId(1), basis(2)), None, "another state: not believed");
+    // right again later: the entry stays, as it is kept up to date
+    memo.learn(PhotoId(1), basis(1), StandIn::SmartPreview, StandIn::SyncThumb);
+    assert_eq!(memo.recall(PhotoId(1), basis(1)), Some(StandIn::SyncThumb));
+    memo.learn(PhotoId(1), basis(1), StandIn::SyncThumb, StandIn::SyncThumb);
+    assert_eq!(memo.recall(PhotoId(1), basis(1)), Some(StandIn::SyncThumb), "right again: still held");
+    for n in 0..media::MEMO_PHOTOS as u64 + 5 {
+        memo.learn(PhotoId(1000 + n), basis(1), StandIn::Own, StandIn::SmartPreview);
+        assert!(memo.len() <= media::MEMO_PHOTOS, "bounded");
+    }
+    let newest = PhotoId(1000 + media::MEMO_PHOTOS as u64 + 4);
+    assert_eq!(memo.recall(newest, basis(1)), Some(StandIn::SmartPreview), "the newest is kept");
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Original {
+    Decodes,
+    Absent,
+    DoesNotDecode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Known {
+    /// The synchronous availability (a command-line run, a test): every question is a check.
+    Synchronous,
+    /// The app's: answers kept by a worker, all of them asked and answered.
+    Answered,
+    /// The app's, in the first moments: nothing answered yet.
+    Unanswered,
+}
+
+/// The stand-in a render of the photo is made from, worked out from the files as the decode does (the original if it
+/// decodes, else the smart preview, else the thumbnail), and `None` for a render that has nothing to be made from.
+fn made_from(original: Original, smart: bool, thumb: bool) -> Option<StandIn> {
+    match (original, smart, thumb) {
+        (Original::Decodes, _, _) => Some(StandIn::Own),
+        (_, true, _) => Some(StandIn::SmartPreview),
+        (_, false, true) => Some(StandIn::SyncThumb),
+        _ => None,
+    }
+}
+
+/// The stand-in the key asks under is the one the render is made from, whatever the files are and whatever is known of
+/// them: for each of an original that decodes, is not there, or is there and does not decode, with and without a smart
+/// preview and a thumbnail, with the availability checked at each question, answered, or not answered yet. Where the
+/// files say it the first request is right; where they cannot (an original that does not decode, an availability not
+/// answered yet) the render's own report makes the request after it right, and that one finds the picture.
+#[test]
+fn the_stand_in_a_key_asks_under_is_the_one_the_render_is_made_from_for_every_state_of_the_files() {
+    let mut cells = 0;
+    for original in [Original::Decodes, Original::Absent, Original::DoesNotDecode] {
+        for smart in [false, true] {
+            for thumb in [false, true] {
+                for known in [Known::Synchronous, Known::Answered, Known::Unanswered] {
+                    cells += 1;
+                    let what = format!("original {original:?}, smart preview {smart}, thumbnail {thumb}, availability {known:?}");
+                    let mut lib = Synced::new(&format!("grid-{cells}"));
+                    let id = lib.id;
+                    if smart {
+                        lib.preview_arrives();
+                    }
+                    if thumb {
+                        lib.thumbnail_arrives();
+                    }
+                    match original {
+                        Original::Decodes => lib.original_returns(),
+                        Original::DoesNotDecode => lib.original_does_not_decode(),
+                        Original::Absent => {}
+                    }
+                    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    match known {
+                        Known::Synchronous => {}
+                        Known::Answered => {
+                            lib.s.media.availability.run_in_background(Arc::new(|| {}));
+                            let files = lib.files();
+                            for _ in 0..files.len() * 400 {
+                                let all = files.iter().map(|f| lib.s.media.availability.exists(f)).all(|a| a.is_some());
+                                if all {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            assert!(files.iter().all(|f| lib.s.media.availability.peek(f).is_some()), "{what}: every file answered");
+                        }
+                        Known::Unanswered => {
+                            let flag = release.clone();
+                            lib.s.media.availability.set_probe(Arc::new(move |_| {
+                                while !flag.load(std::sync::atomic::Ordering::Acquire) {
+                                    std::thread::sleep(std::time::Duration::from_millis(5));
+                                }
+                                false
+                            }));
+                            lib.s.media.availability.run_in_background(Arc::new(|| {}));
+                        }
+                    }
+                    let job = loupe(&mut lib.s, id);
+                    let first = lib.s.media.predicted_stand_in(&lib.photo());
+                    let ran = job.run();
+                    let expected = made_from(original, smart, thumb);
+                    let Some(expected) = expected else {
+                        assert!(ran.rendered.is_err(), "{what}: nothing to render from");
+                        assert_eq!(first, StandIn::Own, "{what}: nothing is expected to stand in");
+                        release.store(true, std::sync::atomic::Ordering::Release);
+                        continue;
+                    };
+                    assert!(ran.rendered.is_ok(), "{what}: {:?}", ran.rendered.err());
+                    let actual = ran.loaded.as_ref().map(|s| s.stand_in);
+                    assert_eq!(actual, Some(expected), "{what}: what the render was made from");
+                    // the first request: right where the files say it
+                    if original != Original::DoesNotDecode && known != Known::Unanswered {
+                        assert_eq!(first, expected, "{what}: the first request asks under what the files say");
+                    } else {
+                        assert_eq!(first, StandIn::Own, "{what}: the files say nothing of it yet");
+                    }
+                    // the request after the render: right whatever the files could not say, and it finds the picture
+                    let after = lib.s.media.predicted_stand_in(&lib.photo());
+                    assert_eq!(after, expected, "{what}: the request after the render");
+                    let next = loupe(&mut lib.s, id);
+                    assert_eq!(next.view_cache.as_ref().map(|c| c.under(Some(expected))), Some(view_key(&next)), "{what}: asked under its kept key");
+                    assert!(next.cached_view().is_some(), "{what}: the picture is found");
+                    release.store(true, std::sync::atomic::Ordering::Release);
+                }
+            }
+        }
+    }
+    assert_eq!(cells, 36);
+}
+
+/// A thumbnail kept in a folder the library's layout does not put it in (device sync may be told another): the worker
+/// finds it only beside the smart previews, so while the availability is not answered the render of a photo with nothing
+/// else has nothing to be made from (the render report cannot name it); once answered, the files say it, and the picture
+/// made from it is the one asked for.
+#[test]
+fn a_thumbnail_in_another_folder_is_found_once_the_availability_is_answered_and_asked_under_after() {
+    let mut lib = Synced::new("custom-thumbs");
+    let id = lib.id;
+    let elsewhere = lib.dir.join("elsewhere/Pics");
+    lib.s.media.thumb_dir = Some(elsewhere.clone());
+    let at = crate::smart::sharded_file_path(&elsewhere, &lib.photo());
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::fs::write(&at, crate::smart::encode_as(&lcc_scenes::demo_library()[0].render(1500, 1000), None, &crate::smart::THUMB).unwrap()).unwrap();
+    // not answered yet: the worker looks beside the smart previews and finds none
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = release.clone();
+    lib.s.media.availability.set_probe(Arc::new(move |_| {
+        while !flag.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        false
+    }));
+    lib.s.media.availability.run_in_background(Arc::new(|| {}));
+    assert!(loupe(&mut lib.s, id).run().rendered.is_err(), "not found while the availability is not answered");
+    assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::Own);
+    release.store(true, std::sync::atomic::Ordering::Release);
+    // answered (the file system's answers: the original is not there, the thumbnail is)
+    lib.s.media.availability = Default::default();
+    assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::SyncThumb, "the files say it");
+    let r = loupe(&mut lib.s, id).run();
+    assert_eq!(r.loaded.map(|s| s.stand_in), Some(StandIn::SyncThumb));
+    assert!(loupe(&mut lib.s, id).cached_view().is_some(), "and the picture made from it is asked for");
+}
+
+/// Every kind of job that keeps a picture tells what backed its render, whichever runs first: the loupe's view, a 1:1
+/// build, a grid thumbnail, a variant tile and a face tile each, alone, leave the next prediction made from the smart
+/// preview that stood in for an original that does not decode.
+#[test]
+fn every_kind_of_job_reports_what_backed_its_render() {
+    type Job = fn(&mut Session, PhotoId) -> Vec<media::RenderJob>;
+    let jobs: [(&str, Job); 5] = [
+        ("the loupe's view", |s, id| vec![loupe(s, id)]),
+        // (the build's view of the photo alone: its grid thumbnail has a report of its own)
+        ("a 1:1 build", |s, id| crate::cmd::previews::jobs_for(s, id, None).into_iter().filter(|j| j.view_cache.is_some()).collect()),
+        ("a grid thumbnail", |s, id| vec![s.thumb_job(id, 256).unwrap()]),
+        ("a variant tile", |s, id| {
+            let own = (*s.develop_of(id).unwrap()).clone();
+            vec![s.variant_job(id, &own, 128).unwrap()]
+        }),
+        ("a face tile", |s, id| vec![face(s, id)]),
+    ];
+    for (n, (what, jobs)) in jobs.into_iter().enumerate() {
+        let mut lib = Synced::new(&format!("reports-{n}"));
+        let id = lib.id;
+        lib.preview_arrives();
+        lib.original_does_not_decode();
+        assert_eq!(lib.s.media.learned_stand_in_count(), 0);
+        for job in jobs(&mut lib.s, id) {
+            assert_eq!(job.run().loaded.map(|s| s.stand_in), Some(StandIn::SmartPreview), "{what}");
+        }
+        assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::SmartPreview, "{what}: reported");
+    }
+}
+
+/// A photo the files are right about is not held by the memo, and the photo's file changing does not hold the old
+/// report.
+#[test]
+fn a_render_the_files_predicted_leaves_nothing_in_the_memo() {
+    let mut lib = Synced::new("right");
+    let id = lib.id;
+    lib.preview_arrives();
+    assert_eq!(lib.s.media.predicted_stand_in(&lib.photo()), StandIn::SmartPreview, "the original is away");
+    assert_eq!(loupe(&mut lib.s, id).run().loaded.map(|s| s.stand_in), Some(StandIn::SmartPreview));
+    assert_eq!(lib.s.media.learned_stand_in_count(), 0, "the files said it");
 }
