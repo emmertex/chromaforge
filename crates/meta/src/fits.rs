@@ -21,6 +21,7 @@
 //!   focal length in millimetres. `ROWORDER = 'BOTTOM-UP'` says the file keeps its bottom row first.
 use crate::Metadata;
 use lcc_geom::Orientation;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// Bytes in a header or data block, and in a card.
@@ -40,20 +41,38 @@ pub fn is_fits(bytes: &[u8]) -> bool {
 /// A header unit's keyword cards: each keyword with the text of its value. A keyword that appears twice is a
 /// malformed header; the first one is kept, as every reader keeps it. (Keyed, so that a header of any number of cards
 /// costs a number of lookups in proportion to it: the cards are read from files that may be hostile.)
+///
+/// A card is ASCII by the standard, but capture software writes what it has (`OBJECT = 'Andromède'`, a degree sign in a
+/// comment): a card that is UTF-8 is read as it is, one that is not (a Latin-1 or Windows-1252 file) byte for byte as
+/// the characters of the same number, and only the keyword and the `= ` after it must be ASCII.
 #[derive(Debug, Default)]
 pub struct Cards<'a> {
-    entries: BTreeMap<&'a str, &'a str>,
+    entries: BTreeMap<&'a str, Cow<'a, str>>,
 }
 
 impl<'a> Cards<'a> {
-    fn push(&mut self, card: &'a str) {
-        let Some((key, value)) = split_card(card) else { return };
-        self.entries.entry(key).or_insert(value);
+    fn push(&mut self, raw: &'a [u8]) {
+        match std::str::from_utf8(raw) {
+            Ok(card) => {
+                if let Some((key, value)) = split_card(card) {
+                    self.entries.entry(key).or_insert(Cow::Borrowed(value));
+                }
+            }
+            Err(_) => {
+                let latin1: String = raw.iter().map(|&b| char::from(b)).collect();
+                if let Some((key, value)) = split_card(&latin1) {
+                    // (the keyword is ASCII, so the bytes of the card's start are the keyword's own)
+                    if let Some(key) = raw.get(..key.len()).and_then(|k| std::str::from_utf8(k).ok()) {
+                        self.entries.entry(key).or_insert_with(|| Cow::Owned(value.to_string()));
+                    }
+                }
+            }
+        }
     }
 
     /// The text of a card's value, without its comment.
-    pub fn get(&self, key: &str) -> Option<&'a str> {
-        self.entries.get(key).copied()
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.entries.get(key).map(|v| &**v)
     }
 
     /// A logical value.
@@ -87,7 +106,8 @@ impl<'a> Cards<'a> {
 /// Keyword and value text of a card (`KEYWORD = value / comment`). `None` for `END`, `COMMENT`, `HISTORY`, blank and
 /// malformed cards.
 fn split_card(card: &str) -> Option<(&str, &str)> {
-    if !card.is_ascii() {
+    // (the keyword and the `= ` are ASCII; the rest of the card, the comment's degree sign say, may not be)
+    if !card.as_bytes().get(..10)?.is_ascii() {
         return None;
     }
     let key = card.get(..8)?.trim_end();
@@ -96,8 +116,10 @@ fn split_card(card: &str) -> Option<(&str, &str)> {
     (named && key != "END").then_some((key, value_text(value)))
 }
 
-/// A card's value without its comment: a `/` ends it unless it is inside a string.
+/// A card's value without its comment: a `/` ends it unless it is inside a string. (A free-format card may have blanks
+/// before its value: a string is found after them, as [`Cards::text`] does.)
 fn value_text(value: &str) -> &str {
+    let value = value.trim_start();
     match value.strip_prefix('\'').and_then(string_end) {
         // the string's closing quote (one past the opening one) is part of the value
         Some(end) => value.get(..end.checked_add(2).unwrap_or(value.len())).unwrap_or(value),
@@ -147,12 +169,11 @@ fn unit_header(bytes: &[u8], at: usize) -> Result<(Cards<'_>, usize), Problem> {
     for _ in 0..MAX_BLOCKS {
         let block = bytes.get(pos..).and_then(|b| b.get(..BLOCK)).ok_or(Problem::NoEnd)?;
         for raw in block.as_chunks::<CARD>().0 {
-            // a card that is not text (a stray byte in a comment) is skipped; `END` is text
-            let Ok(card) = std::str::from_utf8(raw) else { continue };
-            if card.get(..8).is_some_and(|k| k.trim_end() == "END") {
+            // (`END` is found on the bytes: a stray byte in the card's blank padding does not hide it)
+            if raw.get(..8).is_some_and(|k| k.trim_ascii_end() == b"END") {
                 return Ok((cards, pos.checked_add(BLOCK).ok_or(Problem::TooLarge)?));
             }
-            cards.push(card);
+            cards.push(raw);
         }
         pos = pos.checked_add(BLOCK).ok_or(Problem::TooLarge)?;
     }
@@ -279,7 +300,12 @@ mod tests {
     use super::*;
 
     fn card(text: &str) -> String {
-        format!("{text:<80}")
+        // (80 bytes, not 80 characters: a card may hold a degree sign)
+        let mut card = text.to_string();
+        while card.len() < CARD {
+            card.push(' ');
+        }
+        card
     }
 
     fn kw(name: &str, value: impl std::fmt::Display) -> String {
@@ -414,6 +440,42 @@ mod tests {
         assert!(took < std::time::Duration::from_secs(10), "{took:?}");
         // one block more than are read: a limit, however the cards go
         assert_eq!(unit_header(&crowded_header(MAX_BLOCKS + 1), 0).err(), Some(Problem::TooLong));
+    }
+
+    /// IB08, IB09, D033: what is not ASCII in a card does not cost the card; `END` is found whatever its padding holds.
+    #[test]
+    fn a_card_with_a_byte_beyond_ascii_keeps_its_value_and_a_stray_byte_does_not_hide_end() {
+        let plain = |m: &Metadata| (m.title.clone(), m.model.clone(), m.exposure_time, m.focal_length);
+        // UTF-8: a name with an accent, a degree sign in the comments
+        let m = metadata(&fits(&[
+            text("OBJECT", "Andromède"),
+            card("INSTRUME= 'ASI 2600 \u{b0}'   / sensor \u{b0}C"),
+            card("EXPTIME =                 30.5 / seconds \u{b1}1"),
+            card("FOCALLEN=                  530 / mm \u{3bc}"),
+        ]))
+        .unwrap();
+        assert_eq!(plain(&m), (Some("Andromède".into()), Some("ASI 2600 \u{b0}".into()), Some(30.5), Some(530.0)));
+        // Latin-1 (not UTF-8): the byte stands for the character of its number
+        let mut file = fits(&[text("OBJECT", "Androm#de"), card("EXPTIME =                 30.5 / seconds #"), kw("FOCALLEN", 530)]);
+        for byte in &mut file {
+            if *byte == b'#' {
+                *byte = 0xe8;
+            }
+        }
+        assert!(std::str::from_utf8(&file).is_err());
+        assert_eq!(plain(&metadata(&file).unwrap()), (Some("Androm\u{e8}de".into()), None, Some(30.5), Some(530.0)));
+        // a keyword that is not ASCII is no keyword
+        let m = metadata(&fits(&[card("OBJ\u{c9}CT  = 'x'")])).unwrap();
+        assert!(m.title.is_none());
+        // a stray byte in the padding of the `END` card does not hide it: the header ends there, not at the data
+        let mut file = fits(&[kw("EXPTIME", 2)]);
+        let end = file.windows(4).position(|w| w == b"END ").unwrap();
+        file[end + 40] = 0xff;
+        let image = image_header(&file).unwrap();
+        assert_eq!((image.data, image.axes.clone()), (BLOCK, vec![4, 2]));
+        // blanks before a string in a free-format card: the `/` inside it is no comment
+        let m = metadata(&fits(&[card("OBJECT  =    'M 31 / Andromeda'  / the galaxy")])).unwrap();
+        assert_eq!(m.title.as_deref(), Some("M 31 / Andromeda"));
     }
 
     #[test]
