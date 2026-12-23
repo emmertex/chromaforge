@@ -81,3 +81,21 @@ fn one_photo_has_no_arrows() {
     shows(&h, ids[0]);
     assert!(rect(&h, "icon:exportNext").is_none() && rect(&h, "icon:exportPrevious").is_none());
 }
+
+/// Another photo in the middle of the selection, with the same count, first, last and active photo,
+/// is another selection: the preview starts over at the active one.
+#[test]
+fn a_photo_swapped_in_the_middle_of_the_selection_starts_over() {
+    let (mut h, _) = module([1500.0, 950.0]);
+    let ids: Vec<_> = h.app.session.visible_cloned().into_iter().take(5).collect();
+    assert_eq!(ids.len(), 5);
+    let select = |h: &mut Headless, at: [usize; 4]| {
+        let raw = at.map(|i| ids[i].0);
+        run(h, "engine.execute", json!({"command": "library.select", "params": {"ids": raw, "active": ids[1].0}}));
+    };
+    select(&mut h, [0, 1, 2, 4]);
+    run(&mut h, "ui.clickWidget", json!({"id": "icon:exportNext"}));
+    shows(&h, ids[2]);
+    select(&mut h, [0, 1, 3, 4]);
+    shows(&h, ids[1]);
+}

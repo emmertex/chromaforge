@@ -208,9 +208,11 @@ impl Module for ExportModule {
 /// exported, stays as it is.
 #[derive(Clone)]
 struct Shown {
-    /// The photos and the active one when this was chosen: another selection, or another active
-    /// photo (a click in the filmstrip), starts over.
-    of: (Vec<lcc_catalog::PhotoId>, Option<lcc_catalog::PhotoId>),
+    /// The photos and the active one when this was chosen: another selection, order or active
+    /// photo (a click in the filmstrip) starts over. Shared, so that a large selection is copied
+    /// only when it changes, not every frame.
+    ids: std::sync::Arc<[lcc_catalog::PhotoId]>,
+    active: Option<lcc_catalog::PhotoId>,
     at: usize,
 }
 
@@ -235,11 +237,12 @@ fn preview(ui: &mut egui::Ui, app: &mut LccApp, ids: &[lcc_catalog::PhotoId], re
     if n == 0 {
         return;
     }
-    let of = (ids.to_vec(), app.session.active());
-    let mut at = ui
-        .data(|d| d.get_temp::<Shown>(shown_id()))
-        .filter(|s| s.of == of)
-        .map_or_else(|| of.1.and_then(|a| ids.iter().position(|id| *id == a)).unwrap_or(0), |s| s.at);
+    let active = app.session.active();
+    let shown = ui.data(|d| d.get_temp::<Shown>(shown_id())).filter(|s| *s.ids == *ids && s.active == active);
+    let (shown_ids, mut at) = match shown {
+        Some(s) => (s.ids, s.at),
+        None => (ids.into(), active.and_then(|a| ids.iter().position(|id| *id == a)).unwrap_or(0)),
+    };
     let nav_h = if n > 1 { NAV_H } else { 0.0 };
     let top = rect.top() + pad + 28.0;
     let area = Rect::from_min_max(pos2(rect.left() + pad, top), pos2(rect.right() - pad, (rect.bottom() - pad - nav_h).max(top + 20.0)));
@@ -262,7 +265,7 @@ fn preview(ui: &mut egui::Ui, app: &mut LccApp, ids: &[lcc_catalog::PhotoId], re
         p.text(middle, Align2::CENTER_CENTER, of_n, t.font(13.0), t.text);
     }
     at = at.min(n - 1);
-    ui.data_mut(|d| d.insert_temp(shown_id(), Shown { of, at }));
+    ui.data_mut(|d| d.insert_temp(shown_id(), Shown { ids: shown_ids, active, at }));
     if let Some(id) = ids.get(at) {
         p.rect_filled(area, 4.0, t.chrome);
         draw_photo(&p, app, *id, area.shrink(6.0));
