@@ -86,14 +86,17 @@ const DROP_PROXY_THUMB_SOURCES: bool = cfg!(target_os = "android");
 /// 98: a Nikon DSLR raw whose lens only the maker note names takes that lens's database profile, when its switch is
 /// on (97 is taken by the Nikon Z corrections).
 ///
-/// 99: the engine/media/files fix pass of review 20261221-6439 changed what some files render as, with no setting changed:
+/// 99: process V17, the Lightroom Classic render stack (`LoadOptions::process` and its decode switches are part of what a
+/// decoded raw serves; the look fit of 33 is V17's). Photos on V1 to V15 render as they did at 98.
+///
+/// 101: the engine/media/files fix pass of review 20261221-6439 changed what some files render as, with no setting changed:
 /// a channel of +infinity decodes as the largest finite half-float value (it was 0, black), a clip with no recorded length
 /// shows the decoder's own early frame as its poster (it was frame 0), a photo turned a quarter turn and cropped reads
 /// the source level its turned frame needs (it read the unturned frame's, a smaller one), and the demosaic's edge constant
 /// moved. The same pass keys every kept picture by what its render depends on that survives a restart ([`KeyTerms`]),
 /// which is another key for a photo with a denoised picture, a Content-Aware fill or an AI mask, or whose original is not
 /// there (a smart preview or a thumbnail stands in for it: [`StandIn`]).
-pub const RENDER_CACHE_VERSION: u64 = 99;
+pub const RENDER_CACHE_VERSION: u64 = 101;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -264,6 +267,21 @@ pub struct LoadOptions {
     /// Correct the raw's hot, dead and stuck pixels (`sensor.pixelFix`): the camera body's known ones
     /// and the clear ones this photo shows (`crate::files::repair_pixels`).
     pub pixel_fix: bool,
+    /// Leave a raw's camera-profile tables (hue/saturation map, look table) out of the decoded pixels and hand them
+    /// to the pipeline, which applies them after the white balance at the chosen white (process V17,
+    /// [`lcc_pipeline::CameraColor::deferred_tables_gain`]); false: applied while decoding, at the as-shot white
+    /// (V1–V7).
+    pub defer_tables: bool,
+    /// Demosaic a raw with the AHD that blends its candidates where noise alone would pick one
+    /// ([`lcc_raw::Method::AhdBlend`], process V17); false: the outright pick of V1-V9 ([`lcc_raw::Method::Ahd`]).
+    pub ahd_blend: bool,
+    /// Process V17's highlight rebuild (`crate::files::rebuild_of`): fully clipped highlights
+    /// [`crate::files::HIGHLIGHT_HEADROOM`] stops above the sensor's clip, and partly clipped ones in their rim's hue
+    /// ([`lcc_raw::highlight::Rebuild::rim_hue`]), as Lightroom Classic shows them when Exposure goes down.
+    pub highlight_headroom: bool,
+    /// The photo's process number (`DevelopSettings::process`): picks a calibrated look's entry for newer processes
+    /// when the camera's calibration has one (`lcc_raw::dcp::resolve_at`); the latest process by default.
+    pub process: u32,
     /// How the raw's clipped highlights are rebuilt (`sensor.highlightMode`).
     pub highlight: lcc_raw::highlight::Mode,
     /// Which raw decoder reads each camera ([`crate::raw_decoder::key`] when the options were made): a raw decoded
@@ -297,7 +315,14 @@ impl Default for LoadOptions {
     /// default repair: [`crate::files::MosaicRepair::default`] and [`crate::merge::MergeJob::default_repair`] are made
     /// from it, and a test pins that all three agree with the develop defaults.
     fn default() -> Self {
-        LoadOptions::fresh_raw()
+        LoadOptions {
+            // (baked in: callers that use the decoded pixels directly, such as chart profiling, merges and the colour
+            // fitter, see the camera profile's colours; photo renders decode with `for_photo`, which follows the process)
+            defer_tables: false,
+            ahd_blend: false,
+            highlight_headroom: false,
+            ..LoadOptions::fresh_raw()
+        }
     }
 }
 
@@ -309,6 +334,10 @@ impl LoadOptions {
             camera: s.profile.camera.clone(),
             camera_look: s.keeps_camera_look(),
             pixel_fix: s.sensor.fixes_pixels(),
+            defer_tables: s.process.process() >= lcc_develop::Process::V17,
+            ahd_blend: s.process.process() >= lcc_develop::Process::V17,
+            highlight_headroom: s.process.process() >= lcc_develop::Process::V17,
+            process: s.process.process().version().0,
             highlight: lcc_raw::highlight::Mode::from_control(s.sensor.highlight_mode),
             decoders: crate::raw_decoder::key(),
             path: None,
@@ -352,25 +381,31 @@ impl LoadOptions {
     /// which options those are (`crate::files::film_inputs_of` remembers its answers by it).
     ///
     /// Every field is named: a new field fails to compile here until it is decided whether it changes the colour
-    /// model. The others do not: they change the pixels (outliers, pixel repair, highlights, binning) or what is
-    /// measured on them (noise), or are no setting (`path`, `known_noise`), and the colour model is read from the
-    /// file's tags and the white balance alone.
+    /// model. The process number does (it picks the camera profile's entry, `crate::camera_profiles::profile_for_at`), and
+    /// so does whether the profile's tables are deferred (`defer_tables`: the green probe is read from the tables either
+    /// applied or not). The others do not: they change the pixels (outliers, pixel repair, highlights and their
+    /// rebuild, the demosaic, binning) or what is measured on them (noise), or are no setting (`path`, `known_noise`),
+    /// and the colour model is read from the file's tags and the white balance alone.
     pub(crate) fn colour_model_key(&self) -> String {
         let LoadOptions {
             colour,
             camera,
             camera_look,
             decoders,
+            process,
+            defer_tables,
             outliers: _,
             pixel_fix: _,
             highlight: _,
+            ahd_blend: _,
+            highlight_headroom: _,
             path: _,
             keep_binned: _,
             sensor_noise: _,
             linear_noise: _,
             known_noise: _,
         } = self;
-        format!("{camera}\u{1}{camera_look}\u{1}{colour:?}\u{1}{decoders}")
+        format!("{camera}\u{1}{camera_look}\u{1}{colour:?}\u{1}{decoders}\u{1}{process}\u{1}{defer_tables}")
     }
 }
 
@@ -803,6 +838,10 @@ impl DecodedSource {
                 && (self.options.colour == options.colour || !info.is_some_and(|i| i.colorimetric))
                 && ((self.options.camera == options.camera && self.options.camera_look == options.camera_look) || !info.is_some_and(|i| i.raw))
                 && (self.options.pixel_fix == options.pixel_fix || !info.is_some_and(|i| i.raw))
+                && (self.options.defer_tables == options.defer_tables || !info.is_some_and(|i| i.raw))
+                && (self.options.ahd_blend == options.ahd_blend || !info.is_some_and(|i| i.raw))
+                && (crate::files::rebuild_of(&self.options) == crate::files::rebuild_of(options) || !info.is_some_and(|i| i.raw))
+                && (self.options.process == options.process || !info.is_some_and(|i| i.raw))
                 && (self.options.highlight == options.highlight || !info.is_some_and(|i| i.raw))
                 && (self.options.decoders == options.decoders || !info.is_some_and(|i| i.raw))
                 // (an export's binned source is not the size a view's level is)
@@ -5219,6 +5258,29 @@ pub type FileProbe = Arc<dyn Fn(&str) -> Result<ProbeInfo, String> + Send + Sync
 mod thumbnail_hash_tests {
     use super::*;
 
+    /// Process V17's decode rebuilds a raw's clipped highlights its own way (headroom, rim hue), older processes'
+    /// don't; a decoded raw serves only the one it was made for, a decoded JPEG either.
+    #[test]
+    fn a_decoded_raw_serves_only_its_own_highlight_headroom() {
+        use lcc_develop::Process;
+        let mut s = DevelopSettings { process: Process::V17.version(), ..DevelopSettings::default() };
+        let v9 = LoadOptions::of(&s);
+        s.process = Process::V7.version();
+        let v7 = LoadOptions::of(&s);
+        assert!(v9.highlight_headroom && !v7.highlight_headroom);
+        assert!(!LoadOptions::default().highlight_headroom);
+        let img = Arc::new(Rgb32f::filled(2, 2, [0.5; 3]));
+        // the same decode but for the headroom (the process is a decode option of its own)
+        let without = LoadOptions { highlight_headroom: false, ..v9.clone() };
+        let raw =
+            DecodedSource { options: without.clone(), ..DecodedSource::new(img.clone(), Some(SourceInfo { raw: true, ..SourceInfo::default() })) };
+        // V17's rebuild (headroom, rim hue) changes the pixels, so it needs its own decode
+        assert!(raw.serves(&without));
+        assert!(!raw.serves(&v9));
+        let jpeg = DecodedSource { options: v7.clone(), ..DecodedSource::new(img, Some(SourceInfo::default())) };
+        assert!(jpeg.serves(&v7) && jpeg.serves(&v9));
+    }
+
     /// A session with one JPEG. Each call names its own file: the decode share
     /// ([`crate::decode_share`]) is process-wide and keyed by path, so tests running in parallel
     /// must never share one (issue #1068: a test took another's decode, or lost its own).
@@ -7583,6 +7645,10 @@ mod tests {
             sensor_noise: _,
             linear_noise: _,
             known_noise: _,
+            defer_tables: _,
+            ahd_blend: _,
+            highlight_headroom: _,
+            process: _,
         } = base.clone();
         let noise = lcc_pipeline::sensor_noise::SourceNoise {
             a: 0.002,
@@ -7639,8 +7705,13 @@ mod tests {
             // measure, and the merge noise of one that has a mosaic's, are no loss)
             ("sensor_noise", with(&|o| o.sensor_noise = true), [false, false, false, true, true, true]),
             ("linear_noise", with(&|o| o.linear_noise = true), [true, false, false, true, true, true]),
+            // (process V17's decode switches and the process number change a raw's pixels, and nothing else's)
+            ("defer_tables", with(&|o| o.defer_tables = !base.defer_tables), [false, false, false, true, true, true]),
+            ("ahd_blend", with(&|o| o.ahd_blend = !base.ahd_blend), [false, false, false, true, true, true]),
+            ("highlight_headroom", with(&|o| o.highlight_headroom = !base.highlight_headroom), [false, false, false, true, true, true]),
+            ("process", with(&|o| o.process = base.process.wrapping_add(1)), [false, false, false, true, true, true]),
         ];
-        assert_eq!(rows.len(), 12, "one row per field");
+        assert_eq!(rows.len(), 16, "one row per field");
         for (field, want, serves) in &rows {
             assert_ne!(want, &base, "{field}: the row changes something");
             for ((what, source), expect) in sources.iter().zip(serves) {
@@ -7658,8 +7729,8 @@ mod tests {
     }
 
     /// Every field of [`LoadOptions`], and whether a change of it changes the colour model the film inputs are remembered by
-    /// ([`LoadOptions::colour_model_key`]): the camera choice, its look, the colour to start from and the decoders do, and
-    /// nothing else does (a new field fails to compile here until its row says which).
+    /// ([`LoadOptions::colour_model_key`]): the camera choice, its look, the colour to start from, the decoders, the process
+    /// number and the deferred tables do, and nothing else does (a new field fails to compile here until its row says which).
     #[test]
     fn the_colour_model_key_changes_with_exactly_the_options_that_change_the_colour_model() {
         let base = LoadOptions::default();
@@ -7676,6 +7747,10 @@ mod tests {
             sensor_noise: _,
             linear_noise: _,
             known_noise: _,
+            defer_tables: _,
+            ahd_blend: _,
+            highlight_headroom: _,
+            process: _,
         } = base.clone();
         let with = |f: &dyn Fn(&mut LoadOptions)| {
             let mut o = base.clone();
@@ -7696,8 +7771,13 @@ mod tests {
             ("sensor_noise", with(&|o| o.sensor_noise = !base.sensor_noise), false),
             ("linear_noise", with(&|o| o.linear_noise = !base.linear_noise), false),
             ("known_noise", with(&|o| o.known_noise = Some([1, 2])), false),
+            // (the process number picks the profile's entry; the deferred tables change what the green probe reads)
+            ("process", with(&|o| o.process = base.process.wrapping_add(1)), true),
+            ("defer_tables", with(&|o| o.defer_tables = !base.defer_tables), true),
+            ("ahd_blend", with(&|o| o.ahd_blend = !base.ahd_blend), false),
+            ("highlight_headroom", with(&|o| o.highlight_headroom = !base.highlight_headroom), false),
         ];
-        assert_eq!(rows.len(), 12, "one row per field");
+        assert_eq!(rows.len(), 16, "one row per field");
         for (field, changed, moves) in &rows {
             assert_ne!(changed, &base, "{field}: the row changes something");
             assert_eq!(changed.colour_model_key() != base.colour_model_key(), *moves, "{field} changed");

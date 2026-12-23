@@ -7851,6 +7851,9 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                 if local.intersects(vp) || !super::grid::synced_hold(app, *id) {
                     super::grid::request_thumb(app, *id, thumb_px, 8);
                 }
+                if let Some(photo) = app.session.catalog.photo(*id).cloned() {
+                    super::grid::show_tiny_first(app, ui.ctx(), &photo);
+                }
                 if local.intersects(vp) {
                     super::grid::note_cell(app, *id);
                 }
@@ -7900,7 +7903,8 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                     register(ui.ctx(), format!("filmmarks:{}", id.0), bar);
                     super::grid::paint_badges(p, &t, bar, ph, false, app.session.catalog.is_vignetting_reference(ph.id), ph.meta.gps.is_some());
                 }
-                let thumb = app.renderer.thumb(*id);
+                // (a failure shows as one, not as the tiny copy of an earlier thumbnail)
+                let thumb = if failed { None } else { app.renderer.thumb_or_tiny(*id) };
                 // the picture: a click outside it (on the frame) selects this photo alone
                 let mut picture = img_area;
                 if thumb.is_none() {
