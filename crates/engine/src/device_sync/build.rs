@@ -461,7 +461,7 @@ fn task(s: &mut Session, b: &Builder, id: PhotoId, want: (bool, bool), urgent: b
         // (a video's proxy is made from its poster frame)
         s.media.source_ref_uncached(&p, level)
     } else {
-        let mut r = s.media.origin_ref(&p.source, level.max_edge());
+        let mut r = s.media.origin_ref(&p, level.max_edge());
         if let SourceRef::File { options, .. } = &mut r {
             *options = crate::media::LoadOptions::for_photo(&p);
         }
@@ -660,8 +660,8 @@ mod tests {
         assert!(!b.push(Task { thumb: Some(thumb.clone()), ..demo(1, 3000, 2000) }, false), "already queued");
         assert!(b.wait_idle(Duration::from_secs(60)));
         assert!(crate::smart::is_current(&thumb, false) && crate::smart::is_current(&smart, false));
-        assert_eq!(crate::smart::load(&thumb).unwrap().image.width, 512);
-        assert!(crate::smart::load(&smart).unwrap().image.width > 512);
+        assert_eq!(crate::smart::load(&thumb, crate::media::StandIn::SyncThumb).unwrap().image.width, 512);
+        assert!(crate::smart::load(&smart, crate::media::StandIn::SmartPreview).unwrap().image.width > 512);
         assert_eq!((b.made_thumbs.load(Ordering::Relaxed), b.made_smart.load(Ordering::Relaxed)), (1, 1));
         assert_eq!(b.state(&thumb), State::Done);
         assert!(!b.push(Task { thumb: Some(thumb.clone()), ..demo(1, 3000, 2000) }, false), "done this session: not queued again");
@@ -717,6 +717,7 @@ mod tests {
         let thumb = dir.join("Thumbnails").join("ef").join("ef3.lcsp");
         let missing = SourceRef::File {
             path: dir.join("gone.jpg").to_string_lossy().into_owned(),
+            content: lcc_preview::Hash128(0),
             max_edge: 2560,
             loader: None,
             fallback: None,
@@ -764,6 +765,36 @@ mod tests {
         assert!(crate::smart::is_current(&again, false));
         assert!(b.made_thumbs.load(Ordering::Relaxed) > made);
         assert!(activity.list().is_empty());
+        b.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A proxy for other devices is made from a decode of the photo's file content (review 6439, F05): the decode a
+    /// render of the same content holds is the one it takes, and after a Reload a still-held decode of the file as it
+    /// was is not.
+    #[test]
+    fn a_proxy_is_made_from_a_decode_of_the_photos_file_content() {
+        let (mut s, probe) = crate::tests_source_key::probe_session();
+        let dir = temp("content");
+        // (a smart preview: a thumbnail alone is decoded at a smaller size, which no render holds)
+        s.media.smart_dir = Some(dir.join("Smart Previews"));
+        let b = Builder::new(1, Activity::default());
+        let id = probe.id;
+        crate::tests_source_key::assert_decodes_for_the_photos_content(
+            "device sync proxy",
+            &mut s,
+            &probe,
+            |s| task(s, &b, id, (false, true), true).expect("a task for a photo on disk").source,
+            |s| {
+                let t = task(s, &b, id, (false, true), true).expect("a task for a photo on disk");
+                // (made again: the proxy of an earlier call is current and is never decoded for)
+                for target in t.targets() {
+                    let _ = std::fs::remove_file(target);
+                }
+                let (made, failed) = make(&t);
+                assert!(failed.is_empty() && made.len() == 1, "made {made:?}, failed {failed:?}");
+            },
+        );
         b.close();
         let _ = std::fs::remove_dir_all(&dir);
     }

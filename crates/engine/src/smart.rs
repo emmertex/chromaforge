@@ -432,14 +432,18 @@ pub fn dir(library: &Path) -> PathBuf {
 /// Where a library keeps the thumbnails device sync brings or makes ([`THUMB`]): beside the smart
 /// previews, named and sharded the same way ([`sharded_file_path`]), so a photo can hold both.
 pub fn thumb_dir(library: &Path) -> PathBuf {
-    library.join("Thumbnails")
+    library.join(THUMB_DIR_NAME)
 }
+
+/// The name of a library's thumbnails folder ([`thumb_dir`]).
+const THUMB_DIR_NAME: &str = "Thumbnails";
 
 /// The thumbnail that stands in for the smart preview at `smart` when that one is missing: the same
 /// name in the same shard of the `Thumbnails` folder beside the library's own `Smart Previews`
 /// folder ([`dir`], [`thumb_dir`]), whichever layout `smart` is in. `None` for a smart preview in a
 /// folder the user chose (thumbnails stay in the library). For the render worker's fallback, which
-/// knows only the smart preview's path.
+/// knows only the smart preview's path. What it returns is a thumbnail ([`crate::media::Proxy::thumb`]) by where it is
+/// looked for, not by what its folder is called: nothing here or after it tells the two kinds apart from a name.
 pub fn thumb_beside(smart: &Path) -> Option<PathBuf> {
     let name = smart.file_name()?;
     let parent = smart.parent()?;
@@ -731,13 +735,17 @@ pub fn mark_look_checked(dir: &Path) -> Result<(), String> {
     lcc_catalog::safe_file::write_atomic(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
-    load_fit(path, None)
+pub fn load(path: &Path, stand_in: crate::media::StandIn) -> Result<crate::media::DecodedSource, String> {
+    load_fit(path, None, stand_in)
 }
 
 /// [`load`], the picture no longer than `max_edge` ([`decode_fit`]; `None` or a size the proxy is within: its own
-/// size).
-pub fn load_fit(path: &Path, max_edge: Option<usize>) -> Result<crate::media::DecodedSource, String> {
+/// size). `stand_in` is which kind of stand-in the file at `path` is (a smart preview or a thumbnail device sync
+/// brought), as the caller chose it ([`crate::media::Proxy`]): the decode records it as what its pixels came from.
+pub fn load_fit(path: &Path, max_edge: Option<usize>, stand_in: crate::media::StandIn) -> Result<crate::media::DecodedSource, String> {
+    // (the version is taken before the file is read: one replaced in between has the older version with the newer pixels,
+    // where one taken after would have the newer version with the older pixels, which a later request would be served)
+    let version = crate::files::file_version(path);
     let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     decode_fit(&b, max_edge).map(|(image, camera_tone, info)| crate::media::DecodedSource {
         image: Arc::new(image),
@@ -745,7 +753,9 @@ pub fn load_fit(path: &Path, max_edge: Option<usize>) -> Result<crate::media::De
         camera_tone,
         denoised: None,
         options: Default::default(),
-        from_proxy: true,
+        stand_in,
+        stand_in_version: version,
+        built_on_arrival: None,
         reduced: false,
     })
 }
@@ -894,7 +904,7 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
         // the longer header is still read by the validity check, and the curve by `load`
         assert!(is_valid(&path));
-        let loaded = load(&path).unwrap();
+        let loaded = load(&path, crate::media::StandIn::SmartPreview).unwrap();
         assert_eq!(loaded.camera_tone, Some(tone));
         let header = lcc_pipeline::SourceInfo { raw: true, ..Default::default() };
         assert_eq!(loaded.info_or(header).camera_tone, Some(tone));
@@ -1281,7 +1291,7 @@ mod tests {
         let (old_bytes, new_bytes) = (encode_as(&img, None, &old).unwrap(), encode_as(&img, None, &THUMB).unwrap());
         std::fs::write(&path, &old_bytes).unwrap();
         assert!(is_current(&path, false) && is_current(&path, true), "not stale: the encoding is the same");
-        assert_eq!(load(&path).unwrap().image.width, 1024, "and it still opens at its own size");
+        assert_eq!(load(&path, crate::media::StandIn::SmartPreview).unwrap().image.width, 1024, "and it still opens at its own size");
         assert_eq!(decode(&new_bytes).unwrap().0.width, 512);
         assert!(new_bytes.len() * 2 < old_bytes.len(), "the new one is the lighter ({} against {})", new_bytes.len(), old_bytes.len());
         let _ = std::fs::remove_dir_all(&dir);

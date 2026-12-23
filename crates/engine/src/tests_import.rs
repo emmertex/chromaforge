@@ -1794,7 +1794,8 @@ fn smart_previews_keep_the_decoder_facts_offline_edits_need() {
         assert_eq!(r["built"], 1, "{r}");
         s.set_develop(id, edit, "reproduction").unwrap();
         let dir = s.media.smart_dir.clone().unwrap();
-        let stored = crate::smart::load(&crate::smart::sharded_file_path(&dir, s.catalog.photo(id).unwrap())).unwrap();
+        let stored =
+            crate::smart::load(&crate::smart::sharded_file_path(&dir, s.catalog.photo(id).unwrap()), crate::media::StandIn::SmartPreview).unwrap();
         let mut online = s.render_job(id, 96, 96, false, true).unwrap();
         // the proxy's own (post-JPEG) pixels, with the facts the original source had: the offline
         // render must reach the same picture through the facts the proxy stored
@@ -4085,7 +4086,7 @@ fn an_unlistable_folder_is_reported_by_the_scan() {
     write_png(&src.join("a.png"), 1);
     write_png(&src.join("locked").join("b.png"), 2);
     let Some(locked) = Unlistable::new(&src.join("locked")) else {
-        eprintln!("skipped: this process can still list a folder it was denied");
+        lcc_testkit::skip!(System, "this process can still list a folder it was denied");
         let _ = std::fs::remove_dir_all(&src);
         return;
     };

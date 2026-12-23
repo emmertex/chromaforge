@@ -20,6 +20,8 @@
 pub mod depth;
 #[cfg(feature = "sam")]
 mod download;
+#[cfg(any(feature = "sam", test))]
+pub(crate) mod identity;
 pub mod models;
 mod parts;
 pub mod scene;

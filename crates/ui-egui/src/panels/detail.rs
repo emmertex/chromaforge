@@ -548,6 +548,25 @@ pub(crate) fn pan_image(app: &mut LccApp, area: Rect, img: Rect, delta: egui::Ve
     let _ = app.run("view.navigate", json!({"pan": pan}));
 }
 
+/// Whether a left press on the view has ended the glide a wheel notch or scroll left behind: true on the
+/// press and on the frames where the rest of that glide still arrives, which is then dropped. New wheel or
+/// pinch input is taken as ever.
+fn stop_glide(ui: &egui::Ui, resp: &egui::Response) -> bool {
+    let key = egui::Id::new("loupe-glide-stopped");
+    let pressed = resp.contains_pointer() && ui.input(|i| i.pointer.primary_pressed());
+    let fresh = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. } | egui::Event::Zoom(_))));
+    let gliding = ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO || i.zoom_delta() != 1.0);
+    let was = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    let stopped = gliding && (pressed || (was && !fresh));
+    ui.data_mut(|d| d.insert_temp(key, stopped));
+    if stopped {
+        ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("loupe-wheel-zoom")));
+        ui.ctx().input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+        ui.ctx().request_repaint();
+    }
+    stopped
+}
+
 /// A drag with the middle button (the mouse wheel pressed) pans the zoomed photo whatever tool is
 /// active, so the healing brush, mask brushes and crop never paint or move while you look around;
 /// the hand cursor shows while it does.
@@ -1545,13 +1564,16 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     let in_pane = |pane: Rect, image: Rect| image.translate(pane.center() - main_area.center());
     let mut navigating = false;
+    // With the Crop tool open a press ends what is left of a zoom's or scroll's glide, so that it acts on
+    // the crop as drawn, at once
+    let glide_stopped = crop_tool && stop_glide(ui, &resp);
     // With the crop box mode the view pans and zooms what it really shows, where it holds it: the
     // turned photo (or all the crop may reach). A pan after a straightening then starts without a jump.
     let still = crop_tool && app.ui.settings.crop_drag_moves == CropDragMoves::Box;
     let held = app.crop_hold.as_ref().filter(|_| still).map(|h| (h.reach, h.size));
     for &view_area in &areas {
         let (view_img, native) = held.unwrap_or((in_pane(view_area, img_rect), native));
-        if navigate_gesture(app, ui, &resp, view_area, view_img, native) || middle_pan(app, ui, &resp, view_area, view_img) {
+        if (!glide_stopped && navigate_gesture(app, ui, &resp, view_area, view_img, native)) || middle_pan(app, ui, &resp, view_area, view_img) {
             navigating = true;
             target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
             img_rect = target_rect;
@@ -2450,9 +2472,16 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     // (the White Balance Selector's wheel steps its sample size, not the view: its loupe is drawn on those frames too,
     // so the grid shows the new size at once instead of vanishing for a frame on each notch)
-    if !navigating || app.ui.tool == "wbPicker" {
+    // The crop frame, its shade and handles are drawn on every frame, while the view moves too (the tools
+    // drawn by the Crop panel's Straighten and Guided Upright stay as the others)
+    let crop_shown = right == RightPanel::Crop && !matches!(app.ui.tool.as_str(), "straighten" | "guidedUpright");
+    if !navigating || app.ui.tool == "wbPicker" || crop_shown {
         match right {
-            RightPanel::Crop => crop_overlay(app, ui, &resp, &map, &frame, &d, id),
+            // (a moving view only draws the crop; a button held or let go is still taken)
+            RightPanel::Crop => {
+                let input = !navigating || ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
+                crop_overlay(app, ui, &resp, &map, &frame, &d, id, input);
+            }
             // the Transform section's Guided Upright: the guides over the Edit panel, no crop box
             RightPanel::Edit if guided => {
                 guided_tool(app, ui, &resp, &map, &frame, &d, id);
@@ -4381,8 +4410,19 @@ pub(crate) fn click_zoom_and_pan(app: &mut LccApp, resp: &egui::Response, img: R
 
 // ------------------------------------------------------------------------ crop
 
-fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, frame: &Frame, d: &DevelopSettings, id: PhotoId) {
-    if guided_tool(app, ui, resp, map, frame, d, id) {
+/// The crop tool on the photo: drawn, and (with `input`) acting on the pointer and the keys.
+#[allow(clippy::too_many_arguments)]
+fn crop_overlay(
+    app: &mut LccApp,
+    ui: &mut egui::Ui,
+    resp: &egui::Response,
+    map: &CanvasMap,
+    frame: &Frame,
+    d: &DevelopSettings,
+    id: PhotoId,
+    input: bool,
+) {
+    if input && guided_tool(app, ui, resp, map, frame, d, id) {
         return;
     }
     if app.ui.tool == "straighten" {
@@ -4390,12 +4430,12 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         return;
     }
     // hold ⌘ and drag: draw a straighten line without leaving the crop tool
-    let cmd_drag = resp.drag_started() && ui.input(|i| i.modifiers.command);
+    let cmd_drag = input && resp.drag_started() && ui.input(|i| i.modifiers.command);
     if cmd_drag || matches!(app.gesture, Some(Gesture::StraightenLine { .. })) {
         straighten_overlay(app, ui, resp, true, d.crop.geometry.angle);
         return;
     }
-    if resp.hovered() && ui.input(|i| i.modifiers.command) {
+    if input && resp.hovered() && ui.input(|i| i.modifiers.command) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
     }
     // the crop as it will be: shrunk as the render shrinks it (lens corrections; perspective with
@@ -4450,6 +4490,9 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         let s = if i < 4 { 12.0 } else { 9.0 };
         p.rect_filled(Rect::from_center_size(*h, vec2(s, 3.0)), 0.0, Color32::WHITE);
         p.rect_filled(Rect::from_center_size(*h, vec2(3.0, s)), 0.0, Color32::WHITE);
+    }
+    if !input {
+        return;
     }
     // the keyboard: each handle (and the box itself) a stand-in Tab reaches and the arrows move
     if crop_keys(app, ui, map, &handles, &pts, d, frame) {
@@ -8608,11 +8651,12 @@ mod tests {
             on_screen: false,
             cache_generation: 0,
             request_id: 1,
-            source_key: None,
+            content: None,
             photo: lcc_catalog::PhotoId(42),
             level: lcc_engine::media::SourceLevel::Full,
             source: lcc_engine::media::SourceRef::File {
                 path: "/tmp/test.jpg".to_string(),
+                content: lcc_preview::Hash128(0),
                 max_edge: 100,
                 loader: None,
                 fallback: None,

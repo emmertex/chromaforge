@@ -1148,9 +1148,31 @@ pub fn record(s: &mut Session, out: &Outcome) -> Result<Vec<String>> {
     Ok(warnings)
 }
 
+/// Failed photos logged at most, each with its reason; the rest are counted.
+const LOGGED_FAILURES: usize = 20;
+
+/// A run's failures and warnings in the app log: the result message is gone once dismissed, and the
+/// server's answer is what says why a photo wasn't published.
+fn log_failures(out: &Outcome, warnings: &[String]) {
+    let album = out.album.0;
+    for (photo, why) in out.failed.iter().take(LOGGED_FAILURES) {
+        log::warn!("publish: collection {album}: photo {} not published: {why}", photo.0);
+    }
+    if out.failed.len() > LOGGED_FAILURES {
+        log::warn!("publish: collection {album}: {} more photos not published", out.failed.len() - LOGGED_FAILURES);
+    }
+    for w in warnings {
+        log::warn!("publish: collection {album}: {w}");
+    }
+    if !out.failed.is_empty() || !out.published.is_empty() || !out.removed.is_empty() {
+        log::info!("publish: collection {album}: {} published, {} removed, {} failed", out.published.len(), out.removed.len(), out.failed.len());
+    }
+}
+
 /// A run's result: what [`record`] saved, plus the run's own warnings (the service couldn't finish it).
 pub fn report(out: &Outcome, mut warnings: Vec<String>) -> Value {
     warnings.extend(out.warnings.iter().cloned());
+    log_failures(out, &warnings);
     let mut r = json!({
         "collection": out.album.0,
         "published": out.published.iter().map(|(p, r, _, _)| json!({"id": p.0, "remoteId": r})).collect::<Vec<_>>(),

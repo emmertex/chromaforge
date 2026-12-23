@@ -211,3 +211,37 @@ fn upright_under_constrain_crop_keeps_the_crops_lock() {
     let lock = d.crop.aspect.map(|(w, h)| f64::from(w) / f64::from(h));
     assert!(lock.is_some_and(|l| (l - want).abs() < 0.01), "the crop is still locked, at its ratio: {lock:?} vs {want}");
 }
+
+/// A background Upright analysis decodes for the photo's file content (review 6439, F05): it takes the decode a render of
+/// the same content holds, and after a Reload never a still-held decode of the file as it was.
+#[test]
+fn a_background_upright_analysis_decodes_a_photo_for_its_file_content() {
+    let (mut s, probe) = crate::tests_source_key::probe_session();
+    s.upright_jobs.background = true;
+    let id = probe.id;
+    crate::tests_source_key::assert_decodes_for_the_photos_content(
+        "upright",
+        &mut s,
+        &probe,
+        move |s| {
+            let p = (**s.catalog.photo(id).unwrap()).clone();
+            s.media.source_ref(&p, SourceLevel::Preview)
+        },
+        move |s| {
+            // (off, then the mode again: each is a new analysis)
+            let mut d = (*s.develop_of(id).unwrap()).clone();
+            d.geometry.upright = Upright::Off;
+            d.geometry.upright_transform = None;
+            s.set_develop(id, d.clone(), "Upright off").unwrap();
+            d.geometry.upright = Upright::Vertical;
+            s.set_develop(id, d, "Upright").unwrap();
+            assert_eq!(s.upright_jobs.pending(), 1, "queued for the worker");
+            let t0 = std::time::Instant::now();
+            while s.upright_jobs.pending() > 0 {
+                s.upright_poll();
+                assert!(t0.elapsed().as_secs() < 60, "the analysis finishes");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        },
+    );
+}

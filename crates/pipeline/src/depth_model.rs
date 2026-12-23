@@ -60,15 +60,21 @@ pub const MODEL_EDGE: usize = 1036;
 
 /// Install (or with `None` remove) the depth model; cached depth maps are dropped.
 pub fn set_depth_model(m: Option<Arc<DepthModel>>) {
-    *MODEL.write().unwrap_or_else(PoisonError::into_inner) = m;
-    crate::auto_mask::clear_cache();
-    // (the failures too: a model installed again is asked again at once)
-    CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    set_depth_model_identified(m, crate::auto_mask::MODEL_IDENTITY_UNKNOWN);
+}
+
+/// [`set_depth_model`] for a model whose stable `identity` the installer took
+/// ([`crate::auto_mask::set_subject_model_identified`]).
+pub fn set_depth_model_identified(m: Option<Arc<DepthModel>>, identity: u64) {
+    crate::auto_mask::install_model(crate::auto_mask::ModelSlot::Depth, &MODEL, m, identity, || {
+        // (the failures too: a model installed again is asked again at once)
+        CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    });
 }
 
 /// Whether a depth model is installed.
 pub fn has_depth_model() -> bool {
-    MODEL.read().unwrap_or_else(PoisonError::into_inner).is_some()
+    crate::auto_mask::has_model(crate::auto_mask::ModelSlot::Depth)
 }
 
 /// Whether any visible mask of `s` has a Depth Range component (only those photos run the model).
@@ -163,6 +169,22 @@ pub fn range_alpha(d: f32, lo: f32, hi: f32, feather: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An install or removal empties the depth model's grids and its remembered failures (with the analyses').
+    #[test]
+    fn installing_a_depth_model_empties_its_grids_and_failures() {
+        let _caches = GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+        for present in [true, false] {
+            {
+                let mut c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+                c.grids.push((1, Plane { width: 1, height: 1, data: vec![0.5] }));
+                c.failed.push((2, std::time::Instant::now()));
+            }
+            set_depth_model_identified(present.then(|| Arc::new(|_: &[u8], _: usize, _: usize| None) as Arc<DepthModel>), 7);
+            let c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(c.grids.is_empty() && c.failed.is_empty(), "present {present}: grids and failures are forgotten");
+        }
+    }
 
     #[test]
     fn the_range_selects_its_band_and_feathers_out() {

@@ -88,10 +88,30 @@ const DROP_PROXY_THUMB_SOURCES: bool = cfg!(target_os = "android");
 ///
 /// 99: process V17, the Lightroom Classic render stack (`LoadOptions::process` and its decode switches are part of what a
 /// decoded raw serves; the look fit of 33 is V17's). Photos on V1 to V15 render as they did at 98.
-pub const RENDER_CACHE_VERSION: u64 = 100;
+///
+/// 101: the engine/media/files fix pass of review 20261221-6439 changed what some files render as, with no setting changed:
+/// a channel of +infinity decodes as the largest finite half-float value (it was 0, black), a clip with no recorded length
+/// shows the decoder's own early frame as its poster (it was frame 0), a photo turned a quarter turn and cropped reads
+/// the source level its turned frame needs (it read the unturned frame's, a smaller one), and the demosaic's edge constant
+/// moved. The same pass keys every kept picture by what its render depends on that survives a restart ([`KeyTerms`]),
+/// which is another key for a photo with a denoised picture, a Content-Aware fill or an AI mask, or whose original is not
+/// there (a smart preview or a thumbnail stands in for it: [`StandIn`]).
+pub const RENDER_CACHE_VERSION: u64 = 101;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
+
+/// The long edge of the `Thumb` source level: the largest of [`THUMB_SIZES`].
+const THUMB_SOURCE_EDGE: usize = THUMB_SIZES[THUMB_SIZES.len() - 1];
+
+/// The long edge of the `Preview` source level (the loupe's 2560 px).
+const PREVIEW_SOURCE_EDGE: usize = 2560;
+
+/// An output this long or shorter is served from the `Thumb` source ([`SourceLevel::for_size`]), which is
+/// [`THUMB_SOURCE_EDGE`] long, so an output of 513..=520 px is upscaled from the 512 px source (a few pixels of slack
+/// past the source; no reason is recorded for the 8). Pinned as it is; to hold it to 512, set this to
+/// [`THUMB_SOURCE_EDGE`] and update `thumb_level_boundaries_are_pinned`.
+const THUMB_UPSCALE_SLACK_EDGE: usize = 520;
 
 /// Face tiles are rendered at a multiple of this many pixels ([`crate::Session::face_job`]): the
 /// tile's size follows the thumbnail slider and the screen's scale, and without steps every size
@@ -105,7 +125,7 @@ pub fn face_edge(edge: usize) -> usize {
 }
 
 pub fn thumb_bucket(long_edge: usize) -> usize {
-    THUMB_SIZES.iter().copied().find(|s| *s >= long_edge).unwrap_or(512)
+    THUMB_SIZES.iter().copied().find(|s| *s >= long_edge).unwrap_or(THUMB_SOURCE_EDGE)
 }
 
 /// Memory budgets.
@@ -136,24 +156,23 @@ pub enum SourceLevel {
 impl SourceLevel {
     pub fn max_edge(self) -> usize {
         match self {
-            SourceLevel::Thumb => 512,
-            SourceLevel::Preview => 2560,
+            SourceLevel::Thumb => THUMB_SOURCE_EDGE,
+            SourceLevel::Preview => PREVIEW_SOURCE_EDGE,
             SourceLevel::Full => usize::MAX,
         }
     }
     /// Smallest level that can serve an output of `long_edge` pixels.
     pub fn for_size(long_edge: usize) -> SourceLevel {
-        match long_edge {
-            0..=520 => SourceLevel::Thumb,
-            521..=2560 => SourceLevel::Preview,
-            _ => SourceLevel::Full,
+        if long_edge <= THUMB_UPSCALE_SLACK_EDGE {
+            SourceLevel::Thumb
+        } else if long_edge <= PREVIEW_SOURCE_EDGE {
+            SourceLevel::Preview
+        } else {
+            SourceLevel::Full
         }
     }
 }
 
-/// Pixels along the source's long edge that an output `out_long` pixels long needs: a crop shows
-/// only part of the photo, so its pixels come from a source that many times larger (the source
-/// level is chosen from this, or a tight crop shown at its own pixels would be a stretched preview).
 /// `s` without its crop box and straighten angle (flips and the aspect lock kept): what an
 /// uncropped render (the crop tool's view) depends on.
 fn without_crop(s: &DevelopSettings) -> DevelopSettings {
@@ -203,8 +222,14 @@ fn rect_within(inner: lcc_geom::Rect, outer: lcc_geom::Rect) -> Option<lcc_geom:
     (r.x1 > r.x0 && r.y1 > r.y0).then_some(r)
 }
 
+/// Pixels along the source's long edge that an output `out_long` pixels long needs: a crop shows
+/// only part of the photo, so its pixels come from a source that many times larger (the source
+/// level is chosen from this, or a tight crop shown at its own pixels would be a stretched preview).
+/// The crop box is normalized to the frame after the user's Rotate Left/Right, so the size it is
+/// multiplied by is turned the same way (the rule of [`Photo::uncropped_size`], for `settings`).
 fn source_edge_needed(p: &Photo, settings: &DevelopSettings, apply_crop: bool, out_long: usize) -> usize {
     let (w, h) = (f64::from(p.width.max(1)), f64::from(p.height.max(1)));
+    let (w, h) = if settings.orientation.swaps_axes() { (h, w) } else { (w, h) };
     let r = settings.crop.geometry.rect;
     let shown = if apply_crop { (r.width() * w).max(r.height() * h) } else { w.max(h) };
     if !shown.is_finite() || shown < 1.0 {
@@ -349,6 +374,39 @@ impl LoadOptions {
     pub fn at(self, path: &str) -> LoadOptions {
         LoadOptions { path: Some(path.to_string()), ..self }
     }
+
+    /// A key for the options that change a raw's colour model (what `SourceInfo::white_scale` and `green_probe` are
+    /// worked out from): the camera choice and its look, the colour to start from, and which decoder reads each
+    /// camera. Two options with the same key give the same colour model for one file; this is the one definition of
+    /// which options those are (`crate::files::film_inputs_of` remembers its answers by it).
+    ///
+    /// Every field is named: a new field fails to compile here until it is decided whether it changes the colour
+    /// model. The process number does (it picks the camera profile's entry, `crate::camera_profiles::profile_for_at`), and
+    /// so does whether the profile's tables are deferred (`defer_tables`: the green probe is read from the tables either
+    /// applied or not). The others do not: they change the pixels (outliers, pixel repair, highlights and their
+    /// rebuild, the demosaic, binning) or what is measured on them (noise), or are no setting (`path`, `known_noise`),
+    /// and the colour model is read from the file's tags and the white balance alone.
+    pub(crate) fn colour_model_key(&self) -> String {
+        let LoadOptions {
+            colour,
+            camera,
+            camera_look,
+            decoders,
+            process,
+            defer_tables,
+            outliers: _,
+            pixel_fix: _,
+            highlight: _,
+            ahd_blend: _,
+            highlight_headroom: _,
+            path: _,
+            keep_binned: _,
+            sensor_noise: _,
+            linear_noise: _,
+            known_noise: _,
+        } = self;
+        format!("{camera}\u{1}{camera_look}\u{1}{colour:?}\u{1}{decoders}\u{1}{process}\u{1}{defer_tables}")
+    }
 }
 
 /// [`FileLoader`] for a thumbnail: a raw file that keeps smaller copies of its raw image (Lightroom's merged DNGs)
@@ -451,6 +509,270 @@ pub(crate) fn upright_size_swapped(pw: u32, ph: u32, w: usize, h: usize) -> bool
     (record - 1.0).abs() > 0.1 && near(decoded, 1.0 / record, 0.03) && !near(decoded, record, 0.1)
 }
 
+/// Defines [`StandIn`]: the enum, the list of its variants ([`StandIn::ALL`]) and the value each has in a key
+/// ([`StandIn::term`]) from the same lines, so a variant cannot be in one and not the other, and what reads the whole set
+/// (the earlier states a discard looks under, [`KeyTerms::stand_in`]'s row) is made from the list and not from a copy.
+/// The values are kept on disk: never reordered or reused, and `Own` stays 0 (which leaves every key of an ordinary photo
+/// as it was).
+macro_rules! stand_ins {
+    ($($(#[$doc:meta])* $variant:ident = $term:literal,)*) => {
+        /// What backed a render of a photo: its own file, or a picture that stood in for an original that was not there.
+        /// A kept picture is stored under it ([`KeyTerms::stand_in`]), so one made from a stand-in is never taken for the
+        /// file's own, nor for what a better stand-in (the smart preview that arrives after the thumbnail) makes.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub enum StandIn {
+            $($(#[$doc])* $variant,)*
+        }
+
+        impl StandIn {
+            /// Every stand-in, the photo's own file first.
+            pub const ALL: &'static [StandIn] = &[$(StandIn::$variant),*];
+
+            /// The value this is in a key ([`KeyTerms::stand_in`]): 0 for the photo's own file, which is what leaves every
+            /// key of an ordinary photo as it was. Never reordered or reused: it is kept on disk.
+            pub const fn term(self) -> u64 {
+                match self {
+                    $(StandIn::$variant => $term,)*
+                }
+            }
+        }
+    };
+}
+
+stand_ins! {
+    /// The photo's own file (every photo whose original is there).
+    #[default]
+    Own = 0,
+    /// The thumbnail device sync brought.
+    SyncThumb = 1,
+    /// The photo's smart preview.
+    SmartPreview = 2,
+}
+
+/// A file that stands in for an original that is not there, and which kind of stand-in it is: chosen where the file is
+/// chosen ([`MediaCache::offline_fallback_with`], [`crate::smart::thumb_beside`]) from the folder it was looked for in,
+/// and carried with the path from there to the decode ([`SourceRef::File::fallback`], [`SourceRef::Smart`]) and the key
+/// prediction ([`MediaCache::prediction`]), so no step has to work out from a folder's name what a path is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proxy {
+    pub path: std::path::PathBuf,
+    /// [`StandIn::SyncThumb`] or [`StandIn::SmartPreview`] (never [`StandIn::Own`]: this is not the photo's file).
+    pub stand_in: StandIn,
+}
+
+impl Proxy {
+    /// The photo's smart preview at `path`.
+    pub fn smart(path: std::path::PathBuf) -> Self {
+        Proxy { path, stand_in: StandIn::SmartPreview }
+    }
+
+    /// The thumbnail device sync brought, at `path`.
+    pub fn thumb(path: std::path::PathBuf) -> Self {
+        Proxy { path, stand_in: StandIn::SyncThumb }
+    }
+}
+
+/// What backed a render of a photo, down to the file: which stand-in ([`StandIn`]) and which version of its file
+/// ([`crate::files::file_version`]; 0 for the photo's own file, and for a stand-in whose file's version is not known
+/// yet). A kept picture is stored under it ([`KeyTerms::stand_in`] and [`KeyTerms::stand_in_file`]), so a picture made
+/// from a thumbnail is not served for what the smart preview makes, nor for what a thumbnail sent again over it makes.
+/// The one pair the prediction, the memo of what renders reported, the decoded source and the key written under all
+/// hold, so no two of them can name the file in two ways.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Backing {
+    pub stand_in: StandIn,
+    pub version: u64,
+}
+
+impl Backing {
+    /// The photo's own file.
+    pub const OWN: Backing = Backing { stand_in: StandIn::Own, version: 0 };
+
+    /// `stand_in` at `version` of its file. The photo's own file has no version (it is the file the photo is, whatever
+    /// its content: [`pixels_key`] names that).
+    pub const fn of(stand_in: StandIn, version: u64) -> Self {
+        match stand_in {
+            StandIn::Own => Self::OWN,
+            _ => Backing { stand_in, version },
+        }
+    }
+
+    /// `stand_in` with its file's version not known.
+    pub const fn unversioned(stand_in: StandIn) -> Self {
+        Self::of(stand_in, 0)
+    }
+}
+
+/// What a render turned out to be made from and under when it ran, as against what the job that ran it was built
+/// expecting: the file that backed it ([`Backing`]), the AI models installed while it ran, the denoised picture it took.
+/// A job is built, waits, and runs: a model installed, replaced or removed, a better file that arrived or a denoised
+/// picture that was redone in between would put the picture it makes under a key of the state it was built in, which a
+/// later request in that state would be served. What a picture is kept under is made from this ([`KeptKey::for_made`]),
+/// by [`RenderJob::made_by`] where the render runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Made {
+    pub backing: Backing,
+    /// [`models_identity`] when the render began, for a render whose masks use an automatic
+    /// selection (`None`: it uses none, or this is not known: the job's own).
+    models: Option<u64>,
+    /// [`lcc_pipeline::auto_mask::model_generation`] before the models' identity was read: a render during which it moved
+    /// may have used either model, and is kept under neither ([`Self::keepable`]).
+    generation: Option<u64>,
+    /// The denoise term of the picture the render took, when the source says which it is (`None`: the job's own).
+    denoise: Option<u64>,
+    /// Whether the original's film inputs, which a render of a source that lacks them asks for ([`RenderJob::film_lookup`]),
+    /// were got or are known not to exist; `false`: the file did not decode or could not be read, and the render went
+    /// without them (a base curve with no white scale to divide by). That may have been the machine's, a later ask may
+    /// find them, and a picture made without them is not to be kept ([`Self::keepable`]).
+    film_settled: bool,
+}
+
+impl Made {
+    /// A render backed by `backing`, with nothing else known of what it ran under: the job's own terms stand for them.
+    pub const fn of(backing: Backing) -> Self {
+        Made { backing, models: None, generation: None, denoise: None, film_settled: true }
+    }
+
+    /// Whether what a render made is to be kept: not when the AI models changed while it ran (it may have used the
+    /// one that was removed or the one that came, and either key would name the other's picture), and not when it went
+    /// without film inputs it could not get (a failure the key does not name, so the picture would stand in for the one
+    /// the inputs make until something else moved the key).
+    pub(crate) fn keepable(&self) -> bool {
+        self.film_settled && self.generation.is_none_or(|before| before == lcc_pipeline::auto_mask::model_generation())
+    }
+}
+
+/// What a prediction of a photo's stand-in was made on: the photo's file (its [`photo_source_key`]), the last arrival of a
+/// file of it from another device ([`MediaCache::arrival`]), and what was known of its original (there, missing, or not
+/// asked yet). A stand-in a render reported ([`StandInMemo`]) is believed only while all three are as they were, so a
+/// replaced file, a better file that arrived, and an original that came back (or is found to be there after not being
+/// known) each end it: what was reported was of the old state, and a picture of it must not be served for the new.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Basis {
+    source: Hash128,
+    arrival: u64,
+    original: Option<bool>,
+}
+
+#[cfg(test)]
+impl Basis {
+    /// A basis that is `n` and no other.
+    pub(crate) fn of_test(n: u64) -> Self {
+        Basis { source: Hash128(n as u128), arrival: n, original: None }
+    }
+}
+
+/// How many photos' reported stand-ins [`StandInMemo`] holds.
+pub(crate) const MEMO_PHOTOS: usize = 65_536;
+
+/// What renders reported they were actually made from, for the photos where that was not what the files known to be there
+/// say ([`MediaCache::prediction`]): an original that is there and does not decode (a raw this build cannot read, a file
+/// cut short) is stood in for by its smart preview though nothing says it is missing; a decoded source held in memory
+/// from the original still backs a render of a photo found offline since; a thumbnail kept in a folder the worker finds
+/// and the cache does not know; and, for any stand-in, which version of its file it was (which the files known to be there
+/// cannot say without reading it). A prediction made from the files alone is wrong for each of them again at every
+/// request; one made from the last render's report is right from the second. Only in memory and only per photo: it is
+/// bounded (a full one starts again, which costs each photo one render), is dropped with the photo's decoded sources
+/// ([`MediaCache::forget`]), and an entry is believed only while what it was made on still holds (its [`Basis`], and the
+/// answer the files gave then), so a stale one cannot serve a wrong picture. Shared with the jobs, which report from their
+/// worker threads.
+#[derive(Default)]
+pub(crate) struct StandInMemo {
+    learned: std::sync::Mutex<HashMap<PhotoId, Learned>>,
+}
+
+/// What the last render of a photo reported, and what it was held against.
+#[derive(Clone, Copy)]
+struct Learned {
+    basis: Basis,
+    /// What the files known to be there said when the render's job was built.
+    guessed: Backing,
+    /// What the render was made from.
+    actual: Backing,
+}
+
+impl StandInMemo {
+    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<PhotoId, Learned>> {
+        self.learned.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// What the last render of photo `id` reported, if it was made on `basis` and the files said `guessed` then as now.
+    // (the browser build predicts no stand-in: nothing there asks)
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn recall(&self, id: PhotoId, basis: Basis, guessed: Backing) -> Option<Backing> {
+        self.held().get(&id).filter(|l| l.basis == basis && l.guessed == guessed).map(|l| l.actual)
+    }
+
+    /// What the last render of photo `id` reported, whatever it was made on: the file a picture of it may have been kept
+    /// under, which a discard looks for ([`MediaCache::discard_terms`]). Not a prediction: the entry may be of a state
+    /// that has since ended.
+    pub(crate) fn last(&self, id: PhotoId) -> Option<Backing> {
+        self.held().get(&id).map(|l| l.actual)
+    }
+
+    /// A render of photo `id` predicted `guessed` from the files, on `basis`, and was backed by `actual`. A photo is
+    /// held only once the files have been wrong about it, and then it is kept up to date (an entry is not dropped when
+    /// the files are right again: the files' answer may only be right while the answers about them last).
+    pub(crate) fn learn(&self, id: PhotoId, basis: Basis, guessed: Backing, actual: Backing) {
+        let mut learned = self.held();
+        if actual == guessed && !learned.contains_key(&id) {
+            return;
+        }
+        if learned.len() >= MEMO_PHOTOS && !learned.contains_key(&id) {
+            learned.clear();
+        }
+        learned.insert(id, Learned { basis, guessed, actual });
+    }
+
+    fn forget(&self, id: PhotoId) {
+        self.held().remove(&id);
+    }
+
+    fn clear(&self) {
+        self.held().clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.held().len()
+    }
+}
+
+/// What a job reports to the [`StandInMemo`] when its render is done: the stand-in its source turned out to be made from,
+/// with what the prediction it was built on was made from.
+#[derive(Clone)]
+pub(crate) struct Learning {
+    memo: Arc<StandInMemo>,
+    photo: PhotoId,
+    basis: Basis,
+    /// What the files known to be there said, which the render is held against.
+    guessed: Backing,
+}
+
+impl Learning {
+    pub(crate) fn report(&self, actual: Backing) {
+        self.memo.learn(self.photo, self.basis, self.guessed, actual);
+    }
+
+    /// The arrival of a file from another device that the prediction was made after ([`Basis::arrival`]).
+    pub(crate) fn arrival(&self) -> u64 {
+        self.basis.arrival
+    }
+}
+
+/// What a render of a photo is expected to be made from, and what to tell the memo when it is done.
+pub(crate) struct Prediction {
+    pub(crate) backing: Backing,
+    pub(crate) learning: Option<Learning>,
+}
+
+/// What a denoised picture made with `key` ([`DenoiseSpec::key`]) is in a cache key ([`KeyTerms::denoise`]): the one place
+/// the term is made from a product's key, for the key a job asks under ([`MediaCache::denoise_salt`]) and the one it
+/// keeps its picture under ([`Made`]).
+fn denoise_term(key: &str) -> u64 {
+    Hasher128::new().str(key).finish().0 as u64 | 1
+}
+
 /// Pixels and the source interpretation learned while decoding; they must be cached together.
 #[derive(Clone)]
 pub struct DecodedSource {
@@ -463,9 +785,18 @@ pub struct DecodedSource {
     pub denoised: Option<Arc<Twin>>,
     /// The settings the file was decoded with.
     pub options: LoadOptions,
-    /// These pixels came from the photo's smart preview (an offline original), not from its file.
-    /// A refresh must never rebuild a proxy from itself: that would stamp its older look as current.
-    pub from_proxy: bool,
+    /// What these pixels came from: the photo's file, or the smart preview or thumbnail that stands in for an offline
+    /// original. A refresh must never rebuild a proxy from itself ([`Self::from_proxy`]): that would stamp its older
+    /// look as current. Set where the stand-in is decoded ([`crate::smart::load_fit`]).
+    pub stand_in: StandIn,
+    /// Which version of the stand-in's file was read ([`crate::files::file_version`], taken before it was read, so a file
+    /// replaced meanwhile reads as the older one): 0 for the photo's own file, or when the file could not be statted. What
+    /// a picture made from this is kept under ([`Backing`]), so a thumbnail sent again over a thumbnail is another key.
+    pub stand_in_version: u64,
+    /// The arrival of a file from another device ([`MediaCache::arrival`]) that the job that decoded this was built
+    /// after, when it knew ([`Learning`]): [`Session::accept`] does not keep a stand-in's decode that a later arrival
+    /// has outdated.
+    pub built_on_arrival: Option<u64>,
     /// Developed from a smaller copy of the raw image that the file keeps ([`ReducedLoader`]), not from the image
     /// itself: good for a thumbnail, never for an export.
     pub reduced: bool,
@@ -473,7 +804,27 @@ pub struct DecodedSource {
 
 impl DecodedSource {
     pub fn new(image: Arc<Rgb32f>, info: Option<SourceInfo>) -> Self {
-        DecodedSource { image, info, camera_tone: None, denoised: None, options: LoadOptions::default(), from_proxy: false, reduced: false }
+        DecodedSource {
+            image,
+            info,
+            camera_tone: None,
+            denoised: None,
+            options: LoadOptions::default(),
+            stand_in: StandIn::Own,
+            stand_in_version: 0,
+            built_on_arrival: None,
+            reduced: false,
+        }
+    }
+
+    /// What backed these pixels, with the version of its file: what [`Learning`] reports and a kept picture is keyed by.
+    pub(crate) fn backing(&self) -> Backing {
+        Backing::of(self.stand_in, self.stand_in_version)
+    }
+
+    /// These pixels came from a stand-in (the smart preview or a thumbnail), not from the photo's file.
+    pub fn from_proxy(&self) -> bool {
+        self.stand_in != StandIn::Own
     }
 
     /// Whether these pixels are what decoding with `options` gives: decoded with them, or from a source the options
@@ -482,7 +833,7 @@ impl DecodedSource {
     pub fn serves(&self, options: &LoadOptions) -> bool {
         let info = self.info.as_ref();
         // a smart preview's stored facts say raw, but it has no mosaic: no option changes its pixels
-        self.from_proxy
+        self.from_proxy()
             || ((self.options.outliers == options.outliers || !info.is_some_and(|i| i.raw))
                 && (self.options.colour == options.colour || !info.is_some_and(|i| i.colorimetric))
                 && ((self.options.camera == options.camera && self.options.camera_look == options.camera_look) || !info.is_some_and(|i| i.raw))
@@ -576,11 +927,19 @@ pub enum SourceRef {
     },
     File {
         path: String,
+        /// The file's content, as the photo it was built for names it ([`photo_source_key`]): a decode is shared only with
+        /// a decode of the same content, so a photo reloaded after its file changed under its path never takes a decode of
+        /// the old file that is still running or held (review of upstream PR #3569). It lives here, in the reference the
+        /// decode is made from, and not beside it: every `File` is built by [`MediaCache::origin_ref`] (or the analysis
+        /// decode's own builder) from the photo, and [`SourceRef::load_source`] takes no content argument, so no caller
+        /// can load a file without naming what it is the file of.
+        content: Hash128,
         max_edge: usize,
         loader: Option<FileLoader>,
-        /// The photo's smart preview, used when the original can't be read (offline drive). The
-        /// UI thread never checks whether the original is there; the render worker finds out.
-        fallback: Option<std::path::PathBuf>,
+        /// The photo's smart preview (or the thumbnail device sync brought, when it has no smart preview), used when
+        /// the original can't be read (offline drive). The UI thread never checks whether the original is there; the
+        /// render worker finds out.
+        fallback: Option<Proxy>,
         /// The `fallback` is decoded at `max_edge` (a phone's grid thumbnail: [`MediaCache::phone_thumbs`]), not whole.
         fallback_fit: bool,
         /// The photo has a cached denoised picture: load it with the plain one (see [`PairLoader`]).
@@ -594,7 +953,7 @@ pub enum SourceRef {
     /// (the level's: a grid thumbnail's 512 px, never the proxy's whole 2560 px, [`crate::smart::load_fit`];
     /// [`MediaCache::phone_thumbs`]).
     Smart {
-        path: std::path::PathBuf,
+        proxy: Proxy,
         max_edge: Option<usize>,
     },
     /// A video clip: its poster frame at `time` (`None`: [`lcc_video::default_poster_time`]),
@@ -619,18 +978,26 @@ impl SourceRef {
         }
     }
 
+    /// The content a file reference names ([`SourceRef::File::content`]); `None` for every other kind, which has no file
+    /// to name a decode for.
+    pub fn content(&self) -> Option<Hash128> {
+        match self {
+            SourceRef::File { content, .. } => Some(*content),
+            _ => None,
+        }
+    }
+
+    /// The picture of [`Self::load_source`].
     pub fn load(&self) -> Result<Arc<Rgb32f>, String> {
         self.load_source().map(|s| s.image)
     }
 
+    /// Decode this reference. A file is decoded for the content it carries ([`SourceRef::File::content`]): a decode is
+    /// shared only with jobs for the same content, so a photo reloaded after its file changed never takes a decode of
+    /// the old file that is still running or held. There is no way to ask for a decode of a file without a content:
+    /// the other kinds (a demo scene, a decoded source fitted down, a source already loaded, a smart preview, a clip's
+    /// poster) have no file content to share a decode under, and take no part in the share.
     pub fn load_source(&self) -> Result<DecodedSource, String> {
-        self.load_source_of(None)
-    }
-
-    /// [`Self::load_source`] for a job whose photo's file content is `content` (its [`RenderJob::source_key`]): a
-    /// decode is shared only with jobs for the same content, so a photo reloaded after its file changed never takes
-    /// a decode of the old file that is still running or held (review of upstream PR #3569).
-    pub fn load_source_of(&self, content: Option<Hash128>) -> Result<DecodedSource, String> {
         let image = match self {
             SourceRef::Loaded(a) => return Ok((**a).clone()),
             SourceRef::Fit { from, max_edge } => {
@@ -649,11 +1016,11 @@ impl SourceRef {
                 return Ok(DecodedSource { image: Arc::new(image), denoised: None, info, ..(**from).clone() });
             }
             SourceRef::Demo { scene, max_edge } => crate::demo::scene_pixels(scene, *max_edge)?,
-            SourceRef::File { path, max_edge, loader, fallback, fallback_fit, denoise, options, reduced } => {
+            SourceRef::File { path, content, max_edge, loader, fallback, fallback_fit, denoise, options, reduced } => {
                 // (a job that comes while another decodes the same pixels waits for that decode)
-                let fallback = fallback.as_deref().map(|sp| (sp, *fallback_fit));
+                let fallback = fallback.as_ref().map(|proxy| (proxy, *fallback_fit));
                 let decode = || Self::decode_file(path, *max_edge, loader.as_ref(), fallback, denoise.as_ref(), options, reduced.as_ref());
-                return match share_key(path, content, *max_edge, loader.as_ref(), fallback, denoise.as_ref(), options, reduced.as_ref()) {
+                return match share_key(path, *content, *max_edge, loader.as_ref(), fallback, denoise.as_ref(), options, reduced.as_ref()) {
                     Some(key) => {
                         let mut anchors: crate::decode_share::Anchors = Vec::new();
                         if let Some(l) = loader {
@@ -672,7 +1039,7 @@ impl SourceRef {
             }
             SourceRef::Video { path, time, max_edge } => Arc::new(video_poster(path, *time, *max_edge)?),
             #[cfg(not(target_arch = "wasm32"))]
-            SourceRef::Smart { path, max_edge } => return crate::smart::load_fit(path, *max_edge),
+            SourceRef::Smart { proxy, max_edge } => return crate::smart::load_fit(&proxy.path, *max_edge, proxy.stand_in),
             #[cfg(target_arch = "wasm32")]
             SourceRef::Smart { .. } => return Err("smart previews are not available here".into()),
         };
@@ -684,7 +1051,7 @@ impl SourceRef {
         path: &str,
         max_edge: usize,
         loader: Option<&FileLoader>,
-        fallback: Option<(&std::path::Path, bool)>,
+        fallback: Option<(&Proxy, bool)>,
         denoise: Option<&(DenoiseSpec, PairLoader)>,
         options: &LoadOptions,
         reduced: Option<&ReducedLoader>,
@@ -743,7 +1110,9 @@ impl SourceRef {
                             camera_tone: None,
                             denoised: twin.map(|t| Arc::new(Twin::from_product(Arc::new(t), &spec.key))),
                             options: options.clone(),
-                            from_proxy: false,
+                            stand_in: StandIn::Own,
+                            stand_in_version: 0,
+                            built_on_arrival: None,
                             reduced: false,
                         })
                     })
@@ -756,19 +1125,20 @@ impl SourceRef {
         // An offline original renders from its smart preview (no decoder facts: header ones).
         match (r, fallback) {
             #[cfg(not(target_arch = "wasm32"))]
-            (Err(e), Some((sp, fit))) if denoise.is_none_or(|(spec, _)| spec.make.is_none()) => {
-                let sp = crate::smart::resolve(sp);
-                // no smart preview: a thumbnail device sync brought, beside it, stands in the same way
-                let sp = if crate::smart::is_valid(&sp) {
-                    sp
+            (Err(e), Some((proxy, fit))) if denoise.is_none_or(|(spec, _)| spec.make.is_none()) => {
+                let sp = crate::smart::resolve(&proxy.path);
+                // no smart preview: a thumbnail device sync brought, beside it, stands in the same way (and is the
+                // thumbnail whatever folder the smart preview was looked for in: it is found in the library's own)
+                let (sp, stand_in) = if crate::smart::is_valid(&sp) {
+                    (sp, proxy.stand_in)
                 } else {
                     match crate::smart::thumb_beside(&sp).filter(|t| crate::smart::is_valid(t)) {
-                        Some(t) => t,
+                        Some(t) => (t, StandIn::SyncThumb),
                         None => return Err(e),
                     }
                 };
                 // (on a phone at the size the original was to be decoded at: a grid thumbnail's, not the proxy's own)
-                crate::smart::load_fit(&sp, fit.then_some(max_edge)).map_err(|e2| format!("{e}; smart preview: {e2}"))
+                crate::smart::load_fit(&sp, fit.then_some(max_edge), stand_in).map_err(|e2| format!("{e}; smart preview: {e2}"))
             }
             (r, _) => r,
         }
@@ -780,10 +1150,10 @@ impl SourceRef {
 /// makes the photo's denoised picture first, for an export).
 fn share_key(
     path: &str,
-    content: Option<Hash128>,
+    content: Hash128,
     max_edge: usize,
     loader: Option<&FileLoader>,
-    fallback: Option<(&std::path::Path, bool)>,
+    fallback: Option<(&Proxy, bool)>,
     denoise: Option<&(DenoiseSpec, PairLoader)>,
     options: &LoadOptions,
     reduced: Option<&ReducedLoader>,
@@ -920,6 +1290,8 @@ pub struct MediaCache {
     /// ([`Self::arrival`]). Bounded: a cleared one reads as "not seen yet", which costs one more try.
     arrived: HashMap<PhotoId, u64>,
     arrivals: u64,
+    /// What renders reported they were made from where that was not what the files said ([`StandInMemo`]).
+    learned_stand_ins: Arc<StandInMemo>,
     /// Whether originals (and smart previews) are on disk: cached and checked off the UI thread
     /// in the app (see [`crate::availability`]).
     pub availability: crate::availability::Availability,
@@ -1029,6 +1401,7 @@ impl Default for MediaCache {
             thumb_dir: None,
             arrived: HashMap::new(),
             arrivals: 0,
+            learned_stand_ins: Arc::default(),
             availability: Default::default(),
             scenes: Vec::new(),
             rendered: Arc::new(PreviewCache::memory(rendered_budget(budget))),
@@ -1075,6 +1448,7 @@ impl MediaCache {
         self.previews.clear();
         self.full.clear();
         self.profile_facts.clear();
+        self.learned_stand_ins.clear();
     }
 
     /// Forget every decoded source but `keep`'s (entering Develop under a small memory budget: the photos browsed
@@ -1277,6 +1651,7 @@ impl MediaCache {
         self.previews.retain(|e| e.0 != id);
         self.full.retain(|e| e.0 != id);
         self.profile_facts.remove(&id);
+        self.learned_stand_ins.forget(id);
     }
 
     /// What decodes of `id` have shown so far, with what the cached sources say now (see [`ProfileFacts`]).
@@ -1331,8 +1706,121 @@ impl MediaCache {
     /// it uses one (the Denoise amount is above 0 and the photo has a cached denoised picture).
     pub fn denoise_salt(&self, id: PhotoId, s: &DevelopSettings) -> u64 {
         match self.denoise.spec(id) {
-            Some(spec) if s.denoise_amount() > 0.0 => Hasher128::new().str(&spec.key).finish().0 as u64 | 1,
+            Some(spec) if s.denoise_amount() > 0.0 => denoise_term(&spec.key),
             _ => 0,
+        }
+    }
+
+    /// The [`KeyTerms`] of a render of photo `p` with `settings`: the one place they are put together.
+    pub(crate) fn key_terms(&self, p: &Photo, settings: &DevelopSettings) -> KeyTerms {
+        self.key_terms_and_learning(p, settings).0
+    }
+
+    /// [`Self::key_terms`] and what a job built on them tells the memo of stand-ins when it has rendered
+    /// ([`Prediction::learning`]): made from the one prediction, so what is reported is held against what the key says.
+    pub(crate) fn key_terms_and_learning(&self, p: &Photo, settings: &DevelopSettings) -> (KeyTerms, Option<Learning>) {
+        let prediction = self.prediction(p);
+        (self.key_terms_backed(p, settings, prediction.backing), prediction.learning)
+    }
+
+    /// The [`KeyTerms`] of a render of photo `p` with `settings` that is made from `backing`: the one place the terms
+    /// are put together, whoever knows what backs the render (the prediction of a job, a discard that predicts nothing).
+    fn key_terms_backed(&self, p: &Photo, settings: &DevelopSettings, backing: Backing) -> KeyTerms {
+        // (AI masks on an automatic selection re-render when a model is installed, removed or replaced by another)
+        let masks = lcc_pipeline::auto_mask::needed(settings);
+        let terms = KeyTerms {
+            denoise: self.denoise_salt(p.id, settings),
+            // (a Content-Aware spot when its network is switched, arrives or goes)
+            fill: lcc_pipeline::spots::fill_model_stamp(&settings.spots),
+            // (a linear DNG whose render an update of the app changed)
+            linear_dng: crate::linear_dng::cache_term(p),
+            models_identity: if masks { models_identity() } else { 0 },
+            model_generation: if masks { lcc_pipeline::auto_mask::model_generation().wrapping_add(1) } else { 0 },
+            // (what stood in, and the file as it was, are put in below: [`KeyTerms::backed_by`])
+            stand_in: 0,
+            stand_in_file: 0,
+            // (a file another device sent, a smart preview where a thumbnail stood in, renders afresh: what is shown
+            // from the old one is not this key's picture any more)
+            arrival: self.arrival(p.id),
+        };
+        // (a smart preview where a thumbnail stood in, or the original back, or another file of the same kind: what is
+        // kept of the stand-in is not this render's picture, and is found by no key that has another value)
+        terms.backed_by(backing)
+    }
+
+    /// The terms a discard of photo `p`'s pictures starts from, each to be taken through [`KeyTerms::stable_states`]: those
+    /// of its own settings made from its own file (so what the session thinks backs the photo now, and the availability
+    /// check that takes in a synchronous run, are no part of which pictures a discard looks for: the states say which
+    /// stand-in each could have been made from), and, for a photo whose last render reported a stand-in's file, those of
+    /// a render made from that file. The version of a stand-in's file is what a picture is kept under and is known only from
+    /// a render of it in this launch: one made in an earlier launch of a stand-in that has not been rendered since has
+    /// no version to look under, and is left to the cache's size limit.
+    pub(crate) fn discard_terms(&self, p: &Photo) -> Vec<KeyTerms> {
+        let own = self.key_terms_backed(p, &p.develop, Backing::OWN);
+        let last = self.learned_stand_ins.last(p.id).filter(|b| *b != Backing::OWN);
+        std::iter::once(own).chain(last.map(|b| own.backed_by(b))).collect()
+    }
+
+    /// How many photos the memo of stand-ins holds.
+    #[cfg(test)]
+    pub(crate) fn learned_stand_in_count(&self) -> usize {
+        self.learned_stand_ins.len()
+    }
+
+    /// What a render of photo `p` is expected to be made from ([`Self::prediction`]'s `stand_in`).
+    #[cfg(test)]
+    pub(crate) fn predicted_stand_in(&self, p: &Photo) -> StandIn {
+        self.prediction(p).backing.stand_in
+    }
+
+    /// What a render of photo `p` is expected to be made from, with the version of that file when it is known
+    /// ([`Self::prediction`]'s `backing`).
+    #[cfg(test)]
+    pub(crate) fn predicted_backing(&self, p: &Photo) -> Backing {
+        self.prediction(p).backing
+    }
+
+    /// What a render of photo `p` is expected to be made from: what its last render reported when that was made on the
+    /// state of the files they are in now ([`StandInMemo`]), else what the files known to be there say
+    /// ([`Self::stand_in_by_files`]); and the means to tell the memo what the render turned out to be made from. Takes the
+    /// availability's cached answers only (no check is queued, and nothing but a command-line run's or a test's
+    /// synchronous availability asks the file system), and the memo's, in memory.
+    pub(crate) fn prediction(&self, p: &Photo) -> Prediction {
+        #[cfg(not(target_arch = "wasm32"))]
+        if p.kind != MediaKind::Video
+            && let Source::File { path } = &p.source
+        {
+            let original = self.availability.peek(path);
+            let by_files = self.stand_in_by_files(p, path, original);
+            let basis = Basis { source: photo_source_key(p), arrival: self.arrival(p.id), original };
+            let backing = self.learned_stand_ins.recall(p.id, basis, by_files).unwrap_or(by_files);
+            let learning = Learning { memo: self.learned_stand_ins.clone(), photo: p.id, basis, guessed: by_files };
+            return Prediction { backing, learning: Some(learning) };
+        }
+        let _ = p;
+        Prediction { backing: Backing::OWN, learning: None }
+    }
+
+    /// What the files known to be there say a render of photo `p` is made from, given what is known of its original
+    /// (`original`: [`Availability::peek`] of `path`): its own file unless its original is known to be missing, and then
+    /// the file that would stand in ([`Self::offline_fallback`]: its smart preview, else the thumbnail device sync
+    /// brought) when that is known to be there. An answer not known yet is no stand-in (the render then looks for what
+    /// stood in under the key of the file's own, where no stand-in's picture is ever kept, finds none and renders; it
+    /// keeps what it makes under what actually backed it, [`KeptKey::for_stand_in`], and says what that was, which the
+    /// next prediction is made from). The files cannot say that an original that is there fails to decode (the render
+    /// then falls back on the stand-in), nor which file a worker finds that the cache does not know: that is what the
+    /// renders report.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stand_in_by_files(&self, p: &Photo, path: &str, original: Option<bool>) -> Backing {
+        if original != Some(false) {
+            return Backing::OWN;
+        }
+        let known = |f: &str| if f == path { original } else { self.availability.peek(f) };
+        match self.offline_fallback_with(p, path, known) {
+            // (which version of the file stands in is known from a render of it, not from the files known to be there:
+            // reading it would be a call on the file system for every photo a frame asks about)
+            Some(file) if self.availability.peek(&file.path.to_string_lossy()) == Some(true) => Backing::unversioned(file.stand_in),
+            _ => Backing::OWN,
         }
     }
 
@@ -1374,7 +1862,17 @@ impl MediaCache {
             let max_edge = level.max_edge().min(p.width.max(p.height).max(1) as usize);
             // the poster time in effect (chosen or default, inside the trim, from the stored duration),
             // the same one the video commands report
-            let time = p.video.as_ref().map(|v| lcc_video::poster_time(v.duration, v.trim_in, v.trim_out, v.poster_time));
+            // (a clip catalogued with no length (older catalogs) and no chosen frame: the decoder's own default, from the
+            // length it reads from the file. That is the frame [`pixels_key`] stands for with its bare key: a stored
+            // zero would decode frame 0 under a key that cached the 10 % one)
+            let time = p.video.as_ref().and_then(|v| {
+                let unmeasured = !(v.duration.is_finite() && v.duration > 0.0);
+                if unmeasured && v.poster_time.is_none() {
+                    None
+                } else {
+                    Some(lcc_video::poster_time(v.duration, v.trim_in, v.trim_out, v.poster_time))
+                }
+            });
             return SourceRef::Video { path: path.clone(), time, max_edge };
         }
         // a thumbnail of a photo whose preview or full source is decoded (the one in the loupe) is
@@ -1396,68 +1894,80 @@ impl MediaCache {
         // used here (no file-system call on the UI thread in the app); an original not known to
         // be offline is tried first and its smart preview is the render worker's fallback.
         #[cfg(not(target_arch = "wasm32"))]
-        if let (Source::File { path }, Some(dir)) = (&p.source, &self.smart_dir) {
-            let sharded = crate::smart::sharded_file_path(dir, p);
-            let legacy = dir.join(crate::smart::file_name(p));
-            // (an answer not known yet is no "not there": the sharded place is where a proxy is made, and the worker
-            // looks for an older flat one beside it when it is not there: `smart::resolve`)
-            let sp = if self.availability.exists(&legacy.to_string_lossy()) == Some(true)
-                && self.availability.exists(&sharded.to_string_lossy()) != Some(true)
-            {
-                legacy
-            } else {
-                sharded
-            };
-            // no smart preview, and an original not known to be here: a thumbnail device sync brought
-            // stands in the same way (a smart preview, when there is one, wins). Looked for only
-            // then, so a desktop with its originals never asks after thumbnails.
-            let sp = match &self.thumb_dir {
-                Some(td) if self.availability.exists(path) != Some(true) && self.availability.exists(&sp.to_string_lossy()) == Some(false) => {
-                    let thumb = crate::smart::sharded_file_path(td, p);
-                    if self.availability.exists(&thumb.to_string_lossy()) == Some(true) { thumb } else { sp }
-                }
-                _ => sp,
-            };
+        if let Source::File { path } = &p.source
+            && let Some(sp) = self.offline_fallback(p, path)
+        {
             // (a proxy cut short fails to load, like the offline original; the worker's fallback
             // in `SourceRef::load` only uses a proxy that passes `smart::is_valid`)
-            if self.availability.is_offline(path) && self.availability.exists(&sp.to_string_lossy()) == Some(true) {
-                return SourceRef::Smart { path: sp, max_edge: self.phone_thumbs.then_some(max_edge) };
+            if self.availability.is_offline(path) && self.availability.exists(&sp.path.to_string_lossy()) == Some(true) {
+                return SourceRef::Smart { proxy: sp, max_edge: self.phone_thumbs.then_some(max_edge) };
             }
-            let mut r = self.origin_ref(&p.source, max_edge);
+            let mut r = self.origin_ref(p, max_edge);
             if let SourceRef::File { fallback, fallback_fit, .. } = &mut r {
                 *fallback = Some(sp);
                 *fallback_fit = self.phone_thumbs;
             }
             return r;
         }
-        self.origin_ref(&p.source, max_edge)
+        self.origin_ref(p, max_edge)
     }
 
-    /// How to load `origin` at most `max_edge` pixels long, ignoring decoded sources in memory (a
-    /// render worker in another wasm instance builds its sources from this). Without a photo's load options: they are
-    /// [`Self::source_ref`]'s to add.
-    pub fn origin_ref(&mut self, origin: &Source, max_edge: usize) -> SourceRef {
-        match origin {
-            Source::Demo { scene } => {
-                if self.scenes.is_empty() {
-                    self.scenes = lcc_scenes::demo_library();
-                }
-                match self.scenes.iter().find(|s| s.id == *scene) {
-                    Some(s) => SourceRef::Demo { scene: Box::new(s.clone()), max_edge },
-                    None => SourceRef::File {
-                        path: format!("demo:{scene}"),
-                        max_edge,
-                        loader: None,
-                        fallback: None,
-                        fallback_fit: false,
-                        denoise: None,
-                        options: LoadOptions::default(),
-                        reduced: None,
-                    },
-                }
+    /// Where photo `p`'s stand-in for an original that is not there is looked for: its smart preview, or the thumbnail
+    /// a device sync brought; `None` without a smart previews folder. The one decision both [`Self::source_ref`] (the
+    /// loupe's and the grid's decode) and [`Self::analysis_source`] (the same picture, so the same masks) take, so they
+    /// cannot name two different files for one photo. Only cached answers are used (no file-system call on the UI
+    /// thread in the app).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn offline_fallback(&self, p: &Photo, original: &str) -> Option<Proxy> {
+        self.offline_fallback_with(p, original, |f| self.availability.exists(f))
+    }
+
+    /// [`Self::offline_fallback`] with the answers about a file's presence taken from `known` (the availability's cached
+    /// ones, or those that queue a check for what they do not know).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn offline_fallback_with(&self, p: &Photo, original: &str, known: impl Fn(&str) -> Option<bool>) -> Option<Proxy> {
+        let dir = self.smart_dir.as_ref()?;
+        let sharded = crate::smart::sharded_file_path(dir, p);
+        let legacy = dir.join(crate::smart::file_name(p));
+        // (an answer not known yet is no "not there": the sharded place is where a proxy is made, and the worker
+        // looks for an older flat one beside it when it is not there: `smart::resolve`)
+        let sp = if known(&legacy.to_string_lossy()) == Some(true) && known(&sharded.to_string_lossy()) != Some(true) { legacy } else { sharded };
+        // no smart preview, and an original not known to be here: a thumbnail device sync brought
+        // stands in the same way (a smart preview, when there is one, wins). Looked for only
+        // then, so a desktop with its originals never asks after thumbnails.
+        Some(match &self.thumb_dir {
+            Some(td) if known(original) != Some(true) && known(&sp.to_string_lossy()) == Some(false) => {
+                let thumb = crate::smart::sharded_file_path(td, p);
+                if known(&thumb.to_string_lossy()) == Some(true) { Proxy::thumb(thumb) } else { Proxy::smart(sp) }
             }
+            _ => Proxy::smart(sp),
+        })
+    }
+
+    /// How to load photo `p`'s own source at most `max_edge` pixels long, ignoring decoded sources in memory (a
+    /// render worker in another wasm instance builds its sources from this). Without the photo's load options: they are
+    /// [`Self::source_ref`]'s to add. A file's reference carries the photo's content ([`photo_source_key`]), taken
+    /// here from the photo, which is why this takes the photo and not its [`Source`]: a caller that has only a source
+    /// has no content to name, and a decode of a file with none is not offered ([`Self::demo_ref`] is the one that
+    /// needs no photo, for the scene that has no file).
+    pub fn origin_ref(&mut self, p: &Photo, max_edge: usize) -> SourceRef {
+        let content = photo_source_key(p);
+        match &p.source {
+            Source::Demo { scene } => self.demo_ref(*scene, max_edge).unwrap_or_else(|| SourceRef::File {
+                // (a scene this build does not have: no loader, so the load fails with the reason)
+                path: format!("demo:{scene}"),
+                content,
+                max_edge,
+                loader: None,
+                fallback: None,
+                fallback_fit: false,
+                denoise: None,
+                options: LoadOptions::default(),
+                reduced: None,
+            }),
             Source::File { path } => SourceRef::File {
                 path: path.clone(),
+                content,
                 max_edge,
                 loader: self.file_loader.clone(),
                 fallback: None,
@@ -1469,25 +1979,39 @@ impl MediaCache {
         }
     }
 
+    /// How to load the procedural demo scene `scene` at most `max_edge` pixels long; `None` for a scene this build does
+    /// not have. It has no file and no photo: nothing of it is read from a path, so there is no content for a decode
+    /// to be shared under (the web render worker, which has the scene's name and not the photo, loads it from this).
+    pub fn demo_ref(&mut self, scene: u32, max_edge: usize) -> Option<SourceRef> {
+        if self.scenes.is_empty() {
+            self.scenes = lcc_scenes::demo_library();
+        }
+        self.scenes.iter().find(|s| s.id == scene).map(|s| SourceRef::Demo { scene: Box::new(s.clone()), max_edge })
+    }
+
     /// Picture photo `p`'s per-photo analyses (Subject, scene, depth models, sky) are made from
     /// ([`SourceInfo::analysis`]): its preview-level decode, same as the loupe's (shared while the loupe holds it,
     /// `decode_share`), read only when an analysis is needed. Every render then reads the same masks regardless of
     /// its source size or which render asked first (issue #1938). `None` for non-file stills (demo scene, clip).
     pub fn analysis_source(&self, p: &Photo) -> Option<lcc_pipeline::AnalysisSource> {
+        let source = self.analysis_source_ref(p)?;
+        Some(lcc_pipeline::AnalysisSource(Arc::new(move || source.load().ok())))
+    }
+
+    /// How [`Self::analysis_source`] loads its picture.
+    pub(crate) fn analysis_source_ref(&self, p: &Photo) -> Option<SourceRef> {
         let Source::File { path } = &p.source else { return None };
         if p.kind == MediaKind::Video {
             return None;
         }
-        // (the smart preview stands in when the original is unreadable, as for the loupe's decode)
+        // (the smart preview stands in when the original is unreadable, as for the loupe's decode: the same choice)
         #[cfg(not(target_arch = "wasm32"))]
-        let fallback = self.smart_dir.as_ref().map(|dir| {
-            let sharded = crate::smart::sharded_file_path(dir, p);
-            if self.availability.exists(&sharded.to_string_lossy()) == Some(true) { sharded } else { dir.join(crate::smart::file_name(p)) }
-        });
+        let fallback = self.offline_fallback(p, path);
         #[cfg(target_arch = "wasm32")]
         let fallback = None;
-        let source = SourceRef::File {
+        Some(SourceRef::File {
             path: path.clone(),
+            content: photo_source_key(p),
             max_edge: SourceLevel::Preview.max_edge(),
             loader: self.file_loader.clone(),
             fallback,
@@ -1495,9 +2019,7 @@ impl MediaCache {
             denoise: self.denoise.get(p.id).map(|(spec, loader)| (spec.clone(), loader.clone())),
             options: LoadOptions::for_photo(p),
             reduced: None,
-        };
-        let content = Hasher128::new().str(&pixels_key(p)).finish();
-        Some(lcc_pipeline::AnalysisSource(Arc::new(move || source.load_source_of(Some(content)).ok().map(|d| d.image))))
+        })
     }
 }
 
@@ -1510,8 +2032,10 @@ pub struct RenderJob {
     /// Assigned by a frontend to distinguish late completions, even for an identical render key.
     pub request_id: u64,
     pub cache_generation: u64,
-    /// Content identity for validating a decoded source returned after a reload.
-    pub source_key: Option<Hash128>,
+    /// The content of the photo this job is for, when its [`Self::source`] names none (a decoded source, a proxy, a
+    /// scene, a clip): [`Self::source_key`] is what everything reads, and a file's own reference decides it, so the two
+    /// never name different contents. `None` for a job of no catalog photo.
+    pub content: Option<Hash128>,
     pub photo: PhotoId,
     pub level: SourceLevel,
     pub source: SourceRef,
@@ -1523,13 +2047,14 @@ pub struct RenderJob {
     pub request: RenderRequest,
     /// Identifies the result for caching: hash of settings + request.
     pub key: u64,
-    /// Rendered-thumbnail cache and this job's key in it.
-    pub cache: Option<(Arc<PreviewCache>, Hash128)>,
+    /// Rendered-thumbnail cache and this job's key in it: the one it asks under. What it keeps is kept under the key of
+    /// what actually backed the render ([`JobCache::under`]).
+    pub cache: Option<JobCache>,
     /// Intermediate results of this view's previous renders (set by the frontend for the loupe):
     /// slider drags then only redo the stages the changed setting feeds.
     pub stages: Option<Arc<StageCache>>,
     /// Keep a full-quality result here as the photo's view preview ([`crate::Session::loupe_job`]).
-    pub view_cache: Option<(Arc<PreviewCache>, Hash128)>,
+    pub view_cache: Option<JobCache>,
     /// Keep a full-quality result also as the photo's latest picture of its kind, whatever its
     /// settings ([`PreviewCache::put_latest_with`]; the alias, [`latest_view_key`] or
     /// [`latest_thumb_key`]): what an edited photo shows while the render for its current settings
@@ -1715,17 +2240,122 @@ impl RenderJob {
     /// result's (the size a render would have had before a display fit, as a render's histogram is;
     /// as in OneSlips' `cached_view_with_histogram`).
     fn cached_view_parts(&self) -> Option<(Rgba8, Arc<Rgba8>)> {
-        let (cache, key) = self.view_cache.as_ref()?;
+        let view = self.view_cache.as_ref()?;
         if !self.cached_view_allowed() {
             return None;
         }
-        let img = cache.get_at(self.cache_generation, *key)?;
+        let img = view.cache().get_at(self.cache_generation, view.asked())?;
         // the loupe at rest asks for at least the preview level (2560 px) and shrinks the result to
         // the drawn size ([`Self::display_fit`]): a cached view as big as the drawn size serves it (a
         // 2048 px built preview for a ~1 300 px canvas), as in OneSlips (PERF-PREVIEW-REUSE). Measured
         // against the asked-for size instead, no built preview ever served the loupe at rest.
         let (w, h) = self.cached_view_size();
         Some((fit_cached(&img, w, h)?, img))
+    }
+
+    /// The key this job keeps its [`Self::cache`] picture under when the render was `made` as that says (`None`: not
+    /// known, the one it asked under). The key of what the render was made from and with, not the one a lookup built
+    /// since the better file arrived or the models changed asks under, so a render that was running meanwhile leaves
+    /// nothing a later one is served.
+    pub fn cache_key_for(&self, made: Option<Made>) -> Option<Hash128> {
+        Some(self.cache.as_ref()?.under(made))
+    }
+
+    /// The cache and key a render made from the photo's own file keeps its picture under ([`StandIn::Own`]): for an
+    /// executor that decodes nothing else (a web worker decodes the original it was sent; a face tile is cut from the
+    /// camera's preview of the file). The key is the maker's, not the one asked under: they agree when the job expects
+    /// the file ([`MediaCache::prediction`] is [`StandIn::Own`], always in the browser build) and differ for a job
+    /// built on a stand-in, whose picture is not the file's.
+    pub fn kept_for_original(&self) -> Option<(Arc<PreviewCache>, Hash128)> {
+        let c = self.cache.as_ref()?;
+        Some((c.cache.clone(), c.under(Some(Made::of(Backing::OWN)))))
+    }
+
+    /// [`Self::cache_key_for`] for [`Self::view_cache`].
+    pub fn view_key_for(&self, made: Option<Made>) -> Option<Hash128> {
+        Some(self.view_cache.as_ref()?.under(made))
+    }
+
+    /// Content identity for validating a decoded source returned after a reload, and for sharing one decode among jobs
+    /// of the same file ([`crate::export::PreparedExport`]): what the file this job decodes says it is the file of
+    /// ([`SourceRef::content`], so a source replaced after the job was made is not contradicted by a second copy), else
+    /// [`Self::content`].
+    pub fn source_key(&self) -> Option<Hash128> {
+        self.source.content().or(self.content)
+    }
+
+    /// The memo of stand-ins' learning of this job's prediction ([`JobCache::learning`]), of whichever of its caches has one.
+    fn learnings(&self) -> impl Iterator<Item = &Learning> {
+        [&self.cache, &self.view_cache].into_iter().flatten().filter_map(|c| c.learning.as_ref())
+    }
+
+    /// Tell the memo of stand-ins what backed this job's render.
+    fn report_backing(&self, backing: Backing) {
+        for learning in self.learnings() {
+            learning.report(backing);
+        }
+    }
+
+    /// What a render of this job taking `source` is made from and with, as it runs now ([`Made`]): what backed it, the
+    /// models installed this moment (and the generation they were read at, before them), and the denoised picture
+    /// the source holds. The keys it keeps its pictures under are made from this where the render runs
+    /// ([`Self::run_unguarded`]) and where a batch decodes first and renders after ([`crate::cmd::previews`]), never from
+    /// what the job was built with.
+    pub fn made_by(&self, source: &DecodedSource) -> Made {
+        self.made_with(source, self.film_lookup(&source.info_or(self.info.clone())).as_ref())
+    }
+
+    /// [`Self::made_by`] given the lookup of the film inputs the render asked for (`film`: [`Self::film_lookup`] of the
+    /// source's info), so a render that has them and a key made of what it ran with have the same answer.
+    fn made_with(&self, source: &DecodedSource, film: Option<&crate::files::FilmLookup>) -> Made {
+        let masks = lcc_pipeline::auto_mask::needed(&self.settings);
+        // (the generation before the identity: an installer records its identity before it moves the generation, so a
+        // generation that has not moved when the render is done means the identity read here is the one it ran with)
+        let generation = masks.then(lcc_pipeline::auto_mask::model_generation);
+        let models = masks.then(models_identity);
+        // (a stand-in has no denoised picture: its key keeps the term the job asked under; the photo's own file is kept
+        // under the picture it actually took: none when the saved one could not be read)
+        let denoise = if source.from_proxy() || self.settings.denoise_amount() <= 0.0 {
+            None
+        } else {
+            match source.denoised.as_ref() {
+                None => Some(0),
+                Some(twin) => twin.key.as_deref().map(denoise_term),
+            }
+        };
+        Made { backing: source.backing(), models, generation, denoise, film_settled: film.is_none_or(crate::files::FilmLookup::is_settled) }
+    }
+
+    /// The film inputs this job's render takes from the original, when it takes any: a base curve divides the scene value
+    /// by the white scale of the photo's colour model. A full decode sets it itself; a source loaded without it (a smart
+    /// preview) has it worked out from the original, as the decode would, so the preview and the full render of the photo
+    /// agree. `None`: this render asks for none (the source has a white scale, the photo no base curve, the source is not
+    /// a raw, or the photo is not a file). The lookup is remembered by the file ([`crate::files::film_inputs_lookup`]),
+    /// so asking again for the same render is not a second decode.
+    fn film_lookup(&self, info: &SourceInfo) -> Option<crate::files::FilmLookup> {
+        if info.raw
+            && info.white_scale.is_none()
+            && !self.settings.profile.base_curve.is_empty()
+            && let lcc_catalog::Source::File { path } = &self.origin
+        {
+            Some(crate::files::film_inputs_lookup(path, LoadOptions::of(&self.settings)))
+        } else {
+            None
+        }
+    }
+
+    /// What the source this job holds decoded was made from; `None` for one not decoded yet.
+    pub fn loaded_made(&self) -> Option<Made> {
+        match &self.source {
+            SourceRef::Loaded(d) => Some(self.made_by(d)),
+            _ => None,
+        }
+    }
+
+    /// The arrival of a file from another device that this job was built after, when its prediction says
+    /// ([`DecodedSource::built_on_arrival`]).
+    fn built_on_arrival(&self) -> Option<u64> {
+        self.learnings().next().map(Learning::arrival)
     }
 
     /// What a cached view of this job's photo must serve: the drawn size, else the asked-for one.
@@ -1748,11 +2378,12 @@ impl RenderJob {
     /// The frontend runs such a job on a worker of the fast lane, so it never waits behind raw
     /// decodes that hold every other worker for seconds.
     pub fn cached_view_ready(&self) -> bool {
-        let Some((cache, key)) = self.view_cache.as_ref() else { return false };
+        let Some(view) = self.view_cache.as_ref() else { return false };
+        let (cache, key) = (view.cache(), view.asked());
         if !self.cached_view_allowed() || cache.generation() != self.cache_generation {
             return false;
         }
-        let dims = cache.get_in_memory(*key).map(|i| (i.width, i.height)).or_else(|| cache.disk()?.dims(*key));
+        let dims = cache.get_in_memory(key).map(|i| (i.width, i.height)).or_else(|| cache.disk()?.dims(key));
         let (w, h) = self.cached_view_size();
         dims.is_some_and(|(iw, ih)| cached_fits(iw, ih, w, h))
     }
@@ -1864,9 +2495,9 @@ impl RenderJob {
     pub(crate) fn run_for_edits(mut self) -> RenderResult {
         lcc_gpu::on_cpu(|| {
             // (not the shared decode: another job may be making that one on the graphics card)
-            if let SourceRef::File { path, max_edge, loader, fallback, fallback_fit, denoise, options, reduced } = &self.source {
+            if let SourceRef::File { path, max_edge, loader, fallback, fallback_fit, denoise, options, reduced, .. } = &self.source {
                 let own = crate::guard::catch("the decode", || {
-                    let fallback = fallback.as_deref().map(|proxy| (proxy, *fallback_fit));
+                    let fallback = fallback.as_ref().map(|proxy| (proxy, *fallback_fit));
                     SourceRef::decode_file(path, *max_edge, loader.as_ref(), fallback, denoise.as_ref(), options, reduced.as_ref())
                 });
                 match own.and_then(|r| r) {
@@ -1908,7 +2539,7 @@ impl RenderJob {
     fn failed(&self, e: String) -> RenderResult {
         RenderResult {
             request_id: self.request_id,
-            source_key: self.source_key,
+            source_key: self.source_key(),
             placement: self.placement,
             photo: self.photo,
             level: self.level,
@@ -1958,7 +2589,7 @@ impl RenderJob {
             let histogram = Histogram::of_srgb8(&full);
             return RenderResult {
                 request_id: self.request_id,
-                source_key: self.source_key,
+                source_key: self.source_key(),
                 placement: self.placement,
                 photo: self.photo,
                 level: self.level,
@@ -1974,9 +2605,10 @@ impl RenderJob {
         }
         // (a thumbnail of these settings stored at a larger size serves a cell that needs less: fitted down;
         // a face tile likewise reuses a larger cached tile of the same face instead of re-rendering)
-        let stored = self.cache.as_ref().and_then(|(cache, key)| {
-            if let Some(img) = cache.get_at(self.cache_generation, *key) {
-                return Some((*key, img, None));
+        let stored = self.cache.as_ref().and_then(|jc| {
+            let (cache, key) = (jc.cache(), jc.asked());
+            if let Some(img) = cache.get_at(self.cache_generation, key) {
+                return Some((key, img, None));
             }
             if let Some(kept) = self.kept.as_ref().filter(|k| k.serve_larger)
                 && let Some((real, img)) = kept.larger_keys().find_map(|k| cache.get_at(self.cache_generation, k).map(|img| (k, img)))
@@ -2002,7 +2634,7 @@ impl RenderJob {
             let histogram = Histogram::of_srgb8(&image);
             return RenderResult {
                 request_id: self.request_id,
-                source_key: self.source_key,
+                source_key: self.source_key(),
                 placement: self.placement,
                 photo: self.photo,
                 level: self.level,
@@ -2019,13 +2651,14 @@ impl RenderJob {
         // a face tile of an unedited raw: cut from the camera's embedded preview when it is big enough
         // (the sensor data is never read for it), else rendered from `source` below
         if let Some(image) = self.preview_cut.as_ref().and_then(|c| c.cut()) {
-            if let Some((cache, key)) = &self.cache {
-                cache.put_at(self.cache_generation, *key, Arc::new(image.clone()));
+            // (cut from the photo's own file: the cut is made only of an original not known to be missing)
+            if let Some((cache, key)) = self.kept_for_original() {
+                cache.put_at(self.cache_generation, key, Arc::new(image.clone()));
             }
             let histogram = Histogram::of_srgb8(&image);
             return RenderResult {
                 request_id: self.request_id,
-                source_key: self.source_key,
+                source_key: self.source_key(),
                 placement: self.placement,
                 photo: self.photo,
                 level: self.level,
@@ -2047,32 +2680,42 @@ impl RenderJob {
         let closing = || lcc_gpu::shutting_down().then(|| lcc_gpu::CLOSING.to_string());
         let source = match closing() {
             Some(e) => Err(e),
-            None => self.source.load_source_of(self.source_key).and_then(|s| closing().map_or(Ok(s), Err)),
-        };
+            None => self.source.load_source().and_then(|s| closing().map_or(Ok(s), Err)),
+        }
+        .map(|source| DecodedSource { built_on_arrival: self.built_on_arrival(), ..source });
         // (on a phone, a grid thumbnail's source decoded from a proxy is not kept either: the proxy decodes again at
         // thumbnail size in a few ms, and a grid's worth of them filled the thumbnail sources' share of the budget)
-        let keep_source = keep_source && !(DROP_PROXY_THUMB_SOURCES && self.cache.is_some() && source.as_ref().is_ok_and(|s| s.from_proxy));
+        let keep_source = keep_source && !(DROP_PROXY_THUMB_SOURCES && self.cache.is_some() && source.as_ref().is_ok_and(DecodedSource::from_proxy));
         match source {
             Ok(source) if self.superseded.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) => {
                 RenderResult { loaded: keep_source.then_some(source), ..self.failed(SUPERSEDED.into()) }
             }
             Ok(source) => {
+                // what the render is made of: the decoder's facts (else the catalog's) and, for a raw source without a white
+                // scale that a base curve divides by, the film inputs of the original, as the decode would have set them
+                // (the lookup is remembered by the file, so the key and the render below are of one answer). The three ways
+                // of having none (not a raw, does not decode, could not be read) all render without inputs, deliberately:
+                // a render has nothing better to do with any. But only the first is an answer: of the other two a later ask
+                // may find the inputs (`files::UNDECODABLE_RETRY`), so what is made without them is not kept ([`Made`])
+                let mut info = source.info_or(self.info.clone());
+                let film = self.film_lookup(&info);
+                // what this render is made from and with, as it runs now: the file that backed it (the photo's own, or the
+                // smart preview or thumbnail that stood in for it, and which version of it), the AI models installed,
+                // the denoised picture it took and whether it had the film inputs it asked for
+                let made = self.made_with(&source, film.as_ref());
+                // (and what the key it asked under expected of it: told to the next prediction, so a stand-in the files
+                // did not show, or the original after all, is asked under at the next request)
+                self.report_backing(made.backing);
+                let source_key = self.source_key();
+                let (cache_key, view_key) = (self.cache_key_for(Some(made)), self.view_key_for(Some(made)));
+
                 // the plain picture, or (Denoise amount above 0 and a denoised picture cached) the mix the amount asks for
                 let src = &source.image_for(self.settings.denoise_amount());
-                // (the result if the transparency can't follow the render, made before `self.info` moves)
+                // (the result if the transparency can't follow the render)
                 let alpha_failed = self.request.alpha.then(|| self.failed("the transparency did not follow the render".into()));
-                let mut info = source.info_or(self.info);
-                // A base curve reads the white scale of the photo's colour model. A full decode sets it; a source loaded
-                // without it (a smart preview) gets it worked out from the original, as the decode would, so the preview
-                // and the full render of the photo agree. Photos without a base curve never take this branch.
-                if info.raw
-                    && info.white_scale.is_none()
-                    && !self.settings.profile.base_curve.is_empty()
-                    && let lcc_catalog::Source::File { path } = &self.origin
-                {
-                    let (w, p) = crate::files::film_inputs_of(path, LoadOptions::of(&self.settings)).unwrap_or((None, None));
-                    info.white_scale = w;
-                    info.green_probe = p;
+                if let Some(film) = &film {
+                    // (a source with none renders as one with none, whichever way it has none)
+                    (info.white_scale, info.green_probe) = film.known().unwrap_or_default();
                 }
                 // an export that keeps transparency develops the colour without the white the pixels
                 // were flattened onto, and carries the alpha through the same geometry (issue #2976)
@@ -2085,7 +2728,7 @@ impl RenderJob {
                 if let Err(e) = lcc_pipeline::check_brush_budget(src, &info, &self.settings, &self.request) {
                     return RenderResult {
                         request_id: self.request_id,
-                        source_key: self.source_key,
+                        source_key,
                         placement: self.placement,
                         photo: self.photo,
                         level: self.level,
@@ -2131,7 +2774,7 @@ impl RenderJob {
                             Some(OnScreen::Frame(frame, histogram)) => {
                                 return RenderResult {
                                     request_id: self.request_id,
-                                    source_key: self.source_key,
+                                    source_key,
                                     placement: self.placement,
                                     photo: self.photo,
                                     level: self.level,
@@ -2193,25 +2836,34 @@ impl RenderJob {
                 };
                 let full_quality = self.request.quality == Quality::Full;
                 let meta = placement_bytes(self.placement.as_ref());
-                if let Some((cache, key)) = &self.cache {
+                // (kept under what actually backed this render, not what the job expected when it was made: the
+                // better file may have come since; and not at all when the AI models changed while it ran: either key
+                // would name the other model's picture)
+                let keepable = made.keepable();
+                if let Some(cache) = self.cache.as_ref().map(JobCache::cache)
+                    && let Some(key) = cache_key
+                    && keepable
+                {
                     let img = Arc::new(rendered.image.clone());
-                    cache.put_at(self.cache_generation, *key, img.clone());
+                    cache.put_at(self.cache_generation, key, img.clone());
                     if let Some(kept) = self.kept.as_ref().filter(|_| full_quality) {
-                        kept.keep(*key, img.clone());
+                        kept.keep(key, img.clone());
                     }
                     if let Some((latest, alias)) = self.latest.as_ref().filter(|_| full_quality && self.view_cache.is_none()) {
-                        latest.put_latest_with(self.cache_generation, *alias, *key, img, false, meta.as_deref());
+                        latest.put_latest_with(self.cache_generation, *alias, key, img, false, meta.as_deref());
                     }
                 }
-                if let Some((cache, key)) = &self.view_cache
+                if let Some(cache) = self.view_cache.as_ref().map(JobCache::cache)
+                    && let Some(key) = view_key
+                    && keepable
                     && full_quality
                     && (display.is_none() || srgb.is_some())
                 {
                     // (one series per photo: a drag's updates replace each other on the way to disk)
                     let full = Arc::new(srgb.or_else(|| unfitted.take()).unwrap_or_else(|| rendered.image.clone()));
-                    cache.put_deferred_series(self.cache_generation, self.photo.0, *key, full.clone());
+                    cache.put_deferred_series(self.cache_generation, self.photo.0, key, full.clone());
                     if let Some((latest, alias)) = &self.latest {
-                        latest.put_latest_with(self.cache_generation, *alias, *key, full, false, meta.as_deref());
+                        latest.put_latest_with(self.cache_generation, *alias, key, full, false, meta.as_deref());
                     }
                 }
                 // the display fit, after the caches have the full render
@@ -2225,7 +2877,7 @@ impl RenderJob {
                 }
                 RenderResult {
                     request_id: self.request_id,
-                    source_key: self.source_key,
+                    source_key,
                     placement: self.placement,
                     photo: self.photo,
                     level: self.level,
@@ -2557,8 +3209,8 @@ impl QuickJob {
             return done(rendered(fitted(img.clone())), Some(QuickSource::Last), *have);
         }
         if let Some(job) = self.small.as_deref()
-            && let Some((cache, k)) = &job.cache
-            && let Some(img) = cache.get_at(job.cache_generation, *k)
+            && let Some(jc) = &job.cache
+            && let Some(img) = jc.cache().get_at(job.cache_generation, jc.asked())
         {
             return done(rendered(Arc::unwrap_or_clone(img)), Some(QuickSource::Small), want.or(job.placement));
         }
@@ -2716,24 +3368,548 @@ fn with_term(mut k: Hasher128, term: u64) -> Hash128 {
     k.finish()
 }
 
-/// A grid thumbnail's cache key: the photo's pixels (`content_key`), its settings, the bucket, the renderer
-/// `version`, the camera profiles, the `sensor` maps ([`sensor_key`]), and (a render from a denoised picture) its
-/// `salt`.
-fn thumb_key(content_key: &str, settings_hash: u64, bucket: usize, version: u64, sensor: u64, salt: u64) -> Hash128 {
-    let mut k = Hasher128::new();
-    k.str(content_key).u64(settings_hash).u64(bucket as u64).u64(version).u64(crate::camera_profiles::cache_key()).u64(sensor);
-    // (only a render that uses a denoised picture has it in its key, so every other thumbnail stays valid)
-    if salt != 0 {
-        k.u64(salt);
-    }
-    k.finish()
+/// How a term of [`KeyTerms`] may enter a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Class {
+    /// Recomputed from persisted content or state in every launch: in every key, the ones kept on disk too.
+    Stable,
+    /// A counter that starts again at 0 in each launch: only in a key that never leaves the process.
+    PerProcess,
 }
 
-/// Cache key of a variant thumbnail (including face tiles) from precomputed inputs.
-fn variant_key_with(pixels: &str, settings_hash: u64, edge: usize, profiles: u64, sensor: u64, linear_dng: u64) -> Hash128 {
+/// What a term is at the thumbnail-level source ([`KeyTerms::at`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtThumb {
+    /// As it is.
+    Keep,
+    /// 0: a render from the thumbnail level does not take it.
+    Zero,
+}
+
+/// One term of [`KeyTerms`]: what [`key_terms!`] makes of each line of its definition.
+pub(crate) struct Term {
+    /// The field's name.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub name: &'static str,
+    /// The tag it has in a key: never reused, never reordered ([`TERM_LEVEL`] and [`TERM_PERSISTED`] are two more).
+    pub tag: u64,
+    pub class: Class,
+    pub at_thumb: AtThumb,
+    pub get: fn(&KeyTerms) -> u64,
+    pub set: fn(&mut KeyTerms, u64),
+    /// The values the term may have had before `now` (not 0): what [`KeyTerms::stable_states`] tries, at most
+    /// `max_earlier` of them. Only a stable term has any.
+    pub earlier: fn(now: u64) -> Vec<u64>,
+    pub max_earlier: usize,
+}
+
+/// The values a term that is only there or not (a denoised picture made, a header read, a model installed) had before:
+/// not there yet.
+fn cleared(_: u64) -> Vec<u64> {
+    vec![0]
+}
+
+/// The values of a counter's earlier states are not guessed (a counter is not in a kept key).
+fn never(_: u64) -> Vec<u64> {
+    Vec::new()
+}
+
+/// The Content-Aware fill network the picture may have been made with before this one: every state the fill's model
+/// can be in ([`lcc_pipeline::spots::fill_model_stamps`]: none installed, each network), the one now left out.
+fn other_fill_networks(_: u64) -> Vec<u64> {
+    lcc_pipeline::spots::fill_model_stamps()
+}
+
+/// The models a picture may have been made under before the ones installed now ([`models_identity`]):
+/// none, and each installed model alone (the state before the others came), the one now left out. A model that was
+/// replaced by another is not here: the old one's identity is not kept, so a picture made under it is not found by a
+/// discard (the cache's size limit takes it).
+fn other_model_sets(_: u64) -> Vec<u64> {
+    let alone = lcc_pipeline::auto_mask::ModelSlot::ALL.into_iter().map(models_identity_alone);
+    std::iter::once(0).chain(alone.filter(|v| *v != 0)).collect()
+}
+
+/// How many stand-ins a picture may have been made from before the one it is made from now: every other one of
+/// [`StandIn::ALL`]. The row of [`KeyTerms::stand_in`] has it as its `up_to` and [`other_stand_ins`] never gives more
+/// (it is the one number both are made from).
+const OTHER_STAND_INS: usize = StandIn::ALL.len() - 1;
+
+/// The stand-ins a picture may have been made from before this one ([`StandIn::term`]): each of [`StandIn::ALL`] (the
+/// photo's own file, the thumbnail, the smart preview) but the one now, which is [`OTHER_STAND_INS`] of them for a value
+/// that is a stand-in's (a value that is none, which a key never has, gets as many as there are room for).
+fn other_stand_ins(now: u64) -> Vec<u64> {
+    StandIn::ALL.iter().map(|s| s.term()).filter(|v| *v != now).take(OTHER_STAND_INS).collect()
+}
+
+/// Defines [`KeyTerms`]: the struct and the one table of its terms ([`KeyTerms::TERMS`]) are made from the same lines,
+/// so a term cannot be in one and not the other, and every use of the terms ([`KeyTerms::persisted`], [`KeyTerms::fold`],
+/// [`KeyTerms::at`], [`KeyTerms::stable_states`], the tests' lists) goes through the table. A new term is one line here
+/// (its class, its field, its tag, what it is at the thumbnail level, its earlier values and how many at most) and its
+/// value where [`MediaCache::key_terms`] builds the struct (which names every field).
+macro_rules! key_terms {
+    ($($(#[$doc:meta])* $class:ident $field:ident = $tag:literal, at_thumb $thumb:ident, earlier $earlier:expr, up_to $max:expr;)*) => {
+        /// What a render of a photo with some settings depends on beyond its pixels, its settings and its size: the one
+        /// place those terms are collected ([`MediaCache::key_terms`]) and the one way they enter a key
+        /// ([`Self::persisted`], [`Self::fold`]). Every cache key of a render takes its terms from here, so a term added
+        /// here reaches all of them.
+        ///
+        /// There are two kinds ([`Class`]), and a key takes the kind that fits where it lives:
+        /// - **stable** terms are computed from persisted content or state (a denoised picture's name, the Content-Aware
+        ///   fill network, the linear-DNG renderer, which AI models are installed and which files they are, and what
+        ///   backed the render: the photo's own file or the thumbnail or smart preview that stood in for it), so a launch
+        ///   that knows them has the same value as the last one for the same photo in the same state. A launch may not
+        ///   know one yet: the linear-DNG term is 0 until a header of the photo has been read in this process, and the
+        ///   models' term is 0 until the models are installed (they load after the session starts), so early in a launch
+        ///   the same photo can have another key and miss once (a miss, not a stale picture). A key that may be written
+        ///   to the disk cache (kept view, 1:1, variant and face tile, grid thumbnail, [`kept_key`], [`thumb_key`]) takes
+        ///   these alone ([`Self::persisted`]).
+        /// - **per-process** terms are counters that restart at 0 with every launch (the peer-sync arrival number, the
+        ///   auto-mask model generation). In a persisted key one launch's value would be another launch's for a
+        ///   different state (a stale picture served), and a picture made under one would never be found again. They
+        ///   enter only keys that never leave the process ([`memory_key`], the quick view's job key), through
+        ///   [`Self::fold`].
+        ///
+        /// Each term enters a key through its own tag, so no two values can cancel and none stands for another.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub(crate) struct KeyTerms {
+            $($(#[$doc])* pub $field: u64,)*
+        }
+
+        impl KeyTerms {
+            /// The terms, in the order their tags enter a key.
+            pub(crate) const TERMS: &'static [Term] = &[$(Term {
+                name: stringify!($field),
+                tag: $tag,
+                class: Class::$class,
+                at_thumb: AtThumb::$thumb,
+                get: |t| t.$field,
+                set: |t, v| t.$field = v,
+                earlier: $earlier,
+                max_earlier: $max,
+            },)*];
+        }
+    };
+}
+
+key_terms! {
+    /// Stable: the key of the photo's denoised product ([`MediaCache::denoise_salt`]). 0 when it uses none.
+    Stable denoise = 0x01, at_thumb Keep, earlier cleared, up_to 1;
+    /// Stable: the Content-Aware fill network ([`lcc_pipeline::spots::fill_model_stamp`]). 0 when no spot uses one.
+    Stable fill = 0x02, at_thumb Keep, earlier other_fill_networks, up_to 3;
+    /// Stable: the linear-DNG renderer ([`crate::linear_dng::cache_term`]). 0 for any other photo, or one not read yet.
+    Stable linear_dng = 0x03, at_thumb Keep, earlier cleared, up_to 1;
+    /// Stable: which AI models are installed ([`models_identity`]: a hash of each model's path,
+    /// file length and modification time, taken when it was installed), for a photo whose masks use an automatic
+    /// selection. 0 for any other photo, or when no model is installed. Another model (another path, or a file with
+    /// another size or time) is another value, in every launch; a file replaced under a running launch is read by the
+    /// next one (the installer reads its version once).
+    Stable models_identity = 0x04, at_thumb Keep, earlier other_model_sets, up_to 4;
+    /// Stable: what backed the render ([`StandIn::term`], [`MediaCache::prediction`]): 0 for the photo's own file,
+    /// 1 when the thumbnail device sync brought stood in for it, 2 when its smart preview did. A picture made from a
+    /// stand-in is kept under its value and found only by a job that expects the same stand-in, so the better file's
+    /// arrival (or the original's return) finds none of them. 0 at the thumbnail level, which the better file changes
+    /// little of.
+    Stable stand_in = 0x09, at_thumb Zero, earlier other_stand_ins, up_to OTHER_STAND_INS;
+    /// Stable: which version of the stand-in's file was read ([`Backing::version`], [`crate::files::file_version`]): 0
+    /// for the photo's own file, and for a stand-in whose file's version is not known yet. A thumbnail sent again over
+    /// a thumbnail, or a smart preview made again over a smart preview, is the same kind and another version, so what
+    /// was kept of the old file is found by no key of the new. Its earlier values are not listed (a version is kept
+    /// apart from the others by being one of too many to name): a discard looks under the one the photo's last render
+    /// reported ([`MediaCache::discard_terms`]).
+    Stable stand_in_file = 0x0A, at_thumb Zero, earlier never, up_to 0;
+    /// Per process: the auto-mask model generation plus one (so a fresh process is not 0), for such a photo.
+    PerProcess model_generation = 0x05, at_thumb Keep, earlier never, up_to 0;
+    /// Per process: the last arrival of the photo's file from another device ([`MediaCache::arrival`]): 0 for none, and
+    /// for a render from the thumbnail-level source ([`Self::at`]).
+    PerProcess arrival = 0x06, at_thumb Zero, earlier never, up_to 0;
+}
+
+/// The tag a source level has in a key (the terms' are in [`KeyTerms::TERMS`]).
+pub(crate) const TERM_LEVEL: u64 = 0x07;
+/// The tag the stable terms have, as one number, in [`KeyTerms::fold`].
+pub(crate) const TERM_PERSISTED: u64 = 0x08;
+
+/// The most states [`KeyTerms::stable_states`] may give for one photo: each is a key looked for on disk per photo when old
+/// 1:1 previews are discarded, and every stable term multiplies the count. A new stable term, or one with more earlier
+/// values, that takes it past this stops the build ([`KeyTerms::max_stable_states`]). It is 256 since the AI models'
+/// term has an earlier value for none and each model alone (up to 4), which makes the worst case 240: a photo with a
+/// denoised picture, a fill network, a linear DNG, a model and a stand-in all at once, each in every earlier state. A
+/// photo with one of them has 2 to 5 states; the worst case costs 240 hashes per photo, only for such a photo.
+pub(crate) const MAX_STABLE_STATES: usize = 256;
+
+const _: () = assert!(
+    KeyTerms::max_stable_states() <= MAX_STABLE_STATES,
+    "the stable terms have more states than MAX_STABLE_STATES: lower a term's `up_to` or raise the cap knowing what it costs"
+);
+
+/// `terms` (tag, value) as one number: 0 when every value is 0 (no term), else a hash of the tagged values that is
+/// never 0. A term whose value is 0 is left out, so it is not in a key it does not apply to.
+fn tagged(terms: impl IntoIterator<Item = (u64, u64)>) -> u64 {
     let mut k = Hasher128::new();
-    k.str(pixels).str("variant").u64(settings_hash).u64(edge as u64).u64(RENDER_CACHE_VERSION).u64(profiles).u64(sensor);
-    with_term(k, linear_dng)
+    let mut any = false;
+    for (tag, value) in terms.into_iter().filter(|(_, v)| *v != 0) {
+        k.u64(tag).u64(value);
+        any = true;
+    }
+    if any { k.finish().0 as u64 | 1 } else { 0 }
+}
+
+/// One number for the models' `identities` (as [`lcc_pipeline::auto_mask::ModelSlot::ALL`] orders them), 0 when none is
+/// installed: each slot enters as a (slot tag, identity) term of [`tagged`], the one fold every key term uses, so the
+/// same model in another slot is another number and a slot with no model is left out (the number of one model alone
+/// does not depend on the others being absent in some other way).
+pub(crate) fn models_identity_of(identities: [u64; lcc_pipeline::auto_mask::ModelSlot::ALL.len()]) -> u64 {
+    tagged(lcc_pipeline::auto_mask::ModelSlot::ALL.iter().zip(identities).map(|(slot, id)| (slot.tag(), id)))
+}
+
+/// Which AI models are installed and which they are, as one number that is the same in every launch that has the same
+/// model files installed in the same places (0 when no model is). Unlike [`lcc_pipeline::auto_mask::model_generation`],
+/// a counter that starts at 0 in each launch, it is a stable name: a picture kept on disk under it is found again by
+/// the next launch, and a model replaced by another (another path, another file) moves it. A model file replaced in
+/// place under a running launch is not noticed before the next launch: the installer read its version once.
+pub(crate) fn models_identity() -> u64 {
+    models_identity_of(lcc_pipeline::auto_mask::model_identities())
+}
+
+/// [`models_identity`] as it was while only the model of `slot` was installed, 0 when `slot` has none: one of the
+/// states a picture made before the other models came was kept under.
+pub(crate) fn models_identity_alone(slot: lcc_pipeline::auto_mask::ModelSlot) -> u64 {
+    let mut only = [0; lcc_pipeline::auto_mask::ModelSlot::ALL.len()];
+    if let Some(one) = only.get_mut(slot.index()) {
+        *one = lcc_pipeline::auto_mask::model_identity(slot);
+    }
+    models_identity_of(only)
+}
+
+impl KeyTerms {
+    /// These terms for a render made from `backing`: its stand-in and the version of its file, the one place the pair is
+    /// put in (the prediction of a job and the key a render keeps its picture under both take it from here).
+    pub(crate) fn backed_by(self, backing: Backing) -> Self {
+        KeyTerms { stand_in: backing.stand_in.term(), stand_in_file: Backing::of(backing.stand_in, backing.version).version, ..self }
+    }
+
+    /// The terms of one class, as (tag, value).
+    fn tagged_of(&self, class: Class) -> impl Iterator<Item = (u64, u64)> + '_ {
+        Self::TERMS.iter().filter(move |t| t.class == class).map(|t| (t.tag, (t.get)(self)))
+    }
+
+    /// The stable terms as one number, 0 when there are none: what a key that is kept on disk mixes in (only when it is
+    /// not 0). It is the same in every launch for a photo in the same state, once the launch knows each term (see
+    /// [`KeyTerms`]).
+    pub(crate) fn persisted(self) -> u64 {
+        tagged(self.tagged_of(Class::Stable))
+    }
+
+    /// All the terms as one number, 0 when there are none: what a key that stays in memory mixes in. It moves with an
+    /// arrival and with any model install or removal (the model generation), which a persisted key does not follow:
+    /// that moves with which models are installed, not with how many times one was.
+    pub(crate) fn fold(self) -> u64 {
+        tagged(std::iter::once((TERM_PERSISTED, self.persisted())).chain(self.tagged_of(Class::PerProcess)))
+    }
+
+    /// The terms of a render reading `level`: a file another device sent renders afresh, not what is made from the
+    /// thumbnail level (grid thumbnails are cached by their own key and the better file changes little of them).
+    pub(crate) fn at(self, level: SourceLevel) -> Self {
+        let mut at = self;
+        if level == SourceLevel::Thumb {
+            for term in Self::TERMS.iter().filter(|t| t.at_thumb == AtThumb::Zero) {
+                (term.set)(&mut at, 0);
+            }
+        }
+        at
+    }
+
+    /// The salt of a grid thumbnail's [`thumb_key`] made from `level`: a thumbnail read from the preview source is
+    /// cached apart from one read from the thumbnail source (blurry thumbnails cached for tight crops before issue
+    /// #1197 render again). Only the stable terms are in it: a thumbnail is kept on disk.
+    pub(crate) fn thumb_salt(self, level: SourceLevel) -> u64 {
+        let stable = self.persisted();
+        if level == SourceLevel::Thumb { stable } else { tagged([(TERM_PERSISTED, stable), (TERM_LEVEL, level as u64 + 1)]) }
+    }
+
+    /// The most states [`Self::stable_states`] can give: one for each choice of every stable term's value, now or one
+    /// of its `max_earlier` earlier ones. Held to [`MAX_STABLE_STATES`] at compile time.
+    pub(crate) const fn max_stable_states() -> usize {
+        let mut states = 1usize;
+        let mut rest = Self::TERMS;
+        while let [term, tail @ ..] = rest {
+            if matches!(term.class, Class::Stable) {
+                states = states.saturating_mul(1 + term.max_earlier);
+            }
+            rest = tail;
+        }
+        states
+    }
+
+    /// The states these terms' stable part may have been in on its way to now, now included and first: each term that
+    /// is set now is, in turn, as it is or one of the values it had before (`earlier` of its row in [`Self::TERMS`]:
+    /// a denoised picture, a model, a header not there yet; the fill network another one or none), all combinations.
+    /// A picture kept before a term appeared or changed is under the key of such a state, which is how one finds it
+    /// again ([`Session::full_view_keys`]). What the term's row does not list is not guessed, and there are at most
+    /// [`Self::max_stable_states`] of them.
+    pub(crate) fn stable_states(self) -> Vec<Self> {
+        let mut states = vec![self];
+        for term in Self::TERMS.iter().filter(|t| t.class == Class::Stable) {
+            let now = (term.get)(&self);
+            if now == 0 {
+                continue;
+            }
+            let mut before: Vec<u64> = Vec::new();
+            for value in (term.earlier)(now) {
+                if value != now && !before.contains(&value) && before.len() < term.max_earlier {
+                    before.push(value);
+                }
+            }
+            let more: Vec<Self> = states
+                .iter()
+                .flat_map(|state| {
+                    before.iter().map(move |value| {
+                        let mut earlier = *state;
+                        (term.set)(&mut earlier, *value);
+                        earlier
+                    })
+                })
+                .collect();
+            states.extend(more);
+        }
+        states
+    }
+}
+
+/// The in-memory key of a render job: its settings (`settings_hash`), size, crop, source `level`, photo `id`, `content`
+/// ([`photo_content_term`]) and `terms`. The photo id is in it because two photos with the same settings and size must not
+/// share a result (a view slot showing photo A would otherwise look current for photo B), the content because a file
+/// changed on disk (Reload) renders afresh, the terms because a changed denoise, model or arrival must not serve a
+/// stale picture. Both [`Session::render_job`] and [`Session::preview_job`] build theirs here. It never leaves the
+/// process, so it takes all the `terms` ([`KeyTerms::fold`]), the per-process ones too.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn memory_key(
+    settings_hash: u64,
+    max_w: usize,
+    max_h: usize,
+    apply_crop: bool,
+    level: SourceLevel,
+    id: PhotoId,
+    content: u64,
+    terms: KeyTerms,
+) -> u64 {
+    settings_hash
+        ^ ((max_w as u64) << 40)
+        ^ ((max_h as u64) << 20)
+        ^ (apply_crop as u64)
+        ^ (level as u64) << 60
+        ^ id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ content.rotate_left(17)
+        ^ terms.fold()
+}
+
+/// The in-memory key of a variant or face tile's slot: its kept key `ck` (which has the stable terms only) and the rest of
+/// the `terms`, so the view that shows it asks again when one of those moves.
+pub(crate) fn slot_key(ck: Hash128, terms: KeyTerms) -> u64 {
+    (ck.0 as u64) ^ ((ck.0 >> 64) as u64) ^ terms.fold()
+}
+
+/// What a decode of the file with this `content_key` is shared under. Only [`photo_source_key`] makes it.
+fn source_key_of(content_key: &str) -> Hash128 {
+    Hasher128::new().str(content_key).finish()
+}
+
+/// What a decode of photo `p`'s file is shared under (its [`RenderJob::source_key`], and the content its
+/// [`SourceRef::File`] carries): [`source_key_of`] its [`pixels_key`]. The one place the decode's content key is made
+/// from a photo, so a job's key, the key a [`SourceRef`] built from the photo carries, the key [`Session::accept`] checks
+/// a result against and a pixel-statistics decode's are one definition (review 6439, F08).
+pub(crate) fn photo_source_key(p: &Photo) -> Hash128 {
+    source_key_of(&pixels_key(p))
+}
+
+/// The part of a photo's pixels' identity that a job's in-memory key folds in: the low bits of [`photo_source_key`], so
+/// the in-memory key and the decode's share cannot name two contents.
+pub(crate) fn photo_content_term(p: &Photo) -> u64 {
+    photo_source_key(p).0 as u64
+}
+
+/// A kept render's cache key of kind `kind` ("view", "variant"): the photo's pixels, its `settings_hash`, a `shape`
+/// (the crop flag of a view, the edge of a tile), the renderer version, the camera profiles, its sensor maps and its
+/// `terms` ([`KeyTerms::persisted`], mixed in only when not 0: it is kept on disk, so it takes the terms that read the
+/// same in the next launch and not the per-process ones). The view, the 1:1 view (built on it), the variant and the
+/// face tile keys are all this layout ([`KeptKey`] makes them from the same prefix and end); this is the one a test
+/// pins the layout with.
+#[cfg(test)]
+pub(crate) fn kept_key(p: &Photo, kind: &str, settings_hash: u64, shape: u64, terms: KeyTerms) -> Hash128 {
+    kept_key_of(p, kind, settings_hash, shape, crate::camera_profiles::cache_key(), sensor_key(p), terms)
+}
+
+/// [`kept_key`] with the two numbers that come from the machine (the `profiles` key, the `sensor` key) given: what its
+/// on-disk layout is made of, which a test can pin without the machine's camera profiles in it.
+#[cfg(test)]
+pub(crate) fn kept_key_of(p: &Photo, kind: &str, settings_hash: u64, shape: u64, profiles: u64, sensor: u64, terms: KeyTerms) -> Hash128 {
+    kept_end(kept_prefix(p, kind, settings_hash, shape, profiles, sensor), terms)
+}
+
+/// A kept key's end: its `prefix` and the stable `terms` (mixed in only when not 0).
+fn kept_end(prefix: Hasher128, terms: KeyTerms) -> Hash128 {
+    with_term(prefix, terms.persisted())
+}
+
+/// What a [`kept_key_of`] is made of before its terms.
+fn kept_prefix(p: &Photo, kind: &str, settings_hash: u64, shape: u64, profiles: u64, sensor: u64) -> Hasher128 {
+    let mut k = Hasher128::new();
+    k.str(&pixels_key(p)).str(kind).u64(settings_hash).u64(shape).u64(RENDER_CACHE_VERSION).u64(profiles).u64(sensor);
+    k
+}
+
+/// A grid thumbnail's cache key: the photo's pixels (`content_key`), its settings, the bucket, the renderer
+/// `version`, the camera profiles, the `sensor` maps ([`sensor_key`]), and its `salt` ([`KeyTerms::thumb_salt`]: the
+/// stable terms only, it is kept on disk).
+#[cfg(test)]
+pub(crate) fn thumb_key(content_key: &str, settings_hash: u64, bucket: usize, version: u64, sensor: u64, salt: u64) -> Hash128 {
+    thumb_key_of(content_key, settings_hash, bucket, version, crate::camera_profiles::cache_key(), sensor, salt)
+}
+
+/// [`thumb_key`] with the camera `profiles` key given (as [`kept_key_of`]).
+#[cfg(test)]
+pub(crate) fn thumb_key_of(content_key: &str, settings_hash: u64, bucket: usize, version: u64, profiles: u64, sensor: u64, salt: u64) -> Hash128 {
+    // (only a render that has a term has it in its key, so every other thumbnail stays valid)
+    with_term(thumb_prefix(content_key, settings_hash, bucket, version, profiles, sensor), salt)
+}
+
+/// What a [`thumb_key_of`] is made of before its salt.
+fn thumb_prefix(content_key: &str, settings_hash: u64, bucket: usize, version: u64, profiles: u64, sensor: u64) -> Hasher128 {
+    let mut k = Hasher128::new();
+    k.str(content_key).u64(settings_hash).u64(bucket as u64).u64(version).u64(profiles).u64(sensor);
+    k
+}
+
+/// The maker of a grid thumbnail's key: `terms` taken at source `level` ([`KeyTerms::at`]), for `bucket` and the renderer
+/// `version`. The one place a thumbnail's key is put together ([`Session::thumb_job`], [`KeptThumb`]'s lookups).
+fn thumb_kept(content_key: &str, settings_hash: u64, bucket: usize, version: u64, sensor: u64, terms: KeyTerms, level: SourceLevel) -> KeptKey {
+    KeptKey {
+        prefix: thumb_prefix(content_key, settings_hash, bucket, version, crate::camera_profiles::cache_key(), sensor),
+        terms,
+        level: Some(level),
+        end: KeptEnd::Thumb(level),
+    }
+}
+
+/// How a [`KeptKey`] ends: what is done with its terms once the prefix is hashed.
+#[derive(Clone, Copy, Debug)]
+enum KeptEnd {
+    /// The stable terms ([`kept_key_of`]).
+    Persisted,
+    /// The stable terms, and then the 1:1 preview's own mark ([`Session::full_view_key`]).
+    FullView,
+    /// A grid thumbnail's salt ([`KeyTerms::thumb_salt`] at the level it reads, [`thumb_key_of`]).
+    Thumb(SourceLevel),
+}
+
+/// A kept picture's cache key, made from what a render of its photo is expected to be backed by
+/// ([`MediaCache::prediction`]) and remade from what actually backed it ([`Self::for_stand_in`]). A job asks
+/// the cache under [`Self::predicted`] and writes under the key of the stand-in its decoded source turned out to have,
+/// so a render that started on a thumbnail and ended after the smart preview arrived keeps its picture under the
+/// thumbnail's key, which nobody expects any more. The key is made here and nowhere else: [`Session::view_key`],
+/// [`Session::full_view_key`], [`Session::variant_key`] and the grid thumbnail's all read it, so the key a job asks under
+/// and the one it writes under cannot be two layouts.
+#[derive(Clone, Debug)]
+pub struct KeptKey {
+    prefix: Hasher128,
+    /// The terms as the job built them (its prediction).
+    terms: KeyTerms,
+    /// The source level the terms were taken at ([`KeyTerms::at`]), applied again to the actual ones; `None` for a key
+    /// that takes them as they are (the loupe's views).
+    level: Option<SourceLevel>,
+    end: KeptEnd,
+}
+
+impl KeptKey {
+    fn finish(&self, terms: KeyTerms) -> Hash128 {
+        match self.end {
+            KeptEnd::Persisted => kept_end(self.prefix.clone(), terms),
+            KeptEnd::FullView => full_of_view(kept_end(self.prefix.clone(), terms)),
+            KeptEnd::Thumb(level) => with_term(self.prefix.clone(), terms.thumb_salt(level)),
+        }
+    }
+
+    /// The key a job asks under: the one its prediction makes.
+    pub fn predicted(&self) -> Hash128 {
+        self.finish(self.terms)
+    }
+
+    /// The key of the same picture as `made` says it was made: where a render keeps what it made. The terms the job
+    /// predicted, but for the ones the render found otherwise (what backed it, the models and the denoised picture it
+    /// used when it ran).
+    pub fn for_made(&self, made: &Made) -> Hash128 {
+        let mut actual = self.terms.backed_by(made.backing);
+        if let Some(models) = made.models {
+            actual.models_identity = models;
+        }
+        if let Some(denoise) = made.denoise {
+            actual.denoise = denoise;
+        }
+        self.finish(self.level.map_or(actual, |level| actual.at(level)))
+    }
+
+    /// The key of the same picture made from `stand_in`, its file's version not known: [`Self::for_made`] of nothing
+    /// else being different.
+    pub fn for_stand_in(&self, stand_in: StandIn) -> Hash128 {
+        self.for_made(&Made::of(Backing::unversioned(stand_in)))
+    }
+}
+
+/// The key of a 1:1 preview kept beside the view `v` it is built on.
+pub(crate) fn full_of_view(v: Hash128) -> Hash128 {
+    Hasher128::new().u64(v.0 as u64).u64((v.0 >> 64) as u64).str("1:1").finish()
+}
+
+/// A cache a [`RenderJob`] reads and keeps pictures in, with the one [`KeptKey`] that makes every key it uses there: the
+/// key it asks under ([`Self::asked`], what [`MediaCache::prediction`] expects to back the render) and the key it
+/// keeps what it made under ([`Self::under`], remade from what actually backed it). The two are made by the one maker
+/// and the key is not stored apart from it, so a job cannot ask under a key whose maker it lacks, and nothing can set one
+/// of them to another value.
+#[derive(Clone)]
+pub struct JobCache {
+    cache: Arc<PreviewCache>,
+    key: KeptKey,
+    asked: Hash128,
+    /// What the job tells the memo of stand-ins when its render is done ([`Learning`]); `None` for a job that has no
+    /// prediction to correct (a clip, a scene, the browser build).
+    learning: Option<Learning>,
+}
+
+impl JobCache {
+    pub(crate) fn new(cache: Arc<PreviewCache>, key: KeptKey) -> Self {
+        let asked = key.predicted();
+        JobCache { cache, key, asked, learning: None }
+    }
+
+    /// This cache, whose job reports what backed its render to `learning`.
+    pub(crate) fn with_learning(mut self, learning: Option<Learning>) -> Self {
+        self.learning = learning;
+        self
+    }
+
+    /// The same cache, with another maker of the key (a 1:1 preview is kept apart from the view).
+    pub(crate) fn rekeyed(&self, key: KeptKey) -> Self {
+        Self::new(self.cache.clone(), key).with_learning(self.learning.clone())
+    }
+
+    pub fn cache(&self) -> &Arc<PreviewCache> {
+        &self.cache
+    }
+
+    /// The key a job looks for its picture under: the one its prediction makes.
+    pub fn asked(&self) -> Hash128 {
+        self.asked
+    }
+
+    /// The cache and [`Self::asked`] (where a lookup is made).
+    pub fn asking(&self) -> (Arc<PreviewCache>, Hash128) {
+        (self.cache.clone(), self.asked)
+    }
+
+    /// The key a picture is kept under when the render was `made` as that says (`None`: not known, the one asked under).
+    pub fn under(&self, made: Option<Made>) -> Hash128 {
+        made.map_or(self.asked, |made| self.key.for_made(&made))
+    }
 }
 
 /// How many renderer versions back a missing photo's thumbnail is looked for ([`KeptThumb::picture`]).
@@ -2755,21 +3931,42 @@ pub struct KeptThumb {
     bucket: usize,
     version: u64,
     sensor: u64,
-    salt: u64,
+    /// The terms the job predicted and the source level they were taken at: with the fields above, what [`Self::kept_at`]
+    /// makes every thumbnail key of this photo from, the job's own included ([`KeptKey`], the one maker).
+    terms: KeyTerms,
+    level: SourceLevel,
     /// A thumbnail of this look stored at a larger size serves this job, fitted down ([`Self::larger_keys`]): a
     /// phone's ([`MediaCache::phone_thumbs`]). A computer renders each size.
     serve_larger: bool,
 }
 
 impl KeptThumb {
+    /// The salt of the keys this job asks under ([`KeyTerms::thumb_salt`]).
+    #[cfg(test)]
+    fn salt(&self) -> u64 {
+        self.terms.thumb_salt(self.level)
+    }
+
+    /// The maker of this photo's thumbnail key at `bucket`, as the renderer of `version` made it ([`thumb_kept`]).
+    fn kept_at(&self, bucket: usize, version: u64) -> KeptKey {
+        thumb_kept(&self.content_key, self.settings_hash, bucket, version, self.sensor, self.terms, self.level)
+    }
+
+    /// The keys a thumbnail of this photo at `bucket` made by the renderer of `version` may be under, the most likely
+    /// first: made from the photo's own file (what an original that was there made, and what an offline photo shows
+    /// while its original is away), and made from what this job expects to back it (a stand-in's, when it is offline
+    /// now). The two are one key for a photo whose original is there and for a thumbnail-level render.
+    fn keys_at(&self, bucket: usize, version: u64) -> impl Iterator<Item = Hash128> {
+        let kept = self.kept_at(bucket, version);
+        let (own, expected) = (kept.for_stand_in(StandIn::Own), kept.predicted());
+        std::iter::once(own).chain((expected != own).then_some(expected))
+    }
+
     /// The cache keys of this thumbnail (the same settings, version, camera profiles, sensor maps and source level)
     /// at the larger sizes, smallest first: each is this picture rendered larger, so one stored serves this job
     /// fitted down (a phone's cell that needs 384 px where a 512 px thumbnail was rendered before).
     fn larger_keys(&self) -> impl Iterator<Item = Hash128> + '_ {
-        THUMB_SIZES
-            .into_iter()
-            .filter(|b| *b > self.bucket)
-            .map(|b| thumb_key(&self.content_key, self.settings_hash, b, self.version, self.sensor, self.salt))
+        THUMB_SIZES.into_iter().filter(|b| *b > self.bucket).flat_map(|b| self.keys_at(b, self.version))
     }
 
     /// `img`, this job's thumbnail kept under `real` (just rendered, or shown from the cache), is also the photo's
@@ -2779,7 +3976,7 @@ impl KeptThumb {
     /// names its look and size. (The copy itself is looked for too: the disk cache may have let it go and kept the
     /// record.)
     fn keep(&self, real: Hash128, img: Arc<Rgba8>) {
-        let mut record = thumb_key(&self.content_key, self.settings_hash, 0, self.version, self.sensor, self.salt).0.to_le_bytes().to_vec();
+        let mut record = self.kept_at(0, self.version).predicted().0.to_le_bytes().to_vec();
         let look = record.clone();
         record.extend_from_slice(&(self.bucket as u64).to_le_bytes());
         let has = self.cache.latest_meta(self.alias);
@@ -2805,7 +4002,7 @@ impl KeptThumb {
         (0..=KEPT_VERSIONS)
             .filter_map(|back| self.version.checked_sub(back))
             .flat_map(|v| buckets.iter().map(move |b| (v, *b)))
-            .map(|(v, b)| thumb_key(&self.content_key, self.settings_hash, b, v, self.sensor, self.salt))
+            .flat_map(|(v, b)| self.keys_at(b, v))
             .flat_map(|k| [k, embedded_thumb_key(k)])
             .filter(|k| self.cache.has(*k))
             .find_map(|k| self.cache.get(k))
@@ -2884,6 +4081,13 @@ fn source_info_plain(p: &Photo) -> SourceInfo {
 /// [`header_info`] fills the render's source from it, so they can't disagree on whether the render has a lens warp.
 pub fn render_lens(p: &Photo) -> Option<&lcc_develop::EmbeddedLens> {
     if p.develops_raw() { p.embedded_lens.as_deref() } else { None }
+}
+
+/// The frame of photo `p`'s render at its stored size, uncropped: what the commands that convert positions between the
+/// render and the photo (cable detection, the removal selection, a generative fill's mask) draw it through. Built from
+/// [`render_lens`], so none of them can disagree with the render on whether it has a lens warp.
+pub(crate) fn render_frame(p: &Photo) -> lcc_pipeline::geometry::Frame {
+    lcc_pipeline::geometry::Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, false, render_lens(p))
 }
 
 fn header_info(p: &Photo) -> SourceInfo {
@@ -3030,53 +4234,35 @@ impl crate::Session {
         // share a result (a view slot showing photo A would otherwise look current for photo B)
         // …and so is the file's content: a file changed on disk (Reload) renders afresh
         let content_key = pixels_key(&p);
-        let source_key = Hasher128::new().str(&content_key).finish();
-        let content = source_key.0 as u64;
+        let source_key = photo_source_key(&p);
+        let content = photo_content_term(&p);
         // Temporary "before" settings must not replace the photo's cached develop hash.
         let settings_hash = if before || uncropped { settings.hash64() } else { self.media.settings_hashes.get(id, &settings) };
-        // (AI masks on an automatic selection re-render when the Subject or scene model changes)
-        let models = if lcc_pipeline::auto_mask::needed(&settings) {
-            lcc_pipeline::auto_mask::model_generation().wrapping_add(1).wrapping_mul(0x2545_f491_4f6c_dd1d)
-        } else {
-            0
-        };
-        // (and a Content-Aware spot when its network is switched, arrives or goes)
-        // (and a linear DNG whose render an update of the app changed)
-        let salt = self.media.denoise_salt(id, &settings)
-            ^ models
-            ^ lcc_pipeline::spots::fill_model_stamp(&settings.spots)
-            ^ crate::linear_dng::cache_term(&p);
-        let key = settings_hash
-            ^ ((max_w as u64) << 40)
-            ^ ((max_h as u64) << 20)
-            ^ (apply_crop as u64)
-            ^ (level as u64) << 60
-            ^ id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            ^ content.rotate_left(17)
-            ^ salt
-            // a file another device sent (a smart preview where a thumbnail stood in) renders afresh: what is
-            // shown from the old one is not this key's picture any more. Not for grid thumbnails (cached by
-            // their own key, and the better file changes little of them)
-            ^ if level == SourceLevel::Thumb { 0 } else { self.media.arrival(id).wrapping_mul(0x2545_f491_4f6c_dd1d) };
+        let (terms, learning) = self.media.key_terms_and_learning(&p, &settings);
+        // (a view's slot follows every term its kept picture is keyed by ([`Session::view_terms`]): what stands in for the
+        // photo is one of them, and a loupe small enough to read the thumbnail level is drawn from the better file once
+        // it is there. A grid thumbnail's does not: its picture is kept under the terms of its level)
+        let slot_terms = if thumb_bucket.is_some() { terms.at(level) } else { terms };
+        let terms = terms.at(level);
+        let key = memory_key(settings_hash, max_w, max_h, apply_crop, level, id, content, slot_terms);
         let version = self.media.thumb_version;
         let sensor = sensor_key(&p);
-        // (a thumbnail read from the preview source is cached apart from one read from the thumbnail
-        // source: blurry thumbnails cached for tight crops before issue #1197 render again)
-        let thumb_salt = if level == SourceLevel::Thumb { salt } else { salt ^ (level as u64).wrapping_mul(0x5851_f42d_4c95_7f2d) };
-        let cache = thumb_bucket.map(|b| (self.media.rendered.clone(), thumb_key(&content_key, settings_hash, b, version, sensor, thumb_salt)));
+        let cache_kept = thumb_bucket.map(|b| thumb_kept(&content_key, settings_hash, b, version, sensor, terms, level));
+        let cache = cache_kept.map(|k| JobCache::new(self.media.rendered.clone(), k).with_learning(learning));
         // a thumbnail of the photo's own settings is its latest grid picture too, and the one its cell
         // keeps showing while the original is missing
-        let latest = cache.as_ref().filter(|_| !before).map(|(c, _)| (c.clone(), latest_thumb_key(&p)));
-        let kept = cache.as_ref().zip(thumb_bucket).filter(|_| !before && apply_crop).map(|((c, _), bucket)| KeptThumb {
-            cache: c.clone(),
-            generation: c.generation(),
+        let latest = cache.as_ref().filter(|_| !before).map(|c| (c.cache().clone(), latest_thumb_key(&p)));
+        let kept = cache.as_ref().zip(thumb_bucket).filter(|_| !before && apply_crop).map(|(c, bucket)| KeptThumb {
+            cache: c.cache().clone(),
+            generation: c.cache().generation(),
             alias: kept_thumb_key(&p),
             content_key: content_key.clone(),
             settings_hash,
             bucket,
             version,
             sensor,
-            salt: thumb_salt,
+            terms,
+            level,
             serve_larger: self.media.phone_thumbs,
         });
         let placement = (!before).then(|| self.placement_with(&p, &settings, apply_crop));
@@ -3085,7 +4271,7 @@ impl crate::Session {
             on_screen: false,
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            source_key: Some(source_key),
+            content: Some(source_key),
             photo: id,
             level,
             source,
@@ -3127,7 +4313,14 @@ impl crate::Session {
         {
             return *pl;
         }
-        let pl = crate::placement::Placement::of(p, settings, apply_crop);
+        // a clip is drawn through its video sections only (`build_job`, [`lcc_pipeline::grade::video_develop`]):
+        // the placement stored on its render and the one wanted of it must read the same look, or no picture of
+        // the clip would ever stand in for it. (Cached on the caller's settings, not the projection.)
+        let pl = if p.kind == MediaKind::Video {
+            crate::placement::Placement::of(p, &lcc_pipeline::grade::video_develop(settings), apply_crop)
+        } else {
+            crate::placement::Placement::of(p, settings, apply_crop)
+        };
         if self.media.placements.len() >= 2 * SETTINGS_HASH_ENTRIES {
             self.media.placements.clear();
         }
@@ -3139,11 +4332,15 @@ impl crate::Session {
     /// temporary preview while hovering a preset or profile; nothing is committed or cached).
     pub fn preview_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool, settings: &DevelopSettings) -> Option<RenderJob> {
         let mut job = self.render_job(id, max_w, max_h, false, apply_crop)?;
+        let p = self.rendered_photo_of(id)?;
         job.settings = Arc::new(settings.clone());
         job.latest = None;
         job.kept = None;
         job.placement = None;
-        job.key = settings.hash64() ^ ((max_w as u64) << 40) ^ ((max_h as u64) << 20) ^ (apply_crop as u64) ^ (job.level as u64) << 60;
+        // the key of any render of this photo with these settings (the photo, its content and what its render
+        // depends on beyond them), not a formula of its own
+        let terms = self.media.key_terms(&p, settings);
+        job.key = memory_key(settings.hash64(), max_w, max_h, apply_crop, job.level, id, photo_content_term(&p), terms);
         Some(job)
     }
 
@@ -3157,16 +4354,17 @@ impl crate::Session {
         Some(job)
     }
 
-    /// Cache key of a variant thumbnail ([`Self::variant_job`]).
-    pub fn variant_key(p: &Photo, settings: &DevelopSettings, edge: usize) -> Hash128 {
-        variant_key_with(
-            &pixels_key(p),
-            settings.hash64(),
-            edge,
-            crate::camera_profiles::cache_key(),
-            sensor_key(p),
-            crate::linear_dng::cache_term(p),
-        )
+    /// Cache key of a variant thumbnail ([`Self::variant_job`]): `terms` are those of its render
+    /// ([`MediaCache::key_terms`] of `settings`, [`KeyTerms::at`] the source level it reads).
+    #[cfg(test)]
+    pub(crate) fn variant_key(p: &Photo, settings: &DevelopSettings, edge: usize, terms: KeyTerms) -> Hash128 {
+        Self::variant_kept(p, settings, edge, terms, None).predicted()
+    }
+
+    /// [`Self::variant_key`] as a [`KeptKey`]; `level`: the source level `terms` were taken at ([`KeyTerms::at`]).
+    pub(crate) fn variant_kept(p: &Photo, settings: &DevelopSettings, edge: usize, terms: KeyTerms, level: Option<SourceLevel>) -> KeptKey {
+        let prefix = kept_prefix(p, "variant", settings.hash64(), edge as u64, crate::camera_profiles::cache_key(), sensor_key(p));
+        KeptKey { prefix, terms, level, end: KeptEnd::Persisted }
     }
 
     /// A thumbnail of `id` rendered with `settings` instead of its own (profile and preset
@@ -3179,13 +4377,15 @@ impl crate::Session {
         let edge = edge.clamp(16, SourceLevel::Thumb.max_edge());
         let level = SourceLevel::Thumb;
         let source = self.media.source_ref(&p, level);
-        let ck = Self::variant_key(&p, settings, edge);
+        let (terms, learning) = self.media.key_terms_and_learning(&p, settings);
+        let terms = terms.at(level);
+        let ck = Self::variant_kept(&p, settings, edge, terms, Some(level));
         Some(RenderJob {
             drawn_view_cache: false,
             on_screen: false,
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            source_key: Some(Hasher128::new().str(&pixels_key(&p)).finish()),
+            content: Some(photo_source_key(&p)),
             photo: id,
             level,
             source,
@@ -3193,8 +4393,9 @@ impl crate::Session {
             info: self.job_info(&p),
             settings: Arc::new(settings.clone()),
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
-            key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64),
-            cache: Some((self.media.rendered.clone(), ck)),
+            // (the picture is kept under `ck`, which has the stable terms only; the slot that shows it follows the rest too)
+            key: slot_key(ck.predicted(), terms),
+            cache: Some(JobCache::new(self.media.rendered.clone(), ck).with_learning(learning)),
             stages: None,
             view_cache: None,
             display: None,
@@ -3250,15 +4451,12 @@ impl crate::Session {
         let needed = (edge as f64 * w.max(h) / side).ceil().min(SourceLevel::Preview.max_edge() as f64);
         let level = SourceLevel::for_size(needed as usize);
         let source = self.media.source_ref(&p, level);
-        let pixels = pixels_key(&p);
-        let settings_hash = settings.hash64();
-        let profiles = crate::camera_profiles::cache_key();
-        let sensor = sensor_key(&p);
-        let linear_dng = crate::linear_dng::cache_term(&p);
-        let ck = variant_key_with(&pixels, settings_hash, edge, profiles, sensor, linear_dng);
+        let (terms, learning) = self.media.key_terms_and_learning(&p, &settings);
+        let terms = terms.at(level);
+        let ck = Self::variant_kept(&p, &settings, edge, terms, Some(level));
         let larger_face_keys: Vec<Hash128> = ((edge.saturating_add(FACE_EDGE_STEP))..=SourceLevel::Thumb.max_edge())
             .step_by(FACE_EDGE_STEP)
-            .map(|e| variant_key_with(&pixels, settings_hash, e, profiles, sensor, linear_dng))
+            .map(|e| Self::variant_kept(&p, &settings, e, terms, Some(level)).predicted())
             .collect();
         let preview_cut = self.face_preview_cut(&p, rect, edge, needed as usize);
         Some(RenderJob {
@@ -3266,7 +4464,7 @@ impl crate::Session {
             on_screen: false,
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            source_key: Some(Hasher128::new().str(&pixels).finish()),
+            content: Some(photo_source_key(&p)),
             photo: id,
             level,
             source,
@@ -3274,8 +4472,9 @@ impl crate::Session {
             info: self.job_info(&p),
             settings: Arc::new(settings),
             request: RenderRequest { apply_crop: true, ..RenderRequest::fit(edge, edge) },
-            key: (ck.0 as u64) ^ ((ck.0 >> 64) as u64),
-            cache: Some((self.media.rendered.clone(), ck)),
+            // (the picture is kept under `ck`, which has the stable terms only; the slot that shows it follows the rest too)
+            key: slot_key(ck.predicted(), terms),
+            cache: Some(JobCache::new(self.media.rendered.clone(), ck).with_learning(learning)),
             stages: None,
             view_cache: None,
             display: None,
@@ -3308,24 +4507,56 @@ impl crate::Session {
         Some(crate::face_tiles::PreviewCut { path, loader, want, min, rect, aspect, edge })
     }
 
-    /// Size-independent cache key of a photo's view render (loupe) for its current settings.
-    fn view_key(p: &Photo, apply_crop: bool) -> Hash128 {
-        let mut k = Hasher128::new();
-        k.str(&pixels_key(p))
-            .str("view")
-            .u64(if apply_crop { p.develop.hash64() } else { without_crop(&p.develop).hash64() })
-            .u64(apply_crop as u64)
-            .u64(RENDER_CACHE_VERSION)
-            .u64(crate::camera_profiles::cache_key())
-            .u64(sensor_key(p));
-        with_term(k, crate::linear_dng::cache_term(p))
+    /// The [`KeyTerms`] of a view render of `p` (the loupe's, its 1:1 preview): of its own settings, from a source
+    /// above the thumbnail level. What [`Self::view_key`] and [`Self::full_view_key`] are made with.
+    pub(crate) fn view_terms(&self, p: &Photo) -> KeyTerms {
+        self.media.key_terms(p, &p.develop)
+    }
+
+    /// Size-independent cache key of a photo's view render (loupe) for its current settings; `terms` are
+    /// [`Self::view_terms`].
+    pub(crate) fn view_key(p: &Photo, apply_crop: bool, terms: KeyTerms) -> Hash128 {
+        Self::view_kept(p, apply_crop, terms, KeptEnd::Persisted).predicted()
+    }
+
+    fn view_kept(p: &Photo, apply_crop: bool, terms: KeyTerms, end: KeptEnd) -> KeptKey {
+        let settings_hash = if apply_crop { p.develop.hash64() } else { without_crop(&p.develop).hash64() };
+        let prefix = kept_prefix(p, "view", settings_hash, apply_crop as u64, crate::camera_profiles::cache_key(), sensor_key(p));
+        KeptKey { prefix, terms, level: None, end }
     }
 
     /// Key of the photo's 1:1 preview (Build 1:1 Previews): kept apart from the standard view
     /// preview so it can be discarded on its own (`library.discardPreviews`).
-    pub(crate) fn full_view_key(p: &Photo) -> Hash128 {
-        let v = Self::view_key(p, true).0;
-        Hasher128::new().u64(v as u64).u64((v >> 64) as u64).str("1:1").finish()
+    pub(crate) fn full_view_key(p: &Photo, terms: KeyTerms) -> Hash128 {
+        Self::full_view_kept(p, terms).predicted()
+    }
+
+    /// [`Self::full_view_key`] as a [`KeptKey`].
+    pub(crate) fn full_view_kept(p: &Photo, terms: KeyTerms) -> KeptKey {
+        Self::view_kept(p, true, terms, KeptEnd::FullView)
+    }
+
+    /// The keys a 1:1 preview of photo `p` may be under, for a discard: [`Self::full_view_keys`] of each of the starting
+    /// terms [`MediaCache::discard_terms`] gives, which do not depend on what the session thinks stands in for the photo
+    /// now (a prediction is made for a render, from what the files known to be there say, and asks the file system in a
+    /// synchronous run for each photo).
+    pub(crate) fn full_view_keys_of(&self, p: &Photo) -> Vec<Hash128> {
+        let mut keys: Vec<Hash128> = Vec::new();
+        for key in self.media.discard_terms(p).into_iter().flat_map(|terms| Self::full_view_keys(p, terms)) {
+            // (the states of the starting terms overlap: a key is looked for once)
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    /// The keys a 1:1 preview of `p` may be under: [`Self::full_view_key`] for each state `terms` may have been in
+    /// ([`KeyTerms::stable_states`]), the current one first. What discarding 1:1 previews looks under, so one built
+    /// before the photo's denoised picture was made, with the fill on another network, or with no AI model installed is
+    /// found too (what the states do not hold is left to the cache's own eviction).
+    pub(crate) fn full_view_keys(p: &Photo, terms: KeyTerms) -> Vec<Hash128> {
+        terms.stable_states().into_iter().map(|state| Self::full_view_key(p, state)).collect()
     }
 
     /// The loupe's render job: like [`Self::render_job`], and a full-quality result is kept as the
@@ -3333,7 +4564,9 @@ impl crate::Session {
     pub fn loupe_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, apply_crop: bool) -> Option<RenderJob> {
         let mut job = self.render_job(id, max_w, max_h, false, apply_crop)?;
         let p = self.rendered_photo_of(id)?;
-        job.view_cache = Some((self.media.rendered.clone(), Self::view_key(&p, apply_crop)));
+        let (terms, learning) = self.media.key_terms_and_learning(&p, &p.develop);
+        let view = Self::view_kept(&p, apply_crop, terms, KeptEnd::Persisted);
+        job.view_cache = Some(JobCache::new(self.media.rendered.clone(), view).with_learning(learning));
         job.latest = Some((self.media.rendered.clone(), latest_view_key(&p, apply_crop)));
         Some(job)
     }
@@ -3455,7 +4688,7 @@ impl crate::Session {
     /// `load`, one held only on disk is read into memory on a background thread for next time.
     pub fn full_preview_in_memory(&self, id: PhotoId, load: bool) -> Option<Arc<lcc_raster::Rgba8>> {
         let p = self.rendered_photo_of(id)?;
-        let key = Self::full_view_key(&p);
+        let key = Self::full_view_key(&p, self.view_terms(&p));
         if let Some(img) = self.media.rendered.get_in_memory(key) {
             return Some(img);
         }
@@ -3479,15 +4712,17 @@ impl crate::Session {
     /// see the camera JPEG").
     pub fn quick_view_job(&mut self, id: PhotoId, max_edge: usize, apply_crop: bool) -> Option<QuickJob> {
         let p = self.rendered_photo_of(id)?;
-        let small = self.thumb_job(id, THUMB_SIZES[THUMB_SIZES.len() - 1])?;
+        let small = self.thumb_job(id, THUMB_SOURCE_EDGE)?;
         // (the thumbnail job itself starts with the cached thumbnail, after the sharper embedded preview)
-        let mut cached = vec![(self.media.rendered.clone(), Self::view_key(&p, apply_crop))];
+        let terms = self.view_terms(&p);
+        let mut cached = vec![(self.media.rendered.clone(), Self::view_key(&p, apply_crop, terms))];
         // a 1:1 preview (Build 1:1 Previews) stands in when there is no standard one
         if apply_crop {
-            cached.push((self.media.rendered.clone(), Self::full_view_key(&p)));
+            cached.push((self.media.rendered.clone(), Self::full_view_key(&p, terms)));
         }
-        let h = Hasher128::new().str(&pixels_key(&p)).str("quick").u64(p.develop.hash64()).u64(apply_crop as u64).finish();
-        let key = h.0 as u64;
+        let mut h = Hasher128::new();
+        h.str(&pixels_key(&p)).str("quick").u64(p.id.0).u64(p.develop.hash64()).u64(apply_crop as u64);
+        let key = with_term(h, terms.fold()).0 as u64;
         let as_shot = crate::import::looks_as_shot(&p);
         let want = self.placement_with(&p, &p.develop, apply_crop);
         // its last view, else its last grid thumbnail (an edited photo's: its edit, if older); browsed or imported,
@@ -3578,7 +4813,7 @@ impl crate::Session {
         if !crate::import::looks_as_shot(&p) {
             let c = self.media.rendered.clone();
             let latest = vec![(c.clone(), latest_thumb_key(&p)), (c.clone(), latest_view_key(&p, true))];
-            let exact = job.cache.clone();
+            let exact = job.cache.as_ref().map(JobCache::asking);
             // not rendered with these settings yet: a fast draft with them from the camera JPEG (a
             // raw), after a latest picture that may stand in (one with another look may not); with
             // neither, its render is its first picture
@@ -3621,11 +4856,11 @@ impl crate::Session {
             request_id: 0,
             photo: job.photo,
             key: job.key,
-            cached: job.cache.clone().into_iter().collect(),
+            cached: job.cache.as_ref().map(JobCache::asking).into_iter().collect(),
             embedded: Some((path, l, edge)),
             // the camera JPEG is this thumbnail (an unedited raw): kept with the rendered ones, under
             // a key of its own, so the folder's next visit reads it from the thumbnail cache
-            embedded_cache: job.cache.as_ref().map(|(c, k)| (c.clone(), embedded_thumb_key(*k))),
+            embedded_cache: job.cache.as_ref().map(|c| (c.cache().clone(), embedded_thumb_key(c.asked()))),
             embedded_on_disk: true,
             small: Some(Box::new(job.clone())),
             latest: Vec::new(),
@@ -3637,22 +4872,25 @@ impl crate::Session {
     }
 
     /// Accept a finished job's loaded source into the cache. What the decode learnt about the file that the catalog
-    /// has wrong is corrected too ([`Self::learn_as_shot_wb`], [`Self::learn_file_lens`]).
+    /// has wrong is corrected too ([`Self::learn_from_decode`]), and, only here, a sideways recorded size
+    /// ([`Self::learn_upright_size`]): the pixel-statistics decodes ([`Self::source_now`], [`Self::sources_now`]) do not
+    /// turn a record upright.
     pub fn accept(&mut self, r: &RenderResult) {
         if let Some(src) = &r.loaded
             // (a reduced decode above the thumbnail level is a stand-in's: the photo's renders at that level need the
             // whole image)
             && (!src.reduced || r.level == SourceLevel::Thumb)
-            && r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| Hasher128::new().str(&pixels_key(p)).finish() == key))
+            && r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| photo_source_key(p) == key))
+            // (not a stand-in's decode that a file from another device has outdated since the job was built: the arrival
+            // dropped what was held of the photo, and this one, made while it came, would put it back)
+            && src.built_on_arrival.is_none_or(|built| !src.from_proxy() || built == self.media.arrival(r.photo))
             // (not a source decoded with settings the photo no longer has: one decoded for them replaces it)
             && self.rendered_photo_of(r.photo).is_none_or(|p| src.serves(&LoadOptions::for_photo(&p)))
         {
             if let Some(info) = &src.info {
-                self.learn_as_shot_wb(r.photo, info);
-                self.learn_file_lens(r.photo, info, src.from_proxy);
-                self.learn_sensor_noise(r.photo, info);
+                self.learn_from_decode(r.photo, info, src.from_proxy());
             }
-            if !src.from_proxy {
+            if !src.from_proxy() {
                 self.learn_upright_size(r.photo, src.image.width, src.image.height);
             }
             self.media.insert_source(r.photo, r.level, src.clone());
@@ -3668,7 +4906,7 @@ impl crate::Session {
     pub fn accept_replaced(&mut self, r: &RenderResult) {
         let current = self.media.denoise.get(r.photo).map(|(spec, _)| spec.key.as_str());
         let stale = r.loaded.as_ref().is_some_and(|src| {
-            !src.from_proxy
+            !src.from_proxy()
                 && match (&src.denoised, current) {
                     (None, None) => false,
                     (None, Some(_)) | (Some(_), None) => true,
@@ -3681,11 +4919,16 @@ impl crate::Session {
         self.accept(r);
     }
 
-    /// Record the as-shot white balance a decode of photo `id`'s file read (`info`) when the catalog has another:
-    /// a raw imported before its camera's matrices gave it a Kelvin scale keeps 6500 / 0 (the relative scale's
-    /// reference) until its file is next decoded (issue #730). Bookkeeping, not an undo step; the look does not
-    /// change (the pipeline reads the stored settings against the real as-shot white either way), only what As Shot
-    /// says and what a smart preview renders with. Only for raws edited in Kelvin.
+    /// What a decode of photo `id`'s file (`info`; `from_proxy`: from its smart preview, not the original) teaches the
+    /// catalog about the file: its as-shot white, its own lens correction and its sensor noise. The one place every
+    /// decode that learns (a render's [`Self::accept`], [`Self::source_now`], [`Self::sources_now`]) goes through, so
+    /// they cannot drift apart.
+    fn learn_from_decode(&mut self, id: PhotoId, info: &SourceInfo, from_proxy: bool) {
+        self.learn_as_shot_wb(id, info);
+        self.learn_file_lens(id, info, from_proxy);
+        self.learn_sensor_noise(id, info);
+    }
+
     /// Record the sensor noise a decode of `id`'s file measured ([`SourceInfo::sensor_noise`]) with the photo and every
     /// virtual copy of it (they share the file), so the file is measured once: later decodes take it from the catalog
     /// ([`LoadOptions::known_noise`]). Bookkeeping, not an undo step; nothing is written when the catalog already holds
@@ -3707,6 +4950,11 @@ impl crate::Session {
         }
     }
 
+    /// Record the as-shot white balance a decode of photo `id`'s file read (`info`) when the catalog has another:
+    /// a raw imported before its camera's matrices gave it a Kelvin scale keeps 6500 / 0 (the relative scale's
+    /// reference) until its file is next decoded (issue #730). Bookkeeping, not an undo step; the look does not
+    /// change (the pipeline reads the stored settings against the real as-shot white either way), only what As Shot
+    /// says and what a smart preview renders with. Only for raws edited in Kelvin.
     fn learn_as_shot_wb(&mut self, id: PhotoId, info: &SourceInfo) {
         let Some(p) = self.catalog.photo(id) else { return };
         if !info.raw || info.relative_wb || !p.develops_raw() || p.relative_wb() {
@@ -3731,10 +4979,12 @@ impl crate::Session {
     /// it the other way round: a record a Lightroom catalog gave the stored (sensor) size, or the size turned by
     /// Lightroom's whole orientation rather than the file's (issue #1357). The Crop tool lays the photo out from the
     /// recorded size, so such a photo showed stretched to the wrong shape there. Only a clear swap counts: the decode's
-    /// shape is the record's turned (within 3 %), not the record's own. Bookkeeping, not an undo step.
+    /// shape is the record's turned (within 3 %), not the record's own. Bookkeeping, not an undo step. Never for a
+    /// clip: a poster that could not be decoded is [`video_placeholder`], a 16:9 tile that says nothing about the
+    /// clip's shape, and a portrait clip's recorded size would be turned to landscape by it.
     fn learn_upright_size(&mut self, id: PhotoId, w: usize, h: usize) {
         let Some(p) = self.catalog.photo(id) else { return };
-        if !upright_size_swapped(p.width, p.height, w, h) {
+        if p.kind == MediaKind::Video || !upright_size_swapped(p.width, p.height, w, h) {
             return;
         }
         let op = Op::SetContent {
@@ -3955,12 +5205,12 @@ impl crate::Session {
     /// The source proxy for pixel-statistics commands (auto tone/WB), loading synchronously.
     pub fn source_now(&mut self, id: PhotoId, level: SourceLevel) -> Result<Arc<Rgb32f>, String> {
         let p = self.rendered_photo_of(id).ok_or("no such photo")?;
+        // (decoded for this photo's file content, which the reference carries: a photo reloaded after its file changed
+        // never takes a still-held decode of the old file)
         let r = self.media.source_ref(&p, level).load_source()?;
         let image = r.image.clone();
         if let Some(info) = &r.info {
-            self.learn_as_shot_wb(id, info);
-            self.learn_file_lens(id, info, r.from_proxy);
-            self.learn_sensor_noise(id, info);
+            self.learn_from_decode(id, info, r.from_proxy());
         }
         self.media.insert_source(id, level, r);
         Ok(image)
@@ -3973,6 +5223,7 @@ impl crate::Session {
     /// held decoded until this returns).
     pub(crate) fn sources_now(&mut self, ids: &[PhotoId], level: SourceLevel) -> Vec<(PhotoId, Result<(Arc<Rgb32f>, SourceInfo), String>)> {
         use rayon::prelude::*;
+        // (each reference carries its photo's file content, as [`Self::source_now`]'s does)
         let refs: Vec<(PhotoId, Option<SourceRef>)> =
             ids.iter().map(|&id| (id, self.rendered_photo_of(id).map(|p| self.media.source_ref(&p, level)))).collect();
         let loaded: Vec<(PhotoId, Result<DecodedSource, String>)> =
@@ -3983,9 +5234,7 @@ impl crate::Session {
                 let r = r.map(|r| {
                     let image = r.image.clone();
                     if let Some(info) = &r.info {
-                        self.learn_as_shot_wb(id, info);
-                        self.learn_file_lens(id, info, r.from_proxy);
-                        self.learn_sensor_noise(id, info);
+                        self.learn_from_decode(id, info, r.from_proxy());
                     }
                     // read before the insert: the cache's budget may evict this very entry, and
                     // the header facts alone lack the decoder's camera colour
@@ -4280,7 +5529,7 @@ mod thumbnail_hash_tests {
             let b = thumb_bucket(edge);
             // Independent original formula: never asks the new hash cache for expected values.
             let settings = p.develop.hash64();
-            let content = Hasher128::new().str(&pixels_key(&p)).finish().0 as u64;
+            let content = photo_content_term(&p);
             let expected =
                 settings ^ ((b as u64) << 40) ^ ((b as u64) << 20) ^ 1 ^ p.id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ content.rotate_left(17);
             let disk = Hasher128::new()
@@ -4293,7 +5542,7 @@ mod thumbnail_hash_tests {
                 .finish();
             let job = s.thumb_job(p.id, edge).unwrap();
             assert_eq!(job.key, expected);
-            assert_eq!(job.cache.unwrap().1, disk);
+            assert_eq!(job.cache.unwrap().asked(), disk);
         }
         s.catalog.apply(Op::SetRating { id: PhotoId(1), rating: 4 }).unwrap();
         s.thumb_job(PhotoId(1), 256).unwrap();
@@ -4318,7 +5567,7 @@ mod thumbnail_hash_tests {
         let keys = |s: &mut crate::Session| {
             let open = s.loupe_job(PhotoId(1), 800, 600, false).unwrap();
             let shut = s.loupe_job(PhotoId(1), 800, 600, true).unwrap();
-            (open.key, open.view_cache.unwrap().1, shut.key)
+            (open.key, open.view_cache.unwrap().asked(), shut.key)
         };
         let before = keys(&mut s);
         let mut edit = (*s.catalog.photo(PhotoId(1)).unwrap().develop).clone();
@@ -4481,6 +5730,211 @@ mod thumbnail_hash_tests {
         }
     }
 
+    /// A session with one raw of a camera whose white balance is edited in Kelvin (a DNG), its own file name (see
+    /// [`session`]).
+    fn raw_session() -> crate::Session {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut s = crate::Session::new();
+        let mut p = Photo::new(PhotoId(1), Source::File { path: format!("learn-fixture-{n}.dng") }, "learn.dng", "DNG", 6000, 4000, "2026-01-01");
+        p.kind = MediaKind::Raw;
+        p.meta.camera = "Testmaker Learn 1".into();
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        s
+    }
+
+    /// The facts of a decode that teach the catalog something: an as-shot white, the file's own lens correction and a
+    /// sensor noise measurement.
+    fn teaching_info() -> SourceInfo {
+        let lens = lcc_develop::EmbeddedLens {
+            vignette: Some(lcc_develop::EmbeddedVignette { k: [0.2, 0.0, 0.0, 0.0, 0.0], center: lcc_geom::Point { x: 0.5, y: 0.5 }, radius: 1.0 }),
+            ..Default::default()
+        };
+        let noise = lcc_pipeline::sensor_noise::SourceNoise {
+            a: 0.002,
+            b: 0.0005,
+            develop: lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Ahd),
+            multipliers: [1.0; 3],
+            matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            steps: Vec::new(),
+        };
+        SourceInfo {
+            raw: true,
+            as_shot_temp: 4321.0,
+            as_shot_tint: 7.0,
+            lens: Some(lens),
+            lens_from_file: true,
+            sensor_noise: Some(Arc::new(noise)),
+            ..SourceInfo::default()
+        }
+    }
+
+    /// What a decode taught the catalog about photo 1, in one comparable value.
+    fn learnt(s: &crate::Session) -> (Option<(f64, f64)>, bool, Option<lcc_catalog::SensorNoiseRecord>) {
+        let p = s.catalog.photo(PhotoId(1)).unwrap();
+        (p.as_shot_wb, p.embedded_lens.is_some(), p.sensor_noise)
+    }
+
+    /// What a decode teaches the catalog about the file (as-shot white, the file's own lens correction, sensor noise)
+    /// is the same whichever way the decode came: a render's accepted source, a pixel-statistics decode of one photo,
+    /// or of several (a parity table over the three entry points; they were one copied trio, now one function).
+    #[test]
+    fn every_decode_entry_point_teaches_the_catalog_the_same() {
+        let loader: FileLoader = Arc::new(|_, _, _| Ok((Rgb32f::new(8, 8), teaching_info())));
+        let via_accept = {
+            let mut s = raw_session();
+            s.media.file_loader = Some(loader.clone());
+            let r = s.render_job(PhotoId(1), 64, 64, false, true).unwrap().run();
+            s.accept(&r);
+            learnt(&s)
+        };
+        let via_source_now = {
+            let mut s = raw_session();
+            s.media.file_loader = Some(loader.clone());
+            s.source_now(PhotoId(1), SourceLevel::Thumb).unwrap();
+            learnt(&s)
+        };
+        let via_sources_now = {
+            let mut s = raw_session();
+            s.media.file_loader = Some(loader.clone());
+            let got = s.sources_now(&[PhotoId(1)], SourceLevel::Thumb);
+            assert!(got[0].1.is_ok());
+            learnt(&s)
+        };
+        let record = lcc_catalog::SensorNoiseRecord { a: 0.002, b: 0.0005, version: lcc_pipeline::sensor_noise::MEASUREMENT_VERSION };
+        assert_eq!(via_accept, (Some((4321.0, 7.0)), true, Some(record)), "the render's accepted decode");
+        assert_eq!(via_source_now, via_accept, "source_now");
+        assert_eq!(via_sources_now, via_accept, "sources_now");
+    }
+
+    /// A pixel-statistics decode is made for the photo's file content, as a render's is: after the file changed (a
+    /// Reload: a new content hash) a decode of the old file that something still holds is not taken (D24; the share
+    /// holds decodes weakly, by path and content).
+    #[test]
+    fn a_pixel_statistics_decode_is_shared_only_for_the_same_file_content() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        type Stats = fn(&mut crate::Session) -> Arc<Rgb32f>;
+        let one: Stats = |s| s.source_now(PhotoId(1), SourceLevel::Thumb).unwrap();
+        let several: Stats = |s| s.sources_now(&[PhotoId(1)], SourceLevel::Thumb).remove(0).1.unwrap().0;
+        for (name, stats) in [("source_now", one), ("sources_now", several)] {
+            let mut s = session();
+            let decodes = Arc::new(AtomicUsize::new(0));
+            let n = decodes.clone();
+            s.media.file_loader = Some(Arc::new(move |_, _, _| {
+                n.fetch_add(1, Ordering::SeqCst);
+                Ok((Rgb32f::new(8, 8), SourceInfo::default()))
+            }));
+            // (held: a decode something still holds is what the share hands to a later one)
+            let held = stats(&mut s);
+            assert_eq!(decodes.load(Ordering::SeqCst), 1, "{name}");
+            s.media.forget(PhotoId(1));
+            let same = stats(&mut s);
+            assert_eq!(decodes.load(Ordering::SeqCst), 1, "{name}: the same file content takes the held decode");
+            assert!(Arc::ptr_eq(&held, &same), "{name}");
+            // the file changed on disk and was reloaded
+            s.catalog
+                .apply(Op::SetContent {
+                    id: PhotoId(1),
+                    width: 6000,
+                    height: 4000,
+                    file_size: 99,
+                    content_hash: Some("changed-on-disk".into()),
+                    preview_only: None,
+                    preview_checked: String::new(),
+                })
+                .unwrap();
+            s.media.forget(PhotoId(1));
+            let changed = stats(&mut s);
+            assert_eq!(decodes.load(Ordering::SeqCst), 2, "{name}: a changed file is decoded again, not taken from the old decode");
+            assert!(!Arc::ptr_eq(&held, &changed), "{name}");
+        }
+    }
+
+    /// The content a decode is named for has one definition ([`source_key_of`] of the photo's [`pixels_key`], as
+    /// [`photo_source_key`] says it): the render, thumbnail, variant and face jobs carry it, the analysis picture's decode
+    /// takes it, and [`Session::accept`] holds a result to it. The references a photo's sources are built into carry the
+    /// same key (`tests_source_key`, with the pixel-statistics decodes), so nothing builds it by hand, and a change to it
+    /// moves every site together (review 6439, F08).
+    #[test]
+    fn every_site_that_names_a_decodes_content_uses_the_one_definition() {
+        let (mut s, probe) = crate::tests_source_key::probe_session();
+        let id = probe.id;
+        for reloaded in [false, true] {
+            if reloaded {
+                crate::tests_source_key::reload(&mut s, id);
+            }
+            let p = (**s.catalog.photo(id).unwrap()).clone();
+            let want = source_key_of(&pixels_key(&p));
+            assert_eq!(photo_source_key(&p), want, "reloaded {reloaded}");
+            assert_eq!(photo_content_term(&p), want.0 as u64, "reloaded {reloaded}: the in-memory keys fold its low bits");
+            let settings = (*p.develop).clone();
+            let face = lcc_geom::Rect { x0: 0.4, y0: 0.3, x1: 0.5, y1: 0.45 };
+            let jobs = [
+                ("render_job", s.render_job(id, 64, 64, false, true)),
+                ("thumb_job", s.thumb_job(id, 256)),
+                ("variant_job", s.variant_job(id, &settings, 128)),
+                ("face_job", s.face_job(id, face, 256)),
+            ];
+            for (name, job) in jobs {
+                assert_eq!(job.expect(name).source_key(), Some(want), "reloaded {reloaded}: {name}");
+            }
+            // the analysis picture's decode is the one a render of the same content holds
+            let held = s.media.analysis_source_ref(&p).unwrap().load_source().unwrap();
+            let before = probe.decodes.load(std::sync::atomic::Ordering::SeqCst);
+            let analysis = s.media.analysis_source(&p).unwrap();
+            assert!((analysis.0)().is_some());
+            assert_eq!(
+                probe.decodes.load(std::sync::atomic::Ordering::SeqCst),
+                before,
+                "reloaded {reloaded}: the analysis decode takes the held one"
+            );
+            drop(held);
+            // accept holds a result to it: the render's own key is taken, any other is not
+            let mut r = s.thumb_job(id, 256).unwrap().run();
+            assert_eq!(r.source_key, Some(want));
+            s.media.forget(id);
+            s.accept(&r);
+            assert!(s.media.has_source(id, r.level), "reloaded {reloaded}: the result of this content is accepted");
+            s.media.forget(id);
+            r.source_key = Some(Hash128(want.0 ^ 1));
+            s.accept(&r);
+            assert!(!s.media.has_source(id, r.level), "reloaded {reloaded}: the result of other content is not");
+        }
+    }
+
+    /// A clip whose poster could not be decoded is shown as the 16:9 placeholder; that tile says nothing about the
+    /// clip's shape, so a decode of it must not turn a portrait clip's recorded size to landscape (D18).
+    #[test]
+    fn a_placeholder_poster_never_turns_a_portrait_clips_size() {
+        let dir = lcc_testkit::TempDir::new("lcc-learn-placeholder-poster");
+        let clip = dir.join("not-a-video.mp4");
+        std::fs::write(&clip, b"this is not an mp4 container").unwrap();
+        let mut s = crate::Session::new();
+        let mut p = Photo::new(PhotoId(1), Source::File { path: clip.to_string_lossy().into_owned() }, "clip.mp4", "MP4", 1080, 1920, "2026-01-01");
+        p.kind = MediaKind::Video;
+        p.video = Some(lcc_catalog::VideoMeta {
+            duration: 10.0,
+            fps_num: 30,
+            fps_den: 1,
+            width: 1080,
+            height: 1920,
+            codec: "h264".into(),
+            has_audio: false,
+            trim_in: 0.0,
+            trim_out: None,
+            poster_time: None,
+        });
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        let r = s.thumb_job(PhotoId(1), 256).unwrap().run();
+        let loaded = r.loaded.as_ref().expect("an undecodable clip still gives its placeholder poster");
+        // (the premise: the placeholder is landscape, the record portrait, the shapes a swap would fire on)
+        assert!(loaded.image.width > loaded.image.height);
+        assert!(upright_size_swapped(1080, 1920, loaded.image.width, loaded.image.height));
+        s.accept(&r);
+        let p = s.catalog.photo(PhotoId(1)).unwrap();
+        assert_eq!((p.width, p.height), (1080, 1920), "the clip's recorded size stays portrait");
+    }
+
     /// A raw catalogued before its camera's in-file lens correction was read renders with the correction its decode
     /// reads, so the decode records it in the catalog (the Optics panel and the crop read that copy). Bookkeeping, not
     /// an undo step; a decode without a file correction (a database profile by name) leaves the catalog's copy alone.
@@ -4581,8 +6035,8 @@ mod thumbnail_hash_tests {
         assert_eq!(seen.lock().unwrap().len(), 2, "and the new source is reused");
         // the late job re-decodes with the old option (its source was the cached one: decode it from the file)
         let mut late = late;
-        let path = s.catalog.photo(PhotoId(1)).unwrap().source.clone();
-        late.source = s.media.origin_ref(&path, 64);
+        let p = s.catalog.photo(PhotoId(1)).unwrap().clone();
+        late.source = s.media.origin_ref(&p, 64);
         let late = late.run();
         assert_eq!(late.loaded.as_ref().map(|l| l.options.colour), Some(CameraColour::Auto));
         s.accept(&late);
@@ -4609,7 +6063,7 @@ mod thumbnail_hash_tests {
         s.media.file_loader = Some(Arc::new(|_, _, _| panic!("decoder bug")));
         let mut job = s.thumb_job(PhotoId(1), 256).unwrap();
         job.request_id = 42;
-        let (key, level, source_key) = (job.key, job.level, job.source_key);
+        let (key, level, source_key) = (job.key, job.level, job.source_key());
         let r = job.run();
         assert_eq!((r.request_id, r.photo, r.key, r.level, r.source_key), (42, PhotoId(1), key, level, source_key));
         assert_eq!(r.rendered.err().as_deref(), Some("the render failed unexpectedly: decoder bug"));
@@ -4774,7 +6228,7 @@ mod tests {
             .unwrap();
         // known: the original and the smart preview are missing, the thumbnail is there (synchronous checks)
         match s.media.source_ref(&p, SourceLevel::Preview) {
-            SourceRef::Smart { path, .. } => assert_eq!(path, thumb),
+            SourceRef::Smart { proxy, .. } => assert_eq!(proxy, Proxy::thumb(thumb.clone())),
             _ => panic!("the thumbnail is the source"),
         }
         assert_eq!(s.media.source_ref(&p, SourceLevel::Preview).load_source().unwrap().image.width, 512);
@@ -4784,7 +6238,7 @@ mod tests {
         std::fs::write(&smart, crate::smart::encode(&lcc_scenes::demo_library()[0].render(160, 100), None).unwrap()).unwrap();
         s.media.availability = Default::default();
         match s.media.source_ref(&p, SourceLevel::Preview) {
-            SourceRef::Smart { path, .. } => assert_eq!(path, smart),
+            SourceRef::Smart { proxy, .. } => assert_eq!(proxy, Proxy::smart(smart.clone())),
             _ => panic!("the smart preview is the source"),
         }
         std::fs::remove_file(&smart).unwrap();
@@ -4818,7 +6272,7 @@ mod tests {
         std::fs::write(&smart, crate::smart::encode(&lcc_scenes::demo_library()[0].render(2560, 1920), None).unwrap()).unwrap();
         // (and where the render worker's fallback looks while the sharded one is not known to be there)
         std::fs::copy(&smart, crate::smart::dir(&dir).join(crate::smart::file_name(&p))).unwrap();
-        assert_eq!(crate::smart::load(&smart).unwrap().image.width, 2560, "the preview itself is 2560 px");
+        assert_eq!(crate::smart::load(&smart, StandIn::SmartPreview).unwrap().image.width, 2560, "the preview itself is 2560 px");
         let session = || {
             let mut s = crate::Session::new();
             s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
@@ -4834,7 +6288,7 @@ mod tests {
             let r = job.run();
             assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
             let src = r.loaded.expect("the decoded source comes back (off a phone)");
-            assert!(src.from_proxy);
+            assert!(src.from_proxy());
             let long = src.image.width.max(src.image.height);
             assert!(long <= 2 * bucket && long <= SourceLevel::Thumb.max_edge(), "{bucket} px thumbnail decoded the preview at {long} px");
             assert_eq!(r.rendered.unwrap().image.width, bucket);
@@ -5002,7 +6456,7 @@ mod tests {
         // the photo's view preview keeps the render, not the drawn size (on the GPU the fit is
         // made there, and the full image read back too for it)
         let job = s.loupe_job(id, 1024, 1024, true).unwrap().with_display_fit(400, 400);
-        let (cache, key) = job.view_cache.clone().expect("a loupe job keeps the view preview");
+        let (cache, key) = job.view_cache.as_ref().expect("a loupe job keeps the view preview").asking();
         let shown = job.run().rendered.unwrap().image;
         assert_eq!(shown.width.max(shown.height), 400);
         let kept = cache.get_in_memory(key).expect("the view preview is cached");
@@ -5022,7 +6476,7 @@ mod tests {
         let mut s = crate::Session::with_demo();
         let id = s.active().unwrap();
         let built = s.loupe_job(id, 640, 640, true).unwrap();
-        let (cache, key) = built.view_cache.clone().expect("a loupe job keeps the view preview");
+        let (cache, key) = built.view_cache.as_ref().expect("a loupe job keeps the view preview").asking();
         let kept = built.run().rendered.unwrap().image;
         let t0 = std::time::Instant::now();
         while cache.get_in_memory(key).is_none() && t0.elapsed() < std::time::Duration::from_secs(10) {
@@ -5053,7 +6507,7 @@ mod tests {
         let monitor =
             Arc::new(crate::display::Display::from_bytes("p3.icc", &lcc_codecs::icc::write_named(lcc_codecs::NamedSpace::DisplayP3)).unwrap());
         let job = s.loupe_job(id, 1024, 1024, true).unwrap().with_display(Some(monitor.clone()));
-        let (cache, key) = job.view_cache.clone().expect("a loupe job keeps the view preview");
+        let (cache, key) = job.view_cache.as_ref().expect("a loupe job keeps the view preview").asking();
         let first = job.run();
         assert_eq!(first.display, Some(monitor.id()), "the first visit renders for the monitor");
         let t0 = std::time::Instant::now();
@@ -5082,7 +6536,7 @@ mod tests {
         let id = s.active().unwrap();
         let job = s.loupe_job(id, 1024, 1024, true).unwrap();
         assert!(!job.cached_view_ready(), "nothing kept yet");
-        let (cache, key) = job.view_cache.clone().expect("a loupe job keeps the view preview");
+        let (cache, key) = job.view_cache.as_ref().expect("a loupe job keeps the view preview").asking();
         let _ = job.run();
         let t0 = std::time::Instant::now();
         while cache.get_in_memory(key).is_none() && t0.elapsed() < std::time::Duration::from_secs(10) {
@@ -5103,7 +6557,7 @@ mod tests {
         let mut s = crate::Session::with_demo();
         let id = s.active().unwrap();
         let job = s.loupe_job(id, 1024, 1024, true).unwrap();
-        let (cache, key) = job.view_cache.clone().expect("a loupe job keeps the view preview");
+        let (cache, key) = job.view_cache.as_ref().expect("a loupe job keeps the view preview").asking();
         let plain = job.run().rendered.unwrap().image;
         let t0 = std::time::Instant::now();
         while cache.get_in_memory(key).is_none() && t0.elapsed() < std::time::Duration::from_secs(10) {
@@ -5202,6 +6656,7 @@ mod tests {
         let loaded_info = info.clone();
         job.source = SourceRef::File {
             path: "synthetic.arw".into(),
+            content: job.source_key().unwrap(),
             max_edge: 64,
             loader: Some(Arc::new(move |_, _, _| {
                 let mut image = Rgb32f::new(64, 64);
@@ -5239,6 +6694,7 @@ mod tests {
         let mut job = s.render_job(id, 64, 64, false, true).unwrap();
         job.source = SourceRef::File {
             path: "synthetic.arw".into(),
+            content: job.source_key().unwrap(),
             max_edge: 64,
             loader: Some(Arc::new(|_, _, _| Ok((Rgb32f::new(64, 64), SourceInfo::default())))),
             fallback: None,
@@ -5275,6 +6731,7 @@ mod tests {
         let mut job = s.render_job(id, 64, 64, false, true).unwrap();
         job.source = SourceRef::File {
             path: "synthetic-twin.arw".into(),
+            content: job.source_key().unwrap(),
             max_edge: 64,
             loader: Some(Arc::new(|_, _, _| Ok((Rgb32f::new(64, 64), SourceInfo::default())))),
             fallback: None,
@@ -5314,6 +6771,8 @@ mod tests {
             let mut job = s.render_job(id, 64, 64, false, true).unwrap();
             job.source = SourceRef::File {
                 path: "synthetic-content-key.arw".into(),
+                // (the content the reference carries is what the decode is named for)
+                content: Hash128(content),
                 max_edge: 64,
                 loader: Some(loader.clone()),
                 fallback: None,
@@ -5322,7 +6781,6 @@ mod tests {
                 options: Default::default(),
                 reduced: None,
             };
-            job.source_key = Some(Hash128(content));
             job
         };
         let (a, same, changed) = (job(1), job(1), job(2));
@@ -5372,6 +6830,7 @@ mod tests {
         let (loaded_info, loaded_pixels) = (decoded.clone(), pixels.clone());
         job.source = SourceRef::File {
             path: "/photos/DSC00001.ARW".into(),
+            content: job.source_key().unwrap(),
             max_edge: 64,
             loader: Some(Arc::new(move |_, _, _| Ok((loaded_pixels.clone(), loaded_info.clone())))),
             fallback: None,
@@ -5579,6 +7038,34 @@ mod tests {
         let t = waiting(&g);
         drop(huge);
         assert_eq!(t.join().unwrap(), 1);
+    }
+
+    /// Where each source level starts and stops, with the numbers written out (not the constants): an output up to 520
+    /// px is cut from the 512 px thumbnail source (513..=520 upscaled from it), up to 2560 from the preview.
+    #[test]
+    fn thumb_level_boundaries_are_pinned() {
+        for (edge, level) in [
+            (0, SourceLevel::Thumb),
+            (512, SourceLevel::Thumb),
+            (513, SourceLevel::Thumb),
+            (520, SourceLevel::Thumb),
+            (521, SourceLevel::Preview),
+            (2560, SourceLevel::Preview),
+            (2561, SourceLevel::Full),
+            (usize::MAX, SourceLevel::Full),
+        ] {
+            assert_eq!(SourceLevel::for_size(edge), level, "for_size({edge})");
+        }
+        assert_eq!(SourceLevel::Thumb.max_edge(), 512);
+        assert_eq!(SourceLevel::Preview.max_edge(), 2560);
+        assert_eq!(SourceLevel::Full.max_edge(), usize::MAX);
+        // the thumbnail source is the largest bucket, so the largest bucket serves from it
+        assert_eq!(THUMB_SIZES.last().copied(), Some(SourceLevel::Thumb.max_edge()));
+        for (edge, bucket) in
+            [(0, 128), (128, 128), (129, 256), (256, 256), (257, 384), (384, 384), (385, 512), (512, 512), (513, 512), (usize::MAX, 512)]
+        {
+            assert_eq!(thumb_bucket(edge), bucket, "thumb_bucket({edge})");
+        }
     }
 
     #[test]
@@ -5882,14 +7369,14 @@ mod tests {
         assert_ne!(ja.key, s.variant_job(id, &a, 256).unwrap().key, "and per size");
         assert_ne!(ja.key, s.thumb_job(id, 128).unwrap().key, "not the photo's own thumbnail");
         assert_eq!(ja.level, SourceLevel::Thumb);
-        let (cache, ck) = ja.cache.clone().unwrap();
+        let (cache, ck) = ja.cache.as_ref().unwrap().asking();
         assert!(cache.get(ck).is_none());
         let r = ja.run();
         s.accept(&r);
         let first = r.rendered.unwrap().image;
         assert!(first.width.max(first.height) <= 128);
         assert!(cache.get(ck).is_some(), "rendered variants are cached");
-        assert!(cache.get(jb.cache.as_ref().unwrap().1).is_none());
+        assert!(cache.get(jb.cache.as_ref().unwrap().asked()).is_none());
         // a second job for the same variant is served from the cache, pixel for pixel
         let again = s.variant_job(id, &a, 128).unwrap().run();
         assert!(again.loaded.is_none());
@@ -5902,5 +7389,766 @@ mod tests {
         let pv = s.preview_job(id, 800, 600, true, &a).unwrap();
         assert_ne!(pv.key, s.render_job(id, 800, 600, false, true).unwrap().key);
         assert_eq!(*pv.settings, a);
+    }
+
+    /// A `w × h` JPEG-kind photo whose develop settings turn it by `orient` and crop it to `crop`.
+    fn turned_and_cropped(w: u32, h: u32, orient: lcc_geom::Orientation, crop: lcc_geom::Rect) -> Photo {
+        let mut p = Photo::new(PhotoId(1), Source::File { path: "/nowhere/a.jpg".into() }, "a.jpg", "JPEG", w, h, "");
+        let mut d = DevelopSettings { orientation: orient, ..Default::default() };
+        d.crop.geometry.rect = crop;
+        p.develop = Arc::new(d);
+        p
+    }
+
+    /// The crop box is normalized to the frame after the user's Rotate Left/Right, so the source a crop needs depends
+    /// on the turned size: a photo turned a quarter needs what the same picture, stored upright that way, needs.
+    #[test]
+    fn the_source_edge_a_crop_needs_follows_the_photo_s_turn() {
+        use lcc_geom::{Orientation, Rect};
+        let rect = |x1: f64, y1: f64| Rect { x0: 0.0, y0: 0.0, x1, y1 };
+        // the anchor: 6000 × 4000 turned 90°, cropped to the whole width and the upper half of its 4000 × 6000 frame:
+        // a 4000 × 3000 box, so a 1000 px output needs 1000 × 6000 / 4000 source pixels
+        let turned = turned_and_cropped(6000, 4000, Orientation::Rotate90, rect(1.0, 0.5));
+        assert_eq!(source_edge_needed(&turned, &turned.develop, true, 1000), 1500);
+        // every crop and turn agrees with the photo stored in the turned frame and not turned at all
+        for (x1, y1) in [(1.0, 0.5), (0.5, 1.0), (0.25, 0.8), (1.0, 1.0), (0.9, 0.9)] {
+            for orient in [Orientation::Normal, Orientation::Rotate90, Orientation::Rotate180, Orientation::Rotate270, Orientation::Transpose] {
+                let p = turned_and_cropped(6000, 4000, orient, rect(x1, y1));
+                let (w, h) = if orient.swaps_axes() { (4000, 6000) } else { (6000, 4000) };
+                let upright = turned_and_cropped(w, h, Orientation::Normal, rect(x1, y1));
+                for out in [1, 640, 1000, 4000] {
+                    assert_eq!(
+                        source_edge_needed(&p, &p.develop, true, out),
+                        source_edge_needed(&upright, &upright.develop, true, out),
+                        "{orient:?} crop {x1} x {y1} out {out}"
+                    );
+                }
+            }
+        }
+        // an uncropped render, or a crop that is the whole frame, needs just the output's size, turned or not
+        assert_eq!(source_edge_needed(&turned, &turned.develop, false, 1000), 1000);
+        let whole = turned_and_cropped(6000, 4000, Orientation::Rotate90, rect(1.0, 1.0));
+        assert_eq!(source_edge_needed(&whole, &whole.develop, true, 1000), 1000);
+        // a square photo is the same either way
+        let square = turned_and_cropped(3000, 3000, Orientation::Rotate90, rect(1.0, 0.5));
+        let flat = turned_and_cropped(3000, 3000, Orientation::Normal, rect(1.0, 0.5));
+        assert_eq!(source_edge_needed(&square, &square.develop, true, 1000), source_edge_needed(&flat, &flat.develop, true, 1000));
+    }
+
+    /// The session's own questions ([`crate::Session::source_edge_for`]) read the settings the photo has.
+    #[test]
+    fn source_edge_for_a_turned_cropped_photo_counts_its_turned_frame() {
+        let mut s = crate::Session::new();
+        let mut p = turned_and_cropped(6000, 4000, lcc_geom::Orientation::Rotate90, lcc_geom::Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 0.5 });
+        p.id = s.catalog.alloc_photo_id();
+        let id = p.id;
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        assert_eq!(s.source_edge_for(id, 1000), Some(1500));
+    }
+
+    /// A clip is drawn through its video sections only, so the placement stored on its render job and the one wanted
+    /// of it are made from the same look: otherwise no picture of the clip (not even its own latest) stands in for it.
+    #[test]
+    fn a_clip_s_stored_placement_is_the_one_its_wanted_placement_reads() {
+        let mut s = crate::Session::new();
+        let mut clip = Photo::new(PhotoId(1), Source::File { path: "/v/c.mp4".into() }, "c.mp4", "mp4", 64, 48, "");
+        clip.id = s.catalog.alloc_photo_id();
+        clip.kind = MediaKind::Video;
+        // an edit the clip's render doesn't draw (a vignette), and one it does (exposure)
+        let mut d = DevelopSettings::default();
+        d.vignette.amount = -40.0;
+        d.light.exposure = 0.5;
+        clip.develop = Arc::new(d);
+        let id = clip.id;
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(clip) }).unwrap();
+        for apply_crop in [true, false] {
+            let want = s.placement_of(id, apply_crop).unwrap();
+            let stored = s.render_job(id, 256, 256, false, apply_crop).unwrap().placement.unwrap();
+            assert_eq!(stored.look, want.look, "apply_crop {apply_crop}: one look");
+            assert!(crate::placement::may_stand_in(&stored, &want, 0.0), "apply_crop {apply_crop}: its own picture stands in");
+            // the look is the clip's graded one: the vignette is not part of it, the exposure is
+            let mut graded = DevelopSettings::default();
+            graded.light.exposure = 0.5;
+            assert_eq!(want.look, crate::placement::Look { as_shot: want.look.as_shot, ..crate::placement::Look::of(&graded) });
+        }
+        // a photo (not a clip) keeps its whole look: the vignette is part of it
+        let mut photo = Photo::new(PhotoId(2), Source::File { path: "/v/a.jpg".into() }, "a.jpg", "JPEG", 64, 48, "");
+        photo.id = s.catalog.alloc_photo_id();
+        let mut d = DevelopSettings::default();
+        d.vignette.amount = -40.0;
+        photo.develop = Arc::new(d.clone());
+        let pid = photo.id;
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        assert_eq!(s.placement_of(pid, true).unwrap().look.family, crate::placement::Look::of(&d).family);
+    }
+
+    /// The file a loupe/grid decode (`source_ref`) and the analysis decode (`analysis_source_ref`) would take for `p`'s
+    /// stand-in of a missing original.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stand_in_of(r: &SourceRef) -> Option<std::path::PathBuf> {
+        match r {
+            SourceRef::Smart { proxy, .. } => Some(proxy.path.clone()),
+            SourceRef::File { fallback, .. } => fallback.as_ref().map(|f| f.path.clone()),
+            _ => None,
+        }
+    }
+
+    /// The smart preview an offline photo's picture is made from is one decision: the loupe and the grid
+    /// (`source_ref`) and the analyses (Subject, sky, scene masks: `analysis_source`) name the same file in every state
+    /// of what is known about the disk. Before, the analysis took the sharded place only when it was known to be there
+    /// and the flat one of an older release otherwise: for a proxy whose answer had not come yet, a file `smart::resolve`
+    /// never maps back, so an offline photo's masks failed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_loupe_and_the_analysis_take_the_same_stand_in_for_a_missing_original() {
+        #[derive(Clone, Copy, Debug)]
+        enum Known {
+            /// Answers come from the disk, at once.
+            Disk,
+            /// No answer has come yet for anything.
+            Unknown,
+            /// The sharded place is known to be empty, the flat one is not known yet.
+            ShardedGone,
+        }
+        use Known::*;
+        // (case, sharded proxy on disk, flat proxy on disk, thumbnail on disk, what is known, expected)
+        #[derive(Clone, Copy, Debug)]
+        enum Want {
+            Sharded,
+            Flat,
+            Thumb,
+        }
+        let cases = [
+            ("sharded known", true, false, false, Disk, Want::Sharded),
+            ("flat known", false, true, false, Disk, Want::Flat),
+            ("both known: the sharded one", true, true, false, Disk, Want::Sharded),
+            ("neither known: where one is made", false, false, false, Disk, Want::Sharded),
+            ("not known yet: where one is made", true, false, false, Unknown, Want::Sharded),
+            ("not known yet, only a flat one there", false, true, false, Unknown, Want::Sharded),
+            ("sharded gone, flat not known yet", false, true, false, ShardedGone, Want::Sharded),
+            ("thumbnail stands in when there is no proxy", false, false, true, Disk, Want::Thumb),
+            ("a proxy wins over the thumbnail", true, false, true, Disk, Want::Sharded),
+        ];
+        for (n, (what, sharded_there, flat_there, thumb_there, known, want)) in cases.into_iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!("lcc-offline-fallback-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let p =
+                Photo::new(PhotoId(1), Source::File { path: dir.join("Gone/a.jpg").to_string_lossy().to_string() }, "a.jpg", "JPEG", 3000, 2000, "");
+            let (smart_dir, thumb_dir) = (crate::smart::dir(&dir), crate::smart::thumb_dir(&dir));
+            let sharded = crate::smart::sharded_file_path(&smart_dir, &p);
+            let flat = smart_dir.join(crate::smart::file_name(&p));
+            let thumb = crate::smart::sharded_file_path(&thumb_dir, &p);
+            for (there, path) in [(sharded_there, &sharded), (flat_there, &flat), (thumb_there, &thumb)] {
+                if there {
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, b"x").unwrap();
+                }
+            }
+            let mut s = crate::Session::new();
+            s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+            s.media.smart_dir = Some(smart_dir);
+            s.media.thumb_dir = Some(thumb_dir);
+            let _slow = match known {
+                Disk => None,
+                Unknown | ShardedGone => {
+                    let probe = SlowProbe::install(&mut s);
+                    s.media.availability.run_in_background(Arc::new(|| {}));
+                    if matches!(known, ShardedGone) {
+                        s.media.availability.removed(&sharded.to_string_lossy());
+                    }
+                    Some(probe)
+                }
+            };
+            let expected = match want {
+                Want::Sharded => sharded.clone(),
+                Want::Flat => flat.clone(),
+                Want::Thumb => thumb.clone(),
+            };
+            let loupe = stand_in_of(&s.media.source_ref(&p, SourceLevel::Preview));
+            let analysis = stand_in_of(&s.media.analysis_source_ref(&p).expect("a file photo has an analysis source"));
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(loupe.as_deref(), Some(expected.as_path()), "{what}: the loupe's stand-in");
+            assert_eq!(analysis, loupe, "{what}: the analysis takes the loupe's stand-in");
+        }
+    }
+
+    /// A clip photo with `duration` and `poster_time` as stored.
+    fn clip_with(duration: f64, poster_time: Option<f64>) -> Photo {
+        let mut clip = Photo::new(PhotoId(1), Source::File { path: "/v/c.mp4".into() }, "c.mp4", "mp4", 64, 48, "");
+        clip.kind = MediaKind::Video;
+        clip.video = Some(lcc_catalog::VideoMeta {
+            duration,
+            fps_num: 30,
+            fps_den: 1,
+            width: 64,
+            height: 48,
+            codec: "h264".into(),
+            has_audio: false,
+            trim_in: 0.0,
+            trim_out: None,
+            poster_time,
+        });
+        clip
+    }
+
+    /// A clip catalogued with no length (older catalogs) and no chosen frame decodes the decoder's own default frame,
+    /// the one [`pixels_key`]'s bare key stands for; a stored zero decoded frame 0 under the key that had cached the
+    /// 10 % frame. A chosen frame, and any clip with a length, are as before.
+    #[test]
+    fn a_clip_without_a_stored_length_decodes_the_default_poster_its_key_stands_for() {
+        let time_of = |p: &Photo| match crate::Session::new().media.source_ref(p, SourceLevel::Thumb) {
+            SourceRef::Video { time, .. } => time,
+            _ => panic!("a clip is decoded as one"),
+        };
+        // (duration, chosen, decode time, bare key)
+        let table: [(&str, f64, Option<f64>, Option<f64>, bool); 9] = [
+            ("zero length", 0.0, None, None, true),
+            ("negative length", -1.0, None, None, true),
+            ("not a number", f64::NAN, None, None, true),
+            ("infinite", f64::INFINITY, None, None, true),
+            ("tiny length", f64::MIN_POSITIVE, None, Some(f64::MIN_POSITIVE * 0.1), true),
+            ("ordinary length", 10.0, None, Some(1.0), true),
+            // (a chosen frame wins; with no length to hold it inside, it is the start: key and decode agree)
+            ("zero length, chosen", 0.0, Some(3.0), Some(0.0), false),
+            ("chosen", 10.0, Some(3.0), Some(3.0), false),
+            ("chosen at the default", 10.0, Some(1.0), Some(1.0), false),
+        ];
+        for (what, duration, chosen, want, bare) in table {
+            let p = clip_with(duration, chosen);
+            let t = time_of(&p);
+            match want {
+                Some(w) => assert!((t.expect("a time") - w).abs() <= w.abs() * 1e-9, "{what}: {t:?}"),
+                None => assert_eq!(t, None, "{what}"),
+            }
+            assert_eq!(pixels_key(&p) == content_key(&p), bare, "{what}: {}", pixels_key(&p));
+            // the key of a decode at a time names that time
+            if !bare {
+                assert!(pixels_key(&p).ends_with(&format!("#poster={}", t.expect("a time"))), "{what}: {}", pixels_key(&p));
+            }
+        }
+    }
+
+    // ---- MF-TESTS-MEDIA: the caps, windows and keys of the media layer, pinned at, below and above ----
+
+    /// A photo carrying `regions` as its metadata's face and other regions.
+    fn photo_with_regions(regions: Vec<lcc_meta::Region>) -> Photo {
+        let mut p = Photo::new(PhotoId(1), Source::File { path: "/photos/a.jpg".into() }, "a.jpg", "JPEG", 600, 400, "");
+        p.meta.regions = regions;
+        p
+    }
+
+    fn region(kind: lcc_meta::RegionKind, [x0, y0, x1, y1]: [f64; 4]) -> lcc_meta::Region {
+        lcc_meta::Region { rect: lcc_geom::Rect { x0, y0, x1, y1 }, kind, name: None, description: None }
+    }
+
+    /// Face number `i`, its first corner naming it (so which faces survive a cap can be read back).
+    fn face(i: usize) -> lcc_meta::Region {
+        region(lcc_meta::RegionKind::Face, [i as f64, 0.0, i as f64 + 1.0, 1.0])
+    }
+
+    /// `source_info`'s avoid list (the faces a content-aware fill never samples) holds at most 256 faces, however many a
+    /// hostile sidecar lists; the ones kept are the first 256, in order; a region that is not a face, and a face whose
+    /// rectangle is not finite, is no face for the list and does not use up a place in it.
+    #[test]
+    fn the_avoid_list_keeps_the_first_256_finite_faces() {
+        let avoid = |regions: Vec<lcc_meta::Region>| source_info(&photo_with_regions(regions)).avoid.map(|a| (*a).clone());
+        // at, below and above the cap (and far above it): never more than 256, never fewer than there are
+        for (n, want) in [(0usize, 0usize), (1, 1), (255, 255), (256, 256), (257, 256), (1000, 256)] {
+            let got = avoid((0..n).map(face).collect());
+            assert_eq!(got.as_ref().map_or(0, Vec::len), want, "{n} faces");
+            assert_eq!(got.is_none(), n == 0, "{n} faces: no faces is no list at all");
+            // (the faces kept are the first ones, in the order they were listed)
+            for (k, f) in got.iter().flatten().enumerate() {
+                assert_eq!(*f, [k as f64, 0.0, k as f64 + 1.0, 1.0], "{n} faces, face {k}");
+            }
+        }
+        // a rectangle with a non-finite corner is dropped before the cap counts: 257 finite faces behind three of them
+        // still give the first 256 finite ones
+        let bad = |r: [f64; 4]| region(lcc_meta::RegionKind::Face, r);
+        let mut regions = vec![bad([f64::NAN, 0.0, 1.0, 1.0]), bad([0.0, f64::INFINITY, 1.0, 1.0]), bad([0.0, 0.0, 1.0, f64::NEG_INFINITY])];
+        regions.extend((0..257).map(face));
+        let got = avoid(regions).expect("faces");
+        assert_eq!((got.len(), got[0][0], got[255][0]), (256, 0.0, 255.0));
+        assert!(got.iter().flatten().all(|v| v.is_finite()));
+        // all of them non-finite: no list
+        assert_eq!(avoid((0..300).map(|_| bad([f64::NAN; 4])).collect()), None);
+        // a pet, a focus point, an ignored face and the rest are no faces, however many: only the 5 faces count
+        let mut regions: Vec<lcc_meta::Region> = (0..300)
+            .map(|i| {
+                let kind = [
+                    lcc_meta::RegionKind::Pet,
+                    lcc_meta::RegionKind::Focus,
+                    lcc_meta::RegionKind::IgnoredFace,
+                    lcc_meta::RegionKind::BarCode,
+                    lcc_meta::RegionKind::Other("x".into()),
+                ][i % 5]
+                    .clone();
+                region(kind, [0.1, 0.1, 0.2, 0.2])
+            })
+            .collect();
+        regions.extend((0..5).map(face));
+        assert_eq!(avoid(regions).map(|a| a.len()), Some(5));
+    }
+
+    /// Every field of [`LoadOptions`], and which decodes serve a change of it ([`DecodedSource::serves`]): a decode serves
+    /// options that leave its pixels alone (a rendered file, a smart preview, a source with no facts has no mosaic for
+    /// any of them), and a raw serves only those that equal its own, apart from the ones that are no setting (`path`,
+    /// `known_noise`), the colour option (only a raw with measured colour has one), and the noise a decode measured (it
+    /// serves a source that wants none, not the other way round).
+    #[test]
+    fn a_decode_serves_exactly_the_options_that_leave_its_pixels_alone() {
+        let base = LoadOptions { colour: lcc_develop::CameraColour::Auto, sensor_noise: false, linear_noise: false, ..LoadOptions::default() };
+        // (every field named: a new field fails to compile here until its row below says what a change of it does)
+        let LoadOptions {
+            colour: _,
+            outliers: _,
+            camera: _,
+            camera_look: _,
+            pixel_fix: _,
+            highlight: _,
+            decoders: _,
+            path: _,
+            keep_binned: _,
+            sensor_noise: _,
+            linear_noise: _,
+            known_noise: _,
+            defer_tables: _,
+            ahd_blend: _,
+            highlight_headroom: _,
+            process: _,
+        } = base.clone();
+        let noise = lcc_pipeline::sensor_noise::SourceNoise {
+            a: 0.002,
+            b: 0.0005,
+            develop: lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Ahd),
+            multipliers: [1.0; 3],
+            matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            steps: Vec::new(),
+        };
+        let mosaic = SourceInfo { raw: true, sensor_noise: Some(Arc::new(noise)), ..SourceInfo::default() };
+        let merge = SourceInfo { raw: true, ..SourceInfo::default() };
+        let colorimetric = SourceInfo { raw: true, colorimetric: true, ..SourceInfo::default() };
+        // (the source, serves: a smart preview's stored facts say raw, but it has no mosaic)
+        let sources: Vec<(&str, DecodedSource)> = [
+            ("mosaic raw", Some(mosaic), false),
+            ("merge", Some(merge), false),
+            ("colorimetric raw", Some(colorimetric), false),
+            ("rendered file", Some(SourceInfo::default()), false),
+            ("no facts", None, false),
+            ("smart preview", Some(SourceInfo { raw: true, colorimetric: true, ..SourceInfo::default() }), true),
+        ]
+        .into_iter()
+        .map(|(what, info, from_proxy)| {
+            (
+                what,
+                DecodedSource {
+                    stand_in: if from_proxy { StandIn::SmartPreview } else { StandIn::Own },
+                    options: base.clone(),
+                    ..DecodedSource::new(Arc::new(Rgb32f::new(8, 8)), info)
+                },
+            )
+        })
+        .collect();
+        let with = |f: &dyn Fn(&mut LoadOptions)| {
+            let mut o = base.clone();
+            f(&mut o);
+            o
+        };
+        // (field, the options with only it changed, does each source above serve them: in the order above)
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(&str, LoadOptions, [bool; 6])> = vec![
+            ("colour", with(&|o| o.colour = lcc_develop::CameraColour::Colorimetric), [true, true, false, true, true, true]),
+            ("outliers", with(&|o| o.outliers = !base.outliers), [false, false, false, true, true, true]),
+            ("camera", with(&|o| o.camera = "lc".into()), [false, false, false, true, true, true]),
+            ("camera_look", with(&|o| o.camera_look = !base.camera_look), [false, false, false, true, true, true]),
+            ("pixel_fix", with(&|o| o.pixel_fix = !base.pixel_fix), [false, false, false, true, true, true]),
+            ("highlight", with(&|o| o.highlight = lcc_raw::highlight::Mode::Opposed), [false, false, false, true, true, true]),
+            ("decoders", with(&|o| o.decoders = base.decoders.wrapping_add(1)), [false, false, false, true, true, true]),
+            ("keep_binned", with(&|o| o.keep_binned = !base.keep_binned), [false, false, false, true, true, true]),
+            // (not settings: no decode is made again for them)
+            ("path", with(&|o| o.path = Some("/photos/a.nef".into())), [true; 6]),
+            ("known_noise", with(&|o| o.known_noise = Some([1, 2])), [true; 6]),
+            // (a decode that measured no noise does not serve a source that wants it, but a source with no mosaic to
+            // measure, and the merge noise of one that has a mosaic's, are no loss)
+            ("sensor_noise", with(&|o| o.sensor_noise = true), [false, false, false, true, true, true]),
+            ("linear_noise", with(&|o| o.linear_noise = true), [true, false, false, true, true, true]),
+            // (process V17's decode switches and the process number change a raw's pixels, and nothing else's)
+            ("defer_tables", with(&|o| o.defer_tables = !base.defer_tables), [false, false, false, true, true, true]),
+            ("ahd_blend", with(&|o| o.ahd_blend = !base.ahd_blend), [false, false, false, true, true, true]),
+            ("highlight_headroom", with(&|o| o.highlight_headroom = !base.highlight_headroom), [false, false, false, true, true, true]),
+            ("process", with(&|o| o.process = base.process.wrapping_add(1)), [false, false, false, true, true, true]),
+        ];
+        assert_eq!(rows.len(), 16, "one row per field");
+        for (field, want, serves) in &rows {
+            assert_ne!(want, &base, "{field}: the row changes something");
+            for ((what, source), expect) in sources.iter().zip(serves) {
+                assert_eq!(source.serves(want), *expect, "{field} changed, {what}");
+            }
+        }
+        // the options a decode was made with are served by it, and a decode that measured noise serves one that wants none
+        let measured = LoadOptions { sensor_noise: true, linear_noise: true, ..base.clone() };
+        for (what, source) in &sources {
+            assert!(source.serves(&base), "{what} serves its own options");
+        }
+        let (_, raw) = &sources[0];
+        let raw = DecodedSource { options: measured.clone(), ..raw.clone() };
+        assert!(raw.serves(&base) && raw.serves(&measured), "the noise measured is not a reason to decode again");
+    }
+
+    /// Every field of [`LoadOptions`], and whether a change of it changes the colour model the film inputs are remembered by
+    /// ([`LoadOptions::colour_model_key`]): the camera choice, its look, the colour to start from, the decoders, the process
+    /// number and the deferred tables do, and nothing else does (a new field fails to compile here until its row says which).
+    #[test]
+    fn the_colour_model_key_changes_with_exactly_the_options_that_change_the_colour_model() {
+        let base = LoadOptions::default();
+        let LoadOptions {
+            colour: _,
+            outliers: _,
+            camera: _,
+            camera_look: _,
+            pixel_fix: _,
+            highlight: _,
+            decoders: _,
+            path: _,
+            keep_binned: _,
+            sensor_noise: _,
+            linear_noise: _,
+            known_noise: _,
+            defer_tables: _,
+            ahd_blend: _,
+            highlight_headroom: _,
+            process: _,
+        } = base.clone();
+        let with = |f: &dyn Fn(&mut LoadOptions)| {
+            let mut o = base.clone();
+            f(&mut o);
+            o
+        };
+        // (field, the options with only it changed, whether the key changes)
+        let rows: Vec<(&str, LoadOptions, bool)> = vec![
+            ("colour", with(&|o| o.colour = lcc_develop::CameraColour::Colorimetric), true),
+            ("camera", with(&|o| o.camera = "lc".into()), true),
+            ("camera_look", with(&|o| o.camera_look = !base.camera_look), true),
+            ("decoders", with(&|o| o.decoders = base.decoders.wrapping_add(1)), true),
+            ("outliers", with(&|o| o.outliers = !base.outliers), false),
+            ("pixel_fix", with(&|o| o.pixel_fix = !base.pixel_fix), false),
+            ("highlight", with(&|o| o.highlight = lcc_raw::highlight::Mode::Opposed), false),
+            ("path", with(&|o| o.path = Some("/photos/a.nef".into())), false),
+            ("keep_binned", with(&|o| o.keep_binned = !base.keep_binned), false),
+            ("sensor_noise", with(&|o| o.sensor_noise = !base.sensor_noise), false),
+            ("linear_noise", with(&|o| o.linear_noise = !base.linear_noise), false),
+            ("known_noise", with(&|o| o.known_noise = Some([1, 2])), false),
+            // (the process number picks the profile's entry; the deferred tables change what the green probe reads)
+            ("process", with(&|o| o.process = base.process.wrapping_add(1)), true),
+            ("defer_tables", with(&|o| o.defer_tables = !base.defer_tables), true),
+            ("ahd_blend", with(&|o| o.ahd_blend = !base.ahd_blend), false),
+            ("highlight_headroom", with(&|o| o.highlight_headroom = !base.highlight_headroom), false),
+        ];
+        assert_eq!(rows.len(), 16, "one row per field");
+        for (field, changed, moves) in &rows {
+            assert_ne!(changed, &base, "{field}: the row changes something");
+            assert_eq!(changed.colour_model_key() != base.colour_model_key(), *moves, "{field} changed");
+        }
+    }
+
+    /// A cached view `cached_w` × `cached_h` serves a request for `max_w` × `max_h`: not when it would be enlarged by more
+    /// than [`VIEW_REUSE_SLACK`] (1 %: a fit of the same frame into a box one pixel different), by the tighter axis.
+    #[test]
+    fn a_cached_view_serves_a_request_up_to_one_percent_larger_than_it() {
+        assert_eq!(VIEW_REUSE_SLACK, 0.01, "the documented slack");
+        // (cached 10000 × 10000: the request's side in pixels is the enlargement in hundredths of a percent)
+        for (max, serves) in
+            [(5000, true), (9999, true), (10000, true), (10090, true), (10100, true), (10101, false), (10102, false), (13000, false), (20000, false)]
+        {
+            assert_eq!(cached_fits(10000, 10000, max, max), serves, "10000 px asked as {max}");
+            // (the same on the other axis)
+            assert_eq!(cached_fits(10000, 10000, max, usize::MAX), serves, "{max} wide");
+        }
+        // the axis that limits the fit decides (the box is fitted, its aspect kept)
+        assert!(cached_fits(2000, 1000, 2000, 500), "the height has room to shrink into");
+        assert!(cached_fits(2000, 1000, 2000, 1500), "the fit into the box is limited by the width: as it is");
+        assert!(!cached_fits(2000, 1000, 2200, 1500), "the fit is 10 % larger than the picture");
+        assert!(cached_fits(2000, 1000, 1500, 1500), "the width fits down");
+        // hostile sizes: nothing is enlarged by a size that is not a size
+        assert!(!cached_fits(0, 10, 10, 10) && !cached_fits(10, 0, 10, 10) && !cached_fits(10, 10, 0, 10) && !cached_fits(10, 10, 10, 0));
+        assert!(!cached_fits(1, 1, usize::MAX, usize::MAX), "the largest request there is");
+        assert!(cached_fits(usize::MAX, usize::MAX, 1, 1) && cached_fits(usize::MAX, 1, usize::MAX, 1));
+        // (and `fit_cached` hands back what it is served: the cached picture itself when it fits as it is, else a shrunk one)
+        let img = Rgba8::new(1000, 500);
+        assert_eq!(fit_cached(&img, 1010, 505).map(|i| (i.width, i.height)), Some((1000, 500)), "1 % over: as it is");
+        assert!(fit_cached(&img, 1011, 506).is_none(), "above the slack: no stand-in");
+        assert_eq!(fit_cached(&img, 500, 250).map(|i| (i.width, i.height)), Some((500, 250)));
+    }
+
+    fn cache_and_kept(bucket: usize, version: u64) -> (Arc<PreviewCache>, KeptThumb) {
+        let cache = Arc::new(PreviewCache::memory(64 << 20));
+        let kept = KeptThumb {
+            cache: cache.clone(),
+            generation: cache.generation(),
+            alias: Hash128(0xA11A5),
+            content_key: "kept-test".into(),
+            settings_hash: 5,
+            bucket,
+            version,
+            sensor: 3,
+            terms: KeyTerms { denoise: 9, ..Default::default() },
+            level: SourceLevel::Thumb,
+            serve_larger: false,
+        };
+        (cache, kept)
+    }
+
+    /// The renderer versions back a missing photo's thumbnail is looked for: this one and the 8 before it, no more, no
+    /// less (the window is a documented contract, so the number is written here and not read from the constant).
+    #[test]
+    fn a_missing_photos_thumbnail_is_looked_for_eight_versions_back() {
+        assert_eq!(KEPT_VERSIONS, 8, "the documented window");
+        let version = 100u64;
+        for embedded in [false, true] {
+            for bucket in THUMB_SIZES {
+                for back in 0..=12u64 {
+                    let (cache, kept) = cache_and_kept(bucket, version);
+                    let key = kept.kept_at(bucket, version - back).predicted();
+                    cache.put(if embedded { embedded_thumb_key(key) } else { key }, Arc::new(Rgba8::new(7, 5)));
+                    assert_eq!(kept.picture().is_some(), back <= 8, "bucket {bucket}, {back} versions back, camera JPEG {embedded}");
+                }
+            }
+        }
+        // another size of the same look serves too (this size first), at the edge of the window as well
+        let (cache, kept) = cache_and_kept(256, version);
+        cache.put(kept.kept_at(512, version - 8).predicted(), Arc::new(Rgba8::new(512, 3)));
+        assert_eq!(kept.picture().map(|i| i.width), Some(512));
+        cache.put(kept.kept_at(256, version - 8).predicted(), Arc::new(Rgba8::new(256, 3)));
+        assert_eq!(kept.picture().map(|i| i.width), Some(256), "this size first");
+        // a thumbnail of another look, photo, camera profile or sensor map is not this photo's
+        for (what, key) in [
+            ("settings", thumb_key(&kept.content_key, 6, 256, version, kept.sensor, kept.salt())),
+            ("photo", thumb_key("other", kept.settings_hash, 256, version, kept.sensor, kept.salt())),
+            ("sensor", thumb_key(&kept.content_key, kept.settings_hash, 256, version, 4, kept.salt())),
+            ("salt", thumb_key(&kept.content_key, kept.settings_hash, 256, version, kept.sensor, 10)),
+            ("future version", kept.kept_at(256, version + 1).predicted()),
+        ] {
+            let (cache, kept) = cache_and_kept(256, version);
+            cache.put(key, Arc::new(Rgba8::new(7, 5)));
+            assert!(kept.picture().is_none(), "{what}");
+        }
+        // the kept thumbnail itself wins over every older one
+        let (cache, kept) = cache_and_kept(256, version);
+        cache.put(kept.kept_at(256, version).predicted(), Arc::new(Rgba8::new(1, 1)));
+        cache.put(Hash128(1), Arc::new(Rgba8::new(9, 9)));
+        cache.put_latest(kept.generation, kept.alias, Hash128(1), Arc::new(Rgba8::new(9, 9)), false);
+        assert_eq!(kept.picture().map(|i| i.width), Some(9));
+        // a young app (fewer versions than the window) and the first one: nothing underflows
+        for v in 0..=KEPT_VERSIONS + 1 {
+            let (cache, kept) = cache_and_kept(128, v);
+            assert!(kept.picture().is_none(), "version {v}, nothing cached");
+            cache.put(kept.kept_at(128, 0).predicted(), Arc::new(Rgba8::new(2, 2)));
+            assert_eq!(kept.picture().is_some(), v <= 8, "version {v}: the first version's thumbnail is {v} back");
+        }
+    }
+
+    /// A thumbnail read from the preview source (a tight crop) has the stand-in in its key, and an offline photo expects a
+    /// stand-in's: the pictures its original made while it was there are under the key of the photo's own file, and are
+    /// found there, in the window of versions and at the other sizes too; so is a larger one that serves a phone's cell. A
+    /// picture of another stand-in than the one expected, or from a newer version, is not this photo's picture.
+    #[test]
+    fn an_offline_photos_thumbnail_at_the_preview_level_finds_the_pictures_its_original_made() {
+        let version = 100u64;
+        for expected in [StandIn::SyncThumb, StandIn::SmartPreview] {
+            let (cache, mut kept) = cache_and_kept(256, version);
+            kept.level = SourceLevel::Preview;
+            kept.terms = KeyTerms { stand_in: expected.term(), ..kept.terms };
+            kept.serve_larger = true;
+            let at = |bucket: usize, back: u64, from: StandIn| kept.kept_at(bucket, version - back).for_stand_in(from);
+            assert_ne!(at(256, 0, StandIn::Own), kept.kept_at(256, version).predicted(), "{expected:?}: the keys differ at this level");
+            assert!(kept.picture().is_none(), "{expected:?}: nothing kept");
+            let other = if expected == StandIn::SyncThumb { StandIn::SmartPreview } else { StandIn::SyncThumb };
+            cache.put(at(256, 0, other), Arc::new(Rgba8::new(3, 3)));
+            assert!(kept.picture().is_none(), "{expected:?}: the picture of another stand-in is not this photo's");
+            for back in [0, 5, 8] {
+                let (cache, mut kept) = cache_and_kept(256, version);
+                kept.level = SourceLevel::Preview;
+                kept.terms = KeyTerms { stand_in: expected.term(), ..kept.terms };
+                cache.put(kept.kept_at(256, version - back).for_stand_in(StandIn::Own), Arc::new(Rgba8::new(7, 5)));
+                assert!(kept.picture().is_some(), "{expected:?}: made by the original {back} versions back");
+                let (cache, mut kept) = cache_and_kept(256, version);
+                kept.level = SourceLevel::Preview;
+                kept.terms = KeyTerms { stand_in: expected.term(), ..kept.terms };
+                cache.put(kept.kept_at(256, version - back).predicted(), Arc::new(Rgba8::new(7, 5)));
+                assert!(kept.picture().is_some(), "{expected:?}: made by the stand-in expected, {back} versions back");
+            }
+            let larger: Vec<Hash128> = kept.larger_keys().collect();
+            for bucket in THUMB_SIZES.into_iter().filter(|b| *b > 256) {
+                for from in [StandIn::Own, expected] {
+                    assert!(larger.contains(&kept.kept_at(bucket, version).for_stand_in(from)), "{expected:?}: {bucket} px made from {from:?}");
+                }
+            }
+            assert!(!larger.contains(&at(256, 0, StandIn::Own)), "only the larger sizes");
+        }
+        // at the thumbnail level the term is not in a key: the two are one key, looked for once
+        let (_, kept) = cache_and_kept(256, version);
+        assert_eq!(kept.kept_at(256, version).for_stand_in(StandIn::Own), kept.kept_at(256, version).predicted());
+        assert_eq!(kept.keys_at(256, version).count(), 1);
+    }
+
+    /// What `keep` writes beside the kept thumbnail: the 16-byte look key and the 8-byte size, and when the kept thumbnail
+    /// is written again (not for the same size or a smaller one of the same look; for a larger one, another look, a missing
+    /// picture, and any record that is not this look's and size).
+    #[test]
+    fn the_kept_thumbnails_record_names_its_look_and_size_and_a_hostile_one_is_replaced() {
+        let img = |w: usize| Arc::new(Rgba8::new(w, 1));
+        let put = |cache: &Arc<PreviewCache>, real: u128, w: usize| {
+            let k = Hash128(real);
+            cache.put(k, img(w));
+            (k, img(w))
+        };
+        let look_of = |k: &KeptThumb| thumb_key(&k.content_key, k.settings_hash, 0, k.version, k.sensor, k.salt()).0.to_le_bytes();
+        let (cache, at256) = cache_and_kept(256, 40);
+        let shown = |cache: &Arc<PreviewCache>, k: &KeptThumb| cache.get_latest(k.alias).map(|i| i.width);
+        // written once: its look, then its size
+        let (real, i) = put(&cache, 1, 11);
+        at256.keep(real, i);
+        let mut want = look_of(&at256).to_vec();
+        want.extend_from_slice(&256u64.to_le_bytes());
+        assert_eq!(cache.latest_meta(at256.alias).as_deref(), Some(&want[..]), "look key, then the size as 8 little-endian bytes");
+        assert_eq!(shown(&cache, &at256), Some(11));
+        // the same size again: not written (the size kept is not below this one's)
+        let (real, i) = put(&cache, 2, 12);
+        at256.keep(real, i);
+        assert_eq!(shown(&cache, &at256), Some(11), "equal size keeps the picture it has");
+        // a smaller one: not written
+        let at128 = KeptThumb { bucket: 128, ..at256.clone() };
+        let (real, i) = put(&cache, 3, 13);
+        at128.keep(real, i);
+        assert_eq!(shown(&cache, &at256), Some(11), "a smaller size keeps the larger picture");
+        assert_eq!(cache.latest_meta(at256.alias).as_deref(), Some(&want[..]), "and its record");
+        // a larger one: written, and the record names the larger size
+        let at384 = KeptThumb { bucket: 384, ..at256.clone() };
+        let (real, i) = put(&cache, 4, 14);
+        at384.keep(real, i);
+        assert_eq!(shown(&cache, &at256), Some(14), "a larger size replaces it");
+        assert_eq!(cache.latest_meta(at256.alias).and_then(|r| r.get(16..24).map(<[u8]>::to_vec)), Some(384u64.to_le_bytes().to_vec()));
+        // another look at a smaller size: written, the look is not the kept one's
+        let other_look = KeptThumb { settings_hash: 6, bucket: 128, ..at256.clone() };
+        let (real, i) = put(&cache, 5, 15);
+        other_look.keep(real, i);
+        assert_eq!(shown(&cache, &at256), Some(15), "another look replaces it whatever the sizes");
+        assert_eq!(cache.latest_meta(at256.alias).as_deref().and_then(|r| r.get(..16)), Some(&look_of(&other_look)[..]));
+        // a record that says the right look and size, but whose picture is gone: written again
+        let (cache, at256) = cache_and_kept(256, 40);
+        cache.put_latest_with(at256.generation, at256.alias, Hash128(99), img(1), false, Some(&want_record(&at256, 256)));
+        assert!(!cache.has(at256.alias), "no picture behind the record");
+        let (real, i) = put(&cache, 6, 16);
+        at256.keep(real, i);
+        assert_eq!(shown(&cache, &at256), Some(16), "a record alone keeps nothing");
+        // records that are not this look's and size, whatever else is kept in the store (a placement record, a short or
+        // a garbage one): never read as the look's, replaced by a record of the right length, and nothing panics
+        let mut placement = placement_bytes(Some(&sample_placement())).expect("a placement");
+        placement.truncate(24);
+        let look = look_of(&at256).to_vec();
+        let records: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", Vec::new()),
+            ("1 byte", vec![0]),
+            ("15 bytes of the look", look[..15].to_vec()),
+            ("16 bytes: the look, no size", look.clone()),
+            ("23 bytes: the look, 7 bytes of a size", [&look[..], &256u64.to_le_bytes()[..7]].concat()),
+            ("24 bytes of 0xFF", vec![0xFF; 24]),
+            ("the look and a size below this one's", [&look[..], &255u64.to_le_bytes()[..]].concat()),
+            ("a placement's JSON", placement_bytes(Some(&sample_placement())).expect("a placement")),
+            ("a placement's JSON cut at 24 bytes", placement),
+        ];
+        for (what, record) in records {
+            let (cache, kept) = cache_and_kept(256, 40);
+            let (old, i) = put(&cache, 7, 21);
+            cache.put_latest_with(kept.generation, kept.alias, old, i, false, Some(&record));
+            let (real, i) = put(&cache, 8, 22);
+            kept.keep(real, i);
+            assert_eq!(shown(&cache, &kept), Some(22), "{what}: replaced");
+            let mut want = look_of(&kept).to_vec();
+            want.extend_from_slice(&256u64.to_le_bytes());
+            assert_eq!(cache.latest_meta(kept.alias).as_deref(), Some(&want[..]), "{what}: with a record of its own");
+        }
+    }
+
+    /// (the record `keep` writes for `k` at `size`)
+    fn want_record(k: &KeptThumb, size: u64) -> Vec<u8> {
+        let mut r = thumb_key(&k.content_key, k.settings_hash, 0, k.version, k.sensor, k.salt()).0.to_le_bytes().to_vec();
+        r.extend_from_slice(&size.to_le_bytes());
+        r
+    }
+
+    fn sample_placement() -> crate::placement::Placement {
+        crate::placement::Placement {
+            uv_to_norm: [0.5, 0.0, 0.25, 0.0, 0.5, 0.125],
+            warp: 7,
+            look: crate::placement::Look {
+                family: 11,
+                light: [0.5, -0.25, 0.0, 0.0, 0.0, 0.0],
+                wb: [1.0, 5200.0, 8.0],
+                color: [0.0, 0.1],
+                as_shot: false,
+            },
+            aspect: 1.5,
+        }
+    }
+
+    /// The placement kept with a latest picture is read back only when it is whole: every cut of it, other records of the
+    /// store (a kept thumbnail's 24 bytes), garbage and a record with a number that is not one are no placement, and
+    /// a placement that holds a non-finite number is never kept as geometry to stand in with.
+    #[test]
+    fn a_placement_record_is_read_back_whole_or_not_at_all() {
+        let p = sample_placement();
+        let bytes = placement_bytes(Some(&p)).expect("a placement");
+        assert_eq!(placement_from(Some(&bytes)), Some(p), "round trip");
+        assert_eq!((placement_bytes(None), placement_from(None)), (None, None), "none kept, none read");
+        // every strict prefix is unreadable (a record cut short is never applied as the geometry it started to say)
+        for n in 0..bytes.len() {
+            assert_eq!(placement_from(Some(&bytes[..n])), None, "cut at {n} of {}", bytes.len());
+        }
+        // anything after the record spoils it
+        for tail in [&b"x"[..], b"{}", b"\0"] {
+            assert_eq!(placement_from(Some(&[&bytes[..], tail].concat())), None, "{tail:?} appended");
+        }
+        let text = String::from_utf8(bytes.clone()).expect("JSON");
+        let hostile: Vec<(&str, Vec<u8>)> = vec![
+            ("empty", Vec::new()),
+            ("null", b"null".to_vec()),
+            ("an empty object", b"{}".to_vec()),
+            ("an array", b"[]".to_vec()),
+            ("a bare number", b"1.5".to_vec()),
+            ("NaN", b"NaN".to_vec()),
+            ("0xFF", vec![0xFF; 4096]),
+            ("a kept thumbnail's record", [vec![0xAB; 16], 256u64.to_le_bytes().to_vec()].concat()),
+            ("a corner that is not a number", text.replacen("0.5", "\"x\"", 1).into_bytes()),
+            ("a corner that is NaN", text.replacen("0.5", "NaN", 1).into_bytes()),
+            ("a warp below zero", text.replacen("\"warp\":7", "\"warp\":-7", 1).into_bytes()),
+            ("a warp that is a fraction", text.replacen("\"warp\":7", "\"warp\":7.5", 1).into_bytes()),
+            ("no shape", text.replacen(",\"aspect\":1.5", "", 1).into_bytes()),
+            ("the corners one short", text.replacen("[0.5,0.0,0.25,0.0,0.5,0.125]", "[0.5,0.0,0.25,0.0,0.5]", 1).into_bytes()),
+            ("deeply nested", [vec![b'['; 100_000], vec![b']'; 100_000]].concat()),
+        ];
+        for (what, record) in hostile {
+            assert_eq!(placement_from(Some(&record)), None, "{what}");
+        }
+        // a number far out of range is no number or a finite one, never a non-finite corner
+        for huge in ["1e999", "-1e999", "1e308", "123456789012345678901234567890"] {
+            let record = text.replacen("0.25", huge, 1).into_bytes();
+            if let Some(got) = placement_from(Some(&record)) {
+                assert!(got.uv_to_norm.iter().all(|v| v.is_finite()), "{huge}");
+            }
+        }
+        // a placement made of non-finite numbers is written so that it is not read back as one (JSON has no NaN)
+        for (what, bad) in [
+            ("a corner", crate::placement::Placement { uv_to_norm: [f64::NAN, 0.0, 0.0, 0.0, 1.0, 0.0], ..p }),
+            ("the shape", crate::placement::Placement { aspect: f32::INFINITY, ..p }),
+            ("the look", crate::placement::Placement { look: crate::placement::Look { wb: [0.0, f32::NAN, 0.0], ..p.look }, ..p }),
+        ] {
+            let written = placement_bytes(Some(&bad));
+            let back = placement_from(written.as_deref());
+            assert!(
+                back.is_none_or(|b| b.uv_to_norm.iter().all(|v| v.is_finite()) && b.aspect.is_finite() && b.look.wb.iter().all(|v| v.is_finite())),
+                "{what}: {back:?}"
+            );
+        }
     }
 }

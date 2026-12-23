@@ -444,7 +444,9 @@ fn every_rename_comparison_uses_the_one_name_fold() {
         assert_eq!((plans[0].to.as_str(), plans[1].to.as_str()), (format!("{a}.jpg").as_str(), format!("{b}-1.jpg").as_str()), "{a} / {b}");
 
         // travelling_companions: a JPEG that is a photo of its own (spelled the other way) is not the raw's to take
-        let files: std::collections::HashSet<&str> = ["/p/R.CR3"].into_iter().collect();
+        // (the raw is asked for by its path as the record spells it: with the host's separator)
+        let raw = "/p/R.CR3".replace('/', std::path::MAIN_SEPARATOR_STR);
+        let files: std::collections::HashSet<&str> = [raw.as_str()].into_iter().collect();
         let own = session(vec![record(1, "/p/R.CR3", Some(&format!("/p/{a}.JPG"))), record(2, &format!("/p/{b}.JPG"), None)]);
         assert!(crate::rename::travelling_companions(&own.catalog, &files).is_empty(), "{a} / {b}: its own photo's file");
         let alone = session(vec![record(1, "/p/R.CR3", Some(&format!("/p/{a}.JPG")))]);
