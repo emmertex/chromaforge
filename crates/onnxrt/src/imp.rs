@@ -44,20 +44,14 @@ fn guarded<T>(what: &str, f: impl FnOnce() -> Result<T, Error>) -> Result<T, Err
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(Error::Run(format!("ONNX Runtime gave up while {what}"))))
 }
 
-/// Whether the saved library path is the one being used: the environment's own choice wins over it, as in
-/// [`crate::library_candidates`], so with both set the library comes from the environment.
-pub(super) fn override_in_force(env: Option<&std::ffi::OsStr>, saved: Option<&Path>) -> bool {
-    env.is_none_or(|v| v.is_empty()) && saved.is_some()
-}
-
 pub(crate) fn runtime() -> Result<&'static Runtime, Error> {
     if let Some(loaded) = LOADED.get() {
         return Ok(&loaded.runtime);
     }
     // what would be tried, as `load_runtime` will try it: the files that exist beside the app, or the path the
     // environment or the user named
-    let tried = crate::library_candidates();
-    let from_override = override_in_force(lcc_brand::env_os("ONNXRUNTIME").as_deref(), crate::library_override().as_deref());
+    // (and whether they are the saved path's: decided together, by the one rule that decides the candidates)
+    let (tried, from_override) = crate::library_plan();
     // a failure is remembered for the files it was about: the same files give the same answer, others try again
     {
         let failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -531,9 +525,7 @@ fn session(
                     TensorElementType::Int64 if ints => Elem::I64,
                     other => return Err(Error::Load(format!("`{}` holds {other} values, which this app does not pass", o.name()))),
                 };
-                if shape.len() > MAX_RANK {
-                    return Err(Error::Load(format!("`{}` has {} dimensions, at most {MAX_RANK} are taken", o.name(), shape.len())));
-                }
+                check_declared_rank(o.name(), shape.len())?;
                 Ok((o.name().to_string(), elem, shape.iter().copied().collect()))
             })
             .collect()
@@ -580,7 +572,7 @@ pub(crate) fn run(s: &Session, names: &[String], types: &[Elem], inputs: &[Input
                     (shape, halves.as_slice())
                 }
             };
-            let dims = output_dims(&shape.iter().copied().take(MAX_RANK + 1).collect::<Vec<i64>>(), data.len())?;
+            let dims = output_dims_of(shape.iter().copied(), data.len())?;
             let mut copy = Vec::new();
             copy.try_reserve_exact(data.len()).map_err(|_| Error::Run("not enough memory for the model's answer".into()))?;
             copy.extend_from_slice(data);
@@ -611,8 +603,23 @@ pub(super) fn check_output_len(len: usize) -> Result<(), Error> {
     Ok(())
 }
 
-/// The dimensions of an output the runtime gave, checked: at most [`MAX_RANK`] of them (`shape` is cut to one more
-/// than that, so a longer one is seen as too long), none negative, and `len` values at most [`MAX_ELEMENTS`].
+/// [`output_dims`] for a shape given as it comes from the runtime. Only [`MAX_RANK`] + 1 dimensions are looked at: one
+/// more than are allowed, so that a longer shape is seen as too long (cutting at [`MAX_RANK`] would let a 9-dimensional
+/// output pass as an 8-dimensional one), and a hostile shape of any length costs no more than that.
+pub(super) fn output_dims_of(shape: impl IntoIterator<Item = i64>, len: usize) -> Result<Vec<usize>, Error> {
+    output_dims(&shape.into_iter().take(MAX_RANK + 1).collect::<Vec<i64>>(), len)
+}
+
+/// A model input or output called `name` that declares `rank` dimensions: at most [`MAX_RANK`] are taken.
+pub(super) fn check_declared_rank(name: &str, rank: usize) -> Result<(), Error> {
+    if rank > MAX_RANK {
+        return Err(Error::Load(format!("`{name}` has {rank} dimensions, at most {MAX_RANK} are taken")));
+    }
+    Ok(())
+}
+
+/// The dimensions of an output the runtime gave, checked: at most [`MAX_RANK`] of them (see [`output_dims_of`] for
+/// how a longer shape arrives), none negative, and `len` values at most [`MAX_ELEMENTS`].
 pub(super) fn output_dims(shape: &[i64], len: usize) -> Result<Vec<usize>, Error> {
     if shape.len() > MAX_RANK {
         return Err(Error::Run(format!("an output with more than {MAX_RANK} dimensions")));

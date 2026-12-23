@@ -622,13 +622,95 @@ fn a_newer_windows_webgpu_plug_in_is_refused() {
     std::fs::write(&unversioned, b"MZ").unwrap();
     let why = webgpu_refusal(&newer, true, false).unwrap();
     assert!(why.contains("1.32") && why.contains(&lcc_brand::env_var("ONNXRUNTIME_WEBGPU_UNTESTED")), "{why}");
-    // the setting allows it, other systems don't care, the tested one and an unreadable one go ahead
+    // the setting allows it, other systems don't care, the tested one goes ahead
     assert!(webgpu_refusal(&newer, true, true).is_none());
     assert!(webgpu_refusal(&newer, false, false).is_none());
     assert!(webgpu_refusal(&tested, true, false).is_none());
-    assert!(webgpu_refusal(&unversioned, true, false).is_none());
+    // a file whose version cannot be told is refused, not waved through (the gate fails closed), unless the setting
+    // or another system makes the gate not apply
+    let why = webgpu_refusal(&unversioned, true, false).expect("an unversioned plug-in is refused on Windows");
+    assert!(why.contains("unversioned.dll") && why.contains(&lcc_brand::env_var("ONNXRUNTIME_WEBGPU_UNTESTED")), "{why}");
+    assert!(webgpu_refusal(&unversioned, true, true).is_none());
+    assert!(webgpu_refusal(&unversioned, false, false).is_none());
+    // a folder where the file should be cannot be read: refused too
+    assert!(webgpu_refusal(&dir, true, false).is_some());
+    // a file that is not there has nothing to register: ONNX Runtime says so itself
     assert!(webgpu_refusal(&dir.join("missing.dll"), true, false).is_none());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Windows gate's decision is made on every platform, though the Windows file read behind it cannot be tried here:
+/// each way a version can be unknown refuses (except a missing file), and the tested version is the boundary.
+#[test]
+fn an_unknown_webgpu_plug_in_version_fails_closed() {
+    let path = Path::new("plug-in.dll");
+    let setting = lcc_brand::env_var("ONNXRUNTIME_WEBGPU_UNTESTED");
+    for why in [PeVersionUnknown::Unreadable, PeVersionUnknown::TooLarge, PeVersionUnknown::NoVersionResource] {
+        let refused = webgpu_verdict(path, Err(why)).unwrap_or_else(|| panic!("{why:?} must refuse"));
+        assert!(refused.contains("plug-in.dll") && refused.contains(&setting), "names the file and the way out: {refused}");
+        assert!(refused.contains(why.describe()), "says why: {refused}");
+    }
+    assert_eq!(webgpu_verdict(path, Err(PeVersionUnknown::Missing)), None, "nothing to register");
+    // the tested version (1.31) goes ahead, the next minor and the next major do not, the build number does not matter
+    let (major, minor) = WEBGPU_TESTED_WINDOWS;
+    assert_eq!(webgpu_verdict(path, Ok([major, minor - 1, 0, 0])), None);
+    assert_eq!(webgpu_verdict(path, Ok([major, minor, 9, 9])), None);
+    assert!(webgpu_verdict(path, Ok([major, minor + 1, 0, 0])).is_some());
+    assert!(webgpu_verdict(path, Ok([major + 1, 0, 0, 0])).is_some());
+    assert_eq!(webgpu_verdict(path, Ok([major - 1, 99, 0, 0])), None);
+}
+
+/// Why a version is unknown is told apart by the file: not there, not readable, no resource, and a file that fills the
+/// read cap (cut, so the resource may be past it).
+#[test]
+fn a_plug_in_file_says_why_its_version_is_unknown() {
+    let dir = lcc_testkit::TempDir::new("lc-onnxrt-pe-why");
+    assert_eq!(pe_version_of(&dir.join("missing.dll")), Err(PeVersionUnknown::Missing));
+    assert_eq!(pe_version_of(&dir), Err(PeVersionUnknown::Unreadable), "a folder is not a file to read");
+    let bare = dir.join("bare.dll");
+    std::fs::write(&bare, b"MZ").unwrap();
+    assert_eq!(pe_version_of(&bare), Err(PeVersionUnknown::NoVersionResource));
+    let good = dir.join("good.dll");
+    std::fs::write(&good, version_resource([1, 31, 0, 7])).unwrap();
+    assert_eq!(pe_version_of(&good), Ok([1, 31, 0, 7]));
+    assert_eq!(pe_file_version(&good), Some([1, 31, 0, 7]));
+    assert_eq!(pe_file_version(&bare), None);
+    // the cap: a read that stopped at it (length == cap) says so; one byte short of it was the whole file
+    let whole = b"MZ some bytes";
+    let len = whole.len() as u64;
+    assert_eq!(pe_version_in(whole, len + 1), Err(PeVersionUnknown::NoVersionResource));
+    assert_eq!(pe_version_in(whole, len), Err(PeVersionUnknown::TooLarge));
+    // a version found in the part that was read is a version, cut or not
+    let found = version_resource([1, 30, 0, 0]);
+    assert_eq!(pe_version_in(&found, found.len() as u64), Ok([1, 30, 0, 0]));
+}
+
+/// The one rule that decides where the library comes from also says whether it came from the saved path: the answer
+/// is read off the same decision, so the "restart needed" bookkeeping cannot disagree with what was tried.
+#[test]
+fn the_environment_names_the_library_before_the_saved_path_does() {
+    use std::ffi::OsStr;
+    let saved = Path::new("/saved/libonnxruntime.so");
+    let env_lib = OsStr::new("/env/libonnxruntime.so");
+    // (environment, saved path) -> the candidates are the saved path's
+    let cases: [(Option<&OsStr>, Option<&Path>, bool); 8] = [
+        (None, Some(saved), true),
+        (Some(OsStr::new("")), Some(saved), true),     // an empty setting names nothing
+        (Some(env_lib), Some(saved), false),           // the environment wins
+        (Some(OsStr::new("off")), Some(saved), false), // `off` is the environment's choice too
+        (Some(OsStr::new("0")), Some(saved), false),
+        (None, None, false),
+        (Some(env_lib), None, false),
+        (Some(OsStr::new("")), None, false),
+    ];
+    for (env, saved, from_saved) in cases {
+        let (found, flag) = library_plan_of(env, saved, None);
+        assert_eq!(flag, from_saved, "{env:?} {saved:?}");
+        // the flag is what the candidates say: they are exactly the saved path's, or they are not
+        assert_eq!(saved.is_some_and(|p| found == [p.to_path_buf()]), flag, "{env:?} {saved:?}: {found:?}");
+    }
+    assert_eq!(library_plan_of(Some(env_lib), Some(saved), None).0, vec![PathBuf::from(env_lib)]);
+    assert!(library_plan_of(Some(OsStr::new("off")), Some(saved), None).0.is_empty(), "off means nowhere, not the saved path");
 }
 
 #[test]
@@ -708,6 +790,34 @@ mod decisions {
         assert_eq!(imp::output_dims(&[], 1).unwrap(), Vec::<usize>::new(), "a scalar output has no dimensions");
     }
 
+    /// The coupling that makes `MAX_RANK` real for outputs: the runtime's shape reaches `output_dims` cut to
+    /// `MAX_RANK + 1` dimensions, so one more than is allowed is seen as too long. Nothing here needs a runtime library.
+    #[test]
+    fn an_output_one_dimension_too_long_is_seen_as_too_long() {
+        let ones = |n: usize| std::iter::repeat_n(1i64, n);
+        assert_eq!(imp::output_dims_of(ones(MAX_RANK), 1).unwrap().len(), MAX_RANK, "8 dimensions are taken");
+        for n in [MAX_RANK + 1, MAX_RANK + 2, 1000] {
+            assert!(imp::output_dims_of(ones(n), 1).is_err(), "{n} dimensions are too many");
+        }
+        // a shape that never ends is bounded by the cut, not collected
+        assert!(imp::output_dims_of(std::iter::repeat(1i64), 1).is_err());
+        // what is taken is still checked: a negative dimension, and too many values
+        assert!(imp::output_dims_of([2, -1], 2).is_err());
+        assert!(imp::output_dims_of([1], MAX_ELEMENTS + 1).is_err());
+        // and the order is kept
+        assert_eq!(imp::output_dims_of([4, 3, 2], 24).unwrap(), vec![4, 3, 2]);
+    }
+
+    /// A model's declared rank: `MAX_RANK` is taken, one more is not.
+    #[test]
+    fn a_declared_rank_is_taken_up_to_the_limit() {
+        assert!(imp::check_declared_rank("x", 0).is_ok());
+        assert!(imp::check_declared_rank("x", MAX_RANK).is_ok());
+        let e = imp::check_declared_rank("x", MAX_RANK + 1).unwrap_err();
+        assert!(matches!(&e, Error::Load(m) if m.contains("`x`") && m.contains(&(MAX_RANK + 1).to_string())), "{e}");
+        assert!(imp::check_declared_rank("x", usize::MAX).is_err());
+    }
+
     #[test]
     fn half_precision_inputs_that_would_become_infinite_are_refused() {
         let ok = imp::to_f16("h", &[0.0, -1.5, 65504.0, -65504.0, 65519.0]).unwrap();
@@ -767,17 +877,6 @@ mod decisions {
             let raw = OsStr::from_bytes(b"/var/trt-\xff\xfe");
             assert_eq!(imp::cache_setting(Some(raw)), Dir(std::path::PathBuf::from(raw)));
         }
-    }
-
-    #[test]
-    fn the_environment_names_the_library_before_the_saved_path_does() {
-        let saved = std::path::Path::new("/saved/libonnxruntime.so");
-        assert!(imp::override_in_force(None, Some(saved)), "only the saved path");
-        assert!(imp::override_in_force(Some(OsStr::new("")), Some(saved)), "an empty environment setting names nothing");
-        assert!(!imp::override_in_force(Some(OsStr::new("/env/libonnxruntime.so")), Some(saved)), "the environment wins");
-        assert!(!imp::override_in_force(Some(OsStr::new("off")), Some(saved)), "`off` is the environment's choice too");
-        assert!(!imp::override_in_force(None, None));
-        assert!(!imp::override_in_force(Some(OsStr::new("/env/lib")), None));
     }
 
     /// A load that failed is remembered for the files it tried; other files are tried afresh (#2330).
