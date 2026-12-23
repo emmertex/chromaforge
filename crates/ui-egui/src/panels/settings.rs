@@ -2411,23 +2411,23 @@ fn interface_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         choices(ui, "cropDragMoves", &[(M::Photo, "Photo"), (M::Box, "Crop box")], &mut app.ui.settings.crop_drag_moves);
     });
     cards.card_help(ui, "Detail View", "detailView", |ui| {
-check(ui, "settings.navigator", &mut app.ui.navigator, "Show the Navigator while zoomed in");
-check(ui, "settings.hideFilterInDevelop", &mut app.ui.settings.hide_filter_in_develop, "Hide filter text in Develop mode");
-row(ui, t, crate::i18n::tr("Info overlay"), |ui| {
-use crate::state::InfoOverlay as I;
-choices(ui, "settingsInfo", &[(I::Off, "Off"), (I::Basic, "Info 1"), (I::Exposure, "Info 2")], &mut app.ui.info_overlay);
-});
-hint(ui, t, crate::i18n::tr("View → View Options chooses the lines Info 1 and Info 2 show."));
-check(ui, "settings.eyeFocus", &mut app.ui.eye_focus, "Show the eye focus strip");
-check(ui, "settings.eyeFocusImport", &mut app.ui.eye_focus_import, "Show the eye focus strip while browsing a folder");
-hint(
-ui,
-t,
-crate::i18n::tr(
-"Each person's sharper eye at 100 % across the top of the loupe. The quick settings bar (point at the space beside the module names) switches it too.",
-),
-);
-});
+        check(ui, "settings.navigator", &mut app.ui.navigator, "Show the Navigator while zoomed in");
+        check(ui, "settings.hideFilterInDevelop", &mut app.ui.settings.hide_filter_in_develop, "Hide filter text in Develop mode");
+        row(ui, t, crate::i18n::tr("Info overlay"), |ui| {
+            use crate::state::InfoOverlay as I;
+            choices(ui, "settingsInfo", &[(I::Off, "Off"), (I::Basic, "Info 1"), (I::Exposure, "Info 2")], &mut app.ui.info_overlay);
+        });
+        hint(ui, t, crate::i18n::tr("View → View Options chooses the lines Info 1 and Info 2 show."));
+        check(ui, "settings.eyeFocus", &mut app.ui.eye_focus, "Show the eye focus strip");
+        check(ui, "settings.eyeFocusImport", &mut app.ui.eye_focus_import, "Show the eye focus strip while browsing a folder");
+        hint(
+            ui,
+            t,
+            crate::i18n::tr(
+                "Each person's sharper eye at 100 % across the top of the loupe. The Eye Focus Strip switch in the footer turns it on and off too.",
+            ),
+        );
+    });
     cards.end(ui);
 }
 

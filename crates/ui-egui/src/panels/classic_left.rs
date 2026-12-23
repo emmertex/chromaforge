@@ -53,13 +53,10 @@ pub(crate) const LIBRARY_BAR: Bar = [("leftBar-import", "Import…", "dialog.imp
 /// In a published collection Export… gives way to Publish, as in Lightroom Classic.
 pub(crate) const PUBLISH_BAR: Bar = [("leftBar-import", "Import…", "dialog.import"), ("leftBar-publish", "Publish", "publish.now")];
 
-/// Library's bottom bar: Import… and Export…, or Import… and Publish while a published collection is on screen.
-#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+/// Library's bottom bar: Import… and Export…, or Import… and Publish while a published collection is on screen alone
+/// (not among several sources shown).
 pub(crate) fn library_bar(app: &LccApp) -> Bar {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let LibrarySource::Album(a) = app.session.source
-        && lcc_engine::cmd::publish::is_published_collection(&app.session, a)
-    {
+    if crate::menubar::in_published_collection(app) {
         return PUBLISH_BAR;
     }
     LIBRARY_BAR
