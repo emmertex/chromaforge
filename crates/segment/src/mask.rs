@@ -176,6 +176,55 @@ mod tests {
         assert!((p[0] - (1.0 - IMAGENET_MEAN[0]) / IMAGENET_STD[0]).abs() < 1e-5, "h = 4w stays on the normal path");
     }
 
+    /// A `w` x `h` image with texture on every row and column, so the order of the two filter passes (and the 8-bit
+    /// rounding between them) changes the result.
+    fn textured(w: usize, h: usize) -> Vec<u8> {
+        (0..w * h * 3).map(|i| ((i * 37 + (i / 3 / w) * 101 + (i / 3 % w) * 53) % 256) as u8).collect()
+    }
+
+    fn transposed(rgb: &[u8], w: usize, h: usize) -> Vec<u8> {
+        let mut t = vec![0u8; rgb.len()];
+        for y in 0..h {
+            for x in 0..w {
+                t[(x * h + y) * 3..(x * h + y) * 3 + 3].copy_from_slice(&rgb[(y * w + x) * 3..(y * w + x) * 3 + 3]);
+            }
+        }
+        t
+    }
+
+    /// `h > 4w` is the contract: the strip is resampled transposed (columns first), `h <= 4w` on the normal path
+    /// (rows first). With 8-bit rounding between the passes the two orders give different pixels, so the result says
+    /// which path ran. Pins the threshold at, one below and one above, for the 0.5/0.5 and the ImageNet variants.
+    #[test]
+    fn the_tall_strip_threshold_is_h_greater_than_4w() {
+        let w = 4usize;
+        let side = 3usize;
+        let wide_of = |h: usize, img: &[u8]| {
+            // the same image with the axes swapped, resampled as a wide image (never the tall path)
+            let t = transposed(img, w, h);
+            let o = preprocess_normalized(&t, h, w, side, IMAGENET_MEAN, IMAGENET_STD).unwrap();
+            let mut back = vec![0f32; o.len()];
+            for c in 0..3 {
+                for y in 0..side {
+                    for x in 0..side {
+                        back[(c * side + y) * side + x] = o[(c * side + x) * side + y];
+                    }
+                }
+            }
+            back
+        };
+        for h in [4 * w - 1, 4 * w, 4 * w + 1, 4 * w + 7] {
+            let img = textured(w, h);
+            let got = preprocess_normalized(&img, w, h, side, IMAGENET_MEAN, IMAGENET_STD).unwrap();
+            let via_transpose = wide_of(h, &img);
+            if h > 4 * w {
+                assert_eq!(got, via_transpose, "h = {h} (> 4w) takes the transposed path");
+            } else {
+                assert_ne!(got, via_transpose, "h = {h} (<= 4w) takes the normal path, not the transposed one");
+            }
+        }
+    }
+
     #[test]
     fn the_triangle_filter_antialiases_and_follows_ramps() {
         // an alternating pattern averages to mid-grey only if the support widens with the scale
