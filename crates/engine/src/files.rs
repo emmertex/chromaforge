@@ -3193,45 +3193,57 @@ pub(crate) fn probe_still_valid(path: &str, info: &ProbeInfo) -> bool {
 /// again with the full probe, so what joins the library carries its hashes.
 pub fn fs_browse_probe() -> FileProbe {
     let (_, full) = fs_hooks();
-    Arc::new(move |path: &str| {
-        if crate::import::is_video_name(path) || lcc_catalog::incoming::still_being_written(std::path::Path::new(path)) {
-            return full(path).map(unhashed);
+    Arc::new(move |path: &str| browse_probe_file(path, &full, || {}))
+}
+
+/// [`fs_browse_probe`] for one file. `full` is the whole-file probe it falls back on; `after_stamp` runs once the
+/// file's modification time has been taken and before anything is read (a seam for a test, as [`probe_file`]'s).
+///
+/// The time is taken BEFORE the read, as [`probe_file`] does: a file rewritten while it is read keeps the older time,
+/// so the next scan sees it as changed. The fallbacks to `full` carry this time too: never newer than the bytes read.
+fn browse_probe_file(path: &str, full: &FileProbe, after_stamp: impl FnOnce()) -> Result<ProbeInfo, String> {
+    let stamp = file_modified(path);
+    after_stamp();
+    if crate::import::is_video_name(path) || lcc_catalog::incoming::still_being_written(std::path::Path::new(path)) {
+        return full(path).map(|info| stamped(unhashed(info), stamp));
+    }
+    // (the sparse buffer is the file's size, as the full probe's read: the same memory gate)
+    let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
+    let permit = crate::memory::work_gate().acquire_for_job(len).map_err(|e| format!("{path}: {e}"))?;
+    let sparse = match crate::sparse_read::read(std::path::Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES) {
+        Ok(Some(s)) => s,
+        // not a classic TIFF: the full probe (which takes its own permit), its hashes dropped
+        Ok(None) => {
+            drop(permit);
+            return full(path).map(|info| stamped(unhashed(info), stamp));
         }
-        // (the sparse buffer is the file's size, as the full probe's read: the same memory gate)
-        let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
-        let permit = crate::memory::work_gate().acquire_for_job(len).map_err(|e| format!("{path}: {e}"))?;
-        let sparse = match crate::sparse_read::read(std::path::Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES) {
-            Ok(Some(s)) => s,
-            // not a classic TIFF: the full probe (which takes its own permit), its hashes dropped
-            Ok(None) => {
-                drop(permit);
-                return full(path).map(unhashed);
-            }
-            Err(e) => return Err(format!("{path}: {e}")),
-        };
-        // (as the full probe: a short file still being written is left for a later scan)
-        if lcc_catalog::incoming::declared_end_past(&sparse.bytes, sparse.bytes.len() as u64)
-            && lcc_catalog::incoming::recently_modified(std::path::Path::new(path))
-        {
-            return Err(format!("{path}: {}", lcc_catalog::incoming::STILL_BEING_WRITTEN));
+        Err(e) => return Err(format!("{path}: {e}")),
+    };
+    // (as the full probe: a short file still being written is left for a later scan)
+    if lcc_catalog::incoming::declared_end_past(&sparse.bytes, sparse.bytes.len() as u64)
+        && lcc_catalog::incoming::recently_modified(std::path::Path::new(path))
+    {
+        return Err(format!("{path}: {}", lcc_catalog::incoming::STILL_BEING_WRITTEN));
+    }
+    let probed = {
+        let _computing = crate::memory::computing();
+        probe_bytes_hashed(path, &sparse.bytes, false)
+    };
+    match probed {
+        Ok(info) => Ok(stamped(info, stamp)),
+        // (a file the sparse read can't describe may still be one the whole file describes)
+        Err(_) => {
+            drop(sparse);
+            drop(permit);
+            full(path).map(|info| stamped(unhashed(info), stamp))
         }
-        let probed = {
-            let _computing = crate::memory::computing();
-            probe_bytes_hashed(path, &sparse.bytes, false)
-        };
-        match probed {
-            Ok(mut info) => {
-                info.file_modified = file_modified(path);
-                Ok(info)
-            }
-            // (a file the sparse read can't describe may still be one the whole file describes)
-            Err(_) => {
-                drop(sparse);
-                drop(permit);
-                full(path).map(unhashed)
-            }
-        }
-    })
+    }
+}
+
+/// `info` with the modification time taken before its file was read ([`browse_probe_file`]).
+fn stamped(mut info: ProbeInfo, stamp: Option<String>) -> ProbeInfo {
+    info.file_modified = stamp;
+    info
 }
 
 /// A probe without its hashes: a browse shows a file, it doesn't vouch for its bytes.
@@ -6959,6 +6971,38 @@ pub(crate) mod tests {
             assert!(!probe_still_valid(&p, &info), "{name}: so the probe is not reused");
             // and an undisturbed probe is reusable
             let again = probe_file(&p, || {}).expect("probes again");
+            assert!(probe_still_valid(&p, &again), "{name}");
+        }
+    }
+
+    /// The browse probe (a sparse read, no hashes) records the file's time from before the read too: a raw rewritten at
+    /// the same size while it is read has another time by the next scan, so its probe is not reused.
+    #[test]
+    fn a_rewrite_during_the_browse_probe_is_seen_as_a_change_by_the_next_scan() {
+        let dir = lcc_testkit::TempDir::new("lc-files-browse-stamp-order");
+        let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let (_, full) = fs_hooks();
+        // a raw past the sparse read's minimum (read sparsely) and a small one (the whole-file fallback)
+        for (name, (w, h)) in [("big.dng", (1024usize, 1100usize)), ("small.dng", (64, 48))] {
+            let dng = |base: u16| crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", vec![base; w * h], None, Default::default());
+            let (content, rewrite) = (dng(300), dng(900));
+            assert_eq!(content.len(), rewrite.len(), "{name}: the same size");
+            let path = dir.path().join(name);
+            std::fs::write(&path, &content).unwrap();
+            set_mtime(&path, t0).unwrap();
+            let p = path.to_string_lossy().into_owned();
+            let before = file_modified(&p);
+            let rewriting = path.clone();
+            let info = browse_probe_file(&p, &full, move || {
+                std::fs::write(&rewriting, &rewrite).unwrap();
+                set_mtime(&rewriting, t0 + std::time::Duration::from_secs(5)).unwrap();
+            })
+            .expect("the raw probes");
+            assert!(info.content_hash.is_none(), "{name}: a browse probe carries no hash");
+            assert_eq!(info.file_modified, before, "{name}: the time is the one before the rewrite");
+            assert_ne!(file_modified(&p), before, "{name}: the file has another time now");
+            assert!(!probe_still_valid(&p, &info), "{name}: so the probe is not reused");
+            let again = browse_probe_file(&p, &full, || {}).expect("probes again");
             assert!(probe_still_valid(&p, &again), "{name}");
         }
     }
