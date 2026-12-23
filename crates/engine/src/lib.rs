@@ -3842,6 +3842,8 @@ mod tests_sensor_noise;
 #[cfg(test)]
 mod tests_settings_files;
 #[cfg(test)]
+mod tests_show_collection;
+#[cfg(test)]
 mod tests_sidecar_owner;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]

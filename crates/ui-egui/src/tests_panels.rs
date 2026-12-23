@@ -2529,24 +2529,29 @@ fn navigator_panel_presets_and_click_to_pan() {
     assert!(!h.app.widgets.iter().any(|(w, _)| w == "navigator:image"));
 }
 
-/// A collection set's context menu duplicates it with what is inside (a set is not a source, so none is shown), and one undo removes it.
+/// A collection set's context menu duplicates it with what is inside and shows the copy; the first undo goes back and the second removes it.
 #[test]
-fn duplicating_a_collection_set_from_its_menu_copies_it_and_undoes_in_one_step() {
+fn duplicating_a_collection_set_from_its_menu_shows_the_copy_and_undoes_in_two_steps() {
     let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
     let set = h.app.session.catalog.albums().find(|a| a.folder && a.name == "Travel 2026").unwrap().id;
     let inside = h.app.session.catalog.album_children(Some(set)).len();
     assert!(inside > 0);
     let before = h.app.session.catalog.albums().count();
+    let shown = h.app.session.source;
     right_click(&mut h, &format!("source:folder:{}", set.0));
     click(&mut h, &format!("albumDuplicate:{}", set.0));
     let copy = h.app.session.catalog.albums().find(|a| a.folder && a.name == "Travel 2026 copy").expect("the copy is beside the set").id;
     assert_eq!(h.app.session.catalog.album_children(Some(copy)).len(), inside, "everything inside is copied");
-    assert!(!h.app.ui.status.contains("no such collection"), "a set can't be shown as a source, so none is asked for: {}", h.app.ui.status);
+    assert_eq!(h.app.session.source, lcc_engine::LibrarySource::Album(copy), "the copy is shown");
     assert!(!popup_open(&h));
     h.app.run("edit.undo", json!({})).unwrap();
     h.step();
+    assert_eq!(h.app.session.source, shown, "the first undo goes back");
+    assert!(h.app.session.catalog.album(copy).is_some());
+    h.app.run("edit.undo", json!({})).unwrap();
     h.step();
-    assert_eq!(h.app.session.catalog.albums().count(), before, "one undo removes the whole copy");
+    h.step();
+    assert_eq!(h.app.session.catalog.albums().count(), before, "the second undo removes the whole copy");
     assert!(h.app.session.catalog.album(copy).is_none());
 }
 

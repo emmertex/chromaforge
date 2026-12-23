@@ -3576,7 +3576,7 @@ fn sam_model_body(app: &mut LccApp, ui: &mut egui::Ui, error: Option<&str>) {
     }
 }
 
-/// Runs a command that creates an album and asks the Albums tree to open the folders down to it.
+/// Runs a command that creates an album (and, with `show`, shows it) and asks the Albums tree to open the folders down to it.
 fn created_in(app: &mut LccApp, command: &str, params: serde_json::Value) -> Result<serde_json::Value, String> {
     let r = app.run(command, params)?;
     app.ui.reveal_album = r.get("id").and_then(serde_json::Value::as_u64);
@@ -3630,9 +3630,11 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             }
             r
         }
-        Dialog::NewAlbum { name, folder, parent, include_selected } => {
-            created_in(app, "album.create", json!({"name": name, "folder": folder, "addSelected": !folder && *include_selected, "parent": parent}))
-        }
+        Dialog::NewAlbum { name, folder, parent, include_selected } => created_in(
+            app,
+            "album.create",
+            json!({"name": name, "folder": folder, "addSelected": !folder && *include_selected, "parent": parent, "show": !folder}),
+        ),
         Dialog::RenameAlbum { id, name } => app.run("album.rename", json!({"id": id, "name": name})),
         Dialog::TextPrompt { value, command, params, key, .. } => {
             let mut p = params.clone();
@@ -4032,13 +4034,19 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
                 // the name and the rules together: one undo step, both or neither
                 (Some(id), _) => app.run("album.setRules", json!({"id": id, "name": name, "replace": true, "rules": {"ruleSet": rules}})),
                 // a smart published collection: in the service's collection set, published by it
-                (None, Some(service)) => app.run("publish.createCollection", json!({"service": service, "name": name, "rules": {"ruleSet": rules}})),
-                (None, None) => created_in(app, "album.createSmart", json!({"name": name, "rules": {"ruleSet": rules}, "parent": parent})),
+                (None, Some(service)) => {
+                    app.run("publish.createCollection", json!({"service": service, "name": name, "rules": {"ruleSet": rules}, "show": true}))
+                }
+                (None, None) => {
+                    created_in(app, "album.createSmart", json!({"name": name, "rules": {"ruleSet": rules}, "parent": parent, "show": true}))
+                }
             }
         }
-        Dialog::NewSmartAlbum { name, parent } => {
-            created_in(app, "album.createSmart", json!({"name": if name.trim().is_empty() { "Smart Collection" } else { name }, "parent": parent}))
-        }
+        Dialog::NewSmartAlbum { name, parent } => created_in(
+            app,
+            "album.createSmart",
+            json!({"name": if name.trim().is_empty() { "Smart Collection" } else { name }, "parent": parent, "show": true}),
+        ),
         Dialog::CreatePreset { name, group, groups } => {
             let mut p = pick_params(groups);
             *p.field_mut("name") = json!(if name.trim().is_empty() { "My Preset" } else { name.trim() });
