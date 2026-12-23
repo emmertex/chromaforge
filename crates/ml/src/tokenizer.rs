@@ -115,6 +115,15 @@ pub struct EncodedText {
 }
 
 /// CLIP byte-level BPE tokenizer.
+///
+/// `lcc_segment::tokenizer::Tokenizer` is the same algorithm for SAM 3 and OWLv2 (the two cannot share code without a new
+/// crate edge); the `clip_tokenizer_parity` test in `lcc-engine` feeds both the same vocabulary, merges and inputs. They
+/// agree on every input except these deliberate differences:
+///
+/// - a piece the vocabulary lacks is left out here; `lcc_segment` writes the end token for it, as the reference does.
+///   It cannot happen with the real vocabulary, which holds every byte symbol and every merge result.
+/// - the start and end ids are read from the vocabulary here; `lcc_segment` checks they are the CLIP ones (49406, 49407).
+/// - a context under 4 is raised to 4 here; `lcc_segment` raises it to 2.
 #[derive(Debug, Clone)]
 pub struct Tokenizer {
     vocab: HashMap<String, u32>,
@@ -204,6 +213,14 @@ impl Tokenizer {
         let eos_index = ids.len().min(self.context_len.saturating_sub(1));
         ids.push(self.eos_id);
         ids.resize(self.context_len, self.eos_id);
+        if truncated {
+            // the callers (`Clip` text embedding) take the ids only: this is where a cut prompt is reported
+            log::warn!(
+                "clip: text of {} bytes cut: only its first {} tokens (at most {MAX_QUERY_BYTES} bytes) are read",
+                text.len(),
+                self.context_len.saturating_sub(2)
+            );
+        }
         EncodedText { ids, eos_index, truncated }
     }
 }

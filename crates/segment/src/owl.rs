@@ -10,7 +10,7 @@ use candle_core::{Device, Tensor};
 use rayon::prelude::*;
 
 use crate::feat::{Act, Dense, Params, add_assign, layer_norm};
-use crate::tokenizer::{EOS, Tokenizer};
+use crate::tokenizer::{EOS, Tokenizer, VOCAB_SIZE};
 use crate::{Error, Result, WEIGHTS_FILE, sigmoid, weights::Weights};
 
 pub const OWL_INPUT: usize = 960;
@@ -27,7 +27,6 @@ const T_LAYERS: usize = 12;
 const T_CONTEXT: usize = 16;
 
 const T_PAD: u32 = 0;
-const VOCAB: usize = 49408;
 const EPS: f32 = 1e-5;
 
 pub const CLIP_MEAN: [f32; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
@@ -395,7 +394,7 @@ impl Owl {
             logit_scale: p.linear("class_head.logit_scale")?,
             box_head,
             box_bias: box_bias(OWL_GRID),
-            tokens: p.tensor(&format!("{t}.embeddings.token_embedding.weight"), &[VOCAB, T_HIDDEN])?,
+            tokens: p.tensor(&format!("{t}.embeddings.token_embedding.weight"), &[VOCAB_SIZE, T_HIDDEN])?,
             text_positions: p.tensor(&format!("{t}.embeddings.position_embedding.weight"), &[T_CONTEXT, T_HIDDEN])?,
             text: (0..T_LAYERS).map(|i| Layer::load(p, &format!("{t}.encoder.layers.{i}"), T_HIDDEN, T_HEADS)).collect::<Result<_>>()?,
             final_ln: p.norm(&format!("{t}.final_layer_norm"), T_HIDDEN)?,

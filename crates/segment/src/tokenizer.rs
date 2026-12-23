@@ -12,8 +12,13 @@ const BOS: u32 = 49406;
 pub const EOS: u32 = 49407;
 
 /// Rows of the CLIP token-embedding tables the consumers (SAM 3 text encoder, OWLv2) are built for: every id in a
-/// loaded vocabulary must be below this, or the embedding gather would index past its table.
-pub const VOCAB_SIZE: u32 = 49408;
+/// loaded vocabulary must be below this, or the embedding gather would index past its table. The one place this number
+/// is written: the two text encoders build their tables from it.
+pub const VOCAB_SIZE: usize = 49408;
+
+/// The two special tokens, as text. CLIP's pattern keeps them whole; [`Tokenizer::encode_checked`] then drops them, so a
+/// prompt cannot plant a sequence boundary of its own (as `lcc_ml::tokenizer` does).
+const SPECIALS: [&str; 2] = ["<|startoftext|>", "<|endoftext|>"];
 
 /// Largest `vocab.json` / `merges.txt` accepted (the real files are about 1.0 MB and 0.5 MB).
 const MAX_FILE_BYTES: u64 = 16 << 20;
@@ -22,9 +27,20 @@ const MAX_FILE_BYTES: u64 = 16 << 20;
 /// reads at most `CONTEXT` tokens, so this is far above anything that can matter.
 pub const MAX_QUERY_BYTES: usize = 8 * 1024;
 
-/// Most byte symbols of one word that go through the BPE merge loop (its cost grows with the square of the length).
+/// Most byte symbols of one word that go through the BPE merge loop (its cost grows with the square of the length). A
+/// longer word is not merged: its single-byte symbols are looked up as they are, so no byte of it is lost (the rule of
+/// `lcc_ml::tokenizer::merge_symbols`).
 const MAX_WORD_SYMBOLS: usize = 256;
 
+/// A CLIP byte-level BPE tokenizer for SAM 3 and OWLv2. `lcc_ml::tokenizer::Tokenizer` is the same algorithm for search
+/// and keywords (the two cannot share code without a new crate edge); the `clip_tokenizer_parity` test in `lcc-engine`
+/// feeds both the same vocabulary, merges and inputs. They agree on every input except these deliberate differences:
+///
+/// - a piece the vocabulary lacks is the end token here, as in the reference (`encoder.get(piece, unk)`); `lcc_ml`
+///   leaves it out. It cannot happen with the real vocabulary, which [`Tokenizer::load`] checks holds every byte symbol
+///   and every merge result.
+/// - the special tokens' ids are the fixed CLIP ones (checked by `load`); `lcc_ml` reads them from the vocabulary.
+/// - a context under 2 is raised to 2 here; `lcc_ml` raises it to 4. No caller asks for fewer than 16.
 pub struct Tokenizer {
     vocab: HashMap<String, u32>,
     ranks: HashMap<(String, String), usize>,
@@ -35,8 +51,7 @@ pub struct Tokenizer {
 pub struct Encoded {
     pub ids: Vec<u32>,
     pub valid: Vec<bool>,
-    /// The prompt did not fit: text past `MAX_QUERY_BYTES`, a word past `MAX_WORD_SYMBOLS` bytes, or more tokens than
-    /// fit in the context were left out.
+    /// The prompt did not fit: text past `MAX_QUERY_BYTES`, or more tokens than fit in the context, were left out.
     pub truncated: bool,
 }
 
@@ -112,7 +127,7 @@ impl Tokenizer {
                 return Err(Error::Model(format!("vocab.json: `{name}` must be token {id} (is this the CLIP vocabulary?)")));
             }
         }
-        if let Some((piece, id)) = self.vocab.iter().find(|(_, id)| **id >= VOCAB_SIZE) {
+        if let Some((piece, id)) = self.vocab.iter().find(|(_, id)| !usize::try_from(**id).is_ok_and(|i| i < VOCAB_SIZE)) {
             return Err(Error::Model(format!("vocab.json: `{piece}` is token {id}, past the {VOCAB_SIZE} rows of the embedding table")));
         }
         for c in self.byte_char {
@@ -129,8 +144,18 @@ impl Tokenizer {
         self.encode_padded(text, CONTEXT, EOS)
     }
 
+    /// [`Tokenizer::encode_checked`] without the flag: a prompt that did not fit is logged (the three callers, the SAM 3
+    /// text prompts and the OWLv2 queries, have no other way to learn that part of it was left out).
     pub fn encode_padded(&self, text: &str, context: usize, pad: u32) -> (Vec<u32>, Vec<bool>) {
         let e = self.encode_checked(text, context, pad);
+        if e.truncated {
+            #[cfg(not(target_arch = "wasm32"))]
+            log::warn!(
+                "text prompt of {} bytes cut: only its first {} tokens (at most {MAX_QUERY_BYTES} bytes) are read",
+                text.len(),
+                context.max(2) - 2
+            );
+        }
         (e.ids, e.valid)
     }
 
@@ -141,13 +166,17 @@ impl Tokenizer {
         let limit = context - 1;
         let (text, mut truncated) = clip_bytes(text, MAX_QUERY_BYTES);
         let mut ids = vec![BOS];
-        'words: for word in pre_tokenize(&text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()) {
+        // lower-cased one character at a time, as `lcc_ml::tokenizer` does
+        let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().flat_map(char::to_lowercase).collect();
+        'words: for word in pre_tokenize(&cleaned) {
+            if SPECIALS.contains(&word.as_str()) {
+                continue;
+            }
             if ids.len() >= limit {
                 truncated = true;
                 break;
             }
-            truncated |= word.len() > MAX_WORD_SYMBOLS;
-            let mapped: String = word.bytes().take(MAX_WORD_SYMBOLS).map(|b| self.byte_char.get(usize::from(b)).copied().unwrap_or('?')).collect();
+            let mapped: String = word.bytes().map(|b| self.byte_char.get(usize::from(b)).copied().unwrap_or('?')).collect();
             for piece in self.bpe(&mapped) {
                 if ids.len() >= limit {
                     truncated = true;
@@ -167,6 +196,9 @@ impl Tokenizer {
         let mut syms: Vec<String> = word.chars().map(String::from).collect();
         if let Some(last) = syms.last_mut() {
             last.push_str("</w>");
+        }
+        if syms.len() > MAX_WORD_SYMBOLS {
+            return syms;
         }
         loop {
             let best = syms
@@ -205,10 +237,18 @@ fn pre_tokenize(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
-    while let Some(&c) = chars.get(i) {
+    'scan: while let Some(&c) = chars.get(i) {
         if c.is_whitespace() {
             i += 1;
             continue;
+        }
+        for special in SPECIALS {
+            let n = special.chars().count();
+            if chars.get(i..i + n).is_some_and(|s| s.iter().copied().eq(special.chars())) {
+                out.push(special.to_string());
+                i += n;
+                continue 'scan;
+            }
         }
         if c == '\'' {
             let rest: String = chars.get(i + 1..(i + 3).min(chars.len())).map(|s| s.iter().collect()).unwrap_or_default();
@@ -287,16 +327,21 @@ mod tests {
         assert!(!t.encode_checked("", 5, 0).truncated);
     }
 
+    /// A word of more than `MAX_WORD_SYMBOLS` bytes is not merged but loses nothing (the rule of `lcc_ml`'s tokenizer).
     #[test]
-    fn a_word_is_cut_at_the_symbol_cap_and_the_text_at_the_byte_cap() {
-        let t = toy(&[("a", 1), ("a</w>", 2)], "");
-        let room = 2 * MAX_WORD_SYMBOLS;
+    fn a_word_past_the_symbol_cap_is_not_merged_and_keeps_every_byte() {
+        let t = toy(&[("a", 1), ("a</w>", 2), ("aa", 3)], "a a\n");
+        let room = 2 * MAX_WORD_SYMBOLS + 4;
         let at = t.encode_checked(&"a".repeat(MAX_WORD_SYMBOLS), room, 0);
+        // the pairs merge: 127 `aa`, then `a`, `a</w>`
+        assert_eq!(at.valid.iter().filter(|v| **v).count(), 1 + 127 + 2 + 1);
         assert!(!at.truncated);
-        assert_eq!(at.valid.iter().filter(|v| **v).count(), MAX_WORD_SYMBOLS + 2);
         let over = t.encode_checked(&"a".repeat(MAX_WORD_SYMBOLS + 1), room, 0);
-        assert!(over.truncated);
-        assert_eq!(over.valid.iter().filter(|v| **v).count(), MAX_WORD_SYMBOLS + 2, "the 257th letter is not tokenized");
+        // one byte past: a token for each byte, the last carrying the end of the word
+        assert_eq!(over.valid.iter().filter(|v| **v).count(), MAX_WORD_SYMBOLS + 3);
+        assert_eq!(over.ids.get(MAX_WORD_SYMBOLS), Some(&1));
+        assert_eq!(over.ids.get(MAX_WORD_SYMBOLS + 1), Some(&2));
+        assert!(!over.truncated, "nothing was left out");
 
         assert_eq!(clip_bytes("abc", 3), ("abc", false));
         assert_eq!(clip_bytes("abc", 2), ("ab", true));
@@ -307,9 +352,36 @@ mod tests {
         assert_eq!(clip_bytes("é", 0), ("", true));
     }
 
+    /// Only the byte cap can set `truncated` here: every word is one short token and the context is far larger than
+    /// the text. One byte under and exactly at the cap read everything; one over drops the last word and says so.
+    #[test]
+    fn the_prompt_byte_cap_is_pinned_at_one_below_at_and_one_above() {
+        let t = toy(&[("a</w>", 1)], "");
+        let context = MAX_QUERY_BYTES; // room for every word (one token per two bytes)
+        let words = MAX_QUERY_BYTES / 2;
+        let at = "a ".repeat(words); // exactly the cap, ends in a space
+        assert_eq!(at.len(), MAX_QUERY_BYTES);
+        let below = &at[..MAX_QUERY_BYTES - 1]; // the last space gone: the same words
+        let above = format!("{at}a"); // one byte past: that word is cut
+        let pieces = |e: &Encoded| e.valid.iter().filter(|v| **v).count() - 2;
+
+        let e = t.encode_checked(below, context, 0);
+        assert_eq!((pieces(&e), e.truncated), (words, false), "one below");
+        let e = t.encode_checked(&at, context, 0);
+        assert_eq!((pieces(&e), e.truncated), (words, false), "at the cap");
+        let e = t.encode_checked(&above, context, 0);
+        assert_eq!((pieces(&e), e.truncated), (words, true), "one above: the extra word is not read");
+
+        // and it never costs more than the cap, however long the text is
+        let began = std::time::Instant::now();
+        let e = t.encode_checked(&"a ".repeat(5_000_000), context, 0);
+        assert!(e.truncated && pieces(&e) == words);
+        assert!(began.elapsed() < std::time::Duration::from_secs(10), "a 10 MB prompt took {:?}", began.elapsed());
+    }
+
     #[test]
     fn a_huge_prompt_is_bounded_and_flagged() {
-        // a merge chain that takes one pass per symbol of the word: quadratic if the word were not capped
+        // a merge chain that takes one pass per symbol of the word: quadratic if the word were merged unbounded
         let mut vocab = vec![("a".to_string(), 1u32), ("a</w>".to_string(), 2)];
         let mut merges = String::from("#version: 0.2\n");
         for k in 1..MAX_WORD_SYMBOLS {
@@ -319,7 +391,7 @@ mod tests {
         let t = Tokenizer::new(vocab.into_iter().collect(), &merges).unwrap();
         for len in [10 * MAX_QUERY_BYTES, 10_000_000] {
             let e = t.encode_checked(&"a".repeat(len), CONTEXT, 0);
-            // the whole word collapses to one piece; the text past the byte cap is cut, which is reported
+            // the text past the byte cap is cut, which is reported
             assert!(e.truncated, "{len}");
             assert_eq!(e.ids.len(), CONTEXT);
         }
@@ -330,6 +402,19 @@ mod tests {
             assert_eq!((e.ids.len(), e.valid.len()), (CONTEXT, CONTEXT));
             assert_eq!(e.ids.get(e.valid.iter().filter(|v| **v).count() - 1), Some(&EOS));
         }
+    }
+
+    #[test]
+    fn the_start_and_end_tokens_in_a_prompt_are_dropped_and_text_is_lower_cased() {
+        let t = toy(&[("a</w>", 1), ("b</w>", 2)], "");
+        let plain = t.encode_padded("a b", 8, 0);
+        assert_eq!(plain.0[..4], [BOS, 1, 2, EOS]);
+        assert_eq!(t.encode_padded("a <|endoftext|> b", 8, 0), plain);
+        assert_eq!(t.encode_padded("<|startoftext|>a<|endoftext|>b", 8, 0), plain);
+        assert_eq!(t.encode_padded("<|STARTOFTEXT|> A <|EndOfText|> B", 8, 0), plain, "(lower-cased first)");
+        // a special after a full body does not make the prompt look cut
+        assert!(!t.encode_checked("a b <|endoftext|>", 4, 0).truncated);
+        assert!(t.encode_checked("a b a", 4, 0).truncated);
     }
 
     #[test]
@@ -393,11 +478,11 @@ mod tests {
         assert!(load_err(&nospecial).contains("must be token 49407"), "{}", load_err(&nospecial));
         // the last row of the embedding table is fine, the next one is past it
         let last = clip_files("last", |v| {
-            v.insert("zz".into(), VOCAB_SIZE - 1);
+            v.insert("zz".into(), u32::try_from(VOCAB_SIZE - 1).unwrap());
         });
         assert!(Tokenizer::load(&last).is_ok());
         let past = clip_files("past", |v| {
-            v.insert("zz".into(), VOCAB_SIZE);
+            v.insert("zz".into(), u32::try_from(VOCAB_SIZE).unwrap());
         });
         assert!(load_err(&past).contains("past the 49408 rows"), "{}", load_err(&past));
         let nobyte = clip_files("nobyte", |v| {
