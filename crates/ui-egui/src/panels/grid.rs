@@ -1377,6 +1377,8 @@ pub fn request_thumb(app: &mut LccApp, id: PhotoId, size: usize, priority: u32) 
     }
     match quick {
         Some(q) => {
+            // (a stand-in from the thumbnail cache is the thumbnail itself: it leaves a tiny copy as a render does)
+            app.renderer.tiny.asked(id, job.key, Arc::as_ptr(&job.settings) as usize);
             app.renderer.request_quick(Slot::ThumbQuick(id), q, stand_in_priority(priority));
             // (the real thumbnail behind the stand-in is background work: not while a cell on
             // screen waits for its first picture)
@@ -1419,7 +1421,7 @@ fn retry_found_original(app: &mut LccApp, id: PhotoId) {
     }
 }
 
-/// A cell of `photo` with no thumbnail yet (scrolled here from far away) gets the tiny copy of the photo's look as
+/// A grid or filmstrip cell of `photo` with no thumbnail yet (scrolled here from far away) gets the tiny copy of the photo's look as
 /// its first picture, in this frame ([`crate::tiny_tier`]); the thumbnail that follows replaces it.
 pub(crate) fn show_tiny_first(app: &mut LccApp, ctx: &egui::Context, photo: &lcc_catalog::Photo) {
     if app.renderer.thumb(photo.id).is_none() {
