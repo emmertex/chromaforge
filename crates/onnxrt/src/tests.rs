@@ -350,11 +350,28 @@ fn tensorrt_engine_cache_key_tracks_model_shape_runtime_device_and_precision() {
     assert_ne!(base, imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &[], &[1, 3, 224, 224], "0", 0, false));
     let fixed = vec![("height".to_string(), 224)];
     assert_ne!(base, imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &fixed, &[1, 3, 224, 224], "0", 0, true));
+    // a file name of 32 hex digits
+    assert_eq!(base.len(), 32);
+    assert!(base.bytes().all(|b| b.is_ascii_hexdigit()));
+}
+
+/// Two lists of named sizes whose bytes run together to the same thing if the names are not delimited: "ab" with
+/// size 0 then "c", against "a" with size 98 ('b') then "\0c": they must not share an engine cache.
+#[cfg(all(feature = "ort", not(any(target_arch = "wasm32", target_os = "android"))))]
+#[test]
+fn tensorrt_engine_cache_key_separates_names_from_sizes() {
+    let one = vec![("ab".to_string(), 0i64), ("c".to_string(), 7)];
+    let other = vec![("a".to_string(), i64::from(b'b')), ("\0c".to_string(), 7)];
+    assert_ne!(
+        imp::tensorrt_cache_prefix(b"m", "1.32.0", &one, &[1], "0", 0, true),
+        imp::tensorrt_cache_prefix(b"m", "1.32.0", &other, &[1], "0", 0, true)
+    );
 }
 
 #[test]
 fn version_comes_from_the_build_info() {
     if !compiled_in() {
+        lcc_testkit::skip!(Feature, "built without the `ort` feature");
         return;
     }
     assert_eq!(imp::parse_version("ORT Build Info: git-branch=rel-1.32.0, git-commit-id=abc").as_deref(), Some("1.32.0"));
@@ -371,21 +388,30 @@ fn hostile_model_files_are_errors() {
     std::fs::create_dir_all(&dir).unwrap();
     let empty = dir.join("empty.onnx");
     std::fs::write(&empty, b"").unwrap();
+    // (with no runtime these are the stub's answer: an error that says why there is none; with one, the runtime's)
     assert!(Session::load(&empty, Want::Cpu { threads: 1 }).is_err());
     assert!(Session::load(&dir.join("missing.onnx"), Want::Cpu { threads: 1 }).is_err());
     assert!(Session::from_bytes(&[], Want::Cpu { threads: 1 }).is_err());
-    // whatever the runtime: garbage, a truncated model, a model with a byte flipped are errors, never a panic
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What ONNX Runtime makes of files that are not models: errors every time, never a panic, and a model that was
+/// damaged but still reads gives an answer of the shape the model declares or an error.
+#[test]
+fn damaged_model_bytes_are_errors_or_still_answer_in_the_declared_shape() {
+    let Some(_) = library() else { return };
     let good = proto::relu_double(2);
-    let mut cases: Vec<Vec<u8>> = vec![vec![0xff; 64], good[..good.len() / 2].to_vec(), b"not an onnx file".to_vec()];
+    for bytes in [vec![0xff; 64], good[..good.len() / 2].to_vec(), b"not an onnx file".to_vec()] {
+        assert!(Session::from_bytes(&bytes, Want::Cpu { threads: 1 }).is_err(), "{} bytes of damage loaded", bytes.len());
+    }
     for i in (0..good.len()).step_by(7) {
         let mut flipped = good.clone();
         flipped[i] ^= 0x5a;
-        cases.push(flipped);
+        let ran = Session::from_bytes(&flipped, Want::Cpu { threads: 1 }).and_then(|s| s.run_one(Tensor::new(vec![1, 2], vec![1.0, -1.0])?));
+        if let Ok(y) = ran {
+            assert_eq!(y.data.len(), y.shape.iter().product::<usize>(), "byte {i} flipped: the answer does not fill its shape");
+        }
     }
-    for bytes in cases {
-        let _ = Session::from_bytes(&bytes, Want::Cpu { threads: 1 }).and_then(|s| s.run_one(Tensor::new(vec![1, 2], vec![1.0, -1.0])?));
-    }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The library for the tests that run a model, or a skip.
@@ -633,4 +659,150 @@ fn a_version_is_not_read_from_a_fifo() {
         return;
     }
     assert_eq!(lcc_testkit::within(10, move || super::pe_file_version(&fifo)).expect("a FIFO must not be opened"), None);
+}
+
+/// The pure decisions of `imp.rs`: no runtime library is needed to run them.
+#[cfg(all(feature = "ort", not(any(target_arch = "wasm32", target_os = "android"))))]
+mod decisions {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn a_fixed_input_shape_is_checked_against_the_model_and_shared_names_must_agree() {
+        // names shared by two dimensions take the size both want
+        assert_eq!(imp::resolve_fixed("x", &[-1, -1, -1], &["n", "h", "n"], &[4, 8, 4]).unwrap(), vec![("n".to_string(), 4), ("h".to_string(), 8)]);
+        // one name, two sizes: it stays free, and stays free however many more times it appears
+        assert_eq!(imp::resolve_fixed("x", &[-1, -1], &["n", "n"], &[4, 5]).unwrap(), vec![]);
+        assert_eq!(imp::resolve_fixed("x", &[-1, -1, -1], &["n", "n", "n"], &[4, 5, 4]).unwrap(), vec![]);
+        assert_eq!(imp::resolve_fixed("x", &[-1, -1, -1], &["n", "n", "n"], &[4, 4, 5]).unwrap(), vec![]);
+        // other names are not touched by the clash
+        assert_eq!(imp::resolve_fixed("x", &[-1, -1, -1], &["n", "n", "h"], &[4, 5, 6]).unwrap(), vec![("h".to_string(), 6)]);
+        // unnamed free dimensions fix nothing
+        assert_eq!(imp::resolve_fixed("x", &[-1, -1], &["", ""], &[4, 5]).unwrap(), vec![]);
+        assert_eq!(imp::resolve_fixed("x", &[-1, -1], &[], &[4, 5]).unwrap(), vec![], "a model that names none");
+        // a size the model fixes itself must be the one the caller gives
+        assert_eq!(imp::resolve_fixed("x", &[3, -1], &["", "n"], &[3, 9]).unwrap(), vec![("n".to_string(), 9)]);
+        let e = imp::resolve_fixed("x", &[3, -1], &["", "n"], &[4, 9]).unwrap_err();
+        assert!(matches!(&e, Error::Load(m) if m.contains("`x`")), "{e}");
+        // ...even when the model gives fewer names than dimensions
+        assert!(imp::resolve_fixed("x", &[-1, 3], &["n"], &[4, 5]).is_err());
+        // the rank must be the same; a size no tensor has is refused
+        assert!(imp::resolve_fixed("x", &[-1, -1], &["a", "b"], &[1, 2, 3]).is_err());
+        assert!(imp::resolve_fixed("x", &[-1], &["a"], &[usize::MAX]).is_err());
+    }
+
+    #[test]
+    fn outputs_are_capped_in_rank_size_and_sign() {
+        assert_eq!(imp::output_dims(&[2, 3], 6).unwrap(), vec![2, 3]);
+        // the rank: 8 dimensions are taken, 9 are not (the caller hands over at most MAX_RANK + 1 of them)
+        assert!(imp::output_dims(&[1; MAX_RANK], 1).is_ok());
+        assert!(imp::output_dims(&[1; MAX_RANK + 1], 1).is_err());
+        // the number of values: MAX_ELEMENTS are taken, one more is not
+        assert!(imp::output_dims(&[1], MAX_ELEMENTS).is_ok());
+        assert!(imp::output_dims(&[1], MAX_ELEMENTS + 1).is_err());
+        assert!(imp::check_output_len(MAX_ELEMENTS).is_ok());
+        assert!(imp::check_output_len(MAX_ELEMENTS + 1).is_err());
+        // a negative dimension (a free one the model never settled) is an error, not a huge unsigned number
+        assert!(imp::output_dims(&[2, -1], 2).is_err());
+        assert!(imp::output_dims(&[i64::MIN], 0).is_err());
+        assert_eq!(imp::output_dims(&[], 1).unwrap(), Vec::<usize>::new(), "a scalar output has no dimensions");
+    }
+
+    #[test]
+    fn half_precision_inputs_that_would_become_infinite_are_refused() {
+        let ok = imp::to_f16("h", &[0.0, -1.5, 65504.0, -65504.0, 65519.0]).unwrap();
+        assert_eq!(ok[2].to_f32(), 65504.0);
+        // 65520 is the first value that rounds to infinity
+        for bad in [65520.0f32, -65520.0, 1e30, f32::MAX] {
+            let e = imp::to_f16("h", &[1.0, bad]).unwrap_err();
+            assert!(matches!(&e, Error::Input(m) if m.contains("`h`")), "{bad}: {e}");
+        }
+        // values that already are not finite are the caller's, not a conversion's doing
+        let through = imp::to_f16("h", &[f32::INFINITY, f32::NAN]).unwrap();
+        assert!(through[0].is_infinite() && through[1].is_nan());
+    }
+
+    #[test]
+    fn graphics_cards_are_tried_in_order_and_the_ones_the_runtime_lacks_say_so() {
+        let all = [Provider::TensorRt, Provider::WebGpu, Provider::DirectMl, Provider::CoreMl, Provider::Cuda, Provider::Cpu];
+        let os = Provider::gpu_candidates();
+        // TensorRT first, only when preferred
+        let (tried, why) = imp::gpu_plan(true, &all);
+        assert_eq!(tried.first(), Some(&Provider::TensorRt));
+        assert_eq!(&tried[1..], os.iter().filter(|p| all.contains(p)).copied().collect::<Vec<_>>().as_slice());
+        assert!(why.len() == os.iter().filter(|p| !all.contains(p)).count());
+        let (tried, _) = imp::gpu_plan(false, &all);
+        assert!(!tried.contains(&Provider::TensorRt), "TensorRT is only tried when it is preferred");
+        assert_eq!(tried, os.iter().filter(|p| all.contains(p)).copied().collect::<Vec<_>>());
+        // a runtime with no graphics-card provider: nothing is tried, and each candidate says it is missing
+        let (tried, why) = imp::gpu_plan(true, &[Provider::Cpu]);
+        assert!(tried.is_empty());
+        assert_eq!(why.len(), os.len() + 1);
+        assert!(why[0].contains(Provider::TensorRt.label()), "{why:?}");
+        // the CPU is never a graphics-card candidate
+        assert!(!imp::gpu_plan(true, &all).0.contains(&Provider::Cpu));
+        // TensorRT preferred but missing: the others are still tried, and it is named as missing
+        let without: Vec<Provider> = all.iter().copied().filter(|p| *p != Provider::TensorRt).collect();
+        let (tried, why) = imp::gpu_plan(true, &without);
+        assert!(!tried.contains(&Provider::TensorRt));
+        assert!(why.iter().any(|w| w.contains(Provider::TensorRt.label())));
+    }
+
+    #[test]
+    fn the_tensorrt_cache_setting_is_read_as_written() {
+        use imp::CacheSetting::{Default, Dir, Off};
+        assert_eq!(imp::cache_setting(None), Default);
+        assert_eq!(imp::cache_setting(Some(OsStr::new(""))), Default);
+        assert_eq!(imp::cache_setting(Some(OsStr::new("  \t"))), Default);
+        for off in ["off", "OFF", "Disabled", "disabled"] {
+            assert_eq!(imp::cache_setting(Some(OsStr::new(off))), Off, "{off}");
+        }
+        assert_eq!(imp::cache_setting(Some(OsStr::new("/var/trt"))), Dir("/var/trt".into()));
+        // a folder is used exactly as written, not trimmed, and a name that is not text is not altered
+        assert_eq!(imp::cache_setting(Some(OsStr::new(" /var/trt "))), Dir(" /var/trt ".into()));
+        assert_eq!(imp::cache_setting(Some(OsStr::new("offline"))), Dir("offline".into()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = OsStr::from_bytes(b"/var/trt-\xff\xfe");
+            assert_eq!(imp::cache_setting(Some(raw)), Dir(std::path::PathBuf::from(raw)));
+        }
+    }
+
+    #[test]
+    fn the_environment_names_the_library_before_the_saved_path_does() {
+        let saved = std::path::Path::new("/saved/libonnxruntime.so");
+        assert!(imp::override_in_force(None, Some(saved)), "only the saved path");
+        assert!(imp::override_in_force(Some(OsStr::new("")), Some(saved)), "an empty environment setting names nothing");
+        assert!(!imp::override_in_force(Some(OsStr::new("/env/libonnxruntime.so")), Some(saved)), "the environment wins");
+        assert!(!imp::override_in_force(Some(OsStr::new("off")), Some(saved)), "`off` is the environment's choice too");
+        assert!(!imp::override_in_force(None, None));
+        assert!(!imp::override_in_force(Some(OsStr::new("/env/lib")), None));
+    }
+
+    /// A load that failed is remembered for the files it tried; other files are tried afresh (#2330).
+    #[test]
+    fn a_failed_load_is_remembered_for_the_files_it_tried_and_other_files_are_tried_again() {
+        let _g = LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if imp::library_in_use() || lcc_brand::env_os("ONNXRUNTIME").is_some() {
+            lcc_testkit::skip!(Model, "a runtime is loaded or named by the environment, so the saved path is not what is tried");
+            return;
+        }
+        let dir = lcc_testkit::TempDir::new("lc-onnxrt-failed-load");
+        let (one, two) = (dir.join("one-libonnxruntime"), dir.join("two-libonnxruntime"));
+        std::fs::write(&one, b"this is not a shared library").unwrap();
+        std::fs::write(&two, b"neither is this").unwrap();
+        let why = |path: &std::path::Path| {
+            set_library_override(Some(path.to_path_buf())).unwrap();
+            runtime().err().map(|e| e.to_string()).unwrap_or_default()
+        };
+        let first = why(&one);
+        let second = why(&two);
+        assert!(first.contains("one-libonnxruntime"), "{first}");
+        assert!(second.contains("two-libonnxruntime"), "another file is tried, not answered from the memory: {second}");
+        // the first again: the same answer
+        assert_eq!(why(&one), first);
+        set_library_override(None).unwrap();
+        assert!(!imp::library_in_use(), "a file that could not be loaded is not in use");
+    }
 }
