@@ -11,10 +11,10 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::tokenizer::{MAX_QUERY_BYTES, TokenizerError, build_byte_encoder, clamp_utf8, read_bounded};
+use crate::tokenizer::{
+    MAX_QUERY_BYTES, MergeRanks, TokenizerError, build_byte_encoder, clamp_utf8, merge_symbols, parse_merges, read_bounded, read_bounded_text,
+};
 
-/// Most symbols one word may have before it is merged (bounds the work on hostile input).
-const MAX_WORD_SYMBOLS: usize = 256;
 /// Most token ids [`BartTokenizer::decode`] reads.
 pub const MAX_DECODE_IDS: usize = 4096;
 
@@ -23,7 +23,7 @@ pub const MAX_DECODE_IDS: usize = 4096;
 pub struct BartTokenizer {
     vocab: HashMap<String, u32>,
     tokens: HashMap<u32, String>,
-    ranks: HashMap<(String, String), usize>,
+    ranks: MergeRanks,
     byte_encoder: [char; 256],
     byte_decoder: HashMap<char, u8>,
     pub bos_id: u32,
@@ -35,9 +35,8 @@ impl BartTokenizer {
     /// Load `vocab.json` and `merges.txt` from `dir`.
     pub fn load(dir: &Path) -> Result<Self, TokenizerError> {
         let vocab = read_bounded(&dir.join("vocab.json"))?;
-        let merges = read_bounded(&dir.join("merges.txt"))?;
-        let merges = std::str::from_utf8(&merges).map_err(|e| TokenizerError::InvalidMerge { line: 0, reason: e.to_string() })?;
-        Self::from_json_and_merges(&vocab, merges)
+        let merges = read_bounded_text(&dir.join("merges.txt"))?;
+        Self::from_json_and_merges(&vocab, &merges)
     }
 
     pub fn from_json_and_merges(vocab_json: &[u8], merges_txt: &str) -> Result<Self, TokenizerError> {
@@ -47,22 +46,7 @@ impl BartTokenizer {
         }
         let id = |t: &'static str| vocab.get(t).copied().ok_or(TokenizerError::MissingSpecialToken(t));
         let (bos_id, pad_id, eos_id) = (id("<s>")?, id("<pad>")?, id("</s>")?);
-        let mut ranks = HashMap::new();
-        let mut rank = 0usize;
-        for (i, line) in merges_txt.lines().enumerate() {
-            let line = line.trim_end_matches('\r');
-            if line.trim().is_empty() || line.starts_with("#version") {
-                continue;
-            }
-            let mut parts = line.split(' ');
-            match (parts.next(), parts.next(), parts.next()) {
-                (Some(a), Some(b), None) if !a.is_empty() && !b.is_empty() => {
-                    ranks.entry((a.to_string(), b.to_string())).or_insert(rank);
-                    rank += 1;
-                }
-                _ => return Err(TokenizerError::InvalidMerge { line: i + 1, reason: "expected two space-separated symbols".into() }),
-            }
-        }
+        let ranks = parse_merges(merges_txt)?;
         let tokens = vocab.iter().map(|(t, &i)| (i, t.clone())).collect();
         let byte_encoder = build_byte_encoder();
         let byte_decoder = byte_encoder.iter().enumerate().filter_map(|(b, &c)| u8::try_from(b).ok().map(|b| (c, b))).collect();
@@ -80,7 +64,7 @@ impl BartTokenizer {
         let mut ids = vec![self.bos_id];
         for word in pre_tokenize(text) {
             let mapped: Vec<String> = word.bytes().map(|b| self.byte_encoder[usize::from(b)].to_string()).collect();
-            for piece in self.bpe(mapped) {
+            for piece in merge_symbols(&self.ranks, mapped) {
                 if let Some(&id) = self.vocab.get(&piece) {
                     ids.push(id);
                 }
@@ -88,40 +72,6 @@ impl BartTokenizer {
         }
         ids.push(self.eos_id);
         ids
-    }
-
-    fn bpe(&self, mut symbols: Vec<String>) -> Vec<String> {
-        if symbols.len() > MAX_WORD_SYMBOLS {
-            return symbols;
-        }
-        while symbols.len() > 1 {
-            let best = symbols
-                .windows(2)
-                .enumerate()
-                .filter_map(|(i, w)| match w {
-                    [a, b] => self.ranks.get(&(a.clone(), b.clone())).map(|&r| (r, i)),
-                    _ => None,
-                })
-                .min();
-            let Some((_, i)) = best else { break };
-            let (Some(a), Some(b)) = (symbols.get(i).cloned(), symbols.get(i + 1).cloned()) else { break };
-            // merge every occurrence of this pair, left to right
-            let mut merged = Vec::with_capacity(symbols.len());
-            let mut j = 0;
-            while j < symbols.len() {
-                if j + 1 < symbols.len() && symbols.get(j) == Some(&a) && symbols.get(j + 1) == Some(&b) {
-                    merged.push(format!("{a}{b}"));
-                    j += 2;
-                } else {
-                    if let Some(s) = symbols.get(j) {
-                        merged.push(s.clone());
-                    }
-                    j += 1;
-                }
-            }
-            symbols = merged;
-        }
-        symbols
     }
 
     /// The text of `ids`, without special tokens (`<s>`, `</s>`, `<pad>`, `<unk>` and added tokens such as Florence's
@@ -268,6 +218,65 @@ mod tests {
         // added tokens (Florence's locations) and specials are left out
         let loc = *t.vocab.get("<loc_1>").unwrap();
         assert_eq!(t.decode(&[t.bos_id, loc, ids[1], t.eos_id, t.pad_id]), "Hello");
+    }
+
+    /// A word of more than 256 symbols is not merged, and loses no byte (the one rule, shared with CLIP's tokenizer).
+    #[test]
+    fn a_very_long_word_comes_out_byte_by_byte_and_decodes_back() {
+        let t = tiny();
+        let word = "x".repeat(300);
+        let ids = t.encode(&word);
+        assert_eq!(ids.len(), 302, "<s>, one token a byte, </s>");
+        assert_eq!(t.decode(&ids), word);
+        // at the limit the merges still apply
+        let ids = t.encode(&format!("{}Hello", "x".repeat(10)));
+        assert_eq!(ids.len(), 10 + 1 + 2);
+    }
+
+    #[test]
+    fn decoding_reads_at_most_the_first_4096_ids() {
+        let t = tiny();
+        let h = t.encode("H")[1];
+        assert_eq!(t.decode(&vec![h; MAX_DECODE_IDS]), "H".repeat(MAX_DECODE_IDS));
+        assert_eq!(t.decode(&vec![h; MAX_DECODE_IDS + 1]), "H".repeat(MAX_DECODE_IDS), "the rest is not read");
+    }
+
+    /// The CLIP and the BART tokenizer read a `merges.txt` through one parser: whatever one accepts the other does,
+    /// and they name the same line when they refuse.
+    #[test]
+    fn both_tokenizers_read_a_merges_file_the_same_way() {
+        let bart = br#"{"<s>":0,"<pad>":1,"</s>":2,"a":3}"#;
+        let clip = br#"{"<|startoftext|>":0,"<|endoftext|>":1,"a":2}"#;
+        for text in ["", "#version: 0.2\na b\n", " a b\n", "a\tb\n", "a b \r\nc d\r\n", "a\n", "a b c\n", "#version: 0.2\n\na b\nc\n"] {
+            let (b, c) = (BartTokenizer::from_json_and_merges(bart, text), crate::Tokenizer::from_json_and_merges(clip, text, 8));
+            match (b, c) {
+                (Ok(_), Ok(_)) => {}
+                (Err(TokenizerError::InvalidMerge { line: lb, .. }), Err(TokenizerError::InvalidMerge { line: lc, .. })) => {
+                    assert_eq!(lb, lc, "{text:?}")
+                }
+                (b, c) => panic!("{text:?}: BART says {b:?}, CLIP says {c:?}"),
+            }
+        }
+        assert!(BartTokenizer::from_json_and_merges(bart, " a b\n").is_ok(), "a leading space is fine to both");
+    }
+
+    #[test]
+    fn merges_that_are_not_text_say_which_file() {
+        let dir = lcc_testkit::TempDir::new("ml-bart-merges-utf8");
+        std::fs::write(dir.join("vocab.json"), br#"{"<s>":0,"<pad>":1,"</s>":2}"#).unwrap();
+        std::fs::write(dir.join("merges.txt"), [b'a', b' ', 0xFF, b'\n']).unwrap();
+        match BartTokenizer::load(&dir) {
+            Err(TokenizerError::Io { path, message }) => {
+                assert!(path.ends_with("merges.txt") && message.to_lowercase().contains("utf-8"), "{path}: {message}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_vocabulary_without_the_special_tokens_is_refused() {
+        assert!(matches!(BartTokenizer::from_json_and_merges(br#"{"<s>":0,"<pad>":1}"#, ""), Err(TokenizerError::MissingSpecialToken("</s>"))));
+        assert!(matches!(BartTokenizer::from_json_and_merges(br#"{"</s>":0,"<pad>":1}"#, ""), Err(TokenizerError::MissingSpecialToken("<s>"))));
     }
 
     #[test]
