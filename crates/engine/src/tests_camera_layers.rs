@@ -413,6 +413,43 @@ fn the_white_scale_of_a_file_is_what_its_decode_sets() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file that does not decode (a half-copied file, a corrupt one) is remembered for the file as it is, size and
+/// modification time (MF2-FILMINPUTS F06): every render of a photo with a smart-preview source asks, and an unchanged
+/// file is not read and decoded again to fail the same way, within the retry interval (`files::UNDECODABLE_RETRY`: a
+/// failure is not for good, see the files tests for what is asked again after it). The file once rewritten (a new
+/// modification time, as a finished copy has) is decoded again and gives its answer (MF-READCAPS #107).
+#[test]
+fn a_file_that_does_not_decode_is_asked_again_only_once_it_has_changed() {
+    use std::io::Write;
+    let _lock = install();
+    let bytes = dng_with_camera_jpeg();
+    let dir = std::env::temp_dir().join(format!("white-scale-retry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("c.dng");
+    let p = path.to_string_lossy().into_owned();
+    let zeros = vec![0u8; bytes.len()];
+    assert!(crate::files::load_bytes_with(&zeros, 96, LoadOptions::default()).is_err(), "the stand-in for a half-copied file fails");
+    std::fs::write(&path, &zeros).unwrap();
+    let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(crate::files::white_scale_of(&p, LoadOptions::default()), None);
+    // the bytes are complete now but the file has the size and time it had: it is not decoded again (were it decoded,
+    // the answer would be the file's)
+    let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.write_all(&bytes).unwrap();
+    f.set_modified(stamp).unwrap();
+    drop(f);
+    let want = crate::files::load_bytes_with(&bytes, 96, LoadOptions::default()).unwrap().1.white_scale;
+    assert!(want.is_some());
+    assert_eq!(crate::files::white_scale_of(&p, LoadOptions::default()), None, "an unchanged file is not decoded again");
+    // the file changes (a finished copy has a later modification time): asked again
+    let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.set_modified(stamp + std::time::Duration::from_secs(5)).unwrap();
+    drop(f);
+    assert_eq!(crate::files::white_scale_of(&p, LoadOptions::default()), want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The tone a matrix-only profile keeps is fitted beside the development (CULL-SPEED-TONE-BESIDE, about 0.3 s of a
 /// 45 MP raw's 1.3 s load): the picture, the tone and the colour are the same as with the fit before the development.
 #[test]

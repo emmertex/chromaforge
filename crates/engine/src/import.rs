@@ -3906,6 +3906,10 @@ impl Session {
         let id = PhotoId(u64::MAX - slot);
         let mut p = Photo::new(id, Source::File { path: c.path.clone() }, &c.name, &c.format, c.width.max(1), c.height.max(1), "");
         p.kind = c.kind;
+        // (the candidate's file size is the content its decode is named for, [`crate::media::photo_source_key`]: a file
+        // replaced under the same path by one of another size is never decoded from the old file's still-held decode.
+        // The thumbnail's own key above takes the size too)
+        p.file_size = c.file_size;
         if let Some(info) = self.import_probes.get(&c.path) {
             p.as_shot_wb = info.as_shot_wb;
             p.embedded_lens = info.embedded_lens.map(Box::new);
@@ -3914,14 +3918,16 @@ impl Session {
         p.develop = std::sync::Arc::new(p.import_defaults());
         let edge = edge.clamp(64, crate::media::SourceLevel::Thumb.max_edge());
         let level = crate::media::SourceLevel::Thumb;
-        let source = self.media.origin_ref(&p.source, level.max_edge());
+        let source = self.media.origin_ref(&p, level.max_edge());
         let key = lcc_preview::Hasher128::new().str(&c.path).u64(c.file_size).u64(edge as u64).finish().0 as u64;
         let small = crate::media::RenderJob {
             drawn_view_cache: false,
             on_screen: false,
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            source_key: None,
+            // (None: no catalog photo of this id; the content the decode is named for, and a returned result is held
+            // to, is the one the source reference carries, set from `p` above: [`RenderJob::source_key`])
+            content: None,
             photo: id,
             level,
             source,
