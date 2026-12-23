@@ -2703,6 +2703,33 @@ pub(crate) mod tests {
         TURN.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The caps `docs/plugins.md` tells plug-in authors for a watched folder are the ones the host
+    /// enforces: a constant changed without the text (or the text without the constant) fails here.
+    #[test]
+    fn the_docs_state_the_watch_caps_the_host_enforces() {
+        let docs = include_str!("../../../../docs/plugins.md");
+        // 1000 -> "1,000"
+        let n = |v: usize| {
+            let digits = v.to_string();
+            let mut out = String::new();
+            for (i, c) in digits.chars().enumerate() {
+                if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                    out.push(',');
+                }
+                out.push(c);
+            }
+            out
+        };
+        assert_eq!(n(1000), "1,000");
+        assert_eq!(n(200_000), "200,000");
+        assert_eq!(n(999), "999");
+        let scan =
+            format!("{} matching files or {} entries", n(crate::plugin_background::MAX_SCAN_FILES), n(crate::plugin_background::MAX_SCAN_ENTRIES));
+        assert!(docs.contains(&scan), "docs/plugins.md should say: {scan}");
+        let batch = format!("Batch at {} files/call", n(lcc_plugins::background::MAX_WATCH_FILES));
+        assert!(docs.contains(&batch), "docs/plugins.md should say: {batch}");
+    }
+
     /// A plug-in publish service whose upload answers `{remoteId: "r1"}` and whose export hook
     /// answers `{seen: true}`.
     fn publisher_module() -> Vec<u8> {

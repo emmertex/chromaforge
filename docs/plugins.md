@@ -62,7 +62,9 @@ Nothing is granted at install. First call needing an ungranted permission:
 - **Non-interactive (CLI, headless MCP, agent `plugin.run`, jobs, all hooks, settings prepare):** Fails with `"needs X, not granted to this plug-in; allow it in the Plug-in Manager (File ▸ Plug-ins ▸ Plug-in Manager…)"`; no prompt/record.
 - Only user grants (`plugin.install {grant}` and `plugin.grant` reject grants adding permissions; `ui.pointer`/`ui.clickWidget`/`ui.key` cannot click *Allow*). `plugin.revoke {id, group, value?}`, disable, and uninstall work from anywhere.
 - Updates / `plugin.rollback` intersect prior grants with new manifest permissions and preserve denials.
-- `fs` roots containing settings/plugins folders or inside plugins folder are permanently refused.
+- **Different code from a command keeps no grant.** A grant is the user's yes for the code they saw. `plugin.install` with a file whose module differs from the installed one (or over a module that stopped loading), and a `plugin.rollback` or control-channel *Update All*, which are not the user's own click, start the new code with none of `fs`, `network`, `secrets`, `programs`, `sftp`, `certificate`, `hostKey` and `savedServer` allowed, and clear the folders and hosts chosen in its `folder`/`host` settings; the plug-in's log says what was not kept and the user allows it again in the Plug-in Manager. The same module again (a repair), and every install, update, rollback and *Update All* the user starts in the Plug-in Manager (and the automatic update pass, whose files are signed by the pinned key and ask for nothing new), keep the grant as before. A signed file installed from a command over an unsigned plug-in is refused like a changed signer unless `acceptSigner` says yes to its signer.
+- `fs` roots containing settings/plugins folders or inside plugins folder are permanently refused. A root in a manifest is at most 4,096 bytes; a path a call names is at most 32,768 bytes (longer: refused before anything looks at it); a root granted read-only stays so after an update asks for write (the Plug-in Manager shows the write as not allowed until the user allows it).
+- **When a change takes effect:** a revoke, deny, disable or cleared folder holds for the next call; a call already running (one slice of a job, up to its budget) keeps the permissions it started with, and an upload or copy in flight finishes. Revoking a `network` or `sftp` host also forgets the certificates and host keys trusted for it: allowing the host again asks again.
 - **Own namespace (`ns.get {photo}`, `ns.set {photo, key, value}`, `ns.photos`):** Always allowed, stored per library (`libraryId` in `catalog-settings.json`; in-memory libraries share unnamed slot) in `data/<id>.json`.
 
 | Permission | Allows |
@@ -85,7 +87,7 @@ Nothing is granted at install. First call needing an ungranted permission:
 ## External Programs (`programs`, `programRun`)
 
 - Manifest: max 8 entries in `permissions.programs` (`id`: 1–64 `[A-Za-z0-9._-]`, `name`, ≥ 1 of `macBundleIds` (≤ 8), `windowsExe` (`App Paths` registry + `PATH`), `linuxExe` (`PATH`), optional `hooks: true` requiring `programRun`). Executable names must be plain valid filenames (no paths/separators/device names/trailing dot or space). macOS uses Spotlight (3 s timeout; prioritizes `/Applications`, `~/Applications`, startup disk, external; ignores Trash) + `Info.plist` version.
-- Update keeps program grant only if new entry narrows/renames without adding bundle IDs, changing executables, or adding `hooks: true`; module change via `plugin.install` drops program grants.
+- Update keeps program grant only if new entry narrows/renames without adding bundle IDs, changing executables, or adding `hooks: true`; module change via a command drops program grants (and every other grant, see Permissions Model).
 - **`program.list`** → `[{program, name, granted, installed: [{bundleId?, path?, version?}]}]` (`path` omitted until granted).
 - **`program.start {program, args?, files?, bundleId?}`** → `{run, tmpDir}`:
   - `files` (`{name: text}`, ≤ 64 plain names, ≤ 8 MiB total), `args` (≤ 256 strings × 4 KiB; `{tmpDir}` substituted). Sets `TMPDIR` (+ `TEMP`/`TMP` off macOS); macOS launches via `open -n -W -a` (300 ms immediate-exit check). Max 1 concurrent run per program per plug-in. Allowed only from user commands (unless `hooks: true`).
@@ -193,7 +195,7 @@ Pure-Rust IPP/IPPS client (`print` feature + `print` permission; no web support)
 
 ## Sandbox Limits & Compatibility
 
-- **Per-call limits:** Fresh WASM instance, fuel budget, wall-clock budget (excluding job `fs.copy`/`program.run`/`convert.toDng`/`http.request` transfers/`sftp.*`/`print.*`), 256 MiB RAM, call depth, 16 MiB message, 10,000 host calls, no WASI.
+- **Per-call limits:** paths ≤ 32 KiB, fresh WASM instance, fuel budget, wall-clock budget (excluding job `fs.copy`/`program.run`/`convert.toDng`/`http.request` transfers/`sftp.*`/`print.*`), 256 MiB RAM, call depth, 16 MiB message, 10,000 host calls, no WASI.
 - **`requires` & `lcc_plugins::HOST_FEATURES` (`plugin.list` → `host: {abi, features}`):** `[A-Za-z0-9._-]{1,64}` (max 64). Current feature names: `programs`, `settings`, `libraryAdd`, `jobs`, `pixels`, `crop`, `virtualCopy`, `pictures`, `about`, `updates`, `quickActions`, `publishServices`, `libraryRemove`, `beforeImport`, `afterImport`, `importFiles`, `libraryImport`, `fsFiles`, `folderSettings`, `secrets`, `jobSpawn`, `programRun`, `convert`, `httpFiles`, `sftp`, `print`, `publishBatch`, `watch`, `timers`. Missing feature prevents install/load (preserves grants/data).
 - **`version`:** Required semver `MAJOR.MINOR.PATCH[-pre][+build]`. Downgrade requires `allowDowngrade: true`.
 - **Rollback:** Updates w/ changed code save `previous/<id>.wasm` & `previous/<id>.json` (`plugin.rollback {id}`).
@@ -245,5 +247,5 @@ Module with no imports exporting `memory`, `pc_abi_version`, `pc_manifest`, `pc_
 - Background `watch`/`timer` inactive in headless CLI/MCP and misses offline events; `job.spawn` queued items dropped unrun at quit.
 - `fs.writeBegin` cannot span `{continue}` slices; `sftp.*` connections close between slices; `sftp.upload` overwrite is non-atomic; `host` settings exclude `sftp`/ports/wildcards.
 - `print.send` cannot cancel sent jobs or use Windows spooler names.
-- Only `secret`-setting keys are cleaned on uninstall (custom secret names remain under `plugin:<id>`).
+- Secrets are cleaned on uninstall (without `keepData`) by name: every secret the plug-in set is listed in the store and deleted with it, not only its `secret` settings; a store that is locked then is cleaned the next time it is used for that id.
 - Author feeds require manual open/install; Marketplace index unsigned & GitHub-only; Display pixel filters with `overlap > 0` remain resolution-dependent.
