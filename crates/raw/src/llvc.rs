@@ -188,6 +188,34 @@ fn sat(v: i64) -> i32 {
     v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
+/// The error for band extents that are not the `band_rows` split of one signal.
+fn band_mismatch() -> RawError {
+    RawError::Corrupt("ARW6 wavelet: band sizes do not match".into())
+}
+
+/// The one band-size rule of the inverse lift: `phase` is 0 or 1 and `nl`/`nh` are exactly what [`band_rows`] gives for
+/// their sum. Every entry point checks it through here, before any short-circuit.
+fn check_bands(nl: usize, nh: usize, phase: u8) -> Result<()> {
+    let n = nl.checked_add(nh).ok_or_else(band_mismatch)?;
+    if phase > 1 || band_rows(n, phase) != (nl, nh) {
+        return Err(band_mismatch());
+    }
+    Ok(())
+}
+
+/// The inverse 5/3 update step: the even sample from its low-pass value and the two neighbouring high-pass values.
+/// The single copy of the arithmetic: [`inverse_lift`] and [`lift_row`] differ only in how they fetch the neighbours.
+#[inline]
+fn lift_even(l: i32, a: i64, b: i64) -> i32 {
+    sat(i64::from(l) - ((a + b + 2) >> 2))
+}
+
+/// The inverse 5/3 predict step: the odd sample from its high-pass value and the two neighbouring even samples.
+#[inline]
+fn lift_odd(h: i32, a: i64, b: i64) -> i32 {
+    sat(i64::from(h) + ((a + b) >> 1))
+}
+
 /// Sample `i` (`w` values wide) of a band of `n` samples, clamped into range (the whole-sample symmetric extension);
 /// `zeros` for an empty band.
 #[inline]
@@ -205,35 +233,36 @@ fn band_sample<'a>(v: &'a [i32], w: usize, n: usize, i: isize, zeros: &'a [i32])
 fn inverse_lift(l: &[i32], h: &[i32], w: usize, phase: u8) -> Result<Vec<i32>> {
     use rayon::prelude::*;
     let w = w.max(1);
-    let (nl, nh) = (l.len() / w, h.len() / w);
-    let (n, p) = (nl + nh, isize::from(phase));
-    if band_rows(n, phase) != (nl, nh) || phase > 1 {
-        return Err(RawError::Corrupt("ARW6 wavelet: band sizes do not match".into()));
+    if !l.len().is_multiple_of(w) || !h.len().is_multiple_of(w) {
+        return Err(band_mismatch());
     }
+    let (nl, nh) = (l.len() / w, h.len() / w);
+    check_bands(nl, nh, phase)?;
+    let (n, p) = (nl + nh, isize::from(phase));
     let zeros = vec![0; w];
     let mut even = vec![0; nl * w];
     even.par_chunks_exact_mut(w).zip(l.par_chunks_exact(w)).enumerate().for_each(|(j, (e, lv))| {
         let (a, b) = (band_sample(h, w, nh, j as isize - 1 + p, &zeros), band_sample(h, w, nh, j as isize + p, &zeros));
         for (((e, &lv), &a), &b) in e.iter_mut().zip(lv).zip(a).zip(b) {
-            *e = sat(i64::from(lv) - ((i64::from(a) + i64::from(b) + 2) >> 2));
+            *e = lift_even(lv, i64::from(a), i64::from(b));
         }
     });
     let mut out = vec![0; n * w];
     let lo = usize::from(phase);
-    out.par_chunks_exact_mut(w).enumerate().for_each(|(t, o)| {
+    out.par_chunks_exact_mut(w).enumerate().try_for_each(|(t, o)| -> Result<()> {
         if t % 2 == lo {
-            if let Some(e) = even.get((t - lo) / 2 * w..((t - lo) / 2 + 1) * w) {
-                o.copy_from_slice(e);
-            }
-            return;
+            let e = even.get((t - lo) / 2 * w..((t - lo) / 2 + 1) * w).ok_or_else(band_mismatch)?;
+            o.copy_from_slice(e);
+            return Ok(());
         }
         let k = (t - (1 - lo)) / 2;
-        let Some(hv) = h.get(k * w..(k + 1) * w) else { return };
+        let hv = h.get(k * w..(k + 1) * w).ok_or_else(band_mismatch)?;
         let (a, b) = (band_sample(&even, w, nl, k as isize - p, &zeros), band_sample(&even, w, nl, k as isize + 1 - p, &zeros));
         for (((o, &hv), &a), &b) in o.iter_mut().zip(hv).zip(a).zip(b) {
-            *o = sat(i64::from(hv) + ((i64::from(a) + i64::from(b)) >> 1));
+            *o = lift_odd(hv, i64::from(a), i64::from(b));
         }
-    });
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -243,7 +272,7 @@ fn lift_row(l: &[i32], h: &[i32], phase: u8, even: &mut Vec<i32>, out: &mut [i32
     let (nl, nh, p) = (l.len(), h.len(), isize::from(phase));
     let hs = |i: isize| if nh == 0 { 0 } else { h.get(i.clamp(0, nh as isize - 1) as usize).map_or(0, |&v| i64::from(v)) };
     even.clear();
-    even.extend(l.iter().enumerate().map(|(j, &lv)| sat(i64::from(lv) - ((hs(j as isize - 1 + p) + hs(j as isize + p) + 2) >> 2))));
+    even.extend(l.iter().enumerate().map(|(j, &lv)| lift_even(lv, hs(j as isize - 1 + p), hs(j as isize + p))));
     let even = &*even;
     let es = |i: isize| if nl == 0 { 0 } else { even.get(i.clamp(0, nl as isize - 1) as usize).map_or(0, |&v| i64::from(v)) };
     let (lo, hi) = (usize::from(phase), 1 - usize::from(phase));
@@ -251,7 +280,7 @@ fn lift_row(l: &[i32], h: &[i32], phase: u8, even: &mut Vec<i32>, out: &mut [i32
         *o = e;
     }
     for (k, (o, &hv)) in out.iter_mut().skip(hi).step_by(2).zip(h).enumerate() {
-        *o = sat(i64::from(hv) + ((es(k as isize - p) + es(k as isize + 1 - p)) >> 1));
+        *o = lift_odd(hv, es(k as isize - p), es(k as isize + 1 - p));
     }
 }
 
@@ -266,6 +295,8 @@ fn lines(low: &Plane, high: &Plane, phase: u8, vertical: bool) -> Result<Plane> 
         return Err(RawError::Corrupt("ARW6 wavelet: band sizes do not match".into()));
     }
     let (nl, nh) = if vertical { (low.height, high.height) } else { (low.width, high.width) };
+    // validated before the empty-plane shortcut, so a zero-sized band cannot smuggle mismatched extents through
+    check_bands(nl, nh, phase)?;
     let n = nl + nh;
     let (w, h) = if vertical { (across_l, n) } else { (n, across_l) };
     if across_l == 0 {
@@ -274,16 +305,13 @@ fn lines(low: &Plane, high: &Plane, phase: u8, vertical: bool) -> Result<Plane> 
     if vertical {
         return Ok(Plane { width: w, height: h, data: inverse_lift(&low.data, &high.data, w, phase)? });
     }
-    if band_rows(n, phase) != (nl, nh) || phase > 1 {
-        return Err(RawError::Corrupt("ARW6 wavelet: band sizes do not match".into()));
-    }
     use rayon::prelude::*;
     let mut out = Plane::zeros(w, h);
-    out.data.par_chunks_exact_mut(w.max(1)).enumerate().for_each_init(Vec::new, |even, (i, r)| {
-        if let (Some(l), Some(hi)) = (low.row(i), high.row(i)) {
-            lift_row(l, hi, phase, even, r);
-        }
-    });
+    out.data.par_chunks_exact_mut(w.max(1)).enumerate().try_for_each_init(Vec::new, |even, (i, r)| -> Result<()> {
+        let (l, hi) = low.row(i).zip(high.row(i)).ok_or_else(band_mismatch)?;
+        lift_row(l, hi, phase, even, r);
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -512,6 +540,50 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn the_two_lifts_agree_on_extreme_coefficients_too() {
+        // the clamping is shared arithmetic: hostile i32 extremes must saturate identically along rows and down columns
+        let pool = [i32::MIN, i32::MAX, 0, 1, -1, i32::MAX - 1, i32::MIN + 1, 4095];
+        let mut s = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            pool[(s % pool.len() as u64) as usize]
+        };
+        for n in 1..10usize {
+            for phase in 0..2u8 {
+                let ((nl, nh), rows) = (band_rows(n, phase), 4);
+                let low = Plane { width: nl, height: rows, data: (0..nl * rows).map(|_| next()).collect() };
+                let high = Plane { width: nh, height: rows, data: (0..nh * rows).map(|_| next()).collect() };
+                let across = inverse_53_1d_cols(&low, &high, phase).unwrap();
+                for r in 0..rows {
+                    let down = inverse_53_1d_rows(&col(low.row(r).unwrap()), &col(high.row(r).unwrap()), phase).unwrap();
+                    assert_eq!(across.row(r).unwrap(), &down.data[..], "n {n}, phase {phase}, row {r}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn a_band_that_is_not_a_whole_number_of_samples_is_rejected() {
+        // 3 low values and 2 high values at w = 2 used to be read as one sample each, silently dropping the odd values
+        assert!(matches!(inverse_lift(&[1, 2, 3], &[1, 2], 2, 0), Err(RawError::Corrupt(_))));
+        assert!(matches!(inverse_lift(&[1, 2], &[1, 2, 3], 2, 0), Err(RawError::Corrupt(_))));
+        assert_eq!(inverse_lift(&[1, 2], &[1, 2], 2, 0).unwrap().len(), 4);
+    }
+    #[test]
+    fn empty_bands_are_checked_like_any_other() {
+        let flat = |w: usize, h: usize| Plane { width: w, height: h, data: vec![0; w * h] };
+        // a zero-width pair whose heights are not the band_rows split of their sum (3 + 1 is not 2 + 2) used to pass
+        assert!(inverse_53_1d_rows(&flat(0, 3), &flat(0, 1), 0).is_err());
+        assert!(inverse_53_1d_cols(&flat(3, 0), &flat(1, 0), 0).is_err());
+        assert!(inverse_53_1d_rows(&flat(0, 2), &flat(0, 2), 2).is_err()); // a phase of 2 is not a phase
+        // the consistent split still gives the empty plane of the summed size
+        let ok = inverse_53_1d_rows(&flat(0, 2), &flat(0, 2), 0).unwrap();
+        assert_eq!((ok.width, ok.height, ok.data.len()), (0, 4, 0));
+        let ok = inverse_53_1d_cols(&flat(2, 0), &flat(2, 0), 0).unwrap();
+        assert_eq!((ok.width, ok.height, ok.data.len()), (4, 0, 0));
     }
     #[test]
     fn inverse_53_rejects_mismatched_bands() {
