@@ -14,13 +14,18 @@ use crate::nn::ln;
 use crate::weights::{Backend, Weights};
 use crate::{Error, Result, WEIGHTS_FILE};
 
-pub fn read_config(dir: &Path) -> Option<serde_json::Value> {
+/// Largest `config.json` accepted (real ones are a few KB).
+const MAX_CONFIG_BYTES: u64 = 4 << 20;
+
+/// The model folder's `config.json`, or why it could not be used (not a plain file, too large, not JSON).
+pub fn load_config(dir: &Path) -> Result<serde_json::Value> {
     let path = dir.join("config.json");
-    let len = std::fs::metadata(&path).ok()?.len();
-    if len > 4 << 20 {
-        return None;
-    }
-    serde_json::from_slice(&std::fs::read(&path).ok()?).ok()
+    let bytes = crate::plain_file::read_capped(&path, MAX_CONFIG_BYTES)?;
+    serde_json::from_slice(&bytes).map_err(|e| Error::Model(format!("{}: {e}", path.display())))
+}
+
+pub fn read_config(dir: &Path) -> Option<serde_json::Value> {
+    load_config(dir).ok()
 }
 
 pub fn is_model_dir(dir: &Path, model_type: &str) -> bool {
@@ -32,7 +37,10 @@ pub fn open_checkpoint<'a>(dir: &Path, what: &str, model_type: &str, device: &De
     if !dir.join(WEIGHTS_FILE).is_file() {
         return Err(missing());
     }
-    let config = read_config(dir).ok_or_else(missing)?;
+    if !dir.join("config.json").exists() {
+        return Err(missing());
+    }
+    let config = named(what, load_config(dir))?;
     let found = config.get("model_type").and_then(|t| t.as_str()).unwrap_or("?");
     if found != model_type {
         return Err(Error::Message(format!("{} holds a `{found}` model, not {what} (`{model_type}`)", dir.display())));
@@ -625,5 +633,52 @@ mod tests {
         let x = Tensor::rand(-4f32, 4f32, 1000, &Device::Cpu).unwrap();
         let d = (gelu(&x).unwrap() - x.gelu_erf().unwrap()).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
         assert!(d < 1e-6);
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("lc-dino-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn checkpoint_err(dir: &Path) -> String {
+        open_checkpoint(dir, "Test", "dinov2", &Device::Cpu).err().map(|e| e.to_string()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_config_that_exists_but_cannot_be_used_is_not_reported_as_missing() {
+        let d = temp_dir("config");
+        // no files at all, then weights only: the files are missing
+        assert!(checkpoint_err(&d).contains("model files not found"), "{}", checkpoint_err(&d));
+        let mut file = 2u64.to_le_bytes().to_vec();
+        file.extend_from_slice(b"{}");
+        std::fs::write(d.join(WEIGHTS_FILE), file).unwrap();
+        assert!(checkpoint_err(&d).contains("model files not found"), "{}", checkpoint_err(&d));
+
+        // present but damaged, over the cap, or a folder: the message names config.json and the cause
+        std::fs::write(d.join("config.json"), "{ not json").unwrap();
+        let err = checkpoint_err(&d);
+        assert!(err.contains("config.json") && !err.contains("not found"), "{err}");
+        assert!(load_config(&d).is_err() && read_config(&d).is_none() && !is_model_dir(&d, "dinov2"));
+
+        let big = std::fs::File::create(d.join("config.json")).unwrap();
+        big.set_len(MAX_CONFIG_BYTES + 1).unwrap();
+        let err = checkpoint_err(&d);
+        assert!(err.contains("byte limit") && !err.contains("not found"), "{err}");
+
+        std::fs::remove_file(d.join("config.json")).unwrap();
+        std::fs::create_dir(d.join("config.json")).unwrap();
+        let err = checkpoint_err(&d);
+        assert!(err.contains("not a regular file") && !err.contains("not found"), "{err}");
+        std::fs::remove_dir(d.join("config.json")).unwrap();
+
+        // a good config of another model type
+        std::fs::write(d.join("config.json"), r#"{"model_type":"other"}"#).unwrap();
+        assert!(checkpoint_err(&d).contains("holds a `other` model"), "{}", checkpoint_err(&d));
+        assert!(!is_model_dir(&d, "dinov2") && read_config(&d).is_some());
+        std::fs::write(d.join("config.json"), r#"{"model_type":"dinov2"}"#).unwrap();
+        assert!(is_model_dir(&d, "dinov2"));
+        let _ = std::fs::remove_dir_all(d);
     }
 }
