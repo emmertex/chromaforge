@@ -602,6 +602,8 @@ mod tests_settings_tab_row;
 #[cfg(test)]
 mod tests_settings_window;
 #[cfg(test)]
+mod tests_show_collection;
+#[cfg(test)]
 mod tests_side_column_panels;
 #[cfg(test)]
 mod tests_slider_drag;
@@ -2093,7 +2095,19 @@ impl LccApp {
         }
     }
 
+    /// What a person's command says beyond a script's: Save Quick Collection, which has no dialog to say it,
+    /// shows the collection it made. ([`LccApp::run_typed`], an agent's way in, adds nothing.)
+    fn as_a_person(id: &str, mut params: Value) -> Value {
+        if id == "album.saveQuick" {
+            let mut object = params.as_object().cloned().unwrap_or_default();
+            object.entry("show").or_insert(Value::Bool(true));
+            params = Value::Object(object);
+        }
+        params
+    }
+
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        let params = Self::as_a_person(id, params);
         let again = Self::asked_again(id, &params);
         self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e))
     }
@@ -2112,6 +2126,7 @@ impl LccApp {
     /// Commands that belong together (begin, set and end of an interaction; a step that only makes sense after the one
     /// before) are [`LccApp::run_sequence_reported`], which stops at the first failure.
     pub fn run_reported(&mut self, ctx: &egui::Context, id: &str, params: Value) -> Option<Value> {
+        let params = Self::as_a_person(id, params);
         let again = Self::asked_again(id, &params);
         match self.run_typed(id, params) {
             Ok(reply) => Some(reply),
