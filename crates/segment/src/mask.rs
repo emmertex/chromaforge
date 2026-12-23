@@ -51,7 +51,7 @@ fn resample(rgb: &[u8], w: usize, h: usize, side: usize, mean: [f32; 3], std: [f
                 }
             }
         }
-        let o = preprocess(&t, h, w, side)?;
+        let o = resample(&t, h, w, side, mean, std, round_mid)?;
         let mut out = vec![0f32; o.len()];
         for c in 0..3 {
             for oy in 0..side {
@@ -171,6 +171,55 @@ mod tests {
             }
         }
         assert!(preprocess(&[], 0, 0, 4).is_err());
+    }
+
+    #[test]
+    fn tall_strips_keep_the_callers_mean_std_and_rounding() {
+        let h = 200_000usize;
+        let strip: Vec<u8> = (0..h * 3).map(|i| (i / 3 % 251) as u8).collect();
+        let tall = preprocess_normalized(&strip, 1, h, 8, IMAGENET_MEAN, IMAGENET_STD).unwrap();
+        let wide = preprocess_normalized(&strip, h, 1, 8, IMAGENET_MEAN, IMAGENET_STD).unwrap();
+        for c in 0..3 {
+            for y in 0..8 {
+                for x in 0..8 {
+                    assert_eq!(tall[(c * 8 + y) * 8 + x], wide[(c * 8 + x) * 8 + y]);
+                }
+            }
+        }
+        let plain = preprocess(&strip, 1, h, 8).unwrap();
+        assert_ne!(tall, plain, "ImageNet normalisation differs from the 0.5/0.5 variant");
+
+        let flat = vec![255u8; 4 * 40 * 3];
+        let p = preprocess_normalized(&flat, 4, 40, 4, IMAGENET_MEAN, IMAGENET_STD).unwrap();
+        for c in 0..3 {
+            let want = (1.0 - IMAGENET_MEAN[c]) / IMAGENET_STD[c];
+            assert!(p[c * 16..c * 16 + 16].iter().all(|v| (v - want).abs() < 1e-5), "channel {c}");
+        }
+        let at_limit = vec![255u8; 4 * 16 * 3];
+        let p = preprocess_normalized(&at_limit, 4, 16, 2, IMAGENET_MEAN, IMAGENET_STD).unwrap();
+        assert!((p[0] - (1.0 - IMAGENET_MEAN[0]) / IMAGENET_STD[0]).abs() < 1e-5, "h = 4w stays on the normal path");
+    }
+
+    #[test]
+    fn the_triangle_filter_antialiases_and_follows_ramps() {
+        // an alternating pattern averages to mid-grey only if the support widens with the scale
+        let w = 64;
+        let row: Vec<u8> = (0..w * 3).map(|i| if (i / 3) % 2 == 0 { 0 } else { 254 }).collect();
+        let img: Vec<u8> = row.iter().cloned().cycle().take(w * 8 * 3).collect();
+        let out = preprocess(&img, w, 8, 8).unwrap();
+        let mid = 127.0 / 255.0 * 2.0 - 1.0;
+        for v in &out[8..56] {
+            assert!((v - mid).abs() < 0.05, "{v}");
+        }
+
+        // a symmetric kernel reproduces a linear ramp away from the edges
+        let ramp: Vec<u8> = (0..64 * 8).flat_map(|i| [(i % 64) as u8 * 4; 3]).collect();
+        let out = preprocess(&ramp, 64, 8, 16).unwrap();
+        for ox in 2..14 {
+            let centre = (ox as f32 + 0.5) * 4.0 - 0.5;
+            let want = (centre * 4.0).round() / 255.0 * 2.0 - 1.0;
+            assert!((out[ox] - want).abs() < 0.02, "x {ox}: {} vs {want}", out[ox]);
+        }
     }
 
     #[test]
