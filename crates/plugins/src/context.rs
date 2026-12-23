@@ -525,6 +525,10 @@ const START_FROM_COMMAND: &str =
 
 /// Whether host call `method` with `p` changes something: refused in a read-only call.
 fn writes(method: &str, p: &Value) -> bool {
+    // (the `sftp.*` methods say for themselves: one table, [`crate::sftp::Method`])
+    if let Some(m) = crate::sftp::Method::parse(method) {
+        return m.writes();
+    }
     match method {
         "metadata.setStandard"
         | "library.add"
@@ -549,11 +553,6 @@ fn writes(method: &str, p: &Value) -> bool {
         | "program.run"
         | "convert.toDng"
         | "job.spawn"
-        | "sftp.mkdir"
-        | "sftp.rename"
-        | "sftp.remove"
-        | "sftp.upload"
-        | "sftp.download"
         | "print.send"
         | "watch.start"
         | "watch.stop"
@@ -913,9 +912,7 @@ impl CallContext<'_> {
             }
             "convert.toDng" => self.convert_dng(p),
             "job.spawn" => self.job_spawn(p),
-            "sftp.hostKey" | "sftp.stat" | "sftp.list" | "sftp.mkdir" | "sftp.rename" | "sftp.remove" | "sftp.upload" | "sftp.download" => {
-                self.sftp_call(method, p)
-            }
+            _ if crate::sftp::Method::parse(method).is_some() => self.sftp_call(method, p),
             "print.printers" | "print.info" | "print.send" | "print.status" => self.print_call(method, p),
             "watch.start" | "watch.stop" | "watch.list" | "timer.start" | "timer.stop" => self.background_call(method, p),
             _ => Err(format!("unknown host method {method:?}")),

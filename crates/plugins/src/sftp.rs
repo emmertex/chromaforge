@@ -57,6 +57,57 @@ pub const MAX_SFTP_USER: usize = 256;
 /// Most folders `sftp.mkdir {parents: true}` makes.
 pub const MAX_MKDIR_DEPTH: usize = 64;
 
+/// The `sftp.*` host methods, from one table: what [`Method::parse`] knows, what
+/// [`CallContext::dispatch`](crate::context::CallContext::dispatch) hands to [`CallContext::sftp_call`]
+/// and what a read-only call (a prepare step) refuses (`writes`) all come from it, so a method
+/// added here is dispatched and, when it writes, refused where it must be.
+macro_rules! methods {
+    ($($variant:ident => $name:literal, writes: $writes:literal;)*) => {
+        /// An `sftp.*` host method.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Method {
+            $($variant),*
+        }
+
+        impl Method {
+            /// Every method, in the order of the table.
+            pub const ALL: &'static [Method] = &[$(Method::$variant),*];
+
+            /// The method's name as a plug-in calls it (`sftp.stat`).
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Method::$variant => $name),*
+                }
+            }
+
+            /// Whether it changes something (refused in a read-only call).
+            pub fn writes(self) -> bool {
+                match self {
+                    $(Method::$variant => $writes),*
+                }
+            }
+        }
+    };
+}
+
+methods! {
+    HostKey => "sftp.hostKey", writes: false;
+    Stat => "sftp.stat", writes: false;
+    List => "sftp.list", writes: false;
+    Mkdir => "sftp.mkdir", writes: true;
+    Rename => "sftp.rename", writes: true;
+    Remove => "sftp.remove", writes: true;
+    Upload => "sftp.upload", writes: true;
+    Download => "sftp.download", writes: true;
+}
+
+impl Method {
+    /// The method called `name`, if it is one of ours.
+    pub fn parse(name: &str) -> Option<Method> {
+        Method::ALL.iter().copied().find(|m| m.name() == name)
+    }
+}
+
 /// How a connection logs in. Its `Debug` never shows the secret.
 #[derive(Clone, PartialEq, Eq)]
 pub enum SftpLogin {
@@ -236,9 +287,12 @@ impl CallContext<'_> {
         if !p.is_object() {
             return Err(format!("{method}: params must be an object with `server`"));
         }
-        let spec = self.sftp_spec(method, p)?;
-        let op = match method {
-            "sftp.hostKey" => {
+        let Some(kind) = Method::parse(method) else {
+            return Err(format!("unknown host method {method:?}"));
+        };
+        let spec = self.sftp_spec(method, kind, p)?;
+        let op = match kind {
+            Method::HostKey => {
                 let pins = self.sftp_pins(&spec);
                 let started = std::time::Instant::now();
                 let r = self.host.sftp_host_key(&spec.host, spec.port);
@@ -246,9 +300,9 @@ impl CallContext<'_> {
                 let fp = r.map_err(|e| format!("{method} {}: {e}", spec.host))?;
                 return Ok(json!({"host": spec.host, "port": spec.port, "fingerprint": fp, "trusted": pins.contains(&fp)}));
             }
-            "sftp.stat" => Op::Stat(Self::remote(&spec, p, method, "path")?),
-            "sftp.list" => Op::List(Self::remote(&spec, p, method, "path")?),
-            "sftp.mkdir" => {
+            Method::Stat => Op::Stat(Self::remote(&spec, p, method, "path")?),
+            Method::List => Op::List(Self::remote(&spec, p, method, "path")?),
+            Method::Mkdir => {
                 let path = Self::remote(&spec, p, method, "path")?;
                 if !bool_arg(p, method, "parents")? {
                     Op::Mkdir(vec![path])
@@ -271,18 +325,18 @@ impl CallContext<'_> {
                     Op::MkdirAll(all)
                 }
             }
-            "sftp.rename" => {
+            Method::Rename => {
                 Op::Rename(Self::remote(&spec, p, method, "from")?, Self::remote(&spec, p, method, "to")?, bool_arg(p, method, "overwrite")?)
             }
-            "sftp.remove" => Op::Remove(Self::remote(&spec, p, method, "path")?),
-            "sftp.upload" => {
+            Method::Remove => Op::Remove(Self::remote(&spec, p, method, "path")?),
+            Method::Upload => {
                 let from = self.path(str_arg(p, "from")?, false, true)?;
                 let to = Self::remote(&spec, p, method, "to")?;
                 let overwrite = bool_arg(p, method, "overwrite")?;
                 let (file, size) = crate::safe_io::open_checked(&from).map_err(|e| format!("{method}: {}: {e}", from.display()))?;
                 Op::Upload { file, size, to, overwrite }
             }
-            "sftp.download" => {
+            Method::Download => {
                 let from = Self::remote(&spec, p, method, "from")?;
                 let to = self.path(str_arg(p, "to")?, true, true)?;
                 let overwrite = bool_arg(p, method, "overwrite")?;
@@ -292,7 +346,6 @@ impl CallContext<'_> {
                 }
                 Op::Download { from, to, overwrite }
             }
-            _ => return Err(format!("unknown host method {method:?}")),
         };
         let i = self.sftp_session(method, spec.key.clone(), &spec)?;
         match op {
@@ -391,7 +444,7 @@ impl CallContext<'_> {
     }
 
     /// `p.server`, checked: a host the plug-in may reach over SFTP and how to log in.
-    fn sftp_spec(&mut self, method: &str, p: &Value) -> Result<Spec, String> {
+    fn sftp_spec(&mut self, method: &str, kind: Method, p: &Value) -> Result<Spec, String> {
         let spec = match p.get("server") {
             Some(Value::String(name)) => {
                 let name = name.trim();
@@ -442,7 +495,7 @@ impl CallContext<'_> {
                         .ok_or_else(|| format!("{method}: `port` must be 1-65535"))?,
                 };
                 let user = match o.get("user") {
-                    None | Some(Value::Null) if method == "sftp.hostKey" => String::new(),
+                    None | Some(Value::Null) if kind == Method::HostKey => String::new(),
                     Some(Value::String(u)) if !u.trim().is_empty() && u.chars().count() <= MAX_SFTP_USER && !u.chars().any(char::is_control) => {
                         u.trim().to_string()
                     }
@@ -464,7 +517,7 @@ impl CallContext<'_> {
                     (Some(secret), None) if passphrase.is_none() => LoginSpec::Password { secret },
                     (Some(_), None) => return Err(format!("{method}: `passphraseSecret` goes with `keyFile`")),
                     (None, Some(f)) => LoginSpec::Key { file: self.path(&f, false, true)?, passphrase },
-                    (None, None) if method == "sftp.hostKey" => LoginSpec::None,
+                    (None, None) if kind == Method::HostKey => LoginSpec::None,
                     (None, None) => return Err(format!("{method}: `server` needs `passwordSecret` or `keyFile` to log in")),
                 };
                 let how = match &login {

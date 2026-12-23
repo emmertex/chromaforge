@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use lcc_plugins::sftp::{SavedServer, SftpConn, SftpEntry, SftpLogin, SftpOpenError, SftpStat, SftpTarget};
+use lcc_plugins::sftp::{Method, SavedServer, SftpConn, SftpEntry, SftpLogin, SftpOpenError, SftpStat, SftpTarget};
 use lcc_plugins::{Begun, Group, HostApi, Manager, Permissions, Request};
 use serde_json::{Value, json};
 
@@ -642,6 +642,48 @@ fn without_sftp_in_the_host_every_call_is_an_error() {
     assert_eq!(r.len(), 3);
     for reply in &r {
         assert!(reply["error"].as_str().unwrap().contains("not available"), "{reply}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The `sftp.*` method set is one table: every method in it is dispatched (never "unknown host
+/// method"), and exactly the ones that change something are refused in a prepare step (which may
+/// only read). Adding a method to the table covers it here without touching this test.
+#[test]
+fn every_sftp_method_is_dispatched_and_the_writing_ones_are_refused_in_a_prepare_step() {
+    let root = folder("table");
+    assert_eq!(
+        Method::ALL.iter().map(|m| m.name()).collect::<Vec<_>>(),
+        ["sftp.hostKey", "sftp.stat", "sftp.list", "sftp.mkdir", "sftp.rename", "sftp.remove", "sftp.upload", "sftp.download"],
+        "the documented set (docs/plugins.md: SFTP)"
+    );
+    for m in Method::ALL {
+        assert_eq!(Method::parse(m.name()), Some(*m), "{}", m.name());
+    }
+    assert_eq!(Method::parse("sftp."), None);
+    assert_eq!(Method::parse("sftp.STAT"), None, "method names are exact");
+    assert_eq!(Method::parse("sftp.stat "), None);
+    assert_eq!(
+        Method::ALL.iter().filter(|m| m.writes()).map(|m| m.name()).collect::<Vec<_>>(),
+        ["sftp.mkdir", "sftp.rename", "sftp.remove", "sftp.upload", "sftp.download"],
+        "what changes something, on the server or in a local file"
+    );
+    let manifest = json!({"id": ID, "name": "SFTP", "version": "1.0.0", "requires": ["sftp", "secrets", "settings"],
+        "permissions": {"sftp": ["*.example.org"], "secrets": true, "fs": [{"path": root, "write": true}]},
+        "commands": [{"id": "go", "label": "Go", "prepare": true, "dialog": [{"key": "b", "label": "B", "type": "bool"}]}]})
+    .to_string();
+    for method in Method::ALL {
+        // params that name nothing: a method that is let through fails on them, never on its name
+        let req = json!({"method": method.name(), "params": {}});
+        let mut m = Manager::in_memory();
+        m.install_bytes_by_user(&module(&manifest, &[req]), Some(grant(&root)), false).unwrap();
+        let mut host = Fake::new();
+        let _ = m.prepare_command(ID, "go", &[], &mut host);
+        let replies: Vec<Value> = m.get(ID).unwrap().log.iter().filter_map(|l| serde_json::from_str(&l.text).ok()).collect();
+        let e = replies.first().and_then(|r| r["error"].as_str()).unwrap_or_else(|| panic!("{}: {replies:?}", method.name()));
+        assert!(!e.contains("unknown host method"), "{} is in the table but not dispatched: {e}", method.name());
+        assert_eq!(e.contains("a prepare step can only read"), method.writes(), "{}: {e}", method.name());
+        assert!(host.opened.is_empty() && host.remote.lock().unwrap().files.is_empty(), "{}: nothing reached the server", method.name());
     }
     let _ = std::fs::remove_dir_all(&root);
 }
