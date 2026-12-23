@@ -17,7 +17,7 @@ use crate::image_data::ImageData;
 use crate::io::{Reader, WriteExt};
 use crate::layer::{LayerInfo, LayerMask, mask_parameter_bytes};
 use crate::resources::ImageResource;
-use crate::tagged::{TaggedBlock, read_blocks, uses_long_length};
+use crate::tagged::{TaggedBlock, read_blocks_with, uses_long_length};
 
 /// The byte order of a TIFF container (and so of the Photoshop data inside it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -114,22 +114,39 @@ impl ImageSourceData {
         } else {
             rest
         };
-        let (mut blocks, trailing) = read_blocks(&mut Reader::new(rest), version)?;
-        // Blocks in a TIFF are padded to 4 (`to_bytes` re-pads them), so zero padding is the
-        // canonical default here, as even-length padding is in a PSD.
+        // Blocks in a TIFF are padded to 4 (`to_bytes` writes them that way), so the padding
+        // that follows a block before opaque trailing bytes is read to a multiple of 4 too: with
+        // 2 the rest of it would be taken as trailing data and written out again, growing the
+        // data by up to 2 bytes on every parse and write.
+        let (mut blocks, trailing) = read_blocks_with(&mut Reader::new(rest), version, 4, |_, _, _, _, _| false)?;
+        // Zero padding is the canonical default here, as even-length padding is in a PSD.
         for b in &mut blocks {
             if b.padding.as_ref().is_some_and(|p| p.len() <= 3 && p.iter().all(|&x| x == 0)) {
                 b.padding = None;
             }
         }
+        // A block kept in little-endian layout (marker signature) was not converted, so it is
+        // not parsed as the big-endian model: it stays a global block, written back as it was.
+        let is_layer_info = |b: &TaggedBlock| !b.is_foreign_order() && matches!(&b.key, b"Layr" | b"Lr16" | b"Lr32");
+        let is_mask = |b: &TaggedBlock| !b.is_foreign_order() && &b.key == b"LMsk";
         let mut layer_info = None;
         let mut layer_info_key = *b"Layr";
-        if let Some(i) = blocks.iter().position(|b| matches!(&b.key, b"Layr" | b"Lr16" | b"Lr32")) {
+        if let Some(i) = blocks.iter().position(is_layer_info) {
             let b = blocks.remove(i);
             layer_info = Some(LayerInfo::read_body(&b.data, version)?);
             layer_info_key = b.key;
         }
-        let global_layer_mask = blocks.iter().position(|b| &b.key == b"LMsk").map(|i| GlobalLayerMask { data: blocks.remove(i).data });
+        let global_layer_mask = blocks.iter().position(is_mask).map(|i| GlobalLayerMask { data: blocks.remove(i).data });
+        // The model holds one layer info and one mask; a second of either stays a global block
+        // (written after them, so the stored order is not kept), and the caller is told.
+        if layer_info.is_some() && blocks.iter().any(is_layer_info) {
+            warnings.push(
+                "more than one layer-info block (Layr, Lr16 or Lr32): the first is the layer info, the others are kept as global blocks".to_string(),
+            );
+        }
+        if global_layer_mask.is_some() && blocks.iter().any(is_mask) {
+            warnings.push("more than one LMsk block: the first is the global layer mask, the others are kept as global blocks".to_string());
+        }
         Ok((ImageSourceData { version, byte_order, layer_info, layer_info_key, global_layer_mask, global_blocks: blocks, trailing }, warnings))
     }
 
@@ -229,7 +246,8 @@ pub fn resources_from_bytes(data: &[u8]) -> Result<(Vec<ImageResource>, Vec<Stri
     let mut r = Reader::new(data);
     let mut out = Vec::new();
     while !r.is_empty() {
-        // Photoshop pads the tag to an even length; a lone trailing byte is not a resource.
+        // Photoshop pads the tag to an even length; fewer than 12 trailing bytes, all zero, are
+        // that padding (a resource is at least 12 bytes), not a resource.
         if r.remaining() < 12 && r.peek_rest().iter().all(|&b| b == 0) {
             break;
         }
@@ -530,27 +548,30 @@ pub mod transcode {
                 })
         }
 
-        /// Writes `n` into the length placeholder at `at`.
+        /// Writes `n` into the length placeholder at `at`. A placeholder that is not there is an
+        /// error, not a silent zero length (every caller writes it just before).
         fn patch_len(&mut self, at: usize, long: bool, n: u64) -> Result<()> {
-            if long {
-                let b = if self.to.is_little() { n.to_le_bytes() } else { n.to_be_bytes() };
-                if let Some(slot) = self.out.get_mut(at..at + 8) {
-                    slot.copy_from_slice(&b);
-                }
+            let (wide, narrow);
+            let bytes: &[u8] = if long {
+                wide = if self.to.is_little() { n.to_le_bytes() } else { n.to_be_bytes() };
+                &wide
             } else {
                 let n = u32::try_from(n).map_err(|_| PsdError::LimitExceeded("structure too large for a 32-bit length"))?;
-                let b = if self.to.is_little() { n.to_le_bytes() } else { n.to_be_bytes() };
-                if let Some(slot) = self.out.get_mut(at..at + 4) {
-                    slot.copy_from_slice(&b);
-                }
-            }
+                narrow = if self.to.is_little() { n.to_le_bytes() } else { n.to_be_bytes() };
+                &narrow
+            };
+            let slot = at
+                .checked_add(bytes.len())
+                .and_then(|end| self.out.get_mut(at..end))
+                .ok_or_else(|| PsdError::invalid("a length field to patch is missing from the output"))?;
+            slot.copy_from_slice(bytes);
             Ok(())
         }
 
-        /// An RLE row-count table (`rows` entries of 2 bytes, 4 in PSB data).
-        fn rle_counts(&mut self, rows: usize) -> Result<()> {
+        /// An RLE row-count table (`rows` entries of 2 bytes, 4 when `long`).
+        fn rle_counts(&mut self, rows: usize, long: bool) -> Result<()> {
             for _ in 0..rows {
-                if self.version.is_psb() {
+                if long {
                     if self.remaining() < 4 {
                         break;
                     }
@@ -566,16 +587,13 @@ pub mod transcode {
         }
 
         /// Encoded channel data for a plane of `rows` rows: the compression field, then the RLE
-        /// row counts (container order) and the samples (always big-endian: copied).
+        /// row counts (container order; 4 bytes each in a PSB or when `long_counts`) and the
+        /// samples (always big-endian: copied).
         fn channel_data(&mut self, rows: usize, long_counts: bool) -> Result<()> {
-            let saved = self.version;
-            if long_counts {
-                self.version = Version::Psb;
-            }
             let compression = self.u16()?;
-            let res = if compression == 1 { self.rle_counts(rows) } else { Ok(()) };
-            self.version = saved;
-            res?;
+            if compression == 1 {
+                self.rle_counts(rows, long_counts || self.version.is_psb())?;
+            }
             self.rest()
         }
 
@@ -733,13 +751,7 @@ pub mod transcode {
                     self.out.extend_from_slice(pad_bytes);
                 }
                 // Little-endian in, big-endian model: keep the bytes as they are, marked.
-                Ok(false) if self.from.is_little() => {
-                    let marker: &[u8; 4] = if &sig == b"8B64" { b"46B8" } else { b"MIB8" };
-                    self.out[sig_at..sig_at + 4].copy_from_slice(marker);
-                    self.patch_len(len_at, long, data.len() as u64)?;
-                    self.out.extend_from_slice(data);
-                    self.out.extend_from_slice(pad_bytes);
-                }
+                Ok(false) if self.from.is_little() => self.keep_as_stored(sig_at, len_at, long, &sig, data, pad_bytes)?,
                 Ok(false) => {
                     self.out.truncate(before);
                     self.warnings.push(format!(
@@ -750,11 +762,7 @@ pub mod transcode {
                 }
                 Err(e) if self.same_order() => return Err(PsdError::invalid(format!("{} block: {e}", String::from_utf8_lossy(&key)))),
                 Err(e) if self.from.is_little() => {
-                    let marker: &[u8; 4] = if &sig == b"8B64" { b"46B8" } else { b"MIB8" };
-                    self.out[sig_at..sig_at + 4].copy_from_slice(marker);
-                    self.patch_len(len_at, long, data.len() as u64)?;
-                    self.out.extend_from_slice(data);
-                    self.out.extend_from_slice(pad_bytes);
+                    self.keep_as_stored(sig_at, len_at, long, &sig, data, pad_bytes)?;
                     self.warnings.push(format!(
                         "{} block ({} bytes) kept as stored, in little-endian layout: {e}",
                         String::from_utf8_lossy(&key),
@@ -766,6 +774,22 @@ pub mod transcode {
                     self.warnings.push(format!("{} block ({} bytes) dropped: {e}", String::from_utf8_lossy(&key), data.len()));
                 }
             }
+            Ok(())
+        }
+
+        /// Writes a block of little-endian data whose layout is unknown as it was stored: its
+        /// signature (already written at `sig_at`, canonical) becomes the `MIB8` / `46B8` marker,
+        /// its length field (a placeholder at `len_at`) is patched, then the data and padding.
+        fn keep_as_stored(&mut self, sig_at: usize, len_at: usize, long: bool, sig: &[u8; 4], data: &[u8], pad: &[u8]) -> Result<()> {
+            let marker: &[u8; 4] = if sig == b"8B64" { b"46B8" } else { b"MIB8" };
+            let slot = sig_at
+                .checked_add(4)
+                .and_then(|end| self.out.get_mut(sig_at..end))
+                .ok_or_else(|| PsdError::invalid("a block signature to mark is missing from the output"))?;
+            slot.copy_from_slice(marker);
+            self.patch_len(len_at, long, data.len() as u64)?;
+            self.out.extend_from_slice(data);
+            self.out.extend_from_slice(pad);
             Ok(())
         }
 
@@ -1396,11 +1420,8 @@ pub mod transcode {
                         c.u16()?;
                         let comp = c.u8()?;
                         if comp == 1 {
-                            let saved = c.version;
-                            c.version = Version::Psd;
-                            let res = c.rle_counts(height(ct, cb));
-                            c.version = saved;
-                            res?;
+                            // A pattern's counts are 2 bytes whatever the file's version.
+                            c.rle_counts(height(ct, cb), false)?;
                         }
                         Ok(())
                     })?;
@@ -1858,6 +1879,31 @@ pub mod transcode {
             assert_eq!(t.remaining(), 0);
         }
 
+        /// A length field that is not in the output is an error, not a zero length reported as
+        /// success; one that is there is written in the target order and width.
+        #[test]
+        fn patching_a_missing_length_field_is_an_error() {
+            for (long, width) in [(false, 4usize), (true, 8)] {
+                for to in [ByteOrder::Big, ByteOrder::Little] {
+                    let mut t = Tx::new(&[], Version::Psd, ByteOrder::Big, to);
+                    t.out.extend(std::iter::repeat_n(0xee, width - 1));
+                    assert!(t.patch_len(0, long, 5).is_err(), "one byte short ({width})");
+                    assert!(t.patch_len(1, long, 5).is_err());
+                    assert!(t.patch_len(usize::MAX, long, 5).is_err(), "no overflow");
+                    t.out.push(0xee);
+                    t.patch_len(0, long, 5).unwrap();
+                    let mut expected = vec![0u8; width];
+                    expected[if to.is_little() { 0 } else { width - 1 }] = 5;
+                    assert_eq!(t.out, expected);
+                    assert!(t.patch_len(1, long, 5).is_err(), "the field must fit entirely");
+                }
+            }
+            let mut t = Tx::new(&[], Version::Psd, ByteOrder::Big, ByteOrder::Big);
+            t.out.extend([0; 4]);
+            assert!(t.patch_len(0, false, u64::from(u32::MAX)).is_ok());
+            assert!(matches!(t.patch_len(0, false, u64::from(u32::MAX) + 1), Err(PsdError::LimitExceeded(_))));
+        }
+
         // ---- layer info ----
 
         /// A tagged block (PSD lengths), padded to 4.
@@ -2059,7 +2105,11 @@ mod tests {
     use crate::header::ColorMode;
     use crate::testgen;
 
-    /// Keys the generator plants that the transcoder (rightly) does not know.
+    /// Keys the generator plants that the comparisons leave out. `zOdd` and `zNop` have an
+    /// unknown layout: the little-endian path drops them with a warning. `Txt2` is converted
+    /// (its text-engine data has no byte order and is copied as it is) but is left out too, so
+    /// a regression in its handling is pinned on its own by
+    /// `text_engine_data_is_copied_as_it_is`.
     const UNKNOWN: [&[u8; 4]; 3] = [b"zOdd", b"zNop", b"Txt2"];
 
     /// `d` without the blocks a little-endian round trip drops, and without the layer-info
@@ -2235,6 +2285,96 @@ mod tests {
         let (_, little) = block_rt(*b"SoCo", VersionedDescriptor::new(desc).to_bytes());
         assert!(little.windows(4).any(|w| w == [4, 3, 2, 1]), "the identifier is swapped");
         assert!(little.windows(4).any(|w| w == [8, 7, 6, 5]), "the index is swapped");
+    }
+
+    #[test]
+    fn text_engine_data_is_copied_as_it_is() {
+        let data = vec![0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let (big, little) = block_rt(*b"Txt2", data.clone());
+        assert_eq!(&big[48..48 + data.len()], &data[..]);
+        assert_eq!(&little[48..48 + data.len()], &data[..], "no byte of it is swapped");
+    }
+
+    /// A block whose data does not end on a multiple of 4, followed by bytes that are not a
+    /// block: they used to take only one of the three padding bytes, leave the rest in
+    /// `trailing` and write it again, so the data grew on every parse and write.
+    #[test]
+    fn opaque_trailing_bytes_after_a_block_do_not_grow_the_data() {
+        for order in [ByteOrder::Big, ByteOrder::Little] {
+            for data_len in 1..=8usize {
+                for trailing_len in [4usize, 7, 13] {
+                    let d = ImageSourceData {
+                        global_blocks: vec![TaggedBlock::new(*b"FMsk", (1..=data_len as u8).map(|b| b * 2).collect())],
+                        trailing: (1..=trailing_len as u8).map(|b| 0xa0 + b).collect(),
+                        ..Default::default()
+                    };
+                    let (bytes, w) = d.to_bytes(order).unwrap();
+                    assert!(w.is_empty(), "{w:?}");
+                    let (back, w) = ImageSourceData::from_bytes(&bytes).unwrap();
+                    assert!(w.is_empty(), "{w:?}");
+                    let ctx = format!("{order:?}, data {data_len}, trailing {trailing_len}");
+                    assert_eq!(back.trailing, d.trailing, "{ctx}");
+                    assert_eq!(back.global_blocks, d.global_blocks, "{ctx}");
+                    assert_eq!(back.to_bytes(order).unwrap().0, bytes, "{ctx}: a second write changes the bytes");
+                }
+            }
+        }
+    }
+
+    /// Only the first layer-info block and the first `LMsk` are the model's; a second of either
+    /// is kept as a global block and reported, not dropped or reordered silently.
+    #[test]
+    fn a_duplicate_layer_info_or_mask_block_is_reported() {
+        let mut d = sample_layers();
+        d.global_layer_mask = Some(GlobalLayerMask { data: vec![0; 14] });
+        d.global_blocks.push(TaggedBlock::new(d.layer_info_key, vec![0, 0, 0, 0]));
+        let (bytes, _) = d.to_bytes(ByteOrder::Big).unwrap();
+        let (back, w) = ImageSourceData::from_bytes(&bytes).unwrap();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("more than one layer-info block"), "{}", w[0]);
+        assert_eq!(
+            back.layer_info,
+            d.layer_info.as_ref().map(|i| LayerInfo { padding: back.layer_info.as_ref().and_then(|b| b.padding.clone()), ..i.clone() })
+        );
+        assert!(back.global_blocks.iter().any(|b| b.key == d.layer_info_key), "the second one stays");
+        d.global_blocks.push(TaggedBlock::new(*b"LMsk", vec![0; 14]));
+        let (bytes, _) = d.to_bytes(ByteOrder::Big).unwrap();
+        let (_, w) = ImageSourceData::from_bytes(&bytes).unwrap();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[1].starts_with("more than one LMsk block"), "{}", w[1]);
+        // Without a duplicate there is nothing to say.
+        let (bytes, _) = sample_layers().to_bytes(ByteOrder::Big).unwrap();
+        assert!(ImageSourceData::from_bytes(&bytes).unwrap().1.is_empty());
+    }
+
+    /// A layer-info block that cannot be converted is kept as stored (little-endian) with a
+    /// warning. It must not then be parsed as if it were big-endian, which failed the whole tag
+    /// and lost every other block with it.
+    #[test]
+    fn an_unconvertible_little_endian_layer_info_is_kept_not_parsed() {
+        let d = sample_layers();
+        let (mut little, _) = d.to_bytes(ByteOrder::Little).unwrap();
+        // The first layer record's blend-mode signature (`8BIM`, reversed) is the second marker.
+        let at = little.windows(4).enumerate().filter(|(_, w)| *w == b"MIB8").nth(1).unwrap().0;
+        little[at..at + 4].copy_from_slice(b"XXXX");
+        let (back, w) = ImageSourceData::from_bytes(&little).unwrap();
+        assert_eq!(w.iter().filter(|w| w.starts_with("Layr block") && w.contains("kept as stored")).count(), 1, "{w:?}");
+        assert!(back.layer_info.is_none());
+        let kept = back.global_blocks.iter().find(|b| &b.key == b"Layr").expect("the layer info is kept");
+        assert!(kept.is_foreign_order());
+        // The blocks after it were converted and are still there, and a little-endian write
+        // restores the layer info exactly as it was stored.
+        assert!(back.global_blocks.iter().any(|b| &b.key == b"Patt"));
+        assert!(back.global_blocks.iter().any(|b| &b.key == b"FMsk"));
+        // A little-endian write puts the mask before the kept block, so the bytes are not the
+        // original's, but the model they parse back to is the same, with the layer info's
+        // stored bytes unchanged.
+        let (again, w) = back.to_bytes(ByteOrder::Little).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        let (back_again, w) = ImageSourceData::from_bytes(&again).unwrap();
+        assert_eq!(w.len(), 1, "the block still cannot be converted: {w:?}");
+        assert_eq!(back_again.global_blocks, back.global_blocks);
+        assert_eq!(back_again.global_layer_mask, back.global_layer_mask);
     }
 
     #[test]
