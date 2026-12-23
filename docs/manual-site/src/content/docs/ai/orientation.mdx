@@ -24,6 +24,7 @@ Auto orient puts a small classifier (a few thousand numbers) on top of the CLIP 
 
 1. Open a library whose photos all stand the right way up (at least 10 photos; several hundred photos or more works best).
 2. Open **Settings ▸ AI Models** and click **Fit from Open Library** under **Orientation classifier**. Fitting runs in the background with a **"Fitting the orientation classifier"** progress row in the activity stack (its **✕** cancels it). Each photo is rendered, turned four ways and looked at; one photo in five is held out to measure the result and choose how sure an answer must be. Only the numbers are kept, never the photos.
+   If no confidence level is right 98% of the time on the held-out photos, the fit stops with a message that gives the best accuracy it reached, and nothing is saved: fit on photos that all stand the right way up, or on more of them.
 3. Once finished, the classifier is saved next to the models (`orientation-clip-vit-b32-laion2b.json`) and Auto orient uses it right away. **Settings ▸ AI Models** shows its status, photo count, accuracy, fit date and path, with buttons to **Re-fit from Open Library** or **Clear…** the fitted weights.
 
 You can also fit from the command line or a script: `chromaforge-cli run --library <path> ml.orientation.fit '{}'`. `ml.orientation.status` shows which classifier is in use and how accurate it measured, and `ml.orientation.clear` removes the fitted file.
