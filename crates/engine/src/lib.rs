@@ -124,6 +124,9 @@ mod lightroom_print;
 pub mod lightroom_publish;
 mod lightroom_smart;
 mod lightroom_sqlite;
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "the import command calls it once the streamed import has albums and a command"))]
+mod lightroom_stream;
 pub mod linear_dng;
 pub mod link;
 pub mod logging;
@@ -752,7 +755,7 @@ pub struct Session {
     /// applied by the import and by Add to My Photos, never to the browse view ([`Session::browse_profile`]).
     pub import_profile_choice: profile_bodies::ImportProfile,
     /// Serial numbers read from raws catalogued without one ([`profile_bodies::FileSerials`]).
-    pub(crate) file_serials: profile_bodies::FileSerials,
+    pub(crate) file_serials: std::sync::Arc<profile_bodies::FileSerials>,
     /// Browsed photos as they render with their body's camera profile ([`Session::rendered_photo`]).
     pub(crate) browse_renders: profile_bodies::BrowseRenders,
     /// The app-wide store of presets, profiles and habits shared by every library (`None`: each

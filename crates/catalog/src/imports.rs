@@ -411,6 +411,28 @@ pub enum ExceptionKind {
     SetNotCreated,
     /// A print layout that an existing album did not get.
     LayoutNotAdded,
+    /// A photo left out: the source's own record of its file or folder is missing or incomplete.
+    RecordIncomplete,
+    /// A photo left out: its path must not be opened (it is on another computer or a device, or is no plain file name).
+    PathRefused,
+    /// The metadata packet the source keeps of a photo could not be read, or not whole.
+    PacketUnreadable,
+    /// A photo's develop settings could not be read or applied: it is imported without them.
+    SettingsUnreadable,
+    /// History steps that could not be read or applied.
+    HistoryStepsLeftOut,
+    /// The oldest History steps, past the limit.
+    HistoryTrimmed,
+    /// Snapshots that could not be read or applied.
+    SnapshotsLeftOut,
+    /// The source's capture time is not a date: the photo is imported without it.
+    CaptureTimeInvalid,
+    /// The library's own capture time is not a date and stays: the source's was not applied.
+    LibraryCaptureTimeKept,
+    /// The source has no edit time that can be read.
+    EditTimeMissing,
+    /// A develop setting with no counterpart here (counted by its name, never a line).
+    SettingUnsupported,
 }
 
 /// One record that an import left out or changed.

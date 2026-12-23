@@ -15,7 +15,7 @@ use super::*;
 use crate::Session;
 
 /// Step until the run is over (the maker never says "not yet" here unless a test makes it).
-pub(super) fn finish(s: &mut Session, run: &mut Run, synth: &mut Synth) -> Ended {
+pub(super) fn finish(s: &mut Session, run: &mut Run, synth: &mut dyn UnitSource) -> Ended {
     for _ in 0..100_000 {
         if let Step::Ended(e) = run.step(s, TurnHost::Frame, synth) {
             return e;
@@ -343,6 +343,7 @@ mod exceptions;
 mod forget;
 mod held;
 mod interrupted;
+mod lightroom;
 mod outcomes;
 mod over_counts;
 mod over_interrupted;
