@@ -4,10 +4,9 @@
 //! check, the device-and-inode re-check after the open, the `max + 1` read): it only words its errors as this crate's
 //! [`Error::Model`]. A link is followed (a model folder may be a Hugging Face cache, whose files are links).
 
-use std::fs::File;
 use std::path::Path;
 
-use lcc_readcap::{Follow, ReadError};
+use lcc_readcap::ReadError;
 
 use crate::{Error, Result};
 
@@ -20,9 +19,11 @@ fn model_error(path: &Path, max: Option<u64>, e: ReadError) -> Error {
     Error::Model(format!("{}: {what}", path.display()))
 }
 
-/// Opens `path` for reading if it is a regular file: a named pipe or device would block or never end.
-pub(crate) fn open(path: &Path) -> Result<(File, u64)> {
-    lcc_readcap::open_read(path, Follow::Links).map_err(|e| model_error(path, None, e))
+/// Opens `path` for reading if it is a regular file: a named pipe or device would block or never end. (Only the checkpoint
+/// reader, which is not in the web build, opens a file this way.)
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open(path: &Path) -> Result<(std::fs::File, u64)> {
+    lcc_readcap::open_read(path, lcc_readcap::Follow::Links).map_err(|e| model_error(path, None, e))
 }
 
 /// The bytes of the regular file `path`, refusing one longer than `max` (also if it grows while being read).
