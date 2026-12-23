@@ -1411,7 +1411,12 @@ pub mod transcode {
 
         /// `FEid` / `FXid`: version, u64 length, items with per-channel planes (4-byte RLE counts).
         fn filter_effects(&mut self) -> Result<()> {
-            self.u32()?;
+            // The versions `FilterEffects::parse` accepts: another one may lay its fields out
+            // differently.
+            let version = self.u32()?;
+            if !(1..=3).contains(&version) {
+                return Err(PsdError::invalid(format!("filter effects version {version}")));
+            }
             self.sized_region(true, |t| {
                 while !t.r.is_empty() {
                     t.pascal(1)?;
@@ -1427,7 +1432,7 @@ pub mod transcode {
                         if max > crate::filter_effects::MAX_SLOTS {
                             return Err(PsdError::LimitExceeded("filter effects: too many channels"));
                         }
-                        for _ in 0..max + 2 {
+                        for _ in 0..max.saturating_add(2) {
                             if it.u32()? != 0 {
                                 it.effects_plane(rect_h)?;
                             }
@@ -1641,12 +1646,16 @@ pub mod transcode {
 
         /// Runs `ours` on `data` (same byte order in and out) next to `real`, and checks that
         /// they agree. Returns whether both accepted.
-        fn agree(what: &str, data: &[u8], real: Result<usize>, ours: impl FnOnce(&mut Tx<'_>) -> Result<()>) -> bool {
+        ///
+        /// `real` is the bytes the reader consumed, when it reports that.
+        fn agree(what: &str, data: &[u8], real: Result<Option<usize>>, ours: impl FnOnce(&mut Tx<'_>) -> Result<()>) -> bool {
             let mut t = Tx::new(data, Version::Psd, ByteOrder::Big, ByteOrder::Big);
             let ours = ours(&mut t).map(|()| t.r.pos());
             match (&real, &ours) {
                 (Ok(a), Ok(b)) => {
-                    assert_eq!(a, b, "{what}: the readers consumed different lengths");
+                    if let Some(a) = a {
+                        assert_eq!(a, b, "{what}: the readers consumed different lengths");
+                    }
                     assert_eq!(t.out, data[..*b], "{what}: a same-order transcode must copy its input");
                     true
                 }
@@ -1659,7 +1668,7 @@ pub mod transcode {
         }
 
         fn descriptor_agrees(what: &str, data: &[u8]) -> bool {
-            agree(what, data, VersionedDescriptor::parse_prefix(data).map(|(_, n)| n), |t| t.versioned_descriptor())
+            agree(what, data, VersionedDescriptor::parse_prefix(data).map(|(_, n)| Some(n)), |t| t.versioned_descriptor())
         }
 
         fn bytes(d: Descriptor) -> Vec<u8> {
@@ -1823,6 +1832,18 @@ pub mod transcode {
             for m in lists + 1..=lists + 40 {
                 assert!(!descriptor_agrees(&format!("lists {m}"), &bytes(nested_lists(m))));
             }
+            // An empty descriptor at the end of `m` lists sits at depth m + 2 (odd depths happen
+            // here), so the descriptor's own check is what refuses the first one past the limit.
+            let in_lists = |m: usize| {
+                let mut v = Value::Descriptor(Descriptor::new("innr"));
+                for _ in 0..m {
+                    v = Value::List(vec![v]);
+                }
+                Descriptor::new("null").with("list", v)
+            };
+            let in_lists_max = deepest(&in_lists, 90);
+            assert_eq!(in_lists_max, MAX_DEPTH - 2);
+            assert!(!descriptor_agrees("a descriptor at depth 65", &bytes(in_lists(MAX_DEPTH - 1))));
         }
 
         /// The depth is a parameter now: a failed probe cannot leave it raised, so the second
@@ -1835,6 +1856,196 @@ pub mod transcode {
             let mut t = Tx::new(&data, Version::Psd, ByteOrder::Big, ByteOrder::Little);
             assert!(t.descriptor_shaped(), "the descriptor at the limit must be recognised after the version prefix");
             assert_eq!(t.remaining(), 0);
+        }
+
+        // ---- layer info ----
+
+        /// A tagged block (PSD lengths), padded to 4.
+        fn block(key: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut v = b"8BIM".to_vec();
+            v.extend_from_slice(key);
+            v.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            v.extend_from_slice(data);
+            v.resize(v.len().next_multiple_of(4), 0);
+            v
+        }
+
+        /// A layer-info body holding one empty layer with `nch` channels (each of length 0) and
+        /// `blocks` as its additional tagged blocks.
+        fn layer_info_body(nch: u16, blocks: &[u8]) -> Vec<u8> {
+            let mut v = 1i16.to_be_bytes().to_vec();
+            v.extend_from_slice(&[0; 16]); // rect
+            v.extend_from_slice(&nch.to_be_bytes());
+            for id in 0..nch {
+                v.extend_from_slice(&id.to_be_bytes());
+                v.extend_from_slice(&0u32.to_be_bytes());
+            }
+            v.extend_from_slice(b"8BIMnorm");
+            v.extend_from_slice(&[255, 0, 0, 0]);
+            let mut extra = vec![0; 8]; // no mask, no blending ranges
+            extra.extend_from_slice(&[0; 4]); // empty layer name, padded to 4
+            extra.extend_from_slice(blocks);
+            v.extend_from_slice(&(extra.len() as u32).to_be_bytes());
+            v.extend_from_slice(&extra);
+            v
+        }
+
+        fn layer_info_agrees(what: &str, data: &[u8]) -> bool {
+            agree(what, data, LayerInfo::read_body(data, Version::Psd).map(|_| Some(data.len())), |t| t.layer_info())
+        }
+
+        /// The channel cap is the one in `layer.rs` (`MAX_LAYER_CHANNELS`), on the right side
+        /// of the boundary in both readers: at it is accepted, one above is a limit error.
+        #[test]
+        fn the_channel_count_cap_is_the_same_and_pinned() {
+            let cap = usize::from(crate::layer::MAX_LAYER_CHANNELS);
+            for nch in [0, 1, cap - 1, cap] {
+                assert!(layer_info_agrees(&format!("{nch} channels"), &layer_info_body(nch as u16, &[])), "{nch} channels must be accepted");
+            }
+            for nch in [cap + 1, cap + 2, 1000, usize::from(u16::MAX)] {
+                let data = layer_info_body(nch as u16, &[]);
+                assert!(!layer_info_agrees(&format!("{nch} channels"), &data), "{nch} channels must be refused");
+                let err = LayerInfo::read_body(&data, Version::Psd).unwrap_err();
+                assert!(matches!(err, PsdError::LimitExceeded(_)), "{err}");
+                let mut t = Tx::new(&data, Version::Psd, ByteOrder::Big, ByteOrder::Big);
+                assert!(matches!(t.layer_info(), Err(PsdError::LimitExceeded("too many channels in layer"))));
+            }
+        }
+
+        /// A layer count that claims more records than the data can hold is refused up front.
+        #[test]
+        fn a_layer_count_larger_than_the_data_is_refused_alike() {
+            for count in [i16::MAX, i16::MIN, 2, -2] {
+                let mut data = layer_info_body(0, &[]);
+                data[..2].copy_from_slice(&count.to_be_bytes());
+                assert!(!layer_info_agrees(&format!("count {count}"), &data), "count {count}");
+            }
+        }
+
+        /// A generated layered file: every truncation of its layer info is judged alike.
+        #[test]
+        fn every_truncation_of_a_real_layer_info_is_judged_alike() {
+            for depth in [8, 16] {
+                let file = crate::testgen::layered(Version::Psd, crate::header::ColorMode::Rgb, depth, crate::compression::Compression::Rle);
+                let mut body = Vec::new();
+                file.layer_info.as_ref().unwrap().write_unpadded(&mut body, Version::Psd).unwrap();
+                assert!(layer_info_agrees("whole", &body));
+                for cut in 0..body.len() {
+                    // The cuts that land in trailing blocks (which both readers keep as opaque
+                    // bytes) are accepted by both; every other cut is refused by both.
+                    layer_info_agrees(&format!("depth {depth}, cut at {cut} of {}", body.len()), &body[..cut]);
+                }
+                for at in (0..body.len()).step_by(3) {
+                    let mut flipped = body.clone();
+                    flipped[at] ^= 0xff;
+                    // A flipped byte may leave a structure valid (a sample byte) or not.
+                    let real = LayerInfo::read_body(&flipped, Version::Psd).is_ok();
+                    let mut t = Tx::new(&flipped, Version::Psd, ByteOrder::Big, ByteOrder::Big);
+                    let ours = t.layer_info().is_ok();
+                    // The transcoder also needs the layout of the layer's mask and blocks to
+                    // convert them, so it may refuse what the reader (which keeps those as
+                    // opaque bytes) accepts; it must never accept what the reader refuses.
+                    assert!(!ours || real, "depth {depth}, byte {at} flipped: the transcoder accepted what the reader refuses");
+                }
+            }
+        }
+
+        // ---- tagged-block nesting ----
+
+        /// `levels` layer-info blocks, each inside the one before (a layer's additional blocks
+        /// hold the next), as a run of tagged blocks.
+        fn nested_layer_blocks(levels: usize) -> Vec<u8> {
+            let mut body = layer_info_body(0, &[]);
+            for _ in 1..levels {
+                body = layer_info_body(0, &block(b"Layr", &body));
+            }
+            block(b"Layr", &body)
+        }
+
+        /// The nesting cap of the transcoder (`MAX_DEPTH` tagged blocks inside tagged blocks).
+        /// `layer.rs` keeps nested blocks as opaque bytes, so only the transcoder walks them, and
+        /// only its own cap stops a crafted file from recursing without bound.
+        #[test]
+        fn the_tagged_block_nesting_cap_is_pinned_at_its_boundary() {
+            let (ok, too_deep) = (MAX_DEPTH, MAX_DEPTH + 1);
+            for to in [ByteOrder::Big, ByteOrder::Little] {
+                let data = nested_layer_blocks(ok);
+                let (out, warnings) = transcode_blocks(&data, Version::Psd, ByteOrder::Big, to).unwrap();
+                assert!(warnings.is_empty(), "{ok} levels, to {to:?}: {warnings:?}");
+                assert_eq!(out.len(), data.len());
+                if to == ByteOrder::Big {
+                    assert_eq!(out, data, "a same-order transcode is the identity");
+                }
+            }
+            // One level deeper: a same-order walk refuses the block, a walk into the other order
+            // drops the innermost block with a warning and keeps the rest.
+            let data = nested_layer_blocks(too_deep);
+            let err = transcode_blocks(&data, Version::Psd, ByteOrder::Big, ByteOrder::Big).unwrap_err();
+            assert!(err.to_string().contains("tagged block nesting too deep"), "{err}");
+            let (_, warnings) = transcode_blocks(&data, Version::Psd, ByteOrder::Big, ByteOrder::Little).unwrap();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].starts_with("Layr block") && warnings[0].contains("tagged block nesting too deep"), "{}", warnings[0]);
+            // Far deeper still: an error or a warning, never unbounded recursion.
+            let data = nested_layer_blocks(5000);
+            assert!(transcode_blocks(&data, Version::Psd, ByteOrder::Big, ByteOrder::Big).is_err());
+            let (_, warnings) = transcode_blocks(&data, Version::Psd, ByteOrder::Big, ByteOrder::Little).unwrap();
+            assert_eq!(warnings.len(), 1);
+        }
+
+        // ---- filter effects ----
+
+        /// A `FEid` body with one item whose `max` channel count is as given, followed by the
+        /// `slots` empty slots that count promises (the item id has 3 characters, so the
+        /// section needs no padding).
+        fn filter_effects_body(version: u32, max: u32, slots: u32) -> Vec<u8> {
+            let mut item = vec![0; 16]; // rect
+            item.extend_from_slice(&8u32.to_be_bytes()); // depth
+            item.extend_from_slice(&max.to_be_bytes());
+            item.extend(std::iter::repeat_n(0u8, 4 * slots as usize));
+            let mut section = vec![3, b'x', b'x', b'x'];
+            section.extend_from_slice(&1u32.to_be_bytes()); // item version
+            section.extend_from_slice(&(item.len() as u64).to_be_bytes());
+            section.extend_from_slice(&item);
+            let mut v = version.to_be_bytes().to_vec();
+            v.extend_from_slice(&(section.len() as u64).to_be_bytes());
+            v.extend_from_slice(&section);
+            v
+        }
+
+        fn filter_effects_agrees(what: &str, data: &[u8]) -> bool {
+            agree(what, data, crate::filter_effects::FilterEffects::parse(data).map(|_| None), |t| t.filter_effects())
+        }
+
+        /// The slot cap is the one in `filter_effects.rs` (`MAX_SLOTS`): at it accepted, above it
+        /// a limit error in both readers, however large the count (the loop bound `max + 2`
+        /// would overflow a `u32` for the largest ones).
+        #[test]
+        fn the_filter_effects_slot_cap_is_the_same_and_pinned() {
+            let cap = crate::filter_effects::MAX_SLOTS;
+            for max in [0, 1, cap - 1, cap] {
+                assert!(filter_effects_agrees(&format!("max {max}"), &filter_effects_body(1, max, max + 2)), "max {max} must be accepted");
+            }
+            for max in [cap + 1, cap + 2, 1000, u32::MAX - 4, u32::MAX - 2, u32::MAX - 1, u32::MAX] {
+                let data = filter_effects_body(1, max, 0);
+                assert!(!filter_effects_agrees(&format!("max {max}"), &data), "max {max} must be refused");
+                assert!(matches!(crate::filter_effects::FilterEffects::parse(&data), Err(PsdError::LimitExceeded(_))), "max {max}");
+                let mut t = Tx::new(&data, Version::Psd, ByteOrder::Big, ByteOrder::Big);
+                assert!(matches!(t.filter_effects(), Err(PsdError::LimitExceeded("filter effects: too many channels"))), "max {max}");
+            }
+        }
+
+        /// A slot count the data cannot satisfy (within the cap) is a truncation error in both.
+        #[test]
+        fn filter_effects_with_missing_slots_and_bad_versions_are_judged_alike() {
+            assert!(!filter_effects_agrees("missing slots", &filter_effects_body(1, 3, 2)));
+            for version in [0, 1, 2, 3, 4, 5, u32::MAX] {
+                let accepted = filter_effects_agrees(&format!("version {version}"), &filter_effects_body(version, 1, 3));
+                assert_eq!(accepted, (1..=3).contains(&version), "version {version}");
+            }
+            let data = filter_effects_body(1, 2, 4);
+            for cut in 0..data.len() {
+                assert!(!filter_effects_agrees(&format!("cut at {cut}"), &data[..cut]), "cut at {cut}");
+            }
         }
     }
 }
