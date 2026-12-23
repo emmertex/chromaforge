@@ -529,11 +529,13 @@ impl Client {
         if let Some(x) = up.sidecar {
             form = form.bytes("sidecarData", &format!("{}.xmp", up.file_name), "application/xml", x.to_vec());
         }
+        // (a UTC date-time whatever the caller gave: Immich 4 refuses one without a zone)
+        let created = crate::dates::upload_time(up.created);
         form = form
             .text("deviceAssetId", up.device_asset_id)
             .text("deviceId", up.device_id)
-            .text("fileCreatedAt", up.created)
-            .text("fileModifiedAt", up.created)
+            .text("fileCreatedAt", &created)
+            .text("fileModifiedAt", &created)
             .text("filename", up.file_name)
             .text("isFavorite", if up.favorite { "true" } else { "false" });
         #[derive(serde::Deserialize)]
