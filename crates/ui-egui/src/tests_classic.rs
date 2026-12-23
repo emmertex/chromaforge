@@ -423,9 +423,9 @@ fn folded_book_section_survives_a_restart() {
     let mut h = demo();
     run(&mut h, "module.book", json!({}));
     h.settle(SETTLE);
-    click(&mut h, "book:panel:Page Templates");
+    click(&mut h, "classicPanel:bookTemplates");
     h.step();
-    assert_eq!(h.app.ui.section_open.get("book:Page Templates"), Some(&false));
+    assert!(!classic::is_open(&h.app, PanelId::BookTemplates));
     let mut saved = serde_json::to_value(&h.app.ui).unwrap();
     saved["sectionOpen"]["junk"] = json!(7);
     let saved: crate::UiState = serde_json::from_value(saved).unwrap();
@@ -436,10 +436,10 @@ fn folded_book_section_survives_a_restart() {
     let mut h = Headless::new(app, [1400.0, 1000.0], 1.0);
     h.settle(SETTLE);
     assert_eq!(h.app.ui.module, crate::module::ModuleId::Book);
-    assert_eq!(h.app.ui.section_open.get("book:Page Templates"), Some(&false), "still folded after the restart");
-    click(&mut h, "book:panel:Page Templates");
+    assert!(!classic::is_open(&h.app, PanelId::BookTemplates), "still folded after the restart");
+    click(&mut h, "classicPanel:bookTemplates");
     h.step();
-    assert_eq!(h.app.ui.section_open.get("book:Page Templates"), Some(&true), "and unfolds again");
+    assert!(classic::is_open(&h.app, PanelId::BookTemplates), "and unfolds again");
 }
 
 /// Issue #36: with a preset collection imported whole (thousands of presets), Quick Develop's

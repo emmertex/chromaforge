@@ -1678,6 +1678,9 @@ pub struct UiState {
     /// The library view the Library tab goes back to when the Import tab browsed a folder.
     #[serde(skip)]
     pub library_source: Option<lcc_engine::LibrarySource>,
+    /// The sources shown together with [`Self::library_source`] (its first), when there were several.
+    #[serde(skip)]
+    pub library_union: Vec<lcc_engine::UnionMember>,
     /// The view showed a browsed folder last frame ([`crate::import_tab::keep_in_step`]).
     #[serde(skip)]
     pub import_was_browsing: bool,
@@ -2534,8 +2537,12 @@ impl Dialog {
     }
     /// A fresh face-maintenance dialog scoped to the user's current selection, album, or folder when possible.
     pub fn face_maintenance(s: &lcc_engine::Session) -> Dialog {
+        // several sources shown: the view's photos (no one album or folder is the view)
+        let several = s.union().is_some();
         let scope = if !s.selected().is_empty() {
             "selected"
+        } else if several {
+            "visible"
         } else {
             match s.source {
                 lcc_engine::LibrarySource::Album(_) => "album",
@@ -2544,6 +2551,7 @@ impl Dialog {
             }
         };
         let (folders, album_ids) = match s.source {
+            _ if several => (String::new(), Vec::new()),
             lcc_engine::LibrarySource::Folder => (s.browse.as_ref().map(|b| b.path.clone()).unwrap_or_default(), Vec::new()),
             lcc_engine::LibrarySource::LibraryFolder => (s.library_folder.clone().unwrap_or_default(), Vec::new()),
             lcc_engine::LibrarySource::Album(album) => (String::new(), vec![album.0]),
@@ -3396,6 +3404,7 @@ impl Default for UiState {
             modern: crate::modern::ModernUi::default(),
             tab: Default::default(),
             library_source: None,
+            library_union: Vec::new(),
             import_was_browsing: false,
             import_develop: false,
             import_shelved_filter: false,

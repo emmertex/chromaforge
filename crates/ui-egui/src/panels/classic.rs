@@ -79,21 +79,11 @@ pub fn ordered(app: &LccApp, declared: &[PanelId]) -> Vec<PanelId> {
 
 /// The panels of one side in the user's order, hidden ones included.
 pub fn ordered_all(app: &LccApp, declared: &[PanelId]) -> Vec<PanelId> {
-    let mut out: Vec<PanelId> = app.ui.panel_order.iter().copied().filter(|p| declared.contains(p)).collect();
-    // one panel the saved order doesn't know is a panel added since it was saved: it goes where it is declared,
-    // before the declared panel after it (the Library's Histogram above Quick Develop). A shorter saved order (an
-    // agent's "this one first") keeps the rest after it, as declared.
-    let missing: Vec<(usize, PanelId)> = declared.iter().copied().enumerate().filter(|(_, p)| !out.contains(p)).collect();
-    if let [(i, p)] = missing[..] {
-        let at = declared.get(i + 1..).unwrap_or_default().iter().find_map(|q| out.iter().position(|o| o == q)).unwrap_or(out.len());
-        out.insert(at, p);
-    } else {
-        out.extend(missing.into_iter().map(|(_, p)| p));
-    }
-    out
+    crate::module::arrange(&app.ui.panel_order, declared)
 }
 
-/// The panel's title.
+/// The panel's title. (The new modules' titles go through `tr` here, which is what the i18n scan reads; the callers
+/// translate again, which leaves a translated title as it is.)
 pub fn title(p: PanelId) -> &'static str {
     match p {
         PanelId::Navigator => "Navigator",
@@ -122,6 +112,50 @@ pub fn title(p: PanelId) -> &'static str {
         PanelId::Info => "Info",
         PanelId::Profiles => "Browse Profiles",
         PanelId::Reset => "Reset",
+        PanelId::WebTemplates => crate::i18n::tr("Template Browser"),
+        PanelId::WebSite => crate::i18n::tr("Site Info"),
+        PanelId::WebPalette => crate::i18n::tr("Color Palette"),
+        PanelId::WebAppearance => crate::i18n::tr("Appearance"),
+        PanelId::WebImageInfo => crate::i18n::tr("Image Info"),
+        PanelId::WebOutput => crate::i18n::tr("Output Settings"),
+        PanelId::WebUpload => crate::i18n::tr("Upload Settings"),
+        PanelId::WebShare => crate::i18n::tr("Share via Immich"),
+        PanelId::WebGalleries => crate::i18n::tr("Saved Galleries"),
+        PanelId::PrintTemplates => crate::i18n::tr("Template Browser"),
+        PanelId::PrintSaved => crate::i18n::tr("Saved Prints"),
+        PanelId::PrintGuides => crate::i18n::tr("Guides"),
+        PanelId::PrintStyle => crate::i18n::tr("Layout Style"),
+        PanelId::PrintImage => crate::i18n::tr("Image Settings"),
+        PanelId::PrintLayout => crate::i18n::tr("Layout"),
+        PanelId::PrintCells => crate::i18n::tr("Cells"),
+        PanelId::PrintMargins => crate::i18n::tr("Margins"),
+        PanelId::PrintPage => crate::i18n::tr("Page"),
+        PanelId::PrintJob => crate::i18n::tr("Print Job"),
+        PanelId::SlideTemplates => crate::i18n::tr("Template Browser"),
+        PanelId::SlideSaved => crate::i18n::tr("Saved Slideshows"),
+        PanelId::SlideOptions => crate::i18n::tr("Options"),
+        PanelId::SlideLayout => crate::i18n::tr("Layout"),
+        PanelId::SlideOverlays => crate::i18n::tr("Overlays"),
+        PanelId::SlideBackdrop => crate::i18n::tr("Backdrop"),
+        PanelId::SlideTitles => crate::i18n::tr("Titles"),
+        PanelId::SlidePlayback => crate::i18n::tr("Playback"),
+        PanelId::SlideMusic => crate::i18n::tr("Music"),
+        PanelId::BookTemplates => crate::i18n::tr("Page Templates"),
+        PanelId::BookSaved => crate::i18n::tr("Saved Books"),
+        PanelId::BookSettings => crate::i18n::tr("Book Settings"),
+        PanelId::BookAuto => crate::i18n::tr("Auto Layout"),
+        PanelId::BookPage => crate::i18n::tr("Page"),
+        PanelId::BookGuides => crate::i18n::tr("Guides"),
+        PanelId::BookCell => crate::i18n::tr("Cell"),
+        PanelId::BookText => crate::i18n::tr("Text"),
+        PanelId::BookType => crate::i18n::tr("Type"),
+        PanelId::BookBackground => crate::i18n::tr("Background"),
+        PanelId::MapStyle => crate::i18n::tr("Map Style"),
+        PanelId::MapMetadata => crate::i18n::tr("Metadata"),
+        PanelId::MapLocations => crate::i18n::tr("Saved Locations"),
+        PanelId::MapTrack => crate::i18n::tr("Tracklog"),
+        PanelId::MapGeocode => crate::i18n::tr("Reverse Geocoding"),
+        PanelId::MapResults => crate::i18n::tr("Search Results"),
         PanelId::Custom
         | PanelId::Light
         | PanelId::Primaries
@@ -242,10 +276,21 @@ pub(crate) fn drag_to_reorder(app: &mut LccApp, ui: &egui::Ui, p: PanelId, side:
         // the panel goes just before the header it was dropped on (or after the last one drawn); every other panel
         // of the side, drawn or not, keeps its place
         let order = move_before(&ordered_all(app, side), p, names.get(slot).copied(), names.last().copied());
-        // the other sides' panels keep their place in the saved order
-        let mut full: Vec<String> = order.iter().map(|q| q.key()).collect();
-        full.extend(app.ui.panel_order.iter().filter(|q| !side.contains(q)).map(|q| q.key()));
-        let _ = app.run("panel.order", json!({"order": full}));
+        let keys: Vec<String> = order.iter().map(|q| q.key()).collect();
+        match crate::module::group_of(side) {
+            Some(g) => {
+                // (a column of part of the group moves its own panels among the places they hold)
+                let whole = crate::module::fill_places(&ordered_all(app, g.members), &order);
+                let keys: Vec<String> = whole.iter().map(|q| q.key()).collect();
+                let _ = app.run("panel.order", json!({"order": keys, "group": g.name}));
+            }
+            None => {
+                // a list that is no group (none today): the other panels keep their place in the saved order
+                let mut full = keys;
+                full.extend(app.ui.panel_order.iter().filter(|q| !side.contains(q)).map(|q| q.key()));
+                let _ = app.run("panel.order", json!({"order": full}));
+            }
+        }
     }
 }
 
@@ -278,7 +323,8 @@ pub fn move_before(all: &[PanelId], p: PanelId, before: Option<PanelId>, last: O
 /// Window edge a side's panels sit on: a module's declared left column (Library/Develop/Map) is left, any other
 /// group right. Compared by content: a `const` slice has no guaranteed single address, so `std::ptr::eq` could miss.
 fn side_edge(side: &[PanelId]) -> crate::module::Edge {
-    let left = side == crate::module::LIBRARY_LEFT || side == crate::module::DEVELOP_LEFT || side == crate::module::MAP_LEFT;
+    // a column is on the left when its group says so (`<module>.left`); a list that is no group is a right one
+    let left = crate::module::group_of(side).is_some_and(|g| g.name.ends_with(".left"));
     if left { crate::module::Edge::Left } else { crate::module::Edge::Right }
 }
 
@@ -286,7 +332,8 @@ fn side_edge(side: &[PanelId]) -> crate::module::Edge {
 /// collapse all, and the side's hiding mode (manual, auto hide, auto hide & show).
 pub fn side_menu(app: &mut LccApp, resp: &egui::Response, side: &[PanelId]) {
     resp.context_menu(|ui| {
-        for q in side {
+        let drawn: Vec<PanelId> = side.iter().copied().filter(|q| crate::module::panel_applies(app, *q)).collect();
+        for q in &drawn {
             let mut shown = !app.ui.hidden_panels.contains(q);
             if ui.checkbox(&mut shown, crate::i18n::tr(title(*q))).changed() {
                 let _ = app.run("panel.show", json!({"panel": q.key(), "visible": shown}));
@@ -334,6 +381,42 @@ pub fn fold_and_hide_items(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId]
     if ui.radio(show, crate::i18n::tr("Auto Hide & Show")).clicked() {
         let _ = app.run("panel.autoShow", json!({"edge": edge, "on": true}));
     }
+}
+
+/// A column of panels a module places itself (Web, Print, Slideshow, Book and Map draw their own sides): the panels of
+/// `side` in the user's order, each under the shared header (fold, drag to reorder, the side's menu), in a scroll area
+/// that is `salt`'s. `applies` says whether a panel has anything to show now (a panel that doesn't is not drawn, and
+/// keeps its place); `body` draws one open panel. What a panel holds stays the module's.
+pub fn stack(
+    app: &mut LccApp,
+    ui: &mut egui::Ui,
+    side: &[PanelId],
+    salt: &str,
+    applies: impl Fn(&LccApp, PanelId) -> bool,
+    mut body: impl FnMut(&mut LccApp, &mut egui::Ui, PanelId),
+) {
+    egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for p in ordered(app, side) {
+            if !applies(app, p) {
+                continue;
+            }
+            let (_, open) = header(app, ui, p, side);
+            if !open {
+                continue;
+            }
+            // the new look insets a body by its margin; the classic look by 10 points, as the modules' own columns did
+            let (across, above, below) = match look::dense(ui) {
+                Some(s) => (s.grid.margin as i8, s.grid.step as i8, s.grid.step as i8),
+                None => (10, 4, 10),
+            };
+            egui::Frame::NONE.inner_margin(egui::Margin { left: across, right: across, top: above, bottom: below }).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                body(app, ui, p);
+            });
+        }
+        crate::widgets::follow_focus(ui);
+    });
 }
 
 /// A small disclosure triangle (down when `open`), painted.

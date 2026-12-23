@@ -77,7 +77,7 @@ use lcc_develop::DevelopSettings;
 pub use local::{DEFAULT_FORGET_DAYS, ForgetPlan, LocalRecords, folder_of};
 pub use lock::{LibraryLock, LockError, LockOwner};
 pub use model::*;
-pub use query::{DateGroup, Filter, MatchOp, Person, RatingOp, Sort, SortKey, Tally, date_groups_from, mix64, valid_month_day};
+pub use query::{DateGroup, Filter, MatchOp, Person, RatingOp, Sort, SortKey, SourceTerm, Tally, date_groups_from, mix64, valid_month_day};
 pub use remote::{PreviewEntry, RemoteIdentity, RemoteKey, RemoteTable, SyncState};
 pub use rules::{Match, Rule, RuleSet};
 use serde::{Deserialize, Serialize};
@@ -2212,6 +2212,8 @@ mod tests;
 mod tests_album_loops;
 #[cfg(test)]
 mod tests_album_order;
+#[cfg(test)]
+mod tests_any_of;
 #[cfg(test)]
 mod tests_background;
 #[cfg(test)]

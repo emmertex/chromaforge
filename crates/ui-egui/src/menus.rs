@@ -3157,10 +3157,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         }
         "dialog.cull" => {
             let (burst_gap, similarity) = app.ui.cull_burst.unwrap_or((10.0, 0.93));
-            let active_col = match app.session.source {
-                lcc_engine::LibrarySource::Album(id) => Some(id.0),
-                _ => None,
-            };
+            let active_col = lcc_engine::source_rules::collection_shown_alone(&app.session).map(|a| a.0);
             app.ui.dialog = Some(Dialog::Cull {
                 reject_below: 0.0,
                 pick_best: true,
@@ -4360,26 +4357,48 @@ pub fn menu_entries(app: &LccApp) -> Vec<MenuEntry> {
 /// says so; a collection set keeps them, quietly. True when the key was handled here, false
 /// outside albums (then it deletes the photos from the library). Photo ▸ Delete Photo still deletes from the library everywhere.
 pub fn delete_in_album(app: &mut LccApp, ctx: &egui::Context) -> bool {
-    let lcc_engine::LibrarySource::Album(aid) = app.session.source else { return false };
-    let Some(album) = app.session.catalog.album(aid) else { return false };
-    if album.is_smart() {
-        app.toast(ctx, crate::i18n::tr("Smart collections update automatically: change their rules, or use Photo ▸ Delete Photo"));
-        return true;
-    }
-    // a collection set holds no photos of its own: it shows its collections', so there is nothing to remove
-    if album.folder || app.session.selected().is_empty() {
-        return true;
-    }
-    match app.run("album.removePhotos", json!({"id": aid.0})) {
-        Ok(r) => {
-            let n = r.field("removed").as_u64().unwrap_or(0);
-            let name = r.field("album").as_str().unwrap_or_default().to_string();
-            let what = crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n);
-            app.toast(ctx, crate::i18n::tr_format!("Removed {what} from {name}", what = what, name = name));
+    use lcc_engine::source_rules::{Decision, SourceAction, decide};
+    // the sources shown decide (source_rules): outside collections the key deletes; in collections it takes the photos
+    // out of each of them; a smart collection, or a collection among other kinds of source, refuses and says why
+    match decide(&app.session, SourceAction::DeleteKey) {
+        Decision::Photos => false,
+        Decision::Nothing => true,
+        Decision::Refused(why) => {
+            let single_smart = app.session.union().is_none()
+                && matches!(app.session.source, lcc_engine::LibrarySource::Album(a) if app.session.catalog.album(a).is_some_and(|al| al.is_smart()));
+            if single_smart {
+                app.toast(ctx, crate::i18n::tr("Smart collections update automatically: change their rules, or use Photo ▸ Delete Photo"));
+            } else {
+                app.toast_error(ctx, why);
+            }
+            true
         }
-        Err(e) => app.toast_error(ctx, e),
+        Decision::Collections(albums) => {
+            if app.session.selected().is_empty() {
+                return true;
+            }
+            let params = match albums.as_slice() {
+                [one] if app.session.union().is_none() => json!({"id": one.0}),
+                _ => json!({}),
+            };
+            match app.run("album.removePhotos", params) {
+                Ok(r) => toast_removed(app, ctx, r.field("removed").as_u64().unwrap_or(0), r.field("album").as_str(), albums.len()),
+                Err(e) => app.toast_error(ctx, e),
+            }
+            true
+        }
     }
-    true
+}
+
+/// "Removed 2 photos from Alpha" (one collection, `album` its name) or "… from 3 collections" (several), after
+/// Remove from Collection by the Delete key or the grid's menu.
+pub(crate) fn toast_removed(app: &mut LccApp, ctx: &egui::Context, n: u64, album: Option<&str>, collections: usize) {
+    let what = crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n);
+    let name = match album {
+        Some(name) => name.to_string(),
+        None => crate::i18n::tr_format!("{n} collections", n = collections),
+    };
+    app.toast(ctx, crate::i18n::tr_format!("Removed {what} from {name}", what = what, name = name));
 }
 
 /// With Settings → General → "Confirm before deleting" on, open the confirmation dialog instead
@@ -4632,14 +4651,23 @@ fn edit_in_inner(app: &mut LccApp, ctx: &egui::Context, p: &Value, configured: S
         app.toast_error(ctx, crate::i18n::tr_format!("Couldn't open the editor: {e}", e = e));
         return Ok(r);
     }
-    match copies.as_slice() {
-        [(path, _)] => {
-            let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            app.toast(ctx, crate::i18n::tr_format!("{name} opened for editing; it is stacked with the original", name = name));
-        }
-        _ => app.toast(ctx, crate::i18n::tr_format!("{n} photos opened for editing; each is stacked with its original", n = copies.len())),
-    }
+    // what a render left out without failing goes on the same notice
+    let paths: Vec<&str> = copies.iter().map(|(path, _)| path.as_str()).collect();
+    app.toast(ctx, edit_external_notice(&paths, &lcc_engine::export_warnings::warnings_of(&r)));
     Ok(r)
+}
+
+/// The notice after Edit External opened `paths` (the copies it made) for editing, with what their renders left out
+/// without failing ([`crate::export_task::warnings_note`]).
+pub(crate) fn edit_external_notice(paths: &[&str], warnings: &[String]) -> String {
+    let note = crate::export_task::warnings_note(warnings);
+    match paths {
+        [path] => {
+            let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            crate::i18n::tr_format!("{name} opened for editing; it is stacked with the original", name = name) + &note
+        }
+        _ => crate::i18n::tr_format!("{n} photos opened for editing; each is stacked with its original", n = paths.len()) + &note,
+    }
 }
 
 /// Most originals one Open Original hands the editor (each starts it once).
@@ -4831,5 +4859,26 @@ mod unplaceable_note_tests {
         assert!(unplaceable_note(&json!({"unplaceable": 2})).contains('2'));
         assert!(unplaceable_note(&json!({"unplaceable": 0})).is_empty());
         assert!(unplaceable_note(&json!({})).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod edit_external_notice_tests {
+    use super::edit_external_notice;
+
+    /// What the copies' renders left out without failing is on the notice Edit External leaves when it opened the editor: for one
+    /// copy and for several, how many and the first.
+    #[test]
+    fn the_notice_of_edit_external_says_what_a_render_left_out() {
+        let said = |paths: &[&str], warnings: &[&str]| {
+            let warnings: Vec<String> = warnings.iter().map(|w| w.to_string()).collect();
+            edit_external_notice(paths, &warnings)
+        };
+        let clean_one = said(&["/p/shore-Edit.tif"], &[]);
+        assert!(clean_one.starts_with("shore-Edit.tif opened for editing") && !clean_one.contains("warning"), "{clean_one}");
+        assert_eq!(said(&["/p/shore-Edit.tif"], &["shore.jpg: cut"]), format!("{clean_one} · 1 warning: shore.jpg: cut"));
+        let clean_two = said(&["/p/a-Edit.tif", "/p/b-Edit.tif"], &[]);
+        assert!(clean_two.starts_with("2 photos opened for editing") && !clean_two.contains("warning"), "{clean_two}");
+        assert_eq!(said(&["/p/a-Edit.tif", "/p/b-Edit.tif"], &["a: cut", "b: cut"]), format!("{clean_two} · 2 warnings: a: cut"));
     }
 }
