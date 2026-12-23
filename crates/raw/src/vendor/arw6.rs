@@ -275,7 +275,7 @@ pub(crate) fn first_half_shift(tile: &[u8], g4: &StreamRef, width2: usize) -> Re
     let mut bits = Bits::new(bytes);
     let mut lines = 0usize;
     while lines < 8 && total.saturating_sub(bits.consumed_bits()) >= 8 {
-        vld_decode_line(&mut bits, total, width2)?;
+        vld_decode_line(&mut bits, width2)?;
         lines += 1;
     }
     // The stop rule is sound because a residual line costs at least 8 bits: an all-zero line of width w costs
@@ -360,8 +360,8 @@ fn decode_stream(tile: &[u8], st: &StreamRef, ntu: usize, w2: usize, layouts: &[
             let mut lines = Vec::with_capacity(line_count(st.group, rows));
             let n = line_count(st.group, rows);
             for _ in 0..n {
-                lines.push(vld_decode_line(&mut bits, total, width)?);
-                if bits.consumed_bits() > total {
+                lines.push(vld_decode_line(&mut bits, width)?);
+                if bits.overrun() {
                     return Err(corrupt("line runs past its half"));
                 }
             }
@@ -809,7 +809,7 @@ mod tests {
                 let bytes = &tile[half.start..half.start + half.len];
                 let mut bits = Bits::new(bytes);
                 for r in (8 * n as i32 - 6 + s as i32..8 * n as i32 + 2 + s as i32).filter(|&r| (0..24).contains(&r)) {
-                    let line = crate::llvc::vld_decode_line(&mut bits, bytes.len() * 8, 32).unwrap();
+                    let line = crate::llvc::vld_decode_line(&mut bits, 32).unwrap();
                     let want: Vec<i32> = spec.res.row(r as usize).unwrap().iter().map(|&v| quantize(v, 2)).collect();
                     assert_eq!(line, want, "s {s} half {n} row {r}");
                 }
@@ -826,7 +826,7 @@ mod tests {
         vld_encode_line(&vals, 100, &mut w);
         let bytes = w.finish();
         let mut b = Bits::new(&bytes);
-        assert_eq!(crate::llvc::vld_decode_line(&mut b, bytes.len() * 8, 100).unwrap(), vals);
+        assert_eq!(crate::llvc::vld_decode_line(&mut b, 100).unwrap(), vals);
     }
 
     #[test]

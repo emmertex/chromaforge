@@ -13,22 +13,22 @@ fn corrupt(why: &str) -> RawError {
     RawError::Corrupt(format!("ARW6 VLD: {why}"))
 }
 
-/// One bit, failing when the reader has run past the `source_bits` of its half.
+/// One bit, failing when the reader has run past the end of its half (the slice it reads: `Bits::overrun`).
 #[inline(always)]
-fn bit(bits: &mut Bits<'_>, source_bits: usize) -> Result<u32> {
+fn bit(bits: &mut Bits<'_>) -> Result<u32> {
     let b = bits.get(1);
-    if bits.consumed_bits() > source_bits {
+    if bits.overrun() {
         return Err(corrupt("past the end of its half"));
     }
     Ok(b)
 }
 
 /// Count zero bits up to and including the terminating 1 (the `0^n 1` codes), bounded by `MAX_DPT`.
-fn zeros_then_one(bits: &mut Bits<'_>, source_bits: usize) -> Result<u32> {
+fn zeros_then_one(bits: &mut Bits<'_>) -> Result<u32> {
     // the next MAX_DPT + 1 bits at once (more zeros than that is corrupt either way)
     let n = bits.peek(MAX_DPT + 1).leading_zeros() - (32 - (MAX_DPT + 1));
     bits.skip((n + 1).min(MAX_DPT + 1));
-    if bits.consumed_bits() > source_bits {
+    if bits.overrun() {
         return Err(corrupt("past the end of its half"));
     }
     if n > MAX_DPT {
@@ -42,10 +42,11 @@ fn zeros_then_one(bits: &mut Bits<'_>, source_bits: usize) -> Result<u32> {
 const PREALLOC_VALUES: usize = 1 << 16;
 
 /// Decode one coefficient line of `width.div_ceil(4)` sets (RDD 34 §6.3.6) and return exactly `width` values.
+/// `bits` reads one half's slice; reading past its end (the reader supplies zeros there) is `Corrupt`.
 ///
 /// A line wider than the crate's [`crate::MAX_SAMPLES`] (the most any image may have) is a `Limit` error, so the set
 /// arithmetic below cannot overflow; a line within it only grows its output as values are decoded.
-pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, source_bits: usize, width: usize) -> Result<Vec<i32>> {
+pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, width: usize) -> Result<Vec<i32>> {
     if width == 0 {
         return Ok(Vec::new()); // no sets: the state machine below would never terminate
     }
@@ -69,18 +70,18 @@ pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, source_bits: usize, width: us
         if dpt_v {
             match dpts {
                 0 => {
-                    if bit(bits, source_bits)? == 0 {
+                    if bit(bits)? == 0 {
                         // Sony deviation 1, oracle-verified in Phase 0: a zero code at DPT 0 is a zero set entering run mode.
                         if dpt == 0 {
                             dpts = 1;
                         }
-                    } else if bit(bits, source_bits)? == 0 {
+                    } else if bit(bits)? == 0 {
                         // "1 0 0^n 1": DPT up by n+1.
-                        dpt = dpt.saturating_add(zeros_then_one(bits, source_bits)? + 1);
+                        dpt = dpt.saturating_add(zeros_then_one(bits)? + 1);
                     } else {
                         // "1 1 0^n 1" (DPT down by n+1) or "1 1 0^(DPT-1)" (DPT to 0).
                         let mut n = 0;
-                        while n + 1 < dpt && bit(bits, source_bits)? == 0 {
+                        while n + 1 < dpt && bit(bits)? == 0 {
                             n += 1;
                         }
                         if n + 1 >= dpt {
@@ -92,9 +93,9 @@ pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, source_bits: usize, width: us
                     }
                 }
                 1 => {
-                    if bit(bits, source_bits)? == 1 {
+                    if bit(bits)? == 1 {
                         // "1 0^n 1": leave run mode at DPT n+1.
-                        dpt = zeros_then_one(bits, source_bits)? + 1;
+                        dpt = zeros_then_one(bits)? + 1;
                         dpts = 0;
                     } else {
                         // Run code of ceil(log2(Cnt+2)) bits (Figure 6.6).
@@ -103,7 +104,7 @@ pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, source_bits: usize, width: us
                             return Err(corrupt("line too wide"));
                         }
                         let mut m = 1;
-                        while m < lim && bit(bits, source_bits)? == 0 {
+                        while m < lim && bit(bits)? == 0 {
                             m += 1;
                         }
                         if m == lim {
@@ -112,7 +113,7 @@ pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, source_bits: usize, width: us
                         } else {
                             zr = 1;
                             for _ in 0..m {
-                                zr = (zr << 1) | bit(bits, source_bits)? as u64;
+                                zr = (zr << 1) | bit(bits)? as u64;
                             }
                         }
                         dpts = 2;
@@ -121,7 +122,7 @@ pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, source_bits: usize, width: us
                 _ => {
                     // Sony deviation 2, oracle-verified in Phase 0: the run ends at ZR == 1 (RDD 34 says 0).
                     if zr == 1 {
-                        dpt = zeros_then_one(bits, source_bits)? + 1;
+                        dpt = zeros_then_one(bits)? + 1;
                         dpts = 0;
                     }
                 }
@@ -134,7 +135,7 @@ pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, source_bits: usize, width: us
         if abs_v {
             for v in abs {
                 let v = v as i32;
-                out.push(if v != 0 && bit(bits, source_bits)? == 1 { -v } else { v });
+                out.push(if v != 0 && bit(bits)? == 1 { -v } else { v });
             }
         }
         if abs_e {
@@ -148,7 +149,7 @@ pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, source_bits: usize, width: us
             for a in abs.iter_mut() {
                 *a = bits.get(dpt);
             }
-            if bits.consumed_bits() > source_bits {
+            if bits.overrun() {
                 return Err(corrupt("past the end of its half"));
             }
         }
@@ -391,7 +392,7 @@ mod tests {
     fn line(s: &str, width: usize) -> (Vec<i32>, usize) {
         let src = bits_of(s);
         let mut b = Bits::new(&src);
-        let v = vld_decode_line(&mut b, src.len() * 8, width).unwrap();
+        let v = vld_decode_line(&mut b, width).unwrap();
         (v, b.consumed_bits())
     }
 
@@ -445,7 +446,7 @@ mod tests {
         let src = [0xffu8; 8];
         for width in [crate::MAX_SAMPLES + 1, usize::MAX / 4 + 1, usize::MAX - 1, usize::MAX] {
             let mut b = Bits::new(&src);
-            assert!(matches!(vld_decode_line(&mut b, 64, width), Err(RawError::Limit(_))), "width {width}");
+            assert!(matches!(vld_decode_line(&mut b, width), Err(RawError::Limit(_))), "width {width}");
             assert_eq!(b.consumed_bits(), 0, "no bit is read for width {width}");
         }
         // the cap itself is decoded, not refused: this stream is rejected as corrupt on its first code ("1 0", then more
@@ -453,7 +454,7 @@ mod tests {
         let mut climb = vec![0u8; 16];
         climb[0] = 0x80;
         let mut b = Bits::new(&climb);
-        assert!(matches!(vld_decode_line(&mut b, 128, crate::MAX_SAMPLES), Err(RawError::Corrupt(_))));
+        assert!(matches!(vld_decode_line(&mut b, crate::MAX_SAMPLES), Err(RawError::Corrupt(_))));
     }
     #[test]
     fn planes_beyond_the_sample_cap_are_refused_not_allocated() {
@@ -471,16 +472,65 @@ mod tests {
         let mut climb = vec![0u8; 64];
         climb[0] = 0x80; // "1 0 0^n 1" with n > MAX_DPT
         let mut b = Bits::new(&climb);
-        assert!(matches!(vld_decode_line(&mut b, 512, 16), Err(RawError::Corrupt(_))));
+        assert!(matches!(vld_decode_line(&mut b, 16), Err(RawError::Corrupt(_))));
         let short = bits_of("10"); // needs more bits than it has
         let mut b = Bits::new(&short);
-        assert!(matches!(vld_decode_line(&mut b, 2, 16), Err(RawError::Corrupt(_))));
+        assert!(matches!(vld_decode_line(&mut b, 16), Err(RawError::Corrupt(_))));
+    }
+    /// A line coding DPT `dpt` (the "1 0 0^n 1" climb from DPT 0, or after a zero set the "1 0^n 1" re-entry) for four zero
+    /// values per set: the stream is `prefix`, `0^(dpt-1)`, `1`, then `4 * dpt` zero bits of magnitudes.
+    fn dpt_line(prefix: &str, dpt: usize, width: usize) -> Result<Vec<i32>> {
+        let s = format!("{prefix}{}1{}", "0".repeat(dpt - 1), "0".repeat(4 * dpt));
+        let src = bits_of(&s);
+        let mut b = Bits::new(&src);
+        vld_decode_line(&mut b, width)
+    }
+    #[test]
+    fn dpt_24_is_the_last_depth_a_stream_may_select() {
+        // `>` against MAX_DPT, not `>=`: the climb code at DPT 0 and the post-run re-entry code both
+        for (prefix, width) in [("10", 4), ("01", 8)] {
+            assert_eq!(dpt_line(prefix, MAX_DPT as usize, width).unwrap(), vec![0; width], "DPT {MAX_DPT} via {prefix}");
+            for dpt in [MAX_DPT as usize + 1, MAX_DPT as usize + 2] {
+                assert!(matches!(dpt_line(prefix, dpt, width), Err(RawError::Corrupt(_))), "DPT {dpt} via {prefix}");
+            }
+            assert!(dpt_line(prefix, MAX_DPT as usize - 1, width).is_ok());
+        }
+    }
+    #[test]
+    fn a_stream_ending_exactly_at_its_half_is_accepted_and_one_byte_short_is_not() {
+        // `consumed > end`, not `>=`: bits up to and including the last of the slice are in range, one past is not.
+        // Lines are encoded, then kept when they end on the last bit of their last byte.
+        use crate::vendor::arw6_testenc::{BitWriter, vld_encode_line};
+        let mut s = 0x1234_5678_9abc_def1u64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut exact = 0;
+        for _ in 0..600 {
+            let width = 1 + (next() % 24) as usize;
+            let vals: Vec<i32> = (0..width).map(|_| if next() % 3 == 0 { (next() % 15) as i32 - 7 } else { 0 }).collect();
+            let mut w = BitWriter::default();
+            vld_encode_line(&vals, width, &mut w);
+            let bytes = w.finish();
+            let mut b = Bits::new(&bytes);
+            assert_eq!(vld_decode_line(&mut b, width).unwrap(), vals);
+            if b.consumed_bits() != bytes.len() * 8 {
+                continue;
+            }
+            exact += 1;
+            let mut short = Bits::new(&bytes[..bytes.len() - 1]);
+            assert!(matches!(vld_decode_line(&mut short, width), Err(RawError::Corrupt(_))), "{vals:?}");
+        }
+        assert!(exact >= 20, "only {exact} lines ended on a byte boundary");
     }
     proptest::proptest! {
         #[test]
         fn random_bits_never_panic(src in proptest::collection::vec(proptest::num::u8::ANY, 0..256), width in 0usize..300) {
             let mut b = Bits::new(&src);
-            let _ = vld_decode_line(&mut b, src.len() * 8, width);
+            let _ = vld_decode_line(&mut b, width);
         }
     }
 
