@@ -287,7 +287,9 @@ fn a_change_from_outside_moves_the_edited_part_with_it() {
 
 #[test]
 fn a_range_dragged_in_another_masks_row_changes_that_mask() {
-    let mut h = masking_panel(false);
+    // tall enough for the second mask's track to clear the footer whether or not the AI Models button is shown above
+    // the list (it is in a build with the AI mask models, such as a workspace build)
+    let mut h = masking_panel_of(false, 1400.0);
     exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5]}));
     exec(&mut h, "mask.add", json!({"kind": "luminanceRange", "lo": 0.2, "hi": 0.8}));
     let (first, second) = (develop(&h).masks[0].id, develop(&h).masks[1].id);
@@ -297,7 +299,11 @@ fn a_range_dragged_in_another_masks_row_changes_that_mask() {
     let r = h.request("ui.clickWidget", json!({"id": format!("maskCollapse:{second}")}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
-    assert!(widget(&h, "lumRange:0").is_some(), "the other mask's range track is on show");
+    let track = widget(&h, "lumRange:0").expect("the other mask's range track is on show");
+    // a press under the footer goes to the footer, not the track: the track must lie wholly above it
+    let panel = h.app.right_panel_rect.expect("the right panel was drawn");
+    let footer = crate::panels::right::footer_rect(panel, crate::panels::right::SYNC_BAR_H);
+    assert!(track.bottom() <= footer.top(), "the track (bottom {}) lies above the footer (top {})", track.bottom(), footer.top());
     let r = h.request("ui.dragWidget", json!({"id": "lumRange:0", "fx": 0.2, "fy": 0.5, "dx": 60.0, "steps": 4}), T);
     assert_eq!(r["ok"], true, "{r}");
     let d = develop(&h);

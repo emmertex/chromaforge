@@ -4090,5 +4090,6 @@
   "Other platform": "autre plateforme",
   "TensorRT downloads": "Téléchargements TensorRT",
   "TensorRT compatibility matrix": "Matrice de compatibilité TensorRT",
-  "Configure ONNX Runtime Library": "Configurer la bibliothèque ONNX Runtime"
+  "Configure ONNX Runtime Library": "Configurer la bibliothèque ONNX Runtime",
+  "Include": "Inclure"
 }

@@ -1474,7 +1474,7 @@ fn toolbar(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
                     // (through the app, which shows a job too large for this computer in a dialog)
                     match app.run("book.export", json!({})) {
                         Ok(v) => {
-                            let warnings: Vec<&str> = v.field("warnings").as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                            let warnings = lcc_engine::export_warnings::warnings_of(&v);
                             if !warnings.is_empty() {
                                 app.toast(ui.ctx(), crate::export_task::warnings_note(&warnings).trim_start_matches(" · ").to_string());
                             }

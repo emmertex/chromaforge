@@ -40,6 +40,33 @@ pub struct NamingPreset {
     pub template: String,
 }
 
+/// What a naming box held when it was last used: the template, the start number, the text each
+/// `{text:Label}` stood for and the saved naming preset it was set from. The box opens with it
+/// again ("like you never left"). Read from `prefs.json`; a file without it opens the box as before.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NamingMemory {
+    pub template: String,
+    pub start: u32,
+    pub texts: std::collections::BTreeMap<String, String>,
+    pub preset: String,
+}
+
+impl NamingMemory {
+    /// Bounds what a hand-edited file or a caller can make the box hold.
+    pub fn sanitize(&mut self) {
+        self.template = self.template.chars().take(500).collect();
+        self.start = self.start.min(999_999);
+        self.preset = self.preset.chars().take(256).collect();
+        let keep: Vec<(String, String)> = std::mem::take(&mut self.texts)
+            .into_iter()
+            .take(50)
+            .map(|(k, v)| (k.chars().take(crate::rename::MAX_TEXT).collect(), v.chars().take(crate::rename::MAX_TEXT).collect()))
+            .collect();
+        self.texts = keep.into_iter().collect();
+    }
+}
+
 /// Most saved naming presets (a hand-edited file can't grow the list without end).
 pub const MAX_NAMING_PRESETS: usize = 500;
 

@@ -7,7 +7,9 @@
 //! scrolls past it, which on a big library means a render every few tiles; this builds them all at
 //! once — every named and unnamed face of the library (the ignored ones are left out of People, so
 //! their tiles are never asked for) at one tile edge — so scrolling is a texture upload from the
-//! cache afterwards, also in a later session. `wait: true` runs it there and then (the CLI, tests);
+//! cache afterwards, also in a later session. The active recognition model's on-disk face index is
+//! loaded first so CLI runs and runs before opening People use the same detector view boxes (and
+//! cache keys) as the People view. `wait: true` runs it there and then (the CLI, tests);
 //! otherwise it runs in the background, a cancellable row in the activity stack.
 
 use std::sync::Arc;
@@ -34,10 +36,15 @@ const BACKGROUND_LANES: usize = 2;
 pub struct FaceThumbs {
     cancel: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
-    /// The face tiles the run is for, and the edge they are built at (the cache key's step).
+    /// The face tiles the run is for, the edge they are built at (the cache key's step), and how
+    /// many face index entries were loaded before computing the view boxes.
     total: u64,
     edge: usize,
+    index_entries: usize,
     built: Arc<AtomicU64>,
+    cached: Arc<AtomicU64>,
+    reused: Arc<AtomicU64>,
+    rendered: Arc<AtomicU64>,
     failed: Arc<AtomicU64>,
 }
 
@@ -50,11 +57,37 @@ impl FaceThumbs {
             "done": finished,
             "total": self.total,
             "built": built.min(self.total),
+            "cached": self.cached.load(Ordering::Relaxed).min(self.total),
+            "reused": self.reused.load(Ordering::Relaxed).min(self.total),
+            "rendered": self.rendered.load(Ordering::Relaxed).min(self.total),
             "failed": self.failed.load(Ordering::Relaxed),
             "cancelled": self.cancel.load(Ordering::Relaxed),
             "edge": self.edge,
+            "indexEntries": self.index_entries,
         })
     }
+
+    fn log_finished(&self, ms: u64) {
+        log::info!(
+            "faces.buildThumbnails: finished {}/{} (cached={}, reused={}, rendered={}, failed={}, cancelled={}, edge={}) in {ms} ms",
+            self.built.load(Ordering::Relaxed).min(self.total),
+            self.total,
+            self.cached.load(Ordering::Relaxed),
+            self.reused.load(Ordering::Relaxed),
+            self.rendered.load(Ordering::Relaxed),
+            self.failed.load(Ordering::Relaxed),
+            self.cancel.load(Ordering::Relaxed),
+            self.edge,
+        );
+    }
+}
+
+/// What happened to one face tile job in [`build_lane`].
+enum TileOutcome {
+    Cached,
+    Reused,
+    Rendered,
+    Failed(String),
 }
 
 /// Lanes of a run that waits (a CLI or test run): an eighth of the computer's threads, 1–4 (each
@@ -80,40 +113,76 @@ fn split(jobs: Vec<crate::media::RenderJob>, lanes: usize) -> Vec<Vec<crate::med
 #[derive(Clone)]
 struct Counter {
     built: Arc<AtomicU64>,
+    cached: Arc<AtomicU64>,
+    reused: Arc<AtomicU64>,
+    rendered: Arc<AtomicU64>,
     failed: Arc<AtomicU64>,
     seen: Arc<AtomicU64>,
     total: u64,
 }
 
 impl Counter {
-    fn add(&self, r: &crate::media::RenderResult) {
-        match r.rendered {
-            Ok(_) => {
+    fn add(&self, outcome: &TileOutcome) {
+        match outcome {
+            TileOutcome::Cached => {
+                self.cached.fetch_add(1, Ordering::Relaxed);
                 self.built.fetch_add(1, Ordering::Relaxed);
             }
-            Err(_) => {
+            TileOutcome::Reused => {
+                self.reused.fetch_add(1, Ordering::Relaxed);
+                self.built.fetch_add(1, Ordering::Relaxed);
+            }
+            TileOutcome::Rendered => {
+                self.rendered.fetch_add(1, Ordering::Relaxed);
+                self.built.fetch_add(1, Ordering::Relaxed);
+            }
+            TileOutcome::Failed(_) => {
                 self.failed.fetch_add(1, Ordering::Relaxed);
             }
         }
         let n = self.seen.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         if n.is_multiple_of(500) {
-            log::info!("faces.buildThumbnails: {n} of {} face tiles", self.total);
+            log::info!(
+                "faces.buildThumbnails: {n} of {} face tiles (cached={}, reused={}, rendered={}, failed={})",
+                self.total,
+                self.cached.load(Ordering::Relaxed),
+                self.reused.load(Ordering::Relaxed),
+                self.rendered.load(Ordering::Relaxed),
+                self.failed.load(Ordering::Relaxed),
+            );
         }
     }
 }
 
-/// One lane's tiles built: each job's picture, rendered or found in the cache, goes to the thumbnail
-/// cache the job carries; a face the People view has shown already costs a lookup. `each` reports
-/// every tile to the caller (the activity row's progress); a cancelled lane stops before its next
-/// tile, the one being built always finishes.
-fn build_lane(lane: Vec<crate::media::RenderJob>, cancel: &AtomicBool, count: &Counter, mut each: impl FnMut(&crate::media::RenderResult)) {
+/// One lane's tiles built: a face tile already cached at this edge (or at a larger edge that can
+/// be shrunk when shown) is counted with a header lookup without running the render pipeline; any
+/// other tile is rendered into the thumbnail cache the job carries. `each` reports every tile to
+/// the caller (the activity row's progress); a cancelled lane stops before its next tile, the one
+/// being built always finishes.
+fn build_lane(lane: Vec<crate::media::RenderJob>, cancel: &AtomicBool, count: &Counter, mut each: impl FnMut(&TileOutcome)) {
     for job in lane {
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        let r = job.run();
-        count.add(&r);
-        each(&r);
+        let outcome = if let Some((cache, key)) = &job.cache {
+            if cache.dims(*key).is_some() {
+                TileOutcome::Cached
+            } else if job.larger_face_keys.iter().any(|k| cache.dims(*k).is_some()) {
+                TileOutcome::Reused
+            } else {
+                match job.run().rendered {
+                    Ok(_) => TileOutcome::Rendered,
+                    Err(e) => TileOutcome::Failed(e),
+                }
+            }
+        } else {
+            match job.run().rendered {
+                Ok(_) => TileOutcome::Rendered,
+                Err(e) => TileOutcome::Failed(e),
+            }
+        };
+        count.add(&outcome);
+        each(&outcome);
     }
 }
 
@@ -131,6 +200,13 @@ pub fn build(s: &mut Session, p: &Value) -> Result<Value> {
     if running.is_some() {
         return Err(crate::cmd::bad(C, "a run is in progress already (`{\"cancel\": true}` stops it)"));
     }
+    // Load the active recognition model's on-disk face index before asking `face_view` for crop
+    // boxes, so CLI runs and UI runs before People opens produce the same cache keys as People.
+    crate::cmd::face_recognize::load_face_index(s);
+    #[cfg(not(target_arch = "wasm32"))]
+    let index_entries = s.faces.index.len();
+    #[cfg(target_arch = "wasm32")]
+    let index_entries = 0usize;
     let edge = crate::media::face_edge(p.get("edge").and_then(Value::as_u64).map_or(DEFAULT_EDGE, |n| usize::try_from(n).unwrap_or(DEFAULT_EDGE)));
     // every face the People view shows, with the box its tile is shown by (the detector's, once the
     // scan has looked at the photo, else the region's own): the same keys the view asks for
@@ -146,15 +222,27 @@ pub fn build(s: &mut Session, p: &Value) -> Result<Value> {
             jobs.push(job);
         }
     }
-    let run = FaceThumbs {
+    let run = Arc::new(FaceThumbs {
         cancel: Arc::default(),
         finished: Arc::default(),
         total: jobs.len() as u64,
         edge,
+        index_entries,
         built: Arc::default(),
+        cached: Arc::default(),
+        reused: Arc::default(),
+        rendered: Arc::default(),
         failed: Arc::default(),
+    });
+    let count = Counter {
+        built: run.built.clone(),
+        cached: run.cached.clone(),
+        reused: run.reused.clone(),
+        rendered: run.rendered.clone(),
+        failed: run.failed.clone(),
+        seen: Arc::default(),
+        total: run.total,
     };
-    let count = Counter { built: run.built.clone(), failed: run.failed.clone(), seen: Arc::default(), total: run.total };
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false) || cfg!(target_arch = "wasm32");
     let lanes = p
         .get("lanes")
@@ -164,8 +252,16 @@ pub fn build(s: &mut Session, p: &Value) -> Result<Value> {
         .min(jobs.len().max(1));
     let n_lanes = lanes;
     let lanes = split(jobs, lanes);
+    log::info!(
+        "faces.buildThumbnails: starting {} face tiles at edge={} (lanes={}, face_index={}, render_cache_v={})",
+        run.total,
+        run.edge,
+        n_lanes,
+        run.index_entries,
+        crate::media::RENDER_CACHE_VERSION,
+    );
+    let t0 = web_time::Instant::now();
     if wait {
-        let t0 = web_time::Instant::now();
         std::thread::scope(|sc| {
             let mut inline = Vec::new();
             let mut handles = Vec::new();
@@ -189,15 +285,18 @@ pub fn build(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         });
+        let ms = t0.elapsed().as_millis() as u64;
         run.finished.store(true, Ordering::Relaxed);
+        run.log_finished(ms);
         let mut out = run.json();
-        out["ms"] = json!(t0.elapsed().as_millis() as u64);
+        out["ms"] = json!(ms);
         out["lanes"] = json!(n_lanes);
+        s.face_thumbs = Some(run);
         return Ok(out);
     }
     let task = s.activity.start_batch("faceThumbs", LABEL, crate::activity::Cancel::Flag(run.cancel.clone()));
     task.progress(0, run.total);
-    let (flag, finished) = (run.cancel.clone(), run.finished.clone());
+    let (flag, finished, summary) = (run.cancel.clone(), run.finished.clone(), run.clone());
     std::thread::Builder::new()
         .name("face-thumbs".into())
         .spawn(move || {
@@ -208,12 +307,9 @@ pub fn build(s: &mut Session, p: &Value) -> Result<Value> {
                 let job = {
                     let lane = lane.clone();
                     move || {
-                        build_lane(lane, &flag, &count, |r| {
-                            if r.rendered.is_ok() {
-                                row.item_done();
-                            } else if let Err(e) = &r.rendered {
-                                row.item_failed(e);
-                            }
+                        build_lane(lane, &flag, &count, |outcome| match outcome {
+                            TileOutcome::Cached | TileOutcome::Reused | TileOutcome::Rendered => row.item_done(),
+                            TileOutcome::Failed(e) => row.item_failed(e),
                         })
                     }
                 };
@@ -223,12 +319,9 @@ pub fn build(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             for lane in inline {
-                build_lane(lane, &flag, &count, |r| {
-                    if r.rendered.is_ok() {
-                        task.item_done();
-                    } else if let Err(e) = &r.rendered {
-                        task.item_failed(e);
-                    }
+                build_lane(lane, &flag, &count, |outcome| match outcome {
+                    TileOutcome::Cached | TileOutcome::Reused | TileOutcome::Rendered => task.item_done(),
+                    TileOutcome::Failed(e) => task.item_failed(e),
                 });
             }
             for h in handles {
@@ -236,11 +329,13 @@ pub fn build(s: &mut Session, p: &Value) -> Result<Value> {
                     log::error!("faces.buildThumbnails: a lane stopped unexpectedly");
                 }
             }
+            let ms = t0.elapsed().as_millis() as u64;
             finished.store(true, Ordering::Relaxed);
+            summary.log_finished(ms);
             drop(task);
         })
         .map_err(|e| crate::cmd::bad(C, format!("could not start ({e})")))?;
     let out = run.json();
-    s.face_thumbs = Some(Arc::new(run));
+    s.face_thumbs = Some(run);
     Ok(out)
 }

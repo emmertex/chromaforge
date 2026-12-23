@@ -59,6 +59,10 @@ pub(crate) fn alias(ctx: &egui::Context, from: &str, to: &str) {
 pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
     let Some(Dialog::Import { opts }) = app.ui.dialog.clone() else { return };
     let mut d = *opts;
+    // (a window opened empty, File ▸ Import…, gets the remembered number before its files arrive)
+    if d.rename_start == 0 {
+        d.rename_start = app.ui.settings.import_tab.opts.rename_start.max(1);
+    }
     let screen = ctx.content_rect();
     let mut cancel = false;
     let mut go = false;
@@ -800,6 +804,14 @@ pub(crate) fn how_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog
             crate::import::tag_help(ui, "importRename", &mut d.rename, template_id(rename_id, "field:importRename", ui), TemplateKind::Rename);
         }
         crate::import::unknown_tags_warning(ui, &d.rename, TemplateKind::Rename);
+        // where {seq} starts, only while the template writes it (a hidden number is kept); the last
+        // import that wrote numbers leaves the next one here
+        if lcc_engine::rename::uses_seq(&d.rename) {
+            form_row(ui, "Start at", |ui| {
+                let r = ui.add(egui::DragValue::new(&mut d.rename_start).range(1..=crate::import::RENAME_START_MAX));
+                register(ui.ctx(), "field:importRenameStart", r.rect);
+            });
+        }
         // (the Import tab has no scanned files: its example is the first browsed photo it would take)
         let probe = if d.candidates.is_empty() { tab_example_dialog(app, d) } else { None };
         if let Some(example) = crate::import::example_destination(app, probe.as_ref().unwrap_or(d)) {

@@ -974,7 +974,19 @@ fn mask_rows(
     let lay = look_rows::Lay::of(ui);
     let mut hovered_row = None;
     if d.masks.is_empty() {
-        ui.label(egui::RichText::new(crate::i18n::tr("No masks yet. Choose a mask type above.")).color(t.text_dim));
+        match lay {
+            // the new look: inside the card, on the label column; wraps when the panel is narrow
+            Some(lay) => {
+                let note = egui::RichText::new(crate::i18n::tr("Choose a mask type above to start.")).color(t.text_dim);
+                ui.horizontal(|ui| {
+                    ui.add_space(lay.cols.margin);
+                    ui.add(egui::Label::new(note).wrap());
+                });
+            }
+            None => {
+                ui.label(egui::RichText::new(crate::i18n::tr("No masks yet. Choose a mask type above.")).color(t.text_dim));
+            }
+        }
     }
     let count = d.masks.len();
     for (index, m) in d.masks.iter().enumerate() {
