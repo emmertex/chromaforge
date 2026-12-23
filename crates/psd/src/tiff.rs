@@ -17,7 +17,7 @@ use crate::image_data::ImageData;
 use crate::io::{Reader, WriteExt};
 use crate::layer::{LayerInfo, LayerMask, mask_parameter_bytes};
 use crate::resources::ImageResource;
-use crate::tagged::{TaggedBlock, read_blocks, uses_long_length};
+use crate::tagged::{TaggedBlock, read_blocks_with, uses_long_length};
 
 /// The byte order of a TIFF container (and so of the Photoshop data inside it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -114,22 +114,39 @@ impl ImageSourceData {
         } else {
             rest
         };
-        let (mut blocks, trailing) = read_blocks(&mut Reader::new(rest), version)?;
-        // Blocks in a TIFF are padded to 4 (`to_bytes` re-pads them), so zero padding is the
-        // canonical default here, as even-length padding is in a PSD.
+        // Blocks in a TIFF are padded to 4 (`to_bytes` writes them that way), so the padding
+        // that follows a block before opaque trailing bytes is read to a multiple of 4 too: with
+        // 2 the rest of it would be taken as trailing data and written out again, growing the
+        // data by up to 2 bytes on every parse and write.
+        let (mut blocks, trailing) = read_blocks_with(&mut Reader::new(rest), version, 4, |_, _, _, _, _| false)?;
+        // Zero padding is the canonical default here, as even-length padding is in a PSD.
         for b in &mut blocks {
             if b.padding.as_ref().is_some_and(|p| p.len() <= 3 && p.iter().all(|&x| x == 0)) {
                 b.padding = None;
             }
         }
+        // A block kept in little-endian layout (marker signature) was not converted, so it is
+        // not parsed as the big-endian model: it stays a global block, written back as it was.
+        let is_layer_info = |b: &TaggedBlock| !b.is_foreign_order() && matches!(&b.key, b"Layr" | b"Lr16" | b"Lr32");
+        let is_mask = |b: &TaggedBlock| !b.is_foreign_order() && &b.key == b"LMsk";
         let mut layer_info = None;
         let mut layer_info_key = *b"Layr";
-        if let Some(i) = blocks.iter().position(|b| matches!(&b.key, b"Layr" | b"Lr16" | b"Lr32")) {
+        if let Some(i) = blocks.iter().position(is_layer_info) {
             let b = blocks.remove(i);
             layer_info = Some(LayerInfo::read_body(&b.data, version)?);
             layer_info_key = b.key;
         }
-        let global_layer_mask = blocks.iter().position(|b| &b.key == b"LMsk").map(|i| GlobalLayerMask { data: blocks.remove(i).data });
+        let global_layer_mask = blocks.iter().position(is_mask).map(|i| GlobalLayerMask { data: blocks.remove(i).data });
+        // The model holds one layer info and one mask; a second of either stays a global block
+        // (written after them, so the stored order is not kept), and the caller is told.
+        if layer_info.is_some() && blocks.iter().any(is_layer_info) {
+            warnings.push(
+                "more than one layer-info block (Layr, Lr16 or Lr32): the first is the layer info, the others are kept as global blocks".to_string(),
+            );
+        }
+        if global_layer_mask.is_some() && blocks.iter().any(is_mask) {
+            warnings.push("more than one LMsk block: the first is the global layer mask, the others are kept as global blocks".to_string());
+        }
         Ok((ImageSourceData { version, byte_order, layer_info, layer_info_key, global_layer_mask, global_blocks: blocks, trailing }, warnings))
     }
 
@@ -229,7 +246,8 @@ pub fn resources_from_bytes(data: &[u8]) -> Result<(Vec<ImageResource>, Vec<Stri
     let mut r = Reader::new(data);
     let mut out = Vec::new();
     while !r.is_empty() {
-        // Photoshop pads the tag to an even length; a lone trailing byte is not a resource.
+        // Photoshop pads the tag to an even length; fewer than 12 trailing bytes, all zero, are
+        // that padding (a resource is at least 12 bytes), not a resource.
         if r.remaining() < 12 && r.peek_rest().iter().all(|&b| b == 0) {
             break;
         }
@@ -287,13 +305,18 @@ pub mod transcode {
         }
     }
 
-    fn height(top: i32, bottom: i32) -> usize {
-        usize::try_from(bottom.saturating_sub(top)).unwrap_or(0)
+    /// The rows of a rectangle (what an RLE count table spans), or `None` for an inverted one:
+    /// a count table with no known size cannot be converted, and that is an error where one is
+    /// met (`channel_data`), not a table silently copied as it is.
+    type Rows = Option<usize>;
+
+    fn height(top: i32, bottom: i32) -> Rows {
+        usize::try_from(bottom.saturating_sub(top)).ok()
     }
 
     /// Per layer record: the channel (id, length) list and the heights of the layer, mask and
     /// real-mask rects.
-    type RecordShape = (Vec<(i16, u64)>, [usize; 3]);
+    type RecordShape = (Vec<(i16, u64)>, [Rows; 3]);
 
     struct Tx<'a> {
         r: Reader<'a>,
@@ -302,6 +325,9 @@ pub mod transcode {
         to: ByteOrder,
         version: Version,
         warnings: Vec<String>,
+        /// Tagged-block nesting: how many blocks enclose the structure being walked (a layer-info
+        /// block holds layer records, which hold blocks again). Descriptor nesting is not counted
+        /// here: it is a parameter of the descriptor functions, as in `descriptor.rs`.
         depth: usize,
     }
 
@@ -377,6 +403,24 @@ pub mod transcode {
         fn rest(&mut self) -> Result<()> {
             let n = self.remaining();
             self.raw(n)
+        }
+
+        /// The next four bytes as a canonical key, without consuming them.
+        fn peek_key(&self) -> Option<[u8; 4]> {
+            let mut k: [u8; 4] = self.r.peek_rest().get(..4)?.try_into().ok()?;
+            if self.from.is_little() {
+                k.reverse();
+            }
+            Some(k)
+        }
+
+        /// Copies the rest as stored, for a structure whose layout is not known: its numbers
+        /// are not converted, so a conversion between orders says so.
+        fn copy_unknown_layout(&mut self, what: &str) -> Result<()> {
+            if !self.same_order() {
+                self.warnings.push(format!("{what}: {} bytes of unknown layout copied without byte-order conversion", self.remaining()));
+            }
+            self.rest()
         }
 
         /// A four-character signature or key: stored reversed in little-endian data. Returns the
@@ -527,27 +571,30 @@ pub mod transcode {
                 })
         }
 
-        /// Writes `n` into the length placeholder at `at`.
+        /// Writes `n` into the length placeholder at `at`. A placeholder that is not there is an
+        /// error, not a silent zero length (every caller writes it just before).
         fn patch_len(&mut self, at: usize, long: bool, n: u64) -> Result<()> {
-            if long {
-                let b = if self.to.is_little() { n.to_le_bytes() } else { n.to_be_bytes() };
-                if let Some(slot) = self.out.get_mut(at..at + 8) {
-                    slot.copy_from_slice(&b);
-                }
+            let (wide, narrow);
+            let bytes: &[u8] = if long {
+                wide = if self.to.is_little() { n.to_le_bytes() } else { n.to_be_bytes() };
+                &wide
             } else {
                 let n = u32::try_from(n).map_err(|_| PsdError::LimitExceeded("structure too large for a 32-bit length"))?;
-                let b = if self.to.is_little() { n.to_le_bytes() } else { n.to_be_bytes() };
-                if let Some(slot) = self.out.get_mut(at..at + 4) {
-                    slot.copy_from_slice(&b);
-                }
-            }
+                narrow = if self.to.is_little() { n.to_le_bytes() } else { n.to_be_bytes() };
+                &narrow
+            };
+            let slot = at
+                .checked_add(bytes.len())
+                .and_then(|end| self.out.get_mut(at..end))
+                .ok_or_else(|| PsdError::invalid("a length field to patch is missing from the output"))?;
+            slot.copy_from_slice(bytes);
             Ok(())
         }
 
-        /// An RLE row-count table (`rows` entries of 2 bytes, 4 in PSB data).
-        fn rle_counts(&mut self, rows: usize) -> Result<()> {
+        /// An RLE row-count table (`rows` entries of 2 bytes, 4 when `long`).
+        fn rle_counts(&mut self, rows: usize, long: bool) -> Result<()> {
             for _ in 0..rows {
-                if self.version.is_psb() {
+                if long {
                     if self.remaining() < 4 {
                         break;
                     }
@@ -563,16 +610,14 @@ pub mod transcode {
         }
 
         /// Encoded channel data for a plane of `rows` rows: the compression field, then the RLE
-        /// row counts (container order) and the samples (always big-endian: copied).
-        fn channel_data(&mut self, rows: usize, long_counts: bool) -> Result<()> {
-            let saved = self.version;
-            if long_counts {
-                self.version = Version::Psb;
-            }
+        /// row counts (container order; 4 bytes each in a PSB or when `long_counts`) and the
+        /// samples (always big-endian: copied).
+        fn channel_data(&mut self, rows: Rows, long_counts: bool) -> Result<()> {
             let compression = self.u16()?;
-            let res = if compression == 1 { self.rle_counts(rows) } else { Ok(()) };
-            self.version = saved;
-            res?;
+            if compression == 1 {
+                let rows = rows.ok_or_else(|| PsdError::invalid("RLE channel data for a rectangle with a negative height"))?;
+                self.rle_counts(rows, long_counts || self.version.is_psb())?;
+            }
             self.rest()
         }
 
@@ -730,13 +775,7 @@ pub mod transcode {
                     self.out.extend_from_slice(pad_bytes);
                 }
                 // Little-endian in, big-endian model: keep the bytes as they are, marked.
-                Ok(false) if self.from.is_little() => {
-                    let marker: &[u8; 4] = if &sig == b"8B64" { b"46B8" } else { b"MIB8" };
-                    self.out[sig_at..sig_at + 4].copy_from_slice(marker);
-                    self.patch_len(len_at, long, data.len() as u64)?;
-                    self.out.extend_from_slice(data);
-                    self.out.extend_from_slice(pad_bytes);
-                }
+                Ok(false) if self.from.is_little() => self.keep_as_stored(sig_at, len_at, long, &sig, data, pad_bytes)?,
                 Ok(false) => {
                     self.out.truncate(before);
                     self.warnings.push(format!(
@@ -747,11 +786,7 @@ pub mod transcode {
                 }
                 Err(e) if self.same_order() => return Err(PsdError::invalid(format!("{} block: {e}", String::from_utf8_lossy(&key)))),
                 Err(e) if self.from.is_little() => {
-                    let marker: &[u8; 4] = if &sig == b"8B64" { b"46B8" } else { b"MIB8" };
-                    self.out[sig_at..sig_at + 4].copy_from_slice(marker);
-                    self.patch_len(len_at, long, data.len() as u64)?;
-                    self.out.extend_from_slice(data);
-                    self.out.extend_from_slice(pad_bytes);
+                    self.keep_as_stored(sig_at, len_at, long, &sig, data, pad_bytes)?;
                     self.warnings.push(format!(
                         "{} block ({} bytes) kept as stored, in little-endian layout: {e}",
                         String::from_utf8_lossy(&key),
@@ -763,6 +798,22 @@ pub mod transcode {
                     self.warnings.push(format!("{} block ({} bytes) dropped: {e}", String::from_utf8_lossy(&key), data.len()));
                 }
             }
+            Ok(())
+        }
+
+        /// Writes a block of little-endian data whose layout is unknown as it was stored: its
+        /// signature (already written at `sig_at`, canonical) becomes the `MIB8` / `46B8` marker,
+        /// its length field (a placeholder at `len_at`) is patched, then the data and padding.
+        fn keep_as_stored(&mut self, sig_at: usize, len_at: usize, long: bool, sig: &[u8; 4], data: &[u8], pad: &[u8]) -> Result<()> {
+            let marker: &[u8; 4] = if sig == b"8B64" { b"46B8" } else { b"MIB8" };
+            let slot = sig_at
+                .checked_add(4)
+                .and_then(|end| self.out.get_mut(sig_at..end))
+                .ok_or_else(|| PsdError::invalid("a block signature to mark is missing from the output"))?;
+            slot.copy_from_slice(marker);
+            self.patch_len(len_at, long, data.len() as u64)?;
+            self.out.extend_from_slice(data);
+            self.out.extend_from_slice(pad);
             Ok(())
         }
 
@@ -885,10 +936,15 @@ pub mod transcode {
                         }
                         self.u16()?;
                     }
-                    if self.remaining() >= 4 {
-                        self.key()?;
+                    // The extension: `Lvls` and its records. Anything else is not walked as if it were.
+                    if self.remaining() >= 4 && self.peek_key() != Some(*b"Lvls") {
+                        self.copy_unknown_layout("levl extension")?;
+                    } else {
+                        if self.remaining() >= 4 {
+                            self.key()?;
+                        }
+                        self.u16s_to_end()?;
                     }
-                    self.u16s_to_end()?;
                 }
                 b"curv" => self.curves()?,
                 b"hue2" => {
@@ -1052,10 +1108,10 @@ pub mod transcode {
                 for _ in 0..4 {
                     self.u8()?;
                 }
-                let mut heights = [height(top, bottom), 0, 0];
-                let mut mask_heights = (0usize, 0usize);
+                let layer_rows = height(top, bottom);
+                let mut mask_heights = (None, None);
                 self.sized_region(false, |t| {
-                    let mut mh = (0, 0);
+                    let mut mh = (None, None);
                     t.sized_region(false, |m| {
                         mh = m.mask()?;
                         Ok(())
@@ -1069,9 +1125,10 @@ pub mod transcode {
                     t.pascal(4)?;
                     t.blocks()
                 })?;
-                heights[1] = mask_heights.0;
-                heights[2] = mask_heights.1;
-                records.push((chans, heights));
+                // The rectangle each channel's pixels cover, as `LayerRecord::channel_rect`: a
+                // missing mask (or real mask) falls back to the next one out.
+                let (mask_rows, real_rows) = mask_heights;
+                records.push((chans, [layer_rows, mask_rows.unwrap_or(layer_rows), real_rows.or(mask_rows).unwrap_or(layer_rows)]));
             }
             for (chans, heights) in &records {
                 for &(id, len) in chans {
@@ -1092,11 +1149,12 @@ pub mod transcode {
             self.rest()
         }
 
-        /// A layer mask record. Returns the heights of the mask and real-mask rects.
-        fn mask(&mut self) -> Result<(usize, usize)> {
+        /// A layer mask record. Returns the rows of the mask and real-mask rects, `None` for a
+        /// rect the record does not have.
+        fn mask(&mut self) -> Result<(Option<Rows>, Option<Rows>)> {
             let whole = self.r.peek_rest();
             if whole.is_empty() {
-                return Ok((0, 0));
+                return Ok((None, None));
             }
             let top = self.i32()?;
             self.i32()?;
@@ -1104,9 +1162,9 @@ pub mod transcode {
             self.i32()?;
             self.u8()?;
             let flags = self.u8()?;
-            let mut real_h = 0;
+            let mut real_h = None;
             if self.remaining() <= 2 {
-                return Ok((height(top, bottom), 0));
+                return Ok((Some(height(top, bottom)), None));
             }
             let has_parameters = flags & LayerMask::FLAG_PARAMETERS != 0;
             // The helper only looks at lengths and the parameter-flags byte, so it reads the
@@ -1120,7 +1178,7 @@ pub mod transcode {
                     t.i32()?;
                     let rb = t.i32()?;
                     t.i32()?;
-                    real_h = height(rt, rb);
+                    real_h = Some(height(rt, rb));
                 }
                 Ok(())
             };
@@ -1149,30 +1207,37 @@ pub mod transcode {
             if !real_first {
                 read_real(self)?;
             }
-            Ok((height(top, bottom), real_h))
+            Ok((Some(height(top, bottom)), real_h))
         }
 
         // ---- descriptors ----
 
+        /// Descriptor version 16, the only layout `VersionedDescriptor::read` knows: another
+        /// version may lay its fields out differently, so it is not walked as if it were 16.
         fn versioned_descriptor(&mut self) -> Result<()> {
-            self.u32()?;
-            self.descriptor()
+            let version = self.u32()?;
+            if version != 16 {
+                return Err(PsdError::invalid(format!("descriptor version {version}, expected 16")));
+            }
+            self.descriptor(0)
         }
 
-        fn descriptor(&mut self) -> Result<()> {
-            if self.depth > MAX_DEPTH {
+        // The descriptor walk mirrors `descriptor.rs` (`read_descriptor`, `read_value`) step for
+        // step, nesting accounting included: a nested descriptor or list costs one level for the
+        // value and one for the descriptor, and the same inputs are accepted or refused by both
+        // (`tests_parity`). The depth is a parameter, so an early `?` cannot leave it raised.
+        fn descriptor(&mut self, depth: usize) -> Result<()> {
+            if depth > MAX_DEPTH {
                 return Err(PsdError::LimitExceeded("descriptor nesting too deep"));
             }
-            self.depth += 1;
             self.unicode()?;
             self.id()?;
             let n = self.u32()?;
             self.r.check_count(u64::from(n), 10)?;
             for _ in 0..n {
                 self.id()?;
-                self.value()?;
+                self.value(depth + 1)?;
             }
-            self.depth -= 1;
             Ok(())
         }
 
@@ -1191,8 +1256,8 @@ pub mod transcode {
             self.id()
         }
 
-        fn value(&mut self) -> Result<()> {
-            if self.depth > MAX_DEPTH {
+        fn value(&mut self, depth: usize) -> Result<()> {
+            if depth > MAX_DEPTH {
                 return Err(PsdError::LimitExceeded("descriptor nesting too deep"));
             }
             let ty = self.key()?;
@@ -1204,15 +1269,13 @@ pub mod transcode {
                         self.reference_item()?;
                     }
                 }
-                b"Objc" | b"GlbO" => self.descriptor()?,
+                b"Objc" | b"GlbO" => self.descriptor(depth + 1)?,
                 b"VlLs" => {
                     let n = self.u32()?;
                     self.r.check_count(u64::from(n), 4)?;
-                    self.depth += 1;
                     for _ in 0..n {
-                        self.value()?;
+                        self.value(depth + 1)?;
                     }
-                    self.depth -= 1;
                 }
                 b"doub" => {
                     self.f64()?;
@@ -1248,7 +1311,7 @@ pub mod transcode {
                 }
                 b"ObAr" => {
                     self.u32()?;
-                    self.descriptor()?;
+                    self.descriptor(depth + 1)?;
                 }
                 other => return Err(PsdError::Unsupported(format!("descriptor OSType {:?}", String::from_utf8_lossy(other)))),
             }
@@ -1272,7 +1335,9 @@ pub mod transcode {
                     self.class()?;
                     self.i32()?;
                 }
+                // A class and a u32 (`ReferenceItem::Identifier` / `Index` in descriptor.rs).
                 b"Idnt" | b"indx" => {
+                    self.class()?;
                     self.u32()?;
                 }
                 b"name" => {
@@ -1386,11 +1451,9 @@ pub mod transcode {
                         c.u16()?;
                         let comp = c.u8()?;
                         if comp == 1 {
-                            let saved = c.version;
-                            c.version = Version::Psd;
-                            let res = c.rle_counts(height(ct, cb));
-                            c.version = saved;
-                            res?;
+                            // A pattern's counts are 2 bytes whatever the file's version.
+                            let rows = height(ct, cb).ok_or_else(|| PsdError::invalid("RLE pattern channel with a negative height"))?;
+                            c.rle_counts(rows, false)?;
                         }
                         Ok(())
                     })?;
@@ -1401,7 +1464,12 @@ pub mod transcode {
 
         /// `FEid` / `FXid`: version, u64 length, items with per-channel planes (4-byte RLE counts).
         fn filter_effects(&mut self) -> Result<()> {
-            self.u32()?;
+            // The versions `FilterEffects::parse` accepts: another one may lay its fields out
+            // differently.
+            let version = self.u32()?;
+            if !(1..=3).contains(&version) {
+                return Err(PsdError::invalid(format!("filter effects version {version}")));
+            }
             self.sized_region(true, |t| {
                 while !t.r.is_empty() {
                     t.pascal(1)?;
@@ -1417,7 +1485,7 @@ pub mod transcode {
                         if max > crate::filter_effects::MAX_SLOTS {
                             return Err(PsdError::LimitExceeded("filter effects: too many channels"));
                         }
-                        for _ in 0..max + 2 {
+                        for _ in 0..max.saturating_add(2) {
                             if it.u32()? != 0 {
                                 it.effects_plane(rect_h)?;
                             }
@@ -1436,7 +1504,7 @@ pub mod transcode {
             })
         }
 
-        fn effects_plane(&mut self, rows: usize) -> Result<()> {
+        fn effects_plane(&mut self, rows: Rows) -> Result<()> {
             self.sized_region(true, |p| p.channel_data(rows, true))
         }
 
@@ -1525,7 +1593,8 @@ pub mod transcode {
                                 colour(t)?;
                             }
                         }
-                        _ => {}
+                        // The seven keys the format defines are handled above.
+                        _ => t.copy_unknown_layout(&format!("lrFX effect {}", String::from_utf8_lossy(&key)))?,
                     }
                     Ok(())
                 })?;
@@ -1549,7 +1618,9 @@ pub mod transcode {
                 let n = self.u16()?;
                 self.u16s(usize::from(n) * 2)?;
             }
-            if self.remaining() >= 10 {
+            if self.remaining() >= 10 && self.peek_key() != Some(*b"Crv ") {
+                self.copy_unknown_layout("curv extension")?;
+            } else if self.remaining() >= 10 {
                 self.key()?;
                 self.u16()?;
                 let n = self.u32()?;
@@ -1606,6 +1677,458 @@ pub mod transcode {
             self.u16s_to_end()
         }
     }
+
+    /// The transcoder is a second reader of the structures `descriptor.rs`, `layer.rs` and
+    /// `filter_effects.rs` parse. These tests feed both the same valid and hostile bytes and
+    /// require the same verdict (accepted or refused, and the kind of refusal), so a limit or a
+    /// layout fixed in one reader cannot silently stay wrong in the other.
+    #[cfg(test)]
+    mod tests_parity {
+        use super::*;
+        use crate::descriptor::{Class, Descriptor, Id, ReferenceItem, UnicodeString, Value, VersionedDescriptor};
+
+        /// The kind of an error, without its message (which differs between the readers).
+        fn kind(e: &PsdError) -> &'static str {
+            match e {
+                PsdError::UnexpectedEof { .. } => "eof",
+                PsdError::InvalidSignature { .. } => "signature",
+                PsdError::UnsupportedVersion(_) => "version",
+                PsdError::LimitExceeded(_) => "limit",
+                PsdError::Invalid(_) => "invalid",
+                PsdError::Decompress(_) => "decompress",
+                PsdError::Unsupported(_) => "unsupported",
+            }
+        }
+
+        /// Runs `ours` on `data` (same byte order in and out) next to `real`, and checks that
+        /// they agree. Returns whether both accepted.
+        ///
+        /// `real` is the bytes the reader consumed, when it reports that.
+        fn agree(what: &str, data: &[u8], real: Result<Option<usize>>, ours: impl FnOnce(&mut Tx<'_>) -> Result<()>) -> bool {
+            let mut t = Tx::new(data, Version::Psd, ByteOrder::Big, ByteOrder::Big);
+            let ours = ours(&mut t).map(|()| t.r.pos());
+            match (&real, &ours) {
+                (Ok(a), Ok(b)) => {
+                    if let Some(a) = a {
+                        assert_eq!(a, b, "{what}: the readers consumed different lengths");
+                    }
+                    assert_eq!(t.out, data[..*b], "{what}: a same-order transcode must copy its input");
+                    true
+                }
+                (Err(a), Err(b)) => {
+                    assert_eq!(kind(a), kind(b), "{what}: refused for different reasons: {a} / {b}");
+                    false
+                }
+                _ => panic!("{what}: the readers disagree: {real:?} / {ours:?}"),
+            }
+        }
+
+        fn descriptor_agrees(what: &str, data: &[u8]) -> bool {
+            agree(what, data, VersionedDescriptor::parse_prefix(data).map(|(_, n)| Some(n)), |t| t.versioned_descriptor())
+        }
+
+        fn bytes(d: Descriptor) -> Vec<u8> {
+            VersionedDescriptor::new(d).to_bytes()
+        }
+
+        /// `k` nested descriptors, the innermost empty.
+        fn nested_descriptors(k: usize) -> Descriptor {
+            let mut d = Descriptor::new("innr");
+            for _ in 1..k {
+                d = Descriptor::new("null").with("in  ", Value::Descriptor(d));
+            }
+            d
+        }
+
+        /// One descriptor holding `m` nested lists around an integer.
+        fn nested_lists(m: usize) -> Descriptor {
+            let mut v = Value::Integer(1);
+            for _ in 0..m {
+                v = Value::List(vec![v]);
+            }
+            Descriptor::new("null").with("list", v)
+        }
+
+        fn class(name: &str) -> Class {
+            Class { name: UnicodeString::new(name), class_id: Id::new("Lyr ") }
+        }
+
+        /// A descriptor with one value of every type and every reference item.
+        fn every_value() -> Descriptor {
+            let reference = vec![
+                ReferenceItem::Property { class: class("a"), key: Id::new("Nm  ") },
+                ReferenceItem::Class(class("b")),
+                ReferenceItem::Enumerated { class: class("c"), type_id: Id::new("Ordn"), value: Id::new("Trgt") },
+                ReferenceItem::Offset { class: class("d"), offset: -1 },
+                ReferenceItem::Identifier { class: class("layer name"), id: 7 },
+                ReferenceItem::Index { class: class("e"), index: 3 },
+                ReferenceItem::Name { class: class("f"), name: UnicodeString::new("name") },
+            ];
+            Descriptor::new("null")
+                .with("refs", Value::Reference(reference))
+                .with("objc", Value::Descriptor(Descriptor::new("innr").with("long", Value::Integer(-5))))
+                .with("glbo", Value::GlobalObject(Descriptor::new("glob")))
+                .with("list", Value::List(vec![Value::Integer(1), Value::Double(2.5), Value::Boolean(true)]))
+                .with("doub", Value::Double(0.25))
+                .with("untf", Value::UnitFloat { unit: *b"#Prc", value: 50.0 })
+                .with("unfl", Value::UnitFloats { unit: *b"#Prc", values: vec![1.0, 2.0] })
+                .with("text", Value::Text(UnicodeString::new_nul("hello")))
+                .with("enum", Value::Enumerated { type_id: Id::new("BlnM"), value: Id::new("Mltp") })
+                .with("comp", Value::LargeInteger(-9))
+                .with("type", Value::Class(class("g")))
+                .with("glbc", Value::GlobalClass(class("h")))
+                .with("alis", Value::Alias(vec![1, 2, 3]))
+                .with("Pth ", Value::Path(vec![4, 5]))
+                .with("tdta", Value::RawData(vec![6]))
+        }
+
+        #[test]
+        fn a_descriptor_with_every_value_type_is_read_alike() {
+            let data = bytes(every_value());
+            assert!(descriptor_agrees("every value type", &data));
+        }
+
+        /// Regression: `Idnt` and `indx` were read as a bare `u32`, without the class before it.
+        #[test]
+        fn identifier_and_index_references_carry_a_class() {
+            for item in [ReferenceItem::Identifier { class: class("layer name"), id: 7 }, ReferenceItem::Index { class: class("x"), index: 2 }] {
+                let data = bytes(Descriptor::new("null").with("refs", Value::Reference(vec![item.clone(), ReferenceItem::Class(class("next"))])));
+                assert!(descriptor_agrees(&format!("{item:?}"), &data));
+            }
+        }
+
+        #[test]
+        fn every_truncation_and_every_flipped_byte_is_judged_alike() {
+            let data = bytes(every_value());
+            for cut in 0..data.len() {
+                assert!(!descriptor_agrees(&format!("cut at {cut}"), &data[..cut]), "a truncated descriptor was accepted at {cut}");
+            }
+            for at in 0..data.len() {
+                for flip in [0xff, 0x80, 0x01] {
+                    let mut d = data.clone();
+                    d[at] ^= flip;
+                    descriptor_agrees(&format!("byte {at} ^ {flip:#x}"), &d);
+                }
+            }
+        }
+
+        /// Counts that claim far more than the data holds are refused before anything is read,
+        /// by both readers (the allocation caps).
+        #[test]
+        fn counts_larger_than_the_data_are_refused_alike() {
+            // Version, empty name, class `null`: the item count follows.
+            let head = || {
+                let mut v = Vec::new();
+                v.extend_from_slice(&16u32.to_be_bytes());
+                v.extend_from_slice(&0u32.to_be_bytes());
+                v.extend_from_slice(&0u32.to_be_bytes());
+                v.extend_from_slice(b"null");
+                v
+            };
+            // Item count of the descriptor itself.
+            let mut data = head();
+            data.extend_from_slice(&u32::MAX.to_be_bytes());
+            assert!(!descriptor_agrees("item count", &data));
+            // A value of each counted type, behind a one-item descriptor.
+            for (ty, extra) in [
+                (&b"VlLs"[..], vec![]),
+                (b"obj ", vec![]),
+                (b"UnFl", b"#Prc".to_vec()),
+                (b"TEXT", vec![]),
+                (b"alis", vec![]),
+                (b"Pth ", vec![]),
+                (b"tdta", vec![]),
+            ] {
+                let mut data = head();
+                data.extend_from_slice(&1u32.to_be_bytes());
+                data.extend_from_slice(&0u32.to_be_bytes());
+                data.extend_from_slice(b"key ");
+                data.extend_from_slice(ty);
+                data.extend_from_slice(&extra);
+                data.extend_from_slice(&u32::MAX.to_be_bytes());
+                assert!(!descriptor_agrees(&format!("{}", String::from_utf8_lossy(ty)), &data), "{}", String::from_utf8_lossy(ty));
+            }
+        }
+
+        #[test]
+        fn an_unknown_value_or_reference_type_is_refused_alike() {
+            let mut data = bytes(Descriptor::new("null"));
+            let n = data.len();
+            data[n - 1] = 1;
+            data.extend_from_slice(&[0, 0, 0, 0, b'k', b'e', b'y', b' ']);
+            data.extend_from_slice(b"????");
+            assert!(!descriptor_agrees("unknown value type", &data));
+            let mut with_ref = data[..n].to_vec();
+            with_ref[n - 1] = 1;
+            with_ref.extend_from_slice(&[0, 0, 0, 0, b'k', b'e', b'y', b' ']);
+            with_ref.extend_from_slice(b"obj ");
+            with_ref.extend_from_slice(&1u32.to_be_bytes());
+            with_ref.extend_from_slice(b"????");
+            assert!(!descriptor_agrees("unknown reference type", &with_ref));
+        }
+
+        /// The deepest nesting each reader accepts, found by trying: they must be the same, and
+        /// it is pinned at both sides of the boundary (a descriptor in a descriptor costs two
+        /// levels, a list in a list one).
+        #[test]
+        fn the_nesting_limit_is_the_same_and_pinned() {
+            let deepest = |build: &dyn Fn(usize) -> Descriptor, max: usize| {
+                (1..=max).take_while(|&k| descriptor_agrees(&format!("nesting {k}"), &bytes(build(k)))).last().unwrap_or(0)
+            };
+            // The descriptor at nesting k sits at depth 2 (k - 1), and an empty one may sit at 64.
+            let descriptors = deepest(&nested_descriptors, 80);
+            assert_eq!(descriptors, MAX_DEPTH / 2 + 1);
+            // Past the limit both readers must still agree (and both refuse).
+            for k in descriptors + 1..=descriptors + 40 {
+                assert!(!descriptor_agrees(&format!("nesting {k}"), &bytes(nested_descriptors(k))));
+            }
+            // A list in a list costs one level each: an integer at depth 1 + m must be at most 64.
+            let lists = deepest(&nested_lists, 90);
+            assert_eq!(lists, MAX_DEPTH - 1);
+            for m in lists + 1..=lists + 40 {
+                assert!(!descriptor_agrees(&format!("lists {m}"), &bytes(nested_lists(m))));
+            }
+            // An empty descriptor at the end of `m` lists sits at depth m + 2 (odd depths happen
+            // here), so the descriptor's own check is what refuses the first one past the limit.
+            let in_lists = |m: usize| {
+                let mut v = Value::Descriptor(Descriptor::new("innr"));
+                for _ in 0..m {
+                    v = Value::List(vec![v]);
+                }
+                Descriptor::new("null").with("list", v)
+            };
+            let in_lists_max = deepest(&in_lists, 90);
+            assert_eq!(in_lists_max, MAX_DEPTH - 2);
+            assert!(!descriptor_agrees("a descriptor at depth 65", &bytes(in_lists(MAX_DEPTH - 1))));
+        }
+
+        /// The depth is a parameter now: a failed probe cannot leave it raised, so the second
+        /// probe of an unknown block sees the full budget. A descriptor at the limit behind a
+        /// version prefix (found only by the second probe) converts.
+        #[test]
+        fn a_failed_first_probe_does_not_spend_the_nesting_budget() {
+            let mut data = 3u32.to_be_bytes().to_vec();
+            data.extend(bytes(nested_descriptors(MAX_DEPTH / 2 + 1)));
+            let mut t = Tx::new(&data, Version::Psd, ByteOrder::Big, ByteOrder::Little);
+            assert!(t.descriptor_shaped(), "the descriptor at the limit must be recognised after the version prefix");
+            assert_eq!(t.remaining(), 0);
+        }
+
+        /// A length field that is not in the output is an error, not a zero length reported as
+        /// success; one that is there is written in the target order and width.
+        #[test]
+        fn patching_a_missing_length_field_is_an_error() {
+            for (long, width) in [(false, 4usize), (true, 8)] {
+                for to in [ByteOrder::Big, ByteOrder::Little] {
+                    let mut t = Tx::new(&[], Version::Psd, ByteOrder::Big, to);
+                    t.out.extend(std::iter::repeat_n(0xee, width - 1));
+                    assert!(t.patch_len(0, long, 5).is_err(), "one byte short ({width})");
+                    assert!(t.patch_len(1, long, 5).is_err());
+                    assert!(t.patch_len(usize::MAX, long, 5).is_err(), "no overflow");
+                    t.out.push(0xee);
+                    t.patch_len(0, long, 5).unwrap();
+                    let mut expected = vec![0u8; width];
+                    expected[if to.is_little() { 0 } else { width - 1 }] = 5;
+                    assert_eq!(t.out, expected);
+                    assert!(t.patch_len(1, long, 5).is_err(), "the field must fit entirely");
+                }
+            }
+            let mut t = Tx::new(&[], Version::Psd, ByteOrder::Big, ByteOrder::Big);
+            t.out.extend([0; 4]);
+            assert!(t.patch_len(0, false, u64::from(u32::MAX)).is_ok());
+            assert!(matches!(t.patch_len(0, false, u64::from(u32::MAX) + 1), Err(PsdError::LimitExceeded(_))));
+        }
+
+        // ---- layer info ----
+
+        /// A tagged block (PSD lengths), padded to 4.
+        fn block(key: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut v = b"8BIM".to_vec();
+            v.extend_from_slice(key);
+            v.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            v.extend_from_slice(data);
+            v.resize(v.len().next_multiple_of(4), 0);
+            v
+        }
+
+        /// A layer-info body holding one empty layer with `nch` channels (each of length 0) and
+        /// `blocks` as its additional tagged blocks.
+        fn layer_info_body(nch: u16, blocks: &[u8]) -> Vec<u8> {
+            let mut v = 1i16.to_be_bytes().to_vec();
+            v.extend_from_slice(&[0; 16]); // rect
+            v.extend_from_slice(&nch.to_be_bytes());
+            for id in 0..nch {
+                v.extend_from_slice(&id.to_be_bytes());
+                v.extend_from_slice(&0u32.to_be_bytes());
+            }
+            v.extend_from_slice(b"8BIMnorm");
+            v.extend_from_slice(&[255, 0, 0, 0]);
+            let mut extra = vec![0; 8]; // no mask, no blending ranges
+            extra.extend_from_slice(&[0; 4]); // empty layer name, padded to 4
+            extra.extend_from_slice(blocks);
+            v.extend_from_slice(&(extra.len() as u32).to_be_bytes());
+            v.extend_from_slice(&extra);
+            v
+        }
+
+        fn layer_info_agrees(what: &str, data: &[u8]) -> bool {
+            agree(what, data, LayerInfo::read_body(data, Version::Psd).map(|_| Some(data.len())), |t| t.layer_info())
+        }
+
+        /// The channel cap is the one in `layer.rs` (`MAX_LAYER_CHANNELS`), on the right side
+        /// of the boundary in both readers: at it is accepted, one above is a limit error.
+        #[test]
+        fn the_channel_count_cap_is_the_same_and_pinned() {
+            let cap = usize::from(crate::layer::MAX_LAYER_CHANNELS);
+            for nch in [0, 1, cap - 1, cap] {
+                assert!(layer_info_agrees(&format!("{nch} channels"), &layer_info_body(nch as u16, &[])), "{nch} channels must be accepted");
+            }
+            for nch in [cap + 1, cap + 2, 1000, usize::from(u16::MAX)] {
+                let data = layer_info_body(nch as u16, &[]);
+                assert!(!layer_info_agrees(&format!("{nch} channels"), &data), "{nch} channels must be refused");
+                let err = LayerInfo::read_body(&data, Version::Psd).unwrap_err();
+                assert!(matches!(err, PsdError::LimitExceeded(_)), "{err}");
+                let mut t = Tx::new(&data, Version::Psd, ByteOrder::Big, ByteOrder::Big);
+                assert!(matches!(t.layer_info(), Err(PsdError::LimitExceeded("too many channels in layer"))));
+            }
+        }
+
+        /// A layer count that claims more records than the data can hold is refused up front.
+        #[test]
+        fn a_layer_count_larger_than_the_data_is_refused_alike() {
+            for count in [i16::MAX, i16::MIN, 2, -2] {
+                let mut data = layer_info_body(0, &[]);
+                data[..2].copy_from_slice(&count.to_be_bytes());
+                assert!(!layer_info_agrees(&format!("count {count}"), &data), "count {count}");
+            }
+        }
+
+        /// A generated layered file: every truncation of its layer info is judged alike.
+        #[test]
+        fn every_truncation_of_a_real_layer_info_is_judged_alike() {
+            for depth in [8, 16] {
+                let file = crate::testgen::layered(Version::Psd, crate::header::ColorMode::Rgb, depth, crate::compression::Compression::Rle);
+                let mut body = Vec::new();
+                file.layer_info.as_ref().unwrap().write_unpadded(&mut body, Version::Psd).unwrap();
+                assert!(layer_info_agrees("whole", &body));
+                for cut in 0..body.len() {
+                    // The cuts that land in trailing blocks (which both readers keep as opaque
+                    // bytes) are accepted by both; every other cut is refused by both.
+                    layer_info_agrees(&format!("depth {depth}, cut at {cut} of {}", body.len()), &body[..cut]);
+                }
+                for at in (0..body.len()).step_by(3) {
+                    let mut flipped = body.clone();
+                    flipped[at] ^= 0xff;
+                    // A flipped byte may leave a structure valid (a sample byte) or not.
+                    let real = LayerInfo::read_body(&flipped, Version::Psd).is_ok();
+                    let mut t = Tx::new(&flipped, Version::Psd, ByteOrder::Big, ByteOrder::Big);
+                    let ours = t.layer_info().is_ok();
+                    // The transcoder also needs the layout of the layer's mask and blocks to
+                    // convert them, so it may refuse what the reader (which keeps those as
+                    // opaque bytes) accepts; it must never accept what the reader refuses.
+                    assert!(!ours || real, "depth {depth}, byte {at} flipped: the transcoder accepted what the reader refuses");
+                }
+            }
+        }
+
+        // ---- tagged-block nesting ----
+
+        /// `levels` layer-info blocks, each inside the one before (a layer's additional blocks
+        /// hold the next), as a run of tagged blocks.
+        fn nested_layer_blocks(levels: usize) -> Vec<u8> {
+            let mut body = layer_info_body(0, &[]);
+            for _ in 1..levels {
+                body = layer_info_body(0, &block(b"Layr", &body));
+            }
+            block(b"Layr", &body)
+        }
+
+        /// The nesting cap of the transcoder (`MAX_DEPTH` tagged blocks inside tagged blocks).
+        /// `layer.rs` keeps nested blocks as opaque bytes, so only the transcoder walks them, and
+        /// only its own cap stops a crafted file from recursing without bound.
+        #[test]
+        fn the_tagged_block_nesting_cap_is_pinned_at_its_boundary() {
+            let (ok, too_deep) = (MAX_DEPTH, MAX_DEPTH + 1);
+            for to in [ByteOrder::Big, ByteOrder::Little] {
+                let data = nested_layer_blocks(ok);
+                let (out, warnings) = transcode_blocks(&data, Version::Psd, ByteOrder::Big, to).unwrap();
+                assert!(warnings.is_empty(), "{ok} levels, to {to:?}: {warnings:?}");
+                assert_eq!(out.len(), data.len());
+                if to == ByteOrder::Big {
+                    assert_eq!(out, data, "a same-order transcode is the identity");
+                }
+            }
+            // One level deeper: a same-order walk refuses the block, a walk into the other order
+            // drops the innermost block with a warning and keeps the rest.
+            let data = nested_layer_blocks(too_deep);
+            let err = transcode_blocks(&data, Version::Psd, ByteOrder::Big, ByteOrder::Big).unwrap_err();
+            assert!(err.to_string().contains("tagged block nesting too deep"), "{err}");
+            let (_, warnings) = transcode_blocks(&data, Version::Psd, ByteOrder::Big, ByteOrder::Little).unwrap();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].starts_with("Layr block") && warnings[0].contains("tagged block nesting too deep"), "{}", warnings[0]);
+            // Far deeper still: an error or a warning, never unbounded recursion.
+            let data = nested_layer_blocks(5000);
+            assert!(transcode_blocks(&data, Version::Psd, ByteOrder::Big, ByteOrder::Big).is_err());
+            let (_, warnings) = transcode_blocks(&data, Version::Psd, ByteOrder::Big, ByteOrder::Little).unwrap();
+            assert_eq!(warnings.len(), 1);
+        }
+
+        // ---- filter effects ----
+
+        /// A `FEid` body with one item whose `max` channel count is as given, followed by the
+        /// `slots` empty slots that count promises (the item id has 3 characters, so the
+        /// section needs no padding).
+        fn filter_effects_body(version: u32, max: u32, slots: u32) -> Vec<u8> {
+            let mut item = vec![0; 16]; // rect
+            item.extend_from_slice(&8u32.to_be_bytes()); // depth
+            item.extend_from_slice(&max.to_be_bytes());
+            item.extend(std::iter::repeat_n(0u8, 4 * slots as usize));
+            let mut section = vec![3, b'x', b'x', b'x'];
+            section.extend_from_slice(&1u32.to_be_bytes()); // item version
+            section.extend_from_slice(&(item.len() as u64).to_be_bytes());
+            section.extend_from_slice(&item);
+            let mut v = version.to_be_bytes().to_vec();
+            v.extend_from_slice(&(section.len() as u64).to_be_bytes());
+            v.extend_from_slice(&section);
+            v
+        }
+
+        fn filter_effects_agrees(what: &str, data: &[u8]) -> bool {
+            agree(what, data, crate::filter_effects::FilterEffects::parse(data).map(|_| None), |t| t.filter_effects())
+        }
+
+        /// The slot cap is the one in `filter_effects.rs` (`MAX_SLOTS`): at it accepted, above it
+        /// a limit error in both readers, however large the count (the loop bound `max + 2`
+        /// would overflow a `u32` for the largest ones).
+        #[test]
+        fn the_filter_effects_slot_cap_is_the_same_and_pinned() {
+            let cap = crate::filter_effects::MAX_SLOTS;
+            for max in [0, 1, cap - 1, cap] {
+                assert!(filter_effects_agrees(&format!("max {max}"), &filter_effects_body(1, max, max + 2)), "max {max} must be accepted");
+            }
+            for max in [cap + 1, cap + 2, 1000, u32::MAX - 4, u32::MAX - 2, u32::MAX - 1, u32::MAX] {
+                let data = filter_effects_body(1, max, 0);
+                assert!(!filter_effects_agrees(&format!("max {max}"), &data), "max {max} must be refused");
+                assert!(matches!(crate::filter_effects::FilterEffects::parse(&data), Err(PsdError::LimitExceeded(_))), "max {max}");
+                let mut t = Tx::new(&data, Version::Psd, ByteOrder::Big, ByteOrder::Big);
+                assert!(matches!(t.filter_effects(), Err(PsdError::LimitExceeded("filter effects: too many channels"))), "max {max}");
+            }
+        }
+
+        /// A slot count the data cannot satisfy (within the cap) is a truncation error in both.
+        #[test]
+        fn filter_effects_with_missing_slots_and_bad_versions_are_judged_alike() {
+            assert!(!filter_effects_agrees("missing slots", &filter_effects_body(1, 3, 2)));
+            for version in [0, 1, 2, 3, 4, 5, u32::MAX] {
+                let accepted = filter_effects_agrees(&format!("version {version}"), &filter_effects_body(version, 1, 3));
+                assert_eq!(accepted, (1..=3).contains(&version), "version {version}");
+            }
+            let data = filter_effects_body(1, 2, 4);
+            for cut in 0..data.len() {
+                assert!(!filter_effects_agrees(&format!("cut at {cut}"), &data[..cut]), "cut at {cut}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1617,7 +2140,11 @@ mod tests {
     use crate::header::ColorMode;
     use crate::testgen;
 
-    /// Keys the generator plants that the transcoder (rightly) does not know.
+    /// Keys the generator plants that the comparisons leave out. `zOdd` and `zNop` have an
+    /// unknown layout: the little-endian path drops them with a warning. `Txt2` is converted
+    /// (its text-engine data has no byte order and is copied as it is) but is left out too, so
+    /// a regression in its handling is pinned on its own by
+    /// `text_engine_data_is_copied_as_it_is`.
     const UNKNOWN: [&[u8; 4]; 3] = [b"zOdd", b"zNop", b"Txt2"];
 
     /// `d` without the blocks a little-endian round trip drops, and without the layer-info
@@ -1776,6 +2303,247 @@ mod tests {
         assert_eq!(&big[body_at + 4..body_at + 8], &[0, 0, 0, 16]);
         assert!(little.windows(4).any(|w| w == b"crP#"), "unit key reversed");
         assert!(little.windows(11).any(|w| w == b"longKeyName"), "string ids are not reversed");
+    }
+
+    /// `Idnt` / `indx` reference items carry a class before the u32: they used to be walked
+    /// out of step, which dropped (or kept unconverted) every block holding one.
+    #[test]
+    fn reference_identifier_and_index_items_convert() {
+        use crate::descriptor::{Class, ReferenceItem};
+        let class = |n: &str| Class { name: UnicodeString::new(n), class_id: Id::new("Lyr ") };
+        let refs = vec![
+            ReferenceItem::Identifier { class: class("layer"), id: 0x0102_0304 },
+            ReferenceItem::Index { class: class("x"), index: 0x0506_0708 },
+            ReferenceItem::Name { class: class("n"), name: UnicodeString::new("after") },
+        ];
+        let desc = Descriptor::new("null").with("null", Value::Reference(refs));
+        let (_, little) = block_rt(*b"SoCo", VersionedDescriptor::new(desc).to_bytes());
+        assert!(little.windows(4).any(|w| w == [4, 3, 2, 1]), "the identifier is swapped");
+        assert!(little.windows(4).any(|w| w == [8, 7, 6, 5]), "the index is swapped");
+    }
+
+    #[test]
+    fn text_engine_data_is_copied_as_it_is() {
+        let data = vec![0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let (big, little) = block_rt(*b"Txt2", data.clone());
+        assert_eq!(&big[48..48 + data.len()], &data[..]);
+        assert_eq!(&little[48..48 + data.len()], &data[..], "no byte of it is swapped");
+    }
+
+    /// A block whose data does not end on a multiple of 4, followed by bytes that are not a
+    /// block: they used to take only one of the three padding bytes, leave the rest in
+    /// `trailing` and write it again, so the data grew on every parse and write.
+    #[test]
+    fn opaque_trailing_bytes_after_a_block_do_not_grow_the_data() {
+        for order in [ByteOrder::Big, ByteOrder::Little] {
+            for data_len in 1..=8usize {
+                for trailing_len in [4usize, 7, 13] {
+                    let d = ImageSourceData {
+                        global_blocks: vec![TaggedBlock::new(*b"FMsk", (1..=data_len as u8).map(|b| b * 2).collect())],
+                        trailing: (1..=trailing_len as u8).map(|b| 0xa0 + b).collect(),
+                        ..Default::default()
+                    };
+                    let (bytes, w) = d.to_bytes(order).unwrap();
+                    assert!(w.is_empty(), "{w:?}");
+                    let (back, w) = ImageSourceData::from_bytes(&bytes).unwrap();
+                    assert!(w.is_empty(), "{w:?}");
+                    let ctx = format!("{order:?}, data {data_len}, trailing {trailing_len}");
+                    assert_eq!(back.trailing, d.trailing, "{ctx}");
+                    assert_eq!(back.global_blocks, d.global_blocks, "{ctx}");
+                    assert_eq!(back.to_bytes(order).unwrap().0, bytes, "{ctx}: a second write changes the bytes");
+                }
+            }
+        }
+    }
+
+    /// Only the first layer-info block and the first `LMsk` are the model's; a second of either
+    /// is kept as a global block and reported, not dropped or reordered silently.
+    #[test]
+    fn a_duplicate_layer_info_or_mask_block_is_reported() {
+        let mut d = sample_layers();
+        d.global_layer_mask = Some(GlobalLayerMask { data: vec![0; 14] });
+        d.global_blocks.push(TaggedBlock::new(d.layer_info_key, vec![0, 0, 0, 0]));
+        let (bytes, _) = d.to_bytes(ByteOrder::Big).unwrap();
+        let (back, w) = ImageSourceData::from_bytes(&bytes).unwrap();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("more than one layer-info block"), "{}", w[0]);
+        assert_eq!(
+            back.layer_info,
+            d.layer_info.as_ref().map(|i| LayerInfo { padding: back.layer_info.as_ref().and_then(|b| b.padding.clone()), ..i.clone() })
+        );
+        assert!(back.global_blocks.iter().any(|b| b.key == d.layer_info_key), "the second one stays");
+        d.global_blocks.push(TaggedBlock::new(*b"LMsk", vec![0; 14]));
+        let (bytes, _) = d.to_bytes(ByteOrder::Big).unwrap();
+        let (_, w) = ImageSourceData::from_bytes(&bytes).unwrap();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[1].starts_with("more than one LMsk block"), "{}", w[1]);
+        // Without a duplicate there is nothing to say.
+        let (bytes, _) = sample_layers().to_bytes(ByteOrder::Big).unwrap();
+        assert!(ImageSourceData::from_bytes(&bytes).unwrap().1.is_empty());
+    }
+
+    /// A layer-info block that cannot be converted is kept as stored (little-endian) with a
+    /// warning. It must not then be parsed as if it were big-endian, which failed the whole tag
+    /// and lost every other block with it.
+    #[test]
+    fn an_unconvertible_little_endian_layer_info_is_kept_not_parsed() {
+        let d = sample_layers();
+        let (mut little, _) = d.to_bytes(ByteOrder::Little).unwrap();
+        // The first layer record's blend-mode signature (`8BIM`, reversed) is the second marker.
+        let at = little.windows(4).enumerate().filter(|(_, w)| *w == b"MIB8").nth(1).unwrap().0;
+        little[at..at + 4].copy_from_slice(b"XXXX");
+        let (back, w) = ImageSourceData::from_bytes(&little).unwrap();
+        assert_eq!(w.iter().filter(|w| w.starts_with("Layr block") && w.contains("kept as stored")).count(), 1, "{w:?}");
+        assert!(back.layer_info.is_none());
+        let kept = back.global_blocks.iter().find(|b| &b.key == b"Layr").expect("the layer info is kept");
+        assert!(kept.is_foreign_order());
+        // The blocks after it were converted and are still there, and a little-endian write
+        // restores the layer info exactly as it was stored.
+        assert!(back.global_blocks.iter().any(|b| &b.key == b"Patt"));
+        assert!(back.global_blocks.iter().any(|b| &b.key == b"FMsk"));
+        // A little-endian write puts the mask before the kept block, so the bytes are not the
+        // original's, but the model they parse back to is the same, with the layer info's
+        // stored bytes unchanged.
+        let (again, w) = back.to_bytes(ByteOrder::Little).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        let (back_again, w) = ImageSourceData::from_bytes(&again).unwrap();
+        assert_eq!(w.len(), 1, "the block still cannot be converted: {w:?}");
+        assert_eq!(back_again.global_blocks, back.global_blocks);
+        assert_eq!(back_again.global_layer_mask, back.global_layer_mask);
+    }
+
+    /// A one-layer, one-channel layer-info body (PSD): the layer's rows are `top..bottom`, the
+    /// channel has id `id`, and its data is a compression field followed by `data`.
+    fn one_channel_layer(top: i32, bottom: i32, id: i16, compression: u16, data: &[u8]) -> Vec<u8> {
+        let mut v = 1i16.to_be_bytes().to_vec();
+        for n in [top, 0, bottom, 4] {
+            v.put_i32(n);
+        }
+        v.put_u16(1);
+        v.put_i16(id);
+        v.put_u32(2 + data.len() as u32);
+        v.put(b"8BIMnorm");
+        v.put(&[255, 0, 0, 0]);
+        v.put_u32(12); // extra data: no mask, no blending ranges, an empty name
+        v.put_u32(0);
+        v.put_u32(0);
+        v.put_u32(0);
+        v.put_u16(compression);
+        v.put(data);
+        v
+    }
+
+    /// An RLE count table whose size is not known (an inverted rectangle) cannot be converted:
+    /// that is an error, where it used to be a table copied as it was.
+    #[test]
+    fn an_rle_channel_in_an_inverted_rect_is_refused_not_copied() {
+        let table_and_row = [0, 3, 1, 2, 3];
+        // Two rows: the count table has two entries.
+        let rle = [&[0u8, 3, 0, 3][..], &[1, 2, 3, 1, 2, 3]].concat();
+        let good = one_channel_layer(0, 2, 0, 1, &rle);
+        let (little, w) = transcode_layer_info(&good, Version::Psd, ByteOrder::Big, ByteOrder::Little).unwrap();
+        assert!(w.is_empty());
+        assert!(little.windows(4).any(|x| x == [3, 0, 3, 0]), "the count table is swapped");
+        for (top, bottom) in [(5, 2), (0, -1), (i32::MAX, i32::MIN)] {
+            let bad = one_channel_layer(top, bottom, 0, 1, &table_and_row);
+            let err = transcode_layer_info(&bad, Version::Psd, ByteOrder::Big, ByteOrder::Little).unwrap_err();
+            assert!(err.to_string().contains("negative height"), "{top}..{bottom}: {err}");
+            // Raw data needs no row count: an inverted rect is no reason to refuse it.
+            let raw = one_channel_layer(top, bottom, 0, 0, &table_and_row);
+            assert!(transcode_layer_info(&raw, Version::Psd, ByteOrder::Big, ByteOrder::Little).is_ok(), "{top}..{bottom}");
+        }
+    }
+
+    /// A mask channel of a layer with no mask record covers the layer's rectangle, as
+    /// `LayerRecord::channel_rect` says: its count table is swapped like any other.
+    #[test]
+    fn a_mask_channel_without_a_mask_record_uses_the_layer_rows() {
+        let rle = [&[0u8, 3, 0, 3][..], &[1, 2, 3, 1, 2, 3]].concat();
+        for id in [-2i16, -3] {
+            let data = one_channel_layer(0, 2, id, 1, &rle);
+            let (little, w) = transcode_layer_info(&data, Version::Psd, ByteOrder::Big, ByteOrder::Little).unwrap();
+            assert!(w.is_empty());
+            assert!(little.windows(4).any(|x| x == [3, 0, 3, 0]), "channel {id}: the count table is swapped");
+        }
+    }
+
+    /// Bytes after the fixed fields of `levl` / `curv` that do not start with the extension's
+    /// key are not walked as that extension (their numbers would be swapped at the wrong
+    /// places): they are copied as stored and the conversion says so.
+    #[test]
+    fn an_unknown_extension_of_levels_or_curves_is_copied_and_reported() {
+        let tail = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let mut lv = vec![0, 2];
+        lv.extend(std::iter::repeat_n(0u8, 29 * 5 * 2));
+        lv.put(b"Zzzz");
+        lv.put(&tail);
+        let mut cv = vec![0u8, 0, 1];
+        cv.put_u32(0);
+        cv.put(b"Zzzz");
+        cv.put(&tail);
+        for (key, data, what) in [(*b"levl", lv, "levl extension"), (*b"curv", cv, "curv extension")] {
+            let d = ImageSourceData { global_blocks: vec![TaggedBlock::new(key, data.clone())], ..Default::default() };
+            let (little, w) = d.to_bytes(ByteOrder::Little).unwrap();
+            assert_eq!(w.len(), 1, "{what}: {w:?}");
+            assert!(w[0].starts_with(what), "{}", w[0]);
+            assert!(little.windows(tail.len()).any(|x| x == tail), "{what}: the bytes are copied as they were");
+            assert!(little.windows(4).any(|x| x == b"Zzzz"), "{what}: the unknown key is not reversed");
+            // A big-endian write needs no conversion and says nothing.
+            assert!(d.to_bytes(ByteOrder::Big).unwrap().1.is_empty());
+        }
+    }
+
+    /// An effect key the format does not define cannot be converted: it is reported, not
+    /// silently left in the wrong byte order.
+    #[test]
+    fn an_unknown_legacy_effect_is_copied_and_reported() {
+        let mut fx = Vec::new();
+        fx.put_u16(0);
+        fx.put_u16(1);
+        fx.put(b"8BIMzzzz");
+        fx.put_u32(6);
+        fx.put(&[1, 2, 3, 4, 5, 6]);
+        let d = ImageSourceData { global_blocks: vec![TaggedBlock::new(*b"lrFX", fx)], ..Default::default() };
+        let (little, w) = d.to_bytes(ByteOrder::Little).unwrap();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("lrFX effect zzzz: 6 bytes"), "{}", w[0]);
+        assert!(little.windows(6).any(|x| x == [1, 2, 3, 4, 5, 6]));
+        assert!(d.to_bytes(ByteOrder::Big).unwrap().1.is_empty());
+    }
+
+    /// An indexed-colour pattern (mode 2): the 768-byte palette, with and without the 4 extra
+    /// bytes some writers put after it (the transcoder guesses it from what follows, as
+    /// `patterns.rs` does).
+    #[test]
+    fn indexed_pattern_blocks_convert_with_and_without_extra_palette_bytes() {
+        let plane: Vec<u8> = (0..16u8).collect();
+        let p = crate::patterns::PsdPattern {
+            mode: 2,
+            width: 4,
+            height: 4,
+            name: "idx".into(),
+            id: "abc".into(),
+            palette: Some((0..=255u8).flat_map(|i| [i, 255 - i, i / 2]).collect()),
+            depth: 8,
+            channels: vec![plane],
+            alpha: None,
+        };
+        let plain = crate::patterns::write_pattern_block(std::slice::from_ref(&p)).unwrap();
+        // The palette ends before the array-list version (3): splice 4 other bytes in there.
+        let at = plain.windows(4).position(|w| w == [0, 0, 0, 3]).unwrap();
+        let mut extra = plain.clone();
+        extra.splice(at..at, [9, 9, 9, 9]);
+        let len = u32::from_be_bytes(extra[..4].try_into().unwrap()) + 4;
+        extra[..4].copy_from_slice(&len.to_be_bytes());
+        for (name, data) in [("plain", plain), ("extra bytes", extra)] {
+            let parsed = crate::patterns::parse_pattern_block(&data).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let (_, little) = block_rt(*b"Patt", data.clone());
+            let d = ImageSourceData { global_blocks: vec![TaggedBlock::new(*b"Patt", data)], ..Default::default() };
+            let (back, w) = ImageSourceData::from_bytes(&little).unwrap();
+            assert!(w.is_empty(), "{name}: {w:?}");
+            assert_eq!(crate::patterns::parse_pattern_block(&back.global_blocks[0].data).unwrap(), parsed, "{name}");
+            assert_eq!(d.to_bytes(ByteOrder::Little).unwrap().1.len(), 0, "{name}");
+        }
     }
 
     #[test]
@@ -2342,6 +3110,39 @@ mod tests {
         huge.extend_from_slice(&u32::MAX.to_be_bytes());
         assert!(ImageSourceData::from_bytes(&huge).is_err());
         assert!(resources_from_bytes(b"8BIM\x03\xed\x00").is_err());
+    }
+
+    /// `malformed_input_errors_without_panicking` only runs the parser; this pins what it must
+    /// answer. A block cut short is an error in either byte order, a header cut short is too,
+    /// and whatever a corrupted file still parses to is a model its own writer can write and
+    /// its own reader can read again.
+    #[test]
+    fn damaged_data_is_an_error_or_a_model_that_writes_and_reads_again() {
+        let d = sample_layers();
+        for order in [ByteOrder::Big, ByteOrder::Little] {
+            let (bytes, _) = d.to_bytes(order).unwrap();
+            for cut in 0..36 {
+                assert!(ImageSourceData::from_bytes(&bytes[..cut]).is_err(), "{order:?}: the header cut at {cut}");
+            }
+            let len =
+                bytes[44..48].try_into().map(|b: [u8; 4]| if order.is_little() { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) }).unwrap();
+            let first_block_end = 48 + len as usize;
+            assert!(first_block_end < bytes.len(), "the sample has more than one block");
+            for cut in 48..first_block_end {
+                assert!(ImageSourceData::from_bytes(&bytes[..cut]).is_err(), "{order:?}: the first block cut at {cut} of {first_block_end}");
+            }
+            // A cut that leaves whole blocks is a valid, shorter file.
+            assert!(ImageSourceData::from_bytes(&bytes[..first_block_end]).is_ok());
+            for at in (36..bytes.len()).step_by(11) {
+                for flip in [0xff, 0x80, 0x01] {
+                    let mut damaged = bytes.clone();
+                    damaged[at] ^= flip;
+                    let Ok((model, _)) = ImageSourceData::from_bytes(&damaged) else { continue };
+                    let Ok((again, _)) = model.to_bytes(model.byte_order) else { continue };
+                    assert!(ImageSourceData::from_bytes(&again).is_ok(), "{order:?}: byte {at} ^ {flip:#x}: the model's own bytes do not parse");
+                }
+            }
+        }
     }
 
     #[test]
