@@ -74,10 +74,7 @@ impl DevelopSettings {
 
     pub fn from_json(v: &Value) -> Result<DevelopSettings, serde_json::Error> {
         let mut s: DevelopSettings = serde_json::from_value(v.clone())?;
-        if s.hdr.enabled
-            && s.process.process() < Process::V17
-            && v.get("hdr").and_then(Value::as_object).is_some_and(|h| !h.contains_key("max_ev"))
-        {
+        if s.hdr.enabled && s.process.process() < Process::V17 && v.get("hdr").and_then(Value::as_object).is_some_and(|h| !h.contains_key("max_ev")) {
             s.hdr.max_ev = Hdr::MAX_EV_BEFORE_V17;
         }
         Ok(s)
