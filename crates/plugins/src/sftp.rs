@@ -5,7 +5,7 @@
 //! |-----------------|------------------------------------------|---------------------------------|
 //! | `sftp.hostKey`  | `{server}`                               | `{host, port, fingerprint, trusted}` (no login) |
 //! | `sftp.stat`     | `{server, path}`                         | `{size, mtime, dir}` or null    |
-//! | `sftp.list`     | `{server, path}`                         | `[{name, dir, size, mtime}]`    |
+//! | `sftp.list`     | `{server, path}`                         | `[{name, dir, size, mtime}]` (at most [`MAX_LIST`]: a longer folder is cut after the first ones the server sends, then sorted) |
 //! | `sftp.mkdir`    | `{server, path, parents?}`               | null                            |
 //! | `sftp.rename`   | `{server, from, to, overwrite?}` (a file at `to` replaced only with `overwrite`) | null |
 //! | `sftp.remove`   | `{server, path}` (a file, or an empty folder) | null                       |
@@ -22,8 +22,10 @@
 //! A saved server is used only when its host is one of the plug-in's `sftp` hosts and the user
 //! lent it to the plug-in by name ([`Group::SavedServer`], asked about when a command they started
 //! names it); its login is read from the app's secret store only when a call logs in. With a
-//! folder saved for it, the plug-in's paths stay inside that folder (no `..`, an absolute path
-//! only below it); without one it reaches whatever the account reaches.
+//! folder saved for it, the plug-in's paths stay inside that folder (no `..`, nor one behind a
+//! `\`, an absolute path only below it; the folder itself is never removed nor renamed); without
+//! one it reaches whatever the account reaches. The check is on the path's text: a link made
+//! on the server that leads out of the folder is the server's.
 //!
 //! A host key must be trusted before anything is sent. A saved server's is the one pinned for it
 //! in the app (Trust Upload Server Host Key, `web.trustServer`), and nothing else: any other key
@@ -36,7 +38,9 @@
 //! `sftp.*` call naming the same server and login reuses it (at most [`MAX_SFTP_SESSIONS`] at
 //! once); it closes when the call ends. Transfers stream through the host: in a job their time
 //! doesn't count against the call's wall-clock budget, their bytes show on the row and a cancel
-//! stops them; elsewhere they stop when the budget runs out.
+//! stops them; elsewhere they stop when the budget runs out. A download that brings a different
+//! number of bytes than the server said the file has fails, and an upload whose file changed on
+//! the way fails naming it.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -187,7 +191,9 @@ pub trait SftpConn {
     fn is_closed(&self) -> bool;
     /// The file or folder at `path`; none when nothing is there.
     fn stat(&mut self, path: &str) -> Result<Option<SftpStat>, String>;
-    /// Folder `path`'s entries, sorted by name, at most `max`.
+    /// Folder `path`'s entries, sorted by name, at most `max`: a folder with more is cut short
+    /// after the first `max` the server sends (in its order, not by name), and what was kept is
+    /// sorted.
     fn list(&mut self, path: &str, max: usize) -> Result<Vec<SftpEntry>, String>;
     /// Makes folder `path` (its parent exists).
     fn mkdir(&mut self, path: &str) -> Result<(), String>;
@@ -235,17 +241,56 @@ struct Spec {
     login: LoginSpec,
 }
 
-/// A `Write` into a chunked local write.
-struct ToFile<'a>(&'a mut crate::safe_io::ChunkedWrite);
+/// A `Write` into a chunked local write that takes at most `left` more bytes (what the server
+/// said the file has): a stream that goes on past it is refused.
+struct ToFile<'a> {
+    to: &'a mut crate::safe_io::ChunkedWrite,
+    left: u64,
+}
 
 impl Write for ToFile<'_> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.write(buf)?;
+        let n = buf.len() as u64;
+        if n > self.left {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "more bytes came than the server said the file has"));
+        }
+        self.to.write(buf)?;
+        self.left = self.left.saturating_sub(n);
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
+}
+
+/// Longest server-written text (an error message) kept in an answer, in characters.
+const MAX_SERVER_TEXT: usize = 500;
+
+/// Text a server wrote, for an answer: control characters (a line break) become spaces, and it
+/// stops after [`MAX_SERVER_TEXT`] characters.
+fn server_text(e: &str) -> String {
+    let mut out: String = e.chars().map(|c| if c.is_control() { ' ' } else { c }).take(MAX_SERVER_TEXT).collect();
+    if e.chars().nth(MAX_SERVER_TEXT).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// A connection's answer with its error text made safe to hand on ([`server_text`]).
+fn from_server<T>(r: Result<T, String>) -> Result<T, String> {
+    r.map_err(|e| server_text(&e))
+}
+
+/// Whether a name a server listed is a file name: not empty, not `.` or `..`, no `/` or NUL.
+fn file_name_ok(n: &str) -> bool {
+    !n.is_empty() && n != "." && n != ".." && !n.contains(['/', '\0'])
+}
+
+/// `path` as the server's folder test sees it: empty and `.` parts dropped, one `/` between the
+/// rest, a leading `/` kept.
+fn normal(path: &str) -> String {
+    let joined = path.split('/').filter(|s| !s.is_empty() && *s != ".").collect::<Vec<_>>().join("/");
+    if path.starts_with('/') { format!("/{joined}") } else { joined }
 }
 
 fn stat_json(s: &SftpStat) -> Value {
@@ -297,7 +342,7 @@ impl CallContext<'_> {
                 let started = std::time::Instant::now();
                 let r = self.host.sftp_host_key(&spec.host, spec.port);
                 self.sftp_pause(started);
-                let fp = r.map_err(|e| format!("{method} {}: {e}", spec.host))?;
+                let fp = r.map_err(|e| format!("{method} {}: {}", spec.host, server_text(&e)))?;
                 return Ok(json!({"host": spec.host, "port": spec.port, "fingerprint": fp, "trusted": pins.contains(&fp)}));
             }
             Method::Stat => Op::Stat(Self::remote(&spec, p, method, "path")?),
@@ -322,13 +367,24 @@ impl CallContext<'_> {
                         at = if at.is_empty() && !absolute { part.to_string() } else { format!("{at}/{part}") };
                         all.push(at.clone());
                     }
+                    if spec.confined {
+                        // never a folder above the saved one: those are the account's, not the plug-in's
+                        let root = normal(&spec.base);
+                        all.retain(|a| root.is_empty() || root == "/" || *a == root || a.starts_with(&format!("{root}/")));
+                    }
                     Op::MkdirAll(all)
                 }
             }
             Method::Rename => {
-                Op::Rename(Self::remote(&spec, p, method, "from")?, Self::remote(&spec, p, method, "to")?, bool_arg(p, method, "overwrite")?)
+                let from = Self::remote(&spec, p, method, "from")?;
+                Self::not_the_saved_folder(&spec, method, &from)?;
+                Op::Rename(from, Self::remote(&spec, p, method, "to")?, bool_arg(p, method, "overwrite")?)
             }
-            Method::Remove => Op::Remove(Self::remote(&spec, p, method, "path")?),
+            Method::Remove => {
+                let path = Self::remote(&spec, p, method, "path")?;
+                Self::not_the_saved_folder(&spec, method, &path)?;
+                Op::Remove(path)
+            }
             Method::Upload => {
                 let from = self.path(str_arg(p, "from")?, false, true)?;
                 let to = Self::remote(&spec, p, method, "to")?;
@@ -349,9 +405,13 @@ impl CallContext<'_> {
         };
         let i = self.sftp_session(method, spec.key.clone(), &spec)?;
         match op {
-            Op::Stat(path) => Ok(self.sftp_conn(i)?.stat(&path)?.as_ref().map_or(Value::Null, stat_json)),
+            Op::Stat(path) => Ok(from_server(self.sftp_conn(i)?.stat(&path))?.as_ref().map_or(Value::Null, stat_json)),
             Op::List(path) => {
-                let entries = self.sftp_conn(i)?.list(&path, MAX_LIST)?;
+                let entries = from_server(self.sftp_conn(i)?.list(&path, MAX_LIST))?;
+                // what a server calls an entry is a plain name: never a path (a plug-in may join it into one)
+                if let Some(e) = entries.iter().find(|e| !file_name_ok(&e.name)) {
+                    return Err(format!("{method}: {path}: the server listed {:?}, which is not a file name", server_text(&e.name)));
+                }
                 Ok(Value::Array(
                     entries.iter().map(|e| json!({"name": e.name, "dir": e.stat.dir, "size": e.stat.size, "mtime": e.stat.mtime})).collect(),
                 ))
@@ -359,17 +419,17 @@ impl CallContext<'_> {
             Op::Mkdir(paths) => {
                 let conn = self.sftp_conn(i)?;
                 for path in paths {
-                    conn.mkdir(&path)?;
+                    from_server(conn.mkdir(&path))?;
                 }
                 Ok(Value::Null)
             }
             Op::MkdirAll(paths) => {
                 let conn = self.sftp_conn(i)?;
                 for at in paths {
-                    match conn.stat(&at)? {
+                    match from_server(conn.stat(&at))? {
                         Some(s) if s.dir => {}
                         Some(_) => return Err(format!("{method}: {at}: a file is there")),
-                        None => conn.mkdir(&at)?,
+                        None => from_server(conn.mkdir(&at))?,
                     }
                 }
                 Ok(Value::Null)
@@ -377,7 +437,7 @@ impl CallContext<'_> {
             Op::Rename(from, to, overwrite) => {
                 let conn = self.sftp_conn(i)?;
                 // as every other transfer call: nothing at `to` is replaced unless asked
-                let there = conn.stat(&to)?;
+                let there = from_server(conn.stat(&to))?;
                 match there {
                     Some(s) if s.dir => return Err(format!("{method}: {to}: a folder is there")),
                     Some(_) if !overwrite => {
@@ -385,19 +445,26 @@ impl CallContext<'_> {
                     }
                     _ => {}
                 }
-                conn.rename(&from, &to, there.is_some())?;
+                from_server(conn.rename(&from, &to, there.is_some()))?;
                 Ok(Value::Null)
             }
             Op::Remove(path) => {
                 let conn = self.sftp_conn(i)?;
-                let st = conn.stat(&path)?.ok_or_else(|| format!("{method}: {path}: nothing is there"))?;
-                conn.remove(&path, st.dir)?;
+                let st = from_server(conn.stat(&path))?.ok_or_else(|| format!("{method}: {path}: nothing is there"))?;
+                from_server(conn.remove(&path, st.dir))?;
                 Ok(Value::Null)
             }
             Op::Upload { mut file, size, to, overwrite } => {
+                // the file as it was when it was opened: a longer one is cut there
+                let mut file = (&mut file).take(size);
                 let n = self.sftp_transfer(method, size, |ctx, tick| {
-                    ctx.sftp_conn(i)?.upload(&mut file, &to, overwrite, tick).map_err(|e| format!("{method} {to}: {e}"))
+                    ctx.sftp_conn(i)?.upload(&mut file, &to, overwrite, tick).map_err(|e| format!("{method} {to}: {}", server_text(&e)))
                 })?;
+                if n != size {
+                    return Err(format!(
+                        "{method} {to}: the file changed while it was sent ({n} of {size} bytes went); what is on the server is not the file: send it again"
+                    ));
+                }
                 Ok(json!({"size": n}))
             }
             Op::Download { from, to, overwrite } => self.sftp_download(i, &from, &to, overwrite),
@@ -422,7 +489,8 @@ impl CallContext<'_> {
         let base = spec.base.trim_end_matches('/');
         if spec.confined {
             let outside = || format!("{method}: {path}: outside the saved server's folder {}", spec.base);
-            if path.split('/').any(|part| part == "..") {
+            // (`\` too: a server that reads it as a separator would see `sub\..\..` leave the folder)
+            if path.split(['/', '\\']).any(|part| part == "..") {
                 return Err(outside());
             }
             if path.starts_with('/') {
@@ -434,13 +502,29 @@ impl CallContext<'_> {
                 }
             }
         }
-        Ok(if path.starts_with('/') || spec.base.is_empty() {
+        let joined = if path.starts_with('/') || spec.base.is_empty() {
             path.to_string()
         } else if base.is_empty() {
             format!("/{path}")
         } else {
             format!("{base}/{path}")
-        })
+        };
+        if joined.len() > MAX_REMOTE_PATH {
+            return Err(format!(
+                "{method}: with the server's folder {} the path ({} bytes) is longer than {MAX_REMOTE_PATH} bytes",
+                spec.base,
+                joined.len()
+            ));
+        }
+        Ok(joined)
+    }
+
+    /// A saved server's folder itself is never removed nor renamed by a plug-in (it is the user's).
+    fn not_the_saved_folder(spec: &Spec, method: &str, path: &str) -> Result<(), String> {
+        if spec.confined && normal(path) == normal(&spec.base) {
+            return Err(format!("{method}: {path}: the saved server's folder itself stays as it is"));
+        }
+        Ok(())
     }
 
     /// `p.server`, checked: a host the plug-in may reach over SFTP and how to log in.
@@ -460,8 +544,7 @@ impl CallContext<'_> {
                 let host = host_name(&saved.host).ok_or_else(|| format!("{method}: the saved server {name:?} has no usable host"))?;
                 if !self.perms.allows_sftp(&host) {
                     // its host isn't told: the plug-in may not reach it
-                    let asked = self.askable.sftp.iter().find(|h| Permissions { sftp: vec![(*h).clone()], ..Default::default() }.allows_sftp(&host));
-                    return Err(match asked.cloned() {
+                    return Err(match self.askable_sftp(&host) {
                         Some(h) => format!("{method}: the saved server {name:?}: {}", self.refuse(Request::value(Group::Sftp, h))),
                         None => format!("{method}: the saved server {name:?} is not on one of the `sftp` hosts this plug-in asks for"),
                     });
@@ -472,14 +555,23 @@ impl CallContext<'_> {
                     return Err(format!("{method}: the saved server {name:?}: {}", self.refuse(r)));
                 }
                 let base = saved.path.trim().to_string();
+                if base.len() > MAX_REMOTE_PATH || base.contains(['\0', '\n', '\r']) {
+                    return Err(format!(
+                        "{method}: the saved server {name:?} has a folder that isn't a remote path (at most {MAX_REMOTE_PATH} bytes, no NUL or line breaks)"
+                    ));
+                }
+                let port = if saved.port == 0 { 22 } else { saved.port };
+                let saved_pin = Some(saved.pin.trim().to_string()).filter(|p| !p.is_empty());
+                // (the record as it is now: one saved again since is another connection)
+                let key = json!(["saved", lent, saved.user, host, port, base, saved_pin]).to_string();
                 Spec {
-                    key: format!("saved:{lent}"),
+                    key,
                     host,
-                    port: if saved.port == 0 { 22 } else { saved.port },
+                    port,
                     user: saved.user.clone(),
                     confined: !base.is_empty(),
                     base,
-                    saved_pin: Some(saved.pin.trim().to_string()).filter(|p| !p.is_empty()),
+                    saved_pin,
                     login: LoginSpec::Saved(name.to_string()),
                 }
             }
@@ -525,18 +617,25 @@ impl CallContext<'_> {
                     LoginSpec::Key { file, passphrase } => format!("key:{}:{}", file.display(), passphrase.as_deref().unwrap_or("")),
                     _ => String::new(),
                 };
-                Spec { key: format!("{user}@{host}:{port}|{base}|{how}"), host, port, user, base, saved_pin: None, confined: false, login }
+                // (a list, never text joined with separators a user name or folder could hold)
+                let key = json!([user, host, port, base, how]).to_string();
+                Spec { key, host, port, user, base, saved_pin: None, confined: false, login }
             }
             _ => return Err(format!("{method}: missing `server` (a saved upload server's name, or {{host, port?, user, …}})")),
         };
         if !matches!(spec.login, LoginSpec::Saved(_)) && !self.perms.allows_sftp(&spec.host) {
-            let asked = self.askable.sftp.iter().find(|h| Permissions { sftp: vec![(*h).clone()], ..Default::default() }.allows_sftp(&spec.host));
-            return Err(match asked.cloned() {
+            return Err(match self.askable_sftp(&spec.host) {
                 Some(h) => format!("{}: {}", spec.host, self.refuse(Request::value(Group::Sftp, h))),
                 None => format!("{}: not one of the `sftp` hosts this plug-in asks for", spec.host),
             });
         }
         Ok(spec)
+    }
+
+    /// The `sftp` host pattern of the manifest's request that would let the plug-in reach `host`
+    /// once the user allows it (`None`: no pattern asked for does).
+    fn askable_sftp(&self, host: &str) -> Option<String> {
+        self.askable.sftp.iter().find(|h| Permissions { sftp: vec![(*h).clone()], ..Default::default() }.allows_sftp(host)).cloned()
     }
 
     /// The host key fingerprints trusted for the server: a saved server's own pin only (the user's
@@ -572,11 +671,24 @@ impl CallContext<'_> {
         let login = match &spec.login {
             LoginSpec::Saved(name) => {
                 let saved = self.host.sftp_server(name, true).map_err(|e| format!("{method}: {e}"))?;
-                // changed since this call looked: its new host is checked again on the next call
-                if host_name(&saved.host).as_deref() != Some(spec.host.as_str()) || (if saved.port == 0 { 22 } else { saved.port }) != spec.port {
+                // changed since this call looked (its login must go with the user, folder and pinned key it was checked with)
+                let pin = Some(saved.pin.trim().to_string()).filter(|p| !p.is_empty());
+                let same = host_name(&saved.host).as_deref() == Some(spec.host.as_str())
+                    && (if saved.port == 0 { 22 } else { saved.port }) == spec.port
+                    && saved.user == spec.user
+                    && saved.path.trim() == spec.base
+                    && pin == spec.saved_pin;
+                if !same {
                     return Err(format!("{method}: the saved server {name:?} changed while the call ran; try again"));
                 }
-                saved.login.ok_or_else(|| format!("{method}: the saved server {name:?} has no login"))?
+                let login = saved.login.ok_or_else(|| format!("{method}: the saved server {name:?} has no login"))?;
+                // (what the call's answers and log hide, as the plug-in's own secrets are)
+                match &login {
+                    SftpLogin::Password(p) => crate::context::remember_secret(self.seen_secrets, p),
+                    SftpLogin::Key { passphrase: Some(p), .. } => crate::context::remember_secret(self.seen_secrets, p),
+                    SftpLogin::Key { .. } => {}
+                }
+                login
             }
             LoginSpec::Password { secret } => SftpLogin::Password(self.sftp_secret(method, secret)?),
             LoginSpec::Key { file, passphrase } => {
@@ -604,7 +716,7 @@ impl CallContext<'_> {
                 Ok(self.sftp.len().saturating_sub(1))
             }
             Err(SftpOpenError::HostKey { fingerprint }) => Err(self.sftp_untrusted(method, spec, &fingerprint, &pins)),
-            Err(SftpOpenError::Failed(e)) => Err(format!("{method} {}: {e}", spec.host)),
+            Err(SftpOpenError::Failed(e)) => Err(format!("{method} {}: {}", spec.host, server_text(&e))),
         }
     }
 
@@ -641,33 +753,25 @@ impl CallContext<'_> {
         total: u64,
         run: impl FnOnce(&mut Self, &mut dyn FnMut(u64) -> bool) -> Result<T, String>,
     ) -> Result<T, String> {
-        let (job, deadline, halt) = (self.job, self.deadline, self.stop);
-        let mut late = false;
+        let (job, stop) = (self.job, crate::context::Stopper::new(self.job, self.stop, self.deadline));
         let mut shown: Option<std::time::Instant> = None;
-        let mut tick = |done: u64| match job {
-            Some(j) => {
-                if shown.is_none_or(|t| t.elapsed() >= COPY_TICK) {
-                    j.progress(done, total, JobUnit::Bytes);
-                    shown = Some(std::time::Instant::now());
-                }
-                !j.cancelled()
+        let mut tick = |done: u64| {
+            if let Some(j) = job
+                && shown.is_none_or(|t| t.elapsed() >= COPY_TICK)
+            {
+                j.progress(done, total, JobUnit::Bytes);
+                shown = Some(std::time::Instant::now());
             }
-            None if halt.is_some_and(|s| s.cancelled()) => false,
-            None => {
-                late = deadline.is_some_and(|d| std::time::Instant::now() >= d);
-                !late
-            }
+            !stop.should_stop()
         };
         let started = std::time::Instant::now();
         let r = run(self, &mut tick);
         self.sftp_pause(started);
-        if let Some(halt) = halt.filter(|s| r.is_err() && s.cancelled()) {
+        if let Some(halt) = stop.halted(r.is_err()) {
             return Err(format!("{method}: {}", crate::context::stopped(halt)));
         }
-        if late && r.is_err() {
-            return Err(format!(
-                "{method}: the call's time budget ran out (a command declared as a job (\"job\": true) may transfer for as long as it takes)"
-            ));
+        if stop.out_of_time() && r.is_err() {
+            return Err(format!("{method}: {}", crate::context::budget_ran_out("transfer")));
         }
         r
     }
@@ -676,14 +780,18 @@ impl CallContext<'_> {
     /// `to` unless it all came.
     fn sftp_download(&mut self, i: usize, from: &str, to: &std::path::Path, overwrite: bool) -> Result<Value, String> {
         const M: &str = "sftp.download";
-        let st = self.sftp_conn(i)?.stat(from)?.ok_or_else(|| format!("{M}: {from}: nothing is there"))?;
+        let st = from_server(self.sftp_conn(i)?.stat(from))?.ok_or_else(|| format!("{M}: {from}: nothing is there"))?;
         if st.dir {
             return Err(format!("{M}: {from}: a folder, not a file"));
         }
         let mut w = crate::safe_io::ChunkedWrite::begin(to, overwrite).map_err(|e| format!("{M}: {}: {e}", to.display()))?;
-        self.sftp_transfer(M, st.size, |ctx, tick| {
-            ctx.sftp_conn(i)?.download(from, &mut ToFile(&mut w), tick).map_err(|e| format!("{M} {from}: {e}"))
+        let got = self.sftp_transfer(M, st.size, |ctx, tick| {
+            ctx.sftp_conn(i)?.download(from, &mut ToFile { to: &mut w, left: st.size }, tick).map_err(|e| format!("{M} {from}: {}", server_text(&e)))
         })?;
+        // (dropping `w` removes what came: nothing is left at `to` unless it is the file)
+        if got != st.size {
+            return Err(format!("{M}: {from}: {got} bytes came, but the server said the file has {}; nothing was saved", st.size));
+        }
         let n = w.finish().map_err(|e| format!("{M}: {}: {e}", to.display()))?;
         Ok(json!({"size": n}))
     }
@@ -710,4 +818,79 @@ enum Op {
         to: PathBuf,
         overwrite: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The host name this file accepts is the one a manifest's `sftp` pattern can name: one rule,
+    /// kept in `permissions` (`valid_host_pattern`), and a copy here that must agree with it.
+    #[test]
+    fn a_host_name_is_what_a_manifest_host_pattern_can_name() {
+        let hosts = [
+            "files.example.org",
+            "a",
+            "A.Example.Org",
+            " files.example.org ",
+            "127.0.0.1",
+            "a-b.c",
+            "",
+            ".",
+            ".a",
+            "a.",
+            "a b",
+            "a_b",
+            "a/b",
+            "a:22",
+            "[::1]",
+            "f\u{fc}r.example.org",
+            "a\0b",
+        ];
+        for h in hosts.iter().map(|h| h.to_string()).chain([format!("{}.org", "a".repeat(249)), "a".repeat(253), "a".repeat(254)]) {
+            let pattern = Permissions { sftp: vec![h.trim().to_ascii_lowercase()], ..Default::default() };
+            assert_eq!(host_name(&h).is_some(), pattern.validate().is_ok(), "{h:?}");
+        }
+        assert_eq!(host_name(" Files.Example.ORG ").as_deref(), Some("files.example.org"));
+    }
+
+    /// What a server writes is one line of at most [`MAX_SERVER_TEXT`] characters when it is passed on.
+    #[test]
+    fn server_text_is_one_bounded_line() {
+        assert_eq!(server_text("ok"), "ok");
+        assert_eq!(server_text("a\nb\r\tc\u{0}"), "a b  c ");
+        let at = "x".repeat(MAX_SERVER_TEXT);
+        assert_eq!(server_text(&at), at, "exactly the cap is kept whole");
+        assert_eq!(server_text(&format!("{at}y")), format!("{at}…"), "one more is cut, and says so");
+        // by characters, never inside one
+        let wide = "\u{e9}".repeat(MAX_SERVER_TEXT + 1);
+        assert_eq!(server_text(&wide).chars().count(), MAX_SERVER_TEXT + 1);
+    }
+
+    #[test]
+    fn a_listed_name_is_a_file_name_or_it_is_not() {
+        for ok in ["a", "a b", "..x", "x..", ".hidden", "back\\slash", "x\ny", "\u{e9}"] {
+            assert!(file_name_ok(ok), "{ok:?}");
+        }
+        for bad in ["", ".", "..", "a/b", "/", "/a", "a/", "x\0y"] {
+            assert!(!file_name_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_is_compared_by_its_parts() {
+        for (path, want) in [
+            ("/srv/www", "/srv/www"),
+            ("/srv/www/", "/srv/www"),
+            ("/srv//www/./", "/srv/www"),
+            ("srv/www", "srv/www"),
+            ("./srv/www/.", "srv/www"),
+            ("/", "/"),
+            ("", ""),
+            (".", ""),
+            ("/.", "/"),
+        ] {
+            assert_eq!(normal(path), want, "{path:?}");
+        }
+    }
 }
