@@ -46,6 +46,8 @@ const EMBEDDED: &[(&str, &[&str])] = &[
     ("docs/whats-new.md", &["lcc-ui-egui"]),
     // `tests_gpu_text.rs` checks the LR-BEHAV-GPU row against the code
     ("docs/parity-checklist.md", &["lcc-engine"]),
+    // a test in `cmd/plugins.rs` ties the plug-in guide's caps and limits to the code
+    ("docs/plugins.md", &["lcc-engine"]),
     ("docs/midi/smc-mixer.toml", &["lcc-engine", "lcc-ui-egui"]),
     ("docs/raw/coverage-sweep.tsv", &["lcc-raw"]),
     ("docs/raf-corpus.sha256", &["lcc-raw"]),
