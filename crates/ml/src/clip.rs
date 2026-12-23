@@ -17,10 +17,31 @@ use crate::encoder::{Encoder, RgbImage, preprocess_image};
 use crate::manifest::{Commercial, InputSpec, Licence, MANIFEST_FILE, MANIFEST_VERSION, ModelFile, ModelManifest, Role, VerifyError, sha256_file};
 use crate::queue::{Ctx, JobError};
 use crate::store::l2_normalize;
+use crate::tags::PHOTO_PROMPT_PREFIX;
 use crate::tokenizer::{Tokenizer, TokenizerError};
 use crate::weights::{SafetensorsFile, WeightsError, encode_f32_safetensors};
 
 const LAYER_NORM_EPS: f64 = 1e-5;
+
+/// The files a CLIP model directory is read from, by fixed name. The manifest must list every one, so each is size- and
+/// hash-checked before it is read ([`ModelManifest::require_files`]).
+pub const WEIGHTS_FILE: &str = "model.safetensors";
+pub const VOCAB_FILE: &str = "vocab.json";
+pub const MERGES_FILE: &str = "merges.txt";
+const REQUIRED_FILES: [&str; 3] = [WEIGHTS_FILE, VOCAB_FILE, MERGES_FILE];
+
+/// The most text positions a checkpoint may have (CLIP's own is 77; long-context variants are a few hundred). The
+/// causal mask and the attention maps are `context_len` squared, so a checkpoint cannot be allowed to name any number.
+pub const MAX_CONTEXT_LEN: usize = 1024;
+
+/// Texts shorter than this many positions are embedded as written; at or above it, search queries are wrapped in photo
+/// prompts ([`prompt_variants`]).
+const MIN_CONTEXT_FOR_PROMPT_VARIANTS: usize = 16;
+
+/// The error for a tower that fails: the device's when the GPU ran it (the CPU takes the job over), else the job's own.
+fn tower_error(on_gpu: bool, why: String) -> JobError {
+    if on_gpu { JobError::Device(why) } else { JobError::Failed(why) }
+}
 
 #[derive(Debug, Error)]
 pub enum ClipError {
@@ -273,6 +294,9 @@ fn infer_arch(st: &SafetensorsFile, manifest: &ModelManifest) -> Result<ArchSpec
         return Err(ClipError::InvalidArchitecture("invalid text position_embedding shape".into()));
     }
     let context_len = pos_emb.shape[0];
+    if context_len == 0 || context_len > MAX_CONTEXT_LEN {
+        return Err(ClipError::InvalidArchitecture(format!("the text tower has {context_len} positions (expected 1..={MAX_CONTEXT_LEN})")));
+    }
 
     let mut text_layers = 0usize;
     while st.contains(&format!("text_model.encoder.layers.{text_layers}.self_attn.q_proj.weight")) {
@@ -357,7 +381,11 @@ fn load_text_tower(st: &mut SafetensorsFile, arch: ArchSpec, device: CandleDevic
     let final_ln = LayerNorm::load(st, "text_model.final_layer_norm", arch.text_hidden, &device)?;
     let text_projection = Linear::load(st, "text_projection", arch.embed_dim, arch.text_hidden, false, &device)?;
 
-    let mut mask_vals = vec![0.0f32; arch.context_len * arch.context_len];
+    let cells = arch
+        .context_len
+        .checked_mul(arch.context_len)
+        .ok_or_else(|| WeightsError::Device { name: "causal_mask".into(), message: "the text context is too long".into() })?;
+    let mut mask_vals = vec![0.0f32; cells];
     for q in 0..arch.context_len {
         for k in (q + 1)..arch.context_len {
             if let Some(slot) = mask_vals.get_mut(q * arch.context_len + k) {
@@ -560,6 +588,20 @@ fn check_accel(
     Ok(acc)
 }
 
+/// Every token id in `vocab.json` must name a row of the text tower's token embedding: the CPU refuses an id past the
+/// end, but the GPU kernel reads one as a zero embedding, so a vocabulary that doesn't belong to the weights would give
+/// different (and silently wrong) answers on the two.
+fn check_vocab_fits(vocab_json: &[u8], rows: usize) -> Result<(), ClipError> {
+    let vocab: std::collections::HashMap<String, u32> =
+        serde_json::from_slice(vocab_json).map_err(|e| TokenizerError::InvalidVocab(e.to_string()))?;
+    match vocab.values().copied().max() {
+        Some(max) if !usize::try_from(max).is_ok_and(|m| m < rows) => Err(ClipError::InvalidArchitecture(format!(
+            "{VOCAB_FILE} has token id {max}, but the text tower's token embedding has only {rows} rows: the vocabulary is not this model's"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Loaded CLIP ViT + Text encoder ready for [`crate::Queue`] execution.
 pub struct Clip {
     manifest: ModelManifest,
@@ -570,60 +612,53 @@ pub struct Clip {
     cpu_text: Mutex<Option<Arc<TextTower>>>,
     /// Makes the GPU runner for a tower ([`Clip::with_accelerator`]).
     accel: Option<AccelFactory>,
-    /// Each tower's GPU runner once made, or why there is none.
-    gpu_vision: Mutex<Option<Result<Arc<dyn Accelerator>, String>>>,
-    gpu_text: Mutex<Option<Result<Arc<dyn Accelerator>, String>>>,
+    /// Each tower's GPU runner once made and checked. A failure is not kept: the queue asks for the GPU again after
+    /// [`crate::Queue::set_preference`], and that has to be able to work.
+    gpu_vision: Mutex<Option<Arc<dyn Accelerator>>>,
+    gpu_text: Mutex<Option<Arc<dyn Accelerator>>>,
 }
 
 impl Clip {
     /// Verify `dir` against its `manifest.json` (checking file sizes and SHA-256 digests) and load the CLIP vision
     /// and text towers plus BPE tokenizer.
     pub fn load(dir: &Path) -> Result<Self, ClipError> {
-        let manifest = ModelManifest::verify_dir(dir)?;
-        let weights_path = dir.join("model.safetensors");
-        let st = SafetensorsFile::open(&weights_path)?;
-        let arch = infer_arch(&st, &manifest)?;
-        drop(st);
-
-        let vocab_bytes = crate::tokenizer::read_bounded(&dir.join("vocab.json"))?;
-        let merges_str = crate::tokenizer::read_bounded_text(&dir.join("merges.txt"))?;
-        let tokenizer = Tokenizer::from_json_and_merges(&vocab_bytes, &merges_str, arch.context_len)?;
-        let cpu = load_towers(&weights_path, arch, CandleDevice::Cpu)?;
-
-        Ok(Self {
-            manifest,
-            weights_path,
-            arch,
-            tokenizer,
-            cpu_vision: Mutex::new(Some(Arc::new(cpu.vision))),
-            cpu_text: Mutex::new(Some(Arc::new(cpu.text))),
-            accel: None,
-            gpu_vision: Mutex::new(None),
-            gpu_text: Mutex::new(None),
-        })
+        Self::open(dir, true)
     }
 
     /// Open an already-installed model directory (`manifest.json` + exact file sizes + `.safetensors` header + BPE
     /// tokenizer) without re-computing SHA-256 over multi-hundred-megabyte weights on the UI thread, deferring weight
     /// tensor loading to the worker thread on first `encode_images` / `encode_text`.
     pub fn load_lazy(dir: &Path) -> Result<Self, ClipError> {
-        let manifest = ModelManifest::verify_dir_sizes(dir)?;
-        let weights_path = dir.join("model.safetensors");
+        Self::open(dir, false)
+    }
+
+    /// `load` (`eager`: hash every file, load the CPU towers now) or `load_lazy` (sizes only, towers on first use).
+    fn open(dir: &Path, eager: bool) -> Result<Self, ClipError> {
+        let manifest = if eager { ModelManifest::verify_dir(dir)? } else { ModelManifest::verify_dir_sizes(dir)? };
+        manifest.require_files(&REQUIRED_FILES).map_err(VerifyError::from)?;
+        let weights_path = dir.join(WEIGHTS_FILE);
         let st = SafetensorsFile::open(&weights_path)?;
         let arch = infer_arch(&st, &manifest)?;
         drop(st);
 
-        let vocab_bytes = crate::tokenizer::read_bounded(&dir.join("vocab.json"))?;
-        let merges_str = crate::tokenizer::read_bounded_text(&dir.join("merges.txt"))?;
+        let vocab_bytes = crate::tokenizer::read_bounded(&dir.join(VOCAB_FILE))?;
+        let merges_str = crate::tokenizer::read_bounded_text(&dir.join(MERGES_FILE))?;
         let tokenizer = Tokenizer::from_json_and_merges(&vocab_bytes, &merges_str, arch.context_len)?;
+        check_vocab_fits(&vocab_bytes, arch.vocab_size)?;
+        let (cpu_vision, cpu_text) = if eager {
+            let cpu = load_towers(&weights_path, arch, CandleDevice::Cpu)?;
+            (Some(Arc::new(cpu.vision)), Some(Arc::new(cpu.text)))
+        } else {
+            (None, None)
+        };
 
         Ok(Self {
             manifest,
             weights_path,
             arch,
             tokenizer,
-            cpu_vision: Mutex::new(None),
-            cpu_text: Mutex::new(None),
+            cpu_vision: Mutex::new(cpu_vision),
+            cpu_text: Mutex::new(cpu_text),
             accel: None,
             gpu_vision: Mutex::new(None),
             gpu_text: Mutex::new(None),
@@ -637,19 +672,24 @@ impl Clip {
         self
     }
 
-    /// The GPU runner for one tower, made (and checked against the CPU) on first use.
+    /// The GPU runner for one tower, made (and checked against the CPU) on first use, and again on the next use after
+    /// a failure.
     fn ensure_gpu(&self, text: bool) -> Result<Arc<dyn Accelerator>, JobError> {
         let slot = if text { &self.gpu_text } else { &self.gpu_vision };
         let mut guard = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(r) = guard.as_ref() {
-            return r.clone().map_err(JobError::Device);
+        if let Some(acc) = guard.as_ref() {
+            return Ok(Arc::clone(acc));
         }
-        let made = self.make_gpu(text);
-        if let Err(why) = &made {
-            log::warn!("clip: the {} tower stays on the CPU: {why}", if text { "text" } else { "vision" });
+        match self.make_gpu(text) {
+            Ok(acc) => {
+                *guard = Some(Arc::clone(&acc));
+                Ok(acc)
+            }
+            Err(why) => {
+                log::warn!("clip: the {} tower stays on the CPU: {why}", if text { "text" } else { "vision" });
+                Err(JobError::Device(why))
+            }
         }
-        *guard = Some(made.clone());
-        made.map_err(JobError::Device)
     }
 
     fn make_gpu(&self, text: bool) -> Result<Arc<dyn Accelerator>, String> {
@@ -727,18 +767,16 @@ impl Clip {
             run_cpu_vision(&vision, &flat, b, h, w, Some(ctx))?
         };
         if raw.len() != b * self.arch.embed_dim {
-            let err = format!("vision encoder returned {} values, expected {}", raw.len(), b * self.arch.embed_dim);
-            return Err(if gpu.is_some() { JobError::Device(err) } else { JobError::Failed(err) });
+            return Err(tower_error(gpu.is_some(), format!("vision encoder returned {} values, expected {}", raw.len(), b * self.arch.embed_dim)));
         }
 
         let mut out = Vec::with_capacity(b);
         for chunk in raw.chunks_exact(self.arch.embed_dim) {
             let mut vec = chunk.to_vec();
             if !l2_normalize(&mut vec) {
-                let err = "vision encoder produced non-finite or zero-norm embedding".to_string();
                 // from the GPU it is the device's fault (a driver passing the check on its test input, then not on a
                 // photo): the CPU takes over instead of the photo failing
-                return Err(if gpu.is_some() { JobError::Device(err) } else { JobError::Failed(err) });
+                return Err(tower_error(gpu.is_some(), "vision encoder produced non-finite or zero-norm embedding".into()));
             }
             out.push(vec);
         }
@@ -748,7 +786,7 @@ impl Clip {
     fn forward_text_on(&self, text: &str, ctx: &Ctx, gpu: Option<&dyn Accelerator>) -> Result<Vec<f32>, JobError> {
         ctx.check()?;
         let seq = self.arch.context_len;
-        let prompts = if seq >= 16 { prompt_variants(text) } else { vec![text.to_string()] };
+        let prompts = text_prompts(text, seq);
         let b = prompts.len().max(1);
         let mut flat_ids = Vec::with_capacity(b * seq);
         let mut eos_indices = Vec::with_capacity(b);
@@ -766,16 +804,14 @@ impl Clip {
             run_cpu_text(&text_tower, &flat_ids, &eos_indices, b, seq, self.arch.text_hidden, Some(ctx))?
         };
         if raw.len() != b * self.arch.embed_dim {
-            let err = format!("text encoder returned {} values, expected {}", raw.len(), b * self.arch.embed_dim);
-            return Err(if gpu.is_some() { JobError::Device(err) } else { JobError::Failed(err) });
+            return Err(tower_error(gpu.is_some(), format!("text encoder returned {} values, expected {}", raw.len(), b * self.arch.embed_dim)));
         }
 
         let mut sum = vec![0.0f32; self.arch.embed_dim];
         for chunk in raw.chunks_exact(self.arch.embed_dim) {
             let mut vec = chunk.to_vec();
             if !l2_normalize(&mut vec) {
-                let err = "text encoder produced non-finite or zero-norm embedding".to_string();
-                return Err(if gpu.is_some() { JobError::Device(err) } else { JobError::Failed(err) });
+                return Err(tower_error(gpu.is_some(), "text encoder produced non-finite or zero-norm embedding".into()));
             }
             for (s, &v) in sum.iter_mut().zip(vec.iter()) {
                 *s += v;
@@ -908,7 +944,7 @@ impl Clip {
             ("text_projection.weight", &[embed_dim, d], &text_proj),
         ]);
 
-        let st_path = dir.join("model.safetensors");
+        let st_path = dir.join(WEIGHTS_FILE);
         std::fs::write(&st_path, &st_bytes).map_err(|e| e.to_string())?;
         let (st_size, st_sha) = sha256_file(&st_path, u64::MAX).map_err(|e| e.to_string())?;
 
@@ -920,7 +956,7 @@ impl Clip {
             "blue</w>": 4,
             "<|endoftext|>": 5
         }"#;
-        let vocab_path = dir.join("vocab.json");
+        let vocab_path = dir.join(VOCAB_FILE);
         std::fs::write(&vocab_path, vocab_json).map_err(|e| e.to_string())?;
         let (vocab_size_bytes, vocab_sha) = sha256_file(&vocab_path, u64::MAX).map_err(|e| e.to_string())?;
 
@@ -931,7 +967,7 @@ impl Clip {
             "o c\noc e\noce a\nocea n</w>\n",
             "b l\nbl u\nblu e</w>\n"
         );
-        let merges_path = dir.join("merges.txt");
+        let merges_path = dir.join(MERGES_FILE);
         std::fs::write(&merges_path, merges_txt.as_bytes()).map_err(|e| e.to_string())?;
         let (merges_size_bytes, merges_sha) = sha256_file(&merges_path, u64::MAX).map_err(|e| e.to_string())?;
 
@@ -944,9 +980,9 @@ impl Clip {
             embed_dim: embed_dim as u32,
             input: InputSpec { width: input_px as u32, height: input_px as u32, mean: [0.5, 0.5, 0.5], std: [0.5, 0.5, 0.5] },
             files: vec![
-                ModelFile { name: "model.safetensors".into(), sha256: st_sha, size_bytes: st_size },
-                ModelFile { name: "vocab.json".into(), sha256: vocab_sha, size_bytes: vocab_size_bytes },
-                ModelFile { name: "merges.txt".into(), sha256: merges_sha, size_bytes: merges_size_bytes },
+                ModelFile { name: WEIGHTS_FILE.into(), sha256: st_sha, size_bytes: st_size },
+                ModelFile { name: VOCAB_FILE.into(), sha256: vocab_sha, size_bytes: vocab_size_bytes },
+                ModelFile { name: MERGES_FILE.into(), sha256: merges_sha, size_bytes: merges_size_bytes },
             ],
             licence: Licence {
                 spdx: "MIT".into(),
@@ -963,19 +999,26 @@ impl Clip {
     }
 }
 
+/// The texts the text tower embeds for `text` with a context of `context_len` positions: its [`prompt_variants`] when the
+/// context is long enough for them (CLIP's own 77 is), else the text as written.
+fn text_prompts(text: &str, context_len: usize) -> Vec<String> {
+    if context_len >= MIN_CONTEXT_FOR_PROMPT_VARIANTS { prompt_variants(text) } else { vec![text.to_string()] }
+}
+
 /// Expand a user search query into zero-shot CLIP photo prompt variants (Radford et al., ICML 2021 §3.1.4).
 ///
 /// CLIP text towers are trained on image captions (`"a photo of …"`); bare nouns (`"human"`, `"dog"`, `"car"`)
 /// otherwise sit in a narrower similarity band and can align with text/signage in images. Wrapping bare queries in
 /// `"a photo of …"` / `"a photo of a …"` and averaging their unit text embeddings boosts visual matches while
-/// pushing unrelated photos well below the filter threshold.
+/// pushing unrelated photos well below the filter threshold. A text that already is a caption (it starts with
+/// [`PHOTO_PROMPT_PREFIX`], "photo of", "an image of", …) is kept as written.
 pub fn prompt_variants(text: &str) -> Vec<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return vec![String::new()];
     }
     let lower = trimmed.to_lowercase();
-    for prefix in ["a photo of ", "photo of ", "photos of ", "an image of ", "image of ", "a picture of ", "picture of "] {
+    for prefix in [PHOTO_PROMPT_PREFIX, "photo of ", "photos of ", "an image of ", "image of ", "a picture of ", "picture of "] {
         if lower.starts_with(prefix) {
             return vec![trimmed.to_string()];
         }
@@ -986,12 +1029,12 @@ pub fn prompt_variants(text: &str) -> Vec<String> {
         || (last_word.len() > 3 && last_word.ends_with('s') && !last_word.ends_with("ss") && !last_word.ends_with("us"));
     if has_determiner || is_plural {
         if last_word == "people" || last_word == "humans" {
-            return vec![format!("a photo of {trimmed}"), "a photo of a person".to_string()];
+            return vec![format!("{PHOTO_PROMPT_PREFIX}{trimmed}"), format!("{PHOTO_PROMPT_PREFIX}a person")];
         }
-        return vec![format!("a photo of {trimmed}")];
+        return vec![format!("{PHOTO_PROMPT_PREFIX}{trimmed}")];
     }
     let article = if lower.chars().next().is_some_and(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u')) { "an" } else { "a" };
-    vec![format!("a photo of {trimmed}"), format!("a photo of {article} {trimmed}")]
+    vec![format!("{PHOTO_PROMPT_PREFIX}{trimmed}"), format!("{PHOTO_PROMPT_PREFIX}{article} {trimmed}")]
 }
 
 impl Encoder for Clip {
@@ -1187,6 +1230,30 @@ mod tests {
         assert_eq!(prompt_variants("a photo of a cat"), vec!["a photo of a cat"]);
     }
 
+    /// One transformer block's tensors under `prefix`, in HuggingFace names and shapes.
+    fn push_block(named: &mut Vec<(String, Vec<usize>, Vec<f32>)>, prefix: &str, d: usize, inter: usize, b: &BlockWeights) {
+        for (name, shape, data) in [
+            ("layer_norm1.weight", vec![d], &b.ln1_w),
+            ("layer_norm1.bias", vec![d], &b.ln1_b),
+            ("self_attn.q_proj.weight", vec![d, d], &b.q_w),
+            ("self_attn.q_proj.bias", vec![d], &b.q_b),
+            ("self_attn.k_proj.weight", vec![d, d], &b.k_w),
+            ("self_attn.k_proj.bias", vec![d], &b.k_b),
+            ("self_attn.v_proj.weight", vec![d, d], &b.v_w),
+            ("self_attn.v_proj.bias", vec![d], &b.v_b),
+            ("self_attn.out_proj.weight", vec![d, d], &b.o_w),
+            ("self_attn.out_proj.bias", vec![d], &b.o_b),
+            ("layer_norm2.weight", vec![d], &b.ln2_w),
+            ("layer_norm2.bias", vec![d], &b.ln2_b),
+            ("mlp.fc1.weight", vec![inter, d], &b.fc1_w),
+            ("mlp.fc1.bias", vec![inter], &b.fc1_b),
+            ("mlp.fc2.weight", vec![d, inter], &b.fc2_w),
+            ("mlp.fc2.bias", vec![d], &b.fc2_b),
+        ] {
+            named.push((format!("{prefix}.{name}"), shape, data.clone()));
+        }
+    }
+
     /// `v` as a `.safetensors` checkpoint's vision half (HuggingFace names), loaded back as the CPU encoder's tower.
     fn cpu_tower_of(v: &VisionTowerWeights) -> (VisionTower, ArchSpec) {
         let d = v.hidden;
@@ -1201,27 +1268,7 @@ mod tests {
             ("visual_projection.weight".into(), vec![v.embed_dim, d], v.projection.clone()),
         ];
         for (i, b) in v.blocks.iter().enumerate() {
-            let p = format!("vision_model.encoder.layers.{i}");
-            for (name, shape, data) in [
-                ("layer_norm1.weight", vec![d], &b.ln1_w),
-                ("layer_norm1.bias", vec![d], &b.ln1_b),
-                ("self_attn.q_proj.weight", vec![d, d], &b.q_w),
-                ("self_attn.q_proj.bias", vec![d], &b.q_b),
-                ("self_attn.k_proj.weight", vec![d, d], &b.k_w),
-                ("self_attn.k_proj.bias", vec![d], &b.k_b),
-                ("self_attn.v_proj.weight", vec![d, d], &b.v_w),
-                ("self_attn.v_proj.bias", vec![d], &b.v_b),
-                ("self_attn.out_proj.weight", vec![d, d], &b.o_w),
-                ("self_attn.out_proj.bias", vec![d], &b.o_b),
-                ("layer_norm2.weight", vec![d], &b.ln2_w),
-                ("layer_norm2.bias", vec![d], &b.ln2_b),
-                ("mlp.fc1.weight", vec![v.intermediate, d], &b.fc1_w),
-                ("mlp.fc1.bias", vec![v.intermediate], &b.fc1_b),
-                ("mlp.fc2.weight", vec![d, v.intermediate], &b.fc2_w),
-                ("mlp.fc2.bias", vec![d], &b.fc2_b),
-            ] {
-                named.push((format!("{p}.{name}"), shape, data.clone()));
-            }
+            push_block(&mut named, &format!("vision_model.encoder.layers.{i}"), d, v.intermediate, b);
         }
         let refs: Vec<(&str, &[usize], &[f32])> = named.iter().map(|(n, s, d)| (n.as_str(), s.as_slice(), d.as_slice())).collect();
         let dir = std::env::temp_dir().join(format!("lcc-ml-onnx-tower-{}-{:?}", std::process::id(), std::thread::current().id()));
@@ -1266,5 +1313,195 @@ mod tests {
         let got = session.run_one(lcc_onnxrt::Tensor::new(vec![b, 3, h, w], img.clone()).unwrap()).unwrap();
         assert_eq!(got.shape, vec![b, v.embed_dim]);
         agree(&got.data, &want).unwrap();
+    }
+    // ---- loading: what a checkpoint may name, and what its manifest must cover ----
+
+    /// Rewrites `manifest.json` so every listed file's size and SHA-256 match what is on disk now, after `edit`.
+    fn repin(dir: &Path, edit: impl FnOnce(&mut ModelManifest)) {
+        let mut m = ModelManifest::read_dir(dir).unwrap();
+        for f in &mut m.files {
+            let (size, sha) = sha256_file(&dir.join(&f.name), u64::MAX).unwrap();
+            f.size_bytes = size;
+            f.sha256 = sha;
+        }
+        edit(&mut m);
+        std::fs::write(dir.join(MANIFEST_FILE), serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("lcc-ml-clip-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// Just the tensors `infer_arch` reads the shapes of, for a 2-wide model with `ctx_len` text positions.
+    fn probe_checkpoint(ctx_len: usize) -> (std::path::PathBuf, ModelManifest) {
+        let (vh, th, patch, inter, embed, vocab) = (2usize, 2usize, 8usize, 4usize, 4usize, 16usize);
+        let zeros = |n: usize| vec![0.0f32; n];
+        let bytes = encode_f32_safetensors(&[
+            ("visual_projection.weight", &[embed, vh], &zeros(embed * vh)),
+            ("vision_model.embeddings.patch_embedding.weight", &[vh, 3, patch, patch], &zeros(vh * 3 * patch * patch)),
+            ("vision_model.encoder.layers.0.self_attn.q_proj.weight", &[vh, vh], &zeros(vh * vh)),
+            ("vision_model.encoder.layers.0.mlp.fc1.weight", &[inter, vh], &zeros(inter * vh)),
+            ("text_model.embeddings.token_embedding.weight", &[vocab, th], &zeros(vocab * th)),
+            ("text_model.embeddings.position_embedding.weight", &[ctx_len, th], &zeros(ctx_len * th)),
+            ("text_model.encoder.layers.0.self_attn.q_proj.weight", &[th, th], &zeros(th * th)),
+            ("text_model.encoder.layers.0.mlp.fc1.weight", &[inter, th], &zeros(inter * th)),
+        ]);
+        let dir = temp_dir(&format!("probe{ctx_len}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(WEIGHTS_FILE);
+        std::fs::write(&path, bytes).unwrap();
+        let manifest = ModelManifest {
+            version: MANIFEST_VERSION,
+            id: "probe".into(),
+            name: "Probe".into(),
+            role: Role::Embedder,
+            version_tag: "t".into(),
+            embed_dim: embed as u32,
+            input: InputSpec { width: 16, height: 16, mean: [0.0; 3], std: [1.0; 3] },
+            files: vec![ModelFile { name: WEIGHTS_FILE.into(), sha256: "0".repeat(64), size_bytes: 1 }],
+            licence: Licence { spdx: "MIT".into(), commercial: Commercial::Allowed, url: String::new(), attribution: String::new() },
+            notes: String::new(),
+        };
+        (path, manifest)
+    }
+
+    fn arch_of(ctx_len: usize) -> Result<ArchSpec, ClipError> {
+        let (path, manifest) = probe_checkpoint(ctx_len);
+        let st = SafetensorsFile::open(&path).unwrap();
+        let arch = infer_arch(&st, &manifest);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        arch
+    }
+
+    /// A checkpoint that names a huge text context is an error, not a ~40 GB attention mask: the longest context is
+    /// accepted, one more is not, and so is none at all.
+    #[test]
+    fn the_text_context_a_checkpoint_may_name_is_capped() {
+        assert_eq!(arch_of(MAX_CONTEXT_LEN).unwrap().context_len, MAX_CONTEXT_LEN);
+        assert_eq!(arch_of(77).unwrap().context_len, 77);
+        for ctx in [MAX_CONTEXT_LEN + 1, 100_000] {
+            let why = arch_of(ctx).unwrap_err().to_string();
+            assert!(why.contains(&ctx.to_string()) && why.contains("positions"), "{why}");
+        }
+        assert!(matches!(arch_of(0), Err(ClipError::InvalidArchitecture(_))));
+    }
+
+    /// A manifest that does not list a file the model is read from would pass "verified" with that file unchecked.
+    #[test]
+    fn a_manifest_must_cover_every_file_the_model_is_read_from() {
+        let dir = temp_dir("coverage");
+        Clip::write_synthetic_dir(&dir, "clip-coverage").unwrap();
+        for missing in REQUIRED_FILES {
+            repin(&dir, |m| m.files.retain(|f| f.name != missing));
+            for loaded in [Clip::load(&dir), Clip::load_lazy(&dir)] {
+                let why = loaded.err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(why.contains(missing) && why.contains("does not list"), "{missing}: {why}");
+            }
+            Clip::write_synthetic_dir(&dir, "clip-coverage").unwrap();
+        }
+        assert!(Clip::load(&dir).is_ok() && Clip::load_lazy(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A vocabulary with a token id past the token embedding is refused at load (on the GPU it would read as zeros):
+    /// the last row is fine, the next is not.
+    #[test]
+    fn every_vocabulary_id_must_name_a_token_embedding_row() {
+        let dir = temp_dir("vocab");
+        let manifest = Clip::write_synthetic_dir(&dir, "clip-vocab").unwrap();
+        let rows = 16u32; // the synthetic text tower's token embedding rows
+        let with_id = |id: u32| {
+            let vocab = format!(r#"{{"<|startoftext|>": 0, "sunset</w>": 1, "<|endoftext|>": 5, "extra</w>": {id}}}"#);
+            std::fs::write(dir.join(VOCAB_FILE), vocab).unwrap();
+            repin(&dir, |_| {});
+            (Clip::load(&dir), Clip::load_lazy(&dir))
+        };
+        let (eager, lazy) = with_id(rows - 1);
+        assert!(eager.is_ok() && lazy.is_ok());
+        for id in [rows, rows + 1, u32::MAX] {
+            let (eager, lazy) = with_id(id);
+            for loaded in [eager, lazy] {
+                let why = loaded.err().map(|e| e.to_string()).unwrap_or_default();
+                assert!(why.contains(&format!("token id {id}")) && why.contains("16 rows"), "{id}: {why}");
+            }
+        }
+        assert_eq!(manifest.files.len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- the GPU runner ----
+
+    /// A GPU runner that is the CPU tower itself, so it agrees with it exactly.
+    struct CpuTwin {
+        vision: Arc<VisionTower>,
+        text: Arc<TextTower>,
+        hidden: usize,
+    }
+
+    impl Accelerator for CpuTwin {
+        fn device(&self) -> String {
+            "cpu twin".into()
+        }
+        fn run_vision(&self, images: &[f32], batch: usize, h: usize, w: usize) -> Result<Vec<f32>, String> {
+            run_cpu_vision(&self.vision, images, batch, h, w, None).map_err(|e| e.to_string())
+        }
+        fn run_text(&self, ids: &[u32], eot: &[u32], batch: usize, seq: usize) -> Result<Vec<f32>, String> {
+            run_cpu_text(&self.text, ids, eot, batch, seq, self.hidden, None).map_err(|e| e.to_string())
+        }
+    }
+
+    /// A GPU runner that could not be made once is made again on the next use (the queue asks for the GPU again after
+    /// `set_preference`); one that was made is kept.
+    #[test]
+    fn a_gpu_runner_that_failed_is_tried_again_and_one_that_worked_is_kept() {
+        let dir = temp_dir("retry");
+        Clip::write_synthetic_dir(&dir, "clip-retry").unwrap();
+        let base = Clip::load_lazy(&dir).unwrap();
+        let (vision, text, hidden) = (base.ensure_cpu_vision().unwrap(), base.ensure_cpu_text().unwrap(), base.arch.text_hidden);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let clip = base.with_accelerator(Arc::new(move |_: &TowerWeights| {
+            if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                Err("the card was busy".to_string())
+            } else {
+                Ok(Arc::new(CpuTwin { vision: Arc::clone(&vision), text: Arc::clone(&text), hidden }) as Arc<dyn Accelerator>)
+            }
+        }));
+        let first = clip.ensure_gpu(false);
+        assert!(matches!(&first, Err(JobError::Device(why)) if why.contains("busy")));
+        let second = clip.ensure_gpu(false).expect("the second try makes the runner");
+        assert_eq!(second.device(), "cpu twin");
+        let third = clip.ensure_gpu(false).expect("a runner that worked is kept");
+        assert!(Arc::ptr_eq(&second, &third));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "no third attempt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- prompts ----
+
+    /// At 16 positions and above a query is wrapped in photo prompts; below it is embedded as written.
+    #[test]
+    fn query_prompts_need_a_context_of_sixteen_positions() {
+        assert_eq!(text_prompts("ocean", MIN_CONTEXT_FOR_PROMPT_VARIANTS - 1), vec!["ocean"]);
+        assert_eq!(text_prompts("ocean", MIN_CONTEXT_FOR_PROMPT_VARIANTS), prompt_variants("ocean"));
+        assert_eq!(text_prompts("ocean", MIN_CONTEXT_FOR_PROMPT_VARIANTS + 1), prompt_variants("ocean"));
+        assert_eq!(text_prompts("ocean", 77).len(), 2);
+    }
+
+    /// The wording is written once: a caption that starts with the prefix is never wrapped again, and every wrapped
+    /// form starts with it.
+    #[test]
+    fn the_photo_prompt_prefix_is_the_one_the_wrapper_adds_and_respects() {
+        for q in ["ocean", "an owl", "dogs", "people", "the beach"] {
+            for p in prompt_variants(q) {
+                assert!(p.starts_with(PHOTO_PROMPT_PREFIX), "{p}");
+                assert_eq!(prompt_variants(&p), vec![p.clone()], "{p} is already a caption");
+            }
+        }
+        let caption = format!("{PHOTO_PROMPT_PREFIX}a cat");
+        assert_eq!(prompt_variants(&caption), vec![caption.clone()]);
+        assert_eq!(prompt_variants(&caption.to_uppercase()), vec![caption.to_uppercase()], "the prefix is matched without case");
     }
 }
