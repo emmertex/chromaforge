@@ -49,16 +49,23 @@ impl AdapterKey {
         }
     }
 
+    /// What names a physical card model on any backend (PCI vendor, device, name): the one definition of "the same
+    /// card" that [`AdapterKey::same_card`], [`AdapterKey::same_model`], [`ScreenCard::is`] and
+    /// [`same_physical_builtin`] all compare by.
+    fn card_id(&self) -> (u32, u32, &str) {
+        (self.vendor, self.device, &self.name)
+    }
+
     /// Same model as `other` (backend, ids and name), whichever of identical cards it is.
     pub fn same_model(&self, other: &AdapterKey) -> bool {
-        self.backend == other.backend && self.vendor == other.vendor && self.device == other.device && self.name == other.name
+        self.backend == other.backend && self.same_card(other)
     }
 
     /// Same physical card model as `other` on any backend (PCI vendor/device and name): on Windows
     /// one card is listed through both DX12 and Vulkan, so a key saved on one backend still names
     /// the card when the other is in use.
     pub fn same_card(&self, other: &AdapterKey) -> bool {
-        self.vendor == other.vendor && self.device == other.device && self.name == other.name
+        self.card_id() == other.card_id()
     }
 
     /// Same PCI vendor and device ids (not both zero: some backends report none).
@@ -181,7 +188,7 @@ impl ScreenCard {
     }
 
     fn is(&self, key: &AdapterKey) -> bool {
-        self.vendor == key.vendor && self.device == key.device && self.name == key.name
+        (self.vendor, self.device, self.name.as_str()) == key.card_id()
     }
 }
 
@@ -190,11 +197,22 @@ impl ScreenCard {
 /// vendor/device/name, so enumerating it twice (e.g. DX12 twice or DX12 + Vulkan) does not yield
 /// a separate second card.
 pub(crate) fn same_physical_builtin(a: &AdapterEntry, b: &AdapterEntry) -> bool {
-    a.kind == AdapterKind::BuiltIn
-        && b.kind == AdapterKind::BuiltIn
-        && a.key.vendor == b.key.vendor
-        && a.key.device == b.key.device
-        && a.key.name == b.key.name
+    a.kind == AdapterKind::BuiltIn && b.kind == AdapterKind::BuiltIn && a.key.same_card(&b.key)
+}
+
+/// Which of `entries` the window draws on (`screen`: the card the app told, if it did). The one rule, for the
+/// listing as it is made ([`entries_from`]) and as the screen's card becomes known later ([`State::set_screen`]):
+/// the entries that are the screen's card (any backend, see [`ScreenCard`]) mark `drives_screen`: all of a built-in
+/// GPU's enumerations (one physical GPU however often it is listed), but only the first of identical discrete cards.
+fn mark_screen(entries: &mut [AdapterEntry], screen: Option<&ScreenCard>) {
+    let mut discrete_taken = false;
+    for e in entries.iter_mut() {
+        let matches = screen.is_some_and(|s| s.is(&e.key));
+        e.drives_screen = matches && (e.kind == AdapterKind::BuiltIn || !discrete_taken);
+        if e.kind != AdapterKind::BuiltIn {
+            discrete_taken |= e.drives_screen;
+        }
+    }
 }
 
 /// The settings' list from wgpu's adapters, in its order: (adapter info, its storage buffers per
@@ -203,7 +221,6 @@ pub(crate) fn same_physical_builtin(a: &AdapterEntry, b: &AdapterEntry) -> bool 
 /// `drives_screen`.
 pub fn entries_from(adapters: &[(wgpu::AdapterInfo, u32, Option<u64>)], screen: Option<&ScreenCard>) -> Vec<AdapterEntry> {
     let mut out: Vec<AdapterEntry> = Vec::with_capacity(adapters.len());
-    let mut screen_taken = false;
     for (info, storage, memory) in adapters {
         let n = out.iter().filter(|e| e.key.same_model(&AdapterKey::of(info, 1))).count();
         let key = AdapterKey::of(info, u32::try_from(n).unwrap_or(u32::MAX).saturating_add(1));
@@ -215,22 +232,18 @@ pub fn entries_from(adapters: &[(wgpu::AdapterInfo, u32, Option<u64>)], screen: 
         } else {
             None
         };
-        let matches_screen = screen.is_some_and(|s| s.is(&key));
-        let drives_screen = matches_screen && (kind == AdapterKind::BuiltIn || !screen_taken);
-        if kind != AdapterKind::BuiltIn {
-            screen_taken |= drives_screen;
-        }
         out.push(AdapterEntry {
             name: key.name.clone(),
             key,
             kind,
             memory: *memory,
             backend: backend_name(info.backend),
-            drives_screen,
+            drives_screen: false,
             usable: why_not.is_none(),
             why_not,
         });
     }
+    mark_screen(&mut out, screen);
     out
 }
 
@@ -390,6 +403,17 @@ struct State {
     told_missing: Vec<AdapterKey>,
 }
 
+impl State {
+    /// The window's card became known: remember it and re-mark the cached listing the way [`entries_from`] marks
+    /// a new one.
+    fn set_screen(&mut self, card: ScreenCard) {
+        if let Some(l) = self.listed.as_mut() {
+            mark_screen(l, Some(&card));
+        }
+        self.screen = Some(card);
+    }
+}
+
 static STATE: Mutex<State> = Mutex::new(State { card: None, helper: HelperChoice::Auto, screen: None, listed: None, told_missing: Vec::new() });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
@@ -437,19 +461,7 @@ pub(crate) fn screen() -> Option<ScreenCard> {
 }
 
 pub(crate) fn set_screen(card: ScreenCard) {
-    let mut s = state();
-    s.screen = Some(card.clone());
-    // the listing marks the screen's card
-    if let Some(l) = s.listed.as_mut() {
-        let mut taken = false;
-        for e in l.iter_mut() {
-            let matches = card.is(&e.key);
-            e.drives_screen = matches && (e.kind == AdapterKind::BuiltIn || !taken);
-            if e.kind != AdapterKind::BuiltIn {
-                taken |= e.drives_screen;
-            }
-        }
-    }
+    state().set_screen(card);
 }
 
 pub(crate) fn listed() -> Option<Vec<AdapterEntry>> {
@@ -699,6 +711,67 @@ mod tests {
         assert_eq!(HelperChoice::parse_variable("same"), Some(HelperChoice::Same));
         assert_eq!(HelperChoice::parse_variable("4070"), Some(HelperChoice::Named("4070".into())));
         assert_eq!(HelperChoice::parse_variable("OFF"), Some(HelperChoice::Off));
+    }
+
+    /// A listing made before the window's card was known, and re-marked by `State::set_screen`, is the listing
+    /// `entries_from` makes with the card known: one rule, two paths, the same inputs.
+    #[test]
+    fn the_screen_is_marked_the_same_when_it_becomes_known_later() {
+        use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
+        let machines: Vec<Vec<(wgpu::AdapterInfo, u32, Option<u64>)>> = vec![
+            two_cards(),
+            vec![
+                (info("NVIDIA GeForce RTX 4090", 0x10de, 0x2684, DiscreteGpu), 64, None),
+                (info("NVIDIA GeForce RTX 4090", 0x10de, 0x2684, DiscreteGpu), 64, None),
+                (info("AMD Radeon(TM) Graphics", 0x1002, 0x15e7, IntegratedGpu), 64, None),
+                (on(wgpu::Backend::Vulkan, "AMD Radeon(TM) Graphics", 0x1002, 0x15e7, IntegratedGpu), 64, None),
+            ],
+        ];
+        let screens = [
+            screen_5070(),
+            ScreenCard { vendor: 0x10de, device: 0x2684, name: "NVIDIA GeForce RTX 4090".into() },
+            ScreenCard { vendor: 0x1002, device: 0x15e7, name: "AMD Radeon(TM) Graphics".into() },
+            ScreenCard { vendor: 1, device: 2, name: "a card that is not listed".into() },
+        ];
+        for adapters in &machines {
+            for screen in &screens {
+                let mut state = State {
+                    card: None,
+                    helper: HelperChoice::Auto,
+                    screen: None,
+                    listed: Some(entries_from(adapters, None)),
+                    told_missing: Vec::new(),
+                };
+                assert!(state.listed.iter().flatten().all(|e| !e.drives_screen), "no screen known: none marked");
+                state.set_screen(screen.clone());
+                assert_eq!(state.listed, Some(entries_from(adapters, Some(screen))), "{screen:?}");
+                assert_eq!(state.screen.as_ref(), Some(screen));
+            }
+        }
+    }
+
+    /// The screen's card changing (a window moved to the other display) moves the mark; a built-in GPU's duplicate
+    /// enumerations all carry it, identical discrete cards only the first.
+    #[test]
+    fn a_later_screen_card_moves_the_mark() {
+        use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
+        let adapters = [
+            (info("NVIDIA GeForce RTX 4090", 0x10de, 0x2684, DiscreteGpu), 64, None),
+            (info("NVIDIA GeForce RTX 4090", 0x10de, 0x2684, DiscreteGpu), 64, None),
+            (info("AMD Radeon(TM) Graphics", 0x1002, 0x15e7, IntegratedGpu), 64, None),
+            (on(wgpu::Backend::Vulkan, "AMD Radeon(TM) Graphics", 0x1002, 0x15e7, IntegratedGpu), 64, None),
+        ];
+        let marks = |s: &State| s.listed.iter().flatten().map(|e| e.drives_screen).collect::<Vec<_>>();
+        let mut state =
+            State { card: None, helper: HelperChoice::Auto, screen: None, listed: Some(entries_from(&adapters, None)), told_missing: Vec::new() };
+        state.set_screen(ScreenCard { vendor: 0x10de, device: 0x2684, name: "NVIDIA GeForce RTX 4090".into() });
+        assert_eq!(marks(&state), [true, false, false, false]);
+        state.set_screen(ScreenCard { vendor: 0x1002, device: 0x15e7, name: "AMD Radeon(TM) Graphics".into() });
+        assert_eq!(marks(&state), [false, false, true, true]);
+        // without a listing yet only the card is kept, for the listing that comes
+        let mut early = State { card: None, helper: HelperChoice::Auto, screen: None, listed: None, told_missing: Vec::new() };
+        early.set_screen(screen_5070());
+        assert!(early.listed.is_none() && early.screen == Some(screen_5070()));
     }
 
     /// Issue #1735: DX12 (or multiple backends) enumerating the same physical integrated GPU twice
