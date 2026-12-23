@@ -262,9 +262,17 @@ fn bicubic_taps(src: usize, dst: usize) -> Vec<([usize; 4], [f64; 4])> {
         .collect()
 }
 
+/// The most `f32` elements `interpolate_table` allocates for its output (1 GiB): far above the 146 × 146 grids of a
+/// 2048 px image.
+const MAX_INTERPOLATED_ELEMENTS: usize = 1 << 28;
+
+/// `oh * ow * c`, or `None` when it overflows or exceeds [`MAX_INTERPOLATED_ELEMENTS`] (exactly the cap is allowed).
+fn interpolated_len(oh: usize, ow: usize, c: usize) -> Option<usize> {
+    oh.checked_mul(ow).and_then(|n| n.checked_mul(c)).filter(|n| *n <= MAX_INTERPOLATED_ELEMENTS)
+}
+
 pub fn interpolate_table(table: &[f32], side: usize, c: usize, oh: usize, ow: usize) -> Result<Vec<f32>> {
-    // the output is `oh * ow * c` f32 (at most 1 GiB): far above the 146 × 146 grids of a 2048 px image
-    let out_len = oh.checked_mul(ow).and_then(|n| n.checked_mul(c)).filter(|n| *n <= 1 << 28);
+    let out_len = interpolated_len(oh, ow, c);
     if side == 0 || table.len() != side.saturating_mul(side).saturating_mul(c) || oh > 4096 || ow > 4096 {
         return Err(Error::Message(format!("cannot interpolate a {side}² table to {oh} × {ow}")));
     }
@@ -719,6 +727,33 @@ mod tests {
         assert!(interpolate_table(&table, 1, 17, 4097, 4).is_err());
         // a size well inside the cap is computed
         assert_eq!(interpolate_table(&table, 1, 17, 8, 8).unwrap().len(), 8 * 8 * 17);
+    }
+
+    /// The 2^28-element output cap: exactly at the cap is allowed, one channel-row over it is refused. Pure size
+    /// arithmetic, so no gigabyte is allocated; `interpolate_table` refuses through the same function.
+    #[test]
+    fn the_interpolation_output_cap_is_pinned_at_below_and_above() {
+        let cap = 1usize << 28;
+        // at the cap: 4096 x 4096 x 16
+        assert_eq!(interpolated_len(4096, 4096, 16), Some(cap));
+        // just below: one row of 4096 x 16 fewer
+        assert_eq!(interpolated_len(4095, 4096, 16), Some(cap - 4096 * 16));
+        // just above: c = 17 (2^28 + 2^24), and a single extra channel on a 2^28 / 17-ish shape
+        assert_eq!(interpolated_len(4096, 4096, 17), None);
+        assert_eq!(interpolated_len(2048, 2048, 64), Some(cap));
+        assert_eq!(interpolated_len(2048, 2048, 65), None);
+        assert_eq!(interpolated_len(1, 1, cap), Some(cap));
+        assert_eq!(interpolated_len(1, 1, cap + 1), None);
+        assert_eq!(interpolated_len(usize::MAX, 2, 1), None);
+        assert_eq!(interpolated_len(2, 2, usize::MAX), None);
+        assert_eq!(interpolated_len(0, usize::MAX, 0), Some(0));
+
+        // interpolate_table honours it end to end: one element over the cap is an error, not an allocation
+        let table = vec![0.5f32; cap + 1];
+        let err = interpolate_table(&table, 1, cap + 1, 1, 1).unwrap_err().to_string();
+        assert!(err.contains("too large"), "{err}");
+        // a small grid at exactly its size is computed
+        assert_eq!(interpolate_table(&[0.5f32; 4], 2, 1, 3, 3).unwrap().len(), 9);
     }
 
     /// `Block::new` folds 1/sqrt(head_dim) into the query weights, so `Block::forward` has to equal an attention
