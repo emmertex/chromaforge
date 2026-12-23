@@ -5,6 +5,20 @@
 //!
 //! Supports both full checkpoints (`laion/CLIP-ViT-B-32-laion2B-s34B-b79K`) and compact synthetic checkpoints used by
 //! automated tests ([`Clip::write_synthetic_dir`]).
+//!
+//! # The one architecture this loader reads
+//!
+//! The checkpoint's tensor shapes give the widths, depths and patch size; nothing in the checkpoint or the manifest
+//! names the rest, so these are fixed, and a checkpoint trained otherwise loads without error and answers wrongly:
+//! - attention heads are 64 wide (`heads = width / 64`; [`HEAD_DIM`]), as in every released OpenCLIP/OpenAI ViT-B and
+//!   ViT-L. A width that is not a multiple of 64 is refused. (A width that is, but whose heads are not 64 wide, such as
+//!   ViT-H's 1280 in 16 heads of 80, cannot be told apart from the checkpoint.)
+//! - layer norms use an epsilon of 1e-5 ([`LAYER_NORM_EPS`]);
+//! - the MLP activation is the exact (erf) GELU, the LAION-2B checkpoint's. OpenAI's original weights use `quick_gelu`
+//!   and are not supported.
+//!
+//! Naming these in the manifest would change a persisted format, and is a decision for the owner (recorded in the
+//! fix-pass notes), not something this loader may guess.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -21,11 +35,15 @@ use crate::tags::PHOTO_PROMPT_PREFIX;
 use crate::tokenizer::{Tokenizer, TokenizerError};
 use crate::weights::{SafetensorsFile, WeightsError, encode_f32_safetensors};
 
+/// Layer-norm epsilon of the supported architecture (see the module docs).
 const LAYER_NORM_EPS: f64 = 1e-5;
+
+/// Width of one attention head in the supported architecture (see the module docs).
+const HEAD_DIM: usize = 64;
 
 /// The files a CLIP model directory is read from, by fixed name. The manifest must list every one, so each is size- and
 /// hash-checked before it is read ([`ModelManifest::require_files`]).
-pub const WEIGHTS_FILE: &str = "model.safetensors";
+pub const WEIGHTS_FILE: &str = crate::manifest::WEIGHTS_FILE;
 pub const VOCAB_FILE: &str = "vocab.json";
 pub const MERGES_FILE: &str = "merges.txt";
 const REQUIRED_FILES: [&str; 3] = [WEIGHTS_FILE, VOCAB_FILE, MERGES_FILE];
@@ -226,14 +244,17 @@ struct ArchSpec {
     text_heads: usize,
 }
 
-fn infer_heads(hidden: usize, preferred_head_dim: usize) -> usize {
-    if hidden.is_multiple_of(preferred_head_dim) && hidden >= preferred_head_dim {
-        hidden / preferred_head_dim
-    } else if hidden.is_multiple_of(4) && hidden >= 4 {
-        4
-    } else {
-        1
+/// The attention head count of a `tower` ("vision" or "text") `hidden` wide: [`HEAD_DIM`] per head. A width that is
+/// not a multiple of it is refused, not guessed at: a wrong head count loads cleanly (no tensor shape involves it) and
+/// gives wrong embeddings, on the CPU and the GPU alike, so no agreement check could catch it.
+fn infer_heads(hidden: usize, tower: &str) -> Result<usize, ClipError> {
+    if hidden == 0 || !hidden.is_multiple_of(HEAD_DIM) {
+        return Err(ClipError::InvalidArchitecture(format!(
+            "the {tower} tower is {hidden} wide, which is not a multiple of {HEAD_DIM}: this loader reads the attention head count as \
+             width / {HEAD_DIM} (as every released CLIP ViT-B and ViT-L does) and cannot use a checkpoint built with another head size"
+        )));
     }
+    Ok(hidden / HEAD_DIM)
 }
 
 fn infer_arch(st: &SafetensorsFile, manifest: &ModelManifest) -> Result<ArchSpec, ClipError> {
@@ -276,7 +297,7 @@ fn infer_arch(st: &SafetensorsFile, manifest: &ModelManifest) -> Result<ArchSpec
         .info("vision_model.encoder.layers.0.mlp.fc1.weight")
         .ok_or_else(|| ClipError::Weights(WeightsError::MissingTensor("vision_model.encoder.layers.0.mlp.fc1.weight".into())))?;
     let vision_intermediate = v_fc1.shape.first().copied().unwrap_or(0);
-    let vision_heads = infer_heads(vision_hidden, 64);
+    let vision_heads = infer_heads(vision_hidden, "vision")?;
 
     let tok_emb = st
         .info("text_model.embeddings.token_embedding.weight")
@@ -309,7 +330,7 @@ fn infer_arch(st: &SafetensorsFile, manifest: &ModelManifest) -> Result<ArchSpec
         .info("text_model.encoder.layers.0.mlp.fc1.weight")
         .ok_or_else(|| ClipError::Weights(WeightsError::MissingTensor("text_model.encoder.layers.0.mlp.fc1.weight".into())))?;
     let text_intermediate = t_fc1.shape.first().copied().unwrap_or(0);
-    let text_heads = infer_heads(text_hidden, 64);
+    let text_heads = infer_heads(text_hidden, "text")?;
 
     Ok(ArchSpec {
         embed_dim,
@@ -831,7 +852,8 @@ impl Clip {
     /// along embedding axis 1 (`+1`).
     pub fn write_synthetic_dir(dir: &Path, model_id: &str) -> Result<ModelManifest, String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let d = 8usize;
+        // One 64-wide head: the narrowest width the loader accepts ([`HEAD_DIM`]).
+        let d = HEAD_DIM;
         let inter = 16usize;
         let embed_dim = 4usize;
         let patch = 8usize;
@@ -1183,6 +1205,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// CLIP trusts a runner only through `accel::agree`, the ml crate's one GPU-versus-CPU gate: the same inputs give the
+    /// same verdicts from `check_accel` as from `agree`, including a non-finite value on either side.
+    #[test]
+    fn a_runner_is_trusted_only_through_the_shared_gate() {
+        struct Fixed;
+        impl Accelerator for Fixed {
+            fn device(&self) -> String {
+                "fixed".into()
+            }
+        }
+        let factory: AccelFactory = Arc::new(|_: &TowerWeights| Ok(Arc::new(Fixed) as Arc<dyn Accelerator>));
+        let weights = TowerWeights::Blocks { hidden: 0, intermediate: 0, heads: 0, causal: false, eps: 1e-5, blocks: Vec::new() };
+        let tol = crate::accel::AGREEMENT_TOLERANCE;
+        let just_over = f32::from_bits(tol.to_bits() + 1);
+        let cases: [(Vec<f32>, Vec<f32>); 8] = [
+            (vec![0.0, 1.0], vec![0.0, 1.0]),
+            (vec![tol], vec![0.0]),
+            (vec![just_over], vec![0.0]),
+            (vec![f32::NAN], vec![0.0]),
+            (vec![f32::INFINITY], vec![f32::INFINITY]),
+            (vec![0.0], vec![f32::NAN]),
+            (vec![0.0, 0.0], vec![0.0]),
+            (vec![], vec![]),
+        ];
+        for (gpu, cpu) in cases {
+            let (g, c) = (gpu.clone(), cpu.clone());
+            let verdict = check_accel(&factory, &weights, move |_| Ok(g), move || Ok(c));
+            assert_eq!(verdict.is_ok(), agree(&gpu, &cpu).is_ok(), "gpu {gpu:?} cpu {cpu:?}");
+        }
+        // A runner the factory cannot make, or one that errors, is not trusted either.
+        let failing: AccelFactory = Arc::new(|_: &TowerWeights| Err("no device".into()));
+        assert!(check_accel(&failing, &weights, |_| Ok(vec![0.0]), || Ok(vec![0.0])).is_err());
+        assert!(check_accel(&factory, &weights, |_| Err("kernel failed".into()), || Ok(vec![0.0])).is_err());
+    }
+
     /// A GPU that gives NaN for a photo (after passing its check on the test input) hands the photo to the CPU: the
     /// error is the device's, not the photo's, so the queue retries it there instead of failing it.
     #[test]
@@ -1334,9 +1391,10 @@ mod tests {
         dir
     }
 
-    /// Just the tensors `infer_arch` reads the shapes of, for a 2-wide model with `ctx_len` text positions.
-    fn probe_checkpoint(ctx_len: usize) -> (std::path::PathBuf, ModelManifest) {
-        let (vh, th, patch, inter, embed, vocab) = (2usize, 2usize, 8usize, 4usize, 4usize, 16usize);
+    /// Just the tensors `infer_arch` reads the shapes of, for a model with `ctx_len` text positions, a `vh`-wide vision
+    /// tower and a `th`-wide text tower.
+    fn probe_checkpoint(ctx_len: usize, vh: usize, th: usize) -> (std::path::PathBuf, ModelManifest) {
+        let (patch, inter, embed, vocab) = (8usize, 4usize, 4usize, 16usize);
         let zeros = |n: usize| vec![0.0f32; n];
         let bytes = encode_f32_safetensors(&[
             ("visual_projection.weight", &[embed, vh], &zeros(embed * vh)),
@@ -1348,7 +1406,7 @@ mod tests {
             ("text_model.encoder.layers.0.self_attn.q_proj.weight", &[th, th], &zeros(th * th)),
             ("text_model.encoder.layers.0.mlp.fc1.weight", &[inter, th], &zeros(inter * th)),
         ]);
-        let dir = temp_dir(&format!("probe{ctx_len}"));
+        let dir = temp_dir(&format!("probe{ctx_len}-{vh}-{th}"));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(WEIGHTS_FILE);
         std::fs::write(&path, bytes).unwrap();
@@ -1368,7 +1426,11 @@ mod tests {
     }
 
     fn arch_of(ctx_len: usize) -> Result<ArchSpec, ClipError> {
-        let (path, manifest) = probe_checkpoint(ctx_len);
+        arch_of_widths(ctx_len, HEAD_DIM, HEAD_DIM)
+    }
+
+    fn arch_of_widths(ctx_len: usize, vision_width: usize, text_width: usize) -> Result<ArchSpec, ClipError> {
+        let (path, manifest) = probe_checkpoint(ctx_len, vision_width, text_width);
         let st = SafetensorsFile::open(&path).unwrap();
         let arch = infer_arch(&st, &manifest);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -1386,6 +1448,60 @@ mod tests {
             assert!(why.contains(&ctx.to_string()) && why.contains("positions"), "{why}");
         }
         assert!(matches!(arch_of(0), Err(ClipError::InvalidArchitecture(_))));
+    }
+
+    /// The head count is the width over 64, for the widths of the shipped CLIP models; a width that is not a multiple of
+    /// 64 is refused with a message naming the tower and the rule, not given 4 or 1 heads.
+    #[test]
+    fn attention_heads_are_the_width_over_64_and_other_widths_are_refused() {
+        // ViT-B/32: 768-wide vision (12 heads), 512-wide text (8); ViT-L: 1024 (16); the narrowest: 64 (1).
+        for (width, heads) in [(768, 12), (512, 8), (1024, 16), (64, 1)] {
+            assert_eq!(infer_heads(width, "vision").unwrap(), heads, "{width}");
+        }
+        let arch = arch_of_widths(77, 768, 512).unwrap();
+        assert_eq!((arch.vision_heads, arch.text_heads), (12, 8));
+        // Just below, just above, a multiple of 4 (the old 4-head fallback), and zero.
+        for width in [0, 1, 4, 8, 63, 65, 100, 767, 769] {
+            let why = match infer_heads(width, "text") {
+                Err(e) => e.to_string(),
+                Ok(h) => panic!("width {width} gave {h} heads"),
+            };
+            assert!(why.contains("text tower") && why.contains(&format!("{width} wide")) && why.contains("multiple of 64"), "{width}: {why}");
+        }
+        // Through the checkpoint: either tower, and the error names the one that is wrong.
+        let why = arch_of_widths(77, 96, 64).unwrap_err().to_string();
+        assert!(why.contains("vision tower is 96 wide"), "{why}");
+        let why = arch_of_widths(77, 64, 96).unwrap_err().to_string();
+        assert!(why.contains("text tower is 96 wide"), "{why}");
+    }
+
+    /// The architecture this loader supports is the one it tells the accelerators about: a 1e-5 layer-norm epsilon and
+    /// 64-wide heads on both towers (the exact-GELU MLP is pinned by the reference-tower tests below). A change to one
+    /// of these is a change of supported architecture and should fail here, not only on a real checkpoint.
+    #[test]
+    fn the_supported_architecture_is_what_accelerators_are_given() {
+        let dir = temp_dir("arch");
+        Clip::write_synthetic_dir(&dir, "clip-arch").unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let factory: AccelFactory = Arc::new(move |w: &TowerWeights| {
+            let (hidden, heads, eps) = match w {
+                TowerWeights::Vision(v) => (v.hidden, v.heads, v.eps),
+                TowerWeights::Text(t) => (t.hidden, t.heads, t.eps),
+                TowerWeights::Blocks { hidden, heads, eps, .. } => (*hidden, *heads, *eps),
+            };
+            record.lock().unwrap().push((hidden, heads, eps));
+            Err("only looking".into())
+        });
+        let clip = Clip::load_lazy(&dir).unwrap().with_accelerator(factory);
+        assert!(clip.ensure_gpu(false).is_err() && clip.ensure_gpu(true).is_err());
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2);
+        for (hidden, heads, eps) in seen {
+            assert_eq!(hidden / heads, 64);
+            assert_eq!(eps, 1e-5);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A manifest that does not list a file the model is read from would pass "verified" with that file unchecked.
