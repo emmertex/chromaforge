@@ -7,7 +7,8 @@ use candle_nn::{Conv2d, Conv2dConfig, LayerNorm, Linear, VarBuilder};
 use crate::clip::TextEncoder;
 use crate::neck::{FPN, Neck};
 use crate::nn::{
-    Attention, DecoderMlp, GroupNormRelu, Mlp, TORCH_LN_EPS, cxcywh_to_xyxy, inverse_sigmoid, linear, ln, padding_bias, sine_grid, to_vec,
+    Attention, DecoderMlp, GroupNormRelu, Mlp, TORCH_LN_EPS, cxcywh_to_xyxy, expect_blocks, inverse_sigmoid, linear, ln, padding_bias, sine_grid,
+    to_vec,
 };
 use crate::{Error, Prediction, Result, cpu};
 
@@ -93,6 +94,7 @@ pub struct Detector {
 impl Detector {
     pub fn new(vb: VarBuilder) -> Result<Self> {
         let e = vb.pp("detr_encoder");
+        expect_blocks(&e, "layers", LAYERS, "layer_norm1.weight", "SAM 3 detector encoder")?;
         let mut encoder = Vec::with_capacity(LAYERS);
         for i in 0..LAYERS {
             let l = e.pp(format!("layers.{i}"));
@@ -106,6 +108,7 @@ impl Detector {
             });
         }
         let d = vb.pp("detr_decoder");
+        expect_blocks(&d, "layers", LAYERS, "self_attn_layer_norm.weight", "SAM 3 detector decoder")?;
         let mut decoder = Vec::with_capacity(LAYERS);
         for i in 0..LAYERS {
             let l = d.pp(format!("layers.{i}"));
@@ -298,15 +301,22 @@ pub fn share(instances: &mut [Vec<f32>], semantic: &[f32]) {
     }
 }
 
-pub fn merge(out: &Output, threshold: f32) -> Option<Prediction> {
+/// The detections above `threshold` merged into one mask: `Ok(None)` when nothing is found, an error
+/// when a mask that was found cannot be read back (which is not the same as finding nothing).
+pub fn try_merge(out: &Output, threshold: f32) -> Result<Option<Prediction>> {
     let s = |x: f32| 1.0 / (1.0 + (-x).exp());
     let presence = s(out.presence);
     let keep: Vec<(usize, f32)> = out.logits.iter().enumerate().map(|(i, l)| (i, s(*l) * presence)).filter(|(_, p)| *p > threshold).collect();
     let best = keep.iter().map(|k| k.1).fold(0f32, f32::max);
-    let mut masks: Vec<Vec<f32>> = keep.iter().map(|(i, _)| out.masks.i(*i).ok().and_then(|t| to_vec(&t).ok())).collect::<Option<_>>()?;
+    let mut masks: Vec<Vec<f32>> = keep.iter().map(|(i, _)| to_vec(&out.masks.i(*i)?)).collect::<Result<_>>()?;
     share(&mut masks, &out.semantic);
     let merged = masks.into_iter().reduce(|acc, m| acc.iter().zip(&m).map(|(a, b)| a.max(*b)).collect());
-    merged.map(|logits| Prediction { logits, score: best })
+    Ok(merged.map(|logits| Prediction { logits, score: best }))
+}
+
+/// [`try_merge`] with a read error reported as "nothing found".
+pub fn merge(out: &Output, threshold: f32) -> Option<Prediction> {
+    try_merge(out, threshold).ok().flatten()
 }
 
 #[cfg(test)]
@@ -333,6 +343,46 @@ mod tests {
         let mut none = vec![vec![1.0, 2.0]];
         share(&mut none, &[]);
         assert_eq!(none[0], [1.0, 2.0]);
+    }
+
+    #[test]
+    fn the_near_band_and_the_sign_split_are_pinned() {
+        // the instance's own logit decides who is near: more than -NEAR joins, exactly -NEAR does not
+        for (own, joins) in [(-NEAR + 0.01, true), (-NEAR, false), (-NEAR - 0.01, false), (-3.0, true), (-3.5, true)] {
+            let mut inst = vec![vec![own]];
+            share(&mut inst, &[7.0]);
+            assert_eq!(inst[0][0] == 7.0, joins, "own logit {own}");
+        }
+        // a positive logit keeps the larger of the two, anything else takes the semantic value: pin 0.0 itself
+        for (own, semantic, want) in [(0.0, 3.0, 3.0), (0.0, -3.0, -3.0), (0.01, -3.0, 0.01), (0.01, 3.0, 3.0), (-1.0, -3.0, -3.0)] {
+            let mut inst = vec![vec![own]];
+            share(&mut inst, &[semantic]);
+            assert_eq!(inst[0][0], want, "own {own} semantic {semantic}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_mask_is_an_error_not_nothing_found() {
+        let out = Output {
+            masks: Tensor::from_vec(vec![1.0f32; 5], (1, 1, 5), &Device::Cpu).unwrap(),
+            logits: vec![4.0, 4.0],
+            presence: 8.0,
+            boxes: vec![[0.0; 4]; 2],
+            text: Tensor::zeros(1, candle_core::DType::F32, &Device::Cpu).unwrap(),
+            semantic: vec![],
+        };
+        assert!(try_merge(&out, 0.5).is_err(), "detection 1 has no mask row");
+        assert!(merge(&out, 0.5).is_none());
+        assert!(try_merge(&out, 0.999).unwrap().is_none(), "nothing above the threshold is not an error");
+    }
+
+    #[test]
+    fn a_deeper_checkpoint_is_refused_before_any_weight_is_read() {
+        let mut t = std::collections::HashMap::new();
+        t.insert("detr_encoder.layers.6.layer_norm1.weight".to_string(), Tensor::zeros(2, candle_core::DType::F32, &Device::Cpu).unwrap());
+        let vb = VarBuilder::from_tensors(t, candle_core::DType::F32, &Device::Cpu);
+        let e = Detector::new(vb).err().unwrap().to_string();
+        assert!(e.contains("more than the 6 blocks") && e.contains("encoder"), "{e}");
     }
 
     #[test]
