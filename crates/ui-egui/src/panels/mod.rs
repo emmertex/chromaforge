@@ -26,6 +26,7 @@ pub mod film;
 pub mod film_filter;
 pub mod filterbar;
 pub mod folders;
+pub(crate) mod footer_table;
 pub mod genfill;
 pub mod grid;
 pub mod grid_look;

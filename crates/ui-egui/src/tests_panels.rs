@@ -511,7 +511,7 @@ fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_jso
 }
 
 /// The Window ▸ Sidebar Sections items: (section id or command, checked).
-fn sidebar_menu_items(h: &Headless) -> Vec<(String, Option<bool>)> {
+pub(crate) fn sidebar_menu_items(h: &Headless) -> Vec<(String, Option<bool>)> {
     use crate::menubar::MenuNode;
     let bar = crate::menubar::menu_bar(&h.app);
     let view = &bar.iter().find(|(t, _)| t == "Window").expect("Window menu").1;

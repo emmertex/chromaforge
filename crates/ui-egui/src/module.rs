@@ -201,6 +201,57 @@ pub enum PanelId {
     Effects,
     Calibration,
     PluginFilters,
+
+    // The blocks of Web, Print, Slideshow, Book and Map's own columns. Each block has its own id (and so its own fold,
+    // hidden and order state), even where two modules call a block the same: `Template Browser` is one panel in each.
+    WebTemplates,
+    WebSite,
+    WebPalette,
+    WebAppearance,
+    WebImageInfo,
+    WebOutput,
+    WebUpload,
+    WebShare,
+    WebGalleries,
+
+    PrintTemplates,
+    PrintSaved,
+    PrintGuides,
+    PrintStyle,
+    PrintImage,
+    PrintLayout,
+    PrintCells,
+    PrintMargins,
+    PrintPage,
+    PrintJob,
+
+    SlideTemplates,
+    SlideSaved,
+    SlideOptions,
+    SlideLayout,
+    SlideOverlays,
+    SlideBackdrop,
+    SlideTitles,
+    SlidePlayback,
+    SlideMusic,
+
+    BookTemplates,
+    BookSaved,
+    BookSettings,
+    BookAuto,
+    BookPage,
+    BookGuides,
+    BookCell,
+    BookText,
+    BookType,
+    BookBackground,
+
+    MapStyle,
+    MapMetadata,
+    MapLocations,
+    MapTrack,
+    MapGeocode,
+    MapResults,
 }
 
 impl PanelId {
@@ -256,7 +307,51 @@ impl PanelId {
             | PanelId::Geometry
             | PanelId::Effects
             | PanelId::Calibration
-            | PanelId::PluginFilters => return None,
+            | PanelId::PluginFilters
+            | PanelId::WebTemplates
+            | PanelId::WebSite
+            | PanelId::WebPalette
+            | PanelId::WebAppearance
+            | PanelId::WebImageInfo
+            | PanelId::WebOutput
+            | PanelId::WebUpload
+            | PanelId::WebShare
+            | PanelId::WebGalleries
+            | PanelId::PrintTemplates
+            | PanelId::PrintSaved
+            | PanelId::PrintGuides
+            | PanelId::PrintStyle
+            | PanelId::PrintImage
+            | PanelId::PrintLayout
+            | PanelId::PrintCells
+            | PanelId::PrintMargins
+            | PanelId::PrintPage
+            | PanelId::PrintJob
+            | PanelId::SlideTemplates
+            | PanelId::SlideSaved
+            | PanelId::SlideOptions
+            | PanelId::SlideLayout
+            | PanelId::SlideOverlays
+            | PanelId::SlideBackdrop
+            | PanelId::SlideTitles
+            | PanelId::SlidePlayback
+            | PanelId::SlideMusic
+            | PanelId::BookTemplates
+            | PanelId::BookSaved
+            | PanelId::BookSettings
+            | PanelId::BookAuto
+            | PanelId::BookPage
+            | PanelId::BookGuides
+            | PanelId::BookCell
+            | PanelId::BookText
+            | PanelId::BookType
+            | PanelId::BookBackground
+            | PanelId::MapStyle
+            | PanelId::MapMetadata
+            | PanelId::MapLocations
+            | PanelId::MapTrack
+            | PanelId::MapGeocode
+            | PanelId::MapResults => return None,
         })
     }
 
@@ -489,6 +584,53 @@ pub const LIBRARY_LEFT: &[PanelId] = &[
 ];
 /// Map's left column: the catalog's photo pickers, in Library's order (no Navigator yet).
 pub const MAP_LEFT: &[PanelId] = &[PanelId::Catalog, PanelId::Dates, PanelId::Folders, PanelId::Collections];
+pub const WEB_RIGHT: &[PanelId] = &[
+    PanelId::WebTemplates,
+    PanelId::WebSite,
+    PanelId::WebPalette,
+    PanelId::WebAppearance,
+    PanelId::WebImageInfo,
+    PanelId::WebOutput,
+    PanelId::WebUpload,
+    PanelId::WebShare,
+    PanelId::WebGalleries,
+];
+pub const PRINT_LEFT: &[PanelId] = &[PanelId::PrintTemplates, PanelId::PrintSaved, PanelId::PrintGuides];
+/// Print's right column. Layout (a grid of cells) and Cells (a package's) are one place in the layout style, so only one
+/// of them applies to a print at a time: the one that doesn't is not drawn, as an Edit section that doesn't apply isn't.
+pub const PRINT_RIGHT: &[PanelId] = &[
+    PanelId::PrintStyle,
+    PanelId::PrintImage,
+    PanelId::PrintLayout,
+    PanelId::PrintCells,
+    PanelId::PrintMargins,
+    PanelId::PrintPage,
+    PanelId::PrintJob,
+];
+pub const SLIDESHOW_LEFT: &[PanelId] = &[PanelId::SlideTemplates, PanelId::SlideSaved];
+pub const SLIDESHOW_RIGHT: &[PanelId] = &[
+    PanelId::SlideOptions,
+    PanelId::SlideLayout,
+    PanelId::SlideOverlays,
+    PanelId::SlideBackdrop,
+    PanelId::SlideTitles,
+    PanelId::SlidePlayback,
+    PanelId::SlideMusic,
+];
+pub const BOOK_LEFT: &[PanelId] = &[PanelId::BookTemplates, PanelId::BookSaved];
+pub const BOOK_RIGHT: &[PanelId] = &[
+    PanelId::BookSettings,
+    PanelId::BookAuto,
+    PanelId::BookPage,
+    PanelId::BookGuides,
+    PanelId::BookCell,
+    PanelId::BookText,
+    PanelId::BookType,
+    PanelId::BookBackground,
+];
+/// Map's right column: what it always held, now as panels. Search Results is drawn only after a search.
+pub const MAP_RIGHT: &[PanelId] =
+    &[PanelId::MapStyle, PanelId::MapMetadata, PanelId::MapLocations, PanelId::MapTrack, PanelId::MapGeocode, PanelId::MapResults];
 pub const LIBRARY_RIGHT: &[PanelId] = &[PanelId::QuickDevelop, PanelId::Keywording, PanelId::KeywordList, PanelId::Metadata];
 
 pub const DEVELOP_LEFT: &[PanelId] =
@@ -516,6 +658,18 @@ pub const DEVELOP_EDIT: &[PanelId] = &[
     PanelId::PluginFilters,
 ];
 
+/// Whether a panel has anything to show now. Print's Layout (a grid's) and Cells (a package's) are one place in the layout
+/// style, and Map's Search Results exist after a search: a panel that doesn't apply is not drawn (it keeps its place in
+/// the order) and is left out of Window's panel menu. Every other panel always applies.
+pub fn panel_applies(app: &LccApp, p: PanelId) -> bool {
+    match p {
+        PanelId::PrintLayout => matches!(app.print.settings.layout, lcc_print::LayoutStyle::SingleImage { .. }),
+        PanelId::PrintCells => !matches!(app.print.settings.layout, lcc_print::LayoutStyle::SingleImage { .. }),
+        PanelId::MapResults => !app.map.results.is_empty(),
+        _ => true,
+    }
+}
+
 /// One ordered group of panels: the blocks a column (or a stack, or the tool strip) arranges among themselves. The
 /// order is saved per module and per group, and `panel.order` takes a group, so a move in one leaves the others.
 pub struct PanelGroup {
@@ -527,7 +681,7 @@ pub struct PanelGroup {
 
 /// Every group, by module. Develop's right column and its tool strip are one group (`develop.tools`): the same panels
 /// drawn two ways, the strip's list being the longer one.
-pub fn groups() -> [PanelGroup; 6] {
+pub fn groups() -> [PanelGroup; 14] {
     [
         PanelGroup { name: "library.left", module: ModuleId::Library, members: LIBRARY_LEFT },
         PanelGroup { name: "library.right", module: ModuleId::Library, members: LIBRARY_RIGHT },
@@ -535,6 +689,14 @@ pub fn groups() -> [PanelGroup; 6] {
         PanelGroup { name: "develop.tools", module: ModuleId::Develop, members: crate::panels::strip::strip_declared(ModuleId::Develop) },
         PanelGroup { name: "develop.edit", module: ModuleId::Develop, members: DEVELOP_EDIT },
         PanelGroup { name: "map.left", module: ModuleId::Map, members: MAP_LEFT },
+        PanelGroup { name: "map.right", module: ModuleId::Map, members: MAP_RIGHT },
+        PanelGroup { name: "book.left", module: ModuleId::Book, members: BOOK_LEFT },
+        PanelGroup { name: "book.right", module: ModuleId::Book, members: BOOK_RIGHT },
+        PanelGroup { name: "print.left", module: ModuleId::Print, members: PRINT_LEFT },
+        PanelGroup { name: "print.right", module: ModuleId::Print, members: PRINT_RIGHT },
+        PanelGroup { name: "slideshow.left", module: ModuleId::Slideshow, members: SLIDESHOW_LEFT },
+        PanelGroup { name: "slideshow.right", module: ModuleId::Slideshow, members: SLIDESHOW_RIGHT },
+        PanelGroup { name: "web.right", module: ModuleId::Web, members: WEB_RIGHT },
     ]
 }
 
@@ -668,10 +830,10 @@ impl Module for SlideshowModule {
         ModuleId::Slideshow
     }
     fn left_panels(&self) -> &'static [PanelId] {
-        &[]
+        SLIDESHOW_LEFT
     }
     fn right_panels(&self) -> &'static [PanelId] {
-        &[]
+        SLIDESHOW_RIGHT
     }
     fn toolbar(&self, ui: &mut egui::Ui, app: &mut LccApp) {
         crate::slideshow_ui::toolbar(app, ui);
@@ -1628,9 +1790,6 @@ pub fn module_bar(app: &mut LccApp, ui: &mut egui::Ui) {
             let dense_w =
                 dense.map(|_| (shown.len().max(1) as f32 * crate::look::film::MODULE_W).min((full.right() - plate.right() - 40.0).max(0.0)));
 
-            let quick_zone = crate::quick_bar::zone(full, plate.right(), dense_w.map_or(x, |w| full.right() - w));
-            let quick_hover = crate::quick_bar::hover(app, ui, quick_zone);
-
             // the status line beside the plate (imports, exports, builds report here), while no task runs; its time
             // starts when it is shown, not while a task covers it
             if busy && !app.ui.status.is_empty() {
@@ -1664,7 +1823,6 @@ pub fn module_bar(app: &mut LccApp, ui: &mut egui::Ui) {
                 }
             }
 
-            crate::quick_bar::show(app, ui, quick_zone, quick_hover);
             if let Some(s) = dense {
                 // the new look: one group of keys, the open module lit
                 let g = &s.grid;

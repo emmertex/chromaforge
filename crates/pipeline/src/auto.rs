@@ -179,8 +179,8 @@ pub fn auto_bw_mix_counted(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings)
     // that would pull the mean down, and leaves only +infinity to be seen later
     let finite: Vec<bool> = img.data.iter().map(|p| p.iter().all(|v| v.is_finite())).collect();
     let base = DevelopSettings { wb: s.wb, light: s.light, process: s.process, ..DevelopSettings::default() };
+    // (white balance and exposure: the exposure is in the pixels once)
     crate::local::scene_linear_pre(&mut img, info, &base);
-    let gain = 2f32.powf(base.light.exposure as f32);
     let (mut mass, mut sum_l) = ([0f64; 8], [0f64; 8]);
     let (mut all_l, mut n, mut skipped) = (0f64, 0usize, 0usize);
     for (p, &ok) in img.data.iter().zip(&finite) {
@@ -188,7 +188,7 @@ pub fn auto_bw_mix_counted(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings)
             skipped += 1;
             continue;
         }
-        let lch = lab_to_lch(oklab_from_2020(p.map(|v| (v * gain).max(0.0))));
+        let lch = lab_to_lch(oklab_from_2020(p.map(|v| v.max(0.0))));
         // (finite channels can still overflow in the conversion)
         if !lch.iter().all(|v| v.is_finite()) {
             skipped += 1;
@@ -272,6 +272,21 @@ pub fn current_wb(info: &SourceInfo, s: &DevelopSettings) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Auto B&W sees the photo at its exposure once: +1 EV is the same picture twice as bright (it was +2 EV: the
+    /// exposure gain was applied by the scene-linear stage and again on top).
+    #[test]
+    fn auto_bw_mix_applies_the_exposure_once() {
+        let colours = [[0.30f32, 0.05, 0.04], [0.04, 0.20, 0.05], [0.05, 0.06, 0.30], [0.25, 0.22, 0.03], [0.10, 0.10, 0.10]];
+        let src = Rgb32f::from_fn(64, 64, |x, y| colours[(x / 13 + y / 13) % colours.len()]);
+        let brighter = Rgb32f { data: src.data.iter().map(|p| p.map(|v| v * 2.0)).collect(), ..src.clone() };
+        let info = SourceInfo::default();
+        let mut pushed = DevelopSettings::default();
+        pushed.light.exposure = 1.0;
+        let (a, b) = (auto_bw_mix(&src, &info, &pushed), auto_bw_mix(&brighter, &info, &DevelopSettings::default()));
+        assert_eq!(a, b, "+1 EV vs twice as bright");
+        assert!(a.iter().any(|v| *v != 0.0), "the colours separate: {a:?}");
+    }
 
     #[test]
     fn exposure_follows_the_log_average_luminance() {
