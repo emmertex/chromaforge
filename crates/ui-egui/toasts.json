@@ -2655,11 +2655,11 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/slideshow_ui.rs::left_column::toast_error::<e>",
+   "key": "crates/ui-egui/src/slideshow_ui.rs::templates_panel::toast_error::<e>",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/slideshow_ui.rs::left_column::toast_error::<e>#2",
+   "key": "crates/ui-egui/src/slideshow_ui.rs::saved_panel::toast_error::<e>",
    "class": "failure"
   },
   {

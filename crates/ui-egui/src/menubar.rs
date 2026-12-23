@@ -679,6 +679,7 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
             let left = crate::module::get(app.ui.module).left_panels();
             let mut v: Vec<MenuNode> = crate::panels::classic::ordered_all(app, left)
                 .into_iter()
+                .filter(|p| crate::module::panel_applies(app, *p))
                 .map(|p| {
                     item(
                         "panel.show",
@@ -690,6 +691,23 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
                     )
                 })
                 .collect();
+            // Book, Print, Slideshow, Web and Map have right columns of panels too: their entries follow the left ones
+            if !matches!(app.ui.module, crate::module::ModuleId::Library | crate::module::ModuleId::Develop) {
+                let right = crate::module::get(app.ui.module).right_panels();
+                if !left.is_empty() && !right.is_empty() {
+                    v.push(MenuNode::Separator);
+                }
+                v.extend(crate::panels::classic::ordered_all(app, right).into_iter().filter(|p| crate::module::panel_applies(app, *p)).map(|p| {
+                    item(
+                        "panel.show",
+                        json!({"panel": p.key()}),
+                        crate::panels::classic::title(p),
+                        None,
+                        true,
+                        Some(!app.ui.hidden_panels.contains(&p)),
+                    )
+                }));
+            }
             // the older layout is read only by My Photos' column: its reset is offered where that is drawn
             if left.contains(&crate::module::PanelId::Sources) && !app.ui.hidden_panels.contains(&crate::module::PanelId::Sources) {
                 v.push(MenuNode::Separator);

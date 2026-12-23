@@ -595,6 +595,8 @@ mod tests_settings_tab_row;
 #[cfg(test)]
 mod tests_settings_window;
 #[cfg(test)]
+mod tests_side_column_panels;
+#[cfg(test)]
 mod tests_slider_drag;
 #[cfg(test)]
 mod tests_slider_reset;
