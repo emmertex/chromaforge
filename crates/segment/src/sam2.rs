@@ -30,15 +30,12 @@ pub fn is_sam2_dir(dir: &Path) -> bool {
 
 fn read_config(dir: &Path) -> Result<serde_json::Value> {
     let path = dir.join(CONFIG_FILE);
-    let meta = std::fs::metadata(&path).map_err(|_| Error::Sam2Missing(dir.to_path_buf()))?;
-    if !meta.is_file() {
-        return Err(Error::Sam2(format!("{}: not a regular file", path.display())));
+    if std::fs::metadata(&path).is_err() {
+        return Err(Error::Sam2Missing(dir.to_path_buf()));
     }
-    if meta.len() > MAX_CONFIG {
-        return Err(Error::Sam2(format!("{}: too large for a config file", path.display())));
-    }
-    let text = std::fs::read_to_string(&path).map_err(|e| Error::Sam2(format!("{}: {e}", path.display())))?;
-    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| Error::Sam2(format!("{}: {e}", path.display())))?;
+    // the shared capped read: a pipe or folder is refused, and a file that grows while being read stops at the cap
+    let bytes = crate::plain_file::read_capped(&path, MAX_CONFIG).map_err(sam2_err)?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| Error::Sam2(format!("{}: {e}", path.display())))?;
     match v.get("model_type").and_then(|t| t.as_str()) {
         Some("sam2" | "sam2_video") => Ok(v),
         other => Err(Error::Sam2(format!("{}: not a SAM 2 model (model_type {other:?})", path.display()))),
@@ -249,6 +246,48 @@ mod tests {
         assert!(check_box([0.0, 0.0, 1.0e-6, 1.0e-6]).is_ok(), "a tiny box still has area");
     }
 
+    /// A SAM 2 with zero weights and a small decoder (128-pixel input, 8 × 8 grid): enough to run
+    /// every public entry point that takes clicks, with features of the matching shapes.
+    fn zero_model() -> (Sam2, Sam2Encoded) {
+        let map = candle_nn::VarMap::new();
+        let vb = VarBuilder::from_varmap(&map, DType::F32, &Device::Cpu);
+        let cfg = HieraConfig::tiny();
+        let decoder = Tracker::with_geometry(vb.clone(), 128, 8).unwrap();
+        let level = |side: usize| Tensor::zeros((1, FPN, side, side), DType::F32, &Device::Cpu).unwrap();
+        let features = decoder.features(&[level(32), level(16), level(8)]).unwrap();
+        let model = Sam2 {
+            device: Device::Cpu,
+            image: 128,
+            backbone: Hiera::new(&cfg, vb.pp("vision_encoder.backbone")).unwrap(),
+            neck: FpnNeck::new(&cfg, vb.pp("vision_encoder.neck")).unwrap(),
+            no_memory: vb.get((1, 1, FPN), "no_memory_embedding").unwrap().reshape((1, FPN, 1, 1)).unwrap(),
+            decoder,
+        };
+        (model, Sam2Encoded { features })
+    }
+
+    #[test]
+    fn every_public_entry_point_refuses_more_than_the_click_cap() {
+        let (m, enc) = zero_model();
+        let click = Click { x: 0.5, y: 0.5, positive: true };
+        let (at, over) = (vec![click; MAX_CLICKS], vec![click; MAX_CLICKS + 1]);
+        let rect = [0.1, 0.1, 0.9, 0.9];
+        let refused = |e: Error| e.to_string().contains("at most");
+
+        assert!(refused(m.segment_clicks(&enc, &over).unwrap_err()), "segment_clicks");
+        assert!(refused(m.segment_clicks_with(&enc, &over, false).unwrap_err()), "segment_clicks_with");
+        assert!(refused(m.segment_box(&enc, rect, &over).unwrap_err()), "segment_box");
+        assert!(refused(m.decode(&enc, &over).err().unwrap()), "decode");
+        assert!(refused(m.sparse_embeddings(&over).unwrap_err()), "sparse_embeddings");
+
+        // exactly the cap goes through every one of them
+        assert!(m.segment_clicks(&enc, &at).is_ok(), "segment_clicks at the cap");
+        assert!(m.segment_clicks_with(&enc, &at, false).is_ok(), "segment_clicks_with at the cap");
+        assert!(m.segment_box(&enc, rect, &at).is_ok(), "segment_box at the cap");
+        assert!(m.decode(&enc, &at).is_ok(), "decode at the cap");
+        assert!(m.sparse_embeddings(&at).is_ok(), "sparse_embeddings at the cap");
+    }
+
     #[test]
     fn the_model_must_match_the_geometry_the_masks_are_read_at() {
         let d = tmp("size");
@@ -279,7 +318,7 @@ mod tests {
         std::fs::write(d.join(CONFIG_FILE), padded(MAX_CONFIG)).unwrap();
         assert!(read_config(&d).is_ok(), "exactly the cap is read");
         std::fs::write(d.join(CONFIG_FILE), padded(MAX_CONFIG + 1)).unwrap();
-        assert!(read_config(&d).unwrap_err().to_string().contains("too large"));
+        assert!(read_config(&d).unwrap_err().to_string().contains("more than the"));
         assert!(!is_sam2_dir(&d));
 
         // a directory (or, on unix, a FIFO that would block the read) is not a config file
