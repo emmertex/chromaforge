@@ -570,6 +570,30 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/lightroom_streamed.rs::ended::toast::<crate::lightroom_ask::taken_back_message(&value)>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/lightroom_streamed.rs::ended::toast::<message>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/lightroom_streamed.rs::ended::toast::Lightroom import cancelled",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/lightroom_streamed.rs::ended::toast::<crate::lightroom_ask::cancelled_message(taking_back)>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/lightroom_streamed.rs::ended::toast_error::<msg>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/lightroom_streamed.rs::ended::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/machine_test.rs::poll::toast::<crate::i18n::tr(&report.summary).to_string()>",
    "class": "result"
   },
@@ -820,6 +844,11 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast_error::<e>",
+   "class": "failure",
+   "note": "several sources shown, a collection among them: album.removePhotos without an id says why"
+  },
+  {
    "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast::Smart collections update automatically: change their rules, or use Photo ▸ Delete Photo",
    "class": "guidance"
   },
@@ -827,11 +856,6 @@
    "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast::Removed {what} from {name}",
    "class": "result",
    "note": "album.removePhotos: check whether the pill reports an album change"
-  },
-  {
-   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast_error::<e>",
-   "class": "failure",
-   "note": "several sources shown, a collection among them: album.removePhotos without an id says why"
   },
   {
    "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast_error::<e>#2",
@@ -942,10 +966,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/source_pick.rs::clicked::report::<result>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/naming_box.rs::remember::toast_error::<e.to_string()>",
    "class": "failure"
   },
@@ -964,10 +984,6 @@
   {
    "key": "crates/ui-egui/src/naming_box.rs::show::toast_error::<e>#3",
    "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/source_pick.rs::clicked::toast::“{}” can't be shown with other sources: it is shown alone",
-   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/notes_view.rs::open_link::toast_error::<e>",
@@ -1232,17 +1248,12 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Saved watermark preset “{}”",
-   "class": "result"
-  },
-  {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<partial>",
-   "class": "failure",
-   "note": "Delete from Disk: some files could not go to the trash"
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Saved watermark preset “{}”",
+   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#2",
@@ -1251,6 +1262,11 @@
   {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#3",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<partial>",
+   "class": "failure",
+   "note": "Delete from Disk: some files could not go to the trash"
   },
   {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#4",
@@ -1262,6 +1278,14 @@
   },
   {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#6",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#7",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#8",
    "class": "failure"
   },
   {
@@ -1285,11 +1309,11 @@
    "class": "progress"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#7",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#9",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#8",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#10",
    "class": "failure"
   },
   {
@@ -1301,7 +1325,7 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#9",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#11",
    "class": "failure"
   },
   {
@@ -2682,6 +2706,14 @@
   {
    "key": "crates/ui-egui/src/slideshow_ui.rs::choose_templates_to_import::toast_error::<e>",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/source_pick.rs::clicked::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/source_pick.rs::clicked::toast::“{}” can't be shown with other sources: it is shown alone",
+   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/surface.rs::tick::toast::<text>",

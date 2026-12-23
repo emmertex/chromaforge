@@ -2664,6 +2664,24 @@ pub enum Dialog {
         /// The catalog was Capture One's (the same import reads it); the title and note say so.
         capture_one: bool,
     },
+    /// What a catalog import asks before it goes on (`crate::lightroom_ask`).
+    LightroomQuestion {
+        question: Box<lcc_engine::import_question::ImportQuestion>,
+        /// Its figures are being worked out: it can't be answered yet.
+        counting: bool,
+        /// What the answer is added to, to run again. Empty: the question is of a library that was opened.
+        command: String,
+        params: serde_json::Value,
+    },
+    /// A catalog import that began and stopped, with the ways to go on.
+    LightroomStopped {
+        summary: String,
+        details: Vec<String>,
+        /// The command that goes on with it.
+        goes_on: Option<(String, serde_json::Value)>,
+        /// The record it stopped at (`skipRecord`).
+        rejected: Option<serde_json::Value>,
+    },
     ContactSheet {
         options: lcc_engine::creations::ContactSheetOptions,
     },

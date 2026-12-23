@@ -2898,11 +2898,7 @@ fn switch_library(app: &mut LccApp, path: &str, demo: bool) -> Result<Value, Str
     crate::panel_widths::flush(app);
     app.session.close_library().map_err(|e| e.to_string())?;
     let opened = app.session.open_library(&dir, demo).map(|_| ()).map_err(|e| format!("{path}: {e}"));
-    app.lightroom_last = None;
-    app.lightroom_result = None;
-    if matches!(app.ui.dialog.as_ref(), Some(crate::state::Dialog::LightroomResult { .. })) {
-        app.ui.dialog = None;
-    }
+    crate::lightroom_import::forget_library(app);
     app.renderer.forget_all();
     if let Err(err) = opened {
         let Some(prev) = previous_dir else { return Err(err) };
@@ -3064,8 +3060,7 @@ pub fn rename_library(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             Err(r) => format!("{why}; reopening the old catalog failed too: {r}"),
         });
     }
-    app.lightroom_last = None;
-    app.lightroom_result = None;
+    crate::lightroom_import::forget_library(app);
     app.renderer.forget_all();
     app.ui.reference = None;
     app.ui.compare = None;

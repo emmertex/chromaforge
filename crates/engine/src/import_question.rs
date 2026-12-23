@@ -160,6 +160,26 @@ fn megabytes(bytes: u64) -> String {
 }
 
 impl UnfinishedImport {
+    /// It can be gone on with: the import, or the taking back.
+    pub fn can_go_on(&self) -> bool {
+        self.state != UnfinishedState::Damaged
+    }
+
+    /// It can be taken back (one that is being taken back goes on instead).
+    pub fn can_be_taken_back(&self) -> bool {
+        self.kind == ImportKind::Import && self.state != UnfinishedState::Damaged
+    }
+
+    /// It can be given up and kept as it is. Not one whose taking back can still be finished.
+    pub fn can_be_forgotten(&self) -> bool {
+        self.kind == ImportKind::Import || matches!(self.state, UnfinishedState::Failed | UnfinishedState::Damaged)
+    }
+
+    /// It is of the catalog at `source`.
+    pub fn is_of(&self, source: &str) -> bool {
+        crate::lightroom_catalog::key(&self.source) == crate::lightroom_catalog::key(source)
+    }
+
     fn text(&self) -> String {
         let what = match (self.kind, self.state) {
             (ImportKind::StartOver, UnfinishedState::Damaged) => "being taken back, and damaged",
@@ -239,6 +259,17 @@ impl ImportQuestion {
         }
     }
 
+    /// The parameter that says yes, to run the same command again with. `None`: it takes more than a yes.
+    pub fn yes(&self) -> Option<&'static str> {
+        match self {
+            Self::Unfinished { .. } => None,
+            Self::SourceChanged { .. } => Some("confirmSourceChanged"),
+            Self::Discard { .. } => Some("confirmDiscard"),
+            Self::Import { .. } => Some("confirmImport"),
+            Self::NotLive { .. } => Some("confirmNotLive"),
+        }
+    }
+
     /// The error that asks it.
     pub fn ask(self) -> crate::EngineError {
         let msg = self.message();
@@ -294,6 +325,7 @@ mod tests {
         for (q, answer) in questions().into_iter().zip(["onInterrupted", "confirmSourceChanged", "confirmDiscard", "confirmImport", "confirmNotLive"])
         {
             assert!(q.message().contains(answer), "{}", q.message());
+            assert_eq!(q.yes(), Some(answer).filter(|a| a.starts_with("confirm")));
             let whole = Question::Import(Box::new(q));
             let wire = whole.wire().unwrap();
             assert!(names.insert(wire["question"].as_str().unwrap().to_string()), "{wire}");

@@ -11,11 +11,13 @@ use serde_json::{Value, json};
 
 use crate::{CommandError, LccApp};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-enum Kind {
+pub(crate) enum Kind {
     Inspect,
     Import,
+    /// An unfinished import is taken back out of the library.
+    TakeBack,
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -37,19 +39,50 @@ enum Phase {
 }
 
 pub struct LightroomTask {
-    kind: Kind,
-    path: PathBuf,
-    cancel: Arc<AtomicBool>,
-    progress: LightroomProgress,
+    pub(crate) kind: Kind,
+    pub(crate) path: PathBuf,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) progress: LightroomProgress,
     rx: mpsc::Receiver<Message>,
     phase: Phase,
     cancelled: bool,
-    guard: TaskGuard,
+    pub(crate) guard: TaskGuard,
 
     capture_one: bool,
+    /// An import that lands in parts, or the taking back of one: stepped by [`crate::lightroom_streamed`]. `None`: the task is
+    /// made in one step, here.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) streamed: Option<Box<crate::lightroom_streamed::Streamed>>,
+}
+
+impl Kind {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Kind::Inspect => "inspect",
+            Kind::Import => "import",
+            Kind::TakeBack => "takeBack",
+        }
+    }
 }
 
 impl LightroomTask {
+    /// A task that is stepped by [`crate::lightroom_streamed`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn streamed(
+        s: &lcc_engine::Session,
+        kind: Kind,
+        path: PathBuf,
+        cancel: Arc<AtomicBool>,
+        progress: LightroomProgress,
+        streamed: Box<crate::lightroom_streamed::Streamed>,
+    ) -> Self {
+        // (it has a channel of its own)
+        let mut task = Self::new(s, kind, path, cancel, progress, mpsc::channel().1);
+        task.streamed = Some(streamed);
+        task
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn new(
         s: &lcc_engine::Session,
@@ -63,11 +96,12 @@ impl LightroomTask {
         let label = match (kind, capture_one) {
             (Kind::Inspect, false) => "Reading Lightroom catalog",
             (Kind::Import, false) => "Importing Lightroom catalog",
+            (Kind::TakeBack, _) => "Taking back a Lightroom import",
             (Kind::Inspect, true) => "Reading Capture One catalog",
             (Kind::Import, true) => "Importing Capture One catalog",
         };
         let guard = s.activity.start("lightroom", label, Cancel::Flag(cancel.clone()));
-        let task = Self { kind, path, cancel, progress, rx, phase: Phase::Reading, cancelled: false, guard, capture_one };
+        let task = Self { kind, path, cancel, progress, rx, phase: Phase::Reading, cancelled: false, guard, capture_one, streamed: None };
         task.refresh();
         task
     }
@@ -82,7 +116,7 @@ impl LightroomTask {
         let (step, done, total) = self.progress.step();
         let c1 = self.capture_one;
         let detail = match (self.phase, self.kind, step) {
-            (Phase::Reading, Kind::Inspect, _) => "",
+            (Phase::Reading, Kind::Inspect | Kind::TakeBack, _) => "",
             (Phase::Reading, Kind::Import, LightroomStep::Catalog) => {
                 crate::i18n::tr(if c1 { "Reading Capture One catalog…" } else { "Reading Lightroom catalog…" })
             }
@@ -101,10 +135,10 @@ impl LightroomTask {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn status(&self) -> Value {
-        let kind = match self.kind {
-            Kind::Inspect => "inspect",
-            Kind::Import => "import",
-        };
+        if let Some(streamed) = &self.streamed {
+            return crate::lightroom_streamed::status(self, streamed);
+        }
+        let kind = self.kind.word();
         let phase = match self.phase {
             Phase::Reading => "reading",
             Phase::Committing => "committing",
@@ -133,6 +167,11 @@ impl LightroomTask {
     fn cancel(&mut self) {
         self.cancelled = true;
         self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled || self.cancel.load(Ordering::Relaxed)
     }
 }
 
@@ -166,6 +205,18 @@ pub fn is_running(app: &LccApp) -> bool {
     app.lightroom.is_some()
 }
 
+/// Another library is open: what was imported into the one before is not told of any more, and a question about it is not
+/// answered in this one.
+pub(crate) fn forget_library(app: &mut LccApp) {
+    use crate::state::Dialog;
+    app.lightroom_last = None;
+    app.lightroom_error = None;
+    app.lightroom_result = None;
+    if matches!(app.ui.dialog, Some(Dialog::LightroomResult { .. } | Dialog::LightroomQuestion { .. } | Dialog::LightroomStopped { .. })) {
+        app.ui.dialog = None;
+    }
+}
+
 /// The engine opened the library again after an internal error: the Lightroom task (reading, preparing or finishing) ends
 /// and is never committed into the reopened library. Whether there was one. What it prepared is rolled back by the worker
 /// when it finds nobody to receive it ([`spawn_prepare`]).
@@ -174,11 +225,12 @@ pub(crate) fn stop_for_reopen(app: &mut LccApp) -> bool {
     let Some(mut task) = app.lightroom.take() else { return false };
     task.cancel();
     app.lightroom_last = None;
+    app.lightroom_error = None;
     true
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn busy(app: &LccApp) -> Result<(), String> {
+pub(crate) fn busy(app: &LccApp) -> Result<(), String> {
     if app.lightroom.is_some() || app.tasks.is_running(crate::lightroom_publish::LABEL) {
         return Err("a Lightroom catalog task is already running".into());
     }
@@ -269,14 +321,19 @@ fn inspect_report(data: lcc_engine::lightroom_catalog::CatalogImport) -> Value {
     })
 }
 
-fn terminal(app: &mut LccApp, ctx: &egui::Context, task: &LightroomTask, mut value: Value) {
-    let kind = task.kind;
+/// Add the catalog imported and the library it went into to a result.
+pub(crate) fn say_where(app: &LccApp, task: &LightroomTask, value: &mut Value) {
     if let Some(o) = value.as_object_mut() {
         o.entry("path").or_insert_with(|| json!(task.path));
         if let Some(library) = app.session.library.as_ref().filter(|l| l.on_disk) {
             o.entry("library").or_insert_with(|| json!(library.dir.to_string_lossy()));
         }
     }
+}
+
+pub(crate) fn terminal(app: &mut LccApp, ctx: &egui::Context, task: &LightroomTask, mut value: Value) {
+    let kind = task.kind;
+    say_where(app, task, &mut value);
     let message = if task.capture_one { capture_one_message(kind, &value) } else { lightroom_message(kind, &value) };
     if matches!(kind, Kind::Import) && value.get("cancelled") != Some(&Value::Bool(true)) {
         app.lightroom_result = Some(result_dialog(&value, &message, task.capture_one));
@@ -365,13 +422,13 @@ fn capture_one_message(kind: Kind, value: &Value) -> String {
     }
 }
 
-fn show_result(app: &mut LccApp) {
+pub(crate) fn show_result(app: &mut LccApp) {
     if app.ui.dialog.is_none() {
         app.ui.dialog = app.lightroom_result.take();
     }
 }
 
-const MAX_LINES: usize = 10_000;
+pub(crate) const MAX_LINES: usize = 10_000;
 
 fn result_dialog(value: &Value, summary: &str, capture_one: bool) -> crate::state::Dialog {
     let report = value.get("report").unwrap_or(value);
@@ -433,10 +490,12 @@ fn start_inspect(app: &mut LccApp, path: PathBuf, ctx: &egui::Context) -> Result
     let (tx, rx) = mpsc::channel();
     spawn_inspect(path.clone(), cancel.clone(), progress.clone(), tx, ctx.clone())?;
     app.lightroom_last = None;
+    app.lightroom_error = None;
     app.lightroom = Some(LightroomTask::new(&app.session, Kind::Inspect, path.clone(), cancel, progress, rx));
     Ok(json!({"running": true, "kind": "inspect", "path": path}))
 }
 
+/// An import in one step (Capture One, or a library that is not in a folder).
 #[cfg(not(target_arch = "wasm32"))]
 fn start_import(app: &mut LccApp, path: PathBuf, update_existing: bool, ctx: &egui::Context) -> Result<Value, CommandError> {
     busy(app)?;
@@ -447,10 +506,13 @@ fn start_import(app: &mut LccApp, path: PathBuf, update_existing: bool, ctx: &eg
     let (tx, rx) = mpsc::channel();
     spawn_prepare(job, cancel.clone(), tx, ctx.clone())?;
     app.lightroom_last = None;
+    app.lightroom_error = None;
     app.lightroom = Some(LightroomTask::new(&app.session, Kind::Import, path.clone(), cancel, progress, rx));
     Ok(json!({"running": true, "kind": "import", "path": path}))
 }
 
+/// The commands of a catalog import: `library.inspectLightroom`, `library.importLightroom`, `library.startOverImport` and
+/// `library.forgetImport`.
 pub fn command(app: &mut LccApp, id: &str, p: &Value, ctx: &egui::Context) -> Result<Value, CommandError> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -459,40 +521,48 @@ pub fn command(app: &mut LccApp, id: &str, p: &Value, ctx: &egui::Context) -> Re
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        use crate::lightroom_streamed as streamed;
+        use lcc_engine::lightroom_import::{FORGET, Route, START_OVER, route};
+        let flag = |key| p.get(key).and_then(Value::as_bool).unwrap_or(false);
         let path = p.get("path").and_then(Value::as_str).map(PathBuf::from);
-        let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
-        let status = p.get("status").and_then(Value::as_bool).unwrap_or(false) || path.is_none();
-        if status {
-            if p.get("cancel").and_then(Value::as_bool).unwrap_or(false)
+        let (wait, names) = (flag("wait"), path.is_some() || matches!(id, START_OVER | FORGET));
+        if flag("status") || !names {
+            if flag("cancel")
                 && let Some(task) = app.lightroom.as_mut()
             {
                 task.cancel();
             }
             if wait && app.lightroom.is_some() {
-                return wait_for(app, ctx, std::time::Duration::from_secs(600)).map_err(CommandError::from);
+                return wait_for(app, ctx, WAIT);
             }
             return Ok(app.lightroom.as_ref().map(LightroomTask::status).or_else(|| app.lightroom_last.clone()).unwrap_or(Value::Null));
         }
-        let Some(path) = path else { return Err("missing `path`".to_string().into()) };
-        let result = if id == "library.inspectLightroom" {
-            start_inspect(app, path, ctx).map_err(CommandError::from)
-        } else {
-            // (the window imports in one step, which has none of these: refused, not ignored)
-            if let Some(key) = lcc_engine::lightroom_import::streamed_only(p) {
-                return Err(format!("`{key}` can't be given to the window's import, which is made in one step").into());
-            }
-            start_import(app, path, p.get("updateExisting").and_then(Value::as_bool).unwrap_or(false), ctx)
-        }?;
-        if wait {
-            return wait_for(app, ctx, std::time::Duration::from_secs(600)).map_err(CommandError::from);
-        }
-        Ok(result)
+        let started = match (id, path) {
+            (START_OVER, _) => streamed::start_taking_back(app, p, wait, ctx)?,
+            (FORGET, _) => return streamed::forget(app, p),
+            ("library.inspectLightroom", Some(path)) => start_inspect(app, path, ctx)?,
+            (_, Some(path)) => match route(&app.session, p)? {
+                (request, Route::OneStep) => start_import(app, path, request.update_existing.unwrap_or(false), ctx)?,
+                (request, Route::Streamed) => streamed::start_import(app, request, p, wait, ctx)?,
+            },
+            (_, None) => return Err("missing `path`".into()),
+        };
+        if wait { wait_for(app, ctx, WAIT) } else { Ok(started) }
     }
 }
+
+/// How long `wait` waits. An import that has not ended by then goes on.
+#[cfg(not(target_arch = "wasm32"))]
+const WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
 pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
     show_result(app);
     let Some(mut task) = app.lightroom.take() else { return };
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(streamed) = task.streamed.take() {
+        crate::lightroom_streamed::tick(app, ctx, task, streamed);
+        return;
+    }
     let message = match task.rx.try_recv() {
         Ok(m) => m,
         Err(mpsc::TryRecvError::Empty) => {
@@ -601,22 +671,40 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
+/// Go on with the task until it has ended or asks something: its result, or the error (typed for a streamed import; the
+/// others say `error` in the result). A question is an error too: the task ends with it, unless a dialog asks it.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn wait_for(app: &mut LccApp, ctx: &egui::Context, timeout: std::time::Duration) -> Result<Value, String> {
+pub fn wait_for(app: &mut LccApp, ctx: &egui::Context, timeout: std::time::Duration) -> Result<Value, CommandError> {
     let start = std::time::Instant::now();
     while app.lightroom.is_some() {
-        tick(app, ctx);
+        // (no frame runs meanwhile: a backup, which the import waits for, is finished here)
+        if !crate::backup_ui::hold(app, ctx) {
+            tick(app, ctx);
+        }
+        if let Some((asks, held)) = app.lightroom.as_ref().and_then(|t| t.streamed.as_ref()).and_then(|s| Some((s.question()?.clone(), s))) {
+            if held.is_waited_for() {
+                app.lightroom = None;
+            }
+            return Err(asks.ask().into());
+        }
         if start.elapsed() >= timeout {
+            // it goes on, and what it may still ask is for the person at the window
+            if let Some(streamed) = app.lightroom.as_mut().and_then(|t| t.streamed.as_mut()) {
+                streamed.nobody_waits();
+            }
             return Err("timed out waiting for Lightroom task".into());
         }
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    Ok(app.lightroom_last.clone().unwrap_or(Value::Null))
+    match app.lightroom_error.clone() {
+        Some(e) => Err(e),
+        None => Ok(app.lightroom_last.clone().unwrap_or(Value::Null)),
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn wait_for(_app: &mut LccApp, _ctx: &egui::Context, _timeout: std::time::Duration) -> Result<Value, String> {
-    unsupported_wasm()
+pub fn wait_for(_app: &mut LccApp, _ctx: &egui::Context, _timeout: std::time::Duration) -> Result<Value, CommandError> {
+    unsupported_wasm().map_err(CommandError::from)
 }
 
 #[cfg(test)]

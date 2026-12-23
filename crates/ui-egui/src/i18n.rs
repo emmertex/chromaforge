@@ -710,6 +710,16 @@ pub fn rules_label(rules: &lcc_catalog::RuleSet, catalog: &lcc_catalog::Catalog)
     if language() == Locale::En { rules.describe_with(catalog) } else { describe(rules, catalog, 0) }
 }
 
+/// A size for a person: bytes, KB, MB or GB, one decimal from MB up.
+pub(crate) fn file_size(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
+        b if b >= 1 << 10 => format!("{} KB", b >> 10),
+        b => format!("{b} B"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// The fast-scroll handle's label: day, month and year forms, and nothing for a key that is no date.

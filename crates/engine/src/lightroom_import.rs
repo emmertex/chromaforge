@@ -7,6 +7,8 @@
 //! neither, so a call that says something about it is refused and not half obeyed.
 
 #[cfg(not(target_arch = "wasm32"))]
+pub mod job;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod report;
 #[cfg(not(target_arch = "wasm32"))]
 mod run;
@@ -69,7 +71,7 @@ fn given<'a>(p: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 /// A parameter in `p` that an import in one step does not have.
-pub fn streamed_only(p: &Value) -> Option<&'static str> {
+fn streamed_only(p: &Value) -> Option<&'static str> {
     STREAMED_ONLY.iter().find(|key| given(p, key).is_some()).copied()
 }
 
@@ -135,18 +137,41 @@ fn in_one_step(s: &Session, path: &Path) -> Option<&'static str> {
     Some("a session without a catalog folder imports in one step")
 }
 
+/// Which importer a call goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// [`crate::lightroom_job`].
+    OneStep,
+    /// [`job`].
+    Streamed,
+}
+
+/// What the call says, and the importer it goes to. A call for the import in one step that says something only the streamed
+/// one can do is refused.
+pub fn route(s: &Session, p: &Value) -> Result<(Request, Route)> {
+    let request = Request::parse(p)?;
+    let Some(why) = in_one_step(s, &request.path) else { return Ok((request, Route::Streamed)) };
+    match streamed_only(p) {
+        Some(key) => Err(bad(IMPORT, format!("`{key}` can't be given here: {why}, which can't be continued or taken back"))),
+        None => Ok((request, Route::OneStep)),
+    }
+}
+
+/// The imports of the library that are not over, oldest first.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn unfinished(s: &Session) -> Vec<crate::import_question::UnfinishedImport> {
+    s.unfinished_imports().iter().map(crate::import_question::UnfinishedImport::from).collect()
+}
+
 /// [`IMPORT`].
 pub(crate) fn import(s: &mut Session, p: &Value) -> Result<Value> {
-    let request = Request::parse(p)?;
-    if let Some(why) = in_one_step(s, &request.path) {
-        if let Some(key) = streamed_only(p) {
-            return Err(bad(IMPORT, format!("`{key}` can't be given here: {why}, which can't be continued or taken back")));
-        }
+    let (request, route) = route(s, p)?;
+    if route == Route::OneStep {
         let update = request.update_existing.unwrap_or(false);
         return crate::lightroom_catalog::import_with(s, &request.path, update, request.read_originals_later);
     }
     #[cfg(not(target_arch = "wasm32"))]
-    return run::import(s, &request);
+    return run::import(s, request);
     #[cfg(target_arch = "wasm32")]
     Err(crate::EngineError::Other("a catalog can't be imported in the browser".into()))
 }
@@ -159,10 +184,15 @@ pub mod test_support {
 
     use lcc_catalog::imports::ImportId;
 
-    use super::run::Preparation;
+    use super::job::Preparation;
     use crate::Session;
     use crate::import_run::{BeginSource, RunOptions, Step};
     use crate::import_turn::TurnHost;
+
+    /// From here on, the library refuses the record of this image (on this thread; there must be a photo already).
+    pub fn refuse_image(id: Option<i64>) {
+        crate::lightroom_stream::refused::IMAGE.set(id);
+    }
 
     /// Begin the import of the Lightroom catalog at `path` and leave it once the library has a record of it, as a crash would.
     pub fn leave_unfinished(s: &mut Session, path: &Path, update_existing: bool) -> Result<ImportId, String> {
@@ -186,10 +216,24 @@ fn import_id(cmd: &str, p: &Value) -> Result<ImportId> {
     v.as_str().and_then(ImportId::from_hex).ok_or_else(|| bad(cmd, format!("`import` must be the id of an import (32 hex digits), got {v}")))
 }
 
+/// The parameters of [`START_OVER`], read as strictly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartOverRequest {
+    pub import: ImportId,
+    pub confirm_discard: bool,
+    pub confirm_not_live: bool,
+}
+
+impl StartOverRequest {
+    pub fn parse(p: &Value) -> Result<StartOverRequest> {
+        let yes = |key| flag(START_OVER, p, key).map(|v| v.unwrap_or(false));
+        Ok(StartOverRequest { import: import_id(START_OVER, p)?, confirm_discard: yes("confirmDiscard")?, confirm_not_live: yes("confirmNotLive")? })
+    }
+}
+
 /// [`START_OVER`].
 pub(crate) fn start_over(s: &mut Session, p: &Value) -> Result<Value> {
-    let import = import_id(START_OVER, p)?;
-    let (discard, not_live) = (flag(START_OVER, p, "confirmDiscard")?.unwrap_or(false), flag(START_OVER, p, "confirmNotLive")?.unwrap_or(false));
+    let StartOverRequest { import, confirm_discard: discard, confirm_not_live: not_live } = StartOverRequest::parse(p)?;
     #[cfg(not(target_arch = "wasm32"))]
     return run::start_over(s, import, discard, not_live);
     #[cfg(target_arch = "wasm32")]

@@ -12,7 +12,7 @@ use super::test_support::leave_unfinished;
 use super::*;
 use crate::EngineError;
 use crate::import_question::{ImportQuestion, Question, StoppedHow, UnfinishedState};
-use crate::lightroom_fixture::{self as fixture, Field, Table, text};
+use crate::lightroom_fixture::{Field, Table, catalog, catalog_with, text};
 
 struct Lib {
     root: lcc_testkit::TempDir,
@@ -33,60 +33,6 @@ fn lib(tag: &str) -> Lib {
     let root = lcc_testkit::TempDir::new(&format!("lcc-lrimport-{tag}"));
     let s = open(&root);
     Lib { root, s }
-}
-
-/// A catalog of `n` photos (Photos/1.ARW …, of which the first is there), the first in a collection "Trip" that is in a set.
-fn catalog(root: &Path, name: &str, n: i64) -> PathBuf {
-    catalog_with(root, name, n, |_| {})
-}
-
-fn catalog_with(root: &Path, name: &str, n: i64, more: impl FnOnce(&mut Vec<Table>)) -> PathBuf {
-    let originals = root.join(format!("originals-{name}"));
-    std::fs::create_dir_all(originals.join("Photos")).unwrap();
-    std::fs::write(originals.join("Photos/1.ARW"), b"one").unwrap();
-    let mut tables = fixture::one_photo(&originals, "s = { Exposure2012 = 0.5 }");
-    tables[2].rows.clear();
-    tables[3].rows.clear();
-    for i in 1..=n {
-        let file = format!("{i}.ARW");
-        tables[2].rows.push(vec![
-            Field::Integer(i),
-            Field::Text(format!("file-{i}")),
-            Field::Text(i.to_string()),
-            text("ARW"),
-            Field::Integer(1),
-            Field::Text(file),
-        ]);
-        tables[3].rows.push(vec![
-            Field::Integer(i),
-            Field::Text(format!("{name}-image-{i}")),
-            text("RAW"),
-            Field::Integer(10),
-            Field::Integer(20),
-            Field::Null,
-            Field::Integer(0),
-            Field::Integer(3),
-            Field::Integer(i),
-            Field::Real(814_504_925.0),
-        ]);
-    }
-    tables.push(Table {
-        name: "AgLibraryCollection",
-        columns: "id_local INTEGER PRIMARY KEY, creationId, name, parent",
-        rows: vec![
-            vec![Field::Integer(1), text("com.adobe.ag.library.group"), text("Set"), Field::Null],
-            vec![Field::Integer(2), text("com.adobe.ag.library.collection"), text("Trip"), Field::Integer(1)],
-        ],
-    });
-    tables.push(Table {
-        name: "AgLibraryCollectionImage",
-        columns: "id_local INTEGER PRIMARY KEY, collection, image",
-        rows: vec![vec![Field::Integer(1), Field::Integer(2), Field::Integer(1)]],
-    });
-    more(&mut tables);
-    let path = root.join(format!("{name}.lrcat"));
-    fixture::write(&path, &tables);
-    path
 }
 
 /// The same catalog, looking different: a value in its header that nothing reads.
@@ -239,7 +185,7 @@ fn a_catalog_is_imported_and_said_so() {
 fn what_could_not_be_read_is_in_the_result_and_what_is_wrong_with_the_catalog_heads_the_exceptions_file() {
     let mut l = lib("warnings");
     let lr = l.root.join("a.lrcat");
-    let mut tables = fixture::one_photo(&l.root, "s = { }");
+    let mut tables = crate::lightroom_fixture::one_photo(&l.root, "s = { }");
     // (a row of settings that is of no image)
     tables[4].rows.push(vec![Field::Integer(2), Field::Null, text("s = { Exposure2012 = 1 }")]);
     let packet = lcc_meta::write_xmp(&lcc_meta::Metadata::default(), Some(r#"{"light": "bright", "effects": {"clarity": 40}}"#));
@@ -248,7 +194,7 @@ fn what_could_not_be_read_is_in_the_result_and_what_is_wrong_with_the_catalog_he
         columns: "id_local INTEGER PRIMARY KEY, image, xmp",
         rows: vec![vec![Field::Integer(1), Field::Integer(1), text(&packet)]],
     });
-    fixture::write(&lr, &tables);
+    crate::lightroom_fixture::write(&lr, &tables);
     let r = import(&mut l.s, &lr, json!({})).unwrap();
     let warnings = r["warnings"].as_array().unwrap();
     assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("Adobe_imageDevelopSettings: 1 record skipped")), "{r}");
@@ -266,7 +212,7 @@ fn how_far_it_is_counts_the_images_gone_past_also_when_it_goes_on() {
     let lr = catalog(&l.root, "a", 5);
     let prepare = |s: &Session| {
         let (total, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        super::run::Preparation::of(s, &lr).run(&AtomicBool::new(false), &total, &done).unwrap()
+        super::job::Preparation::of(s, &lr).run(&AtomicBool::new(false), &total, &done).unwrap()
     };
     let mut seen = Vec::new();
     for (go_on, stop_after) in [(false, 1), (true, usize::MAX)] {
@@ -343,7 +289,7 @@ fn a_cancelled_preparation_is_no_import() {
     let lr = catalog(&l.root, "a", 2);
     let run = |cancel: bool| {
         let (total, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        super::run::Preparation::of(&l.s, &lr).run(&AtomicBool::new(cancel), &total, &done)
+        super::job::Preparation::of(&l.s, &lr).run(&AtomicBool::new(cancel), &total, &done)
     };
     assert!(matches!(run(true).err(), Some(EngineError::Cancelled(_))));
     assert!(run(false).is_ok());

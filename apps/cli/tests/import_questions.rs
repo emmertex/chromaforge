@@ -24,8 +24,6 @@ enum Way {
     Asks,
     /// The command is refused there, whatever it says.
     Refused,
-    /// The window runs its own import, in one step, which has no such question.
-    OwnImport,
 }
 
 struct Case {
@@ -89,7 +87,7 @@ fn cases() -> Vec<Case> {
                 (IMPORT, json!({"path": catalog(root), "onInterrupted": "continue"}))
             },
             answer: json!({"confirmSourceChanged": true}),
-            control: Way::OwnImport,
+            control: Way::Asks,
             mcp: Way::Asks,
         },
         Case {
@@ -99,7 +97,7 @@ fn cases() -> Vec<Case> {
                 (IMPORT, json!({"path": catalog(root), "updateExisting": true}))
             },
             answer: json!({"confirmImport": true}),
-            control: Way::OwnImport,
+            control: Way::Asks,
             mcp: Way::Asks,
         },
         Case {
@@ -110,7 +108,7 @@ fn cases() -> Vec<Case> {
                 (IMPORT, json!({"path": catalog(root)}))
             },
             answer: json!({"confirmNotLive": true}),
-            control: Way::OwnImport,
+            control: Way::Asks,
             mcp: Way::Asks,
         },
         Case {
@@ -138,7 +136,7 @@ fn cases() -> Vec<Case> {
                 (IMPORT, json!({"path": catalog(root), "onInterrupted": "startOver"}))
             },
             answer: json!({"confirmDiscard": true}),
-            control: Way::OwnImport,
+            control: Way::Asks,
             mcp: Way::Refused,
         },
     ]
@@ -154,6 +152,9 @@ struct Control(lcc_ui_egui::headless::Headless);
 
 impl Frontend for Control {
     fn run(&mut self, command: &str, params: &Value) -> Value {
+        // (the window imports while it stays usable: a script waits for the end, or the question)
+        let mut params = params.clone();
+        params["wait"] = json!(true);
         self.0.request("engine.execute", json!({"command": command, "params": params}), TIMEOUT)
     }
 }
@@ -247,9 +248,6 @@ fn every_question_is_asked_and_answered_through_every_way_in() {
                 "mcp" => case.mcp,
                 _ => Way::Asks,
             };
-            if way == Way::OwnImport {
-                continue;
-            }
             let root = lcc_testkit::TempDir::new(&format!("lcc-questions-{n}-{name}"));
             let (command, params) = (case.prepare)(&root);
             let what = format!("{name}: {command} {params}");
@@ -285,12 +283,6 @@ fn every_question_is_asked_and_answered_through_every_way_in() {
             drop(way_in);
             assert_eq!(state(&root), before, "{what}: nothing ran");
 
-            // (the window's own import doesn't take the answers)
-            if name == "control" && command == IMPORT {
-                let reply = frontend(name, &root).run(command, &answered);
-                assert!(reply["error"].as_str().is_some_and(|e| e.contains("one step")), "{what}: {reply}");
-                continue;
-            }
             let reply = frontend(name, &root).run(command, &answered);
             assert_eq!(reply["ok"], json!(true), "{what} answered: {reply}");
             assert_eq!(state(&root).2, 0, "{what} answered: it is over");

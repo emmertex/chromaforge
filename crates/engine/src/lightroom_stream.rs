@@ -426,7 +426,7 @@ impl<'a> One<'a> {
     fn new_photo(self, ids: &mut Planner<'_>, lookups: &Lookups) -> Piece<'a> {
         let master = number(&self.src.image, "masterImage");
         if master == 0 {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if let Some(taken) = refused::id_for(self.src.source_id, ids) {
                 return Piece::Original(self, taken);
             }
@@ -692,7 +692,7 @@ impl Lookups {
 }
 
 /// For tests: an image whose record the library refuses (its new photo has the id of one that is there).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) mod refused {
     use std::cell::Cell;
 

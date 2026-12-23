@@ -31,8 +31,7 @@ pub struct Chosen {
 /// The library open now is not the one the interface was showing (a restore, an undo of one, a finish or a roll back): what the
 /// interface held of the other is dropped.
 pub fn library_replaced(app: &mut LccApp) {
-    app.lightroom_last = None;
-    app.lightroom_result = None;
+    crate::lightroom_import::forget_library(app);
     app.renderer.forget_all();
     app.ui.reference = None;
     app.ui.compare = None;

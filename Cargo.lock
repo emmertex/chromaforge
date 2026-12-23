@@ -5807,6 +5807,7 @@ dependencies = [
  "lcc-updater",
  "lcc-webgallery",
  "log",
+ "miniz_oxide 0.8.9",
  "pollster 1.0.1",
  "resvg",
  "serde",

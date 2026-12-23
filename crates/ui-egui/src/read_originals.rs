@@ -82,6 +82,12 @@ pub fn tick(app: &mut LccApp) {
     if state.running || state.idle {
         return;
     }
+    // While an import of this library is not over its photos wait: a photo is read once, with what the whole import says of
+    // it, and taking the import back would find each one read as changed since. (`library.readOriginals` still reads.)
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.session.import_active() || !app.session.unfinished_imports().is_empty() {
+        return;
+    }
 
     let Some(probe) = read_originals::file_probe(&app.session) else {
         app.ui.originals.idle = true;

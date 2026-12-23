@@ -122,18 +122,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) -> bool {
     true
 }
 
-fn size(bytes: u64) -> String {
-    match bytes {
-        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
-        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
-        b if b >= 1 << 10 => format!("{} KB", b >> 10),
-        b => format!("{b} B"),
-    }
-}
-
 /// What the card says: the phase and the bytes done of the total.
 pub(crate) fn progress_text(status: &BackupStatus) -> String {
-    let (done, total) = (size(status.done), size(status.total));
+    let (done, total) = (crate::i18n::file_size(status.done), crate::i18n::file_size(status.total));
     match status.phase {
         Phase::Copying => crate::i18n::tr_format!("Copying {done} of {total}…", done = done, total = total),
         Phase::Checking => crate::i18n::tr_format!("Checking the copy: {done} of {total}…", done = done, total = total),

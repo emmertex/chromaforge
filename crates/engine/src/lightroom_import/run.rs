@@ -10,33 +10,30 @@
 //! 5. the import updates photos, or may not fit (`import`): after the catalog has been read, which says how large it is. Not
 //!    asked for a Continue, which was answered when the import began.
 //!
-//! **The catalog is read whole and checked before the import begins** ([`Preparation::run`]), so one that cannot be read, or
+//! **The catalog is read whole and checked before the import begins** ([`super::job::Preparation::run`]), so one that cannot be read, or
 //! whose records contradict each other, is an ordinary error of the command: there is no import then, and with `startOver`
 //! nothing has been taken back.
 //!
 //! **An import that began and did not come to its end is an error** ([`EngineError::ImportStopped`]), with the result as far as
 //! it got: a script that looks at nothing but success must not take half an import for a whole one.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-use lcc_catalog::imports::{ImportId, ImportKind, ImportStatus, SourceStamp};
+use lcc_catalog::imports::{ImportId, ImportKind, ImportStatus};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::report::{ForgetReport, ImportReport, Source, StartOverReport, Status};
+use super::job::{Asked, Discard, Job, JobStep, Order, take_back};
+use super::report::{ForgetReport, Status};
 use super::{FORGET, IMPORT, OnInterrupted, Request, START_OVER};
-use crate::activity::Cancel;
+use crate::activity::{Cancel, TaskGuard};
 use crate::cmd::bad;
 use crate::import_question::{ImportQuestion, Space, UnfinishedImport, UnfinishedState};
-use crate::import_run::{
-    BeginRefusal, BeginSource, Blocking, Cannot, ContinueRefusal, ContinueSource, CountsRefusal, ForgetOutcome, ForgetRefusal, ImportState,
-    OnRejected, RunOptions, SkipRecord, StartOverRefusal, StartOverRun, start_over_counts,
-};
+use crate::import_run::{Blocking, Cannot, ContinueRefusal, ForgetOutcome, ForgetRefusal, ImportState, StartOverRefusal};
 use crate::import_turn::{Refused, Wait};
-use crate::lightroom_catalog::{self, key};
-use crate::lightroom_stream::{LightroomStream, Look};
+use crate::lightroom_catalog::key;
 use crate::{EngineError, Result, Session};
 
 /// The activity rows' kind (as every Lightroom catalog task) and names.
@@ -62,7 +59,7 @@ impl From<&Blocking> for UnfinishedImport {
     }
 }
 
-fn unfinished(imports: &[Blocking], source: &Path) -> EngineError {
+pub(super) fn unfinished(imports: &[Blocking], source: &Path) -> EngineError {
     ImportQuestion::Unfinished { source: source.to_string_lossy().into(), imports: imports.iter().map(UnfinishedImport::from).collect() }.ask()
 }
 
@@ -75,7 +72,7 @@ pub(crate) fn refuse_while_unfinished(s: &Session, source: &Path) -> Result<()> 
 
 /// What a call of the import does with the imports that are not finished.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Plan {
+pub(super) enum Plan {
     New,
     Continue(ImportId),
     /// Take this one back (`begun`: that was begun already), then a new one.
@@ -86,7 +83,7 @@ enum Plan {
 }
 
 /// What the call can do, or `Err`: the question that lists what stands in its way.
-fn plan(imports: &[Blocking], request: &Request) -> Result<Plan> {
+pub(super) fn plan(imports: &[Blocking], request: &Request) -> Result<Plan> {
     if imports.is_empty() {
         return Ok(Plan::New);
     }
@@ -103,7 +100,7 @@ fn plan(imports: &[Blocking], request: &Request) -> Result<Plan> {
 
 // ---- refusals, in words
 
-fn cannot(why: Cannot) -> EngineError {
+pub(super) fn cannot(why: Cannot) -> EngineError {
     other(match why {
         Cannot::RunActive => "an import is running; wait for it to end or stop it",
         Cannot::NotOnDisk => "this needs a library kept in a folder",
@@ -111,16 +108,16 @@ fn cannot(why: Cannot) -> EngineError {
     })
 }
 
-fn unknown(cmd: &str, import: ImportId) -> EngineError {
+pub(super) fn unknown(cmd: &str, import: ImportId) -> EngineError {
     bad(cmd, format!("there is no import {import} in this library"))
 }
 
-fn over(cmd: &str, import: ImportId, status: ImportStatus) -> EngineError {
+pub(super) fn over(cmd: &str, import: ImportId, status: ImportStatus) -> EngineError {
     let how = if status == ImportStatus::Forgotten { "was forgotten" } else { "is complete" };
     bad(cmd, format!("import {import} {how}: it can't be continued, taken back or forgotten any more"))
 }
 
-fn damaged(cmd: &str, import: ImportId) -> EngineError {
+pub(super) fn damaged(cmd: &str, import: ImportId) -> EngineError {
     bad(
         cmd,
         format!(
@@ -129,7 +126,7 @@ fn damaged(cmd: &str, import: ImportId) -> EngineError {
     )
 }
 
-fn start_over_refused(import: ImportId, why: StartOverRefusal) -> EngineError {
+pub(super) fn start_over_refused(import: ImportId, why: StartOverRefusal) -> EngineError {
     match why {
         StartOverRefusal::Cannot(why) => cannot(why),
         StartOverRefusal::Unknown => unknown(START_OVER, import),
@@ -150,7 +147,7 @@ fn waits(why: Wait) -> EngineError {
     })
 }
 
-fn cancelled() -> EngineError {
+pub(super) fn cancelled() -> EngineError {
     EngineError::Cancelled("the import was cancelled before it began; nothing was imported".into())
 }
 
@@ -159,7 +156,7 @@ fn json(report: &impl Serialize) -> Result<Value> {
 }
 
 /// The result of a command whose run ended with `status`: the report, or the error that carries it.
-fn result(status: Status, report: &impl Serialize, message: impl FnOnce() -> String) -> Result<Value> {
+pub(super) fn result(status: Status, report: &impl Serialize, message: impl FnOnce() -> String) -> Result<Value> {
     let report = json(report)?;
     match status.stopped() {
         None => Ok(report),
@@ -170,7 +167,7 @@ fn result(status: Status, report: &impl Serialize, message: impl FnOnce() -> Str
 // ---- before anything is changed
 
 /// What every one of the three commands checks first.
-fn may_begin(s: &mut Session, confirmed_not_live: bool) -> Result<()> {
+pub(super) fn may_begin(s: &mut Session, confirmed_not_live: bool) -> Result<()> {
     s.refuse_while_importing(Refused::SecondImport)?;
     if s.library_lock_unsupported() && !confirmed_not_live {
         let library = s.catalog_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
@@ -179,148 +176,56 @@ fn may_begin(s: &mut Session, confirmed_not_live: bool) -> Result<()> {
     Ok(())
 }
 
-/// Everything a run needs that is worked out without the library: a detached step, which a window runs on another thread.
-pub(crate) struct Preparation {
-    path: PathBuf,
-    index: Option<PathBuf>,
-    look: Look,
-    now: String,
-}
-
-/// The catalog, read and checked.
-pub(crate) struct Prepared {
-    pub stream: LightroomStream,
-    pub stamp: SourceStamp,
-    /// The originals that are not files here.
-    pub missing: u64,
-    pub started: String,
-}
-
-impl Preparation {
-    /// What is needed of the session, as it is now.
-    pub fn of(s: &Session, path: &Path) -> Preparation {
-        let index = s.catalog_dir().map(|d| d.join(lcc_catalog::library_files::INTEROP_DIR).join("lightroom-index.json"));
-        Preparation { path: path.to_path_buf(), index, look: Look::of(s), now: (s.clock)() }
-    }
-
-    /// Read the catalog and check it. `total` and `done` count the tables. Nothing of the library is touched.
-    pub fn run(self, cancel: &AtomicBool, total: &AtomicUsize, done: &AtomicUsize) -> Result<Prepared> {
-        let failed = |e: String| if cancel.load(Ordering::Relaxed) { cancelled() } else { bad(IMPORT, e) };
-        let (data, stamp) = lightroom_catalog::read_stamped(&self.path, cancel, total, done).map_err(failed)?;
-        let index = lightroom_catalog::load_index(self.index.as_deref())?;
-        let stream = LightroomStream::with(self.look, self.now.clone(), data, index).map_err(failed)?;
-        let missing = stream.missing(cancel).ok_or_else(cancelled)?;
-        Ok(Prepared { stream, stamp, missing, started: self.now })
-    }
-}
-
-/// [`Preparation::run`] on this thread.
-fn prepare(s: &Session, path: &Path, cancel: &AtomicBool) -> Result<Prepared> {
-    let (total, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    Preparation::of(s, path).run(cancel, &total, &done)
-}
-
-fn discard(s: &Session, import: ImportId, source: &str) -> Result<EngineError> {
+/// The `discard` question, counted on this thread.
+fn discard(s: &Session, what: &Discard) -> EngineError {
     let cancel = Arc::new(AtomicBool::new(false));
     let _row = s.activity.start(KIND, TAKING_BACK, Cancel::Flag(cancel.clone()));
-    match start_over_counts(&s.catalog, import, &cancel) {
-        Ok(Some(counts)) => Ok(ImportQuestion::Discard { import, source: source.into(), counts }.ask()),
-        Ok(None) => Ok(EngineError::Cancelled("the counting was cancelled; nothing was taken back".into())),
-        Err(CountsRefusal::NoSuchImport) => Err(unknown(START_OVER, import)),
-        Err(CountsRefusal::Ended(status)) => Err(over(START_OVER, import, status)),
-        Err(CountsRefusal::Damaged) => Err(damaged(START_OVER, import)),
+    match what.count(&s.catalog, &cancel) {
+        Ok(Some(question)) => question.ask(),
+        Ok(None) => EngineError::Cancelled("the counting was cancelled; nothing was taken back".into()),
+        Err(e) => e,
     }
 }
 
 // ---- the import
 
-/// `library.importLightroom` of a Lightroom catalog into a library in a folder.
-pub(super) fn import(s: &mut Session, request: &Request) -> Result<Value> {
-    may_begin(s, request.confirm_not_live)?;
-    let plan = plan(&s.unfinished_imports(), request)?;
-    let source = request.path.to_string_lossy().into_owned();
-    match plan {
-        Plan::New => {}
-        Plan::Again { import, begun } => {
-            if !begun && !request.confirm_discard {
-                return Err(discard(s, import, &source)?);
+/// Step `job` until it is done, inside the command that it is. A backup that runs is waited for; a wait that this thread
+/// cannot end (another command) is an error.
+fn drive(s: &mut Session, mut job: Job, row: &TaskGuard) -> Result<Value> {
+    let host = s.command_host();
+    loop {
+        match job.step(s, host) {
+            JobStep::Done(result) => return result,
+            JobStep::Waits(Wait::Backup) => {
+                let _ = s.poll_backup();
+                std::thread::sleep(std::time::Duration::from_millis(1));
             }
-        }
-        Plan::Continue(import) => {
-            let header = s.catalog.import(import).map(|rec| rec.header.clone()).ok_or_else(|| unknown(IMPORT, import))?;
-            if let Some(asked) = request.update_existing.filter(|asked| *asked != header.update_existing) {
-                return Err(update_existing_differs(import, header.update_existing, asked));
-            }
-            // (looked at now, before the long read; the run compares what was read once more)
-            let now = lightroom_catalog::source_stamp(&request.path).map_err(|e| bad(IMPORT, e))?;
-            if now != header.source_stamp && !request.confirm_source_changed {
-                return Err(ImportQuestion::SourceChanged { import, source }.ask());
+            JobStep::Waits(why) => return Err(waits(why)),
+            JobStep::Working => {
+                let (_, done, total) = job.progress();
+                row.progress(done, total);
             }
         }
     }
+}
 
+/// `library.importLightroom` of a Lightroom catalog into a library in a folder.
+pub(super) fn import(s: &mut Session, request: Request) -> Result<Value> {
+    let order = match Order::of(s, request)? {
+        Asked::Go(order) => order,
+        Asked::Count(what) => return Err(discard(s, &what)),
+    };
     let cancel = Arc::new(AtomicBool::new(false));
     let row = s.activity.start(KIND, IMPORTING, Cancel::Flag(cancel.clone()));
-    let Prepared { mut stream, stamp, missing, started } = prepare(s, &request.path, &cancel)?;
-    let update_new = request.update_existing.unwrap_or(false);
-    if !matches!(plan, Plan::Continue(_)) && !request.confirm_import {
-        let (source_photos, library_photos) = (stream.images() as u64, s.catalog.photos().count() as u64);
-        let free = s.catalog_dir().and_then(lcc_sysmem::free_disk_space);
-        let space = Space::of(source_photos, library_photos, free);
-        if to_confirm(update_new, &space) {
-            return Err(ImportQuestion::Import { source, update_existing: update_new, source_photos, library_photos, space }.ask());
-        }
-    }
-
+    let prepared = order.preparation(s).run(&cancel, &AtomicUsize::new(0), &AtomicUsize::new(0))?;
+    order.check(s, &prepared)?;
     // from here on the library changes
-    traced("lightroom_commit", stream.images(), || {
-        let host = s.command_host();
-        changes_begin(s)?;
-        if let Plan::Again { import, begun } = plan {
-            let run = if begun { s.continue_start_over(import) } else { s.begin_start_over(import, true) };
-            let report = take_back(s, run.map_err(|why| start_over_refused(import, why))?, source.clone(), &cancel)?;
-            if report.status != Status::Complete {
-                let message = || format!("{}. The new import did not begin", report.stopped_message());
-                return result(report.status, &report, message);
-            }
-        }
-        let options = RunOptions {
-            on_rejected: if request.skip_rejected { OnRejected::Skip } else { OnRejected::Stop },
-            skip_record: request.skip_record.map(|(phase, source_id)| SkipRecord { phase, source_id }),
-        };
-        let mut run = match plan {
-            Plan::New | Plan::Again { .. } => {
-                let begin = BeginSource { source: stream.source().into(), stamp, update_existing: update_new, started };
-                s.begin_import(begin, options).map_err(|why| match why {
-                    BeginRefusal::Cannot(why) => cannot(why),
-                    BeginRefusal::Unfinished(imports) => unfinished(&imports, &request.path),
-                })?
-            }
-            Plan::Continue(import) => {
-                let stored = s.catalog.import(import).map(|rec| rec.header.update_existing).ok_or_else(|| unknown(IMPORT, import))?;
-                let again = ContinueSource { stamp, update_existing: stored, confirmed_source_changed: request.confirm_source_changed };
-                s.continue_import(import, again, options).map_err(|why| continue_refused(import, &source, why))?
-            }
-        };
-        run.set_warnings(stream.warnings());
-        let (passed, images) = (stream.passed(), stream.images() as u64);
-        let ended =
-            run.drive_until(s, host, &mut stream, &cancel, &mut |_| row.progress(passed.load(Ordering::Relaxed) as u64, images)).map_err(waits)?;
-        drop(run);
-        let told =
-            Source { path: stream.source().into(), images, missing, warnings: stream.warnings(), settings_warnings: stream.settings_warnings() };
-        let report = ImportReport::of(s, ended, told);
-        result(report.status, &report, || report.stopped_message())
-    })
+    changes_begin(s)?;
+    let job = order.begin(s, prepared, cancel)?;
+    drive(s, job, &row)
 }
 
-/// Diagnostics: `f` as a step that is on disk before it starts, and ends with its real outcome.
-fn traced(op: &'static str, photos: usize, f: impl FnOnce() -> Result<Value>) -> Result<Value> {
-    let photos = [("photos", lcc_diag::Val::U64(photos as u64))];
-    lcc_diag::traced(lcc_diag::Level::Critical, lcc_diag::Subsystem::Commit, op, &photos, crate::diag_outcome, |_| f())
-}
-
-fn update_existing_differs(import: ImportId, stored: bool, asked: bool) -> EngineError {
+pub(super) fn update_existing_differs(import: ImportId, stored: bool, asked: bool) -> EngineError {
     bad(
         IMPORT,
         format!(
@@ -330,7 +235,7 @@ fn update_existing_differs(import: ImportId, stored: bool, asked: bool) -> Engin
     )
 }
 
-fn continue_refused(import: ImportId, source: &str, why: ContinueRefusal) -> EngineError {
+pub(super) fn continue_refused(import: ImportId, source: &str, why: ContinueRefusal) -> EngineError {
     match why {
         ContinueRefusal::Cannot(why) => cannot(why),
         ContinueRefusal::Unknown => unknown(IMPORT, import),
@@ -344,7 +249,7 @@ fn continue_refused(import: ImportId, source: &str, why: ContinueRefusal) -> Eng
 }
 
 /// Whether a new import asks for its yes: it changes photos that are there, or may not fit.
-fn to_confirm(updates: bool, space: &Space) -> bool {
+pub(super) fn to_confirm(updates: bool, space: &Space) -> bool {
     updates || space.short
 }
 
@@ -358,33 +263,20 @@ fn changes_begin(s: &mut Session) -> Result<()> {
 
 // ---- taking back, and forgetting
 
-fn take_back(s: &mut Session, mut run: StartOverRun, source: String, cancel: &AtomicBool) -> Result<StartOverReport> {
-    let host = s.command_host();
-    let ended = run.drive_until(s, host, cancel, &mut |_| {}).map_err(waits)?;
-    Ok(StartOverReport::of(ended, source))
-}
-
 /// `library.startOverImport`.
 pub(super) fn start_over(s: &mut Session, import: ImportId, confirmed: bool, confirmed_not_live: bool) -> Result<Value> {
-    may_begin(s, confirmed_not_live)?;
-    let (source, kind) = named(s, START_OVER, import)?;
-    let begun = kind == ImportKind::StartOver;
-    if !begun && !confirmed {
-        return Err(discard(s, import, &source)?);
-    }
-    changes_begin(s)?;
     let cancel = Arc::new(AtomicBool::new(false));
-    let _row = s.activity.start(KIND, TAKING_BACK, Cancel::Flag(cancel.clone()));
-    let rows = s.catalog.import(import).map_or(0, |rec| rec.chunks.values().map(|rows| rows.photos.len()).sum());
-    traced("lightroom_take_back", rows, || {
-        let run = if begun { s.continue_start_over(import) } else { s.begin_start_over(import, true) };
-        let report = take_back(s, run.map_err(|why| start_over_refused(import, why))?, source, &cancel)?;
-        result(report.status, &report, || report.stopped_message())
-    })
+    let job = match take_back(s, import, confirmed, confirmed_not_live, cancel.clone())? {
+        Asked::Go(job) => job,
+        Asked::Count(what) => return Err(discard(s, &what)),
+    };
+    changes_begin(s)?;
+    let row = s.activity.start(KIND, TAKING_BACK, Cancel::Flag(cancel));
+    drive(s, job, &row)
 }
 
 /// The source and kind of the import a call names.
-fn named(s: &Session, cmd: &str, import: ImportId) -> Result<(String, ImportKind)> {
+pub(super) fn named(s: &Session, cmd: &str, import: ImportId) -> Result<(String, ImportKind)> {
     s.catalog.import(import).map(|rec| (rec.header.source.clone(), rec.header.kind)).ok_or_else(|| unknown(cmd, import))
 }
 
@@ -456,13 +348,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// A window prepares on another thread.
-    #[test]
-    fn a_preparation_can_go_to_another_thread() {
-        fn sent<T: Send>() {}
-        sent::<Preparation>();
-        sent::<Prepared>();
     }
 }

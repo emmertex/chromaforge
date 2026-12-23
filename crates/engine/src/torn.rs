@@ -94,6 +94,11 @@ impl Session {
         self.catalog.is_suspect()
     }
 
+    /// A tear the window has not been told of yet: the catalog in memory is half changed, or what the reopen left was not taken.
+    pub fn tear_waits(&self) -> bool {
+        self.is_torn() || self.torn.end.is_some()
+    }
+
     /// What the last reopen after a tear left, once: the window calls it each frame, tells the interface that the library
     /// under it was replaced (the pictures of records that are gone), and shows the dialog, or for a closed library the
     /// problem window.
