@@ -402,18 +402,18 @@ fn component(c: usize, streams: &[Vec<HalfLines>], layouts: &[HalfRows], vs: usi
     let (n2l, n2h) = band_rows(n1l, ph[1]);
     let (n3l, n3h) = band_rows(n2l, ph[2]);
     let (w1, w2b, w3) = (w2 >> 1, w2 >> 2, w2 >> 3);
-    let z = Plane::zeros;
+    let z = Plane::try_zeros;
     let mut b = Bands3 {
-        ll3: z(w3, n3l),
-        hl3: z(w3, n3l),
-        lh3: z(w3, n3h),
-        hh3: z(w3, n3h),
-        hl2: z(w2b, n2l),
-        lh2: z(w2b, n2h),
-        hh2: z(w2b, n2h),
-        hl1: z(w1, n1l),
-        lh1: z(w1, n1h),
-        hh1: z(w1, n1h),
+        ll3: z(w3, n3l)?,
+        hl3: z(w3, n3l)?,
+        lh3: z(w3, n3h)?,
+        hh3: z(w3, n3h)?,
+        hl2: z(w2b, n2l)?,
+        lh2: z(w2b, n2h)?,
+        hh2: z(w2b, n2h)?,
+        hl1: z(w1, n1l)?,
+        lh1: z(w1, n1h)?,
+        hh1: z(w1, n1h)?,
     };
     let grp = |g: usize, n: usize| streams.get(3 * g + c).and_then(|s| s.get(n)).ok_or_else(|| corrupt("missing half"));
     for (n, r) in layouts.iter().enumerate() {
@@ -465,7 +465,7 @@ pub(crate) fn decode_tile_planes(tile: &[u8], tw: usize, th: usize) -> Result<Ti
     let comps =
         (0..3).into_par_iter().map(|c| component(c, &streams, &layouts, vs, w2, ph)).collect::<Vec<_>>().into_iter().collect::<Result<Vec<_>>>()?;
     // Residual: g4's lines are the half's plane rows, dequantised with the half's nibble.
-    let mut res = Plane::zeros(w2, vs);
+    let mut res = Plane::try_zeros(w2, vs)?;
     for ((half, lines), r) in streams.get(12).ok_or_else(|| corrupt("missing residual stream"))?.iter().zip(&layouts) {
         for (row, line) in r.t.clone().zip(lines) {
             put(&mut res, row, line, |q| dequant(q, half.qi[0]))?;

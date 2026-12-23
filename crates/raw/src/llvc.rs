@@ -37,15 +37,25 @@ fn zeros_then_one(bits: &mut Bits<'_>, source_bits: usize) -> Result<u32> {
     Ok(n)
 }
 
+/// Values `vld_decode_line` reserves up front (1 << 16 = 256 KiB): above any real line (real planes are a few thousand
+/// samples wide), so a real line never regrows, and small enough that a hostile width reserves little before a bit is read.
+const PREALLOC_VALUES: usize = 1 << 16;
+
 /// Decode one coefficient line of `width.div_ceil(4)` sets (RDD 34 §6.3.6) and return exactly `width` values.
+///
+/// A line wider than the crate's [`crate::MAX_SAMPLES`] (the most any image may have) is a `Limit` error, so the set
+/// arithmetic below cannot overflow; a line within it only grows its output as values are decoded.
 pub(crate) fn vld_decode_line(bits: &mut Bits<'_>, source_bits: usize, width: usize) -> Result<Vec<i32>> {
     if width == 0 {
         return Ok(Vec::new()); // no sets: the state machine below would never terminate
     }
+    if width > crate::MAX_SAMPLES {
+        return Err(RawError::Limit("ARW6 coefficient line too wide"));
+    }
     let sets = width.div_ceil(4);
     let (mut abs, mut dpt, mut cnt, mut dpts) = ([0u32; 4], 0u32, sets, 0u8);
     let (mut abs_v, mut abs_e, mut dpt_v, mut dpt_e, mut zr) = (false, false, true, false, 0u64);
-    let mut out: Vec<i32> = Vec::with_capacity(sets * 4);
+    let mut out: Vec<i32> = Vec::with_capacity((sets * 4).min(PREALLOC_VALUES));
     loop {
         // DPT value decoding (Figure 6.6).
         if cnt == 0 {
@@ -165,8 +175,19 @@ pub(crate) struct Plane {
 }
 
 impl Plane {
+    /// A zero plane of `width x height`; more than [`crate::MAX_SAMPLES`] samples (or an overflowing product), or an
+    /// allocation the system refuses, is a `Limit` error rather than an abort.
+    pub fn try_zeros(width: usize, height: usize) -> Result<Plane> {
+        let n = width.checked_mul(height).filter(|&n| n <= crate::MAX_SAMPLES).ok_or(RawError::Limit("ARW6 plane too large"))?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(n).map_err(|_| RawError::Limit("out of memory for an ARW6 plane"))?;
+        data.resize(n, 0);
+        Ok(Plane { width, height, data })
+    }
+    /// [`Plane::try_zeros`] for tests, where the sizes are known small.
+    #[cfg(test)]
     pub fn zeros(width: usize, height: usize) -> Plane {
-        Plane { width, height, data: vec![0; width.saturating_mul(height)] }
+        Plane { width, height, data: vec![0; width * height] }
     }
     pub fn row(&self, y: usize) -> Option<&[i32]> {
         let start = y.checked_mul(self.width)?;
@@ -300,13 +321,13 @@ fn lines(low: &Plane, high: &Plane, phase: u8, vertical: bool) -> Result<Plane> 
     let n = nl + nh;
     let (w, h) = if vertical { (across_l, n) } else { (n, across_l) };
     if across_l == 0 {
-        return Ok(Plane::zeros(w, h));
+        return Plane::try_zeros(w, h);
     }
     if vertical {
         return Ok(Plane { width: w, height: h, data: inverse_lift(&low.data, &high.data, w, phase)? });
     }
     use rayon::prelude::*;
-    let mut out = Plane::zeros(w, h);
+    let mut out = Plane::try_zeros(w, h)?;
     out.data.par_chunks_exact_mut(w.max(1)).enumerate().try_for_each_init(Vec::new, |even, (i, r)| -> Result<()> {
         let (l, hi) = low.row(i).zip(high.row(i)).ok_or_else(band_mismatch)?;
         lift_row(l, hi, phase, even, r);
@@ -418,6 +439,32 @@ mod tests {
             assert_eq!(v, vec![0, 0, 0, 0, 5, 0, -3, 1]);
             assert_eq!(used, 20);
         }
+    }
+    #[test]
+    fn a_line_wider_than_any_image_is_a_limit_error_before_anything_is_reserved() {
+        let src = [0xffu8; 8];
+        for width in [crate::MAX_SAMPLES + 1, usize::MAX / 4 + 1, usize::MAX - 1, usize::MAX] {
+            let mut b = Bits::new(&src);
+            assert!(matches!(vld_decode_line(&mut b, 64, width), Err(RawError::Limit(_))), "width {width}");
+            assert_eq!(b.consumed_bits(), 0, "no bit is read for width {width}");
+        }
+        // the cap itself is decoded, not refused: this stream is rejected as corrupt on its first code ("1 0", then more
+        // than MAX_DPT zeros), having reserved only the bounded up-front allocation
+        let mut climb = vec![0u8; 16];
+        climb[0] = 0x80;
+        let mut b = Bits::new(&climb);
+        assert!(matches!(vld_decode_line(&mut b, 128, crate::MAX_SAMPLES), Err(RawError::Corrupt(_))));
+    }
+    #[test]
+    fn planes_beyond_the_sample_cap_are_refused_not_allocated() {
+        assert!(matches!(Plane::try_zeros(usize::MAX, 2), Err(RawError::Limit(_)))); // product overflows
+        assert!(matches!(Plane::try_zeros(crate::MAX_SAMPLES, 2), Err(RawError::Limit(_))));
+        assert!(matches!(Plane::try_zeros(crate::MAX_SAMPLES + 1, 1), Err(RawError::Limit(_))));
+        let p = Plane::try_zeros(3, 4).unwrap();
+        assert_eq!((p.width, p.height, p.data.len()), (3, 4, 12));
+        // an empty plane of any other extent is fine
+        assert_eq!(Plane::try_zeros(0, usize::MAX).unwrap().data.len(), 0);
+        assert_eq!(Plane::try_zeros(usize::MAX, 0).unwrap().data.len(), 0);
     }
     #[test]
     fn hostile_input_errors_instead_of_panicking() {
