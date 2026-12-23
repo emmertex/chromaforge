@@ -4582,7 +4582,7 @@ fn crop_overlay(
                     .filter(|_| h < 4 && locked && (size.0 - size.1).abs() > 1e-3 * size.0.max(size.1))
                     .map(|corner| {
                         let (w, ht) = Frame { crop: g, ..frame.clone() }.native_size();
-                        let photo = (w as f64 / g.rect.width(), ht as f64 / g.rect.height());
+                        let photo = (w / g.rect.width(), ht / g.rect.height());
                         let extend = app.session.develop_of(id).is_some_and(|d| d.crop.extend);
                         let upright = size.1 > size.0;
                         let at_edge = lcc_geom::corner_turn_at_edge(g, corner, photo.0, photo.1, extend);
@@ -4618,7 +4618,9 @@ fn crop_overlay(
                     let x = out(t.size.0, n.x - orig.x, start.width(), matches!(handle, 1 | 2));
                     let y = out(t.size.1, n.y - orig.y, start.height(), matches!(handle, 2 | 3));
                     t.portrait = lcc_geom::corner_portrait(t.start, t.portrait, (x, y), t.size, t.at_edge);
-                    params["portrait"] = json!(t.portrait);
+                    if let Some(p) = params.as_object_mut() {
+                        p.insert("portrait".into(), json!(t.portrait));
+                    }
                     app.gesture = Some(Gesture::CropHandle { handle, start, angle, map, turn });
                 }
                 let _ = app.run("crop.drag", params);
