@@ -1,6 +1,7 @@
-//! The one queue every AI job goes through: a worker thread of its own takes jobs in priority order, runs each on the
-//! chosen device (a job that fails on the GPU with [`JobError::Device`] runs again on the CPU, and the GPU is not used
-//! again until [`Queue::set_preference`]), and keeps the results for their owner to [`Queue::drain`].
+//! The queue of the embedding, scoring, orientation, keyword and caption jobs: a worker thread of its own takes jobs in
+//! priority order, runs each on the chosen device (a job that fails on the GPU with [`JobError::Device`] runs again
+//! on the CPU, and the GPU is not used again until [`Queue::set_preference`]), and keeps the results for their owner
+//! to [`Queue::drain`]. (The segmentation, face and denoise workers are separate; each has its own worker thread.)
 //!
 //! While there is work the queue holds one batch row ([`Rows`]): the activity stack's "Analyzing photos · 37 of 200".
 //! Its ✕ sets the batch's cancel flag: the running job sees it through [`Ctx::cancelled`] and everything waiting is
