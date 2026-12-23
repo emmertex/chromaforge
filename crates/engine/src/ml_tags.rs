@@ -101,23 +101,54 @@ fn settings_path(models_dir: &Path) -> PathBuf {
     models_dir.join(SETTINGS_FILE)
 }
 
-fn read_settings(models_dir: &Path) -> KeywordSettings {
-    let bytes = match lcc_readcap::read(&settings_path(models_dir), MAX_SETTINGS_BYTES) {
+/// The settings file, and why it was not used when it is there but could not be (`None`: used, or no file).
+///
+/// A file that is there and not used must never be replaced by a save of the defaults (it holds the user's words):
+/// [`move_unreadable_aside`] keeps it first.
+fn load_settings(models_dir: &Path) -> (KeywordSettings, Option<String>) {
+    let path = settings_path(models_dir);
+    let bytes = match lcc_readcap::read(&path, MAX_SETTINGS_BYTES) {
         Ok(b) => b,
         // (no file is no settings; one that is not a plain file, or too large, is not read, and says so)
-        Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return KeywordSettings::default(),
+        Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return (KeywordSettings::default(), None),
         Err(e) => {
-            log::warn!("ml: {} is not used: {e}", settings_path(models_dir).display());
-            return KeywordSettings::default();
+            log::warn!("ml: {} is not used: {e}", path.display());
+            return (KeywordSettings::default(), Some(e.to_string()));
         }
     };
     match serde_json::from_slice::<KeywordSettings>(&bytes) {
-        Ok(s) => sanitized(s),
+        Ok(s) => (sanitized(s), None),
         Err(e) => {
-            log::warn!("ml: {} is not used: {e}", settings_path(models_dir).display());
-            KeywordSettings::default()
+            log::warn!("ml: {} is not used: {e}", path.display());
+            (KeywordSettings::default(), Some(e.to_string()))
         }
     }
+}
+
+#[cfg(test)]
+fn read_settings(models_dir: &Path) -> KeywordSettings {
+    load_settings(models_dir).0
+}
+
+/// How many `ai-keywords.unreadable*.json` names are tried before giving up on a free one.
+const ASIDE_TRIES: u32 = 1000;
+
+/// Moves a settings file that could not be used out of the way (to `ai-keywords.unreadable.json`, or the first free
+/// `ai-keywords.unreadable-N.json`) so that saving settings does not destroy it; returns where it went.
+fn move_unreadable_aside(models_dir: &Path) -> std::io::Result<PathBuf> {
+    let from = settings_path(models_dir);
+    let stem = SETTINGS_FILE.strip_suffix(".json").unwrap_or(SETTINGS_FILE);
+    for n in 0..ASIDE_TRIES {
+        let name = if n == 0 { format!("{stem}.unreadable.json") } else { format!("{stem}.unreadable-{n}.json") };
+        let to = models_dir.join(name);
+        // (`symlink_metadata`: a dangling link or a FIFO there is a name taken too)
+        if std::fs::symlink_metadata(&to).is_ok() {
+            continue;
+        }
+        std::fs::rename(&from, &to)?;
+        return Ok(to);
+    }
+    Err(std::io::Error::other(format!("{ASIDE_TRIES} unreadable settings files are already kept beside it")))
 }
 
 /// Settings read from a file someone may have edited: numbers back in range, words cleaned.
@@ -227,6 +258,8 @@ struct Run {
     write_files: bool,
     skipped: usize,
     words_failed: Option<String>,
+    /// Why the settings file was not used (the run used the defaults and this call's values), when it was there.
+    settings_unreadable: Option<String>,
     row: TaskGuard,
     cancel: Arc<AtomicBool>,
 }
@@ -247,19 +280,27 @@ impl State {
 }
 
 impl Session {
-    fn keyword_settings(&self) -> KeywordSettings {
-        self.ml_models_dir.as_deref().map(read_settings).unwrap_or_default()
+    fn keyword_settings(&self) -> (KeywordSettings, Option<String>) {
+        self.ml_models_dir.as_deref().map(load_settings).unwrap_or_default()
     }
 
     /// `ml.keywords.settings {builtin?, extra?, banned?, maxKeywords?, minScore?, minZ?, parent?, reset?}`.
     pub(crate) fn ml_keywords_settings(&mut self, p: &Value) -> crate::Result<Value> {
         const C: &str = "ml.keywords.settings";
         let reset = p.get("reset").and_then(Value::as_bool).unwrap_or(false);
-        let current = if reset { KeywordSettings::default() } else { self.keyword_settings() };
+        let (loaded, unreadable) = self.keyword_settings();
+        let current = if reset { KeywordSettings::default() } else { loaded };
         let next = apply_settings(current.clone(), p, C)?;
+        let mut moved_aside = None;
         if reset || next != current {
             let dir = self.ml_models_dir.clone().ok_or_else(|| bad(C, "no AI models folder is configured"))?;
             std::fs::create_dir_all(&dir).map_err(|e| bad(C, format!("{}: {e}", dir.display())))?;
+            // a file that could not be used holds the user's words: keep it, then save
+            if unreadable.is_some() {
+                let kept = move_unreadable_aside(&dir)
+                    .map_err(|e| bad(C, format!("{}: could not keep the unreadable file: {e}", settings_path(&dir).display())))?;
+                moved_aside = Some(kept.display().to_string());
+            }
             let bytes = serde_json::to_vec_pretty(&next).map_err(|e| bad(C, e.to_string()))?;
             crate::denoise::write_atomic(&settings_path(&dir), &bytes).map_err(|e| bad(C, format!("{}: {e}", settings_path(&dir).display())))?;
         }
@@ -268,6 +309,13 @@ impl Session {
             o.insert("words".into(), json!(tags::vocabulary(next.builtin, &next.extra, &next.banned).len()));
             o.insert("running".into(), json!(self.ml.tags.busy()));
             o.insert("last".into(), self.ml.tags.last.clone().unwrap_or(Value::Null));
+            // (typed: the file was there and not used, so these are the defaults plus this call; where it was kept)
+            if let Some(why) = &unreadable {
+                o.insert("fileNotUsed".into(), json!(why));
+            }
+            if let Some(kept) = &moved_aside {
+                o.insert("fileKeptAs".into(), json!(kept));
+            }
         }
         Ok(v)
     }
@@ -282,7 +330,8 @@ impl Session {
         if self.ml.tags.busy() {
             return Err(bad(C, "AI keywords are already being found; wait for them, or stop it in the activity stack"));
         }
-        let settings = apply_settings(self.keyword_settings(), p, C)?;
+        let (loaded, settings_unreadable) = self.keyword_settings();
+        let settings = apply_settings(loaded, p, C)?;
         let skip_tagged = p.get("skipTagged").and_then(Value::as_bool).unwrap_or(true);
         let apply = p.get("apply").and_then(Value::as_bool).unwrap_or(true);
         let write_files = p.get("writeFiles").and_then(Value::as_bool).unwrap_or(false);
@@ -316,7 +365,8 @@ impl Session {
             }
         }
         if chosen.is_empty() {
-            let v = json!({"done": true, "checked": 0, "total": 0, "taggedCount": 0, "skipped": skipped, "photos": [], "failed": []});
+            let mut v = json!({"done": true, "checked": 0, "total": 0, "taggedCount": 0, "skipped": skipped, "photos": [], "failed": []});
+            note_unreadable(&mut v, settings_unreadable.as_deref());
             self.tags_done(v.clone());
             return Ok(v);
         }
@@ -334,7 +384,8 @@ impl Session {
         self.drain_ml_results();
         let _ = self.queue_ml_photos(&enc, Some(&chosen), Priority::Interactive);
         self.ml.tags.last = None;
-        self.ml.tags.run = Some(Run { targets: chosen, tag, key, settings, apply, write_files, skipped, words_failed: None, row, cancel });
+        self.ml.tags.run =
+            Some(Run { targets: chosen, tag, key, settings, apply, write_files, skipped, words_failed: None, settings_unreadable, row, cancel });
         self.tags_progress();
         if wait {
             let started = web_time::Instant::now();
@@ -525,6 +576,7 @@ impl Session {
             o.insert("ok".into(), json!(false));
             o.insert("error".into(), json!(e));
         }
+        note_unreadable(&mut v, run.settings_unreadable.as_deref());
         drop(run.row);
         self.tags_done(v);
     }
@@ -532,6 +584,13 @@ impl Session {
     fn tags_done(&mut self, v: Value) {
         self.ml.tags.last = Some(v.clone());
         self.ml.tags.done_unseen = Some(v);
+    }
+}
+
+/// Says in a reply that the settings file was there and was not used (`fileNotUsed`, the reason).
+fn note_unreadable(v: &mut Value, why: Option<&str>) {
+    if let (Some(why), Some(o)) = (why, v.as_object_mut()) {
+        o.insert("fileNotUsed".into(), json!(why));
     }
 }
 
@@ -670,6 +729,65 @@ mod tests {
         let d = dir.to_path_buf();
         let got = lcc_testkit::within(10, move || serde_json::to_value(read_settings(&d)).unwrap()).expect("a FIFO must not be opened");
         assert_eq!(got, serde_json::to_value(KeywordSettings::default()).unwrap());
+    }
+
+    /// M8-IC32: a settings file that is there and cannot be used is neither silently replaced by the defaults nor
+    /// overwritten by the next save: the reply says it was not used, and a save keeps it beside the new file.
+    #[test]
+    fn a_settings_file_that_cannot_be_used_is_reported_and_kept_when_settings_are_saved() {
+        let dir = lcc_testkit::TempDir::new("lc-mltags-unreadable");
+        let file = settings_path(&dir);
+        let mine = br#"{"banned": ["person", "dog"], "extra": "red kite", "maxKeywords": 7,"#; // a syntax error: cut short
+        std::fs::write(&file, mine).unwrap();
+        let mut s = Session::new().with_fs();
+        s.ml_models_dir = Some(dir.to_path_buf());
+
+        // nothing changed: reported, file untouched
+        let r = s.execute("ml.keywords.settings", &json!({})).unwrap();
+        assert!(r["fileNotUsed"].is_string(), "{r}");
+        assert!(r.get("fileKeptAs").is_none(), "{r}");
+        assert_eq!(std::fs::read(&file).unwrap(), mine);
+
+        // a change: the old file is kept under its own name, the new one holds the change
+        let r = s.execute("ml.keywords.settings", &json!({"maxKeywords": 3})).unwrap();
+        assert!(r["fileNotUsed"].is_string(), "{r}");
+        let kept = std::path::PathBuf::from(r["fileKeptAs"].as_str().expect("where it was kept"));
+        assert_eq!(std::fs::read(&kept).unwrap(), mine, "the user's words are kept");
+        assert_eq!(read_settings(&dir).max_keywords, 3);
+        // the file is good now, so the next call reports nothing
+        let r = s.execute("ml.keywords.settings", &json!({"maxKeywords": 4})).unwrap();
+        assert!(r.get("fileNotUsed").is_none() && r.get("fileKeptAs").is_none(), "{r}");
+
+        // a second bad file does not replace the first one that was kept
+        std::fs::write(&file, b"not json either").unwrap();
+        let r = s.execute("ml.keywords.settings", &json!({"reset": true})).unwrap();
+        let second = std::path::PathBuf::from(r["fileKeptAs"].as_str().unwrap());
+        assert_ne!(second, kept);
+        assert_eq!(std::fs::read(&kept).unwrap(), mine);
+        assert_eq!(std::fs::read(&second).unwrap(), b"not json either");
+    }
+
+    /// A run that used the defaults because the settings file was unusable says so in its answer.
+    #[test]
+    fn a_run_says_when_the_settings_file_was_not_used() {
+        let d = std::env::temp_dir().join(format!("lc-aikw-notused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (src, photos, models) = (d.join("synthetic-src"), d.join("photos"), d.join("ml-models"));
+        std::fs::create_dir_all(&photos).unwrap();
+        lcc_ml::Clip::write_synthetic_dir(&src, "test-clip").unwrap();
+        crate::tests_xmp::write_png(&photos.join("a.png"), 3);
+        let mut s = Session::new().with_fs();
+        s.ml_models_dir = Some(models.clone());
+        s.open_library(d.join("lib"), false).unwrap();
+        s.execute("library.import", &json!({"paths": [photos.to_string_lossy()]})).unwrap();
+        s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
+        std::fs::write(settings_path(&models), b"{not json").unwrap();
+        let a = s.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
+        let r = s.execute("photo.aiKeywords", &json!({"ids": [a.0], "wait": true})).unwrap();
+        assert_eq!(r["done"], true, "{r}");
+        assert!(r["fileNotUsed"].is_string(), "{r}");
+        assert_eq!(std::fs::read(settings_path(&models)).unwrap(), b"{not json", "a run does not touch the file");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
