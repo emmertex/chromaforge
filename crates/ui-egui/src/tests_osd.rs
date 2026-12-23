@@ -78,11 +78,14 @@ fn changes_show_one_note_naming_the_change_its_value_and_the_photos() {
     run(&mut h, "photo.rate", json!({"rating": 3, "ids": ids}));
     let s = shown(&mut h);
     assert_eq!((s["title"].as_str(), s["caption"].as_str()), (Some("3 stars"), Some("on 3 photos")), "{s}");
+    // a rating is drawn as its own row of five stars, not the control surface's key icon (laid out for a square key)
+    assert_eq!((s["stars"].as_u64(), s["icon"].as_str()), (Some(3), None), "{s}");
     run(&mut h, "photo.pick", json!({}));
     let s = shown(&mut h);
     assert_eq!(s["title"], "Picked", "{s}");
     run(&mut h, "photo.rate", json!({"rating": 1, "ids": [ids[0]]}));
-    assert_eq!(shown(&mut h)["title"], "1 star");
+    let s = shown(&mut h);
+    assert_eq!((s["title"].as_str(), s["stars"].as_u64()), (Some("1 star"), Some(1)), "{s}");
     run(&mut h, "photo.label", json!({"label": "red", "ids": [ids[0]]}));
     let s = shown(&mut h);
     assert!(s["title"].as_str().is_some_and(|t| t.starts_with("Label: ")), "{s}");

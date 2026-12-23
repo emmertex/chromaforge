@@ -281,6 +281,36 @@ fn an_upload_with_a_sidecar_sends_the_file_parts_first() {
     assert!(sidecar < text, "sidecarData comes before the text fields:\n{body}");
 }
 
+/// A raw's sub-second capture time without a zone (`2026-12-23T10:17:33.050`) is sent as a UTC
+/// date-time: Immich 4.0.1 answered 400 "expected ISO 8601 datetime string" to the time as it was.
+#[test]
+fn an_upload_sends_its_dates_as_utc_date_times() {
+    let (url, seen) = serve(|_| response("200 OK", br#"{"id":"asset-1","status":"created"}"#));
+    let c = client(&url, KEY);
+    for created in ["2026-12-23T10:17:33.050", "2026-12-23T21:17:33.05+11:00"] {
+        c.upload(&crate::client::NewAsset {
+            data: crate::client::UploadData::Bytes(b"jpg"),
+            file_name: "IMG_2513.jpg",
+            mime: "image/jpeg",
+            device_asset_id: "device-1",
+            device_id: "app",
+            created,
+            favorite: false,
+            sidecar: None,
+        })
+        .unwrap();
+    }
+    let seen = seen.lock().unwrap();
+    for (r, created) in seen.iter().zip(["2026-12-23T10:17:33.050", "2026-12-23T21:17:33.05+11:00"]) {
+        let body = String::from_utf8_lossy(&r.body);
+        for field in ["fileCreatedAt", "fileModifiedAt"] {
+            let at = body.find(&format!("name=\"{field}\"")).unwrap_or_else(|| panic!("{field} sent:\n{body}"));
+            let value = body[at..].split("\r\n\r\n").nth(1).and_then(|v| v.split("\r\n").next()).unwrap_or_default();
+            assert_eq!(value, "2026-12-23T10:17:33.050Z", "{field} for {created}");
+        }
+    }
+}
+
 #[test]
 fn copying_a_sidecar_sends_only_the_sidecar_flag() {
     let (url, seen) = serve(|_| response("204 No Content", b""));

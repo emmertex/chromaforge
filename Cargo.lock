@@ -5667,6 +5667,7 @@ dependencies = [
  "lcc-brand",
  "lcc-fetch",
  "lcc-pipeline",
+ "lcc-readcap",
  "lcc-scenes",
  "lcc-testkit",
  "lcc-tflite",

@@ -21,8 +21,8 @@ pub const CLASSES: usize = 4;
 pub const HEAD_VERSION: u32 = 1;
 /// The largest head file read (bytes).
 pub const MAX_HEAD_BYTES: u64 = 4 * 1024 * 1024;
-/// The largest embedding a head may take.
-pub const MAX_EMBED_DIM: usize = 4096;
+/// The largest embedding a head may take (the embedding models' own limit).
+pub use crate::manifest::MAX_EMBED_DIM;
 /// The threshold used when a head names none.
 pub const DEFAULT_MIN_CONFIDENCE: f32 = 0.9;
 
@@ -134,7 +134,12 @@ const BUILTIN: &[(&str, &str)] = &[];
 
 /// The built-in head for the embedding model tagged `tag`, if there is one.
 pub fn builtin(tag: &str) -> Option<Head> {
-    let (_, json) = BUILTIN.iter().find(|(t, _)| *t == tag)?;
+    builtin_from(BUILTIN, tag)
+}
+
+/// [`builtin`] over `table` (`(tag, head JSON)` pairs): a head is used only if it parses, validates and names `tag`.
+fn builtin_from(table: &[(&str, &str)], tag: &str) -> Option<Head> {
+    let (_, json) = table.iter().find(|(t, _)| *t == tag)?;
     match Head::from_json(json.as_bytes()) {
         Ok(h) if h.embedder == tag => Some(h),
         Ok(h) => {
@@ -373,6 +378,21 @@ pub fn fit(examples: &[Example], embedder: &str, dim: usize, source: &str, opts:
         }
         thresholds.push(ThresholdRow { min_confidence: t, coverage, accuracy });
     }
+    // A head that no confidence level makes accurate enough on photos it has not seen is not shipped: it would turn
+    // photos automatically at a threshold nothing validated.
+    let Some(min_confidence) = chosen else {
+        let best = thresholds.iter().filter(|r| r.coverage > 0.0).map(|r| r.accuracy).fold(0.0f32, f32::max);
+        return Err(if decisions.is_empty() {
+            "the held-out photos gave no answers, so the orientation head could not be measured".to_string()
+        } else {
+            format!(
+                "no confidence level is right {:.0}% of the time on the {} held-out photos (the best is {:.1}%); fit on photos that all stand upright, or on more of them",
+                opts.target_accuracy * 100.0,
+                held.len(),
+                best * 100.0
+            )
+        });
+    };
     let report = FitReport {
         photos: kept.len(),
         holdout_photos: held.len(),
@@ -386,7 +406,7 @@ pub fn fit(examples: &[Example], embedder: &str, dim: usize, source: &str, opts:
     let (w, b) = train(&rows_of(&all), dim, opts);
     head.weights = w;
     head.bias = b;
-    head.min_confidence = chosen.unwrap_or(0.975);
+    head.min_confidence = min_confidence;
     head.report = Some(FitReport { photos: all.len(), ..report });
     head.validate()?;
     Ok(head)
@@ -421,6 +441,128 @@ mod tests {
             assert_eq!(&h.embedder, tag);
         }
         assert!(builtin("no-such-model@0").is_none());
+    }
+
+    /// The table lookup is exercised on a table of its own, because the shipped one is empty until a head is fitted.
+    #[test]
+    fn a_built_in_head_is_used_only_if_it_is_valid_and_names_its_model() {
+        let head = fit(&toy_examples(40, 8, 0.5), "toy@1", 8, "toy", &FitOptions { steps: 50, ..FitOptions::default() }).unwrap();
+        let json = String::from_utf8(head.to_json().unwrap()).unwrap();
+        let other = json.replacen("\"toy@1\"", "\"toy@2\"", 1);
+        let table: [(&str, &str); 4] = [("toy@1", &json), ("toy@2", &json), ("toy@3", "{ not json"), ("toy@4", &other)];
+        assert_eq!(builtin_from(&table, "toy@1"), Some(head));
+        assert_eq!(builtin_from(&table, "toy@2"), None, "the head was fitted for toy@1");
+        assert_eq!(builtin_from(&table, "toy@3"), None, "unreadable");
+        assert_eq!(builtin_from(&table, "toy@4").map(|h| h.embedder), None, "names toy@2, filed under toy@4");
+        assert_eq!(builtin_from(&table, "toy@5"), None, "no entry");
+        assert_eq!(builtin_from(&[], "toy@1"), None);
+    }
+
+    /// `json` padded with trailing whitespace (which JSON ignores) to exactly `len` bytes.
+    fn padded_to(json: &[u8], len: usize) -> Vec<u8> {
+        let mut v = json.to_vec();
+        assert!(v.len() <= len);
+        v.resize(len, b' ');
+        v
+    }
+
+    /// A zero head of `dim` values per class.
+    fn zero_head(dim: usize) -> Head {
+        Head {
+            version: HEAD_VERSION,
+            embedder: "toy@1".into(),
+            embed_dim: dim as u32,
+            weights: vec![vec![0.0; dim]; CLASSES],
+            bias: vec![0.0; CLASSES],
+            min_confidence: DEFAULT_MIN_CONFIDENCE,
+            source: String::new(),
+            report: None,
+        }
+    }
+
+    /// The size cap is on the bytes read: a valid head padded to exactly the cap loads, one byte more is refused for its
+    /// size (not for failing to parse, which all-blank padding would also do).
+    #[test]
+    fn the_head_file_size_cap_is_inclusive() {
+        let json = zero_head(8).to_json().unwrap();
+        let cap = MAX_HEAD_BYTES as usize;
+        assert!(Head::from_json(&padded_to(&json, cap)).is_ok());
+        let over = Head::from_json(&padded_to(&json, cap + 1)).unwrap_err();
+        assert!(over.contains("too large"), "{over}");
+    }
+
+    #[test]
+    fn the_embedding_dimension_cap_is_inclusive() {
+        let largest = zero_head(MAX_EMBED_DIM);
+        assert!(largest.validate().is_ok());
+        // the largest head still fits the file size cap
+        assert!(largest.to_json().unwrap().len() as u64 <= MAX_HEAD_BYTES);
+        assert!(zero_head(MAX_EMBED_DIM + 1).validate().is_err());
+        assert!(zero_head(0).validate().is_err());
+        assert!(zero_head(1).validate().is_ok());
+    }
+
+    #[test]
+    fn the_confidence_threshold_range_is_inclusive_at_both_ends() {
+        let with = |t: f32| Head { min_confidence: t, ..zero_head(2) }.validate();
+        assert!(with(0.0).is_ok());
+        assert!(with(1.0).is_ok());
+        assert!(with(0.5).is_ok());
+        assert!(with(-0.001).is_err());
+        assert!(with(1.001).is_err());
+        assert!(with(f32::NAN).is_err());
+    }
+
+    /// Group ids that [`fit`] sends to the held-out side (`held` of them) and to the fitted side (`kept`).
+    fn groups_for_split(held: usize, kept: usize) -> Vec<u64> {
+        let every = FitOptions::default().holdout_every;
+        let (mut h, mut k, mut g) = (Vec::new(), Vec::new(), 0u64);
+        while h.len() < held || k.len() < kept {
+            if mix(g).is_multiple_of(every) {
+                if h.len() < held {
+                    h.push(g);
+                }
+            } else if k.len() < kept {
+                k.push(g);
+            }
+            g += 1;
+        }
+        h.extend(k);
+        h
+    }
+
+    /// At least 8 photos to fit on and 2 held out: one fewer of either is refused (as too few), the minimum is not.
+    #[test]
+    fn the_fewest_photos_that_can_be_fitted_and_measured() {
+        let opts = FitOptions { steps: 100, target_accuracy: 0.0, ..FitOptions::default() };
+        let run = |held: usize, kept: usize| {
+            let ex: Vec<Example> = groups_for_split(held, kept)
+                .into_iter()
+                .map(|g| Example { group: g, views: (0..CLASSES).map(|k| toy_view(k, 8, 0.4, g * 7 + k as u64)).collect() })
+                .collect();
+            fit(&ex, "toy@1", 8, "toy", &opts)
+        };
+        let run_err = |held, kept| run(held, kept).unwrap_err();
+        assert!(run(2, 8).is_ok());
+        assert!(run_err(2, 7).contains("too few"), "one fewer to fit on");
+        assert!(run_err(1, 8).contains("too few"), "one fewer to measure on");
+        assert!(run(3, 9).is_ok());
+    }
+
+    /// A head that no threshold makes accurate enough is an error that says so, not a head at a default threshold.
+    #[test]
+    fn a_fit_that_misses_its_accuracy_target_is_refused() {
+        let ex = toy_examples(60, 12, 0.6);
+        let opts = FitOptions { steps: 200, ..FitOptions::default() };
+        // 100% right at some confidence level is reached by this separable toy; more than 100% never is
+        assert!(fit(&ex, "toy@1", 12, "toy", &FitOptions { target_accuracy: 1.0, ..opts }).is_ok());
+        let err = fit(&ex, "toy@1", 12, "toy", &FitOptions { target_accuracy: 1.01, ..opts }).unwrap_err();
+        assert!(err.contains("101%") && err.contains("held-out"), "{err}");
+        // noise the photos' own views can't be told apart by: the default target is missed too
+        let noise: Vec<Example> = (0..60u64)
+            .map(|g| Example { group: g, views: (0..CLASSES).map(|k| toy_view(g as usize % CLASSES, 12, 6.0, g * 11 + k as u64)).collect() })
+            .collect();
+        assert!(fit(&noise, "toy@1", 12, "toy", &opts).is_err());
     }
 
     #[test]
@@ -488,7 +630,6 @@ mod tests {
         let good = head.to_json().unwrap();
         assert!(Head::from_json(b"").is_err());
         assert!(Head::from_json(b"{\"version\":1}").is_err());
-        assert!(Head::from_json(&vec![b' '; MAX_HEAD_BYTES as usize + 1]).is_err());
         for (find, replace) in [("\"version\": 1", "\"version\": 7"), ("\"embedDim\": 8", "\"embedDim\": 9"), ("\"embedDim\": 8", "\"embedDim\": 0")]
         {
             let s = String::from_utf8(good.clone()).unwrap().replacen(find, replace, 1);
