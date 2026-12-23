@@ -1000,6 +1000,12 @@ pub fn row_distance(app: &mut LccApp, down: bool) -> Option<u64> {
     if !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
         return None;
     }
+    laid_out_distance(app, down)
+}
+
+/// [`row_distance`] for the grid as last laid out, whichever view is up now: the row width a key in a one-photo view
+/// uses when the primary window's grid is the one that applies. None when no grid is laid out for the current photos.
+pub fn laid_out_distance(app: &mut LccApp, down: bool) -> Option<u64> {
     let active = app.session.selection.active?;
     let (generation, _) = app.session.visible_shared();
     let i = app.session.visible_position(active)?;
