@@ -7,6 +7,10 @@ use crate::{Error, Result};
 use lcc_tflite as tflite;
 use lcc_tflite::mediapipe::{self, Detection, FacePart, Grid};
 
+/// Test support for `crates/engine/tests/safetensors_reader_parity.rs` (see `weights::open_for_parity`).
+#[doc(hidden)]
+pub use crate::weights::open_for_parity;
+
 pub const PEOPLE_FILE: &str = tflite::models::PEOPLE.files[0].name;
 
 pub const FACE_FILE: &str = tflite::models::FACE.files[0].name;
