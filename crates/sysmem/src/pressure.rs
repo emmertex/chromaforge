@@ -1,6 +1,9 @@
 //! How hard the system is pressed for memory.
 //!
-//! A reading only ever holds a job back or warns about it: budgets are sized from the total, never from this.
+//! A [`Trust::Trusted`] reading scales what is left of the memory pool when a job is granted its budget (the engine's
+//! `grant` takes half of the room at warn and a quarter at critical) and pauses a running job at critical; stopping
+//! one is off, by decision (the engine's `CRITICAL_STOPS_JOB`). An [`Trust::Advisory`] reading is only shown. The pool
+//! itself is sized from the total, never from this.
 //! Unknown is `None`, never a guess.
 //!
 //! - **macOS:** the memory-pressure dispatch source, which calls back when the level changes. Apple doesn't support
@@ -25,7 +28,8 @@ pub enum Pressure {
 /// How far a reading may be acted on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trust {
-    /// Measured on this kind of system: may shrink a job's budget or stop it.
+    /// Measured on this kind of system: may shrink a job's budget and pause it at critical (stopping it is a policy
+    /// the engine keeps off).
     Trusted,
     /// May only be shown.
     Advisory,
@@ -73,8 +77,8 @@ pub const MACOS_TRUST: Trust = Trust::Advisory;
 /// - the same with 1 GiB of swap allowed: 27 and then 41 four to seven seconds before the kill.
 ///
 /// So a warning is a real stall, never a full cache; it comes tens of seconds after a stall starts and a critical
-/// level comes only moments before a kill. Both fit what they are used for (the next claim is held back; nothing is
-/// stopped, see `CRITICAL_STOPS_JOB`).
+/// level comes only moments before a kill. Both fit what they are used for (the next claim's budget is shrunk and a
+/// running job pauses at critical; nothing is stopped, see `CRITICAL_STOPS_JOB`).
 #[cfg(any(target_os = "linux", test))]
 pub const fn trust_of_linux_file(own_cgroup: bool) -> Trust {
     if own_cgroup { Trust::Trusted } else { Trust::Advisory }
