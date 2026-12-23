@@ -10,6 +10,7 @@ use candle_nn::var_builder::SimpleBackend;
 use crate::{Error, Result};
 
 struct Entry {
+    /// `Err` holds the name of a dtype this reader cannot decode (the entry is kept so the failure names it).
     dtype: std::result::Result<DType, String>,
     shape: Vec<usize>,
     start: u64,
@@ -22,30 +23,51 @@ pub struct Weights {
     data_start: u64,
 }
 
+/// Largest header (the JSON index) accepted: the largest real checkpoint's is a few hundred KB.
+const MAX_HEADER_BYTES: u64 = 100 << 20;
+
+/// Most tensors a checkpoint may list (the largest real one has a few thousand); the header cap alone would allow
+/// over a million entries.
+const MAX_TENSORS: usize = 100_000;
+
+/// `Ok` when a header of `n` bytes (the file's first 8 bytes) is plausible for a file of `file_len` bytes.
+fn check_header_len(n: u64, file_len: u64) -> std::result::Result<(), String> {
+    if n == 0 {
+        return Err("empty header".into());
+    }
+    if n > MAX_HEADER_BYTES {
+        return Err(format!("header of {n} bytes is over the {MAX_HEADER_BYTES} byte limit (not a safetensors file?)"));
+    }
+    if n.saturating_add(8) > file_len {
+        return Err(format!("header of {n} bytes runs past the end of the {file_len} byte file (incomplete download?)"));
+    }
+    Ok(())
+}
+
 impl Weights {
     pub fn open(path: &Path) -> Result<Arc<Self>> {
-        let mut file = File::open(path).map_err(|e| Error::Model(format!("{}: {e}", path.display())))?;
-        let file_len = file.metadata().map_err(|e| Error::Model(format!("{}: {e}", path.display())))?.len();
+        let (mut file, file_len) = crate::plain_file::open(path)?;
         let mut len = [0u8; 8];
         file.read_exact(&mut len).map_err(|e| Error::Model(format!("{}: {e}", path.display())))?;
         let n = u64::from_le_bytes(len);
-        if n > 100 << 20 || n.saturating_add(8) > file_len {
-            return Err(Error::Model(format!("{}: not a safetensors file (header of {n} bytes)", path.display())));
-        }
-        let mut header = vec![0u8; n as usize];
+        check_header_len(n, file_len).map_err(|e| Error::Model(format!("{}: {e}", path.display())))?;
+        let mut header = vec![0u8; usize::try_from(n).map_err(|_| Error::Model(format!("{}: header too large", path.display())))?];
         file.read_exact(&mut header).map_err(|e| Error::Model(format!("{}: {e}", path.display())))?;
         let header: serde_json::Map<String, serde_json::Value> =
             serde_json::from_slice(&header).map_err(|e| Error::Model(format!("{}: bad header: {e}", path.display())))?;
+        if header.len() > MAX_TENSORS {
+            return Err(Error::Model(format!("{}: lists {} tensors, more than the {MAX_TENSORS} allowed", path.display(), header.len())));
+        }
         let mut entries = HashMap::new();
         for (name, v) in header {
+            // `__metadata__` is a string map about the file (e.g. `format`), not a tensor; nothing here reads it.
             if name == "__metadata__" {
                 continue;
             }
             let dtype = match v.get("dtype").and_then(|d| d.as_str()) {
                 Some("F32") => Ok(DType::F32),
-
-                Some("I64") => continue,
-                other => Err(format!("{other:?}")),
+                Some(other) => Err(other.to_string()),
+                None => Err("(none given)".to_string()),
             };
 
             let shape: Vec<usize> = v
@@ -53,13 +75,17 @@ impl Weights {
                 .and_then(|s| s.as_array())
                 .and_then(|a| a.iter().map(|x| x.as_u64().and_then(|x| usize::try_from(x).ok())).collect::<Option<Vec<usize>>>())
                 .ok_or_else(|| Error::Model(format!("{name}: bad shape")))?;
-            let offsets: Vec<u64> =
-                v.get("data_offsets").and_then(|s| s.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).collect()).unwrap_or_default();
-            let [start, end] = offsets[..] else { return Err(Error::Model(format!("{name}: bad data_offsets"))) };
+            let offsets: Option<Vec<u64>> =
+                v.get("data_offsets").and_then(|s| s.as_array()).and_then(|a| a.iter().map(|x| x.as_u64()).collect::<Option<Vec<u64>>>());
+            let Some(&[start, end]) = offsets.as_deref() else { return Err(Error::Model(format!("{name}: bad data_offsets"))) };
+            if end < start {
+                return Err(Error::Model(format!("{name}: bad data_offsets (the end is before the start)")));
+            }
 
             if let Ok(dtype) = &dtype {
-                let want = shape.iter().try_fold(dtype.size_in_bytes(), |a, d| a.checked_mul(*d));
-                if end.checked_sub(start) != want.map(|w| w as u64) {
+                // a shape whose byte size overflows (`None`) can match no range, and `end >= start` is checked above
+                let want = shape.iter().try_fold(dtype.size_in_bytes(), |a, d| a.checked_mul(*d)).and_then(|w| u64::try_from(w).ok());
+                if Some(end.saturating_sub(start)) != want {
                     return Err(Error::Model(format!("{name}: size does not match its shape")));
                 }
             }
@@ -163,6 +189,161 @@ pub(crate) mod tests {
         assert!(err.contains("unsupported dtype") && err.contains("C64"), "{err}");
         assert_eq!(w.read("a").unwrap().dims(), &[2]);
         let _ = std::fs::remove_file(p);
+    }
+
+    fn open_err(p: &std::path::Path) -> String {
+        Weights::open(p).err().map(|e| e.to_string()).unwrap_or_default()
+    }
+
+    #[test]
+    fn the_header_length_is_checked_at_and_around_each_limit() {
+        // the byte cap: at it is fine, one over is refused (the file is long enough in both)
+        assert!(check_header_len(MAX_HEADER_BYTES, u64::MAX).is_ok());
+        assert!(check_header_len(MAX_HEADER_BYTES - 1, u64::MAX).is_ok());
+        assert!(check_header_len(MAX_HEADER_BYTES + 1, u64::MAX).unwrap_err().contains("limit"));
+        // the file length: a header that ends exactly at the end of the file is fine, one byte more is not
+        assert!(check_header_len(100, 108).is_ok());
+        assert!(check_header_len(100, 107).unwrap_err().contains("past the end"));
+        assert!(check_header_len(100, 109).is_ok());
+        // empty, smallest, and a length that would wrap when 8 is added
+        assert!(check_header_len(0, 100).unwrap_err().contains("empty"));
+        assert!(check_header_len(1, 9).is_ok());
+        assert!(check_header_len(u64::MAX, u64::MAX).is_err());
+        assert!(check_header_len(u64::MAX - 7, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn a_header_that_fills_the_file_exactly_is_a_checkpoint_without_tensors() {
+        let p = write("empty-ok", "{}", 0);
+        assert!(!Weights::open(&p).unwrap().contains("a"));
+        let _ = std::fs::remove_file(&p);
+
+        // 8 + n == file_len + 1: the header is one byte longer than what follows the length
+        let p = std::env::temp_dir().join(format!("lc-weights-trunc-{}.safetensors", std::process::id()));
+        let mut b = 3u64.to_le_bytes().to_vec();
+        b.extend_from_slice(b"{}");
+        std::fs::write(&p, b).unwrap();
+        assert!(open_err(&p).contains("past the end"), "{}", open_err(&p));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_size_that_overflows_is_refused_not_wrapped() {
+        // 4 bytes x 2^62 elements is 2^64: a wrapping product is 0, which would match the range [0, 0]
+        let p = write("mulwrap", r#"{"a":{"dtype":"F32","shape":[4611686018427387904],"data_offsets":[0,0]}}"#, 0);
+        assert!(open_err(&p).contains("size does not match"), "{}", open_err(&p));
+        let _ = std::fs::remove_file(&p);
+
+        // a shape whose size overflows next to a range that ends before it starts: neither side exists
+        let p = write("bothnone", r#"{"a":{"dtype":"F32","shape":[4294967296,4294967296],"data_offsets":[8,0]}}"#, 16);
+        assert!(Weights::open(&p).is_err());
+        let _ = std::fs::remove_file(&p);
+
+        // an end so large that adding the header size wraps back inside the file (dtype never sized, so only the
+        // bounds check stands in the way)
+        let p = write("addwrap", r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,18446744073709551615]}}"#, 16);
+        assert!(open_err(&p).contains("outside the file"), "{}", open_err(&p));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_tensor_ending_at_the_end_of_the_file_is_inside_it_and_one_byte_more_is_not() {
+        let hdr = |end: u64| format!(r#"{{"a":{{"dtype":"U8","shape":[{end}],"data_offsets":[0,{end}]}}}}"#);
+        let p = write("end-at", &hdr(16), 16);
+        assert!(Weights::open(&p).is_ok());
+        let _ = std::fs::remove_file(&p);
+        let p = write("end-over", &hdr(17), 16);
+        assert!(open_err(&p).contains("outside the file"), "{}", open_err(&p));
+        let _ = std::fs::remove_file(&p);
+        let p = write("end-under", &hdr(15), 16);
+        assert!(Weights::open(&p).is_ok());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn malformed_data_offsets_are_refused() {
+        for (k, offsets) in ["[0,8,8]", "[0]", "[]", "[8,0]", r#"[0,"x",8]"#, "[0,8.5]", "[-1,8]", "null", "8"].into_iter().enumerate() {
+            let f = write(&format!("off{k}"), &format!(r#"{{"a":{{"dtype":"F32","shape":[2],"data_offsets":{offsets}}}}}"#), 8);
+            let err = open_err(&f);
+            assert!(err.contains("data_offsets"), "{offsets}: {err}");
+            let _ = std::fs::remove_file(f);
+        }
+    }
+
+    #[test]
+    fn unusual_headers_are_refused_or_skipped_as_documented() {
+        // not an object / not JSON / not UTF-8 / empty object
+        for (k, header) in [&b"[]"[..], b"4", b"{", b"\xff\xfe{}", b""].into_iter().enumerate() {
+            let p = std::env::temp_dir().join(format!("lc-weights-odd{k}-{}.safetensors", std::process::id()));
+            let mut b = (header.len() as u64).to_le_bytes().to_vec();
+            b.extend_from_slice(header);
+            std::fs::write(&p, b).unwrap();
+            assert!(Weights::open(&p).is_err(), "{header:?}");
+            let _ = std::fs::remove_file(&p);
+        }
+
+        // `__metadata__` is not a tensor
+        let p = write("meta", r#"{"__metadata__":{"format":"pt"},"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#, 4);
+        let w = Weights::open(&p).unwrap();
+        assert!(!w.contains("__metadata__") && w.contains("a"));
+        let _ = std::fs::remove_file(&p);
+
+        // a name listed twice: the later entry wins (serde_json's map), which this reader does not detect
+        let p = write("dup", r#"{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#, 8);
+        assert_eq!(Weights::open(&p).unwrap().shape("a"), Some(&[2][..]));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn an_i64_tensor_is_listed_and_named_when_read() {
+        let p =
+            write("i64", r#"{"ids":{"dtype":"I64","shape":[2],"data_offsets":[0,16]},"a":{"dtype":"F32","shape":[1],"data_offsets":[16,20]}}"#, 20);
+        let w = Weights::open(&p).unwrap();
+        assert!(w.contains("ids"));
+        let err = w.read("ids").unwrap_err().to_string();
+        assert!(err.contains("unsupported dtype I64"), "{err}");
+        assert!(w.read("a").is_ok());
+        let _ = std::fs::remove_file(&p);
+
+        // an I64 entry is range-checked like any other
+        let p = write("i64out", r#"{"ids":{"dtype":"I64","shape":[2],"data_offsets":[0,160]}}"#, 16);
+        assert!(open_err(&p).contains("outside the file"), "{}", open_err(&p));
+        let _ = std::fs::remove_file(&p);
+
+        // a tensor without a dtype says so instead of printing `None`
+        let p = write("nodtype", r#"{"a":{"shape":[1],"data_offsets":[0,4]}}"#, 4);
+        let err = Weights::open(&p).unwrap().read("a").unwrap_err().to_string();
+        assert!(err.contains("unsupported dtype") && !err.contains("None"), "{err}");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_header_listing_too_many_tensors_is_refused() {
+        let entry = |i: usize| format!(r#""t{i}":{{"dtype":"U8","shape":[0],"data_offsets":[0,0]}}"#);
+        let list = |n: usize| format!("{{{}}}", (0..n).map(entry).collect::<Vec<_>>().join(","));
+        let p = write("many-ok", &list(MAX_TENSORS), 0);
+        assert!(Weights::open(&p).is_ok());
+        let _ = std::fs::remove_file(&p);
+        let p = write("many-over", &list(MAX_TENSORS + 1), 0);
+        assert!(open_err(&p).contains("tensors, more than"), "{}", open_err(&p));
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_or_pipe_is_not_read_as_a_checkpoint() {
+        let d = std::env::temp_dir().join(format!("lc-weights-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(open_err(&d).contains("not a regular file"), "{}", open_err(&d));
+        let fifo = d.join("model.safetensors");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success());
+        if made {
+            // opening a pipe for reading would block until a writer shows up: this returns at once
+            assert!(open_err(&fifo).contains("not a regular file"), "{}", open_err(&fifo));
+        } else {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

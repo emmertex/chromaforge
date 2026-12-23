@@ -46,6 +46,8 @@ mod neck;
 #[cfg(not(target_arch = "wasm32"))]
 mod nn;
 
+mod plain_file;
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod owl;
 

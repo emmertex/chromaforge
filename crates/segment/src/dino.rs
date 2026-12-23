@@ -14,13 +14,18 @@ use crate::nn::ln;
 use crate::weights::{Backend, Weights};
 use crate::{Error, Result, WEIGHTS_FILE};
 
-pub fn read_config(dir: &Path) -> Option<serde_json::Value> {
+/// Largest `config.json` accepted (real ones are a few KB).
+const MAX_CONFIG_BYTES: u64 = 4 << 20;
+
+/// The model folder's `config.json`, or why it could not be used (not a plain file, too large, not JSON).
+pub fn load_config(dir: &Path) -> Result<serde_json::Value> {
     let path = dir.join("config.json");
-    let len = std::fs::metadata(&path).ok()?.len();
-    if len > 4 << 20 {
-        return None;
-    }
-    serde_json::from_slice(&std::fs::read(&path).ok()?).ok()
+    let bytes = crate::plain_file::read_capped(&path, MAX_CONFIG_BYTES)?;
+    serde_json::from_slice(&bytes).map_err(|e| Error::Model(format!("{}: {e}", path.display())))
+}
+
+pub fn read_config(dir: &Path) -> Option<serde_json::Value> {
+    load_config(dir).ok()
 }
 
 pub fn is_model_dir(dir: &Path, model_type: &str) -> bool {
@@ -32,7 +37,10 @@ pub fn open_checkpoint<'a>(dir: &Path, what: &str, model_type: &str, device: &De
     if !dir.join(WEIGHTS_FILE).is_file() {
         return Err(missing());
     }
-    let config = read_config(dir).ok_or_else(missing)?;
+    if !dir.join("config.json").exists() {
+        return Err(missing());
+    }
+    let config = named(what, load_config(dir))?;
     let found = config.get("model_type").and_then(|t| t.as_str()).unwrap_or("?");
     if found != model_type {
         return Err(Error::Message(format!("{} holds a `{found}` model, not {what} (`{model_type}`)", dir.display())));
@@ -255,11 +263,16 @@ fn bicubic_taps(src: usize, dst: usize) -> Vec<([usize; 4], [f64; 4])> {
 }
 
 pub fn interpolate_table(table: &[f32], side: usize, c: usize, oh: usize, ow: usize) -> Result<Vec<f32>> {
+    // the output is `oh * ow * c` f32 (at most 1 GiB): far above the 146 × 146 grids of a 2048 px image
+    let out_len = oh.checked_mul(ow).and_then(|n| n.checked_mul(c)).filter(|n| *n <= 1 << 28);
     if side == 0 || table.len() != side.saturating_mul(side).saturating_mul(c) || oh > 4096 || ow > 4096 {
         return Err(Error::Message(format!("cannot interpolate a {side}² table to {oh} × {ow}")));
     }
+    let Some(out_len) = out_len else {
+        return Err(Error::Message(format!("cannot interpolate a {side}² table of {c} channels to {oh} × {ow}: too large")));
+    };
     let (ty, tx) = (bicubic_taps(side, oh), bicubic_taps(side, ow));
-    let mut out = vec![0f32; oh * ow * c];
+    let mut out = vec![0f32; out_len];
     for (oy, (iy, wy)) in ty.iter().enumerate() {
         for (ox, (ix, wx)) in tx.iter().enumerate() {
             let Some(dst) = out.get_mut((oy * ow + ox) * c..(oy * ow + ox + 1) * c) else { continue };
@@ -330,7 +343,7 @@ fn bilinear_taps(src: usize, dst: usize, align_corners: bool) -> Vec<(usize, usi
 
 pub fn upsample_bilinear(x: &Tensor, oh: usize, ow: usize, align_corners: bool) -> Result<Tensor> {
     let (b, c, h, w) = x.dims4()?;
-    if !x.device().is_cpu() || b != 1 || h == 0 || w == 0 {
+    if !x.device().is_cpu() || b != 1 || h == 0 || w == 0 || oh == 0 || ow == 0 {
         return Ok(x.upsample_bilinear2d(oh, ow, align_corners)?);
     }
     let (ty, tx) = (bilinear_taps(h, oh, align_corners), bilinear_taps(w, ow, align_corners));
@@ -451,6 +464,10 @@ pub fn depthwise3x3(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
     if b != 1 || weight.dims() != [c, 1, 3, 3] {
         return Err(Error::Message(format!("depthwise convolution of {:?} with {:?}", x.dims(), weight.dims())));
     }
+    if h == 0 || w == 0 {
+        // nothing to convolve (and candle's own conv underflows on it)
+        return Ok(x.clone());
+    }
     if !x.device().is_cpu() {
         return Ok(x.conv2d(weight, 1, 1, 1, c)?);
     }
@@ -479,6 +496,9 @@ pub fn depthwise3x3(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
 
 pub fn layer_norm2d(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> Result<Tensor> {
     let (b, c, h, w) = x.dims4()?;
+    if h == 0 || w == 0 {
+        return Ok(x.clone());
+    }
     if !x.device().is_cpu() || b != 1 || c == 0 {
         let norm = LayerNorm::new(weight.clone(), bias.clone(), eps);
         return crate::nn::ln_channels(x, &norm);
@@ -625,5 +645,124 @@ mod tests {
         let x = Tensor::rand(-4f32, 4f32, 1000, &Device::Cpu).unwrap();
         let d = (gelu(&x).unwrap() - x.gelu_erf().unwrap()).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
         assert!(d < 1e-6);
+    }
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("lc-dino-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn checkpoint_err(dir: &Path) -> String {
+        open_checkpoint(dir, "Test", "dinov2", &Device::Cpu).err().map(|e| e.to_string()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_config_that_exists_but_cannot_be_used_is_not_reported_as_missing() {
+        let d = temp_dir("config");
+        // no files at all, then weights only: the files are missing
+        assert!(checkpoint_err(&d).contains("model files not found"), "{}", checkpoint_err(&d));
+        let mut file = 2u64.to_le_bytes().to_vec();
+        file.extend_from_slice(b"{}");
+        std::fs::write(d.join(WEIGHTS_FILE), file).unwrap();
+        assert!(checkpoint_err(&d).contains("model files not found"), "{}", checkpoint_err(&d));
+
+        // present but damaged, over the cap, or a folder: the message names config.json and the cause
+        std::fs::write(d.join("config.json"), "{ not json").unwrap();
+        let err = checkpoint_err(&d);
+        assert!(err.contains("config.json") && !err.contains("not found"), "{err}");
+        assert!(load_config(&d).is_err() && read_config(&d).is_none() && !is_model_dir(&d, "dinov2"));
+
+        let big = std::fs::File::create(d.join("config.json")).unwrap();
+        big.set_len(MAX_CONFIG_BYTES + 1).unwrap();
+        let err = checkpoint_err(&d);
+        assert!(err.contains("byte limit") && !err.contains("not found"), "{err}");
+
+        std::fs::remove_file(d.join("config.json")).unwrap();
+        std::fs::create_dir(d.join("config.json")).unwrap();
+        let err = checkpoint_err(&d);
+        assert!(err.contains("not a regular file") && !err.contains("not found"), "{err}");
+        std::fs::remove_dir(d.join("config.json")).unwrap();
+
+        // a good config of another model type
+        std::fs::write(d.join("config.json"), r#"{"model_type":"other"}"#).unwrap();
+        assert!(checkpoint_err(&d).contains("holds a `other` model"), "{}", checkpoint_err(&d));
+        assert!(!is_model_dir(&d, "dinov2") && read_config(&d).is_some());
+        std::fs::write(d.join("config.json"), r#"{"model_type":"dinov2"}"#).unwrap();
+        assert!(is_model_dir(&d, "dinov2"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn empty_feature_maps_do_not_panic() {
+        let dev = Device::Cpu;
+        let x = Tensor::zeros((1, 2, 0, 5), DType::F32, &dev).unwrap();
+        let w = Tensor::zeros((2, 1, 3, 3), DType::F32, &dev).unwrap();
+        let _ = depthwise3x3(&x, &w);
+        let _ = layer_norm2d(&x, &Tensor::ones(2, DType::F32, &dev).unwrap(), &Tensor::zeros(2, DType::F32, &dev).unwrap(), 1e-6);
+        let x = Tensor::rand(-1f32, 1f32, (1, 2, 3, 3), &dev).unwrap();
+        for (oh, ow) in [(0, 4), (4, 0), (0, 0)] {
+            let _ = upsample_bilinear(&x, oh, ow, false);
+            let _ = upsample_bilinear(&x, oh, ow, true);
+        }
+        assert!(interpolate_table(&[], 1, 0, 0, 0).is_ok());
+        assert_eq!(interpolate_table(&[1.0], 1, 1, 0, 5).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn an_interpolation_too_large_to_hold_is_refused() {
+        // 4096 x 4096 x 17 f32 is over the 2^28-element cap (and 1 GiB): refused before anything is allocated
+        let table = vec![0.5f32; 17];
+        let err = interpolate_table(&table, 1, 17, 4096, 4096).unwrap_err().to_string();
+        assert!(err.contains("too large"), "{err}");
+        assert!(interpolate_table(&table, 1, 17, 4097, 4).is_err());
+        // a size well inside the cap is computed
+        assert_eq!(interpolate_table(&table, 1, 17, 8, 8).unwrap().len(), 8 * 8 * 17);
+    }
+
+    /// `Block::new` folds 1/sqrt(head_dim) into the query weights, so `Block::forward` has to equal an attention
+    /// block written with the scale applied to the scores.
+    #[test]
+    fn a_block_applies_the_attention_scale_once() {
+        let dev = Device::Cpu;
+        let (hidden, heads, n, eps) = (8usize, 2usize, 5usize, 1e-6);
+        let mut map = std::collections::HashMap::new();
+        let mut seed = 0u32;
+        let mut put = |name: &str, dims: &[usize], lo: f32, hi: f32| {
+            seed += 1;
+            let t = Tensor::rand(lo, hi, dims, &dev).unwrap();
+            map.insert(name.to_string(), t.clone());
+            let _ = seed;
+            t
+        };
+        let ls1 = put("layer_scale1.lambda1", &[hidden], 0.5, 1.5);
+        let ls2 = put("layer_scale2.lambda1", &[hidden], 0.5, 1.5);
+        let (n1w, n1b) = (put("norm1.weight", &[hidden], 0.5, 1.5), put("norm1.bias", &[hidden], -0.5, 0.5));
+        let (n2w, n2b) = (put("norm2.weight", &[hidden], 0.5, 1.5), put("norm2.bias", &[hidden], -0.5, 0.5));
+        let mut lin =
+            |name: &str, o: usize, i: usize| (put(&format!("{name}.weight"), &[o, i], -1.0, 1.0), put(&format!("{name}.bias"), &[o], -0.5, 0.5));
+        let (qw, qb) = lin(EOMT_ATTN.q, hidden, hidden);
+        let (kw, kb) = lin(EOMT_ATTN.k, hidden, hidden);
+        let (vw, vb_) = lin(EOMT_ATTN.v, hidden, hidden);
+        let (ow, ob) = lin(EOMT_ATTN.o, hidden, hidden);
+        let (f1w, f1b) = lin("mlp.fc1", 4 * hidden, hidden);
+        let (f2w, f2b) = lin("mlp.fc2", hidden, 4 * hidden);
+        let block = Block::new(hidden, heads, eps, &EOMT_ATTN, VarBuilder::from_tensors(map, DType::F32, &dev)).unwrap();
+
+        let x = Tensor::rand(-1f32, 1f32, (1, n, hidden), &dev).unwrap();
+        let head_dim = hidden / heads;
+        let ln = |x: &Tensor, w: &Tensor, b: &Tensor| LayerNorm::new(w.clone(), b.clone(), eps).forward(x).unwrap();
+        let linear = |x: &Tensor, w: &Tensor, b: &Tensor| x.broadcast_matmul(&w.t().unwrap()).unwrap().broadcast_add(b).unwrap();
+        let h = ln(&x, &n1w, &n1b);
+        let split = |t: Tensor| t.reshape((1, n, heads, head_dim)).unwrap().transpose(1, 2).unwrap().contiguous().unwrap();
+        let (q, k, v) = (split(linear(&h, &qw, &qb)), split(linear(&h, &kw, &kb)), split(linear(&h, &vw, &vb_)));
+        let scores = (q.matmul(&k.t().unwrap()).unwrap() * (head_dim as f64).powf(-0.5)).unwrap();
+        let a = candle_nn::ops::softmax_last_dim(&scores).unwrap().matmul(&v).unwrap().transpose(1, 2).unwrap().reshape((1, n, hidden)).unwrap();
+        let x1 = (&x + linear(&a, &ow, &ob).broadcast_mul(&ls1).unwrap()).unwrap();
+        let y = linear(&gelu(&linear(&ln(&x1, &n2w, &n2b), &f1w, &f1b)).unwrap(), &f2w, &f2b).broadcast_mul(&ls2).unwrap();
+        let want = (&x1 + y).unwrap();
+        let d = (block.forward(&x).unwrap() - want).unwrap().abs().unwrap().max_all().unwrap().to_scalar::<f32>().unwrap();
+        assert!(d < 1e-4, "{d}");
     }
 }
