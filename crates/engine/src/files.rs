@@ -5467,6 +5467,46 @@ pub(crate) mod tests {
         assert_eq!(gate.usage().0, 0, "and given back, a failed decode too");
     }
 
+    /// The loaders the session installs are the ones that wait at the process's memory gate and decode for real (R-A46): the
+    /// test above drives the seam (`pair_loader_on`, `fs_load_at`) with a gate and a decode of its own, which a change to
+    /// the one line each loader is made of (another gate, a stub decode) would leave passing. Here the real loaders are
+    /// asked, for a real picture, as background work, while the whole of the process's gate is held: each waits (it does
+    /// not finish while the memory is held) and, the memory given back, decodes the picture (8 by 8). A loader that took
+    /// its permit at another gate finishes at once and fails the first half; a stub decode fails the second.
+    #[test]
+    fn the_loaders_the_session_installs_wait_at_the_process_gate_and_decode_for_real() {
+        type Load = Box<dyn FnOnce() -> Result<(usize, usize), String> + Send>;
+        let dir = lcc_testkit::TempDir::new("lc-files-loader-wiring");
+        let png = lcc_codecs::encode_png(&EncodeImage::new(8, 8, 3, Samples::U8(&[90u8; 8 * 8 * 3])), &EncodeMeta::default()).unwrap();
+        let path = dir.path().join("a.png");
+        std::fs::write(&path, &png).unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let (plain, _probe) = fs_hooks();
+        let pair = fs_pair_loader();
+        let (for_plain, for_pair) = (p.clone(), p);
+        let loads: [(&str, Load); 2] = [
+            ("the plain loader", Box::new(move || plain(&for_plain, 64, LoadOptions::default()).map(|(img, _)| (img.width, img.height)))),
+            (
+                "the pair loader",
+                Box::new(move || pair(&for_pair, 64, &DenoiseSpec::default(), LoadOptions::default()).map(|(img, ..)| (img.width, img.height))),
+            ),
+        ];
+        for (what, load) in loads {
+            let gate = crate::memory::work_gate();
+            let held = gate.acquire_urgent(gate.usage().1);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let _ = tx.send(crate::memory::in_background(load));
+            });
+            let early = rx.recv_timeout(std::time::Duration::from_millis(300));
+            drop(held);
+            assert!(early.is_err(), "{what} finished while the whole process gate was held: {early:?}");
+            let late = rx.recv_timeout(std::time::Duration::from_secs(60));
+            assert_eq!(late, Ok(Ok((8, 8))), "{what}: with the memory given back it decodes the picture");
+            assert!(worker.join().is_ok());
+        }
+    }
+
     /// The film-input memo is keyed by what changes the colour model (the decoders and the installed profiles, not only
     /// the camera choice) and by the file's modification time to the nanosecond, and is emptied at its cap.
     #[test]
