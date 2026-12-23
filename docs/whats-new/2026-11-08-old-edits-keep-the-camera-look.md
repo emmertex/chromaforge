@@ -1,5 +1,5 @@
 ### Older edits keep their camera look
-- Three fixes to the tone a raw takes from its camera's JPEG are part of process version 10:
+- Three fixes to the tone a raw takes from its camera's JPEG are part of process V17:
   - midtones and shadows are no longer rendered darker than the camera;
   - a colourful dark frame no longer gets a steep step in its tone that showed as blotchy noise;
   - a dark frame from a Sony body in 12-bit uncompressed mode is no longer read on the wrong levels, which made it
