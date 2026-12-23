@@ -115,7 +115,7 @@ pub const KEPT_JOBS: usize = 32;
 /// Why there is no Photos runner in this session.
 pub fn unavailable() -> &'static str {
     if cfg!(target_os = "macos") {
-        "Apple Photos isn't connected in this session (it is in the desktop app and lcc-cli)"
+        "Apple Photos isn't connected in this session (it is in the desktop app and the command-line tool)"
     } else {
         "Apple Photos is only available on macOS"
     }
@@ -243,6 +243,40 @@ impl Imported {
     }
 }
 
+/// The longest path [`check`] accepts, in bytes: macOS opens no file at a longer one (its
+/// `PATH_MAX` is 1,024 including the terminator), so a request carrying one is wrong, and each
+/// path in an osascript run's arguments is bounded for [`BATCH`].
+pub const MAX_PATH_BYTES: usize = 1024;
+
+/// The longest album name [`check_album`] accepts, in bytes (4,096: far above any name a person
+/// types, whose characters take at most four bytes each). The name is a process argument of every
+/// osascript run, so it counts against the limit [`BATCH`] keeps within.
+pub const MAX_ALBUM_BYTES: usize = 4096;
+
+/// How much of a path or name an error message quotes: a hostile request must not be echoed back
+/// whole.
+const SHOWN_CHARS: usize = 200;
+
+/// `text` for an error message: at most [`SHOWN_CHARS`] characters, then `…`.
+fn shown(text: &str) -> String {
+    let mut it = text.chars();
+    let head: String = it.by_ref().take(SHOWN_CHARS).collect();
+    if it.next().is_some() { format!("{head}…") } else { head }
+}
+
+/// An album name checked for an import (`""`: no album): trimmed, without a NUL character, at most
+/// [`MAX_ALBUM_BYTES`] long.
+pub fn check_album(album: &str) -> Result<String, String> {
+    let album = album.trim();
+    if album.contains('\0') {
+        return Err("an album name can't contain a NUL character".into());
+    }
+    if album.len() > MAX_ALBUM_BYTES {
+        return Err(format!("the album name is too long ({} bytes; at most {MAX_ALBUM_BYTES}). Use a shorter name.", album.len()));
+    }
+    Ok(album.to_string())
+}
+
 /// `paths` (absolute paths of existing files) and `album` checked for an import; the album name
 /// trimmed. Nothing is started for a bad request.
 pub fn check(paths: &[String], album: &str) -> Result<String, String> {
@@ -250,39 +284,56 @@ pub fn check(paths: &[String], album: &str) -> Result<String, String> {
         return Err("no files to add to Apple Photos".into());
     }
     if let Some(p) = paths.iter().find(|p| !std::path::Path::new(p.as_str()).is_absolute()) {
-        return Err(format!("not an absolute path: {p}"));
+        return Err(format!("not an absolute path: {}", shown(p)));
     }
     if let Some(p) = paths.iter().find(|p| p.contains('\0')) {
-        return Err(format!("a path can't contain a NUL character: {}", p.escape_debug()));
+        return Err(format!("a path can't contain a NUL character: {}", shown(p).escape_debug()));
     }
-    if let Some(p) = paths.iter().find(|p| !std::path::Path::new(p.as_str()).is_file()) {
-        return Err(format!("no such file: {p}"));
+    if let Some(p) = paths.iter().find(|p| p.len() > MAX_PATH_BYTES) {
+        return Err(format!("a path is too long ({} bytes; macOS opens none over {MAX_PATH_BYTES}): {}", p.len(), shown(p)));
     }
-    let album = album.trim();
-    if album.contains('\0') {
-        return Err("an album name can't contain a NUL character".into());
+    // a file: a folder (or anything else) is not something Photos can import
+    if let Some(p) = paths.iter().find(|p| !std::fs::metadata(p.as_str()).is_ok_and(|m| m.is_file())) {
+        let what = if std::path::Path::new(p.as_str()).exists() { "not a file" } else { "no such file" };
+        return Err(format!("{what}: {}", shown(p)));
     }
-    Ok(album.to_string())
+    check_album(album)
 }
 
 /// Files per osascript run. The paths are arguments, and macOS limits a process's arguments to
-/// 1 MiB in all: 200 paths of the longest length macOS opens (1,024 bytes; [`check`] finds no
-/// file at a longer one) stay below a quarter of that.
+/// 1 MiB in all: 200 paths of at most [`MAX_PATH_BYTES`] (what [`check`] accepts), the album name
+/// ([`MAX_ALBUM_BYTES`]) and the script stay below a quarter of that.
 pub const BATCH: usize = 200;
+
+/// What an import has got done: kept as each batch ends, so a failure (or a panic) in a later one
+/// doesn't lose the media items Photos already added.
+#[derive(Debug, Default)]
+struct Progress {
+    /// The media items the finished batches added.
+    ids: Vec<String>,
+    /// Files in those batches (all of them were sent to Photos; duplicates it skipped add no item).
+    files_sent: usize,
+}
+
+fn progress_of(p: &Mutex<Progress>) -> std::sync::MutexGuard<'_, Progress> {
+    p.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Run osascript for a checked request (`album` trimmed; see [`check`]): [`BATCH`] files at a
 /// time, all within [`timeout_for`] the whole request. The first run makes the album when it is
-/// missing; the others find it.
-fn execute(runner: &Runner, paths: &[String], album: &str) -> Result<Imported, String> {
+/// missing; the others find it. `progress` gets each finished batch's items, so the caller still
+/// has them when a later batch fails.
+fn execute(runner: &Runner, paths: &[String], album: &str, progress: &Mutex<Progress>) -> Result<Imported, String> {
     let limit = timeout_for(paths.len());
     let deadline = std::time::Instant::now() + limit;
-    let mut ids = Vec::new();
     for (i, batch) in paths.chunks(BATCH).enumerate() {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         let out = if left.is_zero() { Err(RunError::Timeout(limit)) } else { runner(&osascript_args(album, batch), left) };
         let failed = match out {
             Ok(out) if out.status == Some(0) => {
-                ids.extend(parse_ids(&out.stdout));
+                let mut g = progress_of(progress);
+                g.ids.extend(parse_ids(&out.stdout));
+                g.files_sent = g.files_sent.saturating_add(batch.len());
                 continue;
             }
             Ok(out) => explain(&out, album),
@@ -293,16 +344,25 @@ fn execute(runner: &Runner, paths: &[String], album: &str) -> Result<Imported, S
         if i == 0 {
             return Err(failed);
         }
-        return Err(format!("{failed} (Photos had added {} of the {} files before that.)", ids.len(), paths.len()));
+        let g = progress_of(progress);
+        let rest = paths.len().saturating_sub(g.files_sent);
+        return Err(format!(
+            "{failed} (Photos had added {} item(s) for the first {} of the {} files before that; the other {rest} were not sent. export.photosImports lists the items it added.)",
+            g.ids.len(),
+            g.files_sent,
+            paths.len()
+        ));
     }
+    let ids = std::mem::take(&mut progress_of(progress).ids);
     Ok(Imported { ids, requested: paths.len(), album: (!album.is_empty()).then(|| album.to_string()) })
 }
 
 /// Add `paths` (absolute paths of existing files) to Photos, into `album` when it isn't blank,
-/// here and now.
+/// here and now. Not for the product's own paths: it takes no import slot, so it can run beside
+/// another import (those use [`import_job`] or a [`Reservation`]); it is what the tests call.
 pub fn import(runner: &Runner, paths: &[String], album: &str) -> Result<Imported, String> {
     let album = check(paths, album)?;
-    execute(runner, paths, &album)
+    execute(runner, paths, &album, &Mutex::new(Progress::default()))
 }
 
 /// How an import ended.
@@ -335,6 +395,8 @@ pub struct ImportJob {
     announced: AtomicBool,
     /// When Photos was asked (the import started): `None` while an export still writes its files.
     started: Mutex<Option<std::time::Instant>>,
+    /// What the finished batches got done: reported when a later batch fails.
+    progress: Mutex<Progress>,
 }
 
 impl ImportJob {
@@ -390,7 +452,8 @@ impl ImportJob {
     }
 
     /// `{job, running, requested, album}` (`exporting: true` while an export is still writing its
-    /// files), and once finished `{imported, ids, warning?}`, `{error}` or `{skipped}`.
+    /// files), and once finished `{imported, ids, warning?}`, `{error}` (plus `{imported, ids, filesSent}`
+    /// when earlier batches had already been added) or `{skipped}`.
     pub fn json(&self) -> Value {
         let mut v = json!({"job": self.id, "running": true, "requested": self.requested(), "album": self.album});
         if self.exporting.load(Ordering::Relaxed) {
@@ -407,6 +470,14 @@ impl ImportJob {
             Some(Outcome::Failed(e)) => {
                 v["running"] = json!(false);
                 v["error"] = json!(e);
+                // a later batch failed after earlier ones were added: say what Photos has, and how
+                // many of the files (in request order) were sent, so a retry can leave them out
+                let done = progress_of(&self.progress);
+                if done.files_sent > 0 {
+                    v["imported"] = json!(done.ids.len());
+                    v["ids"] = json!(done.ids);
+                    v["filesSent"] = json!(done.files_sent);
+                }
             }
             Some(Outcome::Skipped { why, cancelled }) => {
                 v["running"] = json!(false);
@@ -464,6 +535,7 @@ impl Imports {
             outcome: Mutex::new(None),
             announced: AtomicBool::new(false),
             started: Mutex::new(None),
+            progress: Mutex::new(Progress::default()),
         });
         g.1.push(job.clone());
         let excess = g.1.len().saturating_sub(KEPT_JOBS);
@@ -475,12 +547,9 @@ impl Imports {
     /// the export hands them over ([`Reservation::run`] / [`Reservation::start`]) or ends (the
     /// reservation dropped), other imports are refused. An error while one is reserved or running.
     pub fn reserve(&self, runner: Runner, album: &str) -> Result<Reservation, String> {
-        let album = album.trim();
-        if album.contains('\0') {
-            return Err("an album name can't contain a NUL character".into());
-        }
-        let job = self.begin(0, album, true)?;
-        Ok(Reservation { runner, album: album.to_string(), job: Some(job), activity: None })
+        let album = check_album(album)?;
+        let job = self.begin(0, &album, true)?;
+        Ok(Reservation { runner, album, job: Some(job), activity: None })
     }
 
     /// [`Imports::wait_idle_within`] with the [`WaitLimits::default`].
@@ -488,7 +557,7 @@ impl Imports {
         self.wait_idle_within(WaitLimits::default())
     }
 
-    /// Wait until no import is reserved or running: a process about to end (lcc-cli, an
+    /// Wait until no import is reserved or running: a process about to end (the command-line tool, an
     /// MCP server at EOF, a snapshot script) calls this so it never abandons osascript or an
     /// import's result. The deadline follows the job as it goes: while an export still writes
     /// the files it reserved the import for, `limits.writing` from the start of the wait; once
@@ -529,7 +598,7 @@ pub struct WaitLimits {
 }
 
 impl Default for WaitLimits {
-    /// An hour of writing (what `lcc-cli snapshot` gives a background export), then the
+    /// An hour of writing (what a headless snapshot gives a background export), then the
     /// import's osascript limit ([`timeout_for`], at most two hours) and half a minute; three hours
     /// and a minute in all.
     fn default() -> Self {
@@ -538,7 +607,7 @@ impl Default for WaitLimits {
 }
 
 impl crate::Session {
-    /// Before a front end without a window ends (lcc-cli, the MCP server, a headless
+    /// Before a front end without a window ends (the command-line tool, the MCP server, a headless
     /// snapshot), on every exit path: wait for an Apple Photos import still reserved or running
     /// (`export.addToPhotos {wait: false}`, a background export still writing), bounded
     /// ([`Imports::wait_idle`], [`WaitLimits::default`]), so the process never abandons osascript
@@ -609,7 +678,7 @@ impl Drop for Completion<'_> {
 /// caller.
 fn run_to_completion(runner: &Runner, job: &ImportJob, paths: &[String], album: &str) {
     let _done = Completion(job);
-    let out = crate::guard::catch("the Apple Photos import", || execute(runner, paths, album)).unwrap_or_else(|_| Err(STOPPED.into()));
+    let out = crate::guard::catch("the Apple Photos import", || execute(runner, paths, album, &job.progress)).unwrap_or_else(|_| Err(STOPPED.into()));
     job.finish(out.map_or_else(Outcome::Failed, Outcome::Imported));
 }
 
@@ -714,73 +783,110 @@ impl Drop for Reservation {
     }
 }
 
-/// `path` made absolute against the working directory (export folders may be given relative).
-/// The absolute paths of the files the export results `files` say were written.
+/// The absolute paths of the files the export results `files` say were written (relative ones
+/// made absolute, see [`absolute`]).
 pub(crate) fn written_paths(files: &[Value]) -> Vec<String> {
     files.iter().filter_map(crate::export::FileOutcome::written_path).map(absolute).collect()
 }
 
+/// `path` made absolute against the working directory, `.` components dropped (export folders
+/// may be given relative); unchanged when that can't be done, which [`check`] then refuses.
 fn absolute(path: &str) -> String {
-    let p = std::path::Path::new(path);
-    if p.is_absolute() {
-        return path.to_string();
-    }
-    std::env::current_dir().map(|d| d.join(p).to_string_lossy().to_string()).unwrap_or_else(|_| path.to_string())
+    std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned())
 }
 
-/// The real runner: `/usr/bin/osascript`, stopped after the timeout.
+/// The most of a program's standard output [`run_capped`] keeps: a MiB, the cap `desktop.rs`'s
+/// `command_output` puts on a short command's output. (The ids of 200 files are about 10 KB.)
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const OUTPUT_CAP: usize = 1 << 20;
+
+/// What a reader thread of [`run_capped`] found in one pipe: its first [`OUTPUT_CAP`] bytes, and
+/// how many more there were (read and thrown away, so the program is never stalled on a full pipe).
+#[cfg(any(target_os = "macos", test))]
+type Piped = std::io::Result<(Vec<u8>, u64)>;
+
+/// Run `program` with `args` and no input, stopping it after `timeout`, and return its exit code
+/// and what it printed (at most [`OUTPUT_CAP`] bytes of each stream; text decoded lossily).
+///
+/// Both pipes are read on threads while it runs, so a chatty program can't fill one and stall. A
+/// program still running at the deadline is killed and reaped ([`RunError::Timeout`]). Output
+/// that can't be trusted is an error, never a quietly short answer: a pipe that fails to read, or
+/// standard output past the cap ([`RunError::Spawn`] with why). Standard error past the cap is
+/// cut (an error's text is its first line; a lost tail loses at most the number at its end, and
+/// the first line still says what happened).
+///
+/// This is the one place osascript is spawned. The runner in `desktop.rs` (`command_output`), the
+/// editor probe (`cmd/edit_in/editor.rs`) and `lcc-plugins`' `programs.rs` are variants of the
+/// same loop in other files; they are to share it (follow-up of review dd71 D010). macOS and
+/// Linux behave alike here; Windows has not been run.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn run_capped(program: &std::path::Path, args: &[String], timeout: Duration) -> Result<Output, RunError> {
+    use std::io::Read;
+    use std::process::{Child, Command, Stdio};
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| RunError::Spawn(e.to_string()))?;
+    let stop = |child: &mut Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    fn drain(r: Option<impl Read + Send + 'static>) -> std::io::Result<std::thread::JoinHandle<Piped>> {
+        std::thread::Builder::new().name("osascript-output".into()).spawn(move || {
+            let mut kept = Vec::new();
+            let Some(mut r) = r else { return Ok((kept, 0)) };
+            r.by_ref().take(OUTPUT_CAP as u64).read_to_end(&mut kept)?;
+            let dropped = std::io::copy(&mut r, &mut std::io::sink())?;
+            Ok((kept, dropped))
+        })
+    }
+    let pipes = drain(child.stdout.take()).and_then(|out| Ok((out, drain(child.stderr.take())?)));
+    let (stdout, stderr) = match pipes {
+        Ok(p) => p,
+        Err(e) => {
+            stop(&mut child);
+            return Err(RunError::Spawn(e.to_string()));
+        }
+    };
+    let deadline = std::time::Instant::now().checked_add(timeout);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if deadline.is_some_and(|d| std::time::Instant::now() >= d) => {
+                stop(&mut child);
+                return Err(RunError::Timeout(timeout));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                stop(&mut child);
+                return Err(RunError::Spawn(e.to_string()));
+            }
+        }
+    };
+    let read = |h: std::thread::JoinHandle<Piped>, what: &str| match h.join() {
+        Ok(Ok(got)) => Ok(got),
+        Ok(Err(e)) => Err(RunError::Spawn(format!("its {what} couldn't be read: {e}"))),
+        Err(_) => Err(RunError::Spawn(format!("reading its {what} stopped unexpectedly"))),
+    };
+    let (out, more) = read(stdout, "output")?;
+    if more > 0 {
+        return Err(RunError::Spawn(format!("it printed more than {OUTPUT_CAP} bytes")));
+    }
+    let (err, _) = read(stderr, "error output")?;
+    Ok(Output { status: status.code(), stdout: String::from_utf8_lossy(&out).into_owned(), stderr: String::from_utf8_lossy(&err).into_owned() })
+}
+
+/// The real runner: `/usr/bin/osascript` ([`run_capped`]), stopped after the timeout.
 #[cfg(target_os = "macos")]
 pub fn osascript() -> Runner {
     Arc::new(|args: &[String], timeout: Duration| {
-        use std::io::Read;
-        use std::process::{Command, Stdio};
         if !std::path::Path::new(PHOTOS_APP).exists() {
             return Err(RunError::NoPhotos);
         }
-        let mut child = Command::new("/usr/bin/osascript")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| RunError::Spawn(e.to_string()))?;
-        // read both pipes while it runs: a long list of ids must not fill a pipe and stall it
-        fn drain(r: Option<impl Read + Send + 'static>) -> std::io::Result<std::thread::JoinHandle<String>> {
-            std::thread::Builder::new().name("osascript-output".into()).spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(mut r) = r {
-                    let _ = r.read_to_end(&mut buf);
-                }
-                String::from_utf8_lossy(&buf).into_owned()
-            })
-        }
-        let pipes = drain(child.stdout.take()).and_then(|out| Ok((out, drain(child.stderr.take())?)));
-        let (stdout, stderr) = match pipes {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(RunError::Spawn(e.to_string()));
-            }
-        };
-        let deadline = std::time::Instant::now().checked_add(timeout);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if deadline.is_some_and(|d| std::time::Instant::now() >= d) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(RunError::Timeout(timeout));
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(RunError::Spawn(e.to_string()));
-                }
-            }
-        };
-        Ok(Output { status: status.code(), stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() })
+        run_capped(std::path::Path::new("/usr/bin/osascript"), args, timeout)
     })
 }
 
@@ -797,6 +903,11 @@ mod tests {
             answer.clone()
         });
         (r, calls)
+    }
+
+    /// [`execute`] without a job to keep its progress.
+    fn run(runner: &Runner, paths: &[String], album: &str) -> Result<Imported, String> {
+        execute(runner, paths, album, &Mutex::new(Progress::default()))
     }
 
     fn ok(stdout: &str) -> Result<Output, RunError> {
@@ -947,7 +1058,7 @@ mod tests {
             r.lock().unwrap().push((files, args.iter().map(|a| a.len() + 1).sum(), limit));
             Ok(Output { status: Some(0), stdout: (0..files).map(|i| format!("ID-{i}\n")).collect(), stderr: String::new() })
         });
-        let got = execute(&runner, &paths, "Big").unwrap();
+        let got = run(&runner, &paths, "Big").unwrap();
         assert_eq!((got.ids.len(), got.requested, got.warning()), (10_000, 10_000, None));
         let runs = runs.lock().unwrap().clone();
         assert_eq!(runs.len(), 10_000 / BATCH);
@@ -969,8 +1080,11 @@ mod tests {
             }
             Ok(Output { status: Some(0), stdout: (0..files).map(|i| format!("ID-{i}\n")).collect(), stderr: String::new() })
         });
-        let e = execute(&runner, &paths[..450], "Big").unwrap_err();
-        assert!(e.contains("cancelled") && e.contains("200 of the 450 files"), "{e}");
+        let e = run(&runner, &paths[..450], "Big").unwrap_err();
+        assert!(
+            e.contains("cancelled") && e.contains("200 item(s) for the first 200 of the 450 files") && e.contains("the other 250 were not sent"),
+            "{e}"
+        );
         assert_eq!(*calls.lock().unwrap(), 2, "nothing more is sent after a failed batch");
 
         // the batches share the request's one deadline: time a batch takes comes off the next one's
@@ -982,12 +1096,134 @@ mod tests {
             let files = args.len() - args.iter().position(|a| a == MARKER).unwrap() - 2;
             Ok(Output { status: Some(0), stdout: (0..files).map(|i| format!("ID-{i}\n")).collect(), stderr: String::new() })
         });
-        execute(&runner, &paths[..450], "Big").unwrap();
+        run(&runner, &paths[..450], "Big").unwrap();
         let limits = limits.lock().unwrap().clone();
         assert_eq!(limits.len(), 3);
         let whole = timeout_for(450);
         assert!(limits[0] <= whole && limits[0] > whole - Duration::from_millis(250), "{limits:?}");
         assert!(limits[1] <= whole - Duration::from_millis(300) && limits[2] <= whole - Duration::from_millis(600), "{limits:?}");
+    }
+
+    /// Review dd71 D004: a batch that fails after earlier ones were added keeps their items on the
+    /// job (`export.photosImports`), however it fails: the request is not lost to a bare count, and a
+    /// retry can leave out the files already sent.
+    #[test]
+    fn a_later_batch_failing_keeps_what_the_earlier_ones_added() {
+        let (dir, paths) = files("partial", 2 * BATCH + 50);
+        let imports = Imports::default();
+        let answer = |args: &[String], call: usize| {
+            let at = args.iter().position(|a| a == MARKER).unwrap();
+            let files = args.len() - at - 2;
+            Output { status: Some(0), stdout: (0..files).map(|i| format!("B{call}-{i}\n")).collect(), stderr: String::new() }
+        };
+        // batch 2 fails with a Photos error: the first batch's 200 items are on the job
+        let calls = Arc::new(Mutex::new(0));
+        let c = calls.clone();
+        let runner: Runner = Arc::new(move |args: &[String], _| {
+            let n = {
+                let mut g = c.lock().unwrap();
+                *g += 1;
+                *g
+            };
+            Ok(if n == 2 { failed("execution error: User canceled. (-128)") } else { answer(args, n) })
+        });
+        let job = import_job(&runner, &imports, paths.clone(), "Trip", false, None).unwrap();
+        let v = job.json();
+        assert_eq!(
+            (v["running"].as_bool(), v["imported"].as_u64(), v["filesSent"].as_u64(), v["requested"].as_u64()),
+            (Some(false), Some(200), Some(200), Some(450)),
+            "{v}"
+        );
+        assert_eq!(v["ids"].as_array().map(Vec::len), Some(200));
+        assert_eq!((v["ids"][0].as_str(), v["ids"][199].as_str()), (Some("B1-0"), Some("B1-199")));
+        let e = v["error"].as_str().unwrap();
+        assert!(e.contains("cancelled") && e.contains("200 item(s) for the first 200 of the 450") && e.contains("export.photosImports"), "{e}");
+        // the same when the runner panics in the third batch
+        let calls = Arc::new(Mutex::new(0));
+        let c = calls.clone();
+        let runner: Runner = Arc::new(move |args: &[String], _| {
+            let n = {
+                let mut g = c.lock().unwrap();
+                *g += 1;
+                *g
+            };
+            if n == 3 {
+                panic!("runner exploded");
+            }
+            Ok(answer(args, n))
+        });
+        let job = import_job(&runner, &imports, paths.clone(), "Trip", false, None).unwrap();
+        let v = job.json();
+        assert_eq!((v["imported"].as_u64(), v["filesSent"].as_u64()), (Some(400), Some(400)), "{v}");
+        assert!(v["error"].as_str().unwrap().contains("stopped unexpectedly"), "{v}");
+        // a failure of the first batch has nothing to keep, and says nothing of progress
+        let (bad, _) = fake(Ok(failed("execution error: User canceled. (-128)")));
+        let v = import_job(&bad, &imports, paths.clone(), "", false, None).unwrap().json();
+        assert!(v["error"].is_string() && v.get("ids").is_none() && v.get("filesSent").is_none(), "{v}");
+        // a success reports its items as before, and no progress fields beyond them
+        let (good, _) = fake(ok("A\n"));
+        let v = import_job(&good, &imports, paths[..3].to_vec(), "", false, None).unwrap().json();
+        assert_eq!((v["imported"].as_u64(), v.get("filesSent")), (Some(1), None), "{v}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `/bin/sh -c script`, run by the real process runner osascript goes through.
+    #[cfg(unix)]
+    fn sh(script: &str, timeout: Duration) -> Result<Output, RunError> {
+        run_capped(std::path::Path::new("/bin/sh"), &["-c".to_string(), script.to_string()], timeout)
+    }
+
+    /// Review dd71 D010/M4-IB03: the runner osascript goes through, tried on real processes. It
+    /// reports the exit code and both streams, reads past a pipe's buffer, kills what outlasts its
+    /// limit, caps standard output at the MiB `desktop.rs`'s runner keeps (an error, never a short
+    /// answer; the program is never stalled on a full pipe), and a program that isn't there is an error.
+    #[cfg(unix)]
+    #[test]
+    fn the_process_runner_reads_caps_and_stops() {
+        let long = Duration::from_secs(60);
+        let got = sh("printf 'a\\nb\\n'; echo oops >&2; exit 3", long).unwrap();
+        assert_eq!(got, Output { status: Some(3), stdout: "a\nb\n".into(), stderr: "oops\n".into() });
+        // killed by a signal: no exit code
+        assert_eq!(sh("kill -9 $$", long).unwrap().status, None);
+        // far more than a pipe holds (64 KiB), on both streams, while it runs
+        let got = sh("head -c 500000 /dev/zero | tr '\\0' 'a'; head -c 300000 /dev/zero | tr '\\0' 'e' >&2", long).unwrap();
+        assert_eq!((got.status, got.stdout.len(), got.stderr.len()), (Some(0), 500_000, 300_000));
+        // output: the cap itself is kept whole, one byte over is an error (not a truncated answer)
+        let got = sh(&format!("head -c {OUTPUT_CAP} /dev/zero"), long).unwrap();
+        assert_eq!(got.stdout.len(), OUTPUT_CAP);
+        let e = sh(&format!("head -c {} /dev/zero", OUTPUT_CAP + 1), long).unwrap_err();
+        assert!(matches!(&e, RunError::Spawn(why) if why.contains("more than")), "{e:?}");
+        // ...and a program printing 4 MiB is read to its end (not stalled on the pipe), then refused
+        let t0 = std::time::Instant::now();
+        assert!(matches!(sh("head -c 4194304 /dev/zero", long), Err(RunError::Spawn(_))));
+        assert!(t0.elapsed() < Duration::from_secs(30));
+        // standard error past the cap is cut, the exit code and the start of it kept
+        let got = sh(&format!("echo first >&2; head -c {} /dev/zero | tr '\\0' 'e' >&2; exit 2", 2 * OUTPUT_CAP), long).unwrap();
+        assert_eq!((got.status, got.stderr.len()), (Some(2), OUTPUT_CAP));
+        assert!(got.stderr.starts_with("first\n"));
+        // one still running at the deadline is stopped, and said so with the limit it was given
+        let t0 = std::time::Instant::now();
+        let e = sh("exec sleep 30", Duration::from_millis(300)).unwrap_err();
+        assert_eq!(e, RunError::Timeout(Duration::from_millis(300)));
+        assert!(t0.elapsed() < Duration::from_secs(20), "killed, not waited for");
+        // a program that isn't there
+        let e = run_capped(std::path::Path::new("/nonexistent/osascript"), &[], long).unwrap_err();
+        assert!(matches!(e, RunError::Spawn(_)), "{e:?}");
+        // invalid UTF-8 is replaced, not an error
+        assert_eq!(sh("printf 'a\\377b'", long).unwrap().stdout, "a\u{fffd}b");
+    }
+
+    /// Review dd71 D008/D009: a relative export path becomes an absolute one without `.` components.
+    #[test]
+    fn relative_export_paths_are_made_absolute() {
+        let cwd = std::env::current_dir().unwrap();
+        let got = absolute("./out/./a.jpg");
+        assert_eq!(std::path::Path::new(&got), cwd.join("out").join("a.jpg"));
+        assert!(std::path::Path::new(&got).is_absolute() && !got.contains("/./"), "{got}");
+        assert_eq!(std::path::Path::new(&absolute("b.jpg")), cwd.join("b.jpg"));
+        let abs = cwd.join("c.jpg").to_string_lossy().into_owned();
+        assert_eq!(absolute(&abs), abs, "an absolute path is left as it is");
+        assert!(!unavailable().contains("lcc-"), "no legacy binary name in what users see");
     }
 
     #[test]
@@ -999,8 +1235,78 @@ mod tests {
         assert!(import(&runner, &[format!("{}/missing.jpg", dir.display())], "").unwrap_err().contains("no such file"));
         assert!(import(&runner, &[format!("{}/a\0b.jpg", dir.display())], "").unwrap_err().contains("NUL"));
         assert!(import(&runner, &paths, "a\0b").unwrap_err().contains("NUL"));
+        // a folder is not a file Photos can import (review dd71 T27: `exists()` instead of `is_file()` passed it)
+        let e = import(&runner, &[dir.display().to_string()], "").unwrap_err();
+        assert!(e.starts_with("not a file: "), "{e}");
+        assert!(import(&runner, &[paths[0].clone(), dir.display().to_string()], "").unwrap_err().starts_with("not a file: "));
         assert!(calls.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Review dd71 D003/I002/M4-IB05: the path and album name are process arguments of every
+    /// osascript run, so each is bounded and refused by `check` (before anything is started), at a
+    /// pinned boundary: the limit itself passes, one byte over does not.
+    #[test]
+    fn paths_and_album_names_are_bounded() {
+        // a path of exactly MAX_PATH_BYTES passes the length rule (and is then missing); one more is too long
+        let at = format!("/{}", "a".repeat(MAX_PATH_BYTES - 1));
+        let over = format!("/{}", "a".repeat(MAX_PATH_BYTES));
+        assert_eq!((at.len(), over.len()), (MAX_PATH_BYTES, MAX_PATH_BYTES + 1));
+        assert!(check(&[at], "").unwrap_err().starts_with("no such file"));
+        assert!(check(&[over], "").unwrap_err().contains("too long"));
+        // bytes, not characters: 512 two-byte characters are 1,024 bytes (+ the slash) and too long
+        let wide = format!("/{}", "é".repeat(MAX_PATH_BYTES / 2));
+        assert!(check(&[wide], "").unwrap_err().contains("too long"));
+        // an error never echoes a hostile path whole
+        let huge = format!("/{}", "x".repeat(2_000_000));
+        let e = check(std::slice::from_ref(&huge), "").unwrap_err();
+        assert!(e.len() < 1000 && e.contains("2000001 bytes"), "{}", e.len());
+        let e = check(&["y".repeat(2_000_000)], "").unwrap_err();
+        assert!(e.len() < 1000, "{}", e.len());
+        let e = check(&[format!("{huge}\0")], "").unwrap_err();
+        assert!(e.len() < 1000 && e.contains("NUL"), "{}", e.len());
+
+        // an album name: the limit passes (trimmed first; bytes, not characters), one byte over does not
+        let (dir, paths) = files("album-cap", 1);
+        let name = "n".repeat(MAX_ALBUM_BYTES);
+        assert_eq!(check(&paths, &format!("  {name}  ")).unwrap(), name);
+        assert!(check(&paths, &format!("{name}n")).unwrap_err().contains("album name is too long"));
+        let wide = "é".repeat(MAX_ALBUM_BYTES / 2);
+        assert_eq!(check(&paths, &wide).unwrap(), wide);
+        assert!(check(&paths, &format!("{wide}é")).unwrap_err().contains("4098 bytes"));
+        let e = check(&paths, &"z".repeat(900_000)).unwrap_err();
+        assert!(e.len() < 200, "{e}");
+        // an export reserves with the album before it writes: refused there too, nothing reserved
+        let (runner, calls) = fake(ok(""));
+        let imports = Imports::default();
+        assert!(imports.reserve(runner.clone(), &format!("{name}n")).err().unwrap().contains("too long"));
+        assert!(imports.running().is_none() && imports.all().is_empty());
+        assert!(imports.reserve(runner.clone(), &name).is_ok());
+        assert!(import(&runner, &paths, &format!("{name}n")).is_err() && calls.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Review dd71 D012: files per osascript run and the limit's cap, at / just below / just above
+    /// their boundaries.
+    #[test]
+    fn batch_and_timeout_boundaries_are_pinned() {
+        let runs_for = |n: usize| {
+            let (runner, calls) = fake(ok("ID\n"));
+            let paths: Vec<String> = (0..n).map(|i| format!("/x/{i}.jpg")).collect();
+            run(&runner, &paths, "").unwrap();
+            let sizes: Vec<usize> = calls.lock().unwrap().iter().map(|a| a.len() - a.iter().position(|x| x == MARKER).unwrap() - 2).collect();
+            sizes
+        };
+        assert_eq!(runs_for(BATCH - 1), vec![BATCH - 1]);
+        assert_eq!(runs_for(BATCH), vec![BATCH]);
+        assert_eq!(runs_for(BATCH + 1), vec![BATCH, 1]);
+        assert_eq!(runs_for(2 * BATCH), vec![BATCH, BATCH]);
+        assert_eq!(runs_for(2 * BATCH + 1), vec![BATCH, BATCH, 1]);
+        // 600 s + 5 s a file reaches the two-hour cap at 1,320 files: below it grows, at it is the cap, above it stays
+        assert_eq!(timeout_for(0), Duration::from_secs(600));
+        assert_eq!(timeout_for(1319), Duration::from_secs(7195));
+        assert_eq!(timeout_for(1320), Duration::from_secs(7200));
+        assert_eq!(timeout_for(1321), Duration::from_secs(7200));
     }
 
     #[test]
