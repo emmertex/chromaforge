@@ -484,3 +484,82 @@ fn dragging_a_tool_button_moves_it_along_the_classic_row() {
 fn dragging_a_tool_button_moves_it_along_the_compact_strip() {
     tool_row_drag(true);
 }
+
+/// Web's and Book's columns are groups like the others: their order is saved with the catalog under their own names,
+/// comes back after a restart, and leaves the other modules' groups alone.
+#[test]
+fn the_new_modules_orders_are_saved_per_module_and_side_and_survive_a_restart() {
+    let s = Scratch::new("modules");
+    let a = s.path("a");
+    let mut h = app_on(&a);
+    go(&mut h, ModuleId::Web);
+    order(&mut h, "web.right", &["webGalleries", "webSite"]);
+    go(&mut h, ModuleId::Book);
+    order(&mut h, "book.right", &["bookBackground"]);
+    order(&mut h, "book.left", &["bookSaved", "bookTemplates"]);
+    go(&mut h, ModuleId::Library);
+    run_for(&mut h, 1.2);
+    let order_saved = saved(&a);
+    assert_eq!(order_saved["web.right"][0], "webGalleries", "{order_saved}");
+    assert_eq!(order_saved["book.right"][0], "bookBackground", "{order_saved}");
+    assert_eq!(order_saved["book.left"][0], "bookSaved", "{order_saved}");
+    assert!(order_saved.get("print.right").is_none(), "a group left as declared is not written: {order_saved}");
+
+    drop(h);
+    let mut again = app_on(&a);
+    go(&mut again, ModuleId::Web);
+    assert_eq!(keys(&ordered_all(&again.app, crate::module::WEB_RIGHT))[..2], ["webGalleries", "webSite"], "Web after a restart");
+    go(&mut again, ModuleId::Book);
+    assert_eq!(keys(&ordered_all(&again.app, crate::module::BOOK_LEFT))[0], "bookSaved", "Book's left column after a restart");
+    assert_eq!(keys(&ordered_all(&again.app, crate::module::BOOK_RIGHT))[0], "bookBackground", "Book's right column after a restart");
+}
+
+/// Print, Slideshow and Map's right column save their order per module and side too, a catalog switch gives each catalog
+/// its own, and switching back restores the first one's.
+#[test]
+fn a_catalog_switch_restores_each_new_modules_own_order() {
+    let s = Scratch::new("modules-switch");
+    let (a, b) = (s.path("a"), s.path("b"));
+    let mut h = app_on(&a);
+    go(&mut h, ModuleId::Print);
+    order(&mut h, "print.left", &["printGuides"]);
+    order(&mut h, "print.right", &["printJob"]);
+    go(&mut h, ModuleId::Slideshow);
+    order(&mut h, "slideshow.right", &["slideMusic"]);
+    order(&mut h, "slideshow.left", &["slideSaved"]);
+    go(&mut h, ModuleId::Map);
+    order(&mut h, "map.right", &["mapGeocode"]);
+    go(&mut h, ModuleId::Library);
+    run_for(&mut h, 1.2);
+    let first = saved(&a);
+    for (group, panel) in [
+        ("print.left", "printGuides"),
+        ("print.right", "printJob"),
+        ("slideshow.right", "slideMusic"),
+        ("slideshow.left", "slideSaved"),
+        ("map.right", "mapGeocode"),
+    ] {
+        assert_eq!(first[group][0], panel, "{group}: {first}");
+    }
+
+    // another catalog: it starts from what was last used, then keeps its own
+    h.app.run("app.openLibrary", json!({"path": b.to_string_lossy()})).unwrap();
+    run_for(&mut h, 0.3);
+    go(&mut h, ModuleId::Print);
+    order(&mut h, "print.right", &["printPage"]);
+    run_for(&mut h, 1.2);
+    assert_eq!(saved(&b)["print.right"][0], "printPage");
+    assert_eq!(saved(&a)["print.right"][0], "printJob", "B's move is not in A");
+
+    h.app.run("app.openLibrary", json!({"path": a.to_string_lossy()})).unwrap();
+    run_for(&mut h, 0.3);
+    for (module, declared, panel) in [
+        (ModuleId::Print, crate::module::PRINT_RIGHT, "printJob"),
+        (ModuleId::Slideshow, crate::module::SLIDESHOW_RIGHT, "slideMusic"),
+        (ModuleId::Map, crate::module::MAP_RIGHT, "mapGeocode"),
+    ] {
+        go(&mut h, module);
+        run_for(&mut h, 0.3);
+        assert_eq!(keys(&ordered_all(&h.app, declared))[0], panel, "A opens with its own order in {module:?}");
+    }
+}
