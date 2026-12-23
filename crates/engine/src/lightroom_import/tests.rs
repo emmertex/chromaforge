@@ -155,6 +155,7 @@ fn a_catalog_is_imported_and_said_so() {
         ("recorded", json!(true)),
         ("settingsWarnings", json!([])),
         ("settingsWarningsMore", json!(0)),
+        ("exceptions", json!(0)),
         ("source", json!(lr.to_string_lossy())),
     ] {
         assert_eq!(r[key], want, "{key}: {r}");
@@ -201,6 +202,7 @@ fn what_could_not_be_read_is_in_the_result_and_what_is_wrong_with_the_catalog_he
     assert_eq!((r["settingsWarnings"].as_array().unwrap().len(), &r["settingsWarnings"][0]["photo"]), (1, &r["firstPhoto"]), "{r}");
     let file = std::fs::read_to_string(r["exceptionsFile"].as_str().unwrap()).unwrap();
     let lines: Vec<Value> = file.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(r["exceptions"], json!(lines.len()), "{r}");
     let head: Vec<Value> = warnings.iter().map(|w| json!({"type": "warning", "text": w})).collect();
     assert_eq!(lines[..head.len()], head[..], "{file}");
     assert!(lines.len() > head.len() && lines[head.len()..].iter().all(|l| l["type"] != "warning"), "{file}");

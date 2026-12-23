@@ -407,9 +407,7 @@ fn details(report: &Value) -> Vec<String> {
     let n = listed("settingsWarnings").saturating_add(count(report, "settingsWarningsMore"));
     say(n, tr_format!("Photos whose saved settings could not all be read: {count}.", count = n));
     let warnings = report.field("warnings").as_array().map_or(&[][..], Vec::as_slice);
-    let run = report.field("thisRun");
-    let noted = ["rejected", "tooLarge", "membersGone", "albumsGone"].iter().any(|key| count(run, key) > 0);
-    if (noted || n > 0 || count(report, "skipped") > 0 || !warnings.is_empty())
+    if count(report, "exceptions") > 0
         && let Some(file) = report.field("exceptionsFile").as_str()
     {
         lines.push(tr_format!("What was left out or changed is listed in {file}", file = file));

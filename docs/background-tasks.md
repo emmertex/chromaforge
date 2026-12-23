@@ -82,7 +82,7 @@ rows (previews', AI masks', skin queue's).
 | Presets / contact sheet cmd | `run_presets.rs`, `creations.rs` (`contact_sheet_cmd`) | Sync execution with `export::ensure_none_running`; UI uses `app.*` |
 | Slideshow export | `crates/ui-egui/src/slideshow_show.rs`, `crates/classic-slideshow/src/request.rs` | `tasks::spawn_tracked_id` + `Cancel::Flag`; `ExportRun` for `slideshow.exportStatus` |
 | Folder metadata / missing / reload / recheck | `cmd/folder_metadata.rs`, `cmd/missing.rs`, `cmd/reload.rs`, `cmd/recheck.rs` | Per-frame pump or `tasks::spawn_tracked` + `Cancel::Flag` |
-| Model downloads / Lightroom import / face scan | `face_download.rs`, `lightroom_import.rs`, `cmd/face_recognize.rs` | `TaskHandle`; `set_cancellable(false)` on commit; `set_controls` |
+| Model downloads / Lightroom import / face scan | `face_download.rs`, `lightroom_import.rs`, `cmd/face_recognize.rs` | `TaskHandle`; `set_cancellable(false)` on commit; `set_controls`. A Lightroom catalog into a library in a folder (`lightroom_streamed.rs`) runs in steps between frames, 8 ms a frame, and can be cancelled at any time |
 | Fills / AI Denoise / sidecars / scans / ML / dust | `render.rs`, `denoise.rs`, `sidecar_writer.rs`, `focus_scan.rs`, `source_colour_scan.rs`, `ml/src/queue.rs`, `cmd/sensor.rs` | `Cancel::Drop`; continuous batch+child; 0.5 s delay; `spare_pace` pumps |
 
 ## The library under a task

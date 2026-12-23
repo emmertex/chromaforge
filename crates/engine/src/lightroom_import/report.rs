@@ -164,6 +164,8 @@ pub struct ImportReport {
     /// What was left out or changed on the way, one line for each. Absent: none was written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exceptions_file: Option<PathBuf>,
+    /// How many lines that file has. 0: there is nothing to look up in it.
+    pub exceptions: u64,
     pub this_run: ThisRun,
 }
 
@@ -213,6 +215,7 @@ impl ImportReport {
             warnings,
             warnings_more,
             exceptions_file: file_of(s, ended.import, &ended.file),
+            exceptions: if let FileOutcome::Written(written) = &ended.file { written.lines() } else { 0 },
             this_run: ThisRun::of(&ended.counts),
         }
     }

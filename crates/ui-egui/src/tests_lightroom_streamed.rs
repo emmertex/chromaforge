@@ -175,6 +175,29 @@ fn an_import_reads_lands_and_tells() {
     assert_eq!(l.h.app.session.active().map(|id| json!(id.0)), Some(last["firstPhoto"].clone()));
 }
 
+/// Whatever the import had to do differently is pointed to, also when it is none of the figures: here a collection whose set
+/// is missing, which comes in at the top level.
+#[test]
+fn the_result_names_the_file_when_there_is_something_in_it() {
+    let mut l = lib("noted");
+    let told = |l: &mut Lib| {
+        ends(&mut l.h);
+        let Some(Dialog::LightroomResult { details, .. }) = &l.h.app.ui.dialog else { panic!("{:?}", l.h.app.ui.dialog) };
+        details.iter().any(|line| line.starts_with("What was left out or changed is listed in "))
+    };
+    let plain = fixture::catalog(&l.root, "a", 2);
+    import(&mut l.h, &plain, json!({}));
+    assert!(!told(&mut l));
+    let moved = fixture::catalog_with(&l.root, "b", 2, |tables| {
+        let albums = tables.iter_mut().find(|t| t.name == "AgLibraryCollection").unwrap();
+        albums.rows[1][3] = fixture::Field::Integer(99);
+    });
+    l.h.app.ui.dialog = None;
+    import(&mut l.h, &moved, json!({}));
+    assert!(told(&mut l), "{:?}", l.h.app.lightroom_last);
+    assert_eq!(l.h.app.lightroom_last.as_ref().unwrap()["exceptions"], 1);
+}
+
 #[test]
 fn a_cancelled_reading_leaves_nothing() {
     let mut l = lib("cancel-read");

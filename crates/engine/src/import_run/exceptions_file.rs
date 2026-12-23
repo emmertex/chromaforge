@@ -44,6 +44,13 @@ pub struct Written {
     pub missing: u64,
 }
 
+impl Written {
+    pub fn lines(&self) -> u64 {
+        let Written { warnings, exceptions, counters, overflows, missing } = *self;
+        [exceptions, counters, overflows, missing].iter().fold(warnings, |all, n| all.saturating_add(*n))
+    }
+}
+
 /// Why the file was not written: [`FailKind::DiskFull`] for a full drive, [`FailKind::Internal`] for anything else.
 #[derive(Debug)]
 pub struct FileError {

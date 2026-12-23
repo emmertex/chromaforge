@@ -39,7 +39,7 @@ A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.sn
 | `Immich/` | photos and other programs' files | no | files downloaded from the Immich server, which still has them |
 | `Backups/` | backups | no | the backups themselves, under the name the first versions used |
 | `backups/` | backups | no | the backups themselves |
-| `Interop/` | photos and other programs' files | no | archives of imports from other programs, a copy of what the source catalog holds, which is the real source; nothing reads one back (issue #2329); the import index in it is kept |
+| `Interop/` | photos and other programs' files | no | archives and lists of exceptions of imports from other programs, about what the source catalog holds, which is the real source; nothing reads one back (issue #2329); the import index in it is kept |
 | `sync/` | not decided | no | device-sync state (the replica of the library); whether a backup keeps it is not decided |
 | `backup.json` | a working file | no | what a backup holds, checksummed (`crate::manifest`): it is made with a backup and lives in its folder |
 | `catalog.lock` | a working file | no | the lock that keeps a second program out of the open library |
