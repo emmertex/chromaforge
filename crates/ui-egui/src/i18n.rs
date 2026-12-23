@@ -476,6 +476,18 @@ pub fn source_label(source: lcc_engine::LibrarySource, catalog: &lcc_catalog::Ca
 /// What the grid is titled for the session's source: [`source_label`], or a library folder's last
 /// two names (`photos/travel`; the folder's name is the user's and stays verbatim).
 pub fn source_title(session: &lcc_engine::Session) -> String {
+    // several sources: how many, and of which kind when they are all one
+    if let Some(members) = session.union() {
+        let n = members.len();
+        let all = |k: fn(&lcc_engine::LibrarySource) -> bool| members.iter().all(|m| k(&m.source));
+        return if all(|s| matches!(s, lcc_engine::LibrarySource::Album(_))) {
+            tr_format!("{n} collections", n = n)
+        } else if all(|s| *s == lcc_engine::LibrarySource::LibraryFolder) {
+            tr_format!("{n} folders", n = n)
+        } else {
+            tr_format!("{n} sources", n = n)
+        };
+    }
     match (session.source, session.library_folder.as_deref()) {
         (lcc_engine::LibrarySource::LibraryFolder, Some(path)) => lcc_catalog::folders::folder_label(path),
         (source, _) => source_label(source, &session.catalog),

@@ -167,6 +167,7 @@ pub fn switch(app: &mut LccApp, tab: Tab) -> Result<Value, String> {
         Tab::Import => {
             if app.session.source != LibrarySource::Folder {
                 app.ui.library_source = Some(app.session.source);
+                app.ui.library_union = app.session.union().map(<[_]>::to_vec).unwrap_or_default();
             }
             // culling happens in Library's grid and loupe
             app.ui.module = crate::module::ModuleId::Library;
@@ -184,9 +185,7 @@ pub fn switch(app: &mut LccApp, tab: Tab) -> Result<Value, String> {
             // developing a browsed photo without importing it keeps the folder view on: the grid
             // comes back to the Browse tab when it ends ([`keep_in_step`])
             if app.session.source == LibrarySource::Folder && !app.ui.import_develop {
-                let back = app.ui.library_source.take().filter(|s| *s != LibrarySource::Folder).unwrap_or(LibrarySource::All);
-                app.session.source = back;
-                app.session.refresh_view();
+                go_back_to_library(app);
                 app.session.keep_active_in_view();
             }
         }
@@ -289,6 +288,7 @@ pub fn start(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     app.ui.tab = Tab::Library;
     leave(app);
     app.ui.library_source = None;
+    app.ui.library_union.clear();
     app.session.source = LibrarySource::RecentlyAdded;
     app.session.refresh_view();
     app.ui.import_was_browsing = false;
@@ -331,6 +331,7 @@ pub fn open_without_import(app: &mut LccApp, to: crate::module::ModuleId) -> Res
         app.ui.tab = Tab::Library;
         leave(app);
         app.ui.library_source = None;
+        app.ui.library_union.clear();
         app.session.source = LibrarySource::All;
         app.session.refresh_view();
         app.ui.import_was_browsing = false;
@@ -347,15 +348,25 @@ pub fn open_without_import(app: &mut LccApp, to: crate::module::ModuleId) -> Res
     Ok(json!({"tab": "library", "module": to.key(), "photo": app.session.active(), "inLibrary": false}))
 }
 
+/// Show the library view the Import tab left (all of its sources, when there were several), or All Photographs.
+fn go_back_to_library(app: &mut LccApp) {
+    let back = app.ui.library_source.take().filter(|s| *s != LibrarySource::Folder).unwrap_or(LibrarySource::All);
+    let union = std::mem::take(&mut app.ui.library_union);
+    app.session.source = back;
+    if union.len() > 1 && union.first().is_some_and(|m| m.source == back) {
+        app.session.set_union(union);
+    } else {
+        app.session.refresh_view();
+    }
+}
+
 /// Leave browsed photos opened without import (see [`open_without_import`]) for the library: a module
 /// that is about the library (Map, Book, Web) was chosen from one of them.
 pub(crate) fn end_without_import(app: &mut LccApp) {
     app.ui.import_develop = false;
     app.ui.import_was_browsing = false;
     if app.session.source == LibrarySource::Folder {
-        let back = app.ui.library_source.take().filter(|s| *s != LibrarySource::Folder).unwrap_or(LibrarySource::All);
-        app.session.source = back;
-        app.session.refresh_view();
+        go_back_to_library(app);
         app.session.keep_active_in_view();
     }
 }

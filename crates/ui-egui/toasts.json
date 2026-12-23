@@ -802,6 +802,11 @@
   },
   {
    "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast_error::<e>",
+   "class": "failure",
+   "note": "several sources shown, a collection among them: album.removePhotos without an id says why"
+  },
+  {
+   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast_error::<e>#2",
    "class": "failure"
   },
   {
@@ -913,8 +918,12 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/modern_sources.rs::picker::report::<result>",
+   "key": "crates/ui-egui/src/source_pick.rs::clicked::report::<result>",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/source_pick.rs::clicked::toast::“{}” can't be shown with other sources: it is shown alone",
+   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/notes_view.rs::open_link::toast_error::<e>",

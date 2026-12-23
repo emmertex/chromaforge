@@ -22,7 +22,7 @@ const MAX_AROUND: usize = 50;
 #[derive(Clone, Debug)]
 pub struct Alternatives {
     pub original: PhotoId,
-    back: (LibrarySource, Filter, Option<Browse>, Option<String>, Selection),
+    back: (LibrarySource, Filter, Option<Browse>, Option<String>, Selection, Vec<crate::UnionMember>),
 }
 
 /// The same file, whatever the case of its path on a case-insensitive file system.
@@ -79,7 +79,8 @@ fn show(s: &mut Session, p: &Value) -> Result<Value> {
     let ids: Vec<PhotoId> = window.iter().filter_map(|f| photo_of(s, f)).collect();
     let dir_s = dir.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
     if s.alternatives.is_none() {
-        let back = (s.source, s.filter.clone(), s.browse.clone(), s.library_folder.clone(), s.selection.clone());
+        let union = s.union().map(<[crate::UnionMember]>::to_vec).unwrap_or_default();
+        let back = (s.source, s.filter.clone(), s.browse.clone(), s.library_folder.clone(), s.selection.clone(), union);
         s.alternatives = Some(Alternatives { original: id, back });
     } else if let Some(a) = s.alternatives.as_mut() {
         a.original = id;
@@ -96,11 +97,15 @@ fn show(s: &mut Session, p: &Value) -> Result<Value> {
 /// The view the user came from, and the original photo selected (with `also`).
 fn go_back(s: &mut Session, also: &[PhotoId]) -> Option<PhotoId> {
     let a = s.alternatives.take()?;
-    let (source, filter, browse, library_folder, selection) = a.back;
+    let (source, filter, browse, library_folder, selection, union) = a.back;
     s.source = source;
     s.filter = filter;
     s.browse = browse;
     s.library_folder = library_folder;
+    // several sources shown before: all of them again (without those gone meanwhile)
+    if union.len() > 1 {
+        s.set_union(union);
+    }
     s.selection = selection;
     if !also.is_empty() {
         let mut ids = vec![a.original];
@@ -217,5 +222,30 @@ mod tests {
         assert!(s.alternatives.is_none());
         assert_eq!(s.visible_cloned(), vec![original]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    /// Several sources shown when the alternatives were asked for: closing them shows all of them again.
+    #[test]
+    fn closing_alternatives_brings_back_several_sources() {
+        let (_dir, paths) = folder("union", 3);
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [paths[0], paths[2]]})).unwrap();
+        let ids = s.visible_cloned();
+        let mut albums = Vec::new();
+        for (name, id) in ["A", "B"].into_iter().zip(&ids) {
+            let a = s.execute("album.create", &json!({"name": name})).unwrap()["id"].as_u64().unwrap();
+            s.execute("album.addPhotos", &json!({"id": a, "ids": [id.0]})).unwrap();
+            albums.push(a);
+        }
+        s.execute("library.source", &json!({"sources": [{"kind": "album", "id": albums[0]}, {"kind": "album", "id": albums[1]}]})).unwrap();
+        s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+        s.execute("photo.showAlternatives", &json!({"around": 1})).unwrap();
+        assert_eq!(s.source, LibrarySource::Folder);
+        s.execute("photo.closeAlternatives", &json!({})).unwrap();
+        assert_eq!(s.union().map(<[_]>::len), Some(2), "both collections are shown again");
+        let mut v = s.visible_cloned();
+        v.sort();
+        let mut want = ids.clone();
+        want.sort();
+        assert_eq!(v, want);
     }
 }

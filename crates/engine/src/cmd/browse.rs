@@ -611,8 +611,12 @@ fn move_to_folder(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// After a folder moved from `from` to `to`: a browsed folder at or below it follows.
 pub(crate) fn follow_folder(s: &mut Session, from: &str, to: &str) {
-    // a library folder chosen at or below it follows too, as a source or as a filter
+    // a library folder chosen at or below it follows too, as a source or as a filter, and so do the folders of
+    // several sources shown together
     follow_library_folder(&mut s.library_folder, from, to);
+    for m in &mut s.source_union {
+        follow_library_folder(&mut m.folder, from, to);
+    }
     follow_library_folder(&mut s.filter.library_folder, from, to);
     // and so does the filter's own folder criterion, or the photos that moved with it would stop matching
     follow_library_folder(&mut s.filter.folder, from, to);

@@ -4340,6 +4340,16 @@ pub fn menu_entries(app: &LccApp) -> Vec<MenuEntry> {
 /// says so; a collection set keeps them, quietly. True when the key was handled here, false
 /// outside albums (then it deletes the photos from the library). Photo ▸ Delete Photo still deletes from the library everywhere.
 pub fn delete_in_album(app: &mut LccApp, ctx: &egui::Context) -> bool {
+    // several sources shown, a collection among them (first or not): the key can't tell whether to take the photos
+    // out of a collection or delete them, so it does neither and says why (the command's own refusal, asked without
+    // a collection). A union of no collection deletes, as each of its sources does alone.
+    if let Some(members) = app.session.union() {
+        let collection = members.iter().any(|m| matches!(m.source, lcc_engine::LibrarySource::Album(_)));
+        if collection && let Err(e) = app.run("album.removePhotos", json!({})) {
+            app.toast_error(ctx, e);
+        }
+        return collection;
+    }
     let lcc_engine::LibrarySource::Album(aid) = app.session.source else { return false };
     let Some(album) = app.session.catalog.album(aid) else { return false };
     if album.is_smart() {

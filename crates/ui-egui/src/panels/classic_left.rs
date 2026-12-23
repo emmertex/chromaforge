@@ -298,6 +298,7 @@ fn versions_or_history(app: &mut LccApp, ui: &mut egui::Ui, panel: &str, rows: f
 }
 
 pub(super) fn catalog_section(app: &mut LccApp, ui: &mut egui::Ui, total: usize, picks: usize, deleted: usize, with_deleted: bool) {
+    use crate::source_pick::{Section, clicked, drawn, source_shown};
     let src = app.session.source;
     let quick = app.session.catalog.quick_collection().map(|q| app.session.catalog.album_count(q)).unwrap_or(0);
     for (id, icon, label, count, s) in [
@@ -308,20 +309,27 @@ pub(super) fn catalog_section(app: &mut LccApp, ui: &mut egui::Ui, total: usize,
         ("picks", Icon::FlagPick, "Picks", Some(picks), LibrarySource::Picks),
         ("memories", Icon::Clock, "On This Day", None, LibrarySource::Memories),
     ] {
-        if super::row(app, ui, id, icon, label, count, src == s, 0.0).clicked() {
-            let _ = app.run("library.source", json!({"kind": id}));
+        let r = super::row(app, ui, id, icon, label, count, source_shown(&app.session, s), 0.0);
+        drawn(ui.ctx(), Section::Catalog, &json!({"kind": id}));
+        if r.clicked() {
+            clicked(app, &r, Section::Catalog, json!({"kind": id}));
         }
     }
-    if (!app.session.previous_export.is_empty() || src == LibrarySource::PreviousExport)
-        && super::row(app, ui, "previousExport", Icon::Clock, "Previous Export", None, src == LibrarySource::PreviousExport, 0.0).clicked()
-    {
-        let _ = app.run("library.source", json!({"kind": "previousExport"}));
+    if !app.session.previous_export.is_empty() || src == LibrarySource::PreviousExport {
+        let shown = source_shown(&app.session, LibrarySource::PreviousExport);
+        let r = super::row(app, ui, "previousExport", Icon::Clock, "Previous Export", None, shown, 0.0);
+        drawn(ui.ctx(), Section::Catalog, &json!({"kind": "previousExport"}));
+        if r.clicked() {
+            clicked(app, &r, Section::Catalog, json!({"kind": "previousExport"}));
+        }
     }
     let missing = super::missing_count(app, ui);
-    if (missing > 0 || src == LibrarySource::Missing)
-        && super::row(app, ui, "missing", Icon::Folder, "Missing Photos", Some(missing), src == LibrarySource::Missing, 0.0).clicked()
-    {
-        let _ = app.run("library.source", json!({"kind": "missing"}));
+    if missing > 0 || src == LibrarySource::Missing {
+        let r = super::row(app, ui, "missing", Icon::Folder, "Missing Photos", Some(missing), src == LibrarySource::Missing, 0.0);
+        drawn(ui.ctx(), Section::Catalog, &json!({"kind": "missing"}));
+        if r.clicked() {
+            clicked(app, &r, Section::Catalog, json!({"kind": "missing"}));
+        }
     }
     if with_deleted {
         recently_deleted_row(app, ui, deleted);
@@ -331,8 +339,9 @@ pub(super) fn catalog_section(app: &mut LccApp, ui: &mut egui::Ui, total: usize,
 fn recently_deleted_row(app: &mut LccApp, ui: &mut egui::Ui, deleted: usize) {
     let src = app.session.source;
     let r = super::row(app, ui, "recentlyDeleted", Icon::Trash, "Recently Deleted", Some(deleted), src == LibrarySource::RecentlyDeleted, 0.0);
+    crate::source_pick::drawn(ui.ctx(), crate::source_pick::Section::Catalog, &json!({"kind": "recentlyDeleted"}));
     if r.clicked() {
-        let _ = app.run("library.source", json!({"kind": "recentlyDeleted"}));
+        crate::source_pick::clicked(app, &r, crate::source_pick::Section::Catalog, json!({"kind": "recentlyDeleted"}));
     }
     r.context_menu(|ui| {
         let b = ui.add_enabled(deleted > 0, egui::Button::new(crate::i18n::tr("Empty Recently Deleted")));

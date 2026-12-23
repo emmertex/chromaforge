@@ -1664,6 +1664,9 @@ pub struct UiState {
     /// The library view the Library tab goes back to when the Import tab browsed a folder.
     #[serde(skip)]
     pub library_source: Option<lcc_engine::LibrarySource>,
+    /// The sources shown together with [`Self::library_source`] (its first), when there were several.
+    #[serde(skip)]
+    pub library_union: Vec<lcc_engine::UnionMember>,
     /// The view showed a browsed folder last frame ([`crate::import_tab::keep_in_step`]).
     #[serde(skip)]
     pub import_was_browsing: bool,
@@ -3382,6 +3385,7 @@ impl Default for UiState {
             modern: crate::modern::ModernUi::default(),
             tab: Default::default(),
             library_source: None,
+            library_union: Vec::new(),
             import_was_browsing: false,
             import_develop: false,
             import_shelved_filter: false,

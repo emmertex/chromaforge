@@ -217,7 +217,7 @@ use lcc_develop::DevelopSettings;
 pub use lcc_filters::analysis_status as plugin_analysis_status;
 pub use media::{RenderJob, SourceLevel};
 use serde_json::Value;
-pub use view::{Browse, CustomOrderSource, FilterChip, LibrarySource, Selection, SelectionState, filter_chips};
+pub use view::{Browse, CustomOrderSource, FilterChip, LibrarySource, Selection, SelectionState, UnionMember, filter_chips};
 pub use {lcc_catalog as catalog, lcc_develop as develop, lcc_gpu as gpu, lcc_pipeline as pipeline};
 
 /// [`Session::before_step`]: the commit count and the length of the queue of ops not yet written to the library's log.
@@ -445,6 +445,12 @@ pub struct Session {
     pub auto_applied: std::collections::HashMap<PhotoId, [f64; 8]>,
     pub catalog: Catalog,
     pub source: LibrarySource,
+    /// The sources shown together (`library.source {sources}`), the one [`Session::source`] names first; empty when
+    /// one source is shown. Only read through [`Session::union`], which drops it once something else changed
+    /// `source` (another command showing a folder on disk, an import).
+    pub(crate) source_union: Vec<UnionMember>,
+    /// The catalog revision [`Session::source_union`]'s members were last found to exist at.
+    union_checked: Option<u64>,
     /// The month/day shown by Memories, as `MM-DD`; choosing a Memories source updates this.
     pub(crate) memories_day: String,
     /// The sources `library.source` showed, for Go Back / Go Forward (`library.sourceBack`); not saved.
@@ -1161,6 +1167,8 @@ impl Session {
             browse: None,
             library_folder: None,
             folder_subfolders: true,
+            source_union: Vec::new(),
+            union_checked: None,
             lock_filters: true,
             remember_filters: false,
             source_filters: Default::default(),
@@ -2679,6 +2687,7 @@ impl Session {
     /// What is only looked up when it is used is left as it is: the target album (a missing one
     /// means the Quick Collection).
     pub fn reconcile_view(&mut self) {
+        self.reconcile_union();
         let cat = &self.catalog;
         let gone = |a: &lcc_catalog::AlbumId| cat.album(*a).is_none();
         if matches!(&self.source, LibrarySource::Album(a) if gone(a)) {
@@ -2695,17 +2704,32 @@ impl Session {
         let mut key = (
             self.catalog.revision,
             format!(
-                "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}",
-                self.source, self.filter, self.sort, self.browse, self.library_folder, self.folder_subfolders, self.memories_day
+                "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}",
+                self.source,
+                self.filter,
+                self.sort,
+                self.browse,
+                self.library_folder,
+                self.folder_subfolders,
+                self.memories_day,
+                self.union()
             ),
         );
         // What a held view is told apart by: what is shown and how, and for a smart album its rules (rules that were
         // changed ask something else). Not the checks of Missing Photos below: they fill the view in, they are
         // no other view.
         let asks = self.view_asks();
-        let rules = match self.source {
-            LibrarySource::Album(a) if asks => self.catalog.album(a).map(|al| format!("{:?}", al.smart)).unwrap_or_default(),
-            _ => String::new(),
+        let rules = if asks {
+            let albums: Vec<lcc_catalog::AlbumId> = match self.union() {
+                Some(members) => members.iter().filter_map(|m| if let LibrarySource::Album(a) = m.source { Some(a) } else { None }).collect(),
+                None => match self.source {
+                    LibrarySource::Album(a) => vec![a],
+                    _ => Vec::new(),
+                },
+            };
+            albums.iter().map(|a| self.catalog.album(*a).map(|al| format!("{:?}", al.smart)).unwrap_or_default()).collect::<Vec<_>>().join("|")
+        } else {
+            String::new()
         };
         let view = format!("{}|{rules}", key.1);
         if self.source == LibrarySource::Missing && self.media.availability.is_background() {
@@ -2723,7 +2747,8 @@ impl Session {
             // Use this same value to evaluate relative rules and stamp the result.
             let now = current_now.unwrap_or_else(|| (self.clock)());
             lcc_catalog::rules::set_now(Some(now.clone()));
-            let f = self.view_filter(self.source, &self.filter);
+            let f = self.shown_filter(&self.filter);
+            let union = self.union().is_some();
             // A held view keeps the photos it shows that stopped matching what is asked of them (a smart album's
             // rules, a flag, the filter bar), as long as they are still where the view looks: in the library for
             // a view that is only a question, else in the album or folder shown. Taking a photo out of an album
@@ -2734,6 +2759,8 @@ impl Session {
             let within = holds.then(|| {
                 if asks {
                     self.view_filter(LibrarySource::All, &Filter::default())
+                } else if union {
+                    self.shown_filter(&Filter::default())
                 } else if self.source == LibrarySource::RecentlyAdded {
                     // (how far back it reaches was worked out for `f`: not a second pass over the library)
                     Filter { imported_from: f.imported_from.clone(), ..Default::default() }
@@ -2746,15 +2773,19 @@ impl Session {
             // back it reaches moves with every import), Missing Photos.
             let own_order = self.sort.key == lcc_catalog::SortKey::Custom
                 && self.filter == Filter::default()
+                && !union
                 && match &self.source {
                     LibrarySource::Album(a) => self.catalog.album(*a).is_some_and(|al| !al.is_smart()),
                     LibrarySource::LibraryFolder => self.custom_order_source().is_some(),
                     _ => false,
                 };
-            let whole = own_order || self.filter.semantic.is_some() || matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing);
+            let whole = own_order
+                || self.filter.semantic.is_some()
+                || matches!(self.source, LibrarySource::RecentlyAdded | LibrarySource::Missing)
+                || self.union().is_some_and(|members| members.iter().any(|m| m.source == LibrarySource::RecentlyAdded));
             // A view that asks about "the last N days" (itself, or through a smart album it looks into) changes
             // with the clock as well as with edits: a photo nobody touched can stop matching. It is asked whole.
-            let clocked = self.source == LibrarySource::Memories || filter_depends_on_clock(&f, &self.catalog);
+            let clocked = (!union && self.source == LibrarySource::Memories) || filter_depends_on_clock(&f, &self.catalog);
             let base = self.base.take().filter(|(of, _, _)| *of == view);
             // A small edit to the same view: the photos it touched are taken out, asked about again, and put back
             // at their place in the order. The others neither stopped matching nor moved.
@@ -2795,7 +2826,7 @@ impl Session {
             // what the view shows now is what the next edit is followed from, and what it holds until it is
             // refreshed (taken before stacks are arranged, so a photo folded into a stack is held with it)
             self.base = (!whole || holds).then(|| (view, self.catalog.revision, visible.clone()));
-            if visible.is_empty() && self.source == LibrarySource::LibraryFolder && !self.folder_holds_photos() {
+            if !union && visible.is_empty() && self.source == LibrarySource::LibraryFolder && !self.folder_holds_photos() {
                 // the shown folder lost its last photo (deleted, moved, removed): everything, not
                 // an empty grid under the name of a folder that is gone from the sidebar
                 self.source = LibrarySource::All;
@@ -2804,7 +2835,7 @@ impl Session {
             }
             // a collection shown by capture time is in capture time like every view: filled card by card, it no longer
             // shows one camera after the other; its own order is Custom Order (the catalog query gives it)
-            if self.source == LibrarySource::RecentlyAdded {
+            if !union && self.source == LibrarySource::RecentlyAdded {
                 // newest import first, whatever the sort direction (the grid groups by import day); inside one
                 // import, the sort chosen (a two-camera import by capture time interleaves the bodies)
                 // (forward in either direction: the direction flips only which import comes first)
@@ -2828,7 +2859,7 @@ impl Session {
                 let (cat, avail) = (&self.catalog, &self.media.availability);
                 visible.retain(|id| cmd::missing::is_missing(cat, avail, *id));
             }
-            if self.filter.semantic.is_some() && !self.filter.only.is_empty() && self.source != LibrarySource::RecentlyAdded {
+            if self.filter.semantic.is_some() && !self.filter.only.is_empty() && (union || self.source != LibrarySource::RecentlyAdded) {
                 // Under the default sort (CaptureDate) a semantic search shows the closest matches first
                 // (their order in `self.filter.only`); under Rating it breaks rating ties by similarity.
                 let rank: std::collections::HashMap<PhotoId, usize> = self.filter.only.iter().copied().enumerate().map(|(i, id)| (id, i)).collect();
@@ -2854,6 +2885,7 @@ impl Session {
             }
             #[cfg(not(target_arch = "wasm32"))]
             if let LibrarySource::Album(a) = self.source
+                && !union
                 && let Some(sections) = cmd::publish::sections(self, a)
             {
                 // a published collection: new, then modified, then published photos (stable,
@@ -2904,7 +2936,7 @@ impl Session {
     /// The view's photos counted by culling mark (picks, rejects, stars, colour labels): its source and
     /// filters without the stars / flags / labels filter itself (`library.tally`, the filter bar's counts).
     pub fn tally(&self) -> lcc_catalog::Tally {
-        self.catalog.tally(&self.view_filter(self.source, &self.filter.without_quick()))
+        self.catalog.tally(&self.shown_filter(&self.filter.without_quick()))
     }
 
     /// What the People view counts faces among (issue #1131): the view's source (a folder, a collection,
@@ -2912,8 +2944,8 @@ impl Session {
     /// can't say, becomes the list of photos found missing.
     pub fn people_filter(&self) -> Filter {
         let base = Filter { person: None, people: Vec::new(), ..self.filter.clone() };
-        let mut f = self.view_filter(self.source, &base);
-        if self.source == LibrarySource::Missing {
+        let mut f = self.shown_filter(&base);
+        if self.source == LibrarySource::Missing && self.union().is_none() {
             let (cat, avail) = (&self.catalog, &self.media.availability);
             let mut ids = cat.query(&f, &lcc_catalog::Sort::default());
             ids.retain(|id| cmd::missing::is_missing(cat, avail, *id));
@@ -2962,12 +2994,114 @@ impl Session {
         f
     }
 
+    /// What the view shows over `base` (the filter bar's, or none): the source's filter, or for several sources shown
+    /// together a photo in any one of them ([`Session::union`]).
+    pub(crate) fn shown_filter(&self, base: &Filter) -> Filter {
+        let Some(members) = self.union() else { return self.view_filter(self.source, base) };
+        let mut f = base.clone();
+        f.any_of = members.iter().map(|m| self.union_term(m)).collect();
+        f
+    }
+
+    /// One source of a union as a term of [`Filter::any_of`], resolved as when it is shown alone.
+    fn union_term(&self, m: &UnionMember) -> lcc_catalog::SourceTerm {
+        let alone = m.source.to_filter(&Filter::default(), &self.catalog);
+        let mut t = lcc_catalog::SourceTerm { album: alone.album, imported_from: alone.imported_from, flag: alone.flag, ..Default::default() };
+        match m.source {
+            LibrarySource::LibraryFolder => {
+                // no folder: nothing (`.` names no folder), as for one folder shown
+                t.library_folder = Some(m.folder.clone().unwrap_or_else(|| ".".into()));
+                t.library_folder_only = !m.subfolders;
+            }
+            LibrarySource::PreviousExport => t.only = self.previous_export_filter(),
+            _ => {}
+        }
+        t
+    }
+
+    /// The sources shown together, the one [`Session::source`] names first; `None` when one source is shown. A union
+    /// left behind by something that showed another source since (`source` no longer its first) is no union.
+    pub fn union(&self) -> Option<&[UnionMember]> {
+        let first = self.source_union.first()?;
+        let primary = first.source == self.source
+            && (self.source != LibrarySource::LibraryFolder
+                || first.folder.as_deref().map(lcc_catalog::query::folder_key) == self.library_folder.as_deref().map(lcc_catalog::query::folder_key));
+        (primary && self.source_union.len() > 1).then_some(self.source_union.as_slice())
+    }
+
+    /// Show `members` together: two or more make a union, one is shown as itself. The first is the primary
+    /// ([`Session::source`]). Members gone by now drop out the next time the view is worked out. Hosts use it to
+    /// bring back a view they left (the Import tab); `library.source {sources}` is the command.
+    pub fn set_union(&mut self, members: Vec<UnionMember>) {
+        let members = UnionMember::checked(members);
+        if let Some(first) = members.first() {
+            self.source = first.source;
+            if first.source == LibrarySource::LibraryFolder {
+                self.library_folder = first.folder.clone();
+                self.folder_subfolders = first.subfolders;
+            }
+        }
+        self.source_union = if members.len() > 1 { members } else { Vec::new() };
+        self.union_checked = None;
+        self.refresh_view();
+        self.total = None;
+    }
+
+    /// Whether union member `m` still names something to show: a collection that exists, a folder the library still
+    /// holds photos from (or lists while it is empty).
+    fn member_exists(&self, m: &UnionMember) -> bool {
+        match m.source {
+            LibrarySource::Album(a) => self.catalog.album(a).is_some(),
+            LibrarySource::LibraryFolder => m.folder.as_deref().is_some_and(|folder| {
+                let f = Filter { library_folder: Some(folder.to_string()), ..Default::default() };
+                self.catalog.folder_kept_within(folder) || self.catalog.any_match(&f)
+            }),
+            _ => true,
+        }
+    }
+
+    /// A union whose members are gone (a deleted collection, a folder no photo is left in) goes on without them; the
+    /// primary moves to the next one left. With one left it is shown alone; with none, the view goes to All Photos,
+    /// as for one source that is gone.
+    pub(crate) fn reconcile_union(&mut self) {
+        if self.union().is_none() {
+            if !self.source_union.is_empty() {
+                self.source_union.clear();
+            }
+            return;
+        }
+        // (the folder check asks the catalog: only once something in it changed)
+        if self.union_checked == Some(self.catalog.revision) {
+            return;
+        }
+        self.union_checked = Some(self.catalog.revision);
+        let members = std::mem::take(&mut self.source_union);
+        let before = members.len();
+        let kept: Vec<UnionMember> = members.into_iter().filter(|m| self.member_exists(m)).collect();
+        if kept.len() == before {
+            self.source_union = kept;
+            return;
+        }
+        if kept.is_empty() {
+            self.source = LibrarySource::All;
+            self.library_folder = None;
+            self.refresh_view();
+            self.total = None;
+            return;
+        }
+        self.set_union(kept);
+    }
+
     /// The album or folder the library shows whose photos can be put in Custom Order
     /// ([`CustomOrderSource`]), if any: what `library.sort {key: custom}` sorts by here and what
     /// a drag in the grid rearranges. A folder shown with the photos of the folders inside it has
     /// no one order (unless nothing is below it: the view is its own photos then), and neither
     /// does a folder only browsed in Local.
     pub fn custom_order_source(&self) -> Option<CustomOrderSource> {
+        // several sources shown together have no one order
+        if self.union().is_some() {
+            return None;
+        }
         match &self.source {
             LibrarySource::Album(a) if self.catalog.has_custom_order(*a) => Some(CustomOrderSource::Album(*a)),
             LibrarySource::LibraryFolder => self
@@ -3047,6 +3181,12 @@ impl Session {
     /// Whether the view asks something of the photos it lists (Picks, a smart album's rules), so that a held view may
     /// show photos that stopped matching.
     fn view_asks(&self) -> bool {
+        if let Some(members) = self.union() {
+            return members.iter().any(|m| {
+                m.source == LibrarySource::Picks
+                    || matches!(m.source, LibrarySource::Album(a) if self.catalog.album(a).is_some_and(|al| al.is_smart()))
+            });
+        }
         matches!(self.source, LibrarySource::Picks)
             || matches!(self.source, LibrarySource::Album(a) if self.catalog.album(a).is_some_and(|al| al.is_smart()))
     }
@@ -3054,7 +3194,7 @@ impl Session {
     /// What tells one source's total from another's (the catalog's revision and the source's rules aside).
     fn total_key(&self) -> String {
         // the day tells one Memories view from another (the year it cuts off at moves with the clock)
-        format!("{:?}|{:?}|{:?}|{}|{}", self.source, self.browse, self.library_folder, self.folder_subfolders, self.memories_day)
+        format!("{:?}|{:?}|{:?}|{}|{}|{:?}", self.source, self.browse, self.library_folder, self.folder_subfolders, self.memories_day, self.union())
     }
 
     /// Photos in the current source (folder, album, …) before the filter bar and search narrow
@@ -3066,7 +3206,7 @@ impl Session {
     /// moves with the newest photo), or the source changed.
     pub fn source_total(&mut self) -> Option<usize> {
         self.reconcile_view();
-        if self.source == LibrarySource::Missing {
+        if self.source == LibrarySource::Missing && self.union().is_none() {
             return None;
         }
         if self.filter == Filter::default() && !(self.hold_view && self.view_asks()) {
@@ -3088,8 +3228,10 @@ impl Session {
                 return Some(total.tally.len());
             }
             // (a rule that reads the clock, or Recently Added's reach, can change what a photo nobody touched matches)
-            if total.minute.is_none() && self.source != LibrarySource::RecentlyAdded {
-                let f = self.view_filter(self.source, &Filter::default());
+            let recent = self.source == LibrarySource::RecentlyAdded
+                || self.union().is_some_and(|members| members.iter().any(|m| m.source == LibrarySource::RecentlyAdded));
+            if total.minute.is_none() && !recent {
+                let f = self.shown_filter(&Filter::default());
                 if let Some(total) = self.total.as_mut()
                     && total.tally.update(&self.catalog, &f)
                 {
@@ -3101,9 +3243,10 @@ impl Session {
         // The source count can be requested before `visible`; bind it to the session's clock itself.
         let now = current_now.unwrap_or_else(|| (self.clock)());
         lcc_catalog::rules::set_now(Some(now.clone()));
-        let f = self.view_filter(self.source, &Filter::default());
+        let f = self.shown_filter(&Filter::default());
         let tally = lcc_catalog::tally::FilterTally::of(&self.catalog, &f);
-        let minute = (self.source == LibrarySource::Memories || filter_depends_on_clock(&f, &self.catalog)).then(|| clock_minute(&now).to_owned());
+        let minute = ((self.source == LibrarySource::Memories && self.union().is_none()) || filter_depends_on_clock(&f, &self.catalog))
+            .then(|| clock_minute(&now).to_owned());
         self.total_counted += 1;
         let n = tally.len();
         self.total = Some(SourceTotal { key, tally, minute });
@@ -3148,6 +3291,16 @@ impl Session {
     }
 
     pub(crate) fn source_key(&self) -> String {
+        if let Some(members) = self.union() {
+            let keys: Vec<String> = members
+                .iter()
+                .map(|m| match &m.folder {
+                    Some(path) => format!("folder:{}", lcc_catalog::query::folder_key(path)),
+                    None => format!("{:?}", m.source),
+                })
+                .collect();
+            return format!("union:{}", keys.join("+"));
+        }
         match self.source {
             LibrarySource::LibraryFolder => format!("folder:{}", lcc_catalog::query::folder_key(self.library_folder.as_deref().unwrap_or_default())),
             other => format!("{other:?}"),
@@ -3662,6 +3815,8 @@ mod tests_sidecar_owner;
 mod tests_source_colour_scan;
 #[cfg(test)]
 mod tests_source_report;
+#[cfg(test)]
+mod tests_source_union;
 #[cfg(test)]
 mod tests_spots;
 #[cfg(test)]

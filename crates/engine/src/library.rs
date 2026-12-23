@@ -402,6 +402,9 @@ struct ViewFile {
     /// Show Photos in Subfolders turned off (`false` is the default, so it is written only when off).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     folder_direct: bool,
+    /// The sources shown together (`library.source {sources}`), `source` first; absent for one source.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    union: Vec<crate::UnionMember>,
     /// Lock Filters turned off (`true` is the default, so it is written only when off).
     #[serde(skip_serializing_if = "Option::is_none")]
     lock_filters: Option<bool>,
@@ -977,6 +980,9 @@ impl Session {
         self.previous_export.clear();
         self.source = LibrarySource::All;
         self.library_folder = None;
+        // (collections are numbered within one library: another library's would name others)
+        self.source_union.clear();
+        self.union_checked = None;
         // today for this library (the view file may name the day it was left on)
         self.memories_day = crate::cmd::library::today_month_day(self);
         // what names albums and photos by number means others in another library: no filter
@@ -1171,9 +1177,14 @@ impl Session {
             self.browse = v.browse;
             self.library_folder = v.library_folder.filter(|f| !f.trim().is_empty());
             self.folder_subfolders = !v.folder_direct;
+            // (only a union whose first member is the source saved: `union` drops any other)
+            self.source_union = crate::UnionMember::checked(v.union);
+            self.union_checked = None;
             self.lock_filters = v.lock_filters.unwrap_or(true);
             self.remember_filters = v.remember_filters;
-            if self.source == LibrarySource::LibraryFolder {
+            // a union's members that are gone go first: a gone first folder leaves the others shown
+            self.reconcile_union();
+            if self.source == LibrarySource::LibraryFolder && self.union().is_none() {
                 // a folder that is gone (or none): everything, not an empty grid
                 let f = lcc_catalog::Filter { library_folder: self.library_folder.clone(), ..Default::default() };
                 let any = self.library_folder.is_some() && !self.catalog.query(&f, &lcc_catalog::Sort::default()).is_empty();
@@ -1700,6 +1711,7 @@ impl Session {
             // only while it is shown: a leftover would be a stale choice nobody made
             library_folder: self.library_folder.clone().filter(|_| self.source == LibrarySource::LibraryFolder),
             folder_direct: !self.folder_subfolders,
+            union: self.union().map(<[crate::UnionMember]>::to_vec).unwrap_or_default(),
             lock_filters: (!self.lock_filters).then_some(false),
             remember_filters: self.remember_filters,
             sort: self.sort,
