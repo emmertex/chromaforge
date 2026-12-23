@@ -348,8 +348,9 @@ fn host_supports(app: &LccApp, id: &str) -> bool {
         "dialog.restoreCatalog" => app.services.restore_library.is_none(),
         "photo.restore" | "photo.deletePermanently" => selection_deleted(app),
         "photo.delete" => !selection_deleted(app),
-        // only in an album that holds its photos (not a smart one)
-        "album.removePhotos" => in_normal_album(app) && !selection_deleted(app),
+        // only in an album that holds its photos (not a smart one), or with several sources shown and a collection among
+        // them (the command's enabled state then says whether they all allow it: source_rules)
+        "album.removePhotos" => (in_normal_album(app) || union_has_collection(app)) && !selection_deleted(app),
         // only in a published collection, as in Lightroom
         "publish.markToRepublish" => in_published_collection(app) && !selection_deleted(app),
         // only where the trash is on screen
@@ -369,9 +370,18 @@ pub(crate) fn in_normal_album(app: &LccApp) -> bool {
     }
 }
 
-/// The source is a published collection (asked every frame: a lookup, no count; publishing is native-only).
+/// Several sources are shown and a collection of any kind is among them.
+pub(crate) fn union_has_collection(app: &LccApp) -> bool {
+    app.session.union().is_some_and(|m| m.iter().any(|m| matches!(m.source, lcc_engine::LibrarySource::Album(_))))
+}
+
+/// The source is a published collection, shown alone (asked every frame: a lookup, no count; publishing is
+/// native-only). With several sources shown the view is theirs together, not the published collection's.
 #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
 pub(crate) fn in_published_collection(app: &LccApp) -> bool {
+    if app.session.union().is_some() {
+        return false;
+    }
     match app.session.source {
         #[cfg(not(target_arch = "wasm32"))]
         lcc_engine::LibrarySource::Album(a) => lcc_engine::cmd::publish::is_published_collection(&app.session, a),
@@ -1043,12 +1053,17 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
 /// Resolve a live menu row, including contextual keys and borrowed grid-cycle hints.
 fn node(app: &LccApp, e: &MenuEntry) -> MenuNode {
     let shortcut = e.shortcut.as_deref();
-    // in an album the Delete key removes from the album (issue #1805): the menu says so
+    // in an album the Delete key removes from the album (issue #1805): the menu says so. What the key does comes from the
+    // sources shown (source_rules), only asked for the two rows it concerns
     let delete_key = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "photo.delete");
+    let key_deletes = || {
+        use lcc_engine::source_rules::{Decision, SourceAction, decide};
+        decide(&app.session, SourceAction::DeleteKey) == Decision::Photos
+    };
     let shortcut = match e.id.as_str() {
         "view.photoGrid" | "view.squareGrid" => shortcut.or_else(|| crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "view.gridToggle")),
-        "album.removePhotos" => delete_key,
-        "photo.delete" if matches!(app.session.source, lcc_engine::LibrarySource::Album(_)) => None,
+        "album.removePhotos" => delete_key.filter(|_| !key_deletes()),
+        "photo.delete" if !key_deletes() => None,
         _ => shortcut,
     };
     item(&e.id, Value::Null, live_label(app, &e.id, &e.label), shortcut, e.enabled, checked(app, &e.id))
