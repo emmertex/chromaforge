@@ -2051,8 +2051,9 @@ mod tests {
     /// `refuse_for_storage_buffers`. (A device can't be made here to run them, so the source is checked.)
     #[test]
     fn device_opening_paths_use_the_shared_storage_buffer_rule() {
-        let source = include_str!("ctx.rs");
-        let production = source.split("#[cfg(test)]\nmod tests").next().unwrap_or(source);
+        // a Windows checkout may hold CRLF line endings
+        let source = include_str!("ctx.rs").replace("\r\n", "\n");
+        let production = source.split("#[cfg(test)]\nmod tests").next().unwrap_or(&source);
         assert_eq!(production.matches("refuse_for_storage_buffers(&info.name").count(), 2, "both paths ask the shared rule");
         assert!(!production.contains("max_storage_buffers_per_shader_stage <"), "no private comparison of the limit");
     }
