@@ -62,6 +62,7 @@ const MODULES: &[Module] = &[
             "guided_ab",
             "guided_apply",
             "wb_k",
+            "wb_tables_k",
             "nr_lum",
             "chroma_k",
             "clamp0_k",
@@ -893,6 +894,13 @@ fn constants() -> String {
     s += &format!("const LUT_MIN_SPAN: f32 = {:?};\n", lcc_pipeline::lut::MIN_DOMAIN_SPAN);
     s += &format!("const LOCAL_POINT_WORDS: u32 = {}u;\n", crate::params::LOCAL_POINT_WORDS);
     s += &format!("const LOCAL_POINT_SAMPLES: u32 = {}u;\n", crate::params::LOCAL_POINT_SAMPLES);
+    {
+        use lcc_pipeline::mixer_measured::{HUES, NODES, SATS, VALS};
+        s += &format!(
+            "const MT_HUES: u32 = {HUES}u;\nconst MT_SATS: u32 = {SATS}u;\nconst MT_VALS: u32 = {VALS}u;\nconst MT_STEP: u32 = {}u;\n",
+            1 + NODES * 3
+        );
+    }
     s += &format!("const EYE_WORDS: u32 = {}u;\n", lcc_pipeline::redeye::EYE_WORDS);
     // the fitted numbers of the red / pet eye, shared with `redeye::eye_pixel`
     {
@@ -947,6 +955,17 @@ fn constants() -> String {
         AUTO_LRC_EV.0, AUTO_LRC_EV.1, AUTO_LRC_CHROMA.0, AUTO_LRC_CHROMA.1
     );
     s += &format!("const SHADOW_TINT_K: f32 = {:?};\n", lcc_pipeline::colorops::SHADOW_TINT);
+    {
+        use lcc_pipeline::split_v9::{SPLIT_CENTRE, SPLIT_ZONE_DL, SPLIT_ZONE_L0, SPLIT_ZONE_SH};
+        s += &format!(
+            "const SPLIT_L0: f32 = {SPLIT_ZONE_L0:?};
+const SPLIT_DL: f32 = {SPLIT_ZONE_DL:?};
+const SPLIT_CENTRE: f32 = {SPLIT_CENTRE:?};
+const SPLIT_N: u32 = {}u;
+",
+            SPLIT_ZONE_SH.len()
+        );
+    }
     // value noise of processes V1–V6
     for (i, h) in GRAIN_HASH.iter().enumerate() {
         s += &format!("const GRAIN_VH{i}: u32 = {h}u;\n");
@@ -1054,6 +1073,13 @@ fn keep_staging<T>(pool: &std::sync::Mutex<Vec<T>>, buf: T, size: impl Fn(&T) ->
     }
 }
 
+/// Why a device with `limits` on the card `name` can't be opened (too few storage buffers per shader stage), or `None`.
+/// Both device-opening paths ([`Gpu::on_adapter`], [`Gpu::with_device`]) ask this, and it asks the one rule the cards
+/// listing uses ([`crate::cards::too_few_storage_buffers`]), so listing "usable" and opening cannot disagree.
+fn refuse_for_storage_buffers(name: &str, limits: &wgpu::Limits) -> Option<String> {
+    crate::cards::too_few_storage_buffers(limits.max_storage_buffers_per_shader_stage).map(|why| format!("{name} has {why}"))
+}
+
 impl Gpu {
     /// Create a device on the best available adapter (no software fallback), or why there is none.
     pub fn new(backends: wgpu::Backends) -> Result<Gpu, crate::backend::CreateFailure> {
@@ -1071,9 +1097,9 @@ impl Gpu {
             return Err(format!("software adapter ({}) skipped: the CPU pipeline is faster", info.name));
         }
         let mut limits = adapter.limits();
-        if limits.max_storage_buffers_per_shader_stage < 10 {
-            log::info!("gpu: {} has too few storage buffers per stage", info.name);
-            return Err(format!("{} has too few storage buffers per shader stage ({} < 10)", info.name, limits.max_storage_buffers_per_shader_stage));
+        if let Some(why) = refuse_for_storage_buffers(&info.name, &limits) {
+            log::info!("gpu: {why}");
+            return Err(why);
         }
         limits = capped(limits, limits_override());
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -1114,8 +1140,8 @@ impl Gpu {
         vram: Option<u64>,
         window: bool,
     ) -> Result<Gpu, String> {
-        if limits.max_storage_buffers_per_shader_stage < 10 {
-            return Err(format!("{} has too few storage buffers per shader stage ({} < 10)", info.name, limits.max_storage_buffers_per_shader_stage));
+        if let Some(why) = refuse_for_storage_buffers(&info.name, &limits) {
+            return Err(why);
         }
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         let lost = Arc::new(AtomicBool::new(false));
@@ -2005,6 +2031,32 @@ fn window_frame_error(error: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The listing and both device-opening paths share one storage-buffer rule and wording: at, just below and just
+    /// above the limit, opening is refused exactly when the listing says "not usable", with the listing's reason.
+    #[test]
+    fn opening_a_device_follows_the_cards_listing_rule() {
+        use crate::cards::{MIN_STORAGE_BUFFERS, too_few_storage_buffers};
+        for storage in [0, MIN_STORAGE_BUFFERS - 1, MIN_STORAGE_BUFFERS, MIN_STORAGE_BUFFERS + 1, u32::MAX] {
+            let limits = wgpu::Limits { max_storage_buffers_per_shader_stage: storage, ..wgpu::Limits::downlevel_defaults() };
+            let open = super::refuse_for_storage_buffers("Card", &limits);
+            let listed = too_few_storage_buffers(storage);
+            assert_eq!(open.is_some(), listed.is_some(), "{storage}");
+            if let (Some(open), Some(listed)) = (open, listed) {
+                assert_eq!(open, format!("Card has {listed}"));
+            }
+        }
+    }
+
+    /// Neither device-opening path (`Gpu::on_adapter`, `Gpu::with_device`) compares the limit itself: both call
+    /// `refuse_for_storage_buffers`. (A device can't be made here to run them, so the source is checked.)
+    #[test]
+    fn device_opening_paths_use_the_shared_storage_buffer_rule() {
+        let source = include_str!("ctx.rs");
+        let production = source.split("#[cfg(test)]\nmod tests").next().unwrap_or(source);
+        assert_eq!(production.matches("refuse_for_storage_buffers(&info.name").count(), 2, "both paths ask the shared rule");
+        assert!(!production.contains("max_storage_buffers_per_shader_stage <"), "no private comparison of the limit");
+    }
+
     /// #1938: develop kernels reach the driver with every float op marked `NoContraction` and no built-in sum of
     /// products; a naga upgrade losing the `vendor/naga` patch fails here (needs no GPU).
     #[test]

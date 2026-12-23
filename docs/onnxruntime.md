@@ -27,7 +27,7 @@ Every AI model has a pure-Rust reference runner (used on web and Android). Deskt
 | macOS DMG | `Contents/Frameworks/` (signed) | Apple silicon (Intel runs without) |
 
 - Closed-source `DirectML.dll` is not shipped (decided 2026-11-27; user-supplied DirectML builds still work).
-- **Windows WebGPU EP pinned at 0.5.0** (tested 2026-11-27 Win11 RTX 4090): 0.6.0 requires preview DirectX 12 Agility SDK (fast-fails uncatchably without it; DXC fails Dawn shader compile with it). Windows refuses WebGPU EPs built against ORT newer than `WEBGPU_TESTED_WINDOWS` (DLL file version `1.31` for EP `0.5.0` in `crates/onnxrt`; reported in `ml.status`) unless `CHROMAFORGE_ONNXRUNTIME_WEBGPU_UNTESTED=1`. Re-verify before bumping:
+- **Windows WebGPU EP pinned at 0.5.0** (tested 2026-11-27 Win11 RTX 4090): 0.6.0 requires preview DirectX 12 Agility SDK (fast-fails uncatchably without it; DXC fails Dawn shader compile with it). Windows refuses WebGPU EPs built against ORT newer than `WEBGPU_TESTED_WINDOWS` (DLL file version `1.31` for EP `0.5.0` in `crates/onnxrt`; reported in `ml.status`) or whose version cannot be read, unless `CHROMAFORGE_ONNXRUNTIME_WEBGPU_UNTESTED=1`. Re-verify before bumping:
   ```sh
   cargo xtask onnxruntime fetch --dest target/ort
   CHROMAFORGE_ONNXRUNTIME=<abs>/target/ort CHROMAFORGE_ONNXRUNTIME_WEBGPU_UNTESTED=1 cargo test -p lcc-onnxrt --features lcc-onnxrt/ort

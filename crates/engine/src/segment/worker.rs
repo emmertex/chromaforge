@@ -966,6 +966,32 @@ fn silhouettes(state: &mut State, shared: &Shared, dir: &std::path::Path, placem
     }
 }
 
+/// The clicks that pick out person `k` among faces at `centres` (`(x, y, height)`, normalized): up to
+/// three positive ones on their face, chest and middle (below the frame: left out), then a negative
+/// one on each other face. A photo with more other faces than the model takes clicks gets
+/// negatives only for the nearest ones (the people most likely to be mistaken for this one); the
+/// positives are always all kept, so the list never exceeds [`super::MAX_CLICKS`].
+fn person_clicks(centres: &[(f32, f32, f32)], k: usize) -> Vec<lcc_segment::Click> {
+    let Some(&(cx, cy, fh)) = centres.get(k) else { return Vec::new() };
+    let mut clicks: Vec<lcc_segment::Click> =
+        [0.0, 1.6, 3.2].iter().map(|d| cy + d * fh).filter(|y| *y < 0.98).map(|y| lcc_segment::Click { x: cx, y, positive: true }).collect();
+    let room = super::MAX_CLICKS.saturating_sub(clicks.len());
+    let mut others: Vec<(usize, f32)> =
+        centres.iter().enumerate().filter(|(j, _)| *j != k).map(|(j, &(ox, oy, _))| (j, (ox - cx).powi(2) + (oy - cy).powi(2))).collect();
+    if others.len() > room {
+        others.sort_by(|a, b| a.1.total_cmp(&b.1));
+        others.truncate(room);
+        // back in photo order: the same clicks in the same order as when nothing had to be left out
+        others.sort_by_key(|o| o.0);
+    }
+    for (j, _) in others {
+        if let Some(&(ox, oy, _)) = centres.get(j) {
+            clicks.push(lcc_segment::Click { x: ox, y: oy, positive: false });
+        }
+    }
+    clicks
+}
+
 /// Everyone's silhouette on an 8-bit RGB picture `w × h` with SAM 2.1 `m`: for each face, clicks
 /// on it and down its body, the other faces left out. People masks and Retouch share it, so one
 /// person of several is the same pixels in both.
@@ -977,26 +1003,19 @@ pub(crate) fn person_silhouettes(
     faces: &[lcc_segment::people::Face],
 ) -> Result<lcc_segment::people::Instances, lcc_segment::Error> {
     let (wf, hf) = (w.max(1) as f32, h.max(1) as f32);
-    let centre = |f: &lcc_segment::people::Face| {
-        let d = &f.detection;
-        (((d.x0 + d.x1) / 2.0 / wf).clamp(0.0, 1.0), ((d.y0 + d.y1) / 2.0 / hf).clamp(0.0, 1.0), ((d.y1 - d.y0) / hf).max(0.0))
-    };
+    let centres: Vec<(f32, f32, f32)> = faces
+        .iter()
+        .map(|f| {
+            let d = &f.detection;
+            (((d.x0 + d.x1) / 2.0 / wf).clamp(0.0, 1.0), ((d.y0 + d.y1) / 2.0 / hf).clamp(0.0, 1.0), ((d.y1 - d.y0) / hf).max(0.0))
+        })
+        .collect();
     let enc = m.encode(rgb, w, h)?;
     let mut people = Vec::with_capacity(faces.len());
     let mut seeds = Vec::with_capacity(faces.len());
-    for (k, f) in faces.iter().enumerate() {
-        let (cx, cy, fh) = centre(f);
+    for (k, &(cx, cy, _)) in centres.iter().enumerate() {
         seeds.push([cx, cy]);
-        // their face, chest and middle (below the frame: left out); the others' faces out
-        let mut clicks: Vec<lcc_segment::Click> =
-            [0.0, 1.6, 3.2].iter().map(|d| cy + d * fh).filter(|y| *y < 0.98).map(|y| lcc_segment::Click { x: cx, y, positive: true }).collect();
-        for (j, o) in faces.iter().enumerate() {
-            if j != k {
-                let (ox, oy, _) = centre(o);
-                clicks.push(lcc_segment::Click { x: ox, y: oy, positive: false });
-            }
-        }
-        people.push(m.segment_clicks_with(&enc, &clicks, false)?.logits);
+        people.push(m.segment_clicks_with(&enc, &person_clicks(&centres, k), false)?.logits);
     }
     Ok(lcc_segment::people::Instances::new(lcc_segment::SAM2_MASK_SIDE, people, &seeds))
 }
@@ -1114,6 +1133,41 @@ mod tests {
         assert_eq!(order, [true, false, false, false], "the user's first, then the background's");
         assert_eq!(shared.low_pending.load(Ordering::SeqCst), 0);
         assert_eq!(shared.pending.load(Ordering::SeqCst), 0);
+    }
+
+    /// Review 6ce2 D04: one negative per other face overran the model's click cap with 63+ faces.
+    #[test]
+    fn a_crowd_never_sends_more_clicks_than_the_model_takes() {
+        use super::super::MAX_CLICKS;
+        // a 10 x 8 grid of faces: 80 of them (the first positives of the one in the corner are all inside the frame)
+        let centres: Vec<(f32, f32, f32)> = (0..80).map(|i| (0.05 + 0.09 * (i % 10) as f32, 0.03 + 0.04 * (i / 10) as f32, 0.02)).collect();
+        for k in [0, 37, 79] {
+            let clicks = person_clicks(&centres, k);
+            assert_eq!(clicks.len(), MAX_CLICKS, "face {k}: as many as fit");
+            let positives = clicks.iter().filter(|c| c.positive).count();
+            assert_eq!(positives, 3, "face {k}: every positive click is kept");
+            let (cx, cy, _) = centres[k];
+            let farthest_kept = clicks.iter().filter(|c| !c.positive).map(|c| (c.x - cx).powi(2) + (c.y - cy).powi(2)).fold(0.0f32, f32::max);
+            let nearest_dropped = centres
+                .iter()
+                .enumerate()
+                .filter(|(j, o)| *j != k && !clicks.iter().any(|c| !c.positive && c.x == o.0 && c.y == o.1))
+                .map(|(_, o)| (o.0 - cx).powi(2) + (o.1 - cy).powi(2))
+                .fold(f32::INFINITY, f32::min);
+            assert!(farthest_kept <= nearest_dropped, "face {k}: the negatives are the nearest faces");
+        }
+        // 63 and 64 faces: the boundary where the old code first went over (3 positives + 62 others = 65)
+        for n in [MAX_CLICKS - 3, MAX_CLICKS - 2, MAX_CLICKS - 1, MAX_CLICKS, MAX_CLICKS + 1] {
+            let centres = &centres[..n];
+            let clicks = person_clicks(centres, 0);
+            assert!(clicks.len() <= MAX_CLICKS, "{n} faces: {} clicks", clicks.len());
+            assert_eq!(clicks.iter().filter(|c| !c.positive).count(), (n - 1).min(MAX_CLICKS - 3), "{n} faces");
+        }
+        // a few faces: a negative on each of the others, in photo order
+        let few = person_clicks(&centres[..4], 2);
+        let negatives: Vec<(f32, f32)> = few.iter().filter(|c| !c.positive).map(|c| (c.x, c.y)).collect();
+        assert_eq!(negatives, [(centres[0].0, centres[0].1), (centres[1].0, centres[1].1), (centres[3].0, centres[3].1)]);
+        assert!(person_clicks(&centres, 80).is_empty(), "no such face");
     }
 
     #[test]

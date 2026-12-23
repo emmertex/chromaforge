@@ -83,6 +83,21 @@ fn a_v14_decode_measures_the_sensor_noise_and_a_v13_one_does_not() {
 }
 
 /// What the decode can't describe keeps no sensor noise: a non-Bayer mosaic (X-Trans) and a three-sample (linear) DNG.
+/// The noise model names the demosaic the picture was developed with, on either side of the bilinear/AHD boundary (a
+/// long edge of 600 is bilinear, 601 is AHD): the model and the demosaic read one choice (`demosaic_method_for`). The
+/// picture itself differs between the two (the AHD one has the edge-directed interpolation's detail), so the model is
+/// checked against what each decode produced rather than against the constant.
+#[test]
+fn the_noise_model_names_the_demosaic_either_side_of_the_bilinear_boundary() {
+    let bytes = noisy_dng(640, 480, 11);
+    for (max_edge, method) in
+        [(599, lcc_raw::Method::Bilinear), (600, lcc_raw::Method::Bilinear), (601, lcc_raw::Method::Ahd), (640, lcc_raw::Method::Ahd)]
+    {
+        let n = noise_of(&bytes, max_edge, options(Process::V14)).unwrap();
+        assert_eq!(n.develop, Develop::Demosaic(method), "max_edge {max_edge}");
+    }
+}
+
 #[test]
 fn sources_whose_development_is_not_carried_keep_none() {
     let (w, h) = (360usize, 240usize);

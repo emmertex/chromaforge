@@ -2133,6 +2133,7 @@ mod merged_colour_tests {
             looks: vec![("cal:lenscal-look".into(), look)],
             default: Some("cal:lenscal-look".into()),
             own_matrix_only: false,
+            gated: vec![],
         });
         lcc_raw::dcp::install_calibrated(list);
         let photo = |lens: &str| {

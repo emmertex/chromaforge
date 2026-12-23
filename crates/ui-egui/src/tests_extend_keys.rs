@@ -82,7 +82,7 @@ fn the_secondary_grids_columns_the_keys_use_are_the_ones_drawn() {
     let (cols, shape) = (drawn_columns(&h), crate::panels::second::grid_shape(&h.app).expect("still drawn"));
     assert_eq!(shape.cols, cols, "after the filter the recorded columns are the drawn ones");
     assert_eq!(shape.tiles, h.app.session.visible_cloned().len(), "and so are the tiles");
-    // the second display leaves Grid: nothing is recorded for the keys to read
+    // the Secondary Display leaves Grid: nothing is recorded for the keys to read
     run(&mut h, "second.loupe");
     assert!(crate::panels::second::grid_shape(&h.app).is_none(), "no grid on screen, no columns");
 }

@@ -52,7 +52,7 @@ pub(crate) fn case_insensitive_volume() -> bool {
 macro_rules! skip_on_case_insensitive_volume {
     () => {
         if crate::tests_xmp::case_insensitive_volume() {
-            eprintln!("skipped: the temp volume ignores letter case (FakeFs models it)");
+            lcc_testkit::skip!(System, "the temp volume ignores letter case (FakeFs models it)");
             return;
         }
     };

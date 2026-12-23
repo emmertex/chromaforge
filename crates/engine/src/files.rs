@@ -25,6 +25,15 @@ fn maker_lens_of(m: &lcc_meta::Metadata) -> Option<lcc_catalog::MakerLens> {
     Some(lcc_catalog::MakerLens { name, profile_name: m.lens_spec.and_then(lcc_meta::lens_spec_name).unwrap_or_default() })
 }
 
+/// A number read from a file as the `f32` the catalog keeps, when that is a finite number: a finite `f64` past
+/// `f32::MAX` (a Double-typed Exif focal length, `<exif:FocalLength>1e300`) rounds to an infinity under `as`, which the
+/// catalog refuses, and an import is one operation for every photo in it, so one such file would fail them all. `None`
+/// for it, and for an infinity or NaN.
+fn finite_f32(v: f64) -> Option<f32> {
+    let f = v as f32;
+    f.is_finite().then_some(f)
+}
+
 fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
     // the camera's own wording: `1/250`, `1/3`, `0.4`, `0.3571`, `1.3″` (issue #1619: rounding `1/0.4` to `1/2`
     // both showed and exported the wrong time); the exact time is kept beside it for export (upstream #1692)
@@ -42,13 +51,13 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
         // (a camera that writes no lens name, like Nikon's DSLRs, still says what range the lens covers)
         lens: m.lens_name().unwrap_or_default(),
         maker_lens: maker_lens_of(m),
-        focal_mm: m.focal_length.map(|f| f as f32),
-        aperture: m.f_number.map(|f| f as f32),
+        focal_mm: m.focal_length.and_then(finite_f32),
+        aperture: m.f_number.and_then(finite_f32),
         shutter,
         exposure_time,
         iso: m.iso.or(m.maker_note_iso),
         flash: m.flash.as_ref().map(|f| f.fired),
-        exposure_bias: m.exposure_bias.map(|v| v as f32).filter(|v| v.is_finite()),
+        exposure_bias: m.exposure_bias.and_then(finite_f32),
         lens_range: m.lens_spec.map(|s| (s[0] as f32, s[1] as f32)).filter(|(a, b)| a.is_finite() && b.is_finite() && *a > 0.0 && *b >= *a),
         location: m.sublocation.clone().unwrap_or_default(),
         city: m.city.clone().unwrap_or_default(),
@@ -189,7 +198,9 @@ pub fn probe_video_file(path: &std::path::Path) -> Result<ProbeInfo, String> {
     use std::io::Read;
     let name = path.to_string_lossy().to_string();
     // (counted, so the I/O scheduler sees a long clip progressing)
-    let mut f = crate::bounded_read::counting(std::fs::File::open(path).map_err(|e| format!("{name}: {e}"))?);
+    // (a plain file only: a pipe or a device named like a clip would wait or never end; a link to a clip is the clip)
+    let (file, _) = lcc_readcap::open_read(path, lcc_readcap::Follow::Links).map_err(|e| format!("{name}: {e}"))?;
+    let mut f = crate::bounded_read::counting(file);
     let mut hash = lcc_preview::Hasher128::new();
     let mut sha = lcc_hash::Sha1::new();
     let mut buf = vec![0u8; 1 << 20];
@@ -206,16 +217,7 @@ pub fn probe_video_file(path: &std::path::Path) -> Result<ProbeInfo, String> {
         sha.update(chunk);
         size = size.saturating_add(n as u64);
     }
-    let mut info = ProbeInfo {
-        width: 1,
-        height: 1,
-        format: ext_upper(&name),
-        kind: MediaKind::Video,
-        file_size: size,
-        content_hash: Some(hash.finish().to_string()),
-        sha1: Some(sha.finish().to_hex()),
-        ..Default::default()
-    };
+    let mut info = video_probe_base(&name, size, Some(hash.finish().to_string()), Some(sha.finish().to_hex()));
     match lcc_video::probe(path) {
         Ok(v) => apply_video_info(&mut info, &v),
         Err(e) => log::debug!("{name}: no video facts ({e})"),
@@ -223,9 +225,28 @@ pub fn probe_video_file(path: &std::path::Path) -> Result<ProbeInfo, String> {
     Ok(info)
 }
 
+/// What a clip is described by before its container is read: its file only (size and hashes), a 1x1 picture and a
+/// source colour that says "looked at, nothing found" (a clip has none to read; unset, the background colour scan
+/// would visit it and write the same answer). The one place the two producers of a clip's probe ([`probe_bytes`] and
+/// [`probe_video_file`]) start from, so they cannot drift.
+fn video_probe_base(name: &str, file_size: u64, content_hash: Option<String>, sha1: Option<String>) -> ProbeInfo {
+    ProbeInfo {
+        width: 1,
+        height: 1,
+        format: ext_upper(name),
+        kind: MediaKind::Video,
+        file_size,
+        content_hash,
+        sha1,
+        meta: Meta { source_colour: Some(lcc_meta::SourceColour::nothing_found()), ..Default::default() },
+        ..Default::default()
+    }
+}
+
 /// Fill a clip's probe from [`lcc_video::probe`]'s facts.
 pub(crate) fn apply_video_info(info: &mut ProbeInfo, v: &lcc_video::VideoInfo) {
-    let duration = (v.duration.is_finite() && v.duration >= 0.0).then_some(v.duration);
+    // (the rule the stream facts below use: a length is finite and above zero; a clip of no length has none recorded)
+    let duration = (v.duration.is_finite() && v.duration > 0.0).then_some(v.duration);
     if v.width > 0 && v.height > 0 {
         (info.width, info.height) = (v.width, v.height);
     }
@@ -235,7 +256,8 @@ pub(crate) fn apply_video_info(info: &mut ProbeInfo, v: &lcc_video::VideoInfo) {
     // the stream facts the clip's commands use: the one conversion (and acceptance rule) the first-use
     // probe shares ([`crate::video::VideoInfo::from_probe`]). A clip it refuses (undecodable, no duration
     // or frame rate) imports described by its file only (`video: None`), and playing it says why; it is
-    // never catalogued with a zero duration, which would refuse every trim and poster time
+    // never catalogued with a zero duration, which would refuse every trim and poster time (and `info.duration`
+    // above is left unset for one)
     match crate::video::VideoInfo::from_probe(v) {
         Ok(facts) => info.video = Some(facts.to_meta()),
         Err(why) => log::debug!("a clip not catalogued as playable ({why})"),
@@ -250,6 +272,13 @@ pub(crate) fn video_date(s: &str) -> Option<String> {
     // year (lcc-video's last resort) keeps it as the year it is (`2026`, [`lcc_meta::DatePrecision::Year`]):
     // `to_iso` writes the precision stated, never an invented day
     (d.year > 1900).then(|| d.to_iso())
+}
+
+/// A probed as-shot white balance (temperature, tint) as the catalog may keep it: a pair with a number that is not
+/// finite (a crafted white point in a DNG gives an infinite or NaN tint) is none, since the catalog refuses the whole
+/// operation holding one and an import is one operation for every photo in it.
+fn finite_wb(wb: (f64, f64)) -> Option<(f64, f64)> {
+    (wb.0.is_finite() && wb.1.is_finite()).then_some(wb)
 }
 
 fn ext_upper(name: &str) -> String {
@@ -281,18 +310,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
     if crate::import::is_video_name(name) {
         // A video clip: catalogued as MediaKind::Video. Its stream facts (size, duration, codec) come from
         // the video backend's probe, which fills `Photo::video`; until then it is described by its file only.
-        return Ok(ProbeInfo {
-            width: 1,
-            height: 1,
-            format: ext_upper(name),
-            kind: MediaKind::Video,
-            file_size: bytes.len() as u64,
-            content_hash,
-            sha1,
-            // a clip has no source colour to read
-            meta: Meta { source_colour: Some(lcc_meta::SourceColour::nothing_found()), ..Default::default() },
-            ..Default::default()
-        });
+        return Ok(video_probe_base(name, bytes.len() as u64, content_hash, sha1));
     }
     let mut m = lcc_meta::extract(bytes);
     let (mut meta, captured) = meta_of(&m);
@@ -354,7 +372,7 @@ pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
             version: lcc_meta::READER_VERSION,
         });
         let scale = WbScaleOf::new(raw.format, &raw.color, raw.wb_multipliers, &raw.metadata);
-        let as_shot_wb = Some(scale.as_shot(lcc_raw::color::as_shot_white_xy_of(&raw)));
+        let as_shot_wb = finite_wb(scale.as_shot(lcc_raw::color::as_shot_white_xy_of(&raw)));
         let window = lcc_raw::sensor_window(bytes, [raw.active_area.width, raw.active_area.height]);
         let resolved = crate::lens_profiles::resolve_raw(&raw, window, || m.clone(), None);
         let lens_from_file = matches!(resolved, Some((_, crate::lens_profiles::Applied::Embedded)));
@@ -463,9 +481,49 @@ pub(crate) fn preview_reason(bytes: &[u8], e: lcc_raw::RawError) -> Result<Strin
     }
 }
 
+/// The longest output edge that is demosaiced bilinearly: a thumbnail-sized picture does not show AHD's extra detail and
+/// is cheaper without it. Longer ones (larger exports, 1:1) get AHD. It applies to exports too: a small export of a
+/// raw that is not binned (X-Trans, say) is bilinear while a larger one is AHD.
+const THUMB_DEMOSAIC_MAX_EDGE: usize = 600;
+
+/// The method that develops a mosaic whose picture is `max_edge` long: the one choice the demosaic and the sensor-noise
+/// model's [`lcc_pipeline::sensor_noise::Develop::Demosaic`] must agree on. `ahd_blend` is process V17's
+/// ([`LoadOptions::ahd_blend`]): above the thumbnail edge it takes the AHD blend (no maze in noisy flat areas) in place of AHD.
+fn demosaic_method_for(max_edge: usize, ahd_blend: bool) -> lcc_raw::Method {
+    if max_edge <= THUMB_DEMOSAIC_MAX_EDGE {
+        lcc_raw::Method::Bilinear
+    } else if ahd_blend {
+        lcc_raw::Method::AhdBlend
+    } else {
+        lcc_raw::Method::Ahd
+    }
+}
+
 /// Sensor clip level (normalised) for highlight reconstruction: [`lcc_raw::SENSOR_CLIP_LEVEL`], the one level the
 /// preview, the export, the denoiser and the merge frames all call clipped.
 pub(crate) const HIGHLIGHT_CLIP: f32 = lcc_raw::SENSOR_CLIP_LEVEL;
+
+/// How many stops above the sensor's clip a decode with [`LoadOptions::highlight_headroom`] rebuilds fully clipped
+/// highlights ([`lcc_raw::highlight::reconstruct_brighter`]).
+pub(crate) const HIGHLIGHT_HEADROOM: f32 = 0.0;
+
+/// The headroom (stops) a decode with `options` rebuilds clipped highlights with.
+/// A raw file decoded as process number `process` reads it: V1 to V14 keep the levels they read a Sony 12-bit
+/// uncompressed file with ([`lcc_raw::decode_v8_levels`]), V17 takes upstream #3429's.
+pub(crate) fn decode_raw_at(bytes: &[u8], process: u32) -> lcc_raw::Result<lcc_raw::RawImage> {
+    crate::raw_decoder::decode_at(bytes, process)
+}
+
+pub(crate) fn headroom_of(options: &LoadOptions) -> f32 {
+    if options.highlight_headroom { HIGHLIGHT_HEADROOM } else { 0.0 }
+}
+
+/// How a decode with `options` rebuilds clipped highlights: process V17's ([`LoadOptions::highlight_headroom`])
+/// with its headroom and partly clipped areas in their rim's hue ([`lcc_raw::highlight::Rebuild::rim_hue`]), as
+/// Lightroom Classic does; V1–V9 as before.
+pub(crate) fn rebuild_of(options: &LoadOptions) -> lcc_raw::highlight::Rebuild {
+    lcc_raw::highlight::Rebuild { headroom: headroom_of(options), rim_hue: options.highlight_headroom }
+}
 
 /// How a raw's camera RGB becomes the linear Rec.2020 the pipeline takes.
 pub(crate) struct CameraColourModel<'a> {
@@ -482,16 +540,68 @@ pub(crate) struct CameraColourModel<'a> {
 
 impl CameraColourModel<'_> {
     /// Rebuild sensor-clipped channels; fully clipped highlights become [`clipped_white`] of the matrix, so they
-    /// come out of [`Self::apply`] neutral.
-    #[cfg(test)]
-    pub fn rebuild_highlights(&self, img: &mut Rgb32f) {
-        lcc_raw::highlight::reconstruct_with(img, self.wb, HIGHLIGHT_CLIP, clipped_white(&self.matrix));
+    /// come out of [`Self::apply`] neutral, rebuilt as `how` says ([`rebuild_of`]).
+    pub fn rebuild_highlights(&self, img: &mut Rgb32f, how: lcc_raw::highlight::Rebuild) {
+        lcc_raw::highlight::reconstruct_how(img, self.wb, HIGHLIGHT_CLIP, clipped_white(&self.matrix), how, None);
     }
 
     /// [`Self::rebuild_highlights`] with the photo's method; `mask` tells the clipped channels of a binned image
     /// ([`lcc_raw::RawImage::develop_binned_masked`]).
     pub fn rebuild_highlights_with(&self, img: &mut Rgb32f, mode: lcc_raw::highlight::Mode, mask: Option<&[u8]>) {
         lcc_raw::highlight::reconstruct_mode(img, self.wb, HIGHLIGHT_CLIP, clipped_white(&self.matrix), mode, mask);
+    }
+
+    /// [`Self::rebuild_highlights`] for a binned image, whose clipped channels `mask` tells.
+    pub fn rebuild_highlights_masked(&self, img: &mut Rgb32f, mask: &[u8], how: lcc_raw::highlight::Rebuild) {
+        lcc_raw::highlight::reconstruct_how(img, self.wb, HIGHLIGHT_CLIP, clipped_white(&self.matrix), how, Some(mask));
+    }
+
+    /// [`Self::rebuild_highlights`] (or [`Self::rebuild_highlights_masked`] with a `mask`) followed by process V17's
+    /// colour near the clip ([`NearClip`]), whose rims the rebuild reads in their moved colour: a clipped area meets its
+    /// unclipped surroundings in the colour they end up with. A pixel with only red clipped keeps its rebuilt red while
+    /// green and blue move as an unclipped neighbour's do, so the band where only red clips joins the wall around it
+    /// (left alone it stayed 10–14 degrees redder at −3 EV: a hard orange line). Under magenta light a pixel with only
+    /// blue clipped takes the magenta move ([`NearClip::magenta`]) as an unclipped neighbour does at the clip, both as far
+    /// as blue is clipped over an area around them ([`lcc_raw::highlight::BlueExtent`], the rebuild's own measure). Every
+    /// other clipped pixel keeps what the rebuild gave it: moving the blue of warm pixels with only green clipped turned
+    /// them 10 degrees too red.
+    pub fn rebuild_highlights_near_clip(&self, img: &mut Rgb32f, mask: Option<&[u8]>, how: lcc_raw::highlight::Rebuild, nc: &NearClip) {
+        use lcc_raw::highlight::{BlueExtent, CLIPPED_B, CLIPPED_R};
+        use rayon::prelude::*;
+        let clipped = Self::clipped_channels(img, mask);
+        let area = BlueExtent::new(img.width, img.height, |i| clipped.get(i).is_some_and(|b| b & CLIPPED_B != 0));
+        let colour = |p: [f32; 3]| nc.pixel(p, [false; 3]);
+        let white = clipped_white(&self.matrix);
+        lcc_raw::highlight::reconstruct_how_rim(img, self.wb, HIGHLIGHT_CLIP, white, how, mask, Some(&colour));
+        let w = img.width.max(1);
+        img.data.par_iter_mut().zip(clipped.par_iter()).enumerate().for_each(|(i, (p, &bits))| {
+            let area = || area.as_ref().map_or(0.0, |a| a.weight(i % w, i / w));
+            match bits {
+                0 => {
+                    let q = nc.pixel(*p, [false; 3]);
+                    *p = if q[2] >= NEAR_CLIP_MAGENTA_ONSET { nc.magenta(q, white, area()) } else { q };
+                }
+                CLIPPED_R => *p = nc.pixel(*p, [true, false, false]),
+                CLIPPED_B => *p = nc.magenta(*p, white, area()),
+                _ => {}
+            }
+        });
+    }
+
+    /// Per pixel, its clipped channels ([`lcc_raw::highlight::CLIPPED_R`] etc.): by value, and as a binned image's
+    /// `mask` says (ignored unless one entry per pixel).
+    pub fn clipped_channels(img: &Rgb32f, mask: Option<&[u8]>) -> Vec<u8> {
+        use lcc_raw::highlight::{CLIPPED_B, CLIPPED_G, CLIPPED_R};
+        let mask = mask.filter(|m| m.len() == img.data.len());
+        img.data
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let m = mask.and_then(|m| m.get(i)).copied().unwrap_or(0) & (CLIPPED_R | CLIPPED_G | CLIPPED_B);
+                let v = |c: usize, bit: u8| if p[c] >= HIGHLIGHT_CLIP { bit } else { 0 };
+                m | v(0, CLIPPED_R) | v(1, CLIPPED_G) | v(2, CLIPPED_B)
+            })
+            .collect()
     }
 
     /// White balance, matrix, tables and baseline exposure, in place.
@@ -537,6 +647,410 @@ impl CameraColourModel<'_> {
     }
 }
 
+/// [`NearClip`]: the share of the way to the brightest channel a channel moves at the clip (0.6–0.7 fit about as
+/// well; at 0.6 frame 3228 at Highlights −100 came out 0.5 dE further from Lightroom in L* 60–75, its pull reading the
+/// brighter glow)…
+const NEAR_CLIP_AMOUNT: f32 = 0.5;
+/// …the raw level (share of the white level) where the move starts…
+const NEAR_CLIP_ONSET: f32 = 0.338;
+/// …and the shape of its ramp between them.
+const NEAR_CLIP_POWER: f32 = 1.175;
+/// [`NearClip`] is for warm and red light: it phases out over this many stops of blue over green around
+/// [`NEAR_CLIP_MAGENTA_AT`], so saturated magenta light keeps its colour near the clip as Lightroom Classic does…
+const NEAR_CLIP_WARM: f32 = 0.4;
+/// …this many stops of blue over green (white-balanced). On round24's magenta chart at +3.35 EV the patches with red
+/// clipped and blue 1.7 and 2.0 stops over green, C* 156 and 160 in Lightroom, came out at 61 and 65 with the move; the
+/// red one with blue 0.6 stops over green is pale in Lightroom (C* 16), and the move gives that (dE00 0.4, 3.5 without).
+/// Phased out from blue equal to green, the move left that red patch too pink…
+const NEAR_CLIP_MAGENTA_AT: f32 = 1.3;
+/// …but only as far as the colour is saturated (1 − smallest / largest white-balanced channel, from `.0` to `.1`):
+/// near-white purple highlights keep the move, which brought them nearer Lightroom (frame 6698 at −3 EV: without it,
+/// band L* 75–85 7.07 → 7.48 dE).
+const NEAR_CLIP_MAGENTA_SAT: (f32, f32) = (0.3, 0.6);
+/// [`NearClip::magenta`]: the share of the way to the clipped neutral (at its own level) a pixel under magenta light
+/// moves once its blue reaches the clip. On round24's magenta chart at +3.35 EV Lightroom Classic renders the patches
+/// with only blue clipped pale (L* 77–93, C* 24–57) where green lies within 1.05 stops of its clip, deep violet further
+/// under; with their own colour kept (`lcc_raw::highlight`) this share gives both through the finish (dE00 2.5–5.0 on
+/// the four pale ones, frame 4941's at +1.33 EV among them, and 1.1 on the nearest violet; 0.1 left the pale ones
+/// violet, 0.2 turned the violets pale). Without it the clip at ProPhoto's edge left the pale ones deep violet (dE00
+/// 34–36)…
+const NEAR_CLIP_MAGENTA_FADE: f32 = 0.15;
+/// …phased in from this raw level of blue (share of the white level) to the clip, so that nothing steps where blue
+/// clips (violet patches with blue at 0.91–0.95 of the clip keep Lightroom's chroma), and out again as red rises from
+/// it to its own clip: magenta with red clipped keeps its full chroma in Lightroom (C* 160)…
+const NEAR_CLIP_MAGENTA_ONSET: f32 = 0.9;
+/// …as far as green lies this many stops under the lower of red and blue (white-balanced): magenta light.
+const NEAR_CLIP_MAGENTA_SIDE: f32 = 0.3;
+
+/// Lightroom Classic's colour near the sensor's clip (process V17), on warm light (red the brightest white-balanced
+/// channel): as a raw channel nears the clip, LrC moves the colour toward its brightest channel, by the raw level and
+/// the same at every Exposure. Each linear ProPhoto channel (the space of V17's tone) other than the brightest moves
+/// toward it by [`NEAR_CLIP_AMOUNT`] × ((raw − [`NEAR_CLIP_ONSET`]) / (1 − [`NEAR_CLIP_ONSET`]))^[`NEAR_CLIP_POWER`],
+/// `raw` the lower of the matching camera channel's level and red's (1 = the file's white level), so nothing under the
+/// onset changes. Fitted on Lightroom Classic exports of 68 R5 C frames, each raw at two to four Exposures from +1 to
+/// −3, at the white balance the exports record: a warm wall whose green lies 0.2 stops under the clip turns about 10
+/// degrees yellower. The same move on
+/// white-balanced camera RGB lowered blue through the camera matrix and gave bright warm colours 4–10 C* more than LrC
+/// at Exposure 0 and +1 (frame 3228's band L* 85–92 went from 4.4 to 5.0 dE); skies and foliage near the clip came
+/// out worse with it, so they are left alone.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NearClip {
+    wb: [f32; 3],
+    /// White-balanced camera RGB → linear ProPhoto, and back.
+    to_pp: [[f32; 3]; 3],
+    from_pp: [[f32; 3]; 3],
+}
+
+impl NearClip {
+    /// For a colour model's white balance and matrix (white-balanced camera RGB → linear Rec.2020); `None` when the
+    /// white balance isn't positive or the matrix can't be inverted.
+    pub fn new(wb: [f32; 3], matrix: &lcc_color::Mat3) -> Option<NearClip> {
+        if !wb.iter().all(|v| v.is_finite() && *v > 0.0) {
+            return None;
+        }
+        let rec2020_to_pp =
+            lcc_color::PROPHOTO.from_xyz().mul(&lcc_color::bradford(lcc_color::D65, lcc_color::D50)).mul(&lcc_color::REC2020.to_xyz());
+        let to = rec2020_to_pp.mul(matrix);
+        let (to_pp, from_pp) = (to.to_f32(), to.inverse()?.to_f32());
+        let finite = to_pp.iter().chain(from_pp.iter()).flatten().all(|v| v.is_finite());
+        finite.then_some(NearClip { wb, to_pp, from_pp })
+    }
+
+    /// One pixel of camera RGB (1 = the white level); the channels `keep` marks (clipped before the rebuild) keep their
+    /// value. A pixel that isn't warm light, lies under the onset or isn't a valid colour comes back bit for bit.
+    pub fn pixel(&self, p: [f32; 3], keep: [bool; 3]) -> [f32; 3] {
+        let (amount, onset, power) = (NEAR_CLIP_AMOUNT, NEAR_CLIP_ONSET, NEAR_CLIP_POWER);
+        let wb = self.wb;
+        if !p.iter().all(|v| v.is_finite() && *v >= 0.0) {
+            return p;
+        }
+        let c = [p[0] * wb[0], p[1] * wb[1], p[2] * wb[2]];
+        if c[0] < c[1] || c[0] < c[2] {
+            return p;
+        }
+        // warm or red, not saturated magenta: blue under [`NEAR_CLIP_MAGENTA_AT`] stops over green, phased over
+        // [`NEAR_CLIP_WARM`] stops, as far as the colour is saturated ([`NEAR_CLIP_MAGENTA_SAT`])
+        let smooth = |x: f32| {
+            let x = x.clamp(0.0, 1.0);
+            x * x * (3.0 - 2.0 * x)
+        };
+        let hue = smooth(((c[1].max(1e-9) / c[2].max(1e-9)).log2() + NEAR_CLIP_MAGENTA_AT) / NEAR_CLIP_WARM + 0.5);
+        let (lo, sat_at) = (c[1].min(c[2]), NEAR_CLIP_MAGENTA_SAT);
+        let sat = smooth((1.0 - lo / c[0].max(1e-9) - sat_at.0) / (sat_at.1 - sat_at.0));
+        let warm = 1.0 - (1.0 - hue) * sat;
+        if warm <= 0.0 {
+            return p;
+        }
+        let w: [f32; 3] = std::array::from_fn(|i| {
+            let t = ((p[i].min(p[0]) - onset) / (1.0 - onset)).clamp(0.0, 1.0);
+            if i == 0 || keep[i] || t <= 0.0 { 0.0 } else { warm * amount * t.powf(power) }
+        });
+        if w[1] <= 0.0 && w[2] <= 0.0 {
+            return p;
+        }
+        let mul = |m: &[[f32; 3]; 3], v: [f32; 3]| -> [f32; 3] { std::array::from_fn(|i| m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2]) };
+        let q = mul(&self.to_pp, c);
+        let top = q[0].max(q[1]).max(q[2]);
+        let moved = mul(&self.from_pp, std::array::from_fn(|i| q[i] + w[i] * (top - q[i])));
+        let out: [f32; 3] = std::array::from_fn(|i| if keep[i] { p[i] } else { moved[i] / wb[i] });
+        if out.iter().all(|v| v.is_finite()) { out } else { p }
+    }
+
+    /// One pixel of camera RGB (1 = the white level), after the rebuild, under magenta light as its blue nears or passes
+    /// the clip ([`NEAR_CLIP_MAGENTA_FADE`]): it moves toward the clipped neutral `white` (white-balanced camera RGB) at
+    /// its own level, as far as `area` says blue is clipped over an area around it, not on a thin feature
+    /// ([`lcc_raw::highlight::BlueExtent::weight`]; Lightroom Classic keeps a thin line of clipped blue in its light's
+    /// colour). For unclipped pixels and those with only blue clipped. A pixel whose blue lies under the onset, whose red
+    /// reached its clip, away from clipped areas, that isn't magenta light or isn't a valid colour comes back bit for bit.
+    pub fn magenta(&self, p: [f32; 3], white: [f32; 3], area: f32) -> [f32; 3] {
+        let (fade, onset) = (NEAR_CLIP_MAGENTA_FADE, NEAR_CLIP_MAGENTA_ONSET);
+        if !p.iter().chain(white.iter()).all(|v| v.is_finite() && *v >= 0.0) || !area.is_finite() {
+            return p;
+        }
+        let smooth = |x: f32| {
+            let x = x.clamp(0.0, 1.0);
+            x * x * (3.0 - 2.0 * x)
+        };
+        let near = |v: f32| smooth((v - onset) / (1.0 - onset));
+        let t = fade * near(p[2]) * (1.0 - near(p[0])) * area.clamp(0.0, 1.0);
+        if t <= 0.0 {
+            return p;
+        }
+        let wb = self.wb;
+        let c = [p[0] * wb[0], p[1] * wb[1], p[2] * wb[2]];
+        let t = t * smooth((c[0].min(c[2]).max(1e-9) / c[1].max(1e-9)).log2() / NEAR_CLIP_MAGENTA_SIDE);
+        let total = white[0] + white[1] + white[2];
+        if t <= 0.0 || total <= 0.0 {
+            return p;
+        }
+        let level = (c[0] + c[1] + c[2]) / total;
+        let out: [f32; 3] = std::array::from_fn(|i| (c[i] + (white[i] * level - c[i]) * t) / wb[i]);
+        if out.iter().all(|v| v.is_finite()) { out } else { p }
+    }
+}
+
+#[cfg(test)]
+mod near_clip_tests {
+    use super::*;
+    use lcc_raw::highlight::{CLIPPED_G, CLIPPED_R};
+
+    /// The R5 C brackets' as-shot multipliers (red 2020, green 1024, blue 1811).
+    const WB: [f32; 3] = [2020.0 / 1024.0, 1.0, 1811.0 / 1024.0];
+
+    fn model() -> CameraColourModel<'static> {
+        CameraColourModel { wb: WB, matrix: lcc_color::Mat3::IDENTITY, gain: 1.0, tables: None, hue_sat: None }
+    }
+
+    fn near() -> NearClip {
+        NearClip::new(WB, &lcc_color::Mat3::IDENTITY).expect("an invertible model")
+    }
+
+    /// Where white-balanced green lies between blue (0) and red (1): higher = yellower for a warm colour.
+    fn yellowness(p: [f32; 3]) -> f32 {
+        let c = [p[0] * WB[0], p[1] * WB[1], p[2] * WB[2]];
+        (c[1] - c[2]) / (c[0] - c[2])
+    }
+
+    fn same_bits(a: [f32; 3], b: [f32; 3]) -> bool {
+        a.iter().zip(&b).all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
+    /// A warm wall 0.15 stops under the clip turns yellower and brighter, never past its brightest channel; the same
+    /// colour two stops darker is left alone.
+    #[test]
+    fn a_warm_wall_near_the_clip_turns_yellower_and_far_from_it_stays() {
+        let wall = [0.95, 0.86, 0.18];
+        let out = near().pixel(wall, [false; 3]);
+        assert!(yellowness(out) > yellowness(wall) + 0.03, "{wall:?} -> {out:?}");
+        assert!(yellowness(out) < 1.0, "never past the brightest channel: {out:?}");
+        assert!(out[1] > wall[1], "green comes up: {out:?}");
+        let far = wall.map(|v| v / 4.0);
+        assert!(same_bits(near().pixel(far, [false; 3]), far));
+    }
+
+    /// Every pixel whose raw channels all lie under the onset, every pixel that isn't warm light (a pale sky, foliage,
+    /// magenta light) and every broken one comes back bit for bit: the move only ever touches warm light near the clip.
+    #[test]
+    fn under_the_onset_off_warm_light_and_broken_pixels_are_bit_identical() {
+        let nc = near();
+        let mut seed = 0x2545_f491_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % 10_000) as f32 / 10_000.0
+        };
+        for _ in 0..10_000 {
+            let p = [next() * 0.337, next() * 0.337, next() * 0.337];
+            assert!(same_bits(nc.pixel(p, [false; 3]), p), "{p:?}");
+        }
+        // a pale sky, foliage, a blue light, magenta light near the clip (red brightest, blue 2.3 stops over green),
+        // broken values
+        for p in [
+            [0.4, 0.97, 0.6],
+            [0.3, 0.6, 0.9],
+            [0.3, 0.9, 0.4],
+            [0.95, 0.35, 0.97],
+            [f32::INFINITY, 0.9, 0.2],
+            [0.9, -0.1, 0.2],
+            [f32::NAN, 0.9, 0.2],
+        ] {
+            assert!(same_bits(nc.pixel(p, [false; 3]), p), "{p:?}");
+        }
+    }
+
+    /// A white balance that isn't positive, or a matrix that can't be inverted, gets no move instead of a broken one.
+    #[test]
+    fn a_broken_colour_model_gets_no_move() {
+        let id = lcc_color::Mat3::IDENTITY;
+        assert!(NearClip::new([0.0, 1.0, 1.0], &id).is_none());
+        assert!(NearClip::new([f32::NAN, 1.0, 1.0], &id).is_none());
+        assert!(NearClip::new(WB, &lcc_color::Mat3([[1.0, 1.0, 0.0], [1.0, 1.0, 0.0], [0.0, 0.0, 1.0]])).is_none());
+    }
+
+    /// After the rebuild a pixel with only red clipped moves green and blue as an unclipped neighbour does (left alone,
+    /// the band where only red clipped stayed 10–14 degrees redder than the wall around it at −3 EV: a hard orange line)
+    /// and keeps its rebuilt red. Every other clipped pixel keeps the rebuild's colour: two clipped channels (their rim's,
+    /// already moved), and warm light with only green clipped, whose blue moved toward red turned 10 degrees too red.
+    #[test]
+    fn only_red_clipped_moves_its_other_channels_and_other_clipped_pixels_keep_the_rebuild() {
+        let nc = near();
+        let band = [1.05, 0.9, 0.2];
+        let moved = nc.pixel(band, [true, false, false]);
+        assert_eq!(moved[0], band[0], "the rebuilt red stays");
+        assert!(moved[1] > band[1], "green moves as the wall's does: {moved:?}");
+        // the wall just outside, red 0.98 and unclipped, moves its green about as far
+        let wall = nc.pixel([0.98, 0.9, 0.2], [false; 3]);
+        assert!(wall[1] > 0.9 && moved[1] - band[1] > 0.5 * (wall[1] - 0.9), "{moved:?} {wall:?}");
+        // through the whole step: red and green clipped (x 32-47), only green clipped (x 48-63), a wall (x < 32)
+        let raw = Rgb32f::from_fn(64, 64, |x, _| match x {
+            0..32 => [0.9, 0.82, 0.2],
+            32..48 => [1.0, 1.0, 0.25],
+            _ => [0.8, 1.0, 0.5],
+        });
+        let how = lcc_raw::highlight::Rebuild { headroom: 0.0, rim_hue: true };
+        let mut ours = raw.clone();
+        model().rebuild_highlights_near_clip(&mut ours, None, how, &nc);
+        let mut rebuilt = raw.clone();
+        let colour = |p: [f32; 3]| nc.pixel(p, [false; 3]);
+        lcc_raw::highlight::reconstruct_how_rim(
+            &mut rebuilt,
+            WB,
+            HIGHLIGHT_CLIP,
+            clipped_white(&lcc_color::Mat3::IDENTITY),
+            how,
+            None,
+            Some(&colour),
+        );
+        assert_eq!(ours.get(40, 32), rebuilt.get(40, 32), "red and green clipped: the rebuild's");
+        assert_eq!(ours.get(56, 32), rebuilt.get(56, 32), "only green clipped: the rebuild's");
+        assert!(ours.get(8, 32)[1] > raw.get(8, 32)[1], "the unclipped wall moves");
+    }
+
+    /// The share of the way to the clipped neutral `before` moved to reach `after` (white-balanced, at its own level).
+    fn faded(before: [f32; 3], after: [f32; 3], white: [f32; 3]) -> f32 {
+        let (a, b) = ([0, 1, 2].map(|i| before[i] * WB[i]), [0, 1, 2].map(|i| after[i] * WB[i]));
+        let level = a.iter().sum::<f32>() / white.iter().sum::<f32>();
+        (b[1] - a[1]) / (white[1] * level - a[1])
+    }
+
+    /// Under magenta light (green the lowest white-balanced channel) a pixel whose blue reached the clip in a clipped area
+    /// moves [`NEAR_CLIP_MAGENTA_FADE`] of the way to the clipped neutral at its own level, every channel alike, and that
+    /// share times `area` elsewhere; nothing steps where blue clips, as the move phases in under it; the same light two
+    /// stops darker, a pixel whose red reached its own clip, one that isn't magenta light (a blue light) and one away
+    /// from any clipped area are left alone.
+    #[test]
+    fn under_magenta_light_blue_at_its_clip_moves_toward_the_neutral() {
+        let (nc, white) = (near(), clipped_white(&lcc_color::Mat3::IDENTITY));
+        let lilac = [0.44, 0.49, 1.0];
+        let out = nc.magenta(lilac, white, 1.0);
+        let (a, b) = ([0, 1, 2].map(|i| lilac[i] * WB[i]), [0, 1, 2].map(|i| out[i] * WB[i]));
+        let level = a.iter().sum::<f32>() / white.iter().sum::<f32>();
+        for i in 0..3 {
+            let want = a[i] + (white[i] * level - a[i]) * NEAR_CLIP_MAGENTA_FADE;
+            assert!((b[i] - want).abs() < 1e-4, "{lilac:?} -> {out:?}: channel {i} {} against {want}", b[i]);
+        }
+        let half = faded(lilac, nc.magenta(lilac, white, 0.5), white);
+        assert!((half - 0.5 * NEAR_CLIP_MAGENTA_FADE).abs() < 1e-3, "half an area moves {half}");
+        let under = [0.44, 0.49, 0.985];
+        let step = faded(lilac, out, white) - faded(under, nc.magenta(under, white, 1.0), white);
+        assert!(step.abs() < 0.1 * NEAR_CLIP_MAGENTA_FADE, "the move steps by {step} where blue clips");
+        for (p, area) in [(lilac.map(|v| v / 4.0), 1.0), ([1.0, 0.45, 1.0], 1.0), ([0.2, 0.5, 1.0], 1.0), (lilac, 0.0)] {
+            assert!(same_bits(nc.magenta(p, white, area), p), "{p:?} in an area of {area}");
+        }
+    }
+
+    /// Every pixel whose blue lies under [`NEAR_CLIP_MAGENTA_ONSET`], every pixel that isn't magenta light (warm light,
+    /// a pale sky, foliage, a blue light) and every broken one comes back from [`NearClip::magenta`] bit for bit.
+    #[test]
+    fn under_blues_onset_off_magenta_light_and_broken_pixels_are_bit_identical() {
+        let (nc, white) = (near(), clipped_white(&lcc_color::Mat3::IDENTITY));
+        let mut seed = 0x6c07_8965_u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed % 10_000) as f32 / 10_000.0
+        };
+        for _ in 0..10_000 {
+            let p = [next() * 1.2, next() * 1.2, next() * NEAR_CLIP_MAGENTA_ONSET];
+            assert!(same_bits(nc.magenta(p, white, 1.0), p), "{p:?}");
+        }
+        for p in
+            [[0.98, 0.9, 0.5], [0.4, 0.97, 1.0], [0.3, 0.9, 0.95], [0.2, 0.5, 1.0], [f32::INFINITY, 0.4, 1.0], [0.5, -0.1, 1.0], [0.5, f32::NAN, 1.0]]
+        {
+            assert!(same_bits(nc.magenta(p, white, 1.0), p), "{p:?}");
+        }
+        assert!(same_bits(nc.magenta([0.44, 0.49, 1.0], white, f32::NAN), [0.44, 0.49, 1.0]), "a broken area weight");
+    }
+
+    /// The warm move is for warm and red light: a red patch with red clipped and blue 0.6 stops over green (white-balanced)
+    /// takes it, as Lightroom Classic renders such a patch pale (round24's magenta chart at +3.35 EV), while magenta with
+    /// blue 2 stops over green, which Lightroom keeps at full chroma, comes back bit for bit ([`NEAR_CLIP_MAGENTA_AT`]).
+    #[test]
+    fn red_light_near_the_clip_takes_the_warm_move_and_magenta_keeps_its_colour() {
+        let nc = near();
+        let red = [1.05, 0.42, 0.36];
+        let moved = nc.pixel(red, [true, false, false]);
+        assert_eq!(moved[0], red[0], "the clipped red stays");
+        assert!(moved[1] > red[1] + 0.005, "green comes up: {moved:?}");
+        let magenta = [1.05, 0.44, 0.97];
+        assert!(same_bits(nc.pixel(magenta, [true, false, false]), magenta));
+    }
+
+    /// Through the whole step: a lilac area with only blue clipped takes the magenta move on top of the rebuild, and the
+    /// unclipped lilac beside it part of it, fading out away from the area without a jump; a thin line of the same
+    /// clipped lilac keeps its own colour without the move, as Lightroom Classic keeps such lines in their light's
+    /// colour; a magenta area with red clipped keeps the rebuild's colour (Lightroom keeps those at full chroma).
+    #[test]
+    fn only_blue_clipped_magenta_takes_the_magenta_move_after_the_rebuild() {
+        let nc = near();
+        let white = clipped_white(&lcc_color::Mat3::IDENTITY);
+        // blue clipped area (x 8-55), a blue clipped line (x 80-81), red clipped area (x 104-119); the rest just under
+        let raw = Rgb32f::from_fn(128, 64, |x, y| {
+            let rows = (8..56).contains(&y);
+            match x {
+                8..56 if rows => [0.44, 0.49, 1.0],
+                80..82 if rows => [0.44, 0.49, 1.0],
+                104..120 if rows => [1.0, 0.44, 0.9],
+                96.. => [0.97, 0.43, 0.88],
+                _ => [0.42, 0.47, 0.97],
+            }
+        });
+        let how = lcc_raw::highlight::Rebuild { headroom: 0.0, rim_hue: true };
+        let mut ours = raw.clone();
+        model().rebuild_highlights_near_clip(&mut ours, None, how, &nc);
+        let mut rebuilt = raw.clone();
+        let colour = |p: [f32; 3]| nc.pixel(p, [false; 3]);
+        lcc_raw::highlight::reconstruct_how_rim(&mut rebuilt, WB, HIGHLIGHT_CLIP, white, how, None, Some(&colour));
+        let moved = |x: usize| faded(rebuilt.get(x, 32), ours.get(x, 32), white);
+        assert!((moved(32) - NEAR_CLIP_MAGENTA_FADE).abs() < 0.01, "inside the blue-clipped area: {}", moved(32));
+        assert!(moved(56) > 0.0 && moved(56) < moved(32), "beside it: {}", moved(56));
+        for x in 40..76 {
+            assert!((moved(x + 1) - moved(x)).abs() < 0.3 * NEAR_CLIP_MAGENTA_FADE, "a jump at x {x}: {} -> {}", moved(x), moved(x + 1));
+        }
+        assert_eq!(moved(70), 0.0, "away from the area");
+        assert_eq!(ours.get(80, 32), raw.get(80, 32), "the thin line keeps its own colour");
+        assert_eq!(ours.get(112, 32), nc.pixel(rebuilt.get(112, 32), [true, false, false]), "red clipped: the rebuild's");
+    }
+
+    /// Pixels whose raw channels all lie under the onset come out of the whole step (rebuild included) bit for bit as
+    /// they did before the near-clip colour existed, clipped areas next to them or not.
+    #[test]
+    fn under_the_onset_the_step_changes_nothing_anywhere_in_the_picture() {
+        let raw = Rgb32f::from_fn(96, 64, |x, y| match (x / 24, y % 3) {
+            (0, _) => [0.3, 0.2, 0.1],
+            (1, k) => [0.1 + 0.07 * k as f32, 0.33, 0.2],
+            (2, _) => [0.95, 0.88, 0.2],
+            _ => [1.0, 1.0, 0.3],
+        });
+        let how = lcc_raw::highlight::Rebuild { headroom: 0.0, rim_hue: true };
+        let mut before = raw.clone();
+        model().rebuild_highlights(&mut before, how);
+        let mut after = raw.clone();
+        model().rebuild_highlights_near_clip(&mut after, None, how, &near());
+        let mut low = 0;
+        for ((r, b), a) in raw.data.iter().zip(&before.data).zip(&after.data) {
+            if r.iter().all(|&v| v < 0.338) {
+                low += 1;
+                assert!(same_bits(*a, *b), "{r:?}: {b:?} -> {a:?}");
+            }
+        }
+        assert_eq!(low, 48 * 64);
+        // warm light near the clip does move
+        assert_ne!(after.get(60, 10), before.get(60, 10));
+    }
+
+    #[test]
+    fn clipped_channels_read_values_and_the_mask() {
+        let img = Rgb32f::from_fn(3, 1, |x, _| [[0.5, 0.5, 0.5], [0.995, 0.995, 0.5], [0.5, 0.5, 0.5]][x]);
+        assert_eq!(CameraColourModel::clipped_channels(&img, None), vec![0, CLIPPED_R | CLIPPED_G, 0]);
+        assert_eq!(CameraColourModel::clipped_channels(&img, Some(&[0, 0, CLIPPED_G])), vec![0, CLIPPED_R | CLIPPED_G, CLIPPED_G]);
+        // a mask of the wrong length is ignored
+        assert_eq!(CameraColourModel::clipped_channels(&img, Some(&[1])), vec![0, CLIPPED_R | CLIPPED_G, 0]);
+    }
+}
+
 /// `rgb` (linear Rec.2020) as decoding leaves it for the stages after: negative channels kept, non-finite ones zero.
 /// Near black, negative channels are sensor noise through the colour matrix, and keeping them keeps the noise zero-mean
 /// until noise reduction and the output's gamut mapping (which moves a colour toward its luminance until it is in
@@ -545,8 +1059,11 @@ impl CameraColourModel<'_> {
 /// noise, so pushed shadows and dark frames came out magenta (a black frame pushed 4 EV rendered at sRGB (64, 28, 65)
 /// in its darkest 40%, (2, 4, 4) without the clamp). Moving each such colour toward its luminance instead still left
 /// it pink, at (34, 14, 22): any per-pixel rule that treats pixels by the sign of their noise biases the mean.
+///
+/// Each channel goes through `lcc_raster::finite_sample`, the one "finite, else bound" rule for float samples of a
+/// picture: NaN and −∞ are 0, +∞ is the largest finite half float (a blown highlight stays bright, never black).
 fn finite(rgb: [f32; 3]) -> [f32; 3] {
-    rgb.map(|v| if v.is_finite() { v } else { 0.0 })
+    rgb.map(lcc_raster::finite_sample)
 }
 
 /// The white-balanced camera RGB that `model` (white-balanced camera RGB → linear Rec.2020) renders
@@ -657,23 +1174,283 @@ pub fn white_scale_of(path: &str, options: LoadOptions) -> Option<f32> {
     film_inputs_of(path, options).and_then(|(w, _)| w)
 }
 
-/// [`white_scale_of`] and `SourceInfo::green_probe` of the file (one decode, remembered together).
-pub fn film_inputs_of(path: &str, options: LoadOptions) -> Option<(Option<f32>, Option<[f32; 3]>)> {
-    type Known = (Option<f32>, Option<[f32; 3]>);
-    static KNOWN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Option<Known>>>> = std::sync::OnceLock::new();
-    let stamp = std::fs::metadata(path)
-        .ok()
-        .map(|m| (m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs())))?;
-    let key = format!("{path}\u{1}{stamp:?}\u{1}{}\u{1}{}\u{1}{:?}", options.camera, options.camera_look, options.colour);
-    let known = KNOWN.get_or_init(Default::default);
-    if let Some(v) = known.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
-        return *v;
+/// [`white_scale_of`] and `SourceInfo::green_probe` of the file (one decode, remembered together): the answer of
+/// [`film_inputs_lookup`], with the three ways of having none (not a raw, does not decode, not read) all `None`. A caller
+/// that must tell them apart asks [`film_inputs_lookup`].
+pub fn film_inputs_of(path: &str, options: LoadOptions) -> Option<KnownFilm> {
+    film_inputs_lookup(path, options).known()
+}
+
+/// What one ask for a file's film inputs came to: the inputs, or which of three reasons there are none.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FilmLookup {
+    /// The file was read and is a raw: its white scale and green probe (each `None` where the decode did not set one).
+    Answer(KnownFilm),
+    /// The file was read and decoded and is not a raw: it has no colour model to ask about. That is an answer.
+    NotRaw,
+    /// The file was read and did not decode (the decoder's reason). Not necessarily for good: a decode also fails for
+    /// want of memory, which a later ask may have. Remembered for [`UNDECODABLE_RETRY`] only.
+    Undecodable(String),
+    /// The file could not be read (no stamp, an I/O error, an unplugged drive, not a regular file, over the size cap):
+    /// nothing is known about it, and nothing is remembered.
+    Unread,
+}
+
+impl FilmLookup {
+    /// The inputs, when there are some: the one place the three ways of having none (not a raw, does not decode, not
+    /// read) are taken together, by every caller that has nothing better to do with any of them than render without.
+    pub fn known(&self) -> Option<KnownFilm> {
+        match self {
+            FilmLookup::Answer(found) => Some(*found),
+            FilmLookup::NotRaw | FilmLookup::Undecodable(_) | FilmLookup::Unread => None,
+        }
     }
-    let bytes = std::fs::read(path).ok()?;
+
+    /// Whether this is the file's answer, as against a failure to get one: a raw's inputs, or that it has none to give
+    /// (a file that is not a raw never will). Not a file that did not decode or could not be read: that may have been
+    /// the machine's (no memory just then, a half-copied file, a drive not there yet), and a later ask may find the
+    /// inputs, so a picture made without them is not a picture to keep.
+    pub fn is_settled(&self) -> bool {
+        matches!(self, FilmLookup::Answer(_) | FilmLookup::NotRaw)
+    }
+}
+
+/// The film inputs of a file: the white scale and the green probe ([`lcc_pipeline::SourceInfo`]).
+pub type KnownFilm = (Option<f32>, Option<[f32; 3]>);
+
+/// The film inputs of the file at `path`, and which of the ways of having none it is ([`FilmLookup`]).
+///
+/// The file is read like any load ([`fs_load`]: a regular file only, under the memory gate, at most
+/// [`crate::bounded_read::MAX_MEDIA_BYTES`]). What is remembered, for the file as it was (size and modification time to
+/// the nanosecond) and the options that change the colour model:
+/// - its answer, and that it is not a raw, until the file's stamp changes. A rewrite has a new stamp wherever the
+///   filesystem keeps a modification time; on one that keeps none, or none before 1970, the stamp cannot tell two states
+///   of one size apart ([`stamp_tells_rewrites`]), so there the answer is believed for [`UNDECODABLE_RETRY`] only, as a
+///   failure is, and asked again after it;
+/// - that it does not decode, for [`UNDECODABLE_RETRY`] and no longer. Every render of a photo whose source is a smart
+///   preview asks, and an unchanged corrupt file would otherwise be read and fail again each time; but a decode fails
+///   for process-state reasons too (the allocator refusing, a half-copied file), so the failure is not for good: after
+///   the interval the file is decoded again. Each failure remembered is logged with the count of them so far.
+///
+/// A file that cannot be read is not remembered: it is asked again next time. A file whose stamp changed while it was
+/// read (replaced between the stat and the read) is answered but not remembered under the stamp it had before. The
+/// time a failure or an answer is remembered from is the time its lookup came back, not the time it was asked: a lookup
+/// that waited a minute for memory is not stale when it arrives.
+pub fn film_inputs_lookup(path: &str, options: LoadOptions) -> FilmLookup {
+    film_inputs_lookup_in(known_film(), path, options)
+}
+
+/// [`film_inputs_lookup`] against `memo`: the process's own is the only one outside a test, and a test's is what lets the
+/// memo's bound be driven past its cap without every other test's files in it. The cap is set here and nowhere else.
+fn film_inputs_lookup_in(memo: &FilmMemo, path: &str, options: LoadOptions) -> FilmLookup {
+    film_inputs_lookup_with(memo, path, options, crate::camera_profiles::cache_key(), std::time::Instant::now, || {})
+}
+
+/// [`film_inputs_lookup_in`] with the installed camera profiles' key (`profiles`), `clock` for the time and `after_stat`
+/// run once the file has been statted and before it is read (seams for a test: the profiles' key, which other tests
+/// move at any moment, a clock it moves by hand, and a file replaced in the window the memo's guard is for).
+fn film_inputs_lookup_with(
+    memo: &FilmMemo,
+    path: &str,
+    options: LoadOptions,
+    profiles: u64,
+    clock: impl Fn() -> std::time::Instant,
+    after_stat: impl FnOnce(),
+) -> FilmLookup {
+    let Some(stamp) = file_stamp(path) else { return FilmLookup::Unread };
+    after_stat();
+    let key = known_film_key(path, stamp, &options, profiles);
     let options = LoadOptions { path: Some(path.to_string()), ..options };
-    let scale = load_bytes_with(&bytes, 96, options).ok().filter(|(_, info)| info.raw).map(|(_, info)| (info.white_scale, info.green_probe));
-    known.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, scale);
-    scale
+    film_inputs_remembered(
+        memo,
+        MAX_KNOWN_FILM_INPUTS,
+        key,
+        stamp_tells_rewrites(&stamp),
+        clock,
+        || file_stamp(path) == Some(stamp),
+        || {
+            // (the outer error is the read's, the inner one the decode's)
+            match fs_load(path, 96, |bytes| Ok::<_, String>(load_bytes_with(&bytes, 96, options))) {
+                Err(_) => FilmLookup::Unread,
+                Ok(Err(why)) => FilmLookup::Undecodable(why),
+                // a decoded file that is not a raw has no colour model to ask about: that is an answer
+                Ok(Ok((_, info))) => match info.raw {
+                    true => FilmLookup::Answer((info.white_scale, info.green_probe)),
+                    false => FilmLookup::NotRaw,
+                },
+            }
+        },
+    )
+}
+
+/// How long a file that did not decode is taken to be undecodable before it is decoded again, and how long an answer is
+/// believed for a file whose stamp cannot tell its rewrites apart ([`stamp_tells_rewrites`]). Long enough that the
+/// renders of one photo (one per slider tick) do not each read and decode a corrupt file; short enough that a failure the
+/// machine caused (no memory just then) is not the photo's for the life of the process, and a same-size rewrite the stamp
+/// cannot see is seen.
+pub const UNDECODABLE_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What [`FilmMemo`] holds for one file: what the ask found (an answer, that it is not a raw, or that it did not decode:
+/// never that it could not be read), when, and whether the stamp it was made under can tell the file's rewrites apart.
+struct Remembered {
+    found: FilmLookup,
+    at: std::time::Instant,
+    tells_rewrites: bool,
+}
+
+impl Remembered {
+    /// For how long this is believed: a failure, and an answer the stamp cannot vouch for, for [`UNDECODABLE_RETRY`]; an
+    /// answer under a stamp that changes when the file does, until the key (the stamp) changes (`None`).
+    fn lasts(&self) -> Option<std::time::Duration> {
+        match (&self.found, self.tells_rewrites) {
+            (FilmLookup::Undecodable(_), _) | (_, false) => Some(UNDECODABLE_RETRY),
+            _ => None,
+        }
+    }
+
+    /// What was found, unless it has aged out at `now` (strictly inside the interval it is believed; at the interval the
+    /// file is asked again).
+    fn still_good_at(&self, now: std::time::Instant) -> Option<FilmLookup> {
+        match self.lasts() {
+            Some(lasts) if now.saturating_duration_since(self.at) >= lasts => None,
+            _ => Some(self.found.clone()),
+        }
+    }
+}
+
+/// What [`film_inputs_lookup`] remembers, by [`known_film_key`], and how many failures it has remembered.
+#[derive(Default)]
+struct FilmMemo {
+    entries: std::sync::Mutex<std::collections::HashMap<String, Remembered>>,
+    failures: std::sync::atomic::AtomicUsize,
+}
+
+impl FilmMemo {
+    fn entries(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Remembered>> {
+        self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    /// What the memo says of `key` at `now`: nothing if it holds no entry or what it holds has aged out.
+    fn recall(&self, key: &str, now: std::time::Instant) -> Option<FilmLookup> {
+        self.entries().get(key)?.still_good_at(now)
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries().len()
+    }
+    #[cfg(test)]
+    fn holds(&self, key: &str) -> bool {
+        self.entries().contains_key(key)
+    }
+    /// How many failures this memo has remembered (one per entry made, a retried failure that fails again counted again):
+    /// what the log line of each says is its number.
+    #[cfg(test)]
+    fn failures(&self) -> usize {
+        self.failures.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// The answer for `key` in `memo`, or what `look` finds. An answer (a raw's inputs, or that it is not a raw) and a file that
+/// did not decode are remembered ([`Remembered::lasts`]; a failure is logged and counted); a file that could not be read
+/// is not. They are remembered from the time `clock` gives when `look` has come back, not from the time of the ask: a
+/// lookup that waited for memory or decoded for longer than the interval must not arrive expired. `tells_rewrites`: the
+/// stamp `key` was made of changes when the file does ([`stamp_tells_rewrites`]). Nothing is remembered if `current`
+/// says the file is no longer as it was when `key` was made (it was replaced between the stat and the read: the answer
+/// is for contents the key does not name). The memo holds at most `cap` entries ([`remember_capped`]). `look` and
+/// `current` run without the memo locked.
+fn film_inputs_remembered(
+    memo: &FilmMemo,
+    cap: usize,
+    key: String,
+    tells_rewrites: bool,
+    clock: impl Fn() -> std::time::Instant,
+    current: impl FnOnce() -> bool,
+    look: impl FnOnce() -> FilmLookup,
+) -> FilmLookup {
+    if let Some(known) = memo.recall(&key, clock()) {
+        return known;
+    }
+    let found = look();
+    if matches!(found, FilmLookup::Unread) || !current() {
+        return found;
+    }
+    // (after the work, whatever it took)
+    let entry = Remembered { found: found.clone(), at: clock(), tells_rewrites };
+    if let FilmLookup::Undecodable(why) = &found {
+        let so_far = memo.failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed).saturating_add(1);
+        log::warn!(
+            "{}: does not decode ({why}); not decoded again for {} s (failure {so_far} remembered since the app started)",
+            key.split('\u{1}').next().unwrap_or_default(),
+            UNDECODABLE_RETRY.as_secs()
+        );
+    }
+    remember_capped(&mut memo.entries(), cap, key, entry);
+    found
+}
+
+/// How many files [`film_inputs_lookup`] remembers before it forgets them all and starts again: a library of tens of
+/// thousands of raws with base curves would otherwise grow the memo for the life of the process.
+const MAX_KNOWN_FILM_INPUTS: usize = 4096;
+
+/// What [`film_inputs_lookup`] remembers.
+fn known_film() -> &'static FilmMemo {
+    static KNOWN: std::sync::OnceLock<FilmMemo> = std::sync::OnceLock::new();
+    KNOWN.get_or_init(Default::default)
+}
+
+/// The key a [`film_inputs_lookup`] answer is remembered under: the file as it was (`stamp`: [`file_stamp`]), everything
+/// that changes the colour model it is decoded with ([`LoadOptions::colour_model_key`]) and the installed camera
+/// profiles (`profiles`: [`crate::camera_profiles::cache_key`]).
+fn known_film_key(path: &str, stamp: FileStamp, options: &LoadOptions, profiles: u64) -> String {
+    format!("{path}\u{1}{stamp:?}\u{1}{}\u{1}{profiles}", options.colour_model_key())
+}
+
+/// Insert into a memo that holds at most `cap` entries: a full one is emptied first (the entries are cheap to work out
+/// again; remembering the newest matters more than which old ones go).
+fn remember_capped<V>(map: &mut std::collections::HashMap<String, V>, cap: usize, key: String, value: V) {
+    if map.len() >= cap && !map.contains_key(&key) {
+        map.clear();
+    }
+    map.insert(key, value);
+}
+
+/// A file's size and its modification time in nanoseconds since 1970 (`None`: the filesystem gives none, or it is before 1970).
+pub(crate) type FileStamp = (u64, Option<u128>);
+
+/// The file's size and modification time to the nanosecond: what a memo of something worked out from the file's
+/// contents is keyed by (where the filesystem keeps nanoseconds, a rewrite of the same size within one second still
+/// changes it; a FAT-family one keeps two seconds, so it does not). `None`: the file can't be statted. The time is `None`
+/// where the filesystem gives none or it is before 1970, and that matches every state of the file at that size
+/// ([`stamp_tells_rewrites`] says so, for whoever must not believe such a stamp for long).
+fn file_stamp(path: impl AsRef<std::path::Path>) -> Option<FileStamp> {
+    let m = std::fs::metadata(path).ok()?;
+    let nanos = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
+    Some((m.len(), nanos))
+}
+
+/// Whether `stamp` changes when the file is rewritten at the same size: it holds a time. A stamp without one (the
+/// filesystem gives none, or it is before 1970) is the same for every state of the file at that size, so what is
+/// remembered under it must be asked again after a while ([`UNDECODABLE_RETRY`]) and cannot be believed for good (the memo of film
+/// inputs does that). The one definition of what a stamp can vouch for.
+fn stamp_tells_rewrites(stamp: &FileStamp) -> bool {
+    stamp.1.is_some()
+}
+
+/// Which version of the file at `path` this is, as the one number a cache key holds ([`file_stamp`] hashed): another
+/// number when the file is rewritten or replaced, the same one while it is not. 0 when the file can't be statted (never a
+/// version, so "no version known" and "a version" cannot be taken for each other). A file with no usable time
+/// ([`stamp_tells_rewrites`]) has the version of its size alone, and a rewrite at the same size is not another version: the
+/// limit of the stamp, which no key built on it can lift. What a picture made from a file that
+/// stands in for an original is kept under ([`crate::media::KeyTerms::stand_in_file`]): the same definition of "the same
+/// file" the film-input memo uses.
+pub(crate) fn file_version(path: impl AsRef<std::path::Path>) -> u64 {
+    let Some((len, nanos)) = file_stamp(path) else { return 0 };
+    let mut k = lcc_preview::Hasher128::new();
+    k.u64(len);
+    match nanos {
+        Some(n) => k.u64(1).u64(n as u64).u64((n >> 64) as u64),
+        None => k.u64(0),
+    };
+    k.finish().0 as u64 | 1
 }
 
 /// [`load_bytes`] taking the file's bytes: a raw file's bytes are freed as soon as it is decoded
@@ -978,7 +1755,7 @@ pub fn shot_of(raw: &lcc_raw::RawImage) -> crate::sensor_maps::Shot {
     for b in facts {
         h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
     }
-    crate::sensor_maps::Shot { fingerprint: h, captured, exposure: m.exposure_time, iso: m.iso, f_number: m.f_number.map(|f| f as f32) }
+    crate::sensor_maps::Shot { fingerprint: h, captured, exposure: m.exposure_time, iso: m.iso, f_number: m.f_number.and_then(finite_f32) }
 }
 
 /// Hot, dead and stuck pixels of a decoded raw, before anything reads its samples: look for them (at the learning
@@ -1138,7 +1915,7 @@ fn load_bytes_now(
         let t_decode = web_time::Instant::now();
         let decoded = match reduced {
             Some(r) => Ok(r),
-            None => crate::raw_decoder::decode(&bytes),
+            None => decode_raw_at(&bytes, options.process),
         };
         let mut raw = match decoded.map_err(|e| preview_reason(&bytes, e)) {
             Ok(r) => r,
@@ -1165,10 +1942,11 @@ fn load_bytes_now(
         // (its own look, tone curve and look table, only "As profile": under one of the app's looks its calibration only).
         // A profile without a tone curve of its own (most chart-made ones) keeps the tone the photo has without it,
         // fitted below with the file's own colour (`own_colour`), whichever look sits on top.
-        let own_colour = crate::camera_profiles::profile_for(&raw.color, &raw.metadata, &options.camera)
+        let own_colour = crate::camera_profiles::profile_for_at(&raw.color, &raw.metadata, &options.camera, options.process)
             .filter(|d| crate::camera_preview::keeps_photo_tone(d))
             .map(|_| raw.color.clone());
-        let dcp = crate::camera_profiles::apply_choice_with(&mut raw.color, &raw.metadata, &options.camera, options.camera_look).is_some();
+        let dcp =
+            crate::camera_profiles::apply_choice_with(&mut raw.color, &raw.metadata, &options.camera, options.camera_look, options.process).is_some();
         // Embedded lens corrections are applied by the pipeline ("Enable Profile Corrections"), not baked in
         // (removed before the camera look's binned sensor proxy too, which needs an empty `OpcodeList3`).
         let info = raw.info();
@@ -1220,19 +1998,30 @@ fn load_bytes_now(
         let t_colour = web_time::Instant::now();
         // the source's segmentation mattes (DNG semantic masks), read while the starting colour is fitted
         let (((xy, t, camera_look), kept_tone), mattes) = rayon::join(
+            // (the fit of the photo's process: V1 to V9 keep theirs, `camera_preview::FitGen`)
             || {
-                let removed = dng_lens_ops.map(|ops| std::mem::replace(&mut raw.opcodes.list3, ops));
-                // With the opcodes restored, the proxy already includes vignetting; do not apply it twice.
-                let embedded = if removed.is_some() { None } else { lens.as_ref() };
-                let kept_tone = own_colour.and_then(|own| {
-                    let mut trace = crate::camera_preview::StartTrace::default();
-                    crate::camera_preview::tone_without_profile(&mut raw, own, &bytes, lens_geometry.as_ref(), embedded, options.colour, &mut trace)
-                });
-                let colour = crate::camera_preview::starting_colour(&mut raw, &bytes, lens_geometry.as_ref(), embedded, options.colour, dcp);
-                if let Some(ops) = removed {
-                    raw.opcodes.list3 = ops;
-                }
-                (colour, kept_tone)
+                crate::camera_preview::with_fit_gen(crate::camera_preview::FitGen::of_process(options.process), || {
+                    let removed = dng_lens_ops.map(|ops| std::mem::replace(&mut raw.opcodes.list3, ops));
+                    // With the opcodes restored, the proxy already includes vignetting; do not apply it twice.
+                    let embedded = if removed.is_some() { None } else { lens.as_ref() };
+                    let kept_tone = own_colour.and_then(|own| {
+                        let mut trace = crate::camera_preview::StartTrace::default();
+                        crate::camera_preview::tone_without_profile(
+                            &mut raw,
+                            own,
+                            &bytes,
+                            lens_geometry.as_ref(),
+                            embedded,
+                            options.colour,
+                            &mut trace,
+                        )
+                    });
+                    let colour = crate::camera_preview::starting_colour(&mut raw, &bytes, lens_geometry.as_ref(), embedded, options.colour, dcp);
+                    if let Some(ops) = removed {
+                        raw.opcodes.list3 = ops;
+                    }
+                    (colour, kept_tone)
+                })
             },
             || dng_mattes(&bytes, &info),
         );
@@ -1252,10 +2041,14 @@ fn load_bytes_now(
         // (the binning or demosaic, the denoised twin and the sensor's noise read the mosaic; the kept tone's fit runs
         // beside them on its own copy of it)
         let t0 = web_time::Instant::now();
+        // (the demosaic below and the sensor-noise model's `Develop::Demosaic` after it both read this one choice)
+        let method = demosaic_method_for(max_edge, options.ahd_blend);
         let develop_mosaic = || -> Result<_, String> {
             let bin = if options.keep_binned { export_bin_factor(&raw, max_edge) } else { bin_factor(&raw, max_edge) };
             // (binned: block means, and which colours had a clipped sample in each block)
             let binned = match bin {
+                // process V17 (`rebuild_of`): the colour planes on the block centres, as a full-size render has them
+                Some(k) if options.highlight_headroom => raw.develop_binned_masked_aligned(k, HIGHLIGHT_CLIP).map_err(|e| e.to_string())?,
                 Some(k) => raw.develop_binned_masked(k, HIGHLIGHT_CLIP).map_err(|e| e.to_string())?,
                 None => None,
             };
@@ -1263,12 +2056,9 @@ fn load_bytes_now(
             let (img, clip_mask) = match binned {
                 Some((img, mask)) => (img, Some(mask)),
                 None => {
-                    let img = if max_edge <= 600 {
-                        raw.develop(lcc_raw::Method::Bilinear)
-                    } else if gpu_demosaic() {
-                        raw.develop_ahd_with(lcc_gpu::demosaic_ahd)
-                    } else {
-                        raw.develop(lcc_raw::Method::Ahd)
+                    let img = match method {
+                        lcc_raw::Method::Ahd if gpu_demosaic() => raw.develop_ahd_with(lcc_gpu::demosaic_ahd),
+                        m => raw.develop(m),
                     };
                     (img.map_err(|e| e.to_string())?, None)
                 }
@@ -1312,8 +2102,10 @@ fn load_bytes_now(
             let (own, copy) = (own_beside?, fit_copy.as_mut()?);
             let t = web_time::Instant::now();
             let mut trace = crate::camera_preview::StartTrace::default();
-            let tone =
-                crate::camera_preview::tone_without_profile(copy, own, &bytes, lens_geometry.as_ref(), lens.as_ref(), options.colour, &mut trace);
+            // (the photo's process's fit, as the starting colour beside it: `with_fit_gen` is per thread)
+            let tone = crate::camera_preview::with_fit_gen(crate::camera_preview::FitGen::of_process(options.process), || {
+                crate::camera_preview::tone_without_profile(copy, own, &bytes, lens_geometry.as_ref(), lens.as_ref(), options.colour, &mut trace)
+            });
             if lcc_pipeline::profiling() {
                 eprintln!("[profile] kept photo tone fitted beside the development in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
             }
@@ -1332,8 +2124,7 @@ fn load_bytes_now(
         let kept_tone = kept_tone.or(kept_beside);
         let develop = match clip_mask.as_ref() {
             Some(_) => lcc_pipeline::sensor_noise::Develop::Binned(factor),
-            None if max_edge <= 600 => lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Bilinear),
-            None => lcc_pipeline::sensor_noise::Develop::Demosaic(lcc_raw::Method::Ahd),
+            None => lcc_pipeline::sensor_noise::Develop::Demosaic(method),
         };
         // the samples aren't needed any more (the colour model below reads only the tags)
         let raw_float = matches!(raw.data, lcc_raw::RawData::F32(_));
@@ -1342,11 +2133,24 @@ fn load_bytes_now(
         let hue_sat = camera_look.as_ref().and_then(|p| p.hue_sat.as_ref()).and_then(crate::camera_preview::HueSat::new);
         // A DNG's own profile look (hue/saturation map, look table), DNG spec chapter 6.
         let tables = lcc_raw::profile::ProfileTables::new(&raw.color.profile, lcc_raw::color::illuminant_weight(&raw.color, xy));
+        // White balance re-evaluates the file's own colour model (when it has one and no file-local look matrix sits
+        // on top of it). A model's measured matrices never do: they only give the Kelvin scale its numbers, and the
+        // picture is adapted from the as-shot white as every fitted look is (so settings from before that scale
+        // existed render exactly as they did, `lcc_pipeline::local::legacy_white`).
+        // (a DNG's fitted tone leaves its colour model alone; a linear DNG's camera profile replaces it)
+        let own_model = raw.format == lcc_raw::RawFormat::Dng
+            && camera_look.as_ref().is_some_and(|l| l.hue_sat.is_none() && l.matrix == lcc_color::Mat3::IDENTITY);
+        let has_model = scale.own_matrix && !t.matrix_is_fallback && (camera_look.is_none() || own_model || dcp);
+        // Process V17: the tables wait for the white balance (DNG spec ch. 6 order), which the pipeline applies after
+        // re-balancing to the chosen white; only with the camera's own model (the white balance re-develops through
+        // it) and no fitted look's hue/saturation step after them
+        let defer = options.defer_tables && has_model && tables.is_some() && hue_sat.is_none();
+        let gain = 2f32.powf(t.baseline_exposure as f32);
         let colour = CameraColourModel {
             wb: t.wb,
             matrix: camera_look.as_ref().map(|p| p.matrix.mul(&t.matrix)).unwrap_or(t.matrix),
-            gain: 2f32.powf(t.baseline_exposure as f32),
-            tables: tables.as_ref(),
+            gain,
+            tables: if defer { None } else { tables.as_ref() },
             hue_sat: hue_sat.as_ref(),
         };
         // What a white-balanced neutral pixel at the sensor's white (1, 1, 1 after the multipliers) reads as luminance
@@ -1372,7 +2176,16 @@ fn load_bytes_now(
         let finish = |mut img: Rgb32f| {
             let mut stages = vec![("develop", t0.elapsed())];
             stages.push(("transform", t0.elapsed()));
-            colour.rebuild_highlights_with(&mut img, options.highlight, clip_mask.as_deref());
+            // process V17 (the Rebuild method): Lightroom Classic's colour near the clip, with the clipped highlights rebuilt to
+            // meet it; the photo's other methods (and every earlier process) are read by `rebuild_highlights_with`
+            let v17_rebuild = options.highlight_headroom && options.highlight == lcc_raw::highlight::Mode::Rebuild;
+            let near = v17_rebuild.then(|| NearClip::new(colour.wb, &colour.matrix)).flatten();
+            match (&near, &clip_mask) {
+                (Some(nc), mask) => colour.rebuild_highlights_near_clip(&mut img, mask.as_deref(), rebuild_of(&options), nc),
+                (None, Some(mask)) if v17_rebuild => colour.rebuild_highlights_masked(&mut img, mask, rebuild_of(&options)),
+                (None, None) if v17_rebuild => colour.rebuild_highlights(&mut img, rebuild_of(&options)),
+                _ => colour.rebuild_highlights_with(&mut img, options.highlight, clip_mask.as_deref()),
+            }
             stages.push(("highlights", t0.elapsed()));
             colour.apply(&mut img);
             stages.push(("colour", t0.elapsed()));
@@ -1437,18 +2250,42 @@ fn load_bytes_now(
         // on top of it). A model's measured matrices never do: they only give the Kelvin scale its numbers, and the
         // picture is adapted from the as-shot white as every fitted look is (so settings from before that scale
         // existed render exactly as they did, `lcc_pipeline::local::legacy_white`).
-        // (a DNG's fitted tone leaves its colour model alone; a linear DNG's camera profile replaces it)
-        let own_model = raw.format == lcc_raw::RawFormat::Dng
-            && camera_look.as_ref().is_some_and(|l| l.hue_sat.is_none() && l.matrix == lcc_color::Mat3::IDENTITY);
         // (one whose preview gave it its tone is on its own matrices already)
         let colorimetric = colorimetric || (linear_profiled && !own_model);
-        let camera_color = (scale.own_matrix && !t.matrix_is_fallback && (camera_look.is_none() || own_model || dcp)).then(|| {
-            let tags = lcc_raw::ColorData { profile: Default::default(), ..raw.color.clone() };
-            Arc::new(lcc_pipeline::CameraColor { tags, developed_for: xy })
+        let camera_color = has_model.then(|| {
+            // the tags without their profile look (applied while decoding), or with its tables when they wait for the
+            // white balance (the tone curve and gain table map have stages of their own: `camera_tone`, `local_tone`)
+            let profile = if defer {
+                lcc_raw::profile::ProfileLook {
+                    hue_sat_map: raw.color.profile.hue_sat_map.clone(),
+                    look_table: raw.color.profile.look_table.clone(),
+                    ..Default::default()
+                }
+            } else {
+                Default::default()
+            };
+            let tags = lcc_raw::ColorData { profile, ..raw.color.clone() };
+            Arc::new(lcc_pipeline::CameraColor { tags, developed_for: xy, deferred_tables_gain: defer.then_some(gain) })
         });
         // a fitted look's tone, else the tone a profile without a curve of its own keeps, else the file's (or profile's) curve
-        let camera_tone =
-            camera_look.as_ref().map(|p| p.tone).or(kept_tone).or_else(|| raw.color.profile.tone_curve.as_ref().and_then(dng_tone_curve));
+        // (the tone kept under a profile without a curve is marked: process 9 draws it in Lightroom's default look)
+        let camera_tone = camera_look
+            .as_ref()
+            .map(|p| p.tone)
+            .or(kept_tone.map(lcc_pipeline::tone::CameraTone::under_default_curve))
+            .or_else(|| raw.color.profile.tone_curve.as_ref().and_then(dng_tone_curve));
+        if lcc_pipeline::profiling() {
+            let from = if camera_look.is_some() {
+                "fitted look"
+            } else if kept_tone.is_some() {
+                "kept photo tone"
+            } else if camera_tone.is_some() {
+                "profile curve"
+            } else {
+                "none"
+            };
+            eprintln!("[profile] camera tone: {from}");
+        }
         let placement = source_placement(&raw, full_active, full_window);
         let local_tone = local_tone(&raw, lcc_raw::gaintable::SourcePlacement::new(placement.rect, placement.orientation));
         let (temp, tint) = scale.as_shot(xy);
@@ -1842,17 +2679,25 @@ fn fit_box(max_edge: usize) -> lcc_codecs::DecodeOptions {
 /// the whole file, which is what the decode of one can hold.
 pub fn fs_preview_loader() -> PreviewLoader {
     Arc::new(|path: &str, max_edge: usize| {
-        let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
         let gate = crate::memory::work_gate();
-        let _permit = if crate::memory::is_background() { gate.acquire(len.saturating_mul(2)) } else { gate.acquire_urgent(len.saturating_mul(2)) };
-        if let Some(image) = preview_window(path, max_edge)
-            .ok()
-            .flatten()
-            .and_then(|(header, window, read)| quick_image_srgb(&header, &window, read.adobe_rgb, max_edge))
-        {
-            return Some(image);
+        let _permit = gate_acquire(gate, gate_len(path).saturating_mul(2));
+        // why the quick path declined is worth knowing when a preview is slow or missing: the fall-through to the
+        // whole file is designed, so it is a debug line and not an error
+        match preview_window(path, max_edge) {
+            Ok(Some((header, window, read))) => match quick_image_srgb(&header, &window, read.adobe_rgb, max_edge) {
+                Some(image) => return Some(image),
+                None => log::debug!("{path}: the quick preview did not decode; reading the whole file"),
+            },
+            Ok(None) => log::debug!("{path}: no preview the header points at; reading the whole file"),
+            Err(e) => log::debug!("quick preview: {e}; reading the whole file"),
         }
-        embedded_preview_srgb(&crate::bounded_read::read_bounded(std::path::Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES).ok()?, max_edge)
+        match crate::bounded_read::read_bounded(std::path::Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES) {
+            Ok(bytes) => embedded_preview_srgb(&bytes, max_edge),
+            Err(e) => {
+                log::debug!("{path}: {e}");
+                None
+            }
+        }
     })
 }
 
@@ -1899,8 +2744,8 @@ impl PreviewRead {
 pub fn preview_window(path: &str, max_edge: usize) -> Result<Option<(Vec<u8>, Vec<u8>, PreviewRead)>, String> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut file = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
-    let total = file.metadata().map_err(|e| format!("{path}: {e}"))?.len();
+    // a plain file only: a FIFO named `x.RAF` would wait for a writer, a device would never end
+    let (mut file, total) = lcc_readcap::open_read(std::path::Path::new(path), lcc_readcap::Follow::Links).map_err(|e| format!("{path}: {e}"))?;
     let mut prefix = read_prefix(&mut file, path, total)?;
 
     // What the header itself declares, before the container reader is asked: it clamps a slice to
@@ -1911,7 +2756,10 @@ pub fn preview_window(path: &str, max_edge: usize) -> Result<Option<(Vec<u8>, Ve
     if let Some(extent) = raf_preview_extent(&prefix)
         && extent > prefix.len() as u64
     {
-        prefix = read_prefix_at(&mut file, path, extent.min(total))?;
+        // a header that declares a preview past the cap lies (or is no preview): the whole-file path, itself bounded,
+        // takes it from here rather than allocating what the header asks for
+        let Some(want) = raf_prefix_len(extent, total) else { return Ok(None) };
+        prefix = read_prefix_at(&mut file, path, want, total)?;
     }
     let Some(range) = lcc_raw::bounded_preview(&prefix) else {
         // The header carries no pointer this path reads — a Canon CR3's boxes, a TIFF raw whose
@@ -1990,8 +2838,10 @@ fn planned_preview(file: &mut std::fs::File, path: &str, total: u64, max_edge: u
         return Ok(None);
     }
     let Ok(len) = usize::try_from(total) else { return Ok(None) };
+    #[cfg(test)]
+    tests::ASKED.with(|r| r.borrow_mut().push(("plan buffer", len as u64)));
     let mut buf = vec![0u8; len];
-    let header = read_prefix_at(file, path, PLAN_PREFIX.min(total))?;
+    let header = read_prefix_at(file, path, PLAN_PREFIX.min(total), total)?;
     let Some(head) = buf.get_mut(..header.len()) else { return Ok(None) };
     head.copy_from_slice(&header);
     let mut loaded = lcc_raw::sparse::Ranges::new();
@@ -2058,17 +2908,35 @@ fn planned_preview(file: &mut std::fs::File, path: &str, total: u64, max_edge: u
 /// which is what every format [`lcc_raw::bounded_preview`] covers keeps its pointer in.
 fn read_prefix(file: &mut std::fs::File, path: &str, total: u64) -> Result<Vec<u8>, String> {
     let len = lcc_raw::PREVIEW_PREFIX.min(usize::try_from(total).unwrap_or(usize::MAX));
-    read_prefix_at(file, path, len as u64)
+    read_prefix_at(file, path, len as u64, total)
 }
 
-/// The file's first `len` bytes, read from the start.
-fn read_prefix_at(file: &mut std::fs::File, path: &str, len: u64) -> Result<Vec<u8>, String> {
+/// The file's first `len` bytes, read from the start. `total` is the file's size: a `len` past it is refused, so what
+/// is allocated never exceeds the file the caller already holds a permit for.
+fn read_prefix_at(file: &mut std::fs::File, path: &str, len: u64, total: u64) -> Result<Vec<u8>, String> {
     use std::io::{Read, Seek, SeekFrom};
+    if len > total {
+        return Err(format!("{path}: asked for {len} bytes of a {total}-byte file"));
+    }
     let len = usize::try_from(len).map_err(|_| format!("{path}: file too large"))?;
+    #[cfg(test)]
+    tests::ASKED.with(|r| r.borrow_mut().push(("prefix", len as u64)));
     let mut prefix = vec![0u8; len];
     file.seek(SeekFrom::Start(0)).map_err(|e| format!("{path}: {e}"))?;
     file.read_exact(&mut prefix).map_err(|e| format!("{path}: {e}"))?;
     Ok(prefix)
+}
+
+/// The most a RAF header's declared preview extent may make [`preview_window`] read and hold: the metadata crate's own
+/// reader caps the same JPEG at 64 MiB (`meta/fuji.rs` `MAX_JPEG`), and a real RAF preview is a few megabytes.
+const MAX_RAF_PREVIEW_EXTENT: u64 = 64 << 20;
+
+/// How many bytes to read for a RAF whose header declares a preview ending at `extent`, in a file of `total` bytes: the
+/// extent clamped to the file (a preview at the file's end may be padded past it), or `None` past
+/// [`MAX_RAF_PREVIEW_EXTENT`].
+fn raf_prefix_len(extent: u64, total: u64) -> Option<u64> {
+    let want = extent.min(total);
+    (want <= MAX_RAF_PREVIEW_EXTENT).then_some(want)
 }
 
 /// The end of a Fuji RAF's preview block, from the two big-endian u32s every RAF header carries at
@@ -2103,19 +2971,30 @@ fn quick_image_srgb(header: &[u8], window: &[u8], adobe_rgb: bool, max_edge: usi
 }
 
 /// The filesystem-backed [`PairLoader`]: the file is read and decoded once, and developed as usual and from the photo's
-/// denoised picture. It holds two pictures at once, so it counts for more at the memory gate than a plain load.
+/// denoised picture. It holds two pictures at once, so it counts for more at the memory gate than a plain load
+/// ([`pair_weight`]); otherwise it loads as [`fs_load`] does.
 pub fn fs_pair_loader() -> PairLoader {
-    Arc::new(|path: &str, max_edge: usize, spec: &DenoiseSpec, options: LoadOptions| {
-        let len = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
-        let weight = len * if max_edge <= crate::media::SourceLevel::Thumb.max_edge() { 4 } else { 10 };
-        let gate = crate::memory::work_gate();
-        let _permit = if crate::memory::is_background() { gate.acquire(weight) } else { gate.acquire_urgent(weight) };
-        let bytes = crate::bounded_read::read_bounded(std::path::Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES)
-            .map_err(|e| format!("{path}: {e}"))?;
-        let r = load_vec_pair(bytes, max_edge, spec, options.at(path));
-        crate::memory::release();
-        r
+    pair_loader_on(crate::memory::work_gate(), load_vec_pair)
+}
+
+/// [`fs_pair_loader`] at `gate` with `decode` for the decode (the process-wide gate and [`load_vec_pair`] for the loader
+/// the session uses; a test passes a gate of its own and a decode that reports what the gate holds while it runs).
+fn pair_loader_on(
+    gate: &'static crate::memory::WorkGate,
+    decode: impl Fn(Vec<u8>, usize, &DenoiseSpec, LoadOptions) -> Result<(Rgb32f, Option<Rgb32f>, SourceInfo), String> + Send + Sync + 'static,
+) -> PairLoader {
+    Arc::new(move |path: &str, max_edge: usize, spec: &DenoiseSpec, options: LoadOptions| {
+        fs_load_on(gate, path, max_edge, pair_weight, |bytes| decode(bytes, max_edge, spec, options.at(path)))
     })
+}
+
+/// What a [`fs_pair_loader`] decode counts at the memory gate: two pictures are held at once, so the file's size
+/// times 4 (a thumbnail) or 10 (anything larger), the figure this loader always used, and never less than a plain load
+/// of the same file ([`load_weight`], which sees the pixels the header declares: a small, well-compressed file of a
+/// huge image must not count as small).
+fn pair_weight(bytes: &[u8], max_edge: usize) -> usize {
+    let per_byte = if max_edge <= crate::media::SourceLevel::Thumb.max_edge() { 4 } else { 10 };
+    load_weight(bytes, max_edge).max(bytes.len().saturating_mul(per_byte))
 }
 
 /// Filesystem-backed hooks (native). On the web the host installs bytes-based hooks instead.
@@ -2129,40 +3008,48 @@ pub fn fs_hooks() -> (FileLoader, FileProbe) {
     let loader: FileLoader = Arc::new(|path: &str, max_edge: usize, options: LoadOptions| {
         fs_load(path, max_edge, |bytes| load_vec_with(bytes, max_edge, options.at(path)))
     });
-    let probe: FileProbe = Arc::new(|path: &str| {
-        // a file still being copied in is left for a later scan (issue #123): its name or an open
-        // writer says so before anything is read, its own header (below) after
-        if lcc_catalog::incoming::still_being_written(std::path::Path::new(path)) {
-            return Err(format!("{path}: {}", lcc_catalog::incoming::STILL_BEING_WRITTEN));
-        }
-        // a clip is streamed (hash) and its headers read in place: never all of it in memory
-        if crate::import::is_video_name(path) {
-            let mut info = probe_video_file(std::path::Path::new(path))?;
-            info.file_modified = file_modified(path);
-            return Ok(info);
-        }
-        let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
-        // (as an I/O scheduler job: the wait ends when the job is abandoned, or when memory held by
-        // abandoned reads means this file can never fit)
-        let _permit = crate::memory::work_gate().acquire_for_job(len).map_err(|e| format!("{path}: {e}"))?;
-        let bytes = crate::bounded_read::read_bounded(std::path::Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES)
-            .map_err(|e| format!("{path}: {e}"))?;
-        // (a short file that hasn't changed for a while is corrupt: the decode below reports it)
-        if lcc_catalog::incoming::declared_end_past(&bytes, bytes.len() as u64)
-            && lcc_catalog::incoming::recently_modified(std::path::Path::new(path))
-        {
-            return Err(format!("{path}: {}", lcc_catalog::incoming::STILL_BEING_WRITTEN));
-        }
-        // pure CPU: the scheduler doesn't count it as the volume's silence (the metadata calls
-        // before and after are I/O and stay outside)
-        let mut info = {
-            let _computing = crate::memory::computing();
-            probe_bytes(path, &bytes)?
-        };
-        info.file_modified = file_modified(path);
-        Ok(info)
-    });
+    let probe: FileProbe = Arc::new(|path: &str| probe_file(path, || {}));
     (loader, probe)
+}
+
+/// The file probe of [`fs_hooks`]: the file at `path` read, hashed and described. `after_stamp` runs once the file's
+/// modification time has been taken and before anything is read (a seam for a test to rewrite the file in that window).
+///
+/// The modification time is taken BEFORE the read: a file rewritten in place at the same size while it is being read
+/// or hashed then carries the older time, and [`probe_still_valid`] sees it as changed at the next scan. Taken after,
+/// the new time would stamp the old bytes and the stale probe would be reused.
+fn probe_file(path: &str, after_stamp: impl FnOnce()) -> Result<ProbeInfo, String> {
+    let stamp = file_modified(path);
+    after_stamp();
+    // a file still being copied in is left for a later scan (issue #123): its name or an open
+    // writer says so before anything is read, its own header (below) after
+    if lcc_catalog::incoming::still_being_written(std::path::Path::new(path)) {
+        return Err(format!("{path}: {}", lcc_catalog::incoming::STILL_BEING_WRITTEN));
+    }
+    // a clip is streamed (hash) and its headers read in place: never all of it in memory
+    if crate::import::is_video_name(path) {
+        let mut info = probe_video_file(std::path::Path::new(path))?;
+        info.file_modified = stamp;
+        return Ok(info);
+    }
+    let len = gate_len(path);
+    // (as an I/O scheduler job: the wait ends when the job is abandoned, or when memory held by
+    // abandoned reads means this file can never fit)
+    let _permit = crate::memory::work_gate().acquire_for_job(len).map_err(|e| format!("{path}: {e}"))?;
+    let bytes =
+        crate::bounded_read::read_bounded(std::path::Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))?;
+    // (a short file that hasn't changed for a while is corrupt: the decode below reports it)
+    if lcc_catalog::incoming::declared_end_past(&bytes, bytes.len() as u64) && lcc_catalog::incoming::recently_modified(std::path::Path::new(path)) {
+        return Err(format!("{path}: {}", lcc_catalog::incoming::STILL_BEING_WRITTEN));
+    }
+    // pure CPU: the scheduler doesn't count it as the volume's silence (the metadata calls
+    // before and after are I/O and stay outside)
+    let mut info = {
+        let _computing = crate::memory::computing();
+        probe_bytes(path, &bytes)?
+    };
+    info.file_modified = stamp;
+    Ok(info)
 }
 
 /// The filesystem [`ReducedLoader`]: [`load_vec_reduced`] of the file, gated like [`fs_hooks`]' loader.
@@ -2215,24 +3102,55 @@ pub(crate) fn load_weight(bytes: &[u8], max_edge: usize) -> usize {
     len.saturating_add(decode).max(floor)
 }
 
+/// The size the memory gate counts for the file at `path` before it is read: its length (a length past `usize` counts
+/// as `usize::MAX`, so the gate holds everything else back for it). A file that can't be statted counts nothing:
+/// the read that follows fails for the same reason before it holds a byte, so there is nothing to count. Every loader
+/// here counts a file this way, so a failed stat never weighs differently from one loader to the next.
+fn gate_len(path: &str) -> usize {
+    std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0)
+}
+
+/// Hold `bytes` at the [`crate::memory::work_gate`]: background work (grid thumbnails, neighbour prefetch) waits its
+/// turn, an interactive load is counted and never waits ([`fs_hooks`] explains).
+fn gate_acquire(gate: &crate::memory::WorkGate, bytes: usize) -> crate::memory::Permit<'_> {
+    if crate::memory::is_background() { gate.acquire(bytes) } else { gate.acquire_urgent(bytes) }
+}
+
 /// Read `path` and `load` it, waiting on [`crate::memory::work_gate`] as [`fs_hooks`] explains.
 ///
 /// The file is read under a permit for its size; the decode then holds one for [`load_weight`], which the header
 /// can tell (#1476). Between the two the file's bytes are not counted for a moment: holding the first permit while
 /// waiting for the second could wait on itself.
 fn fs_load<T>(path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<T, String>) -> Result<T, String> {
-    let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
+    fs_load_at(crate::memory::work_gate(), path, max_edge, load)
+}
+
+/// [`fs_load`] at `gate`: the plain loader's weight rule ([`load_weight`]) at a gate of the caller's (a test's own).
+fn fs_load_at<T>(gate: &crate::memory::WorkGate, path: &str, max_edge: usize, load: impl FnOnce(Vec<u8>) -> Result<T, String>) -> Result<T, String> {
+    fs_load_on(gate, path, max_edge, load_weight, load)
+}
+
+/// [`fs_load`] with the rule for what the decode counts at the gate: `weight` of the file's bytes and `max_edge`, at `gate`
+/// (the process-wide one for every loader; a test passes its own, which no other test's loads count against). This is the
+/// one place the permit protocol is written (the size permit for the read, the weighed one for the decode, the release
+/// after it), whichever decode and weight a loader brings ([`load_weight`], [`pair_weight`]).
+fn fs_load_on<T>(
+    gate: &crate::memory::WorkGate,
+    path: &str,
+    max_edge: usize,
+    weight: impl FnOnce(&[u8], usize) -> usize,
+    load: impl FnOnce(Vec<u8>) -> Result<T, String>,
+) -> Result<T, String> {
+    let len = gate_len(path);
     // the photo on screen loads first (#1355)
     crate::memory::yield_to_foreground(crate::memory::FOREGROUND_YIELD_MAX);
-    let gate = crate::memory::work_gate();
-    let acquire = |bytes: usize| if crate::memory::is_background() { gate.acquire(bytes) } else { gate.acquire_urgent(bytes) };
-    let reading = acquire(len);
+    let reading = gate_acquire(gate, len);
     let bytes = lcc_pipeline::meter::time("file read", || {
         crate::bounded_read::read_bounded(std::path::Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES).map_err(|e| format!("{path}: {e}"))
     })?;
-    let weight = load_weight(&bytes, max_edge);
+    let weight = weight(&bytes, max_edge);
     drop(reading);
-    let _permit = acquire(weight);
+    let _permit = gate_acquire(gate, weight);
     let r = load(bytes);
     // the file, the samples and the intermediate images are gone: give their pages back
     lcc_pipeline::meter::time("memory release", crate::memory::release);
@@ -2291,8 +3209,6 @@ impl crate::Session {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    /// A raw cut short (still being copied) and a temporary name are refused by the file probe as
-    /// still being written (issue #123), which the scans and imports skip.
     /// Make and Model are kept separately for exports; the label drops a repeated maker (upstream #1618).
     #[test]
     fn imported_camera_keeps_make_and_model() {
@@ -2304,6 +3220,8 @@ pub(crate) mod tests {
         assert_eq!(super::meta_of(&m).0.camera, "Sony A7 IV");
     }
 
+    /// A raw cut short (still being copied) and a temporary name are refused by the file probe as
+    /// still being written (issue #123), which the scans and imports skip.
     #[test]
     fn files_still_being_copied_are_left_for_a_later_scan() {
         let dir = std::env::temp_dir().join(format!("copy-skip-{}", std::process::id()));
@@ -2338,9 +3256,6 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Keywords from a file keep their hierarchy: the paths of `lr:hierarchicalSubject`, not the
-    /// flat names of `dc:subject` that the app's exports (and Lightroom Classic) write besides
-    /// them; an exported `travel|Italy|Rome` comes back as itself.
     #[test]
     fn a_lens_without_a_name_is_shown_by_its_range() {
         // a Nikon DSLR raw: no LensModel, the range from the maker note
@@ -2383,6 +3298,9 @@ pub(crate) mod tests {
         assert_eq!(meta.maker_lens, None);
     }
 
+    /// Keywords from a file keep their hierarchy: the paths of `lr:hierarchicalSubject`, not the
+    /// flat names of `dc:subject` that the app's exports (and Lightroom Classic) write besides
+    /// them; an exported `travel|Italy|Rome` comes back as itself.
     #[test]
     fn imported_keywords_keep_their_hierarchy() {
         let m = lcc_meta::Metadata {
@@ -2921,9 +3839,6 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Issue #367: probes read headers, not pixels, and report what the decode-based probe did:
-    /// oriented dimensions (EXIF orientation 6 swaps them), metadata, the error for a truncated
-    /// file or one that isn't an image.
     /// The memory gate counts a well-compressed image by its pixels, not its file size (#1476); a JPEG decoded at a
     /// DCT scale counts less, and junk counts its size.
     #[test]
@@ -2945,6 +3860,9 @@ pub(crate) mod tests {
         assert_eq!(load_weight(&png[..png.len() / 2], usize::MAX), png.len() / 2 * 6);
     }
 
+    /// Issue #367: probes read headers, not pixels, and report what the decode-based probe did:
+    /// oriented dimensions (EXIF orientation 6 swaps them), metadata, the error for a truncated
+    /// file or one that isn't an image.
     #[test]
     fn image_probe_reads_headers_like_the_decode_did() {
         let (w, h) = (300u32, 200u32);
@@ -3573,7 +4491,52 @@ pub(crate) mod tests {
     #[test]
     fn decoding_keeps_negative_channels_and_zeroes_non_finite_ones() {
         assert_eq!(finite([0.6, 0.05, -0.04]), [0.6, 0.05, -0.04]);
-        assert_eq!(finite([f32::NAN, -0.1, f32::INFINITY]), [0.0, -0.1, 0.0]);
+        // +infinity is the brightest a picture can hold (a blown highlight stays bright), NaN and -infinity are 0
+        assert_eq!(finite([f32::NAN, -0.1, f32::INFINITY]), [0.0, -0.1, lcc_raster::HALF_MAX]);
+        assert_eq!(finite([f32::NEG_INFINITY, f32::INFINITY, 0.0]), [0.0, lcc_raster::HALF_MAX, 0.0]);
+    }
+
+    /// The colour model's finite rule is the shared one (`lcc_raster::finite_sample`), for every kind of value it can
+    /// meet; and a decode's blown highlight (a channel the colour matrix sends to +infinity) is not turned black.
+    #[test]
+    fn colour_model_finite_rule_is_the_shared_one() {
+        for v in [0.0, -0.0, 0.25, -0.1, 1.0, 65504.0, 1e30, f32::MAX, f32::MIN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let got = finite([v, 0.5, v]);
+            let want = lcc_raster::finite_sample(v);
+            assert_eq!(got[0].to_bits(), want.to_bits(), "{v}");
+            assert_eq!(got[2].to_bits(), want.to_bits(), "{v}");
+            assert_eq!(got[1], 0.5);
+        }
+        // (an all-positive matrix: a +infinite channel reaches every output channel as +infinity, a blown highlight)
+        let matrix = lcc_color::Mat3([[0.6, 0.3, 0.1], [0.2, 0.7, 0.1], [0.1, 0.2, 0.7]]);
+        let colour = CameraColourModel { wb: [1.0; 3], matrix, gain: 1.0, tables: None, hue_sat: None };
+        let mut img = Rgb32f::from_fn(2, 1, |x, _| if x == 0 { [f32::INFINITY, 0.5, 0.5] } else { [f32::NAN, 0.5, 0.5] });
+        colour.apply(&mut img);
+        assert_eq!(img.data[0], [lcc_raster::HALF_MAX; 3], "a blown highlight stays the brightest value");
+        assert_eq!(img.data[1], [0.0; 3], "NaN is black");
+    }
+
+    /// Bilinear at and below 600 px, AHD above: pinned at, below and above the boundary, and for the degenerate edges.
+    #[test]
+    fn demosaic_method_follows_the_thumbnail_boundary() {
+        for (edge, method) in [
+            (0, lcc_raw::Method::Bilinear),
+            (599, lcc_raw::Method::Bilinear),
+            (600, lcc_raw::Method::Bilinear),
+            (601, lcc_raw::Method::Ahd),
+            (usize::MAX, lcc_raw::Method::Ahd),
+        ] {
+            assert_eq!(demosaic_method_for(edge, false), method, "max_edge {edge}");
+        }
+        // process V17's blend: the same boundary, and only above it
+        for (edge, method) in [
+            (0, lcc_raw::Method::Bilinear),
+            (600, lcc_raw::Method::Bilinear),
+            (601, lcc_raw::Method::AhdBlend),
+            (usize::MAX, lcc_raw::Method::AhdBlend),
+        ] {
+            assert_eq!(demosaic_method_for(edge, true), method, "blend, max_edge {edge}");
+        }
     }
 
     /// Dark sensor noise through a saturating camera matrix (a NIKON D780 profile's) averages to a neutral colour: the
@@ -3651,7 +4614,7 @@ pub(crate) mod tests {
             assert!(out.iter().all(|v| (v - out[1]).abs() <= 1e-3 * out[1]), "{w:?} renders {out:?}");
             let colour = CameraColourModel { wb: [2.5, 1.0, 1.6], matrix: model, gain: 1.0, tables: None, hue_sat: None };
             let mut img = Rgb32f::filled(4, 4, [1.0; 3]);
-            colour.rebuild_highlights(&mut img);
+            colour.rebuild_highlights(&mut img, Default::default());
             colour.apply(&mut img);
             assert!(img.data.iter().flatten().all(|v| v.is_finite()), "{:?}", img.get(0, 0));
         }
@@ -3677,7 +4640,7 @@ pub(crate) mod tests {
                 [0.3 / wb[0], 0.3, 0.3 / wb[2]]
             }
         });
-        colour.rebuild_highlights(&mut img);
+        colour.rebuild_highlights(&mut img, Default::default());
         colour.apply(&mut img);
         let info = SourceInfo { raw: true, ..Default::default() };
         let mut issue = lcc_develop::DevelopSettings::default();
@@ -3708,7 +4671,7 @@ pub(crate) mod tests {
         let y = (rows.start + rows.end) / 2;
         let first = (0..w).find(|&x| sensor.get(x, y)[1] >= HIGHLIGHT_CLIP).unwrap();
         let mut img = sensor.clone();
-        colour.rebuild_highlights(&mut img);
+        colour.rebuild_highlights(&mut img, Default::default());
         colour.apply(&mut img);
         let mut s = lcc_develop::DevelopSettings::default();
         s.light.exposure = -2.0;
@@ -3772,7 +4735,7 @@ pub(crate) mod tests {
         let y = top + strip + band / 2;
         let at = (0..w).find(|&x| sensor.get(x, y)[0] >= HIGHLIGHT_CLIP).unwrap();
         let mut img = sensor.clone();
-        colour.rebuild_highlights(&mut img);
+        colour.rebuild_highlights(&mut img, Default::default());
         colour.apply(&mut img);
         let mut s = lcc_develop::DevelopSettings::default();
         s.light.exposure = -2.0;
@@ -4071,7 +5034,9 @@ pub(crate) mod tests {
         let (_, plain_info) = load_bytes(&plain, 64).unwrap();
         assert!(info.local_tone.is_some() && plain_info.local_tone.is_none());
         let req = RenderRequest::fit(64, 64);
-        let mut s = lcc_develop::DevelopSettings::default();
+        // (process V8: V17 lifts bright tones under a negative Exposure, `negev_lift`, which would bend the plain
+        // render's columns this test compares)
+        let mut s = lcc_develop::DevelopSettings { process: lcc_develop::Process::V8.version(), ..Default::default() };
         // (darker, so that ×4 never reaches white)
         s.light.exposure = -3.0;
         let off = render(&img, &info, &s, &req).image;
@@ -4756,5 +5721,1623 @@ pub(crate) mod tests {
         assert!(at_100 > 0.01, "the fixture develops to a visible level: {at_100}");
         let ratio = at_50 / at_100;
         assert!((ratio - 0.5).abs() < 0.01, "ISO 50 / ISO 100 = {ratio}");
+    }
+
+    // ---- bounded reads, gate weights and memo hygiene of the loaders (MF-READCAPS) ----
+
+    thread_local! {
+        /// What [`preview_window`] allocated on this thread, by kind ("prefix": a [`read_prefix_at`] read, "plan buffer":
+        /// the planner's buffer of the file's length) and length, in order: the test seam of its bounded reads.
+        pub(super) static ASKED: std::cell::RefCell<Vec<(&'static str, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// What `f` allocated, as [`ASKED`] says.
+    fn asked_during<T>(f: impl FnOnce() -> T) -> (T, Vec<(&'static str, u64)>) {
+        ASKED.with(|r| r.borrow_mut().clear());
+        let out = f();
+        (out, ASKED.with(|r| r.take()))
+    }
+
+    /// What `f` made [`read_prefix_at`] read, by length, in order.
+    fn prefix_reads_during<T>(f: impl FnOnce() -> T) -> (T, Vec<u64>) {
+        let (out, asked) = asked_during(f);
+        (out, asked.into_iter().filter(|(kind, _)| *kind == "prefix").map(|(_, len)| len).collect())
+    }
+
+    /// Run `f` on another thread and fail if it does not finish: a FIFO opened the plain way waits for a writer for ever.
+    fn within_5s<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_else(|_| panic!("{what} must not hang"))
+    }
+
+    #[cfg(unix)]
+    fn fifo_named(dir: &lcc_testkit::TempDir, name: &str) -> String {
+        let fifo = dir.path().join(name);
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        fifo.to_string_lossy().into_owned()
+    }
+
+    /// A FIFO, a directory and a missing file named like a raw are refused (not opened, not waited for, not read) by the
+    /// file-reading entry points of the loaders: the film inputs and the quick preview.
+    #[cfg(unix)]
+    #[test]
+    fn the_loaders_read_plain_files_only() {
+        let dir = lcc_testkit::TempDir::new("lc-files-plain-only");
+        let (nef, raf) = (fifo_named(&dir, "x.NEF"), fifo_named(&dir, "x.RAF"));
+        let (n, o) = (nef.clone(), LoadOptions::default());
+        assert_eq!(within_5s("the film inputs of a FIFO", move || film_inputs_of(&n, o)), None);
+        let r = within_5s("the preview of a FIFO", move || preview_window(&raf, 512));
+        assert!(r.is_err(), "{r:?}");
+        let fs_preview = fs_preview_loader();
+        assert!(within_5s("the preview loader on a FIFO", move || fs_preview(&nef, 512)).is_none());
+        let subdir = dir.path().join("d.RAF");
+        std::fs::create_dir(&subdir).unwrap();
+        let sub = subdir.to_string_lossy().into_owned();
+        assert_eq!(film_inputs_of(&sub, LoadOptions::default()), None);
+        assert!(preview_window(&sub, 512).is_err());
+        assert!(preview_window(&dir.path().join("missing.RAF").to_string_lossy(), 512).is_err());
+    }
+
+    /// A RAF whose header declares a preview ending at `extent`, in a sparse file of `total` bytes.
+    fn raf_declaring(dir: &lcc_testkit::TempDir, name: &str, total: u64, extent: u64) -> String {
+        use std::io::Write;
+        let mut head = vec![0u8; 160];
+        head[..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+        head[84..88].copy_from_slice(&160u32.to_be_bytes());
+        head[88..92].copy_from_slice(&u32::try_from(extent - 160).unwrap().to_be_bytes());
+        let path = dir.path().join(name);
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&head).unwrap();
+        f.set_len(total).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// A RAF header declaring a preview far past anything real costs no allocation: `preview_window` asks for the header's
+    /// prefix and nothing more (the whole-file fallback's cue is `Ok(None)`), where a preview within the cap is read to
+    /// its declared end, clamped to the file; and what a preview may declare stops at the cap, with the boundary on the
+    /// cap's side.
+    #[test]
+    fn a_lying_raf_extent_is_not_allocated() {
+        let dir = lcc_testkit::TempDir::new("lc-files-raf-extent");
+        let header = lcc_raw::PREVIEW_PREFIX as u64;
+        let (total, lie) = (100u64 << 20, 80u64 << 20);
+        // the answer alone cannot tell: the unbounded read of 80 MiB of zeros also ends in `Ok(None)`. What was asked for can.
+        let (read, reads) = prefix_reads_during(|| preview_window(&raf_declaring(&dir, "lie.raf", total, lie), 512));
+        assert!(matches!(read, Ok(None)), "{read:?}");
+        assert_eq!(reads, [header], "only the header's prefix is read for an extent past the cap, not the {lie} it declares");
+        // one byte past the cap, in a file that holds it
+        let (_, reads) = prefix_reads_during(|| preview_window(&raf_declaring(&dir, "past.raf", total, MAX_RAF_PREVIEW_EXTENT + 1), 512));
+        assert_eq!(reads, [header], "an extent one byte past the cap is not read");
+        // within the cap the prefix is grown to the declared end (the header route is live: the same wiring reads what it may) ...
+        let (_, reads) = prefix_reads_during(|| preview_window(&raf_declaring(&dir, "ok.raf", 2 << 20, 1 << 20), 512));
+        assert_eq!(reads.get(..2), Some(&[header, 1 << 20][..]), "the declared extent is read: {reads:?}");
+        // ... and clamped to the file when the preview is padded past its end
+        let (_, reads) = prefix_reads_during(|| preview_window(&raf_declaring(&dir, "padded.raf", 1 << 20, 3 << 20), 512));
+        assert_eq!(reads.get(..2), Some(&[header, 1 << 20][..]), "an extent past a small file is clamped to the file: {reads:?}");
+        // the cap: at it the extent is read, one past it is not; the file's own size still clamps a preview padded past its end
+        assert_eq!(raf_prefix_len(MAX_RAF_PREVIEW_EXTENT, total), Some(MAX_RAF_PREVIEW_EXTENT));
+        assert_eq!(raf_prefix_len(MAX_RAF_PREVIEW_EXTENT + 1, total), None);
+        assert_eq!(raf_prefix_len(MAX_RAF_PREVIEW_EXTENT + 1, 1000), Some(1000));
+        assert_eq!(raf_prefix_len(MAX_RAF_PREVIEW_EXTENT + 1, MAX_RAF_PREVIEW_EXTENT), Some(MAX_RAF_PREVIEW_EXTENT), "a file of exactly the cap");
+        assert_eq!(raf_prefix_len(u64::MAX, u64::MAX), None);
+        assert_eq!(raf_prefix_len(0, 0), Some(0));
+    }
+
+    /// A prefix longer than the file is refused rather than allocated.
+    #[test]
+    fn a_prefix_is_never_longer_than_the_file() {
+        let dir = lcc_testkit::TempDir::new("lc-files-prefix");
+        let path = dir.path().join("a.bin");
+        std::fs::write(&path, [1u8; 10]).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let p = path.to_string_lossy();
+        assert_eq!(read_prefix_at(&mut file, &p, 10, 10).unwrap(), vec![1u8; 10]);
+        assert_eq!(read_prefix_at(&mut file, &p, 0, 10).unwrap(), Vec::<u8>::new());
+        assert!(read_prefix_at(&mut file, &p, 11, 10).is_err());
+        assert!(read_prefix_at(&mut file, &p, u64::MAX, 10).is_err());
+    }
+
+    /// The plain loader and the pair loader share one read-weigh-decode protocol ([`fs_load_on`]), differing in the
+    /// weight rule and the decode they bring: the rule sees the bytes just read and the edge asked for, and the decode
+    /// then gets those same bytes. A file that cannot be read is neither weighed nor decoded (nothing to count), and the
+    /// decode's error comes back as it is.
+    #[test]
+    fn the_loaders_read_then_weigh_then_decode_the_same_bytes() {
+        let dir = lcc_testkit::TempDir::new("lc-files-one-protocol");
+        let path = dir.path().join("a.bin");
+        std::fs::write(&path, [9u8; 1000]).unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let steps = std::cell::RefCell::new(Vec::<String>::new());
+        let weigh = |bytes: &[u8], edge: usize| {
+            steps.borrow_mut().push(format!("weigh {} bytes at {edge}", bytes.len()));
+            7
+        };
+        let decode = |bytes: Vec<u8>| {
+            steps.borrow_mut().push(format!("decode {} bytes, first {}", bytes.len(), bytes[0]));
+            Ok::<_, String>(bytes.len())
+        };
+        assert_eq!(fs_load_on(crate::memory::work_gate(), &p, 200, weigh, decode), Ok(1000));
+        assert_eq!(*steps.borrow(), ["weigh 1000 bytes at 200", "decode 1000 bytes, first 9"]);
+        // the plain loader's decode gets the same bytes through the same path
+        assert_eq!(fs_load(&p, 200, |bytes| Ok::<_, String>(bytes.len())), Ok(1000));
+        // no such file: an error naming it, neither weighed nor decoded
+        steps.borrow_mut().clear();
+        let missing = dir.path().join("missing.bin").to_string_lossy().into_owned();
+        let e = fs_load_on(crate::memory::work_gate(), &missing, 200, weigh, decode).unwrap_err();
+        assert!(e.contains("missing.bin"), "{e}");
+        assert!(steps.borrow().is_empty(), "{:?}", steps.borrow());
+        // the decode's error is the result
+        let failed = fs_load_on(crate::memory::work_gate(), &p, 200, weigh, |_| Err::<usize, _>("does not decode".to_string()));
+        assert_eq!(failed, Err("does not decode".to_string()));
+    }
+
+    /// The memory gate counts a pair load as two pictures: never less than the file times 4 (a thumbnail) or 10, and
+    /// never less than a plain load of the same pixels; the thumbnail edge itself is a thumbnail.
+    #[test]
+    fn a_pair_load_weighs_the_pixels_and_the_file() {
+        let (w, h) = (1600u32, 1200u32);
+        let flat = vec![90u8; (w * h * 3) as usize];
+        let png = lcc_codecs::encode_png(&EncodeImage::new(w, h, 3, Samples::U8(&flat)), &EncodeMeta::default()).unwrap();
+        assert!(png.len() * 10 < (w * h) as usize, "the fixture is small for its pixels");
+        assert!(pair_weight(&png, usize::MAX) >= (w * h) as usize * 15, "pixels, not file size");
+        // a file the header can't describe counts its size times the pair factor, and the factor changes just past the thumbnail edge
+        let junk = vec![7u8; 1000];
+        let edge = crate::media::SourceLevel::Thumb.max_edge();
+        assert_eq!(pair_weight(&junk, edge), 4000);
+        assert_eq!(pair_weight(&junk, edge + 1), 10_000);
+        assert_eq!(pair_weight(&junk, 0), 4000);
+        assert_eq!(pair_weight(&[], usize::MAX), 0);
+        assert!(pair_weight(&junk, usize::MAX) >= load_weight(&junk, usize::MAX));
+    }
+
+    /// What a loader counts for a file before it reads it: its length, and nothing for a file that cannot be statted (the
+    /// read that follows fails before it holds a byte). (A length past `usize` counts as `usize::MAX`: a 32-bit rule the
+    /// 64-bit hosts cannot make a file for.)
+    #[test]
+    fn a_file_counts_at_the_gate_as_its_length_and_one_that_cannot_be_statted_as_nothing() {
+        let dir = lcc_testkit::TempDir::new("lc-files-gate-len");
+        let path = dir.path().join("a.bin");
+        std::fs::write(&path, vec![5u8; 1234]).unwrap();
+        assert_eq!(gate_len(&path.to_string_lossy()), 1234);
+        std::fs::write(&path, []).unwrap();
+        assert_eq!(gate_len(&path.to_string_lossy()), 0, "an empty file counts nothing, as one that is not there");
+        assert_eq!(gate_len(&dir.path().join("missing.bin").to_string_lossy()), 0);
+        assert_eq!(gate_len(""), 0);
+    }
+
+    /// Interactive work is counted at the gate and never waits for room (it is the photo the user is looking at); background
+    /// work (grid thumbnails, prefetch) waits its turn, and is let in when the room is there.
+    #[test]
+    fn interactive_work_is_counted_at_the_gate_and_background_work_waits_for_room() {
+        use crate::memory::WorkGate;
+        let gate = Arc::new(WorkGate::new(100));
+        let held = gate.acquire(80);
+        // not background: the gate is over its limit with this request, and it is counted all the same
+        let g = gate.clone();
+        let counted = within_5s("an interactive acquire", move || {
+            let _permit = gate_acquire(&g, 500);
+            (g.usage().0, g.waits().0)
+        });
+        assert_eq!(counted, (580, 0), "counted beside what is held, and it did not wait");
+        assert_eq!(gate.usage().0, 80, "and given back");
+        // background: waits until what is held is gone
+        let (g, (tx, rx)) = (gate.clone(), std::sync::mpsc::channel());
+        let worker = std::thread::spawn(move || {
+            crate::memory::in_background(|| {
+                let _permit = gate_acquire(&g, 50);
+                tx.send(g.usage().0).unwrap();
+            });
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(rx.try_recv().is_err(), "a background acquire that does not fit waits");
+        assert_eq!(gate.usage().0, 80, "and holds nothing while it does");
+        drop(held);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(30)), Ok(50), "it goes in once the room is there");
+        worker.join().unwrap();
+        assert_eq!(gate.usage().0, 0);
+    }
+
+    /// A load holds one permit at a time: the file's length while it is read, then (the first one given back, so the second
+    /// can never wait on it) the weight of the decode, whichever rule weighs. Nothing is held once it is over, whether the
+    /// decode succeeded, failed, or the file could not be read.
+    #[test]
+    fn a_load_reads_under_the_file_length_and_decodes_under_the_weight_one_permit_at_a_time() {
+        use crate::memory::WorkGate;
+        let dir = lcc_testkit::TempDir::new("lc-files-permits");
+        let path = dir.path().join("a.bin");
+        std::fs::write(&path, vec![9u8; 1000]).unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let gate = WorkGate::new(1 << 30);
+        for (what, rule) in [("the plain rule", load_weight as fn(&[u8], usize) -> usize), ("the pair rule", pair_weight)] {
+            let held = std::cell::RefCell::new(Vec::<(&str, usize)>::new());
+            let at = |step: &'static str| held.borrow_mut().push((step, gate.usage().0));
+            let weight = |bytes: &[u8], edge: usize| {
+                at("weighing");
+                rule(bytes, edge)
+            };
+            let r = fs_load_on(&gate, &p, 1000, weight, |bytes| {
+                at("decoding");
+                Ok::<_, String>(bytes.len())
+            });
+            assert_eq!(r, Ok(1000), "{what}");
+            let weighed = rule(&[9u8; 1000], 1000);
+            assert!(weighed > 1000, "{what}: the fixture is one the rule counts for more than its length ({weighed})");
+            assert_eq!(*held.borrow(), [("weighing", 1000), ("decoding", weighed)], "{what}: read under the length, decoded under the weight alone");
+            assert_eq!(gate.usage().0, 0, "{what}: nothing is held after");
+            // a decode that fails, and a file that is not there, leave nothing held either
+            assert!(fs_load_on(&gate, &p, 1000, rule, |_| Err::<(), _>("no".to_string())).is_err());
+            assert_eq!(gate.usage().0, 0, "{what}: after a failed decode");
+            assert!(fs_load_on(&gate, &dir.path().join("missing").to_string_lossy(), 1000, rule, |_| Ok::<_, String>(())).is_err());
+            assert_eq!(gate.usage().0, 0, "{what}: after a file that could not be read");
+        }
+        // the plain loader counts the weight of the plain rule at the process gate: whatever else holds it, this decode is counted
+        // for at least that much (a loader weighing less would be seen)
+        let big = dir.path().join("big.bin");
+        std::fs::write(&big, vec![9u8; 1 << 20]).unwrap();
+        let bp = big.to_string_lossy().into_owned();
+        let weight = load_weight(&vec![9u8; 1 << 20], 1000);
+        let held = fs_load(&bp, 1000, |_| Ok::<_, String>(crate::memory::work_gate().usage().0)).unwrap();
+        assert!(held >= weight, "the plain loader's decode counts for {weight} at the gate, not {held}");
+    }
+
+    /// The two loaders ask the gate for their own weights (R34): the plain one for [`load_weight`] and the pair loader for
+    /// [`pair_weight`] (more: it holds two pictures), each exactly, alone (the read's permit given back before the decode's
+    /// is taken), and each gives it all back. The file is one the two rules count differently, so a loader that weighed with
+    /// the other's rule is seen. The pair loader's gate and decode are this test's own ([`pair_loader_on`], which
+    /// [`fs_pair_loader`] is made of at the process's gate); the decode reports what the gate holds while it runs.
+    #[test]
+    fn each_loader_asks_the_gate_for_its_own_weight_and_gives_it_back() {
+        use crate::memory::WorkGate;
+        let dir = lcc_testkit::TempDir::new("lc-files-loader-weights");
+        let path = dir.path().join("a.bin");
+        let bytes = vec![9u8; 1000];
+        std::fs::write(&path, &bytes).unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let edge = 1000;
+        let (plain, pair) = (load_weight(&bytes, edge), pair_weight(&bytes, edge));
+        assert!(plain > bytes.len() && pair > plain, "the fixture is one the rules count differently: {plain} and {pair}");
+
+        // the plain loader, at a gate of the test's own
+        let gate = WorkGate::new(1 << 30);
+        let held = fs_load_at(&gate, &p, edge, |_| Ok::<_, String>(gate.usage().0)).unwrap();
+        assert_eq!(held, plain, "the plain loader's decode is counted for its own weight, alone");
+        assert_eq!(gate.usage().0, 0, "and given back");
+
+        // the pair loader, through the one `fs_pair_loader` is made of
+        static GATE: std::sync::OnceLock<WorkGate> = std::sync::OnceLock::new();
+        let gate = GATE.get_or_init(|| WorkGate::new(1 << 30));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let record = seen.clone();
+        let loader = pair_loader_on(gate, move |_, _, _, _| {
+            record.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(gate.usage().0);
+            Err("stops here".to_string())
+        });
+        let r = loader(&p, edge, &DenoiseSpec::default(), LoadOptions::default());
+        assert_eq!(r.err().as_deref(), Some("stops here"), "the decode is the one the loader was given");
+        assert_eq!(
+            *seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            [pair],
+            "the pair loader's decode is counted for its own weight, alone"
+        );
+        assert_eq!(gate.usage().0, 0, "and given back, a failed decode too");
+    }
+
+    /// The loaders the session installs are the ones that wait at the process's memory gate and decode for real (R-A46): the
+    /// test above drives the seam (`pair_loader_on`, `fs_load_at`) with a gate and a decode of its own, which a change to
+    /// the one line each loader is made of (another gate, a stub decode) would leave passing. Here the real loaders are
+    /// asked, for a real picture, as background work, while the whole of the process's gate is held: each waits (it does
+    /// not finish while the memory is held) and, the memory given back, decodes the picture (8 by 8). A loader that took
+    /// its permit at another gate finishes at once and fails the first half; a stub decode fails the second.
+    #[test]
+    fn the_loaders_the_session_installs_wait_at_the_process_gate_and_decode_for_real() {
+        type Load = Box<dyn FnOnce() -> Result<(usize, usize), String> + Send>;
+        let dir = lcc_testkit::TempDir::new("lc-files-loader-wiring");
+        let png = lcc_codecs::encode_png(&EncodeImage::new(8, 8, 3, Samples::U8(&[90u8; 8 * 8 * 3])), &EncodeMeta::default()).unwrap();
+        let path = dir.path().join("a.png");
+        std::fs::write(&path, &png).unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let (plain, _probe) = fs_hooks();
+        let pair = fs_pair_loader();
+        let (for_plain, for_pair) = (p.clone(), p);
+        let loads: [(&str, Load); 2] = [
+            ("the plain loader", Box::new(move || plain(&for_plain, 64, LoadOptions::default()).map(|(img, _)| (img.width, img.height)))),
+            (
+                "the pair loader",
+                Box::new(move || pair(&for_pair, 64, &DenoiseSpec::default(), LoadOptions::default()).map(|(img, ..)| (img.width, img.height))),
+            ),
+        ];
+        for (what, load) in loads {
+            let gate = crate::memory::work_gate();
+            let held = gate.acquire_urgent(gate.usage().1);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let _ = tx.send(crate::memory::in_background(load));
+            });
+            let early = rx.recv_timeout(std::time::Duration::from_millis(300));
+            drop(held);
+            assert!(early.is_err(), "{what} finished while the whole process gate was held: {early:?}");
+            let late = rx.recv_timeout(std::time::Duration::from_secs(60));
+            assert_eq!(late, Ok(Ok((8, 8))), "{what}: with the memory given back it decodes the picture");
+            assert!(worker.join().is_ok());
+        }
+    }
+
+    /// The film-input memo is keyed by what changes the colour model (the decoders and the installed profiles, not only
+    /// the camera choice) and by the file's modification time to the nanosecond, and is emptied at its cap.
+    #[test]
+    fn the_film_input_memo_is_keyed_by_the_decode_and_bounded() {
+        let base = LoadOptions::default();
+        let stamp = (10u64, Some(1_000_000_001u128));
+        let key = |o: &LoadOptions, profiles: u64, stamp| known_film_key("/a/b.dng", stamp, o, profiles);
+        let k = key(&base, 1, stamp);
+        assert_eq!(k, key(&base.clone(), 1, stamp), "the same decode is the same key");
+        assert_ne!(k, key(&LoadOptions { decoders: base.decoders ^ 1, ..base.clone() }, 1, stamp), "decoders");
+        assert_ne!(k, key(&base, 2, stamp), "installed profiles");
+        assert_ne!(k, key(&LoadOptions { camera: "dcp:x".into(), ..base.clone() }, 1, stamp), "camera");
+        assert_ne!(k, key(&base, 1, (10, Some(1_000_000_002))), "a rewrite within the same second");
+        assert_ne!(k, key(&base, 1, (11, Some(1_000_000_001))), "size");
+
+        let mut memo = std::collections::HashMap::new();
+        for i in 0..7 {
+            remember_capped(&mut memo, 3, format!("k{i}"), i);
+            assert!(memo.len() <= 3, "{} entries after {i}", memo.len());
+        }
+        // the newest is kept, and re-remembering a held key does not empty the memo
+        assert_eq!(memo.get("k6"), Some(&6));
+        let before = memo.len();
+        remember_capped(&mut memo, 3, "k6".into(), 60);
+        assert_eq!((memo.len(), memo.get("k6")), (before, Some(&60)));
+    }
+
+    /// A lookup that counts how often it is made, and says `what`.
+    fn counted(looks: &std::cell::Cell<u32>, what: FilmLookup) -> impl FnOnce() -> FilmLookup + '_ {
+        move || {
+            looks.set(looks.get() + 1);
+            what
+        }
+    }
+
+    /// The raw whose inputs the memo tests ask about.
+    fn a_raw() -> FilmLookup {
+        FilmLookup::Answer((Some(1.5), Some([0.1, 0.2, 0.3])))
+    }
+
+    fn corrupt() -> FilmLookup {
+        FilmLookup::Undecodable("truncated".into())
+    }
+
+    /// The film-input memo remembers an answer, including that the file is not a raw, until the file changes (the key
+    /// does); a file that does not decode is remembered too, but only for an interval (see the next tests); a file that
+    /// could not be read is never remembered (an I/O error or an unplugged drive says nothing about the file): that is
+    /// asked again. It stays within its cap whichever it holds. Time is the test's own (`now`), a memo its own.
+    #[test]
+    fn the_film_input_memo_remembers_answers_and_not_unread_files() {
+        let memo = FilmMemo::default();
+        let looks = std::cell::Cell::new(0u32);
+        let now = std::time::Instant::now();
+        // (`late`: any time after the interval: an answer does not age)
+        let late = now + 1000 * UNDECODABLE_RETRY;
+        let ask = |key: &str, at: std::time::Instant, what: FilmLookup| {
+            film_inputs_remembered(&memo, 8, key.to_string(), true, || at, || true, counted(&looks, what))
+        };
+        // an answer, asked again with a lookup that would say something else, and long after
+        assert_eq!(ask("raw", now, a_raw()), a_raw());
+        assert_eq!(ask("raw", now, FilmLookup::Unread), a_raw(), "remembered");
+        assert_eq!(ask("raw", late, FilmLookup::Unread), a_raw(), "an answer does not age");
+        assert_eq!(looks.get(), 1);
+        // a file that is not a raw is an answer too, and is not the same as one that does not decode
+        assert_eq!(ask("jpeg", now, FilmLookup::NotRaw), FilmLookup::NotRaw);
+        assert_eq!(ask("jpeg", late, a_raw()), FilmLookup::NotRaw, "remembered for good");
+        assert_eq!(looks.get(), 2);
+        // a file that could not be read is looked at every time, and gives its answer once it can be read
+        assert_eq!(ask("offline", now, FilmLookup::Unread), FilmLookup::Unread);
+        assert_eq!(ask("offline", now, FilmLookup::Unread), FilmLookup::Unread);
+        assert_eq!(looks.get(), 4, "an unread file is asked again");
+        assert!(!memo.holds("offline"));
+        assert_eq!(ask("offline", now, a_raw()), a_raw());
+        assert_eq!(ask("offline", now, FilmLookup::Unread), a_raw(), "now remembered");
+        assert_eq!(looks.get(), 5);
+        // the cap holds for failures too
+        for i in 0..10 {
+            ask(&format!("bad{i}"), now, corrupt());
+            assert!(memo.len() <= 8, "{} entries after {i}", memo.len());
+        }
+    }
+
+    /// A file that does not decode is remembered for [`UNDECODABLE_RETRY`] and no longer: inside the interval it is not
+    /// read again (a corrupt file is not decoded at every slider tick), at the interval and after it it is decoded again,
+    /// and what that finds replaces the failure (R04: a failure the machine caused, such as the allocator refusing, does
+    /// not stay the photo's for the life of the process). Pinned at, below and above the interval.
+    #[test]
+    fn a_file_that_does_not_decode_is_asked_again_after_the_interval_and_not_within_it() {
+        let memo = FilmMemo::default();
+        let looks = std::cell::Cell::new(0u32);
+        let t0 = std::time::Instant::now();
+        let ask =
+            |at: std::time::Instant, what: FilmLookup| film_inputs_remembered(&memo, 8, "k".into(), true, || at, || true, counted(&looks, what));
+        let refused = || FilmLookup::Undecodable("not enough memory to develop this raw".into());
+        assert_eq!(ask(t0, refused()), refused());
+        assert_eq!(looks.get(), 1);
+        // inside the interval, to the last nanosecond: remembered, with the reason, and the lookup is not run
+        let just_inside = t0 + UNDECODABLE_RETRY - std::time::Duration::from_nanos(1);
+        for at in [t0, t0 + UNDECODABLE_RETRY / 2, just_inside] {
+            assert_eq!(ask(at, a_raw()), refused(), "within the interval the failure stands");
+        }
+        assert_eq!(looks.get(), 1, "the file was not decoded again within the interval");
+        // at the interval: asked again, and the machine can do it now
+        assert_eq!(ask(t0 + UNDECODABLE_RETRY, a_raw()), a_raw());
+        assert_eq!(looks.get(), 2, "at the interval the file is decoded again");
+        // and that answer is kept for good, as any answer is
+        assert_eq!(ask(t0 + 100 * UNDECODABLE_RETRY, FilmLookup::Unread), a_raw());
+        assert_eq!(looks.get(), 2);
+    }
+
+    /// A transient failure and a deterministic one differ by what the next ask finds, and the interval is what lets that
+    /// show (R46): the first is a failure once and an answer after; the second fails every time it is asked, once an
+    /// interval, and is not asked in between.
+    #[test]
+    fn a_transient_failure_clears_and_a_deterministic_one_is_retried_once_an_interval() {
+        let (transient, lasting) = (FilmMemo::default(), FilmMemo::default());
+        let looks = std::cell::Cell::new(0u32);
+        let t0 = std::time::Instant::now();
+        let ask = |memo: &FilmMemo, at: std::time::Instant, what: FilmLookup| {
+            film_inputs_remembered(memo, 8, "k".into(), true, || at, || true, counted(&looks, what))
+        };
+        let oom = || FilmLookup::Undecodable("not enough memory".into());
+        // the transient one: refused, then (after the interval) develops
+        assert_eq!(ask(&transient, t0, oom()), oom());
+        assert_eq!(ask(&transient, t0 + UNDECODABLE_RETRY, a_raw()), a_raw(), "the refusal was the machine's: the photo has its inputs");
+        // the deterministic one: refused at every ask the interval allows, and only those
+        let mut asked = 0;
+        for tick in 0..10u32 {
+            let at = t0 + UNDECODABLE_RETRY * tick / 2;
+            let before = looks.get();
+            assert_eq!(ask(&lasting, at, corrupt()), corrupt());
+            asked += looks.get() - before;
+        }
+        // ten asks, at every half interval, make five decodes (t = 0, 1, 2, 3, 4 intervals)
+        assert_eq!(asked, 5, "a corrupt file is decoded once an interval, not at every ask");
+        assert_eq!(lasting.failures(), 5, "and each is a failure remembered");
+        assert_eq!(transient.failures(), 1);
+    }
+
+    /// A file replaced between the stat that made the key and the read is answered, but not remembered under the stamp it
+    /// had before (the answer is for other contents than the key names); one still as it was is remembered.
+    #[test]
+    fn a_file_that_changed_while_it_was_read_is_not_remembered_under_its_old_stamp() {
+        let memo = FilmMemo::default();
+        let now = std::time::Instant::now();
+        for (what, answer) in [("raw", a_raw()), ("not a raw", FilmLookup::NotRaw), ("corrupt", corrupt())] {
+            let key = format!("replaced {what}");
+            assert_eq!(film_inputs_remembered(&memo, 8, key.clone(), true, || now, || false, || answer.clone()), answer, "{what}: still answered");
+            assert!(!memo.holds(&key), "{what}: not remembered under the old stamp");
+            let key = format!("untouched {what}");
+            assert_eq!(film_inputs_remembered(&memo, 8, key.clone(), true, || now, || true, || answer.clone()), answer);
+            assert!(memo.holds(&key), "{what}: remembered when the file is as it was");
+        }
+        assert_eq!(memo.failures(), 1, "only the failure that was remembered is counted");
+    }
+
+    /// Each failure remembered is counted once (and logged with it), and nothing else is: not a hit on the entry, not an
+    /// answer, not a file that could not be read.
+    #[test]
+    fn each_remembered_failure_is_counted_once() {
+        let memo = FilmMemo::default();
+        let t0 = std::time::Instant::now();
+        let ask = |key: &str, at: std::time::Instant, what: FilmLookup| film_inputs_remembered(&memo, 8, key.into(), true, || at, || true, || what);
+        assert_eq!(memo.failures(), 0);
+        ask("a", t0, a_raw());
+        ask("b", t0, FilmLookup::NotRaw);
+        ask("c", t0, FilmLookup::Unread);
+        assert_eq!(memo.failures(), 0, "answers and unread files are not failures");
+        ask("d", t0, corrupt());
+        assert_eq!(memo.failures(), 1);
+        ask("d", t0 + UNDECODABLE_RETRY / 2, a_raw());
+        assert_eq!(memo.failures(), 1, "asking again inside the interval is a hit, not a new failure");
+        ask("e", t0, corrupt());
+        assert_eq!(memo.failures(), 2);
+        ask("d", t0 + UNDECODABLE_RETRY, corrupt());
+        assert_eq!(memo.failures(), 3, "a failure that is retried and fails again is remembered again");
+    }
+
+    /// A file that cannot be read is not a file that does not decode, and the process's memo does not remember it (R35):
+    /// a directory and a missing file are `Unread` through the real lookup, asked again every time, and nothing is
+    /// recorded under their key. (A mutant that took a refused read for a failed decode would remember both.)
+    #[test]
+    fn a_path_that_cannot_be_read_is_unread_and_not_remembered() {
+        let dir = lcc_testkit::TempDir::new("lc-files-film-unread");
+        let options = LoadOptions::default();
+        let subdir = dir.path().join("d.dng");
+        std::fs::create_dir(&subdir).unwrap();
+        let sub = subdir.to_string_lossy().into_owned();
+        let missing = dir.path().join("missing.dng").to_string_lossy().into_owned();
+        let key = |p: &str| file_stamp(p).map(|stamp| known_film_key(p, stamp, &options, crate::camera_profiles::cache_key()));
+        for _ in 0..2 {
+            assert_eq!(film_inputs_lookup(&sub, options.clone()), FilmLookup::Unread, "a directory");
+            assert_eq!(film_inputs_lookup(&missing, options.clone()), FilmLookup::Unread, "a file that is not there");
+            assert_eq!(film_inputs_of(&sub, options.clone()), None);
+        }
+        let key = key(&sub).expect("a directory can be statted");
+        assert!(!known_film().holds(&key), "a refused read is not remembered");
+        assert_eq!(file_stamp(&missing), None, "a file that is not there has no stamp, so no key");
+    }
+
+    /// What is remembered is remembered from when the lookup came back, not from when it was asked (R-A11): a lookup that
+    /// waited a long time for memory, or decoded for longer than the interval, is as fresh when it arrives as any other.
+    /// The clock is the test's: the lookup moves it by two intervals and the failure it brings is believed for one from
+    /// there, at an ask of the same moment. (An answer under a stamp that cannot tell rewrites apart ages the same way.)
+    #[test]
+    fn what_is_remembered_is_remembered_from_when_the_lookup_came_back() {
+        let t0 = std::time::Instant::now();
+        for (what, tells_rewrites, found) in [("a failure", true, corrupt()), ("an answer the stamp cannot vouch for", false, a_raw())] {
+            let memo = FilmMemo::default();
+            let now = std::cell::Cell::new(t0);
+            let looks = std::cell::Cell::new(0u32);
+            let slow = || {
+                looks.set(looks.get() + 1);
+                now.set(now.get() + 2 * UNDECODABLE_RETRY);
+                found.clone()
+            };
+            let clock = || now.get();
+            assert_eq!(film_inputs_remembered(&memo, 8, "k".into(), tells_rewrites, clock, || true, slow), found, "{what}");
+            // asked again at the moment it came back: believed, not looked at again
+            assert_eq!(film_inputs_remembered(&memo, 8, "k".into(), tells_rewrites, clock, || true, slow), found, "{what}");
+            assert_eq!(looks.get(), 1, "{what}: a lookup that took two intervals is not expired when it arrives");
+            // and an interval after it came back it is asked again
+            now.set(now.get() + UNDECODABLE_RETRY);
+            film_inputs_remembered(&memo, 8, "k".into(), tells_rewrites, clock, || true, slow);
+            assert_eq!(looks.get(), 2, "{what}: an interval after it came back");
+        }
+    }
+
+    /// The interval a failure is believed for is a minute, said in seconds and not in the constant's own terms: just
+    /// inside it (to the nanosecond) the file is not read again, at it and after it is, and a failure from a moment ago is
+    /// believed (so a retry window of a second would not pass). The same at, below and above for what the stamp cannot vouch for.
+    #[test]
+    fn a_failure_is_believed_for_a_minute() {
+        let second = std::time::Duration::from_secs(1);
+        let t0 = std::time::Instant::now();
+        for (what, tells_rewrites, found) in [("a failure", true, corrupt()), ("an answer without a stamp", false, a_raw())] {
+            let memo = FilmMemo::default();
+            let looks = std::cell::Cell::new(0u32);
+            let ask =
+                |at: std::time::Instant| film_inputs_remembered(&memo, 8, "k".into(), tells_rewrites, || at, || true, counted(&looks, found.clone()));
+            ask(t0);
+            for believed in [t0, t0 + second, t0 + 30 * second, t0 + 60 * second - std::time::Duration::from_nanos(1)] {
+                ask(believed);
+                assert_eq!(looks.get(), 1, "{what}: believed at {:?}", believed.duration_since(t0));
+            }
+            ask(t0 + 60 * second);
+            assert_eq!(looks.get(), 2, "{what}: asked again at a minute");
+            ask(t0 + 60 * second + 61 * second);
+            assert_eq!(looks.get(), 3, "{what}: and after");
+        }
+        // an answer under a stamp that tells rewrites apart is not asked again at any time
+        let memo = FilmMemo::default();
+        let looks = std::cell::Cell::new(0u32);
+        for secs in [0u64, 59, 60, 61, 3600, 86_400 * 365] {
+            let at = t0 + std::time::Duration::from_secs(secs);
+            film_inputs_remembered(&memo, 8, "k".into(), true, || at, || true, counted(&looks, a_raw()));
+        }
+        assert_eq!(looks.get(), 1, "an answer under an exact stamp is good until the stamp changes");
+    }
+
+    /// The memo holds 4096 files and the 4097th empties it: said in files, not in the constant's own terms (at 4095 and
+    /// at 4096 every one is kept; the next one starts the memo again and is the only one kept). Cheap: no file is read.
+    #[test]
+    fn the_film_input_memo_holds_four_thousand_and_ninety_six_files() {
+        let memo = FilmMemo::default();
+        let t0 = std::time::Instant::now();
+        let ask = |i: usize| film_inputs_remembered(&memo, MAX_KNOWN_FILM_INPUTS, format!("file {i}"), true, || t0, || true, a_raw);
+        for i in 0..4095 {
+            ask(i);
+        }
+        assert_eq!(memo.len(), 4095, "below the cap, none is lost");
+        ask(4095);
+        assert_eq!(memo.len(), 4096, "at the cap, none is lost");
+        ask(4096);
+        assert_eq!(memo.len(), 1, "one past the cap: the memo starts again");
+        assert!(memo.holds("file 4096") && !memo.holds("file 0"));
+    }
+
+    /// A file replaced between the stat that made the key and the read is answered, and not remembered under the stamp it
+    /// had before, through the real lookup (the guard is the lookup's own `current`: R-B41). The window is made by the
+    /// lookup's seam: the file is rewritten (junk of another size) after it has been statted. A file left alone is
+    /// remembered (a control, so the test fails for a lookup that remembers nothing too).
+    #[test]
+    fn a_file_replaced_while_the_real_lookup_reads_it_is_not_remembered_under_the_stamp_it_had() {
+        let dir = lcc_testkit::TempDir::new("lc-files-film-replaced");
+        let path = dir.path().join("a.png");
+        let png = lcc_codecs::encode_png(&EncodeImage::new(8, 8, 3, Samples::U8(&[90u8; 8 * 8 * 3])), &EncodeMeta::default()).unwrap();
+        std::fs::write(&path, &png).unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let options = LoadOptions::default();
+        let old_key = known_film_key(&p, file_stamp(&p).unwrap(), &options, 7);
+        let memo = FilmMemo::default();
+        let found = film_inputs_lookup_with(&memo, &p, options.clone(), 7, std::time::Instant::now, || std::fs::write(&path, [0u8; 64]).unwrap());
+        assert!(matches!(found, FilmLookup::Undecodable(_)), "the answer is for the file as it was read: {found:?}");
+        assert!(!memo.holds(&old_key), "and is not remembered under the stamp of the file it replaced");
+        assert_eq!(memo.len(), 0, "nor under any");
+        assert_eq!(memo.failures(), 0, "a failure that was not remembered is not counted");
+        // the control: the same lookup of a file nobody touches is remembered
+        std::fs::write(&path, &png).unwrap();
+        film_inputs_lookup_with(&memo, &p, options.clone(), 7, std::time::Instant::now, || {});
+        assert_eq!(memo.len(), 1, "a file left alone is remembered");
+    }
+
+    /// An answer is good until the file changes, and where the filesystem gives no modification time (or one before 1970)
+    /// "until the file changes" cannot be seen (R-B11): there the answer is believed for the interval only, then the file is
+    /// read again. Through the real lookup, with a clock of the test's: a rewrite at the same size, under another time
+    /// before 1970, is not seen inside the interval and is at it. A file with a time is the control: a rewrite put back
+    /// under the same time is not read again at any distance, a rewrite under another time is read at once.
+    #[test]
+    fn an_answer_under_a_stamp_without_a_time_is_asked_again_after_the_interval() {
+        let dir = lcc_testkit::TempDir::new("lc-files-film-stamp-blind");
+        let path = dir.path().join("a.png");
+        let png = lcc_codecs::encode_png(&EncodeImage::new(8, 8, 3, Samples::U8(&[90u8; 8 * 8 * 3])), &EncodeMeta::default()).unwrap();
+        let junk = vec![0u8; png.len()];
+        let p = path.to_string_lossy().into_owned();
+        let options = LoadOptions::default();
+        let day = std::time::Duration::from_secs(86_400);
+        let t0 = std::time::Instant::now();
+        let now = std::cell::Cell::new(t0);
+        let ask = |memo: &FilmMemo| film_inputs_lookup_with(memo, &p, options.clone(), 7, || now.get(), || {});
+
+        assert!(stamp_tells_rewrites(&(10, Some(0))), "a file at the epoch has a time");
+        assert!(!stamp_tells_rewrites(&(10, None)), "a file without one has not");
+
+        std::fs::write(&path, &png).unwrap();
+        if let Err(e) = set_mtime(&path, std::time::UNIX_EPOCH - day) {
+            lcc_testkit::skip!(System, "this filesystem keeps no time before 1970 ({e})");
+            return;
+        }
+        let blind = FilmMemo::default();
+        let first = file_stamp(&p).unwrap();
+        assert!(!stamp_tells_rewrites(&first), "a time before 1970 is no time: {first:?}");
+        assert_eq!(ask(&blind), FilmLookup::NotRaw);
+        // the same size, other contents, another time before 1970: the same stamp
+        std::fs::write(&path, &junk).unwrap();
+        set_mtime(&path, std::time::UNIX_EPOCH - 2 * day).unwrap();
+        assert_eq!(file_stamp(&p), Some(first), "the stamp cannot see the rewrite");
+        now.set(t0 + std::time::Duration::from_secs(59));
+        assert_eq!(ask(&blind), FilmLookup::NotRaw, "inside the interval the old answer stands");
+        now.set(t0 + std::time::Duration::from_secs(60));
+        assert!(matches!(ask(&blind), FilmLookup::Undecodable(_)), "at the interval the file is read again and found as it is");
+
+        // the control: a time is a stamp that sees a rewrite
+        std::fs::write(&path, &png).unwrap();
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        set_mtime(&path, at).unwrap();
+        let exact = FilmMemo::default();
+        now.set(t0);
+        assert!(stamp_tells_rewrites(&file_stamp(&p).unwrap()));
+        assert_eq!(ask(&exact), FilmLookup::NotRaw);
+        std::fs::write(&path, &junk).unwrap();
+        set_mtime(&path, at).unwrap();
+        now.set(t0 + 1000 * UNDECODABLE_RETRY);
+        assert_eq!(ask(&exact), FilmLookup::NotRaw, "the stamp is as it was, so is the answer, however long after");
+        set_mtime(&path, at + std::time::Duration::from_secs(1)).unwrap();
+        assert!(matches!(ask(&exact), FilmLookup::Undecodable(_)), "another time is another file, seen at once");
+    }
+
+    /// The three ways of having no film inputs are told apart through the real lookup (against a memo of this test's own: the
+    /// process's is shared with every other test that asks about a file, so nothing can be asserted of what it counts or
+    /// holds): a file that decodes and is not a raw is `NotRaw` (remembered for good), one that does not decode is
+    /// `Undecodable` (with the decoder's reason, counted once), a path with nothing to read is `Unread` (neither remembered
+    /// nor counted); `film_inputs_of`'s `None` is what `known` makes of each of the three, and only a failure is not settled.
+    #[test]
+    fn the_lookup_tells_not_a_raw_from_undecodable_from_unread() {
+        let dir = lcc_testkit::TempDir::new("lc-files-film-three");
+        let options = LoadOptions::default();
+        let png = lcc_codecs::encode_png(&EncodeImage::new(8, 8, 3, Samples::U8(&[90u8; 8 * 8 * 3])), &EncodeMeta::default()).unwrap();
+        let (plain, junk) = (dir.path().join("a.png"), dir.path().join("b.dng"));
+        std::fs::write(&plain, &png).unwrap();
+        std::fs::write(&junk, [0u8; 64]).unwrap();
+        let (plain, junk) = (plain.to_string_lossy().into_owned(), junk.to_string_lossy().into_owned());
+        let none = dir.path().join("none.dng").to_string_lossy().into_owned();
+        let memo = FilmMemo::default();
+        // (a fixed key for the installed profiles: other tests install some at any moment, which would end the entry)
+        let ask = |p: &str| film_inputs_lookup_with(&memo, p, options.clone(), 7, std::time::Instant::now, || {});
+        assert_eq!(ask(&plain), FilmLookup::NotRaw);
+        assert_eq!(memo.failures(), 0, "a file that is not a raw is not a failure");
+        let FilmLookup::Undecodable(why) = ask(&junk) else { panic!("junk named like a raw does not decode") };
+        assert!(!why.is_empty(), "the decoder's reason is kept");
+        assert_eq!(memo.failures(), 1, "the failure was counted, and only it");
+        assert_eq!(ask(&none), FilmLookup::Unread);
+        assert_eq!(memo.failures(), 1, "a path with nothing to read is not a failure");
+        assert_eq!(memo.len(), 2, "the answer and the failure are remembered, the unread path is not");
+        assert_eq!(ask(&junk), FilmLookup::Undecodable(why), "asked again inside the interval: the same, from the memo");
+        assert_eq!(memo.failures(), 1, "a hit is not a new failure");
+        // what each of the three is to a caller that renders without the inputs, and to one that keeps what it made
+        let settled = [(a_raw(), true, true), (FilmLookup::NotRaw, false, true), (corrupt(), false, false), (FilmLookup::Unread, false, false)];
+        for (what, known, kept) in settled {
+            assert_eq!(what.known().is_some(), known, "{what:?}");
+            assert_eq!(what.is_settled(), kept, "{what:?}");
+        }
+        assert_eq!(a_raw().known(), Some((Some(1.5), Some([0.1, 0.2, 0.3]))));
+        for p in [&plain, &junk] {
+            assert_eq!(film_inputs_of(p, options.clone()), None);
+        }
+    }
+
+    /// What the film-input memo is keyed by is the file's size and its modification time to the nanosecond: a rewrite at
+    /// the same size inside one second is another stamp.
+    #[test]
+    fn a_files_stamp_is_its_size_and_its_time_to_the_nanosecond() {
+        let dir = lcc_testkit::TempDir::new("lc-files-stamp-value");
+        let path = dir.path().join("a.bin");
+        let p = path.to_string_lossy().into_owned();
+        assert_eq!(file_stamp(&*dir.path().join("missing.bin").to_string_lossy()), None, "a file that cannot be statted has no stamp");
+        let at = |secs: u64, nanos: u32| std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos);
+        // whether the filesystem kept the time just set (asked of the filesystem, not of the stamp under test)
+        let kept = |t: std::time::SystemTime| std::fs::metadata(&path).and_then(|m| m.modified()).is_ok_and(|m| m == t);
+        std::fs::write(&path, [1u8; 10]).unwrap();
+        set_mtime(&path, at(1_700_000_000, 250_000_000)).unwrap();
+        if !kept(at(1_700_000_000, 250_000_000)) {
+            lcc_testkit::skip!(System, "this filesystem keeps modification times coarser than a quarter second");
+            return;
+        }
+        let first = file_stamp(&p).expect("a file has a stamp");
+        assert_eq!(first, (10, Some(1_700_000_000_250_000_000)));
+        // a rewrite of the same size, another content, within the same second
+        std::fs::write(&path, [2u8; 10]).unwrap();
+        set_mtime(&path, at(1_700_000_000, 750_000_000)).unwrap();
+        let rewritten = file_stamp(&p).unwrap();
+        assert_eq!(rewritten, (10, Some(1_700_000_000_750_000_000)));
+        assert_ne!(first, rewritten, "a same-size rewrite inside one second is a new stamp");
+        // the stamp is the nanosecond, where the filesystem keeps one
+        set_mtime(&path, at(1_700_000_000, 750_000_001)).unwrap();
+        if kept(at(1_700_000_000, 750_000_001)) {
+            assert_eq!(file_stamp(&p), Some((10, Some(1_700_000_000_750_000_001))), "one nanosecond later");
+        } else {
+            lcc_testkit::skip!(System, "this filesystem keeps no time finer than a millisecond");
+        }
+        // the size is in it too, the time the same
+        std::fs::write(&path, [2u8; 11]).unwrap();
+        set_mtime(&path, at(1_700_000_000, 750_000_000)).unwrap();
+        assert_eq!(file_stamp(&p), Some((11, Some(1_700_000_000_750_000_000))));
+    }
+
+    /// A time before 1970 is no time the stamp can hold: it is `None`, which equals itself, so two states of a file at the
+    /// same size that both carry one share a stamp (and so a memo key): the answer for the one is served for the other.
+    /// Pinned as it is: the filesystems that put a file there are rare and a stamp cannot say more than the time it is given.
+    #[test]
+    fn a_files_stamp_has_no_time_before_1970_and_matches_every_state_of_that_size() {
+        let dir = lcc_testkit::TempDir::new("lc-files-stamp-1970");
+        let path = dir.path().join("a.bin");
+        let p = path.to_string_lossy().into_owned();
+        std::fs::write(&path, [1u8; 10]).unwrap();
+        let day = std::time::Duration::from_secs(86_400);
+        if let Err(e) = set_mtime(&path, std::time::UNIX_EPOCH - day) {
+            lcc_testkit::skip!(System, "this filesystem keeps no time before 1970 ({e})");
+            return;
+        }
+        let early = file_stamp(&p).expect("a file has a stamp");
+        assert_eq!(early, (10, None), "no time before 1970");
+        // another content at another early time: the same stamp (the memo cannot tell them apart) ...
+        std::fs::write(&path, [2u8; 10]).unwrap();
+        set_mtime(&path, std::time::UNIX_EPOCH - 2 * day).unwrap();
+        assert_eq!(file_stamp(&p), Some(early), "any pre-1970 state of a size is one stamp");
+        let options = LoadOptions::default();
+        assert_eq!(known_film_key(&p, early, &options, 1), known_film_key(&p, file_stamp(&p).unwrap(), &options, 1));
+        // ... but never a stamp of a file that has a time, nor of another size
+        set_mtime(&path, std::time::UNIX_EPOCH + day).unwrap();
+        assert_ne!(file_stamp(&p), Some(early), "a known time is never the unknown one");
+        std::fs::write(&path, [2u8; 12]).unwrap();
+        set_mtime(&path, std::time::UNIX_EPOCH - day).unwrap();
+        assert_ne!(file_stamp(&p), Some(early), "another size is another stamp");
+    }
+
+    /// The memo holds at most [`MAX_KNOWN_FILM_INPUTS`] files, whatever the cap's neighbours do: below it every entry is
+    /// kept, at it a held key is replaced in place and nothing goes, and one more new key empties the memo and is the
+    /// only one kept. (A cap of nothing keeps only the newest.)
+    #[test]
+    fn the_film_input_memo_empties_at_its_cap_and_not_a_file_before() {
+        let cap = MAX_KNOWN_FILM_INPUTS;
+        let mut memo = std::collections::HashMap::new();
+        for i in 0..cap - 1 {
+            remember_capped(&mut memo, cap, format!("k{i}"), i);
+        }
+        assert_eq!(memo.len(), cap - 1, "one below the cap, none lost");
+        remember_capped(&mut memo, cap, "last".into(), 0);
+        assert_eq!((memo.len(), memo.get("k0")), (cap, Some(&0)), "at the cap, none lost");
+        remember_capped(&mut memo, cap, "k0".into(), 99);
+        assert_eq!((memo.len(), memo.get("k0"), memo.get("last")), (cap, Some(&99), Some(&0)), "a held key is replaced in place at the cap");
+        remember_capped(&mut memo, cap, "past".into(), 1);
+        assert_eq!(memo.len(), 1, "one past the cap: the memo starts again");
+        assert_eq!(memo.get("past"), Some(&1));
+        let mut none = std::collections::HashMap::new();
+        for k in ["a", "b", "c"] {
+            remember_capped(&mut none, 0, k.into(), 1);
+            assert_eq!(none.keys().collect::<Vec<_>>(), [&k.to_string()], "a cap of nothing keeps only the newest");
+        }
+    }
+
+    /// The memo [`film_inputs_of`] fills is bounded in fact, not only by the helper's rule. The exact claims (an undecodable
+    /// file is remembered, the oldest are forgotten when it fills, the newest is kept) are made of a memo of this test's
+    /// own, through the function the real lookup is made of, with a small cap: the process's memo is shared with every other
+    /// test that asks about a file, which fill it and restart it at any moment. Of that one only the bound is asserted.
+    #[test]
+    fn the_film_inputs_the_loaders_remember_stay_within_the_cap() {
+        let dir = lcc_testkit::TempDir::new("lc-files-film-cap");
+        let path = dir.path().join("junk.bin");
+        std::fs::write(&path, [0u8; 8]).unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let options = LoadOptions::default();
+        let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        let memo = FilmMemo::default();
+        let cap = 32;
+        let held = |key: &str| memo.holds(key);
+        let size = || memo.len();
+        let (mut first, mut last) = (String::new(), String::new());
+        for i in 0..cap + 5 {
+            set_mtime(&path, t0 + std::time::Duration::from_secs(i as u64)).unwrap();
+            let key = known_film_key(&p, file_stamp(&p).unwrap(), &options, crate::camera_profiles::cache_key());
+            // (a file that does not decode: the look is what `film_inputs_of` makes of a file that is not a raw)
+            let found = film_inputs_remembered(&memo, cap, key.clone(), true, std::time::Instant::now, || true, corrupt);
+            assert_eq!(found, corrupt(), "junk does not decode");
+            if i == 0 {
+                first.clone_from(&key);
+                assert!(held(&first), "an undecodable file is remembered");
+            }
+            last = key;
+            assert!(size() <= cap, "{} entries after {i} files", size());
+        }
+        assert!(!held(&first), "the first file was forgotten when the memo filled");
+        assert!(held(&last), "the newest is kept");
+
+        // the real memo, as `film_inputs_of` fills it: never past its cap, whatever else is filling it
+        for i in 0..4u64 {
+            set_mtime(&path, t0 + std::time::Duration::from_secs(1_000_000 + i)).unwrap();
+            assert_eq!(film_inputs_of(&p, LoadOptions::default()), None, "junk is not a raw");
+            let n = known_film().len();
+            assert!(n <= MAX_KNOWN_FILM_INPUTS, "{n} entries: more than the cap");
+        }
+    }
+
+    /// The cap the real lookup keeps its memo to is [`MAX_KNOWN_FILM_INPUTS`] (R33): `film_inputs_lookup` is driven, with real
+    /// files, through a memo of this test's own (the process's is shared with every other test that asks about a file, which
+    /// fill it and restart it at any moment, so nothing can be asserted of its size), one file past the cap. Every file
+    /// is remembered up to the cap, and the one past it starts the memo again. (A cap of `usize::MAX` never starts it again; a cap
+    /// of nothing or of a few keeps too few before it does.)
+    #[test]
+    fn the_real_lookup_keeps_the_cap_it_names() {
+        let dir = lcc_testkit::TempDir::new("lc-files-film-real-cap");
+        let path = dir.path().join("a.png");
+        let png = lcc_codecs::encode_png(&EncodeImage::new(8, 8, 3, Samples::U8(&[90u8; 8 * 8 * 3])), &EncodeMeta::default()).unwrap();
+        std::fs::write(&path, &png).unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        let memo = FilmMemo::default();
+        for i in 0..=MAX_KNOWN_FILM_INPUTS {
+            // (one file, a new stamp each time: a new key each time)
+            set_mtime(&path, t0 + std::time::Duration::from_secs(i as u64)).unwrap();
+            assert_eq!(film_inputs_lookup_in(&memo, &p, LoadOptions::default()), FilmLookup::NotRaw, "a png is not a raw");
+            let expected = if i < MAX_KNOWN_FILM_INPUTS { i + 1 } else { 1 };
+            assert_eq!(memo.len(), expected, "after {} files", i + 1);
+        }
+    }
+
+    /// A tiny RGGB DNG whose as-shot white point is `xy` (the tag is stored as doubles, which, unlike the rationals the
+    /// writer makes, can hold an infinity: the writer's tag is patched in place, same size, entry type RATIONAL -> DOUBLE).
+    fn dng_with_white_point(xy: [f64; 2]) -> Vec<u8> {
+        let (w, h) = (64usize, 48usize);
+        let raw = lcc_raw::RawImage {
+            format: lcc_raw::RawFormat::Dng,
+            width: w,
+            height: h,
+            cpp: 1,
+            data: lcc_raw::RawData::U16((0..w * h).map(|i| 1000 + (i % 97) as u16 * 40).collect()),
+            cfa: lcc_raw::Cfa::bayer("RGGB"),
+            bits: 14,
+            black: lcc_raw::BlackLevel::uniform(512.0),
+            white: vec![16000.0],
+            active_area: lcc_raw::Rect::new(0, 0, w, h),
+            crop: lcc_raw::Rect::new(0, 0, w, h),
+            orientation: lcc_raw::Orientation::Normal,
+            color: lcc_raw::ColorData {
+                illuminant: [21, 0],
+                color_matrix: [Some(lcc_raw::Mat3([[0.8, -0.2, -0.05], [-0.45, 1.3, 0.15], [-0.08, 0.22, 0.62]])), None],
+                as_shot_white_xy: Some(lcc_color::Xy::new(0.3127, 0.3290)),
+                ..Default::default()
+            },
+            wb_multipliers: None,
+            linearized: false,
+            pixel_aspect: 1.0,
+            opcodes: Default::default(),
+            metadata: Default::default(),
+            lens_metadata: Default::default(),
+        };
+        let mut bytes = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
+        // the entry: tag 50729 (0xC629), type 5 (RATIONAL), count 2, then the offset of its 16 bytes
+        let patched = [true, false].into_iter().any(|little| {
+            let tag = if little { 0xC629u16.to_le_bytes() } else { 0xC629u16.to_be_bytes() };
+            let (rational, double) = if little { (5u16.to_le_bytes(), 12u16.to_le_bytes()) } else { (5u16.to_be_bytes(), 12u16.to_be_bytes()) };
+            let count = if little { 2u32.to_le_bytes() } else { 2u32.to_be_bytes() };
+            let mut head = tag.to_vec();
+            head.extend_from_slice(&rational);
+            head.extend_from_slice(&count);
+            let Some(at) = bytes.windows(head.len()).position(|win| win == head.as_slice()) else { return false };
+            let Some(off) = bytes.get(at + 8..at + 12).and_then(|b| b.try_into().ok()) else { return false };
+            let off = (if little { u32::from_le_bytes(off) } else { u32::from_be_bytes(off) }) as usize;
+            if bytes.get(off..off + 16).is_none() {
+                return false;
+            }
+            bytes[at + 2..at + 4].copy_from_slice(&double);
+            for (i, v) in xy.iter().enumerate() {
+                let b = if little { v.to_le_bytes() } else { v.to_be_bytes() };
+                bytes[off + i * 8..off + i * 8 + 8].copy_from_slice(&b);
+            }
+            true
+        });
+        assert!(patched, "the white point entry is found in the DNG the writer made");
+        bytes
+    }
+
+    /// A JPEG whose XMP packet gives the focal length and f-number as written (`exif:FocalLength="…"`).
+    fn jpeg_with_lens_numbers(focal: &str, f_number: &str) -> Vec<u8> {
+        let xmp = format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:FocalLength="{focal}" exif:FNumber="{f_number}"/></rdf:RDF></x:xmpmeta>"#
+        );
+        let pixels = [96u8; 12];
+        let image = EncodeImage::new(2, 2, 3, Samples::U8(&pixels));
+        let meta = EncodeMeta { xmp: Some(&xmp), ..Default::default() };
+        lcc_codecs::encode_jpeg(&image, 90, lcc_codecs::ChromaSubsampling::S444, &meta).unwrap()
+    }
+
+    /// A focal length or f-number that is finite as a number but past what an `f32` holds (`1e300`: an XMP value, or an
+    /// Exif Double) is not kept, and the file still probes: it would otherwise become an infinity, which the catalog
+    /// refuses, and one such file would fail the import of every photo in the same run. The boundary is the `f32` the
+    /// number rounds to: `f32::MAX` is kept, the first number that rounds past it is not.
+    #[test]
+    fn a_focal_length_too_large_for_f32_is_not_probed_and_does_not_sink_the_file() {
+        // (at: f32::MAX itself; just above it, still rounding down to it; the first double that rounds to infinity)
+        let max = f64::from(f32::MAX);
+        let overflow = max + 2f64.powi(103);
+        assert_eq!(finite_f32(max), Some(f32::MAX));
+        assert_eq!(finite_f32(max / 2.0), Some(f32::MAX / 2.0));
+        assert_eq!(finite_f32(max + 1e30), Some(f32::MAX), "rounds down to the largest finite value");
+        assert_eq!(finite_f32(overflow), None);
+        assert_eq!(finite_f32(overflow * 2.0), None);
+        assert_eq!(finite_f32(-overflow), None);
+        assert_eq!(finite_f32(1e300), None);
+        assert_eq!(finite_f32(f64::MAX), None);
+        assert_eq!(finite_f32(f64::INFINITY), None);
+        assert_eq!(finite_f32(f64::NAN), None);
+        assert_eq!(finite_f32(0.0), Some(0.0));
+        assert_eq!(finite_f32(50.0), Some(50.0));
+
+        // through the probe, as the import runs it
+        let sane = probe_bytes("a.jpg", &jpeg_with_lens_numbers("50", "1.8")).expect("a sane file probes");
+        assert_eq!((sane.meta.focal_mm, sane.meta.aperture), (Some(50.0), Some(1.8)));
+        for (focal, f_number) in [("1e300", "1e300"), ("1e300", "2.8"), ("50", "1e300"), ("1e39", "1e39")] {
+            let info = probe_bytes("a.jpg", &jpeg_with_lens_numbers(focal, f_number)).expect("an absurd lens number still probes");
+            let (want_focal, want_f) = (focal.parse::<f32>().ok().filter(|v| v.is_finite()), f_number.parse::<f32>().ok().filter(|v| v.is_finite()));
+            assert_eq!((info.meta.focal_mm, info.meta.aperture), (want_focal, want_f), "{focal} / {f_number}");
+            assert!(info.meta.focal_mm.is_none_or(f32::is_finite) && info.meta.aperture.is_none_or(f32::is_finite));
+        }
+        // the largest finite f32 is kept; the first number past it is not
+        let at = probe_bytes("a.jpg", &jpeg_with_lens_numbers(&format!("{max:e}"), "2.8")).unwrap();
+        assert_eq!(at.meta.focal_mm, Some(f32::MAX));
+        let past = probe_bytes("a.jpg", &jpeg_with_lens_numbers(&format!("{overflow:e}"), "2.8")).unwrap();
+        assert_eq!(past.meta.focal_mm, None);
+        assert_eq!(past.meta.aperture, Some(2.8));
+    }
+
+    /// A JPEG whose XMP packet gives the exposure compensation as written (`exif:ExposureBiasValue="…"`).
+    fn jpeg_with_exposure_bias(bias: &str) -> Vec<u8> {
+        let xmp = format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/" exif:ExposureBiasValue="{bias}"/></rdf:RDF></x:xmpmeta>"#
+        );
+        let pixels = [96u8; 12];
+        let image = EncodeImage::new(2, 2, 3, Samples::U8(&pixels));
+        let meta = EncodeMeta { xmp: Some(&xmp), ..Default::default() };
+        lcc_codecs::encode_jpeg(&image, 90, lcc_codecs::ChromaSubsampling::S444, &meta).unwrap()
+    }
+
+    /// An exposure compensation that is a finite number but past what an `f32` holds (`1e300`, an XMP value) is not kept, as
+    /// the focal length and f-number are not (R44): it would otherwise be an infinity, which the catalog refuses, and one
+    /// such file would fail the import of every photo in the same run. Through the probe, as the import runs it. A number
+    /// that is not finite as written (`inf`, `NaN`) is not kept either; the compensations a camera writes are.
+    #[test]
+    fn an_exposure_compensation_too_large_for_f32_is_not_probed_and_does_not_sink_the_file() {
+        for bias in ["-0.67", "0", "3", "1e38"] {
+            let kept = probe_bytes("a.jpg", &jpeg_with_exposure_bias(bias)).expect("a sane compensation probes");
+            assert_eq!(kept.meta.exposure_bias, bias.parse::<f32>().ok(), "{bias}");
+        }
+        for bias in ["1e300", "-1e300", "1e39", "-1e39", "inf", "-inf", "NaN"] {
+            let info = probe_bytes("a.jpg", &jpeg_with_exposure_bias(bias)).expect("an absurd compensation still probes");
+            assert_eq!(info.meta.exposure_bias, None, "{bias}: not kept");
+        }
+    }
+
+    /// A tiny raw with `metadata`, what [`shot_of`] is asked about.
+    fn raw_with_metadata(metadata: lcc_meta::Metadata) -> lcc_raw::RawImage {
+        let (w, h) = (8usize, 8usize);
+        lcc_raw::RawImage {
+            format: lcc_raw::RawFormat::Dng,
+            width: w,
+            height: h,
+            cpp: 1,
+            data: lcc_raw::RawData::U16((0..w * h).map(|i| 1000 + (i % 7) as u16 * 40).collect()),
+            cfa: lcc_raw::Cfa::bayer("RGGB"),
+            bits: 14,
+            black: lcc_raw::BlackLevel::uniform(512.0),
+            white: vec![16000.0],
+            active_area: lcc_raw::Rect::new(0, 0, w, h),
+            crop: lcc_raw::Rect::new(0, 0, w, h),
+            orientation: lcc_raw::Orientation::Normal,
+            color: Default::default(),
+            wb_multipliers: None,
+            linearized: false,
+            pixel_aspect: 1.0,
+            opcodes: Default::default(),
+            metadata,
+            lens_metadata: Default::default(),
+        }
+    }
+
+    /// What a raw tells the sensor maps keeps its f-number as a finite `f32` (R44): a Double-typed `1e300`, or an infinity or
+    /// NaN, is no f-number (it would be an infinity once narrowed, and the map file the shot is written into refuses it), while
+    /// the largest `f32` and an ordinary f-number are kept.
+    #[test]
+    fn the_f_number_a_shot_keeps_is_finite() {
+        let shot = |f_number: Option<f64>| shot_of(&raw_with_metadata(lcc_meta::Metadata { f_number, ..Default::default() })).f_number;
+        let max = f64::from(f32::MAX);
+        assert_eq!(shot(None), None);
+        assert_eq!(shot(Some(2.8)), Some(2.8f32));
+        assert_eq!(shot(Some(max)), Some(f32::MAX), "the largest f32 is kept");
+        for absurd in [max + 2f64.powi(103), 1e300, -1e300, f64::MAX, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(shot(Some(absurd)), None, "{absurd}");
+        }
+    }
+
+    /// A white balance the catalog would refuse (an infinite or NaN number) is not kept: one such file would otherwise
+    /// fail the import of every photo imported with it (the catalog refuses the whole operation).
+    #[test]
+    fn a_non_finite_as_shot_white_balance_is_not_probed() {
+        assert_eq!(finite_wb((5500.0, 3.0)), Some((5500.0, 3.0)));
+        assert_eq!(finite_wb((0.0, 0.0)), Some((0.0, 0.0)));
+        assert_eq!(finite_wb((-2000.0, -150.0)), Some((-2000.0, -150.0)));
+        for bad in [
+            (f64::INFINITY, 0.0),
+            (f64::NEG_INFINITY, 0.0),
+            (f64::NAN, 0.0),
+            (5500.0, f64::NAN),
+            (5500.0, f64::INFINITY),
+            (5500.0, f64::NEG_INFINITY),
+            (f64::NAN, f64::NAN),
+        ] {
+            assert_eq!(finite_wb(bad), None, "{bad:?}");
+        }
+        // a sane white point probes with its balance, a hostile one probes without (and still probes)
+        let ok = probe_bytes("a.dng", &dng_with_white_point([0.3127, 0.3290])).expect("the DNG probes");
+        let wb = ok.as_shot_wb.expect("a finite white point gives a balance");
+        assert!(wb.0.is_finite() && wb.1.is_finite(), "{wb:?}");
+        for hostile in [[f64::INFINITY, 0.3290], [0.3127, f64::INFINITY], [f64::INFINITY, f64::INFINITY]] {
+            let info = probe_bytes("a.dng", &dng_with_white_point(hostile)).expect("a hostile white point still probes");
+            assert_eq!(info.as_shot_wb, None, "{hostile:?}");
+            assert_eq!(info.kind, MediaKind::Raw);
+        }
+    }
+
+    /// A clip is the same to the catalog whichever way it was probed: the bytes (web) and the file (native) share the
+    /// file facts and the "no source colour to read" record, so the background colour scan has nothing to do for it.
+    #[test]
+    fn a_clip_probes_alike_from_bytes_and_from_its_file() {
+        let dir = lcc_testkit::TempDir::new("lc-files-clip-parity");
+        let bytes = b"not a container, only some bytes of a clip".to_vec();
+        let path = dir.path().join("a.mov");
+        std::fs::write(&path, &bytes).unwrap();
+        let from_file = probe_video_file(&path).expect("a clip whose container cannot be read still probes");
+        let from_bytes = probe_bytes("a.mov", &bytes).expect("so does its bytes");
+        assert_eq!(from_file.meta.source_colour, from_bytes.meta.source_colour);
+        assert_eq!(from_file.meta.source_colour, Some(lcc_meta::SourceColour::nothing_found()), "looked at, nothing found");
+        assert_eq!(
+            (from_file.content_hash, from_file.sha1, from_file.file_size),
+            (from_bytes.content_hash.clone(), from_bytes.sha1.clone(), bytes.len() as u64)
+        );
+        assert_eq!((from_file.kind, from_file.format.as_str()), (MediaKind::Video, "MOV"));
+        assert_eq!(from_bytes.sha1.as_deref(), Some(lcc_hash::sha1_bytes(&bytes).to_hex().as_str()), "the streamed hash is the bytes' hash");
+    }
+
+    /// A clip is read as a plain file only: a pipe named like a clip is refused, not waited for, and a folder is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_clip_probe_reads_plain_files_only() {
+        let dir = lcc_testkit::TempDir::new("lc-files-clip-plain");
+        let fifo = fifo_named(&dir, "a.mov");
+        let r = within_5s("probing a FIFO named like a clip", move || probe_video_file(std::path::Path::new(&fifo)));
+        assert!(r.is_err(), "{r:?}");
+        let subdir = dir.path().join("b.mp4");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(probe_video_file(&subdir).is_err());
+        assert!(probe_video_file(&dir.path().join("missing.mp4")).is_err());
+        // a link to a clip is the clip
+        let real = dir.path().join("real.mp4");
+        std::fs::write(&real, b"0123456789").unwrap();
+        let link = dir.path().join("link.mp4");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(probe_video_file(&link).expect("a link to a clip probes").file_size, 10);
+    }
+
+    fn set_mtime(path: &std::path::Path, to: std::time::SystemTime) -> std::io::Result<()> {
+        std::fs::File::options().write(true).open(path)?.set_modified(to)
+    }
+
+    /// The time a probe records is the file's before it was read: a file rewritten at the same size while it is read has
+    /// another time by the next scan, so its probe (the old bytes' hash and facts) is not reused.
+    #[test]
+    fn a_rewrite_during_the_probe_is_seen_as_a_change_by_the_next_scan() {
+        let dir = lcc_testkit::TempDir::new("lc-files-stamp-order");
+        let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let flat = vec![90u8; 8 * 8 * 3];
+        let png = lcc_codecs::encode_png(&EncodeImage::new(8, 8, 3, Samples::U8(&flat)), &EncodeMeta::default()).unwrap();
+        // a still and a clip: both are stamped before they are read
+        for (name, content, rewrite) in [("a.png", png.clone(), png.clone()), ("a.mov", vec![1u8; 4096], vec![2u8; 4096])] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &content).unwrap();
+            set_mtime(&path, t0).unwrap();
+            let p = path.to_string_lossy().into_owned();
+            let before = file_modified(&p);
+            let rewriting = (path.clone(), rewrite);
+            let info = probe_file(&p, move || {
+                // (the same size, a later time: what an editor saving in place leaves)
+                std::fs::write(&rewriting.0, &rewriting.1).unwrap();
+                set_mtime(&rewriting.0, t0 + std::time::Duration::from_secs(5)).unwrap();
+            })
+            .expect("the file probes");
+            assert_eq!(info.file_modified, before, "{name}: the time is the one before the rewrite");
+            assert_ne!(file_modified(&p), before, "{name}: the file has another time now");
+            assert!(!probe_still_valid(&p, &info), "{name}: so the probe is not reused");
+            // and an undisturbed probe is reusable
+            let again = probe_file(&p, || {}).expect("probes again");
+            assert!(probe_still_valid(&p, &again), "{name}");
+        }
+    }
+
+    /// What makes a probe reusable at the next scan: a plain file (a link to one counts), the size it had, the
+    /// modification time it had (to the second: documented), and a time that is known.
+    #[test]
+    fn a_probe_is_reused_only_for_the_file_it_described() {
+        let dir = lcc_testkit::TempDir::new("lc-files-probe-valid");
+        let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let path = dir.path().join("a.jpg");
+        std::fs::write(&path, [0u8; 10]).unwrap();
+        set_mtime(&path, t0).unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let probed = |size: u64, at: Option<String>| ProbeInfo { file_size: size, file_modified: at, ..ProbeInfo::default() };
+        let recorded = file_modified(&p);
+        assert!(recorded.is_some());
+        assert!(probe_still_valid(&p, &probed(10, recorded.clone())));
+
+        // a folder that happens to report the recorded size and time is not the file
+        let sub = dir.path().join("folder.jpg");
+        std::fs::create_dir(&sub).unwrap();
+        let sp = sub.to_string_lossy().into_owned();
+        let folder_len = std::fs::metadata(&sub).unwrap().len();
+        assert!(!probe_still_valid(&sp, &probed(folder_len, file_modified(&sp))), "a folder is never a probed file");
+
+        // the file grown, or shrunk
+        std::fs::write(&path, [0u8; 12]).unwrap();
+        set_mtime(&path, t0).unwrap();
+        assert!(!probe_still_valid(&p, &probed(10, recorded.clone())), "grown");
+        assert!(probe_still_valid(&p, &probed(12, recorded.clone())), "the new size at the same time");
+        assert!(!probe_still_valid(&p, &probed(13, recorded.clone())), "shrunk since");
+
+        // a time later than the recorded one, or earlier
+        set_mtime(&path, t0 + std::time::Duration::from_secs(60)).unwrap();
+        assert!(!probe_still_valid(&p, &probed(12, recorded.clone())), "modified after the probe");
+        set_mtime(&path, t0 - std::time::Duration::from_secs(60)).unwrap();
+        assert!(!probe_still_valid(&p, &probed(12, recorded.clone())), "modified time before the recorded one");
+
+        // the same second is the same time: a rewrite within it is accepted (the probe records whole seconds)
+        set_mtime(&path, t0 + std::time::Duration::from_millis(500)).unwrap();
+        assert!(probe_still_valid(&p, &probed(12, recorded.clone())), "within the second");
+
+        // a link to the file is the file
+        #[cfg(unix)]
+        {
+            set_mtime(&path, t0).unwrap();
+            let link = dir.path().join("link.jpg");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            let lp = link.to_string_lossy().into_owned();
+            assert!(probe_still_valid(&lp, &probed(12, file_modified(&lp))), "a link to a file");
+        }
+
+        // a time before 1970 is no time the probe can record: the file counts as changed (re-probed, never wrong)
+        match set_mtime(&path, std::time::UNIX_EPOCH - std::time::Duration::from_secs(86_400)) {
+            Ok(()) => {
+                assert_eq!(file_modified(&p), None);
+                assert!(!probe_still_valid(&p, &probed(12, recorded.clone())));
+                assert!(!probe_still_valid(&p, &probed(12, None)), "nothing recorded, nothing known now");
+            }
+            Err(e) => lcc_testkit::skip!(System, "this filesystem keeps no time before 1970 ({e})"),
+        }
+    }
+
+    /// A TIFF-family raw whose preview the planner locates: the JPEG strip is padded past the plan's header (so IFD0's table
+    /// is out of the header's reach and a range must be named) by `pad` more bytes, and `tail` bytes of sensor strip follow.
+    fn planned_dng(pad: usize, tail: usize) -> Vec<u8> {
+        let (w, h) = (48u32, 32u32);
+        let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 29 % 241) as u8).collect();
+        let img = EncodeImage::new(w, h, 3, Samples::U8(&rgb));
+        let mut strip = encode_jpeg(&img, 90, ChromaSubsampling::S420, &EncodeMeta::default()).unwrap();
+        strip.extend(std::iter::repeat_n(0u8, PLAN_PREFIX as usize + pad));
+        tiff_with_preview_strip(&strip, tail, Fixture { dng: true, ..Default::default() })
+    }
+
+    /// What the plan asks of a file in total: the bytes it holds (the header it starts from) plus the ranges it names, as
+    /// the most the planner route has to weigh against the file's length, found by asking the planner the way the route does.
+    fn plan_demand(file: &[u8]) -> u64 {
+        let total = file.len() as u64;
+        let mut buf = vec![0u8; file.len()];
+        let head = PLAN_PREFIX.min(total) as usize;
+        buf[..head].copy_from_slice(&file[..head]);
+        let mut loaded = lcc_raw::sparse::Ranges::new();
+        loaded.insert(0, head as u64);
+        let mut most = 0;
+        for _ in 0..MAX_PREVIEW_PLAN_ROUNDS {
+            match lcc_raw::sparse::preview_plan(&buf, &loaded) {
+                lcc_raw::sparse::HeaderPlan::Need(ranges) => {
+                    most = most.max(loaded.total() + ranges.total());
+                    for &(a, b) in ranges.spans() {
+                        buf[a as usize..b as usize].copy_from_slice(&file[a as usize..b as usize]);
+                    }
+                    loaded.extend(ranges.spans().iter().copied());
+                }
+                lcc_raw::sparse::HeaderPlan::Ready => return most,
+                lcc_raw::sparse::HeaderPlan::Whole(_) => panic!("the fixture is a plan the planner can answer"),
+            }
+        }
+        panic!("the fixture's plan does not settle in {MAX_PREVIEW_PLAN_ROUNDS} rounds");
+    }
+
+    /// A plan that asks for more than six tenths of the file is given up for the whole-file read, one that asks for exactly
+    /// six tenths is not. The same structure is made longer, by sensor data the plan never reads, until the plan stops being
+    /// declined: that file is the one whose length the plan's demand is exactly 6/10 of, which pins both the share and which
+    /// side of it the boundary falls on.
+    #[test]
+    fn a_plan_that_wants_most_of_the_file_is_declined() {
+        let dir = lcc_testkit::TempDir::new("lc-files-plan-share");
+        let path = dir.path().join("a.dng");
+        let path_str = path.to_string_lossy().into_owned();
+        let planned = |file: &[u8]| {
+            std::fs::write(&path, file).unwrap();
+            preview_window(&path_str, 512).expect("a plain file reads").map(|(_, _, read)| {
+                assert!(read.planned, "the plan route is what answered: {read:?}");
+            })
+        };
+        // The sensor strip is left unread once it is past the planner's own bulk size (256 KiB: smaller, it is read as a
+        // source the preview might be in), and the preview strip is read whole, so a strip of 300 KB is a plan that wants
+        // most of a file of 560 KB. Which padding makes the demand a multiple of 6 bytes, so that 6/10 of a file is a whole
+        // (and even, as the writer aligns) number of bytes and the boundary itself is a file that can be made.
+        const BULK: usize = 256 * 1024;
+        let (pad, demand) = (300_000..300_024usize)
+            .map(|pad| (pad, plan_demand(&planned_dng(pad, BULK))))
+            .find(|(_, demand)| demand % 6 == 0)
+            .expect("some padding makes the plan's demand a multiple of 6");
+        assert!(planned(&planned_dng(pad, 4 * BULK)).is_some(), "a file far longer than the demand is planned");
+        assert!(planned(&planned_dng(pad, BULK)).is_none(), "a file the demand is most of is declined");
+        // the smallest sensor strip that leaves the plan kept (the answer only ever turns from declined to planned as the file grows)
+        // (in whole words: the writer aligns each strip to two bytes, and an odd strip's padding byte is a byte more the plan asks for)
+        let (mut declined, mut kept) = (BULK / 2, 2 * BULK);
+        while kept - declined > 1 {
+            let mid = (declined + kept) / 2;
+            if planned(&planned_dng(pad, 2 * mid)).is_some() { kept = mid } else { declined = mid }
+        }
+        let (declined, kept) = (planned_dng(pad, 2 * declined), planned_dng(pad, 2 * kept));
+        assert_eq!((plan_demand(&declined), plan_demand(&kept)), (demand, demand), "the fixture's demand does not move with its length");
+        let (declined, kept) = (declined.len() as u64, kept.len() as u64);
+        // (the literal 6 of the documented "six tenths", not the constant: the constant is what is under test)
+        assert!(declined * 6 < demand * 10, "a file of {declined} bytes is declined for a demand of {demand}: the demand is more than 6/10 of it");
+        assert!(kept * 6 >= demand * 10, "a file of {kept} bytes is kept for a demand of {demand}: the demand is at most 6/10 of it");
+        assert_eq!(kept * 6, demand * 10, "the boundary itself is a file that can be made, and the plan is kept at it: `>`, not `>=`");
+    }
+
+    /// The planner route is bounded and gives way to the whole-file read (`Ok(None)`) without a panic or an error for a
+    /// file too big for it, one with nothing to plan on, and one shorter than the header it starts from.
+    #[test]
+    fn the_plan_route_declines_what_it_cannot_plan_on() {
+        let dir = lcc_testkit::TempDir::new("lc-files-plan-hostile");
+        let path = dir.path().join("a.dng");
+        let p = path.to_string_lossy().into_owned();
+
+        // past the cap the buffer is never allocated: a sparse file reports its length, holds nothing, and is declined
+        {
+            let f = std::fs::File::create(&path).unwrap();
+            f.set_len(MAX_PREVIEW_PLAN_BYTES + 1).unwrap();
+        }
+
+        // The answer alone cannot tell the cap from the planner: a file with nothing to plan on is declined either way. What
+        // was allocated can: no buffer of the file's length past the cap, and one at it (the boundary is the cap's side).
+        let (r, asked) = asked_during(|| preview_window(&p, 512));
+        assert!(matches!(r, Ok(None)), "{r:?}");
+        assert_eq!(asked, [("prefix", lcc_raw::PREVIEW_PREFIX as u64)], "no buffer of {} bytes", MAX_PREVIEW_PLAN_BYTES + 1);
+        std::fs::File::options().write(true).open(&path).unwrap().set_len(MAX_PREVIEW_PLAN_BYTES).unwrap();
+        let (r, asked) = asked_during(|| preview_window(&p, 512));
+        assert!(matches!(r, Ok(None)), "{r:?}");
+        assert!(asked.contains(&("plan buffer", MAX_PREVIEW_PLAN_BYTES)), "a file of exactly the cap is planned for: {asked:?}");
+
+        // empty, a byte, the header's length less one, exactly, and one more: of zeros and of 0xFF (no format magic)
+        let prefix = PLAN_PREFIX as usize;
+        for len in [0usize, 1, 3, 15, 16, 4095, 4096, 4097, prefix - 1, prefix, prefix + 1] {
+            for fill in [0u8, 0xFF] {
+                std::fs::write(&path, vec![fill; len]).unwrap();
+                let r = preview_window(&p, 512);
+                assert!(matches!(r, Ok(None)), "{len} bytes of {fill:#x}: {r:?}");
+            }
+        }
+
+        // a real structure cut short at every length around the header's end and inside the first IFD: declined or
+        // answered, never an error or a panic
+        let whole = planned_dng(0, 4000);
+        for len in [4, 7, 8, 9, 15, 16, 100, 4096, 20_000, prefix - 1, prefix, prefix + 1, whole.len() - 1] {
+            std::fs::write(&path, &whole[..len]).unwrap();
+            let r = preview_window(&p, 512);
+            assert!(r.is_ok(), "the first {len} of {} bytes: {r:?}", whole.len());
+        }
+    }
+
+    /// A RAF header's preview extent as the quick path reads it, next to what `lcc_raw` reads from the same bytes.
+    /// The two are known to differ (the engine's reader exists to grow the prefix before the container reader runs):
+    /// `lcc_raw` wants the 108-byte header and clamps to the buffer it is given, the engine wants the 92 bytes the two
+    /// numbers sit in and reports what the header declares. Where both answer for a buffer that holds the whole
+    /// declared range they agree; every other row pins the difference rather than lets it widen.
+    #[test]
+    fn a_rafs_preview_extent_agrees_with_the_raw_reader_where_it_can() {
+        fn raf_header(len: usize, offset: u32, jpeg_len: u32) -> Vec<u8> {
+            let mut h = vec![0u8; len];
+            let magic = b"FUJIFILMCCD-RAW ";
+            h[..len.min(magic.len())].copy_from_slice(&magic[..len.min(magic.len())]);
+            if len >= 92 {
+                h[84..88].copy_from_slice(&offset.to_be_bytes());
+                h[88..92].copy_from_slice(&jpeg_len.to_be_bytes());
+            }
+            h
+        }
+        // what lcc_raw's reader says: where the preview ends in the buffer it was given
+        let raw_end = |h: &[u8]| lcc_raw::bounded_preview(h).map(|r| r.offset + r.window_len);
+        let engine = raf_preview_extent;
+        let with_body = |len: usize, offset: u32, jpeg_len: u32| {
+            let mut h = raf_header(len, offset, jpeg_len);
+            h.resize(len.max(offset as usize + jpeg_len as usize), 0);
+            h
+        };
+
+        // buffers that hold the whole declared range: the two agree
+        for (offset, jpeg_len) in [(160u32, 1000u32), (108, 1), (120, 4096), (1, 1), (20, 8), (107, 5000)] {
+            let h = with_body(108, offset, jpeg_len);
+            let want = u64::from(offset) + u64::from(jpeg_len);
+            assert_eq!(engine(&h), Some(want), "engine: offset {offset} length {jpeg_len}");
+            assert_eq!(raw_end(&h), Some(want), "lcc_raw: offset {offset} length {jpeg_len}");
+        }
+        // a zero offset or a zero length is no preview, whichever of the two it is (not `||` for `&&`)
+        for (offset, jpeg_len) in [(0u32, 0u32), (0, 1000), (160, 0)] {
+            let h = with_body(160, offset, jpeg_len);
+            assert_eq!(engine(&h), None, "engine: offset {offset} length {jpeg_len}");
+            assert_eq!(raw_end(&h), None, "lcc_raw: offset {offset} length {jpeg_len}");
+        }
+        // not a RAF: no magic, a partial magic, nothing
+        let mut not_raf = raf_header(160, 160, 1000);
+        not_raf[0] = b'X';
+        assert_eq!((engine(&not_raf), raw_end(&not_raf)), (None, None));
+        assert_eq!((engine(&b"FUJIFILMCCD-RAW"[..14]), raw_end(&b"FUJIFILMCCD-RAW"[..14])), (None, None));
+        assert_eq!((engine(&[]), raw_end(&[])), (None, None));
+
+        // DIFFERENCE: the header's length. lcc_raw refuses a buffer under 108 bytes; the engine needs only the 92 that hold the numbers
+        for len in [91usize, 92, 100, 107, 108] {
+            let h = raf_header(len, 160, 1000);
+            let (e, r) = (engine(&h), raw_end(&h));
+            if len < 92 {
+                assert_eq!((e, r), (None, None), "{len}-byte header: too short for either");
+            } else if len < 108 {
+                assert_eq!((e, r), (Some(1160), None), "{len}-byte header: the engine reads the numbers, lcc_raw wants 108 bytes");
+            } else {
+                assert_eq!(e, Some(1160), "{len}-byte header");
+                // (the buffer stops at the header: lcc_raw's range reaches past it, so it declines; see the next rows)
+                assert_eq!(r, None, "{len}-byte header: the declared range is past the buffer");
+            }
+        }
+        // DIFFERENCE: a buffer that stops inside the declared range. The engine reports the declared end (that is what the
+        // prefix is grown to); lcc_raw clamps to what it was given and so answers with the buffer's own end
+        let mut cut = raf_header(160, 160, 1000);
+        cut.resize(400, 0);
+        assert_eq!(engine(&cut), Some(1160));
+        assert_eq!(raw_end(&cut), Some(400), "lcc_raw clamps a range that runs past the buffer (it cannot see the rest)");
+        // DIFFERENCE: a range beyond a 32-bit sum. The engine adds in 64 bits and reports it (the caller's cap refuses it);
+        // lcc_raw has no buffer that holds it and answers None
+        let huge = raf_header(160, u32::MAX, u32::MAX);
+        assert_eq!(engine(&huge), Some(2 * u64::from(u32::MAX)), "no overflow: the sum is a u64");
+        assert_eq!(raw_end(&huge), None);
+        let edge = raf_header(160, u32::MAX, 1);
+        assert_eq!(engine(&edge), Some(u64::from(u32::MAX) + 1));
+        assert_eq!(raw_end(&edge), None);
+    }
+
+    /// What the memory gate counts for a file is its own pixels at the route's per-pixel cost: the dearer cost when the
+    /// file seems to carry a profile (its `acsp` signature in the first [`ICC_SCAN`] bytes, whole), the cheaper one when
+    /// it does not (the signature starting at the last byte scanned, or past it), and the raw's size times its expansion
+    /// for a raw whatever its pixels say.
+    #[test]
+    fn the_load_weight_counts_a_profile_only_within_the_scan() {
+        let (w, h) = (1600u32, 1200u32);
+        let flat = vec![90u8; (w * h * 3) as usize];
+        let png = lcc_codecs::encode_png(&EncodeImage::new(w, h, 3, Samples::U8(&flat)), &EncodeMeta::default()).unwrap();
+        let pixels = u64::from(w) * u64::from(h);
+        assert!(!png.windows(4).any(|x| x == b"acsp"), "the fixture carries no signature of its own");
+        let weight_with_sig_at = |at: Option<usize>| {
+            let mut bytes = png.clone();
+            bytes.resize(ICC_SCAN + 64, 0);
+            if let Some(at) = at {
+                bytes[at..at + 4].copy_from_slice(b"acsp");
+            }
+            (load_weight(&bytes, usize::MAX) as u64, bytes.len() as u64)
+        };
+        let (plain, len) = weight_with_sig_at(None);
+        assert_eq!(plain, len + pixels * DECODE_BYTES_PER_PIXEL, "no profile: the cheap route");
+        // the last window of the scan holds the signature whole, one byte later it straddles the end of the scan
+        for (at, found) in [(100, true), (ICC_SCAN - 5, true), (ICC_SCAN - 4, true), (ICC_SCAN - 3, false), (ICC_SCAN, false), (ICC_SCAN + 60, false)]
+        {
+            let (weight, len) = weight_with_sig_at(Some(at));
+            let want = if found { CMS_DECODE_BYTES_PER_PIXEL } else { DECODE_BYTES_PER_PIXEL };
+            assert_eq!(weight, len + pixels * want, "signature at {at} (the scan ends at {ICC_SCAN}): {}", if found { "found" } else { "not seen" });
+        }
+        // a file shorter than the scan is scanned to its end
+        let mut short = png.clone();
+        short.extend_from_slice(b"acsp");
+        assert_eq!(
+            load_weight(&short, usize::MAX) as u64,
+            short.len() as u64 + pixels * CMS_DECODE_BYTES_PER_PIXEL,
+            "a signature in the file's last 4 bytes"
+        );
+
+        // a raw counts its size times the expansion (3 for a thumbnail, 6 otherwise), however many pixels its header names
+        let raf = raf_with_embedded_jpeg(&[0xFF, 0xD8, 0xFF, 0xD9], 1000);
+        assert!(lcc_raw::probe(&raf).is_some(), "the fixture is a raw");
+        let edge = crate::media::SourceLevel::Thumb.max_edge();
+        assert_eq!(load_weight(&raf, edge), raf.len() * 3);
+        assert_eq!(load_weight(&raf, edge + 1), raf.len() * 6);
+    }
+
+    /// Hostile bytes of every kind a raw or an image arrives as — nothing, one byte, a block of 0xFF or zeros, and a real
+    /// header cut at each length around where its fields end — are described or refused by the probe and the loader, never a
+    /// panic; and what is empty is refused by both.
+    #[test]
+    fn hostile_bytes_are_refused_not_crashed_on() {
+        let jpeg = {
+            let rgb = vec![50u8; 16 * 16 * 3];
+            encode_jpeg(&EncodeImage::new(16, 16, 3, Samples::U8(&rgb)), 90, ChromaSubsampling::S420, &EncodeMeta::default()).unwrap()
+        };
+        let png = lcc_codecs::encode_png(&EncodeImage::new(16, 16, 3, Samples::U8(&vec![50u8; 16 * 16 * 3])), &EncodeMeta::default()).unwrap();
+        let raf = raf_with_embedded_jpeg(&jpeg, 64);
+        let dng = planned_dng(0, 64);
+        let mut inputs: Vec<(String, Vec<u8>)> = vec![
+            ("empty".into(), vec![]),
+            ("one byte".into(), vec![0xFF]),
+            ("4096 x 0xFF".into(), vec![0xFF; 4096]),
+            ("4096 x 0".into(), vec![0; 4096]),
+        ];
+        for (kind, whole, cuts) in [
+            ("RAF", &raf, vec![1usize, 15, 16, 83, 84, 87, 88, 91, 92, 107, 108, 159, 160, 161]),
+            ("DNG", &dng, vec![1, 2, 3, 4, 7, 8, 9, 15, 16, 100, 1000, 4096]),
+            ("JPEG", &jpeg, vec![1, 2, 3, 4, 10, 20, 100]),
+            ("PNG", &png, vec![1, 7, 8, 12, 16, 23, 24, 32, 33, 40]),
+        ] {
+            for cut in cuts {
+                inputs.push((format!("{kind} cut at {cut}"), whole[..cut.min(whole.len())].to_vec()));
+            }
+            inputs.push((format!("{kind} whole"), whole.to_vec()));
+        }
+        let names = [
+            "a.NEF",
+            "a.nrw",
+            "a.ARW",
+            "a.cr2",
+            "a.CR3",
+            "a.crw",
+            "a.DNG",
+            "a.RAF",
+            "a.rw2",
+            "a.ORF",
+            "a.pef",
+            "a.srw",
+            "a.3fr",
+            "a.iiq",
+            "a.x3f",
+            "a.mos",
+            "a.fff",
+            "a.gpr",
+            "a.fits",
+            "a.jpg",
+            "a.png",
+            "a.tif",
+            "a.heic",
+            "a.psd",
+            "a.webp",
+            "a.bmp",
+            "a.gif",
+            "noextension",
+            "",
+        ];
+        // `lcc_codecs` catches a decoder's panic and answers it as an error: that is a crash the user was spared, not a
+        // refusal, and it is a bug to fix. The probe and the loader hand their callers text, so the error's type
+        // (`lcc_codecs::Error::is_caught_panic`) is gone by here: what survives is the guards' own count of the panics they
+        // caught (`lcc_codecs::caught_panics`), which moves for every guard of the crate whatever the caller made of the
+        // error and whatever it says (a panic one of the engine's own layers hid by turning the error into something else
+        // moves it too). It is process-wide, so it is read around each call: another test's decoder that panicked at that
+        // moment would fail this one, and that is a bug to see in either.
+        fn without_a_caught_panic<T>(what: &str, call: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+            let before = lcc_codecs::caught_panics();
+            let r = call();
+            assert_eq!(
+                lcc_codecs::caught_panics(),
+                before,
+                "{what}: a decoder panicked and the guard turned it into an error ({:?})",
+                r.as_ref().err()
+            );
+            r
+        }
+        for (what, bytes) in &inputs {
+            for name in names {
+                let probed = without_a_caught_panic(&format!("{name:?} with {what}"), || probe_bytes(name, bytes));
+                if bytes.is_empty() {
+                    assert!(probed.is_err(), "{name:?} with {what}: {probed:?}");
+                }
+            }
+            for edge in [0usize, 1, 64] {
+                let loaded = without_a_caught_panic(&format!("load at {edge} px of {what}"), || load_bytes(bytes, edge));
+                if bytes.is_empty() {
+                    assert!(loaded.is_err(), "load at {edge} px of {what}: refused");
+                }
+            }
+        }
+        // the shapes that must also describe themselves: the whole fixtures probe and load
+        for (name, whole) in [("a.jpg", &jpeg), ("a.png", &png)] {
+            let info = probe_bytes(name, whole).expect("the whole file probes");
+            assert_eq!((info.width, info.height), (16, 16), "{name}");
+            assert!(load_bytes(whole, 64).is_ok(), "{name}");
+        }
+    }
+
+    /// A header that fits no preview, and a window that is no image, give no picture (the caller's cue to read the file
+    /// whole), whatever the box asked for: nothing, two bytes, a lone JPEG start, a box of 0.
+    #[test]
+    fn the_quick_preview_gives_no_picture_for_what_is_not_one() {
+        let rgb = vec![80u8; 24 * 16 * 3];
+        let jpeg = encode_jpeg(&EncodeImage::new(24, 16, 3, Samples::U8(&rgb)), 90, ChromaSubsampling::S420, &EncodeMeta::default()).unwrap();
+        for window in [&[][..], &[0xFF, 0xD8][..], &[0xFF][..], &[0u8; 64][..], &jpeg[..jpeg.len() / 2]] {
+            for adobe in [false, true] {
+                for edge in [0usize, 1, 512] {
+                    let r = quick_image_srgb(&[], window, adobe, edge);
+                    assert!(r.is_none(), "a {}-byte window, adobe {adobe}, edge {edge}", window.len());
+                }
+            }
+        }
+        // a real picture at a box of 0 or 1 comes back no bigger than the box asks for (never a zero-size picture handed on as one)
+        for edge in [1usize, 2, 8] {
+            let picture = quick_image_srgb(&[], &jpeg, false, edge).expect("a whole JPEG decodes");
+            assert!(picture.width.max(picture.height) <= edge.max(1), "edge {edge}: {}x{}", picture.width, picture.height);
+            assert!(picture.width > 0 && picture.height > 0);
+        }
+        let zero = quick_image_srgb(&[], &jpeg, false, 0);
+        assert!(zero.is_none_or(|p| p.width > 0 && p.height > 0), "a box of 0 gives no picture or a real one");
+    }
+
+    /// A prefix is read from the start of the file, and a file shorter than the size it was said to have is an error (a file
+    /// that shrank under us), not a short answer.
+    #[test]
+    fn a_prefix_of_a_file_that_shrank_is_an_error() {
+        let dir = lcc_testkit::TempDir::new("lc-files-prefix-shrunk");
+        let path = dir.path().join("a.bin");
+        std::fs::write(&path, [9u8; 10]).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let p = path.to_string_lossy();
+        assert!(read_prefix_at(&mut file, &p, 15, 20).is_err(), "said to be 20 bytes, is 10");
+        assert!(read_prefix_at(&mut file, &p, 10, 20).is_ok());
+        assert!(read_prefix_at(&mut file, &p, 10, 10).is_ok(), "and again, the offset is rewound");
     }
 }

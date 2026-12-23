@@ -1346,13 +1346,7 @@ impl crate::Session {
         // only the patch: a spot over it (the patch carries its own shape, the spot marks where it is)
         let layer = read_patch(&dir.join(format!("{which}-0.lcpatch"))).ok()?;
         let [x0, y0, x1, y1] = layer.info.rect;
-        let frame = lcc_pipeline::geometry::Frame::with_lens(
-            p.width.max(1) as usize,
-            p.height.max(1) as usize,
-            &p.develop,
-            false,
-            crate::media::render_lens(p),
-        );
+        let frame = crate::media::render_frame(p);
         let (sw, sh) = (f64::from(layer.info.source_w.max(1)), f64::from(layer.info.source_h.max(1)));
         // its centre, oriented (lens corrections and perspective left out: the spot only marks the place)
         let Point { x: cx, y: cy } = frame.source_to_photo(Point::new((x0 + x1) / 2.0, (y0 + y1) / 2.0));
