@@ -909,6 +909,24 @@ mod tests {
     }
 
     #[test]
+    fn a_model_without_a_convolution_is_not_accelerated_and_still_runs_on_the_cpu() {
+        // activations only: a plan exists in principle, but there is nothing for a GPU to win, so no device form is made
+        let m = Model::from_bytes(&crate::tests::activations_only_model()).unwrap();
+        assert_eq!(m.steps.len(), 2, "the model is two activations");
+        assert!(!m.can_accelerate());
+        assert_eq!(m.device_steps(), (0, 2));
+        let x: Vec<f32> = (0..32).map(|i| i as f32 * 0.1 - 1.0).collect();
+        let why = m.accelerate(Arc::new(Reference::default()), &x, 1e-3, false).unwrap_err();
+        assert!(why.contains("no form the GPU runs"), "{why}");
+        assert!(m.accelerator().is_none());
+        let out = m.run(&[&x]).unwrap();
+        for (got, v) in out[0].iter().zip(&x) {
+            let want = 1.0 / (1.0 + (-v.max(0.0)).exp());
+            assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+        }
+    }
+
+    #[test]
     fn a_layer_the_device_cannot_run_leaves_nothing_behind_on_it() {
         // a convolution with a ReLU6 on it has no device form: the plan must not keep the convolution it began to lower
         let mut m = tiny();
