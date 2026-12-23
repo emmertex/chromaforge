@@ -2,8 +2,8 @@
 //! grid thumbnail, and its kept view, 1:1 view, variant and face-tile keys all fold in the photo (or its pixels), its
 //! settings and what the render depends on beyond them ([`KeyTerms`]), so a changed one is never answered with a
 //! picture made before it. The terms are of two kinds: those a launch can recompute from persisted content or state
-//! (a denoised picture's name, the fill network, the linear-DNG renderer, which AI models are installed and which files they are) are in every
-//! key; the counters that start again at 0 in each launch (the arrival number, the auto-mask model generation) are
+//! (a denoised picture's name, the fill network, the linear-DNG renderer, which AI models are installed and which files
+//! they are, what backed the render: the photo's own file or the stand-in for it) are in every key; the counters that start again at 0 in each launch (the arrival number, the auto-mask model generation) are
 //! only in keys that never leave the process, because a key written to the disk cache must read the same next time.
 
 use lcc_catalog::{Photo, PhotoId};
@@ -281,6 +281,51 @@ fn no_earlier_value_of_a_term_is_dropped_by_its_bound() {
         }
     }
     assert!(KeyTerms::max_stable_states() <= media::MAX_STABLE_STATES);
+}
+
+/// What backed a render is in a kept key by its value, which is kept on disk: the three values are written here and not
+/// read back from the enum (swapping two of them would move every key a stand-in made without moving a test), the list of
+/// variants is the whole enum (a fourth variant stops this from compiling until it is listed and given a value), and
+/// every one has its own value.
+#[test]
+fn the_stand_in_values_are_pinned_by_literals_and_the_list_holds_every_stand_in() {
+    use media::StandIn;
+    assert_eq!((StandIn::Own.term(), StandIn::SyncThumb.term(), StandIn::SmartPreview.term()), (0, 1, 2));
+    assert_eq!(StandIn::ALL, &[StandIn::Own, StandIn::SyncThumb, StandIn::SmartPreview]);
+    for stand_in in StandIn::ALL {
+        // (exhaustive: a variant added to the enum is a compile error here, which is where it is listed in the test above)
+        match stand_in {
+            StandIn::Own | StandIn::SyncThumb | StandIn::SmartPreview => {}
+        }
+    }
+    let mut terms: Vec<u64> = StandIn::ALL.iter().map(|s| s.term()).collect();
+    terms.dedup();
+    assert_eq!(terms.len(), StandIn::ALL.len(), "no two share a value");
+    assert_eq!(StandIn::default(), StandIn::Own);
+}
+
+/// Each stand-in but the one now is an earlier state of a photo that has a stand-in now, for any of the three: the states
+/// a discard of 1:1 previews looks under hold a picture made from each, and the row's bound is what holds them all. Read
+/// from the list of stand-ins, not from the row's own function (`no_earlier_value_of_a_term_is_dropped_by_its_bound`
+/// measures that against its own output).
+#[test]
+fn every_other_stand_in_is_an_earlier_state_of_a_photo_that_has_one() {
+    use media::StandIn;
+    let row = KeyTerms::TERMS.iter().find(|t| t.name == "stand_in").expect("the stand-in's row");
+    assert!(row.max_earlier >= StandIn::ALL.len() - 1, "the bound holds every other stand-in");
+    for now in StandIn::ALL.iter().filter(|s| **s != StandIn::Own) {
+        let mut want: Vec<u64> = StandIn::ALL.iter().map(|s| s.term()).filter(|t| *t != now.term()).collect();
+        want.sort_unstable();
+        let mut got = (row.earlier)(now.term());
+        got.sort_unstable();
+        assert_eq!(got, want, "{now:?}: the others");
+        let states = KeyTerms { stand_in: now.term(), ..KeyTerms::default() }.stable_states();
+        for from in StandIn::ALL {
+            assert!(states.iter().any(|t| t.stand_in == from.term()), "now {now:?}: a picture made from {from:?} is looked for");
+        }
+        assert_eq!(states[0].stand_in, now.term(), "the current one first");
+    }
+    assert!((row.earlier)(0x7777).len() <= row.max_earlier, "a value no stand-in has is held to the bound too");
 }
 
 /// The fill network a photo's 1:1 preview was made with may be any the app has (none installed, either network): the

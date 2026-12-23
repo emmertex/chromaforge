@@ -474,30 +474,44 @@ pub(crate) fn upright_size_swapped(pw: u32, ph: u32, w: usize, h: usize) -> bool
     (record - 1.0).abs() > 0.1 && near(decoded, 1.0 / record, 0.03) && !near(decoded, record, 0.1)
 }
 
-/// What backed a render of a photo: its own file, or a picture that stood in for an original that was not there. A kept
-/// picture is stored under it ([`KeyTerms::stand_in`]), so one made from a stand-in is never taken for the file's own,
-/// nor for what a better stand-in (the smart preview that arrives after the thumbnail) makes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum StandIn {
-    /// The photo's own file (every photo whose original is there).
-    #[default]
-    Own,
-    /// The thumbnail device sync brought.
-    SyncThumb,
-    /// The photo's smart preview.
-    SmartPreview,
+/// Defines [`StandIn`]: the enum, the list of its variants ([`StandIn::ALL`]) and the value each has in a key
+/// ([`StandIn::term`]) from the same lines, so a variant cannot be in one and not the other, and what reads the whole set
+/// (the earlier states a discard looks under, [`KeyTerms::stand_in`]'s row) is made from the list and not from a copy.
+/// The values are kept on disk: never reordered or reused, and `Own` stays 0 (which leaves every key of an ordinary photo
+/// as it was).
+macro_rules! stand_ins {
+    ($($(#[$doc:meta])* $variant:ident = $term:literal,)*) => {
+        /// What backed a render of a photo: its own file, or a picture that stood in for an original that was not there.
+        /// A kept picture is stored under it ([`KeyTerms::stand_in`]), so one made from a stand-in is never taken for the
+        /// file's own, nor for what a better stand-in (the smart preview that arrives after the thumbnail) makes.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub enum StandIn {
+            $($(#[$doc])* $variant,)*
+        }
+
+        impl StandIn {
+            /// Every stand-in, the photo's own file first.
+            pub const ALL: &'static [StandIn] = &[$(StandIn::$variant),*];
+
+            /// The value this is in a key ([`KeyTerms::stand_in`]): 0 for the photo's own file, which is what leaves every
+            /// key of an ordinary photo as it was. Never reordered or reused: it is kept on disk.
+            pub const fn term(self) -> u64 {
+                match self {
+                    $(StandIn::$variant => $term,)*
+                }
+            }
+        }
+    };
 }
 
-impl StandIn {
-    /// The value this is in a key ([`KeyTerms::stand_in`]): 0 for the photo's own file, which is what leaves every
-    /// key of an ordinary photo as it was. Never reordered or reused: it is kept on disk.
-    pub const fn term(self) -> u64 {
-        match self {
-            StandIn::Own => 0,
-            StandIn::SyncThumb => 1,
-            StandIn::SmartPreview => 2,
-        }
-    }
+stand_ins! {
+    /// The photo's own file (every photo whose original is there).
+    #[default]
+    Own = 0,
+    /// The thumbnail device sync brought.
+    SyncThumb = 1,
+    /// The photo's smart preview.
+    SmartPreview = 2,
 }
 
 /// A file that stands in for an original that is not there, and which kind of stand-in it is: chosen where the file is
@@ -2963,10 +2977,16 @@ fn other_model_sets(_: u64) -> Vec<u64> {
     std::iter::once(0).chain(alone.filter(|v| *v != 0)).collect()
 }
 
-/// The stand-ins a picture may have been made from before this one ([`StandIn::term`]): the other two of the three
-/// (the photo's own file, the thumbnail, the smart preview), the one now left out.
+/// How many stand-ins a picture may have been made from before the one it is made from now: every other one of
+/// [`StandIn::ALL`]. The row of [`KeyTerms::stand_in`] has it as its `up_to` and [`other_stand_ins`] never gives more
+/// (it is the one number both are made from).
+const OTHER_STAND_INS: usize = StandIn::ALL.len() - 1;
+
+/// The stand-ins a picture may have been made from before this one ([`StandIn::term`]): each of [`StandIn::ALL`] (the
+/// photo's own file, the thumbnail, the smart preview) but the one now, which is [`OTHER_STAND_INS`] of them for a value
+/// that is a stand-in's (a value that is none, which a key never has, gets as many as there are room for).
 fn other_stand_ins(now: u64) -> Vec<u64> {
-    [StandIn::Own, StandIn::SyncThumb, StandIn::SmartPreview].into_iter().map(StandIn::term).filter(|v| *v != now).take(2).collect()
+    StandIn::ALL.iter().map(|s| s.term()).filter(|v| *v != now).take(OTHER_STAND_INS).collect()
 }
 
 /// Defines [`KeyTerms`]: the struct and the one table of its terms ([`KeyTerms::TERMS`]) are made from the same lines,
@@ -2975,7 +2995,7 @@ fn other_stand_ins(now: u64) -> Vec<u64> {
 /// (its class, its field, its tag, what it is at the thumbnail level, its earlier values and how many at most) and its
 /// value where [`MediaCache::key_terms`] builds the struct (which names every field).
 macro_rules! key_terms {
-    ($($(#[$doc:meta])* $class:ident $field:ident = $tag:literal, at_thumb $thumb:ident, earlier $earlier:expr, up_to $max:literal;)*) => {
+    ($($(#[$doc:meta])* $class:ident $field:ident = $tag:literal, at_thumb $thumb:ident, earlier $earlier:expr, up_to $max:expr;)*) => {
         /// What a render of a photo with some settings depends on beyond its pixels, its settings and its size: the one
         /// place those terms are collected ([`MediaCache::key_terms`]) and the one way they enter a key
         /// ([`Self::persisted`], [`Self::fold`]). Every cache key of a render takes its terms from here, so a term added
@@ -2983,7 +3003,8 @@ macro_rules! key_terms {
         ///
         /// There are two kinds ([`Class`]), and a key takes the kind that fits where it lives:
         /// - **stable** terms are computed from persisted content or state (a denoised picture's name, the Content-Aware
-        ///   fill network, the linear-DNG renderer, which AI models are installed and which files they are), so a launch
+        ///   fill network, the linear-DNG renderer, which AI models are installed and which files they are, and what
+        ///   backed the render: the photo's own file or the thumbnail or smart preview that stood in for it), so a launch
         ///   that knows them has the same value as the last one for the same photo in the same state. A launch may not
         ///   know one yet: the linear-DNG term is 0 until a header of the photo has been read in this process, and the
         ///   models' term is 0 until the models are installed (they load after the session starts), so early in a launch
@@ -3035,7 +3056,7 @@ key_terms! {
     /// stand-in is kept under its value and found only by a job that expects the same stand-in, so the better file's
     /// arrival (or the original's return) finds none of them. 0 at the thumbnail level, which the better file changes
     /// little of.
-    Stable stand_in = 0x09, at_thumb Zero, earlier other_stand_ins, up_to 2;
+    Stable stand_in = 0x09, at_thumb Zero, earlier other_stand_ins, up_to OTHER_STAND_INS;
     /// Per process: the auto-mask model generation plus one (so a fresh process is not 0), for such a photo.
     PerProcess model_generation = 0x05, at_thumb Keep, earlier never, up_to 0;
     /// Per process: the last arrival of the photo's file from another device ([`MediaCache::arrival`]): 0 for none, and
