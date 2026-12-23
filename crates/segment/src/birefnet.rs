@@ -1259,6 +1259,21 @@ mod tests {
         }
         let e = load_map("bn-other-kind", &t).err().unwrap().to_string();
         assert!(e.contains("not a batch-norm"), "{e}");
+        // the same table as `lcc-gpu`'s loader test: weight, bias and running_var without the running mean is refused too
+        let mut t = base.clone();
+        t.remove(&format!("{bn}.running_mean"));
+        let e = load_map("bn-no-mean", &t).err().unwrap().to_string();
+        assert!(e.contains(&format!("`{bn}` is not a batch-norm layer (no running statistics)")), "{e}");
+        for keep in ["weight", "bias", "running_var"] {
+            let mut t = base.clone();
+            for n in ["weight", "bias", "running_mean", "running_var"] {
+                if n != keep {
+                    t.remove(&format!("{bn}.{n}"));
+                }
+            }
+            let e = load_map("bn-one-tensor", &t).err().unwrap().to_string();
+            assert!(e.contains("not a batch-norm"), "{keep}: {e}");
+        }
         // statistics without the scale: the folded layer cannot be built either
         let mut t = base.clone();
         t.remove(&format!("{bn}.weight"));

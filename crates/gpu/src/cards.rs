@@ -344,9 +344,11 @@ enum HelperWord {
 
 impl HelperWord {
     fn of(text: &str) -> Option<HelperWord> {
+        if crate::is_off_word(text) {
+            return Some(HelperWord::Off);
+        }
         match text.trim().to_ascii_lowercase().as_str() {
             "auto" | "automatic" => Some(HelperWord::Auto),
-            "off" | "none" | "no" | "0" | "false" => Some(HelperWord::Off),
             "same" => Some(HelperWord::Same),
             _ => None,
         }
@@ -534,6 +536,30 @@ pub(crate) fn first_report_of_missing(key: &AdapterKey) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every word that switches one GPU setting off switches all of them off, in any case and with spaces round it:
+    /// the helper's setting and variable, the backend list (which also takes `cpu`) and the process-wide `GPU` switch.
+    #[test]
+    fn one_vocabulary_of_switched_off_words() {
+        use crate::backend::{BackendChoice, parse_backends};
+        for word in crate::OFF_WORDS {
+            for text in [word.to_string(), word.to_uppercase(), format!("  {word}\t")] {
+                assert!(crate::is_off_word(&text), "{text:?}");
+                assert_eq!(HelperChoice::parse_setting(&text), HelperChoice::Off, "setting {text:?}");
+                assert_eq!(HelperChoice::parse_variable(&text), Some(HelperChoice::Off), "variable {text:?}");
+                assert_eq!(parse_backends(&text), Some(BackendChoice::Off), "backends {text:?}");
+            }
+        }
+        // `cpu` is a backend name (compute on the CPU), not a switch word of the other settings
+        assert_eq!(parse_backends("CPU"), Some(BackendChoice::Off));
+        assert!(!crate::is_off_word("cpu"));
+        assert_eq!(HelperChoice::parse_variable("cpu"), Some(HelperChoice::Named("cpu".into())));
+        // near misses stay what they were: an unknown backend list, not an off word
+        for text in ["", "offf", "of", "00", "nope", "falsey"] {
+            assert!(!crate::is_off_word(text), "{text:?}");
+            assert_ne!(parse_backends(text), Some(BackendChoice::Off), "backends {text:?}");
+        }
+    }
 
     fn info(name: &str, vendor: u32, device: u32, t: wgpu::DeviceType) -> wgpu::AdapterInfo {
         wgpu::AdapterInfo { name: name.into(), vendor, device, ..wgpu::AdapterInfo::new(t, wgpu::Backend::Dx12) }
