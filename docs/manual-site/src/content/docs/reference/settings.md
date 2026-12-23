@@ -174,6 +174,10 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
 - **Keywords of the selection**: whole names, or grouped by parent.
 - **List User Presets first**, and whether this catalog keeps its own presets, profiles and habits.
 
+### Dragging a crop
+- **When dragging a crop, move**: **Photo** (the default) or **Crop box**. What a drag inside the crop box moves; see
+  [Crop and straighten](../../develop/crop/).
+
 ### Detail view and eye focus strip
 - **Show the Navigator while zoomed in**, **Hide filter text in Develop mode** and the **Info overlay** (Off, Info 1,
   Info 2; View ▸ View Options chooses the lines).
@@ -250,8 +254,9 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
 
 ### Tool Row and Masking
 - **Tool Row**: show or hide each button under the histogram (Crop, Remove, Red Eye, Masking, Browse Profiles, and
-  the Compact layout's Reset). Edit always stays. Right-click the row to do the same, or to move a button left or
-  right (`panel.show`, `panel.order`).
+  the Compact layout's Reset). Edit always stays. Right-click the row to do the same (`panel.show`). Drag a button
+  along the row to move it, in the Classic and Compact layouts alike; a line shows where it lands (`panel.order`).
+  The order is saved with the catalog.
 - **Detach the mask list** (off by default): the masks show in a window of their own over the photo, which you can
   move and resize. Feather, Refine Edges and the mask's sliders stay in the panel. Right-click the window, or a mask,
   to dock it again (`view.masksDetached {on}`).

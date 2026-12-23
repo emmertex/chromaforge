@@ -113,7 +113,7 @@ fn merged_renames_coalesce_physical_moves_and_keep_retry_inverses_and_journal() 
     let renamed = fs.listing();
     s.merge_undo(2, "Rename Twice");
     assert_eq!(s.undo.len(), 1);
-    let moves: Vec<_> = s.file_moves(&s.undo.last().unwrap().op).iter().map(|(from, to)| (slash(from), slash(to))).collect();
+    let moves: Vec<_> = s.file_moves_of(s.undo.last().unwrap()).iter().map(|(from, to)| (slash(from), slash(to))).collect();
     assert_eq!(moves, vec![("/p/final.jpg".to_string(), "/p/a.jpg".to_string())]);
     // First exercise the ordinary merged step, before any corrective paths exist.
     for redo in [false, true] {
@@ -125,7 +125,7 @@ fn merged_renames_coalesce_physical_moves_and_keep_retry_inverses_and_journal() 
     for redo in [false, true, false] {
         select(&mut s, &[2], 2);
         let entry = if redo { s.redo.last().unwrap() } else { s.undo.last().unwrap() };
-        let moves = s.file_moves(&entry.op);
+        let moves = s.file_moves_of(entry);
         assert_eq!(moves.len(), 1, "virtual copies must share the final physical move");
         let (from, to) = &moves[0];
         let sidecar = sidecar_path(from, SidecarNaming::Stem).to_string_lossy().into_owned();
@@ -192,7 +192,7 @@ fn partial_file_history_failures_retry_without_losing_either_inverse_or_journal(
         // failure with no moves must keep those corrections; a final retry round-trips them.
         for attempt in 0..2 {
             let entry = if redo { s.redo.last().unwrap() } else { s.undo.last().unwrap() };
-            let moves = s.file_moves(&entry.op);
+            let moves = s.file_moves_of(entry);
             assert_eq!(moves.len(), 3 - attempt);
             *fs.fail.borrow_mut() = vec![moves[1].0.clone(), moves[0].1.clone()];
             let history = (s.undo.len(), s.redo.len());
@@ -203,7 +203,7 @@ fn partial_file_history_failures_retry_without_losing_either_inverse_or_journal(
             assert_file_catalog_and_journal(&s, &fs, &store);
         }
         let entry = if redo { s.redo.last().unwrap() } else { s.undo.last().unwrap() };
-        let moves = s.file_moves(&entry.op);
+        let moves = s.file_moves_of(entry);
         assert_eq!(moves.len(), 1);
         *fs.fail.borrow_mut() = vec![moves[0].0.clone()];
         let unchanged = fs.listing();
@@ -234,7 +234,7 @@ fn history_retries_both_sidecar_styles_after_following_a_photo_with_failed_rollb
     for redo in [false, true] {
         for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
             let (mut s, fs, store) = sidecar_history_fixture(redo);
-            let moves = s.file_moves(&sidecar_history_entry(&s, redo).op);
+            let moves = s.file_moves_of(sidecar_history_entry(&s, redo));
             assert_eq!(moves.len(), 1);
             let (from, to) = &moves[0];
             let from = from.clone();
@@ -246,7 +246,7 @@ fn history_retries_both_sidecar_styles_after_following_a_photo_with_failed_rollb
             let error = file_history_step(&mut s, &fs, redo).unwrap_err().to_string();
             assert!(error.contains("could not be moved back"), "{error}");
             assert_eq!(s.catalog.photo(PhotoId(1)).unwrap().source, Source::File { path: to.clone() });
-            assert!(s.file_moves(&sidecar_history_entry(&s, redo).op).is_empty(), "the photo already followed its destination");
+            assert!(s.file_moves_of(sidecar_history_entry(&s, redo)).is_empty(), "the photo already followed its destination");
             let expected_pending = if naming == SidecarNaming::Stem { 4 } else { 2 };
             assert_eq!(sidecar_history_entry(&s, redo).retry_sidecars.len(), expected_pending);
             assert_file_catalog_and_journal(&s, &fs, &store);
@@ -307,7 +307,7 @@ fn history_repairs_a_sidecar_whose_rollback_failed_before_retrying_the_photo() {
 
     for redo in [false, true] {
         let (mut s, fs, store) = sidecar_history_fixture(redo);
-        let moves = s.file_moves(&sidecar_history_entry(&s, redo).op);
+        let moves = s.file_moves_of(sidecar_history_entry(&s, redo));
         let (from, to) = &moves[0];
         let from = from.clone();
         let to = to.clone();
@@ -424,7 +424,7 @@ fn discarded_file_history_keeps_sidecar_repairs_without_stale_catalog_inverses()
     for redo in [false, true] {
         for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
             let (mut s, fs, store) = sidecar_history_fixture(redo);
-            let moves = s.file_moves(&sidecar_history_entry(&s, redo).op);
+            let moves = s.file_moves_of(sidecar_history_entry(&s, redo));
             let (from, to) = moves[0].clone();
             let failing = sidecar_path(&from, naming).with_extension("XMP");
             *fs.fail.borrow_mut() = vec![failing.to_string_lossy().into_owned(), to.clone()];
@@ -525,7 +525,7 @@ fn merged_rename_failure_keeps_rolled_back_photo_identity() {
     );
     s.merge_undo(3, "Rename Three Times");
     assert_eq!((s.undo.len(), s.redo.len()), (1, 0));
-    let moves: Vec<_> = s.file_moves(&s.undo.last().unwrap().op).iter().map(|(from, to)| (slash(from), slash(to))).collect();
+    let moves: Vec<_> = s.file_moves_of(s.undo.last().unwrap()).iter().map(|(from, to)| (slash(from), slash(to))).collect();
     assert_eq!(moves, vec![("/p/d.jpg".to_string(), "/p/b.jpg".to_string()), ("/p/c.jpg".to_string(), "/p/a.jpg".to_string())]);
     // The second photo move sticks; the preceding d -> b move must roll back to d.
     *fs.fail.borrow_mut() = vec!["/p/c.xmp".into(), "/p/a.jpg".into()];

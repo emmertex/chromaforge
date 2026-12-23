@@ -1354,8 +1354,7 @@ fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, CommandError> {
                     } else {
                         crate::i18n::tr_format!("Printed {n} page(s) to file", n = v.field("pages"))
                     };
-                    let warnings: Vec<&str> = v.field("warnings").as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-                    msg += &crate::export_task::warnings_note(&warnings);
+                    msg += &crate::export_task::warnings_note(&lcc_engine::export_warnings::warnings_of(&v));
                     app.print.last = Some(v);
                     app.toast(ctx, msg);
                 }

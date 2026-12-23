@@ -33,11 +33,11 @@ fn a_file_date_guess_is_never_exported_as_the_capture_time() {
     let p = s.catalog.photo(id).unwrap();
     assert!(p.captured_fallback.is_some() && p.captured == p.captured_fallback, "fixture: the capture time is the file-date guess");
     let e = export_photo(&mut s, id, &ExportOptions::default(), 1).unwrap();
-    assert_eq!(lcc_meta::extract(&e.bytes).capture_time, None, "the file-date guess was exported as the capture time");
+    assert_eq!(lcc_meta::extract(&e.contents().unwrap()).capture_time, None, "the file-date guess was exported as the capture time");
     // a capture time the user sets is the photo's own, and is written
     s.execute("photo.setCaptureTime", &json!({"ids": [id.0], "time": "2001-02-03T04:05:06"})).unwrap();
     let e = export_photo(&mut s, id, &ExportOptions::default(), 1).unwrap();
-    assert_eq!(lcc_meta::extract(&e.bytes).capture_time.map(|d| d.to_iso()).as_deref(), Some("2001-02-03T04:05:06"));
+    assert_eq!(lcc_meta::extract(&e.contents().unwrap()).capture_time.map(|d| d.to_iso()).as_deref(), Some("2001-02-03T04:05:06"));
 }
 
 /// A watermark graphic that can't be read (moved, from a preset made on another computer, not an image) used to be
@@ -101,7 +101,7 @@ fn every_format_carries_the_metadata_or_says_what_it_left_out() {
         let e = export_photo(&mut s, id, &o, 1).unwrap();
         if format == ExportFormat::Exr {
             // the copyright is in the `owner` attribute (#1806); the title and keywords have none
-            assert_eq!(exr_header(&e.bytes).owner.map(|t| t.to_string()).as_deref(), Some("ContentsCopyright"));
+            assert_eq!(exr_header(&e.contents().unwrap()).owner.map(|t| t.to_string()).as_deref(), Some("ContentsCopyright"));
             let w = e.warnings.join("\n");
             assert!(["OpenEXR", "title", "keywords"].iter().all(|word| w.contains(word)), "{format:?}: no word of what was left out: {w:?}");
             assert!(!w.contains("copyright,") && !w.contains("its copyright"), "{format:?}: the copyright was written: {w:?}");
@@ -109,12 +109,12 @@ fn every_format_carries_the_metadata_or_says_what_it_left_out() {
         }
         if format == ExportFormat::Tiff {
             // the Exif part in the TIFF's own IFDs (not only in its XMP), which readers that look at Exif only see
-            let tiff = lcc_tiff::Tiff::parse(&e.bytes).unwrap();
+            let tiff = lcc_tiff::Tiff::parse(&e.contents().unwrap()).unwrap();
             let ifd0 = &tiff.ifds[0];
             assert_eq!(ifd0.string(lcc_tiff::tags::COPYRIGHT).as_deref(), Some("ContentsCopyright"), "{format:?}: the Exif copyright");
             assert!(ifd0.exif.is_some(), "{format:?}: an Exif IFD");
         }
-        let back = lcc_meta::extract(&e.bytes);
+        let back = lcc_meta::extract(&e.contents().unwrap());
         assert_eq!(back.copyright.as_deref(), Some("ContentsCopyright"), "{format:?}: the copyright");
         if format == ExportFormat::Avif {
             let w = e.warnings.join("\n");
@@ -186,7 +186,7 @@ fn the_metadata_policy_holds_in_every_format() {
                     resize: Some(crate::export::Resize::long_edge(64)),
                     ..Default::default()
                 };
-                let b = lcc_meta::extract(&export_photo(&mut s, id, &o, 1).unwrap().bytes);
+                let b = lcc_meta::extract(&export_photo(&mut s, id, &o, 1).unwrap().into_contents().unwrap());
                 let rights = policy != MetadataPolicy::None;
                 let contact = matches!(policy, MetadataPolicy::CopyrightContact | MetadataPolicy::All | MetadataPolicy::AllExceptCamera);
                 let described = matches!(policy, MetadataPolicy::All | MetadataPolicy::AllExceptCamera);
@@ -248,7 +248,7 @@ fn the_metadata_policy_holds_in_openexr_headers() {
                 resize: Some(crate::export::Resize::long_edge(64)),
                 ..Default::default()
             };
-            let a = exr_header(&export_photo(&mut s, id, &o, 1).unwrap().bytes);
+            let a = exr_header(&export_photo(&mut s, id, &o, 1).unwrap().into_contents().unwrap());
             let described = matches!(policy, MetadataPolicy::All | MetadataPolicy::AllExceptCamera);
             let got = |name: &str, present: bool, want: bool| assert_eq!(present, want, "{at}: {name}");
             got("owner", a.owner.map(|t| t.to_string()).as_deref() == Some("PolicyCopyright"), policy != MetadataPolicy::None);

@@ -170,3 +170,12 @@ colour must differ.
 - **People and person pages**: face cards use the grey of a grid cell, the count badge and the name under the face, and a white border on the open person.
 - **Photo menu**: the right-click menu lists the shortcut of each command in a column of its own.
 - Classic and Modern draw as before.
+
+## Export (package nui-export)
+
+- **One Export popup** over whichever module shows: File > Export, Shift+Cmd/Ctrl+E, the Export commands and the Export key all open it, and Esc closes it. The photos stay where they are.
+- **Preset groups** on the left: built-in and your own groups, drag a preset to move it, tick several presets and one press runs them all (the key reads "Export 412 x 2"). While an export runs the key reads "Add to queue".
+- **Settings** on the right in cards: Save to, File name, File settings, Image sizing, Sharpening, Photo info, Watermark and After export. The bottom bar says what will be written and where.
+- **File name** has name blocks as pills, a name preset menu, Start at N and the first file name as it will be written. Rename uses the same box and remembers it per library.
+- The popup keeps its width while the pointer moves over it.
+- Classic and Modern keep the Export module and the Export dialog as before.

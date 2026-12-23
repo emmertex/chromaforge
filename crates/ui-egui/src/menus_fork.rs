@@ -238,6 +238,9 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
             let Some(z) = app.ui.choose_zoom_level(level) else {
                 return Some(Err(format!("view.zoomLevel: unknown level `{level}` ({LEVELS})")));
             };
+            if z == crate::state::Zoom::Fit {
+                app.crop_hold = None;
+            }
             app.ui.zoom = z;
             app.ui.zoom_anim = true;
             Ok(json!({"zoom": z}))

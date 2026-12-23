@@ -142,3 +142,48 @@ fn as_the_cli_it_names_itself_in_a_library_lock() {
         assert!(holder.wait().expect("waits").success(), "{how}");
     }
 }
+
+/// The program started under a name that isn't the tool's: what a resolved link looks like (`realpath`,
+/// Python's `Path.resolve()`).
+#[cfg(unix)]
+fn under_another_name(tag: &str) -> (Command, lcc_testkit::TempDir) {
+    let dir = lcc_testkit::TempDir::new(&format!("app-resolved-{tag}"));
+    let link = dir.path().join("resolved-app");
+    std::os::unix::fs::symlink(APP, &link).expect("a link to the app");
+    let mut c = Command::new(&link);
+    quiet(&mut c);
+    (c, dir)
+}
+
+#[cfg(unix)]
+#[test]
+fn started_under_another_name_a_cli_command_says_how_to_reach_the_cli() {
+    let (c, _dir) = under_another_name("hint");
+    let out = run(c, &["run", "--library", "nowhere", "--script", "-"]);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("unknown option `--script`"), "the option is named: {err}");
+    assert!(
+        err.contains(&format!("`{}`", lcc_brand::CLI_BINARY)) && err.contains("--cli"),
+        "the way to the command-line tool is named before the usage text: {err}"
+    );
+    assert!(err.find("--cli").unwrap_or(usize::MAX) < err.find("USAGE").unwrap_or(0), "the hint comes first: {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn started_under_another_name_the_cli_option_still_makes_it_the_cli() {
+    let (c, _dir) = under_another_name("option");
+    let out = run(c, &["--cli", "run", "--demo", "no.such.command"]);
+    assert_eq!(out.status.code(), Some(1), "the CLI's failing command, not the app's usage error: {out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("1 command(s) failed"), "the CLI's summary is on stderr: {out:?}");
+}
+
+#[test]
+fn the_app_s_help_names_the_cli_option() {
+    let mut c = Command::new(APP);
+    quiet(&mut c);
+    let out = run(c, &["--help"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--cli"), "the help lists how to reach the tool");
+}

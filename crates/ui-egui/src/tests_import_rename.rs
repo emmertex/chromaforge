@@ -147,3 +147,271 @@ fn an_auto_import_does_not_move_the_dialogs_start_number() {
     assert_eq!(names(&dest), ["Auto-001.png", "Auto-002.png"], "the auto import numbers from 1");
     assert_eq!(h.app.ui.settings.import_tab.opts.rename_start, 50, "the dialog's Start at stays put");
 }
+
+// The screen itself: the field in the import window and in the Import tab, and whole imports run from their buttons.
+
+/// The layouts both import screens are drawn in.
+const LAYOUTS: [&str; 3] = ["classic", "compact", "modern"];
+
+/// An app on a catalog on disk under `dir`, with Cull before import as given.
+fn screen(dir: &Path, layout: &str, cull_before_import: bool) -> Headless {
+    let mut s = lcc_engine::Session::new().with_fs();
+    s.open_library(dir.join("lib"), false).unwrap();
+    let mut app = LccApp::new(s, Services { png: None, ..Default::default() });
+    app.ui.settings.import_as_tab = cull_before_import;
+    match layout {
+        "compact" => app.ui.settings.compact_layout = true,
+        "modern" => app.ui.modern.enabled = true,
+        _ => {}
+    }
+    let mut h = Headless::new(app, [1600.0, 1100.0], 1.0);
+    h.settle(T);
+    h
+}
+
+fn ask(h: &mut Headless, method: &str, params: serde_json::Value) {
+    let r = h.request(method, params.clone(), T);
+    assert_eq!(r["ok"], true, "{method} {params}: {r}");
+    h.settle(T);
+}
+
+fn exec(h: &mut Headless, command: &str, params: serde_json::Value) {
+    ask(h, "engine.execute", json!({"command": command, "params": params}));
+}
+
+fn click(h: &mut Headless, id: &str) {
+    ask(h, "ui.clickWidget", json!({"id": id}));
+}
+
+fn drawn(h: &mut Headless, id: &str) -> bool {
+    for _ in 0..3 {
+        h.step();
+    }
+    h.app.widgets.iter().any(|(w, _)| w == id)
+}
+
+/// Click the field, replace what it holds with `text` and confirm, as a user does.
+fn type_into(h: &mut Headless, id: &str, text: &str) {
+    click(h, id);
+    ask(h, "ui.key", json!({"key": "a", "cmd": true}));
+    ask(h, "ui.text", json!({"text": text}));
+    ask(h, "ui.key", json!({"key": "Enter"}));
+}
+
+fn sources(dir: &Path, seeds: [u8; 3]) -> Vec<String> {
+    seeds
+        .iter()
+        .map(|seed| {
+            let p = dir.join(format!("src{}/p{seed}.png", seeds[0]));
+            png(&p, *seed);
+            p.to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
+fn imported(h: &mut Headless, dest: &Path, n: usize) {
+    assert!(h.step_until(T, |h| h.app.import.is_none() && std::fs::read_dir(dest).is_ok_and(|d| d.count() >= n)), "the import ends");
+    h.settle(T);
+}
+
+fn tab_start(h: &Headless) -> u32 {
+    h.app.ui.settings.import_tab.opts.rename_start
+}
+
+#[test]
+fn the_import_tab_draws_start_at_only_while_the_template_has_seq() {
+    for layout in LAYOUTS {
+        let dir = lcc_testkit::TempDir::new(&format!("lc-import-start-tab-{layout}"));
+        let src = sources(&dir, [1, 2, 3]);
+        let mut h = screen(&dir, layout, true);
+        exec(&mut h, "import.configure", json!({"copy": true, "destination": dir.join("dest").to_string_lossy()}));
+        exec(&mut h, "library.browse", json!({"path": Path::new(&src[0]).parent().unwrap().to_string_lossy()}));
+        assert!(drawn(&mut h, "field:importRename"), "{layout}: the Rename row");
+        assert!(!drawn(&mut h, "field:importRenameStart"), "{layout}: no template, no number");
+        h.app.ui.settings.import_tab.opts.rename_start = 77;
+        type_into(&mut h, "field:importRename", "{name}");
+        assert!(!drawn(&mut h, "field:importRenameStart"), "{layout}: a template without {{seq}}, no number");
+        type_into(&mut h, "field:importRename", "A_{seq:3}");
+        assert!(drawn(&mut h, "field:importRenameStart"), "{layout}: with a width");
+        assert!(h.painted_text().iter().any(|t| t == "77"), "{layout}: prefilled with the remembered number");
+        type_into(&mut h, "field:importRename", "A_");
+        assert!(!drawn(&mut h, "field:importRenameStart"), "{layout}: hidden again with the tag removed");
+        assert_eq!(tab_start(&h), 77, "{layout}: the hidden number is kept");
+        type_into(&mut h, "field:importRename", "A_{seq}");
+        assert!(drawn(&mut h, "field:importRenameStart"), "{layout}");
+        assert!(h.painted_text().iter().any(|t| t == "77"), "{layout}: the same number again");
+    }
+}
+
+#[test]
+fn the_import_window_draws_start_at_prefilled_however_it_was_opened() {
+    for layout in LAYOUTS {
+        for empty_first in [true, false] {
+            let dir = lcc_testkit::TempDir::new(&format!("lc-import-start-win-{layout}-{empty_first}"));
+            let src = sources(&dir, [1, 2, 3]);
+            let mut h = screen(&dir, layout, false);
+            h.app.ui.settings.import_tab.opts.rename_start = 500;
+            if empty_first {
+                // File ▸ Import…: the window opens with nothing in it, the files come after
+                h.app.run("dialog.import", json!({})).unwrap();
+                h.settle(T);
+                assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Import { .. })));
+            }
+            h.app.run("file.addPhotos", json!({"paths": src})).unwrap();
+            assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(crate::state::Dialog::Import { opts }) if opts.candidates.len() == 3)));
+            h.settle(T);
+            // the Rename row is a copy's
+            click(&mut h, "button:importCopy");
+            assert!(!drawn(&mut h, "field:importRenameStart"), "{layout}: no template, no number");
+            type_into(&mut h, "field:importRename", "Shot-{seq}");
+            assert!(drawn(&mut h, "field:importRenameStart"), "{layout}, empty first {empty_first}");
+            let Some(crate::state::Dialog::Import { opts }) = &h.app.ui.dialog else { panic!("the window is open") };
+            assert_eq!(opts.rename_start, 500, "{layout}, empty first {empty_first}: prefilled");
+            type_into(&mut h, "field:importRename", "Shot");
+            assert!(!drawn(&mut h, "field:importRenameStart"), "{layout}: hidden again with the tag removed");
+            type_into(&mut h, "field:importRename", "Shot-{seq:3}");
+            assert!(drawn(&mut h, "field:importRenameStart"), "{layout}: with a width");
+            let Some(crate::state::Dialog::Import { opts }) = &h.app.ui.dialog else { panic!("the window is open") };
+            assert_eq!(opts.rename_start, 500, "{layout}: the hidden number was kept");
+        }
+    }
+}
+
+#[test]
+fn the_import_tab_numbers_from_the_typed_start_and_keeps_the_next_one() {
+    for layout in LAYOUTS {
+        for preset_first in [true, false] {
+            let case = format!("{layout}, preset chosen {}", if preset_first { "before" } else { "after" });
+            let dir = lcc_testkit::TempDir::new(&format!("lc-import-start-e2e-{layout}-{preset_first}"));
+            let (src, dest) = (sources(&dir, [1, 2, 3]), dir.join("dest"));
+            let mut h = screen(&dir, layout, true);
+            exec(
+                &mut h,
+                "import.configure",
+                json!({"copy": true, "destination": dest.to_string_lossy(), "organize": "flat", "rename": "Shot_{seq}"}),
+            );
+            exec(&mut h, "import.saveSettings", json!({"name": "Card"}));
+            // away from the preset, so that choosing it changes the settings
+            exec(&mut h, "import.configure", json!({"keywords": "x"}));
+            exec(&mut h, "library.browse", json!({"path": Path::new(&src[0]).parent().unwrap().to_string_lossy()}));
+            exec(&mut h, "library.selectAll", json!({}));
+            let choose = |h: &mut Headless| {
+                click(h, "combo:importPreset");
+                click(h, "button:importPreset-0");
+            };
+            if preset_first {
+                choose(&mut h);
+                type_into(&mut h, "field:importRenameStart", "5001");
+            } else {
+                type_into(&mut h, "field:importRenameStart", "5001");
+                choose(&mut h);
+            }
+            assert_eq!(tab_start(&h), 5001, "{case}");
+            assert_eq!(h.app.ui.settings.import_tab.preset_name, "Card", "{case}: the preset stays chosen");
+            click(&mut h, "importGo");
+            imported(&mut h, &dest, 3);
+            assert_eq!(names(&dest), ["Shot_5001.png", "Shot_5002.png", "Shot_5003.png"], "{case}");
+            assert_eq!(tab_start(&h), 5004, "{case}");
+
+            // as ui.json holds it, through a restart
+            let saved = serde_json::to_string(&h.app.ui).unwrap();
+            drop(h);
+            let mut h = screen(&dir, layout, true);
+            h.app.ui = serde_json::from_str(&saved).unwrap();
+            exec(&mut h, "view.importTab", json!({}));
+            assert!(drawn(&mut h, "field:importRenameStart"), "{case}: after a restart");
+            assert_eq!(tab_start(&h), 5004, "{case}: after a restart");
+            assert!(h.painted_text().iter().any(|t| t == "5004"), "{case}: the next import shows it");
+        }
+    }
+}
+
+#[test]
+fn the_import_window_numbers_from_the_typed_start_and_keeps_the_next_one() {
+    for layout in LAYOUTS {
+        let dir = lcc_testkit::TempDir::new(&format!("lc-import-start-e2e-win-{layout}"));
+        let (src, dest) = (sources(&dir, [1, 2, 3]), dir.join("dest"));
+        let mut h = screen(&dir, layout, false);
+        let open = |h: &mut Headless, src: Vec<String>| {
+            h.app.run("dialog.import", json!({})).unwrap();
+            h.settle(T);
+            h.app.run("file.addPhotos", json!({"paths": src})).unwrap();
+            assert!(h.step_until(T, |h| matches!(&h.app.ui.dialog, Some(crate::state::Dialog::Import { opts }) if opts.candidates.len() == 3)));
+            h.settle(T);
+            if let Some(crate::state::Dialog::Import { opts }) = &mut h.app.ui.dialog {
+                opts.copy = true;
+                opts.destination = dest.to_string_lossy().into_owned();
+                opts.organize = "flat".into();
+            }
+            h.settle(T);
+        };
+        open(&mut h, src);
+        type_into(&mut h, "field:importRename", "Shot_{seq}");
+        type_into(&mut h, "field:importRenameStart", "5001");
+        click(&mut h, "import:go");
+        imported(&mut h, &dest, 3);
+        assert_eq!(names(&dest), ["Shot_5001.png", "Shot_5002.png", "Shot_5003.png"], "{layout}");
+        assert_eq!(tab_start(&h), 5004, "{layout}");
+
+        let saved = serde_json::to_string(&h.app.ui).unwrap();
+        drop(h);
+        let mut h = screen(&dir, layout, false);
+        h.app.ui = serde_json::from_str(&saved).unwrap();
+        open(&mut h, sources(&dir, [4, 5, 6]));
+        type_into(&mut h, "field:importRename", "Shot_{seq}");
+        let Some(crate::state::Dialog::Import { opts }) = &h.app.ui.dialog else { panic!("the window is open") };
+        assert_eq!(opts.rename_start, 5004, "{layout}: the next import shows it after a restart");
+    }
+}
+
+#[test]
+fn an_import_whose_template_writes_no_number_leaves_it_alone() {
+    let dir = lcc_testkit::TempDir::new("lc-import-rename-noseq");
+    let (src, dest) = (sources(&dir, [1, 2, 3]), dir.join("dest"));
+    let mut h = session(&dir);
+    h.app.ui.settings.import_tab.opts.rename_start = 42;
+    run(&mut h, &copying(&dest, "Kept-{name}", 42), src);
+    assert_eq!(names(&dest), ["Kept-p1.png", "Kept-p2.png", "Kept-p3.png"]);
+    assert_eq!(h.app.ui.settings.import_tab.opts.rename_start, 42, "no number was written");
+    for t in ["{seq}", "a_{seq:4}", "{n}", "{ SEQ :2}"] {
+        assert!(lcc_engine::rename::uses_seq(t), "{t}");
+    }
+    for t in ["", "{name}", "{date}_{num}", "seq", "{sequence}"] {
+        assert!(!lcc_engine::rename::uses_seq(t), "{t}");
+    }
+}
+
+#[test]
+fn an_import_of_nothing_but_duplicates_keeps_the_number_and_says_so() {
+    for layout in LAYOUTS {
+        let dir = lcc_testkit::TempDir::new(&format!("lc-import-start-dups-{layout}"));
+        let (src, dest) = (sources(&dir, [1, 2, 3]), dir.join("dest"));
+        // the same three pictures again, in another folder
+        let again = dir.join("again");
+        std::fs::create_dir_all(&again).unwrap();
+        for path in &src {
+            std::fs::copy(path, again.join(Path::new(path).file_name().unwrap())).unwrap();
+        }
+        let mut h = screen(&dir, layout, true);
+        exec(&mut h, "import.configure", json!({"copy": true, "destination": dest.to_string_lossy(), "organize": "flat", "rename": "Shot_{seq}"}));
+        exec(&mut h, "library.browse", json!({"path": Path::new(&src[0]).parent().unwrap().to_string_lossy()}));
+        exec(&mut h, "library.selectAll", json!({}));
+        type_into(&mut h, "field:importRenameStart", "5001");
+        click(&mut h, "importGo");
+        imported(&mut h, &dest, 3);
+        assert_eq!(tab_start(&h), 5004, "{layout}");
+
+        exec(&mut h, "view.importTab", json!({}));
+        exec(&mut h, "library.browse", json!({"path": again.to_string_lossy()}));
+        exec(&mut h, "library.selectAll", json!({}));
+        click(&mut h, "importGo");
+        assert!(h.step_until(T, |h| h.app.import.is_none()), "{layout}: the import ends");
+        for _ in 0..3 {
+            h.step();
+        }
+        let said = h.painted_text();
+        assert!(said.iter().any(|t| t.contains("Already in the catalog: 3 photos")), "{layout}: {said:?}");
+        assert_eq!(names(&dest), ["Shot_5001.png", "Shot_5002.png", "Shot_5003.png"], "{layout}: nothing more was copied");
+        assert_eq!(tab_start(&h), 5004, "{layout}: no number was written");
+    }
+}

@@ -439,6 +439,13 @@ pub fn prepare(s: &mut Session, c: &str, p: &Value) -> Result<WebJob> {
 const SHARE_DEVICE: &str = "desktop-share";
 
 impl WebJob {
+    /// Take the privacy decisions of every image again, from the session as it is as the run starts
+    /// ([`crate::export::refresh_privacy_all`]). The gallery's pages were written at [`prepare`] and are not made
+    /// again; the images are rendered later on a worker, which has no session.
+    pub fn refresh_privacy(&mut self, s: &Session) {
+        crate::export::refresh_privacy_all(self.images.iter_mut().map(|im| &mut im.work), s);
+    }
+
     /// Steps [`Self::run`] reports progress over (images to render, plus one for writing / sending).
     pub fn steps(&self) -> usize {
         self.images.len().saturating_add(1)
@@ -454,15 +461,26 @@ impl WebJob {
             sftp::check(server, auth.clone())?;
         }
         let mut rendered: Vec<(String, Vec<u8>, String)> = Vec::with_capacity(images.len());
+        // what the renders reported without failing, once per photo (its thumbnail and large image say the same)
+        let mut warnings = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for (k, im) in images.into_iter().enumerate() {
             if !progress(k, total) {
                 return Err("web gallery cancelled".into());
             }
+            let photo = im.work.photo;
             let e = im.work.run().map_err(|e| format!("{}: {e}", im.path))?;
-            rendered.push((im.path, e.bytes, im.created));
+            for w in &e.warnings {
+                let line = super::publish::named_warning(&e.file_name, w);
+                if seen.insert((photo, line.clone())) {
+                    warnings.push(line);
+                }
+            }
+            let file = e.into_contents().map_err(|e| format!("{}: {e}", im.path))?;
+            rendered.push((im.path, file, im.created));
         }
         progress(total.saturating_sub(1), total);
-        let v = match target {
+        let mut v = match target {
             Target::Folder { dir } => {
                 let mut bytes = 0usize;
                 let mut files = 0usize;
@@ -496,13 +514,15 @@ impl WebJob {
                     "duplicates": r.duplicates, "photos": photos, "expiresAt": options.expires_at, "password": options.password.is_some()})
             }
         };
+        crate::export_warnings::put_warnings(&mut v, &warnings);
         progress(total, total);
         Ok(v)
     }
 }
 
 fn run_now(s: &mut Session, c: &str, p: &Value) -> Result<Value> {
-    let job = prepare(s, c, p)?;
+    let mut job = prepare(s, c, p)?;
+    job.refresh_privacy(s);
     job.run(&mut |_, _| true).map_err(|e| bad(c, e))
 }
 
@@ -618,13 +638,13 @@ pub fn specs() -> Vec<CommandSpec> {
             "{settings?: partial web gallery settings {template: grid|square|track|single, site: {title, collectionTitle, description, contact, link}, palette: {background, text, detailText, cell, cellHover, border, accent}, appearance: {columns, thumbSize, cellNumbers, photoBorders, borderWidth, imagePageSize, thumbCaptions}, imageInfo: {title, caption} (tokens {title} {caption} {filename} {date} {camera} {lens} {copyright} {creator} {keywords} {rating} {iso} {aperture} {shutter} {focal}), output: {largeSize, quality, metadata: all|copyrightOnly, watermark, sharpen}}, gallery?: saved gallery name, ids?: photo ids (default: the selection, or every visible photo)} → {settings, photos, files: [{path, bytes, text}], images: [{path, photo, longEdge}]}; renders nothing",
             always, preview),
         cmd!(query "web.export", "Export Web Gallery", [], None,
-            "{dir, settings?, gallery?, ids?}: writes index.html, content/, assets/ and the rendered images/ into dir → {dir, index, files, photos, bytes}",
+            "{dir, settings?, gallery?, ids?}: writes index.html, content/, assets/ and the rendered images/ into dir → {dir, index, files, photos, bytes, warnings?: [text] (what an image's render left out without failing)}",
             always, |s, p| run_now(s, "web.export", p)),
         cmd!(query "web.upload", "Upload Web Gallery", [], None,
-            "{server: saved server name | {host, port?, user, path, keyFile?, knownFingerprint?}, password?, settings?, gallery?, ids?}: renders the gallery and uploads it over SFTP (the host key must be pinned first: web.hostKey shows it, web.trustServer or knownFingerprint pins it; an unpinned or changed key refuses before logging in) → {host, path, files, bytes, photos, fingerprint}",
+            "{server: saved server name | {host, port?, user, path, keyFile?, knownFingerprint?}, password?, settings?, gallery?, ids?}: renders the gallery and uploads it over SFTP (the host key must be pinned first: web.hostKey shows it, web.trustServer or knownFingerprint pins it; an unpinned or changed key refuses before logging in) → {host, path, files, bytes, photos, fingerprint, warnings?}",
             always, |s, p| run_now(s, "web.upload", p)),
         cmd!(query "web.shareImmich", "Share via Immich", [], None,
-            "{account?: connected Immich account (default: the only one), album?: album name (default: the collection or site title), expiresDays?: 1…3650, password?, allowDownload?: true, showMetadata?: true, settings?, gallery?, ids?}: renders the gallery's large images, uploads them to a new Immich album and creates a shared link (IMM-SHARELINK) → {album, albumId, url, uploaded, photos, expiresAt}",
+            "{account?: connected Immich account (default: the only one), album?: album name (default: the collection or site title), expiresDays?: 1…3650, password?, allowDownload?: true, showMetadata?: true, settings?, gallery?, ids?}: renders the gallery's large images, uploads them to a new Immich album and creates a shared link (IMM-SHARELINK) → {album, albumId, url, uploaded, photos, expiresAt, warnings?}",
             always, |s, p| run_now(s, "web.shareImmich", p)),
         cmd!(query "web.galleries", "Saved Web Galleries", [], None, "{} → [{id, name, settings, ids}] (saved creations of kind web)", always, galleries),
         cmd!(
@@ -671,6 +691,28 @@ mod tests {
         s.remote.connections_path = Some(dir.join("connections.json"));
         s.set_secret_store(Arc::new(MemorySecrets::default()));
         (dir, s)
+    }
+
+    /// A gallery takes its images' privacy choices again as its run starts (FX-243): with all metadata kept, a place
+    /// marked private between `prepare` and the run leaves the position out of the large image.
+    #[test]
+    fn a_prepared_gallery_takes_the_privacy_choices_it_starts_with() {
+        let (dir, mut s) = session("privacy");
+        let id = s.visible().first().map(|i| i.0).unwrap();
+        s.execute("photo.setMeta", &json!({"ids": [id], "gps": [48.8566, 2.3522]})).unwrap();
+        let out = dir.join("site");
+        let mut job = super::prepare(
+            &mut s,
+            "web.export",
+            &json!({"dir": out.to_string_lossy(), "ids": [id], "settings": {"output": {"metadata": "all", "largeSize": 400}}}),
+        )
+        .unwrap();
+        let positions =
+            |job: &super::WebJob| job.images.iter().map(|im| im.work.render_metadata().is_some_and(|m| m.gps.is_some())).filter(|p| *p).count();
+        assert_eq!(positions(&job), 1, "the thumbnail carries no metadata, the large image all of it");
+        s.execute("map.saveLocation", &json!({"name": "Home", "lat": 48.8566, "lon": 2.3522, "radius": 2000, "private": true})).unwrap();
+        job.refresh_privacy(&s);
+        assert_eq!(positions(&job), 0, "the private place's position is out");
     }
 
     /// An image is as large as its photo or the long edge asks, whichever is less: the sides at, one below and one
@@ -761,6 +803,23 @@ mod tests {
             assert!(s.execute("web.deleteGallery", &json!({"name": "Trip"})).is_err());
             assert!(s.execute("web.saveServer", &json!({"server": {"name": "x"}})).is_err());
         }
+    }
+
+    /// What an image's render left out without failing (here Lens Blur with no depth model) is in the result, once
+    /// per photo, not once for each size of it.
+    #[test]
+    fn a_web_export_reports_what_a_render_left_out() {
+        let (dir, mut s) = session("warnings");
+        let id = s.visible()[0];
+        let p = json!({"dir": dir.join("site").to_string_lossy(), "ids": [id.0], "settings": {"output": {"largeSize": 400}, "appearance": {"thumbSize": 100}}});
+        let v = s.execute("web.export", &p).unwrap();
+        assert!(v.get("warnings").is_none(), "{v}");
+        s.selection = crate::Selection::single(id);
+        s.execute("lensBlur.set", &json!({"amount": 60})).unwrap();
+        let v = s.execute("web.export", &p).unwrap();
+        let warnings = v["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{v}");
+        assert!(warnings[0].as_str().unwrap().contains(lcc_pipeline::lens_blur::NO_MODEL_WARNING), "{v}");
     }
 
     #[test]

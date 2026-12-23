@@ -207,7 +207,7 @@ pub fn parse_gpx(s: &str) -> Result<Tracklog, GpxError> {
 fn finish_point(log: &mut Tracklog, p: Option<Pending>, segment: u32) -> Result<(), GpxError> {
     let Some(p) = p else { return Ok(()) };
     let (Some(lat), Some(lon)) = (p.lat, p.lon) else { return Ok(()) };
-    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+    if !crate::Gps::within_globe(lat, lon) {
         return Ok(());
     }
     let Some(time) = p.time else {

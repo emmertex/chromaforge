@@ -32,6 +32,75 @@ pub enum LibrarySource {
     PreviousExport,
 }
 
+/// The most sources one view shows together.
+pub(crate) const MAX_UNION: usize = 1000;
+
+/// One source of a view of several (`library.source {sources: [...]}`, [`crate::Session::source_union`]): a source
+/// that can be shown with others ([`LibrarySource::joins_union`]), with the folder it shows when it is one and
+/// whether that folder takes in the photos of the folders inside it, as it was chosen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnionMember {
+    pub source: LibrarySource,
+    /// The folder of a [`LibrarySource::LibraryFolder`] member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Show Photos in Subfolders, for a folder member.
+    #[serde(default = "yes")]
+    pub subfolders: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl UnionMember {
+    pub fn new(source: LibrarySource) -> Self {
+        UnionMember { source, folder: None, subfolders: true }
+    }
+
+    pub fn folder(path: &str, subfolders: bool) -> Self {
+        UnionMember { source: LibrarySource::LibraryFolder, folder: Some(path.to_string()), subfolders }
+    }
+
+    /// The same source as `other`: the same kind, collection or folder (a folder's subfolder setting aside).
+    /// `members` as a union may hold them, whatever they came from (a command, a saved view, a host): only sources
+    /// that can join one ([`LibrarySource::joins_union`]), a folder with its path, each once, at most
+    /// [`MAX_UNION`].
+    pub(crate) fn checked(members: Vec<UnionMember>) -> Vec<UnionMember> {
+        let mut out: Vec<UnionMember> = Vec::new();
+        for m in members {
+            if out.len() >= MAX_UNION {
+                break;
+            }
+            let usable =
+                m.source.joins_union() && (m.source != LibrarySource::LibraryFolder || m.folder.as_deref().is_some_and(|f| !f.trim().is_empty()));
+            if usable && !out.iter().any(|e| e.same_source(&m)) {
+                out.push(m);
+            }
+        }
+        out
+    }
+
+    pub fn same_source(&self, other: &UnionMember) -> bool {
+        self.source == other.source
+            && match (&self.folder, &other.folder) {
+                (Some(a), Some(b)) => lcc_catalog::query::folder_key(a) == lcc_catalog::query::folder_key(b),
+                (a, b) => a == b,
+            }
+    }
+
+    /// `library.source` parameters for this one source (one entry of `sources`).
+    pub fn params(&self) -> serde_json::Value {
+        use serde_json::json;
+        match self.source {
+            LibrarySource::Album(a) => json!({"kind": "album", "id": a.0}),
+            LibrarySource::LibraryFolder => json!({"kind": "libraryFolder", "path": self.folder, "subfolders": self.subfolders}),
+            other => json!({"kind": other.kind()}),
+        }
+    }
+}
+
 /// The sources `library.source` showed, oldest first, with the one shown now: Go Back / Go Forward walk it.
 /// Each entry is the `library.source` parameters that show the source again, so a source that is gone by then
 /// (a deleted collection, a folder no photo came from any more) fails to show and is skipped.
@@ -49,6 +118,9 @@ impl SourceHistory {
     /// (a browsed folder).
     pub fn params_of(s: &crate::Session) -> Option<serde_json::Value> {
         use serde_json::json;
+        if let Some(members) = s.union() {
+            return Some(json!({"sources": members.iter().map(UnionMember::params).collect::<Vec<_>>()}));
+        }
         match s.source {
             LibrarySource::All => Some(json!({"kind": "all"})),
             LibrarySource::RecentlyAdded => Some(json!({"kind": "recentlyAdded"})),
@@ -145,6 +217,32 @@ impl CustomOrderSource {
 pub const RECENT_DAYS: i64 = 30;
 
 impl LibrarySource {
+    /// Whether it can be shown together with other sources (`library.source {sources}`): a source of catalog photos
+    /// that a filter can say. A folder browsed on disk, Missing Photos, Recently Deleted and On This Day can't: they
+    /// show files the catalog doesn't hold, photos that are not in the library any more, a check of every original
+    /// or a day of their own; choosing one replaces the sources shown.
+    pub fn joins_union(&self) -> bool {
+        !matches!(self, LibrarySource::Folder | LibrarySource::Missing | LibrarySource::RecentlyDeleted | LibrarySource::Memories)
+    }
+
+    /// The `kind` `library.source` names it by.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            LibrarySource::All => "all",
+            LibrarySource::RecentlyAdded => "recentlyAdded",
+            LibrarySource::Album(_) => "album",
+            LibrarySource::RecentlyDeleted => "recentlyDeleted",
+            LibrarySource::Picks => "picks",
+            LibrarySource::Memories => "memories",
+            LibrarySource::Folder => "folder",
+            LibrarySource::Missing => "missing",
+            LibrarySource::LibraryFolder => "libraryFolder",
+            LibrarySource::PreviousImport => "previousImport",
+            LibrarySource::QuickCollection => "quickCollection",
+            LibrarySource::PreviousExport => "previousExport",
+        }
+    }
+
     pub fn to_filter(&self, f: &Filter, cat: &Catalog) -> Filter {
         let mut f = f.clone();
         match self {

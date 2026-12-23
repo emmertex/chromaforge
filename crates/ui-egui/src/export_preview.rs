@@ -131,6 +131,7 @@ fn picture_opts(o: &ExportOptions) -> ExportOptions {
         color_space: o.color_space,
         bit_depth: o.bit_depth,
         hdr: o.hdr,
+        hdr_mode: o.hdr_mode,
         jxl_lossless: o.jxl_lossless,
         webp_lossless: o.webp_lossless,
         ..Default::default()
@@ -564,7 +565,18 @@ pub(crate) fn draw(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, title
 
 #[cfg(test)]
 mod tests {
-    use super::resize8;
+    use super::{picture_opts, resize8};
+    use lcc_engine::export::{ExportFormat, ExportOptions, HdrMode};
+
+    /// Switching between "Gain map" and "HDR image" is a different file, so the preview renders again.
+    #[test]
+    fn the_hdr_mode_is_part_of_what_the_preview_shows() {
+        for format in [ExportFormat::Avif, ExportFormat::Jxl] {
+            let of = |hdr_mode| picture_opts(&ExportOptions { format, hdr: true, hdr_mode, ..Default::default() });
+            assert_eq!(of(HdrMode::GainMap).hdr_mode, HdrMode::GainMap);
+            assert_ne!(of(HdrMode::GainMap).to_json(), of(HdrMode::SingleLayer).to_json(), "{format:?}");
+        }
+    }
 
     #[test]
     fn a_resize_keeps_each_pixel_in_its_place() {

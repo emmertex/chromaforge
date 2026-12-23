@@ -113,8 +113,14 @@ pub fn run_test(o: &TestOptions, progress: &mut dyn FnMut(usize, usize, &str) ->
     } else {
         let mut s = crate::Session::new().with_fs();
         let r = s.execute("library.import", &serde_json::json!({"paths": o.paths})).map_err(|e| e.to_string())?;
-        let ids: Vec<_> =
-            r["imported"].as_array().map(|a| a.iter().filter_map(|v| v.as_u64()).map(lcc_catalog::PhotoId).collect()).unwrap_or_default();
+        // (not the clips: a movie is moved into place past the writer that throws the test's files away)
+        let ids: Vec<_> = r["imported"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_u64()).map(lcc_catalog::PhotoId).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| s.catalog.photo(*id).is_some_and(|p| p.kind != lcc_catalog::MediaKind::Video))
+            .collect();
         let camera = ids.first().and_then(|id| s.catalog.photo(*id)).map(|p| camera_name(&p.meta.camera)).unwrap_or_default();
         let n = ids.len();
         (s, ids, if camera.is_empty() { format!("{n} of your photos") } else { format!("{n} of your photos ({camera})") })

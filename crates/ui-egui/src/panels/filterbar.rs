@@ -182,8 +182,14 @@ fn chosen_values(single: Option<&str>, list: &[String]) -> Vec<String> {
     out
 }
 
-fn tally(app: &LccApp, ctx: &egui::Context) -> lcc_catalog::Tally {
-    let key = format!("{}|{:?}|{}", app.session.catalog.revision, app.session.source, serde_json::to_string(&app.session.filter).unwrap_or_default());
+pub(crate) fn tally(app: &LccApp, ctx: &egui::Context) -> lcc_catalog::Tally {
+    let key = format!(
+        "{}|{:?}|{:?}|{}",
+        app.session.catalog.revision,
+        app.session.source,
+        app.session.union(),
+        serde_json::to_string(&app.session.filter).unwrap_or_default()
+    );
     let id = egui::Id::new("filter-tally");
     if let Some((k, t)) = ctx.data(|d| d.get_temp::<(String, lcc_catalog::Tally)>(id))
         && k == key

@@ -850,3 +850,38 @@ fn open_dialogs_count_once_per_library_change() {
     }
     assert_eq!(h.app.caches.dialog_count_scans, before + 3, "another dialog counts its own photos, once");
 }
+
+// Given keywords inside Places › Portugal, which is on no photo itself,
+// when part of "Portugal" is typed,
+// then Portugal is offered above what it holds, and a click gives its whole path.
+#[test]
+fn a_parent_keyword_is_offered_first_and_a_click_gives_its_path() {
+    let (mut h, ids) = with_places();
+    typed(&mut h, "Portug");
+    let parent = rect(&h, "kwComplete:Places|Portugal");
+    for child in ["kwComplete:Places|Portugal|Lisbon", "kwComplete:Places|Portugal|Porto"] {
+        assert!(parent.top() < rect(&h, child).top(), "the parent comes first");
+    }
+    ask(&mut h, "ui.clickWidget", json!({"id": "kwComplete:Places|Portugal"}));
+    assert!(all_have(&h, &ids, "Places|Portugal") && none_has(&h, &ids, "Portugal") && none_has(&h, &ids, "Portug"));
+}
+
+// Given a name only one keyword has, at any level,
+// when it is typed and Return pressed,
+// then that keyword is given; the "new keyword" line still makes a separate one.
+#[test]
+fn return_on_a_keywords_name_gives_its_whole_path() {
+    let (mut h, ids) = with_places();
+    typed(&mut h, "portugal");
+    assert!(has(&h, "kwCompleteCreate"), "another Portugal can still be made");
+    ask(&mut h, "ui.key", json!({"key": "Enter"}));
+    assert!(all_have(&h, &ids, "Places|Portugal") && none_has(&h, &ids, "portugal"));
+
+    typed(&mut h, "LISBON, porto");
+    ask(&mut h, "ui.key", json!({"key": "Enter"}));
+    assert!(all_have(&h, &ids, "Places|Portugal|Lisbon") && all_have(&h, &ids, "Places|Portugal|Porto"));
+
+    typed(&mut h, "porto");
+    ask(&mut h, "ui.clickWidget", json!({"id": "kwCompleteCreate"}));
+    assert!(all_have(&h, &ids, "porto"), "the new keyword line makes what was typed");
+}

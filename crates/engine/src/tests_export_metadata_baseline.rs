@@ -676,7 +676,8 @@ pub(crate) fn group_fields(g: G) -> [&'static [&'static str]; 3] {
             &["Xmp.dc:rights", "Xmp.xmpRights:Marked", "Xmp.xmpRights:UsageTerms", "Xmp.xmpRights:WebStatement"],
             &["Exr.owner"],
         ],
-        G::Creator => [&["Exif.IFD0.Artist"], &["Xmp.dc:creator"], &[]],
+        // (OpenEXR's `owner` is the creator's when no copyright notice takes it)
+        G::Creator => [&["Exif.IFD0.Artist"], &["Xmp.dc:creator"], &["Exr.owner"]],
         G::CreatorContact => [&[], CONTACT_XMP, &[]],
         G::Gps => [GPS_EXIF, &["Xmp.exif:GPSLatitude", "Xmp.exif:GPSLongitude"], &["Exr.latitude", "Exr.longitude"]],
         G::PlaceNames => [&[], PLACE_XMP, &[]],
@@ -853,8 +854,11 @@ pub(crate) fn assemble(k: Kind, groups: &[G], preset: bool) -> BTreeSet<String> 
                     }
                 }
                 if k == Kind::RawDng {
-                    // the raw's camera in IFD0 under every choice
-                    add(&["Exif.IFD0.Make", "Exif.IFD0.Model", "Exif.IFD0.UniqueCameraModel", "Exif.IFD0.Orientation", "Exif.IFD0.Software"]);
+                    add(&["Exif.IFD0.UniqueCameraModel", "Exif.IFD0.Orientation", "Exif.IFD0.Software"]);
+                    // Make and Model only under a choice that writes the camera
+                    if has(G::Camera) {
+                        add(&["Exif.IFD0.Make", "Exif.IFD0.Model"]);
+                    }
                 }
             } else {
                 // a custom selection (an Original refuses one): its groups, the label and flag with the rating, the
@@ -912,10 +916,10 @@ fn every_format_writes_what_each_choice_lets_out() {
                     Kind::OriginalSidecar => {
                         // the file is the original byte for byte under every choice (current behaviour); the
                         // sidecar follows the choice
-                        assert!(e.bytes == f.source, "{at}: the copy differs from the original");
+                        assert!(e.contents().unwrap() == f.source, "{at}: the copy differs from the original");
                         fields(&e.sidecars.iter().find(|(x, _)| *x == "xmp").expect("a sidecar").1)
                     }
-                    _ => fields(&e.bytes),
+                    _ => fields(&e.contents().unwrap()),
                 };
                 let want = expected(k, m, loc, person);
                 if got != want {
@@ -946,7 +950,7 @@ fn copyright_creator_and_position_read_back_unchanged() {
             }
             let at = format!("{k:?}, photo with{} a position", if gps { "" } else { "out" });
             let e = export_photo(&mut f.s, id, &options(k, M::All, false, false), 1).unwrap_or_else(|e| panic!("{at}: {e}"));
-            let bytes = if k == Kind::OriginalSidecar { e.sidecars[0].1.clone() } else { e.bytes };
+            let bytes = if k == Kind::OriginalSidecar { e.sidecars[0].1.clone() } else { e.into_contents().unwrap() };
             if k == Kind::Exr {
                 let a = exr_header(&bytes);
                 // stored as UTF-8 bytes (the exr crate shows text as Latin-1)
@@ -1100,6 +1104,7 @@ fn stored_export_settings_load_as_before() {
         name: "Future".into(),
         params: json!({"format": "jpeg", "metadata": "customV9"}),
         unmapped: vec![],
+        group: String::new(),
     });
     let p = s.export_params(&json!({"preset": "Future"})).unwrap();
     assert!(ExportOptions::from_params(&p).is_err(), "{p}");

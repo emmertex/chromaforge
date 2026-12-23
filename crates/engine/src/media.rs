@@ -1521,6 +1521,10 @@ pub struct RenderJob {
     /// Shown on screen at once and not kept: the result may stay on the GPU as a texture
     /// ([`Self::on_screen`]).
     pub on_screen: bool,
+    /// Cache keys of this face tile at larger [`FACE_EDGE_STEP`] sizes, smallest first: when the
+    /// exact size is missing, a larger cached tile serves this job shrunk via [`fit_for_display`]
+    /// instead of re-rendering from source. Empty for non-face jobs.
+    pub larger_face_keys: Vec<Hash128>,
 }
 
 /// A render left on the GPU for the window to draw ([`RenderResult::frame`]).
@@ -1892,21 +1896,33 @@ impl RenderJob {
                 frame: None,
             };
         }
-        // (a thumbnail of these settings stored at a larger size serves a cell that needs less: fitted down)
+        // (a thumbnail of these settings stored at a larger size serves a cell that needs less: fitted down;
+        // a face tile likewise reuses a larger cached tile of the same face instead of re-rendering)
         let stored = self.cache.as_ref().and_then(|(cache, key)| {
             if let Some(img) = cache.get_at(self.cache_generation, *key) {
-                return Some((*key, img, false));
+                return Some((*key, img, None));
             }
-            let kept = self.kept.as_ref().filter(|k| k.serve_larger)?;
-            let (real, img) = kept.larger_keys().find_map(|k| cache.get_at(self.cache_generation, k).map(|img| (k, img)))?;
-            Some((real, img, true))
+            if let Some(kept) = self.kept.as_ref().filter(|k| k.serve_larger)
+                && let Some((real, img)) = kept.larger_keys().find_map(|k| cache.get_at(self.cache_generation, k).map(|img| (k, img)))
+            {
+                return Some((real, img, Some(kept.bucket)));
+            }
+            if !self.larger_face_keys.is_empty()
+                && let Some((real, img)) =
+                    self.larger_face_keys.iter().copied().find_map(|k| cache.get_at(self.cache_generation, k).map(|img| (k, img)))
+            {
+                return Some((real, img, Some(self.request.max_w.max(self.request.max_h))));
+            }
+            None
         });
-        if let Some((real, img, larger)) = stored {
+        if let Some((real, img, shrink_to)) = stored {
             if let Some(kept) = &self.kept {
                 kept.keep(real, img.clone());
             }
-            let bucket = self.kept.as_ref().map_or(usize::MAX, |k| k.bucket);
-            let image = if larger && img.width.max(img.height) > bucket { fit_for_display(&img, bucket, bucket) } else { Arc::unwrap_or_clone(img) };
+            let image = match shrink_to {
+                Some(max_edge) if img.width.max(img.height) > max_edge => fit_for_display(&img, max_edge, max_edge),
+                _ => Arc::unwrap_or_clone(img),
+            };
             let histogram = Histogram::of_srgb8(&image);
             return RenderResult {
                 request_id: self.request_id,
@@ -2637,6 +2653,13 @@ fn thumb_key(content_key: &str, settings_hash: u64, bucket: usize, version: u64,
     k.finish()
 }
 
+/// Cache key of a variant thumbnail (including face tiles) from precomputed inputs.
+fn variant_key_with(pixels: &str, settings_hash: u64, edge: usize, profiles: u64, sensor: u64, linear_dng: u64) -> Hash128 {
+    let mut k = Hasher128::new();
+    k.str(pixels).str("variant").u64(settings_hash).u64(edge as u64).u64(RENDER_CACHE_VERSION).u64(profiles).u64(sensor);
+    with_term(k, linear_dng)
+}
+
 /// How many renderer versions back a missing photo's thumbnail is looked for ([`KeptThumb::picture`]).
 pub(crate) const KEPT_VERSIONS: u64 = 8;
 
@@ -3007,6 +3030,7 @@ impl crate::Session {
             hdr_texels: None,
             superseded: None,
             discard_source,
+            larger_face_keys: Vec::new(),
         })
     }
 
@@ -3058,15 +3082,14 @@ impl crate::Session {
 
     /// Cache key of a variant thumbnail ([`Self::variant_job`]).
     pub fn variant_key(p: &Photo, settings: &DevelopSettings, edge: usize) -> Hash128 {
-        let mut k = Hasher128::new();
-        k.str(&pixels_key(p))
-            .str("variant")
-            .u64(settings.hash64())
-            .u64(edge as u64)
-            .u64(RENDER_CACHE_VERSION)
-            .u64(crate::camera_profiles::cache_key())
-            .u64(sensor_key(p));
-        with_term(k, crate::linear_dng::cache_term(p))
+        variant_key_with(
+            &pixels_key(p),
+            settings.hash64(),
+            edge,
+            crate::camera_profiles::cache_key(),
+            sensor_key(p),
+            crate::linear_dng::cache_term(p),
+        )
     }
 
     /// A thumbnail of `id` rendered with `settings` instead of its own (profile and preset
@@ -3106,6 +3129,7 @@ impl crate::Session {
             latest: None,
             kept: None,
             placement: None,
+            larger_face_keys: Vec::new(),
         })
     }
 
@@ -3148,14 +3172,23 @@ impl crate::Session {
         let needed = (edge as f64 * w.max(h) / side).ceil().min(SourceLevel::Preview.max_edge() as f64);
         let level = SourceLevel::for_size(needed as usize);
         let source = self.media.source_ref(&p, level);
-        let ck = Self::variant_key(&p, &settings, edge);
+        let pixels = pixels_key(&p);
+        let settings_hash = settings.hash64();
+        let profiles = crate::camera_profiles::cache_key();
+        let sensor = sensor_key(&p);
+        let linear_dng = crate::linear_dng::cache_term(&p);
+        let ck = variant_key_with(&pixels, settings_hash, edge, profiles, sensor, linear_dng);
+        let larger_face_keys: Vec<Hash128> = ((edge.saturating_add(FACE_EDGE_STEP))..=SourceLevel::Thumb.max_edge())
+            .step_by(FACE_EDGE_STEP)
+            .map(|e| variant_key_with(&pixels, settings_hash, e, profiles, sensor, linear_dng))
+            .collect();
         let preview_cut = self.face_preview_cut(&p, rect, edge, needed as usize);
         Some(RenderJob {
             drawn_view_cache: false,
             on_screen: false,
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            source_key: Some(Hasher128::new().str(&pixels_key(&p)).finish()),
+            source_key: Some(Hasher128::new().str(&pixels).finish()),
             photo: id,
             level,
             source,
@@ -3176,6 +3209,7 @@ impl crate::Session {
             latest: None,
             kept: None,
             placement: None,
+            larger_face_keys,
         })
     }
 

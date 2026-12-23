@@ -6,6 +6,7 @@ use lcc_catalog::{MediaKind, Op, Source};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, has_active, has_selection};
+use crate::export_warnings::{warnings_of_all, with_warnings};
 use crate::io_sched::job::{ByteKind, Side};
 use crate::{Result, Session};
 
@@ -214,7 +215,9 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     let new: Vec<lcc_catalog::PhotoId> = copies.iter().filter_map(|c| c["id"].as_u64()).map(lcc_catalog::PhotoId).collect();
     s.selection = crate::Selection { active: new.first().copied(), ids: new };
     let first = copies.first().cloned().unwrap_or(Value::Null);
-    Ok(json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies}))
+    // what any copy's render left out without failing
+    let warnings = warnings_of_all(&copies);
+    Ok(with_warnings(json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies}), &warnings))
 }
 
 const MAX_EDIT_COPIES: usize = 50;
@@ -228,14 +231,6 @@ fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate:
             None => return Err(bad(cmd, "a generated demo photo has no folder: give `dir`")),
         },
     };
-    let mut written = Vec::new();
-    let mut write = |path: &str, bytes: &[u8]| -> std::result::Result<(), String> {
-        // durable: the TIFF becomes a library photo the external editor then changes
-        crate::export::write_file_durable(path, bytes)?;
-        written.push(path.to_string());
-        Ok(())
-    };
-    // (written durably through `write`, which records the file: no separate new-file writer)
     // the photo's own `-Edit` copies whose file is gone may be written again: the import below relinks them (FX-185)
     let restores = s
         .catalog
@@ -245,10 +240,14 @@ fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate:
             _ => None,
         })
         .collect();
-    let to = crate::export::Destination { dir: dir.clone(), exact: None, write_new: None, restores };
-    crate::export::export_batch(s, &[id], opts, &to, &mut write, &|path| Path::new(path).exists()).map_err(|e| bad(cmd, e))?;
-    let ext = format!(".{}", opts.format.extension());
-    let out = written.into_iter().find(|w| w.ends_with(&ext)).ok_or_else(|| bad(cmd, "nothing was written"))?;
+    // durable and never replacing: the TIFF becomes a library photo the external editor then changes, and a file that
+    // appears under the picked name while it renders is left alone
+    let write_new = Some(crate::export::write_file_new_durable as crate::export::NewFileWrite);
+    let to = crate::export::Destination { dir: dir.clone(), exact: None, write_new, restores, exact_refuses_another_files_sidecar: false };
+    let mut replace = |path: &str, _: &[u8]| Err(format!("{path}: an edit copy is only written as a new file"));
+    let files = crate::export::export_batch(s, &[id], opts, &to, &mut replace, &|path| Path::new(path).exists()).map_err(|e| bad(cmd, e))?;
+    let out = files.iter().find_map(crate::export::FileOutcome::written_path).map(str::to_string).ok_or_else(|| bad(cmd, "nothing was written"))?;
+    let warnings = warnings_of_all(&files);
     let r = s.execute("library.import", &json!({"paths": [out]}))?;
     let Some(new) = r["imported"].get(0).and_then(Value::as_u64) else {
         // the render is the same bytes as a copy the library already has (the last one was never changed): that copy
@@ -280,13 +279,13 @@ fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate:
                 if !shown {
                     stack_on_top(s, copy, id.0);
                 }
-                Ok(json!({"path": path, "id": copy, "original": id.0}))
+                Ok(with_warnings(json!({"path": path, "id": copy, "original": id.0}), &warnings))
             }
             None => Err(bad(cmd, "the edit copy could not be added")),
         };
     };
     stack_on_top(s, new, id.0);
-    Ok(json!({"path": out, "id": new, "original": id.0}))
+    Ok(with_warnings(json!({"path": out, "id": new, "original": id.0}), &warnings))
 }
 
 /// Whether `copy` is where and as `edit_copy` names the copy of the photo called `original_name` in `dir`: in `dir`, with a
@@ -698,7 +697,7 @@ fn render_to_dng(s: &mut Session, p: &Value) -> Result<Value> {
     let job = crate::render_dng::prepare(s, p)?;
     let n = job.len();
     let task = (n > 1).then(|| s.activity.start("renderDng", "Rendering to DNG", crate::activity::Cancel::Yes));
-    let (done, cancelled) = job.run(&mut |path, bytes| crate::export::write_file_durable(path, bytes), &mut |i| {
+    let (done, cancelled) = job.run(crate::render_dng::DngWriter::durable(), &mut |i| {
         let Some(t) = &task else { return true };
         t.progress(i as u64, n as u64);
         !t.is_cancelled()
@@ -842,7 +841,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
             "Edit Copy for External Editor",
             [],
             None,
-            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?}: render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), copies: [{path, id, original}]} (the app then opens them in the external editor)",
+            "{ids?, colorSpace?: adobeRgb (default) | proPhoto | displayP3 | srgb, format?: tiff (default) | psd, bitDepth?: 16 (default) | 8, dir?}: render each selected photo (or `ids`, at most 50) with its edits as `<name>-Edit.tif` (or `.psd`, flat, which PhotoCraft saves back to in place) next to it, add each stacked on its original and select the copies → {path, id, original (the first copy), copies: [{path, id, original, warnings?}], warnings?: [text] (what a render left out without failing)} (the app then opens them in the external editor)",
             has_active,
             edit_external
         ),
@@ -853,7 +852,7 @@ pub fn edit_specs() -> Vec<CommandSpec> {
                 "Render to DNG",
                 ["Photo", "File"],
                 None,
-                "{ids?, colorSpace?: proPhoto (default) | rec2020 | adobeRgb | displayP3 | srgb, dir?}: render each selected photo (or `ids`, at most 500) with its edits as a linear 16-bit float DNG `<name>-Rendered.dng` next to it (a demo photo into `dir`), add each stacked on its original and select them; a batch shows in the activity stack and can be cancelled between photos → {copies: [{path, id, original}], failed: [{id, error}], cancelled}",
+                "{ids?, colorSpace?: proPhoto (default) | rec2020 | adobeRgb | displayP3 | srgb, dir?}: render each selected photo (or `ids`, at most 500) with its edits as a linear 16-bit float DNG `<name>-Rendered.dng` next to it (a demo photo into `dir`), add each stacked on its original and select them; a batch shows in the activity stack and can be cancelled between photos → {copies: [{path, id, original}], failed: [{id, error}], warnings?: [text] (what a render left out without failing; no key when there is none), cancelled}",
                 has_selection,
                 render_to_dng
             )
@@ -1287,6 +1286,72 @@ mod tests {
         let second = again["copies"][0]["path"].as_str().unwrap();
         assert_ne!(second, path);
         assert!(std::path::Path::new(second).exists() && std::path::Path::new(path).exists(), "both DNGs are on disk");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Render to DNG writes a new file only: one that appears at the name after the export looked is kept, and the DNG
+    /// takes the next name. What the render reports is part of the command's result.
+    #[test]
+    fn render_to_dng_keeps_a_file_that_appears_and_reports_warnings() {
+        use std::io::Write as _;
+        fn rival_then_write(path: &str, bytes: &[u8]) -> std::result::Result<bool, String> {
+            if !path.contains("-Rendered-") && !std::path::Path::new(path).exists() {
+                std::fs::write(path, b"theirs").map_err(|e| e.to_string())?;
+            }
+            crate::export::write_file_new_durable(path, bytes)
+        }
+        let dir = scratch("rival");
+        let png = dir.join("shot.png");
+        let img = lcc_raster::Rgba8::from_fn(48, 32, |x, y| [(x * 5) as u8, (y * 7) as u8, 90, 255]);
+        std::fs::write(&png, crate::export::encode_image(&img, &crate::export::ExportOptions::default()).unwrap()).unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [png.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        let job = crate::render_dng::prepare(&mut s, &json!({"ids": [id.0]})).unwrap();
+        let (done, _) = job.run(crate::render_dng::DngWriter::with(rival_then_write), &mut |_| true);
+        let path = done[0].result.clone().unwrap();
+        assert!(path.ends_with("shot-Rendered-2.dng"), "{path}");
+        assert_eq!(std::fs::read(dir.join("shot-Rendered.dng")).unwrap(), b"theirs");
+        // a file name so long that the DNG's has to be cut: said in the result
+        let long = dir.join(format!("{}.png", "n".repeat(240)));
+        std::fs::copy(&png, &long).unwrap();
+        std::fs::OpenOptions::new().append(true).open(&long).unwrap().write_all(b"x").unwrap();
+        s.execute("library.import", &json!({"paths": [long.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().find(|p| p.file_name.starts_with("nnn")).unwrap().id;
+        let r = s.execute("photo.renderToDng", &json!({"ids": [id.0]})).unwrap();
+        assert!(r["warnings"].to_string().contains("cut"), "{r}");
+        // a render with nothing left out has no `warnings` key (one shape for every export result: `export_warnings`)
+        let other = dir.join("other.png");
+        let img = lcc_raster::Rgba8::from_fn(48, 32, |x, y| [(x * 3) as u8, (y * 11) as u8, 20, 255]);
+        std::fs::write(&other, crate::export::encode_image(&img, &crate::export::ExportOptions::default()).unwrap()).unwrap();
+        s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().find(|p| p.file_name == "other.png").unwrap().id;
+        let clean = s.execute("photo.renderToDng", &json!({"ids": [id.0]})).unwrap();
+        assert!(clean.get("warnings").is_none(), "{clean}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The command itself writes a DNG as a new file: a name that the look finds free but is taken (a link to nowhere,
+    /// which `exists` can't see and the write can) is left alone, and the DNG takes the next name. This goes through the
+    /// command's own writer, which the test above (a writer handed to the job) does not.
+    #[cfg(unix)]
+    #[test]
+    fn the_render_to_dng_command_never_replaces_what_is_at_the_name() {
+        let dir = scratch("rival-command");
+        let png = dir.join("pier.png");
+        let img = lcc_raster::Rgba8::from_fn(48, 32, |x, y| [(x * 5) as u8, (y * 7) as u8, 90, 255]);
+        std::fs::write(&png, crate::export::encode_image(&img, &crate::export::ExportOptions::default()).unwrap()).unwrap();
+        let mut s = Session::new().with_fs();
+        s.execute("library.import", &json!({"paths": [png.to_string_lossy()]})).unwrap();
+        let id = s.catalog.photos().next().unwrap().id;
+        let taken = dir.join("pier-Rendered.dng");
+        let elsewhere = dir.join("elsewhere.dng");
+        std::os::unix::fs::symlink(&elsewhere, &taken).unwrap();
+        let r = s.execute("photo.renderToDng", &json!({"ids": [id.0]})).unwrap();
+        let path = r["copies"][0]["path"].as_str().unwrap();
+        assert!(path.ends_with("pier-Rendered-2.dng"), "{r}");
+        assert!(std::fs::symlink_metadata(&taken).unwrap().file_type().is_symlink() && !elsewhere.exists(), "the link is as it was");
+        assert!(std::fs::metadata(path).is_ok_and(|m| m.len() > 100), "the DNG is at the next name");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

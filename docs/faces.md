@@ -205,8 +205,8 @@ Since the face index file's version 4 a box no detection matches is aligned by t
 
 - Square ~1.7× face box. Unedited raws slice largest embedded preview (`crates/engine/src/face_tiles.rs`, header+JPEG only, no sensor decode) when preview has ≥3/4 requested pixels (up to 2560 px) and matching aspect; otherwise develop render at smallest sharp source level.
 - **5400 rpm USB disk benchmark** (4% & 10% face boxes, 176 & 352 px tiles): α1 ARW (74 MB) `70.6 MiB / 0.77–0.92 s → 7.8 MiB / 0.20–0.26 s`; A7S III ARW (25 MB) `24.3 MiB / 0.38–0.56 s → 1.1 MiB / 0.04–0.09 s`; 2–6/255 level diff vs develop path.
-- **Cache:** `<library>/thumbs/` (LRU under Settings ▸ Performance cache budget), keyed by content hash, settings+face crop, tile size (rounded up to 16 px multiples), renderer version, and camera profiles.
-- **Pre-build:** **Library ▸ Faces ▸ Build Face Thumbnails** (`faces.buildThumbnails {edge?, lanes?, wait?, status?, cancel?}`): default CLI `edge: 256`, 2 background lanes (`lanes` 1..8 with `wait: true`), cancellable activity row.
+- **Cache:** `<library>/thumbs/` (LRU under Settings ▸ Performance cache budget), keyed by content hash, settings+face crop (using the active recognition model's detector view box when present), tile size (rounded up to 16 px multiples), renderer version, and camera profiles. A smaller requested tile size reuses an existing larger cached tile of the same face.
+- **Pre-build:** **Library ▸ Faces ▸ Build Face Thumbnails** (`faces.buildThumbnails {edge?, lanes?, wait?, status?, cancel?}`): loads the active recognition model's on-disk face index first so CLI and UI runs share cache keys; skips cached and larger-reusable tiles by header lookup and reports `cached`, `reused`, `rendered` and `indexEntries` (default CLI `edge: 256`, 2 background lanes, `lanes` 1..8 with `wait: true`, cancellable activity row).
 
 ## Commands
 

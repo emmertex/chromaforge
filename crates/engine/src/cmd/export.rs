@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd};
-use crate::export::{ExportPreset, builtin_presets};
+use crate::export::{ExportOptions, ExportPreset, SIZE_PARAMS, builtin_presets};
 use crate::{Result, Session};
 
 impl Session {
@@ -14,9 +14,42 @@ impl Session {
         builtin_presets().into_iter().map(|p| (p, true)).chain(self.export_presets.iter().cloned().map(|p| (p, false))).collect()
     }
 
+    /// Remember an export that was just written, for Export with Previous (and to prefill the Export dialog) and the
+    /// Previous Export source: the one place every front end (the desktop app's `app.export`, the headless backend
+    /// the MCP server and the command line run on) does it, so what each remembers is the same.
+    ///
+    /// What is kept is `p`, the call's resolved params (a preset expanded), without what only that call was about: the
+    /// photos (`id`, `ids`) and the exact file (`path`). `dir` is the folder the export went to; when it is empty (an
+    /// export into each photo's own folder, or to one `path`) the previous export's folder stays, so the last
+    /// folder the person picked is not forgotten. `default_size`: the export was given [`DEFAULT_EXPORT_LONG_EDGE`]
+    /// ([`ExportOptions::apply_default_size`]), so the size written is the size remembered. The desktop app has no
+    /// default size, so it passes `false`. Then the settings are saved; a settings file that can't be is not the
+    /// export's failure (its files are written).
+    pub fn remember_export(&mut self, p: &Value, dir: &str, default_size: bool, ids: &[lcc_catalog::PhotoId]) {
+        let mut last = p.clone();
+        if let Some(o) = last.as_object_mut() {
+            for key in ["id", "ids", "path"] {
+                o.remove(key);
+            }
+            let previous = self.last_export.as_ref().and_then(|l| l.get("dir")).and_then(Value::as_str).unwrap_or("");
+            let dir = if dir.is_empty() { previous } else { dir };
+            if !dir.is_empty() {
+                o.insert("dir".into(), json!(dir));
+            }
+            if default_size {
+                o.insert("longEdge".into(), json!(crate::export::DEFAULT_EXPORT_LONG_EDGE));
+            }
+        }
+        self.last_export = Some(last);
+        self.record_export(ids);
+        if let Err(e) = self.save_prefs() {
+            log::warn!("the last export was not saved: {e}");
+        }
+    }
+
     /// `app.export` params with a named `preset` expanded: the preset's params, overridden by the
-    /// call's own (`preset` itself removed; a `null` keeps the preset's value). Unknown preset
-    /// names are an error.
+    /// call's own (`preset` itself removed; a `null` keeps the preset's value). A size of the call's
+    /// own replaces the preset's size whole. Unknown preset names are an error.
     pub fn export_params(&self, p: &Value) -> std::result::Result<Value, String> {
         self.export_params_or(p, crate::export::ExportFormat::default())
     }
@@ -36,6 +69,16 @@ impl Session {
             // a single-file export (`path`) says where itself
             if own.get("path").is_some_and(|v| !v.is_null()) {
                 o.remove("dir");
+            }
+            // a size is one setting spelled several ways, and `from_json` ranks them: the preset's `resize` or
+            // `width` would beat the caller's `longEdge`. Don't Enlarge stays the preset's (also the one a
+            // `resize` object holds)
+            if ExportOptions::has_size_param(p) {
+                let dont_enlarge = o.get("resize").and_then(|r| r.get("dontEnlarge")).cloned();
+                o.retain(|k, _| !SIZE_PARAMS.contains(&k.as_str()) && k != "fit");
+                if let Some(d) = dont_enlarge {
+                    o.entry("dontEnlarge").or_insert(d);
+                }
             }
             // a choice of the caller's own replaces a custom preset's selection with it
             if own.get("metadata").is_some_and(|v| !v.is_null()) && own.get("metadataFields").is_none_or(Value::is_null) {
@@ -77,7 +120,8 @@ fn list(s: &Session) -> Value {
         s.all_export_presets()
             .into_iter()
             .map(|(p, builtin)| {
-                let mut v = json!({"name": p.name, "builtin": builtin, "params": p.params});
+                let group = if builtin { crate::export::builtin_group(&p.name).to_string() } else { p.group.clone() };
+                let mut v = json!({"name": p.name, "builtin": builtin, "params": p.params, "group": group});
                 if !p.unmapped.is_empty() {
                     v["unmapped"] = json!(p.unmapped);
                 }
@@ -120,7 +164,17 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     // `format`, its `bitDepth` is judged when it exports, against the format written then
     let format = params.get("format").and_then(Value::as_str).map(|_| crate::export::ExportOptions::export_format(&params, Default::default()));
     crate::export::ExportOptions::validate_as(ID, &params, format)?;
-    let preset = ExportPreset { name: name.to_string(), params, unmapped: Vec::new() };
+    // updating a preset keeps its group unless the call names another
+    let old = s.export_presets.iter().find(|x| x.name.eq_ignore_ascii_case(name)).map(|x| x.group.clone());
+    let group = match p.get("group").and_then(Value::as_str) {
+        Some(g) if g.trim().eq_ignore_ascii_case(super::export_groups::MY_PRESETS) => String::new(),
+        Some(g) => g.trim().chars().take(80).collect(),
+        None => old.unwrap_or_default(),
+    };
+    if crate::export::BUILTIN_GROUPS.iter().any(|b| b.eq_ignore_ascii_case(&group)) {
+        return Err(bad(ID, "the built-in groups hold only built-in presets"));
+    }
+    let preset = ExportPreset { name: name.to_string(), params, unmapped: Vec::new(), group };
     match s.export_presets.iter_mut().find(|x| x.name.eq_ignore_ascii_case(name)) {
         Some(x) => *x = preset,
         None => s.export_presets.push(preset),
@@ -244,7 +298,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Export Preset",
             [],
             None,
-            "{name, params?: app.export params (default: the last export's): format, quality, limitKb, sizing, sharpening, naming, metadata, watermark, destinationMode, dir (the folder), subfolder…; ids and path are dropped}: adds or replaces a user preset, saved with the library → presets",
+            "{name, group?: keeps the preset's own, params?: app.export params (default: the last export's): format, quality, limitKb, sizing, sharpening, naming, metadata, watermark, destinationMode, dir (the folder), subfolder…; ids and path are dropped}: adds or replaces a user preset, saved with the library → presets",
             always,
             save
         ),
@@ -278,7 +332,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Export with Several Presets",
         [],
         None,
-        "{presetIds: [export preset names, 1..32, distinct], ids?: photo ids (default: the selection), dir?: one folder for every preset (default: each preset's own), fallbackDir?: the folder for the presets that name none (the others keep theirs), pluginDestination?: {plugin, destination, args?}: a plug-in export destination that gets every file of every preset} → {presets: [{preset, files}], photos, decodes, written, cancelled, plugins?: [{plugin, destination?, ok | error}] (the enabled export hooks, then the destination)}; photo by photo, each decoded once and rendered with every preset; one activity row (✕ stops it between steps, the files written stay); refused while another export is running; afterwards the photos are marked exported and become Previous Export, and the plug-in export hooks run (not Export with Previous: a run has no single set of options to repeat); every argument is checked before anything is written; no file of the run replaces another of the run (names compared ignoring case and Unicode form); a preset that adds to Apple Photos is refused",
+        "{presetIds: [export preset names, 1..32, distinct], ids?: photo ids (default: the selection), dir?: one folder for every preset (default: each preset's own), fallbackDir?: the folder for the presets that name none (the others keep theirs), pluginDestination?: {plugin, destination, args?}: a plug-in export destination that gets every file of every preset} → {presets: [{preset, files}], photos, decodes, written, failed, skipped, cancelled, plugins?: [{plugin, destination?, ok | error}] (the enabled export hooks, then the destination)}; photo by photo, each decoded once and rendered with every preset; one activity row (✕ stops it between steps, the files written stay); refused while another export is running; afterwards the photos are marked exported and become Previous Export, and the plug-in export hooks run (not Export with Previous: a run has no single set of options to repeat); every argument is checked before anything is written; no file of the run replaces another of the run (names compared ignoring case and Unicode form); a preset that adds to Apple Photos is refused",
         always,
         |s, p| crate::run_presets::run_command(s, p).map_err(|e| bad("export.runPresets", e))
     ));

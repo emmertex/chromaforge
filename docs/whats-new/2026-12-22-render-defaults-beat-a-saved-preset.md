@@ -1,0 +1,5 @@
+### Command-line render keeps its own defaults and refuses a name that is another file's
+- `render IN -o OUT` replaces `OUT` again when `--opt preset=NAME` names a preset saved from the Export dialog; that preset's "Add number" for an existing file no longer writes `OUT-2` on every re-run. Give `--opt conflict=unique` or `conflict=skip` to choose otherwise. A movie name (`.mp4`, `.mov`) also picks its movie format over the preset's, unless `--opt videoFormat=…` says so.
+- `render` refuses an `OUT` whose sidecar belongs to another file in the folder (another program's `OUT.NEF` and `OUT.xmp`, with `--opt format=original`), and names the sidecar, instead of writing `OUT-2` and reporting success.
+- `render` takes or refuses each `--opt` by one rule taken from the export's own list of options, so an option added to the export later is not silently ignored.
+- The list of formats in a "must be one of" message and in the MCP `export` tool is the export's own list, spelled as the app writes it (`rendereddng`).

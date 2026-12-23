@@ -48,7 +48,7 @@ pub(super) fn row(app: &mut LccApp, ui: &mut egui::Ui) {
         if resp.clicked() && !edit_on {
             let _ = app.run("panel.edit", json!({}));
         }
-        row_menu(app, &resp, PanelId::Edit);
+        row_menu(app, &resp);
         for p in &entries {
             let resp = match p {
                 PanelId::Profiles => profiles_button(app, ui, size, has_photo),
@@ -64,7 +64,12 @@ pub(super) fn row(app: &mut LccApp, ui: &mut egui::Ui) {
                     resp
                 }
             };
-            row_menu(app, &resp, *p);
+            row_menu(app, &resp);
+            if draggable(*p) {
+                // (the same widget, also sensing a drag: a click still reaches the button)
+                let grip = resp.interact(egui::Sense::drag());
+                drag_along_row(app, ui, *p, &grip);
+            }
         }
     });
     divider(ui);
@@ -109,22 +114,8 @@ fn customisable() -> Vec<PanelId> {
     crate::panels::strip::strip_declared(ModuleId::Develop).iter().copied().filter(|p| *p != PanelId::Edit).collect()
 }
 
-fn row_menu(app: &mut LccApp, resp: &egui::Response, p: PanelId) {
+fn row_menu(app: &mut LccApp, resp: &egui::Response) {
     resp.context_menu(|ui| {
-        if p != PanelId::Edit {
-            let shown: Vec<PanelId> = crate::panels::strip::strip_panels(app).into_iter().filter(|q| *q != PanelId::Edit).collect();
-            let at = shown.iter().position(|q| *q == p);
-            for (label, step) in [("Move Left", -1isize), ("Move Right", 1)] {
-                let to = at.and_then(|i| i.checked_add_signed(step)).filter(|i| *i < shown.len());
-                if ui.add_enabled(to.is_some(), egui::Button::new(crate::i18n::tr(label))).clicked()
-                    && let (Some(from), Some(to)) = (at, to)
-                {
-                    move_entry(app, &shown, from, to);
-                    ui.close();
-                }
-            }
-            ui.separator();
-        }
         for q in customisable() {
             let mut on = !app.ui.hidden_panels.contains(&q);
             if ui.checkbox(&mut on, crate::i18n::tr(crate::panels::classic::title(q))).changed() {
@@ -136,15 +127,48 @@ fn row_menu(app: &mut LccApp, resp: &egui::Response, p: PanelId) {
     });
 }
 
-fn move_entry(app: &mut LccApp, shown: &[PanelId], from: usize, to: usize) {
-    let mut order: Vec<PanelId> = crate::panels::strip::strip_panels_all(app);
-    let (Some(a), Some(b)) = (shown.get(from), shown.get(to)) else { return };
-    let (Some(ia), Some(ib)) = (order.iter().position(|q| q == a), order.iter().position(|q| q == b)) else { return };
-    order.swap(ia, ib);
-    let declared = crate::panels::strip::strip_declared(ModuleId::Develop);
-    let mut full: Vec<String> = order.iter().map(|q| q.key()).collect();
-    full.extend(app.ui.panel_order.iter().filter(|q| !declared.contains(q)).map(|q| q.key()));
-    let _ = app.run("panel.order", json!({"order": full}));
+/// The tool buttons the row lets you drag: every one but Edit (first) and Reset (last).
+fn draggable(p: PanelId) -> bool {
+    !matches!(p, PanelId::Edit | PanelId::Reset)
+}
+
+fn tool_rect_id(p: PanelId) -> egui::Id {
+    egui::Id::new(("tool-row-rect", p.key()))
+}
+
+/// Drag a tool button along the row to move it, as a panel header is dragged along its column: an insertion line
+/// shows where it lands, and on release the new order goes through `panel.order` for the tool group. Only the buttons
+/// drawn in this pass or the last count: a hidden tool keeps its place. `grip` is the button's drag response.
+fn drag_along_row(app: &mut LccApp, ui: &egui::Ui, p: PanelId, grip: &egui::Response) {
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.data_mut(|d| d.insert_temp(tool_rect_id(p), (grip.rect, pass)));
+    if !(grip.dragged() || grip.drag_stopped()) {
+        return;
+    }
+    let Some(x) = ui.ctx().pointer_latest_pos().map(|pos| pos.x) else { return };
+    let drawn = |q: PanelId| ui.data(|d| d.get_temp::<(egui::Rect, u64)>(tool_rect_id(q))).filter(|(_, at)| *at + 1 >= pass).map(|(r, _)| r);
+    let rects: Vec<(PanelId, egui::Rect)> =
+        crate::panels::strip::strip_panels(app).into_iter().filter(|q| draggable(*q)).filter_map(|q| drawn(q).map(|r| (q, r))).collect();
+    // the slot: before the first button whose middle is right of the pointer, else at the end
+    let slot = rects.iter().position(|(_, r)| x < r.center().x).unwrap_or(rects.len());
+    if grip.dragged() {
+        let line_x = rects.get(slot).map(|(_, r)| r.left()).or_else(|| rects.last().map(|(_, r)| r.right())).unwrap_or(grip.rect.left());
+        let t = Tokens::get(ui.ctx());
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tool-row-reorder")));
+        painter.line_segment(
+            [egui::pos2(line_x, grip.rect.top() - 2.0), egui::pos2(line_x, grip.rect.bottom() + 2.0)],
+            egui::Stroke::new(2.0, t.accent),
+        );
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        return;
+    }
+    let names: Vec<PanelId> = rects.iter().map(|(q, _)| *q).collect();
+    if crate::panels::classic::reorder(&names, p, slot).is_some() {
+        let order =
+            crate::panels::classic::move_before(&crate::panels::strip::strip_panels_all(app), p, names.get(slot).copied(), names.last().copied());
+        let keys: Vec<String> = order.iter().map(|q| q.key()).collect();
+        let _ = app.run("panel.order", json!({"order": keys, "group": "develop.tools"}));
+    }
 }
 
 /// The joined tool strip of the new look: Edit, the tools in the user's order, then Reset, in cells that
@@ -166,7 +190,7 @@ fn dense_row(
     let count = tools.len() + 2;
     let joints = d.joined(strip, &[count]);
     let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
-    let mut cells: Vec<(String, Icon, bool, bool, String, String, Option<RightPanel>)> = Vec::new();
+    let mut cells: Vec<(String, Icon, bool, bool, String, String, Option<RightPanel>, Option<PanelId>)> = Vec::new();
     // Edit: the Develop panels, with no tool's drawer over them
     let sc = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "panel.edit");
     cells.push((
@@ -176,6 +200,7 @@ fn dense_row(
         has_photo,
         crate::i18n::tr("Edit").to_string(),
         crate::widgets::command_tooltip(ui, "Edit", sc),
+        None,
         None,
     ));
     for p in tools {
@@ -189,6 +214,7 @@ fn dense_row(
                 crate::i18n::tr("Browse Profiles").to_string(),
                 crate::widgets::command_tooltip(ui, "Browse Profiles", sc),
                 None,
+                Some(PanelId::Profiles),
             ));
             continue;
         }
@@ -204,6 +230,7 @@ fn dense_row(
             crate::i18n::tr(entry_name(*p)).to_string(),
             tip,
             Some(panel),
+            Some(*p),
         ));
     }
     cells.push((
@@ -214,6 +241,7 @@ fn dense_row(
         crate::i18n::tr("Reset").to_string(),
         super::super::edit::reset_tip(&app.ui.settings.keymap, mac),
         None,
+        None,
     ));
     let last = cells.len().saturating_sub(1);
     let mut action: Option<String> = None;
@@ -221,8 +249,18 @@ fn dense_row(
     let order =
         (0..cells.len()).filter(|i| !cells.get(*i).is_some_and(|c| c.2)).chain((0..cells.len()).filter(|i| cells.get(*i).is_some_and(|c| c.2)));
     for i in order.collect::<Vec<_>>() {
-        let (Some(j), Some((id, icon, on, enabled, name, tip, panel))) = (joints.get(i), cells.get(i)) else { continue };
-        let resp = ui.interact(j.content, ui.id().with(("tool-strip", id)), if *enabled { egui::Sense::click() } else { egui::Sense::hover() });
+        let (Some(j), Some((id, icon, on, enabled, name, tip, panel, tool))) = (joints.get(i), cells.get(i)) else { continue };
+        // (Edit, first, and Reset, last, stay put; the tools between them can be dragged, as in Classic's row a
+        // button with no photo behind it can't)
+        let sense = match (*enabled, tool) {
+            (true, Some(_)) => egui::Sense::click_and_drag(),
+            (true, None) => egui::Sense::click(),
+            (false, _) => egui::Sense::hover(),
+        };
+        let resp = ui.interact(j.content, ui.id().with(("tool-strip", id)), sense);
+        if let Some(tool) = *tool {
+            drag_along_row(app, ui, tool, &resp);
+        }
         resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, *enabled, *on, name.as_str()));
         crate::widgets::register(ui.ctx(), format!("icon:{id}"), j.content);
         d.joint(j, Mark::Icon(*icon, name.as_str()), state_of(&resp, Is { selected: *on, enabled: *enabled }));

@@ -1,0 +1,2 @@
+### Importing export presets from a folder skips files that are not presets
+- A folder import of export presets no longer lists a row for every Lightroom template that is not a readable Lua file, sidecar `.xmp` or zip of other things it finds on the way; they are skipped, as before the last release. A file you name yourself in the import still says why it can't be read, and a damaged `.lcexport` is still listed.

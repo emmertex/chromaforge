@@ -382,6 +382,8 @@ impl Prepared {
 
 /// `export.timelapse` on the calling thread, with an activity row whose ✕ stops it.
 pub fn run_command(s: &mut Session, p: &Value) -> crate::Result<Value> {
+    // as the other commands that run a whole export on the calling thread
+    crate::export::ensure_none_running(&s.activity).map_err(|e| crate::cmd::bad("export.timelapse", e))?;
     let prepared = prepare(s, p).map_err(|e| match e {
         PrepareError::Failed(msg) => crate::cmd::bad("export.timelapse", msg),
         refusal => refusal.into_engine("this timelapse", TIMELAPSE_SHRINK),

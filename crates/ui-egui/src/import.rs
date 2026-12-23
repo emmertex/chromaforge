@@ -2039,14 +2039,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             tag_help(ui, "importRename", &mut d.rename, rename_id, TemplateKind::Rename);
         }
         unknown_tags_warning(ui, &d.rename, TemplateKind::Rename);
-        // where {seq} starts; the last import with renaming leaves the next number here
-        if !d.rename.trim().is_empty() {
-            d.rename_start = d.rename_start.clamp(1, RENAME_START_MAX);
-            field(ui, "Start at", |ui| {
-                let r = ui.add(egui::DragValue::new(&mut d.rename_start).range(1..=RENAME_START_MAX));
-                register(ui.ctx(), "field:importRenameStart", r.rect);
-            });
-        }
         if let Some(example) = example_destination(app, d) {
             let t = Tokens::get(ui.ctx());
             let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Example: {example}", example = example)).color(t.text_dim));

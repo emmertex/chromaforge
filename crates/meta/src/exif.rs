@@ -170,19 +170,36 @@ fn hemisphere(g: &Ifd, tag: u16, pos: char, neg: char) -> Option<bool> {
 }
 
 fn read_gps(g: &Ifd) -> Option<Gps> {
-    let mut lat = dms(g, t::GPS_LATITUDE)?;
-    let mut lon = dms(g, t::GPS_LONGITUDE)?;
-    if hemisphere(g, t::GPS_LATITUDE_REF, 'N', 'S')? {
+    let position = read_position(g, (t::GPS_LATITUDE, t::GPS_LATITUDE_REF), (t::GPS_LONGITUDE, t::GPS_LONGITUDE_REF))?;
+    let altitude = g.f64(t::GPS_ALTITUDE).filter(|a| a.is_finite()).map(|a| if g.u32(t::GPS_ALTITUDE_REF) == Some(1) { -a } else { a });
+    Some(Gps { altitude, ..position })
+}
+
+/// The position a GPS IFD gives in the (value, hemisphere ref) tags of a latitude and a longitude, when both read and are on
+/// the globe: one reader for the photo's own position and a destination's.
+fn read_position(g: &Ifd, (lat_tag, lat_ref): (u16, u16), (lon_tag, lon_ref): (u16, u16)) -> Option<Gps> {
+    let mut lat = dms(g, lat_tag)?;
+    let mut lon = dms(g, lon_tag)?;
+    if hemisphere(g, lat_ref, 'N', 'S')? {
         lat = -lat;
     }
-    if hemisphere(g, t::GPS_LONGITUDE_REF, 'E', 'W')? {
+    if hemisphere(g, lon_ref, 'E', 'W')? {
         lon = -lon;
     }
-    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+    Some(Gps { latitude: lat, longitude: lon, altitude: None }).filter(Gps::on_globe)
+}
+
+/// The destination (the place the camera pointed at: `GPSDestLatitude` and `GPSDestLongitude`) a block's GPS IFD states.
+/// `None` when it states none; `Some(None)` when one is stated that doesn't read as a position (a coordinate that is no
+/// number, a missing or invalid hemisphere ref, one off the globe, or one coordinate without the other); the position
+/// otherwise. A bearing or a distance alone is no place and is not looked at.
+pub(crate) fn gps_destination(block: &[u8]) -> Option<Option<Gps>> {
+    let tiff = Tiff::parse(strip_exif_header(block)).ok()?;
+    let g = tiff.gps()?;
+    if g.value(t::GPS_DEST_LATITUDE).is_none() && g.value(t::GPS_DEST_LONGITUDE).is_none() {
         return None;
     }
-    let altitude = g.f64(t::GPS_ALTITUDE).filter(|a| a.is_finite()).map(|a| if g.u32(t::GPS_ALTITUDE_REF) == Some(1) { -a } else { a });
-    Some(Gps { latitude: lat, longitude: lon, altitude })
+    Some(read_position(g, (t::GPS_DEST_LATITUDE, t::GPS_DEST_LATITUDE_REF), (t::GPS_DEST_LONGITUDE, t::GPS_DEST_LONGITUDE_REF)))
 }
 
 /// Panasonic maker note tag `0x0051` (LensType in the ExifTool Panasonic tag names): the lens name, ASCII.
@@ -826,8 +843,7 @@ fn exif_ifd0(meta: &Metadata) -> lcc_tiff::IfdBuilder {
     ifd0.set_child(t::EXIF_IFD, ex);
     // A position the reader would refuse (a coordinate that is not a number or is off the globe) is not written at all,
     // rather than as a block of saturated garbage; a non-finite altitude is left out of an otherwise good block.
-    if let Some(g) = meta.gps.filter(|g| g.latitude.is_finite() && g.longitude.is_finite() && g.latitude.abs() <= 90.0 && g.longitude.abs() <= 180.0)
-    {
+    if let Some(g) = meta.writable_gps() {
         let dms = |v: f64| {
             let v = v.abs();
             let d = v.floor();
@@ -841,7 +857,7 @@ fn exif_ifd0(meta: &Metadata) -> lcc_tiff::IfdBuilder {
         gps.set(t::GPS_LATITUDE, dms(g.latitude));
         gps.set(t::GPS_LONGITUDE_REF, Value::Ascii(if g.longitude < 0.0 { "W" } else { "E" }.into()));
         gps.set(t::GPS_LONGITUDE, dms(g.longitude));
-        if let Some(a) = g.altitude.filter(|a| a.is_finite()) {
+        if let Some(a) = g.altitude {
             gps.set(t::GPS_ALTITUDE_REF, Value::Byte(vec![u8::from(a < 0.0)]));
             gps.set(t::GPS_ALTITUDE, Value::Rational(vec![rational(a.abs())]));
         }

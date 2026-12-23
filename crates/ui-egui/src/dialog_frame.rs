@@ -327,7 +327,8 @@ fn dense_check(ui: &mut Ui, value: &mut bool, text: &str) -> egui::Response {
     let w = ui.available_width().max(40.0);
     let (side, gap) = (s.grid.tick, s.grid.pad);
     let galley = ui.painter().layout(text.to_string(), t.font(s.text.body), s.ink, (w - side - gap).max(20.0));
-    if galley.rows.len() <= 1 {
+    // (the name's own measure, as the tick box draws it, must fit too: its hit area runs a little past the text)
+    if galley.rows.len() <= 1 && side + gap + Draw::of(ui).wide(text) <= w {
         return crate::look::parts::check(ui, value, text);
     }
     let h = galley.size().y.max(s.grid.tick_row);

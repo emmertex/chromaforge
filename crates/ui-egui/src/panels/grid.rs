@@ -1861,10 +1861,6 @@ fn cell_classic(
             paint(p, Rect::from_min_size(pos2(right - 20.0, bar.center().y - 7.0), vec2(14.0, 14.0)), Icon::Sliders, t.text_label);
             right -= 20.0;
         }
-        if photo.exported.is_some() {
-            paint(p, Rect::from_min_size(pos2(right - 20.0, bar.center().y - 7.0), vec2(14.0, 14.0)), Icon::Share, t.text_label);
-            right -= 20.0;
-        }
         if let Some(l) = photo.label {
             p.circle(pos2(right - 12.0, bar.center().y), 5.0, label_color(l), Stroke::new(1.0, Color32::from_black_alpha(120)));
         }
@@ -2651,8 +2647,10 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 t.select_for_dialog(app);
                 let _ = app.run("dialog.newAlbum", json!({}));
             }
-            // in a (non-smart) album: remove the menu's photos, or make this photo the cover
+            // in a (non-smart) album: remove the menu's photos, or make this photo the cover (not
+            // with several sources shown: which one is meant can't be told)
             if let lcc_engine::LibrarySource::Album(aid) = app.session.source
+                && app.session.union().is_none()
                 && app.session.catalog.album(aid).is_some_and(|a| !a.folder && !a.is_smart())
             {
                 if item(ui, "removeFromAlbum", crate::i18n::tr("Remove from Collection"), true).clicked() {
@@ -2669,6 +2667,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     // (publishing is native-only)
     #[cfg(not(target_arch = "wasm32"))]
     if let lcc_engine::LibrarySource::Album(aid) = app.session.source
+        && app.session.union().is_none()
         && lcc_engine::cmd::publish::is_published_collection(&app.session, aid)
     {
         let published = lcc_engine::cmd::publish::any_published(&app.session, aid, &t.photos(&app.session));

@@ -202,6 +202,9 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
                     ("400%", Zoom::Percent(400.0)),
                 ] {
                     if ui.selectable_label(app.ui.zoom == z, crate::i18n::tr(label)).clicked() {
+                        if z == Zoom::Fit {
+                            app.crop_hold = None;
+                        }
                         app.ui.zoom = z;
                         app.ui.pan = (0.5, 0.5);
                     }

@@ -189,8 +189,10 @@ fn delete_rejected_asks_how_and_rename_asks_for_a_presets_text() {
         h.app.ui.dialog = Some(crate::state::Dialog::Rename { template: "{name}".into(), start: 1, texts: Default::default() });
         h.settle(Duration::from_secs(60));
 
-        let r = h.request("ui.clickWidget", json!({"id": "button:renamePreset-3"}), T);
-        assert_eq!(r["ok"], true, "{r}");
+        // the Add menu puts a text block in the name; its field asks for the text
+        if let Some(crate::state::Dialog::Rename { template, .. }) = h.app.ui.dialog.as_mut() {
+            *template = "{text:Name}-{seq:3}".into();
+        }
         h.settle(Duration::from_secs(60));
         assert!(h.app.widgets.iter().any(|(w, _)| w == "field:renameText-0"), "a field for the text tag");
         if let Some(crate::state::Dialog::Rename { texts, template, .. }) = h.app.ui.dialog.as_mut() {

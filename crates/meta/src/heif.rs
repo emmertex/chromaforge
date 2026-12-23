@@ -83,39 +83,52 @@ pub(crate) fn embedded(bytes: &[u8]) -> Option<Embedded> {
     Some(Embedded { exif, xmp, ..Default::default() })
 }
 
-/// Does a HEIF file hold GPS or a place name in any EXIF or XMP item, whichever image it describes?
-/// `None` when `bytes` is not HEIF. An item that is there but can't be read (compressed XMP, cut
-/// off by the end of the file, too large, built from other items or in another file, not a
-/// TIFF stream or an XMP packet, or without a reliable placement) counts as one, and so do more
-/// items than [`MAX_SCANNED`] or an incomplete item catalog.
-pub(crate) fn embeds_location(bytes: &[u8]) -> Option<bool> {
+/// One metadata item of a HEIF file.
+pub(crate) enum Item {
+    /// The TIFF stream of an EXIF item.
+    Exif(Vec<u8>),
+    Xmp(String),
+}
+
+/// Every EXIF and XMP item of a HEIF file, whichever image it describes. `None` when `bytes` is not HEIF; the inner
+/// `None` when an item is there but can't be read (compressed XMP, cut off by the end of the file, too large, built
+/// from other items or in another file, not a TIFF stream, or without a reliable placement), when there are more
+/// items than [`MAX_SCANNED`], or when the item catalog is incomplete.
+pub(crate) fn metadata_items(bytes: &[u8]) -> Option<Option<Vec<Item>>> {
     let c = Container::read(bytes, MAX_SCANNED)?;
     if c.more || !c.catalog_complete {
-        return Some(true);
+        return Some(None);
     }
     let mut budget = MAX_SCANNED_BYTES;
+    let mut items = Vec::new();
     for (i, it) in c.items.iter().enumerate() {
         let item = match c.gather(i, MAX_ITEM.min(budget)) {
             Gathered::Bytes(b) => b,
             Gathered::NotPlaced => continue,
-            Gathered::Unreadable | Gathered::TooLarge => return Some(true),
+            Gathered::Unreadable | Gathered::TooLarge => return Some(None),
         };
         budget = budget.saturating_sub(item.len());
-        let located = match it.kind {
+        match it.kind {
             Kind::Exif => match exif_tiff(&item) {
-                Some(tiff) => crate::try_read_exif(tiff).map_or(true, |m| m.has_location()),
-                None => !item.is_empty(),
+                Some(tiff) => items.push(Item::Exif(tiff.to_vec())),
+                None if item.is_empty() => {}
+                None => return Some(None),
             },
-            Kind::Xmp => {
-                crate::parse_xmp(&String::from_utf8_lossy(&item)).map_or(true, |x| x.metadata.has_location() || x.states(crate::is_location_property))
-            }
-            Kind::EncodedXmp => true,
-        };
-        if located {
-            return Some(true);
+            Kind::Xmp => items.push(Item::Xmp(String::from_utf8_lossy(&item).into_owned())),
+            Kind::EncodedXmp => return Some(None),
         }
     }
-    Some(false)
+    Some(Some(items))
+}
+
+/// Does a HEIF file hold GPS or a place name in any EXIF or XMP item, whichever image it describes?
+/// `None` when `bytes` is not HEIF. An item that can't be read ([`metadata_items`]) or parsed counts as one.
+pub(crate) fn embeds_location(bytes: &[u8]) -> Option<bool> {
+    let Some(items) = metadata_items(bytes)? else { return Some(true) };
+    Some(items.iter().any(|item| match item {
+        Item::Exif(tiff) => crate::try_read_exif(tiff).map_or(true, |m| m.has_location()),
+        Item::Xmp(packet) => crate::parse_xmp(packet).map_or(true, |x| x.metadata.has_location() || x.states(crate::is_location_property)),
+    }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -836,6 +849,22 @@ mod tests {
         let f = Heif::new().item(2, b"Exif", exif_item(b"Exif\0\0", &tiff), Store::File, 1).cdsc(2, &[1]).build();
         let back = crate::extract(&f).gps.expect("the location");
         assert!((back.latitude - 38.7).abs() < 1e-6 && (back.longitude + 9.1).abs() < 1e-6, "{back:?}");
+    }
+
+    /// Every item's position is told, the primary image's or not (export's private-place check).
+    #[test]
+    fn a_thumbnails_position_is_stated_too() {
+        let at = |latitude| crate::Gps { latitude, longitude: -9.1, altitude: None };
+        let exif = |latitude| {
+            let tiff = crate::write_exif(&crate::Metadata { gps: Some(at(latitude)), ..Default::default() }).unwrap();
+            exif_item(b"Exif\0\0", &tiff)
+        };
+        let f =
+            Heif::new().item(2, b"Exif", exif(38.0), Store::File, 1).cdsc(2, &[1]).item(3, b"Exif", exif(48.0), Store::File, 1).cdsc(3, &[4]).build();
+        let latitudes: Vec<i64> = crate::stated_positions(&f).unwrap().iter().map(|g| g.latitude.round() as i64).collect();
+        assert_eq!(latitudes, [38, 48]);
+        let broken = Heif::new().item(2, b"Exif", b"no stream here".to_vec(), Store::File, 1).build();
+        assert_eq!(crate::stated_positions(&broken), Err(crate::UnverifiablePosition::Unreadable));
     }
 
     /// The 4-byte offset in front of the TIFF stream: iPhones write 6 and `Exif\0\0`, libheif and

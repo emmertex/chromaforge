@@ -405,18 +405,18 @@ fn an_export_makes_its_picture_when_the_queue_has_not_and_never_comes_out_withou
         let w = d.to_working();
         w.data.iter().map(|p| f64::from(p[0] + p[1] + p[2])).sum::<f64>() / (w.data.len() * 3) as f64
     };
-    let plain = decode(&export_photo(&mut x.s, id, &o, 1).unwrap().bytes);
+    let plain = decode(&export_photo(&mut x.s, id, &o, 1).unwrap().into_contents().unwrap());
     assert_eq!(x.runs.load(Ordering::Relaxed), 0, "no amount, no denoise");
     set_amount(&mut x.s, 100.0);
     // no pump: the export makes the picture itself
-    let denoised = decode(&export_photo(&mut x.s, id, &o, 1).unwrap().bytes);
+    let denoised = decode(&export_photo(&mut x.s, id, &o, 1).unwrap().into_contents().unwrap());
     assert!(x.runs.load(Ordering::Relaxed) >= 4);
     assert!(denoised < plain * 0.9, "denoised {denoised} vs plain {plain}");
     let products = std::fs::read_dir(x.dir.join("library").join("denoise")).unwrap().flatten().count();
     assert_eq!(products, 1);
     // a second export finds it
     let runs = x.runs.load(Ordering::Relaxed);
-    let again = decode(&export_photo(&mut x.s, id, &o, 1).unwrap().bytes);
+    let again = decode(&export_photo(&mut x.s, id, &o, 1).unwrap().into_contents().unwrap());
     assert_eq!(x.runs.load(Ordering::Relaxed), runs);
     assert!((again - denoised).abs() < 1e-6);
     // the pump takes in what the export made
@@ -426,7 +426,7 @@ fn an_export_makes_its_picture_when_the_queue_has_not_and_never_comes_out_withou
     // no model: the built-in denoiser makes the picture instead (the stand-in is not asked)
     x.s.execute("denoise.models.select", &json!({"id": null})).unwrap();
     let runs = x.runs.load(Ordering::Relaxed);
-    let builtin = decode(&export_photo(&mut x.s, id, &o, 1).unwrap().bytes);
+    let builtin = decode(&export_photo(&mut x.s, id, &o, 1).unwrap().into_contents().unwrap());
     assert_eq!(x.runs.load(Ordering::Relaxed), runs);
     assert!(builtin.is_finite());
     assert_eq!(std::fs::read_dir(x.dir.join("library").join("denoise")).unwrap().flatten().count(), 2, "its picture is its own");
@@ -488,14 +488,14 @@ fn a_corrupt_cache_with_a_current_header_never_silently_exports_the_plain_photo(
         let w = d.to_working();
         w.data.iter().map(|p| f64::from(p[0] + p[1] + p[2])).sum::<f64>() / (w.data.len() * 3) as f64
     };
-    let good = decode(&export_photo(&mut x.s, id, &options, 1).unwrap().bytes);
+    let good = decode(&export_photo(&mut x.s, id, &options, 1).unwrap().into_contents().unwrap());
     x.s.denoise_pump(crate::denoise::Pace::Pause);
     let spec = x.s.media.denoise.spec(id).unwrap().clone();
     flip_one_bit(&spec.product, &spec.key);
     x.s.media.forget(id);
     // the export finds the damage, throws the file away and makes it again (as it would a missing one)
     let runs = x.runs.load(Ordering::Relaxed);
-    let again = decode(&export_photo(&mut x.s, id, &options, 1).unwrap().bytes);
+    let again = decode(&export_photo(&mut x.s, id, &options, 1).unwrap().into_contents().unwrap());
     assert!(x.runs.load(Ordering::Relaxed) > runs, "the model ran again");
     assert!((again - good).abs() < 1e-3, "denoised as before: {again} vs {good}");
     assert!(lcc_denoise::product::verify(&spec.product, &spec.key).is_ok(), "the file made again is intact");

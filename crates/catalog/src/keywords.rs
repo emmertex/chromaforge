@@ -707,6 +707,26 @@ impl Catalog {
         }
     }
 
+    /// The full path of the one keyword (a level above another counts) whose own name is `name`,
+    /// whatever its case; `None` when several or none are, or `name` is a path.
+    pub fn keyword_named(&self, name: &str) -> Option<String> {
+        let name = clean(&typed_path(name)).to_lowercase();
+        if name.is_empty() || name.contains(SEP) {
+            return None;
+        }
+        let ix = self.keyword_index();
+        let mut named = ix.entries.iter().chain(&ix.levels).filter(|e| e.leaf() == name);
+        let first = named.next()?;
+        // (two spellings of one keyword are one keyword)
+        named.all(|e| e.lower == first.lower).then(|| self.keyword_path(&first.path).unwrap_or_else(|| first.path.clone()))
+    }
+
+    /// What Return in the Add keyword box gives for `typed`: the one keyword of that name
+    /// ([`Self::keyword_named`]), else [`Self::typed_keyword`].
+    pub fn keyword_on_return(&self, typed: &str) -> String {
+        self.keyword_named(typed).unwrap_or_else(|| self.typed_keyword(typed))
+    }
+
     /// `path` with each level the library has spelled as the library spells it (`TRAVEL|Rome` next
     /// to `travel|italy` is `travel|Rome`).
     fn spelled(&self, path: &str) -> String {
@@ -853,29 +873,19 @@ impl Catalog {
     }
 
     /// Keyword suggestions for a photo that has `current` keywords: with a typed `prefix`, the
-    /// library's keywords containing it (those starting with it first); otherwise keywords that
+    /// library's keywords containing it, and the levels above keywords whose own name contains it
+    /// (an exact name first, then names starting with it, a keyword before those inside it);
+    /// otherwise keywords that
     /// appear together with `current` on other photos, then the most used ones. Most frequent
     /// first, at most `n`, never one of `current`.
     pub fn keyword_suggestions(&self, current: &[String], prefix: &str, n: usize) -> Vec<String> {
         let ix = self.keyword_index();
         let current: std::collections::HashSet<String> = current.iter().map(|c| c.to_lowercase()).collect();
         let q = prefix.trim().to_lowercase();
-        let mut scored: Vec<(i64, &KeywordEntry)> = if !q.is_empty() {
-            ix.entries
-                .iter()
-                .filter(|e| !current.contains(&e.lower))
-                .filter_map(|e| {
-                    let rank = if e.lower.starts_with(&q) || e.leaf().starts_with(&q) {
-                        2
-                    } else if e.lower.contains(&q) {
-                        1
-                    } else {
-                        return None;
-                    };
-                    Some((rank * 1_000_000 + e.count as i64, e))
-                })
-                .collect()
-        } else {
+        if !q.is_empty() {
+            return ix.matching(&q, &current).into_iter().take(n).map(|e| e.path.clone()).collect();
+        }
+        let mut scored: Vec<(i64, &KeywordEntry)> = {
             // how many of the photos with one of `current` have each other keyword
             let mut co = vec![0i64; ix.entries.len()];
             let mut seen = std::collections::HashSet::new();
@@ -2060,6 +2070,32 @@ mod tests {
         assert_eq!(c.to_snapshot(), before);
     }
 
+    /// A level above keywords is offered by its own name, ahead of what it holds, and one name
+    /// that only one keyword has is that keyword.
+    #[test]
+    fn a_level_above_keywords_is_offered_and_found_by_its_name() {
+        let (c, _) = lib(&[&["Plants|Apocynaceae|Hoya"], &["Plants|Apocynaceae|Apocynum"], &["Plants|Apocynaceae|Apocynum"]]);
+        let offered =
+            |c: &Catalog, current: &[&str], typed: &str| c.keyword_suggestions(&current.iter().map(|s| s.to_string()).collect::<Vec<_>>(), typed, 8);
+        let all = ["Plants|Apocynaceae", "Plants|Apocynaceae|Apocynum", "Plants|Apocynaceae|Hoya"];
+        assert_eq!(offered(&c, &[], "Apoc"), all);
+        assert_eq!(offered(&c, &[], "CYN"), all, "a part of the name, whatever its case");
+        assert_eq!(offered(&c, &["plants|apocynaceae"], "apoc"), all[1..], "not what the photo has");
+        assert_eq!(offered(&c, &[], "plants|apo"), all, "a path typed in part");
+        assert_eq!(offered(&c, &[], "hoya"), ["Plants|Apocynaceae|Hoya"]);
+        assert!(!offered(&c, &[], "").contains(&"Plants|Apocynaceae".to_string()), "only when something is typed");
+
+        assert_eq!(c.keyword_named(" APOCYNACEAE ").as_deref(), Some("Plants|Apocynaceae"));
+        assert_eq!(c.keyword_on_return("hoya"), "Plants|Apocynaceae|Hoya");
+        assert_eq!(c.keyword_named("Apocyn"), None);
+        assert_eq!(c.keyword_named("Plants|Apocynaceae"), None, "a path goes as typed");
+        let (two, _) = lib(&[&["Plants|Iris"], &["Eyes|Iris"]]);
+        assert_eq!(two.keyword_named("iris"), None);
+        assert_eq!(two.keyword_on_return("iris"), "iris");
+        // the keyword tree and what Purge takes off are the same as ever
+        assert_eq!(c.keyword_list.len(), 0);
+    }
+
     #[test]
     fn suggestions_rank_co_occurrence_and_prefixes() {
         let (c, _) = lib(&[&["dog", "park"], &["dog", "park", "ball"], &["dog", "beach"], &["cat"], &["cat"], &["cat"], &["parade"], &["eagle"]]);
@@ -2116,6 +2152,11 @@ pub(crate) struct KeywordIndex {
     /// Lower-case keyword or level path above one → the first keyword (listed ones first, then
     /// the photos') that is it or is below it, as written.
     containing: HashMap<String, String>,
+    /// The levels above keywords that are no keyword of their own (not listed, on no photo):
+    /// offered when something typed names them.
+    levels: Vec<KeywordEntry>,
+    /// Lower-case keyword or level → how often photos have it or a keyword below it.
+    under: HashMap<String, usize>,
     pub(crate) default_parent: Option<String>,
 }
 
@@ -2176,8 +2217,62 @@ impl KeywordIndex {
                 }
             }
         }
+        let entries: std::collections::HashSet<&str> = ix.entries.iter().map(|e| e.lower.as_str()).collect();
+        for (lower, x) in ix.containing.iter().filter(|(lower, _)| !entries.contains(lower.as_str())) {
+            let parts = lower.split(SEP).count();
+            let path = x.split(SEP).map(str::trim).filter(|s| !s.is_empty()).take(parts).collect::<Vec<_>>().join("|");
+            ix.levels.push(KeywordEntry { path, lower: lower.clone(), count: 0 });
+        }
+        for e in ix.entries.iter().filter(|e| e.count > 0) {
+            let ends = e.lower.match_indices(SEP).map(|(i, _)| i).take(MAX_TREE_LEVELS).chain(std::iter::once(e.lower.len()));
+            for above in ends.filter_map(|end| e.lower.get(..end)) {
+                *ix.under.entry(above.to_string()).or_default() += e.count;
+            }
+        }
         ix.default_parent = cat.keyword_list.values().find(|l| l.info.new_keywords_inside).map(|l| l.path.clone());
         ix
+    }
+
+    /// The keywords matching the lower-case `q`, but none of `current`, best first: the one named
+    /// `q`, names starting with it, names (or paths) containing it, then keywords that match only
+    /// through a level above them. A keyword whose own name matches comes before those inside it.
+    fn matching(&self, q: &str, current: &std::collections::HashSet<String>) -> Vec<&KeywordEntry> {
+        // the match reaches into the keyword's own name (also for a typed path, `places|lis`)
+        let own = |e: &KeywordEntry| e.lower.rfind(q).is_some_and(|at| at + q.len() > e.lower.len() - e.leaf().len());
+        let rank = |e: &KeywordEntry| {
+            if e.leaf() == q {
+                4
+            } else if e.leaf().starts_with(q) {
+                3
+            } else if e.lower.starts_with(q) || own(e) {
+                2
+            } else {
+                1
+            }
+        };
+        let listed = self.entries.iter().filter(|e| e.lower.contains(q));
+        let above = self.levels.iter().filter(|e| e.lower.contains(q) && own(e));
+        let mut found: Vec<(u8, &KeywordEntry)> = listed.chain(above).filter(|e| !current.contains(&e.lower)).map(|e| (rank(e), e)).collect();
+        // the best rank inside each level, so a matching level is never listed after what it holds
+        // (short of an exact name, which stays first)
+        let mut inside: HashMap<&str, u8> = HashMap::new();
+        for (r, e) in &found {
+            for above in e.lower.match_indices(SEP).take(MAX_TREE_LEVELS).filter_map(|(i, _)| e.lower.get(..i)) {
+                let best = inside.entry(above).or_default();
+                *best = (*best).max((*r).min(3));
+            }
+        }
+        for (r, e) in &mut found {
+            if own(e) {
+                *r = (*r).max(inside.get(e.lower.as_str()).copied().unwrap_or(0));
+            }
+        }
+        // a level matching by its own name weighs what is inside it too (so it is not listed after that);
+        // the others keep their own count
+        let weight = |e: &KeywordEntry| if own(e) { self.under.get(&e.lower).copied().unwrap_or(0) } else { e.count };
+        // (stable: of two spellings with the same score, the first listed)
+        found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| weight(b.1).cmp(&weight(a.1))).then_with(|| a.1.lower.cmp(&b.1.lower)));
+        found.into_iter().map(|(_, e)| e).collect()
     }
 
     /// The keyword tree, from the index: each distinct keyword's levels worked out once, then the

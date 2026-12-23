@@ -39,6 +39,7 @@ pub mod print;
 pub mod printer;
 pub mod proof;
 mod psd;
+pub use psd::MAX_SIDE as PSD_MAX_SIDE;
 mod sniff;
 pub mod space;
 mod tiff_codec;

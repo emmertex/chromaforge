@@ -36,7 +36,8 @@ pub(crate) fn pan_to(app: &mut LccApp, u: f32, v: f32) {
     if matches!(app.ui.zoom, Zoom::Fit) {
         let _ = app.run("view.zoomLevel", json!({"level": "1:1"}));
     }
-    app.ui.pan = (u, v);
+    // (a crop tool that holds the photo still pans what it reaches, which may be more than the photo)
+    app.ui.pan = app.crop_hold.as_ref().map_or((u, v), |hold| hold.pan_of(u, v));
 }
 
 fn triangle(p: &egui::Painter, c: egui::Pos2, open: bool, col: Color32) {

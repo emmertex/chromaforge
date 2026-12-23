@@ -314,10 +314,20 @@ fn write_temp(path: &Path, sync: Option<&dyn WriteProgress>, fill: &mut dyn FnMu
     })();
     match r {
         Ok(n) => Ok((tmp, n)),
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            Err(e)
+        Err(e) => Err(discard_temp(&tmp, e)),
+    }
+}
+
+/// Remove the temp file of a write that failed with `e`, and give the error to report: `e`, or when the temp file stays
+/// (it may be a whole copy of a large file) `e` naming it, so it doesn't sit there unreported. (An error with a temp
+/// file left is never `AlreadyExists`: a caller reading that as "the name is taken" would drop the message.)
+fn discard_temp(tmp: &Path, e: io::Error) -> io::Error {
+    match fs::remove_file(tmp) {
+        Err(left) if left.kind() != io::ErrorKind::NotFound => {
+            let kind = if e.kind() == io::ErrorKind::AlreadyExists { io::ErrorKind::Other } else { e.kind() };
+            io::Error::new(kind, format!("{e}; a partial file is left at {} ({left})", tmp.display()))
         }
+        _ => e,
     }
 }
 
@@ -340,7 +350,13 @@ pub fn write_atomic_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io
 
 /// Atomic replace/create without fsync (recreatable outputs only).
 pub fn write_atomic_nosync(path: &Path, data: &[u8]) -> io::Result<()> {
-    replace_with(path, false, &mut |w| w.write_all(data)).map(|_| ())
+    write_atomic_nosync_with(path, &mut |w| w.write_all(data))
+}
+
+/// [`write_atomic_nosync`] of what `fill` writes, for data too large to hold in memory. It replaces as that does: a link
+/// is written through, and the replaced file's permissions and extended attributes are kept.
+pub fn write_atomic_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
+    replace_with(path, false, fill).map(|_| ())
 }
 
 fn replace_with(path: &Path, sync: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
@@ -348,8 +364,7 @@ fn replace_with(path: &Path, sync: bool, fill: &mut dyn FnMut(&mut dyn Write) ->
     let path = real.as_path();
     let (tmp, n) = write_temp(path, sync.then_some(&NoProgress as &dyn WriteProgress), fill)?;
     if let Err(e) = keep_mode(&tmp, path).and_then(|()| rename_into_place(&tmp, path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
+        return Err(discard_temp(&tmp, e));
     }
     if sync {
         sync_dir(parent_of(path));
@@ -479,10 +494,20 @@ pub fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
 
 /// Atomic exclusive create without fsync/read-back (recreatable outputs only).
 pub fn write_new_nosync(path: &Path, data: &[u8]) -> io::Result<()> {
-    let (tmp, _) = write_temp(path, None, &mut |w| w.write_all(data))?;
-    let r = publish_new(&tmp, path);
-    let _ = fs::remove_file(&tmp);
-    r
+    write_new_nosync_with(path, &mut |w| w.write_all(data))
+}
+
+/// [`write_new_nosync`] of what `fill` writes, for data too large to hold in memory.
+pub fn write_new_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
+    let (tmp, _) = write_temp(path, None, fill)?;
+    match publish_new(&tmp, path) {
+        Ok(()) => {
+            // (a hard link leaves the temp name behind, a second name of the file; a rename has taken it)
+            let _ = fs::remove_file(&tmp);
+            Ok(())
+        }
+        Err(e) => Err(discard_temp(&tmp, e)),
+    }
 }
 
 pub fn write_new_unique(candidates: &mut dyn Iterator<Item = PathBuf>, data: &[u8]) -> io::Result<PathBuf> {
@@ -1480,5 +1505,62 @@ mod mode_tests {
         fs::write(&plain, b"old").unwrap();
         write_atomic(&plain, b"new").unwrap();
         assert_eq!(read(&plain, tag), None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests_streamed {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// The writers of a streamed file behave as the byte writers do: a new file only under a free name, a replacement
+    /// through a link and with the replaced file's permissions, and no temp file left after a failure.
+    #[test]
+    fn streamed_writes_behave_as_the_byte_writers_do() {
+        let d = lcc_testkit::TempDir::new("safe-file-streamed");
+        let real = d.path().join("real.bin");
+        fs::write(&real, b"old").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = d.path().join("link.bin");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_atomic_nosync_with(&link, &mut |w| w.write_all(b"new")).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "written through the link");
+        assert_eq!((fs::read(&real).unwrap(), fs::metadata(&real).unwrap().permissions().mode() & 0o777), (b"new".to_vec(), 0o600));
+        let e = write_new_nosync_with(&real, &mut |w| w.write_all(b"other")).unwrap_err();
+        assert_eq!((e.kind(), fs::read(&real).unwrap()), (io::ErrorKind::AlreadyExists, b"new".to_vec()));
+        let fresh = d.path().join("fresh.bin");
+        for publish in [write_atomic_nosync_with, write_new_nosync_with] {
+            let e = publish(&fresh, &mut |_| Err(io::Error::other("the source went away"))).unwrap_err();
+            assert_eq!(e.to_string(), "the source went away");
+        }
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 2, "no file and no temp file is left");
+    }
+
+    /// A temp file that can't be removed after a failed write is named in the error.
+    #[test]
+    fn a_temp_file_that_stays_is_named() {
+        let d = lcc_testkit::TempDir::new("safe-file-leftover");
+        let folder = d.path().join("locked");
+        fs::create_dir(&folder).unwrap();
+        for publish in [write_atomic_nosync_with, write_new_nosync_with] {
+            let lock = folder.clone();
+            let e = publish(&folder.join("big.bin"), &mut |_| {
+                fs::set_permissions(&lock, fs::Permissions::from_mode(0o500))?;
+                Err(io::Error::new(io::ErrorKind::AlreadyExists, "the copy failed"))
+            });
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+            let e = e.unwrap_err();
+            let left: Vec<_> = fs::read_dir(&folder).unwrap().flatten().map(|f| f.path()).collect();
+            // (a user who may write anywhere removes it, and the error is the write's alone)
+            if let [temp] = left.as_slice() {
+                let message = e.to_string();
+                assert!(message.starts_with("the copy failed") && message.contains(&temp.display().to_string()), "{message}");
+                assert_ne!(e.kind(), io::ErrorKind::AlreadyExists, "not to be read as a taken name");
+                fs::remove_file(temp).unwrap();
+            } else {
+                assert_eq!(e.to_string(), "the copy failed");
+            }
+        }
     }
 }

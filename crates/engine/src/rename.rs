@@ -15,7 +15,8 @@
 //!
 //! Safety:
 //! - a target that exists on disk, or that another photo in the batch gets, receives a `-1`, `-2`…
-//!   suffix — no file is ever overwritten. Whether an existing target is the photo itself (a
+//!   suffix — no file is ever overwritten. So does a target whose XMP sidecar name holds another
+//!   file's packet, and a raw and its companion JPEG take one suffix together. Whether an existing target is the photo itself (a
 //!   change of letter case on a case-insensitive volume) is decided by file identity, not by
 //!   comparing names, so on a case-sensitive volume `img_1.jpg` next to `IMG_1.JPG` is a collision
 //!   (issue #95); moves never replace a file even if one appears after the check (hard link +
@@ -51,6 +52,9 @@ pub struct RenamePlan {
     /// (old path, new path). The record is pointed at the new path in the same step.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub companion: Option<(String, String)>,
+    /// Why this photo has no free name (the search for one gave up); such a plan is never applied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
 }
 
 pub fn split_ext(name: &str) -> (&str, &str) {
@@ -127,6 +131,15 @@ pub fn cap_name_bytes(name: String, max: usize) -> (String, bool) {
 pub fn cap_stem_bytes(stem: String, ext_bytes: usize) -> (String, bool) {
     let room = MAX_NAME_BYTES.saturating_sub(NAME_SPARE_BYTES).saturating_sub(ext_bytes.saturating_add(1)).max(NAME_SPARE_BYTES);
     cap_name_bytes(stem, room)
+}
+
+/// `text` with every character that would take it out of one path segment (or name an alternate stream or a
+/// volume) replaced by `replacement`: the separators `/` and `\`, `:` and NUL. The one rule for text that comes from
+/// outside and is joined into a path whole without going through [`portable_name`]: the extension of a catalog's
+/// file name (Rename Photos and export) and a stored export subfolder. A name that is cleaned as a whole uses
+/// [`portable_name`], which holds this set and more.
+pub fn one_path_segment(text: &str, replacement: char) -> String {
+    text.replace(['/', '\\', ':', '\0'], replacement.encode_utf8(&mut [0; 4]))
 }
 
 /// Rename Photos and import folder levels replace a forbidden character with `-`.
@@ -347,6 +360,7 @@ pub const EXPORT_NOTES: &[&str] = &[
     "Missing metadata ({camera}, {title}…) leaves an empty gap; a name that comes out empty keeps the original name.",
     "Unknown tags stay as typed, so check the preview for a {typo}.",
     "Characters not allowed in file names (/ \\ : * ? \" < > |) become _; a name over 255 bytes is cut.",
+    "A tag for information that the export's metadata settings leave out of the file gives nothing.",
     "With If file exists set to Add number, a name already taken gets -2, -3….",
 ];
 
@@ -403,17 +417,25 @@ impl TemplateKind {
             Self::Export => expand_tokens_with(tag, &p, 1, 1, &custom_token("x")),
         };
         let mut out = Vec::new();
-        let mut rest = template;
-        while let Some(i) = rest.find('{') {
-            let Some(j) = rest[i..].find('}') else { break };
-            let tag = &rest[i..i + j + 1];
+        for tag in template_tags(template) {
             if expand(tag) == tag && !out.iter().any(|t| t == tag) {
                 out.push(tag.to_string());
             }
-            rest = &rest[i + j + 1..];
         }
         out
     }
+}
+
+/// The `{…}` tags of `template`, braces included, in order.
+pub(crate) fn template_tags(template: &str) -> impl Iterator<Item = &str> {
+    let mut rest = template;
+    std::iter::from_fn(move || {
+        let i = rest.find('{')?;
+        let j = rest.get(i..)?.find('}')?;
+        let tag = rest.get(i..=i + j)?;
+        rest = rest.get(i + j + 1..)?;
+        Some(tag)
+    })
 }
 
 /// The tokens as one line (`{name} {num} {seq} …`), for compact hints.
@@ -492,6 +514,12 @@ pub fn expand_folder(template: &str, p: &Photo, seq: usize) -> Vec<String> {
         .collect()
 }
 
+/// Whether `template` writes the sequence number (`{seq}`, `{n}`, with or without a width).
+pub fn uses_seq(template: &str) -> bool {
+    let p = Photo::new(lcc_catalog::PhotoId(0), lcc_catalog::Source::File { path: String::new() }, "", "", 0, 0, "");
+    expand_tokens(template, &p, 1, 1) != expand_tokens(template, &p, 2, 1)
+}
+
 /// The `{…}` tags in `template` that aren't tokens (they stay as typed), for a warning
 /// ([`TemplateKind::unknown_tokens`] for Rename Photos and import renaming).
 pub fn unknown_tokens(template: &str) -> Vec<String> {
@@ -514,9 +542,15 @@ pub fn token_help_json() -> serde_json::Value {
     })
 }
 
+/// The stem of a file whose template and original name both clean to nothing.
+pub(crate) const FALLBACK_STEM: &str = "photo";
+
 /// Expand `template` for `p` (sequence number `seq`) into a file name with `p`'s extension.
 pub fn expand(template: &str, p: &Photo, seq: usize) -> String {
     let (stem, ext) = split_ext(&p.file_name);
+    // a supplied catalog's file name may hold separators: the extension must not leave the folder
+    let ext = one_path_segment(ext, '-');
+    let ext = ext.as_str();
     let out = expand_tokens(template, p, seq, 1);
     let mut stem_out = sanitize(&out);
     if !ext.is_empty() {
@@ -531,7 +565,7 @@ pub fn expand(template: &str, p: &Photo, seq: usize) -> String {
     // a name over the file system's limit fails at write time; the cut one is what the plan shows
     stem_out = cap_stem_bytes(stem_out, ext.len()).0;
     if stem_out.is_empty() {
-        stem_out = "photo".into();
+        stem_out = FALLBACK_STEM.into();
     }
     if ext.is_empty() { stem_out } else { format!("{stem_out}.{ext}") }
 }
@@ -631,15 +665,36 @@ pub fn expand_tokens_with(
     out
 }
 
+/// One sidecar name of `path`: by naming convention, spelled `.XMP` when `upper`. A move takes a
+/// sidecar to the same spelling of its new path.
+fn sidecar_name(path: &str, naming: SidecarNaming, upper: bool) -> PathBuf {
+    let p = crate::sidecar::sidecar_path(path, naming);
+    if upper { p.with_extension("XMP") } else { p }
+}
+
 /// Every sidecar that may belong to `path` (both naming conventions, `.xmp` and `.XMP`).
 fn sidecars(path: &str) -> Vec<(PathBuf, SidecarNaming, bool)> {
     let mut v = Vec::new();
     for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
-        let p = crate::sidecar::sidecar_path(path, naming);
-        v.push((p.with_extension("XMP"), naming, true));
-        v.push((p, naming, false));
+        for upper in [true, false] {
+            v.push((sidecar_name(path, naming, upper), naming, upper));
+        }
     }
     v
+}
+
+/// Whether a folder listing holds `name`; `None` when an entry couldn't be read and the name was
+/// not among the ones that could, so its absence isn't known.
+fn lists(entries: impl Iterator<Item = std::io::Result<std::ffi::OsString>>, name: &std::ffi::OsStr) -> Option<bool> {
+    let mut unread = false;
+    for entry in entries {
+        match entry {
+            Ok(found) if found == name => return Some(true),
+            Ok(_) => {}
+            Err(_) => unread = true,
+        }
+    }
+    (!unread).then_some(false)
 }
 
 /// The file-system primitives renaming uses. [`RealFs`] is the disk; tests substitute a model of
@@ -667,7 +722,7 @@ pub(crate) trait MoveFs {
         let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return true };
         let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
         match std::fs::read_dir(dir) {
-            Ok(entries) => entries.flatten().any(|e| e.file_name() == name),
+            Ok(entries) => lists(entries.map(|e| e.map(|e| e.file_name())), name).unwrap_or(true),
             Err(_) => true,
         }
     }
@@ -683,6 +738,16 @@ pub(crate) trait MoveFs {
         }
         Some(names)
     }
+    /// The sidecar `sidecar`, which a move is about to take to the new name of its photo, is copied instead of moved
+    /// when this says so: a step being undone or redone is told (by the history entry) that the step it reverses dropped
+    /// a source sidecar beside this one, a packet that was already there and may be another file's, so moving it would
+    /// not put the world back as it was.
+    fn keeps(&self, _sidecar: &Path) -> bool {
+        false
+    }
+    /// A move dropped its source sidecar `source` because the destination `kept` already held the very same packet.
+    /// [`ListedSources`] records those a batch did not make itself.
+    fn retired(&self, _source: &Path, _kept: &Path) {}
     /// Content observed in a packet, independent of its pathname or inode. Model volumes
     /// override this; disk implementations stream a bounded buffer without retaining the XML.
     fn packet_version(&self, path: &Path) -> std::io::Result<PacketVersion> {
@@ -814,7 +879,7 @@ impl MoveFs for RealFs {
         let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { return self.is_file(p) };
         let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
         match std::fs::read_dir(dir) {
-            Ok(entries) => self.is_file(p) && entries.flatten().any(|e| e.file_name() == name),
+            Ok(entries) => self.is_file(p) && lists(entries.map(|e| e.map(|e| e.file_name())), name).unwrap_or(true),
             Err(_) => self.is_file(p),
         }
     }
@@ -855,10 +920,7 @@ fn open_regular(a: &Path, checked: &std::fs::Metadata) -> std::io::Result<std::f
 
 fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
     fs.copy_no_replace(a, b)?;
-    if !same_contents(a, b).unwrap_or(false) {
-        let _ = std::fs::remove_file(b);
-        return Err(std::io::Error::other(format!("the copy at {} did not match the original; the original was kept", b.display())));
-    }
+    check_copy(same_contents(a, b), b, |p| std::fs::remove_file(p))?;
     // the copy's name in its folder must be on disk before the original goes (issue #1501)
     // (a bare file name's folder is the current one, as `MoveFs::listed` has it)
     if let Some(dir) = b.parent()
@@ -878,6 +940,20 @@ fn move_across_volumes(fs: &RealFs, a: &Path, b: &Path) -> std::io::Result<()> {
         // the original stays: drop the copy so the file isn't in two places
         let _ = std::fs::remove_file(b);
     })
+}
+
+/// What the comparison of the copy at `b` with its original says: `Ok` when they match. Otherwise
+/// the copy is removed with `remove`, and one that can't be is named.
+fn check_copy(compared: std::io::Result<bool>, b: &Path, remove: impl FnOnce(&Path) -> std::io::Result<()>) -> std::io::Result<()> {
+    let why = match compared {
+        Ok(true) => return Ok(()),
+        Ok(false) => format!("the copy at {} did not match the original", b.display()),
+        Err(e) => format!("could not compare the copy at {} with the original ({e})", b.display()),
+    };
+    Err(std::io::Error::other(match remove(b) {
+        Ok(()) => format!("{why}; the original was kept"),
+        Err(cleanup) => format!("{why}; the original was kept, and the copy could not be removed ({cleanup}), so it may remain there"),
+    }))
 }
 
 /// Whether files `a` and `b` hold the same bytes: lengths first, then 1 MiB chunks at a time, so
@@ -922,9 +998,9 @@ fn is_respelling(fs: &dyn MoveFs, from: &Path, to: &Path) -> bool {
     from != to && folded_path(&from.to_string_lossy()) == folded_path(&to.to_string_lossy()) && fs.exists(to) && fs.same_file(from, to)
 }
 
-/// Windows accepts both separators; spelling differences must not hide file identity.
+/// `path` as the one key every path comparison in rename uses ([`crate::sidecar_owner::path_key`]).
 fn folded_path(path: &str) -> String {
-    if cfg!(windows) { path.replace('\\', "/").to_lowercase() } else { path.to_lowercase() }
+    crate::sidecar_owner::path_key(path)
 }
 
 /// Rename `a` to `b` without ever replacing a file; a change of letter case only goes through a
@@ -1023,14 +1099,32 @@ impl SidecarMove {
         let respelling = is_respelling(fs, &self.from, &self.to);
         // Batch rollback may have restored another photo using this source packet.
         let copied = self.copied || (!respelling && fs.stem_sibling(&self.from).is_some());
-        if fs.exists(&self.to) && (copied || !respelling) {
+        if fs.exists(&self.to) && (copied || !respelling) && !self.already_there(fs) {
             return Err(format!("{} already exists while repairing {} → {}", self.to.display(), self.from.display(), self.to.display()));
         }
         Ok(copied)
     }
 
+    /// The destination is another file already holding this very packet: the copy made there for
+    /// a file that shared it (a raw moved first, its companion JPEG now). Moving it then only
+    /// drops the source, and copying it does nothing. Never for a change of letter case alone:
+    /// the two may be one file that [`MoveFs::same_file`] couldn't vouch for, and dropping the
+    /// source would then drop the only packet.
+    fn already_there(&self, fs: &dyn MoveFs) -> bool {
+        folded_path(&self.from.to_string_lossy()) != folded_path(&self.to.to_string_lossy())
+            && fs.is_file(&self.to)
+            && !fs.same_file(&self.from, &self.to)
+            && same_packet(fs, &self.from, &self.to)
+    }
+
     fn needed(&self, fs: &dyn MoveFs) -> bool {
-        fs.is_file(&self.from) && !(fs.exists(&self.to) && (self.copied || !is_respelling(fs, &self.from, &self.to)))
+        if !fs.is_file(&self.from) {
+            return false;
+        }
+        if self.already_there(fs) {
+            return !self.copied;
+        }
+        !(fs.exists(&self.to) && (self.copied || !is_respelling(fs, &self.from, &self.to)))
     }
 
     fn touches(&self, fs: &dyn MoveFs, path: &Path) -> bool {
@@ -1044,8 +1138,16 @@ impl SidecarMove {
     }
 
     fn apply(&self, fs: &dyn MoveFs) -> std::io::Result<()> {
+        if self.already_there(fs) {
+            return if self.copied { Ok(()) } else { fs.remove_file(&self.from) };
+        }
         if self.copied { fs.copy_no_replace(&self.from, &self.to) } else { move_one(fs, &self.from, &self.to) }
     }
+}
+
+/// Whether `a` and `b` were both read and hold the same bytes.
+fn same_packet(fs: &dyn MoveFs, a: &Path, b: &Path) -> bool {
+    matches!((fs.packet_version(a), fs.packet_version(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Complete known unfinished sidecars before moving any more photos. Completed operations
@@ -1157,14 +1259,13 @@ pub(crate) fn move_file_with(fs: &dyn MoveFs, from: &str, to: &str) -> std::resu
     let mut packets: Vec<RetainedPacket> =
         sidecars(from).into_iter().filter(present).map(|(path, _, _)| RetainedPacket { version: fs.packet_version(&path).ok(), path }).collect();
     move_one(fs, f, t).map_err(|e| fail(format!("rename {from}: {e}")))?;
-    let mut done: Vec<SidecarMove> = Vec::new();
+    // what was done, and whether it only dropped a source its destination already held
+    let mut done: Vec<(SidecarMove, bool)> = Vec::new();
     let mut remaining = sidecars(from).into_iter().filter(present).map(|(sc, naming, upper)| {
-        let mut dst = crate::sidecar::sidecar_path(to, naming);
-        if upper {
-            dst = dst.with_extension("XMP");
-        }
-        // A stem sidecar another photo still uses is copied, not taken away (issue #92).
-        let copied = naming == SidecarNaming::Stem && fs.stem_sibling(&sc).is_some();
+        let dst = sidecar_name(to, naming, upper);
+        // A stem sidecar another photo still uses is copied, not taken away (issue #92); so is one the history says
+        // the step being reversed dropped a source beside ([`MoveFs::keeps`]).
+        let copied = (naming == SidecarNaming::Stem && fs.stem_sibling(&sc).is_some()) || fs.keeps(&sc);
         SidecarMove { from: sc, to: dst, copied, companions: Vec::new() }
     });
     while let Some(m) = remaining.next() {
@@ -1172,13 +1273,14 @@ pub(crate) fn move_file_with(fs: &dyn MoveFs, from: &str, to: &str) -> std::resu
             continue; // never overwrite: the old sidecar stays where it was
         }
         let aliases = packet_aliases(&packets, fs, &m.from);
+        let dropped = !m.copied && m.already_there(fs);
         if let Err(e) = m.apply(fs) {
             let mut message = format!("rename {}: {e}", m.from.display());
             // The file first: if it can't go back, sidecars that moved stay with it.
             if let Err(e) = move_one(fs, t, f) {
                 message.push_str(&format!("; {from} could not be moved back ({e}): it is now {to}"));
                 if !done.is_empty() {
-                    let names: Vec<String> = done.iter().map(|m| m.to.display().to_string()).collect();
+                    let names: Vec<String> = done.iter().map(|(m, _)| m.to.display().to_string()).collect();
                     message.push_str(&format!(" with its sidecar {}", names.join(", ")));
                 }
                 let mut pending_sidecars = vec![m];
@@ -1198,11 +1300,21 @@ pub(crate) fn move_file_with(fs: &dyn MoveFs, from: &str, to: &str) -> std::resu
                 return Err(MoveError { message, moved: true, pending_sidecars });
             }
             let mut pending_sidecars = Vec::new();
-            for m in done.iter().rev() {
-                if m.copied {
-                    // The original is still there: a leftover copy loses nothing.
-                    if fs.remove_file(&m.to).is_ok() {
-                        packets.retain(|p| p.path != m.to);
+            for (m, dropped) in done.iter().rev() {
+                if *dropped {
+                    // the destination held it before this move: put the source back beside it
+                    let aliases = packet_aliases(&packets, fs, &m.to);
+                    if let Err(e) = fs.copy_no_replace(&m.to, &m.from) {
+                        message.push_str(&format!("; sidecar {} could not be put back ({e}): its packet is at {}", m.from.display(), m.to.display()));
+                        pending_sidecars.push(SidecarMove { from: m.to.clone(), to: m.from.clone(), copied: true, companions: Vec::new() });
+                    } else {
+                        advance_packets(&mut packets, &aliases, &m.from, true, fs);
+                    }
+                } else if m.copied {
+                    // The original is still there: a leftover copy loses nothing, but is named.
+                    match fs.remove_file(&m.to) {
+                        Ok(()) => packets.retain(|p| p.path != m.to),
+                        Err(e) => message.push_str(&format!("; the sidecar copy {} could not be removed ({e}), so it remains there", m.to.display())),
                     }
                 } else {
                     let aliases = packet_aliases(&packets, fs, &m.to);
@@ -1218,7 +1330,10 @@ pub(crate) fn move_file_with(fs: &dyn MoveFs, from: &str, to: &str) -> std::resu
             return Err(MoveError { message, moved: false, pending_sidecars });
         }
         advance_packets(&mut packets, &aliases, &m.to, m.copied, fs);
-        done.push(m);
+        if dropped {
+            fs.retired(&m.from, &m.to);
+        }
+        done.push((m, dropped));
     }
     Ok(())
 }
@@ -1253,6 +1368,13 @@ pub(crate) struct ListedSources<'a> {
     inner: &'a dyn MoveFs,
     /// folder → the `.xmp` names in it, lower-cased.
     folders: std::cell::RefCell<HashMap<PathBuf, HashSet<String>>>,
+    /// Sidecars to copy rather than move ([`MoveFs::keeps`]), by [`crate::sidecar_owner::path_key`]: those the history
+    /// entry named, and while a failed batch is undone those it retired itself.
+    keep: std::cell::RefCell<HashSet<String>>,
+    /// Where a file arrived in this batch (path keys): a packet the batch itself copied there was not another file's.
+    made: std::cell::RefCell<HashSet<String>>,
+    /// The destination sidecars the batch found already holding the source's packet, and so dropped the source.
+    retired: std::cell::RefCell<Vec<PathBuf>>,
 }
 
 impl<'a> ListedSources<'a> {
@@ -1284,7 +1406,25 @@ impl<'a> ListedSources<'a> {
                 folders.insert(dir.to_path_buf(), xmp);
             }
         }
-        ListedSources { inner, folders: std::cell::RefCell::new(folders) }
+        ListedSources {
+            inner,
+            folders: std::cell::RefCell::new(folders),
+            keep: Default::default(),
+            made: Default::default(),
+            retired: Default::default(),
+        }
+    }
+
+    /// Copy, never move, the sidecars at `paths` ([`MoveFs::keeps`]).
+    fn keeping(self, paths: &[PathBuf]) -> Self {
+        *self.keep.borrow_mut() = paths.iter().map(|p| crate::sidecar_owner::path_key(&p.to_string_lossy())).collect();
+        self
+    }
+
+    /// From now on also copy, never move, the sidecars this batch retired: undoing a failed batch must put them back.
+    fn keep_what_was_retired(&self) {
+        let retired = self.retired.borrow();
+        self.keep.borrow_mut().extend(retired.iter().map(|p| crate::sidecar_owner::path_key(&p.to_string_lossy())));
     }
 
     /// Whether the listing shows `p`, a sidecar name, is not there.
@@ -1330,6 +1470,7 @@ impl MoveFs for ListedSources<'_> {
         let moved = self.inner.rename_no_replace(a, b);
         if moved.is_ok() {
             self.arrived(b);
+            self.made.borrow_mut().insert(crate::sidecar_owner::path_key(&b.to_string_lossy()));
         }
         moved
     }
@@ -1337,8 +1478,19 @@ impl MoveFs for ListedSources<'_> {
         let copied = self.inner.copy_no_replace(a, b);
         if copied.is_ok() {
             self.arrived(b);
+            self.made.borrow_mut().insert(crate::sidecar_owner::path_key(&b.to_string_lossy()));
         }
         copied
+    }
+    fn keeps(&self, sidecar: &Path) -> bool {
+        self.keep.borrow().contains(&crate::sidecar_owner::path_key(&sidecar.to_string_lossy())) || self.inner.keeps(sidecar)
+    }
+    fn retired(&self, source: &Path, kept: &Path) {
+        // (a packet this batch copied to the name was ours: dropping its source loses nothing and undoing it moves it back)
+        if !self.made.borrow().contains(&crate::sidecar_owner::path_key(&kept.to_string_lossy())) {
+            self.retired.borrow_mut().push(kept.to_path_buf());
+        }
+        self.inner.retired(source, kept);
     }
     fn remove_file(&self, p: &Path) -> std::io::Result<()> {
         self.inner.remove_file(p)
@@ -1359,8 +1511,16 @@ impl MoveFs for ListedSources<'_> {
 
 /// Move the files `moves` names, all or nothing: after a failure the earlier moves are undone.
 /// Moves that can't be undone (e.g. the network share went away) are reported, not ignored.
+#[cfg(test)]
 pub(crate) fn move_all(fs: &dyn MoveFs, moves: &[(String, String)]) -> std::result::Result<(), BatchMoveError> {
-    let listed = ListedSources::new(fs, moves);
+    move_all_keeping(fs, moves, &[]).map(|_| ())
+}
+
+/// [`move_all`] that copies, never moves, the sidecars at `keep` ([`MoveFs::keeps`]), and answers the destination sidecars
+/// it found already holding the source's packet (so it dropped the source: the batch can only be undone by copying
+/// those back, the history entry of the reverse step says so).
+pub(crate) fn move_all_keeping(fs: &dyn MoveFs, moves: &[(String, String)], keep: &[PathBuf]) -> std::result::Result<Vec<PathBuf>, BatchMoveError> {
+    let listed = ListedSources::new(fs, moves).keeping(keep);
     let fs: &dyn MoveFs = &listed;
     let mut done: Vec<&(String, String)> = Vec::new();
     for m in moves {
@@ -1374,6 +1534,8 @@ pub(crate) fn move_all(fs: &dyn MoveFs, moves: &[(String, String)]) -> std::resu
         if e.moved {
             stuck.push(m.clone());
         }
+        // the earlier moves go back, and the packets they dropped sources beside come back by copy
+        listed.keep_what_was_retired();
         for d in done.iter().rev() {
             if let Err(mut e) = move_file_with(fs, &d.1, &d.0) {
                 message.push_str(&format!("; {} could not be moved back to {}: {}", d.1, d.0, e.message));
@@ -1385,25 +1547,55 @@ pub(crate) fn move_all(fs: &dyn MoveFs, moves: &[(String, String)]) -> std::resu
         }
         return Err(BatchMoveError { message, stuck, pending_sidecars });
     }
-    Ok(())
+    Ok(listed.retired.take())
 }
 
-/// Final `SetFile` per photo (nested batches included), filtered by destination only afterward.
-fn set_file_ops_to(op: &Op, to: &HashSet<&str>, out: &mut Vec<Op>) {
+/// Final `SetFile` and `SetCompanion` per photo (nested batches included), filtered by destination
+/// only afterward: the records that follow the files that stayed at `to`.
+fn file_ops_to(op: &Op, to: &HashSet<&str>, out: &mut Vec<Op>) {
     let mut pending = vec![op];
     let mut order = Vec::new();
     let mut final_ops = HashMap::new();
     while let Some(op) = pending.pop() {
-        match op {
-            Op::Batch { ops } => pending.extend(ops.iter().rev()),
-            Op::SetFile { id, .. } if final_ops.insert(*id, op).is_none() => order.push(*id),
-            _ => {}
+        let key = match op {
+            Op::Batch { ops } => {
+                pending.extend(ops.iter().rev());
+                continue;
+            }
+            Op::SetFile { id, .. } => (*id, false),
+            Op::SetCompanion { id, .. } => (*id, true),
+            _ => continue,
+        };
+        if final_ops.insert(key, op).is_none() {
+            order.push(key);
         }
     }
-    out.extend(order.into_iter().filter_map(|id| {
-        let op = final_ops.get(&id).copied()?;
-        matches!(op, Op::SetFile { source: Source::File { path }, .. } if to.contains(path.as_str())).then(|| op.clone())
+    out.extend(order.into_iter().filter_map(|key| {
+        let op = final_ops.get(&key).copied()?;
+        let path = match op {
+            Op::SetFile { source: Source::File { path }, .. } => path,
+            Op::SetCompanion { companion: Some(path), .. } => path,
+            _ => return None,
+        };
+        to.contains(path.as_str()).then(|| op.clone())
     }));
+}
+
+/// The photos a batch's `SetFile` ops name, or its `SetCompanion` ops when it has none of those:
+/// what a rename's count and undo label say (virtual copies count, a companion JPEG doesn't).
+fn photos_named(ops: &[Op]) -> usize {
+    let files: HashSet<PhotoId> = ops.iter().filter_map(|op| if let Op::SetFile { id, .. } = op { Some(*id) } else { None }).collect();
+    if !files.is_empty() {
+        return files.len();
+    }
+    ops.iter().filter_map(|op| if let Op::SetCompanion { id, .. } = op { Some(*id) } else { None }).collect::<HashSet<_>>().len()
+}
+
+/// Each file moves once, and only when its path changes: virtual copies share their photo's file
+/// and its companion JPEG, and a JPEG can be both a photo and another's companion.
+fn once_each(moves: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
+    let mut seen = HashSet::new();
+    moves.into_iter().filter(|(a, b)| Path::new(a) != Path::new(b) && seen.insert(PathBuf::from(a))).collect()
 }
 
 /// The photos among `ids` a rename handles, in order: photos sharing one file (virtual copies)
@@ -1420,100 +1612,367 @@ pub fn rename_photos(cat: &lcc_catalog::Catalog, ids: &[PhotoId]) -> Vec<std::sy
         .collect()
 }
 
-/// [`Session::plan_rename`] for [`rename_photos`], with the "is this name taken on disk?" check
-/// supplied: the Rename dialog plans its preview on a worker thread (a check can block on a slow
-/// drive). Whether a case-only change names this very file is decided on the disk.
-pub fn plan_rename_photos(photos: &[std::sync::Arc<Photo>], template: &str, start: usize, exists: &dyn Fn(&str) -> bool) -> Vec<RenamePlan> {
-    plan_rename_core(photos, template, start, &|p| exists(&p.to_string_lossy()), &|a, b| RealFs.same_file(a, b))
+/// The companion JPEG (issue #1692) that goes along with each of the raw `files`: the one any
+/// record of that file has, since the records sharing a file can differ (import points one at a
+/// newly found JPEG). A JPEG that is also a photo of its own stays with its own record.
+pub(crate) fn travelling_companions(cat: &lcc_catalog::Catalog, files: &HashSet<&str>) -> HashMap<String, String> {
+    let recorded: Vec<(&str, &str)> = cat
+        .photos()
+        .filter_map(|p| match (&p.source, p.companion_jpeg.as_deref()) {
+            (Source::File { path }, Some(c)) if files.contains(path.as_str()) => Some((path.as_str(), c)),
+            _ => None,
+        })
+        .collect();
+    let mut out = HashMap::new();
+    if recorded.is_empty() {
+        return out;
+    }
+    let wanted: HashSet<String> = recorded.iter().map(|(_, c)| folded_path(c)).collect();
+    let own: HashSet<String> = cat
+        .photos()
+        .filter_map(|p| if let Source::File { path } = &p.source { Some(folded_path(path)) } else { None })
+        .filter(|k| wanted.contains(k))
+        .collect();
+    for (file, companion) in recorded {
+        if !own.contains(&folded_path(companion)) {
+            out.entry(file.to_string()).or_insert_with(|| companion.to_string());
+        }
+    }
+    out
 }
 
-/// Plan renaming `photos`: `exists` says whether something answers to a path, `same_file` whether
-/// two spellings name one file (see [`MoveFs`]).
+/// `photos` (from [`rename_photos`]) with the companion JPEG a rename of each takes along as its
+/// [`Photo::companion_jpeg`] ([`travelling_companions`]), for planning. Reads the whole catalog:
+/// not for every frame.
+pub fn with_companions(cat: &lcc_catalog::Catalog, mut photos: Vec<std::sync::Arc<Photo>>) -> Vec<std::sync::Arc<Photo>> {
+    let files: HashSet<&str> = photos.iter().filter_map(|p| if let Source::File { path } = &p.source { Some(path.as_str()) } else { None }).collect();
+    let companions = travelling_companions(cat, &files);
+    drop(files);
+    for p in &mut photos {
+        let Source::File { path } = &p.source else { continue };
+        let companion = companions.get(path).cloned();
+        if p.companion_jpeg != companion {
+            std::sync::Arc::make_mut(p).companion_jpeg = companion;
+        }
+    }
+    photos
+}
+
+/// The names a batch has claimed for files that have not moved yet, compared as a volume that
+/// ignores case and Unicode composition would ([`crate::export::TakenNames`]).
+#[derive(Default)]
+pub(crate) struct Claims {
+    /// Photo, companion and sidecar target paths.
+    names: crate::export::TakenNames,
+    /// `source sidecar NUL target`: the files sharing a packet take it to one name.
+    packets: crate::export::TakenNames,
+}
+
+impl Claims {
+    fn packet_key(from: &Path, to: &Path) -> String {
+        format!("{}\0{}", from.display(), to.display())
+    }
+
+    /// The sidecars `from` brings to the naming of `to`, in either spelling.
+    fn sources(fs: &dyn MoveFs, from: &str, naming: SidecarNaming) -> Vec<PathBuf> {
+        [false, true].into_iter().map(|upper| sidecar_name(from, naming, upper)).filter(|p| fs.is_file(p)).collect()
+    }
+
+    /// What stands in the way of `from` (a photo or a companion JPEG) becoming `to`: the taken
+    /// name, which is `to` itself or one of its sidecar names; `None` when the file and every
+    /// sidecar it brings can go there. A sidecar name is taken when another file's packet is, or
+    /// will be, under it: the move would otherwise leave this file's own behind and put the photo
+    /// beside the wrong one.
+    fn blocker(&self, fs: &ListedSources<'_>, exists: &dyn Fn(&Path) -> bool, from: &str, to: &str) -> Option<PathBuf> {
+        let (f, t) = (Path::new(from), Path::new(to));
+        if self.names.contains(to) {
+            return Some(t.to_path_buf());
+        }
+        if f == t {
+            return None;
+        }
+        // this very file, maybe spelled differently (case-insensitive volume)? By identity: on a
+        // case-sensitive volume `img_1.jpg` may be another photo
+        let same = folded_path(from) == folded_path(to) && exists(t) && fs.same_file(f, t);
+        if !same && exists(t) {
+            return Some(t.to_path_buf());
+        }
+        for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
+            let sources = Self::sources(fs, from, naming);
+            for upper in [false, true] {
+                let dst = sidecar_name(to, naming, upper);
+                if !sources.is_empty()
+                    && self.names.contains(&dst.to_string_lossy())
+                    && !sources.iter().any(|s| self.packets.contains(&Self::packet_key(s, &dst)))
+                {
+                    return Some(dst);
+                }
+                if fs.surely_absent(&dst) || !exists(&dst) {
+                    continue;
+                }
+                let free = if sources.is_empty() {
+                    // the stem sidecar of a photo already there is that photo's, as a raw + JPEG
+                    // pair has it; one no file uses would be read as this photo's
+                    naming == SidecarNaming::Stem && fs.stem_sibling(&dst).is_some()
+                } else {
+                    sources.iter().any(|s| fs.same_file(s, &dst) || same_packet(fs, s, &dst))
+                };
+                if !free {
+                    return Some(dst);
+                }
+            }
+        }
+        None
+    }
+
+    /// Claim `to` and the sidecar names `from` brings there.
+    fn claim(&mut self, fs: &dyn MoveFs, from: &str, to: &str) {
+        let mut names = vec![to.to_string()];
+        for naming in [SidecarNaming::Stem, SidecarNaming::Full] {
+            let dst = sidecar_name(to, naming, false);
+            self.packets.extend(Self::sources(fs, from, naming).iter().map(|s| Self::packet_key(s, &dst)));
+            names.push(dst.to_string_lossy().to_string());
+        }
+        self.names.extend(names);
+    }
+}
+
+/// What stands in the way of a photo, with its companion JPEG, taking new paths ([`Claims::pair_blocker`]).
+#[derive(Debug, PartialEq)]
+pub(crate) enum Blocked {
+    /// The taken name: the photo's new path, or one of its sidecars'.
+    Photo(PathBuf),
+    /// The taken name: the companion JPEG's new path, or one of its sidecars'.
+    Companion(PathBuf),
+}
+
+impl Claims {
+    /// The companion JPEG of the photo at `path` that a rename or a move takes along, from the one recorded for it
+    /// (`recorded`): a companion that is a file on the disk and is not the photo itself (spelled another way). `None`
+    /// when there is none to move: a missing companion has nothing to take.
+    pub(crate) fn companion_to_move<'a>(fs: &dyn MoveFs, path: &str, recorded: Option<&'a str>) -> Option<&'a str> {
+        recorded.filter(|c| folded_path(c) != folded_path(path) && fs.is_file(Path::new(c)))
+    }
+
+    /// What stops the pair `photo` (from, to) and its `companion` (from, to) becoming those paths: the photo's names
+    /// first, then the companion's, each with the sidecar names it brings ([`Claims::blocker`]). The one check for a rename
+    /// and for a move to another folder, so neither can leave the companion's names out of it.
+    pub(crate) fn pair_blocker(
+        &self,
+        fs: &ListedSources<'_>,
+        exists: &dyn Fn(&Path) -> bool,
+        photo: (&str, &str),
+        companion: Option<(&str, &str)>,
+    ) -> Option<Blocked> {
+        if let Some(taken) = self.blocker(fs, exists, photo.0, photo.1) {
+            return Some(Blocked::Photo(taken));
+        }
+        let (from, to) = companion?;
+        self.blocker(fs, exists, from, to).map(Blocked::Companion)
+    }
+
+    /// Claim the paths of the pair [`Claims::pair_blocker`] cleared: the photo's and the companion's, with the sidecar
+    /// names each brings.
+    pub(crate) fn claim_pair(&mut self, fs: &dyn MoveFs, photo: (&str, &str), companion: Option<(&str, &str)>) {
+        if let Some((from, to)) = companion {
+            self.claim(fs, from, to);
+        }
+        self.claim(fs, photo.0, photo.1);
+    }
+}
+
+/// [`Session::plan_rename`] for [`rename_photos`] (through [`with_companions`]), with the "is this
+/// name taken on disk?" check supplied: the Rename dialog plans its preview on a worker thread (a
+/// check can block on a slow drive). Whether a case-only change names this very file, and whose
+/// packet a sidecar holds, is decided on the disk.
+pub fn plan_rename_photos(photos: &[std::sync::Arc<Photo>], template: &str, start: usize, exists: &dyn Fn(&str) -> bool) -> Vec<RenamePlan> {
+    plan_rename_core(photos, template, start, &|p| exists(&p.to_string_lossy()), &RealFs)
+}
+
+/// What the Rename window shows about a batch: the first new names and the last one, how many
+/// names were already taken (and so got `-1` added), and the first start number that leaves none.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct RenameSummary {
+    pub total: usize,
+    pub first: Vec<RenamePlan>,
+    pub last: Option<RenamePlan>,
+    /// For each of `first`: its name was taken, so it got `-1` (or more) added.
+    pub first_bumped: Vec<bool>,
+    /// Whether `last` got `-1` (or more) added.
+    pub last_bumped: bool,
+    /// Photos whose wanted name is taken by another file (or by an earlier photo of the batch).
+    pub in_use: usize,
+    /// The first start number, after `start`, whose names are all free (`None` when none are taken).
+    pub first_free: Option<usize>,
+}
+
+/// Whether the companion JPEG of `plan` lands under another name than its photo's (`Trip-1.JPG` for
+/// `Trip-1.CR2`): something else is in its way, and `apply_rename` would give it a `-1`.
+fn companion_bumped(plan: &RenamePlan) -> bool {
+    let Some((from, to)) = &plan.companion else { return false };
+    let ext = Path::new(from).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let (to_stem, _) = split_ext(&plan.to);
+    Path::new(to).file_name().is_none_or(|n| n.to_string_lossy() != format!("{to_stem}{ext}"))
+}
+
+/// How many photos of a batch get a name other than the one the template gives them, for the photo or
+/// for its companion JPEG: the same plan `apply_rename` carries out.
+fn names_in_use(photos: &[std::sync::Arc<Photo>], plans: &[RenamePlan], template: &str, start: usize) -> (usize, Option<usize>, Vec<bool>) {
+    let mut count = 0;
+    let mut last = None;
+    let mut flags = Vec::with_capacity(plans.len());
+    for (i, (p, plan)) in photos.iter().zip(plans).enumerate() {
+        let taken = plan.to != expand(template, p, start.saturating_add(i)) || companion_bumped(plan);
+        flags.push(taken);
+        if taken {
+            count += 1;
+            last = Some(i);
+        }
+    }
+    (count, last, flags)
+}
+
+/// [`plan_rename_photos`] summed up for the window: the first `rows` plans, the last, how many names
+/// are in use and the first start number that leaves none in use. Plans the whole batch, so run it
+/// off the UI thread.
+pub fn summarize_rename(photos: &[std::sync::Arc<Photo>], template: &str, start: usize, rows: usize, exists: &dyn Fn(&str) -> bool) -> RenameSummary {
+    let plans = plan_rename_photos(photos, template, start, exists);
+    let (in_use, mut last_bumped, flags) = names_in_use(photos, &plans, template, start);
+    let mut first_free = None;
+    if in_use > 0 {
+        let mut s = start;
+        for _ in 0..64 {
+            let Some(i) = last_bumped else { break };
+            s = s.saturating_add(i + 1);
+            let again = plan_rename_photos(photos, template, s, exists);
+            let (n, l, _) = names_in_use(photos, &again, template, s);
+            if n == 0 {
+                first_free = Some(s);
+                break;
+            }
+            last_bumped = l;
+        }
+    }
+    RenameSummary {
+        total: plans.len(),
+        first: plans.iter().take(rows).cloned().collect(),
+        last: plans.last().cloned(),
+        first_bumped: flags.iter().take(rows).copied().collect(),
+        last_bumped: flags.last().copied().unwrap_or(false),
+        in_use,
+        first_free,
+    }
+}
+
+/// One block of a file-name template: typed text, or a `{tag}` (the text between the braces).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Block {
+    Text(String),
+    Tag(String),
+}
+
+/// Splits a template into blocks. A `{` that closes nowhere stays text, so every template, old or
+/// hand-written, shows as blocks and [`join_blocks`] gives back exactly the template.
+pub fn split_blocks(template: &str) -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut rest = template;
+    while !rest.is_empty() {
+        match rest.find('{') {
+            Some(i) => match rest.get(i..).and_then(|r| r.find('}')) {
+                Some(j) => {
+                    if i > 0 {
+                        out.push(Block::Text(rest.get(..i).unwrap_or_default().to_string()));
+                    }
+                    out.push(Block::Tag(rest.get(i + 1..i + j).unwrap_or_default().to_string()));
+                    rest = rest.get(i + j + 1..).unwrap_or_default();
+                }
+                None => {
+                    out.push(Block::Text(rest.to_string()));
+                    break;
+                }
+            },
+            None => {
+                out.push(Block::Text(rest.to_string()));
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The template of `blocks`; the inverse of [`split_blocks`].
+pub fn join_blocks(blocks: &[Block]) -> String {
+    blocks
+        .iter()
+        .map(|b| match b {
+            Block::Text(t) => t.clone(),
+            Block::Tag(t) => format!("{{{t}}}"),
+        })
+        .collect()
+}
+
+/// Plan renaming `photos`: `exists` says whether something answers to a path, `fs` the rest.
 fn plan_rename_core(
     photos: &[std::sync::Arc<Photo>],
     template: &str,
     start: usize,
     exists: &dyn Fn(&Path) -> bool,
-    same_file: &dyn Fn(&Path, &Path) -> bool,
+    fs: &dyn MoveFs,
 ) -> Vec<RenamePlan> {
-    let mut taken: HashSet<String> = HashSet::new(); // lower-case target paths/names claimed in this batch
+    let leaving: Vec<(String, String)> =
+        photos.iter().filter_map(|p| if let Source::File { path } = &p.source { Some((path.clone(), path.clone())) } else { None }).collect();
+    let fs = ListedSources::new(fs, &leaving);
+    let mut claims = Claims::default(); // target paths/names claimed in this batch
     let mut out = Vec::new();
     for (i, p) in photos.iter().enumerate() {
         let seq = start.saturating_add(i);
         let want = expand(template, p, seq);
         let (stem, ext) = split_ext(&want);
-        let (stem, ext) = (stem.to_string(), ext.to_string());
-        let candidate = |k: usize| {
-            if k == 0 {
+        // the name as expanded, else numbered from -1; with every number taken, the name as
+        // expanded stays in the plan, marked as a problem, and the move refuses to run
+        let exhausted = std::cell::Cell::new(false);
+        let pick = |free: &dyn Fn(&str) -> bool| {
+            if free(&want) {
                 want.clone()
-            } else if ext.is_empty() {
-                format!("{stem}-{k}")
             } else {
-                format!("{stem}-{k}.{ext}")
+                let ext = (!ext.is_empty()).then_some(ext);
+                lcc_catalog::safe_file::first_free_numbered(stem, ext, 1, free).unwrap_or_else(|| {
+                    exhausted.set(true);
+                    want.clone()
+                })
             }
         };
-        let (to, to_path) = match &p.source {
+        let mut companion = None;
+        let (to, from_path, to_path) = match &p.source {
             Source::File { path } => {
                 let dir = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
-                let mut k = 0;
-                loop {
-                    let name = candidate(k);
-                    let tp = dir.join(&name).to_string_lossy().to_string();
-                    let key = folded_path(&tp);
-                    // this very file, maybe spelled differently (case-insensitive volume)? By
-                    // identity: on a case-sensitive volume `img_1.jpg` may be another photo
-                    let (from, to) = (Path::new(path), Path::new(&tp));
-                    let same = from == to || (key == folded_path(path) && exists(to) && same_file(from, to));
-                    // free: not claimed in this batch and not on disk (unless it is this very file).
-                    // A file this batch moves away still counts as taken: simple and safe.
-                    if !taken.contains(&key) && (same || !exists(to)) {
-                        taken.insert(key);
-                        break (name, Some(tp));
-                    }
-                    k += 1;
-                }
+                let beside = |name: &str| dir.join(name).to_string_lossy().to_string();
+                // the companion JPEG (issue #1692) follows the photo's new name, keeping its own
+                // extension: `Trip-1.CR2` puts `Trip-1.JPG` beside it, so a name is free only for
+                // both. One that isn't on disk has nothing to move.
+                let c_from = Claims::companion_to_move(&fs, path, p.companion_jpeg.as_deref());
+                let c_ext = c_from.and_then(|c| Path::new(c).extension()).map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+                let c_name = |name: &str| format!("{}{c_ext}", split_ext(name).0);
+                let c_target = |name: &str| c_from.map(|_| beside(&c_name(name)));
+                let name = pick(&|name| {
+                    let (to_path, c_to) = (beside(name), c_target(name));
+                    claims.pair_blocker(&fs, exists, (path, &to_path), c_from.zip(c_to.as_deref())).is_none()
+                });
+                let to_path = beside(&name);
+                let c_to = c_target(&name);
+                claims.claim_pair(&fs, (path, &to_path), c_from.zip(c_to.as_deref()));
+                companion = c_from.zip(c_to).map(|(c, to)| (c.to_string(), to));
+                (name, Some(path.clone()), Some(to_path))
             }
             Source::Demo { .. } => {
-                let mut k = 0;
-                loop {
-                    let name = candidate(k);
-                    if taken.insert(format!("demo:{}", name.to_lowercase())) {
-                        break (name, None);
-                    }
-                    k += 1;
-                }
+                let name = pick(&|name| !claims.names.contains(&format!("demo:{name}")));
+                claims.names.extend([format!("demo:{name}")]);
+                (name, None, None)
             }
         };
-        let from_path = match &p.source {
-            Source::File { path } => Some(path.clone()),
-            _ => None,
-        };
-        // the companion JPEG (issue #1692) follows the photo's new name, keeping its own
-        // extension: `Trip-1.CR2` puts `Trip-1.JPG` beside it (a taken name gets -1, -2…, of its
-        // own, so the pair's names can drift apart only when something else is in the way)
-        let companion = match (&p.source, p.companion_jpeg.as_deref()) {
-            (Source::File { path }, Some(from)) if folded_path(from) != folded_path(path) => {
-                let ext = Path::new(from).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-                let (to_stem, _) = split_ext(&to);
-                let dir = Path::new(path).parent().map(Path::to_path_buf).unwrap_or_default();
-                let mut k = 0;
-                let c_to = loop {
-                    let name = if k == 0 { format!("{to_stem}{ext}") } else { format!("{to_stem}-{k}{ext}") };
-                    let cp = dir.join(&name).to_string_lossy().to_string();
-                    let key = folded_path(&cp);
-                    let same = key == folded_path(from) && exists(Path::new(&cp)) && same_file(Path::new(from), Path::new(&cp));
-                    // free: not claimed in this batch and not on disk (unless it is this very file)
-                    if !taken.contains(&key) && (same || !exists(Path::new(&cp))) {
-                        taken.insert(key);
-                        break cp;
-                    }
-                    k += 1;
-                };
-                Some((from.to_string(), c_to))
-            }
-            _ => None,
-        };
-        out.push(RenamePlan { id: p.id.0, from: p.file_name.clone(), to, from_path, to_path, companion });
+        let problem =
+            exhausted.get().then(|| format!("No free name for {} after {} tries", p.file_name, lcc_catalog::safe_file::NUMBERED_NAME_TRIES));
+        out.push(RenamePlan { id: p.id.0, from: p.file_name.clone(), to, from_path, to_path, companion, problem });
     }
     out
 }
@@ -1526,7 +1985,8 @@ impl Session {
 
     /// [`Session::plan_rename`] on the file system `fs`.
     pub(crate) fn plan_rename_with(&self, fs: &dyn MoveFs, ids: &[PhotoId], template: &str, start: usize) -> Vec<RenamePlan> {
-        plan_rename_core(&rename_photos(&self.catalog, ids), template, start, &|p| fs.exists(p), &|a, b| fs.same_file(a, b))
+        let photos = with_companions(&self.catalog, rename_photos(&self.catalog, ids));
+        plan_rename_core(&photos, template, start, &|p| fs.exists(p), fs)
     }
 
     /// Carry out `plans`: move the files (rolled back on failure), then commit one undoable op
@@ -1594,6 +2054,9 @@ impl Session {
 
     /// [`Session::apply_rename`] on the file system `fs`.
     pub(crate) fn apply_rename_with(&mut self, fs: &dyn MoveFs, plans: &[RenamePlan]) -> Result<usize> {
+        if let Some(why) = plans.iter().find_map(|p| p.problem.clone()) {
+            return Err(EngineError::Other(why));
+        }
         self.apply_file_plans(fs, plans, &|n| format!("Rename {n} Photo{}", if n == 1 { "" } else { "s" }))
     }
 
@@ -1606,47 +2069,43 @@ impl Session {
         self.repair_sidecars_with(fs)?;
         let mut ops = Vec::new();
         let by_path: HashMap<&str, &RenamePlan> = plans.iter().filter_map(|p| p.from_path.as_deref().map(|f| (f, p))).collect();
+        // the photos' files, then their companions
+        let moves = once_each(
+            plans.iter().filter_map(|pl| pl.from_path.clone().zip(pl.to_path.clone())).chain(plans.iter().filter_map(|pl| pl.companion.clone())),
+        );
+        let moved: HashMap<&Path, &str> = moves.iter().map(|(a, b)| (Path::new(a), b.as_str())).collect();
         for p in self.catalog.photos() {
             let plan = match &p.source {
                 Source::File { path } => by_path.get(path.as_str()).copied(),
                 Source::Demo { .. } => plans.iter().find(|x| x.id == p.id.0 && x.from_path.is_none()),
             };
-            let Some(plan) = plan else { continue };
-            let source = match &plan.to_path {
-                Some(t) if matches!(&p.source, Source::File { path } if Path::new(path) == Path::new(t)) => p.source.clone(),
-                Some(t) => Source::File { path: t.clone() },
-                None => p.source.clone(),
-            };
-            if plan.to != p.file_name || source != p.source {
-                ops.push(Op::SetFile { id: p.id, file_name: plan.to.clone(), source });
+            // a record's companion follows its file, in the same undo step, whichever plan moved it
+            let companion = p.companion_jpeg.as_deref().and_then(|c| moved.get(Path::new(c)).copied());
+            if let Some(plan) = plan {
+                let source = match &plan.to_path {
+                    Some(t) if matches!(&p.source, Source::File { path } if Path::new(path) == Path::new(t)) => p.source.clone(),
+                    Some(t) => Source::File { path: t.clone() },
+                    None => p.source.clone(),
+                };
+                if plan.to != p.file_name || source != p.source {
+                    ops.push(Op::SetFile { id: p.id, file_name: plan.to.clone(), source });
+                }
             }
-            // the companion's record follows its file, in the same undo step
-            if let Some((from, to)) = &plan.companion
-                && folded_path(from) != folded_path(to)
-            {
-                ops.push(Op::SetCompanion { id: p.id, companion: Some(to.clone()) });
+            if let Some(to) = companion {
+                ops.push(Op::SetCompanion { id: p.id, companion: Some(to.to_string()) });
             }
         }
-        let n = ops.len();
+        let n = photos_named(&ops);
+        let commit = !ops.is_empty();
         let op = Op::Batch { ops };
-        let moves: Vec<(String, String)> = plans
-            .iter()
-            .filter_map(|pl| match (&pl.from_path, &pl.to_path) {
-                (Some(a), Some(b)) if Path::new(a) != Path::new(b) => Some((a.clone(), b.clone())),
-                _ => None,
-            })
-            .chain(
-                plans.iter().filter_map(|pl| pl.companion.as_ref().and_then(|(a, b)| (Path::new(a) != Path::new(b)).then(|| (a.clone(), b.clone())))),
-            )
-            .collect();
-        if let Err(e) = move_all(fs, &moves) {
-            return Err(EngineError::Other(self.follow_stuck(&op, e, true).0));
-        }
-        if n > 0
-            && let Err(err) = self.commit(&label(n), op)
-        {
+        let retired = match move_all_keeping(fs, &moves, &[]) {
+            Ok(retired) => retired,
+            Err(e) => return Err(EngineError::Other(self.follow_stuck(&op, e, true).0)),
+        };
+        if commit && let Err(err) = self.commit_file_step(&label(n), op, retired.clone()) {
+            // (the sidecars the move dropped come back by copy)
             let back: Vec<(String, String)> = moves.iter().rev().map(|(a, b)| (b.clone(), a.clone())).collect();
-            if let Err(e) = move_all(fs, &back) {
+            if let Err(e) = move_all_keeping(fs, &back, &retired) {
                 return Err(EngineError::Other(format!("{err}; the renamed files could not all be moved back: {}", e.message)));
             }
             return Err(err);
@@ -1666,15 +2125,20 @@ impl Session {
         }
         let to: HashSet<&str> = e.stuck.iter().map(|m| m.1.as_str()).collect();
         let mut keep = Vec::new();
-        set_file_ops_to(op, &to, &mut keep);
+        file_ops_to(op, &to, &mut keep);
+        let photos = photos_named(&keep);
         let list: Vec<String> = e.stuck.iter().map(|(a, b)| format!("{a} → {b}")).collect();
         let n = e.stuck.len();
         let s = if n == 1 { "" } else { "s" };
         let fix = Op::Batch { ops: keep };
         let mut inverses = Vec::new();
         let applied = if undoable {
-            let label = if n == 0 { "Repair Rename Sidecars".to_string() } else { format!("Rename {n} Photo{s} (partly)") };
-            self.commit(&label, fix).map(|()| {
+            let label = if n == 0 {
+                "Repair Rename Sidecars".to_string()
+            } else {
+                format!("Rename {photos} Photo{} (partly)", if photos == 1 { "" } else { "s" })
+            };
+            self.commit_file_step(&label, fix, Vec::new()).map(|()| {
                 if let Some(entry) = self.undo.last_mut() {
                     entry.retry_sidecars.extend(pending_sidecars);
                 }
@@ -1704,42 +2168,56 @@ impl Session {
         (msg, inverses)
     }
 
+    /// [`Session::commit`] of a step that moves files (Rename Photos, Move to Folder, and the correction after one of them
+    /// failed halfway): its entry says so, so that undoing and redoing it move its `SetCompanion` records' companion JPEGs
+    /// too ([`Session::file_moves`]), also when no photo file of the step changes its name. `kept` are the destination
+    /// sidecars the move found holding the source's packet already, which undo copies back instead of moving
+    /// ([`move_all_keeping`]).
+    pub(crate) fn commit_file_step(&mut self, label: &str, op: Op, kept: Vec<PathBuf>) -> Result<()> {
+        self.commit(label, op)?;
+        if let Some(entry) = self.undo.last_mut() {
+            entry.moves_companions = true;
+            entry.kept_sidecars = kept;
+        }
+        Ok(())
+    }
+
+    /// [`Session::file_moves`] of a history step.
+    pub(crate) fn file_moves_of(&self, entry: &crate::UndoEntry) -> Vec<(String, String)> {
+        self.file_moves(&entry.op, entry.moves_companions)
+    }
+
     /// Physical moves to the final `SetFile` destination of each photo. A merged history
     /// batch can rename the same photo repeatedly; intermediate catalog paths need no file.
-    pub(crate) fn file_moves(&self, op: &Op) -> Vec<(String, String)> {
+    /// `companions`: the step moves files ([`UndoEntry::moves_companions`]), so its `SetCompanion` records are file
+    /// moves of the companion JPEGs too; otherwise (an import, a folder rename, move or relink) they only re-point a
+    /// record at a companion that is already there.
+    pub(crate) fn file_moves(&self, op: &Op, companions: bool) -> Vec<(String, String)> {
         let mut pending = vec![op];
         let mut order = Vec::new();
         let mut targets = HashMap::new();
         // companions (issue #1692): their own moves, in op order after the photos'
-        let mut companions = Vec::new();
+        let mut companion_ops = Vec::new();
         while let Some(op) = pending.pop() {
             match op {
                 Op::Batch { ops } => pending.extend(ops.iter().rev()),
                 Op::SetFile { id, source, .. } if targets.insert(*id, source).is_none() => {
                     order.push(*id);
                 }
-                Op::SetCompanion { id, companion: Some(c) } => companions.push((*id, c.clone())),
+                Op::SetCompanion { id, companion: Some(c) } => companion_ops.push((*id, c.clone())),
                 _ => {}
             }
         }
-        // Virtual copies share one physical move, keeping the original batch order.
-        let mut seen = HashSet::new();
-        let mut out: Vec<(String, String)> = order
-            .into_iter()
-            .filter_map(|id| {
-                let Source::File { path: to } = targets.get(&id).copied()? else { return None };
-                let Source::File { path: from } = &self.catalog.photo(id)?.source else { return None };
-                (Path::new(from) != Path::new(to) && seen.insert(from)).then(|| (from.clone(), to.clone()))
-            })
-            .collect();
-        for (id, to) in companions {
-            let Some(p) = self.catalog.photo(id) else { continue };
-            let Some(from) = &p.companion_jpeg else { continue };
-            if Path::new(from) != Path::new(&to) {
-                out.push((from.clone(), to));
-            }
-        }
-        out
+        let photos = order.into_iter().filter_map(|id| {
+            let Source::File { path: to } = targets.get(&id).copied()? else { return None };
+            let Source::File { path: from } = &self.catalog.photo(id)?.source else { return None };
+            Some((from.clone(), to.clone()))
+        });
+        let companion_moves = companion_ops.into_iter().filter(|_| companions).filter_map(|(id, to)| {
+            let from = self.catalog.photo(id)?.companion_jpeg.clone()?;
+            Some((from, to))
+        });
+        once_each(photos.chain(companion_moves))
     }
 }
 
@@ -1886,7 +2364,7 @@ pub(crate) mod tests {
                 };
                 let got = match built {
                     "export" => crate::export::ExportOptions { naming: "{title}".into(), ..Default::default() }
-                        .file_name_for(&p, 1)
+                        .file_name_for(&p, &lcc_catalog::Catalog::new(), 1)
                         .trim_end_matches(".jpg")
                         .to_string(),
                     "rename" => expand("{title}", &p, 1).trim_end_matches(".NEF").to_string(),
@@ -1949,6 +2427,80 @@ pub(crate) mod tests {
         assert!(!RealFs.same_file(&real, &other) && !RealFs.same_file(&other, &alias));
         assert!(RealFs.listed(&real) && !RealFs.listed(&alias));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A supplied catalog's file name may hold separators after the last dot: they never reach the
+    /// new name, and an ordinary extension is kept as it is.
+    #[test]
+    fn a_hostile_extension_stays_out_of_the_path() {
+        let mut p = sample_photo();
+        for (name, want) in
+            [("IMG.a/b", "IMG.a-b"), ("IMG.a\\b", "IMG.a-b"), ("IMG.a\0b", "IMG.a-b"), ("IMG./etc", "IMG.-etc"), ("IMG.C:R", "IMG.C-R")]
+        {
+            p.file_name = name.into();
+            assert_eq!(expand("{name}", &p, 1), want, "{name:?}");
+        }
+    }
+
+    /// Rename Photos and export both keep a catalog file name's extension inside one path segment, and by one rule
+    /// ([`one_path_segment`]): the same hostile extensions come out the same (up to the replacement character each
+    /// uses, `-` and `_`), and neither leaves a separator, a colon or a NUL in the name.
+    #[test]
+    fn rename_and_export_clean_a_hostile_extension_by_one_rule() {
+        use crate::export::{ExportFormat, ExportOptions};
+        let hostile = ["a/b", "a\\b", "a:b", "a\0b", "", "/", "\\", ":", "\0", "C:\\x", "é/ß", "x/../y", "/etc/passwd", "..", "a\u{301}:b", "CON:"];
+        let export = ExportOptions { naming: "{name}".into(), format: ExportFormat::Original, ..Default::default() };
+        for ext in hostile {
+            let mut p = sample_photo();
+            p.file_name = format!("IMG.{ext}");
+            let renamed = expand("{name}", &p, 1);
+            let exported = export.file_name_for(&p, &lcc_catalog::Catalog::new(), 1);
+            for (who, name) in [("rename", &renamed), ("export", &exported)] {
+                assert!(!name.contains(['/', '\\', ':', '\0']), "{who} {ext:?}: {name:?}");
+            }
+            // the stem is `IMG` in both (no `-` or `_` of its own), so the replacement is the only difference
+            assert_eq!(renamed.replace('-', "_"), exported, "{ext:?}");
+        }
+        // the rule itself: the set, and the character put in its place
+        assert_eq!(one_path_segment("a/b\\c:d\0e", '_'), "a_b_c_d_e");
+        assert_eq!(one_path_segment("é-ß.x", '-'), "é-ß.x", "nothing else is touched");
+        assert_eq!(one_path_segment("", '-'), "");
+    }
+
+    /// A folder entry that can't be read leaves a name not yet seen unknown, never absent.
+    #[test]
+    fn an_unreadable_entry_does_not_hide_a_listed_name() {
+        use std::ffi::{OsStr, OsString};
+        let name = OsStr::new("a.XMP");
+        let entry = |n: &str| Ok(OsString::from(n));
+        let unread = || Err(std::io::Error::other("unreadable entry"));
+        assert_eq!(lists([entry("a.XMP")].into_iter(), name), Some(true));
+        assert_eq!(lists([entry("a.xmp")].into_iter(), name), Some(false));
+        assert_eq!(lists(std::iter::empty(), name), Some(false));
+        assert_eq!(lists([unread(), entry("a.XMP")].into_iter(), name), Some(true));
+        assert_eq!(lists([unread(), entry("b")].into_iter(), name), None);
+        assert_eq!(lists([entry("b"), unread()].into_iter(), name), None);
+    }
+
+    /// The cross-volume copy check tells a mismatch from a failed read, and names a copy it can't
+    /// remove.
+    #[test]
+    fn a_copy_that_fails_its_check_is_reported_for_what_it_is() {
+        let b = Path::new("/share/a.raw");
+        let removed = std::cell::Cell::new(0);
+        let remove = |_: &Path| {
+            removed.set(removed.get() + 1);
+            Ok(())
+        };
+        assert!(check_copy(Ok(true), b, remove).is_ok());
+        assert_eq!(removed.get(), 0, "a good copy stays");
+        let message = check_copy(Ok(false), b, remove).unwrap_err().to_string();
+        assert_eq!(message, "the copy at /share/a.raw did not match the original; the original was kept");
+        let message = check_copy(Err(std::io::Error::other("timed out")), b, remove).unwrap_err().to_string();
+        assert_eq!(message, "could not compare the copy at /share/a.raw with the original (timed out); the original was kept");
+        assert_eq!(removed.get(), 2);
+        let message = check_copy(Ok(false), b, |_| Err(std::io::Error::other("share went away"))).unwrap_err().to_string();
+        assert!(message.ends_with("the copy could not be removed (share went away), so it may remain there"), "{message}");
     }
 
     /// The cross-volume move's check compares files chunk by chunk: equal files across several
@@ -2190,7 +2742,7 @@ pub(crate) mod tests {
         assert!(s.undo.is_empty());
         move_file_with(&fs, "N:/photos/IMG.jpg", "N:/photos\\IMG.jpg").unwrap();
         let separator_only = Op::SetFile { id: PhotoId(1), file_name: "IMG.jpg".into(), source: Source::File { path: "N:/photos\\IMG.jpg".into() } };
-        assert!(s.file_moves(&separator_only).is_empty());
+        assert!(s.file_moves(&separator_only, true).is_empty());
 
         // A batch may combine that no-op with a genuine rename, without touching IMG or its sidecar.
         let mut batch = plans;
@@ -2205,7 +2757,7 @@ pub(crate) mod tests {
             ]
         );
         let undo = &s.undo.last().unwrap().op;
-        let moves = s.file_moves(undo);
+        let moves = s.file_moves_of(s.undo.last().unwrap());
         assert_eq!(moves.len(), 1);
         assert_eq!(Path::new(&moves[0].1), Path::new("N:/photos/other.jpg"));
         move_all(&fs, &moves).unwrap();
@@ -2227,6 +2779,19 @@ pub(crate) mod tests {
 
     /// Issue #95: a case-only rename is a real change on a case-insensitive volume and never
     /// replaces a different file that differs only by case on a case-sensitive one.
+    #[test]
+    fn a_stuck_exists_check_ends_with_a_readable_error() {
+        let mut s = Session::new();
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(file_photo(1, "/p/IMG_1.JPG")) }).unwrap();
+        let fs = FakeFs::new(false, &[("/p/IMG_1.JPG", "x")]);
+        let photos = rename_photos(&s.catalog, &[PhotoId(1)]);
+        // every name is "taken": the search must stop
+        let plans = plan_rename_core(&photos, "Trip", 1, &|_| true, &fs);
+        assert!(plans[0].problem.as_deref().is_some_and(|p| p.contains("No free name")), "{plans:?}");
+        let err = s.apply_rename_with(&fs, &plans).unwrap_err().to_string();
+        assert!(err.contains("No free name"), "{err}");
+    }
+
     #[test]
     fn case_only_renames_never_replace_another_file() {
         // case-sensitive: IMG_1.JPG and img_1.JPG are two photos

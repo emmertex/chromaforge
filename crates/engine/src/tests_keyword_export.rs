@@ -90,12 +90,14 @@ fn a_dng_export_follows_the_metadata_choice_and_keyword_flags() {
     private_metadata(&mut s, id);
     let e = export_photo(&mut s, id, &ExportOptions { format: ExportFormat::Dng, metadata: MetadataPolicy::None, ..Default::default() }, 1).unwrap();
     for leak in ["secretkw", "publickw", "KwSecretTitle", "KwPrivateCaption", "KwCopyright"] {
-        assert!(!contains(&e.bytes, leak), "metadata None: the DNG holds {leak}");
+        assert!(!contains(&e.contents().unwrap(), leak), "metadata None: the DNG holds {leak}");
     }
-    assert!(contains(&e.bytes, "lc:settings"), "the edits are embedded");
+    assert!(contains(&e.contents().unwrap(), "lc:settings"), "the edits are embedded");
     let e = export_photo(&mut s, id, &ExportOptions { format: ExportFormat::Dng, ..Default::default() }, 1).unwrap();
     assert!(
-        !contains(&e.bytes, "secretkw") && contains(&e.bytes, "publickw") && contains(&e.bytes, "KwPrivateCaption"),
+        !contains(&e.contents().unwrap(), "secretkw")
+            && contains(&e.contents().unwrap(), "publickw")
+            && contains(&e.contents().unwrap(), "KwPrivateCaption"),
         "All, without the excluded keyword"
     );
 }
@@ -122,7 +124,7 @@ fn remove_person_info_leaves_out_person_keywords() {
     let mut s = Session::with_demo();
     let id = s.visible_cloned()[0];
     private_metadata(&mut s, id);
-    let keywords = |s: &mut Session, o: &ExportOptions| lcc_meta::extract(&export_photo(s, id, o, 1).unwrap().bytes).keywords;
+    let keywords = |s: &mut Session, o: &ExportOptions| lcc_meta::extract(&export_photo(s, id, o, 1).unwrap().into_contents().unwrap()).keywords;
     let all = keywords(&mut s, &ExportOptions::default());
     assert!(all.iter().any(|k| k == "Alice") && all.iter().any(|k| k == "People"), "{all:?}");
     let o = ExportOptions::from_params(&json!({"removePersonInfo": true})).unwrap();

@@ -129,6 +129,12 @@ fn several_presets_under_skip_number_a_name_the_run_wrote() {
     // run again: everything is from before, nothing written or replaced
     let r = s.execute("export.runPresets", &json!({"presetIds": ["A", "B", "Fixed"], "ids": ids})).unwrap();
     assert_eq!((files_in(&two).len(), files_in(&dir.join("one")).len(), r["written"].as_u64()), (4, 2, Some(0)), "{r}");
+    assert_eq!((r["skipped"].as_u64(), r["failed"].as_u64()), (Some(6), Some(0)), "{r}");
+    // a preset whose folder can't be made: its photos are counted as failed, not left out of the counts
+    std::fs::write(dir.join("a-file"), b"").unwrap();
+    save_preset(&mut s, "Bad", json!({"format": "jpeg", "longEdge": 32, "dir": dir.join("a-file").join("in").to_string_lossy()}));
+    let r = s.execute("export.runPresets", &json!({"presetIds": ["Bad"], "ids": ids})).unwrap();
+    assert_eq!((r["written"].as_u64(), r["skipped"].as_u64(), r["failed"].as_u64()), (Some(0), Some(0), Some(2)), "{r}");
 }
 
 /// `fallbackDir` (what the desktop sends once it asked for a folder) is the folder of the presets that name none; a

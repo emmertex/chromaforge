@@ -103,9 +103,9 @@ fn start_next(app: &mut LccApp, ctx: &egui::Context) {
         let guard = Arc::new(app.session.original_guard());
         for item in &mut items {
             item.use_guard(guard.clone());
-            // and its privacy choices as the library has them now (FX-243)
-            item.refresh_privacy(&app.session);
         }
+        // and their privacy choices as the library has them now (FX-243)
+        lcc_engine::export::refresh_privacy_all(&mut items, &app.session);
         match start_now(app, items, opts, to, after, then) {
             Ok(_) => {
                 if let Some(t) = app.export.as_mut() {
@@ -379,9 +379,7 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
                         m += &crate::i18n::tr_format!(" · {} failed: {}", failed.len(), first["error"].as_str().unwrap_or("error"));
                     }
 
-                    let warnings: Vec<&str> =
-                        files.iter().flat_map(|f| f["warnings"].as_array().into_iter().flatten()).filter_map(Value::as_str).collect();
-                    m += &warnings_note(&warnings);
+                    m += &warnings_note(&lcc_engine::export_warnings::warnings_of_all(&files));
 
                     if let Some(e) = files.iter().rev().find_map(|f| f.get("email")) {
                         m = crate::email_photo::note(e);
@@ -437,10 +435,16 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// What a finished job's notice adds about its warnings: how many, and the first.
-pub(crate) fn warnings_note(warnings: &[&str]) -> String {
+/// What a finished job's notice adds about its warnings: how many, and the first (an app notice is a line, not a list: the
+/// whole set is in the result the command returns, which the command line prints in full). The one note every app front
+/// end uses for an export's warnings (the export queue, Edit In, Edit External, Render to DNG, the web gallery, a publish
+/// run, a book), read from the result by [`lcc_engine::export_warnings::warnings_of`]. Empty when there are none.
+pub(crate) fn warnings_note(warnings: &[String]) -> String {
     match warnings.first() {
-        Some(first) => format!(" · {} warning{}: {first}", warnings.len(), if warnings.len() == 1 { "" } else { "s" }),
+        Some(first) => {
+            let n = warnings.len();
+            format!(" · {}", crate::i18n::tr_format!("{n} warning{}: {first}", if n == 1 { "" } else { "s" }, n = n, first = first))
+        }
         None => String::new(),
     }
 }
@@ -706,5 +710,59 @@ mod worker_died_tests {
         poll(&mut app, &ctx);
         assert!(app.export.is_none());
         assert!(matches!(app.ui.toast().map(|t| t.kind), Some(crate::ToastKind::Error)), "a failure is an error message: {:?}", app.ui.toasts);
+    }
+}
+
+#[cfg(test)]
+mod warnings_tests {
+    use super::warnings_note;
+    use lcc_engine::export_warnings::{warnings_of, warnings_of_all, with_warnings};
+    use serde_json::{Value, json};
+
+    /// One export's warnings, however many its renders left out: how many, and the first, in the app's own words.
+    #[test]
+    fn the_note_of_warnings_is_their_count_and_the_first() {
+        let note = |w: &[&str]| warnings_note(&w.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        assert_eq!(note(&[]), "");
+        assert_eq!(note(&["a"]), " · 1 warning: a");
+        assert_eq!(note(&["a", "b"]), " · 2 warnings: a");
+        assert_eq!(note(&["", "b"]), " · 2 warnings: ", "an empty first warning is still counted");
+    }
+
+    /// One export's whole set of warnings reaches every front end of the app, each reading it from its result the one way
+    /// ([`lcc_engine::export_warnings`]): the export queue's notice, Edit In, Edit External, Render to DNG, the web gallery
+    /// and a publish run all say there were three and name the first. (The apps show a count and the first, a line being
+    /// all a notice holds; the whole list is in the result, `lcc-cli`'s `render` prints every one, pinned there by
+    /// `render_prints_every_warning`, and the engine's own commands put the same list in the same key, pinned by
+    /// `every_export_command_puts_the_renders_warnings_in_its_result`.) Each notice is built by the function that
+    /// builds it for the app, from a result of the shape its command returns.
+    #[test]
+    fn one_exports_whole_warning_set_reaches_every_app_front_end() {
+        let set = ["a.jpg: cut", "b.jpg: metadata left out", "c.jpg: image size"].map(String::from);
+        let result = |extra: Value| {
+            let mut r = with_warnings(
+                json!({"path": "/p/a-Edit.tif", "copies": [{"path": "/p/a-Edit.tif"}], "failed": [], "published": [], "removed": []}),
+                &set,
+            );
+            r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            r
+        };
+        // the export queue: warnings sit on the files, each with its own
+        let files = [with_warnings(json!({"photo": 1}), &set[..2]), with_warnings(json!({"photo": 2}), &set[2..])];
+        let in_files = warnings_note(&warnings_of_all(&files));
+        let r = result(json!({}));
+        let notices = [
+            ("the export queue", in_files),
+            ("Edit In", crate::edit_in::warnings_notice(&r).expect("a notice")),
+            ("Edit External", crate::menus::edit_external_notice(&["/p/a-Edit.tif"], &warnings_of(&r))),
+            ("Render to DNG", crate::render_dng_task::finished_message(&r, 1, false)),
+            ("the web gallery", crate::web_module::result_text(Ok(json!({"files": 3, "photos": 1, "warnings": set})))),
+            ("a publish run", crate::panels::publish::result_message(&r).0),
+        ];
+        for (front, notice) in notices {
+            assert!(notice.contains(" · 3 warnings: a.jpg: cut"), "{front}: {notice}");
+            assert!(!notice.contains("metadata left out"), "{front} shows the first and the count, not a half list: {notice}");
+        }
+        assert_eq!(warnings_of(&r), set, "the result keeps all of them for whoever reads it whole");
     }
 }

@@ -253,8 +253,8 @@ pub fn helper_tools(has_ui: bool) -> Vec<Value> {
                     "conflict": {"type": "string", "enum": ["unique", "overwrite", "skip"], "description": "Applies to path and dir, including sidecars: unique (default) picks the next free numbered name, skip leaves the existing file, overwrite replaces it"},
                     "tiffCompression": {"type": "string", "enum": ["none", "lzw", "zip", "packBits"]},
                     "dngCompression": {"type": "string", "enum": ["lossless", "deflate", "uncompressed", "lossy"]},
-                    "format": {"type": "string", "enum": ["jpeg", "png", "tiff", "psd", "webp", "avif", "jxl", "exr", "original", "dng", "rendereddng"], "description": "psd = a flat PSD (no layers); exr = scene-linear OpenEXR (bitDepth 16 half, default, or 32 float; exrPrimaries); rendereddng = Render to DNG, a linear 16-bit float DNG of the rendered photo with the edit baked in; original = the file as is + an XMP sidecar with the edits; dng = raw photos as DNG with the edits embedded"},
-                    "longEdge": {"type": "integer", "description": "Output long edge in px. When no size param is given: 3000; 0 = full size (cropped, native resolution)"},
+                    "format": {"type": "string", "enum": lcc_engine::export::ExportFormat::NAMES, "description": "psd = a flat PSD (no layers); exr = scene-linear OpenEXR (bitDepth 16 half, default, or 32 float; exrPrimaries); rendereddng = Render to DNG, a linear 16-bit float DNG of the rendered photo with the edit baked in; original = the file as is + an XMP sidecar with the edits; dng = raw photos as DNG with the edits embedded"},
+                    "longEdge": {"type": "integer", "description": "Output long edge in px. When no size param is given: 3000 (original and dng are written as they are; a video clip's movie is sized by videoMaxSide); 0 = full size (cropped, native resolution)"},
                     "shortEdge": {"type": "integer", "description": "Output short edge in px"},
                     "width": {"type": "integer", "description": "Output width in px (with height: fit inside width × height, either orientation, unless `fit` says otherwise)"},
                     "height": {"type": "integer", "description": "Output height in px"},
@@ -468,6 +468,36 @@ fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, Back
 fn activate(b: &mut dyn Backend, args: &Value) -> Result<(), BackendError> {
     if let Some(id) = photo_id_arg(args)? {
         exec(b, "library.select", json!({"ids": [id], "active": id}))?;
+    }
+    Ok(())
+}
+
+/// The `export` tool's documented size: a long edge of 3000 px for a rendered picture when neither the call nor its
+/// preset names one ([`lcc_engine::export::ExportOptions::default_size`], the one decision the headless backend takes
+/// too). The headless backend would apply it itself; the desktop app's own `app.export` has no default and writes full
+/// size, so the tool says it, once, as a `longEdge` the backend then sees as named. A window-less backend (the headless
+/// one) applies the same decision itself, where it also knows which photos are clips ([`Backend::has_ui`]), so the tool
+/// leaves it alone.
+fn default_export_size(b: &mut dyn Backend, p: &mut Value) -> Result<(), BackendError> {
+    use lcc_engine::export::ExportOptions;
+    if !b.has_ui() {
+        return Ok(());
+    }
+    let preset_params = match p.get("preset").and_then(Value::as_str).map(|n| n.trim().to_string()) {
+        Some(name) => {
+            let presets = exec(b, "export.presets", json!({}))?;
+            let preset = presets.as_array().and_then(|a| a.iter().find(|x| x["name"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(&name))));
+            match preset {
+                Some(x) => Some(x["params"].clone()),
+                // an unknown one is the export's to refuse
+                None => return Ok(()),
+            }
+        }
+        None => None,
+    };
+    let layers: Vec<&Value> = std::iter::once(&*p).chain(preset_params.as_ref()).collect();
+    if let Some(size) = ExportOptions::default_size(&layers, None) {
+        p["longEdge"] = json!(size.value as u32);
     }
     Ok(())
 }
@@ -847,60 +877,13 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
         })),
         "render_photo" => render_photo(b, args),
         "export" => ToolResult::from(activate(b, args).and_then(|_| {
-            exec(
-                b,
-                "app.export",
-                obj(
-                    args,
-                    &[
-                        "ids",
-                        "path",
-                        "dir",
-                        "format",
-                        "longEdge",
-                        "shortEdge",
-                        "width",
-                        "height",
-                        "megapixels",
-                        "percent",
-                        "fit",
-                        "dontEnlarge",
-                        "ppi",
-                        "quality",
-                        "jxlLossless",
-                        "jxlEffort",
-                        "jxlProgressive",
-                        "limitKb",
-                        "sharpen",
-                        "sharpenAmount",
-                        "naming",
-                        "texts",
-                        "startNumber",
-                        "metadata",
-                        "metadataFields",
-                        "removeLocation",
-                        "removePersonInfo",
-                        "watermark",
-                        "colorSpace",
-                        "bitDepth",
-                        "hdr",
-                        "hdrMode",
-                        "hdrTransfer",
-                        "pluginDestination",
-                        "preset",
-                        "background",
-                        "resize",
-                        "destinationMode",
-                        "customText",
-                        "subfolder",
-                        "conflict",
-                        "tiffCompression",
-                        "dngCompression",
-                        "addToPhotos",
-                        "photosAlbum",
-                    ],
-                ),
-            )
+            // every export argument but `id` (taken by `activate`), from the engine's own lists so that none is
+            // advertised and then left behind
+            let keys: Vec<&str> =
+                lcc_engine::export::OPTION_PARAMS.iter().chain(lcc_engine::export::TARGET_PARAMS).copied().filter(|k| *k != "id").collect();
+            let mut p = obj(args, &keys);
+            default_export_size(b, &mut p)?;
+            exec(b, "app.export", p)
         })),
         "screenshot" | "ui_screenshot" => screenshot(b, args),
         "inspect_ui" | "ui_inspect" => ToolResult::from(b.call("ui.inspect", json!({}))),

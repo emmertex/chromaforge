@@ -90,24 +90,25 @@ impl Headless {
 
     /// The UI command `app.export`, emulated with the same parameters as the desktop app
     /// (see `lcc_engine::export::ExportOptions::from_json`, plus `ids`, `dir`, `path`).
-    /// With `path` and no `format`, the format follows the path's extension.
+    /// With `path` and no `format`, the format follows the path's extension ([`ExtensionPick`]); a path that names none
+    /// is written as a PNG.
     fn export(&mut self, p: &Value) -> Result<Value, String> {
-        use lcc_engine::export::{BatchStop, Destination, ExportFormat, ExportOptions, Resize, prepare_batch, run_batch_outcome};
+        use lcc_engine::export::{BatchStop, Destination, ExportFormat, ExportOptions, ExtensionPick, prepare_batch, run_batch_outcome};
         let p = &self.session.export_params_or(p, ExportFormat::Png)?;
-        // PNG for a `path` that names no format; `bitDepth` is checked against the format written
+        // `bitDepth` is checked against the format written
         let mut opts = ExportOptions::from_params_or(p, ExportFormat::Png).map_err(|e| e.to_string())?;
-        if !ExportOptions::has_size_param(p) {
-            opts.resize = Some(Resize::long_edge(3000));
-        }
         let exact = p.get("path").and_then(Value::as_str);
-        if let (Some(path), None) = (exact, p.get("format")) {
-            let ext = Path::new(path).extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_default();
-            opts.format = ExportFormat::parse(&ext).unwrap_or(ExportFormat::Png);
-            // a movie path: the clip's movie format (the format stays a rendered one)
-            if let (None, Some(v)) = (p.get("videoFormat"), lcc_engine::export_video::VideoFormat::parse(&ext)) {
-                opts.video_format = v;
-            }
+        // the extension of a path picks the format (`from_params_or`, by [`ExtensionPick`], as for the command line's
+        // `render`; a path that names none is written as a PNG here, the fallback this backend has always had and
+        // pins in `export_checks_the_depth_of_the_format_a_bare_path_gets`: `render` refuses it instead). A movie path
+        // picks the clip's movie format, the format staying a rendered one.
+        if let (Some(path), None, None) = (exact, p.get("format"), p.get("videoFormat"))
+            && let Some(ExtensionPick::Movie(video)) = ExtensionPick::of(path)
+        {
+            opts.video_format = video;
         }
+        // the default size is the engine's one decision ([`ExportOptions::default_size`]), the tool's too
+        let default_size = opts.apply_default_size(p);
         let ids: Vec<_> = match p.get("ids").and_then(Value::as_array) {
             Some(a) => a
                 .iter()
@@ -166,6 +167,8 @@ impl Headless {
         let stopped = outcome.stopped.as_ref().map(BatchStop::name);
         let files = outcome.files;
         lcc_engine::export::mark_exported(&mut self.session, &files);
+        // remember for Export with Previous and the Previous Export source, as the desktop app does
+        self.session.remember_export(p, dir, default_size, &ids);
         // Single-photo exports also report path/width/height at the top level (back-compat); a
         // per-file error is never promoted to the top level.
         let mut out = files.first().filter(|file| file.get("error").is_none()).cloned().unwrap_or_else(|| json!({}));
@@ -217,7 +220,7 @@ impl Backend for Headless {
             "engine.commands" => {
                 let mut v: Vec<Value> = self.session.commands().into_iter().map(|c| serde_json::to_value(c).unwrap_or_default()).collect();
                 v.push(json!({"id": "app.export", "label": "Export Now", "menu": [], "shortcut": null,
-                    "params": "{path?: output file (.jpg/.png/.tif/.webp/.avif/.jxl/.exr/.psd/.dng) | dir?, ids?, preset?, format?: jpeg|png|tiff|webp|avif|jxl|exr|psd|dng|original, exrPrimaries?: rec2020|acescg, longEdge?|shortEdge?|width?|height?|megapixels?|percent? (default longEdge 3000; longEdge 0 = full size), fit?: dimensions|widthHeight (with width + height: dimensions fits either orientation, widthHeight limits the width to `width` and the height to `height`), dontEnlarge?, ppi?, quality?: 1..100, jxlLossless?, webpLossless?, jxlEffort?: fast|normal, jxlProgressive?, videoFormat?: h264|prores (video clips export as movies: trim + video edits), videoQuality?: 1..100, videoMaxSide?: px (0 = clip size), limitKb?, colorSpace?: srgb|displayP3|adobeRgb|proPhoto|rec2020, bitDepth?: 8|10|16|32, hdr? (HDR output for HDR edits: gain map JPEG, PQ AVIF / PNG / JPEG XL, float TIFF), hdrMode?: hdr|gainMap (AVIF and JPEG XL: one HDR image, the default, or an SDR image with a gain map), sharpen?: none|screen|matte|glossy, sharpenAmount?: low|standard|high, metadata?: all|allExceptCamera|copyright|copyrightContact|none|custom, metadataFields? (with custom: the groups to write, of copyright creator creatorContact gps placeNames titleCaption categories keywords personKeywords captureTime camera exposure rating software developSettings; not with format original), removeLocation?, removePersonInfo? (leave out person keywords), naming?, startNumber?, customText? (the {custom} token), destinationMode?: specificFolder|sameAsOriginal|chooseLater (sameAsOriginal = each photo into its original's folder, `dir` unused; chooseLater = the desktop app asks for the folder when the export starts, elsewhere `dir` as specificFolder), subfolder? (one folder name), conflict?: unique|overwrite|skip, tiffCompression?: none|lzw|zip, dngCompression?: lossless|deflate|uncompressed, addToPhotos?: bool (macOS: then add the files written to Apple Photos; outcome in `applePhotos`), photosAlbum?: top-level album name (made when missing), watermark?: text | {text?, vertical? (upright columns, right to left), size? (text height, 0.005..0.5 of the short edge; default 0.035), opacity? (0..1; 0.7), anchor?: topLeft|top|topRight|left|center|right|bottomLeft|bottom|bottomRight, insetX? (margin from the left/right edge, 0..0.4 of the short edge; 0.025), insetY? (from the top/bottom edge; 0.025), inset? (sets both), rotation?: 0|90|180|270 (degrees clockwise; 0), color? [r,g,b] sRGB, shadow?, image? (graphic drawn instead of the text), imageWidth? (0.01..1 of the photo's width; 0.2)}}: an unknown parameter, an out-of-range watermark size or a value of the wrong kind is an error, not a default",
+                    "params": "{path?: output file (.jpg/.png/.tif/.webp/.avif/.jxl/.exr/.psd/.dng) | dir?, ids?, preset?, format?: jpeg|png|tiff|webp|avif|jxl|exr|psd|dng|original, exrPrimaries?: rec2020|acescg, longEdge?|shortEdge?|width?|height?|megapixels?|percent? (default longEdge 3000, never for a video clip's movie, which videoMaxSide sizes; longEdge 0 = full size), fit?: dimensions|widthHeight (with width + height: dimensions fits either orientation, widthHeight limits the width to `width` and the height to `height`), dontEnlarge?, ppi?, quality?: 1..100, jxlLossless?, webpLossless?, jxlEffort?: fast|normal, jxlProgressive?, videoFormat?: h264|prores (video clips export as movies: trim + video edits), videoQuality?: 1..100, videoMaxSide?: px (0 = clip size), limitKb?, colorSpace?: srgb|displayP3|adobeRgb|proPhoto|rec2020, bitDepth?: 8|10|16|32, hdr? (HDR output for HDR edits: gain map JPEG, PQ AVIF / PNG / JPEG XL, float TIFF), hdrMode?: hdr|gainMap (AVIF and JPEG XL: one HDR image, the default, or an SDR image with a gain map), sharpen?: none|screen|matte|glossy, sharpenAmount?: low|standard|high, metadata?: all|allExceptCamera|copyright|copyrightContact|none|custom, metadataFields? (with custom: the groups to write, of copyright creator creatorContact gps placeNames titleCaption categories keywords personKeywords captureTime camera exposure rating software developSettings; not with format original), removeLocation?, removePersonInfo? (leave out person keywords), naming?, startNumber?, customText? (the {custom} token), destinationMode?: specificFolder|sameAsOriginal|chooseLater (sameAsOriginal = each photo into its original's folder, `dir` unused; chooseLater = the desktop app asks for the folder when the export starts, elsewhere `dir` as specificFolder), subfolder? (one folder name), conflict?: unique|overwrite|skip, tiffCompression?: none|lzw|zip, dngCompression?: lossless|deflate|uncompressed, addToPhotos?: bool (macOS: then add the files written to Apple Photos; outcome in `applePhotos`), photosAlbum?: top-level album name (made when missing), watermark?: text | {text?, vertical? (upright columns, right to left), size? (text height, 0.005..0.5 of the short edge; default 0.035), opacity? (0..1; 0.7), anchor?: topLeft|top|topRight|left|center|right|bottomLeft|bottom|bottomRight, insetX? (margin from the left/right edge, 0..0.4 of the short edge; 0.025), insetY? (from the top/bottom edge; 0.025), inset? (sets both), rotation?: 0|90|180|270 (degrees clockwise; 0), color? [r,g,b] sRGB, shadow?, image? (graphic drawn instead of the text), imageWidth? (0.01..1 of the photo's width; 0.2)}}: an unknown parameter, an out-of-range watermark size or a value of the wrong kind is an error, not a default",
                     "enabled": self.session.active().is_some()}));
                 for (id, label, params) in crate::slideshow::commands() {
                     v.push(json!({"id": id, "label": label, "menu": [], "shortcut": null, "params": params, "enabled": true}));
@@ -447,6 +450,95 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&out);
         }
+    }
+
+    /// A headless export is remembered as the desktop app remembers it: Export with Previous and the Previous Export
+    /// source.
+    /// An export to one `path` takes its format from the extension (case and spelling as the command line's `render`
+    /// reads it, one engine reading, `ExtensionPick`); a path that names none is written as a PNG, the pinned fallback
+    /// of this backend (`render` refuses it).
+    #[test]
+    fn the_extension_of_a_path_picks_the_format_and_an_unknown_one_is_a_png() {
+        let dir = std::env::temp_dir().join(format!("lc-mcp-export-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut h = Headless::demo();
+        let id = h.session.visible_cloned()[0].0;
+        for (name, magic) in [
+            ("a.JPG", &b"\xff\xd8"[..]),
+            ("a.jpeg", b"\xff\xd8"),
+            ("a.png", b"\x89PNG"),
+            ("a.bin", b"\x89PNG"),
+            ("noextension", b"\x89PNG"),
+            ("a.", b"\x89PNG"),
+        ] {
+            h.call("app.export", json!({"id": id, "path": dir.join(name).to_string_lossy(), "longEdge": 32}))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            assert!(bytes.starts_with(magic), "{name}: {:?}", &bytes[..4.min(bytes.len())]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_headless_export_is_remembered() {
+        let dir = std::env::temp_dir().join(format!("lc-mcp-export-previous-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut h = Headless::demo();
+        let ids: Vec<u64> = h.session.visible_cloned().iter().take(2).map(|p| p.0).collect();
+        h.call("app.export", json!({"ids": ids, "dir": dir.to_string_lossy(), "format": "png"})).unwrap();
+        let last = h.session.last_export.clone().unwrap();
+        assert_eq!((last["dir"].as_str(), last["format"].as_str()), (Some(dir.to_string_lossy().as_ref()), Some("png")), "{last}");
+        assert_eq!(last["longEdge"], 3000, "the size written is the size remembered: {last}");
+        assert!(last.get("ids").is_none() && last.get("path").is_none(), "{last}");
+        h.call("engine.execute", json!({"command": "library.source", "params": {"kind": "previousExport"}})).unwrap();
+        let shown: Vec<u64> = h.session.visible_cloned().iter().map(|p| p.0).collect();
+        assert_eq!(shown.len(), 2, "{shown:?}");
+        assert!(ids.iter().all(|i| shown.contains(i)), "{shown:?}");
+        // an export to one path remembers the folder of the last export, not the path
+        h.call("app.export", json!({"id": ids[0], "path": dir.join("one.png").to_string_lossy(), "longEdge": 32})).unwrap();
+        let last = h.session.last_export.clone().unwrap();
+        assert_eq!((last["dir"].as_str(), last["longEdge"].as_u64()), (Some(dir.to_string_lossy().as_ref()), Some(32)), "{last}");
+        assert!(last.get("path").is_none() && last.get("id").is_none(), "{last}");
+        // a copy of an original takes no default size, so none is remembered
+        let out =
+            h.call("engine.execute", json!({"command": "library.import", "params": {"paths": [dir.join("one.png").to_string_lossy()]}})).unwrap();
+        let copy = dir.join("copies");
+        h.call("app.export", json!({"ids": [out["imported"][0]], "dir": copy.to_string_lossy(), "format": "original"})).unwrap();
+        let last = h.session.last_export.clone().unwrap();
+        assert!(last.get("longEdge").is_none(), "{last}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The headless backend remembers an export through the one function every front end calls
+    /// (`Session::remember_export`): what it holds is what that function makes of the same input, in the cases where the
+    /// front ends used to differ. The desktop app's own `app.export` passes no default size (it has none), pinned in
+    /// `ui-egui`'s `an_app_export_is_remembered_as_every_front_end_remembers_it`; this backend passes it when it applied
+    /// the default size, and keeps the previous export's folder when the call names none.
+    #[test]
+    fn a_headless_export_is_remembered_as_every_front_end_remembers_it() {
+        let dir = std::env::temp_dir().join(format!("lc-mcp-export-remember-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut h = Headless::demo();
+        let ids: Vec<PhotoId> = h.session.visible_cloned().into_iter().take(2).collect();
+        let mut reference = Session::with_demo();
+        let named = json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "dir": dir.to_string_lossy(), "format": "png"});
+        // a size named: that size is remembered; none: the default is
+        for (call, default_size) in [(json!({"longEdge": 32}), false), (json!({}), true)] {
+            let mut p = named.clone();
+            p.as_object_mut().unwrap().extend(call.as_object().unwrap().clone());
+            h.call("app.export", p.clone()).unwrap();
+            reference.remember_export(&p, &dir.to_string_lossy(), default_size, &ids);
+            assert_eq!(h.session.last_export, reference.last_export, "{p}");
+            assert_eq!(h.session.previous_export, reference.previous_export);
+        }
+        // no folder named: the previous export's folder (the same function's rule), written to nowhere
+        // that is not the previous folder: an export to one path
+        let one = json!({"id": ids[0].0, "path": dir.join("one.png").to_string_lossy(), "longEdge": 32});
+        h.call("app.export", one.clone()).unwrap();
+        reference.remember_export(&one, "", false, &ids[..1]);
+        assert_eq!(h.session.last_export, reference.last_export);
+        assert_eq!(h.session.last_export.as_ref().and_then(|l| l.get("dir")).and_then(Value::as_str), Some(dir.to_string_lossy().as_ref()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Upstream #4737 (issue #4714): a missing original in a headless export is reported per file, and later photos still export.

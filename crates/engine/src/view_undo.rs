@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use lcc_catalog::{Filter, Op, PhotoId};
 
-use crate::view::{Browse, LibrarySource, Selection};
+use crate::view::{Browse, LibrarySource, Selection, UnionMember};
 use crate::{Session, UndoEntry};
 
 /// What the grid shows and what is selected: everything a navigation step puts back.
@@ -22,6 +22,8 @@ pub struct ViewState {
     pub browse: Option<Browse>,
     pub library_folder: Option<String>,
     pub folder_subfolders: bool,
+    /// The sources shown together ([`Session::union`]); empty for one.
+    pub union: Vec<UnionMember>,
     pub filter: Filter,
     pub selection: Selection,
     /// The module on screen (the key of `ui-egui`'s module: `library`, `develop`…), which the app
@@ -100,6 +102,7 @@ impl Session {
             browse: self.browse.clone(),
             library_folder: self.library_folder.clone(),
             folder_subfolders: self.folder_subfolders,
+            union: self.union().map(<[UnionMember]>::to_vec).unwrap_or_default(),
             filter: self.filter.clone(),
             selection: self.selection.clone(),
             module: self.module.clone(),
@@ -115,6 +118,8 @@ impl Session {
         self.browse = v.browse.clone();
         self.library_folder = v.library_folder.clone();
         self.folder_subfolders = v.folder_subfolders;
+        self.source_union = crate::UnionMember::checked(v.union.clone());
+        self.union_checked = None;
         self.filter = v.filter.clone();
         self.selection = v.selection.clone();
         if self.module != v.module {
@@ -161,6 +166,8 @@ impl Session {
             profile: None,
             retry_inverse: Vec::new(),
             retry_sidecars: Vec::new(),
+            moves_companions: false,
+            kept_sidecars: Vec::new(),
             view: Some(step),
             selection: None,
         });

@@ -201,7 +201,7 @@ fn render_ours(raw: &Path, export_xmp: Option<&str>, space: &str, edge: u32) -> 
     let p = json!({"format": "tiff", "bitDepth": 16, "colorSpace": space, "longEdge": edge, "metadata": "none"});
     let o = ExportOptions::from_params(&p).map_err(|e| e.to_string())?;
     let e = export_photo(&mut s, id, &o, 1)?;
-    Ok(Ours { bytes: e.bytes, applied, partial })
+    Ok(Ours { bytes: e.into_contents()?, applied, partial })
 }
 
 /// Check every raw/export pair under `raws` and `exports`. `progress` is called before each photo with

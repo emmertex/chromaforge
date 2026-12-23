@@ -1,0 +1,2 @@
+### Large Originals are copied by the app
+- An Original export of a large file (256 MB or more) and a movie export that has to cross to another disk are copied by the app, piece by piece, as every other copy it makes (an import, a rename across disks): a cancelled or failed copy leaves nothing behind and never replaces a file that was there. They no longer use the instant copy a disk or a server may offer, so on those a large export can take longer than before, and the destination needs real free space for the whole file.

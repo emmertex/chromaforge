@@ -79,18 +79,7 @@ pub fn ordered(app: &LccApp, declared: &[PanelId]) -> Vec<PanelId> {
 
 /// The panels of one side in the user's order, hidden ones included.
 pub fn ordered_all(app: &LccApp, declared: &[PanelId]) -> Vec<PanelId> {
-    let mut out: Vec<PanelId> = app.ui.panel_order.iter().copied().filter(|p| declared.contains(p)).collect();
-    // one panel the saved order doesn't know is a panel added since it was saved: it goes where it is declared,
-    // before the declared panel after it (the Library's Histogram above Quick Develop). A shorter saved order (an
-    // agent's "this one first") keeps the rest after it, as declared.
-    let missing: Vec<(usize, PanelId)> = declared.iter().copied().enumerate().filter(|(_, p)| !out.contains(p)).collect();
-    if let [(i, p)] = missing[..] {
-        let at = declared.get(i + 1..).unwrap_or_default().iter().find_map(|q| out.iter().position(|o| o == q)).unwrap_or(out.len());
-        out.insert(at, p);
-    } else {
-        out.extend(missing.into_iter().map(|(_, p)| p));
-    }
-    out
+    crate::module::arrange(&app.ui.panel_order, declared)
 }
 
 /// The panel's title.
@@ -242,10 +231,21 @@ pub(crate) fn drag_to_reorder(app: &mut LccApp, ui: &egui::Ui, p: PanelId, side:
         // the panel goes just before the header it was dropped on (or after the last one drawn); every other panel
         // of the side, drawn or not, keeps its place
         let order = move_before(&ordered_all(app, side), p, names.get(slot).copied(), names.last().copied());
-        // the other sides' panels keep their place in the saved order
-        let mut full: Vec<String> = order.iter().map(|q| q.key()).collect();
-        full.extend(app.ui.panel_order.iter().filter(|q| !side.contains(q)).map(|q| q.key()));
-        let _ = app.run("panel.order", json!({"order": full}));
+        let keys: Vec<String> = order.iter().map(|q| q.key()).collect();
+        match crate::module::group_of(side) {
+            Some(g) => {
+                // (a column of part of the group moves its own panels among the places they hold)
+                let whole = crate::module::fill_places(&ordered_all(app, g.members), &order);
+                let keys: Vec<String> = whole.iter().map(|q| q.key()).collect();
+                let _ = app.run("panel.order", json!({"order": keys, "group": g.name}));
+            }
+            None => {
+                // a list that is no group (none today): the other panels keep their place in the saved order
+                let mut full = keys;
+                full.extend(app.ui.panel_order.iter().filter(|q| !side.contains(q)).map(|q| q.key()));
+                let _ = app.run("panel.order", json!({"order": full}));
+            }
+        }
     }
 }
 

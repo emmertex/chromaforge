@@ -107,7 +107,7 @@ fn the_real_model_denoises_real_raws_through_the_engine() {
         s.execute("develop.set", &json!({"control": "enhance.denoise", "value": 100})).unwrap();
         let o = lcc_engine::export::ExportOptions::from_json(&json!({"format": "jpeg", "width": 1200, "height": 1200}));
         let e = lcc_engine::export::export_photo(&mut s, photo, &o, 1).unwrap();
-        assert!(e.bytes.len() > 1000);
+        assert!(e.contents().unwrap().len() > 1000);
     }
     let status = s.execute("denoise.status", &json!({})).unwrap();
     println!("device: {}", status["device"]);

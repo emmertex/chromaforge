@@ -276,12 +276,13 @@ fn a_restart_is_asked_for_exactly_when_the_saved_path_is_not_the_library_in_use(
     assert!(!change_pending(Some(&loaded), Some(&loaded), false), "the saved path is the library in use");
     assert!(!change_pending(Some(&loaded), Some(&loaded), true), "the saved path is the library in use");
 
-    // a hard link or a symlink to the library in use is the same library: no restart
+    // a hard link to the library in use is the same library: no restart (a symlink too, on Unix only)
     if same_under_another_name {
         assert!(!change_pending(Some(&link), Some(&loaded), false), "a hard link is the same library");
         assert!(!change_pending(Some(&loaded), Some(&link), false), "a hard link is the same library");
     }
-    if cfg!(unix) {
+    #[cfg(unix)]
+    {
         let symlink = dir.join("symlinked-library");
         let _ = std::os::unix::fs::symlink(&loaded, &symlink);
         if symlink.exists() {

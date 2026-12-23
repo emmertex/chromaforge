@@ -122,8 +122,9 @@ fn picker(app: &mut LccApp, ctx: &egui::Context, at: egui::Pos2) {
     let width = WIDTH.min(screen.width() - 24.0).max(160.0);
     let max_h = (screen.bottom() - at.y - 24.0).max(160.0);
     let list = items(app);
-    let current = app.session.source;
-    let mut chosen: Option<serde_json::Value> = None;
+    use crate::source_pick::Section;
+    let session = &app.session;
+    let mut chosen: Option<(Section, serde_json::Value, egui::Response)> = None;
     let area = egui::Area::new(Id::new("modern-sources")).order(egui::Order::Foreground).fixed_pos(at).show(ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             ui.set_width(width);
@@ -139,8 +140,8 @@ fn picker(app: &mut LccApp, ctx: &egui::Context, at: egui::Pos2) {
                         continue;
                     }
                     let on = match (it.fixed, it.kind) {
-                        (Some((_, s)), _) => current == s,
-                        (_, Some(id)) => current == LibrarySource::Album(id),
+                        (Some((_, s)), _) => crate::source_pick::source_shown(session, s),
+                        (_, Some(id)) => crate::source_pick::album_shown(session, id),
                         _ => false,
                     };
                     let r = ui
@@ -160,12 +161,14 @@ fn picker(app: &mut LccApp, ctx: &egui::Context, at: egui::Pos2) {
                         _ => n.to_string(),
                     };
                     register(ui.ctx(), format!("button:modernSource-{key}"), r.rect);
+                    let (section, params) = match (it.fixed, it.kind) {
+                        (Some((k, _)), _) => (Section::Catalog, json!({"kind": k})),
+                        (_, Some(id)) => (Section::Collections, json!({"kind": "album", "id": id.0})),
+                        _ => continue,
+                    };
+                    crate::source_pick::drawn(ui.ctx(), section, &params);
                     if r.clicked() {
-                        chosen = Some(match (it.fixed, it.kind) {
-                            (Some((k, _)), _) => json!({"kind": k}),
-                            (_, Some(id)) => json!({"kind": "album", "id": id.0}),
-                            _ => continue,
-                        });
+                        chosen = Some((section, params, r));
                     }
                 }
             });
@@ -176,10 +179,13 @@ fn picker(app: &mut LccApp, ctx: &egui::Context, at: egui::Pos2) {
     let outside = ctx.input(|i| i.pointer.any_click() && i.pointer.interact_pos().is_some_and(|p| !area.response.rect.contains(p)));
     let title = ctx.data(|d| d.get_temp::<Rect>(Id::new("modern-sources-title")));
     let on_title = ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| title.is_some_and(|r| r.contains(p)));
-    if let Some(p) = chosen {
-        set_open(ctx, false);
-        let result = app.run("library.source", p);
-        app.report(ctx, result);
+    if let Some((section, params, r)) = chosen {
+        // Cmd or Shift picks more than one: the list stays open for the next
+        let more = crate::source_pick::adds(ctx);
+        if !more {
+            set_open(ctx, false);
+        }
+        crate::source_pick::clicked(app, &r, section, params);
     } else if outside && !on_title {
         set_open(ctx, false);
     }

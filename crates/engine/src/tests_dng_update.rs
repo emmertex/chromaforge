@@ -234,7 +234,7 @@ fn upright_render(s: &mut Session, id: lcc_catalog::PhotoId) -> lcc_raster::Rgba
     let opts = crate::export::ExportOptions::from_json(
         &json!({"format": "tiff", "tiffCompression": "none", "bitDepth": 8, "longEdge": 256, "colorSpace": "srgb", "metadata": "none"}),
     );
-    let tiff = crate::export::prepare_export(s, id, &opts, 1).unwrap().run().unwrap().bytes;
+    let tiff = crate::export::prepare_export(s, id, &opts, 1).unwrap().run().unwrap().into_contents().unwrap();
     lcc_codecs::decode(&tiff, lcc_codecs::DecodeOptions::default()).unwrap().to_srgb8()
 }
 

@@ -285,6 +285,9 @@ pub(crate) struct FolderWalk {
 pub(crate) struct Expanded {
     pub files: Vec<String>,
     pub folders: Vec<FolderWalk>,
+    /// The files of `files` that a walk of a folder found, as against the ones the caller named itself: a file found
+    /// by a walk may be anything that has a preset's extension, so one that is not a preset is not worth a report row.
+    pub walked: std::collections::HashSet<String>,
 }
 
 /// [`expand_preset_paths_with_seen`] that also says what each folder's walk left out, for the
@@ -311,6 +314,7 @@ pub(crate) fn expand_preset_paths_reporting(
     };
     let mut out = Vec::new();
     let mut folders = Vec::new();
+    let mut walked = std::collections::HashSet::new();
     for p in paths {
         let path = Path::new(p);
         if path.is_dir() {
@@ -318,13 +322,17 @@ pub(crate) fn expand_preset_paths_reporting(
             if w.truncated || w.unreadable > 0 {
                 folders.push(FolderWalk { folder: p.clone(), truncated: w.truncated, unreadable: w.unreadable });
             }
-            out.extend(w.files.into_iter().map(|f| f.to_string_lossy().to_string()));
+            for f in w.files {
+                let f = f.to_string_lossy().to_string();
+                walked.insert(f.clone());
+                out.push(f);
+            }
         } else {
             out.push(p.clone());
         }
     }
     out.retain(|p| std::fs::canonicalize(p).map_or(true, |real| seen.insert(real)));
-    Expanded { files: out, folders }
+    Expanded { files: out, folders, walked }
 }
 
 /// `preset` applied to a photo's settings `current` at `amount` (1.0 = 100 %), each setting it names
