@@ -270,4 +270,30 @@ mod tests {
         let many = vec![AcoSwatch { name: String::new(), color: AcoColor::Gray(0) }; MAX_SWATCHES + 1];
         assert!(write(&many).is_err());
     }
+
+    #[test]
+    fn a_version_2_section_header_after_version_1_is_taken_as_version_2() {
+        // Pins the boundary: after a whole v1 section, `00 02` plus a count starts a v2 section.
+        // Three trailing bytes are padding, whatever they are; four bytes `00 02 00 00` are an
+        // empty v2 section, and an empty v2 section replaces the v1 swatches (Photoshop reads v2).
+        let v1 = [0u8, 1, 0, 1, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0];
+        for (tail, swatches, names) in [(&[0u8, 2, 0][..], 1usize, false), (&[0, 0, 0, 0], 1, false), (&[0, 2, 0, 0], 0, true)] {
+            let mut bytes = v1.to_vec();
+            bytes.extend_from_slice(tail);
+            let f = parse(&bytes).unwrap();
+            assert_eq!((f.swatches.len(), f.has_names), (swatches, names), "tail {tail:?}");
+        }
+        // A truncated v2 section after a good v1 section fails the whole file (documented).
+        let mut bytes = v1.to_vec();
+        bytes.extend_from_slice(&[0, 2, 0, 1, 0, 0]);
+        assert!(parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn the_swatch_count_limit_is_inclusive() {
+        let all = vec![AcoSwatch { name: String::new(), color: AcoColor::Gray(1) }; MAX_SWATCHES];
+        let bytes = write(&all).unwrap();
+        assert_eq!(parse(&bytes).unwrap().swatches.len(), 65535);
+        assert!(write(&vec![all[0].clone(); 65536]).is_err());
+    }
 }
