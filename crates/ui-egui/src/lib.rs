@@ -604,6 +604,8 @@ mod tests_slideshow_show;
 #[cfg(test)]
 mod tests_solo_sections;
 #[cfg(test)]
+mod tests_source_rules_ui;
+#[cfg(test)]
 mod tests_source_union_ui;
 #[cfg(test)]
 mod tests_space_hand;

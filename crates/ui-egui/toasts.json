@@ -824,18 +824,19 @@
    "class": "guidance"
   },
   {
-   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast::Removed {what} from {name}",
+   "key": "crates/ui-egui/src/menus.rs::toast_removed::toast::Removed {what} from {name}",
    "class": "result",
    "note": "album.removePhotos: check whether the pill reports an album change"
   },
   {
-   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast_error::<e>",
+   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast_error::<why>",
    "class": "failure",
-   "note": "several sources shown, a collection among them: album.removePhotos without an id says why"
+   "note": "the sources shown refuse the key (source_rules: a collection among other kinds of source): the first refusing source's reason"
   },
   {
-   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast_error::<e>#2",
-   "class": "failure"
+   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast_error::<e>",
+   "class": "failure",
+   "note": "album.removePhotos failed on the collections shown"
   },
   {
    "key": "crates/ui-egui/src/menus.rs::ask_delete_rejected::toast::No rejected photos here",

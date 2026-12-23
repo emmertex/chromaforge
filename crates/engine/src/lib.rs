@@ -183,6 +183,7 @@ mod source_colour;
 #[cfg(not(target_arch = "wasm32"))]
 mod source_colour_scan;
 pub mod source_report;
+pub mod source_rules;
 pub mod spill;
 pub mod subject_store;
 pub mod sync;
@@ -3845,6 +3846,8 @@ mod tests_sidecar_owner;
 mod tests_source_colour_scan;
 #[cfg(test)]
 mod tests_source_report;
+#[cfg(test)]
+mod tests_source_rules;
 #[cfg(test)]
 mod tests_source_union;
 #[cfg(test)]
