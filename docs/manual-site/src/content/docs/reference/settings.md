@@ -184,15 +184,18 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
 - **Eye focus strip**: each person's sharper eye at 100 % across the top of the loupe, judged sharp, soft or blurry.
   Shown in the Library, and separately **while browsing a folder** before import. Pointing at the strip shows an
   **eye** (zooms the loupe to 100 % on that eye) and a **✕** (hides the strip; its switch in the
-  [quick settings bar](#quick-settings-bar) blinks twice so you know where to turn it back on).
+  [footer](#footer-switches) blinks twice so you know where to turn it back on).
 
-### Quick settings bar
-- Point at the empty stretch of the module bar between the identity plate and the module names: a row of switches
-  fades in, and out again when the pointer leaves. It holds the **info overlay** (Off, Info 1, Info 2), the
-  [on-screen overlay](#image-and-library-edits), the **eye focus strip**, **clipping**, the **focus point**, **face boxes**
-  and the **filmstrip**. A message in the status line there goes away as soon as the pointer arrives.
-- Each switch runs the same command as its menu item. Plug-ins can add their own buttons
-  ([Plug-ins](../../automate/plugins/)).
+### Footer switches
+- The toolbar at the bottom of the window holds the view switches, and which ones show depends on the module and the
+  view. In the loupe (Library and Develop): the **info overlay** (Off, Info 1, Info 2), the
+  [on-screen overlay](#image-and-library-edits), the **eye focus strip**, **clipping**, the **focus point**, **face boxes**,
+  the **filmstrip**, **before and after** and the **zoom** control. Compare and Survey, and each grid, show the ones that
+  apply there (auto advance, the film size, the thumbnail size). The on-screen overlay switch shows in every module.
+- When the window is too narrow for all of them, the ones that do not fit go into a **More** menu at the left end of the
+  switches. Each switch runs the same command as its menu item.
+- A message in the status line goes away after a while, or when you click it; pointing at the module bar no longer
+  dismisses it.
 
 ## Notifications
 How the app tells you what just happened. Two parts: a short message for each change you make (the overlay), and the
