@@ -162,6 +162,7 @@ pub mod slideshow_show;
 pub mod slideshow_ui;
 pub mod soft_keyboard;
 pub mod softpaint;
+mod source_pick;
 pub mod space_hand;
 pub mod speed_edit;
 pub mod stack;
@@ -602,6 +603,8 @@ mod tests_slider_reset;
 mod tests_slideshow_show;
 #[cfg(test)]
 mod tests_solo_sections;
+#[cfg(test)]
+mod tests_source_union_ui;
 #[cfg(test)]
 mod tests_space_hand;
 #[cfg(test)]

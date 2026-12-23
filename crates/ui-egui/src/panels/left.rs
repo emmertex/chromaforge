@@ -1540,9 +1540,10 @@ fn albums_tree(app: &mut LccApp, ui: &mut egui::Ui, all: &AlbumKids, parent: Opt
                 open = true;
                 set_tree_open(app, ui, &key, open_id, true);
             }
-            let sel = app.session.source == LibrarySource::Album(a.id);
+            let sel = crate::source_pick::album_shown(&app.session, a.id);
             let resp =
                 row_sensed(app, ui, &format!("folder:{}", a.id.0), Icon::Folder, &a.name, None, None, sel, indent, Sense::click_and_drag(), None);
+            crate::source_pick::drawn(ui.ctx(), crate::source_pick::Section::Collections, &json!({"kind": "album", "id": a.id.0}));
             // the name shows the photos of the set's collections; only the triangle folds it
             let has_children = all.get(&Some(a.id)).is_some_and(|v| !v.is_empty());
             if resp.drag_started() {
@@ -1562,14 +1563,14 @@ fn albums_tree(app: &mut LccApp, ui: &mut egui::Ui, all: &AlbumKids, parent: Opt
             }
             // the triangle's click is not the row's as well
             if resp.clicked() && !toggled {
-                let _ = app.run("library.source", json!({"kind": "album", "id": a.id.0}));
+                crate::source_pick::clicked(app, &resp, crate::source_pick::Section::Collections, json!({"kind": "album", "id": a.id.0}));
             }
             folder_menu(app, &resp, a);
             if draw_open {
                 albums_tree(app, ui, all, Some(a.id), indent + INDENT_STEP, open_to);
             }
         } else {
-            let sel = app.session.source == LibrarySource::Album(a.id);
+            let sel = crate::source_pick::album_shown(&app.session, a.id);
             let icon = crate::creations_ui::icon(a).unwrap_or(if a.is_smart() { Icon::SmartAlbum } else { Icon::Album });
             // cached: a smart album's count scans the catalog (in the background: no number until it is known)
             let now = (app.session.clock)();
@@ -1582,6 +1583,7 @@ fn albums_tree(app: &mut LccApp, ui: &mut egui::Ui, all: &AlbumKids, parent: Opt
             let problems = app.caches.smart_album_problems(&app.session.catalog).get(&a.id).cloned().unwrap_or_default();
             let label = if problems.is_empty() { label } else { format!("⚠ {label}") };
             let mut resp = row_sensed(app, ui, &format!("album:{}", a.id.0), icon, &label, None, n, sel, indent, Sense::click_and_drag(), None);
+            crate::source_pick::drawn(ui.ctx(), crate::source_pick::Section::Collections, &json!({"kind": "album", "id": a.id.0}));
             if !problems.is_empty() {
                 crate::widgets::register(ui.ctx(), format!("albumProblem:{}", a.id.0), resp.rect);
             }
@@ -1613,7 +1615,7 @@ fn albums_tree(app: &mut LccApp, ui: &mut egui::Ui, all: &AlbumKids, parent: Opt
                 resp = resp.on_hover_text(tip);
             }
             if resp.clicked() {
-                let _ = app.run("library.source", json!({"kind": "album", "id": a.id.0}));
+                crate::source_pick::clicked(app, &resp, crate::source_pick::Section::Collections, json!({"kind": "album", "id": a.id.0}));
             }
             if resp.double_clicked() {
                 crate::creations_ui::double_clicked(app, ui.ctx(), a);
@@ -2288,9 +2290,7 @@ fn folder_rows(app: &mut LccApp, ui: &mut egui::Ui, nodes: &[FolderNode], indent
 /// One drawn row of [`folder_rows`], shown as `name`; `open_id` and `open` are its triangle's.
 #[allow(clippy::too_many_arguments)]
 fn folder_row(app: &mut LccApp, ui: &mut egui::Ui, n: &FolderNode, id: &str, name: &str, indent: f32, key: &str, open_id: egui::Id, open: &mut bool) {
-    let sel = n.selectable
-        && app.session.source == LibrarySource::LibraryFolder
-        && app.session.library_folder.as_deref().is_some_and(|f| same_folder(f, &n.path));
+    let sel = n.selectable && crate::source_pick::folder_shown(&app.session, &n.path, same_folder);
     // the label is said with the name, as it is shown beside it
     let spoken = match n.label {
         Some(l) => format!("{name}, {}", crate::i18n::color_label(&app.session.catalog, l)),
@@ -2307,6 +2307,9 @@ fn folder_row(app: &mut LccApp, ui: &mut egui::Ui, n: &FolderNode, id: &str, nam
     let movable = n.selectable && !n.volume;
     let sense = if movable { Sense::click_and_drag() } else { Sense::click() };
     let resp = row_sensed(app, ui, id, Icon::Folder, name, Some(&spoken), Some(n.count), sel, indent, sense, mark);
+    if n.selectable {
+        crate::source_pick::drawn(ui.ctx(), crate::source_pick::Section::Folders, &json!({"kind": "libraryFolder", "path": n.path}));
+    }
     if movable && resp.drag_started_by(egui::PointerButton::Primary) {
         app.ui.dragging_folder = Some(n.path.clone());
     }
@@ -2323,8 +2326,8 @@ fn folder_row(app: &mut LccApp, ui: &mut egui::Ui, n: &FolderNode, id: &str, nam
     let resp = resp.on_hover_text(tip);
     if resp.clicked() && !toggled {
         if n.selectable {
-            // a source like an album or a Local folder: it replaces what the grid showed
-            let _ = app.run("library.source", json!({"kind": "libraryFolder", "path": n.path}));
+            // a source like an album: it replaces what the grid showed, or joins it (Cmd, Shift)
+            crate::source_pick::clicked(app, &resp, crate::source_pick::Section::Folders, json!({"kind": "libraryFolder", "path": n.path}));
         } else {
             *open = !*open;
             set_tree_open(app, ui, key, open_id, *open);
