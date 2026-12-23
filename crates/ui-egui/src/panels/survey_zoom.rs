@@ -223,13 +223,18 @@ pub(crate) fn interact(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Respons
     true
 }
 
-/// The zoom commands in Survey act on the active photo alone; the loupe's zoom is left as it is.
+/// The zoom commands in Survey act on the active photo alone, `view.zoomFitAll` on every photo; the
+/// loupe's zoom is left as it is.
 pub(crate) fn command(app: &mut LccApp, id: &str) -> Option<Result<Value, String>> {
-    if !matches!(id, "view.zoomToggle" | "view.zoomIn" | "view.zoomOut" | "view.zoomFit" | "view.zoom100") {
+    if !matches!(id, "view.zoomToggle" | "view.zoomIn" | "view.zoomOut" | "view.zoomFit" | "view.zoom100" | "view.zoomFitAll") {
         return None;
     }
     let photos = super::compare::survey_photos(app);
     app.survey_zoom.sync(&photos);
+    if id == "view.zoomFitAll" {
+        fit_all(app);
+        return Some(Ok(Value::Null));
+    }
     let Some(active) = app.session.selection.active.filter(|a| photos.contains(a)) else { return Some(Ok(Value::Null)) };
     let view = app.survey_zoom.view(active);
     let hundred = View { zoom: Zoom::Percent(100.0), pan: view.pan };

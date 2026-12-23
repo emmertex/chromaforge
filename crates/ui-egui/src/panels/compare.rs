@@ -606,7 +606,7 @@ fn fit_all_button(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect) {
     let resp = ui.put(r, egui::Button::new(crate::i18n::tr("Fit All"))).on_hover_text(crate::i18n::tr("Show every photo whole again"));
     register(ui.ctx(), "surveyFitAll".to_string(), r);
     if resp.clicked() {
-        super::survey_zoom::fit_all(app);
+        let _ = app.run("view.zoomFitAll", json!({}));
         ui.ctx().request_repaint();
     }
 }

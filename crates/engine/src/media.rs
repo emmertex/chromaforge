@@ -2562,9 +2562,10 @@ impl RenderJob {
     /// The photo's render.
     fn run_photo(self) -> RenderResult {
         if self.load_only {
-            return match self.source.load_source_of(self.source_key) {
+            return match self.source.load_source() {
                 Ok(source) => RenderResult {
-                    loaded: (!matches!(self.source, SourceRef::Loaded(_))).then_some(source),
+                    loaded: (!matches!(self.source, SourceRef::Loaded(_)))
+                        .then(|| DecodedSource { built_on_arrival: self.built_on_arrival(), ..source }),
                     rendered: Ok(Rendered {
                         image: Rgba8 { width: 0, height: 0, data: Vec::new() },
                         histogram: Histogram::of_srgb8(&Rgba8 { width: 0, height: 0, data: Vec::new() }),

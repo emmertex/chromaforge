@@ -214,6 +214,25 @@ fn zoom_commands_act_on_the_active_photo_only() {
 }
 
 #[test]
+fn view_zoom_fit_all_fits_every_surveyed_photo_and_does_nothing_elsewhere() {
+    let (mut h, ids, _) = survey();
+    let before = elsewhere(&h);
+    for id in &ids {
+        h.app.survey_zoom.set(*id, View { zoom: Zoom::Percent(100.0), pan: (0.2, 0.8) });
+    }
+    h.settle(T);
+    run(&mut h, "view.zoomFitAll");
+    assert_eq!(views(&h, &ids), [FIT; 4]);
+    assert_eq!(elsewhere(&h), before);
+
+    h.app.ui.view = ViewMode::Detail;
+    h.app.ui.zoom = Zoom::Percent(100.0);
+    h.settle(T);
+    run(&mut h, "view.zoomFitAll");
+    assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0), "the loupe's zoom stays");
+}
+
+#[test]
 fn zoom_stays_with_the_group_and_is_forgotten_with_another() {
     let (mut h, ids, r) = survey();
     click(&mut h, at(r[0], 0.3, 0.3), false);
