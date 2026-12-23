@@ -693,10 +693,7 @@ pub fn white_scale_of(path: &str, options: LoadOptions) -> Option<f32> {
 /// [`film_inputs_lookup`], with the three ways of having none (not a raw, does not decode, not read) all `None`. A caller
 /// that must tell them apart asks [`film_inputs_lookup`].
 pub fn film_inputs_of(path: &str, options: LoadOptions) -> Option<KnownFilm> {
-    match film_inputs_lookup(path, options) {
-        FilmLookup::Answer(found) => Some(found),
-        FilmLookup::NotRaw | FilmLookup::Undecodable(_) | FilmLookup::Unread => None,
-    }
+    film_inputs_lookup(path, options).known()
 }
 
 /// What one ask for a file's film inputs came to: the inputs, or which of three reasons there are none.
@@ -714,6 +711,25 @@ pub enum FilmLookup {
     Unread,
 }
 
+impl FilmLookup {
+    /// The inputs, when there are some: the one place the three ways of having none (not a raw, does not decode, not
+    /// read) are taken together, by every caller that has nothing better to do with any of them than render without.
+    pub fn known(&self) -> Option<KnownFilm> {
+        match self {
+            FilmLookup::Answer(found) => Some(*found),
+            FilmLookup::NotRaw | FilmLookup::Undecodable(_) | FilmLookup::Unread => None,
+        }
+    }
+
+    /// Whether this is the file's answer, as against a failure to get one: a raw's inputs, or that it has none to give
+    /// (a file that is not a raw never will). Not a file that did not decode or could not be read: that may have been
+    /// the machine's (no memory just then, a half-copied file, a drive not there yet), and a later ask may find the
+    /// inputs, so a picture made without them is not a picture to keep.
+    pub fn is_settled(&self) -> bool {
+        matches!(self, FilmLookup::Answer(_) | FilmLookup::NotRaw)
+    }
+}
+
 /// The film inputs of a file: the white scale and the green probe ([`lcc_pipeline::SourceInfo`]).
 pub type KnownFilm = (Option<f32>, Option<[f32; 3]>);
 
@@ -722,17 +738,19 @@ pub type KnownFilm = (Option<f32>, Option<[f32; 3]>);
 /// The file is read like any load ([`fs_load`]: a regular file only, under the memory gate, at most
 /// [`crate::bounded_read::MAX_MEDIA_BYTES`]). What is remembered, for the file as it was (size and modification time to
 /// the nanosecond) and the options that change the colour model:
-/// - its answer, and that it is not a raw, until the file's stamp changes (a rewrite has a new stamp wherever the
-///   filesystem keeps a modification time: on one that keeps none, or none before 1970, [`file_stamp`] cannot tell two
-///   states of one size apart and the answer stays until the process restarts or the memo is emptied at its cap);
+/// - its answer, and that it is not a raw, until the file's stamp changes. A rewrite has a new stamp wherever the
+///   filesystem keeps a modification time; on one that keeps none, or none before 1970, the stamp cannot tell two states
+///   of one size apart ([`stamp_tells_rewrites`]), so there the answer is believed for [`UNDECODABLE_RETRY`] only, as a
+///   failure is, and asked again after it;
 /// - that it does not decode, for [`UNDECODABLE_RETRY`] and no longer. Every render of a photo whose source is a smart
 ///   preview asks, and an unchanged corrupt file would otherwise be read and fail again each time; but a decode fails
 ///   for process-state reasons too (the allocator refusing, a half-copied file), so the failure is not for good: after
-///   the interval the file is decoded again. The interval also bounds the stamp's blind spot above for a failure. Each
-///   failure remembered is logged and counted ([`undecodable_films_remembered`]).
+///   the interval the file is decoded again. Each failure remembered is logged with the count of them so far.
 ///
 /// A file that cannot be read is not remembered: it is asked again next time. A file whose stamp changed while it was
-/// read (replaced between the stat and the read) is answered but not remembered under the stamp it had before.
+/// read (replaced between the stat and the read) is answered but not remembered under the stamp it had before. The
+/// time a failure or an answer is remembered from is the time its lookup came back, not the time it was asked: a lookup
+/// that waited a minute for memory is not stale when it arrives.
 pub fn film_inputs_lookup(path: &str, options: LoadOptions) -> FilmLookup {
     film_inputs_lookup_in(known_film(), path, options)
 }
@@ -740,14 +758,30 @@ pub fn film_inputs_lookup(path: &str, options: LoadOptions) -> FilmLookup {
 /// [`film_inputs_lookup`] against `memo`: the process's own is the only one outside a test, and a test's is what lets the
 /// memo's bound be driven past its cap without every other test's files in it. The cap is set here and nowhere else.
 fn film_inputs_lookup_in(memo: &FilmMemo, path: &str, options: LoadOptions) -> FilmLookup {
+    film_inputs_lookup_with(memo, path, options, crate::camera_profiles::cache_key(), std::time::Instant::now, || {})
+}
+
+/// [`film_inputs_lookup_in`] with the installed camera profiles' key (`profiles`), `clock` for the time and `after_stat`
+/// run once the file has been statted and before it is read (seams for a test: the profiles' key, which other tests
+/// move at any moment, a clock it moves by hand, and a file replaced in the window the memo's guard is for).
+fn film_inputs_lookup_with(
+    memo: &FilmMemo,
+    path: &str,
+    options: LoadOptions,
+    profiles: u64,
+    clock: impl Fn() -> std::time::Instant,
+    after_stat: impl FnOnce(),
+) -> FilmLookup {
     let Some(stamp) = file_stamp(path) else { return FilmLookup::Unread };
-    let key = known_film_key(path, stamp, &options, crate::camera_profiles::cache_key());
+    after_stat();
+    let key = known_film_key(path, stamp, &options, profiles);
     let options = LoadOptions { path: Some(path.to_string()), ..options };
     film_inputs_remembered(
         memo,
         MAX_KNOWN_FILM_INPUTS,
         key,
-        std::time::Instant::now(),
+        stamp_tells_rewrites(&stamp),
+        clock,
         || file_stamp(path) == Some(stamp),
         || {
             // (the outer error is the read's, the inner one the decode's)
@@ -764,17 +798,39 @@ fn film_inputs_lookup_in(memo: &FilmMemo, path: &str, options: LoadOptions) -> F
     )
 }
 
-/// How long a file that did not decode is taken to be undecodable before it is decoded again. Long enough that the
-/// renders of one photo (one per slider tick) do not each read and decode a corrupt file; short enough that a failure
-/// the machine caused (no memory just then) is not the photo's for the life of the process.
+/// How long a file that did not decode is taken to be undecodable before it is decoded again, and how long an answer is
+/// believed for a file whose stamp cannot tell its rewrites apart ([`stamp_tells_rewrites`]). Long enough that the
+/// renders of one photo (one per slider tick) do not each read and decode a corrupt file; short enough that a failure the
+/// machine caused (no memory just then) is not the photo's for the life of the process, and a same-size rewrite the stamp
+/// cannot see is seen.
 pub const UNDECODABLE_RETRY: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// What [`FilmMemo`] holds for one file.
-enum Remembered {
-    /// An answer (`None`: the file is not a raw): good until the key (the file's stamp) changes.
-    Answer(Option<KnownFilm>),
-    /// The file did not decode, for this reason, at this time: good for [`UNDECODABLE_RETRY`].
-    Undecodable { why: String, at: std::time::Instant },
+/// What [`FilmMemo`] holds for one file: what the ask found (an answer, that it is not a raw, or that it did not decode:
+/// never that it could not be read), when, and whether the stamp it was made under can tell the file's rewrites apart.
+struct Remembered {
+    found: FilmLookup,
+    at: std::time::Instant,
+    tells_rewrites: bool,
+}
+
+impl Remembered {
+    /// For how long this is believed: a failure, and an answer the stamp cannot vouch for, for [`UNDECODABLE_RETRY`]; an
+    /// answer under a stamp that changes when the file does, until the key (the stamp) changes (`None`).
+    fn lasts(&self) -> Option<std::time::Duration> {
+        match (&self.found, self.tells_rewrites) {
+            (FilmLookup::Undecodable(_), _) | (_, false) => Some(UNDECODABLE_RETRY),
+            _ => None,
+        }
+    }
+
+    /// What was found, unless it has aged out at `now` (strictly inside the interval it is believed; at the interval the
+    /// file is asked again).
+    fn still_good_at(&self, now: std::time::Instant) -> Option<FilmLookup> {
+        match self.lasts() {
+            Some(lasts) if now.saturating_duration_since(self.at) >= lasts => None,
+            _ => Some(self.found.clone()),
+        }
+    }
 }
 
 /// What [`film_inputs_lookup`] remembers, by [`known_film_key`], and how many failures it has remembered.
@@ -788,17 +844,9 @@ impl FilmMemo {
     fn entries(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, Remembered>> {
         self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    /// What the memo says of `key` at `now`: nothing if it holds no entry or the failure it holds has aged out.
+    /// What the memo says of `key` at `now`: nothing if it holds no entry or what it holds has aged out.
     fn recall(&self, key: &str, now: std::time::Instant) -> Option<FilmLookup> {
-        match self.entries().get(key)? {
-            Remembered::Answer(Some(found)) => Some(FilmLookup::Answer(*found)),
-            Remembered::Answer(None) => Some(FilmLookup::NotRaw),
-            // (strictly inside the interval: at the interval the file is asked again)
-            Remembered::Undecodable { why, at } if now.saturating_duration_since(*at) < UNDECODABLE_RETRY => {
-                Some(FilmLookup::Undecodable(why.clone()))
-            }
-            Remembered::Undecodable { .. } => None,
-        }
+        self.entries().get(key)?.still_good_at(now)
     }
     #[cfg(test)]
     fn len(&self) -> usize {
@@ -808,55 +856,50 @@ impl FilmMemo {
     fn holds(&self, key: &str) -> bool {
         self.entries().contains_key(key)
     }
-    /// How many failures this memo has remembered (one per entry made, a retried failure that fails again counted again).
+    /// How many failures this memo has remembered (one per entry made, a retried failure that fails again counted again):
+    /// what the log line of each says is its number.
+    #[cfg(test)]
     fn failures(&self) -> usize {
         self.failures.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
-/// The answer for `key` in `memo`, or what `look` finds. An answer (a raw's inputs, or that it is not a raw) is
-/// remembered, and a file that did not decode is remembered from `now` ([`UNDECODABLE_RETRY`]; each is logged and
-/// counted); a file that could not be read is not. Nothing is remembered if `current` says the file is no longer as it
-/// was when `key` was made (it was replaced between the stat and the read: the answer is for contents the key does not
-/// name). The memo holds at most `cap` entries ([`remember_capped`]). `look` and `current` run without the memo locked.
+/// The answer for `key` in `memo`, or what `look` finds. An answer (a raw's inputs, or that it is not a raw) and a file that
+/// did not decode are remembered ([`Remembered::lasts`]; a failure is logged and counted); a file that could not be read
+/// is not. They are remembered from the time `clock` gives when `look` has come back, not from the time of the ask: a
+/// lookup that waited for memory or decoded for longer than the interval must not arrive expired. `tells_rewrites`: the
+/// stamp `key` was made of changes when the file does ([`stamp_tells_rewrites`]). Nothing is remembered if `current`
+/// says the file is no longer as it was when `key` was made (it was replaced between the stat and the read: the answer
+/// is for contents the key does not name). The memo holds at most `cap` entries ([`remember_capped`]). `look` and
+/// `current` run without the memo locked.
 fn film_inputs_remembered(
     memo: &FilmMemo,
     cap: usize,
     key: String,
-    now: std::time::Instant,
+    tells_rewrites: bool,
+    clock: impl Fn() -> std::time::Instant,
     current: impl FnOnce() -> bool,
     look: impl FnOnce() -> FilmLookup,
 ) -> FilmLookup {
-    if let Some(known) = memo.recall(&key, now) {
+    if let Some(known) = memo.recall(&key, clock()) {
         return known;
     }
     let found = look();
-    let entry = match &found {
-        FilmLookup::Unread => return found,
-        FilmLookup::Answer(inputs) => Remembered::Answer(Some(*inputs)),
-        FilmLookup::NotRaw => Remembered::Answer(None),
-        FilmLookup::Undecodable(why) => Remembered::Undecodable { why: why.clone(), at: now },
-    };
-    if !current() {
+    if matches!(found, FilmLookup::Unread) || !current() {
         return found;
     }
+    // (after the work, whatever it took)
+    let entry = Remembered { found: found.clone(), at: clock(), tells_rewrites };
     if let FilmLookup::Undecodable(why) = &found {
-        memo.failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let so_far = memo.failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed).saturating_add(1);
         log::warn!(
-            "{}: does not decode ({why}); not decoded again for {} s",
+            "{}: does not decode ({why}); not decoded again for {} s (failure {so_far} remembered since the app started)",
             key.split('\u{1}').next().unwrap_or_default(),
             UNDECODABLE_RETRY.as_secs()
         );
     }
     remember_capped(&mut memo.entries(), cap, key, entry);
     found
-}
-
-/// How many failures to decode a file the process-wide film-input memo has remembered since it started (each is also
-/// logged): a count that grows without the files having changed says a failure was remembered that a retry would have
-/// cleared.
-pub fn undecodable_films_remembered() -> usize {
-    known_film().failures()
 }
 
 /// How many files [`film_inputs_lookup`] remembers before it forgets them all and starts again: a library of tens of
@@ -872,7 +915,7 @@ fn known_film() -> &'static FilmMemo {
 /// The key a [`film_inputs_lookup`] answer is remembered under: the file as it was (`stamp`: [`file_stamp`]), everything
 /// that changes the colour model it is decoded with ([`LoadOptions::colour_model_key`]) and the installed camera
 /// profiles (`profiles`: [`crate::camera_profiles::cache_key`]).
-fn known_film_key(path: &str, stamp: (u64, Option<u128>), options: &LoadOptions, profiles: u64) -> String {
+fn known_film_key(path: &str, stamp: FileStamp, options: &LoadOptions, profiles: u64) -> String {
     format!("{path}\u{1}{stamp:?}\u{1}{}\u{1}{profiles}", options.colour_model_key())
 }
 
@@ -885,20 +928,33 @@ fn remember_capped<V>(map: &mut std::collections::HashMap<String, V>, cap: usize
     map.insert(key, value);
 }
 
+/// A file's size and its modification time in nanoseconds since 1970 (`None`: the filesystem gives none, or it is before 1970).
+pub(crate) type FileStamp = (u64, Option<u128>);
+
 /// The file's size and modification time to the nanosecond: what a memo of something worked out from the file's
 /// contents is keyed by (where the filesystem keeps nanoseconds, a rewrite of the same size within one second still
 /// changes it; a FAT-family one keeps two seconds, so it does not). `None`: the file can't be statted. The time is `None`
-/// where the filesystem gives none or it is before 1970, and that matches every state of the file at that size: a rewrite
-/// at the same size is then not told apart, which a memo of a failure bounds by a retry interval ([`UNDECODABLE_RETRY`]).
-fn file_stamp(path: impl AsRef<std::path::Path>) -> Option<(u64, Option<u128>)> {
+/// where the filesystem gives none or it is before 1970, and that matches every state of the file at that size
+/// ([`stamp_tells_rewrites`] says so, for whoever must not believe such a stamp for long).
+fn file_stamp(path: impl AsRef<std::path::Path>) -> Option<FileStamp> {
     let m = std::fs::metadata(path).ok()?;
     let nanos = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos());
     Some((m.len(), nanos))
 }
 
+/// Whether `stamp` changes when the file is rewritten at the same size: it holds a time. A stamp without one (the
+/// filesystem gives none, or it is before 1970) is the same for every state of the file at that size, so what is
+/// remembered under it must be asked again after a while ([`UNDECODABLE_RETRY`]) and cannot be believed for good (the memo of film
+/// inputs does that). The one definition of what a stamp can vouch for.
+fn stamp_tells_rewrites(stamp: &FileStamp) -> bool {
+    stamp.1.is_some()
+}
+
 /// Which version of the file at `path` this is, as the one number a cache key holds ([`file_stamp`] hashed): another
 /// number when the file is rewritten or replaced, the same one while it is not. 0 when the file can't be statted (never a
-/// version, so "no version known" and "a version" cannot be taken for each other). What a picture made from a file that
+/// version, so "no version known" and "a version" cannot be taken for each other). A file with no usable time
+/// ([`stamp_tells_rewrites`]) has the version of its size alone, and a rewrite at the same size is not another version: the
+/// limit of the stamp, which no key built on it can lift. What a picture made from a file that
 /// stands in for an original is kept under ([`crate::media::KeyTerms::stand_in_file`]): the same definition of "the same
 /// file" the film-input memo uses.
 pub(crate) fn file_version(path: impl AsRef<std::path::Path>) -> u64 {
@@ -5467,7 +5523,7 @@ pub(crate) mod tests {
         // (`late`: any time after the interval: an answer does not age)
         let late = now + 1000 * UNDECODABLE_RETRY;
         let ask = |key: &str, at: std::time::Instant, what: FilmLookup| {
-            film_inputs_remembered(&memo, 8, key.to_string(), at, || true, counted(&looks, what))
+            film_inputs_remembered(&memo, 8, key.to_string(), true, || at, || true, counted(&looks, what))
         };
         // an answer, asked again with a lookup that would say something else, and long after
         assert_eq!(ask("raw", now, a_raw()), a_raw());
@@ -5502,7 +5558,8 @@ pub(crate) mod tests {
         let memo = FilmMemo::default();
         let looks = std::cell::Cell::new(0u32);
         let t0 = std::time::Instant::now();
-        let ask = |at: std::time::Instant, what: FilmLookup| film_inputs_remembered(&memo, 8, "k".into(), at, || true, counted(&looks, what));
+        let ask =
+            |at: std::time::Instant, what: FilmLookup| film_inputs_remembered(&memo, 8, "k".into(), true, || at, || true, counted(&looks, what));
         let refused = || FilmLookup::Undecodable("not enough memory to develop this raw".into());
         assert_eq!(ask(t0, refused()), refused());
         assert_eq!(looks.get(), 1);
@@ -5529,7 +5586,7 @@ pub(crate) mod tests {
         let looks = std::cell::Cell::new(0u32);
         let t0 = std::time::Instant::now();
         let ask = |memo: &FilmMemo, at: std::time::Instant, what: FilmLookup| {
-            film_inputs_remembered(memo, 8, "k".into(), at, || true, counted(&looks, what))
+            film_inputs_remembered(memo, 8, "k".into(), true, || at, || true, counted(&looks, what))
         };
         let oom = || FilmLookup::Undecodable("not enough memory".into());
         // the transient one: refused, then (after the interval) develops
@@ -5557,10 +5614,10 @@ pub(crate) mod tests {
         let now = std::time::Instant::now();
         for (what, answer) in [("raw", a_raw()), ("not a raw", FilmLookup::NotRaw), ("corrupt", corrupt())] {
             let key = format!("replaced {what}");
-            assert_eq!(film_inputs_remembered(&memo, 8, key.clone(), now, || false, || answer.clone()), answer, "{what}: still answered");
+            assert_eq!(film_inputs_remembered(&memo, 8, key.clone(), true, || now, || false, || answer.clone()), answer, "{what}: still answered");
             assert!(!memo.holds(&key), "{what}: not remembered under the old stamp");
             let key = format!("untouched {what}");
-            assert_eq!(film_inputs_remembered(&memo, 8, key.clone(), now, || true, || answer.clone()), answer);
+            assert_eq!(film_inputs_remembered(&memo, 8, key.clone(), true, || now, || true, || answer.clone()), answer);
             assert!(memo.holds(&key), "{what}: remembered when the file is as it was");
         }
         assert_eq!(memo.failures(), 1, "only the failure that was remembered is counted");
@@ -5572,7 +5629,7 @@ pub(crate) mod tests {
     fn each_remembered_failure_is_counted_once() {
         let memo = FilmMemo::default();
         let t0 = std::time::Instant::now();
-        let ask = |key: &str, at: std::time::Instant, what: FilmLookup| film_inputs_remembered(&memo, 8, key.into(), at, || true, || what);
+        let ask = |key: &str, at: std::time::Instant, what: FilmLookup| film_inputs_remembered(&memo, 8, key.into(), true, || at, || true, || what);
         assert_eq!(memo.failures(), 0);
         ask("a", t0, a_raw());
         ask("b", t0, FilmLookup::NotRaw);
@@ -5610,9 +5667,169 @@ pub(crate) mod tests {
         assert_eq!(file_stamp(&missing), None, "a file that is not there has no stamp, so no key");
     }
 
-    /// The three ways of having no film inputs are told apart through the real lookup: a file that decodes and is not a
-    /// raw is `NotRaw` (remembered for good), one that does not decode is `Undecodable` (with the decoder's reason,
-    /// counted), a path with nothing to read is `Unread`; `film_inputs_of` says `None` to all three.
+    /// What is remembered is remembered from when the lookup came back, not from when it was asked (R-A11): a lookup that
+    /// waited a long time for memory, or decoded for longer than the interval, is as fresh when it arrives as any other.
+    /// The clock is the test's: the lookup moves it by two intervals and the failure it brings is believed for one from
+    /// there, at an ask of the same moment. (An answer under a stamp that cannot tell rewrites apart ages the same way.)
+    #[test]
+    fn what_is_remembered_is_remembered_from_when_the_lookup_came_back() {
+        let t0 = std::time::Instant::now();
+        for (what, tells_rewrites, found) in [("a failure", true, corrupt()), ("an answer the stamp cannot vouch for", false, a_raw())] {
+            let memo = FilmMemo::default();
+            let now = std::cell::Cell::new(t0);
+            let looks = std::cell::Cell::new(0u32);
+            let slow = || {
+                looks.set(looks.get() + 1);
+                now.set(now.get() + 2 * UNDECODABLE_RETRY);
+                found.clone()
+            };
+            let clock = || now.get();
+            assert_eq!(film_inputs_remembered(&memo, 8, "k".into(), tells_rewrites, clock, || true, slow), found, "{what}");
+            // asked again at the moment it came back: believed, not looked at again
+            assert_eq!(film_inputs_remembered(&memo, 8, "k".into(), tells_rewrites, clock, || true, slow), found, "{what}");
+            assert_eq!(looks.get(), 1, "{what}: a lookup that took two intervals is not expired when it arrives");
+            // and an interval after it came back it is asked again
+            now.set(now.get() + UNDECODABLE_RETRY);
+            film_inputs_remembered(&memo, 8, "k".into(), tells_rewrites, clock, || true, slow);
+            assert_eq!(looks.get(), 2, "{what}: an interval after it came back");
+        }
+    }
+
+    /// The interval a failure is believed for is a minute, said in seconds and not in the constant's own terms: just
+    /// inside it (to the nanosecond) the file is not read again, at it and after it is, and a failure from a moment ago is
+    /// believed (so a retry window of a second would not pass). The same at, below and above for what the stamp cannot vouch for.
+    #[test]
+    fn a_failure_is_believed_for_a_minute() {
+        let second = std::time::Duration::from_secs(1);
+        let t0 = std::time::Instant::now();
+        for (what, tells_rewrites, found) in [("a failure", true, corrupt()), ("an answer without a stamp", false, a_raw())] {
+            let memo = FilmMemo::default();
+            let looks = std::cell::Cell::new(0u32);
+            let ask =
+                |at: std::time::Instant| film_inputs_remembered(&memo, 8, "k".into(), tells_rewrites, || at, || true, counted(&looks, found.clone()));
+            ask(t0);
+            for believed in [t0, t0 + second, t0 + 30 * second, t0 + 60 * second - std::time::Duration::from_nanos(1)] {
+                ask(believed);
+                assert_eq!(looks.get(), 1, "{what}: believed at {:?}", believed.duration_since(t0));
+            }
+            ask(t0 + 60 * second);
+            assert_eq!(looks.get(), 2, "{what}: asked again at a minute");
+            ask(t0 + 60 * second + 61 * second);
+            assert_eq!(looks.get(), 3, "{what}: and after");
+        }
+        // an answer under a stamp that tells rewrites apart is not asked again at any time
+        let memo = FilmMemo::default();
+        let looks = std::cell::Cell::new(0u32);
+        for secs in [0u64, 59, 60, 61, 3600, 86_400 * 365] {
+            let at = t0 + std::time::Duration::from_secs(secs);
+            film_inputs_remembered(&memo, 8, "k".into(), true, || at, || true, counted(&looks, a_raw()));
+        }
+        assert_eq!(looks.get(), 1, "an answer under an exact stamp is good until the stamp changes");
+    }
+
+    /// The memo holds 4096 files and the 4097th empties it: said in files, not in the constant's own terms (at 4095 and
+    /// at 4096 every one is kept; the next one starts the memo again and is the only one kept). Cheap: no file is read.
+    #[test]
+    fn the_film_input_memo_holds_four_thousand_and_ninety_six_files() {
+        let memo = FilmMemo::default();
+        let t0 = std::time::Instant::now();
+        let ask = |i: usize| film_inputs_remembered(&memo, MAX_KNOWN_FILM_INPUTS, format!("file {i}"), true, || t0, || true, a_raw);
+        for i in 0..4095 {
+            ask(i);
+        }
+        assert_eq!(memo.len(), 4095, "below the cap, none is lost");
+        ask(4095);
+        assert_eq!(memo.len(), 4096, "at the cap, none is lost");
+        ask(4096);
+        assert_eq!(memo.len(), 1, "one past the cap: the memo starts again");
+        assert!(memo.holds("file 4096") && !memo.holds("file 0"));
+    }
+
+    /// A file replaced between the stat that made the key and the read is answered, and not remembered under the stamp it
+    /// had before, through the real lookup (the guard is the lookup's own `current`: R-B41). The window is made by the
+    /// lookup's seam: the file is rewritten (junk of another size) after it has been statted. A file left alone is
+    /// remembered (a control, so the test fails for a lookup that remembers nothing too).
+    #[test]
+    fn a_file_replaced_while_the_real_lookup_reads_it_is_not_remembered_under_the_stamp_it_had() {
+        let dir = lcc_testkit::TempDir::new("lc-files-film-replaced");
+        let path = dir.path().join("a.png");
+        let png = lcc_codecs::encode_png(&EncodeImage::new(8, 8, 3, Samples::U8(&[90u8; 8 * 8 * 3])), &EncodeMeta::default()).unwrap();
+        std::fs::write(&path, &png).unwrap();
+        let p = path.to_string_lossy().into_owned();
+        let options = LoadOptions::default();
+        let old_key = known_film_key(&p, file_stamp(&p).unwrap(), &options, 7);
+        let memo = FilmMemo::default();
+        let found = film_inputs_lookup_with(&memo, &p, options.clone(), 7, std::time::Instant::now, || std::fs::write(&path, [0u8; 64]).unwrap());
+        assert!(matches!(found, FilmLookup::Undecodable(_)), "the answer is for the file as it was read: {found:?}");
+        assert!(!memo.holds(&old_key), "and is not remembered under the stamp of the file it replaced");
+        assert_eq!(memo.len(), 0, "nor under any");
+        assert_eq!(memo.failures(), 0, "a failure that was not remembered is not counted");
+        // the control: the same lookup of a file nobody touches is remembered
+        std::fs::write(&path, &png).unwrap();
+        film_inputs_lookup_with(&memo, &p, options.clone(), 7, std::time::Instant::now, || {});
+        assert_eq!(memo.len(), 1, "a file left alone is remembered");
+    }
+
+    /// An answer is good until the file changes, and where the filesystem gives no modification time (or one before 1970)
+    /// "until the file changes" cannot be seen (R-B11): there the answer is believed for the interval only, then the file is
+    /// read again. Through the real lookup, with a clock of the test's: a rewrite at the same size, under another time
+    /// before 1970, is not seen inside the interval and is at it. A file with a time is the control: a rewrite put back
+    /// under the same time is not read again at any distance, a rewrite under another time is read at once.
+    #[test]
+    fn an_answer_under_a_stamp_without_a_time_is_asked_again_after_the_interval() {
+        let dir = lcc_testkit::TempDir::new("lc-files-film-stamp-blind");
+        let path = dir.path().join("a.png");
+        let png = lcc_codecs::encode_png(&EncodeImage::new(8, 8, 3, Samples::U8(&[90u8; 8 * 8 * 3])), &EncodeMeta::default()).unwrap();
+        let junk = vec![0u8; png.len()];
+        let p = path.to_string_lossy().into_owned();
+        let options = LoadOptions::default();
+        let day = std::time::Duration::from_secs(86_400);
+        let t0 = std::time::Instant::now();
+        let now = std::cell::Cell::new(t0);
+        let ask = |memo: &FilmMemo| film_inputs_lookup_with(memo, &p, options.clone(), 7, || now.get(), || {});
+
+        assert!(stamp_tells_rewrites(&(10, Some(0))), "a file at the epoch has a time");
+        assert!(!stamp_tells_rewrites(&(10, None)), "a file without one has not");
+
+        std::fs::write(&path, &png).unwrap();
+        if let Err(e) = set_mtime(&path, std::time::UNIX_EPOCH - day) {
+            lcc_testkit::skip!(System, "this filesystem keeps no time before 1970 ({e})");
+            return;
+        }
+        let blind = FilmMemo::default();
+        let first = file_stamp(&p).unwrap();
+        assert!(!stamp_tells_rewrites(&first), "a time before 1970 is no time: {first:?}");
+        assert_eq!(ask(&blind), FilmLookup::NotRaw);
+        // the same size, other contents, another time before 1970: the same stamp
+        std::fs::write(&path, &junk).unwrap();
+        set_mtime(&path, std::time::UNIX_EPOCH - 2 * day).unwrap();
+        assert_eq!(file_stamp(&p), Some(first), "the stamp cannot see the rewrite");
+        now.set(t0 + std::time::Duration::from_secs(59));
+        assert_eq!(ask(&blind), FilmLookup::NotRaw, "inside the interval the old answer stands");
+        now.set(t0 + std::time::Duration::from_secs(60));
+        assert!(matches!(ask(&blind), FilmLookup::Undecodable(_)), "at the interval the file is read again and found as it is");
+
+        // the control: a time is a stamp that sees a rewrite
+        std::fs::write(&path, &png).unwrap();
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        set_mtime(&path, at).unwrap();
+        let exact = FilmMemo::default();
+        now.set(t0);
+        assert!(stamp_tells_rewrites(&file_stamp(&p).unwrap()));
+        assert_eq!(ask(&exact), FilmLookup::NotRaw);
+        std::fs::write(&path, &junk).unwrap();
+        set_mtime(&path, at).unwrap();
+        now.set(t0 + 1000 * UNDECODABLE_RETRY);
+        assert_eq!(ask(&exact), FilmLookup::NotRaw, "the stamp is as it was, so is the answer, however long after");
+        set_mtime(&path, at + std::time::Duration::from_secs(1)).unwrap();
+        assert!(matches!(ask(&exact), FilmLookup::Undecodable(_)), "another time is another file, seen at once");
+    }
+
+    /// The three ways of having no film inputs are told apart through the real lookup (against a memo of this test's own: the
+    /// process's is shared with every other test that asks about a file, so nothing can be asserted of what it counts or
+    /// holds): a file that decodes and is not a raw is `NotRaw` (remembered for good), one that does not decode is
+    /// `Undecodable` (with the decoder's reason, counted once), a path with nothing to read is `Unread` (neither remembered
+    /// nor counted); `film_inputs_of`'s `None` is what `known` makes of each of the three, and only a failure is not settled.
     #[test]
     fn the_lookup_tells_not_a_raw_from_undecodable_from_unread() {
         let dir = lcc_testkit::TempDir::new("lc-files-film-three");
@@ -5622,16 +5839,30 @@ pub(crate) mod tests {
         std::fs::write(&plain, &png).unwrap();
         std::fs::write(&junk, [0u8; 64]).unwrap();
         let (plain, junk) = (plain.to_string_lossy().into_owned(), junk.to_string_lossy().into_owned());
-        let before = undecodable_films_remembered();
-        assert_eq!(film_inputs_lookup(&plain, options.clone()), FilmLookup::NotRaw);
-        let FilmLookup::Undecodable(why) = film_inputs_lookup(&junk, options.clone()) else { panic!("junk named like a raw does not decode") };
+        let none = dir.path().join("none.dng").to_string_lossy().into_owned();
+        let memo = FilmMemo::default();
+        // (a fixed key for the installed profiles: other tests install some at any moment, which would end the entry)
+        let ask = |p: &str| film_inputs_lookup_with(&memo, p, options.clone(), 7, std::time::Instant::now, || {});
+        assert_eq!(ask(&plain), FilmLookup::NotRaw);
+        assert_eq!(memo.failures(), 0, "a file that is not a raw is not a failure");
+        let FilmLookup::Undecodable(why) = ask(&junk) else { panic!("junk named like a raw does not decode") };
         assert!(!why.is_empty(), "the decoder's reason is kept");
-        assert_eq!(film_inputs_lookup(&dir.path().join("none.dng").to_string_lossy(), options.clone()), FilmLookup::Unread);
+        assert_eq!(memo.failures(), 1, "the failure was counted, and only it");
+        assert_eq!(ask(&none), FilmLookup::Unread);
+        assert_eq!(memo.failures(), 1, "a path with nothing to read is not a failure");
+        assert_eq!(memo.len(), 2, "the answer and the failure are remembered, the unread path is not");
+        assert_eq!(ask(&junk), FilmLookup::Undecodable(why), "asked again inside the interval: the same, from the memo");
+        assert_eq!(memo.failures(), 1, "a hit is not a new failure");
+        // what each of the three is to a caller that renders without the inputs, and to one that keeps what it made
+        let settled = [(a_raw(), true, true), (FilmLookup::NotRaw, false, true), (corrupt(), false, false), (FilmLookup::Unread, false, false)];
+        for (what, known, kept) in settled {
+            assert_eq!(what.known().is_some(), known, "{what:?}");
+            assert_eq!(what.is_settled(), kept, "{what:?}");
+        }
+        assert_eq!(a_raw().known(), Some((Some(1.5), Some([0.1, 0.2, 0.3]))));
         for p in [&plain, &junk] {
             assert_eq!(film_inputs_of(p, options.clone()), None);
         }
-        // (other tests count failures into the process's counter too: it moved at least by this file's)
-        assert!(undecodable_films_remembered() > before, "the failure was counted");
     }
 
     /// What the film-input memo is keyed by is the file's size and its modification time to the nanosecond: a rewrite at
@@ -5748,7 +5979,7 @@ pub(crate) mod tests {
             set_mtime(&path, t0 + std::time::Duration::from_secs(i as u64)).unwrap();
             let key = known_film_key(&p, file_stamp(&p).unwrap(), &options, crate::camera_profiles::cache_key());
             // (a file that does not decode: the look is what `film_inputs_of` makes of a file that is not a raw)
-            let found = film_inputs_remembered(&memo, cap, key.clone(), std::time::Instant::now(), || true, corrupt);
+            let found = film_inputs_remembered(&memo, cap, key.clone(), true, std::time::Instant::now, || true, corrupt);
             assert_eq!(found, corrupt(), "junk does not decode");
             if i == 0 {
                 first.clone_from(&key);
