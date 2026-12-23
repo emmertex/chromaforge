@@ -305,15 +305,11 @@ fn secret_name(p: &Value, method: &str, key: &str) -> Result<Option<String>, Str
     }
 }
 
-/// A host name as a call gives it: lower-case letters, digits, `-` and `.`.
+/// A host name as a call gives it, lower-cased: the one rule of manifests and settings
+/// ([`crate::permissions::host_name_ok`]).
 fn host_name(h: &str) -> Option<String> {
     let h = h.trim().to_ascii_lowercase();
-    let ok = !h.is_empty()
-        && h.len() <= 253
-        && h.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
-        && !h.starts_with('.')
-        && !h.ends_with('.');
-    ok.then_some(h)
+    crate::permissions::host_name_ok(&h).then_some(h)
 }
 
 /// A remote path: 1-[`MAX_REMOTE_PATH`] bytes, no NUL or line breaks.
