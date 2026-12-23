@@ -7,9 +7,9 @@ use crate::{Error, Result};
 use lcc_tflite as tflite;
 use lcc_tflite::mediapipe::{self, Detection, FacePart, Grid};
 
-pub const PEOPLE_FILE: &str = "selfie_multiclass_256x256.tflite";
+pub const PEOPLE_FILE: &str = tflite::models::PEOPLE.files[0].name;
 
-pub const FACE_FILE: &str = "face_landmarker.task";
+pub const FACE_FILE: &str = tflite::models::FACE.files[0].name;
 
 pub const FACE_THRESHOLD: f32 = 0.65;
 
@@ -257,7 +257,7 @@ pub struct FaceModel {
     far: Option<tflite::Model>,
 }
 
-pub const FAR_FILE: &str = "face_detection_full_range.tflite";
+pub const FAR_FILE: &str = tflite::models::FACE.files[1].name;
 
 pub const FAR_THRESHOLD: f32 = 0.5;
 
@@ -2141,5 +2141,12 @@ mod tests {
         assert!(is_surface("dining table") && !is_surface("boat"));
         let empty = Surfaces::from_scene(&Scene { width: 3, height: 3, probs: vec![f32::NAN; 5], instances: Vec::new() });
         assert_eq!(empty.at(0.5, 0.5), 0.0);
+    }
+
+    #[test]
+    fn the_loaders_read_the_files_the_downloader_fetches() {
+        let files = |m: &crate::models::ModelInfo| m.files.iter().chain(m.companions.iter().map(|c| &c.file)).map(|f| f.name).collect::<Vec<_>>();
+        assert_eq!(files(&crate::models::PEOPLE), [PEOPLE_FILE]);
+        assert_eq!(files(&crate::models::FACE), [FACE_FILE, FAR_FILE]);
     }
 }
