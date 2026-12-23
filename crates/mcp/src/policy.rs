@@ -12,6 +12,8 @@
 //!
 //! The policy is enforced in `tools/call` (not only in `tools/list`), so `run_command`,
 //! `command_run`, `command_batch` and the generated `cmd_*` tools cannot bypass it.
+//!
+//! [`ALWAYS_DENY`], and the import that takes an earlier one back, are refused whatever is configured.
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -19,6 +21,14 @@ use std::path::{Component, Path, PathBuf};
 use serde_json::Value;
 
 use crate::tools::COMMAND_TOOL_PREFIX;
+
+/// Command ids an agent never runs, also with nothing configured: they end an unfinished catalog import for good, by removing
+/// the photos it added (with whatever was done to them since) or by giving up that they can still be taken out. Whose decision
+/// that is, is not in doubt: a person's, in the app or on the command line.
+pub const ALWAYS_DENY: &[&str] = &[lcc_engine::lightroom_import::START_OVER, lcc_engine::lightroom_import::FORGET];
+
+/// Said of [`ALWAYS_DENY`] and of what does the same another way.
+const A_PERSONS: &str = "takes back or gives up an unfinished catalog import, which only a person decides: run it in the app or on the command line";
 
 /// Command ids refused under `<PREFIX>_MCP_SAFE=1`.
 pub const SAFE_DENY: &[&str] = &[
@@ -102,12 +112,13 @@ impl Policy {
         self.safe || !self.deny.is_empty() || !self.deny_tools.is_empty() || self.allow_tools.is_some() || self.export_root.is_some()
     }
 
-    /// True when `id` matches an entry of the deny list (`a.b` exactly, or `a.*` by prefix).
+    /// True when `id` is one of [`ALWAYS_DENY`] or matches an entry of the deny list (`a.b` exactly, or `a.*` by prefix).
     pub fn command_denied(&self, id: &str) -> bool {
-        self.deny.iter().any(|d| match d.strip_suffix(".*") {
-            Some(prefix) => id == prefix || id.starts_with(&format!("{prefix}.")),
-            None => d == id,
-        })
+        ALWAYS_DENY.contains(&id)
+            || self.deny.iter().any(|d| match d.strip_suffix(".*") {
+                Some(prefix) => id == prefix || id.starts_with(&format!("{prefix}.")),
+                None => d == id,
+            })
     }
 
     /// Whether a tool may appear in `tools/list` and be called.
@@ -128,23 +139,21 @@ impl Policy {
         // `tools.rs` maps `cmd_a_b` back to the command `a.b` (ids never contain `_`), so the match is exact.
         if let Some(rest) = name.strip_prefix(COMMAND_TOOL_PREFIX) {
             let id = rest.replace('_', ".");
-            if self.command_denied(&id) {
-                return Err(format!("tool `{name}` runs command `{id}`, which is denied by policy"));
-            }
+            self.deny_check(&id).map_err(|why| format!("tool `{name}`: {why}"))?;
         }
         Ok(())
     }
 
     /// Keep only the tools the policy allows.
     pub fn filter_tools(&self, tools: Vec<Value>) -> Vec<Value> {
-        if !self.is_active() {
-            return tools;
-        }
         tools.into_iter().filter(|t| t.get("name").and_then(Value::as_str).is_some_and(|n| self.tool_allowed(n).is_ok())).collect()
     }
 
     /// Refuse `id` when the deny list names it.
     fn deny_check(&self, id: &str) -> Result<(), String> {
+        if ALWAYS_DENY.contains(&id) {
+            return Err(format!("command `{id}` {A_PERSONS}"));
+        }
         if self.command_denied(id) { Err(format!("command `{id}` is denied by policy")) } else { Ok(()) }
     }
 
@@ -152,9 +161,6 @@ impl Policy {
     /// rewrite `args` (safe mode pins `addToPhotos` to `false` on every export route, so a preset
     /// cannot switch it on); the caller must run the tool with the rewritten arguments.
     pub fn check_call(&self, name: &str, args: &mut Value) -> Result<(), String> {
-        if !self.is_active() {
-            return Ok(());
-        }
         self.tool_allowed(name)?;
         match name {
             "command_run" => self.check_slot(args, "id", "params"),
@@ -179,7 +185,7 @@ impl Policy {
     fn check_slot(&self, holder: &mut Value, id_key: &str, params_key: &str) -> Result<(), String> {
         let Some(id) = holder.get(id_key).and_then(Value::as_str).map(str::to_string) else { return Ok(()) };
         self.deny_check(&id)?;
-        if !matches!(id.as_str(), "library.import" | "app.export") {
+        if !matches!(id.as_str(), "library.import" | "app.export" | lcc_engine::lightroom_import::IMPORT) {
             return Ok(());
         }
         let Some(obj) = holder.as_object_mut() else { return Ok(()) };
@@ -190,6 +196,9 @@ impl Policy {
     fn check_route(&self, id: &str, params: &mut Value) -> Result<(), String> {
         self.deny_check(id)?;
         match id {
+            lcc_engine::lightroom_import::IMPORT if params.get("onInterrupted").and_then(Value::as_str) == Some("startOver") => {
+                Err(format!("`onInterrupted: startOver` {A_PERSONS}"))
+            }
             "library.import" if self.safe => self.check_import(params),
             "app.export" if self.safe || self.export_root.is_some() => self.check_export(params),
             _ => Ok(()),
@@ -385,6 +394,43 @@ mod tests {
             assert_eq!(from_vars(&[("MCP_ALLOW_TOOLS", value)]).allow_tools, None, "{value:?}");
         }
         assert!(!from_vars(&[]).is_active(), "nothing set: the policy is inert");
+    }
+
+    #[test]
+    fn taking_an_import_back_is_refused_on_every_route_whatever_is_configured() {
+        let import = lcc_engine::lightroom_import::IMPORT;
+        for p in [Policy::permissive(), safe(), from_vars(&[("MCP_ALLOW_TOOLS", "command_run,run_command,command_batch")])] {
+            for (id, params, refused) in [
+                ("library.startOverImport", json!({"import": "x", "confirmDiscard": true}), true),
+                ("library.forgetImport", json!({}), true),
+                (import, json!({"path": "a", "onInterrupted": "startOver"}), true),
+                (import, json!({"path": "a", "onInterrupted": "continue"}), false),
+                (import, json!({"path": "a", "onInterrupted": "ask"}), false),
+                (import, json!({"path": "a", "onInterrupted": 1}), false),
+                (import, json!({"path": "a"}), false),
+                (import, Value::Null, false),
+            ] {
+                let steps = json!({"steps": [{"id": "library.state"}, {"id": id, "params": params}]});
+                for (tool, args) in [
+                    ("command_run", json!({"id": id, "params": params})),
+                    ("run_command", json!({"command": id, "params": params})),
+                    ("command_batch", steps),
+                    (&*format!("cmd_{}", id.replace('.', "_")), params.clone()),
+                ] {
+                    if tool.starts_with("cmd_") && p.allow_tools.is_some() {
+                        continue;
+                    }
+                    let r = call(&p, tool, args);
+                    assert_eq!(r.is_err(), refused, "{tool} {id} {params}: {r:?}");
+                    assert!(r.err().is_none_or(|e| e.contains("only a person decides")), "{tool} {id}");
+                }
+            }
+            assert!(p.command_denied("library.forgetImport") && !p.command_denied(import));
+        }
+        let named = |n: &str| json!({"name": n});
+        let listed =
+            Policy::permissive().filter_tools(vec![named("cmd_library_startOverImport"), named("cmd_library_forgetImport"), named("import")]);
+        assert_eq!(listed, [named("import")], "they are not listed either");
     }
 
     #[test]

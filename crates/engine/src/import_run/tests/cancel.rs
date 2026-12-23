@@ -49,6 +49,40 @@ fn cancel_in_each_phase_keeps_what_landed_and_a_continue_goes_on_to_the_same_lib
 }
 
 #[test]
+fn a_driven_run_stops_between_two_turns_when_it_is_told_to() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let src = Src::masters(10, 0);
+    let (_dir, mut s) = library("stop", &src, &Before::default());
+    let before = s.catalog.len();
+    let mut run = s.begin_import(begin_source(false), RunOptions::default()).unwrap();
+    run.set_chunk_rows(4);
+    let (stop, mut told) = (AtomicBool::new(false), 0);
+    let ended = run
+        .drive_until(&mut s, TurnHost::Frame, &mut Synth::new(src.clone()), &stop, &mut |_| {
+            told += 1;
+            stop.store(true, Ordering::Relaxed);
+        })
+        .unwrap();
+    drop(run);
+    assert_eq!((ended.end, ended.status, told), (End::Cancelled, StatusWritten::Written, 1));
+    assert_eq!(s.catalog.len(), before + 4, "what landed stays");
+
+    // taking it back is stopped the same way (here once a turn has landed), and says what it did
+    let (stop, mut told) = (AtomicBool::new(false), Vec::new());
+    let mut run = s.begin_start_over(ended.import, true).unwrap();
+    let over = run
+        .drive_until(&mut s, TurnHost::Frame, &stop, &mut |counts| {
+            told.push(counts.clone());
+            stop.store(counts.turns > 0, Ordering::Relaxed);
+        })
+        .unwrap();
+    drop(run);
+    assert_eq!((over.end, over.counts.turns, told.last()), (End::Cancelled, 1, Some(&over.counts)));
+    let over = s.continue_start_over(ended.import).unwrap().drive_until(&mut s, TurnHost::Frame, &AtomicBool::new(false), &mut |_| {}).unwrap();
+    assert_eq!((over.end, s.catalog.len()), (End::Complete, before));
+}
+
+#[test]
 fn cancel_before_the_first_chunk_writes_nothing_and_cancel_while_waiting_ends_it_at_once() {
     let src = Src::masters(5, 0);
     let (_dir, mut s) = library("cancel-first", &src, &Before::default());

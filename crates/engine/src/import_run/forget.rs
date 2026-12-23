@@ -40,7 +40,8 @@ pub enum ForgetRefusal {
 }
 
 /// What a start over that failed had done, by its cursor: a photo behind the cursor of a phase was passed by that phase.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StartOverLeft {
     /// Added photos behind the cursor of `RemovePhotos` that are not in the library.
     pub photos_removed: u64,
@@ -130,7 +131,7 @@ impl Session {
 
     fn forget_held(&mut self, guard: &crate::import_turn::ImportRun, host: TurnHost, import: ImportId) -> ForgetOutcome {
         let left = self.start_over_left(import);
-        let file = self.write_import_exceptions(import);
+        let file = self.write_import_exceptions(import, &[]);
         if let FileOutcome::Failed(kind) = file {
             return ForgetOutcome::ExceptionsFailed(kind);
         }

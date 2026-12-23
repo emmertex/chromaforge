@@ -21,6 +21,7 @@ use crate::lightroom_sqlite::wal_checksum;
 use crate::lightroom_sqlite::{Database, Value as SqlValue};
 #[cfg(test)]
 use lcc_catalog::Flag;
+use lcc_catalog::imports::{Packed, STAMP_HEAD_MAX, STAMP_WAL_HEAD_MAX, SourceStamp, WalStamp};
 use lcc_catalog::{Album, Op, Photo, PhotoId, Source};
 use lcc_geom::{Affine, Orientation, Point, Rect};
 use serde::{Deserialize, Serialize};
@@ -1392,6 +1393,16 @@ impl SourceGuard {
         self.wal.as_ref().map(|file| file.initial.stamp.len)
     }
 
+    /// What the catalog looks like, for an import that goes on later to tell whether it is still the same.
+    fn stamp(&self) -> SourceStamp {
+        let head = |file: &GuardedFile, max: usize| Packed(file.initial.prefix.iter().copied().take(max).collect());
+        SourceStamp {
+            len: self.main_len(),
+            head: head(&self.main, STAMP_HEAD_MAX),
+            wal: self.wal.as_ref().map(|file| WalStamp { len: file.initial.stamp.len, head: head(file, STAMP_WAL_HEAD_MAX) }),
+        }
+    }
+
     pub(crate) fn verify(&self) -> Result<(), String> {
         self.main.verify()?;
         match (&self.wal, optional_path_stamp(&self.wal_path)?) {
@@ -1474,6 +1485,13 @@ pub fn read(path: &Path) -> Result<CatalogImport, String> {
     read_with_progress(path, &cancel, &total, &done)
 }
 
+/// [`SourceStamp`] of the Lightroom catalog at `path` as it is now, without reading it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn source_stamp(path: &Path) -> Result<SourceStamp, String> {
+    let (main, wal_path, wal) = open_files(path)?;
+    Ok(SourceGuard::capture(path, &main, &wal_path, wal.as_ref())?.stamp())
+}
+
 /// Read a Lightroom Classic catalog for import, counting the tables read in `total` / `done` and
 /// stopping when `cancel` is set. Images whose catalog records are incomplete are left out and
 /// listed in [`CatalogImport::skipped`] instead of failing the read.
@@ -1482,6 +1500,16 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
     if crate::capture_one_catalog::is_capture_one(path) {
         return crate::capture_one_catalog::read_with_progress(path, cancel, total, done);
     }
+    read_stamped(path, cancel, total, done).map(|(data, _)| data)
+}
+
+/// [`read_with_progress`] of a Lightroom catalog, with what it looked like all the while it was read.
+pub(crate) fn read_stamped(
+    path: &Path,
+    cancel: &AtomicBool,
+    total: &AtomicUsize,
+    done: &AtomicUsize,
+) -> Result<(CatalogImport, SourceStamp), String> {
     // 14 catalog tables plus one validation stage; ImportJob adds one unit per original path.
     total.store(15, Ordering::Relaxed);
     done.store(0, Ordering::Relaxed);
@@ -1494,17 +1522,17 @@ pub fn read_with_progress(path: &Path, cancel: &AtomicBool, total: &AtomicUsize,
         |_| if cancel.load(Ordering::Relaxed) { lcc_diag::Outcome::Cancelled } else { lcc_diag::Outcome::Failed },
         |span| {
             let (reader, source_guard) = open_catalog(path, cancel)?;
+            // (the read fails if the files change under it, so the stamp taken before is the one of what was read)
+            let stamp = source_guard.stamp();
             let read = read_lightroom(path, reader, source_guard, cancel, done)?;
             span.note("photos", lcc_diag::Val::U64(read.photos.len() as u64));
-            Ok(read)
+            Ok((read, stamp))
         },
     )
 }
 
-/// Open a catalog's SQLite file (and its committed `-wal` pages) read-only, with a guard that tells
-/// whether either file changed while it was read.
-pub(crate) fn open_catalog(path: &Path, cancel: &AtomicBool) -> Result<(Reader, SourceGuard), String> {
-    ensure_read_active(cancel)?;
+/// A catalog's SQLite file, the path of its write-ahead log, and that file if there is one, open for reading.
+fn open_files(path: &Path) -> Result<(File, PathBuf, Option<File>), String> {
     let wal_path = PathBuf::from(format!("{}-wal", path.display()));
     // (a FIFO or a device named for the catalog is not opened, which would block; a link to a catalog is followed)
     let open = |p: &Path| lcc_readcap::open_read(p, lcc_readcap::Follow::Links).map(|(file, _)| file);
@@ -1514,6 +1542,14 @@ pub(crate) fn open_catalog(path: &Path, cancel: &AtomicBool) -> Result<(Reader, 
         Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("{}: {e}", wal_path.display())),
     };
+    Ok((main_file, wal_path, wal_file))
+}
+
+/// Open a catalog's SQLite file (and its committed `-wal` pages) read-only, with a guard that tells
+/// whether either file changed while it was read.
+pub(crate) fn open_catalog(path: &Path, cancel: &AtomicBool) -> Result<(Reader, SourceGuard), String> {
+    ensure_read_active(cancel)?;
+    let (main_file, wal_path, wal_file) = open_files(path)?;
     let source_guard = SourceGuard::capture(path, &main_file, &wal_path, wal_file.as_ref())?;
     let main_len = source_guard.main_len();
     let wal_file = match (wal_file, source_guard.wal_len()) {

@@ -2152,7 +2152,8 @@ impl LccApp {
     /// button drops it. Every other error is its message.
     fn ask_about(&mut self, id: &str, again: Option<Value>, e: CommandError) -> Result<Value, String> {
         if e.kind == ErrorKind::NeedsConfirmation
-            && let Some(review) = e.data.clone().and_then(|d| serde_json::from_value(d).ok())
+            && let Some(lcc_engine::import_question::Question::Print(review)) =
+                e.data.as_ref().and_then(lcc_engine::import_question::Question::from_wire)
             && let Some(mut params) = again.clone()
         {
             self.pin_photos(id, &mut params);
@@ -2230,6 +2231,12 @@ impl LccApp {
                 slideshow_ui::job_command(self, id, &params)
             }
             "app.timelapse" => timelapse_ui::job_command(self, id, &params),
+            // (what it asks keeps its figures, as theirs do)
+            "library.inspectLightroom" | "library.importLightroom" => {
+                // the app's own context: a fresh one's repaints reach no window and its clock starts at zero
+                let ctx = self.tasks.repaint.clone().unwrap_or_default();
+                Some(lightroom_import::command(self, id, &params, &ctx))
+            }
             "webui.export" | "webui.upload" | "webui.shareImmich" => web_module::job_command(self, id, &params),
             _ => print_ui::job_command(self, id, &params),
         };

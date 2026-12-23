@@ -1,0 +1,711 @@
+//! The commands through [`Session::execute`], on real (synthetic) catalogs and libraries in folders.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+use lcc_catalog::fault::{self, Action};
+use lcc_catalog::imports::{FailKind, ImportId};
+use lcc_catalog::{Op, PhotoId, Source};
+use serde_json::{Value, json};
+
+use super::test_support::leave_unfinished;
+use super::*;
+use crate::EngineError;
+use crate::import_question::{ImportQuestion, Question, StoppedHow, UnfinishedState};
+use crate::lightroom_fixture::{self as fixture, Field, Table, text};
+
+struct Lib {
+    root: lcc_testkit::TempDir,
+    s: Session,
+}
+
+fn session() -> Session {
+    Session::new().with_fs()
+}
+
+fn open(root: &Path) -> Session {
+    let mut s = session();
+    s.open_library(root.join("lib"), false).unwrap();
+    s
+}
+
+fn lib(tag: &str) -> Lib {
+    let root = lcc_testkit::TempDir::new(&format!("lcc-lrimport-{tag}"));
+    let s = open(&root);
+    Lib { root, s }
+}
+
+/// A catalog of `n` photos (Photos/1.ARW …, of which the first is there), the first in a collection "Trip" that is in a set.
+fn catalog(root: &Path, name: &str, n: i64) -> PathBuf {
+    catalog_with(root, name, n, |_| {})
+}
+
+fn catalog_with(root: &Path, name: &str, n: i64, more: impl FnOnce(&mut Vec<Table>)) -> PathBuf {
+    let originals = root.join(format!("originals-{name}"));
+    std::fs::create_dir_all(originals.join("Photos")).unwrap();
+    std::fs::write(originals.join("Photos/1.ARW"), b"one").unwrap();
+    let mut tables = fixture::one_photo(&originals, "s = { Exposure2012 = 0.5 }");
+    tables[2].rows.clear();
+    tables[3].rows.clear();
+    for i in 1..=n {
+        let file = format!("{i}.ARW");
+        tables[2].rows.push(vec![
+            Field::Integer(i),
+            Field::Text(format!("file-{i}")),
+            Field::Text(i.to_string()),
+            text("ARW"),
+            Field::Integer(1),
+            Field::Text(file),
+        ]);
+        tables[3].rows.push(vec![
+            Field::Integer(i),
+            Field::Text(format!("{name}-image-{i}")),
+            text("RAW"),
+            Field::Integer(10),
+            Field::Integer(20),
+            Field::Null,
+            Field::Integer(0),
+            Field::Integer(3),
+            Field::Integer(i),
+            Field::Real(814_504_925.0),
+        ]);
+    }
+    tables.push(Table {
+        name: "AgLibraryCollection",
+        columns: "id_local INTEGER PRIMARY KEY, creationId, name, parent",
+        rows: vec![
+            vec![Field::Integer(1), text("com.adobe.ag.library.group"), text("Set"), Field::Null],
+            vec![Field::Integer(2), text("com.adobe.ag.library.collection"), text("Trip"), Field::Integer(1)],
+        ],
+    });
+    tables.push(Table {
+        name: "AgLibraryCollectionImage",
+        columns: "id_local INTEGER PRIMARY KEY, collection, image",
+        rows: vec![vec![Field::Integer(1), Field::Integer(2), Field::Integer(1)]],
+    });
+    more(&mut tables);
+    let path = root.join(format!("{name}.lrcat"));
+    fixture::write(&path, &tables);
+    path
+}
+
+/// The same catalog, looking different: a value in its header that nothing reads.
+fn touch(path: &Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    bytes[60] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn with(path: &Path, more: Value) -> Value {
+    let mut p = json!({"path": path.to_string_lossy()});
+    p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    p
+}
+
+fn import(s: &mut Session, path: &Path, more: Value) -> Result<Value> {
+    s.execute(IMPORT, &with(path, more))
+}
+
+#[track_caller]
+fn question(r: Result<Value>) -> ImportQuestion {
+    match r {
+        Err(EngineError::NeedsConfirmation { question: Question::Import(q), .. }) => *q,
+        r => panic!("no question: {r:?}"),
+    }
+}
+
+#[track_caller]
+fn stopped(r: Result<Value>) -> (StoppedHow, Value, String) {
+    match r {
+        Err(EngineError::ImportStopped { how, report, msg }) => (how, *report, msg),
+        r => panic!("not stopped: {r:?}"),
+    }
+}
+
+fn id_of(report: &Value) -> ImportId {
+    serde_json::from_value(report["import"].clone()).unwrap()
+}
+
+fn name(p: &lcc_catalog::Photo) -> String {
+    match &p.source {
+        Source::File { path } => path.rsplit(['/', '\\']).next().unwrap().to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The catalogs' photos that are in the library, by file name.
+fn paths(s: &Session) -> Vec<String> {
+    let mut all: Vec<String> = s.catalog.photos().filter(|p| !p.deleted).map(|p| name(p)).filter(|n| n.ends_with(".ARW")).collect();
+    all.sort();
+    all
+}
+
+fn journal(s: &Session) -> usize {
+    s.catalog.imports().len()
+}
+
+// ---- what a call may say
+
+#[test]
+fn a_call_is_read_strictly() {
+    let ok = Request::parse(&json!({"path": "a", "updateExisting": null, "skipRecord": {"phase": "copies", "sourceId": -4}})).unwrap();
+    assert_eq!((ok.update_existing, ok.skip_record, ok.on_interrupted), (None, Some((Phase::Copies, -4)), OnInterrupted::Ask));
+    let all = json!({"path": "a", "updateExisting": false, "onInterrupted": "startOver", "onRejected": "skip", "confirmImport": true});
+    let all = Request::parse(&all).unwrap();
+    assert_eq!((all.update_existing, all.skip_rejected, all.confirm_import, all.confirm_discard), (Some(false), true, true, false));
+    for (bad, names) in [
+        (json!({}), "path"),
+        (json!({"path": ""}), "path"),
+        (json!({"path": 3}), "path"),
+        (json!({"path": "a", "updateExisting": "yes"}), "updateExisting"),
+        (json!({"path": "a", "onInterrupted": "Continue"}), "onInterrupted"),
+        (json!({"path": "a", "onInterrupted": true}), "onInterrupted"),
+        (json!({"path": "a", "onRejected": "ask"}), "onRejected"),
+        (json!({"path": "a", "confirmImport": 1}), "confirmImport"),
+        (json!({"path": "a", "confirmDiscard": "true"}), "confirmDiscard"),
+        (json!({"path": "a", "skipRecord": 3}), "skipRecord"),
+        (json!({"path": "a", "skipRecord": {"phase": "masters"}}), "skipRecord"),
+        (json!({"path": "a", "skipRecord": {"phase": "masters", "sourceId": 1.5}}), "skipRecord"),
+        (json!({"path": "a", "skipRecord": {"phase": "removePhotos", "sourceId": 1}}), "skipRecord"),
+        (json!({"path": "a", "skipRecord": {"phase": "photos", "sourceId": 1}}), "skipRecord"),
+    ] {
+        match Request::parse(&bad) {
+            Err(EngineError::BadParams { cmd, msg }) => assert!(cmd == IMPORT && msg.contains(names), "{bad}: {msg}"),
+            r => panic!("{bad}: {r:?}"),
+        }
+    }
+    let mut l = lib("ids");
+    for cmd in [START_OVER, FORGET] {
+        for bad in [json!({}), json!({"import": 5}), json!({"import": "ab"}), json!({"import": "z".repeat(32)}), json!({"import": "0".repeat(32)})] {
+            assert!(matches!(l.s.execute(cmd, &bad), Err(EngineError::BadParams { .. })), "{cmd} {bad}");
+        }
+    }
+    let bad = json!({"import": "0".repeat(32), "confirmDiscard": 1});
+    assert!(l.s.execute(START_OVER, &bad).unwrap_err().to_string().contains("confirmDiscard"));
+}
+
+// ---- an import
+
+#[test]
+fn a_catalog_is_imported_and_said_so() {
+    let mut l = lib("whole");
+    let lr = catalog(&l.root, "a", 3);
+    let r = import(&mut l.s, &lr, json!({})).unwrap();
+    assert_eq!(paths(&l.s), ["1.ARW", "2.ARW", "3.ARW"]);
+    let first = l.s.catalog.photos().next().unwrap().id.0;
+    for (key, want) in [
+        ("status", json!("complete")),
+        ("added", json!(3)),
+        ("updated", json!(0)),
+        ("unchanged", json!(0)),
+        ("skipped", json!(0)),
+        ("albums", json!(1)),
+        ("albumFolders", json!(1)),
+        ("smartAlbums", json!(0)),
+        ("stacks", json!(0)),
+        ("firstPhoto", json!(first)),
+        ("missingCount", json!(2)),
+        ("originalsToRead", json!(3)),
+        ("recorded", json!(true)),
+        ("settingsWarnings", json!([])),
+        ("settingsWarningsMore", json!(0)),
+        ("source", json!(lr.to_string_lossy())),
+    ] {
+        assert_eq!(r[key], want, "{key}: {r}");
+    }
+    assert!(r.get("failure").is_none() && r.get("rejected").is_none(), "{r}");
+    let file = PathBuf::from(r["exceptionsFile"].as_str().unwrap());
+    assert!(file.starts_with(l.root.join("lib")) && file.is_file(), "{file:?}");
+    assert!(!l.root.join("lib/Interop/lightroom-index.json").exists(), "the older importer's index is not written");
+    assert!(l.s.activity.list().is_empty(), "its row is gone");
+    assert!(l.s.undo.is_empty(), "it is no undo step");
+
+    // again: nothing is new, and each photo is said to be as it was
+    let again = import(&mut l.s, &lr, json!({})).unwrap();
+    assert_eq!(
+        (&again["added"], &again["updated"], &again["unchanged"], &again["firstPhoto"]),
+        (&json!(0), &json!(0), &json!(3), &Value::Null),
+        "{again}"
+    );
+    // after the library was opened again, from what is stored
+    drop(l.s);
+    let mut s = open(&l.root);
+    assert_eq!((paths(&s).len(), journal(&s), s.unfinished_imports().len()), (3, 2, 0));
+    let third = import(&mut s, &lr, json!({})).unwrap();
+    assert_eq!(third["unchanged"], json!(3), "{third}");
+}
+
+#[test]
+fn what_could_not_be_read_is_in_the_result_and_what_is_wrong_with_the_catalog_heads_the_exceptions_file() {
+    let mut l = lib("warnings");
+    let lr = l.root.join("a.lrcat");
+    let mut tables = fixture::one_photo(&l.root, "s = { }");
+    // (a row of settings that is of no image)
+    tables[4].rows.push(vec![Field::Integer(2), Field::Null, text("s = { Exposure2012 = 1 }")]);
+    let packet = lcc_meta::write_xmp(&lcc_meta::Metadata::default(), Some(r#"{"light": "bright", "effects": {"clarity": 40}}"#));
+    tables.push(Table {
+        name: "Adobe_AdditionalMetadata",
+        columns: "id_local INTEGER PRIMARY KEY, image, xmp",
+        rows: vec![vec![Field::Integer(1), Field::Integer(1), text(&packet)]],
+    });
+    fixture::write(&lr, &tables);
+    let r = import(&mut l.s, &lr, json!({})).unwrap();
+    let warnings = r["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("Adobe_imageDevelopSettings: 1 record skipped")), "{r}");
+    assert_eq!((r["settingsWarnings"].as_array().unwrap().len(), &r["settingsWarnings"][0]["photo"]), (1, &r["firstPhoto"]), "{r}");
+    let file = std::fs::read_to_string(r["exceptionsFile"].as_str().unwrap()).unwrap();
+    let lines: Vec<Value> = file.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let head: Vec<Value> = warnings.iter().map(|w| json!({"type": "warning", "text": w})).collect();
+    assert_eq!(lines[..head.len()], head[..], "{file}");
+    assert!(lines.len() > head.len() && lines[head.len()..].iter().all(|l| l["type"] != "warning"), "{file}");
+}
+
+#[test]
+fn how_far_it_is_counts_the_images_gone_past_also_when_it_goes_on() {
+    let mut l = lib("passed");
+    let lr = catalog(&l.root, "a", 5);
+    let prepare = |s: &Session| {
+        let (total, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        super::run::Preparation::of(s, &lr).run(&AtomicBool::new(false), &total, &done).unwrap()
+    };
+    let mut seen = Vec::new();
+    for (go_on, stop_after) in [(false, 1), (true, usize::MAX)] {
+        let mut p = prepare(&l.s);
+        let options = crate::import_run::RunOptions::default();
+        let source = lr.to_string_lossy().into_owned();
+        let mut run = if go_on {
+            let id = l.s.unfinished_imports()[0].import;
+            let again = crate::import_run::ContinueSource { stamp: p.stamp, update_existing: false, confirmed_source_changed: false };
+            l.s.continue_import(id, again, options).unwrap()
+        } else {
+            let begin = crate::import_run::BeginSource { source, stamp: p.stamp, update_existing: false, started: p.started };
+            l.s.begin_import(begin, options).unwrap()
+        };
+        run.set_chunk_rows(2);
+        let (passed, stop) = (p.stream.passed(), AtomicBool::new(false));
+        let mut steps = 0;
+        let each = &mut |_: &crate::import_run::Progress| {
+            seen.push(passed.load(std::sync::atomic::Ordering::Relaxed));
+            steps += 1;
+            stop.store(steps >= stop_after, std::sync::atomic::Ordering::Relaxed);
+        };
+        run.drive_until(&mut l.s, crate::import_turn::TurnHost::Frame, &mut p.stream, &stop, each).unwrap();
+    }
+    // (the first step of the one that goes on asks for nothing yet)
+    let (first, on) = seen.split_at(2);
+    assert_eq!((first, &on[..2]), (&[2, 0][..], &[4, 5][..]), "two, then from there: {seen:?}");
+    assert!(on.iter().all(|n| *n <= 5) && on.is_sorted(), "{seen:?}");
+}
+
+#[test]
+fn a_catalog_that_cannot_be_read_is_an_ordinary_error_and_leaves_no_record() {
+    let mut l = lib("unread");
+    let other = l.root.join("text.lrcat");
+    std::fs::write(&other, "no catalog").unwrap();
+    for path in [l.root.join("none.lrcat"), other] {
+        let e = import(&mut l.s, &path, json!({})).unwrap_err();
+        assert!(matches!(e, EngineError::BadParams { .. }), "{e:?}");
+        assert_eq!(journal(&l.s), 0);
+    }
+    // with `startOver` the earlier one is still there
+    let lr = catalog(&l.root, "a", 2);
+    leave_unfinished(&mut l.s, &lr, false).unwrap();
+    std::fs::write(&lr, "no catalog").unwrap();
+    import(&mut l.s, &lr, json!({"onInterrupted": "startOver", "confirmDiscard": true})).unwrap_err();
+    assert_eq!(l.s.unfinished_imports().len(), 1, "nothing was taken back for a catalog that can't be read");
+}
+
+#[test]
+fn an_import_in_an_action_and_after_an_edit_in_progress_lands() {
+    let mut l = lib("nested");
+    let lr = catalog(&l.root, "a", 2);
+    let steps = json!([{"command": IMPORT, "params": {"path": lr.to_string_lossy()}}]);
+    l.s.execute("actions.save", &json!({"action": {"name": "Bring in", "steps": steps, "perPhoto": false}})).unwrap();
+    l.s.execute("actions.play", &json!({"name": "Bring in"})).unwrap();
+    assert_eq!(paths(&l.s).len(), 2);
+
+    let id = l.s.catalog.photos().next().unwrap().id;
+    l.s.selection = crate::Selection::single(id);
+    l.s.begin_interaction("Exposure").unwrap();
+    let mut d = (*l.s.develop_of(id).unwrap()).clone();
+    d.light.exposure = 2.0;
+    l.s.set_develop_silent(id, d.clone(), "Exposure").unwrap();
+    let b = catalog(&l.root, "b", 1);
+    import(&mut l.s, &b, json!({})).unwrap();
+    assert!(l.s.interaction.is_none());
+    assert_eq!(l.s.develop_of(id).unwrap().light.exposure, 2.0, "the edit is kept");
+    assert_eq!(paths(&l.s).len(), 3);
+}
+
+#[test]
+fn a_cancelled_preparation_is_no_import() {
+    let mut l = lib("cancel");
+    let lr = catalog(&l.root, "a", 2);
+    let run = |cancel: bool| {
+        let (total, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        super::run::Preparation::of(&l.s, &lr).run(&AtomicBool::new(cancel), &total, &done)
+    };
+    assert!(matches!(run(true).err(), Some(EngineError::Cancelled(_))));
+    assert!(run(false).is_ok());
+    assert_eq!(journal(&l.s), 0);
+    let _ = import(&mut l.s, &lr, json!({})).unwrap();
+}
+
+// ---- what it asks
+
+#[test]
+fn an_updating_import_asks_and_the_answer_goes_on() {
+    let mut l = lib("update");
+    let lr = catalog(&l.root, "a", 3);
+    import(&mut l.s, &lr, json!({})).unwrap();
+    let id = l.s.catalog.photos().next().unwrap().id;
+    l.s.commit("Rate", Op::SetRating { id, rating: 1 }).unwrap();
+    let ImportQuestion::Import { update_existing, source_photos, library_photos, space, source } =
+        question(import(&mut l.s, &lr, json!({"updateExisting": true})))
+    else {
+        panic!("another question")
+    };
+    assert_eq!((update_existing, source_photos, library_photos, space.short), (true, 3, 3, false));
+    assert_eq!(space.needed_bytes, 3 * 10 * 1024);
+    assert_eq!(source, lr.to_string_lossy());
+    assert_eq!(journal(&l.s), 1, "nothing ran");
+    l.s.xmp.auto_write = true;
+    let r = import(&mut l.s, &lr, json!({"updateExisting": true, "confirmImport": true})).unwrap();
+    assert!(!l.root.join("originals-a/Photos/1.xmp").exists(), "nothing is written beside the originals");
+    assert_eq!((l.s.catalog.photo(id).unwrap().rating, &r["updated"], &r["unchanged"]), (3, &json!(1), &json!(2)), "{r}");
+    assert_eq!(r["firstPhoto"], json!(id.0));
+}
+
+#[test]
+fn an_unfinished_import_is_listed_continued_and_done() {
+    let mut l = lib("continue");
+    let lr = catalog(&l.root, "a", 3);
+    let id = leave_unfinished(&mut l.s, &lr, false).unwrap();
+    let ImportQuestion::Unfinished { source, imports } = question(import(&mut l.s, &lr, json!({}))) else { panic!("another question") };
+    assert_eq!((source, imports.len()), (lr.to_string_lossy().into_owned(), 1));
+    assert_eq!(
+        (imports[0].import, imports[0].kind, imports[0].state, imports[0].failure),
+        (id, ImportKind::Import, UnfinishedState::Interrupted, None)
+    );
+    // it goes on as it began
+    let e = import(&mut l.s, &lr, json!({"onInterrupted": "continue", "updateExisting": true})).unwrap_err();
+    assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg.contains("goes on as it began")), "{e:?}");
+    for same in [json!({"onInterrupted": "continue"}), json!({"onInterrupted": "continue", "updateExisting": false})] {
+        let r = import(&mut l.s, &lr, same).unwrap();
+        assert_eq!(paths(&l.s).len(), 3, "{r}");
+        // (the second call finds nothing unfinished and is a new import)
+        assert_eq!(id_of(&r) == id, r["added"] == json!(3), "{r}");
+    }
+    assert_eq!(l.s.unfinished_imports().len(), 0);
+}
+
+#[test]
+fn a_continued_update_does_not_ask_what_was_answered() {
+    let mut l = lib("continue-update");
+    let lr = catalog(&l.root, "a", 2);
+    for said in [json!({"onInterrupted": "continue"}), json!({"onInterrupted": "continue", "updateExisting": true})] {
+        // (an import is left once a photo of it has landed, so there must be one it changes)
+        let there = l.s.catalog.photos().next().map(|p| p.id);
+        if let Some(id) = there {
+            l.s.commit("Rate", Op::SetRating { id, rating: 1 }).unwrap();
+        }
+        leave_unfinished(&mut l.s, &lr, true).unwrap();
+        let r = import(&mut l.s, &lr, said).unwrap();
+        assert_eq!(r["status"], "complete", "{r}");
+    }
+}
+
+/// An album that was there gets a row of the import, but was not added by it; and the photo to show is one that can be shown.
+#[test]
+fn the_totals_count_what_was_added_and_name_a_photo_that_is_there() {
+    let mut l = lib("totals");
+    let lr = catalog(&l.root, "a", 3);
+    crate::lightroom_catalog::import_with(&mut l.s, &lr, false, true).unwrap();
+    let r = import(&mut l.s, &lr, json!({})).unwrap();
+    assert_eq!((&r["albums"], &r["albumFolders"], &r["added"], &r["unchanged"]), (&json!(0), &json!(0), &json!(0), &json!(3)), "{r}");
+    let rec = l.s.catalog.imports().values().next().unwrap();
+    assert_eq!(rec.chunks.values().map(|rows| rows.albums.len()).sum::<usize>(), 2, "they have rows");
+
+    let other = catalog(&l.root, "b", 3);
+    let id = ImportId::from_hex(import(&mut l.s, &other, json!({})).unwrap()["import"].as_str().unwrap()).unwrap();
+    let first = |s: &Session| super::report::Totals::of(&s.catalog, id).first_photo.map(PhotoId);
+    let shown = first(&l.s).unwrap();
+    l.s.commit("Delete", Op::SetDeleted { id: shown, deleted: true }).unwrap();
+    assert!(first(&l.s).is_some_and(|next| next != shown && !l.s.catalog.photo(next).unwrap().deleted));
+}
+
+#[test]
+fn a_changed_catalog_is_asked_about_before_it_is_read_and_goes_on_when_confirmed() {
+    let mut l = lib("changed");
+    let lr = catalog(&l.root, "a", 3);
+    let id = leave_unfinished(&mut l.s, &lr, false).unwrap();
+    touch(&lr);
+    let q = question(import(&mut l.s, &lr, json!({"onInterrupted": "continue"})));
+    assert_eq!(q, ImportQuestion::SourceChanged { import: id, source: lr.to_string_lossy().into() });
+    let r = import(&mut l.s, &lr, json!({"onInterrupted": "continue", "confirmSourceChanged": true})).unwrap();
+    assert_eq!((id_of(&r), &r["added"]), (id, &json!(3)), "{r}");
+}
+
+#[test]
+fn starting_over_says_what_goes_and_then_begins_again() {
+    let mut l = lib("again");
+    let lr = catalog(&l.root, "a", 3);
+    let id = stop_at(&mut l.s, &lr, 3);
+    assert_eq!(paths(&l.s), ["1.ARW", "2.ARW"]);
+    let first = l.s.catalog.photos().find(|p| name(p) == "1.ARW").unwrap().id;
+    l.s.commit("Rate", Op::SetRating { id: first, rating: 1 }).unwrap();
+    let ImportQuestion::Discard { import: asked, counts, .. } = question(import(&mut l.s, &lr, json!({"onInterrupted": "startOver"}))) else {
+        panic!("another question")
+    };
+    assert_eq!((asked, counts.photos_to_remove, counts.photos_to_remove_changed_since), (id, 2, 1));
+    assert_eq!(paths(&l.s).len(), 2, "nothing went");
+    // (an update is asked about as well, before anything is taken back)
+    let q = question(import(&mut l.s, &lr, json!({"onInterrupted": "startOver", "confirmDiscard": true, "updateExisting": true})));
+    assert!(matches!(q, ImportQuestion::Import { .. }), "{q:?}");
+    assert_eq!(paths(&l.s).len(), 2);
+    let r = import(&mut l.s, &lr, json!({"onInterrupted": "startOver", "confirmDiscard": true})).unwrap();
+    assert_ne!(id_of(&r), id);
+    assert_eq!((paths(&l.s).len(), &r["added"], l.s.unfinished_imports().len()), (3, &json!(3), 0), "{r}");
+    assert!(l.s.catalog.import(id).is_none(), "the one taken back has no record left");
+}
+
+/// The import of `lr` stopped at image `at`, which the library refuses.
+fn stop_at(s: &mut Session, lr: &Path, at: i64) -> ImportId {
+    // (the refused record has the id of a photo that is there: one of the user's, which `paths` leaves out)
+    let id = s.catalog.alloc_photo_id();
+    let mine = lcc_catalog::Photo::new(id, Source::File { path: "/mine/own.jpg".into() }, "own.jpg", "JPG", 30, 20, "2026-01-01T00:00:00");
+    s.commit("Add", Op::AddPhoto { photo: Box::new(mine) }).unwrap();
+    crate::lightroom_stream::refused::IMAGE.set(Some(at));
+    let r = import(s, lr, json!({}));
+    crate::lightroom_stream::refused::IMAGE.set(None);
+    let (how, report, _) = stopped(r);
+    assert_eq!((how, &report["failure"]), (StoppedHow::Failed, &json!("recordRejected")), "{report}");
+    id_of(&report)
+}
+
+#[test]
+fn a_refused_record_stops_the_import_which_goes_on_without_it() {
+    for more in [json!({"skipRecord": {"phase": "masters", "sourceId": 3}}), json!({"onRejected": "skip"})] {
+        let mut l = lib("rejected");
+        // (one photo of the library's, whose id the refused record takes)
+        let b = catalog(&l.root, "b", 1);
+        import(&mut l.s, &b, json!({})).unwrap();
+        let lr = catalog(&l.root, "a", 4);
+        crate::lightroom_stream::refused::IMAGE.set(Some(3));
+        let (how, report, msg) = stopped(import(&mut l.s, &lr, json!({})));
+        assert_eq!(how, StoppedHow::Failed);
+        assert_eq!((&report["status"], &report["added"]), (&json!("failed"), &json!(2)), "{report}");
+        assert_eq!((&report["rejected"]["phase"], &report["rejected"]["sourceId"]), (&json!("masters"), &json!(3)), "{report}");
+        assert!(report.get("unchanged").is_none(), "not known yet: {report}");
+        assert!(msg.contains("\"sourceId\": 3") && msg.contains("continue"), "{msg}");
+        // what the message says is what the next call takes
+        let mut next = more.clone();
+        next["onInterrupted"] = json!("continue");
+        let r = import(&mut l.s, &lr, next).unwrap();
+        crate::lightroom_stream::refused::IMAGE.set(None);
+        assert_eq!((&r["added"], &r["skipped"], &r["thisRun"]["rejected"]), (&json!(3), &json!(1), &json!(1)), "{more}: {r}");
+        assert_eq!((id_of(&r), &r["unchanged"]), (id_of(&report), &json!(0)));
+    }
+}
+
+#[test]
+fn a_full_drive_stops_the_import_and_says_so() {
+    let mut l = lib("full");
+    let lr = catalog(&l.root, "a", 3);
+    // the points an import passes, on a library of its own
+    let names = {
+        let mut other = lib("full-ref");
+        let same = catalog(&other.root, "a", 3);
+        fault::start_listing();
+        import(&mut other.s, &same, json!({})).unwrap();
+        fault::take_passed()
+    };
+    let mut full = 0;
+    for name in names.into_iter().collect::<std::collections::BTreeSet<_>>() {
+        fault::arm_point(name, 0, Action::Full);
+        let r = import(&mut l.s, &lr, json!({"onInterrupted": "startOver", "confirmDiscard": true}));
+        fault::disarm_points();
+        if let Err(EngineError::ImportStopped { report, msg, .. }) = &r
+            && report["failure"] == json!("diskFull")
+        {
+            full += 1;
+            assert!(msg.contains("drive is full"), "{msg}");
+        }
+        drop(l.s);
+        l.s = open(&l.root);
+    }
+    assert!(full > 0, "one of them is a write");
+}
+
+#[test]
+fn an_import_of_another_catalog_stands_in_the_way_until_it_is_forgotten() {
+    let mut l = lib("other");
+    let (a, b) = (catalog(&l.root, "a", 3), catalog(&l.root, "b", 2));
+    let id = stop_at(&mut l.s, &a, 3);
+    for more in [json!({}), json!({"onInterrupted": "continue"}), json!({"onInterrupted": "startOver", "confirmDiscard": true})] {
+        let q = question(import(&mut l.s, &b, more.clone()));
+        assert!(
+            matches!(&q, ImportQuestion::Unfinished { source, imports } if *source == b.to_string_lossy() && imports[0].import == id
+            && imports[0].state == UnfinishedState::Failed && imports[0].failure == Some(FailKind::RecordRejected)),
+            "{more}: {q:?}"
+        );
+    }
+    let r = l.s.execute(FORGET, &json!({"import": id.to_string()})).unwrap();
+    assert_eq!((&r["import"], &r["source"]), (&json!(id.to_string()), &json!(a.to_string_lossy())), "{r}");
+    assert!(Path::new(r["exceptionsFile"].as_str().unwrap()).is_file() && r.get("startOverLeft").is_none(), "{r}");
+    assert_eq!(paths(&l.s).len(), 2, "what it brought in stays");
+    assert_eq!(import(&mut l.s, &b, json!({})).unwrap()["added"], json!(2));
+    for cmd in [START_OVER, FORGET] {
+        let e = l.s.execute(cmd, &json!({"import": id.to_string()})).unwrap_err();
+        assert!(e.to_string().contains("was forgotten"), "{cmd}: {e}");
+        let done = l.s.catalog.imports().keys().find(|other| **other != id).unwrap().to_string();
+        let e = l.s.execute(cmd, &json!({"import": done})).unwrap_err();
+        assert!(e.to_string().contains("is complete"), "{cmd}: {e}");
+    }
+}
+
+/// Begin to take `id` back, and leave it once the library knows.
+fn begin_over(s: &mut Session, id: ImportId) {
+    let mut run = s.begin_start_over(id, true).unwrap();
+    while s.catalog.import(id).unwrap().header.kind == ImportKind::Import {
+        let _ = run.step(s, crate::import_turn::TurnHost::Frame);
+    }
+}
+
+#[test]
+fn an_import_is_taken_back_by_its_id() {
+    let mut l = lib("over");
+    let lr = catalog(&l.root, "a", 3);
+    let id = stop_at(&mut l.s, &lr, 3).to_string();
+    let q = question(l.s.execute(START_OVER, &json!({"import": id})));
+    assert!(matches!(&q, ImportQuestion::Discard { counts, .. } if counts.photos_to_remove == 2), "{q:?}");
+    // stopped on the way, it goes on without a second question, and can't be forgotten meanwhile
+    begin_over(&mut l.s, ImportId::from_hex(&id).unwrap());
+    let e = l.s.execute(FORGET, &json!({"import": id})).unwrap_err();
+    assert!(e.to_string().contains("being taken back"), "{e}");
+    let r = l.s.execute(START_OVER, &json!({"import": id})).unwrap();
+    assert_eq!((&r["status"], paths(&l.s).len()), (&json!("complete"), 0), "{r}");
+    assert!(r["thisRun"].is_object() && r["result"].is_object(), "{r}");
+    let e = l.s.execute(START_OVER, &json!({"import": id, "confirmDiscard": true})).unwrap_err();
+    assert!(e.to_string().contains("there is no import"), "{e}");
+}
+
+#[test]
+fn a_new_import_goes_on_with_a_start_over_that_was_begun() {
+    let mut l = lib("over-begun");
+    let lr = catalog(&l.root, "a", 3);
+    let id = stop_at(&mut l.s, &lr, 3);
+    begin_over(&mut l.s, id);
+    let q = question(import(&mut l.s, &lr, json!({"onInterrupted": "continue"})));
+    assert!(matches!(&q, ImportQuestion::Unfinished { imports, .. } if imports[0].kind == ImportKind::StartOver), "{q:?}");
+    let r = import(&mut l.s, &lr, json!({"onInterrupted": "startOver"})).unwrap();
+    assert_eq!((&r["added"], paths(&l.s).len()), (&json!(3), 3), "{r}");
+}
+
+/// A library whose folder can't be locked: `catalog.lock` is no file.
+fn unlockable(tag: &str) -> Lib {
+    let root = lcc_testkit::TempDir::new(&format!("lcc-lrimport-{tag}"));
+    drop(open(&root));
+    let lock = root.join("lib").join("catalog.lock");
+    let _ = std::fs::remove_file(&lock);
+    std::fs::create_dir(&lock).unwrap();
+    let s = open(&root);
+    assert!(s.library_lock_unsupported());
+    Lib { root, s }
+}
+
+#[test]
+fn a_library_that_cannot_be_locked_is_asked_about_first_by_all_three() {
+    let mut l = unlockable("unlocked");
+    let lr = catalog(&l.root, "a", 3);
+    let id = leave_unfinished(&mut l.s, &lr, false).unwrap().to_string();
+    let library = l.root.join("lib").to_string_lossy().into_owned();
+    let (one, all) = (json!({"import": id}), with(&lr, json!({"onInterrupted": "continue"})));
+    for (cmd, params) in [(IMPORT, &all), (START_OVER, &one), (FORGET, &one)] {
+        assert_eq!(question(l.s.execute(cmd, params)), ImportQuestion::NotLive { library: library.clone() }, "{cmd}");
+    }
+    let mut yes = one;
+    yes["confirmNotLive"] = json!(true);
+    assert!(matches!(question(l.s.execute(START_OVER, &yes)), ImportQuestion::Discard { .. }));
+    l.s.execute(FORGET, &yes).unwrap();
+    import(&mut l.s, &lr, json!({"confirmNotLive": true})).unwrap();
+}
+
+// ---- the import in one step
+
+#[test]
+fn a_session_without_a_folder_imports_in_one_step_and_refuses_what_that_has_not() {
+    let root = lcc_testkit::TempDir::new("lcc-lrimport-memory");
+    let lr = catalog(&root, "a", 2);
+    let mut s = session();
+    for key in STREAMED_ONLY {
+        let value = match key {
+            "onInterrupted" => json!("ask"),
+            "onRejected" => json!("stop"),
+            "skipRecord" => json!({"phase": "masters", "sourceId": 1}),
+            _ => json!(false),
+        };
+        let e = import(&mut s, &lr, json!({key: value})).unwrap_err();
+        assert!(matches!(&e, EngineError::BadParams { msg, .. } if msg.contains(key) && msg.contains("one step")), "{key}: {e:?}");
+    }
+    assert_eq!(s.catalog.photos().count(), 0);
+    let r = import(&mut s, &lr, json!({"onInterrupted": null, "readOriginalsLater": true})).unwrap();
+    assert_eq!((&r["photos"], s.catalog.photos().count()), (&json!(2), 2), "{r}");
+    for cmd in [START_OVER, FORGET] {
+        assert!(s.execute(cmd, &json!({"import": "0".repeat(32)})).is_err());
+    }
+}
+
+#[test]
+fn an_import_in_one_step_waits_for_an_unfinished_one() {
+    let mut l = lib("one-step");
+    let lr = catalog(&l.root, "a", 2);
+    let id = leave_unfinished(&mut l.s, &lr, false).unwrap();
+    let c1 = l.root.join("c1.cocatalogdb");
+    std::fs::write(&c1, "x").unwrap();
+    let e = import(&mut l.s, &c1, json!({"confirmImport": true})).unwrap_err();
+    assert!(e.to_string().contains("Capture One") && e.to_string().contains("confirmImport"), "{e}");
+    let q = question(import(&mut l.s, &c1, json!({})));
+    assert!(matches!(&q, ImportQuestion::Unfinished { source, imports } if *source == c1.to_string_lossy() && imports[0].import == id), "{q:?}");
+    // and one that was prepared before the other began does not land
+    l.s.execute(FORGET, &json!({"import": id.to_string()})).unwrap();
+    let mut job = crate::lightroom_job::LightroomJob::new(&mut l.s, lr.clone(), false).unwrap();
+    let prepared = job.prepare(&std::sync::Arc::new(AtomicBool::new(false))).unwrap();
+    leave_unfinished(&mut l.s, &lr, false).unwrap();
+    let r = l.s.execute_fn(IMPORT, |s| crate::lightroom_job::commit_prepared(s, prepared).map(|_| Value::Null));
+    assert!(matches!(question(r), ImportQuestion::Unfinished { .. }));
+    assert!(!l.root.join("lib/Interop/lightroom-index.json").exists(), "nothing of it was written");
+}
+
+// ---- which library photo an image is, for the publish import
+
+#[test]
+fn the_recorded_photo_of_an_image_is_the_newest_row_s() {
+    let mut l = lib("recorded");
+    let lr = catalog(&l.root, "a", 2);
+    import(&mut l.s, &lr, json!({})).unwrap();
+    let by = crate::lightroom_stream::photos_by_identity(&l.s.catalog, None);
+    let mut ids: Vec<PhotoId> = by.values().copied().collect();
+    ids.sort();
+    assert_eq!(ids, l.s.catalog.photos().map(|p| p.id).collect::<Vec<_>>());
+    let only = *l.s.catalog.imports().keys().next().unwrap();
+    assert!(crate::lightroom_stream::photos_by_identity(&l.s.catalog, Some(only)).is_empty());
+}
+
+/// (a copy has its master's path, so nothing but the import's record says which photo it is)
+#[test]
+fn the_publish_import_knows_a_virtual_copy_by_what_the_import_recorded() {
+    let mut l = lib("published-copy");
+    let lr = catalog_with(&l.root, "a", 2, |tables| {
+        let mut copy = tables[3].rows[0].clone();
+        copy[0] = Field::Integer(9);
+        copy[1] = text("a-copy-9");
+        copy[5] = Field::Integer(1);
+        tables[3].rows.push(copy);
+    });
+    import(&mut l.s, &lr, json!({})).unwrap();
+    let data = crate::lightroom_catalog::read(&lr).unwrap();
+    let map = crate::lightroom_publish::photo_map(&l.s, &data).unwrap();
+    let copy = l.s.catalog.photos().find(|p| p.copy_of.is_some()).unwrap();
+    assert_eq!((map.len(), map.get(&9), copy.copy_of), (3, Some(&copy.id), map.get(&1).copied()), "{map:?}");
+}

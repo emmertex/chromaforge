@@ -32,14 +32,15 @@ mod albums;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use lcc_catalog::imports::{AlbumRow, ChunkNo, ChunkRows, Cursor, ExceptionKind, ExceptionLine, FailKind, ImportId, PhotoRow};
 use lcc_catalog::record::{is_unchanged, updated};
 use lcc_catalog::{AlbumId, Catalog, Photo, PhotoId, StackId};
 use rayon::prelude::*;
 
-use crate::import::{ImportDefaults, NewPhotoLook};
+use crate::import::{ImportDefaults, ImportWarning, NewPhotoLook};
 use crate::import_run::{Ask, Count, Planned, Planner, Record, Supply, Unit, UnitSource};
 use crate::lightroom_albums::{Collections, Stacks, stacks_of, unkeyed_members_line, unkeyed_stacks_line};
 use crate::lightroom_catalog::{CatalogImport, CatalogPhoto, ImportIndex, Original, SkipReason, identity, key, number, source_path};
@@ -64,7 +65,7 @@ fn on_threads<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 
 /// What a new photo starts with, as the session had it when the run began: a default changed halfway does not split an
 /// import. Nothing of it is stored; a Continue takes the values of its own start.
-struct Look {
+pub(crate) struct Look {
     defaults: ImportDefaults,
     metadata_presets: Vec<crate::cmd::metadata::MetadataPreset>,
     presets: crate::presets::PresetList,
@@ -73,7 +74,7 @@ struct Look {
 }
 
 impl Look {
-    fn of(s: &crate::Session) -> Look {
+    pub fn of(s: &crate::Session) -> Look {
         Look {
             defaults: s.import_defaults.clone(),
             metadata_presets: s.metadata_presets.clone(),
@@ -126,12 +127,30 @@ pub(crate) struct LightroomStream {
     look: Look,
     now: String,
     lookups: Option<Lookups>,
+    /// By the image's id: its saved settings that could not all be read (an image that is asked for again says it again).
+    settings_warnings: Mutex<BTreeMap<i64, ImportWarning>>,
+    passed: Passed,
+}
+
+/// How many of the catalog's images the photo phases have gone past, for whoever shows how far the import is.
+#[derive(Default)]
+struct Passed {
+    images: Arc<AtomicUsize>,
+    /// Where the last ask ended (whether of the copies, after which image). An ask from anywhere else counts again.
+    at: Option<(bool, Option<i64>)>,
 }
 
 impl LightroomStream {
     /// The source for the catalog `data`, with the session's import defaults as they are now. `Err`: the catalog's records
     /// contradict each other, and nothing of it can be imported.
-    pub fn new(s: &crate::Session, mut data: CatalogImport, index: ImportIndex) -> Result<LightroomStream, String> {
+    #[cfg(test)]
+    pub fn new(s: &crate::Session, data: CatalogImport, index: ImportIndex) -> Result<LightroomStream, String> {
+        LightroomStream::with(Look::of(s), (s.clock)(), data, index)
+    }
+
+    /// The source for the catalog `data`. `look` and `now`: the session's import defaults and its time when the run is begun.
+    /// `Err`: the catalog's records contradict each other, and nothing of it can be imported.
+    pub fn with(look: Look, now: String, mut data: CatalogImport, index: ImportIndex) -> Result<LightroomStream, String> {
         crate::lightroom_catalog::refuse_non_media(&mut data);
         crate::lightroom_catalog::validate_for_job(&data)?;
         let (mut masters, mut copies) = (BTreeMap::new(), BTreeMap::new());
@@ -193,7 +212,56 @@ impl LightroomStream {
             .chain(book.list.iter().flat_map(|c| c.images.iter().copied().chain(c.print_images())))
             .chain(stacks.by_id.values().flatten().map(|m| m.image))
             .collect();
-        Ok(LightroomStream { masters, copies, named, book, stacks, index, look: Look::of(s), now: (s.clock)(), lookups: None, data })
+        Ok(LightroomStream {
+            masters,
+            copies,
+            named,
+            book,
+            stacks,
+            index,
+            look,
+            now,
+            lookups: None,
+            data,
+            settings_warnings: Mutex::default(),
+            passed: Passed::default(),
+        })
+    }
+
+    /// The catalog's path.
+    pub fn source(&self) -> &str {
+        &self.data.source
+    }
+
+    /// The images the photo phases go through, those that are left out included.
+    pub fn images(&self) -> usize {
+        self.masters.len().saturating_add(self.copies.len())
+    }
+
+    /// How many of [`LightroomStream::images`] have been gone past, kept up while the import runs.
+    pub fn passed(&self) -> Arc<AtomicUsize> {
+        self.passed.images.clone()
+    }
+
+    /// The originals that are not files here now (a file-system call for each). `None`: `stop` was set.
+    pub fn missing(&self, stop: &std::sync::atomic::AtomicBool) -> Option<u64> {
+        let mut missing = 0u64;
+        for image in self.masters.values() {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Image::Photo(at) = image
+                && self.data.photos.get(*at).is_some_and(|p| !p.original_is_file())
+            {
+                missing = missing.saturating_add(1);
+            }
+        }
+        Some(missing)
+    }
+
+    /// The images whose saved settings could not all be read, of those this run has mapped, in the order of the catalog.
+    pub fn settings_warnings(&self) -> Vec<ImportWarning> {
+        self.settings_warnings.lock().unwrap_or_else(PoisonError::into_inner).values().cloned().collect()
     }
 
     /// What is wrong with the catalog as a whole, for the result of the import: what the reader found, and records that name
@@ -216,7 +284,7 @@ impl LightroomStream {
     /// The units of the photo phase `copies` (or of the masters) after the image `after`.
     fn photos(&mut self, ask: &Ask<'_>, ids: &mut Planner<'_>, copies: bool, after: Option<i64>) -> Supply {
         self.lookups(ask, ids);
-        let Self { data, masters, copies: copies_of, named, index, look, now, lookups: Some(lookups), .. } = self else {
+        let Self { data, masters, copies: copies_of, named, index, look, now, lookups: Some(lookups), settings_warnings, passed, .. } = self else {
             return Supply::Failed(FailKind::Internal);
         };
         let cursor_at = |after| if copies { Cursor::Copies { after } } else { Cursor::Masters { after } };
@@ -243,7 +311,7 @@ impl LightroomStream {
                     if live.as_ref().is_some_and(|p| !seen.insert(p.id)) {
                         break;
                     }
-                    let one = One { ask, src, identity, after, look, now, named: named.contains(&source_id) };
+                    let one = One { ask, src, identity, after, look, now, named: named.contains(&source_id), settings_warnings };
                     match live {
                         Some(live) => Piece::There(one, live),
                         None => one.new_photo(ids, lookups),
@@ -255,6 +323,12 @@ impl LightroomStream {
             left.next();
         }
         let done = left.peek().is_none();
+        if passed.at != Some((copies, after)) {
+            let before = after.map_or(0, |after| images.range(..=after).count());
+            passed.images.store(before.saturating_add(if copies { masters.len() } else { 0 }), Ordering::Relaxed);
+        }
+        passed.images.fetch_add(pieces.len(), Ordering::Relaxed);
+        passed.at = Some((copies, at));
         let (catalog, lookups) = (ids.catalog(), &*lookups);
         let units: Result<Vec<Option<Unit>>, FailKind> = on_threads(|| pieces.into_par_iter().map(|p| p.unit(catalog, lookups)).collect());
         match units {
@@ -314,6 +388,7 @@ struct One<'a> {
     now: &'a str,
     /// Something looks it up by its id.
     named: bool,
+    settings_warnings: &'a Mutex<BTreeMap<i64, ImportWarning>>,
 }
 
 /// An image whose photo is known (and has its id, if it is new), and which is still to be mapped.
@@ -351,6 +426,10 @@ impl<'a> One<'a> {
     fn new_photo(self, ids: &mut Planner<'_>, lookups: &Lookups) -> Piece<'a> {
         let master = number(&self.src.image, "masterImage");
         if master == 0 {
+            #[cfg(test)]
+            if let Some(taken) = refused::id_for(self.src.source_id, ids) {
+                return Piece::Original(self, taken);
+            }
             return Piece::Original(self, ids.photo_id());
         }
         match lookups.photo_of_image(master).and_then(|id| ids.catalog().photo(id).cloned()) {
@@ -394,6 +473,9 @@ impl<'a> One<'a> {
     /// What the mapping left out or changed, for the report.
     fn report(&self, mapped: &Mapped, kept_time: Option<MapNote>) -> (Vec<ExceptionLine>, Vec<Count>) {
         let (source_id, name) = (self.src.source_id, name_of(self.src));
+        if let Some(w) = &mapped.settings_warning {
+            self.settings_warnings.lock().unwrap_or_else(PoisonError::into_inner).insert(source_id, w.clone());
+        }
         let line = |kind, reason| ExceptionLine { kind, source_id, name: name.clone(), reason };
         let mut lines: Vec<ExceptionLine> = mapped.notes.iter().chain(&kept_time).map(|n| line(kind_of(n), n.line(source_id, SOURCE))).collect();
         if mapped.untimed {
@@ -490,34 +572,38 @@ struct Lookups {
     next_photo: PhotoId,
 }
 
+/// The library's photo of each image that an import (other than `except`) has a row for, by the image's identity: the newest
+/// row that names a photo. Whether that photo still is the image is the caller's to check: it must have the image's path.
+pub(crate) fn photos_by_identity(cat: &Catalog, except: Option<ImportId>) -> HashMap<String, PhotoId> {
+    let mut imports: Vec<_> = cat.imports().iter().filter(|(id, _)| Some(**id) != except).map(|(_, rec)| rec).collect();
+    // (oldest first: the newest row stays)
+    imports.sort_by_key(|rec| rec.header.ordinal);
+    let rows = imports.into_iter().flat_map(|rec| rec.chunks.values()).flat_map(|rows| rows.photos.iter());
+    rows.filter_map(|row| Some((row.identity.clone(), row.photo?))).collect()
+}
+
 impl Lookups {
     fn new(cat: &Catalog, import: ImportId, source: &str) -> Lookups {
         let source = key(source);
-        let mut by_identity = HashMap::new();
         let mut earlier = HashMap::new();
         let mut earlier_albums = HashMap::new();
         let mut others: Vec<_> = cat.imports().iter().filter(|(id, _)| **id != import).map(|(_, rec)| rec).collect();
         // (oldest first: the newest row stays)
         others.sort_by_key(|rec| rec.header.ordinal);
         for rec in others {
-            let same_source = key(&rec.header.source) == source;
+            if key(&rec.header.source) != source {
+                continue;
+            }
             for rows in rec.chunks.values() {
                 for (at, row) in rows.photos.iter().enumerate() {
-                    if let Some(photo) = row.photo {
-                        by_identity.insert(row.identity.clone(), photo);
-                    }
-                    if same_source {
-                        earlier.insert(row.source_id, RowAt { rows: rows.clone(), at });
-                    }
+                    earlier.insert(row.source_id, RowAt { rows: rows.clone(), at });
                 }
-                if same_source {
-                    earlier_albums.extend(rows.albums.iter().filter_map(|row| Some((row.source_id, row.album?))));
-                }
+                earlier_albums.extend(rows.albums.iter().filter_map(|row| Some((row.source_id, row.album?))));
             }
         }
         Lookups {
             import,
-            by_identity,
+            by_identity: photos_by_identity(cat, Some(import)),
             earlier,
             mine: HashMap::new(),
             added: HashSet::new(),
@@ -602,5 +688,19 @@ impl Lookups {
     /// Whether a lookup of `image` by its id finds `photo` already, with the same identity.
     fn is_known(&self, image: i64, identity: &str, photo: PhotoId) -> bool {
         self.earlier.get(&image).and_then(RowAt::row).is_some_and(|r| r.photo == Some(photo) && r.identity == identity)
+    }
+}
+
+/// For tests: an image whose record the library refuses (its new photo has the id of one that is there).
+#[cfg(test)]
+pub(crate) mod refused {
+    use std::cell::Cell;
+
+    use super::{PhotoId, Planner};
+
+    thread_local!(pub static IMAGE: Cell<Option<i64>> = const { Cell::new(None) });
+
+    pub(super) fn id_for(source_id: i64, ids: &Planner<'_>) -> Option<PhotoId> {
+        (IMAGE.get() == Some(source_id)).then(|| ids.catalog().photos().next().map(|p| p.id)).flatten()
     }
 }

@@ -306,11 +306,13 @@ fn read_tables(reader: &lrcat::Reader, cancel: &AtomicBool, done: &AtomicUsize) 
     Ok(out)
 }
 
-/// Catalog image id → library photo, as the catalog import finds an image on a re-import: by the import index (the
-/// photo must still have that original), else, for a master, by its original's path. Deleted photos are left out.
-fn photo_map(s: &crate::Session, data: &lrcat::CatalogImport) -> crate::Result<HashMap<i64, PhotoId>> {
+/// Catalog image id → library photo, as the catalog import finds an image on a re-import: by what the imports of this
+/// library recorded, or for an image they did not have by the import index of older ones (the photo must still have that
+/// original), else, for a master, by its original's path. Deleted photos are left out.
+pub(crate) fn photo_map(s: &crate::Session, data: &lrcat::CatalogImport) -> crate::Result<HashMap<i64, PhotoId>> {
     let index_path = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Interop").join("lightroom-index.json"));
     let index = lrcat::load_index(index_path.as_deref())?;
+    let recorded = crate::lightroom_stream::photos_by_identity(&s.catalog, None);
     let live = |id: PhotoId| s.catalog.photo(id).is_some_and(|p| !p.deleted);
     let by_path: HashMap<String, PhotoId> = s
         .catalog
@@ -320,12 +322,13 @@ fn photo_map(s: &crate::Session, data: &lrcat::CatalogImport) -> crate::Result<H
         .collect();
     let mut out = HashMap::new();
     for src in &data.photos {
-        let indexed =
-            index.photos.get(&lrcat::identity(data, src)).copied().map(PhotoId).filter(|id| {
+        let identity = lrcat::identity(data, src);
+        let named =
+            recorded.get(&identity).copied().or_else(|| index.photos.get(&identity).copied().map(PhotoId)).filter(|id| {
                 s.catalog.photo(*id).is_some_and(|p| lrcat::source_path(p).is_some_and(|path| lrcat::key(path) == lrcat::key(&src.path)))
             });
         let master = src.image.get("masterImage").and_then(Value::as_f64).is_some_and(|m| m != 0.0);
-        let found = indexed.or_else(|| if master { None } else { by_path.get(&lrcat::key(&src.path)).copied() });
+        let found = named.or_else(|| if master { None } else { by_path.get(&lrcat::key(&src.path)).copied() });
         if let Some(id) = found.filter(|id| live(*id)) {
             out.insert(src.source_id, id);
         }

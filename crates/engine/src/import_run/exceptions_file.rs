@@ -6,6 +6,7 @@
 //!
 //! | `type` | fields |
 //! |---|---|
+//! | `warning` | `text`: something about the source as a whole, first in the file (only of the run that wrote the file) |
 //! | `exception` | `kind`, `sourceId`, `name`, `reason` (the reason is for the reader; it can hold numbers that differ from run to run) |
 //! | `counter` | `kind`, `field`, `count`, `examples` |
 //! | `overflow` | `chunk`, `count`: counted under keys past the caps of the chunk, which have no counter of their own |
@@ -33,6 +34,8 @@ pub fn exceptions_path(dir: &Path, import: ImportId) -> PathBuf {
 /// What a file holds, in lines.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Written {
+    /// Lines about the source as a whole.
+    pub warnings: u64,
     pub exceptions: u64,
     pub counters: u64,
     /// Lines for counts that went into an overflow.
@@ -77,6 +80,9 @@ fn point(name: &'static str) -> std::io::Result<()> {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Line<'a> {
+    Warning {
+        text: &'a str,
+    },
     Exception {
         kind: lcc_catalog::imports::ExceptionKind,
         #[serde(rename = "sourceId")]
@@ -105,8 +111,14 @@ fn put(w: &mut dyn Write, line: &Line<'_>) -> std::io::Result<()> {
 }
 
 /// Write the exceptions file of `rec` into the library `dir`. `unread`: the chunks whose exceptions could not be read when
-/// the library was opened ([`lcc_catalog::Catalog::import_unread_exceptions`]).
-pub fn write_exceptions_file(dir: &Path, import: ImportId, rec: &ImportRecord, unread: &BTreeSet<ChunkNo>) -> Result<Written, FileError> {
+/// the library was opened ([`lcc_catalog::Catalog::import_unread_exceptions`]). `warnings`: about the source as a whole.
+pub fn write_exceptions_file(
+    dir: &Path,
+    import: ImportId,
+    rec: &ImportRecord,
+    unread: &BTreeSet<ChunkNo>,
+    warnings: &[String],
+) -> Result<Written, FileError> {
     let folder = dir.join(FOLDER);
     // (a linked folder would send the file somewhere else: refused, as the import index is)
     match std::fs::symlink_metadata(&folder) {
@@ -122,6 +134,10 @@ pub fn write_exceptions_file(dir: &Path, import: ImportId, rec: &ImportRecord, u
     lcc_catalog::safe_file::write_atomic_with(&exceptions_path(dir, import), &mut |w| {
         written = Written::default();
         point("exceptions.write")?;
+        for text in warnings {
+            put(w, &Line::Warning { text })?;
+            written.warnings = written.warnings.saturating_add(1);
+        }
         let chunks: BTreeSet<ChunkNo> = rec.exceptions.keys().chain(unread.iter()).copied().collect();
         for no in chunks {
             if unread.contains(&no) {

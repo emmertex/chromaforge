@@ -9,7 +9,7 @@ use lcc_engine::activity::TaskGuard;
 use lcc_engine::lightroom_job::{LightroomProgress, LightroomStep};
 use serde_json::{Value, json};
 
-use crate::LccApp;
+use crate::{CommandError, LccApp};
 
 #[derive(Clone, Copy)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -438,12 +438,10 @@ fn start_inspect(app: &mut LccApp, path: PathBuf, ctx: &egui::Context) -> Result
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn start_import(app: &mut LccApp, path: PathBuf, update_existing: bool, ctx: &egui::Context) -> Result<Value, String> {
+fn start_import(app: &mut LccApp, path: PathBuf, update_existing: bool, ctx: &egui::Context) -> Result<Value, CommandError> {
     busy(app)?;
 
-    let job = lcc_engine::lightroom_job::LightroomJob::new(&mut app.session, path.clone(), update_existing)
-        .map_err(|e| e.to_string())?
-        .read_originals_later(true);
+    let job = lcc_engine::lightroom_job::LightroomJob::new(&mut app.session, path.clone(), update_existing)?.read_originals_later(true);
     let cancel = Arc::new(AtomicBool::new(false));
     let progress = job.progress();
     let (tx, rx) = mpsc::channel();
@@ -453,11 +451,11 @@ fn start_import(app: &mut LccApp, path: PathBuf, update_existing: bool, ctx: &eg
     Ok(json!({"running": true, "kind": "import", "path": path}))
 }
 
-pub fn command(app: &mut LccApp, id: &str, p: &Value, ctx: &egui::Context) -> Result<Value, String> {
+pub fn command(app: &mut LccApp, id: &str, p: &Value, ctx: &egui::Context) -> Result<Value, CommandError> {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (app, id, p, ctx);
-        return unsupported_wasm();
+        return unsupported_wasm().map_err(CommandError::from);
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -471,18 +469,22 @@ pub fn command(app: &mut LccApp, id: &str, p: &Value, ctx: &egui::Context) -> Re
                 task.cancel();
             }
             if wait && app.lightroom.is_some() {
-                return wait_for(app, ctx, std::time::Duration::from_secs(600));
+                return wait_for(app, ctx, std::time::Duration::from_secs(600)).map_err(CommandError::from);
             }
             return Ok(app.lightroom.as_ref().map(LightroomTask::status).or_else(|| app.lightroom_last.clone()).unwrap_or(Value::Null));
         }
-        let Some(path) = path else { return Err("missing `path`".into()) };
+        let Some(path) = path else { return Err("missing `path`".to_string().into()) };
         let result = if id == "library.inspectLightroom" {
-            start_inspect(app, path, ctx)
+            start_inspect(app, path, ctx).map_err(CommandError::from)
         } else {
+            // (the window imports in one step, which has none of these: refused, not ignored)
+            if let Some(key) = lcc_engine::lightroom_import::streamed_only(p) {
+                return Err(format!("`{key}` can't be given to the window's import, which is made in one step").into());
+            }
             start_import(app, path, p.get("updateExisting").and_then(Value::as_bool).unwrap_or(false), ctx)
         }?;
         if wait {
-            return wait_for(app, ctx, std::time::Duration::from_secs(600));
+            return wait_for(app, ctx, std::time::Duration::from_secs(600)).map_err(CommandError::from);
         }
         Ok(result)
     }

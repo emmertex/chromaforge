@@ -102,6 +102,7 @@ pub mod history_groups;
 pub mod identity;
 pub mod import;
 mod import_move;
+pub mod import_question;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod import_run;
 #[cfg(not(target_arch = "wasm32"))]
@@ -118,6 +119,7 @@ mod lightroom_albums;
 mod lightroom_archive;
 pub mod lightroom_catalog;
 pub mod lightroom_folder;
+pub mod lightroom_import;
 pub mod lightroom_job;
 mod lightroom_map;
 mod lightroom_print;
@@ -126,7 +128,6 @@ pub mod lightroom_publish;
 mod lightroom_smart;
 mod lightroom_sqlite;
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(test), expect(dead_code, reason = "the import command calls it once the streamed import has a command"))]
 mod lightroom_stream;
 pub mod linear_dng;
 pub mod link;
@@ -281,9 +282,13 @@ pub enum EngineError {
     /// The job needs more than this computer can give it; `refusal` has the figures.
     #[error("{msg}")]
     ResourceLimit { refusal: refusal::Refusal, msg: String },
-    /// The job is large enough to ask about first; nothing ran. `review` says how large.
+    /// The command asks before it goes on (a large print, an import that updates photos …); nothing ran.
     #[error("{msg}")]
-    NeedsConfirmation { review: lcc_print::review::Review, msg: String },
+    NeedsConfirmation { question: import_question::Question, msg: String },
+    /// An import (or the taking back of one) began and did not come to its end. What it had done stays, and it can go on;
+    /// `report` is the result it would have returned, as far as it got.
+    #[error("{msg}")]
+    ImportStopped { how: import_question::StoppedHow, report: Box<Value>, msg: String },
     /// The catalog in memory was left half changed by an internal error and was not saved ([`torn`]). `state` says what
     /// became of the library: a frontend decides on it, not on the message.
     #[error("{msg}")]
@@ -299,7 +304,10 @@ pub enum EngineError {
 /// The diagnostics outcome of an engine error (issue #1363): a cancel, or a job that waits for a yes, is
 /// `cancelled` (nothing ran); anything else `failed`.
 pub(crate) fn diag_outcome(e: &EngineError) -> lcc_diag::Outcome {
-    if matches!(e, EngineError::Cancelled(_) | EngineError::NeedsConfirmation { .. }) {
+    let cancelled = |how: &import_question::StoppedHow| *how == import_question::StoppedHow::Cancelled;
+    if matches!(e, EngineError::Cancelled(_) | EngineError::NeedsConfirmation { .. })
+        || matches!(e, EngineError::ImportStopped { how, .. } if cancelled(how))
+    {
         lcc_diag::Outcome::Cancelled
     } else {
         lcc_diag::Outcome::Failed

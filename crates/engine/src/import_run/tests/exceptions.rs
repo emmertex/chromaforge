@@ -66,7 +66,7 @@ fn counters_overflow_and_missing_chunks_are_said_in_the_file() {
         }),
     );
     let unread: BTreeSet<u64> = [0u64, 2].into();
-    let w = write_exceptions_file(s.catalog_dir().unwrap(), id, &rec, &unread).unwrap();
+    let w = write_exceptions_file(s.catalog_dir().unwrap(), id, &rec, &unread, &[]).unwrap();
     assert_eq!((w.exceptions, w.counters, w.overflows, w.missing), (1, 1, 1, 2));
     let text = std::fs::read_to_string(exceptions_path(s.catalog_dir().unwrap(), id)).unwrap();
     let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();

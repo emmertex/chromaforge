@@ -64,6 +64,8 @@ pub enum TurnHost {
     Frame,
     /// Inside the command that is the import (the command line and MCP, where the import is itself a command).
     OwnCommand,
+    /// Inside the command that is the import, itself run by other commands (a played action): this many run in all.
+    Nested(u32),
 }
 
 impl TurnHost {
@@ -71,6 +73,7 @@ impl TurnHost {
         match self {
             TurnHost::Frame => 0,
             TurnHost::OwnCommand => 1,
+            TurnHost::Nested(depth) => depth,
         }
     }
 }
@@ -200,6 +203,11 @@ macro_rules! point {
 }
 
 impl Session {
+    /// The host for a run that the command that is running now drives.
+    pub(crate) fn command_host(&self) -> TurnHost {
+        if self.depth > 1 { TurnHost::Nested(self.depth) } else { TurnHost::OwnCommand }
+    }
+
     /// Whether an import or a start over holds the library ([`ImportRun`]): in memory only.
     pub fn import_active(&self) -> bool {
         self.import_run.strong_count() > 0
@@ -373,6 +381,15 @@ impl Session {
             Err(e) => return TurnOutcome::Refused(Refusal::Rejected(e)),
         };
         let photos = chunk_photos(&op);
+        // diagnostics: a turn that did something (one that waits comes back every frame)
+        let step = [("photos", lcc_diag::Val::U64(photos.len() as u64))];
+        let span = lcc_diag::span(lcc_diag::Subsystem::Commit, "import_turn", lcc_diag::Class::Top, &step);
+        let outcome = self.land_chunk(op, &photos, progress);
+        span.finish(if outcome == TurnOutcome::Landed { lcc_diag::Outcome::Ok } else { lcc_diag::Outcome::Failed });
+        outcome
+    }
+
+    fn land_chunk(&mut self, op: Op, photos: &[PhotoId], progress: &mut Progress) -> TurnOutcome {
         if let Err(e) = self.commit_unrecorded_chunk(op) {
             if self.catalog.is_suspect() {
                 return self.handed_to_reopen(false);
@@ -393,7 +410,7 @@ impl Session {
         if let Some(o) = self.checkpoint_chunk(progress) {
             return o;
         }
-        self.run_follow_ups(&photos, progress)
+        self.run_follow_ups(photos, progress)
     }
 
     /// One turn for the ending of an import: `ImportStatus(Complete | Forgotten)` or `ImportDrop`, applied alone and

@@ -168,6 +168,7 @@ impl Session {
             chunk_rows: super::CHUNK_ROWS,
             pack: PackLimits::default(),
             hook: None,
+            warnings: Vec::new(),
         })
     }
 
@@ -211,11 +212,12 @@ impl Session {
         Ok(run)
     }
 
-    /// The exceptions file of an import, made from its stored rows now (Forget calls this before it drops them).
-    pub fn write_import_exceptions(&self, import: ImportId) -> FileOutcome {
+    /// The exceptions file of an import, made from its stored rows now (Forget calls this before it drops them). `warnings`:
+    /// what the run that is ending was told of the source as a whole.
+    pub fn write_import_exceptions(&self, import: ImportId, warnings: &[String]) -> FileOutcome {
         let (Some(dir), Some(rec)) = (self.catalog_dir(), self.catalog.import(import)) else { return FileOutcome::NotAttempted };
         let unread = self.catalog.import_unread_exceptions(import);
-        match crate::guard::catch("the exceptions file", || super::exceptions_file::write_exceptions_file(dir, import, rec, &unread)) {
+        match crate::guard::catch("the exceptions file", || super::exceptions_file::write_exceptions_file(dir, import, rec, &unread, warnings)) {
             Ok(Ok(w)) => FileOutcome::Written(w),
             Ok(Err(e)) => {
                 log::error!("import: {e}");

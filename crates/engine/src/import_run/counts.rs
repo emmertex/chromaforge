@@ -30,40 +30,7 @@ use lcc_catalog::{Catalog, PhotoId};
 use super::plan::{Ticker, added_photos, albums_plan, before_from, newest_fps, removable_from, stacks_plan};
 use lcc_catalog::imports::{ChunkNo, Cursor, ImportId};
 
-/// What a Start over would do from here, in numbers. Each count says what it counts; the ones named `gone` are of records that
-/// are not in the library any more.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct StartOverCounts {
-    /// Photos the import added that are in the library, still to be removed.
-    pub photos_to_remove: u64,
-    /// Of those, the ones that have changed since the import (compared with the import's newest `fp` of each): they go, and
-    /// what was changed goes with them.
-    pub photos_to_remove_changed_since: u64,
-    /// Photos the import added that are not in the library any more.
-    pub photos_to_remove_gone: u64,
-    /// Updated photos that are in the library and have not changed since: their version from before the import is put back.
-    pub photos_to_restore: u64,
-    /// Updated photos that have changed since: they keep their current version.
-    pub photos_kept_changed_since: u64,
-    /// Updated photos that are not in the library any more.
-    pub photos_to_restore_gone: u64,
-    /// Albums the import added that go (a set or an album with nothing live inside it that stays).
-    pub albums_to_remove: u64,
-    /// Of those, the ones that hold a photo that the import did not add: the selection and its order go with the album.
-    pub albums_to_remove_with_other_photos: u64,
-    /// Albums the import added that are kept, because a live album inside them stays (and the folders above those).
-    pub albums_kept: u64,
-    /// Albums the import added that are not in the library any more.
-    pub albums_gone: u64,
-    /// Stacks the import added that go.
-    pub stacks_to_remove: u64,
-    /// Stacks the import added that are not in the library any more.
-    pub stacks_gone: u64,
-    /// Albums that the import did not add (the user's own, or an older import's) that hold photos that go.
-    pub other_albums_holding_removed: u64,
-    /// Virtual copies that the import did not add, made from photos that go.
-    pub other_copies_of_removed: u64,
-}
+pub use crate::import_question::StartOverCounts;
 
 /// Why no counts can be made: the import cannot be started over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

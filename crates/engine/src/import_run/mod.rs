@@ -76,6 +76,7 @@ mod bind;
 mod ending;
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lcc_catalog::imports::{
     BeforeChunk, ChunkRows, Cursor, ExceptionChunk, ExceptionKind, ExceptionLine, FailKind, ImportBegin, ImportChunk, ImportId, ImportKind,
@@ -296,6 +297,8 @@ pub struct Run {
     end: Option<Ended>,
     /// What became of the exceptions file, for the result.
     file: FileOutcome,
+    /// What is wrong with the source as a whole: at the head of the exceptions file.
+    warnings: Vec<String>,
     chunk_rows: usize,
     pack: PackLimits,
     hook: Option<TryHook>,
@@ -337,6 +340,12 @@ impl Run {
         &self.counts
     }
 
+    /// What is wrong with the source as a whole, for the head of the exceptions file. Not stored: the file of a run that goes
+    /// on later has what that run is told.
+    pub fn set_warnings(&mut self, warnings: Vec<String>) {
+        self.warnings = warnings;
+    }
+
     /// Cancel at the next step (between two turns): the import ends `Cancelled`, and what landed stays.
     pub fn cancel(&mut self) {
         self.cancel = true;
@@ -376,7 +385,7 @@ impl Run {
 
     /// The exceptions file from the stored rows of the import.
     fn write_file(&self, s: &Session) -> FileOutcome {
-        s.write_import_exceptions(self.core.id)
+        s.write_import_exceptions(self.core.id, &self.warnings)
     }
 
     /// End as `closed` says (the exceptions file is made when the way it ended wants one).
@@ -445,7 +454,22 @@ impl Run {
     /// Step until the run is over (for a caller inside a command): a backup that runs is waited for, a source that is not
     /// ready is waited for; a wait that this thread cannot end (an interaction, another command) is returned.
     pub fn drive(&mut self, s: &mut Session, host: TurnHost, source: &mut dyn UnitSource) -> Result<Ended, Wait> {
+        self.drive_until(s, host, source, &AtomicBool::new(false), &mut |_| {})
+    }
+
+    /// [`Run::drive`], cancelled between two turns once `stop` is set. `each` is told of every step that did something.
+    pub fn drive_until(
+        &mut self,
+        s: &mut Session,
+        host: TurnHost,
+        source: &mut dyn UnitSource,
+        stop: &AtomicBool,
+        each: &mut dyn FnMut(&Progress),
+    ) -> Result<Ended, Wait> {
         loop {
+            if stop.load(Ordering::Relaxed) {
+                self.cancel();
+            }
             match self.step(s, host, source) {
                 Step::Ended(e) => return Ok(e),
                 Step::Waits(Wait::Backup) => {
@@ -454,7 +478,7 @@ impl Run {
                 }
                 Step::Waits(w) => return Err(w),
                 Step::NeedsUnits => std::thread::sleep(std::time::Duration::from_millis(1)),
-                Step::Progress(_) => {}
+                Step::Progress(p) => each(&p),
             }
         }
     }

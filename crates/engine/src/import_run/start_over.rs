@@ -75,6 +75,7 @@
 //! | `Torn(t)` | `End::Torn(t)`, nothing written |
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lcc_catalog::imports::{
     BeforeChunk, ChunkNo, ChunkRows, Cursor, ExceptionChunk, FailKind, ImportChunk, ImportId, ImportKind, ImportRecord, ImportStatus, Phase,
@@ -112,7 +113,8 @@ pub enum StartOverRefusal {
 }
 
 /// What this run did, in numbers (see the module docs: per run).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OverCounts {
     /// Turns that landed (a phase's advance is one).
     pub turns: u64,
@@ -145,7 +147,8 @@ impl OverCounts {
 }
 
 /// What the state at the end says of the updated photos and the albums: the same whether the start over was interrupted or not.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OverFinal {
     /// Updated photos whose record is the before-image's now.
     pub restored: u64,
@@ -615,7 +618,16 @@ impl StartOverRun {
     /// Step until the run is over (for a caller inside a command): a backup that runs is waited for; a wait that this thread
     /// cannot end (an interaction, another command) is returned.
     pub fn drive(&mut self, s: &mut Session, host: TurnHost) -> Result<OverEnded, Wait> {
+        self.drive_until(s, host, &AtomicBool::new(false), &mut |_| {})
+    }
+
+    /// [`StartOverRun::drive`], cancelled between two turns once `stop` is set. `each` is told of every step that did something,
+    /// with what the run has done.
+    pub fn drive_until(&mut self, s: &mut Session, host: TurnHost, stop: &AtomicBool, each: &mut dyn FnMut(&OverCounts)) -> Result<OverEnded, Wait> {
         loop {
+            if stop.load(Ordering::Relaxed) {
+                self.cancel();
+            }
             match self.step(s, host) {
                 OverStep::Ended(e) => return Ok(e),
                 OverStep::Waits(Wait::Backup) => {
@@ -623,7 +635,7 @@ impl StartOverRun {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 OverStep::Waits(w) => return Err(w),
-                OverStep::Progress(_) => {}
+                OverStep::Progress(_) => each(&self.counts),
             }
         }
     }
