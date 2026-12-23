@@ -517,7 +517,7 @@ fn unix_secs() -> u64 {
     web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// `settings` with its camera profile id moved through `remap` (old id to new id, [`Session::library_profile_remap`]): `None`
+/// `settings` with its camera profile id moved through `remap` (old id to new id, [`Session::library_profile_remap_since`]): `None`
 /// when it names none of the ids the store renamed. The one place that moves a profile id, for the photos of a library and for
 /// a record put back from an older copy.
 pub(crate) fn moved_profile(settings: &lcc_develop::DevelopSettings, remap: &BTreeMap<String, String>) -> Option<lcc_develop::DevelopSettings> {
@@ -1759,12 +1759,16 @@ impl Session {
         self.app_store.as_ref().and_then(|s| s.merged.iter().find(|m| same_path(Path::new(&m.library), &dir)).cloned())
     }
 
-    /// The profile ids that the shared store renamed when the open library was merged into it, old id to new id (`None`: the
-    /// library keeps its own store, or the merge renamed none). The one map: [`Session::apply_store_remap`] moves the photos
-    /// of the library through it once, and a record that comes back from an old copy (a restored before-image of an import)
-    /// is moved through it by whoever puts it back ([`moved_profile`]).
-    pub(crate) fn library_profile_remap(&self) -> Option<BTreeMap<String, String>> {
-        self.library_merge().map(|m| m.remap).filter(|r| !r.is_empty())
+    /// The profile ids that the shared store renamed when the open library was merged into it, old id to new id, for a record
+    /// that was copied at `copied` or later (ISO 8601) and is put back now ([`moved_profile`]; the photos of the library were
+    /// moved once, by [`Session::apply_store_remap`]). `None`: the library keeps its own store, the merge renamed none, or
+    /// **the library was merged at `copied` or before it**. The store gives an id away only because it has a profile of its own
+    /// under it, so a record copied after the merge that names the old id means the store's profile, and moving it would
+    /// change how the photo looks. `None` too when a time cannot be read: the record is put back as it was.
+    pub(crate) fn library_profile_remap_since(&self, copied: &str) -> Option<BTreeMap<String, String>> {
+        let m = self.library_merge()?;
+        let after = lcc_catalog::dates::instant(&m.at)? > lcc_catalog::dates::instant(copied)?;
+        (after && !m.remap.is_empty()).then_some(m.remap)
     }
 
     /// The open library's photos that name a profile id the store changed when it was merged move to

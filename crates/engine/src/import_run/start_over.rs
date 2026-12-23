@@ -37,8 +37,8 @@
 //!    inside a group), positioned by `BeforeChunk::locate`, never by dividing by the group size. A photo that is gone from the
 //!    library, or that the import added, is passed over. A photo whose live `fp` is the `fp` of the newest row of the import for
 //!    it is replaced by `restored(before, live)` (`replace_photo_ops`: one record, as an update puts it), and its camera profile
-//!    id is moved through the shared store's recorded rename map when the library uses the store ([`crate::app_store`]). Any
-//!    other photo keeps its current version. **A photo behind the cursor is never judged again**: restored, its `fp` is the
+//!    id is moved through the shared store's recorded rename map when the library uses the store and was merged into it after
+//!    the import began (`Session::library_profile_remap_since`). Any other photo keeps its current version. **A photo behind the cursor is never judged again**: restored, its `fp` is the
 //!    before-image's, which is not what the import's row says.
 //!
 //! A group that does not unpack, or does not hold exactly its photos, ends the run `Failed(Internal)` before anything of that
@@ -687,7 +687,11 @@ impl StartOverRun {
     fn step_work(&mut self, s: &mut Session, host: TurnHost) -> OverStep {
         self.state = State::Work;
         let (id, limit, cursor) = (self.core.id, self.turn_rows, self.cursor);
-        let remap = s.library_profile_remap();
+        // (the before-images are from after the import began: the ids the store renamed before that are not theirs)
+        let remap = match cursor {
+            Cursor::RestorePhotos { .. } => s.catalog.import(id).and_then(|r| s.library_profile_remap_since(&r.header.started)),
+            _ => None,
+        };
         let mut bound = Bound::default();
         let outcome = {
             let cache = &mut self.cache;

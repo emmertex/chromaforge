@@ -127,12 +127,6 @@ fn counts_of_a_start_over_that_was_stopped_are_what_is_left_and_never_judge_a_re
         assert!(c.photos_to_remove <= last.photos_to_remove && c.photos_to_restore <= last.photos_to_restore, "{cursor:?}: {c:?}");
         assert_eq!((c.photos_kept_changed_since, c.photos_to_remove_changed_since), (0, 0), "{cursor:?}: nobody touched anything");
         if kind == ImportKind::StartOver {
-            let live_added =
-                i.s.catalog
-                    .photos()
-                    .filter(|p| p.copy_of.is_some() || src.masters.iter().any(|m| matches!(&p.source, Source::File{path} if *path == m.path)))
-                    .count();
-            let _ = live_added;
             match cursor {
                 Cursor::RemoveAlbums => assert_eq!(c.photos_to_remove, first.photos_to_remove),
                 Cursor::StripAlbums { .. } => assert_eq!((c.albums_to_remove, c.stacks_to_remove), (0, 0), "the albums are done"),

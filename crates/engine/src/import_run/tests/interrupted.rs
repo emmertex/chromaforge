@@ -71,26 +71,22 @@ fn passes(src: &Src, before: &Before, update: bool, rows: usize) -> Vec<(&'stati
     let ended = finish(&mut s, &mut run, &mut Synth::new(src.clone()));
     let passed = fault::take_passed();
     assert_eq!(ended.end, End::Complete);
-    let mut seen: Vec<(&'static str, usize)> = Vec::new();
-    let mut out = Vec::new();
-    for p in passed {
-        let n = match seen.iter_mut().find(|(q, _)| *q == p) {
-            Some((_, n)) => {
-                *n += 1;
-                *n
-            }
-            None => {
-                seen.push((p, 0));
-                0
-            }
-        };
-        out.push((p, n));
-    }
-    out
+    numbered(passed)
 }
 
 #[test]
+fn a_failure_in_a_whole_import_ends_in_the_same_library_after_a_continue() {
+    sweep_reopened(Sweep::Some);
+}
+
+#[test]
+#[ignore = "takes minutes: every pass of every point"]
 fn a_failure_at_every_step_of_a_whole_import_ends_in_the_same_library_after_a_continue() {
+    sweep_reopened(Sweep::Every);
+}
+
+/// A failure, then the process ends: the library is opened from what is on disk, and the import goes on.
+fn sweep_reopened(sweep: Sweep) {
     let (src, before) = mixed();
     let (update, rows) = (true, 4);
     let (want, want_rows) = uninterrupted(&src, &before, update, rows);
@@ -102,33 +98,27 @@ fn a_failure_at_every_step_of_a_whole_import_ends_in_the_same_library_after_a_co
     }
     assert!(all.len() > 100, "{}", all.len());
     let mut ended_how: BTreeMap<String, usize> = BTreeMap::new();
-    for (i, (point, nth)) in all.iter().enumerate() {
-        for action in [Action::Fail, Action::Panic, Action::Full] {
-            // (a full drive only at the first pass of each point: the same code runs)
-            if action == Action::Full && *nth > 0 {
-                continue;
-            }
-            let (dir, mut s) = library(&format!("sweep-{i}-{action:?}"), &src, &before);
-            let mut run = s.begin_import(begin_source(update), RunOptions::default()).unwrap();
-            run.set_chunk_rows(rows);
-            fault::arm_point(point, *nth, action);
-            let ended = finish(&mut s, &mut run, &mut Synth::new(src.clone()));
-            fault::disarm_points();
-            *ended_how.entry(format!("{:?}", std::mem::discriminant(&ended.end))).or_default() += 1;
-            // the process ends here: the library is opened from what is on disk
-            drop(run);
-            drop(s);
-            let mut s = reopen(&dir);
-            if s.catalog.imports().values().all(|r| r.header.status == ImportStatus::Complete) && !s.catalog.imports().is_empty() {
-                // (the fault came at the last step: it was after the end, or the end did not need it)
-            } else {
-                let again = go_on(&mut s, &src, update, rows, RunOptions::default());
-                assert_eq!(again.end, End::Complete, "{point}#{nth} {action:?}: {again:?} after {:?}", ended.end);
-            }
-            assert_eq!(canonical(&s.catalog), want, "{point}#{nth} {action:?} ({:?})", ended.end);
-            assert_eq!(rows_of(&s), want_rows, "{point}#{nth} {action:?}");
-            assert_eq!(s.catalog.imports().len(), 1, "{point}#{nth} {action:?}");
+    for (i, (point, nth, action)) in faults(&all, sweep).into_iter().enumerate() {
+        let (dir, mut s) = library(&format!("sweep-{i}-{action:?}"), &src, &before);
+        let mut run = s.begin_import(begin_source(update), RunOptions::default()).unwrap();
+        run.set_chunk_rows(rows);
+        fault::arm_point(point, nth, action);
+        let ended = finish(&mut s, &mut run, &mut Synth::new(src.clone()));
+        fault::disarm_points();
+        *ended_how.entry(format!("{:?}", std::mem::discriminant(&ended.end))).or_default() += 1;
+        // the process ends here: the library is opened from what is on disk
+        drop(run);
+        drop(s);
+        let mut s = reopen(&dir);
+        if s.catalog.imports().values().all(|r| r.header.status == ImportStatus::Complete) && !s.catalog.imports().is_empty() {
+            // (the fault came at the last step: it was after the end, or the end did not need it)
+        } else {
+            let again = go_on(&mut s, &src, update, rows, RunOptions::default());
+            assert_eq!(again.end, End::Complete, "{point}#{nth} {action:?}: {again:?} after {:?}", ended.end);
         }
+        assert_eq!(canonical(&s.catalog), want, "{point}#{nth} {action:?} ({:?})", ended.end);
+        assert_eq!(rows_of(&s), want_rows, "{point}#{nth} {action:?}");
+        assert_eq!(s.catalog.imports().len(), 1, "{point}#{nth} {action:?}");
     }
     // (every kind of end was met: the sweep reached failures, tears and completions)
     assert!(ended_how.len() >= 2, "{ended_how:?}");
@@ -142,22 +132,7 @@ fn a_process_that_ends_at_a_point_of_a_whole_import_leaves_a_library_that_contin
     let (update, rows) = (true, 4);
     let (want, want_rows) = uninterrupted(&src, &before, update, rows);
     let all = passes(&src, &before, update, rows);
-    // the first and the last pass of each point, and one in the middle
-    let mut picks: Vec<(&'static str, usize)> = Vec::new();
-    let mut names: Vec<&'static str> = Vec::new();
-    for (p, _) in &all {
-        if !names.contains(p) {
-            names.push(p);
-        }
-    }
-    for name in names {
-        let of: Vec<usize> = all.iter().filter(|(p, _)| *p == name).map(|(_, n)| *n).collect();
-        for n in [of.first(), of.get(of.len() / 2), of.last()].into_iter().flatten() {
-            if !picks.contains(&(name, *n)) {
-                picks.push((name, *n));
-            }
-        }
-    }
+    let picks = first_middle_last(&all);
     for (k, (point, nth)) in picks.iter().enumerate() {
         let (dir, s) = library(&format!("kill-{k}"), &src, &before);
         drop(s);
@@ -226,38 +201,42 @@ fn the_library_closed_under_a_run_ends_it_as_interrupted_and_writes_nothing() {
 
 #[test]
 fn an_import_that_failed_goes_on_in_the_same_session_once_the_cause_is_gone() {
+    sweep_same_session(Sweep::Some);
+}
+
+#[test]
+#[ignore = "takes minutes: every pass of every point"]
+fn an_import_that_failed_at_any_step_goes_on_in_the_same_session_once_the_cause_is_gone() {
+    sweep_same_session(Sweep::Every);
+}
+
+fn sweep_same_session(sweep: Sweep) {
     let (src, before) = mixed();
     let (update, rows) = (true, 4);
     let (want, want_rows) = uninterrupted(&src, &before, update, rows);
     let all = passes(&src, &before, update, rows);
-    let names: BTreeSet<&'static str> = all.iter().map(|(p, _)| *p).collect();
-    for point in names {
-        let last = all.iter().filter(|(p, _)| *p == point).count() - 1;
-        for nth in BTreeSet::from([0, last / 2, last]) {
-            for action in [Action::Full, Action::Fail, Action::Panic] {
-                let what = format!("{point}#{nth} {action:?}");
-                let (dir, mut s) = library("same-session", &src, &before);
-                let mut run = s.begin_import(begin_source(update), RunOptions::default()).unwrap();
-                run.set_chunk_rows(rows);
-                fault::arm_point(point, nth, action);
-                let first = finish(&mut s, &mut run, &mut Synth::new(src.clone()));
-                fault::disarm_points();
-                // (an ending that was not durable is over in memory: the next save writes it, there is nothing to continue)
-                let over = s.catalog.import(first.import).is_some_and(|r| r.header.status.is_terminal());
-                if first.end != End::Complete && !over {
-                    let again = go_on(&mut s, &src, update, rows, RunOptions::default());
-                    assert_eq!(again.end, End::Complete, "{what}: {again:?} after {:?}", first.end);
-                }
-                assert_eq!(canonical(&s.catalog), want, "{what}: {:?}", first.end);
-                s.persist().unwrap_or_else(|e| panic!("{what}: {e}"));
-                drop(s);
-                // and what the session showed is what is on disk
-                let s = reopen(&dir);
-                assert_eq!(canonical(&s.catalog), want, "{what}, opened again");
-                assert_eq!(rows_of(&s), want_rows, "{what}, opened again");
-                let status = s.catalog.import(s.catalog.imports().keys().copied().next().unwrap()).unwrap().header.status;
-                assert_eq!((s.catalog.imports().len(), status), (1, ImportStatus::Complete), "{what}");
-            }
+    for (point, nth, action) in faults(&all, sweep) {
+        let what = format!("{point}#{nth} {action:?}");
+        let (dir, mut s) = library("same-session", &src, &before);
+        let mut run = s.begin_import(begin_source(update), RunOptions::default()).unwrap();
+        run.set_chunk_rows(rows);
+        fault::arm_point(point, nth, action);
+        let first = finish(&mut s, &mut run, &mut Synth::new(src.clone()));
+        fault::disarm_points();
+        // (an ending that was not durable is over in memory: the next save writes it, there is nothing to continue)
+        let over = s.catalog.import(first.import).is_some_and(|r| r.header.status.is_terminal());
+        if first.end != End::Complete && !over {
+            let again = go_on(&mut s, &src, update, rows, RunOptions::default());
+            assert_eq!(again.end, End::Complete, "{what}: {again:?} after {:?}", first.end);
         }
+        assert_eq!(canonical(&s.catalog), want, "{what}: {:?}", first.end);
+        s.persist().unwrap_or_else(|e| panic!("{what}: {e}"));
+        drop(s);
+        // and what the session showed is what is on disk
+        let s = reopen(&dir);
+        assert_eq!(canonical(&s.catalog), want, "{what}, opened again");
+        assert_eq!(rows_of(&s), want_rows, "{what}, opened again");
+        let status = s.catalog.import(s.catalog.imports().keys().copied().next().unwrap()).unwrap().header.status;
+        assert_eq!((s.catalog.imports().len(), status), (1, ImportStatus::Complete), "{what}");
     }
 }

@@ -357,13 +357,28 @@ fn a_start_over_writes_no_exceptions_file_whatever_way_it_ends() {
 // ---- the shared store's profile renames
 
 #[test]
-fn a_restored_record_names_the_profile_the_shared_store_renamed_it_to() {
+fn a_restored_record_names_the_profile_the_shared_store_renamed_it_to_if_the_store_did_so_after_the_import_began() {
     let root = lcc_testkit::TempDir::new("ir-over-store");
     let (store, lib) = (root.join("store"), root.join("lib"));
     let src = Src::masters(6, 0);
     let before = Before { masters: src.masters.iter().map(|m| (m.id, Was::Different)).collect(), existing_album: None };
-    for (uses_store, renamed) in [(true, true), (true, false), (false, true)] {
-        let tag = format!("profile-{uses_store}-{renamed}");
+    // (the import began at 2026-12-22T10:00:00, read as UTC. When the library was merged, and what a restored photo is to name.)
+    const AFTER: &str = "2026-12-22T10:00:01";
+    let cases = [
+        (true, Some(AFTER), "lut:new"),
+        (true, None, "lut:old"),
+        (false, Some(AFTER), "lut:old"),
+        // merged before the import began: "lut:old" of the before-image is the store's own profile, which has kept that id
+        (true, Some("2026-12-22T09:59:59"), "lut:old"),
+        (true, Some("2026-12-22T10:00:00"), "lut:old"),
+        // times with a zone are compared as times, not as text
+        (true, Some("2026-12-22T09:00:00-05:00"), "lut:new"),
+        (true, Some("2026-12-22T11:00:00+05:00"), "lut:old"),
+        // a time that cannot be read: the record comes back as it was
+        (true, Some(""), "lut:old"),
+    ];
+    for (k, (uses_store, merged_at, want)) in cases.into_iter().enumerate() {
+        let tag = format!("profile-{k}-{uses_store}");
         let lib = lib.join(&tag);
         let mut s = Session::new().with_app_store(&store);
         s.open_library(&lib, false).unwrap();
@@ -385,7 +400,7 @@ fn a_restored_record_names_the_profile_the_shared_store_renamed_it_to() {
             s.store_use_library(true).unwrap();
             assert!(!s.uses_app_store());
         }
-        if renamed {
+        if let Some(at_time) = merged_at {
             // (the store gave the profile of this library a new id when the library was merged into it; the photos moved, once)
             let here = s.library.as_ref().unwrap().dir.clone();
             let merged = &mut s.app_store.as_mut().unwrap().merged;
@@ -396,12 +411,11 @@ fn a_restored_record_names_the_profile_the_shared_store_renamed_it_to() {
             let record = merged.iter_mut().find(|m| crate::app_store::same_path(std::path::Path::new(&m.library), &here)).expect("a record");
             record.remap = [("lut:old".to_string(), "lut:new".to_string())].into();
             record.remapped = true;
+            record.at = at_time.to_string();
         }
-        assert_eq!(s.library_profile_remap().is_some(), uses_store && renamed, "{tag}");
         assert_eq!(start_over(&mut s, c.id, 4).end, End::Complete, "{tag}");
-        let want = if uses_store && renamed { "lut:new" } else { "lut:old" };
         for id in &ids {
-            assert_eq!(live(&s, *id).develop.profile.id, want, "{tag}");
+            assert_eq!(live(&s, *id).develop.profile.id, want, "{tag}: merged at {merged_at:?}");
         }
         // everything but the profile id is as it was
         let mut now = dump(&s.catalog);

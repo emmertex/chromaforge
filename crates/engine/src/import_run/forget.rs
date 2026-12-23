@@ -10,7 +10,8 @@
 //! **Refused**, typed ([`ForgetRefusal`]): an import that is unknown or over, a run that is active (or no library folder), and a
 //! start over that is unfinished (`Running`, `Interrupted`, `Cancelled`: Continue can still finish it).
 //!
-//! **Order**: the exceptions file first ([`Session::write_import_exceptions`]); if that fails nothing else happens and the outcome
+//! **Order**: whether the library is held (a backup, an interaction, another command), before anything is written. Then the
+//! exceptions file ([`Session::write_import_exceptions`]); if that fails nothing else happens and the outcome
 //! says so ([`ForgetOutcome::ExceptionsFailed`]). Then [`Session::terminal_turn`] with `ImportStatus(Forgotten)`, whose
 //! [`TurnOutcome`] is every one answered: a wait is returned ([`ForgetOutcome::Waits`]), not looped. Forget holds the run guard
 //! while it works and lets go at the end, so nothing else begins in between.
@@ -69,8 +70,7 @@ pub enum ForgetOutcome {
     Refused(ForgetRefusal),
     /// The exceptions file could not be written: nothing else was done.
     ExceptionsFailed(FailKind),
-    /// A backup, an interaction or another command holds the library: nothing was changed (the exceptions file may have been
-    /// written; it is derived and made again). Try again at the next frame.
+    /// A backup, an interaction or another command holds the library: nothing was done. Try again at the next frame.
     Waits(Wait),
     /// Nothing was applied.
     NotDone(FailKind),
@@ -99,6 +99,10 @@ impl Session {
         let damaged = self.catalog.import_is_damaged(import);
         if !damaged && h.kind == ImportKind::StartOver && matches!(h.status, ImportStatus::Running | ImportStatus::Cancelled) {
             return ForgetOutcome::Refused(ForgetRefusal::UnfinishedStartOver);
+        }
+        // (asked again every frame while it waits: the exceptions file is not written each time)
+        if let Some(w) = self.turn_waits(host) {
+            return ForgetOutcome::Waits(w);
         }
         let guard = match self.begin_import_run() {
             Ok(g) => g,

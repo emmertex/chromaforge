@@ -126,7 +126,6 @@ fn a_start_over_that_is_unfinished_is_not_forgotten_and_one_that_failed_or_is_da
     assert_eq!(forget(&mut s, id), ForgetOutcome::Refused(ForgetRefusal::UnfinishedStartOver));
     assert_eq!(state(&s), landed, "nothing changed");
     assert!(!file.exists(), "not the exceptions file either");
-    assert!(!exceptions_path(s.catalog_dir().unwrap(), id).exists() || { true });
     s.catalog.apply(Op::ImportStatus { import: id, status: ImportStatus::Cancelled }).unwrap();
     assert_eq!(forget(&mut s, id), ForgetOutcome::Refused(ForgetRefusal::UnfinishedStartOver));
     // failed: a start over that fails every time needs a way out; it says what is left
@@ -209,8 +208,11 @@ fn a_forget_that_waits_is_returned_not_looped_and_goes_through_when_the_wait_is_
     s.selection = crate::Selection::single(s.catalog.photos().next().unwrap().id);
     s.begin_interaction("drag").unwrap();
     let landed = state(&s);
+    let file = exceptions_path(s.catalog_dir().unwrap(), id);
+    let _ = std::fs::remove_file(&file);
     assert_eq!(forget(&mut s, id), ForgetOutcome::Waits(Wait::Interaction));
     assert_eq!(state(&s), landed);
+    assert!(!file.exists(), "a Forget that waits is asked again every frame: it does not write the file each time");
     assert!(!s.import_active());
     s.end_interaction().unwrap();
     assert!(matches!(forget(&mut s, id), ForgetOutcome::Forgotten(_)));

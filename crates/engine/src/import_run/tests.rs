@@ -83,6 +83,44 @@ pub(super) fn no_left_out() -> BTreeSet<(char, i64)> {
     BTreeSet::new()
 }
 
+// ---- the passes of the fault points
+
+/// Which passes a sweep takes. A sweep of every pass is some hundred libraries, each saved many times: minutes. The everyday
+/// tests take the first, the middle and the last pass of each point; the sweeps of all of them are run by hand (`--ignored`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Sweep {
+    Every,
+    Some,
+}
+
+/// Every pass of every point that was listed, in order, with how often each was passed before.
+pub(super) fn numbered(passed: Vec<&'static str>) -> Vec<(&'static str, usize)> {
+    let mut seen: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut number = |p| {
+        let n = seen.entry(p).or_default();
+        *n += 1;
+        *n - 1
+    };
+    passed.into_iter().map(|p| (p, number(p))).collect()
+}
+
+/// The passes of `all` that `sweep` takes, each with the ways it fails (a full drive only at the first pass of a point: the
+/// same code runs at the later ones).
+pub(super) fn faults(all: &[(&'static str, usize)], sweep: Sweep) -> Vec<(&'static str, usize, Action)> {
+    let picked = if sweep == Sweep::Every { all.to_vec() } else { first_middle_last(all) };
+    let ways = |nth: usize| [Action::Fail, Action::Panic, Action::Full].into_iter().filter(move |a| *a != Action::Full || nth == 0);
+    picked.into_iter().flat_map(|(p, nth)| ways(nth).map(move |a| (p, nth, a))).collect()
+}
+
+/// The first, the middle and the last pass of each point, each once.
+pub(super) fn first_middle_last(all: &[(&'static str, usize)]) -> Vec<(&'static str, usize)> {
+    let mut count: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for (p, _) in all {
+        *count.entry(p).or_default() += 1;
+    }
+    count.into_iter().flat_map(|(p, n)| BTreeSet::from([0, n / 2, n - 1]).into_iter().map(move |k| (p, k))).collect()
+}
+
 // ---- a start over
 
 /// Step a start over until it is over.

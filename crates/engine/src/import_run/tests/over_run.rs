@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 
 use super::*;
 
-const SIZES: [usize; 6] = [1, 3, 4, 50, 51, 10_000];
+/// (the sources here are smaller than a group of 50: the sizes around one have a test of their own)
+const SIZES: [usize; 4] = [1, 3, 4, 10_000];
 
 fn cases() -> Vec<(&'static str, Src, Before)> {
     let (small, mixed_before) = mixed();
