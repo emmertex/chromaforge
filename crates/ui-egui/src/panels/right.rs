@@ -130,7 +130,8 @@ pub(crate) fn tool_only(app: &mut LccApp, ui: &mut egui::Ui) {
     }
 }
 
-const SYNC_BAR_H: f32 = 44.0;
+/// The height of the Classic look's footer (Previous / Reset and the Auto Sync switch) under the right panel's body.
+pub(crate) const SYNC_BAR_H: f32 = 44.0;
 const SYNC_SWITCH_PASS: &str = "rightPanelAutoSyncSwitchPass";
 
 /// True when the Develop panel's own Auto Sync switch was drawn in this pass, so the bottom bar can leave its copy out.
@@ -1682,7 +1683,12 @@ pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
                 Some(kws)
             }
             Some(super::keywording::Picked::Typed) => Some(as_typed(app, &text)),
-            None if returned => Some(as_typed(app, &text)),
+            // Return takes the one keyword of a typed name, wherever it sits; the "new keyword" line
+            // (`Picked::Typed`) is how to make another of that name
+            None if returned => {
+                let catalog = &app.session.catalog;
+                Some(text.split(',').map(|s| catalog.keyword_on_return(s)).filter(|s| !s.is_empty()).collect())
+            }
             None => None,
         };
         if let Some(kws) = adding

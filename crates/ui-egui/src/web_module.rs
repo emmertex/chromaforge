@@ -529,7 +529,9 @@ fn start(app: &mut LccApp, id: &str, engine_id: &'static str, p: &Value) -> Resu
             crate::pick::Picked::Unavailable => Err(crate::i18n::tr("No folder dialog here: use web.export {dir}").to_string().into()),
         };
     }
-    let job = lcc_engine::cmd::web::prepare(&mut app.session, engine_id, p).map_err(CommandError::from)?;
+    let mut job = lcc_engine::cmd::web::prepare(&mut app.session, engine_id, p).map_err(CommandError::from)?;
+    // the privacy choices as the library has them as the run starts (FX-243)
+    job.refresh_privacy(&app.session);
     let open_index = (p.get("openInBrowser").and_then(Value::as_bool) == Some(true))
         .then(|| p.get("dir").and_then(Value::as_str).map(|d| std::path::Path::new(d).join("index.html")))
         .flatten();
@@ -650,13 +652,17 @@ fn background_text(r: Result<Value, String>) -> String {
     }
 }
 
-fn result_text(r: Result<Value, String>) -> String {
+pub(crate) fn result_text(r: Result<Value, String>) -> String {
     match r {
-        Ok(v) => match (v.get("url"), v.get("files"), v.get("photos")) {
-            (Some(Value::String(u)), _, _) => crate::i18n::tr_format!("{n} photos shared: {u}", n = v.field("uploaded"), u = u),
-            (_, Some(f), Some(p)) => crate::i18n::tr_format!("{p} photos, {f} files", p = p, f = f),
-            _ => v.to_string(),
-        },
+        Ok(v) => {
+            let text = match (v.get("url"), v.get("files"), v.get("photos")) {
+                (Some(Value::String(u)), _, _) => crate::i18n::tr_format!("{n} photos shared: {u}", n = v.field("uploaded"), u = u),
+                (_, Some(f), Some(p)) => crate::i18n::tr_format!("{p} photos, {f} files", p = p, f = f),
+                _ => v.to_string(),
+            };
+            // what an image's render left out without failing
+            text + &crate::export_task::warnings_note(&lcc_engine::export_warnings::warnings_of(&v))
+        }
         Err(e) => e,
     }
 }
@@ -694,6 +700,16 @@ fn share_section(ui: &mut egui::Ui, app: &mut LccApp, st: &mut WebUi) {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use serde_json::json;
+
+    /// What the gallery's renders left out is on the notice after an export, upload or share.
+    #[test]
+    fn a_result_with_warnings_says_so() {
+        let clean = super::result_text(Ok(json!({"files": 3, "photos": 1})));
+        let warned = super::result_text(Ok(json!({"files": 3, "photos": 1, "warnings": ["a.jpg: left out", "b.jpg: left out"]})));
+        assert_eq!(warned, format!("{clean} · 2 warnings: a.jpg: left out"));
+        let shared = super::result_text(Ok(json!({"url": "https://h/s", "uploaded": 1, "warnings": ["a.jpg: left out"]})));
+        assert!(shared.ends_with(" · 1 warning: a.jpg: left out"), "{shared}");
+    }
 
     use crate::LccApp;
     use crate::headless::Headless;

@@ -187,6 +187,43 @@ fn copies_are_written_in_large_chunks() {
     }
 }
 
+/// The one chunked copy can be told to stop: `before` is asked ahead of every chunk (the first too) with the bytes copied
+/// so far, and its error ends the copy as it is, with only the chunks before it written. An export's large Original
+/// copy ([`crate::export::copy_file`]) is this copy, so it is counted for the thread's I/O job as every other copy is.
+#[test]
+fn the_chunked_copy_asks_before_each_chunk_and_an_export_copy_is_counted() {
+    use crate::import_move::{COPY_CHUNK, copy_in_chunks_checked};
+    let src: Vec<u8> = (0..3 * COPY_CHUNK + 7).map(|i| (i % 251) as u8).collect();
+    let mut asked = Vec::new();
+    let mut out = CountedWrites::default();
+    let n = copy_in_chunks_checked(&mut Trickle(&src), &mut out, &mut |copied| {
+        asked.push(copied);
+        Ok(())
+    })
+    .unwrap();
+    let chunk = COPY_CHUNK as u64;
+    assert_eq!((n, asked), (src.len() as u64, vec![0, chunk, 2 * chunk, 3 * chunk, 3 * chunk + 7]));
+    // stopped by the check before the third chunk: two chunks are written, and the error is the check's own
+    let mut out = CountedWrites::default();
+    let err = copy_in_chunks_checked(&mut Trickle(&src), &mut out, &mut |copied| {
+        if copied >= 2 * chunk { Err(std::io::Error::other("stop here")) } else { Ok(()) }
+    })
+    .unwrap_err();
+    assert_eq!((err.to_string().as_str(), out.data.len()), ("stop here", 2 * COPY_CHUNK));
+    // an export's copy of a large file is counted for the job, written on its destination and read on its source
+    let base = temp_dir("export-copy-counted");
+    let (from, to) = (base.join("big.bin"), base.join("out").join("copy.bin"));
+    std::fs::write(&from, &src).unwrap();
+    let job = io_job();
+    let copied =
+        crate::memory::with_job(Some(job.clone()), || crate::export::copy_file(&from, src.len() as u64, &to.to_string_lossy(), true, &|| false));
+    assert_eq!(copied, Ok(true));
+    let m = job.moved();
+    assert_eq!((m.read, m.written), (src.len() as u64, src.len() as u64));
+    assert_eq!(std::fs::read(&to).unwrap(), src);
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
 /// A job state for the thread, on a fake clock.
 fn io_job() -> std::sync::Arc<crate::io_sched::JobState> {
     let clock: std::sync::Arc<dyn crate::io_sched::clock::Clock> = std::sync::Arc::new(crate::io_sched::clock::FakeClock::default());

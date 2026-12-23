@@ -523,6 +523,79 @@ fn edit_in_copy_formats_png_float_tiff_exr_and_dng() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Lens Blur with no depth model: every render of the photo warns that it used the subject instead.
+fn lens_blur_warning(s: &mut Session, id: PhotoId) -> String {
+    s.selection = crate::Selection::single(id);
+    s.execute("lensBlur.set", &json!({"amount": 60})).unwrap();
+    lcc_pipeline::lens_blur::NO_MODEL_WARNING.to_string()
+}
+
+fn warnings_of(r: &serde_json::Value) -> String {
+    r["warnings"].as_array().cloned().unwrap_or_default().iter().filter_map(|w| w.as_str()).collect::<Vec<_>>().join(" | ")
+}
+
+/// What a render leaves out without failing is in the result of every Edit In command: every copy format, the layered
+/// PSD and the external editor's copy (they reported a clean success).
+#[test]
+fn edit_in_results_carry_the_render_warnings() {
+    let dir = temp_dir("warn");
+    let (a, b) = (dir.join("pier.png"), dir.join("mole.png"));
+    write_png(&a, 5, 24, 16);
+    write_png(&b, 90, 24, 16);
+    let mut s = session(&dir);
+    let (first, second) = (import(&mut s, &a), import(&mut s, &b));
+    let clean = s.execute("photo.editIn", &json!({"id": second.0, "preset": "External Editor"})).unwrap();
+    assert!(clean.get("warnings").is_none(), "{clean}");
+    let want = lens_blur_warning(&mut s, first);
+    for (format, depth) in [("tiff", 16), ("tiff", 32), ("png", 8), ("exr", 16), ("psd", 16)] {
+        let r = s.execute("photo.editIn", &json!({"id": first.0, "preset": "External Editor", "format": format, "bitDepth": depth})).unwrap();
+        assert!(warnings_of(&r).contains(&want), "{format} {depth}: {r}");
+    }
+    let r = s.execute("photo.openAsLayers", &json!({"ids": [first.0, second.0]})).unwrap();
+    assert!(warnings_of(&r).contains(&format!("pier: {want}")), "names the layer: {r}");
+    let r = s.execute("photo.editExternal", &json!({"ids": [second.0, first.0]})).unwrap();
+    assert!(warnings_of(&r).contains(&want), "{r}");
+    assert!(warnings_of(&r["copies"][1]).contains(&want) && r["copies"][0].get("warnings").is_none(), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The external editor's copy is written as a new file: a name the look before the render found free but the write
+/// does not (here a link to nowhere) is left alone and the next number taken.
+#[cfg(unix)]
+#[test]
+fn an_external_editor_copy_never_replaces_what_is_at_the_name() {
+    let dir = temp_dir("noreplace");
+    let src = dir.join("cove.png");
+    write_png(&src, 5, 24, 16);
+    let mut s = session(&dir);
+    let id = import(&mut s, &src);
+    let taken = dir.join("cove-Edit.tif");
+    let elsewhere = dir.join("elsewhere.tif");
+    std::os::unix::fs::symlink(&elsewhere, &taken).unwrap();
+    let r = s.execute("photo.editExternal", &json!({"ids": [id.0]})).unwrap();
+    assert!(r["path"].as_str().unwrap().ends_with("cove-Edit-2.tif"), "{r}");
+    assert!(std::fs::symlink_metadata(&taken).unwrap().file_type().is_symlink() && !elsewhere.exists(), "the link is as it was");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A title longer than a file system's name no longer fails Edit In with "File name too long".
+#[test]
+fn a_long_title_in_the_naming_still_gives_a_file() {
+    let dir = temp_dir("long");
+    let src = dir.join("quay.png");
+    write_png(&src, 5, 24, 16);
+    let mut s = session(&dir);
+    let id = import(&mut s, &src);
+    s.selection = crate::Selection::single(id);
+    s.execute("photo.setMeta", &json!({"title": "é".repeat(200)})).unwrap();
+    let r = s.execute("photo.editIn", &json!({"id": id.0, "preset": "External Editor", "naming": "{title}"})).unwrap();
+    let name = Path::new(r["path"].as_str().unwrap()).file_name().unwrap().to_string_lossy().to_string();
+    assert!(name.ends_with(".tif") && name.len() <= crate::rename::MAX_NAME_BYTES, "{} bytes", name.len());
+    let r = s.execute("photo.openAsLayers", &json!({"ids": [id.0, id.0], "name": "n".repeat(300)})).unwrap();
+    assert!(Path::new(r["path"].as_str().unwrap()).is_file(), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A tiny RGGB DNG the library imports as a raw (the DNG copy keeps its data).
 fn test_dng() -> Vec<u8> {
     let (w, h) = (64usize, 48usize);
@@ -596,5 +669,86 @@ fn a_preset_depth_is_checked_against_its_format() {
     assert!(e.contains("bit depth 32") && e.contains("PSD"), "{e}");
     let e = s.execute("editIn.savePreset", &json!({"name": "Exr 8", "format": "exr", "bitDepth": 8})).unwrap_err().to_string();
     assert!(e.contains("16, 32"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every way Edit In writes a new file leaves a file that is already at the name alone and takes the next number: Edit a
+/// Copy of the file, and a rendered TIFF, PNG, OpenEXR, DNG, PSD, and the layered PSD of Open as Layers (seven writes,
+/// one call each: one switched back to a replacing writer replaces the file the test planted).
+#[test]
+fn no_edit_in_write_replaces_a_file_at_its_name() {
+    // (tag, the photo's file, the command and its params, the rival's name, what the next name ends in)
+    type Case = (&'static str, &'static str, &'static str, serde_json::Value, &'static str, &'static str);
+    let cases: [Case; 7] = [
+        ("copy", "pic.png", "photo.editIn", json!({"mode": "copy"}), "pic-Edit.png", "pic-Edit-2.png"),
+        ("tiff", "pic.png", "photo.editIn", json!({"format": "tiff"}), "pic-Edit.tif", "pic-Edit-2.tif"),
+        ("png", "pic.png", "photo.editIn", json!({"format": "png"}), "pic-Edit.png", "pic-Edit-2.png"),
+        ("exr", "pic.png", "photo.editIn", json!({"format": "exr", "bitDepth": 16}), "pic-Edit.exr", "pic-Edit-2.exr"),
+        ("dng", "pic.dng", "photo.editIn", json!({"format": "dng"}), "pic-Edit.dng", "pic-Edit-2.dng"),
+        ("psd", "pic.png", "photo.editIn", json!({"format": "psd"}), "pic-Edit.psd", "pic-Edit-2.psd"),
+        ("layers", "pic.png", "photo.openAsLayers", json!({}), "pic-Layers.psd", "pic-Layers-2.psd"),
+    ];
+    for (tag, file, cmd, params, rival, next) in cases {
+        let dir = temp_dir(&format!("rival-{tag}"));
+        let src = dir.join(file);
+        if file.ends_with(".dng") {
+            std::fs::write(&src, test_dng()).unwrap();
+        } else {
+            write_png(&src, 9, 24, 16);
+        }
+        let mut s = session(&dir);
+        let id = import(&mut s, &src);
+        s.selection = crate::Selection::single(id);
+        std::fs::write(dir.join(rival), b"theirs").unwrap();
+        let mut p = params;
+        p["preset"] = json!("External Editor");
+        if cmd == "photo.openAsLayers" {
+            p["ids"] = json!([id.0, id.0]);
+        } else {
+            p["id"] = json!(id.0);
+        }
+        let r = s.execute(cmd, &p).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        assert!(r["path"].as_str().is_some_and(|w| w.ends_with(next)), "{tag}: {r}");
+        assert_eq!(std::fs::read(dir.join(rival)).unwrap(), b"theirs", "{tag}: the file that was there is as it was");
+        assert!(dir.join(next).metadata().is_ok_and(|m| m.len() > 6), "{tag}: the copy is at the next name");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// One render's warning is in the result of every command that exports (the export's own file entries, Edit In, Edit External,
+/// Render to DNG, the web gallery), under the one key and in the one shape, so every front end reads it the same way
+/// ([`crate::export_warnings`]): present when the render left something out, absent when it left nothing out.
+#[test]
+fn every_export_command_puts_the_renders_warnings_in_its_result() {
+    use crate::export_warnings::warnings_of;
+    let dir = temp_dir("every-warn");
+    let (a, b) = (dir.join("pier.png"), dir.join("mole.png"));
+    write_png(&a, 5, 24, 16);
+    write_png(&b, 90, 24, 16);
+    let mut s = session(&dir);
+    let (first, second) = (import(&mut s, &a), import(&mut s, &b));
+    let want = lens_blur_warning(&mut s, first);
+    let said = |what: &str, r: &serde_json::Value| {
+        let w = warnings_of(r);
+        assert!(w.iter().any(|w| w.contains(&want)), "{what}: {r}");
+        assert!(r["warnings"].as_array().is_some_and(|a| !a.is_empty()), "{what}: the key holds the list: {r}");
+    };
+    let silent = |what: &str, r: &serde_json::Value| assert!(r.get("warnings").is_none() && warnings_of(r).is_empty(), "{what}: {r}");
+    // the export's own file entries
+    let o = crate::export::ExportOptions::from_json(&json!({"longEdge": 16}));
+    let export = |s: &mut Session, id: PhotoId, name: &str| {
+        let items = crate::export::prepare_batch(s, &[id], &o).unwrap();
+        let to = crate::export::Destination { dir: dir.join(name).to_string_lossy().to_string(), exact: None, ..Default::default() };
+        crate::export::run_batch(items, &o, &to, &mut crate::export::write_file, &|p| Path::new(p).exists(), false, &mut |_, _| true).unwrap()
+    };
+    said("an export file", &export(&mut s, first, "out-warned")[0]);
+    silent("an export file with nothing left out", &export(&mut s, second, "out-clean")[0]);
+    // the commands
+    said("Edit In", &s.execute("photo.editIn", &json!({"id": first.0, "preset": "External Editor"})).unwrap());
+    said("Edit External", &s.execute("photo.editExternal", &json!({"ids": [first.0]})).unwrap());
+    said("Render to DNG", &s.execute("photo.renderToDng", &json!({"ids": [first.0]})).unwrap());
+    silent("Render to DNG with nothing left out", &s.execute("photo.renderToDng", &json!({"ids": [second.0]})).unwrap());
+    let site = json!({"dir": dir.join("site").to_string_lossy(), "ids": [first.0], "settings": {"output": {"largeSize": 400}, "appearance": {"thumbSize": 100}}});
+    said("the web gallery", &s.execute("web.export", &site).unwrap());
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -491,6 +491,11 @@ struct PrefsFile {
     /// Options of the last Photo Merge, per command.
     last_merge: std::collections::BTreeMap<String, serde_json::Value>,
     export_presets: Vec<crate::export::ExportPreset>,
+    /// The user's export preset groups, in order.
+    export_groups: Vec<String>,
+    /// What each naming box held when last used.
+    naming_memory: std::collections::BTreeMap<String, crate::cmd::manage::NamingMemory>,
+    /// Metadata presets.
     metadata_presets: Vec<crate::cmd::metadata::MetadataPreset>,
     /// Import presets (the Import tab's settings, by name).
     import_presets: Vec<crate::cmd::import_tab::ImportPreset>,
@@ -1010,6 +1015,8 @@ impl Session {
         self.last_export = prefs.last_export;
         self.last_merge = prefs.last_merge;
         self.export_presets = prefs.export_presets;
+        self.export_groups = prefs.export_groups;
+        self.naming_memory = prefs.naming_memory;
         self.metadata_presets = prefs.metadata_presets;
         self.import_presets = prefs.import_presets;
         self.filter_presets = prefs.filter_presets;
@@ -1748,6 +1755,8 @@ impl Session {
             last_export: self.last_export.clone(),
             last_merge: self.last_merge.clone(),
             export_presets: self.export_presets.clone(),
+            export_groups: self.export_groups.clone(),
+            naming_memory: self.naming_memory.clone(),
             metadata_presets: self.metadata_presets.clone(),
             import_presets: self.import_presets.clone(),
             filter_presets: self.filter_presets.clone(),

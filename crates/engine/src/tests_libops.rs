@@ -80,7 +80,7 @@ fn keyword_rename_merge_delete_undo_and_replay() {
     let sug = s.execute("keyword.suggest", &json!({"ids": [ids[3]]})).unwrap();
     assert_eq!(sug[0], "Europe|Italy|rome", "{sug}");
     let sug = s.execute("keyword.suggest", &json!({"ids": [ids[3]], "prefix": "eur"})).unwrap();
-    assert_eq!(sug, json!(["Europe|Italy|rome", "Europe|Italy"]), "most used first");
+    assert_eq!(sug, json!(["Europe", "Europe|Italy|rome", "Europe|Italy"]), "the level named so, then most used first");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(keywords_of(&s, ids[3]), ["travel|france", "sea"]);
     s.execute("edit.redo", &json!({})).unwrap();

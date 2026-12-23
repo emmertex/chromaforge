@@ -267,7 +267,7 @@ fn update_one(item: Item) -> std::result::Result<Done, String> {
     let upright = export.run()?;
     #[cfg(test)]
     WHILE_RENDERING.with(|h| h.borrow().as_ref().map(|h| h(path)));
-    let upright = lcc_codecs::decode(&upright.bytes, lcc_codecs::DecodeOptions::default())
+    let upright = lcc_codecs::decode(&upright.contents()?, lcc_codecs::DecodeOptions::default())
         .map_err(|e| format!("the preview could not be read back: {e}"))?
         .to_srgb8();
     let exif = exif_edits(&file, &item.wants);

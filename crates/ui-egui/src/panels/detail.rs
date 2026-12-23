@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::LccApp;
 use crate::render::Slot;
-use crate::state::{BeforeAfter, RightPanel, ToolOverlay, Zoom};
+use crate::state::{BeforeAfter, CropDragMoves, RightPanel, ToolOverlay, Zoom};
 use crate::theme::Tokens;
 use crate::widgets::register;
 
@@ -333,6 +333,118 @@ pub(crate) fn crop_view(
     let centre = pos2(quad.iter().map(|q| q.x).sum::<f32>() / 4.0, quad.iter().map(|q| q.y).sum::<f32>() / 4.0);
     let k = quad[0].distance(quad[1]) / nw;
     CropView { map, photo, centre, k: if finite(k) { k } else { 1.0 } }
+}
+
+/// Everything a fit of the still view depends on: the photo and how it is turned, Extend Past the
+/// Edge, the view's area, the zoom and the screen's scale. A change of any of them fits again.
+type HoldOf = (PhotoId, lcc_geom::Orientation, (f64, f64), bool, Rect, Zoom, f32);
+
+/// Where the crop tool holds the photo with the crop box mode. Nothing here depends on where the
+/// crop lies or how large it is, so changing the crop leaves the photo where it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CropHold {
+    of: HoldOf,
+    pan: (f32, f32),
+    angle: f64,
+    /// Screen points per pixel of the oriented photo.
+    k: f32,
+    /// The photo's centre from where a fresh fit puts it (not zero once a straightening held the box).
+    offset: egui::Vec2,
+    /// The photo alone on screen: what an overview map of it shows.
+    photo: Rect,
+    /// The crop box's centre on screen.
+    centre: Pos2,
+    /// The photo on screen (with Extend Past the Edge, all the crop may reach), and its size in pixels:
+    /// what the view pans and zooms.
+    reach: Rect,
+    size: [usize; 2],
+}
+
+impl CropHold {
+    /// The pan that brings the point `(u, v)` of the photo (as an overview map shows it) to the middle. The
+    /// view pans what it reaches, which with Extend Past the Edge is more than the photo.
+    pub(crate) fn pan_of(&self, u: f32, v: f32) -> (f32, f32) {
+        let along = |at: f32, from: f32, size: f32| if size > 0.0 { ((at - from) / size).clamp(0.0, 1.0) } else { 0.5 };
+        let (p, r) = (self.photo, self.reach);
+        (along(p.left() + u * p.width(), r.left(), r.width()), along(p.top() + v * p.height(), r.top(), r.height()))
+    }
+}
+
+/// [`crop_view`] for the crop box mode. The whole photo (all the crop may reach, when it may
+/// `extend` past the photo) is fitted or placed as `zoom` and `pan` say. While `held` still stands, a new
+/// straighten angle turns the photo at the same scale and the box keeps its place on screen.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn still_view(
+    id: PhotoId,
+    frame: &Frame,
+    crop: lcc_geom::CropGeometry,
+    extend: bool,
+    area: Rect,
+    zoom: Zoom,
+    ppp: f32,
+    pan: (f32, f32),
+    held: Option<&CropHold>,
+) -> (CropView, CropHold) {
+    let finite = |k: f32| k.is_finite() && k > 0.0;
+    let full_crop = lcc_geom::CropGeometry { angle: crop.angle, ..Default::default() };
+    // the whole photo turned upright: what places it, whatever the crop
+    let full = Frame { crop: full_crop, ..frame.clone() };
+    let (w, h) = full.native_size();
+    let (w, h) = ((w as f32).max(1e-3), (h as f32).max(1e-3));
+    let place = |centre: Pos2, k: f32| CanvasMap::new(&full, Rect::from_center_size(centre, vec2(w * k, h * k)));
+    let uv_to_norm = frame.out_to_norm(1, 1);
+    let corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(u, v)| uv_to_norm.apply(Point::new(u, v)));
+    let reach = if extend {
+        let (ow, oh) = (frame.ow.max(1.0), frame.oh.max(1.0));
+        let rect = crop.extended_bounds(ow, oh).scale(1.0 / ow, 1.0 / oh);
+        Frame { crop: lcc_geom::CropGeometry { rect, angle: crop.angle }, ..frame.clone() }.crop_quad_norm()
+    } else {
+        corners
+    };
+    // (at one point per pixel around the origin, the photo's centre)
+    let unit = place(Pos2::ZERO, 1.0);
+    let b = Rect::from_points(&reach.map(|c| unit.screen(c)));
+    let of = (id, frame.orient, (frame.ow, frame.oh), extend, area, zoom, ppp);
+    let held = held.filter(|hold| hold.of == of);
+    let fit = match zoom {
+        Zoom::Percent(p) if finite(p) && finite(ppp) => p / 100.0 / ppp,
+        _ => (area.width() / b.width()).min(area.height() / b.height()),
+    };
+    // (at Fit a turned photo keeps the scale it was held at)
+    let k = held.map_or(fit, |hold| hold.k);
+    let k = if finite(k) { k } else { 1.0 };
+    let base = match zoom {
+        Zoom::Percent(p) if finite(p) && finite(ppp) => {
+            let size = b.size() * k;
+            let pan = bounded_pan(area, size, pan);
+            area.center() - vec2((pan.0 - 0.5) * size.x, (pan.1 - 0.5) * size.y)
+        }
+        _ => area.center(),
+    } - b.center().to_vec2() * k;
+    // (a pan is a place asked for: it starts from the pan alone)
+    let mut at = base + held.filter(|hold| hold.pan == pan).map_or(egui::Vec2::ZERO, |hold| hold.offset);
+    let quad = Frame { crop, ..frame.clone() }.crop_quad_norm();
+    let middle = |m: &CanvasMap| {
+        let q = quad.map(|c| m.screen(c));
+        pos2(q.iter().map(|p| p.x).sum::<f32>() / 4.0, q.iter().map(|p| p.y).sum::<f32>() / 4.0)
+    };
+    // a new angle turns the photo about the box, which stays where it was. (Not for Reset, whose box is
+    // the whole photo: there the photo stays.)
+    if let Some(hold) = held.filter(|hold| hold.angle != crop.angle && hold.pan == pan)
+        && crop != lcc_geom::CropGeometry::default()
+    {
+        let now = middle(&place(at, k));
+        if now.is_finite() && hold.centre.is_finite() {
+            at += hold.centre - now;
+        }
+    }
+    let map = place(at, k);
+    let centre = middle(&map);
+    let reach = Rect::from_center_size(at + b.center().to_vec2() * k, b.size() * k);
+    let size = [(b.width().round().max(1.0)) as usize, (b.height().round().max(1.0)) as usize];
+    let view = CropView { photo: corners.map(|c| map.screen(c)), centre, k, map };
+    let photo = view.bounds();
+    (view, CropHold { of, pan, angle: crop.angle, k, offset: at - base, photo, centre, reach, size })
 }
 
 /// The uncropped render drawn turned and placed as the crop tool's view lays it out.
@@ -1369,8 +1481,12 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     let in_pane = |pane: Rect, image: Rect| image.translate(pane.center() - main_area.center());
     let mut navigating = false;
+    // With the crop box mode the view pans and zooms what it really shows, where it holds it: the
+    // turned photo (or all the crop may reach). A pan after a straightening then starts without a jump.
+    let still = crop_tool && app.ui.settings.crop_drag_moves == CropDragMoves::Box;
+    let held = app.crop_hold.as_ref().filter(|_| still).map(|h| (h.reach, h.size));
     for &view_area in &areas {
-        let view_img = in_pane(view_area, img_rect);
+        let (view_img, native) = held.unwrap_or((in_pane(view_area, img_rect), native));
         if navigate_gesture(app, ui, &resp, view_area, view_img, native) || middle_pan(app, ui, &resp, view_area, view_img) {
             navigating = true;
             target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
@@ -1379,14 +1495,25 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         }
     }
     // the crop tool: the crop box upright and the photo turned around it, held still while the crop
-    // changes so the photo moves under the box (issue #60)
-    if !crop_tool || app.session.interaction.is_none() {
+    // changes so the photo moves under the box (issue #60), or, with the crop box mode, the
+    // photo held still and the box moving over it
+    if !crop_tool || app.session.interaction.is_none() || still {
         app.crop_layout = None;
     }
-    let crop_view =
-        crop_tool.then(|| crop_view(&frame, shown_crop(&d, &frame), d.crop.extend, main_area, app.crop_layout.clone(), app.ui.zoom, ppp, app.ui.pan));
+    if !still {
+        app.crop_hold = None;
+    }
+    let crop_view = crop_tool.then(|| {
+        let crop = shown_crop(&d, &frame);
+        if !still {
+            return crop_view(&frame, crop, d.crop.extend, main_area, app.crop_layout.clone(), app.ui.zoom, ppp, app.ui.pan);
+        }
+        let (view, hold) = still_view(id, &frame, crop, d.crop.extend, main_area, app.ui.zoom, ppp, app.ui.pan, app.crop_hold.as_ref());
+        app.crop_hold = Some(hold);
+        view
+    });
     if let Some(v) = &crop_view {
-        if app.session.interaction.is_some() && app.crop_layout.is_none() {
+        if app.session.interaction.is_some() && app.crop_layout.is_none() && !still {
             app.crop_layout = Some(CropLayout::Pinned { centre: v.centre, k: v.k });
         }
         let b = v.bounds();
@@ -2299,7 +2426,13 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     crate::speed_edit::interact(app, ui, canvas);
     // Compact (OneSlips 0c58de7ad): the overlay switched on to stay (O) overrides showing it only when useful, so the
     // photo says so; it steps aside while a slider or dial adjusts (the overlay does too)
-    if right == RightPanel::Masking && crate::theme::compact(ui.ctx()) && app.overlay_on() && !adjusting(app) && !fullscreen {
+    if right == RightPanel::Masking
+        && crate::theme::compact(ui.ctx())
+        && app.overlay_choice() == crate::overlay_rule::OverlayChoice::On
+        && app.overlay_on()
+        && !adjusting(app)
+        && !fullscreen
+    {
         overlay_on_hint(ui, canvas, app.ui.mask_overlay_color);
     }
     // drawn and hit-tested above the loupe and its tools: clicks on it pan
@@ -3096,7 +3229,7 @@ fn navigator(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, img: Rect, id: P
         // centre the view on the point under the pointer
         let u = ((q.x - frame.left()) / frame.width()).clamp(0.0, 1.0);
         let v = ((q.y - frame.top()) / frame.height()).clamp(0.0, 1.0);
-        app.ui.pan = (u, v);
+        app.ui.pan = app.crop_hold.as_ref().map_or((u, v), |hold| hold.pan_of(u, v));
     }
     Some(frame.expand(5.0))
 }
@@ -4336,13 +4469,15 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         // screen points per pixel of the photo: the box's width on screen over its width in pixels
         let native_w = Frame { crop: g, ..frame.clone() }.native_size().0 as f32;
         let k = pts[0].distance(pts[1]) / native_w.max(1e-3);
-        let pinned = Some(CropLayout::Pinned { centre: box_centre, k });
+        let still = app.ui.settings.crop_drag_moves == CropDragMoves::Box;
+        let pinned = (!still).then_some(CropLayout::Pinned { centre: box_centre, k });
         let zone = ui.data_mut(|m| m.remove_temp::<Option<usize>>(zone_key)).unwrap_or_else(|| crop_zone(&pts, q, inside(q)));
         let (gesture, layout) = match zone {
             Some(8) => (Gesture::CropHandle { handle: 8, start, angle, map }, pinned),
-            Some(h) => {
-                (Gesture::CropHandle { handle: u8::try_from(h.min(8)).unwrap_or(8), start, angle, map: map.clone() }, Some(CropLayout::Frozen(map)))
-            }
+            Some(h) => (
+                Gesture::CropHandle { handle: u8::try_from(h.min(8)).unwrap_or(8), start, angle, map: map.clone() },
+                (!still).then_some(CropLayout::Frozen(map)),
+            ),
             None => (Gesture::CropRotate { start_angle: angle, a0: (q - box_centre).angle() }, pinned),
         };
         app.gesture = Some(gesture);
@@ -4357,9 +4492,10 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                 // `lcc_geom::drag_crop`; the UI only reports where the pointer started and is.
                 let n = to_straight(map.norm(q), angle, frame);
                 let orig = ui.input(|i| i.pointer.press_origin()).map(|q0| to_straight(map.norm(q0), angle, frame)).unwrap_or(n);
-                // moving: the photo follows the pointer under the box, so the box moves the other way
-                // over the photo
-                let (orig, n) = if is_move_handle(usize::from(handle)) { (n, orig) } else { (orig, n) };
+                // moving: the box follows the pointer over a still photo, or (in Photo mode) the photo
+                // follows it under the box, so the box moves the other way over the photo
+                let swap = is_move_handle(usize::from(handle)) && app.ui.settings.crop_drag_moves == CropDragMoves::Photo;
+                let (orig, n) = if swap { (n, orig) } else { (orig, n) };
                 // Shift keeps the current proportions for this drag only; the Lock toggle is untouched.
                 let keep_ratio = ui.input(|i| i.modifiers.shift);
                 let _ = app.run(
@@ -4499,7 +4635,12 @@ fn crop_keys(app: &mut LccApp, ui: &mut egui::Ui, map: &CanvasMap, handles: &[Po
         // the drag runs in the straightened crop frame, as a pointer drag from the handle would;
         // the arrows follow the screen
         let angle = d.crop.geometry.angle;
-        let to_q = at + vec2(dx as f32 * map.rect.width(), dy as f32 * map.rect.height());
+        // (a step is a share of the box's size; the still view's map spans the whole photo)
+        let size = match (app.ui.settings.crop_drag_moves, pts) {
+            (CropDragMoves::Box, &[a, b, _, c]) => vec2(a.distance(b), a.distance(c)),
+            _ => map.rect.size(),
+        };
+        let to_q = at + vec2(dx as f32 * size.x, dy as f32 * size.y);
         let (from, to) = (to_straight(map.norm(at), angle, frame), to_straight(map.norm(to_q), angle, frame));
         let started = app.run("develop.beginInteraction", json!({"label": "Crop"})).and_then(|_| app.begin_crop().map(|_| serde_json::Value::Null));
         if let Err(e) = started {
@@ -8420,6 +8561,7 @@ mod tests {
             latest: None,
             kept: None,
             placement: None,
+            larger_face_keys: Vec::new(),
             settings: Default::default(),
             request: lcc_pipeline::RenderRequest {
                 max_w: 100,

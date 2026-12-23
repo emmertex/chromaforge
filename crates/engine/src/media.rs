@@ -1691,6 +1691,10 @@ pub struct RenderJob {
     /// Shown on screen at once and not kept: the result may stay on the GPU as a texture
     /// ([`Self::on_screen`]).
     pub on_screen: bool,
+    /// Cache keys of this face tile at larger [`FACE_EDGE_STEP`] sizes, smallest first: when the
+    /// exact size is missing, a larger cached tile serves this job shrunk via [`fit_for_display`]
+    /// instead of re-rendering from source. Empty for non-face jobs.
+    pub larger_face_keys: Vec<Hash128>,
 }
 
 /// A render left on the GPU for the window to draw ([`RenderResult::frame`]).
@@ -2084,21 +2088,33 @@ impl RenderJob {
                 frame: None,
             };
         }
-        // (a thumbnail of these settings stored at a larger size serves a cell that needs less: fitted down)
+        // (a thumbnail of these settings stored at a larger size serves a cell that needs less: fitted down;
+        // a face tile likewise reuses a larger cached tile of the same face instead of re-rendering)
         let stored = self.cache.as_ref().and_then(|(cache, key)| {
             if let Some(img) = cache.get_at(self.cache_generation, *key) {
-                return Some((*key, img, false));
+                return Some((*key, img, None));
             }
-            let kept = self.kept.as_ref().filter(|k| k.serve_larger)?;
-            let (real, img) = kept.larger_keys().find_map(|k| cache.get_at(self.cache_generation, k).map(|img| (k, img)))?;
-            Some((real, img, true))
+            if let Some(kept) = self.kept.as_ref().filter(|k| k.serve_larger)
+                && let Some((real, img)) = kept.larger_keys().find_map(|k| cache.get_at(self.cache_generation, k).map(|img| (k, img)))
+            {
+                return Some((real, img, Some(kept.bucket)));
+            }
+            if !self.larger_face_keys.is_empty()
+                && let Some((real, img)) =
+                    self.larger_face_keys.iter().copied().find_map(|k| cache.get_at(self.cache_generation, k).map(|img| (k, img)))
+            {
+                return Some((real, img, Some(self.request.max_w.max(self.request.max_h))));
+            }
+            None
         });
-        if let Some((real, img, larger)) = stored {
+        if let Some((real, img, shrink_to)) = stored {
             if let Some(kept) = &self.kept {
                 kept.keep(real, img.clone());
             }
-            let bucket = self.kept.as_ref().map_or(usize::MAX, |k| k.bucket);
-            let image = if larger && img.width.max(img.height) > bucket { fit_for_display(&img, bucket, bucket) } else { Arc::unwrap_or_clone(img) };
+            let image = match shrink_to {
+                Some(max_edge) if img.width.max(img.height) > max_edge => fit_for_display(&img, max_edge, max_edge),
+                _ => Arc::unwrap_or_clone(img),
+            };
             let histogram = Histogram::of_srgb8(&image);
             return RenderResult {
                 request_id: self.request_id,
@@ -3631,6 +3647,7 @@ impl crate::Session {
             hdr_texels: None,
             superseded: None,
             discard_source,
+            larger_face_keys: Vec::new(),
         })
     }
 
@@ -3744,6 +3761,7 @@ impl crate::Session {
             latest: None,
             kept: None,
             placement: None,
+            larger_face_keys: Vec::new(),
         })
     }
 
@@ -3788,6 +3806,10 @@ impl crate::Session {
         let source = self.media.source_ref(&p, level);
         let terms = self.media.key_terms(&p, &settings).at(level);
         let ck = Self::variant_kept(&p, &settings, edge, terms, Some(level));
+        let larger_face_keys: Vec<Hash128> = ((edge.saturating_add(FACE_EDGE_STEP))..=SourceLevel::Thumb.max_edge())
+            .step_by(FACE_EDGE_STEP)
+            .map(|e| Self::variant_kept(&p, &settings, e, terms, Some(level)).predicted())
+            .collect();
         let preview_cut = self.face_preview_cut(&p, rect, edge, needed as usize);
         Some(RenderJob {
             drawn_view_cache: false,
@@ -3817,6 +3839,7 @@ impl crate::Session {
             latest: None,
             kept: None,
             placement: None,
+            larger_face_keys,
         })
     }
 

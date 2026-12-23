@@ -2765,5 +2765,6 @@
   "Other platform": "其他平台",
   "TensorRT downloads": "TensorRT 下载",
   "TensorRT compatibility matrix": "TensorRT 兼容性矩阵",
-  "Configure ONNX Runtime Library": "配置 ONNX Runtime 库"
+  "Configure ONNX Runtime Library": "配置 ONNX Runtime 库",
+  "Include": "包含"
 }
