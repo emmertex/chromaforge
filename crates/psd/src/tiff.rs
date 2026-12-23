@@ -302,6 +302,9 @@ pub mod transcode {
         to: ByteOrder,
         version: Version,
         warnings: Vec<String>,
+        /// Tagged-block nesting: how many blocks enclose the structure being walked (a layer-info
+        /// block holds layer records, which hold blocks again). Descriptor nesting is not counted
+        /// here: it is a parameter of the descriptor functions, as in `descriptor.rs`.
         depth: usize,
     }
 
@@ -1154,25 +1157,32 @@ pub mod transcode {
 
         // ---- descriptors ----
 
+        /// Descriptor version 16, the only layout `VersionedDescriptor::read` knows: another
+        /// version may lay its fields out differently, so it is not walked as if it were 16.
         fn versioned_descriptor(&mut self) -> Result<()> {
-            self.u32()?;
-            self.descriptor()
+            let version = self.u32()?;
+            if version != 16 {
+                return Err(PsdError::invalid(format!("descriptor version {version}, expected 16")));
+            }
+            self.descriptor(0)
         }
 
-        fn descriptor(&mut self) -> Result<()> {
-            if self.depth > MAX_DEPTH {
+        // The descriptor walk mirrors `descriptor.rs` (`read_descriptor`, `read_value`) step for
+        // step, nesting accounting included: a nested descriptor or list costs one level for the
+        // value and one for the descriptor, and the same inputs are accepted or refused by both
+        // (`tests_parity`). The depth is a parameter, so an early `?` cannot leave it raised.
+        fn descriptor(&mut self, depth: usize) -> Result<()> {
+            if depth > MAX_DEPTH {
                 return Err(PsdError::LimitExceeded("descriptor nesting too deep"));
             }
-            self.depth += 1;
             self.unicode()?;
             self.id()?;
             let n = self.u32()?;
             self.r.check_count(u64::from(n), 10)?;
             for _ in 0..n {
                 self.id()?;
-                self.value()?;
+                self.value(depth + 1)?;
             }
-            self.depth -= 1;
             Ok(())
         }
 
@@ -1191,8 +1201,8 @@ pub mod transcode {
             self.id()
         }
 
-        fn value(&mut self) -> Result<()> {
-            if self.depth > MAX_DEPTH {
+        fn value(&mut self, depth: usize) -> Result<()> {
+            if depth > MAX_DEPTH {
                 return Err(PsdError::LimitExceeded("descriptor nesting too deep"));
             }
             let ty = self.key()?;
@@ -1204,15 +1214,13 @@ pub mod transcode {
                         self.reference_item()?;
                     }
                 }
-                b"Objc" | b"GlbO" => self.descriptor()?,
+                b"Objc" | b"GlbO" => self.descriptor(depth + 1)?,
                 b"VlLs" => {
                     let n = self.u32()?;
                     self.r.check_count(u64::from(n), 4)?;
-                    self.depth += 1;
                     for _ in 0..n {
-                        self.value()?;
+                        self.value(depth + 1)?;
                     }
-                    self.depth -= 1;
                 }
                 b"doub" => {
                     self.f64()?;
@@ -1248,7 +1256,7 @@ pub mod transcode {
                 }
                 b"ObAr" => {
                     self.u32()?;
-                    self.descriptor()?;
+                    self.descriptor(depth + 1)?;
                 }
                 other => return Err(PsdError::Unsupported(format!("descriptor OSType {:?}", String::from_utf8_lossy(other)))),
             }
@@ -1272,7 +1280,9 @@ pub mod transcode {
                     self.class()?;
                     self.i32()?;
                 }
+                // A class and a u32 (`ReferenceItem::Identifier` / `Index` in descriptor.rs).
                 b"Idnt" | b"indx" => {
+                    self.class()?;
                     self.u32()?;
                 }
                 b"name" => {
@@ -1606,6 +1616,227 @@ pub mod transcode {
             self.u16s_to_end()
         }
     }
+
+    /// The transcoder is a second reader of the structures `descriptor.rs`, `layer.rs` and
+    /// `filter_effects.rs` parse. These tests feed both the same valid and hostile bytes and
+    /// require the same verdict (accepted or refused, and the kind of refusal), so a limit or a
+    /// layout fixed in one reader cannot silently stay wrong in the other.
+    #[cfg(test)]
+    mod tests_parity {
+        use super::*;
+        use crate::descriptor::{Class, Descriptor, Id, ReferenceItem, UnicodeString, Value, VersionedDescriptor};
+
+        /// The kind of an error, without its message (which differs between the readers).
+        fn kind(e: &PsdError) -> &'static str {
+            match e {
+                PsdError::UnexpectedEof { .. } => "eof",
+                PsdError::InvalidSignature { .. } => "signature",
+                PsdError::UnsupportedVersion(_) => "version",
+                PsdError::LimitExceeded(_) => "limit",
+                PsdError::Invalid(_) => "invalid",
+                PsdError::Decompress(_) => "decompress",
+                PsdError::Unsupported(_) => "unsupported",
+            }
+        }
+
+        /// Runs `ours` on `data` (same byte order in and out) next to `real`, and checks that
+        /// they agree. Returns whether both accepted.
+        fn agree(what: &str, data: &[u8], real: Result<usize>, ours: impl FnOnce(&mut Tx<'_>) -> Result<()>) -> bool {
+            let mut t = Tx::new(data, Version::Psd, ByteOrder::Big, ByteOrder::Big);
+            let ours = ours(&mut t).map(|()| t.r.pos());
+            match (&real, &ours) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a, b, "{what}: the readers consumed different lengths");
+                    assert_eq!(t.out, data[..*b], "{what}: a same-order transcode must copy its input");
+                    true
+                }
+                (Err(a), Err(b)) => {
+                    assert_eq!(kind(a), kind(b), "{what}: refused for different reasons: {a} / {b}");
+                    false
+                }
+                _ => panic!("{what}: the readers disagree: {real:?} / {ours:?}"),
+            }
+        }
+
+        fn descriptor_agrees(what: &str, data: &[u8]) -> bool {
+            agree(what, data, VersionedDescriptor::parse_prefix(data).map(|(_, n)| n), |t| t.versioned_descriptor())
+        }
+
+        fn bytes(d: Descriptor) -> Vec<u8> {
+            VersionedDescriptor::new(d).to_bytes()
+        }
+
+        /// `k` nested descriptors, the innermost empty.
+        fn nested_descriptors(k: usize) -> Descriptor {
+            let mut d = Descriptor::new("innr");
+            for _ in 1..k {
+                d = Descriptor::new("null").with("in  ", Value::Descriptor(d));
+            }
+            d
+        }
+
+        /// One descriptor holding `m` nested lists around an integer.
+        fn nested_lists(m: usize) -> Descriptor {
+            let mut v = Value::Integer(1);
+            for _ in 0..m {
+                v = Value::List(vec![v]);
+            }
+            Descriptor::new("null").with("list", v)
+        }
+
+        fn class(name: &str) -> Class {
+            Class { name: UnicodeString::new(name), class_id: Id::new("Lyr ") }
+        }
+
+        /// A descriptor with one value of every type and every reference item.
+        fn every_value() -> Descriptor {
+            let reference = vec![
+                ReferenceItem::Property { class: class("a"), key: Id::new("Nm  ") },
+                ReferenceItem::Class(class("b")),
+                ReferenceItem::Enumerated { class: class("c"), type_id: Id::new("Ordn"), value: Id::new("Trgt") },
+                ReferenceItem::Offset { class: class("d"), offset: -1 },
+                ReferenceItem::Identifier { class: class("layer name"), id: 7 },
+                ReferenceItem::Index { class: class("e"), index: 3 },
+                ReferenceItem::Name { class: class("f"), name: UnicodeString::new("name") },
+            ];
+            Descriptor::new("null")
+                .with("refs", Value::Reference(reference))
+                .with("objc", Value::Descriptor(Descriptor::new("innr").with("long", Value::Integer(-5))))
+                .with("glbo", Value::GlobalObject(Descriptor::new("glob")))
+                .with("list", Value::List(vec![Value::Integer(1), Value::Double(2.5), Value::Boolean(true)]))
+                .with("doub", Value::Double(0.25))
+                .with("untf", Value::UnitFloat { unit: *b"#Prc", value: 50.0 })
+                .with("unfl", Value::UnitFloats { unit: *b"#Prc", values: vec![1.0, 2.0] })
+                .with("text", Value::Text(UnicodeString::new_nul("hello")))
+                .with("enum", Value::Enumerated { type_id: Id::new("BlnM"), value: Id::new("Mltp") })
+                .with("comp", Value::LargeInteger(-9))
+                .with("type", Value::Class(class("g")))
+                .with("glbc", Value::GlobalClass(class("h")))
+                .with("alis", Value::Alias(vec![1, 2, 3]))
+                .with("Pth ", Value::Path(vec![4, 5]))
+                .with("tdta", Value::RawData(vec![6]))
+        }
+
+        #[test]
+        fn a_descriptor_with_every_value_type_is_read_alike() {
+            let data = bytes(every_value());
+            assert!(descriptor_agrees("every value type", &data));
+        }
+
+        /// Regression: `Idnt` and `indx` were read as a bare `u32`, without the class before it.
+        #[test]
+        fn identifier_and_index_references_carry_a_class() {
+            for item in [ReferenceItem::Identifier { class: class("layer name"), id: 7 }, ReferenceItem::Index { class: class("x"), index: 2 }] {
+                let data = bytes(Descriptor::new("null").with("refs", Value::Reference(vec![item.clone(), ReferenceItem::Class(class("next"))])));
+                assert!(descriptor_agrees(&format!("{item:?}"), &data));
+            }
+        }
+
+        #[test]
+        fn every_truncation_and_every_flipped_byte_is_judged_alike() {
+            let data = bytes(every_value());
+            for cut in 0..data.len() {
+                assert!(!descriptor_agrees(&format!("cut at {cut}"), &data[..cut]), "a truncated descriptor was accepted at {cut}");
+            }
+            for at in 0..data.len() {
+                for flip in [0xff, 0x80, 0x01] {
+                    let mut d = data.clone();
+                    d[at] ^= flip;
+                    descriptor_agrees(&format!("byte {at} ^ {flip:#x}"), &d);
+                }
+            }
+        }
+
+        /// Counts that claim far more than the data holds are refused before anything is read,
+        /// by both readers (the allocation caps).
+        #[test]
+        fn counts_larger_than_the_data_are_refused_alike() {
+            // Version, empty name, class `null`: the item count follows.
+            let head = || {
+                let mut v = Vec::new();
+                v.extend_from_slice(&16u32.to_be_bytes());
+                v.extend_from_slice(&0u32.to_be_bytes());
+                v.extend_from_slice(&0u32.to_be_bytes());
+                v.extend_from_slice(b"null");
+                v
+            };
+            // Item count of the descriptor itself.
+            let mut data = head();
+            data.extend_from_slice(&u32::MAX.to_be_bytes());
+            assert!(!descriptor_agrees("item count", &data));
+            // A value of each counted type, behind a one-item descriptor.
+            for (ty, extra) in [
+                (&b"VlLs"[..], vec![]),
+                (b"obj ", vec![]),
+                (b"UnFl", b"#Prc".to_vec()),
+                (b"TEXT", vec![]),
+                (b"alis", vec![]),
+                (b"Pth ", vec![]),
+                (b"tdta", vec![]),
+            ] {
+                let mut data = head();
+                data.extend_from_slice(&1u32.to_be_bytes());
+                data.extend_from_slice(&0u32.to_be_bytes());
+                data.extend_from_slice(b"key ");
+                data.extend_from_slice(ty);
+                data.extend_from_slice(&extra);
+                data.extend_from_slice(&u32::MAX.to_be_bytes());
+                assert!(!descriptor_agrees(&format!("{}", String::from_utf8_lossy(ty)), &data), "{}", String::from_utf8_lossy(ty));
+            }
+        }
+
+        #[test]
+        fn an_unknown_value_or_reference_type_is_refused_alike() {
+            let mut data = bytes(Descriptor::new("null"));
+            let n = data.len();
+            data[n - 1] = 1;
+            data.extend_from_slice(&[0, 0, 0, 0, b'k', b'e', b'y', b' ']);
+            data.extend_from_slice(b"????");
+            assert!(!descriptor_agrees("unknown value type", &data));
+            let mut with_ref = data[..n].to_vec();
+            with_ref[n - 1] = 1;
+            with_ref.extend_from_slice(&[0, 0, 0, 0, b'k', b'e', b'y', b' ']);
+            with_ref.extend_from_slice(b"obj ");
+            with_ref.extend_from_slice(&1u32.to_be_bytes());
+            with_ref.extend_from_slice(b"????");
+            assert!(!descriptor_agrees("unknown reference type", &with_ref));
+        }
+
+        /// The deepest nesting each reader accepts, found by trying: they must be the same, and
+        /// it is pinned at both sides of the boundary (a descriptor in a descriptor costs two
+        /// levels, a list in a list one).
+        #[test]
+        fn the_nesting_limit_is_the_same_and_pinned() {
+            let deepest = |build: &dyn Fn(usize) -> Descriptor, max: usize| {
+                (1..=max).take_while(|&k| descriptor_agrees(&format!("nesting {k}"), &bytes(build(k)))).last().unwrap_or(0)
+            };
+            // The descriptor at nesting k sits at depth 2 (k - 1), and an empty one may sit at 64.
+            let descriptors = deepest(&nested_descriptors, 80);
+            assert_eq!(descriptors, MAX_DEPTH / 2 + 1);
+            // Past the limit both readers must still agree (and both refuse).
+            for k in descriptors + 1..=descriptors + 40 {
+                assert!(!descriptor_agrees(&format!("nesting {k}"), &bytes(nested_descriptors(k))));
+            }
+            // A list in a list costs one level each: an integer at depth 1 + m must be at most 64.
+            let lists = deepest(&nested_lists, 90);
+            assert_eq!(lists, MAX_DEPTH - 1);
+            for m in lists + 1..=lists + 40 {
+                assert!(!descriptor_agrees(&format!("lists {m}"), &bytes(nested_lists(m))));
+            }
+        }
+
+        /// The depth is a parameter now: a failed probe cannot leave it raised, so the second
+        /// probe of an unknown block sees the full budget. A descriptor at the limit behind a
+        /// version prefix (found only by the second probe) converts.
+        #[test]
+        fn a_failed_first_probe_does_not_spend_the_nesting_budget() {
+            let mut data = 3u32.to_be_bytes().to_vec();
+            data.extend(bytes(nested_descriptors(MAX_DEPTH / 2 + 1)));
+            let mut t = Tx::new(&data, Version::Psd, ByteOrder::Big, ByteOrder::Little);
+            assert!(t.descriptor_shaped(), "the descriptor at the limit must be recognised after the version prefix");
+            assert_eq!(t.remaining(), 0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1776,6 +2007,23 @@ mod tests {
         assert_eq!(&big[body_at + 4..body_at + 8], &[0, 0, 0, 16]);
         assert!(little.windows(4).any(|w| w == b"crP#"), "unit key reversed");
         assert!(little.windows(11).any(|w| w == b"longKeyName"), "string ids are not reversed");
+    }
+
+    /// `Idnt` / `indx` reference items carry a class before the u32: they used to be walked
+    /// out of step, which dropped (or kept unconverted) every block holding one.
+    #[test]
+    fn reference_identifier_and_index_items_convert() {
+        use crate::descriptor::{Class, ReferenceItem};
+        let class = |n: &str| Class { name: UnicodeString::new(n), class_id: Id::new("Lyr ") };
+        let refs = vec![
+            ReferenceItem::Identifier { class: class("layer"), id: 0x0102_0304 },
+            ReferenceItem::Index { class: class("x"), index: 0x0506_0708 },
+            ReferenceItem::Name { class: class("n"), name: UnicodeString::new("after") },
+        ];
+        let desc = Descriptor::new("null").with("null", Value::Reference(refs));
+        let (_, little) = block_rt(*b"SoCo", VersionedDescriptor::new(desc).to_bytes());
+        assert!(little.windows(4).any(|w| w == [4, 3, 2, 1]), "the identifier is swapped");
+        assert!(little.windows(4).any(|w| w == [8, 7, 6, 5]), "the index is swapped");
     }
 
     #[test]
