@@ -9,9 +9,9 @@ use std::path::Path;
 use candle_core::{Device, Tensor};
 use rayon::prelude::*;
 
-use crate::feat::{Act, Dense, Params, add_assign, layer_norm, sigmoid};
+use crate::feat::{Act, Dense, Params, add_assign, layer_norm};
 use crate::tokenizer::{EOS, Tokenizer};
-use crate::{Error, Result, WEIGHTS_FILE, weights::Weights};
+use crate::{Error, Result, WEIGHTS_FILE, sigmoid, weights::Weights};
 
 pub const OWL_INPUT: usize = 960;
 const PATCH: usize = 16;
@@ -33,7 +33,9 @@ const EPS: f32 = 1e-5;
 pub const CLIP_MEAN: [f32; 3] = [0.481_454_66, 0.457_827_5, 0.408_210_73];
 pub const CLIP_STD: [f32; 3] = [0.268_629_54, 0.261_302_58, 0.275_777_1];
 
-const PAD: f32 = 0.0;
+// The square's bottom/right padding, in 0..1 pixel values before normalisation: gray, as in the reference `Owlv2ImageProcessor.pad`
+// (`constant_values=0.5`, checked against transformers 4.40's `image_processing_owlv2.py`).
+const PAD: f32 = 0.5;
 
 pub const MAX_QUERIES: usize = 8;
 
@@ -221,13 +223,13 @@ impl Layer {
         let (mut w, mut b) = (Vec::with_capacity(3 * hidden * hidden), Vec::with_capacity(3 * hidden));
         for (i, n) in ["q_proj", "k_proj", "v_proj"].iter().enumerate() {
             let s = if i == 0 { scale } else { 1.0 };
-            w.extend(p.vec(&format!("{name}.self_attn.{n}.weight"), hidden * hidden)?.into_iter().map(|v| v * s));
+            w.extend(p.tensor(&format!("{name}.self_attn.{n}.weight"), &[hidden, hidden])?.into_iter().map(|v| v * s));
             b.extend(p.vec(&format!("{name}.self_attn.{n}.bias"), hidden)?.into_iter().map(|v| v * s));
         }
         let fc1 = p.linear(&format!("{name}.mlp.fc1"))?;
         let fc2 = p.linear(&format!("{name}.mlp.fc2"))?;
         let o = p.linear(&format!("{name}.self_attn.out_proj"))?;
-        if (fc1.inp, fc2.out, o.inp, o.out) != (hidden, hidden, hidden, hidden) {
+        if (fc1.inp, fc2.out, o.inp, o.out) != (hidden, hidden, hidden, hidden) || fc1.out != fc2.inp {
             return Err(Error::Model(format!("{name}: unexpected layer sizes")));
         }
         Ok(Self {
@@ -244,12 +246,12 @@ impl Layer {
 
     fn forward(&self, x: &mut [f32], n: usize, causal: bool) -> Result<()> {
         let mut h = x.to_vec();
-        layer_norm(&mut h, &self.ln1.0, &self.ln1.1, EPS);
+        layer_norm(&mut h, &self.ln1.0, &self.ln1.1, EPS)?;
         let qkv = self.qkv.forward(&h, Act::None)?;
         let a = attention(&qkv, n, self.hidden, self.heads, causal)?;
         add_assign(x, &self.o.forward(&a, Act::None)?);
         let mut h = x.to_vec();
-        layer_norm(&mut h, &self.ln2.0, &self.ln2.1, EPS);
+        layer_norm(&mut h, &self.ln2.0, &self.ln2.1, EPS)?;
         let mut f = self.fc1.forward(&h, Act::None)?;
         quick_gelu(&mut f);
         add_assign(x, &self.fc2.forward(&f, Act::None)?);
@@ -370,7 +372,7 @@ impl Owl {
         let v = "owlv2.vision_model";
         let t = "owlv2.text_model";
         let tokens_n = OWL_GRID * OWL_GRID + 1;
-        let patch_w = p.vec(&format!("{v}.embeddings.patch_embedding.weight"), V_HIDDEN * 3 * PATCH * PATCH)?;
+        let patch_w = p.tensor(&format!("{v}.embeddings.patch_embedding.weight"), &[V_HIDDEN, 3, PATCH, PATCH])?;
         let box_head = [p.linear("box_head.dense0")?, p.linear("box_head.dense1")?, p.linear("box_head.dense2")?];
         if box_head[2].out != 4 {
             return Err(Error::Model("box head: 4 outputs expected".into()));
@@ -383,7 +385,7 @@ impl Owl {
         Ok(Self {
             patch: Dense::from_out_in(&patch_w, V_HIDDEN, 3 * PATCH * PATCH, None, &p.dev)?,
             class_embedding: p.vec(&format!("{v}.embeddings.class_embedding"), V_HIDDEN)?,
-            positions: p.vec(&format!("{v}.embeddings.position_embedding.weight"), tokens_n * V_HIDDEN)?,
+            positions: p.tensor(&format!("{v}.embeddings.position_embedding.weight"), &[tokens_n, V_HIDDEN])?,
             pre_ln: p.norm(&format!("{v}.pre_layernorm"), V_HIDDEN)?,
             vision: (0..V_LAYERS).map(|i| Layer::load(p, &format!("{v}.encoder.layers.{i}"), V_HIDDEN, V_HEADS)).collect::<Result<_>>()?,
             post_ln: p.norm(&format!("{v}.post_layernorm"), V_HIDDEN)?,
@@ -393,8 +395,8 @@ impl Owl {
             logit_scale: p.linear("class_head.logit_scale")?,
             box_head,
             box_bias: box_bias(OWL_GRID),
-            tokens: p.vec(&format!("{t}.embeddings.token_embedding.weight"), VOCAB * T_HIDDEN)?,
-            text_positions: p.vec(&format!("{t}.embeddings.position_embedding.weight"), T_CONTEXT * T_HIDDEN)?,
+            tokens: p.tensor(&format!("{t}.embeddings.token_embedding.weight"), &[VOCAB, T_HIDDEN])?,
+            text_positions: p.tensor(&format!("{t}.embeddings.position_embedding.weight"), &[T_CONTEXT, T_HIDDEN])?,
             text: (0..T_LAYERS).map(|i| Layer::load(p, &format!("{t}.encoder.layers.{i}"), T_HIDDEN, T_HEADS)).collect::<Result<_>>()?,
             final_ln: p.norm(&format!("{t}.final_layer_norm"), T_HIDDEN)?,
             text_projection,
@@ -439,18 +441,18 @@ impl Owl {
         x.extend_from_slice(&self.class_embedding);
         x.extend_from_slice(&embedded);
         add_assign(&mut x, &self.positions);
-        layer_norm(&mut x, &self.pre_ln.0, &self.pre_ln.1, EPS);
+        layer_norm(&mut x, &self.pre_ln.0, &self.pre_ln.1, EPS)?;
         prof.step("embed");
         for l in &self.vision {
             l.forward(&mut x, n, false)?;
         }
         prof.step("vision transformer");
-        layer_norm(&mut x, &self.post_ln.0, &self.post_ln.1, EPS);
+        layer_norm(&mut x, &self.post_ln.0, &self.post_ln.1, EPS)?;
 
         let (cls, rest) = x.split_at_mut(V_HIDDEN);
         rest.par_chunks_mut(V_HIDDEN).for_each(|r| r.iter_mut().zip(cls.iter()).for_each(|(v, c)| *v *= c));
         let mut feats = rest.to_vec();
-        layer_norm(&mut feats, &self.merge_ln.0, &self.merge_ln.1, EPS);
+        layer_norm(&mut feats, &self.merge_ln.0, &self.merge_ln.1, EPS)?;
 
         let mut class_embeds = self.class_dense.forward(&feats, Act::None)?;
         normalize_rows(&mut class_embeds, self.class_dense.out, 1e-6);
@@ -469,18 +471,14 @@ impl Owl {
 
     pub fn embed_text(&self, text: &str) -> Result<Vec<f32>> {
         let (ids, valid) = self.tokenizer.encode_padded(text, T_CONTEXT, T_PAD);
-        let mut x = Vec::with_capacity(T_CONTEXT * T_HIDDEN);
-        for id in &ids {
-            let at = (*id as usize).min(VOCAB - 1) * T_HIDDEN;
-            x.extend_from_slice(self.tokens.get(at..at + T_HIDDEN).ok_or_else(|| Error::Model("token embedding".into()))?);
-        }
+        let mut x = token_rows(&self.tokens, T_HIDDEN, &ids)?;
         add_assign(&mut x, &self.text_positions);
         for l in &self.text {
             l.forward(&mut x, T_CONTEXT, true)?;
         }
-        layer_norm(&mut x, &self.final_ln.0, &self.final_ln.1, EPS);
+        layer_norm(&mut x, &self.final_ln.0, &self.final_ln.1, EPS)?;
 
-        let eos = ids.iter().zip(&valid).position(|(id, v)| *v && *id == EOS).unwrap_or(0);
+        let eos = eos_position(&ids, &valid)?;
         let pooled = x.get(eos * T_HIDDEN..(eos + 1) * T_HIDDEN).ok_or_else(|| Error::Model("pooled text token".into()))?;
         let mut e = self.text_projection.forward(pooled, Act::None)?;
         normalize_rows(&mut e, self.text_projection.out, 1e-6);
@@ -491,6 +489,25 @@ impl Owl {
         let embeds = queries.iter().map(|q| self.embed_text(&prompt(q))).collect::<Result<Vec<_>>>()?;
         Ok(score(enc, &embeds))
     }
+}
+
+/// The embedding row of each token id. An id outside the table (a vocabulary file that does not belong to these weights)
+/// is an error, not the last row's embedding.
+fn token_rows(table: &[f32], hidden: usize, ids: &[u32]) -> Result<Vec<f32>> {
+    let mut out = Vec::with_capacity(ids.len().saturating_mul(hidden));
+    for id in ids {
+        let row = usize::try_from(*id).ok().and_then(|id| id.checked_mul(hidden)).and_then(|at| table.get(at..at.checked_add(hidden)?));
+        out.extend_from_slice(
+            row.ok_or_else(|| Error::Model(format!("token id {id} is outside the {}-token embedding table", table.len() / hidden.max(1))))?,
+        );
+    }
+    Ok(out)
+}
+
+/// Where the text is pooled: its first end-of-text token. A prompt without one cannot come from the tokenizer, which always
+/// ends it with `EOS`; pooling the start token instead would be a different, silently wrong embedding.
+fn eos_position(ids: &[u32], valid: &[bool]) -> Result<usize> {
+    ids.iter().zip(valid).position(|(id, v)| *v && *id == EOS).ok_or_else(|| Error::Model("the tokenised text has no end-of-text token".into()))
 }
 
 fn score(enc: &OwlEncoded, embeds: &[Vec<f32>]) -> Vec<Detection> {
@@ -576,10 +593,20 @@ mod tests {
         assert_eq!((px.len(), side), (3 * OWL_INPUT * OWL_INPUT, 64));
         let at = |c: usize, y: usize, x: usize| px[c * OWL_INPUT * OWL_INPUT + y * OWL_INPUT + x] * CLIP_STD[c] + CLIP_MEAN[c];
         assert!((at(0, 100, 500) - 1.0).abs() < 1e-4, "{}", at(0, 100, 500));
-        assert!((at(2, 900, 10) - PAD).abs() < 1e-4);
+        // the reference `Owlv2ImageProcessor` pads the square with gray (0.5), not black
+        for c in 0..3 {
+            assert!((at(c, 900, 10) - 0.5).abs() < 1e-4, "channel {c}: {}", at(c, 900, 10));
+        }
 
         let seam = at(1, OWL_INPUT / 2, 300);
-        assert!(seam > PAD && seam < 1.0, "{seam}");
+        assert!(seam > 0.5 && seam < 1.0, "{seam}");
+
+        // a portrait image is padded on the right
+        let tall = vec![0u8; 32 * 64 * 3];
+        let (px, side) = preprocess(&tall, 32, 64).unwrap();
+        assert_eq!(side, 64);
+        let at = |c: usize, y: usize, x: usize| px[c * OWL_INPUT * OWL_INPUT + y * OWL_INPUT + x] * CLIP_STD[c] + CLIP_MEAN[c];
+        assert!(at(0, 100, 100).abs() < 1e-4 && (at(0, 100, 900) - 0.5).abs() < 1e-4);
 
         let (w, h) = (1920, 1920);
         let checker: Vec<u8> = (0..w * h).flat_map(|i| if (i % w + i / w) % 2 == 0 { [255u8; 3] } else { [0u8; 3] }).collect();
@@ -589,6 +616,119 @@ mod tests {
 
         assert!(preprocess(&rgb, 64, 33).is_err());
         assert!(preprocess(&[], 0, 0).is_err());
+    }
+
+    #[test]
+    fn token_ids_outside_the_table_are_errors_not_the_last_row() {
+        let table: Vec<f32> = (0..4 * 2).map(|i| i as f32).collect();
+        assert_eq!(token_rows(&table, 2, &[3, 0]).unwrap(), [6.0, 7.0, 0.0, 1.0]);
+        assert!(token_rows(&table, 2, &[4]).is_err(), "the first id past the end");
+        assert!(token_rows(&table, 2, &[u32::MAX]).is_err());
+        assert!(token_rows(&table, 2, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn text_is_pooled_at_its_first_end_of_text_token() {
+        let ids = [49406, 5, EOS, 0, 0];
+        assert_eq!(eos_position(&ids, &[true, true, true, false, false]).unwrap(), 2);
+        // an EOS-valued id beyond the valid length is padding, not the end
+        assert_eq!(eos_position(&[49406, EOS, EOS], &[true, true, false]).unwrap(), 1);
+        assert!(eos_position(&[49406, 5, 0], &[true, true, false]).is_err());
+        assert!(eos_position(&[], &[]).is_err());
+    }
+
+    /// A transformer layer with deterministic, non-trivial weights; `edit` can change a tensor's shape or values.
+    fn layer_file(name: &str, hidden: usize, edit: impl Fn(&str, Vec<usize>, Vec<f32>) -> (Vec<usize>, Vec<f32>)) -> std::path::PathBuf {
+        let mlp = 2 * hidden;
+        let mut specs: Vec<(String, Vec<usize>)> = Vec::new();
+        for n in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+            specs.push((format!("l.self_attn.{n}.weight"), vec![hidden, hidden]));
+            specs.push((format!("l.self_attn.{n}.bias"), vec![hidden]));
+        }
+        specs.push(("l.mlp.fc1.weight".into(), vec![mlp, hidden]));
+        specs.push(("l.mlp.fc1.bias".into(), vec![mlp]));
+        specs.push(("l.mlp.fc2.weight".into(), vec![hidden, mlp]));
+        specs.push(("l.mlp.fc2.bias".into(), vec![hidden]));
+        for n in ["layer_norm1", "layer_norm2"] {
+            specs.push((format!("l.{n}.weight"), vec![hidden]));
+            specs.push((format!("l.{n}.bias"), vec![hidden]));
+        }
+        let mut map = std::collections::HashMap::new();
+        for (k, (name, shape)) in specs.into_iter().enumerate() {
+            let n: usize = shape.iter().product();
+            let norm = name.contains("layer_norm") && name.ends_with("weight");
+            let vals: Vec<f32> = (0..n).map(|i| if norm { 1.0 } else { ((i * 37 + k * 11) % 101) as f32 / 101.0 - 0.5 }).collect();
+            let (shape, vals) = edit(&name, shape, vals);
+            map.insert(name, Tensor::from_vec(vals, shape, &Device::Cpu).unwrap());
+        }
+        let path = std::env::temp_dir().join(format!("lc-owl-layer-{name}-{}.safetensors", std::process::id()));
+        candle_core::safetensors::save(&map, &path).unwrap();
+        path
+    }
+
+    fn load_layer(path: &std::path::Path, hidden: usize, heads: usize) -> Result<Layer> {
+        let weights = Weights::open(path)?;
+        Layer::load(&Params { weights: &weights, dev: Device::Cpu }, "l", hidden, heads)
+    }
+
+    #[test]
+    fn a_layer_rejects_tensors_of_the_wrong_shape_even_with_the_right_length() {
+        let keep = |_: &str, s: Vec<usize>, v: Vec<f32>| (s, v);
+        let ok = layer_file("ok", 8, keep);
+        assert!(load_layer(&ok, 8, 2).is_ok());
+        assert!(load_layer(&ok, 8, 3).is_err(), "8 channels do not split into 3 heads");
+        assert!(load_layer(&ok, 8, 0).is_err());
+        let _ = std::fs::remove_file(ok);
+
+        // q_proj stored as 4 x 16 (64 values, like 8 x 8)
+        let q = layer_file("qshape", 8, |n, s, v| if n == "l.self_attn.q_proj.weight" { (vec![4, 16], v) } else { (s, v) });
+        assert!(load_layer(&q, 8, 2).is_err());
+        let _ = std::fs::remove_file(q);
+
+        // the MLP's two layers disagree about its width: fc1 makes 16 features, fc2 reads 12
+        let mlp = layer_file("mlp", 8, |n, s, v| match n {
+            "l.mlp.fc2.weight" => (vec![8, 12], v[..96].to_vec()),
+            _ => (s, v),
+        });
+        assert!(load_layer(&mlp, 8, 2).is_err());
+        let _ = std::fs::remove_file(mlp);
+    }
+
+    #[test]
+    fn a_layer_is_a_residual_block_and_only_the_text_layers_are_causal() {
+        let (hidden, n) = (8, 4);
+        let zero_out =
+            layer_file(
+                "resid",
+                hidden,
+                |name, s, v| {
+                    if name.contains("out_proj") || name.contains("fc2") { (s.clone(), vec![0.0; v.len()]) } else { (s, v) }
+                },
+            );
+        let layer = load_layer(&zero_out, hidden, 2).unwrap();
+        let x: Vec<f32> = (0..n * hidden).map(|i| (i as f32 * 0.37).sin()).collect();
+        let mut y = x.clone();
+        layer.forward(&mut y, n, false).unwrap();
+        assert_eq!(y, x, "with both output projections zero the block adds nothing to its input");
+        let _ = std::fs::remove_file(zero_out);
+
+        let file = layer_file("causal", hidden, |_, s, v| (s, v));
+        let layer = load_layer(&file, hidden, 2).unwrap();
+        let run = |x: &[f32], causal: bool| {
+            let mut y = x.to_vec();
+            layer.forward(&mut y, n, causal).unwrap();
+            y
+        };
+        // change the last token by something other than a constant (a constant shift is removed by the layer norm)
+        let mut x2 = x.clone();
+        x2[(n - 1) * hidden..].iter_mut().enumerate().for_each(|(i, v)| *v += 1.0 + i as f32 * 0.3);
+        let (a, b) = (run(&x, true), run(&x2, true));
+        assert_eq!(a[..(n - 1) * hidden], b[..(n - 1) * hidden], "a later token changed an earlier one under the causal mask");
+        assert!(a[(n - 1) * hidden..].iter().zip(&b[(n - 1) * hidden..]).any(|(p, q)| (p - q).abs() > 1e-4));
+        let (a, b) = (run(&x, false), run(&x2, false));
+        assert!(a[..hidden].iter().zip(&b[..hidden]).any(|(p, q)| (p - q).abs() > 1e-5), "without the mask earlier tokens see later ones");
+        assert!(a.iter().all(|v| v.is_finite()));
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]
