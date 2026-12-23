@@ -382,6 +382,26 @@ mod tests {
         assert!(generate(&[2], 2, 10, |_| Err(JobError::Cancelled)).is_err());
     }
 
+    /// However many tokens are asked for, a caption stops at the cap: the loop's own, and each detail's.
+    #[test]
+    fn a_caption_never_runs_past_the_cap() {
+        // a "model" that always wants a token not written yet, and never the end
+        let fresh = |ids: &[u32]| {
+            let mut l = vec![0.0f32; 1000];
+            l[ids.len() + 10] = 5.0;
+            Ok(l)
+        };
+        assert_eq!(generate(&[2], 0, MAX_NEW_TOKENS, fresh).unwrap().len(), MAX_NEW_TOKENS, "exactly the cap");
+        assert_eq!(generate(&[2], 0, MAX_NEW_TOKENS - 1, fresh).unwrap().len(), MAX_NEW_TOKENS - 1);
+        assert_eq!(generate(&[2], 0, MAX_NEW_TOKENS + 1, fresh).unwrap().len(), MAX_NEW_TOKENS, "one past: still the cap");
+        assert_eq!(generate(&[2], 0, usize::MAX, fresh).unwrap().len(), MAX_NEW_TOKENS);
+        assert!(generate(&[2], 0, 0, fresh).unwrap().is_empty());
+        // a short caption is allowed fewer tokens than a long one, and none more than the cap
+        let (short, detailed, paragraph) = (Detail::Short.max_tokens(), Detail::Detailed.max_tokens(), Detail::Paragraph.max_tokens());
+        assert!(0 < short && short < detailed && detailed < paragraph && paragraph <= MAX_NEW_TOKENS, "{short} {detailed} {paragraph}");
+        assert_eq!(generate(&[2], 0, short, fresh).unwrap().len(), short);
+    }
+
     #[test]
     fn pixels_are_stretched_and_normalised() {
         let img = RgbImage::new(2, 1, vec![255, 0, 0, 0, 0, 255]).unwrap();
