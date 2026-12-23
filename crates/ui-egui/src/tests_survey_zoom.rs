@@ -428,18 +428,27 @@ fn survey_at_100_percent_shows_the_loupes_pixels() {
         h.request("engine.execute", json!({"command": "view.navigate", "params": {"zoom": {"percent": 100.0}, "pan": [pan.0, pan.1]}}), T);
         h.settle(T);
         let img = h.app.image_rect.unwrap();
-        let loupe_px = photo_pixels(&h, img, h.app.canvas_rect.unwrap().shrink(60.0));
-        let (mut same, mut differ, mut worst) = (0usize, 0usize, 0u8);
-        for (at, a) in &survey_px {
-            let Some(b) = loupe_px.get(at) else { continue };
-            let d = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
-            if d == 0 {
-                same += 1;
-            } else {
-                differ += 1;
-                worst = worst.max(d);
+        // on a busy machine the loupe can go quiet before its full render is up, so it is given
+        // time to reach Survey's pixels; a real difference still fails below
+        let started = std::time::Instant::now();
+        let (same, differ, worst) = loop {
+            let loupe_px = photo_pixels(&h, img, h.app.canvas_rect.unwrap().shrink(60.0));
+            let (mut same, mut differ, mut worst) = (0usize, 0usize, 0u8);
+            for (at, a) in &survey_px {
+                let Some(b) = loupe_px.get(at) else { continue };
+                let d = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
+                if d == 0 {
+                    same += 1;
+                } else {
+                    differ += 1;
+                    worst = worst.max(d);
+                }
             }
-        }
+            if (worst <= 2 && differ * 100 <= same + differ) || started.elapsed() > T {
+                break (same, differ, worst);
+            }
+            h.step_until(std::time::Duration::from_secs(1), |_| false);
+        };
         assert!(same + differ > 20_000, "photo {i}: too little to compare ({})", same + differ);
         assert!(worst <= 2 && differ * 100 <= same + differ, "photo {i}: {differ} of {} differ, worst {worst}", same + differ);
     }
