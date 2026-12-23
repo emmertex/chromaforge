@@ -797,59 +797,98 @@ fn absolute(path: &str) -> String {
     std::env::current_dir().map(|d| d.join(p).to_string_lossy().to_string()).unwrap_or_else(|_| path.to_string())
 }
 
-/// The real runner: `/usr/bin/osascript`, stopped after the timeout.
+/// The most of a program's standard output [`run_capped`] keeps: a MiB, the cap `desktop.rs`'s
+/// `command_output` puts on a short command's output. (The ids of 200 files are about 10 KB.)
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const OUTPUT_CAP: usize = 1 << 20;
+
+/// What a reader thread of [`run_capped`] found in one pipe: its first [`OUTPUT_CAP`] bytes, and
+/// how many more there were (read and thrown away, so the program is never stalled on a full pipe).
+#[cfg(any(target_os = "macos", test))]
+type Piped = std::io::Result<(Vec<u8>, u64)>;
+
+/// Run `program` with `args` and no input, stopping it after `timeout`, and return its exit code
+/// and what it printed (at most [`OUTPUT_CAP`] bytes of each stream; text decoded lossily).
+///
+/// Both pipes are read on threads while it runs, so a chatty program can't fill one and stall. A
+/// program still running at the deadline is killed and reaped ([`RunError::Timeout`]). Output
+/// that can't be trusted is an error, never a quietly short answer: a pipe that fails to read, or
+/// standard output past the cap ([`RunError::Spawn`] with why). Standard error past the cap is
+/// cut (an error's text is its first line; a lost tail loses at most the number at its end, and
+/// the first line still says what happened).
+///
+/// This is the one place osascript is spawned. The runner in `desktop.rs` (`command_output`), the
+/// editor probe (`cmd/edit_in/editor.rs`) and `lcc-plugins`' `programs.rs` are variants of the
+/// same loop in other files; they are to share it (follow-up of review dd71 D010). macOS and
+/// Linux behave alike here; Windows has not been run.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn run_capped(program: &std::path::Path, args: &[String], timeout: Duration) -> Result<Output, RunError> {
+    use std::io::Read;
+    use std::process::{Child, Command, Stdio};
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| RunError::Spawn(e.to_string()))?;
+    let stop = |child: &mut Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    fn drain(r: Option<impl Read + Send + 'static>) -> std::io::Result<std::thread::JoinHandle<Piped>> {
+        std::thread::Builder::new().name("osascript-output".into()).spawn(move || {
+            let mut kept = Vec::new();
+            let Some(mut r) = r else { return Ok((kept, 0)) };
+            r.by_ref().take(OUTPUT_CAP as u64).read_to_end(&mut kept)?;
+            let dropped = std::io::copy(&mut r, &mut std::io::sink())?;
+            Ok((kept, dropped))
+        })
+    }
+    let pipes = drain(child.stdout.take()).and_then(|out| Ok((out, drain(child.stderr.take())?)));
+    let (stdout, stderr) = match pipes {
+        Ok(p) => p,
+        Err(e) => {
+            stop(&mut child);
+            return Err(RunError::Spawn(e.to_string()));
+        }
+    };
+    let deadline = std::time::Instant::now().checked_add(timeout);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if deadline.is_some_and(|d| std::time::Instant::now() >= d) => {
+                stop(&mut child);
+                return Err(RunError::Timeout(timeout));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => {
+                stop(&mut child);
+                return Err(RunError::Spawn(e.to_string()));
+            }
+        }
+    };
+    let read = |h: std::thread::JoinHandle<Piped>, what: &str| match h.join() {
+        Ok(Ok(got)) => Ok(got),
+        Ok(Err(e)) => Err(RunError::Spawn(format!("its {what} couldn't be read: {e}"))),
+        Err(_) => Err(RunError::Spawn(format!("reading its {what} stopped unexpectedly"))),
+    };
+    let (out, more) = read(stdout, "output")?;
+    if more > 0 {
+        return Err(RunError::Spawn(format!("it printed more than {OUTPUT_CAP} bytes")));
+    }
+    let (err, _) = read(stderr, "error output")?;
+    Ok(Output { status: status.code(), stdout: String::from_utf8_lossy(&out).into_owned(), stderr: String::from_utf8_lossy(&err).into_owned() })
+}
+
+/// The real runner: `/usr/bin/osascript` ([`run_capped`]), stopped after the timeout.
 #[cfg(target_os = "macos")]
 pub fn osascript() -> Runner {
     Arc::new(|args: &[String], timeout: Duration| {
-        use std::io::Read;
-        use std::process::{Command, Stdio};
         if !std::path::Path::new(PHOTOS_APP).exists() {
             return Err(RunError::NoPhotos);
         }
-        let mut child = Command::new("/usr/bin/osascript")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| RunError::Spawn(e.to_string()))?;
-        // read both pipes while it runs: a long list of ids must not fill a pipe and stall it
-        fn drain(r: Option<impl Read + Send + 'static>) -> std::io::Result<std::thread::JoinHandle<String>> {
-            std::thread::Builder::new().name("osascript-output".into()).spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(mut r) = r {
-                    let _ = r.read_to_end(&mut buf);
-                }
-                String::from_utf8_lossy(&buf).into_owned()
-            })
-        }
-        let pipes = drain(child.stdout.take()).and_then(|out| Ok((out, drain(child.stderr.take())?)));
-        let (stdout, stderr) = match pipes {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(RunError::Spawn(e.to_string()));
-            }
-        };
-        let deadline = std::time::Instant::now().checked_add(timeout);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if deadline.is_some_and(|d| std::time::Instant::now() >= d) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(RunError::Timeout(timeout));
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(RunError::Spawn(e.to_string()));
-                }
-            }
-        };
-        Ok(Output { status: status.code(), stdout: stdout.join().unwrap_or_default(), stderr: stderr.join().unwrap_or_default() })
+        run_capped(std::path::Path::new("/usr/bin/osascript"), args, timeout)
     })
 }
 
@@ -1128,6 +1167,52 @@ mod tests {
         let v = import_job(&good, &imports, paths[..3].to_vec(), "", false, None).unwrap().json();
         assert_eq!((v["imported"].as_u64(), v.get("filesSent")), (Some(1), None), "{v}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `/bin/sh -c script`, run by the real process runner osascript goes through.
+    #[cfg(unix)]
+    fn sh(script: &str, timeout: Duration) -> Result<Output, RunError> {
+        run_capped(std::path::Path::new("/bin/sh"), &["-c".to_string(), script.to_string()], timeout)
+    }
+
+    /// Review dd71 D010/M4-IB03: the runner osascript goes through, tried on real processes. It
+    /// reports the exit code and both streams, reads past a pipe's buffer, kills what outlasts its
+    /// limit, caps standard output at the MiB `desktop.rs`'s runner keeps (an error, never a short
+    /// answer; the program is never stalled on a full pipe), and a program that isn't there is an error.
+    #[cfg(unix)]
+    #[test]
+    fn the_process_runner_reads_caps_and_stops() {
+        let long = Duration::from_secs(60);
+        let got = sh("printf 'a\\nb\\n'; echo oops >&2; exit 3", long).unwrap();
+        assert_eq!(got, Output { status: Some(3), stdout: "a\nb\n".into(), stderr: "oops\n".into() });
+        // killed by a signal: no exit code
+        assert_eq!(sh("kill -9 $$", long).unwrap().status, None);
+        // far more than a pipe holds (64 KiB), on both streams, while it runs
+        let got = sh("head -c 500000 /dev/zero | tr '\\0' 'a'; head -c 300000 /dev/zero | tr '\\0' 'e' >&2", long).unwrap();
+        assert_eq!((got.status, got.stdout.len(), got.stderr.len()), (Some(0), 500_000, 300_000));
+        // output: the cap itself is kept whole, one byte over is an error (not a truncated answer)
+        let got = sh(&format!("head -c {OUTPUT_CAP} /dev/zero"), long).unwrap();
+        assert_eq!(got.stdout.len(), OUTPUT_CAP);
+        let e = sh(&format!("head -c {} /dev/zero", OUTPUT_CAP + 1), long).unwrap_err();
+        assert!(matches!(&e, RunError::Spawn(why) if why.contains("more than")), "{e:?}");
+        // ...and a program printing 4 MiB is read to its end (not stalled on the pipe), then refused
+        let t0 = std::time::Instant::now();
+        assert!(matches!(sh("head -c 4194304 /dev/zero", long), Err(RunError::Spawn(_))));
+        assert!(t0.elapsed() < Duration::from_secs(30));
+        // standard error past the cap is cut, the exit code and the start of it kept
+        let got = sh(&format!("echo first >&2; head -c {} /dev/zero | tr '\\0' 'e' >&2; exit 2", 2 * OUTPUT_CAP), long).unwrap();
+        assert_eq!((got.status, got.stderr.len()), (Some(2), OUTPUT_CAP));
+        assert!(got.stderr.starts_with("first\n"));
+        // one still running at the deadline is stopped, and said so with the limit it was given
+        let t0 = std::time::Instant::now();
+        let e = sh("exec sleep 30", Duration::from_millis(300)).unwrap_err();
+        assert_eq!(e, RunError::Timeout(Duration::from_millis(300)));
+        assert!(t0.elapsed() < Duration::from_secs(20), "killed, not waited for");
+        // a program that isn't there
+        let e = run_capped(std::path::Path::new("/nonexistent/osascript"), &[], long).unwrap_err();
+        assert!(matches!(e, RunError::Spawn(_)), "{e:?}");
+        // invalid UTF-8 is replaced, not an error
+        assert_eq!(sh("printf 'a\\377b'", long).unwrap().stdout, "a\u{fffd}b");
     }
 
     #[test]
