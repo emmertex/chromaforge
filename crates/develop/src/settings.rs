@@ -3443,6 +3443,8 @@ impl Hdr {
     /// look. More headroom is the user's choice on the Headroom slider. Edits saved with HDR on keep their own
     /// value (an enabled `Hdr` is saved whole).
     pub const DEFAULT_MAX_EV: f64 = 2.3;
+    /// The headroom V1 to V16 read for an edit with HDR on and no `max_ev`.
+    pub const MAX_EV_BEFORE_V17: f64 = 3.0;
     /// The headroom the SDR blend's strength is measured against (the old default, so saved blends keep their effect).
     pub const BLEND_REF_EV: f64 = 3.0;
     pub const MAX_EV_LIMIT: f64 = 5.0;

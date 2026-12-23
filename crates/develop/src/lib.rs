@@ -73,7 +73,14 @@ impl DevelopSettings {
     }
 
     pub fn from_json(v: &Value) -> Result<DevelopSettings, serde_json::Error> {
-        serde_json::from_value(v.clone())
+        let mut s: DevelopSettings = serde_json::from_value(v.clone())?;
+        if s.hdr.enabled
+            && s.process.process() < Process::V17
+            && v.get("hdr").and_then(Value::as_object).is_some_and(|h| !h.contains_key("max_ev"))
+        {
+            s.hdr.max_ev = Hdr::MAX_EV_BEFORE_V17;
+        }
+        Ok(s)
     }
 
     /// `from_json` for untrusted/sidecar input (#2555): clamps out-of-range values and deduplicates mask ids.
@@ -764,7 +771,7 @@ mod tests {
     fn new_hdr_edits_start_at_lightroom_headroom() {
         assert_eq!(Hdr::default().max_ev, 2.3);
         assert_eq!(crate::controls::find("hdr.maxEv").expect("the Headroom control").default, 2.3);
-        let on = DevelopSettings::from_json(&serde_json::json!({"hdr": {"enabled": true}})).unwrap();
+        let on = DevelopSettings::from_json(&serde_json::json!({"process": 17, "hdr": {"enabled": true}})).unwrap();
         assert_eq!(on.hdr.max_ev, 2.3, "a file that turns HDR on without a headroom");
         let mut saved = DevelopSettings::default();
         saved.hdr.enabled = true;
@@ -772,6 +779,29 @@ mod tests {
         assert_eq!(DevelopSettings::from_json(&saved.to_json()).unwrap().hdr.max_ev, 3.0, "a saved edit keeps 3");
         saved.hdr.sdr_blend = 50.0;
         assert_eq!(saved.sdr_rendition().light.highlights, -30.0, "blend at 3 stops: nominal strength");
+    }
+
+    /// Only a hand-written or partial JSON can turn HDR on without a headroom; before V17 that rendered at 3 stops.
+    #[test]
+    fn older_edits_with_hdr_on_and_no_headroom_keep_three_stops() {
+        use serde_json::json;
+        let read = |v: serde_json::Value| DevelopSettings::from_json(&v).unwrap();
+        for n in 1..=16u32 {
+            assert_eq!(read(json!({"process": n, "hdr": {"enabled": true}})).hdr.max_ev, 3.0, "process {n}");
+        }
+        assert_eq!(read(json!({"hdr": {"enabled": true}})).hdr.max_ev, 3.0, "no process");
+        assert_eq!(read(json!({"process": 10, "hdr": {"enabled": true, "max_ev": 2.0}})).hdr.max_ev, 2.0, "stored headroom");
+        assert_eq!(read(json!({"process": 17, "hdr": {"enabled": true}})).hdr.max_ev, 2.3);
+
+        let v10 = DevelopSettings { process: crate::ProcessVersion(10), ..DevelopSettings::default() };
+        assert_eq!(v10.merged(&json!({"hdr": {"enabled": true}})).unwrap().hdr.max_ev, 3.0, "merged");
+
+        let plain = v10.to_json();
+        assert!(plain.get("hdr").is_none());
+        let loaded = read(plain);
+        assert_eq!(loaded.hdr, Hdr::default());
+        assert_eq!(read(loaded.to_json()).hash64(), loaded.hash64());
+        assert_eq!(loaded.hash64(), v10.hash64());
     }
 
     #[test]
