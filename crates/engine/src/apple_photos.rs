@@ -115,7 +115,7 @@ pub const KEPT_JOBS: usize = 32;
 /// Why there is no Photos runner in this session.
 pub fn unavailable() -> &'static str {
     if cfg!(target_os = "macos") {
-        "Apple Photos isn't connected in this session (it is in the desktop app and lcc-cli)"
+        "Apple Photos isn't connected in this session (it is in the desktop app and the command-line tool)"
     } else {
         "Apple Photos is only available on macOS"
     }
@@ -557,7 +557,7 @@ impl Imports {
         self.wait_idle_within(WaitLimits::default())
     }
 
-    /// Wait until no import is reserved or running: a process about to end (lcc-cli, an
+    /// Wait until no import is reserved or running: a process about to end (the command-line tool, an
     /// MCP server at EOF, a snapshot script) calls this so it never abandons osascript or an
     /// import's result. The deadline follows the job as it goes: while an export still writes
     /// the files it reserved the import for, `limits.writing` from the start of the wait; once
@@ -598,7 +598,7 @@ pub struct WaitLimits {
 }
 
 impl Default for WaitLimits {
-    /// An hour of writing (what `lcc-cli snapshot` gives a background export), then the
+    /// An hour of writing (what a headless snapshot gives a background export), then the
     /// import's osascript limit ([`timeout_for`], at most two hours) and half a minute; three hours
     /// and a minute in all.
     fn default() -> Self {
@@ -607,7 +607,7 @@ impl Default for WaitLimits {
 }
 
 impl crate::Session {
-    /// Before a front end without a window ends (lcc-cli, the MCP server, a headless
+    /// Before a front end without a window ends (the command-line tool, the MCP server, a headless
     /// snapshot), on every exit path: wait for an Apple Photos import still reserved or running
     /// (`export.addToPhotos {wait: false}`, a background export still writing), bounded
     /// ([`Imports::wait_idle`], [`WaitLimits::default`]), so the process never abandons osascript
@@ -783,18 +783,16 @@ impl Drop for Reservation {
     }
 }
 
-/// `path` made absolute against the working directory (export folders may be given relative).
-/// The absolute paths of the files the export results `files` say were written.
+/// The absolute paths of the files the export results `files` say were written (relative ones
+/// made absolute, see [`absolute`]).
 pub(crate) fn written_paths(files: &[Value]) -> Vec<String> {
     files.iter().filter_map(crate::export::FileOutcome::written_path).map(absolute).collect()
 }
 
+/// `path` made absolute against the working directory, `.` components dropped (export folders
+/// may be given relative); unchanged when that can't be done, which [`check`] then refuses.
 fn absolute(path: &str) -> String {
-    let p = std::path::Path::new(path);
-    if p.is_absolute() {
-        return path.to_string();
-    }
-    std::env::current_dir().map(|d| d.join(p).to_string_lossy().to_string()).unwrap_or_else(|_| path.to_string())
+    std::path::absolute(path).map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned())
 }
 
 /// The most of a program's standard output [`run_capped`] keeps: a MiB, the cap `desktop.rs`'s
@@ -1215,6 +1213,19 @@ mod tests {
         assert_eq!(sh("printf 'a\\377b'", long).unwrap().stdout, "a\u{fffd}b");
     }
 
+    /// Review dd71 D008/D009: a relative export path becomes an absolute one without `.` components.
+    #[test]
+    fn relative_export_paths_are_made_absolute() {
+        let cwd = std::env::current_dir().unwrap();
+        let got = absolute("./out/./a.jpg");
+        assert_eq!(std::path::Path::new(&got), cwd.join("out").join("a.jpg"));
+        assert!(std::path::Path::new(&got).is_absolute() && !got.contains("/./"), "{got}");
+        assert_eq!(std::path::Path::new(&absolute("b.jpg")), cwd.join("b.jpg"));
+        let abs = cwd.join("c.jpg").to_string_lossy().into_owned();
+        assert_eq!(absolute(&abs), abs, "an absolute path is left as it is");
+        assert!(!unavailable().contains("lcc-"), "no legacy binary name in what users see");
+    }
+
     #[test]
     fn bad_requests_never_reach_osascript() {
         let (dir, paths) = files("bad", 1);
@@ -1248,7 +1259,7 @@ mod tests {
         assert!(check(&[wide], "").unwrap_err().contains("too long"));
         // an error never echoes a hostile path whole
         let huge = format!("/{}", "x".repeat(2_000_000));
-        let e = check(&[huge.clone()], "").unwrap_err();
+        let e = check(std::slice::from_ref(&huge), "").unwrap_err();
         assert!(e.len() < 1000 && e.contains("2000001 bytes"), "{}", e.len());
         let e = check(&["y".repeat(2_000_000)], "").unwrap_err();
         assert!(e.len() < 1000, "{}", e.len());
