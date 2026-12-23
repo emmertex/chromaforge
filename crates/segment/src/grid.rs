@@ -254,4 +254,20 @@ mod tests {
         assert!(resize_rgb(&[7; 3], 1, 1, MAX_SIDE, MAX_SIDE, Filter::Bilinear).is_err(), "12.9 GB output refused, not allocated");
         assert!(normalize_padded(&[7; 3], 1, 1, MAX_SIDE, MAX_SIDE).is_err());
     }
+
+    /// The row pass of `resize_rgb` holds an `ow` x `h` intermediate: it is bounded on its own, even when the output
+    /// (`ow` x `oh`) is small. A 1 x 16385 strip widened to 8193 x 1 has a 1-row output but a 134 242 305-pixel
+    /// intermediate (just over `MAX_PIXELS`).
+    #[test]
+    fn the_row_pass_intermediate_is_bounded_separately_from_the_output() {
+        let (h, ow) = (MAX_PIXELS / 8192 + 1, 8192 + 1);
+        assert!(ow * h > MAX_PIXELS && ow <= MAX_PIXELS, "the case is only the intermediate over the limit");
+        let strip = vec![7u8; h * 3];
+        let err = resize_rgb(&strip, 1, h, ow, 1, Filter::Bilinear).unwrap_err().to_string();
+        assert!(err.contains("too large"), "{err}");
+        // one column and one row fewer is exactly the limit, which the guard allows (computing 2^27 pixels is not
+        // a unit test, so only the guard is asked)
+        assert!(check_area(ow - 1, h - 1).is_ok());
+        assert!(check_area(8192, MAX_PIXELS / 8192).is_ok());
+    }
 }
