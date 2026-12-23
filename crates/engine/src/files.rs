@@ -6435,24 +6435,32 @@ pub(crate) mod tests {
             "",
         ];
         // `lcc_codecs` catches a decoder's panic and answers it as an error: that is a crash the user was spared, not a
-        // refusal, and it is a bug to fix, so a refusal must name something else. (Recognised by the producer's own
-        // wording, `lcc_codecs::says_a_panic_was_caught`, which its own test pins to the guards.)
-        fn not_a_caught_panic<T>(what: &str, r: &Result<T, String>) {
-            if let Err(e) = r {
-                assert!(!lcc_codecs::says_a_panic_was_caught(e), "{what}: a decoder panicked and the guard turned it into an error: {e}");
-            }
+        // refusal, and it is a bug to fix. The probe and the loader hand their callers text, so the error's type
+        // (`lcc_codecs::Error::is_caught_panic`) is gone by here: what survives is the guards' own count of the panics they
+        // caught (`lcc_codecs::caught_panics`), which moves for every guard of the crate whatever the caller made of the
+        // error and whatever it says (a panic one of the engine's own layers hid by turning the error into something else
+        // moves it too). It is process-wide, so it is read around each call: another test's decoder that panicked at that
+        // moment would fail this one, and that is a bug to see in either.
+        fn without_a_caught_panic<T>(what: &str, call: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+            let before = lcc_codecs::caught_panics();
+            let r = call();
+            assert_eq!(
+                lcc_codecs::caught_panics(),
+                before,
+                "{what}: a decoder panicked and the guard turned it into an error ({:?})",
+                r.as_ref().err()
+            );
+            r
         }
         for (what, bytes) in &inputs {
             for name in names {
-                let probed = probe_bytes(name, bytes);
-                not_a_caught_panic(&format!("{name:?} with {what}"), &probed);
+                let probed = without_a_caught_panic(&format!("{name:?} with {what}"), || probe_bytes(name, bytes));
                 if bytes.is_empty() {
                     assert!(probed.is_err(), "{name:?} with {what}: {probed:?}");
                 }
             }
             for edge in [0usize, 1, 64] {
-                let loaded = load_bytes(bytes, edge);
-                not_a_caught_panic(&format!("load at {edge} px of {what}"), &loaded);
+                let loaded = without_a_caught_panic(&format!("load at {edge} px of {what}"), || load_bytes(bytes, edge));
                 if bytes.is_empty() {
                     assert!(loaded.is_err(), "load at {edge} px of {what}: refused");
                 }
