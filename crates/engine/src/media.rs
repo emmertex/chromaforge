@@ -585,18 +585,25 @@ pub struct Made {
     generation: Option<u64>,
     /// The denoise term of the picture the render took, when the source says which it is (`None`: the job's own).
     denoise: Option<u64>,
+    /// Whether the original's film inputs, which a render of a source that lacks them asks for ([`RenderJob::film_lookup`]),
+    /// were got or are known not to exist; `false`: the file did not decode or could not be read, and the render went
+    /// without them (a base curve with no white scale to divide by). That may have been the machine's, a later ask may
+    /// find them, and a picture made without them is not to be kept ([`Self::keepable`]).
+    film_settled: bool,
 }
 
 impl Made {
     /// A render backed by `backing`, with nothing else known of what it ran under: the job's own terms stand for them.
     pub const fn of(backing: Backing) -> Self {
-        Made { backing, models: None, generation: None, denoise: None }
+        Made { backing, models: None, generation: None, denoise: None, film_settled: true }
     }
 
     /// Whether what a render made is to be kept: not when the AI models changed while it ran (it may have used the
-    /// one that was removed or the one that came, and either key would name the other's picture).
+    /// one that was removed or the one that came, and either key would name the other's picture), and not when it went
+    /// without film inputs it could not get (a failure the key does not name, so the picture would stand in for the one
+    /// the inputs make until something else moved the key).
     pub(crate) fn keepable(&self) -> bool {
-        self.generation.is_none_or(|before| before == lcc_pipeline::auto_mask::model_generation())
+        self.film_settled && self.generation.is_none_or(|before| before == lcc_pipeline::auto_mask::model_generation())
     }
 }
 
@@ -2236,6 +2243,12 @@ impl RenderJob {
     /// ([`Self::run_unguarded`]) and where a batch decodes first and renders after ([`crate::cmd::previews`]), never from
     /// what the job was built with.
     pub fn made_by(&self, source: &DecodedSource) -> Made {
+        self.made_with(source, self.film_lookup(&source.info_or(self.info.clone())).as_ref())
+    }
+
+    /// [`Self::made_by`] given the lookup of the film inputs the render asked for (`film`: [`Self::film_lookup`] of the
+    /// source's info), so a render that has them and a key made of what it ran with have the same answer.
+    fn made_with(&self, source: &DecodedSource, film: Option<&crate::files::FilmLookup>) -> Made {
         let masks = lcc_pipeline::auto_mask::needed(&self.settings);
         // (the generation before the identity: an installer records its identity before it moves the generation, so a
         // generation that has not moved when the render is done means the identity read here is the one it ran with)
@@ -2251,7 +2264,25 @@ impl RenderJob {
                 Some(twin) => twin.key.as_deref().map(denoise_term),
             }
         };
-        Made { backing: source.backing(), models, generation, denoise }
+        Made { backing: source.backing(), models, generation, denoise, film_settled: film.is_none_or(crate::files::FilmLookup::is_settled) }
+    }
+
+    /// The film inputs this job's render takes from the original, when it takes any: a base curve divides the scene value
+    /// by the white scale of the photo's colour model. A full decode sets it itself; a source loaded without it (a smart
+    /// preview) has it worked out from the original, as the decode would, so the preview and the full render of the photo
+    /// agree. `None`: this render asks for none (the source has a white scale, the photo no base curve, the source is not
+    /// a raw, or the photo is not a file). The lookup is remembered by the file ([`crate::files::film_inputs_lookup`]),
+    /// so asking again for the same render is not a second decode.
+    fn film_lookup(&self, info: &SourceInfo) -> Option<crate::files::FilmLookup> {
+        if info.raw
+            && info.white_scale.is_none()
+            && !self.settings.profile.base_curve.is_empty()
+            && let lcc_catalog::Source::File { path } = &self.origin
+        {
+            Some(crate::files::film_inputs_lookup(path, LoadOptions::of(&self.settings)))
+        } else {
+            None
+        }
     }
 
     /// What the source this job holds decoded was made from; `None` for one not decoded yet.
@@ -2578,10 +2609,18 @@ impl RenderJob {
                 RenderResult { loaded: keep_source.then_some(source), ..self.failed(SUPERSEDED.into()) }
             }
             Ok(source) => {
+                // what the render is made of: the decoder's facts (else the catalog's) and, for a raw source without a white
+                // scale that a base curve divides by, the film inputs of the original, as the decode would have set them
+                // (the lookup is remembered by the file, so the key and the render below are of one answer). The three ways
+                // of having none (not a raw, does not decode, could not be read) all render without inputs, deliberately:
+                // a render has nothing better to do with any. But only the first is an answer: of the other two a later ask
+                // may find the inputs (`files::UNDECODABLE_RETRY`), so what is made without them is not kept ([`Made`])
+                let mut info = source.info_or(self.info.clone());
+                let film = self.film_lookup(&info);
                 // what this render is made from and with, as it runs now: the file that backed it (the photo's own, or the
-                // smart preview or thumbnail that stood in for it, and which version of it), the AI models installed
-                // and the denoised picture it took
-                let made = self.made_by(&source);
+                // smart preview or thumbnail that stood in for it, and which version of it), the AI models installed,
+                // the denoised picture it took and whether it had the film inputs it asked for
+                let made = self.made_with(&source, film.as_ref());
                 // (and what the key it asked under expected of it: told to the next prediction, so a stand-in the files
                 // did not show, or the original after all, is asked under at the next request)
                 self.report_backing(made.backing);
@@ -2590,29 +2629,11 @@ impl RenderJob {
 
                 // the plain picture, or (Denoise amount above 0 and a denoised picture cached) the mix the amount asks for
                 let src = &source.image_for(self.settings.denoise_amount());
-                // (the result if the transparency can't follow the render, made before `self.info` moves)
+                // (the result if the transparency can't follow the render)
                 let alpha_failed = self.request.alpha.then(|| self.failed("the transparency did not follow the render".into()));
-                let mut info = source.info_or(self.info);
-                // A base curve reads the white scale of the photo's colour model. A full decode sets it; a source loaded
-                // without it (a smart preview) gets it worked out from the original, as the decode would, so the preview
-                // and the full render of the photo agree. Photos without a base curve never take this branch.
-                if info.raw
-                    && info.white_scale.is_none()
-                    && !self.settings.profile.base_curve.is_empty()
-                    && let lcc_catalog::Source::File { path } = &self.origin
-                {
-                    // (the three ways of having no inputs, a file that is not a raw, one that does not decode and one that
-                    // could not be read, all render the same way, as a source with none: deliberately, since a render has
-                    // nothing better to do with any of them. The memo does not hold a failure for good (it is asked again
-                    // after files::UNDECODABLE_RETRY) and logs what it remembered, so a later render may find the inputs)
-                    let (w, p) = match crate::files::film_inputs_lookup(path, LoadOptions::of(&self.settings)) {
-                        crate::files::FilmLookup::Answer(inputs) => inputs,
-                        crate::files::FilmLookup::NotRaw | crate::files::FilmLookup::Undecodable(_) | crate::files::FilmLookup::Unread => {
-                            (None, None)
-                        }
-                    };
-                    info.white_scale = w;
-                    info.green_probe = p;
+                if let Some(film) = &film {
+                    // (a source with none renders as one with none, whichever way it has none)
+                    (info.white_scale, info.green_probe) = film.known().unwrap_or_default();
                 }
                 // an export that keeps transparency develops the colour without the white the pixels
                 // were flattened onto, and carries the alpha through the same geometry (issue #2976)

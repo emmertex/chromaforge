@@ -1261,3 +1261,108 @@ fn a_face_tile_cut_from_the_files_own_preview_is_kept_under_the_files_own_key() 
     assert_ne!(own, asked, "the job expected the stand-in, whose key is not the file's");
     assert!(lib.s.media.rendered.contains(own), "kept for the file's own");
 }
+
+/// What the film inputs of the original are for a photo whose source lacks the white scale a base curve divides by (a smart
+/// preview, or a decode that sets none), and what comes of a picture made without them. The original's bytes decide: a
+/// file that does not decode is a failure the machine may have caused (a half-copied file, an allocator that refused), a
+/// picture that is not a raw has no inputs and never will.
+impl Synced {
+    /// The original is there with `bytes` on disk, the loader reads it as a raw whose decode sets `white_scale`, and the
+    /// photo has `base_curve`: with no white scale and a base curve the render asks the original's file (not the loader)
+    /// for the film inputs.
+    fn original_is_a_raw(&mut self, bytes: &[u8], white_scale: Option<f32>, base_curve: &str) {
+        let path = self.original();
+        std::fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        self.s.media.file_loader = Some(Arc::new(move |_path: &str, _max_edge: usize, _options| {
+            Ok((
+                lcc_raster::Rgb32f::from_fn(400, 300, |x, y| [x as f32 / 400.0, y as f32 / 300.0, 0.3]),
+                lcc_pipeline::SourceInfo { raw: true, white_scale, ..Default::default() },
+            ))
+        }));
+        let mut develop = (*self.photo().develop).clone();
+        develop.profile.base_curve = base_curve.into();
+        let op = lcc_catalog::Op::SetDevelop { id: self.id, settings: Arc::new(develop), label: "curve".into(), edited: None };
+        self.s.catalog.apply(op).unwrap();
+    }
+
+    /// [`Self::original_is_a_raw`] with no white scale and a base curve: the case that asks for the inputs.
+    fn original_is_a_raw_without_a_white_scale(&mut self, bytes: &[u8]) {
+        self.original_is_a_raw(bytes, None, "base:Linear");
+    }
+
+    /// The original is replaced by `bytes` (another size, so another stamp wherever the filesystem keeps a time).
+    fn original_is_replaced_by(&self, bytes: &[u8]) {
+        std::fs::write(self.original(), bytes).unwrap();
+    }
+}
+
+fn a_png() -> Vec<u8> {
+    lcc_codecs::encode_png(&lcc_codecs::EncodeImage::new(8, 8, 3, lcc_codecs::Samples::U8(&[90u8; 8 * 8 * 3])), &lcc_codecs::EncodeMeta::default())
+        .unwrap()
+}
+
+/// A picture made while the original's film inputs were a failure (a file that does not decode) is shown and not kept, in
+/// memory or on disk, so the lookup's retry has something to recover: once the file is another one (the finished copy) the
+/// next render finds the inputs, or finds that there are none, and is kept. A file that is not a raw has none to find
+/// and is an answer: its picture is kept at once. (Before, the picture of a transient failure stayed current in the cache
+/// under a key that does not name the failure.)
+#[test]
+fn a_picture_made_without_film_inputs_it_could_not_get_is_not_kept_and_the_next_one_is() {
+    let mut lib = Synced::new("film-failure");
+    let id = lib.id;
+    lib.original_is_a_raw_without_a_white_scale(b"cut short");
+    let first = loupe(&mut lib.s, id);
+    let view = view_key(&first);
+    let r = first.clone().run();
+    assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
+    assert_eq!(r.loaded.as_ref().map(|s| s.stand_in), Some(StandIn::Own), "it was made from the file's own picture");
+    let made = first.made_by(r.loaded.as_ref().unwrap());
+    assert!(!made.keepable(), "a render that went without the inputs it asked for says so");
+    assert!(!lib.s.media.rendered.contains(view), "not kept in memory");
+    // the file is whole now (a finished copy: another size, another stamp, so the memo of the failure is no obstacle)
+    lib.original_is_replaced_by(&a_png());
+    let again = loupe(&mut lib.s, id);
+    assert_eq!(view_key(&again), view, "the failure is no term of the key: the same key");
+    let r = again.clone().run();
+    assert!(again.made_by(r.loaded.as_ref().unwrap()).keepable(), "a file that is not a raw is an answer");
+    assert!(written(&lib.s, view), "and its picture is kept, on disk too");
+    // nothing was written under the key while the inputs were a failure: the file on disk is the later render's, so a
+    // later launch is served what the inputs make (not what their absence made)
+    assert!(lib.s.media.rendered.disk().unwrap().dims(view).is_some());
+}
+
+/// The same for a batch that decodes first and writes after (building previews): it keeps under the same rule, the
+/// render's own, so a picture made without the inputs it could not get is not written by the batch either.
+#[test]
+fn a_preview_build_does_not_keep_a_picture_made_without_film_inputs_it_could_not_get() {
+    let mut lib = Synced::new("film-failure-batch");
+    let id = lib.id;
+    lib.original_is_a_raw_without_a_white_scale(b"cut short");
+    let jobs = crate::cmd::previews::jobs_for(&mut lib.s, id, Some(512));
+    let view = view_key(&jobs[0]);
+    assert!(crate::cmd::previews::run_photo(jobs), "the render itself is fine");
+    assert!(!lib.s.media.rendered.contains(view), "but the build did not keep it");
+    lib.original_is_replaced_by(&a_png());
+    let jobs = crate::cmd::previews::jobs_for(&mut lib.s, id, Some(512));
+    assert_eq!(view_key(&jobs[0]), view);
+    assert!(crate::cmd::previews::run_photo(jobs));
+    assert!(lib.s.media.rendered.contains(view), "once the inputs are an answer it does");
+}
+
+/// What a render asks for it takes: a photo whose source has its white scale, or one without a base curve, asks for none
+/// and is kept whatever its original is (here a file that does not decode, which would fail the lookup if it were made).
+/// (The control of the two tests above: the cause is the failed lookup, not a render of a raw that is not kept.)
+#[test]
+fn a_render_that_asks_for_no_film_inputs_is_kept_whatever_the_original_is() {
+    for (what, white_scale, curve) in [("a source with its white scale", Some(1.0), "base:Linear"), ("a photo without a base curve", None, "")] {
+        let mut lib = Synced::new("film-not-asked");
+        let id = lib.id;
+        lib.original_is_a_raw(b"cut short", white_scale, curve);
+        let job = loupe(&mut lib.s, id);
+        let r = job.clone().run();
+        assert!(r.rendered.is_ok(), "{what}: {:?}", r.rendered.err());
+        assert!(job.made_by(r.loaded.as_ref().unwrap()).keepable(), "{what}: asks for no film inputs");
+        assert!(written(&lib.s, view_key(&job)), "{what}: kept");
+    }
+}
