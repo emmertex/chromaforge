@@ -49,16 +49,23 @@ impl AdapterKey {
         }
     }
 
+    /// What names a physical card model on any backend (PCI vendor, device, name): the one definition of "the same
+    /// card" that [`AdapterKey::same_card`], [`AdapterKey::same_model`], [`ScreenCard::is`] and
+    /// [`same_physical_builtin`] all compare by.
+    fn card_id(&self) -> (u32, u32, &str) {
+        (self.vendor, self.device, &self.name)
+    }
+
     /// Same model as `other` (backend, ids and name), whichever of identical cards it is.
     pub fn same_model(&self, other: &AdapterKey) -> bool {
-        self.backend == other.backend && self.vendor == other.vendor && self.device == other.device && self.name == other.name
+        self.backend == other.backend && self.same_card(other)
     }
 
     /// Same physical card model as `other` on any backend (PCI vendor/device and name): on Windows
     /// one card is listed through both DX12 and Vulkan, so a key saved on one backend still names
     /// the card when the other is in use.
     pub fn same_card(&self, other: &AdapterKey) -> bool {
-        self.vendor == other.vendor && self.device == other.device && self.name == other.name
+        self.card_id() == other.card_id()
     }
 
     /// Same PCI vendor and device ids (not both zero: some backends report none).
@@ -104,9 +111,18 @@ impl fmt::Display for AdapterKey {
     }
 }
 
-/// wgpu's backend name in lower case (`dx12`, `vulkan`, `metal`, `gl`).
+/// wgpu's backend name in lower case (`dx12`, `vulkan`, `metal`, `gl`). Part of the saved key text, so each is spelled
+/// out here rather than taken from wgpu's `Debug` output; a new wgpu backend is a compile error until it is named.
 pub fn backend_name(b: wgpu::Backend) -> String {
-    format!("{b:?}").to_ascii_lowercase()
+    match b {
+        wgpu::Backend::Noop => "noop",
+        wgpu::Backend::Vulkan => "vulkan",
+        wgpu::Backend::Metal => "metal",
+        wgpu::Backend::Dx12 => "dx12",
+        wgpu::Backend::Gl => "gl",
+        wgpu::Backend::BrowserWebGpu => "browserwebgpu",
+    }
+    .to_string()
 }
 
 /// What kind of card it is, in the words the settings use.
@@ -166,6 +182,13 @@ pub struct AdapterEntry {
 /// Fewest storage buffers per shader stage the render kernels need.
 pub const MIN_STORAGE_BUFFERS: u32 = 10;
 
+/// Why a card with `storage` storage buffers per shader stage can't render (fewer than [`MIN_STORAGE_BUFFERS`]);
+/// `None` when it has enough. The one place the limit is compared and worded, for the listing here and for opening
+/// a device.
+pub fn too_few_storage_buffers(storage: u32) -> Option<String> {
+    (storage < MIN_STORAGE_BUFFERS).then(|| format!("too few storage buffers per shader stage ({storage} < {MIN_STORAGE_BUFFERS})"))
+}
+
 /// The window's card, as its adapter describes it (any backend: the window may draw with Vulkan
 /// while compute uses DX12, so only the ids and the name are compared).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,7 +204,7 @@ impl ScreenCard {
     }
 
     fn is(&self, key: &AdapterKey) -> bool {
-        self.vendor == key.vendor && self.device == key.device && self.name == key.name
+        (self.vendor, self.device, self.name.as_str()) == key.card_id()
     }
 }
 
@@ -190,11 +213,22 @@ impl ScreenCard {
 /// vendor/device/name, so enumerating it twice (e.g. DX12 twice or DX12 + Vulkan) does not yield
 /// a separate second card.
 pub(crate) fn same_physical_builtin(a: &AdapterEntry, b: &AdapterEntry) -> bool {
-    a.kind == AdapterKind::BuiltIn
-        && b.kind == AdapterKind::BuiltIn
-        && a.key.vendor == b.key.vendor
-        && a.key.device == b.key.device
-        && a.key.name == b.key.name
+    a.kind == AdapterKind::BuiltIn && b.kind == AdapterKind::BuiltIn && a.key.same_card(&b.key)
+}
+
+/// Which of `entries` the window draws on (`screen`: the card the app told, if it did). The one rule, for the
+/// listing as it is made ([`entries_from`]) and as the screen's card becomes known later ([`State::set_screen`]):
+/// the entries that are the screen's card (any backend, see [`ScreenCard`]) mark `drives_screen`: all of a built-in
+/// GPU's enumerations (one physical GPU however often it is listed), but only the first of identical discrete cards.
+fn mark_screen(entries: &mut [AdapterEntry], screen: Option<&ScreenCard>) {
+    let mut discrete_taken = false;
+    for e in entries.iter_mut() {
+        let matches = screen.is_some_and(|s| s.is(&e.key));
+        e.drives_screen = matches && (e.kind == AdapterKind::BuiltIn || !discrete_taken);
+        if e.kind != AdapterKind::BuiltIn {
+            discrete_taken |= e.drives_screen;
+        }
+    }
 }
 
 /// The settings' list from wgpu's adapters, in its order: (adapter info, its storage buffers per
@@ -203,34 +237,27 @@ pub(crate) fn same_physical_builtin(a: &AdapterEntry, b: &AdapterEntry) -> bool 
 /// `drives_screen`.
 pub fn entries_from(adapters: &[(wgpu::AdapterInfo, u32, Option<u64>)], screen: Option<&ScreenCard>) -> Vec<AdapterEntry> {
     let mut out: Vec<AdapterEntry> = Vec::with_capacity(adapters.len());
-    let mut screen_taken = false;
     for (info, storage, memory) in adapters {
         let n = out.iter().filter(|e| e.key.same_model(&AdapterKey::of(info, 1))).count();
         let key = AdapterKey::of(info, u32::try_from(n).unwrap_or(u32::MAX).saturating_add(1));
         let kind = AdapterKind::of(info.device_type);
         let why_not = if kind == AdapterKind::Software {
             Some("a software renderer: the processor is faster".to_string())
-        } else if *storage < MIN_STORAGE_BUFFERS {
-            Some(format!("too few storage buffers per shader stage ({storage} < {MIN_STORAGE_BUFFERS})"))
         } else {
-            None
+            too_few_storage_buffers(*storage)
         };
-        let matches_screen = screen.is_some_and(|s| s.is(&key));
-        let drives_screen = matches_screen && (kind == AdapterKind::BuiltIn || !screen_taken);
-        if kind != AdapterKind::BuiltIn {
-            screen_taken |= drives_screen;
-        }
         out.push(AdapterEntry {
             name: key.name.clone(),
             key,
             kind,
             memory: *memory,
             backend: backend_name(info.backend),
-            drives_screen,
+            drives_screen: false,
             usable: why_not.is_none(),
             why_not,
         });
     }
+    mark_screen(&mut out, screen);
     out
 }
 
@@ -265,11 +292,10 @@ pub fn resolve_card(entries: &[AdapterEntry], variable: Option<&str>, saved: Opt
         if let Some(i) = entries.iter().position(|e| e.usable && crate::backend::adapter_name_matches(w, &e.name)) {
             return Resolution { index: Some(i), how: How::Variable, missing };
         }
-        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         log::warn!(
-            "gpu: {}={w} names none of the graphics cards ({}); using the default choice",
+            "gpu: {}={w} names none of the usable graphics cards ({}); using the default choice",
             lcc_brand::env_var("GPU_ADAPTER"),
-            names.join(", ")
+            listing(entries)
         );
     }
     if let Some(k) = saved {
@@ -306,16 +332,51 @@ pub enum HelperChoice {
     Named(String),
 }
 
+/// The words the helper's setting and `<PREFIX>_GPU_HELPER` both take: the one table [`HelperChoice::parse_setting`]
+/// and [`HelperChoice::parse_variable`] read, which differ only in what text that is no word means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HelperWord {
+    Auto,
+    Off,
+    /// (never offered in Settings: tests and benchmarks of two devices on one card)
+    Same,
+}
+
+impl HelperWord {
+    fn of(text: &str) -> Option<HelperWord> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "automatic" => Some(HelperWord::Auto),
+            "off" | "none" | "no" | "0" | "false" => Some(HelperWord::Off),
+            "same" => Some(HelperWord::Same),
+            _ => None,
+        }
+    }
+
+    fn choice(self) -> HelperChoice {
+        match self {
+            HelperWord::Auto => HelperChoice::Auto,
+            HelperWord::Off => HelperChoice::Off,
+            HelperWord::Same => HelperChoice::Same,
+        }
+    }
+}
+
 impl HelperChoice {
     /// The setting's text: `""` Automatic, `off`, or a card's key. Unknown text is Automatic.
     pub fn parse_setting(s: &str) -> HelperChoice {
         let t = s.trim();
-        match t.to_ascii_lowercase().as_str() {
-            "" | "auto" | "automatic" => HelperChoice::Auto,
-            "off" | "none" | "no" | "0" | "false" => HelperChoice::Off,
-            // (never offered in Settings: tests and benchmarks of two devices on one card)
-            "same" => HelperChoice::Same,
-            _ => AdapterKey::parse(t).map_or(HelperChoice::Auto, HelperChoice::Card),
+        if t.is_empty() {
+            return HelperChoice::Auto;
+        }
+        match HelperWord::of(t) {
+            Some(word) => word.choice(),
+            None => AdapterKey::parse(t).map_or_else(
+                || {
+                    log::warn!("gpu: the saved second-card setting {t:?} is not a card; using Automatic");
+                    HelperChoice::Auto
+                },
+                HelperChoice::Card,
+            ),
         }
     }
 
@@ -325,11 +386,9 @@ impl HelperChoice {
         if t.is_empty() {
             return None;
         }
-        Some(match t.to_ascii_lowercase().as_str() {
-            "auto" | "automatic" => HelperChoice::Auto,
-            "off" | "none" | "no" | "0" | "false" => HelperChoice::Off,
-            "same" => HelperChoice::Same,
-            _ => AdapterKey::parse(t).map_or_else(|| HelperChoice::Named(t.to_string()), HelperChoice::Card),
+        Some(match HelperWord::of(t) {
+            Some(word) => word.choice(),
+            None => AdapterKey::parse(t).map_or_else(|| HelperChoice::Named(t.to_string()), HelperChoice::Card),
         })
     }
 
@@ -363,6 +422,9 @@ pub fn resolve_helper(entries: &[AdapterEntry], primary: Option<usize>, choice: 
             found.filter(other)
         }
         HelperChoice::Named(n) => {
+            if !entries.iter().any(|e| e.usable && crate::backend::adapter_name_matches(n, &e.name)) {
+                log::warn!("gpu: the second card {n:?} names none of the usable graphics cards; cards: {}", listing(entries));
+            }
             (0..entries.len()).filter(other).find(|i| entries.get(*i).is_some_and(|e| e.usable && crate::backend::adapter_name_matches(n, &e.name)))
         }
         HelperChoice::Auto if variable_pins => None,
@@ -388,6 +450,17 @@ struct State {
     listed: Option<Vec<AdapterEntry>>,
     /// Saved cards already reported missing in this session (once each).
     told_missing: Vec<AdapterKey>,
+}
+
+impl State {
+    /// The window's card became known: remember it and re-mark the cached listing the way [`entries_from`] marks
+    /// a new one.
+    fn set_screen(&mut self, card: ScreenCard) {
+        if let Some(l) = self.listed.as_mut() {
+            mark_screen(l, Some(&card));
+        }
+        self.screen = Some(card);
+    }
 }
 
 static STATE: Mutex<State> = Mutex::new(State { card: None, helper: HelperChoice::Auto, screen: None, listed: None, told_missing: Vec::new() });
@@ -437,19 +510,7 @@ pub(crate) fn screen() -> Option<ScreenCard> {
 }
 
 pub(crate) fn set_screen(card: ScreenCard) {
-    let mut s = state();
-    s.screen = Some(card.clone());
-    // the listing marks the screen's card
-    if let Some(l) = s.listed.as_mut() {
-        let mut taken = false;
-        for e in l.iter_mut() {
-            let matches = card.is(&e.key);
-            e.drives_screen = matches && (e.kind == AdapterKind::BuiltIn || !taken);
-            if e.kind != AdapterKind::BuiltIn {
-                taken |= e.drives_screen;
-            }
-        }
-    }
+    state().set_screen(card);
 }
 
 pub(crate) fn listed() -> Option<Vec<AdapterEntry>> {
@@ -622,6 +683,18 @@ mod tests {
         assert!(!e[0].usable && e[0].why_not.as_deref().is_some_and(|w| w.contains("storage buffers")));
     }
 
+    /// The backend text is part of every saved key: these spellings are what earlier versions wrote.
+    #[test]
+    fn the_backend_names_in_saved_keys_are_stable() {
+        use wgpu::Backend::{BrowserWebGpu, Dx12, Gl, Metal, Noop, Vulkan};
+        for (backend, text) in [(Noop, "noop"), (Vulkan, "vulkan"), (Metal, "metal"), (Dx12, "dx12"), (Gl, "gl"), (BrowserWebGpu, "browserwebgpu")] {
+            assert_eq!(backend_name(backend), text);
+            let key = AdapterKey::of(&on(backend, "Card", 0x10de, 0x1, wgpu::DeviceType::DiscreteGpu), 1);
+            assert_eq!(key.to_string(), format!("{text}:10de:0001:Card#1"));
+            assert_eq!(AdapterKey::parse(&key.to_string()), Some(key));
+        }
+    }
+
     #[test]
     fn the_editing_card_follows_the_variable_then_the_setting_then_the_screen() {
         let e = entries_from(&two_cards(), Some(&screen_5070()));
@@ -685,6 +758,55 @@ mod tests {
         assert_eq!(resolve_helper(&mixed, Some(0), &HelperChoice::Auto, false), Some(1));
     }
 
+    /// The setting and the variable share one vocabulary; they differ only for no text and for text that is no word.
+    #[test]
+    fn the_setting_and_the_variable_share_their_words() {
+        for word in ["auto", "Automatic", "off", "none", "NO", "0", "False", "same", " SAME "] {
+            assert_eq!(HelperChoice::parse_variable(word), Some(HelperChoice::parse_setting(word)), "{word:?}");
+        }
+        assert_eq!(HelperChoice::parse_setting("none"), HelperChoice::Off);
+        assert_eq!(HelperChoice::parse_setting("same"), HelperChoice::Same);
+        // what differs: nothing at all, and text that is no word
+        assert_eq!(HelperChoice::parse_setting(""), HelperChoice::Auto);
+        assert_eq!(HelperChoice::parse_variable(""), None);
+        assert_eq!(HelperChoice::parse_setting("4070"), HelperChoice::Auto);
+        assert_eq!(HelperChoice::parse_variable("4070"), Some(HelperChoice::Named("4070".into())));
+        // a card key means the same card in both
+        let k = "vulkan:10de:2783:NVIDIA GeForce RTX 4070 SUPER#2";
+        assert_eq!(HelperChoice::parse_variable(k), Some(HelperChoice::parse_setting(k)));
+    }
+
+    /// 10 storage buffers per shader stage is the line: 10 renders, 9 does not (the kernels bind that many, and
+    /// opening a device compares the same figure).
+    #[test]
+    fn a_card_needs_ten_storage_buffers() {
+        use wgpu::DeviceType::DiscreteGpu;
+        for (storage, usable) in [(0, false), (8, false), (9, false), (10, true), (11, true), (u32::MAX, true)] {
+            let e = entries_from(&[(info("Card", 1, 2, DiscreteGpu), storage, None)], None);
+            assert_eq!(e[0].usable, usable, "{storage} storage buffers");
+            assert_eq!(e[0].why_not.is_none(), usable, "{storage}");
+            assert_eq!(too_few_storage_buffers(storage).is_none(), usable, "{storage}");
+        }
+        assert_eq!(MIN_STORAGE_BUFFERS, 10);
+        assert_eq!(too_few_storage_buffers(9).as_deref(), Some("too few storage buffers per shader stage (9 < 10)"));
+    }
+
+    /// Automatic takes a dedicated card first, then any other that is not a virtual machine's adapter.
+    #[test]
+    fn automatic_never_helps_with_a_virtual_adapter() {
+        use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu, VirtualGpu};
+        let primary = (info("NVIDIA GeForce RTX 5070", 0x10de, 0x2f04, DiscreteGpu), 64, None);
+        let vm = (info("Virtual Display", 0x1af4, 0x1050, VirtualGpu), 64, None);
+        let igpu = (info("Intel(R) UHD Graphics 770", 0x8086, 0x4680, IntegratedGpu), 64, None);
+        let only_virtual = entries_from(&[primary.clone(), vm.clone()], None);
+        assert!(only_virtual[1].usable, "listed and usable, yet not a helper");
+        assert_eq!(resolve_helper(&only_virtual, Some(0), &HelperChoice::Auto, false), None);
+        // named outright, a virtual adapter still counts
+        assert_eq!(resolve_helper(&only_virtual, Some(0), &HelperChoice::Named("virtual".into()), false), Some(1));
+        let both = entries_from(&[primary, vm, igpu], None);
+        assert_eq!(resolve_helper(&both, Some(0), &HelperChoice::Auto, false), Some(2), "the built-in GPU, not the virtual one");
+    }
+
     #[test]
     fn helper_settings_and_variable_parse() {
         assert_eq!(HelperChoice::parse_setting(""), HelperChoice::Auto);
@@ -699,6 +821,67 @@ mod tests {
         assert_eq!(HelperChoice::parse_variable("same"), Some(HelperChoice::Same));
         assert_eq!(HelperChoice::parse_variable("4070"), Some(HelperChoice::Named("4070".into())));
         assert_eq!(HelperChoice::parse_variable("OFF"), Some(HelperChoice::Off));
+    }
+
+    /// A listing made before the window's card was known, and re-marked by `State::set_screen`, is the listing
+    /// `entries_from` makes with the card known: one rule, two paths, the same inputs.
+    #[test]
+    fn the_screen_is_marked_the_same_when_it_becomes_known_later() {
+        use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
+        let machines: Vec<Vec<(wgpu::AdapterInfo, u32, Option<u64>)>> = vec![
+            two_cards(),
+            vec![
+                (info("NVIDIA GeForce RTX 4090", 0x10de, 0x2684, DiscreteGpu), 64, None),
+                (info("NVIDIA GeForce RTX 4090", 0x10de, 0x2684, DiscreteGpu), 64, None),
+                (info("AMD Radeon(TM) Graphics", 0x1002, 0x15e7, IntegratedGpu), 64, None),
+                (on(wgpu::Backend::Vulkan, "AMD Radeon(TM) Graphics", 0x1002, 0x15e7, IntegratedGpu), 64, None),
+            ],
+        ];
+        let screens = [
+            screen_5070(),
+            ScreenCard { vendor: 0x10de, device: 0x2684, name: "NVIDIA GeForce RTX 4090".into() },
+            ScreenCard { vendor: 0x1002, device: 0x15e7, name: "AMD Radeon(TM) Graphics".into() },
+            ScreenCard { vendor: 1, device: 2, name: "a card that is not listed".into() },
+        ];
+        for adapters in &machines {
+            for screen in &screens {
+                let mut state = State {
+                    card: None,
+                    helper: HelperChoice::Auto,
+                    screen: None,
+                    listed: Some(entries_from(adapters, None)),
+                    told_missing: Vec::new(),
+                };
+                assert!(state.listed.iter().flatten().all(|e| !e.drives_screen), "no screen known: none marked");
+                state.set_screen(screen.clone());
+                assert_eq!(state.listed, Some(entries_from(adapters, Some(screen))), "{screen:?}");
+                assert_eq!(state.screen.as_ref(), Some(screen));
+            }
+        }
+    }
+
+    /// The screen's card changing (a window moved to the other display) moves the mark; a built-in GPU's duplicate
+    /// enumerations all carry it, identical discrete cards only the first.
+    #[test]
+    fn a_later_screen_card_moves_the_mark() {
+        use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
+        let adapters = [
+            (info("NVIDIA GeForce RTX 4090", 0x10de, 0x2684, DiscreteGpu), 64, None),
+            (info("NVIDIA GeForce RTX 4090", 0x10de, 0x2684, DiscreteGpu), 64, None),
+            (info("AMD Radeon(TM) Graphics", 0x1002, 0x15e7, IntegratedGpu), 64, None),
+            (on(wgpu::Backend::Vulkan, "AMD Radeon(TM) Graphics", 0x1002, 0x15e7, IntegratedGpu), 64, None),
+        ];
+        let marks = |s: &State| s.listed.iter().flatten().map(|e| e.drives_screen).collect::<Vec<_>>();
+        let mut state =
+            State { card: None, helper: HelperChoice::Auto, screen: None, listed: Some(entries_from(&adapters, None)), told_missing: Vec::new() };
+        state.set_screen(ScreenCard { vendor: 0x10de, device: 0x2684, name: "NVIDIA GeForce RTX 4090".into() });
+        assert_eq!(marks(&state), [true, false, false, false]);
+        state.set_screen(ScreenCard { vendor: 0x1002, device: 0x15e7, name: "AMD Radeon(TM) Graphics".into() });
+        assert_eq!(marks(&state), [false, false, true, true]);
+        // without a listing yet only the card is kept, for the listing that comes
+        let mut early = State { card: None, helper: HelperChoice::Auto, screen: None, listed: None, told_missing: Vec::new() };
+        early.set_screen(screen_5070());
+        assert!(early.listed.is_none() && early.screen == Some(screen_5070()));
     }
 
     /// Issue #1735: DX12 (or multiple backends) enumerating the same physical integrated GPU twice
