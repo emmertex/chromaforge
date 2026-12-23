@@ -405,6 +405,21 @@ mod tests {
 
     /// D039, I013: a FITS header states where the telescope stands; the check reads it, and a header it can't read, or a
     /// site it can't make a position of, is an error, not "none".
+    /// Export's Remove Location asks `embeds_location`: a FITS file with a site, with an unreadable site card or with a
+    /// header that can't be read counts as one (as `stated_positions` fails closed for them); one with no site card does not.
+    #[test]
+    fn a_fits_file_embeds_a_location_when_its_site_is_stated_or_cannot_be_ruled_out() {
+        let site = fits(&["SITELAT =                 10.0", "SITELONG=                 20.0"]);
+        assert!(crate::embeds_location(&site), "a stated site");
+        let unreadable = fits(&["SITELAT =              'north'"]);
+        assert!(crate::embeds_location(&unreadable), "a site card that gives no position");
+        assert!(!crate::embeds_location(&fits(&["OBJECT  = 'M31'"])), "no site card");
+        let mut cut = b"SIMPLE  =                    T".to_vec();
+        cut.resize(80, b' ');
+        assert!(crate::fits::is_fits(&cut));
+        assert!(crate::embeds_location(&cut), "a header with no END can't be vouched for");
+    }
+
     #[test]
     fn a_fits_files_site_is_a_stated_position() {
         let site = |cards: &[&str]| stated_positions(&fits(cards));
