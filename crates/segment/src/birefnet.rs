@@ -23,6 +23,11 @@ const STD: [f32; 3] = [0.229, 0.224, 0.225];
 
 const BN_EPS: f64 = 1e-5;
 
+// The largest attention window a checkpoint may declare. Real Swin backbones use 7 to 24 (BiRefNet's is 12); the window sets
+// allocations that grow with its fourth power (`shift_mask`) and eighth (`WindowAttention::new`), so the table of a damaged
+// or hand-made checkpoint must not choose it freely.
+const MAX_WINDOW: usize = 32;
+
 pub fn is_model_dir(dir: &Path) -> bool {
     dir.join(WEIGHTS_FILE).is_file()
 }
@@ -76,8 +81,14 @@ impl P {
         Ok(Conv { w, b, pad, stride })
     }
 
+    /// The batch-norm folded into a scale and shift, or `None` where the network has no norm layer at all (the checkpoint
+    /// holds no tensors under this name). Some of its tensors without the running statistics is another kind of norm layer,
+    /// which this network cannot run: an error, not a layer that is silently skipped.
     fn bn(&self) -> Result<Option<Affine>> {
         if !self.has("running_mean") {
+            if self.has("weight") || self.has("bias") || self.has("running_var") {
+                return Err(err(format!("`{}` is not a batch-norm layer (no running statistics)", self.prefix)));
+            }
             return Ok(None);
         }
         let (w, b) = (self.get("weight")?, self.get("bias")?);
@@ -167,10 +178,18 @@ impl SwinConfig {
             let t = p.shape(&format!("layers.{i}.blocks.0.attn.relative_position_bias_table"))?;
             let [rows, h] = t[..] else { return Err(err("relative position table")) };
             let side = (rows as f64).sqrt().round() as usize;
-            if side * side != rows || side.is_multiple_of(2) {
+            if side.checked_mul(side) != Some(rows) || side.is_multiple_of(2) {
                 return Err(err("relative position table is not (2w−1)²"));
             }
-            window = side.div_ceil(2);
+            let w = side.div_ceil(2);
+            if w > MAX_WINDOW {
+                return Err(err(format!("attention window of {w} (at most {MAX_WINDOW} is supported)")));
+            }
+            let width = embed.checked_mul(1 << i).ok_or_else(|| err("patch embedding"))?;
+            if h == 0 || width % h != 0 {
+                return Err(err(format!("{width} channels do not split into {h} attention heads")));
+            }
+            window = w;
             depths.push(d);
             heads.push(h);
         }
@@ -191,6 +210,17 @@ struct WindowAttention {
 
 impl WindowAttention {
     fn new(p: &P, heads: usize, window: usize) -> Result<Self> {
+        if heads == 0 || window == 0 || window > MAX_WINDOW {
+            return Err(err(format!("attention with {heads} heads and a window of {window}")));
+        }
+        let rows = (2 * window - 1) * (2 * window - 1);
+        if p.shape("relative_position_bias_table")? != [rows, heads] {
+            return Err(err("relative position table does not match the window and heads"));
+        }
+        let qkv_in = *p.shape("qkv.weight")?.get(1).ok_or_else(|| err("qkv weight"))?;
+        if qkv_in % heads != 0 {
+            return Err(err(format!("{qkv_in} channels do not split into {heads} attention heads")));
+        }
         let table = p.get("relative_position_bias_table")?;
         let n = window * window;
 
@@ -396,18 +426,30 @@ struct DeformConv {
     modulator: Conv,
 
     w: Tensor,
+    b: Option<Tensor>,
     pad: usize,
 }
 
 impl DeformConv {
     fn new(p: &P, pad: usize) -> Result<Self> {
-        Ok(Self { offset: p.pp("offset_conv").conv(pad, 1)?, modulator: p.pp("modulator_conv").conv(pad, 1)?, w: p.get("regular_conv.weight")?, pad })
+        let b = if p.has("regular_conv.bias") { Some(p.get("regular_conv.bias")?.reshape((1, (), 1, 1))?) } else { None };
+        Ok(Self {
+            offset: p.pp("offset_conv").conv(pad, 1)?,
+            modulator: p.pp("modulator_conv").conv(pad, 1)?,
+            w: p.get("regular_conv.weight")?,
+            b,
+            pad,
+        })
     }
 
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let off = self.offset.forward(x)?;
         let modu = (candle_nn::ops::sigmoid(&self.modulator.forward(x)?)? * 2.0)?;
-        deform_conv(x, &off, &modu, &self.w, self.pad)
+        let y = deform_conv(x, &off, &modu, &self.w, self.pad)?;
+        Ok(match &self.b {
+            Some(b) => y.broadcast_add(b)?,
+            None => y,
+        })
     }
 }
 
@@ -418,6 +460,11 @@ fn deform_conv(x: &Tensor, off: &Tensor, modu: &Tensor, w: &Tensor, pad: usize) 
 const COLS_BLOCK: usize = 32 << 20;
 
 fn sampled_conv(x: &Tensor, w: &Tensor, pad: usize, deform: Option<(&Tensor, &Tensor)>) -> Result<Tensor> {
+    sampled_conv_blocked(x, w, pad, deform, COLS_BLOCK)
+}
+
+/// [`sampled_conv`] with the im2col matrix built in blocks of whole output rows holding at most about `cols_block` values.
+fn sampled_conv_blocked(x: &Tensor, w: &Tensor, pad: usize, deform: Option<(&Tensor, &Tensor)>, cols_block: usize) -> Result<Tensor> {
     use rayon::prelude::*;
     let (_, c, h, wd) = x.dims4()?;
     let (o, wc, kh, kw) = w.dims4()?;
@@ -439,7 +486,7 @@ fn sampled_conv(x: &Tensor, w: &Tensor, pad: usize, deform: Option<(&Tensor, &Te
         None => (Vec::new(), Vec::new()),
     };
     let wf = w.reshape((o, c * k))?;
-    let rows = (COLS_BLOCK / (c * k * wo).max(1)).clamp(1, ho);
+    let rows = (cols_block / (c * k * wo).max(1)).clamp(1, ho);
     let mut outs = Vec::with_capacity(ho.div_ceil(rows));
     let mut r0 = 0;
     while r0 < ho {
@@ -1091,6 +1138,28 @@ mod tests {
     }
 
     #[test]
+    fn blocked_im2col_agrees_with_a_single_block_for_plain_and_deformable_convolutions() {
+        let dev = Device::Cpu;
+        for (c, o, h, w, k) in [(3usize, 2usize, 9usize, 7usize, 3usize), (4, 3, 10, 5, 1), (2, 2, 8, 8, 7)] {
+            let x = Tensor::randn(0f32, 1.0, (1, c, h, w), &dev).unwrap();
+            let wt = Tensor::randn(0f32, 1.0, (o, c, k, k), &dev).unwrap();
+            let pad = k / 2;
+            let off = (Tensor::randn(0f32, 1.0, (1, 2 * k * k, h, w), &dev).unwrap() * 1.5).unwrap();
+            let modu = Tensor::rand(0f32, 1.0, (1, k * k, h, w), &dev).unwrap();
+            let row = c * k * w;
+            // one block, one row per block, and blocks that do not divide the height (2 and 4 rows of 9..10)
+            let whole = sampled_conv_blocked(&x, &wt, pad, None, usize::MAX).unwrap();
+            let whole_d = sampled_conv_blocked(&x, &wt, pad, Some((&off, &modu)), usize::MAX).unwrap();
+            for rows in [1, 2, 4] {
+                let a = sampled_conv_blocked(&x, &wt, pad, None, rows * row).unwrap();
+                assert!(max_err(&a, &whole) < 1e-5, "plain, {rows} rows per block, {c}x{h}x{w} k{k}");
+                let d = sampled_conv_blocked(&x, &wt, pad, Some((&off, &modu)), rows * row).unwrap();
+                assert!(max_err(&d, &whole_d) < 1e-5, "deformable, {rows} rows per block, {c}x{h}x{w} k{k}");
+            }
+        }
+    }
+
+    #[test]
     fn roll_matches_torch() {
         let x = Tensor::arange(0f32, 5.0, &Device::Cpu).unwrap();
         assert_eq!(v(&roll(&x, 2, 0, true).unwrap()), [2.0, 3.0, 4.0, 0.0, 1.0]);
@@ -1115,9 +1184,134 @@ mod tests {
         assert_eq!((matte.side, matte.data.len()), (64, 64 * 64));
         assert!(matte.data.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
 
+        // the matte is a function of the photo (a sigmoid of anything passes the range check above) and of nothing else
+        let again = m.predict(&rgb, 50, 30).unwrap();
+        assert!(matte.data.iter().zip(&again.data).all(|(a, b)| (a - b).abs() < 1e-6), "deterministic");
+        let other: Vec<u8> = rgb.iter().map(|v| 255 - v).collect();
+        let inverted = m.predict(&other, 50, 30).unwrap();
+        let diff = matte.data.iter().zip(&inverted.data).fold(0f32, |d, (a, b)| d.max((a - b).abs()));
+        assert!(diff > 1e-5, "a different photo gave the same matte ({diff})");
+
         assert!(m.predict(&rgb, 50, 31).is_err());
         assert!(m.predict(&rgb, usize::MAX, 2).is_err());
         assert!(m.forward(&Tensor::zeros((1, 3, 48, 64), candle_core::DType::F32, &Device::Cpu).unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn load_map(name: &str, t: &HashMap<String, Tensor>) -> Result<BiRefNet> {
+        let dir = tmp(name);
+        candle_core::safetensors::save(t, dir.join(WEIGHTS_FILE)).unwrap();
+        let r = BiRefNet::load_on(&dir, Device::Cpu);
+        let _ = std::fs::remove_dir_all(dir);
+        r
+    }
+
+    const TABLE0: &str = "bb.layers.0.blocks.0.attn.relative_position_bias_table";
+
+    #[test]
+    fn a_hostile_attention_table_is_an_error_not_an_allocation_or_a_division() {
+        let zeros = |shape: &[usize]| Tensor::zeros(shape, candle_core::DType::F32, &Device::Cpu).unwrap();
+        // side 1001 (window 501) in a 4 MB table: the window products would ask for hundreds of GB
+        let mut t = tiny_checkpoint(8).unwrap();
+        t.insert(TABLE0.into(), zeros(&[1001 * 1001, 1]));
+        let e = load_map("huge-window", &t).err().unwrap().to_string();
+        assert!(e.contains("window"), "{e}");
+        // the window cap is inclusive: a window of MAX_WINDOW loads (every block's table must agree), one more does not
+        for (window, loads) in [(MAX_WINDOW, true), (MAX_WINDOW + 1, false)] {
+            let mut t = tiny_checkpoint(8).unwrap();
+            let keys: Vec<String> = t.keys().filter(|k| k.ends_with("relative_position_bias_table")).cloned().collect();
+            for k in keys {
+                t.insert(k, zeros(&[(2 * window - 1).pow(2), 1]));
+            }
+            let r = load_map("cap", &t);
+            assert_eq!(r.is_ok(), loads, "window {window}: {:?}", r.err().map(|e| e.to_string()));
+            if !loads {
+                assert!(r.err().unwrap().to_string().contains("at most"));
+            }
+        }
+
+        // no heads at all: `c / heads` in the forward pass
+        let mut t = tiny_checkpoint(8).unwrap();
+        t.insert(TABLE0.into(), zeros(&[25, 0]));
+        assert!(load_map("zero-heads", &t).is_err());
+        // heads that do not divide the channels
+        let mut t = tiny_checkpoint(8).unwrap();
+        t.insert(TABLE0.into(), zeros(&[25, 3]));
+        assert!(load_map("odd-heads", &t).is_err());
+    }
+
+    #[test]
+    fn a_norm_layer_is_either_absent_or_a_complete_batch_norm() {
+        let base = tiny_checkpoint(8).unwrap();
+        let bn = "decoder.decoder_block1.bn_in";
+        // no tensors under the name: the network has no norm layer there (BiRefNet's `Identity`), and still runs
+        let mut t = base.clone();
+        for n in ["weight", "bias", "running_mean", "running_var"] {
+            t.remove(&format!("{bn}.{n}"));
+        }
+        let mut m = load_map("bn-absent", &t).unwrap();
+        m.set_input(64);
+        assert!(m.predict(&vec![128u8; 40 * 40 * 3], 40, 40).is_ok());
+        // a norm layer of another kind (scale and shift, no running statistics) must not be skipped
+        let mut t = base.clone();
+        for n in ["running_mean", "running_var"] {
+            t.remove(&format!("{bn}.{n}"));
+        }
+        let e = load_map("bn-other-kind", &t).err().unwrap().to_string();
+        assert!(e.contains("not a batch-norm"), "{e}");
+        // the same table as `lcc-gpu`'s loader test: weight, bias and running_var without the running mean is refused too
+        let mut t = base.clone();
+        t.remove(&format!("{bn}.running_mean"));
+        let e = load_map("bn-no-mean", &t).err().unwrap().to_string();
+        assert!(e.contains(&format!("`{bn}` is not a batch-norm layer (no running statistics)")), "{e}");
+        for keep in ["weight", "bias", "running_var"] {
+            let mut t = base.clone();
+            for n in ["weight", "bias", "running_mean", "running_var"] {
+                if n != keep {
+                    t.remove(&format!("{bn}.{n}"));
+                }
+            }
+            let e = load_map("bn-one-tensor", &t).err().unwrap().to_string();
+            assert!(e.contains("not a batch-norm"), "{keep}: {e}");
+        }
+        // statistics without the scale: the folded layer cannot be built either
+        let mut t = base.clone();
+        t.remove(&format!("{bn}.weight"));
+        assert!(load_map("bn-no-scale", &t).is_err());
+    }
+
+    #[test]
+    fn a_regular_conv_bias_in_the_checkpoint_is_applied() {
+        let (c, o, h, w, k) = (2usize, 3usize, 5usize, 6usize, 3usize);
+        let fill = |n: usize, seed: usize| -> Vec<f32> { (0..n).map(|i| ((i * 31 + seed * 17) % 53) as f32 / 53.0 - 0.5).collect() };
+        let t = |name: &str, shape: &[usize], seed: usize| {
+            (name.to_string(), Tensor::from_vec(fill(shape.iter().product(), seed), shape, &Device::Cpu).unwrap())
+        };
+        let mut map: HashMap<String, Tensor> = HashMap::new();
+        map.extend([
+            t("offset_conv.weight", &[2 * k * k, c, k, k], 1),
+            t("offset_conv.bias", &[2 * k * k], 2),
+            t("modulator_conv.weight", &[k * k, c, k, k], 3),
+            t("modulator_conv.bias", &[k * k], 4),
+            t("regular_conv.weight", &[o, c, k, k], 5),
+        ]);
+        let dir = tmp("deform-bias");
+        let build = |map: &HashMap<String, Tensor>, name: &str| {
+            let path = dir.join(name);
+            candle_core::safetensors::save(map, &path).unwrap();
+            DeformConv::new(&P { w: Weights::open(&path).unwrap(), prefix: String::new(), dev: Device::Cpu }, k / 2).unwrap()
+        };
+        let plain = build(&map, "plain.safetensors");
+        let bias = [0.25f32, -1.5, 3.0];
+        map.insert("regular_conv.bias".into(), Tensor::from_slice(&bias, o, &Device::Cpu).unwrap());
+        let biased = build(&map, "biased.safetensors");
+
+        let x = Tensor::from_vec(fill(c * h * w, 9), (1, c, h, w), &Device::Cpu).unwrap();
+        let (a, b) = (v(&plain.forward(&x).unwrap()), v(&biased.forward(&x).unwrap()));
+        assert_eq!(a.len(), o * h * w);
+        for (i, (p, q)) in a.iter().zip(&b).enumerate() {
+            assert!((q - p - bias[i / (h * w)]).abs() < 1e-5, "output {i}: {p} with bias {q}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

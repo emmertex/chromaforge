@@ -2,10 +2,10 @@ use std::borrow::Cow;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 pub use lcc_faces::net::Accelerator;
-use lcc_faces::net::ConvJob;
 use lcc_faces::net::program::{Arg, Binary as DevBinary, INPUT, Op, Program, Step as DevStep, Unary as DevUnary};
+use lcc_faces::net::{ConvJob, deviation, effective_tolerance};
 
-use crate::ops::{Act, BinOp, Post, Unary};
+use crate::ops::{Act, BinOp, Post, Unary, Window};
 use crate::{Kind, Model, Result, bad, dims4, numel};
 
 const BENCH_BATCH: usize = 8;
@@ -35,6 +35,35 @@ struct PlanConv {
     bias: Vec<f32>,
 }
 
+impl PlanConv {
+    /// A convolution over the window `g`, with `cout` outputs of `oh` x `ow` and `groups` channel groups.
+    fn over(layer: usize, g: &Window, groups: usize, (cout, oh, ow): (usize, usize, usize), weights: Vec<f32>, bias: Vec<f32>) -> PlanConv {
+        PlanConv { layer, cin: g.c, h: g.h, w: g.w, cout, groups, kh: g.kh, kw: g.kw, sh: g.sh, sw: g.sw, pt: g.pt, pl: g.pl, oh, ow, weights, bias }
+    }
+
+    fn job(&self) -> ConvJob<'_> {
+        ConvJob {
+            layer: self.layer,
+            cin: self.cin,
+            h: self.h,
+            w: self.w,
+            cout: self.cout,
+            groups: self.groups,
+            kh: self.kh,
+            kw: self.kw,
+            sh: self.sh,
+            sw: self.sw,
+            pt: self.pt,
+            pl: self.pl,
+            oh: self.oh,
+            ow: self.ow,
+            weights: &self.weights,
+            bias: Some(&self.bias),
+            input: &[],
+        }
+    }
+}
+
 enum PlanOp {
     Conv(PlanConv),
     Other(Op<'static>),
@@ -57,7 +86,6 @@ struct Plan {
     steps: Vec<PlanStep>,
     outputs: Vec<(usize, usize)>,
     tail: usize,
-    convs: usize,
 }
 
 impl Plan {
@@ -67,25 +95,7 @@ impl Plan {
             .iter()
             .map(|s| DevStep {
                 op: match &s.op {
-                    PlanOp::Conv(c) => Op::Conv(ConvJob {
-                        layer: c.layer,
-                        cin: c.cin,
-                        h: c.h,
-                        w: c.w,
-                        cout: c.cout,
-                        groups: c.groups,
-                        kh: c.kh,
-                        kw: c.kw,
-                        sh: c.sh,
-                        sw: c.sw,
-                        pt: c.pt,
-                        pl: c.pl,
-                        oh: c.oh,
-                        ow: c.ow,
-                        weights: &c.weights,
-                        bias: Some(&c.bias),
-                        input: &[],
-                    }),
+                    PlanOp::Conv(c) => Op::Conv(c.job()),
                     PlanOp::Other(op) => op.clone(),
                 },
                 args: s
@@ -139,6 +149,9 @@ struct Lower<'m> {
 
 static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1 << 20);
 
+/// Layer / constant ids reserved per model step (a step uses at most four: `id(0)` to `id(3)`).
+const IDS_PER_STEP: usize = 8;
+
 impl Lower<'_> {
     fn dims(&self, t: usize) -> Result<[usize; 4]> {
         dims4(&self.m.tensors.get(t).ok_or_else(|| bad("tensor index"))?.shape)
@@ -189,7 +202,9 @@ impl Lower<'_> {
     fn step(&mut self, si: usize) -> Result<bool> {
         let s = self.m.steps.get(si).ok_or_else(|| bad("step index"))?;
         let base = self.base;
-        let id = |k: usize| base + si * 8 + k;
+        let id = |k: usize| base + si * IDS_PER_STEP + k;
+        // a step that declines gives back what it pushed: a conv left behind would run on the device for nothing
+        let mark = (self.steps.len(), self.lens.len(), self.convs);
         let out_dims = self.dims(s.out)?;
         let [on, oh, ow, oc] = out_dims;
         let out_len = numel(&out_dims)?;
@@ -212,24 +227,7 @@ impl Lower<'_> {
                         }
                     }
                 }
-                let conv = PlanConv {
-                    layer: id(0),
-                    cin: g.c,
-                    h: g.h,
-                    w: g.w,
-                    cout: oc,
-                    groups: 1,
-                    kh: g.kh,
-                    kw: g.kw,
-                    sh: g.sh,
-                    sw: g.sw,
-                    pt: g.pt,
-                    pl: g.pl,
-                    oh,
-                    ow,
-                    weights,
-                    bias: k.bias.clone(),
-                };
+                let conv = PlanConv::over(id(0), g, 1, (oc, oh, ow), weights, k.bias.clone());
                 self.convs += 1;
                 let y = self.push(PlanOp::Conv(conv), x.map(PlanArg::Value).into_iter().collect(), out_len);
                 self.post(y, &k.post, oc, oh * ow, id(1))
@@ -242,27 +240,12 @@ impl Lower<'_> {
                 let mut weights = Vec::with_capacity(k.w.len());
                 for co in 0..oc {
                     for t in 0..g.kh * g.kw {
-                        weights.push(k.w.get(t * oc + co).copied().unwrap_or(0.0));
+                        // (the guard above makes this index exist; a miss declines the layer rather than zero-filling a weight)
+                        let Some(w) = k.w.get(t * oc + co) else { return Ok(false) };
+                        weights.push(*w);
                     }
                 }
-                let conv = PlanConv {
-                    layer: id(0),
-                    cin: g.c,
-                    h: g.h,
-                    w: g.w,
-                    cout: oc,
-                    groups: g.c,
-                    kh: g.kh,
-                    kw: g.kw,
-                    sh: g.sh,
-                    sw: g.sw,
-                    pt: g.pt,
-                    pl: g.pl,
-                    oh,
-                    ow,
-                    weights,
-                    bias: k.bias.clone(),
-                };
+                let conv = PlanConv::over(id(0), g, g.c, (oc, oh, ow), weights, k.bias.clone());
                 self.convs += 1;
                 let y = self.push(PlanOp::Conv(conv), x.map(PlanArg::Value).into_iter().collect(), out_len);
                 self.post(y, &k.post, oc, oh * ow, id(1))
@@ -352,7 +335,12 @@ impl Lower<'_> {
             Kind::Copy if x.is_some() && self.dims(x_t)? == out_dims => x,
             _ => None,
         };
-        let Some(made) = made else { return Ok(false) };
+        let Some(made) = made else {
+            self.steps.truncate(mark.0);
+            self.lens.truncate(mark.1);
+            self.convs = mark.2;
+            return Ok(false);
+        };
         if let Some(slot) = self.value.get_mut(s.out) {
             *slot = Some(made);
         }
@@ -385,7 +373,7 @@ impl Model {
 
     fn lower(&self) -> Result<Option<Plan>> {
         let [input] = self.inputs.as_slice() else { return Ok(None) };
-        let span = self.steps.len().saturating_add(1).saturating_mul(8);
+        let span = self.steps.len().saturating_add(1).saturating_mul(IDS_PER_STEP);
         let base = NEXT_ID.fetch_add(span, std::sync::atomic::Ordering::Relaxed);
         let mut l = Lower { m: self, lens: Vec::new(), steps: Vec::new(), value: vec![None; self.tensors.len()], convs: 0, base };
         let [n, h, w, c] = l.dims(*input)?;
@@ -449,7 +437,7 @@ impl Model {
                 step.free.push(v);
             }
         }
-        Ok(Some(Plan { lens: l.lens, steps: l.steps, outputs, tail, convs: l.convs }))
+        Ok(Some(Plan { lens: l.lens, steps: l.steps, outputs, tail }))
     }
 
     pub fn accelerator(&self) -> Option<Arc<dyn Accelerator>> {
@@ -461,7 +449,7 @@ impl Model {
     }
 
     pub fn can_accelerate(&self) -> bool {
-        self.plan().is_some_and(|p| p.convs > 0)
+        self.plan().is_some()
     }
 
     #[doc(hidden)]
@@ -469,6 +457,10 @@ impl Model {
         (self.plan().map_or(0, |p| p.tail), self.steps.len())
     }
 
+    /// Use `accelerator` for this model's convolutions, but only after it gave the CPU's outputs on `probe` (within
+    /// `tolerance` of the CPU's, relative to each output's largest magnitude; half precision is held to no tighter
+    /// than 1e-2) and, with `require_faster`, ran faster than the CPU. The checks run on `accelerator` itself:
+    /// it is published to the model (and so to every thread that runs it) only once it has passed them.
     pub fn accelerate(
         &self,
         accelerator: Arc<dyn Accelerator>,
@@ -478,22 +470,21 @@ impl Model {
     ) -> std::result::Result<(), String> {
         self.detach();
         let Some(plan) = self.plan() else { return Err("the model has no form the GPU runs".into()) };
-        if plan.convs == 0 {
-            return Err("the model has no form the GPU runs".into());
-        }
         let prog_fp = plan.program().fingerprint();
+        let cached = accelerator.cached_plan(prog_fp);
+        if require_faster && cached == Some(false) {
+            return Err("the GPU was previously measured slower than the CPU for this model".into());
+        }
         let cpu = self.run_cpu(&[probe]).map_err(|e| e.to_string())?;
-        let acc = accelerator.clone();
-        *self.device.accelerator.write().unwrap_or_else(PoisonError::into_inner) = Some(accelerator);
-        let eff_tol = if acc.precision() == "fp16" { tolerance.max(1e-2) } else { tolerance };
+        let eff_tol = effective_tolerance(accelerator.precision(), tolerance);
         let verdict = (|| {
-            let dev = self.run_on_device(&[probe]).map_err(|e| e.to_string())?.and_then(|mut v| v.pop());
+            let dev = self.run_with(&accelerator, &[probe]).map_err(|e| e.to_string())?.and_then(|mut v| v.pop());
             let Some(dev) = dev else { return Err("the GPU did not take the model".to_string()) };
             agree(&cpu, &dev, eff_tol)?;
-            if require_faster && !acc.plan_cached(prog_fp) {
+            if require_faster && cached != Some(true) {
                 let batch = vec![probe; BENCH_BATCH];
                 let started = web_time::Instant::now();
-                let ran = self.run_on_device(&batch).map_err(|e| e.to_string())?;
+                let ran = self.run_with(&accelerator, &batch).map_err(|e| e.to_string())?;
                 let dev_time = started.elapsed();
                 if ran.is_none() {
                     return Err("the GPU did not take the model".into());
@@ -505,7 +496,7 @@ impl Model {
                 let cpu_time = started.elapsed();
                 let dev_ms = dev_time.as_secs_f64() * 1000.0;
                 let cpu_ms = cpu_time.as_secs_f64() * 1000.0;
-                acc.record_plan(prog_fp, dev_time < cpu_time, dev_ms, cpu_ms);
+                accelerator.record_plan(prog_fp, dev_time < cpu_time, dev_ms, cpu_ms);
                 if dev_time >= cpu_time {
                     return Err(format!(
                         "the GPU is not faster for this model ({dev_ms:.0} ms against {cpu_ms:.0} ms on the CPU for {BENCH_BATCH} runs)"
@@ -515,14 +506,20 @@ impl Model {
             }
             Ok(())
         })();
-        if verdict.is_err() {
-            self.detach();
+        if verdict.is_ok() {
+            *self.device.accelerator.write().unwrap_or_else(PoisonError::into_inner) = Some(accelerator);
         }
         verdict
     }
 
     pub(crate) fn run_on_device(&self, inputs: &[&[f32]]) -> Result<Option<Vec<Vec<Vec<f32>>>>> {
         let Some(acc) = self.accelerator() else { return Ok(None) };
+        self.run_with(&acc, inputs)
+    }
+
+    /// `inputs` on `acc`, with the CPU finishing what the device does not run; `Ok(None)` when the device did not
+    /// take them. A device that fails or gives unusable values is dropped if it is the model's published one.
+    fn run_with(&self, acc: &Arc<dyn Accelerator>, inputs: &[&[f32]]) -> Result<Option<Vec<Vec<Vec<f32>>>>> {
         let Some(plan) = self.plan() else { return Ok(None) };
         let [input] = self.inputs.as_slice() else { return Ok(None) };
         let want = self.tensors.get(*input).map(|t| numel(&t.shape)).transpose()?.unwrap_or(0);
@@ -532,18 +529,24 @@ impl Model {
         let program = plan.program();
         let ran = match acc.run_program(&program, inputs) {
             Ok(Some(r)) if r.len() == inputs.len() => r,
-            Ok(_) => return Ok(None),
+            Ok(Some(r)) => {
+                log::warn!("tflite: the GPU gave {} results for {} inputs; the model runs on the CPU", r.len(), inputs.len());
+                self.drop_published(acc);
+                return Ok(None);
+            }
+            Ok(None) => return Ok(None),
             Err(e) => {
                 log::warn!("tflite: the GPU failed ({e}); the model runs on the CPU from now on");
-                self.detach();
+                self.drop_published(acc);
                 return Ok(None);
             }
         };
         let mut all = Vec::with_capacity(inputs.len());
         for (x, outs) in inputs.iter().zip(ran) {
-            if outs.len() != plan.outputs.len() || outs.iter().flatten().any(|v| !v.is_finite()) {
+            let sized = outs.len() == plan.outputs.len() && outs.iter().zip(&plan.outputs).all(|(o, (_, v))| plan.lens.get(*v) == Some(&o.len()));
+            if !sized || outs.iter().flatten().any(|v| !v.is_finite()) {
                 log::warn!("tflite: the GPU gave unusable values; the model runs on the CPU from now on");
-                self.detach();
+                self.drop_published(acc);
                 return Ok(None);
             }
             let preset = plan.outputs.iter().map(|(t, _)| *t).zip(outs).collect();
@@ -552,8 +555,18 @@ impl Model {
         }
         Ok(Some(all))
     }
+
+    /// Stop using `acc` if it is the published accelerator (one still being verified is not published).
+    fn drop_published(&self, acc: &Arc<dyn Accelerator>) {
+        let mut slot = self.device.accelerator.write().unwrap_or_else(PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|published| Arc::ptr_eq(published, acc)) {
+            *slot = None;
+        }
+    }
 }
 
+/// Whether the device's outputs match the CPU's: the same number and sizes, every value finite and within `tolerance`
+/// of the CPU's relative to that output's largest magnitude (the gate `lcc_faces::net` holds a net to).
 fn agree(cpu: &[Vec<f32>], fast: &[Vec<f32>], tolerance: f32) -> std::result::Result<(), String> {
     if cpu.len() != fast.len() {
         return Err("the GPU gave a different number of outputs".into());
@@ -562,10 +575,9 @@ fn agree(cpu: &[Vec<f32>], fast: &[Vec<f32>], tolerance: f32) -> std::result::Re
         if a.len() != b.len() {
             return Err(format!("the GPU gave output {i} of another size"));
         }
-        let scale = a.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
-        let worst = a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
-        if b.iter().any(|v| !v.is_finite()) || !worst.is_finite() || worst > tolerance * scale {
-            return Err(format!("the GPU's output {i} differs from the CPU's by {:.4} of its range", worst / scale));
+        let d = deviation(a, b);
+        if !d.within(tolerance) {
+            return Err(format!("the GPU's output {i} differs from the CPU's by {:.4} of its range", d.relative()));
         }
     }
     Ok(())
@@ -583,9 +595,28 @@ mod tests {
         assert_eq!(planar_strides([1, 3, 1, 2]), [0, 2, 0, 1]);
     }
 
+    /// A CPU stand-in for the GPU: runs each lowered step with plain loops, and can be made to fail, give NaN, give
+    /// outputs of the wrong size or a result that is off by a factor, run slowly, or report a cached benchmark verdict.
+    #[derive(Default)]
     struct Reference {
         fail: bool,
         nan: bool,
+        short: bool,
+        fp16: bool,
+        /// Outputs are multiplied by this (0 stands for 1): a relative error of `scale - 1`.
+        scale: f32,
+        delay_ms: u64,
+        /// Called at the start of every `run_program`.
+        on_run: Option<Box<dyn Fn() + Send + Sync>>,
+        runs: std::sync::atomic::AtomicUsize,
+        verdict: std::sync::Mutex<Option<bool>>,
+        recorded: std::sync::Mutex<Vec<bool>>,
+    }
+
+    impl Reference {
+        fn runs(&self) -> usize {
+            self.runs.load(std::sync::atomic::Ordering::Relaxed)
+        }
     }
 
     fn run_step(op: &Op, args: &[&[f32]], len: usize) -> Vec<f32> {
@@ -667,10 +698,28 @@ mod tests {
         fn conv(&self, _: &ConvJob) -> std::result::Result<Option<Vec<f32>>, String> {
             Ok(None)
         }
+        fn precision(&self) -> &'static str {
+            if self.fp16 { "fp16" } else { "fp32" }
+        }
+        fn cached_plan(&self, _: u64) -> Option<bool> {
+            *self.verdict.lock().unwrap()
+        }
+        fn record_plan(&self, _: u64, faster: bool, _: f64, _: f64) {
+            *self.verdict.lock().unwrap() = Some(faster);
+            self.recorded.lock().unwrap().push(faster);
+        }
         fn run_program(&self, p: &Program, inputs: &[&[f32]]) -> std::result::Result<Option<Vec<Vec<Vec<f32>>>>, String> {
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(f) = &self.on_run {
+                f();
+            }
+            if self.delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(self.delay_ms));
+            }
             if self.fail {
                 return Err("the device was lost".into());
             }
+            let scale = if self.scale == 0.0 { 1.0 } else { self.scale };
             Ok(Some(
                 inputs
                     .iter()
@@ -691,7 +740,17 @@ mod tests {
                             assert_eq!(y.len(), p.lens[s.out]);
                             vals[s.out] = Some(y);
                         }
-                        p.outputs.iter().map(|(_, v, _)| if self.nan { vec![f32::NAN; p.lens[*v]] } else { vals[*v].clone().unwrap() }).collect()
+                        p.outputs
+                            .iter()
+                            .map(|(_, v, _)| {
+                                let mut out = if self.nan { vec![f32::NAN; p.lens[*v]] } else { vals[*v].clone().unwrap() };
+                                out.iter_mut().for_each(|o| *o *= scale);
+                                if self.short {
+                                    out.pop();
+                                }
+                                out
+                            })
+                            .collect()
                     })
                     .collect(),
             ))
@@ -703,7 +762,7 @@ mod tests {
         let m = Model::from_bytes(&crate::tests::tiny_model(crate::CONV_2D)).unwrap();
         assert!(m.can_accelerate());
         assert_eq!(m.device_steps(), (1, 2));
-        m.accelerate(Arc::new(Reference { fail: false, nan: false }), &crate::tests::tiny_input(), 1e-5, false).unwrap();
+        m.accelerate(Arc::new(Reference::default()), &crate::tests::tiny_input(), 1e-5, false).unwrap();
         assert!(m.accelerator().is_some());
         let want = crate::tests::tiny_expected();
         let x = crate::tests::tiny_input();
@@ -724,12 +783,12 @@ mod tests {
         let m = Model::from_bytes(&crate::tests::tiny_model(crate::CONV_2D)).unwrap();
         let x = crate::tests::tiny_input();
         let want = m.run_cpu(&[&x]).unwrap();
-        assert!(m.accelerate(Arc::new(Reference { fail: false, nan: true }), &x, 1e-3, false).is_err());
+        assert!(m.accelerate(Arc::new(Reference { nan: true, ..Default::default() }), &x, 1e-3, false).is_err());
         assert!(m.accelerator().is_none());
-        assert!(m.accelerate(Arc::new(Reference { fail: true, nan: false }), &x, 1e-3, false).is_err());
+        assert!(m.accelerate(Arc::new(Reference { fail: true, ..Default::default() }), &x, 1e-3, false).is_err());
         assert!(m.accelerator().is_none());
-        m.accelerate(Arc::new(Reference { fail: false, nan: false }), &x, 1e-3, false).unwrap();
-        *m.device.accelerator.write().unwrap() = Some(Arc::new(Reference { fail: true, nan: false }));
+        m.accelerate(Arc::new(Reference::default()), &x, 1e-3, false).unwrap();
+        *m.device.accelerator.write().unwrap() = Some(Arc::new(Reference { fail: true, ..Default::default() }));
         assert_eq!(m.run(&[&x]).unwrap(), want);
         assert!(m.accelerator().is_none());
         assert_eq!(m.run_batch(&[&x, &x]).unwrap(), vec![want.clone(), want]);
@@ -740,7 +799,148 @@ mod tests {
         assert!(agree(&[vec![10.0, -10.0]], &[vec![10.01, -9.99]], 0.01).is_ok());
         assert!(agree(&[vec![10.0, -10.0]], &[vec![11.0, -10.0]], 0.01).is_err());
         assert!(agree(&[vec![1.0]], &[vec![f32::NAN]], 0.01).is_err());
+        assert!(agree(&[vec![1.0, 2.0]], &[vec![f32::NAN, 2.0]], 1e6).is_err(), "a NaN is not a difference of zero");
+        assert!(agree(&[vec![1.0]], &[vec![f32::INFINITY]], 1e6).is_err());
         assert!(agree(&[vec![1.0]], &[vec![1.0, 2.0]], 0.01).is_err());
         assert!(agree(&[vec![1.0]], &[], 0.01).is_err());
+    }
+
+    #[test]
+    fn agreement_at_the_tolerance_boundary_holds_and_one_step_past_it_does_not() {
+        // a worst difference of 0.5 against a largest CPU magnitude of 2.0 is 0.25 of the range
+        let (cpu, dev) = (vec![vec![2.0, -1.0]], vec![vec![2.5, -1.0]]);
+        assert!(agree(&cpu, &dev, 0.25).is_ok(), "at the tolerance");
+        assert!(agree(&cpu, &dev, 0.2501).is_ok(), "just above");
+        assert!(agree(&cpu, &dev, 0.2499).is_err(), "just below");
+        // an all-zero CPU output is judged against the 1e-6 scale floor, not against zero
+        assert!(agree(&[vec![0.0]], &[vec![1e-7]], 0.5).is_ok());
+        assert!(agree(&[vec![0.0]], &[vec![1e-5]], 0.5).is_err());
+    }
+
+    fn tiny() -> Model {
+        Model::from_bytes(&crate::tests::tiny_model(crate::CONV_2D)).unwrap()
+    }
+
+    #[test]
+    fn a_device_is_not_published_to_other_threads_until_it_has_passed() {
+        let m = Arc::new(tiny());
+        let x = crate::tests::tiny_input();
+        let seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observer = |m: &Arc<Model>, seen: &Arc<std::sync::atomic::AtomicBool>| -> Option<Box<dyn Fn() + Send + Sync>> {
+            let (weak, seen) = (Arc::downgrade(m), seen.clone());
+            Some(Box::new(move || {
+                if weak.upgrade().is_some_and(|m| m.accelerator().is_some()) {
+                    seen.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }))
+        };
+        // a device that is wrong: it runs during the check, and no other thread may have seen it as the model's device
+        let wrong = Arc::new(Reference { nan: true, on_run: observer(&m, &seen), ..Default::default() });
+        assert!(m.accelerate(wrong.clone(), &x, 1e-3, false).is_err());
+        assert!(wrong.runs() >= 1, "the check did not run the device");
+        assert!(!seen.load(std::sync::atomic::Ordering::Relaxed), "an unverified device was the model's device while it was checked");
+        assert!(m.accelerator().is_none());
+        // a device that is right is published, and only once the check is over
+        let right = Arc::new(Reference { on_run: observer(&m, &seen), ..Default::default() });
+        m.accelerate(right.clone(), &x, 1e-3, false).unwrap();
+        assert!(right.runs() >= 1);
+        assert!(!seen.load(std::sync::atomic::Ordering::Relaxed), "an unverified device was the model's device while it was checked");
+        assert!(m.accelerator().is_some());
+    }
+
+    #[test]
+    fn a_cached_slower_verdict_is_not_measured_again_and_a_faster_one_skips_the_measurement() {
+        let m = tiny();
+        let x = crate::tests::tiny_input();
+        let slower = Arc::new(Reference { verdict: Some(false).into(), ..Default::default() });
+        let why = m.accelerate(slower.clone(), &x, 1e-3, true).unwrap_err();
+        assert!(why.contains("slower"), "{why}");
+        assert_eq!(slower.runs(), 0, "the device was run although it was known to be slower");
+        assert!(m.accelerator().is_none());
+        // the verdict is about speed: without `require_faster` it does not matter
+        m.accelerate(slower.clone(), &x, 1e-3, false).unwrap();
+        assert_eq!(slower.runs(), 1);
+        let faster = Arc::new(Reference { verdict: Some(true).into(), ..Default::default() });
+        m.accelerate(faster.clone(), &x, 1e-3, true).unwrap();
+        assert_eq!(faster.runs(), 1, "only the check against the CPU runs; the benchmark is skipped");
+        assert!(faster.recorded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_device_that_is_slower_than_the_cpu_is_recorded_and_not_used() {
+        let m = tiny();
+        let x = crate::tests::tiny_input();
+        let slow = Arc::new(Reference { delay_ms: 30, ..Default::default() });
+        let why = m.accelerate(slow.clone(), &x, 1e-3, true).unwrap_err();
+        assert!(why.contains("not faster"), "{why}");
+        assert_eq!(*slow.recorded.lock().unwrap(), vec![false]);
+        assert_eq!(slow.runs(), 2, "one run to check, one batch to time");
+        assert!(m.accelerator().is_none());
+        // told again, the cached verdict answers without another measurement
+        assert!(m.accelerate(slow.clone(), &x, 1e-3, true).is_err());
+        assert_eq!(slow.runs(), 2);
+    }
+
+    #[test]
+    fn half_precision_is_held_to_no_tighter_than_one_percent_and_a_looser_tolerance_stays() {
+        let m = tiny();
+        let x = crate::tests::tiny_input();
+        // (half precision, outputs off by a factor, tolerance asked, accepted)
+        for (fp16, scale, tolerance, accepted) in
+            [(false, 1.0, 1e-4, true), (false, 1.005, 1e-4, false), (true, 1.005, 1e-4, true), (true, 1.02, 1e-4, false), (true, 1.02, 5e-2, true)]
+        {
+            let acc = Arc::new(Reference { fp16, scale, ..Default::default() });
+            let got = m.accelerate(acc, &x, tolerance, false);
+            assert_eq!(got.is_ok(), accepted, "fp16 {fp16}, off by {scale}, tolerance {tolerance}: {got:?}");
+            assert_eq!(m.accelerator().is_some(), accepted);
+        }
+    }
+
+    #[test]
+    fn outputs_of_the_wrong_size_are_refused_and_a_published_device_that_gives_them_is_dropped() {
+        let m = tiny();
+        let x = crate::tests::tiny_input();
+        let want = m.run_cpu(&[&x]).unwrap();
+        assert!(m.accelerate(Arc::new(Reference { short: true, ..Default::default() }), &x, 1e-1, false).is_err());
+        assert!(m.accelerator().is_none());
+        *m.device.accelerator.write().unwrap() = Some(Arc::new(Reference { short: true, ..Default::default() }));
+        assert_eq!(m.run(&[&x]).unwrap(), want);
+        assert!(m.accelerator().is_none());
+    }
+
+    #[test]
+    fn a_model_without_a_convolution_is_not_accelerated_and_still_runs_on_the_cpu() {
+        // activations only: a plan exists in principle, but there is nothing for a GPU to win, so no device form is made
+        let m = Model::from_bytes(&crate::tests::activations_only_model()).unwrap();
+        assert_eq!(m.steps.len(), 2, "the model is two activations");
+        assert!(!m.can_accelerate());
+        assert_eq!(m.device_steps(), (0, 2));
+        let x: Vec<f32> = (0..32).map(|i| i as f32 * 0.1 - 1.0).collect();
+        let why = m.accelerate(Arc::new(Reference::default()), &x, 1e-3, false).unwrap_err();
+        assert!(why.contains("no form the GPU runs"), "{why}");
+        assert!(m.accelerator().is_none());
+        let out = m.run(&[&x]).unwrap();
+        for (got, v) in out[0].iter().zip(&x) {
+            let want = 1.0 / (1.0 + (-v.max(0.0)).exp());
+            assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn a_layer_the_device_cannot_run_leaves_nothing_behind_on_it() {
+        // a convolution with a ReLU6 on it has no device form: the plan must not keep the convolution it began to lower
+        let mut m = tiny();
+        let mut changed = 0;
+        for s in &mut m.steps {
+            if let Kind::Conv(k) = &mut s.kind {
+                k.post.act = Act::Relu6;
+                changed += 1;
+            }
+        }
+        assert_eq!(changed, 1);
+        assert!(!m.can_accelerate(), "an orphaned convolution made a plan");
+        let x = crate::tests::tiny_input();
+        assert!(m.accelerate(Arc::new(Reference::default()), &x, 1e-3, false).is_err());
+        assert!(m.accelerator().is_none());
     }
 }
