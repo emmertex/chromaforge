@@ -395,7 +395,7 @@ pub(crate) fn set_ready(app: &mut LccApp, id: PhotoId, ready: bool, waiting: boo
 pub(crate) fn wake(app: &LccApp, ctx: &egui::Context) {
     app.renderer.keep_polling(ctx);
     // a turn just ended with photos still waiting: the next frame picks the next one
-    if app.survey_zoom.turn.is_none() && app.survey_zoom.unready().next().is_some() {
+    if app.survey_zoom.turn.is_none() && app.survey_zoom.unready().any(|id| !soft_hdr(app, id)) {
         ctx.request_repaint();
     }
 }

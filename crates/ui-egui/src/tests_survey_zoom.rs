@@ -568,6 +568,19 @@ fn leaving_survey_stops_the_decoding_ahead() {
     assert_eq!(originals_held(&h, &ids)[2..], [false, false], "{:?}", originals_held(&h, &ids));
 }
 
+/// Set whenever the app asks for a frame (a second or more ahead is housekeeping, not the next
+/// step of a queue).
+fn watch(h: &Headless) -> Arc<AtomicBool> {
+    let asked = Arc::new(AtomicBool::new(false));
+    let seen = asked.clone();
+    h.view.ctx.set_request_repaint_callback(move |i| {
+        if i.delay < Duration::from_secs(1) {
+            seen.store(true, Ordering::SeqCst);
+        }
+    });
+    asked
+}
+
 /// Draw frames only when the app asks for one (`asked`), as in a window nobody touches, until
 /// `done`: a frame nobody asked for is what the queue must not wait for.
 fn untouched(h: &mut Headless, asked: &AtomicBool, what: &str, done: impl Fn(&Headless) -> bool) {
@@ -583,14 +596,7 @@ fn untouched(h: &mut Headless, asked: &AtomicBool, what: &str, done: impl Fn(&He
 #[test]
 fn survey_finishes_its_queue_without_input_and_then_goes_idle() {
     let (mut h, ids) = selected(plenty, None);
-    let asked = Arc::new(AtomicBool::new(false));
-    let seen = asked.clone();
-    // (a second or more is housekeeping, not the next frame of the queue)
-    h.view.ctx.set_request_repaint_callback(move |i| {
-        if i.delay < Duration::from_secs(1) {
-            seen.store(true, Ordering::SeqCst);
-        }
-    });
+    let asked = watch(&h);
     h.request("engine.execute", json!({"command": "view.survey"}), T);
     untouched(&mut h, &asked, "loading ahead", |h| originals_held(h, &ids) == [true; 4]);
     for id in &ids {
@@ -599,10 +605,61 @@ fn survey_finishes_its_queue_without_input_and_then_goes_idle() {
     // the frame of the input that zoomed
     h.step();
     untouched(&mut h, &asked, "sharpening", |h| ids.iter().all(|id| h.app.survey_zoom.sharp(*id)));
-    let mut frames = 0;
+    goes_quiet(&mut h, &asked, "sharpened");
+}
+
+/// Frames as the app asks for them until it asks for none: an app left alone must get there.
+fn goes_quiet(h: &mut Headless, asked: &AtomicBool, what: &str) {
+    let t0 = std::time::Instant::now();
     while asked.swap(false, Ordering::SeqCst) {
+        assert!(t0.elapsed() < Duration::from_secs(60), "{what}: still asking for frames, pending {:?}", h.app.renderer.pending_slots());
+        std::thread::sleep(Duration::from_millis(2));
         h.step();
-        frames += 1;
-        assert!(frames < 100, "still asking for frames with nothing to do");
     }
+    assert!(h.app.renderer.pending_slots().is_empty(), "{what}: {:?}", h.app.renderer.pending_slots());
+}
+
+/// On a dense screen the filmstrip's thumbnails are bigger than the ones Survey stands in with: the
+/// two must not replace each other's, frame after frame.
+#[test]
+fn survey_at_fit_goes_idle_beside_the_filmstrip() {
+    let (mut h, ids) = selected(plenty, None);
+    h.pixels_per_point = 2.0;
+    h.settle(T);
+    let asked = watch(&h);
+    h.request("engine.execute", json!({"command": "view.survey"}), T);
+    goes_quiet(&mut h, &asked, "at Fit");
+    assert_eq!(originals_held(&h, &ids), [true; 4]);
+}
+
+/// The other HDR photos get no sharp detail: they are not waited for.
+#[test]
+fn survey_goes_idle_with_zoomed_hdr_photos() {
+    struct Display;
+    impl crate::HdrOutput for Display {
+        fn headroom(&mut self) -> Option<f32> {
+            Some(4.0)
+        }
+        fn upload(&mut self, slot: u8, _: usize, _: usize, _: &[f32]) -> Result<egui::TextureId, String> {
+            Ok(egui::TextureId::User(1000 + u64::from(slot)))
+        }
+    }
+    let services = Services { png: None, hdr_output: Some(Box::new(Display)), ..Default::default() };
+    let app = LccApp::new(lcc_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    let ids: Vec<PhotoId> = h.app.session.visible_cloned().into_iter().take(3).collect();
+    let raw: Vec<u64> = ids.iter().map(|p| p.0).collect();
+    for id in &raw {
+        h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id]}}), T);
+        h.request("engine.execute", json!({"command": "develop.hdr", "params": {"enabled": true}}), T);
+    }
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": raw, "active": raw[0]}}), T);
+    run(&mut h, "view.survey");
+    let asked = watch(&h);
+    for id in &ids {
+        h.app.survey_zoom.set(*id, View { zoom: Zoom::Percent(100.0), pan: (0.5, 0.5) });
+    }
+    h.step();
+    goes_quiet(&mut h, &asked, "zoomed");
+    assert!(h.app.survey_zoom.sharp(ids[0]), "the active one");
 }

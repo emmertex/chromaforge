@@ -251,9 +251,8 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
         }
     }
     super::detail::upload_hdr_views(app);
-    if let Some(job) = app.session.thumb_job(id, 256) {
-        app.renderer.request(Slot::Thumb(id), job, 30);
-    }
+    // (the grid's own request: a bigger thumbnail of the filmstrip serves here, and the two don't replace each other's)
+    super::grid::request_thumb(app, id, 256, 30);
     let p = ui.painter_at(img_area);
     let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     let mut display = img;
