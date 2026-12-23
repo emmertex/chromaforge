@@ -105,30 +105,6 @@ fn resample(rgb: &[u8], w: usize, h: usize, side: usize, mean: [f32; 3], std: [f
     Ok(out)
 }
 
-pub fn alpha(logits: &[f32], side: usize, w: usize, h: usize) -> Vec<f32> {
-    let mut out = vec![0f32; w * h];
-    if side == 0 || logits.len() < side * side {
-        return out;
-    }
-    let sample = |x: usize, y: usize| logits.get(y.min(side - 1) * side + x.min(side - 1)).copied().unwrap_or(-20.0);
-    let (sx, sy) = (side as f32 / w.max(1) as f32, side as f32 / h.max(1) as f32);
-    for y in 0..h {
-        let fy = ((y as f32 + 0.5) * sy - 0.5).max(0.0);
-        let (y0, ty) = (fy.floor() as usize, fy.fract());
-        for x in 0..w {
-            let fx = ((x as f32 + 0.5) * sx - 0.5).max(0.0);
-            let (x0, tx) = (fx.floor() as usize, fx.fract());
-            let top = sample(x0, y0) * (1.0 - tx) + sample(x0 + 1, y0) * tx;
-            let bot = sample(x0, y0 + 1) * (1.0 - tx) + sample(x0 + 1, y0 + 1) * tx;
-            let l = top * (1.0 - ty) + bot * ty;
-            if let Some(o) = out.get_mut(y * w + x) {
-                *o = 1.0 / (1.0 + (-l).exp());
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,13 +196,5 @@ mod tests {
             let want = (centre * 4.0).round() / 255.0 * 2.0 - 1.0;
             assert!((out[ox] - want).abs() < 0.02, "x {ox}: {} vs {want}", out[ox]);
         }
-    }
-
-    #[test]
-    fn alpha_follows_the_logits() {
-        let logits: Vec<f32> = (0..16).map(|i| if i % 4 < 2 { 10.0 } else { -10.0 }).collect();
-        let a = alpha(&logits, 4, 8, 2);
-        assert!(a[0] > 0.99 && a[7] < 0.01);
-        assert!(alpha(&[], 4, 3, 3).iter().all(|v| *v == 0.0));
     }
 }
