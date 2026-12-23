@@ -24,8 +24,9 @@ struct Loaded {
 /// A **failed** load is not kept: the user may pick another library, and the next use tries again with it (#2330).
 static LOADED: OnceLock<Loaded> = OnceLock::new();
 
-/// The last failure, and the library path it was about: the same path gives the same answer, another one tries again.
-static FAILED: Mutex<Option<(Option<PathBuf>, Error)>> = Mutex::new(None);
+/// The last failure, and the library files it was about: the same files give the same answer, others (a path the user
+/// chose, a library that appeared beside the app since) try again.
+static FAILED: Mutex<Option<(Vec<PathBuf>, Error)>> = Mutex::new(None);
 
 /// One thread loads the library at a time: the shared library must not be loaded twice.
 static LOADING: Mutex<()> = Mutex::new(());
@@ -43,21 +44,25 @@ fn guarded<T>(what: &str, f: impl FnOnce() -> Result<T, Error>) -> Result<T, Err
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(Error::Run(format!("ONNX Runtime gave up while {what}"))))
 }
 
-/// The path the library would be loaded from: the one the user chose, else the one the environment names.
-fn wanted_path() -> Option<PathBuf> {
-    crate::library_override().or_else(|| lcc_brand::env_os("ONNXRUNTIME").filter(|v| !v.is_empty()).map(PathBuf::from))
+/// Whether the saved library path is the one being used: the environment's own choice wins over it, as in
+/// [`crate::library_candidates`], so with both set the library comes from the environment.
+pub(super) fn override_in_force(env: Option<&std::ffi::OsStr>, saved: Option<&Path>) -> bool {
+    env.is_none_or(|v| v.is_empty()) && saved.is_some()
 }
 
 pub(crate) fn runtime() -> Result<&'static Runtime, Error> {
     if let Some(loaded) = LOADED.get() {
         return Ok(&loaded.runtime);
     }
-    let wanted = wanted_path();
-    // a failure is remembered for the path it was about: the same path gives the same answer, another one tries again
+    // what would be tried, as `load_runtime` will try it: the files that exist beside the app, or the path the
+    // environment or the user named
+    let tried = crate::library_candidates();
+    let from_override = override_in_force(lcc_brand::env_os("ONNXRUNTIME").as_deref(), crate::library_override().as_deref());
+    // a failure is remembered for the files it was about: the same files give the same answer, others try again
     {
         let failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((path, error)) = failed.as_ref()
-            && *path == wanted
+        if let Some((files, error)) = failed.as_ref()
+            && *files == tried
         {
             return Err(error.clone());
         }
@@ -70,17 +75,17 @@ pub(crate) fn runtime() -> Result<&'static Runtime, Error> {
     // a library that is mapped but did not start must not be joined by a second one
     if MAPPED.load(Ordering::Relaxed) {
         let error = Error::Unavailable("ONNX Runtime is loaded but did not start; restart the app to use another library".into());
-        *FAILED.lock().unwrap_or_else(PoisonError::into_inner) = Some((wanted, error.clone()));
+        *FAILED.lock().unwrap_or_else(PoisonError::into_inner) = Some((tried, error.clone()));
         return Err(error);
     }
-    match load_runtime() {
+    match load_runtime(tried.clone()) {
         Ok(loaded) => {
             // remember where it came from: clearing the choice later means the next start looks elsewhere
-            FROM_OVERRIDE.store(crate::library_override().is_some(), Ordering::Relaxed);
+            FROM_OVERRIDE.store(from_override, Ordering::Relaxed);
             Ok(&LOADED.get_or_init(|| loaded).runtime)
         }
         Err(error) => {
-            *FAILED.lock().unwrap_or_else(PoisonError::into_inner) = Some((wanted, error.clone()));
+            *FAILED.lock().unwrap_or_else(PoisonError::into_inner) = Some((tried, error.clone()));
             Err(error)
         }
     }
@@ -115,11 +120,10 @@ fn env() -> Result<&'static ort::environment::Environment, Error> {
     LOADED.get().map(|loaded| &loaded.env).ok_or_else(|| Error::Unavailable("ONNX Runtime is not loaded".into()))
 }
 
-fn load_runtime() -> Result<Loaded, Error> {
+fn load_runtime(candidates: Vec<PathBuf>) -> Result<Loaded, Error> {
     if crate::switched_off() {
         return Err(Error::Unavailable(format!("switched off with {}", lcc_brand::env_var("ONNXRUNTIME"))));
     }
-    let candidates = crate::library_candidates();
     if candidates.is_empty() {
         return Err(Error::Unavailable("no ONNX Runtime library was found".into()));
     }
@@ -222,21 +226,28 @@ fn webgpu_devices(env: &ort::environment::Environment) -> impl Iterator<Item = o
 }
 
 fn providers(env: &ort::environment::Environment) -> Vec<Provider> {
-    let has = |r: ort::Result<bool>| matches!(r, Ok(true));
+    // a probe that fails is "not available" here, but the log says it failed rather than that it is missing
+    let has = |name: &str, r: ort::Result<bool>| match r {
+        Ok(available) => available,
+        Err(e) => {
+            log::debug!("ONNX Runtime: could not tell whether {name} is available: {e}");
+            false
+        }
+    };
     let mut out = Vec::new();
     if webgpu_devices(env).next().is_some() {
         out.push(Provider::WebGpu);
     }
-    if has(ep::DirectML::is_available()) {
+    if has("DirectML", ep::DirectML::is_available()) {
         out.push(Provider::DirectMl);
     }
-    if has(ep::CoreML::is_available()) {
+    if has("CoreML", ep::CoreML::is_available()) {
         out.push(Provider::CoreMl);
     }
-    if has(ep::TensorRT::is_available()) {
+    if has("TensorRT", ep::TensorRT::is_available()) {
         out.push(Provider::TensorRt);
     }
-    if has(ep::CUDA::is_available()) {
+    if has("CUDA", ep::CUDA::is_available()) {
         out.push(Provider::Cuda);
     }
     out.push(Provider::Cpu);
@@ -267,21 +278,8 @@ pub(crate) fn load(rt: &Runtime, src: Source<'_>, want: Want, shape: &[usize]) -
     let session = |p, threads| session(rt, env, src, p, threads, &fixed, shape);
     match want {
         Want::Gpu => {
-            let mut candidates = Vec::with_capacity(4);
-            if crate::tensorrt_preferred() {
-                candidates.push(Provider::TensorRt);
-            }
-            candidates.extend_from_slice(Provider::gpu_candidates());
-            let mut why = Vec::new();
+            let (candidates, mut why) = gpu_plan(crate::tensorrt_preferred(), &rt.providers);
             for p in candidates {
-                if !rt.providers.contains(&p) {
-                    let reason = format!("{} is not in this ONNX Runtime", p.label());
-                    if p == Provider::TensorRt {
-                        log::warn!("{reason}; continuing with the configured GPU fallback");
-                    }
-                    why.push(reason);
-                    continue;
-                }
                 match guarded("loading the model", || session(p, 0)) {
                     Ok(s) => return Ok(s),
                     Err(e) => {
@@ -301,6 +299,29 @@ pub(crate) fn load(rt: &Runtime, src: Source<'_>, want: Want, shape: &[usize]) -
     }
 }
 
+/// The graphics-card providers to try, in order, and why each of the others is not: TensorRT first when it is
+/// preferred, then this operating system's candidates; only those `available` in the loaded runtime are tried.
+pub(super) fn gpu_plan(tensorrt_preferred: bool, available: &[Provider]) -> (Vec<Provider>, Vec<String>) {
+    let mut wanted = Vec::with_capacity(4);
+    if tensorrt_preferred {
+        wanted.push(Provider::TensorRt);
+    }
+    wanted.extend_from_slice(Provider::gpu_candidates());
+    let (mut tried, mut why) = (Vec::new(), Vec::new());
+    for p in wanted {
+        if available.contains(&p) {
+            tried.push(p);
+            continue;
+        }
+        let reason = format!("{} is not in this ONNX Runtime", p.label());
+        if p == Provider::TensorRt {
+            log::warn!("{reason}; continuing with the configured GPU fallback");
+        }
+        why.push(reason);
+    }
+    (tried, why)
+}
+
 /// The first input's named free dimensions and the sizes `shape` gives them. A name two different sizes would claim is
 /// left free; a size the model fixes itself must match.
 fn fixed_dimensions(env: &ort::environment::Environment, bytes: &[u8], shape: &[usize]) -> Result<Vec<(String, i64)>, Error> {
@@ -315,29 +336,37 @@ fn fixed_dimensions(env: &ort::environment::Environment, bytes: &[u8], shape: &[
     let ValueType::Tensor { shape: dims, dimension_symbols, .. } = first.dtype() else {
         return Err(Error::Load(format!("`{}` is not a tensor", first.name())));
     };
+    let symbols: Vec<&str> = dimension_symbols.iter().map(|s| s.as_str()).collect();
+    resolve_fixed(first.name(), &dims[..], &symbols, shape)
+}
+
+/// The decision of [`fixed_dimensions`], apart from the model: an input called `input` declares `dims` (-1: free)
+/// with the dimension names `symbols` (empty: unnamed), and the caller gives `shape`.
+pub(super) fn resolve_fixed(input: &str, dims: &[i64], symbols: &[&str], shape: &[usize]) -> Result<Vec<(String, i64)>, Error> {
     if dims.len() != shape.len() {
-        return Err(Error::Load(format!("`{}` has {} dimensions, the caller gives {}", first.name(), dims.len(), shape.len())));
+        return Err(Error::Load(format!("`{input}` has {} dimensions, the caller gives {}", dims.len(), shape.len())));
     }
     let mut fixed: Vec<(String, i64)> = Vec::new();
     let mut clash: Vec<&str> = Vec::new();
-    for ((&d, name), &want) in dims.iter().zip(dimension_symbols.iter()).zip(shape) {
+    for (i, (&d, &want)) in dims.iter().zip(shape).enumerate() {
+        let name = symbols.get(i).copied().unwrap_or("");
         let want = i64::try_from(want).map_err(|_| Error::Load(format!("an input dimension of {want}")))?;
         if d >= 0 {
             if d != want {
-                return Err(Error::Load(format!("`{}` is {:?}, the caller gives {shape:?}", first.name(), &dims[..])));
+                return Err(Error::Load(format!("`{input}` is {dims:?}, the caller gives {shape:?}")));
             }
             continue;
         }
-        if name.is_empty() || clash.contains(&name.as_str()) {
+        if name.is_empty() || clash.contains(&name) {
             continue;
         }
         match fixed.iter().position(|(n, _)| n == name) {
-            Some(i) if fixed.get(i).is_some_and(|(_, v)| *v != want) => {
-                fixed.remove(i);
+            Some(at) if fixed.get(at).is_some_and(|(_, v)| *v != want) => {
+                fixed.remove(at);
                 clash.push(name);
             }
             Some(_) => {}
-            None => fixed.push((name.clone(), want)),
+            None => fixed.push((name.to_string(), want)),
         }
     }
     Ok(fixed)
@@ -390,43 +419,57 @@ fn tensorrt_provider(rt: &Runtime, bytes: &[u8], fixed: &[(String, i64)], shape:
     let Some(dir) = tensorrt_cache_dir() else {
         return (base, "TensorRT engine caching is disabled; building engines for this session".into());
     };
+    // ONNX Runtime takes the folder as text: a name that is not valid UTF-8 cannot be handed over unchanged
+    let Some(dir_text) = dir.to_str().map(str::to_string) else {
+        log::warn!("The TensorRT engine cache {} is not valid UTF-8; caching disabled", dir.display());
+        return (base, "TensorRT engine caching is unavailable; building engines for this session".into());
+    };
     if let Err(e) = std::fs::create_dir_all(&dir) {
         log::warn!("Cannot create TensorRT engine cache {}: {e}; caching disabled", dir.display());
         return (base, "TensorRT engine caching is unavailable; building engines for this session".into());
     }
-    let cached =
-        std::fs::read_dir(&dir).ok().is_some_and(|entries| entries.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix)));
+    let cached = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix)),
+        Err(e) => {
+            log::warn!("Cannot read TensorRT engine cache {}: {e}; engines are built as if it were empty", dir.display());
+            false
+        }
+    };
     let message = if cached {
         format!("Loading cached TensorRT engine ({prefix})")
     } else {
         format!("Building TensorRT engine ({prefix}); later runs reuse the disk cache")
     };
-    (base.with_engine_cache(true).with_engine_cache_path(dir.display().to_string()).with_engine_cache_prefix(prefix), message)
+    (base.with_engine_cache(true).with_engine_cache_path(dir_text).with_engine_cache_prefix(prefix), message)
 }
 
-/// User override first; otherwise follow the platform's per-user cache convention. An explicit `off` opts out.
-fn tensorrt_cache_dir() -> Option<PathBuf> {
-    if let Some(value) = lcc_brand::env_os("ONNXRUNTIME_TENSORRT_CACHE") {
-        let value = value.to_string_lossy();
-        if value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("disabled") {
-            return None;
-        }
-        if !value.trim().is_empty() {
-            return Some(PathBuf::from(value.as_ref()));
-        }
+/// What `<PREFIX>_ONNXRUNTIME_TENSORRT_CACHE` says about the engine cache.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum CacheSetting {
+    /// Not set (or blank): the app's own cache folder.
+    Default,
+    /// `off` / `disabled`: no engine cache.
+    Off,
+    /// A folder to use, exactly as written (a name that is not valid UTF-8 is kept as it is).
+    Dir(PathBuf),
+}
+
+pub(super) fn cache_setting(value: Option<&std::ffi::OsStr>) -> CacheSetting {
+    let Some(value) = value else { return CacheSetting::Default };
+    match value.to_str() {
+        Some(text) if text.eq_ignore_ascii_case("off") || text.eq_ignore_ascii_case("disabled") => CacheSetting::Off,
+        Some(text) if text.trim().is_empty() => CacheSetting::Default,
+        _ => CacheSetting::Dir(PathBuf::from(value)),
     }
-    let root = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).map(|p| p.join(lcc_brand::SETTINGS_DIR))
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(PathBuf::from).map(|p| p.join("Library/Caches").join(lcc_brand::SETTINGS_DIR))
-    } else {
-        std::env::var_os("XDG_CACHE_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from).map(|p| p.join(".cache")))
-            .map(|p| p.join(lcc_brand::SETTINGS_DIR))
-    };
-    root.map(|p| p.join("tensorrt-engines"))
+}
+
+/// User override first; otherwise the app's per-user cache folder (`lcc_brand::cache_dir`). An explicit `off` opts out.
+fn tensorrt_cache_dir() -> Option<PathBuf> {
+    match cache_setting(lcc_brand::env_os("ONNXRUNTIME_TENSORRT_CACHE").as_deref()) {
+        CacheSetting::Off => None,
+        CacheSetting::Dir(dir) => Some(dir),
+        CacheSetting::Default => lcc_brand::cache_dir().map(|root| root.join("tensorrt-engines")),
+    }
 }
 
 fn session(
@@ -488,7 +531,10 @@ fn session(
                     TensorElementType::Int64 if ints => Elem::I64,
                     other => return Err(Error::Load(format!("`{}` holds {other} values, which this app does not pass", o.name()))),
                 };
-                Ok((o.name().to_string(), elem, shape.iter().copied().take(MAX_RANK).collect()))
+                if shape.len() > MAX_RANK {
+                    return Err(Error::Load(format!("`{}` has {} dimensions, at most {MAX_RANK} are taken", o.name(), shape.len())));
+                }
+                Ok((o.name().to_string(), elem, shape.iter().copied().collect()))
             })
             .collect()
     };
@@ -510,7 +556,7 @@ pub(crate) fn run(s: &Session, names: &[String], types: &[Elem], inputs: &[Input
         for ((name, t), ty) in names.iter().zip(inputs).zip(types) {
             let v = match (t, ty) {
                 (Input::F32(t), Elem::F16) => {
-                    let h: Vec<half::f16> = t.data.iter().map(|&v| half::f16::from_f32(v)).collect();
+                    let h = to_f16(name, &t.data)?;
                     OrtTensor::from_array((t.shape.clone(), h)).map_err(input)?.into_dyn()
                 }
                 (Input::F32(t), _) => OrtTensor::from_array((t.shape.clone(), t.data.clone())).map_err(input)?.into_dyn(),
@@ -525,25 +571,16 @@ pub(crate) fn run(s: &Session, names: &[String], types: &[Elem], inputs: &[Input
             let halves;
             let (shape, data): (&ort::value::Shape, &[f32]) = match value.try_extract_tensor::<f32>() {
                 Ok(t) => t,
-                Err(_) => {
-                    let (shape, h) = value.try_extract_tensor::<half::f16>().map_err(|e| Error::Run(e.to_string()))?;
-                    if h.len() > MAX_ELEMENTS {
-                        return Err(Error::Run(format!("an output of {} values is larger than the runtime takes", h.len())));
-                    }
+                Err(not_f32) => {
+                    let (shape, h) = value
+                        .try_extract_tensor::<half::f16>()
+                        .map_err(|not_f16| Error::Run(format!("an output that is neither f32 ({not_f32}) nor f16 ({not_f16})")))?;
+                    check_output_len(h.len())?;
                     halves = h.iter().map(|v| v.to_f32()).collect::<Vec<f32>>();
                     (shape, halves.as_slice())
                 }
             };
-            if shape.len() > MAX_RANK {
-                return Err(Error::Run(format!("an output with {} dimensions", shape.len())));
-            }
-            let dims = shape
-                .iter()
-                .map(|&d| usize::try_from(d).map_err(|_| Error::Run(format!("an output dimension of {d}"))))
-                .collect::<Result<Vec<_>, _>>()?;
-            if data.len() > MAX_ELEMENTS {
-                return Err(Error::Run(format!("an output of {} values is larger than the runtime takes", data.len())));
-            }
+            let dims = output_dims(&shape.iter().copied().take(MAX_RANK + 1).collect::<Vec<i64>>(), data.len())?;
             let mut copy = Vec::new();
             copy.try_reserve_exact(data.len()).map_err(|_| Error::Run("not enough memory for the model's answer".into()))?;
             copy.extend_from_slice(data);
@@ -551,4 +588,37 @@ pub(crate) fn run(s: &Session, names: &[String], types: &[Elem], inputs: &[Input
         }
         Ok(out)
     })
+}
+
+/// `data` as half-precision values for an input called `name`. A value too large for half precision (beyond 65504)
+/// is an error: converting it would hand the model an infinity.
+pub(super) fn to_f16(name: &str, data: &[f32]) -> Result<Vec<half::f16>, Error> {
+    let mut out = Vec::with_capacity(data.len());
+    for &v in data {
+        let h = half::f16::from_f32(v);
+        if v.is_finite() && !h.is_finite() {
+            return Err(Error::Input(format!("`{name}` holds {v}, which half precision cannot hold (at most 65504)")));
+        }
+        out.push(h);
+    }
+    Ok(out)
+}
+
+pub(super) fn check_output_len(len: usize) -> Result<(), Error> {
+    if len > MAX_ELEMENTS {
+        return Err(Error::Run(format!("an output of {len} values is larger than the runtime takes")));
+    }
+    Ok(())
+}
+
+/// The dimensions of an output the runtime gave, checked: at most [`MAX_RANK`] of them (`shape` is cut to one more
+/// than that, so a longer one is seen as too long), none negative, and `len` values at most [`MAX_ELEMENTS`].
+pub(super) fn output_dims(shape: &[i64], len: usize) -> Result<Vec<usize>, Error> {
+    if shape.len() > MAX_RANK {
+        return Err(Error::Run(format!("an output with more than {MAX_RANK} dimensions")));
+    }
+    let dims =
+        shape.iter().map(|&d| usize::try_from(d).map_err(|_| Error::Run(format!("an output dimension of {d}")))).collect::<Result<Vec<_>, _>>()?;
+    check_output_len(len)?;
+    Ok(dims)
 }
