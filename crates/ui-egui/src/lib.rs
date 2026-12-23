@@ -328,9 +328,9 @@ mod tests_export_popup;
 #[cfg(test)]
 mod tests_export_preview;
 #[cfg(test)]
-mod tests_eye_blink;
-#[cfg(test)]
 mod tests_export_preview_screen;
+#[cfg(test)]
+mod tests_eye_blink;
 #[cfg(test)]
 mod tests_film_strip;
 #[cfg(test)]
