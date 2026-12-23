@@ -6,12 +6,12 @@
 //! Unknown color spaces are preserved verbatim for round-trip.
 
 use crate::error::{PsdError, Result};
-use crate::io::{Reader, WriteExt};
+use crate::io::{Reader, WriteExt, read_utf16_name};
 
 /// Most swatches in one file (the counts are 16-bit).
 pub const MAX_SWATCHES: usize = u16::MAX as usize;
 /// Longest name read or written, in UTF-16 code units (Photoshop's own limit is far lower).
-pub const MAX_NAME_UNITS: usize = 1024;
+pub const MAX_NAME_UNITS: usize = crate::io::MAX_NAME_UNITS;
 
 /// Colour space ids of the `.aco` colour record.
 pub mod space {
@@ -109,19 +109,7 @@ fn read_record(r: &mut Reader<'_>) -> Result<AcoColor> {
 
 fn read_name(r: &mut Reader<'_>) -> Result<String> {
     let n = u64::from(r.u32()?);
-    r.check_count(n, 2)?;
-    let n = usize::try_from(n).map_err(|_| PsdError::LimitExceeded("swatch name length"))?;
-    let mut units = Vec::with_capacity(n.min(MAX_NAME_UNITS));
-    for _ in 0..n {
-        let u = r.u16()?;
-        if units.len() < MAX_NAME_UNITS {
-            units.push(u);
-        }
-    }
-    while units.last() == Some(&0) {
-        units.pop();
-    }
-    Ok(String::from_utf16_lossy(&units))
+    Ok(read_utf16_name(r, n, MAX_NAME_UNITS)?.text)
 }
 
 fn read_section(r: &mut Reader<'_>, named: bool) -> Result<Vec<AcoSwatch>> {
@@ -159,7 +147,8 @@ pub fn parse(data: &[u8]) -> Result<AcoFile> {
 }
 
 /// Write an `.aco` file: a version 1 section followed by a version 2 section with the names,
-/// as Photoshop writes them. Fails when there are more than [`MAX_SWATCHES`] swatches.
+/// as Photoshop writes them. Fails when there are more than [`MAX_SWATCHES`] swatches. A name
+/// longer than [`MAX_NAME_UNITS`] units is cut there (never inside a surrogate pair) without an error.
 pub fn write(swatches: &[AcoSwatch]) -> Result<Vec<u8>> {
     let count = u16::try_from(swatches.len()).map_err(|_| PsdError::LimitExceeded("an .aco file holds at most 65535 swatches"))?;
     let mut out = Vec::with_capacity(8 + swatches.len() * 40);
