@@ -211,21 +211,19 @@ fn cache_key_slot() -> &'static Mutex<Option<u64>> {
 
 fn cache_key_for(directory: Option<&Path>) -> u64 {
     let entries = directory.and_then(|d| std::fs::read_dir(d).ok());
-    let mut files: Vec<(String, u64, std::time::Duration)> = entries
+    // (each file by its version, [`crate::files::file_version`]: the one definition of "the same file", where a file with
+    // no readable time is told from one written at the epoch and is still part of the key, not left out of it)
+    let mut files: Vec<(String, u64)> = entries
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| e.path().extension().is_some_and(|x| x == "json" || x.eq_ignore_ascii_case("dcp")))
-        .filter_map(|e| {
-            let meta = e.metadata().ok()?;
-            let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-            Some((e.file_name().to_string_lossy().into_owned(), meta.len(), modified))
-        })
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), crate::files::file_version(e.path())))
         .collect();
     files.sort();
     let mut h = lcc_preview::Hasher128::new();
-    for (name, len, modified) in &files {
-        h.str(name).u64(*len).u64(modified.as_secs()).u64(u64::from(modified.subsec_nanos()));
+    for (name, version) in &files {
+        h.str(name).u64(*version);
     }
     for (model, json) in BUNDLED {
         h.str(model).str(json);
@@ -234,9 +232,7 @@ fn cache_key_for(directory: Option<&Path>) -> u64 {
         h.str(name).str(json);
     }
     for p in dev_calibrations_dir().map(|d| json_files(&d)).unwrap_or_default() {
-        let meta = std::fs::metadata(&p).ok();
-        let modified = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
-        h.str(&p.to_string_lossy()).u64(meta.map_or(0, |m| m.len())).u64(modified.as_secs()).u64(u64::from(modified.subsec_nanos()));
+        h.str(&p.to_string_lossy()).u64(crate::files::file_version(&p));
     }
     h.finish().0 as u64
 }
@@ -426,13 +422,13 @@ fn merge_calibrations(
 /// (the app's own colour). Returns the profile's name when one was applied. A DNG of rendered RGB keeps its colour
 /// ([`lcc_raw::color::is_rendered_rgb`]).
 pub fn apply_choice(color: &mut lcc_raw::ColorData, meta: &lcc_meta::Metadata, choice: &str) -> Option<String> {
-    apply_choice_with(color, meta, choice, true)
+    apply_choice_with(color, meta, choice, true, lcc_develop::Process::LATEST.version().0)
 }
 
 /// [`apply_choice`]; `look` false applies the profile's calibration only, without its own look (tone curve, look
 /// table): the photo has one of the app's looks on top ([`lcc_develop::DevelopSettings::keeps_camera_look`]).
-pub fn apply_choice_with(color: &mut lcc_raw::ColorData, meta: &lcc_meta::Metadata, choice: &str, look: bool) -> Option<String> {
-    let dcp = profile_for(color, meta, choice)?;
+pub fn apply_choice_with(color: &mut lcc_raw::ColorData, meta: &lcc_meta::Metadata, choice: &str, look: bool, process: u32) -> Option<String> {
+    let dcp = profile_for_at(color, meta, choice, process)?;
     dcp.apply_with(color, look);
     if lcc_pipeline::profiling() {
         eprintln!("[profile] camera colour from {:?} ({})", dcp.name, dcp.model);
@@ -442,11 +438,22 @@ pub fn apply_choice_with(color: &mut lcc_raw::ColorData, meta: &lcc_meta::Metada
 
 /// The profile [`apply_choice`] applies to a file with these colour tags and this metadata.
 pub(crate) fn profile_for(color: &lcc_raw::ColorData, meta: &lcc_meta::Metadata, choice: &str) -> Option<std::sync::Arc<lcc_raw::dcp::Dcp>> {
+    profile_for_at(color, meta, choice, lcc_develop::Process::LATEST.version().0)
+}
+
+/// [`profile_for`] for a photo on process `process` (its number): a calibrated look's entry for newer processes
+/// when it has one that the process allows (`lcc_raw::dcp::resolve_at`).
+pub(crate) fn profile_for_at(
+    color: &lcc_raw::ColorData,
+    meta: &lcc_meta::Metadata,
+    choice: &str,
+    process: u32,
+) -> Option<std::sync::Arc<lcc_raw::dcp::Dcp>> {
     if lcc_raw::color::is_rendered_rgb(color) {
         return None;
     }
     let own_matrix = lcc_raw::color::has_matrix(color);
-    lcc_raw::dcp::resolve_file(choice, meta.make.as_deref(), meta.model.as_deref()?, meta.lens_model.as_deref(), own_matrix)
+    lcc_raw::dcp::resolve_file_at(choice, meta.make.as_deref(), meta.model.as_deref()?, meta.lens_model.as_deref(), own_matrix, process)
 }
 
 /// Whether `id` names a camera-profile choice (`profile.camera`) rather than a look: `lc` (the app's own colour),
@@ -595,7 +602,7 @@ mod tests {
                 raw_baseline_exposure: None,
                 dng_baseline_exposure: None,
             },
-            looks: vec![c::Look { name: look.into(), baseline_exposure_offset: 0.0, look_table: None, tone_curve: vec![] }],
+            looks: vec![c::Look { name: look.into(), baseline_exposure_offset: 0.0, look_table: None, tone_curve: vec![], since_process: None }],
             evidence: c::Evidence { photos: 10, samples: 100, hue_coverage: 0.5, ..Default::default() },
         }
     }
@@ -702,6 +709,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
 
         assert_ne!(before_key, after_key, "a changed profile must not reuse the previous render cache");
+    }
+
+    /// A profile file whose modification time is before 1970 (no time the stamp can read) is still part of the key: its
+    /// presence moves it, and it is not taken for a file written at the epoch (the same definition of "the same file" as
+    /// every other key: [`crate::files::file_version`]).
+    #[test]
+    fn a_profile_with_no_readable_time_still_counts_in_the_render_cache_key() {
+        let dir = lcc_testkit::TempDir::new("lc-camera-profile-no-time");
+        let empty = cache_key_for(Some(dir.path()));
+        let path = save(&profile(), dir.path()).unwrap();
+        let set = |t: std::time::SystemTime| std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(t);
+        let day = std::time::Duration::from_secs(86_400);
+        set(std::time::UNIX_EPOCH).unwrap();
+        let at_epoch = cache_key_for(Some(dir.path()));
+        if let Err(e) = set(std::time::UNIX_EPOCH - day) {
+            lcc_testkit::skip!(System, "this filesystem keeps no time before 1970 ({e})");
+            return;
+        }
+        let no_time = cache_key_for(Some(dir.path()));
+        assert_ne!(no_time, empty, "a profile with no readable time is still a profile");
+        assert_ne!(no_time, at_epoch, "and is not one written at the epoch");
     }
 
     #[test]

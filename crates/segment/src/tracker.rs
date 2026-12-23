@@ -10,7 +10,16 @@ use crate::vit::{GRID, IMAGE};
 use crate::{Result, nn::to_vec};
 
 const HIDDEN: usize = 256;
+const _: () = assert!(HIDDEN == crate::hiera::FPN && HIDDEN == crate::neck::FPN, "the decoder width is the neck's output width");
 const MASK_TOKENS: usize = 4;
+
+/// The largest input image (as `HieraConfig` allows) and token grid (`image / 16`) a decoder is built for.
+const MAX_IMAGE: usize = 4096;
+const MAX_GRID: usize = MAX_IMAGE / 16;
+
+/// A mask counts as stable when the area above `+STABILITY_DELTA` is at least `STABILITY_MIN` of the area above `-STABILITY_DELTA`.
+const STABILITY_DELTA: f32 = 0.05;
+const STABILITY_MIN: f32 = 0.98;
 
 pub const LOW_RES: usize = 288;
 
@@ -94,6 +103,14 @@ pub struct Decoded {
     pub object_score: f32,
 }
 
+/// Whether the single-mask output is steady under a small shift of the threshold, so it is preferred over the best of the multimask outputs.
+fn is_stable(single: &Tensor) -> Result<bool> {
+    let inter = single.gt(STABILITY_DELTA)?.to_dtype(DType::F32)?.sum_all()?.to_scalar::<f32>()?;
+    let union = single.gt(-STABILITY_DELTA)?.to_dtype(DType::F32)?.sum_all()?.to_scalar::<f32>()?;
+    let stability = if union > 0.0 { inter / union } else { 1.0 };
+    Ok(stability >= STABILITY_MIN)
+}
+
 pub struct Tracker {
     device: Device,
 
@@ -117,6 +134,21 @@ pub struct Tracker {
     obj_head: FeedForward,
 }
 
+fn check_geometry(image: usize, grid: usize) -> Result<()> {
+    if image == 0 || image > MAX_IMAGE || grid == 0 || grid > MAX_GRID {
+        return Err(crate::Error::Model(format!("mask decoder geometry {image} / {grid} (up to {MAX_IMAGE} / {MAX_GRID})")));
+    }
+    Ok(())
+}
+
+/// A click or box corner must be a point of the image (normalised coordinates, 0 to 1; NaN and infinity are outside).
+fn check_point(what: &str, x: f32, y: f32) -> Result<()> {
+    if (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
+        return Ok(());
+    }
+    Err(crate::Error::Message(format!("{what} at ({x}, {y}) is not inside the image (coordinates run from 0 to 1)")))
+}
+
 fn read_vec(vb: &VarBuilder, shape: (usize, usize), name: &str) -> Result<Vec<f32>> {
     to_vec(&vb.get(shape, name)?)
 }
@@ -127,9 +159,7 @@ impl Tracker {
     }
 
     pub fn with_geometry(vb: VarBuilder, image: usize, grid: usize) -> Result<Self> {
-        if image == 0 || grid == 0 || grid > 1024 {
-            return Err(crate::Error::Model(format!("mask decoder geometry {image} / {grid}")));
-        }
+        check_geometry(image, grid)?;
         let device = vb.device().clone();
         let pe = vb.pp("prompt_encoder");
         let md = vb.pp("mask_decoder");
@@ -204,6 +234,13 @@ impl Tracker {
     }
 
     pub fn embed_prompt(&self, clicks: &[Click], rect: Option<[f32; 4]>) -> Result<Tensor> {
+        for (i, c) in clicks.iter().enumerate() {
+            check_point(&format!("click {}", i + 1), c.x, c.y)?;
+        }
+        if let Some(r) = rect {
+            check_point("box corner", r[0], r[1])?;
+            check_point("box corner", r[2], r[3])?;
+        }
         let point_embed = to_vec(&self.point_embed)?;
         let not_a_point = to_vec(&self.not_a_point)?;
         let corners: Vec<(f32, f32, usize)> = rect.map(|r| vec![(r[0], r[1], 2), (r[2], r[3], 3)]).unwrap_or_default();
@@ -233,11 +270,7 @@ impl Tracker {
             return pick(best_multi());
         }
 
-        let single = masks.i(0)?;
-        let inter = single.gt(0.05)?.to_dtype(DType::F32)?.sum_all()?.to_scalar::<f32>()?;
-        let union = single.gt(-0.05)?.to_dtype(DType::F32)?.sum_all()?.to_scalar::<f32>()?;
-        let stability = if union > 0.0 { inter / union } else { 1.0 };
-        if stability >= 0.98 { pick(0) } else { pick(best_multi()) }
+        if is_stable(&masks.i(0)?)? { pick(0) } else { pick(best_multi()) }
     }
 
     pub fn decode(&self, f: &Features, clicks: &[Click]) -> Result<Decoded> {
@@ -292,5 +325,55 @@ mod tests {
         let plain = to_vec(&t.embed_clicks(&clicks).unwrap()).unwrap();
         let rows = to_vec(&boxed).unwrap();
         assert_eq!(&rows[2 * HIDDEN..], &plain[..]);
+    }
+
+    #[test]
+    fn hostile_clicks_and_boxes_are_errors_not_nan_masks() {
+        let map = candle_nn::VarMap::new();
+        let vb = VarBuilder::from_varmap(&map, DType::F32, &Device::Cpu);
+        let t = Tracker::with_geometry(vb, 128, 8).unwrap();
+        let click = |x, y| [Click { x, y, positive: true }];
+        for (x, y) in [(f32::NAN, 0.5), (0.5, f32::INFINITY), (f32::NEG_INFINITY, 0.5), (-0.001, 0.5), (0.5, 1.001), (1e30, 0.0)] {
+            let e = t.embed_clicks(&click(x, y)).unwrap_err().to_string();
+            assert!(e.contains("click 1") && e.contains("not inside the image"), "{e}");
+        }
+        assert!(t.embed_clicks(&click(0.0, 1.0)).is_ok(), "the image corners are inside");
+        assert!(t.embed_clicks(&[click(0.5, 0.5)[0], click(2.0, 0.5)[0]]).unwrap_err().to_string().contains("click 2"));
+        assert!(t.embed_prompt(&[], Some([0.1, 0.1, f32::NAN, 0.5])).is_err());
+        assert!(t.embed_prompt(&[], Some([0.1, 0.1, 0.5, 1.5])).is_err());
+    }
+
+    #[test]
+    fn decoder_geometry_is_capped() {
+        assert!(check_geometry(MAX_IMAGE, MAX_GRID).is_ok());
+        assert!(check_geometry(MAX_IMAGE + 1, MAX_GRID).is_err());
+        assert!(check_geometry(MAX_IMAGE, MAX_GRID + 1).is_err());
+        assert!(check_geometry(0, 8).is_err() && check_geometry(128, 0).is_err());
+        let map = candle_nn::VarMap::new();
+        let vb = VarBuilder::from_varmap(&map, DType::F32, &Device::Cpu);
+        assert!(Tracker::with_geometry(vb, 128, 1024).is_err(), "a 1 GiB position table is refused before it is built");
+    }
+
+    #[test]
+    fn stability_is_decided_at_the_threshold_and_the_delta() {
+        let masks = |outside: usize, value: f32| {
+            let mut v = vec![1.0f32; 100 - outside];
+            v.extend(std::iter::repeat_n(value, outside));
+            Tensor::from_vec(v, 100, &Device::Cpu).unwrap()
+        };
+
+        assert!(is_stable(&masks(2, 0.0)).unwrap(), "98 of 100 firmly inside: exactly at the threshold is stable");
+        assert!(!is_stable(&masks(3, 0.0)).unwrap(), "97 of 100 is not");
+        assert!(!is_stable(&masks(5, 0.0)).unwrap(), "95 of 100 is not");
+        assert!(is_stable(&masks(0, 0.0)).unwrap());
+
+        assert!(!is_stable(&masks(10, STABILITY_DELTA)).unwrap(), "a logit of exactly +delta is not above +delta, but is above -delta");
+        assert!(!is_stable(&masks(10, STABILITY_DELTA - 1e-4)).unwrap());
+        assert!(is_stable(&masks(10, STABILITY_DELTA + 1e-4)).unwrap(), "just above +delta counts on both sides");
+        assert!(is_stable(&masks(10, -STABILITY_DELTA)).unwrap(), "exactly -delta is above neither");
+        assert!(!is_stable(&masks(10, -STABILITY_DELTA + 1e-4)).unwrap());
+
+        let empty = Tensor::from_vec(vec![-1.0f32; 10], 10, &Device::Cpu).unwrap();
+        assert!(is_stable(&empty).unwrap(), "no area at all is stable");
     }
 }

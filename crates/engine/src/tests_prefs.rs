@@ -373,7 +373,7 @@ fn reopening_a_library_retires_the_old_cache_so_its_jobs_cannot_write_after_a_cl
     let id = s.catalog.photos().next().unwrap().id;
     // a thumbnail job still holding the first open's cache object
     let job = s.thumb_job(id, 128).unwrap();
-    let (old, key) = job.cache.clone().unwrap();
+    let (old, key) = job.cache.as_ref().unwrap().asking();
     // a thumbnail written before the reopen is still valid afterwards
     let kept = lcc_preview::hash_bytes(b"kept thumbnail");
     let img = lcc_raster::Rgba8 { width: 4, height: 4, data: vec![[10, 20, 30, 255]; 16] };

@@ -12,14 +12,20 @@ use candle_core::{Device as CandleDevice, Tensor};
 use serde::Deserialize;
 use thiserror::Error;
 
-/// Maximum accepted `.safetensors` JSON header size (16 MiB).
+// These three limits are the same as `lcc_segment`'s reader's (`crates/segment/src/weights.rs`); the two readers cannot share
+// code (no crate sits below both that may hold it), so `crates/engine/tests/safetensors_reader_parity.rs` runs both on the
+// same files and pins that they accept and refuse the same ones.
+
+/// Maximum accepted `.safetensors` JSON header size (16 MiB): a real checkpoint's header is a few hundred KB.
 pub const MAX_SAFETENSORS_HEADER_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Maximum accepted single tensor payload size (512 MiB).
+/// Maximum accepted single tensor payload size (512 MiB): the largest tensor of any checkpoint read here is a
+/// token-embedding table of about 200 MB.
 pub const MAX_TENSOR_BYTES: u64 = 512 * 1024 * 1024;
 
-/// Maximum number of tensors allowed in one `.safetensors` header.
-pub const MAX_TENSOR_COUNT: usize = 4096;
+/// Maximum number of tensors allowed in one `.safetensors` header: the checkpoints read here list a few hundred to a few
+/// thousand, so the limit sits several times above the largest (it was 4096); the header cap bounds the memory in any case.
+pub const MAX_TENSOR_COUNT: usize = 16_384;
 
 #[derive(Debug, Error)]
 pub enum WeightsError {

@@ -3962,6 +3962,8 @@ enum Work {
         size: (usize, usize),
         /// The photo's camera-profile choice (`profile.camera`): a DNG carries the colour the photo renders with.
         camera: String,
+        /// The photo's process number: V1 to V14 keep their camera-look fit and raw levels in a DNG too.
+        process: u32,
         /// The options it was prepared with, to take the privacy decisions again when a waiting export starts
         /// ([`PreparedExport::refresh_privacy`]).
         opts: Box<ExportOptions>,
@@ -4159,6 +4161,7 @@ fn prepare_as(
         let read = session.media.file_bytes.clone();
         let work = Work::File {
             camera: p.develop.profile.camera.clone(),
+            process: p.develop.process.process().version().0,
             path: path.clone(),
             read,
             // the edits, and the metadata the export's choices let out (as a rendered file's, FX-137)
@@ -4404,6 +4407,8 @@ fn render_pair(
     // thread: other photos render on the GPU meanwhile (the turn used to cover
     // the decode and the encode too, so photos side by side took turns at an idle card).
     if needs_source(&job) {
+        // (for the photo's file content, as every render job's decode is: an export never takes a still-held decode of
+        // the file as it was before a Reload)
         let src = job.source.load_source()?;
         if let Some(hj) = &mut hdr_job {
             hj.source = crate::media::SourceRef::Loaded(Box::new(src.clone()));
@@ -4742,7 +4747,7 @@ impl PreparedExport {
                 if matches!(job.source, SourceRef::Loaded(_)) {
                     continue;
                 }
-                let shared = match done.iter().find(|(l, k, _)| *l == job.level && *k == job.source_key) {
+                let shared = match done.iter().find(|(l, k, _)| *l == job.level && *k == job.source_key()) {
                     Some((_, _, d)) => d.clone(),
                     None => {
                         if stop() {
@@ -4752,10 +4757,10 @@ impl PreparedExport {
                         let Some(held) = crate::memory::export_gate().acquire_until(weight, stop) else {
                             return Err(CANCELLED.to_string());
                         };
-                        let d = crate::guard::catch(&what, || job.source.load_source_of(job.source_key)).and_then(|r| r).ok();
+                        let d = crate::guard::catch(&what, || job.source.load_source()).and_then(|r| r).ok();
                         drop(held);
                         decodes += usize::from(d.is_some());
-                        done.push((job.level, job.source_key, d.clone()));
+                        done.push((job.level, job.source_key(), d.clone()));
                         d
                     }
                 };
@@ -4857,6 +4862,7 @@ impl PreparedExport {
                 camera,
                 refusal,
                 opts,
+                process,
                 ..
             } => {
                 if let Some(why) = refusal {
@@ -4973,10 +4979,10 @@ impl PreparedExport {
                 }
                 // read by the camera's chosen decoder, as every other raw read is, so the DNG holds the mosaic the photo shows (FX-194)
                 check()?;
-                let mut raw = crate::raw_decoder::decode(&bytes).map_err(|e| format!("{label}: {e}"))?;
+                let mut raw = crate::files::decode_raw_at(&bytes, process).map_err(|e| format!("{label}: {e}"))?;
                 check()?;
                 // the colour the photo renders with: its chosen .dcp or calibration look, else the starting colour
-                crate::colour_export::with_photo_colour(&mut raw, &bytes, &camera);
+                crate::colour_export::with_photo_colour_at(&mut raw, &bytes, &camera, process);
                 drop(bytes);
                 check()?;
                 let compression = match dng {
@@ -9937,5 +9943,32 @@ mod graphic_limit_tests {
         f.set_len(GRAPHIC_MAX_FILE_BYTES).unwrap_or_else(|e| panic!("{e}"));
         let why = read_graphic(&path.to_string_lossy()).err().unwrap_or_default();
         assert!(!why.contains("MB limit for a graphic"), "{why}");
+    }
+}
+
+#[cfg(test)]
+mod source_key_tests {
+    use super::*;
+    use crate::tests_source_key::{assert_decodes_for_the_photos_content, probe_session};
+
+    /// An export decodes for the photo's file content (review 6439, F05): the decode a render of the same content
+    /// holds is the one it takes, and after a Reload it is never a still-held decode of the file as it was.
+    #[test]
+    fn an_export_decodes_a_photo_for_its_file_content() {
+        let (mut s, probe) = probe_session();
+        let id = probe.id;
+        let o = ExportOptions::default();
+        assert_decodes_for_the_photos_content(
+            "export",
+            &mut s,
+            &probe,
+            |s| match prepare_batch(s, &[id], &o).unwrap().remove(0).work {
+                Work::Render(w) => w.job.source.clone(),
+                _ => panic!("a still photo exports through a render"),
+            },
+            |s| {
+                prepare_batch(s, &[id], &o).unwrap().remove(0).run_until(&|| false).unwrap();
+            },
+        );
     }
 }

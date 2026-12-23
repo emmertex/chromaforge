@@ -84,7 +84,7 @@ impl WireJob {
         };
         WireJob {
             cache_generation: job.cache_generation,
-            source_identity: job.source_key.map(|key| key.to_string()),
+            source_identity: job.source_key().map(|key| key.to_string()),
             level: job.level,
             origin: job.origin.clone(),
             max_edge,
@@ -104,7 +104,7 @@ impl WireJob {
             max_h: job.request.max_h,
             draft: job.request.quality == Quality::Draft,
             apply_crop: job.request.apply_crop,
-            thumb: job.cache.as_ref().map(|(_, k)| k.to_string()),
+            thumb: job.cache.as_ref().map(|c| c.asked().to_string()),
             thumb_cached,
             stages: job.stages.is_some().then(|| view.to_string()),
             overlay: job.request.overlay.to_parts(),
@@ -212,7 +212,11 @@ impl WorkerCore {
                         DecodedSource { options, ..DecodedSource::new(Arc::new(image), Some(info)) }
                     }
                     (Source::File { path }, None) => return Err(format!("{path}: original not found in browser storage")),
-                    (origin @ Source::Demo { .. }, _) => self.media.origin_ref(origin, job.max_edge).load_source()?,
+                    // (a procedural scene has no file, so no content to name a decode for: `demo_ref`, not `origin_ref`, which
+                    // takes the photo a file's content comes from; a scene this build lacks is an error)
+                    (Source::Demo { scene }, _) => {
+                        self.media.demo_ref(*scene, job.max_edge).ok_or_else(|| format!("unknown demo scene {scene}"))?.load_source()?
+                    }
                 };
                 let cost = src.image.width * src.image.height * 12 + 64;
                 self.sources.insert(key, src.clone(), cost);
