@@ -1,35 +1,34 @@
 //! Reading a model file only if it is a plain file, and only up to a stated size.
+//!
+//! A thin adapter over [`lcc_readcap`], the one implementation of "open a plain file / read it up to a cap" (the regular-file
+//! check, the device-and-inode re-check after the open, the `max + 1` read): it only words its errors as this crate's
+//! [`Error::Model`]. A link is followed (a model folder may be a Hugging Face cache, whose files are links).
 
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
+
+use lcc_readcap::ReadError;
 
 use crate::{Error, Result};
 
-/// Opens `path` for reading if it is a regular file: a named pipe or device would block or never end.
-pub(crate) fn open(path: &Path) -> Result<(File, u64)> {
-    let fail = |e: &dyn std::fmt::Display| Error::Model(format!("{}: {e}", path.display()));
-    let meta = std::fs::metadata(path).map_err(|e| fail(&e))?;
-    if !meta.is_file() {
-        return Err(fail(&"not a regular file"));
-    }
-    let file = File::open(path).map_err(|e| fail(&e))?;
-    let len = file.metadata().map_err(|e| fail(&e))?.len();
-    Ok((file, len))
+/// This crate's error for a failed read of `path`; `max` is the cap in force, if any.
+fn model_error(path: &Path, max: Option<u64>, e: ReadError) -> Error {
+    let what = match (e, max) {
+        (ReadError::TooLarge(n), Some(max)) => format!("{n} bytes, more than the {max} byte limit"),
+        (e, _) => e.to_string(),
+    };
+    Error::Model(format!("{}: {what}", path.display()))
+}
+
+/// Opens `path` for reading if it is a regular file: a named pipe or device would block or never end. (Only the checkpoint
+/// reader, which is not in the web build, opens a file this way.)
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open(path: &Path) -> Result<(std::fs::File, u64)> {
+    lcc_readcap::open_read(path, lcc_readcap::Follow::Links).map_err(|e| model_error(path, None, e))
 }
 
 /// The bytes of the regular file `path`, refusing one longer than `max` (also if it grows while being read).
 pub(crate) fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>> {
-    let (file, len) = open(path)?;
-    if len > max {
-        return Err(Error::Model(format!("{}: {len} bytes, more than the {max} byte limit", path.display())));
-    }
-    let mut bytes = Vec::new();
-    file.take(max.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| Error::Model(format!("{}: {e}", path.display())))?;
-    if bytes.len() as u64 > max {
-        return Err(Error::Model(format!("{}: grew past the {max} byte limit while being read", path.display())));
-    }
-    Ok(bytes)
+    lcc_readcap::read(path, max).map_err(|e| model_error(path, Some(max), e))
 }
 
 #[cfg(test)]
@@ -54,5 +53,20 @@ mod tests {
         assert!(read_capped(&d, 100).unwrap_err().to_string().contains("not a regular file"));
         assert!(open(&d).err().unwrap().to_string().contains("not a regular file"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_fifo_is_refused_not_waited_for() {
+        let dir = lcc_testkit::TempDir::new("plain-file-fifo");
+        let fifo = dir.join("model.safetensors");
+        if !lcc_testkit::make_fifo(&fifo) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let f = fifo.clone();
+        let got = lcc_testkit::within(10, move || read_capped(&f, 100).err().map(|e| e.to_string())).expect("a FIFO must not be opened");
+        assert!(got.is_some_and(|e| e.contains("not a regular file")));
+        let got = lcc_testkit::within(10, move || open(&fifo).err().map(|e| e.to_string())).expect("a FIFO must not be opened");
+        assert!(got.is_some_and(|e| e.contains("not a regular file")));
     }
 }

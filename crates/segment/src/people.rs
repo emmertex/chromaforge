@@ -7,19 +7,20 @@ use crate::{Error, Result};
 use lcc_tflite as tflite;
 use lcc_tflite::mediapipe::{self, Detection, FacePart, Grid};
 
+/// Test support for `crates/engine/tests/safetensors_reader_parity.rs` (see `weights::open_for_parity`).
+#[doc(hidden)]
+pub use crate::weights::open_for_parity;
+
 pub const PEOPLE_FILE: &str = tflite::models::PEOPLE.files[0].name;
 
 pub const FACE_FILE: &str = tflite::models::FACE.files[0].name;
 
 pub const FACE_THRESHOLD: f32 = 0.65;
 
+/// A model file of `dir` as bytes, only if it is a plain file of at most `max` bytes (a FIFO named like the model would
+/// otherwise block the loader, and a file that grows while it is read would not be stopped by a length looked at before).
 fn read(dir: &Path, name: &str, max: u64) -> Result<Vec<u8>> {
-    let p = dir.join(name);
-    let len = std::fs::metadata(&p).map_err(|e| Error::Model(format!("{}: {e}", p.display())))?.len();
-    if len > max {
-        return Err(Error::Model(format!("{}: unexpectedly large ({len} bytes)", p.display())));
-    }
-    std::fs::read(&p).map_err(|e| Error::Model(format!("{}: {e}", p.display())))
+    crate::plain_file::read_capped(&dir.join(name), max)
 }
 
 pub struct PeopleModel {
@@ -1356,6 +1357,23 @@ mod tests {
     fn clothes_at(m: &MaskGrid, x: usize, y: usize) -> f32 {
         let c = (y * m.side / 200) * m.side + x * m.side / 200;
         1.0 / (1.0 + (-m.logits[c]).exp())
+    }
+
+    #[test]
+    fn a_fifo_or_a_folder_named_for_a_people_model_is_refused_not_waited_for() {
+        let dir = lcc_testkit::TempDir::new("people-hostile-files");
+        // a folder named like the model, and one named like the face bundle
+        std::fs::create_dir_all(dir.join(PEOPLE_FILE)).unwrap();
+        let err = PeopleModel::load(&dir).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains("not a regular file"), "{err}");
+
+        if !lcc_testkit::make_fifo(&dir.join(FACE_FILE)) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let d = dir.to_path_buf();
+        let got = lcc_testkit::within(10, move || FaceModel::load(&d).err().map(|e| e.to_string())).expect("a FIFO must not be opened");
+        assert!(got.is_some_and(|e| e.contains("not a regular file")));
     }
 
     #[test]

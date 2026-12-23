@@ -23,12 +23,34 @@ pub struct Weights {
     data_start: u64,
 }
 
-/// Largest header (the JSON index) accepted: the largest real checkpoint's is a few hundred KB.
-const MAX_HEADER_BYTES: u64 = 100 << 20;
+/// Largest header (the JSON index) accepted: the largest real checkpoint's is a few hundred KB (a few thousand entries of
+/// about 150 bytes). The same limit as `lcc_ml::weights::MAX_SAFETENSORS_HEADER_BYTES`: the two readers refuse the same
+/// files (`crates/engine/tests/safetensors_reader_parity.rs` runs both on one set of byte strings). 16 MiB is two orders
+/// of magnitude over the real one and still a bounded allocation for a hostile file.
+pub(crate) const MAX_HEADER_BYTES: u64 = 16 << 20;
 
-/// Most tensors a checkpoint may list (the largest real one has a few thousand); the header cap alone would allow
-/// over a million entries.
-const MAX_TENSORS: usize = 100_000;
+/// Most tensors a checkpoint may list. The checkpoints this crate loads (SAM 3, SAM 2.1, OWLv2, BiRefNet, DINOv2,
+/// Depth Anything, EoMT) list between a few hundred and a few thousand; 16384 is several times the largest, and far under
+/// the header cap's million entries. Equal to `lcc_ml::weights::MAX_TENSOR_COUNT`.
+pub(crate) const MAX_TENSORS: usize = 16_384;
+
+/// Largest byte range one tensor may span. The largest tensor of any checkpoint loaded here is a token-embedding table
+/// (49,408 x 1,024 f32, about 200 MB); 512 MiB is more than twice that, and `read` allocates this much for one tensor.
+/// Equal to `lcc_ml::weights::MAX_TENSOR_BYTES`.
+pub(crate) const MAX_TENSOR_BYTES: u64 = 512 << 20;
+
+/// Bytes per element of a safetensors dtype this reader can size, by its name in the header (the dtypes
+/// `lcc_ml::weights::Dtype` lists); `None` for one it cannot (`C64`, the `F8_*` types): that entry is kept unsized, and
+/// named if it is ever read.
+fn element_bytes(dtype: &str) -> Option<usize> {
+    match dtype {
+        "F64" | "I64" | "U64" => Some(8),
+        "F32" | "I32" | "U32" => Some(4),
+        "F16" | "BF16" | "I16" | "U16" => Some(2),
+        "I8" | "U8" | "BOOL" => Some(1),
+        _ => None,
+    }
+}
 
 /// `Ok` when a header of `n` bytes (the file's first 8 bytes) is plausible for a file of `file_len` bytes.
 fn check_header_len(n: u64, file_len: u64) -> std::result::Result<(), String> {
@@ -64,7 +86,8 @@ impl Weights {
             if name == "__metadata__" {
                 continue;
             }
-            let dtype = match v.get("dtype").and_then(|d| d.as_str()) {
+            let dtype_name = v.get("dtype").and_then(|d| d.as_str());
+            let dtype = match dtype_name {
                 Some("F32") => Ok(DType::F32),
                 Some(other) => Err(other.to_string()),
                 None => Err("(none given)".to_string()),
@@ -82,10 +105,20 @@ impl Weights {
                 return Err(Error::Model(format!("{name}: bad data_offsets (the end is before the start)")));
             }
 
-            if let Ok(dtype) = &dtype {
+            if end - start > MAX_TENSOR_BYTES {
+                return Err(Error::Model(format!(
+                    "{}: tensor {name} spans {} bytes, more than the {MAX_TENSOR_BYTES} byte limit",
+                    path.display(),
+                    end - start
+                )));
+            }
+
+            // every dtype that can be sized is checked against its shape (as `lcc_ml::weights` does), not only F32, so a
+            // damaged `I64` entry is refused by both readers; a dtype that cannot be sized is range-checked only
+            if let Some(elem) = dtype_name.and_then(element_bytes) {
                 // a shape whose byte size overflows (`None`) can match no range, and `end >= start` is checked above
-                let want = shape.iter().try_fold(dtype.size_in_bytes(), |a, d| a.checked_mul(*d)).and_then(|w| u64::try_from(w).ok());
-                if Some(end.saturating_sub(start)) != want {
+                let want = shape.iter().try_fold(elem, |a, d| a.checked_mul(*d)).and_then(|w| u64::try_from(w).ok());
+                if Some(end - start) != want {
                     return Err(Error::Model(format!("{name}: size does not match its shape")));
                 }
             }
@@ -126,6 +159,17 @@ impl Weights {
         let v: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
         Ok(Tensor::from_vec(v, e.shape.as_slice(), &Device::Cpu)?)
     }
+}
+
+/// What `Weights::open` makes of the file at `path`, as the sorted tensor names with their shapes (or the error's text):
+/// for `crates/engine/tests/safetensors_reader_parity.rs`, which runs this reader and `lcc_ml::weights::SafetensorsFile`
+/// on the same files. Not part of the crate's API (re-exported hidden from `people`, the one public module of this crate's
+/// own files; it goes when `weights` is public).
+pub fn open_for_parity(path: &Path) -> std::result::Result<Vec<(String, Vec<usize>)>, String> {
+    let w = Weights::open(path).map_err(|e| e.to_string())?;
+    let mut all: Vec<(String, Vec<usize>)> = w.entries.iter().map(|(k, e)| (k.clone(), e.shape.clone())).collect();
+    all.sort();
+    Ok(all)
 }
 
 pub struct Backend(pub Arc<Weights>);
@@ -239,10 +283,13 @@ pub(crate) mod tests {
         assert!(Weights::open(&p).is_err());
         let _ = std::fs::remove_file(&p);
 
-        // an end so large that adding the header size wraps back inside the file (dtype never sized, so only the
-        // bounds check stands in the way)
+        // an end so large that adding the header size would wrap back inside the file: refused (by the per-tensor cap, which
+        // comes first, so the sum in the bounds check never sees a number that large)
         let p = write("addwrap", r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[0,18446744073709551615]}}"#, 16);
-        assert!(open_err(&p).contains("outside the file"), "{}", open_err(&p));
+        assert!(open_err(&p).contains("byte limit"), "{}", open_err(&p));
+        let _ = std::fs::remove_file(&p);
+        let p = write("addwrap2", r#"{"a":{"dtype":"C64","shape":[1],"data_offsets":[18446744073709551614,18446744073709551615]}}"#, 16);
+        assert!(Weights::open(&p).is_err());
         let _ = std::fs::remove_file(&p);
     }
 
@@ -306,8 +353,13 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&p);
 
         // an I64 entry is range-checked like any other
-        let p = write("i64out", r#"{"ids":{"dtype":"I64","shape":[2],"data_offsets":[0,160]}}"#, 16);
+        let p = write("i64out", r#"{"ids":{"dtype":"I64","shape":[2],"data_offsets":[0,16]}}"#, 8);
         assert!(open_err(&p).contains("outside the file"), "{}", open_err(&p));
+        let _ = std::fs::remove_file(&p);
+
+        // ... and sized against its shape like any other (both safetensors readers refuse it)
+        let p = write("i64size", r#"{"ids":{"dtype":"I64","shape":[2],"data_offsets":[0,8]}}"#, 8);
+        assert!(open_err(&p).contains("size does not match"), "{}", open_err(&p));
         let _ = std::fs::remove_file(&p);
 
         // a tensor without a dtype says so instead of printing `None`
@@ -315,6 +367,29 @@ pub(crate) mod tests {
         let err = Weights::open(&p).unwrap().read("a").unwrap_err().to_string();
         assert!(err.contains("unsupported dtype") && !err.contains("None"), "{err}");
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn one_tensor_may_span_the_cap_and_not_a_byte_more() {
+        // sparse files: only the header is written, the data is a hole (nothing is read at open)
+        let sparse = |name: &str, tensor: u64| {
+            let hdr = format!(r#"{{"a":{{"dtype":"U8","shape":[{tensor}],"data_offsets":[0,{tensor}]}}}}"#);
+            let p = write(name, &hdr, 0);
+            let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_len(8 + hdr.len() as u64 + tensor).unwrap();
+            p
+        };
+        for (name, size, ok) in
+            [("cap-under", MAX_TENSOR_BYTES - 1, true), ("cap-at", MAX_TENSOR_BYTES, true), ("cap-over", MAX_TENSOR_BYTES + 1, false)]
+        {
+            let p = sparse(name, size);
+            let got = Weights::open(&p);
+            assert_eq!(got.is_ok(), ok, "{size}: {}", got.err().map(|e| e.to_string()).unwrap_or_default());
+            if !ok {
+                assert!(open_err(&p).contains("byte limit"), "{}", open_err(&p));
+            }
+            let _ = std::fs::remove_file(&p);
+        }
     }
 
     #[test]
