@@ -23,6 +23,8 @@ pub(crate) struct Indexes {
     search: OnceLock<HashMap<PhotoId, Box<[Box<str>]>>>,
     /// Lower-cased Text-rule text.
     rule_text: OnceLock<HashMap<PhotoId, Box<str>>>,
+    /// Original -> its virtual copies (`Photo::copy_of`), each list sorted.
+    copies: OnceLock<HashMap<PhotoId, Vec<PhotoId>>>,
     /// Content key -> photos.
     contents: OnceLock<HashMap<String, Vec<PhotoId>>>,
     /// Whether any smart album queries `sameContent`.
@@ -53,6 +55,7 @@ impl std::fmt::Debug for Indexes {
             .field("albums", &self.albums.get().map(HashMap::len))
             .field("folders", &self.folders.get().map(HashMap::len))
             .field("names", &self.names.get().map(HashMap::len))
+            .field("copies", &self.copies.get().map(HashMap::len))
             .field("keywords", &self.keywords.get().is_some())
             .field("keyword_tree", &self.keyword_tree.get().is_some())
             .field("search", &self.search.get().map(HashMap::len))
@@ -157,6 +160,23 @@ impl Indexes {
         }
         if let Some(m) = self.names.get_mut() {
             rekey(m, id, old.and_then(file_name_index_key), new.and_then(file_name_index_key));
+        }
+    }
+
+    /// Photo `id`, a copy of `root` when that is `Some`, is added (`added`) or removed. A photo that is no copy changes
+    /// nothing here.
+    pub(crate) fn copy_changed(&mut self, id: PhotoId, root: Option<PhotoId>, added: bool) {
+        let (Some(m), Some(root)) = (self.copies.get_mut(), root) else { return };
+        if added {
+            let list = m.entry(root).or_default();
+            if let Err(at) = list.binary_search(&id) {
+                list.insert(at, id);
+            }
+        } else if let Some(list) = m.get_mut(&root) {
+            list.retain(|c| *c != id);
+            if list.is_empty() {
+                m.remove(&root);
+            }
         }
     }
 
@@ -287,6 +307,23 @@ impl Catalog {
         }
         let m = self.index.rule_text.get_or_init(|| self.photos.values().map(|p| (p.id, crate::rules::rule_text_of(p).into())).collect());
         m.get(&p.id).map(|t| &**t)
+    }
+
+    /// The virtual copies of photo `root`, by id (none for a photo with no copies, a copy, or one that is not there).
+    /// Read from a lookup built on the first ask and kept current as photos come and go, so asking once for every photo
+    /// of a library does not read the library once each time.
+    pub fn copies_of(&self, root: PhotoId) -> Vec<PhotoId> {
+        let m = self.index.copies.get_or_init(|| {
+            let mut m: HashMap<PhotoId, Vec<PhotoId>> = HashMap::new();
+            // (the photos are in id order, so each list is sorted as it is built)
+            for p in self.photos.values() {
+                if let Some(root) = p.copy_of {
+                    m.entry(root).or_default().push(p.id);
+                }
+            }
+            m
+        });
+        m.get(&root).cloned().unwrap_or_default()
     }
 
     pub(crate) fn stack_id_of(&self, photo: PhotoId) -> Option<StackId> {

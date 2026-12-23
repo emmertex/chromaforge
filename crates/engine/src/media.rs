@@ -4895,8 +4895,13 @@ impl crate::Session {
             return;
         }
         let root = p.copy_of.unwrap_or(p.id);
-        let ids: Vec<PhotoId> =
-            self.catalog.photos().filter(|q| (q.id == root || q.copy_of == Some(root)) && q.sensor_noise != Some(record)).map(|q| q.id).collect();
+        // (the original and its copies, read from the catalog's lookup: a scan of every photo for each raw first seen made
+        // the first browse of a library of N raws N times N)
+        let mut family = self.catalog.copies_of(root);
+        family.push(root);
+        family.sort_unstable();
+        family.dedup();
+        let ids: Vec<PhotoId> = family.into_iter().filter(|q| self.catalog.photo(*q).is_some_and(|q| q.sensor_noise != Some(record))).collect();
         for photo in ids {
             if let Err(e) = self.apply_system(Op::SetSensorNoise { id: photo, noise: Some(record) }) {
                 log::warn!("photo {}: sensor noise not recorded: {e}", photo.0);
