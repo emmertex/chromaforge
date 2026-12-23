@@ -295,13 +295,13 @@ fn smart_previews_from_before_the_rule_are_told_apart() {
     let new = crate::smart::encode(&img, Some(&info)).unwrap();
     let path = dir.join("a.lcsp");
     std::fs::write(&path, &new).unwrap();
-    assert!(!crate::smart::precedes_linear_dngs(&path) && !crate::smart::is_stale_for(&path, true));
+    assert!(!crate::smart::precedes_linear_dngs(&path) && !crate::smart::is_stale_for(&path, Some(crate::camera_preview::LOOK_VERSION), None));
     // the field of an older build: not there
     let at = new.windows(10).position(|w| w == b"linear_dng").unwrap();
     let mut old = new.clone();
     old[at] = b'x';
     std::fs::write(&path, &old).unwrap();
-    assert!(crate::smart::precedes_linear_dngs(&path) && !crate::smart::is_stale_for(&path, true));
+    assert!(crate::smart::precedes_linear_dngs(&path) && !crate::smart::is_stale_for(&path, Some(crate::camera_preview::LOOK_VERSION), None));
     assert!(!crate::smart::precedes_linear_dngs(&dir.join("missing.lcsp")));
     let _ = std::fs::remove_dir_all(&dir);
 }
