@@ -433,6 +433,24 @@ pub enum ExceptionKind {
     EditTimeMissing,
     /// A develop setting with no counterpart here (counted by its name, never a line).
     SettingUnsupported,
+    /// A photo left out: its file is not of a type the app reads.
+    NotMedia,
+    /// A collection left out: another one has its id.
+    CollectionDuplicated,
+    /// A collection that is not where the source has it, but in the nearest set above, or at the top level.
+    CollectionMoved,
+    /// A smart collection that is an album with the photos it had: its rules can't be used here, or an earlier import made it so.
+    SmartMadeStatic,
+    /// A smart collection whose rules test a collection that has no album.
+    SmartRulesLost,
+    /// A collection whose album in the library is a folder or a smart album by now: its photos were not added.
+    AlbumTakesNoPhotos,
+    /// A saved print's layout that can't be used.
+    LayoutNotImported,
+    /// Something of a saved print's layout is different here.
+    LayoutChanged,
+    /// A stack left out: fewer than two of its photos are left to stack.
+    StackTooSmall,
 }
 
 /// One record that an import left out or changed.

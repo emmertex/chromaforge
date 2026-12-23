@@ -535,6 +535,7 @@ mod tests {
             stacks: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            not_media: Vec::new(),
         }
     }
 
@@ -586,6 +587,7 @@ mod tests {
                 stacks: Vec::new(),
                 warnings: Vec::new(),
                 skipped: Vec::new(),
+                not_media: Vec::new(),
             },
             normal: Prepared::default(),
             index: ImportIndex::default(),

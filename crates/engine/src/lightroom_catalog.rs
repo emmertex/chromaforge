@@ -14,6 +14,7 @@ use std::time::SystemTime;
 #[cfg(test)]
 static AFTER_DATABASE_INIT_HOOK: std::sync::Mutex<Vec<(PathBuf, fn(&Path))>> = std::sync::Mutex::new(Vec::new());
 
+use crate::lightroom_albums::{Collection, CollectionKind, CollectionNote, Collections, NewSmartAlbums, ToStack, to_stack};
 use crate::lightroom_map::{CaptureOneTally, MapContext, StartFrom, keep_unsettable_capture_time, map_photo, settable_capture_time, start_photo};
 #[cfg(test)]
 use crate::lightroom_sqlite::wal_checksum;
@@ -37,18 +38,6 @@ pub(crate) fn text<'a>(r: &'a Row, k: &str) -> &'a str {
 }
 /// Whether a collection row is a smart collection: its `creationId` names one (`com.adobe.ag.library.smart_collection`).
 /// The import's smart albums and the collections a Collection rule can match both go by this one test.
-fn is_smart_collection(r: &Row) -> bool {
-    text(r, "creationId").contains("smart")
-}
-/// Whether a collection row is a collection set: its `creationId` names one (`com.adobe.ag.library.group`). The
-/// import's folders and the collections a Collection rule can match both go by this one test.
-fn is_collection_set(r: &Row) -> bool {
-    text(r, "creationId").contains("group")
-}
-/// Whether a collection row is a saved print (`com.adobe.ag.print`; an unsaved one is `….print.unsaved`).
-fn is_saved_print(r: &Row) -> bool {
-    text(r, "creationId") == "com.adobe.ag.print"
-}
 /// Seconds from the Unix epoch to 2001-01-01T00:00:00Z, where Lightroom's times start.
 const LIGHTROOM_EPOCH: i64 = 978_307_200;
 /// When Lightroom last changed the image (`Adobe_images.touchTime`: seconds since 2001-01-01T00:00:00Z, also for
@@ -82,7 +71,7 @@ pub(crate) fn image_of(r: &Row) -> Option<i64> {
 /// The record a row's `k` column names: its value as a whole number, or `None` when that is missing, NULL, text, a
 /// fraction or out of `i64` range. [`number`] reads a missing, NULL or text value as 0, naming the record whose
 /// `id_local` is 0, and truncates a fraction (1.5 names record 1).
-fn id_of(r: &Row, k: &str) -> Option<i64> {
+pub(crate) fn id_of(r: &Row, k: &str) -> Option<i64> {
     let n = r.get(k)?.as_number()?;
     let f = n.as_f64()?;
     // An integer goes through f64 as [`number`] takes the `id_local` of the record it names, so both get the same key
@@ -958,6 +947,19 @@ pub struct CatalogImport {
     /// so each front end can say so in its own language.
     #[serde(default)]
     pub skipped: Vec<SkippedImage>,
+    /// The images that were left out by [`refuse_non_media`], which says so in `warnings` too.
+    #[serde(skip)]
+    pub not_media: Vec<NotMedia>,
+}
+
+/// A catalog image that was not imported because its original is not a file type the app reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotMedia {
+    pub image: i64,
+    pub identity: String,
+    pub path: String,
+    /// It is a virtual copy: its master's original isn't one.
+    pub copy: bool,
 }
 
 /// A catalog image that was not imported, and why.
@@ -1019,7 +1021,16 @@ pub(crate) struct AppliedImport {
 }
 
 pub(crate) fn identity(data: &CatalogImport, photo: &CatalogPhoto) -> String {
-    if photo.uuid.is_empty() { format!("{}:{}", key(&data.source), photo.source_id) } else { photo.uuid.clone() }
+    identity_in(&data.source, photo)
+}
+
+fn identity_in(source: &str, photo: &CatalogPhoto) -> String {
+    if photo.uuid.is_empty() { format!("{}:{}", key(source), photo.source_id) } else { photo.uuid.clone() }
+}
+
+/// What the index calls collection `id` of the catalog `source`.
+pub(crate) fn collection_key(source: &str, id: i64) -> String {
+    format!("{}:{id}", key(source))
 }
 
 fn validate(data: &CatalogImport) -> Result<(), String> {
@@ -1707,6 +1718,7 @@ pub(crate) fn read_lightroom(
         stacks: optional_table("AgLibraryFolderStackImage", &mut warnings)?,
         warnings,
         skipped: Vec::new(),
+        not_media: Vec::new(),
     };
     // An image row whose file, folder or root record is gone (Lightroom leaves such rows behind, and its integrity
     // check passes them) can't be located: it is left out with a warning, and the rest of the catalog imports
@@ -1854,9 +1866,11 @@ pub(crate) fn refuse_non_media(data: &mut CatalogImport) {
     if refused.is_empty() {
         return;
     }
-    let mut warnings = Vec::new();
+    let (mut warnings, mut left_out) = (Vec::new(), Vec::new());
+    let source = &data.source;
     data.photos.retain(|p| {
         let master = number(&p.image, "masterImage");
+        let not_media = |copy| NotMedia { image: p.source_id, identity: identity_in(source, p), path: p.path.clone(), copy };
         // `masterImage` is 0 for a master, so a refused id of 0 (a malformed catalog) must not
         // take every master of the catalog with it
         if master != 0 {
@@ -1864,15 +1878,18 @@ pub(crate) fn refuse_non_media(data: &mut CatalogImport) {
                 return true;
             }
             warnings.push(format!("image {}: not imported; its original was not imported", p.source_id));
+            left_out.push(not_media(true));
             return false;
         }
         if !refused.contains(&p.source_id) {
             return true;
         }
         warnings.push(format!("image {}: not imported; {} isn't one of the file types the app reads", p.source_id, p.path));
+        left_out.push(not_media(false));
         false
     });
     data.warnings.extend(warnings);
+    data.not_media.extend(left_out);
 }
 
 pub(crate) fn ensure_read_active(cancel: &AtomicBool) -> Result<(), String> {
@@ -2272,35 +2289,6 @@ pub(crate) struct ApplyPrepared<'a> {
     pub(crate) undo0: usize,
 }
 
-/// The catalog's collections with each id once, in catalog order. A row repeated as it is drops quietly; a different
-/// collection with an id an earlier one has is left out with a warning naming both, since two albums can't have one id
-/// (#1588: one bad Lightroom record costs that record, not the import). The photos listed under the id go to the first.
-fn first_of_each_collection<'a>(data: &'a CatalogImport, warnings: &mut Vec<String>) -> Vec<&'a Row> {
-    let mut first: HashMap<i64, &Row> = HashMap::new();
-    let mut rows = Vec::new();
-    for collection in &data.collections {
-        let id = number(collection, "id_local");
-        let Some(kept) = first.get(&id) else {
-            first.insert(id, collection);
-            rows.push(collection);
-            continue;
-        };
-        if *kept != collection {
-            let photos = if data.members.iter().any(|m| id_of(m, "collection") == Some(id)) {
-                format!("; the photos listed under that id go to “{}”", text(kept, "name"))
-            } else {
-                String::new()
-            };
-            warnings.push(format!(
-                "collection “{}”: not imported, it has the id of collection “{}”{photos}",
-                text(collection, "name"),
-                text(kept, "name")
-            ));
-        }
-    }
-    rows
-}
-
 /// Turn the read catalog into library records in one undo step and return the import report
 /// (added, missing, failed, warnings and skipped images).
 pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, context: ApplyPrepared<'_>) -> crate::Result<AppliedImport> {
@@ -2497,19 +2485,22 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
     photos_span.set("done", lcc_diag::Val::U64(photos_total));
     photos_span.finish(lcc_diag::Outcome::Ok);
     let collections_span = lcc_diag::span(lcc_diag::Subsystem::Commit, "apply_collections", lcc_diag::Class::Top, &[]);
-    let rows = first_of_each_collection(&data, &mut warnings);
+    let book = Collections::of(&data);
+    let note = |c: &Collection, note: &CollectionNote| note.line(&c.name, c.id, source_name);
+    for d in &book.duplicates {
+        if let Some(kept) = book.get(d.id) {
+            warnings.push(CollectionNote::Duplicate { kept: kept.name.clone(), photos: !kept.images.is_empty() }.line(&d.name, d.id, source_name));
+        }
+    }
     let mut albums = HashMap::new();
     // Two collections never share an album. An index that names one album for two gives the second a new one; the
     // counter saturates, so a damaged one hands out an id that's taken, and that stops the import instead.
     let mut assigned = HashSet::new();
-    for &collection in &rows {
-        if number(collection, "systemOnly") != 0 {
-            continue;
-        }
-        let collection_key = format!("{}:{}", key(&data.source), number(collection, "id_local"));
+    for c in book.list.iter().filter(|c| !c.system_only) {
+        let index_key = collection_key(&data.source, c.id);
         let indexed = index
             .collections
-            .get(&collection_key)
+            .get(&index_key)
             .copied()
             .map(lcc_catalog::AlbumId)
             .filter(|id| s.catalog.album(*id).is_some() && !assigned.contains(id));
@@ -2520,130 +2511,70 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                 if s.catalog.album(id).is_some() || assigned.contains(&id) {
                     return Err(error(format!(
                         "collection “{}”: the library has no unused album id left for it (its album numbering is exhausted or damaged)",
-                        text(collection, "name")
+                        c.name
                     )));
                 }
                 id
             }
         };
         assigned.insert(id);
-        index.collections.insert(collection_key, id.0);
-        albums.insert(number(collection, "id_local"), id);
+        index.collections.insert(index_key, id.0);
+        albums.insert(c.id, id);
     }
-    let parents: HashMap<_, _> = rows.iter().map(|r| (number(r, "id_local"), number(r, "parent"))).collect();
-    let collections: HashMap<_, _> = rows.iter().map(|r| (number(r, "id_local"), *r)).collect();
     // Collections whose albums are folders: a collection set, or an earlier import's album when it is a folder.
     let sets: HashSet<i64> = albums
         .iter()
         .filter(|(lr, id)| match s.catalog.album(**id) {
             Some(album) => album.folder,
-            None => collections.get(*lr).is_some_and(|r| is_collection_set(r)),
+            None => book.get(**lr).is_some_and(|c| c.kind == CollectionKind::Set),
         })
         .map(|(lr, _)| *lr)
         .collect();
     let mut added_folders = HashSet::new();
-    let mut grouped_members: HashMap<i64, Vec<&Row>> = HashMap::new();
-    // read strictly: a NULL, text or fractional `collection` names no collection, not collection 0 (or 1 for 1.5)
-    for member in &data.members {
-        if let Some(collection) = id_of(member, "collection") {
-            grouped_members.entry(collection).or_default().push(member);
-        }
-    }
-    match data.members.iter().filter(|m| id_of(m, "collection").is_none()).count() {
-        0 => {}
-        1 => warnings.push("AgLibraryCollectionImage: 1 record added to no album; its collection is not a collection id".into()),
-        n => warnings.push(format!("AgLibraryCollectionImage: {n} records added to no album; their collection is not a collection id")),
-    }
-    for members in grouped_members.values_mut() {
-        members.sort_by(|a, b| text(a, "positionInCollection").cmp(text(b, "positionInCollection")));
-    }
-    let smart_content: HashMap<i64, &str> = data
-        .collection_content
-        .iter()
-        .filter(|r| text(r, "owningModule") == "ag.library.smart_collection")
-        .map(|r| (number(r, "collection"), text(r, "content")))
-        .collect();
-    let print_content: HashMap<i64, &str> = data
-        .collection_content
-        .iter()
-        .filter(|r| text(r, "owningModule") == "com.adobe.ag.print")
-        .map(|r| (number(r, "collection"), text(r, "content")))
-        .collect();
+    warnings.extend(crate::lightroom_albums::unkeyed_members_line(book.unkeyed_members));
     let mut saved_prints = 0usize;
     // a saved print's layout as a Saved Print, or why it stays a plain collection (the original is in the archive)
-    let mut print_layout = |collection: &Row, name: &str, members: &[PhotoId], warnings: &mut Vec<String>| {
-        let found = print_content.get(&number(collection, "id_local")).ok_or_else(|| "the catalog has no layout for it".to_string());
-        match found.and_then(|c| crate::lightroom_print::saved_print(c, &|image| ids.get(&image).copied(), members)) {
+    let mut print_layout =
+        |c: &Collection, members: &[PhotoId], warnings: &mut Vec<String>| match c.saved_print(&|image| ids.get(&image).copied(), members) {
             Ok(print) => {
                 saved_prints += 1;
-                warnings.extend(print.notes.into_iter().map(|n| format!("{name}: saved print: {n}")));
+                warnings.extend(print.notes.into_iter().map(|n| note(c, &CollectionNote::LayoutChanged(n))));
                 Some(lcc_catalog::Creation { kind: "print".into(), document: print.document })
             }
             Err(why) => {
-                warnings.push(format!("{name}: its print layout isn't imported: {why}; imported as a plain collection (layout kept in archive)"));
+                warnings.push(note(c, &CollectionNote::LayoutNotImported(why)));
                 None
             }
-        }
-    };
-    // Lightroom's Collection rule matches ordinary collections only: never a set, nor a smart collection (so a smart
-    // collection never matches itself, nor one whose rules match it back).
-    let named_collections: Vec<(&str, lcc_catalog::AlbumId)> = data
-        .collections
-        .iter()
-        .filter(|r| !is_collection_set(r) && !is_smart_collection(r))
-        .filter_map(|r| Some((text(r, "name"), albums.get(&number(r, "id_local")).copied()?)))
-        .collect();
-    let (mut smart_albums, mut static_smart, mut smart_kept) = (0usize, 0usize, 0usize);
-    // the albums each smart album added in this batch tests, which the library doesn't know yet
-    let mut queued_smart: HashMap<lcc_catalog::AlbumId, Vec<lcc_catalog::AlbumId>> = HashMap::new();
-    let mut ordered = rows.clone();
-    ordered.sort_by_key(|r| {
-        let mut depth = 0;
-        let mut at = number(r, "parent");
-        while at != 0 && depth < 64 {
-            depth += 1;
-            at = parents.get(&at).copied().unwrap_or(0);
-        }
-        depth
-    });
-    for collection in ordered {
-        let Some(id) = albums.get(&number(collection, "id_local")).copied() else { continue };
-        let mut album = Album::new(id, text(collection, "name"));
-        album.folder = is_collection_set(collection);
-        let is_smart = is_smart_collection(collection);
-        let rules = if is_smart {
-            Some(match smart_content.get(&number(collection, "id_local")) {
-                Some(c) => crate::lightroom_smart::smart_rules(c, &named_collections),
-                None => Err("smart rules missing".into()),
-            })
-        } else {
-            None
         };
-        let members: Vec<PhotoId> =
-            grouped_members.get(&number(collection, "id_local")).into_iter().flatten().filter_map(|r| ids.get(&image_of(r)?).copied()).collect();
+    let named_collections = book.named(&|id| albums.get(&id).copied());
+    let (mut smart_albums, mut static_smart, mut smart_kept) = (0usize, 0usize, 0usize);
+    let mut queued_smart = NewSmartAlbums::default();
+    for collection in book.parents_first() {
+        let Some(id) = albums.get(&collection.id).copied() else { continue };
+        let mut album = Album::new(id, collection.name.clone());
+        album.folder = collection.kind == CollectionKind::Set;
+        let rules = collection.rules(&named_collections);
+        // (each photo once, also where two images of the catalog are one photo here)
+        let mut once = HashSet::new();
+        let members: Vec<PhotoId> = collection.images.iter().filter_map(|image| ids.get(image).copied()).filter(|p| once.insert(*p)).collect();
         // Reimport branches on the existing album's kind: its name/hierarchy and (for a smart album)
         // its possibly user-edited rules are kept; a regular album only gains new members.
         let existing = s.catalog.album(id).map(|a| (a.folder, a.is_smart(), a.photos.clone()));
         // an earlier import's plain album of a saved print gains its layout; one that has a layout keeps it
-        let gains_layout = is_saved_print(collection) && s.catalog.album(id).is_some_and(|a| !a.folder && !a.is_smart() && a.creation.is_none());
+        let is_print = collection.kind == CollectionKind::SavedPrint;
+        let gains_layout = is_print && s.catalog.album(id).is_some_and(|a| !a.folder && !a.is_smart() && a.creation.is_none());
         match existing {
             Some((true, _, _)) => {}
             Some((false, true, _)) => {
-                if is_smart {
+                if rules.is_some() {
                     smart_albums += 1;
                     smart_kept += 1;
                 }
             }
             Some((false, false, old)) => {
-                if let Some(rules) = &rules {
+                if let Some(rules) = rules {
                     static_smart += 1;
-                    match rules {
-                        Ok(_) => warnings.push(format!(
-                            "{}: an earlier import created a static album; it stays static (delete it and reimport to get a smart album)",
-                            album.name
-                        )),
-                        Err(why) => warnings.push(format!("{}: {why}; imported current membership (rules kept in archive)", album.name)),
-                    }
+                    warnings.push(note(collection, &rules.map_or_else(CollectionNote::MadeStatic, |_| CollectionNote::StaysStatic)));
                 }
                 let mut photos = old;
                 let mut seen: HashSet<_> = photos.iter().copied().collect();
@@ -2652,78 +2583,45 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
                         photos.push(photo);
                     }
                 }
-                if gains_layout && let Some(creation) = print_layout(collection, &album.name, &photos, &mut warnings) {
+                if gains_layout && let Some(creation) = print_layout(collection, &photos, &mut warnings) {
                     ops.push(Op::SetAlbumCreation { id, creation: Some(creation) });
                 }
                 ops.push(Op::SetAlbumPhotos { id, photos });
             }
             None => {
-                // `Catalog::apply_new` refuses an album that would include itself, and that would roll back the whole
-                // batch: such a collection keeps its current membership instead. The rules test ordinary collections
-                // only, so only a library album that already tests this new id (a damaged library) can close a loop.
-                let rules = rules.map(|r| {
-                    r.and_then(|rules| {
-                        let tested = rules.albums_tested();
-                        if leads_to(s, &queued_smart, tested.clone(), id) {
-                            Err("its rules would make it include itself through the albums they test".into())
-                        } else {
-                            queued_smart.insert(id, tested);
-                            Ok(rules)
-                        }
-                    })
-                });
-                match rules {
+                // An album that would include itself would roll back the whole batch: such a collection keeps its current
+                // membership instead.
+                match rules.map(|r| r.and_then(|rules| queued_smart.filter(&s.catalog, id, rules))) {
                     Some(Ok(rules)) => {
-                        album.smart = Some(Box::new(lcc_catalog::Filter { rule_set: Some(rules), ..Default::default() }));
+                        album.smart = Some(rules);
                         smart_albums += 1;
                     }
                     Some(Err(why)) => {
-                        warnings.push(format!("{}: {why}; imported current membership (rules kept in archive)", album.name));
+                        warnings.push(note(collection, &CollectionNote::MadeStatic(why)));
                         static_smart += 1;
                     }
                     None => {}
                 }
                 if !album.folder && !album.is_smart() {
                     album.photos = members;
-                    if is_saved_print(collection) {
-                        album.creation = print_layout(collection, &album.name, &album.photos, &mut warnings);
+                    if is_print {
+                        album.creation = print_layout(collection, &album.photos, &mut warnings);
                     }
                 }
-                let (set, moved) = collection_parent(collection, &collections, &sets);
+                let (set, moved) = book.parent(collection, &|id| sets.contains(&id));
                 album.parent = set.and_then(|set| albums.get(&set).copied());
                 // `AddAlbum` rejects a parent that isn't a folder yet, and that would roll back the whole batch: every
-                // album and every catalog-only photo. `collection_parent` already prevents it; this keeps a bug there
+                // album and every catalog-only photo. `Collections::parent` already prevents it; this keeps a bug there
                 // (or a cycle `validate` missed) from doing so.
                 if let Some(parent) = album.parent
                     && !added_folders.contains(&parent)
                     && !s.catalog.album(parent).is_some_and(|a| a.folder)
                 {
                     album.parent = None;
-                    warnings.push(format!(
-                        "{}: its collection set could not be created first; imported at the top level ({source_name} collection {})",
-                        album.name,
-                        number(collection, "id_local")
-                    ));
+                    warnings.push(note(collection, &CollectionNote::SetNotCreated));
                 } else if moved {
-                    let lr_parent = number(collection, "parent");
-                    let why = match collections.get(&lr_parent) {
-                        None => "its parent collection isn't in the catalog".to_string(),
-                        Some(r) => match albums.get(&lr_parent).and_then(|id| s.catalog.album(*id)) {
-                            // a set imported earlier whose album is no longer a folder
-                            Some(a) if is_collection_set(r) => {
-                                format!("its collection set “{}” is the album “{}” in this library, which isn't a folder", text(r, "name"), a.name)
-                            }
-                            _ => format!("Lightroom keeps it inside “{}”, which isn't a collection set", text(r, "name")),
-                        },
-                    };
-                    // the set's name in this library: the user may have renamed it since an earlier import
-                    let to = match (album.parent.and_then(|id| s.catalog.album(id)), set.and_then(|set| collections.get(&set))) {
-                        (Some(a), _) => format!("into “{}”", a.name),
-                        (None, Some(r)) => format!("into “{}”", text(r, "name")),
-                        (None, None) => "at the top level".to_string(),
-                    };
-                    // the Lightroom id tells apart collections that share a name (#2165)
-                    warnings.push(format!("{}: {why}; imported {to} ({source_name} collection {})", album.name, number(collection, "id_local")));
+                    let there = |id: i64| albums.get(&id).and_then(|id| s.catalog.album(*id));
+                    warnings.push(note(collection, &book.moved(collection, set, &there)));
                 }
                 if album.folder {
                     added_folders.insert(id);
@@ -2773,88 +2671,26 @@ pub(crate) fn fill_camera(m: &mut lcc_catalog::Meta, row: &Row) {
     }
 }
 
-/// Whether albums `from` test album `to`, directly or through the smart albums they test: those of the library, and
-/// `queued`, the smart albums this import adds (each with the albums it tests). Loops already there end the search.
-fn leads_to(
-    s: &crate::Session,
-    queued: &HashMap<lcc_catalog::AlbumId, Vec<lcc_catalog::AlbumId>>,
-    from: Vec<lcc_catalog::AlbumId>,
-    to: lcc_catalog::AlbumId,
-) -> bool {
-    let mut seen = HashSet::new();
-    let mut next = from;
-    while let Some(a) = next.pop() {
-        if a == to {
-            return true;
-        }
-        if !seen.insert(a) {
-            continue;
-        }
-        match queued.get(&a) {
-            Some(tested) => next.extend(tested.iter().copied()),
-            None => next.extend(s.catalog.album(a).and_then(|al| al.smart.as_deref()).map(lcc_catalog::Filter::albums_tested).unwrap_or_default()),
-        }
-    }
-    false
-}
-
-/// Lightroom folder stacks → stacks, top (position 1) first. Photos already stacked in the library
-/// keep their stack; a stack that would have fewer than two photos is skipped. A row whose stack is
-/// not a whole number names no stack: read as 0, rows with a missing or NULL stack would all join
-/// one stack of unrelated photos.
+/// Lightroom folder stacks → stacks, top first. Photos already stacked in the library keep their stack; a stack that would have
+/// fewer than two photos is skipped.
 fn stack_ops(s: &mut crate::Session, data: &CatalogImport, ids: &HashMap<i64, PhotoId>, ops: &mut Vec<Op>, warnings: &mut Vec<String>) -> usize {
-    let mut groups: BTreeMap<i64, Vec<(f64, PhotoId, bool)>> = BTreeMap::new();
-    let mut unstacked = 0usize;
-    for r in &data.stacks {
-        let Some(photo) = image_of(r).and_then(|image| ids.get(&image).copied()) else { continue };
-        let Some(stack) = id_of(r, "stack") else {
-            unstacked += 1;
-            continue;
-        };
-        let position = r.get("position").and_then(Value::as_f64).filter(|p| p.is_finite()).unwrap_or(f64::MAX);
-        groups.entry(stack).or_default().push((position, photo, number(r, "collapsed") != 0));
-    }
-    match unstacked {
-        0 => {}
-        1 => warnings.push("AgLibraryFolderStackImage: 1 record skipped; its stack is not a stack id".into()),
-        n => warnings.push(format!("AgLibraryFolderStackImage: {n} records skipped; their stack is not a stack id")),
-    }
+    let stacks = crate::lightroom_albums::stacks_of(data);
+    warnings.extend(crate::lightroom_albums::unkeyed_stacks_line(stacks.unkeyed.iter().filter(|image| ids.contains_key(image)).count()));
     let mut taken: HashSet<PhotoId> = HashSet::new();
     let mut made = 0;
-    for (stack, mut members) in groups {
-        members.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let collapsed = members.iter().any(|m| m.2);
-        let stacked = members.iter().any(|m| s.catalog.stack_of(m.1).is_some());
-        let photos: Vec<PhotoId> = members.into_iter().map(|m| m.1).filter(|p| s.catalog.stack_of(*p).is_none() && taken.insert(*p)).collect();
-        if stacked && photos.len() < 2 {
-            continue; // already stacked by an earlier import
+    for (stack, members) in &stacks.by_id {
+        // (what this import stacks is in `taken`, and not in the library yet)
+        match to_stack(&s.catalog, members, &|image| ids.get(&image).copied(), &mut taken, &|_| true) {
+            ToStack::Make { photos, collapsed } => {
+                let id = s.catalog.alloc_stack_id();
+                ops.push(Op::AddStack { stack: lcc_catalog::Stack { id, photos, collapsed } });
+                made += 1;
+            }
+            ToStack::TooFew => warnings.push(crate::lightroom_albums::too_few_line(*stack)),
+            ToStack::Nothing => {}
         }
-        if photos.len() < 2 {
-            warnings.push(format!("stack {stack}: fewer than two photos left to stack; skipped"));
-            continue;
-        }
-        let id = s.catalog.alloc_stack_id();
-        ops.push(Op::AddStack { stack: lcc_catalog::Stack { id, photos, collapsed } });
-        made += 1;
     }
     made
-}
-
-/// The collection set a Lightroom collection's album goes into (`None`: the top level), and whether that isn't its
-/// Lightroom parent. An imported album nests only in a folder, but Lightroom also keeps a print, book, slideshow or
-/// web gallery (or, in an odd catalog, a collection) inside a plain or smart collection, and a parent can be
-/// system-only (not imported) or gone from the catalog. Such an album joins the nearest collection set above it.
-fn collection_parent(collection: &Row, collections: &HashMap<i64, &Row>, sets: &HashSet<i64>) -> (Option<i64>, bool) {
-    let mut at = number(collection, "parent");
-    let mut seen = HashSet::from([number(collection, "id_local")]);
-    while at != 0 && !sets.contains(&at) {
-        // `validate` rejects cycles and deep chains; stop at the top level if one got here anyway.
-        if seen.len() > 64 || !seen.insert(at) {
-            return (None, true);
-        }
-        at = collections.get(&at).map_or(0, |r| number(r, "parent"));
-    }
-    ((at != 0).then_some(at), at != number(collection, "parent"))
 }
 
 /// Keyword `tag`'s path (`Travel|Goa`) from Lightroom's keyword rows (by `id_local`), each level as the app keeps a
@@ -2998,6 +2834,7 @@ pub(crate) mod tests {
             stacks: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            not_media: Vec::new(),
         }
     }
     /// Every flat `crs:` develop field named in Adobe's public Camera Raw XMP documentation (no
@@ -7032,6 +6869,7 @@ pub(crate) mod tests {
             stacks: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            not_media: Vec::new(),
         };
         let mut s = crate::Session::new().with_fs();
         // a default import preset sets a value the catalog leaves out too
@@ -7117,6 +6955,7 @@ pub(crate) mod tests {
             stacks: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            not_media: Vec::new(),
         };
         let mut s = crate::Session::new().with_fs();
         let r = apply(&mut s, data, false).unwrap();
@@ -7175,6 +7014,7 @@ pub(crate) mod tests {
             stacks: Vec::new(),
             warnings: Vec::new(),
             skipped: Vec::new(),
+            not_media: Vec::new(),
         };
         let mut s = crate::Session::new().with_fs();
         let added = s.add_presets(vec![lcc_develop::Preset {

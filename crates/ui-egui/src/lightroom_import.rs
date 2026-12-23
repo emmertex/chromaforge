@@ -842,6 +842,7 @@ mod tests {
             stacks: Vec::new(),
             warnings: vec!["warning".into()],
             skipped: Vec::new(),
+            not_media: Vec::new(),
         });
         assert_eq!(report["photos"], 0);
         assert_eq!(report["collections"], 0);

@@ -1,8 +1,8 @@
-//! A Lightroom catalog as the source of a run ([`crate::lightroom_stream`]): the photos.
+//! A Lightroom catalog as the source of a run ([`crate::lightroom_stream`]).
 //!
 //! The main test imports the same catalog, into the same library, with both importers: the one that does it in one step
 //! (`lightroom_catalog::apply_prepared`, as it is when originals are read later) and the run. What they may differ in is
-//! written down in [`same_photo`], and nothing else.
+//! written down in [`same_photo`] and, for albums, in [`parity_of`], and nothing else.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -19,6 +19,8 @@ use crate::lightroom_catalog::{
 };
 use crate::lightroom_map::settable_capture_time;
 use crate::lightroom_stream::LightroomStream;
+
+mod albums;
 
 const SOURCE: &str = "/lr/cat.lrcat";
 const NOW: &str = "2026-12-23T10:00:00";
@@ -167,6 +169,7 @@ fn catalog_of(photos: Vec<CatalogPhoto>) -> CatalogImport {
         stacks: vec![],
         warnings: vec![],
         skipped: vec![],
+        not_media: vec![],
     }
 }
 
@@ -190,13 +193,132 @@ fn random_catalog(r: &mut Rng) -> CatalogImport {
             p.image.insert("captureTime".into(), time.clone());
         }
     }
-    if r.yes(50) {
-        data.members = vec![row(json!({"collection": 1, "image": 1})), row(json!({"collection": 1, "image": 3}))];
-    }
+    random_collections(r, &mut data);
     if r.yes(10) {
         data.skipped = vec![SkippedImage { image: 900, reason: SkipReason::MissingFolder }];
     }
     data
+}
+
+const RULES: &[&str] = &[
+    "s = { { criteria = \"rating\", operation = \">=\", value = 3 }, combine = \"intersect\" }",
+    "s = { { criteria = \"collection\", operation = \"any\", value = \"trip best\" }, combine = \"intersect\" }",
+    "s = { { criteria = \"collection\", operation = \"beginsWith\", value = \"b\" }, combine = \"union\" }",
+    "s = { { criteria = \"collection\", operation = \"==\", value = \"nowhere\" }, combine = \"union\" }",
+    "s = { { criteria = \"noSuchRule\", operation = \"==\", value = 1 }, combine = \"union\" }",
+    "s = {",
+];
+
+/// A saved print: a package that names the images 1, 3, 7 and 99, a grid, and layouts that can't be used.
+pub(super) const PRINTS: &[&str] = &[
+    r#"s = { _engineIdentifier = "com.adobe.lightroom.print.engine.package.custom", _pageDimensions_x = 612, _pageDimensions_y = 792,
+        _engineSettings = { ["com.adobe.lightroom.print.engine.package.custom"] = { numLayoutPages = 1, pages = { { cells = {
+            { bounds = AgMutableRect( 0, 0, 200, 200 ), imageID = 1, page = 1 }, { bounds = AgMutableRect( 200, 0, 400, 200 ), imageID = 3, page = 1 },
+            { bounds = AgMutableRect( 0, 200, 200, 400 ), imageID = 7, page = 1 }, { bounds = AgMutableRect( 200, 200, 400, 400 ), imageID = 99, page = 1 },
+        } } } } } }"#,
+    r#"s = { _engineIdentifier = "com.adobe.lightroom.print.engine.grid", _pageDimensions_x = 612, _pageDimensions_y = 792,
+        _engineSettings = { ["com.adobe.lightroom.print.engine.grid"] = { template_cells_h = 2, template_cells_v = 2 } } }"#,
+    "s = { _engineIdentifier = \"no such engine\" }",
+    "s = {",
+];
+
+/// Up to ten collections, each of a kind of its own in every round, in sets and in what is no set, and some stacks.
+fn random_collections(r: &mut Rng, data: &mut CatalogImport) {
+    let kind_of = |id: i64| match id {
+        1 | 2 | 6 => "com.adobe.ag.library.group",
+        3 | 4 => "com.adobe.ag.library.collection",
+        5 | 8 => "com.adobe.ag.library.smart_collection",
+        7 | 10 => "com.adobe.ag.print",
+        _ => "com.adobe.ag.book",
+    };
+    let names = ["Trip", "Best", "best of", "Other", "Ünïcode", ""];
+    for id in 1..=10i64 {
+        if r.yes(30) {
+            continue;
+        }
+        let parent = if r.yes(45) { 0 } else { *r.one(&[id - 1, 1, 2, 99]) };
+        let parent = if parent < id || parent == 99 { parent } else { 0 };
+        let mut c = json!({"id_local": id, "name": r.one(&names), "creationId": kind_of(id), "parent": parent});
+        if r.yes(6) {
+            c["systemOnly"] = json!(1);
+        }
+        data.collections.push(row(c.clone()));
+        if r.yes(8) {
+            // (the same row twice, or another collection with its id)
+            if r.yes(70) {
+                c["name"] = json!("Bis");
+            }
+            data.collections.push(row(c));
+        }
+        let content = match kind_of(id) {
+            "com.adobe.ag.library.smart_collection" => Some(("ag.library.smart_collection", *r.one(RULES))),
+            "com.adobe.ag.print" => Some(("com.adobe.ag.print", *r.one(PRINTS))),
+            _ => None,
+        };
+        if let Some((module, content)) = content.filter(|_| r.yes(90)) {
+            data.collection_content.push(row(json!({"collection": id, "owningModule": module, "content": content})));
+        }
+        if !kind_of(id).ends_with("group") {
+            for _ in 0..r.below(6) {
+                data.members.push(row(json!({"collection": id, "image": 1 + r.below(10), "positionInCollection": r.one(&["a", "b", "c", "~", ""])})));
+            }
+        }
+    }
+    for at in (1..data.collections.len()).rev() {
+        let other = r.below(at + 1);
+        data.collections.swap(at, other);
+    }
+    if r.yes(10) {
+        data.members.push(row(json!({"collection": null, "image": 1})));
+    }
+    for _ in 0..r.below(9) {
+        let stack = if r.yes(5) { json!(null) } else { json!(1 + r.below(3)) };
+        let row_of = json!({"stack": stack, "image": 1 + r.below(10), "position": *r.one(&[1, 2, 3]), "collapsed": r.below(2)});
+        data.stacks.push(row(row_of));
+    }
+}
+
+/// What a user does to some of the albums and stacks.
+fn random_album_edits(r: &mut Rng, s: &mut Session) {
+    let albums: Vec<lcc_catalog::Album> = s.catalog.albums().cloned().collect();
+    let photos: Vec<PhotoId> = s.catalog.photos().map(|p| p.id).collect();
+    for a in albums {
+        let parent = s.catalog.albums().any(|b| b.parent == Some(a.id));
+        let id = a.id;
+        let mut ops = Vec::new();
+        match r.below(14) {
+            0 => ops.push(Op::RenameAlbum { id, name: "Mine".into() }),
+            1 if !parent => ops.push(Op::RemoveAlbum { id }),
+            2 => ops.push(Op::MoveAlbum { id, parent: None }),
+            3 if !a.folder && !a.is_smart() => {
+                let mut photos: Vec<PhotoId> = a.photos.iter().copied().skip(1).collect();
+                photos.reverse();
+                ops.push(Op::SetAlbumPhotos { id, photos });
+            }
+            4 if !a.folder && !a.is_smart() => ops.push(Op::SetAlbumCreation { id, creation: None }),
+            // (one of another kind with its id: a folder, a smart album, a plain one)
+            n @ 5..=7 if !parent => {
+                let mut b = lcc_catalog::Album::new(id, a.name.clone());
+                b.folder = n == 5;
+                b.smart = (n == 6).then(Default::default);
+                ops.extend([Op::RemoveAlbum { id }, Op::AddAlbum { album: b }]);
+            }
+            _ => {}
+        }
+        if !ops.is_empty() {
+            s.commit("Edit", Op::Batch { ops }).unwrap();
+        }
+    }
+    for id in s.catalog.stacks().map(|k| k.id).collect::<Vec<_>>() {
+        if r.yes(30) {
+            s.commit("Edit", Op::RemoveStack { id }).unwrap();
+        }
+    }
+    let free: Vec<PhotoId> = photos.iter().copied().filter(|p| s.catalog.photo(*p).is_some() && s.catalog.stack_of(*p).is_none()).collect();
+    if r.yes(20) && free.len() > 1 {
+        let id = s.catalog.alloc_stack_id();
+        s.commit("Edit", Op::AddStack { stack: lcc_catalog::Stack { id, photos: free[..2].to_vec(), collapsed: true } }).unwrap();
+    }
 }
 
 /// What a user does to some of the photos.
@@ -257,6 +379,7 @@ fn random_edits(r: &mut Rng, s: &mut Session) {
         }
         s.commit("Edit", Op::Batch { ops }).unwrap();
     }
+    random_album_edits(r, s);
     s.persist().unwrap();
 }
 
@@ -301,10 +424,13 @@ fn twin(s: &Session) -> Session {
 
 // ---- the two importers
 
-fn in_one_step(s: &mut Session, data: &CatalogImport, update_existing: bool, index: &mut ImportIndex) {
+/// What the import says of the catalog, but for what it says of an image.
+fn in_one_step(s: &mut Session, data: &CatalogImport, update_existing: bool, index: &mut ImportIndex) -> Vec<String> {
     let undo0 = s.undo.len();
     let context = ApplyPrepared { update_existing, files: Default::default(), index, archive_path: None, missing_sources: &HashSet::new(), undo0 };
-    apply_prepared(s, data.clone(), context).unwrap();
+    let report = apply_prepared(s, data.clone(), context).unwrap().report;
+    let said = report["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string());
+    said.filter(|w| !w.starts_with("image ") && !w.contains("edit time")).collect()
 }
 
 fn streamed(s: &mut Session, data: &CatalogImport, update_existing: bool, index: &ImportIndex, rows: usize) -> Ended {
@@ -338,7 +464,7 @@ fn differences(a: &Value, b: &Value, at: &str, out: &mut Vec<String>) {
     }
 }
 
-fn assert_same(what: &str, run: &Photo, step: &Photo) {
+fn assert_same<T: PartialEq + serde::Serialize>(what: &str, run: &T, step: &T) {
     if run != step {
         let mut out = Vec::new();
         differences(&json!(run), &json!(step), "", &mut out);
@@ -359,6 +485,9 @@ fn same_photo(what: &str, was: &Photo, run: &Photo, step: &Photo, untimed: bool,
     }
     assert_same(what, run, &step);
 }
+
+/// The kinds of lines that are of an image.
+const OF_IMAGES: &[&str] = &["pathRefused", "notMedia", "recordIncomplete", "masterSkipped"];
 
 /// What the catalogs of the seeds held.
 type Seen = BTreeMap<&'static str, usize>;
@@ -393,7 +522,23 @@ fn parity(seeds: std::ops::RangeInclusive<u64>) {
     assert!(failed.is_empty(), "seeds {failed:?} (each has said why)");
     println!("{seen:#?}");
     // (the catalogs hold every case)
-    for what in ["changed", "new", "new copies", "two images", "again, updating", "again, not updating"] {
+    let cases = [
+        "changed",
+        "new",
+        "new copies",
+        "two images",
+        "again, updating",
+        "again, not updating",
+        "albums that gained photos",
+        "smart albums",
+        "smart albums that test albums",
+        "albums in a set",
+        "saved prints",
+        "layouts not added",
+        "stacks",
+        "lines",
+    ];
+    for what in cases {
         assert!(seen.get(what).is_some_and(|n| *n > 0), "{what}: {seen:?}");
     }
 }
@@ -420,7 +565,7 @@ fn parity_of(seed: u64) -> Seen {
         }
         let was = s.catalog.clone();
         let mut t = twin(&s);
-        in_one_step(&mut t, &data, update_existing, &mut index);
+        let mut said = in_one_step(&mut t, &data, update_existing, &mut index);
         let rows = *r.one(&[1usize, 2, 3, 100]);
         let ended = streamed(&mut s, &data, update_existing, &legacy, rows);
         assert_eq!(ended.end, End::Complete, "{what}: {ended:?}");
@@ -461,12 +606,54 @@ fn parity_of(seed: u64) -> Seen {
                         assert!(settable_capture_time(p.captured.as_deref()), "{what}");
                         q.captured = p.captured.clone();
                     }
-                    assert_same(&what, p, &q);
+                    assert_same(&what, &**p, &q);
                     count("new", 1);
                     count("new copies", usize::from(p.copy_of.is_some()));
                 }
             }
         }
+        // the same is said of the collections and stacks (of those that were there the run says less)
+        if was.albums().next().is_none() && was.stacks().next().is_none() {
+            let of_images = |l: &Value| l["reason"].as_str().is_none_or(|r| r.starts_with("image "));
+            let mut lines: Vec<String> = lines(&s, ended.import)
+                .iter()
+                .filter(|l| l["type"] == "exception" && !of_images(l) && !OF_IMAGES.contains(&l["kind"].as_str().unwrap()))
+                .map(|l| l["reason"].as_str().unwrap().to_string())
+                .collect();
+            let catalog = LightroomStream::new(&s, data.clone(), ImportIndex::default()).unwrap().warnings();
+            lines.extend(catalog.into_iter().filter(|w| !w.starts_with("image ")));
+            lines.sort();
+            said.sort();
+            assert_eq!(lines, said, "{what}");
+            count("lines", lines.len());
+        }
+        // the albums: only an album that was there doesn't get the layout of a saved print
+        let albums = |c: &Catalog| c.albums().map(|a| a.id).collect::<Vec<_>>();
+        assert_eq!(albums(&s.catalog), albums(&t.catalog), "{what}");
+        for a in s.catalog.albums() {
+            let mut b = t.catalog.album(a.id).unwrap().clone();
+            match was.album(a.id) {
+                Some(was) => {
+                    if was.creation.is_none() && b.creation.is_some() {
+                        b.creation = None;
+                        count("layouts not added", 1);
+                    }
+                    count("albums there before", 1);
+                    count("albums that gained photos", usize::from(a.photos.len() > was.photos.len()));
+                }
+                None => {
+                    count("albums", 1);
+                    count("smart albums", usize::from(a.is_smart()));
+                    count("smart albums that test albums", usize::from(a.smart.as_ref().is_some_and(|f| !f.albums_tested().is_empty())));
+                    count("albums in a set", usize::from(a.parent.is_some()));
+                    count("saved prints", usize::from(a.creation.is_some()));
+                }
+            }
+            assert_same(&format!("{what}, album {:?} {}", a.id, a.name), a, &b);
+        }
+        let stacks = |c: &Catalog| c.stacks().cloned().collect::<Vec<_>>();
+        assert_eq!(stacks(&s.catalog), stacks(&t.catalog), "{what}");
+        count("stacks", s.catalog.stacks().filter(|k| was.stack(k.id).is_none()).count());
         // again: nothing changes, and only the images that are left out get a row
         let old = s.catalog.clone();
         let again = streamed(&mut s, &data, update_existing, &legacy, rows);
@@ -483,19 +670,23 @@ fn parity_of(seed: u64) -> Seen {
             assert!(wrote.is_empty(), "{what}, again: {wrote:?}");
             count(if update_existing { "again, updating" } else { "again, not updating" }, data.photos.len());
         }
+        assert_eq!(dump(&s.catalog).albums, dump(&old).albums, "{what}, again");
+        assert_eq!(dump(&s.catalog).stacks, dump(&old).stacks, "{what}, again");
+        let wrote = s.catalog.import(again.import).unwrap().chunks.values().map(|c| c.albums.len() + c.stacks.len()).sum::<usize>();
+        assert_eq!(wrote, 0, "{what}, again");
         random_edits(&mut r, &mut s);
     }
     seen
 }
 
 #[test]
-fn a_catalog_imported_by_a_run_and_in_one_step_gives_the_same_photos() {
+fn a_catalog_imported_by_a_run_and_in_one_step_gives_the_same_library() {
     parity(1..=12);
 }
 
 #[test]
 #[ignore = "takes minutes: many more random catalogs"]
-fn many_catalogs_imported_by_a_run_and_in_one_step_give_the_same_photos() {
+fn many_catalogs_imported_by_a_run_and_in_one_step_give_the_same_library() {
     parity(13..=600);
 }
 
@@ -587,13 +778,14 @@ fn an_unchanged_photo_gets_a_row_only_when_something_looks_it_up_and_only_once()
     let (_dir, mut s) = on_disk("rows");
     let mut data = masters(1..=4);
     data.photos.push(plain(5, 2, 1));
-    data.members = vec![row(json!({"collection": 1, "image": 3}))];
+    data.collections = vec![row(json!({"id_local": 1, "name": "A", "creationId": "com.adobe.ag.library.collection"}))];
+    // (1 is in a collection that isn't there, which is as good as in none)
+    data.members = vec![row(json!({"collection": 1, "image": 3})), row(json!({"collection": 2, "image": 1}))];
     data.stacks = vec![row(json!({"stack": 1, "image": 4}))];
     // (the photos are in the library, exactly as the catalog has them, but no import has a row for them)
     let mut index = ImportIndex::default();
     in_one_step(&mut s, &data, false, &mut index);
     s.persist().unwrap();
-    let before = dump(&s.catalog);
     let first = import(&mut s, &data, false).import;
     // 1 is named by nothing. The copy 5 is not in the index that this run was given: it is another photo to it
     assert_eq!(short(&s, first), [(2, true, false, false), (3, true, false, false), (4, true, false, false), (5, true, true, false)]);
@@ -609,6 +801,7 @@ fn an_unchanged_photo_gets_a_row_only_when_something_looks_it_up_and_only_once()
     let (_dir, mut t) = on_disk("rows-index");
     in_one_step(&mut t, &data, false, &mut ImportIndex::default());
     t.persist().unwrap();
+    let before = dump(&t.catalog);
     let ended = streamed(&mut t, &data, false, &index, 100);
     assert_eq!(rows_of(&t, ended.import).iter().filter(|r| r.added).count(), 0);
     assert_eq!(dump(&t.catalog), before);
@@ -764,11 +957,25 @@ fn an_image_that_is_left_out_gets_a_row_and_a_line_and_so_do_its_copies() {
     let ended = import(&mut s, &data, false);
     assert_eq!(s.catalog.len(), 1);
     let out = |id| (id, false, false, true);
-    assert_eq!(short(&s, ended.import), [(1, true, true, false), out(2), out(20), out(21), out(22), out(23), out(24), out(4)]);
+    let left_out = [2, 3, 20, 21, 22, 23, 24, 4, 5];
+    assert_eq!(short(&s, ended.import), [vec![(1, true, true, false)], left_out.map(out).into()].concat());
     let said: Vec<(i64, String)> =
         lines(&s, ended.import).iter().map(|l| (l["sourceId"].as_i64().unwrap(), l["kind"].as_str().unwrap().to_string())).collect();
-    let kinds = ["pathRefused", "recordIncomplete", "recordIncomplete", "recordIncomplete", "recordIncomplete", "masterSkipped", "masterSkipped"];
-    assert_eq!(said, [2, 20, 21, 22, 23, 24, 4].into_iter().zip(kinds.map(String::from)).collect::<Vec<_>>());
+    let kinds = ["pathRefused", "notMedia"].into_iter().chain(["recordIncomplete"; 4]).chain(["masterSkipped"; 3]);
+    assert_eq!(said, left_out.into_iter().zip(kinds.map(String::from)).collect::<Vec<_>>());
+    // (the same where the reader has left them out already)
+    let mut read = data.clone();
+    crate::lightroom_catalog::refuse_non_media(&mut read);
+    assert_eq!(read.photos.len(), 3);
+    let (_dir, mut t) = on_disk("left-out-read");
+    let again = import(&mut t, &read, false);
+    assert_eq!(rows_of(&t, again.import), rows_of(&s, ended.import));
+    // (an image that is there and is named as left out too, as a damaged catalog may have it, is there)
+    let mut both = masters([1]);
+    both.not_media = [true, false].map(|copy| crate::lightroom_catalog::NotMedia { image: 1, identity: "x".into(), path: "x".into(), copy }).into();
+    let (_dir, mut t) = on_disk("left-out-and-there");
+    let ended = import(&mut t, &both, false);
+    assert_eq!((t.catalog.len(), lines(&t, ended.import).iter().filter(|l| l["type"] == "exception").count()), (1, 0));
 }
 
 #[test]
@@ -977,8 +1184,31 @@ fn kinds(tag: &str) -> (lcc_testkit::TempDir, Session, CatalogImport) {
     data.photos.extend([plain(10, 1, 1), plain(11, 4, 1), plain(12, 5, 1), plain(13, 9, 1), plain(14, 1, 2)]);
     data.photos[4].original = Original::Refused("it is on another computer".into());
     data.photos[5].xmp = "<broken".into();
-    // (the photos 7, 8 and 9 and the copy 13 as the catalog has them, from an import before)
+    // Set (1) with Trip (2), which is there with one of its photos, a smart collection (3) that tests it and a print (4);
+    // a collection of only new photos (5), a smart collection without rules (6); three stacks, one of a single photo.
+    let kinds = ["group", "collection", "smart_collection"].map(|k| format!("com.adobe.ag.library.{k}"));
+    for (id, name, kind, parent) in [
+        (1, "Set", &*kinds[0], 0),
+        (2, "Trip", &*kinds[1], 1),
+        (3, "Best", &*kinds[2], 1),
+        (4, "Print", "com.adobe.ag.print", 1),
+        (5, "New", &*kinds[1], 0),
+        (6, "Lost", &*kinds[2], 0),
+    ] {
+        data.collections.push(row(json!({"id_local": id, "name": name, "creationId": kind, "parent": parent})));
+    }
+    data.collection_content.push(row(json!({"collection": 3, "owningModule": "ag.library.smart_collection", "content": RULES[1]})));
+    data.collection_content.push(row(json!({"collection": 4, "owningModule": "com.adobe.ag.print", "content": PRINTS[0]})));
+    for (at, (id, image)) in [(2, 7), (2, 1), (2, 10), (2, 3), (4, 3), (4, 1), (5, 1), (5, 2), (5, 5), (6, 8)].into_iter().enumerate() {
+        data.members.push(row(json!({"collection": id, "image": image, "positionInCollection": format!("{at:02}")})));
+    }
+    for (stack, image, position) in [(1, 1, 1), (1, 10, 2), (2, 5, 1), (2, 6, 2), (3, 7, 2), (3, 8, 1)] {
+        data.stacks.push(row(json!({"stack": stack, "image": image, "position": position, "collapsed": 1})));
+    }
+    // (the photos 7, 8 and 9 and the copy 13 as the catalog has them, and the album Trip, from an import before)
     let mut some = data.clone();
+    some.collections.retain(|c| c["id_local"] == json!(2));
+    some.stacks.clear();
     some.photos.retain(|p| [7, 8, 9, 13].contains(&p.source_id));
     in_one_step(&mut s, &some, true, &mut ImportIndex::default());
     // (and two that are the user's, one of them edited)
@@ -991,6 +1221,14 @@ fn kinds(tag: &str) -> (lcc_testkit::TempDir, Session, CatalogImport) {
     (dir, s, data)
 }
 
+/// The source for the catalog of [`kinds`]: its album Trip is known by the index.
+fn source_of_kinds(s: &Session, data: &CatalogImport) -> LightroomStream {
+    let trip = s.catalog.albums().filter(|a| a.name == "Trip").map(|a| a.id.0).min().expect("the album");
+    let mut index = ImportIndex::default();
+    index.collections.insert(crate::lightroom_catalog::collection_key(SOURCE, 2), trip);
+    LightroomStream::new(s, data.clone(), index).unwrap()
+}
+
 /// Continue (or begin) the import of `data` and finish it, in chunks of two images.
 fn on_to_the_end(s: &mut Session, data: &CatalogImport) -> Ended {
     s.clock = Box::new(|| NOW.into());
@@ -1000,7 +1238,7 @@ fn on_to_the_end(s: &mut Session, data: &CatalogImport) -> Ended {
         None => s.begin_import(begin_source(true), RunOptions::default()).expect("an import begins"),
     };
     run.set_chunk_rows(2);
-    let mut source = source(s, data);
+    let mut source = source_of_kinds(s, data);
     finish(s, &mut run, &mut source)
 }
 
@@ -1021,7 +1259,8 @@ fn is_complete(s: &Session) -> bool {
 
 fn sweep(sweep: Sweep) {
     let (want, want_rows, all) = undisturbed();
-    for (point, nth, action) in faults(&all, sweep) {
+    // (every day only the plain failure: what a panic and a full drive do is the run's, and its own tests')
+    for (point, nth, action) in faults(&all, sweep).into_iter().filter(|(_, _, a)| sweep == Sweep::Every || *a == Action::Fail) {
         let what = format!("{point}#{nth} {action:?}");
         let (dir, mut s, data) = kinds("fault");
         fault::arm_point(point, nth, action);

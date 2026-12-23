@@ -114,6 +114,7 @@ pub mod legacy;
 pub mod lens_download;
 pub mod lens_profiles;
 pub mod library;
+mod lightroom_albums;
 mod lightroom_archive;
 pub mod lightroom_catalog;
 pub mod lightroom_folder;
@@ -125,7 +126,7 @@ pub mod lightroom_publish;
 mod lightroom_smart;
 mod lightroom_sqlite;
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(test), expect(dead_code, reason = "the import command calls it once the streamed import has albums and a command"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "the import command calls it once the streamed import has a command"))]
 mod lightroom_stream;
 pub mod linear_dng;
 pub mod link;

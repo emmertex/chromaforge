@@ -24,20 +24,25 @@
 //! **One library photo, one image in an ask.** Two images can be the same photo of the library (one path, twice in the
 //! catalog, added here before). As in an import in one step the later one goes on top of what the earlier one left, so the
 //! ask ends before it and it is mapped from the record as it is then.
+//!
+//! The collections and stacks: [`albums`].
+
+mod albums;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::path::Path;
 use std::sync::Arc;
 
-use lcc_catalog::imports::{ChunkNo, ChunkRows, Cursor, ExceptionKind, ExceptionLine, FailKind, ImportId, PhotoRow};
+use lcc_catalog::imports::{AlbumRow, ChunkNo, ChunkRows, Cursor, ExceptionKind, ExceptionLine, FailKind, ImportId, PhotoRow};
 use lcc_catalog::record::{is_unchanged, updated};
-use lcc_catalog::{Catalog, Photo, PhotoId};
+use lcc_catalog::{AlbumId, Catalog, Photo, PhotoId, StackId};
 use rayon::prelude::*;
 
 use crate::import::{ImportDefaults, NewPhotoLook};
 use crate::import_run::{Ask, Count, Planned, Planner, Record, Supply, Unit, UnitSource};
-use crate::lightroom_catalog::{CatalogImport, CatalogPhoto, ImportIndex, Original, SkipReason, identity, image_of, key, number, source_path};
+use crate::lightroom_albums::{Collections, Stacks, stacks_of, unkeyed_members_line, unkeyed_stacks_line};
+use crate::lightroom_catalog::{CatalogImport, CatalogPhoto, ImportIndex, Original, SkipReason, identity, key, number, source_path};
 use crate::lightroom_map::{CaptureOneTally, MapContext, MapNote, Mapped, StartFrom, keep_unsettable_capture_time, map_photo, start_photo};
 
 /// The program's name in the lines of the report.
@@ -111,8 +116,11 @@ pub(crate) struct LightroomStream {
     /// By the image's id, which is the order they are taken in.
     masters: BTreeMap<i64, Image>,
     copies: BTreeMap<i64, Image>,
-    /// The images that something looks up by id: masters with copies, members of collections and of stacks.
+    /// The images that something looks up by id: masters with copies, members of collections and of stacks, the cells of
+    /// saved prints.
     named: HashSet<i64>,
+    book: Collections,
+    stacks: Stacks,
     /// What an import in one step kept of the photos it brought in.
     index: ImportIndex,
     look: Look,
@@ -143,6 +151,15 @@ impl LightroomStream {
             };
             masters.insert(skipped.image, Image::LeftOut(left_out));
         }
+        for n in &data.not_media {
+            let (kind, reason) = if n.copy {
+                (ExceptionKind::MasterSkipped, "its original was not imported")
+            } else {
+                (ExceptionKind::NotMedia, "its file is not of a type the app reads")
+            };
+            let left_out = LeftOut { identity: n.identity.clone(), name: file_name(&n.path), kind, reason: reason.into() };
+            if n.copy { &mut copies } else { &mut masters }.insert(n.image, Image::LeftOut(left_out));
+        }
         // (a path that must not be looked at must not become a record the app would look at later; its copies go with it)
         let refused: HashSet<i64> = data.photos.iter().filter(|p| matches!(p.original, Original::Refused(_))).map(|p| p.source_id).collect();
         for (at, src) in data.photos.iter().enumerate() {
@@ -156,30 +173,52 @@ impl LightroomStream {
             };
             // (an image that is there is not one that was skipped, whatever a damaged catalog says)
             masters.remove(&src.source_id);
+            copies.remove(&src.source_id);
             if master == 0 {
                 masters.insert(src.source_id, image)
             } else {
                 copies.insert(src.source_id, image)
             };
         }
+        let (book, stacks) = (Collections::of(&data), stacks_of(&data));
+        // (all that is needed of them is in those two; a catalog can have millions)
+        for rows in [&mut data.collections, &mut data.members, &mut data.collection_content, &mut data.stacks] {
+            *rows = Vec::new();
+        }
         let named = data
             .photos
             .iter()
             .map(|p| number(&p.image, "masterImage"))
             .filter(|id| *id != 0)
-            .chain(data.members.iter().chain(&data.stacks).filter_map(image_of))
+            .chain(book.list.iter().flat_map(|c| c.images.iter().copied().chain(c.print_images())))
+            .chain(stacks.by_id.values().flatten().map(|m| m.image))
             .collect();
-        Ok(LightroomStream { masters, copies, named, index, look: Look::of(s), now: (s.clock)(), lookups: None, data })
+        Ok(LightroomStream { masters, copies, named, book, stacks, index, look: Look::of(s), now: (s.clock)(), lookups: None, data })
+    }
+
+    /// What is wrong with the catalog as a whole, for the result of the import: what the reader found, and records that name
+    /// no collection and no stack. (What is wrong with one photo, collection or stack is a line of the exceptions file.)
+    pub fn warnings(&self) -> Vec<String> {
+        let imported = |id: &&i64| [&self.masters, &self.copies].iter().any(|m| matches!(m.get(id), Some(Image::Photo(_))));
+        let stacks = self.stacks.unkeyed.iter().filter(imported).count();
+        self.data.warnings.iter().cloned().chain(unkeyed_members_line(self.book.unkeyed_members)).chain(unkeyed_stacks_line(stacks)).collect()
+    }
+
+    /// The lookups for the import of `ask`, with the library as it is now.
+    fn lookups(&mut self, ask: &Ask<'_>, ids: &Planner<'_>) {
+        let lookups = match &mut self.lookups {
+            Some(l) if l.import == ask.import => l,
+            other => other.insert(Lookups::new(ids.catalog(), ask.import, &self.data.source)),
+        };
+        lookups.catch_up(ids.catalog());
     }
 
     /// The units of the photo phase `copies` (or of the masters) after the image `after`.
     fn photos(&mut self, ask: &Ask<'_>, ids: &mut Planner<'_>, copies: bool, after: Option<i64>) -> Supply {
-        let Self { data, masters, copies: copies_of, named, index, look, now, lookups } = self;
-        let lookups = match lookups {
-            Some(l) if l.import == ask.import => l,
-            _ => lookups.insert(Lookups::new(ids.catalog(), ask.import, &data.source)),
+        self.lookups(ask, ids);
+        let Self { data, masters, copies: copies_of, named, index, look, now, lookups: Some(lookups), .. } = self else {
+            return Supply::Failed(FailKind::Internal);
         };
-        lookups.catch_up(ids.catalog());
         let cursor_at = |after| if copies { Cursor::Copies { after } } else { Cursor::Masters { after } };
         let images = if copies { &*copies_of } else { &*masters };
         let mut left = images.range((after.map_or(Bound::Unbounded, Bound::Excluded), Bound::Unbounded)).peekable();
@@ -230,10 +269,8 @@ impl UnitSource for LightroomStream {
         match ask.cursor {
             Cursor::Masters { after } => self.photos(ask, ids, false, after),
             Cursor::Copies { after } => self.photos(ask, ids, true, after),
-            // (albums and stacks are not made yet)
-            Cursor::Albums { .. } | Cursor::Stacks { .. } => {
-                Supply::Ready(Planned { units: Vec::new(), cursor: ask.cursor, done: true, exempt: false })
-            }
+            Cursor::Albums { after } => self.albums(ask, ids, after),
+            Cursor::Stacks { after } => self.stacks(ask, ids, after),
             _ => Supply::Failed(FailKind::Internal),
         }
     }
@@ -241,7 +278,11 @@ impl UnitSource for LightroomStream {
 
 /// How an image is named to the reader: its file.
 fn name_of(src: &CatalogPhoto) -> String {
-    Path::new(&src.path).file_name().map_or_else(|| src.path.clone(), |n| n.to_string_lossy().into_owned())
+    file_name(&src.path)
+}
+
+fn file_name(path: &str) -> String {
+    Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 impl LeftOut {
@@ -435,6 +476,12 @@ struct Lookups {
     mine: HashMap<i64, Option<PhotoId>>,
     /// The photos this import added.
     added: HashSet<PhotoId>,
+    /// By the collection's id: the album in the newest row of an earlier import of this catalog that names one.
+    earlier_albums: HashMap<i64, AlbumId>,
+    /// By the collection's id: this import's own rows.
+    my_albums: HashMap<i64, AlbumRow>,
+    /// The stacks this import added.
+    my_stacks: HashSet<StackId>,
     /// The next chunk of this import to read.
     next_chunk: ChunkNo,
     /// The library's originals by path, without those this import added.
@@ -448,6 +495,7 @@ impl Lookups {
         let source = key(source);
         let mut by_identity = HashMap::new();
         let mut earlier = HashMap::new();
+        let mut earlier_albums = HashMap::new();
         let mut others: Vec<_> = cat.imports().iter().filter(|(id, _)| **id != import).map(|(_, rec)| rec).collect();
         // (oldest first: the newest row stays)
         others.sort_by_key(|rec| rec.header.ordinal);
@@ -462,6 +510,9 @@ impl Lookups {
                         earlier.insert(row.source_id, RowAt { rows: rows.clone(), at });
                     }
                 }
+                if same_source {
+                    earlier_albums.extend(rows.albums.iter().filter_map(|row| Some((row.source_id, row.album?))));
+                }
             }
         }
         Lookups {
@@ -470,6 +521,9 @@ impl Lookups {
             earlier,
             mine: HashMap::new(),
             added: HashSet::new(),
+            earlier_albums,
+            my_albums: HashMap::new(),
+            my_stacks: HashSet::new(),
             next_chunk: 0,
             by_path: HashMap::new(),
             next_photo: PhotoId(0),
@@ -486,6 +540,8 @@ impl Lookups {
                         self.added.insert(photo);
                     }
                 }
+                self.my_albums.extend(rows.albums.iter().map(|row| (row.source_id, row.clone())));
+                self.my_stacks.extend(rows.stacks.iter().filter(|row| row.added).filter_map(|row| row.stack));
                 self.next_chunk = no.saturating_add(1);
             }
         }
