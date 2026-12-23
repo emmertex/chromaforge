@@ -1205,6 +1205,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// CLIP trusts a runner only through `accel::agree`, the ml crate's one GPU-versus-CPU gate: the same inputs give the
+    /// same verdicts from `check_accel` as from `agree`, including a non-finite value on either side.
+    #[test]
+    fn a_runner_is_trusted_only_through_the_shared_gate() {
+        struct Fixed;
+        impl Accelerator for Fixed {
+            fn device(&self) -> String {
+                "fixed".into()
+            }
+        }
+        let factory: AccelFactory = Arc::new(|_: &TowerWeights| Ok(Arc::new(Fixed) as Arc<dyn Accelerator>));
+        let weights = TowerWeights::Blocks { hidden: 0, intermediate: 0, heads: 0, causal: false, eps: 1e-5, blocks: Vec::new() };
+        let tol = crate::accel::AGREEMENT_TOLERANCE;
+        let just_over = f32::from_bits(tol.to_bits() + 1);
+        let cases: [(Vec<f32>, Vec<f32>); 8] = [
+            (vec![0.0, 1.0], vec![0.0, 1.0]),
+            (vec![tol], vec![0.0]),
+            (vec![just_over], vec![0.0]),
+            (vec![f32::NAN], vec![0.0]),
+            (vec![f32::INFINITY], vec![f32::INFINITY]),
+            (vec![0.0], vec![f32::NAN]),
+            (vec![0.0, 0.0], vec![0.0]),
+            (vec![], vec![]),
+        ];
+        for (gpu, cpu) in cases {
+            let (g, c) = (gpu.clone(), cpu.clone());
+            let verdict = check_accel(&factory, &weights, move |_| Ok(g), move || Ok(c));
+            assert_eq!(verdict.is_ok(), agree(&gpu, &cpu).is_ok(), "gpu {gpu:?} cpu {cpu:?}");
+        }
+        // A runner the factory cannot make, or one that errors, is not trusted either.
+        let failing: AccelFactory = Arc::new(|_: &TowerWeights| Err("no device".into()));
+        assert!(check_accel(&failing, &weights, |_| Ok(vec![0.0]), || Ok(vec![0.0])).is_err());
+        assert!(check_accel(&factory, &weights, |_| Err("kernel failed".into()), || Ok(vec![0.0])).is_err());
+    }
+
     /// A GPU that gives NaN for a photo (after passing its check on the test input) hands the photo to the CPU: the
     /// error is the device's, not the photo's, so the queue retries it there instead of failing it.
     #[test]
