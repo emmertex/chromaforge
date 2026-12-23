@@ -292,7 +292,7 @@ fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, labelled: bool) -
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(Rect::from_min_max(
-                // as far left as the overlay switches may go (they keep the rest of the footer its room: `keys_that_fit`)
+                // as far left as the icon switches may go (they keep the rest of the footer its room: `keys_that_fit`)
                 full.left_top(),
                 full.right_bottom(),
             ))
@@ -311,58 +311,8 @@ fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, labelled: bool) -
         child.painter().rect_filled(sep, 0.0, t.button_border);
         child.add_space(10.0);
     }
-    if applies(app, Switch::AutoAdvance)
-        && command_button(
-            app,
-            &mut child,
-            "autoAdvance",
-            Icon::ChevronRight,
-            vec2(30.0, 30.0),
-            app.ui.auto_advance,
-            "Auto Advance after rating or flagging",
-            "view.autoAdvance",
-        )
-        .clicked()
-    {
-        app.run_reported(ui.ctx(), "view.autoAdvance", json!({}));
-    }
     if applies(app, Switch::FilmSize) {
         survey_film_slider(app, &mut child, &t);
-    } else if [Switch::BeforeAfter, Switch::FaceBoxes, Switch::Filmstrip, Switch::Zoom].into_iter().any(|s| applies(app, s)) {
-        if applies(app, Switch::BeforeAfter)
-            && command_button(
-                app,
-                &mut child,
-                "beforeAfter",
-                Icon::BeforeAfter,
-                vec2(30.0, 30.0),
-                app.ui.before_after.is_layout(),
-                "Before/After",
-                "view.beforeAfter",
-            )
-            .clicked()
-        {
-            app.run_reported(ui.ctx(), "view.beforeAfter", json!({}));
-        }
-        if applies(app, Switch::FaceBoxes)
-            && command_button(app, &mut child, "faceBoxes", Icon::FaceBox, vec2(30.0, 30.0), app.ui.face_boxes, "Face boxes", "view.faceBoxes")
-                .clicked()
-        {
-            app.run_reported(ui.ctx(), "view.faceBoxes", json!({}));
-        }
-        if applies(app, Switch::Filmstrip)
-            && command_button(app, &mut child, "filmstrip", Icon::Filmstrip, vec2(30.0, 30.0), app.ui.filmstrip, "Filmstrip", "panel.bottom")
-                .clicked()
-        {
-            app.run_reported(ui.ctx(), "panel.bottom", json!({}));
-        }
-        child.add_space(10.0);
-        // in a narrow window the control moves into the overflow menu (`zoom_control::overflow_menu`)
-        if applies(app, Switch::Zoom) && !narrow_zoom(full) {
-            let size = 13.0;
-            let (area, _) = child.allocate_exact_size(vec2(crate::panels::zoom_control::width(app, &child, size), 26.0), egui::Sense::hover());
-            crate::panels::zoom_control::show(app, &mut child, "zoom", area, size);
-        }
     } else if applies(app, Switch::ThumbSize) {
         thumb_slider(app, &mut child, &t);
         if library_grid(app) && full.width() >= 760.0 {
@@ -380,25 +330,37 @@ fn right_side(app: &mut LccApp, ui: &mut egui::Ui, full: Rect, labelled: bool) -
             }
         }
     }
-    overlay_switches(app, &mut child);
+    // the zoom control is left of every switch; in a narrow window it moves into the overflow menu
+    // (`zoom_control::overflow_menu`)
+    let zoom_shown = applies(app, Switch::Zoom) && !narrow_zoom(full);
+    let zoom_size = 13.0;
+    let zoom_w = if zoom_shown { crate::panels::zoom_control::width(app, &child, zoom_size) + 10.0 } else { 0.0 };
+    switch_bag(app, &mut child, zoom_w);
+    if zoom_shown {
+        child.add_space(10.0);
+        let (area, _) = child.allocate_exact_size(vec2(zoom_w - 10.0, 26.0), egui::Sense::hover());
+        crate::panels::zoom_control::show(app, &mut child, "zoom", area, zoom_size);
+    }
     (if child.min_rect().width() > 0.0 { child.min_rect().left() } else { full.right() }, label_drawn)
 }
 
-/// The overlay switches the table lists here (Info Overlay, Show changes, Eye Focus Strip, Clipping, Focus Point), left of
-/// the other switches; the ones the window has no room for are in a menu at their left end.
-fn overlay_switches(app: &mut LccApp, child: &mut egui::Ui) {
-    let overlays = footer_table::overlays(app);
+/// The icon switches the table lists here, as one run (the overlays, then the photo-view switches, in the table's order),
+/// left of the sliders. The ones the window has no room for are in a menu at their left end, the leftmost first. `zoom_w`
+/// is the room the zoom control, drawn left of the run, will take.
+fn switch_bag(app: &mut LccApp, child: &mut egui::Ui, zoom_w: f32) {
+    let bag = footer_table::bag(app);
     // the left end (the views, and in the grids sort and painter) and the middle (the pill, and Copy Edit Settings in Develop)
     // keep the room they have now: the footer is unchanged where it has no room to spare, and the switches that don't fit
     // go into the menu
-    let reserve = 12.0 + if library_grid(app) { 520.0 } else { 270.0 } + centre_full_width(app, child) + 12.0 + 10.0;
-    let Some(shown) = footer_table::keys_that_fit(child.available_width(), reserve, 30.0, child.spacing().item_spacing.x, overlays.len()) else {
+    let reserve = 12.0 + if library_grid(app) { 520.0 } else { 270.0 } + centre_full_width(app, child) + 12.0 + 10.0 + zoom_w;
+    let Some(shown) = footer_table::keys_shown(&bag, child.available_width(), reserve, 30.0, child.spacing().item_spacing.x) else {
         return;
     };
     child.add_space(10.0);
     let blink = footer_table::eye_blink(app, child.ctx());
     let accent = crate::theme::Tokens::get(child.ctx()).accent;
-    let (now, rest) = overlays.split_at(shown);
+    // the last ones stay, the first go into the menu
+    let (rest, now) = bag.split_at(bag.len().saturating_sub(shown));
     // right to left, so the first of the table reads leftmost
     for d in now.iter().rev() {
         let tip = d.tooltip(child, app);

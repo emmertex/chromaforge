@@ -68,35 +68,39 @@ fn switches_of(ids: &[String]) -> Vec<&'static str> {
 /// The switches this change added; the pin below is of the ones the footer had before.
 const OVERLAYS: [&str; 5] = ["infoOverlay", "showChanges", "eyeFocus", "clipping", "focusPoint"];
 
+/// The switches in each footer, left to right (the five overlay switches left out: the table test pins which of them show). The
+/// zoom control is leftmost, then the icon switches in the table's order, then the slider, then Auto Sync. (This order was made
+/// on purpose: before, the photo-view switches sat right of the zoom control, apart from the overlays, and in Survey Auto
+/// Advance sat right of the film slider.)
 /// (new look, module, view, switches). In Develop with its sliders panel open (the default for Detail and Reference)
 /// the panel carries the Auto Sync switch, so the footer has none there.
 const TODAY: &[(bool, &str, &str, &[&str])] = &[
     (false, "library", "photoGrid", &["thumbSize"]),
     (false, "library", "squareGrid", &["thumbSize"]),
-    (false, "library", "detail", &["zoom", "filmstrip", "faceBoxes", "beforeAfter"]),
+    (false, "library", "detail", &["zoom", "faceBoxes", "filmstrip", "beforeAfter"]),
     (false, "library", "compare", &["zoom", "filmstrip", "beforeAfter", "autoAdvance"]),
-    (false, "library", "survey", &["filmSize", "autoAdvance"]),
+    (false, "library", "survey", &["autoAdvance", "filmSize"]),
     (false, "library", "reference", &["thumbSize"]),
     (false, "library", "people", &["thumbSize"]),
     (false, "develop", "photoGrid", &["thumbSize"]),
     (false, "develop", "squareGrid", &["thumbSize"]),
-    (false, "develop", "detail", &["zoom", "filmstrip", "faceBoxes", "beforeAfter"]),
+    (false, "develop", "detail", &["zoom", "faceBoxes", "filmstrip", "beforeAfter"]),
     (false, "develop", "compare", &["zoom", "filmstrip", "beforeAfter", "autoAdvance"]),
-    (false, "develop", "survey", &["filmSize", "autoAdvance"]),
+    (false, "develop", "survey", &["autoAdvance", "filmSize"]),
     (false, "develop", "reference", &["thumbSize"]),
     (false, "develop", "people", &["thumbSize"]),
     (true, "library", "photoGrid", &["thumbSize", "autoSync"]),
     (true, "library", "squareGrid", &["thumbSize", "autoSync"]),
-    (true, "library", "detail", &["zoom", "filmstrip", "faceBoxes", "beforeAfter", "autoSync"]),
+    (true, "library", "detail", &["zoom", "faceBoxes", "filmstrip", "beforeAfter", "autoSync"]),
     (true, "library", "compare", &["zoom", "filmstrip", "beforeAfter", "autoAdvance", "autoSync"]),
-    (true, "library", "survey", &["filmSize", "autoAdvance", "autoSync"]),
+    (true, "library", "survey", &["autoAdvance", "filmSize", "autoSync"]),
     (true, "library", "reference", &["thumbSize", "autoSync"]),
     (true, "library", "people", &["thumbSize", "autoSync"]),
     (true, "develop", "photoGrid", &["thumbSize", "autoSync"]),
     (true, "develop", "squareGrid", &["thumbSize", "autoSync"]),
-    (true, "develop", "detail", &["zoom", "filmstrip", "faceBoxes", "beforeAfter"]),
+    (true, "develop", "detail", &["zoom", "faceBoxes", "filmstrip", "beforeAfter"]),
     (true, "develop", "compare", &["zoom", "filmstrip", "beforeAfter", "autoAdvance", "autoSync"]),
-    (true, "develop", "survey", &["filmSize", "autoAdvance", "autoSync"]),
+    (true, "develop", "survey", &["autoAdvance", "filmSize", "autoSync"]),
     (true, "develop", "reference", &["thumbSize"]),
     (true, "develop", "people", &["thumbSize", "autoSync"]),
 ];
@@ -168,14 +172,17 @@ fn the_footer_shows_exactly_the_switches_the_table_lists() {
 /// A tap (press and release in one frame, as a finger gives) on each overlay switch runs its command: the state it shows
 /// changes, in both layouts, and the switch stays on the footer. Show changes and the others are the menu items' commands.
 #[test]
-fn each_overlay_switch_on_the_footer_takes_a_tap_and_changes_what_it_shows() {
+fn each_icon_switch_on_the_footer_takes_a_tap_and_changes_what_it_shows() {
     type State = fn(&LccApp) -> String;
-    let cases: [(&str, State); 5] = [
+    let cases: [(&str, State); 8] = [
         ("icon:infoOverlay", |a| format!("{:?}", a.ui.info_overlay)),
         ("icon:showChanges", |a| crate::shortcuts::overlay_reports_changes(a).to_string()),
         ("icon:eyeFocus", |a| a.eye_focus_on().to_string()),
         ("icon:clipping", |a| a.ui.show_clipping.to_string()),
         ("icon:focusPoint", |a| a.ui.settings.focus_point.to_string()),
+        ("icon:faceBoxes", |a| a.ui.face_boxes.to_string()),
+        ("icon:filmstrip", |a| a.ui.filmstrip.to_string()),
+        ("icon:beforeAfter", |a| a.ui.before_after.is_layout().to_string()),
     ];
     for (compact, module) in [(false, "library"), (true, "library"), (false, "develop"), (true, "develop")] {
         let mut h = open(compact, module, "detail");
@@ -265,5 +272,60 @@ fn the_docked_layouts_footer_shows_the_same_switches_as_the_fixed_layouts() {
             assert!(h.app.ui.docking.is_some(), "the docking workspace is on");
             assert_eq!(switches_anywhere(&h), fixed, "docked, compact {compact}, {module} {view}");
         }
+    }
+}
+
+#[test]
+fn the_zoom_control_is_left_of_all_the_icon_switches_and_the_menu_takes_the_leftmost_of_them_first() {
+    let order = ["infoOverlay", "showChanges", "eyeFocus", "clipping", "focusPoint", "faceBoxes", "filmstrip", "beforeAfter"];
+    for compact in [false, true] {
+        let mut menu_seen = false;
+        let mut width = 2200.0;
+        while width >= 700.0 {
+            let h = open_sized(compact, "library", "detail", [width, 1000.0]);
+            let panel = egui::containers::panel::PanelState::load(&h.view.ctx, egui::Id::new("bottom_bar")).map(|p| p.outer_rect);
+            let in_panel = |r: &egui::Rect| panel.is_none_or(|p| p.contains_rect(*r));
+            let left_of = |id: &str| h.app.widgets.iter().find(|(w, r)| w == id && in_panel(r)).map(|(_, r)| r.left());
+            let zoom = h
+                .app
+                .widgets
+                .iter()
+                .filter(|(w, r)| (w == "dropdown:zoom" || w.starts_with("zoom:")) && in_panel(r))
+                .map(|(_, r)| r.left())
+                .fold(None, |m: Option<f32>, x| Some(m.map_or(x, |m| m.min(x))));
+            let kept: Vec<(&str, f32)> = order.iter().filter_map(|n| left_of(&format!("icon:{n}")).map(|x| (*n, x))).collect();
+            let more = left_of("icon:moreSwitches");
+            let cell = format!("compact {compact}, width {width}");
+            // what stays is the tail of the table's order, left to right
+            let names: Vec<&str> = kept.iter().map(|k| k.0).collect();
+            assert_eq!(names, order[order.len() - names.len()..], "{cell}: the switches that stay are the last ones, in order");
+            assert!(kept.windows(2).all(|w| w[0].1 < w[1].1), "{cell}: left to right {kept:?}");
+            assert!(zoom.is_some(), "{cell}: the zoom control is drawn");
+            if let (Some(z), Some((_, first))) = (zoom, kept.first()) {
+                assert!(z < *first, "{cell}: the zoom control {z} is left of the switches {first}");
+            }
+            if let (Some(m), Some((_, first))) = (more, kept.first()) {
+                assert!(m < *first, "{cell}: the menu is left of the switches that stay");
+            }
+            if let (Some(z), Some(m)) = (zoom, more) {
+                assert!(z < m, "{cell}: the zoom control is left of the menu");
+            }
+            assert!(more.is_some() || kept.len() == order.len(), "{cell}: a switch that is not drawn is in the menu");
+            menu_seen |= more.is_some();
+            width -= 100.0;
+        }
+        assert!(menu_seen, "the sweep reached a window too narrow for every switch (compact {compact})");
+    }
+}
+
+#[test]
+fn auto_advance_takes_a_tap_in_compare_in_both_layouts() {
+    for compact in [false, true] {
+        let mut h = open(compact, "library", "compare");
+        let before = h.app.ui.auto_advance;
+        let r = h.request("ui.clickWidget", json!({"id": "icon:autoAdvance"}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+        assert_ne!(h.app.ui.auto_advance, before, "a tap on Auto Advance changes it (compact {compact})");
     }
 }

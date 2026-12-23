@@ -75,7 +75,8 @@ const fn entry(switch: Switch, group: &'static str, label: &'static str, command
 }
 
 pub(crate) const TABLE: &[Entry] = &[
-    // the overlays, in the order the footer draws them after the other switches: the single-photo view draws them
+    // the icon switches, in the order the footers draw them (one run, left to right; the zoom control is left of it): the
+    // overlays first, the single-photo view draws them
     // (`panels/detail.rs`), and Compare draws the focus point too (`panels/compare.rs`); Survey draws none
     entry(Switch::InfoOverlay, "info", "Info Overlay", "view.infoOverlay", PHOTO, Views::Only(&[Detail])),
     // the on-screen overlay that reports a key's change is drawn over every module
@@ -123,11 +124,21 @@ pub(crate) fn applies(app: &LccApp, switch: Switch) -> bool {
     switches_at(app.ui.module, app.ui.view, new_look).any(|e| e.switch == switch)
 }
 
-/// The switches this footer draws as a row of view switches beside the zoom controls (the others have their own
-/// drawing), in the order they are drawn.
-const OVERLAYS: [Switch; 5] = [Switch::InfoOverlay, Switch::ShowChanges, Switch::EyeFocusStrip, Switch::Clipping, Switch::FocusPoint];
+/// The icon switches the footers draw as one run, in this order (the table's): the overlays, then the photo-view switches.
+/// The zoom control and the sliders are not in it; they have their own places.
+const BAG: [Switch; 9] = [
+    Switch::InfoOverlay,
+    Switch::ShowChanges,
+    Switch::EyeFocusStrip,
+    Switch::Clipping,
+    Switch::FocusPoint,
+    Switch::FaceBoxes,
+    Switch::Filmstrip,
+    Switch::BeforeAfter,
+    Switch::AutoAdvance,
+];
 
-/// One overlay switch as the footer draws it now.
+/// One icon switch as the footer draws it now.
 #[derive(Clone, Debug)]
 pub(crate) struct Drawn {
     /// The widget id after `icon:`.
@@ -138,13 +149,14 @@ pub(crate) struct Drawn {
     pub on: bool,
     /// The state in words for the switches that have more than on and off (Info Overlay: Off, Info 1, Info 2).
     pub value: Option<&'static str>,
+    /// A longer name for the tooltip, where the label is short.
+    pub tip_name: Option<&'static str>,
 }
 
-/// The overlay switches that apply in what `app` shows now, with their state.
-pub(crate) fn overlays(app: &LccApp) -> Vec<Drawn> {
+/// The icon switches that apply in what `app` shows now, with their state, in the order they read left to right.
+pub(crate) fn bag(app: &LccApp) -> Vec<Drawn> {
     use crate::state::InfoOverlay as I;
-    OVERLAYS
-        .into_iter()
+    BAG.into_iter()
         .filter(|s| applies(app, *s))
         .filter_map(|switch| {
             let e = TABLE.iter().find(|e| e.switch == switch)?;
@@ -161,9 +173,16 @@ pub(crate) fn overlays(app: &LccApp) -> Vec<Drawn> {
                 Switch::EyeFocusStrip => ("eyeFocus", Icon::Eye, app.eye_focus_on(), None),
                 Switch::Clipping => ("clipping", Icon::Clipping, app.ui.show_clipping, None),
                 Switch::FocusPoint => ("focusPoint", Icon::Target, app.ui.settings.focus_point, None),
+                Switch::FaceBoxes => ("faceBoxes", Icon::FaceBox, app.ui.face_boxes, None),
+                Switch::Filmstrip => ("filmstrip", Icon::Filmstrip, app.ui.filmstrip, None),
+                Switch::BeforeAfter => ("beforeAfter", Icon::BeforeAfter, app.ui.before_after.is_layout(), None),
+                Switch::AutoAdvance => ("autoAdvance", Icon::ChevronRight, app.ui.auto_advance, None),
                 _ => return None,
             };
-            Some(Drawn { id, icon, label: e.label, command: e.command, on, value })
+            // Classic's Filmstrip key has always been the bottom panel's command (F6); the new look's is the view's
+            let command = if switch == Switch::Filmstrip && !app.compact() { "panel.bottom" } else { e.command };
+            let tip_name = (switch == Switch::AutoAdvance).then_some("Auto Advance after rating or flagging");
+            Some(Drawn { id, icon, label: e.label, command, on, value, tip_name })
         })
         .collect()
 }
@@ -179,7 +198,8 @@ impl Drawn {
 
     /// The tooltip: the name (with the state in words where there is one) and the key the command has now.
     pub(crate) fn tooltip(&self, ui: &egui::Ui, app: &LccApp) -> String {
-        crate::widgets::command_tooltip(ui, &self.menu_name(), crate::shortcuts::shortcut_of(&app.ui.settings.keymap, self.command))
+        let name = self.tip_name.map_or_else(|| self.menu_name(), |n| crate::i18n::tr(n).to_string());
+        crate::widgets::command_tooltip(ui, &name, crate::shortcuts::shortcut_of(&app.ui.settings.keymap, self.command))
     }
 }
 
@@ -276,7 +296,7 @@ pub(crate) fn flash(app: &mut LccApp, switch: Switch) {
     }
 }
 
-/// The contents of the menu that holds the overlay switches the footer has no room for: a check item for each; the
+/// The contents of the menu that holds the icon switches the footer has no room for: a check item for each; the
 /// command of the one chosen, which the caller runs.
 pub(crate) fn more_menu(ui: &mut egui::Ui, rest: &[Drawn]) -> Option<&'static str> {
     use crate::popup_typeahead::PopupItems;
@@ -288,6 +308,15 @@ pub(crate) fn more_menu(ui: &mut egui::Ui, rest: &[Drawn]) -> Option<&'static st
         }
     }
     run
+}
+
+/// How many of the `bag`'s keys are drawn (see [`keys_that_fit`]). Where the footer always drew some of them (Face Boxes,
+/// Filmstrip, Before/After, Auto Advance), the menu is drawn even with no room left (`Some(0)`), so they stay reachable; where
+/// the bag holds only overlay switches (the grids' Show changes), no room means none drawn, as the middle of the footer
+/// keeps what it has.
+pub(crate) fn keys_shown(bag: &[Drawn], room: f32, reserve: f32, key: f32, gap: f32) -> Option<usize> {
+    let always = bag.iter().any(|d| matches!(d.id, "faceBoxes" | "filmstrip" | "beforeAfter" | "autoAdvance"));
+    keys_that_fit(room, reserve, key, gap, bag.len()).or(always.then_some(0))
 }
 
 /// How many of `count` keys of `key` width (with `gap` between) fit in `room` once the rest of the footer has its `reserve`

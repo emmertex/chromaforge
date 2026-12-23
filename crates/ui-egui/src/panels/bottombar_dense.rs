@@ -126,105 +126,11 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
         }
         let compact_zoom = bar.width() < 360.0 + 2.0 * g.margin;
         let mut left_limit = right;
-        if applies(app, Switch::AutoAdvance) {
-            let r = place(kh, &mut right);
-            if key(
-                ui,
-                &d,
-                r,
-                "icon:autoAdvance",
-                Mark::Icon(Icon::ChevronRight, "Auto Advance"),
-                "Auto Advance after rating or flagging",
-                app.ui.auto_advance,
-                true,
-            )
-            .clicked()
-            {
-                app.run_reported(ui.ctx(), "view.autoAdvance", json!({}));
-            }
-            right -= g.step;
-        }
         if applies(app, Switch::FilmSize) {
             let r = place(110.0, &mut right);
             let share = ((app.ui.film_height() - 100.0) / 140.0).clamp(0.0, 1.0);
             if let Some(f) = slider(ui, s, r, "slider:filmSize", "Filmstrip size", share) {
                 app.ui.film_height = crate::state::FILM_HEIGHT.clamp(100.0 + f * 140.0);
-            }
-        } else if [Switch::BeforeAfter, Switch::FaceBoxes, Switch::Filmstrip, Switch::Zoom].into_iter().any(|s| applies(app, s)) {
-            let mut items = Vec::new();
-            if applies(app, Switch::Filmstrip) {
-                items.push(Item {
-                    id: "icon:filmstrip".into(),
-                    mark: Mark::Icon(Icon::Filmstrip, "Filmstrip"),
-                    tip: "Filmstrip (/)",
-                    on: app.ui.filmstrip,
-                });
-            }
-            if applies(app, Switch::FaceBoxes) {
-                items.push(Item {
-                    id: "icon:faceBoxes".into(),
-                    mark: Mark::Icon(Icon::FaceBox, "Face boxes"),
-                    tip: "Face boxes",
-                    on: app.ui.face_boxes,
-                });
-            }
-            if applies(app, Switch::BeforeAfter) {
-                items.push(Item {
-                    id: "icon:beforeAfter".into(),
-                    mark: Mark::Icon(Icon::BeforeAfter, "Before and after"),
-                    tip: "Before/After (Y)",
-                    on: app.ui.before_after.is_layout(),
-                });
-            }
-            if !items.is_empty() {
-                let r = place(items.len() as f32 * kh, &mut right);
-                if let Some(i) = group(ui, &d, r, &items, true) {
-                    let cmd = match items.get(i).map(|it| it.id.as_str()) {
-                        Some("icon:filmstrip") => "view.filmstrip",
-                        Some("icon:faceBoxes") => "view.faceBoxes",
-                        _ => "view.beforeAfter",
-                    };
-                    app.run_reported(ui.ctx(), cmd, json!({}));
-                }
-                right -= g.gutter;
-            }
-            let list = 2.0 * g.number_w;
-            if applies(app, Switch::Zoom) {
-                let r = place(list, &mut right);
-                let text = match app.ui.zoom {
-                    Zoom::Fit => "Fit".to_string(),
-                    Zoom::Fill => "Fill".to_string(),
-                    Zoom::Percent(p) => format!("{p:.0}%"),
-                };
-                let resp = ui.interact(r, egui::Id::new("bar-zoom"), Sense::click());
-                register(ui.ctx(), "dropdown:zoom".to_owned(), r);
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, &text));
-                d.dropdown(r, crate::i18n::tr(&text), state_of(&resp, Is { selected: false, enabled: true }));
-                egui::Popup::menu(&resp).show(|ui| {
-                    for (label, z) in [
-                        ("Fit", Zoom::Fit),
-                        ("Fill", Zoom::Fill),
-                        ("50%", Zoom::Percent(50.0)),
-                        ("100%", Zoom::Percent(100.0)),
-                        ("200%", Zoom::Percent(200.0)),
-                        ("400%", Zoom::Percent(400.0)),
-                    ] {
-                        if ui.selectable_label(app.ui.zoom == z, crate::i18n::tr(label)).clicked() {
-                            app.ui.zoom = z;
-                            app.ui.pan = (0.5, 0.5);
-                        }
-                    }
-                });
-                if !compact_zoom {
-                    right -= g.step;
-                    let r = place(list, &mut right);
-                    let text = crate::i18n::tr_format!("Click {}:1", app.ui.click_zoom_whole / 100);
-                    let resp = ui.interact(r, egui::Id::new("bar-click-zoom"), Sense::click());
-                    register(ui.ctx(), "dropdown:clickZoom".to_owned(), r);
-                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, &text));
-                    d.dropdown(r, &text, state_of(&resp, Is { selected: false, enabled: true }));
-                    egui::Popup::menu(&resp).show(|ui| click_zoom_menu(app, ui));
-                }
             }
         } else if applies(app, Switch::ThumbSize) {
             let r = place(110.0, &mut right);
@@ -254,7 +160,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
                 }
             }
         }
-        // what the left end and the middle need before the overlay switches may take room
+        // what the left end and the middle need before the icon switches may take room
         let active = app.session.active().and_then(|id| app.session.catalog.photo(id).map(|p| (p.rating, p.flag, p.label)));
         let (rating, flag, label) = active.unwrap_or((0, Flag::None, None));
         let library = app.ui.module == crate::module::ModuleId::Library;
@@ -271,20 +177,23 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
             0.0
         };
         let need = stars_w + g.gutter + 3.0 * kh + if tail > 0.0 { g.gutter + tail } else { 0.0 };
-        // the overlay switches (Info Overlay, Show changes, Eye Focus Strip, Clipping, Focus Point), left of the others; the ones
-        // the window has no room for are in a menu at their left end
-        let overlays = footer_table::overlays(app);
-        let shown = footer_table::keys_that_fit(
+        // the icon switches as one run (the overlays, then the photo-view switches), with the zoom control left of them: the
+        // ones the window has no room for are in a menu at the run's left end, the leftmost first
+        let list = 2.0 * g.number_w;
+        let zoom_w = if applies(app, Switch::Zoom) { g.gutter + list + if compact_zoom { 0.0 } else { g.step + list } } else { 0.0 };
+        let bag = footer_table::bag(app);
+        let shown = footer_table::keys_shown(
+            &bag,
             right - left_x,
-            (if library_grid(app) { 520.0 } else { 270.0 }) + g.gutter + need + g.gutter,
+            (if library_grid(app) { 520.0 } else { 270.0 }) + g.gutter + need + g.gutter + zoom_w,
             kh,
             0.0,
-            overlays.len(),
         );
         if let Some(shown) = shown {
             right -= g.gutter;
             let blink = footer_table::eye_blink(app, ui.ctx());
-            let (now, rest) = overlays.split_at(shown);
+            // the last ones stay, the first go into the menu
+            let (rest, now) = bag.split_at(bag.len().saturating_sub(shown));
             let tips: Vec<String> = now.iter().map(|d| d.tooltip(ui, app)).collect();
             let items: Vec<Item<'_>> = now
                 .iter()
@@ -314,6 +223,44 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
                 if let Some(command) = run {
                     app.run_reported(ui.ctx(), command, json!({}));
                 }
+            }
+        }
+        if applies(app, Switch::Zoom) {
+            right -= g.gutter;
+            let r = place(list, &mut right);
+            let text = match app.ui.zoom {
+                Zoom::Fit => "Fit".to_string(),
+                Zoom::Fill => "Fill".to_string(),
+                Zoom::Percent(p) => format!("{p:.0}%"),
+            };
+            let resp = ui.interact(r, egui::Id::new("bar-zoom"), Sense::click());
+            register(ui.ctx(), "dropdown:zoom".to_owned(), r);
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, &text));
+            d.dropdown(r, crate::i18n::tr(&text), state_of(&resp, Is { selected: false, enabled: true }));
+            egui::Popup::menu(&resp).show(|ui| {
+                for (label, z) in [
+                    ("Fit", Zoom::Fit),
+                    ("Fill", Zoom::Fill),
+                    ("50%", Zoom::Percent(50.0)),
+                    ("100%", Zoom::Percent(100.0)),
+                    ("200%", Zoom::Percent(200.0)),
+                    ("400%", Zoom::Percent(400.0)),
+                ] {
+                    if ui.selectable_label(app.ui.zoom == z, crate::i18n::tr(label)).clicked() {
+                        app.ui.zoom = z;
+                        app.ui.pan = (0.5, 0.5);
+                    }
+                }
+            });
+            if !compact_zoom {
+                right -= g.step;
+                let r = place(list, &mut right);
+                let text = crate::i18n::tr_format!("Click {}:1", app.ui.click_zoom_whole / 100);
+                let resp = ui.interact(r, egui::Id::new("bar-click-zoom"), Sense::click());
+                register(ui.ctx(), "dropdown:clickZoom".to_owned(), r);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, &text));
+                d.dropdown(r, &text, state_of(&resp, Is { selected: false, enabled: true }));
+                egui::Popup::menu(&resp).show(|ui| click_zoom_menu(app, ui));
             }
         }
         left_limit = left_limit.min(right) - g.gutter;
