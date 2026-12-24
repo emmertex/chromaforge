@@ -75,7 +75,7 @@ fn hidden_calibration() -> Calibration {
             raw_baseline_exposure: None,
             dng_baseline_exposure: None,
         },
-        looks: vec![Look { name: LOOK.into(), baseline_exposure_offset: 0.2, look_table: Some(table), tone_curve: curve }],
+        looks: vec![Look { name: LOOK.into(), baseline_exposure_offset: 0.2, look_table: Some(table), tone_curve: curve, since_process: None }],
         evidence: Evidence::default(),
     }
 }

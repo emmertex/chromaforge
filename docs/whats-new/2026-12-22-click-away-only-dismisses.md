@@ -1,0 +1,3 @@
+### A click away from a menu only closes it
+- A click outside an open menu, dropdown or right-click menu now only closes it. It no longer also presses the button or selects the photo under the pointer. The next click acts as usual. A right-click elsewhere still opens its own menu, and a click on another title in the menu bar still switches menus.
+- A click on a photo, or on a date header or empty space in the grid or filmstrip, while you type in a text field now only ends the edit. What you typed is kept (except in a face's name box, which still needs Enter), and the selection and zoom don't change. Buttons, other fields, and a tool such as the brush or the painter still work with that click.

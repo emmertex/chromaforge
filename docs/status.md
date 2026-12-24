@@ -12,7 +12,7 @@ Detailed phased plan: gitignored `plan/completion-plan-2026-11-21.md`.
 - **Phase 2:** Never-crash hardening (fuzz, checked indexing, caps, SIL) — landed (#1328, #1331, #1334, #1337, #1339, #1340); model-reference job in progress
 - **Phase 3 (current):** Camera colour, CR3 variants, lens data, per-model verification ([gaps.md](gaps.md): gap 1 B colour calibration, gap 2 CR3 variants, gap 10 B per-model verification)
 
-Checklist breadth: **91.9%** of 637 in-scope rows (P0 98.0%, P1 95.6%, P2 84.1%). Estimated overall readiness: ~60% ([target-app-parity.md](target-app-parity.md)).
+Checklist breadth: **91.7%** of 643 in-scope rows (P0 98.0%, P1 95.6%, P2 83.9%). Estimated overall readiness: ~60% ([target-app-parity.md](target-app-parity.md)).
 
 ## Blockers & Policy
 

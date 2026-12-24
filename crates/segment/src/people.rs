@@ -7,19 +7,20 @@ use crate::{Error, Result};
 use lcc_tflite as tflite;
 use lcc_tflite::mediapipe::{self, Detection, FacePart, Grid};
 
-pub const PEOPLE_FILE: &str = "selfie_multiclass_256x256.tflite";
+/// Test support for `crates/engine/tests/safetensors_reader_parity.rs` (see `weights::open_for_parity`).
+#[doc(hidden)]
+pub use crate::weights::open_for_parity;
 
-pub const FACE_FILE: &str = "face_landmarker.task";
+pub const PEOPLE_FILE: &str = tflite::models::PEOPLE.files[0].name;
+
+pub const FACE_FILE: &str = tflite::models::FACE.files[0].name;
 
 pub const FACE_THRESHOLD: f32 = 0.65;
 
+/// A model file of `dir` as bytes, only if it is a plain file of at most `max` bytes (a FIFO named like the model would
+/// otherwise block the loader, and a file that grows while it is read would not be stopped by a length looked at before).
 fn read(dir: &Path, name: &str, max: u64) -> Result<Vec<u8>> {
-    let p = dir.join(name);
-    let len = std::fs::metadata(&p).map_err(|e| Error::Model(format!("{}: {e}", p.display())))?.len();
-    if len > max {
-        return Err(Error::Model(format!("{}: unexpectedly large ({len} bytes)", p.display())));
-    }
-    std::fs::read(&p).map_err(|e| Error::Model(format!("{}: {e}", p.display())))
+    crate::plain_file::read_capped(&dir.join(name), max)
 }
 
 pub struct PeopleModel {
@@ -257,7 +258,7 @@ pub struct FaceModel {
     far: Option<tflite::Model>,
 }
 
-pub const FAR_FILE: &str = "face_detection_full_range.tflite";
+pub const FAR_FILE: &str = tflite::models::FACE.files[1].name;
 
 pub const FAR_THRESHOLD: f32 = 0.5;
 
@@ -1359,6 +1360,23 @@ mod tests {
     }
 
     #[test]
+    fn a_fifo_or_a_folder_named_for_a_people_model_is_refused_not_waited_for() {
+        let dir = lcc_testkit::TempDir::new("people-hostile-files");
+        // a folder named like the model, and one named like the face bundle
+        std::fs::create_dir_all(dir.join(PEOPLE_FILE)).unwrap();
+        let err = PeopleModel::load(&dir).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(err.contains("not a regular file"), "{err}");
+
+        if !lcc_testkit::make_fifo(&dir.join(FACE_FILE)) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let d = dir.to_path_buf();
+        let got = lcc_testkit::within(10, move || FaceModel::load(&d).err().map(|e| e.to_string())).expect("a FIFO must not be opened");
+        assert!(got.is_some_and(|e| e.contains("not a regular file")));
+    }
+
+    #[test]
     fn overlapping_people_go_to_the_strongest_silhouette() {
         let side = 4;
         let left: Vec<f32> = (0..16).map(|i| if i % 4 < 3 { 2.0 } else { -5.0 }).collect();
@@ -2141,5 +2159,12 @@ mod tests {
         assert!(is_surface("dining table") && !is_surface("boat"));
         let empty = Surfaces::from_scene(&Scene { width: 3, height: 3, probs: vec![f32::NAN; 5], instances: Vec::new() });
         assert_eq!(empty.at(0.5, 0.5), 0.0);
+    }
+
+    #[test]
+    fn the_loaders_read_the_files_the_downloader_fetches() {
+        let files = |m: &crate::models::ModelInfo| m.files.iter().chain(m.companions.iter().map(|c| &c.file)).map(|f| f.name).collect::<Vec<_>>();
+        assert_eq!(files(&crate::models::PEOPLE), [PEOPLE_FILE]);
+        assert_eq!(files(&crate::models::FACE), [FACE_FILE, FAR_FILE]);
     }
 }

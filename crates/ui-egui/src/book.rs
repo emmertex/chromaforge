@@ -178,10 +178,14 @@ impl Module for BookModule {
     }
 
     fn left_panels(&self) -> &'static [PanelId] {
-        &[]
+        crate::module::BOOK_LEFT
     }
     fn right_panels(&self) -> &'static [PanelId] {
-        &[]
+        crate::module::BOOK_RIGHT
+    }
+    // `center` places both columns itself
+    fn own_sides(&self) -> bool {
+        true
     }
     fn toolbar(&self, _ui: &mut egui::Ui, _app: &mut LccApp) {}
     fn center(&self, ui: &mut egui::Ui, app: &mut LccApp) {
@@ -1781,28 +1785,27 @@ fn header_bar(ui: &mut egui::Ui, app: &LccApp, r: Rect) {
     register(ui.ctx(), "book:header", r);
 }
 
-fn side_frame(ui: &mut egui::Ui, r: Rect, salt: &str, add: impl FnOnce(&mut egui::Ui)) {
+fn side_frame(ui: &mut egui::Ui, r: Rect, add: impl FnOnce(&mut egui::Ui)) {
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.chrome);
     ui.painter().line_segment([r.left_top(), r.left_bottom()], Stroke::new(1.0, t.divider));
-    egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]).show(ui, |ui| {
-        egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| {
-            ui.set_width(r.width() - 24.0);
-            ui.spacing_mut().item_spacing.y = 5.0;
-            add(ui);
-        });
-    });
-}
-
-fn section(ui: &mut egui::Ui, title: &str, open: bool, add: impl FnOnce(&mut egui::Ui)) {
-    let resp = crate::widgets::folding_section(ui, &format!("book:{title}"), egui::RichText::new(crate::i18n::tr(title)).strong(), open, add);
-    register(ui.ctx(), format!("book:panel:{title}"), resp.header_response.rect);
+    add(ui);
 }
 
 fn left_panels(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
-    side_frame(ui, r, "book-left", |ui| {
-        section(ui, "Page Templates", true, |ui| templates_panel(ui, app));
-        section(ui, "Saved Books", true, |ui| saved_panel(ui, app));
+    side_frame(ui, r, |ui| {
+        crate::panels::classic::stack(
+            app,
+            ui,
+            crate::module::BOOK_LEFT,
+            "book-left",
+            |_, _| true,
+            |app, ui, p| match p {
+                PanelId::BookTemplates => templates_panel(ui, app),
+                PanelId::BookSaved => saved_panel(ui, app),
+                _ => {}
+            },
+        );
     });
 }
 
@@ -1895,15 +1898,25 @@ fn saved_panel(ui: &mut egui::Ui, app: &mut LccApp) {
 }
 
 fn right_panels(ui: &mut egui::Ui, app: &mut LccApp, r: Rect) {
-    side_frame(ui, r, "book-right", |ui| {
-        section(ui, "Book Settings", true, |ui| settings_panel(ui, app));
-        section(ui, "Auto Layout", true, |ui| auto_panel(ui, app));
-        section(ui, "Page", true, |ui| page_panel(ui, app));
-        section(ui, "Guides", false, |ui| guides_panel(ui, app));
-        section(ui, "Cell", true, |ui| cell_panel(ui, app));
-        section(ui, "Text", true, |ui| text_panel(ui, app));
-        section(ui, "Type", true, |ui| type_panel(ui, app));
-        section(ui, "Background", false, |ui| background_panel(ui, app));
+    side_frame(ui, r, |ui| {
+        crate::panels::classic::stack(
+            app,
+            ui,
+            crate::module::BOOK_RIGHT,
+            "book-right",
+            |_, _| true,
+            |app, ui, p| match p {
+                PanelId::BookSettings => settings_panel(ui, app),
+                PanelId::BookAuto => auto_panel(ui, app),
+                PanelId::BookPage => page_panel(ui, app),
+                PanelId::BookGuides => guides_panel(ui, app),
+                PanelId::BookCell => cell_panel(ui, app),
+                PanelId::BookText => text_panel(ui, app),
+                PanelId::BookType => type_panel(ui, app),
+                PanelId::BookBackground => background_panel(ui, app),
+                _ => {}
+            },
+        );
     });
 }
 

@@ -9,6 +9,7 @@ pub(super) fn commands() -> impl Iterator<Item = &'static UiCommand> {
     crate::module::SHELL_COMMANDS
         .iter()
         .chain(EDIT_SECTIONS)
+        .chain(SECTION_KEY_COMMANDS)
         .chain(crate::map::COMMANDS)
         .chain(crate::print_ui::COMMANDS)
         .chain(crate::creations_ui::COMMANDS)
@@ -29,12 +30,26 @@ pub(super) fn commands() -> impl Iterator<Item = &'static UiCommand> {
         .chain(PUBLISH_COMMANDS)
         .chain(WINDOW_COMMANDS)
         .chain(crate::tool_profiles::COMMANDS)
-        .chain(crate::quick_bar::COMMANDS)
+        .chain(crate::overlay_commands::COMMANDS)
         .chain(crate::help_link::COMMANDS)
         .chain(crate::onboarding::COMMANDS)
         .chain(crate::video_ui::COMMANDS)
         .chain(crate::lrc_menus::SOON_COMMANDS.iter())
 }
+
+/// ⌘1–⌘9: the nth section of the right column on screen ([`crate::module::run_section_at`]). By position, not by name,
+/// so the keys follow the panels' order.
+const SECTION_KEY_COMMANDS: &[UiCommand] = &[
+    ("view.section1", "Right Panel Section 1", Some("Cmd+1"), ""),
+    ("view.section2", "Right Panel Section 2", Some("Cmd+2"), ""),
+    ("view.section3", "Right Panel Section 3", Some("Cmd+3"), ""),
+    ("view.section4", "Right Panel Section 4", Some("Cmd+4"), ""),
+    ("view.section5", "Right Panel Section 5", Some("Cmd+5"), ""),
+    ("view.section6", "Right Panel Section 6", Some("Cmd+6"), ""),
+    ("view.section7", "Right Panel Section 7", Some("Cmd+7"), ""),
+    ("view.section8", "Right Panel Section 8", Some("Cmd+8"), ""),
+    ("view.section9", "Right Panel Section 9", Some("Cmd+9"), ""),
+];
 
 /// The Publish button of a published collection on screen (`panels::publish::now`).
 const PUBLISH_COMMANDS: &[UiCommand] = &[("publish.now", "Publish", None, ""), ("dialog.publishService", "Publish Service Settings…", None, "")];
@@ -50,13 +65,13 @@ const WINDOW_COMMANDS: &[UiCommand] = &[
 const EDIT_SECTIONS: &[UiCommand] = &[
     ("section.levels", "Levels", None, ""),
     ("section.toneEq", "Tone Equalizer", None, ""),
-    ("section.curve", "Tone Curve", Some("Cmd+2"), ""),
-    ("section.mixer", "Color Mixer", Some("Cmd+3"), ""),
-    ("section.grading", "Color Grading", Some("Cmd+4"), ""),
+    ("section.curve", "Tone Curve", None, ""),
+    ("section.mixer", "Color Mixer", None, ""),
+    ("section.grading", "Color Grading", None, ""),
     ("section.primaries", "Primaries", None, ""),
     ("section.hsl", "HSL Curves", None, ""),
     ("section.lensBlur", "Lens Blur", None, ""),
-    ("section.geometry", "Transform", Some("Cmd+7"), ""),
+    ("section.geometry", "Transform", None, ""),
     ("section.pluginFilters", "Plug-in Filters", None, ""),
 ];
 
@@ -151,7 +166,7 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
     if let Some(r) = crate::libtools::run(app, id, p) {
         return Some(r);
     }
-    if let Some(r) = crate::quick_bar::run(app, id, p) {
+    if let Some(r) = crate::overlay_commands::run(app, id, p) {
         return Some(r);
     }
     if let Some(r) = crate::help_link::run(app, id, p) {
@@ -166,6 +181,10 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(r) = crate::panels::tether_bar::run(app, id, p) {
         return Some(r);
+    }
+    if let Some(n) = id.strip_prefix("view.section").and_then(|n| n.parse::<usize>().ok()) {
+        crate::module::run_section_at(app, n);
+        return Some(Ok(Value::Null));
     }
     Some(match id {
         "section.levels"

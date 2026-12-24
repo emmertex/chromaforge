@@ -361,10 +361,10 @@ fn parse(buf: &[u8]) -> Result<Model> {
                 *u += 1;
             }
         }
-        ops.push((code, ins, op.vector(2, 4)?.i32s()?, op.table(4)?));
+        ops.push((code, ins, op.vector(2, 4)?.i32s()?, op.u8(3, 0)?, op.table(4)?));
     }
     let mut steps: Vec<Step> = Vec::with_capacity(ops.len());
-    for (i, (code, ins, outs, opts)) in ops.into_iter().enumerate() {
+    for (i, (code, ins, outs, options_type, opts)) in ops.into_iter().enumerate() {
         let [out] = outs[..] else {
             return Err(bad(&format!("operator {i} ({}) has {} outputs", op_name(code), outs.len())));
         };
@@ -376,6 +376,9 @@ fn parse(buf: &[u8]) -> Result<Model> {
             return Err(bad(&format!("operator {i} ({}): output {} is written twice", op_name(code), b.tensors[out].name)));
         }
         let ctx = |Error::Message(m): Error| Error::Message(format!("{m} (operator {i}, {})", op_name(code)));
+        if opts.is_some() {
+            check_options_type(code, options_type).map_err(ctx)?;
+        }
         if let Some(last) = steps.last_mut()
             && usize::try_from(input(&ins, 0)).is_ok_and(|x| x == last.out && uses[x] == 1)
             && fuse(&b, last, code, &ins, out).map_err(ctx)?
@@ -465,6 +468,37 @@ fn bias_of(b: &Builder, t: i32, n: usize) -> Result<Vec<f32>> {
         return Err(bad(&format!("bias has {} values for {n} channels", v.len())));
     }
     Ok(v.to_vec())
+}
+
+/// The `BuiltinOptions` union member each operator that reads its options table takes (the schema's numbering, with
+/// `NONE` as 0), or `None` for an operator that reads none. The one place the pairing is written down.
+fn options_type_of(code: i32) -> Option<(u8, &'static str)> {
+    Some(match code {
+        CONV_2D => (1, "Conv2DOptions"),
+        DEPTHWISE_CONV_2D => (2, "DepthwiseConv2DOptions"),
+        MAX_POOL_2D => (5, "Pool2DOptions"),
+        SOFTMAX => (9, "SoftmaxOptions"),
+        CONCATENATION => (10, "ConcatenationOptions"),
+        ADD => (11, "AddOptions"),
+        RESIZE_BILINEAR => (15, "ResizeBilinearOptions"),
+        MUL => (21, "MulOptions"),
+        SUM => (27, "ReducerOptions"),
+        TRANSPOSE_CONV => (49, "TransposeConvOptions"),
+        RESIZE_NEAREST_NEIGHBOR => (74, "ResizeNearestNeighborOptions"),
+        _ => return None,
+    })
+}
+
+/// The options table is read by field number, so a table of another union member would be read as if it were the
+/// expected one (an activation, a padding or a stride out of unrelated bytes). A declared type that is not the one
+/// the operator takes is refused; an absent type (`NONE`) is read as before.
+fn check_options_type(code: i32, declared: u8) -> Result<()> {
+    match options_type_of(code) {
+        Some((want, name)) if declared != 0 && declared != want => {
+            Err(bad(&format!("the options are of union type {declared}, {} takes {name} (type {want})", op_name(code))))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn opt_table<'a>(opts: Option<Table<'a>>, what: &str) -> Result<Table<'a>> {
@@ -1073,8 +1107,13 @@ pub(crate) mod tests {
         vec![Some(V::Ints(shape.to_vec())), Some(V::U8(dtype)), Some(V::U32(buffer)), Some(V::Str(name))]
     }
 
-    fn op(code_index: u32, ins: &[i32], outs: &[i32], options: Option<Vec<Option<V>>>) -> Vec<Option<V>> {
-        vec![Some(V::U32(code_index)), Some(V::Ints(ins.to_vec())), Some(V::Ints(outs.to_vec())), None, options.map(V::T)]
+    /// An operator; `options` is its options table with the union type it declares.
+    fn op(code_index: u32, ins: &[i32], outs: &[i32], options: Option<(u8, Vec<Option<V>>)>) -> Vec<Option<V>> {
+        let (tag, table) = match options {
+            Some((tag, table)) => (Some(V::U8(tag)), Some(V::T(table))),
+            None => (None, None),
+        };
+        vec![Some(V::U32(code_index)), Some(V::Ints(ins.to_vec())), Some(V::Ints(outs.to_vec())), tag, table]
     }
 
     fn half(v: f32) -> u16 {
@@ -1091,6 +1130,11 @@ pub(crate) mod tests {
     const WEIGHTS: [f32; 6] = [1.0, -0.5, 2.0, 0.0, -1.0, 0.5];
 
     pub(crate) fn tiny_model(conv_code: i32) -> Vec<u8> {
+        tiny_model_with_options_type(conv_code, 1)
+    }
+
+    /// The tiny model whose convolution declares `options_type` for its options table (1 is `Conv2DOptions`).
+    fn tiny_model_with_options_type(conv_code: i32, options_type: u8) -> Vec<u8> {
         let w16: Vec<u8> = (0..54).flat_map(|i| half(WEIGHTS[i % 6]).to_le_bytes()).collect();
         let bias: Vec<u8> = [0.5f32, -1.0, 0.25].iter().flat_map(|v| v.to_le_bytes()).collect();
         let shape: Vec<u8> = [1i32, 12].iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -1110,7 +1154,7 @@ pub(crate) mod tests {
             Some(V::Ints(vec![7])),
             Some(V::Ts(vec![
                 op(0, &[1], &[2], None),
-                op(1, &[0, 2, 3], &[4], Some(vec![Some(V::U8(0)), Some(V::I32(2)), Some(V::I32(2)), Some(V::U8(0))])),
+                op(1, &[0, 2, 3], &[4], Some((options_type, vec![Some(V::U8(0)), Some(V::I32(2)), Some(V::I32(2)), Some(V::U8(0))]))),
                 op(2, &[4], &[5], None),
                 op(3, &[5, 6], &[7], None),
             ])),
@@ -1122,6 +1166,28 @@ pub(crate) mod tests {
             Some(V::Ts(vec![graph])),
             Some(V::Str("test")),
             Some(V::Ts(vec![empty, vec![Some(V::Bytes(w16))], vec![Some(V::Bytes(bias))], vec![Some(V::Bytes(shape))]])),
+        ])
+    }
+
+    /// A model of activations only (RELU then LOGISTIC over a `[1, 4, 4, 2]` input): nothing in it is a convolution.
+    pub(crate) fn activations_only_model() -> Vec<u8> {
+        let code = |c: i32| vec![Some(V::U8(c.min(127) as u8)), None, Some(V::I32(1)), Some(V::I32(c))];
+        let graph = vec![
+            Some(V::Ts(vec![
+                tensor(&[1, 4, 4, 2], FLOAT32, 0, "input"),
+                tensor(&[1, 4, 4, 2], FLOAT32, 0, "relu"),
+                tensor(&[1, 4, 4, 2], FLOAT32, 0, "output"),
+            ])),
+            Some(V::Ints(vec![0])),
+            Some(V::Ints(vec![2])),
+            Some(V::Ts(vec![op(0, &[0], &[1], None), op(1, &[1], &[2], None)])),
+        ];
+        build(&[
+            Some(V::U32(3)),
+            Some(V::Ts(vec![code(RELU), code(LOGISTIC)])),
+            Some(V::Ts(vec![graph])),
+            Some(V::Str("test")),
+            Some(V::Ts(vec![vec![]])),
         ])
     }
 
@@ -1174,6 +1240,47 @@ pub(crate) mod tests {
         assert!(trace.iter().any(|(n, _)| n == "output"));
         assert!(m.run(&[]).is_err());
         assert!(m.run(&[&[0.0; 3]]).is_err());
+    }
+
+    #[test]
+    fn an_options_table_of_another_union_type_is_refused_by_name() {
+        // the declared type is the operator's own: loads
+        assert!(Model::from_bytes(&tiny_model_with_options_type(CONV_2D, 1)).is_ok());
+        // a table declared as any other member would be read by field number as if it were Conv2DOptions
+        for other in [2u8, 5, 9, 11, 49, 74, 255] {
+            let e = Model::from_bytes(&tiny_model_with_options_type(CONV_2D, other)).err().unwrap().to_string();
+            assert!(e.contains("Conv2DOptions") && e.contains(&format!("union type {other}")) && e.contains("operator 1"), "{e}");
+        }
+        // no declared type (NONE) is read as before
+        assert!(Model::from_bytes(&tiny_model_with_options_type(CONV_2D, 0)).is_ok());
+    }
+
+    #[test]
+    fn every_operator_that_reads_options_has_its_union_type() {
+        let reading = [
+            (CONV_2D, 1),
+            (DEPTHWISE_CONV_2D, 2),
+            (MAX_POOL_2D, 5),
+            (SOFTMAX, 9),
+            (CONCATENATION, 10),
+            (ADD, 11),
+            (RESIZE_BILINEAR, 15),
+            (MUL, 21),
+            (SUM, 27),
+            (TRANSPOSE_CONV, 49),
+            (RESIZE_NEAREST_NEIGHBOR, 74),
+        ];
+        for (code, tag) in reading {
+            assert_eq!(options_type_of(code).map(|(t, _)| t), Some(tag), "{}", op_name(code));
+            assert!(check_options_type(code, tag).is_ok());
+            assert!(check_options_type(code, 0).is_ok(), "an absent type is read as before");
+            assert!(check_options_type(code, tag + 1).is_err(), "{}", op_name(code));
+        }
+        // operators that read no options table are not held to one
+        for code in [RELU, LOGISTIC, RESHAPE, PAD, TRANSPOSE, PRELU, DEQUANTIZE] {
+            assert!(options_type_of(code).is_none());
+            assert!(check_options_type(code, 99).is_ok());
+        }
     }
 
     #[test]

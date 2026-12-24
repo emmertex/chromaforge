@@ -70,7 +70,7 @@ fn shown(h: &mut Headless) -> Vec<PhotoId> {
 
 /// Which of the collection rows `names` are drawn selected (highlighted), as the screen reader is told (egui says a
 /// selected row is toggled on).
-fn highlighted(h: &mut Headless, names: &[&str]) -> Vec<String> {
+pub(crate) fn highlighted(h: &mut Headless, names: &[&str]) -> Vec<String> {
     h.step();
     let Some(tree) = h.view.access.as_ref() else { panic!("no AccessKit tree") };
     names
@@ -154,9 +154,10 @@ fn cmd_and_shift_clicks_choose_several_sources_in_develops_sidebar() {
 }
 
 /// With several collections shown, the filter bar counts all of them (not the first one's photos, remembered from
-/// before the second was added), and the Delete key takes nothing out of any collection and says why.
+/// before the second was added), and the Delete key takes the photos out of each of them; with a Catalog source among
+/// them it takes nothing out and says why (the source rules: `tests_source_rules_ui`).
 #[test]
-fn the_filter_bar_counts_the_union_and_delete_takes_nothing_out() {
+fn the_filter_bar_counts_the_union_and_delete_takes_nothing_out_with_a_catalog_source_among_them() {
     let (mut h, p, a) = library();
     let total = |h: &Headless| crate::panels::filterbar::tally(&h.app, &h.view.ctx).total;
     click(&mut h, &format!("source:album:{}", a[0]), false, false);
@@ -173,10 +174,11 @@ fn the_filter_bar_counts_the_union_and_delete_takes_nothing_out() {
     let holds = |h: &Headless, album: u64, photo: PhotoId| {
         h.app.session.catalog.album(lcc_catalog::AlbumId(album)).is_some_and(|al| al.photos.contains(&photo))
     };
-    assert!(holds(&h, a[0], p[0]) && holds(&h, a[2], p[2]), "both collections keep their photos");
+    assert!(!holds(&h, a[0], p[0]) && !holds(&h, a[2], p[2]), "out of both collections");
     assert!(!h.app.session.catalog.photo(p[0]).unwrap().deleted, "nothing is deleted from the library");
-    let told = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
-    assert!(told.to_lowercase().contains("several sources are shown"), "the person is told why: {told:?}");
+    let r = h.request("engine.execute", json!({"command": "edit.undo", "params": {}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
     // the same when the collection isn't the first source: Picks, then Alpha
     click(&mut h, "source:picks", false, false);
     click(&mut h, &format!("source:album:{}", a[0]), true, false);
@@ -189,6 +191,8 @@ fn the_filter_bar_counts_the_union_and_delete_takes_nothing_out() {
     h.step();
     assert_eq!(h.app.ui.dialog, None, "no delete confirmation");
     assert!(holds(&h, a[0], p[0]) && !h.app.session.catalog.photo(p[0]).unwrap().deleted, "nothing removed or deleted");
+    let told = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
+    assert!(told.contains("“Picks”"), "the person is told which source refuses: {told:?}");
 }
 
 fn exec(h: &mut Headless, command: &str, params: Value) -> Value {

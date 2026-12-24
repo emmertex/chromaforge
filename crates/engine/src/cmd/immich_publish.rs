@@ -46,8 +46,8 @@ pub fn opener(s: &mut Session, svc: &ServiceConfig, coll: &CollectionConfig, pho
         let Some(p) = s.catalog.photo(*id) else { continue };
         let created = p.captured.clone().unwrap_or_else(|| p.imported.clone());
         // a year or a month alone (`1983-04`) is sent as the start of its period, a time the server reads
-        let created = lcc_catalog::dates::capture_start(&created).into_owned();
-        let created = if created.len() == 19 { format!("{created}.000Z") } else { created };
+        // (sent as a UTC date-time: Immich 4 refuses one without a zone, as a raw's sub-second time is)
+        let created = lcc_immich::dates::upload_time(&lcc_catalog::dates::capture_start(&created));
         let linked = linked_original(s, *id, &settings.account);
         let original = match &p.source {
             Source::File { path } if settings.send != SendMode::Rendered => Some(std::path::PathBuf::from(path)),

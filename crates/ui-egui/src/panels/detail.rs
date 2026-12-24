@@ -114,6 +114,12 @@ pub enum Gesture {
         start_angle: f64,
         a0: f32,
     },
+    /// Crop tool, Alt + drag: a new crop drawn from where the button went down (`at`, on screen). Nothing is changed
+    /// until the pointer is [`CROP_DRAW_MIN`] from there.
+    CropDraw {
+        at: Pos2,
+        drawing: Option<CropDrawing>,
+    },
     Pan {
         start: (f32, f32),
         at: Pos2,
@@ -546,6 +552,25 @@ pub(crate) fn pan_image(app: &mut LccApp, area: Rect, img: Rect, delta: egui::Ve
     let centre = area.center() - img.min - delta;
     let pan = bounded_pan(area, img.size(), (centre.x / img.width().max(1.0), centre.y / img.height().max(1.0)));
     let _ = app.run("view.navigate", json!({"pan": pan}));
+}
+
+/// Whether a left press on the view has ended the glide a wheel notch or scroll left behind: true on the
+/// press and on the frames where the rest of that glide still arrives, which is then dropped. New wheel or
+/// pinch input is taken as ever.
+fn stop_glide(ui: &egui::Ui, resp: &egui::Response) -> bool {
+    let key = egui::Id::new("loupe-glide-stopped");
+    let pressed = resp.contains_pointer() && ui.input(|i| i.pointer.primary_pressed());
+    let fresh = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. } | egui::Event::Zoom(_))));
+    let gliding = ui.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO || i.zoom_delta() != 1.0);
+    let was = ui.data(|d| d.get_temp::<bool>(key)).unwrap_or(false);
+    let stopped = gliding && (pressed || (was && !fresh));
+    ui.data_mut(|d| d.insert_temp(key, stopped));
+    if stopped {
+        ui.data_mut(|d| d.remove_temp::<bool>(egui::Id::new("loupe-wheel-zoom")));
+        ui.ctx().input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+        ui.ctx().request_repaint();
+    }
+    stopped
 }
 
 /// A drag with the middle button (the mouse wheel pressed) pans the zoomed photo whatever tool is
@@ -1467,6 +1492,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let display_aspect = visible_texture_aspect.filter(|a| !(crop_tool || guided) && (a / aspect - 1.0).abs() > 0.02).unwrap_or(aspect);
     let resp = ui.interact(canvas, egui::Id::new("loupe"), Sense::click_and_drag());
     crate::widgets::announce(&resp, crate::i18n::tr("Photo"));
+    // (the Import tab's loupe has no tools: one left armed elsewhere is not in use there)
+    if browsing || !crate::popup_guard::photo_tool_in_use(app, right) {
+        app.popup_shield.photo(&resp);
+    }
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
     // the Modern layout's swipe to the next or previous photo: the photo follows the finger
@@ -1481,13 +1510,16 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     let in_pane = |pane: Rect, image: Rect| image.translate(pane.center() - main_area.center());
     let mut navigating = false;
+    // With the Crop tool open a press ends what is left of a zoom's or scroll's glide, so that it acts on
+    // the crop as drawn, at once
+    let glide_stopped = crop_tool && stop_glide(ui, &resp);
     // With the crop box mode the view pans and zooms what it really shows, where it holds it: the
     // turned photo (or all the crop may reach). A pan after a straightening then starts without a jump.
     let still = crop_tool && app.ui.settings.crop_drag_moves == CropDragMoves::Box;
     let held = app.crop_hold.as_ref().filter(|_| still).map(|h| (h.reach, h.size));
     for &view_area in &areas {
         let (view_img, native) = held.unwrap_or((in_pane(view_area, img_rect), native));
-        if navigate_gesture(app, ui, &resp, view_area, view_img, native) || middle_pan(app, ui, &resp, view_area, view_img) {
+        if (!glide_stopped && navigate_gesture(app, ui, &resp, view_area, view_img, native)) || middle_pan(app, ui, &resp, view_area, view_img) {
             navigating = true;
             target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
             img_rect = target_rect;
@@ -2384,9 +2416,16 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     // (the White Balance Selector's wheel steps its sample size, not the view: its loupe is drawn on those frames too,
     // so the grid shows the new size at once instead of vanishing for a frame on each notch)
-    if !navigating || app.ui.tool == "wbPicker" {
+    // The crop frame, its shade and handles are drawn on every frame, while the view moves too (the tools
+    // drawn by the Crop panel's Straighten and Guided Upright stay as the others)
+    let crop_shown = right == RightPanel::Crop && !matches!(app.ui.tool.as_str(), "straighten" | "guidedUpright");
+    if !navigating || app.ui.tool == "wbPicker" || crop_shown {
         match right {
-            RightPanel::Crop => crop_overlay(app, ui, &resp, &map, &frame, &d, id),
+            // (a moving view only draws the crop; a button held or let go is still taken)
+            RightPanel::Crop => {
+                let input = !navigating || ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released());
+                crop_overlay(app, ui, &resp, &map, &frame, &d, id, input);
+            }
             // the Transform section's Guided Upright: the guides over the Edit panel, no crop box
             RightPanel::Edit if guided => {
                 guided_tool(app, ui, &resp, &map, &frame, &d, id);
@@ -4315,8 +4354,39 @@ pub(crate) fn click_zoom_and_pan(app: &mut LccApp, resp: &egui::Response, img: R
 
 // ------------------------------------------------------------------------ crop
 
-fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, frame: &Frame, d: &DevelopSettings, id: PhotoId) {
-    if guided_tool(app, ui, resp, map, frame, d, id) {
+/// A crop being drawn, once the drag has gone far enough to draw one.
+#[derive(Clone, Debug)]
+pub struct CropDrawing {
+    /// The crop there was, as shown.
+    start: lcc_geom::Rect,
+    angle: f64,
+    /// The view as the drawing started.
+    map: CanvasMap,
+    /// With a locked ratio: whether the box stands upright (it turns only past [`lcc_geom::DRAW_TURN_DELAY_DEG`]).
+    portrait: Option<bool>,
+}
+
+/// How far (screen points) an Alt + drag goes before it draws: less is a click.
+const CROP_DRAW_MIN: f32 = 6.0;
+
+/// Alt alone (not with Ctrl, which AltGr also holds, nor Cmd) makes a drag in the crop tool draw a new crop.
+fn draw_modifier(m: egui::Modifiers) -> bool {
+    m.alt && !m.ctrl && !m.command
+}
+
+/// The crop tool on the photo: drawn, and (with `input`) acting on the pointer and the keys.
+#[allow(clippy::too_many_arguments)]
+fn crop_overlay(
+    app: &mut LccApp,
+    ui: &mut egui::Ui,
+    resp: &egui::Response,
+    map: &CanvasMap,
+    frame: &Frame,
+    d: &DevelopSettings,
+    id: PhotoId,
+    input: bool,
+) {
+    if input && guided_tool(app, ui, resp, map, frame, d, id) {
         return;
     }
     if app.ui.tool == "straighten" {
@@ -4324,12 +4394,12 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         return;
     }
     // hold ⌘ and drag: draw a straighten line without leaving the crop tool
-    let cmd_drag = resp.drag_started() && ui.input(|i| i.modifiers.command);
+    let cmd_drag = input && resp.drag_started() && ui.input(|i| i.modifiers.command);
     if cmd_drag || matches!(app.gesture, Some(Gesture::StraightenLine { .. })) {
         straighten_overlay(app, ui, resp, true, d.crop.geometry.angle);
         return;
     }
-    if resp.hovered() && ui.input(|i| i.modifiers.command) {
+    if input && resp.hovered() && ui.input(|i| i.modifiers.command) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
     }
     // the crop as it will be: shrunk as the render shrinks it (lens corrections; perspective with
@@ -4385,6 +4455,9 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         p.rect_filled(Rect::from_center_size(*h, vec2(s, 3.0)), 0.0, Color32::WHITE);
         p.rect_filled(Rect::from_center_size(*h, vec2(3.0, s)), 0.0, Color32::WHITE);
     }
+    if !input {
+        return;
+    }
     // the keyboard: each handle (and the box itself) a stand-in Tab reaches and the arrows move
     if crop_keys(app, ui, map, &handles, &pts, d, frame) {
         return;
@@ -4396,7 +4469,7 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     };
     // a crop drag cut short (the tool closed before the release) leaves its gesture behind: with no
     // button held it is over
-    if matches!(app.gesture, Some(Gesture::CropRotate { .. } | Gesture::CropHandle { .. }))
+    if matches!(app.gesture, Some(Gesture::CropRotate { .. } | Gesture::CropHandle { .. } | Gesture::CropDraw { .. }))
         && !resp.drag_stopped()
         && !ui.input(|i| i.pointer.any_down())
     {
@@ -4407,7 +4480,14 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     let pointer = resp.hover_pos().or_else(|| if rotating { ui.input(|i| i.pointer.latest_pos()) } else { None });
     // with ⌘ held a drag draws a level line (the straighten crosshair, set above), not a rotation
     let straightening = !rotating && ui.input(|i| i.modifiers.command);
-    if let Some(hq) = pointer.filter(|_| !straightening) {
+    // with Alt held a drag draws a new crop (not by touch). A button already down without it began another drag,
+    // which keeps its own pointer
+    let drawing = matches!(app.gesture, Some(Gesture::CropDraw { .. }))
+        || app.gesture.is_none() && ui.input(|i| draw_modifier(i.modifiers) && !i.any_touches() && !i.pointer.any_down());
+    if drawing && pointer.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+    }
+    if let Some(hq) = pointer.filter(|_| !straightening && !drawing) {
         // a move or resize drag keeps its pointer wherever it goes, even past the box
         let held = match app.gesture {
             Some(Gesture::CropHandle { handle, .. }) => Some(usize::from(handle)),
@@ -4453,6 +4533,15 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     {
         let zone = crop_zone(&pts, q, inside(q));
         ui.data_mut(|m| m.insert_temp(zone_key, zone));
+        // (Alt counts as it is when the button goes down, whatever it does afterwards)
+        if ui.input(|i| draw_modifier(i.modifiers) && !i.any_touches()) {
+            app.gesture = Some(Gesture::CropDraw { at: q, drawing: None });
+        }
+    }
+    if let Some(Gesture::CropDraw { at, drawing }) = app.gesture.clone() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        crop_draw(app, ui, resp, map, frame, id, at, drawing);
+        return;
     }
     if resp.drag_started()
         && let Some(q) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
@@ -4523,6 +4612,59 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     if let Some(at) = readout_at {
         // the canvas (the loupe's own rect), not the photo: rotating happens in the margin around it
         angle_readout(ui, at, shown_angle, resp.rect);
+    }
+}
+
+/// An Alt + drag that started at `at`: the new crop follows the pointer once it is [`CROP_DRAW_MIN`] away, and the
+/// release ends it. A click, or a smaller drag, changes nothing.
+#[allow(clippy::too_many_arguments)]
+fn crop_draw(
+    app: &mut LccApp,
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    map: &CanvasMap,
+    frame: &Frame,
+    id: PhotoId,
+    at: Pos2,
+    mut drawing: Option<CropDrawing>,
+) {
+    if resp.dragged()
+        && let Some(q) = resp.interact_pointer_pos()
+    {
+        if drawing.is_none() && q.distance(at) >= CROP_DRAW_MIN {
+            if let Err(e) =
+                app.run("develop.beginInteraction", json!({"label": "Crop"})).and_then(|_| app.begin_crop().map(|_| serde_json::Value::Null))
+            {
+                app.ui.status = e;
+                let _ = app.session.cancel_interaction();
+                app.gesture = None;
+                return;
+            }
+            let g = shown_crop(&app.session.develop_of(id).unwrap_or_default(), frame);
+            drawing = Some(CropDrawing { start: g.rect, angle: g.angle, map: map.clone(), portrait: None });
+            // the photo stays where it is while the box is drawn
+            app.crop_layout = (app.ui.settings.crop_drag_moves == CropDragMoves::Photo).then(|| CropLayout::Frozen(map.clone()));
+        }
+        if let Some(d) = &mut drawing {
+            let by = q - at;
+            let portrait = lcc_geom::draw_portrait(d.portrait, f64::from(by.x), f64::from(by.y));
+            d.portrait = Some(portrait);
+            let (from, to) = (to_straight(d.map.norm(at), d.angle, frame), to_straight(d.map.norm(q), d.angle, frame));
+            let r = d.start;
+            let _ = app.run(
+                "crop.drag",
+                json!({"handle": "new", "from": [from.x, from.y], "to": [to.x, to.y], "start": [r.x0, r.y0, r.x1, r.y1], "portrait": portrait}),
+            );
+        }
+        app.gesture = Some(Gesture::CropDraw { at, drawing: drawing.clone() });
+    }
+    // (a click ends without a drag)
+    if resp.drag_stopped() || !ui.input(|i| i.pointer.any_down()) {
+        app.gesture = None;
+        app.crop_layout = None;
+        if drawing.is_some() {
+            let _ = app.run("develop.endInteraction", json!({}));
+        }
     }
 }
 
@@ -7846,10 +7988,14 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                     Sense::click()
                 };
                 let resp = ui.interact(cr, egui::Id::new(("film", id.0)), sense);
+                app.popup_shield.photo(&resp);
                 // asked for first: a failure left by an earlier request is not this tile's verdict once a new one is on its way
                 // (the tiles drawn ahead of the scroll wait while Auto Sync changes their photos)
                 if local.intersects(vp) || !super::grid::synced_hold(app, *id) {
                     super::grid::request_thumb(app, *id, thumb_px, 8);
+                }
+                if let Some(photo) = app.session.catalog.photo(*id).cloned() {
+                    super::grid::show_tiny_first(app, ui.ctx(), &photo);
                 }
                 if local.intersects(vp) {
                     super::grid::note_cell(app, *id);
@@ -7900,7 +8046,8 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                     register(ui.ctx(), format!("filmmarks:{}", id.0), bar);
                     super::grid::paint_badges(p, &t, bar, ph, false, app.session.catalog.is_vignetting_reference(ph.id), ph.meta.gps.is_some());
                 }
-                let thumb = app.renderer.thumb(*id);
+                // (a failure shows as one, not as the tiny copy of an earlier thumbnail)
+                let thumb = if failed { None } else { app.renderer.thumb_or_tiny(*id) };
                 // the picture: a click outside it (on the frame) selects this photo alone
                 let mut picture = img_area;
                 if thumb.is_none() {
@@ -7999,8 +8146,12 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
             // the empty space after the last photo clears the selection and the active photo; the gaps between the cells, above
             // and below them have no click handler, so a stray click there keeps a culling selection
             let after = Rect::from_min_max(pos2(area.right(), area.top()), pos2(r.right(), area.bottom()));
-            if after.width() > 0.5 && ui.interact(after, egui::Id::new("film-after-last"), Sense::click()).clicked() {
-                let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
+            if after.width() > 0.5 {
+                let resp = ui.interact(after, egui::Id::new("film-after-last"), Sense::click());
+                app.popup_shield.photo(&resp);
+                if resp.clicked() {
+                    let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
+                }
             }
         },
     );
@@ -8538,11 +8689,12 @@ mod tests {
             on_screen: false,
             cache_generation: 0,
             request_id: 1,
-            source_key: None,
+            content: None,
             photo: lcc_catalog::PhotoId(42),
             level: lcc_engine::media::SourceLevel::Full,
             source: lcc_engine::media::SourceRef::File {
                 path: "/tmp/test.jpg".to_string(),
+                content: lcc_preview::Hash128(0),
                 max_edge: 100,
                 loader: None,
                 fallback: None,
@@ -8550,6 +8702,7 @@ mod tests {
                 denoise: None,
                 options: Default::default(),
                 reduced: None,
+                in_memory: None,
             },
             origin: lcc_catalog::Source::File { path: "/tmp/test.jpg".to_string() },
             info: Default::default(),

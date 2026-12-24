@@ -12,7 +12,7 @@ import { Aside } from '@astrojs/starlight/components';
 <Shot name="hdr-controls" alt="The HDR button on in the Edit panel with the histogram showing the SDR and HDR range" menu="The HDR button is in the Light card" />
 
 - **HDR** button next to **Auto** and **B&W** at the top of the Edit panel: edits the photo with highlights above SDR white.
-- **Headroom limit**: 0 to 5 stops, marked on the HDR histogram.
+- **Headroom limit**: 0 to 5 stops, marked on the HDR histogram. Switching HDR on starts at 2.3 stops, as Lightroom Classic does; an edit that already has HDR on keeps its own limit.
 - **SDR rendition**: its own Brightness, Contrast, Highlights, Shadows, Whites, Clarity and a Blend, for thumbnails and SDR exports. **View ▸ Loupe Info ▸ HDR Preview** shows it.
 - **Visualize HDR** (`⇧H`): grey below SDR white, coloured bands for each stop above it.
 - **HDR display**: on an HDR display the loupe shows above SDR white (macOS EDR, Windows HDR, Wayland compositors with colour management). Partial: SDR displays are unchanged; checked on a few machines.

@@ -1,11 +1,11 @@
-//! The tiny tier of the grid's pictures: a small copy of every thumbnail the grid has shown,
+//! The tiny tier of the grid's and filmstrip's pictures: a small copy of every thumbnail they have shown,
 //! kept for the whole session, so a cell scrolled to after a far jump has a picture of its photo in
 //! its first frame (then sharpens as the real thumbnail arrives) instead of an empty cell with
 //! loading dots ("lowest and fastest resolution first, then the next cheap one, then anything
 //! bigger"). A copy is of the photo's look when it was made: it is shown only while the photo's
 //! settings are those, so a tiny never shows another look than the thumbnail that follows it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use lcc_catalog::PhotoId;
@@ -30,6 +30,9 @@ pub struct TinyPic {
 pub struct TinyTier {
     pics: HashMap<PhotoId, TinyPic>,
     shown: HashMap<PhotoId, Tex>,
+    /// Photos whose copy a cell asked for since the last [`Self::keep_shown`]: the filmstrip's, too, which the grid
+    /// doesn't know of.
+    used: HashSet<PhotoId>,
     /// The settings each photo's thumbnail was last asked for with: (job key, tag).
     asked: HashMap<PhotoId, (u64, usize)>,
 }
@@ -57,6 +60,7 @@ impl TinyTier {
     /// The texture of photo `id`'s tiny copy, made at once when there is a copy of the look at `tag`
     /// (a cell on screen has no thumbnail yet).
     pub fn show(&mut self, ctx: &egui::Context, id: PhotoId, tag: usize) -> Option<&Tex> {
+        self.used.insert(id);
         if self.shown.contains_key(&id) {
             if self.pics.get(&id).is_some_and(|p| p.tag == tag) {
                 return self.shown.get(&id);
@@ -90,10 +94,16 @@ impl TinyTier {
         self.shown.get(&id)
     }
 
-    /// Let go of the textures of photos not in `keep` (the copies stay).
-    pub fn keep_shown(&mut self, keep: &std::collections::HashSet<PhotoId>) {
-        self.shown.retain(|id, _| keep.contains(id));
-        self.asked.retain(|id, _| keep.contains(id));
+    /// Let go of the textures of photos not in `keep` that no cell showed since the last call (the copies stay).
+    pub fn keep_shown(&mut self, keep: &HashSet<PhotoId>) {
+        let used = std::mem::take(&mut self.used);
+        self.shown.retain(|id, _| keep.contains(id) || used.contains(id));
+    }
+
+    /// Forget what was asked for the photos whose thumbnail is no longer on its way (`pending` says which are): one
+    /// that arrives after its cell scrolled away still leaves a copy.
+    pub fn keep_asked(&mut self, pending: impl Fn(PhotoId) -> bool) {
+        self.asked.retain(|id, _| pending(*id));
     }
 
     /// Copies kept.
@@ -170,5 +180,26 @@ mod tests {
         assert!(tier.get(id).is_some());
         tier.note(id, 111, &img);
         assert!(tier.get(id).is_none(), "the real thumbnail arriving lets the copy's texture go");
+    }
+
+    /// The grid lets go of the textures it doesn't show at the end of each frame; a filmstrip cell's stays while the
+    /// cell is drawn (it isn't made again every frame) and goes once it no longer is.
+    #[test]
+    fn a_copy_shown_outside_the_grid_keeps_its_texture_while_it_is_drawn() {
+        let ctx = egui::Context::default();
+        let mut tier = TinyTier::default();
+        let img = lcc_raster::Rgba8 { width: 60, height: 40, data: vec![[10, 20, 30, 255]; 60 * 40] };
+        let id = PhotoId(7);
+        tier.asked(id, 1, 0xA);
+        tier.note(id, 1, &img);
+        let first = tier.show(&ctx, id, 0xA).expect("a copy").tex.id();
+        for _ in 0..3 {
+            tier.keep_shown(&HashSet::new());
+            assert_eq!(tier.show(&ctx, id, 0xA).map(|t| t.tex.id()), Some(first), "the same texture");
+        }
+        tier.keep_shown(&HashSet::new());
+        tier.keep_shown(&HashSet::new());
+        assert!(tier.get(id).is_none(), "not drawn any more: let go");
+        assert_eq!(tier.len(), 1, "the copy stays");
     }
 }

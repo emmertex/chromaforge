@@ -23,10 +23,13 @@ pub enum BackendChoice {
 /// it (empty or unknown names).
 pub fn parse_backends(s: &str) -> Option<BackendChoice> {
     let s = s.trim().to_ascii_lowercase();
+    // the shared "switched off" words, and `cpu` (a backend name for "compute on the CPU")
+    if crate::is_off_word(&s) || s == "cpu" {
+        return Some(BackendChoice::Off);
+    }
     match s.as_str() {
         "" => None,
         "auto" | "default" => Some(BackendChoice::Auto),
-        "off" | "none" | "cpu" | "0" | "false" | "no" => Some(BackendChoice::Off),
         // the window's OpenGL renderer (see `WindowRenderer`): compute keeps its default
         "glow" => Some(BackendChoice::Auto),
         _ => {

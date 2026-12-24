@@ -125,6 +125,7 @@ pub(crate) fn in_module(module: crate::module::ModuleId, id: &str) -> bool {
         "view.enterFullScreen",
         "view.filmstrip",
         "view.secondWindow",
+        "view.section",
     ];
     const LIBRARY: &[&str] = &[
         "view.",

@@ -229,21 +229,38 @@ impl Availability {
     /// stale answers are queued for the worker. Asking about a kept answer spares it once when its
     /// turn to be forgotten comes.
     pub fn exists(&self, path: &str) -> Option<bool> {
+        self.answer(path, true)
+    }
+
+    /// What is known of `path` without asking anyone to find out: the cached answer (`None` while unknown), and queues
+    /// no check and spares no answer. For what is worked out of many files at once (a catalogue's worth of cache keys),
+    /// which must not queue a check for each. Synchronous mode checks now, as [`Self::exists`] does: it has no cache,
+    /// and every question there is a fresh check (a command-line run or a test, where nothing waits on a frame).
+    pub fn peek(&self, path: &str) -> Option<bool> {
+        self.answer(path, false)
+    }
+
+    /// [`Self::exists`] (`ask`) and [`Self::peek`] (not): the one lookup of what is kept for `path`, which the two differ
+    /// in only by what asking does with it (marks it used, queues a check for one unknown or stale).
+    fn answer(&self, path: &str, ask: bool) -> Option<bool> {
         let Some(wake) = &self.background else {
             return Some((self.probe)(path));
         };
         let mut st = lock(&self.state);
-        let now = std::time::Instant::now();
-        let cached = st.known.get_mut(path).map(|kept| {
-            kept.used = true;
-            *kept
-        });
-        if cached.is_none_or(|kept| now.saturating_duration_since(kept.at) >= RECHECK) && !st.queued.contains(path) {
+        let kept = if ask {
+            st.known.get_mut(path).map(|kept| {
+                kept.used = true;
+                *kept
+            })
+        } else {
+            st.known.get(path).copied()
+        };
+        if ask && kept.is_none_or(|kept| std::time::Instant::now().saturating_duration_since(kept.at) >= RECHECK) && !st.queued.contains(path) {
             st.queued.insert(path.to_string());
             st.queue.push_back(path.to_string());
             self.start(st, wake);
         }
-        cached.map(|kept| kept.there)
+        kept.map(|kept| kept.there)
     }
 
     /// `path` was just written here (a file another device sent): it is there now, whatever was kept
@@ -939,6 +956,101 @@ mod tests {
         }
         wait_idle(&a);
         assert!(a.is_offline("moved"), "found gone: not forgotten with the answers found there");
+    }
+
+    /// [`Availability::peek`] in the mode the app runs in: what is kept, as it was kept, and nothing else: a file found
+    /// there, a file found gone and a file never asked about are three answers.
+    #[test]
+    fn peek_in_background_mode_gives_what_is_kept_for_each_kind_of_file() {
+        let mut a = Availability::default();
+        a.run_in_background(Arc::new(|| {}));
+        {
+            let mut st = lock(&a.state);
+            st.remember("oldest".into(), true);
+            st.remember("there".into(), true);
+            st.remember("gone".into(), false);
+        }
+        assert_eq!(a.peek("oldest"), Some(true));
+        assert_eq!(a.peek("there"), Some(true), "found there");
+        assert_eq!(a.peek("gone"), Some(false), "found gone");
+        assert_eq!(a.peek("never asked"), None, "unknown");
+        // and it is what exists says of the kept ones
+        assert_eq!(a.exists("there"), a.peek("there"));
+        assert_eq!(a.exists("gone"), a.peek("gone"));
+        // a file found there that was forgotten (past the limit) is unknown again, for both
+        let mut st = lock(&a.state);
+        for i in 0..MAX_THERE {
+            st.remember(format!("here {i}"), true);
+        }
+        assert_eq!(kept_there(&st, "oldest"), None, "forgotten");
+        drop(st);
+        assert_eq!(a.peek("oldest"), None, "a forgotten answer is unknown");
+        assert_eq!(a.peek("gone"), Some(false), "an answer found gone is kept for as long as it is gone");
+    }
+
+    /// Asking with `peek` starts no check and sends no path to the worker, however many files are asked about, and an
+    /// answer old enough to be checked again is given as it is, unqueued ([`Availability::exists`] queues it).
+    #[test]
+    fn peek_queues_no_check_not_for_an_unknown_file_nor_for_an_old_answer() {
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (a, calls) = counting(&gate);
+        for i in 0..200 {
+            assert_eq!(a.peek(&format!("unknown {i}")), None);
+        }
+        assert_eq!(a.pending(), 0, "nothing queued for the files not known");
+        assert!(!lock(&a.state).worker, "no worker started");
+        lock(&a.state).remember("old".into(), true);
+        age(&a, "old", RECHECK + Duration::from_secs(1));
+        for _ in 0..50 {
+            assert_eq!(a.peek("old"), Some(true), "the old answer is given as it is");
+        }
+        assert_eq!(a.pending(), 0, "and not queued to be checked again");
+        assert!(!lock(&a.state).worker, "still no worker");
+        gate.store(true, Ordering::SeqCst);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "nothing was checked");
+        // exists, asked the same way, does queue it: the two differ in that and nothing else
+        assert_eq!(a.exists("old"), Some(true));
+        wait_until("the old answer checked", || calls.load(Ordering::SeqCst) == 1);
+    }
+
+    /// Asking with `peek` does not spare an answer when its turn to be forgotten comes (a catalogue's worth of cache
+    /// keys is not the interface looking at the file).
+    #[test]
+    fn peek_does_not_spare_an_answer_from_being_forgotten() {
+        let mut a = Availability::default();
+        a.run_in_background(Arc::new(|| {}));
+        {
+            let mut st = lock(&a.state);
+            st.remember("peeked".into(), true);
+            st.remember("asked".into(), true);
+            for i in 0..MAX_THERE - 2 {
+                st.remember(format!("here {i}"), true);
+            }
+        }
+        assert_eq!(a.peek("peeked"), Some(true));
+        assert_eq!(a.exists("asked"), Some(true));
+        let mut st = lock(&a.state);
+        st.remember("new 1".into(), true);
+        st.remember("new 2".into(), true);
+        assert_eq!(kept_there(&st, "peeked"), None, "only peeked at: forgotten at its turn");
+        assert_eq!(kept_there(&st, "asked"), Some(true), "asked about: spared once");
+    }
+
+    /// Synchronous mode has no cache: `peek` checks now, every time, as `exists` does.
+    #[test]
+    fn peek_in_synchronous_mode_checks_now_every_time() {
+        let mut a = Availability::default();
+        let n = Arc::new(AtomicUsize::new(0));
+        let c = n.clone();
+        a.set_probe(Arc::new(move |p| {
+            c.fetch_add(1, Ordering::SeqCst);
+            p == "here"
+        }));
+        assert_eq!(a.peek("here"), Some(true));
+        assert_eq!(a.peek("gone"), Some(false));
+        assert_eq!(a.peek("gone"), Some(false));
+        assert_eq!(n.load(Ordering::SeqCst), 3, "a fresh check at every question");
+        assert_eq!(a.pending(), 0);
     }
 
     /// Probe counting its calls (holds each while `gate` is shut: a sleeping share).

@@ -9,7 +9,7 @@ mod homography;
 mod real;
 
 pub use crop::{CropGeometry, MAX_EXTEND, crop_fit_angle, max_inscribed_scale};
-pub use crop_drag::{CropHandle, MAX_RATIO, MIN_CROP_FRACTION, drag_crop, drag_crop_extended};
+pub use crop_drag::{CropHandle, DRAW_TURN_DELAY_DEG, MAX_RATIO, MIN_CROP_FRACTION, drag_crop, drag_crop_extended, draw_crop, draw_portrait};
 pub use homography::Homography;
 pub use real::{Interval, Real};
 

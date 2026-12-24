@@ -10,6 +10,8 @@ description = "Segmentation: SAM 3 (Segment Anything with Concepts) inference in
 workspace = true
 
 [dependencies]
+# opening a model file only if it is a plain file, and reading it up to a size (`plain_file`)
+lcc-readcap = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 

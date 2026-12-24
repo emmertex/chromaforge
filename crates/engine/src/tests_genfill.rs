@@ -35,6 +35,28 @@ fn pixel(s: &mut Session, x: f64, y: f64) -> [u8; 4] {
     img.data[py * img.width + px]
 }
 
+/// The mean rendered colour of the photo in a ring around (0.5, 0.5), clear of the patch a small spot there makes.
+fn ring_mean(s: &mut Session) -> [f32; 3] {
+    let id = s.active().unwrap();
+    let img = s.render_job(id, 400, 400, false, false).unwrap().run().rendered.unwrap().image;
+    let (cx, cy) = (img.width as f32 / 2.0, img.height as f32 / 2.0);
+    let (mut sum, mut n) = ([0.0f32; 3], 0.0f32);
+    for y in 0..img.height {
+        for x in 0..img.width {
+            let r = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt() / img.width as f32;
+            if (0.05..0.10).contains(&r)
+                && let Some(p) = img.data.get(y * img.width + x)
+            {
+                for c in 0..3 {
+                    sum[c] += f32::from(p[c]);
+                }
+                n += 1.0;
+            }
+        }
+    }
+    sum.map(|v| v / n.max(1.0))
+}
+
 /// A filler that paints the hole a strong blue, so the patch is easy to find in a render.
 fn blue() -> Filler {
     Arc::new(|w, h, rgb, mask, var| {
@@ -511,6 +533,7 @@ fn a_returned_patch_is_applied_as_returned_and_the_request_holds_no_overlay() {
     s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
     s.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
     let before = pixel(&mut s, 0.5, 0.5);
+    let around = ring_mean(&mut s);
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.03})).unwrap();
     s.execute("spot.generate", &json!({"provider": "bfl"})).unwrap();
     let (w, h, rgb, mask) = sent.lock().unwrap().clone().expect("the provider was sent a request");
@@ -521,22 +544,14 @@ fn a_returned_patch_is_applied_as_returned_and_the_request_holds_no_overlay() {
     // no overlay colour in the image: the mask's red must not be baked into the crop
     let red = rgb.as_chunks::<3>().0.iter().filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
     assert!(red * 200 < w * h, "{red} strongly red pixels in the request image");
-    // the patch, applied: the filler returned the mean of the request image outside the hole, and the middle of the
-    // hole shows that colour (display space)
+    // the patch, applied: it is scene-linear light matched to the photo around the hole, so in whatever look the photo
+    // has (every process draws the same scene light its own way, for the patch and for the photo around it alike) the
+    // middle of the hole is the colour of the render just outside it
     let after = pixel(&mut s, 0.5, 0.5);
-    let outside = mask.iter().filter(|m| **m < 128).count().max(1) as f32;
-    let mut mean = [0.0f32; 3];
-    for (px, m) in rgb.as_chunks::<3>().0.iter().zip(&mask) {
-        if *m < 128 {
-            for c in 0..3 {
-                mean[c] += f32::from(px[c]) / outside;
-            }
-        }
-    }
     for c in 0..3 {
         assert!(
-            (f32::from(after[c]) - mean[c]).abs() < 40.0,
-            "channel {c}: patch {after:?} vs the request's surroundings {mean:?} (before {before:?})"
+            (f32::from(after[c]) - around[c]).abs() < 40.0,
+            "channel {c}: patch {after:?} vs the rendered surroundings {around:?} (before {before:?})"
         );
     }
     assert!(after.iter().take(3).map(|v| u32::from(*v)).sum::<u32>() > 60, "a near-black patch: {after:?}");

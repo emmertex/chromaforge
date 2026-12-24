@@ -42,7 +42,7 @@ pub const HOST_FEATURES: &[&str] = &[
     // `homepage`, `repository`, `changelog` and `license` in the manifest, shown on the About tab
     // (`plugin.list` → `about`)
     "about",
-    // `quickAction` on a command: a button in the quick settings bar that runs it
+    // `quickAction` on a command: a button that runs it (the host shows these nowhere for now)
     "quickActions",
     // `updateUrl` in the manifest: the feed the Plug-in Manager checks for newer versions
     // (the Installed tab's update row), and `requires` in a feed entry
@@ -299,7 +299,7 @@ pub struct CommandDecl {
     /// progress reported through the `job.*` host calls, and continued with `{continue: state}`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub job: bool,
-    /// Also a button in the quick settings bar (host feature `quickActions`; an older host ignores
+    /// Also a button (the host shows these nowhere for now; host feature `quickActions`; an older host ignores
     /// it), drawn with the plug-in's icon and named by `label`; at most [`MAX_QUICK_ACTIONS`].
     #[serde(default, skip_serializing_if = "is_false")]
     pub quick_action: bool,
@@ -1093,7 +1093,7 @@ mod tests {
         assert!(!plain.publish.unwrap().batch, "runs are not told unless declared");
     }
 
-    /// A command may also be a quick settings bar button (`quickAction`), a few per plug-in; a
+    /// A command may also be a button (`quickAction`), a few per plug-in; a
     /// manifest without it reads as before, and serialises without it.
     #[test]
     fn quick_actions_are_flagged_commands_and_capped() {

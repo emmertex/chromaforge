@@ -133,6 +133,7 @@ mod notes_view;
 pub mod notifications;
 pub mod onboarding;
 pub mod overlay;
+pub mod overlay_commands;
 pub mod panel_widths;
 pub mod panels;
 pub mod pick;
@@ -144,7 +145,6 @@ pub mod preset_order;
 pub mod print_ui;
 pub mod progress;
 mod quality_scan;
-pub mod quick_bar;
 pub mod rating;
 pub mod read_originals;
 pub mod recheck;
@@ -241,6 +241,8 @@ mod tests_canvas_pan;
 #[cfg(test)]
 mod tests_capture_time;
 #[cfg(test)]
+mod tests_catalog_defaults;
+#[cfg(test)]
 mod tests_catalog_ui;
 #[cfg(test)]
 mod tests_chart_profile;
@@ -248,6 +250,8 @@ mod tests_chart_profile;
 mod tests_choose_buttons;
 #[cfg(test)]
 mod tests_classic;
+#[cfg(test)]
+mod tests_click_away;
 #[cfg(test)]
 mod tests_clipping;
 #[cfg(test)]
@@ -268,6 +272,8 @@ mod tests_copy_paste_dialogs;
 #[cfg(test)]
 mod tests_crop_aspects;
 #[cfg(test)]
+mod tests_crop_draw;
+#[cfg(test)]
 mod tests_crop_frame;
 #[cfg(test)]
 mod tests_crop_lock_kept;
@@ -275,6 +281,8 @@ mod tests_crop_lock_kept;
 mod tests_crop_move_box;
 #[cfg(test)]
 mod tests_crop_open_picture;
+#[cfg(test)]
+mod tests_crop_overlay_navigate;
 #[cfg(test)]
 mod tests_crop_rotate;
 #[cfg(test)]
@@ -334,6 +342,10 @@ mod tests_export_preview;
 #[cfg(test)]
 mod tests_export_preview_screen;
 #[cfg(test)]
+mod tests_extend_keys;
+#[cfg(test)]
+mod tests_eye_blink;
+#[cfg(test)]
 mod tests_film_strip;
 #[cfg(test)]
 mod tests_filmstrip;
@@ -349,6 +361,8 @@ mod tests_folder_add;
 mod tests_folder_drop;
 #[cfg(test)]
 mod tests_folder_poll;
+#[cfg(test)]
+mod tests_footer_switches;
 #[cfg(test)]
 mod tests_footer_tooltips;
 #[cfg(test)]
@@ -556,8 +570,6 @@ mod tests_progress;
 #[cfg(test)]
 mod tests_quality_scan_ui;
 #[cfg(test)]
-mod tests_quick_bar;
-#[cfg(test)]
 mod tests_quit_unsaved;
 #[cfg(test)]
 mod tests_rating;
@@ -588,6 +600,8 @@ mod tests_scroll;
 #[cfg(test)]
 mod tests_second_swap;
 #[cfg(test)]
+mod tests_section_keys;
+#[cfg(test)]
 mod tests_settings_back;
 #[cfg(test)]
 mod tests_settings_categories;
@@ -602,6 +616,10 @@ mod tests_settings_tab_row;
 #[cfg(test)]
 mod tests_settings_window;
 #[cfg(test)]
+mod tests_show_collection;
+#[cfg(test)]
+mod tests_side_column_panels;
+#[cfg(test)]
 mod tests_slider_drag;
 #[cfg(test)]
 mod tests_slider_reset;
@@ -609,6 +627,8 @@ mod tests_slider_reset;
 mod tests_slideshow_show;
 #[cfg(test)]
 mod tests_solo_sections;
+#[cfg(test)]
+mod tests_source_rules_ui;
 #[cfg(test)]
 mod tests_source_union_ui;
 #[cfg(test)]
@@ -1355,6 +1375,9 @@ pub struct LccApp {
     pub(crate) nav_buttons: Vec<egui::PointerButton>,
     /// Puts back mouse-button releases the window integration dropped (see `pointer_repair`).
     pointer_repair: pointer_repair::PointerRepair,
+    /// Takes a click away from an open popup, or from a text field onto a photo, out of the events, so it only
+    /// dismisses what was open (`popup_guard`).
+    pub(crate) popup_shield: popup_guard::Shield,
     /// Ends the press of a touch the system cancelled, with no click (see `pointer_repair`).
     touch_cancel: pointer_repair::TouchCancel,
     styled: bool,
@@ -1441,8 +1464,8 @@ pub struct LccApp {
     pub(crate) hq_drag: region::HqDrag,
     /// The eye focus strip's results and crops (`view.eyeFocus`).
     pub(crate) eye_strip: eye_strip::EyeStrip,
-    /// The quick settings bar in the module bar (`quick_bar`): its fade and the entry it flashes.
-    pub(crate) quick_bar: quick_bar::QuickBar,
+    /// The footer switch that blinks (the Eye Focus switch after the strip's ✕ hides the strip).
+    pub(crate) footer_flash: panels::footer_table::Flash,
     /// Where the activity stack ended last frame (None: not shown), so overlays under it keep clear.
     pub(crate) activity_bottom: Option<f32>,
     /// The eye job key of the photo the strip shows (for `ui.inspect`).
@@ -1910,6 +1933,7 @@ impl LccApp {
             nav_buttons: vec![],
             pointer_repair: pointer_repair::PointerRepair::default(),
             touch_cancel: pointer_repair::TouchCancel::default(),
+            popup_shield: popup_guard::Shield::default(),
             styled: false,
             font_language: i18n::Locale::En,
             chinese_font: None,
@@ -1947,7 +1971,7 @@ impl LccApp {
             still_refine: Default::default(),
             hq_drag: Default::default(),
             eye_strip: Default::default(),
-            quick_bar: Default::default(),
+            footer_flash: Default::default(),
             activity_bottom: None,
             eye_key: None,
             whole_since: None,
@@ -2106,7 +2130,19 @@ impl LccApp {
         }
     }
 
+    /// What a person's command says beyond a script's: Save Quick Collection, which has no dialog to say it,
+    /// shows the collection it made. ([`LccApp::run_typed`], an agent's way in, adds nothing.)
+    fn as_a_person(id: &str, mut params: Value) -> Value {
+        if id == "album.saveQuick" {
+            let mut object = params.as_object().cloned().unwrap_or_default();
+            object.entry("show").or_insert(Value::Bool(true));
+            params = Value::Object(object);
+        }
+        params
+    }
+
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        let params = Self::as_a_person(id, params);
         let again = Self::asked_again(id, &params);
         self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e))
     }
@@ -2128,6 +2164,7 @@ impl LccApp {
     /// Commands that belong together (begin, set and end of an interaction; a step that only makes sense after the one
     /// before) are [`LccApp::run_sequence_reported`], which stops at the first failure.
     pub fn run_reported(&mut self, ctx: &egui::Context, id: &str, params: Value) -> Option<Value> {
+        let params = Self::as_a_person(id, params);
         let again = Self::asked_again(id, &params);
         match self.run_typed(id, params) {
             Ok(reply) => Some(reply),
@@ -4062,6 +4099,8 @@ impl LccApp {
         // (on what egui gets: the Modern layout's scroller holds presses back)
         self.touch_cancel.end(raw);
         view_state::mirror_input(self, raw);
+        // (after the mirroring: it asks what is under the pointer, where egui will see it)
+        self.popup_shield.filter(raw);
     }
 
     /// Take the mouse's Back / Forward button events (`Extra1` / `Extra2`) out of `raw` and keep
@@ -4327,8 +4366,10 @@ impl LccApp {
         // (issue #1363: at `ui=trace`, a UI thread that hangs here leaves `frame_layout` in the in-flight file)
         let span = lcc_diag::span_at(lcc_diag::Level::Trace, lcc_diag::Subsystem::Ui, "frame_layout", lcc_diag::Class::Top, &[]);
         let ctx = ui.ctx().clone();
+        self.popup_shield.dismiss(&ctx);
         self.layout(ui);
         popup_guard::end(self, &ctx);
+        self.popup_shield.publish(&ctx, self.widgets.iter().filter(|(w, _)| w.starts_with("menu:")).map(|(_, r)| *r));
         popup_typeahead::settle(ui.ctx());
         span.finish(lcc_diag::Outcome::Ok);
     }
@@ -4395,6 +4436,7 @@ impl LccApp {
             slideshow_show::frame(self, &ctx);
             panels::toast(self, &ctx);
             drop_overlay::show(self, &ctx);
+            panels::right::keyword_box_gone(self, &ctx);
             self.widgets = widgets::take_registry(&ctx);
             self.end_frame(&ctx, t0);
             return;
@@ -4484,6 +4526,7 @@ impl LccApp {
         slideshow_show::frame(self, &ctx);
         panels::toast(self, &ctx);
         drop_overlay::show(self, &ctx);
+        panels::right::keyword_box_gone(self, &ctx);
         self.lap(&mut lap, "panel.overlays");
         self.widgets = widgets::take_registry(&ctx);
         self.text_focus = ctx.egui_wants_keyboard_input();

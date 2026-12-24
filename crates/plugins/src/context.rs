@@ -523,8 +523,64 @@ pub(crate) struct CallContext<'a> {
 const START_FROM_COMMAND: &str =
     "background work starts from a command the user runs (not from a hook or queued work); the user stops it in the Plug-in Manager";
 
+/// `path` as text, for a record that keeps it as text: a path that isn't valid UTF-8 would come
+/// back as another one, so it is refused.
+pub(crate) fn utf8_path(method: &str, path: &std::path::Path) -> Result<String, String> {
+    path.to_str()
+        .map(str::to_string)
+        .ok_or_else(|| format!("{method}: {}: the folder's name isn't valid text, which a watch can't keep", path.display()))
+}
+
+/// What stops a long host call (`fs.copy`, `program.run`, `http.request`, `sftp.*`): the job's
+/// cancel; outside a job the call's stop (a background hook at app quit) or its wall-clock budget.
+/// One rule, so a change to it is made once.
+pub(crate) struct Stopper<'a> {
+    job: Option<&'a dyn JobReporter>,
+    halt: Option<&'a dyn JobReporter>,
+    deadline: Option<std::time::Instant>,
+    out_of_time: std::sync::atomic::AtomicBool,
+}
+
+impl<'a> Stopper<'a> {
+    pub(crate) fn new(job: Option<&'a dyn JobReporter>, halt: Option<&'a dyn JobReporter>, deadline: Option<std::time::Instant>) -> Self {
+        Stopper { job, halt, deadline, out_of_time: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    /// Whether the call should stop now (and, when the budget is why, remembers it).
+    pub(crate) fn should_stop(&self) -> bool {
+        match self.job {
+            Some(j) => j.cancelled(),
+            None if self.halt.is_some_and(|s| s.cancelled()) => true,
+            None => {
+                let late = self.deadline.is_some_and(|d| std::time::Instant::now() >= d);
+                self.out_of_time.store(late, std::sync::atomic::Ordering::Relaxed);
+                late
+            }
+        }
+    }
+
+    /// The call's budget ran out at the last [`Stopper::should_stop`].
+    pub(crate) fn out_of_time(&self) -> bool {
+        self.out_of_time.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The stop that ended a call that `failed` (outside a job): the one to name in its error.
+    pub(crate) fn halted(&self, failed: bool) -> Option<&'a dyn JobReporter> {
+        self.halt.filter(|s| failed && s.cancelled())
+    }
+}
+
+/// The error of a transfer outside a job that the call's wall-clock budget cut short.
+pub(crate) fn budget_ran_out(verb: &str) -> String {
+    format!("the call's time budget ran out (a command declared as a job (\"job\": true) may {verb} for as long as it takes)")
+}
+
 /// Whether host call `method` with `p` changes something: refused in a read-only call.
 fn writes(method: &str, p: &Value) -> bool {
+    // (the `sftp.*` methods say for themselves: one table, [`crate::sftp::Method`])
+    if let Some(m) = crate::sftp::Method::parse(method) {
+        return m.writes();
+    }
     match method {
         "metadata.setStandard"
         | "library.add"
@@ -549,11 +605,6 @@ fn writes(method: &str, p: &Value) -> bool {
         | "program.run"
         | "convert.toDng"
         | "job.spawn"
-        | "sftp.mkdir"
-        | "sftp.rename"
-        | "sftp.remove"
-        | "sftp.upload"
-        | "sftp.download"
         | "print.send"
         | "watch.start"
         | "watch.stop"
@@ -913,9 +964,7 @@ impl CallContext<'_> {
             }
             "convert.toDng" => self.convert_dng(p),
             "job.spawn" => self.job_spawn(p),
-            "sftp.hostKey" | "sftp.stat" | "sftp.list" | "sftp.mkdir" | "sftp.rename" | "sftp.remove" | "sftp.upload" | "sftp.download" => {
-                self.sftp_call(method, p)
-            }
+            _ if crate::sftp::Method::parse(method).is_some() => self.sftp_call(method, p),
             "print.printers" | "print.info" | "print.send" | "print.status" => self.print_call(method, p),
             "watch.start" | "watch.stop" | "watch.list" | "timer.start" | "timer.stop" => self.background_call(method, p),
             _ => Err(format!("unknown host method {method:?}")),
@@ -1010,7 +1059,7 @@ impl CallContext<'_> {
                     Some(_) => return Err(format!("{method}: `patterns` must be a list of file-name patterns (\"*.cr3\")")),
                 };
                 check_patterns(&patterns).map_err(|e| format!("{method}: {e}"))?;
-                let spec = WatchSpec { id, path: path.to_string_lossy().into_owned(), recursive, patterns };
+                let spec = WatchSpec { id, path: utf8_path(method, &path)?, recursive, patterns };
                 self.background.lock().unwrap_or_else(PoisonError::into_inner).start_watch(spec.clone()).map_err(|e| format!("{method}: {e}"))?;
                 self.background_changed = true;
                 Ok(json!({"id": spec.id, "path": spec.path, "recursive": spec.recursive, "patterns": spec.patterns}))
@@ -1264,28 +1313,22 @@ impl CallContext<'_> {
         }
         crate::safe_io::exists_check(&to, overwrite).map_err(|e| format!("{e} ({})", crate::paths::shown(&to)))?;
         let req = CopyRequest { from, to, expect_hash, overwrite };
-        let (job, deadline, halt) = (self.job, self.deadline, self.stop);
-        let mut out_of_time = false;
-        let mut tick = |done: u64| match job {
-            Some(j) => {
+        let (job, stop) = (self.job, Stopper::new(self.job, self.stop, self.deadline));
+        let mut tick = |done: u64| {
+            if let Some(j) = job {
                 j.progress(done, size, JobUnit::Bytes);
-                !j.cancelled()
             }
-            None if halt.is_some_and(|s| s.cancelled()) => false,
-            None => {
-                out_of_time = deadline.is_some_and(|d| std::time::Instant::now() >= d);
-                !out_of_time
-            }
+            !stop.should_stop()
         };
         let started = std::time::Instant::now();
         let r = self.host.copy_file(&req, &mut tick);
         if job.is_some() {
             self.paused = self.paused.saturating_add(started.elapsed());
         }
-        if let Some(halt) = halt.filter(|s| r.is_err() && s.cancelled()) {
+        if let Some(halt) = stop.halted(r.is_err()) {
             return Err(format!("fs.copy: {} (copying {})", stopped(halt), crate::paths::shown(&req.from)));
         }
-        if out_of_time && r.is_err() {
+        if stop.out_of_time() && r.is_err() {
             return Err(format!(
                 "fs.copy: the call's time budget ran out (a command declared as a job (\"job\": true) may copy for as long as it takes; copying {})",
                 crate::paths::shown(&req.from)
@@ -1435,25 +1478,17 @@ impl CallContext<'_> {
             ));
         }
         let req = self.prepare_run(p)?;
-        let (job, deadline, halt) = (self.job, self.deadline, self.stop);
-        let mut out_of_time = false;
-        let mut stop = || match job {
-            Some(j) => j.cancelled(),
-            None if halt.is_some_and(|s| s.cancelled()) => true,
-            None => {
-                out_of_time = deadline.is_some_and(|d| std::time::Instant::now() >= d);
-                out_of_time
-            }
-        };
+        let (job, stopper) = (self.job, Stopper::new(self.job, self.stop, self.deadline));
+        let mut stop = || stopper.should_stop();
         let started = std::time::Instant::now();
         let r = self.host.run_program(req, &mut stop);
         if job.is_some() {
             self.paused = self.paused.saturating_add(started.elapsed());
         }
-        if let Some(halt) = halt.filter(|s| r.is_err() && s.cancelled()) {
+        if let Some(halt) = stopper.halted(r.is_err()) {
             return Err(format!("{id}: {}; it goes on, and what it makes won't come back to this call", stopped(halt)));
         }
-        if out_of_time && r.is_err() {
+        if stopper.out_of_time() && r.is_err() {
             return Err(format!(
                 "{id}: the call's time budget ran out while waiting for it (it goes on); a job may wait for as long as it takes, for a program with `hooks: true`"
             ));
@@ -1604,18 +1639,10 @@ impl CallContext<'_> {
         };
         // stops the transfer once the job is cancelled or (outside a job) the budget runs out;
         // in a job, its bytes go to the row
-        let (job, deadline, halt) = (self.job, self.deadline, self.stop);
-        let out_of_time = AtomicBool::new(false);
+        let (job, halt) = (self.job, self.stop);
+        let stopper = Stopper::new(self.job, self.stop, self.deadline);
         let stop = || {
-            let stop = match job {
-                Some(j) => j.cancelled(),
-                None if halt.is_some_and(|s| s.cancelled()) => true,
-                None => {
-                    let late = deadline.is_some_and(|d| std::time::Instant::now() >= d);
-                    out_of_time.store(late, Ordering::Relaxed);
-                    late
-                }
-            };
+            let stop = stopper.should_stop();
             if stop {
                 cancel.store(true, Ordering::Relaxed);
             }
@@ -1692,9 +1719,7 @@ impl CallContext<'_> {
         }
         match r {
             Ok(v) => Ok(v),
-            Err(lcc_net::NetError::Cancelled) if out_of_time.load(Ordering::Relaxed) => Err(format!(
-                "{M} {host}: the call's time budget ran out (a command declared as a job (\"job\": true) may transfer for as long as it takes)"
-            )),
+            Err(lcc_net::NetError::Cancelled) if stopper.out_of_time() => Err(format!("{M} {host}: {}", budget_ran_out("transfer"))),
             Err(lcc_net::NetError::Cancelled) => Err(job.or(halt).map_or_else(|| "cancelled".into(), stopped)),
             Err(lcc_net::NetError::UntrustedCertificate { .. }) => {
                 let (fp, why) = met.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_default();
@@ -1783,4 +1808,22 @@ fn installs(decl: &crate::ProgramDecl, mut found: Vec<crate::Found>) -> Vec<crat
 
 fn denied(r: &Request) -> String {
     format!("permission `{r}` not granted to this plug-in")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    /// A folder whose name isn't text is refused where a watch would keep it as another folder's name.
+    #[test]
+    fn a_watched_folder_must_be_kept_as_the_folder_it_is() {
+        let plain = std::path::Path::new("/photos/\u{e9}t\u{e9}");
+        assert_eq!(utf8_path("watch.start", plain).as_deref(), Ok("/photos/\u{e9}t\u{e9}"));
+        let not_text = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/photos/a\xffb"));
+        let e = utf8_path("watch.start", not_text).unwrap_err();
+        assert!(e.starts_with("watch.start: ") && e.contains("isn't valid text"), "{e}");
+        let at_end = std::path::Path::new(std::ffi::OsStr::from_bytes(b"/photos/\xc3"));
+        assert!(utf8_path("watch.start", at_end).is_err(), "a cut-off character");
+    }
 }

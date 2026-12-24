@@ -1,0 +1,3 @@
+## Library
+
+- **Immich keeps one asset per photo across a service's collections:** publishing a photo that another collection of the same Immich service already published, unchanged since, adds that asset to the new album instead of rendering and uploading it again, so a photo imported from Lightroom's publish service no longer shows twice in the Immich timeline. Re-publishing uploads the new render once and moves every album, the stack and shared links from the old render to it, so all the service's collections show the new version and are up to date; a heart given in Immich carries over. The old render leaves every album; it goes to the trash only when the app uploaded it, and any other (such as Lightroom's) stays in the timeline, named in the app log. (#2501)

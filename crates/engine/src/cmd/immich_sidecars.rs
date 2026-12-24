@@ -597,10 +597,10 @@ fn placeholder_png(seed: u64) -> Option<Vec<u8>> {
     lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).ok()
 }
 
-/// The photo's capture time as `fileCreatedAt` (`YYYY-MM-DDTHH:MM:SS.000Z` when it has no zone).
+/// The photo's capture time as `fileCreatedAt` (a UTC date-time: [`lcc_immich::dates::upload_time`]).
 fn created_iso(p: &lcc_catalog::Photo) -> String {
     let c = p.captured.clone().unwrap_or_else(|| p.imported.clone());
-    if c.len() == 19 { format!("{c}.000Z") } else { c }
+    lcc_immich::dates::upload_time(&lcc_catalog::dates::capture_start(&c))
 }
 
 /// Replace a managed asset's whole sidecar: read the one Immich holds, merge the app's packet into

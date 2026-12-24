@@ -33,6 +33,7 @@ guard.detail(&file_name);
   - `Cancel::Drop(why)`: safe to cut off (read-only, atomic write, redone on restart); no Quit prompt/wait, still logged on exit.
   - `guard.warn_on_stop(text)`: external wait losing work if stopped (e.g. plugin wait); replaces `✕` with *"Stop Waiting…"* prompt (`stopWarning` in `activity.list`; `activity.cancel`/Quit Anyway still stop immediately).
 - **Pause & settings**: `guard.set_controls(Some(Controls { paused, pause, resume, settings_tab, settings_section }))` adds `activity:pause:<id>`/`activity:resume:<id>` and `activity:settings:<id>` (reported as `controls`). Keep row alive with detail `"Paused"`.
+- **Every raw thread start is listed** in `crates/engine/threads.json` (`cargo xtask threads`, in `ci --fast`): `row` for work that holds its own row, `caller` when the caller's row covers it, `scoped`, `infra` or `test` with a one-line reason. A new `thread::spawn` or `Builder::spawn` outside test code fails the check until it is listed; work a person starts or waits for gets a row, not an `infra` entry. The check reads source text: a spawn made inside a macro, through a `Builder` kept in a variable, or on a scope handle passed in as a parameter is not seen, and it does not check that a `row` entry really holds a row.
 - **Quiet periodic work**: `tasks::spawn(.., Row::None("why"), ..)` vs `Row::Show(kind, cancel)`. Only production `Row::None` is auto-import folder listing.
 
 ## Batches

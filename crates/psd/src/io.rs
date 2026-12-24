@@ -2,7 +2,12 @@
 
 use crate::error::{PsdError, Result};
 
-/// UTF-16 code units capped at `max` without splitting a surrogate pair (shared by `.aco`/`.ase` writers).
+/// Longest swatch/contour name read or written by the `.aco`, `.ase` and `.shc` readers and writers,
+/// in UTF-16 code units (Photoshop's own limit is far lower). The one statement of that cap.
+pub(crate) const MAX_NAME_UNITS: usize = 1024;
+
+/// UTF-16 code units capped at `max` without splitting a surrogate pair (shared by the swatch,
+/// contour, brush and pattern writers).
 pub(crate) fn utf16_units(name: &str, max: usize) -> Vec<u16> {
     let mut units = Vec::new();
     for c in name.chars() {
@@ -37,7 +42,7 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn remaining(&self) -> usize {
-        self.data.len() - self.pos
+        self.data.len().saturating_sub(self.pos)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -45,15 +50,16 @@ impl<'a> Reader<'a> {
     }
 
     pub(crate) fn peek_rest(&self) -> &'a [u8] {
-        &self.data[self.pos..]
+        self.data.get(self.pos..).unwrap_or_default()
     }
 
     pub(crate) fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         if n > self.remaining() {
             return Err(PsdError::UnexpectedEof { offset: self.pos, needed: n - self.remaining() });
         }
-        let s = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let end = self.pos.checked_add(n).ok_or(PsdError::LimitExceeded("length overflow"))?;
+        let s = self.data.get(self.pos..end).ok_or(PsdError::UnexpectedEof { offset: self.pos, needed: n })?;
+        self.pos = end;
         Ok(s)
     }
 
@@ -244,6 +250,43 @@ pub(crate) fn read_unicode_units(r: &mut Reader<'_>) -> Result<Vec<u16>> {
     Ok(v)
 }
 
+/// A UTF-16 name as read by [`read_utf16_name`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Utf16Name {
+    /// The name: at most the cap's units, trailing NULs removed, unpaired surrogates replaced.
+    pub text: String,
+    /// Units past the cap were dropped and at least one of them was not a NUL.
+    pub truncated: bool,
+    /// The last unit the file counted for the name was a NUL.
+    pub terminated: bool,
+}
+
+/// Reads `count` big-endian UTF-16 units, keeps the first `cap` and consumes the rest. The one
+/// name reader of the swatch, contour, brush and pattern parsers.
+///
+/// `count` is checked against the bytes left before anything is allocated, and at most `cap`
+/// units are held. A cut that would end between the halves of a surrogate pair also drops the
+/// first half, so the cut never leaves an unpaired surrogate (the writers cut the same way, see
+/// [`utf16_units`]). The caller decides what an over-long name means: the readers here keep the
+/// first `cap` units and say so through [`Utf16Name::truncated`]; a format that refuses one
+/// checks `count` before calling.
+pub(crate) fn read_utf16_name(r: &mut Reader<'_>, count: u64, cap: usize) -> Result<Utf16Name> {
+    r.check_count(count, 2)?;
+    let n = usize::try_from(count).map_err(|_| PsdError::LimitExceeded("name length exceeds address space"))?;
+    let raw = r.bytes(n.checked_mul(2).ok_or(PsdError::LimitExceeded("name length exceeds address space"))?)?;
+    let all = raw.as_chunks::<2>().0;
+    let keep = n.min(cap);
+    let mut units: Vec<u16> = all.iter().take(keep).map(|c| u16::from_be_bytes(*c)).collect();
+    let truncated = all.iter().skip(keep).any(|c| *c != [0, 0]);
+    if truncated && units.last().is_some_and(|u| (0xD800..0xDC00).contains(u)) {
+        units.pop();
+    }
+    while units.last() == Some(&0) {
+        units.pop();
+    }
+    Ok(Utf16Name { text: String::from_utf16_lossy(&units), truncated, terminated: all.last() == Some(&[0, 0]) })
+}
+
 pub(crate) fn write_unicode_units(out: &mut Vec<u8>, units: &[u16]) {
     out.put_u32(units.len() as u32);
     for &u in units {
@@ -292,5 +335,104 @@ mod tests {
         assert_eq!(read_unicode_units(&mut r).unwrap(), vec![0x48, 0x69, 0]);
         let mut r = Reader::new(&[0xff, 0xff, 0xff, 0xff]);
         assert!(read_unicode_units(&mut r).is_err());
+    }
+
+    fn be(units: &[u16]) -> Vec<u8> {
+        units.iter().flat_map(|u| u.to_be_bytes()).collect()
+    }
+
+    fn name(units: &[u16], cap: usize) -> Utf16Name {
+        let b = be(units);
+        read_utf16_name(&mut Reader::new(&b), units.len() as u64, cap).unwrap()
+    }
+
+    #[test]
+    fn utf16_name_cap_boundary() {
+        let a = |n: usize| vec![u16::from(b'a'); n];
+        // Just below, at and just above the cap: only the unit past it is dropped, and says so.
+        for (n, kept, truncated) in [(3usize, 3usize, false), (4, 4, false), (5, 4, true)] {
+            let got = name(&a(n), 4);
+            assert_eq!((got.text.len(), got.truncated), (kept, truncated), "{n} units, cap 4");
+        }
+        // A NUL past the cap is the terminator, not lost text.
+        let mut v = a(4);
+        v.push(0);
+        let got = name(&v, 4);
+        assert_eq!((got.text.as_str(), got.truncated, got.terminated), ("aaaa", false, true));
+        // Interior and trailing NULs: only trailing ones are removed.
+        assert_eq!(name(&[0x61, 0, 0x62, 0, 0], 16).text, "a\0b");
+        assert_eq!(name(&[], 4), Utf16Name { text: String::new(), truncated: false, terminated: false });
+    }
+
+    #[test]
+    fn utf16_name_cut_never_splits_a_surrogate_pair() {
+        // U+1F600 is the pair D83D DE00; cap 3 lands between its halves.
+        let units = [0x61, 0x62, 0xD83D, 0xDE00, 0x63];
+        let got = name(&units, 3);
+        assert_eq!(got.text, "ab", "the first half goes with the second");
+        assert!(got.truncated);
+        // A pair that fits whole is kept.
+        assert_eq!(name(&units, 4).text, "ab\u{1F600}");
+    }
+
+    #[test]
+    fn utf16_name_counts_beyond_the_data_are_errors() {
+        let b = be(&[0x61, 0x62]);
+        for count in [3u64, u64::from(u32::MAX), u64::MAX] {
+            assert!(read_utf16_name(&mut Reader::new(&b), count, 1024).is_err(), "{count}");
+        }
+        // A cap of zero keeps nothing but still consumes the units.
+        let mut r = Reader::new(&b);
+        let got = read_utf16_name(&mut r, 2, 0).unwrap();
+        assert_eq!((got.text.as_str(), got.truncated, r.remaining()), ("", true, 0));
+    }
+
+    /// The swatch, contour and palette readers cut a name the same way (they used to carry a copy
+    /// of the reader each).
+    #[test]
+    fn swatch_and_contour_readers_agree_on_an_over_long_name() {
+        let mut units = vec![u16::from(b'a'); MAX_NAME_UNITS - 1];
+        units.extend([0xD83D, 0xDE00]); // the pair straddles the cap
+        units.extend([u16::from(b'z'); 5]);
+        units.push(0);
+        let want = "a".repeat(MAX_NAME_UNITS - 1);
+        let n32 = (units.len() as u32).to_be_bytes();
+        let n16 = (units.len() as u16).to_be_bytes();
+
+        let mut aco = vec![0, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        aco.extend(n32);
+        aco.extend(be(&units));
+        assert_eq!(crate::aco::parse(&aco).unwrap().swatches[0].name, want);
+
+        let mut shc = b"8BFS".to_vec();
+        shc.extend([0, 1, 0, 0, 0, 1, 0, 0, 0, 1]);
+        shc.extend(n32);
+        shc.extend(be(&units));
+        shc.extend([0, 0]); // no points
+        shc.extend([0; 8]);
+        assert_eq!(crate::shc::parse(&shc).unwrap()[0].name, want);
+
+        let mut ase = b"ASEF".to_vec();
+        ase.extend([0, 1, 0, 0, 0, 0, 0, 1, 0, 1]);
+        let mut body = n16.to_vec();
+        body.extend(be(&units));
+        body.extend(b"Gray");
+        body.extend(0f32.to_bits().to_be_bytes());
+        body.extend([0, 2]);
+        ase.extend((body.len() as u32).to_be_bytes());
+        ase.extend(body);
+        let parsed = crate::ase::parse(&ase).unwrap();
+        let crate::ase::AseEntry::Swatch(s) = &parsed.entries[0] else { panic!("a swatch") };
+        assert_eq!(s.name, want);
+    }
+
+    #[test]
+    fn reader_never_reads_past_the_end() {
+        let mut r = Reader::new(&[1, 2, 3]);
+        assert!(r.bytes(usize::MAX).is_err());
+        assert_eq!(r.remaining(), 3);
+        assert!(r.skip(4).is_err());
+        assert_eq!(r.bytes(3).unwrap(), &[1, 2, 3]);
+        assert!(r.peek_rest().is_empty() && r.u8().is_err());
     }
 }

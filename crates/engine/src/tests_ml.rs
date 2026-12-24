@@ -46,6 +46,22 @@ fn session() -> Session {
     s
 }
 
+/// An embedder that fails with [`JobError::Device`] while it runs on the graphics card and is `inner` on the CPU: the
+/// queue's GPU-then-CPU re-run (`crate::ml`'s jobs must be able to run twice).
+pub(crate) struct FailsOnGpu(pub Arc<dyn lcc_ml::Encoder>);
+
+impl lcc_ml::Encoder for FailsOnGpu {
+    fn manifest(&self) -> &lcc_ml::ModelManifest {
+        self.0.manifest()
+    }
+    fn encode_images(&self, batch: &[lcc_ml::RgbImage], ctx: &Ctx) -> Result<Vec<Vec<f32>>, JobError> {
+        if ctx.device().is_gpu() { Err(JobError::Device("device lost".into())) } else { self.0.encode_images(batch, ctx) }
+    }
+    fn encode_text(&self, text: &str, ctx: &Ctx) -> Result<Vec<f32>, JobError> {
+        if ctx.device().is_gpu() { Err(JobError::Device("device lost".into())) } else { self.0.encode_text(text, ctx) }
+    }
+}
+
 /// A job that runs until `open` is set or it is cancelled.
 fn held(key: &str, open: Arc<AtomicBool>, started: Arc<AtomicBool>) -> Job<Output> {
     Job::new(key, move |ctx: &Ctx| -> Result<Output, JobError> {

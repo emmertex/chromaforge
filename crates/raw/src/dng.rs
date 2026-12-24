@@ -520,7 +520,8 @@ fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, f
         };
         // a TIFF that is not a DNG may leave the layout out: RGGB from the sensor origin
         let assumed = [0u8, 1, 1, 2];
-        let pat = match raw.bytes(t::CFA_PATTERN_EP) {
+        let stated = raw.bytes(t::CFA_PATTERN_EP);
+        let pat = match stated {
             Some(p) => p,
             None if format != RawFormat::Dng && (rows, cols) == (2, 2) => &assumed,
             None => return Err(RawError::Corrupt("missing CFAPattern".into())),
@@ -537,14 +538,16 @@ fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, f
         if cpp != 1 {
             return Err(RawError::Unsupported("CFA data with several samples per pixel".into()));
         }
-        // the tag is anchored at the top-left of the ActiveArea (DNG spec); `RawImage::cfa` is anchored at the
-        // sensor origin (the crop to the active area shifts it back), so move the anchor out by the area's offset
+        // a stated tag is anchored at the top-left of the ActiveArea (DNG spec); `RawImage::cfa`, like the assumed layout
+        // above, is anchored at the sensor origin (the crop to the active area shifts it back), so move a stated
+        // pattern's anchor out by the area's offset
         // (the app's own DNGs from before the writer followed the spec carry the sensor-origin pattern; they are marked by
         // a bare app-name Software tag ([`crate::dngwrite::is_legacy_software`]), the writer now says
         // [`crate::dngwrite::software`], and keep their original reading)
         let at_origin = Cfa { width: cols, height: rows, pattern };
         let legacy_writer = [raw, ifd0].iter().any(|i| i.string(t::SOFTWARE).as_deref().is_some_and(crate::dngwrite::is_legacy_software));
-        Some(if legacy_writer { at_origin } else { at_origin.shifted(cols - active_area.x % cols, rows - active_area.y % rows) })
+        let from_origin = legacy_writer || stated.is_none();
+        Some(if from_origin { at_origin } else { at_origin.shifted(cols - active_area.x % cols, rows - active_area.y % rows) })
     } else {
         None
     };
@@ -1205,6 +1208,38 @@ mod tests {
             let (w, h) = img.into_info().developed_size();
             assert_eq!((w as u32, h as u32), want, "{what}: the metadata and the developed size agree");
         }
+    }
+
+    /// An assumed layout (a non-DNG file without `CFAPattern`) is RGGB from the sensor origin whatever the active area's
+    /// offset is; a stated one counts from the active area's top-left corner. Odd and even offsets on each axis.
+    #[test]
+    fn an_assumed_cfa_counts_from_the_sensor_origin_and_a_stated_one_from_the_active_area() {
+        use lcc_tiff::Value;
+        let (w, h) = (8u32, 6u32);
+        let stored = vec![100u16; (w * h) as usize];
+        for (top, left, shifted) in [(0u32, 0u32, "RGGB"), (0, 1, "GRBG"), (1, 0, "GBRG"), (1, 1, "BGGR"), (2, 2, "RGGB")] {
+            let area = (t::ACTIVE_AREA, Value::Long(vec![top, left, h, w]));
+            let name = |bytes: &[u8]| {
+                let img = decode_as(bytes, Mode::Full, RawFormat::CfaTiff).unwrap();
+                img.cfa.as_ref().map(Cfa::name)
+            };
+            let stated = cfa_dng(w, h, &stored, std::slice::from_ref(&area));
+            assert_eq!(name(&stated).as_deref(), Some(shifted), "stated, {top} {left}");
+            let assumed = without_tag(&stated, t::CFA_PATTERN_EP);
+            assert_eq!(name(&assumed).as_deref(), Some("RGGB"), "assumed, {top} {left}");
+            // a DNG may not leave the layout out
+            assert!(decode_as(&assumed, Mode::Full, RawFormat::Dng).is_err());
+        }
+    }
+
+    /// `file` (little-endian, one directory) with `tag`'s entry renamed to a private one, so that no reader finds it.
+    fn without_tag(file: &[u8], tag: u16) -> Vec<u8> {
+        let mut out = file.to_vec();
+        let at = ByteOrder::Little.read_u32(file, 4).unwrap() as usize;
+        let n = usize::from(ByteOrder::Little.read_u16(file, at).unwrap());
+        let entry = (0..n).map(|i| at + 2 + 12 * i).find(|&e| ByteOrder::Little.read_u16(file, e) == Some(tag)).unwrap();
+        out[entry..entry + 2].copy_from_slice(&0xfde8u16.to_le_bytes());
+        out
     }
 
     /// `ActiveArea` falls back to the whole frame unless it is four values describing a non-empty rectangle inside it, and

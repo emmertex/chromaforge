@@ -255,7 +255,7 @@ fn unevenness(image: &Summed, grid: &Grid, half: f64) -> Option<f64> {
         }
     }
     let between: f64 = means.iter().map(|m| (0..3).map(|c| (m[c] - centre[c]).powi(2)).sum::<f64>()).sum();
-    (between > 0.0).then(|| within / between)
+    (between > 0.0).then_some(within / between)
 }
 
 /// Coordinate descent on `(cx, cy, pitch_x, pitch_y, angle)` minimizing [`unevenness`].

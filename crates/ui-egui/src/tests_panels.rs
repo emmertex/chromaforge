@@ -53,8 +53,8 @@ fn demo(size: [f32; 2], ui: serde_json::Value) -> Headless {
 }
 
 /// The fork's Library draws its Classic panels on the left (Navigator, Catalog, Folders,
-/// Collections); Develop draws its own Classic stack (Navigator, Presets, Versions, History,
-/// Collections) and keeps upstream's reorderable sections (Albums, Local, By Date, Folders,
+/// Collections); Develop draws its own Classic stack (Navigator, Catalog, Folders, Presets,
+/// Versions, History, Collections) and keeps upstream's reorderable sections (Albums, Local, By Date, Folders,
 /// Keywords under My Photos) as one more panel of that column, hidden until it is asked for. These
 /// tests are about those sections, so they ask for that panel and leave the rest of the column
 /// out: the loupe with the edit panel, whatever view `ui` asks for.
@@ -67,10 +67,16 @@ fn sections_demo(size: [f32; 2], mut ui: serde_json::Value) -> Headless {
     h
 }
 
+/// Take Catalog and Folders out of Develop's column, for a test of what is drawn further down it.
+pub(crate) fn hide_catalog_and_folders(app: &mut LccApp) {
+    app.ui.hidden_panels.extend([crate::module::PanelId::Catalog, crate::module::PanelId::Folders]);
+}
+
 /// Leave only Develop's "My Photos" panel (upstream's sidebar) in the left column.
 pub(crate) fn my_photos_only(h: &mut Headless) {
     use crate::module::PanelId;
-    h.app.ui.hidden_panels = vec![PanelId::Navigator, PanelId::Presets, PanelId::Versions, PanelId::History, PanelId::Collections];
+    h.app.ui.hidden_panels =
+        vec![PanelId::Navigator, PanelId::Catalog, PanelId::Folders, PanelId::Presets, PanelId::Versions, PanelId::History, PanelId::Collections];
     h.settle(SETTLE);
 }
 
@@ -511,7 +517,7 @@ fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_jso
 }
 
 /// The Window ▸ Sidebar Sections items: (section id or command, checked).
-fn sidebar_menu_items(h: &Headless) -> Vec<(String, Option<bool>)> {
+pub(crate) fn sidebar_menu_items(h: &Headless) -> Vec<(String, Option<bool>)> {
     use crate::menubar::MenuNode;
     let bar = crate::menubar::menu_bar(&h.app);
     let view = &bar.iter().find(|(t, _)| t == "Window").expect("Window menu").1;
@@ -2529,24 +2535,29 @@ fn navigator_panel_presets_and_click_to_pan() {
     assert!(!h.app.widgets.iter().any(|(w, _)| w == "navigator:image"));
 }
 
-/// A collection set's context menu duplicates it with what is inside (a set is not a source, so none is shown), and one undo removes it.
+/// A collection set's context menu duplicates it with what is inside and shows the copy; the first undo goes back and the second removes it.
 #[test]
-fn duplicating_a_collection_set_from_its_menu_copies_it_and_undoes_in_one_step() {
+fn duplicating_a_collection_set_from_its_menu_shows_the_copy_and_undoes_in_two_steps() {
     let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
     let set = h.app.session.catalog.albums().find(|a| a.folder && a.name == "Travel 2026").unwrap().id;
     let inside = h.app.session.catalog.album_children(Some(set)).len();
     assert!(inside > 0);
     let before = h.app.session.catalog.albums().count();
+    let shown = h.app.session.source;
     right_click(&mut h, &format!("source:folder:{}", set.0));
     click(&mut h, &format!("albumDuplicate:{}", set.0));
     let copy = h.app.session.catalog.albums().find(|a| a.folder && a.name == "Travel 2026 copy").expect("the copy is beside the set").id;
     assert_eq!(h.app.session.catalog.album_children(Some(copy)).len(), inside, "everything inside is copied");
-    assert!(!h.app.ui.status.contains("no such collection"), "a set can't be shown as a source, so none is asked for: {}", h.app.ui.status);
+    assert_eq!(h.app.session.source, lcc_engine::LibrarySource::Album(copy), "the copy is shown");
     assert!(!popup_open(&h));
     h.app.run("edit.undo", json!({})).unwrap();
     h.step();
+    assert_eq!(h.app.session.source, shown, "the first undo goes back");
+    assert!(h.app.session.catalog.album(copy).is_some());
+    h.app.run("edit.undo", json!({})).unwrap();
     h.step();
-    assert_eq!(h.app.session.catalog.albums().count(), before, "one undo removes the whole copy");
+    h.step();
+    assert_eq!(h.app.session.catalog.albums().count(), before, "the second undo removes the whole copy");
     assert!(h.app.session.catalog.album(copy).is_none());
 }
 
@@ -4018,4 +4029,65 @@ fn the_other_left_panels_keep_their_order_and_hiding() {
     assert!(!has(&h, "classicPanel:folders") && has(&h, "classicPanel:catalog") && has(&h, "classicPanel:dates"));
     assert!(!crate::panels::classic::ordered(&h.app, LIBRARY_LEFT).contains(&PanelId::Folders));
     assert!(crate::panels::classic::ordered_all(&h.app, LIBRARY_LEFT).contains(&PanelId::Folders), "hidden, not forgotten");
+}
+
+/// Develop's column offers Catalog and Folders between the Navigator and the presets, without By Date.
+#[test]
+fn develop_offers_catalog_and_folders_without_by_date() {
+    let h = develop_demo();
+    let column: Vec<String> = crate::panels::classic::ordered(&h.app, crate::module::DEVELOP_LEFT).iter().map(|p| p.key()).collect();
+    assert_eq!(column, ["navigator", "catalog", "folders", "presets", "versions", "history", "collections"]);
+    assert!(has(&h, "classicPanel:catalog") && has(&h, "classicPanel:folders"), "both are drawn");
+    assert!(top_of(&h, "classicPanel:catalog") < top_of(&h, "classicPanel:folders"), "Catalog is above Folders");
+    assert!(!has(&h, "classicPanel:dates"), "By Date stays out of Develop");
+}
+
+/// A click on a Catalog entry or a folder in Develop changes the photos shown, and Develop stays on screen.
+#[test]
+fn choosing_a_catalog_entry_or_a_folder_in_develop_changes_the_source() {
+    let mut h = develop_demo();
+    for (i, path) in ["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"].into_iter().enumerate() {
+        let id = h.app.session.catalog.alloc_photo_id();
+        let file = lcc_catalog::Source::File { path: path.into() };
+        let p = lcc_catalog::Photo::new(id, file, &format!("{i}.jpg"), "JPEG", 60, 40, "2026-01-01");
+        h.app.session.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    h.settle(SETTLE);
+    click(&mut h, "libraryFolderToggle:/pics");
+    click(&mut h, "source:libfolder:/pics/trip");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.visible_cloned().len(), 2, "the folder's two photos are shown");
+    assert_eq!(h.app.ui.module, crate::module::ModuleId::Develop, "a folder leaves Develop on screen");
+    click(&mut h, "source:picks");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.source, lcc_engine::LibrarySource::Picks, "the Catalog entry is the source");
+    assert_eq!(h.app.ui.module, crate::module::ModuleId::Develop, "a Catalog entry leaves Develop on screen");
+}
+
+/// A folder to be shown (Photo ▸ Show in Folders) opens in Develop's Folders panel, and in My Photos' Folders section
+/// when that panel is the one shown.
+#[test]
+fn show_in_folders_from_develop_opens_the_row_in_whichever_folder_list_is_shown() {
+    use crate::module::PanelId;
+    for my_photos in [false, true] {
+        let mut h = develop_demo();
+        let id = h.app.session.catalog.alloc_photo_id();
+        let file = lcc_catalog::Source::File { path: "/pics/trip/a.jpg".into() };
+        let p = lcc_catalog::Photo::new(id, file, "a.jpg", "JPEG", 60, 40, "2026-01-01");
+        h.app.session.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        if my_photos {
+            my_photos_only(&mut h);
+            let r = h.request("ui.set", json!({"sidebar": [{"id": "folders", "collapsed": true}]}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            assert!(!h.app.ui.hidden_panels.contains(&PanelId::Sources));
+        } else {
+            crate::panels::classic::set_open(&mut h.app, PanelId::Folders, false);
+        }
+        h.settle(SETTLE);
+        assert!(!has(&h, "source:libfolder:/pics/trip"));
+        h.app.ui.reveal_folder = Some("/pics/trip".into());
+        h.settle(SETTLE);
+        h.step();
+        assert!(has(&h, "source:libfolder:/pics/trip"), "my photos {my_photos}: the folder's row is opened");
+    }
 }

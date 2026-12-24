@@ -1872,7 +1872,7 @@ impl Renderer {
         self.textures.get(&Slot::Thumb(id)).or_else(|| self.textures.get(&Slot::ThumbQuick(id)))
     }
 
-    /// [`Self::thumb`], else the photo's tiny copy once [`crate::tiny_tier::TinyTier::show`] made its texture: for a grid
+    /// [`Self::thumb`], else the photo's tiny copy once [`crate::tiny_tier::TinyTier::show`] made its texture: for a grid or filmstrip
     /// cell, whose first picture a tiny copy is.
     pub fn thumb_or_tiny(&self, id: PhotoId) -> Option<&Tex> {
         self.thumb(id).or_else(|| self.tiny.get(id))
@@ -2690,6 +2690,7 @@ impl Renderer {
             }
             _ => true,
         });
+        self.tiny.keep_asked(|id| pending.contains_key(&Slot::Thumb(id)) || pending.contains_key(&Slot::ThumbQuick(id)));
         let thumbs = self.thumb_textures();
         if thumbs <= max {
             return;
@@ -3179,7 +3180,7 @@ mod thumbnail_tests {
     /// render, shown at once and final (the app has no other kind of first picture for a raw).
     fn cache_thumb(session: &mut Session, id: PhotoId, edge: usize, rgba: [u8; 4]) {
         let job = session.thumb_job(id, edge).unwrap();
-        let (cache, key) = job.cache.clone().unwrap();
+        let (cache, key) = job.cache.as_ref().unwrap().asking();
         cache.put(key, Arc::new(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![rgba; 16] }));
     }
 
@@ -3541,6 +3542,45 @@ mod thumbnail_tests {
         assert!(!app.renderer.is_pending(Slot::Thumb(id)));
         assert!(!app.renderer.textures.contains_key(&slot));
         assert!(work.borrow().jobs.is_empty(), "the cached thumbnail needs no real render");
+    }
+
+    /// A thumbnail read from the thumbnail cache leaves a tiny copy of the photo's look, as a rendered one does.
+    #[test]
+    fn a_thumbnail_from_the_cache_leaves_a_tiny_copy() {
+        let mut raw = (*photo()).clone();
+        raw.kind = lcc_catalog::MediaKind::Raw;
+        raw.local = true;
+        let mut d = raw.camera_defaults();
+        d.light.exposure = 0.3;
+        raw.develop = Arc::new(d);
+        let (mut app, work, ctx) = fixture_with(Session::new(), raw);
+        app.renderer.pool = JobPool::new(0);
+        let id = PhotoId(1);
+        cache_thumb(&mut app.session, id, 384, [200, 100, 50, 255]);
+        crate::panels::grid::request_thumb(&mut app, id, 384, 10);
+        app.renderer.pool.run_inline(1);
+        app.renderer.poll(&ctx, &mut app.session);
+        assert_eq!(app.renderer.thumb(id).map(|t| t.quick), Some(Some(QuickSource::Cached)), "it came from the cache");
+        assert!(work.borrow().jobs.is_empty(), "nothing was rendered");
+
+        app.renderer.evict_thumbs(&Default::default(), 0);
+        assert!(app.renderer.thumb_or_tiny(id).is_none(), "the thumbnail is let go");
+        let photo = app.session.catalog.photo(id).unwrap().clone();
+        crate::panels::grid::show_tiny_first(&mut app, &ctx, &photo);
+        assert!(app.renderer.thumb_or_tiny(id).is_some(), "its tiny copy stands in");
+    }
+
+    /// A thumbnail still rendering when the grid scrolls away from its photo (a filmstrip cell's always is: the grid
+    /// keeps only its own) leaves a tiny copy when it arrives.
+    #[test]
+    fn a_thumbnail_arriving_after_the_grid_moved_on_leaves_a_tiny_copy() {
+        let (mut app, work, ctx) = fixture();
+        request(&mut app);
+        let (slot, job) = take_job(&work);
+        app.renderer.evict_thumbs(&Default::default(), 600);
+        finish(&mut app, &work, &ctx, slot, job.run());
+        assert!(app.renderer.thumb(PhotoId(1)).is_some(), "the thumbnail arrived");
+        assert_eq!(app.renderer.tiny.len(), 1, "and left its tiny copy");
     }
 
     #[test]
@@ -4193,7 +4233,7 @@ mod thumbnail_tests {
         let (mut app, work, ctx) = fixture();
         let job = app.session.thumb_job(PhotoId(1), 256).unwrap();
         let expected = job.clone().run().rendered.unwrap().image;
-        let (cache, key) = job.cache.clone().unwrap();
+        let (cache, key) = job.cache.as_ref().unwrap().asking();
         let mut bad = expected.clone();
         bad.data.fill([255, 0, 255, 255]);
         cache.put(key, Arc::new(bad.clone()));
@@ -4790,11 +4830,12 @@ mod extended_linear_tests {
             on_screen: false,
             cache_generation: 0,
             request_id: 1,
-            source_key: None,
+            content: None,
             photo: lcc_catalog::PhotoId(1),
             level: lcc_engine::media::SourceLevel::Full,
             source: lcc_engine::media::SourceRef::File {
                 path: "/tmp/test.jpg".to_string(),
+                content: lcc_preview::Hash128(0),
                 max_edge: 100,
                 loader: None,
                 fallback: None,
@@ -4802,6 +4843,7 @@ mod extended_linear_tests {
                 denoise: None,
                 options: Default::default(),
                 reduced: None,
+                in_memory: None,
             },
             origin: lcc_catalog::Source::File { path: "/tmp/test.jpg".to_string() },
             info: Default::default(),

@@ -449,7 +449,7 @@ pub fn heals_from_edge(process: Process) -> bool {
         | Process::V9
         | Process::V10
         | Process::V11 => false,
-        Process::V12 | Process::V13 | Process::V14 | Process::V15 | Process::V16 => true,
+        Process::V12 | Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 => true,
     }
 }
 
@@ -1155,6 +1155,11 @@ mod model {
     pub fn id() -> u64 {
         lcc_inpaint::ai::active_id()
     }
+
+    /// Every state the fill's model can be in: none in use, or each network ([`lcc_inpaint::ai::all_ids`]).
+    pub fn ids() -> Vec<u64> {
+        lcc_inpaint::ai::all_ids()
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1176,6 +1181,10 @@ mod model {
     pub fn id() -> u64 {
         0
     }
+
+    pub fn ids() -> Vec<u64> {
+        vec![0]
+    }
 }
 
 /// Which network the Content-Aware spots among `spots` are filled with, as a stamp for render caches: `0` when no spot
@@ -1191,6 +1200,14 @@ pub fn fill_model_stamp(spots: &[Spot]) -> u64 {
         return stamp_of(id);
     }
     stamp_of(model::id())
+}
+
+/// Every value [`fill_model_stamp`] can have for a photo with a network fill: one for each state the fill's model can
+/// be in (no network installed, each network in use). A render kept while the fill was in one of these states is under
+/// the key of that stamp, so one that looks for what a photo had kept tries each ([`fill_model_stamp`] is the state
+/// now).
+pub fn fill_model_stamps() -> Vec<u64> {
+    model::ids().into_iter().map(stamp_of).collect()
 }
 
 fn stamp_of(id: u64) -> u64 {

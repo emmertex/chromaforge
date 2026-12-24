@@ -1,0 +1,102 @@
+# Package size check: build the Linux x86_64 downloads the way release.yml does (AppImage, deb, rpm,
+# tar.gz) and run `cargo xtask package-size` on them against packaging/size-budget.toml, so a download
+# that has grown past the budget is found the day it lands, not while a release is running.
+# - nightly.yml calls it (job "Package size"), so a failure turns the nightly red.
+# - A manual dispatch runs it alone (about one package build), to check a budget fix without waiting
+#   for a full nightly. A dispatch is not a nightly run: release.yml's gate never counts it.
+# It creates no draft release, tag or upload and reads no secrets. Own volumes (lcc-nightly-*), so a
+# release running on the same runner never shares a build directory with it.
+# Keep the toolchain, checkout pins and package steps in step with the `linux` job of release.yml.
+# See docs/ci.md → Nightly and docs/release-process.md → size gate.
+name: Package size
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One run at a time: a dispatch during the nightly's run would share the lcc-nightly-* volumes. (Not
+# the group name `nightly`: that is the caller's, and a called workflow reusing it would deadlock.)
+concurrency:
+  group: package-size
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 1
+
+jobs:
+  package-size:
+    name: Package size (Linux x86_64)
+    runs-on: [self-hosted, Linux, X64, lcc]
+    # a first run is a cold build of the dist profile; lower this once a dispatch has measured it
+    timeout-minutes: 120
+    container:
+      image: ubuntu:22.04
+      volumes:
+        - lcc-nightly-cargo-jammy:/opt/cargo
+        - lcc-nightly-rustup-jammy:/opt/rustup
+        - lcc-nightly-target-linux:/ci-target
+    defaults:
+      run:
+        shell: nice -n 19 bash -e {0}
+    env:
+      NFPM_VERSION: 2.47.0
+      CARGO_HOME: /opt/cargo
+      RUSTUP_HOME: /opt/rustup
+      CARGO_TARGET_DIR: /ci-target
+    steps:
+      - name: Install git (for the checkouts)
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl git
+          git config --global --add safe.directory '*'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: b4ce3ee090ea4b06791e9501ea2f8e6f746d5cd3 # same pin as release.yml
+          path: craft-fonts
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: LibRaw/LibRaw
+          ref: cf02d66eb5c19d4e46df7aee0582e47a4918509a # 0.22.3, same pin as release.yml
+          path: libraw-src
+      - name: Install build and packaging tools
+        run: |
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config file \
+            libxkbcommon-dev libxkbcommon-x11-0 libxcb-xkb1 libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev \
+            desktop-file-utils appstream python3-yaml zsync
+          curl -fsSL -o "$RUNNER_TEMP/nfpm.deb" \
+            "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_amd64.deb"
+          dpkg -i "$RUNNER_TEMP/nfpm.deb"
+      - name: Install Rust (kept in a volume)
+        run: |
+          if [ ! -x "$CARGO_HOME/bin/rustup" ]; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+          fi
+          "$CARGO_HOME/bin/rustup" update stable --no-self-update
+          "$CARGO_HOME/bin/rustup" default stable
+          echo "$CARGO_HOME/bin" >>"$GITHUB_PATH"
+      - name: Build and package (AppImage, deb, rpm, tar.gz)
+        env:
+          CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
+          CRAFT_FONTS_REQUIRED: "1"
+          LIBRAW_DIR: ${{ github.workspace }}/libraw-src
+          LIBRAW_REQUIRED: "1"
+          # appimagetool is an AppImage; no FUSE in the container
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: packaging/linux/package.sh
+      # Fails when a download grew more than 10 % over packaging/size-budget.toml. This is the size
+      # check, not a test: the log lists each file against its budget entry.
+      - name: Package size check (fails on growth over the budget)
+        shell: bash
+        run: cargo xtask package-size dist/release/*
+      - name: Hand the target volume back
+        if: always()
+        # the container runs as root; root-owned files would break the next checkout on the host
+        run: chown -R "$(stat -c %u:%g "$GITHUB_WORKSPACE")" "$GITHUB_WORKSPACE" || true

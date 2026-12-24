@@ -19,7 +19,11 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], bar: O
     // Photo ▸ Show in Folders: the Folders panel opens, and so do the folders above the one shown
     // (`reveal_chosen` unfolds them again once its memory of the last reveal is cleared)
     // …and the column scrolls to its row (cleared once the panels are drawn)
+    // (with the Folders panel hidden and My Photos shown, that panel's Folders section opens it instead)
+    let shown = |p: PanelId| side.contains(&p) && !app.ui.hidden_panels.contains(&p);
+    let my_photos_opens_it = !shown(PanelId::Folders) && shown(PanelId::Sources);
     if side.contains(&PanelId::Folders)
+        && !my_photos_opens_it
         && let Some(path) = app.ui.reveal_folder.take()
     {
         crate::panels::classic::set_open(app, PanelId::Folders, true);
@@ -53,13 +57,10 @@ pub(crate) const LIBRARY_BAR: Bar = [("leftBar-import", "Import…", "dialog.imp
 /// In a published collection Export… gives way to Publish, as in Lightroom Classic.
 pub(crate) const PUBLISH_BAR: Bar = [("leftBar-import", "Import…", "dialog.import"), ("leftBar-publish", "Publish", "publish.now")];
 
-/// Library's bottom bar: Import… and Export…, or Import… and Publish while a published collection is on screen.
-#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+/// Library's bottom bar: Import… and Export…, or Import… and Publish while a published collection is on screen alone
+/// (not among several sources shown).
 pub(crate) fn library_bar(app: &LccApp) -> Bar {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let LibrarySource::Album(a) = app.session.source
-        && lcc_engine::cmd::publish::is_published_collection(&app.session, a)
-    {
+    if crate::menubar::in_published_collection(app) {
         return PUBLISH_BAR;
     }
     LIBRARY_BAR
@@ -376,10 +377,14 @@ fn collections_plus(app: &mut LccApp, ui: &mut egui::Ui, ar: Rect, viewport: Rec
     let mut hdr = crate::panels::classic::key_layout(ui, area);
     let plus = icon_button(&mut hdr, "albumNew", Icon::Plus, side.map_or(vec2(26.0, 26.0), |s| vec2(s, s)), false, true, "Create Collection");
     egui::Popup::menu(&plus).show(|ui| {
-        if ui.button(crate::i18n::tr("Create Collection…")).clicked() {
+        let row = ui.button(crate::i18n::tr("Create Collection…"));
+        crate::widgets::register(ui.ctx(), "button:newCollection", row.rect);
+        if row.clicked() {
             app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true });
         }
-        if ui.button(crate::i18n::tr("Create Smart Collection…")).clicked() {
+        let row = ui.button(crate::i18n::tr("Create Smart Collection…"));
+        crate::widgets::register(ui.ctx(), "button:newSmartCollection", row.rect);
+        if row.clicked() {
             app.ui.dialog = Some(crate::state::Dialog::SmartRules {
                 id: None,
                 name: String::new(),
@@ -388,10 +393,14 @@ fn collections_plus(app: &mut LccApp, ui: &mut egui::Ui, ar: Rect, viewport: Rec
                 publish: None,
             });
         }
-        if ui.button(crate::i18n::tr("Create Smart Collection from Filter…")).clicked() {
+        let row = ui.button(crate::i18n::tr("Create Smart Collection from Filter…"));
+        crate::widgets::register(ui.ctx(), "button:newSmartFromFilter", row.rect);
+        if row.clicked() {
             app.ui.dialog = Some(crate::state::Dialog::NewSmartAlbum { name: String::new(), parent: None });
         }
-        if ui.button(crate::i18n::tr("Create Collection Set…")).clicked() {
+        let row = ui.button(crate::i18n::tr("Create Collection Set…"));
+        crate::widgets::register(ui.ctx(), "button:newCollectionSet", row.rect);
+        if row.clicked() {
             app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: true, parent: None, include_selected: false });
         }
         crate::panels::collections::import_item(app, ui, None);

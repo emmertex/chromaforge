@@ -1160,6 +1160,14 @@ fn metadata_field_ui(ui: &mut egui::Ui, plugin: &str, photo: u64, f: &Value, mix
     out
 }
 
+/// Go Back, from the plug-in's page or the automatic update's notice: the user's own click keeps what
+/// they allowed; a click the control channel made is the `plugin.rollback` command, which doesn't.
+pub(crate) fn go_back(app: &mut LccApp, p: &Value) -> Result<(), String> {
+    let done =
+        if app.synthetic_frame { app.session.execute("plugin.rollback", p) } else { lcc_engine::cmd::plugins::rollback_by_user(&mut app.session, p) };
+    done.map(drop).map_err(|e| e.to_string())
+}
+
 fn exec(app: &mut LccApp, id: &str, p: Value, msg: &mut String) -> Option<Value> {
     match app.session.execute(id, &p) {
         Ok(v) => Some(v),
@@ -1490,12 +1498,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     s.message = e.to_string();
                 }
             }
-            "plugins.userRollback" if app.synthetic_frame => {
-                exec(app, "plugin.rollback", p, &mut s.message);
-            }
             "plugins.userRollback" => {
-                if let Err(e) = lcc_engine::cmd::plugins::rollback_by_user(&mut app.session, &p) {
-                    s.message = e.to_string();
+                if let Err(e) = go_back(app, &p) {
+                    s.message = e;
                 }
             }
             // from the plug-in's own feed when it has one, else the marketplace's index; as the user's own
@@ -2576,6 +2581,13 @@ fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &
                     ui.weak(tr("folder not found"));
                 }
                 _ => {}
+            }
+            // the update added write: the read allowed before it still holds, so it can be taken back
+            if state.field("readHeld").as_bool() == Some(true) {
+                ui.weak(tr("reading is still allowed"));
+                if Button::new(tr("Revoke")).small().widget(format!("pluginRevokeRead:{}:{i}", e.id)).show(ui).clicked() {
+                    actions.push(("plugin.revoke", call.clone()));
+                }
             }
         });
     }

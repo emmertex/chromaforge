@@ -1215,7 +1215,7 @@ fn build_previews_fills_the_cache() {
     let ids: Vec<u64> = s.catalog.photos().take(3).map(|p| p.id.0).collect();
     let cached = |s: &mut Session, id: u64| {
         let t = s.thumb_job(PhotoId(id), 512).unwrap();
-        let (c, k) = t.cache.clone().unwrap();
+        let (c, k) = t.cache.as_ref().unwrap().asking();
         let q = s.quick_view_job(PhotoId(id), 1024, true).unwrap();
         let (vc, vk) = q.cached[0].clone();
         (c.get(k).is_some(), vc.get(vk).is_some())

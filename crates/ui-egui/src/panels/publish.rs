@@ -144,13 +144,17 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui) {
                 }
                 ui.close();
             }
-            if ui.button(crate::i18n::tr("Create Published Collection…")).clicked() {
+            let row = ui.button(crate::i18n::tr("Create Published Collection…"));
+            register(ui.ctx(), "button:publishNewCollection", row.rect);
+            if row.clicked() {
                 form.coll_for = Some(sid.clone());
                 form.coll_name.clear();
                 ui.close();
             }
             // the rule editor, as Create Smart Collection…; Create makes it a collection of this service
-            if ui.button(crate::i18n::tr("Create Smart Published Collection…")).clicked() {
+            let row = ui.button(crate::i18n::tr("Create Smart Published Collection…"));
+            register(ui.ctx(), "button:publishNewSmartCollection", row.rect);
+            if row.clicked() {
                 let _ = app.run("dialog.smartAlbum", json!({"service": sid}));
                 ui.close();
             }
@@ -236,7 +240,9 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui) {
                 register(ui.ctx(), "publishCollectionName", r.rect);
                 let go = ui.button(crate::i18n::tr("Create")).clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                 if go {
-                    match app.run("publish.createCollection", json!({"service": sid, "name": form.coll_name.trim(), "addSelected": true})) {
+                    match app
+                        .run("publish.createCollection", json!({"service": sid, "name": form.coll_name.trim(), "addSelected": true, "show": true}))
+                    {
                         Ok(_) => form.coll_for = None,
                         Err(e) => app.toast_error(ui.ctx(), e),
                     }

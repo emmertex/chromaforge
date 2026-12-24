@@ -812,3 +812,36 @@ fn move_guards_keep_the_original_and_sidecars_already_there() {
     inject(Fault::None);
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Lightroom Classic's Into Subfolder: the copies go into one folder made inside the destination,
+/// the organized folders inside it.
+#[test]
+fn copies_go_into_the_subfolder_with_the_organized_folders_inside_it() {
+    let base = temp_dir("subfolder");
+    let (card, dest) = (base.join("card"), base.join("out"));
+    write_png(&card.join("a.png"), 1);
+    write_png(&card.join("b.png"), 2);
+    let mut s = session();
+    let copy = |s: &mut Session, file: &str, extra: Value| {
+        let mut p = json!({"paths": [card.join(file).to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy()});
+        if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        s.execute("library.import", &p)
+    };
+    let r = copy(&mut s, "a.png", json!({"subfolder": " Trip 2026 ", "organize": "flat"})).unwrap();
+    assert_eq!(len(&r, "imported"), 1, "{r}");
+    let r = copy(&mut s, "b.png", json!({"subfolder": "Trip 2026"})).unwrap();
+    assert_eq!(len(&r, "imported"), 1, "{r}");
+    assert_eq!(files_under(&dest), ["Trip 2026/2026/2026-01-14/b.png", "Trip 2026/a.png"]);
+    // one folder name, never a path or a way out of the destination
+    for bad in ["a/b", "..", "."] {
+        let e = copy(&mut s, "a.png", json!({"subfolder": bad})).unwrap_err().to_string();
+        assert!(e.contains("subfolder"), "{bad}: {e}");
+    }
+    // a name with characters a folder can't have is made safe, as a folder template's levels are
+    write_png(&card.join("c.png"), 3);
+    copy(&mut s, "c.png", json!({"subfolder": "Trip: Rome", "organize": "flat"})).unwrap();
+    assert!(dest.join("Trip- Rome").join("c.png").is_file(), "{:?}", files_under(&dest));
+    let _ = std::fs::remove_dir_all(&base);
+}

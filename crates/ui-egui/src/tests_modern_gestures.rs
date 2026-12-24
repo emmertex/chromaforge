@@ -766,3 +766,38 @@ fn the_photo_follows_the_finger_one_to_one_and_pages_on_from_where_it_was_left()
     h.step_until(SETTLE, |h| crate::modern_swipe::offset(&h.view.ctx) == 0.0);
     assert_eq!(h.app.ui.module, ModuleId::Develop);
 }
+
+/// While a value is being typed in a card, a tap on the photo only ends the edit; the next one puts the card away.
+#[test]
+fn a_tap_on_the_photo_while_typing_a_value_keeps_the_card() {
+    let mut h = develop([1280.0, 800.0]);
+    exec(&mut h, "modern.group", json!({"group": "light"}));
+    let r = ask(&mut h, "ui.clickWidget", json!({"id": "sliderValue:light.exposure"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.view.ctx.text_edit_focused(), "the value is being typed");
+    ask(&mut h, "ui.clickWidget", json!({"id": "modern:canvas", "fx": 0.5, "fy": 0.2}));
+    assert!(!h.view.ctx.text_edit_focused(), "the tap ends the edit");
+    assert!(h.app.ui.modern.group.is_some() && h.app.ui.modern.chrome, "and leaves the card and the chrome");
+    ask(&mut h, "ui.clickWidget", json!({"id": "modern:canvas", "fx": 0.5, "fy": 0.2}));
+    assert!(h.app.ui.modern.group.is_none(), "the next tap puts the card away");
+}
+
+/// A tool that works on the photo gets its press at once, typing or not: the press is not spent on ending the edit.
+#[test]
+fn a_press_on_the_photo_with_a_tool_in_use_is_not_spent_on_ending_an_edit() {
+    let faces = |h: &mut Headless| h.app.ui.draw_faces = true;
+    let crop = |h: &mut Headless| h.app.ui.right = crate::state::RightPanel::Crop;
+    let tools: [(&str, &dyn Fn(&mut Headless)); 2] = [("Draw Face Regions", &faces), ("Crop", &crop)];
+    for (name, arm) in tools {
+        let mut h = develop([1280.0, 800.0]);
+        exec(&mut h, "modern.group", json!({"group": "light"}));
+        let r = ask(&mut h, "ui.clickWidget", json!({"id": "sliderValue:light.exposure"}));
+        assert_eq!(r["ok"], true, "{r}");
+        arm(&mut h);
+        h.step();
+        h.step();
+        assert!(h.view.ctx.text_edit_focused(), "{name}: the value is being typed");
+        ask(&mut h, "ui.clickWidget", json!({"id": "modern:canvas", "fx": 0.5, "fy": 0.2}));
+        assert!(h.app.ui.modern.group.is_none(), "{name}: the press reached the photo");
+    }
+}

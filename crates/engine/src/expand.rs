@@ -349,7 +349,7 @@ impl crate::Session {
         if !p.develop.crop.extend {
             return Err(NOTHING_TO_FILL.into());
         }
-        if p.width >= 2 && p.height >= 2 && fill_area(&p.develop, p.embedded_lens.as_deref(), p.width as usize, p.height as usize).is_none() {
+        if p.width >= 2 && p.height >= 2 && fill_area(&p.develop, crate::media::render_lens(&p), p.width as usize, p.height as usize).is_none() {
             return Err(NOTHING_TO_FILL.into());
         }
         #[cfg(not(target_arch = "wasm32"))]

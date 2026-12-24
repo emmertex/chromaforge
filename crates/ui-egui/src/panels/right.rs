@@ -1598,12 +1598,75 @@ fn give_keywords(app: &mut LccApp, ctx: &egui::Context, keywords: Vec<String>) -
     app.run_reported(ctx, "photo.setMeta", json!({"addKeywords": keywords})).is_some()
 }
 
+/// The Add keyword box while it is being typed in, kept so that leaving it can add what was typed.
+#[derive(Clone, Debug)]
+struct Typing {
+    /// The photos selected at the last keystroke: the click that leaves the box may select others.
+    targets: Vec<PhotoId>,
+    /// The offer the arrow keys stand on.
+    at: Option<String>,
+    /// The library the photos are in: their ids mean other photos in another one.
+    library: u64,
+    /// The window and pass the box was last drawn in.
+    viewport: egui::ViewportId,
+    pass: u64,
+}
+
+fn typing_id() -> egui::Id {
+    egui::Id::new("kw-typing")
+}
+
+fn typed_text_id() -> egui::Id {
+    egui::Id::new("kw-input")
+}
+
+/// The keywords Return gives: the highlighted offer (after what was typed before it), else each name typed, as the one
+/// keyword of that name when there is exactly one.
+fn keywords_on_return(catalog: &lcc_catalog::Catalog, text: &str, at: Option<&str>) -> Vec<String> {
+    if let Some(k) = at {
+        let mut kws = super::keywording::typed_before(catalog, text);
+        kws.push(k.to_string());
+        return kws;
+    }
+    text.split(',').map(|s| catalog.keyword_on_return(s)).filter(|s| !s.is_empty()).collect()
+}
+
+/// Gives what was typed to the photos it was typed for, once the box has been left. `true` when it did; a box with no
+/// keyword in it says nothing.
+fn add_on_leaving(app: &mut LccApp, ctx: &egui::Context, text: &str, typing: Typing) -> bool {
+    if typing.library != app.session.library_generation() || typing.targets.is_empty() {
+        return false;
+    }
+    let keywords = keywords_on_return(&app.session.catalog, text, typing.at.as_deref());
+    if keywords.is_empty() {
+        return false;
+    }
+    let ids: Vec<u64> = typing.targets.iter().map(|p| p.0).collect();
+    app.run_reported(ctx, "photo.setMeta", json!({"ids": ids, "addKeywords": keywords})).is_some()
+}
+
+/// Called once the window is laid out: a box that was being typed in and is no longer drawn (a click changed the
+/// module, folded its panel…) has been left too.
+pub(crate) fn keyword_box_gone(app: &mut LccApp, ctx: &egui::Context) {
+    let Some(typing) = ctx.data(|d| d.get_temp::<Typing>(typing_id())) else { return };
+    if typing.viewport != ctx.viewport_id() || typing.pass == ctx.cumulative_pass_nr() {
+        return;
+    }
+    ctx.data_mut(|d| d.remove::<Typing>(typing_id()));
+    let text = ctx.data(|d| d.get_temp::<String>(typed_text_id())).unwrap_or_default();
+    if add_on_leaving(app, ctx, &text, typing) {
+        ctx.data_mut(|d| d.remove::<String>(typed_text_id()));
+        // the panels are drawn already: draw them again with the keywords
+        ctx.request_repaint();
+    }
+}
+
 pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let dense = crate::look::dense(ui).is_some();
     // the new look has no margin of its own: its cards span the column
     padded_if(ui, !dense, |ui| {
-        let kid = egui::Id::new("kw-input");
+        let kid = typed_text_id();
         let mut text = ui.data_mut(|d| d.get_temp::<String>(kid).unwrap_or_default());
         let selection = app.session.selected();
         let have: Vec<String> =
@@ -1671,7 +1734,28 @@ pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
             drawn = rect;
             picked = picked.or(clicked);
         }
+        let offered = offers.is_some().then(|| at.clone());
         ui.data_mut(|d| d.insert_temp(oid, OffersState { typed: typed.clone(), at, drawn, pass, hidden: !in_sight }));
+        let mut typing: Option<Typing> = ui.data(|d| d.get_temp(typing_id()));
+        if r.response.changed() {
+            typing = Some(Typing {
+                targets: selection.clone(),
+                at: None,
+                library: app.session.library_generation(),
+                viewport: ui.ctx().viewport_id(),
+                pass,
+            });
+        }
+        if let Some(t) = &mut typing {
+            t.pass = pass;
+            // offers out of sight or behind the box's menu take no Return, so none is taken on leaving either; on the
+            // frame the box is left they are gone already, and the highlight stays as it was
+            match offered {
+                Some(at) if in_sight => t.at = at,
+                _ if r.ending.is_none() => t.at = None,
+                _ => {}
+            }
+        }
         let returned = r.ending == Some(crate::text_field::Ending::Return) && !text.trim().is_empty();
         let as_typed = |app: &LccApp, text: &str| -> Vec<String> {
             text.split(',').map(|s| app.session.catalog.typed_keyword(s)).filter(|s| !s.is_empty()).collect()
@@ -1685,20 +1769,31 @@ pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
             Some(super::keywording::Picked::Typed) => Some(as_typed(app, &text)),
             // Return takes the one keyword of a typed name, wherever it sits; the "new keyword" line
             // (`Picked::Typed`) is how to make another of that name
-            None if returned => {
-                let catalog = &app.session.catalog;
-                Some(text.split(',').map(|s| catalog.keyword_on_return(s)).filter(|s| !s.is_empty()).collect())
-            }
+            None if returned => Some(keywords_on_return(&app.session.catalog, &text, None)),
             None => None,
         };
-        if let Some(kws) = adding
-            && give_keywords(app, ui.ctx(), kws)
+        // leaving the box any other way adds too; a press on the offers is not leaving it
+        let away = r.ending == Some(crate::text_field::Ending::Away) && adding.is_none() && !clicking;
+        let ended = r.ending.is_some() || adding.is_some();
+        if let Some(kws) = adding {
+            if give_keywords(app, ui.ctx(), kws) {
+                text.clear();
+                if !returned {
+                    ui.data_mut(|d| d.insert_temp(bid, pass));
+                }
+            }
+        } else if away
+            && let Some(t) = typing.take()
+            && add_on_leaving(app, ui.ctx(), &text, t)
         {
             text.clear();
-            if !returned {
-                ui.data_mut(|d| d.insert_temp(bid, pass));
-            }
         }
+        ui.data_mut(|d| match typing.filter(|_| !ended) {
+            Some(t) => {
+                d.insert_temp(typing_id(), t);
+            }
+            None => d.remove::<Typing>(typing_id()),
+        });
         ui.data_mut(|d| d.insert_temp(kid, text));
         if dense {
             keywording_dense(app, ui, &selection, &have);

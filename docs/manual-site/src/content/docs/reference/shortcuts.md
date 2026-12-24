@@ -7,9 +7,10 @@ sidebar:
 
 - Default **Classic** key set. On macOS read **Ctrl** as **⌘**; **Alt** is **⌥**. All keys can be changed: see [Customise shortcuts](../../automate/shortcuts/).
 - Keys in a text field go to the field first. While a dialog, Settings, the module's key list or another window over the photos (Find Duplicates, Review Comments, Import Warnings, the Plug-in Manager (with its Marketplace tab), Edit In Presets, Tethered Capture Settings, the Identity Plate Editor, the Export sheet, a question such as quitting with unsaved changes or which file to send to an external editor) is open, shortcuts, menu commands and clicks on the app behind it wait until it closes (on macOS, **⌘Q** still quits and **⌘W**, or the window's close button, closes the top one of them as **Esc** does, leaving the catalog and the window alone; a dialog that can't be cancelled, such as one waiting for a running task, stays up). On macOS, with no window over the photos, **⌘W** and the window's close button don't quit (elsewhere the window's close button still quits): they open Open Catalog over the current catalog, where **Esc** goes back to it and **Quit** quits. The setting **Closing the window quits the app** (Settings ▸ General ▸ Dialogs) makes them quit instead. The Welcome window, and the window of a catalog that couldn't be opened, leave the menu bar working. Actions, Roles and Live View stay beside the photos, and keys still reach them. An open dropdown or menu takes the keys the same way: type a name to jump to the item that starts with it, use the arrow keys to move, **Enter** to choose and **Esc** to close it; a menu's Search… box keeps its own typing. In the Smart Collection, Edit Capture Time, Edit Color Label Names, Rename Photos and New Preset dialogs and in the Export settings, **Enter** in a text box does what the main button does (Save, Create, Rename, Export…) when that button is on; with Smart Collection rules that don't check, it does nothing. In a box for several lines, such as the watermark text, it starts a new line. **Ctrl+/** shows the keys of the current module.
+- **Ctrl+1** to **Ctrl+9** fold or unfold the sections of the right column **by position**, in Library, Develop, Map, Book, Print, Slideshow and Web: **Ctrl+1** is the top one now drawn, whatever it is. Move, hide or show a section and the numbers follow; a tenth section has no key. In Develop they count the Edit panel's sections, and with another tool open they return to the Edit panel. **HSL Curves** keeps its number on a black and white photo, where its key only says why it isn't there, so the other keys don't move from photo to photo. A key brings back a right column hidden with **F8** or **Tab**, with its section open. Export has one panel and no section keys.
 - Ratings and flags in the grids: `Shift` with a number, `P`, `X` or `U` applies the action and moves to the next photo.
 - The **Alternative** set has different keys; **Edit ▸ Keymap** switches.
-- A panel shows only in the module it belongs to, in the Classic and the Modern layout alike. A key for another module's tool or panel (`Q`, `M`, `I`, `Shift+V`) takes you to that module and opens it there. A panel or section accelerator with **Ctrl** acts in the current module only: **Ctrl+4** and the other section keys do nothing in Library, and **Ctrl+K** does nothing in Develop (the module keys such as **Ctrl+Alt+2** work everywhere). In Develop, **Ctrl+4** brings back a right panel hidden with **F8** or **Tab**. The Window menu's Develop panel items are greyed out in Library, and Keywords is greyed out in Develop.
+- A panel shows only in the module it belongs to, in the Classic and the Modern layout alike. A key for another module's tool or panel (`Q`, `M`, `I`, `Shift+V`) takes you to that module and opens it there. A panel or section accelerator with **Ctrl** acts in the current module only: **Ctrl+K** does nothing in Develop (the module keys such as **Ctrl+Alt+2** work everywhere). The Window menu's Develop panel items are greyed out in Library, and Keywords is greyed out in Develop.
 
 ## Modules and screen
 
@@ -47,6 +48,15 @@ sidebar:
 | `Shift+Tab` | Toggle All Panels |
 | `Tab` | Toggle Side Panels |
 | `Ctrl+Alt+7` | Web |
+| `Ctrl+1` | Right Panel Section 1 |
+| `Ctrl+2` | Right Panel Section 2 |
+| `Ctrl+3` | Right Panel Section 3 |
+| `Ctrl+4` | Right Panel Section 4 |
+| `Ctrl+5` | Right Panel Section 5 |
+| `Ctrl+6` | Right Panel Section 6 |
+| `Ctrl+7` | Right Panel Section 7 |
+| `Ctrl+8` | Right Panel Section 8 |
+| `Ctrl+9` | Right Panel Section 9 |
 
 ## Library: browse and cull
 
@@ -109,6 +119,7 @@ sidebar:
 | Key | Command |
 |---|---|
 | `B` | Add to Target Collection |
+| `Ctrl+Alt+,` | Catalog Settings… |
 | `Ctrl+Shift+B` | Clear Quick Collection |
 | `Ctrl+Alt+Shift+C` | Copy Metadata |
 | `Ctrl+'` | Create Virtual Copy |
@@ -146,24 +157,17 @@ sidebar:
 |---|---|
 | `Ctrl+U` | Auto Settings |
 | `Ctrl+Alt+Shift+A` | Auto Sync |
-| `Ctrl+1` | Basic |
 | `Shift+Y` | Before/After Split |
 | `Alt+Shift+Y` | Before/After Split Top/Bottom |
 | `Alt+Y` | Before/After Top/Bottom |
 | `V` | Black & White |
-| `Ctrl+9` | Calibration |
 | `Ctrl+Shift+C` | Choose Edit Settings to Copy… |
-| `Ctrl+4` | Color Grading |
-| `Ctrl+3` | Color Mixer |
 | `Y` | Compare Before and After |
 | `Ctrl+Alt+Shift+Left` | Copy After's Settings to Before |
 | `Ctrl+Alt+Shift+Right` | Copy Before's Settings to After |
 | `Shift+O` | Cycle Crop Overlay |
-| `Ctrl+5` | Detail |
-| `Ctrl+8` | Effects |
 | `Shift+H` | HDR |
 | `Ctrl+0` | Histogram |
-| `Ctrl+6` | Lens Corrections |
 | `Ctrl+Alt+Shift+M` | Match Total Exposures |
 | `Ctrl+Shift+V` | Paste Edit Settings |
 | `Ctrl+Alt+V` | Paste Settings from Previous |
@@ -175,8 +179,6 @@ sidebar:
 | `Ctrl+Alt+Shift+Up` | Swap Before and After Settings |
 | `Ctrl+Shift+S` | Sync Settings… |
 | `Z` | Toggle Zoom |
-| `Ctrl+2` | Tone Curve |
-| `Ctrl+7` | Transform |
 | `Ctrl+Z` | Undo |
 | `Ctrl+Alt+U` | Update All AI Masks |
 | `A` | Visualize Spots |

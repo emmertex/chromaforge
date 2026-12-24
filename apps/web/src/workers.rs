@@ -440,18 +440,18 @@ impl RenderOffload for Workers {
     fn try_start(&mut self, slot: Slot, job: RenderJob) -> Option<RenderJob> {
         let mut g = self.0.borrow_mut();
         let g = &mut *g;
-        if let Some((cache, _)) = job.cache.as_ref().or(job.view_cache.as_ref()) {
-            g.observe_cache(cache, job.cache_generation);
+        if let Some(c) = job.cache.as_ref().or(job.view_cache.as_ref()) {
+            g.observe_cache(c.cache(), job.cache_generation);
         }
         // rendered thumbnail in memory: no worker needed
-        if let Some((cache, key)) = &job.cache
-            && let Some(img) = cache.get_at(job.cache_generation, *key)
+        if let Some(c) = &job.cache
+            && let Some(img) = c.cache().get_at(job.cache_generation, c.asked())
         {
             let image = Arc::unwrap_or_clone(img);
             let histogram = Histogram::of_srgb8(&image);
             let r = RenderResult {
                 request_id: job.request_id,
-                source_key: job.source_key,
+                source_key: job.source_key(),
                 placement: job.placement,
                 photo: job.photo,
                 level: job.level,
@@ -490,7 +490,10 @@ impl RenderOffload for Workers {
         let Some(i) = pick else { return Some(job) };
         // decided here, so the next job for this photo follows even before this one finishes
         g.affinity.insert((job.photo, job.level), i);
-        let disk_key = job.cache.as_ref().map(|(_, key)| g.index.cache_key(*key));
+        // (kept under the key the engine makes for a render of the original, which is what this worker decodes: the one
+        // maker of the key, `RenderJob::kept_for_original`, not the key the job asked under)
+        let kept = job.kept_for_original();
+        let disk_key = kept.as_ref().map(|(_, key)| g.index.cache_key(*key));
         let thumb_cached = disk_key.as_ref().is_some_and(|key| g.index.touch(key));
         let mut wire = WireJob::from_job(&job, thumb_cached, &format!("{slot:?}"));
         // The namespace also changes when a new library's cache starts again at generation zero.
@@ -518,7 +521,7 @@ impl RenderOffload for Workers {
             photo: job.photo,
             level: job.level,
             key: job.key,
-            cache: job.cache,
+            cache: kept,
         });
         None
     }

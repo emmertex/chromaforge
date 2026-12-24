@@ -350,6 +350,37 @@ fn err(m: impl Into<String>) -> String {
     format!("BiRefNet on the GPU: {}", m.into())
 }
 
+/// A tensor's values, which must number `len`.
+fn read_len(ck: &dyn Checkpoint, name: &str, len: usize) -> Result<Vec<f32>, String> {
+    let v = ck.read(name)?;
+    if v.len() != len {
+        return Err(err(format!("tensor `{name}` has {} values, not {len}", v.len())));
+    }
+    Ok(v)
+}
+
+/// `(scale, shift)` of the batch norm at `prefix` in eval mode, or `None` where the network has no norm layer at all (the
+/// checkpoint holds no tensors under this name). Some of its tensors without the running statistics is another kind of norm
+/// layer, which this network cannot run: an error, not a layer that is silently skipped (the CPU loader's rule, same words).
+fn batch_norm(ck: &dyn Checkpoint, prefix: &str) -> Result<Option<(Vec<f32>, Vec<f32>)>, String> {
+    let has = |n: &str| ck.shape(&format!("{prefix}.{n}")).is_some();
+    if !has("running_mean") {
+        if has("weight") || has("bias") || has("running_var") {
+            return Err(err(format!("`{prefix}` is not a batch-norm layer (no running statistics)")));
+        }
+        return Ok(None);
+    }
+    let shape = ck.shape(&format!("{prefix}.weight")).ok_or_else(|| err(format!("missing tensor `{prefix}.weight`")))?;
+    let n = *shape.first().ok_or_else(|| err("batch norm"))?;
+    let w = read_len(ck, &format!("{prefix}.weight"), n)?;
+    let b = read_len(ck, &format!("{prefix}.bias"), n)?;
+    let mean = read_len(ck, &format!("{prefix}.running_mean"), n)?;
+    let var = read_len(ck, &format!("{prefix}.running_var"), n)?;
+    let scale: Vec<f32> = w.iter().zip(&var).map(|(w, v)| w / (v + BN_EPS).sqrt()).collect();
+    let shift: Vec<f32> = b.iter().zip(&mean).zip(&scale).map(|((b, m), s)| b - m * s).collect();
+    Ok(Some((scale, shift)))
+}
+
 struct Loader<'a> {
     ck: &'a dyn Checkpoint,
     dev: &'a Dev,
@@ -366,11 +397,7 @@ impl Loader<'_> {
     }
 
     fn read(&self, name: &str, len: usize) -> Result<Vec<f32>, String> {
-        let v = self.ck.read(name)?;
-        if v.len() != len {
-            return Err(err(format!("tensor `{name}` has {} values, not {len}", v.len())));
-        }
-        Ok(v)
+        read_len(self.ck, name, len)
     }
 
     fn up(&mut self, label: &str, data: &[f32]) -> Result<wgpu::Buffer, String> {
@@ -394,17 +421,7 @@ impl Loader<'_> {
 
     /// `(scale, shift)` of the batch norm at `prefix` in eval mode, or `None` when the checkpoint has none.
     fn bn(&self, prefix: &str) -> Result<Option<(Vec<f32>, Vec<f32>)>, String> {
-        if !self.has(&format!("{prefix}.running_mean")) {
-            return Ok(None);
-        }
-        let n = *self.shape(&format!("{prefix}.weight"))?.first().ok_or_else(|| err("batch norm"))?;
-        let w = self.read(&format!("{prefix}.weight"), n)?;
-        let b = self.read(&format!("{prefix}.bias"), n)?;
-        let mean = self.read(&format!("{prefix}.running_mean"), n)?;
-        let var = self.read(&format!("{prefix}.running_var"), n)?;
-        let scale: Vec<f32> = w.iter().zip(&var).map(|(w, v)| w / (v + BN_EPS).sqrt()).collect();
-        let shift: Vec<f32> = b.iter().zip(&mean).zip(&scale).map(|((b, m), s)| b - m * s).collect();
-        Ok(Some((scale, shift)))
+        batch_norm(self.ck, prefix)
     }
 
     /// The epilogue `[scale…, shift…]` of a layer with optional bias followed by an optional batch norm.
@@ -1685,6 +1702,63 @@ impl Scene {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A checkpoint of named tensors of `n` values each (no device needed).
+    struct Fake(HashMap<String, usize>);
+
+    impl Fake {
+        fn with(names: &[&str]) -> Fake {
+            Fake(names.iter().map(|n| (format!("bn.{n}"), 3)).collect())
+        }
+    }
+
+    impl Checkpoint for Fake {
+        fn shape(&self, name: &str) -> Option<Vec<usize>> {
+            self.0.get(name).map(|n| vec![*n])
+        }
+        fn read(&self, name: &str) -> Result<Vec<f32>, String> {
+            self.0.get(name).map(|n| vec![1.0; *n]).ok_or_else(|| format!("no tensor {name}"))
+        }
+    }
+
+    /// The same verdicts as the CPU loader's `a_norm_layer_is_either_absent_or_a_complete_batch_norm`
+    /// (`lcc-segment`, same table): no tensors under the name is no norm layer; the four of a batch norm load; some
+    /// tensors without the running mean (or without the other statistics) is refused with the same words, never skipped.
+    #[test]
+    fn a_norm_layer_is_either_absent_or_a_complete_batch_norm() {
+        const ALL: [&str; 4] = ["weight", "bias", "running_mean", "running_var"];
+        let without = |drop: &[&str]| ALL.iter().copied().filter(|n| !drop.contains(n)).collect::<Vec<_>>();
+        // (tensors present, verdict: None = absent, Some(true) = loads, Some(false) = "not a batch-norm" error)
+        let cases: Vec<(Vec<&str>, Option<bool>)> = vec![
+            (vec![], None),
+            (ALL.to_vec(), Some(true)),
+            (without(&["running_mean"]), Some(false)),
+            (without(&["running_mean", "running_var"]), Some(false)),
+            (vec!["weight"], Some(false)),
+            (vec!["bias"], Some(false)),
+            (vec!["running_var"], Some(false)),
+        ];
+        for (present, verdict) in cases {
+            let r = batch_norm(&Fake::with(&present), "bn");
+            match verdict {
+                None => assert!(matches!(r, Ok(None)), "{present:?}: {r:?}"),
+                Some(true) => assert!(matches!(r, Ok(Some(_))), "{present:?}: {r:?}"),
+                Some(false) => assert!(
+                    r.as_ref().err().is_some_and(|e| e.contains("`bn` is not a batch-norm layer (no running statistics)")),
+                    "{present:?}: {r:?}"
+                ),
+            }
+        }
+        // statistics without the scale cannot be folded either: an error, as on the CPU
+        assert!(batch_norm(&Fake::with(&without(&["weight"])), "bn").is_err());
+        // a tensor of the wrong length is an error, not a short fold
+        let mut short = Fake::with(&ALL);
+        short.0.insert("bn.running_var".into(), 2);
+        assert!(batch_norm(&short, "bn").is_err());
+    }
+
     #[test]
     fn the_subject_kernels_validate_without_a_gpu() {
         assert_eq!(crate::validate_wgsl("birefnet", include_str!("wgsl/birefnet.wgsl")), Ok(()));

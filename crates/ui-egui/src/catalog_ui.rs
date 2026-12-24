@@ -61,6 +61,9 @@ pub struct CatalogUi {
     pub pending_import: Vec<String>,
 
     pub update_error: Option<String>,
+
+    /// Why a new catalog didn't get the chosen backup schedule, to be said on the next frame.
+    pub defaults_error: Option<String>,
 }
 
 pub fn welcome(app: &mut LccApp, foreign: Vec<String>) {
@@ -163,8 +166,38 @@ pub(crate) fn pick_folder(app: &mut LccApp, command: &str, p: &Value, key: &'sta
     }
 }
 
+/// Whether opening `dir` would make a new catalog there: it holds neither a catalog nor the
+/// settings of one.
+pub(crate) fn is_new_catalog(dir: &Path) -> bool {
+    // (a catalog's database alone is a catalog too: one copied by hand has no log or settings)
+    !lcc_engine::library::is_library(dir) && !dir.join(lcc_catalog::db::DB_FILE).exists() && !dir.join(lcc_catalog::library::SETTINGS_FILE).exists()
+}
+
+/// Give the catalog just made in `dir` the schedule chosen for new catalogs. A catalog that
+/// can't take it is still made, with the usual schedule, and the person is told.
+pub(crate) fn apply_new_catalog_defaults(app: &mut LccApp, dir: &Path) {
+    let mut settings = lcc_catalog::library::CatalogSettings::load(dir);
+    settings.backup = app.ui.settings.new_catalog_backup;
+    if let Err(e) = settings.save(dir) {
+        log::warn!("new catalog: {}: the backup schedule was not saved: {e}", dir.display());
+        app.catalog_ui.defaults_error = Some(e.to_string());
+    }
+}
+
+/// `catalog.defaults {backup?}`: read or set what new catalogs start with.
+fn defaults(app: &mut LccApp, p: &Value) -> Result<Value, String> {
+    if let Some(v) = p.get("backup").filter(|v| !v.is_null()) {
+        app.ui.settings.new_catalog_backup = serde_json::from_value(v.clone()).map_err(|_| {
+            let choices: Vec<&str> = SCHEDULES.iter().map(|(k, _)| *k).collect();
+            format!("catalog.defaults: unknown backup schedule {v} ({})", choices.join("|"))
+        })?;
+    }
+    Ok(json!({"backup": app.ui.settings.new_catalog_backup}))
+}
+
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     Some(match id {
+        "catalog.defaults" => defaults(app, p),
         "catalog.new" => new_catalog(app, p),
         "catalog.open" => match str_of(p, "path") {
             Some(path) => open_catalog(app, path, p),
@@ -276,6 +309,7 @@ fn new_catalog(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             } else {
                 let entry = lcc_catalog::library::create(Path::new(parent), name).map_err(|e| e.to_string())?;
                 let dir = entry.parent().map(Path::to_path_buf).ok_or("library without a folder")?;
+                apply_new_catalog_defaults(app, &dir);
                 let mut r = open_dir(app, &dir, false, p)?;
                 *r.field_mut("entry") = json!(entry);
                 r
@@ -327,6 +361,9 @@ fn picking_catalog(app: &LccApp) -> bool {
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if let Some(e) = app.catalog_ui.update_error.take() {
         app.toast_error(ctx, format!("{}: {e}", crate::i18n::tr("Checking for updates when the app starts is still off")));
+    }
+    if let Some(e) = app.catalog_ui.defaults_error.take() {
+        app.toast_error(ctx, format!("{}: {e}", crate::i18n::tr("The new catalog's backup schedule could not be saved")));
     }
     let Some(mut dlg) = app.catalog_ui.dialog.clone() else { return };
     let welcoming = matches!(dlg, CatalogDialog::Welcome { .. });
@@ -643,7 +680,7 @@ pub(crate) fn buttons(ui: &mut egui::Ui, ok: &str, widget: &str, close: &mut boo
     clicked
 }
 
-const SCHEDULES: &[(&str, &str)] = &[
+pub(crate) const SCHEDULES: &[(&str, &str)] = &[
     ("never", "Never"),
     ("everyExit", "Every time the app exits"),
     ("daily", "Once a day, when exiting"),
@@ -680,9 +717,8 @@ fn size_text(bytes: u64) -> String {
     }
 }
 
-fn settings_ui(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value, action: &mut Option<(String, Value)>, close: &mut bool) {
-    ui.label(egui::RichText::new(crate::i18n::tr("Backup")).strong());
-    combo(ui, "catalogBackup", "Back up catalog", &mut s["backup"], SCHEDULES);
+/// Where backups go and what goes in them.
+fn backup_choices(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value) {
     let mut dir = s["backupDir"].as_str().unwrap_or("").to_string();
     folder_row(app, ui, "Backup folder", &mut dir, "field:catalogBackupDir", "button:catalogBackupDir");
     s["backupDir"] = json!(dir);
@@ -706,6 +742,14 @@ fn settings_ui(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value, action: &mut 
             ui.label(egui::RichText::new(crate::i18n::tr_format!("Generative fills take {size} now.", size = size_text(bytes))).weak());
         }
     }
+}
+
+fn settings_ui(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value, action: &mut Option<(String, Value)>, close: &mut bool) {
+    ui.label(egui::RichText::new(crate::i18n::tr("Backup")).strong());
+    combo(ui, "catalogBackup", "Back up catalog", &mut s["backup"], SCHEDULES);
+    // nothing is backed up with Never: what a backup is made of can't matter (the values are kept)
+    let scheduled = s["backup"] != "never";
+    ui.add_enabled_ui(scheduled, |ui| backup_choices(app, ui, s));
     ui.separator();
     ui.label(egui::RichText::new(crate::i18n::tr("Library")).strong());
     {

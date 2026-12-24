@@ -1045,11 +1045,22 @@ pub fn env_off_reason() -> Option<String> {
     Some(format!("disabled by {}=0", lcc_brand::env_var("GPU")))
 }
 
+/// The words that switch a GPU setting off (trimmed, any case): the one vocabulary `{ENV_PREFIX}_GPU`, `{ENV_PREFIX}_GPU_BACKEND`
+/// ([`backend::parse_backends`], which also takes `cpu`: a backend name for "compute on the CPU") and the helper card's setting
+/// and `{ENV_PREFIX}_GPU_HELPER` ([`cards::HelperChoice`]) all read, so a word that turns one off turns every one off.
+pub(crate) const OFF_WORDS: [&str; 5] = ["off", "none", "no", "0", "false"];
+
+/// Whether `text` is one of the [`OFF_WORDS`].
+pub(crate) fn is_off_word(text: &str) -> bool {
+    let word = text.trim();
+    OFF_WORDS.iter().any(|w| word.eq_ignore_ascii_case(w))
+}
+
 /// `{ENV_PREFIX}_GPU=0` (or `{ENV_PREFIX}_GPU_BACKEND=off`): no GPU for the whole process.
 fn env_disabled() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| {
-        let off = lcc_brand::env("GPU").is_some_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+        let off = lcc_brand::env("GPU").is_some_and(|v| is_off_word(&v));
         #[cfg(not(target_arch = "wasm32"))]
         let off = off || backend::env_off();
         off
