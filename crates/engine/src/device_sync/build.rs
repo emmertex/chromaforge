@@ -725,6 +725,7 @@ mod tests {
             denoise: None,
             options: Default::default(),
             reduced: None,
+            in_memory: None,
         };
         assert!(b.push(Task { source: missing, thumb: Some(thumb.clone()), ..demo(3, 10, 10) }, false));
         assert!(b.wait_idle(Duration::from_secs(60)));
