@@ -633,8 +633,16 @@ pub const MAP_RIGHT: &[PanelId] =
     &[PanelId::MapStyle, PanelId::MapMetadata, PanelId::MapLocations, PanelId::MapTrack, PanelId::MapGeocode, PanelId::MapResults];
 pub const LIBRARY_RIGHT: &[PanelId] = &[PanelId::QuickDevelop, PanelId::Keywording, PanelId::KeywordList, PanelId::Metadata];
 
-pub const DEVELOP_LEFT: &[PanelId] =
-    &[PanelId::Navigator, PanelId::Presets, PanelId::Versions, PanelId::History, PanelId::Collections, PanelId::Sources];
+pub const DEVELOP_LEFT: &[PanelId] = &[
+    PanelId::Navigator,
+    PanelId::Catalog,
+    PanelId::Folders,
+    PanelId::Presets,
+    PanelId::Versions,
+    PanelId::History,
+    PanelId::Collections,
+    PanelId::Sources,
+];
 pub const DEVELOP_RIGHT: &[PanelId] = &[PanelId::Edit, PanelId::Crop, PanelId::Remove, PanelId::RedEye, PanelId::Masking];
 /// The panels of Develop's Edit stack, one per Edit section, in their default order (`panels::edit::SECTIONS`).
 /// The user's order, hidden ones and folds live with the other panels' (`panel.order`, `panel.show`, `panel:<key>`).
