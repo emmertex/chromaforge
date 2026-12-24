@@ -88,7 +88,7 @@ impl PublishService for SftpPublish {
             self.recorded.remove(prev);
         }
         self.recorded.insert(rel.clone(), sidecars.clone());
-        Ok(Published { remote_id: rel, sidecars })
+        Ok(Published { remote_id: rel, sidecars, replaced: None })
     }
 
     fn remove(&mut self, remote_id: &str) -> Result<(), PublishError> {

@@ -1037,17 +1037,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "Drag Crop Handle",
             [],
             None,
-            "{handle: topLeft|topRight|bottomRight|bottomLeft|top|right|bottom|left|move | 0..8, from: [x,y], to: [x,y] (normalized, straightened frame), start?: [x0,y0,x1,y1] (default: the current crop), keepRatio?: bool (default false)}: drags a crop handle; stops at the image edge, keeps the opposite edges, honours the aspect lock; keepRatio holds the frame's current proportions for this drag even with the lock off (the UI sends it while Shift is held)",
+            "{handle: topLeft|topRight|bottomRight|bottomLeft|top|right|bottom|left|move | 0..8 | new (draws a new crop from `from` to `to`; with the lock on, `portrait?: bool` stands it upright or lays it flat, default by the longer way of the drag), from: [x,y], to: [x,y] (normalized, straightened frame), start?: [x0,y0,x1,y1] (default: the current crop), keepRatio?: bool (default false)}: drags a crop handle; stops at the image edge, keeps the opposite edges, honours the aspect lock; keepRatio holds the frame's current proportions for this drag even with the lock off (the UI sends it while Shift is held)",
             has_active,
             |s, p| {
                 let id = active(s, "crop.drag")?;
                 let (w, h) = crop_dims(s, id);
+                // (no handle: a new crop is drawn)
                 let handle = match p.get("handle") {
-                    Some(Value::String(n)) => CropHandle::from_name(n),
-                    Some(v) => v.as_u64().and_then(|i| u8::try_from(i).ok()).and_then(CropHandle::from_index),
-                    None => None,
-                }
-                .ok_or_else(|| bad("crop.drag", "unknown handle"))?;
+                    Some(Value::String(n)) if n == "new" => None,
+                    Some(Value::String(n)) => Some(CropHandle::from_name(n).ok_or_else(|| bad("crop.drag", "unknown handle"))?),
+                    Some(v) => Some(
+                        v.as_u64()
+                            .and_then(|i| u8::try_from(i).ok())
+                            .and_then(CropHandle::from_index)
+                            .ok_or_else(|| bad("crop.drag", "unknown handle"))?,
+                    ),
+                    None => return Err(bad("crop.drag", "unknown handle")),
+                };
+                let portrait = p.get("portrait").and_then(Value::as_bool);
                 let point = |k: &str| -> Result<Point> {
                     match numbers(p.get(k)).as_deref() {
                         Some([x, y]) if x.is_finite() && y.is_finite() => Ok(Point::new(*x, *y)),
@@ -1069,6 +1076,19 @@ pub fn specs() -> Vec<CommandSpec> {
                     // orientation is reinterpreted per image, so the frame itself is the truth.
                     // `keepRatio` (Shift held) asks for the same thing for one drag without touching the lock.
                     let ratio = (d.crop.aspect.is_some() || keep_ratio).then(|| start.rect_px(w, h).aspect()).filter(|a| a.is_finite() && *a > 0.0);
+                    let Some(handle) = handle else {
+                        // the lock keeps its two sides, turned the way the drag asks
+                        let ratio = ratio.filter(|_| d.crop.aspect.is_some()).map(|a| {
+                            let upright = portrait.unwrap_or_else(|| lcc_geom::draw_portrait(None, (to.x - from.x) * w, (to.y - from.y) * h));
+                            if (a < 1.0) == upright { a } else { 1.0 / a }
+                        });
+                        d.crop.geometry = lcc_geom::draw_crop(start, from, to, w, h, ratio, d.crop.extend);
+                        let r = d.crop.geometry.rect_px(w, h);
+                        if (r.width() - r.height()).abs() > 1e-6 * r.width().max(r.height()) {
+                            d.crop.aspect = d.crop.aspect.map(|(x, y)| if x != y && (x > y) != (r.width() > r.height()) { (y, x) } else { (x, y) });
+                        }
+                        return Ok(());
+                    };
                     // (Extend Past the Edge lets it reach past the photo, issue #861)
                     d.crop.geometry = if d.crop.extend {
                         lcc_geom::drag_crop_extended(start, handle, from, to, w, h, ratio)

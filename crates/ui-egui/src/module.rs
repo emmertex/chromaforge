@@ -1506,11 +1506,33 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             let name = p.get("panel").and_then(Value::as_str).ok_or("missing panel")?;
             let panel = PanelId::parse(name).ok_or_else(|| format!("unknown panel: {name}"))?;
             let show = bool_param(p, "visible").unwrap_or(app.ui.hidden_panels.contains(&panel));
+            // Edit is the way back from every tool, and keeps the tool row from emptying
+            if !show && panel == PanelId::Edit {
+                return Err("panel.show: the Edit panel can't be hidden".into());
+            }
             app.ui.hidden_panels.retain(|x| *x != panel);
             if !show {
                 app.ui.hidden_panels.push(panel);
-                if panel.right_panel() == Some(app.ui.right) {
+                let in_use = match panel {
+                    PanelId::Profiles => app.ui.right == RightPanel::Profiles,
+                    _ => panel.right_panel() == Some(app.ui.right),
+                };
+                if in_use && app.ui.module == ModuleId::Develop && app.ui.right.is_edit_tool() {
+                    // hiding the tool in use goes back to the Edit panels, as its button does; whether the column
+                    // is on screen stays the user's choice
+                    let shown = (app.ui.right_edge, app.ui.right_collapsed);
+                    app.run("panel.edit", json!({}))?;
+                    (app.ui.right_edge, app.ui.right_collapsed) = shown;
+                } else if in_use {
                     app.ui.right = RightPanel::None;
+                }
+                // nor may closing the panel in front of it bring the hidden one back
+                let hidden = if panel == PanelId::Profiles { Some(RightPanel::Profiles) } else { panel.right_panel() };
+                if app.ui.toggle_return.is_some_and(|(_, before)| Some(before) == hidden) {
+                    app.ui.toggle_return = None;
+                }
+                if app.ui.tool_return == hidden {
+                    app.ui.tool_return = None;
                 }
             }
             Ok(json!({"panel": panel, "visible": show, "hidden": app.ui.hidden_panels}))

@@ -25,6 +25,10 @@ struct State {
     /// `POST /assets` requests received, and how many of the next ones answer 503.
     upload_attempts: u32,
     fail_uploads: u32,
+    /// `PUT /assets/copy` answers 403 (a key without `asset.copy`).
+    refuse_copy: bool,
+    /// Assets with the favourite (a heart).
+    hearted: BTreeSet<String>,
 }
 
 fn server() -> (String, Arc<Mutex<State>>) {
@@ -33,6 +37,8 @@ fn server() -> (String, Arc<Mutex<State>>) {
         let mut s = st.lock().unwrap();
         s.albums.insert("al-a".into(), BTreeSet::new());
         s.albums.insert("al-b".into(), BTreeSet::new());
+        // the user's own album
+        s.albums.insert("al-u".into(), BTreeSet::new());
     }
     let st2 = st.clone();
     let (url, _) = serve(move |req| {
@@ -45,7 +51,7 @@ fn server() -> (String, Arc<Mutex<State>>) {
         match (req.method.as_str(), path) {
             ("GET", "/api/albums") => {
                 let with = query.strip_prefix("assetId=");
-                let names = [("al-a", "A"), ("al-b", "B")];
+                let names = [("al-a", "A"), ("al-b", "B"), ("al-u", "Mine")];
                 let list: Vec<String> = names
                     .iter()
                     .filter(|(id, _)| with.is_none_or(|w| s.albums.get(*id).is_some_and(|set| set.contains(w))))
@@ -88,8 +94,23 @@ fn server() -> (String, Arc<Mutex<State>>) {
             ("GET", p) if p.starts_with("/api/assets/") => {
                 let id = p.trim_start_matches("/api/assets/");
                 let trashed = s.trashed.iter().any(|x| x == id);
+                let fav = s.hearted.contains(id);
                 // (no `deviceId`: Immich 3.0 removed it)
-                response("200 OK", format!(r#"{{"id":"{id}","isTrashed":{trashed}}}"#).as_bytes())
+                response("200 OK", format!(r#"{{"id":"{id}","isTrashed":{trashed},"isFavorite":{fav}}}"#).as_bytes())
+            }
+            ("PUT", p) if p.starts_with("/api/assets/") && p != "/api/assets/copy" => {
+                let id = p.trim_start_matches("/api/assets/").to_string();
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                match v["isFavorite"].as_bool() {
+                    Some(true) => {
+                        s.hearted.insert(id.clone());
+                    }
+                    Some(false) => {
+                        s.hearted.remove(&id);
+                    }
+                    None => {}
+                }
+                response("200 OK", format!(r#"{{"id":"{id}","isTrashed":false}}"#).as_bytes())
             }
             (m, p) if p.starts_with("/api/albums/") && p.ends_with("/assets") => {
                 let al = p.trim_start_matches("/api/albums/").trim_end_matches("/assets").to_string();
@@ -106,6 +127,21 @@ fn server() -> (String, Arc<Mutex<State>>) {
                 response("200 OK", format!("[{}]", out.join(",")).as_bytes())
             }
             ("POST", "/api/stacks") => response("201 Created", b"{}"),
+            ("PUT", "/api/assets/copy") => {
+                if s.refuse_copy {
+                    return response("403 Forbidden", br#"{"message":"Missing permission: asset.copy"}"#);
+                }
+                let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                let (from, to) = (v["sourceId"].as_str().unwrap_or_default().to_string(), v["targetId"].as_str().unwrap_or_default().to_string());
+                if v["albums"] == true {
+                    for set in s.albums.values_mut() {
+                        if set.contains(&from) {
+                            set.insert(to.clone());
+                        }
+                    }
+                }
+                response("204 No Content", b"")
+            }
             _ => response("404 Not Found", br#"{"message":"Not found"}"#),
         }
     });
@@ -131,6 +167,11 @@ fn publish(s: &mut ImmichPublish, bytes: &[u8], previous: Option<&str>) -> Strin
     s.publish(&up).unwrap().remote_id
 }
 
+fn publish_full(s: &mut ImmichPublish, bytes: &[u8], previous: Option<&str>) -> lcc_publish::Published {
+    let up = Upload { photo: PhotoId(1), file_name: "a.jpg", bytes, sidecars: &[], previous };
+    s.publish(&up).unwrap()
+}
+
 fn asset_of(remote: &str) -> String {
     crate::publish::parse_remote(remote).0.unwrap().to_string()
 }
@@ -154,20 +195,117 @@ fn removing_from_one_collection_spares_a_render_another_still_lists() {
     assert!(!s.albums["al-a"].contains(&asset), "it left A's album");
 }
 
-/// Re-publishing in collection A (a new render) must not trash the old render while B lists it.
+/// Re-publishing in collection A gives the new render every place the old one had (B's album, the
+/// user's own album), and the old one leaves them all: one asset per photo (issue #2501). The app
+/// uploaded the old one, so it goes to the trash.
 #[test]
-fn republishing_spares_the_old_render_another_collection_still_lists() {
+fn republishing_moves_the_old_renders_places_to_the_new_one() {
     let (url, st) = server();
     let (mut a, mut b) = (svc(&url, "A", true, 0, 0), svc(&url, "B", true, 0, 0));
     let ra = publish(&mut a, b"\xff\xd8 v1 \xff\xd9", None);
     let rb = publish(&mut b, b"\xff\xd8 v1 \xff\xd9", None);
     assert_eq!(asset_of(&ra), asset_of(&rb));
     let old = asset_of(&ra);
-    let ra2 = publish(&mut a, b"\xff\xd8 v2 new develop \xff\xd9", Some(&ra));
-    assert_ne!(ra2, ra, "a new asset for the new render");
+    st.lock().unwrap().albums.get_mut("al-u").unwrap().insert(old.clone());
+    let p = publish_full(&mut a, b"\xff\xd8 v2 new develop \xff\xd9", Some(&ra));
+    let new = asset_of(&p.remote_id);
+    assert_ne!(new, old, "a new asset for the new render");
+    assert_eq!(p.replaced.as_deref(), Some(old.as_str()), "its places moved: B's link is to follow");
+    let s = st.lock().unwrap();
+    for al in ["al-a", "al-b", "al-u"] {
+        assert!(s.albums[al].contains(&new), "{al} shows the new render");
+        assert!(!s.albums[al].contains(&old), "{al} no longer shows the old one");
+    }
+    assert!(s.trashed.contains(&old), "the app's old render goes to the trash");
+}
+
+/// A server that refuses the copy (a key without `asset.copy`): as before, the old render only
+/// leaves this album, and is spared while another album lists it.
+#[test]
+fn when_the_places_cannot_be_moved_the_old_render_another_collection_lists_is_spared() {
+    let (url, st) = server();
+    st.lock().unwrap().refuse_copy = true;
+    let (mut a, mut b) = (svc(&url, "A", true, 0, 0), svc(&url, "B", true, 0, 0));
+    let ra = publish(&mut a, b"\xff\xd8 v1 \xff\xd9", None);
+    publish(&mut b, b"\xff\xd8 v1 \xff\xd9", None);
+    let old = asset_of(&ra);
+    let p = publish_full(&mut a, b"\xff\xd8 v2 \xff\xd9", Some(&ra));
+    assert_eq!(p.replaced, None, "nothing moved");
     let s = st.lock().unwrap();
     assert!(!s.trashed.contains(&old), "B's render is not trashed");
     assert!(s.albums["al-b"].contains(&old));
+    assert!(!s.albums["al-a"].contains(&old));
+}
+
+/// The old render of a link without the mark (imported from Lightroom's publish service) moves its
+/// places to the new render and leaves every album, but is never trashed: it stays in the timeline.
+#[test]
+fn an_unmarked_old_render_leaves_every_album_but_is_not_trashed() {
+    let (url, st) = server();
+    let lr = b"\xff\xd8 Lightroom's render \xff\xd9";
+    {
+        let mut s = st.lock().unwrap();
+        s.by_checksum.insert(lcc_hash::sha1_bytes(lr).to_base64(), "lr-1".into());
+        s.albums.get_mut("al-a").unwrap().insert("lr-1".into());
+        s.albums.get_mut("al-b").unwrap().insert("lr-1".into());
+    }
+    let mut a = svc(&url, "A", true, 0, 0);
+    let p = publish_full(&mut a, b"\xff\xd8 v2 \xff\xd9", Some("r:lr-1"));
+    let new = asset_of(&p.remote_id);
+    assert_eq!(p.replaced.as_deref(), Some("lr-1"));
+    let s = st.lock().unwrap();
+    assert!(s.albums["al-a"].contains(&new) && s.albums["al-b"].contains(&new), "both albums show the new render");
+    assert!(!s.albums["al-a"].contains("lr-1") && !s.albums["al-b"].contains("lr-1"), "the old one is in no album");
+    assert!(s.trashed.is_empty(), "and not trashed: {:?}", s.trashed);
+}
+
+/// A photo collection B already published, up to date, joins A's album as the same asset: nothing
+/// is uploaded, and the mark (the app uploaded it) comes along (issue #2501).
+#[test]
+fn a_photo_another_collection_published_is_reused_without_an_upload() {
+    let (url, st) = server();
+    let (mut a, mut b) = (svc(&url, "A", true, 0, 0), svc(&url, "B", true, 0, 0));
+    let rb = publish(&mut b, b"\xff\xd8 v1 \xff\xd9", None);
+    let uploads = st.lock().unwrap().upload_attempts;
+    let p = a.reuse(PhotoId(1), None, &rb).unwrap().expect("reused");
+    assert_eq!(p.remote_id, rb, "the same asset, the same mark");
+    assert_eq!(p.replaced, None);
+    let s = st.lock().unwrap();
+    assert_eq!(s.upload_attempts, uploads, "no upload");
+    assert!(s.albums["al-a"].contains(&asset_of(&rb)), "in A's album");
+}
+
+/// Reuse doesn't happen when the other collection's asset is in the trash, or when it holds what
+/// another send mode sent: the photo is rendered and published as usual.
+#[test]
+fn a_trashed_or_differently_sent_asset_is_not_reused() {
+    let (url, st) = server();
+    let mut a = svc(&url, "A", true, 0, 0);
+    st.lock().unwrap().trashed.push("gone-1".into());
+    assert!(a.reuse(PhotoId(1), None, "r:gone-1").unwrap().is_none(), "in the trash");
+    assert!(a.reuse(PhotoId(1), None, "o:orig-1").unwrap().is_none(), "an original only, and this service sends renders");
+    assert!(a.reuse(PhotoId(1), None, "r:as-9+o:orig-1").unwrap().is_none(), "a render and an original");
+    assert!(st.lock().unwrap().albums["al-a"].is_empty());
+}
+
+/// A's own older copy (published before one asset per photo) gives its places to the reused asset
+/// and leaves them; the app uploaded it, so it goes to the trash.
+#[test]
+fn reusing_replaces_this_collections_own_older_copy() {
+    let (url, st) = server();
+    let (mut a, mut b) = (svc(&url, "A", true, 0, 0), svc(&url, "B", true, 0, 0));
+    let ra = publish(&mut a, b"\xff\xd8 A's old render \xff\xd9", None);
+    let rb = publish(&mut b, b"\xff\xd8 v2 \xff\xd9", None);
+    let old = asset_of(&ra);
+    st.lock().unwrap().albums.get_mut("al-u").unwrap().insert(old.clone());
+    let p = a.reuse(PhotoId(1), Some(&ra), &rb).unwrap().expect("reused");
+    assert_eq!(p.remote_id, rb);
+    assert_eq!(p.replaced.as_deref(), Some(old.as_str()));
+    let s = st.lock().unwrap();
+    let shared = asset_of(&rb);
+    assert!(s.albums["al-a"].contains(&shared) && s.albums["al-u"].contains(&shared));
+    assert!(!s.albums["al-a"].contains(&old) && !s.albums["al-u"].contains(&old));
+    assert!(s.trashed.contains(&old));
 }
 
 /// When nobody else lists it, the old render is trashed on a re-publish and a removed one on
@@ -254,4 +392,20 @@ fn an_upload_is_tried_once_plus_the_retries_asked_for() {
         assert!(a.publish(&up).is_err());
         assert_eq!(st.lock().unwrap().upload_attempts, 1 + retries, "retries = {retries}");
     }
+}
+
+/// A heart given in Immich to the old render survives a re-publish of a photo that isn't a Pick: the
+/// new render gets it. Without one, the new render's favourite is left as the upload set it.
+#[test]
+fn a_heart_given_in_immich_survives_a_republish() {
+    let (url, st) = server();
+    let mut a = svc(&url, "A", true, 0, 0);
+    let r1 = publish(&mut a, b"\xff\xd8 v1 \xff\xd9", None);
+    st.lock().unwrap().hearted.insert(asset_of(&r1));
+    let r2 = publish(&mut a, b"\xff\xd8 v2 \xff\xd9", Some(&r1));
+    assert!(st.lock().unwrap().hearted.contains(&asset_of(&r2)), "the new render has the heart");
+    let r3 = publish(&mut a, b"\xff\xd8 v3 \xff\xd9", Some(&r2));
+    st.lock().unwrap().hearted.clear();
+    let r4 = publish(&mut a, b"\xff\xd8 v4 \xff\xd9", Some(&r3));
+    assert!(st.lock().unwrap().hearted.is_empty(), "no heart, none given: {r4}");
 }
