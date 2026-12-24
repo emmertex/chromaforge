@@ -132,6 +132,22 @@ fn a_call_is_read_strictly() {
 
 // ---- an import
 
+/// A photo from a catalog has no serial number, and its original isn't asked for one unless a body of its camera has a
+/// default profile. Both importers: into a library in a folder, and into one without.
+#[test]
+fn an_import_has_no_original_read_for_its_serial_number() {
+    for folder in [true, false] {
+        let mut l = lib("serials");
+        if !folder {
+            l.s = session();
+        }
+        let lr = catalog(&l.root, "a", 3);
+        import(&mut l.s, &lr, json!({})).unwrap();
+        assert_eq!(paths(&l.s).len(), 3);
+        assert_eq!(l.s.file_serials.asked(), 0, "in a folder: {folder}");
+    }
+}
+
 #[test]
 fn a_catalog_is_imported_and_said_so() {
     let mut l = lib("whole");

@@ -264,3 +264,58 @@ fn a_browsed_raws_decode_does_not_change_the_look_its_pictures_have() {
     // a raw with no profile of its body's decodes with its record's own colour: what the decode reads is recorded
     assert_eq!(s.catalog.photo(plain).unwrap().as_shot_wb, Some((5063.0, 15.0)));
 }
+
+/// A file is asked for its serial number only when a body of its camera has a default profile. The check in front of it
+/// may let too many through, never too few.
+#[test]
+fn a_file_is_read_for_its_serial_only_when_a_default_could_apply() {
+    let asked = |defaults: &[&str], model: &str, camera: &str| {
+        let mut s = Session::new();
+        for k in defaults {
+            s.body_profiles.insert((*k).into(), "lc".into());
+        }
+        let id = browsed(&mut s, "/gone/_SA94454.ARW", "");
+        let mut p = (**s.catalog.photo(id).unwrap()).clone();
+        (p.meta.camera_model, p.meta.camera) = (model.into(), camera.into());
+        // the adding above may have asked already, for the camera it had
+        let before = s.file_serials.asked();
+        let found = s.body_default(&p).is_some();
+        (s.file_serials.asked() - before, found)
+    };
+    let sony = |defaults: &[&str]| asked(defaults, "ILCE-9", "Sony ILCE-9");
+    assert_eq!(sony(&[]), (0, false), "no defaults at all");
+    assert_eq!(sony(&["ILCE-9M2|55"]), (0, false), "another model whose name begins the same");
+    assert_eq!(sony(&["ILCE|55"]), (0, false), "a name that is only the beginning of this one");
+    assert_eq!(sony(&["Canon EOS R5 C|55", "|55", "ILCE-9"]), (0, false), "another camera, no camera, no body");
+    assert_eq!(sony(&["ILCE-9|55"]), (1, false), "a body of this model: which one took it?");
+    assert_eq!(sony(&["Sony ILCE-9|55"]), (1, false), "the same under the camera's whole name");
+    assert_eq!(sony(&["ILCE-9|file:SA"]), (1, true), "a body known by its file names");
+    assert_eq!(asked(&["Sony ILCE-9|55"], "", "Sony ILCE-9"), (1, false), "no model: the camera's name is it");
+    assert_eq!(asked(&["ILCE-9|55"], "ILCE-9", ""), (1, false), "no camera name");
+    assert_eq!(asked(&["ILCE-9|55"], "", ""), (0, false), "nothing known of the camera");
+}
+
+/// [`crate::profile_bodies::any_body_profile`] is true wherever [`crate::profile_bodies::body_profile`] finds one.
+#[test]
+fn no_default_is_lost_to_the_check_in_front_of_it() {
+    use crate::profile_bodies::{any_body_profile, body_profile, key};
+    let models = ["ILCE-9", "ILCE-9M2", "Sony ILCE-9", "SONY ILCE-9", " ILCE-9 ", "NIKON Z 9", "Nikon NIKON Z 9", "a|b", "ILCE", ""];
+    let bodies = ["55", "file:SA", "x|y", ""];
+    let mut found = 0;
+    for kept in models {
+        for kept_body in bodies {
+            let map = std::collections::BTreeMap::from([(key(kept, kept_body), "lc".to_string())]);
+            for model in models {
+                for camera in models {
+                    for body in bodies {
+                        if body_profile(&map, &key(model, body), camera).is_some() {
+                            found += 1;
+                            assert!(any_body_profile(&map, model, camera), "{map:?} {model:?} {camera:?} {body:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(found > 400, "{found}: the grid must have finds in it");
+}

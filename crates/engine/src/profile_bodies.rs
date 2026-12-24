@@ -132,9 +132,15 @@ fn plan_bodies(s: &crate::Session, bodies: impl Iterator<Item = (String, String)
     rows
 }
 
+/// The camera model photo `p`'s body is kept under ([`key`]).
+fn model_of(p: &Photo) -> &str {
+    let model = p.meta.camera_model.trim();
+    if model.is_empty() { p.meta.camera.trim() } else { model }
+}
+
 /// Photo `p`'s key ([`key`]), for raws with a camera model.
 pub fn key_of(p: &Photo) -> Option<String> {
-    let model = if p.meta.camera_model.trim().is_empty() { p.meta.camera.trim() } else { p.meta.camera_model.trim() };
+    let model = model_of(p);
     if model.is_empty() || !p.develops_raw() {
         return None;
     }
@@ -224,6 +230,16 @@ pub fn body_profile<'a>(map: &'a std::collections::BTreeMap<String, String>, key
         .map(|(_, id)| id)
 }
 
+/// Whether `map` has a default for any body of this camera, whichever body took the photo: false means that
+/// [`body_profile`] finds none for any serial number. `model` as [`key`] takes it, `camera` as [`body_profile`] does.
+pub(crate) fn any_body_profile(map: &std::collections::BTreeMap<String, String>, model: &str, camera: &str) -> bool {
+    let (of_model, camera) = (key(model, ""), camera.trim());
+    map.keys().any(|k| {
+        k.starts_with(&of_model)
+            || !camera.is_empty() && k.rsplit_once('|').is_some_and(|(m, _)| !m.trim().is_empty() && lcc_raw::dcp::covers_model(m, camera))
+    })
+}
+
 /// Whether `id` names a camera profile `develop.cameraProfile` accepts (other than the default "").
 pub fn known_profile(id: &str) -> bool {
     id == "lc" || lcc_raw::dcp::library_get(id).is_some() || lcc_raw::dcp::calibrated_look_exists(id)
@@ -238,7 +254,12 @@ pub struct Bodies<'a> {
 
 impl<'a> Bodies<'a> {
     /// The camera profile photo `p`'s body starts with, when one was chosen and still exists. `wait` as [`Self::key_of`].
+    /// The file is asked for its serial number only when a body of its camera has a default: without that check, an
+    /// import of a catalog that gives no serial numbers has the start of every original read, for nothing.
     pub fn default_for(&self, p: &Photo, wait: bool) -> Option<&'a str> {
+        if !any_body_profile(self.profiles, model_of(p), &p.meta.camera) {
+            return None;
+        }
         let id = body_profile(self.profiles, &self.key_of(p, wait)?, &p.meta.camera)?;
         known_profile(id).then_some(id.as_str())
     }
@@ -249,7 +270,7 @@ impl<'a> Bodies<'a> {
     /// (a render: until it lands, the photo is known as [`key_of`] knows it).
     pub fn key_of(&self, p: &Photo, wait: bool) -> Option<String> {
         if let Some(serial) = self.missing_serial(p, wait) {
-            let model = if p.meta.camera_model.trim().is_empty() { p.meta.camera.trim() } else { p.meta.camera_model.trim() };
+            let model = model_of(p);
             if !model.is_empty() {
                 return Some(key(model, &serial));
             }
@@ -377,6 +398,12 @@ pub struct FileSerials {
 }
 
 impl FileSerials {
+    /// How many files have been asked for their serial number.
+    #[cfg(test)]
+    pub(crate) fn asked(&self) -> usize {
+        lock(&self.read).len()
+    }
+
     /// The serial number file `path` states. `wait`: read it now when it isn't known yet; else a
     /// read is queued and `None` comes back until it lands.
     pub fn get(&self, path: &str, wait: bool) -> Option<String> {
