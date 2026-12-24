@@ -3,4 +3,4 @@
 - **Roll Back** now works for a restore that stopped after something else wrote into the catalog's folder, and a finish that can't go on says to roll back instead.
 - After a restore, faces, taught objects, device sync and the focus scan read the restored catalog's files. Before, what was in memory from before the restore could be written back over them.
 - What a Lightroom import remembers is set aside when the backup has no copy of it, so a second import can't add photos to unrelated albums.
-- Plug-in fields filled in for photos the restored catalog does not have are set aside, so newly imported photos don't show them. Undoing the restore brings them back.
+- Plug-in fields filled in for photos the restored catalog does not have are set aside, so newly imported photos don't show them. Undoing the restore brings them back. If the app stops right after a restore, they are set aside when the catalog is next opened, as long as no photo has been added since.
