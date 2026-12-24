@@ -19,7 +19,11 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], bar: O
     // Photo ▸ Show in Folders: the Folders panel opens, and so do the folders above the one shown
     // (`reveal_chosen` unfolds them again once its memory of the last reveal is cleared)
     // …and the column scrolls to its row (cleared once the panels are drawn)
+    // (with the Folders panel hidden and My Photos shown, that panel's Folders section opens it instead)
+    let shown = |p: PanelId| side.contains(&p) && !app.ui.hidden_panels.contains(&p);
+    let my_photos_opens_it = !shown(PanelId::Folders) && shown(PanelId::Sources);
     if side.contains(&PanelId::Folders)
+        && !my_photos_opens_it
         && let Some(path) = app.ui.reveal_folder.take()
     {
         crate::panels::classic::set_open(app, PanelId::Folders, true);

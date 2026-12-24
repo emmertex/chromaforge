@@ -922,8 +922,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     frame.show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         // The module's Classic column, in `classic_left.rs` (fork-owned): Library's Navigator,
-        // Catalog, Folders, Collections and Publish Services, or Develop's Navigator, Presets,
-        // Versions, History and Collections. What is left below is upstream's My Photos column,
+        // Catalog, Folders, Collections and Publish Services, or Develop's Navigator, Catalog,
+        // Folders, Presets, Versions, History and Collections. What is left below is upstream's My Photos column,
         // which Develop offers as its hidden "My Photos" panel (`classic_left::columns`).
         match app.ui.module {
             crate::module::ModuleId::Library => return classic::show(app, ui, crate::module::LIBRARY_LEFT, Some(classic::library_bar(app))),
