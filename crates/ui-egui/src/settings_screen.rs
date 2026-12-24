@@ -178,7 +178,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
     let wide = roomy || app.modern_sheets.settings.wide;
     let mut go_back = false;
 
-    if crate::dialog_frame::esc_closes(false, app.text_focus, ctx) {
+    if crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, Id::new(LAYER)) {
         go_back = true;
     }
     let t = Tokens::get(ctx);
@@ -277,7 +277,7 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
     let screen = ctx.content_rect();
     let mut tab = crate::panels::settings::window_tab(asked).to_string();
 
-    let mut closing = crate::dialog_frame::esc_closes(false, app.text_focus, ctx);
+    let mut closing = crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, Id::new(LAYER));
 
     egui::Area::new(Id::new("settings-dim")).order(egui::Order::Middle).fixed_pos(screen.min).interactable(false).show(ctx, |ui| {
         ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(140));

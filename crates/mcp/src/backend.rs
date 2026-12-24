@@ -21,6 +21,8 @@ pub trait Backend {
         self.call(method, params).map_err(BackendError::from)
     }
     /// True when a real UI is attached (`ui.inspect`, `ui.clickWidget`, `ui.pointer` … work).
+    /// (A backend with none is the in-process headless one, which applies the `export` tool's default size itself: the tool
+    /// sends it only to a backend with a window, whose own `app.export` writes full size.)
     fn has_ui(&self) -> bool;
     /// Short human description ("headless", "remote 127.0.0.1:7980").
     fn describe(&self) -> String;

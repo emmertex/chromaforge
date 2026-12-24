@@ -34,6 +34,9 @@ pub struct Form {
     plugins: Vec<(String, String)>,
     coll_for: Option<String>,
     coll_name: String,
+    /// Why a publish run would refuse the service's stored export settings (the run's own refusal, [`lcc_engine::cmd::publish::read_stored_export`]),
+    /// shown over the dialog: the dialog opens them anyway, so they can be saved again.
+    stored_refusal: Option<String>,
 }
 
 fn form_id() -> egui::Id {
@@ -510,7 +513,11 @@ pub(crate) fn open_dialog(app: &mut LccApp, svc: Option<&Value>) {
     form.open(app, svc);
     let export =
         svc.map(|v| v.field("export").clone()).filter(Value::is_object).unwrap_or_else(|| json!({"format": "jpeg", "quality": 90, "longEdge": 2048}));
-    let opts = lcc_engine::export::ExportOptions::from_json(&lcc_engine::export::ExportOptions::known_keys_only(&export));
+    // the settings as a run reads them: what is shown is what is sent, and a run's refusal is shown too
+    let name = svc.and_then(|v| v.field("name").as_str()).unwrap_or_default();
+    let stored = lcc_engine::cmd::publish::read_stored_export(name, &export);
+    form.stored_refusal = stored.run.err().map(|e| e.to_string());
+    let opts = stored.shown;
     let full_size = opts.resize.is_none();
     let resize = opts.resize.unwrap_or_default();
     let limit_kb = opts.limit_kb.unwrap_or(0);
@@ -540,6 +547,11 @@ pub(crate) fn open_dialog_for(app: &mut LccApp, p: &Value) -> Result<Value, Stri
 /// The Publish Service dialog's body: the service's fields, then the export settings (not where to: the service
 /// decides that, nor what to do after: a publish has no post-processing).
 pub(crate) fn dialog_body(app: &mut LccApp, ui: &mut egui::Ui, form: &mut Form, export: crate::panels::dialogs::ExportForm<'_>) {
+    if let Some(why) = &form.stored_refusal {
+        let r = ui.colored_label(ui.visuals().warn_fg_color, why);
+        register(ui.ctx(), "publishSetUpRefusal", r.rect);
+        ui.add_space(6.0);
+    }
     service_fields(ui, form);
     ui.add_space(6.0);
     crate::dialog_frame::form(ui, 150.0, |ui| {
@@ -623,10 +635,12 @@ pub fn publish(app: &mut LccApp, ctx: &egui::Context, album: u64) {
         app.toast(ctx, crate::i18n::tr("A publish is already running"));
         return;
     }
-    let plan = match lcc_engine::cmd::publish::plan(&mut app.session, lcc_catalog::AlbumId(album)) {
+    let mut plan = match lcc_engine::cmd::publish::plan(&mut app.session, lcc_catalog::AlbumId(album)) {
         Ok(p) => p,
         Err(e) => return app.toast_error(ctx, e.to_string()),
     };
+    // the privacy choices as the library has them as the run starts (FX-243)
+    plan.refresh_privacy(&app.session);
     if plan.is_empty() && plan.failed.is_empty() {
         return app.toast(ctx, crate::i18n::tr("Nothing to publish"));
     }
@@ -692,8 +706,20 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     app.publish_live = Some((live, now));
 }
 
-/// The toast a finished run leaves: what it published, removed and failed, the service's warning, its address.
+/// The toast a finished run leaves: what it published, removed and failed, its warnings, its address.
 fn show_result(app: &mut LccApp, ctx: &egui::Context, r: Value) {
+    let (msg, is_error) = result_message(&r);
+    if is_error {
+        app.toast_error(ctx, msg);
+    } else {
+        app.toast(ctx, msg);
+    }
+}
+
+/// The text of a finished run's toast and whether it is an error: a photo that failed, or a warning (the service's last
+/// step failed (`publish.end`), a record couldn't be saved, a render left something out: how many, and the first, as
+/// every app notice says an export's warnings, [`crate::export_task::warnings_note`]).
+pub(crate) fn result_message(r: &Value) -> (String, bool) {
     let (p, rm, f) = (
         r.field("published").as_array().map(Vec::len).unwrap_or(0),
         r.field("removed").as_array().map(Vec::len).unwrap_or(0),
@@ -704,25 +730,103 @@ fn show_result(app: &mut LccApp, ctx: &egui::Context, r: Value) {
         let first = r.field("failed")[0].field("error").as_str().unwrap_or_default();
         msg.push_str(&format!(" · {} {f}: {first}", crate::i18n::tr("failed")));
     }
-    // the service's last step failed (`publish.end`), or a record couldn't be saved
-    let warning = r.field("warnings")[0].as_str().filter(|w| !w.is_empty());
-    if let Some(w) = warning {
-        msg.push_str(&format!(" · {w}"));
-    }
+    let warnings: Vec<String> = lcc_engine::export_warnings::warnings_of(r).into_iter().filter(|w| !w.is_empty()).collect();
+    msg.push_str(&crate::export_task::warnings_note(&warnings));
     if let Some(url) = r.field("url").as_str().filter(|u| !u.is_empty()) {
         msg.push('\n');
         msg.push_str(&crate::i18n::tr_format!("The collection is at {url}", url = url));
     }
-    if f > 0 || warning.is_some() {
-        app.toast_error(ctx, msg);
-    } else {
-        app.toast(ctx, msg);
-    }
+    (msg, f > 0 || !warnings.is_empty())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Publish Service dialog reads a service's stored export settings as a publish run does (one function,
+    /// `read_stored_export`): on the same stored settings the dialog shows what the run sends, and where the run refuses (a
+    /// key this version doesn't know) the dialog opens the settings all the same and shows the run's own refusal over them.
+    #[test]
+    fn the_publish_dialog_and_the_run_read_stored_export_settings_alike() {
+        let dir = lcc_testkit::TempDir::new("lcc-ui-publish-stored");
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let img = lcc_raster::Rgba8 { width: 8, height: 8, data: vec![[90, 120, 150, 255]; 64] };
+        let png = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).unwrap();
+        let photo = src.join("p0.png");
+        std::fs::write(&photo, png).unwrap();
+        let mut session = lcc_engine::Session::new().with_fs();
+        session.open_library(dir.join("lib"), false).unwrap();
+        let app = LccApp::new(session, crate::Services { png: None, ..Default::default() });
+        let mut h = crate::headless::Headless::new(app, [1400.0, 1000.0], 1.0);
+        let ids = h.app.run("library.import", json!({"paths": [photo.to_string_lossy()]})).unwrap()["imported"].clone();
+        let out = dir.join("out");
+        h.app
+            .run("publish.createService", json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "naming": "{name}"}}))
+            .unwrap();
+        h.app.run("library.select", json!({"ids": ids})).unwrap();
+        let coll =
+            h.app.run("publish.createCollection", json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"].clone();
+        let file = dir.join("lib").join("publish.json");
+        let t = std::time::Duration::from_secs(10);
+        // what the dialog says of the stored settings, and what a run does with them
+        let both = |h: &mut crate::headless::Headless, edit: &dyn Fn(&mut Value)| {
+            let mut cfg: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            edit(&mut cfg["services"][0]["export"]);
+            std::fs::write(&file, serde_json::to_vec(&cfg).unwrap()).unwrap();
+            h.app.ui.dialog = None;
+            h.request("engine.execute", json!({"command": "dialog.publishService", "params": {"service": "Disk"}}), t);
+            let Some(crate::state::Dialog::PublishService { form, opts, .. }) = &h.app.ui.dialog else { panic!("the dialog is open") };
+            let (refusal, opts) = (form.stored_refusal.clone(), opts.clone());
+            h.app.ui.dialog = None;
+            (refusal, opts, h.app.run("publish.run", json!({"collection": coll})))
+        };
+        // settings this version knows: shown as they are, and the run sends under them
+        let (refusal, opts, run) = both(&mut h, &|x| *x = json!({"format": "jpeg", "naming": "{name}", "quality": 77}));
+        assert_eq!((refusal, opts.quality), (None, 77));
+        assert!(run.is_ok(), "{run:?}");
+        // a key it does not know, at the top and in the watermark: the run refuses, naming it, and the dialog opens the
+        // known settings with that same text
+        for (unknown, edit) in [
+            ("removeLocationInfoV2", Box::new(|x: &mut Value| x["removeLocationInfoV2"] = json!(true)) as Box<dyn Fn(&mut Value)>),
+            ("fromANewerVersion", Box::new(|x: &mut Value| x["watermark"] = json!({"text": "c", "fromANewerVersion": 1}))),
+        ] {
+            let (refusal, opts, run) = both(&mut h, &*edit);
+            let why = run.expect_err("the run refuses");
+            assert!(why.contains(unknown), "{why}");
+            assert_eq!(refusal.as_deref(), Some(why.as_str()), "the dialog shows the run's own refusal ({unknown})");
+            assert_eq!(opts.format, lcc_engine::export::ExportFormat::Jpeg, "the known settings are shown for editing");
+        }
+        // the depth a format doesn't have (issue 1952): dropped by both, not a refusal
+        let (refusal, opts, run) = both(&mut h, &|x| {
+            *x = json!({"format": "jpeg", "naming": "{name}", "bitDepth": 16});
+        });
+        assert_eq!((refusal, opts.bit_depth), (None, None));
+        assert!(run.is_ok(), "{run:?}");
+    }
+
+    /// A finished run's notice says what the renders left out and what the service could not finish, as every app notice
+    /// says an export's warnings (how many, and the first), and is an error when a photo failed or anything was left out.
+    #[test]
+    fn a_publish_runs_notice_says_its_warnings_as_every_notice_does() {
+        let run = |warnings: &[&str], failed: usize| {
+            let warnings: Vec<String> = warnings.iter().map(|w| w.to_string()).collect();
+            let failed: Vec<Value> = (0..failed).map(|i| json!({"id": i, "error": "no file"})).collect();
+            result_message(&lcc_engine::export_warnings::with_warnings(
+                json!({"published": [{"id": 1}], "removed": [], "failed": failed, "cancelled": false}),
+                &warnings,
+            ))
+        };
+        let (clean, is_error) = run(&[], 0);
+        assert!(!is_error && !clean.contains("warning"), "{clean}");
+        let (one, is_error) = run(&["the service couldn't finish the run: no route"], 0);
+        assert!(is_error, "a warning is an error notice");
+        assert_eq!(one, format!("{clean} · 1 warning: the service couldn't finish the run: no route"));
+        let (many, _) = run(&["the service couldn't finish the run: no route", "p0.jpg: cut", ""], 0);
+        assert_eq!(many, format!("{clean} · 2 warnings: the service couldn't finish the run: no route"), "an empty warning is not one");
+        let (failed, is_error) = run(&[], 1);
+        assert!(is_error && failed.contains("no file") && !failed.contains("warning"), "{failed}");
+    }
 
     /// In a published collection, Export… at the bottom of the left panel gives way to Publish, and the grid's title row
     /// names the service and has a Publish button, as Lightroom Classic has them; both publish the collection on screen

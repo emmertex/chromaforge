@@ -4,7 +4,7 @@
 //!   for non-recreatable files (originals, XMP, DNG conversions, smart previews).
 //! - **Atomic-only** (`write_atomic_nosync`, `write_new_nosync`): temp file + rename without fsync;
 //!   for recreatable outputs (exports, renders, screenshots).
-//! - **No-follow** (`open_existing`, `open_or_create`, `read_no_follow`, `open_regular`, `open_or_create_regular`):
+//! - **No-follow** (`open_existing`, `open_or_create`, `read_no_follow_max`, `open_regular`, `open_or_create_regular`):
 //!   refuses symlinks, FIFOs, and devices (issues #2122, #2552).
 //! - `sync_file`: falls back to plain `fsync` when `F_FULLFSYNC` returns `ENOTSUP` (macOS SMB, issue #1407).
 
@@ -314,10 +314,20 @@ fn write_temp(path: &Path, sync: Option<&dyn WriteProgress>, fill: &mut dyn FnMu
     })();
     match r {
         Ok(n) => Ok((tmp, n)),
-        Err(e) => {
-            let _ = fs::remove_file(&tmp);
-            Err(e)
+        Err(e) => Err(discard_temp(&tmp, e)),
+    }
+}
+
+/// Remove the temp file of a write that failed with `e`, and give the error to report: `e`, or when the temp file stays
+/// (it may be a whole copy of a large file) `e` naming it, so it doesn't sit there unreported. (An error with a temp
+/// file left is never `AlreadyExists`: a caller reading that as "the name is taken" would drop the message.)
+fn discard_temp(tmp: &Path, e: io::Error) -> io::Error {
+    match fs::remove_file(tmp) {
+        Err(left) if left.kind() != io::ErrorKind::NotFound => {
+            let kind = if e.kind() == io::ErrorKind::AlreadyExists { io::ErrorKind::Other } else { e.kind() };
+            io::Error::new(kind, format!("{e}; a partial file is left at {} ({left})", tmp.display()))
         }
+        _ => e,
     }
 }
 
@@ -340,7 +350,13 @@ pub fn write_atomic_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io
 
 /// Atomic replace/create without fsync (recreatable outputs only).
 pub fn write_atomic_nosync(path: &Path, data: &[u8]) -> io::Result<()> {
-    replace_with(path, false, &mut |w| w.write_all(data)).map(|_| ())
+    write_atomic_nosync_with(path, &mut |w| w.write_all(data))
+}
+
+/// [`write_atomic_nosync`] of what `fill` writes, for data too large to hold in memory. It replaces as that does: a link
+/// is written through, and the replaced file's permissions and extended attributes are kept.
+pub fn write_atomic_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
+    replace_with(path, false, fill).map(|_| ())
 }
 
 fn replace_with(path: &Path, sync: bool, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<u64> {
@@ -348,8 +364,7 @@ fn replace_with(path: &Path, sync: bool, fill: &mut dyn FnMut(&mut dyn Write) ->
     let path = real.as_path();
     let (tmp, n) = write_temp(path, sync.then_some(&NoProgress as &dyn WriteProgress), fill)?;
     if let Err(e) = keep_mode(&tmp, path).and_then(|()| rename_into_place(&tmp, path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
+        return Err(discard_temp(&tmp, e));
     }
     if sync {
         sync_dir(parent_of(path));
@@ -479,10 +494,20 @@ pub fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
 
 /// Atomic exclusive create without fsync/read-back (recreatable outputs only).
 pub fn write_new_nosync(path: &Path, data: &[u8]) -> io::Result<()> {
-    let (tmp, _) = write_temp(path, None, &mut |w| w.write_all(data))?;
-    let r = publish_new(&tmp, path);
-    let _ = fs::remove_file(&tmp);
-    r
+    write_new_nosync_with(path, &mut |w| w.write_all(data))
+}
+
+/// [`write_new_nosync`] of what `fill` writes, for data too large to hold in memory.
+pub fn write_new_nosync_with(path: &Path, fill: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
+    let (tmp, _) = write_temp(path, None, fill)?;
+    match publish_new(&tmp, path) {
+        Ok(()) => {
+            // (a hard link leaves the temp name behind, a second name of the file; a rename has taken it)
+            let _ = fs::remove_file(&tmp);
+            Ok(())
+        }
+        Err(e) => Err(discard_temp(&tmp, e)),
+    }
 }
 
 pub fn write_new_unique(candidates: &mut dyn Iterator<Item = PathBuf>, data: &[u8]) -> io::Result<PathBuf> {
@@ -611,39 +636,13 @@ fn not_plain(path: &Path) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, format!("{} is a link or not a regular file: not opened", path.display()))
 }
 
-#[cfg(windows)]
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-
-/// The one "open a plain file, never through a link" ([`open_existing`], [`open_regular`]): the name must be a regular
-/// file (not a link, FIFO, device or folder) when looked at, is opened without following a reparse point (Windows), and
-/// must still be the same file once open (Unix: same device and inode; elsewhere: still a regular file), so a swap
-/// between the look and the open is caught too. `NotFound` is an `Err` here; `refused` is the error for a name that is
-/// not a regular file, `swapped` the one for a name that turned into something else while it was opened.
+/// The one "open a plain file, never through a link" ([`open_existing`], [`open_regular`]) is [`lcc_readcap::open_plain`]
+/// with [`lcc_readcap::Follow::Never`]: the name must be a regular file (not a link, FIFO, device or folder) when looked
+/// at, is opened without following a reparse point (Windows), and must still be the same file once open, so a swap
+/// between the look and the open is caught too. `refused` is the error for a name that is not a regular file, `swapped`
+/// the one for a name that turned into something else while it was opened.
 fn open_plain(path: &Path, opts: &OpenOptions, refused: fn(&Path) -> io::Error, swapped: fn(&Path) -> io::Error) -> io::Result<File> {
-    let before = fs::symlink_metadata(path)?;
-    if !before.file_type().is_file() {
-        return Err(refused(path));
-    }
-    #[cfg_attr(not(windows), allow(unused_mut))]
-    let mut opts = opts.clone();
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let f = opts.open(path)?;
-    let after = f.metadata()?;
-    #[cfg(unix)]
-    let same = {
-        use std::os::unix::fs::MetadataExt;
-        after.dev() == before.dev() && after.ino() == before.ino()
-    };
-    #[cfg(not(unix))]
-    let same = after.file_type().is_file();
-    if !same {
-        return Err(swapped(path));
-    }
-    Ok(f)
+    lcc_readcap::open_plain(path, opts, lcc_readcap::Follow::Never, refused, swapped)
 }
 
 /// Open existing regular file without following symlinks, FIFOs, or devices (issue #2122).
@@ -665,22 +664,14 @@ pub fn open_or_create(path: &Path, opts: &OpenOptions) -> io::Result<File> {
     }
 }
 
-pub fn read_no_follow(path: &Path) -> io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut b = Vec::new();
-    open_existing(path, OpenOptions::new().read(true))?.read_to_end(&mut b)?;
-    Ok(b)
-}
-
 pub fn read_no_follow_max(path: &Path, max: u64) -> io::Result<Vec<u8>> {
-    use std::io::Read;
-    let f = open_existing(path, OpenOptions::new().read(true))?;
-    let mut b = Vec::new();
-    f.take(max.saturating_add(1)).read_to_end(&mut b)?;
-    if b.len() as u64 > max {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is more than the {max} bytes allowed", path.display())));
-    }
-    Ok(b)
+    lcc_readcap::read_no_follow(path, max).map_err(|e| match e {
+        lcc_readcap::ReadError::Io(e) => e,
+        lcc_readcap::ReadError::NotAFile => not_plain(path),
+        lcc_readcap::ReadError::TooLarge(_) => {
+            io::Error::new(io::ErrorKind::InvalidData, format!("{} is more than the {max} bytes allowed", path.display()))
+        }
+    })
 }
 
 /// True if `a` and `b` refer to the same underlying file (inode/dev on Unix, file_index on Windows, canonical path fallback).
@@ -1175,13 +1166,15 @@ mod tests {
     fn opening_in_place_takes_regular_files_only() {
         let d = temp("in-place");
         let f = d.join("catalog.log");
-        assert_eq!(read_no_follow(&f).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(read_no_follow_max(&f, 1 << 20).unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(open_existing(&f, OpenOptions::new().append(true)).unwrap_err().kind(), io::ErrorKind::NotFound);
         open_or_create(&f, OpenOptions::new().append(true)).unwrap().write_all(b"a").unwrap();
         open_or_create(&f, OpenOptions::new().append(true)).unwrap().write_all(b"b").unwrap();
-        assert_eq!(read_no_follow(&f).unwrap(), b"ab");
+        assert_eq!(read_no_follow_max(&f, 1 << 20).unwrap(), b"ab");
         fs::create_dir(d.join("sub")).unwrap();
-        for r in [read_no_follow(&d.join("sub")).map(|_| ()), open_or_create(&d.join("sub"), OpenOptions::new().append(true)).map(|_| ())] {
+        for r in
+            [read_no_follow_max(&d.join("sub"), 1 << 20).map(|_| ()), open_or_create(&d.join("sub"), OpenOptions::new().append(true)).map(|_| ())]
+        {
             assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidInput);
         }
         let _ = fs::remove_dir_all(&d);
@@ -1512,5 +1505,62 @@ mod mode_tests {
         fs::write(&plain, b"old").unwrap();
         write_atomic(&plain, b"new").unwrap();
         assert_eq!(read(&plain, tag), None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests_streamed {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// The writers of a streamed file behave as the byte writers do: a new file only under a free name, a replacement
+    /// through a link and with the replaced file's permissions, and no temp file left after a failure.
+    #[test]
+    fn streamed_writes_behave_as_the_byte_writers_do() {
+        let d = lcc_testkit::TempDir::new("safe-file-streamed");
+        let real = d.path().join("real.bin");
+        fs::write(&real, b"old").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = d.path().join("link.bin");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_atomic_nosync_with(&link, &mut |w| w.write_all(b"new")).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "written through the link");
+        assert_eq!((fs::read(&real).unwrap(), fs::metadata(&real).unwrap().permissions().mode() & 0o777), (b"new".to_vec(), 0o600));
+        let e = write_new_nosync_with(&real, &mut |w| w.write_all(b"other")).unwrap_err();
+        assert_eq!((e.kind(), fs::read(&real).unwrap()), (io::ErrorKind::AlreadyExists, b"new".to_vec()));
+        let fresh = d.path().join("fresh.bin");
+        for publish in [write_atomic_nosync_with, write_new_nosync_with] {
+            let e = publish(&fresh, &mut |_| Err(io::Error::other("the source went away"))).unwrap_err();
+            assert_eq!(e.to_string(), "the source went away");
+        }
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 2, "no file and no temp file is left");
+    }
+
+    /// A temp file that can't be removed after a failed write is named in the error.
+    #[test]
+    fn a_temp_file_that_stays_is_named() {
+        let d = lcc_testkit::TempDir::new("safe-file-leftover");
+        let folder = d.path().join("locked");
+        fs::create_dir(&folder).unwrap();
+        for publish in [write_atomic_nosync_with, write_new_nosync_with] {
+            let lock = folder.clone();
+            let e = publish(&folder.join("big.bin"), &mut |_| {
+                fs::set_permissions(&lock, fs::Permissions::from_mode(0o500))?;
+                Err(io::Error::new(io::ErrorKind::AlreadyExists, "the copy failed"))
+            });
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+            let e = e.unwrap_err();
+            let left: Vec<_> = fs::read_dir(&folder).unwrap().flatten().map(|f| f.path()).collect();
+            // (a user who may write anywhere removes it, and the error is the write's alone)
+            if let [temp] = left.as_slice() {
+                let message = e.to_string();
+                assert!(message.starts_with("the copy failed") && message.contains(&temp.display().to_string()), "{message}");
+                assert_ne!(e.kind(), io::ErrorKind::AlreadyExists, "not to be read as a taken name");
+                fs::remove_file(temp).unwrap();
+            } else {
+                assert_eq!(e.to_string(), "the copy failed");
+            }
+        }
     }
 }

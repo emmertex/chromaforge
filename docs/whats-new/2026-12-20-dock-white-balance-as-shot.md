@@ -1,0 +1,2 @@
+### The Modern dock reads white balance as the Edit panel does
+- On a raw that is edited relative to its as-shot look, the Temp and Tint sliders of the Modern dock now sit at 0 while White Balance is As Shot, as in the Edit panel, instead of showing numbers a sidecar or a script had stored. The relative Temp scale is held to its ends (-100 to +100) the same way when it is set from the panel, the dock or an imported sidecar.

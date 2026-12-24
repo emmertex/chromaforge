@@ -40,6 +40,21 @@ pub(crate) const TONE_ROWS: &[(&str, &str, f64, f64)] = &[
 ];
 pub(crate) const PRESENCE_ROWS: &[(&str, &str, f64, f64)] = &[("Clarity", "effects.clarity", 5.0, 20.0), ("Vibrance", "color.vibrance", 5.0, 20.0)];
 
+/// Every step row of Quick Develop in the order the panel draws them: white balance, tone, presence. The Edit panel's compact
+/// Quick Develop grid reads the same rows, so the two cannot list different controls or steps.
+pub(crate) fn step_rows() -> impl Iterator<Item = &'static (&'static str, &'static str, f64, f64)> {
+    WB_ROWS.iter().chain(TONE_ROWS).chain(PRESENCE_ROWS)
+}
+
+/// The words of a step key's tooltip and accessible name: the step rounded to two decimals with its sign and no tail of zeros
+/// (`Exposure -0.33`, `Clarity +5`), not the 1/3 as a float.
+pub(crate) fn step_tip(label: &str, delta: f64) -> String {
+    let d = round(delta);
+    // a step that rounds to nothing is "+0", never "-0"
+    let d = if d == 0.0 { 0.0 } else { d };
+    crate::i18n::tr_format!("{label} {d:+} on every selected photo", d = d, label = crate::i18n::tr(label))
+}
+
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let n = app.session.selected().len();
@@ -239,7 +254,7 @@ fn dense_steps(app: &mut LccApp, ui: &mut egui::Ui, rows: &[(&str, &str, f64, f6
             for (i, ((icon, delta), j)) in keys.into_iter().zip(joints.iter()).enumerate() {
                 let resp = ui.interact(j.content, ui.id().with(("qd-step", ctl, i)), egui::Sense::click());
                 register(ui.ctx(), format!("button:qd-{ctl}-{i}"), j.content);
-                let tip = crate::i18n::tr_format!("{label} {d:+} on every selected photo", d = round(delta), label = crate::i18n::tr(label));
+                let tip = step_tip(label, delta);
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &tip));
                 d.joint(j, Mark::Icon(icon, ""), parts::state_of(&resp, PLAIN));
                 if resp.on_hover_text(tip).clicked() {
@@ -328,8 +343,7 @@ fn steps(app: &mut LccApp, ui: &mut egui::Ui, rows: &[(&str, &str, f64, f64)]) {
             for (i, (txt, d)) in [("◀◀", -big), ("◀", -small), ("▶", *small), ("▶▶", *big)].into_iter().enumerate() {
                 let r = ui.add(egui::Button::new(egui::RichText::new(txt).size(10.0)).min_size(egui::vec2(bw, 20.0)));
                 register(ui.ctx(), format!("button:qd-{ctl}-{i}"), r.rect);
-                if r.on_hover_text(crate::i18n::tr_format!("{label} {d:+} on every selected photo", d = round(d), label = crate::i18n::tr(label)))
-                    .clicked()
+                if r.on_hover_text(step_tip(label, d)).clicked()
                     && let Err(e) = app.run("develop.quickAdjust", json!({"control": ctl, "delta": d}))
                 {
                     app.toast_error(ui.ctx(), e);

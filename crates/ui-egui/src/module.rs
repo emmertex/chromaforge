@@ -158,6 +158,9 @@ pub enum PanelId {
 
     Catalog,
 
+    /// By Date: the catalog's photos by year, month and day (Library's and Map's left column, after Catalog).
+    Dates,
+
     Folders,
 
     Collections,
@@ -179,6 +182,76 @@ pub enum PanelId {
     Profiles,
 
     Reset,
+
+    // Develop's Edit sections, each a panel of the Edit stack ([`DEVELOP_EDIT`]); the key is the section's id
+    Custom,
+    Light,
+    Primaries,
+    Hsl,
+    Levels,
+    ToneEq,
+    Curve,
+    Mixer,
+    Grading,
+    Detail,
+    Retouch,
+    Optics,
+    LensBlur,
+    Geometry,
+    Effects,
+    Calibration,
+    PluginFilters,
+
+    // The blocks of Web, Print, Slideshow, Book and Map's own columns. Each block has its own id (and so its own fold,
+    // hidden and order state), even where two modules call a block the same: `Template Browser` is one panel in each.
+    WebTemplates,
+    WebSite,
+    WebPalette,
+    WebAppearance,
+    WebImageInfo,
+    WebOutput,
+    WebUpload,
+    WebShare,
+    WebGalleries,
+
+    PrintTemplates,
+    PrintSaved,
+    PrintGuides,
+    PrintStyle,
+    PrintImage,
+    PrintLayout,
+    PrintCells,
+    PrintMargins,
+    PrintPage,
+    PrintJob,
+
+    SlideTemplates,
+    SlideSaved,
+    SlideOptions,
+    SlideLayout,
+    SlideOverlays,
+    SlideBackdrop,
+    SlideTitles,
+    SlidePlayback,
+    SlideMusic,
+
+    BookTemplates,
+    BookSaved,
+    BookSettings,
+    BookAuto,
+    BookPage,
+    BookGuides,
+    BookCell,
+    BookText,
+    BookType,
+    BookBackground,
+
+    MapStyle,
+    MapMetadata,
+    MapLocations,
+    MapTrack,
+    MapGeocode,
+    MapResults,
 }
 
 impl PanelId {
@@ -206,6 +279,7 @@ impl PanelId {
             | PanelId::History
             | PanelId::Navigator
             | PanelId::Catalog
+            | PanelId::Dates
             | PanelId::Folders
             | PanelId::Local
             | PanelId::Collections
@@ -216,8 +290,74 @@ impl PanelId {
             | PanelId::KeywordList
             | PanelId::Metadata
             | PanelId::Profiles
-            | PanelId::Reset => return None,
+            | PanelId::Reset
+            | PanelId::Custom
+            | PanelId::Light
+            | PanelId::Primaries
+            | PanelId::Hsl
+            | PanelId::Levels
+            | PanelId::ToneEq
+            | PanelId::Curve
+            | PanelId::Mixer
+            | PanelId::Grading
+            | PanelId::Detail
+            | PanelId::Retouch
+            | PanelId::Optics
+            | PanelId::LensBlur
+            | PanelId::Geometry
+            | PanelId::Effects
+            | PanelId::Calibration
+            | PanelId::PluginFilters
+            | PanelId::WebTemplates
+            | PanelId::WebSite
+            | PanelId::WebPalette
+            | PanelId::WebAppearance
+            | PanelId::WebImageInfo
+            | PanelId::WebOutput
+            | PanelId::WebUpload
+            | PanelId::WebShare
+            | PanelId::WebGalleries
+            | PanelId::PrintTemplates
+            | PanelId::PrintSaved
+            | PanelId::PrintGuides
+            | PanelId::PrintStyle
+            | PanelId::PrintImage
+            | PanelId::PrintLayout
+            | PanelId::PrintCells
+            | PanelId::PrintMargins
+            | PanelId::PrintPage
+            | PanelId::PrintJob
+            | PanelId::SlideTemplates
+            | PanelId::SlideSaved
+            | PanelId::SlideOptions
+            | PanelId::SlideLayout
+            | PanelId::SlideOverlays
+            | PanelId::SlideBackdrop
+            | PanelId::SlideTitles
+            | PanelId::SlidePlayback
+            | PanelId::SlideMusic
+            | PanelId::BookTemplates
+            | PanelId::BookSaved
+            | PanelId::BookSettings
+            | PanelId::BookAuto
+            | PanelId::BookPage
+            | PanelId::BookGuides
+            | PanelId::BookCell
+            | PanelId::BookText
+            | PanelId::BookType
+            | PanelId::BookBackground
+            | PanelId::MapStyle
+            | PanelId::MapMetadata
+            | PanelId::MapLocations
+            | PanelId::MapTrack
+            | PanelId::MapGeocode
+            | PanelId::MapResults => return None,
         })
+    }
+
+    /// One of Develop's Edit sections, drawn in the Edit stack ([`DEVELOP_EDIT`]) rather than a side column.
+    pub fn is_edit_section(self) -> bool {
+        DEVELOP_EDIT.contains(&self)
     }
 }
 
@@ -432,15 +572,183 @@ struct Develop;
 /// How long the status line keeps a refused command's message (seconds).
 pub const REFUSAL_STATUS_SECS: f64 = 5.0;
 
-pub const LIBRARY_LEFT: &[PanelId] =
-    &[PanelId::Navigator, PanelId::Catalog, PanelId::Folders, PanelId::Collections, PanelId::Versions, PanelId::Publish, PanelId::Local];
+pub const LIBRARY_LEFT: &[PanelId] = &[
+    PanelId::Navigator,
+    PanelId::Catalog,
+    PanelId::Dates,
+    PanelId::Folders,
+    PanelId::Collections,
+    PanelId::Versions,
+    PanelId::Publish,
+    PanelId::Local,
+];
 /// Map's left column: the catalog's photo pickers, in Library's order (no Navigator yet).
-pub const MAP_LEFT: &[PanelId] = &[PanelId::Catalog, PanelId::Folders, PanelId::Collections];
+pub const MAP_LEFT: &[PanelId] = &[PanelId::Catalog, PanelId::Dates, PanelId::Folders, PanelId::Collections];
+pub const WEB_RIGHT: &[PanelId] = &[
+    PanelId::WebTemplates,
+    PanelId::WebSite,
+    PanelId::WebPalette,
+    PanelId::WebAppearance,
+    PanelId::WebImageInfo,
+    PanelId::WebOutput,
+    PanelId::WebUpload,
+    PanelId::WebShare,
+    PanelId::WebGalleries,
+];
+pub const PRINT_LEFT: &[PanelId] = &[PanelId::PrintTemplates, PanelId::PrintSaved, PanelId::PrintGuides];
+/// Print's right column. Layout (a grid of cells) and Cells (a package's) are one place in the layout style, so only one
+/// of them applies to a print at a time: the one that doesn't is not drawn, as an Edit section that doesn't apply isn't.
+pub const PRINT_RIGHT: &[PanelId] = &[
+    PanelId::PrintStyle,
+    PanelId::PrintImage,
+    PanelId::PrintLayout,
+    PanelId::PrintCells,
+    PanelId::PrintMargins,
+    PanelId::PrintPage,
+    PanelId::PrintJob,
+];
+pub const SLIDESHOW_LEFT: &[PanelId] = &[PanelId::SlideTemplates, PanelId::SlideSaved];
+pub const SLIDESHOW_RIGHT: &[PanelId] = &[
+    PanelId::SlideOptions,
+    PanelId::SlideLayout,
+    PanelId::SlideOverlays,
+    PanelId::SlideBackdrop,
+    PanelId::SlideTitles,
+    PanelId::SlidePlayback,
+    PanelId::SlideMusic,
+];
+pub const BOOK_LEFT: &[PanelId] = &[PanelId::BookTemplates, PanelId::BookSaved];
+pub const BOOK_RIGHT: &[PanelId] = &[
+    PanelId::BookSettings,
+    PanelId::BookAuto,
+    PanelId::BookPage,
+    PanelId::BookGuides,
+    PanelId::BookCell,
+    PanelId::BookText,
+    PanelId::BookType,
+    PanelId::BookBackground,
+];
+/// Map's right column: what it always held, now as panels. Search Results is drawn only after a search.
+pub const MAP_RIGHT: &[PanelId] =
+    &[PanelId::MapStyle, PanelId::MapMetadata, PanelId::MapLocations, PanelId::MapTrack, PanelId::MapGeocode, PanelId::MapResults];
 pub const LIBRARY_RIGHT: &[PanelId] = &[PanelId::QuickDevelop, PanelId::Keywording, PanelId::KeywordList, PanelId::Metadata];
 
 pub const DEVELOP_LEFT: &[PanelId] =
     &[PanelId::Navigator, PanelId::Presets, PanelId::Versions, PanelId::History, PanelId::Collections, PanelId::Sources];
-const DEVELOP_RIGHT: &[PanelId] = &[PanelId::Edit, PanelId::Crop, PanelId::Remove, PanelId::RedEye, PanelId::Masking];
+pub const DEVELOP_RIGHT: &[PanelId] = &[PanelId::Edit, PanelId::Crop, PanelId::Remove, PanelId::RedEye, PanelId::Masking];
+/// The panels of Develop's Edit stack, one per Edit section, in their default order (`panels::edit::SECTIONS`).
+/// The user's order, hidden ones and folds live with the other panels' (`panel.order`, `panel.show`, `panel:<key>`).
+pub const DEVELOP_EDIT: &[PanelId] = &[
+    PanelId::Custom,
+    PanelId::Light,
+    PanelId::Primaries,
+    PanelId::Hsl,
+    PanelId::Levels,
+    PanelId::ToneEq,
+    PanelId::Curve,
+    PanelId::Mixer,
+    PanelId::Grading,
+    PanelId::Detail,
+    PanelId::Retouch,
+    PanelId::Optics,
+    PanelId::LensBlur,
+    PanelId::Geometry,
+    PanelId::Effects,
+    PanelId::Calibration,
+    PanelId::PluginFilters,
+];
+
+/// Whether a panel has anything to show now. Print's Layout (a grid's) and Cells (a package's) are one place in the layout
+/// style, and Map's Search Results exist after a search: a panel that doesn't apply is not drawn (it keeps its place in
+/// the order) and is left out of Window's panel menu. Every other panel always applies.
+pub fn panel_applies(app: &LccApp, p: PanelId) -> bool {
+    match p {
+        PanelId::PrintLayout => matches!(app.print.settings.layout, lcc_print::LayoutStyle::SingleImage { .. }),
+        PanelId::PrintCells => !matches!(app.print.settings.layout, lcc_print::LayoutStyle::SingleImage { .. }),
+        PanelId::MapResults => !app.map.results.is_empty(),
+        _ => true,
+    }
+}
+
+/// One ordered group of panels: the blocks a column (or a stack, or the tool strip) arranges among themselves. The
+/// order is saved per module and per group, and `panel.order` takes a group, so a move in one leaves the others.
+pub struct PanelGroup {
+    /// `<module>.<group>`, what `panel.order`'s `group` and the catalog's settings name it by.
+    pub name: &'static str,
+    pub module: ModuleId,
+    pub members: &'static [PanelId],
+}
+
+/// Every group, by module. Develop's right column and its tool strip are one group (`develop.tools`): the same panels
+/// drawn two ways, the strip's list being the longer one.
+pub fn groups() -> [PanelGroup; 14] {
+    [
+        PanelGroup { name: "library.left", module: ModuleId::Library, members: LIBRARY_LEFT },
+        PanelGroup { name: "library.right", module: ModuleId::Library, members: LIBRARY_RIGHT },
+        PanelGroup { name: "develop.left", module: ModuleId::Develop, members: DEVELOP_LEFT },
+        PanelGroup { name: "develop.tools", module: ModuleId::Develop, members: crate::panels::strip::strip_declared(ModuleId::Develop) },
+        PanelGroup { name: "develop.edit", module: ModuleId::Develop, members: DEVELOP_EDIT },
+        PanelGroup { name: "map.left", module: ModuleId::Map, members: MAP_LEFT },
+        PanelGroup { name: "map.right", module: ModuleId::Map, members: MAP_RIGHT },
+        PanelGroup { name: "book.left", module: ModuleId::Book, members: BOOK_LEFT },
+        PanelGroup { name: "book.right", module: ModuleId::Book, members: BOOK_RIGHT },
+        PanelGroup { name: "print.left", module: ModuleId::Print, members: PRINT_LEFT },
+        PanelGroup { name: "print.right", module: ModuleId::Print, members: PRINT_RIGHT },
+        PanelGroup { name: "slideshow.left", module: ModuleId::Slideshow, members: SLIDESHOW_LEFT },
+        PanelGroup { name: "slideshow.right", module: ModuleId::Slideshow, members: SLIDESHOW_RIGHT },
+        PanelGroup { name: "web.right", module: ModuleId::Web, members: WEB_RIGHT },
+    ]
+}
+
+/// The group a declared list of panels (a column, the Edit stack or the tool strip) belongs to.
+pub fn group_of(declared: &[PanelId]) -> Option<PanelGroup> {
+    let declared = if declared == DEVELOP_RIGHT { crate::panels::strip::strip_declared(ModuleId::Develop) } else { declared };
+    groups().into_iter().find(|g| g.members == declared)
+}
+
+/// A group's panels in the order `saved` (a module's flat list) holds them. A panel the list doesn't know is one added
+/// since it was saved: it goes where it is declared, before the declared panel after it (the Library's Histogram above
+/// Quick Develop). A shorter list (an agent's "this one first") keeps the rest after it, as declared.
+pub fn arrange(saved: &[PanelId], members: &[PanelId]) -> Vec<PanelId> {
+    let mut out: Vec<PanelId> = Vec::new();
+    for p in saved {
+        if members.contains(p) && !out.contains(p) {
+            out.push(*p);
+        }
+    }
+    let missing: Vec<(usize, PanelId)> = members.iter().copied().enumerate().filter(|(_, p)| !out.contains(p)).collect();
+    if let [(i, p)] = missing[..] {
+        let at = members.get(i + 1..).unwrap_or_default().iter().find_map(|q| out.iter().position(|o| o == q)).unwrap_or(out.len());
+        out.insert(at, p);
+    } else {
+        out.extend(missing.into_iter().map(|(_, p)| p));
+    }
+    out
+}
+
+/// `flat` with one group's panels put in `wanted` order: the panels named come first, in that order, and the rest of
+/// the group follows as it was (an agent's "this one first"). Panels of other groups are not touched.
+pub fn place_group(flat: &[PanelId], members: &[PanelId], wanted: &[PanelId]) -> Vec<PanelId> {
+    let mut group: Vec<PanelId> = Vec::new();
+    for p in wanted {
+        if members.contains(p) && !group.contains(p) {
+            group.push(*p);
+        }
+    }
+    let rest: Vec<PanelId> = arrange(flat, members).into_iter().filter(|p| !group.contains(p)).collect();
+    group.extend(rest);
+    let mut out: Vec<PanelId> = flat.iter().copied().filter(|p| !members.contains(p)).collect();
+    out.extend(group);
+    out
+}
+
+/// `group`, a group's whole order, with the panels of `named` (some of it) taking the places the named ones held: a
+/// column that shows only part of a group (Develop's right column is five of the tool strip's seven) reorders its
+/// own panels and leaves the others where they are.
+pub fn fill_places(group: &[PanelId], named: &[PanelId]) -> Vec<PanelId> {
+    let mut incoming = named.iter().copied().filter(|p| group.contains(p));
+    group.iter().map(|p| if named.contains(p) { incoming.next().unwrap_or(*p) } else { *p }).collect()
+}
 
 pub const LIBRARY_KEYS: &[ModuleKey] = &[
     ("\\", "view.filterBar", "{}"),
@@ -522,10 +830,10 @@ impl Module for SlideshowModule {
         ModuleId::Slideshow
     }
     fn left_panels(&self) -> &'static [PanelId] {
-        &[]
+        SLIDESHOW_LEFT
     }
     fn right_panels(&self) -> &'static [PanelId] {
-        &[]
+        SLIDESHOW_RIGHT
     }
     fn toolbar(&self, ui: &mut egui::Ui, app: &mut LccApp) {
         crate::slideshow_ui::toolbar(app, ui);
@@ -612,6 +920,26 @@ pub fn show_edit_for_section(app: &mut LccApp) -> bool {
     app.ui.hidden_panels.retain(|h| h.right_panel() != Some(RightPanel::Edit));
     true
 }
+/// `section.<id>`: folds or unfolds an Edit section (⌥ / `solo`: opens it alone), from the Edit panel's header,
+/// Window ▸ Edit Panels and ⌘1–9. A section whose panel is hidden is shown again, open. In Library there is no Edit
+/// panel to open a section of: nothing happens.
+pub fn run_section(app: &mut LccApp, id: &str, solo: bool) {
+    if !show_edit_for_section(app) {
+        return;
+    }
+    // an id with no section panel (an older command's) has nothing to fold
+    let Some(p) = PanelId::parse(id).filter(|p| p.is_edit_section()) else { return };
+    let hidden = app.ui.hidden_panels.contains(&p);
+    if solo {
+        app.ui.hidden_panels.retain(|h| *h != p);
+        app.ui.solo_section(id);
+    } else if hidden {
+        app.ui.show_section(id);
+    } else {
+        app.ui.toggle_section(id);
+    }
+}
+
 fn implied(module: ModuleId, view: ViewMode, right: RightPanel) -> ModuleId {
     let editing = right.is_edit_tool() || (right == RightPanel::None && module == ModuleId::Develop);
     if view == ViewMode::Reference || (view == ViewMode::Detail && editing) { ModuleId::Develop } else { ModuleId::Library }
@@ -719,6 +1047,11 @@ pub fn sync(app: &mut LccApp) {
 
 pub fn switch(app: &mut LccApp, to: ModuleId) -> Result<Value, String> {
     app.leave_fullscreen_preview();
+    // in the new look Export is a popup over the module showing
+    if to == ModuleId::Export && app.compact() {
+        app.run("dialog.export", json!({}))?;
+        return Ok(json!({"module": app.ui.module}));
+    }
     if app.ui.module == to {
         return Ok(json!({"module": to}));
     }
@@ -1108,7 +1441,9 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             Ok(edges_json(app))
         }
         "panel.solo" => {
-            app.ui.single_panel = bool_param(p, "on").unwrap_or(!app.ui.single_panel);
+            // the one Solo Mode, the Edit sections' too (`view.soloSections`): turning it on keeps the one opened last
+            let on = bool_param(p, "on").unwrap_or(!app.ui.single_panel);
+            app.ui.set_single_panel(on);
             Ok(edges_json(app))
         }
         "panel.show" => {
@@ -1134,12 +1469,44 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                     order.push(panel);
                 }
             }
+            if let Some(name) = p.get("group") {
+                // one group: its panels take the order, every other group keeps its own
+                let name = name.as_str().ok_or("group is a string")?;
+                let all = groups();
+                let group = all
+                    .iter()
+                    .find(|g| g.name == name)
+                    .ok_or_else(|| format!("unknown group: {name} (one of {})", all.iter().map(|g| g.name).collect::<Vec<_>>().join(", ")))?;
+                if let Some(bad) = order.iter().find(|q| !group.members.contains(q)) {
+                    return Err(format!("{} is not in group {name}", bad.key()));
+                }
+                // (a module not yet visited gets the layout it would have been entered with, the one on show's: a
+                // default one would reset the columns on the first visit)
+                if group.module != app.ui.module && !app.ui.layouts.contains_key(&group.module) {
+                    let mut seed = capture(app);
+                    // (the order it holds is the module on show's: this module's own starts empty)
+                    seed.order.clear();
+                    app.ui.layouts.insert(group.module, seed);
+                }
+                let flat = if group.module == app.ui.module {
+                    &mut app.ui.panel_order
+                } else {
+                    match app.ui.layouts.get_mut(&group.module) {
+                        Some(l) => &mut l.order,
+                        None => return Err("the module has no layout".into()),
+                    }
+                };
+                *flat = place_group(flat, group.members, &order);
+                return Ok(json!({"group": name, "order": arrange(flat, group.members).iter().map(|p| p.key()).collect::<Vec<_>>()}));
+            }
             app.ui.panel_order = order;
             Ok(json!({"order": right_group(app).iter().map(|p| p.key()).collect::<Vec<_>>()}))
         }
         "panel.state" => Ok(json!({
             "edges": edges_json(app),
             "rightGroup": right_group(app).iter().map(|p| p.key()).collect::<Vec<_>>(),
+            // Develop's Edit stack: its section panels in the user's order, hidden ones left out
+            "editPanels": crate::panels::classic::ordered(app, DEVELOP_EDIT).iter().map(|p| p.key()).collect::<Vec<_>>(),
             "hidden": app.ui.hidden_panels,
             "layouts": app.ui.layouts,
             "screenMode": app.ui.screen_mode,
@@ -1423,9 +1790,6 @@ pub fn module_bar(app: &mut LccApp, ui: &mut egui::Ui) {
             let dense_w =
                 dense.map(|_| (shown.len().max(1) as f32 * crate::look::film::MODULE_W).min((full.right() - plate.right() - 40.0).max(0.0)));
 
-            let quick_zone = crate::quick_bar::zone(full, plate.right(), dense_w.map_or(x, |w| full.right() - w));
-            let quick_hover = crate::quick_bar::hover(app, ui, quick_zone);
-
             // the status line beside the plate (imports, exports, builds report here), while no task runs; its time
             // starts when it is shown, not while a task covers it
             if busy && !app.ui.status.is_empty() {
@@ -1459,7 +1823,6 @@ pub fn module_bar(app: &mut LccApp, ui: &mut egui::Ui) {
                 }
             }
 
-            crate::quick_bar::show(app, ui, quick_zone, quick_hover);
             if let Some(s) = dense {
                 // the new look: one group of keys, the open module lit
                 let g = &s.grid;
@@ -1555,7 +1918,8 @@ pub fn module_bar(app: &mut LccApp, ui: &mut egui::Ui) {
 }
 
 fn picker_menu(app: &mut LccApp, ui: &mut egui::Ui) {
-    for m in ModuleId::ALL {
+    let compact = app.compact();
+    for m in ModuleId::ALL.into_iter().filter(|m| !(compact && *m == ModuleId::Export)) {
         let mut on = !app.ui.hidden_modules.contains(&m);
         if ui.add_enabled(m != app.ui.module, egui::Checkbox::new(&mut on, crate::i18n::tr(m.label()))).changed() {
             let _ = app.run("module.setVisible", json!({"module": m.key(), "visible": on}));

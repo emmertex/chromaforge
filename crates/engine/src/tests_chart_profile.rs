@@ -30,6 +30,9 @@ fn lit_dng(light: &str, true_matrix: bool) -> Vec<u8> {
 
 #[test]
 fn a_chart_photo_becomes_a_camera_profile_the_photo_develops_with() {
+    // the profile list is one per process: hold the lock so a test that empties or replaces it (see
+    // `NoInstalledProfiles`) cannot drop the profiles this one files and then looks for
+    let _profiles = crate::camera_profiles::test_library_lock();
     let dir = temp_dir("e2e");
     let path = dir.join("CHART_0001.dng");
     std::fs::write(&path, lit_dng("D55", false)).unwrap();

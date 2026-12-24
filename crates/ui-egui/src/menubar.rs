@@ -348,8 +348,9 @@ fn host_supports(app: &LccApp, id: &str) -> bool {
         "dialog.restoreCatalog" => app.services.restore_library.is_none(),
         "photo.restore" | "photo.deletePermanently" => selection_deleted(app),
         "photo.delete" => !selection_deleted(app),
-        // only in an album that holds its photos (not a smart one)
-        "album.removePhotos" => in_normal_album(app) && !selection_deleted(app),
+        // only in an album that holds its photos (not a smart one), or with several sources shown and a collection among
+        // them (the command's enabled state then says whether they all allow it: source_rules)
+        "album.removePhotos" => (in_normal_album(app) || union_has_collection(app)) && !selection_deleted(app),
         // only in a published collection, as in Lightroom
         "publish.markToRepublish" => in_published_collection(app) && !selection_deleted(app),
         // only where the trash is on screen
@@ -369,9 +370,18 @@ pub(crate) fn in_normal_album(app: &LccApp) -> bool {
     }
 }
 
-/// The source is a published collection (asked every frame: a lookup, no count; publishing is native-only).
+/// Several sources are shown and a collection of any kind is among them.
+pub(crate) fn union_has_collection(app: &LccApp) -> bool {
+    app.session.union().is_some_and(|m| m.iter().any(|m| matches!(m.source, lcc_engine::LibrarySource::Album(_))))
+}
+
+/// The source is a published collection, shown alone (asked every frame: a lookup, no count; publishing is
+/// native-only). With several sources shown the view is theirs together, not the published collection's.
 #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
 pub(crate) fn in_published_collection(app: &LccApp) -> bool {
+    if app.session.union().is_some() {
+        return false;
+    }
     match app.session.source {
         #[cfg(not(target_arch = "wasm32"))]
         lcc_engine::LibrarySource::Album(a) => lcc_engine::cmd::publish::is_published_collection(&app.session, a),
@@ -660,17 +670,59 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
             v.push(item("dialog.labelNames", Value::Null, "Edit Label Names…", None, true, None));
             v
         }
+        // Develop's Edit section panels, in their order: each folds or unfolds its section (checked while open) and
+        // shows a hidden one again; no other module has them
+        "Edit Panels" if app.ui.module != crate::module::ModuleId::Develop => Vec::new(),
+        "Edit Panels" => crate::panels::classic::ordered_all(app, crate::module::DEVELOP_EDIT)
+            .into_iter()
+            .filter(|p| crate::panels::edit::section_applies(app, *p))
+            .map(|p| {
+                let id = format!("section.{}", p.key());
+                let open = app.ui.section_open(&p.key()) && !app.ui.hidden_panels.contains(&p);
+                let key = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, &id);
+                item(&id, Value::Null, crate::panels::edit::section_title(p), key, has, Some(open))
+            })
+            .collect(),
         "Sidebar Sections" => {
-            // one checkable item per section, in the order the sidebar lists them
-            let layout = &app.ui.sidebar;
-            let mut v: Vec<MenuNode> = layout
-                .sections()
-                .iter()
-                .filter(|s| s.id.available())
-                .map(|s| item("view.sidebarSection", json!({"section": s.id.id()}), s.id.title(), None, true, Some(!s.hidden)))
+            // the left panels of the module on screen, in the user's order, each checked while shown: the same
+            // `panel.show` the panels' header menu runs, so the two agree
+            let left = crate::module::get(app.ui.module).left_panels();
+            let mut v: Vec<MenuNode> = crate::panels::classic::ordered_all(app, left)
+                .into_iter()
+                .filter(|p| crate::module::panel_applies(app, *p))
+                .map(|p| {
+                    item(
+                        "panel.show",
+                        json!({"panel": p.key()}),
+                        crate::panels::classic::title(p),
+                        None,
+                        true,
+                        Some(!app.ui.hidden_panels.contains(&p)),
+                    )
+                })
                 .collect();
-            v.push(MenuNode::Separator);
-            v.push(item("view.sidebarReset", Value::Null, "Reset Sidebar Sections", None, !layout.is_default(), None));
+            // Book, Print, Slideshow, Web and Map have right columns of panels too: their entries follow the left ones
+            if !matches!(app.ui.module, crate::module::ModuleId::Library | crate::module::ModuleId::Develop) {
+                let right = crate::module::get(app.ui.module).right_panels();
+                if !left.is_empty() && !right.is_empty() {
+                    v.push(MenuNode::Separator);
+                }
+                v.extend(crate::panels::classic::ordered_all(app, right).into_iter().filter(|p| crate::module::panel_applies(app, *p)).map(|p| {
+                    item(
+                        "panel.show",
+                        json!({"panel": p.key()}),
+                        crate::panels::classic::title(p),
+                        None,
+                        true,
+                        Some(!app.ui.hidden_panels.contains(&p)),
+                    )
+                }));
+            }
+            // the older layout is read only by My Photos' column: its reset is offered where that is drawn
+            if left.contains(&crate::module::PanelId::Sources) && !app.ui.hidden_panels.contains(&crate::module::PanelId::Sources) {
+                v.push(MenuNode::Separator);
+                v.push(item("view.sidebarReset", Value::Null, "Reset Sidebar Sections", None, !app.ui.sidebar.is_default(), None));
+            }
             v
         }
         "Appearance" => {
@@ -1001,12 +1053,17 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
 /// Resolve a live menu row, including contextual keys and borrowed grid-cycle hints.
 fn node(app: &LccApp, e: &MenuEntry) -> MenuNode {
     let shortcut = e.shortcut.as_deref();
-    // in an album the Delete key removes from the album (issue #1805): the menu says so
+    // in an album the Delete key removes from the album (issue #1805): the menu says so. What the key does comes from the
+    // sources shown (source_rules), only asked for the two rows it concerns
     let delete_key = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "photo.delete");
+    let key_deletes = || {
+        use lcc_engine::source_rules::{Decision, SourceAction, decide};
+        decide(&app.session, SourceAction::DeleteKey) == Decision::Photos
+    };
     let shortcut = match e.id.as_str() {
         "view.photoGrid" | "view.squareGrid" => shortcut.or_else(|| crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "view.gridToggle")),
-        "album.removePhotos" => delete_key,
-        "photo.delete" if matches!(app.session.source, lcc_engine::LibrarySource::Album(_)) => None,
+        "album.removePhotos" => delete_key.filter(|_| !key_deletes()),
+        "photo.delete" if !key_deletes() => None,
         _ => shortcut,
     };
     item(&e.id, Value::Null, live_label(app, &e.id, &e.label), shortcut, e.enabled, checked(app, &e.id))
@@ -1156,9 +1213,9 @@ impl Build<'_> {
 
     /// The items of a submenu shown as `label` in menu `title`, gathering path `menu>path`.
     fn submenu(&mut self, title: &str, label: &str, menu: &str, path: &str) -> Vec<MenuNode> {
-        // Zoom's generated choices (Space Zooms To) and the saved Edit In presets follow their
-        // submenu's commands
-        let after = matches!(path, "Zoom" | "Edit In");
+        // Zoom's generated choices (Space Zooms To), the saved Edit In presets and Develop's Edit section panels
+        // follow their submenu's commands
+        let after = matches!(path, "Zoom" | "Edit In" | "Edit Panels");
         let generated = expanded(self.app, path).unwrap_or_default();
         let mut children = if after { Vec::new() } else { generated.clone() };
         children.push(MenuNode::Separator);

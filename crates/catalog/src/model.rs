@@ -320,6 +320,19 @@ pub struct MakerLens {
 }
 
 impl Meta {
+    /// The location the library states, put into `out`: the fields [`lcc_meta::Metadata::has_location`] looks at (a blank
+    /// name is none). The one place a library location field becomes a metadata one, so that a sidecar, an export and a
+    /// merge never disagree about what the library's location is; a test holds it to `has_location`'s own list.
+    pub fn write_location(&self, out: &mut lcc_meta::Metadata) {
+        let text = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
+        out.sublocation = text(&self.location);
+        out.city = text(&self.city);
+        out.state = text(&self.state);
+        out.country = text(&self.country);
+        out.country_code = text(&self.country_code);
+        out.gps = self.gps.map(|(latitude, longitude)| lcc_meta::Gps { latitude, longitude, altitude: None });
+    }
+
     /// The camera body's serial number, from Exif or else the maker note.
     pub fn serial(&self) -> &str {
         if self.camera_serial.is_empty() { &self.maker_serial } else { &self.camera_serial }
@@ -550,6 +563,11 @@ pub struct VideoMeta {
     pub poster_time: Option<f64>,
 }
 
+/// The default poster frame sits this far into the clip, as a fraction of its duration. The catalog
+/// (L3) cannot depend on the decoder crate, so this mirrors `lcc_video::DEFAULT_POSTER_FRACTION`
+/// (the decoder's definition); a test in `lcc-engine` (which sees both) keeps the two equal.
+pub const DEFAULT_POSTER_FRACTION: f64 = 0.1;
+
 impl VideoMeta {
     /// Frames per second (`None` when the rate is unknown, `fps_den == 0`).
     pub fn fps(&self) -> Option<f64> {
@@ -559,9 +577,9 @@ impl VideoMeta {
     pub fn trim_end(&self) -> f64 {
         self.trim_out.unwrap_or(self.duration)
     }
-    /// 10 % into the clip.
+    /// [`DEFAULT_POSTER_FRACTION`] into the clip; 0 for a duration that is not a positive number.
     pub fn default_poster_time(&self) -> f64 {
-        self.duration * 0.1
+        if self.duration.is_finite() && self.duration > 0.0 { self.duration * DEFAULT_POSTER_FRACTION } else { 0.0 }
     }
     /// The poster frame's time: the chosen one or the default.
     pub fn poster(&self) -> f64 {
@@ -1683,6 +1701,62 @@ mod camera_label_tests {
         assert_eq!(camera_label("", "Canon IXUS 185"), "Canon IXUS 185");
         assert_eq!(camera_label("Canon", ""), "Canon");
         assert_eq!(camera_label("  ", "  "), "");
+    }
+}
+
+#[cfg(test)]
+mod write_location_tests {
+    use super::Meta;
+
+    /// A library field put into the metadata record is one `has_location` looks at, and every one it looks at is filled:
+    /// a place name added there and not mapped here fails this, as does a library field mapped to the wrong place.
+    #[test]
+    fn write_location_fills_exactly_what_has_location_looks_at() {
+        let all = Meta {
+            location: "Mill".into(),
+            city: "Lyon".into(),
+            state: "Rhone".into(),
+            country: "France".into(),
+            country_code: "FR".into(),
+            gps: Some((45.75, 4.85)),
+            ..Default::default()
+        };
+        let mut out = lcc_meta::Metadata::default();
+        all.write_location(&mut out);
+        for (at, name) in out.place_names().into_iter().enumerate() {
+            assert!(name.as_deref().is_some_and(|v| !v.is_empty()), "place name {at} of `has_location` is not filled");
+        }
+        let mut names: Vec<_> = out.place_names().into_iter().flatten().cloned().collect();
+        names.sort();
+        assert_eq!(names, ["FR", "France", "Lyon", "Mill", "Rhone"], "each field in its own place");
+        assert_eq!((out.sublocation.as_deref(), out.city.as_deref(), out.state.as_deref()), (Some("Mill"), Some("Lyon"), Some("Rhone")));
+        assert_eq!((out.country.as_deref(), out.country_code.as_deref()), (Some("France"), Some("FR")));
+        assert_eq!(out.gps, Some(lcc_meta::Gps { latitude: 45.75, longitude: 4.85, altitude: None }));
+        // each alone is a location; a blank name and an empty library are none
+        let alone: [(&str, Meta); 6] = [
+            ("location", Meta { location: "x".into(), ..Default::default() }),
+            ("city", Meta { city: "x".into(), ..Default::default() }),
+            ("state", Meta { state: "x".into(), ..Default::default() }),
+            ("country", Meta { country: "x".into(), ..Default::default() }),
+            ("country code", Meta { country_code: "x".into(), ..Default::default() }),
+            ("gps", Meta { gps: Some((1.0, 2.0)), ..Default::default() }),
+        ];
+        for (field, meta) in alone {
+            let mut out = lcc_meta::Metadata::default();
+            meta.write_location(&mut out);
+            assert!(out.has_location(), "{field} alone is a location");
+        }
+        let mut out = lcc_meta::Metadata::default();
+        Meta { location: " \t".into(), city: "".into(), ..Default::default() }.write_location(&mut out);
+        assert!(!out.has_location());
+        // it overwrites: the library's no-location is no location, whatever the record held
+        let mut out = lcc_meta::Metadata {
+            city: Some("old".into()),
+            gps: Some(lcc_meta::Gps { latitude: 1.0, longitude: 1.0, altitude: Some(5.0) }),
+            ..Default::default()
+        };
+        Meta::default().write_location(&mut out);
+        assert!(!out.has_location());
     }
 }
 

@@ -328,8 +328,29 @@ fn run_choice(
     Ok(json!({"mode": mode, "edits": results}))
 }
 
+/// A notice of what the copy `r` reports left out without failing (its `warnings`), named for the file.
+fn say_warnings(app: &mut LccApp, r: &Value) {
+    let Some(text) = warnings_notice(r) else { return };
+    let now = app.last_time;
+    app.ui.show_toast(crate::Toast::new(crate::ToastKind::Message, text, now));
+}
+
+/// The notice for the warnings of the copy `r`, named for its file; `None` when it has none.
+pub(crate) fn warnings_notice(r: &Value) -> Option<String> {
+    let warnings = lcc_engine::export_warnings::warnings_of(r);
+    if warnings.is_empty() {
+        return None;
+    }
+    let name = r["path"].as_str().and_then(|p| Path::new(p).file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    Some(format!("{name}{}", crate::export_task::warnings_note(&warnings)))
+}
+
 pub(crate) fn after_command(app: &mut LccApp, id: &str, r: &Value) {
-    if !matches!(id, "photo.editIn" | "photo.openAsLayers") || !r["opened"].is_null() {
+    if !matches!(id, "photo.editIn" | "photo.openAsLayers") {
+        return;
+    }
+    say_warnings(app, r);
+    if !r["opened"].is_null() {
         return;
     }
     let w = &r["openWith"];
@@ -586,7 +607,7 @@ fn combo(ui: &mut egui::Ui, id: &str, label: &str, value: &mut String, choices: 
 
 fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
     let list = app.session.execute("editIn.presets", &json!({})).ok();
-    let open = !crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx);
+    let open = !crate::dialog_frame::esc_closes_in(app.ui.dialog.is_some(), app.text_focus, ctx, egui::Id::new("edit-in-presets"));
     let mut closed = false;
     let shown = egui::Window::new(tr("Edit In Presets"))
         .id(egui::Id::new("edit-in-presets"))
@@ -723,7 +744,7 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
 fn ask_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
     let Some(mut ask) = st.ask.take() else { return };
     let mut go = false;
-    let mut cancel = crate::dialog_frame::esc_closes(false, app.text_focus, ctx);
+    let mut cancel = crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, egui::Id::new("edit-in-ask"));
     let shown = egui::Window::new(tr("Edit Photo"))
         .id(egui::Id::new("edit-in-ask"))
         .title_bar(false)
@@ -1002,7 +1023,7 @@ fn choose(app: &mut LccApp, ctx: &egui::Context, ask: Ask) -> Result<Value, Stri
 
 fn actions_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
     let list = app.session.execute("actions.list", &json!({})).map_err(|e| e.to_string());
-    let open = !crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx);
+    let open = !crate::dialog_frame::esc_closes_in(app.ui.dialog.is_some(), app.text_focus, ctx, egui::Id::new("actions-panel"));
     let mut closed = false;
     egui::Window::new(tr("Actions"))
         .id(egui::Id::new("actions-panel"))
@@ -1119,6 +1140,20 @@ fn play_shortcuts(app: &mut LccApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What an Edit In copy's render left out without failing is shown, whether or not the editor was started.
+    #[test]
+    fn an_edit_in_result_with_warnings_shows_them() {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });
+        for id in ["photo.editIn", "photo.openAsLayers"] {
+            let r = json!({"path": "/p/shore-Edit.tif", "warnings": ["left out", "also"], "opened": {"ok": true}});
+            after_command(&mut app, id, &r);
+            let toast = app.ui.take_toast().expect("a notice").text;
+            assert_eq!(toast, "shore-Edit.tif · 2 warnings: left out", "{id}");
+        }
+        after_command(&mut app, "photo.editIn", &json!({"path": "/p/shore-Edit.tif", "opened": {"ok": true}}));
+        assert!(app.ui.take_toast().is_none(), "nothing to say for a clean copy");
+    }
 
     #[test]
     fn draft_round_trips_a_preset() {

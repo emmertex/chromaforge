@@ -2,7 +2,10 @@
 //! MXF. Each is reduced to a [`Clip`]: stream facts, the codec to decode with, and a sample
 //! [`Table`] in one shape, so seeking and decoding are container-independent.
 //!
-//! Matroska and TS/MXF video mapping follow `filmcraft-codecs` (MIT OR Apache-2.0).
+//! Matroska and TS/MXF video mapping follow `filmcraft-codecs` (MIT OR Apache-2.0) as of
+//! storytold/filmcraft `156086dc87282026aeec33f8a220e4629bccbe31` (the revision pinned when the
+//! mapping was added, commit `2fa7ceabd`, 2026-10-12); how much is literal was not recorded at
+//! the time, so treat it as adapted code. Credit and licence text: `NOTICE`.
 
 use std::path::Path;
 
@@ -76,6 +79,16 @@ impl Table {
     }
 }
 
+/// A track's time base (seconds per pts unit as num/den) from the file: a zero in it is a damaged
+/// header, and an error rather than a stand-in (a clip read at a made-up 1/30 s per unit looks
+/// fine and is wrong everywhere: durations, frame rate, seek times).
+fn file_time_base(num: u64, den: u64) -> Result<(u64, u64), VideoError> {
+    if num == 0 || den == 0 {
+        return Err(VideoError::Invalid("the video track's time scale is zero".into()));
+    }
+    Ok((num, den))
+}
+
 pub enum Container {
     Mp4 {
         file: Box<filmcraft_isobmff::Mp4File>,
@@ -120,12 +133,16 @@ impl Clip {
         let invalid = |e: String| VideoError::Invalid(e);
         match &self.container {
             Container::Mp4 { file, track } => file.read_sample(&self.src, *track, i).map_err(demux_error),
-            Container::Mkv { file, track } => file.read_sample(&self.src, *track, i).map_err(|e| invalid(e.to_string())),
+            Container::Mkv { file, track } => file.read_sample(&self.src, *track, i).map_err(mkv_error),
             Container::Ts { file, stream, units } => {
                 let r = units.get(i).ok_or_else(|| invalid("sample index".into()))?.clone();
                 let mut out = Vec::new();
                 for u in r {
-                    out.extend_from_slice(&file.read_unit(&self.src, *stream, u).map_err(|e| invalid(e.to_string()))?);
+                    let unit = file.read_unit(&self.src, *stream, u).map_err(ts_error)?;
+                    if out.len().saturating_add(unit.len()) > MAX_SAMPLE_BYTES {
+                        return Err(invalid(format!("MPEG-TS sample larger than {} MB", MAX_SAMPLE_BYTES >> 20)));
+                    }
+                    out.extend_from_slice(&unit);
                 }
                 Ok(out)
             }
@@ -133,15 +150,42 @@ impl Clip {
                 let r = units.get(i).ok_or_else(|| invalid("sample index".into()))?;
                 data.get(r.clone()).map(<[u8]>::to_vec).ok_or_else(|| invalid("access unit out of range".into()))
             }
-            Container::Mxf { file, track } => file.read_sample(&self.src, *track, i).map_err(|e| invalid(e.to_string())),
+            Container::Mxf { file, track } => file.read_sample(&self.src, *track, i).map_err(mxf_error),
         }
     }
 }
 
+/// A demuxer's read error as ours: an I/O failure stays [`VideoError::Io`] (a truncated or vanished
+/// file, an offline drive, a copy in progress: the caller may retry or say the file is unreadable),
+/// whatever the container; the rest is a malformed file. Every container goes through one of
+/// these four, so the same fault gives the same variant for MP4, Matroska, TS and MXF.
 pub fn demux_error(e: filmcraft_isobmff::Error) -> VideoError {
     match e {
         filmcraft_isobmff::Error::Io(e) => VideoError::Io(e.to_string()),
         e => VideoError::Invalid(e.to_string()),
+    }
+}
+
+pub fn mkv_error(e: filmcraft_matroska::Error) -> VideoError {
+    match e {
+        filmcraft_matroska::Error::Io(e) => VideoError::Io(e.to_string()),
+        e => VideoError::Invalid(format!("Matroska: {e}")),
+    }
+}
+
+pub fn ts_error(e: filmcraft_mpegts::Error) -> VideoError {
+    match e {
+        filmcraft_mpegts::Error::Io(e) => VideoError::Io(e.to_string()),
+        filmcraft_mpegts::Error::NotMpeg => VideoError::Invalid("not an MPEG stream".into()),
+        e => VideoError::Invalid(format!("MPEG-TS: {e}")),
+    }
+}
+
+pub fn mxf_error(e: filmcraft_mxf::Error) -> VideoError {
+    match e {
+        filmcraft_mxf::Error::Io(e) => VideoError::Io(e.to_string()),
+        filmcraft_mxf::Error::Unsupported(s) => VideoError::Unsupported(format!("MXF: {s}")),
+        e => VideoError::Invalid(format!("MXF: {e}")),
     }
 }
 
@@ -206,50 +250,87 @@ fn container_par(clip: &Clip, coded: (u32, u32)) -> Option<(u32, u32)> {
     }
 }
 
-/// The bitstream's sample aspect ratio (H.264 / HEVC VUI, MPEG-2 sequence header) and whether the
-/// sequence is interlaced (MPEG-2, H.264).
-fn bitstream_par(clip: &Clip) -> (Option<(u32, u32)>, bool) {
+/// What a clip's bitstream says about itself.
+#[derive(Default)]
+struct StreamFacts {
+    /// Sample aspect ratio (H.264 / HEVC VUI, MPEG-2 sequence header).
+    par: Option<(u32, u32)>,
+    /// Interlaced sequence (MPEG-2, H.264, ProRes, DNxHD). Interlaced HEVC (field-coded, SEI
+    /// `pic_struct`) is not told apart: the HEVC decoder hands out the fields as separate pictures.
+    interlaced: bool,
+    /// The VUI's colour description (H.264, HEVC), under the container's own.
+    vui: Option<Codes>,
+}
+
+fn bitstream_facts(clip: &Clip) -> StreamFacts {
     let first = || clip.table.order.first().and_then(|&i| clip.read(i).ok()).or_else(|| clip.read(0).ok());
     let vui_sar = |sar: (u16, u16)| reduce_par(sar.0.into(), sar.1.into());
-    // (SAR, interlaced: frame_mbs_only_flag 0)
-    let h264 = |nal: &[u8]| -> (Option<(u32, u32)>, bool) {
-        let Some(sps) = nal.get(1..).and_then(|b| filmcraft_h264::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(b)).ok()) else {
-            return (None, false);
-        };
-        (sps.vui.and_then(|v| vui_sar(v.sar)), !sps.frame_mbs_only)
+    let codes = |primaries: u8, transfer: u8, matrix: u8, full_range: bool| Codes {
+        primaries: primaries.into(),
+        transfer: transfer.into(),
+        matrix: matrix.into(),
+        full_range: Some(full_range),
     };
-    let hevc = |nal: &[u8]| -> Option<(u32, u32)> {
-        let sps = filmcraft_hevc::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(nal.get(2..)?)).ok()?;
-        vui_sar(sps.vui?.sar)
+    // (SAR, interlaced: frame_mbs_only_flag 0, colour)
+    let h264 = |nal: &[u8]| -> StreamFacts {
+        let Some(sps) = nal.get(1..).and_then(|b| filmcraft_h264::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(b)).ok()) else {
+            return StreamFacts::default();
+        };
+        let vui = sps.vui.as_ref();
+        StreamFacts {
+            par: vui.and_then(|v| vui_sar(v.sar)),
+            interlaced: !sps.frame_mbs_only,
+            vui: vui.map(|v| codes(v.colour_primaries, v.transfer_characteristics, v.matrix_coefficients, v.full_range)),
+        }
+    };
+    let hevc = |nal: &[u8]| -> StreamFacts {
+        let Some(sps) = nal.get(2..).and_then(|b| filmcraft_hevc::params::Sps::parse(&filmcraft_bitstream::unescape_rbsp(b)).ok()) else {
+            return StreamFacts::default();
+        };
+        let vui = sps.vui.as_ref();
+        StreamFacts {
+            par: vui.and_then(|v| vui_sar(v.sar)),
+            interlaced: false,
+            vui: vui.map(|v| codes(v.colour_primaries, v.transfer_characteristics, v.matrix_coefficients, v.full_range)),
+        }
     };
     match &clip.codec {
         Some(Codec::H264 { avcc: Some(a) }) => {
-            filmcraft_isobmff::AvcConfig::parse(a).ok().and_then(|c| c.sps.first().map(|n| h264(n))).unwrap_or((None, false))
+            filmcraft_isobmff::AvcConfig::parse(a).ok().and_then(|c| c.sps.first().map(|n| h264(n))).unwrap_or_default()
         }
         Some(Codec::H264 { avcc: None }) => {
             let sample = first().unwrap_or_default();
             let nal = filmcraft_bitstream::annexb_nals(&sample).into_iter().find(|n| n.first().is_some_and(|h| h & 0x1f == 7)).map(<[u8]>::to_vec);
-            nal.map_or((None, false), |n| h264(&n))
+            nal.map_or_else(StreamFacts::default, |n| h264(&n))
         }
         Some(Codec::Hevc { hvcc: Some(c) }) => {
             let cfg = filmcraft_isobmff::HevcConfig::parse(c).ok();
             let nal = cfg.and_then(|c| c.arrays.into_iter().find(|a| a.nal_type == 33).and_then(|a| a.nalus.into_iter().next()));
-            (nal.and_then(|n| hevc(&n)), false)
+            nal.map_or_else(StreamFacts::default, |n| hevc(&n))
         }
         Some(Codec::Hevc { hvcc: None }) => {
             let sample = first().unwrap_or_default();
-            let nal =
-                filmcraft_bitstream::annexb_nals(&sample).into_iter().find(|n| n.first().is_some_and(|h| (h >> 1) & 0x3f == 33)).map(<[u8]>::to_vec);
-            (nal.and_then(|n| hevc(&n)), false)
+            let nal = decode::hevc_annexb_sps(&sample);
+            nal.map_or_else(StreamFacts::default, |n| hevc(&n))
         }
         Some(Codec::Mpeg2 { header }) => {
             let seq = filmcraft_mpeg2v::probe(header).or_else(|| first().and_then(|s| filmcraft_mpeg2v::probe(&s)));
             match seq {
-                Some(q) => (reduce_par(q.sar.0.into(), q.sar.1.into()), q.mpeg2 && !q.progressive_sequence),
-                None => (None, false),
+                Some(q) => StreamFacts { par: reduce_par(q.sar.0.into(), q.sar.1.into()), interlaced: q.mpeg2 && !q.progressive_sequence, vui: None },
+                None => StreamFacts::default(),
             }
         }
-        _ => (None, false),
+        // intra codecs: the scan type is in every frame header
+        Some(Codec::ProRes) => StreamFacts {
+            interlaced: first()
+                .and_then(|s| filmcraft_prores::probe(&s).ok())
+                .is_some_and(|h| h.interlace != filmcraft_prores::Interlace::Progressive),
+            ..StreamFacts::default()
+        },
+        Some(Codec::Dnx) => {
+            StreamFacts { interlaced: first().and_then(|s| filmcraft_dnx::probe(&s).ok()).is_some_and(|h| h.interlaced), ..StreamFacts::default() }
+        }
+        _ => StreamFacts::default(),
     }
 }
 
@@ -271,12 +352,15 @@ pub fn display_size(w: u32, h: u32, par: (u32, u32)) -> (u32, u32) {
 fn pixel_aspect(clip: &mut Clip) {
     let rot = clip.info.rotation % 2 == 1;
     let (w, h) = if rot { (clip.info.height, clip.info.width) } else { (clip.info.width, clip.info.height) };
-    let (bits, interlaced) = bitstream_par(clip);
+    let StreamFacts { par: bits, interlaced, vui } = bitstream_facts(clip);
     // container wins, then bitstream
     let par = container_par(clip, (w, h)).or(bits).unwrap_or((1, 1));
     let (dw, dh) = display_size(w, h, par);
     let i = &mut clip.info;
     (i.par_num, i.par_den, i.interlaced) = (par.0, par.1, interlaced);
+    // frames are tone-mapped from the stream's own colour too (the container's overrides it), so the
+    // flag says HDR for an HLG / PQ stream whose container has no colour box
+    i.hdr |= colour::is_hdr(&colour::resolve(w, h, vui, clip.colr));
     (i.coded_width, i.coded_height) = if rot { (h, w) } else { (w, h) };
     (i.width, i.height) = if rot { (dh, dw) } else { (dw, dh) };
 }
@@ -370,7 +454,13 @@ fn mp4_codec(c: &CodecConfig, fourcc: [u8; 4]) -> (String, Result<Codec, String>
             };
             ("h264".into(), r)
         }
-        CodecConfig::Hevc(c) => ("hevc".into(), Ok(Codec::Hevc { hvcc: Some(c.to_bytes()) })),
+        CodecConfig::Hevc(c) => {
+            let r = match decode::hevc_hvcc_unsupported(c) {
+                Some(VideoError::Unsupported(w)) => Err(w),
+                _ => Ok(Codec::Hevc { hvcc: Some(c.to_bytes()) }),
+            };
+            ("hevc".into(), r)
+        }
         CodecConfig::Av1(c) => ("av1".into(), Ok(Codec::Av1 { obus: c.config_obus.clone() })),
         CodecConfig::Vp9(_) => ("vp9".into(), Ok(Codec::Vp9)),
         CodecConfig::ProRes { .. } => ("prores".into(), Ok(Codec::ProRes)),
@@ -427,24 +517,26 @@ fn open_mp4(src: FileSource) -> Result<Clip, VideoError> {
         (w, h) = (t.width, t.height);
     }
     let rotation = t.display_rotation().unwrap_or(0);
-    let duration = if file.timescale > 0 && file.duration > 0 {
-        file.duration as f64 / f64::from(file.timescale)
-    } else if t.timescale > 0 {
-        t.duration as f64 / f64::from(t.timescale)
-    } else {
-        0.0
-    };
     let pts: Vec<i64> = (0..t.samples.len()).map(|i| t.presentation_pts(i).or_else(|| t.samples.get(i).map(|s| s.pts)).unwrap_or(0)).collect();
     let key: Vec<bool> = t.samples.iter().map(|s| s.is_sync).collect();
-    let table = Table::new(pts, key, (1, u64::from(t.timescale)), |_| true);
+    let shown = edit_shown(t, file.timescale);
+    let table = Table::new(pts, key, file_time_base(1, u64::from(t.timescale))?, |i| shown.get(i).copied().unwrap_or(true));
+    // the duration on the axis of the frame times (which count from the first shown frame): to the
+    // end of the last shown frame, not the movie header's, which also spans a longer audio track
+    // and the empty edit a late-starting video begins after
+    let duration = mp4_frames_span(t, &table).unwrap_or_else(|| {
+        if file.timescale > 0 && file.duration > 0 {
+            file.duration as f64 / f64::from(file.timescale)
+        } else if t.timescale > 0 {
+            t.duration as f64 / f64::from(t.timescale)
+        } else {
+            0.0
+        }
+    });
     let fps = mp4_rate(t);
     let md = &file.metadata;
-    let created = md
-        .get("com.apple.quicktime.creationdate")
-        .or_else(|| md.get("©day"))
-        .or_else(|| md.get("date"))
-        .map(str::to_string)
-        .or_else(|| header_created(&src, file.moov_offset));
+    let created =
+        pick_created([md.get("com.apple.quicktime.creationdate"), md.get("©day"), md.get("date")], || header_created(&src, file.moov_offset));
     let gps = md.get("com.apple.quicktime.location.ISO6709").or_else(|| md.get("©xyz")).and_then(crate::parse_iso6709);
     let has_audio = file.track_of_kind(TrackKind::Audio).is_some();
     let (codec, unsupported) = split(codec, table.len());
@@ -452,21 +544,56 @@ fn open_mp4(src: FileSource) -> Result<Clip, VideoError> {
     Ok(Clip { src, container: Container::Mp4 { file: Box::new(file), track }, info, colr, codec, unsupported, table })
 }
 
-/// A box header at `at`: (type, header length, box length); a length of 0 runs to `end`.
-fn box_header(src: &FileSource, at: u64, end: u64) -> Option<([u8; 4], u64, u64)> {
-    let mut h = [0u8; 16];
-    src.read(at, h.get_mut(..8)?).ok()?;
-    let [s0, s1, s2, s3, t0, t1, t2, t3, ..] = h;
-    let kind = [t0, t1, t2, t3];
-    match u32::from_be_bytes([s0, s1, s2, s3]) {
-        0 => Some((kind, 8, end.checked_sub(at)?)),
-        1 => {
-            src.read(at.checked_add(8)?, h.get_mut(8..)?).ok()?;
-            let [_, _, _, _, _, _, _, _, l @ ..] = h;
-            Some((kind, 16, u64::from_be_bytes(l)))
-        }
-        n => Some((kind, 8, u64::from(n))),
+/// Which samples the track's edit list shows. Samples wholly before the first non-empty edit's
+/// `media_time` (the lead-in of a clip trimmed by edit list without re-encoding: mid-GOP starts,
+/// QuickTime passthrough trims) are not shown, and neither are those starting at or after that
+/// edit's end; they stay in the table as decoding references. Several non-empty edits (a spliced
+/// track), no edit list or one that would hide every sample leave all samples shown.
+fn edit_shown(t: &filmcraft_isobmff::Track, movie_timescale: u32) -> Vec<bool> {
+    let all = vec![true; t.samples.len()];
+    let mut edits = t.edits.iter().filter(|e| e.media_time >= 0);
+    let (Some(edit), None) = (edits.next(), edits.next()) else { return all };
+    let end = edit_end(edit.media_time, edit.segment_duration, t.timescale, movie_timescale);
+    let shown: Vec<bool> =
+        t.samples.iter().map(|s| s.pts.saturating_add(i64::from(s.duration)) > edit.media_time && end.is_none_or(|e| s.pts < e)).collect();
+    if shown.iter().any(|&v| v) { shown } else { all }
+}
+
+/// Where an edit ends on the media's time axis: its start plus its length, which the file gives in the movie
+/// timescale (1000 by default) and so rounded to it, converted to the media timescale and rounded to the
+/// nearest tick: truncating it hid the last frame of a 24 fps clip written with a 1000 Hz movie timescale
+/// (5 frames = 208 ms = 4.992 ticks, not 4), as of every length that is no whole number of milliseconds.
+fn edit_end(media_time: i64, segment_duration: u64, media_timescale: u32, movie_timescale: u32) -> Option<i64> {
+    if movie_timescale == 0 || segment_duration == 0 {
+        return None;
     }
+    let movie = i128::from(movie_timescale);
+    let ticks = (i128::from(segment_duration) * i128::from(media_timescale) * 2 + movie) / (2 * movie);
+    i64::try_from(i128::from(media_time).saturating_add(ticks)).ok()
+}
+
+/// Seconds from the first shown frame to the end of the last shown one (the later of their
+/// ends, in presentation order), or None for a track without shown frames.
+fn mp4_frames_span(t: &filmcraft_isobmff::Track, table: &Table) -> Option<f64> {
+    let first = table.pts(*table.order.first()?)?;
+    let end = table.order.iter().filter_map(|&i| Some(table.pts(i)?.saturating_add(i64::from(t.samples.get(i)?.duration)))).max()?;
+    let span = table.seconds(end.saturating_sub(first));
+    (span.is_finite() && span > 0.0).then_some(span)
+}
+
+/// A box header at `at`: (type, header length, box length); a length of 0 runs to `end`. The
+/// header comes from FilmCraft's parser (32/64-bit sizes, `uuid` types, a size under the header
+/// refused) rather than a copy of it.
+fn box_header(src: &FileSource, at: u64, end: u64) -> Option<([u8; 4], u64, u64)> {
+    let mut buf = [0u8; filmcraft_isobmff::boxes::BoxHeader::MAX_LEN];
+    let n = usize::try_from(src.len().checked_sub(at)?).ok()?.min(buf.len());
+    src.read(at, buf.get_mut(..n)?).ok()?;
+    let h = filmcraft_isobmff::boxes::BoxHeader::parse(buf.get(..n)?).ok()?;
+    let len = match h.size {
+        Some(size) => size,
+        None => end.checked_sub(at)?,
+    };
+    Some((h.kind.0, h.header_len, len))
 }
 
 /// The children of the `moov` box at `moov`: (first child, end).
@@ -495,6 +622,30 @@ fn child_box(src: &FileSource, mut at: u64, end: u64, want: &[u8; 4]) -> Option<
     None
 }
 
+/// Whether a date tag names a day (`YYYY-MM-DD…`, `:` also accepted) and not just a year or junk.
+fn names_a_day(s: &str) -> bool {
+    let b = s.trim().as_bytes();
+    let digits = |r: std::ops::Range<usize>| b.get(r).is_some_and(|d| d.iter().all(u8::is_ascii_digit));
+    let sep = |i: usize| matches!(b.get(i), Some(b'-' | b':'));
+    digits(0..4) && sep(4) && digits(5..7) && sep(7) && digits(8..10)
+}
+
+/// Whether a date tag is at least a year (`2026`, `2026-05…`).
+fn names_a_year(s: &str) -> bool {
+    let b = s.trim().as_bytes();
+    b.get(..4).is_some_and(|d| d.iter().all(u8::is_ascii_digit)) && !b.get(4).is_some_and(u8::is_ascii_digit)
+}
+
+/// The clip's creation date from its date tags (`creationdate`, `©day`, `date`: in that order) and
+/// the movie header (`header`, read only when no tag names a day): the first tag that names a day
+/// wins; failing that the header's; a tag that is only a year is the last resort (it is no capture
+/// time, but better than none); junk is dropped. A year-only or malformed tag used to win outright
+/// and hide a good movie-header date.
+fn pick_created(tags: [Option<&str>; 3], header: impl FnOnce() -> Option<String>) -> Option<String> {
+    let tag = |ok: fn(&str) -> bool| tags.iter().flatten().find(|t| ok(t)).map(|t| (*t).to_string());
+    tag(names_a_day).or_else(header).or_else(|| tag(names_a_year))
+}
+
 /// The capture time from the movie's header boxes when it has no date tag: a Nikon body's own
 /// tags, else the movie header's.
 fn header_created(src: &FileSource, moov: u64) -> Option<String> {
@@ -516,13 +667,19 @@ fn mvhd_created(src: &FileSource, moov: u64) -> Option<String> {
     if secs == 0 {
         return None;
     }
-    let unix = i64::try_from(secs).ok()?.checked_sub(2_082_844_800)?;
-    // chrono local zone lookup panics far outside camera years
+    local_rfc3339(i64::try_from(secs).ok()?.checked_sub(2_082_844_800)?)
+}
+
+/// A UTC instant (Unix seconds) as RFC 3339 in this computer's time zone, the one rule for every
+/// container's UTC header time (MP4 `mvhd`, Matroska `DateUTC`): photos sort by clock time, and
+/// phones, Canon and Nikon Z write UTC while the catalog's photo times are the camera's local
+/// clock. Older Nikons write clock time as if UTC (hence their own tags first), old Sony shifts
+/// by the zone offset. `None` outside 1970..=9999 (chrono's local zone lookup panics far outside
+/// camera years).
+fn local_rfc3339(unix: i64) -> Option<String> {
     if !(0..=253_402_300_799).contains(&unix) {
         return None;
     }
-    // Phones/Canon/Nikon Z write UTC; grouping by the camera's clock needs local time. Older
-    // Nikons write clock time (hence their own tags first); old Sony shifts by the zone offset.
     let local = chrono::DateTime::from_timestamp(unix, 0)?.with_timezone(&chrono::Local);
     Some(local.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
 }
@@ -617,7 +774,13 @@ fn mkv_codec(c: &filmcraft_matroska::Codec, private: &[u8]) -> (String, Result<C
             };
             ("h264".into(), r)
         }
-        M::Hevc { hvcc } => ("hevc".into(), Ok(Codec::Hevc { hvcc: Some(hvcc.clone()) })),
+        M::Hevc { hvcc } => {
+            let r = match filmcraft_isobmff::HevcConfig::parse(hvcc).ok().as_ref().and_then(decode::hevc_hvcc_unsupported) {
+                Some(VideoError::Unsupported(w)) => Err(w),
+                _ => Ok(Codec::Hevc { hvcc: Some(hvcc.clone()) }),
+            };
+            ("hevc".into(), r)
+        }
         M::Vp9 { .. } => ("vp9".into(), Ok(Codec::Vp9)),
         M::Av1 { av1c } => {
             let obus = filmcraft_isobmff::Av1Config::parse(av1c).map(|c| c.config_obus).unwrap_or_default();
@@ -650,15 +813,15 @@ fn mkv_colr(v: Option<&filmcraft_matroska::VideoInfo>) -> Option<Codes> {
     Some(Codes { primaries: code(col.primaries), transfer: code(col.transfer_characteristics), matrix: code(col.matrix_coefficients), full_range })
 }
 
-/// RFC 3339 for a Matroska `DateUTC` (nanoseconds since 2001-01-01T00:00:00Z).
+/// RFC 3339 in this computer's time zone for a Matroska `DateUTC` (nanoseconds since
+/// 2001-01-01T00:00:00Z), like the MP4 movie header's ([`local_rfc3339`]).
 fn mkv_date(ns: i64) -> Option<String> {
-    let secs = ns.div_euclid(1_000_000_000).checked_add(978_307_200)?;
-    Some(chrono::DateTime::from_timestamp(secs, 0)?.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    local_rfc3339(ns.div_euclid(1_000_000_000).checked_add(978_307_200)?)
 }
 
 fn open_mkv(src: FileSource) -> Result<Clip, VideoError> {
     use filmcraft_matroska::TrackKind;
-    let file = filmcraft_matroska::open(&src).map_err(|e| VideoError::Invalid(format!("Matroska: {e}")))?;
+    let file = filmcraft_matroska::open(&src).map_err(mkv_error)?;
     let track = file
         .tracks
         .iter()
@@ -671,7 +834,7 @@ fn open_mkv(src: FileSource) -> Result<Clip, VideoError> {
     let rotation = v.and_then(|v| v.display_rotation()).unwrap_or(0);
     let (name, codec) = mkv_codec(&t.codec, &t.codec_private);
     let colr = mkv_colr(v);
-    let (n, d) = t.timebase;
+    let (n, d) = file_time_base(t.timebase.0, t.timebase.1)?;
     let pts: Vec<i64> = t.samples.iter().map(|s| s.pts).collect();
     let key: Vec<bool> = t.samples.iter().map(|s| s.keyframe).collect();
     let table = Table::new(pts, key, (n, d), |_| true);
@@ -728,12 +891,32 @@ fn mpeg_table(keys: &[i64], key: Vec<bool>, fps: (u32, u32)) -> Table {
     Table::new(pts, key, (u64::from(fps.1), u64::from(fps.0)), |i| shown.get(i).copied().unwrap_or(false))
 }
 
+/// Most access units merged into one sample (a PAFF field pair is 2; the later pictures of one
+/// PES packet a handful), so a stream whose PES packets carry no timestamps cannot collapse into
+/// one sample the size of the stream.
+const MAX_SAMPLE_UNITS: usize = 64;
+/// Most bytes one TS sample may take (the demuxer caps a single unit at 128 MiB; a group of them
+/// is read into one allocation).
+const MAX_SAMPLE_BYTES: usize = 256 << 20;
+
+/// Group consecutive access units into samples: with `merge` (H.264 / HEVC), a unit without a
+/// timestamp joins the previous one, up to [`MAX_SAMPLE_UNITS`] units; otherwise (MPEG video) each
+/// unit is a sample. `has_pts[i]` says whether unit `i` has its own timestamp; the ranges cover
+/// `0..has_pts.len()` in order.
+fn group_units(has_pts: &[bool], merge: bool) -> Vec<std::ops::Range<usize>> {
+    let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    for (i, &stamped) in has_pts.iter().enumerate() {
+        match groups.last_mut() {
+            Some(last) if merge && !stamped && last.len() < MAX_SAMPLE_UNITS => last.end = i + 1,
+            _ => groups.push(i..i + 1),
+        }
+    }
+    groups
+}
+
 fn open_ts(src: FileSource) -> Result<Clip, VideoError> {
     use filmcraft_mpegts::{Codec as T, Kind};
-    let file = filmcraft_mpegts::open(&src).map_err(|e| match e {
-        filmcraft_mpegts::Error::NotMpeg => VideoError::Invalid("not an MPEG stream".into()),
-        other => VideoError::Invalid(format!("MPEG-TS: {other}")),
-    })?;
+    let file = filmcraft_mpegts::open(&src).map_err(ts_error)?;
     let has_audio = file.streams.iter().any(|s| s.kind() == Kind::Audio && !s.units.is_empty());
     let stream = file
         .find(Kind::Video, |c| matches!(c, T::Mpeg1Video | T::Mpeg2Video | T::H264 | T::Hevc))
@@ -747,21 +930,10 @@ fn open_ts(src: FileSource) -> Result<Clip, VideoError> {
     // later pictures of one PES arrive as PTS-less follow-up units; group each with its
     // predecessor to get one sample per frame with the muxed timestamps.
     let nal = matches!(st.codec, T::H264 | T::Hevc);
-    let groups: Vec<std::ops::Range<usize>> = {
-        let mut g: Vec<Vec<usize>> = Vec::new();
-        for (i, u) in sel.iter().enumerate() {
-            let k = first_key.unwrap_or(0) + i;
-            if nal
-                && u.pts.is_none()
-                && let Some(last) = g.last_mut().filter(|last| last.last() == Some(&(k - 1)))
-            {
-                last.push(k);
-            } else {
-                g.push(vec![k]);
-            }
-        }
-        g.into_iter().map(|v| v.first().copied().unwrap_or(0)..v.last().copied().unwrap_or(0) + 1).collect()
-    };
+    let first_unit = first_key.unwrap_or(0);
+    let has_pts: Vec<bool> = sel.iter().map(|u| u.pts.is_some()).collect();
+    let groups: Vec<std::ops::Range<usize>> =
+        group_units(&has_pts, nal).into_iter().map(|g| first_unit.saturating_add(g.start)..first_unit.saturating_add(g.end)).collect();
     let heads: Vec<&filmcraft_mpegts::Unit> = groups.iter().filter_map(|g| st.units.get(g.start)).collect();
     // display keys: PTS when every sample has one, else (MPEG video) GOP start + temporal reference
     let keys: Vec<i64> = if heads.iter().all(|u| u.pts.is_some()) {
@@ -816,6 +988,11 @@ fn open_ts(src: FileSource) -> Result<Clip, VideoError> {
         T::Hevc => {
             name = "hevc".into();
             clip_codec = Ok(Codec::Hevc { hvcc: None });
+            if let Some(VideoError::Unsupported(why)) =
+                first.as_deref().and_then(decode::hevc_annexb_sps).and_then(|n| decode::hevc_sps_unsupported(&n))
+            {
+                clip_codec = Err(why);
+            }
         }
         ref other => {
             name = other.name().to_lowercase();
@@ -921,10 +1098,7 @@ fn size_from_first_picture(clip: &mut Clip) {
 
 fn open_mxf(src: FileSource) -> Result<Clip, VideoError> {
     use filmcraft_mxf::{Codec as X, TrackKind};
-    let file = filmcraft_mxf::open(&src).map_err(|e| match e {
-        filmcraft_mxf::Error::Unsupported(s) => VideoError::Unsupported(format!("MXF: {s}")),
-        other => VideoError::Invalid(format!("MXF: {other}")),
-    })?;
+    let file = filmcraft_mxf::open(&src).map_err(mxf_error)?;
     let track = file.track_of_kind(TrackKind::Picture).ok_or_else(|| VideoError::Invalid("MXF: no picture track".into()))?;
     let t = file.tracks.get(track).ok_or_else(|| VideoError::Invalid("MXF: no picture track".into()))?;
     let has_audio = file.tracks.iter().any(|t| t.kind == TrackKind::Sound && !t.chunks.is_empty());
@@ -991,6 +1165,23 @@ fn open_mxf(src: FileSource) -> Result<Clip, VideoError> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn an_edit_ends_on_the_nearest_media_tick() {
+        use super::*;
+        // 5 frames at 24 ticks/s are 208.33 ms, written as 208 in a 1000 Hz movie timescale: the end is
+        // still 5 ticks after the edit's start (4.992 rounds up), so the fifth frame is shown
+        assert_eq!(edit_end(1, 208, 24, 1000), Some(6));
+        // 25 frames: 1041.67 ms written as 1042 (rounded up) or 1041 (down) both end 25 ticks on
+        assert_eq!((edit_end(1, 1041, 24, 1000), edit_end(1, 1042, 24, 1000)), (Some(26), Some(26)));
+        // exact lengths and a fine media timescale are unchanged
+        assert_eq!(edit_end(0, 2500, 24, 1000), Some(60));
+        assert_eq!(edit_end(3000, 1000, 30_000, 1000), Some(33_000));
+        // no length (or no movie timescale) is no end: every sample from the start is shown
+        assert_eq!((edit_end(0, 0, 24, 1000), edit_end(0, 5, 24, 0)), (None, None));
+        // hostile numbers saturate instead of overflowing
+        assert_eq!(edit_end(i64::MAX, u64::MAX, u32::MAX, 1), None);
+    }
+
+    #[test]
     fn pixel_aspect_and_display_size() {
         use super::*;
         assert_eq!(reduce_par(4, 3), Some((4, 3)));
@@ -998,6 +1189,16 @@ mod tests {
         assert_eq!(reduce_par(1, 1), None);
         assert_eq!(reduce_par(0, 3), None);
         assert_eq!(reduce_par(100, 1), None);
+        // 8:1 and 1:8 are the widest ratios kept; just past them is dropped (boundary is inclusive)
+        assert_eq!(reduce_par(8, 1), Some((8, 1)));
+        assert_eq!(reduce_par(1, 8), Some((1, 8)));
+        assert_eq!(reduce_par(9, 1), None);
+        assert_eq!(reduce_par(1, 9), None);
+        assert_eq!(reduce_par(16, 2), Some((8, 1)));
+        assert_eq!(reduce_par(17, 2), None);
+        assert_eq!(reduce_par(2, 17), None);
+        // a ratio that does not fit 32 bits is dropped, not wrapped
+        assert_eq!(reduce_par(u64::MAX, u64::MAX - 1), None);
         assert_eq!(display_size(1440, 1080, (4, 3)), (1920, 1080));
         assert_eq!(display_size(720, 480, (10, 11)), (720, 528));
         assert_eq!(display_size(1280, 1080, (3, 2)), (1920, 1080));
@@ -1008,19 +1209,60 @@ mod tests {
 
     use super::*;
 
+    /// Matroska's `DateUTC` is given in this computer's zone like the MP4 movie header's, so clips
+    /// of both containers (and photos) shot at the same moment sort together.
     #[test]
     fn matroska_dates() {
-        assert_eq!(mkv_date(0).as_deref(), Some("2001-01-01T00:00:00Z"));
+        let instant = |s: Option<String>| {
+            let d = chrono::DateTime::parse_from_rfc3339(&s.unwrap()).unwrap();
+            assert_eq!(d.offset(), d.with_timezone(&chrono::Local).offset());
+            d.timestamp()
+        };
+        assert_eq!(instant(mkv_date(0)), 978_307_200);
         // 2024-02-29T12:34:56Z
         let secs = 1_709_210_096i64 - 978_307_200;
-        assert_eq!(mkv_date(secs * 1_000_000_000).as_deref(), Some("2024-02-29T12:34:56Z"));
-        assert!(mkv_date(i64::MAX).is_some_and(|d| d.starts_with("2293-")));
-        assert!(mkv_date(i64::MIN).is_some_and(|d| d.starts_with("1708-")));
+        assert_eq!(instant(mkv_date(secs * 1_000_000_000)), 1_709_210_096);
+        // the same instant as the MP4 header gives for it (mvhd counts from 1904)
+        assert_eq!(mkv_date(secs * 1_000_000_000), local_rfc3339(1_709_210_096));
+        // i64::MAX ns is the year 2293; before 1970 and far past 9999 there is no date
+        assert!(mkv_date(i64::MAX).is_some());
+        assert_eq!(mkv_date(i64::MIN), None);
+        assert_eq!(mkv_date(-978_307_201 * 1_000_000_000), None);
+        assert!(mkv_date(-978_307_200 * 1_000_000_000).is_some());
+    }
+
+    #[test]
+    fn date_tags_beat_the_header_only_when_they_name_a_day() {
+        let header = || Some("2026-05-01T10:20:30+00:00".to_string());
+        let pick = |tags: [Option<&str>; 3]| pick_created(tags, header);
+        let day = Some("2024-04-18T22:15:27-0500");
+        // the first tag that names a day wins, in order
+        assert_eq!(pick([day, Some("2020-01-01"), None]).as_deref(), day);
+        assert_eq!(pick([None, Some("2020-01-01"), day]).as_deref(), Some("2020-01-01"));
+        assert_eq!(pick([Some("2024:04:18 22:15:27"), None, None]).as_deref(), Some("2024:04:18 22:15:27"));
+        // a year-only or malformed tag no longer hides the header's date
+        assert_eq!(pick([Some("2026"), None, None]).as_deref(), Some("2026-05-01T10:20:30+00:00"));
+        assert_eq!(pick([Some("junk"), Some(""), Some("2024-13")]).as_deref(), Some("2026-05-01T10:20:30+00:00"));
+        assert_eq!(pick([Some("2026"), day, None]).as_deref(), day);
+        // boundaries of "names a day": one character short, and a fifth digit in the year
+        assert_eq!(pick([Some("2024-04-1"), None, None]).as_deref(), Some("2026-05-01T10:20:30+00:00"));
+        assert_eq!(pick([Some("2024-04-18"), None, None]).as_deref(), Some("2024-04-18"));
+        assert_eq!(pick([Some("12024-04-18"), None, None]).as_deref(), Some("2026-05-01T10:20:30+00:00"));
+        // no header: a bare year is the last resort, junk is dropped
+        assert_eq!(pick_created([Some("2026"), None, None], || None).as_deref(), Some("2026"));
+        assert_eq!(pick_created([Some("junk"), Some("20260"), None], || None), None);
+        assert_eq!(pick_created([None; 3], || None), None);
+        // the header is not read when a tag names a day
+        assert_eq!(pick_created([day, None, None], unreachable_header).as_deref(), day);
+    }
+
+    fn unreachable_header() -> Option<String> {
+        panic!("the movie header was read although a tag named a day")
     }
 
     #[test]
     fn movie_header_dates_and_hostile_boxes() {
-        let path = std::env::temp_dir().join(format!("lcc-mvhd-{}.mp4", std::process::id()));
+        let path = lcc_testkit::TempFile::new("lcc-mvhd", "clip.mp4");
         let created = |bytes: &[u8]| {
             std::fs::write(&path, bytes).unwrap();
             mvhd_created(&FileSource::open(&path).unwrap(), 0)
@@ -1053,14 +1295,13 @@ mod tests {
         assert_eq!(created(&moov(&[&u32::MAX.to_be_bytes()[..], b"free"].concat())), None);
         assert_eq!(created(&[&u64::MAX.to_be_bytes()[..], &v0].concat()), None);
         assert_eq!(created(b"moov"), None);
-        let _ = std::fs::remove_file(&path);
     }
 
     /// Nikon clips are dated by the camera's own tags, with its zone, before the movie header,
     /// which D750 and D5300 bodies fill with their clock time as if it were UTC.
     #[test]
     fn nikon_tags_date_the_clip_before_the_movie_header() {
-        let path = std::env::temp_dir().join(format!("lcc-nctg-{}.mov", std::process::id()));
+        let path = lcc_testkit::TempFile::new("lcc-nctg", "clip.mov");
         let created = |bytes: &[u8]| {
             std::fs::write(&path, bytes).unwrap();
             header_created(&FileSource::open(&path).unwrap(), 0)
@@ -1106,7 +1347,6 @@ mod tests {
         assert_eq!(mvhd_only(&date[..20]), mvhd_time);
         assert_eq!(mvhd_only(&tag(0x11, 2, u16::MAX, b"2024:04:18 22:15:27\0")), mvhd_time);
         assert_eq!(mvhd_only(&[0; 7]), mvhd_time);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -1126,6 +1366,132 @@ mod tests {
         assert_eq!(t.units(1.0), 30);
         assert_eq!(t.units(f64::NAN), 0);
         assert!((t.seconds(15) - 0.5).abs() < 1e-12);
+    }
+
+    /// The box walker's headers are FilmCraft's: 32- and 64-bit sizes, a size of 0 to the end, a
+    /// `uuid` box's 16-byte type counted in the header (the local copy missed it), and a size
+    /// under the header refused.
+    #[test]
+    fn box_headers_follow_filmcraft() {
+        let path = lcc_testkit::TempFile::new("lcc-boxhdr", "clip.bin");
+        let header = |bytes: &[u8], end: u64| {
+            std::fs::write(&path, bytes).unwrap();
+            box_header(&FileSource::open(&path).unwrap(), 0, end)
+        };
+        assert_eq!(header(&[&24u32.to_be_bytes()[..], b"free", &[0; 16]].concat(), 24), Some((*b"free", 8, 24)));
+        assert_eq!(header(&[&1u32.to_be_bytes()[..], b"moov", &40u64.to_be_bytes()].concat(), 40), Some((*b"moov", 16, 40)));
+        // size 0: to `end`; end before the box is none
+        assert_eq!(header(&[&0u32.to_be_bytes()[..], b"mdat"].concat(), 100), Some((*b"mdat", 8, 100)));
+        assert_eq!(header(&[&0u32.to_be_bytes()[..], b"mdat"].concat(), 0), Some((*b"mdat", 8, 0)));
+        // uuid: 8 + 16 bytes of header
+        assert_eq!(header(&[&40u32.to_be_bytes()[..], b"uuid", &[7; 16]].concat(), 40), Some((*b"uuid", 24, 40)));
+        // a size smaller than the header, and a cut-off header
+        assert_eq!(header(&[&4u32.to_be_bytes()[..], b"free"].concat(), 8), None);
+        assert_eq!(header(&[0, 0, 0], 3), None);
+        assert_eq!(header(&[], 0), None);
+    }
+
+    /// A read failure is an I/O error whatever the container: a truncated or vanished file used to
+    /// be a "malformed video" for Matroska, TS and MXF while MP4 said Io (and consumers branch on it).
+    #[test]
+    fn io_errors_keep_their_variant_in_every_container() {
+        let io = || std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        assert!(matches!(demux_error(filmcraft_isobmff::Error::Io(io())), VideoError::Io(_)));
+        assert!(matches!(mkv_error(filmcraft_matroska::Error::Io(io())), VideoError::Io(_)));
+        assert!(matches!(ts_error(filmcraft_mpegts::Error::Io(io())), VideoError::Io(_)));
+        assert!(matches!(mxf_error(filmcraft_mxf::Error::Io(io())), VideoError::Io(_)));
+        // everything else is a malformed (or, for MXF, unsupported) file
+        assert!(matches!(mkv_error(filmcraft_matroska::Error::Invalid("x".into())), VideoError::Invalid(_)));
+        assert!(matches!(ts_error(filmcraft_mpegts::Error::NotMpeg), VideoError::Invalid(_)));
+        assert!(matches!(ts_error(filmcraft_mpegts::Error::Invalid("x".into())), VideoError::Invalid(_)));
+        assert!(matches!(mxf_error(filmcraft_mxf::Error::Invalid("x".into())), VideoError::Invalid(_)));
+        assert!(matches!(mxf_error(filmcraft_mxf::Error::Unsupported("x".into())), VideoError::Unsupported(_)));
+    }
+
+    /// Access units without a timestamp join their predecessor, but a stream of them cannot become
+    /// one sample the size of the stream.
+    #[test]
+    fn untimed_access_units_group_up_to_a_bound() {
+        // PAFF field pairs and a picture with a trailing untimed one
+        assert_eq!(group_units(&[true, false, true, true, false], true), [0..2, 2..3, 3..5]);
+        // MPEG video: one unit per sample
+        assert_eq!(group_units(&[true, false, false], false), [0..1, 1..2, 2..3]);
+        assert!(group_units(&[], true).is_empty());
+        // a stamped first unit and MAX-1 untimed ones are exactly one sample; one more starts a new one
+        let mut units = vec![true];
+        units.extend(std::iter::repeat_n(false, MAX_SAMPLE_UNITS - 1));
+        assert_eq!(group_units(&units, true).len(), 1);
+        assert_eq!(group_units(&units, true).first().map(|r| r.len()), Some(MAX_SAMPLE_UNITS));
+        units.push(false);
+        assert_eq!(group_units(&units, true), [0..MAX_SAMPLE_UNITS, MAX_SAMPLE_UNITS..MAX_SAMPLE_UNITS + 1]);
+        // a stream with no timestamps at all: bounded samples that tile it
+        let none = vec![false; 10_000];
+        let g = group_units(&none, true);
+        assert!(g.iter().all(|r| !r.is_empty() && r.len() <= MAX_SAMPLE_UNITS));
+        assert_eq!(g.first().map(|r| r.start), Some(0));
+        assert!(g.windows(2).all(|w| w[0].end == w[1].start));
+        assert_eq!(g.last().map(|r| r.end), Some(10_000));
+    }
+
+    /// An MP4 whose video track is HEVC with the given SPS, one dummy sample.
+    fn hevc_mp4(name: &str, sps: Vec<u8>) -> lcc_testkit::TempFile {
+        use filmcraft_isobmff::{Brand, HevcConfig, HevcNalArray, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+        let cfg =
+            HevcConfig { length_size: 4, arrays: vec![HevcNalArray { completeness: true, nal_type: 33, nalus: vec![sps] }], ..Default::default() };
+        let mut mux = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).unwrap();
+        let t = mux.add_track(TrackConfig::new(SampleEntry::hevc(cfg, 64, 64), 30)).unwrap();
+        mux.write_sample(t, WriteSample { data: &[0, 0, 0, 2, 0x26, 0x01], duration: 1, composition_offset: 0, is_sync: true }).unwrap();
+        let path = lcc_testkit::TempFile::new(&format!("lcc-hevc-{name}"), "clip.mp4");
+        std::fs::write(&path, mux.finish().unwrap().into_inner()).unwrap();
+        path
+    }
+
+    /// `decodable` is "FrameReader can decode this clip", for HEVC as it already was for H.264: the
+    /// 10-bit 4:2:2 HEVC of Canon / Sony / Nikon bodies is reported at import, not at the first frame.
+    #[test]
+    fn hevc_422_is_not_decodable_and_420_is() {
+        let ok = hevc_mp4("420", crate::decode::test_hevc_sps(1, 10, false));
+        let clip = open(&ok).unwrap();
+        assert_eq!(clip.info.codec, "hevc");
+        assert!(clip.info.decodable && clip.codec.is_some() && clip.unsupported.is_none());
+        let no = hevc_mp4("422", crate::decode::test_hevc_sps(2, 10, false));
+        let clip = open(&no).unwrap();
+        assert_eq!(clip.info.codec, "hevc");
+        assert!(!clip.info.decodable && clip.codec.is_none());
+        assert!(clip.unsupported.as_deref().is_some_and(|w| w.contains("chroma_format_idc 2")), "{:?}", clip.unsupported);
+        assert!(matches!(crate::native::Reader::open(&no), Err(VideoError::Unsupported(_))));
+    }
+
+    /// Sample entries that carry MPEG-1/2 video (the table is hand-typed: pin it at both ends).
+    #[test]
+    fn mpeg2_fourccs() {
+        for f in [b"mp2v", b"mpg2", b"m2v1", b"mpg1", b"m1v ", b"m1v1", b"mx3n", b"mx5p", b"xdhd", b"xdh2", b"xdv1", b"xd5c", b"hdv1", b"hdv3"] {
+            assert!(is_mpeg2_fourcc(f), "{}", String::from_utf8_lossy(f));
+        }
+        for f in [b"avc1", b"hvc1", b"hev1", b"ap4h", b"apch", b"av01", b"vp09", b"mp4v", b"xdcd", b"hdw1", b"    "] {
+            assert!(!is_mpeg2_fourcc(f), "{}", String::from_utf8_lossy(f));
+        }
+    }
+
+    /// `VideoInfo.hdr` comes from the container's colour description: PQ (16) and HLG (18) only.
+    #[test]
+    fn container_hdr_flag_follows_the_transfer() {
+        let codes = |transfer: u16| Some(Codes { primaries: 9, transfer, matrix: 9, full_range: Some(false) });
+        assert!(hdr_of(1920, 1080, codes(16)));
+        assert!(hdr_of(1920, 1080, codes(18)));
+        for sdr in [1, 6, 13, 14, 15, 2, 0, 17] {
+            assert!(!hdr_of(1920, 1080, codes(sdr)), "transfer {sdr}");
+        }
+        assert!(!hdr_of(1920, 1080, None));
+    }
+
+    #[test]
+    fn a_zero_time_base_is_refused() {
+        assert_eq!(file_time_base(1, 30).unwrap_or_default(), (1, 30));
+        assert_eq!(file_time_base(1_000_000, 1_000_000_000).unwrap_or_default(), (1_000_000, 1_000_000_000));
+        assert!(matches!(file_time_base(0, 30), Err(VideoError::Invalid(_))));
+        assert!(matches!(file_time_base(1, 0), Err(VideoError::Invalid(_))));
+        assert!(matches!(file_time_base(0, 0), Err(VideoError::Invalid(_))));
     }
 
     #[test]

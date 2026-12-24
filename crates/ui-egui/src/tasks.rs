@@ -120,10 +120,34 @@ pub fn spawn_with_handle<T: Send + 'static>(
     work: impl FnOnce(lcc_engine::activity::TaskHandle) -> T + Send + 'static,
     done: impl FnOnce(&mut LccApp, &egui::Context, T) + Send + 'static,
 ) -> Result<(), String> {
+    spawn_handle_with(app, label, (kind, cancel, unit), work, done, None)
+}
+
+/// [`spawn_with_handle`] with what to do when the worker died ([`Died`]): for work whose effects so far must still be
+/// applied (files already moved by a worker that died part way).
+pub fn spawn_with_handle_died<T: Send + 'static>(
+    app: &mut LccApp,
+    label: &str,
+    row: (&'static str, Cancel, lcc_engine::activity::Unit),
+    work: impl FnOnce(lcc_engine::activity::TaskHandle) -> T + Send + 'static,
+    done: impl FnOnce(&mut LccApp, &egui::Context, T) + Send + 'static,
+    died: impl FnOnce(&mut LccApp, &egui::Context, String) + Send + 'static,
+) -> Result<(), String> {
+    spawn_handle_with(app, label, row, work, done, Some(Box::new(died)))
+}
+
+fn spawn_handle_with<T: Send + 'static>(
+    app: &mut LccApp,
+    label: &str,
+    (kind, cancel, unit): (&'static str, Cancel, lcc_engine::activity::Unit),
+    work: impl FnOnce(lcc_engine::activity::TaskHandle) -> T + Send + 'static,
+    done: impl FnOnce(&mut LccApp, &egui::Context, T) + Send + 'static,
+    died: Option<Died>,
+) -> Result<(), String> {
     let guard = app.session.activity.start(kind, label, cancel);
     guard.set_unit(unit);
     let handle = guard.handle();
-    start(app, label, Some(guard), move || work(handle), done, None)
+    start(app, label, Some(guard), move || work(handle), done, died)
 }
 
 /// [`spawn_tracked`] with what to do when the worker died ([`Died`]): for a task whose owner holds a

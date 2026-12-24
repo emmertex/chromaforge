@@ -10,7 +10,7 @@ use std::path::Path;
 use lcc_catalog::{PhotoId, Source};
 use serde_json::{Value, json};
 
-use crate::export::{Conflict, Destination, ExportFormat, ExportOptions, PreparedExport, run_batch};
+use crate::export::{Conflict, Destination, ExportFormat, ExportOptions, NewFileWrite, PreparedExport, run_batch};
 use crate::{EngineError, Result, Session};
 
 pub const COMMAND: &str = "photo.renderToDng";
@@ -20,6 +20,27 @@ pub const MAX_PHOTOS: usize = 500;
 
 fn bad(msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: COMMAND.into(), msg: msg.into() }
+}
+
+/// How a Render to DNG writes its files: as new files, each synced and read back before it is a library photo
+/// ([`crate::export::write_file_new_durable`]): a DNG that is added to the library the moment it is written can't simply
+/// be rendered again after a crash or a power cut, and one that appears at its name during the render is never replaced.
+/// [`RenderDngJob::run`] takes one, never a missing or a plain writer, and there is one way to make one
+/// ([`Self::durable`]): the command and the desktop app's background task both use it.
+#[derive(Clone, Copy)]
+pub struct DngWriter(NewFileWrite);
+
+impl DngWriter {
+    /// The writer of every Render to DNG.
+    pub fn durable() -> Self {
+        Self(crate::export::write_file_new_durable)
+    }
+
+    /// A stand-in writer, for a test that makes a file appear while the render runs.
+    #[cfg(test)]
+    pub(crate) fn with(write: NewFileWrite) -> Self {
+        Self(write)
+    }
 }
 
 /// The renders of one Render to DNG, set up from the session ([`prepare`]).
@@ -34,6 +55,8 @@ pub struct RenderDngJob {
 pub struct Rendered {
     pub original: PhotoId,
     pub result: std::result::Result<String, String>,
+    /// What the render reported without failing (a plug-in filter skipped, a file name cut).
+    pub warnings: Vec<String>,
 }
 
 /// Check `p` (`ids?`, `colorSpace?`, `dir?`) and set up each target photo's render.
@@ -87,26 +110,25 @@ impl RenderDngJob {
         self.items.is_empty()
     }
 
-    /// Render and write each DNG (never over an existing file). `progress(done)` is asked before
-    /// each photo; `false` stops there (cancelled). Returns the outcomes and whether it was cancelled.
-    pub fn run(
-        self,
-        write: &mut dyn FnMut(&str, &[u8]) -> std::result::Result<(), String>,
-        progress: &mut dyn FnMut(usize) -> bool,
-    ) -> (Vec<Rendered>, bool) {
+    /// Render and write each DNG with `writer` ([`DngWriter`]: never over an existing file, also not one that appears
+    /// during the render). `progress(done)` is asked before each photo; `false` stops there (cancelled). Returns the
+    /// outcomes and whether it was cancelled.
+    pub fn run(self, writer: DngWriter, progress: &mut dyn FnMut(usize) -> bool) -> (Vec<Rendered>, bool) {
+        // (every name is written as a new file: this one is only the batch's plain writer, which a Unique run never asks)
+        let mut replace = |path: &str, _: &[u8]| Err(format!("{path}: a rendered DNG is only written as a new file"));
         let mut out = Vec::with_capacity(self.items.len());
         for (i, (original, dir, item)) in self.items.into_iter().enumerate() {
             if !progress(i) {
                 return (out, true);
             }
-            // (`write` is the host's; Unique's check-then-write window remains here, see FX-143)
-            let to = Destination { dir, exact: None, write_new: None, ..Default::default() };
-            let files = run_batch(vec![item], &self.opts, &to, write, &|path| Path::new(path).exists(), true, &mut |_, _| true);
+            let to = Destination { dir, exact: None, write_new: Some(writer.0), ..Default::default() };
+            let files = run_batch(vec![item], &self.opts, &to, &mut replace, &|path| Path::new(path).exists(), true, &mut |_, _| true);
+            let warnings = crate::export_warnings::warnings_of_all(files.iter().flatten());
             let result = files.and_then(|files| {
                 let f = files.first().ok_or("nothing was written")?;
                 written_dng(f)
             });
-            out.push(Rendered { original, result });
+            out.push(Rendered { original, result, warnings });
         }
         (out, false)
     }
@@ -122,13 +144,15 @@ pub(crate) fn written_dng(f: &Value) -> std::result::Result<String, String> {
 }
 
 /// Add each written DNG to the library stacked (expanded) on top of its original and select them →
-/// `{copies: [{path, id, original}], failed: [{id, error}], cancelled}`. A single photo that failed
+/// `{copies: [{path, id, original}], failed: [{id, error}], warnings: [text], cancelled}`. A single photo that failed
 /// is an error.
 pub fn finish(s: &mut Session, done: Vec<Rendered>, cancelled: bool) -> Result<Value> {
     let single = done.len() == 1 && !cancelled;
     let mut copies = Vec::new();
     let mut failed = Vec::new();
+    let mut warnings = Vec::new();
     for r in done {
+        warnings.extend(r.warnings);
         let added = r.result.and_then(|path| {
             let imported = s.execute("library.import", &json!({"paths": [path]})).map_err(|e| e.to_string())?;
             let new = imported["imported"].get(0).and_then(Value::as_u64).ok_or("the DNG could not be added")?;
@@ -145,5 +169,5 @@ pub fn finish(s: &mut Session, done: Vec<Rendered>, cancelled: bool) -> Result<V
     if !new.is_empty() {
         s.selection = crate::Selection { active: new.first().copied(), ids: new };
     }
-    Ok(json!({"copies": copies, "failed": failed, "cancelled": cancelled}))
+    Ok(crate::export_warnings::with_warnings(json!({"copies": copies, "failed": failed, "cancelled": cancelled}), &warnings))
 }

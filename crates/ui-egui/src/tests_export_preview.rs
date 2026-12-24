@@ -453,3 +453,18 @@ fn export_preview_shrinks_the_export_faithfully() {
         }
     }
 }
+
+/// A preset or command that chose PackBits shows as the chosen compression in the dialog (none was chosen).
+#[test]
+fn the_tiff_compression_choices_include_packbits() {
+    let mut h = demo([1400.0, 1600.0]);
+    open_export(&mut h);
+    set_opts(&mut h, |o, _, _| {
+        o.format = ExportFormat::Tiff;
+        o.tiff_compression = lcc_engine::export::TiffCompression::PackBits;
+    });
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(widget(&mut h, "button:exportTiffCompression-3").is_some(), "a fourth choice");
+}

@@ -90,7 +90,7 @@ impl Group {
             Group::Tone => &[("levels", "Levels"), ("toneEq", "Tone Equalizer"), ("curve", "Tone Curve")],
             Group::Detail => &[("detail", "Detail"), ("retouch", "Retouch")],
             Group::Optics => &[("optics", "Lens Corrections"), ("geometry", "Transform")],
-            Group::Effects => &[("effects", "Effects"), ("plugins", "Plug-in Filters")],
+            Group::Effects => &[("effects", "Effects"), (lcc_develop::PLUGIN_FILTERS_SECTION, "Plug-in Filters")],
             _ => &[],
         }
     }
@@ -188,15 +188,15 @@ fn develop_value(spec: &ControlSpec, v: f64) -> (&'static str, f64) {
 pub(crate) fn value_of(app: &LccApp, spec: &ControlSpec) -> Option<f64> {
     let id = app.session.active()?;
     let d = app.session.develop_of(id).unwrap_or_default();
-    match spec.id {
-        "wb.tempRel" => return Some(edit::k_to_rel(d.wb.temp)),
-        "wb.tintRel" => return Some(d.wb.tint.clamp(-100.0, 100.0)),
-        _ => {}
-    }
     if spec.id.starts_with("wb.") {
-        let info = app.session.source_info(id);
-        let (temp, tint) = lcc_engine::pipeline::local::effective_wb(&info, &d);
-        return Some(if spec.id == "wb.temp" { temp } else { tint });
+        // (the panel's own reading of the white balance: As Shot on a relative-WB raw is 0 / 0, a Kelvin raw its effective white)
+        let (temp, tint) = edit::displayed_wb(app, id, &d);
+        return Some(match spec.id {
+            "wb.tempRel" => edit::k_to_rel(temp),
+            "wb.tintRel" => tint.clamp(-100.0, 100.0),
+            "wb.temp" => temp,
+            _ => tint,
+        });
     }
     Some(controls::get(&d, spec.id).unwrap_or(spec.default))
 }
@@ -446,14 +446,14 @@ pub(crate) fn card(app: &mut LccApp, ui: &egui::Ui, area: Rect, dock: Rect) {
                 ui.set_width(max_w - 24.0);
                 if let (Some(key), Some(photo)) = (&more, photo) {
                     if *key == "grading" && app.ui.settings.grading_mode == crate::state::GradingMode::Witchcraft {
-                        edit::show_section(app, ui, photo, "primaries");
+                        edit::section_body(app, ui, photo, "primaries");
                         ui.add_space(10.0);
 
                         if !crate::is_bw(&app.session.develop_of(photo).unwrap_or_default()) {
-                            edit::show_section(app, ui, photo, "hsl");
+                            edit::section_body(app, ui, photo, "hsl");
                         }
                     } else {
-                        edit::show_section(app, ui, photo, key);
+                        edit::section_body(app, ui, photo, key);
                     }
                 } else if sliders {
                     let all = specs(app, g);
@@ -505,7 +505,7 @@ fn pill(app: &mut LccApp, ui: &mut egui::Ui, spec: &'static ControlSpec) {
     if out.more {
         app.ui.modern.more = section.map(str::to_string);
     }
-    edit::apply_slider_out(app, spec, out, |app, v| {
+    edit::apply_slider_out_in(app, ui.ctx(), spec, out, |app, v| {
         let (control, value) = develop_value(spec, v);
         app.run("develop.set", json!({"control": control, "value": value}))
     });

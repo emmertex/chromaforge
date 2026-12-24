@@ -1,6 +1,6 @@
 # Status
 
-> **Last updated:** 2026-12-11 · **Change:** optional TensorRT runtime: Settings ▸ Performance selects/probes an externally installed TensorRT-enabled ONNX Runtime without bundling it; face-recognition ONNX models can opt into cached TensorRT with a checked Rust/wgpu fallback, TFLite detection/FaceMesh unchanged (#2031); `DeepImage::to_rgba8` parallelization; Settings ▸ External Editing (#1315); GPL-only core policy; checklist 91.9% of 637 rows (`cargo xtask parity`); `cargo xtask bench` baseline (4.4); 100k-grid wheel-scroll (4.8); draft NR drag (4.5); CPU-only stages (4.6)
+> **Last updated:** 2026-12-16 · **Change:** external ONNX Runtime library: a chosen library or bundle folder is saved even when ONNX Runtime is already loaded, the app says when it must be started again, the saved path and the library in use are told apart, and the runtime is no longer loaded before an AI feature needs it (#2330) · 2026-12-11: optional TensorRT runtime: Settings ▸ Performance selects/probes an externally installed TensorRT-enabled ONNX Runtime without bundling it; face-recognition ONNX models can opt into cached TensorRT with a checked Rust/wgpu fallback, TFLite detection/FaceMesh unchanged (#2031); `DeepImage::to_rgba8` parallelization; Settings ▸ External Editing (#1315); GPL-only core policy; checklist 91.9% of 637 rows (`cargo xtask parity`); `cargo xtask bench` baseline (4.4); 100k-grid wheel-scroll (4.8); draft NR drag (4.5); CPU-only stages (4.6)
 
 Detailed phased plan: gitignored `plan/completion-plan-2026-11-21.md`.
 
@@ -12,7 +12,7 @@ Detailed phased plan: gitignored `plan/completion-plan-2026-11-21.md`.
 - **Phase 2:** Never-crash hardening (fuzz, checked indexing, caps, SIL) — landed (#1328, #1331, #1334, #1337, #1339, #1340); model-reference job in progress
 - **Phase 3 (current):** Camera colour, CR3 variants, lens data, per-model verification ([gaps.md](gaps.md): gap 1 B colour calibration, gap 2 CR3 variants, gap 10 B per-model verification)
 
-Checklist breadth: **91.9%** of 637 in-scope rows (P0 98.0%, P1 95.6%, P2 84.1%). Estimated overall readiness: ~60% ([target-app-parity.md](target-app-parity.md)).
+Checklist breadth: **91.7%** of 643 in-scope rows (P0 98.0%, P1 95.6%, P2 83.9%). Estimated overall readiness: ~60% ([target-app-parity.md](target-app-parity.md)).
 
 ## Blockers & Policy
 

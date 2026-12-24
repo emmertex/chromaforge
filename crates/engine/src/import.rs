@@ -47,12 +47,16 @@ pub const EXTENSIONS: &[&str] = &[
     "heic", "heif", "avif", // a HEIC without the `heif` feature is reported as failed
     "iiq", "crw", "mrw", "x3f", "kdc", "mos", "erf", "3fr", "fff", "mef", "gpr",
     // FITS, the format of astrophotography cameras and software (issue #1604)
-    "fits", "fit", "fts", // video clips (MediaKind::Video; see VIDEO_EXTENSIONS)
-    "mp4", "m4v", "mov", "mkv", "webm", "mts", "m2ts", "3gp", "mxf",
+    "fits", "fit", "fts", // video clips (MediaKind::Video; the same list as VIDEO_EXTENSIONS, pinned by a test)
+    "mp4", "m4v", "mov", "mkv", "webm", "mts", "m2ts", "3gp", "mxf", "mpg", "mpeg", "vob", "m2v",
 ];
 
-/// Video clip extensions (lower case): imported as [`MediaKind::Video`].
-pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "mts", "m2ts", "3gp", "mxf"];
+/// Video clip extensions (lower case): imported as [`MediaKind::Video`]. The one list of what is a video by
+/// name: file import, dropped bytes and a Lightroom catalog's videos ([`crate::lightroom_catalog`]) all ask it.
+/// It names containers `lcc-video` opens (which sniffs the content, not the extension, so the list is only the
+/// front door): MP4/MOV family, Matroska, MPEG-TS (`.mts`/`.m2ts`; not `.ts`, which is TypeScript's), MPEG program
+/// streams and MXF. AVI and WMV are not here: nothing opens them, so they are not offered.
+pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "mts", "m2ts", "3gp", "mxf", "mpg", "mpeg", "vob", "m2v"];
 
 /// Whether a file name's extension is a video clip's.
 pub fn is_video_name(name: &str) -> bool {
@@ -2209,9 +2213,13 @@ impl ImportJob {
     }
 
     /// The number the next file would get for `{seq}`: one above the highest assigned so far.
-    /// `None` while none has been assigned (no rename template, an import that adds in place, or only
-    /// duplicates so far) and once the last representable number is used.
+    /// `None` while none has been assigned (no rename template or one without `{seq}`, an import that
+    /// adds in place, or only duplicates so far) and once the last representable number is used.
     pub(crate) fn rename_next(&self) -> Option<usize> {
+        // (every renamed file counts `seq` up, but only a template with `{seq}` writes it)
+        if !self.opts.rename.as_deref().is_some_and(crate::rename::uses_seq) {
+            return None;
+        }
         self.seq.filter(|n| *n > self.opts.rename_start.max(1))
     }
 
@@ -3894,6 +3902,7 @@ impl Session {
             latest: None,
             kept: None,
             placement: None,
+            larger_face_keys: Vec::new(),
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),
@@ -3991,6 +4000,26 @@ mod prepared_tests {
         let unique: std::collections::HashSet<_> = calibration.iter().collect();
         assert_eq!(calibration.len(), unique.len(), "a duplicate extension would be walked twice");
         assert!(!calibration.contains(&"dng"), "a DNG carries its own matrices and is not fitted to its preview");
+    }
+
+    /// The list of video extensions is the one source of what a video is by name: the import's list
+    /// carries every entry (the folder scan and pickers read that one), each is lower case and listed
+    /// once, and a name is a video exactly when its extension is listed (AVI and WMV, which nothing
+    /// opens, and TypeScript's `.ts` are not).
+    #[test]
+    fn video_extensions_are_import_extensions() {
+        for ext in VIDEO_EXTENSIONS {
+            assert!(EXTENSIONS.contains(ext), "{ext} is not an import extension");
+            assert_eq!(*ext, ext.to_lowercase(), "{ext} must be lower case");
+            assert!(is_video_name(&format!("clip.{ext}")) && is_video_name(&format!("CLIP.{}", ext.to_uppercase())), "{ext}");
+            assert!(is_supported(Path::new(&format!("clip.{ext}"))), "{ext}");
+        }
+        let unique: std::collections::HashSet<_> = VIDEO_EXTENSIONS.iter().collect();
+        assert_eq!(VIDEO_EXTENSIONS.len(), unique.len());
+        for ext in ["avi", "wmv", "ts", "jpg"] {
+            assert!(!is_video_name(&format!("clip.{ext}")), "{ext}");
+        }
+        assert!(!is_video_name("mp4"), "a name without an extension");
     }
 
     /// Nikon's merged pixel-shift NEFX is a raw the app decodes, whatever case its extension is in.

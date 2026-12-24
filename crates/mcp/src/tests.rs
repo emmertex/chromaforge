@@ -236,7 +236,7 @@ fn export_tool_forwards_its_advertised_options() {
 fn export_tool_forwards_jpeg_xl_options() {
     for (lossless, effort, progressive) in [(true, "fast", true), (false, "normal", false)] {
         for id in [None, Some(17)] {
-            let params = json!({"path": "out.jxl", "format": "jxl", "jxlLossless": lossless, "jxlEffort": effort, "jxlProgressive": progressive});
+            let params = json!({"path": "out.jxl", "format": "jxl", "jxlLossless": lossless, "jxlEffort": effort, "jxlProgressive": progressive, "longEdge": 0});
             let mut args = params.clone();
             if let Some(id) = id {
                 args["id"] = json!(id);
@@ -258,7 +258,7 @@ fn export_tool_forwards_jpeg_xl_options() {
 /// `metadata: "custom"`.
 #[test]
 fn export_tool_forwards_a_custom_metadata_selection() {
-    let params = json!({"path": "out.jpg", "metadata": "custom", "metadataFields": ["copyright", "gps"]});
+    let params = json!({"path": "out.jpg", "metadata": "custom", "metadataFields": ["copyright", "gps"], "longEdge": 0});
     let mut b = Recorder(vec![]);
     let result = call_tool(&mut b, "export", &params);
     assert!(!result.is_error, "{result:?}");
@@ -525,6 +525,12 @@ fn core_tools_have_hints_and_reject_unknown_keys() {
         let export = tools.iter().find(|t| t["name"] == "export").unwrap();
         for key in lcc_engine::export::OPTION_PARAMS.iter().chain(lcc_engine::export::TARGET_PARAMS) {
             assert!(export["inputSchema"]["properties"].get(*key).is_some(), "missing export argument {key}");
+        }
+        // the formats offered are the engine's list, spelled as it parses and writes them
+        let offered: Vec<&str> = export["inputSchema"]["properties"]["format"]["enum"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(offered, lcc_engine::export::ExportFormat::NAMES);
+        for name in &offered {
+            assert!(lcc_engine::export::ExportFormat::parse(name).is_some_and(|f| f.name() == *name), "{name}");
         }
         let before = rpc(&mut s, 2, "resources/read", json!({"uri":"lcc://library"}));
         let image = rpc(&mut s, 2, "tools/call", json!({"name":"render_preview","arguments":{"max_side":64}}));
@@ -956,4 +962,141 @@ fn a_typed_error_reaches_the_tool_result() {
     assert_eq!(r["results"][0]["errorKind"], "cancelled");
     assert!(r["results"][0].get("errorData").is_none(), "{r}");
     assert!(r["results"][1].get("errorKind").is_none(), "{r}");
+}
+
+/// The `export` tool, its advertised schema and the engine agree on the keys, each read on its own: the keys the schema
+/// advertises, the keys the tool is seen to hand `app.export` when given all of them, and the keys the engine reads
+/// (`from_params` refusing the rest as unknown parameters). A key in one and not another fails: the schema offering what
+/// the tool drops (WebP lossless, the video options and the EXR primaries were dropped on the way, finding #016), the
+/// tool forwarding what the schema doesn't offer, an advertised key the engine would refuse, an engine key no caller
+/// of the tool can reach. (The expected sets were once built from the lists the tool forwards, so they held whatever
+/// those held.)
+#[test]
+fn the_export_tool_its_schema_and_the_engine_read_the_same_keys() {
+    let defs = crate::helper_tools(true);
+    let tool = defs.iter().find(|t| t["name"] == "export").expect("an export tool");
+    let schema = tool["inputSchema"]["properties"].as_object().expect("properties");
+    let advertised: std::collections::BTreeSet<&str> = schema.keys().map(String::as_str).collect();
+    // a value of the kind each key's own schema entry says it takes
+    let sample = |k: &str| -> Value {
+        let p = &schema[k];
+        if let Some(first) = p["enum"].get(0) {
+            return first.clone();
+        }
+        match p["type"].as_str() {
+            Some("integer") => json!(1),
+            Some("number") => json!(1.5),
+            Some("boolean") => json!(true),
+            Some("array") => json!([]),
+            Some("object") => json!({}),
+            _ => json!(format!("value of {k}")),
+        }
+    };
+    // what the tool hands `app.export` when it is given every advertised key (`id` is the photo it makes active)
+    let args: serde_json::Map<String, Value> = advertised.iter().map(|k| (k.to_string(), sample(k))).collect();
+    let mut b = Recorder(vec![]);
+    let r = call_tool(&mut b, "export", &Value::Object(args.clone()));
+    assert!(!r.is_error, "{r:?}");
+    let sent = b.0.iter().find(|(_, p)| p["command"] == "app.export").expect("exported").1["params"].as_object().expect("params").clone();
+    let forwarded: std::collections::BTreeSet<&str> = sent.keys().map(String::as_str).chain(["id"]).collect();
+    assert_eq!(forwarded, advertised, "the keys the tool hands on are the keys its schema offers (`id` goes to library.select)");
+    for (k, v) in &sent {
+        assert_eq!(v, &args[k], "{k} reaches app.export as it was given");
+    }
+    // what the engine reads: a key it does not know is refused by name as an unknown parameter
+    let engine_reads = |k: &str| {
+        // (only whether the key is refused as unknown is looked at, so the value need not be a good one)
+        let refused = lcc_engine::export::ExportOptions::from_params(&json!({ k: 1 })).err().map(|e| e.to_string());
+        !refused.is_some_and(|e| e.contains("unknown parameter"))
+    };
+    for k in advertised.iter().filter(|k| **k != "id") {
+        assert!(engine_reads(k), "the schema offers `{k}`, which the engine refuses as an unknown parameter");
+    }
+    assert!(!engine_reads("noSuchExportKey"), "the probe tells a key the engine does not read");
+    // every key the engine reads is offered by the tool, but the ones that only make sense inside the app
+    let engine_keys: std::collections::BTreeSet<&str> =
+        lcc_engine::export::OPTION_PARAMS.iter().chain(lcc_engine::export::TARGET_PARAMS).copied().collect();
+    let not_offered: Vec<&str> = engine_keys.difference(&advertised).copied().collect();
+    assert_eq!(not_offered, Vec::<&str>::new(), "the engine reads these, the tool does not offer them");
+    let unread: Vec<&str> = advertised.iter().copied().filter(|k| !engine_keys.contains(k)).collect();
+    assert_eq!(unread, Vec::<&str>::new(), "the tool offers these, the engine's lists do not hold them");
+}
+
+/// The documented size (long edge 3000) is in what the `export` tool sends, so a running app writes it too; a size of
+/// the call's or the preset's own is kept.
+#[test]
+fn the_export_tool_applies_its_default_size_on_every_backend() {
+    struct Presets(Vec<Value>);
+    impl Backend for Presets {
+        fn call(&mut self, _: &str, params: Value) -> Result<Value, String> {
+            match params["command"].as_str() {
+                Some("export.presets") => Ok(json!([{"name": "Sized", "params": {"longEdge": 0}}, {"name": "Unsized", "params": {"format": "png"}},
+                    {"name": "Raw", "params": {"format": "dng"}}])),
+                _ => {
+                    self.0.push(params["params"].clone());
+                    Ok(json!({}))
+                }
+            }
+        }
+        fn has_ui(&self) -> bool {
+            true
+        }
+        fn describe(&self) -> String {
+            "presets".into()
+        }
+    }
+    let sent = |args: Value| {
+        let mut b = Presets(vec![]);
+        let r = call_tool(&mut b, "export", &args);
+        assert!(!r.is_error, "{r:?}");
+        b.0.pop().expect("exported")
+    };
+    assert_eq!(sent(json!({"path": "a.png"}))["longEdge"], 3000);
+    assert_eq!(sent(json!({"path": "a.png", "longEdge": null}))["longEdge"], 3000);
+    assert_eq!(sent(json!({"path": "a.png", "longEdge": 0}))["longEdge"], 0);
+    for size in ["shortEdge", "width", "height", "megapixels", "percent", "resize"] {
+        let p = sent(json!({"path": "a.png", size: 5}));
+        assert!(p.get("longEdge").is_none(), "{size}: {p}");
+    }
+    assert!(sent(json!({"dir": "d", "preset": "sized"})).get("longEdge").is_none());
+    assert_eq!(sent(json!({"dir": "d", "preset": "Unsized"}))["longEdge"], 3000);
+    assert!(sent(json!({"dir": "d", "preset": "Nowhere"})).get("longEdge").is_none());
+    // a copy of the original, or a DNG, is not resized unless a size is asked for
+    for args in [
+        json!({"dir": "d", "format": "original"}),
+        json!({"dir": "d", "format": "dng"}),
+        json!({"path": "a.DNG"}),
+        json!({"dir": "d", "preset": "Raw"}),
+    ] {
+        assert!(sent(args.clone()).get("longEdge").is_none(), "{args}");
+    }
+    assert_eq!(sent(json!({"dir": "d", "preset": "Raw", "format": "jpeg"}))["longEdge"], 3000, "the call's format wins");
+    assert_eq!(sent(json!({"path": "a.dng", "format": "png"}))["longEdge"], 3000);
+    // a movie's path is a clip's: its size is the movie's, set under Video
+    for path in ["a.mp4", "a.MOV"] {
+        assert!(sent(json!({"path": path})).get("longEdge").is_none(), "{path}");
+    }
+}
+
+/// A window-less backend applies the default size itself (it knows which photos are clips), so the tool sends it none:
+/// a `longEdge` of the tool's would be a size the call named, and a clip would say it was written without it.
+#[test]
+fn the_export_tool_leaves_the_default_size_to_a_backend_with_no_window() {
+    struct NoWindow(Recorder);
+    impl Backend for NoWindow {
+        fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+            self.0.call(method, params)
+        }
+        fn has_ui(&self) -> bool {
+            false
+        }
+        fn describe(&self) -> String {
+            "no window".into()
+        }
+    }
+    let mut b = NoWindow(Recorder(vec![]));
+    let r = call_tool(&mut b, "export", &json!({"path": "a.png"}));
+    assert!(!r.is_error, "{r:?}");
+    let sent = &b.0.0.iter().find(|(_, p)| p["command"] == "app.export").expect("exported").1["params"];
+    assert!(sent.get("longEdge").is_none(), "{sent}");
 }

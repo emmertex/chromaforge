@@ -73,6 +73,7 @@ pub(crate) const ORIGINAL_TIP: &str = "Not available for Original files: they ar
 /// The panel's note when a custom choice is kept while Original files are chosen.
 pub(crate) const ORIGINAL_NOTE: &str = "Original files are copied unchanged, with all their metadata, so a custom selection can't apply. Choose another format to export your selection.";
 const KEYWORD_PLACES: &str = "Keywords can contain place names.";
+const EXR_CREATOR: &str = "OpenEXR holds the creator only for a photo with no copyright notice.";
 const DNG_CAMERA: &str = "A DNG of the raw data always names the camera model: the DNG specification requires it.";
 const DNG_NO_EDITS: &str = "Without Develop settings, other apps open the DNG without your edits.";
 const DNG_EDITS: &str = "Develop settings (DNG only): your edits, so the DNG opens edited elsewhere. They can include mask names, a generative-fill prompt, profile and lens names, and for a flat-field correction the reference shot's camera, serial number and file name.";
@@ -240,6 +241,10 @@ fn unknown_note(f: &MetadataFields) -> Option<String> {
 /// The window's notes for a file of `format` with `f` ticked, in order.
 pub(crate) fn notes(format: F, f: &MetadataFields) -> Vec<String> {
     let mut out: Vec<String> = cant_hold(format, f).into_iter().collect();
+    // OpenEXR's one `owner` attribute: the creator is in it only when no copyright notice is
+    if format == F::Exr && f.has(G::Creator) && f.has(G::Copyright) {
+        out.push(tr(EXR_CREATOR).to_string());
+    }
     if f.has(G::Keywords) && !f.has(G::PlaceNames) {
         out.push(tr(KEYWORD_PLACES).to_string());
     }
@@ -265,6 +270,9 @@ pub(crate) fn notes(format: F, f: &MetadataFields) -> Vec<String> {
 fn widest_notes(format: F, f: &MetadataFields) -> Vec<String> {
     let every = MetadataFields { groups: G::ALL.iter().map(|(g, _)| *g).collect(), unknown: Vec::new() };
     let mut out: Vec<String> = cant_hold(format, &every).into_iter().collect();
+    if format == F::Exr {
+        out.push(tr(EXR_CREATOR).to_string());
+    }
     out.push(tr(KEYWORD_PLACES).to_string());
     if format == F::Dng {
         out.push(tr(DNG_CAMERA).to_string());

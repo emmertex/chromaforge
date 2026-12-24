@@ -189,7 +189,13 @@ fn connect(s: &mut Session, p: &Value) -> Result<Value> {
         s.remote.connecting = true;
         s.remote.connected = None;
         let tx = s.remote.sender();
+        let row = s.activity.start(
+            "immich",
+            "Connecting to Immich",
+            crate::activity::Cancel::Drop("a probe: nothing is stored until its answer is applied"),
+        );
         std::thread::spawn(move || {
+            let _row = row;
             let opts = lcc_immich::ServerOptions { pinned: pinned.clone(), ..lcc_immich::ServerOptions::default() };
             let key = Secret::new(key);
             let r = lcc_immich::Client::new(&url, key.clone(), &opts)
@@ -270,7 +276,13 @@ fn status(s: &mut Session, p: &Value) -> Result<Value> {
                         s.remote.checking.insert(a.id.clone());
                         let tx = s.remote.sender();
                         let account = a.id.clone();
+                        let row = s.activity.start(
+                            "immich",
+                            "Checking the Immich server",
+                            crate::activity::Cancel::Drop("a status read that changes nothing"),
+                        );
                         std::thread::spawn(move || {
+                            let _row = row;
                             let _ = tx.send(Msg::Checked { account, result: c.status() });
                         });
                     }

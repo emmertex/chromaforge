@@ -7,6 +7,24 @@ fn temp(tag: &str) -> PathBuf {
     dir
 }
 
+/// A file the recorder is asked to read that is not a plain file (a FIFO would block an open with no writer, a device never
+/// ends) is "unreadable", and one over the cap is "too large", whatever length it reports.
+#[cfg(unix)]
+#[test]
+fn a_recorder_file_that_is_not_a_plain_file_is_unreadable_not_waited_for() {
+    let dir = temp("readcap");
+    let fifo = dir.join("pipe");
+    if std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
+        assert_eq!(read_capped(&fifo).unwrap_err(), "unreadable");
+    }
+    assert_eq!(read_capped(Path::new("/dev/zero")).unwrap_err(), "unreadable");
+    let big = dir.join("big");
+    std::fs::write(&big, vec![0u8; usize::try_from(MAX_FILE_BYTES).unwrap() + 1]).unwrap();
+    assert_eq!(read_capped(&big).unwrap_err(), "too large");
+    std::fs::write(&big, b"ok").unwrap();
+    assert_eq!(read_capped(&big).unwrap(), b"ok");
+}
+
 fn top<'a>(d: &'a Diag, op: &'static str) -> Span<'a> {
     d.span(Subsystem::Commit, op, Class::Top, &[])
 }

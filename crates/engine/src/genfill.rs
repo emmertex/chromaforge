@@ -86,21 +86,22 @@ impl PatchCache {
     }
 }
 
+/// Most bytes a generation's record may have.
+const MAX_RECORD_BYTES: u64 = 16 * 1024 * 1024;
+/// Most bytes the consent file may have.
+const MAX_CONSENT_BYTES: u64 = 64 * 1024;
+
 /// Read a generation's record (`None`: missing or unreadable).
 pub fn read_record(path: &Path) -> Option<Record> {
-    if std::fs::metadata(path).ok()?.len() > 16 * 1024 * 1024 {
-        return None;
-    }
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    serde_json::from_slice(&lcc_readcap::read(path, MAX_RECORD_BYTES).ok()?).ok()
 }
 
 /// Read a patch file (size-capped; a damaged file is an error).
 pub fn read_patch(path: &Path) -> Result<PatchLayer, String> {
-    let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if len > MAX_FILE {
-        return Err("patch file too large".into());
-    }
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = lcc_readcap::read(path, MAX_FILE).map_err(|e| match e {
+        lcc_readcap::ReadError::TooLarge(_) => "patch file too large".to_string(),
+        e => e.to_string(),
+    })?;
     PatchLayer::from_bytes(&bytes).map_err(|e| e.to_string())
 }
 
@@ -272,10 +273,15 @@ pub struct GenfillState {
     pub resume: Option<Resume>,
 }
 
+/// The consent kept in `p` of at most `max` bytes (a FIFO or a device in its place is not opened): `None` when it can't be used.
+fn read_consent(p: &Path, max: u64) -> Option<ConsentFile> {
+    serde_json::from_slice(&lcc_readcap::read(p, max).ok()?).ok()
+}
+
 impl GenfillState {
     fn consent_file(&self) -> ConsentFile {
         let Some(p) = &self.consent_path else { return ConsentFile { accepted: self.consent_mem.clone() } };
-        std::fs::read(p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        read_consent(p, MAX_CONSENT_BYTES).unwrap_or_default()
     }
 
     /// Whether the user accepted the service terms or explicitly enabled local generation.
@@ -1232,9 +1238,12 @@ impl crate::Session {
     /// The generations in photo `id`'s folder, newest first: each one's record, and the spot that keeps it.
     pub fn genfill_results(&self, id: PhotoId) -> Vec<Found> {
         let dir = self.genfill_dir(id);
-        let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
+        let Ok(listing) = lcc_readcap::list_dir_capped(&dir, MAX_LISTED * 8) else { return Vec::new() };
+        if listing.truncated {
+            log::warn!("generative fill: {} holds more than {} entries; the rest are not listed", dir.display(), MAX_LISTED * 8);
+        }
         let mut found: BTreeMap<String, Found> = BTreeMap::new();
-        for e in entries.flatten().take(MAX_LISTED * 8) {
+        for e in listing.entries {
             let name = e.file_name().to_string_lossy().to_string();
             let Some((which, variant)) = name.strip_suffix(".lcpatch").and_then(|s| s.split_once('-')) else { continue };
             let (Some(v), true) = (variant.parse::<u32>().ok(), GenFill::valid_id(which)) else { continue };
@@ -1516,5 +1525,53 @@ mod migrate_tests {
         assert!(std::fs::read_to_string(new.join("genfill-keys.json")).unwrap().contains("old-key"));
         assert!(old.join("genfill-keys.json").exists());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_fifo_for_a_record_or_a_patch_is_not_opened() {
+        let dir = lcc_testkit::TempDir::new("lc-genfill-fifo");
+        let (record, patch) = (dir.join("r.json"), dir.join("p.lcpatch"));
+        if !lcc_testkit::make_fifo(&record) || !lcc_testkit::make_fifo(&patch) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let got = lcc_testkit::within(10, move || (read_record(&record).is_none(), read_patch(&patch).is_err())).expect("a FIFO must not be opened");
+        assert_eq!(got, (true, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_or_patch_past_the_size_limit_is_refused_without_being_read() {
+        let dir = lcc_testkit::TempDir::new("lc-genfill-record-size");
+        let file = dir.join("r.json");
+        // (sparse files past the limits: refused for their size before any byte of them is read)
+        let f = std::fs::File::create(&file).unwrap();
+        f.set_len(MAX_RECORD_BYTES + 1).unwrap();
+        drop(f);
+        assert!(read_record(&file).is_none());
+        let patch = dir.join("p.lcpatch");
+        let f = std::fs::File::create(&patch).unwrap();
+        f.set_len(MAX_FILE + 1).unwrap();
+        drop(f);
+        assert_eq!(read_patch(&patch).unwrap_err(), "patch file too large");
+    }
+
+    #[test]
+    fn the_consent_file_is_read_at_its_limit_and_not_past_it_and_a_fifo_is_not_opened() {
+        let dir = lcc_testkit::TempDir::new("lc-genfill-consent");
+        let file = dir.join("genfill-consent.json");
+        for (len, read) in [(19, true), (20, true), (21, false)] {
+            let mut text = String::from("{\"accepted\":{}}");
+            text.push_str(&" ".repeat(len - text.len()));
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(read_consent(&file, 20).is_some(), read, "{len} bytes under a limit of 20");
+        }
+        assert_eq!(MAX_CONSENT_BYTES, 64 * 1024, "the limit the app reads it with");
+        std::fs::remove_file(&file).unwrap();
+        if !lcc_testkit::make_fifo(&file) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        assert!(lcc_testkit::within(10, move || read_consent(&file, 100).is_none()).expect("a FIFO must not be opened"));
     }
 }

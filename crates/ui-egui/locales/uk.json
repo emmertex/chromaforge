@@ -2915,5 +2915,6 @@
   "Other platform": "інша платформа",
   "TensorRT downloads": "Завантаження TensorRT",
   "TensorRT compatibility matrix": "Матриця сумісності TensorRT",
-  "Configure ONNX Runtime Library": "Налаштувати бібліотеку ONNX Runtime"
+  "Configure ONNX Runtime Library": "Налаштувати бібліотеку ONNX Runtime",
+  "Include": "Включити"
 }

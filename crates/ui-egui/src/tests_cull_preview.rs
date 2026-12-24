@@ -11,7 +11,7 @@ use std::time::Duration;
 use lcc_catalog::PhotoId;
 use serde_json::json;
 
-use crate::headless::Headless;
+use crate::headless::{Headless, RenderGate};
 use crate::state::ViewMode;
 use crate::{LccApp, Services};
 
@@ -104,6 +104,52 @@ fn a_far_jump_shows_a_cached_tiny_preview_in_the_first_frame() {
     h.settle(T);
     assert!(h.app.renderer.thumb(last).is_some(), "the thumbnail follows");
     assert_eq!(h.app.thumb_first.summary().empty_now, 0);
+}
+
+/// The filmstrip's cells show their tiny copies too. With the grid at the far end and the strip still at the first
+/// photos (so the strip gets nothing from the grid's cells), the thumbnails let go and none coming back (every render
+/// is held), each frame has a picture in every cell on screen, in both filmstrips. A thumbnail that then fails shows
+/// as a failure, not as the copy of an earlier one.
+#[test]
+fn the_filmstrips_show_tiny_copies_until_the_thumbnails_arrive() {
+    for compact in [false, true] {
+        let mut h = library();
+        h.app.ui.settings.compact_layout = compact;
+        h.settle(T);
+        let last = *h.app.session.visible().last().expect("photos");
+        jump_to_end(&mut h, last);
+        h.settle(T);
+        assert_eq!(h.app.compact(), compact);
+        let strip =
+            |h: &Headless| -> Vec<PhotoId> { h.app.widgets.iter().filter_map(|(w, _)| w.strip_prefix("film:")?.parse().ok().map(PhotoId)).collect() };
+        let loading = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("film:badge:loading:")).count();
+        assert_eq!(loading(&h), 0, "compact {compact}: every filmstrip cell has its thumbnail");
+
+        let open = std::rc::Rc::new(std::cell::Cell::new(false));
+        h.app.renderer.set_offload(Box::new(RenderGate::failing(open.clone(), |_| true)));
+        forget_thumbnails(&mut h);
+        h.app.thumb_first.reset();
+        // (more than one frame: the grid lets go of what it doesn't show at the end of each)
+        for frame in 1..=3 {
+            h.step();
+            let cells = strip(&h);
+            assert!(cells.len() > 5, "compact {compact}, frame {frame}: the filmstrip is drawn: {cells:?}");
+            assert!(!cells.iter().any(|id| drawn(&h, *id)), "compact {compact}, frame {frame}: the grid shows other photos than the filmstrip");
+            assert_eq!(h.app.renderer.thumb_textures(), 0, "compact {compact}: no thumbnail is back");
+            assert_eq!(loading(&h), 0, "compact {compact}, frame {frame}: filmstrip cells with nothing but the loading cue");
+            assert_eq!(h.app.thumb_first.summary().empty_now, 0, "compact {compact}, frame {frame}: no cell on screen counts as empty");
+        }
+
+        let id = *strip(&h).first().expect("a filmstrip cell");
+        let marks = |h: &Headless| h.painted_text().iter().filter(|t| *t == "!").count();
+        let before = marks(&h);
+        open.set(true);
+        assert!(h.step_until(T, |h| h.app.renderer.thumb_failure(id).is_some()), "the render fails");
+        h.step();
+        if !compact {
+            assert!(marks(&h) > before, "a filmstrip cell whose thumbnail failed says so");
+        }
+    }
 }
 
 /// A cell with nothing at all holds background work back; one showing a tiny copy has its first

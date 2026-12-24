@@ -53,13 +53,10 @@ pub(crate) const LIBRARY_BAR: Bar = [("leftBar-import", "Import…", "dialog.imp
 /// In a published collection Export… gives way to Publish, as in Lightroom Classic.
 pub(crate) const PUBLISH_BAR: Bar = [("leftBar-import", "Import…", "dialog.import"), ("leftBar-publish", "Publish", "publish.now")];
 
-/// Library's bottom bar: Import… and Export…, or Import… and Publish while a published collection is on screen.
-#[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
+/// Library's bottom bar: Import… and Export…, or Import… and Publish while a published collection is on screen alone
+/// (not among several sources shown).
 pub(crate) fn library_bar(app: &LccApp) -> Bar {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let LibrarySource::Album(a) = app.session.source
-        && lcc_engine::cmd::publish::is_published_collection(&app.session, a)
-    {
+    if crate::menubar::in_published_collection(app) {
         return PUBLISH_BAR;
     }
     LIBRARY_BAR
@@ -183,7 +180,7 @@ fn scrolled_columns(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], total
 /// the Classic column's rows carry longer names than `step_for` leaves room for. A wider step is
 /// taken only when the content would fit at it (as if every level of the deepest row widened), so
 /// the step settles instead of flipping between two bands.
-fn narrowed_step(panel_w: f32, deepest: f32, content: f32, current: f32, scale: f32) -> f32 {
+pub(crate) fn narrowed_step(panel_w: f32, deepest: f32, content: f32, current: f32, scale: f32) -> f32 {
     let levels = deepest / super::INDENT_STEP;
     let scale = scale.max(0.0);
     let mut step = super::step_for(panel_w, deepest);
@@ -213,7 +210,11 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, viewport: Rect, side: &[PanelId]
                 if crate::panels::classic::header(app, ui, p, side).1 {
                     tray(ui, |ui| catalog_section(app, ui, total, picks, deleted, true));
                     tray_gap(ui);
-                    tray(ui, |ui| dates_section(app, ui));
+                }
+            }
+            PanelId::Dates => {
+                if crate::panels::classic::header(app, ui, p, side).1 {
+                    tray(ui, |ui| dates_body(app, ui));
                 }
             }
             PanelId::Folders => {
@@ -294,6 +295,7 @@ fn versions_or_history(app: &mut LccApp, ui: &mut egui::Ui, panel: &str, rows: f
 }
 
 pub(super) fn catalog_section(app: &mut LccApp, ui: &mut egui::Ui, total: usize, picks: usize, deleted: usize, with_deleted: bool) {
+    use crate::source_pick::{Section, clicked, drawn, source_shown};
     let src = app.session.source;
     let quick = app.session.catalog.quick_collection().map(|q| app.session.catalog.album_count(q)).unwrap_or(0);
     for (id, icon, label, count, s) in [
@@ -304,20 +306,27 @@ pub(super) fn catalog_section(app: &mut LccApp, ui: &mut egui::Ui, total: usize,
         ("picks", Icon::FlagPick, "Picks", Some(picks), LibrarySource::Picks),
         ("memories", Icon::Clock, "On This Day", None, LibrarySource::Memories),
     ] {
-        if super::row(app, ui, id, icon, label, count, src == s, 0.0).clicked() {
-            let _ = app.run("library.source", json!({"kind": id}));
+        let r = super::row(app, ui, id, icon, label, count, source_shown(&app.session, s), 0.0);
+        drawn(ui.ctx(), Section::Catalog, &json!({"kind": id}));
+        if r.clicked() {
+            clicked(app, &r, Section::Catalog, json!({"kind": id}));
         }
     }
-    if (!app.session.previous_export.is_empty() || src == LibrarySource::PreviousExport)
-        && super::row(app, ui, "previousExport", Icon::Clock, "Previous Export", None, src == LibrarySource::PreviousExport, 0.0).clicked()
-    {
-        let _ = app.run("library.source", json!({"kind": "previousExport"}));
+    if !app.session.previous_export.is_empty() || src == LibrarySource::PreviousExport {
+        let shown = source_shown(&app.session, LibrarySource::PreviousExport);
+        let r = super::row(app, ui, "previousExport", Icon::Clock, "Previous Export", None, shown, 0.0);
+        drawn(ui.ctx(), Section::Catalog, &json!({"kind": "previousExport"}));
+        if r.clicked() {
+            clicked(app, &r, Section::Catalog, json!({"kind": "previousExport"}));
+        }
     }
     let missing = super::missing_count(app, ui);
-    if (missing > 0 || src == LibrarySource::Missing)
-        && super::row(app, ui, "missing", Icon::Folder, "Missing Photos", Some(missing), src == LibrarySource::Missing, 0.0).clicked()
-    {
-        let _ = app.run("library.source", json!({"kind": "missing"}));
+    if missing > 0 || src == LibrarySource::Missing {
+        let r = super::row(app, ui, "missing", Icon::Folder, "Missing Photos", Some(missing), src == LibrarySource::Missing, 0.0);
+        drawn(ui.ctx(), Section::Catalog, &json!({"kind": "missing"}));
+        if r.clicked() {
+            clicked(app, &r, Section::Catalog, json!({"kind": "missing"}));
+        }
     }
     if with_deleted {
         recently_deleted_row(app, ui, deleted);
@@ -327,8 +336,9 @@ pub(super) fn catalog_section(app: &mut LccApp, ui: &mut egui::Ui, total: usize,
 fn recently_deleted_row(app: &mut LccApp, ui: &mut egui::Ui, deleted: usize) {
     let src = app.session.source;
     let r = super::row(app, ui, "recentlyDeleted", Icon::Trash, "Recently Deleted", Some(deleted), src == LibrarySource::RecentlyDeleted, 0.0);
+    crate::source_pick::drawn(ui.ctx(), crate::source_pick::Section::Catalog, &json!({"kind": "recentlyDeleted"}));
     if r.clicked() {
-        let _ = app.run("library.source", json!({"kind": "recentlyDeleted"}));
+        crate::source_pick::clicked(app, &r, crate::source_pick::Section::Catalog, json!({"kind": "recentlyDeleted"}));
     }
     r.context_menu(|ui| {
         let b = ui.add_enabled(deleted > 0, egui::Button::new(crate::i18n::tr("Empty Recently Deleted")));
@@ -339,9 +349,8 @@ fn recently_deleted_row(app: &mut LccApp, ui: &mut egui::Ui, deleted: usize) {
     });
 }
 
-fn dates_section(app: &mut LccApp, ui: &mut egui::Ui) {
-    let (_, dates_open) = super::sidebar_section_header(app, ui, "byDate", "By Date");
-    let groups = if dates_open { app.caches.date_groups(&app.session.catalog) } else { Default::default() };
+fn dates_body(app: &mut LccApp, ui: &mut egui::Ui) {
+    let groups = app.caches.date_groups(&app.session.catalog);
     for g in groups.iter() {
         if super::date_row(app, ui, &g.year, &crate::i18n::date_group_label(&g.year, true), g.count, 0.0) {
             for (m, n) in &g.months {

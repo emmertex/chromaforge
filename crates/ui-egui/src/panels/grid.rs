@@ -342,11 +342,10 @@ impl GridCache {
         match &self.publish {
             Some((g, r)) if *g == generation => r.clone(),
             _ => {
-                let r = match session.source {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    lcc_engine::LibrarySource::Album(a) => lcc_engine::cmd::publish::sections(session, a).map(|m| Arc::new(publish_runs(&m, ids))),
-                    _ => None,
-                };
+                #[cfg(not(target_arch = "wasm32"))]
+                let r = sections_album(session).and_then(|a| lcc_engine::cmd::publish::sections(session, a)).map(|m| Arc::new(publish_runs(&m, ids)));
+                #[cfg(target_arch = "wasm32")]
+                let r = None;
                 self.publish = Some((generation, r.clone()));
                 r
             }
@@ -691,12 +690,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     // (the view puts the most recent year first there, whatever the sort)
     let memories = app.session.source == lcc_engine::LibrarySource::Memories;
     let by = if memories { lcc_catalog::GroupBy::Year } else { resolve_group(app.session.sort.group, target) };
-    let group_key = match app.session.source {
-        lcc_engine::LibrarySource::RecentlyDeleted => None,
-        lcc_engine::LibrarySource::RecentlyAdded => Some(SortKey::ImportDate),
-        _ if memories => Some(SortKey::CaptureDate),
-        _ => Some(app.session.sort.key),
-    };
+    let group_key = group_key(&app.session);
     let runs_key = (generation, group_key, by);
     // Compact: the culling marks sit in a strip under each picture, which grows every cell
     let footer = if app.compact() { super::grid_look::foot_height(crate::look::style_ctx(ui.ctx()), target) } else { 0.0 };
@@ -772,6 +766,8 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
     });
     let mut viewport_seen = Rect::NOTHING;
+    // a click on the grid's empty space (below the last row, or beside a photo) clears the selection
+    let mut empty_click = false;
     // a pinch keeps the photo under the fingers where they are, whatever the size does to the rows
     let pinch_to = pinch.and_then(|h| {
         let i = ids.iter().position(|p| *p == h.photo)?;
@@ -814,6 +810,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         let (area, area_resp) = ui.allocate_exact_size(vec2(ui.available_width(), total_h), Sense::click());
         // named for screen readers (and the accessibility test): it is the grid itself
         area_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, crate::i18n::tr("Grid")));
+        empty_click = area_resp.clicked();
         let origin = area.min;
         app.grid_scroll = Some(viewport.top());
         if let Some(r) = scroll_to {
@@ -866,6 +863,10 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     });
     // (where the bar is: the viewport is narrower by the bar's width while there is one)
     register(ui.ctx(), "gridViewport", scrolled.inner_rect);
+    if empty_click {
+        // no photo selected and no active photo (Cmd+D clears the active photo too)
+        let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
+    }
     // where the view is in the shoot: "1,234 / 2,233" by the scroll bar while it is dragged or the view scrolls.
     // The phone's fast-scroll handle carries a small date label instead (below).
     if date_label(modern, crate::modern::phone(app)) {
@@ -993,6 +994,12 @@ pub fn row_distance(app: &mut LccApp, down: bool) -> Option<u64> {
     if !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
         return None;
     }
+    laid_out_distance(app, down)
+}
+
+/// [`row_distance`] for the grid as last laid out, whichever view is up now: the row width a key in a one-photo view
+/// uses when the primary window's grid is the one that applies. None when no grid is laid out for the current photos.
+pub fn laid_out_distance(app: &mut LccApp, down: bool) -> Option<u64> {
     let active = app.session.selection.active?;
     let (generation, _) = app.session.visible_shared();
     let i = app.session.visible_position(active)?;
@@ -1370,6 +1377,8 @@ pub fn request_thumb(app: &mut LccApp, id: PhotoId, size: usize, priority: u32) 
     }
     match quick {
         Some(q) => {
+            // (a stand-in from the thumbnail cache is the thumbnail itself: it leaves a tiny copy as a render does)
+            app.renderer.tiny.asked(id, job.key, Arc::as_ptr(&job.settings) as usize);
             app.renderer.request_quick(Slot::ThumbQuick(id), q, stand_in_priority(priority));
             // (the real thumbnail behind the stand-in is background work: not while a cell on
             // screen waits for its first picture)
@@ -1412,7 +1421,7 @@ fn retry_found_original(app: &mut LccApp, id: PhotoId) {
     }
 }
 
-/// A cell of `photo` with no thumbnail yet (scrolled here from far away) gets the tiny copy of the photo's look as
+/// A grid or filmstrip cell of `photo` with no thumbnail yet (scrolled here from far away) gets the tiny copy of the photo's look as
 /// its first picture, in this frame ([`crate::tiny_tier`]); the thumbnail that follows replaces it.
 pub(crate) fn show_tiny_first(app: &mut LccApp, ctx: &egui::Context, photo: &lcc_catalog::Photo) {
     if app.renderer.thumb(photo.id).is_none() {
@@ -1659,7 +1668,7 @@ fn cell(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool,
         let m = ui.input(|i| i.modifiers);
         // on the picture: this photo becomes the active one and a selection stays; on the frame: this photo alone
         let on_picture = resp.interact_pointer_pos().is_none_or(|at| img_rect.contains(at));
-        let _ = app.run("library.select", json!({"ids": [id.0], "mode": click_mode(m, on_picture)}));
+        let _ = app.run("library.select", json!({"ids": [id.0], "mode": click_mode(m, on_picture || app.session.selection.active == Some(id))}));
     }
     if resp.double_clicked() {
         open_photo(app, id);
@@ -1852,10 +1861,6 @@ fn cell_classic(
         let mut right = bar.right();
         if photo.is_edited() {
             paint(p, Rect::from_min_size(pos2(right - 20.0, bar.center().y - 7.0), vec2(14.0, 14.0)), Icon::Sliders, t.text_label);
-            right -= 20.0;
-        }
-        if photo.exported.is_some() {
-            paint(p, Rect::from_min_size(pos2(right - 20.0, bar.center().y - 7.0), vec2(14.0, 14.0)), Icon::Share, t.text_label);
             right -= 20.0;
         }
         if let Some(l) = photo.label {
@@ -2468,6 +2473,24 @@ fn mark(app: &mut LccApp, t: MenuTargets, cmd: &str, params: serde_json::Value) 
     }
 }
 
+/// The collection whose publish sections (new, modified, published) the grid shows: a collection shown alone, never
+/// the first of several sources shown together (the view is theirs together). (Publishing is native-only.)
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn sections_album(session: &lcc_engine::Session) -> Option<lcc_catalog::AlbumId> {
+    lcc_engine::source_rules::collection_shown_alone(session)
+}
+
+/// What the grid's date headers group by: none in Recently Deleted, the import date in Recently Added shown alone (not
+/// among several sources), the capture date in On This Day, else the sort's key.
+fn group_key(session: &lcc_engine::Session) -> Option<SortKey> {
+    match session.source {
+        lcc_engine::LibrarySource::RecentlyDeleted => None,
+        lcc_engine::LibrarySource::RecentlyAdded if session.union().is_none() => Some(SortKey::ImportDate),
+        lcc_engine::LibrarySource::Memories => Some(SortKey::CaptureDate),
+        _ => Some(session.sort.key),
+    }
+}
+
 /// One row of the photo menu: its name, and the key the keymap gives `cmd` in a column of its own.
 fn row(app: &LccApp, ui: &mut egui::Ui, label: &str, cmd: &str, enabled: bool) -> egui::Response {
     let mut b = egui::Button::new(crate::i18n::tr(label));
@@ -2644,8 +2667,43 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 t.select_for_dialog(app);
                 let _ = app.run("dialog.newAlbum", json!({}));
             }
+            // several sources shown, a collection among them: Remove from Collection as the rule says (source_rules:
+            // from each collection when all of them are, else disabled with the reason); no cover, since which
+            // collection is meant can't be told
+            if crate::menubar::union_has_collection(app) {
+                use lcc_engine::source_rules::{Decision, SourceAction, decide};
+                let decision = decide(&app.session, SourceAction::RemoveFromCollection);
+                let why = match &decision {
+                    Decision::Collections(_) => None,
+                    Decision::Refused(why) => Some(why.clone()),
+                    Decision::Photos | Decision::Nothing => Some(lcc_engine::source_rules::NO_ALBUM.to_string()),
+                };
+                let r = item(ui, "removeFromAlbum", crate::i18n::tr("Remove from Collection"), why.is_none());
+                let r = match why.as_deref() {
+                    Some(why) => r.on_disabled_hover_text(why),
+                    None => r,
+                };
+                if r.clicked() {
+                    let collections = match &decision {
+                        Decision::Collections(albums) => albums.len(),
+                        _ => 0,
+                    };
+                    match app.run("album.removePhotos", t.ids(json!({}))) {
+                        // the same word as the Delete key's
+                        Ok(r) => crate::menus::toast_removed(
+                            app,
+                            ui.ctx(),
+                            r.field("removed").as_u64().unwrap_or(0),
+                            r.field("album").as_str(),
+                            collections,
+                        ),
+                        Err(e) => app.toast_error(ui.ctx(), e),
+                    }
+                }
+            }
             // in a (non-smart) album: remove the menu's photos, or make this photo the cover
             if let lcc_engine::LibrarySource::Album(aid) = app.session.source
+                && app.session.union().is_none()
                 && app.session.catalog.album(aid).is_some_and(|a| !a.folder && !a.is_smart())
             {
                 if item(ui, "removeFromAlbum", crate::i18n::tr("Remove from Collection"), true).clicked() {
@@ -2662,6 +2720,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     // (publishing is native-only)
     #[cfg(not(target_arch = "wasm32"))]
     if let lcc_engine::LibrarySource::Album(aid) = app.session.source
+        && app.session.union().is_none()
         && lcc_engine::cmd::publish::is_published_collection(&app.session, aid)
     {
         let published = lcc_engine::cmd::publish::any_published(&app.session, aid, &t.photos(&app.session));
@@ -3009,6 +3068,22 @@ mod tests {
         assert!(a.reflow_offset((2, none.len(), 0), &none, &lay).is_none());
         assert!(GridAnchor::follow(Some(a), (2, none.len(), 0), &none, &lay, view, None).is_some());
         assert!(GridAnchor::follow(None, (3, 0, 0), &[], &layout(&[], &[], 1000.0, 160.0, false), view, None).is_none());
+    }
+
+    /// Among several sources shown, the grid neither groups by Recently Added's import date nor shows the first
+    /// collection's publish sections: the view is the sources' together.
+    #[test]
+    fn several_sources_shown_take_neither_the_import_date_grouping_nor_the_first_collections_sections() {
+        let mut s = lcc_engine::Session::new();
+        let a = s.execute("album.create", &serde_json::json!({"name": "A"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("library.source", &serde_json::json!({"kind": "recentlyAdded"})).unwrap();
+        assert_eq!(group_key(&s), Some(SortKey::ImportDate), "Recently Added alone groups by import date");
+        s.execute("library.source", &serde_json::json!({"sources": [{"kind": "recentlyAdded"}, {"kind": "album", "id": a}]})).unwrap();
+        assert_eq!(group_key(&s), Some(s.sort.key), "with a collection: the sort's key");
+        s.execute("library.source", &serde_json::json!({"kind": "album", "id": a})).unwrap();
+        assert_eq!(sections_album(&s), Some(lcc_catalog::AlbumId(a)), "a collection alone");
+        s.execute("library.source", &serde_json::json!({"sources": [{"kind": "album", "id": a}, {"kind": "picks"}]})).unwrap();
+        assert_eq!(sections_album(&s), None, "the first of several");
     }
 
     #[test]

@@ -29,7 +29,7 @@ pub(super) fn commands() -> impl Iterator<Item = &'static UiCommand> {
         .chain(PUBLISH_COMMANDS)
         .chain(WINDOW_COMMANDS)
         .chain(crate::tool_profiles::COMMANDS)
-        .chain(crate::quick_bar::COMMANDS)
+        .chain(crate::overlay_commands::COMMANDS)
         .chain(crate::help_link::COMMANDS)
         .chain(crate::onboarding::COMMANDS)
         .chain(crate::video_ui::COMMANDS)
@@ -48,16 +48,16 @@ const WINDOW_COMMANDS: &[UiCommand] = &[
 ];
 
 const EDIT_SECTIONS: &[UiCommand] = &[
-    ("section.levels", "Levels", None, "Window>Edit Sections"),
-    ("section.toneEq", "Tone Equalizer", None, "Window>Edit Sections"),
-    ("section.curve", "Tone Curve", Some("Cmd+2"), "Window>Edit Sections"),
-    ("section.mixer", "Color Mixer", Some("Cmd+3"), "Window>Edit Sections"),
-    ("section.grading", "Color Grading", Some("Cmd+4"), "Window>Edit Sections"),
-    ("section.primaries", "Primaries", None, "Window>Edit Sections"),
-    ("section.hsl", "HSL Curves", None, "Window>Edit Sections"),
-    ("section.lensBlur", "Lens Blur", None, "Window>Edit Sections"),
-    ("section.geometry", "Transform", Some("Cmd+7"), "Window>Edit Sections"),
-    ("section.pluginFilters", "Plug-in Filters", None, "Window>Edit Sections"),
+    ("section.levels", "Levels", None, ""),
+    ("section.toneEq", "Tone Equalizer", None, ""),
+    ("section.curve", "Tone Curve", Some("Cmd+2"), ""),
+    ("section.mixer", "Color Mixer", Some("Cmd+3"), ""),
+    ("section.grading", "Color Grading", Some("Cmd+4"), ""),
+    ("section.primaries", "Primaries", None, ""),
+    ("section.hsl", "HSL Curves", None, ""),
+    ("section.lensBlur", "Lens Blur", None, ""),
+    ("section.geometry", "Transform", Some("Cmd+7"), ""),
+    ("section.pluginFilters", "Plug-in Filters", None, ""),
 ];
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -151,7 +151,7 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
     if let Some(r) = crate::libtools::run(app, id, p) {
         return Some(r);
     }
-    if let Some(r) = crate::quick_bar::run(app, id, p) {
+    if let Some(r) = crate::overlay_commands::run(app, id, p) {
         return Some(r);
     }
     if let Some(r) = crate::help_link::run(app, id, p) {
@@ -179,15 +179,7 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
         | "section.geometry"
         | "section.pluginFilters" => {
             let sec = &id["section.".len()..];
-            // in Library there is no Edit panel to open a section of
-            if !crate::module::show_edit_for_section(app) {
-                return Some(Ok(Value::Null));
-            }
-            if p.get("solo").and_then(Value::as_bool) == Some(true) {
-                app.ui.solo_section(sec);
-            } else {
-                app.ui.toggle_section(sec);
-            }
+            crate::module::run_section(app, sec, p.get("solo").and_then(Value::as_bool) == Some(true));
             Ok(Value::Null)
         }
         "app.backgroundClicks" => {
@@ -246,6 +238,9 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
             let Some(z) = app.ui.choose_zoom_level(level) else {
                 return Some(Err(format!("view.zoomLevel: unknown level `{level}` ({LEVELS})")));
             };
+            if z == crate::state::Zoom::Fit {
+                app.crop_hold = None;
+            }
             app.ui.zoom = z;
             app.ui.zoom_anim = true;
             Ok(json!({"zoom": z}))
