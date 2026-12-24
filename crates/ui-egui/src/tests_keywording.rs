@@ -885,3 +885,172 @@ fn return_on_a_keywords_name_gives_its_whole_path() {
     ask(&mut h, "ui.clickWidget", json!({"id": "kwCompleteCreate"}));
     assert!(all_have(&h, &ids, "porto"), "the new keyword line makes what was typed");
 }
+
+/// Types into the Add keyword box without ending the edit.
+fn type_keyword(h: &mut Headless, text: &str) {
+    ask(h, "ui.clickWidget", json!({"id": "field:keyword"}));
+    ask(h, "ui.text", json!({"text": text}));
+}
+
+/// A click away from the box, on the Library button: nothing there changes, and the offers never cover it (they do cover
+/// what is under the box).
+fn click_elsewhere(h: &mut Headless) {
+    ask(h, "ui.clickWidget", json!({"id": "module:library"}));
+}
+
+/// Whether the box holds no text.
+fn the_box_is_empty(h: &Headless) -> bool {
+    h.view.ctx.data(|d| d.get_temp::<String>(egui::Id::new("kw-input"))).unwrap_or_default().is_empty()
+}
+
+#[test]
+fn a_click_elsewhere_adds_what_was_typed() {
+    let (mut h, ids) = two_selected();
+    type_keyword(&mut h, "travel, sunset");
+    click_elsewhere(&mut h);
+    assert!(all_have(&h, &ids, "travel") && all_have(&h, &ids, "sunset"), "{:?}", keywords_of(&h, ids[0]));
+    assert!(the_box_is_empty(&h), "and empties the box");
+    ask(&mut h, "engine.execute", json!({"command": "edit.undo", "params": {}}));
+    assert!(none_has(&h, &ids, "travel") && none_has(&h, &ids, "sunset"), "one undo step");
+}
+
+#[test]
+fn tab_out_of_the_keyword_box_adds_what_was_typed() {
+    let (mut h, ids) = two_selected();
+    type_keyword(&mut h, "harbour");
+    ask(&mut h, "ui.key", json!({"key": "Tab"}));
+    assert!(all_have(&h, &ids, "harbour"), "{:?}", keywords_of(&h, ids[0]));
+    assert!(the_box_is_empty(&h));
+}
+
+#[test]
+fn leaving_the_box_takes_the_one_keyword_of_a_name_as_return_does() {
+    let (mut h, ids) = two_selected();
+    ask(&mut h, "engine.execute", json!({"command": "photo.setMeta", "params": {"ids": [ids[0]], "addKeywords": ["travel|Italy|Rome"]}}));
+    type_keyword(&mut h, "rome");
+    click_elsewhere(&mut h);
+    assert!(all_have(&h, &ids, "travel|Italy|Rome"), "{:?}", keywords_of(&h, ids[1]));
+    assert!(none_has(&h, &ids, "rome"));
+}
+
+#[test]
+fn leaving_the_box_takes_the_offer_the_arrows_stand_on() {
+    let (mut h, ids) = two_selected();
+    ask(&mut h, "engine.execute", json!({"command": "photo.setMeta", "params": {"ids": [ids[0]], "addKeywords": ["sunrise", "sunset"]}}));
+    ask(&mut h, "engine.execute", json!({"command": "photo.setMeta", "params": {"ids": [ids[0]], "removeKeywords": ["sunrise", "sunset"]}}));
+    for leave in ["Tab", "click"] {
+        type_keyword(&mut h, "sun");
+        ask(&mut h, "ui.key", json!({"key": "ArrowDown"}));
+        let lit = h.app.widgets.iter().find_map(|(w, _)| w.strip_prefix("kwCompleteAt:")).map(str::to_string).expect("a highlighted offer");
+        if leave == "Tab" {
+            ask(&mut h, "ui.key", json!({"key": "Tab"}));
+        } else {
+            click_elsewhere(&mut h);
+        }
+        assert!(all_have(&h, &ids, &lit), "{leave}: {lit} {:?}", keywords_of(&h, ids[0]));
+        assert!(none_has(&h, &ids, "sun"), "{leave}");
+        ask(&mut h, "engine.execute", json!({"command": "edit.undo", "params": {}}));
+    }
+}
+
+#[test]
+fn the_keywords_go_to_the_photos_selected_while_typing() {
+    let (mut h, ids) = two_selected();
+    let other = h.app.session.visible_cloned()[2].0;
+    type_keyword(&mut h, "harbour");
+    ask(&mut h, "ui.clickWidget", json!({"id": format!("thumb:{other}")}));
+    assert_eq!(h.app.session.selected().iter().map(|p| p.0).collect::<Vec<_>>(), [other], "the click selected it");
+    assert!(all_have(&h, &ids, "harbour"), "{:?}", keywords_of(&h, ids[0]));
+    assert!(none_has(&h, &[other], "harbour"));
+}
+
+#[test]
+fn a_selection_changed_while_the_box_is_open_does_not_get_the_keywords() {
+    let (mut h, ids) = two_selected();
+    let other = h.app.session.visible_cloned()[2].0;
+    type_keyword(&mut h, "harbour");
+    ask(&mut h, "engine.execute", json!({"command": "library.select", "params": {"ids": [other]}}));
+    ask(&mut h, "ui.key", json!({"key": "Tab"}));
+    assert!(all_have(&h, &ids, "harbour"), "{:?}", keywords_of(&h, ids[0]));
+    assert!(none_has(&h, &[other], "harbour"));
+}
+
+#[test]
+fn leaving_the_box_does_not_take_the_cursor_back() {
+    let (mut h, ids) = two_selected();
+    type_keyword(&mut h, "harbour");
+    ask(&mut h, "ui.clickWidget", json!({"id": "field:keywordPainter"}));
+    ask(&mut h, "ui.text", json!({"text": "beach"}));
+    ask(&mut h, "ui.key", json!({"key": "Enter"}));
+    assert_eq!(h.app.ui.lib.painter.as_ref().map(|p| p.value.as_str()), Some("beach"), "typed where the click went");
+    assert!(all_have(&h, &ids, "harbour"));
+}
+
+#[test]
+fn escape_then_leaving_adds_nothing() {
+    let (mut h, ids) = two_selected();
+    type_keyword(&mut h, "harbour");
+    ask(&mut h, "ui.key", json!({"key": "Escape"}));
+    click_elsewhere(&mut h);
+    assert!(none_has(&h, &ids, "harbour"));
+}
+
+#[test]
+fn a_click_on_an_offer_adds_only_the_offer() {
+    let (mut h, ids) = two_selected();
+    type_keyword(&mut h, "Wedd");
+    ask(&mut h, "ui.clickWidget", json!({"id": "kwComplete:Weddings"}));
+    assert!(all_have(&h, &ids, "Weddings"));
+    assert!(none_has(&h, &ids, "Wedd"));
+    click_elsewhere(&mut h);
+    assert!(none_has(&h, &ids, "Wedd"), "nor on leaving after it");
+}
+
+#[test]
+fn the_boxes_own_menu_pastes_without_adding_and_leaving_then_adds() {
+    let (mut h, ids) = two_selected();
+    h.view.clipboard = "harbour".into();
+    type_keyword(&mut h, "travel, ");
+    ask(&mut h, "ui.clickWidget", json!({"id": "field:keyword", "button": "right"}));
+    assert!(none_has(&h, &ids, "travel"), "opening the menu is not leaving the box");
+    ask(&mut h, "ui.clickWidget", json!({"id": "field:keyword:paste"}));
+    assert!(none_has(&h, &ids, "travel") && none_has(&h, &ids, "harbour"), "the menu is part of the box");
+    click_elsewhere(&mut h);
+    assert!(all_have(&h, &ids, "travel") && all_have(&h, &ids, "harbour"), "pasted text is typed text");
+}
+
+#[test]
+fn leaving_an_empty_box_adds_and_says_nothing() {
+    for typed in ["", "   ", " , ,"] {
+        let (mut h, ids) = two_selected();
+        let before = (keywords_of(&h, ids[0]), toast(&h));
+        type_keyword(&mut h, typed);
+        click_elsewhere(&mut h);
+        assert_eq!((keywords_of(&h, ids[0]), toast(&h)), before, "{typed:?}");
+    }
+}
+
+/// A click that takes the box off the screen leaves it too.
+#[test]
+fn switching_module_adds_what_was_typed() {
+    let (mut h, ids) = two_selected();
+    type_keyword(&mut h, "harbour");
+    ask(&mut h, "ui.clickWidget", json!({"id": "module:develop"}));
+    assert!(!has(&h, "field:keyword"), "the box went with the Library");
+    assert!(all_have(&h, &ids, "harbour"), "{:?}", keywords_of(&h, ids[0]));
+    assert!(the_box_is_empty(&h));
+}
+
+/// The box's menu hides the offers, and Return would then take what was typed: so does leaving.
+#[test]
+fn leaving_after_the_menu_hid_the_offers_takes_what_was_typed() {
+    let (mut h, ids) = two_selected();
+    ask(&mut h, "engine.execute", json!({"command": "photo.setMeta", "params": {"ids": [ids[0]], "addKeywords": ["sunset"]}}));
+    type_keyword(&mut h, "sun");
+    ask(&mut h, "ui.key", json!({"key": "ArrowDown"}));
+    assert!(has(&h, "kwCompleteAt:sunset"));
+    ask(&mut h, "ui.clickWidget", json!({"id": "field:keyword", "button": "right"}));
+    assert!(!has(&h, "kwComplete:sunset"), "the offers give way to the menu");
+    click_elsewhere(&mut h);
+    assert!(all_have(&h, &ids, "sun"), "{:?}", keywords_of(&h, ids[1]));
+}
