@@ -247,6 +247,8 @@ mod tests_choose_buttons;
 #[cfg(test)]
 mod tests_classic;
 #[cfg(test)]
+mod tests_click_away;
+#[cfg(test)]
 mod tests_clipping;
 #[cfg(test)]
 mod tests_color_readout;
@@ -1363,6 +1365,9 @@ pub struct LccApp {
     pub(crate) nav_buttons: Vec<egui::PointerButton>,
     /// Puts back mouse-button releases the window integration dropped (see `pointer_repair`).
     pointer_repair: pointer_repair::PointerRepair,
+    /// Takes a click away from an open popup, or from a text field onto a photo, out of the events, so it only
+    /// dismisses what was open (`popup_guard`).
+    pub(crate) popup_shield: popup_guard::Shield,
     /// Ends the press of a touch the system cancelled, with no click (see `pointer_repair`).
     touch_cancel: pointer_repair::TouchCancel,
     styled: bool,
@@ -1907,6 +1912,7 @@ impl LccApp {
             nav_buttons: vec![],
             pointer_repair: pointer_repair::PointerRepair::default(),
             touch_cancel: pointer_repair::TouchCancel::default(),
+            popup_shield: popup_guard::Shield::default(),
             styled: false,
             font_language: i18n::Locale::En,
             chinese_font: None,
@@ -4048,6 +4054,8 @@ impl LccApp {
         // (on what egui gets: the Modern layout's scroller holds presses back)
         self.touch_cancel.end(raw);
         view_state::mirror_input(self, raw);
+        // (after the mirroring: it asks what is under the pointer, where egui will see it)
+        self.popup_shield.filter(raw);
     }
 
     /// Take the mouse's Back / Forward button events (`Extra1` / `Extra2`) out of `raw` and keep
@@ -4313,8 +4321,10 @@ impl LccApp {
         // (issue #1363: at `ui=trace`, a UI thread that hangs here leaves `frame_layout` in the in-flight file)
         let span = lcc_diag::span_at(lcc_diag::Level::Trace, lcc_diag::Subsystem::Ui, "frame_layout", lcc_diag::Class::Top, &[]);
         let ctx = ui.ctx().clone();
+        self.popup_shield.dismiss(&ctx);
         self.layout(ui);
         popup_guard::end(self, &ctx);
+        self.popup_shield.publish(&ctx, self.widgets.iter().filter(|(w, _)| w.starts_with("menu:")).map(|(_, r)| *r));
         popup_typeahead::settle(ui.ctx());
         span.finish(lcc_diag::Outcome::Ok);
     }
