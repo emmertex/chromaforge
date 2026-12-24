@@ -549,6 +549,12 @@ pub(crate) fn section_applies(app: &LccApp, p: PanelId) -> bool {
     (s.shown)(app, &d) && crate::tool_profiles::group_shown(app, s.key)
 }
 
+/// Whether an Edit section counts among the numbered ones ([`crate::module::numbered_sections`]): the ones drawn, and
+/// HSL Curves where only the photo being black and white leaves it out.
+pub(crate) fn section_numbered(app: &LccApp, p: PanelId) -> bool {
+    section_applies(app, p) || p == PanelId::Hsl && crate::tool_profiles::witchcraft_shown(app) && crate::tool_profiles::group_shown(app, "hsl")
+}
+
 /// The title of an Edit section's panel.
 pub(crate) fn section_title(p: PanelId) -> &'static str {
     section_of(p).map_or("", |s| s.title)

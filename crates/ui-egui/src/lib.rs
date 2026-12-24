@@ -588,6 +588,8 @@ mod tests_scroll;
 #[cfg(test)]
 mod tests_second_swap;
 #[cfg(test)]
+mod tests_section_keys;
+#[cfg(test)]
 mod tests_settings_back;
 #[cfg(test)]
 mod tests_settings_categories;
