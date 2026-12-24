@@ -3903,6 +3903,59 @@ pub fn written_size(p: &lcc_catalog::Photo, o: &ExportOptions) -> (usize, usize)
     output_size(p, o)
 }
 
+/// Bytes a full-size preview holds per pixel of its picture beside the decoded source ([`full_preview_bytes`]), on the
+/// processor and on the GPU: fitted to renders of 45 MP photos (the processor's checked at 81 MP too).
+const PREVIEW_CPU_BYTES_PER_PX: usize = 70;
+const PREVIEW_GPU_BYTES_PER_PX: usize = 185;
+
+/// How a preview at the file's full size can be made ([`full_preview`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullPreview {
+    /// On the device the export uses.
+    AsExported,
+    /// On the processor ([`PreparedExport::on_processor`]): it would not fit on the GPU.
+    OnProcessor,
+    /// Not at all: show a smaller version.
+    TooLarge,
+}
+
+/// The working memory a full-size preview of `p` under `o` is estimated to take: the decoded original (12 B per pixel)
+/// and the pipeline's planes, per pixel of the picture.
+pub fn full_preview_bytes(p: &lcc_catalog::Photo, o: &ExportOptions, gpu: bool) -> usize {
+    let (w, h) = output_size(p, o);
+    let per_px = if gpu { PREVIEW_GPU_BYTES_PER_PX } else { PREVIEW_CPU_BYTES_PER_PX };
+    let source = (p.width as usize).saturating_mul(p.height as usize).saturating_mul(12);
+    source.saturating_add(w.saturating_mul(h).saturating_mul(per_px))
+}
+
+/// The most a full-size preview may take: a quarter of the computer's memory, or the budget of the caches ("Memory for
+/// caches") when that is lower. A higher budget does not raise it: the caches may hold that memory at the same time.
+pub fn full_preview_limit() -> usize {
+    let budget = crate::memory::budget();
+    crate::memory::installed_ram().map_or(budget, |ram| (ram / 4).min(budget))
+}
+
+/// How to preview `p` under `o` at full size within `limit` bytes ([`full_preview_limit`]).
+pub fn full_preview(p: &lcc_catalog::Photo, o: &ExportOptions, limit: usize) -> FullPreview {
+    full_preview_on(p, o, limit, export_gpu() && lcc_gpu::enabled())
+}
+
+fn full_preview_on(p: &lcc_catalog::Photo, o: &ExportOptions, limit: usize, gpu: bool) -> FullPreview {
+    if full_preview_bytes(p, o, gpu) <= limit {
+        FullPreview::AsExported
+    } else if gpu && full_preview_bytes(p, o, false) <= limit {
+        FullPreview::OnProcessor
+    } else {
+        FullPreview::TooLarge
+    }
+}
+
+/// Hold `bytes` of the export's memory while a preview renders, so that it and a running export don't add up. `None`:
+/// `stop()` said so while it waited.
+pub fn hold_preview_memory(bytes: usize, stop: &dyn Fn() -> bool) -> Option<impl Sized> {
+    crate::memory::export_gate().acquire_until(bytes, stop)
+}
+
 /// Render photo `id` at the requested size and encode it (or copy / convert its original for
 /// [`ExportFormat::Original`] / [`ExportFormat::Dng`]).
 pub fn export_photo(session: &mut crate::Session, id: lcc_catalog::PhotoId, o: &ExportOptions, seq: usize) -> Result<Exported, String> {
@@ -5074,6 +5127,12 @@ impl PreparedExport {
     /// rendition alone: half the rendering).
     pub fn keep_hdr(mut self, want: bool) -> Self {
         self.want_hdr = want;
+        self
+    }
+
+    /// Render on the processor, whatever the export would use ([`FullPreview::OnProcessor`]).
+    pub fn on_processor(mut self) -> Self {
+        self.gpu = false;
         self
     }
 

@@ -481,6 +481,7 @@ impl Headless {
             // (the Export screen's preview renders on its own thread)
             || crate::export_preview::busy(&self.view.ctx)
             || self.app.export_picture.busy
+            || self.app.export_picture.detail.busy
             || marketplace_busy()
     }
 

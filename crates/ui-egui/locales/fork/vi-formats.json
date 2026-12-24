@@ -231,6 +231,7 @@
   "Not carried over from “{}” (configure manually): {}": "Không chuyển được từ “{}” (hãy cấu hình thủ công): {}",
   "Not emailed: {why}. The photos are in {dir}": "Chưa gửi qua email: {why}. Ảnh nằm trong {dir}",
   "Not in a collection on {device}": "Không thuộc bộ sưu tập nào trên {device}",
+  "Not the full size: a {n} px version is shown": "Không phải kích thước đầy đủ: đang hiển thị bản {n} px",
   "Not updated automatically: {reason}": "Không tự động cập nhật: {reason}",
   "Not {}": "Không phải {}",
   "Not {}: keep this face unknown": "Không phải {}: khuôn mặt này giữ nguyên chưa đặt tên",

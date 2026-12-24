@@ -73,12 +73,14 @@ mod edit_in;
 pub mod email_photo;
 mod enhance_pump;
 pub mod enhance_ui;
+mod export_detail;
 mod export_fit;
 pub mod export_module;
 mod export_picture;
 pub mod export_popup;
 mod export_preview;
 pub mod export_task;
+mod export_zoom;
 pub mod eye_strip;
 pub mod eyedropper;
 pub mod face_menu;
@@ -1586,6 +1588,8 @@ pub struct LccApp {
     pub export_preview_hdr: Option<egui::TextureId>,
     /// The Export tab's picture ([`export_picture`]).
     pub(crate) export_picture: export_picture::Picture,
+    /// Its zoom and pan ([`export_zoom`]).
+    pub(crate) export_zoom: export_zoom::Zoom,
     /// The last GPU event told (`lcc_gpu::events_after`: the graphics card stopped
     /// responding, was restarted …).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -2016,6 +2020,7 @@ impl LccApp {
             hdr_display_sdr: false,
             export_preview_hdr: None,
             export_picture: Default::default(),
+            export_zoom: Default::default(),
             hdr_headroom: None,
             gpu_event_seen: 0,
             last_screen: egui::Vec2::ZERO,
@@ -3374,6 +3379,7 @@ impl LccApp {
         // the Export tab's picture goes with the tab
         if self.ui.module != module::ModuleId::Export {
             self.export_picture.forget();
+            self.export_zoom.forget();
         }
         // a session saved on the Export module opens on Library in the new look, where Export is a popup
         if self.ui.module == module::ModuleId::Export && self.compact() {

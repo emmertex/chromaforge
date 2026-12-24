@@ -3,7 +3,9 @@
 use serde_json::json;
 
 use crate::Session;
-use crate::export::{ExportFormat, ExportOptions, export_photo, prepare_preview_at, written_size};
+use crate::export::{
+    ExportFormat, ExportOptions, FullPreview, export_photo, full_preview, full_preview_bytes, full_preview_limit, prepare_preview_at, written_size,
+};
 use crate::tests_xmp::{synthetic_dng_with, synthetic_psd_with_metadata, temp_dir};
 
 fn jpeg_with_xmp(metadata: &lcc_meta::Metadata) -> Vec<u8> {
@@ -3203,4 +3205,21 @@ fn a_capped_preview_is_no_longer_than_asked() {
     let o = ExportOptions::default();
     let p = prepare_preview_at(&mut s, id, &o, 100).unwrap().preview_as_exported_until(&|| false).unwrap();
     assert_eq!(p.sdr.width.max(p.sdr.height), 100);
+}
+
+/// The full-size preview goes where it fits: the device the export uses, else the processor, else nowhere.
+#[test]
+fn a_full_size_preview_goes_where_its_memory_fits() {
+    let s = Session::with_demo();
+    let p = s.catalog.photo(s.active().unwrap()).unwrap();
+    let o = ExportOptions::default();
+    let (cpu, gpu) = (full_preview_bytes(p, &o, false), full_preview_bytes(p, &o, true));
+    assert!(cpu < gpu);
+    assert_eq!(full_preview(p, &o, gpu), FullPreview::AsExported);
+    assert_eq!(full_preview(p, &o, cpu - 1), FullPreview::TooLarge);
+    if crate::export::export_gpu() && lcc_gpu::enabled() {
+        assert_eq!(full_preview(p, &o, cpu), FullPreview::OnProcessor);
+    }
+    let ram = crate::memory::installed_ram().unwrap_or(usize::MAX);
+    assert!(full_preview_limit() <= crate::memory::budget() && full_preview_limit() <= ram / 4);
 }

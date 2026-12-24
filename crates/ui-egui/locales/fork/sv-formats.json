@@ -215,6 +215,7 @@
   "Not carried over from “{}” (configure manually): {}": "Fördes inte över från ”{}” (ställ in manuellt): {}",
   "Not emailed: {why}. The photos are in {dir}": "Inte skickat via e-post: {why}. Fotona finns i {dir}",
   "Not in a collection on {device}": "I ingen samling på {device}",
+  "Not the full size: a {n} px version is shown": "Inte full storlek: en version på {n} px visas",
   "Not updated automatically: {reason}": "Uppdateras inte automatiskt: {reason}",
   "Not {}": "Inte {}",
   "Not {}: keep this face unknown": "Inte {}: ansiktet förblir namnlöst",

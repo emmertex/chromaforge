@@ -582,7 +582,7 @@ fn middle_pan(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, area: Rect
 }
 
 /// Net vertical notches (up is positive) of unmodified line/page-unit wheel events: a real mouse wheel, not a trackpad.
-fn wheel_notches(events: &[egui::Event]) -> f32 {
+pub(crate) fn wheel_notches(events: &[egui::Event]) -> f32 {
     events
         .iter()
         .filter_map(|e| match e {
@@ -597,7 +597,7 @@ fn wheel_notches(events: &[egui::Event]) -> f32 {
 }
 
 /// Net delta (up/right is positive) of unmodified point-unit wheel events: a trackpad scroll, not a notched mouse wheel.
-fn trackpad_scroll_delta(events: &[egui::Event]) -> egui::Vec2 {
+pub(crate) fn trackpad_scroll_delta(events: &[egui::Event]) -> egui::Vec2 {
     events
         .iter()
         .filter_map(|e| match e {

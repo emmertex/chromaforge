@@ -31,6 +31,7 @@ Enter opens the active photo without changing the selection. Text fields, dialog
   - **Square Grid:** ±1 column; **Photo Grid:** next size changing a row count (excluding final orphan row); **People:** ±30 pt.
   - **Detail (loupe):** switches to last-shown grid and resizes. Inactive in Compare, Survey, Reference, and text fields.
 - `Cmd/Ctrl + =` / `Cmd/Ctrl + -`: Zoom In / Out in loupe; in Grid, `Cmd/Ctrl + =` opens active photo at Fit (`Cmd/Ctrl + -` no-op).
+- **Export module:** `Z`, `Space`, `Cmd/Ctrl + =`, `Cmd/Ctrl + -` and `Cmd/Ctrl + Alt + 0` zoom its preview, not the loupe; `Cmd/Ctrl + 0` fits it (there only).
 
 ## Keyword Sets
 

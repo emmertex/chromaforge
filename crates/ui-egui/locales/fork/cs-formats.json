@@ -206,6 +206,7 @@
   "Not carried over from “{}” (configure manually): {}": "Nepřevzato z „{}“ (nastavte ručně): {}",
   "Not emailed: {why}. The photos are in {dir}": "Neodesláno e-mailem: {why}. Fotografie jsou v {dir}",
   "Not in a collection on {device}": "V žádné sbírce na {device}",
+  "Not the full size: a {n} px version is shown": "Není to plná velikost: zobrazena je verze {n} px",
   "Not updated automatically: {reason}": "Neaktualizuje se automaticky: {reason}",
   "Not {}": "Není to {}",
   "Not {}: keep this face unknown": "Není to {}: obličej zůstane neznámý",

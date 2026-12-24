@@ -1002,6 +1002,11 @@ pub(crate) fn contact_sheet_command(app: &mut LccApp, p: &Value) -> Result<Value
 
 /// Handle UI commands; `None` means "not a UI command — send it to the engine".
 pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    // on the Export tab the zoom commands are its preview's, never the loupe's (before any view's own)
+    if app.ui.module == crate::module::ModuleId::Export && crate::export_zoom::is_zoom_command(id) {
+        app.export_zoom.command(id);
+        return Some(Ok(Value::Null));
+    }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id == "ui.dock.reset", p));
     }

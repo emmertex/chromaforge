@@ -211,6 +211,7 @@
   "Not carried over from “{}” (configure manually): {}": "Ei siirretty kohteesta ”{}” (määritä käsin): {}",
   "Not emailed: {why}. The photos are in {dir}": "Ei lähetetty sähköpostilla: {why}. Kuvat ovat kansiossa {dir}",
   "Not in a collection on {device}": "Ei missään kokoelmassa laitteella {device}",
+  "Not the full size: a {n} px version is shown": "Ei täysi koko: näytössä on {n} px:n versio",
   "Not updated automatically: {reason}": "Ei päivitetä automaattisesti: {reason}",
   "Not {}": "Ei {}",
   "Not {}: keep this face unknown": "Ei {}: tämä kasvo jää tuntemattomaksi",
