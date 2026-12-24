@@ -588,8 +588,11 @@ impl Plan {
     }
 
     /// Record that the user confirmed going on without a lock that can be held (the library is on a file system that does
-    /// not lock).
+    /// not lock). Where it does not, the report says so: a restore that was confirmed without being previewed shows it too.
     pub fn allow_unlocked(&mut self) {
+        if self.lock_unsupported() && !self.unlocked_ok {
+            self.report.notes.push(RESTORED_UNLOCKED.into());
+        }
         self.unlocked_ok = true;
     }
 
@@ -864,7 +867,7 @@ const PROBE_SUFFIX: &str = ".probe.tmp";
 
 /// Each folder above `path` that is there is a real folder of the library, not a link to somewhere else (a rename through a link
 /// would move files in and out of whatever it names).
-fn parents_are_real_folders(dir: &Path, path: &str) -> Result<(), RestoreError> {
+pub(crate) fn parents_are_real_folders(dir: &Path, path: &str) -> Result<(), RestoreError> {
     let mut at = dir.to_path_buf();
     let mut parts = path.split('/').peekable();
     while let Some(part) = parts.next() {
@@ -1009,7 +1012,13 @@ pub(crate) fn refuse_unfinished(dir: &Path) -> Result<(), RestoreError> {
     match crate::restore_journal::state(dir) {
         crate::restore_journal::JournalState::Absent => Ok(()),
         crate::restore_journal::JournalState::Present(d) if !d.blocks_open() => Ok(()),
-        _ => Err(refused("An earlier restore of this library did not finish. Finish it or roll it back first.")),
+        crate::restore_journal::JournalState::Present(_) => {
+            Err(refused("An earlier restore of this library did not finish. Finish it or roll it back first."))
+        }
+        // (it can't be finished or rolled back while it can't be read, so the reason is what helps)
+        crate::restore_journal::JournalState::Unreadable(why) => {
+            Err(refused(format!("The library holds the record of an earlier restore that can't be used, so it is not restored over: {why}")))
+        }
     }
 }
 
@@ -1470,7 +1479,7 @@ fn top_of(path: &str) -> &str {
     path.split('/').next().unwrap_or(path)
 }
 
-fn same_path(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     // (a bind mount or firmlink gives one folder two canonical paths)
     if crate::safe_file::same_file(a, b) {
         return true;
@@ -1551,6 +1560,9 @@ fn check_listed(backup: &Path, manifest: &Manifest, contents: &Contents, notes: 
 fn store_next(path: &Path) -> Result<Option<u64>, String> {
     crate::db::CatalogDb::open(path).and_then(|db| db.standing()).map(|s| s.head_next_photo).map_err(|e| e.to_string())
 }
+
+const RESTORED_UNLOCKED: &str = "This drive can't lock the catalog, so it was restored without the lock: a second program or computer that \
+had it open could have changed it meanwhile.";
 
 const SETTINGS_LOST: &str = "The library's catalog settings can't be read, so its backup folder, preview settings and window layout go back to \
 their defaults. The file as it is now is kept with what the restore sets aside.";

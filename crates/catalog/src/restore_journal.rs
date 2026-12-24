@@ -31,7 +31,8 @@ pub const JOURNAL_FILE: &str = "restore.journal";
 pub const FORMAT: u32 = 1;
 /// The most a journal is read as.
 const MAX_BYTES: u64 = 16 << 20;
-/// The most targets a journal lists (a restore has a few dozen).
+/// The most targets a journal lists (a restore has a few dozen, and up to 50,000 more for files added to content-named
+/// folders).
 pub const MAX_TARGETS: usize = 100_000;
 /// How deep a target's path may go (`Immich/link/<account>.json` is three).
 const MAX_DEPTH: usize = 8;
@@ -110,13 +111,10 @@ pub struct Target {
     /// There was something at the path when the plan was made, and it is to be set aside (always so for `setAside`).
     pub original: bool,
     /// The staged copy is a folder, moved whole.
-    #[serde(default)]
     pub folder: bool,
     /// What the staged copy holds: its size (the sum of its files for a folder) and the number of files, which Finish
     /// checks before the restore is called done. Zero for `setAside`.
-    #[serde(default)]
     pub bytes: u64,
-    #[serde(default)]
     pub files: u64,
 }
 
@@ -141,7 +139,11 @@ pub struct RestoreJournal {
     pub backup: String,
     pub direction: Direction,
     pub targets: Vec<Target>,
-    /// Set when the restore is committed.
+    /// Every original is set aside, and the staged files are being put in. Recorded before the first of them goes in, so
+    /// that a file whose set-aside copy is missing is taken for a restored one only when it can be one.
+    #[serde(default)]
+    pub installing: bool,
+    /// Where the restored catalog stands: recorded with the first moves, and moved up once the library has been opened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored: Option<Restored>,
 }
@@ -260,7 +262,10 @@ pub fn valid_path(path: &str) -> Result<(), String> {
     }
     match class_of(first) {
         None => Err("is not a name of the library's table".into()),
-        Some(Class::BackupRoot | Class::Secret | Class::Transient | Class::SetAside) => Err("is not something a restore moves".into()),
+        // (every class is named: a new one is not movable until someone decides that it is)
+        Some(Class::BackupRoot | Class::Secret | Class::Transient | Class::SetAside | Class::Evidence) => {
+            Err("is not something a restore moves".into())
+        }
         // what other programs hold is never moved but for the files of it named here: the app's own records of them
         Some(Class::Foreign) => {
             let path = parts.join("/");
@@ -270,7 +275,7 @@ pub fn valid_path(path: &str) -> Result<(), String> {
                 Err("holds files that belong to other programs".into())
             }
         }
-        Some(_) => Ok(()),
+        Some(Class::Catalog | Class::UserMade | Class::Paired | Class::Bulky | Class::SessionState | Class::Undecided) => Ok(()),
     }
 }
 
@@ -293,8 +298,24 @@ pub fn state(dir: &Path) -> JournalState {
     match read(dir) {
         Ok(None) => JournalState::Absent,
         Ok(Some(j)) => JournalState::Present(j.direction),
-        Err(why) => JournalState::Unreadable(why),
+        // (a restore that says it is over left no half of anything: a record this version can't act on, one that names a
+        // file it does not know among them, is no reason to keep the library shut)
+        Err(why) => match over(&dir.join(JOURNAL_FILE)) {
+            Some(direction) => JournalState::Present(direction),
+            None => JournalState::Unreadable(why),
+        },
     }
+}
+
+/// The direction of the journal at `file` when it is one of a restore that is over, read for that alone.
+fn over(file: &Path) -> Option<Direction> {
+    #[derive(Deserialize)]
+    struct Over {
+        direction: String,
+    }
+    let bytes = crate::safe_file::read_no_follow_max(file, MAX_BYTES).ok()?;
+    let journal: Over = serde_json::from_slice(&bytes).ok()?;
+    [Direction::Committed, Direction::RolledBack].into_iter().find(|d| d.key() == journal.direction)
 }
 
 /// A restore is unfinished in `dir`, or has left a record that can't be read: the folder must not be opened, migrated or
@@ -332,6 +353,16 @@ pub fn read_file(file: &Path) -> Result<Option<RestoreJournal>, String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{JOURNAL_FILE} can't be read: {e}")),
     };
+    // (the format first: a newer one may hold words this version can't parse at all)
+    #[derive(Deserialize)]
+    struct Head {
+        format: u32,
+    }
+    if let Ok(head) = serde_json::from_slice::<Head>(&bytes)
+        && head.format > FORMAT
+    {
+        return Err(format!("{JOURNAL_FILE} can't be used: it is journal format {}; this version reads format {FORMAT} and older", head.format));
+    }
     let journal: RestoreJournal = serde_json::from_slice(&bytes).map_err(|e| format!("{JOURNAL_FILE} isn't a restore's journal: {e}"))?;
     journal.validate().map_err(|why| format!("{JOURNAL_FILE} can't be used: {why}"))?;
     Ok(Some(journal))

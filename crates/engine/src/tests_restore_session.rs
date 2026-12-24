@@ -129,6 +129,7 @@ fn the_library_opens_again_only_after_a_close_and_never_with_a_restore_unfinishe
         backup: made.display().to_string(),
         direction: rj::Direction::Forward,
         targets: plan.targets().to_vec(),
+        installing: false,
         restored: Some(plan.restored()),
     };
     let mut plan = plan;

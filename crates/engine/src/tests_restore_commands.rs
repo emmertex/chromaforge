@@ -101,6 +101,7 @@ fn a_restore_that_stopped_is_finished_or_rolled_back_by_command_in_a_library_tha
         backup: "a backup".to_string(),
         direction,
         targets: vec![Target { path: "people.json".into(), kind: Kind::Replace, original: true, folder: false, bytes: 1, files: 1 }],
+        installing: false,
         restored: Some(Restored::default()),
     };
     // a record that says the restore had not begun to move: rolled back, the library is as it was and opens
@@ -157,6 +158,7 @@ fn a_library_that_does_not_open_again_after_a_restore_takes_no_commands() {
         backup: "a backup".to_string(),
         direction: Direction::Forward,
         targets: vec![Target { path: "people.json".into(), kind: Kind::Replace, original: true, folder: false, bytes: 1, files: 1 }],
+        installing: false,
         restored: Some(Restored::default()),
     };
     rj::write(lib.path(), &journal).unwrap();
