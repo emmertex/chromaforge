@@ -220,6 +220,10 @@ pub fn value(app: &LccApp, target: &str) -> Option<f64> {
             "ui.brushSize" => f64::from(app.ui.brush_set(app.ui.brush_erasing()).size),
             "ui.brushFeather" => f64::from(app.ui.brush_set(app.ui.brush_erasing()).feather),
             "ui.brushFlow" => f64::from(app.ui.brush_set(app.ui.brush_erasing()).flow),
+            "ui.brushDensity" => f64::from(app.ui.brush_set(app.ui.brush_erasing()).density),
+            "ui.brushAutoRange" => f64::from(app.ui.brush_auto_range),
+            "ui.maskOverlayOpacity" => f64::from(app.ui.mask_overlay_opacity),
+            "ui.spotsThreshold" => f64::from(app.ui.spots_threshold),
             "ui.removeSize" => f64::from(app.ui.remove_size) * 1000.0,
             "ui.removeFeather" => f64::from(app.ui.remove_feather),
             "ui.removeOpacity" => f64::from(app.ui.remove_opacity),
@@ -242,20 +246,28 @@ fn zoom_percent(app: &LccApp) -> f64 {
     }
 }
 
+/// Puts interface value `target` (a [`ls::targets::TargetKind::Ui`] target: a brush, overlay, Remove or spots slider, the
+/// zoom) at `v`, held to the target's range. Not document state: nothing is recorded for Undo. The one place the panels'
+/// sliders for these values write, and what the `ui.setValue` command runs (so a script, MCP and a control surface move the
+/// same value a drag does). An id that is no such target changes nothing (`ui.setValue` refuses it first).
 pub(crate) fn set_ui_value(app: &mut LccApp, target: &str, v: f64) {
-    let Some(spec) = ls::targets::target_spec(target) else { return };
+    let Some(spec) = ls::targets::target_spec(target).filter(|s| s.kind == TargetKind::Ui) else { return };
     let v = spec.clamp(v) as f32;
     match target {
-        "ui.brushSize" | "ui.brushFeather" | "ui.brushFlow" => {
+        "ui.brushSize" | "ui.brushFeather" | "ui.brushFlow" | "ui.brushDensity" => {
             let erase = app.ui.brush_erasing();
             let mut s = app.ui.brush_set(erase);
             match target {
                 "ui.brushSize" => s.size = v,
                 "ui.brushFeather" => s.feather = v,
-                _ => s.flow = v,
+                "ui.brushFlow" => s.flow = v,
+                _ => s.density = v,
             }
             app.ui.set_brush_set(erase, s);
         }
+        "ui.brushAutoRange" => app.ui.brush_auto_range = v,
+        "ui.maskOverlayOpacity" => app.ui.mask_overlay_opacity = v,
+        "ui.spotsThreshold" => app.ui.spots_threshold = v,
         "ui.removeSize" => {
             app.ui.remove_size = (v / 1000.0).clamp(0.001, 0.25);
             if app.session.picked_spot().is_some() {
@@ -415,7 +427,7 @@ pub fn context_key(app: &LccApp) -> String {
         RightPanel::RedEye => Some("redeye"),
         _ => None,
     };
-    let section = app.ui.open_sections.last().map(String::as_str);
+    let section = app.ui.last_opened_section();
     let tool = match app.ui.tool.as_str() {
         "" => None,
         t => Some(t),

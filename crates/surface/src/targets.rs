@@ -92,19 +92,27 @@ const MASK: &[Static] = &[
     st("mask.texture", "Texture", "Mask", -100.0, 100.0, 0.0, 1.0, 0),
     st("mask.clarity", "Clarity", "Mask", -100.0, 100.0, 0.0, 1.0, 0),
     st("mask.dehaze", "Dehaze", "Mask", -100.0, 100.0, 0.0, 1.0, 0),
-    st("mask.hue", "Hue", "Mask", -100.0, 100.0, 0.0, 1.0, 0),
+    // degrees, as the panel and the stored mask have it (a stored 150 must not be clamped to 100 by the next turn of a knob)
+    st("mask.hue", "Hue", "Mask", -lcc_develop::LOCAL_HUE_MAX, lcc_develop::LOCAL_HUE_MAX, 0.0, 1.0, 0),
     st("mask.saturation", "Saturation", "Mask", -100.0, 100.0, 0.0, 1.0, 0),
     st("mask.sharpness", "Sharpness", "Mask", -100.0, 100.0, 0.0, 1.0, 0),
     st("mask.noise", "Noise", "Mask", -100.0, 100.0, 0.0, 1.0, 0),
-    st("mask.moire", "Moire", "Mask", -100.0, 100.0, 0.0, 1.0, 0),
+    st("mask.moire", "Moiré", "Mask", -100.0, 100.0, 0.0, 1.0, 0),
     st("mask.defringe", "Defringe", "Mask", -100.0, 100.0, 0.0, 1.0, 0),
     st("mask.amount", "Amount", "Mask", 0.0, 200.0, 100.0, 1.0, 0),
 ];
 
+/// The interface values a control surface or `ui.setValue` can move, with the range and starting value each slider of the
+/// panels has (the Masking brush's are the app's `BrushPreset::default()`: a double-click on a slider and a surface's
+/// reset go to the same value, which the app's tests hold these to).
 const UI: &[Static] = &[
-    st("ui.brushSize", "Brush Size", "Brush", 1.0, 100.0, 16.0, 1.0, 0),
+    st("ui.brushSize", "Brush Size", "Brush", 1.0, 100.0, 15.0, 1.0, 0),
     st("ui.brushFeather", "Brush Feather", "Brush", 0.0, 100.0, 50.0, 1.0, 0),
     st("ui.brushFlow", "Brush Flow", "Brush", 1.0, 100.0, 60.0, 1.0, 0),
+    st("ui.brushDensity", "Brush Density", "Brush", 0.0, 100.0, 100.0, 1.0, 0),
+    st("ui.brushAutoRange", "Auto Mask Range", "Brush", -lcc_develop::AUTO_RANGE_MAX, lcc_develop::AUTO_RANGE_MAX, 0.0, 1.0, 0),
+    st("ui.maskOverlayOpacity", "Mask Overlay Opacity", "Mask", 0.0, 100.0, 50.0, 1.0, 0),
+    st("ui.spotsThreshold", "Spots Threshold", "Remove", 0.0, 100.0, 50.0, 1.0, 0),
     st("ui.removeSize", "Remove Size", "Remove", 1.0, 250.0, 20.0, 1.0, 0),
     st("ui.removeFeather", "Remove Feather", "Remove", 0.0, 100.0, 50.0, 1.0, 0),
     st("ui.removeOpacity", "Remove Opacity", "Remove", 0.0, 100.0, 100.0, 1.0, 0),
@@ -178,6 +186,47 @@ mod tests {
         let n = ids.len();
         ids.dedup();
         assert_eq!(ids.len(), n, "target ids are unique");
+    }
+
+    /// Review b64b #137: the Mask targets are the ranges `LocalAdjustments::clamped` keeps (the panel's sliders are held to the same
+    /// by the app's tests): the Hue is in degrees as stored, so a knob turn never pulls a stored value in, and no row offers a
+    /// value the mask would quietly cut.
+    #[test]
+    fn the_mask_targets_are_the_ranges_a_mask_keeps() {
+        let kept = |field: &str, v: f64| {
+            let mut j = serde_json::to_value(lcc_develop::LocalAdjustments::default()).unwrap();
+            j[field] = serde_json::json!(v);
+            let a: lcc_develop::LocalAdjustments = serde_json::from_value(j).unwrap();
+            // (a zero is not written to the JSON, so it reads back as 0)
+            serde_json::to_value(a.clamped()).unwrap()[field].as_f64().unwrap_or(0.0)
+        };
+        let masks: Vec<TargetSpec> = all_targets().into_iter().filter(|t| t.kind == TargetKind::Mask).collect();
+        assert_eq!(masks.len(), MASK.len());
+        for t in masks {
+            let field = mask_field(&t.id).unwrap();
+            assert_eq!(kept(field, t.min), t.min, "{}: the minimum is kept", t.id);
+            assert_eq!(kept(field, t.max), t.max, "{}: the maximum is kept", t.id);
+            assert_eq!(kept(field, t.min - 1.0), t.min, "{}: just below the minimum is held to it", t.id);
+            assert_eq!(kept(field, t.max + 1.0), t.max, "{}: just above the maximum is held to it", t.id);
+            assert!((t.min..=t.max).contains(&t.default), "{}: starts inside its range", t.id);
+        }
+        let hue = target_spec("mask.hue").unwrap();
+        assert_eq!((hue.min, hue.max), (-lcc_develop::LOCAL_HUE_MAX, lcc_develop::LOCAL_HUE_MAX), "degrees, not the old -100..100");
+        assert_eq!(hue.clamp(150.0), 150.0, "a stored 150 is not pulled in to 100");
+        assert_eq!(target_spec("mask.moire").unwrap().label, "Moiré");
+    }
+
+    /// Every interface target is inside its own range at its starting value, and the ones the Masking panel's sliders also
+    /// show use the panel's range (the app's `ui.setValue` test holds the brush ones to `BrushPreset::default()`).
+    #[test]
+    fn interface_targets_start_inside_their_range() {
+        for t in all_targets().into_iter().filter(|t| t.kind == TargetKind::Ui) {
+            assert!(t.min < t.max && (t.min..=t.max).contains(&t.default), "{}: {t:?}", t.id);
+        }
+        for id in ["ui.brushDensity", "ui.brushAutoRange", "ui.maskOverlayOpacity", "ui.spotsThreshold"] {
+            assert_eq!(target_spec(id).map(|t| t.kind), Some(TargetKind::Ui), "{id}");
+        }
+        assert_eq!(target_spec("ui.brushSize").unwrap().default, 15.0, "the brush's standard size, not 16");
     }
 
     #[test]

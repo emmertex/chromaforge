@@ -1229,7 +1229,13 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         }
         let mut market = super::marketplace::begin(s.outer == Outer::Marketplace);
         // Esc answers the Marketplace's signer question first (its Cancel); closes the window only with none up
-        let open = !crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx) || super::marketplace::esc_answers(&mut market);
+        // (a question is a layer over the manager, but the manager takes the Esc that answers it)
+        let esc = if super::marketplace::asking(&market) || s.update_ask.is_some() {
+            crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx)
+        } else {
+            crate::dialog_frame::esc_closes_in(app.ui.dialog.is_some(), app.text_focus, ctx, key())
+        };
+        let open = !esc || super::marketplace::esc_answers(&mut market);
         let mut closed = false;
         let shown = egui::Window::new(tr("Plug-in Manager"))
             .id(key())
@@ -2565,6 +2571,10 @@ fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &
                 "refused" => {
                     ui.weak(format!("{} {}", tr("can't be granted:"), state.field("reason").as_str().unwrap_or("")));
                 }
+                // a folder that was allowed and has gone: the grant stays
+                _ if state.field("exists").as_bool() == Some(false) => {
+                    ui.weak(tr("folder not found"));
+                }
                 _ => {}
             }
         });
@@ -2582,6 +2592,9 @@ fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &
                 ui.weak(format!("{} {}", tr("can't be granted:"), r.field("reason").as_str().unwrap_or("")));
             } else {
                 ui.weak(tr("chosen in Settings"));
+                if r.field("exists").as_bool() == Some(false) {
+                    ui.weak(tr("folder not found"));
+                }
             }
             if Button::new(tr("Revoke")).small().widget(format!("pluginRevokeChosen:{}:{i}", e.id)).show(ui).clicked() {
                 actions.push(("plugin.revoke", json!({"id": e.id, "group": r.field("group"), "value": value})));

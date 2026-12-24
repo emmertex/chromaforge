@@ -174,21 +174,28 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
 - **Keywords of the selection**: whole names, or grouped by parent.
 - **List User Presets first**, and whether this catalog keeps its own presets, profiles and habits.
 
+### Dragging a crop
+- **When dragging a crop, move**: **Photo** (the default) or **Crop box**. What a drag inside the crop box moves; see
+  [Crop and straighten](../../develop/crop/).
+
 ### Detail view and eye focus strip
 - **Show the Navigator while zoomed in**, **Hide filter text in Develop mode** and the **Info overlay** (Off, Info 1,
   Info 2; View ▸ View Options chooses the lines).
 - **Eye focus strip**: each person's sharper eye at 100 % across the top of the loupe, judged sharp, soft or blurry.
   Shown in the Library, and separately **while browsing a folder** before import. Pointing at the strip shows an
   **eye** (zooms the loupe to 100 % on that eye) and a **✕** (hides the strip; its switch in the
-  [quick settings bar](#quick-settings-bar) blinks twice so you know where to turn it back on).
+  [footer](#footer-switches) blinks twice so you know where to turn it back on).
 
-### Quick settings bar
-- Point at the empty stretch of the module bar between the identity plate and the module names: a row of switches
-  fades in, and out again when the pointer leaves. It holds the **info overlay** (Off, Info 1, Info 2), the
-  [on-screen overlay](#image-and-library-edits), the **eye focus strip**, **clipping**, the **focus point**, **face boxes**
-  and the **filmstrip**. A message in the status line there goes away as soon as the pointer arrives.
-- Each switch runs the same command as its menu item. Plug-ins can add their own buttons
-  ([Plug-ins](../../automate/plugins/)).
+### Footer switches
+- The toolbar at the bottom of the window holds the view switches, and which ones show depends on the module and the
+  view. In the loupe (Library and Develop): the **info overlay** (Off, Info 1, Info 2), the
+  [on-screen overlay](#image-and-library-edits), the **eye focus strip**, **clipping**, the **focus point**, **face boxes**,
+  the **filmstrip**, **before and after** and the **zoom** control. Compare and Survey, and each grid, show the ones that
+  apply there (auto advance, the film size, the thumbnail size). The on-screen overlay switch shows in every module.
+- When the window is too narrow for all of them, the ones that do not fit go into a **More** menu at the left end of the
+  switches. Each switch runs the same command as its menu item.
+- A message in the status line goes away after a while, or when you click it; pointing at the module bar no longer
+  dismisses it.
 
 ## Notifications
 How the app tells you what just happened. Two parts: a short message for each change you make (the overlay), and the
@@ -250,8 +257,9 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
 
 ### Tool Row and Masking
 - **Tool Row**: show or hide each button under the histogram (Crop, Remove, Red Eye, Masking, Browse Profiles, and
-  the Compact layout's Reset). Edit always stays. Right-click the row to do the same, or to move a button left or
-  right (`panel.show`, `panel.order`).
+  the Compact layout's Reset). Edit always stays. Right-click the row to do the same (`panel.show`). Drag a button
+  along the row to move it, in the Classic and Compact layouts alike; a line shows where it lands (`panel.order`).
+  The order is saved with the catalog.
 - **Detach the mask list** (off by default): the masks show in a window of their own over the photo, which you can
   move and resize. Feather, Refine Edges and the mask's sliders stay in the panel. Right-click the window, or a mask,
   to dock it again (`view.masksDetached {on}`).

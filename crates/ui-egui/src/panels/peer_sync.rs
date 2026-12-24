@@ -48,7 +48,7 @@ pub struct PeerSyncUi {
     polled: f64,
     seen: f64,
     pub(crate) finding: Option<f64>,
-    started: bool,
+    pub(crate) started: bool,
     name: String,
     name_loaded: bool,
     pub(crate) errors: BTreeMap<String, String>,
@@ -1074,7 +1074,7 @@ pub fn dialogs(app: &mut LccApp, ctx: &egui::Context) {
         return;
     }
     let Some((album, name)) = undecided(app).into_iter().next() else { return };
-    if crate::dialog_frame::esc_closes(false, app.text_focus, ctx) {
+    if crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, egui::Id::new("syncUndecided")) {
         app.peer_sync.later.insert(album);
         return;
     }

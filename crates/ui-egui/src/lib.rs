@@ -63,6 +63,7 @@ mod cull_scan;
 pub mod date_picker;
 pub mod dialog_frame;
 pub mod dialog_look;
+pub mod disk_delete;
 pub mod display_set;
 pub mod dng_update_task;
 pub mod docking;
@@ -73,6 +74,7 @@ pub mod email_photo;
 mod enhance_pump;
 pub mod enhance_ui;
 pub mod export_module;
+pub mod export_popup;
 mod export_preview;
 pub mod export_task;
 pub mod eye_strip;
@@ -123,10 +125,12 @@ mod modern_sources;
 mod modern_swipe;
 pub mod module;
 pub mod motion;
+pub mod naming_box;
 mod notes_view;
 pub mod notifications;
 pub mod onboarding;
 pub mod overlay;
+pub mod overlay_commands;
 pub mod panel_widths;
 pub mod panels;
 pub mod pick;
@@ -138,7 +142,6 @@ pub mod preset_order;
 pub mod print_ui;
 pub mod progress;
 mod quality_scan;
-pub mod quick_bar;
 pub mod rating;
 pub mod read_originals;
 pub mod recheck;
@@ -159,6 +162,7 @@ pub mod slideshow_show;
 pub mod slideshow_ui;
 pub mod soft_keyboard;
 pub mod softpaint;
+mod source_pick;
 pub mod space_hand;
 pub mod speed_edit;
 pub mod stack;
@@ -264,6 +268,8 @@ mod tests_crop_frame;
 #[cfg(test)]
 mod tests_crop_lock_kept;
 #[cfg(test)]
+mod tests_crop_move_box;
+#[cfg(test)]
 mod tests_crop_open_picture;
 #[cfg(test)]
 mod tests_crop_rotate;
@@ -302,6 +308,10 @@ mod tests_duplicates_ui;
 #[cfg(test)]
 mod tests_edit_layout;
 #[cfg(test)]
+mod tests_edit_panels;
+#[cfg(test)]
+mod tests_edit_sections;
+#[cfg(test)]
 mod tests_empty_library;
 #[cfg(test)]
 mod tests_enhance_dialog;
@@ -314,7 +324,15 @@ mod tests_esc_in_fields;
 #[cfg(test)]
 mod tests_export_custom_metadata;
 #[cfg(test)]
+mod tests_export_popup;
+#[cfg(test)]
 mod tests_export_preview;
+#[cfg(test)]
+mod tests_export_preview_screen;
+#[cfg(test)]
+mod tests_extend_keys;
+#[cfg(test)]
+mod tests_eye_blink;
 #[cfg(test)]
 mod tests_film_strip;
 #[cfg(test)]
@@ -331,6 +349,8 @@ mod tests_folder_add;
 mod tests_folder_drop;
 #[cfg(test)]
 mod tests_folder_poll;
+#[cfg(test)]
+mod tests_footer_switches;
 #[cfg(test)]
 mod tests_footer_tooltips;
 #[cfg(test)]
@@ -490,6 +510,8 @@ mod tests_overlay_on;
 #[cfg(test)]
 mod tests_panel_keys;
 #[cfg(test)]
+mod tests_panel_order;
+#[cfg(test)]
 mod tests_panel_restore;
 #[cfg(test)]
 mod tests_panel_widths;
@@ -533,8 +555,6 @@ mod tests_profiles_layout;
 mod tests_progress;
 #[cfg(test)]
 mod tests_quality_scan_ui;
-#[cfg(test)]
-mod tests_quick_bar;
 #[cfg(test)]
 mod tests_quit_unsaved;
 #[cfg(test)]
@@ -580,6 +600,8 @@ mod tests_settings_tab_row;
 #[cfg(test)]
 mod tests_settings_window;
 #[cfg(test)]
+mod tests_side_column_panels;
+#[cfg(test)]
 mod tests_slider_drag;
 #[cfg(test)]
 mod tests_slider_reset;
@@ -587,6 +609,10 @@ mod tests_slider_reset;
 mod tests_slideshow_show;
 #[cfg(test)]
 mod tests_solo_sections;
+#[cfg(test)]
+mod tests_source_rules_ui;
+#[cfg(test)]
+mod tests_source_union_ui;
 #[cfg(test)]
 mod tests_space_hand;
 #[cfg(test)]
@@ -1309,6 +1335,9 @@ pub struct LccApp {
     /// The command a large job's question, or a refusal's offer to use the disk, is about: run again with the answer.
     /// Not in the dialog, which is copied every frame and this may name very many photos.
     pub(crate) pending_job: Option<(String, Value)>,
+    /// The pass ([`egui::Context::cumulative_pass_nr`]) in which [`LccApp::report_once`] last told of a failure: a click or a
+    /// drag that runs several commands is one interaction, and tells of its first failure once.
+    reported_pass: Option<u64>,
     /// The camera roll being listed for `file.addCameraRoll` (`camera_roll::poll`).
     pub(crate) pending_camera_roll: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
     /// The watched camera roll's listing in flight (`camera_roll::watch_tick`), apart from
@@ -1361,6 +1390,8 @@ pub struct LccApp {
     pub gesture: Option<panels::detail::Gesture>,
     /// The crop tool's view held still while the crop is dragged, rotated or straightened (issue #60).
     pub crop_layout: Option<panels::detail::CropLayout>,
+    /// Where the crop tool holds the photo with the crop box mode.
+    pub crop_hold: Option<panels::detail::CropHold>,
     /// Space is held over a tool on the photo: the view's hand has the pointer ([`space_hand`]).
     pub space_hand: Option<space_hand::SpaceHand>,
     /// A speed-edit key is held in Develop: a drag or scroll on the photo moves its slider ([`speed_edit`]).
@@ -1410,8 +1441,8 @@ pub struct LccApp {
     pub(crate) hq_drag: region::HqDrag,
     /// The eye focus strip's results and crops (`view.eyeFocus`).
     pub(crate) eye_strip: eye_strip::EyeStrip,
-    /// The quick settings bar in the module bar (`quick_bar`): its fade and the entry it flashes.
-    pub(crate) quick_bar: quick_bar::QuickBar,
+    /// The footer switch that blinks (the Eye Focus switch after the strip's ✕ hides the strip).
+    pub(crate) footer_flash: panels::footer_table::Flash,
     /// Where the activity stack ended last frame (None: not shown), so overlays under it keep clear.
     pub(crate) activity_bottom: Option<f32>,
     /// The eye job key of the photo the strip shows (for `ui.inspect`).
@@ -1609,6 +1640,13 @@ pub struct LccApp {
 }
 
 impl LccApp {
+    /// Whether work that starts by itself may begin: not while the launch's catalog read or format upgrade is still in
+    /// flight, when there is no catalog yet to start it on. True with a catalog open, with a problem window waiting
+    /// for a choice, and in a session that has no catalog.
+    pub fn catalog_ready(&self) -> bool {
+        !self.library_problem.as_ref().is_some_and(|p| p.opening || p.upgrading)
+    }
+
     /// A close the host started (⌘W, the close button) is answered by Open Catalog over the library on show, and the
     /// window stays. Not while a quit question is up or the quit is under way, with no library open (a catalog that
     /// couldn't be opened has its own window), or when switching catalogs isn't possible now (an import running):
@@ -1636,6 +1674,37 @@ impl LccApp {
             return false;
         }
         panels::library_problem::offer_list(self).is_ok()
+    }
+
+    /// A close the host started (⌘W, the close button) with a dialog or window over the photos open is Esc for the one
+    /// on top: the close is cancelled and the dialog gets the Esc, so it is cancelled exactly as Esc would, or stays
+    /// up when it can't be (one waiting for a running task). The catalog and the window are left alone. Not while the
+    /// quit is under way, with Open Catalog's list up (its own ⌘W rule, [`Self::close_opens_catalogs`]), or off macOS,
+    /// where the window's × is how the app is quit.
+    fn close_goes_to_dialog(&mut self) -> bool {
+        // (the quit questions, the tasks being stopped and the settings-file notice take no Esc: the close is theirs as before)
+        if !cfg!(target_os = "macos")
+            || self.quit_confirmed
+            || self.quit_prompt.is_some()
+            || self.task_drain.is_some()
+            || !self.notices.is_empty()
+            || self.session.restore_running()
+        {
+            return false;
+        }
+        if self.library_problem.as_ref().is_some_and(|p| p.chooser.is_some()) || !keyboard::modal_open(self) {
+            return false;
+        }
+        for pressed in [true, false] {
+            self.synthetic.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        true
     }
 
     /// (other systems: the close is a quit, as it always was)
@@ -1821,6 +1890,7 @@ impl LccApp {
             copied: None,
             pending_picks: vec![],
             pending_job: None,
+            reported_pass: None,
             pending_camera_roll: None,
             pending_camera_roll_watch: None,
             camera_roll_watch_at: None,
@@ -1843,6 +1913,7 @@ impl LccApp {
             widgets: vec![],
             gesture: None,
             crop_layout: None,
+            crop_hold: None,
             space_hand: None,
             speed_edit: None,
             brush_live: None,
@@ -1865,7 +1936,7 @@ impl LccApp {
             still_refine: Default::default(),
             hq_drag: Default::default(),
             eye_strip: Default::default(),
-            quick_bar: Default::default(),
+            footer_flash: Default::default(),
             activity_bottom: None,
             eye_key: None,
             whole_since: None,
@@ -2021,9 +2092,44 @@ impl LccApp {
     }
 
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
-        // (kept only where a yes would run the command again)
-        let again = (menubar::is_print_job(id) || matches!(id, "export.contactSheet" | "print.render")).then(|| params.clone());
+        let again = Self::asked_again(id, &params);
         self.run_typed(id, params).or_else(|e| self.ask_about(id, again, e))
+    }
+
+    /// What a yes to a large job's question runs again (kept only where it would).
+    fn asked_again(id: &str, params: &Value) -> Option<Value> {
+        (menubar::is_print_job(id) || matches!(id, "export.contactSheet" | "print.render")).then(|| params.clone())
+    }
+
+    /// [`LccApp::run`] for what a person did (a click, a drag, a key): the reply when the command worked; when it failed, the
+    /// error as an error toast (one per interaction, see [`LccApp::report_once`]) and `None`. A cancelled command is not a
+    /// failure and says nothing. The one way a panel runs a command whose failure the person has to hear of: a site that used
+    /// to be `let _ = app.run(id, params);` is `app.run_reported(ctx, id, params);`, and one that goes on with the reply
+    /// (`if let Ok(v) = app.run(..)`) is `if let Some(v) = app.run_reported(ctx, ..)`.
+    ///
+    /// Commands that belong together (begin, set and end of an interaction; a step that only makes sense after the one
+    /// before) are [`LccApp::run_sequence_reported`], which stops at the first failure.
+    pub fn run_reported(&mut self, ctx: &egui::Context, id: &str, params: Value) -> Option<Value> {
+        let again = Self::asked_again(id, &params);
+        match self.run_typed(id, params) {
+            Ok(reply) => Some(reply),
+            Err(e) if e.kind == ErrorKind::Cancelled => None,
+            Err(e) => match self.ask_about(id, again, e) {
+                Ok(reply) => Some(reply),
+                Err(message) => self.report_once(ctx, Err::<Value, String>(message)),
+            },
+        }
+    }
+
+    /// Commands that make one change in steps, run in order: the replies when every step worked; at the first failure the
+    /// error is reported (once) and the later steps are not run. (`develop.beginInteraction` … `develop.endInteraction` is
+    /// not one: the end is sent whether or not the middle worked, so it is a [`LccApp::run_reported`] of its own.)
+    pub fn run_sequence_reported(&mut self, ctx: &egui::Context, steps: Vec<(&str, Value)>) -> Option<Vec<Value>> {
+        let mut replies = Vec::with_capacity(steps.len());
+        for (id, params) in steps {
+            replies.push(self.run_reported(ctx, id, params)?);
+        }
+        Some(replies)
     }
 
     /// Names the photos in `params`, so that an answer is about the photos asked about, not whatever is selected
@@ -2792,6 +2898,27 @@ impl LccApp {
         self.toast_as(ctx, ToastKind::Error, text);
     }
 
+    /// [`LccApp::report`] for the several commands of one interaction: a click or a drag whose first command failed would
+    /// otherwise tell of every other failure it causes too (each a toast of its own, with another wording). The first failure of a
+    /// pass tells; later ones in the same pass are logged only, and the same text again in a later pass (a drag that goes on
+    /// failing) is the toast already there, kept.
+    pub fn report_once<T, E: Into<String>>(&mut self, ctx: &egui::Context, result: Result<T, E>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(e) => {
+                let text: String = e.into();
+                let pass = ctx.cumulative_pass_nr();
+                if self.reported_pass == Some(pass) {
+                    log::info!("also failed in this interaction: {text}");
+                } else {
+                    self.reported_pass = Some(pass);
+                    self.toast_error(ctx, text);
+                }
+                None
+            }
+        }
+    }
+
     /// How a command or operation ended, as far as the user must be told: the value when it worked (nothing is
     /// said; the overlay reports what changed), else the error as an error toast. The one way to say a failure.
     pub fn report<T, E: Into<String>>(&mut self, ctx: &egui::Context, result: Result<T, E>) -> Option<T> {
@@ -3212,6 +3339,10 @@ impl LccApp {
         if !matches!(self.ui.dialog, Some(state::Dialog::Export { .. })) {
             export_preview::forget(self, ctx);
         }
+        // a session saved on the Export module opens on Library in the new look, where Export is a popup
+        if self.ui.module == module::ModuleId::Export && self.compact() {
+            let _ = self.run("module.library", serde_json::json!({}));
+        }
         self.lap(&mut lap, "logic.display");
         self.logic_inner(ctx);
         self.perf.logic_ms = now_ms() - t0;
@@ -3262,7 +3393,8 @@ impl LccApp {
             let own = std::mem::take(&mut self.app_closing);
             let allowed = std::mem::take(&mut self.quit_closing);
             // (on macOS ⌘W and the close button leave the app running: Open Catalog comes over the catalog)
-            if !allowed && ((!own && self.close_opens_catalogs()) || !panels::notices::may_close(self)) {
+            // (a dialog open takes the close as its Esc, before the rules for the catalog and the window)
+            if !allowed && ((!own && (self.close_goes_to_dialog() || self.close_opens_catalogs())) || !panels::notices::may_close(self)) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
         }
@@ -3341,7 +3473,11 @@ impl LccApp {
         self.preview_build_status(ctx);
         self.save_status(ctx);
         self.lap(&mut lap, "logic.status");
-        panels::faces::pump(self, ctx);
+        // (the starters that act on the catalog by themselves wait for the launch open: `catalog_ready`)
+        let ready = self.catalog_ready();
+        if ready {
+            panels::faces::pump(self, ctx);
+        }
         self.lap(&mut lap, "logic.faces");
         #[cfg(not(target_arch = "wasm32"))]
         panels::connections::pump(self, ctx);
@@ -3349,7 +3485,9 @@ impl LccApp {
         #[cfg(not(target_arch = "wasm32"))]
         panels::publish::pump(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        panels::peer_sync::pump(self, ctx);
+        if ready {
+            panels::peer_sync::pump(self, ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         panels::peer_sync::dialogs(self, ctx);
         self.lap(&mut lap, "logic.deviceSync");
@@ -3363,7 +3501,9 @@ impl LccApp {
                 self.toast(ctx, crate::i18n::tr("Updated the edits saved in the external editor"));
             }
         }
-        folder_poll::tick(self, ctx, focused && !self.ui.was_focused);
+        if ready {
+            folder_poll::tick(self, ctx, focused && !self.ui.was_focused);
+        }
         camera_roll::watch_tick(self, ctx, focused && !self.ui.was_focused);
         if let Some(url) = self.pending_link.take() {
             folder_poll::follow_link(self, ctx, &url);
@@ -3382,7 +3522,8 @@ impl LccApp {
         if let Some(folder) = self.session.import_defaults.auto_active_folder().cloned() {
             const LABEL: &str = "Auto Import";
             let now = ctx.input(|i| i.time);
-            if now - self.ui.auto_import_at >= 3.0
+            if ready
+                && now - self.ui.auto_import_at >= 3.0
                 && !import::running(self)
                 && self.sync_run.is_none()
                 && self.lightroom.is_none()
@@ -3502,10 +3643,15 @@ impl LccApp {
         self.lap(&mut lap, "logic.cullScan");
         panels::right::dust_pump(self, ctx);
         self.lap(&mut lap, "logic.dust");
-        panels::faces::pump(self, ctx);
+        if ready {
+            panels::faces::pump(self, ctx);
+        }
         self.lap(&mut lap, "logic.faces");
-        // (lapped inside: focus points, source colours, search indexing)
-        focus_scan::pump(self, ctx);
+        // (lapped inside: focus points, source colours, search indexing; they start work on their own, so not
+        // while the launch open is still reading the catalog)
+        if ready {
+            focus_scan::pump(self, ctx);
+        }
         lap = now_ms();
         eye_strip::reject_pump(self);
         self.faces_detect_pump();
@@ -5289,6 +5435,14 @@ mod tests_display_truth;
 mod tests_docking_acceptance;
 #[cfg(test)]
 mod tests_external_control;
+#[cfg(test)]
+mod tests_fix_edit;
+#[cfg(test)]
+mod tests_fix_foundation;
+#[cfg(test)]
+mod tests_fix_masking;
+#[cfg(test)]
+mod tests_fix_right;
 #[cfg(test)]
 mod tests_grid_empty_click;
 #[cfg(test)]

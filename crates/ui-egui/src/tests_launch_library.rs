@@ -672,6 +672,144 @@ fn closing_the_window_quits_when_the_setting_is_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// ⌘W (the same host request as the close button) with a dialog over the photos is Esc for the dialog: it closes, and
+/// the catalog, Open Catalog and the app are left as they were. A second ⌘W, with none left, is the plain close.
+#[cfg(target_os = "macos")]
+#[test]
+fn closing_the_window_with_a_dialog_open_closes_only_the_dialog() {
+    use crate::state::Dialog;
+    let dir = temp("close-dialog");
+    let (mut h, first, _) = opened_last(&dir);
+    settle(&mut h);
+    let on_show = |h: &Headless| h.app.session.library.as_ref().map(|l| l.dir.to_string_lossy().into_owned());
+    let open: [(&str, fn(&mut Headless), fn(&Headless) -> bool); 4] = [
+        ("a dialog", |h| h.app.ui.dialog = Some(Dialog::RenameAlbum { id: 1, name: "x".into() }), |h| h.app.ui.dialog.is_some()),
+        ("a catalog dialog", |h| h.app.run("catalog.new", json!({})).map(drop).unwrap(), |h| h.app.catalog_ui.dialog.is_some()),
+        ("the help", |h| h.app.help.open = true, |h| h.app.help.open),
+        (
+            "the Plug-in Manager",
+            |h| drop(h.request("engine.execute", json!({"command": "plugins.manager", "params": {"open": true}}), T)),
+            |h| crate::keyboard::plugin_window_open(&h.app),
+        ),
+    ];
+    for (what, show, is_up) in open {
+        show(&mut h);
+        settle(&mut h);
+        assert!(is_up(&h), "{what} is up");
+        h.window_commands.clear();
+        close_from_host(&mut h);
+        assert!(kept_open(&h), "{what}: the close is cancelled");
+        assert!(!is_up(&h), "{what}: ⌘W closes it");
+        assert!(h.app.library_problem.is_none(), "{what}: Open Catalog doesn't come over the catalog");
+        assert!(!h.quit_requested(), "{what}: the app keeps running");
+        assert_eq!(on_show(&h), Some(first.clone()), "{what}: the catalog is untouched");
+    }
+    // a quit question takes no Esc, so the close isn't turned into one: it is the plain close it was
+    h.app.quit_prompt = Some(crate::QuitPrompt::Unsaved("x".into()));
+    assert!(!h.app.close_goes_to_dialog(), "a quit question keeps the close");
+    h.app.quit_prompt = None;
+    // with none left, ⌘W is what it was: Open Catalog over the catalog
+    h.window_commands.clear();
+    close_from_host(&mut h);
+    assert!(h.app.library_problem.as_ref().is_some_and(|p| p.chooser.is_some()), "no dialog: Open Catalog shows");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With "Closing the window quits the app" on and a dialog open, ⌘W closes the dialog and doesn't quit; the next one quits.
+#[cfg(target_os = "macos")]
+#[test]
+fn closing_the_window_with_a_dialog_open_does_not_quit_when_the_setting_is_on() {
+    let dir = temp("close-dialog-quits");
+    let (mut h, _, _) = opened_last(&dir);
+    settle(&mut h);
+    h.app.ui.settings.close_window_quits = true;
+    h.app.exit_backup = Some(false);
+    h.app.help.open = true;
+    settle(&mut h);
+    h.window_commands.clear();
+    close_from_host(&mut h);
+    assert!(kept_open(&h) && !h.app.help.open && !h.quit_requested(), "the dialog closes, the app stays");
+    h.window_commands.clear();
+    close_from_host(&mut h);
+    assert!(!kept_open(&h), "the next ⌘W is the quit");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With a dialog and a catalog dialog both open, the dialog is the one drawn on top (it moves itself to the top each
+/// frame): one Esc closes only it, and the next closes the catalog dialog; ⌘W, which is answered as an Esc, does the same.
+#[test]
+fn esc_with_dialogs_stacked_closes_only_the_top_one() {
+    use crate::state::Dialog;
+    let dir = temp("esc-stacked");
+    let (mut h, _, _) = opened_last(&dir);
+    settle(&mut h);
+    let stack = |h: &mut Headless| {
+        h.app.run("catalog.new", json!({})).unwrap();
+        h.app.ui.dialog = Some(Dialog::RenameAlbum { id: 1, name: "x".into() });
+        settle(h);
+        assert!(h.app.ui.dialog.is_some() && h.app.catalog_ui.dialog.is_some(), "both are up");
+    };
+    stack(&mut h);
+    h.request("ui.key", json!({"key": "Escape"}), T);
+    settle(&mut h);
+    let (dialog, catalog) = (h.app.ui.dialog.is_some(), h.app.catalog_ui.dialog.is_some());
+    assert!(!dialog && catalog, "the top one (the dialog) closes alone: dialog {dialog}, catalog dialog {catalog}");
+    h.request("ui.key", json!({"key": "Escape"}), T);
+    settle(&mut h);
+    assert!(h.app.catalog_ui.dialog.is_none(), "the next Esc closes the one beneath");
+    #[cfg(target_os = "macos")]
+    {
+        stack(&mut h);
+        close_from_host(&mut h);
+        assert!(h.app.ui.dialog.is_none() && h.app.catalog_ui.dialog.is_some(), "⌘W closes only the top one too");
+    }
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Plug-in Manager is drawn after the catalog dialogs, so it is the top of the two: one Esc closes it alone, and the
+/// next closes the catalog dialog.
+#[test]
+fn esc_with_the_plug_in_manager_over_a_catalog_dialog_closes_only_the_manager() {
+    let dir = temp("esc-plugins");
+    let (mut h, _, _) = opened_last(&dir);
+    settle(&mut h);
+    h.app.run("catalog.new", json!({})).unwrap();
+    h.request("engine.execute", json!({"command": "plugins.manager", "params": {"open": true}}), T);
+    settle(&mut h);
+    assert!(crate::keyboard::plugin_window_open(&h.app) && h.app.catalog_ui.dialog.is_some(), "both are up");
+    h.request("ui.key", json!({"key": "Escape"}), T);
+    settle(&mut h);
+    let (manager, catalog) = (crate::keyboard::plugin_window_open(&h.app), h.app.catalog_ui.dialog.is_some());
+    assert!(!manager && catalog, "the manager closes alone: manager {manager}, catalog dialog {catalog}");
+    h.request("ui.key", json!({"key": "Escape"}), T);
+    settle(&mut h);
+    assert!(h.app.catalog_ui.dialog.is_none(), "the next Esc closes the catalog dialog");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A quit question over a dialog is the top window and takes no Esc: Esc leaves both as they were, and the dialog
+/// beneath isn't closed unanswered.
+#[test]
+fn esc_over_a_quit_question_closes_nothing_behind_it() {
+    use crate::state::Dialog;
+    let dir = temp("esc-quit-question");
+    let (mut h, _, _) = opened_last(&dir);
+    settle(&mut h);
+    h.app.ui.dialog = Some(Dialog::Settings { tab: "general".into() });
+    h.app.quit_prompt = Some(crate::QuitPrompt::Unsaved("x".into()));
+    settle(&mut h);
+    h.request("ui.key", json!({"key": "Escape"}), T);
+    settle(&mut h);
+    assert!(h.app.ui.dialog.is_some(), "the dialog behind the question stays");
+    assert!(h.app.quit_prompt.is_some() && !h.quit_requested(), "and so does the question");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The setting is saved under its own key, off when a settings file doesn't have it, and read back.
 #[test]
 fn the_close_setting_is_saved_and_read_back() {

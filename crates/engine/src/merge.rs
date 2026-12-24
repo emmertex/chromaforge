@@ -16,6 +16,7 @@ use lcc_merge::pano::MAX_MEGAPIXELS;
 use lcc_merge::{Deghost, FocusOptions, Frame, HdrOptions, PanoOptions, Projection};
 use lcc_pipeline::{Quality, RenderRequest, SourceInfo};
 use lcc_raster::{Rgb32f, Rgba8};
+use lcc_raw::linear_source::{MergeMarker, MergeResult, photo_merge_software};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -176,12 +177,7 @@ pub(crate) fn pixel_shift_metadata(catalog: &lcc_catalog::Catalog, ids: &[PhotoI
         out.subject_code = m.subject_code.clone();
         out.alt_text = text(&m.alt_text);
         out.extended_description = text(&m.extended_description);
-        out.sublocation = text(&m.location);
-        out.city = text(&m.city);
-        out.state = text(&m.state);
-        out.country = text(&m.country);
-        out.country_code = text(&m.country_code);
-        out.gps = m.gps.map(|(latitude, longitude)| lcc_meta::Gps { latitude, longitude, altitude: None });
+        m.write_location(&mut out);
     }
     out
 }
@@ -448,9 +444,12 @@ impl MergeJob {
         let mut unread_opcodes = 0;
         let mut reference_path = None;
         let mut layers = None;
+        // what the file says it is (`linear_source`): the result, whether every photo was a Bayer raw, its size against theirs
+        let (mut result, mut bayer, mut scale) = (MergeResult::Hdr, true, 1.0f32);
         let (image, color, orientation, metadata, baseline, samples, crop, mut info, ghost) = match &self.kind {
             MergeKind::Hdr { hdr } => {
                 let frames = self.load_sources_as(&self.sources, false, progress, (0.0, 0.3), lcc_merge::HdrFrame::new)?;
+                bayer = frames.iter().all(|f| f.frame.bayer);
                 let want_layers = self.finish.layers.as_ref().filter(|_| self.preview.is_none());
                 let mut r = if let Some(lo) = want_layers {
                     let p = sub(0.3, 0.6);
@@ -482,12 +481,14 @@ impl MergeJob {
             }
             MergeKind::Panorama { pano } => {
                 let frames = self.load(true, progress, (0.0, 0.25))?;
+                (result, bayer) = (MergeResult::Panorama, frames.iter().all(|f| f.bayer));
                 let p = sub(0.25, 0.9);
                 let input_pixels = frame_pixel_count(&frames)?;
                 let available = merge_memory_bytes(crate::memory::total_ram(), crate::memory::budget());
                 let fit = fit_in_memory(pano, input_pixels as f64, crate::memory::total_ram());
                 let output_limit = panorama_output_pixel_limit(available, input_pixels)?;
                 let r = lcc_merge::pano::stitch_with_output_pixel_limit(frames, &fit, output_limit, &p).map_err(err)?;
+                scale = pano_scale(&r, self.work_scale);
                 let info = pano_info(&r, &self.sources, pano, &fit, self.work_scale);
                 (r.image, r.color, lcc_geom::Orientation::Normal, r.metadata, r.baseline_exposure, lcc_merge::DngSamples::U16, r.crop, info, None)
             }
@@ -513,6 +514,7 @@ impl MergeJob {
                 for (g, set) in self.sources.chunks(b).enumerate() {
                     let at = |t: f32| 0.6 * (g as f32 + t) / groups as f32;
                     let set = self.load_sources_as(set, false, progress, (at(0.0), at(0.5)), lcc_merge::HdrFrame::new)?;
+                    bayer &= set.iter().all(|f| f.frame.bayer);
                     let p = sub(at(0.5), at(1.0));
                     let r = lcc_merge::merge_hdr_frames(set, hdr, &p).map_err(err)?;
                     let mut f = Frame {
@@ -528,6 +530,7 @@ impl MergeJob {
                         unread_opcodes: 0,
                         wb_multipliers: r.wb_multipliers,
                         display_referred: false,
+                        bayer,
                     };
                     f.orient();
                     merged.push(f);
@@ -538,6 +541,7 @@ impl MergeJob {
                 let fit = fit_in_memory(pano, input_pixels as f64, crate::memory::total_ram());
                 let output_limit = panorama_output_pixel_limit(available, input_pixels)?;
                 let r = lcc_merge::pano::stitch_with_output_pixel_limit(merged, &fit, output_limit, &p).map_err(err)?;
+                (result, scale) = (MergeResult::HdrPanorama, pano_scale(&r, self.work_scale));
                 let mut info = pano_info(&r, &self.sources, pano, &fit, self.work_scale);
                 info["bracket"] = json!(b);
                 (r.image, r.color, lcc_geom::Orientation::Normal, r.metadata, r.baseline_exposure, lcc_merge::DngSamples::Half, r.crop, info, None)
@@ -551,6 +555,7 @@ impl MergeJob {
                 let kept: std::sync::Mutex<std::collections::HashMap<usize, Frame>> = Default::default();
                 let reuse = small == self.preview;
                 let no_colour = |_: &mut lcc_raw::RawImage, _: &[u8]| None;
+                let all_bayer = std::sync::atomic::AtomicBool::new(true);
                 let load = |i: usize, what: Load| {
                     if what == Load::Stack
                         && let Some(f) = kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&i)
@@ -574,6 +579,7 @@ impl MergeJob {
                         MergeError::Decode(m) => MergeError::Decode(format!("{path}: {m}")),
                         e => e,
                     })?;
+                    all_bayer.fetch_and(f.bayer, std::sync::atomic::Ordering::Relaxed);
                     if reuse && what == Load::Align {
                         kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(i, f.clone());
                     }
@@ -581,6 +587,7 @@ impl MergeJob {
                 };
                 let p = sub(0.0, 0.9);
                 let mut r = lcc_merge::stack_focus(self.sources.len(), &load, focus, &p).map_err(err)?;
+                (result, bayer) = (MergeResult::FocusStack, all_bayer.load(std::sync::atomic::Ordering::Relaxed));
                 lens = std::mem::take(&mut r.lens);
                 unread_opcodes = r.unread_opcodes;
                 reference_path = self.sources.get(r.reference).map(|s| s.1.as_str());
@@ -604,13 +611,15 @@ impl MergeJob {
                 self.sources.iter().map(|(_, p)| std::path::Path::new(p).file_name().and_then(|n| n.to_str()).unwrap_or(p)).collect();
             metadata.caption = Some(format!("Merged from {}", names.join(", ")));
         }
-        metadata.software = Some(format!("{} Photo Merge", lcc_brand::DISPLAY_NAME));
-        let dng = lcc_merge::write_linear_dng(&image, &color, orientation, &metadata, baseline, samples, &lens, unread_opcodes).map_err(|e| {
-            match (&e, reference_path) {
-                // (the refusal is about one file: say which)
-                (lcc_merge::MergeError::OpcodesUnread(_), Some(path)) => format!("{path}: {e}"),
-                _ => err(e),
-            }
+        metadata.software = Some(photo_merge_software());
+        // (a preview is made of small versions of the photos, whose noise is not that of a demosaic: it says nothing of them)
+        let marker = MergeMarker { result, bayer: bayer && self.preview.is_none(), scale };
+        let written =
+            lcc_merge::write_photo_merge_dng(&image, &color, orientation, &metadata, baseline, samples, &lens, unread_opcodes, Some(&marker));
+        let dng = written.map_err(|e| match (&e, reference_path) {
+            // (the refusal is about one file: say which)
+            (lcc_merge::MergeError::OpcodesUnread(_), Some(path)) => format!("{path}: {e}"),
+            _ => err(e),
         })?;
         info["width"] = json!(image.width);
         info["height"] = json!(image.height);
@@ -621,6 +630,13 @@ impl MergeJob {
         progress(1.0, "Done");
         Ok(MergeOutput { dng, preview, crop, info, layers })
     }
+}
+
+/// The panorama's pixels per pixel of its photos, along one axis: below 1 when a limit made it smaller, or when the photos
+/// were read smaller (`work`).
+fn pano_scale(r: &lcc_merge::PanoResult, work: Option<WorkScale>) -> f32 {
+    let megapixels = (r.image.width * r.image.height) as f64 / 1e6;
+    (megapixels / (r.native_megapixels * work.map_or(1.0, |w| w.area))).sqrt() as f32
 }
 
 /// `asked` is what the command asked for, `fit` what ran (held to memory): when the panorama came

@@ -383,7 +383,7 @@ fn dng_export_reads_the_raw_with_the_cameras_chosen_decoder() {
     let exported = exported.unwrap();
     assert!(calls >= 1, "the DNG export never reached the camera's chosen decoder");
     // the DNG holds LibRaw's mosaic (34 x 24 with a masked border), not the 16-px-wide file's own
-    let back = lcc_raw::decode(&exported.bytes).unwrap();
+    let back = lcc_raw::decode(&exported.contents().unwrap()).unwrap();
     assert_eq!((back.width, back.height), (34, 24), "the DNG was not written from the chosen decoder's mosaic");
 }
 

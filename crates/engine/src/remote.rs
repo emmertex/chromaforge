@@ -405,6 +405,7 @@ pub(crate) fn sha1_pending(s: &crate::Session, limit: usize) -> Vec<(PhotoId, St
 
 /// Hash `batch` on a worker thread.
 pub(crate) fn spawn_sha1(tx: Sender<Msg>, batch: Vec<(PhotoId, String)>) {
+    // (no row: batches follow each other while photos wait, so a row would never leave; this only reads files)
     std::thread::spawn(move || {
         let out = batch
             .into_iter()

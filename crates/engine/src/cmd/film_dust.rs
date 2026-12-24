@@ -30,6 +30,14 @@ enum Source {
 
 /// The mask Film Dust makes of the infrared pass is named this, and a new one replaces it.
 pub const MASK_NAME: &str = "Film dust (infrared)";
+
+/// The film-dust mask of `d`: the one [`film_dust_mask`] made, found by [`MASK_NAME`] (the Remove panel's "Edit as Mask"
+/// and the command both ask here, so they always agree on which mask it is). Still the name, which the photographer can
+/// change: a stable marker on the mask itself would be a catalog format change (sync), left to the device-sync owner.
+pub fn find_mask(d: &lcc_develop::DevelopSettings) -> Option<u32> {
+    d.masks.iter().find(|m| m.name == MASK_NAME).map(|m| m.id)
+}
+
 /// The grid a film-dust mask is stored on (the stored segmentation's side): dust is small, so the finest the
 /// mask format keeps.
 const MASK_SIDE: usize = lcc_develop::segmask::MAX_SIDE;

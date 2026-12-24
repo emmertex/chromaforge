@@ -1077,6 +1077,30 @@ fn an_online_look_up_that_fails_part_way_keeps_the_places_it_found_and_says_so()
     assert_eq!(city(&h, ids[0]), "");
 }
 
+/// The Look Up button's lookup is a row in the activity list that can be stopped: stopping it applies none of the
+/// places, says nothing (the person asked for it), and the row is gone afterwards.
+#[test]
+fn stopping_the_look_up_row_applies_no_places_and_shows_no_error() {
+    let mut h = demo();
+    run(&mut h, "module.map", json!({}));
+    let ids: Vec<lcc_catalog::PhotoId> = h.app.session.visible_cloned().into_iter().take(3).collect();
+    for id in &ids {
+        place_photo(&mut h, *id, ["", "", "", "", ""]);
+    }
+    let (endpoint, _) = fake_nominatim();
+    run(&mut h, "library.select", json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()}));
+    run(&mut h, "map.geocoder", json!({"provider": "online", "consent": true, "endpoint": endpoint}));
+    h.app.ui.toasts.clear();
+    assert_eq!(run(&mut h, "map.lookup", json!({}))["pending"], true);
+    let row = h.app.session.activity.list().into_iter().find(|t| t.kind == "geocode").expect("the lookup holds a row while it runs");
+    assert!(row.cancellable, "the row has a stop button");
+    h.app.session.activity.cancel(row.id).expect("the row can be stopped");
+    finish_map_jobs(&mut h);
+    assert!(ids.iter().all(|id| city(&h, *id).is_empty()), "a stopped lookup applies none of its places");
+    assert!(h.app.ui.toasts.iter().all(|t| t.kind != crate::toast::ToastKind::Error), "stopping is not an error: {:?}", h.app.ui.toasts);
+    assert!(h.app.session.activity.list().iter().all(|t| t.kind != "geocode"), "the row ends with the lookup");
+}
+
 /// A lookup whose very first request fails is an error and changes nothing, as in the engine.
 #[test]
 fn an_online_look_up_whose_first_request_fails_changes_nothing_and_says_why() {

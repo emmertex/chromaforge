@@ -1103,7 +1103,9 @@ impl CatalogDb {
         // their own: see `Journal::open`.)
         let read = match redb::ReadOnlyDatabase::open(&self.path) {
             Ok(db) => db.begin_read().map_err(dberr).and_then(|r| Self::format_of(&r)),
-            Err(_) => open_database_unwritten(&self.path).and_then(|db| db.begin_read().map_err(dberr)).and_then(|r| Self::format_of(&r)),
+            // (the database is held until the read is done: redb closes the file when it is dropped, and what it had not
+            // read by then fails as "Database has been closed")
+            Err(_) => open_database_unwritten(&self.path).and_then(|db| Self::format_of(&db.begin_read().map_err(dberr)?)),
         };
         match read {
             // a store that says it is another app's, or a newer format, may be a damaged one: a flipped bit in the
@@ -1140,7 +1142,9 @@ impl CatalogDb {
     pub fn standing(&self) -> Result<Standing> {
         let read = match redb::ReadOnlyDatabase::open(&self.path) {
             Ok(db) => db.begin_read().map_err(dberr).and_then(|r| Self::standing_of(&r)),
-            Err(_) => open_database_unwritten(&self.path).and_then(|db| db.begin_read().map_err(dberr)).and_then(|r| Self::standing_of(&r)),
+            // (the database is held until the read is done: redb closes the file when it is dropped, and what it had not
+            // read by then fails as "Database has been closed")
+            Err(_) => open_database_unwritten(&self.path).and_then(|db| Self::standing_of(&db.begin_read().map_err(dberr)?)),
         };
         match read {
             Err(said @ (CatalogError::Foreign(_) | CatalogError::Newer(_))) => {
@@ -2737,6 +2741,35 @@ mod tests_store {
         assert_eq!((bad, got.to_snapshot()), (0, c.to_snapshot()), "and in pieces");
         drop(db);
         assert_eq!(state(s.path()), before, "reading an unclean store wrote to it");
+    }
+
+    /// The store as a kill right after a checkpoint's commit leaves it (the file while redb still has it open) opens: the
+    /// read of its format goes through a database that is still there, whatever of the file redb had not read by then.
+    #[test]
+    fn a_store_left_by_a_kill_after_a_commit_opens() {
+        use std::io::{Read, Seek, SeekFrom};
+        let (s, c) = library("killed");
+        let path = s.path().join(DB_FILE);
+        let probe = Scratch::new("killed-probe");
+        let copy = probe.path().join(DB_FILE);
+        // redb's lock on the open store keeps every other handle from reading it on Windows, so the copy is read through a
+        // clone of redb's own handle, which shares its lock
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let mut reader = file.try_clone().unwrap();
+        let db = redb::Database::builder().create_file(file).unwrap();
+        for n in 0..8u64 {
+            let txn = db.begin_write().unwrap();
+            txn.open_table(META).unwrap().insert("generation", (100 + n).to_string().as_bytes()).unwrap();
+            txn.commit().unwrap();
+            let mut bytes = Vec::new();
+            reader.seek(SeekFrom::Start(0)).unwrap();
+            reader.read_to_end(&mut bytes).unwrap();
+            std::fs::write(&copy, &bytes).unwrap();
+            let mut killed = CatalogDb::open(&copy).unwrap_or_else(|e| panic!("after commit {n}: {e}"));
+            assert_eq!(killed.standing().unwrap().generation, 100 + n);
+            let (got, _, bad) = killed.load().unwrap();
+            assert_eq!((bad, got.to_snapshot()), (0, c.to_snapshot()), "after commit {n}");
+        }
     }
 
     /// What redb writes while it has a store open stays in memory: read back as written, over the file's own bytes, with the

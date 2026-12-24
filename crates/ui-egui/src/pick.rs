@@ -260,7 +260,7 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             None => match app.run(&p.command, params) {
                 // a book export starts after its save window, so the button that asked never sees what it warns of
                 Ok(v) if p.command == "book.export" => {
-                    let warnings: Vec<&str> = v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+                    let warnings = lcc_engine::export_warnings::warnings_of(&v);
                     if !warnings.is_empty() {
                         app.toast(ctx, crate::export_task::warnings_note(&warnings).trim_start_matches(" · ").to_string());
                     }

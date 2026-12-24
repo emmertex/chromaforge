@@ -267,10 +267,17 @@ fn start_install(s: &mut Session, src: PathBuf, id: String, activate: bool, veri
     let run_on = s.denoise.settings.run_on();
     let at = (s.clock)();
     let (tx, rx) = mpsc::channel();
+    // (the row ends with the thread, however that ends; a thread that can't start drops it with the closure)
+    let row = s.activity.start(
+        "denoiseInstall",
+        "Installing the denoise model",
+        crate::activity::Cancel::MustFinish("the model file is renamed into place before its manifest is written"),
+    );
     std::thread::Builder::new()
         .name("denoise-model-install".into())
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
+            let _row = row;
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _held = crate::memory::work_gate().acquire(512 * 1024 * 1024);
                 install_file(&dir, &loader, run_on, at, C, &src, true, verified).map_err(|e| plain(&e))

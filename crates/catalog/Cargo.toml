@@ -13,6 +13,7 @@ lcc-brand = { workspace = true }
 lcc-camdb = { workspace = true }
 lcc-develop = { workspace = true }
 lcc-raw = { workspace = true }
+lcc-readcap = { workspace = true }
 lcc-meta = { workspace = true }
 lcc-geo = { workspace = true }
 lcc-sysmem = { workspace = true }

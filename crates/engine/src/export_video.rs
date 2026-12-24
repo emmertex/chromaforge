@@ -93,54 +93,34 @@ impl Drop for TempFile {
 }
 
 impl TempFile {
-    /// Move the file to `dest` (its folder made if needed): a rename, else a copy (another volume).
-    pub fn move_to(&self, dest: &str) -> Result<(), String> {
+    /// Move the file to `dest` (its folder made if needed): a rename, else a copy (another volume) as
+    /// [`crate::export::copy_file`] makes it, which `stop()` cancels.
+    pub fn move_to(&self, dest: &str, stop: &dyn Fn() -> bool) -> Result<(), String> {
         let d = Path::new(dest);
-        if let Some(dir) = d.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
+        crate::export::ensure_parent(d)?;
         if std::fs::rename(&self.0, d).is_ok() {
             return Ok(());
         }
-        // copy beside the destination, then rename: a failure never leaves a truncated movie
-        let part = PathBuf::from(format!("{dest}.partial"));
-        let r = std::fs::copy(&self.0, &part)
-            .map_err(|e| format!("{dest}: {e}"))
-            .and_then(|_| std::fs::rename(&part, d).map_err(|e| format!("{dest}: {e}")));
-        if r.is_err() {
-            let _ = std::fs::remove_file(&part);
-        }
-        r
+        crate::export::copy_file(&self.0, self.len(), dest, false, stop).map(|_| ())
     }
 
     /// [`Self::move_to`] for a movie that must be a new file (Unique and Skip): never replaces a
     /// file at `dest`, also not one that appeared after the caller looked. `Ok(false)` when the
     /// name is taken (the movie stays here).
-    pub fn move_new_to(&self, dest: &str) -> Result<bool, String> {
+    pub fn move_new_to(&self, dest: &str, stop: &dyn Fn() -> bool) -> Result<bool, String> {
         let d = Path::new(dest);
-        if let Some(dir) = d.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        let taken = |e: &std::io::Error| e.kind() == std::io::ErrorKind::AlreadyExists;
+        crate::export::ensure_parent(d)?;
         // same volume: a hard link or a placeholder renamed over (the temp name then goes)
         match lcc_catalog::safe_file::publish_new(&self.0, d) {
             Ok(()) => {
                 let _ = std::fs::remove_file(&self.0);
                 return Ok(true);
             }
-            Err(e) if taken(&e) => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
             Err(_) => {}
         }
-        // another volume: copy beside the destination first, then give the copy the name
-        let part = PathBuf::from(format!("{dest}.partial"));
-        let r = std::fs::copy(&self.0, &part).map_err(|e| format!("{dest}: {e}")).and_then(|_| match lcc_catalog::safe_file::publish_new(&part, d) {
-            Ok(()) => Ok(true),
-            Err(e) if taken(&e) => Ok(false),
-            Err(e) => Err(format!("{dest}: {e}")),
-        });
-        // after a link `part` is a second name of the movie; after a rename it is gone
-        let _ = std::fs::remove_file(&part);
-        r
+        // another volume
+        crate::export::copy_file(&self.0, self.len(), dest, true, stop)
     }
 
     pub fn len(&self) -> u64 {
@@ -158,6 +138,8 @@ pub(crate) struct VideoOut {
     pub file: TempFile,
     pub width: usize,
     pub height: usize,
+    /// What the movie lacks of the clip, said in the export's warnings (its sound could not be decoded).
+    pub warnings: Vec<String>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -264,7 +246,33 @@ pub(crate) fn run(w: VideoWork) -> Result<VideoOut, String> {
     if let Some(e) = failed.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
         return Err(format!("{}: {e}", w.file_name));
     }
-    Ok(VideoOut { file, width: rep.width as usize, height: rep.height as usize })
+    let warnings = audio_warnings(&w.file_name, rep.audio_note.as_ref());
+    Ok(VideoOut { file, width: rep.width as usize, height: rep.height as usize, warnings })
+}
+
+/// What the export says of a clip whose sound the movie lacks (nothing for a clip with none, or one whose sound went in).
+#[cfg(not(target_arch = "wasm32"))]
+fn audio_warnings(file_name: &str, note: Option<&lcc_video_export::AudioNote>) -> Vec<String> {
+    match note {
+        Some(lcc_video_export::AudioNote::Undecodable { reason }) => {
+            vec![format!("{file_name}: the clip's sound can't be decoded ({reason}); the movie has no sound")]
+        }
+        None => Vec::new(),
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod audio_warning_tests {
+    use super::audio_warnings;
+
+    #[test]
+    fn a_movie_without_the_clips_sound_says_so_and_a_silent_clip_does_not() {
+        let note = lcc_video_export::AudioNote::Undecodable { reason: "unsupported video: audio codec A_FLAC".into() };
+        let w = audio_warnings("beach.mkv", Some(&note));
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("beach.mkv") && w[0].contains("A_FLAC") && w[0].contains("no sound"), "{w:?}");
+        assert!(audio_warnings("beach.mkv", None).is_empty());
+    }
 }
 
 #[cfg(target_arch = "wasm32")]

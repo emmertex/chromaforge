@@ -613,6 +613,23 @@ impl LightTheme {
     }
 }
 
+/// What the Export popup keeps between openings.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExportPopupMemory {
+    /// The loaded preset (empty: none loaded).
+    pub loaded: String,
+    /// Whether "Last export" is what was loaded.
+    pub last: bool,
+    /// The presets ticked to run together.
+    pub ticked: Vec<String>,
+    /// Whether a preset saved from the popup keeps its folder.
+    pub remember_folder: bool,
+    /// The settings on screen as `app.export` params, with `dir`; opens the popup again as it was left.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<serde_json::Value>,
+}
+
 /// App-level preferences (Settings dialog). They belong to the app, not a library, and are
 /// saved with the UI state in the app's config folder (`ui.json`, key `settings`); library
 /// preferences (import defaults, XMP, cache size) live in the library's `prefs.json`.
@@ -643,6 +660,9 @@ pub struct AppSettings {
     /// Ask before photos dropped on a Folders row move there on disk (the dialog's "Don't ask
     /// again" turns it off).
     pub ask_before_move: bool,
+    /// The Export popup as it was left: the loaded preset, the ticked ones and the settings
+    /// on screen, so it opens again "like you never left", also after Cancel or a restart.
+    pub export_popup: ExportPopupMemory,
     /// A click on the dimmed backdrop around a dialog closes it, like Esc (off: a stray click
     /// never throws away a dialog's choices).
     pub close_dialogs_outside: bool,
@@ -719,6 +739,9 @@ pub struct AppSettings {
     /// drawn at, up to the photo's own pixels and [`LOUPE_EDGE_CEILING`]). Not the old
     /// `previewEdge` key: its 2560 px default was the soft-image bug (issue #323).
     pub preview_limit: u32,
+    /// Settings ▸ Interface: what a drag inside the crop box moves.
+    #[serde(deserialize_with = "lenient")]
+    pub crop_drag_moves: CropDragMoves,
     /// Keep settled rendering quality during adjustments instead of adaptive drafts.
     pub high_quality_adjustment_previews: bool,
     /// Zoomed HDR views keep their last few windows in GPU memory, so panning back or zooming in
@@ -995,6 +1018,7 @@ impl Default for AppSettings {
             startup_view: StartupView::Last,
             confirm_delete: true,
             ask_before_move: true,
+            export_popup: ExportPopupMemory::default(),
             close_dialogs_outside: false,
             close_window_quits: false,
             external_control: false,
@@ -1017,6 +1041,7 @@ impl Default for AppSettings {
             accept_background_clicks: default_accept_background_clicks(),
             hdr_display: true,
             preview_limit: 0,
+            crop_drag_moves: CropDragMoves::default(),
             high_quality_adjustment_previews: false,
             hdr_zoom_cache: true,
             messages: crate::toast::MessageSettings::default(),
@@ -1572,6 +1597,16 @@ pub const CROP_MASK_OPACITY_LEVELS: [u8; 6] = [0, 20, 50, 60, 80, 100];
 /// The strength a fresh settings file starts with (close to the former fixed alpha of 150).
 pub const DEFAULT_CROP_MASK_OPACITY: u8 = 60;
 
+/// What a drag inside the crop box moves: the photo under a still box (as in Lightroom, the default),
+/// or the box over a still photo.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CropDragMoves {
+    #[default]
+    Photo,
+    Box,
+}
+
 /// The mask colour alpha (0..=255) for a strength in percent; anything above 100 counts as 100.
 pub fn crop_mask_alpha(percent: u8) -> u8 {
     (u16::from(percent.min(100)) * 255 / 100) as u8
@@ -1643,6 +1678,9 @@ pub struct UiState {
     /// The library view the Library tab goes back to when the Import tab browsed a folder.
     #[serde(skip)]
     pub library_source: Option<lcc_engine::LibrarySource>,
+    /// The sources shown together with [`Self::library_source`] (its first), when there were several.
+    #[serde(skip)]
+    pub library_union: Vec<lcc_engine::UnionMember>,
     /// The view showed a browsed folder last frame ([`crate::import_tab::keep_in_step`]).
     #[serde(skip)]
     pub import_was_browsing: bool,
@@ -1731,7 +1769,9 @@ pub struct UiState {
     #[serde(skip)]
     pub before_after: BeforeAfter,
     pub thumb_size: f32,
-    /// Open Edit sections by id.
+    /// The open Edit sections in the order they were opened, the last opened last (a control surface follows
+    /// it; Solo Mode keeps it). Whether a section is open is the panel store's (`sectionOpen`'s `panel:<id>`,
+    /// [`Self::section_open`]), and this list follows it.
     pub open_sections: Vec<String>,
     /// Open flyouts (curve, mixer, grading…).
     pub open_flyouts: Vec<String>,
@@ -2421,6 +2461,9 @@ pub struct UiState {
     pub status_refusal: (String, u64),
     #[serde(skip)]
     pub dialog: Option<Dialog>,
+    /// A naming box holds something the library's preferences file doesn't have yet.
+    #[serde(skip)]
+    pub naming_dirty: bool,
     /// A Settings section to bring into view once (`app.settings {section}`), e.g. `lensProfiles`.
     #[serde(skip)]
     pub settings_section: Option<String>,
@@ -2431,15 +2474,15 @@ pub struct UiState {
     #[serde(skip)]
     pub lens_pick_make: Option<String>,
     /// Develop ▸ Lens Corrections ▸ Vignetting Calibration: `vignettingCalibration.photo` for (photo, settings hash), so the panel
-    /// reads the raw's header once per change, not every frame.
+    /// reads the raw's header once per change, not every frame; `None` for a reply that was an error (told once).
     #[serde(skip)]
-    pub vignetting_calibration_info: Option<(lcc_catalog::PhotoId, u64, serde_json::Value)>,
+    pub vignetting_calibration_info: Option<(lcc_catalog::PhotoId, u64, Option<crate::panels::edit::CalibrationInfo>)>,
     /// The photo whose raw Create is measuring on a worker thread (its button waits meanwhile).
     #[serde(skip)]
     pub vignetting_calibration_creating: Option<lcc_catalog::PhotoId>,
     /// What the last Create said about its reference (`vignettingCalibration.create`'s result: exposure, fall-off), for that photo.
     #[serde(skip)]
-    pub vignetting_calibration_report: Option<(lcc_catalog::PhotoId, serde_json::Value)>,
+    pub vignetting_calibration_report: Option<(lcc_catalog::PhotoId, crate::panels::edit::CalibrationReport)>,
     /// A Borderline reference Create measured, kept while the Create Anyway question is open (confirming doesn't
     /// measure again).
     #[serde(skip)]
@@ -2494,8 +2537,12 @@ impl Dialog {
     }
     /// A fresh face-maintenance dialog scoped to the user's current selection, album, or folder when possible.
     pub fn face_maintenance(s: &lcc_engine::Session) -> Dialog {
+        // several sources shown: the view's photos (no one album or folder is the view)
+        let several = s.union().is_some();
         let scope = if !s.selected().is_empty() {
             "selected"
+        } else if several {
+            "visible"
         } else {
             match s.source {
                 lcc_engine::LibrarySource::Album(_) => "album",
@@ -2504,6 +2551,7 @@ impl Dialog {
             }
         };
         let (folders, album_ids) = match s.source {
+            _ if several => (String::new(), Vec::new()),
             lcc_engine::LibrarySource::Folder => (s.browse.as_ref().map(|b| b.path.clone()).unwrap_or_default(), Vec::new()),
             lcc_engine::LibrarySource::LibraryFolder => (s.library_folder.clone().unwrap_or_default(), Vec::new()),
             lcc_engine::LibrarySource::Album(album) => (String::new(), vec![album.0]),
@@ -3356,6 +3404,7 @@ impl Default for UiState {
             modern: crate::modern::ModernUi::default(),
             tab: Default::default(),
             library_source: None,
+            library_union: Vec::new(),
             import_was_browsing: false,
             import_develop: false,
             import_shelved_filter: false,
@@ -3623,6 +3672,7 @@ impl Default for UiState {
             status: String::new(),
             status_refusal: (String::new(), 0),
             dialog: None,
+            naming_dirty: false,
             settings_section: None,
             whats_new_opens: 0,
             lens_pick_make: None,
@@ -3883,29 +3933,104 @@ impl UiState {
         }
     }
 
+    /// Whether the Edit section `id` is unfolded: its panel's fold (`panel:<id>`), else its default (Basic and
+    /// Primaries open, the others folded).
     pub fn section_open(&self, id: &str) -> bool {
-        self.open_sections.iter().any(|s| s == id)
+        self.section_open.get(&section_key(id)).copied().unwrap_or(SECTIONS_OPEN_AT_FIRST.contains(&id))
     }
-    pub fn toggle_section(&mut self, id: &str) {
-        if self.section_open(id) {
-            self.open_sections.retain(|s| s != id);
-        } else if self.single_panel {
-            self.solo_section(id);
-        } else {
+    /// Folds or unfolds the Edit section `id`. In Solo Mode, unfolding one folds the other sections.
+    pub fn set_section_open(&mut self, id: &str, open: bool) {
+        if open && self.single_panel {
+            self.fold_sections_but(id);
+        }
+        self.section_open.insert(section_key(id), open);
+        self.open_sections.retain(|s| s != id);
+        if open {
             self.open_sections.push(id.to_string());
         }
     }
+    /// Opens the Edit section `id` and shows its panel if it is hidden: for a command that opens a section to put it
+    /// on screen.
+    pub fn show_section(&mut self, id: &str) {
+        if let Some(p) = crate::module::PanelId::parse(id) {
+            self.hidden_panels.retain(|h| *h != p);
+        }
+        if !self.section_open(id) {
+            self.set_section_open(id, true);
+        }
+    }
+    pub fn toggle_section(&mut self, id: &str) {
+        self.set_section_open(id, !self.section_open(id));
+    }
     /// Opens `id` and closes every other Edit section (⌥-click on a section header).
     pub fn solo_section(&mut self, id: &str) {
-        self.open_sections.clear();
-        self.open_sections.push(id.to_string());
+        self.fold_sections_but(id);
+        self.set_section_open(id, true);
     }
-    /// Turns Solo Mode on or off. Turning it on keeps only the section opened last.
+    /// Opens `id` without making it the section opened last (a control surface keeps following the one it
+    /// follows): the Custom section a tool profile brings.
+    pub fn open_section_first(&mut self, id: &str) {
+        if !self.section_open(id) {
+            self.section_open.insert(section_key(id), true);
+            self.open_sections.insert(0, id.to_string());
+        }
+    }
+    /// Exactly these Edit sections open, opened in this order (a test's or a script's starting point). An id no
+    /// section has is left out.
+    pub fn only_sections_open(&mut self, ids: &[&str]) {
+        self.fold_sections_but("");
+        for id in ids.iter().filter(|id| crate::module::DEVELOP_EDIT.iter().any(|p| p.key() == **id)) {
+            self.section_open.insert(section_key(id), true);
+            self.open_sections.retain(|s| s != id);
+            self.open_sections.push(id.to_string());
+        }
+    }
+    /// The Edit section opened last that is still open and whose panel is shown.
+    pub fn last_opened_section(&self) -> Option<&str> {
+        let shown = |s: &str| !crate::module::PanelId::parse(s).is_some_and(|p| self.hidden_panels.contains(&p));
+        self.open_sections.iter().rev().map(String::as_str).find(|s| self.section_open(s) && shown(s))
+    }
+    fn fold_sections_but(&mut self, keep: &str) {
+        for p in crate::module::DEVELOP_EDIT {
+            let id = p.key();
+            if id != keep && self.section_open(&id) {
+                self.section_open.insert(section_key(&id), false);
+            }
+        }
+        // a section id no panel has (an old file's, a script's) is dropped from the list, with no fold saved for it
+        self.open_sections.retain(|s| s == keep);
+    }
+    /// The open-order list after a load: an older file's list of open sections (from before the sections were
+    /// panels) becomes the panels' folds, once; then the list keeps only the open ones, and gains any open one
+    /// it lacks, at the end.
+    fn adopt_open_sections(&mut self) {
+        let has_folds = crate::module::DEVELOP_EDIT.iter().any(|p| self.section_open.contains_key(&section_key(&p.key())));
+        if !has_folds {
+            for p in crate::module::DEVELOP_EDIT {
+                let id = p.key();
+                let open = self.open_sections.contains(&id);
+                if open != SECTIONS_OPEN_AT_FIRST.contains(&id.as_str()) {
+                    self.section_open.insert(section_key(&id), open);
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let list = std::mem::take(&mut self.open_sections);
+        self.open_sections = list.into_iter().filter(|s| self.section_open(s) && seen.insert(s.clone())).take(64).collect();
+        for p in crate::module::DEVELOP_EDIT {
+            let id = p.key();
+            if self.section_open(&id) && !self.open_sections.contains(&id) {
+                self.open_sections.push(id);
+            }
+        }
+    }
+    /// Turns Solo Mode on or off (one setting for every panel, the Edit sections' too). Turning it on keeps only
+    /// the section opened last.
     pub fn set_single_panel(&mut self, on: bool) {
         self.single_panel = on;
         if on {
-            let keep = self.open_sections.len().saturating_sub(1);
-            self.open_sections.drain(..keep);
+            let keep = self.last_opened_section().unwrap_or_default().to_string();
+            self.fold_sections_but(&keep);
         }
     }
     /// Whether the preset / profile group `key` is unfolded: as the user left it, else open only
@@ -3993,6 +4118,7 @@ impl UiState {
     /// Clamp values restored from disk.
     pub fn sanitized(mut self) -> Self {
         self.clamp_ranges();
+        self.adopt_open_sections();
         self.sidebar.adopt_collapsed(&self.collapsed_sidebar);
         self.collapsed_sidebar.retain(|id| id.starts_with("panel:"));
         // A settings file written before Develop had its Classic column knows nothing of the
@@ -4122,6 +4248,14 @@ impl UiState {
             self.settings.sync_preview_keep_mb = AppSettings::default().sync_preview_keep_mb;
         }
     }
+}
+
+/// The Edit sections unfolded when nothing says otherwise.
+const SECTIONS_OPEN_AT_FIRST: [&str; 2] = ["light", "primaries"];
+
+/// Where an Edit section's fold is kept: its panel's (`panel:<id>`, as `panels::classic` names it).
+fn section_key(id: &str) -> String {
+    format!("panel:{id}")
 }
 
 /// The `sectionOpen` map, keeping only `name: true|false` entries (anything else is ignored).

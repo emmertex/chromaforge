@@ -212,17 +212,13 @@ impl Store {
     /// What the file at `path` holds; `Ok(None)` when there is no file. A file that can't be used
     /// is [`Error::Corrupt`]; one that can't be read is [`Error::Io`].
     fn read(path: &Path) -> Result<Option<Store>> {
-        use std::io::Read as _;
-        let f = match std::fs::File::open(path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        // (a FIFO or a device named for the file is not opened; a link is followed, as the app's folder may sit behind one)
+        let bytes = match lcc_readcap::read(path, MAX_FILE) {
+            Ok(b) => b,
+            Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(lcc_readcap::ReadError::TooLarge(_)) => return Err(Error::Corrupt(format!("{} is too large", path.display()))),
             Err(e) => return Err(Error::Io(format!("{}: {e}", path.display()))),
         };
-        let mut bytes = Vec::new();
-        f.take(MAX_FILE + 1).read_to_end(&mut bytes).map_err(|e| Error::Io(format!("{}: {e}", path.display())))?;
-        if bytes.len() as u64 > MAX_FILE {
-            return Err(Error::Corrupt(format!("{} is too large", path.display())));
-        }
         let store: Store = serde_json::from_slice(&bytes).map_err(|e| Error::Corrupt(format!("{}: {e}", path.display())))?;
         store.identity.signing_key()?;
         Ok(Some(store))
@@ -561,5 +557,40 @@ mod tests {
         assert_eq!(clean_name("  \u{7}Tab\nlet ", "D"), "Tablet");
         assert_eq!(clean_name("", "D"), "D");
         assert_eq!(clean_name(&"x".repeat(200), "D").chars().count(), MAX_NAME);
+    }
+
+    #[test]
+    fn a_fifo_in_place_of_the_store_is_an_io_error_and_is_not_opened() {
+        let dir = temp_dir("fifo");
+        let path = dir.join("peers.json");
+        if !lcc_testkit::make_fifo(&path) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let got = lcc_testkit::within(10, move || Store::read(&path)).expect("a FIFO must not be opened");
+        assert!(matches!(got, Err(Error::Io(_))), "{got:?}");
+    }
+
+    #[test]
+    fn a_store_at_the_size_limit_is_read_and_one_byte_over_is_corrupt() {
+        let dir = temp_dir("size");
+        let path = dir.join("peers.json");
+        let store = Store::create(&path, "Here").unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        for (len, ok) in [(MAX_FILE - 1, true), (MAX_FILE, true), (MAX_FILE + 1, false)] {
+            bytes.resize(usize::try_from(len).unwrap(), b' ');
+            std::fs::write(&path, &bytes).unwrap();
+            match Store::read(&path) {
+                Ok(Some(s)) => assert!(ok && s.identity.device_id == store.identity.device_id, "{len}"),
+                Err(Error::Corrupt(_)) => assert!(!ok, "{len}"),
+                other => panic!("{len}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_missing_store_is_none() {
+        let dir = temp_dir("missing");
+        assert!(matches!(Store::read(&dir.join("nothing.json")), Ok(None)));
     }
 }

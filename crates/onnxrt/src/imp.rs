@@ -2,7 +2,9 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, PoisonError};
 
 use sha2::{Digest, Sha256};
 
@@ -17,32 +19,100 @@ struct Loaded {
     env: ort::environment::Environment,
 }
 
-static LOADED: OnceLock<Result<Loaded, Error>> = OnceLock::new();
+/// The runtime, once it has loaded: a shared library cannot be swapped, so this is kept for the whole process.
+///
+/// A **failed** load is not kept: the user may pick another library, and the next use tries again with it (#2330).
+static LOADED: OnceLock<Loaded> = OnceLock::new();
+
+/// The last failure, and the library path it was about: the same path gives the same answer, another one tries again.
+static FAILED: Mutex<Option<(Option<PathBuf>, Error)>> = Mutex::new(None);
+
+/// One thread loads the library at a time: the shared library must not be loaded twice.
+static LOADING: Mutex<()> = Mutex::new(());
+
+/// Whether a library is already mapped in this process (it loaded, but starting it failed): a second one must not
+/// be loaded beside it, so the choice waits for the next start of the app.
+static MAPPED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the library in this process was loaded from the path the user chose: clearing the choice then means the
+/// next start looks for the library beside the app instead, so the app has to be started again.
+static FROM_OVERRIDE: AtomicBool = AtomicBool::new(false);
 
 /// Run `f`, turning a panic inside `ort` into an error.
 fn guarded<T>(what: &str, f: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(Error::Run(format!("ONNX Runtime gave up while {what}"))))
 }
 
+/// The path the library would be loaded from: the one the user chose, else the one the environment names.
+fn wanted_path() -> Option<PathBuf> {
+    crate::library_override().or_else(|| lcc_brand::env_os("ONNXRUNTIME").filter(|v| !v.is_empty()).map(PathBuf::from))
+}
+
 pub(crate) fn runtime() -> Result<&'static Runtime, Error> {
-    match LOADED.get_or_init(load_runtime) {
-        Ok(l) => Ok(&l.runtime),
-        Err(e) => Err(e.clone()),
+    if let Some(loaded) = LOADED.get() {
+        return Ok(&loaded.runtime);
+    }
+    let wanted = wanted_path();
+    // a failure is remembered for the path it was about: the same path gives the same answer, another one tries again
+    {
+        let failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((path, error)) = failed.as_ref()
+            && *path == wanted
+        {
+            return Err(error.clone());
+        }
+    }
+    let _loading = LOADING.lock().unwrap_or_else(PoisonError::into_inner);
+    // another thread may have loaded it while this one waited
+    if let Some(loaded) = LOADED.get() {
+        return Ok(&loaded.runtime);
+    }
+    // a library that is mapped but did not start must not be joined by a second one
+    if MAPPED.load(Ordering::Relaxed) {
+        let error = Error::Unavailable("ONNX Runtime is loaded but did not start; restart the app to use another library".into());
+        *FAILED.lock().unwrap_or_else(PoisonError::into_inner) = Some((wanted, error.clone()));
+        return Err(error);
+    }
+    match load_runtime() {
+        Ok(loaded) => {
+            // remember where it came from: clearing the choice later means the next start looks elsewhere
+            FROM_OVERRIDE.store(crate::library_override().is_some(), Ordering::Relaxed);
+            Ok(&LOADED.get_or_init(|| loaded).runtime)
+        }
+        Err(error) => {
+            *FAILED.lock().unwrap_or_else(PoisonError::into_inner) = Some((wanted, error.clone()));
+            Err(error)
+        }
     }
 }
 
 pub(crate) fn peek() -> Option<Result<&'static Runtime, Error>> {
-    LOADED.get().map(|l| match l {
-        Ok(l) => Ok(&l.runtime),
-        Err(e) => Err(e.clone()),
-    })
+    if let Some(loaded) = LOADED.get() {
+        return Some(Ok(&loaded.runtime));
+    }
+    let failed = FAILED.lock().unwrap_or_else(PoisonError::into_inner);
+    failed.as_ref().map(|(_, error)| Err(error.clone()))
+}
+
+/// Whether a library is in this process for good: it loaded, or it is mapped and could not start. Another one
+/// cannot be loaded beside it, so a choice waits for the next start of the app.
+pub(crate) fn library_in_use() -> bool {
+    LOADED.get().is_some() || MAPPED.load(Ordering::Relaxed)
+}
+
+/// Whether the library in this process was loaded from the path the user chose: clearing the choice then means the
+/// next start looks for the library beside the app instead, so the app has to be started again.
+pub(crate) fn loaded_from_override() -> bool {
+    FROM_OVERRIDE.load(Ordering::Relaxed)
 }
 
 fn env() -> Result<&'static ort::environment::Environment, Error> {
-    match LOADED.get_or_init(load_runtime) {
-        Ok(l) => Ok(&l.env),
-        Err(e) => Err(e.clone()),
+    if let Some(loaded) = LOADED.get() {
+        return Ok(&loaded.env);
     }
+    // `runtime` loads it (and keeps it); the environment is then there
+    runtime()?;
+    LOADED.get().map(|loaded| &loaded.env).ok_or_else(|| Error::Unavailable("ONNX Runtime is not loaded".into()))
 }
 
 fn load_runtime() -> Result<Loaded, Error> {
@@ -84,6 +154,10 @@ fn load_runtime() -> Result<Loaded, Error> {
                 provider_list(&runtime.providers)
             );
             Ok(Loaded { runtime, env })
+        })
+        .inspect_err(|_| {
+            // the library is mapped in this process even though it did not start: no second one beside it
+            MAPPED.store(true, Ordering::Relaxed);
         });
     }
     let why = why.join("; ");
