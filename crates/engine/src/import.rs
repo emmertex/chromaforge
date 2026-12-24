@@ -125,6 +125,11 @@ pub struct ImportOptions {
     pub local: bool,
     /// Copy: where the copies go (default: the library's `Originals/`).
     pub destination: Option<String>,
+    /// Copy: one folder made inside the destination, the organized folders inside it (Lightroom
+    /// Classic's Into Subfolder): `Trip 2026` puts a By-day import under
+    /// `<destination>/Trip 2026/2026/2026-10-31/`. A plain name, made safe as a folder level is
+    /// ([`subfolder_error`] first).
+    pub subfolder: Option<String>,
     /// Copy: the folders inside the destination.
     pub organize: Organize,
     /// Copy: a file-name template for the copies ([`crate::rename::expand`] tokens: `{name}`,
@@ -2034,6 +2039,37 @@ impl Prepared {
     }
 }
 
+/// Why `name` can't be an import's subfolder ([`ImportOptions::subfolder`]), if it can't: it is one
+/// folder name, not a path.
+pub fn subfolder_error(name: &str) -> Option<String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Some("the subfolder has no name".into());
+    }
+    if n.contains(['/', '\\']) {
+        return Some("the subfolder is one folder name (for more levels, choose Folders ▸ Custom…)".into());
+    }
+    if matches!(n, "." | "..") || subfolder_name(Some(n)).is_none() {
+        return Some("the subfolder needs a name a folder can have".into());
+    }
+    None
+}
+
+/// The folder an import's subfolder `name` makes ([`ImportOptions::subfolder`]): what the Import
+/// window's example shows. `None`: a name with nothing left.
+pub fn subfolder_folder(name: &str) -> Option<String> {
+    subfolder_name(Some(name))
+}
+
+/// The folder an import's subfolder `name` makes: trimmed and made a safe folder name (as a folder
+/// template's levels are); `None` for no subfolder, or a name with nothing left.
+fn subfolder_name(name: Option<&str>) -> Option<String> {
+    let n = name.map(str::trim).filter(|n| !n.is_empty())?;
+    let safe = crate::rename::portable_name(n, '-');
+    let safe = safe.trim_matches(['.', ' ']);
+    (!safe.is_empty() && safe != "..").then(|| safe.to_string())
+}
+
 fn normalize_import_path(path: &str) -> String {
     let path = path.replace('\\', "/");
     if cfg!(windows) { path.to_lowercase() } else { path }
@@ -2060,7 +2096,11 @@ impl ImportJob {
             .as_deref()
             .filter(|d| !d.trim().is_empty())
             .map(std::path::PathBuf::from)
-            .or_else(|| lib_dir.as_ref().map(|l| l.join("Originals")));
+            .or_else(|| lib_dir.as_ref().map(|l| l.join("Originals")))
+            .map(|root| match subfolder_name(opts.subfolder.as_deref()) {
+                Some(sub) => root.join(sub),
+                None => root,
+            });
         if matches!(mode, ImportMode::Copy | ImportMode::Move) && copy_root.is_none() {
             return Err(crate::EngineError::Other("copying or moving needs a destination folder or an open catalog".into()));
         }
@@ -3866,6 +3906,10 @@ impl Session {
         let id = PhotoId(u64::MAX - slot);
         let mut p = Photo::new(id, Source::File { path: c.path.clone() }, &c.name, &c.format, c.width.max(1), c.height.max(1), "");
         p.kind = c.kind;
+        // (the candidate's file size is the content its decode is named for, [`crate::media::photo_source_key`]: a file
+        // replaced under the same path by one of another size is never decoded from the old file's still-held decode.
+        // The thumbnail's own key above takes the size too)
+        p.file_size = c.file_size;
         if let Some(info) = self.import_probes.get(&c.path) {
             p.as_shot_wb = info.as_shot_wb;
             p.embedded_lens = info.embedded_lens.map(Box::new);
@@ -3874,14 +3918,16 @@ impl Session {
         p.develop = std::sync::Arc::new(p.import_defaults());
         let edge = edge.clamp(64, crate::media::SourceLevel::Thumb.max_edge());
         let level = crate::media::SourceLevel::Thumb;
-        let source = self.media.origin_ref(&p.source, level.max_edge());
+        let source = self.media.origin_ref(&p, level.max_edge());
         let key = lcc_preview::Hasher128::new().str(&c.path).u64(c.file_size).u64(edge as u64).finish().0 as u64;
         let small = crate::media::RenderJob {
             drawn_view_cache: false,
             on_screen: false,
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            source_key: None,
+            // (None: no catalog photo of this id; the content the decode is named for, and a returned result is held
+            // to, is the one the source reference carries, set from `p` above: [`RenderJob::source_key`])
+            content: None,
             photo: id,
             level,
             source,
@@ -3899,6 +3945,7 @@ impl Session {
             hdr_texels: None,
             superseded: None,
             discard_source: false,
+            load_only: false,
             latest: None,
             kept: None,
             placement: None,

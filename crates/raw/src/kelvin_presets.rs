@@ -133,11 +133,11 @@ const MODELS: &[(&str, &str)] = &[
 /// X-T2, X-Pro2, X-E3, X-H1, X100F), the Exif model as Fujifilm writes it.
 const FUJI_MODELS: &[&str] = &["X-T20", "X-T2", "X-Pro2", "X-E3", "X-H1", "X100F"];
 
-/// The Sony models whose files carry no white-balance presets, which predate them: the DSC-F828 (SRF), the DSC-R1
-/// (SR2) and the DSLR-A100. Every other Sony body has them: on the public raw.pixls.us samples of 105 bodies, from the
-/// DSLR-A200 (2008) to the ILCE-1M2, ILME-FX2 and ZV-E10M2, all 167 raws (166 ARWs and an ARQ) carry the five; the
-/// three listed here are the only bodies of the 108 sampled without them.
-const WITHOUT_PRESETS: &[&str] = &["DSC-F828", "DSC-R1", "DSLR-A100"];
+/// The Sony models whose raws give no white-balance presets, which predate them: the DSC-F828 and DSC-V3 (SRF, whose
+/// decoder reads none), the DSC-R1 (SR2) and the DSLR-A100. Every other Sony body has them: on the public raw.pixls.us
+/// samples of 105 bodies, from the DSLR-A200 (2008) to the ILCE-1M2, ILME-FX2 and ZV-E10M2, all 167 raws (166 ARWs and
+/// an ARQ) carry the five; of the 108 sampled, only the F828, R1 and A100 were without them.
+const WITHOUT_PRESETS: &[&str] = &["DSC-F828", "DSC-V3", "DSC-R1", "DSLR-A100"];
 
 /// Brands other than Sony whose every body of a format that stores its presets is covered, with the models that do
 /// not store them (upstream #2527). Panasonic and Leica: the RW2 white balance table (all of 132 models carry it);
@@ -566,9 +566,11 @@ mod tests {
         for c in covered.into_iter().chain(canon).chain(brands).chain(["ILCA-99M2", "Sony ilca-99m2", "ILCE-9M3", "SONY SONY ILCE-6700"]) {
             assert!(covers_camera(c), "{c}");
         }
-        // the three bodies without presets, other makes, a bare make, a make-less model of another maker
+        // the bodies without presets, other makes, a bare make, a make-less model of another maker
         for c in [
             "SONY DSC-R1",
+            "SONY DSC-V3",
+            "DSC-V3",
             "SONY DSC-F828",
             "sony dslr-a100",
             "Canon SLT-A33",

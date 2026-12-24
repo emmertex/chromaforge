@@ -131,6 +131,19 @@ pub fn host(url: &str) -> &str {
 mod tests {
     use super::*;
 
+    /// A tag is the key of every stored embedding: a known model's must not change under users' caches. Pinned, and the
+    /// weights file is the one it follows.
+    #[test]
+    fn known_model_cache_tags_are_stable() {
+        assert_eq!(clip_vit_b32().tag(), "clip-vit-b32-laion2b@74813fbcdc750f23");
+        for m in all() {
+            assert_eq!(m.files.first().map(|f| f.name.as_str()), Some(crate::manifest::WEIGHTS_FILE), "{}: weights are listed first", m.id);
+            let weights = m.files.iter().find(|f| f.name == crate::manifest::WEIGHTS_FILE).map(|f| f.sha256.as_str());
+            assert_eq!(Some(m.primary_sha256()), weights, "{}", m.id);
+            assert_eq!(lookup(m.primary_sha256()).map(|k| k.id), Some(m.id.clone()));
+        }
+    }
+
     #[test]
     fn known_manifests_validate_and_match_download_entries() {
         for m in all() {

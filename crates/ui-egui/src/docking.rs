@@ -214,6 +214,7 @@ pub(crate) fn reveal_command(app: &mut crate::LccApp, id: &str) -> Result<(), St
         Some(Panel::Library)
     } else if (id.starts_with("panel.") && id != "panel.close" && id != "panel.presets"
         || id.starts_with("section.")
+        || id.starts_with("view.section")
         || id.starts_with("tool.") && id != "tool.none")
         && app.ui.right != crate::state::RightPanel::None
     {

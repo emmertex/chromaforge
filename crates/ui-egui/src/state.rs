@@ -652,6 +652,10 @@ pub struct AppSettings {
     /// default).
     #[serde(deserialize_with = "lenient")]
     pub at_launch: LaunchLibrary,
+    /// The backup schedule a catalog gets when it is made (never applied to one that already
+    /// exists). A value this version doesn't know reads as the default, once a week.
+    #[serde(deserialize_with = "lenient")]
+    pub new_catalog_backup: lcc_catalog::backup_schedule::BackupSchedule,
     pub startup_view: StartupView,
     /// Ask before moving photos to Recently Deleted. Saved under a new key: earlier versions saved
     /// `confirmDelete: false` by default (#1239).
@@ -1015,6 +1019,7 @@ impl Default for AppSettings {
             sam3_dir: String::new(),
             recent_opened: Default::default(),
             at_launch: LaunchLibrary::Last,
+            new_catalog_backup: Default::default(),
             startup_view: StartupView::Last,
             confirm_delete: true,
             ask_before_move: true,
@@ -2537,8 +2542,12 @@ impl Dialog {
     }
     /// A fresh face-maintenance dialog scoped to the user's current selection, album, or folder when possible.
     pub fn face_maintenance(s: &lcc_engine::Session) -> Dialog {
+        // several sources shown: the view's photos (no one album or folder is the view)
+        let several = s.union().is_some();
         let scope = if !s.selected().is_empty() {
             "selected"
+        } else if several {
+            "visible"
         } else {
             match s.source {
                 lcc_engine::LibrarySource::Album(_) => "album",
@@ -2547,6 +2556,7 @@ impl Dialog {
             }
         };
         let (folders, album_ids) = match s.source {
+            _ if several => (String::new(), Vec::new()),
             lcc_engine::LibrarySource::Folder => (s.browse.as_ref().map(|b| b.path.clone()).unwrap_or_default(), Vec::new()),
             lcc_engine::LibrarySource::LibraryFolder => (s.library_folder.clone().unwrap_or_default(), Vec::new()),
             lcc_engine::LibrarySource::Album(album) => (String::new(), vec![album.0]),

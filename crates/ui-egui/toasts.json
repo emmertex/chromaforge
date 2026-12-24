@@ -102,6 +102,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/catalog_ui.rs::show::toast_error::{}: {e}#2",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/catalog_ui.rs::show::toast::<msg>",
    "class": "result"
   },
@@ -824,18 +828,19 @@
    "class": "guidance"
   },
   {
-   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast::Removed {what} from {name}",
+   "key": "crates/ui-egui/src/menus.rs::toast_removed::toast::Removed {what} from {name}",
    "class": "result",
    "note": "album.removePhotos: check whether the pill reports an album change"
   },
   {
-   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast_error::<e>",
+   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast_error::<why>",
    "class": "failure",
-   "note": "several sources shown, a collection among them: album.removePhotos without an id says why"
+   "note": "the sources shown refuse the key (source_rules: a collection among other kinds of source): the first refusing source's reason"
   },
   {
-   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast_error::<e>#2",
-   "class": "failure"
+   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast_error::<e>",
+   "class": "failure",
+   "note": "album.removePhotos failed on the collections shown"
   },
   {
    "key": "crates/ui-egui/src/menus.rs::ask_delete_rejected::toast::No rejected photos here",
@@ -2554,10 +2559,6 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/quick_bar.rs::show::toast_error::<e>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/recheck.rs::tick::toast::1 raw can now be developed from its raw data",
    "class": "result"
   },
@@ -2664,11 +2665,11 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/slideshow_ui.rs::left_column::toast_error::<e>",
+   "key": "crates/ui-egui/src/slideshow_ui.rs::templates_panel::toast_error::<e>",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/slideshow_ui.rs::left_column::toast_error::<e>#2",
+   "key": "crates/ui-egui/src/slideshow_ui.rs::saved_panel::toast_error::<e>",
    "class": "failure"
   },
   {

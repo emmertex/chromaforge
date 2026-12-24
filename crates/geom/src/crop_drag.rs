@@ -84,6 +84,122 @@ pub fn drag_crop_extended(start: CropGeometry, handle: CropHandle, grab: Point, 
     drag(start, handle, grab, pointer, w, h, aspect, true)
 }
 
+/// How far (degrees) a crop being drawn with a locked ratio must be pulled past the 45° diagonal before it turns between
+/// landscape and portrait; it takes the same pull back again.
+pub const DRAW_TURN_DELAY_DEG: f64 = 10.0;
+
+/// Whether a locked crop being drawn stands upright, for a pointer `dx`, `dy` (any one unit) from where the drag
+/// started. `was` is the answer for the drag so far; it changes only [`DRAW_TURN_DELAY_DEG`] past the diagonal.
+pub fn draw_portrait(was: Option<bool>, dx: f64, dy: f64) -> bool {
+    let steep = dy.abs().atan2(dx.abs()).to_degrees();
+    let turn_at = match was {
+        None => 45.0,
+        Some(true) => 45.0 - DRAW_TURN_DELAY_DEG,
+        Some(false) => 45.0 + DRAW_TURN_DELAY_DEG,
+    };
+    if steep.is_finite() { steep > turn_at } else { was.unwrap_or(false) }
+}
+
+/// Draw a new crop from `from` (where the drag started) to `to` (normalized, straightened frame) on a `w × h` image.
+/// `start` is the crop there was: its angle is kept, and it is returned when there is nothing to draw yet. `aspect` is
+/// the locked width/height pixel ratio of the new crop, if any; `extend` lets it reach past the photo as in
+/// [`drag_crop_extended`].
+///
+/// The crop has one corner at `from` (moved just as far as a smallest crop needs to fit, when `from` lies outside the
+/// allowed area) and grows towards `to`, never past the allowed area and never under the smallest crop side. A locked
+/// shape reaches `to` on one axis. Non-finite numbers, a non-positive `w`/`h` or a bad `aspect` return `start`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_crop(start: CropGeometry, from: Point, to: Point, w: f64, h: f64, aspect: Option<f64>, extend: bool) -> CropGeometry {
+    if ![w, h, from.x, from.y, to.x, to.y, start.angle].iter().all(|v| v.is_finite())
+        || w <= 0.0
+        || h <= 0.0
+        || aspect.is_some_and(|a| !(a.is_finite() && a > 0.0))
+    {
+        return start;
+    }
+    let angle = start.angle.clamp(-45.0, 45.0);
+    let aspect = aspect.map(|a| a.clamp(1.0 / MAX_RATIO, MAX_RATIO));
+    let bounds = CropGeometry { rect: Rect::UNIT, angle }.extended_bounds(w, h);
+    let feasible = |r: Rect| {
+        if extend {
+            r.x0 >= bounds.x0 && r.y0 >= bounds.y0 && r.x1 <= bounds.x1 && r.y1 <= bounds.y1
+        } else if angle == 0.0 {
+            r.x0 >= 0.0 && r.y0 >= 0.0 && r.x1 <= w && r.y1 <= h
+        } else {
+            CropGeometry { rect: r.scale(1.0 / w, 1.0 / h), angle }.is_within_image(w, h)
+        }
+    };
+    let reach = 2.0 * w.max(h);
+    let px = |p: Point| Point::new((p.x * w).clamp(-reach, reach), (p.y * h).clamp(-reach, reach));
+    let (press, pointer) = (px(from), px(to));
+    let (sx, sy) = (if pointer.x < press.x { -1.0 } else { 1.0 }, if pointer.y < press.y { -1.0 } else { 1.0 });
+    // the anchor: the press, brought to the photo (or to the room an extending crop has)
+    let press = if extend {
+        Point::new(press.x.clamp(bounds.x0, bounds.x1), press.y.clamp(bounds.y0, bounds.y1))
+    } else {
+        let c = Point::new(w / 2.0, h / 2.0);
+        let q = Affine::rotate_about(-angle.to_radians(), c).apply(press);
+        Affine::rotate_about(angle.to_radians(), c).apply(Point::new(q.x.clamp(0.0, w), q.y.clamp(0.0, h)))
+    };
+    let min_side = MIN_CROP_FRACTION * w.min(h);
+    let (min_w, min_h) = match aspect {
+        Some(a) => (min_side.max(min_side * a), min_side.max(min_side / a)),
+        None => (min_side, min_side),
+    };
+    let from_corner = |p: Point, nw: f64, nh: f64| Rect::from_points(p, Point::new(p.x + sx * nw, p.y + sy * nh));
+    // (for an extending crop the room is its bounds, upright in the straightened frame)
+    let (room, turn) = if extend { (bounds, 0.0) } else { (Rect::new(0.0, 0.0, w, h), angle) };
+    let mut smallest = from_corner(press, min_w, min_h);
+    if !feasible(smallest) {
+        smallest = moved_inside(smallest, room, turn, Point::new(w / 2.0, h / 2.0));
+        if !feasible(smallest) {
+            return start;
+        }
+    }
+    let anchor = Point::new(if sx > 0.0 { smallest.x0 } else { smallest.x1 }, if sy > 0.0 { smallest.y0 } else { smallest.y1 });
+    let (min_w, min_h) = (smallest.width(), smallest.height());
+    let (want_w, want_h) = ((sx * (pointer.x - anchor.x)).max(min_w), (sy * (pointer.y - anchor.y)).max(min_h));
+    let out = match aspect {
+        Some(a) => {
+            let at = |nw: f64| corner_rect(anchor.x, sx, anchor.y, sy, nw, a);
+            let target = want_w.max(want_h * a).max(min_w);
+            at(bisect_range(min_w, target, |nw| feasible(at(nw))))
+        }
+        None => {
+            // both sides together as far as they go, then each on along the edge it met
+            let grow = |cur: Rect, nw: f64, nh: f64| {
+                let target = from_corner(anchor, nw, nh);
+                let at = |t: f64| lerp_rect(cur, target, t);
+                at(bisect_range(0.0, 1.0, |t| feasible(at(t))))
+            };
+            let both = grow(smallest, want_w, want_h);
+            let wide = grow(both, want_w, both.height());
+            grow(wide, wide.width(), want_h)
+        }
+    };
+    // (a crop past the photo keeps part of it: until the box reaches the photo there is none to take)
+    if extend && !overlaps_turned_photo(out, angle, w, h) {
+        return start;
+    }
+    let rect = out.scale(1.0 / w, 1.0 / h);
+    if [rect.x0, rect.y0, rect.x1, rect.y1].iter().all(|v| v.is_finite()) { CropGeometry { rect, angle } } else { start }
+}
+
+/// `r`, moved by its centre into `room` turned by `angle` degrees about `pivot` (all pixels). A frame too large for
+/// the room ends up centred in that direction.
+fn moved_inside(r: Rect, room: Rect, angle: f64, pivot: Point) -> Rect {
+    let (sin, cos) = angle.to_radians().sin_cos();
+    // half the frame's extent along the room's own sides
+    let hx = (r.width() * cos.abs() + r.height() * sin.abs()) / 2.0;
+    let hy = (r.width() * sin.abs() + r.height() * cos.abs()) / 2.0;
+    // a hair inside, so rounding cannot leave it outside
+    let slack = 1e-9 * room.width().max(room.height());
+    let into = |v: f64, lo: f64, hi: f64| if lo + slack <= hi - slack { v.clamp(lo + slack, hi - slack) } else { (lo + hi) / 2.0 };
+    let c = Affine::rotate_about(-angle.to_radians(), pivot).apply(r.center());
+    let c = Point::new(into(c.x, room.x0 + hx, room.x1 - hx), into(c.y, room.y0 + hy, room.y1 - hy));
+    Rect::from_center(Affine::rotate_about(angle.to_radians(), pivot).apply(c), r.width(), r.height())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn drag(start: CropGeometry, handle: CropHandle, grab: Point, pointer: Point, w: f64, h: f64, aspect: Option<f64>, extend: bool) -> CropGeometry {
     let sane = |v: f64| v.is_finite();
@@ -950,6 +1066,104 @@ mod tests {
         assert!(overlaps_turned_photo(Rect::new(0.0, 0.0, W, H), 0.0, W, H));
         assert!(!overlaps_turned_photo(Rect::new(W, 0.0, W + 10.0, H), 0.0, W, H), "touching along an edge is not overlap");
         assert!(overlaps_turned_photo(Rect::new(W - 1e-3, 0.0, W + 10.0, H), 0.0, W, H), "a sliver is");
+    }
+
+    fn drawn(from: Point, to: Point, aspect: Option<f64>, angle: f64, extend: bool) -> CropGeometry {
+        draw_crop(CropGeometry { angle, ..Default::default() }, from, to, W, H, aspect, extend)
+    }
+
+    #[test]
+    fn a_drawn_crop_spans_from_the_press_to_the_pointer_in_every_direction() {
+        for (to, want) in [
+            (p(0.7, 0.8), geo(0.5, 0.5, 0.7, 0.8)),
+            (p(0.3, 0.8), geo(0.3, 0.5, 0.5, 0.8)),
+            (p(0.7, 0.2), geo(0.5, 0.2, 0.7, 0.5)),
+            (p(0.3, 0.2), geo(0.3, 0.2, 0.5, 0.5)),
+        ] {
+            let g = drawn(p(0.5, 0.5), to, None, 0.0, false);
+            assert!(near(g.rect.x0, want.rect.x0) && near(g.rect.y0, want.rect.y0), "{to:?}: {g:?}");
+            assert!(near(g.rect.x1, want.rect.x1) && near(g.rect.y1, want.rect.y1), "{to:?}: {g:?}");
+            let locked = drawn(p(0.5, 0.5), to, Some(1.5), 0.0, false);
+            assert!(near(px_aspect(&locked), 1.5), "{to:?}: {locked:?}");
+            assert_eq!(locked.rect.center().x < 0.5, to.x < 0.5);
+            assert_eq!(locked.rect.center().y < 0.5, to.y < 0.5);
+        }
+    }
+
+    #[test]
+    fn a_drawn_crop_stops_at_the_edge_and_keeps_its_anchor() {
+        let g = drawn(p(0.4, 0.4), p(3.0, 3.0), None, 0.0, false);
+        assert!(near(g.rect.x0, 0.4) && near(g.rect.y0, 0.4) && near(g.rect.x1, 1.0) && near(g.rect.y1, 1.0), "{g:?}");
+        let g = drawn(p(0.4, 0.4), p(3.0, 0.5), None, 0.0, false);
+        assert!(near(g.rect.x1, 1.0) && near(g.rect.y1, 0.5), "one side at the edge, the other follows: {g:?}");
+        let g = drawn(p(0.4, 0.4), p(3.0, 3.0), Some(1.0), 0.0, false);
+        assert!(near(px_aspect(&g), 1.0) && near(g.rect.y1, 1.0) && near(g.rect.x0, 0.4), "{g:?}");
+    }
+
+    #[test]
+    fn a_drawn_crop_is_at_least_the_smallest_side_and_a_press_off_the_photo_starts_at_its_edge() {
+        let g = drawn(p(0.5, 0.5), p(0.5001, 0.5001), None, 0.0, false);
+        assert!(near(g.rect.width() * W, MIN_CROP_FRACTION * H) && near(g.rect.height() * H, MIN_CROP_FRACTION * H), "{g:?}");
+        let g = drawn(p(-0.3, -0.2), p(0.4, 0.4), None, 0.0, false);
+        assert!(near(g.rect.x0, 0.0) && near(g.rect.y0, 0.0) && near(g.rect.x1, 0.4) && near(g.rect.y1, 0.4), "{g:?}");
+        // off the photo and dragging further off: the smallest crop, inside
+        let g = drawn(p(-0.3, 0.5), p(-0.5, 0.7), None, 0.0, false);
+        assert!(g.is_within_image(W, H) && g.rect.width() > 0.0, "{g:?}");
+    }
+
+    #[test]
+    fn a_drawn_crop_stays_on_a_straightened_photo() {
+        for angle in [-45.0, -12.0, -0.5, 0.5, 8.0, 30.0, 45.0] {
+            for from in [p(0.5, 0.5), p(0.1, 0.1), p(0.0, 0.0), p(-0.5, 0.5), p(1.4, 1.2), p(0.9, 0.2)] {
+                for to in [p(0.9, 0.9), p(0.1, 0.1), p(2.0, -1.0), p(-1.0, 2.0), p(0.5, 0.5)] {
+                    for aspect in [None, Some(1.5), Some(1.0 / 1.5), Some(1.0)] {
+                        let g = drawn(from, to, aspect, angle, false);
+                        let what = format!("{angle} {from:?} {to:?} {aspect:?}: {g:?}");
+                        assert!(g.is_within_image(W, H), "{what}");
+                        assert!(g.rect.width() > 0.0 && g.rect.height() > 0.0 && g.rect != Rect::UNIT, "{what}");
+                        if let Some(a) = aspect {
+                            assert!((px_aspect(&g) - a).abs() < 1e-3, "{what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_extending_drawn_crop_reaches_past_the_photo_but_keeps_part_of_it() {
+        let g = drawn(p(0.5, 0.5), p(1.3, 1.2), None, 0.0, true);
+        assert!(g.rect.x1 > 1.0 && g.rect.y1 > 1.0 && near(g.rect.x0, 0.5), "{g:?}");
+        let start = geo(0.2, 0.2, 0.8, 0.8);
+        let none = draw_crop(start, p(1.2, 1.2), p(1.4, 1.4), W, H, None, true);
+        assert_eq!(none, start, "a box that doesn't reach the photo yet changes nothing");
+        let g = draw_crop(start, p(1.2, 1.2), p(0.8, 0.8), W, H, Some(1.5), true);
+        assert!(near(px_aspect(&g), 1.5) && g.rect.x0 < 1.0 && g.rect.x1 > 1.0, "{g:?}");
+    }
+
+    #[test]
+    fn drawing_returns_the_start_crop_for_input_that_is_not_a_drag() {
+        let start = geo(0.1, 0.2, 0.6, 0.7);
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(draw_crop(start, p(bad, 0.5), p(0.6, 0.6), W, H, None, false), start);
+            assert_eq!(draw_crop(start, p(0.5, 0.5), p(0.6, bad), W, H, None, false), start);
+            assert_eq!(draw_crop(start, p(0.5, 0.5), p(0.6, 0.6), W, H, Some(bad), false), start);
+        }
+        assert_eq!(draw_crop(start, p(0.5, 0.5), p(0.6, 0.6), 0.0, H, None, false), start);
+        let g = draw_crop(start, p(1e300, -1e300), p(-1e300, 1e300), W, H, None, false);
+        assert!(g.is_within_image(W, H), "{g:?}");
+    }
+
+    #[test]
+    fn a_drawn_crop_turns_only_past_the_delay() {
+        let at = |was, degrees: f64| draw_portrait(was, degrees.to_radians().cos(), degrees.to_radians().sin());
+        let d = DRAW_TURN_DELAY_DEG;
+        assert!(!at(None, 44.0) && at(None, 46.0));
+        assert!(!at(Some(false), 45.0 + d - 0.5) && at(Some(false), 45.0 + d + 0.5));
+        assert!(at(Some(true), 45.0 - d + 0.5) && !at(Some(true), 45.0 - d - 0.5));
+        // the same in every quadrant
+        assert!(at(None, 180.0 - 60.0) && at(None, 240.0) && !at(None, 170.0) && !at(None, -20.0));
+        assert!(draw_portrait(Some(true), f64::NAN, 1.0));
     }
 
     /// A move takes the frame by `pointer - grab` (right/down positive); swapping the two moves it the opposite way by

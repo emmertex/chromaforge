@@ -2750,16 +2750,24 @@ mod tests_store {
     /// read of its format goes through a database that is still there, whatever of the file redb had not read by then.
     #[test]
     fn a_store_left_by_a_kill_after_a_commit_opens() {
+        use std::io::{Read, Seek, SeekFrom};
         let (s, c) = library("killed");
         let path = s.path().join(DB_FILE);
         let probe = Scratch::new("killed-probe");
         let copy = probe.path().join(DB_FILE);
-        let db = redb::Database::open(&path).unwrap();
+        // redb's lock on the open store keeps every other handle from reading it on Windows, so the copy is read through a
+        // clone of redb's own handle, which shares its lock
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let mut reader = file.try_clone().unwrap();
+        let db = redb::Database::builder().create_file(file).unwrap();
         for n in 0..8u64 {
             let txn = db.begin_write().unwrap();
             txn.open_table(META).unwrap().insert("generation", (100 + n).to_string().as_bytes()).unwrap();
             txn.commit().unwrap();
-            std::fs::copy(&path, &copy).unwrap();
+            let mut bytes = Vec::new();
+            reader.seek(SeekFrom::Start(0)).unwrap();
+            reader.read_to_end(&mut bytes).unwrap();
+            std::fs::write(&copy, &bytes).unwrap();
             let mut killed = CatalogDb::open(&copy).unwrap_or_else(|e| panic!("after commit {n}: {e}"));
             assert_eq!(killed.standing().unwrap().generation, 100 + n);
             let (got, _, bad) = killed.load().unwrap();

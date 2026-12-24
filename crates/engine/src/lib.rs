@@ -183,6 +183,7 @@ mod source_colour;
 #[cfg(not(target_arch = "wasm32"))]
 mod source_colour_scan;
 pub mod source_report;
+pub mod source_rules;
 pub mod spill;
 pub mod subject_store;
 pub mod sync;
@@ -3594,6 +3595,8 @@ mod tests_brightness;
 #[cfg(test)]
 mod tests_browse_profile;
 #[cfg(test)]
+mod tests_cache_keys;
+#[cfg(test)]
 mod tests_camera_layers;
 #[cfg(test)]
 mod tests_camera_profile_defaults;
@@ -3778,6 +3781,8 @@ mod tests_merge;
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_ml;
 #[cfg(test)]
+mod tests_model_keys;
+#[cfg(test)]
 mod tests_move_to_share;
 #[cfg(test)]
 mod tests_naming;
@@ -3824,6 +3829,8 @@ mod tests_previews;
 #[cfg(test)]
 mod tests_process;
 #[cfg(test)]
+mod tests_process_golden;
+#[cfg(test)]
 mod tests_profile_manager;
 #[cfg(test)]
 mod tests_quality_scan;
@@ -3868,16 +3875,24 @@ mod tests_sensor_noise;
 #[cfg(test)]
 mod tests_settings_files;
 #[cfg(test)]
+mod tests_show_collection;
+#[cfg(test)]
 mod tests_sidecar_owner;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_source_colour_scan;
 #[cfg(test)]
+mod tests_source_key;
+#[cfg(test)]
 mod tests_source_report;
+#[cfg(test)]
+mod tests_source_rules;
 #[cfg(test)]
 mod tests_source_union;
 #[cfg(test)]
 mod tests_spots;
+#[cfg(test)]
+mod tests_stand_in_keys;
 #[cfg(test)]
 mod tests_sync;
 #[cfg(test)]

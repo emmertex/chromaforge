@@ -1744,6 +1744,7 @@ mod tests {
         crate::theme::install_fonts(&ctx);
         let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), Default::default());
         crate::panels::presets::reveal(&mut app).unwrap();
+        crate::tests_panels::hide_catalog_and_folders(&mut app);
         let builtin = app.session.presets.iter().find(|p| p.name == "Warm Glow").unwrap().clone();
         app.session.presets.push(lcc_develop::Preset { id: "user.test".into(), builtin: false, ..builtin });
         let zh = Locale::ZhHant;

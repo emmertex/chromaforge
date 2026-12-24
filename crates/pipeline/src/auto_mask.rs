@@ -355,9 +355,9 @@ fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: 
     a
 }
 
-/// Forget the cached analyses (a model was installed or removed) and move [`model_generation`] on. Every
-/// installer (`set_subject_model`, `set_scene_model`, `set_depth_model`) writes its model, calls this, and only then
-/// empties its own cache: the generation moves before any cache is emptied, which is what [`keep`] relies on.
+/// Forget the cached analyses (a model was installed or removed) and move [`model_generation`] on. Called by
+/// [`install_model`] alone, which writes the model, records its identity, calls this, and only then empties the
+/// installing module's own cache: the generation moves before any cache is emptied, which is what [`keep`] relies on.
 pub(crate) fn clear_cache() {
     MODEL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
@@ -387,6 +387,96 @@ static MODEL_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// re-render at once with the new model.
 pub fn model_generation() -> u64 {
     MODEL_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The three AI models an automatic selection can come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelSlot {
+    Subject,
+    Scene,
+    Depth,
+}
+
+impl ModelSlot {
+    /// Every slot, in the order the engine mixes their identities ([`model_identities`]). The one list of slots: the
+    /// registry of what is installed ([`MODEL_IDENTITIES`]) is as long as it is and indexed by [`Self::index`], and
+    /// the const assertion below pins that the two agree.
+    pub const ALL: [ModelSlot; 3] = [ModelSlot::Subject, ModelSlot::Scene, ModelSlot::Depth];
+
+    /// Where this slot is in [`Self::ALL`] and in the registry.
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// What names this slot where the identities are mixed into one number ([`Self::index`] plus one, never 0 so a
+    /// slot's tag is never "no term").
+    pub const fn tag(self) -> u64 {
+        self as u64 + 1
+    }
+}
+
+const _: () = {
+    let mut i = 0;
+    while i < ModelSlot::ALL.len() {
+        assert!(ModelSlot::ALL[i].index() == i, "ModelSlot::ALL must list the slots in the order of their indexes");
+        i += 1;
+    }
+};
+
+/// What an installer gives for a model whose identity it does not know: installed, but no more is known of it (the
+/// bit the keys followed before models had identities); a real identity is any other number.
+pub const MODEL_IDENTITY_UNKNOWN: u64 = 1;
+
+/// The one record of which model each slot holds, 0 for none: written only by [`install_model`] (through
+/// [`record_identity`]), and read for both "is a model installed" ([`has_model`], which the `has_*_model` answers) and
+/// "which one" ([`model_identity`], [`model_identities`]), so the two cannot differ. One entry per slot of
+/// [`ModelSlot::ALL`].
+static MODEL_IDENTITIES: [std::sync::atomic::AtomicU64; ModelSlot::ALL.len()] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; ModelSlot::ALL.len()];
+
+/// Note which model `slot` now holds: `identity` is the installer's stable name for the model it installs (a hash of
+/// its path, file length and modification time, taken once, where it was installed), `None` for a removed one. Called
+/// BEFORE [`clear_cache`] by [`install_model`], so whoever sees the generation move sees the identity that goes with it.
+fn record_identity(slot: ModelSlot, identity: Option<u64>) {
+    // (an installed model is never 0, which is "none")
+    let value = identity.map_or(0, |i| i.max(MODEL_IDENTITY_UNKNOWN));
+    MODEL_IDENTITIES[slot.index()].store(value, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Install `model` (`None`: remove it) in `holder`, the one place a model is installed: the slot's model is written,
+/// then its `identity` recorded, then [`clear_cache`] moves the generation, and only then `clear_own` empties the
+/// installing module's own cache. The order is what [`keep`] relies on (the generation moves after the identity is
+/// recorded and before any cache is emptied), and each of the three installers (`set_*_model_identified`) is this call
+/// and nothing else, so no installer can leave it out.
+pub(crate) fn install_model<M: ?Sized>(
+    slot: ModelSlot,
+    holder: &std::sync::RwLock<Option<Arc<M>>>,
+    model: Option<Arc<M>>,
+    identity: u64,
+    clear_own: impl FnOnce(),
+) {
+    let installed = model.is_some();
+    *holder.write().unwrap_or_else(PoisonError::into_inner) = model;
+    record_identity(slot, installed.then_some(identity));
+    clear_cache();
+    clear_own();
+}
+
+/// The identity of the model installed in `slot`: 0 when there is none.
+pub fn model_identity(slot: ModelSlot) -> u64 {
+    MODEL_IDENTITIES[slot.index()].load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether a model is installed in `slot`: the registry's answer ([`model_identity`] is not 0), which the
+/// `has_subject_model`, `has_scene_model` and `has_depth_model` functions give.
+pub fn has_model(slot: ModelSlot) -> bool {
+    model_identity(slot) != 0
+}
+
+/// The identity of each slot's model, in the order of [`ModelSlot::ALL`] (0 for a slot with none). The engine mixes
+/// them into the one number the render keys hold (`media::models_identity`).
+pub fn model_identities() -> [u64; ModelSlot::ALL.len()] {
+    ModelSlot::ALL.map(model_identity)
 }
 
 /// A segmentation model for the Subject (and, inverted, Background) selection: given the whole
@@ -463,16 +553,23 @@ fn remember_subject(stamp: u64, key: u64, p: &Plane) -> bool {
     keep(&mut c, CACHE_LEN, stamp, key, p.clone())
 }
 
-/// Install (or with `None` remove) the subject model; cached model selections are dropped.
+/// Install (or with `None` remove) the subject model; cached model selections are dropped. The model has no identity
+/// of its own ([`MODEL_IDENTITY_UNKNOWN`]): the engine installs with [`set_subject_model_identified`].
 pub fn set_subject_model(m: Option<Arc<SubjectModel>>) {
-    *SUBJECT_MODEL.write().unwrap_or_else(PoisonError::into_inner) = m;
-    clear_cache();
-    SUBJECT_CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    set_subject_model_identified(m, MODEL_IDENTITY_UNKNOWN);
+}
+
+/// [`set_subject_model`] for a model whose stable `identity` the installer took (see [`install_model`]): which model
+/// it is moves the keys of what was kept from the old one, in this launch and in the next.
+pub fn set_subject_model_identified(m: Option<Arc<SubjectModel>>, identity: u64) {
+    install_model(ModelSlot::Subject, &SUBJECT_MODEL, m, identity, || {
+        SUBJECT_CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
+    });
 }
 
 /// Whether a subject model is installed.
 pub fn has_subject_model() -> bool {
-    SUBJECT_MODEL.read().unwrap_or_else(PoisonError::into_inner).is_some()
+    has_model(ModelSlot::Subject)
 }
 
 /// The photo as the subject model sees it: framed, exposure-normalized to its median, a gentle
@@ -861,6 +958,81 @@ fn landscape(lab: &[[f32; 3]], smoothness: &[f32], sky: &Sky, w: usize, h: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plane() -> Plane {
+        Plane { width: 1, height: 1, data: vec![0.5] }
+    }
+
+    fn masks() -> Arc<AutoMasks> {
+        Arc::new(AutoMasks { sky: plane(), subject: plane(), water: plane(), vegetation: plane(), person: None, terrain: Vec::new(), depth: None })
+    }
+
+    /// Installing a model of any of the three slots is [`install_model`] and nothing else: the slot records the identity
+    /// the installer gave (never 0 for a model, whatever the installer gave), and only its own slot; "is a model
+    /// installed" is the record's answer, which the three `has_*_model` functions give; removing clears the record and
+    /// the generation moves for every install and removal.
+    #[test]
+    fn the_three_installers_share_one_record_of_what_is_installed() {
+        let _caches = crate::depth_model::GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+        let install = |slot: ModelSlot, identity: u64, present: bool| match slot {
+            ModelSlot::Subject => {
+                set_subject_model_identified(present.then(|| Arc::new(|_: &[u8], _: usize, _: usize| None) as Arc<SubjectModel>), identity)
+            }
+            ModelSlot::Scene => crate::scene_model::set_scene_model_identified(
+                present.then(|| Arc::new(|_: &[u8], _: usize, _: usize| None) as Arc<crate::scene_model::SceneModel>),
+                identity,
+            ),
+            ModelSlot::Depth => crate::depth_model::set_depth_model_identified(
+                present.then(|| Arc::new(|_: &[u8], _: usize, _: usize| None) as Arc<crate::depth_model::DepthModel>),
+                identity,
+            ),
+        };
+        let has = |slot: ModelSlot| match slot {
+            ModelSlot::Subject => has_subject_model(),
+            ModelSlot::Scene => crate::scene_model::has_scene_model(),
+            ModelSlot::Depth => crate::depth_model::has_depth_model(),
+        };
+        for slot in ModelSlot::ALL {
+            install(slot, 0, false);
+        }
+        assert_eq!(model_identities(), [0; 3]);
+        for (i, slot) in ModelSlot::ALL.into_iter().enumerate() {
+            assert_eq!(ModelSlot::ALL.get(slot.index()), Some(&slot), "{slot:?}: the registry's index is the slot's place in ALL");
+            assert_eq!(slot.tag(), i as u64 + 1, "{slot:?}: tags are 1, 2, 3 in ALL's order (a pinned part of the keys)");
+            let before = model_generation();
+            install(slot, 0x40 + i as u64, true);
+            assert!(model_generation() > before, "{slot:?}: installing moves the generation");
+            assert_eq!(model_identity(slot), 0x40 + i as u64, "{slot:?}: the identity the installer gave");
+            assert!(has(slot) && has_model(slot), "{slot:?}: installed, by the one record");
+            for other in ModelSlot::ALL.into_iter().filter(|o| *o != slot) {
+                assert!(!has(other), "{other:?}: not installed by {slot:?}'s install");
+            }
+            // an installer that cannot name its model still installs one
+            install(slot, 0, true);
+            assert_eq!(model_identity(slot), MODEL_IDENTITY_UNKNOWN, "{slot:?}: an installed model is never 'none'");
+            let before = model_generation();
+            install(slot, 0, false);
+            assert!(model_generation() > before, "{slot:?}: removing moves the generation");
+            assert_eq!(model_identity(slot), 0, "{slot:?}: removed");
+            assert!(!has(slot) && !has_model(slot), "{slot:?}: removed, by the one record");
+        }
+        assert_eq!(model_identities(), [0; 3]);
+    }
+
+    /// An install or removal empties the analysis cache and the installing module's own cache (the Subject model's here;
+    /// the scene and depth models' are checked in their own modules): what was made with the model that went is not
+    /// served to the one that came.
+    #[test]
+    fn installing_a_subject_model_empties_the_caches_of_its_results() {
+        let _caches = crate::depth_model::GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+        for present in [true, false] {
+            CACHE.lock().unwrap_or_else(PoisonError::into_inner).push((1, masks()));
+            SUBJECT_CACHE.lock().unwrap_or_else(PoisonError::into_inner).push((1, plane()));
+            set_subject_model_identified(present.then(|| Arc::new(|_: &[u8], _: usize, _: usize| None) as Arc<SubjectModel>), 7);
+            assert!(CACHE.lock().unwrap_or_else(PoisonError::into_inner).is_empty(), "present {present}: the analyses are forgotten");
+            assert!(SUBJECT_CACHE.lock().unwrap_or_else(PoisonError::into_inner).is_empty(), "present {present}: so are the model's selections");
+        }
+    }
 
     /// A photo whose depth model gave nothing is not stuck without a depth grid for as long as its analysis stays
     /// cached: the next render asks again (as Lens Blur does), uses the grid once there is one, and then stops asking.

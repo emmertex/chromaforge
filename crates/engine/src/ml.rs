@@ -1528,6 +1528,14 @@ impl Session {
         let src_dir = PathBuf::from(src_str);
 
         let manifest = ModelManifest::verify_dir(&src_dir).map_err(|e| bad(C, e.to_string()))?;
+        // The checks the encoder makes when it first opens the model (a context length past the cap, a vocabulary that
+        // does not fit the weights, a manifest without the files the app reads) run now, on the source, so a model that
+        // could never be used is refused here and does not become the selected embedder. (Nothing is loaded: sizes, the
+        // weights' header and the tokenizer files only.)
+        #[cfg(not(target_arch = "wasm32"))]
+        if manifest.role == Role::Embedder {
+            lcc_ml::Clip::load_lazy(&src_dir).map_err(|e| bad(C, e.to_string()))?;
+        }
         let dst_dir = models_dir.join(&manifest.id);
         let same_dir = std::fs::canonicalize(&src_dir).ok().zip(std::fs::canonicalize(&dst_dir).ok()).is_some_and(|(a, b)| a == b);
 
@@ -2812,5 +2820,56 @@ mod tests_hostile_reads {
         }
         let d = dir.to_path_buf();
         assert_eq!(lcc_testkit::within(10, move || read_settings(&d).enabled).expect("a FIFO must not be opened"), None);
+    }
+}
+
+/// I03: `ml.models.install` runs the checks the encoder makes when it opens a model, so a model that could never be
+/// used is refused at install time, leaves nothing in the models folder and is not selected.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // (helpers outside `#[test]` functions)
+mod tests_install_checks {
+    use super::*;
+
+    /// Rewrites `name` in a synthetic model directory and brings its manifest entry (size, digest) in step, so the
+    /// manifest is still genuine and only the content differs.
+    fn replace_file(dir: &Path, name: &str, bytes: &[u8]) {
+        std::fs::write(dir.join(name), bytes).unwrap();
+        let mut manifest = ModelManifest::read_dir(dir).unwrap();
+        let (size, sha) = lcc_ml::sha256_file(&dir.join(name), 1 << 20).unwrap();
+        let entry = manifest.files.iter_mut().find(|f| f.name == name).unwrap();
+        entry.size_bytes = size;
+        entry.sha256 = sha;
+        std::fs::write(dir.join(lcc_ml::MANIFEST_FILE), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    }
+
+    fn refused(tag: &str, tamper: impl FnOnce(&Path)) -> String {
+        let d = lcc_testkit::TempDir::new(tag);
+        let (src, models) = (d.join("src"), d.join("ml-models"));
+        lcc_ml::Clip::write_synthetic_dir(&src, "test-clip").unwrap();
+        tamper(&src);
+        // the tampered model still passes the manifest's own check, as a model from an untrusted source would
+        ModelManifest::verify_dir(&src).expect("the manifest is in step with the files");
+        let mut s = Session::new();
+        s.ml_models_dir = Some(models.clone());
+        let err = s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap_err().to_string();
+        assert!(!models.join("test-clip").exists(), "nothing is installed");
+        assert_eq!(s.execute("ml.models.list", &json!({})).unwrap()["selectedEmbedder"], Value::Null, "nothing is selected");
+        err
+    }
+
+    #[test]
+    fn a_model_whose_manifest_leaves_out_a_file_the_app_reads_is_refused_at_install() {
+        let err = refused("lc-install-nomerges", |src| {
+            let mut manifest = ModelManifest::read_dir(src).unwrap();
+            manifest.files.retain(|f| f.name != "merges.txt");
+            std::fs::write(src.join(lcc_ml::MANIFEST_FILE), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        });
+        assert!(err.contains("merges.txt"), "{err}");
+    }
+
+    #[test]
+    fn a_model_with_a_vocabulary_beyond_its_embedding_table_is_refused_at_install() {
+        let err = refused("lc-install-foreignvocab", |src| replace_file(src, "vocab.json", br#"{"a</w>": 1, "b</w>": 4000000}"#));
+        assert!(err.contains("vocab"), "{err}");
     }
 }

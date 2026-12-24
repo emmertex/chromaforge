@@ -187,8 +187,6 @@ fn the_map_look_up_button_says_it_started_as_a_message() {
     let ids = vec![id.0];
     run(&mut h, "library.select", json!({"ids": ids}));
     run(&mut h, "map.geocoder", json!({"provider": "online", "consent": true, "endpoint": "http://127.0.0.1:9"}));
-    // the Reverse Geocoding section starts folded
-    h.app.ui.section_open.insert("map:Reverse Geocoding".into(), true);
     h.settle(T);
     h.app.ui.toasts.clear();
     // the side panel scrolls: bring the button into view with the wheel

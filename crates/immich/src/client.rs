@@ -497,6 +497,25 @@ impl Client {
         Ok(())
     }
 
+    /// `PUT /assets/copy` (IMM-PUBLISH, issue #2501): give `target` the places `source` has: its albums, its stack and
+    /// its shared links, so a re-published render shows wherever the old one did. The favourite and the sidecar are
+    /// left alone: Immich's copy would replace the target's favourite (sent with the upload, from the photo's Pick
+    /// flag) instead of adding to it, so the caller keeps a heart from either itself. `source` keeps its places too:
+    /// the caller takes it out of them.
+    /// Needs `asset.copy`.
+    pub fn copy_places(&self, source: &str, target: &str) -> Result<(), ImmichError> {
+        let body = serde_json::json!({
+            "sourceId": path_id(source)?,
+            "targetId": path_id(target)?,
+            "sidecar": false,
+            "albums": true,
+            "favorite": false,
+            "sharedLinks": true,
+            "stack": true,
+        });
+        self.send(Method::Put, "/assets/copy", Some(&body), true).map(|_| ())
+    }
+
     /// `PUT /assets/copy` (IMM-SIDECARS): copy a source asset's sidecar onto `target`. The other
     /// copy flags (albums, favourite, shared links, stack) are always off: only the sidecar moves.
     /// Needs `asset.copy`.
@@ -529,11 +548,13 @@ impl Client {
         if let Some(x) = up.sidecar {
             form = form.bytes("sidecarData", &format!("{}.xmp", up.file_name), "application/xml", x.to_vec());
         }
+        // (a UTC date-time whatever the caller gave: Immich 4 refuses one without a zone)
+        let created = crate::dates::upload_time(up.created);
         form = form
             .text("deviceAssetId", up.device_asset_id)
             .text("deviceId", up.device_id)
-            .text("fileCreatedAt", up.created)
-            .text("fileModifiedAt", up.created)
+            .text("fileCreatedAt", &created)
+            .text("fileModifiedAt", &created)
             .text("filename", up.file_name)
             .text("isFavorite", if up.favorite { "true" } else { "false" });
         #[derive(serde::Deserialize)]

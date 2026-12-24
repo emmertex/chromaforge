@@ -27,9 +27,12 @@
 //!   ordinary upright mosaic. RGGB at (0, 0) and the centred `RawImageSize` window were read from dcraw 9.28's Fujifilm
 //!   branch (`identify()`: default filters, `left_margin = (raw_width - width) >> 2 << 1`) as a reference and
 //!   checked on the CC0 S200EXR sample (per-phase means, neighbour differences, camera-JPEG correlation).
+//! - The bit depth comes from the body (12 for the S2Pro, 14 for the others listed above), never from the samples: a
+//!   frame with nothing above 4095 is only dark. A body not listed is taken as 14-bit unless its brightest sample is
+//!   exactly the 12-bit ceiling, 4095.
 
-use super::raf::Header;
-use super::white_from_data;
+use super::raf::{Header, pair, record};
+use super::{active_rows, white_from_data};
 use crate::demosaic::{Method, demosaic};
 use crate::{BlackLevel, Cfa, ColorData, Mode, Normalized, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
 use lcc_geom::Orientation;
@@ -40,15 +43,19 @@ const IMAGE_SIZE: u16 = 0x0121;
 const LAYOUT: u16 = 0x0130;
 const WB_GRGB: u16 = 0x2ff0;
 
-fn pair(h: &Header, tag: u16) -> Option<(usize, usize)> {
-    let d = h.records.iter().find(|r| r.0 == tag).map(|r| r.1).filter(|d| d.len() >= 4)?;
-    Some((u16::from_be_bytes([d[0], d[1]]) as usize, u16::from_be_bytes([d[2], d[3]]) as usize))
-}
-
 /// Whether `h` describes a pre-X SuperCCD file (sizes and layout records, no raw IFD).
 pub(crate) fn applies(h: &Header) -> bool {
-    pair(h, FULL_SIZE).is_some() && h.records.iter().any(|r| r.0 == LAYOUT)
+    pair(h, FULL_SIZE).is_some() && record(h, LAYOUT).is_some()
 }
+
+/// Upper bound on the cells of the square grid the lattice is demosaiced on, at about 20 bytes a cell: the largest
+/// SuperCCD (S100FS) needs about 23 million. It also keeps the upright output (at most 1.5 samples a cell) within
+/// [`crate::MAX_SAMPLES`] on every target.
+const MAX_GRID_CELLS: usize = 1 << 26;
+
+/// Upper bound on grid cells per stored site. A sensor's diamond fills about half its square (2.0 to 2.2 on the bodies
+/// above); a long thin "lattice" would make a huge grid out of a tiny strip.
+const MAX_CELLS_PER_SITE: usize = 4;
 
 /// The storage geometry of the used area.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,12 +77,17 @@ impl Geometry {
         let (ih, iw) = image;
         let fw = iw / 2;
         let (rows, cols) = if layout1 { (ih.saturating_mul(2), fw) } else { (ih, iw) };
-        if fw < 2 || rows < 2 || rows > rh || cols > rw {
+        // layout 0 stores 2 x fw sites a row, so an odd width would put its last column off the grid
+        if fw < 2 || rows < 2 || rows > rh || cols > rw || (!layout1 && cols != 2 * fw) {
             return Err(RawError::Corrupt(format!("SuperCCD RAF: {iw}x{ih} image in a {rw}x{rh} strip")));
         }
         let (top, left) = (((rh - rows) >> 2) << 1, ((rw - cols) >> 2) << 1);
         // r ≤ fw − 1 + (rows − 1) and c ≤ (rows − 1) + fw (layout 0); r, c ≤ fw + rows / 2 (layout 1)
         let grid = if layout1 { fw + rows / 2 + 1 } else { fw + rows };
+        let cells = grid.checked_mul(grid).filter(|&n| n <= MAX_GRID_CELLS).ok_or(RawError::Limit("SuperCCD RAF: image too large"))?;
+        if cells > rows.saturating_mul(cols).saturating_mul(MAX_CELLS_PER_SITE) {
+            return Err(RawError::Corrupt(format!("SuperCCD RAF: a {iw}x{ih} image is not the shape of a sensor")));
+        }
         Ok(Geometry { layout1, fw, rows, cols, top, left, grid })
     }
 
@@ -110,9 +122,40 @@ fn samples(src: &[u8]) -> Vec<u16> {
     words.par_iter().map(|w| if le { u16::from_le_bytes(*w) } else { u16::from_be_bytes(*w) }).collect()
 }
 
+/// The bodies besides the S2Pro whose samples were seen to be 14-bit (names without spaces).
+const FOURTEEN_BIT: [&str; 13] = [
+    "FinePixE550",
+    "FinePixE900",
+    "FinePixF700",
+    "FinePixS3Pro",
+    "FinePixS5Pro",
+    "FinePixS5000",
+    "FinePixS5200",
+    "FinePixS5600",
+    "FinePixS6000fd",
+    "FinePixS6500fd",
+    "FinePixS7000",
+    "FinePixS9500",
+    "FinePixS9600",
+];
+
+/// The sample width of a body: by name for the ones measured. An unlisted body is 14-bit like all of those but the
+/// S2Pro, unless its brightest sample sits exactly on the 12-bit ceiling (a clipped 12-bit frame; a dark 14-bit one
+/// stops there only by chance).
+fn bit_depth(camera: &str, samples: &[u16]) -> u32 {
+    let name = camera.replace(' ', "");
+    if name.eq_ignore_ascii_case("FinePixS2Pro") {
+        12
+    } else if FOURTEEN_BIT.iter().any(|b| name.eq_ignore_ascii_case(b)) || samples.iter().max() != Some(&4095) {
+        14
+    } else {
+        12
+    }
+}
+
 pub(crate) fn decode(h: &Header, raw: &[u8], camera: &str, mode: Mode) -> Result<RawImage> {
     let full = pair(h, FULL_SIZE).ok_or_else(|| RawError::Corrupt("RAF without RawImageFullSize".into()))?;
-    let layout = h.records.iter().find(|r| r.0 == LAYOUT).map(|r| r.1).unwrap_or_default();
+    let layout = record(h, LAYOUT).unwrap_or_default();
     let (b0, b1) = (layout.first().copied().unwrap_or(0), layout.get(1).copied().unwrap_or(0));
     if b1 & 8 != 0 {
         return decode_upright(h, raw, full, mode);
@@ -122,7 +165,6 @@ pub(crate) fn decode(h: &Header, raw: &[u8], camera: &str, mode: Mode) -> Result
     let image = if s2pro { (2144, 2880) } else { pair(h, IMAGE_SIZE).ok_or_else(|| RawError::Corrupt("RAF without RawImageSize".into()))? };
     let g = Geometry::new(b0 & 0x80 != 0, full, image)?;
     let n = full.0.checked_mul(full.1).filter(|n| *n <= crate::MAX_SAMPLES).ok_or(RawError::Limit("image too large"))?;
-    let cells = g.grid.checked_mul(g.grid).filter(|n| *n <= crate::MAX_SAMPLES).ok_or(RawError::Limit("image too large"))?;
     let src =
         raw.get(..n * 2).ok_or_else(|| RawError::Unsupported(format!("Fujifilm RAF: strip of {} bytes for {}x{}", raw.len(), full.1, full.0)))?;
     let px = samples(src);
@@ -132,10 +174,10 @@ pub(crate) fn decode(h: &Header, raw: &[u8], camera: &str, mode: Mode) -> Result
     if ow < 8 || oh < 8 {
         return Err(RawError::Corrupt("SuperCCD RAF: empty image".into()));
     }
+    crate::checked_samples(&[ow, oh, 3])?;
 
     let mut data = Vec::new();
-    // 14-bit samples on every body but the S2Pro (12-bit)
-    let bits = if (0..g.rows).any(|r| (0..g.cols).any(|c| used(r, c) > 4095)) { 14 } else { 12 };
+    let bits = bit_depth(camera, &px);
     if let (Mode::Full, Some(s_row)) = (mode, dual) {
         let s_px: Vec<u16> = (0..oh).flat_map(|k| (0..ow).map(move |j| (k, j))).map(|(k, j)| used(2 * k + s_row, j)).collect();
         let white = white_from_data(&s_px, bits).max(1.0);
@@ -143,7 +185,7 @@ pub(crate) fn decode(h: &Header, raw: &[u8], camera: &str, mode: Mode) -> Result
     } else if mode == Mode::Full {
         let used_px: Vec<u16> = (0..g.rows).flat_map(|r| (0..g.cols).map(move |c| (r, c))).map(|(r, c)| used(r, c)).collect();
         let white = white_from_data(&used_px, bits).max(1.0);
-        let mut grid = vec![0f32; cells];
+        let mut grid = vec![0f32; g.grid * g.grid];
         for row in 0..g.rows {
             for col in 0..g.cols {
                 let (r, c) = g.site(row, col);
@@ -171,7 +213,9 @@ pub(crate) fn decode(h: &Header, raw: &[u8], camera: &str, mode: Mode) -> Result
     let active = Rect::new(2, 2, ow - 4, oh - 4);
     metadata.width = Some(active.width as u32);
     metadata.height = Some(active.height as u32);
-    let orientation = if s2pro { Orientation::from_exif(6) } else { metadata.orientation.unwrap_or(Orientation::Normal) };
+    // the S2Pro's quarter turn brings the sensor to the camera JPEG's frame; the camera's own orientation comes after it
+    let camera = metadata.orientation.unwrap_or(Orientation::Normal);
+    let orientation = if s2pro { Orientation::Rotate90.then(camera) } else { camera };
     let img = RawImage {
         format: RawFormat::Raf,
         width: ow,
@@ -216,7 +260,7 @@ fn decode_upright(h: &Header, raw: &[u8], full: (usize, usize), mode: Mode) -> R
         Mode::Header => Vec::new(),
     };
     let white = match mode {
-        Mode::Full => white_from_data(&data, 14).max(UPRIGHT_BLACK + 1.0),
+        Mode::Full => white_from_data(&active_rows(&data, fw, active), 14).max(UPRIGHT_BLACK + 1.0),
         Mode::Header => 16383.0,
     };
     let mut metadata = h.jpeg.map(lcc_meta::extract).unwrap_or_default();
@@ -253,7 +297,7 @@ const UPRIGHT_BLACK: f32 = 512.0;
 
 fn wb_grgb(h: &Header) -> Option<[f32; 3]> {
     let (gl, r) = pair(h, WB_GRGB)?;
-    let d = h.records.iter().find(|x| x.0 == WB_GRGB).map(|x| x.1)?;
+    let d = record(h, WB_GRGB)?;
     let b = u16::from_be_bytes([*d.get(6)?, *d.get(7)?]);
     (gl > 0 && r > 0 && b > 0).then(|| [r as f32 / gl as f32, 1.0, f32::from(b) / gl as f32])
 }
@@ -369,7 +413,7 @@ mod tests {
     }
 
     fn header<'a>(records: Vec<(u16, &'a [u8])>, raw: &'a [u8]) -> Header<'a> {
-        Header { jpeg: None, records, raw: Some(raw) }
+        Header { jpeg: None, records, records_damaged: false, raw: Some(raw) }
     }
 
     /// A flat grey lattice in either layout turns into a flat upright RGB image; short strips, missing records and
@@ -396,5 +440,265 @@ mod tests {
         let huge: &[u8] = &[0xff, 0xff, 0xff, 0xff];
         let h = header(vec![(FULL_SIZE, huge), (IMAGE_SIZE, huge), (LAYOUT, &[0, 0])], &[]);
         assert!(decode(&h, &[], "", Mode::Full).is_err());
+    }
+
+    fn pairs(rows: usize, cols: usize) -> [u8; 4] {
+        let ([a, b], [c, d]) = ((rows as u16).to_be_bytes(), (cols as u16).to_be_bytes());
+        [a, b, c, d]
+    }
+
+    fn words(v: &[u16]) -> Vec<u8> {
+        v.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// Decode a lattice of `full` stored samples of which `image` is the RawImageSize.
+    fn lattice(layout: [u8; 2], full: (usize, usize), image: (usize, usize), samples: &[u16], camera: &str, mode: Mode) -> Result<RawImage> {
+        let (f, i, strip) = (pairs(full.0, full.1), pairs(image.0, image.1), words(samples));
+        let h = header(vec![(FULL_SIZE, &f), (IMAGE_SIZE, &i), (LAYOUT, &layout)], &strip);
+        decode(&h, &strip, camera, mode)
+    }
+
+    /// Measured bodies are decided by name; only an unlisted one looks at its samples, and only for a brightest sample
+    /// exactly at the 12-bit ceiling.
+    #[test]
+    fn an_unlisted_body_is_12_bit_only_at_the_12_bit_ceiling() {
+        assert_eq!(bit_depth("FinePix F810", &[0, 4094]), 14);
+        assert_eq!(bit_depth("FinePix F810", &[0, 4095]), 12);
+        assert_eq!(bit_depth("FinePix F810", &[0, 4096]), 14);
+        assert_eq!(bit_depth("FinePix F810", &[]), 14);
+        for listed in FOURTEEN_BIT {
+            assert_eq!(bit_depth(listed, &[4095]), 14, "{listed}");
+        }
+        assert_eq!(bit_depth("FinePix S5 Pro", &[4095]), 14);
+        for s2 in ["FinePix S2Pro", "FINEPIX S2 PRO"] {
+            assert_eq!(bit_depth(s2, &[16383]), 12, "{s2}");
+        }
+    }
+
+    fn rgb_at(img: &RawImage, x: usize, y: usize) -> [u16; 3] {
+        let RawData::U16(d) = &img.data else { panic!() };
+        let at = (y * img.width + x) * 3;
+        [d[at], d[at + 1], d[at + 2]]
+    }
+
+    fn near(got: [u16; 3], want: [f64; 3], tolerance: f64) -> bool {
+        got.iter().zip(want).all(|(&g, w)| (f64::from(g) - w / 16383.0 * 65535.0).abs() <= tolerance)
+    }
+
+    /// A tiny strip must not buy a huge grid: the reproduced file (768 KB, 32000 x 12) is refused from its headers,
+    /// and so is a tenth of it.
+    #[test]
+    fn a_long_thin_lattice_is_refused() {
+        for rows in [32000usize, 3200] {
+            let size = pairs(rows, 12);
+            let records: [(u16, &[u8]); 3] = [(FULL_SIZE, &size), (IMAGE_SIZE, &size), (LAYOUT, &[0, 0])];
+            let bytes = crate::vendor::raf::tests::bare_raf(&records, &words(&vec![1000; rows * 12]));
+            assert!(matches!(crate::probe_info(&bytes), Err(RawError::Corrupt(_) | RawError::Limit(_))), "{rows}");
+            assert!(crate::decode(&bytes).is_err(), "{rows}");
+        }
+        let at = |fw: usize, rows: usize| Geometry::new(false, (rows, 2 * fw), (rows, 2 * fw));
+        // grid cells against stored sites, at and just past four a site
+        assert!(at(10, 2).is_ok());
+        assert!(at(10, 58).is_ok());
+        assert!(matches!(at(10, 59), Err(RawError::Corrupt(_))));
+        // the absolute cap: a grid of side 8192 is the largest
+        assert!(at(4096, 4096).is_ok());
+        assert!(matches!(at(4096, 4097), Err(RawError::Limit(_))));
+        // (16384 rows x 32768: an upright output of 1.6e9 samples)
+        assert!(matches!(at(16384, 16384), Err(RawError::Limit(_))));
+        // the largest bodies' own sizes stay well inside
+        assert!(at(2736, 2060).is_ok());
+    }
+
+    /// An odd width in layout 0 has a column that maps off the grid: an error (it used to panic in debug builds).
+    #[test]
+    fn an_odd_width_in_layout_0_is_an_error() {
+        assert!(matches!(lattice([1, 0], (64, 72), (64, 65), &[1000; 64 * 72], "", Mode::Full), Err(RawError::Corrupt(_))));
+        assert!(Geometry::new(false, (10, 17), (10, 17)).is_err());
+        assert!(Geometry::new(false, (10, 17), (10, 16)).is_ok());
+        // layout 1 holds fw sites a row, so the odd column is just outside the used area
+        let g = Geometry::new(true, (20, 9), (10, 17)).unwrap();
+        assert!((0..g.rows).all(|r| (0..g.cols).all(|c| {
+            let (r, c) = g.site(r, c);
+            r < g.grid && c < g.grid
+        })));
+    }
+
+    /// The bit depth is the body's: a dark frame is dark, not stretched by the samples it happens to hold.
+    #[test]
+    fn bit_depth_comes_from_the_body_not_the_samples() {
+        let mut samples = vec![1000u16; 64 * 72];
+        let decode = |s: &[u16]| {
+            let img = lattice([1, 2], (64, 72), (64, 64), s, "FinePix S5000", Mode::Full).unwrap();
+            let a = img.active_area;
+            (img.bits, rgb_at(&img, a.x + a.width / 2, a.y + a.height / 2))
+        };
+        let dark = decode(&samples);
+        assert_eq!(dark.0, 14);
+        assert!(near(dark.1, [1000.0; 3], 2.0), "{dark:?}");
+        samples[10 * 72 + 10] = 8000;
+        assert_eq!(decode(&samples), dark);
+        let s2pro = lattice([0, 0], (2144, 2880), (64, 64), &vec![1000; 2144 * 2880], "FinePix S2 Pro", Mode::Header).unwrap();
+        assert_eq!(s2pro.bits, 12);
+    }
+
+    /// The S2Pro's quarter turn is followed by the orientation the camera recorded, not replaced by it or replacing it.
+    #[test]
+    fn s2pro_turn_composes_with_the_camera_orientation() {
+        let (full, image, strip) = (pairs(2144, 2880), pairs(64, 64), words(&vec![1000; 2144 * 2880]));
+        for (exif, want) in [(1u8, Orientation::Rotate90), (6, Orientation::Rotate180), (8, Orientation::Normal)] {
+            // a JPEG of just an Exif Orientation
+            let mut jpeg = b"\xff\xd8\xff\xe1\0\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+            jpeg.extend_from_slice(&[exif, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xd9]);
+            assert_eq!(lcc_meta::extract(&jpeg).orientation, Orientation::from_exif(u16::from(exif)).into());
+            // (the RawImageSize record is for the other body: the S2Pro's area is fixed)
+            let mut h = header(vec![(FULL_SIZE, &full), (IMAGE_SIZE, &image), (LAYOUT, &[0, 0])], &strip);
+            h.jpeg = Some(&jpeg);
+            assert_eq!(decode(&h, &strip, "FinePix S2Pro", Mode::Header).unwrap().orientation, want, "Exif {exif}");
+            assert_eq!(decode(&h, &strip, "FinePix S3Pro", Mode::Header).unwrap().orientation, Orientation::from_exif(u16::from(exif)));
+        }
+    }
+
+    /// The stored samples of a `rows` x `cols` lattice (`full` = used area), each valued by its place on the square
+    /// grid, placed as the module doc says.
+    fn grid_samples(layout1: bool, fw: usize, rows: usize, value: impl Fn(usize, usize) -> u16) -> Vec<u16> {
+        let cols = if layout1 { fw } else { 2 * fw };
+        let site = |row: usize, col: usize| {
+            if layout1 { (fw - 1 - col + row / 2, col + row.div_ceil(2)) } else { (fw - 1 + row - col / 2, row + col.div_ceil(2)) }
+        };
+        (0..rows * cols).map(|i| site(i / cols, i % cols)).map(|(r, c)| value(r, c)).collect()
+    }
+
+    fn grid_image(layout1: bool, fw: usize, value: impl Fn(usize, usize) -> u16) -> RawImage {
+        let rows = 64;
+        let (full, image, layout) = if layout1 { ((rows, fw), (rows / 2, 2 * fw), [0x80, 1]) } else { ((rows, 2 * fw), (rows, 2 * fw), [1, 2]) };
+        lattice(layout, full, image, &grid_samples(layout1, fw, rows, value), "", Mode::Full).unwrap()
+    }
+
+    /// The grid's mosaic is GBRG for an even `fw` and RGGB for an odd one: each colour painted on its own grid
+    /// sites comes out as that colour.
+    #[test]
+    fn grid_colour_phase() {
+        const R: u16 = 3000;
+        const G: u16 = 2000;
+        const B: u16 = 1000;
+        for (layout1, fw) in [(false, 32), (false, 33), (true, 32), (true, 33)] {
+            let cell = if fw % 2 == 0 { [[G, B], [R, G]] } else { [[R, G], [G, B]] };
+            let img = grid_image(layout1, fw, |r, c| cell[r % 2][c % 2]);
+            for (x, y) in [(img.width / 2, img.height / 2), (img.width / 2 - 5, img.height / 2 + 7)] {
+                let got = rgb_at(&img, x, y);
+                assert!(near(got, [R.into(), G.into(), B.into()], 3.0), "layout1 {layout1} fw {fw}: {got:?}");
+            }
+        }
+    }
+
+    /// The upright image runs along the grid's diagonals: a ramp across it stays a left-to-right one, a ramp down it
+    /// a top-to-bottom one, at one output pixel per 1/sqrt(2) of a grid step.
+    #[test]
+    fn grid_is_turned_upright() {
+        for layout1 in [false, true] {
+            for across in [true, false] {
+                let fw = 32;
+                let img = grid_image(layout1, fw, |r, c| {
+                    let along = if across { c as f64 - r as f64 + fw as f64 } else { c as f64 + r as f64 - fw as f64 };
+                    (2000.0 + 40.0 * along * std::f64::consts::FRAC_1_SQRT_2).round() as u16
+                });
+                let (cx, cy) = (img.width / 2, img.height / 2);
+                for d in [0, 8] {
+                    let (x, y, p) = if across { (cx - 4 + d, cy, cx - 4 + d) } else { (cx, cy - 4 + d, cy - 4 + d) };
+                    let want = 2000.0 + 40.0 * p as f64;
+                    let got = rgb_at(&img, x, y);
+                    assert!(near(got, [want; 3], 100.0), "layout1 {layout1} across {across} at {p}: {got:?} for {want}");
+                }
+            }
+        }
+    }
+
+    /// SR bodies: the S rows (either parity) are the image, green on every other one and red and blue alternating
+    /// between, the R rows unused.
+    #[test]
+    fn sr_lattice_takes_the_s_rows_and_their_colours() {
+        for parity in [0, 1] {
+            let samples: Vec<u16> = (0..64 * 64)
+                .map(|i| {
+                    let (row, j) = (i / 64, i % 64);
+                    let k = row / 2;
+                    match (row % 2 == parity, k % 2 == 1, ((k >> 1) ^ j) % 2 == 0) {
+                        (false, ..) => 100,
+                        (true, true, _) => 4000,
+                        (true, false, true) => 6000,
+                        (true, false, false) => 2000,
+                    }
+                })
+                .collect();
+            let img = lattice([1, 2], (64, 64), (64, 64), &samples, "FinePix F700", Mode::Full).unwrap();
+            assert_eq!((img.width, img.height), (64, 32));
+            for y in 0..32 {
+                for x in 0..64 {
+                    assert!(near(rgb_at(&img, x, y), [6000.0, 4000.0, 2000.0], 1.0), "parity {parity} ({x}, {y}): {:?}", rgb_at(&img, x, y));
+                }
+            }
+        }
+    }
+
+    /// One row parity has to be more than four times as bright to count as the S rows.
+    #[test]
+    fn s_rows_need_more_than_four_times_the_signal() {
+        let g = Geometry::new(false, (64, 64), (64, 64)).unwrap();
+        let dual = |even: u16, odd: u16| dual_rows(&g, &|row, _| if row % 2 == 0 { even } else { odd });
+        assert_eq!(dual(400, 100), None);
+        assert_eq!(dual(401, 100), Some(0));
+        assert_eq!(dual(100, 400), None);
+        assert_eq!(dual(100, 401), Some(1));
+        assert_eq!(dual(0, 0), None);
+    }
+
+    fn upright(fh: usize, fw: usize, image: (usize, usize), samples: &[u16], mode: Mode) -> Result<RawImage> {
+        let (f, i, strip) = (pairs(fh, fw), pairs(image.0, image.1), words(samples));
+        let wb: &[u8] = &[0, 80, 0, 160, 0, 80, 0, 120];
+        let h = header(vec![(FULL_SIZE, &f), (IMAGE_SIZE, &i), (LAYOUT, &[0, 8]), (WB_GRGB, wb)], &strip);
+        decode(&h, &strip, "FinePix S200EXR", mode)
+    }
+
+    /// The S200EXR's strip is an upright RGGB mosaic with black 512, its image window centred on even offsets.
+    #[test]
+    fn upright_exr_mosaic() {
+        let samples: Vec<u16> = (0..20 * 24).map(|i| 600 + i).collect();
+        let img = upright(20, 24, (12, 18), &samples, Mode::Full).unwrap();
+        assert_eq!((img.width, img.height, img.cpp, img.bits), (24, 20, 1, 14));
+        assert_eq!(img.cfa.as_ref().unwrap().name(), "RGGB");
+        assert_eq!((img.black.mean(), img.white[0]), (512.0, 16383.0));
+        assert_eq!(img.active_area, Rect::new(2, 4, 18, 12));
+        assert_eq!(img.data, RawData::U16(samples.clone()));
+        assert_eq!(img.wb_multipliers, Some([2.0, 1.0, 1.5]));
+        assert_eq!(upright(20, 24, (12, 18), &samples, Mode::Header).unwrap().info(), img.info());
+        assert!(matches!(upright(20, 24, (12, 18), &samples[1..], Mode::Full), Err(RawError::Unsupported(_))));
+        // a RawImageSize from 8 up to the stored size is the window; anything else leaves the whole strip
+        for (image, area) in [
+            ((20, 24), Rect::new(0, 0, 24, 20)),
+            ((8, 8), Rect::new(8, 6, 8, 8)),
+            ((7, 18), Rect::new(0, 0, 24, 20)),
+            ((12, 7), Rect::new(0, 0, 24, 20)),
+            ((21, 18), Rect::new(0, 0, 24, 20)),
+            ((12, 25), Rect::new(0, 0, 24, 20)),
+        ] {
+            assert_eq!(upright(20, 24, image, &samples, Mode::Header).unwrap().active_area, area, "{image:?}");
+        }
+        assert!(upright(8, 8, (8, 8), &samples[..64], Mode::Full).is_ok());
+        assert!(matches!(upright(7, 8, (8, 8), &samples[..56], Mode::Full), Err(RawError::Corrupt(_))));
+        assert!(matches!(upright(8, 7, (8, 8), &samples[..56], Mode::Full), Err(RawError::Corrupt(_))));
+    }
+
+    #[test]
+    fn upright_white_level_is_taken_from_the_image_window() {
+        let samples: Vec<u16> = (0..64 * 64)
+            .map(|i| match (i % 64, i / 64) {
+                (x, y) if !(4..60).contains(&x) || !(4..60).contains(&y) => 16000,
+                (_, 10..14) => 12000,
+                _ => 3000,
+            })
+            .collect();
+        let img = upright(64, 64, (56, 56), &samples, Mode::Full).unwrap();
+        assert!((11900.0..=12000.0).contains(&img.white[0]), "{}", img.white[0]);
     }
 }
