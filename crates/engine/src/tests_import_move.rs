@@ -187,6 +187,43 @@ fn copies_are_written_in_large_chunks() {
     }
 }
 
+/// The one chunked copy can be told to stop: `before` is asked ahead of every chunk (the first too) with the bytes copied
+/// so far, and its error ends the copy as it is, with only the chunks before it written. An export's large Original
+/// copy ([`crate::export::copy_file`]) is this copy, so it is counted for the thread's I/O job as every other copy is.
+#[test]
+fn the_chunked_copy_asks_before_each_chunk_and_an_export_copy_is_counted() {
+    use crate::import_move::{COPY_CHUNK, copy_in_chunks_checked};
+    let src: Vec<u8> = (0..3 * COPY_CHUNK + 7).map(|i| (i % 251) as u8).collect();
+    let mut asked = Vec::new();
+    let mut out = CountedWrites::default();
+    let n = copy_in_chunks_checked(&mut Trickle(&src), &mut out, &mut |copied| {
+        asked.push(copied);
+        Ok(())
+    })
+    .unwrap();
+    let chunk = COPY_CHUNK as u64;
+    assert_eq!((n, asked), (src.len() as u64, vec![0, chunk, 2 * chunk, 3 * chunk, 3 * chunk + 7]));
+    // stopped by the check before the third chunk: two chunks are written, and the error is the check's own
+    let mut out = CountedWrites::default();
+    let err = copy_in_chunks_checked(&mut Trickle(&src), &mut out, &mut |copied| {
+        if copied >= 2 * chunk { Err(std::io::Error::other("stop here")) } else { Ok(()) }
+    })
+    .unwrap_err();
+    assert_eq!((err.to_string().as_str(), out.data.len()), ("stop here", 2 * COPY_CHUNK));
+    // an export's copy of a large file is counted for the job, written on its destination and read on its source
+    let base = temp_dir("export-copy-counted");
+    let (from, to) = (base.join("big.bin"), base.join("out").join("copy.bin"));
+    std::fs::write(&from, &src).unwrap();
+    let job = io_job();
+    let copied =
+        crate::memory::with_job(Some(job.clone()), || crate::export::copy_file(&from, src.len() as u64, &to.to_string_lossy(), true, &|| false));
+    assert_eq!(copied, Ok(true));
+    let m = job.moved();
+    assert_eq!((m.read, m.written), (src.len() as u64, src.len() as u64));
+    assert_eq!(std::fs::read(&to).unwrap(), src);
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
 /// A job state for the thread, on a fake clock.
 fn io_job() -> std::sync::Arc<crate::io_sched::JobState> {
     let clock: std::sync::Arc<dyn crate::io_sched::clock::Clock> = std::sync::Arc::new(crate::io_sched::clock::FakeClock::default());
@@ -773,5 +810,38 @@ fn move_guards_keep_the_original_and_sidecars_already_there() {
     assert_eq!(std::fs::read_to_string(dest.join("IMG_3.xmp")).unwrap(), xmp(3), "the sidecar that was there stays");
     assert!(raw.is_file() && sc.is_file());
     inject(Fault::None);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Lightroom Classic's Into Subfolder: the copies go into one folder made inside the destination,
+/// the organized folders inside it.
+#[test]
+fn copies_go_into_the_subfolder_with_the_organized_folders_inside_it() {
+    let base = temp_dir("subfolder");
+    let (card, dest) = (base.join("card"), base.join("out"));
+    write_png(&card.join("a.png"), 1);
+    write_png(&card.join("b.png"), 2);
+    let mut s = session();
+    let copy = |s: &mut Session, file: &str, extra: Value| {
+        let mut p = json!({"paths": [card.join(file).to_string_lossy()], "mode": "copy", "destination": dest.to_string_lossy()});
+        if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        s.execute("library.import", &p)
+    };
+    let r = copy(&mut s, "a.png", json!({"subfolder": " Trip 2026 ", "organize": "flat"})).unwrap();
+    assert_eq!(len(&r, "imported"), 1, "{r}");
+    let r = copy(&mut s, "b.png", json!({"subfolder": "Trip 2026"})).unwrap();
+    assert_eq!(len(&r, "imported"), 1, "{r}");
+    assert_eq!(files_under(&dest), ["Trip 2026/2026/2026-01-14/b.png", "Trip 2026/a.png"]);
+    // one folder name, never a path or a way out of the destination
+    for bad in ["a/b", "..", "."] {
+        let e = copy(&mut s, "a.png", json!({"subfolder": bad})).unwrap_err().to_string();
+        assert!(e.contains("subfolder"), "{bad}: {e}");
+    }
+    // a name with characters a folder can't have is made safe, as a folder template's levels are
+    write_png(&card.join("c.png"), 3);
+    copy(&mut s, "c.png", json!({"subfolder": "Trip: Rome", "organize": "flat"})).unwrap();
+    assert!(dest.join("Trip- Rome").join("c.png").is_file(), "{:?}", files_under(&dest));
     let _ = std::fs::remove_dir_all(&base);
 }

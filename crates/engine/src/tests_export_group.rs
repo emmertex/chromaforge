@@ -135,7 +135,7 @@ fn save_writes_the_file_and_its_sidecar_as_the_placer_names_them() {
     let sidecars = e.save(&target.to_string_lossy(), &s.original_guard()).unwrap();
     assert_eq!(sidecars, [out.join("album.v1.final.xmp").to_string_lossy()]);
     assert_eq!(names(&out), ["album.v1.final.jpg", "album.v1.final.xmp"]);
-    assert_eq!(std::fs::read(&target).unwrap(), e.bytes);
+    assert_eq!(std::fs::read(&target).unwrap(), e.contents().unwrap());
     assert_eq!(std::fs::read(out.join("album.v1.final.xmp")).unwrap(), e.sidecars[0].1, "replaced");
 }
 
@@ -205,4 +205,198 @@ fn the_next_photo_does_not_replace_a_file_that_stays() {
     assert!(second_path.ends_with("IMG_7-2.jpg"), "{:?}", outcome.files);
     assert_eq!(names(&out), ["IMG_7-2.jpg", "IMG_7-2.xmp", "IMG_7.jpg", "IMG_7.xmp"]);
     assert_ne!(std::fs::read(out.join("IMG_7.jpg")).unwrap(), b"last week's copy", "the first photo's new file is still there");
+}
+
+/// Another program's raw and its sidecar (`IMG_1.NEF`, `IMG_1.xmp`), neither in this library: replacing files never
+/// replaces that sidecar, by either writer. The batch takes the next free name; a save to the one path says why not.
+#[test]
+fn neither_writer_replaces_another_files_sidecar() {
+    let (mut s, id, dir, _) = library("foreign-sidecar");
+    let o = ExportOptions { format: ExportFormat::Original, naming: "IMG_1".into(), conflict: Conflict::Overwrite, ..Default::default() };
+    let foreign = |out: &std::path::Path| {
+        std::fs::create_dir_all(out).unwrap();
+        std::fs::write(out.join("IMG_1.NEF"), b"their raw").unwrap();
+        std::fs::write(out.join("IMG_1.xmp"), b"their edits").unwrap();
+    };
+    // the batch
+    let out = dir.join("batch");
+    foreign(&out);
+    let to = Destination::on_disk(out.to_string_lossy().into(), None);
+    let done = export_batch_outcome(&mut s, &[id], &o, &to, &mut write_file, &|p| std::path::Path::new(p).exists()).unwrap();
+    assert!(done.files[0]["path"].as_str().is_some_and(|p| p.ends_with("IMG_1-2.jpg")), "{:?}", done.files);
+    assert_eq!(std::fs::read(out.join("IMG_1.xmp")).unwrap(), b"their edits");
+    // one path
+    let out = dir.join("save");
+    foreign(&out);
+    let e = export_photo(&mut s, id, &o, 1).unwrap();
+    let err = e.save(&out.join("IMG_1.jpg").to_string_lossy(), &s.original_guard()).unwrap_err();
+    assert!(err.contains("IMG_1.xmp") && err.contains("choose another file name"), "{err}");
+    assert_eq!(std::fs::read(out.join("IMG_1.xmp")).unwrap(), b"their edits");
+    assert_eq!(names(&out), ["IMG_1.NEF", "IMG_1.xmp"]);
+}
+
+/// The file that owns a sidecar is found however the volume would match its name: another letter case outside ASCII,
+/// or the decomposed form of an accented name.
+#[test]
+fn a_stem_is_compared_as_the_volume_compares_names() {
+    let (mut s, id, dir, _) = library("foreign-stem");
+    let e = export_photo(&mut s, id, &ExportOptions { format: ExportFormat::Original, ..Default::default() }, 1).unwrap();
+    for (tag, theirs) in [("case", "\u{e9}t\u{e9}.NEF"), ("decomposed", "E\u{301}te\u{301}.NEF")] {
+        let out = dir.join(tag);
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join(theirs), b"their raw").unwrap();
+        std::fs::write(out.join("\u{c9}t\u{e9}.xmp"), b"their edits").unwrap();
+        let err = e.save(&out.join("\u{c9}t\u{e9}.jpg").to_string_lossy(), &s.original_guard()).unwrap_err();
+        assert!(err.contains(".xmp"), "{tag}: {err}");
+        assert_eq!(std::fs::read(out.join("\u{c9}t\u{e9}.xmp")).unwrap(), b"their edits", "{tag}");
+    }
+}
+
+/// Two photos of one run whose names a case-insensitive volume takes for one (`ß` and `SS`): the second takes the next
+/// free name instead of replacing the first under Overwrite.
+#[test]
+fn a_run_never_replaces_its_own_file_under_a_full_case_fold() {
+    let dir = temp_dir("full-fold");
+    let paths: Vec<String> = [("a", "stra\u{df}e.jpg", 60u8), ("b", "STRASSE.jpg", 200)]
+        .iter()
+        .map(|(folder, name, level)| {
+            let p = dir.join(folder).join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, jpeg(*level)).unwrap();
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<_> =
+        ["stra\u{df}e.jpg", "STRASSE.jpg"].iter().map(|n| s.catalog.photos().find(|p| p.file_name == *n).map(|p| p.id).expect("imported")).collect();
+    let out = dir.join("out");
+    let o = ExportOptions { format: ExportFormat::Original, naming: "{name}".into(), conflict: Conflict::Overwrite, ..Default::default() };
+    let to = Destination::on_disk(out.to_string_lossy().into(), None);
+    let done = export_batch_outcome(&mut s, &ids, &o, &to, &mut write_file, &|p| std::path::Path::new(p).exists()).unwrap();
+    let second = done.files[1]["path"].as_str().unwrap_or_else(|| panic!("{:?}", done.files));
+    assert!(second.ends_with("STRASSE-2.jpg"), "{second}");
+    assert_eq!(std::fs::read(out.join("stra\u{df}e.jpg")).unwrap(), std::fs::read(&paths[0]).unwrap());
+}
+
+/// Overwrite moving past another program's sidecar also moves past the name of a catalogued original whose file is
+/// gone (FX-185), rather than failing on it.
+#[test]
+fn replacing_files_numbers_past_a_missing_originals_name() {
+    let (mut s, id, dir, _) = library("group-claimed");
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("IMG_1.NEF"), b"their raw").unwrap();
+    std::fs::write(out.join("IMG_1.xmp"), b"their edits").unwrap();
+    let missing = out.join("IMG_1-2.jpg");
+    std::fs::write(&missing, jpeg(200)).unwrap();
+    s.execute("library.import", &json!({"paths": [missing.to_string_lossy()]})).unwrap();
+    std::fs::remove_file(&missing).unwrap();
+    let o = ExportOptions { format: ExportFormat::Original, naming: "IMG_1".into(), conflict: Conflict::Overwrite, ..Default::default() };
+    let to = Destination::on_disk(out.to_string_lossy().into(), None);
+    let done = export_batch_outcome(&mut s, &[id], &o, &to, &mut write_file, &|p| std::path::Path::new(p).exists()).unwrap();
+    assert!(done.files[0]["path"].as_str().is_some_and(|p| p.ends_with("IMG_1-3.jpg")), "{:?}", done.files);
+    assert_eq!(names(&out), ["IMG_1-3.jpg", "IMG_1-3.xmp", "IMG_1.NEF", "IMG_1.xmp"]);
+}
+
+/// [`Destination::restores`] lets an export write a missing original again, and no other: while the file is there (it
+/// came back before the export wrote) it is protected as every original is.
+#[test]
+fn an_export_restores_only_an_original_that_is_missing() {
+    let (mut s, first, dir, src) = library("group-restores");
+    let other = dir.join("other").join("IMG_8.jpg");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&other, jpeg(200)).unwrap();
+    s.execute("library.import", &json!({"paths": [other.to_string_lossy()]})).unwrap();
+    let second = s.catalog.photos().map(|p| p.id).find(|i| *i != first).expect("a second photo");
+    let folder = dir.join("src").to_string_lossy().into_owned();
+    let to = Destination { dir: folder.clone(), restores: vec![format!("{folder}/IMG_7.jpg")], ..Default::default() };
+    let o = ExportOptions { naming: "IMG_7".into(), conflict: Conflict::Overwrite, ..Default::default() };
+    let run = |s: &mut Session| export_batch_outcome(s, &[second], &o, &to, &mut write_file, &|p| std::path::Path::new(p).exists()).unwrap();
+    let original = std::fs::read(&src).unwrap();
+    let refused = run(&mut s);
+    assert!(refused.files[0]["error"].as_str().is_some_and(|e| e.contains("original")), "{:?}", refused.files);
+    assert_eq!(std::fs::read(&src).unwrap(), original, "the original that is there is untouched");
+    std::fs::remove_file(&src).unwrap();
+    let restored = run(&mut s);
+    assert!(restored.files[0]["path"].as_str().is_some_and(|p| p.ends_with("IMG_7.jpg")), "{:?}", restored.files);
+    assert!(std::fs::read(&src).unwrap().starts_with(&[0xff, 0xd8]));
+}
+
+/// A camera's `IMG_1.jpg` beside its raw `IMG_1.NEF` and the raw's `IMG_1.xmp`, and an Overwrite export named `IMG_1.jpg`:
+/// the main name is taken, but the sidecar is the raw's and is no more replaced for that, by either writer. The batch
+/// takes the next free name; a save to the one path says why not. The same names with no raw beside them are an earlier
+/// export of this photo, which an Overwrite export replaces, sidecar and all.
+#[test]
+fn a_taken_main_name_does_not_make_a_raws_sidecar_replaceable() {
+    let (mut s, id, dir, _) = library("foreign-sidecar-taken-main");
+    let o = ExportOptions { format: ExportFormat::Original, naming: "IMG_1".into(), conflict: Conflict::Overwrite, ..Default::default() };
+    let layout = |out: &std::path::Path, raw: bool| {
+        std::fs::create_dir_all(out).unwrap();
+        std::fs::write(out.join("IMG_1.jpg"), b"their jpeg").unwrap();
+        std::fs::write(out.join("IMG_1.xmp"), b"their edits").unwrap();
+        if raw {
+            std::fs::write(out.join("IMG_1.NEF"), b"their raw").unwrap();
+        }
+    };
+    let exists = |p: &str| std::path::Path::new(p).exists();
+    // the raw's sidecar: the batch
+    let out = dir.join("batch");
+    layout(&out, true);
+    let to = Destination::on_disk(out.to_string_lossy().into(), None);
+    let done = export_batch_outcome(&mut s, &[id], &o, &to, &mut write_file, &exists).unwrap();
+    assert!(done.files[0]["path"].as_str().is_some_and(|p| p.ends_with("IMG_1-2.jpg")), "{:?}", done.files);
+    assert_eq!(std::fs::read(out.join("IMG_1.xmp")).unwrap(), b"their edits");
+    assert_eq!(std::fs::read(out.join("IMG_1.jpg")).unwrap(), b"their jpeg");
+    // the raw's sidecar: one path
+    let out = dir.join("save");
+    layout(&out, true);
+    let e = export_photo(&mut s, id, &o, 1).unwrap();
+    let err = e.save(&out.join("IMG_1.jpg").to_string_lossy(), &s.original_guard()).unwrap_err();
+    assert!(err.contains("IMG_1.xmp") && err.contains("choose another file name"), "{err}");
+    assert_eq!(std::fs::read(out.join("IMG_1.xmp")).unwrap(), b"their edits");
+    assert_eq!(std::fs::read(out.join("IMG_1.jpg")).unwrap(), b"their jpeg");
+    // no raw beside them: an earlier export of this photo, replaced as asked
+    let out = dir.join("again");
+    layout(&out, false);
+    let to = Destination::on_disk(out.to_string_lossy().into(), None);
+    let done = export_batch_outcome(&mut s, &[id], &o, &to, &mut write_file, &exists).unwrap();
+    assert!(done.files[0]["path"].as_str().is_some_and(|p| p.ends_with("IMG_1.jpg")), "{:?}", done.files);
+    assert_ne!(std::fs::read(out.join("IMG_1.xmp")).unwrap(), b"their edits", "the earlier export's sidecar is replaced");
+    assert_eq!(names(&out), ["IMG_1.jpg", "IMG_1.xmp"]);
+}
+
+/// The one helper that makes a written file's folder: a missing folder (and its missing parents) is made, an existing one
+/// is left with what is in it, a file where a folder should be is an error naming it, and a path with no folder part
+/// (a bare name, the root) needs none and is no error.
+#[test]
+fn the_parent_folder_of_a_file_to_write_is_made_by_one_helper() {
+    use crate::export::ensure_parent;
+    let dir = temp_dir("ensure-parent");
+    let deep = dir.join("a").join("b").join("c.jpg");
+    ensure_parent(&deep).unwrap();
+    assert!(dir.join("a").join("b").is_dir() && !deep.exists(), "the folder, not the file");
+    std::fs::write(dir.join("a").join("b").join("keep.txt"), b"mine").unwrap();
+    ensure_parent(&deep).unwrap();
+    assert_eq!(std::fs::read(dir.join("a").join("b").join("keep.txt")).unwrap(), b"mine", "an existing folder is left as it is");
+    // a file stands where the folder should be
+    std::fs::write(dir.join("blocked"), b"a file").unwrap();
+    let err = ensure_parent(&dir.join("blocked").join("x.jpg")).unwrap_err();
+    assert!(err.contains("blocked"), "{err}");
+    assert_eq!(std::fs::read(dir.join("blocked")).unwrap(), b"a file");
+    // no folder part
+    ensure_parent(std::path::Path::new("x.jpg")).unwrap();
+    ensure_parent(std::path::Path::new("")).unwrap();
+    ensure_parent(std::path::Path::new("/")).unwrap();
+    // every writer uses it: a file written to a folder that is not there makes the folder, and one blocked says so
+    let bytes = jpeg(5);
+    write_file(&dir.join("w").join("x.jpg").to_string_lossy(), &bytes).unwrap();
+    assert!(dir.join("w").join("x.jpg").is_file());
+    assert!(crate::export::write_file_new(&dir.join("blocked").join("y.jpg").to_string_lossy(), &bytes).unwrap_err().contains("blocked"));
+    assert!(crate::export::write_file(&dir.join("blocked").join("y.jpg").to_string_lossy(), &bytes).unwrap_err().contains("blocked"));
+    let src = dir.join("w").join("x.jpg");
+    let copy = |to: &std::path::Path| crate::export::copy_file(&src, bytes.len() as u64, &to.to_string_lossy(), false, &|| false);
+    copy(&dir.join("made").join("z.jpg")).unwrap();
+    assert!(dir.join("made").join("z.jpg").is_file());
+    assert!(copy(&dir.join("blocked").join("z.jpg")).unwrap_err().contains("blocked"));
 }

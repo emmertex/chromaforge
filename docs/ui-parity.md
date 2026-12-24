@@ -42,7 +42,7 @@ Remaining breakdown: zoom detail 8–15 h, brush pen pressure 3–6 h, accessibi
 |---|---|---|---|
 | Pick flag | `P` | `Z` | `Z` = zoom toggle (Classic) |
 | Photos panel (left) | `⌘⇧L` | `P` | `P` = Pick |
-| Expand/collapse edit sections | `⌘⌥1–5` | `⌘1–6` | `⌘0` Fit, `⌘1` 100%; Geometry inside Crop |
+| Expand/collapse edit sections | `⌘1–⌘9`, by position | `⌘1–6`, fixed | the keys follow your section order, in every module |
 | Histogram | `⌘⇧H` | `⌘0` | `⌘0` = Fit |
 | Square Grid | `⇧G` | — (`⇧G` = Guided Upright) | Guided Upright is a button in Crop |
 | Tool Overlay cycle | `⇧H` (Auto/Always/Selected/Never) | `H` (Classic) | `H` = Remove |

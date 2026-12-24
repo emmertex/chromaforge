@@ -26,10 +26,15 @@ pub fn sdpa(q: &Tensor, k: &Tensor, v: &Tensor, bias: Option<&Tensor>, scale: f6
 }
 
 pub fn sdpa_tensors(q: &Tensor, k: &Tensor, v: &Tensor, bias: Option<&Tensor>, scale: f64) -> Result<Tensor> {
+    sdpa_in_blocks(q, k, v, bias, scale, SCORE_BLOCK)
+}
+
+/// `sdpa_tensors` with heads handled in groups whose score matrices hold at most `block` values (at least one head per group).
+fn sdpa_in_blocks(q: &Tensor, k: &Tensor, v: &Tensor, bias: Option<&Tensor>, scale: f64, block: usize) -> Result<Tensor> {
     let (b, h, lq, _) = q.dims4()?;
     let lk = k.dim(2)?;
     let per_head = b.saturating_mul(lq).saturating_mul(lk).max(1);
-    let group = (SCORE_BLOCK / per_head).clamp(1, h);
+    let group = (block / per_head).clamp(1, h);
     let bias_heads = match bias {
         Some(t) => t.dim(1)?,
         None => 1,
@@ -38,9 +43,10 @@ pub fn sdpa_tensors(q: &Tensor, k: &Tensor, v: &Tensor, bias: Option<&Tensor>, s
     let mut start = 0;
     while start < h {
         let n = group.min(h - start);
-        let qs = q.narrow(1, start, n)?;
-        let ks = k.narrow(1, start, n)?;
-        let vs = v.narrow(1, start, n)?;
+        // a slice of heads of a batch larger than one is strided, which the matmul refuses
+        let qs = q.narrow(1, start, n)?.contiguous()?;
+        let ks = k.narrow(1, start, n)?.contiguous()?;
+        let vs = v.narrow(1, start, n)?.contiguous()?;
         let mut att = (qs.matmul(&ks.t()?)? * scale)?;
         if let Some(bias) = bias {
             let bs = if bias_heads > 1 { bias.narrow(1, start, n)? } else { bias.clone() };
@@ -51,6 +57,15 @@ pub fn sdpa_tensors(q: &Tensor, k: &Tensor, v: &Tensor, bias: Option<&Tensor>, s
         start += n;
     }
     Ok(Tensor::cat(&outs, 1)?)
+}
+
+/// Refuses a checkpoint that holds more repeated blocks than the code builds: `vb.pp("{prefix}.{count}")` must not hold `probe`.
+/// Without it a deeper model loads, runs its first `count` blocks and returns plausible but wrong output.
+pub fn expect_blocks(vb: &VarBuilder, prefix: &str, count: usize, probe: &str, what: &str) -> Result<()> {
+    if vb.pp(format!("{prefix}.{count}")).contains_tensor(probe) {
+        return Err(crate::Error::Message(format!("{what}: the checkpoint has more than the {count} blocks of {prefix} this build supports")));
+    }
+    Ok(())
 }
 
 pub struct Attention {
@@ -256,4 +271,78 @@ pub fn cxcywh_to_xyxy(b: &Tensor) -> Result<Tensor> {
 
 pub fn to_vec(t: &Tensor) -> Result<Vec<f32>> {
     Ok(t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn randn(shape: &[usize]) -> Tensor {
+        Tensor::randn(0f32, 1.0, shape, &Device::Cpu).unwrap()
+    }
+
+    fn worst(a: &Tensor, b: &Tensor) -> f32 {
+        let (a, b) = (to_vec(&a.to_device(&Device::Cpu).unwrap()).unwrap(), to_vec(&b.to_device(&Device::Cpu).unwrap()).unwrap());
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(&b).fold(0f32, |m, (x, y)| m.max((x - y).abs()))
+    }
+
+    #[test]
+    fn head_groups_give_the_same_attention_as_one_group() {
+        let (q, k, v) = (randn(&[2, 5, 7, 4]), randn(&[2, 5, 9, 4]), randn(&[2, 5, 9, 3]));
+        let per_head = 2 * 7 * 9;
+        let biases = [None, Some(randn(&[1, 1, 1, 9])), Some(randn(&[1, 5, 7, 9])), Some(randn(&[2, 1, 7, 9])), Some(randn(&[2, 5, 1, 9]))];
+        for (i, bias) in biases.iter().enumerate() {
+            let whole = sdpa_in_blocks(&q, &k, &v, bias.as_ref(), 0.4, usize::MAX).unwrap();
+            let cpu = cpu::sdpa(&q, &k, &v, bias.as_ref(), 0.4).unwrap();
+            assert!(worst(&whole, &cpu) < 1e-5, "bias {i}: the one-group path agrees with the CPU kernel");
+            // 5 heads in groups of 2, 2, 1 (the remainder group), then one head at a time, then below one head's size
+            for block in [per_head * 2, per_head * 2 + per_head - 1, per_head, 0, 1] {
+                let got = sdpa_in_blocks(&q, &k, &v, bias.as_ref(), 0.4, block).unwrap();
+                assert_eq!(got.dims(), whole.dims());
+                assert!(worst(&got, &whole) < 1e-5, "bias {i}, block {block}: {}", worst(&got, &whole));
+            }
+        }
+        assert!(sdpa_in_blocks(&q, &k, &v, Some(&randn(&[1, 3, 7, 9])), 0.4, per_head * 2).is_err(), "a bias with the wrong head count is an error");
+    }
+
+    #[test]
+    fn the_device_path_matches_the_cpu_kernels() {
+        let device = crate::best_device();
+        if device.is_cpu() {
+            lcc_testkit::skip!(Gpu, "no GPU device to compare against the CPU kernels");
+            return;
+        }
+        let (q, k, v) = (randn(&[1, 4, 70, 8]), randn(&[1, 4, 90, 8]), randn(&[1, 4, 90, 8]));
+        let bias = randn(&[1, 4, 70, 90]);
+        let want = cpu::sdpa(&q, &k, &v, Some(&bias), 0.35).unwrap();
+        let on = |t: &Tensor| t.to_device(&device).unwrap();
+        let got = sdpa(&on(&q), &on(&k), &on(&v), Some(&on(&bias)), 0.35).unwrap();
+        assert!(worst(&got, &want) < 2e-3, "sdpa: {}", worst(&got, &want));
+
+        let mut t = HashMap::new();
+        for (name, shape) in [("fc1.weight", vec![32, 8]), ("fc1.bias", vec![32]), ("fc2.weight", vec![8, 32]), ("fc2.bias", vec![8])] {
+            t.insert(name.to_string(), randn(&shape));
+        }
+        let mlp = |d: &Device| Mlp::new(8, 32, true, VarBuilder::from_tensors(t.clone(), DType::F32, d)).unwrap();
+        let (x, r) = (randn(&[2, 5, 8]), randn(&[2, 5, 8]));
+        let want = mlp(&Device::Cpu).forward_add(&x, &r).unwrap();
+        let got = mlp(&device).forward_add(&on(&x), &on(&r)).unwrap();
+        assert!(worst(&got, &want) < 2e-3, "mlp: {}", worst(&got, &want));
+    }
+
+    #[test]
+    fn a_deeper_checkpoint_than_the_code_is_refused() {
+        let mut t = HashMap::new();
+        for i in 0..3 {
+            t.insert(format!("layers.{i}.norm.weight"), randn(&[2]));
+        }
+        let vb = VarBuilder::from_tensors(t, DType::F32, &Device::Cpu);
+        assert!(expect_blocks(&vb, "layers", 3, "norm.weight", "test").is_ok(), "exactly the blocks the code builds");
+        let e = expect_blocks(&vb, "layers", 2, "norm.weight", "test").unwrap_err().to_string();
+        assert!(e.contains("more than the 2 blocks"), "{e}");
+        assert!(expect_blocks(&vb, "layers", 4, "norm.weight", "test").is_ok(), "a shallower checkpoint fails later, at the missing tensor");
+    }
 }

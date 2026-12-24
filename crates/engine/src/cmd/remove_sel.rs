@@ -30,13 +30,7 @@ struct Geo {
 impl Geo {
     fn of(s: &Session, id: PhotoId) -> std::result::Result<Geo, String> {
         let p = s.catalog.photo(id).ok_or("no photo")?;
-        let frame = lcc_pipeline::geometry::Frame::with_lens(
-            p.width.max(1) as usize,
-            p.height.max(1) as usize,
-            &p.develop,
-            false,
-            p.embedded_lens.as_deref(),
-        );
+        let frame = crate::media::render_frame(p);
         Ok(Geo { ow: frame.ow.max(1.0), oh: frame.oh.max(1.0) })
     }
 }
@@ -99,8 +93,7 @@ fn render_read(
     salt: &str,
 ) -> std::result::Result<(Vec<[u8; 3]>, usize, usize, lcc_geom::Affine), String> {
     let p = s.catalog.photo(id).ok_or("no photo")?;
-    let frame =
-        lcc_pipeline::geometry::Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, false, p.embedded_lens.as_deref());
+    let frame = crate::media::render_frame(p);
     settings.spots.clear();
     let mut job = s.render_job(id, READ_EDGE, READ_EDGE, false, false).ok_or("no photo")?;
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -494,6 +487,29 @@ pub fn specs() -> Vec<CommandSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests_render_lens::{LENSES, crop_the_middle, demo_raw, near};
+
+    /// The selection's frame is the photo as the user turned it (a turned photo has its sides swapped), and what it reads
+    /// of the render maps a cell of the selection grid to the render's pixel through the whole (uncropped) frame the render
+    /// draws, whatever the photo's crop and lens.
+    #[test]
+    fn the_selections_frame_is_the_turned_whole_photo_whatever_the_crop_and_lens() {
+        for k in LENSES {
+            let mut s = Session::new();
+            let id = demo_raw(&mut s, k, |d| {
+                crop_the_middle(d);
+                d.orientation = lcc_geom::Orientation::Rotate90;
+            });
+            let geo = Geo::of(&s, id).unwrap();
+            assert_eq!((geo.ow, geo.oh), (2000.0, 3000.0), "k {k:?}: the photo's sides, swapped by the turn");
+            let settings = (*s.develop_of(id).unwrap()).clone();
+            let (px, w, h, to_out) = render_read(&mut s, id, settings, lcc_pipeline::Overlay::None, "frame").unwrap();
+            assert_eq!(px.len(), w * h, "k {k:?}");
+            assert!(w < h && ((h as f64 / w as f64) - 1.5).abs() < 0.01, "k {k:?}: the render is the whole turned photo, not its crop: {w}x{h}");
+            near(to_out.apply(Point::new(0.0, 0.0)), 0.0, 0.0, "the photo's first corner");
+            near(to_out.apply(Point::new(1.0, 1.0)), w as f64, h as f64, "the photo's last corner");
+        }
+    }
 
     #[test]
     fn a_brush_part_covers_its_discs_and_compiles_to_dabs() {

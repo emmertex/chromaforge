@@ -19,7 +19,10 @@
 //! - Levels: the samples are 12-bit with no pedestal (the darkest samples of each image sit at 0), white 4095.
 use crate::{BlackLevel, Cfa, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
 use lcc_geom::Orientation;
-use lcc_tiff::{Tiff, tags as t};
+use lcc_tiff::{ByteOrder, Tiff, tags as t};
+
+/// Every number in the block area is big-endian.
+const BE: ByteOrder = ByteOrder::Big;
 
 /// The parsed block area of an MRW file.
 #[derive(Debug, PartialEq)]
@@ -39,21 +42,13 @@ pub(crate) struct Header {
     pub data: usize,
 }
 
-fn be16(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_be_bytes(*b.get(at..at.checked_add(2)?)?.as_array::<2>()?))
-}
-
-fn be32(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(*b.get(at..at.checked_add(4)?)?.as_array::<4>()?))
-}
-
 /// Walk the blocks after the `\0MRM` header.
 pub(crate) fn header(bytes: &[u8]) -> Result<Header> {
     let corrupt = |m: &str| RawError::Corrupt(format!("MRW: {m}"));
     if !bytes.starts_with(b"\0MRM") {
         return Err(RawError::NotRaw);
     }
-    let len = be32(bytes, 4).ok_or_else(|| corrupt("truncated header"))? as usize;
+    let len = BE.read_u32(bytes, 4).ok_or_else(|| corrupt("truncated header"))? as usize;
     let data = len.checked_add(8).filter(|&d| d <= bytes.len()).ok_or_else(|| corrupt("block area past the end of the file"))?;
     let mut prd = None;
     let (mut wbg, mut ttw) = (None, None);
@@ -65,14 +60,14 @@ pub(crate) fn header(bytes: &[u8]) -> Result<Header> {
         }
         // p + 8 <= data <= bytes.len(): none of these overflow
         let tag = bytes.get(p..p.saturating_add(4)).ok_or_else(|| corrupt("truncated block"))?;
-        let blen = be32(bytes, p.saturating_add(4)).ok_or_else(|| corrupt("truncated block"))? as usize;
+        let blen = BE.read_u32(bytes, p.saturating_add(4)).ok_or_else(|| corrupt("truncated block"))? as usize;
         let start = p.saturating_add(8);
         let end = start.checked_add(blen).filter(|&e| e <= data).ok_or_else(|| corrupt("block past the block area"))?;
         let body = bytes.get(start..end).ok_or_else(|| corrupt("truncated block"))?;
         match tag {
             b"\0PRD" if body.len() >= 24 => prd = Some(body),
             b"\0WBG" if body.len() >= 12 => {
-                wbg = Some([be16(body, 4), be16(body, 6), be16(body, 8), be16(body, 10)].map(|v| v.unwrap_or(0)));
+                wbg = Some([4, 6, 8, 10].map(|at| BE.read_u16(body, at)).map(|v| v.unwrap_or(0)));
             }
             b"\0TTW" => ttw = Some((start, end)),
             _ => {}
@@ -80,14 +75,14 @@ pub(crate) fn header(bytes: &[u8]) -> Result<Header> {
         p = end;
     }
     let prd = prd.ok_or_else(|| corrupt("no PRD block"))?;
-    let g = |at: usize| be16(prd, at).map(usize::from).unwrap_or(0);
+    let g = |at: usize| BE.read_u16(prd, at).map(usize::from).unwrap_or(0);
     let (sensor_h, sensor_w, image_h, image_w) = (g(8), g(10), g(12), g(14));
     let packed = match (prd.get(16), prd.get(18)) {
         (Some(12), Some(0x59)) => true,
         (Some(16), Some(0x52)) => false,
         (d, s) => return Err(RawError::Unsupported(format!("MRW storage {d:?}/{s:?} is not decoded"))),
     };
-    let cfa = match be16(prd, 22) {
+    let cfa = match BE.read_u16(prd, 22) {
         Some(1) => "RGGB",
         Some(4) => "GBRG",
         other => return Err(RawError::Unsupported(format!("MRW Bayer layout {other:?}"))),
@@ -104,7 +99,7 @@ pub(crate) fn header(bytes: &[u8]) -> Result<Header> {
 pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let h = header(bytes)?;
     let (w, ht) = (h.sensor_w, h.sensor_h);
-    let n = w.checked_mul(ht).filter(|n| *n <= crate::MAX_SAMPLES).ok_or(RawError::Limit("image too large"))?;
+    let n = crate::checked_samples(&[w, ht])?;
     // n <= MAX_SAMPLES (2^30): neither product overflows a 64-bit usize, and on 32-bit they are checked
     let need = if h.packed { (n / 2).checked_mul(3) } else { n.checked_mul(2) }.ok_or(RawError::Limit("image too large"))?;
     let src = bytes.get(h.data..).and_then(|s| s.get(..need)).ok_or_else(|| RawError::Corrupt("MRW mosaic truncated".into()))?;
@@ -215,6 +210,48 @@ mod tests {
             // GBRG: the coefficients 512, 256, 256, 384 are G, B, R, G
             assert_eq!(img.wb_multipliers, Some([256.0 / 448.0, 1.0, 256.0 / 448.0]));
             assert_eq!(crate::probe_info(&f).unwrap(), img.info());
+        }
+    }
+
+    /// `file` (from [`synth`]) with the four white-balance coefficients replaced.
+    fn with_wbg(mut file: Vec<u8>, c: [u16; 4]) -> Vec<u8> {
+        let tag = file.windows(4).position(|w| w == b"\0WBG").unwrap();
+        // the tag, the block length and four scale bytes come before the coefficients
+        for (to, v) in file[tag..][12..].as_chunks_mut::<2>().0.iter_mut().zip(c) {
+            *to = v.to_be_bytes();
+        }
+        file
+    }
+
+    /// The coefficients follow the 2x2 layout, so red and blue come from different places in the two layouts. Every
+    /// value differs, so a swapped channel changes the result.
+    #[test]
+    fn white_balance_channel_order_follows_the_layout() {
+        let mosaic = vec![7u16; 24];
+        for (bayer, coefficients, want) in [
+            (1u16, [512u16, 250, 262, 384], [2.0f32, 1.0, 1.5]), // R G G B
+            (4, [250, 384, 768, 262], [3.0, 1.0, 1.5]),          // G B R G
+        ] {
+            let f = with_wbg(synth(6, 4, 4, 2, true, bayer, &mosaic), coefficients);
+            assert_eq!(crate::decode(&f).unwrap().wb_multipliers, Some(want), "layout {bayer}");
+        }
+    }
+
+    /// A zero coefficient would give a zero, infinite or NaN multiplier: no white balance is reported instead.
+    #[test]
+    fn a_zero_white_balance_coefficient_gives_no_multipliers() {
+        let mosaic = vec![7u16; 24];
+        for bayer in [1u16, 4] {
+            let good = synth(6, 4, 4, 2, true, bayer, &mosaic);
+            for i in 0..4 {
+                let mut c = [1u16; 4];
+                c[i] = 0;
+                let img = crate::decode(&with_wbg(good.clone(), c)).unwrap();
+                assert_eq!(img.wb_multipliers, None, "layout {bayer}, coefficient {i} zero");
+            }
+            assert_eq!(crate::decode(&with_wbg(good.clone(), [0; 4])).unwrap().wb_multipliers, None);
+            // the smallest coefficient that is not zero is used
+            assert_eq!(crate::decode(&with_wbg(good, [1; 4])).unwrap().wb_multipliers, Some([1.0; 3]));
         }
     }
 

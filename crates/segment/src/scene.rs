@@ -22,7 +22,7 @@ use candle_nn::{Conv2d, Conv2dConfig, LayerNorm, Linear, VarBuilder};
 
 use crate::dino::{self, Block, EOMT_ATTN};
 use crate::grid::{Filter, normalize_padded, resize_rgb, round_even};
-use crate::nn::{ln, to_vec};
+use crate::nn::{expect_blocks, ln, to_vec};
 use crate::{Error, Result, best_device};
 
 const WHAT: &str = "EoMT scene";
@@ -325,6 +325,7 @@ impl SceneModel {
     }
 
     fn build(vb: VarBuilder, device: Device) -> Result<Self> {
+        expect_blocks(&vb, "layers", LAYERS, "norm1.weight", WHAT)?;
         let emb = vb.pp("embeddings");
         let cfg = Conv2dConfig { stride: PATCH, ..Default::default() };
         let patch = candle_nn::conv2d(3, HIDDEN, PATCH, cfg, emb.pp("patch_embeddings.projection"))?;
@@ -595,6 +596,16 @@ mod tests {
         assert_eq!(class_ids(|l| l.contains("sky")), vec![119]);
         assert_eq!(Scene::label(119), "sky-other-merged");
         assert_eq!(Scene::label(500), "?");
+    }
+
+    /// A checkpoint with a block past the `LAYERS` this build runs is refused, not loaded and run short.
+    #[test]
+    fn a_deeper_checkpoint_than_the_code_is_refused() {
+        let mut t = std::collections::HashMap::new();
+        t.insert(format!("layers.{LAYERS}.norm1.weight"), Tensor::zeros(2, candle_core::DType::F32, &Device::Cpu).unwrap());
+        let vb = VarBuilder::from_tensors(t, candle_core::DType::F32, &Device::Cpu);
+        let e = SceneModel::build(vb, Device::Cpu).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("more than the 12 blocks"), "{e}");
     }
 
     #[test]

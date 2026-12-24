@@ -153,8 +153,12 @@ pub(crate) fn strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
             // the empty space after the last photo clears the selection and the active photo; the gaps between the cells, above
             // and below them have no click handler, so a stray click there keeps a culling selection
             let after = Rect::from_min_max(pos2(area.right(), area.top()), pos2(cells.right(), area.bottom()));
-            if after.width() > 0.5 && ui.interact(after, egui::Id::new("film-after-last"), Sense::click()).clicked() {
-                let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
+            if after.width() > 0.5 {
+                let resp = ui.interact(after, egui::Id::new("film-after-last"), Sense::click());
+                app.popup_shield.photo(&resp);
+                if resp.clicked() {
+                    let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
+                }
             }
         },
     );
@@ -213,8 +217,12 @@ fn one(app: &mut LccApp, ui: &mut egui::Ui, d: &Draw<'_>, id: lcc_catalog::Photo
         Sense::click()
     };
     let resp = ui.interact(cr, egui::Id::new(("film", id.0)), sense);
+    app.popup_shield.photo(&resp);
     // asked for first: a failure left by an earlier request is not this tile's verdict once a new one is on its way
     super::grid::request_thumb(app, id, thumb_px, 8);
+    if let Some(photo) = app.session.catalog.photo(id).cloned() {
+        super::grid::show_tiny_first(app, ui.ctx(), &photo);
+    }
     if in_view {
         super::grid::note_cell(app, id);
     }
@@ -252,7 +260,8 @@ fn one(app: &mut LccApp, ui: &mut egui::Ui, d: &Draw<'_>, id: lcc_catalog::Photo
         .photo(id)
         .is_some_and(|p| matches!(&p.source, lcc_catalog::Source::File { path } if app.session.media.availability.is_offline(path)))
         .then(|| vec![crate::i18n::tr("Original offline · no smart preview").to_string()]);
-    let thumb = app.renderer.thumb(id);
+    // (a failure shows as one, not as the tiny copy of an earlier thumbnail)
+    let thumb = if failed { None } else { app.renderer.thumb_or_tiny(id) };
     let stack_note = app.session.catalog.stack_of(id).map(|st| {
         let text = if st.collapsed { st.photos.len().to_string() } else { format!("{}/{}", st.position(id).unwrap_or(0) + 1, st.photos.len()) };
         (st.collapsed, text)

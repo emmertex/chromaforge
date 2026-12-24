@@ -574,6 +574,19 @@
     "params": {
      "leftPanel": true
     }
+   },
+   {
+    "method": "ui.move",
+    "params": {
+     "x": 150,
+     "y": 600
+    }
+   },
+   {
+    "method": "ui.scroll",
+    "params": {
+     "dy": -600
+    }
    }
   ],
   "layouts": [

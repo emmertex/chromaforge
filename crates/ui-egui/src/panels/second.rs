@@ -54,6 +54,32 @@ fn tile_columns(mode: SecondMode, n: usize, area: Rect) -> usize {
     }
 }
 
+/// The grid the Secondary Display drew at its last frame, if it shows the Grid.
+pub(crate) fn grid_shape(app: &LccApp) -> Option<GridShape> {
+    app.second_host.grid.filter(|_| app.ui.second_window && app.ui.second_mode == SecondMode::Grid)
+}
+
+/// How many photos apart the cell above (`down` false) or below tile `i` is in a grid of `tiles` photos in rows of
+/// `cols`, as the tiles are drawn: a full row up; a full row down, or only as far as the last tile when the last row
+/// is short. 0 in the top / bottom row, and for a photo that is not among the tiles.
+pub(crate) fn rows_apart(shape: GridShape, i: usize, down: bool) -> usize {
+    let GridShape { cols, tiles } = shape;
+    let (Some(last), Some(row)) = (tiles.checked_sub(1), i.checked_div(cols)) else {
+        return 0;
+    };
+    if i > last {
+        return 0;
+    }
+    if down {
+        let last_row = last.checked_div(cols).unwrap_or(0);
+        if row >= last_row { 0 } else { i.saturating_add(cols).min(last).saturating_sub(i) }
+    } else if row == 0 {
+        0
+    } else {
+        cols
+    }
+}
+
 /// Runs a command from this window's controls; a refusal is shown, not dropped.
 fn run(app: &mut LccApp, ctx: &egui::Context, command: &str, params: Value) {
     let r = app.run(command, params);
@@ -80,11 +106,30 @@ pub struct Host {
     pub(crate) move_to: Option<crate::window_place::WindowPlace>,
     /// Clock time until which its frame is not taken (just moved).
     hold_until: Option<f64>,
+    /// The grid drawn at its last frame: None while it shows anything but the Grid (the keys read it).
+    grid: Option<GridShape>,
+}
+
+/// The Secondary Display's grid as drawn: `tiles` photos (the first of the main window's list) in rows of `cols`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GridShape {
+    pub cols: usize,
+    pub tiles: usize,
 }
 
 impl Default for Host {
     fn default() -> Self {
-        Host { builder: None, painted: false, shown: false, focused: false, restored: false, watch: second_watch(), move_to: None, hold_until: None }
+        Host {
+            builder: None,
+            painted: false,
+            shown: false,
+            focused: false,
+            restored: false,
+            watch: second_watch(),
+            move_to: None,
+            hold_until: None,
+            grid: None,
+        }
     }
 }
 
@@ -321,6 +366,7 @@ fn pair_without_pinning(app: &mut LccApp) -> Option<(PhotoId, PhotoId)> {
 }
 
 fn view(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
+    app.second_host.grid = None;
     let now = ui.ctx().input(|i| i.time);
     let Shown { photos, total } = shown(app, ui.ctx(), now);
     let Some(first) = photos.first().copied() else {
@@ -335,6 +381,9 @@ fn view(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
     // tiles: Compare two side by side, Survey as the main window tiles it, Grid near-square
     let n = photos.len();
     let cols = tile_columns(app.ui.second_mode, n, area);
+    if app.ui.second_mode == SecondMode::Grid {
+        app.second_host.grid = Some(GridShape { cols, tiles: n });
+    }
     let rows = n.div_ceil(cols);
     let cw = area.width() / cols as f32;
     let ch = area.height() / rows.max(1) as f32;

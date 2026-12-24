@@ -25,7 +25,7 @@ First element is knot count; tables built regardless of camera on/off flag. Reje
 1. Builds green map `G(r) = S(r / z)` (bisection on `[0.5, 2]`); if `lateral_ca: true`, R/B use `G(r) · (1 + c(G(r)) / 3.36e6)`.
 2. Samples 65 points `u = i / 64` (norm = farthest active-area corner `m`), fits 4-term odd polynomial `u · (k0 + k1 u² + k2 u⁴ + k3 u⁶)` via `vendor::fit_radial_warp`.
 3. **Gate:** Rejects plane if error > **0.25 px @ 1440 px** at any sample within crop corner (max seen: 0.175 px ARW6, 0.160 px gated / 0.220 px all-65 lossless; 0.035 px APS-C). CA rejected if `|c| > 6720` (2e-3 radius; max seen 1724).
-4. Emits single G plane (`lens_opcodes` passes `lateral_ca: false`); runs in `crates/pipeline/src/optics.rs`, rotates with EXIF orientation, preserved in DNG export.
+4. Emits single G plane (`arw_lens_rm6::distortion` passes `lateral_ca: false`); runs in `crates/pipeline/src/optics.rs`, rotates with EXIF orientation, preserved in DNG export.
 
 ## Body Allowlists & ZV-E10
 

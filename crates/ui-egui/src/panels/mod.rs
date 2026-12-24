@@ -26,6 +26,7 @@ pub mod film;
 pub mod film_filter;
 pub mod filterbar;
 pub mod folders;
+pub(crate) mod footer_table;
 pub mod genfill;
 pub mod grid;
 pub mod grid_look;
@@ -43,6 +44,8 @@ pub mod library_problem;
 pub mod manager_table;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod marketplace;
+pub(crate) mod survey_ahead;
+pub mod survey_zoom;
 
 pub mod look_rows;
 pub mod mask_effects;
@@ -297,9 +300,15 @@ fn toast_action(app: &mut LccApp, ctx: &egui::Context, now: f64) {
     crate::widgets::register(ctx, "toast:action", shown.response.rect);
     if clicked {
         app.ui.toast_action = None;
-        match app.run(&a.command, a.params.clone()) {
-            Ok(_) => {}
-            Err(e) => app.toast_error(ctx, e),
+        // Go Back on an update notice is the user's click, as the same button on the plug-in's page is
+        let done = match a.command.as_str() {
+            // (the web build has no plug-in page)
+            #[cfg(not(target_arch = "wasm32"))]
+            "plugin.rollback" => plugins::go_back(app, &a.params),
+            command => app.run(command, a.params.clone()).map(drop),
+        };
+        if let Err(e) = done {
+            app.toast_error(ctx, e);
         }
         app.ui.toast_action_h = 0.0;
         return;

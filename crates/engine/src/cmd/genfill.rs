@@ -87,7 +87,7 @@ pub fn plan_json(
     let p = s.catalog.photo(id).ok_or("no such photo")?;
     let spot = p.develop.spots.get(index).ok_or("no such spot")?;
     let lim = crate::genfill::Limits::for_provider(pr);
-    let plan = crate::genfill::plan(spot, &p.develop, p.embedded_lens.as_deref(), p.width as usize, p.height as usize, lim)?;
+    let plan = crate::genfill::plan(spot, &p.develop, crate::media::render_lens(p), p.width as usize, p.height as usize, lim)?;
     let n = variations.clamp(1, crate::genfill::MAX_VARIATIONS);
     let requests = plan.requests(pr, n, remove);
     let images = n;
@@ -493,9 +493,7 @@ fn spot_from_mask(s: &mut Session, id: crate::PhotoId, mid: u32, mode: SpotMode)
     let step = ((area as f64 / MAX_DABS as f64).sqrt().ceil() as usize).max(3);
     let r = step as f64 * 0.75;
     let p = s.catalog.photo(id).ok_or("no photo")?;
-    let frame =
-        lcc_pipeline::geometry::Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, false, p.embedded_lens.as_deref());
-    let to_norm = frame.out_to_norm(w, h);
+    let to_norm = crate::media::render_frame(p).out_to_norm(w, h);
     let mut points = Vec::new();
     for y in (step / 2..h).step_by(step) {
         for x in (step / 2..w).step_by(step) {

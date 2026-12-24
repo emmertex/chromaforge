@@ -864,6 +864,9 @@ fn gestures(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect) {
         return;
     }
     let resp = ui.interact(canvas, Id::new("modern-canvas"), Sense::click());
+    if !crate::popup_guard::photo_tool_in_use(app, app.ui.right) {
+        app.popup_shield.photo(&resp);
+    }
     register(ui.ctx(), "modern:canvas", canvas);
     let (held_for, moved) = ui.input(|i| {
         let held = i.pointer.press_start_time().map(|s| i.time - s).unwrap_or(0.0);

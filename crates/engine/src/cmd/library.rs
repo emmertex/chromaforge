@@ -183,6 +183,10 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
     {
         return Err(bad("library.import", e));
     }
+    let subfolder = str_param(p, "subfolder").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    if let Some(e) = subfolder.as_deref().and_then(crate::import::subfolder_error) {
+        return Err(bad("library.import", e));
+    }
     let metadata_preset = str_param(p, "metadataPreset").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     if let Some(n) = &metadata_preset
         && !s.metadata_presets.iter().any(|m| m.name.eq_ignore_ascii_case(n))
@@ -206,6 +210,7 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         presets,
         keywords: strs(p, "keywords"),
         destination: str_param(p, "destination").map(str::to_string),
+        subfolder,
         organize,
         rename: str_param(p, "rename").map(str::to_string),
         rename_start,
@@ -997,8 +1002,252 @@ pub(crate) fn check_memories_fields(f: &Filter) -> Result<()> {
     }
 }
 
-/// `library.source`: show the source `p` names (the part of it that is not Go Back's bookkeeping).
+/// Remove from Collection's menu item and shortcut: photos selected, and the sources shown allow it
+/// ([`crate::source_rules`]: one collection, or several sources that are all collections).
+fn can_remove_from_collection(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    remove_targets(s).map(|_| ())
+}
+
+/// Why the sources shown refuse `action`, a command on the selected photos, if they do ([`crate::source_rules`]).
+fn source_refusal(s: &Session, action: crate::source_rules::SourceAction) -> std::result::Result<(), String> {
+    match crate::source_rules::decide(s, action) {
+        crate::source_rules::Decision::Refused(why) => Err(why),
+        _ => Ok(()),
+    }
+}
+
+/// Delete Photo's menu item: photos selected, and the sources shown allow it.
+fn can_delete(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    source_refusal(s, crate::source_rules::SourceAction::Delete)
+}
+
+/// Remove from Catalog's menu item: photos selected, and the sources shown allow it.
+fn can_remove_from_catalog(s: &Session) -> std::result::Result<(), String> {
+    has_selection(s)?;
+    source_refusal(s, crate::source_rules::SourceAction::RemoveFromCatalog)
+}
+
+/// The collections Remove from Collection without an `id` takes the photos out of, or why it can't.
+fn remove_targets(s: &Session) -> std::result::Result<Vec<lcc_catalog::AlbumId>, String> {
+    use crate::source_rules::{Decision, NO_ALBUM, SourceAction, decide};
+    match decide(s, SourceAction::RemoveFromCollection) {
+        Decision::Collections(albums) => Ok(albums),
+        Decision::Refused(why) => Err(why),
+        Decision::Photos | Decision::Nothing => Err(NO_ALBUM.into()),
+    }
+}
+
+/// Remove from Collection on several collections shown together: each selected photo (or each of `ids`) out of
+/// every one of `albums` that holds it, in one undo step, with the count per collection.
+fn remove_from_collections(s: &mut Session, p: &Value, albums: &[lcc_catalog::AlbumId]) -> Result<Value> {
+    let targets = match super::photo_ids(p, "album.removePhotos")? {
+        Some(ids) => ids,
+        None => {
+            has_selection(s).map_err(|why| crate::EngineError::Disabled("album.removePhotos".into(), why))?;
+            s.selected()
+        }
+    };
+    let targets: std::collections::HashSet<PhotoId> = targets.into_iter().collect();
+    let mut ops = Vec::new();
+    let mut per = Vec::new();
+    let mut gone: std::collections::HashSet<PhotoId> = std::collections::HashSet::new();
+    for id in albums {
+        let al = s.catalog.album(*id).ok_or_else(|| bad("album.removePhotos", "no such collection"))?;
+        let photos: Vec<PhotoId> = al.photos.iter().copied().filter(|x| !targets.contains(x)).collect();
+        let removed = al.photos.len().saturating_sub(photos.len());
+        gone.extend(al.photos.iter().copied().filter(|x| targets.contains(x)));
+        per.push(json!({"kind": "album", "id": id.0, "name": al.name, "removed": removed}));
+        if removed > 0 {
+            ops.push(Op::SetAlbumPhotos { id: *id, photos });
+        }
+    }
+    if !ops.is_empty() {
+        s.commit("Remove from Collection", Op::Batch { ops })?;
+    }
+    Ok(json!({"removed": gone.len(), "sources": per}))
+}
+
+/// Why the view can't be saved as smart collection rules while several sources are shown: rules say no union of
+/// sources yet.
+const SAVE_ON_UNION: &str = "several sources are shown: show one of them to save the view as a smart collection";
+
+/// How many sources `library.source {sources}` takes at once.
+use crate::view::MAX_UNION;
+
+/// A folder `library.source` can show: one the catalog holds photos from (or lists while it is empty), on one disk.
+fn check_library_folder<'a>(s: &Session, path: Option<&'a str>) -> Result<&'a str> {
+    let path = path.filter(|d| !d.trim().is_empty() && !lcc_catalog::query::folder_key(d).is_empty());
+    let path = path.ok_or_else(|| bad("library.source", "libraryFolder needs the `path` of a folder from library.folders"))?;
+    if lcc_catalog::folders::is_startup_disk(path) {
+        return Err(bad("library.source", "the startup disk's path covers every disk: choose a folder in it"));
+    }
+    let f = Filter { library_folder: Some(path.to_string()), ..Default::default() };
+    let ids = s.catalog.query(&f, &Sort::default());
+    // (a folder made in the app is listed, and chosen, before a photo is in it: issue #2000)
+    if ids.is_empty() && !s.catalog.folder_kept_within(path) {
+        return Err(bad("library.source", format!("{path}: no photo in the catalog was imported from it")));
+    }
+    if covers_other_disks(s, path, &ids) {
+        return Err(bad("library.source", format!("{path} holds other disks as well: choose a disk or a folder on one")));
+    }
+    Ok(path)
+}
+
+/// The source one `library.source` entry names, as a member of a union; `Ok(None)` for one that can't join one
+/// ([`LibrarySource::joins_union`]: it is shown alone).
+fn union_member(s: &Session, p: &Value) -> Result<Option<crate::UnionMember>> {
+    use crate::UnionMember;
+    let kind = str_param(p, "kind").unwrap_or("all");
+    Ok(Some(match kind {
+        "all" => UnionMember::new(LibrarySource::All),
+        "recentlyAdded" => UnionMember::new(LibrarySource::RecentlyAdded),
+        "picks" => UnionMember::new(LibrarySource::Picks),
+        "previousImport" => UnionMember::new(LibrarySource::PreviousImport),
+        "quickCollection" => UnionMember::new(LibrarySource::QuickCollection),
+        "previousExport" => UnionMember::new(LibrarySource::PreviousExport),
+        "recentlyDeleted" | "memories" | "missing" => return Ok(None),
+        "album" => {
+            let a = album_param(p, "id", "library.source")?;
+            if s.catalog.album(a).is_none() {
+                return Err(bad("library.source", format!("no such collection: {}", a.0)));
+            }
+            UnionMember::new(LibrarySource::Album(a))
+        }
+        "libraryFolder" => {
+            let path = check_library_folder(s, str_param(p, "path"))?;
+            UnionMember::folder(path, bool_or(p, "subfolders", s.folder_subfolders))
+        }
+        other => return Err(bad("library.source", format!("unknown source `{other}`"))),
+    }))
+}
+
+/// Whether `library.source` entry `p` is well formed but names what is no longer there: a collection deleted since,
+/// a folder no photo is left in (and the library doesn't list).
+fn is_gone(s: &Session, p: &Value) -> bool {
+    match str_param(p, "kind") {
+        Some("album") => album_param(p, "id", "library.source").is_ok_and(|a| s.catalog.album(a).is_none()),
+        Some("libraryFolder") => str_param(p, "path").is_some_and(|d| {
+            !d.trim().is_empty()
+                && !lcc_catalog::query::folder_key(d).is_empty()
+                && !lcc_catalog::folders::is_startup_disk(d)
+                && !s.catalog.folder_kept_within(d)
+                && !s.catalog.any_match(&Filter { library_folder: Some(d.to_string()), ..Default::default() })
+        }),
+        _ => false,
+    }
+}
+
+/// What is shown now as union members: the union, or the one source when it can join one.
+fn shown_members(s: &Session) -> Option<Vec<crate::UnionMember>> {
+    if let Some(members) = s.union() {
+        return Some(members.to_vec());
+    }
+    s.source
+        .joins_union()
+        .then(|| match s.source {
+            LibrarySource::LibraryFolder => crate::UnionMember::folder(s.library_folder.as_deref().unwrap_or("."), s.folder_subfolders),
+            other => crate::UnionMember::new(other),
+        })
+        .map(|m| vec![m])
+}
+
+/// Show `members` (each once, at least one), as `library.source` shows one source.
+fn show_members(s: &mut Session, members: Vec<crate::UnionMember>) -> Value {
+    let left = (s.source_key(), s.filter.clone());
+    let mut each: Vec<crate::UnionMember> = Vec::with_capacity(members.len());
+    for m in members {
+        if !each.iter().any(|e| e.same_source(&m)) {
+            each.push(m);
+        }
+    }
+    // one collection or folder at a time, as for one source (see show_one)
+    s.filter.album = None;
+    s.filter.library_folder = None;
+    let n = each.len();
+    s.set_union(each);
+    s.switch_source_filter(left.0, left.1);
+    s.follow_custom_order();
+    // several sources have no one order: the sort Custom Order replaced comes back (or capture time)
+    if s.union().is_some() && s.sort.key == SortKey::Custom {
+        s.sort = s.sort_before_custom.take().unwrap_or(Sort { key: SortKey::CaptureDate, ..s.sort });
+    }
+    s.keep_active_in_view();
+    json!({"count": s.visible().len(), "sources": n})
+}
+
+/// What a source that can't be shown with others says when it was asked for with others.
+fn shown_alone(s: &Session) -> String {
+    format!("“{}” can't be shown with other sources: it is shown alone", s.source.label(&s.catalog))
+}
+
+/// `library.source`: show the source or sources `p` names (the part of it that is not Go Back's bookkeeping).
 fn show_source(s: &mut Session, p: &Value) -> Result<Value> {
+    if let Some(list) = p.get("sources") {
+        let list = list.as_array().ok_or_else(|| bad("library.source", "`sources` is a list of sources ({kind, id?, path?, subfolders?})"))?;
+        if list.is_empty() || list.len() > MAX_UNION {
+            return Err(bad("library.source", format!("`sources` takes 1 to {MAX_UNION} sources")));
+        }
+        // one that can't be shown with others is shown alone (the first such)
+        for entry in list {
+            if union_member(s, entry).ok().is_some_and(|m| m.is_none()) {
+                let mut r = show_one(s, entry)?;
+                if list.len() > 1 {
+                    r["replaced"] = json!(shown_alone(s));
+                }
+                return Ok(r);
+            }
+        }
+        // a source that is gone by now (a Go Back to a union whose collection was deleted) drops out; one that is
+        // malformed (an unknown kind, no id) is refused
+        let mut members = Vec::new();
+        let mut dropped = Vec::new();
+        for entry in list {
+            match union_member(s, entry) {
+                Ok(Some(m)) => members.push(m),
+                Ok(None) => {}
+                Err(e) if is_gone(s, entry) => dropped.push(e.to_string()),
+                Err(e) => return Err(e),
+            }
+        }
+        if members.is_empty() {
+            return Err(bad("library.source", format!("none of the sources can be shown: {}", dropped.join("; "))));
+        }
+        let mut r = show_members(s, members);
+        if !dropped.is_empty() {
+            r["dropped"] = json!(dropped);
+        }
+        return Ok(r);
+    }
+    match str_param(p, "mode").unwrap_or("replace") {
+        "replace" => show_one(s, p),
+        "toggle" => {
+            let (Some(m), Some(mut members)) = (union_member(s, p)?, shown_members(s)) else {
+                // a source that can't join a union, or a view that isn't one source of catalog photos: it replaces
+                let was_shown = s.source;
+                let mut r = show_one(s, p)?;
+                if was_shown.joins_union() && !s.source.joins_union() {
+                    r["replaced"] = json!(shown_alone(s));
+                }
+                return Ok(r);
+            };
+            match members.iter().position(|e| e.same_source(&m)) {
+                // the last one stays: a view always shows a source
+                Some(_) if members.len() == 1 => {}
+                Some(i) => {
+                    members.remove(i);
+                }
+                None => members.push(m),
+            }
+            Ok(show_members(s, members))
+        }
+        other => Err(bad("library.source", format!("unknown mode `{other}`: replace or toggle"))),
+    }
+}
+
+/// `library.source` for one source: it replaces what is shown.
+fn show_one(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = str_param(p, "kind").unwrap_or("all");
     let left = (s.source_key(), s.filter.clone());
     s.source = match kind {
@@ -1030,31 +1279,52 @@ fn show_source(s: &mut Session, p: &Value) -> Result<Value> {
             LibrarySource::Album(a)
         }
         "libraryFolder" => {
-            let path = str_param(p, "path").filter(|d| !d.trim().is_empty() && !lcc_catalog::query::folder_key(d).is_empty());
-            let path = path.ok_or_else(|| bad("library.source", "libraryFolder needs the `path` of a folder from library.folders"))?;
-            if lcc_catalog::folders::is_startup_disk(path) {
-                return Err(bad("library.source", "the startup disk's path covers every disk: choose a folder in it"));
-            }
-            let f = Filter { library_folder: Some(path.to_string()), ..Default::default() };
-            let ids = s.catalog.query(&f, &Sort::default());
-            // (a folder made in the app is listed, and chosen, before a photo is in it: issue #2000)
-            if ids.is_empty() && !s.catalog.folder_kept_within(path) {
-                return Err(bad("library.source", format!("{path}: no photo in the catalog was imported from it")));
-            }
-            if covers_other_disks(s, path, &ids) {
-                return Err(bad("library.source", format!("{path} holds other disks as well: choose a disk or a folder on one")));
-            }
+            let path = check_library_folder(s, str_param(p, "path"))?;
             s.library_folder = Some(path.to_string());
+            if let Some(on) = p.get("subfolders").and_then(Value::as_bool) {
+                s.folder_subfolders = on;
+            }
             // one folder at a time: a folder filter left over would be ignored
             s.filter.library_folder = None;
             LibrarySource::LibraryFolder
         }
         other => return Err(bad("library.source", format!("unknown source `{other}`"))),
     };
+    // one source: no union any more
+    s.source_union.clear();
     s.switch_source_filter(left.0, left.1);
     s.follow_custom_order();
     s.keep_active_in_view();
     Ok(json!({"count": s.visible().len()}))
+}
+
+/// [`show_source`], noted for Go Back.
+fn choose_source(s: &mut Session, p: &Value) -> Result<Value> {
+    let before = crate::view::SourceHistory::params_of(s);
+    let r = show_source(s, p)?;
+    let after = crate::view::SourceHistory::params_of(s);
+    s.source_history.chose(before, after);
+    Ok(r)
+}
+
+/// `show: true` on a command that made a collection: shows it, as choosing its row would. The switch is its own
+/// view step, so the first Undo returns to what was shown and the next takes the collection away (without one, undoing
+/// the creation would leave All Photographs). `keep_bar`: the filter bar stays as it is, also where a new source would
+/// start unfiltered (Lock Filters off).
+pub(crate) fn show_made(s: &mut Session, p: &Value, id: AlbumId, keep_bar: bool) -> Result<()> {
+    if !bool_or(p, "show", false) {
+        return Ok(());
+    }
+    let before = s.view_state();
+    let bar = keep_bar.then(|| (s.filter.clone(), s.shelved_filter.clone()));
+    choose_source(s, &json!({"kind": "album", "id": id.0}))?;
+    if let Some((filter, shelved)) = bar {
+        s.filter = lcc_catalog::Filter { album: None, ..filter };
+        s.shelved_filter = shelved;
+        s.keep_active_in_view();
+    }
+    s.view_changed("library.source", before);
+    Ok(())
 }
 
 fn can_source_back(s: &Session) -> std::result::Result<(), String> {
@@ -1085,15 +1355,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show Source",
             [],
             None,
-            "{kind: all|recentlyAdded|previousImport|previousExport|quickCollection|album|recentlyDeleted|picks|memories|missing|libraryFolder, id?: albumId, day?: MM-DD (for memories), path?: a path from library.folders (for libraryFolder)}",
+            "{kind: all|recentlyAdded|previousImport|previousExport|quickCollection|album|recentlyDeleted|picks|memories|missing|libraryFolder, id?: albumId, day?: MM-DD (for memories), path?: a path from library.folders (for libraryFolder), subfolders?: bool (for libraryFolder: Show Photos in Subfolders), mode?: replace|toggle (toggle: add the source to those shown, or take it out)} or {sources: [{kind, id?, path?, subfolders?}, …]}: show several together, each photo of any of them once (recentlyDeleted, memories and missing can't join others: asked with others, the first such is shown alone and the result says so in `replaced`; a source that is gone drops out, listed in `dropped`) → {count, sources?, replaced?, dropped?}",
             always,
-            |s, p| {
-                let before = crate::view::SourceHistory::params_of(s);
-                let r = show_source(s, p)?;
-                let after = crate::view::SourceHistory::params_of(s);
-                s.source_history.chose(before, after);
-                Ok(r)
-            }
+            |s, p| choose_source(s, p)
         ),
         cmd!(
             "library.memories",
@@ -1219,6 +1483,13 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let on = bool_or(p, "on", !s.folder_subfolders);
                 s.folder_subfolders = on;
+                // every folder of a union shown takes it
+                if let Some(mut members) = s.union().map(<[crate::UnionMember]>::to_vec) {
+                    for m in members.iter_mut().filter(|m| m.source == LibrarySource::LibraryFolder) {
+                        m.subfolders = on;
+                    }
+                    s.set_union(members);
+                }
                 s.keep_active_in_view();
                 s.save_view();
                 Ok(json!({"on": on, "count": s.visible().len()}))
@@ -1235,6 +1506,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut v = serde_json::to_value(&s.filter).unwrap_or_default();
                 lcc_develop::presets::deep_merge(&mut v, p);
                 let f: Filter = serde_json::from_value(v).map_err(|e| bad("library.filter", e.to_string()))?;
+                if !f.any_of.is_empty() {
+                    return Err(bad("library.filter", "anyOf can't be set: choose several sources with library.source {sources: [...]}"));
+                }
                 let mut f = f;
                 f.semantic = f.semantic.map(|q| q.trim().to_string()).filter(|q| !q.is_empty());
                 // a blank folder is no folder: no hidden "filters active" state
@@ -1369,8 +1643,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 if s.shelved_filter.as_ref() == Some(&Filter::default()) {
                     s.shelved_filter = None;
                 }
+                // several sources shown: the gone folders drop out and the rest stay
+                if s.union().is_some() {
+                    s.reconcile_union();
+                }
                 // the folder being shown is gone: back to everything, as for a deleted album
-                if s.library_folder.as_deref().is_some_and(|c| lcc_catalog::query::folder_within(c, path)) {
+                if s.union().is_none() && s.library_folder.as_deref().is_some_and(|c| lcc_catalog::query::folder_within(c, path)) {
                     s.library_folder = None;
                     if s.source == LibrarySource::LibraryFolder {
                         s.source = LibrarySource::All;
@@ -1510,7 +1788,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     let Some(t) = s.custom_order_source() else {
                         return Err(bad(
                             "library.sort",
-                            if s.source == LibrarySource::LibraryFolder && s.folder_subfolders {
+                            if s.union().is_some() {
+                                "Custom Order sorts one collection or folder, and several sources are shown: show one of them alone"
+                            } else if s.source == LibrarySource::LibraryFolder && s.folder_subfolders {
                                 "Custom Order sorts a folder's own photos, and the folder shown takes in the photos of the folders inside it: show it on its own (library.showSubfolderPhotos {on: false})"
                             } else {
                                 "Custom Order sorts a regular collection or one folder of the Folders panel: open one first"
@@ -2183,16 +2463,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Photo",
             ["Photo"],
             Some("Delete"),
-            "{ids?}: moves to Recently Deleted (browsed photos not in the library are left alone: reject them instead; a selection of nothing else is refused)",
-            has_selection,
+            "{ids?}: moves to Recently Deleted (browsed photos not in the library are left alone: reject them instead; a selection of nothing else is refused) → {changed}; with several sources shown also sources: [{…the source's library.source params, name, photos}], the sources shown that held them (a photo in two counts in both)",
+            can_delete,
             |s, p| {
+                // (asked here too: `ids` skip the menu item's check)
+                source_refusal(s, crate::source_rules::SourceAction::Delete).map_err(|why| bad("photo.delete", why))?;
                 let before = s.visible_cloned();
                 let targets = not_browsed(s, s.targets(p)?, "photo.delete")?;
+                // which of several sources shown hold them, asked while they still do
+                let held = crate::source_rules::holders(s, &targets);
                 // an open drag ends first, as its own undo step (the selection moves on)
                 s.end_interaction()?;
                 let n = mark_deleted(s, &targets, "Delete")?;
                 select_after_deletion(s, &before);
-                Ok(json!({"changed": n}))
+                let mut r = json!({"changed": n});
+                if let Some(held) = held {
+                    r["sources"] = held;
+                }
+                Ok(r)
             }
         ),
         CommandSpec {
@@ -2242,16 +2530,22 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Photo from Catalog",
             ["Photo"],
             None,
-            "{ids?}: removes the photos from the library without asking; the files stay on disk. One undo step (browsed photos not in the library are left alone) → {deleted}",
-            has_selection,
+            "{ids?}: removes the photos from the library without asking; the files stay on disk. One undo step (browsed photos not in the library are left alone) → {deleted}; with several sources shown also sources: [{…the source's library.source params, name, photos}], the sources shown that held them",
+            can_remove_from_catalog,
             |s, p| {
+                source_refusal(s, crate::source_rules::SourceAction::RemoveFromCatalog).map_err(|why| bad("photo.removeFromCatalog", why))?;
                 let before = s.visible_cloned();
                 let t = not_browsed(s, s.targets(p)?, "photo.removeFromCatalog")?;
+                let held = crate::source_rules::holders(s, &t);
                 s.end_interaction()?;
                 let op = s.catalog.delete_photos_permanently_ops(&t);
                 s.commit("Remove from Catalog", op)?;
                 select_after_deletion(s, &before);
-                Ok(json!({"deleted": t.len()}))
+                let mut r = json!({"deleted": t.len()});
+                if let Some(held) = held {
+                    r["sources"] = held;
+                }
+                Ok(r)
             }
         ),
         cmd!(
@@ -2271,6 +2565,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(r)
             }
         ),
+        cmd!(query "library.sourceRules", "Source Rules", [], None, "{} → {actions: [{action, label, severalSources, kinds: [{kind, label, rule, refused?}]}]}: what each command that depends on the source shown does for each kind of source, and for several shown together (docs/source-rules.md)", always, |_, _| {
+            Ok(crate::source_rules::table())
+        }),
         cmd!(query "library.tally", "Culling Counts", [], None, "{} → {total, picks, rejects, unflagged, stars: [0★..5★], labels: [red, yellow, green, blue, purple], unlabeled}: the view's photos by culling mark, counted without the stars / flags / labels filter itself", always, |s, _| {
             Ok(serde_json::to_value(s.tally()).unwrap_or_default())
         }),
@@ -2342,7 +2639,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Collection",
             ["File"],
             None,
-            "{name, parent?: folderId, folder?: bool, addSelected?: bool} → {id, skipped} (skipped: Local photos of the selection, which albums can't hold)",
+            "{name, parent?: folderId, folder?: bool, addSelected?: bool, show?: bool (show the new collection, default false; a set, still empty, is not shown)} → {id, skipped} (skipped: Local photos of the selection, which albums can't hold)",
             always,
             |s, p| {
                 let name = str_param(p, "name").unwrap_or("Untitled Collection").trim().to_string();
@@ -2377,6 +2674,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         },
                     },
                 )?;
+                if !folder {
+                    show_made(s, p, id, false)?;
+                }
                 Ok(json!({"id": id.0, "skipped": skipped}))
             }
         ),
@@ -2385,7 +2685,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate Collection",
             [],
             None,
-            "{id, name?}: a copy beside the original: a regular collection (same photos and Custom Order), a smart collection (same rules) or a collection set (everything inside it, same order and nesting, as one undo step; saved creations are not copied) → {id, skipped} (skipped: creations left out of a set copy)",
+            "{id, name?, show?: bool (show the copy, default false)}: a copy beside the original: a regular collection (same photos and Custom Order), a smart collection (same rules) or a collection set (everything inside it, same order and nesting, as one undo step; saved creations are not copied) → {id, skipped} (skipped: creations left out of a set copy)",
             always,
             |s, p| {
                 const C: &str = "album.duplicate";
@@ -2411,6 +2711,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "Duplicate Collection"
                 };
                 s.commit(label, if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } })?;
+                show_made(s, p, root, false)?;
                 Ok(json!({"id": root.0, "skipped": skipped}))
             }
         ),
@@ -2419,7 +2720,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Smart Collection…",
             [],
             None,
-            "{name, rules?: partial Filter (rating, ratingOp, flag, label, kind, edited, keyword, camera, lens, dateFrom, dateTo, date, text, album, ruleSet: {match: all|any|none, rules: [{field, op, value} | {group: ruleSet}]}; see album.ruleFields), parent?: folderId}: without `rules`, saves the current view (source + filter)",
+            "{name, rules?: partial Filter (rating, ratingOp, flag, label, kind, edited, keyword, camera, lens, dateFrom, dateTo, date, text, album, ruleSet: {match: all|any|none, rules: [{field, op, value} | {group: ruleSet}]}; see album.ruleFields), parent?: folderId, show?: bool (show the new collection, default false)}: without `rules`, saves the current view (source + filter)",
             always,
             |s, p| {
                 let name = str_param(p, "name").unwrap_or("Smart Collection").trim().to_string();
@@ -2428,12 +2729,14 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 let rules = match p.get("rules") {
                     Some(r) => merge_rules(&lcc_catalog::Filter::default(), r, "album.createSmart", &s.catalog, None)?,
+                    None if s.union().is_some() => return Err(bad("album.createSmart", SAVE_ON_UNION)),
                     None => view_rules(s),
                 };
                 let parent = p.get("parent").and_then(Value::as_u64).map(AlbumId);
                 let id = s.catalog.alloc_album_id();
                 let album = Album { parent, smart: Some(Box::new(rules)), ..Album::new(id, name) };
                 s.commit("New Smart Collection", Op::AddAlbum { album })?;
+                show_made(s, p, id, p.get("rules").is_none())?;
                 Ok(json!({"id": id.0, "count": s.catalog.album_count(id)}))
             }
         ),
@@ -2474,6 +2777,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let rules = if bool_or(p, "fromView", false) {
                     // the view is saved as it is, but never as a loop (showing A, which tests this
                     // album, and saving that view here would make it test itself)
+                    if s.union().is_some() {
+                        return Err(bad("album.setRules", SAVE_ON_UNION));
+                    }
                     let view = view_rules(s);
                     let loops: Vec<String> = view
                         .rule_set
@@ -2852,7 +3158,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Quick Collection…",
             [],
             None,
-            "{name?: album name (default \"Quick Collection\"), clear?: bool (default true)}: a new album holding the Quick Collection's photos, which is then cleared; one undo step → {id, count}",
+            "{name?: album name (default \"Quick Collection\"), clear?: bool (default true), show?: bool (show the new collection, default false)}: a new album holding the Quick Collection's photos, which is then cleared; one undo step → {id, count}",
             always,
             |s, p| {
                 let quick = s.catalog.quick_collection();
@@ -2870,6 +3176,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     ops.push(Op::SetAlbumCover { id: q, cover: None });
                 }
                 s.commit("Save Quick Collection", Op::Batch { ops })?;
+                show_made(s, p, id, false)?;
                 Ok(json!({"id": id.0, "count": photos.len()}))
             }
         ),
@@ -3088,15 +3395,18 @@ pub fn specs() -> Vec<CommandSpec> {
                 "Remove from Collection",
                 ["Photo"],
                 None,
-                "{id?: albumId (default: the album on screen), ids?}: takes the photos out of the album only: they stay in the library and in their folders (issue #1805; photo.delete removes them from the library) → {removed, album: name}",
-                has_selection,
+                "{id?: albumId (default: the album on screen), ids?}: takes the photos out of the album only: they stay in the library and in their folders (issue #1805; photo.delete removes them from the library) → {removed, album: name}. Several sources shown and no `id`: runs on every collection shown, in one undo step, when every source is a plain collection, else refused with the first refusing source's reason (library.sourceRules) → {removed, sources: [{kind, id, name, removed}]}",
+                can_remove_from_collection,
                 |s, p| {
                     let id = match p.get("id") {
                         Some(_) => album_param(p, "id", "album.removePhotos")?,
-                        None => match s.source {
-                            LibrarySource::Album(a) => a,
-                            _ => return Err(bad("album.removePhotos", "no album: pass `id` or show an album")),
-                        },
+                        None => {
+                            let albums = remove_targets(s).map_err(|why| bad("album.removePhotos", why))?;
+                            match albums.as_slice() {
+                                [one] if s.union().is_none() => *one,
+                                _ => return remove_from_collections(s, p, &albums),
+                            }
+                        }
                     };
                     // (`id` is the album's: selection check runs here, only when no `ids` name the photos)
                     let targets = match super::photo_ids(p, "album.removePhotos")? {
@@ -3194,7 +3504,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Photos",
             ["File"],
             Some("Cmd+Shift+I"),
-            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source, only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`); dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {caption} {headline} {category} {keywords} {copyright} {job_title} {location} {city} {state} {country} {serial} {alt_text} {extended_description} {description_writer} {shutter} {aperture} {focal} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, presetProfile?: bool (a preset's camera profile replaces the raw's; default false: each raw keeps its body's camera profile through the presets), presets?: [presetId] (a stack applied in order after `preset`, one History step each; a browsed photo joining the library gets the presets, keywords and metadata preset too, on top of its own culling and edits, and copied or moved its record follows its file), recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has (a duplicate, one restored from Recently Deleted, one joined from a browsed folder) is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], cameraProfile?: auto (default: each body's own camera profile, else the camera's default) | {all: camera profile id} (every raw of that profile's camera) | {perBody: {body (as profiles.bodies lists it): camera profile id}}, for this import only; a raw whose XMP sidecar sets develop settings keeps its own, onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits, relinked to the file when its own is gone (a file with the same content as a trashed photo whose own file, outside the library's folder, is still there is a photo of its own and imported as new); skip = leave it there and say so, fresh = delete the trashed record and import the file as new), importDuplicates?: bool (false by default = Lightroom's Don't Import Suspected Duplicates: a file whose content the library already has is skipped; true imports it as a new photo; a path already in the library, or a photo in Recently Deleted, is still handled as above), companions?: bool (treat JPEGs next to raw files as companions of the raw, issue #1692: a JPEG with a raw's name beside it is not a photo of its own but the raw's (one thumbnail, one face scan, one set of metadata), and travels with it through copy / move and rename; a raw the library already has is pointed at the JPEG; default = the library's setting, catalog.settings' rawJpegCompanions, on like Lightroom Classic's; a file with a browsed record always joins as its own photo)} → {imported, renameNext? (with rename: the number the next file would get, one above the highest given out), duplicates: [{path, existing, reason, existingDeleted?}], companions?: [{path, raw?}] (JPEGs taken as their raw's companions), restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), album?}",
+            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source, only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, subfolder?: one folder name made inside the destination, the organize folders inside it (Lightroom Classic's Into Subfolder; plain text made a safe folder name; no `/`), organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`); dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {caption} {headline} {category} {keywords} {copyright} {job_title} {location} {city} {state} {country} {serial} {alt_text} {extended_description} {description_writer} {shutter} {aperture} {focal} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, presetProfile?: bool (a preset's camera profile replaces the raw's; default false: each raw keeps its body's camera profile through the presets), presets?: [presetId] (a stack applied in order after `preset`, one History step each; a browsed photo joining the library gets the presets, keywords and metadata preset too, on top of its own culling and edits, and copied or moved its record follows its file), recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has (a duplicate, one restored from Recently Deleted, one joined from a browsed folder) is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], cameraProfile?: auto (default: each body's own camera profile, else the camera's default) | {all: camera profile id} (every raw of that profile's camera) | {perBody: {body (as profiles.bodies lists it): camera profile id}}, for this import only; a raw whose XMP sidecar sets develop settings keeps its own, onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits, relinked to the file when its own is gone (a file with the same content as a trashed photo whose own file, outside the library's folder, is still there is a photo of its own and imported as new); skip = leave it there and say so, fresh = delete the trashed record and import the file as new), importDuplicates?: bool (false by default = Lightroom's Don't Import Suspected Duplicates: a file whose content the library already has is skipped; true imports it as a new photo; a path already in the library, or a photo in Recently Deleted, is still handled as above), companions?: bool (treat JPEGs next to raw files as companions of the raw, issue #1692: a JPEG with a raw's name beside it is not a photo of its own but the raw's (one thumbnail, one face scan, one set of metadata), and travels with it through copy / move and rename; a raw the library already has is pointed at the JPEG; default = the library's setting, catalog.settings' rawJpegCompanions, on like Lightroom Classic's; a file with a browsed record always joins as its own photo)} → {imported, renameNext? (with rename: the number the next file would get, one above the highest given out), duplicates: [{path, existing, reason, existingDeleted?}], companions?: [{path, raw?}] (JPEGs taken as their raw's companions), restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), album?}",
             always,
             |s, p| {
                 let req = import_params(s, p)?;
@@ -3293,6 +3603,10 @@ fn merge_filter(base: &lcc_catalog::Filter, patch: &Value, c: &str) -> Result<lc
     let mut v = serde_json::to_value(base).unwrap_or_default();
     lcc_develop::presets::deep_merge(&mut v, patch);
     let mut f: lcc_catalog::Filter = serde_json::from_value(v).map_err(|e| bad(c, e.to_string()))?;
+    // the sources of a view of several are the view's (`library.source {sources}`), never a filter's or a rule's
+    if !f.any_of.is_empty() {
+        return Err(bad(c, "anyOf can't be set: choose several sources with library.source {sources: [...]}"));
+    }
     if let Some(rules) = f.rule_set.as_mut() {
         rules.upgrade();
     }
@@ -3338,6 +3652,11 @@ pub(crate) fn covers_other_disks(s: &Session, path: &str, ids: &[PhotoId]) -> bo
 /// its rules with the filter bar's settings on top.
 fn view_rules(s: &Session) -> lcc_catalog::Filter {
     use lcc_catalog::Filter;
+    // several sources: what is shown, sources and all (what the New Smart Collection dialog counts); saving it is
+    // refused (`SAVE_ON_UNION`)
+    if s.union().is_some() {
+        return s.shown_filter(&s.filter);
+    }
     let smart = match s.source {
         LibrarySource::Album(a) => s.catalog.album(a).and_then(|a| a.smart.as_deref().cloned()),
         _ => None,

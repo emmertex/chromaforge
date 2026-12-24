@@ -126,6 +126,7 @@ fn relocate(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(c, format!("no library photo is in {from}")));
     }
     let found = ops.iter().filter(|o| matches!(o, Op::Relink { source: Source::File { path }, .. } if Path::new(path).is_file())).count();
+    ops.extend(super::browse::companions_follow(s, &ops, &from, &dst));
     // what the library knows about the folder (and those inside it) goes along, in the same step;
     // what it knows about a folder already at the new place stays
     ops.extend(s.catalog.folder_records_relocate(&from, to));

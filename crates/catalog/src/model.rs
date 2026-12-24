@@ -153,7 +153,7 @@ pub fn parse_shutter_seconds(s: &str) -> Option<f64> {
     match s.split_once('/') {
         Some((n, d)) => {
             let (n, d) = (n.trim().parse::<f64>().ok()?, d.trim().parse::<f64>().ok()?);
-            (n > 0.0 && d > 0.0).then(|| n / d)
+            (n > 0.0 && d > 0.0).then_some(n / d)
         }
         None => s.parse().ok(),
     }
@@ -320,6 +320,19 @@ pub struct MakerLens {
 }
 
 impl Meta {
+    /// The location the library states, put into `out`: the fields [`lcc_meta::Metadata::has_location`] looks at (a blank
+    /// name is none). The one place a library location field becomes a metadata one, so that a sidecar, an export and a
+    /// merge never disagree about what the library's location is; a test holds it to `has_location`'s own list.
+    pub fn write_location(&self, out: &mut lcc_meta::Metadata) {
+        let text = |s: &str| (!s.trim().is_empty()).then(|| s.to_string());
+        out.sublocation = text(&self.location);
+        out.city = text(&self.city);
+        out.state = text(&self.state);
+        out.country = text(&self.country);
+        out.country_code = text(&self.country_code);
+        out.gps = self.gps.map(|(latitude, longitude)| lcc_meta::Gps { latitude, longitude, altitude: None });
+    }
+
     /// The camera body's serial number, from Exif or else the maker note.
     pub fn serial(&self) -> &str {
         if self.camera_serial.is_empty() { &self.maker_serial } else { &self.camera_serial }
@@ -1692,6 +1705,62 @@ mod camera_label_tests {
 }
 
 #[cfg(test)]
+mod write_location_tests {
+    use super::Meta;
+
+    /// A library field put into the metadata record is one `has_location` looks at, and every one it looks at is filled:
+    /// a place name added there and not mapped here fails this, as does a library field mapped to the wrong place.
+    #[test]
+    fn write_location_fills_exactly_what_has_location_looks_at() {
+        let all = Meta {
+            location: "Mill".into(),
+            city: "Lyon".into(),
+            state: "Rhone".into(),
+            country: "France".into(),
+            country_code: "FR".into(),
+            gps: Some((45.75, 4.85)),
+            ..Default::default()
+        };
+        let mut out = lcc_meta::Metadata::default();
+        all.write_location(&mut out);
+        for (at, name) in out.place_names().into_iter().enumerate() {
+            assert!(name.as_deref().is_some_and(|v| !v.is_empty()), "place name {at} of `has_location` is not filled");
+        }
+        let mut names: Vec<_> = out.place_names().into_iter().flatten().cloned().collect();
+        names.sort();
+        assert_eq!(names, ["FR", "France", "Lyon", "Mill", "Rhone"], "each field in its own place");
+        assert_eq!((out.sublocation.as_deref(), out.city.as_deref(), out.state.as_deref()), (Some("Mill"), Some("Lyon"), Some("Rhone")));
+        assert_eq!((out.country.as_deref(), out.country_code.as_deref()), (Some("France"), Some("FR")));
+        assert_eq!(out.gps, Some(lcc_meta::Gps { latitude: 45.75, longitude: 4.85, altitude: None }));
+        // each alone is a location; a blank name and an empty library are none
+        let alone: [(&str, Meta); 6] = [
+            ("location", Meta { location: "x".into(), ..Default::default() }),
+            ("city", Meta { city: "x".into(), ..Default::default() }),
+            ("state", Meta { state: "x".into(), ..Default::default() }),
+            ("country", Meta { country: "x".into(), ..Default::default() }),
+            ("country code", Meta { country_code: "x".into(), ..Default::default() }),
+            ("gps", Meta { gps: Some((1.0, 2.0)), ..Default::default() }),
+        ];
+        for (field, meta) in alone {
+            let mut out = lcc_meta::Metadata::default();
+            meta.write_location(&mut out);
+            assert!(out.has_location(), "{field} alone is a location");
+        }
+        let mut out = lcc_meta::Metadata::default();
+        Meta { location: " \t".into(), city: "".into(), ..Default::default() }.write_location(&mut out);
+        assert!(!out.has_location());
+        // it overwrites: the library's no-location is no location, whatever the record held
+        let mut out = lcc_meta::Metadata {
+            city: Some("old".into()),
+            gps: Some(lcc_meta::Gps { latitude: 1.0, longitude: 1.0, altitude: Some(5.0) }),
+            ..Default::default()
+        };
+        Meta::default().write_location(&mut out);
+        assert!(!out.has_location());
+    }
+}
+
+#[cfg(test)]
 mod edited_tests {
     use super::*;
     use lcc_develop::WbScale;
@@ -2064,6 +2133,7 @@ mod merged_colour_tests {
             looks: vec![("cal:lenscal-look".into(), look)],
             default: Some("cal:lenscal-look".into()),
             own_matrix_only: false,
+            gated: vec![],
         });
         lcc_raw::dcp::install_calibrated(list);
         let photo = |lens: &str| {
