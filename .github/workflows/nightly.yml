@@ -7,6 +7,8 @@
 #   Debian container on Linux, WARP on Windows), with the wider bounds the tests use there.
 # - full-macos / full-windows: the workspace build and every test (nextest + quarantine) on macOS and
 #   Windows, so the nightly full run covers all three desktop OSes.
+# - package-size: builds the Linux x86_64 downloads and checks their size against
+#   packaging/size-budget.toml (package-size.yml, also dispatchable on its own).
 # - report: opens (or comments on) the "Nightly full run failing" issue when any job failed, and
 #   closes it on the next green run, scheduled or dispatched on main (release.yml counts both). release.yml refuses to draft a release on a commit whose latest
 #   nightly (on it or an ancestor) is red.
@@ -238,9 +240,12 @@ jobs:
         if: always()
         run: chown -R "$(stat -c %u:%g "$GITHUB_WORKSPACE")" "$GITHUB_WORKSPACE" || true
 
+  package-size:
+    uses: ./.github/workflows/package-size.yml
+
   report:
     name: Report (issue on failure)
-    needs: [corpus, gpu-software-linux, gpu-software-windows, full, web-smoke]
+    needs: [corpus, gpu-software-linux, gpu-software-windows, full, web-smoke, package-size]
     # scheduled runs and dispatches on main: release.yml's gate counts a green dispatch, so it must
     # close the issue too; a dispatch on another branch says nothing about main
     if: ${{ always() && (github.event_name == 'schedule' || github.ref == 'refs/heads/main') }}
