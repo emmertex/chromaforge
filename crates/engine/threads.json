@@ -1070,6 +1070,12 @@
       "sort": "row"
     },
     {
+      "file": "crates/ui-egui/src/naming_box.rs",
+      "thread": "lc-rename-summary",
+      "sort": "infra",
+      "reason": "the Rename box's summary under the name being typed; it only reads which names are taken, and a newer name cancels it"
+    },
+    {
       "file": "crates/ui-egui/src/panels/cells.rs",
       "thread": "lcc-sidecar-stat",
       "sort": "infra",
