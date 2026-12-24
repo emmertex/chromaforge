@@ -3,8 +3,9 @@
 //! Each entry says what a name *is* ([`Class`]) and what a copy of the library does with it ([`Fate`]: kept, or left out
 //! for a stated reason). [`library_entry`] is the one place that says which a name is; the scheduled backup, the copy
 //! kept before an upgrade, the v3 migration copy, the backup mark, the places that clear a cache and the places that look
-//! for backups all read the table instead of keeping a list of their own, and the engine's tests check it against what
-//! the engine writes. This module has no file-system code and is built for every target, so the web build can read the
+//! for backups all read the table instead of keeping a list of their own. The engine's tests check it against the names the
+//! engine declares and those their own runs of the app write; a file written by a path they do not drive is not caught,
+//! so a new file goes into the table in the change that adds it. This module has no file-system code and is built for every target, so the web build can read the
 //! same names.
 //!
 //! The entry file (`<library name>.<catalog extension>`) and [`SETTINGS_FILE`] are the two names the table does not list:
@@ -59,6 +60,9 @@ pub const CATALOG_TIED: &[(&str, Tie)] = &[
     ("Immich/link", Tie::Each("*.json")),
     (PUBLISH_FILE, Tie::Whole),
     (IMPORT_FINISHING_FILE, Tie::Whole),
+    // what the importer remembers of another program's catalog names albums by their ids here: left beside a catalog from
+    // before that import, a second import would put photos into whatever albums have those ids now
+    (LIGHTROOM_INDEX, Tie::Whole),
 ];
 
 /// Whether `path` (relative, `/` between the parts) is one [`CATALOG_TIED`] names.
@@ -299,6 +303,8 @@ pub const LIBRARY_FILES: &[LibraryFile] = &[
     // which library the folder is and where its photo ids were forked (`crate::lineage`): its own file, since an older
     // build rewrites the settings and drops what it does not know
     kept("lineage.json", Class::Catalog, false),
+    // a log that could not be read to its end, copied aside at an open before the log was cut there
+    left("catalog.log.damaged-*", Class::Evidence, false, "a damaged log the app set aside, kept for the user to look at"),
     // the user's own work: `prefs.json` and `presets.json` (the library's settings, and the develop presets, folders and
     // favourites when it keeps its own store), `folder-stamps.json` (the watched folders' last poll), `people.json`
     // (named people, their roles, the examples they were taught from and the suggestions the user accepted or refused:
@@ -314,7 +320,7 @@ pub const LIBRARY_FILES: &[LibraryFile] = &[
     kept("Profiles", Class::UserMade, true),
     // the face training choices (which of a person's confirmed faces recognition learns from, and which it was told to
     // leave out: the user's choice in People mode), one file per model
-    kept(FACE_PROTOTYPES, Class::UserMade, false),
+    kept(FACE_PROTOTYPES, Class::UserMade, false).stamped(),
     // what the importer of another program's catalog keeps to recognise, at a second import, what it has already
     // brought in: the virtual copies and albums have no file to recognise them by, and the catalog holds nothing of
     // them (issue #1312); the rest of `Interop/` is left out below
@@ -422,6 +428,16 @@ pub const APP_FILES: &[LibraryFile] = &[
     left("immich", Class::Bulky, true, "the Immich accounts' cache"),
     left("logs", Class::Transient, true, "the log files"),
     left("window-init.marker", Class::Transient, false, "a marker that a window opened, to notice a graphics failure"),
+    left("window-lost", Class::Transient, false, "which graphics backend a window lost its device with"),
+    left("window-renderer-2", Class::Transient, false, "the graphics backend chosen for the window"),
+    left("gpu-init.marker", Class::Transient, false, "a marker that the graphics card was being set up, to notice a failure"),
+    left("gpu-lost.marker", Class::Transient, false, "a marker that the graphics card was lost"),
+    left("control-surfaces.json", Class::UserMade, false, "the settings of control surfaces"),
+    left("ui.json.corrupt-*", Class::Evidence, false, "a damaged settings file of the interface, set aside"),
+    left("ui.json.layout-*", Class::Evidence, false, "the interface's settings as they were before a damaged layout was dropped"),
+    left("models", Class::Bulky, true, "downloaded face models"),
+    left("denoise-models", Class::Bulky, true, "downloaded denoise models"),
+    left("ml-models", Class::Bulky, true, "downloaded search and selection models"),
 ];
 
 /// What the library's folder holds under a name: see [`library_entry`].
@@ -540,7 +556,10 @@ pub fn contents_page() -> String {
             let (kept, why) = match f.fate {
                 Fate::Kept => {
                     let mut extra = Vec::new();
-                    if f.tree {
+                    let only = f.content_named.map(|extension| format!("its `.{extension}` files"));
+                    if let Some(only) = only.as_deref() {
+                        extra.push(only);
+                    } else if f.tree {
                         extra.push("the whole folder");
                     }
                     if f.switch.is_some() {
@@ -563,7 +582,7 @@ pub fn contents_page() -> String {
     let mut page = String::new();
     page.push_str("<!-- Generated from `crates/catalog/src/library_files.rs` by the test `the_contents_page_is_generated_from_the_tables`. Do not edit: change the table, then run that test with `BK_UPDATE_DOCS=1`. -->\n\n");
     page.push_str("# What a backup holds\n\n");
-    page.push_str("A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.snap`), the library's entry file and `catalog-settings.json`, and what the table below marks as kept. The same list, less the entries marked \"a backup only\", is what the copy kept before an upgrade and the copy kept before a v3 migration hold. A name the table does not list is left out, and the engine's tests fail when the app writes one.\n\n");
+    page.push_str("A library's backup holds the catalog (`catalog.redb`, `catalog.log`, `catalog.snap`), the library's entry file and `catalog-settings.json`, and what the table below marks as kept. The same list, less the entries marked \"a backup only\", is what the copy kept before an upgrade and the copy kept before a v3 migration hold. A name the table does not list is left out, so a file the app starts writing has to be added to the table.\n\n");
     page.push_str("## In a library's folder\n\n| Name | What it is | In a backup | Why |\n|---|---|---|---|\n");
     page.push_str(&rows(LIBRARY_FILES, true));
     page.push_str("\n## In the app's settings folder\n\nNone of this belongs to one library, so no backup of a library holds it, and a restore never touches it.\n\n| Name | What it is | Why |\n|---|---|---|\n");
@@ -603,12 +622,12 @@ mod tests {
         let marked: Vec<_> = marked_files().collect();
         assert_eq!(marked, [("prefs.json", &b"-"[..]), ("presets.json", b""), ("people.json", b""), ("concepts.json", b""), ("publish.json", b"")]);
         assert_eq!(backup_root_names().collect::<Vec<_>>(), ["Backups", "backups"], "the order they were always tried in");
-        assert_eq!(stamped_files().collect::<Vec<_>>(), ["focus-scanned.bin", "face-scanned.bin", "ml-embeddings-*.bin"]);
+        assert_eq!(stamped_files().collect::<Vec<_>>(), ["face-prototypes-*.json", "focus-scanned.bin", "face-scanned.bin", "ml-embeddings-*.bin"]);
         assert_eq!(
             not_kept().count(),
-            26,
+            27,
             "the 27 names left out before the generative fills, less them, the scanned sets, the embeddings, the denoised pictures and \
-             the selections, plus `backup.json` and the four of a restore"
+             the selections, plus `backup.json`, the four of a restore and the damaged log"
         );
         let backup: Vec<_> = backup_files(&BackupOptions::default()).map(|f| f.name).collect();
         assert!(
@@ -640,10 +659,25 @@ mod tests {
                 | Class::SetAside => {
                     assert!(matches!(f.fate, Fate::NotKept(_)), "{} is left out by its class", f.name)
                 }
-                // decided entry by entry: the folder stamps are kept, the caches are not yet
+                // decided entry by entry: the folder stamps and the embeddings are kept, the skip record and the damaged
+                // copies are not
                 Class::Paired | Class::Evidence => {}
             }
         }
+    }
+
+    /// The names this table spells out are the ones their writers use.
+    #[test]
+    fn the_table_names_what_the_writers_name() {
+        let listed = |name: &str, class: Class| assert_eq!(class_of(name), Some(class), "{name}");
+        listed(crate::lock::LOCK, Class::Transient);
+        listed(crate::lock::OWNER, Class::Transient);
+        listed(crate::manifest::MANIFEST_FILE, class_of("backup.json").unwrap());
+        listed(crate::lineage::LINEAGE_FILE, Class::Catalog);
+        listed(crate::restore_journal::JOURNAL_FILE, Class::Transient);
+        listed(&format!("{}2026-01-01 000000", crate::restore_journal::SET_ASIDE_PREFIX), Class::SetAside);
+        listed(&format!("{}2026-01-01 000000", crate::restore_journal::ABANDONED_PREFIX), Class::SetAside);
+        listed(&format!("{}.damaged-7", crate::journal::LOG), Class::Evidence);
     }
 
     /// A name appears once, a reason is never empty, and nothing is a pattern by accident.

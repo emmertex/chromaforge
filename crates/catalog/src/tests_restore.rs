@@ -1845,7 +1845,11 @@ fn forget_in_manifest(backup: &Path, name: &str) {
 #[test]
 fn everything_tied_to_the_catalog_is_set_aside() {
     let w = world("rs-tied");
-    let tied = ["sync", "Immich/sync", "Immich/publish/c.album", "Immich/link/acct.json", "publish.json", "import-finishing.json"];
+    // (what a Lightroom import remembers names albums by id, and this backup was taken before there was such an import)
+    std::fs::remove_dir_all(w.backup.join("Interop")).unwrap();
+    forget_in_manifest(&w.backup, "Interop");
+    let index = "Interop/lightroom-index.json";
+    let tied = ["sync", "Immich/sync", "Immich/publish/c.album", "Immich/link/acct.json", "publish.json", "import-finishing.json", index];
     for name in ["Immich/sync/a.json", "Immich/publish/c.album", "publish.json", "import-finishing.json"] {
         write(&w.lib, name, b"of the catalog being replaced");
     }
