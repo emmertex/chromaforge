@@ -1117,13 +1117,14 @@ fn small_jpeg(value: u8) -> Vec<u8> {
 fn a_jpeg_the_library_holds_as_a_companion_is_not_imported_again() {
     let jpeg = small_jpeg(10);
     // (case, the name on the card, its bytes, extra import options, whether it is a photo afterwards)
-    let cases: [(&str, &str, Vec<u8>, Value, bool); 6] = [
+    let cases: [(&str, &str, Vec<u8>, Value, bool); 7] = [
         ("same", "r.JPG", jpeg.clone(), json!({}), false),
         // filed somewhere else this time: found by its name
         ("name", "r.JPG", jpeg.clone(), json!({"organize": "elsewhere/{date:%Y}"}), false),
-        // under another name, into the folder the companion is in: found by the folder
-        ("folder", "other.JPG", jpeg.clone(), json!({"organize": "flat"}), false),
+        // under another name it is not looked for: the review could not know where it would be filed
+        ("renamed", "other.JPG", jpeg.clone(), json!({"organize": "flat"}), true),
         ("copy", "r.JPG", jpeg.clone(), json!({"mode": "copy"}), false),
+        ("add", "r.JPG", jpeg.clone(), json!({"mode": "add"}), false),
         ("other-bytes", "r.JPG", small_jpeg(200), json!({}), true),
         ("duplicates-asked-for", "r.JPG", jpeg.clone(), json!({"importDuplicates": true}), true),
     ];
@@ -1137,6 +1138,12 @@ fn a_jpeg_the_library_holds_as_a_companion_is_not_imported_again() {
         let raw = r["imported"][0].as_u64().unwrap();
         std::fs::write(card.join(name), &bytes).unwrap();
         let photos = s.catalog.len();
+
+        // the review says what the import will do
+        let review = crate::import::scan_report(&mut s, &[card.to_string_lossy().to_string()]).candidates;
+        let c = review.iter().find(|c| c.name == name).unwrap();
+        let held = name == "r.JPG" && bytes == jpeg;
+        assert_eq!((c.duplicate.as_deref(), c.existing), (held.then_some("content"), held.then_some(raw)), "{case}: {c:?}");
 
         let r = import_move(&mut s, &[&card], &dest, extra);
         assert_eq!(s.catalog.len(), photos + usize::from(imported), "{case}: {r}");
@@ -1166,6 +1173,28 @@ fn a_jpeg_the_library_holds_as_a_companion_is_not_imported_again() {
         assert_eq!(s.catalog.len(), photos + 1, "{case}: {r}");
         let _ = std::fs::remove_dir_all(base);
     }
+}
+
+/// A JPEG beside a raw is that raw's companion, to the review as to the import, even with the bytes of a companion the
+/// library holds.
+#[test]
+fn a_jpeg_beside_a_raw_is_not_taken_for_a_held_companion() {
+    let jpeg = small_jpeg(10);
+    let base = temp_dir("held-beside");
+    let (card, again, dest) = (base.join("card"), base.join("again"), base.join("dest"));
+    raw_and_jpeg(&card, &jpeg);
+    let mut s = session();
+    import_move(&mut s, &[&card], &dest, json!({"organize": "flat"}));
+    std::fs::create_dir_all(&again).unwrap();
+    let dng = crate::tests_xmp::synthetic_dng_with(None, lcc_meta::Metadata { title: Some("another".into()), ..Default::default() });
+    std::fs::write(again.join("r.DNG"), dng).unwrap();
+    std::fs::write(again.join("r.JPG"), &jpeg).unwrap();
+    let review = crate::import::scan_report(&mut s, &[again.to_string_lossy().to_string()]).candidates;
+    let c = review.iter().find(|c| c.name == "r.JPG").unwrap();
+    assert_eq!((c.duplicate.as_deref(), c.companion_of.is_some()), (None, true), "{c:?}");
+    let r = import_move(&mut s, &[&again], &dest, json!({"organize": "flat"}));
+    assert_eq!(len(&r, "duplicates"), 0, "{r}");
+    let _ = std::fs::remove_dir_all(base);
 }
 
 /// A card with each shape a move handles: a photo with a stem sidecar, one with its own sidecar, two photos sharing a

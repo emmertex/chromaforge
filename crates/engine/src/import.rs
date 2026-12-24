@@ -1645,6 +1645,24 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
         }
         out.push(c);
     }
+    // a JPEG with no raw beside it that the library holds as a raw's companion is a duplicate, as the import will find
+    // it ([`HeldCompanions`], asked of the same files)
+    if input.companions {
+        let beside_a_raw = companion_plan(Some(&input.library), &out.iter().map(|c| c.path.clone()).collect::<Vec<_>>(), &Default::default());
+        let mut held = HeldCompanions::of(&input.library);
+        for c in &mut out {
+            if c.error.is_none()
+                && c.duplicate.is_none()
+                && !c.local
+                && is_jpeg_pair_name(&c.path)
+                && !beside_a_raw.contains_key(&c.path)
+                && let Some(raw) = held.holds(Path::new(&c.path), &progress.cancel)
+            {
+                c.duplicate = Some("content".into());
+                c.existing = Some(raw.0);
+            }
+        }
+    }
     // the JPEGs beside raws (companions on, issue #1692): marked with the raw beside them, so the
     // review shows them attached to their raw instead of as photos of their own. One the library
     // already has stays a duplicate: it is its own photo there.
@@ -1769,7 +1787,7 @@ pub struct ImportJob {
     /// The library's file paths ([`normalize_import_path`]): a companion JPEG one of them points
     /// at is that record's own photo ([`ImportJob::claim_companion`]).
     library_paths: std::collections::HashSet<String>,
-    /// The companion JPEGs the library held at the start, for [`ImportJob::held_companion`].
+    /// The companion JPEGs the library held at the start, for [`ImportJob::plan_file`].
     held: HeldCompanions,
     /// One listing per folder of the raws planned so far: the JPEG files beside them
     /// ([`folder_jpegs`]), for [`ImportJob::claim_companion`]. `None`: not listable.
@@ -2302,7 +2320,7 @@ impl ImportJob {
         }
         self.by_hash.extend(by_hash.into_iter().map(|(h, (_, id))| (h, id)));
         self.trashed_hash.extend(trashed.into_iter().map(|(h, (_, held))| (h, held)));
-        if matches!(self.mode, ImportMode::Copy | ImportMode::Move) && self.companions && !self.opts.import_duplicates {
+        if self.companions && !self.opts.import_duplicates {
             self.held = HeldCompanions::of(&library);
         }
         Some(library)
@@ -2397,7 +2415,7 @@ impl ImportJob {
                     break;
                 }
             }
-            let Planned { kept, next } = self.plan_file(path, info, promote, &stems, &mut listing);
+            let Planned { kept, next } = self.plan_file(path, info, promote, &stems, &mut listing, cancel);
             match next {
                 Next::Transfer(t) => {
                     // the name this file gets depends on what a pending transfer of a like-named
@@ -2599,6 +2617,7 @@ impl ImportJob {
         promote: Option<PhotoId>,
         stems: &crate::sidecar::ImportStems,
         listing: &mut crate::sidecar::FolderListing,
+        cancel: &std::sync::atomic::AtomicBool,
     ) -> Planned {
         use std::sync::atomic::Ordering::Relaxed;
         if let Some(h) = &info.content_hash
@@ -2609,6 +2628,17 @@ impl ImportJob {
         {
             self.done.fetch_add(1, Relaxed);
             return Planned::item(PreparedItem::Duplicate { path, existing, reason: "content", hash: Some(h.clone()) });
+        }
+        // a JPEG with no raw beside it (those with one never get here) that the library already holds as a raw's
+        // companion (a Move stopped between the raw and its JPEG leaves one on the card): not a photo of its own, and
+        // the file stays. (Cancelled mid-question it is planned on, and nothing is copied after a cancel.)
+        if !self.by_path.contains_key(&path)
+            && !self.following.contains(&path)
+            && is_jpeg_pair_name(self.found(&path))
+            && let Some(raw) = self.held.holds(Path::new(&path), cancel)
+        {
+            self.done.fetch_add(1, Relaxed);
+            return Planned::item(PreparedItem::Duplicate { path, existing: Some(raw), reason: "companion", hash: None });
         }
         // the XMP sidecar (or the XMP embedded in a raw or a JPEG, as the probe found it), read before
         // copying: its capture time files and names the copy when the file itself has none. A sidecar
@@ -2667,14 +2697,6 @@ impl ImportJob {
                 }
                 let folders = self.opts.organize.folders(&q);
                 let dir = folders.iter().fold(root.to_path_buf(), |d, f| d.join(f));
-                // a JPEG with no raw beside it that the library already holds as a raw's companion (a Move stopped
-                // between the raw and its JPEG leaves one on the card): not a photo of its own, and the file stays
-                if is_jpeg_pair_name(&found)
-                    && let Some(raw) = self.held.holds(&dir, Path::new(&path))
-                {
-                    self.done.fetch_add(1, Relaxed);
-                    return Planned::item(PreparedItem::Duplicate { path, existing: Some(raw), reason: "companion", hash: None });
-                }
                 let name = if let Some(template) = self.opts.rename.as_deref().filter(|t| !t.trim().is_empty()) {
                     let Some(seq) = self.seq else {
                         self.done.fetch_add(1, Relaxed);
@@ -2915,12 +2937,20 @@ fn companion_key(path: &str) -> (String, String) {
     (dir, stem)
 }
 
-/// The companion JPEGs of the library's raws, by the folder each is in and by its file name (no case). Those of a
-/// photo in Recently Deleted are left out: a fresh import replaces such a photo.
+/// The companion JPEGs of the library's raws, by file name (no case). Those of a photo in Recently Deleted are left out:
+/// a fresh import replaces such a photo. The import review and the import ask the same of it, whatever the destination,
+/// so a JPEG renamed on its way in is not recognized from a leftover under its old name.
 #[derive(Debug, Default)]
 struct HeldCompanions {
-    by_folder: HashMap<PathBuf, Vec<(String, PhotoId)>>,
-    by_name: HashMap<String, Vec<(String, PhotoId)>>,
+    by_name: HashMap<String, SameName>,
+}
+
+/// The held companions of one file name: each is looked at once, when a file of the name first asks, and bytes are read
+/// only where the sizes match.
+#[derive(Debug, Default)]
+struct SameName {
+    unseen: Vec<(String, PhotoId)>,
+    by_size: HashMap<u64, Vec<(String, PhotoId)>>,
 }
 
 impl HeldCompanions {
@@ -2928,27 +2958,34 @@ impl HeldCompanions {
         let mut held = Self::default();
         for p in cat.photos().filter(|p| !p.deleted && !p.local) {
             let Some(jpeg) = p.companion_jpeg.as_deref() else { continue };
-            let at = Path::new(jpeg);
-            let (Some(folder), Some(name)) = (at.parent(), at.file_name()) else { continue };
-            held.by_folder.entry(folder.to_path_buf()).or_default().push((jpeg.to_string(), p.id));
-            held.by_name.entry(name.to_string_lossy().to_lowercase()).or_default().push((jpeg.to_string(), p.id));
+            let Some(name) = Path::new(jpeg).file_name() else { continue };
+            held.by_name.entry(name.to_string_lossy().to_lowercase()).or_default().unseen.push((jpeg.to_string(), p.id));
         }
         held
     }
 
-    /// The raw whose companion is, byte for byte, the file `src`, looked for in `folder` (where this import would put
-    /// it, under any name) and under `src`'s own name anywhere. Only a companion that could be read and compared counts:
-    /// a shared name says nothing.
-    fn holds(&self, folder: &Path, src: &Path) -> Option<PhotoId> {
-        let beside = self.by_folder.get(folder);
-        let named = src.file_name().and_then(|n| self.by_name.get(&n.to_string_lossy().to_lowercase()));
-        // (the sizes are compared before anything is read, so a folder of other pictures costs a look each)
-        beside.into_iter().chain(named).flatten().find_map(|(jpeg, raw)| match crate::import_move::same_bytes(src, Path::new(jpeg)) {
-            Ok(true) => Some(*raw),
-            Ok(false) => None,
-            Err(e) => {
-                log::warn!("import: {} can't be compared with {jpeg} ({e})", src.display());
-                None
+    /// The raw whose companion is, byte for byte, the file `src`, among the companions of `src`'s name. Only one that
+    /// could be read and compared counts: a shared name says nothing. `None` also once `cancel` is set.
+    fn holds(&mut self, src: &Path, cancel: &std::sync::atomic::AtomicBool) -> Option<PhotoId> {
+        let cancelled = || cancel.load(std::sync::atomic::Ordering::Relaxed);
+        let same = self.by_name.get_mut(&src.file_name()?.to_string_lossy().to_lowercase())?;
+        while !cancelled()
+            && let Some((jpeg, raw)) = same.unseen.pop()
+        {
+            match std::fs::metadata(&jpeg) {
+                Ok(m) => same.by_size.entry(m.len()).or_default().push((jpeg, raw)),
+                Err(e) => log::warn!("import: the companion {jpeg} can't be looked at ({e})"),
+            }
+        }
+        let size = std::fs::metadata(src).ok()?.len();
+        same.by_size.get(&size)?.iter().take_while(|_| !cancelled()).find_map(|(jpeg, raw)| {
+            match crate::import_move::same_bytes(src, Path::new(jpeg)) {
+                Ok(true) => Some(*raw),
+                Ok(false) => None,
+                Err(e) => {
+                    log::warn!("import: {} can't be compared with {jpeg} ({e})", src.display());
+                    None
+                }
             }
         })
     }
@@ -4406,5 +4443,41 @@ mod prepared_tests {
                 assert_eq!(hash.is_some(), promoted, "local {local}: {f}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// Only the companions of the asking file's name are looked at, each once, and none after a cancel.
+    #[test]
+    fn held_companions_are_looked_at_once_and_only_those_of_the_name() {
+        let dir = lcc_testkit::TempDir::new("lcc-held-companions");
+        let write = |at: &str, bytes: &[u8]| {
+            let path = dir.join(at);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let mut held = HeldCompanions::default();
+        for (n, (at, bytes)) in [("a/r.JPG", &b"one"[..]), ("b/r.jpg", b"four"), ("b/other.JPG", b"one")].iter().enumerate() {
+            let jpeg = write(at, bytes);
+            let name = jpeg.file_name().unwrap().to_string_lossy().to_lowercase();
+            held.by_name.entry(name).or_default().unseen.push((jpeg.to_string_lossy().to_string(), PhotoId(n as u64)));
+        }
+        let (running, stopped) = (AtomicBool::new(false), AtomicBool::new(true));
+        let card = write("card/R.JPG", b"four");
+        assert_eq!(held.holds(&card, &stopped), None);
+        assert_eq!(held.by_name["r.jpg"].unseen.len(), 2, "nothing is looked at once cancelled");
+        assert_eq!(held.holds(&card, &running), Some(PhotoId(1)));
+        assert!(held.by_name["r.jpg"].unseen.is_empty());
+        assert_eq!(held.by_name["other.jpg"].unseen.len(), 1, "another name's are left alone");
+        // the sizes seen are kept: a companion that has grown since is not looked at again
+        write("a/r.JPG", b"seven!!");
+        assert_eq!(held.holds(&write("card2/r.JPG", b"seven!!"), &running), None);
+        // same size, other bytes
+        assert_eq!(held.holds(&write("card3/r.JPG", b"five"), &running), None);
     }
 }

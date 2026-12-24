@@ -428,7 +428,7 @@ impl ImportJob {
                 out.cut_short = true;
                 break;
             }
-            let Planned { kept, next } = self.plan_file(path, info, promote, &stems, &mut listing);
+            let Planned { kept, next } = self.plan_file(path, info, promote, &stems, &mut listing, run.cancel);
             slots.extend(kept.map(Slot::Item));
             match next {
                 Next::Transfer(t) => slots.push(Slot::Transfer(run.add_transfer(t, pos))),
