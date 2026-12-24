@@ -1486,6 +1486,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let display_aspect = visible_texture_aspect.filter(|a| !(crop_tool || guided) && (a / aspect - 1.0).abs() > 0.02).unwrap_or(aspect);
     let resp = ui.interact(canvas, egui::Id::new("loupe"), Sense::click_and_drag());
     crate::widgets::announce(&resp, crate::i18n::tr("Photo"));
+    // (the Import tab's loupe has no tools: one left armed elsewhere is not in use there)
+    if browsing || !crate::popup_guard::photo_tool_in_use(app, right) {
+        app.popup_shield.photo(&resp);
+    }
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
     // the Modern layout's swipe to the next or previous photo: the photo follows the finger
@@ -7889,6 +7893,7 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                     Sense::click()
                 };
                 let resp = ui.interact(cr, egui::Id::new(("film", id.0)), sense);
+                app.popup_shield.photo(&resp);
                 // asked for first: a failure left by an earlier request is not this tile's verdict once a new one is on its way
                 // (the tiles drawn ahead of the scroll wait while Auto Sync changes their photos)
                 if local.intersects(vp) || !super::grid::synced_hold(app, *id) {
@@ -8046,8 +8051,12 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
             // the empty space after the last photo clears the selection and the active photo; the gaps between the cells, above
             // and below them have no click handler, so a stray click there keeps a culling selection
             let after = Rect::from_min_max(pos2(area.right(), area.top()), pos2(r.right(), area.bottom()));
-            if after.width() > 0.5 && ui.interact(after, egui::Id::new("film-after-last"), Sense::click()).clicked() {
-                let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
+            if after.width() > 0.5 {
+                let resp = ui.interact(after, egui::Id::new("film-after-last"), Sense::click());
+                app.popup_shield.photo(&resp);
+                if resp.clicked() {
+                    let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
+                }
             }
         },
     );

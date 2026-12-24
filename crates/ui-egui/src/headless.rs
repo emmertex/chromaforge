@@ -2945,6 +2945,9 @@ mod tests {
         assert_eq!(h.app.session.filter.faces.as_deref(), Some("1"));
         let chips = lcc_engine::filter_chips(&h.app.session.filter, &h.app.session.catalog);
         assert!(chips.iter().any(|c| c.label == "Faces: 1"));
+        // (the dropdown is still open: a click away from it would only close it)
+        h.request("ui.key", json!({"key": "Escape"}), t);
+        h.step();
         h.request("ui.clickWidget", json!({"id": "button:filterClear"}), t);
         assert_eq!(h.app.session.filter, Default::default());
         assert_eq!(h.app.session.visible_cloned().len(), all);
