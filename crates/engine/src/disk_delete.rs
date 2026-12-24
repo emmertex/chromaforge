@@ -1646,7 +1646,7 @@ mod tests {
         let tmp = TempDir::new("during-backup");
         let file = write(&tmp.path.join("src"), "a.jpg");
         let mut s = session_with_trash(&tmp, Vec::new());
-        s.open_library(&tmp.path.join("library"), false).unwrap();
+        s.open_library(tmp.path.join("library"), false).unwrap();
         let id = add_test_photo(&mut s, &file);
         s.start_backup(Some(&tmp.path.join("backups")), lcc_catalog::manifest::Reason::Manual).unwrap();
         let refused = prepare(&mut s, &json!({"ids": [id.0], "confirm": true})).map(|_| ()).map_err(|e| e.to_string());

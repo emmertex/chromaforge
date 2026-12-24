@@ -1021,7 +1021,7 @@ fn the_report_names_a_kept_companion_as_kept_only() {
     std::fs::write(dest.join("a.jpg"), "something else").unwrap();
 
     let mut s = session();
-    s.open_library(&base.join("library"), false).unwrap();
+    s.open_library(base.join("library"), false).unwrap();
     s.start_backup(Some(&base.join("backups")), lcc_catalog::manifest::Reason::Manual).unwrap();
     let mut report = crate::import::ImportReport::default();
     crate::import::finish_moves(&mut s, vec![placed.clone()], 0, &mut report);
