@@ -14,14 +14,18 @@
 //!   first two pixels of a row are predicted from the first two pixels of the previous row of the same parity
 //!   (starting at 0). Found by trying candidate predictors and checking the decoded rows are continuous.
 //! - Maker note `0x0038`/`0x0039`: the image area's left/top and width/height (verified against the data).
+//!
+//! The samples are one Bayer plane of 8 to 16 bits (the files seen are 12 or 14); any other depth or sample count is
+//! unsupported.
 
-use super::{black_from_columns, cfa_from_exif, white_from_data};
+use super::{EXIF_CFA_PATTERN, active_rows, black_from_columns, cfa_2x2, cfa_from_exif, white_from_data};
 
 use crate::tiffraw::{Packing, read_image_in};
 use crate::{BlackLevel, Cfa, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
 use lcc_geom::Orientation;
 use lcc_tiff::image::{ImageInfo, chunk_bytes};
-use lcc_tiff::{ByteOrder, Tiff, makernote, tags as t};
+use lcc_tiff::{ByteOrder, Ifd, Tiff, makernote, tags as t};
+use std::ops::Range;
 
 const CROP_ORIGIN: u16 = 0x0038;
 const CROP_SIZE: u16 = 0x0039;
@@ -111,6 +115,10 @@ impl<'a> Bits<'a> {
 }
 
 /// Decode one difference: Huffman category then T.81 additional bits.
+///
+/// Category 16 reads 16 additional bits like every other category. ITU-T T.81 Table H.2 (and `ljpeg::diff_value`)
+/// instead give category 16 the value 32768 with no additional bits. Which of the two Pentax and Panasonic writers
+/// use is not verified: 12- and 14-bit data never needs category 16, so it can only matter to 16-bit files.
 #[inline]
 pub(crate) fn diff(bits: &mut Bits, h: &Huffman) -> Option<i32> {
     let (sym, len) = h.lut[bits.peek(12) as usize];
@@ -130,7 +138,7 @@ pub(crate) fn diff(bits: &mut Bits, h: &Huffman) -> Option<i32> {
 }
 
 pub(crate) fn table(b: &[u8], order: ByteOrder) -> Result<Huffman> {
-    let u16_at = |i: usize| b.get(i..i + 2).map(|s| order.u16([s[0], s[1]]));
+    let u16_at = |i: usize| order.read_u16(b, i);
     let d = u16_at(0).ok_or_else(|| RawError::Corrupt("PEF Huffman table too short".into()))? as usize;
     let n = d + 12;
     if n > 17 || b.len() < 14 + 3 * n {
@@ -143,7 +151,7 @@ pub(crate) fn table(b: &[u8], order: ByteOrder) -> Result<Huffman> {
 pub(crate) fn decode_huffman(src: &[u8], h: &Huffman, w: usize, hgt: usize, bits_per: u32) -> Result<Vec<u16>> {
     // every sample takes at least one bit: a stream too short for the declared size is refused before its picture
     // is allocated, so a few bytes can't ask for gigabytes (issue #1512)
-    let samples = w.checked_mul(hgt).ok_or(RawError::Limit("image too large"))?;
+    let samples = crate::checked_samples(&[w, hgt])?;
     if (src.len() as u64).saturating_mul(8) < samples as u64 {
         return Err(RawError::Corrupt(format!("PEF: {w} x {hgt} samples need more than the {} bytes of data there", src.len())));
     }
@@ -230,6 +238,40 @@ fn is_exactly_packed(info: &ImageInfo, file_len: u64) -> bool {
     !chunks.is_empty() && chunks.iter().all(|c| c.len == (u64::from(c.width) * bits).div_ceil(8) * u64::from(c.height))
 }
 
+/// The optically black columns left of the image area, for files without a BlackPoint: the first run, from the left,
+/// of columns that are neither saturated (a mean of at least 98 % of full scale: the 645Z has saturated lines outside
+/// its masked ones) nor empty (all zero), stopping two columns before the image area. Only the image area's rows
+/// count, so empty lines above and below the picture don't pull the level down. Empty when no column qualifies.
+fn black_columns(d: &[u16], w: usize, active: Rect, bits: u32) -> Range<usize> {
+    let end = active.x.saturating_sub(2).min(w);
+    let saturated = f64::from((1u32 << bits.clamp(1, 16)) - 1) * 0.98 * active.height as f64;
+    let usable = |x: &usize| {
+        let rows = active.y..active.y.saturating_add(active.height);
+        let sum: u64 = rows.filter_map(|y| d.get(y.checked_mul(w)?.checked_add(*x)?)).map(|&v| u64::from(v)).sum();
+        sum > 0 && (sum as f64) < saturated
+    };
+    let start = (0..end).find(usable).unwrap_or(end);
+    let stop = (start..end).find(|x| !usable(x)).unwrap_or(end);
+    start..stop
+}
+
+/// The colour-filter layout: IFD0's TIFF/EP tags, else the Exif `CFAPattern`, read from the first sample of the stored
+/// array, not of the image area: the *ist D (origin 19, 11) and the 645D (80, 59) only fit unshifted. The 12-bit 10 MP
+/// bodies and everything from the K-3 on say RGGB; the K-7 / K-5 / 645D generation says BGGR. Files without any of
+/// these tags keep BGGR. A file that describes a layout neither source reads is refused: assuming BGGR for it could
+/// swap red and blue.
+fn cfa_layout(tiff: &Tiff, ifd0: &Ifd) -> Result<Cfa> {
+    if let Some(cfa) = cfa_2x2(ifd0).or_else(|| cfa_from_exif(tiff)) {
+        return Ok(cfa);
+    }
+    let described =
+        ifd0.contains(t::CFA_REPEAT_PATTERN_DIM) || ifd0.contains(t::CFA_PATTERN_EP) || tiff.exif().is_some_and(|e| e.contains(EXIF_CFA_PATTERN));
+    if described {
+        return Err(RawError::Unsupported("PEF with a colour-filter layout that is not a 2x2 Bayer pattern".into()));
+    }
+    Ok(Cfa::bayer_static("BGGR"))
+}
+
 /// Kelvin presets of maker note `0x0221` (layout from `exiftool -v3` black-box, checked against file bytes): a
 /// `u16`, then entries of (53190 − K, 0, red·8192, blue·8192); daylight (5205 K) first, then 2500 K up. `None`
 /// unless they make a curve.
@@ -249,13 +291,20 @@ fn kelvin_presets(mn: Option<&makernote::MakerNote>) -> Option<crate::kelvin_pre
 
 pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let tiff = Tiff::parse(bytes)?;
-    let ifd0 = &tiff.ifds[0];
+    let ifd0 = tiff.ifds.first().ok_or_else(|| RawError::Corrupt("PEF without an image directory".into()))?;
     let info = ifd0.image()?;
     let (w, hgt) = (info.width as usize, info.height as usize);
     let bits = info.bits() as u32;
-    if w == 0 || hgt == 0 || w.saturating_mul(hgt) > crate::MAX_SAMPLES {
-        return Err(RawError::Limit("image too large"));
+    crate::checked_nonzero_samples(&[w, hgt])?;
+    // checked for every compression: a missing BitsPerSample reads as the TIFF default of 1, which would "decode" as
+    // a near-black picture, and several samples a pixel would be read as one Bayer plane
+    if !(8..=16).contains(&bits) {
+        return Err(RawError::Unsupported(format!("PEF with {bits}-bit samples (BitsPerSample missing or out of range)")));
     }
+    if info.samples_per_pixel != 1 {
+        return Err(RawError::Unsupported(format!("PEF with {} samples per pixel", info.samples_per_pixel)));
+    }
+    let cfa = cfa_layout(&tiff, ifd0)?;
     let make = ifd0.string(t::MAKE).unwrap_or_default();
     let mn =
         tiff.exif().and_then(|e| e.get(t::MAKER_NOTE)).and_then(|e| makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &make));
@@ -299,20 +348,14 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     };
     let RawData::U16(ref samples) = data else { return Err(RawError::Unsupported("float PEF".into())) };
 
-    let white = white_from_data(samples, bits);
     let black_point = mn.as_ref().and_then(|m| m.ifd.f64s(BLACK_POINT)).filter(|v| v.len() == 4);
     let active = match tagged {
         Some(r) => r,
-        None => dark_trimmed(samples, w, hgt, black_point.as_deref().map(|v| v.iter().sum::<f64>() / 4.0), white),
+        // the trim needs a white level before the image area is known: taken from the whole stored array
+        None => dark_trimmed(samples, w, hgt, black_point.as_deref().map(|v| v.iter().sum::<f64>() / 4.0), white_from_data(samples, bits)),
     };
-    let cfa = match (ifd0.u64s(t::CFA_REPEAT_PATTERN_DIM).as_deref(), ifd0.bytes(t::CFA_PATTERN_EP)) {
-        (Some([2, 2]), Some(p)) if p.len() == 4 && p.iter().all(|&c| c <= 2) => Cfa { width: 2, height: 2, pattern: p.to_vec() },
-        // Every body states its layout in the Exif `CFAPattern`, read from the first sample of the stored array, not
-        // of the image area: the *ist D (origin 19, 11) and the 645D (80, 59) only fit unshifted. The 12-bit 10 MP
-        // bodies and everything from the K-3 on say RGGB; the K-7 / K-5 / 645D generation says BGGR. Files without the
-        // tag keep BGGR.
-        _ => cfa_from_exif(&tiff).unwrap_or_else(|| Cfa::bayer_static("BGGR")),
-    };
+    // the level that becomes 1.0 comes from the image area alone: the borders can hold their own saturated lines
+    let white = white_from_data(&active_rows(samples, w, active), bits);
     let black = match black_point.as_deref() {
         Some(v @ [_, _, _, _]) => {
             // RGGB-ordered levels → per CFA position at the active area origin
@@ -320,7 +363,10 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
             let values = a.pattern.iter().map(|&c| [v[0], (v[1] + v[2]) / 2.0, v[3]][c as usize] as f32).collect();
             BlackLevel { repeat_rows: 2, repeat_cols: 2, values, ..Default::default() }
         }
-        _ if active.x >= 4 => black_from_columns(samples, w, 0..active.x.saturating_sub(2), 0..hgt, active),
+        _ if active.x >= 4 => {
+            let rows = active.y..active.y.saturating_add(active.height);
+            black_from_columns(samples, w, black_columns(samples, w, active, bits), rows, active)
+        }
         _ => BlackLevel::uniform(0.0),
     };
     let wb = mn.as_ref().and_then(|m| m.ifd.f64s(WB_LEVELS)).filter(|v| v.len() == 4 && v.iter().all(|x| *x > 0.0)).map(|v| {
@@ -521,6 +567,266 @@ mod tests {
         f.extend_from_slice(&0u32.to_be_bytes()); // no next IFD
         f.extend_from_slice(payload);
         f
+    }
+
+    /// Rewrite the IFD0 entry `tag` of a big-endian TIFF as a SHORT `value` under the tag `new_tag`.
+    fn patch_ifd0(mut f: Vec<u8>, tag: u16, new_tag: u16, value: u16) -> Vec<u8> {
+        let ifd = u32::from_be_bytes(f[4..8].try_into().unwrap()) as usize;
+        let n = u16::from_be_bytes([f[ifd], f[ifd + 1]]) as usize;
+        let at = (0..n).map(|i| ifd + 2 + 12 * i).find(|&at| f[at..at + 2] == tag.to_be_bytes()).expect("the tag");
+        f[at..at + 2].copy_from_slice(&new_tag.to_be_bytes());
+        f[at + 2..at + 8].copy_from_slice(&[0, 3, 0, 0, 0, 1]);
+        f[at + 8..at + 10].copy_from_slice(&value.to_be_bytes());
+        f
+    }
+
+    /// `w × h` uncompressed 14-bit PEF (16-bit words `px(x, y)`) with an `AOC` maker note of the SHORT entries `note`;
+    /// `tags` adds to (IFD0, Exif IFD).
+    fn pef_with_note(
+        w: usize,
+        h: usize,
+        note: &[(u16, &[u16])],
+        px: impl Fn(usize, usize) -> u16,
+        tags: impl Fn(&mut lcc_tiff::IfdBuilder, &mut lcc_tiff::IfdBuilder),
+    ) -> Vec<u8> {
+        use lcc_tiff::{IfdBuilder, ImageData, TiffWriter, Value};
+        let strip: Vec<u8> = (0..w * h).flat_map(|i| px(i % w, i / w).to_be_bytes()).collect();
+        let build = |note_at: u64| {
+            let mut ifd = IfdBuilder::new();
+            ifd.set(0x0100, Value::Long(vec![w as u32]));
+            ifd.set(0x0101, Value::Long(vec![h as u32]));
+            ifd.set(0x0102, Value::Short(vec![14]));
+            ifd.set(0x0103, Value::Short(vec![1]));
+            ifd.set(0x0106, Value::Short(vec![32803]));
+            ifd.set(0x010f, Value::Ascii("PENTAX Corporation".into()));
+            ifd.set_image(ImageData::Strips { rows_per_strip: h as u32, strips: vec![strip.clone()] });
+            // "AOC\0MM", the entry count, the entries, next-IFD 0, then the values longer than four bytes
+            let mut bytes = b"AOC\0MM".to_vec();
+            bytes.extend_from_slice(&(note.len() as u16).to_be_bytes());
+            let after = note_at + 6 + 2 + 12 * note.len() as u64 + 4;
+            let mut long = Vec::new();
+            for &(tag, values) in note {
+                bytes.extend_from_slice(&tag.to_be_bytes());
+                bytes.extend_from_slice(&3u16.to_be_bytes());
+                bytes.extend_from_slice(&(values.len() as u32).to_be_bytes());
+                let mut v: Vec<u8> = values.iter().flat_map(|v| v.to_be_bytes()).collect();
+                if v.len() <= 4 {
+                    v.resize(4, 0);
+                    bytes.extend_from_slice(&v);
+                } else {
+                    bytes.extend_from_slice(&((after + long.len() as u64) as u32).to_be_bytes());
+                    long.extend(v);
+                }
+            }
+            bytes.extend_from_slice(&0u32.to_be_bytes());
+            bytes.extend(long);
+            let mut exif = IfdBuilder::new();
+            exif.set(0x927c, Value::Undefined(bytes));
+            tags(&mut ifd, &mut exif);
+            ifd.set_child(0x8769, exif);
+            TiffWriter::new(ByteOrder::Big, false).write(&[ifd]).unwrap()
+        };
+        let at = Tiff::parse(&build(0)).unwrap().exif().unwrap().get(0x927c).unwrap().offset;
+        build(at)
+    }
+
+    /// An Exif `CFAPattern` for a 2×2 cell of the colours `p`.
+    fn exif_cfa(p: [u8; 4]) -> lcc_tiff::Value {
+        lcc_tiff::Value::Undefined([&[0, 2, 0, 2][..], &p[..]].concat())
+    }
+
+    /// BlackPoint is R, G, G, B; the levels are laid out by the colour at each position of the image area, which
+    /// starts at an odd origin here. All four stored values differ.
+    #[test]
+    fn black_point_levels_follow_the_colours_at_the_image_area_origin() {
+        for (origin, want) in [([3u16, 1], [400.0, 210.0, 210.0, 100.0]), ([1, 0], [210.0, 100.0, 400.0, 210.0])] {
+            let note: [(u16, &[u16]); 3] = [(CROP_ORIGIN, &origin), (CROP_SIZE, &[4, 6]), (BLACK_POINT, &[100, 200, 220, 400])];
+            let cfa = |_: &mut lcc_tiff::IfdBuilder, exif: &mut lcc_tiff::IfdBuilder| {
+                exif.set(EXIF_CFA_PATTERN, exif_cfa([0, 1, 1, 2]));
+            };
+            let file = pef_with_note(8, 8, &note, |_, _| 1000, cfa);
+            let img = decode(&file, Mode::Full).unwrap();
+            assert_eq!((img.black.repeat_rows, img.black.repeat_cols), (2, 2));
+            assert_eq!(img.black.values, want, "origin {origin:?}");
+        }
+    }
+
+    /// Maker note `0x0201` is R, G, G, B levels; multipliers are over the mean green.
+    #[test]
+    fn white_balance_levels_give_red_and_blue_over_green() {
+        let wb = |levels: &[u16]| {
+            let file = pef_with_note(8, 8, &[(WB_LEVELS, levels)], |_, _| 1000, |_, _| {});
+            decode(&file, Mode::Full).unwrap().wb_multipliers
+        };
+        assert_eq!(wb(&[512, 250, 262, 384]), Some([2.0, 1.0, 1.5]));
+        for i in 0..4 {
+            let mut levels = [256u16; 4];
+            levels[i] = 0;
+            assert_eq!(wb(&levels), None, "level {i} zero");
+        }
+        assert_eq!(wb(&[512, 256, 384]), None, "three levels");
+    }
+
+    /// Area tags that reach past the stored array are not used; the decode falls back to the samples.
+    #[test]
+    fn area_tags_past_the_stored_array_are_ignored() {
+        let area = |size: [u16; 2]| {
+            let note: [(u16, &[u16]); 2] = [(CROP_ORIGIN, &[3, 1]), (CROP_SIZE, &size)];
+            let file = pef_with_note(8, 8, &note, |_, _| 1000, |_, _| {});
+            decode(&file, Mode::Full).map(|i| i.active_area)
+        };
+        assert_eq!(area([4, 6]), Ok(Rect::new(3, 1, 4, 6)));
+        assert_eq!(area([5, 7]), Ok(Rect::new(3, 1, 5, 7)), "reaching the last column and row");
+        for size in [[6, 7], [5, 8], [u16::MAX, u16::MAX], [0, 6], [4, 0]] {
+            assert_eq!(area(size), Ok(Rect::new(0, 0, 8, 8)), "{size:?}");
+        }
+    }
+
+    /// Without a BlackPoint a border line is dark below 5 % of the interior's level (here 4000, so 200).
+    #[test]
+    fn without_a_black_point_a_border_is_dark_below_five_percent_of_the_interior() {
+        let (w, h) = (256usize, 256usize);
+        for (border, left) in [(190u16, 8usize), (199, 8), (200, 0), (210, 0), (1000, 0)] {
+            let d: Vec<u16> = (0..w * h).map(|i| if i % w < 8 { border } else { 4000 }).collect();
+            assert_eq!(dark_trimmed(&d, w, h, None, 16383.0), Rect::new(left, 0, w - left, h), "border {border}");
+        }
+    }
+
+    /// The white level comes from the image area: a picture that clips below the saturated border lines maps its own
+    /// clip level to 1.0.
+    #[test]
+    fn saturated_border_columns_do_not_set_the_white_level() {
+        let (w, h) = (400, 288);
+        let file = pef_with_black_point(w, h, 64, |x, y| {
+            if x >= w - 12 {
+                16316
+            } else if x >= w - 58 {
+                64
+            } else if x < 100 && y < 100 {
+                15000
+            } else {
+                2064 + ((x * 7 + y * 13) % 64) as u16
+            }
+        });
+        let img = decode(&file, Mode::Full).unwrap();
+        assert_eq!(img.active_area, Rect::new(0, 0, w - 58, h));
+        assert_eq!(img.white, vec![(15000 - 15000 / 256) as f32]);
+    }
+
+    /// Without a BlackPoint the black level comes from the masked columns over the image rows only: not the empty
+    /// lines above and below, the saturated or empty columns outside them, or the two columns next to the picture.
+    #[test]
+    fn black_from_the_masked_columns_skips_empty_and_saturated_lines() {
+        let black = |left: u16, origin: u16, outer: u16| {
+            let note: [(u16, &[u16]); 2] = [(CROP_ORIGIN, &[origin, 16]), (CROP_SIZE, &[40, 32])];
+            let file = pef_with_note(
+                64,
+                64,
+                &note,
+                |x, y| {
+                    if !(16..48).contains(&y) {
+                        0
+                    } else if x < 4 {
+                        outer
+                    } else if x < 6 {
+                        0
+                    } else if x + 2 < usize::from(origin) {
+                        left
+                    } else {
+                        9000
+                    }
+                },
+                |_, _| {},
+            );
+            decode(&file, Mode::Full).unwrap().black
+        };
+        assert_eq!(black(256, 24, 16316).values, vec![256.0; 4]);
+        // saturated is 98 % of full scale, 16055.34 of 16383: one below is still read, from the leftmost column
+        assert_eq!(black(256, 24, 16056).values, vec![256.0; 4]);
+        assert_eq!(black(256, 24, 16055).values, vec![16055.0; 4]);
+        // nothing left of the picture but saturated and empty columns
+        assert_eq!(black(256, 8, 16316), BlackLevel::uniform(0.0));
+        // no room for masked columns at all
+        assert_eq!(black(256, 3, 256), BlackLevel::uniform(0.0));
+    }
+
+    /// Only one Bayer plane of 8 to 16 bits is decoded, whatever the compression.
+    #[test]
+    fn other_depths_and_sample_counts_are_unsupported() {
+        let unsupported = |f: &[u8], what: &str| {
+            for mode in [Mode::Header, Mode::Full] {
+                assert!(matches!(&decode(f, mode), Err(RawError::Unsupported(m)) if m.contains(what)), "{what} {mode:?}: {:?}", decode(f, mode));
+            }
+        };
+        for compression in [1u16, 32773, 65535] {
+            let good = pef_with_pattern(compression, [0, 1, 1, 2]);
+            // no BitsPerSample at all, then values outside the range
+            unsupported(&patch_ifd0(good.clone(), 0x0102, 0xfffe, 12), "1-bit");
+            for bits in [0u16, 7, 17] {
+                unsupported(&patch_ifd0(good.clone(), 0x0102, 0x0102, bits), "-bit");
+            }
+        }
+        let plain = pef_with_pattern(1, [0, 1, 1, 2]);
+        for bits in [8u16, 16] {
+            assert!(decode(&patch_ifd0(plain.clone(), 0x0102, 0x0102, bits), Mode::Header).is_ok(), "{bits}");
+        }
+        let three = patch_ifd0(tiny_pef(4, 2, 1, 16, &[0; 16]), 0x0115, 0x0115, 3);
+        unsupported(&three, "3 samples per pixel");
+    }
+
+    /// The shared sample cap (a zero dimension is refused earlier, by the TIFF reader).
+    #[test]
+    fn a_picture_over_the_sample_cap_is_refused() {
+        assert_eq!(decode(&tiny_pef(40_000, 40_000, 1, 16, &[0; 16]), Mode::Header).unwrap_err(), RawError::Limit("image too large"));
+        assert!(decode(&tiny_pef(0, 2, 1, 16, &[0; 16]), Mode::Header).is_err());
+    }
+
+    #[test]
+    fn a_colour_filter_description_that_is_not_understood_is_refused() {
+        use lcc_tiff::{IfdBuilder, Value};
+        let cfa = |tags: &dyn Fn(&mut IfdBuilder, &mut IfdBuilder)| {
+            decode(&pef_with_note(8, 8, &[], |_, _| 1000, tags), Mode::Full).map(|i| i.cfa.unwrap().name())
+        };
+        let ep = |ifd: &mut IfdBuilder, dim: &[u16], p: &[u8]| {
+            ifd.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(dim.to_vec()));
+            ifd.set(t::CFA_PATTERN_EP, Value::Byte(p.to_vec()));
+        };
+        let refused = |r: Result<String>| matches!(r, Err(RawError::Unsupported(ref m)) if m.contains("colour-filter"));
+        // none of the tags: the assumed layout
+        assert_eq!(cfa(&|_, _| {}).unwrap(), "BGGR");
+        // IFD0's tags come first, and a readable Exif pattern serves when they are malformed
+        assert_eq!(cfa(&|i, e| (ep(i, &[2, 2], &[1, 0, 2, 1]), e.set(EXIF_CFA_PATTERN, exif_cfa([0, 1, 1, 2]))).0).unwrap(), "GRBG");
+        assert_eq!(cfa(&|i, e| (ep(i, &[2, 2], &[0, 1, 1, 3]), e.set(EXIF_CFA_PATTERN, exif_cfa([0, 1, 1, 2]))).0).unwrap(), "RGGB");
+        // present, and neither source gives a Bayer cell
+        let exif = |v: Value| {
+            cfa(&move |_, e| {
+                e.set(EXIF_CFA_PATTERN, v.clone());
+            })
+        };
+        assert!(refused(exif(exif_cfa([0, 1, 2, 1]))));
+        assert!(refused(exif(Value::Undefined(vec![0, 2, 0, 2, 0, 1]))));
+        assert!(refused(cfa(&|i, _| ep(i, &[2, 2], &[0, 1, 1, 3]))));
+        assert!(refused(cfa(&|i, _| ep(i, &[6, 6], &[0, 1, 1, 2]))));
+        let lone = |tag: u16, v: Value| {
+            cfa(&move |i, _| {
+                i.set(tag, v.clone());
+            })
+        };
+        assert!(refused(lone(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]))));
+        assert!(refused(lone(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]))));
+    }
+
+    /// Pins the current handling of category 16 (see [`diff`]): 16 additional bits are read.
+    #[test]
+    fn category_16_reads_sixteen_additional_bits() {
+        let mut codes = [(0u16, 0u8); 17];
+        codes[16] = (0, 1); // the code "0"
+        let h = Huffman::new(&codes).unwrap();
+        for (stream, want) in [([0x7fu8, 0xff, 0x80], 65535), ([0x00, 0x00, 0x00], -65535)] {
+            let mut bits = Bits::new(&stream);
+            assert_eq!(diff(&mut bits, &h), Some(want));
+            assert_eq!(bits.consumed_bits(), 17);
+        }
     }
 
     /// Two rows of four 12-bit samples packed MSB-first: 0x123 456 789 abc / def 012 345 678.
