@@ -22,7 +22,7 @@
 
 - **`cargo xtask ci --fast`**: `fmt`, `brand`, `docs`, `notes` (`docs/whats-new/README.md`), `i18n` (sorted fork catalogs), `windows` (`crates/ui-egui/windows.json`), `toasts` (`crates/ui-egui/toasts.json` errors ≠ plain toast), `clippy -D warnings` (incl. `heif`, denies `indexing_slicing` in `tiff`/`ui-egui`/`apps/*`, JSON via `json_ext::JsonExt::field`), `stamp` (`sdk/stamp` fmt + clippy on changes), `parity`, `layers`, `assets`, `deny`, `quarantine check`, `wasm` (single `cargo check`, per-crate fallback on failure), `android check` (arm64 in fast; arm64 + x86_64 in full, plus `clippy` on `lcc-android`).
 - **SIL**: `cargo xtask sil` (incl. `lcc-sync` proptests). Engine roundtrip (`crates/engine/tests/it/roundtrip.rs`) runs in `cargo test -p lcc-engine`.
-- **Local pre-push**: `cargo xtask ci --quick` (static checks + affected crates' clippy/tests). Affected test helper: `cargo xtask affected-tests --base origin/staging`. Post verified local full CI if runner offline: `tools/post-local-ci.sh`.
+- **Local pre-push**: `cargo xtask ci --quick` (static checks + affected crates' clippy/tests; compares with `origin/staging`, or `--base REF`). Affected test helper: `cargo xtask affected-tests`. Post verified local full CI if runner offline: `tools/post-local-ci.sh`.
 - **Deduplication & other triggers**: green full-gate Linux PR uploads `ci-tree-<tree>` (14d) so `main` push skips; `main` runs `cancel-in-progress`. Brand test (`cargo xtask brand test`) runs on `main`-targeted PRs; Windows ARM64 weekly/dispatch; Manual/Nix/Packaging on `main` push.
 
 ## Caches & test execution
