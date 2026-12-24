@@ -2647,9 +2647,8 @@ fn removing_stale_staging_killed_part_way_can_be_done_again() {
     }
 
     // part way through a folder: its files go one at a time, in whatever order; here each prefix of them has gone
-    let mut files: Vec<String> = tree(&staged).into_keys().collect();
-    files.retain(|f| f != "lineage.json");
-    assert!(files.len() > 5);
+    let files: Vec<String> = tree(&staged).into_keys().collect();
+    assert!(files.len() > 5 && files.iter().any(|f| f == "lineage.json"), "{files:?}");
     for gone in 1..=files.len() {
         let w = template.fresh_copy(&format!("rs-stale-kill-in-{gone}"));
         let folder = w.lib.join(staged.file_name().unwrap());
