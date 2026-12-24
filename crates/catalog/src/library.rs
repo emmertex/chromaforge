@@ -202,18 +202,12 @@ fn keep_before_upgrade(dir: &Path, stored: u32, point: Point) -> Result<PathBuf>
     crate::upgrade_backup::keep_copy(dir, stored, crate::journal::VERSION, &names_to_keep(dir).map_err(ioe)?, point)
 }
 
-/// What a backup of the library in `dir` takes with the user's `options`: the names ([`names_to_keep`] and the entries
-/// only a backup keeps) and which of them are folders taken whole.
-fn backup_names(dir: &Path, options: &crate::library_files::BackupOptions) -> std::io::Result<(Vec<String>, Vec<String>)> {
+/// What a backup of the library in `dir` takes with the user's `options`: the names of [`names_to_keep`] and the
+/// entries only a backup keeps.
+fn backup_names(dir: &Path, options: &crate::library_files::BackupOptions) -> std::io::Result<Vec<String>> {
     let mut names = names_to_keep(dir)?;
-    let mut trees = Vec::new();
-    for f in crate::library_files::backup_files(options).filter(|f| f.backups_only) {
-        if f.tree {
-            trees.push(f.name.to_string());
-        }
-    }
     names.extend(expand_names(dir, crate::library_files::backup_files(options).filter(|f| f.backups_only).map(|f| f.name))?);
-    Ok((names, trees))
+    Ok(names)
 }
 
 /// The bytes the files in the tree `folder` take, or `None` when there are too many to count at a glance (or it is
@@ -407,17 +401,34 @@ fn latest_backup_scanning(dir: &Path, scan_cap: usize) -> Option<PathBuf> {
     let root = settings.backup_root(dir);
     let id = settings.library_id.as_deref().filter(|id| !id.is_empty());
     let own_root = root == dir.join(BACKUPS_DIR);
-    list_capped(&root, scan_cap)?
+    let mut found: Vec<PathBuf> = list_capped(&root, scan_cap)
+        .unwrap_or_default()
         .into_iter()
         .filter(|p| match backup_folder(p, id, own_root) {
             Some(BackupFolder::Scheduled) => true,
             Some(BackupFolder::BeforeUpgrade) => own_root,
             None => false,
         })
+        .collect();
+    if !own_root {
+        found.extend(upgrade_copies(dir, id, scan_cap));
+    }
+    found
+        .into_iter()
         // the newest by the time in its name: a pre-upgrade copy (`before-v…`) sorts by its own time, not after every
         // scheduled backup, so months later the hint names last night's backup, not the copy from the upgrade
         // (issue #1588, entry 5)
         .max_by_key(|p| backup_time(p))
+}
+
+/// The copies kept before an upgrade of the library in `dir`: they are always in its own backup folder, wherever its
+/// backups go.
+fn upgrade_copies(dir: &Path, id: Option<&str>, scan_cap: usize) -> Vec<PathBuf> {
+    let own = dir.join(BACKUPS_DIR);
+    if !own.is_dir() {
+        return Vec::new();
+    }
+    list_capped(&own, scan_cap).unwrap_or_default().into_iter().filter(|p| backup_folder(p, id, true) == Some(BackupFolder::BeforeUpgrade)).collect()
 }
 
 /// What kind of copy a backup folder is.
@@ -452,18 +463,23 @@ pub struct BackupInfo {
 }
 
 /// The backups of the library in `dir` that a restore may take, newest first: the scheduled and manual backups of its backup
-/// folder and the copies kept before an upgrade (in the default backup folder). Nothing is read but each folder's manifest.
+/// folder and the copies kept before an upgrade (in the library's own backup folder, wherever the backups go). Nothing is
+/// read but each folder's manifest.
 pub fn list_backups(dir: &Path) -> Vec<BackupInfo> {
     let settings = CatalogSettings::load(dir);
     let root = settings.backup_root(dir);
     let id = settings.library_id.as_deref().filter(|id| !id.is_empty());
     let own_root = root == dir.join(BACKUPS_DIR);
-    let Some(listed) = list_capped(&root, MAX_BACKUP_SCAN) else { return Vec::new() };
+    let mut listed = list_capped(&root, MAX_BACKUP_SCAN).unwrap_or_default();
+    if !own_root {
+        listed.extend(upgrade_copies(dir, id, MAX_BACKUP_SCAN));
+    }
     let mut found: Vec<BackupInfo> = Vec::new();
     for path in listed {
         let kind = match backup_folder(&path, id, own_root) {
             Some(BackupFolder::Scheduled) => BackupKind::Scheduled,
-            Some(BackupFolder::BeforeUpgrade) if own_root => BackupKind::BeforeUpgrade,
+            // (only the library's own folder's: such a copy names no library, and a backup folder may be shared)
+            Some(BackupFolder::BeforeUpgrade) if path.parent() == Some(dir.join(BACKUPS_DIR).as_path()) => BackupKind::BeforeUpgrade,
             _ => continue,
         };
         let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
@@ -1103,7 +1119,7 @@ impl Journal {
         // (everything of the library: its catalog, settings, entry file and what the app keeps beside them, so a
         // restore brings back the presets, people and profiles too)
         let options = CatalogSettings::load(&dir).backup_options();
-        let (names, trees) = match backup_names(&dir, &options) {
+        let names = match backup_names(&dir, &options) {
             Ok(listed) => listed,
             Err(e) => {
                 let _ = std::fs::remove_dir(&staging);
@@ -1118,7 +1134,6 @@ impl Journal {
             staging,
             dest,
             files,
-            trees,
             reason,
             id,
             lineage,
@@ -1127,6 +1142,7 @@ impl Journal {
             mark,
             keep,
             left_out: Default::default(),
+            unflushed: Default::default(),
         })
     }
 
@@ -1145,7 +1161,8 @@ impl BackupJob {
         // otherwise leave neither). A folder that can't be flushed keeps them until the next backup. Pruning does not
         // wait for the settings below: a settings file that can't be saved must not make every attempt add a copy that
         // is never pruned.
-        match crate::safe_file::try_sync_dir(&job.root) {
+        let inside = job.unflushed.get().cloned().map_or(Ok(()), |why| Err(std::io::Error::other(why)));
+        match inside.and_then(|()| crate::safe_file::try_sync_dir(&job.root)) {
             Ok(()) if job.keep > 0 => prune_backups(&job.root, job.keep, &job.id, job.own_root),
             Ok(()) => {}
             Err(e) => log::warn!("catalog: the backup folder {} couldn't be flushed ({e}); older backups are kept for now", job.root.display()),
@@ -1240,7 +1257,6 @@ pub struct BackupJob {
     staging: PathBuf,
     dest: PathBuf,
     files: Vec<String>,
-    trees: Vec<String>,
     reason: Reason,
     id: String,
     lineage: Option<crate::lineage::Lineage>,
@@ -1250,6 +1266,8 @@ pub struct BackupJob {
     keep: usize,
     /// What [`BackupJob::run`] left out of the caches.
     left_out: std::sync::OnceLock<CachesLeftOut>,
+    /// Why [`BackupJob::run`] could not flush a folder of the copy.
+    unflushed: std::sync::OnceLock<String>,
 }
 
 impl BackupJob {
@@ -1283,11 +1301,12 @@ impl BackupJob {
     /// takes for a backup, and takes its own only by the rename at the end: a crash, a power loss or a cancel part-way
     /// leaves nothing that looks like the newest backup. A backup that fails or is cancelled is removed.
     pub fn run(&self, ctl: &CopyControl) -> std::result::Result<(), BackupStop> {
-        let made = crate::upgrade_backup::copy_synced_trees(&self.dir, &self.staging, &self.files, &self.trees, ctl)
+        let made = crate::upgrade_backup::copy_synced_trees(&self.dir, &self.staging, &self.files, ctl)
             .map_err(|e| {
                 if crate::upgrade_backup::is_cancelled(&e) { BackupStop::Cancelled } else { BackupStop::Failed(CatalogError::Io(e.to_string())) }
             })
-            .and_then(|left_out| {
+            .and_then(|not_copied| {
+                let left_out = not_copied.caches;
                 #[cfg(test)]
                 after_copy(&self.staging);
                 let mut copy = CatalogDb::open(&self.staging.join(DB_FILE)).map_err(BackupStop::Failed)?;
@@ -1311,6 +1330,10 @@ impl BackupJob {
                 )
                 .map_err(|e| if crate::upgrade_backup::is_cancelled(&e) { BackupStop::Cancelled } else { BackupStop::Failed(ioe(e)) })?;
                 manifest.caches_left_out = (left_out != Default::default()).then_some(left_out);
+                manifest.linked_left_out = not_copied.linked;
+                if let Some(why) = not_copied.unflushed {
+                    let _ = self.unflushed.set(why);
+                }
                 if let Some(left) = manifest.caches_left_out {
                     let _ = self.left_out.set(left);
                 }
@@ -1429,6 +1452,7 @@ fn prune_backups_scanning(root: &Path, keep: usize, id: &str, own_root: bool, sc
     let excess = dirs.len().saturating_sub(keep);
     let mut doomed: Vec<PathBuf> = dirs.drain(..excess).collect();
     spare_the_last_with_caches(&mut doomed, &mut dirs);
+    spare_the_last_with_linked(&mut doomed, &dirs);
     for d in doomed {
         if let Err(e) = std::fs::remove_dir_all(&d) {
             log::warn!("catalog: can't remove old backup {}: {e}", d.display());
@@ -1455,10 +1479,28 @@ fn spare_the_last_with_caches(doomed: &mut [PathBuf], kept: &mut [PathBuf]) {
     }
 }
 
+/// Where the newest backup lacks files of the user's because they are behind a link, and none of the others kept
+/// holds them, the newest of those to be deleted that does is not deleted: it may be the only copy there is.
+fn spare_the_last_with_linked(doomed: &mut Vec<PathBuf>, kept: &[PathBuf]) {
+    let manifest = |d: &Path| crate::manifest::read(d).ok().flatten();
+    let holds = |d: &Path, name: &str| {
+        manifest(d).is_some_and(|m| m.files.iter().any(|f| f.name == name || f.name.strip_prefix(name).is_some_and(|rest| rest.starts_with('/'))))
+    };
+    let Some(lacked) = kept.last().and_then(|newest| manifest(newest)).map(|m| m.linked_left_out) else { return };
+    for name in lacked {
+        if kept.iter().any(|d| holds(d, &name)) {
+            continue;
+        }
+        if let Some(at) = doomed.iter().rposition(|d| holds(d, &name)) {
+            doomed.remove(at);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library_files::{INTEROP_DIR, LIGHTROOM_INDEX, kept_state};
+    use crate::library_files::{GENFILL_DIR, INTEROP_DIR, LIGHTROOM_INDEX, kept_state};
     use crate::tests_v4::{Scratch, fill, older_store};
 
     fn open(dir: &Path) -> (Journal, Catalog, LoadReport) {
@@ -1727,7 +1769,65 @@ mod tests {
             std::os::unix::fs::symlink(&elsewhere, dir2.join(INTEROP_DIR)).unwrap();
             let made2 = j2.backup(&c2, &dir2.join(BACKUPS_DIR), 0).unwrap();
             assert!(!made2.join(INTEROP_DIR).exists(), "the link was not followed");
+            assert_eq!(crate::manifest::read(&made2).unwrap().unwrap().linked_left_out, [LIGHTROOM_INDEX], "and the backup says so");
         }
+    }
+
+    /// The fills moved elsewhere and linked back are not in a backup: it says so, and the last backup that holds them
+    /// is not pruned away.
+    #[cfg(unix)]
+    #[test]
+    fn linked_fills_are_said_to_be_left_out_and_their_last_backup_stays() {
+        for keep in [1usize, 2, 3] {
+            let (s, dir, mut j, c) = library(&format!("rsd-linked-fills-{keep}"));
+            write_fills(&dir);
+            let root = s.path().join("backups");
+            let whole = j.backup(&c, &root, 0).unwrap();
+            assert!(crate::manifest::read(&whole).unwrap().unwrap().linked_left_out.is_empty());
+            let elsewhere = s.path().join("elsewhere");
+            std::fs::rename(dir.join(GENFILL_DIR), &elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, dir.join(GENFILL_DIR)).unwrap();
+            let later: Vec<PathBuf> = (0..3).map(|_| j.backup(&c, &root, keep).unwrap()).collect();
+            let manifest = crate::manifest::read(later.last().unwrap()).unwrap().unwrap();
+            assert_eq!(manifest.linked_left_out, [GENFILL_DIR], "keep {keep}");
+            assert_eq!(manifest.caches_left_out, None, "the fills are no cache");
+            assert!(whole.join("genfill/7/ab12-0.lcpatch").is_file(), "keep {keep}: the only copy of the fills stays");
+            let kept = later.iter().filter(|b| b.exists()).count();
+            assert_eq!(kept, keep.min(3), "keep {keep}: the others are pruned as usual");
+        }
+    }
+
+    /// A linked folder with nothing of the backup's behind it leaves nothing out.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_without_the_file_is_not_said_to_be_left_out() {
+        let (s, dir, mut j, c) = library("rsd-linked-empty");
+        let elsewhere = s.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.join(INTEROP_DIR)).unwrap();
+        let made = j.backup(&c, &dir.join(BACKUPS_DIR), 0).unwrap();
+        assert!(crate::manifest::read(&made).unwrap().unwrap().linked_left_out.is_empty());
+    }
+
+    /// The copies kept before an upgrade are in the library's own folder wherever its backups go: both the chooser and
+    /// the hint still find them.
+    #[test]
+    fn an_upgrade_copy_is_found_when_the_backups_go_elsewhere() {
+        let (s, dir, _j, _c) = library("rsd-custom-root");
+        let names = names_to_keep(&dir).unwrap();
+        let kept = crate::upgrade_backup::keep_copy(&dir, 4, 5, &names, Point::default()).unwrap();
+        let mut settings = CatalogSettings::load(&dir);
+        settings.backup_dir = Some(s.path().join("elsewhere"));
+        settings.save(&dir).unwrap();
+        let listed = list_backups(&dir);
+        assert_eq!(listed.iter().map(|b| (b.path.clone(), b.kind)).collect::<Vec<_>>(), [(kept.clone(), BackupKind::BeforeUpgrade)]);
+        assert_eq!(latest_backup(&dir), Some(kept.clone()));
+        // one in a shared backup folder names no library, so it is not taken for this one's
+        let shared = s.path().join("elsewhere").join(kept.file_name().unwrap());
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join(DB_FILE), b"another library's").unwrap();
+        assert_eq!(list_backups(&dir).len(), 1);
+        assert_eq!(latest_backup(&dir), Some(kept));
     }
 
     fn write_fills(dir: &Path) {

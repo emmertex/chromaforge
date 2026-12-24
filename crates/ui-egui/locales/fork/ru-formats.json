@@ -201,6 +201,7 @@
   "Not carried over from “{}” (configure manually): {}": "Не перенесено из «{}» (настройте вручную): {}",
   "Not emailed: {why}. The photos are in {dir}": "Не отправлено по почте: {why}. Фото находятся в {dir}",
   "Not in a collection on {device}": "Вне коллекций на {device}",
+  "Not in the backup, because a link leads elsewhere: {names}": "Нет в резервной копии, так как ссылка ведёт в другое место: {names}",
   "Not updated automatically: {reason}": "Не обновляется автоматически: {reason}",
   "Not {}": "Не {}",
   "Not {}: keep this face unknown": "Не {}: лицо останется без имени",

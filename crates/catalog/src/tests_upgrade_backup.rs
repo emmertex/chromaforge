@@ -344,17 +344,21 @@ fn a_named_tree_is_copied_whole_and_a_plain_folder_one_level() {
     for d in [&from, &to, &to_flat] {
         std::fs::create_dir_all(d).unwrap();
     }
-    std::fs::create_dir_all(from.join("fills").join("7").join("edge")).unwrap();
-    std::fs::write(from.join("fills").join("top.json"), b"top").unwrap();
-    std::fs::write(from.join("fills").join("7").join("a-0.lcpatch"), vec![9u8; 5000]).unwrap();
-    std::fs::write(from.join("fills").join("7").join("edge").join("b-0.lcpatch"), b"edge").unwrap();
-    let names = ["fills".to_string()];
-    crate::upgrade_backup::copy_synced_trees(&from, &to, &names, &names, &CopyControl::NONE).unwrap();
-    assert_eq!(std::fs::read(to.join("fills/7/a-0.lcpatch")).unwrap(), vec![9u8; 5000]);
-    assert_eq!(std::fs::read(to.join("fills/7/edge/b-0.lcpatch")).unwrap(), b"edge");
-    assert_eq!(std::fs::read(to.join("fills/top.json")).unwrap(), b"top");
-    crate::upgrade_backup::copy_synced(&from, &to_flat, &names).unwrap();
-    assert!(to_flat.join("fills/top.json").is_file() && !to_flat.join("fills/7").exists(), "one level, as before");
+    std::fs::create_dir_all(from.join("genfill").join("7").join("edge")).unwrap();
+    std::fs::write(from.join("genfill").join("top.json"), b"top").unwrap();
+    std::fs::write(from.join("genfill").join("7").join("a-0.lcpatch"), vec![9u8; 5000]).unwrap();
+    std::fs::write(from.join("genfill").join("7").join("edge").join("b-0.lcpatch"), b"edge").unwrap();
+    let names = ["genfill".to_string()];
+    crate::upgrade_backup::copy_synced_trees(&from, &to, &names, &CopyControl::NONE).unwrap();
+    assert_eq!(std::fs::read(to.join("genfill/7/a-0.lcpatch")).unwrap(), vec![9u8; 5000]);
+    assert_eq!(std::fs::read(to.join("genfill/7/edge/b-0.lcpatch")).unwrap(), b"edge");
+    assert_eq!(std::fs::read(to.join("genfill/top.json")).unwrap(), b"top");
+    // (a name the table does not call a tree is copied one level deep)
+    std::fs::create_dir_all(from.join("Profiles").join("sub")).unwrap();
+    std::fs::write(from.join("Profiles").join("top.lcp"), b"top").unwrap();
+    std::fs::write(from.join("Profiles").join("sub").join("under.lcp"), b"under").unwrap();
+    crate::upgrade_backup::copy_synced(&from, &to_flat, &["Profiles".to_string()]).unwrap();
+    assert!(to_flat.join("Profiles/top.lcp").is_file() && !to_flat.join("Profiles/sub").exists(), "one level");
 }
 
 /// A name that is a tree but is a link, not a folder of the library, is not followed.
@@ -367,8 +371,9 @@ fn a_tree_that_is_a_link_is_not_followed() {
         std::fs::create_dir_all(d).unwrap();
     }
     std::fs::write(elsewhere.join("x"), b"not the library's").unwrap();
-    std::os::unix::fs::symlink(&elsewhere, from.join("fills")).unwrap();
-    let names = ["fills".to_string()];
-    crate::upgrade_backup::copy_synced_trees(&from, &to, &names, &names, &CopyControl::NONE).unwrap();
-    assert!(!to.join("fills").exists(), "the link was not followed");
+    std::os::unix::fs::symlink(&elsewhere, from.join("genfill")).unwrap();
+    let names = ["genfill".to_string()];
+    let left = crate::upgrade_backup::copy_synced_trees(&from, &to, &names, &CopyControl::NONE).unwrap();
+    assert!(!to.join("genfill").exists(), "the link was not followed");
+    assert_eq!(left.linked, ["genfill"]);
 }

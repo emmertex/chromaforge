@@ -87,6 +87,10 @@ pub struct Manifest {
     /// The caches this backup does not hold although the library had them; `None` when it holds them all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caches_left_out: Option<CachesLeftOut>,
+    /// Names of the user's own files that the library has behind a link to somewhere else, so this backup does not
+    /// hold them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_left_out: Vec<String>,
 }
 
 /// What a backup left out of the caches it takes when it can ([`crate::library_files::LibraryFile::remade`]). The
@@ -126,6 +130,7 @@ impl Manifest {
             lineage,
             files: entries_of(folder, ctl)?,
             caches_left_out: None,
+            linked_left_out: Vec::new(),
         })
     }
 }
