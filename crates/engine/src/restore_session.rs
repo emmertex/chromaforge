@@ -35,7 +35,28 @@ pub struct RestoreDone {
 /// Carry on a restore of the library in `dir` that stopped (its record is in the folder): the library must not be open.
 pub fn finish_restore(dir: &std::path::Path) -> Result<lcc_catalog::restore_apply::Outcome> {
     let lock = LibraryLock::acquire(dir, &crate::library::program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?;
-    lcc_catalog::restore_apply::finish(dir, &lock).map_err(restore_error)
+    let done = lcc_catalog::restore_apply::finish(dir, &lock).map_err(restore_error)?;
+    // (not for one that was done already: photos may have been imported since, with values of their own)
+    if !done.already {
+        let next = lcc_catalog::restore_apply::standing_of(dir).next_photo;
+        let library = lcc_catalog::library::CatalogSettings::load(dir).library_id;
+        if let (Some(next), Some(library)) = (next, library)
+            && let Some(note) = set_aside_plugin_values(dir, &done.stamp, &library, next)
+        {
+            log::warn!("restore: {note}");
+        }
+    }
+    Ok(done)
+}
+
+/// The plug-in values of the photo numbers from `next` on, which the restored catalog will give out again, move aside.
+/// Not when the restore changed which catalog this is (another catalog's backup): its values are kept under its own id.
+fn set_aside_plugin_values(dir: &std::path::Path, stamp: &str, library: &str, next: u64) -> Option<String> {
+    let before = lcc_catalog::library::CatalogSettings::load(&lcc_catalog::restore_journal::aside_dir(dir, stamp)).library_id;
+    if before.is_some_and(|id| id != library) {
+        return None;
+    }
+    crate::cmd::plugins::set_aside_values(library, next, stamp)
 }
 
 /// Put back the library in `dir` the way it was before a restore that stopped: the library must not be open.
@@ -243,7 +264,7 @@ impl Session {
             Ok(mut done) => match self.reopen_after_restore(lock) {
                 Ok(_) => {
                     self.record_restored(&dir, &done.stamp);
-                    done.notes.extend(self.set_aside_plugin_values(&dir, &done.stamp));
+                    done.notes.extend(set_aside_plugin_values(&dir, &done.stamp, &self.plugin_library, self.catalog.next_photo_id()));
                     RestoreEvent::Done(done)
                 }
                 Err(e) => RestoreEvent::Stopped {
@@ -436,7 +457,7 @@ impl Session {
             EngineError::Other(format!("The library was restored, but it can't be opened: {e}. The restore can be undone from the folder's record."))
         })?;
         self.record_restored(&dir, &applied.stamp);
-        notes.extend(self.set_aside_plugin_values(&dir, &applied.stamp));
+        notes.extend(set_aside_plugin_values(&dir, &applied.stamp, &self.plugin_library, self.catalog.next_photo_id()));
         Ok(RestoreDone {
             stamp: applied.stamp,
             targets: applied.targets,
@@ -447,16 +468,6 @@ impl Session {
             notes,
             undoable,
         })
-    }
-
-    /// The plug-in values of photo numbers the restored catalog will give out again move aside. Not when the restore
-    /// changed which catalog this is (another catalog's backup): its values are kept under its own id.
-    fn set_aside_plugin_values(&self, dir: &std::path::Path, stamp: &str) -> Option<String> {
-        let before = lcc_catalog::library::CatalogSettings::load(&lcc_catalog::restore_journal::aside_dir(dir, stamp)).library_id;
-        if before.is_some_and(|id| id != self.plugin_library) {
-            return None;
-        }
-        crate::cmd::plugins::set_aside_values(&self.plugin_library, self.catalog.next_photo_id(), stamp)
     }
 
     /// Say in the restore's record where the library stands now that it has been opened.

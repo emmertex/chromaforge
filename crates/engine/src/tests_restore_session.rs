@@ -279,7 +279,7 @@ fn a_backup_holds_the_face_embeddings_and_search_index_not_yet_saved() {
 /// remembered objects it shows are the restored ones, and the focus scan's record is not written again.
 #[test]
 fn nothing_read_before_a_restore_is_written_over_what_it_restored() {
-    let (_src, lib, mut s, made, _) = a_backup_and_one_more_photo("rsess-stale");
+    let (src, lib, mut s, made, _) = a_backup_and_one_more_photo("rsess-stale");
     let none = |s: &mut Session| {
         assert!(!s.people_store().roles.iter().any(|r| r.role == "Made since"));
         assert!(s.concept_store().get("made since").is_none());
@@ -288,7 +288,13 @@ fn nothing_read_before_a_restore_is_written_over_what_it_restored() {
     s.with_people(|p| p.set_role("Made since", "Jamie", crate::people_store::Scope::Album(1))).unwrap().unwrap();
     s.store_concept_example("made since", PhotoId(1), json!({})).unwrap();
     crate::focus_scan::record_for_test(&mut s, &[4242]);
+    // (device sync holds a replica of the catalog being replaced: kept, its next pass would send the differences on)
+    s.device_sync.store_path = Some(src.join("device.json"));
+    s.execute("sync.rename", &json!({"name": "Here"})).unwrap();
+    crate::device_sync::ensure_lib(&mut s);
+    assert!(s.device_sync.lib.is_some());
     s.restore_library(&made, &CopyControl::NONE).unwrap();
+    assert!(s.device_sync.lib.is_none(), "read again from the restored folder at the next use");
     none(&mut s);
     // (the next use of the scan reads the restored folder's record)
     crate::focus_scan::record_for_test(&mut s, &[]);
@@ -322,4 +328,51 @@ fn plug_in_values_of_discarded_photos_are_set_aside_and_an_undo_brings_them_back
     assert_eq!(restored.unwrap(), json!({"1": {"job": "kept"}}), "the discarded photo's number is free");
     undone.unwrap();
     assert_eq!(stored()[newest.to_string()]["job"], "discarded");
+}
+
+/// A restore that was finished after it stopped sets the values aside the same; one that was done already leaves those of
+/// photos imported since alone.
+#[test]
+fn finishing_a_stopped_restore_sets_the_plug_in_values_aside_once() {
+    let _held = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (src, lib, mut s, made, _) = a_backup_and_one_more_photo("rsess-plugin-finish");
+    let newest = s.catalog.photos().map(|p| p.id.0).max().unwrap();
+    let library = s.plugin_library().to_string();
+    let plugins = src.join("plug-ins");
+    std::fs::create_dir_all(plugins.join("data")).unwrap();
+    let data = plugins.join("data/com.example.p.json");
+    let values = json!({"format": 2, "libraries": {&library: {"1": {"job": "kept"}, newest.to_string(): {"job": "discarded"}}}});
+    std::fs::write(&data, values.to_string()).unwrap();
+    let stored = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&data).unwrap()).unwrap()["libraries"][&library].clone();
+    let lock = s.close_for_restore().unwrap();
+    let plan = plan_and_stage(&lib, &made, lock, &CopyControl::NONE).unwrap();
+    let j = rj::RestoreJournal {
+        format: rj::FORMAT,
+        stamp: plan.stamp().to_string(),
+        backup: made.display().to_string(),
+        direction: rj::Direction::Forward,
+        targets: plan.targets().to_vec(),
+        installing: false,
+        restored: Some(plan.restored()),
+    };
+    let mut plan = plan;
+    let lock = plan.take_lock();
+    std::mem::forget(plan);
+    rj::write(&lib, &j).unwrap();
+    // (as after a crash: nothing holds the library)
+    drop(lock);
+    drop(s);
+    let before = crate::cmd::plugins::swap_manager_for_test(Some(lcc_plugins::Manager::open(&plugins).unwrap()));
+    let finished = crate::restore_session::finish_restore(&lib);
+    let after_finish = stored();
+    // (a photo imported since, with a value of its own)
+    std::fs::write(&data, json!({"format": 2, "libraries": {&library: {newest.to_string(): {"job": "new photo"}}}}).to_string()).unwrap();
+    crate::cmd::plugins::swap_manager_for_test(Some(lcc_plugins::Manager::open(&plugins).unwrap()));
+    let again = crate::restore_session::finish_restore(&lib);
+    let after_again = stored();
+    crate::cmd::plugins::swap_manager_for_test(before);
+    assert!(!finished.unwrap().already);
+    assert_eq!(after_finish, json!({"1": {"job": "kept"}}));
+    assert!(again.unwrap().already);
+    assert_eq!(after_again[newest.to_string()]["job"], "new photo");
 }

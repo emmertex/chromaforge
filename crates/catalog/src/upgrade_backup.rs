@@ -1113,6 +1113,25 @@ mod cache_copy_tests {
         }
     }
 
+    /// Both limits of a tree taken whole, at their edges: one more level or entry is an error, never a shorter list.
+    #[test]
+    fn a_tree_is_listed_up_to_its_depth_and_entry_limits_and_not_past() {
+        let dir = lcc_testkit::TempDir::new("lcc-tree-limits");
+        let root = dir.join("tree");
+        let mut deep = root.clone();
+        for level in 0..MAX_TREE_DEPTH {
+            deep.push(format!("l{level}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("f"), b"x").unwrap();
+        // (the folders and the one file)
+        let entries = MAX_TREE_DEPTH + 1;
+        assert_eq!(files_in_tree(&root, entries).unwrap().len(), 1, "exactly at both");
+        assert!(files_in_tree(&root, entries - 1).is_err());
+        std::fs::create_dir(deep.join("one-more")).unwrap();
+        assert!(files_in_tree(&root, usize::MAX).is_err());
+    }
+
     #[test]
     fn a_cache_folder_that_cannot_be_listed_is_left_out_and_leaves_no_empty_folder() {
         let (_s, dir, to) = library("too-deep");
