@@ -1039,6 +1039,25 @@ pub fn standing_of(dir: &Path) -> Restored {
     })
 }
 
+/// The first photo number the catalog in `dir` has not given out, as a load of it counts: the head record [`standing_of`]
+/// reads can be stale. The whole catalog is read, with its log, and nothing is written. Where it can't be loaded, the
+/// head record's answer.
+pub fn next_photo_of(dir: &Path) -> Option<u64> {
+    let store = dir.join(crate::library_files::DB_FILE);
+    let load = || -> Result<u64, String> {
+        let mut db = crate::db::CatalogDb::open(&store).map_err(|e| e.to_string())?;
+        let log = crate::restore::staged_log(&store).map_err(|e| e.to_string())?.unwrap_or_default();
+        Ok(db.load_with_log(&log).map_err(|e| e.to_string())?.0.next_photo_id())
+    };
+    match load() {
+        Ok(next) => Some(next),
+        Err(why) => {
+            log::warn!("restore: the catalog in {} can't be loaded: {why}", dir.display());
+            standing_of(dir).next_photo
+        }
+    }
+}
+
 /// A restore that has not finished, as the guard at the open reports it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pending {

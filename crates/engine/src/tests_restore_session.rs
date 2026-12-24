@@ -380,7 +380,8 @@ fn finishing_a_stopped_restore_sets_the_plug_in_values_aside_once() {
 /// A library with a value of a plug-in on a photo the backup has and one on a photo made since: (folders, session,
 /// backup, the newest photo's number, the plug-ins folder, what is stored for the library).
 struct PluginValues {
-    src: lcc_testkit::TempDir,
+    /// Holds the folder the backup and the plug-ins are in.
+    _src: lcc_testkit::TempDir,
     lib: lcc_testkit::TempDir,
     s: Session,
     made: PathBuf,
@@ -398,7 +399,7 @@ impl PluginValues {
         std::fs::create_dir_all(plugins.join("data")).unwrap();
         let values = json!({"format": 2, "libraries": {&library: {"1": {"job": "kept"}, newest.to_string(): {"job": "discarded"}}}});
         std::fs::write(plugins.join("data/com.example.p.json"), values.to_string()).unwrap();
-        Self { src, lib, s, made, newest, library, plugins }
+        Self { _src: src, lib, s, made, newest, library, plugins }
     }
 
     fn manager(&self) -> Option<lcc_plugins::Manager> {
@@ -411,47 +412,101 @@ impl PluginValues {
     }
 }
 
-/// A restore that was committed and whose process stopped before the values moved: the next open moves them. Once a
-/// number has been given out since the restore, an open moves nothing: not that photo's values, and not those kept
-/// under this library for numbers it has not reached (a copy of the folder, further on, shares the store).
+/// Opening a library moves no plug-in values, after a restore as at any time: a copy of the folder, further on, has the
+/// same id and shares the store, so what is stored for numbers this folder has not reached may be the copy's.
 #[test]
-fn values_a_stopped_restore_left_are_set_aside_at_the_next_open() {
+fn opening_a_restored_library_moves_no_plug_in_values() {
     let _held = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let PluginValues { src, lib, mut s, made, newest, library, plugins } = PluginValues::new("rsess-plugin-open");
-    let v = |plugins: &Path| {
-        let data = std::fs::read(plugins.join("data/com.example.p.json")).unwrap();
-        serde_json::from_slice::<serde_json::Value>(&data).unwrap()["libraries"][&library].clone()
-    };
-    // committed with nothing of the engine's after it, and the process gone
-    let lock = s.close_for_restore().unwrap();
-    let applied = apply(plan_and_stage(&lib, &made, lock, &CopyControl::NONE).unwrap()).unwrap();
-    drop(applied);
-    drop(s);
-    let before = crate::cmd::plugins::swap_manager_for_test(Some(lcc_plugins::Manager::open(&plugins).unwrap()));
+    let mut p = PluginValues::new("rsess-plugin-open");
+    let before = crate::cmd::plugins::swap_manager_for_test(p.manager());
+    let restored = p.s.restore_library(&p.made, &CopyControl::NONE).map(|_| ());
+    p.s.close_library().unwrap();
+    p.s = Session::new();
+    let further = (p.newest + 5).to_string();
+    let file = p.plugins.join("data/com.example.p.json");
+    let mut values: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    values["libraries"][&p.library][p.newest.to_string()] = json!({"job": "the copy's"});
+    values["libraries"][&p.library][&further] = json!({"job": "further on"});
+    std::fs::write(&file, values.to_string()).unwrap();
+    let written = std::fs::read(&file).unwrap();
+    crate::cmd::plugins::swap_manager_for_test(p.manager());
     let mut s = Session::new();
-    let opened = s.open_library(&lib, false).map(|_| ());
-    let after_open = v(&plugins);
-    // a photo imported since gets the number: what is stored for it is its own, at this open and at later ones
-    let extra = src.join("later.png");
-    write_png(&extra, 90);
-    let imported = s.execute("library.import", &json!({"paths": [extra.to_string_lossy()]}));
-    let new_number = s.catalog.photos().map(|p| p.id.0).max().unwrap();
-    drop(s);
-    let further = (newest + 5).to_string();
-    let values = json!({"format": 2, "libraries": {&library: {newest.to_string(): {"job": "new photo"}, &further: {"job": "further on"}}}});
-    std::fs::write(plugins.join("data/com.example.p.json"), values.to_string()).unwrap();
-    crate::cmd::plugins::swap_manager_for_test(Some(lcc_plugins::Manager::open(&plugins).unwrap()));
-    let mut s = Session::new();
-    let again = s.open_library(&lib, false).map(|_| ());
-    let after_again = v(&plugins);
+    let opened = s.open_library(&p.lib, false).map(|_| ());
+    let after = std::fs::read(&file).unwrap();
     crate::cmd::plugins::swap_manager_for_test(before);
+    restored.unwrap();
     opened.unwrap();
-    imported.unwrap();
-    again.unwrap();
-    assert_eq!(new_number, newest, "the number was given out again");
-    assert_eq!(after_open, json!({"1": {"job": "kept"}}), "the discarded photo's value is off its number");
-    assert_eq!(after_again[newest.to_string()]["job"], "new photo");
-    assert_eq!(after_again[further.as_str()]["job"], "further on");
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&after).unwrap(), serde_json::from_slice::<serde_json::Value>(&written).unwrap());
+}
+
+/// A backup whose head record lags the photos in it (damage): the numbers given out are counted as a load counts them,
+/// so no value of a photo the restored catalog has is set aside. Both for a restore that runs through and for one that
+/// is finished after it stopped.
+#[test]
+fn a_stale_head_record_sets_no_value_of_a_restored_photo_aside() {
+    let _held = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for stopped in [false, true] {
+        let (src, lib, mut s) = used_library(&format!("rsess-plugin-head-{stopped}"));
+        let import = |s: &mut Session, name: &str, shade: u8| {
+            let file = src.join(name);
+            write_png(&file, shade);
+            s.execute("library.import", &json!({"paths": [file.to_string_lossy()]})).unwrap();
+            s.catalog.photos().map(|p| p.id.0).max().unwrap()
+        };
+        let older = s.backup_catalog(Some(&src.join("older"))).unwrap();
+        let in_backup = import(&mut s, "second.png", 120);
+        let made = s.backup_catalog(Some(&src.join("newer"))).unwrap();
+        let discarded = import(&mut s, "third.png", 200);
+        // the head record from before the second import, in the backup made after it
+        use redb::ReadableDatabase;
+        let meta = redb::TableDefinition::<&str, &[u8]>::new("meta");
+        let head = {
+            let db = redb::Database::open(older.join(lcc_catalog::db::DB_FILE)).unwrap();
+            let r = db.begin_read().unwrap();
+            r.open_table(meta).unwrap().get("head").unwrap().unwrap().value().to_vec()
+        };
+        {
+            let db = redb::Database::open(made.join(lcc_catalog::db::DB_FILE)).unwrap();
+            let w = db.begin_write().unwrap();
+            w.open_table(meta).unwrap().insert("head", head.as_slice()).unwrap();
+            w.commit().unwrap();
+        }
+        // (a backup without checksums is restored as it is)
+        std::fs::remove_file(made.join(lcc_catalog::manifest::MANIFEST_FILE)).unwrap();
+        let library = s.plugin_library().to_string();
+        let plugins = src.join("plug-ins");
+        std::fs::create_dir_all(plugins.join("data")).unwrap();
+        let data = plugins.join("data/com.example.p.json");
+        let values =
+            json!({"format": 2, "libraries": {&library: {in_backup.to_string(): {"job": "restored"}, discarded.to_string(): {"job": "discarded"}}}});
+        std::fs::write(&data, values.to_string()).unwrap();
+        let before = crate::cmd::plugins::swap_manager_for_test(Some(lcc_plugins::Manager::open(&plugins).unwrap()));
+        let done = if stopped {
+            let lock = s.close_for_restore().unwrap();
+            let mut plan = plan_and_stage(&lib, &made, lock, &CopyControl::NONE).unwrap();
+            let j = rj::RestoreJournal {
+                format: rj::FORMAT,
+                stamp: plan.stamp().to_string(),
+                backup: made.display().to_string(),
+                direction: rj::Direction::Forward,
+                targets: plan.targets().to_vec(),
+                installing: false,
+                restored: Some(plan.restored()),
+            };
+            let lock = plan.take_lock();
+            std::mem::forget(plan);
+            rj::write(&lib, &j).unwrap();
+            drop(lock);
+            drop(s);
+            crate::restore_session::finish_restore(&lib).map(|_| ())
+        } else {
+            s.restore_library(&made, &CopyControl::NONE).map(|_| ())
+        };
+        let stored = serde_json::from_slice::<serde_json::Value>(&std::fs::read(&data).unwrap()).unwrap()["libraries"][&library].clone();
+        crate::cmd::plugins::swap_manager_for_test(before);
+        done.unwrap();
+        assert_eq!(stored, json!({in_backup.to_string(): {"job": "restored"}}), "stopped: {stopped}");
+    }
 }
 
 /// An undo that stopped part-way and is completed with Roll Back brings the values back, as an undo that ran through does.

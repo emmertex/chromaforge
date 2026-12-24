@@ -1002,9 +1002,6 @@ impl Session {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let id = if on_disk { library_id(&dir) } else { String::new() };
-            if on_disk {
-                crate::restore_session::set_aside_left_behind(&dir, &id, self.catalog.next_photo_id());
-            }
             self.plugin_library = id;
             crate::cmd::plugins::sync_fields_with(self, false);
         }

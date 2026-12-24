@@ -36,23 +36,20 @@ pub struct RestoreDone {
 pub fn finish_restore(dir: &std::path::Path) -> Result<lcc_catalog::restore_apply::Outcome> {
     let lock = LibraryLock::acquire(dir, &crate::library::program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?;
     let done = lcc_catalog::restore_apply::finish(dir, &lock).map_err(restore_error)?;
-    // (not for one that was done already: photos may have been imported since, with values of their own; a restore that
-    // stopped between its commit and this is caught up with as the library is next opened, see [`set_aside_left_behind`])
+    // (not for one that was done already: photos may have been imported since, with values of their own)
     if !done.already
-        && let Some(note) = plugin_values_after_restore(dir, &done.stamp)
+        && let Some(note) = plugin_values_of_a_closed_library(dir, &done.stamp, lcc_catalog::restore_apply::next_photo_of(dir))
     {
         log::warn!("restore: {note}");
     }
     Ok(done)
 }
 
-/// [`set_aside_plugin_values`] for the library in `dir` as its restored files are now: run before it is opened, so that
-/// a reopen that fails leaves no value of a discarded photo on a number that will be given out again. Nothing where the
-/// folder doesn't say which catalog it holds or which numbers it has given out.
-fn plugin_values_after_restore(dir: &std::path::Path, stamp: &str) -> Option<String> {
-    let next = lcc_catalog::restore_apply::standing_of(dir).next_photo?;
+/// [`set_aside_plugin_values`] for a restored library that is not open, `next` the first photo number it has not given out.
+/// Nothing where that isn't known or the folder doesn't say which catalog it holds.
+fn plugin_values_of_a_closed_library(dir: &std::path::Path, stamp: &str, next: Option<u64>) -> Option<String> {
     let library = lcc_catalog::library::CatalogSettings::load(dir).library_id?;
-    set_aside_plugin_values(dir, stamp, &library, next)
+    set_aside_plugin_values(dir, stamp, &library, next?)
 }
 
 /// The library in `dir` is what it was before the restore `stamp` again (undone, or rolled back): the plug-in values that
@@ -63,31 +60,9 @@ fn plugin_values_after_undo(dir: &std::path::Path, stamp: &str) {
     }
 }
 
-/// As the library in `dir` is opened with `next` the first photo number it has not given out: a restore that was committed
-/// and stopped before its plug-in values moved aside is caught up with. Only while no number has been given out since that
-/// restore, so every value from `next` on belongs to no photo; moving them twice moves nothing.
-pub(crate) fn set_aside_left_behind(dir: &std::path::Path, library: &str, next: u64) {
-    use lcc_catalog::restore_journal::{Direction, JournalState};
-    // (the state first: most libraries have no journal, and that is one look at the disk)
-    if lcc_catalog::restore_journal::state(dir) != JournalState::Present(Direction::Committed) {
-        return;
-    }
-    let journal = match lcc_catalog::restore_journal::read(dir) {
-        Ok(Some(j)) => j,
-        Ok(None) => return,
-        Err(e) => {
-            log::warn!("restore: the record of the last restore can't be read: {e}");
-            return;
-        }
-    };
-    if journal.restored.and_then(|r| r.next_photo).is_some_and(|restored| next <= restored)
-        && let Some(note) = set_aside_plugin_values(dir, &journal.stamp, library, next)
-    {
-        log::warn!("restore: {note}");
-    }
-}
-
 /// The plug-in values of the photo numbers from `next` on, which the restored catalog will give out again, move aside.
+/// Run only by what committed the restore, never by a later open: copies of a catalog folder share the plug-in store, so a
+/// later open could take a copy's values. A process that stops between the commit and this leaves them where they are.
 /// Not when the restore changed which catalog this is (another catalog's backup): its values are kept under its own id.
 fn set_aside_plugin_values(dir: &std::path::Path, stamp: &str, library: &str, next: u64) -> Option<String> {
     let before = lcc_catalog::library::CatalogSettings::load(&lcc_catalog::restore_journal::aside_dir(dir, stamp)).library_id;
@@ -304,20 +279,26 @@ impl Session {
         let (lock, result) = self.restore.take()?.end();
         Some(match result {
             Ok(mut done) => {
-                let values = plugin_values_after_restore(&dir, &done.stamp);
                 match self.reopen_after_restore(lock) {
                     Ok(_) => {
                         self.record_restored(&dir, &done.stamp);
-                        // (a catalog with no store yet says which numbers it has given out only once it is open)
-                        done.notes.extend(
-                            values.or_else(|| set_aside_plugin_values(&dir, &done.stamp, &self.plugin_library, self.catalog.next_photo_id())),
-                        );
+                        done.notes.extend(set_aside_plugin_values(&dir, &done.stamp, &self.plugin_library, self.catalog.next_photo_id()));
                         RestoreEvent::Done(done)
                     }
-                    Err(e) => RestoreEvent::Stopped {
-                        dir,
-                        why: format!("The catalog was restored, but it can't be opened: {e}. The restore can be undone from the catalog's folder."),
-                    },
+                    Err(e) => {
+                        // (as far as the files say: photos of the discarded state must not be given their values)
+                        if let Some(note) =
+                            plugin_values_of_a_closed_library(&dir, &done.stamp, lcc_catalog::restore_apply::standing_of(&dir).next_photo)
+                        {
+                            log::warn!("restore: {note}");
+                        }
+                        RestoreEvent::Stopped {
+                            dir,
+                            why: format!(
+                                "The catalog was restored, but it can't be opened: {e}. The restore can be undone from the catalog's folder."
+                            ),
+                        }
+                    }
                 }
             }
             Err(e @ lcc_catalog::restore::RestoreError::Cancelled) => match self.reopen_after_failed_restore(lock) {
@@ -502,13 +483,17 @@ impl Session {
         let (caches_set_aside, undoable) = (plan.report().caches_set_aside, plan.restored().seq.is_some());
         let (caches_not_restored, mut notes) = (plan.report().caches_not_restored, plan.report().notes.clone());
         drop(plan);
-        let values = plugin_values_after_restore(&dir, &applied.stamp);
-        self.reopen_after_restore(lock).map_err(|e| {
-            EngineError::Other(format!("The library was restored, but it can't be opened: {e}. The restore can be undone from the folder's record."))
-        })?;
+        if let Err(e) = self.reopen_after_restore(lock) {
+            // (as far as the files say: photos of the discarded state must not be given their values)
+            if let Some(note) = plugin_values_of_a_closed_library(&dir, &applied.stamp, lcc_catalog::restore_apply::standing_of(&dir).next_photo) {
+                log::warn!("restore: {note}");
+            }
+            return Err(EngineError::Other(format!(
+                "The library was restored, but it can't be opened: {e}. The restore can be undone from the folder's record."
+            )));
+        }
         self.record_restored(&dir, &applied.stamp);
-        // (a catalog with no store yet says which numbers it has given out only once it is open)
-        notes.extend(values.or_else(|| set_aside_plugin_values(&dir, &applied.stamp, &self.plugin_library, self.catalog.next_photo_id())));
+        notes.extend(set_aside_plugin_values(&dir, &applied.stamp, &self.plugin_library, self.catalog.next_photo_id()));
         Ok(RestoreDone {
             stamp: applied.stamp,
             targets: applied.targets,
