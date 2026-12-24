@@ -162,6 +162,7 @@ impl Session {
             Ok(done) => {
                 self.reopen_after_restore(Some(lock))
                     .map_err(|e| EngineError::Other(format!("The restore was undone, but the library can't be opened: {e}")))?;
+                crate::cmd::plugins::bring_back_values(&self.plugin_library, &stamp);
                 Ok(done)
             }
             Err(e @ lcc_catalog::restore::RestoreError::Incomplete { .. }) => {
@@ -239,9 +240,10 @@ impl Session {
         let dir = task.dir().to_path_buf();
         let (lock, result) = self.restore.take()?.end();
         Some(match result {
-            Ok(done) => match self.reopen_after_restore(lock) {
+            Ok(mut done) => match self.reopen_after_restore(lock) {
                 Ok(_) => {
                     self.record_restored(&dir, &done.stamp);
+                    done.notes.extend(self.set_aside_plugin_values(&dir, &done.stamp));
                     RestoreEvent::Done(done)
                 }
                 Err(e) => RestoreEvent::Stopped {
@@ -275,6 +277,13 @@ impl Session {
         self.skips.library_changed();
         // (the Immich sync's bases are cached under the file's path, which a restore leaves the same)
         self.remote.sync.clear();
+        // (so are these, under the folder's path: kept, the next change would write the old ones over the restored files, and
+        // the next device sync would compare the restored catalog with the replica of the one replaced and send the
+        // differences to other devices as new edits. The close saved them.)
+        crate::focus_scan::let_go(self);
+        self.people = Default::default();
+        self.concepts = Default::default();
+        self.device_sync.lib = None;
     }
 
     /// Restore the open library in place from `backup`, the whole of it: close (step 4), plan and stage, apply, open again with
@@ -360,6 +369,7 @@ impl Session {
             Ok(done) => {
                 self.reopen_after_restore(Some(lock))
                     .map_err(|e| EngineError::Other(format!("The restore was undone, but the library can't be opened: {e}")))?;
+                crate::cmd::plugins::bring_back_values(&self.plugin_library, &stamp);
                 Ok(done)
             }
             Err(e @ lcc_catalog::restore::RestoreError::Incomplete { .. }) => {
@@ -420,12 +430,13 @@ impl Session {
         let lock = plan.take_lock();
         let (caches, rescan_photos) = (plan.report().caches.clone(), plan.report().rescan_photos);
         let (caches_set_aside, undoable) = (plan.report().caches_set_aside, plan.restored().seq.is_some());
-        let (caches_not_restored, notes) = (plan.report().caches_not_restored, plan.report().notes.clone());
+        let (caches_not_restored, mut notes) = (plan.report().caches_not_restored, plan.report().notes.clone());
         drop(plan);
         self.reopen_after_restore(lock).map_err(|e| {
             EngineError::Other(format!("The library was restored, but it can't be opened: {e}. The restore can be undone from the folder's record."))
         })?;
         self.record_restored(&dir, &applied.stamp);
+        notes.extend(self.set_aside_plugin_values(&dir, &applied.stamp));
         Ok(RestoreDone {
             stamp: applied.stamp,
             targets: applied.targets,
@@ -436,6 +447,16 @@ impl Session {
             notes,
             undoable,
         })
+    }
+
+    /// The plug-in values of photo numbers the restored catalog will give out again move aside. Not when the restore
+    /// changed which catalog this is (another catalog's backup): its values are kept under its own id.
+    fn set_aside_plugin_values(&self, dir: &std::path::Path, stamp: &str) -> Option<String> {
+        let before = lcc_catalog::library::CatalogSettings::load(&lcc_catalog::restore_journal::aside_dir(dir, stamp)).library_id;
+        if before.is_some_and(|id| id != self.plugin_library) {
+            return None;
+        }
+        crate::cmd::plugins::set_aside_values(&self.plugin_library, self.catalog.next_photo_id(), stamp)
     }
 
     /// Say in the restore's record where the library stands now that it has been opened.

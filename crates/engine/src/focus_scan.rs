@@ -176,6 +176,15 @@ pub(crate) fn save_record(s: &mut Session) {
     }
 }
 
+/// Save the record, then let go of it: the library's files are about to be replaced, and nothing held from before may be
+/// written over what comes in.
+pub(crate) fn let_go(s: &mut Session) {
+    save_record(s);
+    s.focus_scan.job = None;
+    s.focus_scan.record.forget();
+    s.focus_scan.library = None;
+}
+
 /// The focus scan's record holding `ids`, as a scan that has read them would, not yet saved.
 #[cfg(test)]
 pub(crate) fn record_for_test(s: &mut Session, ids: &[u64]) {

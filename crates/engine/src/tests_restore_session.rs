@@ -12,6 +12,7 @@ use serde_json::json;
 
 use crate::tests_library_state_files::{used_library, write_png};
 use crate::{EngineError, Session};
+use lcc_catalog::PhotoId;
 
 fn held_elsewhere(dir: &Path) -> bool {
     matches!(LibraryLock::acquire(dir, "other"), Err(LockError::InUse(_)))
@@ -272,4 +273,53 @@ fn a_backup_holds_the_face_embeddings_and_search_index_not_yet_saved() {
     let mut held = crate::faces_index::Index::default();
     held.reset("model@x", 4, Some(made.join("face-embeddings-m.bin")));
     assert!(held.get(1, &rect).is_some());
+}
+
+/// What the session had read of the library before a restore does not come back over the restored files: the people and
+/// remembered objects it shows are the restored ones, and the focus scan's record is not written again.
+#[test]
+fn nothing_read_before_a_restore_is_written_over_what_it_restored() {
+    let (_src, lib, mut s, made, _) = a_backup_and_one_more_photo("rsess-stale");
+    let none = |s: &mut Session| {
+        assert!(!s.people_store().roles.iter().any(|r| r.role == "Made since"));
+        assert!(s.concept_store().get("made since").is_none());
+    };
+    none(&mut s);
+    s.with_people(|p| p.set_role("Made since", "Jamie", crate::people_store::Scope::Album(1))).unwrap().unwrap();
+    s.store_concept_example("made since", PhotoId(1), json!({})).unwrap();
+    crate::focus_scan::record_for_test(&mut s, &[4242]);
+    s.restore_library(&made, &CopyControl::NONE).unwrap();
+    none(&mut s);
+    // (the next use of the scan reads the restored folder's record)
+    crate::focus_scan::record_for_test(&mut s, &[]);
+    assert!(!crate::focus_scan::record_contains(&s, PhotoId(4242)));
+    crate::focus_scan::save_record(&mut s);
+    assert!(std::fs::read(lib.join("focus-scanned.bin")).map_or(true, |b| !b.windows(8).any(|w| w == 4242u64.to_le_bytes())));
+}
+
+/// Plug-ins keep their values outside the library, by photo number: those of a photo the restore discarded are not given
+/// to the photo that gets its number, and an undo brings them back.
+#[test]
+fn plug_in_values_of_discarded_photos_are_set_aside_and_an_undo_brings_them_back() {
+    let _held = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (src, _lib, mut s, made, _) = a_backup_and_one_more_photo("rsess-plugin-values");
+    let newest = s.catalog.photos().map(|p| p.id.0).max().unwrap();
+    let plugins = src.join("plug-ins");
+    std::fs::create_dir_all(plugins.join("data")).unwrap();
+    let library = s.plugin_library().to_string();
+    assert!(!library.is_empty());
+    let data = plugins.join("data/com.example.p.json");
+    let values = json!({"format": 2, "libraries": {&library: {"1": {"job": "kept"}, newest.to_string(): {"job": "discarded"}}}});
+    std::fs::write(&data, values.to_string()).unwrap();
+    let stored = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&data).unwrap()).unwrap()["libraries"][&library].clone();
+    let before = crate::cmd::plugins::swap_manager_for_test(Some(lcc_plugins::Manager::open(&plugins).unwrap()));
+    let done = s.restore_library(&made, &CopyControl::NONE);
+    let restored = done.as_ref().ok().map(|_| stored());
+    let undone = s.undo_restore(None);
+    crate::cmd::plugins::swap_manager_for_test(before);
+    let done = done.unwrap();
+    assert!(done.notes.iter().any(|n| n.contains("were set aside")), "{:?}", done.notes);
+    assert_eq!(restored.unwrap(), json!({"1": {"job": "kept"}}), "the discarded photo's number is free");
+    undone.unwrap();
+    assert_eq!(stored()[newest.to_string()]["job"], "discarded");
 }

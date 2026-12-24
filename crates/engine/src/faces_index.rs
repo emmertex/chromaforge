@@ -534,6 +534,15 @@ impl Scanned {
         self.rewrite = true;
     }
 
+    /// Let go of the record without writing it, here or when it is dropped: its file is about to be replaced.
+    pub fn forget(&mut self) {
+        self.set.clear();
+        self.unsaved.clear();
+        self.file_matches = false;
+        self.rewrite = false;
+        self.path = None;
+    }
+
     /// Start over with the record at `path` (written first: what was not yet saved is not lost).
     pub fn reset(&mut self, path: Option<PathBuf>) {
         let _ = self.save();

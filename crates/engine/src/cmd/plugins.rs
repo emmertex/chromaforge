@@ -30,6 +30,40 @@ pub fn plugins_dir() -> Option<PathBuf> {
     lcc_brand::env_os("PLUGINS").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| crate::config::config_dir().map(|d| d.join("plugins")))
 }
 
+/// A catalog was restored over the open one. Plug-ins keep their values outside it, by catalog and photo number, and the
+/// numbers from the restored catalog's counter on will be given to other photos: those values move aside under the
+/// restore's stamp. → what to tell the person, if there is anything to.
+pub(crate) fn set_aside_values(library: &str, from: u64, stamp: &str) -> Option<String> {
+    let (moved, failed) = manager().as_mut()?.set_aside_photo_data(library, from, stamp);
+    values_note(
+        (moved > 0).then(|| {
+            format!("Plug-in fields of {moved} photos that the restored catalog does not have were set aside, so that new photos don't get them.")
+        }),
+        failed,
+    )
+}
+
+/// The restore of `stamp` was undone: the plug-in values it moved aside are the catalog's again.
+pub(crate) fn bring_back_values(library: &str, stamp: &str) {
+    if let Some(m) = manager().as_mut() {
+        let (_, failed) = m.bring_back_photo_data(library, stamp);
+        for why in failed {
+            log::warn!("restore: plug-in values can't be brought back: {why}");
+        }
+    }
+}
+
+fn values_note(moved: Option<String>, failed: Vec<String>) -> Option<String> {
+    for why in &failed {
+        log::warn!("restore: plug-in values: {why}");
+    }
+    let failed = (!failed.is_empty()).then(|| {
+        format!("Some plug-in fields could not be set aside, so photos imported from now on may show another photo's: {}", failed.join("; "))
+    });
+    let said: Vec<String> = moved.into_iter().chain(failed).collect();
+    (!said.is_empty()).then(|| said.join(" "))
+}
+
 /// Process-wide manager; open failure leaves an in-memory manager with `failed` populated.
 pub fn manager() -> MutexGuard<'static, Option<Manager>> {
     let mut g = manager_slot();
@@ -53,6 +87,12 @@ pub fn manager() -> MutexGuard<'static, Option<Manager>> {
         });
     }
     g
+}
+
+/// Puts `m` in the place of the process-wide manager and hands back what was there (hold [`TEST_PLUGINS`]).
+#[cfg(test)]
+pub(crate) fn swap_manager_for_test(m: Option<Manager>) -> Option<Manager> {
+    std::mem::replace(&mut *manager_slot(), m)
 }
 
 /// Forces in-memory plug-in manager for tests (if not yet opened).
