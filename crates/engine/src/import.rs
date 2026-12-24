@@ -271,7 +271,8 @@ pub struct Duplicate {
     pub path: String,
     /// The photo that already has these bytes (or this path).
     pub existing: Option<u64>,
-    /// `"path"` (already imported from there) or `"content"` (same bytes elsewhere).
+    /// `"path"` (already imported from there), `"content"` (same bytes elsewhere) or `"companion"` (a JPEG the library
+    /// holds, byte for byte, as the companion of `existing`, a raw).
     pub reason: &'static str,
     /// That photo is in Recently Deleted (see [`OnDeleted`]).
     #[serde(rename = "existingDeleted", skip_serializing_if = "std::ops::Not::not")]
@@ -1768,6 +1769,8 @@ pub struct ImportJob {
     /// The library's file paths ([`normalize_import_path`]): a companion JPEG one of them points
     /// at is that record's own photo ([`ImportJob::claim_companion`]).
     library_paths: std::collections::HashSet<String>,
+    /// The companion JPEGs the library held at the start, for [`ImportJob::held_companion`].
+    held: HeldCompanions,
     /// One listing per folder of the raws planned so far: the JPEG files beside them
     /// ([`folder_jpegs`]), for [`ImportJob::claim_companion`]. `None`: not listable.
     folder_jpegs: HashMap<PathBuf, Option<Vec<(String, String)>>>,
@@ -2127,6 +2130,7 @@ impl ImportJob {
             claimed_companions: Default::default(),
             following: Default::default(),
             library_paths: Default::default(),
+            held: Default::default(),
             folder_jpegs: Default::default(),
             companion_plan: Default::default(),
             companion_planned: false,
@@ -2298,6 +2302,9 @@ impl ImportJob {
         }
         self.by_hash.extend(by_hash.into_iter().map(|(h, (_, id))| (h, id)));
         self.trashed_hash.extend(trashed.into_iter().map(|(h, (_, held))| (h, held)));
+        if matches!(self.mode, ImportMode::Copy | ImportMode::Move) && self.companions && !self.opts.import_duplicates {
+            self.held = HeldCompanions::of(&library);
+        }
         Some(library)
     }
 
@@ -2658,6 +2665,16 @@ impl ImportJob {
                 if let Some(sc) = &sidecar {
                     crate::sidecar::merge_into(&mut q, sc, &self.now);
                 }
+                let folders = self.opts.organize.folders(&q);
+                let dir = folders.iter().fold(root.to_path_buf(), |d, f| d.join(f));
+                // a JPEG with no raw beside it that the library already holds as a raw's companion (a Move stopped
+                // between the raw and its JPEG leaves one on the card): not a photo of its own, and the file stays
+                if is_jpeg_pair_name(&found)
+                    && let Some(raw) = self.held.holds(&dir, Path::new(&path))
+                {
+                    self.done.fetch_add(1, Relaxed);
+                    return Planned::item(PreparedItem::Duplicate { path, existing: Some(raw), reason: "companion", hash: None });
+                }
                 let name = if let Some(template) = self.opts.rename.as_deref().filter(|t| !t.trim().is_empty()) {
                     let Some(seq) = self.seq else {
                         self.done.fetch_add(1, Relaxed);
@@ -2671,8 +2688,6 @@ impl ImportJob {
                 } else {
                     None
                 };
-                let folders = self.opts.organize.folders(&q);
-                let dir = folders.iter().fold(root.to_path_buf(), |d, f| d.join(f));
                 let as_named = name.as_deref().unwrap_or(if own.is_empty() { "photo" } else { own.as_str() });
                 let family = (dir.to_string_lossy().to_lowercase(), name_family(as_named));
                 let how = if mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(&path)) {
@@ -2898,6 +2913,45 @@ fn companion_key(path: &str) -> (String, String) {
     let dir = p.parent().map(|d| d.to_string_lossy().to_lowercase()).unwrap_or_default();
     let stem = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
     (dir, stem)
+}
+
+/// The companion JPEGs of the library's raws, by the folder each is in and by its file name (no case). Those of a
+/// photo in Recently Deleted are left out: a fresh import replaces such a photo.
+#[derive(Debug, Default)]
+struct HeldCompanions {
+    by_folder: HashMap<PathBuf, Vec<(String, PhotoId)>>,
+    by_name: HashMap<String, Vec<(String, PhotoId)>>,
+}
+
+impl HeldCompanions {
+    fn of(cat: &lcc_catalog::Catalog) -> Self {
+        let mut held = Self::default();
+        for p in cat.photos().filter(|p| !p.deleted && !p.local) {
+            let Some(jpeg) = p.companion_jpeg.as_deref() else { continue };
+            let at = Path::new(jpeg);
+            let (Some(folder), Some(name)) = (at.parent(), at.file_name()) else { continue };
+            held.by_folder.entry(folder.to_path_buf()).or_default().push((jpeg.to_string(), p.id));
+            held.by_name.entry(name.to_string_lossy().to_lowercase()).or_default().push((jpeg.to_string(), p.id));
+        }
+        held
+    }
+
+    /// The raw whose companion is, byte for byte, the file `src`, looked for in `folder` (where this import would put
+    /// it, under any name) and under `src`'s own name anywhere. Only a companion that could be read and compared counts:
+    /// a shared name says nothing.
+    fn holds(&self, folder: &Path, src: &Path) -> Option<PhotoId> {
+        let beside = self.by_folder.get(folder);
+        let named = src.file_name().and_then(|n| self.by_name.get(&n.to_string_lossy().to_lowercase()));
+        // (the sizes are compared before anything is read, so a folder of other pictures costs a look each)
+        beside.into_iter().chain(named).flatten().find_map(|(jpeg, raw)| match crate::import_move::same_bytes(src, Path::new(jpeg)) {
+            Ok(true) => Some(*raw),
+            Ok(false) => None,
+            Err(e) => {
+                log::warn!("import: {} can't be compared with {jpeg} ({e})", src.display());
+                None
+            }
+        })
+    }
 }
 
 /// The JPEG files of `dir`, as (name without extension, lower-cased, exact path). `None`: the

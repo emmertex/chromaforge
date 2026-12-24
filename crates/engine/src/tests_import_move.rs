@@ -1097,6 +1097,77 @@ fn contents(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     files_under(dir).into_iter().map(|f| (f.clone(), std::fs::read(dir.join(&f)).unwrap())).collect()
 }
 
+/// A raw with the JPEG `bytes` beside it, on `card`.
+fn raw_and_jpeg(card: &Path, bytes: &[u8]) {
+    std::fs::create_dir_all(card).unwrap();
+    let dng = crate::tests_xmp::synthetic_dng_with(None, lcc_meta::Metadata { title: Some("held".into()), ..Default::default() });
+    std::fs::write(card.join("r.DNG"), dng).unwrap();
+    std::fs::write(card.join("r.JPG"), bytes).unwrap();
+}
+
+fn small_jpeg(value: u8) -> Vec<u8> {
+    let pixels = [value; 12];
+    lcc_codecs::encode_jpeg(&lcc_codecs::EncodeImage::new(2, 2, 3, lcc_codecs::Samples::U8(&pixels)), 90, Default::default(), &Default::default())
+        .unwrap()
+}
+
+/// A Move stopped between a raw and its JPEG leaves the JPEG on the card, with the library already holding its bytes
+/// as the raw's companion: the next Move adds no second copy, and leaves the file. Only the very bytes count.
+#[test]
+fn a_jpeg_the_library_holds_as_a_companion_is_not_imported_again() {
+    let jpeg = small_jpeg(10);
+    // (case, the name on the card, its bytes, extra import options, whether it is a photo afterwards)
+    let cases: [(&str, &str, Vec<u8>, Value, bool); 6] = [
+        ("same", "r.JPG", jpeg.clone(), json!({}), false),
+        // filed somewhere else this time: found by its name
+        ("name", "r.JPG", jpeg.clone(), json!({"organize": "elsewhere/{date:%Y}"}), false),
+        // under another name, into the folder the companion is in: found by the folder
+        ("folder", "other.JPG", jpeg.clone(), json!({"organize": "flat"}), false),
+        ("copy", "r.JPG", jpeg.clone(), json!({"mode": "copy"}), false),
+        ("other-bytes", "r.JPG", small_jpeg(200), json!({}), true),
+        ("duplicates-asked-for", "r.JPG", jpeg.clone(), json!({"importDuplicates": true}), true),
+    ];
+    for (case, name, bytes, extra, imported) in cases {
+        let base = temp_dir(&format!("held-{case}"));
+        let (card, dest) = (base.join("card"), base.join("dest"));
+        raw_and_jpeg(&card, &jpeg);
+        let mut s = session();
+        let r = import_move(&mut s, &[&card], &dest, json!({"organize": "flat"}));
+        assert_eq!(len(&r, "moved"), 2, "{case}: {r}");
+        let raw = r["imported"][0].as_u64().unwrap();
+        std::fs::write(card.join(name), &bytes).unwrap();
+        let photos = s.catalog.len();
+
+        let r = import_move(&mut s, &[&card], &dest, extra);
+        assert_eq!(s.catalog.len(), photos + usize::from(imported), "{case}: {r}");
+        if !imported {
+            assert!(card.join(name).is_file(), "{case}: nothing is removed from the card");
+            assert_eq!(r["duplicates"][0]["reason"], "companion", "{case}: {r}");
+            assert_eq!(r["duplicates"][0]["existing"], raw, "{case}: {r}");
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+    // a companion that is gone, or whose photo is in Recently Deleted, holds nothing back
+    for case in ["gone", "deleted"] {
+        let base = temp_dir(&format!("held-{case}"));
+        let (card, dest) = (base.join("card"), base.join("dest"));
+        raw_and_jpeg(&card, &jpeg);
+        let mut s = session();
+        let r = import_move(&mut s, &[&card], &dest, json!({"organize": "flat"}));
+        let raw = r["imported"][0].as_u64().unwrap();
+        if case == "gone" {
+            std::fs::remove_file(dest.join("r.JPG")).unwrap();
+        } else {
+            s.execute("photo.delete", &json!({"ids": [raw]})).unwrap();
+        }
+        std::fs::write(card.join("r.JPG"), &jpeg).unwrap();
+        let photos = s.catalog.len();
+        let r = import_move(&mut s, &[&card], &dest, json!({}));
+        assert_eq!(s.catalog.len(), photos + 1, "{case}: {r}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
 /// A card with each shape a move handles: a photo with a stem sidecar, one with its own sidecar, two photos sharing a
 /// stem sidecar, and a raw with its companion JPEG and the JPEG's sidecar.
 fn mixed_card(card: &Path) {
@@ -1199,6 +1270,8 @@ fn a_move_killed_at_every_operation_loses_nothing_and_the_next_one_recovers_it()
             for name in photos {
                 assert!(now.contains(&originals[name]), "{what}: {name} is not in the library after the next move: {r}");
             }
+            let twice = now.iter().filter(|b| **b == originals["r.JPG"]).count();
+            assert_eq!(twice, 1, "{what}: the companion JPEG came in twice: {r}");
             let told = ["duplicates", "kept", "failed", "companions"].map(|k| r[k].to_string()).concat();
             for name in files_under(&card).iter().filter(|name| photos.contains(&name.as_str())) {
                 assert!(told.contains(name.as_str()), "{what}: {name} stays on the card and nothing says so: {r}");
