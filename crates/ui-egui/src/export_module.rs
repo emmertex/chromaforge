@@ -369,7 +369,7 @@ fn draw_photo(ui: &egui::Ui, p: &egui::Painter, app: &mut LccApp, id: lcc_catalo
     let mut under = if failed.is_some() { room.bottom() } else { at.rect.bottom() } + 4.0;
     if failed.is_none() {
         let mut line = export_fit::label(file.kind, file.size, at.scale);
-        if !ready {
+        if !ready || app.export_picture.waiting() {
             line = format!("{line} · {}", crate::i18n::tr("Loading preview…"));
         }
         say(line, t.text, under, LABEL);
@@ -550,5 +550,65 @@ mod tests {
         h.app.run("module.library", json!({})).unwrap();
         h.step();
         assert!(h.app.export_picture.shown.is_none() && !h.app.export_picture.busy);
+    }
+
+    /// The web build has no threads: the render runs on the UI thread, after a frame that says it is loading.
+    #[test]
+    fn without_threads_the_page_says_it_is_loading_and_then_has_its_picture() {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), Default::default());
+        app.ui.modern.enabled = false;
+        app.export_picture.run_inline = true;
+        let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+        h.app.run("module.export", json!({})).unwrap();
+        for _ in 0..120 {
+            if h.app.export_picture.waiting() {
+                break;
+            }
+            h.step();
+        }
+        assert!(h.app.export_picture.waiting() && h.app.export_picture.shown.is_none());
+        assert!(h.painted_text().iter().any(|t| t.contains("Loading preview…")), "{:?}", h.painted_text());
+        h.settle(SETTLE);
+        h.step();
+        assert!(!h.app.export_picture.waiting() && h.app.export_picture.shown.is_some());
+        assert!(!h.painted_text().iter().any(|t| t.contains("Loading preview…")));
+    }
+
+    /// A render in progress is left alone by what does not change its picture; an edit of the photo renders again.
+    #[test]
+    fn only_what_changes_the_picture_cancels_or_repeats_its_render() {
+        let mut h = module_at(1.0, long_edge(204));
+        let gate = Arc::new(Mutex::new(()));
+        h.app.export_picture.hold = Some(gate.clone());
+        let held = gate.lock().unwrap();
+        change(&mut h, long_edge(300));
+        for _ in 0..120 {
+            if h.app.export_picture.cancelled().is_some() {
+                break;
+            }
+            h.step();
+        }
+        let renders = h.app.export_picture.renders;
+        let (shown, other) = (h.app.session.active().unwrap(), h.app.session.visible_cloned()[1]);
+        let revision = h.app.session.catalog.revision;
+        h.app.run("photo.rate", json!({"rating": 3, "ids": [other.0]})).unwrap();
+        h.app.run("photo.rate", json!({"rating": 4, "ids": [shown.0]})).unwrap();
+        h.app.run("album.create", json!({"name": "while it renders"})).unwrap();
+        assert!(h.app.session.catalog.touched_since(revision).is_none(), "a broad change");
+        for _ in 0..30 {
+            h.step();
+        }
+        assert_eq!(h.app.export_picture.cancelled(), Some(false), "still the same render");
+        drop(held);
+        h.settle(SETTLE);
+        h.step();
+        assert_eq!(seen(&h).1.into_iter().max(), Some(300));
+        assert_eq!(h.app.export_picture.renders, renders);
+        h.app.run("develop.set", json!({"control": "light.exposure", "value": 0.7})).unwrap();
+        for _ in 0..30 {
+            h.step();
+        }
+        h.settle(SETTLE);
+        assert_eq!(h.app.export_picture.renders, renders + 1);
     }
 }

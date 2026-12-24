@@ -1,5 +1,6 @@
 //! The Export tab's picture: the export's own rendering on a thread of its own, scaled to the screen pixels it
-//! covers. One render at a time; a newer wish cancels the running one and starts when it has ended.
+//! covers. One render at a time; a newer wish cancels the running one and starts when it has ended. The web build
+//! has no threads: there it renders on the UI thread, a frame after the page has drawn that it is loading.
 
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,6 +60,8 @@ struct Frame {
 
 type Slot = Arc<Mutex<Option<Result<(Frame, Rgba8), String>>>>;
 
+type Work = Box<dyn FnOnce() + Send>;
+
 struct Job {
     photo: PhotoId,
     file: FileInfo,
@@ -66,6 +69,8 @@ struct Job {
     px: [usize; 2],
     cancel: Arc<AtomicBool>,
     done: Slot,
+    /// The render not started yet, and the frame it was asked for in: it runs on the UI thread ([`Picture::inline`]).
+    queued: Option<(Work, u64)>,
 }
 
 #[derive(Default)]
@@ -79,15 +84,38 @@ pub(crate) struct Picture {
     seen: Option<(u64, [usize; 2], f64)>,
     /// A picture is on its way (the headless tests wait for it).
     pub busy: bool,
+    /// The record of the shown photo as renders read it: photo, catalog revision, fingerprint.
+    source: Option<(PhotoId, u64, u64)>,
+    /// Render on the UI thread also where there are threads (tests).
+    pub run_inline: bool,
+    /// Held by a test, a render waits for it.
+    #[cfg(test)]
+    pub hold: Option<Arc<Mutex<()>>>,
     /// Full renders started (tests).
     pub renders: u64,
 }
 
-fn key_of(app: &LccApp, w: &Wish) -> u64 {
+/// What the shown photo is rendered from ([`lcc_engine::Session::render_fingerprint`]), worked out again only when the
+/// catalog has changed. Not the revision itself: ratings, other photos and imports would cancel a slow render forever.
+fn source_of(app: &mut LccApp, id: PhotoId) -> u64 {
+    let revision = app.session.catalog.revision;
+    if let Some((photo, at, print)) = app.export_picture.source
+        && photo == id
+        && at == revision
+    {
+        return print;
+    }
+    let print = app.session.render_fingerprint(id);
+    app.export_picture.source = Some((id, revision, print));
+    print
+}
+
+fn key_of(app: &mut LccApp, w: &Wish) -> u64 {
+    let source = source_of(app, w.photo);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     let opts = crate::export_preview::picture_opts(&w.opts).to_json().to_string();
     let device = (lcc_engine::export::export_gpu(), app.renderer.display_id());
-    (w.photo, app.session.catalog.revision, opts, w.opts.video_max_side, w.edge, device).hash(&mut h);
+    (w.photo, source, opts, w.opts.video_max_side, w.edge, device).hash(&mut h);
     h.finish()
 }
 
@@ -97,15 +125,31 @@ impl Picture {
         self.failed.as_ref().map(|(_, e)| e.as_str())
     }
 
+    /// Whether renders run on the UI thread.
+    fn inline(&self) -> bool {
+        cfg!(target_arch = "wasm32") || self.run_inline
+    }
+
+    /// Whether a render on the UI thread waits for the next frame: the page says it is loading before it pauses.
+    pub(crate) fn waiting(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| j.queued.is_some())
+    }
+
+    /// Whether the render in progress has been cancelled; `None` when there is none.
+    #[cfg(test)]
+    pub(crate) fn cancelled(&self) -> Option<bool> {
+        self.job.as_ref().map(|j| j.cancel.load(Ordering::Relaxed))
+    }
+
     /// Leaving the tab: drop the picture and stop the render (it ends at its next step).
     pub(crate) fn forget(&mut self) {
         if let Some(job) = &self.job {
             job.cancel.store(true, Ordering::Relaxed);
-            if job.done.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
+            if job.queued.is_some() || job.done.lock().unwrap_or_else(PoisonError::into_inner).is_some() {
                 self.job = None;
             }
         }
-        (self.shown, self.failed, self.frame, self.seen, self.busy) = (None, None, None, None, false);
+        (self.shown, self.failed, self.frame, self.seen, self.source, self.busy) = (None, None, None, None, None, false);
     }
 
     /// Take a finished render over.
@@ -147,6 +191,18 @@ pub(crate) fn update(app: &mut LccApp, ctx: &egui::Context, wish: Wish, paused: 
     }
     let current = state.failed.is_some() || state.shown.as_ref().is_some_and(|s| s.key == key && s.px == wish.px);
     state.busy = !paused && !current;
+    if let Some(job) = &mut state.job
+        && job.queued.is_some()
+    {
+        if job.key != key {
+            // never started: nothing to cancel or wait for
+            state.job = None;
+        } else if let Some((work, _)) = job.queued.take_if(|(_, frame)| ctx.cumulative_frame_nr() > *frame) {
+            work();
+        } else {
+            ctx.request_repaint();
+        }
+    }
     if let Some(job) = &state.job {
         // one render at a time: an outdated one is cancelled and waited for (a new size of the same render reuses it)
         if job.key != key {
@@ -197,10 +253,14 @@ fn start(app: &mut LccApp, ctx: &egui::Context, wish: Wish, key: u64) {
     let done: Slot = Arc::new(Mutex::new(None));
     // (no ✕: a stopped render leaves no result, and the picture would wait for one that never comes)
     let guard = app.session.activity.start(KIND, TASK, Cancel::Drop("a preview render that writes nothing; a newer one replaces it"));
-    let started = std::thread::Builder::new().name("lc-export-tab-preview".into()).spawn({
+    #[cfg(test)]
+    let hold = app.export_picture.hold.clone();
+    let work = {
         let (cancel, done, ctx, px, display) = (Arc::clone(&cancel), Arc::clone(&done), ctx.clone(), wish.px, display);
         move || {
             let _guard = guard;
+            #[cfg(test)]
+            let _held = hold.as_ref().map(|h| h.lock().unwrap_or_else(PoisonError::into_inner));
             let stopped = || cancel.load(Ordering::Relaxed);
             let frame = match (kept, prepared) {
                 (Some(f), _) => Ok(f),
@@ -225,9 +285,14 @@ fn start(app: &mut LccApp, ctx: &egui::Context, wish: Wish, key: u64) {
             *done.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
             ctx.request_repaint();
         }
-    });
-    match started {
-        Ok(_) => app.export_picture.job = Some(Job { photo: wish.photo, file: wish.file, key, px: wish.px, cancel, done }),
-        Err(e) => app.export_picture.failed = Some((key, format!("the preview could not be started: {e}"))),
+    };
+    let mut job = Job { photo: wish.photo, file: wish.file, key, px: wish.px, cancel, done, queued: None };
+    if app.export_picture.inline() {
+        job.queued = Some((Box::new(work), ctx.cumulative_frame_nr()));
+        ctx.request_repaint();
+    } else if let Err(e) = std::thread::Builder::new().name("lc-export-tab-preview".into()).spawn(work) {
+        app.export_picture.failed = Some((key, format!("the preview could not be started: {e}")));
+        return;
     }
+    app.export_picture.job = Some(job);
 }
