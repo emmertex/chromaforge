@@ -19,6 +19,8 @@
 //! whose interpretation was independently validated for the model and mode are converted ([`SonyLensStatus`]), and
 //! the conversion receives exactly the table the decoder applied before this record existed.
 
+use super::arw_lens_rm6::{fill_zoom, interpolate};
+use super::solve4;
 use super::sr2::SubIfd;
 use crate::lens_metadata::{
     SonyComponent, SonyCopy, SonyField, SonyFieldError, SonyLensCorrections, SonyLensGeometry, SonyLensStatus, SonySetting, SonySettingMeaning,
@@ -361,66 +363,16 @@ fn a7cr_distortion(table: &[i16; 16], active: Rect, crop: Rect) -> Option<Opcode
         return None;
     }
     let (cw, ch) = (crop.width as f64, crop.height as f64);
+    let knots = table.map(f64::from);
     let spacing = cw.hypot(ch) / 30.0;
-    let source = |r: f64| {
-        let at = r / spacing;
-        let i = (at.floor() as usize).min(14);
-        let (a, b) = (f64::from(table[i]), f64::from(table[i + 1]));
-        r * (1.0 + (a + (b - a) * (at - i as f64)) / A7CR_UNIT)
-    };
-    let border_min = cw.min(ch) / 2.0;
-    let border_max = cw.hypot(ch) / 2.0;
-    let border_ratio = |zoom: f64| {
-        (0..=4096)
-            .map(|j| {
-                let r = border_min + (border_max - border_min) * j as f64 / 4096.0;
-                source(r / zoom) / r
-            })
-            .fold(0.0, f64::max)
-    };
-    let (mut lo, mut hi) = (0.5, 2.0);
-    if border_ratio(lo) <= 1.0 || border_ratio(hi) > 1.0 {
-        return None;
-    }
-    for _ in 0..60 {
-        let mid = (lo + hi) / 2.0;
-        if border_ratio(mid) > 1.0 {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    let zoom = (lo + hi) / 2.0;
+    let source = |r: f64| r * (1.0 + interpolate(&knots, spacing, r) / A7CR_UNIT);
+    let zoom = fill_zoom(&source, cw / 2.0, ch / 2.0)?;
     let radius = (cw - 1.0).hypot(ch - 1.0) / 2.0;
-    let basis = |r: f64| {
-        let r2 = r * r;
-        [r, r * r2, r * r2 * r2, r * r2 * r2 * r2]
-    };
-    let mut matrix = [[0.0; 4]; 4];
-    let mut rhs = [0.0; 4];
-    let mut previous = -1.0;
-    for j in 0..=SAMPLES {
-        let r = j as f64 / SAMPLES as f64;
-        let mapped = source(r * radius / zoom) / radius;
-        if !mapped.is_finite() || mapped <= previous {
-            return None;
-        }
-        previous = mapped;
-        let terms = basis(r);
-        for (i, &a) in terms.iter().enumerate() {
-            rhs[i] += a * mapped;
-            for (k, &b) in terms.iter().enumerate() {
-                matrix[i][k] += a * b;
-            }
-        }
-    }
-    let mut k = solve4(matrix, rhs)?;
+    let mut k = fit_polynomial(|r| source(r * radius / zoom) / radius)?;
     // Check every displayed radius, separately from the empirical camera-JPEG validation.
     for j in 0..=32768 {
         let r = j as f64 / 32768.0;
-        let fit = basis(r).iter().zip(k).map(|(a, b)| a * b).sum::<f64>();
-        let r2 = r * r;
-        let derivative = k[0] + r2 * (3.0 * k[1] + r2 * (5.0 * k[2] + r2 * 7.0 * k[3]));
+        let (fit, derivative) = polynomial(&k, r);
         let error_px = (fit * radius - source(r * radius / zoom)).abs() * 1440.0 / cw;
         if !error_px.is_finite() || error_px > A7CR_APPROXIMATION_PX || derivative <= 0.0 {
             return None;
@@ -456,17 +408,12 @@ fn distortion(model: &str, table: &[i16; 16], active: Rect, crop: Rect) -> Optio
     }
     // Only native 3:2 framing has been validated. An in-camera aspect crop may retain a table
     // normalized to the full sensor frame; do not silently reinterpret it as the smaller crop.
-    if (crop.width as f64 / crop.height as f64 - 1.5).abs() > 0.005 {
+    if !is_3_2(crop) {
         return None;
     }
     // Interpolate fractional radial scale at evenly spaced radii from centre to cropped corner.
-    let scale = |r: f64| {
-        let at = r.clamp(0.0, 1.0) * 15.0;
-        let i = (at.floor() as usize).min(14);
-        let a = f64::from(table[i]);
-        let b = f64::from(table[i + 1]);
-        1.0 + (a + (b - a) * (at - i as f64)) / 16384.0
-    };
+    let knots = table.map(f64::from);
+    let scale = |r: f64| 1.0 + interpolate(&knots, 1.0, r.clamp(0.0, 1.0) * 15.0) / 16384.0;
     let (cw, ch) = (crop.width as f64 - 1.0, crop.height as f64 - 1.0);
     let diagonal = cw.hypot(ch);
     // Zoom until the entire rectangular output boundary is inside the source. For a piecewise-linear
@@ -474,35 +421,11 @@ fn distortion(model: &str, table: &[i16; 16], active: Rect, crop: Rect) -> Optio
     let nearest = cw.min(ch) / diagonal;
     let max_scale = (0..16).map(|i| i as f64 / 15.0).filter(|&r| r >= nearest).map(scale).fold(scale(nearest), f64::max);
     let zoom = 1.0 / max_scale;
-    let basis = |r: f64| {
-        let r2 = r * r;
-        [r, r * r2, r * r2 * r2, r * r2 * r2 * r2]
-    };
-    let mut matrix = [[0.0; 4]; 4];
-    let mut rhs = [0.0; 4];
-    let mut previous = -1.0;
-    for j in 0..=SAMPLES {
-        let r = j as f64 / SAMPLES as f64;
-        let source = r * scale(r) * zoom;
-        if source <= previous {
-            return None;
-        }
-        previous = source;
-        let terms = basis(r);
-        for (i, &a) in terms.iter().enumerate() {
-            rhs[i] += a * source;
-            for (k, &b) in terms.iter().enumerate() {
-                matrix[i][k] += a * b;
-            }
-        }
-    }
-    let mut k = solve4(matrix, rhs)?;
+    let mut k = fit_polynomial(|r| r * scale(r) * zoom)?;
     // Keep the polynomial within a fraction of a preview pixel of the file's table, and forbid folds.
     for j in 0..=SAMPLES {
         let r = j as f64 / SAMPLES as f64;
-        let fit = basis(r).iter().zip(k).map(|(a, b)| a * b).sum::<f64>();
-        let r2 = r * r;
-        let derivative = k[0] + r2 * (3.0 * k[1] + r2 * (5.0 * k[2] + r2 * 7.0 * k[3]));
+        let (fit, derivative) = polynomial(&k, r);
         if (fit - r * scale(r) * zoom).abs() > MAX_ERROR || derivative <= 0.0 {
             return None;
         }
@@ -519,28 +442,43 @@ fn distortion(model: &str, table: &[i16; 16], active: Rect, crop: Rect) -> Optio
     Some(Opcode::WarpRectilinear { planes: vec![[k[0], k[1], k[2], k[3], 0.0, 0.0]], center: frame.relative_centre(), header: Default::default() })
 }
 
-/// Small fixed-size least-squares system; partial pivoting, no input-sized allocations.
-fn solve4(mut a: [[f64; 4]; 4], mut b: [f64; 4]) -> Option<[f64; 4]> {
-    for col in 0..4 {
-        let pivot = (col..4).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
-        if !a[pivot][col].is_finite() || a[pivot][col].abs() < 1e-12 {
+/// `r·(k0 + k1·r² + k2·r⁴ + k3·r⁶)` fitted by least squares to `map` at `r = j / SAMPLES`. `None` when the map is not
+/// finite or does not rise at a sample (a fold), or the system is singular.
+///
+/// [`super::fit_radial_warp`] fits the same polynomial at 65 samples; this path keeps its 1025, on which its callers'
+/// coefficients (and saved edits rendered with them) rest.
+fn fit_polynomial(map: impl Fn(f64) -> f64) -> Option<[f64; 4]> {
+    let mut matrix = [[0.0; 4]; 4];
+    let mut rhs = [0.0; 4];
+    let mut previous = -1.0;
+    for j in 0..=SAMPLES {
+        let r = j as f64 / SAMPLES as f64;
+        let mapped = map(r);
+        if !mapped.is_finite() || mapped <= previous {
             return None;
         }
-        a.swap(col, pivot);
-        b.swap(col, pivot);
-        for row in col + 1..4 {
-            let factor = a[row][col] / a[col][col];
-            for j in col..4 {
-                a[row][j] -= factor * a[col][j];
+        previous = mapped;
+        let terms = basis(r);
+        for (i, &a) in terms.iter().enumerate() {
+            rhs[i] += a * mapped;
+            for (k, &b) in terms.iter().enumerate() {
+                matrix[i][k] += a * b;
             }
-            b[row] -= factor * b[col];
         }
     }
-    let mut x = [0.0; 4];
-    for i in (0..4).rev() {
-        x[i] = (b[i] - (i + 1..4).map(|j| a[i][j] * x[j]).sum::<f64>()) / a[i][i];
-    }
-    x.iter().all(|v| v.is_finite()).then_some(x)
+    solve4(matrix, rhs)
+}
+
+fn basis(r: f64) -> [f64; 4] {
+    let r2 = r * r;
+    [r, r * r2, r * r2 * r2, r * r2 * r2 * r2]
+}
+
+/// The fitted polynomial and its derivative at `r`.
+fn polynomial(k: &[f64; 4], r: f64) -> (f64, f64) {
+    let value = basis(r).iter().zip(k).map(|(a, b)| a * b).sum::<f64>();
+    let r2 = r * r;
+    (value, k[0] + r2 * (3.0 * k[1] + r2 * (5.0 * k[2] + r2 * 7.0 * k[3])))
 }
 
 #[cfg(test)]
@@ -1516,6 +1454,54 @@ mod tests {
                     assert_eq!(crate::decode(&dng).unwrap().opcodes.list3, full.opcodes.list3);
                 }
             }
+        }
+    }
+
+    /// The coefficients both conversions give, pinned so that a change to the shared interpolation, zoom or fit
+    /// shows: a saved edit renders through these.
+    #[test]
+    fn warp_coefficients_are_stable() {
+        let prime = [-4, -1, 3, 6, 12, 17, 23, 30, 37, 43, 50, 58, 65, 71, 76, 84];
+        let crop = Rect::new(32, 20, 9504, 6336);
+        let storage = Rect::new(0, 0, 9728, 6656);
+        let a7cr_centre = [0.4917754703402899, 0.4789631855747558];
+        for (op, k, centre) in [
+            (
+                a7cr_distortion(&A7CR_WIDE, storage, crop),
+                [1.0599599493918008, -0.2666227862388185, 0.19814773438359568, -0.07456715383751837],
+                a7cr_centre,
+            ),
+            (
+                a7cr_distortion(&prime, storage, crop),
+                [0.9947613914406395, 0.010573707889371137, -0.00792504616281757, 0.0028902945584768154],
+                a7cr_centre,
+            ),
+            (
+                distortion("ILCE-7RM4A", &TELE, Rect::new(0, 0, 9600, 6376), crop),
+                [0.9760270864225303, 0.026057965128603304, -0.0008788788472342992, -0.0006683022516542698],
+                [0.49833315970413583, 0.5],
+            ),
+            (
+                distortion("ILCE-7RM4A", &WIDE, AREA, AREA),
+                [1.0241198641729785, -0.09270818527030059, 0.05016343022408102, -0.009678059835780116],
+                [0.5, 0.5],
+            ),
+        ] {
+            let Some(Opcode::WarpRectilinear { planes, center, .. }) = op else { panic!("warp") };
+            assert!((center[0] - centre[0]).abs() < 1e-12 && (center[1] - centre[1]).abs() < 1e-12, "{center:?}");
+            for (got, want) in planes[0].iter().zip(k) {
+                assert!((got - want).abs() < 1e-10, "{got} {want}");
+            }
+        }
+    }
+
+    /// Both framing gates of the ILCE-7RM4A conversion take 3:2 within the same 0.5 %.
+    #[test]
+    fn the_conversion_takes_3_2_within_half_a_percent() {
+        for (width, ok) in [(2990, true), (3000, true), (3010, true), (2989, false), (3011, false)] {
+            let crop = Rect::new(0, 0, width, 2000);
+            assert_eq!(is_3_2(crop), ok, "{width}");
+            assert_eq!(distortion("ILCE-7RM4A", &TELE, AREA, crop).is_some(), ok, "{width}");
         }
     }
 }

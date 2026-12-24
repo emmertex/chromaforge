@@ -164,7 +164,7 @@ fn knot_spacing(model: &str, knots: usize, crop: Rect) -> Option<f64> {
 
 /// The knot table at radius `r` px: knot `i` at `i · spacing`, linear in between, the last segment extended beyond
 /// the last knot. NaN with fewer than two knots.
-fn interpolate(knots: &[f64], spacing: f64, r: f64) -> f64 {
+pub(super) fn interpolate(knots: &[f64], spacing: f64, r: f64) -> f64 {
     let t = r / spacing;
     // `as` saturates, so a huge `t` lands on the last segment; NaN fails `t > 0`
     let i = if t > 0.0 { (t as usize).min(knots.len().saturating_sub(2)) } else { 0 };
@@ -178,7 +178,7 @@ fn interpolate(knots: &[f64], spacing: f64, r: f64) -> f64 {
 /// largest `source(ρ/z)/ρ` over the border radii `ρ` in [min(x, y), hypot(x, y)] is 1, so the output crop reads
 /// only inside the source crop and touches it (at the corner for pincushion, the short-edge midpoint for barrel).
 /// Bisection over [0.5, 2]; `None` when that range holds no solution or a ratio is not finite.
-fn fill_zoom(source: &dyn Fn(f64) -> f64, x: f64, y: f64) -> Option<f64> {
+pub(super) fn fill_zoom(source: &dyn Fn(f64) -> f64, x: f64, y: f64) -> Option<f64> {
     let (near, far) = (x.min(y), x.hypot(y));
     let overshoots = |z: f64| -> Option<bool> {
         let mut worst = f64::NEG_INFINITY;
