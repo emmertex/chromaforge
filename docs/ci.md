@@ -43,7 +43,7 @@
 | Job | Runner | Scope |
 |---|---|---|
 | Corpus + fonts | self-hosted Linux | `cargo xtask corpus --download`, craft-fonts, `photocraft-corpus` (`SHA256SUMS`), full `ci` + `skips check`, uploads `nightly-ci-report` |
-| GPU lavapipe / WARP | `rust:1.100.0-bookworm` / Windows | `crates/gpu/tests/it/equivalence.rs` with `CHROMAFORGE_GPU_SOFTWARE=1` (tol: mean |Δ|<1.0, max ≤6 vs hw 0.5/3) |
+| GPU lavapipe / WARP | `rust:1.100.0-bookworm` / Windows | `crates/gpu/tests/it/equivalence.rs` with `CHROMAFORGE_GPU_SOFTWARE=1` (tol: mean |Δ|<1.0, max ≤6 vs hw 0.5/3), nextest profile `gpu-software`: one process per test, no retries, a test is killed after 6m, the first failure ends the run |
 | macOS / Windows full | mac0 / win0 | `cargo build --workspace` + `cargo xtask quarantine test` |
 | Web smoke | `rust:1.100.0-bookworm` | `packaging/web/smoke.sh` (`cargo xtask web --dev`, headless Chromium `?store=memory`) |
 | Package size | self-hosted Linux, `ubuntu:22.04` | `package-size.yml`: `packaging/linux/package.sh` (AppImage, deb, rpm, tar.gz) then `cargo xtask package-size` against `packaging/size-budget.toml`; own `lcc-nightly-*` volumes, no release, upload or secrets. Dispatch it alone to check a budget fix on its branch (`gh workflow run package-size.yml --ref <branch>`; one package build, a cold first run takes longer; needs the workflow on the default branch) |
