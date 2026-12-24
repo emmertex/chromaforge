@@ -412,7 +412,8 @@ impl PluginValues {
 }
 
 /// A restore that was committed and whose process stopped before the values moved: the next open moves them. Once a
-/// number has been given out since, the values on it are that photo's and stay.
+/// number has been given out since the restore, an open moves nothing: not that photo's values, and not those kept
+/// under this library for numbers it has not reached (a copy of the folder, further on, shares the store).
 #[test]
 fn values_a_stopped_restore_left_are_set_aside_at_the_next_open() {
     let _held = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -436,7 +437,8 @@ fn values_a_stopped_restore_left_are_set_aside_at_the_next_open() {
     let imported = s.execute("library.import", &json!({"paths": [extra.to_string_lossy()]}));
     let new_number = s.catalog.photos().map(|p| p.id.0).max().unwrap();
     drop(s);
-    let values = json!({"format": 2, "libraries": {&library: {newest.to_string(): {"job": "new photo"}}}});
+    let further = (newest + 5).to_string();
+    let values = json!({"format": 2, "libraries": {&library: {newest.to_string(): {"job": "new photo"}, &further: {"job": "further on"}}}});
     std::fs::write(plugins.join("data/com.example.p.json"), values.to_string()).unwrap();
     crate::cmd::plugins::swap_manager_for_test(Some(lcc_plugins::Manager::open(&plugins).unwrap()));
     let mut s = Session::new();
@@ -449,6 +451,7 @@ fn values_a_stopped_restore_left_are_set_aside_at_the_next_open() {
     assert_eq!(new_number, newest, "the number was given out again");
     assert_eq!(after_open, json!({"1": {"job": "kept"}}), "the discarded photo's value is off its number");
     assert_eq!(after_again[newest.to_string()]["job"], "new photo");
+    assert_eq!(after_again[further.as_str()]["job"], "further on");
 }
 
 /// An undo that stopped part-way and is completed with Roll Back brings the values back, as an undo that ran through does.
