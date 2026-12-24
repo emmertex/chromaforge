@@ -132,6 +132,21 @@ pub(crate) struct LightroomStream {
     passed: Passed,
 }
 
+/// The catalog is let go of on a thread of its own: freeing the records of 680,000 photos takes three seconds, and the stream
+/// goes on the thread that has the library (the window's), when the import is over, stopped or never began.
+impl Drop for LightroomStream {
+    fn drop(&mut self) {
+        let records = self.take_records();
+        // (without a thread they are freed here: a closure that can't be run is dropped)
+        if let Err(e) = std::thread::Builder::new().name("lightroom-free".into()).spawn(move || drop(records)) {
+            log::debug!("import: the catalog is freed on this thread: {e}");
+        }
+    }
+}
+
+/// What there is one of for every photo, collection or member of the catalog.
+type Records = (Vec<CatalogPhoto>, [BTreeMap<i64, Image>; 2], Collections, Stacks, ImportIndex);
+
 /// How many of the catalog's images the photo phases have gone past, for whoever shows how far the import is.
 #[derive(Default)]
 struct Passed {
@@ -231,6 +246,18 @@ impl LightroomStream {
     /// The catalog's path.
     pub fn source(&self) -> &str {
         &self.data.source
+    }
+
+    /// Leave the stream with nothing, for its end.
+    fn take_records(&mut self) -> Records {
+        use std::mem::take;
+        (
+            take(&mut self.data.photos),
+            [take(&mut self.masters), take(&mut self.copies)],
+            take(&mut self.book),
+            take(&mut self.stacks),
+            take(&mut self.index),
+        )
     }
 
     /// The images the photo phases go through, those that are left out included.
@@ -702,5 +729,32 @@ pub(crate) mod refused {
 
     pub(super) fn id_for(source_id: i64, ids: &Planner<'_>) -> Option<PhotoId> {
         (IMAGE.get() == Some(source_id)).then(|| ids.catalog().photos().next().map(|p| p.id)).flatten()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+
+    /// What there is one of for every photo goes to the thread that frees it: whatever stays is freed by the window's.
+    #[test]
+    fn a_stream_that_ends_keeps_no_record_of_the_catalog() {
+        let root = crate::lightroom_fixture::dir("stream-ends");
+        let lr = crate::lightroom_fixture::catalog(&root, "a", 3);
+        let count = AtomicUsize::new(0);
+        let (data, _) = crate::lightroom_catalog::read_stamped(&lr, &AtomicBool::new(false), &count, &count).unwrap();
+        let mut stream = LightroomStream::new(&crate::Session::new(), data, ImportIndex::default()).unwrap();
+        let kept = |s: &LightroomStream| {
+            let members: usize = s.book.list.iter().map(|c| c.images.len()).sum();
+            (s.images(), s.data.photos.len(), s.book.list.len(), members)
+        };
+        assert_eq!(kept(&stream), (3, 3, 2, 1));
+        let (photos, [masters, copies], book, ..) = stream.take_records();
+        assert_eq!((photos.len(), masters.len(), copies.len(), book.list.len()), (3, 3, 0, 2));
+        assert_eq!(kept(&stream), (0, 0, 0, 0));
+        drop(stream);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
