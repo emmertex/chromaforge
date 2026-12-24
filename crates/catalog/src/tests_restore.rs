@@ -2663,6 +2663,8 @@ fn removing_stale_staging_killed_part_way_can_be_done_again() {
 
 /// Recording where the restored library stands, killed at each operation: the record stays whole (the old standing or the
 /// new), an undo checked against a standing it lags is refused with nothing moved, and recording again makes it possible.
+/// (The app records once, right after the restore or finish: after a kill there, an undo can stay refused, with the
+/// set-aside files kept.)
 #[test]
 fn recording_the_standing_killed_at_every_operation_leaves_a_whole_record() {
     let template = world("rs-standing-kill");
