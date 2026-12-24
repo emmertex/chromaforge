@@ -91,7 +91,7 @@ fn bits_for(white: f32) -> u32 {
 /// rawler's as-shot coefficients (RGBE, NaN when the file has none) as multipliers with green = 1.
 fn as_shot(c: [f32; 4]) -> Option<[f32; 3]> {
     let [r, g, b, _] = c;
-    [r, g, b].iter().all(|v| v.is_finite() && *v > 0.0).then(|| [r / g, 1.0, b / g])
+    [r, g, b].iter().all(|v| v.is_finite() && *v > 0.0).then_some([r / g, 1.0, b / g])
 }
 
 /// A 3 × 3 matrix from rawler's flat one (a 4-colour matrix is not taken), when finite and not all zero.
