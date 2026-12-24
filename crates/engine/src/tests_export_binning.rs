@@ -4,11 +4,15 @@
 use serde_json::json;
 
 use crate::Session;
-use crate::media::SourceRef;
+use crate::media::{SourceLevel, SourceRef};
 
 /// A 960 × 640 RGGB DNG of smooth colour with stripes, in a scratch folder.
 fn dng(dir: &std::path::Path) -> String {
-    let (w, h) = (960usize, 640usize);
+    dng_sized(dir, 960, 640)
+}
+
+/// [`dng`] at `w` × `h`.
+fn dng_sized(dir: &std::path::Path, w: usize, h: usize) -> String {
     let data = (0..w * h)
         .map(|i| {
             let (x, y) = (i % w, i / w);
@@ -124,4 +128,47 @@ fn the_export_block_is_the_smallest_the_sensor_allows() {
     assert_eq!(crate::files::export_bin_factor(&raw, 481), None, "never fewer pixels than asked");
     assert_eq!(crate::files::export_bin_factor(&raw, 100), Some(2), "a small output still takes the smallest block");
     assert_eq!(crate::files::export_bin_factor(&raw, 0), Some(2));
+}
+
+#[test]
+fn a_viewed_raw_exports_to_the_same_picture_as_an_unviewed_one() {
+    for (w, h, edge, level) in [
+        (960, 640, 400, SourceLevel::Thumb),
+        (960, 640, 400, SourceLevel::Preview),
+        (1440, 960, 600, SourceLevel::Preview),
+        (6000, 64, 2600, SourceLevel::Full),
+    ] {
+        let case = format!("{w}x{h} to {edge} after {level:?}");
+        let dir = scratch(&format!("viewed-{w}-{edge}-{level:?}"));
+        let path = dng_sized(&dir, w, h);
+        let mut s = Session::new().with_fs();
+        let r = s.execute("library.import", &json!({"paths": [path]})).unwrap();
+        let id = lcc_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+        let unviewed = s.export_job(id, edge, edge, Default::default(), Default::default()).unwrap().run().rendered.unwrap().image;
+
+        s.source_now(id, level).unwrap();
+        let shown = s.render_job(id, edge, edge, false, true).unwrap();
+        assert!(matches!(shown.source, SourceRef::Loaded(_) | SourceRef::Fit { .. }), "{case}: the decode is in memory");
+
+        assert!(keeps_binned(&mut s, id, edge).is_some(), "{case}: the file is read again, binned");
+        let viewed = s.export_job(id, edge, edge, Default::default(), Default::default()).unwrap().run().rendered.unwrap().image;
+        assert_eq!((viewed.width, viewed.height), (unviewed.width, unviewed.height), "{case}");
+        assert!(viewed.data == unviewed.data, "{case}: looking at the photo changed the exported pixels");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn an_offline_original_still_exports_from_the_picture_in_memory() {
+    let dir = scratch("offline");
+    let path = dng(&dir);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [path]})).unwrap();
+    let id = lcc_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+    s.source_now(id, SourceLevel::Preview).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let job = s.export_job(id, 400, 400, Default::default(), Default::default()).unwrap();
+    assert!(matches!(job.source, SourceRef::Loaded(_) | SourceRef::Fit { .. }), "nothing to read: the picture in memory");
+    assert!(job.run().rendered.is_ok());
+    let _ = std::fs::remove_dir_all(&dir);
 }

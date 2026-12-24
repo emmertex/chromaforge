@@ -5080,16 +5080,17 @@ impl crate::Session {
         Ok(())
     }
 
-    /// An export of a raw that isn't decoded yet decodes it at the size the output needs (#1377): binned by the smallest
+    /// An export of a raw decodes it at the size the output needs (#1377): binned by the smallest
     /// block that leaves [`EXPORT_BIN_MARGIN`] times the source pixels the output needs, kept at that size for one
     /// Lanczos step to the output ([`LoadOptions::keep_binned`]). Instead of the preview level's block and box fit for
     /// an output up to 2560 px (sharper: on a zone plate SSIM against a full demosaic goes from 0.64–0.80 to 0.99, at
     /// the same export time), and of a demosaic of the whole sensor above (a 3000 px export from 45 MP takes about
     /// half the time and memory): measured with the `bin_sharpness` example (SSIM ≥ 0.998 against a full demosaic on
     /// the demo scenes up to 3840 px from 45 MP) and `export45_bench`. Fitting the binned picture to the margin in the
-    /// loader instead (one more Lanczos step) measured no faster. A source already decoded (the
-    /// loupe's) is used as it is; a raw with no such block (too small, or a layout that can't be binned) is
-    /// demosaiced as before.
+    /// loader instead (one more Lanczos step) measured no faster. A source already decoded (the loupe's) is left aside
+    /// and the file read again, so the export doesn't depend on whether the photo was looked at; an original known to be
+    /// missing is exported from what is in memory. An output that needs more than half the sensor uses the source as it
+    /// is; a raw with no such block (too small, or a layout that can't be binned) is demosaiced as before.
     fn bin_for_export(&mut self, id: PhotoId, job: &mut RenderJob) {
         let Some(p) = self.rendered_photo_of(id) else { return };
         if !p.develops_raw() {
@@ -5102,6 +5103,14 @@ impl crate::Session {
         let long = p.width.max(p.height) as usize;
         if long / 2 < edge {
             return;
+        }
+        // The window's decode of the photo (box-fitted for the screen, or a whole demosaic after a zoom) is a different
+        // picture from the binned one: read the file again, so an edit exports to the same file whether or not the photo
+        // was looked at first. An original that is known to be missing keeps what is in memory: there is no file to read.
+        if matches!(job.source, SourceRef::Loaded(_) | SourceRef::Fit { .. })
+            && !matches!(&p.source, Source::File { path } if self.media.availability.is_offline(path))
+        {
+            job.source = self.media.source_ref_uncached(&p, job.level);
         }
         if let SourceRef::File { max_edge, options, reduced: None, .. } = &mut job.source {
             *max_edge = edge;
