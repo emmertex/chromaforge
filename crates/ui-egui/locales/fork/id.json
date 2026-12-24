@@ -119,6 +119,7 @@
   "AI keywords stopped": "Kata kunci AI dihentikan",
   "AI masks": "Masker AI",
   "AI masks use models that aren't part of {app}. Each is a one-time download; everything else works without them.": "Masker AI memakai model yang bukan bagian dari {app}. Masing-masing cukup diunduh sekali; semua fitur lain tetap berfungsi tanpanya.",
+  "AI model problem": "Masalah model AI",
   "AI search": "Pencarian AI",
   "AI tools": "Alat AI",
   "API key": "Kunci API",

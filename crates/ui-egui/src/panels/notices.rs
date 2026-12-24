@@ -13,7 +13,13 @@ pub fn logic(app: &mut LccApp) {
     let new = app.session.take_library_warnings();
     app.notices.extend(new);
     let notices = app.session.take_notices();
-    app.notices.extend(notices.iter().map(notice_text));
+    for n in &notices {
+        let text = notice_text(n);
+        if matches!(n, lcc_engine::notice::Notice::ModelRefused { .. }) {
+            app.model_notices.push(text.clone());
+        }
+        app.notices.push(text);
+    }
     if let Some(problems) = app.font_problems.take() {
         app.notices.extend(font_notice(problems));
     }
@@ -44,6 +50,34 @@ pub fn notice_text(n: &lcc_engine::notice::Notice) -> String {
             "Changes from {device} are dated {minutes} minutes in the future, so they are held back until then. Set the clock on {device} to the right time.",
             device = device,
             minutes = minutes
+        ),
+        Notice::ModelRefused { model, why, folder } => model_refused(*model, why, folder),
+    }
+}
+
+/// An installed AI model that couldn't be loaded: what stops working and how to fix it.
+fn model_refused(model: lcc_engine::notice::RefusedModel, why: &str, folder: &str) -> String {
+    use lcc_engine::notice::RefusedModel;
+    match model {
+        RefusedModel::Subject => crate::i18n::tr_format!(
+            "The Subject model couldn't be loaded ({why}), so Subject and Background masks use the simpler built-in method. To fix it, delete {folder} and download the model again in Settings ▸ AI Models.",
+            why = why,
+            folder = folder
+        ),
+        RefusedModel::Depth => crate::i18n::tr_format!(
+            "The depth model couldn't be loaded ({why}), so Depth Range masks select nothing and Lens Blur estimates depth from the subject. To fix it, delete {folder} and download the model again in Settings ▸ AI Models.",
+            why = why,
+            folder = folder
+        ),
+        RefusedModel::Scene => crate::i18n::tr_format!(
+            "The sky and landscape model couldn't be loaded ({why}), so those masks use the built-in photo analysis. To fix it, delete {folder} and download the model again in Settings ▸ AI Models.",
+            why = why,
+            folder = folder
+        ),
+        RefusedModel::Search => crate::i18n::tr_format!(
+            "The search model in {folder} couldn't be loaded ({why}), so AI search and the features that use it don't work. To fix it, remove the model in Settings ▸ AI Models and download it again.",
+            why = why,
+            folder = folder
         ),
     }
 }
@@ -792,9 +826,16 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if let Some(text) = app.notices.first().cloned() {
         let buttons = [("noticeOk", "OK", Choice::Ok)];
         // an upgrade is news, not a problem: don't title it like one
-        let title = if text.starts_with(lcc_engine::library::UPGRADE_NOTICE_START) { "Catalog upgraded" } else { "Settings file problem" };
+        let title = if app.model_notices.contains(&text) {
+            "AI model problem"
+        } else if text.starts_with(lcc_engine::library::UPGRADE_NOTICE_START) {
+            "Catalog upgraded"
+        } else {
+            "Settings file problem"
+        };
         if plain_window(ctx, "settings-notice", title, &text, None, &buttons).is_some() {
             app.notices.remove(0);
+            app.model_notices.retain(|t| *t != text);
         }
     }
 }

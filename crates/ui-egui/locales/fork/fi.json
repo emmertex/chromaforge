@@ -118,6 +118,7 @@
   "AI keywords stopped": "Tekoälyavainsanat pysäytetty",
   "AI masks": "Tekoälymaskit",
   "AI masks use models that aren't part of {app}. Each is a one-time download; everything else works without them.": "Tekoälymaskit käyttävät malleja, jotka eivät kuulu sovellukseen {app}. Kukin on kertaluonteinen lataus; kaikki muu toimii ilman niitä.",
+  "AI model problem": "Ongelma tekoälymallissa",
   "AI search": "Tekoälyhaku",
   "AI tools": "Tekoälytyökalut",
   "API key": "API-avain",

@@ -1245,6 +1245,8 @@ pub struct LccApp {
     pub headless_host: bool,
     /// Warnings to show one at a time (damaged settings files…, issue #103).
     pub notices: Vec<String>,
+    /// Those of [`LccApp::notices`] that are about an AI model, so their window is titled for it.
+    pub model_notices: Vec<String>,
     /// Quitting (or a catalog switch) was stopped to ask first: changes couldn't be saved, or tasks are running.
     pub quit_prompt: Option<QuitPrompt>,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
@@ -1860,6 +1862,7 @@ impl LccApp {
             deferred_tabs: Vec::new(),
             headless_host: false,
             notices: vec![],
+            model_notices: vec![],
             quit_prompt: None,
             quit_confirmed: false,
             task_drain: None,

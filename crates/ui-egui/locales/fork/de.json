@@ -103,6 +103,7 @@
   "AI features run on this computer. Each needs a one-time download, and memory while it works; without a graphics card they are slow. Tick what you want now: the downloads start when you finish, and Settings ▸ AI Models changes this later.": "KI-Funktionen laufen auf diesem Computer. Jede braucht einen einmaligen Download und bei der Arbeit Arbeitsspeicher; ohne Grafikkarte sind sie langsam. Wählen Sie jetzt aus, was Sie möchten: Die Downloads beginnen, wenn Sie fertig sind, und Einstellungen → KI-Modelle ändert das später.",
   "AI keywords stopped": "KI-Stichwörter angehalten",
   "AI masks use models that aren't part of {app}. Each is a one-time download; everything else works without them.": "KI-Masken nutzen Modelle, die nicht zu {app} gehören. Jedes wird einmal heruntergeladen; alles andere funktioniert ohne sie.",
+  "AI model problem": "Problem mit KI-Modell",
   "AI search": "KI-Suche",
   "AI tools": "KI-Werkzeuge",
   "API key": "API-Schlüssel",

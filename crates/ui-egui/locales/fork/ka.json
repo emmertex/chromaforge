@@ -124,6 +124,7 @@
   "AI keywords stopped": "AI საკვანძო სიტყვები შეჩერდა",
   "AI masks": "AI ნიღბები",
   "AI masks use models that aren't part of {app}. Each is a one-time download; everything else works without them.": "AI ნიღბები იყენებს მოდელებს, რომლებიც აპში ({app}) არ შედის. თითოეული ერთჯერადად ჩამოიტვირთება; ყველაფერი დანარჩენი მათ გარეშეც მუშაობს.",
+  "AI model problem": "AI მოდელის პრობლემა",
   "AI search": "AI ძებნა",
   "AI tools": "AI ხელსაწყოები",
   "API key": "API გასაღები",

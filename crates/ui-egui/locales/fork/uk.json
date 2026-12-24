@@ -102,6 +102,7 @@
   "AI features run on this computer. Each needs a one-time download, and memory while it works; without a graphics card they are slow. Tick what you want now: the downloads start when you finish, and Settings ▸ AI Models changes this later.": "Функції ШІ працюють на цьому комп’ютері. Кожна потребує одноразового завантаження та пам’яті під час роботи; без відеокарти вони повільні. Позначте, що потрібно зараз: завантаження почнуться, коли ви завершите, а змінити це пізніше можна в Налаштування → Моделі ШІ.",
   "AI keywords stopped": "Пошук ключових слів ШІ зупинено",
   "AI masks use models that aren't part of {app}. Each is a one-time download; everything else works without them.": "ШІ-маски використовують моделі, що не входять до {app}. Кожну завантажують один раз; усе інше працює без них.",
+  "AI model problem": "Проблема з моделлю ШІ",
   "AI search": "Пошук ШІ",
   "AI tools": "Інструменти ШІ",
   "API key": "Ключ API",
