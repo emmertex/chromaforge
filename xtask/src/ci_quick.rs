@@ -77,7 +77,8 @@ pub struct Plan {
     pub parity: bool,
     /// A file under `sdk/stamp/`, or a root config file its build reads, changed: its clippy runs (`ci --quick`).
     pub stamp: bool,
-    /// A file under `crates/` or `apps/` changed: the list of on-screen messages is checked (`cargo xtask toasts`).
+    /// A file under `crates/` or `apps/` changed: the list of on-screen messages (`cargo xtask toasts`) and the list of
+    /// threads (`cargo xtask threads`) are checked.
     pub toasts: bool,
     /// What the changes were measured against, for the log and the report.
     pub base: String,
@@ -102,7 +103,7 @@ pub fn plan(changed: &[Changed], packages: &[(String, String)], base: String) ->
         if PARITY_DOCS.contains(&path) || c.gone {
             p.parity = true;
         }
-        if path.starts_with("crates/") || path.starts_with("apps/") || path.starts_with("xtask/src/toasts") {
+        if path.starts_with("crates/") || path.starts_with("apps/") || path.starts_with("xtask/src/toasts") || path.starts_with("xtask/src/threads") {
             p.toasts = true;
         }
         if path.starts_with(STAMP_DIR) || STAMP_CONFIG.contains(&path) || STAMP_CONFIG_DIRS.iter().any(|d| path.starts_with(d)) {
@@ -284,6 +285,7 @@ mod tests {
         assert!(plan(&[ch("crates/ui-egui/src/menus.rs")], &pkgs(), "b".into()).toasts);
         assert!(plan(&[ch("apps/web/src/web.rs")], &pkgs(), "b".into()).toasts);
         assert!(plan(&[ch("Cargo.lock")], &pkgs(), "b".into()).toasts, "a workspace-wide change checks everything");
+        assert!(plan(&[ch("xtask/src/threads.rs")], &pkgs(), "b".into()).toasts, "the thread list check follows its own code");
         assert!(!plan(&[ch("docs/gaps.md")], &pkgs(), "b".into()).toasts);
     }
 

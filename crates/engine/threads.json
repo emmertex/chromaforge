@@ -1,0 +1,1208 @@
+{
+  "threads": [
+    {
+      "file": "apps/android/src/app.rs",
+      "thread": "staging-clean",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "apps/android/src/app.rs",
+      "thread": "pick-answer",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "apps/app/src/appearance.rs",
+      "thread": "appearance-portal",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "apps/app/src/control_server.rs",
+      "thread": "fn start",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "apps/app/src/control_server.rs",
+      "thread": "fn start_surfaces",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "apps/app/src/control_server.rs",
+      "thread": "fn accept_one",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "apps/app/src/control_server.rs",
+      "thread": "fn serve",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "apps/app/src/control_server.rs",
+      "thread": "fn serve_lines",
+      "sort": "scoped"
+    },
+    {
+      "file": "apps/app/src/desktop_entry.rs",
+      "thread": "desktop-entry",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "apps/app/src/editors.rs",
+      "thread": "fn stdout_within",
+      "sort": "scoped"
+    },
+    {
+      "file": "apps/app/src/main.rs",
+      "thread": "lc-open-url",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "apps/app/src/main.rs",
+      "thread": "file-dialog",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "apps/app/src/main.rs",
+      "thread": "scratch-sweep",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "apps/app/src/midi.rs",
+      "thread": "midi-output",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "apps/app/src/midi.rs",
+      "thread": "midi-input",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "apps/app/src/reveal.rs",
+      "thread": "fn xdg_open_dir",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "apps/cli/src/bench_cull.rs",
+      "thread": "fn run",
+      "sort": "infra",
+      "reason": "CLI process, no activity stack"
+    },
+    {
+      "file": "apps/cli/src/catalog_migrate.rs",
+      "thread": "fn migrate_with_progress",
+      "sort": "infra",
+      "reason": "CLI process, no activity stack"
+    },
+    {
+      "file": "apps/cli/src/lib.rs",
+      "thread": "fn calibrate",
+      "sort": "infra",
+      "reason": "CLI process, no activity stack"
+    },
+    {
+      "file": "crates/camprof/src/detect.rs",
+      "thread": "fn find_by_pattern",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/catalog/src/db.rs",
+      "thread": "fn par_map",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/catalog/src/journal.rs",
+      "thread": "catalog-checkpoint",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/catalog/src/journal.rs",
+      "thread": "catalog-snapshot",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/catalog/src/local.rs",
+      "thread": "fn untouched_of",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/catalog/src/log_writer.rs",
+      "thread": "catalog-log",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/catalog/src/query.rs",
+      "thread": "fn par_filter",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/catalog/src/query.rs",
+      "thread": "fn par_each",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/catalog/src/query.rs",
+      "thread": "fn par_map_photos",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/catalog/src/query.rs",
+      "thread": "fn par_sort",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/catalog/src/query.rs",
+      "thread": "fn par_sort#2",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/denoise/src/remote.rs",
+      "thread": "denoise {peer}",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/diag/src/lib.rs",
+      "thread": "lcc-diag-writer",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/analysis_pool.rs",
+      "thread": "retouch-pool",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/apple_photos.rs",
+      "thread": "apple-photos",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/apple_photos.rs",
+      "thread": "osascript-output",
+      "sort": "caller",
+      "reason": "inside the caller's row"
+    },
+    {
+      "file": "crates/engine/src/availability.rs",
+      "thread": "lc-availability",
+      "sort": "infra",
+      "reason": "worker/pool/debounced writer owned by the session"
+    },
+    {
+      "file": "crates/engine/src/backup_task.rs",
+      "thread": "backup",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/bg_refresh.rs",
+      "thread": "fn spawn",
+      "sort": "infra",
+      "reason": "worker/pool/debounced writer owned by the session"
+    },
+    {
+      "file": "crates/engine/src/cmd/credentials.rs",
+      "thread": "fn unlock",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/credentials.rs",
+      "thread": "fn unlock_system",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/cull.rs",
+      "thread": "cull-analyze",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/cull.rs",
+      "thread": "cull-stack-bursts",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/cull.rs",
+      "thread": "find-similar",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/denoise.rs",
+      "thread": "denoise-model-install",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/face_detect.rs",
+      "thread": "faces-gpu-{what}",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/face_detect.rs",
+      "thread": "faces-tensorrt-setup",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/face_detect.rs",
+      "thread": "faces-detect",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/geocode.rs",
+      "thread": "place-names-download",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/immich.rs",
+      "thread": "fn ask",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/immich.rs",
+      "thread": "fn connect",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/immich.rs",
+      "thread": "fn status",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/immich.rs",
+      "thread": "fn start_link_pass",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/immich.rs",
+      "thread": "fn start_link_check",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/immich.rs",
+      "thread": "fn import",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/immich.rs",
+      "thread": "fn fetch_original",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/immich_collections.rs",
+      "thread": "fn tick",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/immich_collections.rs",
+      "thread": "fn start_push",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/immich_sidecars.rs",
+      "thread": "fn start",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/immich_sync.rs",
+      "thread": "fn start",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/immich_sync.rs",
+      "thread": "fn import_people",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/immich_versions.rs",
+      "thread": "fn upload_version",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/plugin_filters.rs",
+      "thread": "plugin-analyze",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/plugin_fs.rs",
+      "thread": "plugin-fs-copy",
+      "sort": "caller",
+      "reason": "inside the caller's row"
+    },
+    {
+      "file": "crates/engine/src/cmd/plugin_jobs.rs",
+      "thread": "plugin-job",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/plugin_jobs.rs",
+      "thread": "plugin-job#2",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/plugin_programs.rs",
+      "thread": "plugin-program",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/cmd/plugin_programs.rs",
+      "thread": "plugin-program#2",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/previews.rs",
+      "thread": "previews-{k}",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/previews.rs",
+      "thread": "lc-build-previews",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/previews.rs",
+      "thread": "lc-smart-previews",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/previews.rs",
+      "thread": "lc-smart-look",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/previews.rs",
+      "thread": "lc-smart-scan",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/publish.rs",
+      "thread": "fn render_batch",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/engine/src/cmd/read_originals.rs",
+      "thread": "fn probe_cancellable_with_progress",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/engine/src/cmd/recheck.rs",
+      "thread": "fn probe_cancellable_with_progress",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/engine/src/cmd/reload.rs",
+      "thread": "fn probe",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/engine/src/cmd/sensor.rs",
+      "thread": "sensor-map-{k}",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/cmd/sensor.rs",
+      "thread": "lc-sensor-maps",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/creations.rs",
+      "thread": "fn run_jobs_watched",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/engine/src/denoise.rs",
+      "thread": "denoise-gpu-setup",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/denoise.rs",
+      "thread": "denoise-card",
+      "sort": "caller",
+      "reason": "inside the caller's row"
+    },
+    {
+      "file": "crates/engine/src/denoise.rs",
+      "thread": "denoise",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/desktop.rs",
+      "thread": "program-lookup",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/desktop.rs",
+      "thread": "lookup-output",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/device_sync/roll.rs",
+      "thread": "camera-roll",
+      "sort": "infra",
+      "reason": "worker/pool/debounced writer owned by the session"
+    },
+    {
+      "file": "crates/engine/src/enhance.rs",
+      "thread": "enhance",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/expand.rs",
+      "thread": "edge fill",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/export.rs",
+      "thread": "export-{}",
+      "sort": "caller",
+      "reason": "export lanes; caller holds the export row"
+    },
+    {
+      "file": "crates/engine/src/eye_cull.rs",
+      "thread": "eye-cull",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/eye_prep.rs",
+      "thread": "eye-prep",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/eye_prep.rs",
+      "thread": "eye-prep#2",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/eye_prep.rs",
+      "thread": "eye-prep#3",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/eyes.rs",
+      "thread": "eyes",
+      "sort": "infra",
+      "reason": "worker/pool/debounced writer owned by the session"
+    },
+    {
+      "file": "crates/engine/src/face_download.rs",
+      "thread": "face-model-download",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/face_thumbs.rs",
+      "thread": "face-thumbs",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/face_thumbs.rs",
+      "thread": "face-thumbs#2",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/face_thumbs.rs",
+      "thread": "face-thumbs#3",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/faces_cluster.rs",
+      "thread": "face-clusters",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/faces_worker.rs",
+      "thread": "lcc-faces-{i}",
+      "sort": "infra",
+      "reason": "worker/pool/debounced writer owned by the session"
+    },
+    {
+      "file": "crates/engine/src/focus_scan.rs",
+      "thread": "focus-points",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/genfill.rs",
+      "thread": "genfill",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/instance.rs",
+      "thread": "instance-handoff",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/io_sched/pool.rs",
+      "thread": "lc-io-pool",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/io_sched/sched.rs",
+      "thread": "lc-io-{}",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/lens_download.rs",
+      "thread": "lens-db-download",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/lens_profiles.rs",
+      "thread": "lens-database",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/library.rs",
+      "thread": "lc-thumbs-tidy",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/library.rs",
+      "thread": "lc-keep-edited",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/media.rs",
+      "thread": "full-preview-load",
+      "sort": "infra",
+      "reason": "worker/pool/debounced writer owned by the session"
+    },
+    {
+      "file": "crates/engine/src/ml.rs",
+      "thread": "ml-model-download",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/ml.rs",
+      "thread": "keyword-categories",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/ml_captions.rs",
+      "thread": "caption-model-download",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/model_download.rs",
+      "thread": "denoise-model-download",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/plugin_background.rs",
+      "thread": "plugin-watch-look",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/plugin_background.rs",
+      "thread": "plugin-background",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/plugin_background.rs",
+      "thread": "plugin-background-hook",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/presets_save.rs",
+      "thread": "presets-save",
+      "sort": "infra",
+      "reason": "worker/pool/debounced writer owned by the session"
+    },
+    {
+      "file": "crates/engine/src/profile_bodies.rs",
+      "thread": "body-serials",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/quality_scan.rs",
+      "thread": "quality-scan",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/remote.rs",
+      "thread": "fn spawn_sha1",
+      "sort": "infra",
+      "reason": "batches follow each other while photos wait, so a row would never leave; it only reads files"
+    },
+    {
+      "file": "crates/engine/src/restore_task.rs",
+      "thread": "restore",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/segment/download.rs",
+      "thread": "sam3-download",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/segment/worker.rs",
+      "thread": "sam3",
+      "sort": "infra",
+      "reason": "worker/pool/debounced writer owned by the session"
+    },
+    {
+      "file": "crates/engine/src/sidecar_writer.rs",
+      "thread": "lc-sidecar-write",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/skip_record.rs",
+      "thread": "background-skips",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/skip_record.rs",
+      "thread": "background-skips-save",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/source_colour_scan.rs",
+      "thread": "source-colour",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/sync.rs",
+      "thread": "fn scan_with",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/engine/src/sync.rs",
+      "thread": "fn check_photos",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/engine/src/update.rs",
+      "thread": "lc-update-check",
+      "sort": "infra",
+      "reason": "runs by itself after every start and answers in a moment; nothing is stored"
+    },
+    {
+      "file": "crates/engine/src/update.rs",
+      "thread": "lc-update-download",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/update.rs",
+      "thread": "update-cleanup",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/update.rs",
+      "thread": "update-confirm",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/upright_jobs.rs",
+      "thread": "upright",
+      "sort": "row"
+    },
+    {
+      "file": "crates/engine/src/video/playback.rs",
+      "thread": "video-playback",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/video/playback.rs",
+      "thread": "video-still",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/video/playback.rs",
+      "thread": "video-audio",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/engine/src/vignetting_calibration_placement.rs",
+      "thread": "lc-vignetting-calibration-placement",
+      "sort": "infra",
+      "reason": "worker/pool/debounced writer owned by the session"
+    },
+    {
+      "file": "crates/fuzzkit/src/lib.rs",
+      "thread": "fuzz-watchdog",
+      "sort": "test",
+      "reason": "test support: a server or helper that only tests start"
+    },
+    {
+      "file": "crates/genfill/src/cloud/mock.rs",
+      "thread": "genfill-mock",
+      "sort": "test",
+      "reason": "test support: a server or helper that only tests start"
+    },
+    {
+      "file": "crates/genfill/src/cloud/mock.rs",
+      "thread": "genfill-mock-conn",
+      "sort": "test",
+      "reason": "test support: a server or helper that only tests start"
+    },
+    {
+      "file": "crates/gpu/src/ctx.rs",
+      "thread": "gpu-kernels",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/gpu/src/helper.rs",
+      "thread": "lc-gpu-helper",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/gpu/src/init.rs",
+      "thread": "lc-gpu-device",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/gpu/src/lib.rs",
+      "thread": "lc-gpu-card",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/gpu/src/lib.rs",
+      "thread": "lc-gpu-helper-pick",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/gpu/src/lib.rs",
+      "thread": "lc-gpu-init",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/gpu/src/slot.rs",
+      "thread": "gpu-recover",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/mcp/src/progress.rs",
+      "thread": "mcp-input",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/mcp/src/progress.rs",
+      "thread": "mcp-input#2",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/mcp/src/progress.rs",
+      "thread": "mcp-output",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/ml/src/queue.rs",
+      "thread": "ml-queue",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/net/src/conn.rs",
+      "thread": "lcc-net-lookup",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/net/src/lib.rs",
+      "thread": "lcc-net-cancel",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/peer/src/service.rs",
+      "thread": "fn start",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/peer/src/service.rs",
+      "thread": "peer-pair",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/peer/src/service.rs",
+      "thread": "peer-resolve",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/peer/src/service.rs",
+      "thread": "peer-check",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/peer/src/service.rs",
+      "thread": "peer-conn",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/plugins/src/updates.rs",
+      "thread": "plugin-update-deadline",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/preview/src/lib.rs",
+      "thread": "lc-preview-size",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/preview/src/lib.rs",
+      "thread": "lc-preview-write",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/preview/src/pool.rs",
+      "thread": "fn start",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/print/src/testprinter.rs",
+      "thread": "ipp-test-printer",
+      "sort": "test",
+      "reason": "test support: a server or helper that only tests start"
+    },
+    {
+      "file": "crates/psd/src/compression.rs",
+      "thread": "fn encode_rle",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/segment/src/remote.rs",
+      "thread": "fn accept_authenticated",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/segment/src/remote.rs",
+      "thread": "fn accept_authenticated#2",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/testkit/src/lib.rs",
+      "thread": "fn within",
+      "sort": "test",
+      "reason": "test support: a server or helper that only tests start"
+    },
+    {
+      "file": "crates/tether/src/ptp/ptpip.rs",
+      "thread": "fn serve",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/ui-egui/src/book.rs",
+      "thread": "book-export",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/dng_update_task.rs",
+      "thread": "dng-update",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/edit_in.rs",
+      "thread": "edit-in-control",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/ui-egui/src/edit_in.rs",
+      "thread": "edit-in-editor",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/enhance_ui.rs",
+      "thread": "enhance-preview",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/export_preview.rs",
+      "thread": "lc-export-preview",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/export_preview.rs",
+      "thread": "lc-export-preview-fit",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/export_task.rs",
+      "thread": "export",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/export_task.rs",
+      "thread": "contact-sheet",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/folder_poll.rs",
+      "thread": "fn start",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/folder_poll.rs",
+      "thread": "fn scan_changed",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/folder_poll.rs",
+      "thread": "fn os_tick",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/import.rs",
+      "thread": "lc-import",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/import.rs",
+      "thread": "fn open_with_subfolders",
+      "sort": "caller",
+      "reason": "scan guarded by scan_guard()"
+    },
+    {
+      "file": "crates/ui-egui/src/import.rs",
+      "thread": "fn rescan_with_subfolders",
+      "sort": "caller",
+      "reason": "scan guarded by scan_guard()"
+    },
+    {
+      "file": "crates/ui-egui/src/import.rs",
+      "thread": "fn browse",
+      "sort": "caller",
+      "reason": "scan guarded by scan_guard()"
+    },
+    {
+      "file": "crates/ui-egui/src/lightroom_import.rs",
+      "thread": "lc-lightroom-inspect",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/lightroom_import.rs",
+      "thread": "lc-lightroom-import",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/lightroom_import.rs",
+      "thread": "lc-lightroom-finalize",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/lightroom_publish.rs",
+      "thread": "lc-lightroom-publish-progress",
+      "sort": "caller",
+      "reason": "inside the caller's row"
+    },
+    {
+      "file": "crates/ui-egui/src/machine_test.rs",
+      "thread": "machine-test",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/map/side.rs",
+      "thread": "map-search",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/ui-egui/src/map/side.rs",
+      "thread": "map-geocode",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/map/tiles.rs",
+      "thread": "tile-cache-prune",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/ui-egui/src/map/tiles.rs",
+      "thread": "map-tile",
+      "sort": "infra",
+      "reason": "server, pool, OS helper, writer or panel lookup; read in context, short or Drop-safe"
+    },
+    {
+      "file": "crates/ui-egui/src/mask_thumbs.rs",
+      "thread": "mask-thumbs",
+      "sort": "infra",
+      "reason": "thumbnail/preview/lookup for a panel; Drop-safe"
+    },
+    {
+      "file": "crates/ui-egui/src/merge.rs",
+      "thread": "photo-merge",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/panels/cells.rs",
+      "thread": "lcc-sidecar-stat",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/ui-egui/src/panels/connections.rs",
+      "thread": "fn start_test",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/panels/connections.rs",
+      "thread": "fn list",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/panels/connections.rs",
+      "thread": "fn load_thumbs",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/panels/connections.rs",
+      "thread": "fn smart_search_box",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/panels/dialogs.rs",
+      "thread": "lc-rename-preview",
+      "sort": "infra",
+      "reason": "thumbnail/preview/lookup for a panel; Drop-safe"
+    },
+    {
+      "file": "crates/ui-egui/src/panels/dialogs.rs",
+      "thread": "lc-watermark-preview",
+      "sort": "infra",
+      "reason": "thumbnail/preview/lookup for a panel; Drop-safe"
+    },
+    {
+      "file": "crates/ui-egui/src/panels/layout_overlay.rs",
+      "thread": "lc-layout-image",
+      "sort": "infra",
+      "reason": "thumbnail/preview/lookup for a panel; Drop-safe"
+    },
+    {
+      "file": "crates/ui-egui/src/panels/left.rs",
+      "thread": "lc-missing-count",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/ui-egui/src/panels/left.rs",
+      "thread": "lc-fs-list",
+      "sort": "infra",
+      "reason": "session-owned helper, short, Drop-safe"
+    },
+    {
+      "file": "crates/ui-egui/src/panels/library_problem.rs",
+      "thread": "lc-open-progress",
+      "sort": "caller",
+      "reason": "inside the caller's row"
+    },
+    {
+      "file": "crates/ui-egui/src/panels/marketplace.rs",
+      "thread": "plugin-marketplace",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/panels/plugins.rs",
+      "thread": "plugin-export",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/panels/plugins.rs",
+      "thread": "plugin-updates",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/render_dng_task.rs",
+      "thread": "render-dng",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/run_presets_ui.rs",
+      "thread": "run-presets",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/softpaint.rs",
+      "thread": "fn paint",
+      "sort": "scoped"
+    },
+    {
+      "file": "crates/ui-egui/src/surface_plugin.rs",
+      "thread": "surface-plugin",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/sync.rs",
+      "thread": "fn open",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/sync.rs",
+      "thread": "fn start_run",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/tasks.rs",
+      "thread": "lc-task-{label}",
+      "sort": "row"
+    },
+    {
+      "file": "crates/ui-egui/src/timelapse_ui.rs",
+      "thread": "timelapse",
+      "sort": "row"
+    },
+    {
+      "file": "crates/video-export/src/native.rs",
+      "thread": "fn run",
+      "sort": "caller",
+      "reason": "inside the caller's row"
+    },
+    {
+      "file": "crates/video-export/src/native.rs",
+      "thread": "fn run#2",
+      "sort": "caller",
+      "reason": "inside the caller's row"
+    },
+    {
+      "file": "crates/webgallery/src/sftp_testserver.rs",
+      "thread": "sftp-test-server",
+      "sort": "test",
+      "reason": "test support: a server or helper that only tests start"
+    }
+  ]
+}
