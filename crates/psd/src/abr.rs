@@ -1111,6 +1111,18 @@ mod tests {
         }
     }
 
+    /// A tip over the file's budget is refused before its data is allocated or decoded: here the
+    /// data is missing, which a decode would report instead.
+    #[test]
+    fn a_tip_over_the_budget_is_refused_before_it_is_decoded() {
+        let bytes = sample_body_bytes(4, 4, 8, 0, &[]);
+        for (left, over) in [(15, true), (16, false), (17, false)] {
+            let got = read_sample_body(&mut Reader::new(&bytes), String::new(), &mut Budget(left));
+            assert_eq!(matches!(got, Err(TipError::Budget)), over, "budget {left}");
+            assert!(got.is_err(), "there is no data to decode");
+        }
+    }
+
     #[test]
     fn sampled_tips_stop_at_max_brushes_over_the_whole_file() {
         let tips = |n: usize| write_v6(1, &vec![sample("", 1, 1, 8); n], &[], &[], false).unwrap();

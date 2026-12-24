@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use lcc_plugins::{FsRoot, Group, Manager, NoHost, Permissions, Request, RequestState, cert_key};
+use lcc_plugins::{FsRoot, Group, Manager, Permissions, Request, RequestState, cert_key};
 use serde_json::{Value, json};
 
 const ID: &str = "test.model";
@@ -112,7 +112,7 @@ fn background_work_that_cant_be_saved_is_in_the_plugins_log() {
     let state = dir.join("plugins.json");
     std::fs::remove_file(&state).unwrap();
     std::fs::create_dir(&state).unwrap();
-    let r = m.run_command(ID, "go", &json!({}), &[], &mut NoHost);
+    let r = m.run_command(ID, "go", &json!({}), &[], &mut lcc_plugins::NoHost);
     assert!(r.is_ok(), "the timer started: {r:?}");
     let log = &m.get(ID).unwrap().log;
     assert!(log.iter().any(|l| l.text.contains("watches and timers couldn't be saved") && l.text.contains("plugins.json")), "{log:?}");

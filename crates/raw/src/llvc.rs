@@ -676,6 +676,9 @@ mod tests {
         assert!(inverse_53_1d_rows(&flat(0, 3), &flat(0, 1), 0).is_err());
         assert!(inverse_53_1d_cols(&flat(3, 0), &flat(1, 0), 0).is_err());
         assert!(inverse_53_1d_rows(&flat(0, 2), &flat(0, 2), 2).is_err()); // a phase of 2 is not a phase
+        // sizes that are right for phase 2's arithmetic are refused for the phase alone
+        assert!(inverse_53_1d_rows(&flat(0, 1), &flat(0, 3), 2).is_err());
+        assert!(inverse_53_1d_cols(&flat(1, 0), &flat(3, 0), 2).is_err());
         // the consistent split still gives the empty plane of the summed size
         let ok = inverse_53_1d_rows(&flat(0, 2), &flat(0, 2), 0).unwrap();
         assert_eq!((ok.width, ok.height, ok.data.len()), (0, 4, 0));

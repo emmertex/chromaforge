@@ -797,12 +797,12 @@ fn absolute(path: &str) -> String {
 
 /// The most of a program's standard output [`run_capped`] keeps: a MiB, the cap `desktop.rs`'s
 /// `command_output` puts on a short command's output. (The ids of 200 files are about 10 KB.)
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) const OUTPUT_CAP: usize = 1 << 20;
 
 /// What a reader thread of [`run_capped`] found in one pipe: its first [`OUTPUT_CAP`] bytes, and
 /// how many more there were (read and thrown away, so the program is never stalled on a full pipe).
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 type Piped = std::io::Result<(Vec<u8>, u64)>;
 
 /// Run `program` with `args` and no input, stopping it after `timeout`, and return its exit code
@@ -819,7 +819,7 @@ type Piped = std::io::Result<(Vec<u8>, u64)>;
 /// editor probe (`cmd/edit_in/editor.rs`) and `lcc-plugins`' `programs.rs` are variants of the
 /// same loop in other files; they are to share it (follow-up of review dd71 D010). macOS and
 /// Linux behave alike here; Windows has not been run.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) fn run_capped(program: &std::path::Path, args: &[String], timeout: Duration) -> Result<Output, RunError> {
     use std::io::Read;
     use std::process::{Child, Command, Stdio};
@@ -1245,7 +1245,9 @@ mod tests {
 
     /// Review dd71 D003/I002/M4-IB05: the path and album name are process arguments of every
     /// osascript run, so each is bounded and refused by `check` (before anything is started), at a
-    /// pinned boundary: the limit itself passes, one byte over does not.
+    /// pinned boundary: the limit itself passes, one byte over does not. (Unix paths: Apple Photos is
+    /// a macOS feature, and `/aaa` is not an absolute path on Windows.)
+    #[cfg(unix)]
     #[test]
     fn paths_and_album_names_are_bounded() {
         // a path of exactly MAX_PATH_BYTES passes the length rule (and is then missing); one more is too long

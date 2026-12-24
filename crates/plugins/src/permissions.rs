@@ -1206,8 +1206,11 @@ mod tests {
         (0..n).map(|i| format!("h{i}.example.com")).collect()
     }
 
+    /// An absolute path's start on this platform (`/x` is not absolute on Windows).
+    const ROOT: &str = if cfg!(windows) { "C:/" } else { "/" };
+
     fn roots(n: usize) -> Vec<FsRoot> {
-        (0..n).map(|i| FsRoot { path: format!("/r{i}"), write: false }).collect()
+        (0..n).map(|i| FsRoot { path: format!("{ROOT}r{i}"), write: false }).collect()
     }
 
     /// The limits sit where `MAX_HOSTS` / `MAX_ROOTS` say: the cap itself is allowed, one more isn't.
@@ -1228,14 +1231,14 @@ mod tests {
         assert!(Permissions { network: vec![label(61)], ..Default::default() }.validate().is_ok());
         assert!(Permissions { network: vec![label(62)], ..Default::default() }.validate().is_err(), "254 bytes");
         // the length of one root: a folder setting's limit
-        let long = |n: usize| format!("/{}", "a".repeat(n - 1));
+        let long = |n: usize| format!("{ROOT}{}", "a".repeat(n - ROOT.len()));
         let max = crate::manifest::MAX_FOLDER_BYTES;
         let one = |path: String| Permissions { fs: vec![FsRoot { path, write: false }], ..Default::default() };
         assert!(one(long(max)).validate().is_ok());
         let e = one(long(max + 1)).validate().unwrap_err();
         assert!(e.contains(&(max + 1).to_string()) && e.len() < 400, "says the size, doesn't echo the path: {e}");
-        // the root `/` and a trailing slash are roots like any other
-        assert!(one("/".into()).validate().is_ok() && one("/a/".into()).validate().is_ok());
+        // the root itself and a trailing slash are roots like any other
+        assert!(one(ROOT.into()).validate().is_ok() && one(format!("{ROOT}a/")).validate().is_ok());
         assert!(one(String::new()).validate().is_err());
     }
 

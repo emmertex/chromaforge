@@ -715,6 +715,22 @@ mod tests {
         assert!(r["note"].as_str().is_some_and(|n| n.contains("skipped 1 photo ")), "{r}");
     }
 
+    /// A held `library.add` from a photo the user changed is skipped with that photo's edits, not
+    /// attempted.
+    #[test]
+    fn a_held_add_from_a_changed_photo_is_skipped() {
+        let mut s = Session::with_demo();
+        let ids = first_ids(&mut s, 1);
+        let mut h = holding(&mut s);
+        h.set_metadata(&json!({"ids": [ids[0].to_string()], "title": "From the job"})).unwrap();
+        h.library_add(&json!({"path": "/a/b.jpg", "from": ids[0].to_string()})).unwrap();
+        let held = h.held;
+        s.execute("photo.setMeta", &json!({"ids": [ids[0]], "caption": "The user's own"})).unwrap();
+        let r = apply(&mut s, held, "Go Far (Job Test)");
+        assert_eq!((r["applied"].clone(), r["failed"].clone()), (json!(0), json!([])), "{r}");
+        assert_eq!(r["skipped"].as_array().map(Vec::len), Some(1), "{r}");
+    }
+
     /// The job's host refuses the catalog writes it doesn't hold, and `program.start`, whichever
     /// host it is over: the session's (`wait: true`) or any other. What a plug-in is told names the
     /// method.

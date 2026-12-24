@@ -243,6 +243,28 @@ pub struct Image<'a> {
     pub compressed: bool,
 }
 
+/// A header unit's `BITPIX` and axis lengths.
+fn shape(cards: &Cards<'_>) -> Result<(i64, Vec<usize>), Problem> {
+    let naxis = required_int(cards, "NAXIS", "the header has no NAXIS", "NAXIS is not a whole number")?;
+    let bitpix = required_int(cards, "BITPIX", "the header has no BITPIX", "BITPIX is not a whole number")?;
+    if !(0..=999).contains(&naxis) {
+        return Err(Problem::Card("NAXIS is not between 0 and 999"));
+    }
+    let mut axes: Vec<usize> = Vec::with_capacity(usize::try_from(naxis).unwrap_or(0));
+    for i in 1..=naxis {
+        let axis = required_int(cards, &format!("NAXIS{i}"), "an axis has no length", "an axis length is not a whole number")?;
+        axes.push(usize::try_from(axis).map_err(|_| Problem::Card("an axis length is negative or too large"))?);
+    }
+    Ok((bitpix, axes))
+}
+
+/// Where the unit after the one with these cards starts, its data starting at byte `data`.
+fn unit_end(cards: &Cards<'_>, axes: &[usize], bitpix: i64, data: usize) -> Result<usize, Problem> {
+    let pcount = count(cards, "PCOUNT", 0, "PCOUNT is not a whole number", "PCOUNT is negative")?;
+    let gcount = count(cards, "GCOUNT", 1, "GCOUNT is not a whole number", "GCOUNT is negative")?;
+    data.checked_add(unit_bytes(axes, bitpix, pcount, gcount)?).ok_or(Problem::TooLarge)
+}
+
 /// The header unit of a file's image: the primary unit's, or when that has no data (`NAXIS` 0), the first `IMAGE`
 /// extension's. A tile-compressed image (`ZIMAGE`) is found too, and said so.
 pub fn image_header(bytes: &[u8]) -> Result<Image<'_>, Problem> {
@@ -261,24 +283,13 @@ fn walk<'a>(bytes: &'a [u8], mut visit: impl FnMut(&Cards<'a>)) -> Result<Image<
         if index == 0 && cards.flag("SIMPLE") != Some(true) {
             return Err(Problem::NotStandard);
         }
-        let naxis = required_int(&cards, "NAXIS", "the header has no NAXIS", "NAXIS is not a whole number")?;
-        let bitpix = required_int(&cards, "BITPIX", "the header has no BITPIX", "BITPIX is not a whole number")?;
-        if !(0..=999).contains(&naxis) {
-            return Err(Problem::Card("NAXIS is not between 0 and 999"));
-        }
-        let mut axes: Vec<usize> = Vec::with_capacity(usize::try_from(naxis).unwrap_or(0));
-        for i in 1..=naxis {
-            let axis = required_int(&cards, &format!("NAXIS{i}"), "an axis has no length", "an axis length is not a whole number")?;
-            axes.push(usize::try_from(axis).map_err(|_| Problem::Card("an axis length is negative or too large"))?);
-        }
+        let (bitpix, axes) = shape(&cards)?;
         let compressed = cards.flag("ZIMAGE") == Some(true);
         let image = index == 0 || cards.text("XTENSION").as_deref() == Some("IMAGE") || compressed;
         if image && !axes.is_empty() {
             return Ok(Image { cards, bitpix, axes, data, compressed });
         }
-        let pcount = count(&cards, "PCOUNT", 0, "PCOUNT is not a whole number", "PCOUNT is negative")?;
-        let gcount = count(&cards, "GCOUNT", 1, "GCOUNT is not a whole number", "GCOUNT is negative")?;
-        at = data.checked_add(unit_bytes(&axes, bitpix, pcount, gcount)?).ok_or(Problem::TooLarge)?;
+        at = unit_end(&cards, &axes, bitpix, data)?;
         // a well-formed file may end here (a primary header without data and no extensions)
         if at >= bytes.len() {
             break;
@@ -317,7 +328,7 @@ pub struct Site {
 }
 
 /// A card's number: its absence, its value, or a value that is not one. A blank value (an undefined one, as the
-/// standard allows) and an empty string are absence.
+/// standard allows) and an empty or all-blank string are absence.
 enum Stated {
     Absent,
     Value(f64),
@@ -328,8 +339,13 @@ impl Cards<'_> {
     /// `key` as a number: a decimal one, or when the value is a string, degrees (and minutes, seconds) as
     /// [`sexagesimal`] reads them.
     fn angle(&self, key: &str) -> Stated {
-        let Some(raw) = self.get(key).map(str::trim).filter(|r| !r.is_empty() && *r != "''") else { return Stated::Absent };
-        let value = if raw.starts_with('\'') { self.text(key).as_deref().and_then(sexagesimal) } else { self.real(key) };
+        let Some(raw) = self.get(key).map(str::trim).filter(|r| !r.is_empty()) else { return Stated::Absent };
+        let value = match raw.strip_prefix('\'') {
+            // a closed string of blanks (`'        '`) states nothing, as `''` does
+            Some(inner) if string_end(inner).is_some() && self.text(key).is_some_and(|t| t.trim().is_empty()) => return Stated::Absent,
+            Some(_) => self.text(key).as_deref().and_then(sexagesimal),
+            None => self.real(key),
+        };
         value.map_or(Stated::Unreadable, Stated::Value)
     }
 }
@@ -433,15 +449,38 @@ impl Site {
     }
 }
 
-/// Where a FITS file's headers say it was taken (the primary header's and the image's; an extension after the image is
-/// not read). `None` for a file that is no FITS file, or whose header can't be read (the same as [`metadata`]: a file
-/// with no image, but a readable header, still has a site).
+/// Where a FITS file's headers say it was taken: every header unit's, those after the image included (a file copied
+/// byte for byte carries them too). `None` for a file that is no FITS file, or whose header up to the image can't be
+/// read (the same as [`metadata`]: a file with no image, but a readable header, still has a site). A later extension
+/// that can't be read, or more units than [`MAX_UNITS`], makes the site `unreadable`; bytes after the last unit that
+/// don't open an extension are not looked at.
 pub fn observing_site(bytes: &[u8]) -> Option<Site> {
-    let mut site = Site::default();
-    match walk(bytes, |cards| site.absorb(cards)) {
-        Ok(_) | Err(Problem::NoImage) => Some(site),
-        Err(_) => None,
+    match walk(bytes, |_| {}) {
+        Ok(_) | Err(Problem::NoImage) => {}
+        Err(_) => return None,
     }
+    let extension_at = |at: usize| bytes.get(at..).is_some_and(|rest| rest.starts_with(b"XTENSION"));
+    let mut site = Site::default();
+    let mut at = 0usize;
+    for index in 0..MAX_UNITS {
+        if index > 0 && !extension_at(at) {
+            return Some(site);
+        }
+        let Ok((cards, data)) = unit_header(bytes, at) else {
+            site.unreadable = true;
+            return Some(site);
+        };
+        site.absorb(&cards);
+        match shape(&cards).and_then(|(bitpix, axes)| unit_end(&cards, &axes, bitpix, data)) {
+            Ok(next) => at = next,
+            Err(_) => {
+                site.unreadable = true;
+                return Some(site);
+            }
+        }
+    }
+    site.unreadable |= extension_at(at);
+    Some(site)
 }
 
 /// `DATE-OBS` as the capture time: `YYYY-MM-DD`, `YYYY-MM-DDThh:mm:ss`, with a fraction of a second. With no time
@@ -780,6 +819,82 @@ mod tests {
         let site = site_of(&[kw("SITELAT", 10), kw("SITELONG", 20), kw("LAT-OBS", "x"), kw("LONG-OBS", 1)]);
         assert!(site.unreadable);
         assert_eq!(site.positions, vec![gps(10.0, 20.0, None)]);
+    }
+
+    /// A string of blanks states nothing, as an empty one does; an unclosed one is still no number.
+    #[test]
+    fn a_blank_quoted_site_card_is_no_site() {
+        for blank in ["'        '", "''", "'        ' / not set"] {
+            let cards = [card(&format!("SITELAT = {blank}")), card(&format!("SITELONG= {blank}"))];
+            assert_eq!(site_of(&cards), Site::default(), "{blank}");
+        }
+        let half = [card("SITELAT = '        '"), kw("SITELONG", 20)];
+        assert!(site_of(&half).unreadable, "a longitude alone is still a position that can't be given");
+        assert!(site_of(&[card("SITELAT = '12 30"), card("SITELONG= '        '")]).unreadable);
+    }
+
+    /// Every header's site is read, those after the image too (a byte-for-byte copy carries them);
+    /// one that can't be read is said so, and bytes that open no extension are not looked at.
+    #[test]
+    fn a_site_in_an_extension_after_the_image_is_read() {
+        let later = |cards: &[String]| {
+            let mut head = vec![text("XTENSION", "IMAGE"), kw("BITPIX", 8), kw("NAXIS", 1), kw("NAXIS1", 4)];
+            head.extend_from_slice(cards);
+            unit(&head, &[0; 4])
+        };
+        let sited = [kw("SITELAT", 30), kw("SITELONG", 40)];
+        for between in [0, 2] {
+            let mut f = fits(&[]);
+            for _ in 0..between {
+                f.extend(later(&[]));
+            }
+            f.extend(later(&sited));
+            let site = observing_site(&f).unwrap();
+            assert_eq!((site.positions, site.unreadable), (vec![gps(30.0, 40.0, None)], false), "{between}");
+        }
+        // cut off inside the later header: the card is there for another reader
+        let mut cut = fits(&[]);
+        cut.extend(later(&sited).into_iter().take(400));
+        assert!(observing_site(&cut).unwrap().unreadable);
+        // a later header whose data size can't be worked out hides whatever follows it
+        let mut bad = fits(&[]);
+        bad.extend(unit(&[text("XTENSION", "IMAGE"), kw("BITPIX", 7), kw("NAXIS", 1), kw("NAXIS1", 4)], &[0; 4]));
+        assert!(observing_site(&bad).unwrap().unreadable);
+        // padding or junk after the last unit is no header
+        let mut padded = fits(&[]);
+        padded.extend([0u8; 5000]);
+        assert_eq!(observing_site(&padded), Some(Site::default()));
+    }
+
+    /// Headers past `MAX_UNITS` are not read, and said so: at, one below and one above.
+    #[test]
+    fn a_file_of_more_header_units_than_are_read_is_unreadable() {
+        let empty = unit(&[text("XTENSION", "IMAGE"), kw("BITPIX", 8), kw("NAXIS", 0)], &[]);
+        for (units, unreadable) in [(MAX_UNITS - 1, false), (MAX_UNITS, false), (MAX_UNITS + 1, true)] {
+            let mut f = fits(&[]);
+            for _ in 1..units {
+                f.extend_from_slice(&empty);
+            }
+            assert_eq!(observing_site(&f).unwrap().unreadable, unreadable, "{units} units");
+        }
+    }
+
+    /// `HIERARCH` names are matched in any case.
+    #[test]
+    fn a_hierarch_site_name_is_matched_whatever_its_case() {
+        for name in ["ESO TEL GEOLAT", "Obs Latitude", "obs sitelong"] {
+            let site = site_of(&[card(&format!("HIERARCH {name} = -24.6253"))]);
+            assert!(site.unreadable, "{name}");
+        }
+    }
+
+    /// Geocentric coordinates are a place only within 1,000 to 10,000 km of the Earth's centre.
+    #[test]
+    fn geocentric_radius_limits_are_pinned() {
+        for (x, on_earth) in [(999_999.0, false), (1.0e6, true), (1.000_001e6, true), (9_999_999.0, true), (1.0e7, true), (10_000_001.0, false)] {
+            let site = site_of(&[kw("OBSGEO-X", x), kw("OBSGEO-Y", 0), kw("OBSGEO-Z", 0)]);
+            assert_eq!((!site.positions.is_empty(), site.unreadable), (on_earth, !on_earth), "{x}");
+        }
     }
 
     /// The edges of the angle reader: where a minute or a second stops being one, and the signs.

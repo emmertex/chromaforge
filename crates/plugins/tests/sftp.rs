@@ -126,6 +126,8 @@ struct Remote {
     stats: Vec<String>,
     /// `upload` answers one byte fewer than it took (a file that changed on the way).
     short_upload: bool,
+    /// A local file that `upload` appends to before it reads (a file still being written).
+    grows: Option<PathBuf>,
     /// How long each tick of a transfer waits before it is called (a slow server).
     slow: std::time::Duration,
 }
@@ -214,6 +216,10 @@ impl SftpConn for Conn {
         }
         let mut data = Vec::new();
         let mut buf = [0u8; 4];
+        if let Some(path) = self.0.lock().unwrap().grows.take() {
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).map_err(|e| e.to_string())?;
+            file.write_all(b"written after it was opened").map_err(|e| e.to_string())?;
+        }
         let (slow, short) = {
             let r = self.0.lock().unwrap();
             (r.slow, r.short_upload)
@@ -1016,6 +1022,55 @@ fn an_upload_that_took_fewer_bytes_than_the_file_had_says_so() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A file that grew after it was opened is cut at the size it had: the server gets no more than that.
+#[test]
+fn an_upload_of_a_growing_file_sends_the_size_it_had_when_opened() {
+    let root = folder("upgrow");
+    std::fs::write(root.join("p.jpg"), b"0123456789abcdef").unwrap();
+    let mut host = Fake::new();
+    host.remote.lock().unwrap().grows = Some(root.join("p.jpg"));
+    let r = run(
+        &root,
+        trusting(&root),
+        &[json!({"method": "sftp.upload", "params": {"server": server(), "from": at(&root, "p.jpg"), "to": "/p.jpg"}})],
+        &mut host,
+    );
+    assert_eq!(r[0], json!({"ok": {"size": 16}}), "{r:?}");
+    assert_eq!(host.remote.lock().unwrap().files.get("/p.jpg").map(Vec::as_slice), Some(&b"0123456789abcdef"[..]));
+    assert!(std::fs::metadata(root.join("p.jpg")).unwrap().len() > 16, "it did grow");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A saved server given another host key between two requests is not served on the connection that
+/// was opened under the old one.
+#[test]
+fn a_saved_server_pinned_again_gets_a_new_connection() {
+    let root = folder("repin");
+    let mut host = Fake::new();
+    let mut again = Fake::new().saved;
+    again.pin = other_key();
+    host.resaved = Some((2, again));
+    let r = run(&root, lending(&root), &[stat_of("studio", "/srv/www"), stat_of("studio", "/srv/www")], &mut host);
+    assert!(r[0].get("error").is_none(), "{r:?}");
+    assert!(r[1].get("error").is_some(), "the new pin doesn't match the server's key: {r:?}");
+    assert_eq!(host.opened.len(), 1, "{:?}", host.opened);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A saved server's key passphrase is hidden like its password.
+#[test]
+fn the_servers_words_in_an_error_hide_the_saved_key_passphrase() {
+    let root = folder("phrasetext");
+    let mut host = Fake::new();
+    host.saved.login = Some(SftpLogin::Key { pem: "-----BEGIN KEY-----".into(), passphrase: Some("saved-passphrase".into()) });
+    host.open_fails = Some("denied for saved-passphrase".into());
+    let r = run(&root, lending(&root), &[stat_of("studio", "/srv/www")], &mut host);
+    let e = err(&r[0]);
+    assert!(e.contains("denied for"), "{e}");
+    assert!(!e.contains("saved-passphrase"), "{e}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// What a server writes in an error is one line of bounded length by the time a plug-in has it,
 /// and a saved server's password in it is hidden from the plug-in's log.
 #[test]
@@ -1246,9 +1301,8 @@ fn outside_a_job_a_transfer_stops_with_the_calls_budget_or_when_the_app_stops_it
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// What every [`SftpConn`] does (the trait's documentation, as checks): the fake of these tests is
-/// held to it here, and the same function is what the real connection is held to where it can be
-/// reached (`lcc-webgallery`'s `sftp::tests`, the engine's `plugin_sftp`).
+/// What every [`SftpConn`] does (the trait's documentation, as checks). Only the fake of these tests
+/// is held to it: the real connections need a server and have no run of these checks.
 fn conn_contract(conn: &mut dyn SftpConn, dir: &str) {
     let p = |name: &str| format!("{dir}/{name}");
     assert_eq!(conn.stat(&p("missing")).unwrap(), None, "a path with nothing at it is not an error");

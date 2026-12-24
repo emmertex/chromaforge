@@ -1788,6 +1788,17 @@ pub mod transcode {
             assert!(descriptor_agrees("every value type", &data));
         }
 
+        /// Only version 16 is read, by both: the versions below it as well as above.
+        #[test]
+        fn a_descriptor_of_another_version_is_refused_alike() {
+            let data = bytes(every_value());
+            for version in [0u32, 15, 17] {
+                let mut other = data.clone();
+                other[..4].copy_from_slice(&version.to_be_bytes());
+                assert!(!descriptor_agrees(&format!("version {version}"), &other), "{version} was accepted");
+            }
+        }
+
         /// Regression: `Idnt` and `indx` were read as a bare `u32`, without the class before it.
         #[test]
         fn identifier_and_index_references_carry_a_class() {
@@ -2465,6 +2476,46 @@ mod tests {
             assert!(w.is_empty());
             assert!(little.windows(4).any(|x| x == [3, 0, 3, 0]), "channel {id}: the count table is swapped");
         }
+    }
+
+    /// A real-mask channel (-3) of a layer whose mask record has no real-mask rectangle covers the
+    /// mask's rows, not the layer's: the count table has that many entries.
+    #[test]
+    fn a_real_mask_channel_without_a_real_rect_uses_the_mask_rows() {
+        // the layer has 2 rows, its mask 3
+        let rle = [&[0u8, 3, 0, 3, 0, 3][..], &[1, 2, 3, 1, 2, 3, 1, 2, 3]].concat();
+        let mut data = one_channel_layer(0, 2, -3, 1, &rle);
+        // replace the empty extra data (its length and three zero words) with a 20-byte mask record
+        let extra = 12u32.to_be_bytes();
+        let at = data.windows(4).position(|w| w == extra).unwrap();
+        let mut record = Vec::new();
+        record.put_u32(32);
+        record.put_u32(20);
+        for n in [0i32, 0, 3, 4] {
+            record.put_i32(n);
+        }
+        record.put(&[0, 0, 0, 0]);
+        record.put_u32(0);
+        record.put_u32(0);
+        data.splice(at..at + 16, record);
+        let (little, w) = transcode_layer_info(&data, Version::Psd, ByteOrder::Big, ByteOrder::Little).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        assert!(little.windows(6).any(|x| x == [3, 0, 3, 0, 3, 0]), "all three counts are swapped");
+    }
+
+    /// An `LMsk` block kept in little-endian layout is not read as the model's global layer mask.
+    #[test]
+    fn a_foreign_order_mask_block_is_kept_not_parsed() {
+        let mut d = sample_layers();
+        // no real mask, so the foreign block is the only candidate
+        d.global_layer_mask = None;
+        let mut foreign = TaggedBlock::new(*b"LMsk", vec![0; 14]);
+        foreign.signature = *b"MIB8";
+        d.global_blocks.push(foreign.clone());
+        let (bytes, _) = d.to_bytes(ByteOrder::Big).unwrap();
+        let (back, _) = ImageSourceData::from_bytes(&bytes).unwrap();
+        assert_eq!(back.global_layer_mask, None);
+        assert!(back.global_blocks.iter().any(|b| &b.key == b"LMsk" && b.is_foreign_order()), "{:?}", back.global_blocks);
     }
 
     /// Bytes after the fixed fields of `levl` / `curv` that do not start with the extension's

@@ -239,6 +239,16 @@ impl Installed {
         self.grant.with_chosen(&chosen).intersect(&requested).without_refused(|p| self.refused.iter().any(|(r, _)| r == p))
     }
 
+    /// Drops the trusted certificates and host keys of hosts that are no longer granted or chosen
+    /// ([`Permissions::without_unreachable`]), so a host chosen again is decided again. Whether
+    /// anything went, and so the grant needs saving.
+    fn forget_unreachable_trust(&mut self) -> bool {
+        let kept = self.grant.without_unreachable(&self.chosen());
+        let forgot = kept != self.grant;
+        self.grant = kept;
+        forgot
+    }
+
     /// Where `r` stands: allowed, denied (on a date), refused (a folder that can't be granted)
     /// or never asked.
     pub fn state(&self, r: &Request) -> RequestState {
@@ -273,6 +283,11 @@ impl Installed {
                 if r.group == crate::Group::Fs {
                     v["write"] = json!(requested.fs.iter().any(|f| Some(&f.path) == r.value.as_ref() && f.write));
                     v["exists"] = json!(r.value.as_deref().is_none_or(crate::permissions::root_exists));
+                    // a folder granted for reading stays readable while the write an update added isn't
+                    // allowed: the request isn't `allowed`, yet the read is there to see and take back
+                    if !self.write_allowed(&r) && self.effective().holds(&r) {
+                        v["readHeld"] = json!(true);
+                    }
                 }
                 match self.state(&r) {
                     RequestState::Allowed => v["state"] = json!("allowed"),
@@ -2200,9 +2215,14 @@ impl Manager {
         let refused = self.refused_roots(&p.requested());
         let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
         p.refused = refused;
+        let forgot = p.forget_unreachable_trust();
         p.share_effective();
         p.push_log(line);
-        Ok(p.effective())
+        let effective = p.effective();
+        if forgot {
+            self.save()?;
+        }
+        Ok(effective)
     }
 
     /// Notes a secret value of plug-in `id` that the user typed in its Settings, so its log hides
@@ -2898,7 +2918,11 @@ impl Manager {
         let refused = self.refused_roots(&requested);
         let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
         p.refused = refused;
+        let forgot = p.forget_unreachable_trust();
         p.share_effective();
+        if forgot {
+            self.save()?;
+        }
         Ok(values)
     }
 
