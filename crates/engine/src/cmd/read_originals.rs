@@ -56,6 +56,13 @@ pub fn is_unread(p: &Photo) -> bool {
     p.copy_of.is_none() && p.content_hash.is_none() && p.kind != MediaKind::Video && p.preview_only.is_none()
 }
 
+/// Whether library photo `p` (a virtual copy too) has only what a catalog it was imported from says of its file: the
+/// original was never read. Its camera can be known, but not what only the file states: which body it is, its focus point,
+/// the exact exposure.
+pub(crate) fn never_read(p: &Photo) -> bool {
+    p.content_hash.is_none() && !p.local && p.kind != MediaKind::Video && matches!(p.source, lcc_catalog::Source::File { .. })
+}
+
 /// Up to `limit` library photos whose originals are still to be read, leaving out `skip` (those
 /// already tried this session), in id order (the order an import added them). No file-system calls.
 pub fn unread(cat: &Catalog, skip: &HashSet<PhotoId>, limit: usize) -> Vec<Unread> {

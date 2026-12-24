@@ -304,6 +304,13 @@ pub(crate) fn start_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, from: StartF
     // import defaults (Constrain Crop, a default preset, copyright), so reading its original later changes nothing
     if catalog_only {
         fill_camera(&mut p.meta, &src.image);
+        // (Lightroom's rows name no camera: its packet does. One that can't be read is reported where it is merged)
+        if !ctx.capture_one
+            && !src.xmp.is_empty()
+            && let Ok(packet) = lcc_meta::parse_xmp(&src.xmp)
+        {
+            crate::files::camera_from_packet(&mut p.meta, &packet.metadata);
+        }
         // Lightroom doesn't say whether Exif or the maker note gave it the serial number: it is kept as the one that is
         // shown and searched but tells no bodies apart, and reading the file fills in Exif's
         p.meta.maker_serial = text(&src.image, EXIF_CAMERA_SERIAL).to_string();

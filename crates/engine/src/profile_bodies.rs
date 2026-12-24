@@ -138,10 +138,17 @@ fn model_of(p: &Photo) -> &str {
     if model.is_empty() { p.meta.camera.trim() } else { model }
 }
 
-/// Photo `p`'s key ([`key`]), for raws with a camera model.
+/// Whether nobody can say yet which body took `p`: it is from a Lightroom catalog, its original was not read, and so its
+/// Exif serial number is not known. (Its camera can be, and its file name could name another body.)
+fn body_unread(p: &Photo) -> bool {
+    p.meta.camera_serial.trim().is_empty() && crate::cmd::read_originals::never_read(p)
+}
+
+/// Photo `p`'s key ([`key`]), for raws with a camera model. One whose body is not known
+/// yet ([`body_unread`]) has none.
 pub fn key_of(p: &Photo) -> Option<String> {
     let model = model_of(p);
-    if model.is_empty() || !p.develops_raw() {
+    if model.is_empty() || !p.develops_raw() || body_unread(p) {
         return None;
     }
     body(p).map(|b| key(model, &b))
@@ -267,11 +274,11 @@ impl<'a> Bodies<'a> {
     /// Photo `p`'s body key ([`key_of`]). A raw catalogued without a serial number (browsed or
     /// imported before serials were kept) is known by the serial its file states
     /// ([`FileSerials`]): read now with `wait` (a command, an import), else in the background
-    /// (a render: until it lands, the photo is known as [`key_of`] knows it). One without a camera model (imported from
-    /// a Lightroom catalog, its original not read yet) has no key, whatever its file states.
+    /// (a render: until it lands, the photo is known as [`key_of`] knows it). One without a camera model, or imported from
+    /// a Lightroom catalog with its original not read yet, has no key, whatever its file states.
     pub fn key_of(&self, p: &Photo, wait: bool) -> Option<String> {
         let model = model_of(p);
-        if model.is_empty() {
+        if model.is_empty() || body_unread(p) {
             return None;
         }
         match self.missing_serial(p, wait) {

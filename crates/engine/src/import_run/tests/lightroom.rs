@@ -71,7 +71,7 @@ const DATES: &[&str] = &["", "", "2024-01-16T12:34:56", "2026-02-30T10:00:00", "
 
 fn packet_of(attrs: &str) -> String {
     format!(
-        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" {attrs}/></rdf:RDF></x:xmpmeta>"#
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:tiff="http://ns.adobe.com/tiff/1.0/" xmlns:aux="http://ns.adobe.com/exif/1.0/aux/" xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" {attrs}/></rdf:RDF></x:xmpmeta>"#
     )
 }
 
@@ -82,6 +82,8 @@ fn packet(r: &mut Rng) -> String {
         "crs:Shadows=\"-999999\"",
         "exif:DateTimeOriginal=\"2019-01-02T03:04:05\"",
         "xmp:CreateDate=\"bad\"",
+        "tiff:Make=\"NIKON CORPORATION\" tiff:Model=\"NIKON Z 9\" aux:Lens=\"400.0 mm f/2.8\" exif:ExposureTime=\"1/250\" exif:FNumber=\"28/10\"",
+        "tiff:Make=\"Panasonic\" tiff:Model=\"DC-LX100\" aux:Lens=\"0.0 mm f/0.0\" exif:FocalLength=\"NaN\"",
         "exif:GPSLatitude=\"51,30.5N\" exif:GPSLongitude=\"0,7.5W\"",
         "crs:CropLeft=\"0.1\" crs:CropRight=\"0.9\" crs:HasCrop=\"True\"",
     ]))

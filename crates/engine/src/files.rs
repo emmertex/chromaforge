@@ -84,6 +84,41 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
     (meta, m.capture_time.as_ref().map(|d| d.to_iso()))
 }
 
+/// What Lightroom writes for the lens of a photo whose file names none.
+const LIGHTROOM_NO_LENS: &str = "0.0 mm f/0.0";
+/// The longest camera, lens or maker name taken from a catalog's packet, in characters.
+const MAX_PACKET_NAME: usize = 256;
+
+/// Give a new record the camera, lens and exposure that the packet a Lightroom catalog keeps for its photo states, as a
+/// probe of the file would put them; what the packet doesn't state stays. The times and ISO in it can be rounded, and a lens
+/// can be named by its range alone: reading the original puts that right ([`crate::cmd::convert::fill_missing_meta`]).
+/// The serial number comes from the catalog's own table ([`crate::lightroom_catalog::EXIF_CAMERA_SERIAL`]).
+pub(crate) fn camera_from_packet(m: &mut Meta, packet: &lcc_meta::Metadata) {
+    let (read, _) = meta_of(packet);
+    let name = |s: &str| s.trim().chars().take(MAX_PACKET_NAME).collect::<String>();
+    let positive = |v: Option<f32>| v.filter(|v| v.is_finite() && *v > 0.0);
+    let (make, model) = (name(&read.camera_make), name(&read.camera_model));
+    if !make.is_empty() || !model.is_empty() {
+        m.camera = lcc_catalog::camera_label(&make, &model);
+        (m.camera_make, m.camera_model) = (make, model);
+    }
+    let lens = name(&read.lens);
+    if !lens.is_empty() && lens != LIGHTROOM_NO_LENS {
+        m.lens = lens;
+    }
+    if !read.lens_make.trim().is_empty() {
+        m.lens_make = name(&read.lens_make);
+    }
+    if !read.shutter.is_empty() {
+        (m.shutter, m.exposure_time) = (read.shutter, read.exposure_time);
+    }
+    m.aperture = positive(read.aperture).or(m.aperture);
+    m.focal_mm = positive(read.focal_mm).or(m.focal_mm);
+    m.iso = read.iso.or(m.iso);
+    m.flash = read.flash.or(m.flash);
+    m.exposure_bias = read.exposure_bias.or(m.exposure_bias);
+}
+
 /// Lens corrections embedded in a raw's `OpcodeList3` (`WarpRectilinear`, `WarpRectilinear2`, `FixVignetteRadial`: a DNG's own, or the
 /// raw reader's equivalent of the camera's correction, e.g. Panasonic / Leica RW2 distortion), re-expressed for the
 /// default-cropped, EXIF-oriented image. These are the only "profile" corrections the app applies.

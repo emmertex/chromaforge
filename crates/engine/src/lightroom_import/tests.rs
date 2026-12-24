@@ -270,6 +270,145 @@ fn reading_the_original_keeps_the_serial_number_of_the_catalog_beside_exif_s() {
     }
 }
 
+/// Give the catalog's images the packets `packets` (image, then the attributes of its description).
+fn with_packets(tables: &mut Vec<Table>, packets: &[(i64, &str)]) {
+    let packet = |attrs: &str| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:tiff="http://ns.adobe.com/tiff/1.0/" xmlns:exif="http://ns.adobe.com/exif/1.0/" xmlns:exifEX="http://cipa.jp/exif/1.0/" xmlns:aux="http://ns.adobe.com/exif/1.0/aux/" {attrs}><exif:ISOSpeedRatings><rdf:Seq><rdf:li>400</rdf:li></rdf:Seq></exif:ISOSpeedRatings><exif:Flash exif:Fired="True"/></rdf:Description></rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    tables.push(Table {
+        name: "Adobe_AdditionalMetadata",
+        columns: "id_local INTEGER PRIMARY KEY, image, xmp",
+        rows: packets.iter().map(|(i, attrs)| vec![Field::Integer(*i), Field::Integer(*i), text(&packet(attrs))]).collect(),
+    });
+}
+
+/// A Z 9 with a lens, as Lightroom's packet states them.
+const Z9: &str = r#"tiff:Make="NIKON CORPORATION" tiff:Model="NIKON Z 9" aux:Lens="NIKKOR Z 24-120mm f/4 S" exifEX:LensMake="NIKON" exif:ExposureTime="1/250" exif:FNumber="56/10" exif:FocalLength="85/1" exif:ExposureBiasValue="-2/3""#;
+
+/// [`Z9`]'s camera as the library names it, the same as from the file.
+const Z9_LABEL: &str = "NIKON CORPORATION NIKON Z 9";
+
+/// The camera, lens and exposure of a photo whose original can't be read yet are what the packet its catalog keeps says, in
+/// both importers and on its virtual copy; what is no value is left out, and nothing opens the originals for it.
+#[test]
+fn a_photo_has_the_camera_lens_and_exposure_its_catalog_gives() {
+    let long = |n: usize| "x".repeat(n);
+    let named = |n: usize| format!(r#"tiff:Model="{}""#, long(n));
+    let (at, over) = (named(256), named(257));
+    let nothing =
+        r#"tiff:Make=" " aux:Lens="0.0 mm f/0.0" exif:ExposureTime="0/0" exif:FNumber="0/10" exif:FocalLength="NaN" exif:ExposureBiasValue="inf""#;
+    let packets = [
+        (1, Z9),
+        (2, nothing),
+        (3, r#"exif:ExposureTime="-1/60" exif:FNumber="1e300" exif:FocalLength="1e300""#),
+        (4, at.as_str()),
+        (5, over.as_str()),
+        (6, r#"tiff:Model="X-T10" aux:Lens="0.0 mm f/2.8""#),
+    ];
+    for folder in [true, false] {
+        let mut l = lib("camera-given");
+        if !folder {
+            l.s = session();
+        }
+        let lr = catalog_with(&l.root, "a", 8, |tables| {
+            // (a virtual copy of image 1 as well)
+            with_serials(tables, &[(1, Some(text("2000123")))]);
+            with_packets(tables, &packets);
+            // (a name as cameras write them, which names a body where nothing else does)
+            tables[2].rows[5][5] = text("_SA0006.ARW");
+            tables.last_mut().unwrap().rows.push(vec![Field::Integer(7), Field::Integer(7), text("<x:xmpmeta tiff:Model=")]);
+        });
+        // a camera body with a default profile is no reason to open an original either
+        l.s.body_profiles.insert("NIKON Z 9|2000123".into(), "lc".into());
+        l.s.body_profiles.insert("X-T10|file:SA".into(), "lc".into());
+        import(&mut l.s, &lr, json!({})).unwrap();
+        let meta = |file: &str, copy: bool| {
+            let p = l.s.catalog.photos().find(|p| p.copy_of.is_some() == copy && name(p) == file).unwrap();
+            p.meta.clone()
+        };
+        for copy in [false, true] {
+            let m = meta("1.ARW", copy);
+            assert_eq!(
+                (m.camera.as_str(), m.camera_make.as_str(), m.camera_model.as_str(), m.lens.as_str(), m.lens_make.as_str()),
+                (Z9_LABEL, "NIKON CORPORATION", "NIKON Z 9", "NIKKOR Z 24-120mm f/4 S", "NIKON")
+            );
+            assert_eq!((m.shutter.as_str(), m.exposure_time), ("1/250", Some(1.0 / 250.0)));
+            assert_eq!((m.aperture, m.focal_mm, m.iso), (Some(5.6), Some(85.0), Some(400)));
+            assert_eq!((m.exposure_bias, m.flash), (Some(-2.0 / 3.0), Some(true)));
+        }
+        for file in ["2.ARW", "3.ARW", "7.ARW", "8.ARW"] {
+            let m = meta(file, false);
+            assert_eq!((m.camera, m.lens, m.shutter), (String::new(), String::new(), String::new()), "{file}");
+            assert_eq!((m.exposure_time, m.aperture, m.focal_mm, m.exposure_bias), (None, None, None, None), "{file}");
+        }
+        assert_eq!((meta("4.ARW", false).camera, meta("5.ARW", false).camera_model), (long(256), long(256)));
+        // (only the one text Lightroom has for "no lens" is none)
+        assert_eq!(meta("_SA0006.ARW", false).lens, "0.0 mm f/2.8");
+        assert_eq!((meta("_SA0006.ARW", false).camera.as_str(), meta("_SA0006.ARW", false).camera_make.as_str()), ("X-T10", ""));
+        // which body it is, only the file says: none is listed but the two with a default, and none is asked for
+        let bodies = l.s.execute("profiles.bodies", &json!({})).unwrap();
+        assert!(bodies["bodies"].as_array().unwrap().iter().all(|b| b["photos"] == 0), "{bodies}");
+        assert!(l.s.catalog.photos().all(|p| p.develop.profile.camera.is_empty() && crate::profile_bodies::key_of(p).is_none()));
+        assert_eq!(l.s.file_serials.asked(), 0, "in a folder: {folder}");
+    }
+}
+
+/// With its camera known, a raw's Custom white balance is Lightroom's own Kelvin and tint. Without, it can't be placed, and
+/// the photo stays As Shot.
+#[test]
+fn a_custom_white_balance_is_kept_where_the_packet_names_the_camera() {
+    for folder in [true, false] {
+        let mut l = lib("camera-white");
+        if !folder {
+            l.s = session();
+        }
+        let lr = catalog_with(&l.root, "a", 3, |tables| {
+            with_packets(tables, &[(1, Z9), (2, r#"tiff:Make="Nobody" tiff:Model="No Such Camera""#)]);
+            tables[4].rows = (1..=3)
+                .map(|i| vec![Field::Integer(i), Field::Integer(i), text(r#"s = { WhiteBalance = "Custom", Temperature = 4300, Tint = 12 }"#)])
+                .collect();
+        });
+        import(&mut l.s, &lr, json!({})).unwrap();
+        let white = |file: &str| l.s.catalog.photos().find(|p| name(p) == file).unwrap().develop.wb;
+        let w = white("1.ARW");
+        assert_eq!((w.mode, w.scale, w.temp, w.tint), (lcc_develop::WbMode::Custom, lcc_develop::WbScale::Kelvin, 4300.0, 12.0));
+        for file in ["2.ARW", "3.ARW"] {
+            assert_eq!(white(file).mode, lcc_develop::WbMode::AsShot, "{file}");
+        }
+    }
+}
+
+/// Importing again finds the photos as they are, and gives those imported before the packets were read for it no camera.
+#[test]
+fn importing_again_changes_no_camera() {
+    for folder in [true, false] {
+        for first_has_them in [true, false] {
+            let mut l = lib("camera-again");
+            if !folder {
+                l.s = session();
+            }
+            let tables = |tables: &mut Vec<Table>| with_packets(tables, &[(1, Z9), (2, Z9)]);
+            let plain = catalog(&l.root, "a", 2);
+            if first_has_them {
+                catalog_with(&l.root, "a", 2, tables);
+            }
+            import(&mut l.s, &plain, json!({})).unwrap();
+            let lr = catalog_with(&l.root, "a", 2, tables);
+            for update in [false, true] {
+                let more = if folder { json!({"updateExisting": update, "confirmImport": true}) } else { json!({"updateExisting": update}) };
+                let r = import(&mut l.s, &lr, more).unwrap();
+                if folder && first_has_them {
+                    assert_eq!((&r["added"], &r["updated"], &r["unchanged"]), (&json!(0), &json!(0), &json!(2)), "{r}");
+                }
+                let cameras: Vec<&str> = l.s.catalog.photos().map(|p| p.meta.camera.as_str()).collect();
+                assert_eq!(cameras, [if first_has_them { Z9_LABEL } else { "" }; 2], "in a folder: {folder}, update: {update}");
+            }
+        }
+    }
+}
+
 /// A photo that is in the library keeps what it has: importing again fills in no serial number, with Update Existing or
 /// without, in both importers.
 #[test]
