@@ -8,14 +8,17 @@
 //!
 //! What goes with a photo:
 //! - its virtual copies (they share its file and would be left without one);
+//! - its companion JPEG (issue #1692), with that JPEG's own sidecar, unless a staying photo uses it;
 //! - its XMP sidecar: `<file>.xmp`, and `<stem>.xmp` unless another file in the folder shares the
 //!   stem (`IMG_1.CR3` beside `IMG_1.JPG`: the stem sidecar may be the JPEG's too, so it stays).
 //!   When both leave, `<stem>.xmp` goes only once both originals went: a JPEG whose trash failed
 //!   or was cancelled stays, and keeps it.
 //!
 //! What stays:
-//! - a file another photo still uses (a virtual copy deleted on its own): the photo only leaves
-//!   the library, like Lightroom Classic's Remove;
+//! - a file another photo still uses (a virtual copy deleted on its own, or a second record of one
+//!   file, spelled another way): the photo only leaves the library, like Lightroom Classic's Remove;
+//! - a symbolic link standing for a photo's file: the trash would take the link and leave the file,
+//!   so the photo stays and the report says so;
 //! - a photo whose file isn't there (a disk that isn't connected) or couldn't be moved to the
 //!   trash: it stays in the library and the report says why, so no photo leaves the library
 //!   while its file is still somewhere on disk.
@@ -100,6 +103,35 @@ fn trash_each(trash: &TrashFn, paths: &[PathBuf]) -> Vec<std::result::Result<(),
 pub(crate) struct Group {
     pub photos: Vec<PhotoId>,
     pub original: PathBuf,
+    /// The raw's companion JPEGs that no staying photo uses: each goes once every group naming it has gone.
+    pub companions: Vec<PathBuf>,
+    /// Staying photos' files of the same name under another path: the worker asks the disk whether one of them is this
+    /// very file (a linked folder, say) before it goes.
+    pub same_name: Vec<PathBuf>,
+}
+
+/// The file name of `path` as a volume that ignores case and Unicode form compares it, to find the few staying photos
+/// worth comparing with a leaving file (a whole-path key for every photo of a large library would take seconds).
+fn name_key(path: &str) -> String {
+    let name = Path::new(path).file_name().map_or_else(|| path.into(), |n| n.to_string_lossy());
+    if name.is_ascii() { name.to_ascii_lowercase() } else { crate::sidecar_owner::fold(&name) }
+}
+
+/// The staying photos' uses of files with a leaving file's name: `(path, it is a companion)`.
+type Staying<'a> = HashMap<String, Vec<(&'a str, bool)>>;
+
+/// Whether one of `uses` is the file at `path`: the same path as the engine decides that
+/// ([`crate::sidecar_owner::path_key`]), unless the spellings differ and the disk says they are two files (a
+/// case-sensitive volume holding `a.jpg` and `A.jpg`).
+fn used_by<'a>(path: &str, uses: impl Iterator<Item = &'a str>) -> bool {
+    let key = crate::sidecar_owner::path_key(path);
+    let mut uses = uses;
+    uses.any(|u| u == path || (crate::sidecar_owner::path_key(u) == key && !two_files(u, path)))
+}
+
+/// Both are on disk and they are not one file.
+fn two_files(a: &str, b: &str) -> bool {
+    matches!((file_identity(Path::new(a)), file_identity(Path::new(b))), (Some(x), Some(y)) if x != y)
 }
 
 /// What Delete from Disk would do with a set of photos, from the catalog alone (no file is
@@ -128,32 +160,56 @@ pub(crate) fn plan(cat: &Catalog, targets: &[PhotoId]) -> Plan {
             _ => plan.no_file.push(*id),
         }
     }
-    // files a photo that stays (in the library, in Recently Deleted or seen in Local) still uses
-    let shared: HashSet<&str> = cat
-        .photos()
-        .filter(|p| !leaving.contains(&p.id))
-        .filter_map(|p| match &p.source {
-            Source::File { path } if by_path.contains_key(path) => Some(path.as_str()),
+    // the companion JPEG of each leaving raw (any record of the file may hold it)
+    let mut companions: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for id in &leaving {
+        let Some(p) = cat.photo(*id) else { continue };
+        let (Source::File { path }, Some(c)) = (&p.source, p.companion_jpeg.as_deref()) else { continue };
+        let Some((path, _)) = by_path.get_key_value(path.as_str()) else { continue };
+        // (a JPEG that is a leaving photo of its own has a group of its own)
+        if !c.is_empty() && !by_path.contains_key(c) && crate::sidecar_owner::path_key(c) != crate::sidecar_owner::path_key(path) {
+            companions.entry(path.as_str()).or_default().insert(c);
+        }
+    }
+    let wanted: HashSet<String> = by_path.keys().map(|p| name_key(p)).chain(companions.values().flatten().map(|c| name_key(c))).collect();
+    // what a photo that stays (in the library, in Recently Deleted or seen in Local) still uses, of those names
+    let mut staying = Staying::new();
+    for p in cat.photos().filter(|p| !leaving.contains(&p.id)) {
+        let file = match &p.source {
+            Source::File { path } => Some((path.as_str(), false)),
             _ => None,
-        })
-        .collect();
+        };
+        for (path, companion) in file.into_iter().chain(p.companion_jpeg.as_deref().map(|c| (c, true))) {
+            let name = name_key(path);
+            if wanted.contains(&name) {
+                staying.entry(name).or_default().push((path, companion));
+            }
+        }
+    }
+    let uses = |path: &str| staying.get(&name_key(path)).map(Vec::as_slice).unwrap_or_default();
     for (path, photos) in &by_path {
-        if shared.contains(path.as_str()) {
+        let others = uses(path);
+        if used_by(path, others.iter().filter(|(_, companion)| !companion).map(|(p, _)| *p)) {
             plan.keep_file.extend(photos.iter().map(|id| (*id, path.clone())));
             continue;
         }
-        plan.groups.push(Group { photos: photos.clone(), original: PathBuf::from(path) });
+        let companions: Vec<PathBuf> =
+            companions.get(path.as_str()).into_iter().flatten().filter(|c| !used_by(c, uses(c).iter().map(|(p, _)| *p))).map(PathBuf::from).collect();
+        let same_name = others.iter().filter(|(_, companion)| !companion).map(|(p, _)| PathBuf::from(p)).collect();
+        plan.groups.push(Group { photos: photos.clone(), original: PathBuf::from(path), companions, same_name });
     }
     plan
 }
 
-/// The originals of `plan` that go to the trash (the set [`Folders`] takes).
+/// The photo files of `plan` that go to the trash, originals and companions (the set [`Folders`] takes).
 fn originals(plan: &Plan) -> HashSet<PathBuf> {
-    plan.groups.iter().map(|g| g.original.clone()).collect()
+    plan.groups.iter().flat_map(|g| std::iter::once(&g.original).chain(&g.companions)).cloned().collect()
 }
 
 /// One folder's listing, read once for a whole Delete from Disk. The sidecar and shared-stem
 /// questions for every file of the folder are answered from it, with no further file-system call.
+/// What is a sidecar, what shares a stem and which spellings are one file are
+/// [`crate::sidecar_owner`]'s to say; this only keeps its answers in a table.
 ///
 /// Issue #692: listing the folder again for each file, and asking the file system about every
 /// entry each time, took half an hour for 800 photos in one folder on Windows. A listing read
@@ -161,83 +217,63 @@ fn originals(plan: &Plan) -> HashSet<PathBuf> {
 /// meanwhile is among `leaving` or a sidecar, and neither counts as sharing a stem.
 #[derive(Debug, Default)]
 pub(crate) struct FolderIndex {
-    /// The folder could be listed; when it couldn't, every stem counts as shared, so no
-    /// `<stem>.xmp` goes (the `<file>.xmp` form isn't found either).
-    listed: bool,
-    files: Vec<String>,
-    /// Every entry's spelling, files and folders alike.
-    spellings: HashSet<String>,
-    /// The entries that aren't sidecars (files and folders), by their stem compared without case.
-    by_stem: HashMap<String, Vec<String>>,
-    /// The names of the originals leaving from this folder.
-    leaving: Vec<String>,
+    /// The folder's names; `None` when it couldn't be listed (every stem then counts as shared, and no
+    /// sidecar is named).
+    names: Option<Vec<String>>,
+    /// Per stem, how many photo files of the folder that are not leaving have it.
+    staying: HashMap<String, usize>,
 }
 
 impl FolderIndex {
-    /// Lists `dir` (`""` means the current folder) once. The entries' types come with the listing
-    /// on most platforms; only a symbolic link needs a look at its target.
+    /// Lists `dir` (`""` means the current folder) once.
     fn read(dir: &Path, leaving: &HashSet<PathBuf>) -> Self {
-        let listing = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-        let mut index = Self {
-            leaving: leaving
-                .iter()
-                .filter(|l| l.parent() == Some(dir))
-                .filter_map(|l| l.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .collect(),
-            ..Self::default()
-        };
-        let Ok(entries) = std::fs::read_dir(listing) else { return index };
-        index.listed = true;
-        for e in entries.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let is_file = match e.file_type() {
-                Ok(t) if !t.is_symlink() => t.is_file(),
-                _ => e.path().is_file(),
-            };
-            if is_file {
-                index.files.push(name.clone());
-            }
-            let as_path = Path::new(&name);
-            let is_sidecar = as_path.extension().is_some_and(|x| x.eq_ignore_ascii_case("xmp"));
-            if let Some(stem) = as_path.file_stem().filter(|_| !is_sidecar) {
-                index.by_stem.entry(stem.to_string_lossy().to_lowercase()).or_default().push(name.clone());
-            }
-            index.spellings.insert(name);
+        let Some(names) = crate::sidecar_owner::list(dir) else { return Self::default() };
+        let leaving = leaving.iter().filter(|l| l.parent() == Some(dir)).filter_map(|l| l.file_name()).map(|n| n.to_string_lossy().into_owned());
+        Self::of(names, leaving.collect())
+    }
+
+    /// The table for a folder listed as `names`, the photo files named `leaving` going.
+    fn of(names: Vec<String>, leaving: Vec<String>) -> Self {
+        let exact: HashSet<&str> = names.iter().map(String::as_str).collect();
+        let mut folded: HashMap<String, Vec<&str>> = HashMap::new();
+        for n in &names {
+            folded.entry(crate::sidecar_owner::fold(n)).or_default().push(n);
         }
-        index
+        // the listed entries the leaving files are (a catalog path may spell one in another case or Unicode form)
+        let gone: HashSet<&str> = leaving
+            .iter()
+            .flat_map(|n| match exact.get(n.as_str()) {
+                Some(listed) => vec![*listed],
+                None => folded.get(&crate::sidecar_owner::fold(n)).cloned().unwrap_or_default(),
+            })
+            .collect();
+        let mut staying = HashMap::new();
+        for n in names.iter().filter(|n| !gone.contains(n.as_str())) {
+            if let Some(stem) = crate::sidecar_owner::stem_key(n) {
+                let count: &mut usize = staying.entry(stem).or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+        Self { names: Some(names), staying }
     }
 
-    /// Whether the listed entry `name` is the file `other` names: the same spelling, or the same
-    /// letters in another case while the folder doesn't list `other`'s spelling (one file under
-    /// two spellings on a case-insensitive volume; a case-sensitive folder holding `IMG.JPG` and
-    /// `img.jpg` lists both, and they are two files).
-    fn is_entry_of(&self, name: &str, other: &str) -> bool {
-        name == other || (name.to_lowercase() == other.to_lowercase() && !self.spellings.contains(other))
-    }
-
-    /// Another entry of the folder, not a sidecar and not among the originals leaving, has
-    /// `original`'s stem (compared without case). A folder that couldn't be listed counts as
-    /// shared: the sidecar stays.
+    /// A photo file of the folder that is not leaving has `original`'s stem. A folder that couldn't be listed counts
+    /// as shared: the sidecar stays.
     fn stem_shared(&self, original: &str) -> bool {
-        if !self.listed {
-            return true;
-        }
-        let Some(stem) = Path::new(original).file_stem() else { return true };
-        self.by_stem
-            .get(&stem.to_string_lossy().to_lowercase())
-            .is_some_and(|names| names.iter().any(|n| !self.is_entry_of(n, original) && !self.leaving.iter().any(|l| self.is_entry_of(n, l))))
+        self.names.is_none() || self.staying.contains_key(&crate::sidecar_owner::folded_stem(original))
     }
 
     /// The XMP sidecars of `original` (a file of this folder) that go with it: `<file>.xmp`
-    /// always, `<stem>.xmp` only when no other file in the folder (besides the originals leaving)
+    /// always, `<stem>.xmp` only when no photo file of the folder (besides the ones leaving)
     /// shares its stem. Only listed files are named.
     fn sidecars_of(&self, original: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
-        let (Some(name), Some(dir)) = (original.file_name(), original.parent()) else { return (Vec::new(), Vec::new()) };
+        let (Some(name), Some(dir), Some(names)) = (original.file_name(), original.parent(), &self.names) else {
+            return (Vec::new(), Vec::new());
+        };
         let name = name.to_string_lossy();
-        let (whole, stem) = sidecar_names(&name, &self.files);
+        let (whole, stem) = sidecar_names(&name, names);
         let whole = whole.into_iter().map(|n| dir.join(n)).collect();
-        if stem.is_empty() || self.stem_shared(&name) {
+        if self.stem_shared(&name) {
             return (whole, Vec::new());
         }
         (whole, stem.into_iter().map(|n| dir.join(n)).collect())
@@ -274,12 +310,15 @@ impl Folders {
         self.indexes.get(dir).map(|i| i.sidecars_of(original)).unwrap_or_default()
     }
 
-    /// The originals leaving from `sidecar`'s folder whose stem is the stem sidecar's (compared
-    /// without case): `IMG_1.CR3` and `IMG_1.JPG` for `IMG_1.xmp`.
+    /// The photo files leaving from `sidecar`'s folder whose stem is the stem sidecar's:
+    /// `IMG_1.CR3` and `IMG_1.JPG` for `IMG_1.xmp`.
     fn stem_partners(&self, sidecar: &Path) -> Vec<&PathBuf> {
-        let (Some(dir), Some(stem)) = (sidecar.parent(), sidecar.file_stem()) else { return Vec::new() };
-        let stem = stem.to_string_lossy().to_lowercase();
-        self.leaving.iter().filter(|l| l.parent() == Some(dir) && l.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase() == stem)).collect()
+        let (Some(dir), Some(name)) = (sidecar.parent(), sidecar.file_name()) else { return Vec::new() };
+        let stem = crate::sidecar_owner::folded_stem(&name.to_string_lossy());
+        self.leaving
+            .iter()
+            .filter(|l| l.parent() == Some(dir) && l.file_name().is_some_and(|n| crate::sidecar_owner::folded_stem(&n.to_string_lossy()) == stem))
+            .collect()
     }
 
     /// How many folders were listed so far.
@@ -310,9 +349,9 @@ pub struct Job {
 }
 
 impl Job {
-    /// How many originals go to the trash (the progress total).
+    /// How many photo files go to the trash: originals and companion JPEGs.
     pub fn files(&self) -> usize {
-        self.plan.groups.len()
+        photo_files(&self.plan)
     }
 }
 
@@ -322,13 +361,26 @@ pub struct Outcome {
     plan: Plan,
     remove: Vec<PhotoId>,
     trashed: Vec<String>,
+    /// Originals that did not go: their photos stay in the library.
     failed: Vec<(String, String)>,
+    /// Sidecars and companion JPEGs of photos that did go which are still on disk.
+    left: Vec<(String, String)>,
+    /// Files found to be a staying photo's too, so left where they are.
+    kept: Vec<String>,
     cancelled: usize,
 }
 
+/// How many photo files `plan` sends to the trash (a companion two raws name counts once).
+fn photo_files(plan: &Plan) -> usize {
+    let companions: HashSet<&PathBuf> = plan.groups.iter().flat_map(|g| &g.companions).collect();
+    plan.groups.len().saturating_add(companions.len())
+}
+
 /// Which file `path` is (`None`: nothing there): two spellings of one file on a case-insensitive
-/// disk give the same answer, and so does a file renamed in place, but not a new file put at the
-/// path. Where the platform can't say (not Unix), the path and the file's size and modified time.
+/// disk give the same answer. On Unix a file renamed in place keeps its answer and a new file put at
+/// the path does not. Where the platform can't say (not Unix), it is the path without case and the
+/// file's size and modified time (to the second), which a same-sized file written within that second
+/// would also give.
 fn file_identity(path: &Path) -> Option<(u64, u64, String)> {
     let m = std::fs::symlink_metadata(path).ok()?;
     #[cfg(unix)]
@@ -364,6 +416,10 @@ pub fn prepare(s: &mut Session, p: &Value) -> Result<Job> {
     // made first, and a write stuck on a share that stopped answering refuses the delete before anything goes
     // (issue #1588, entry 8)
     s.settle_sidecar_writes()?;
+    // (the command is refused while a backup is built; the app's background run comes here without the command)
+    if s.backup_running() {
+        return Err(EngineError::Other("a backup of the catalog is being made; delete from disk when it is finished".into()));
+    }
     let plan = plan(&s.catalog, &targets);
     let folders = Folders::new(originals(&plan));
     Ok(Job { plan, folders, trash })
@@ -391,6 +447,12 @@ pub fn trash_files_into(job: Job, task: &crate::activity::TaskHandle, record: &s
     let total = u64::try_from(plan.groups.len()).unwrap_or(u64::MAX);
     // the originals that went to the trash, and the stem sidecars (`IMG_1.xmp`) to send after them
     let (mut gone, mut shared_stem) = (HashSet::<PathBuf>::new(), BTreeSet::<PathBuf>::new());
+    // how many groups still hold each companion back
+    let mut holds: HashMap<PathBuf, usize> = HashMap::new();
+    for c in plan.groups.iter().flat_map(|g| &g.companions) {
+        let n = holds.entry(c.clone()).or_default();
+        *n = n.saturating_add(1);
+    }
     let mut done = 0usize;
     for batch in plan.groups.chunks(TRASH_BATCH) {
         if task.is_cancelled() {
@@ -418,14 +480,26 @@ pub fn trash_files_into(job: Job, task: &crate::activity::TaskHandle, record: &s
                     out.failed.push((shown(&g.original), "this is a folder, not a photo's file".into()));
                     continue;
                 }
+                // the trash would take the link and leave the file it points at
+                Ok(m) if m.file_type().is_symlink() => {
+                    out.failed.push((shown(&g.original), "this is a link to a file elsewhere, which would stay on disk".into()));
+                    continue;
+                }
                 Ok(_) => {}
+            }
+            // a staying photo's path leads to this very file (through a linked folder, say): only the record goes
+            let here = file_identity(&g.original);
+            if here.is_some() && g.same_name.iter().any(|p| file_identity(p) == here) {
+                out.kept.push(shown(&g.original));
+                out.remove.extend(g.photos.iter().copied());
+                continue;
             }
             // from the folder's listing, read before its first file goes (see `FolderIndex`)
             let (sidecars, stem) = folders.split_sidecars_of(&g.original);
             ready.push((g, sidecars, stem));
         }
         let originals: Vec<PathBuf> = ready.iter().map(|(g, _, _)| g.original.clone()).collect();
-        let mut sidecars = Vec::new();
+        let (mut sidecars, mut companions) = (Vec::new(), Vec::new());
         for ((g, own, stem), r) in ready.into_iter().zip(trash_each(&trash, &originals)) {
             if let Err(e) = r {
                 out.failed.push((shown(&g.original), e));
@@ -437,14 +511,52 @@ pub fn trash_files_into(job: Job, task: &crate::activity::TaskHandle, record: &s
             // a stem sidecar may be another leaving photo's too: decided once every original's outcome is known
             shared_stem.extend(stem);
             sidecars.extend(own);
+            // a companion goes with the last group naming it
+            for c in &g.companions {
+                if let Some(n) = holds.get_mut(c) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        companions.push(c.clone());
+                    }
+                }
+            }
         }
+        companions.retain(|c| match std::fs::symlink_metadata(c) {
+            Ok(m) if m.is_file() => {
+                let (own, stem) = folders.split_sidecars_of(c);
+                sidecars.extend(own);
+                shared_stem.extend(stem);
+                true
+            }
+            Ok(_) => {
+                out.left.push((shown(c), "the companion is a link or a folder, not a photo's file".into()));
+                false
+            }
+            // nothing there to move: it holds no sidecar back
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                gone.insert(c.clone());
+                false
+            }
+            Err(e) => {
+                out.left.push((shown(c), e.to_string()));
+                false
+            }
+        });
         // (on a case-insensitive disk `a.xmp` and `a.XMP` are one file: sent once)
         let mut seen = HashSet::new();
         sidecars.retain(|sc| sc.is_file() && seen.insert(file_identity(sc)));
-        for (sc, r) in sidecars.iter().zip(trash_each(&trash, &sidecars)) {
+        // companions and sidecars in one call
+        let of_companions = companions.len();
+        companions.append(&mut sidecars);
+        for (i, (path, r)) in companions.iter().zip(trash_each(&trash, &companions)).enumerate() {
             match r {
-                Ok(()) => out.trashed.push(shown(sc)),
-                Err(e) => out.failed.push((shown(sc), e)),
+                Ok(()) => {
+                    out.trashed.push(shown(path));
+                    if i < of_companions {
+                        gone.insert(path.clone());
+                    }
+                }
+                Err(e) => out.left.push((shown(path), e)),
             }
         }
     }
@@ -456,7 +568,7 @@ pub fn trash_files_into(job: Job, task: &crate::activity::TaskHandle, record: &s
     for (sc, r) in stems.iter().zip(trash_each(&trash, &stems)) {
         match r {
             Ok(()) => out.trashed.push(shown(sc)),
-            Err(e) => out.failed.push((shown(sc), e)),
+            Err(e) => out.left.push((shown(sc), e)),
         }
     }
     if done > 0 {
@@ -467,8 +579,13 @@ pub fn trash_files_into(job: Job, task: &crate::activity::TaskHandle, record: &s
 /// Takes the photos whose files went out of the library (one undo step) and reports. Photos
 /// already gone from the library meanwhile (the delete ran in the background) are left out.
 pub fn finish(s: &mut Session, out: Outcome) -> Result<Value> {
-    let Outcome { plan, mut remove, trashed, mut failed, cancelled } = out;
-    let mut kept = Vec::new();
+    let Outcome { plan, mut remove, trashed, mut failed, left, mut kept, cancelled } = out;
+    // virtual copies made of a photo while its file was going to the trash go with it
+    let listed: HashSet<PhotoId> = remove.iter().copied().collect();
+    let went: HashSet<PhotoId> = plan.groups.iter().flat_map(|g| &g.photos).copied().filter(|id| listed.contains(id)).collect();
+    let made_meanwhile: Vec<PhotoId> =
+        s.catalog.photos().filter(|p| !listed.contains(&p.id) && p.copy_of.is_some_and(|m| went.contains(&m))).map(|p| p.id).collect();
+    remove.extend(made_meanwhile);
     for (id, path) in &plan.keep_file {
         remove.push(*id);
         kept.push(path.clone());
@@ -487,13 +604,25 @@ pub fn finish(s: &mut Session, out: Outcome) -> Result<Value> {
         return Err(EngineError::Other(format!("Nothing was moved to the system trash. {why}")));
     }
     let op = s.catalog.delete_photos_permanently_ops(&remove);
-    s.commit("Delete from Disk", op)?;
+    // the files are gone: a sidecar write stuck on a share must not leave their photos behind
+    s.commit_files_gone("Delete from Disk", op)?;
     kept.dedup();
-    let mut out = json!({"deleted": remove.len(), "trashed": trashed, "kept": kept, "failed": failed, "cancelled": cancelled});
+    let mut message = Vec::new();
     // some files went and some didn't: say so, as the photos whose file stayed are still in the library (issue #1588)
     if let Some((path, why)) = failed.first() {
-        out["message"] =
-            json!(format!("{} of the files could not be moved to the system trash; their photos stay in the library. {path}: {why}", failed.len()));
+        message
+            .push(format!("{} of the files could not be moved to the system trash; their photos stay in the library. {path}: {why}", failed.len()));
+    }
+    if let Some((path, why)) = left.first() {
+        message.push(format!(
+            "{} sidecar or companion files of deleted photos could not be moved to the system trash and are still on disk. {path}: {why}",
+            left.len()
+        ));
+    }
+    failed.extend(left);
+    let mut out = json!({"deleted": remove.len(), "trashed": trashed, "kept": kept, "failed": failed, "cancelled": cancelled});
+    if !message.is_empty() {
+        out["message"] = json!(message.join(" "));
     }
     Ok(out)
 }
@@ -510,12 +639,13 @@ pub(crate) fn delete_from_disk(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The photos among `targets` (with their virtual copies) whose file Delete from Disk would move
-/// to the trash, and how many files that is (originals only): what the confirmation shows. Works
-/// from the catalog alone, so it stays quick for thousands of photos.
+/// to the trash, and how many photo files that is (originals and companion JPEGs; sidecars are not
+/// counted): what the confirmation shows. Works from the catalog, looking at the disk only where two
+/// photos spell one path differently, so it stays quick for thousands of photos.
 pub fn preview(cat: &Catalog, targets: &[PhotoId]) -> (usize, usize) {
     let plan = plan(cat, targets);
     let photos = plan.groups.iter().map(|g| g.photos.len()).sum::<usize>() + plan.keep_file.len();
-    (photos, plan.groups.len())
+    (photos, photo_files(&plan))
 }
 
 #[cfg(test)]
@@ -1114,9 +1244,9 @@ mod tests {
         let index = FolderIndex::read(&tmp.path, &other_case.leaving);
         assert!(!index.stem_shared("img.cr3"));
         assert_eq!(other_case.sidecars_of(&respelled).len(), 2);
-        // a folder named like the stem counts as sharing it, as it always did
+        // a folder named like the stem is no photo and shares nothing
         let pair = tmp.path.join("pair.cr3");
-        assert!(Folders::new(HashSet::from([pair.clone()])).sidecars_of(&pair).is_empty());
+        assert_eq!(Folders::new(HashSet::from([pair.clone()])).sidecars_of(&pair), vec![tmp.path.join("pair.xmp")]);
         // nothing else shares "alone"
         let alone = tmp.path.join("alone.cr3");
         assert_eq!(Folders::new(HashSet::from([alone.clone()])).sidecars_of(&alone), vec![tmp.path.join("alone.xmp")]);
@@ -1131,22 +1261,10 @@ mod tests {
     #[test]
     fn folder_index_tells_two_spellings_apart() {
         let names = |v: &[&str]| v.iter().map(|n| n.to_string()).collect::<Vec<String>>();
-        let index = FolderIndex {
-            listed: true,
-            files: names(&["IMG.JPG", "img.jpg", "img.xmp"]),
-            spellings: names(&["IMG.JPG", "img.jpg", "img.xmp"]).into_iter().collect(),
-            by_stem: HashMap::from([("img".to_string(), names(&["IMG.JPG", "img.jpg"]))]),
-            leaving: names(&["IMG.JPG"]),
-        };
+        let index = FolderIndex::of(names(&["IMG.JPG", "img.jpg", "img.xmp"]), names(&["IMG.JPG"]));
         assert!(index.stem_shared("IMG.JPG"));
         // a case-insensitive volume lists one spelling: the catalog's other spelling is that file
-        let one = FolderIndex {
-            listed: true,
-            files: names(&["IMG.JPG", "img.xmp"]),
-            spellings: names(&["IMG.JPG", "img.xmp"]).into_iter().collect(),
-            by_stem: HashMap::from([("img".to_string(), names(&["IMG.JPG"]))]),
-            leaving: Vec::new(),
-        };
+        let one = FolderIndex::of(names(&["IMG.JPG", "img.xmp"]), names(&["img.jpg"]));
         assert!(!one.stem_shared("img.jpg"));
         // a folder that couldn't be listed keeps every stem sidecar
         assert!(FolderIndex::default().stem_shared("img.jpg"));
@@ -1263,5 +1381,279 @@ mod tests {
         let err = s.execute("photo.deleteFromDisk", &json!({"ids": [ib.0], "confirm": true})).unwrap_err();
         assert!(err.to_string().contains("Nothing was moved"), "{err}");
         assert!(s.catalog.photo(ib).is_some());
+    }
+
+    fn set_companion(s: &mut Session, id: PhotoId, jpeg: &Path) {
+        s.commit("Set companion", lcc_catalog::Op::SetCompanion { id, companion: Some(jpeg.to_string_lossy().to_string()) }).unwrap();
+    }
+
+    /// A session whose trash moves files into `<tmp>/bin`, refusing those in `refuse`.
+    fn session_with_trash(tmp: &TempDir, refuse: Vec<PathBuf>) -> Session {
+        let mut s = Session::new();
+        s.trash = Some(moving_trash(tmp.path.join("bin"), refuse, Arc::new(Mutex::new(Vec::new()))));
+        s
+    }
+
+    fn write(dir: &Path, name: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(&p, name.as_bytes()).unwrap();
+        p
+    }
+
+    fn delete(s: &mut Session, ids: &[PhotoId]) -> Value {
+        s.selection = crate::Selection::single(ids[0]);
+        let all: Vec<u64> = ids.iter().map(|id| id.0).collect();
+        s.execute("photo.deleteFromDisk", &json!({"ids": all, "confirm": true})).unwrap()
+    }
+
+    /// A raw+JPEG photo is one shot: both files go, with both sidecars and the one they share, and the preview
+    /// counts both.
+    #[test]
+    fn the_companion_jpeg_goes_with_its_raw() {
+        let tmp = TempDir::new("companion");
+        let src = tmp.path.join("src");
+        let [raw, jpg, x1, x2] = ["IMG_1.CR3", "IMG_1.JPG", "IMG_1.xmp", "IMG_1.JPG.xmp"].map(|n| write(&src, n));
+        let mut s = session_with_trash(&tmp, Vec::new());
+        let id = add_test_photo(&mut s, &raw);
+        set_companion(&mut s, id, &jpg);
+        assert_eq!(preview(&s.catalog, &[id]), (1, 2));
+        let r = delete(&mut s, &[id]);
+        for f in [&raw, &jpg, &x1, &x2] {
+            assert!(!f.exists(), "{}: {r}", f.display());
+        }
+        assert_eq!(r.get("message"), None, "{r}");
+    }
+
+    /// The companion stays while a staying photo uses it, as its file or as its own companion, and keeps the
+    /// sidecar the two share.
+    #[test]
+    fn a_companion_a_staying_photo_uses_stays() {
+        for as_file in [true, false] {
+            let tmp = TempDir::new(if as_file { "companion-own" } else { "companion-two" });
+            let src = tmp.path.join("src");
+            let [raw, jpg, xmp] = ["IMG_1.CR3", "IMG_1.JPG", "IMG_1.xmp"].map(|n| write(&src, n));
+            let mut s = session_with_trash(&tmp, Vec::new());
+            let id = add_test_photo(&mut s, &raw);
+            set_companion(&mut s, id, &jpg);
+            if as_file {
+                add_test_photo(&mut s, &jpg);
+            } else {
+                let other = add_test_photo(&mut s, &write(&src, "IMG_1.DNG"));
+                set_companion(&mut s, other, &jpg);
+            }
+            assert_eq!(preview(&s.catalog, &[id]), (1, 1), "as_file {as_file}");
+            delete(&mut s, &[id]);
+            assert!(!raw.exists());
+            assert!(jpg.exists() && xmp.exists(), "as_file {as_file}");
+        }
+    }
+
+    /// Two raws name one JPEG: it goes only when both went. A raw whose trash fails keeps it.
+    #[test]
+    fn a_companion_stays_with_a_raw_that_did_not_go() {
+        let tmp = TempDir::new("companion-fail");
+        let src = tmp.path.join("src");
+        let [cr3, dng, jpg, xmp] = ["IMG_1.CR3", "IMG_1.DNG", "IMG_1.JPG", "IMG_1.xmp"].map(|n| write(&src, n));
+        let mut s = session_with_trash(&tmp, vec![dng.clone()]);
+        let a = add_test_photo(&mut s, &cr3);
+        let b = add_test_photo(&mut s, &dng);
+        set_companion(&mut s, a, &jpg);
+        set_companion(&mut s, b, &jpg);
+        let r = delete(&mut s, &[a, b]);
+        assert!(!cr3.exists() && dng.exists() && jpg.exists() && xmp.exists(), "{r}");
+        assert!(s.catalog.photo(b).is_some());
+        assert!(r["message"].as_str().unwrap().contains("stay in the library"), "{r}");
+    }
+
+    /// A companion that can't go is reported as left on disk; the photo whose raw went leaves. The message does not
+    /// claim the photo stayed. The same for a sidecar.
+    #[test]
+    fn a_leftover_companion_or_sidecar_is_not_said_to_keep_its_photo() {
+        for name in ["IMG_1.JPG", "IMG_1.CR3.xmp"] {
+            let tmp = TempDir::new(&format!("leftover-{name}"));
+            let src = tmp.path.join("src");
+            let [raw, left] = ["IMG_1.CR3", name].map(|n| write(&src, n));
+            let mut s = session_with_trash(&tmp, vec![left.clone()]);
+            let id = add_test_photo(&mut s, &raw);
+            if name.ends_with("JPG") {
+                set_companion(&mut s, id, &left);
+            }
+            let r = delete(&mut s, &[id]);
+            assert!(left.exists() && s.catalog.photo(id).is_none(), "{r}");
+            let m = r["message"].as_str().unwrap();
+            assert!(m.contains("still on disk") && !m.contains("stay in the library"), "{m}");
+        }
+    }
+
+    /// Two records spelling one file in another letter case are one file (on a volume holding two such files, the
+    /// disk says which): deleting one keeps the file the other uses.
+    #[test]
+    fn a_file_spelled_another_way_by_a_staying_photo_is_kept() {
+        for (name, other) in [("a.jpg", "A.JPG"), ("caf\u{e9}.jpg", "cafe\u{301}.jpg")] {
+            let tmp = TempDir::new("spelled");
+            let src = tmp.path.join("src");
+            let file = write(&src, name);
+            let mut s = session_with_trash(&tmp, Vec::new());
+            let a = add_test_photo(&mut s, &file);
+            add_test_photo(&mut s, &src.join(other));
+            assert_eq!(preview(&s.catalog, &[a]), (1, 0), "{name}");
+            delete(&mut s, &[a]);
+            assert!(file.exists(), "{name}");
+        }
+    }
+
+    /// Where the volume tells the two spellings apart, they are two files and the deleted one goes.
+    #[test]
+    fn two_files_differing_only_in_case_are_two_files() {
+        let tmp = TempDir::new("two-cases");
+        let src = tmp.path.join("src");
+        let [a, b] = ["a.jpg", "A.JPG"].map(|n| write(&src, n));
+        if file_identity(&a) == file_identity(&b) {
+            return; // this volume ignores case: there is only one file
+        }
+        let mut s = session_with_trash(&tmp, Vec::new());
+        let id = add_test_photo(&mut s, &a);
+        add_test_photo(&mut s, &b);
+        delete(&mut s, &[id]);
+        assert!(!a.exists() && b.exists());
+    }
+
+    /// A staying photo reaching the file through a linked folder uses it too.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_a_staying_photo_reaches_through_a_link_is_kept() {
+        let tmp = TempDir::new("linked-folder");
+        let file = write(&tmp.path.join("real"), "a.jpg");
+        std::os::unix::fs::symlink(tmp.path.join("real"), tmp.path.join("link")).unwrap();
+        let mut s = session_with_trash(&tmp, Vec::new());
+        let a = add_test_photo(&mut s, &file);
+        add_test_photo(&mut s, &tmp.path.join("link").join("a.jpg"));
+        let r = delete(&mut s, &[a]);
+        assert!(file.exists() && s.catalog.photo(a).is_none(), "{r}");
+    }
+
+    /// A photo in Recently Deleted still uses its file.
+    #[test]
+    fn a_photo_in_recently_deleted_keeps_the_shared_file() {
+        let tmp = TempDir::new("recently-deleted");
+        let file = write(&tmp.path.join("src"), "a.jpg");
+        let mut s = session_with_trash(&tmp, Vec::new());
+        let a = add_test_photo(&mut s, &file);
+        let b = add_test_photo(&mut s, &file);
+        s.selection = crate::Selection::single(b);
+        s.execute("photo.delete", &json!({"ids": [b.0]})).unwrap();
+        assert!(s.catalog.photo(b).unwrap().deleted);
+        delete(&mut s, &[a]);
+        assert!(file.exists());
+    }
+
+    /// Only photo files share a stem (the rule of `sidecar_owner`, as rename and Move have it): another app's
+    /// `.aae` beside the photo doesn't keep its sidecar; a partner spelled in another Unicode form does.
+    #[test]
+    fn stems_are_shared_as_sidecar_owner_says() {
+        let tmp = TempDir::new("stem-rule");
+        let src = tmp.path.join("src");
+        let [jpg, _aae, xmp] = ["IMG_1.JPG", "IMG_1.AAE", "IMG_1.xmp"].map(|n| write(&src, n));
+        let raw = write(&src, "cafe\u{301}.CR3");
+        let kept = write(&src, "caf\u{e9}.xmp");
+        write(&src, "caf\u{e9}.JPG");
+        let mut s = session_with_trash(&tmp, Vec::new());
+        let a = add_test_photo(&mut s, &jpg);
+        let b = add_test_photo(&mut s, &raw);
+        delete(&mut s, &[a, b]);
+        assert!(!xmp.exists(), "a file that is no photo shares nothing");
+        assert!(kept.exists(), "the JPEG that stays may own it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_original_is_left_with_its_photo() {
+        let tmp = TempDir::new("link-original");
+        let target = write(&tmp.path.join("elsewhere"), "a.jpg");
+        std::fs::create_dir_all(tmp.path.join("src")).unwrap();
+        let link = tmp.path.join("src").join("a.jpg");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mut s = session_with_trash(&tmp, Vec::new());
+        let id = add_test_photo(&mut s, &link);
+        s.selection = crate::Selection::single(id);
+        let err = s.execute("photo.deleteFromDisk", &json!({"ids": [id.0], "confirm": true})).unwrap_err();
+        assert!(err.to_string().contains("link"), "{err}");
+        assert!(link.symlink_metadata().is_ok() && target.exists() && s.catalog.photo(id).is_some());
+    }
+
+    /// A virtual copy made while the files were going to the trash leaves with its photo.
+    #[test]
+    fn a_virtual_copy_made_during_the_delete_goes_too() {
+        let tmp = TempDir::new("copy-meanwhile");
+        let file = write(&tmp.path.join("src"), "a.jpg");
+        let mut s = session_with_trash(&tmp, Vec::new());
+        let id = add_test_photo(&mut s, &file);
+        let job = prepare(&mut s, &json!({"ids": [id.0], "confirm": true})).unwrap();
+        let copy = add_virtual_copy(&mut s, id);
+        let task = s.activity.start(KIND, "Deleting from disk", crate::activity::Cancel::Yes);
+        let out = trash_files(job, &task.handle());
+        drop(task);
+        let r = finish(&mut s, out).unwrap();
+        assert!(s.catalog.photo(copy).is_none() && s.catalog.photo(id).is_none(), "{r}");
+    }
+
+    /// Delete from Disk plans only once queued sidecar writes are done (one would put `<file>.xmp` back beside a
+    /// trashed file); a write that gets stuck during the delete does not stop the records following their files.
+    #[cfg(unix)]
+    #[test]
+    fn queued_sidecar_writes_are_settled_before_and_do_not_block_after() {
+        let tmp = TempDir::new("settle");
+        let src = tmp.path.join("src");
+        let [a_file, b_file] = ["a.jpg", "b.jpg"].map(|n| write(&src, n));
+        let mut s = session_with_trash(&tmp, Vec::new());
+        let a = add_test_photo(&mut s, &a_file);
+        let b = add_test_photo(&mut s, &b_file);
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.set_background_sidecar_writes(true);
+        s.flush_sidecar_writes();
+        s.set_sidecar_flush_limit(std::time::Duration::from_millis(100));
+        let held = src.join("b.xmp");
+        let _ = std::fs::remove_file(&held);
+
+        crate::sidecar_writer::stall::hold(&held);
+        s.execute("photo.rate", &json!({"ids": [b.0], "rating": 3})).unwrap();
+        let refused = prepare(&mut s, &json!({"ids": [a.0], "confirm": true})).map(|_| ()).map_err(|e| e.to_string());
+        crate::sidecar_writer::stall::release(&held);
+        assert!(refused.clone().is_err_and(|e| e.contains("still running")), "{refused:?}");
+        assert!(a_file.exists());
+
+        s.set_sidecar_flush_limit(std::time::Duration::from_secs(10));
+        s.flush_sidecar_writes();
+        let job = prepare(&mut s, &json!({"ids": [a.0], "confirm": true})).unwrap();
+        s.set_sidecar_flush_limit(std::time::Duration::from_millis(100));
+        crate::sidecar_writer::stall::hold(&held);
+        s.execute("photo.rate", &json!({"ids": [b.0], "rating": 4})).unwrap();
+        let task = s.activity.start(KIND, "Deleting from disk", crate::activity::Cancel::Yes);
+        let out = trash_files(job, &task.handle());
+        drop(task);
+        let r = finish(&mut s, out);
+        crate::sidecar_writer::stall::release(&held);
+        s.set_sidecar_flush_limit(std::time::Duration::from_secs(10));
+        s.set_background_sidecar_writes(false);
+        r.unwrap();
+        assert!(s.catalog.photo(a).is_none() && !a_file.exists());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn no_delete_is_planned_while_a_backup_is_built() {
+        let tmp = TempDir::new("during-backup");
+        let file = write(&tmp.path.join("src"), "a.jpg");
+        let mut s = session_with_trash(&tmp, Vec::new());
+        s.open_library(&tmp.path.join("library"), false).unwrap();
+        let id = add_test_photo(&mut s, &file);
+        s.start_backup(Some(&tmp.path.join("backups")), lcc_catalog::manifest::Reason::Manual).unwrap();
+        let refused = prepare(&mut s, &json!({"ids": [id.0], "confirm": true})).map(|_| ()).map_err(|e| e.to_string());
+        assert!(refused.clone().is_err_and(|e| e.contains("backup")), "{refused:?}");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while s.poll_backup().is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }

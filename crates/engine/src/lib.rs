@@ -1592,11 +1592,22 @@ impl Session {
     /// itself is refused here, whichever command, task or caller asked ([`Catalog::apply_new`]);
     /// undo, redo and opening a library bring back what was and are not held to that.
     pub fn commit(&mut self, label: &str, op: Op) -> Result<()> {
+        self.commit_with(label, op, true)
+    }
+
+    /// [`Session::commit`] for records whose files are already in the system trash: they follow even while sidecar
+    /// writes are stuck (the most such a write can leave behind is an `.xmp` with no photo).
+    pub(crate) fn commit_files_gone(&mut self, label: &str, op: Op) -> Result<()> {
+        self.flush_sidecar_writes();
+        self.commit_with(label, op, false)
+    }
+
+    fn commit_with(&mut self, label: &str, op: Op, settle: bool) -> Result<()> {
         // the flat-field maps the edit's settings came with go in first (`vignetting_calibration_io`)
         let mut op = self.with_vignetting_maps(op);
         self.mark_batch(&mut op);
         let fwd = op.clone();
-        let inv = self.apply_through(op, Catalog::apply_new)?;
+        let inv = self.apply_through(op, Catalog::apply_new, settle)?;
         let upright = fwd.clone();
         self.pending_log.push(fwd);
         self.undo.push(UndoEntry {
@@ -1632,14 +1643,19 @@ impl Session {
 
     /// [`Catalog::apply`] for what brings back what was (an undo or a redo).
     fn apply_catalog(&mut self, op: Op) -> Result<Op> {
-        self.apply_through(op, Catalog::apply)
+        self.apply_through(op, Catalog::apply, true)
     }
 
     /// Apply `op` with `apply` (the catalog's way in for a new edit or for bringing back what
     /// was), then forget what the session cached of the photos it replaced.
-    fn apply_through(&mut self, op: Op, apply: fn(&mut Catalog, Op) -> std::result::Result<Op, lcc_catalog::CatalogError>) -> Result<Op> {
+    fn apply_through(
+        &mut self,
+        op: Op,
+        apply: fn(&mut Catalog, Op) -> std::result::Result<Op, lcc_catalog::CatalogError>,
+        settle: bool,
+    ) -> Result<Op> {
         // a sidecar write still queued for a photo whose file moves, goes or changes would land at the old place
-        if op_moves_files(&op) {
+        if settle && op_moves_files(&op) {
             self.settle_sidecar_writes()?;
         }
         // Retain only cache IDs while the catalog consumes the operation. Cloning an import
