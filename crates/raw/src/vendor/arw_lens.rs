@@ -19,7 +19,7 @@
 //! whose interpretation was independently validated for the model and mode are converted ([`SonyLensStatus`]), and
 //! the conversion receives exactly the table the decoder applied before this record existed.
 
-use super::arw_lens_rm6::{fill_zoom, interpolate};
+use super::arw_lens_rm6::{self as rm6, Distortion as Rm6Distortion, fill_zoom, interpolate};
 use super::solve4;
 use super::sr2::SubIfd;
 use crate::lens_metadata::{
@@ -31,9 +31,10 @@ use crate::{Opcode, Rect};
 use lcc_tiff::{ByteOrder, FieldType, Ifd, Value};
 
 /// Each component's setting and table tags, `(raw IFD, SR2SubIFD)`.
-const SHADING: Tags = Tags { setting: (0x7031, 0x797c), table: (0x7032, 0x797d) };
-const CA: Tags = Tags { setting: (0x7034, 0x797f), table: (0x7035, 0x7980) };
-const DISTORTION: Tags = Tags { setting: (0x7036, 0x7981), table: (0x7037, 0x7982) };
+/// The raw-IFD numbers are [`super::arw_lens_rm6`]'s, which reads the same tables.
+const SHADING: Tags = Tags { setting: (rm6::VIGNETTING_FLAG, 0x797c), table: (rm6::VIGNETTING_PARAMS, 0x797d) };
+const CA: Tags = Tags { setting: (rm6::CA_FLAG, 0x797f), table: (rm6::CA_PARAMS, 0x7980) };
+const DISTORTION: Tags = Tags { setting: (rm6::DISTORTION_FLAG, 0x7981), table: (rm6::DISTORTION_PARAMS, 0x7982) };
 /// TIFF field types.
 const SHORT: u16 = 3;
 const SSHORT: u16 = 8;
@@ -215,15 +216,25 @@ impl<'a> Directory<'a> {
 
 /// A table as the TIFF reader parsed it: SSHORT\[N + 1\], the first value `N`.
 fn parsed_table<const N: usize>(value: &Value) -> Read<[i16; N]> {
-    let Value::SShort(v) = value else { return Read::Rejected(SonyFieldError::FieldType(value.field_type() as u16)) };
-    if v.len() != N + 1 {
-        return Read::Rejected(SonyFieldError::Count(v.len() as u64));
-    }
+    let v = match sshort_array(value, N + 1) {
+        Ok(v) => v,
+        Err(e) => return Read::Rejected(e),
+    };
     let at = |i: usize| v.get(i).copied().unwrap_or(0);
     if usize::try_from(at(0)).ok() != Some(N) {
         return Read::Rejected(SonyFieldError::CountPrefix(at(0)));
     }
     Read::Valid(std::array::from_fn(|i| at(i + 1)))
+}
+
+/// The values of a table as the TIFF reader parsed it: SSHORT, exactly `len` of them. Shared with
+/// [`super::arw_lens_rm6`], which reads a shorter sample count out of the same layout.
+pub(super) fn sshort_array(value: &Value, len: usize) -> Result<&[i16], SonyFieldError> {
+    let Value::SShort(v) = value else { return Err(SonyFieldError::FieldType(value.field_type() as u16)) };
+    if v.len() != len {
+        return Err(SonyFieldError::Count(v.len() as u64));
+    }
+    Ok(v)
 }
 
 /// A setting as the TIFF reader parsed it: SHORT\[1\], or SSHORT\[1\] when not negative (the documented and the stored
@@ -282,15 +293,20 @@ pub(super) fn is_3_2(r: Rect) -> bool {
     r.height > 0 && (r.width as f64 / r.height as f64 - 1.5).abs() <= 0.005
 }
 
-/// Decode the file's record and the validated distortion warp. `raw` is the raw image IFD as the TIFF reader parsed
-/// it (in a BigTIFF file when `big`), `sr2` the decrypted `SR2SubIFD`. The record is `None` when neither directory
-/// holds any of the six fields.
+/// Decode the file's record and the validated distortion warp: the one place a Sony body is given a warp and a
+/// distortion status, so a file gets at most one. `raw` is the raw image IFD as the TIFF reader parsed it (in a
+/// BigTIFF file when `big`), `sr2` the decrypted `SR2SubIFD`; `lens` (Exif `LensModel`) and `focal_mm` select a
+/// lens exception of [`super::arw_lens_rm6`]. The record is `None` when neither directory holds any of the six
+/// fields.
+///
+/// The record's tables hold 16 samples. A body of [`super::arw_lens_rm6`] that stores 11 (APS-C) has no value in
+/// the record ([`SonyFieldError::CountPrefix`]) while its status says what became of the table.
 pub(super) fn corrections(
     bytes: &[u8],
     order: ByteOrder,
     (raw, big): (&Ifd, bool),
     sr2: Option<&SubIfd>,
-    model: &str,
+    (model, lens, focal_mm): (&str, Option<&str>, Option<f64>),
     geometry: SonyLensGeometry,
 ) -> (Option<SonyLensCorrections>, Option<Opcode>) {
     let plain = usize::try_from(raw.offset).ok().and_then(|at| Some(Directory { entries: bytes.get(at..)?, data: bytes, base: 0, order, big }));
@@ -324,19 +340,35 @@ pub(super) fn corrections(
         && (!a7cr || ((geometry.reference.width, geometry.reference.height) == A7CR_FRAME && geometry.image_crop == geometry.reference));
     let a7cr_auto = distortion_setting.value.is_some_and(|s| matches!(s.meaning, SonySettingMeaning::Auto | SonySettingMeaning::ForcedAuto));
     let (w, h) = (geometry.storage_width, geometry.storage_height);
-    let warp = match &distortion_table.value {
-        Some(table) if in_mode && a7cr && a7cr_auto => a7cr_distortion(table, Rect::new(0, 0, w, h), geometry.reference),
-        Some(table) if in_mode && !a7cr => distortion(model, table, Rect::new(0, 0, w, h), geometry.reference),
-        _ => None,
-    };
-    let distortion_status = match &distortion_table.value {
-        None => SonyLensStatus::NoTable,
-        Some(_) if warp.is_some() => SonyLensStatus::Applied,
-        Some(_) if !validated_model => SonyLensStatus::NotValidatedModel,
-        Some(_) if !in_mode => SonyLensStatus::NotValidatedMode,
-        Some(_) if a7cr && !a7cr_auto => SonyLensStatus::CameraCorrectionDisabled,
-        Some(table) if table.iter().all(|v| *v == 0) => SonyLensStatus::Neutral,
-        Some(_) => SonyLensStatus::Rejected,
+    // The ILCE-7RM6 family follows other conventions, measured against its camera JPEGs ([`super::arw_lens_rm6`]),
+    // and reads the raw IFD's table itself, 11 samples or 16.
+    let (warp, distortion_status) = if rm6::claims(model) {
+        let in_mode = !geometry.linear_ycbcr && geometry.native_3_2;
+        match rm6::distortion(raw, model, lens, focal_mm, Rect::new(0, 0, w, h), geometry.reference) {
+            // a table in the SR2SubIFD alone is decoded, never applied
+            Rm6Distortion::NoTable if distortion_table.value.is_some() => (None, SonyLensStatus::NotValidatedMode),
+            Rm6Distortion::NoTable => (None, SonyLensStatus::NoTable),
+            _ if !in_mode => (None, SonyLensStatus::NotValidatedMode),
+            Rm6Distortion::Neutral => (None, SonyLensStatus::Neutral),
+            Rm6Distortion::Rejected => (None, SonyLensStatus::Rejected),
+            Rm6Distortion::Warp(op) => (Some(op), SonyLensStatus::Applied),
+        }
+    } else {
+        let warp = match &distortion_table.value {
+            Some(table) if in_mode && a7cr && a7cr_auto => a7cr_distortion(table, Rect::new(0, 0, w, h), geometry.reference),
+            Some(table) if in_mode && !a7cr => distortion(model, table, Rect::new(0, 0, w, h), geometry.reference),
+            _ => None,
+        };
+        let status = match &distortion_table.value {
+            None => SonyLensStatus::NoTable,
+            Some(_) if warp.is_some() => SonyLensStatus::Applied,
+            Some(_) if !validated_model => SonyLensStatus::NotValidatedModel,
+            Some(_) if !in_mode => SonyLensStatus::NotValidatedMode,
+            Some(_) if a7cr && !a7cr_auto => SonyLensStatus::CameraCorrectionDisabled,
+            Some(table) if table.iter().all(|v| *v == 0) => SonyLensStatus::Neutral,
+            Some(_) => SonyLensStatus::Rejected,
+        };
+        (warp, status)
     };
     // No independent validation of shading or CA semantics exists on any body: decoded, never applied.
     let unvalidated = |present: bool| if present { SonyLensStatus::NotValidatedComponent } else { SonyLensStatus::NoTable };
@@ -1023,6 +1055,74 @@ mod tests {
         }
     }
 
+    /// An 11-sample table padded to 17, as an APS-C body stores it (ILCE-6700, Tamron 17-70mm at 32 mm).
+    const APSC_ELEVEN: [i16; 17] = [11, 7, 0, 7, 29, 58, 101, 158, 230, 323, 446, 611, 611, 611, 611, 611, 611];
+
+    /// An ILCE-6700 file of a 6192 x 4128 picture with `values` as its raw IFD's distortion table.
+    fn a6700(order: ByteOrder, values: &[i16]) -> Arw {
+        let mut arw = Arw::new("ILCE-6700", order);
+        (arw.size, arw.sony_crop, arw.default_crop) = ((6208, 4144), Some([8, 8, 6192, 4128]), Some([8, 8, 6192, 4128]));
+        (arw.plain, arw.sr2) = (vec![(DISTORTION.table.0, Value::SShort(values.to_vec()))], None);
+        arw
+    }
+
+    /// The rm6 bodies' status says what became of their table, whichever its sample count; the record's own value
+    /// holds 16 samples only.
+    #[test]
+    fn rm6_bodies_report_what_became_of_their_table() {
+        use SonyLensStatus::{Applied, Neutral, NoTable, NotValidatedMode};
+        let mut zero = [0i16; 17];
+        zero[0] = 11;
+        let mut folded = APSC_ELEVEN;
+        folded[1..12].copy_from_slice(&[0, 9000, -9000, 9000, -9000, 9000, -9000, 9000, -9000, 9000, -9000]);
+        for order in [Little, Big] {
+            let run = |arw: &Arw| {
+                let img = decode(&arw.build());
+                (sony(&img).distortion.clone(), img.opcodes.list3.len())
+            };
+            for (values, status, warps) in [(APSC_ELEVEN, Applied, 1), (zero, Neutral, 0), (folded, SonyLensStatus::Rejected, 0)] {
+                let (d, n) = run(&a6700(order, &values));
+                assert_eq!((d.status, n), (status, warps), "{values:?} {order:?}");
+                assert_eq!((d.table.value, d.table.raw_ifd), (None, Rejected(CountPrefix(11))), "{order:?}");
+            }
+            // framing outside the validated 3:2: either crop
+            for (sony_crop, default_crop) in [([8, 8, 6192, 3480], [8, 8, 6192, 4128]), ([8, 8, 6192, 4128], [8, 8, 6192, 3480])] {
+                let mut arw = a6700(order, &APSC_ELEVEN);
+                (arw.sony_crop, arw.default_crop) = (Some(sony_crop), Some(default_crop));
+                let (d, n) = run(&arw);
+                assert_eq!((d.status, n), (NotValidatedMode, 0), "{sony_crop:?} {default_crop:?}");
+            }
+            // the full-frame body with a 16-sample table: applied; a non-3:2 default crop beside a 3:2 Sony crop is
+            // not the validated framing, although the knots don't come from the crop
+            let mut arw = Arw::new("ILCE-7RM6", order);
+            let (d, n) = run(&arw);
+            assert_eq!((d.status, n, d.table.value), (Applied, 1, Some(TELE)));
+            arw.default_crop = Some([2, 2, 30, 16]);
+            let (d, n) = run(&arw);
+            assert_eq!((d.status, n), (NotValidatedMode, 0));
+            // a table only in the SR2SubIFD is decoded, never applied
+            let mut arw = Arw::new("ILCE-7RM6", order);
+            arw.plain.clear();
+            let (d, n) = run(&arw);
+            assert_eq!((d.status, n, d.table.source), (NotValidatedMode, 0, Some(SonySource::Sr2SubIfd)));
+            // and no table at all
+            arw.sr2 = Some(vec![(DISTORTION.setting.1, SHORT, vec![1])]);
+            assert_eq!(run(&arw).0.status, NoTable);
+        }
+    }
+
+    /// No body is in both conventions' lists: each gets its warp from one of them.
+    #[test]
+    fn the_two_conventions_claim_different_bodies() {
+        for model in DISTORTION_MODELS.iter().chain(&["ILCE-7CR"]) {
+            assert!(!rm6::claims(model), "{model}");
+        }
+        for model in ["ILCE-7RM6", " ILCE-6700 ", "ZV-E10"] {
+            assert!(rm6::claims(model), "{model}");
+        }
+        assert!(!rm6::claims("ILCE-7RM5") && !rm6::claims(""));
+    }
+
     #[test]
     fn framing_and_coding_evidence_gate_the_validated_distortion() {
         use SonyLensStatus::*;
@@ -1145,12 +1245,12 @@ mod tests {
                 let bytes = arw.build();
                 let tiff = Tiff::parse(&bytes).unwrap();
                 let run = |model: &str, geometry: SonyLensGeometry| {
-                    let (record, warp) = corrections(&bytes, order, (&tiff.ifds[0], false), None, model, geometry);
+                    let (record, warp) = corrections(&bytes, order, (&tiff.ifds[0], false), None, (model, None, None), geometry);
                     (record.unwrap().distortion.status, warp.is_some())
                 };
                 let geometry = a7cr_geometry((9728, 6656));
                 assert_eq!(run("ILCE-7CR", geometry.clone()), (status, status == Applied));
-                for model in ["ILCE-7CR ", "ILCE-7CR unknown", "ILCE-7C", "ILCE-7CM2", "ILCE-7RM4", "ILCE-7RM6"] {
+                for model in ["ILCE-7CR ", "ILCE-7CR unknown", "ILCE-7C", "ILCE-7CM2", "ILCE-7RM4"] {
                     assert_eq!(run(model, geometry.clone()), (NotValidatedModel, false), "{model}");
                 }
                 let mut linear = geometry.clone();
@@ -1174,7 +1274,8 @@ mod tests {
                     }
                     let bytes = arw.build();
                     let tiff = Tiff::parse(&bytes).unwrap();
-                    let (record, warp) = corrections(&bytes, order, (&tiff.ifds[0], false), None, "ILCE-7CR", geometry.clone());
+                    let shot = ("ILCE-7CR", None, None);
+                    let (record, warp) = corrections(&bytes, order, (&tiff.ifds[0], false), None, shot, geometry.clone());
                     assert_eq!(record.unwrap().distortion.status, CameraCorrectionDisabled);
                     assert!(warp.is_none());
                 }
