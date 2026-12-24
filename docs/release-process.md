@@ -49,5 +49,5 @@ Workflow: [`.github/workflows/release.yml`](../.github/workflows/release.yml) (r
 - Toggle commands (e.g. `panel.presets`) in tests must set explicit initial state.
 - Never run `pkill -f <run id>` in agent shells.
 - Use `gh pr merge --admin` for `release` PRs (`--auto` waits for approval).
-- Nightly WARP (DX12 software) catches shader bugs (`finish.wgsl` `continue` in 26.48.1). Repro: `WGPU_BACKEND=dx12 CHROMAFORGE_GPU_SOFTWARE=1 CHROMAFORGE_GPU_BACKEND=dx12 cargo test -p lcc-gpu --release --test it -- equivalence --test-threads=1`.
+- Nightly WARP (DX12 software) catches shader bugs (`finish.wgsl` `continue` in 26.48.1). Repro: `WGPU_BACKEND=dx12 CHROMAFORGE_GPU_SOFTWARE=1 CHROMAFORGE_GPU_BACKEND=dx12 cargo nextest run -p lcc-gpu --release --test it --profile gpu-software equivalence`.
 - Cross-check `[skip ci]` bundled PRs for missing changelog entries; run `gh pr update-branch N` when merging sequential PRs.
