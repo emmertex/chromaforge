@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use lcc_testkit::crash::Crash;
+
 use crate::library::{BACKUPS_DIR, CatalogSettings};
 use crate::lineage;
 use crate::lock::LibraryLock;
@@ -2551,4 +2553,155 @@ fn a_restore_without_a_lock_says_so_in_its_report() {
         p.rework_caches(&LineOps, &ReworkOptions::default()).unwrap();
         assert_eq!(p.report().notes.iter().filter(|n| n.contains("without the lock")).count(), usize::from(!held), "kept");
     }
+}
+
+// ---- crashes outside the moves --------------------------------------------------------------------------------------
+
+/// The `.restore-…` folders in `dir`.
+fn staging_folders(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir() && p.file_name().unwrap().to_string_lossy().starts_with(".restore-"))
+        .collect();
+    found.sort();
+    found
+}
+
+/// The library's own files, without the staging: a probe's name is read as the name it was moved from.
+fn own_files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    without_staging(tree(dir)).into_iter().map(|(k, v)| (k.strip_suffix(".probe.tmp").map_or_else(|| k.clone(), str::to_string), v)).collect()
+}
+
+/// A library whose staging was cut off by a crash: its staged folder is left, and no restore owns it.
+fn with_stale_staging(tag: &str) -> World {
+    let count = world(&format!("{tag}-count"));
+    let watch = Crash::at(&count.lib, 0);
+    drop(plan(&count));
+    let steps = watch.steps();
+    drop(watch);
+    let w = world(tag);
+    let watch = Crash::at(&w.lib, steps);
+    drop(plan(&w));
+    assert!(watch.strike().unwrap());
+    assert_eq!(staging_folders(&w.lib).len(), 1);
+    w
+}
+
+/// Staging killed before each of its file operations, in turn (with an earlier crash's staging folder and a stopped
+/// probe's file to clear on the way): no restore is pending, the library's own files are as they were, what is left over
+/// is named as stale staging, and the next restore clears it and ends as one that was never cut off.
+#[test]
+fn staging_killed_at_every_operation_leaves_the_library_and_the_next_restore_clears_it() {
+    let template = with_stale_staging("rs-stage-kill");
+    std::fs::rename(template.lib.join("prefs.json"), template.lib.join("prefs.json.probe.tmp")).unwrap();
+    let before = own_files(&template.lib);
+    let end = template.fresh_copy("rs-stage-kill-end");
+    apply(plan(&end)).unwrap();
+    let end_state = without_staging(tree(&end.lib));
+    let mut n = 1;
+    loop {
+        let w = template.fresh_copy(&format!("rs-stage-kill-{n}"));
+        let watch = Crash::at(&w.lib, n);
+        drop(plan(&w));
+        if !watch.strike().unwrap() {
+            break;
+        }
+        assert_eq!(rj::state(&w.lib), JournalState::Absent, "op {n}");
+        restore_apply::guard(&w.lib).unwrap_or_else(|e| panic!("op {n}: the library doesn't open: {e}"));
+        assert_eq!(own_files(&w.lib), before, "op {n}: nothing of the library changed");
+        assert_eq!(restore_apply::stale_staging(&w.lib, None).unwrap(), staging_folders(&w.lib), "op {n}: what is left is named");
+
+        apply(plan(&w)).unwrap_or_else(|e| panic!("op {n}: the next restore: {e}"));
+        assert_eq!(staging_folders(&w.lib), Vec::<PathBuf>::new(), "op {n}: nothing is left staged");
+        assert_eq!(without_staging(tree(&w.lib)), end_state, "op {n}: the next restore ends as an undisturbed one");
+        assert!(!tree(&w.lib).keys().any(|k| k.ends_with(".probe.tmp")), "op {n}: the probe's file has its name back");
+        n += 1;
+    }
+    assert!(n > 40, "{n} crash points is too few for staging a library like this");
+}
+
+/// Removing stale staging, killed between folders and part way through one: the library's own files are untouched, and
+/// the folder is still named and still removed afterwards.
+#[test]
+fn removing_stale_staging_killed_part_way_can_be_done_again() {
+    let template = with_stale_staging("rs-stale-kill");
+    let staged = staging_folders(&template.lib).remove(0);
+    // (a second one, as an older crash left it)
+    copy_tree(&staged, &template.lib.join(".restore-2020-01-01 000000.partial"));
+    let before = own_files(&template.lib);
+
+    // between the folders
+    for n in 1..=3 {
+        let w = template.fresh_copy(&format!("rs-stale-kill-between-{n}"));
+        let held = lock(&w.lib);
+        let watch = Crash::at(&w.lib, n);
+        assert_eq!(restore_apply::remove_stale_staging(&w.lib, &held, None).unwrap(), 2);
+        drop(held);
+        assert_eq!(watch.strike().unwrap(), n <= 2, "op {n}: one crash point before each folder");
+        assert_eq!(own_files(&w.lib), before, "op {n}");
+        let left = if n <= 2 { 3 - n as usize } else { 0 };
+        assert_eq!(restore_apply::stale_staging(&w.lib, None).unwrap().len(), left, "op {n}");
+        assert_eq!(restore_apply::remove_stale_staging(&w.lib, &lock(&w.lib), None).unwrap(), left, "op {n}");
+        assert_eq!(staging_folders(&w.lib), Vec::<PathBuf>::new(), "op {n}");
+    }
+
+    // part way through a folder: its files go one at a time, in whatever order; here each prefix of them has gone
+    let mut files: Vec<String> = tree(&staged).into_keys().collect();
+    files.retain(|f| f != "lineage.json");
+    assert!(files.len() > 5);
+    for gone in 1..=files.len() {
+        let w = template.fresh_copy(&format!("rs-stale-kill-in-{gone}"));
+        let folder = w.lib.join(staged.file_name().unwrap());
+        for name in &files[..gone] {
+            std::fs::remove_file(folder.join(name)).unwrap();
+        }
+        assert_eq!(restore_apply::stale_staging(&w.lib, None).unwrap().len(), 2, "{gone} files gone");
+        apply(plan(&w)).unwrap_or_else(|e| panic!("{gone} files gone: the next restore: {e}"));
+        assert_eq!(staging_folders(&w.lib), Vec::<PathBuf>::new(), "{gone} files gone");
+    }
+}
+
+/// Recording where the restored library stands, killed at each operation: the record stays whole (the old standing or the
+/// new), an undo checked against a standing it lags is refused with nothing moved, and recording again makes it possible.
+#[test]
+fn recording_the_standing_killed_at_every_operation_leaves_a_whole_record() {
+    let template = world("rs-standing-kill");
+    let before = tree(&template.lib);
+    let p = plan(&template);
+    let (restored, stamp) = (p.restored(), p.stamp().to_string());
+    apply(p).unwrap();
+    let now = Restored { seq: restored.seq.map(|s| s + 3), next_photo: restored.next_photo.map(|n| n + 3), ..restored };
+    let (seq, next) = (now.seq.unwrap(), now.next_photo.unwrap());
+    let record = |dir: &Path| restore_apply::record_standing(dir, &stamp, seq, next);
+    let mut n = 1;
+    loop {
+        let w = template.fresh_copy(&format!("rs-standing-kill-{n}"));
+        let watch = Crash::at(&w.lib, n);
+        record(&w.lib).unwrap();
+        let cut = watch.strike().unwrap();
+        let journal = rj::read(&w.lib).unwrap().expect("a record");
+        assert_eq!(journal.direction, Direction::Committed, "op {n}");
+        assert_eq!(journal.restored, Some(if cut { restored } else { now }), "op {n}: the standing is one or the other");
+        let held = lock(&w.lib);
+        if cut {
+            let at_crash = tree(&w.lib);
+            let refused = undo(&w.lib, &held, &stamp, &now).expect_err("the library stands past the record");
+            assert!(refused.to_string().contains("has changed since"), "op {n}: {refused}");
+            assert_eq!(tree(&w.lib), at_crash, "op {n}: nothing moved");
+            record(&w.lib).unwrap();
+        }
+        undo(&w.lib, &held, &stamp, &now).unwrap_or_else(|e| panic!("op {n}: undo: {e}"));
+        let back = tree(&w.lib);
+        for (name, bytes) in &before {
+            if !name.ends_with("lineage.json") {
+                assert_eq!(back.get(name), Some(bytes), "op {n}: {name} is back");
+            }
+        }
+        if !cut {
+            break;
+        }
+        n += 1;
+    }
+    assert!(n > 2, "{n}: the write of the record has points before and after its temporary file");
 }

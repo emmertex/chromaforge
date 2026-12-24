@@ -157,15 +157,11 @@ fn keep_copy_inner<S: AsRef<str>>(dir: &Path, from: u32, to: u32, files: &[S], p
     crate::safe_file::try_sync_dir(dir)?;
     remove_partials(&root);
     let stamp = crate::library::stamp(now_secs());
-    let mut name = format!("{BEFORE_UPGRADE_PREFIX}{to} {stamp}");
-    for n in 2..1000 {
-        if !root.join(&name).exists() && !root.join(format!(".{name}.partial")).exists() {
-            break;
-        }
-        name = format!("{BEFORE_UPGRADE_PREFIX}{to} {stamp}-{n}");
-    }
+    let name = free_copy_name(&root, &format!("{BEFORE_UPGRADE_PREFIX}{to} {stamp}"))?;
     let partial = root.join(format!(".{name}.partial"));
     let done = root.join(&name);
+    #[cfg(test)]
+    lcc_testkit::crash::step(&partial);
     std::fs::create_dir(&partial)?;
     match fill(dir, &partial, from, to, files, point) {
         Ok(()) => {}
@@ -178,10 +174,14 @@ fn keep_copy_inner<S: AsRef<str>>(dir: &Path, from: u32, to: u32, files: &[S], p
             return Err(e);
         }
     }
+    #[cfg(test)]
+    lcc_testkit::crash::step(&partial);
     if let Err(e) = std::fs::rename(&partial, &done) {
         remove_unfinished(&partial);
         return Err(e);
     }
+    #[cfg(test)]
+    lcc_testkit::crash::step(&done);
     crate::safe_file::try_sync_dir(&root)?;
     log::info!("catalog: kept a copy of {} (format v{from}) in {} before upgrading it to v{to}", dir.display(), done.display());
     Ok(done)
@@ -208,9 +208,15 @@ fn fill<S: AsRef<str>>(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[S
          and what you then did in the older version would be lost when the newer one next opened the library.\n\
          Edits made after the upgrade are not in this folder.\n"
     );
+    #[cfg(test)]
+    lcc_testkit::crash::step(to_dir);
     let mut f = File::create(to_dir.join(README))?;
+    #[cfg(test)]
+    lcc_testkit::crash::step(to_dir);
     f.write_all(text.as_bytes())?;
     crate::safe_file::sync_file(&f, false)?;
+    #[cfg(test)]
+    lcc_testkit::crash::step(to_dir);
     // the manifest last: the copy is whole once it is there (the library id is read, not minted: an upgrade does not
     // give a library an identity it did not have)
     let library_id = crate::library::CatalogSettings::load(dir).library_id;
@@ -219,7 +225,11 @@ fn fill<S: AsRef<str>>(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[S
         None
     });
     let manifest = Manifest::of_copy(to_dir, Reason::BeforeUpgrade, library_id, from, point, lineage, &CopyControl::NONE)?;
+    #[cfg(test)]
+    lcc_testkit::crash::step(to_dir);
     crate::manifest::write(to_dir, &manifest)?;
+    #[cfg(test)]
+    lcc_testkit::crash::step(to_dir);
     sync_tree(to_dir)
 }
 
@@ -404,7 +414,7 @@ fn list_sources(dir: &Path, to_dir: &Path, name: &str, sources: &mut Vec<CopyFil
         if !entry.is_dir() {
             return Ok(Listing::Taken);
         }
-        let inside = files_in_tree(&src, MAX_TREE_ENTRIES).map_err(named)?;
+        let inside = files_in_tree(&src, max_tree_entries()).map_err(named)?;
         std::fs::create_dir(to_dir.join(name)).map_err(named)?;
         // (a folder of content-named files: only the finished ones, never one still being written; nor any other
         // tree's unfinished `.tmp`)
@@ -498,6 +508,20 @@ fn caches_fit(free: u64, bytes: u64, required: u64) -> bool {
 
 /// The most files, folders and links a tree taken whole may hold; one with more is an error, not a partial copy.
 pub(crate) const MAX_TREE_ENTRIES: usize = 1_000_000;
+
+/// Names [`MAX_TREE_ENTRIES`] where a test lowers it.
+#[cfg(test)]
+pub(crate) const TREE_ENTRIES_LIMIT: &str = "tree entries";
+
+#[cfg(not(test))]
+pub(crate) fn max_tree_entries() -> usize {
+    MAX_TREE_ENTRIES
+}
+
+#[cfg(test)]
+pub(crate) fn max_tree_entries() -> usize {
+    lcc_testkit::limit::or(TREE_ENTRIES_LIMIT, MAX_TREE_ENTRIES)
+}
 /// How deep a tree taken whole may go (`genfill/<photo>/edge/` is three below the library).
 pub(crate) const MAX_TREE_DEPTH: usize = 8;
 
@@ -627,7 +651,11 @@ fn copy_verified_as(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, c
         crate::safe_file::open_regular(src, std::fs::OpenOptions::new().read(true))?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} is not there", src.display())))?
     };
+    #[cfg(test)]
+    lcc_testkit::crash::step(dst);
     let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+    #[cfg(test)]
+    lcc_testkit::crash::step(dst);
     let mut buf = vec![0u8; CHUNK];
     // (a prefix copy stops at the length the file had when it was opened; a whole copy reads to the end)
     let mut left = if prefix { input.metadata()?.len() } else { u64::MAX };
@@ -669,6 +697,8 @@ fn copy_verified_as(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, c
     if fault() == Some(Fault::FlushFails) {
         return Err(io::Error::other("the copy could not be flushed to disk (simulated)"));
     }
+    #[cfg(test)]
+    lcc_testkit::crash::step(dst);
     crate::safe_file::sync_file(&out, false)?;
     drop(out);
     #[cfg(test)]
@@ -750,6 +780,17 @@ fn read_full(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n)
 }
 
+/// The first of `base`, `base-2` … `base-999` under which `root` holds neither a copy nor one being made.
+fn free_copy_name(root: &Path, base: &str) -> io::Result<String> {
+    for n in 1..1_000u32 {
+        let name = if n == 1 { base.to_string() } else { format!("{base}-{n}") };
+        if !root.join(&name).exists() && !root.join(format!(".{name}.partial")).exists() {
+            return Ok(name);
+        }
+    }
+    Err(io::Error::other(format!("{} already holds 999 copies under this name", root.display())))
+}
+
 fn remove_unfinished(folder: &Path) {
     if let Err(e) = std::fs::remove_dir_all(folder) {
         log::warn!("backups: the unfinished copy in {} could not be removed: {e}", folder.display());
@@ -767,6 +808,8 @@ fn remove_partials(root: &Path) {
     for e in &listing.entries {
         let name = e.file_name().to_string_lossy().into_owned();
         if name.strip_prefix('.').is_some_and(|n| n.starts_with(BEFORE_UPGRADE_PREFIX)) && name.ends_with(".partial") && e.path().is_dir() {
+            #[cfg(test)]
+            lcc_testkit::crash::step(&e.path());
             remove_unfinished(&e.path());
         }
     }
@@ -988,6 +1031,107 @@ mod tests {
             }
         }
         assert_eq!(read_retrying(&mut Broken, &mut buf).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    /// The copy kept before an upgrade takes a tree, and its manifest reads it, up to the entry limit and no further.
+    #[test]
+    fn a_tree_with_more_entries_than_the_limit_is_neither_copied_nor_recorded_in_part() {
+        let _limit = lcc_testkit::limit::lower(TREE_ENTRIES_LIMIT, 3);
+        for n in [2usize, 3, 4] {
+            let s = temp(&format!("tree-limit-{n}"));
+            let (dir, to) = (s.0.join("library"), s.0.join("copy"));
+            std::fs::create_dir_all(dir.join("genfill")).unwrap();
+            std::fs::create_dir_all(&to).unwrap();
+            for i in 0..n {
+                std::fs::write(dir.join(format!("genfill/{i}.lcpatch")), [1u8; 10]).unwrap();
+            }
+            let copied = copy_synced_trees(&dir, &to, &["genfill".to_string()], &CopyControl::NONE);
+            let manifest = || Manifest::of_copy(&dir, Reason::BeforeUpgrade, None, 5, Point::default(), None, &CopyControl::NONE);
+            if n <= 3 {
+                copied.unwrap();
+                assert_eq!(std::fs::read_dir(to.join("genfill")).unwrap().count(), n);
+                assert_eq!(manifest().unwrap().files.iter().find(|e| e.name == "genfill").and_then(|e| e.files), Some(n as u64));
+            } else {
+                for e in [copied.map(|_| ()).unwrap_err(), manifest().map(|_| ()).unwrap_err()] {
+                    assert!(e.to_string().contains("more than 3 entries"), "{e}");
+                }
+            }
+        }
+    }
+
+    /// The names of a copy are the one asked for, then `-2` … `-999`; a copy being made holds its name too. With all of
+    /// them taken none is made: the last name is not used twice.
+    #[test]
+    fn the_name_of_a_copy_is_the_first_free_of_999() {
+        let s = temp("copy-names");
+        let base = "Before upgrade to v9";
+        let taken = |n: u32| if n == 1 { base.to_string() } else { format!("{base}-{n}") };
+        assert_eq!(free_copy_name(&s.0, base).unwrap(), base);
+        std::fs::create_dir(s.0.join(format!(".{base}.partial"))).unwrap();
+        assert_eq!(free_copy_name(&s.0, base).unwrap(), taken(2));
+        for n in 2..998 {
+            std::fs::create_dir(s.0.join(taken(n))).unwrap();
+        }
+        assert_eq!(free_copy_name(&s.0, base).unwrap(), taken(998), "two left");
+        std::fs::create_dir(s.0.join(taken(998))).unwrap();
+        assert_eq!(free_copy_name(&s.0, base).unwrap(), taken(999), "the last");
+        std::fs::create_dir(s.0.join(taken(999))).unwrap();
+        let e = free_copy_name(&s.0, base).expect_err("none left");
+        assert!(e.to_string().contains("999 copies"), "{e}");
+    }
+
+    /// The copy kept before an upgrade, killed before each of its file operations (with an earlier crash's unfinished copy
+    /// to clear on the way): the library is untouched, a folder under the copy's own name is always a whole copy, and the
+    /// next attempt makes one and clears what was left unfinished.
+    #[test]
+    fn the_copy_before_an_upgrade_killed_at_every_operation_is_never_taken_for_whole_when_it_is_not() {
+        let names = ["people.json", "genfill"].map(str::to_string);
+        let held = ["people.json", "genfill/7/a.lcpatch", "genfill/7/b.lcpatch", "catalog.redb"];
+        let library = |dir: &Path| {
+            std::fs::create_dir_all(dir.join("genfill/7")).unwrap();
+            for name in held {
+                std::fs::write(dir.join(name), format!("the bytes of {name}")).unwrap();
+            }
+            let stale = dir.join(BACKUPS_DIR).join(format!(".{BEFORE_UPGRADE_PREFIX}5 2020-01-01 000000.partial"));
+            std::fs::create_dir_all(&stale).unwrap();
+            std::fs::write(stale.join("people.json"), b"half").unwrap();
+        };
+        let names = [names.to_vec(), vec!["catalog.redb".to_string()]].concat();
+        let copies = |dir: &Path| -> (Vec<PathBuf>, Vec<PathBuf>) {
+            let mut all: Vec<PathBuf> = std::fs::read_dir(dir.join(BACKUPS_DIR)).map(|d| d.map(|e| e.unwrap().path()).collect()).unwrap_or_default();
+            all.sort();
+            all.into_iter().partition(|p| p.file_name().unwrap().to_string_lossy().starts_with('.'))
+        };
+        let whole = |copy: &Path, n: u64| {
+            for name in held {
+                let got = std::fs::read(copy.join(name)).unwrap_or_else(|e| panic!("op {n}: {name} in the copy: {e}"));
+                assert_eq!(got, format!("the bytes of {name}").into_bytes(), "op {n}: {name}");
+            }
+            assert!(copy.join(README).is_file() && copy.join(crate::manifest::MANIFEST_FILE).is_file(), "op {n}");
+            let listed = crate::manifest::read_typed(copy).unwrap_or_else(|_| panic!("op {n}: the manifest reads")).expect("a manifest");
+            assert!(listed.files.iter().any(|f| f.name == "genfill" && f.files == Some(2)), "op {n}");
+        };
+        let mut n = 1;
+        loop {
+            let s = temp(&format!("copy-kill-{n}"));
+            let dir = s.0.join("library");
+            library(&dir);
+            let watch = lcc_testkit::crash::Crash::at(&dir, n);
+            keep_copy(&dir, 4, 5, &names, Point::default()).unwrap();
+            if !watch.strike().unwrap() {
+                break;
+            }
+            for name in held {
+                assert_eq!(std::fs::read(dir.join(name)).unwrap(), format!("the bytes of {name}").into_bytes(), "op {n}");
+            }
+            let (_, done) = copies(&dir);
+            done.iter().for_each(|copy| whole(copy, n));
+            let next = keep_copy(&dir, 4, 5, &names, Point::default()).unwrap_or_else(|e| panic!("op {n}: the next copy: {e}"));
+            whole(&next, n);
+            assert_eq!(copies(&dir).0, Vec::<PathBuf>::new(), "op {n}: no unfinished copy is left");
+            n += 1;
+        }
+        assert!(n > 20, "{n} crash points is too few for a copy of this library");
     }
 }
 

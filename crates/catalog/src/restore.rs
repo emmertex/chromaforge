@@ -38,12 +38,26 @@ use crate::restore_apply::killed;
 use crate::restore_journal::{Kind, Restored, STAGING_PREFIX, Target, abandoned_dir, aside_dir, partial_dir, staged_dir};
 use crate::restore_lineage::{self, Assessment, Outcome};
 use crate::upgrade_backup::{
-    CopyControl, CopyPhase, Folders, MAX_TREE_DEPTH, MAX_TREE_ENTRIES, copy_verified_no_follow, folders_of, is_cancelled, is_full, keep_modified,
+    CopyControl, CopyPhase, Folders, MAX_TREE_DEPTH, copy_verified_no_follow, folders_of, is_cancelled, is_full, keep_modified, max_tree_entries,
     sync_tree,
 };
 
 /// The most entries a backup folder is read as, and a folder store of a backup holds.
-const MAX_ENTRIES: usize = 100_000;
+pub(crate) const MAX_ENTRIES: usize = 100_000;
+
+/// Names [`MAX_ENTRIES`] where a test lowers it.
+#[cfg(test)]
+pub(crate) const ENTRIES_LIMIT: &str = "restore entries";
+
+#[cfg(not(test))]
+fn max_entries() -> usize {
+    MAX_ENTRIES
+}
+
+#[cfg(test)]
+fn max_entries() -> usize {
+    lcc_testkit::limit::or(ENTRIES_LIMIT, MAX_ENTRIES)
+}
 /// The most a settings file of a backup is read as.
 const MAX_SETTINGS_BYTES: u64 = 16 << 20;
 /// How much room beyond the staged files a restore asks the library's drive for.
@@ -235,8 +249,8 @@ fn read_contents(backup: &Path) -> Result<Contents, RestoreError> {
     let mut seen = 0usize;
     for item in fs::read_dir(backup).map_err(|e| io_refused(&format!("{} can't be read", backup.display()), &e))? {
         seen += 1;
-        if seen > MAX_ENTRIES {
-            return Err(refused(format!("{} holds more than {MAX_ENTRIES} entries", backup.display())));
+        if seen > max_entries() {
+            return Err(refused(format!("{} holds more than {} entries", backup.display(), max_entries())));
         }
         let item = item.map_err(|e| io_refused(&format!("{} can't be read", backup.display()), &e))?;
         let Some(name) = item.file_name().to_str().map(str::to_string) else {
@@ -301,10 +315,10 @@ fn read_contents(backup: &Path) -> Result<Contents, RestoreError> {
 }
 
 /// The regular files under `root` as `(relative path, path, length)`, sorted. A link anywhere is an error, as is a
-/// special file, a tree with more than [`MAX_TREE_ENTRIES`] entries or deeper than [`MAX_TREE_DEPTH`]; `flat` takes only
+/// special file, a tree with more than [`crate::upgrade_backup::MAX_TREE_ENTRIES`] entries or deeper than [`MAX_TREE_DEPTH`]; `flat` takes only
 /// the files directly inside (a folder of a library's own state).
 fn list_no_follow(root: &Path, flat: bool) -> io::Result<Vec<(String, PathBuf, u64)>> {
-    list_no_follow_capped(root, flat, MAX_TREE_ENTRIES)
+    list_no_follow_capped(root, flat, max_tree_entries())
 }
 
 fn list_no_follow_capped(root: &Path, flat: bool, cap: usize) -> io::Result<Vec<(String, PathBuf, u64)>> {
@@ -790,8 +804,8 @@ fn names_in(folder: &Path, what: &str) -> Result<Vec<String>, RestoreError> {
     let unread = |e: io::Error| io_refused(&format!("{what} can't be read"), &e);
     let mut names = Vec::new();
     for (n, item) in fs::read_dir(folder).map_err(unread)?.enumerate() {
-        if n >= MAX_ENTRIES {
-            return Err(refused(format!("{what} holds more than {MAX_ENTRIES} entries, more than a restore reads")));
+        if n >= max_entries() {
+            return Err(refused(format!("{what} holds more than {} entries, more than a restore reads", max_entries())));
         }
         // (a name that is not text is none of the app's)
         if let Some(name) = item.map_err(unread)?.file_name().to_str() {
@@ -856,6 +870,8 @@ fn recover_probes(dir: &Path) -> Result<(), RestoreError> {
             let original = at.join(original);
             let unread = |e: io::Error| io_refused(&format!("{} can't be put back", original.display()), &e);
             if !exists(&original).map_err(unread)? {
+                #[cfg(test)]
+                lcc_testkit::crash::step(&original);
                 fs::rename(at.join(&name), &original).map_err(unread)?;
             }
         }
@@ -1072,6 +1088,8 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
     let stamp = new_stamp(dir)?;
     live.stamped(&stamp);
     let partial = partial_dir(dir, &stamp);
+    #[cfg(test)]
+    lcc_testkit::crash::step(&partial);
     fs::create_dir(&partial).map_err(|e| io_refused("the staging folder can't be made", &e))?;
     // the one owner of the staging folder until the plan is built: dropped on any refusal below, the folder goes with it
     let staging = Staging { dir: partial.clone(), library: dir.to_path_buf(), armed: true };
@@ -1144,6 +1162,8 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
             continue;
         }
         let to = partial.join(&s.path);
+        #[cfg(test)]
+        lcc_testkit::crash::step(&to);
         if let Some(parent) = to.parent()
             && parent != partial
         {
@@ -1156,6 +1176,8 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
                 Err(e) => return Err(io_refused(&format!("{} can't be staged", s.path), &e)),
             }
         }
+        #[cfg(test)]
+        lcc_testkit::crash::step(&to);
         if s.folder {
             match fs::create_dir(&to) {
                 Ok(()) => {}
@@ -1248,6 +1270,8 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
     // the catalog is sound, in a format this build reads
     let restored = check_catalog(&partial, manifest.as_ref(), has(DB_FILE))?;
 
+    #[cfg(test)]
+    lcc_testkit::crash::step(&partial);
     // the settings and the lineage are made, not copied
     if unreadable > 0 {
         notes.push(format!("{unreadable} of the backup's cached files are damaged or could not be read, and are left out."));
@@ -1275,12 +1299,16 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
             None => notes.push(backup_settings_unusable()),
         }
     }
+    #[cfg(test)]
+    lcc_testkit::crash::step(&partial);
     let chain = restored_lineage(relation.backup_chain.as_ref(), relation.library_chain.as_ref(), relation.backup_next)
         .map_err(|why| refused(format!("the lineage of the restored library can't be made: {why}")))?;
     lineage::write(&partial, &chain).map_err(refused)?;
     let meta = fs::symlink_metadata(partial.join(lineage::LINEAGE_FILE)).map_err(|e| io_refused("the staged lineage can't be read", &e))?;
     staged.push(Staged { path: lineage::LINEAGE_FILE.to_string(), folder: false, bytes: meta.len(), files: 1 });
 
+    #[cfg(test)]
+    lcc_testkit::crash::step(&partial);
     let backup_has: BTreeSet<String> = contents.sources.iter().map(|s| s.path.clone()).collect();
     if relation.backup_next.is_none() {
         note_unknown_counter(dir, &backup_has, &mut notes);
@@ -1294,10 +1322,14 @@ pub fn plan_and_stage_lent(dir: &Path, backup: &Path, lock: &mut Option<LibraryL
     );
 
     // the folder is renamed once it is whole, so that a cleaner never takes a staged folder for a stale partial one
+    #[cfg(test)]
+    lcc_testkit::crash::step(&partial);
     let staged_path = staged_dir(dir, &stamp);
     fs::rename(&partial, &staged_path).map_err(|e| io_refused("the staging folder can't be finished", &e))?;
     let mut staging = staging;
     staging.dir = staged_path;
+    #[cfg(test)]
+    lcc_testkit::crash::step(dir);
     crate::safe_file::try_sync_dir(dir).map_err(|e| io_refused("the library's folder can't be flushed", &e))?;
     Ok(Plan {
         dir: dir.to_path_buf(),
@@ -1791,6 +1823,59 @@ mod limit_tests {
         }
         fs::write(&snap, [whole.as_slice(), b"{}"].concat()).unwrap();
         assert!(check_v3(s.path()).is_err(), "something after it");
+    }
+
+    /// A folder of `n` files, named apart.
+    fn entries(at: &Path, n: usize) {
+        let _ = fs::remove_dir_all(at);
+        fs::create_dir_all(at).unwrap();
+        for i in 0..n {
+            fs::write(at.join(format!("f{i}")), b"x").unwrap();
+        }
+    }
+
+    /// What a backup folder, and a folder of the library, are read as: as many entries as the limit, and one more refuses
+    /// the restore rather than reading less.
+    #[test]
+    fn a_folder_with_more_entries_than_a_restore_reads_is_refused() {
+        assert_eq!(MAX_ENTRIES, 100_000);
+        assert_eq!(max_entries(), MAX_ENTRIES);
+        let _limit = lcc_testkit::limit::lower(ENTRIES_LIMIT, 3);
+        let s = Scratch::new("rs-entries");
+        let at = s.path().join("folder");
+        for n in [2usize, 3, 4] {
+            entries(&at, n);
+            let backup = read_contents(&at).map(|c| c.ignored.len());
+            let names = names_in(&at, "the folder").map(|names| names.len());
+            if n <= 3 {
+                assert_eq!(backup.unwrap(), n, "{n} entries");
+                assert_eq!(names.unwrap(), n, "{n} entries");
+            } else {
+                for e in [backup.unwrap_err(), names.unwrap_err()] {
+                    assert!(e.to_string().contains("more than 3 entries"), "{e}");
+                }
+            }
+        }
+    }
+
+    /// The same for a tree taken whole from a backup.
+    #[test]
+    fn a_tree_of_a_backup_with_more_entries_than_the_limit_is_refused() {
+        use crate::upgrade_backup::{MAX_TREE_ENTRIES, TREE_ENTRIES_LIMIT, max_tree_entries};
+        assert_eq!(MAX_TREE_ENTRIES, 1_000_000);
+        assert_eq!(max_tree_entries(), MAX_TREE_ENTRIES);
+        let _limit = lcc_testkit::limit::lower(TREE_ENTRIES_LIMIT, 3);
+        let s = Scratch::new("rs-tree-entries");
+        let at = s.path().join("tree");
+        for n in [2usize, 3, 4] {
+            entries(&at, n);
+            let listed = list_no_follow(&at, false).map(|f| f.len());
+            if n <= 3 {
+                assert_eq!(listed.unwrap(), n, "{n} entries");
+            } else {
+                assert!(listed.unwrap_err().to_string().contains("more than 3 entries"));
+            }
+        }
     }
 }
 

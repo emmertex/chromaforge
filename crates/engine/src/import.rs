@@ -3849,11 +3849,19 @@ pub(crate) fn finish_moves(s: &mut Session, placed: Vec<crate::import_move::Plac
     // (issue #1588, entry 7). A failed log write is saved by the next snapshot, but not yet: keep them.
     // (`persist` says Ok without writing anything while a backup is built: nothing may be removed on the strength of
     // that. A session with no library at all is the in-memory one, which saves nothing by design.)
+    #[cfg(test)]
+    if let Some(p) = placed.first() {
+        lcc_testkit::crash::step(&p.dst);
+    }
     let saved = if s.backup_running() {
         Err(EngineError::Other("a backup of the catalog is being made".into()))
     } else {
         s.persist().and_then(|()| s.flush_catalog())
     };
+    #[cfg(test)]
+    if let Some(p) = placed.first() {
+        lcc_testkit::crash::step(&p.dst);
+    }
     if let Err(e) = saved {
         for p in placed {
             // the companion stays with its raw: both are said

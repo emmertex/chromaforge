@@ -176,7 +176,7 @@ impl<'a> Hashing<'a> {
 
     /// A folder store: (files, bytes, the hash over its sorted `name:size:hash` lines).
     fn tree(&mut self, root: &Path) -> io::Result<(u64, u64, String)> {
-        let files = crate::upgrade_backup::files_in_tree(root, crate::upgrade_backup::MAX_TREE_ENTRIES)?;
+        let files = crate::upgrade_backup::files_in_tree(root, crate::upgrade_backup::max_tree_entries())?;
         let (mut count, mut bytes) = (0u64, 0u64);
         let mut outer = Sha256::new();
         for (name, path) in files {
@@ -209,7 +209,7 @@ fn weigh(path: &Path) -> u64 {
     if !meta.is_dir() {
         return 0;
     }
-    crate::upgrade_backup::files_in_tree(path, crate::upgrade_backup::MAX_TREE_ENTRIES)
+    crate::upgrade_backup::files_in_tree(path, crate::upgrade_backup::max_tree_entries())
         .map(|files| files.iter().map(|(_, p)| p.metadata().map_or(0, |m| m.len())).sum())
         .unwrap_or(0)
 }

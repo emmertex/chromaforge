@@ -56,6 +56,22 @@ pub(crate) struct PlacedSidecar {
     pub stem: bool,
 }
 
+/// How many names a placement tries: the file's own, then `-1` … `-99999`.
+pub(crate) const MAX_NAMES: usize = 100_000;
+/// Names [`MAX_NAMES`] where a test lowers it.
+#[cfg(test)]
+pub(crate) const NAMES_LIMIT: &str = "import names";
+
+#[cfg(not(test))]
+fn max_names() -> usize {
+    MAX_NAMES
+}
+
+#[cfg(test)]
+fn max_names() -> usize {
+    lcc_testkit::limit::or(NAMES_LIMIT, MAX_NAMES)
+}
+
 /// Test-only fault injection (per thread), to exercise the failure paths.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -209,6 +225,8 @@ pub(crate) fn is_symlink(path: &Path) -> bool {
 /// untouched. On failure nothing is left at the destination.
 pub(crate) fn place(src: &Path, dir: &Path, name: &str) -> Result<Placed, String> {
     on(Side::Dest);
+    #[cfg(test)]
+    lcc_testkit::crash::step(dir);
     create_dir_durable(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut dst = None;
     for d in candidates(dir, name) {
@@ -302,7 +320,8 @@ pub(crate) fn copy_new(src: &Path, dir: &Path, name: &str, expect: Option<lcc_pr
 fn candidates<'a>(dir: &'a Path, name: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
     use lcc_catalog::safe_file::{numbered_name, split_extension};
     let (stem, ext) = split_extension(name);
-    std::iter::once(dir.join(name)).chain((1..100_000u32).map(move |i| dir.join(numbered_name(stem, ext, i))))
+    let numbers = u32::try_from(max_names()).unwrap_or(u32::MAX);
+    std::iter::once(dir.join(name)).chain((1..numbers).map(move |i| dir.join(numbered_name(stem, ext, i))))
 }
 
 /// The first of `name`'s [`candidates`] in `dir` that is free both for the file and for its companion (`companion`'s
@@ -342,6 +361,8 @@ fn remove_made<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Vec<(PathBuf, i
     paths
         .into_iter()
         .filter_map(|p| {
+            #[cfg(test)]
+            lcc_testkit::crash::step(p);
             let r = if injected(Fault::FailCleanup) { Err(io::Error::other("removal failed (injected)")) } else { fs::remove_file(p) };
             r.err().filter(|e| e.kind() != io::ErrorKind::NotFound).map(|e| (p.to_path_buf(), e))
         })
@@ -404,6 +425,8 @@ pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
     if let Some(dir) = p.dst.parent() {
         sync_dir(dir).map_err(|e| format!("could not make the copy's folder durable ({e}): the original is kept"))?;
     }
+    #[cfg(test)]
+    lcc_testkit::crash::step(&p.src);
     fs::remove_file(&p.src).map_err(|e| format!("could not remove the original ({e}): it stays where it was"))?;
     let mut kept = Vec::new();
     finish_sidecars(&p.sidecars, &mut kept);
@@ -415,6 +438,8 @@ pub(crate) fn finish(p: &Placed) -> Result<Vec<(String, String)>, String> {
             kept.push((path, format!("{why}: the companion is kept")));
             continue;
         }
+        #[cfg(test)]
+        lcc_testkit::crash::step(&c.src);
         if let Err(e) = fs::remove_file(&c.src) {
             kept.push((path, format!("could not remove the companion ({e})")));
             continue;
@@ -450,6 +475,8 @@ fn finish_sidecars(sidecars: &[PlacedSidecar], kept: &mut Vec<(String, String)>)
                 Some(None) => {}
             }
         }
+        #[cfg(test)]
+        lcc_testkit::crash::step(&sc.src);
         if let Err(e) = fs::remove_file(&sc.src) {
             kept.push((path, format!("could not remove the sidecar ({e})")));
         }
@@ -463,6 +490,8 @@ pub(crate) fn finish_left_stem(sc: &PlacedSidecar) -> Result<bool, String> {
     if !sc.stem || !sc.src.is_file() || sibling_photo(&sc.src).is_some() || unlike(&sc.src, &sc.dst).is_some() {
         return Ok(false);
     }
+    #[cfg(test)]
+    lcc_testkit::crash::step(&sc.src);
     fs::remove_file(&sc.src).map(|()| true).map_err(|e| format!("could not remove the sidecar ({e})"))
 }
 
@@ -528,6 +557,8 @@ fn link_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
     // a hard link of a file only: of a link (or of what can't be looked at) `finish` would remove the only name
     if !force_copy && fs::symlink_metadata(src).is_ok_and(|m| m.is_file()) {
         on(Side::Dest);
+        #[cfg(test)]
+        lcc_testkit::crash::step(dst);
         match fs::hard_link(src, dst) {
             Ok(()) => {
                 let checked = fs::metadata(src).and_then(|a| fs::metadata(dst).map(|b| a.len() == b.len()));
@@ -624,7 +655,11 @@ fn copy_verified_from(
     watch: Option<&CopyWatch>,
 ) -> io::Result<u64> {
     on(Side::Dest);
+    #[cfg(test)]
+    lcc_testkit::crash::step(dst);
     let mut out = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    #[cfg(test)]
+    lcc_testkit::crash::step(dst);
     let r = (|| {
         check_dst(dst)?;
         on(Side::Source);
@@ -654,6 +689,8 @@ fn copy_verified_from(
         if injected(Fault::Corrupt) || injected(Fault::FailCleanup) {
             out.write_all(b"!")?;
         }
+        #[cfg(test)]
+        lcc_testkit::crash::step(dst);
         // (the device writes what the page cache holds: seconds per gigabyte on a slow drive)
         on(Side::Dest);
         crate::memory::while_flushing(|| {

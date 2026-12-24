@@ -24,7 +24,21 @@ use crate::restore::{Plan, RestoreError, exists, parents_are_real_folders, refus
 use crate::restore_journal::{self, Direction, FORMAT, JOURNAL_FILE, JournalState, Kind, RestoreJournal, Restored, Target};
 
 /// The most entries of a library's folder a listing reads: more is an error, never a list that leaves some out.
-const MAX_LISTED: usize = 100_000;
+pub(crate) const MAX_LISTED: usize = 100_000;
+
+/// Names [`MAX_LISTED`] where a test lowers it.
+#[cfg(test)]
+pub(crate) const LISTED_LIMIT: &str = "restore listed";
+
+#[cfg(not(test))]
+fn max_listed() -> usize {
+    MAX_LISTED
+}
+
+#[cfg(test)]
+fn max_listed() -> usize {
+    lcc_testkit::limit::or(LISTED_LIMIT, MAX_LISTED)
+}
 
 // ---- the seam every file-system change goes through ----------------------------------------------------------------
 
@@ -781,8 +795,8 @@ fn later_restore(dir: &Path, stamp: &str) -> io::Result<Option<String>> {
     let ours = crate::library::stamp_order(stamp);
     let mut latest: Option<String> = None;
     for (n, item) in fs::read_dir(dir)?.enumerate() {
-        if n >= MAX_LISTED {
-            return Err(io::Error::other(format!("{} holds more than {MAX_LISTED} entries", dir.display())));
+        if n >= max_listed() {
+            return Err(io::Error::other(format!("{} holds more than {} entries", dir.display(), max_listed())));
         }
         let item = item?;
         let Some(name) = item.file_name().to_str().map(str::to_string) else { continue };
@@ -814,7 +828,7 @@ fn holds_a_file(folder: &Path) -> io::Result<bool> {
         }
         for item in fs::read_dir(&at)? {
             seen += 1;
-            if seen > MAX_LISTED {
+            if seen > max_listed() {
                 return Ok(true);
             }
             pending.push(item?.path());
@@ -915,8 +929,8 @@ pub fn stale_staging(dir: &Path, live: Option<&str>) -> io::Result<Vec<PathBuf>>
     }
     let mut found = Vec::new();
     for (n, item) in fs::read_dir(dir)?.enumerate() {
-        if n >= MAX_LISTED {
-            return Err(io::Error::other(format!("{} holds more than {MAX_LISTED} entries", dir.display())));
+        if n >= max_listed() {
+            return Err(io::Error::other(format!("{} holds more than {} entries", dir.display(), max_listed())));
         }
         let item = item?;
         let Some(name) = item.file_name().to_str().map(str::to_string) else { continue };
@@ -942,6 +956,8 @@ pub fn remove_stale_staging(dir: &Path, lock: &LibraryLock, live: Option<&str>) 
     let mut failed = None;
     // (one that can't be removed does not keep the others)
     for folder in stale_staging(dir, live)? {
+        #[cfg(test)]
+        lcc_testkit::crash::step(&folder);
         match fs::remove_dir_all(&folder) {
             Ok(()) => removed += 1,
             Err(e) => failed = Some(e),
@@ -985,8 +1001,8 @@ pub fn latest_restore(dir: &Path) -> io::Result<Option<String>> {
     }
     let mut best: Option<String> = None;
     for (n, item) in fs::read_dir(dir)?.enumerate() {
-        if n >= MAX_LISTED {
-            return Err(io::Error::other(format!("{} holds more than {MAX_LISTED} entries", dir.display())));
+        if n >= max_listed() {
+            return Err(io::Error::other(format!("{} holds more than {} entries", dir.display(), max_listed())));
         }
         let item = item?;
         let Some(name) = item.file_name().to_str().map(str::to_string) else { continue };
@@ -1086,6 +1102,42 @@ mod tests {
         // and a roll back leaves either where it is
         for t in [added("prefs.json"), cache] {
             assert_eq!(backward_todo(&t, both).unwrap(), Backward { abandon: false, restore: false });
+        }
+    }
+
+    /// Each place that reads a library's folder for what restores left in it reads up to the limit and no further: one
+    /// entry more is an error, and a set-aside folder too large to look through counts as holding a file.
+    #[test]
+    fn the_listings_of_earlier_restores_stop_at_their_limit() {
+        assert_eq!(MAX_LISTED, 100_000);
+        assert_eq!(max_listed(), MAX_LISTED);
+        let _limit = lcc_testkit::limit::lower(LISTED_LIMIT, 3);
+        let s = Scratch::new("rs-listed");
+        let dir = s.path().join("lib");
+        let stamp = "2026-12-24 101010";
+        for n in [2usize, 3, 4] {
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            for i in 0..n {
+                fs::write(dir.join(format!("f{i}")), b"x").unwrap();
+            }
+            let answers = [
+                stale_staging(&dir, None).map(|f| assert!(f.is_empty())),
+                later_restore(&dir, stamp).map(|f| assert!(f.is_none())),
+                latest_restore(&dir).map(|f| assert!(f.is_none())),
+            ];
+            for answer in answers {
+                match answer {
+                    Ok(()) => assert!(n <= 3, "{n} entries were read past the limit"),
+                    Err(e) => assert!(n == 4 && e.to_string().contains("more than 3 entries"), "{n}: {e}"),
+                }
+            }
+            let folders = s.path().join("set-aside");
+            let _ = fs::remove_dir_all(&folders);
+            for i in 0..n {
+                fs::create_dir_all(folders.join(format!("d{i}"))).unwrap();
+            }
+            assert_eq!(holds_a_file(&folders).unwrap(), n == 4, "{n} folders and no file");
         }
     }
 }
