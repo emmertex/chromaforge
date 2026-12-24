@@ -5101,8 +5101,9 @@ impl crate::Session {
     /// the demo scenes up to 3840 px from 45 MP) and `export45_bench`. Fitting the binned picture to the margin in the
     /// loader instead (one more Lanczos step) measured no faster. A source already decoded (the loupe's) is left aside
     /// and the file read again, so the export doesn't depend on whether the photo was looked at; an original known to be
-    /// missing is exported from what is in memory, as is one whose read fails (the picture goes along). An output that needs more than half the sensor uses the source as it
-    /// is; a raw with no such block (too small, or a layout that can't be binned) is demosaiced as before.
+    /// missing is exported from what is in memory, as is one whose read fails (the picture goes along). An output that
+    /// needs more than half the sensor uses the source as it is; a raw with no such block (too small, or a layout that
+    /// can't be binned) is demosaiced as before.
     fn bin_for_export(&mut self, id: PhotoId, job: &mut RenderJob) {
         let Some(p) = self.rendered_photo_of(id) else { return };
         if !p.develops_raw() {
@@ -5124,8 +5125,10 @@ impl crate::Session {
             && !matches!(&p.source, Source::File { path } if self.media.availability.is_offline(path))
         {
             let kept = std::mem::replace(&mut job.source, self.media.source_ref_uncached(&p, job.level));
-            if let SourceRef::File { in_memory, .. } = &mut job.source {
+            if let SourceRef::File { in_memory, fallback, .. } = &mut job.source {
                 *in_memory = Some(Box::new(kept));
+                // (it comes before the smart preview, which may be smaller)
+                *fallback = None;
             }
         }
         if let SourceRef::File { max_edge, options, reduced: None, .. } = &mut job.source {
