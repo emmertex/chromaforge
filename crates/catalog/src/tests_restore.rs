@@ -126,6 +126,7 @@ fn world_with(tag: &str, extra: &[(&str, &[u8])]) -> World {
     settings.last_backup = Some(1_700_000_000);
     settings.backup_mark = Some("a mark".into());
     settings.keep_backups = 3;
+    settings.panels = Some(serde_json::json!({"library": 240}));
     settings.save(&lib).unwrap();
     drop(j);
     drop(c);
@@ -327,6 +328,7 @@ fn the_settings_are_merged_not_copied() {
     assert_eq!(now.library_id, backed_up.library_id, "the same library keeps its id");
     assert_eq!(now.keep_backups, backed_up.keep_backups, "the other settings are the backup's");
     assert_ne!(now.keep_backups, 3);
+    assert_eq!(now.panels, Some(serde_json::json!({"library": 240})), "the widths of this machine's side columns stay");
 }
 
 #[test]
@@ -927,11 +929,21 @@ fn a_probe_of_a_rename_puts_the_name_back() {
     write(s.path(), "catalog.redb", b"store");
     restore::probe_rename(&s.path().join("catalog.redb")).unwrap();
     assert_eq!(read(s.path(), "catalog.redb"), b"store");
-    // a probe that was stopped between its two renames is put right by the next
-    std::fs::rename(s.path().join("catalog.redb"), s.path().join("catalog.redb.probe.tmp")).unwrap();
-    restore::probe_rename(&s.path().join("catalog.redb")).unwrap();
-    assert_eq!(read(s.path(), "catalog.redb"), b"store");
     assert!(restore::probe_rename(&s.path().join("missing")).is_err());
+
+    // a probe that was stopped between its two renames is put right by the next restore
+    let w = world("rs-probe-stranded");
+    let store = read(&w.lib, "catalog.redb");
+    std::fs::rename(w.lib.join("catalog.redb"), w.lib.join("catalog.redb.probe.tmp")).unwrap();
+    write(&w.lib, "Immich/link/stranded.json.probe.tmp", b"stranded");
+    // (one whose name is taken again is left alone)
+    write(&w.lib, "people.json.probe.tmp", b"old");
+    let p = plan(&w);
+    assert_eq!(read(&w.lib, "catalog.redb"), store);
+    assert_eq!(read(&w.lib, "Immich/link/stranded.json"), b"stranded");
+    assert_eq!(read(&w.lib, "people.json.probe.tmp"), b"old");
+    assert_eq!(read(&w.lib, "people.json"), b"people after the backup");
+    assert!(p.targets().iter().any(|t| t.path == "catalog.redb" && t.original));
 }
 
 // ---- the guard at the places that open a library ---------------------------------------------------------------------
@@ -1811,4 +1823,271 @@ fn a_disk_that_fills_while_the_caches_are_staged_does_not_stop_the_restore() {
     assert!(p.report().caches_not_restored.no_room, "{:?}", p.report());
     apply(p).unwrap();
     assert!(!w.lib.join("denoise/k2.lcdn").exists());
+}
+
+// ---- what is tied to the catalog, and the backup against its manifest -------------------------------------------------
+
+fn set_aside(p: &restore::Plan) -> Vec<String> {
+    p.targets().iter().filter(|t| t.kind == rj::Kind::SetAside).map(|t| t.path.clone()).collect()
+}
+
+fn forget_in_manifest(backup: &Path, name: &str) {
+    let mut m = manifest::read(backup).unwrap().unwrap();
+    m.files.retain(|f| f.name != name);
+    manifest::write(backup, &m).unwrap();
+}
+
+/// Everything the one list names is set aside when the backup lacks it, and the restore can record and do it.
+#[test]
+fn everything_tied_to_the_catalog_is_set_aside() {
+    let w = world("rs-tied");
+    let tied = ["sync", "Immich/sync", "Immich/publish/c.album", "Immich/link/acct.json", "publish.json", "import-finishing.json"];
+    for name in ["Immich/sync/a.json", "Immich/publish/c.album", "publish.json", "import-finishing.json"] {
+        write(&w.lib, name, b"of the catalog being replaced");
+    }
+    write(&w.lib, "Immich/publish/notes.txt", b"not the app's");
+    for name in tied {
+        assert!(crate::library_files::is_catalog_tied(name), "{name}");
+        rj::valid_path(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    for name in ["Immich", "Immich/link", "Immich/link/a/b.json", "Immich/publish/notes.txt", "Immich/downloads/x.jpg", "sync2"] {
+        assert!(!crate::library_files::is_catalog_tied(name), "{name}");
+    }
+    let previewed = restore::preview(&w.lib, &w.backup, None).unwrap();
+    let p = plan(&w);
+    for name in tied {
+        assert!(set_aside(&p).contains(&name.to_string()), "{name}: {:?}", set_aside(&p));
+        assert!(previewed.items.iter().any(|i| i.path == name && i.action == Action::SetAside), "{name} in the preview");
+    }
+    let stamp = p.stamp().to_string();
+    apply(p).unwrap();
+    for name in tied {
+        assert!(!w.lib.join(name).exists(), "{name}");
+        assert!(w.lib.join(format!("before-restore {stamp}")).join(name).exists(), "{name} is kept aside");
+    }
+    assert!(w.lib.join("Immich/publish/notes.txt").is_file() && w.lib.join("Immich/downloads/x.jpg").is_file());
+}
+
+/// A publish list the backup holds replaces the library's, as any other file of the user's.
+#[test]
+fn a_publish_list_in_the_backup_replaces_the_librarys() {
+    let w = world_with("rs-publish", &[("publish.json", b"services at the backup")]);
+    write(&w.lib, "publish.json", b"services after the backup");
+    apply(plan(&w)).unwrap();
+    assert_eq!(read(&w.lib, "publish.json"), b"services at the backup");
+}
+
+/// What is tied to the catalog and only reached through a link can't be set aside, so nothing is restored.
+#[cfg(unix)]
+#[test]
+fn tied_state_behind_a_link_refuses_the_restore() {
+    for linked in ["Immich", "Immich/sync", "Immich/link", "Immich/publish"] {
+        let w = world("rs-linked-tied");
+        write(&w.lib, "Immich/sync/a.json", b"bases");
+        write(&w.lib, "Immich/publish/c.album", b"album");
+        let elsewhere = w.s.path().join("elsewhere");
+        std::fs::rename(w.lib.join(linked), &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, w.lib.join(linked)).unwrap();
+        refused(&w, linked);
+        assert!(restore::preview(&w.lib, &w.backup, None).is_err(), "{linked}: the preview says so too");
+    }
+    // a linked folder with nothing of the app's in it is no obstacle
+    let w = world("rs-linked-empty");
+    let elsewhere = w.s.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("notes.txt"), b"not the app's").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, w.lib.join("Immich/publish")).unwrap();
+    plan(&w);
+}
+
+/// Linked fills of ids the restored catalog gives out again refuse a restore whose backup holds no fills; fills of ids it
+/// already has do not.
+#[cfg(unix)]
+#[test]
+fn linked_fills_of_reissued_ids_refuse_the_restore() {
+    for (id, stops) in [(3u64, false), (4, true), (9, true)] {
+        let w = world("rs-linked-fills");
+        std::fs::remove_dir_all(w.backup.join("genfill")).unwrap();
+        forget_in_manifest(&w.backup, "genfill");
+        let next = manifest::read(&w.backup).unwrap().unwrap().next_photo.unwrap();
+        assert_eq!(next, 4, "three photos at the backup");
+        std::fs::remove_dir_all(w.lib.join("genfill")).unwrap();
+        let elsewhere = w.s.path().join("elsewhere");
+        write(&elsewhere, &format!("{id}/a.lcpatch"), b"fill");
+        std::os::unix::fs::symlink(&elsewhere, w.lib.join("genfill")).unwrap();
+        if stops {
+            refused(&w, "fills behind a link");
+        } else {
+            plan(&w);
+        }
+    }
+}
+
+/// A file the manifest lists and the backup has lost stops the restore; a lost cache is only said.
+#[test]
+fn a_backup_that_lost_a_listed_file_is_refused() {
+    for name in ["people.json", "genfill", "Profiles", "Interop/lightroom-index.json", "catalog-settings.json"] {
+        let w = world("rs-lost");
+        assert!(w.backup.join(name).exists(), "{name} was in the backup");
+        let at = w.backup.join(name);
+        if at.is_dir() { std::fs::remove_dir_all(at) } else { std::fs::remove_file(at) }.unwrap();
+        refused(&w, name);
+        let e = restore::preview(&w.lib, &w.backup, None).err().unwrap_or_else(|| panic!("{name}: previewed"));
+        assert!(e.to_string().contains("listed in the backup's manifest"), "{name}: {e}");
+    }
+    let w = world("rs-lost-cache");
+    std::fs::remove_file(w.backup.join("ml-embeddings-a.bin")).unwrap();
+    for notes in [restore::preview(&w.lib, &w.backup, None).unwrap().notes, plan(&w).report().notes.clone()] {
+        assert!(notes.iter().any(|n| n.contains("ml-embeddings-a.bin")), "{notes:?}");
+    }
+}
+
+/// A backup that says it holds `catalog.log` no longer is still a set: the library's log is not left beside the store.
+#[test]
+fn a_backup_with_no_log_takes_the_librarys_log_out_of_the_way() {
+    let w = world("rs-nolog");
+    let _ = std::fs::remove_file(w.backup.join("catalog.log"));
+    forget_in_manifest(&w.backup, "catalog.log");
+    write(&w.lib, "catalog.log", b"");
+    let p = plan(&w);
+    assert!(set_aside(&p).contains(&"catalog.log".to_string()), "{:?}", set_aside(&p));
+}
+
+/// The files a restore reads and does not stage are checked against the manifest too.
+#[test]
+fn a_changed_settings_lineage_or_index_is_refused() {
+    for name in ["catalog-settings.json", "lineage.json", "Interop/lightroom-index.json"] {
+        let w = world("rs-changed-unstaged");
+        let mut bytes = read(&w.backup, name);
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(w.backup.join(name), bytes).unwrap();
+        refused(&w, name);
+        assert!(restore::preview(&w.lib, &w.backup, None).is_err(), "{name}: the preview says so too");
+    }
+}
+
+/// The preview shows what the restore would do: no plan for a file cut short, and no settings it would not use.
+#[test]
+fn the_preview_refuses_and_lists_as_the_restore_does() {
+    let w = world("rs-preview-cut");
+    let bytes = read(&w.backup, "people.json");
+    std::fs::write(w.backup.join("people.json"), &bytes[..bytes.len() - 1]).unwrap();
+    assert!(restore::preview(&w.lib, &w.backup, None).is_err());
+
+    // (with no manifest, a settings file that can't be used is found by reading it)
+    let w = world("rs-preview-settings");
+    std::fs::remove_file(w.backup.join(MANIFEST_FILE)).unwrap();
+    write(&w.backup, "catalog-settings.json", b"not settings");
+    let previewed = restore::preview(&w.lib, &w.backup, None).unwrap();
+    let p = plan(&w);
+    let listed = |items: &[restore::Item]| items.iter().any(|i| i.path == "catalog-settings.json");
+    assert!(!listed(&previewed.items) && !listed(&p.report().items));
+    for notes in [&previewed.notes, &p.report().notes] {
+        assert!(notes.iter().any(|n| n.contains("can't be used, so the library's own settings stay")), "{notes:?}");
+    }
+    // and its counter is the backup store's, so the fills made since show in the preview as they do in the plan
+    let aside = |items: &[restore::Item]| items.iter().filter(|i| i.action == Action::SetAside).map(|i| i.path.clone()).collect::<Vec<_>>();
+    assert_eq!(aside(&previewed.items), aside(&p.report().items));
+}
+
+#[test]
+fn settings_of_the_library_that_cannot_be_read_are_said_to_be_lost() {
+    let w = world("rs-settings-lost");
+    write(&w.lib, "catalog-settings.json", b"damaged");
+    let p = plan(&w);
+    assert!(p.report().notes.iter().any(|n| n.contains("go back to their defaults")), "{:?}", p.report().notes);
+}
+
+#[test]
+fn the_lock_of_another_folder_is_refused() {
+    let w = world("rs-wrong-lock");
+    let other = w.s.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let e = plan_and_stage(&w.lib, &w.backup, Some(lock(&other)), &CopyControl::NONE).err().expect("refused");
+    assert!(e.to_string().contains("another folder"), "{e}");
+}
+
+#[test]
+fn a_catalog_that_fails_its_own_check_is_not_installed() {
+    let w = world("rs-check-false");
+    restore::FAIL_THE_CHECK.with(|f| f.set(true));
+    refused(&w, "the store's own check");
+    restore::FAIL_THE_CHECK.with(|f| f.set(false));
+    plan(&w);
+}
+
+/// The import index of a backup that is a link, a folder or behind a link is not followed, nor passed over.
+#[cfg(unix)]
+#[test]
+fn a_linked_or_folder_import_index_in_a_backup_is_refused() {
+    for what in ["link", "folder", "linked folder"] {
+        let w = world("rs-hostile-index");
+        std::fs::remove_file(w.backup.join(MANIFEST_FILE)).unwrap();
+        let index = w.backup.join("Interop/lightroom-index.json");
+        match what {
+            "link" => {
+                std::fs::remove_file(&index).unwrap();
+                std::os::unix::fs::symlink(w.lib.join("people.json"), &index).unwrap();
+            }
+            "folder" => {
+                std::fs::remove_file(&index).unwrap();
+                std::fs::create_dir(&index).unwrap();
+            }
+            _ => {
+                let elsewhere = w.s.path().join("elsewhere");
+                std::fs::rename(w.backup.join("Interop"), &elsewhere).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, w.backup.join("Interop")).unwrap();
+            }
+        }
+        refused(&w, what);
+    }
+}
+
+/// The drive filling while the caches are staged leaves all of them out, as the note says.
+#[test]
+fn a_drive_that_fills_during_the_caches_restores_none_of_them() {
+    use crate::upgrade_backup::{FAULT, Fault};
+    let w = world("rs-full-caches");
+    let previewed = restore::preview(&w.lib, &w.backup, None).unwrap();
+    let settings = std::fs::metadata(w.backup.join("catalog-settings.json")).unwrap().len();
+    FAULT.with(|f| f.set(Some(Fault::DiskFull { after: previewed.bytes - settings - 1 })));
+    let p = plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE);
+    FAULT.with(|f| f.set(None));
+    let p = p.expect("the catalog and the user's files fit");
+    assert!(p.report().caches_not_restored.no_room);
+    for cache in ["face-embeddings-m.bin", "ml-embeddings-a.bin"] {
+        assert!(!p.targets().iter().any(|t| t.path == cache && t.kind == rj::Kind::Replace), "{cache}: {:?}", p.targets());
+    }
+}
+
+#[test]
+fn a_store_of_the_library_that_cannot_be_read_is_said() {
+    let w = world("rs-store-unread");
+    write(&w.lib, "catalog.redb", b"not a store");
+    let p = plan(&w);
+    assert!(p.report().notes.iter().any(|n| n.contains("can't be read to see how far it got")), "{:?}", p.report().notes);
+}
+
+/// The staged folders are flushed before anything may move on their strength: where that fails, nothing is planned.
+#[test]
+fn a_staging_folder_that_cannot_be_flushed_stops_the_restore() {
+    let w = world("rs-flush");
+    let fault = crate::safe_file::fail_dir_syncs();
+    let e = plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE).err().expect("refused");
+    drop(fault);
+    assert!(e.to_string().contains("staging folder can't be flushed"), "{e}");
+    plan(&w);
+}
+
+/// One folder under two names (a case-insensitive drive) is still itself.
+#[test]
+fn a_library_is_not_restored_from_itself_under_another_name() {
+    let w = world("rs-itself");
+    let other = w.s.path().join("LIB");
+    if !other.exists() {
+        return;
+    }
+    let e = restore::preview(&w.lib, &other, None).expect_err("refused");
+    assert!(e.to_string().contains("from itself"), "{e}");
 }

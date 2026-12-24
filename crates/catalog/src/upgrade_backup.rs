@@ -225,7 +225,7 @@ fn fill<S: AsRef<str>>(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[S
 
 /// Flush `dir` and every folder below it, deepest first: a file's own flush need not cover the folder entry that names
 /// it, and older backups are pruned on the strength of this one.
-fn sync_tree(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_tree(dir: &Path) -> io::Result<()> {
     let mut folders = vec![dir.to_path_buf()];
     let mut next = 0;
     while let Some(folder) = folders.get(next).cloned() {
@@ -499,7 +499,7 @@ fn caches_fit(free: u64, bytes: u64, required: u64) -> bool {
 /// The most files, folders and links a tree taken whole may hold; one with more is an error, not a partial copy.
 pub(crate) const MAX_TREE_ENTRIES: usize = 1_000_000;
 /// How deep a tree taken whole may go (`genfill/<photo>/edge/` is three below the library).
-const MAX_TREE_DEPTH: usize = 8;
+pub(crate) const MAX_TREE_DEPTH: usize = 8;
 
 /// The regular files of the tree under `root` as `(name, path)`, the name relative to `root` with `/` between its
 /// parts, sorted by name. Links are neither followed nor taken. A tree with more than `cap` entries, or one deeper than
@@ -560,11 +560,6 @@ pub(crate) fn folders_of(dir: &Path, name: &str) -> io::Result<Folders> {
         }
     }
     Ok(Folders::Real)
-}
-
-/// Each folder in `name` is a real folder of `dir`: not missing, not a file, not a link.
-pub(crate) fn inside_real_folders(dir: &Path, name: &str) -> bool {
-    matches!(folders_of(dir, name), Ok(Folders::Real))
 }
 
 /// The regular files directly in `folder` as `(name, path)`; a folder with more than `cap` entries is an error (a copy

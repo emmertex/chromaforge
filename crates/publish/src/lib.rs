@@ -33,7 +33,7 @@ pub use state::{PhotoState, Status, account_id, fingerprint, status, status_with
 
 /// The `service` of every publish link in `remote_identity`.
 pub const SERVICE: &str = "publish";
-pub const FILE: &str = "publish.json";
+pub const FILE: &str = lcc_catalog::library_files::PUBLISH_FILE;
 pub const KIND_HARD_DRIVE: &str = "hardDrive";
 /// Service kinds this build can publish with.
 /// Immich (IMM-PUBLISH): opened by the engine, which holds the account's key (`lcc_immich::publish`).

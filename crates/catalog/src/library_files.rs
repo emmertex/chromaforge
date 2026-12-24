@@ -25,6 +25,52 @@ pub const LIGHTROOM_INDEX: &str = "Interop/lightroom-index.json";
 /// The generative fills.
 pub const GENFILL_DIR: &str = "genfill";
 
+/// Device sync's replica of the library.
+pub const DEVICE_SYNC_DIR: &str = "sync";
+/// What the Immich connection keeps in a library, and its folders of state: each sync's bases, the album remembered for a
+/// collection, and which asset a photo is.
+pub const IMMICH_DIR: &str = "Immich";
+pub const IMMICH_SYNC_SUBDIR: &str = "sync";
+pub const IMMICH_PUBLISH_SUBDIR: &str = "publish";
+pub const IMMICH_LINK_SUBDIR: &str = "link";
+/// The publish services and where each photo went (`lcc_publish`).
+pub const PUBLISH_FILE: &str = "publish.json";
+/// The plan of an import that is not finished.
+pub const IMPORT_FINISHING_FILE: &str = "import-finishing.json";
+
+/// How a path of the library is tied to the catalog beside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tie {
+    /// The file or folder, whole.
+    Whole,
+    /// Each file of the folder that matches the pattern.
+    Each(&'static str),
+}
+
+/// What holds the catalog's own ids, or says what the catalog held, so that a restore whose backup lacks it sets it aside
+/// instead of leaving it beside another catalog: a sync would push the older values to the server, and a publish service
+/// or a remembered album would act on whatever the restored catalog gives the same id to. The one list: the restore plans
+/// from it and its journal accepts from it. (The paired caches and the generative fills, which go by photo id, are the
+/// restore's own.)
+pub const CATALOG_TIED: &[(&str, Tie)] = &[
+    (DEVICE_SYNC_DIR, Tie::Whole),
+    ("Immich/sync", Tie::Whole),
+    ("Immich/publish", Tie::Each("*.album")),
+    ("Immich/link", Tie::Each("*.json")),
+    (PUBLISH_FILE, Tie::Whole),
+    (IMPORT_FINISHING_FILE, Tie::Whole),
+];
+
+/// Whether `path` (relative, `/` between the parts) is one [`CATALOG_TIED`] names.
+pub fn is_catalog_tied(path: &str) -> bool {
+    CATALOG_TIED.iter().any(|(name, tie)| match tie {
+        Tie::Whole => path == *name,
+        Tie::Each(pattern) => {
+            path.strip_prefix(name).and_then(|rest| rest.strip_prefix('/')).is_some_and(|file| !file.contains('/') && name_matches(pattern, file))
+        }
+    })
+}
+
 /// The names of the stores that are rebuilt by a scan or an indexing pass, one file per model, as patterns
 /// ([`name_matches`]): the places that drop such an index read them from here.
 pub const FACE_SCANNED: &str = "face-scanned.bin";

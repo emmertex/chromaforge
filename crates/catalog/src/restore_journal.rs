@@ -262,13 +262,14 @@ pub fn valid_path(path: &str) -> Result<(), String> {
         None => Err("is not a name of the library's table".into()),
         Some(Class::BackupRoot | Class::Secret | Class::Transient | Class::SetAside) => Err("is not something a restore moves".into()),
         // what other programs hold is never moved but for the files of it named here: the app's own records of them
-        Some(Class::Foreign) => match parts.as_slice() {
-            ["Interop", "lightroom-index.json"] => Ok(()),
-            ["Immich", "link", file] if crate::library_files::name_matches("*.json", file) => Ok(()),
-            ["Immich", "sync"] => Ok(()),
-            ["Immich", "publish", file] if crate::library_files::name_matches("*.album", file) => Ok(()),
-            _ => Err("holds files that belong to other programs".into()),
-        },
+        Some(Class::Foreign) => {
+            let path = parts.join("/");
+            if path == crate::library_files::LIGHTROOM_INDEX || crate::library_files::is_catalog_tied(&path) {
+                Ok(())
+            } else {
+                Err("holds files that belong to other programs".into())
+            }
+        }
         Some(_) => Ok(()),
     }
 }

@@ -554,7 +554,7 @@ impl crate::Session {
     /// Where Immich downloads go: `<library>/Immich` for a library on disk, else the cache folder.
     pub(crate) fn immich_dir(&self) -> Option<PathBuf> {
         match &self.library {
-            Some(l) if l.on_disk => Some(l.dir.join("Immich")),
+            Some(l) if l.on_disk => Some(l.dir.join(lcc_catalog::library_files::IMMICH_DIR)),
             _ => self.remote.cache_dir.clone(),
         }
     }
