@@ -4726,6 +4726,7 @@
   "publish service": "發佈服務",
   "published": "已發佈",
   "read in the wrong units.": "以錯誤的單位讀取。",
+  "reading is still allowed": "仍允許讀取",
   "reading the card a third time (Move still compares byte for byte before it deletes a source); a file that changed": "第三次讀取記憶卡（“移動”在刪除源檔案前仍會逐字節比較）；已更改的檔案",
   "removed": "已移除",
   "renders and screenshots are still written to a temp file and renamed into place, but no longer forced to disk": "算繪和截圖仍會先寫入臨時檔案再重新命名到位，但不再強制刷新到磁碟",

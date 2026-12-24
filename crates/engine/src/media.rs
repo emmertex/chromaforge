@@ -96,7 +96,11 @@ const DROP_PROXY_THUMB_SOURCES: bool = cfg!(target_os = "android");
 /// moved. The same pass keys every kept picture by what its render depends on that survives a restart ([`KeyTerms`]),
 /// which is another key for a photo with a denoised picture, a Content-Aware fill or an AI mask, or whose original is not
 /// there (a smart preview or a thumbnail stands in for it: [`StandIn`]).
-pub const RENDER_CACHE_VERSION: u64 = 101;
+///
+/// 102: the raw-decoder fixes of review 20261223-2029 changed what some raws decode to, with no setting changed: Sony
+/// SRF image area and as-shot white balance, Canon sRAW as-shot white balance and aspect crop, and some white and black
+/// levels.
+pub const RENDER_CACHE_VERSION: u64 = 102;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];

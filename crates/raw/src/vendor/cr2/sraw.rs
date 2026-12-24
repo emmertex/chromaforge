@@ -15,22 +15,33 @@
 //! - The samples are linear. Luma is the BT.601 luma (0.299, 0.587, 0.114; also the TIFF 6.0 default
 //!   `YCbCrCoefficients`) of white-balanced camera RGB, about 7/8 of the black-subtracted sensor counts; chroma is
 //!   centred on 16384. White balance is baked in (neutral surfaces have neutral chroma); which of the maker note's
-//!   white-balance sets was used is not always the as-shot one, so it is not undone.
+//!   white-balance sets was used is not always the as-shot one, so it is not undone. The maker note's as-shot levels
+//!   are kept as `ColorData::balanced_as_shot` (with the Kelvin presets), so As Shot and white-balance edits start
+//!   from the white the camera recorded; where the set baked in differs from it, they are off by that difference.
 //! - Chroma is stored as a scaled colour difference, `R − Y = a·(Cr − 16384)` and `B − Y = b·(Cb − 16384)`, with
 //!   `G` from the luma equation. `a` and `b` are about 1.0 on bodies from 2012 on, but about 5.7 and 7.4 (the TIFF
 //!   6.0 YCbCr ratio 1.402 : 1.772, scaled by about 4.1) on the 2008–2010 bodies (5D Mark II, 50D, 7D, 60D, 1D Mark IV).
 //!   Rather than keying a table on the model, the gains are measured per file against the 16-bit RGB image the
-//!   camera stores in IFD2 for these files (see [`chroma_gains`]).
+//!   camera stores in IFD2 for these files (see [`chroma_gains`]). Without a usable IFD2 image or a fit (fewer than
+//!   500 mid-tone pixels, as in a near-black or nearly all bright frame, or a gain outside 0.25 to 16) both gains are 1,
+//!   with nothing in the image to say so: on the 2008–2010 bodies such a file comes out strongly desaturated.
+//! - The samples are already black-subtracted. The white level is [`LUMA_GAIN`] of the range above the sensor's black
+//!   level, `ColorData`'s `AverageBlackLevel`; for `ColorData` versions whose word is not known it is taken of the whole
+//!   14-bit range, so those files render somewhat darker (about 7 % at black 1024).
+//! - The default crop is the image area, or the maker note's `AspectInfo` rectangle when that fits in it and the
+//!   camera's own JPEG agrees (as in a CFA CR2). Unverified on real files: whether sRAW stores the rectangle in its own
+//!   pixels; one stored in full-size pixels does not fit and leaves the whole area.
 //!
 //! Only these files were used as evidence: the sRAW samples themselves, the same cameras' CFA files of the same
 //! scenes (raw counts against the decoded samples), and the IFD2 image. The ExifTool tag documentation was used for
 //! tag names.
 
-use super::{COLOR_BALANCE, CR2_SLICE, SENSOR_INFO, words};
+use super::{CR2_SLICE, as_shot_wb, color_words, default_crop, fill_lens_model, kelvin_presets_from_color_data, maker_note, raw_strip, sensor_area};
+use crate::vendor::cr3::sensor_info_bounds;
 use crate::{BlackLevel, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result, ljpeg};
 use lcc_geom::Orientation;
-use lcc_tiff::image::{Chunk, chunk_bytes};
-use lcc_tiff::{ByteOrder, Ifd, Tiff, makernote, tags as t};
+use lcc_tiff::image::chunk_bytes;
+use lcc_tiff::{ByteOrder, Ifd, Tiff, tags as t};
 use rayon::prelude::*;
 
 /// Chroma samples are centred on this value.
@@ -196,7 +207,14 @@ struct Preview {
 fn read_preview(bytes: &[u8], tiff: &Tiff) -> Option<Preview> {
     let info = tiff.ifds.get(2)?.image().ok()?;
     let (w, h) = (info.width as usize, info.height as usize);
-    if info.samples_per_pixel != 3 || info.bits_per_sample != [16, 16, 16] || info.compression != 1 || info.planar != 1 || info.sample_format != 1 {
+    // strips only: tiles put end to end are not the image's rows
+    if !matches!(info.layout, lcc_tiff::image::Layout::Strips { .. })
+        || info.samples_per_pixel != 3
+        || info.bits_per_sample != [16, 16, 16]
+        || info.compression != 1
+        || info.planar != 1
+        || info.sample_format != 1
+    {
         return None;
     }
     let n = w.checked_mul(h)?.checked_mul(3)?;
@@ -325,8 +343,8 @@ fn average_black_at(version: i16) -> Option<usize> {
 }
 
 /// The sensor's black level in raw counts from `ColorData` (`None` for versions whose position is not known, and
-/// when the four values are not plausible and near-equal).
-fn colour_data_black(words: &[u64]) -> Option<f32> {
+/// when the four values are not plausible and near-equal). The CFA CR2 path falls back to it too.
+pub(super) fn colour_data_black(words: &[u64]) -> Option<f32> {
     let version = words.first().map(|&v| v as u16 as i16)?;
     let q = words.get(average_black_at(version)?..)?.get(..4)?;
     let (lo, hi) = (q.iter().min()?, q.iter().max()?);
@@ -336,26 +354,25 @@ fn colour_data_black(words: &[u64]) -> Option<f32> {
 /// Decode a Canon sRAW / mRAW CR2 into linear white-balanced camera RGB (`cpp` 3).
 pub(super) fn decode(bytes: &[u8], tiff: &Tiff, raw: &Ifd, mode: Mode) -> Result<RawImage> {
     let ifd0 = &tiff.ifds[0];
-    let off = raw.u64(t::STRIP_OFFSETS).ok_or(RawError::Tiff(lcc_tiff::TiffError::MissingTag(t::STRIP_OFFSETS)))?;
-    let len = raw.u64(t::STRIP_BYTE_COUNTS).unwrap_or(bytes.len() as u64 - off.min(bytes.len() as u64));
-    let chunk = Chunk { index: 0, x: 0, y: 0, width: 0, height: 0, plane: 0, offset: off, len };
-    let src = chunk_bytes(bytes, &chunk).ok_or_else(|| RawError::Corrupt("raw strip outside file".into()))?;
+    let src = raw_strip(bytes, raw)?;
     let (fw, fh, vertical) = ljpeg::frame_info_subsampled(src)?;
     let slices = raw.u64s(CR2_SLICE).unwrap_or_default();
     let layout = Layout::new(fw, fh, vertical, &slices)?;
 
-    let make = ifd0.string(t::MAKE).unwrap_or_default();
-    let mn =
-        tiff.exif().and_then(|e| e.get(t::MAKER_NOTE)).and_then(|e| makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &make));
+    let mn = maker_note(bytes, tiff);
     let (w, h) = (layout.width, layout.height);
+    // Unlike on a CFA frame, borders past this one are not clipped: `SensorInfo` may describe the full-size sensor,
+    // whose borders would cut into a reduced picture.
     let mut active = Rect::new(0, 0, w, h);
-    if let Some(si) = mn.as_ref().and_then(|m| m.ifd.u64s(SENSOR_INFO)).filter(|v| v.len() >= 9) {
-        let (l, tp, r, b) = (si[5] as usize, si[6] as usize, si[7] as usize, si[8] as usize);
-        if r > l && b > tp && r < w && b < h {
-            active = Rect::new(l, tp, r - l + 1, b - tp + 1);
-        }
+    let fits = sensor_info_bounds(mn.as_ref().map(|m| &m.ifd)).is_some_and(|[_, _, r, b]| usize::from(r) < w && usize::from(b) < h);
+    if fits && let Some(area) = sensor_area(mn.as_ref(), w, h) {
+        active = area;
     }
-    let colour_data = mn.as_ref().and_then(|m| m.ifd.value(COLOR_BALANCE).map(|v| words(v, m.order)));
+    let crop = default_crop(ifd0, mn.as_ref(), active);
+    let colour_data = color_words(mn.as_ref());
+    // the data are balanced already: this is what As Shot and the presets are read from
+    let shot = as_shot_wb(mn.as_ref(), colour_data.as_deref());
+    let kelvin_presets = shot.and(colour_data.as_deref().and_then(kelvin_presets_from_color_data));
     let black_counts = colour_data.as_deref().and_then(colour_data_black);
     // 1.0 = a CFA CR2 of the same body at full 14-bit scale; see LUMA_GAIN
     let white = LUMA_GAIN * (SENSOR_FULL - black_counts.unwrap_or(0.0));
@@ -373,11 +390,9 @@ pub(super) fn decode(bytes: &[u8], tiff: &Tiff, raw: &Ifd, mode: Mode) -> Result
     };
 
     let mut metadata = lcc_meta::from_tiff(tiff);
-    if metadata.lens_model.is_none() {
-        metadata.lens_model = mn.as_ref().and_then(|m| m.ifd.string(super::LENS_MODEL)).filter(|s| !s.is_empty());
-    }
-    metadata.width = Some(active.width as u32);
-    metadata.height = Some(active.height as u32);
+    fill_lens_model(&mut metadata, mn.as_ref());
+    metadata.width = Some(crop.width as u32);
+    metadata.height = Some(crop.height as u32);
     let img = RawImage {
         format: RawFormat::Cr2,
         width: w,
@@ -389,9 +404,9 @@ pub(super) fn decode(bytes: &[u8], tiff: &Tiff, raw: &Ifd, mode: Mode) -> Result
         black: BlackLevel::uniform(0.0),
         white: vec![white],
         active_area: active,
-        crop: Rect::new(0, 0, active.width, active.height),
+        crop,
         orientation: Orientation::from_exif(ifd0.u16(t::ORIENTATION).unwrap_or(1)),
-        color: ColorData::default(),
+        color: ColorData { kelvin_presets, balanced_as_shot: shot, ..Default::default() },
         // the camera's white balance is already applied, as in Sony's linear YCbCr
         wb_multipliers: Some([1.0; 3]),
         linearized: false,
@@ -406,7 +421,11 @@ pub(super) fn decode(bytes: &[u8], tiff: &Tiff, raw: &Ifd, mode: Mode) -> Result
 
 #[cfg(test)]
 mod tests {
+    use super::super::COLOR_BALANCE;
+    use super::super::tests::{maker_note_of, patch_maker_note};
     use super::*;
+    use crate::vendor::CANON_ASPECT_INFO;
+    use crate::vendor::cr3::SENSOR_INFO;
     use lcc_tiff::{IfdBuilder, ImageData, TiffWriter, Value};
 
     const SRAW_TYPE_TAG: u16 = 0xc6c5;
@@ -421,9 +440,30 @@ mod tests {
     /// A CR2 whose raw IFD holds `stream` cut into the slices `slices` (IFD2 = a 2 × 2 16-bit RGB image when
     /// `preview` is given).
     fn sraw_file(stream: Vec<u8>, slices: [u16; 3], sraw_type: u32, preview: Option<[u16; 12]>) -> Vec<u8> {
+        sraw_file_with(stream, slices, sraw_type, preview, None, None)
+    }
+
+    /// [`sraw_file`] with `note` as the Exif maker note and IFD0 (the camera's JPEG) sized `jpeg`.
+    fn sraw_file_with(
+        stream: Vec<u8>,
+        slices: [u16; 3],
+        sraw_type: u32,
+        preview: Option<[u16; 12]>,
+        note: Option<Vec<u8>>,
+        jpeg: Option<(u32, u32)>,
+    ) -> Vec<u8> {
         let mut ifd0 = IfdBuilder::new();
         ifd0.set(t::MAKE, Value::Ascii("Canon".into()));
         ifd0.set(t::MODEL, Value::Ascii("Canon EOS Test".into()));
+        if let Some((w, h)) = jpeg {
+            ifd0.set(t::IMAGE_WIDTH, Value::Long(vec![w]));
+            ifd0.set(t::IMAGE_LENGTH, Value::Long(vec![h]));
+        }
+        if let Some(n) = note {
+            let mut exif = IfdBuilder::new();
+            exif.set(t::MAKER_NOTE, Value::Undefined(n));
+            ifd0.set_child(t::EXIF_IFD, exif);
+        }
         let mut ifd2 = IfdBuilder::new();
         if let Some(p) = preview {
             ifd2.set(t::COMPRESSION, Value::Short(vec![1]));
@@ -605,5 +645,129 @@ mod tests {
         assert_eq!(colour_data_black(&w), None);
         assert_eq!(colour_data_black(&[]), None);
         assert_eq!(colour_data_black(&[7, 1, 2]), None);
+    }
+
+    fn shorts(v: &[u16]) -> Vec<u8> {
+        v.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// A 16 x 8 sRAW (4:2:2) of flat luma with a maker note of `entries`, its camera JPEG sized `jpeg`, decoded.
+    fn decode_16x8(entries: &[(u16, u16, Vec<u8>)], jpeg: Option<(u32, u32)>) -> RawImage {
+        let mut differences = vec![0i32; 256];
+        differences[0] = -16384;
+        let stream = ljpeg::tests::fixture_subsampled(16, 8, 0x21, &differences);
+        let (note, at) = maker_note_of(entries);
+        let mut bytes = sraw_file_with(stream, [1, 16, 16], 4, None, Some(note), jpeg);
+        patch_maker_note(&mut bytes, &at);
+        let image = crate::decode(&bytes).unwrap();
+        assert_eq!(crate::probe_info(&bytes).unwrap(), image.info());
+        image
+    }
+
+    /// `SensorInfo` with the image area's left, top, right and bottom borders.
+    fn sensor_info(borders: [u16; 4]) -> (u16, u16, Vec<u8>) {
+        let [l, tp, r, b] = borders;
+        (SENSOR_INFO, 3, shorts(&[16, 8, 0, 0, 0, l, tp, r, b]))
+    }
+
+    /// The image area is `SensorInfo`'s when it fits in the frame; borders past the frame (they may describe the
+    /// full-size sensor) leave the whole frame, unclipped.
+    #[test]
+    fn sensor_info_is_used_only_when_it_fits_the_frame() {
+        let area = |b| decode_16x8(&[sensor_info(b)], None).active_area;
+        assert_eq!(area([2, 1, 13, 6]), Rect::new(2, 1, 12, 6));
+        assert_eq!(area([2, 1, 15, 7]), Rect::new(2, 1, 14, 7));
+        for past in [[2, 1, 16, 7], [2, 1, 15, 8], [84, 50, 5263, 3505]] {
+            assert_eq!(area(past), Rect::new(0, 0, 16, 8), "{past:?}");
+        }
+    }
+
+    /// `AspectInfo` crops an sRAW as it does a CFA CR2: when it fits the image area and the camera's JPEG agrees.
+    #[test]
+    fn aspect_info_crops_when_it_fits_and_the_jpeg_agrees() {
+        let aspect = |v: [u32; 5]| (CANON_ASPECT_INFO, 4, v.iter().flat_map(|v| v.to_le_bytes()).collect());
+        let image = decode_16x8(&[aspect([0, 16, 6, 0, 1])], None);
+        assert_eq!((image.active_area, image.crop), (Rect::new(0, 0, 16, 8), Rect::new(0, 1, 16, 6)));
+        assert_eq!((image.metadata.width, image.metadata.height), (Some(16), Some(6)));
+        // relative to the image area
+        let image = decode_16x8(&[sensor_info([2, 1, 13, 6]), aspect([1, 6, 6, 3, 0])], Some((600, 600)));
+        assert_eq!((image.active_area, image.crop), (Rect::new(2, 1, 12, 6), Rect::new(3, 0, 6, 6)));
+        // a JPEG showing the whole frame: the tag is not trusted
+        assert_eq!(decode_16x8(&[aspect([0, 16, 6, 0, 1])], Some((32, 16))).crop, Rect::new(0, 0, 16, 8));
+        // a rectangle in larger (full-size) pixels does not fit
+        assert_eq!(decode_16x8(&[aspect([0, 64, 24, 0, 4])], None).crop, Rect::new(0, 0, 16, 8));
+    }
+
+    /// The data are balanced already, so As Shot and the Kelvin presets come from the maker note's as-shot levels.
+    #[test]
+    fn keeps_the_as_shot_levels_the_data_were_balanced_with() {
+        let mut words = vec![0u16; 400];
+        words[0] = 10;
+        words[63..67].copy_from_slice(&[2048, 1024, 1024, 1536]);
+        for (i, (r, b, k)) in [(2013, 1479, 5200), (2300, 1280, 7000), (2153, 1374, 6000), (1442, 2089, 3200)].into_iter().enumerate() {
+            words[128 + 5 * i..133 + 5 * i].copy_from_slice(&[r, 1024, 1024, b, k]);
+        }
+        let image = decode_16x8(&[(COLOR_BALANCE, 3, shorts(&words))], None);
+        assert_eq!(image.wb_multipliers, Some([1.0; 3]));
+        assert_eq!(image.color.balanced_as_shot, Some([2.0, 1.0, 1.5]));
+        assert!(image.color.kelvin_presets.is_some());
+        // without as-shot levels there is nothing to place on the presets' curve
+        words[63..67].fill(0);
+        let image = decode_16x8(&[(COLOR_BALANCE, 3, shorts(&words))], None);
+        assert_eq!((image.color.balanced_as_shot, image.color.kelvin_presets), (None, None));
+    }
+
+    /// The white level is 7/8 of the range above the black level `ColorData` states, at each version's word.
+    #[test]
+    fn white_level_is_taken_above_the_stated_black() {
+        let white = |version: u16, at: usize, black: u16| {
+            let mut words = vec![0u16; 400];
+            words[0] = version;
+            words[at..at + 4].fill(black);
+            decode_16x8(&[(COLOR_BALANCE, 3, shorts(&words))], None).white[0]
+        };
+        for (version, at) in [(6, 231), (7, 231), (9, 231), (10, 276), (11, 276), (12, 326), (13, 326), (15, 326)] {
+            assert_eq!(white(version, at, 2048), 0.875 * (16383.0 - 2048.0), "version {version}");
+        }
+        // unknown position: the whole range
+        assert_eq!(white(3, 231, 2048), 0.875 * 16383.0);
+    }
+
+    /// `AverageBlackLevel` is taken when its smallest value is 256 to 4096 and the four are within 8.
+    #[test]
+    fn colour_data_black_bounds() {
+        let black = |q: [u64; 4]| {
+            let mut w = vec![0u64; 240];
+            w[0] = 7;
+            w[231..235].copy_from_slice(&q);
+            colour_data_black(&w)
+        };
+        assert_eq!(black([255; 4]), None);
+        assert_eq!(black([256; 4]), Some(256.0));
+        assert_eq!(black([257; 4]), Some(257.0));
+        assert_eq!(black([4095; 4]), Some(4095.0));
+        assert_eq!(black([4096; 4]), Some(4096.0));
+        assert_eq!(black([4097; 4]), None);
+        assert_eq!(black([1000, 1007, 1000, 1000]), Some(1001.75));
+        assert_eq!(black([1000, 1008, 1000, 1000]), Some(1002.0));
+        assert_eq!(black([1000, 1009, 1000, 1000]), None);
+    }
+
+    /// A tiled IFD2 put end to end is not the image's rows: it is not read.
+    #[test]
+    fn a_tiled_preview_is_not_read() {
+        let mut ifd2 = IfdBuilder::new();
+        ifd2.set(t::COMPRESSION, Value::Short(vec![1]));
+        ifd2.set(t::PHOTOMETRIC, Value::Short(vec![2]));
+        ifd2.set(t::IMAGE_WIDTH, Value::Long(vec![32]));
+        ifd2.set(t::IMAGE_LENGTH, Value::Long(vec![16]));
+        ifd2.set(t::BITS_PER_SAMPLE, Value::Short(vec![16, 16, 16]));
+        ifd2.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![3]));
+        ifd2.set_image(ImageData::Tiles { tile_width: 16, tile_height: 16, tiles: vec![vec![0; 16 * 16 * 6]; 2] });
+        let one = || IfdBuilder::new().with(1, Value::Short(vec![0]));
+        let bytes = TiffWriter::new(ByteOrder::Little, false).write(&[one(), one(), ifd2]).unwrap();
+        let tiff = Tiff::parse(&bytes).unwrap();
+        assert!(tiff.ifds[2].image().is_ok(), "a well-formed tiled image");
+        assert!(read_preview(&bytes, &tiff).is_none());
     }
 }
