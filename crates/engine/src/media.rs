@@ -3988,15 +3988,27 @@ fn embedded_thumb_key(k: Hash128) -> Hash128 {
 
 /// What identifies a photo's pixels for caching: its content hash, else its source.
 pub fn content_key(p: &Photo) -> String {
-    content_key_of(p.content_hash.as_deref(), &p.source, p.file_size)
+    content_key_of(p.content_hash.as_deref(), &p.source, p.file_size, browsed_when(p.local, p.captured.as_deref(), p.captured_fallback.as_deref()))
 }
 
-/// [`content_key`] from the parts of a photo that make it (a restore reads only these from the catalog it checks caches against).
-pub fn content_key_of(content_hash: Option<&str>, source: &Source, file_size: u64) -> String {
+/// What tells two files apart at one path and size for a browsed photo without a hash (issue #2522: a browse reads a
+/// raw sparsely and hashes nothing): its capture time, else its file's date. A card reuses its file names, and an
+/// uncompressed raw has one size per camera, so a new photo at an old path must not find the old one's thumbnail.
+/// `None` for a library photo: its key stays as it was.
+pub fn browsed_when<'a>(local: bool, captured: Option<&'a str>, fallback: Option<&'a str>) -> Option<&'a str> {
+    if local { captured.or(fallback) } else { None }
+}
+
+/// [`content_key`] from the parts of a photo that make it (a restore reads only these from the catalog it checks caches
+/// against). `browsed`: [`browsed_when`].
+pub fn content_key_of(content_hash: Option<&str>, source: &Source, file_size: u64, browsed: Option<&str>) -> String {
     match (content_hash, source) {
         (Some(h), _) => h.to_string(),
         (None, Source::Demo { scene }) => format!("demo:{scene}"),
-        (None, Source::File { path }) => format!("file:{path}:{file_size}"),
+        (None, Source::File { path }) => match browsed {
+            Some(when) => format!("file:{path}:{file_size}:{when}"),
+            None => format!("file:{path}:{file_size}"),
+        },
     }
 }
 

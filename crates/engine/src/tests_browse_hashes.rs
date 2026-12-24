@@ -183,3 +183,31 @@ fn the_import_preview_keeps_its_read_of_a_browsed_raw_for_the_import() {
     assert_eq!((kept.content_hash.clone(), kept.sha1.clone()), hashes_of(&file));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// The review of #2536: a browsed photo without a hash is cached by path and size, and a card reuses both, so its key
+/// also carries its capture time (else its file's date): another photo written to the same path finds no thumbnail
+/// of the old one. A library photo's key is unchanged, and a hash is still the key when there is one.
+#[test]
+fn a_browsed_photo_without_a_hash_is_cached_apart_from_another_file_at_its_path() {
+    let base = temp_dir("cache-key");
+    let (card, lib) = (base.join("card"), base.join("lib"));
+    let file = card.join("DSC_0001.dng");
+    raw(&file, 11);
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    browse(&mut s, &card);
+    let p = photo_at(&s, &file).clone();
+    assert!(p.content_hash.is_none());
+    let key = crate::media::content_key(&p);
+    assert!(p.captured.is_some() || p.captured_fallback.is_some(), "a browse dates the photo");
+    let mut other = p.clone();
+    other.captured = Some("2031-05-06T07:08:09".into());
+    assert_ne!(crate::media::content_key(&other), key, "another shot at the same path and size");
+    let mut in_library = p.clone();
+    in_library.local = false;
+    assert_eq!(crate::media::content_key(&in_library), format!("file:{}:{}", file.to_string_lossy(), p.file_size), "a library photo's key as before");
+    let mut hashed = p.clone();
+    hashed.content_hash = Some("abc".into());
+    assert_eq!(crate::media::content_key(&hashed), "abc");
+    let _ = std::fs::remove_dir_all(&base);
+}

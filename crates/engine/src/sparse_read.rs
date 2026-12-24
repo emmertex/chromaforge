@@ -32,6 +32,14 @@ const MAX_ENTRIES: u64 = 4096;
 /// claims. A raw lists a few thousand; a file that lists more is read whole.
 const MAX_VALUES: u64 = 1 << 18;
 
+/// Rows of a Nikon compressed raw's image kept at its start: its header probe decodes the first rows of the frame
+/// (`lcc_raw`'s `MASK_ROWS`, 128) to tell masked columns from live ones, and one Huffman stream has no row index, so
+/// four times as many rows' share of the image's bytes is kept (rows of sky and of detail differ in size).
+const NIKON_HEAD_ROWS: u64 = 512;
+
+/// TIFF Compression of a Nikon compressed NEF.
+const NIKON_COMPRESSED: u64 = 34713;
+
 /// A file smaller than this is read whole: skipping saves nothing worth the extra reads.
 const MIN_SIZE: u64 = 2 * 1024 * 1024;
 
@@ -50,18 +58,28 @@ pub fn read(path: &Path, max: u64) -> Result<Option<Sparse>, std::io::Error> {
 }
 
 /// [`read`] for a file of at least `min` bytes.
+///
+/// The file is opened as [`crate::bounded_read::read_bounded`] opens one (a plain file, a link followed) and its reads
+/// are counted for the thread's I/O job the same way, so the scheduler sees a long sparse read make progress
+/// instead of a volume that stopped answering.
 fn read_from(path: &Path, max: u64, min: u64) -> Result<Option<Sparse>, std::io::Error> {
-    let mut f = std::fs::File::open(path)?;
-    let len = f.metadata()?.len();
+    read_with_head(path, max, min, BLOCK_HEAD)
+}
+
+/// [`read_from`], keeping the first `head` bytes of each image's first block.
+fn read_with_head(path: &Path, max: u64, min: u64, head: u64) -> Result<Option<Sparse>, std::io::Error> {
+    crate::bounded_read::on(crate::io_sched::job::ByteKind::Read.side());
+    let (file, len) = lcc_readcap::open_read(path, lcc_readcap::Follow::Links)?;
     if len < min || len > max {
         return Ok(None);
     }
+    let mut f = crate::bounded_read::counting(file);
     let head_len = len.min(BLOCK_HEAD);
-    let mut head = vec![0u8; usize::try_from(head_len).unwrap_or(0)];
-    f.read_exact(&mut head)?;
-    let Some(blocks) = image_blocks(&mut f, &head, len)? else { return Ok(None) };
+    let mut head_bytes = vec![0u8; usize::try_from(head_len).unwrap_or(0)];
+    f.read_exact(&mut head_bytes)?;
+    let Some(blocks) = image_blocks(&mut f, &head_bytes, len, head)? else { return Ok(None) };
     let Ok(size) = usize::try_from(len) else { return Ok(None) };
-    let mut bytes = vec![0u8; size];
+    let mut bytes = zeroed(size)?;
     let mut read = 0;
     for (start, end) in kept_ranges(len, &blocks) {
         let (Ok(s), Ok(e)) = (usize::try_from(start), usize::try_from(end)) else { return Ok(None) };
@@ -71,6 +89,16 @@ fn read_from(path: &Path, max: u64, min: u64) -> Result<Option<Sparse>, std::io:
         read += end - start;
     }
     Ok(Some(Sparse { bytes, read }))
+}
+
+/// `size` zero bytes; too little memory is an error, as for the full read, never an abort.
+fn zeroed(size: usize) -> Result<Vec<u8>, std::io::Error> {
+    let mut bytes = Vec::new();
+    if bytes.try_reserve_exact(size).is_err() {
+        return Err(std::io::Error::new(std::io::ErrorKind::OutOfMemory, "not enough memory to read the file"));
+    }
+    bytes.resize(size, 0);
+    Ok(bytes)
 }
 
 /// The parts of a `len`-byte file to read: all of it but the image blocks of `blocks`, each
@@ -163,7 +191,7 @@ struct Entry {
 /// The image blocks (offset, byte count, bytes of it to keep) a classic TIFF's directories list, following the next
 /// directory chain and the sub-directory tags. `None`: not a classic TIFF, or a directory that
 /// doesn't parse.
-fn image_blocks(f: &mut std::fs::File, head: &[u8], len: u64) -> Result<Option<Vec<(u64, u64, u64)>>, std::io::Error> {
+fn image_blocks<F: Read + Seek>(f: &mut F, head: &[u8], len: u64, keep: u64) -> Result<Option<Vec<(u64, u64, u64)>>, std::io::Error> {
     let order = match head.get(..2) {
         Some(b"II") => Order::Little,
         Some(b"MM") => Order::Big,
@@ -181,6 +209,8 @@ fn image_blocks(f: &mut std::fs::File, head: &[u8], len: u64) -> Result<Option<V
     let mut blocks = Vec::new();
     // one budget for the whole walk (a crafted file may point every entry at one long list)
     let mut budget = MAX_VALUES;
+    // the camera's maker (IFD0 comes first): a Nikon compressed raw keeps more of its image ([`NIKON_HEAD_ROWS`])
+    let mut nikon = false;
     while let Some(off) = todo.pop() {
         if off == 0 {
             continue;
@@ -191,6 +221,9 @@ fn image_blocks(f: &mut std::fs::File, head: &[u8], len: u64) -> Result<Option<V
         let Some(entries) = read_ifd(f, order, off, len)? else { return Ok(None) };
         let (list, next) = entries;
         for e in &list {
+            if e.tag == 271 {
+                nikon |= ascii(f, order, e, len)?.is_some_and(|m| m.trim_start().to_ascii_uppercase().starts_with("NIKON"));
+            }
             if SUB_IFD_TAGS.contains(&e.tag) {
                 let Some(subs) = values(f, order, e, len, &mut budget)? else { return Ok(None) };
                 // no more directories waiting than the walk would ever follow
@@ -208,9 +241,28 @@ fn image_blocks(f: &mut std::fs::File, head: &[u8], len: u64) -> Result<Option<V
             if offs.len() != counts.len() {
                 return Ok(None);
             }
-            // only an image's first block carries a header a probe reads (a lossless JPEG's, an
-            // embedded JPEG's); the others are image data only
-            blocks.extend(offs.into_iter().zip(counts).enumerate().map(|(i, (o, n))| (o, n, if i == 0 { BLOCK_HEAD } else { 0 })));
+            // only an image's first block carries a header a probe reads (a lossless JPEG's, an embedded JPEG's), and
+            // a Nikon compressed raw's first rows: kept from the start of its blocks (one stream across them)
+            let scalar = |tag: u16, f: &mut F, budget: &mut u64| -> Result<Option<u64>, std::io::Error> {
+                match list.iter().find(|e| e.tag == tag) {
+                    Some(e) if e.count == 1 => Ok(values(f, order, e, len, budget)?.and_then(|v| v.first().copied())),
+                    _ => Ok(None),
+                }
+            };
+            let mut want = keep;
+            if nikon && off_tag == 273 && scalar(259, f, &mut budget)? == Some(NIKON_COMPRESSED) {
+                let height = scalar(257, f, &mut budget)?.filter(|h| *h > 0);
+                let total: u64 = counts.iter().fold(0u64, |a, n| a.saturating_add(*n));
+                if let Some(h) = height {
+                    want = want.max((total / h.max(1)).saturating_mul(NIKON_HEAD_ROWS.min(h)));
+                }
+            }
+            let mut left = want;
+            for (i, (o, n)) in offs.into_iter().zip(counts).enumerate() {
+                let head = if i == 0 || left < want { left.min(n) } else { 0 };
+                left -= head;
+                blocks.push((o, n, head));
+            }
         }
         todo.push(next);
     }
@@ -218,7 +270,7 @@ fn image_blocks(f: &mut std::fs::File, head: &[u8], len: u64) -> Result<Option<V
 }
 
 /// The entries of the directory at `off`, and the offset of the next one.
-fn read_ifd(f: &mut std::fs::File, order: Order, off: u64, len: u64) -> Result<Option<(Vec<Entry>, u64)>, std::io::Error> {
+fn read_ifd<F: Read + Seek>(f: &mut F, order: Order, off: u64, len: u64) -> Result<Option<(Vec<Entry>, u64)>, std::io::Error> {
     if off.saturating_add(2) > len {
         return Ok(None);
     }
@@ -245,10 +297,32 @@ fn read_ifd(f: &mut std::fs::File, order: Order, off: u64, len: u64) -> Result<O
     Ok(Some((list, next)))
 }
 
+/// An ASCII entry's text (at most 64 bytes read), read from the file when it doesn't fit in the entry. `None`:
+/// another type, or outside the file.
+fn ascii<F: Read + Seek>(f: &mut F, order: Order, e: &Entry, len: u64) -> Result<Option<String>, std::io::Error> {
+    if e.kind != 2 || e.count == 0 {
+        return Ok(None);
+    }
+    let n = u64::from(e.count).min(64);
+    let data = if n <= 4 {
+        e.value.get(..n as usize).map(<[u8]>::to_vec).unwrap_or_default()
+    } else {
+        let Some(at) = order.u32(&e.value).map(u64::from) else { return Ok(None) };
+        if at.saturating_add(n) > len {
+            return Ok(None);
+        }
+        let mut buf = vec![0u8; n as usize];
+        f.seek(SeekFrom::Start(at))?;
+        f.read_exact(&mut buf)?;
+        buf
+    };
+    Ok(Some(String::from_utf8_lossy(&data).trim_end_matches('\0').to_string()))
+}
+
 /// An entry's values as unsigned integers (SHORT, LONG or IFD), read from the file when they
 /// don't fit in the entry, and taken from the walk's `budget` before anything is read. `None`:
 /// another type, values outside the file, or more than the budget has left.
-fn values(f: &mut std::fs::File, order: Order, e: &Entry, len: u64, budget: &mut u64) -> Result<Option<Vec<u64>>, std::io::Error> {
+fn values<F: Read + Seek>(f: &mut F, order: Order, e: &Entry, len: u64, budget: &mut u64) -> Result<Option<Vec<u64>>, std::io::Error> {
     let size: u64 = match e.kind {
         3 => 2,      // SHORT
         4 | 13 => 4, // LONG, IFD
@@ -423,6 +497,82 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
     }
 
+    /// A little-endian TIFF of `len` bytes like a Nikon compressed NEF: IFD0 with Make "NIKON CORPORATION",
+    /// Compression 34713, ImageLength `height`, and the strips `strips` (offset, byte count).
+    fn nikon_tiff(len: usize, height: u32, strips: &[(u32, u32)]) -> Vec<u8> {
+        let mut b = vec![0u8; len];
+        b[..8].copy_from_slice(&[b'I', b'I', 42, 0, 8, 0, 0, 0]);
+        let n = strips.len() as u32;
+        let (make_at, offs_at, counts_at) = (512u32, 1024u32, 1024 + 4 * n);
+        let make = b"NIKON CORPORATION\0";
+        b[make_at as usize..make_at as usize + make.len()].copy_from_slice(make);
+        let entries: [(u16, u16, u32, u32); 5] = [
+            (257, 4, 1, height),
+            (259, 3, 1, 34713),
+            (271, 2, make.len() as u32, make_at),
+            (273, 4, n, if n == 1 { strips[0].0 } else { offs_at }),
+            (279, 4, n, if n == 1 { strips[0].1 } else { counts_at }),
+        ];
+        b[8..10].copy_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (i, (tag, kind, count, value)) in entries.iter().enumerate() {
+            let at = 10 + i * 12;
+            b[at..at + 2].copy_from_slice(&tag.to_le_bytes());
+            b[at + 2..at + 4].copy_from_slice(&kind.to_le_bytes());
+            b[at + 4..at + 8].copy_from_slice(&count.to_le_bytes());
+            b[at + 8..at + 12].copy_from_slice(&value.to_le_bytes());
+        }
+        for (i, (o, c)) in strips.iter().enumerate() {
+            let (oa, ca) = (offs_at as usize + 4 * i, counts_at as usize + 4 * i);
+            b[oa..oa + 4].copy_from_slice(&o.to_le_bytes());
+            b[ca..ca + 4].copy_from_slice(&c.to_le_bytes());
+        }
+        b
+    }
+
+    /// A Nikon compressed raw keeps [`NIKON_HEAD_ROWS`] rows' share of its image from the start of its strips, carried
+    /// across strips as one stream (its header probe decodes the first rows); the rest of the image is skipped.
+    #[test]
+    fn a_nikon_compressed_raw_keeps_its_first_rows_across_its_strips() {
+        let dir = lcc_testkit::TempDir::new("lc-sparse-read-nikon");
+        let path = dir.path().join("x.nef");
+        let mb = 1024 * 1024;
+        // 4096 rows in three strips of 2 + 2 + 4 MiB from 1 MiB on: 512 rows are 1 MiB of the 8, so the first strip is
+        // kept whole up to 1 MiB, nothing of the others
+        let file = nikon_tiff(10 * mb, 4096, &[(mb as u32, 2 * mb as u32), (3 * mb as u32, 2 * mb as u32), (5 * mb as u32, 4 * mb as u32)]);
+        std::fs::write(&path, &file).unwrap();
+        let s = read(&path, u64::MAX).unwrap().expect("a classic TIFF");
+        assert_eq!(s.read, (10 * mb - (8 * mb - mb)) as u64, "the first 512 rows' share and everything outside the image");
+        // strips smaller than that share: the head runs on into the next one
+        let file = nikon_tiff(10 * mb, 4096, &[(mb as u32, 256 * 1024), (mb as u32 + 256 * 1024, 7 * mb as u32 + 768 * 1024)]);
+        std::fs::write(&path, &file).unwrap();
+        let s = read(&path, u64::MAX).unwrap().expect("a classic TIFF");
+        assert_eq!(s.read, (10 * mb - (8 * mb - mb)) as u64, "the head carried into the second strip");
+    }
+
+    /// Hostile Nikon values (a height of one, byte counts at their largest) keep at most the whole file: no overflow,
+    /// no panic.
+    #[test]
+    fn hostile_nikon_values_read_at_most_the_whole_file() {
+        let dir = lcc_testkit::TempDir::new("lc-sparse-read-nikon-hostile");
+        let path = dir.path().join("x.nef");
+        let len = 3 * 1024 * 1024;
+        for height in [1u32, u32::MAX] {
+            let file = nikon_tiff(len, height, &[(1024 * 1024, u32::MAX), (2 * 1024 * 1024, u32::MAX)]);
+            std::fs::write(&path, &file).unwrap();
+            if let Some(s) = read(&path, u64::MAX).unwrap() {
+                assert!(s.read <= len as u64, "height {height}: {}", s.read);
+            }
+        }
+    }
+
+    /// The sparse buffer is reserved, not allocated outright: a size the computer can't hold is an error.
+    #[test]
+    fn a_buffer_too_large_for_memory_is_an_error_not_an_abort() {
+        let e = zeroed(usize::MAX).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::OutOfMemory);
+        assert_eq!(zeroed(16).unwrap(), vec![0u8; 16]);
+    }
+
     /// A probe sees the same file in a sparse read as in the whole file: a DNG with an XMP packet,
     /// its raw strip far longer than the head kept of it.
     #[test]
@@ -442,8 +592,11 @@ mod tests {
         assert_eq!(probe(&s.bytes), whole);
     }
 
-    /// The raws of the corpus (when it is there): each probes the same from its sparse read as
-    /// from the whole file.
+    /// The raws of the corpus (when it is there): a sparse read never describes a raw differently from the whole file.
+    /// Its probe gives the same facts, or refuses and the browse reads the whole file
+    /// ([`crate::files::fs_browse_probe`]); some raws' header probes decode the whole image (a Pentax K-3 PEF, a
+    /// Samsung NX1 SRW, a Sony ARW 6), so a sparse read can't describe them. A Nikon compressed NEF (its probe decodes
+    /// the first rows, [`NIKON_HEAD_ROWS`]) and the other raws of the corpus read sparsely give the same facts.
     #[test]
     fn corpus_raws_probe_the_same_from_their_sparse_reads() {
         let root = lcc_brand::env_os("CORPUS")
@@ -459,8 +612,18 @@ mod tests {
             let Ok(Some(s)) = read(&path, u64::MAX) else { continue };
             let file = std::fs::read(&path).unwrap();
             let name = path.to_string_lossy();
-            let probe = |b: &[u8]| format!("{:?}", crate::files::probe_bytes_hashed(&name, b, false));
-            assert_eq!(probe(&s.bytes), probe(&file), "{name}");
+            let sparse = crate::files::probe_bytes_hashed(&name, &s.bytes, false);
+            // the raws whose header probe decodes the whole image (`cargo xtask corpus --download` names): refused,
+            // and the browse reads the whole file instead. Any other refusal is a raw that lost the sparse read.
+            const WHOLE_IMAGE_PROBES: [&str; 3] = ["pef-pentax-k3.pef", "srw-samsung-nx1.srw", "arw6-sony-ilce7rm6-ff-land-c.arw"];
+            let file_name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if WHOLE_IMAGE_PROBES.contains(&file_name.as_str()) {
+                continue;
+            }
+            assert!(sparse.is_ok(), "{name}: the sparse read was refused: {sparse:?}");
+            let probe = |r: &Result<crate::media::ProbeInfo, String>| format!("{r:?}");
+            assert_eq!(probe(&sparse), probe(&crate::files::probe_bytes_hashed(&name, &file, false)), "{name}");
+            assert!(s.read < file.len() as u64 / 3 || file_name.ends_with(".rw2"), "{name}: {} of {} read", s.read, file.len());
             checked += 1;
         }
         if checked == 0 {
