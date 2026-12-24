@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use lcc_raster::Rgba8;
 
 use crate::Hash128;
+use crate::share::{self, Recent, Stamp, is_real_dir};
 
 const QUALITY: u8 = 90;
 
@@ -55,10 +56,11 @@ const MAX_ENTRY_BYTES: u64 = 64 << 20;
 
 /// The entry at `path`: the OPENED file must be a regular file within [`MAX_ENTRY_BYTES`], so a link planted in
 /// the cache to an endless source or a FIFO is not read to its end (upstream #3728).
-fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
+fn read_regular(path: &Path) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
     use std::io::Read;
     let f = std::fs::File::open(path)?;
-    if !f.metadata()?.is_file() {
+    let meta = f.metadata()?;
+    if !meta.is_file() {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
     }
     let mut b = Vec::new();
@@ -66,7 +68,7 @@ fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
     if u64::try_from(b.len()).is_ok_and(|n| n > MAX_ENTRY_BYTES) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "cache entry too large"));
     }
-    Ok(b)
+    Ok((b, meta))
 }
 
 pub struct DiskCache {
@@ -95,6 +97,11 @@ pub struct DiskCache {
     /// The set of [`Self::keep_last`] is being worked out (in the background, issue #979): a full
     /// cache prunes nothing meanwhile, so the pictures to keep last are not let go before they are known.
     last_pending: std::sync::atomic::AtomicBool,
+    /// Which files hold which pictures, so a second name for one is a link to it (issue #2295).
+    recent: Recent,
+    /// Tests only: as on a drive without hard links.
+    #[cfg(test)]
+    pub(crate) no_links: std::sync::atomic::AtomicBool,
 }
 
 impl DiskCache {
@@ -111,6 +118,9 @@ impl DiskCache {
             read: Mutex::new(Default::default()),
             last: Mutex::new(Default::default()),
             last_pending: Default::default(),
+            recent: Default::default(),
+            #[cfg(test)]
+            no_links: Default::default(),
         }
     }
 
@@ -178,30 +188,47 @@ impl DiskCache {
 
     /// The file's bytes: under its name, or under the name it had before ([`OLD_EXT`]), which
     /// it then no longer has.
-    fn read(&self, key: Hash128) -> Option<(PathBuf, Vec<u8>)> {
+    fn read(&self, key: Hash128) -> Option<(PathBuf, Vec<u8>, std::fs::Metadata)> {
         let p = self.path(key);
         // a shard that is a symlink (or junction) leads outside the cache: nothing is read
         // through it, under either name
         if !p.parent().is_some_and(is_real_dir) {
             return None;
         }
-        if let Ok(bytes) = read_regular(&p) {
-            return Some((p, bytes));
+        if let Ok((bytes, meta)) = read_regular(&p) {
+            return Some((p, bytes, meta));
         }
         let old = self.named(key, OLD_EXT);
-        let Ok(bytes) = read_regular(&old) else {
+        let Ok((bytes, meta)) = read_regular(&old) else {
             // (taken over by the tidying between the two looks: it is under the new name now)
-            return read_regular(&p).ok().map(|bytes| (p, bytes));
+            return read_regular(&p).ok().map(|(bytes, meta)| (p, bytes, meta));
         };
         // (taken over; if that can't be done it is read where it is, and tried again next time)
         match std::fs::rename(&old, &p) {
-            Ok(()) => Some((p, bytes)),
-            Err(_) => Some((old, bytes)),
+            Ok(()) => Some((p, bytes, meta)),
+            Err(_) => Some((old, bytes, meta)),
         }
     }
 
     pub fn get(&self, key: Hash128) -> Option<Rgba8> {
-        let Some((p, bytes)) = self.read(key) else {
+        self.get_from(key).map(|(img, ..)| img)
+    }
+
+    /// [`Self::get`] as a shared picture, remembered as what its file holds: kept under another
+    /// key too ([`Self::put_shared`]), it is that file under a second name.
+    pub(crate) fn get_shared(&self, key: Hash128) -> Option<std::sync::Arc<Rgba8>> {
+        let (img, path, stamp) = self.get_from(key)?;
+        let img = std::sync::Arc::new(img);
+        if let Some(stamp) = stamp {
+            self.recent.remember(&img, &path, stamp);
+        }
+        Some(img)
+    }
+
+    /// [`Self::get`], with the file it was read from and what that file looked like (`None`: it
+    /// may have changed meanwhile).
+    fn get_from(&self, key: Hash128) -> Option<(Rgba8, PathBuf, Option<Stamp>)> {
+        let Some((p, bytes, meta)) = self.read(key) else {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
@@ -214,16 +241,24 @@ impl DiskCache {
                 self.read.lock().unwrap_or_else(|e| e.into_inner()).insert(key.0);
                 let now = std::time::SystemTime::now();
                 let unused = std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|at| now.duration_since(at).ok());
+                let mut stamp = Some(Stamp::of(&meta));
                 if unused.is_some_and(|d| d > STALE)
-                    && let Ok(f) = std::fs::File::options().write(true).open(&p)
+                    && let Ok(mut f) = std::fs::File::options().read(true).write(true).open(&p)
                 {
+                    // (the date and the stamp from one open file, and only if it still holds what
+                    // was decoded)
+                    use std::io::Read;
+                    let mut again = Vec::with_capacity(bytes.len());
+                    let same = (&mut f).take(MAX_ENTRY_BYTES).read_to_end(&mut again).is_ok() && again == bytes;
                     let _ = f.set_modified(now);
+                    stamp = f.metadata().ok().filter(|_| same).map(|m| Stamp::of(&m));
                 }
-                Some(img)
+                Some((img, p, stamp))
             }
             None => {
                 log::warn!("preview cache: dropping unreadable {}", p.display());
                 let _ = std::fs::remove_file(&p);
+                self.recent.forget(&p);
                 self.misses.fetch_add(1, Ordering::Relaxed);
                 None
             }
@@ -251,7 +286,79 @@ impl DiskCache {
             return;
         }
         let Some(bytes) = encode_jpeg(img) else { return };
-        self.write(self.path(key), &bytes);
+        self.write(self.path(key), &bytes, None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remembered(&self) -> usize {
+        self.recent.len()
+    }
+
+    /// [`Self::put`] for a shared picture: where a file already holds exactly this one, `key` is
+    /// made a second name of that file, with no encoding and no second copy (issue #2295).
+    pub(crate) fn put_shared(&self, key: Hash128, img: &std::sync::Arc<Rgba8>) {
+        if img.width.max(img.height) > MAX_EDGE {
+            return;
+        }
+        let p = self.path(key);
+        {
+            let total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(total) = self.link(total, &p, img) {
+                self.trim(total);
+                return;
+            }
+        }
+        let Some(bytes) = encode_jpeg(img) else { return };
+        self.write(p, &bytes, Some(img));
+    }
+
+    /// Make `p` a name of a file that holds `img`, under the writes' lock. `Err` hands the lock
+    /// back when there is none, or it can't be done; `Ok` is the lock, for [`Self::trim`].
+    fn link<'a>(
+        &self,
+        mut total: std::sync::MutexGuard<'a, Option<u64>>,
+        p: &Path,
+        img: &std::sync::Arc<Rgba8>,
+    ) -> Option<std::sync::MutexGuard<'a, Option<u64>>> {
+        #[cfg(test)]
+        if self.no_links.load(Ordering::Relaxed) {
+            return None;
+        }
+        let src = self.recent.holding(img)?;
+        let parent = p.parent()?;
+        if std::fs::create_dir_all(parent).is_err() || !is_real_dir(parent) {
+            return None;
+        }
+        let used = total.get_or_insert_with(|| self.scan().iter().map(|f| f.1).sum());
+        let old_len = std::fs::metadata(p).map_or(0, |m| m.len());
+        if src != p {
+            self.recent.forget(p);
+            if !share::link_over(&src, p) {
+                return None;
+            }
+        }
+        share::touch(p);
+        // (both names now have the new date)
+        for name in [src.as_path(), p] {
+            if let Some(stamp) = Stamp::at(name) {
+                self.recent.remember(img, name, stamp);
+            }
+        }
+        let len = std::fs::metadata(p).map_or(0, |m| m.len());
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        *used = used.saturating_sub(old_len).saturating_add(len);
+        self.known.store(*used, Ordering::Relaxed);
+        Some(total)
+    }
+
+    /// Prune when the last write took the cache over its budget.
+    fn trim(&self, total: std::sync::MutexGuard<'_, Option<u64>>) {
+        let over = total.is_some_and(|used| used > self.budget());
+        drop(total);
+        // (not while the pictures to keep last are being worked out: the first write after prunes)
+        if over && !self.is_keep_last_pending() {
+            self.prune();
+        }
     }
 
     /// The record kept under `key` with [`Self::put_data`] (`None`: there is none). A read
@@ -262,7 +369,7 @@ impl DiskCache {
         if !p.parent().is_some_and(is_real_dir) {
             return None;
         }
-        let Ok(bytes) = read_regular(&p) else {
+        let Ok((bytes, _)) = read_regular(&p) else {
             self.misses.fetch_add(1, Ordering::Relaxed);
             return None;
         };
@@ -281,7 +388,7 @@ impl DiskCache {
     /// Keep `bytes` under `key` (written via temp + rename, counted in the cache's size and let
     /// go like a thumbnail when the cache is full).
     pub fn put_data(&self, key: Hash128, bytes: &[u8]) {
-        self.write(self.named(key, DATA_EXT), bytes);
+        self.write(self.named(key, DATA_EXT), bytes, None);
     }
 
     /// Drop the record under `key` (one that could not be read).
@@ -303,7 +410,7 @@ impl DiskCache {
 
     /// Write `bytes` to the cache file `p` (via temp + rename) and trim the cache when that takes
     /// it over its budget.
-    fn write(&self, p: PathBuf, bytes: &[u8]) {
+    fn write(&self, p: PathBuf, bytes: &[u8], img: Option<&std::sync::Arc<Rgba8>>) {
         let Some(parent) = p.parent() else { return };
         // a folder the cache makes for itself says that it is a cache; one that was there
         // already may hold somebody's files, and is not declared one
@@ -317,8 +424,18 @@ impl DiskCache {
         // Serialize the file replacement and its size accounting. A repeated render of
         // the same key replaces its JPEG; it must not count as another cache entry.
         let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        // (another thread may have written this picture while it was encoded here)
+        if let Some(img) = img
+            && self.recent.holding(img).is_some()
+        {
+            match self.link(total, &p, img) {
+                Some(total) => return self.trim(total),
+                None => total = self.total.lock().unwrap_or_else(|e| e.into_inner()),
+            }
+        }
         let used = total.get_or_insert_with(|| self.scan().iter().map(|f| f.1).sum());
         let old_len = std::fs::metadata(&p).map_or(0, |m| m.len());
+        self.recent.forget(&p);
         let tmp = p.with_extension(format!("tmp{:?}", std::thread::current().id()).replace(['(', ')'], ""));
         if write_fresh(&tmp, bytes).is_err() || std::fs::rename(&tmp, &p).is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -327,12 +444,12 @@ impl DiskCache {
         self.writes.fetch_add(1, Ordering::Relaxed);
         *used = used.saturating_sub(old_len).saturating_add(bytes.len() as u64);
         self.known.store(*used, Ordering::Relaxed);
-        let over = *used > self.budget();
-        drop(total);
-        // (not while the pictures to keep last are being worked out: the first write after prunes)
-        if over && !self.is_keep_last_pending() {
-            self.prune();
+        if let Some(img) = img
+            && let Some(stamp) = Stamp::at(&p)
+        {
+            self.recent.remember(img, &p, stamp);
         }
+        self.trim(total);
     }
 
     /// All cache files (only names of the cache's own shape, see [`is_cache_file`]):
@@ -485,6 +602,7 @@ impl DiskCache {
                 break;
             }
             if std::fs::remove_file(&p).is_ok() {
+                self.recent.forget(&p);
                 total = total.saturating_sub(len);
                 gone.extend(key_of(&p));
             }
@@ -548,6 +666,7 @@ impl DiskCache {
         if !m.is_file() || std::fs::remove_file(&p).is_err() {
             return 0;
         }
+        self.recent.forget(&p);
         let mut t = self.total.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(total) = t.as_mut() {
             *total = total.saturating_sub(m.len());
@@ -560,6 +679,7 @@ impl DiskCache {
         for (p, _, _) in self.scan() {
             let _ = std::fs::remove_file(p);
         }
+        self.recent.forget_all();
         let mut published = self.total.lock().unwrap_or_else(|e| e.into_inner());
         *published = Some(0);
         self.known.store(0, Ordering::Relaxed);
@@ -569,11 +689,6 @@ impl DiskCache {
 
 /// [`DiskCache::known`] before the first scan.
 const UNKNOWN: u64 = u64::MAX;
-
-/// Whether `p` is a directory itself, not a symlink or Windows reparse point to one.
-fn is_real_dir(p: &Path) -> bool {
-    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
-}
 
 /// The key a cache file is of, by its name.
 fn key_of(path: &Path) -> Option<u128> {

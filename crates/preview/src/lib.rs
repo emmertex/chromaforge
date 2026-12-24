@@ -7,6 +7,7 @@ pub mod hash;
 mod legacy;
 pub mod lru;
 pub mod pool;
+mod share;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -184,7 +185,7 @@ impl PreviewCache {
         if let Some(v) = self.mem.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Some(v.clone());
         }
-        let img = Arc::new(self.disk.as_ref()?.get(key)?);
+        let img = self.disk.as_ref()?.get_shared(key)?;
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img.clone(), cost(&img));
         Some(img)
     }
@@ -209,7 +210,7 @@ impl PreviewCache {
             return;
         }
         if let Some(d) = &self.disk {
-            d.put(key, &img);
+            d.put_shared(key, &img);
         }
         let c = cost(&img);
         self.mem.lock().unwrap_or_else(|e| e.into_inner()).insert(key, img, c);
@@ -247,7 +248,9 @@ impl PreviewCache {
     /// its photo's latest picture of a kind: `alias` names it whatever the settings it was made
     /// with (an edited photo whose preview for its current settings is not there yet shows its last
     /// rendered picture, never the camera's unedited JPEG). In memory the alias points at `real`
-    /// (the picture is kept once); on disk it is a file of its own, so the next session has it too.
+    /// (the picture is kept once); on disk it has a name of its own, so the next session has it too: a
+    /// second name of `real`'s file where the file system can do that and both are given the same
+    /// picture (`img`, the same `Arc`), whichever is written first; else a copy (issue #2295).
     /// `now`: written before this returns (a preview build), else by the cache's writer thread.
     pub fn put_latest(self: &Arc<Self>, generation: u64, alias: Hash128, real: Hash128, img: Arc<Rgba8>, now: bool) {
         self.put_latest_with(generation, alias, real, img, now, None);
@@ -291,7 +294,7 @@ impl PreviewCache {
             // (the photo's only picture of its edit, until its next render: pruned last)
             d.keep_last_one(alias);
             if now || cfg!(target_arch = "wasm32") {
-                d.put(alias, &img);
+                d.put_shared(alias, &img);
             } else {
                 let c = cost(&img);
                 self.write_deferred(generation, None, alias, img, c);
@@ -363,7 +366,7 @@ impl PreviewCache {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = (generation, series, c);
-            d.put(key, &img);
+            d.put_shared(key, &img);
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -401,7 +404,7 @@ impl PreviewCache {
                     if *current == Some(job.generation)
                         && let Some(d) = &me.disk
                     {
-                        d.put(job.key, &job.img);
+                        d.put_shared(job.key, &job.img);
                     }
                 }
                 queued.fetch_sub(job.cost, Ordering::Relaxed);
@@ -524,6 +527,9 @@ fn cost(img: &Rgba8) -> usize {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod share_tests;
 
 /// Where the record of an alias's picture is kept on disk ([`PreviewCache::put_latest_with`]).
 fn latest_meta_key(alias: Hash128) -> Hash128 {

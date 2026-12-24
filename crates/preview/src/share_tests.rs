@@ -1,0 +1,237 @@
+//! One stored picture under two names (issue #2295).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use lcc_raster::Rgba8;
+
+use super::*;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("lc-share-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+fn cache(tag: &str) -> (Arc<PreviewCache>, PathBuf) {
+    let dir = temp_dir(tag);
+    (Arc::new(PreviewCache::with_disk(1 << 26, &dir, 1 << 30)), dir)
+}
+
+fn picture(seed: u8) -> Arc<Rgba8> {
+    let data = (0..96 * 64).map(|i| [(i % 96) as u8, (i / 96) as u8, seed, 255]).collect();
+    Arc::new(Rgba8 { width: 96, height: 64, data })
+}
+
+fn key(name: &str) -> Hash128 {
+    hash_bytes(name.as_bytes())
+}
+
+fn file(dir: &Path, k: Hash128) -> PathBuf {
+    let hex = k.to_string();
+    dir.join(&hex[..2]).join(format!("{hex}.{}", disk::EXT))
+}
+
+/// The file under `k` holds `img`, as the cache writes it.
+fn holds(dir: &Path, k: Hash128, img: &Rgba8) -> bool {
+    std::fs::read(file(dir, k)).ok() == encode_jpeg(img)
+}
+
+/// Whether two names are one stored file: a date set through one shows through the other.
+fn one_file(a: &Path, b: &Path) -> bool {
+    let set = |p: &Path, secs: u64| {
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)).unwrap()
+    };
+    let at = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
+    set(a, 1_000_000_000);
+    set(b, 1_100_000_000);
+    at(a) == at(b)
+}
+
+/// The names in the cache that are no picture: temporary files left behind.
+fn leftovers(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for shard in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|e| e.path().is_dir()) {
+        for f in std::fs::read_dir(shard.path()).unwrap().flatten() {
+            let name = f.file_name().to_string_lossy().into_owned();
+            if name.contains(".tmp") {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+fn drain(cache: &PreviewCache) {
+    let t = std::time::Instant::now();
+    while cache.queued_bytes() > 0 && t.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(cache.queued_bytes(), 0);
+}
+
+#[test]
+fn an_alias_written_first_and_its_picture_are_one_file() {
+    let (c, dir) = cache("alias-first");
+    let img = picture(1);
+    c.put_latest(c.generation(), key("alias"), key("real"), img.clone(), true);
+    c.put_at(c.generation(), key("real"), img.clone());
+    assert!(holds(&dir, key("alias"), &img) && holds(&dir, key("real"), &img));
+    assert!(one_file(&file(&dir, key("alias")), &file(&dir, key("real"))));
+    assert!(leftovers(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_picture_written_first_and_its_alias_are_one_file() {
+    let (c, dir) = cache("real-first");
+    let img = picture(2);
+    c.put_at(c.generation(), key("real"), img.clone());
+    c.put_latest(c.generation(), key("alias"), key("real"), img.clone(), false);
+    drain(&c);
+    assert!(holds(&dir, key("alias"), &img));
+    assert!(one_file(&file(&dir, key("alias")), &file(&dir, key("real"))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_slider_drag_ends_as_one_file_of_the_last_picture() {
+    let (c, dir) = cache("drag");
+    let g = c.generation();
+    for i in 0..12u8 {
+        let img = picture(i);
+        let real = key(&format!("real {i}"));
+        c.put_deferred_series(g, 1, real, img.clone());
+        c.put_latest(g, key("alias"), real, img, false);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drain(&c);
+    let last = picture(11);
+    assert!(holds(&dir, key("alias"), &last) && holds(&dir, key("real 11"), &last));
+    assert!(one_file(&file(&dir, key("alias")), &file(&dir, key("real 11"))));
+    assert!((0..11).all(|i| !file(&dir, key(&format!("real {i}"))).exists()));
+    assert!(leftovers(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A large preview's key has no size in it: what is under it may be another picture.
+#[test]
+fn an_old_file_under_the_same_name_is_never_linked_to() {
+    let (c, dir) = cache("stale");
+    let (old, new) = (picture(3), picture(4));
+    c.put_at(c.generation(), key("real"), old.clone());
+    // the alias of the new picture is written while the old one is still under its key
+    c.put_latest(c.generation(), key("alias"), key("real"), new.clone(), true);
+    assert!(holds(&dir, key("alias"), &new) && holds(&dir, key("real"), &old));
+    c.put_at(c.generation(), key("real"), new.clone());
+    assert!(holds(&dir, key("real"), &new));
+    assert!(one_file(&file(&dir, key("alias")), &file(&dir, key("real"))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn replacing_or_removing_one_name_leaves_the_other() {
+    let (c, dir) = cache("one-name");
+    let (a, b) = (picture(5), picture(6));
+    let put = |img: &Arc<Rgba8>| {
+        c.put_at(c.generation(), key("real"), img.clone());
+        c.put_latest(c.generation(), key("alias"), key("real"), img.clone(), true);
+    };
+    put(&a);
+    c.put_at(c.generation(), key("real"), b.clone());
+    assert!(holds(&dir, key("real"), &b) && holds(&dir, key("alias"), &a), "replaced, not written into");
+    put(&b);
+    assert!(c.remove(key("real")));
+    assert!(holds(&dir, key("alias"), &b));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn where_linking_is_not_possible_both_names_are_written() {
+    let (c, dir) = cache("no-links");
+    c.disk().unwrap().no_links.store(true, std::sync::atomic::Ordering::Relaxed);
+    let img = picture(7);
+    c.put_at(c.generation(), key("real"), img.clone());
+    c.put_latest(c.generation(), key("alias"), key("real"), img.clone(), true);
+    assert!(holds(&dir, key("alias"), &img) && holds(&dir, key("real"), &img));
+    assert!(!one_file(&file(&dir, key("alias")), &file(&dir, key("real"))));
+    assert!(leftovers(&dir).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_replaced_behind_the_caches_back_is_not_linked_to() {
+    let (c, dir) = cache("replaced");
+    let (img, other) = (picture(8), picture(9));
+    c.put_at(c.generation(), key("real"), img.clone());
+    let path = file(&dir, key("real"));
+    let _ = std::fs::remove_file(&path);
+    let mut bytes = encode_jpeg(&other).unwrap();
+    bytes.push(0);
+    std::fs::write(&path, bytes).unwrap();
+    c.put_latest(c.generation(), key("alias"), key("real"), img.clone(), true);
+    assert!(holds(&dir, key("alias"), &img));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pictures made one after another may get the address of one already let go: each is still
+/// stored as itself, and the list of remembered files stays bounded.
+#[test]
+fn a_new_picture_is_never_taken_for_one_that_is_gone() {
+    let (c, dir) = cache("reuse");
+    for i in 0..1100u32 {
+        let mut img = (*picture((i % 251) as u8)).clone();
+        img.data[0] = [(i >> 8) as u8, i as u8, 0, 255];
+        let d = c.disk().unwrap();
+        let k = key(&format!("k{i}"));
+        let img = Arc::new(img);
+        d.put_shared(k, &img);
+        assert!(holds(&dir, k, &img), "{i}");
+        assert!(d.remembered() <= share::MAX_RECENT);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn linking_an_already_linked_file_again_leaves_nothing_behind() {
+    let (c, dir) = cache("relink");
+    let d = c.disk().unwrap();
+    let img = picture(10);
+    for name in ["a", "b", "b", "a", "a", "b"] {
+        d.put_shared(key(name), &img);
+        assert!(leftovers(&dir).is_empty(), "after {name}");
+    }
+    assert!(holds(&dir, key("a"), &img));
+    assert!(one_file(&file(&dir, key("a")), &file(&dir, key("b"))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_temporary_link_left_by_a_crash_is_the_caches_and_is_cleared() {
+    let (c, dir) = cache("leftover");
+    c.put_at(c.generation(), key("real"), picture(11));
+    let real = file(&dir, key("real"));
+    let tmp = real.with_extension("tmplinkThreadId7");
+    std::fs::hard_link(&real, &tmp).unwrap();
+    let shard = real.parent().unwrap().file_name().unwrap().to_str().unwrap();
+    assert!(disk::is_cache_file(shard, tmp.file_name().unwrap().to_str().unwrap()));
+    c.clear();
+    assert!(!tmp.exists() && !real.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A thumbnail shown from the cache is also kept as the photo's latest picture: read in one
+/// session, it is linked, not encoded again.
+#[test]
+fn a_picture_read_from_the_cache_is_linked_under_its_second_name() {
+    let (c, dir) = cache("read");
+    c.put_at(c.generation(), key("real"), picture(12));
+    let before = std::fs::read(file(&dir, key("real"))).unwrap();
+    let c = Arc::new(PreviewCache::with_disk(1 << 26, &dir, 1 << 30));
+    let img = c.get(key("real")).unwrap();
+    c.put_latest(c.generation(), key("kept"), key("real"), img, true);
+    assert_eq!(std::fs::read(file(&dir, key("kept"))).unwrap(), before);
+    assert!(one_file(&file(&dir, key("kept")), &file(&dir, key("real"))));
+    let _ = std::fs::remove_dir_all(&dir);
+}
