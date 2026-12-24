@@ -10,6 +10,10 @@
 //!   to the last, every sample below 2^14. IFD0 has no `StripOffsets`: the data ends the file.
 //! - DSC-F828: 3288 columns from column 5, a four-colour R E / G B mosaic (E = emerald) counted from that column; the
 //!   five columns on the left are masked (the black level). DSC-V3: 3109 columns from column 59, RGGB from there.
+//!   The active area is those image columns; the masked ones and any right of the image are outside it.
+//! - As-shot white balance: none is read from the file (whether and where an SRF records it is not established). Like
+//!   ERF and MEF it is estimated from the embedded preview, else grey world ([`crate::wb_estimate`]), so the header
+//!   probe decrypts the samples too. The estimate has not been checked on a real SRF.
 //!
 //! Our pipeline is three-colour, so the F828's emerald sites are read as green after scaling them to the green sites'
 //! mean: tones and detail are right, colour is approximate (no four-colour matrix).
@@ -59,23 +63,29 @@ pub(crate) fn decode(bytes: &[u8], tiff: &Tiff, mode: Mode) -> Result<RawImage> 
     let len = n.checked_mul(2).ok_or(RawError::Limit("image too large"))?;
     let start = bytes.len().checked_sub(len).ok_or_else(|| RawError::Corrupt("SRF: file shorter than its sensor data".into()))?;
     let key = data_key(bytes).ok_or_else(|| RawError::Corrupt("SRF: key block outside the file".into()))?;
-    let (data, black) = match mode {
-        Mode::Header => (Vec::new(), 0.0),
-        Mode::Full => {
-            let mut src = bytes.get(start..).unwrap_or_default().to_vec();
-            apply_keystream_with(&mut src, seed_from_key(key));
-            let mut data: Vec<u16> = src.as_chunks::<2>().0.iter().map(|b| u16::from_be_bytes(*b)).collect();
-            if data.iter().any(|v| v >> 14 != 0) {
-                return Err(RawError::Corrupt("SRF: sample above 14 bits (wrong key or layout)".into()));
-            }
-            let black = masked_black(&data, w, left);
-            if four {
-                equalize_emerald(&mut data, w, h, left, iw, black);
-            }
-            (data, black)
-        }
-    };
-    let crop = Rect::new(left, 0, iw, h);
+    // decrypted for the header probe too: the black level and the white balance are measured from the samples
+    let mut src = bytes.get(start..).unwrap_or_default().to_vec();
+    apply_keystream_with(&mut src, seed_from_key(key));
+    let mut data: Vec<u16> = src.as_chunks::<2>().0.iter().map(|b| u16::from_be_bytes(*b)).collect();
+    drop(src);
+    if data.iter().any(|v| v >> 14 != 0) {
+        return Err(RawError::Corrupt("SRF: sample above 14 bits (wrong key or layout)".into()));
+    }
+    let level = masked_black(&data, w, left);
+    if four {
+        equalize_emerald(&mut data, w, h, left, iw, level);
+    }
+    // the image columns of the full data; `crop` below is relative to this area
+    let area = Rect::new(left, 0, iw, h);
+    // dcraw's layouts count columns from the image's first; the CFA here is anchored at sensor column 0
+    let cfa = Cfa::bayer_static(if left % 2 == 1 { "GRBG" } else { "RGGB" });
+    let black = BlackLevel::uniform(level);
+    let wb =
+        crate::wb_estimate::as_shot(bytes, &crate::wb_estimate::Frame { data: &data, width: w, crop: area, cfa: &cfa, black: &black, white: WHITE });
+    if mode == Mode::Header {
+        data = Vec::new();
+    }
+    let crop = Rect::new(0, 0, iw, h);
     let mut metadata = lcc_meta::from_tiff(tiff);
     metadata.width = Some(crop.width as u32);
     metadata.height = Some(crop.height as u32);
@@ -85,16 +95,15 @@ pub(crate) fn decode(bytes: &[u8], tiff: &Tiff, mode: Mode) -> Result<RawImage> 
         height: h,
         cpp: 1,
         data: RawData::U16(data),
-        // dcraw's layouts count columns from the crop; the CFA here is anchored at sensor column 0
-        cfa: Some(Cfa::bayer_static(if left % 2 == 1 { "GRBG" } else { "RGGB" })),
+        cfa: Some(cfa),
         bits: 14,
-        black: BlackLevel::uniform(black),
+        black,
         white: vec![WHITE],
-        active_area: Rect::new(0, 0, w, h),
+        active_area: area,
         crop,
         orientation: Orientation::from_exif(ifd0.u16(t::ORIENTATION).unwrap_or(1)),
         color: ColorData::default(),
-        wb_multipliers: None,
+        wb_multipliers: wb,
         linearized: false,
         opcodes: OpcodeLists::default(),
         metadata,
@@ -200,5 +209,159 @@ mod tests {
         equalize_emerald(&mut d, w, h, left, iw, 100.0);
         assert_eq!(d[1], 600);
         assert_eq!(masked_black(&d, w, 0), 0.0);
+    }
+
+    /// The raw.pixls.us layouts, written out here so that a changed table or offset in the decoder fails.
+    const F828: (&str, usize, usize) = ("DSC-F828", 5, 3288);
+    const V3: (&str, usize, usize) = ("DSC-V3", 59, 3109);
+
+    /// A synthetic SRF: IFD0 with the size and model, the two key blocks where the bodies keep them, and the
+    /// encrypted big-endian sensor words at the end of the file.
+    fn synthetic(model: &str, w: usize, h: usize, sample: impl Fn(usize, usize) -> u16) -> Vec<u8> {
+        let (file_key, data_key_value, index) = (0x1234_5678u32, 0x9abc_def0u32, 7u8);
+        let mut file = b"II*\x00\x08\x00\x00\x00".to_vec();
+        file.extend(3u16.to_le_bytes());
+        for (tag, kind, count, value) in [(0x100u16, 4u16, 1u32, w as u32), (0x101, 4, 1, h as u32), (0x110, 2, 9, 50)] {
+            file.extend(tag.to_le_bytes());
+            file.extend(kind.to_le_bytes());
+            file.extend(count.to_le_bytes());
+            file.extend(value.to_le_bytes());
+        }
+        file.extend([0; 4]);
+        assert_eq!(file.len(), 50);
+        file.extend(model.bytes().chain(std::iter::repeat(0)).take(9));
+        file.resize(202_000, 0);
+        file[200_896] = index;
+        let at = 200_896 + 4 * usize::from(index);
+        file[at..at + 4].copy_from_slice(&file_key.to_be_bytes());
+        let mut head = [0u8; 40];
+        head[22..26].copy_from_slice(&data_key_value.to_le_bytes());
+        apply_keystream_with(&mut head, seed_from_key(file_key));
+        file[164_600..164_640].copy_from_slice(&head);
+        let mut data: Vec<u8> = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).flat_map(|(x, y)| sample(x, y).to_be_bytes()).collect();
+        apply_keystream_with(&mut data, seed_from_key(data_key_value));
+        file.extend(data);
+        file
+    }
+
+    fn run(file: &[u8], mode: Mode) -> Result<RawImage> {
+        decode(file, &Tiff::parse(file)?, mode)
+    }
+
+    fn samples(img: &RawImage) -> &[u16] {
+        let RawData::U16(d) = &img.data else { panic!("float data") };
+        d
+    }
+
+    /// The four sites of a 2 x 2 cell counted from the image's first column: (0, 0), (1, 0), (0, 1), (1, 1); the
+    /// masked columns left of it read `masked`.
+    fn cells(left: usize, masked: u16, cell: [u16; 4]) -> impl Fn(usize, usize) -> u16 {
+        move |x, y| if x < left { masked } else { cell[(y % 2) * 2 + (x - left) % 2] }
+    }
+
+    #[test]
+    fn v3_decodes_the_sensor_words_as_stored() {
+        let (model, left, iw) = V3;
+        let (w, h) = (left + iw + 4, 8);
+        // the median of the masked columns, not their mean or first value
+        let sample = |x: usize, y: usize| {
+            if x < left { [90, 120, 120, 120, 9000][x % 5] } else { (x + 7 * y) as u16 }
+        };
+        let img = run(&synthetic(model, w, h, sample), Mode::Full).unwrap();
+        assert_eq!((img.width, img.height, img.cpp, img.bits), (w, h, 1, 14));
+        assert_eq!(img.cfa.as_ref().map(|c| c.name()).as_deref(), Some("GRBG"), "RGGB from column 59");
+        assert_eq!((img.black.mean(), img.white_at(0)), (120.0, 16368.0));
+        // the masked columns and the four right of the image are outside the active area; the crop is relative to it
+        assert_eq!((img.active_area, img.crop), (Rect::new(59, 0, 3109, 8), Rect::new(0, 0, 3109, 8)));
+        assert_eq!(img.normalized().unwrap().cfa.map(|c| c.name()).as_deref(), Some("RGGB"));
+        assert_eq!((img.metadata.width, img.metadata.height), (Some(3109), Some(8)));
+        let d = samples(&img);
+        assert_eq!(d.len(), w * h);
+        for (x, y) in [(0, 0), (58, 3), (59, 0), (60, 0), (59, 1), (w - 1, h - 1)] {
+            assert_eq!(d[y * w + x], sample(x, y), "({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn f828_scales_only_the_emerald_sites() {
+        let (model, left, iw) = F828;
+        let (w, h) = (left + iw + 3, 8);
+        // R E / G B above a black of 100: E 400 is scaled to G's 800
+        let img = run(&synthetic(model, w, h, cells(left, 100, [1100, 500, 900, 700])), Mode::Full).unwrap();
+        assert_eq!(img.cfa.as_ref().map(|c| c.name()).as_deref(), Some("GRBG"));
+        assert_eq!((img.black.mean(), img.white_at(0)), (100.0, 16368.0));
+        assert_eq!((img.metadata.width, img.metadata.height), (Some(3288), Some(8)));
+        let d = samples(&img);
+        let cell = |x: usize, y: usize| d[y * w + x];
+        assert_eq!([cell(left, 0), cell(left + 1, 0), cell(left, 1), cell(left + 1, 1)], [1100, 900, 900, 700]);
+        assert_eq!(cell(left - 1, 0), 100, "masked columns keep their values");
+    }
+
+    /// No white balance is read from the file: it is estimated from the image area (here grey world, without a
+    /// preview), the same for the header probe as for the full decode, and it survives DNG export.
+    #[test]
+    fn white_balance_is_estimated_and_header_matches_full() {
+        for (model, left, iw) in [F828, V3] {
+            let (w, h) = (left + iw + 3, 8);
+            // above a black of 100: R 1000, G 800 (the F828's emerald 400 is scaled to it), B 500
+            let green = if model == F828.0 { 500 } else { 900 };
+            let file = synthetic(model, w, h, cells(left, 100, [1100, green, 900, 600]));
+            let (header, full) = (run(&file, Mode::Header).unwrap(), run(&file, Mode::Full).unwrap());
+            assert!(samples(&header).is_empty(), "{model}");
+            assert_eq!(header.info(), full.info(), "{model}");
+            let wb = full.wb_multipliers.expect("an estimate");
+            assert!((wb[0] - 0.8).abs() < 0.01 && wb[1] == 1.0 && (wb[2] - 1.6).abs() < 0.01, "{model}: {wb:?}");
+            let dng = crate::write_dng(&full, &Default::default()).unwrap();
+            let back = crate::decode(&dng).unwrap();
+            assert_eq!(back.active_area, full.active_area, "{model}");
+            assert_eq!(back.normalized().unwrap(), full.normalized().unwrap(), "{model}");
+            let neutral = back.color.as_shot_neutral.expect("AsShotNeutral");
+            assert!((neutral[0] - 1.25).abs() < 0.02 && (neutral[2] - 0.625).abs() < 0.01, "{model}: {neutral:?}");
+        }
+    }
+
+    /// The emerald gain is held to 0.25..=4, its result to the white level, and a frame without signal is left alone.
+    #[test]
+    fn emerald_gain_is_clamped() {
+        let (model, left, iw) = F828;
+        let (w, h) = (left + iw + 3, 8);
+        for (green, emerald, want) in [(1000u16, 10u16, 40u16), (100, 1000, 250), (1000, 500, 1000), (1000, 1, 1), (1, 500, 500)] {
+            let img = run(&synthetic(model, w, h, cells(left, 0, [2000, emerald, green, 700])), Mode::Full).unwrap();
+            assert_eq!(samples(&img)[left + 1], want, "green {green}, emerald {emerald}");
+        }
+        // one emerald site far above the rest stays at the white level
+        let base = cells(left, 0, [2000, 400, 1600, 700]);
+        let img = run(&synthetic(model, w, h, |x, y| if (x, y) == (left + 1, 0) { 16000 } else { base(x, y) }), Mode::Full).unwrap();
+        assert_eq!(samples(&img)[left + 1], 16368);
+    }
+
+    /// The guard against a wrong key or layout: 2^14 - 1 is a sample, 2^14 is not.
+    #[test]
+    fn a_sample_above_14_bits_is_refused() {
+        for (model, left, iw) in [F828, V3] {
+            let (w, h) = (left + iw + 3, 8);
+            let with = |v: u16| synthetic(model, w, h, |x, y| if (x, y) == (w - 1, h - 1) { v } else { 500 });
+            assert!(run(&with(16_383), Mode::Full).is_ok(), "{model}");
+            for v in [16_384, u16::MAX] {
+                let err = run(&with(v), Mode::Full).map(drop).unwrap_err().to_string();
+                assert!(err.contains("above 14 bits"), "{model} {v}: {err}");
+            }
+            // another data key leaves noise
+            let mut file = with(500);
+            file[164_622] ^= 1;
+            let err = run(&file, Mode::Full).map(drop).unwrap_err().to_string();
+            assert!(err.contains("above 14 bits"), "{model}: {err}");
+        }
+    }
+
+    /// Exactly the image's width and 8 rows decode; one less of either does not.
+    #[test]
+    fn the_sensor_must_hold_the_image() {
+        for (model, left, iw) in [F828, V3] {
+            let decodes = |w: usize, h: usize| run(&synthetic(model, w, h, |_, _| 500), Mode::Full);
+            assert!(decodes(left + iw, 8).is_ok(), "{model}");
+            assert!(decodes(left + iw - 1, 8).is_err(), "{model}: narrower than the image");
+            assert!(decodes(left + iw, 7).is_err(), "{model}: under 8 rows");
+        }
     }
 }

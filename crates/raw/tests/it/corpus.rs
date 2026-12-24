@@ -15,6 +15,18 @@ fn corpus_root() -> PathBuf {
     lcc_brand::env_os("CORPUS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"))
 }
 
+/// The sample `dir/name`; `None`, with a recorded skip, when it is absent, so that a test which checked nothing says so.
+fn sample(dir: &Path, name: &str) -> Option<Vec<u8>> {
+    match std::fs::read(dir.join(name)) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            lcc_testkit::skip!(Corpus, "{name} absent");
+            None
+        }
+        Err(e) => panic!("{name}: {e}"),
+    }
+}
+
 /// Variants known not to decode yet (see the crate docs): matched against the lower-case file name.
 const KNOWN_UNSUPPORTED: &[&str] = &[
     "cr3-",         // Unverified CRX coding variants; exact supported cases live in cr3_corpus.rs.
@@ -1116,7 +1128,7 @@ fn corpus_fujifilm_compressed_samples() {
         let path = format!("corpus/raw/{name}");
         let checksum = checksums.lines().filter_map(|s| s.split_once("  ")).find(|(_, p)| *p == path).unwrap().0;
         assert_eq!(checksum.len(), 64, "{name}: missing published SHA-256");
-        let Ok(bytes) = std::fs::read(dir.join(name)) else { continue };
+        let Some(bytes) = sample(&dir, name) else { continue };
         let actual_sha: String = Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(actual_sha, checksum, "{name}: corpus file differs from its pinned identity");
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -1138,7 +1150,7 @@ fn verify_sensor_arrays(cases: &[(&str, usize, usize, u64, u64)]) -> usize {
     let dir = corpus_root().join("raw");
     let mut seen = 0;
     for &(name, width, height, sum, weighted) in cases {
-        let Ok(bytes) = std::fs::read(dir.join(name)) else { continue };
+        let Some(bytes) = sample(&dir, name) else { continue };
         let img = decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!((img.width, img.height), (width, height), "{name}");
         let lcc_raw::RawData::U16(data) = img.data else { panic!("{name}: float data") };
@@ -1574,6 +1586,9 @@ fn fuji_embedded_lens_tables_follow_the_validated_models() {
         }
     }
     files.sort();
+    if files.is_empty() {
+        lcc_testkit::skip!(Corpus, "no Fuji RAF samples");
+    }
     // Bodies whose tables did not match the camera JPEG (or have no usable geometry sample): never corrected.
     let unvalidated = ["FinePix F550EXR", "FinePix S1", "FinePix SL1000", "X10", "XF1", "XQ1"];
     let (mut warped, mut vignetted, mut checked) = (0, 0, 0);
@@ -1807,7 +1822,7 @@ fn corpus_canon_crw() {
         seen += 1;
     }
     for (name, why) in [("crw-canon-g1.crw", "CMYG")] {
-        let Ok(bytes) = std::fs::read(dir.join(name)) else { continue };
+        let Some(bytes) = sample(&dir, name) else { continue };
         assert_eq!(probe(&bytes), Some(RawFormat::Crw), "{name}");
         assert!(matches!(decode(&bytes), Err(RawError::Unsupported(w)) if w.contains(why)), "{name}");
         assert!(embedded_preview(&bytes).is_some(), "{name}: the preview stays available");
