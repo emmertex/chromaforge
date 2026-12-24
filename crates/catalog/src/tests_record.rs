@@ -490,6 +490,11 @@ fn the_hash_of_a_fixed_record_is_pinned() {
     p.meta.iso = Some(100); // kept: not in the value
     p.history = vec![step("Exposure +1", 1.0)];
     p.versions = vec![version("Lightroom", 1.0, false), version("auto", 2.0, true)];
+    // (a constant too, not the process that new photos get, which moves on without a stored record changing)
+    let process = lcc_develop::ProcessVersion(16);
+    Arc::make_mut(&mut p.develop).process = process;
+    p.history.iter_mut().for_each(|h| Arc::make_mut(&mut h.settings).process = process);
+    p.versions.iter_mut().for_each(|v| Arc::make_mut(&mut v.settings).process = process);
     assert_eq!(fp(&p).unwrap(), 0xa0da_1788_7673_a979, "{:#018x}", fp(&p).unwrap());
 }
 
