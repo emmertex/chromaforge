@@ -860,7 +860,7 @@ fn tied_inside(dir: &Path, folder: &str, wanted: impl Fn(&str) -> bool) -> Resul
 /// Put back what a probe ([`probe_rename`]) that was stopped between its two renames left under its probe name, in the
 /// folders a restore probes in. A failure refuses the restore: a file it needs would be taken for missing.
 fn recover_probes(dir: &Path) -> Result<(), RestoreError> {
-    for folder in ["", crate::library_files::IMMICH_DIR, "Immich/publish", "Immich/link", crate::library_files::GENFILL_DIR] {
+    for folder in probed_folders() {
         let at = if folder.is_empty() { dir.to_path_buf() } else { dir.join(folder) };
         if !folder.is_empty() && !fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
             continue;
@@ -880,6 +880,18 @@ fn recover_probes(dir: &Path) -> Result<(), RestoreError> {
 }
 
 const PROBE_SUFFIX: &str = ".probe.tmp";
+
+/// The folders a restore renames something in to probe it (`""` is the library's own): those of the kept and tied
+/// names that have a folder in them, read from the tables, and those whose entries are tied one by one.
+fn probed_folders() -> BTreeSet<&'static str> {
+    let parent = |name: &'static str| name.rsplit_once('/').map(|(folder, _)| folder);
+    let kept = LIBRARY_FILES.iter().filter(|f| f.fate == crate::library_files::Fate::Kept).filter_map(|f| parent(f.name));
+    let tied = CATALOG_TIED.iter().filter_map(|(name, tie)| match tie {
+        Tie::Whole => parent(name),
+        Tie::Each(_) => Some(*name),
+    });
+    ["", crate::library_files::GENFILL_DIR].into_iter().chain(kept).chain(tied).collect()
+}
 
 /// Each folder above `path` that is there is a real folder of the library, not a link to somewhere else (a rename through a link
 /// would move files in and out of whatever it names).
@@ -1561,6 +1573,11 @@ fn check_listed(backup: &Path, manifest: &Manifest, contents: &Contents, notes: 
             continue;
         }
         if !remade(&f.name) {
+            // (a copy tool drops an empty folder: one listed with no files holds nothing to lose, and the library's own
+            // folder is left as it is)
+            if f.files == Some(0) && !exists(&backup.join(&f.name)).map_err(|e| io_refused(&format!("{} can't be read", f.name), &e))? {
+                continue;
+            }
             return Err(missing(&f.name));
         }
         // (one that is there under the wrong shape is already said)

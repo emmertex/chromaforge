@@ -941,11 +941,14 @@ fn a_probe_of_a_rename_puts_the_name_back() {
     let store = read(&w.lib, "catalog.redb");
     std::fs::rename(w.lib.join("catalog.redb"), w.lib.join("catalog.redb.probe.tmp")).unwrap();
     write(&w.lib, "Immich/link/stranded.json.probe.tmp", b"stranded");
+    // the import index is probed where it is, in a folder of its own
+    std::fs::rename(w.lib.join("Interop/lightroom-index.json"), w.lib.join("Interop/lightroom-index.json.probe.tmp")).unwrap();
     // (one whose name is taken again is left alone)
     write(&w.lib, "people.json.probe.tmp", b"old");
     let p = plan(&w);
     assert_eq!(read(&w.lib, "catalog.redb"), store);
     assert_eq!(read(&w.lib, "Immich/link/stranded.json"), b"stranded");
+    assert_eq!(read(&w.lib, "Interop/lightroom-index.json"), b"index after the backup");
     assert_eq!(read(&w.lib, "people.json.probe.tmp"), b"old");
     assert_eq!(read(&w.lib, "people.json"), b"people after the backup");
     assert!(p.targets().iter().any(|t| t.path == "catalog.redb" && t.original));
@@ -1949,6 +1952,27 @@ fn a_backup_that_lost_a_listed_file_is_refused() {
     std::fs::remove_file(w.backup.join("ml-embeddings-a.bin")).unwrap();
     for notes in [restore::preview(&w.lib, &w.backup, None).unwrap().notes, plan(&w).report().notes.clone()] {
         assert!(notes.iter().any(|n| n.contains("ml-embeddings-a.bin")), "{notes:?}");
+    }
+}
+
+/// A copy tool that drops empty folders does not make a backup refused: a folder listed with no files holds nothing.
+/// The library's folder of that name stays as it is. One listed with a file is still refused when it is gone.
+#[test]
+fn an_empty_folder_a_copy_dropped_does_not_stop_the_restore() {
+    for files in [0u64, 1] {
+        let w = world("rs-dropped-empty");
+        std::fs::remove_dir_all(w.backup.join("Profiles")).unwrap();
+        let mut m = manifest::read(&w.backup).unwrap().unwrap();
+        m.files.iter_mut().find(|f| f.name == "Profiles").unwrap().files = Some(files);
+        manifest::write(&w.backup, &m).unwrap();
+        write(&w.lib, "Profiles/look.cube", b"look since");
+        if files > 0 {
+            refused(&w, "one file listed");
+            continue;
+        }
+        let applied = apply(plan(&w)).unwrap();
+        drop(applied);
+        assert_eq!(read(&w.lib, "Profiles/look.cube"), b"look since");
     }
 }
 
