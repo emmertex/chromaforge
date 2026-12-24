@@ -49,6 +49,18 @@ fn read_total_memory() -> Option<u64> {
     }
 }
 
+/// Physical memory other programs don't hold right now (bytes); `None` where it can't be told (macOS, the web).
+pub fn free_memory() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        windows::free_memory()
+    }
+    #[cfg(not(windows))]
+    {
+        available()
+    }
+}
+
 pub fn release_free_memory() -> usize {
     #[cfg(target_os = "macos")]
     {
@@ -263,6 +275,44 @@ mod windows {
         // SAFETY: as in `lower`: documented, thread-safe kernel32 functions on the calling thread's
         // pseudo handle with a documented priority constant; a failure leaves the priority as it was.
         unsafe { SetThreadPriority(GetCurrentThread(), LOWEST) != 0 }
+    }
+
+    /// `MEMORYSTATUSEX`.
+    #[repr(C)]
+    struct MemoryStatus {
+        length: u32,
+        load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
+    }
+
+    pub fn free_memory() -> Option<u64> {
+        let mut s = MemoryStatus {
+            length: std::mem::size_of::<MemoryStatus>() as u32,
+            load: 0,
+            total_phys: 0,
+            avail_phys: 0,
+            total_page_file: 0,
+            avail_page_file: 0,
+            total_virtual: 0,
+            avail_virtual: 0,
+            avail_extended_virtual: 0,
+        };
+        // SAFETY: `GlobalMemoryStatusEx` is a documented, thread-safe kernel32 function. `s` is a live
+        // `MEMORYSTATUSEX` of this frame with its length set, as the function requires; it only writes
+        // into it and keeps nothing.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut s) } != 0;
+        ok.then_some(s.avail_phys)
     }
 
     #[link(name = "kernel32")]

@@ -141,6 +141,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.beforeAfterSplitTopBottom", "Before/After Split Top/Bottom", Some("Alt+Shift+Y"), "View>Before/After"),
     ("view.showOriginal", "Show Before", Some("\\"), "View>Before/After"),
     ("view.zoomFit", "Zoom to Fit", Some("Cmd+0"), "View>Zoom"),
+    // every surveyed photo whole again (the Fit All button)
+    ("view.zoomFitAll", "Fit All", None, ""),
     ("view.zoom100", "Zoom 100%", Some("Cmd+Alt+0"), "View>Zoom"),
     ("view.zoomToggle", "Toggle Zoom", Some("Z"), "View>Zoom"),
     // the ratio a click (and Z / Space) zooms to
@@ -1002,6 +1004,12 @@ pub(crate) fn contact_sheet_command(app: &mut LccApp, p: &Value) -> Result<Value
 
 /// Handle UI commands; `None` means "not a UI command — send it to the engine".
 pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    // in Survey the zoom commands are the active photo's own, not the loupe's
+    if app.ui.view == ViewMode::Survey
+        && let Some(r) = crate::panels::survey_zoom::command(app, id)
+    {
+        return Some(r);
+    }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id == "ui.dock.reset", p));
     }
@@ -1773,6 +1781,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             app.crop_hold = None;
             Ok(Value::Null)
         }
+        // (Survey's alone, handled above: nothing to fit elsewhere)
+        "view.zoomFitAll" => Ok(Value::Null),
         "view.zoom100" => {
             // the zoom control's 100 % button; the level its list remembers is left alone
             app.ui.zoom = app.ui.choose_zoom_level(crate::state::HUNDRED_LEVEL).unwrap_or(Zoom::Percent(100.0));

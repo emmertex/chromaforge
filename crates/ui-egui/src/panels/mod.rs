@@ -44,6 +44,8 @@ pub mod library_problem;
 pub mod manager_table;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod marketplace;
+pub(crate) mod survey_ahead;
+pub mod survey_zoom;
 
 pub mod look_rows;
 pub mod mask_effects;
