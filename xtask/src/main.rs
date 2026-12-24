@@ -23,6 +23,7 @@ mod quarantine;
 mod rename;
 mod skip_gate;
 mod stats;
+mod threads;
 mod toasts;
 mod update_key;
 mod upstream;
@@ -78,6 +79,10 @@ commands:
   onnxruntime fetch --dest DIR [--platform P]
                   ONNX Runtime and its WebGPU plug-in for a desktop package: Microsoft's PyPI builds, pinned
                   by sha256, unpacked with their licences into DIR (docs/onnxruntime.md)
+  threads [--check | --list]
+                  every thread started in crates/ and apps/ outside test code is listed in
+                  crates/engine/threads.json, sorted row / caller / scoped / infra (infra and caller say
+                  why); --list prints each start with the key its entry uses (docs/background-tasks.md)
   toasts [--check | --list]
                   every place the app raises an on-screen message is on the list in
                   crates/ui-egui/toasts.json, every entry still has its place, and no text that came from an
@@ -133,17 +138,17 @@ commands:
                   --fast (the PR gate) skips the test runs, which run in full before a release (docs/ci.md);
                   --hardware also runs the GPU tests on every backend with a hardware adapter; --summary-md prints
                   the Markdown summary.
-                  --quick: only what the changes since the merge base with origin/main (or REF) can
+                  --quick: only what the changes since the merge base with origin/staging (or REF) can
                   break: clippy, the changed packages' tests, and heif / parity / wasm / stamp when they apply
                   (stamp's fmt always, its clippy only when sdk/stamp or a root config file it reads changed).
                   One ci runs at a time per machine; others wait (<PREFIX>_CI_SLOTS=N for N at once,
                   <PREFIX>_CI_LOCK=off to skip the lock)
   affected-tests [--base REF]
-                  the tests of the packages changed since the merge base with origin/main (or REF) and
+                  the tests of the packages changed since the merge base with origin/staging (or REF) and
                   of every workspace package depending on them (all packages when a workspace-wide
                   file changed); the PR gate's test step (docs/ci.md)
   affected-clippy [--base REF]
-                  clippy -D warnings on the packages changed since the merge base with origin/main (or REF)
+                  clippy -D warnings on the packages changed since the merge base with origin/staging (or REF)
                   and their dependents (all when a workspace-wide file changed; none for a docs-only
                   change); the macOS / Windows PR jobs (docs/ci.md)
   corpus [--download]
@@ -179,6 +184,7 @@ fn main() -> ExitCode {
         Some("docs") => docs::run(&root(), rest.contains(&"--check")),
         Some("notes") => notes::run(&root(), &rest),
         Some("i18n") => i18n::run(&root(), &rest),
+        Some("threads") => threads::run(&root(), &rest),
         Some("toasts") => toasts::run(&root(), &rest),
         Some("windows") => windows::run(&root(), &rest),
         Some("deny") => cmd_deny(),
@@ -810,7 +816,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
             "clippy" | "test" | "wasm" => p.rust(),
             "heif" => p.heif,
             "parity" => p.parity,
-            "toasts" => p.toasts,
+            "toasts" | "threads" => p.toasts,
             _ => true,
         },
     };
@@ -830,6 +836,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         ("i18n", Box::new(|| i18n::check(&root))),
         ("windows", Box::new(|| windows::check(&root))),
         ("toasts", Box::new(|| toasts::check(&root))),
+        ("threads", Box::new(|| threads::check(&root))),
         (
             "clippy",
             Box::new(|| {

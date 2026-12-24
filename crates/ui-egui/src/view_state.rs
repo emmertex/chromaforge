@@ -15,7 +15,7 @@ pub struct ViewState {
     in_viewer: bool,
     memory: VecDeque<(PhotoId, Zoom, (f32, f32))>,
 
-    painted: Vec<Rect>,
+    pub(crate) painted: Vec<Rect>,
     active: Vec<Rect>,
     grabbed: bool,
 }

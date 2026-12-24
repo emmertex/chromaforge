@@ -798,29 +798,7 @@ impl RecentCatalogs {
 
 // ---- backup, integrity, optimise
 
-/// When to back up (checked on exit, as Lightroom does).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum BackupSchedule {
-    Never,
-    EveryExit,
-    Daily,
-    #[default]
-    Weekly,
-    Monthly,
-}
-
-impl BackupSchedule {
-    fn interval_secs(self) -> Option<i64> {
-        match self {
-            BackupSchedule::Never => None,
-            BackupSchedule::EveryExit => Some(0),
-            BackupSchedule::Daily => Some(86_400),
-            BackupSchedule::Weekly => Some(7 * 86_400),
-            BackupSchedule::Monthly => Some(30 * 86_400),
-        }
-    }
-}
+pub use crate::backup_schedule::BackupSchedule;
 
 /// `catalog-settings.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

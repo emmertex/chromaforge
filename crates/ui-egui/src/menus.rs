@@ -256,15 +256,15 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.colorMixer", "Color Mixer Layout", None, ""),
     ("panel.collapseRight", "Show/Hide Right Panel", None, "Window>Panels"),
     // {solo?}: true opens just that section (⌥-click on its header); otherwise opens or closes it
-    // Lightroom Classic's ⌘1–⌘9, top to bottom (the fork's Tone Curve, Color Mixer, Color Grading and Transform are
-    // in `menus_fork`; Color, split into those, stays a command for older scripts). Window ▸ Edit Panels lists them in
-    // Develop, in the panels' order (`menubar::expanded`)
-    ("section.light", "Basic", Some("Cmd+1"), ""),
+    // The Edit sections by name (more in `menus_fork`; Color, split into several, stays for older scripts). They have no
+    // key of their own: ⌘1–⌘9 go by position (`view.section1`…). Window ▸ Edit Panels lists them in Develop, in the
+    // panels' order (`menubar::expanded`)
+    ("section.light", "Basic", None, ""),
     ("section.color", "Color", None, ""),
-    ("section.effects", "Effects", Some("Cmd+8"), ""),
-    ("section.detail", "Detail", Some("Cmd+5"), ""),
-    ("section.optics", "Lens Corrections", Some("Cmd+6"), ""),
-    ("section.calibration", "Calibration", Some("Cmd+9"), ""),
+    ("section.effects", "Effects", None, ""),
+    ("section.detail", "Detail", None, ""),
+    ("section.optics", "Lens Corrections", None, ""),
+    ("section.calibration", "Calibration", None, ""),
     ("section.retouch", "Retouch", None, ""),
     // {on?}; no params toggles. Opening one Edit section closes the others.
     ("view.soloSections", "Solo Mode", None, "Window>Edit Panels"),
@@ -479,7 +479,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("catalog.chooser", "Choose Catalog…", None, ""),
     ("catalog.welcome", "Welcome…", None, ""),
     ("catalog.promptAtStartup", "Ask Which Catalog to Open at Launch", None, ""),
-    ("dialog.catalogSettings", "Catalog Settings…", None, "Edit"),
+    ("dialog.catalogSettings", "Catalog Settings…", Some("Cmd+Alt+,"), "Edit"),
+    // the backup schedule new catalogs start with (Settings ▸ General ▸ Catalog ▸ New catalogs)
+    ("catalog.defaults", "New Catalog Defaults", None, ""),
     ("dialog.exportCatalog", "Export as Catalog…", None, "File>Catalog"),
     // the desktop's restore from a backup of the catalog (the web build has its own: `file.restoreLibrary`)
     ("dialog.restoreCatalog", "Restore Catalog from Backup…", None, "File>Catalog"),

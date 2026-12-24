@@ -34,6 +34,7 @@ sidebar:
 - **At launch**: open the last catalog, or **Ask me** (lists recent catalogs with when each was last opened, and a click on one opens it; the **X** on a row, shown on the
   highlighted row and the one under the pointer, or on every row on a touch screen, removes it from the list and leaves the catalog where it is;
   holding Alt/Option as the window appears asks once).
+- **New catalogs ▸ Back up catalog**: the backup schedule a catalog starts with (never, every time the app exits, once a day, once a week, once a month; once a week unless you change it). It applies to catalogs made from now on, including the new one a Lightroom or Capture One import can make; a catalog that already exists keeps its own schedule. Change one catalog's schedule in **Edit ▸ Catalog Settings…**.
 - **When importing a Lightroom or Capture One catalog**: ask where it goes, or always merge into the open catalog.
 
 ### Startup and updates

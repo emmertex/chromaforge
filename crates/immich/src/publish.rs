@@ -21,7 +21,11 @@
 //! arrived, so a retry never stores a duplicate. A run cut short resumes where it stopped: photos
 //! already sent are published, and the rest are found by checksum on the next run.
 //!
-//! Remote ids: `r:<render id>` and/or `o:<original id>`, joined by `+`.
+//! Remote ids: `r:<render id>` and/or `o:<original id>`, joined by `+`, plus `u:r` when the app
+//! uploaded that render itself ([`OWN_RENDER`]): only such a render is ever trashed. Immich 3.0
+//! stopped returning an asset's `deviceId`, so the server can no longer say who uploaded it;
+//! the remote id remembers. Ids without the mark (published before it, imported from
+//! Lightroom, or a render that matched an asset already on the server) are never trashed.
 //!
 //! Sources: own design; Immich's public API documentation (plan/immich.md → Publish).
 
@@ -75,6 +79,13 @@ pub struct PhotoInfo {
     pub xmp: Option<Vec<u8>>,
 }
 
+/// An asset a publish put in the album, and whether the app uploaded it (rather than finding it
+/// on the server by checksum).
+struct Sent {
+    id: String,
+    uploaded: bool,
+}
+
 pub struct ImmichPublish {
     client: Client,
     settings: PublishSettings,
@@ -119,6 +130,15 @@ fn clip(s: &str, max: usize) -> String {
     s.chars().take(max).collect()
 }
 
+/// The part of a remote id that says the app uploaded its render (not a checksum match, not an
+/// imported link). Older builds skip it, as they skip any part they don't know.
+pub const OWN_RENDER: &str = "u:r";
+
+/// Whether the app uploaded the render of remote id `id` itself ([`OWN_RENDER`]).
+pub fn render_is_own(id: &str) -> bool {
+    id.split('+').any(|part| part == OWN_RENDER)
+}
+
 /// `(render, original)` ids of a remote id.
 pub fn parse_remote(id: &str) -> (Option<&str>, Option<&str>) {
     let (mut r, mut o) = (None, None);
@@ -132,13 +152,17 @@ pub fn parse_remote(id: &str) -> (Option<&str>, Option<&str>) {
     (r, o)
 }
 
-fn remote_id(render: Option<&str>, original: Option<&str>) -> String {
+/// The remote id of a publish; `own`: the app uploaded the render itself.
+fn remote_id(render: Option<&str>, original: Option<&str>, own: bool) -> String {
     let mut v = Vec::new();
     if let Some(r) = render {
         v.push(format!("r:{r}"));
     }
     if let Some(o) = original {
         v.push(format!("o:{o}"));
+    }
+    if render.is_some() && own {
+        v.push(OWN_RENDER.to_string());
     }
     v.join("+")
 }
@@ -242,12 +266,6 @@ impl ImmichPublish {
         }
     }
 
-    /// Whether the app uploaded `id` (as its own device): only those renders may be trashed; a
-    /// render that matched a pre-existing asset by checksum is the user's and is left alone.
-    fn is_ours(&self, id: &str) -> bool {
-        self.client.asset(id).is_ok_and(|a| a.device_id.as_deref() == Some(self.device_id.as_str()))
-    }
-
     fn send(
         &self,
         data: UploadData<'_>,
@@ -256,7 +274,7 @@ impl ImmichPublish {
         device_asset_id: &str,
         info: &PhotoInfo,
         sidecar: Option<&[u8]>,
-    ) -> Result<String, PublishError> {
+    ) -> Result<Sent, PublishError> {
         let mut attempt = 0;
         loop {
             match self.try_send(data, &sha1, name, device_asset_id, info, sidecar) {
@@ -272,7 +290,8 @@ impl ImmichPublish {
     }
 
     /// One attempt: the checksum check first, so an upload that reached the server before the
-    /// connection dropped is found instead of sent again.
+    /// connection dropped is found instead of sent again. (That one counts as not uploaded: the
+    /// match can't tell the app's earlier attempt from an asset the user already had.)
     fn try_send(
         &self,
         data: UploadData<'_>,
@@ -281,7 +300,7 @@ impl ImmichPublish {
         device_asset_id: &str,
         info: &PhotoInfo,
         sidecar: Option<&[u8]>,
-    ) -> Result<String, ImmichError> {
+    ) -> Result<Sent, ImmichError> {
         let r = self.client.upload_check(&[UploadCheck { id: "x".into(), checksum: sha1.into() }])?;
         if let Some(id) = r.into_iter().find(|x| x.action == "reject").and_then(|x| x.asset_id) {
             // the server keeps one asset per checksum (trash included), so the match is reused;
@@ -290,7 +309,7 @@ impl ImmichPublish {
             if a.is_trashed {
                 self.client.restore_assets(std::slice::from_ref(&a.id))?;
             }
-            return Ok(a.id);
+            return Ok(Sent { id: a.id, uploaded: false });
         }
         let up = NewAsset {
             data,
@@ -302,7 +321,7 @@ impl ImmichPublish {
             favorite: info.favorite,
             sidecar,
         };
-        self.client.upload(&up).map(|(id, _)| id)
+        self.client.upload(&up).map(|(id, duplicate)| Sent { id, uploaded: !duplicate })
     }
 }
 
@@ -326,13 +345,19 @@ impl PublishService for ImmichPublish {
         } else {
             None
         };
+        // the app's own render: uploaded now, or the same asset as the previous publish's own render
+        // (an unchanged re-publish finds it by checksum)
+        let own = render
+            .as_ref()
+            .is_some_and(|r| r.uploaded || up.previous.is_some_and(|prev| render_is_own(prev) && parse_remote(prev).0 == Some(r.id.as_str())));
+        let render = render.map(|r| r.id);
         let original = if mode != SendMode::Rendered {
             match (&info.linked, &info.original) {
                 (Some(id), _) => Some(id.clone()),
                 (None, Some(path)) => {
                     let sha = lcc_hash::sha1_file(path).map_err(|e| PublishError::Io(format!("{}: {e}", path.display())))?.to_base64();
                     let name = if info.original_name.is_empty() { up.file_name.to_string() } else { info.original_name.clone() };
-                    Some(self.send(UploadData::File(path), sha, &name, &format!("{}-original", up.photo.0), &info, info.xmp.as_deref())?)
+                    Some(self.send(UploadData::File(path), sha, &name, &format!("{}-original", up.photo.0), &info, info.xmp.as_deref())?.id)
                 }
                 (None, None) => return Err(PublishError::Io("the original file is not available".into())),
             }
@@ -352,10 +377,11 @@ impl PublishService for ImmichPublish {
         // re-publish: the old render leaves the album and goes to the trash
         if let Some(prev) = up.previous {
             let (pr, po) = parse_remote(prev);
+            let prev_own = render_is_own(prev);
             let mut out_of_album = Vec::new();
             if let Some(pr) = pr.filter(|x| Some(*x) != render.as_deref() && Some(*x) != original.as_deref()) {
                 out_of_album.push(pr.to_string());
-                if !self.is_ours(pr) {
+                if !prev_own {
                     log::info!("Immich: the old render {pr} was not uploaded by the app; not trashed");
                 } else if self.in_other_albums(pr, &album) {
                     log::info!("Immich: the old render {pr} is in another album; not trashed");
@@ -370,7 +396,7 @@ impl PublishService for ImmichPublish {
                 self.client.album_remove(&album, &out_of_album).map_err(err)?;
             }
         }
-        Ok(Published::new(remote_id(render.as_deref(), original.as_deref())))
+        Ok(Published::new(remote_id(render.as_deref(), original.as_deref(), own)))
     }
 
     fn comments(&mut self, remote_id: &str) -> Result<Vec<Comment>, PublishError> {
@@ -409,7 +435,7 @@ impl PublishService for ImmichPublish {
         }
         if self.settings.delete_removed
             && let Some(r) = r
-            && self.is_ours(r)
+            && render_is_own(id)
             && !self.in_other_albums(r, &album)
         {
             // only renders: an original may be the one in the user's own library

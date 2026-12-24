@@ -633,8 +633,16 @@ pub const MAP_RIGHT: &[PanelId] =
     &[PanelId::MapStyle, PanelId::MapMetadata, PanelId::MapLocations, PanelId::MapTrack, PanelId::MapGeocode, PanelId::MapResults];
 pub const LIBRARY_RIGHT: &[PanelId] = &[PanelId::QuickDevelop, PanelId::Keywording, PanelId::KeywordList, PanelId::Metadata];
 
-pub const DEVELOP_LEFT: &[PanelId] =
-    &[PanelId::Navigator, PanelId::Presets, PanelId::Versions, PanelId::History, PanelId::Collections, PanelId::Sources];
+pub const DEVELOP_LEFT: &[PanelId] = &[
+    PanelId::Navigator,
+    PanelId::Catalog,
+    PanelId::Folders,
+    PanelId::Presets,
+    PanelId::Versions,
+    PanelId::History,
+    PanelId::Collections,
+    PanelId::Sources,
+];
 pub const DEVELOP_RIGHT: &[PanelId] = &[PanelId::Edit, PanelId::Crop, PanelId::Remove, PanelId::RedEye, PanelId::Masking];
 /// The panels of Develop's Edit stack, one per Edit section, in their default order (`panels::edit::SECTIONS`).
 /// The user's order, hidden ones and folds live with the other panels' (`panel.order`, `panel.show`, `panel:<key>`).
@@ -937,6 +945,54 @@ pub fn run_section(app: &mut LccApp, id: &str, solo: bool) {
         app.ui.show_section(id);
     } else {
         app.ui.toggle_section(id);
+    }
+}
+
+/// The sections ⌘1–⌘9 count, top to bottom: the panels of the module's right column that are drawn now, in the user's
+/// order (in Develop, the Edit stack's). HSL Curves keeps its place on a black-and-white photo, where it isn't drawn, so
+/// that the keys after it stay put from one photo to the next.
+pub fn numbered_sections(app: &LccApp) -> Vec<PanelId> {
+    let develop = app.ui.module == ModuleId::Develop;
+    let declared = if develop { DEVELOP_EDIT } else { get(app.ui.module).right_panels() };
+    crate::panels::classic::ordered(app, declared)
+        .into_iter()
+        .filter(|p| if develop { crate::panels::edit::section_numbered(app, *p) } else { panel_applies(app, *p) })
+        .collect()
+}
+
+/// `view.section<n>` (⌘1–⌘9): folds or unfolds the `n`th of [`numbered_sections`]. If it wasn't on screen (the column
+/// hidden, or another tool or panel in it), it comes on screen open. A position with no section does nothing.
+pub fn run_section_at(app: &mut LccApp, n: usize) {
+    let Some(p) = n.checked_sub(1).and_then(|i| numbered_sections(app).get(i).copied()) else { return };
+    let column = edge_visible(app, Edge::Right);
+    if app.ui.module == ModuleId::Develop {
+        if app.session.active().is_none() {
+            return;
+        }
+        if !crate::panels::edit::section_applies(app, p) {
+            // said in the status line, as a refused command is: a key's own error would be dropped
+            app.ui.status = crate::i18n::tr("HSL Curves isn’t available for a black-and-white photo").to_string();
+            app.ui.status_refusal = (app.ui.status.clone(), app.ui.status_refusal.1.wrapping_add(1));
+            return;
+        }
+        let on_screen = column && app.ui.right == RightPanel::Edit;
+        if show_edit_for_section(app) {
+            let key = p.key();
+            let open = !on_screen || !app.ui.section_open(&key);
+            app.ui.set_section_open(&key, open);
+        }
+        return;
+    }
+    // Library's column gives way to Keywords, Info, Versions and Activity
+    let replaced = app.ui.module == ModuleId::Library && app.ui.right != RightPanel::None;
+    if column && !replaced {
+        crate::panels::classic::toggle(app, p);
+    } else {
+        set_edge(app, Edge::Right, true);
+        if replaced {
+            app.ui.right = RightPanel::None;
+        }
+        crate::panels::classic::set_open(app, p, true);
     }
 }
 

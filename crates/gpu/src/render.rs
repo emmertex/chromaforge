@@ -1066,6 +1066,8 @@ pub fn render(
         cx.gpu.buffer(per_pixel * rows.min(h) * w)
     });
     let band_at = (crate::params::index("MASK_N"), crate::params::index("MASK_I0"));
+    // the colours between the finish kernel's three parts (WARP only, #2550)
+    let mid = gpu.split_finish().then(|| [cx.gpu.buffer(3 * n), cx.gpu.buffer(3 * n)]);
     for y0 in (0..h).step_by(rows).filter(|_| fault != Some(crate::Fault::DropWork)) {
         p[y0_at] = y0 as u32;
         if let (Some((planes, chroma)), Some(band), (Some(mn_at), Some(mi_at))) = (split, &band, band_at) {
@@ -1088,22 +1090,35 @@ pub fn render(
             Some(MaskAlpha::Split { .. }) => band.as_ref(),
             None => None,
         };
-        cx.run(
-            "main",
-            &p,
-            &[
-                Some(&lin),
-                Some(&prep.log_l),
-                Some(&prep.base),
-                prep.clarity.as_deref(),
-                tex_buf.as_deref(),
-                prep.dark.as_deref(),
-                mask_buf,
-                Some(&aux),
-                Some(&out),
-            ],
-            groups2(w, rows.min(h - y0), [16, 16]),
-        );
+        let mut bufs: [Option<&Buf>; 9] = [
+            Some(&lin),
+            Some(&prep.log_l),
+            Some(&prep.base),
+            prep.clarity.as_deref(),
+            tex_buf.as_deref(),
+            prep.dark.as_deref(),
+            mask_buf,
+            Some(&aux),
+            Some(&out),
+        ];
+        let groups = groups2(w, rows.min(h - y0), [16, 16]);
+        match &mid {
+            // WARP's three parts (#2550): each writes its colour to the out slot's buffer, the next reads it at the image's
+            Some([mid, mid2]) => {
+                let [.., to] = &mut bufs;
+                *to = Some(mid);
+                cx.run("finish_a", &p, &bufs, groups);
+                let [from, .., to] = &mut bufs;
+                *from = Some(mid);
+                *to = Some(mid2);
+                cx.run("finish_a2", &p, &bufs, groups);
+                let [from, .., to] = &mut bufs;
+                *from = Some(mid2);
+                *to = Some(&out);
+                cx.run("finish_b", &p, &bufs, groups);
+            }
+            None => cx.run("main", &p, &bufs, groups),
+        }
     }
     // (the plan's warnings: worked out once, for whichever way the render returns)
     let warnings = lcc_pipeline::plan_warnings(plan);

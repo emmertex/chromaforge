@@ -83,7 +83,10 @@ pub fn native_item_presentation<'a>(
     shortcut: Option<&'a str>,
 ) -> (String, Option<&'a str>) {
     let label = display_item_label(id, params, label);
-    let borrowed = matches!(id, "view.photoGrid" | "view.squareGrid") && shortcut != crate::shortcuts::shortcut_of(keymap, id);
+    // a Window row also shows the key of its section's position (`section_key_of`): that key runs `view.section<n>`,
+    // never the row's own click, so the menu must not take it
+    let hinted = matches!(id, "view.photoGrid" | "view.squareGrid" | "panel.show") || id.starts_with("section.");
+    let borrowed = hinted && shortcut != crate::shortcuts::shortcut_of(keymap, id);
     match shortcut.filter(|sc| borrowed && native_menu_delivers(sc)) {
         Some(sc) => (format!("{label} ({})", shortcut_text(sc, true)), None),
         None => (label.to_string(), shortcut),
@@ -512,6 +515,12 @@ fn live_label(app: &LccApp, id: &str, label: &str) -> String {
     }
 }
 
+/// The key that folds this section now: the one of its position among the numbered sections (`view.section<n>`).
+fn section_key_of(app: &LccApp, p: crate::module::PanelId) -> Option<&str> {
+    let n = crate::module::numbered_sections(app).iter().position(|q| *q == p)?.checked_add(1)?;
+    crate::shortcuts::shortcut_of(&app.ui.settings.keymap, &format!("view.section{n}"))
+}
+
 /// The parameterized submenus.
 pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
     // the state-driven choice submenus (`menu_choices`)
@@ -679,7 +688,8 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
             .map(|p| {
                 let id = format!("section.{}", p.key());
                 let open = app.ui.section_open(&p.key()) && !app.ui.hidden_panels.contains(&p);
-                let key = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, &id);
+                // a key the user gave the section itself, else the one of its position
+                let key = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, &id).or_else(|| section_key_of(app, p));
                 item(&id, Value::Null, crate::panels::edit::section_title(p), key, has, Some(open))
             })
             .collect(),
@@ -712,7 +722,7 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
                         "panel.show",
                         json!({"panel": p.key()}),
                         crate::panels::classic::title(p),
-                        None,
+                        section_key_of(app, p),
                         true,
                         Some(!app.ui.hidden_panels.contains(&p)),
                     )

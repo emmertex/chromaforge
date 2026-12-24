@@ -109,7 +109,7 @@ fn the_develop_panel_menu_items_are_disabled_in_library() {
 #[test]
 fn in_develop_a_section_key_still_opens_its_section() {
     let mut h = develop();
-    key(&mut h, "4", true, false);
+    key(&mut h, "8", true, false);
     assert_eq!(h.app.ui.module, ModuleId::Develop);
     assert_eq!(h.app.ui.right, RightPanel::Edit);
     assert!(h.app.ui.open_sections.iter().any(|s| s == "grading"), "Color Grading is open: {:?}", h.app.ui.open_sections);
@@ -122,8 +122,8 @@ fn in_develop_a_section_key_brings_back_a_hidden_right_column() {
         let mut h = develop();
         key(&mut h, hide, false, false);
         assert!(h.app.ui.right_collapsed || !h.app.ui.right_edge, "{hide} hid the right column");
-        key(&mut h, "4", true, false);
-        assert!(!h.app.ui.right_collapsed && h.app.ui.right_edge, "Cmd+4 shows the right column after {hide}, as F8 does");
+        key(&mut h, "8", true, false);
+        assert!(!h.app.ui.right_collapsed && h.app.ui.right_edge, "Cmd+8 shows the right column after {hide}, as F8 does");
         assert_eq!(h.app.ui.right, RightPanel::Edit);
         assert!(h.app.ui.open_sections.iter().any(|s| s == "grading"), "and opens Color Grading after {hide}");
     }

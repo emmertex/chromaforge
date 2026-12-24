@@ -102,6 +102,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/catalog_ui.rs::show::toast_error::{}: {e}#2",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/catalog_ui.rs::show::toast::<msg>",
    "class": "result"
   },
