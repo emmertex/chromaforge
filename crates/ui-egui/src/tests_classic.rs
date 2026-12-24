@@ -292,16 +292,15 @@ fn presets_bottom(h: &Headless) -> f32 {
         .fold(f32::MIN, f32::max)
 }
 
-/// Develop's left column is its own Classic stack — Navigator, Presets, Versions, History,
-/// Collections — drawn like Library's, not the Library's structure in the editing module. The
-/// Catalog, Folders and Keywords panels stay in Library; upstream's My Photos sidebar is offered
+/// Develop's left column is its own Classic stack — Navigator, Catalog, Folders, Presets, Versions,
+/// History, Collections — drawn like Library's. Keywords stays in Library; upstream's My Photos sidebar is offered
 /// here as a panel of its own, hidden until it is asked for.
 #[test]
 fn develop_column_is_its_own_classic_stack() {
     let mut h = develop_demo();
-    // the Develop column's panels: the Navigator pinned above, then the presets and the Versions,
-    // History and Collections panels, each under its Classic header
-    for p in ["presets", "versions", "history", "collections"] {
+    // the Develop column's panels: the Navigator pinned above, then Catalog, Folders, the presets and the
+    // Versions, History and Collections panels, each under its Classic header
+    for p in ["catalog", "folders", "presets", "versions", "history", "collections"] {
         assert!(has(&h, &format!("classicPanel:{p}")), "{p}");
     }
     assert!(has(&h, "sidebarSection:navigator"), "the Navigator, where Classic puts it");
@@ -314,8 +313,8 @@ fn develop_column_is_its_own_classic_stack() {
     assert_eq!(h.app.ui.right, crate::state::RightPanel::Edit, "the Edit panels stay");
     run(&mut h, "panel.presets", json!({}));
     assert_eq!(rows(&h, "presetGroup:"), in_column, "unfolded in the column");
-    // the Library's panels are not here
-    for p in ["catalog", "folders", "publish"] {
+    // the rest of the Library's panels are not here
+    for p in ["dates", "publish"] {
         assert!(!has(&h, &format!("classicPanel:{p}")), "{p} belongs to Library");
     }
     assert!(!has(&h, "sidebarSection:keywords"), "Keywords stays in Library");
