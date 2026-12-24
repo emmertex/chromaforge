@@ -282,7 +282,8 @@ impl ImmichPublish {
                 self.keep_heart(pr, new);
             }
             let copied = match render {
-                Some(new) => match self.client.copy_places(pr, new) {
+                // (`both` stacks the new render with the original itself: the old render's stack is that one)
+                Some(new) => match self.client.copy_places(pr, new, self.settings.send != SendMode::Both) {
                     Ok(()) => true,
                     Err(e) => {
                         log::info!("Immich: could not move the places of the old render {pr} to {new}: {e}");
@@ -475,12 +476,18 @@ impl PublishService for ImmichPublish {
         if r.is_some() != (mode != SendMode::Original) || o.is_some() != (mode != SendMode::Rendered) {
             return Ok(None);
         }
-        // and it is still there, out of the trash
+        // and it is still there, out of the trash. One that is gone means a render as usual: an asset deleted for good
+        // answers 400 ("not found or no asset.read access"), else 404. Any other failure (the server, the key) fails
+        // the photo, as a publish would: rendering anyway could leave a second asset beside the other collection's
         let mut hearted = false;
         for id in r.iter().chain(o.iter()) {
             match self.client.asset(id) {
                 Ok(a) if !a.is_trashed => hearted |= Some(id) == r.as_ref() && a.is_favorite,
-                Ok(_) | Err(ImmichError::NotFound(_)) => return Ok(None),
+                Ok(_) => return Ok(None),
+                Err(e @ (ImmichError::NotFound(_) | ImmichError::Status(400, _))) => {
+                    log::info!("Immich: {id}, published in another collection, is gone: {e}");
+                    return Ok(None);
+                }
                 Err(e) => return Err(err(e)),
             }
         }
