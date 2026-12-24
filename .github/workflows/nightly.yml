@@ -128,11 +128,14 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools
           vulkaninfo --summary | grep -i -E 'deviceName|deviceType'
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - name: Equivalence tests on the software adapter
         run: |
           prefix=$(sed -n 's/^env_prefix *= *"\([^"]*\)".*/\1/p' brand.toml)
           export "${prefix}_GPU_SOFTWARE=1" "${prefix}_GPU_BACKEND=vulkan"
-          cargo test -p lcc-gpu --release --test it -- equivalence --test-threads=1
+          cargo nextest run -p lcc-gpu --release --test it --profile gpu-software equivalence
       - name: Hand the target volume back
         if: always()
         # the container runs as root; root-owned files would break the next checkout on the host
@@ -147,12 +150,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - name: Equivalence tests on the software adapter
         shell: bash
         run: |
           prefix=$(sed -n 's/^env_prefix *= *"\([^"]*\)".*/\1/p' brand.toml)
           export "${prefix}_GPU_SOFTWARE=1" "${prefix}_GPU_BACKEND=dx12"
-          cargo test -p lcc-gpu --release --test it -- equivalence --test-threads=1
+          cargo nextest run -p lcc-gpu --release --test it --profile gpu-software equivalence
 
   full:
     name: Full tests (${{ matrix.name }})
