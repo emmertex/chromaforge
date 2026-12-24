@@ -34,8 +34,8 @@ use std::path::{Path, PathBuf};
 use lcc_catalog::{MediaKind, Op, Photo, PhotoId, Source};
 use serde::{Deserialize, Serialize};
 
-use crate::Session;
 use crate::media::ProbeInfo;
+use crate::{EngineError, Session};
 
 /// File extensions offered by import discovery and file pickers (lower case).
 /// This includes preview-only raws; the file probe decides whether sensor decoding is available.
@@ -1939,7 +1939,7 @@ impl Prepared {
             if let PreparedItem::Ready(r) = it
                 && let Some(pl) = &r.placed
             {
-                crate::import_move::rollback(pl);
+                crate::import_move::rollback_logged(pl);
             }
         }
     }
@@ -2012,7 +2012,7 @@ impl Prepared {
             });
             if let Some(existing) = existing_path.or(existing_hash) {
                 if let Some(placed) = &placed {
-                    crate::import_move::rollback(placed);
+                    crate::import_move::rollback_logged(placed);
                 }
                 items.push(PreparedItem::Duplicate {
                     path,
@@ -3195,9 +3195,14 @@ fn transfer_ok(item: &PreparedItem) -> bool {
 /// Copy or move one planned file (and Copy as DNG); its item.
 fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> PreparedItem {
     let Transfer { path, mut info, sidecar, dir, how, dng, promote, companion, .. } = t;
+    // a raw with a companion takes a name that is free for both
+    let pair_free = |name: &str| match companion.as_deref() {
+        Some(c) => crate::import_move::pair_name(Path::new(&dir), name, Path::new(c)),
+        None => name.to_string(),
+    };
     let mut placed = None;
     let mut stored = match how {
-        How::Place { name } => match crate::import_move::place(Path::new(&path), &dir, &name) {
+        How::Place { name } => match crate::import_move::place(Path::new(&path), &dir, &pair_free(&name)) {
             Ok(pl) => {
                 let dst = pl.dst.to_string_lossy().to_string();
                 placed = Some(pl);
@@ -3205,7 +3210,12 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
             }
             Err(e) => return PreparedItem::Failed(path, e),
         },
-        How::Copy { name } => match copy_into(&dir, &path, name.as_deref(), info.content_hash.as_deref()) {
+        How::Copy { name } => match copy_into(
+            &dir,
+            &path,
+            name.or_else(|| Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned())).map(|n| pair_free(&n)).as_deref(),
+            info.content_hash.as_deref(),
+        ) {
             Ok(p) => p,
             Err(e) => return PreparedItem::Failed(path, e),
         },
@@ -3247,8 +3257,9 @@ fn run_transfer(t: Transfer, file_bytes: Option<&crate::merge::ByteReader>) -> P
         match placed.take() {
             Some(mut pl) => {
                 if let Err(e) = crate::import_move::place_companion(&mut pl, Path::new(&src)) {
-                    crate::import_move::rollback(&pl);
-                    return PreparedItem::Failed(path, format!("{e} (the raw stays with its companion)"));
+                    let why =
+                        crate::import_move::with_leftovers(format!("{e} (the raw stays with its companion)"), crate::import_move::rollback(&pl));
+                    return PreparedItem::Failed(path, why);
                 }
                 companion_stored = pl.companions.last().map(|c| c.dst.to_string_lossy().to_string());
                 placed = Some(pl);
@@ -3730,7 +3741,7 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
         && let Err(e) = s.commit(&format!("{verb} {n} Photo{}", if n == 1 { "" } else { "s" }), Op::Batch { ops })
     {
         // nothing was catalogued: take the moves back (their sources were never touched)
-        placed.iter().for_each(crate::import_move::rollback);
+        placed.iter().for_each(crate::import_move::rollback_logged);
         remove_temporaries(&temporaries);
         return Err(e);
     }
@@ -3828,7 +3839,7 @@ fn promote_ops(s: &Session, id: PhotoId, opts: &ImportOptions, now: &str, ops: &
 
 /// Move, after the commit: save the library and wait until the save is on disk, then remove each
 /// source whose destination is still intact. Nothing is removed when the library can't be saved.
-fn finish_moves(s: &mut Session, placed: Vec<crate::import_move::Placed>, log0: usize, report: &mut ImportReport) {
+pub(crate) fn finish_moves(s: &mut Session, placed: Vec<crate::import_move::Placed>, log0: usize, report: &mut ImportReport) {
     // (saving here clears the pending ops, so the sidecars `execute` would auto-write are written here)
     let auto: Vec<Op> = if s.xmp.auto_write { s.pending_log.get(log0..).map(<[Op]>::to_vec).unwrap_or_default() } else { Vec::new() };
     let before = s.pending_log.len();
@@ -3836,11 +3847,21 @@ fn finish_moves(s: &mut Session, placed: Vec<crate::import_move::Placed>, log0: 
     // its own: they are on disk only once it has synced. The card originals go only after that, or a
     // crash or power cut in between would leave the card empty and the library without the photos
     // (issue #1588, entry 7). A failed log write is saved by the next snapshot, but not yet: keep them.
-    let saved = s.persist().and_then(|()| s.flush_catalog());
+    // (`persist` says Ok without writing anything while a backup is built: nothing may be removed on the strength of
+    // that. A session with no library at all is the in-memory one, which saves nothing by design.)
+    let saved = if s.backup_running() {
+        Err(EngineError::Other("a backup of the catalog is being made".into()))
+    } else {
+        s.persist().and_then(|()| s.flush_catalog())
+    };
     if let Err(e) = saved {
         for p in placed {
-            let reason = format!("the catalog could not be saved ({e}): the original stays; the photo uses the copy at {}", p.dst.display());
-            report.kept.push(Kept { path: p.src.to_string_lossy().to_string(), reason });
+            // the companion stays with its raw: both are said
+            let companions = p.companions.iter().map(|c| (&c.src, &c.dst));
+            for (src, dst) in std::iter::once((&p.src, &p.dst)).chain(companions) {
+                let reason = format!("the catalog could not be saved ({e}): the original stays; the photo uses the copy at {}", dst.display());
+                report.kept.push(Kept { path: src.to_string_lossy().to_string(), reason });
+            }
         }
         return;
     }
@@ -3848,29 +3869,40 @@ fn finish_moves(s: &mut Session, placed: Vec<crate::import_move::Placed>, log0: 
         let from = p.src.to_string_lossy().to_string();
         match crate::import_move::finish(p) {
             Ok(kept) => {
-                let sidecars = p.sidecars.iter().map(|sc| sc.dst.to_string_lossy().to_string()).collect();
-                report.moved.push(Moved { from, to: p.dst.to_string_lossy().to_string(), sidecars });
-                // the raw's companion JPEG went with it (issue #1692): its own entry
-                for c in &p.companions {
+                let stayed = |path: &Path| kept.iter().any(|(k, _)| *k == path.to_string_lossy());
+                let moved = |sidecars: &[crate::import_move::PlacedSidecar]| -> Vec<String> {
+                    sidecars.iter().filter(|sc| !stayed(&sc.src)).map(|sc| sc.dst.to_string_lossy().to_string()).collect()
+                };
+                report.moved.push(Moved { from, to: p.dst.to_string_lossy().to_string(), sidecars: moved(&p.sidecars) });
+                // the raw's companion JPEG went with it (issue #1692): its own entry, unless it stayed
+                for c in p.companions.iter().filter(|c| !stayed(&c.src)) {
                     report.moved.push(Moved {
                         from: c.src.to_string_lossy().to_string(),
                         to: c.dst.to_string_lossy().to_string(),
-                        sidecars: Vec::new(),
+                        sidecars: moved(&c.sidecars),
                     });
                 }
                 report.kept.extend(kept.into_iter().map(|(path, reason)| Kept { path, reason }));
             }
             Err(reason) => {
                 log::warn!("import: move {from}: {reason}");
-                report.kept.push(Kept { path: from, reason });
+                report.kept.push(Kept { path: from, reason: reason.clone() });
+                for c in &p.companions {
+                    report.kept.push(Kept { path: c.src.to_string_lossy().to_string(), reason: format!("stays with its raw: {reason}") });
+                }
             }
         }
     }
     // a shared stem sidecar kept for a photo that has since left too (issue #1588)
     for sc in placed.iter().flat_map(|p| &p.sidecars) {
         let path = sc.src.to_string_lossy();
-        if report.kept.iter().any(|k| k.path == path) && crate::import_move::finish_left_stem(sc) {
-            report.kept.retain(|k| k.path != path);
+        if !report.kept.iter().any(|k| k.path == path) {
+            continue;
+        }
+        match crate::import_move::finish_left_stem(sc) {
+            Ok(true) => report.kept.retain(|k| k.path != path),
+            Ok(false) => {}
+            Err(why) => report.kept.iter_mut().filter(|k| k.path == path).for_each(|k| k.reason.clone_from(&why)),
         }
     }
     if s.pending_log.len() < before && s.interaction.is_none() && !auto.is_empty() {

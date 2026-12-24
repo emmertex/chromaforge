@@ -805,7 +805,7 @@ fn move_guards_keep_the_original_and_sidecars_already_there() {
     std::fs::write(dest.join("IMG_3.xmp"), xmp(3)).unwrap();
     let placed = place(&raw, &dest, "IMG_3.jpg").unwrap();
     assert!(placed.sidecars.iter().all(|s| !s.created), "{placed:?}");
-    rollback(&placed);
+    assert!(rollback(&placed).is_empty());
     assert!(!placed.dst.exists());
     assert_eq!(std::fs::read_to_string(dest.join("IMG_3.xmp")).unwrap(), xmp(3), "the sidecar that was there stays");
     assert!(raw.is_file() && sc.is_file());
@@ -843,5 +843,202 @@ fn copies_go_into_the_subfolder_with_the_organized_folders_inside_it() {
     write_png(&card.join("c.png"), 3);
     copy(&mut s, "c.png", json!({"subfolder": "Trip: Rome", "organize": "flat"})).unwrap();
     assert!(dest.join("Trip- Rome").join("c.png").is_file(), "{:?}", files_under(&dest));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A raw and its JPEG placed (copied, so source and destination are two files), each with `<file>.xmp`.
+fn placed_pair(base: &Path) -> (crate::import_move::Placed, PathBuf, PathBuf) {
+    let (card, dest) = (base.join("card"), base.join("out"));
+    std::fs::create_dir_all(&card).unwrap();
+    for (name, body) in [("a.cr3", "raw"), ("a.jpg", "jpeg"), ("a.jpg.xmp", "jpeg packet"), ("a.cr3.xmp", "raw packet")] {
+        std::fs::write(card.join(name), body).unwrap();
+    }
+    inject(Fault::NoLink);
+    let mut placed = crate::import_move::place(&card.join("a.cr3"), &dest, "a.cr3").unwrap();
+    crate::import_move::place_companion(&mut placed, &card.join("a.jpg")).unwrap();
+    inject(Fault::None);
+    (placed, card, dest)
+}
+
+/// A companion's sidecar moves with it, and is taken back with it (before: it was copied, then left on the card
+/// unmentioned, and left at the destination by a rollback).
+#[test]
+fn a_companions_sidecar_moves_and_rolls_back_with_it() {
+    let base = temp_dir("companion-xmp");
+    let (placed, card, dest) = placed_pair(&base);
+    assert_eq!(files_under(&dest), ["a.cr3", "a.cr3.xmp", "a.jpg", "a.jpg.xmp"]);
+    assert!(crate::import_move::rollback(&placed).is_empty());
+    assert_eq!(files_under(&dest), Vec::<String>::new());
+    assert_eq!(files_under(&card).len(), 4);
+
+    let (placed, card, _) = placed_pair(&base);
+    assert_eq!(crate::import_move::finish(&placed).unwrap(), []);
+    assert_eq!(files_under(&card), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Each source goes only while its own copy still holds its bytes: the companion, a sidecar and a companion's
+/// sidecar, each spoiled on its own.
+#[test]
+fn a_source_whose_copy_changed_is_kept() {
+    for (spoiled, kept) in [("a.jpg", vec!["a.jpg", "a.jpg.xmp"]), ("a.cr3.xmp", vec!["a.cr3.xmp"]), ("a.jpg.xmp", vec!["a.jpg.xmp"])] {
+        for remove in [false, true] {
+            let base = temp_dir("changed-copy");
+            let (placed, card, dest) = placed_pair(&base);
+            if remove {
+                std::fs::remove_file(dest.join(spoiled)).unwrap();
+            } else {
+                std::fs::write(dest.join(spoiled), "something else").unwrap();
+            }
+            let said = crate::import_move::finish(&placed).unwrap();
+            assert_eq!(files_under(&card), kept, "{spoiled} removed {remove}");
+            assert!(said.iter().any(|(p, why)| p.ends_with(spoiled) && why.contains("missing or changed")), "{said:?}");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+}
+
+/// The stem sidecar left for a sibling goes afterwards only when its copy is still the same.
+#[test]
+fn a_left_stem_sidecar_stays_unless_its_copy_is_the_same() {
+    let base = temp_dir("left-stem");
+    let (card, dest) = (base.join("card"), base.join("out"));
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::create_dir_all(&dest).unwrap();
+    let sc = crate::import_move::PlacedSidecar { src: card.join("a.xmp"), dst: dest.join("a.xmp"), created: true, stem: true };
+    std::fs::write(&sc.src, "packet").unwrap();
+    assert_eq!(crate::import_move::finish_left_stem(&sc), Ok(false), "no copy");
+    assert!(sc.src.is_file());
+    std::fs::write(&sc.dst, "other!").unwrap();
+    assert_eq!(crate::import_move::finish_left_stem(&sc), Ok(false), "a different copy");
+    assert!(sc.src.is_file());
+    std::fs::write(&sc.dst, "packet").unwrap();
+    assert_eq!(crate::import_move::finish_left_stem(&sc), Ok(true));
+    assert!(!sc.src.exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A source folder that can't be listed: nothing says whose the stem sidecar is, so it stays; and a photo in such a
+/// folder is not moved at all, since its sidecars can't be looked for.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_listed_keeps_its_sidecars() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = temp_dir("unlistable");
+    let (card, dest) = (base.join("card"), base.join("out"));
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("a.cr3"), "raw").unwrap();
+    std::fs::write(card.join("a.xmp"), "packet").unwrap();
+    let mode = |m: u32| std::fs::set_permissions(&card, std::fs::Permissions::from_mode(m)).unwrap();
+    inject(Fault::NoLink);
+    let placed = crate::import_move::place(&card.join("a.cr3"), &dest, "a.cr3").unwrap();
+    inject(Fault::None);
+    // (write and search, no listing)
+    mode(0o300);
+    if std::fs::read_dir(&card).is_ok() {
+        mode(0o755);
+        return; // run by a user no mode stops
+    }
+    let kept = crate::import_move::finish(&placed);
+    let refused = crate::import_move::place(&card.join("a.xmp"), &dest, "b.xmp").map(|_| ());
+    mode(0o755);
+    let kept = kept.unwrap();
+    assert!(kept.iter().any(|(_, why)| why.contains("can't be listed")), "{kept:?}");
+    assert!(card.join("a.xmp").is_file() && !card.join("a.cr3").exists());
+    assert!(refused.is_err_and(|e| e.contains("sidecars can't be looked for")));
+    assert!(!dest.join("b.xmp").exists(), "nothing is left of the refused placement");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A link is copied, never hard-linked: the Move removes the link, and the file it pointed at stays where it is.
+#[cfg(unix)]
+#[test]
+fn a_linked_source_is_copied_and_its_target_stays() {
+    use std::os::unix::fs::MetadataExt;
+    let base = temp_dir("link-src");
+    let (card, dest, real) = (base.join("card"), base.join("out"), base.join("real.cr3"));
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(&real, "raw").unwrap();
+    std::os::unix::fs::symlink(&real, card.join("a.cr3")).unwrap();
+    let placed = crate::import_move::place(&card.join("a.cr3"), &dest, "a.cr3").unwrap();
+    let at = std::fs::symlink_metadata(&placed.dst).unwrap();
+    assert!(at.is_file() && at.ino() != std::fs::metadata(&real).unwrap().ino(), "a copy of its own");
+    crate::import_move::finish(&placed).unwrap();
+    assert!(real.is_file() && std::fs::symlink_metadata(card.join("a.cr3")).is_err());
+    assert_eq!(std::fs::read(&placed.dst).unwrap(), b"raw");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// A raw and its companion take one number: neither ends up beside another photo's file of the same stem.
+#[test]
+fn a_pair_takes_one_free_name() {
+    let base = temp_dir("pair-name");
+    let name = |taken: &[&str]| {
+        let dir = base.join(taken.join("_"));
+        std::fs::create_dir_all(&dir).unwrap();
+        for t in taken {
+            std::fs::write(dir.join(t), "x").unwrap();
+        }
+        crate::import_move::pair_name(&dir, "Trip.CR2", Path::new("card/IMG_1.JPG"))
+    };
+    assert_eq!(name(&[]), "Trip.CR2");
+    assert_eq!(name(&["Trip.CR2"]), "Trip-1.CR2");
+    assert_eq!(name(&["Trip.JPG"]), "Trip-1.CR2");
+    assert_eq!(name(&["Trip.JPG", "Trip-1.CR2"]), "Trip-2.CR2");
+    assert_eq!(name(&["Trip.CR2", "Trip-1.JPG"]), "Trip-2.CR2");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// What a failed placement could not remove from the destination is said.
+#[test]
+fn a_copy_that_cannot_be_removed_is_named_in_the_error() {
+    let base = temp_dir("cleanup");
+    let (card, dest) = (base.join("card"), base.join("out"));
+    std::fs::create_dir_all(&card).unwrap();
+    std::fs::write(card.join("a.cr3"), "raw").unwrap();
+    inject(Fault::FailCleanup);
+    let placed = crate::import_move::place(&card.join("a.cr3"), &dest, "a.cr3");
+    inject(Fault::None);
+    let why = placed.map(|_| ()).unwrap_err();
+    assert!(why.contains("could not be removed") && why.contains("a.cr3"), "{why}");
+    assert!(dest.join("a.cr3").exists() && card.join("a.cr3").is_file());
+
+    // and by the rollback of a placement that succeeded
+    let placed = crate::import_move::place(&card.join("a.cr3"), &dest, "b.cr3").unwrap();
+    inject(Fault::FailCleanup);
+    let left = crate::import_move::rollback(&placed);
+    inject(Fault::None);
+    assert_eq!(left.len(), 1);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The report of a Move says what moved: a companion that stayed is kept, not also moved; and while the records can't
+/// be saved (a backup is being built), every source of the pair stays and is named.
+#[test]
+fn the_report_names_a_kept_companion_as_kept_only() {
+    let base = temp_dir("report");
+    let (placed, card, dest) = placed_pair(&base);
+    std::fs::write(dest.join("a.jpg"), "something else").unwrap();
+
+    let mut s = session();
+    s.open_library(&base.join("library"), false).unwrap();
+    s.start_backup(Some(&base.join("backups")), lcc_catalog::manifest::Reason::Manual).unwrap();
+    let mut report = crate::import::ImportReport::default();
+    crate::import::finish_moves(&mut s, vec![placed.clone()], 0, &mut report);
+    assert_eq!(files_under(&card).len(), 4, "every source stays");
+    let kept: Vec<&str> = report.kept.iter().map(|k| k.path.as_str()).collect();
+    assert_eq!(kept, [card.join("a.cr3").to_string_lossy(), card.join("a.jpg").to_string_lossy()]);
+    assert!(report.moved.is_empty());
+
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while s.poll_backup().is_none() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!s.backup_running());
+    let mut report = crate::import::ImportReport::default();
+    crate::import::finish_moves(&mut s, vec![placed], 0, &mut report);
+    let moved: Vec<&str> = report.moved.iter().map(|m| m.from.as_str()).collect();
+    assert_eq!(moved, [card.join("a.cr3").to_string_lossy()]);
+    assert!(report.kept.iter().any(|k| k.path == card.join("a.jpg").to_string_lossy()));
     let _ = std::fs::remove_dir_all(&base);
 }
