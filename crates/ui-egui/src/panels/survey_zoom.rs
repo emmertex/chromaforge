@@ -11,6 +11,7 @@ use lcc_catalog::PhotoId;
 use serde_json::{Value, json};
 
 use crate::LccApp;
+use crate::module::ModuleId;
 use crate::render::PANE_COMPARE;
 use crate::state::{Zoom, zoom_step};
 
@@ -353,6 +354,15 @@ pub(crate) fn leave(app: &mut LccApp) {
     app.survey_zoom.turn = None;
     app.survey_zoom.ready.clear();
     app.survey_zoom.tried.clear();
+}
+
+/// Survey is drawn by the Library and Develop modules only, and not under the Import tab: anywhere
+/// else it is left as well, though the view stays Survey.
+pub(crate) fn leave_if_hidden(app: &mut LccApp, importing: bool) {
+    if importing || !matches!(app.ui.module, ModuleId::Library | ModuleId::Develop) {
+        leave(app);
+        app.session.media.set_full_capacity(1);
+    }
 }
 
 /// What the sharp detail of the photo in cell `index` may do this frame.

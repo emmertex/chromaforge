@@ -663,3 +663,67 @@ fn survey_goes_idle_with_zoomed_hdr_photos() {
     goes_quiet(&mut h, &asked, "zoomed");
     assert!(h.app.survey_zoom.sharp(ids[0]), "the active one");
 }
+
+#[test]
+fn another_module_releases_what_survey_holds_and_coming_back_loads_it_again() {
+    let (mut h, ids) = fresh_survey(plenty, None);
+    for id in &ids {
+        h.app.survey_zoom.set(*id, View { zoom: Zoom::Percent(100.0), pan: (0.5, 0.5) });
+    }
+    h.settle(T);
+    let before = views(&h, &ids);
+    let panes: Vec<u8> = (0..4).map(|i| crate::render::PANE_COMPARE + i).collect();
+    for module in ["map", "book", "print", "slideshow", "web"] {
+        assert_eq!(originals_held(&h, &ids), [true; 4], "{module}: held in Survey");
+        h.request("engine.execute", json!({"command": "module.switch", "params": {"module": module}}), T);
+        h.settle(T);
+        assert_eq!(h.app.ui.view, ViewMode::Survey, "{module}: the view stays");
+        assert!(originals_held(&h, &ids).iter().filter(|held| **held).count() <= 1, "{module}: {:?}", originals_held(&h, &ids));
+        assert_eq!(h.app.renderer.tiles.bytes(), 0, "{module}");
+        assert!(panes.iter().all(|&p| h.app.renderer.window_texture(p).is_none()), "{module}");
+
+        h.request("engine.execute", json!({"command": "module.switch", "params": {"module": "library"}}), T);
+        h.settle(T);
+        assert_eq!(views(&h, &ids), before, "{module}: zoom and position are kept");
+        assert!(h.step_until(T, |h| originals_held(h, &ids) == [true; 4] && ids.iter().all(|id| h.app.survey_zoom.sharp(*id))), "{module}");
+    }
+}
+
+#[test]
+fn another_module_cancels_the_decoding_ahead() {
+    let (mut h, ids) = selected(plenty, None);
+    // (not settled: the decoding ahead must still be going on)
+    h.request("engine.execute", json!({"command": "view.survey"}), T);
+    assert!(h.step_until(T, |h| h.app.renderer.loading_original()), "started");
+    h.request("engine.execute", json!({"command": "module.switch", "params": {"module": "map"}}), T);
+    for _ in 0..90 {
+        h.step();
+    }
+    assert!(!h.app.renderer.loading_original());
+    assert!(originals_held(&h, &ids).iter().filter(|held| **held).count() <= 1, "{:?}", originals_held(&h, &ids));
+}
+
+/// Photo ids are local to a catalog: another one's photos start at Fit.
+#[test]
+fn another_library_starts_at_fit() {
+    let (mut h, ids, r) = survey();
+    click(&mut h, at(r[0], 0.5, 0.5), false);
+    assert!(h.app.survey_zoom.any_zoomed());
+    let dir = lcc_testkit::TempDir::new("lc-ui-survey-library");
+    h.app.run("app.openLibrary", json!({"path": dir.join("B").to_string_lossy(), "demo": true})).unwrap();
+    assert!(!h.app.survey_zoom.any_zoomed());
+    assert_eq!(views(&h, &ids), [FIT; 4]);
+    h.app.session.close_library().unwrap();
+}
+
+#[test]
+fn the_import_tab_releases_what_survey_holds() {
+    let (mut h, ids) = fresh_survey(plenty, None);
+    h.app.survey_zoom.set(ids[0], View { zoom: Zoom::Percent(100.0), pan: (0.5, 0.5) });
+    assert!(h.step_until(T, |h| originals_held(h, &ids) == [true; 4]));
+    h.settle(T);
+    h.app.ui.settings.import_as_tab = true;
+    run(&mut h, "view.importTab");
+    assert!(originals_held(&h, &ids).iter().filter(|held| **held).count() <= 1, "{:?}", originals_held(&h, &ids));
+    assert_eq!(h.app.renderer.tiles.bytes(), 0);
+}

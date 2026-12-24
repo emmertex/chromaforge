@@ -4408,6 +4408,7 @@ impl LccApp {
                 m.center(ui, self)
             }
         });
+        panels::survey_zoom::leave_if_hidden(self, importing);
         let mut lap = now_ms();
         module::lights_out(self, &ctx);
         help_overlay::show(self, &ctx);
