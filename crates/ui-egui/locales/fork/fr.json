@@ -4380,6 +4380,7 @@
   "publish service": "service de publication",
   "published": "publiées",
   "read in the wrong units.": "lu dans les mauvaises unités.",
+  "reading is still allowed": "la lecture reste autorisée",
   "reading the card a third time (Move still compares byte for byte before it deletes a source); a file that changed": "lire la carte une troisième fois (Déplacer compare toujours octet pour octet avant de supprimer une source) ; un fichier modifié",
   "removed": "retirées",
   "renders and screenshots are still written to a temp file and renamed into place, but no longer forced to disk": "les rendus et captures d’écran sont toujours écrits dans un fichier temporaire puis renommés à leur place, mais ne sont plus forcés sur le disque",
