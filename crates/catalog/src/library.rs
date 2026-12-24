@@ -1483,8 +1483,15 @@ fn spare_the_last_with_caches(doomed: &mut [PathBuf], kept: &mut [PathBuf]) {
 /// holds them, the newest of those to be deleted that does is not deleted: it may be the only copy there is.
 fn spare_the_last_with_linked(doomed: &mut Vec<PathBuf>, kept: &[PathBuf]) {
     let manifest = |d: &Path| crate::manifest::read(d).ok().flatten();
+    // (the manifest lists a folder of the copy once: a name inside one is asked about on disk)
     let holds = |d: &Path, name: &str| {
-        manifest(d).is_some_and(|m| m.files.iter().any(|f| f.name == name || f.name.strip_prefix(name).is_some_and(|rest| rest.starts_with('/'))))
+        manifest(d).is_some_and(|m| {
+            m.files.iter().any(|f| {
+                f.name == name
+                    || f.name.strip_prefix(name).is_some_and(|rest| rest.starts_with('/'))
+                    || name.strip_prefix(&f.name).is_some_and(|rest| rest.starts_with('/')) && has_content(&d.join(name))
+            })
+        })
     };
     let Some(lacked) = kept.last().and_then(|newest| manifest(newest)).map(|m| m.linked_left_out) else { return };
     for name in lacked {
@@ -1494,6 +1501,15 @@ fn spare_the_last_with_linked(doomed: &mut Vec<PathBuf>, kept: &[PathBuf]) {
         if let Some(at) = doomed.iter().rposition(|d| holds(d, &name)) {
             doomed.remove(at);
         }
+    }
+}
+
+/// A file, or a folder with something in it, at `path` itself (a link is neither).
+fn has_content(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some()),
+        Ok(m) => m.is_file(),
+        Err(_) => false,
     }
 }
 
@@ -1795,6 +1811,38 @@ mod tests {
             let kept = later.iter().filter(|b| b.exists()).count();
             assert_eq!(kept, keep.min(3), "keep {keep}: the others are pruned as usual");
         }
+    }
+
+    /// The same for a file inside a folder of the copy (the import index, which the manifest lists as its folder): the
+    /// last backup with the file stays, and a later one whose folder holds other things does not stand for it.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_import_index_is_not_pruned_out_of_its_last_backup() {
+        for keep in [1usize, 2, 3] {
+            let (s, dir, mut j, c) = library(&format!("rsd-linked-index-{keep}"));
+            std::fs::create_dir_all(dir.join(INTEROP_DIR)).unwrap();
+            std::fs::write(dir.join(LIGHTROOM_INDEX), b"{}").unwrap();
+            let root = s.path().join("backups");
+            let whole = j.backup(&c, &root, 0).unwrap();
+            let elsewhere = s.path().join("elsewhere");
+            std::fs::rename(dir.join(INTEROP_DIR), &elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, dir.join(INTEROP_DIR)).unwrap();
+            let later: Vec<PathBuf> = (0..3).map(|_| j.backup(&c, &root, keep).unwrap()).collect();
+            assert_eq!(crate::manifest::read(later.last().unwrap()).unwrap().unwrap().linked_left_out, [LIGHTROOM_INDEX], "keep {keep}");
+            assert!(whole.join(LIGHTROOM_INDEX).is_file(), "keep {keep}: the only copy of the index stays");
+            assert_eq!(later.iter().filter(|b| b.exists()).count(), keep.min(3), "keep {keep}: the others are pruned as usual");
+        }
+    }
+
+    /// What stands for a name inside a folder of a copy is a file, or a folder with something in it.
+    #[test]
+    fn a_name_inside_a_copy_is_held_only_when_something_is_there() {
+        let s = lcc_testkit::TempDir::new("lcc-catalog-has-content");
+        std::fs::create_dir_all(s.path().join("empty")).unwrap();
+        std::fs::create_dir_all(s.path().join("full")).unwrap();
+        std::fs::write(s.path().join("full").join("a"), b"").unwrap();
+        assert!(has_content(&s.path().join("full")) && has_content(&s.path().join("full").join("a")));
+        assert!(!has_content(&s.path().join("empty")) && !has_content(&s.path().join("missing")));
     }
 
     /// A linked folder with nothing of the backup's behind it leaves nothing out.
