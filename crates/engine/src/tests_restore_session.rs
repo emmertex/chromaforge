@@ -467,7 +467,7 @@ fn an_undo_that_is_completed_by_a_roll_back_brings_the_plug_in_values_back() {
     let mut j = rj::read(&p.lib).unwrap().unwrap();
     j.direction = rj::Direction::RollingBack;
     rj::write(&p.lib, &j).unwrap();
-    drop(std::mem::replace(&mut p.s, Session::new()));
+    p.s = Session::new();
     let done = crate::restore_session::roll_back_restore(&p.lib);
     let after_back = p.stored();
     crate::cmd::plugins::swap_manager_for_test(before);
