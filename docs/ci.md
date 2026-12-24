@@ -20,9 +20,9 @@
 | Push → `main` | skipped if batch PR marker `ci-tree-<tree>` exists; else full | same; else build + clippy + tests |
 | Push → `release` | none | none |
 
-- **`cargo xtask ci --fast`**: `fmt`, `brand`, `docs`, `notes` (`docs/whats-new/README.md`), `i18n` (sorted fork catalogs), `windows` (`crates/ui-egui/windows.json`), `toasts` (`crates/ui-egui/toasts.json` errors ≠ plain toast), `clippy -D warnings` (incl. `heif`, denies `indexing_slicing` in `tiff`/`ui-egui`/`apps/*`, JSON via `json_ext::JsonExt::field`), `stamp` (`sdk/stamp` fmt + clippy on changes), `parity`, `layers`, `assets`, `deny`, `quarantine check`, `wasm` (single `cargo check`, per-crate fallback on failure), `android check` (arm64 in fast; arm64 + x86_64 in full, plus `clippy` on `lcc-android`).
+- **`cargo xtask ci --fast`**: `fmt`, `brand`, `docs`, `notes` (`docs/whats-new/README.md`), `i18n` (sorted fork catalogs), `windows` (`crates/ui-egui/windows.json`), `toasts` (`crates/ui-egui/toasts.json` errors ≠ plain toast), `threads` (`crates/engine/threads.json`: every thread started outside test code is listed, with a row or a reason; a spawn made inside a macro or through a `Builder` kept in a variable is not seen, and a `row` entry is not checked), `clippy -D warnings` (incl. `heif`, denies `indexing_slicing` in `tiff`/`ui-egui`/`apps/*`, JSON via `json_ext::JsonExt::field`), `stamp` (`sdk/stamp` fmt + clippy on changes), `parity`, `layers`, `assets`, `deny`, `quarantine check`, `wasm` (single `cargo check`, per-crate fallback on failure), `android check` (arm64 in fast; arm64 + x86_64 in full, plus `clippy` on `lcc-android`).
 - **SIL**: `cargo xtask sil` (incl. `lcc-sync` proptests). Engine roundtrip (`crates/engine/tests/it/roundtrip.rs`) runs in `cargo test -p lcc-engine`.
-- **Local pre-push**: `cargo xtask ci --quick` (static checks + affected crates' clippy/tests). Affected test helper: `cargo xtask affected-tests --base origin/staging`. Post verified local full CI if runner offline: `tools/post-local-ci.sh`.
+- **Local pre-push**: `cargo xtask ci --quick` (static checks + affected crates' clippy/tests; compares with `origin/staging`, or `--base REF`). Affected test helper: `cargo xtask affected-tests`. Post verified local full CI if runner offline: `tools/post-local-ci.sh`.
 - **Deduplication & other triggers**: green full-gate Linux PR uploads `ci-tree-<tree>` (14d) so `main` push skips; `main` runs `cancel-in-progress`. Brand test (`cargo xtask brand test`) runs on `main`-targeted PRs; Windows ARM64 weekly/dispatch; Manual/Nix/Packaging on `main` push.
 
 ## Caches & test execution
@@ -43,11 +43,13 @@
 | Job | Runner | Scope |
 |---|---|---|
 | Corpus + fonts | self-hosted Linux | `cargo xtask corpus --download`, craft-fonts, `photocraft-corpus` (`SHA256SUMS`), full `ci` + `skips check`, uploads `nightly-ci-report` |
-| GPU lavapipe / WARP | `rust:1.100.0-bookworm` / Windows | `crates/gpu/tests/it/equivalence.rs` with `CHROMAFORGE_GPU_SOFTWARE=1` (tol: mean |Δ|<1.0, max ≤6 vs hw 0.5/3) |
+| GPU lavapipe / WARP | `rust:1.100.0-bookworm` / Windows | `crates/gpu/tests/it/equivalence.rs` with `CHROMAFORGE_GPU_SOFTWARE=1` (tol: mean |Δ|<1.0, max ≤6 vs hw 0.5/3), nextest profile `gpu-software`: one process per test, no retries, a test is killed after 6m, the first failure ends the run |
 | macOS / Windows full | mac0 / win0 | `cargo build --workspace` + `cargo xtask quarantine test` |
 | Web smoke | `rust:1.100.0-bookworm` | `packaging/web/smoke.sh` (`cargo xtask web --dev`, headless Chromium `?store=memory`) |
+| Package size | self-hosted Linux, `ubuntu:22.04` | `package-size.yml`: `packaging/linux/package.sh` (AppImage, deb, rpm, tar.gz) then `cargo xtask package-size` against `packaging/size-budget.toml`; own `lcc-nightly-*` volumes, no release, upload or secrets. Dispatch it alone to check a budget fix on its branch (`gh workflow run package-size.yml --ref <branch>`; one package build, a cold first run takes longer; needs the workflow on the default branch) |
 | Report | self-hosted Linux | Opens/updates or closes `"Nightly full run failing"` issue |
 
+- **Package size red**: a download grew more than 10 % over its budget entry (the log lists each file against its entry). Find what grew, or, if the growth is wanted, re-seed with `cargo xtask package-size --update <files>` and say why in the PR. Linux only; Android and the other OSes are checked at release time.
 - **Release gate**: `release.yml` checks newest completed `nightly.yml` ancestor of release commit (`git merge-base --is-ancestor`); non-success blocks tag release.
 - **Skip gate** (`cargo xtask skips check` / `write --report <path>`): checks `target/ci/report.json` against `ci/skip-allowlist.toml`. Excludes `probe` skips (`CHROMAFORGE_PROBES=1`, `cargo xtask bench --strict` >20% regression gate).
 - **LAN tests**: default `Reach::Loopback` avoids OS firewall prompts; multicast tests require `CHROMAFORGE_LAN_TESTS` (`lcc_testkit::lan_tests`); `CHROMAFORGE_SKIP_LAN_TESTS` skips all device-sync tests; macOS CI skips LAN discovery (`two_devices_find_each_other_over_the_network`) due to runner timeout.

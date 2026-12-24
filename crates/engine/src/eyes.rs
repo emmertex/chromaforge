@@ -150,7 +150,7 @@ pub fn openness(lm: &[[f32; 2]], k: usize) -> Option<f32> {
         Some(r.iter().sum::<f32>() / 2.0)
     });
     let yardstick = iris.filter(|v| *v > 0.5 && *v < width * 0.8).unwrap_or(width / 3.0);
-    (yardstick > 0.0).then(|| gap / yardstick).filter(|v| v.is_finite())
+    (yardstick > 0.0).then_some(gap / yardstick).filter(|v| v.is_finite())
 }
 
 /// How much the iris shows in eye `k`: the luminance just above the iris's centre (its upper
@@ -176,11 +176,11 @@ pub fn iris_showing(img: &Rgba8, lm: &[[f32; 2]], k: usize) -> Option<f32> {
                 }
             }
         }
-        (n > 0.0).then(|| sum / n)
+        (n > 0.0).then_some(sum / n)
     };
     let iris = mean(Region::around(c[0], c[1] - r * 0.35, r * 0.9, r * 0.5, img.width, img.height)?)?;
     let skin = mean(Region::around(c[0], c[1] + r * 4.0, r * 2.0, r, img.width, img.height)?)?;
-    (skin > 0.02).then(|| iris / skin).filter(|v| v.is_finite())
+    (skin > 0.02).then_some(iris / skin).filter(|v| v.is_finite())
 }
 
 /// How much darker the iris is than the whites beside it (the brighter of the two points halfway
@@ -1061,7 +1061,7 @@ pub fn darkest_spot(img: &Rgba8, p: [f32; 2], ew: f32) -> Option<[f32; 2]> {
                 }
             }
         }
-        (n > 0).then(|| s / n as f32)
+        (n > 0).then_some(s / n as f32)
     };
     let steps = |half: f32| -> Vec<f32> {
         let n = (half / step).floor().min(64.0) as i32;

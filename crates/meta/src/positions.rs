@@ -34,13 +34,19 @@ impl std::error::Error for UnverifiablePosition {}
 ///
 /// An error when a position may be there that can't be read: coordinates that don't read as a position, a broken or
 /// cut-short metadata block, and a file whose container this code can't read (a raw that doesn't parse, a Fujifilm RAF
-/// or Minolta MRW whose embedded block isn't where it says, a type it doesn't know). It answers no positions only for
+/// or Minolta MRW whose embedded block isn't where it says, a FITS file whose header can't be read or whose site cards
+/// give no position, a type it doesn't know). It answers no positions only for
 /// a file that is empty or of a type that cannot carry Exif or XMP at all (a GIF, a bitmap), or that states none.
 pub fn stated_positions(bytes: &[u8]) -> Result<Vec<Gps>, UnverifiablePosition> {
     let mut out = Vec::new();
-    if let Some(m) = fits::metadata(bytes) {
-        out.extend(m.gps);
-        return Ok(out);
+    if fits::is_fits(bytes) {
+        // (a FITS header states the observing site in its cards; one it can't read, or a site it can't make a
+        // position of, is a file that can't be vouched for)
+        let site = fits::observing_site(bytes).ok_or(UnverifiablePosition::Unreadable)?;
+        if site.unreadable {
+            return Err(UnverifiablePosition::Coordinates);
+        }
+        return Ok(site.positions);
     }
     if let Some(items) = heif::metadata_items(bytes) {
         for item in items.ok_or(UnverifiablePosition::Unreadable)? {
@@ -358,6 +364,29 @@ mod tests {
         out
     }
 
+    /// A FITS file whose one-pixel picture is described by `cards` (80-column cards, each padded here).
+    fn fits(cards: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for c in [
+            "SIMPLE  =                    T",
+            "BITPIX  =                    8",
+            "NAXIS   =                    2",
+            "NAXIS1  =                    1",
+            "NAXIS2  =                    1",
+        ]
+        .iter()
+        .chain(cards)
+        .chain(&["END"])
+        {
+            out.extend(c.bytes());
+            // (80 bytes, not characters: a comment may hold a degree sign)
+            out.extend(std::iter::repeat_n(b' ', 80 - c.len()));
+        }
+        out.resize(2880, b' ');
+        out.extend([0u8; 2880]);
+        out
+    }
+
     /// Every container this file reads, each holding the position `at(10, 20)`.
     fn files_holding_a_position() -> Vec<(&'static str, Vec<u8>)> {
         let exif = exif_with_gps(&own(10, 20));
@@ -370,7 +399,55 @@ mod tests {
             ("a Fujifilm RAF", raf(&jpeg, 92, jpeg.len() as u32)),
             ("a Minolta MRW", mrw(&[(b"TTW", &exif)])),
             ("a Canon CR3", cr3(&[(b"CMT1", &exif_with_gps(&[])), (b"CMT4", &gps_tiff(&own(10, 20)))])),
+            ("a FITS file", fits(&["SITELAT =                 10.0", "SITELONG=                 20.0"])),
         ]
+    }
+
+    /// D039, I013: a FITS header states where the telescope stands; the check reads it, and a header it can't read, or a
+    /// site it can't make a position of, is an error, not "none".
+    /// Export's Remove Location asks `embeds_location`: a FITS file with a site, with an unreadable site card or with a
+    /// header that can't be read counts as one (as `stated_positions` fails closed for them); one with no site card does not.
+    #[test]
+    fn a_fits_file_embeds_a_location_when_its_site_is_stated_or_cannot_be_ruled_out() {
+        let site = fits(&["SITELAT =                 10.0", "SITELONG=                 20.0"]);
+        assert!(crate::embeds_location(&site), "a stated site");
+        let unreadable = fits(&["SITELAT =              'north'"]);
+        assert!(crate::embeds_location(&unreadable), "a site card that gives no position");
+        assert!(!crate::embeds_location(&fits(&["OBJECT  = 'M31'"])), "no site card");
+        let mut cut = b"SIMPLE  =                    T".to_vec();
+        cut.resize(80, b' ');
+        assert!(crate::fits::is_fits(&cut));
+        assert!(crate::embeds_location(&cut), "a header with no END can't be vouched for");
+    }
+
+    #[test]
+    fn a_fits_files_site_is_a_stated_position() {
+        let site = |cards: &[&str]| stated_positions(&fits(cards));
+        assert_eq!(site(&[]), Ok(Vec::new()), "a header that states no site");
+        assert_eq!(site(&["SITEELEV=                 55.0"]), Ok(Vec::new()), "a height is no place");
+        assert_eq!(site(&["SITELAT =                 10.0", "SITELONG=                 20.0"]), Ok(vec![at(10.0, 20.0)]));
+        // the degree sign in a comment does not hide it (the card is UTF-8, not ASCII)
+        assert_eq!(site(&["SITELAT =                 10.0 / latitude \u{b0}N", "SITELONG=                 20.0"]), Ok(vec![at(10.0, 20.0)]));
+        assert_eq!(
+            site(&["OBSGEO-B=                 10.0", "OBSGEO-L=                 20.0", "OBSGEO-H=                100.0"]),
+            Ok(vec![Gps { latitude: 10.0, longitude: 20.0, altitude: Some(100.0) }])
+        );
+        assert_eq!(site(&["SITELAT = '+10 00 00'", "SITELONG= '+020 00 00'"]), Ok(vec![at(10.0, 20.0)]));
+        let coordinates = Err(UnverifiablePosition::Coordinates);
+        assert_eq!(site(&["SITELAT =                 10.0"]), coordinates, "a latitude without a longitude");
+        assert_eq!(site(&["SITELAT = 'unknown'", "SITELONG=                 20.0"]), coordinates);
+        assert_eq!(site(&["SITELAT =                 95.0", "SITELONG=                 20.0"]), coordinates, "off the globe");
+        assert_eq!(site(&["HIERARCH ESO TEL GEOLON = 20.0"]), coordinates, "a name this code does not read");
+        // a header cut short, or a file with no end to its header, cannot be vouched for
+        let whole = fits(&["SITELAT =                 10.0", "SITELONG=                 20.0"]);
+        assert_eq!(stated_positions(&whole[..2000]), Err(UnverifiablePosition::Unreadable));
+        assert_eq!(stated_positions(b"SIMPLE  =                    T"), Err(UnverifiablePosition::Unreadable));
+        assert_eq!(stated_positions(&fits(&["SIMPLE  =                    F"])).map(|p| p.len()), Ok(0), "(the first SIMPLE card is the one read)");
+        assert_eq!(
+            stated_positions(&[&b"SIMPLE  =                    F"[..], &whole[30..]].concat()),
+            Err(UnverifiablePosition::Unreadable),
+            "a file that does not follow the standard"
+        );
     }
 
     /// B07: a file that could hold a position this code can't read is an error, not an empty answer: one of each container

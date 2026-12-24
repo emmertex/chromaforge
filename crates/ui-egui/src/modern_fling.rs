@@ -122,7 +122,7 @@ fn line_slope(pts: &[(f64, f64)]) -> Option<f64> {
     let (st, sy) = pts.iter().fold((0.0, 0.0), |a, p| (a.0 + p.0, a.1 + p.1));
     let (mt, my) = (st / n, sy / n);
     let (num, den) = pts.iter().fold((0.0, 0.0), |a, p| (a.0 + (p.0 - mt) * (p.1 - my), a.1 + (p.0 - mt) * (p.0 - mt)));
-    (den > 1e-12).then(|| num / den)
+    (den > 1e-12).then_some(num / den)
 }
 
 // Android's `SplineOverScroller`.

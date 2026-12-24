@@ -696,7 +696,7 @@ fn the_terms_follow_the_models_and_the_fill() {
 }
 
 /// The renderer version the golden numbers below were taken at.
-const GOLDEN_VERSION: u64 = 101;
+const GOLDEN_VERSION: u64 = 102;
 
 /// The value each stable term has in the golden states (no tag or other term can stand for it).
 const GOLDEN_VALUE: u64 = 0x2545_f491_4f6c_dd1d;
@@ -737,108 +737,108 @@ const GOLDEN: &[(&str, [u128; 7])] = &[
         "denoise",
         [
             0x69ac_632e_14c1_cd93,
-            0xa135_c037_9268_fbdc_7bf8_5fdb_9968_be1e,
-            0x10f6_eacc_4c96_fbd1_145c_422b_7bcd_d71a,
-            0xcb63_fc25_a23c_db17_04eb_915d_a05b_bca8,
-            0x1865_9172_e618_005a_bf9b_adf0_24a1_8186,
-            0x612e_010e_056a_a892_e9fd_d96f_f467_6950,
-            0x9cf0_add5_9031_1475_13b2_1715_2dcd_e9bf,
+            0x9798_d6c4_fda9_d77c_ff66_9e46_ffa6_d8fd,
+            0x19f0_8e2c_9324_ef26_c5df_fde4_8030_bd24,
+            0xae0a_82b2_83ad_9398_5185_45a3_ed4b_8ded,
+            0x60e1_8da0_82f8_2edb_ffe4_e080_4b85_e953,
+            0xf62c_8d00_8f81_715a_04cd_6985_fc0c_be4c,
+            0xa81c_d38d_c098_be79_0606_cb30_c981_f1c4,
         ],
     ),
     (
         "fill",
         [
             0x23a3_1747_5684_b1cd,
-            0xeeb8_3137_9a66_b551_8735_cbf4_ace0_19eb,
-            0x5b86_4d27_dcd5_9a4d_f986_fe01_6360_ce8d,
-            0xb4e3_210d_636e_db45_a029_2f63_d4db_235c,
-            0x25ac_bb55_3538_e96a_7459_df1d_1da0_9e10,
-            0x0221_a125_422d_6125_aeda_9e8c_5bdd_b371,
-            0x6679_3aee_2936_2d98_9818_36f5_7ffb_47f6,
+            0x8f57_f882_ff03_8edd_aeb6_c4a9_9e54_a2b2,
+            0x2d53_2a89_e505_708c_3086_fb12_1484_400d,
+            0x4d4f_0b1f_c50e_4b89_64ce_b953_abaf_5954,
+            0x8a25_bd11_9849_777e_2cc2_218b_7f46_eadd,
+            0x4321_8bc1_517e_d48d_ffef_6f96_e886_b63a,
+            0xc88d_e4de_f83d_ce97_be87_1ac5_eeb9_3dcb,
         ],
     ),
     (
         "linear_dng",
         [
             0x9dec_293f_5933_4791,
-            0x8f53_857e_77ec_fa27_d101_4981_863f_9cc0,
-            0x7cd5_459a_2571_25fb_2a87_fc96_2cf7_757f,
-            0x0eb0_444f_e9b7_4850_bd5f_0cb1_8413_b586,
-            0x69fc_8340_2423_7927_67c9_3d75_5517_2b90,
-            0x13d4_568a_1a0f_dccd_08e5_f871_a403_49cd,
-            0x4f7e_e7e0_c411_896d_c8d2_3b72_9d42_edc1,
+            0x5c90_bff5_aaaa_d799_c30f_3ada_0b56_9329,
+            0xd0ad_59a8_b423_3c19_d03a_b81b_3076_03ba,
+            0x4450_0703_6e4c_dbc2_4ba5_99b0_ebf7_6bf1,
+            0x96fa_7fc4_57cf_b349_dbad_b9ae_be68_2618,
+            0x11b7_c096_a2f3_876f_f337_6c47_f0b8_a3ba,
+            0x677c_0335_cc58_bc9b_0dba_ee52_97e1_6652,
         ],
     ),
     (
         "models_identity",
         [
             0x03e9_0081_7dba_1f71,
-            0xdcd8_21b3_ad5f_1517_ef34_101e_50e6_36b9,
-            0x0aa3_12a8_e824_98ee_445a_0ef8_bf6a_de98,
-            0xdc19_8115_a54e_8cac_e85e_b95e_f343_d765,
-            0xf137_9d0b_ea3a_02d3_a56b_e6ba_cc83_c144,
-            0x8b84_c9a7_5d63_ecc3_1cb0_1bdd_375f_f1fb,
-            0xe8c4_5858_51ff_2460_87a5_be5d_f9aa_9595,
+            0xa251_cdf6_8db6_6a1e_c9b7_3845_1dde_29da,
+            0xdaa4_90f1_1eac_499d_20bd_f806_f281_251c,
+            0xc773_2815_69b7_20b9_89d4_ab78_8e70_0664,
+            0x3d0f_1115_a1af_0867_d2fe_21d2_90eb_a9dc,
+            0xbf10_4a70_bc8f_be5b_9ccb_33b5_4aba_7c89,
+            0x3486_610d_b755_4749_3e79_c194_7550_dc50,
         ],
     ),
     (
         "stand_in",
         [
             0x2e5b_0278_96b0_ea13,
-            0xe475_b9f0_a6e7_d01f_3eb7_33dc_abf3_9a9f,
-            0x3e95_44e7_4b15_40e3_e651_8cdc_2a06_76e8,
-            0xa2b6_8420_facc_5cb4_3eab_fbfa_3638_007d,
-            0xe555_158a_f1cc_50aa_7b00_7aea_1ee5_e17e,
-            0x4446_9f33_ad05_19b5_e0c0_804b_1a65_5f2e,
-            0xc282_6abc_9fee_aaa5_099b_2065_2344_02e0,
+            0xf32c_c9ef_c5c1_bf93_7ee8_30b9_648e_a2c8,
+            0x7f19_004c_8786_019c_e56a_4ac6_bcd2_34e6,
+            0x8ca6_4718_f827_af95_035e_aa53_a3fe_ced7,
+            0x57f9_0aee_6987_4e6c_b18c_7fc3_9b17_13d0,
+            0x6a6d_a34c_c30e_056d_0173_a9de_afbf_6f4a,
+            0xb442_ebb0_2d91_5041_a296_f66d_d97d_519d,
         ],
     ),
     (
         "stand_in_file",
         [
             0xa746_bcb4_94a3_0f79,
-            0xdbc1_244d_36f2_9dd1_2c76_f3a1_ab2c_b5cf,
-            0xaec2_f6b9_45f1_c9b2_4ddf_b232_f096_26ff,
-            0xe71f_e9f0_a78d_404a_ccd3_5e0e_fc32_3595,
-            0xe555_158a_f1cc_50aa_7b00_7aea_1ee5_e17e,
-            0xaaa6_fe24_7f49_2ae2_8984_3c88_1c2a_e9b4,
-            0x4f99_42a7_506b_7469_bbc9_011b_0944_ccbd,
+            0xcbd5_3503_a8dc_3f76_3e76_54d8_1136_5d4e,
+            0x46e_2b14_f498_5b64_c5fb_e5ba_1002_490b,
+            0x20f_977d_89c6_5f88_1cad_ca05_a23f_bf75,
+            0x57f9_0aee_6987_4e6c_b18c_7fc3_9b17_13d0,
+            0x2dc3_2d7d_9fce_dbbd_a31d_96d1_2cbe_1a0d,
+            0xde50_aa03_cbfe_6385_a2f9_e0fa_3a60_286b,
         ],
     ),
     (
         "none",
         [
             0x0000_0000_0000_0000,
-            0xb16b_2dd3_2588_6f5b_0818_4bf9_ce00_4b1e,
-            0x06e6_eba8_e53e_e6f6_acfd_730a_1fad_4d43,
-            0xadec_a91b_80e1_34ee_94b6_6b8a_a4c5_0a90,
-            0xe555_158a_f1cc_50aa_7b00_7aea_1ee5_e17e,
-            0xc625_afab_8c23_aab9_b6f2_2a82_c7dc_70e3,
-            0x5bb9_c26c_0030_e082_99b9_152e_22fe_a91c,
+            0xa81c_a5ec_59ed_6d31_1b86_d64c_a540_f3d7,
+            0x4f2d_2b6a_6b4d_2d8b_8930_00e2_d66d_da9e,
+            0x86b5_4e73_fe20_4af1_b0ae_3a32_4668_840b,
+            0x57f9_0aee_6987_4e6c_b18c_7fc3_9b17_13d0,
+            0xe89d_5ce7_e7f4_cd1a_0e41_eaec_7e3c_4064,
+            0x1b22_0fe2_f4b0_91ef_4bc3_4438_e341_9b85,
         ],
     ),
     (
         "all but stand_in",
         [
             0x14af_adbf_00c1_38ef,
-            0xe4b6_430f_662f_e8dc_b6f9_7987_e848_280b,
-            0x4080_36b3_e0cc_4ff2_3231_8c30_de4c_d70e,
-            0xd2e8_8b6c_1d3a_1eeb_12c9_6b97_2bbb_91de,
-            0x5383_fb7e_3fef_349e_23c6_a006_3646_9270,
-            0x14e7_9620_b29a_6967_953b_5bfb_820c_81a4,
-            0x0fd6_738e_d68a_7003_e884_881f_0d37_e398,
+            0xb633_21e0_84c1_4112_6f89_29d4_542f_4202,
+            0xf6e0_296e_da45_8dd3_8506_220f_61d9_8af2,
+            0x82f0_c095_6ed7_c2ca_538e_01c4_935e_be67,
+            0x3181_9a81_d118_5b77_fbb4_053f_369c_1b05,
+            0x4eb4_3eb8_51ea_f04c_fcb9_4e52_b950_0357,
+            0x6e57_51ab_61b6_b761_0048_351b_e895_c288,
         ],
     ),
     (
         "all",
         [
             0x4688_044a_1cb2_b827,
-            0xf872_13e8_3669_fd9e_ef72_6f51_2b13_d865,
-            0x45c2_602f_1306_6bda_a7ea_0582_b4e5_59ea,
-            0xe065_ba9a_2f54_4dfb_5037_e9c9_3999_e7e6,
-            0x5383_fb7e_3fef_349e_23c6_a006_3646_9270,
-            0xfaad_612f_cc82_34c9_6544_6da3_a7ee_6a17,
-            0xf6be_883c_15cb_efef_19aa_0b6f_6806_b476,
+            0x9a6b_380f_c15b_3e0e_b9ba_8aad_c1fc_40f4,
+            0x6c_569a_5494_e985_06d5_c764_a277_7407,
+            0xc2ed_910d_362f_a1b6_408b_a59c_dd0c_40a2,
+            0x3181_9a81_d118_5b77_fbb4_053f_369c_1b05,
+            0x28ec_49ed_8437_e6b8_d050_2dad_4641_0fa2,
+            0x2902_9643_ee59_273b_647b_add7_f9bc_02b2,
         ],
     ),
 ];
@@ -864,7 +864,7 @@ fn the_kept_keys_layout_is_pinned_by_golden_keys_of_the_renderer_version() {
     assert_eq!(Some(golden_of(all)), golden("all"), "every stable term");
     // The invariant that keeps every ordinary picture hitting: the stand-in term is left out of a key when it is 0 (the
     // photo's own file), so the keys of a photo whose original is there are those of the layout before the term existed.
-    // These literals were taken before it was added and have not moved since.
+    // These literals were taken before it was added and have moved only with the renderer version since.
     assert_eq!(Some(golden_of(all_but_stand_in)), golden("all but stand_in"), "the terms there were before the stand-in's");
     assert_eq!(golden_of(KeyTerms { stand_in: 0, stand_in_file: 0, ..all }), golden_of(all_but_stand_in), "a stand-in of 0 is no term");
     // (a thumbnail from the thumbnail-level source never has it: grid thumbnails are what they were)

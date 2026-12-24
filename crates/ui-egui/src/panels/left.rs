@@ -880,10 +880,14 @@ fn sections_menu(app: &mut LccApp, ui: &mut egui::Ui, on: Option<SidebarSection>
 
 /// The menu of Albums' +: Create Album, Smart Album, Folder…
 fn new_album_menu(app: &mut LccApp, ui: &mut egui::Ui) {
-    if ui.button(crate::i18n::tr("Create Collection…")).clicked() {
+    let row = ui.button(crate::i18n::tr("Create Collection…"));
+    crate::widgets::register(ui.ctx(), "button:newCollection", row.rect);
+    if row.clicked() {
         app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true });
     }
-    if ui.button(crate::i18n::tr("Create Smart Collection…")).clicked() {
+    let row = ui.button(crate::i18n::tr("Create Smart Collection…"));
+    crate::widgets::register(ui.ctx(), "button:newSmartCollection", row.rect);
+    if row.clicked() {
         app.ui.dialog = Some(crate::state::Dialog::SmartRules {
             id: None,
             name: String::new(),
@@ -892,10 +896,14 @@ fn new_album_menu(app: &mut LccApp, ui: &mut egui::Ui) {
             publish: None,
         });
     }
-    if ui.button(crate::i18n::tr("Create Smart Collection from Filter…")).clicked() {
+    let row = ui.button(crate::i18n::tr("Create Smart Collection from Filter…"));
+    crate::widgets::register(ui.ctx(), "button:newSmartFromFilter", row.rect);
+    if row.clicked() {
         app.ui.dialog = Some(crate::state::Dialog::NewSmartAlbum { name: String::new(), parent: None });
     }
-    if ui.button(crate::i18n::tr("Create Collection Set…")).clicked() {
+    let row = ui.button(crate::i18n::tr("Create Collection Set…"));
+    crate::widgets::register(ui.ctx(), "button:newCollectionSet", row.rect);
+    if row.clicked() {
         app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: true, parent: None, include_selected: false });
     }
     super::collections::import_item(app, ui, None);
@@ -914,8 +922,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     frame.show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         // The module's Classic column, in `classic_left.rs` (fork-owned): Library's Navigator,
-        // Catalog, Folders, Collections and Publish Services, or Develop's Navigator, Presets,
-        // Versions, History and Collections. What is left below is upstream's My Photos column,
+        // Catalog, Folders, Collections and Publish Services, or Develop's Navigator, Catalog,
+        // Folders, Presets, Versions, History and Collections. What is left below is upstream's My Photos column,
         // which Develop offers as its hidden "My Photos" panel (`classic_left::columns`).
         match app.ui.module {
             crate::module::ModuleId::Library => return classic::show(app, ui, crate::module::LIBRARY_LEFT, Some(classic::library_bar(app))),
@@ -2011,12 +2019,8 @@ fn folder_menu(app: &mut LccApp, resp: &egui::Response, a: &Album) {
                 b = b.on_hover_text(crate::i18n::tr("Another collection with the same photos, to arrange in its own order"));
             }
             if b.clicked() {
-                match app.run("album.duplicate", json!({"id": a.id.0})) {
+                match app.run("album.duplicate", json!({"id": a.id.0, "show": true})) {
                     Ok(r) => {
-                        // a set isn't a source of its own: only a collection is shown
-                        if let Some(n) = r.field("id").as_u64().filter(|_| !a.folder) {
-                            let _ = app.run("library.source", json!({"kind": "album", "id": n}));
-                        }
                         if let Some(n) = r.field("skipped").as_u64().filter(|n| *n > 0) {
                             app.toast(ui.ctx(), crate::i18n::tr_format!("Saved creations not copied: {n}", n = n));
                         }

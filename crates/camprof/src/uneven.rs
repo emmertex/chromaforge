@@ -186,7 +186,7 @@ pub fn ramp_spread(measurement: &ChartMeasurement) -> Option<f64> {
         hi = hi.max(r);
         n += 1;
     }
-    (n >= 4 && lo > 0.0 && hi.is_finite()).then(|| hi / lo)
+    (n >= 4 && lo > 0.0 && hi.is_finite()).then_some(hi / lo)
 }
 
 /// Max post-correction [`ramp_spread`] accepted by [`even_out`].

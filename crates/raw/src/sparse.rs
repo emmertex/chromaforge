@@ -414,6 +414,11 @@ fn tiff_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
         return HeaderPlan::Whole(why);
     }
     let Ok(tiff) = Tiff::parse(bytes) else { return HeaderPlan::Whole("TIFF structure") };
+    // An SRF counts as ARW, whose row in the table is `Headers`, but its probe measures black and white balance from
+    // the samples; the model, not the format, tells them apart.
+    if format == Some(RawFormat::Arw) && tiff.ifds.first().is_some_and(|i| crate::vendor::srf::applies(&i.string(t::MODEL).unwrap_or_default())) {
+        return HeaderPlan::Whole("an SRF header probe reads its samples");
+    }
     let mut holes = Ranges::new();
     let mut spans = Vec::new();
     for ifd in tiff.all_ifds() {

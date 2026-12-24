@@ -838,6 +838,21 @@ fn general_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 t,
                 crate::i18n::tr("Ask me lists your recent catalogs at launch. Holding Alt (Option on a Mac) as the window appears asks once."),
             );
+            // (the web build keeps one catalog in the browser, with no backup schedule)
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                crate::dialog_frame::note(ui, RichText::new(crate::i18n::tr("New catalogs")).color(t.text_label));
+                row(ui, t, crate::i18n::tr("Back up catalog"), |ui| {
+                    use lcc_catalog::library::BackupSchedule as B;
+                    // (the same choices and words as Catalog Settings)
+                    let options: Vec<(B, &str)> = crate::catalog_ui::SCHEDULES
+                        .iter()
+                        .filter_map(|(key, label)| serde_json::from_value(json!(key)).ok().map(|v| (v, *label)))
+                        .collect();
+                    choices(ui, "settingsNewCatalogBackup", &options, &mut app.ui.settings.new_catalog_backup);
+                });
+                hint(ui, t, crate::i18n::tr("Applies to catalogs made from now on."));
+            }
         }
         // File ▸ Import Lightroom or Capture One Catalog… (#2672): the window that asks where a catalog goes, or not
         crate::dialog_frame::note(ui, RichText::new(crate::i18n::tr("When importing a Lightroom or Capture One catalog")).color(t.text_label));
@@ -2893,6 +2908,7 @@ fn switch_library(app: &mut LccApp, path: &str, demo: bool) -> Result<Value, Str
     crate::window_config::flush(app);
     crate::panel_widths::flush(app);
     app.session.close_library().map_err(|e| e.to_string())?;
+    let new_catalog = crate::catalog_ui::is_new_catalog(&dir);
     let opened = app.session.open_library(&dir, demo).map(|_| ()).map_err(|e| format!("{path}: {e}"));
     app.lightroom_last = None;
     app.lightroom_result = None;
@@ -2906,6 +2922,9 @@ fn switch_library(app: &mut LccApp, path: &str, demo: bool) -> Result<Value, Str
             Ok(_) => Err(err),
             Err(e) => Err(format!("{err}; reopening the previous catalog {} failed too: {e}", prev.display())),
         };
+    }
+    if new_catalog {
+        crate::catalog_ui::apply_new_catalog_defaults(app, &dir);
     }
     // Photo IDs are local to a catalog: pins cannot follow them into another library (a refused
     // or failed switch reopens the same catalog, so its pins stay).

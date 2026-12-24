@@ -2805,6 +2805,7 @@ mod tests {
     fn preset_hover_previews_and_create_preset_groups() {
         let mut h = demo([1400.0, 900.0]);
         let t = Duration::from_secs(10);
+        crate::tests_panels::hide_catalog_and_folders(&mut h.app);
         h.request("ui.set", json!({"view": "detail"}), t);
         // (preset groups start folded)
         let groups: Vec<String> = h.app.session.presets.iter().map(|p| format!("preset:{}", p.group)).collect();
@@ -2872,6 +2873,7 @@ mod tests {
     fn presets_panel_with_thousands_of_presets_builds_only_visible_rows() {
         let mut h = demo([1400.0, 900.0]);
         let t = Duration::from_secs(10);
+        crate::tests_panels::hide_catalog_and_folders(&mut h.app);
         let many = (0..5000)
             .map(|i| lcc_develop::Preset {
                 id: format!("user.big.{i}"),
@@ -2935,12 +2937,19 @@ mod tests {
         assert_eq!(r["ok"], true, "{r}");
         let smart = h.app.session.catalog.albums().find(|a| a.is_smart()).expect("smart album").id;
         assert_eq!(h.app.session.catalog.album_count(smart), n);
+        assert_eq!(h.app.session.source, lcc_engine::LibrarySource::Album(smart), "the new collection is shown");
+        // back to every photo for the rest
+        h.app.session.execute("library.source", &json!({"kind": "all"})).unwrap();
+        h.step();
         let r = h.request("ui.clickWidget", json!({"id": "dropdown:filter-faces"}), t);
         assert_eq!(r["ok"], true, "dropdown:filter-faces: {r}");
         h.request("engine.execute", json!({"command": "library.filter", "params": {"faces": "1"}}), t);
         assert_eq!(h.app.session.filter.faces.as_deref(), Some("1"));
         let chips = lcc_engine::filter_chips(&h.app.session.filter, &h.app.session.catalog);
         assert!(chips.iter().any(|c| c.label == "Faces: 1"));
+        // (the dropdown is still open: a click away from it would only close it)
+        h.request("ui.key", json!({"key": "Escape"}), t);
+        h.step();
         h.request("ui.clickWidget", json!({"id": "button:filterClear"}), t);
         assert_eq!(h.app.session.filter, Default::default());
         assert_eq!(h.app.session.visible_cloned().len(), all);
