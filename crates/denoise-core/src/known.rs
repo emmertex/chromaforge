@@ -238,6 +238,23 @@ pub fn by_sha256(sha256: &str) -> Option<DenoiserManifest> {
     all().into_iter().map(|k| k.manifest).find(|m| m.sha256.as_deref() == Some(sha256))
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Download {
+    pub id: String,
+    pub url: String,
+    /// Further sources of the same file, tried in order when the one before fails (unreachable, refused, or a file
+    /// whose size or SHA-256 isn't this one's). The file is kept only when its SHA-256 is [`Download::sha256`].
+    pub fallbacks: Vec<String>,
+    /// The name the file is kept under while it waits for the user to accept its terms.
+    pub file_name: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+pub fn host(url: &str) -> &str {
+    url.strip_prefix("https://").and_then(|r| r.split('/').next()).unwrap_or("")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,21 +333,4 @@ mod tests {
         assert!(both.iter().all(|u| u.ends_with(&format!("/{}", d.file_name))));
         assert!(!own_bayer().manifest.licence.notice.contains("  "), "one space between words");
     }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Download {
-    pub id: String,
-    pub url: String,
-    /// Further sources of the same file, tried in order when the one before fails (unreachable, refused, or a file
-    /// whose size or SHA-256 isn't this one's). The file is kept only when its SHA-256 is [`Download::sha256`].
-    pub fallbacks: Vec<String>,
-    /// The name the file is kept under while it waits for the user to accept its terms.
-    pub file_name: String,
-    pub size_bytes: u64,
-    pub sha256: String,
-}
-
-pub fn host(url: &str) -> &str {
-    url.strip_prefix("https://").and_then(|r| r.split('/').next()).unwrap_or("")
 }
