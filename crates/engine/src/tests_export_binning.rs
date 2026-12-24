@@ -172,3 +172,28 @@ fn an_offline_original_still_exports_from_the_picture_in_memory() {
     assert!(job.run().rendered.is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_original_lost_since_the_last_check_exports_from_the_picture_in_memory() {
+    let dir = scratch("lost");
+    let path = dng(&dir);
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [path]})).unwrap();
+    let id = lcc_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+    s.source_now(id, SourceLevel::Preview).unwrap();
+    s.media.availability.run_in_background(std::sync::Arc::new(|| {}));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let _ = s.media.availability.exists(&path);
+    while s.media.availability.peek(&path) != Some(true) {
+        assert!(std::time::Instant::now() < deadline, "the check never answered");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let expected = s.render_job(id, 400, 400, false, true).unwrap().source.load_source();
+    assert!(expected.is_ok());
+    std::fs::remove_file(&path).unwrap();
+    let job = s.export_job(id, 400, 400, Default::default(), Default::default()).unwrap();
+    assert!(matches!(job.source, SourceRef::File { .. }), "the old answer still says the file is there");
+    let rendered = job.run().rendered;
+    assert!(rendered.is_ok(), "{:?}", rendered.err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

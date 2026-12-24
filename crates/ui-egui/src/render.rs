@@ -4843,6 +4843,7 @@ mod extended_linear_tests {
                 denoise: None,
                 options: Default::default(),
                 reduced: None,
+                in_memory: None,
             },
             origin: lcc_catalog::Source::File { path: "/tmp/test.jpg".to_string() },
             info: Default::default(),

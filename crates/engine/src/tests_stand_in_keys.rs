@@ -690,6 +690,7 @@ fn a_stand_in_is_what_it_was_chosen_as_whatever_its_folder_is_called() {
             denoise,
             options,
             reduced,
+            in_memory: None,
         },
         other => other,
     };
@@ -707,9 +708,18 @@ fn a_stand_in_is_what_it_was_chosen_as_whatever_its_folder_is_called() {
             write_smart(&at)
         }
         let sent = match s.media.origin_ref(&photo, 512) {
-            SourceRef::File { path, content, max_edge, loader, fallback_fit, denoise, options, reduced, .. } => {
-                SourceRef::File { path, content, max_edge, loader, fallback: Some(proxy(at)), fallback_fit, denoise, options, reduced }
-            }
+            SourceRef::File { path, content, max_edge, loader, fallback_fit, denoise, options, reduced, .. } => SourceRef::File {
+                path,
+                content,
+                max_edge,
+                loader,
+                fallback: Some(proxy(at)),
+                fallback_fit,
+                denoise,
+                options,
+                reduced,
+                in_memory: None,
+            },
             other => other,
         };
         assert_eq!(sent.load_source().unwrap().stand_in, expected, "{what} sent to the worker");

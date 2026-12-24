@@ -1056,9 +1056,18 @@ struct SmartCounts {
 fn original_only(source: crate::media::SourceRef) -> Option<crate::media::SourceRef> {
     use crate::media::SourceRef;
     match source {
-        SourceRef::File { path, content, max_edge, loader, denoise, options, .. } => {
-            Some(SourceRef::File { path, content, max_edge, loader, fallback: None, fallback_fit: false, denoise, options, reduced: None })
-        }
+        SourceRef::File { path, content, max_edge, loader, denoise, options, .. } => Some(SourceRef::File {
+            path,
+            content,
+            max_edge,
+            loader,
+            fallback: None,
+            fallback_fit: false,
+            denoise,
+            options,
+            reduced: None,
+            in_memory: None,
+        }),
         SourceRef::Loaded(d) if d.info.is_some() && !d.from_proxy() && !d.reduced => Some(SourceRef::Loaded(d)),
         _ => None,
     }
@@ -1639,6 +1648,7 @@ mod tests {
             denoise: None,
             options: Default::default(),
             reduced: None,
+            in_memory: None,
         };
         assert!(run_photo(jobs), "the thumbnail rendered from the view's decoded source");
     }
