@@ -261,7 +261,7 @@ impl Profile {
 
 /// measured / profile at each radius, where the profile's fall-off is at least [`MIN_PROFILE_EV`].
 fn ratios(measured: &Profile, profile: &Profile) -> Vec<Option<f64>> {
-    measured.rings.iter().zip(&profile.rings).map(|(m, p)| (p.mean >= MIN_PROFILE_EV).then(|| m.mean / p.mean)).collect()
+    measured.rings.iter().zip(&profile.rings).map(|(m, p)| (p.mean >= MIN_PROFILE_EV).then_some(m.mean / p.mean)).collect()
 }
 
 /// The lens database's vignetting for the shot, sampled where the measured fall-off is, or why there is none.
