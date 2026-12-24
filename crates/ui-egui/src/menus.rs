@@ -1905,6 +1905,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 // a grid step: one column in Square Grid, the next rearrangement in Photo Grid (`next_thumb_size`)
                 if let Some(size) = crate::panels::grid::next_thumb_size(app, up) {
                     app.ui.thumb_size = size;
+                    app.grid_zoom.follow(crate::panels::grid_zoom::By::Keys);
                 }
                 return Some(Ok(json!({"size": app.ui.thumb_size})));
             }
