@@ -3,7 +3,7 @@
 use serde_json::json;
 
 use crate::Session;
-use crate::export::{ExportFormat, ExportOptions, export_photo};
+use crate::export::{ExportFormat, ExportOptions, export_photo, prepare_preview_at, written_size};
 use crate::tests_xmp::{synthetic_dng_with, synthetic_psd_with_metadata, temp_dir};
 
 fn jpeg_with_xmp(metadata: &lcc_meta::Metadata) -> Vec<u8> {
@@ -3169,4 +3169,38 @@ fn an_export_is_remembered_as_the_one_function_remembers_it() {
     // a call that is not an object is remembered as it came (nothing to strip), and does not panic
     s.remember_export(&json!(null), "/out", true, &ids);
     assert_eq!(remembered(&s), json!(null));
+}
+
+/// The size the Export tab writes beside its picture is the written file's own.
+#[test]
+fn written_size_is_the_exported_files_own() {
+    let dir = temp_dir("export-written-size");
+    let src = dir.join("Shot.dng");
+    std::fs::write(&src, synthetic_dng_with(None, Default::default())).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().next().unwrap().id;
+    for params in [
+        json!({"format": "jpeg", "longEdge": 20}),
+        json!({"format": "png"}),
+        json!({"format": "original"}),
+        json!({"format": "dng"}),
+        json!({"format": "dng", "dngCompression": "lossy", "longEdge": 20}),
+        json!({"format": "renderedDng", "longEdge": 20}),
+    ] {
+        let o = ExportOptions::from_json(&params);
+        let said = written_size(s.catalog.photo(id).unwrap(), &o);
+        let e = export_photo(&mut s, id, &o, 1).unwrap();
+        assert_eq!(said, (e.width, e.height), "{params}");
+    }
+}
+
+/// A preview asked for at a smaller size renders at that size, on the export's device.
+#[test]
+fn a_capped_preview_is_no_longer_than_asked() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let o = ExportOptions::default();
+    let p = prepare_preview_at(&mut s, id, &o, 100).unwrap().preview_as_exported_until(&|| false).unwrap();
+    assert_eq!(p.sdr.width.max(p.sdr.height), 100);
 }
