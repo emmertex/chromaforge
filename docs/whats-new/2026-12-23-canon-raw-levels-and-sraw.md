@@ -1,5 +1,5 @@
 ### Canon raws: levels, crop and white balance
-- Canon sRAW and mRAW files read As Shot temperature and tint from the white balance the camera recorded, instead of from a neutral value unrelated to the scene.
+- Canon sRAW and mRAW files read As Shot temperature and tint from the white balance the camera recorded, instead of from a neutral value unrelated to the scene. If you had already edited such a photo, its colours may change, and where the aspect crop now applies, masks and crops may sit differently.
 - An in-camera aspect ratio now crops an sRAW or mRAW file when the file states it in the picture's own pixels and the camera's JPEG has the same shape.
 - A CR2 with no measurable dark border takes the black level the camera recorded, where the app knows where to find it, so the picture is not washed out.
 - A CR3 that states no black or white level no longer counts lit border columns or bright masked rows when measuring it.

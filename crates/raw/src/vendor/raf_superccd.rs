@@ -27,8 +27,9 @@
 //!   ordinary upright mosaic. RGGB at (0, 0) and the centred `RawImageSize` window were read from dcraw 9.28's Fujifilm
 //!   branch (`identify()`: default filters, `left_margin = (raw_width - width) >> 2 << 1`) as a reference and
 //!   checked on the CC0 S200EXR sample (per-phase means, neighbour differences, camera-JPEG correlation).
-//! - The bit depth comes from the body (12 for the S2Pro, else 14), never from the samples: a frame with nothing
-//!   above 4095 is only dark.
+//! - The bit depth comes from the body (12 for the S2Pro, 14 for the others listed above), never from the samples: a
+//!   frame with nothing above 4095 is only dark. A body not listed is taken as 14-bit unless its brightest sample is
+//!   exactly the 12-bit ceiling, 4095.
 
 use super::raf::{Header, pair, record};
 use super::{active_rows, white_from_data};
@@ -121,6 +122,37 @@ fn samples(src: &[u8]) -> Vec<u16> {
     words.par_iter().map(|w| if le { u16::from_le_bytes(*w) } else { u16::from_be_bytes(*w) }).collect()
 }
 
+/// The bodies besides the S2Pro whose samples were seen to be 14-bit (names without spaces).
+const FOURTEEN_BIT: [&str; 13] = [
+    "FinePixE550",
+    "FinePixE900",
+    "FinePixF700",
+    "FinePixS3Pro",
+    "FinePixS5Pro",
+    "FinePixS5000",
+    "FinePixS5200",
+    "FinePixS5600",
+    "FinePixS6000fd",
+    "FinePixS6500fd",
+    "FinePixS7000",
+    "FinePixS9500",
+    "FinePixS9600",
+];
+
+/// The sample width of a body: by name for the ones measured. An unlisted body is 14-bit like all of those but the
+/// S2Pro, unless its brightest sample sits exactly on the 12-bit ceiling (a clipped 12-bit frame; a dark 14-bit one
+/// stops there only by chance).
+fn bit_depth(camera: &str, samples: &[u16]) -> u32 {
+    let name = camera.replace(' ', "");
+    if name.eq_ignore_ascii_case("FinePixS2Pro") {
+        12
+    } else if FOURTEEN_BIT.iter().any(|b| name.eq_ignore_ascii_case(b)) || samples.iter().max() != Some(&4095) {
+        14
+    } else {
+        12
+    }
+}
+
 pub(crate) fn decode(h: &Header, raw: &[u8], camera: &str, mode: Mode) -> Result<RawImage> {
     let full = pair(h, FULL_SIZE).ok_or_else(|| RawError::Corrupt("RAF without RawImageFullSize".into()))?;
     let layout = record(h, LAYOUT).unwrap_or_default();
@@ -145,7 +177,7 @@ pub(crate) fn decode(h: &Header, raw: &[u8], camera: &str, mode: Mode) -> Result
     crate::checked_samples(&[ow, oh, 3])?;
 
     let mut data = Vec::new();
-    let bits = if s2pro { 12 } else { 14 };
+    let bits = bit_depth(camera, &px);
     if let (Mode::Full, Some(s_row)) = (mode, dual) {
         let s_px: Vec<u16> = (0..oh).flat_map(|k| (0..ow).map(move |j| (k, j))).map(|(k, j)| used(2 * k + s_row, j)).collect();
         let white = white_from_data(&s_px, bits).max(1.0);
@@ -424,6 +456,23 @@ mod tests {
         let (f, i, strip) = (pairs(full.0, full.1), pairs(image.0, image.1), words(samples));
         let h = header(vec![(FULL_SIZE, &f), (IMAGE_SIZE, &i), (LAYOUT, &layout)], &strip);
         decode(&h, &strip, camera, mode)
+    }
+
+    /// Measured bodies are decided by name; only an unlisted one looks at its samples, and only for a brightest sample
+    /// exactly at the 12-bit ceiling.
+    #[test]
+    fn an_unlisted_body_is_12_bit_only_at_the_12_bit_ceiling() {
+        assert_eq!(bit_depth("FinePix F810", &[0, 4094]), 14);
+        assert_eq!(bit_depth("FinePix F810", &[0, 4095]), 12);
+        assert_eq!(bit_depth("FinePix F810", &[0, 4096]), 14);
+        assert_eq!(bit_depth("FinePix F810", &[]), 14);
+        for listed in FOURTEEN_BIT {
+            assert_eq!(bit_depth(listed, &[4095]), 14, "{listed}");
+        }
+        assert_eq!(bit_depth("FinePix S5 Pro", &[4095]), 14);
+        for s2 in ["FinePix S2Pro", "FINEPIX S2 PRO"] {
+            assert_eq!(bit_depth(s2, &[16383]), 12, "{s2}");
+        }
     }
 
     fn rgb_at(img: &RawImage, x: usize, y: usize) -> [u16; 3] {

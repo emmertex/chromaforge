@@ -239,7 +239,7 @@ fn is_exactly_packed(info: &ImageInfo, file_len: u64) -> bool {
 }
 
 /// The optically black columns left of the image area, for files without a BlackPoint: the first run, from the left,
-/// of columns that are neither saturated (a mean of at least 98 % of full scale: the 645Z has saturated lines outside
+/// of at least two (one of each colour-filter phase: a level needs both) columns that are neither saturated (a mean of at least 98 % of full scale: the 645Z has saturated lines outside
 /// its masked ones) nor empty (all zero), stopping two columns before the image area. Only the image area's rows
 /// count, so empty lines above and below the picture don't pull the level down. Empty when no column qualifies.
 fn black_columns(d: &[u16], w: usize, active: Rect, bits: u32) -> Range<usize> {
@@ -250,9 +250,16 @@ fn black_columns(d: &[u16], w: usize, active: Rect, bits: u32) -> Range<usize> {
         let sum: u64 = rows.filter_map(|y| d.get(y.checked_mul(w)?.checked_add(*x)?)).map(|&v| u64::from(v)).sum();
         sum > 0 && (sum as f64) < saturated
     };
-    let start = (0..end).find(usable).unwrap_or(end);
-    let stop = (start..end).find(|x| !usable(x)).unwrap_or(end);
-    start..stop
+    let mut from = 0;
+    while let Some(start) = (from..end).find(usable) {
+        let stop = (start..end).find(|x| !usable(x)).unwrap_or(end);
+        // a lone column beside a dead one has one phase only, and would give a black level of 0
+        if stop.saturating_sub(start) >= 2 {
+            return start..stop;
+        }
+        from = stop;
+    }
+    end..end
 }
 
 /// The colour-filter layout: IFD0's TIFF/EP tags, else the Exif `CFAPattern`, read from the first sample of the stored
@@ -748,6 +755,45 @@ mod tests {
         assert_eq!(black(256, 8, 16316), BlackLevel::uniform(0.0));
         // no room for masked columns at all
         assert_eq!(black(256, 3, 256), BlackLevel::uniform(0.0));
+    }
+
+    /// A level needs both column phases, so a lone usable column beside a dead one is passed over for the next run of
+    /// two or more; a run of exactly two is taken.
+    #[test]
+    fn a_lone_masked_column_beside_a_dead_one_is_passed_over() {
+        let black = |column: fn(usize) -> u16| {
+            let note: [(u16, &[u16]); 2] = [(CROP_ORIGIN, &[24, 16]), (CROP_SIZE, &[40, 32])];
+            let file = pef_with_note(
+                64,
+                64,
+                &note,
+                |x, y| {
+                    if !(16..48).contains(&y) {
+                        0
+                    } else if x < 22 {
+                        column(x)
+                    } else {
+                        9000
+                    }
+                },
+                |_, _| {},
+            );
+            decode(&file, Mode::Full).unwrap().black
+        };
+        assert_eq!(black(|x| if x == 1 { 0 } else { 256 }).values, vec![256.0; 4]);
+        assert_eq!(
+            black(|x| if x < 2 {
+                256
+            } else if x == 2 {
+                0
+            } else {
+                300
+            })
+            .values,
+            vec![256.0; 4]
+        );
+        // one usable column in all
+        assert_eq!(black(|x| if x == 0 { 256 } else { 0 }), BlackLevel::uniform(0.0));
     }
 
     /// Only one Bayer plane of 8 to 16 bits is decoded, whatever the compression.

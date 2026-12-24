@@ -220,16 +220,20 @@ mod tests {
     fn synthetic(model: &str, w: usize, h: usize, sample: impl Fn(usize, usize) -> u16) -> Vec<u8> {
         let (file_key, data_key_value, index) = (0x1234_5678u32, 0x9abc_def0u32, 7u8);
         let mut file = b"II*\x00\x08\x00\x00\x00".to_vec();
-        file.extend(3u16.to_le_bytes());
-        for (tag, kind, count, value) in [(0x100u16, 4u16, 1u32, w as u32), (0x101, 4, 1, h as u32), (0x110, 2, 9, 50)] {
+        file.extend(5u16.to_le_bytes());
+        // (Make and 14 bits a sample are what recognise the file as a Sony raw)
+        let entries = [(0x100u16, 4u16, 1u32, w as u32), (0x101, 4, 1, h as u32), (0x102, 3, 1, 14), (0x10f, 2, 5, 84), (0x110, 2, 9, 74)];
+        for (tag, kind, count, value) in entries {
             file.extend(tag.to_le_bytes());
             file.extend(kind.to_le_bytes());
             file.extend(count.to_le_bytes());
             file.extend(value.to_le_bytes());
         }
         file.extend([0; 4]);
-        assert_eq!(file.len(), 50);
+        assert_eq!(file.len(), 74);
         file.extend(model.bytes().chain(std::iter::repeat(0)).take(9));
+        file.resize(84, 0);
+        file.extend(b"SONY\0");
         file.resize(202_000, 0);
         file[200_896] = index;
         let at = 200_896 + 4 * usize::from(index);
@@ -279,6 +283,21 @@ mod tests {
         assert_eq!(d.len(), w * h);
         for (x, y) in [(0, 0), (58, 3), (59, 0), (60, 0), (59, 1), (w - 1, h - 1)] {
             assert_eq!(d[y * w + x], sample(x, y), "({x}, {y})");
+        }
+    }
+
+    /// The header probe measures the samples, so a partial read must not plan to leave any of them out, although the
+    /// file counts as ARW, whose header probe otherwise reads headers only.
+    #[test]
+    fn a_header_probe_plan_reads_the_whole_srf() {
+        for (model, left, iw) in [F828, V3] {
+            let file = synthetic(model, left + iw + 3, 8, |_, _| 100);
+            for loaded_to in [50_000, file.len()] {
+                let mut loaded = crate::sparse::Ranges::new();
+                loaded.insert(0, loaded_to as u64);
+                let plan = crate::sparse::header_plan(&file, &loaded);
+                assert_eq!(plan, crate::sparse::HeaderPlan::Whole("an SRF header probe reads its samples"), "{model} {loaded_to}");
+            }
         }
     }
 
