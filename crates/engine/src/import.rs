@@ -1594,7 +1594,15 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
             let mut c = c.clone();
             c.name = Path::new(&f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone());
             // a browsed file the library has the content of (or an earlier file here promotes) is a duplicate
-            let read = if c.local && hash.is_none() { probes.remove(&f).and_then(Result::ok).and_then(|i| i.content_hash) } else { None };
+            // (the probe read here is kept for the import that follows, as a new file's is)
+            let read = match probes.remove(&f) {
+                Some(Ok(info)) if c.local && hash.is_none() => {
+                    let h = info.content_hash.clone();
+                    kept.insert(f.clone(), info);
+                    h
+                }
+                _ => None,
+            };
             if c.local
                 && let Some(h) = hash.as_ref().or(read.as_ref())
             {

@@ -3188,9 +3188,10 @@ pub(crate) fn probe_still_valid(path: &str, info: &ProbeInfo) -> bool {
 
 /// The Import tab's browse probe (issue #2522): a file described as [`fs_hooks`]' probe describes it, but a
 /// TIFF-based raw (CR2, NEF, ARW, DNG, ORF…) is read without the inside of its image data
-/// ([`crate::sparse_read`]) and nothing is hashed. Anything else, or a raw whose directories don't parse or whose
-/// sparse read the probe refuses, is read whole (still unhashed). The import that takes a browsed file reads it
-/// again with the full probe, so what joins the library carries its hashes.
+/// ([`crate::sparse_read`]) and not hashed (its bytes are not the file's). Anything else, or a raw whose directories
+/// don't parse or whose sparse read the probe refuses, is read whole by the full probe, and keeps the hashes that read
+/// gave: an import or Add to My Photos then need not read it again. An import reads a browsed file that has no
+/// hashes again with the full probe, so what joins the library carries its hashes.
 pub fn fs_browse_probe() -> FileProbe {
     let (_, full) = fs_hooks();
     Arc::new(move |path: &str| browse_probe_file(path, &full, || {}))
@@ -3205,17 +3206,17 @@ fn browse_probe_file(path: &str, full: &FileProbe, after_stamp: impl FnOnce()) -
     let stamp = file_modified(path);
     after_stamp();
     if crate::import::is_video_name(path) || lcc_catalog::incoming::still_being_written(std::path::Path::new(path)) {
-        return full(path).map(|info| stamped(unhashed(info), stamp));
+        return full(path).map(|info| stamped(info, stamp));
     }
     // (the sparse buffer is the file's size, as the full probe's read: the same memory gate)
     let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
     let permit = crate::memory::work_gate().acquire_for_job(len).map_err(|e| format!("{path}: {e}"))?;
     let sparse = match crate::sparse_read::read(std::path::Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES) {
         Ok(Some(s)) => s,
-        // not a classic TIFF: the full probe (which takes its own permit), its hashes dropped
+        // not a classic TIFF: the full probe (which takes its own permit), its hashes kept
         Ok(None) => {
             drop(permit);
-            return full(path).map(|info| stamped(unhashed(info), stamp));
+            return full(path).map(|info| stamped(info, stamp));
         }
         Err(e) => return Err(format!("{path}: {e}")),
     };
@@ -3235,7 +3236,7 @@ fn browse_probe_file(path: &str, full: &FileProbe, after_stamp: impl FnOnce()) -
         Err(_) => {
             drop(sparse);
             drop(permit);
-            full(path).map(|info| stamped(unhashed(info), stamp))
+            full(path).map(|info| stamped(info, stamp))
         }
     }
 }
@@ -3243,13 +3244,6 @@ fn browse_probe_file(path: &str, full: &FileProbe, after_stamp: impl FnOnce()) -
 /// `info` with the modification time taken before its file was read ([`browse_probe_file`]).
 fn stamped(mut info: ProbeInfo, stamp: Option<String>) -> ProbeInfo {
     info.file_modified = stamp;
-    info
-}
-
-/// A probe without its hashes: a browse shows a file, it doesn't vouch for its bytes.
-fn unhashed(mut info: ProbeInfo) -> ProbeInfo {
-    info.content_hash = None;
-    info.sha1 = None;
     info
 }
 
@@ -6984,8 +6978,12 @@ pub(crate) mod tests {
         let (_, full) = fs_hooks();
         // a raw past the sparse read's minimum (read sparsely) and a small one (the whole-file fallback)
         for (name, (w, h)) in [("big.dng", (1024usize, 1100usize)), ("small.dng", (64, 48))] {
-            let dng = |base: u16| crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", vec![base; w * h], None, Default::default());
-            let (content, rewrite) = (dng(300), dng(900));
+            let dng = |seed: u16| {
+                crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", crate::tests_browse_hashes::noise(w * h, seed), None, Default::default())
+            };
+            // (the rewrite writes the same bytes: what counts is the time it leaves)
+            let content = dng(300);
+            let rewrite = content.clone();
             assert_eq!(content.len(), rewrite.len(), "{name}: the same size");
             let path = dir.path().join(name);
             std::fs::write(&path, &content).unwrap();
@@ -6998,7 +6996,9 @@ pub(crate) mod tests {
                 set_mtime(&rewriting, t0 + std::time::Duration::from_secs(5)).unwrap();
             })
             .expect("the raw probes");
-            assert!(info.content_hash.is_none(), "{name}: a browse probe carries no hash");
+            // (the sparse read hashes nothing; the whole-file fallback keeps the hash of the bytes it read, under the
+            // older time, so that probe is not reused either)
+            assert_eq!(info.content_hash.is_some(), name == "small.dng", "{name}: hashed only when read whole");
             assert_eq!(info.file_modified, before, "{name}: the time is the one before the rewrite");
             assert_ne!(file_modified(&p), before, "{name}: the file has another time now");
             assert!(!probe_still_valid(&p, &info), "{name}: so the probe is not reused");

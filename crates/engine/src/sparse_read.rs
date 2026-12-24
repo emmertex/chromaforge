@@ -27,6 +27,11 @@ const MAX_IFDS: usize = 256;
 /// Entries in one directory at most.
 const MAX_ENTRIES: u64 = 4096;
 
+/// Values (directory offsets, block offsets and byte counts) read in one walk at most, all
+/// directories together: what the walk holds and reads is bounded by this, not by what a file
+/// claims. A raw lists a few thousand; a file that lists more is read whole.
+const MAX_VALUES: u64 = 1 << 18;
+
 /// A file smaller than this is read whole: skipping saves nothing worth the extra reads.
 const MIN_SIZE: u64 = 2 * 1024 * 1024;
 
@@ -174,6 +179,8 @@ fn image_blocks(f: &mut std::fs::File, head: &[u8], len: u64) -> Result<Option<V
     let mut todo = vec![u64::from(first)];
     let mut seen = std::collections::HashSet::new();
     let mut blocks = Vec::new();
+    // one budget for the whole walk (a crafted file may point every entry at one long list)
+    let mut budget = MAX_VALUES;
     while let Some(off) = todo.pop() {
         if off == 0 {
             continue;
@@ -185,13 +192,19 @@ fn image_blocks(f: &mut std::fs::File, head: &[u8], len: u64) -> Result<Option<V
         let (list, next) = entries;
         for e in &list {
             if SUB_IFD_TAGS.contains(&e.tag) {
-                let Some(subs) = values(f, order, e, len)? else { return Ok(None) };
+                let Some(subs) = values(f, order, e, len, &mut budget)? else { return Ok(None) };
+                // no more directories waiting than the walk would ever follow
+                if todo.len().saturating_add(subs.len()) > MAX_IFDS {
+                    return Ok(None);
+                }
                 todo.extend(subs);
             }
         }
         for (off_tag, count_tag) in BLOCK_TAGS {
             let (Some(o), Some(c)) = (list.iter().find(|e| e.tag == off_tag), list.iter().find(|e| e.tag == count_tag)) else { continue };
-            let (Some(offs), Some(counts)) = (values(f, order, o, len)?, values(f, order, c, len)?) else { return Ok(None) };
+            let (Some(offs), Some(counts)) = (values(f, order, o, len, &mut budget)?, values(f, order, c, len, &mut budget)?) else {
+                return Ok(None);
+            };
             if offs.len() != counts.len() {
                 return Ok(None);
             }
@@ -233,17 +246,19 @@ fn read_ifd(f: &mut std::fs::File, order: Order, off: u64, len: u64) -> Result<O
 }
 
 /// An entry's values as unsigned integers (SHORT, LONG or IFD), read from the file when they
-/// don't fit in the entry. `None`: another type, or values outside the file.
-fn values(f: &mut std::fs::File, order: Order, e: &Entry, len: u64) -> Result<Option<Vec<u64>>, std::io::Error> {
+/// don't fit in the entry, and taken from the walk's `budget` before anything is read. `None`:
+/// another type, values outside the file, or more than the budget has left.
+fn values(f: &mut std::fs::File, order: Order, e: &Entry, len: u64, budget: &mut u64) -> Result<Option<Vec<u64>>, std::io::Error> {
     let size: u64 = match e.kind {
         3 => 2,      // SHORT
         4 | 13 => 4, // LONG, IFD
         _ => return Ok(None),
     };
     let count = u64::from(e.count);
-    if count == 0 || count > 1 << 20 {
+    if count == 0 || count > *budget {
         return Ok(None);
     }
+    *budget -= count;
     let total = size * count;
     let data = if total <= 4 {
         e.value.to_vec()
@@ -361,6 +376,51 @@ mod tests {
         b[next..next + 4].copy_from_slice(&8u32.to_le_bytes());
         std::fs::write(&path, &b).unwrap();
         assert!(read(&path, u64::MAX).unwrap().is_none());
+    }
+
+    /// A little-endian TIFF of `len` bytes, one directory at 8 whose `n` entries (tag `tag`, LONG)
+    /// each point at the same list of `count` values at `list`, the values all `value`.
+    fn tiff_pointing_at_one_list(len: usize, tag: u16, n: u16, count: u32, list: u32, value: u32) -> Vec<u8> {
+        let mut b = vec![0u8; len];
+        b[..8].copy_from_slice(&[b'I', b'I', 42, 0, 8, 0, 0, 0]);
+        b[8..10].copy_from_slice(&n.to_le_bytes());
+        for i in 0..usize::from(n) {
+            let at = 10 + i * 12;
+            b[at..at + 2].copy_from_slice(&tag.to_le_bytes());
+            b[at + 2..at + 4].copy_from_slice(&4u16.to_le_bytes());
+            b[at + 4..at + 8].copy_from_slice(&count.to_le_bytes());
+            b[at + 8..at + 12].copy_from_slice(&list.to_le_bytes());
+        }
+        let (s, e) = (list as usize, list as usize + count as usize * 4);
+        for c in b[s..e].as_chunks_mut::<4>().0 {
+            c.copy_from_slice(&value.to_le_bytes());
+        }
+        b
+    }
+
+    /// A crafted file whose every entry names one long list (the review of #2536: gigabytes before
+    /// the directory limit was looked at) is left to a whole read, with bounded work: each list is
+    /// taken from one budget for the whole walk, and no more directories wait than are followed.
+    #[test]
+    fn a_hostile_tiff_is_left_to_a_whole_read_without_a_large_allocation() {
+        let dir = lcc_testkit::TempDir::new("lc-sparse-read-hostile");
+        let path = dir.path().join("hostile.tif");
+        let list = 64 * 1024;
+        // 4096 SubIFDs entries, each a list of 2^20 directory offsets (all one directory)
+        let b = tiff_pointing_at_one_list(list as usize + (4 << 20), 330, 4096, 1 << 20, list, 8);
+        std::fs::write(&path, &b).unwrap();
+        let t = std::time::Instant::now();
+        assert!(read(&path, u64::MAX).unwrap().is_none(), "sub-directory lists past the budget");
+        // a list within the budget that names more directories than are ever followed
+        let b = tiff_pointing_at_one_list(4 << 20, 330, 1, (MAX_IFDS + 1) as u32, list, 8);
+        std::fs::write(&path, &b).unwrap();
+        assert!(read(&path, u64::MAX).unwrap().is_none(), "more waiting directories than are followed");
+        // strips: offsets and byte counts past the budget across the walk
+        let mut b = tiff_pointing_at_one_list(list as usize + (2 << 20), 273, 2, (MAX_VALUES / 2) as u32 + 1, list, 0);
+        b[10 + 12..10 + 14].copy_from_slice(&279u16.to_le_bytes());
+        std::fs::write(&path, &b).unwrap();
+        assert!(read(&path, u64::MAX).unwrap().is_none(), "block lists past the budget");
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
     }
 
     /// A probe sees the same file in a sparse read as in the whole file: a DNG with an XMP packet,
