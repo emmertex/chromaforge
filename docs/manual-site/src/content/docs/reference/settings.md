@@ -34,6 +34,7 @@ sidebar:
 - **At launch**: open the last catalog, or **Ask me** (lists recent catalogs with when each was last opened, and a click on one opens it; the **X** on a row, shown on the
   highlighted row and the one under the pointer, or on every row on a touch screen, removes it from the list and leaves the catalog where it is;
   holding Alt/Option as the window appears asks once).
+- **New catalogs ▸ Back up catalog**: the backup schedule a catalog starts with (never, every time the app exits, once a day, once a week, once a month; once a week unless you change it). It applies to catalogs made from now on, including the new one a Lightroom or Capture One import can make; a catalog that already exists keeps its own schedule. Change one catalog's schedule in **Edit ▸ Catalog Settings…**.
 - **When importing a Lightroom or Capture One catalog**: ask where it goes, or always merge into the open catalog.
 
 ### Startup and updates
@@ -256,8 +257,8 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
   lists them); `view.toolProfileEdit {op, …}` changes your own. The Modern layout's cards show their sections whole.
 
 ### Tool Row and Masking
-- **Tool Row**: show or hide each button under the histogram (Crop, Remove, Red Eye, Masking, Browse Profiles, and
-  the Compact layout's Reset). Edit always stays. Right-click the row to do the same (`panel.show`). Drag a button
+- **Tool Row**: show or hide each button under the histogram (Crop, Remove, Red Eye, Masking, Browse Profiles and
+  Reset). Edit can't be hidden. Right-click any button of the row to do the same (`panel.show`). Hiding the tool in use goes back to the Edit panels, and starting a hidden tool (from its key or menu) shows its button again. Drag a button
   along the row to move it, in the Classic and Compact layouts alike; a line shows where it lands (`panel.order`).
   The order is saved with the catalog.
 - **Detach the mask list** (off by default): the masks show in a window of their own over the photo, which you can

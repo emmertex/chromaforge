@@ -808,6 +808,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         // the content's background comes before the cells and headers, which sit above it, so only a
         // click on empty space reaches it
         let (area, area_resp) = ui.allocate_exact_size(vec2(ui.available_width(), total_h), Sense::click());
+        app.popup_shield.photo(&area_resp);
         // named for screen readers (and the accessibility test): it is the grid itself
         area_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, crate::i18n::tr("Grid")));
         empty_click = area_resp.clicked();
@@ -1266,6 +1267,7 @@ pub(crate) fn selection_ring(p: &egui::Painter, t: &Tokens, photo: Rect, state: 
 fn group_header(app: &mut LccApp, ui: &mut egui::Ui, run: &DateRun, ids: &[PhotoId], r: Rect, pinned: bool) {
     let t = Tokens::get(ui.ctx());
     let resp = ui.interact(r, egui::Id::new(("group-header", run.start, pinned)), Sense::click());
+    app.popup_shield.photo(&resp);
     crate::widgets::announce(&resp, if run.key.is_empty() { crate::i18n::tr("Unknown date").to_string() } else { run.key.clone() });
     if !pinned {
         register(ui.ctx(), format!("group:{}", if run.key.is_empty() { "unknown" } else { &run.key }), r);
@@ -1664,6 +1666,7 @@ fn cell(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool,
     if crate::libtools::paint_cell(app, ui, &resp, id) {
         return;
     }
+    app.popup_shield.photo(&resp);
     if resp.clicked() {
         let m = ui.input(|i| i.modifiers);
         // on the picture: this photo becomes the active one and a selection stays; on the frame: this photo alone

@@ -959,22 +959,8 @@ pub(crate) fn decode_levels(bytes: &[u8], mode: Mode, v8_levels: bool) -> Result
     };
     // decrypted for the copies' agreement check too, not only when a plain field is missing: a few dozen kB, found by
     // reading only three `SR2Private` entries (see `sr2::SubIfd::read`)
-    let (mut sony_lens, warp) = super::arw_lens::corrections(bytes, tiff.order, (raw, tiff.bigtiff), sr2(), &model, geometry);
-    // The ILCE-7RM6's tables follow other conventions, measured against its camera JPEGs ([`super::arw_lens_rm6`]);
-    // its allowlist and `arw_lens`'s are disjoint, so at most one of them produces an opcode. Both the image framing
-    // and the table geometry must stay within the validated 3:2 scope.
-    let rm6: Vec<crate::Opcode> = if linear_rgb || !super::arw_lens::is_3_2(crop) {
-        Vec::new()
-    } else {
-        let lens = metadata.lens_model.as_deref();
-        super::arw_lens_rm6::lens_opcodes(raw, &model, lens, metadata.focal_length, Rect::new(0, 0, w, h), reference)
-    };
-    if !rm6.is_empty()
-        && let Some(record) = sony_lens.as_mut()
-    {
-        // distortion only: its lateral CA planes are off (see `arw_lens_rm6::lens_opcodes`)
-        record.distortion.status = crate::lens_metadata::SonyLensStatus::Applied;
-    }
+    let shot = (model.as_str(), metadata.lens_model.as_deref(), metadata.focal_length);
+    let (sony_lens, warp) = super::arw_lens::corrections(bytes, tiff.order, (raw, tiff.bigtiff), sr2(), shot, geometry);
     let img = RawImage {
         format: RawFormat::Arw,
         width: w,
@@ -1002,7 +988,7 @@ pub(crate) fn decode_levels(bytes: &[u8], mode: Mode, v8_levels: bool) -> Result
         linearized: false,
         pixel_aspect: 1.0,
         // only validated components become opcodes (see `arw_lens`, and `arw_lens_rm6` for the ILCE-7RM6)
-        opcodes: OpcodeLists { list3: warp.into_iter().chain(rm6).collect(), ..Default::default() },
+        opcodes: OpcodeLists { list3: warp.into_iter().collect(), ..Default::default() },
         metadata,
         lens_metadata: LensMetadata { sony: sony_lens },
     };

@@ -1298,6 +1298,35 @@ fn show_one(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"count": s.visible().len()}))
 }
 
+/// [`show_source`], noted for Go Back.
+fn choose_source(s: &mut Session, p: &Value) -> Result<Value> {
+    let before = crate::view::SourceHistory::params_of(s);
+    let r = show_source(s, p)?;
+    let after = crate::view::SourceHistory::params_of(s);
+    s.source_history.chose(before, after);
+    Ok(r)
+}
+
+/// `show: true` on a command that made a collection: shows it, as choosing its row would. The switch is its own
+/// view step, so the first Undo returns to what was shown and the next takes the collection away (without one, undoing
+/// the creation would leave All Photographs). `keep_bar`: the filter bar stays as it is, also where a new source would
+/// start unfiltered (Lock Filters off).
+pub(crate) fn show_made(s: &mut Session, p: &Value, id: AlbumId, keep_bar: bool) -> Result<()> {
+    if !bool_or(p, "show", false) {
+        return Ok(());
+    }
+    let before = s.view_state();
+    let bar = keep_bar.then(|| (s.filter.clone(), s.shelved_filter.clone()));
+    choose_source(s, &json!({"kind": "album", "id": id.0}))?;
+    if let Some((filter, shelved)) = bar {
+        s.filter = lcc_catalog::Filter { album: None, ..filter };
+        s.shelved_filter = shelved;
+        s.keep_active_in_view();
+    }
+    s.view_changed("library.source", before);
+    Ok(())
+}
+
 fn can_source_back(s: &Session) -> std::result::Result<(), String> {
     if s.source_history.can_back() { Ok(()) } else { Err("no earlier source".into()) }
 }
@@ -1328,13 +1357,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{kind: all|recentlyAdded|previousImport|previousExport|quickCollection|album|recentlyDeleted|picks|memories|missing|libraryFolder, id?: albumId, day?: MM-DD (for memories), path?: a path from library.folders (for libraryFolder), subfolders?: bool (for libraryFolder: Show Photos in Subfolders), mode?: replace|toggle (toggle: add the source to those shown, or take it out)} or {sources: [{kind, id?, path?, subfolders?}, …]}: show several together, each photo of any of them once (recentlyDeleted, memories and missing can't join others: asked with others, the first such is shown alone and the result says so in `replaced`; a source that is gone drops out, listed in `dropped`) → {count, sources?, replaced?, dropped?}",
             always,
-            |s, p| {
-                let before = crate::view::SourceHistory::params_of(s);
-                let r = show_source(s, p)?;
-                let after = crate::view::SourceHistory::params_of(s);
-                s.source_history.chose(before, after);
-                Ok(r)
-            }
+            |s, p| choose_source(s, p)
         ),
         cmd!(
             "library.memories",
@@ -2616,7 +2639,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Collection",
             ["File"],
             None,
-            "{name, parent?: folderId, folder?: bool, addSelected?: bool} → {id, skipped} (skipped: Local photos of the selection, which albums can't hold)",
+            "{name, parent?: folderId, folder?: bool, addSelected?: bool, show?: bool (show the new collection, default false; a set, still empty, is not shown)} → {id, skipped} (skipped: Local photos of the selection, which albums can't hold)",
             always,
             |s, p| {
                 let name = str_param(p, "name").unwrap_or("Untitled Collection").trim().to_string();
@@ -2651,6 +2674,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         },
                     },
                 )?;
+                if !folder {
+                    show_made(s, p, id, false)?;
+                }
                 Ok(json!({"id": id.0, "skipped": skipped}))
             }
         ),
@@ -2659,7 +2685,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate Collection",
             [],
             None,
-            "{id, name?}: a copy beside the original: a regular collection (same photos and Custom Order), a smart collection (same rules) or a collection set (everything inside it, same order and nesting, as one undo step; saved creations are not copied) → {id, skipped} (skipped: creations left out of a set copy)",
+            "{id, name?, show?: bool (show the copy, default false)}: a copy beside the original: a regular collection (same photos and Custom Order), a smart collection (same rules) or a collection set (everything inside it, same order and nesting, as one undo step; saved creations are not copied) → {id, skipped} (skipped: creations left out of a set copy)",
             always,
             |s, p| {
                 const C: &str = "album.duplicate";
@@ -2685,6 +2711,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "Duplicate Collection"
                 };
                 s.commit(label, if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } })?;
+                show_made(s, p, root, false)?;
                 Ok(json!({"id": root.0, "skipped": skipped}))
             }
         ),
@@ -2693,7 +2720,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Smart Collection…",
             [],
             None,
-            "{name, rules?: partial Filter (rating, ratingOp, flag, label, kind, edited, keyword, camera, lens, dateFrom, dateTo, date, text, album, ruleSet: {match: all|any|none, rules: [{field, op, value} | {group: ruleSet}]}; see album.ruleFields), parent?: folderId}: without `rules`, saves the current view (source + filter)",
+            "{name, rules?: partial Filter (rating, ratingOp, flag, label, kind, edited, keyword, camera, lens, dateFrom, dateTo, date, text, album, ruleSet: {match: all|any|none, rules: [{field, op, value} | {group: ruleSet}]}; see album.ruleFields), parent?: folderId, show?: bool (show the new collection, default false)}: without `rules`, saves the current view (source + filter)",
             always,
             |s, p| {
                 let name = str_param(p, "name").unwrap_or("Smart Collection").trim().to_string();
@@ -2709,6 +2736,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let id = s.catalog.alloc_album_id();
                 let album = Album { parent, smart: Some(Box::new(rules)), ..Album::new(id, name) };
                 s.commit("New Smart Collection", Op::AddAlbum { album })?;
+                show_made(s, p, id, p.get("rules").is_none())?;
                 Ok(json!({"id": id.0, "count": s.catalog.album_count(id)}))
             }
         ),
@@ -3130,7 +3158,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Quick Collection…",
             [],
             None,
-            "{name?: album name (default \"Quick Collection\"), clear?: bool (default true)}: a new album holding the Quick Collection's photos, which is then cleared; one undo step → {id, count}",
+            "{name?: album name (default \"Quick Collection\"), clear?: bool (default true), show?: bool (show the new collection, default false)}: a new album holding the Quick Collection's photos, which is then cleared; one undo step → {id, count}",
             always,
             |s, p| {
                 let quick = s.catalog.quick_collection();
@@ -3148,6 +3176,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     ops.push(Op::SetAlbumCover { id: q, cover: None });
                 }
                 s.commit("Save Quick Collection", Op::Batch { ops })?;
+                show_made(s, p, id, false)?;
                 Ok(json!({"id": id.0, "count": photos.len()}))
             }
         ),

@@ -95,31 +95,28 @@ fn edge_cell_read(i: u32, wo: u32, eo: u32, so: u32, pw: u32, ph: u32, shift: f3
     var s_h = 0.0;
     var e_h = 0.0;
     for (var dy = 0u; dy < 3u; dy++) {
-        if (cy + dy < 1u || cy + dy - 1u >= ph) {
-            continue;
-        }
-        let yy = cy + dy - 1u;
-        for (var dx = 0u; dx < 3u; dx++) {
-            if (cx + dx < 1u || cx + dx - 1u >= pw) {
-                continue;
+        if (cy + dy >= 1u && cy + dy - 1u < ph) {
+            let yy = cy + dy - 1u;
+            for (var dx = 0u; dx < 3u; dx++) {
+                if (cx + dx >= 1u && cx + dx - 1u < pw) {
+                    let j = yy * pw + cx + dx - 1u;
+                    let a = select(side, 1.0 - 2.0 * side, dx == 1u) * select(side, 1.0 - 2.0 * side, dy == 1u);
+                    let t = aux[wo + j] + shift;
+                    let e = aux[eo + j];
+                    if (t == t && e == e && abs(t) < 1e30 && abs(e) < 1e30) {
+                        let z = min(abs((t - own) / pf(F_EDGE_READ_TONE)), 8.0);
+                        let g = exp(-0.5 * z * z);
+                        let k = a * (g + pf(F_EDGE_READ_FLOOR));
+                        sum += k;
+                        s_n += k * t;
+                        e_n += k * e;
+                        all += a;
+                        held += a * g;
+                        s_h += a * g * t;
+                        e_h += a * g * e;
+                    }
+                }
             }
-            let j = yy * pw + cx + dx - 1u;
-            let a = select(side, 1.0 - 2.0 * side, dx == 1u) * select(side, 1.0 - 2.0 * side, dy == 1u);
-            let t = aux[wo + j] + shift;
-            let e = aux[eo + j];
-            if (!(t == t && e == e && abs(t) < 1e30 && abs(e) < 1e30)) {
-                continue;
-            }
-            let z = min(abs((t - own) / pf(F_EDGE_READ_TONE)), 8.0);
-            let g = exp(-0.5 * z * z);
-            let k = a * (g + pf(F_EDGE_READ_FLOOR));
-            sum += k;
-            s_n += k * t;
-            e_n += k * e;
-            all += a;
-            held += a * g;
-            s_h += a * g * t;
-            e_h += a * g * e;
         }
     }
     if (!(sum > 1e-30) || !(all > 0.0)) {
@@ -581,17 +578,15 @@ fn measured_mixer(o: u32, rgb: vec3<f32>, strength: f32) -> vec3<f32> {
     var changed = false;
     for (var k = 0u; k < 3u; k++) {
         let t = o + 18u + k * MT_STEP;
-        if (aux[t] == 0.0) {
-            continue;
+        if (aux[t] != 0.0) {
+            let d = mt_lookup(t + 1u, h0, s, v);
+            if (any(d != vec3<f32>(0.0))) {
+                changed = true;
+                h += d.x;
+                s = clamp(s + d.y, 0.0, 1.0);
+                v *= exp(clamp(d.z, -20.0, 20.0));
+            }
         }
-        let d = mt_lookup(t + 1u, h0, s, v);
-        if (all(d == vec3<f32>(0.0))) {
-            continue;
-        }
-        changed = true;
-        h += d.x;
-        s = clamp(s + d.y, 0.0, 1.0);
-        v *= exp(clamp(d.z, -20.0, 20.0));
     }
     if (!changed) {
         return rgb;
@@ -624,39 +619,34 @@ fn local_point_colors(d0: vec3<f32>, i: u32, n: u32) -> vec3<f32> {
         let rec = pu(F_LPOINT_OFF) + m * LOCAL_POINT_WORDS;
         let np = min(u32(aux[rec]), 8u);
         let kind = aux[rec + 1u];
-        if (np == 0u && kind == 0.0) {
-            continue;
-        }
         let a = min(masks[m * n + i], 1.0);
-        if (a <= 0.0) {
-            continue;
-        }
-        if (kind == 2.0) {
-            if (any) {
-                d = oklab_inv(vec3<f32>(lch.x, lch.y * cos(lch.z), lch.y * sin(lch.z)));
-                any = false;
+        if ((np != 0u || kind != 0.0) && !(a <= 0.0)) {
+            if (kind == 2.0) {
+                if (any) {
+                    d = oklab_inv(vec3<f32>(lch.x, lch.y * cos(lch.z), lch.y * sin(lch.z)));
+                    any = false;
+                }
+                d = measured_mixer(bitcast<u32>(aux[rec + 2u]), d, a);
             }
-            d = measured_mixer(bitcast<u32>(aux[rec + 2u]), d, a);
-            if (np == 0u) {
-                continue;
+            if (kind != 2.0 || np != 0u) {
+                if (!any) {
+                    let lab = oklab(d);
+                    let c0 = sqrt(lab.y * lab.y + lab.z * lab.z);
+                    // (atan2(0, 0) is undefined in WGSL: a neutral pixel's hue is 0, as on the CPU)
+                    lch = vec3<f32>(lab.x, c0, select(atan2(lab.z, lab.y), 0.0, c0 == 0.0));
+                    any = true;
+                }
+                if (kind == 1.0) {
+                    lch = local_mixer(rec + 2u, lch, a);
+                }
+                for (var k = 0u; k < np; k++) {
+                    var w: array<f32, POINT_WORDS>;
+                    for (var j = 0u; j < POINT_WORDS; j++) {
+                        w[j] = aux[rec + LOCAL_POINT_SAMPLES + k * POINT_WORDS + j];
+                    }
+                    lch = point_apply(w, lch, a);
+                }
             }
-        }
-        if (!any) {
-            let lab = oklab(d);
-            let c0 = sqrt(lab.y * lab.y + lab.z * lab.z);
-            // (atan2(0, 0) is undefined in WGSL: a neutral pixel's hue is 0, as on the CPU)
-            lch = vec3<f32>(lab.x, c0, select(atan2(lab.z, lab.y), 0.0, c0 == 0.0));
-            any = true;
-        }
-        if (kind == 1.0) {
-            lch = local_mixer(rec + 2u, lch, a);
-        }
-        for (var k = 0u; k < np; k++) {
-            var w: array<f32, POINT_WORDS>;
-            for (var j = 0u; j < POINT_WORDS; j++) {
-                w[j] = aux[rec + LOCAL_POINT_SAMPLES + k * POINT_WORDS + j];
-            }
-            lch = point_apply(w, lch, a);
         }
     }
     if (!any) {
@@ -1254,15 +1244,47 @@ fn out_of_gamut(r: vec3<f32>, t: f32) -> bool {
     return t < 0.995 && (hi - lo) > 0.02 * max(abs(hi), 1e-3) && hi - lo > 1e-3 && (lo < -1e-3 || (hi > 1.0 && lo < 1.0));
 }
 
-@compute @workgroup_size(16, 16)
-fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+// The kernel is three functions in a row, with only the colour between them: `finish_scene` (scene side up to the tone
+// map), `finish_colour` (the colour tools) and `finish_output` (output side). Cards run all three in `main`. WARP, DX12's
+// software adapter, gets them as `finish_a`, `finish_a2` and `finish_b` with the colour kept in buffers, because it
+// renders this kernel wrongly or never finishes it in larger pieces (#2550). Size alone doesn't explain it: with the cut
+// only before the gamut map, the scene part (7611 FXC instruction slots, under the roughly 9600 where the whole kernel
+// started to fail) still came out wrong, and so did it with its `continue`s written as `if`s. It came out right once it
+// was cut again before the post-tone colour map.
+struct MaskSums {
+    lt: array<f32, MASK_SUMS>,
+    tint_on: bool,
+    tint_dir: vec2<f32>,
+    tint_amt: f32,
+}
+
+// The masks' weighted terms at a pixel (both halves of the scene side read them).
+fn mask_sums(mi: u32, mn: u32) -> MaskSums {
+    var lt: array<f32, MASK_SUMS>;
+    var tint_on = false;
+    var tint_dir = vec2<f32>(0.0, 0.0);
+    var tint_amt = 0.0;
+    let nm = pu(F_NMASK);
+    for (var m = 0u; m < nm; m++) {
+        let a = masks[m * mn + mi];
+        if (!(a <= 0.0)) {
+            let t = pu(F_MASK_OFF) + m * MASK_TERMS;
+            for (var k = 0u; k < MASK_SUMS; k++) {
+                lt[k] += a * aux[t + k];
+            }
+            if (aux[t + MASK_SUMS] > 0.0) {
+                tint_on = true;
+                tint_dir = vec2<f32>(aux[t + MASK_SUMS + 1u], aux[t + MASK_SUMS + 2u]);
+                tint_amt = a * aux[t + MASK_SUMS + 3u];
+            }
+        }
+    }
+    return MaskSums(lt, tint_on, tint_dir, tint_amt);
+}
+
+fn finish_scene(x: u32, y: u32) -> vec3<f32> {
     let w = pu(F_W);
     let h = pu(F_H);
-    let x = gid.x;
-    let y = gid.y + pu(F_Y0);
-    if (x >= w || y >= h) {
-        return;
-    }
     let i = y * w + x;
     let n = w * h;
     // the mask planes' stride and this band's first pixel in `masks`: the whole image's planes
@@ -1279,26 +1301,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let l0 = l_pre + ev;
 
     // --- local (mask) contributions
-    var lt: array<f32, MASK_SUMS>;
-    var tint_on = false;
-    var tint_dir = vec2<f32>(0.0, 0.0);
-    var tint_amt = 0.0;
     let nm = pu(F_NMASK);
-    for (var m = 0u; m < nm; m++) {
-        let a = masks[m * mn + mi];
-        if (a <= 0.0) {
-            continue;
-        }
-        let t = pu(F_MASK_OFF) + m * MASK_TERMS;
-        for (var k = 0u; k < MASK_SUMS; k++) {
-            lt[k] += a * aux[t + k];
-        }
-        if (aux[t + MASK_SUMS] > 0.0) {
-            tint_on = true;
-            tint_dir = vec2<f32>(aux[t + MASK_SUMS + 1u], aux[t + MASK_SUMS + 2u]);
-            tint_amt = a * aux[t + MASK_SUMS + 3u];
-        }
-    }
+    var lt = mask_sums(mi, mn).lt;
     let l_exp = lt[0];
     let l_temp = lt[1];
     let l_tint = lt[2];
@@ -1393,19 +1397,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (lt[6] != 0.0 || lt[7] != 0.0) {
         for (var m = 0u; m < nm; m++) {
             let a = masks[m * mn + mi];
-            if (a <= 0.0) {
-                continue;
-            }
-            let t = pu(F_MASK_OFF) + m * MASK_TERMS;
-            let wh = aux[t + 6u];
-            let bl = aux[t + 7u];
-            if (wh != 0.0) {
-                let wt = sstep(aux[t + MASK_TONE], aux[t + MASK_TONE + 1u], l1);
-                delta += a * wh * 1.5 * wt * sqrt(wt);
-            }
-            if (bl != 0.0) {
-                let bt = 1.0 - sstep(aux[t + MASK_TONE + 2u], aux[t + MASK_TONE + 3u], l1);
-                delta += a * bl * 1.5 * bt;
+            if (!(a <= 0.0)) {
+                let t = pu(F_MASK_OFF) + m * MASK_TERMS;
+                let wh = aux[t + 6u];
+                let bl = aux[t + 7u];
+                if (wh != 0.0) {
+                    let wt = sstep(aux[t + MASK_TONE], aux[t + MASK_TONE + 1u], l1);
+                    delta += a * wh * 1.5 * wt * sqrt(wt);
+                }
+                if (bl != 0.0) {
+                    let bt = 1.0 - sstep(aux[t + MASK_TONE + 2u], aux[t + MASK_TONE + 3u], l1);
+                    delta += a * bl * 1.5 * bt;
+                }
             }
         }
     }
@@ -1481,7 +1484,26 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // (V17's negative-Exposure lift: the lightness of the lifted tone, the colour of the unlifted one)
         d = negev_keep_colour(d, tone_map(c * exp2(lift)));
     }
+    return d;
+}
 
+// The second half of the scene side: from the tone-mapped colour to the colour the output side takes.
+fn finish_colour(x: u32, y: u32, d0: vec3<f32>) -> vec3<f32> {
+    let w = pu(F_W);
+    let h = pu(F_H);
+    let i = y * w + x;
+    let n = w * h;
+    let mn = select(n, pu(F_MASK_N), pu(F_MASK_N) != 0u);
+    let mi = i - pu(F_MASK_I0);
+    let nm = pu(F_NMASK);
+    let peak = pf(F_PEAK);
+    let hdr = peak > 1.0;
+    var ms = mask_sums(mi, mn);
+    var lt = ms.lt;
+    let tint_on = ms.tint_on;
+    let tint_dir = ms.tint_dir;
+    let tint_amt = ms.tint_amt;
+    var d = d0;
     // --- a base curve's post-tone colour map (OkLab chroma gain and hue shift; the same as in finish.rs)
     if (pu(F_COLOUR_MAP) != 0u) {
         d = colour_map_apply(d);
@@ -1604,7 +1626,21 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (pu(F_PPCURVES) != 0u || pu(F_LEVELS_PP) != 0u) {
         d = curves_in_prophoto(d, hdr);
     }
+    return d;
+}
 
+fn finish_output(x: u32, y: u32, d: vec3<f32>) {
+    let w = pu(F_W);
+    let h = pu(F_H);
+    let i = y * w + x;
+    let n = w * h;
+    let mn = select(n, pu(F_MASK_N), pu(F_MASK_N) != 0u);
+    let mi = i - pu(F_MASK_I0);
+    let nm = pu(F_NMASK);
+    let peak = pf(F_PEAK);
+    let hdr = peak > 1.0;
+    let deep = pu(F_DEEP) != 0u;
+    let curve_wide = pu(F_CURVE_WIDE) != 0u;
     // --- gamut map to the output space (desaturate towards luminance until in range);
     // soft proofing maps into the proof space first and shows that in the output space
     // (warn: 0 none, 1 destination gamut, 2 display gamut)
@@ -1741,6 +1777,63 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         dither8 = bayer_dither(ox + x, oy + y);
     }
     out[i] = enc8(e.x, dither8) | (enc8(e.y, dither8) << 8u) | (enc8(e.z, dither8) << 16u) | (255u << 24u);
+}
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = pu(F_W);
+    let h = pu(F_H);
+    let x = gid.x;
+    let y = gid.y + pu(F_Y0);
+    if (x >= w || y >= h) {
+        return;
+    }
+    finish_output(x, y, finish_colour(x, y, finish_scene(x, y)));
+}
+
+@compute @workgroup_size(16, 16)
+fn finish_a(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = pu(F_W);
+    let h = pu(F_H);
+    let x = gid.x;
+    let y = gid.y + pu(F_Y0);
+    if (x >= w || y >= h) {
+        return;
+    }
+    let d = finish_scene(x, y);
+    let o = 3u * (y * w + x);
+    out[o] = bitcast<u32>(d.x);
+    out[o + 1u] = bitcast<u32>(d.y);
+    out[o + 2u] = bitcast<u32>(d.z);
+}
+
+@compute @workgroup_size(16, 16)
+fn finish_a2(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = pu(F_W);
+    let h = pu(F_H);
+    let x = gid.x;
+    let y = gid.y + pu(F_Y0);
+    if (x >= w || y >= h) {
+        return;
+    }
+    let o = 3u * (y * w + x);
+    let d = finish_colour(x, y, vec3<f32>(img[o], img[o + 1u], img[o + 2u]));
+    out[o] = bitcast<u32>(d.x);
+    out[o + 1u] = bitcast<u32>(d.y);
+    out[o + 2u] = bitcast<u32>(d.z);
+}
+
+@compute @workgroup_size(16, 16)
+fn finish_b(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = pu(F_W);
+    let h = pu(F_H);
+    let x = gid.x;
+    let y = gid.y + pu(F_Y0);
+    if (x >= w || y >= h) {
+        return;
+    }
+    let o = 3u * (y * w + x);
+    finish_output(x, y, vec3<f32>(img[o], img[o + 1u], img[o + 2u]));
 }
 
 // `Lut3d::apply` (trilinear) on the LUT profile's table in `aux` (red fastest).

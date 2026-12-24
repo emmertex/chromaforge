@@ -15,14 +15,14 @@
 //!   (`ShpC` points); the input range is written as 0..=255.
 
 use crate::error::{PsdError, Result};
-use crate::io::{Reader, WriteExt};
+use crate::io::{Reader, WriteExt, read_utf16_name};
 
 /// Most contours read from one file.
 pub const MAX_CONTOURS: usize = 4096;
 /// Most points in one contour (the counts are 16-bit; Photoshop allows far fewer).
 pub const MAX_POINTS: usize = 256;
 /// Longest name read or written, in UTF-16 code units.
-pub const MAX_NAME_UNITS: usize = 1024;
+pub const MAX_NAME_UNITS: usize = crate::io::MAX_NAME_UNITS;
 
 /// One contour point: input (horizontal) and output (vertical), `0..=255`, and whether the curve
 /// passes smoothly through it (`false` = a corner).
@@ -47,26 +47,13 @@ pub struct ShcContour {
 
 fn read_name(r: &mut Reader<'_>) -> Result<String> {
     let n = u64::from(r.u32()?);
-    r.check_count(n, 2)?;
-    let n = usize::try_from(n).map_err(|_| PsdError::LimitExceeded("contour name length"))?;
-    let mut units = Vec::with_capacity(n.min(MAX_NAME_UNITS));
-    // The last unit read, not the last one kept: past the cap the counted null is read but not kept.
-    let mut last = None;
-    for _ in 0..n {
-        let u = r.u16()?;
-        last = Some(u);
-        if units.len() < MAX_NAME_UNITS {
-            units.push(u);
-        }
-    }
-    // A count that leaves out the terminator: the null follows.
-    if last != Some(0) && r.peek_rest().get(..2) == Some(&[0, 0]) {
+    let name = read_utf16_name(r, n, MAX_NAME_UNITS)?;
+    // A count that leaves out the terminator: the null follows. (Only contour names do this: the
+    // spec's Unicode string counts its null, other writers don't.)
+    if !name.terminated && r.peek_rest().get(..2) == Some(&[0, 0]) {
         r.u16()?;
     }
-    while units.last() == Some(&0) {
-        units.pop();
-    }
-    Ok(String::from_utf16_lossy(&units))
+    Ok(name.text)
 }
 
 /// Parse an `.shc` file. Bad signatures, unknown versions, truncation and impossible counts are
