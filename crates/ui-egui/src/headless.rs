@@ -2935,6 +2935,10 @@ mod tests {
         assert_eq!(r["ok"], true, "{r}");
         let smart = h.app.session.catalog.albums().find(|a| a.is_smart()).expect("smart album").id;
         assert_eq!(h.app.session.catalog.album_count(smart), n);
+        assert_eq!(h.app.session.source, lcc_engine::LibrarySource::Album(smart), "the new collection is shown");
+        // back to every photo for the rest
+        h.app.session.execute("library.source", &json!({"kind": "all"})).unwrap();
+        h.step();
         let r = h.request("ui.clickWidget", json!({"id": "dropdown:filter-faces"}), t);
         assert_eq!(r["ok"], true, "dropdown:filter-faces: {r}");
         h.request("engine.execute", json!({"command": "library.filter", "params": {"faces": "1"}}), t);

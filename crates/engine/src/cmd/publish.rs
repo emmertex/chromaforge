@@ -550,6 +550,7 @@ pub(crate) fn create_collection(s: &mut Session, p: &Value) -> Result<Value> {
         x.collections.push(CollectionConfig { album, folder, sidecars: Default::default() });
     }
     save(s, &dir, &cfg, C)?;
+    super::library::show_made(s, p, album, false)?;
     status_json(s, &cfg, album)
 }
 
@@ -1436,7 +1437,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Published Collection…",
             [],
             None,
-            "{service: id | name, name, parent?: a collection set (folder album id) inside the service's set, addSelected?: bool, rules?: smart-collection rules as album.createSmart takes them (a smart published collection publishes what they match; not with addSelected)}: a published collection (an album in the service's set) → publish.status",
+            "{service: id | name, name, parent?: a collection set (folder album id) inside the service's set, addSelected?: bool, rules?: smart-collection rules as album.createSmart takes them (a smart published collection publishes what they match; not with addSelected), show?: bool (show the new collection, default false)}: a published collection (an album in the service's set) → publish.status",
             always,
             create_collection
         ),

@@ -38,9 +38,13 @@ pub fn footer(app: &mut LccApp, ui: &mut egui::Ui) {
 }
 
 pub fn import_item(app: &mut LccApp, ui: &mut egui::Ui, parent: Option<u64>) {
-    if app.services.pick_list_file.is_some() && ui.button(crate::i18n::tr("Import Collection Definition…")).clicked() {
-        choose_definition_to_import(app, ui.ctx(), parent);
-        ui.close();
+    if app.services.pick_list_file.is_some() {
+        let row = ui.button(crate::i18n::tr("Import Collection Definition…"));
+        crate::widgets::register(ui.ctx(), "button:importCollection", row.rect);
+        if row.clicked() {
+            choose_definition_to_import(app, ui.ctx(), parent);
+            ui.close();
+        }
     }
 }
 
@@ -66,7 +70,7 @@ pub(crate) fn choose_definition_to_import(app: &mut LccApp, ctx: &egui::Context,
         Err(e) => app.toast_error(ctx, e),
     };
     let now = |s: &mut crate::Services| s.pick_list_file.as_mut().map(|f| f());
-    crate::pick::choose(app, ctx, "album.importDefinition", &json!({"parent": parent}), "path", req, now, Some(answer));
+    crate::pick::choose(app, ctx, "album.importDefinition", &json!({"parent": parent, "show": true}), "path", req, now, Some(answer));
 }
 
 /// Export Collection Definition…: the file comes back as `album.exportDefinition` of collection `id`.
