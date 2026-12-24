@@ -1708,6 +1708,10 @@ mod tests {
                 (id, raw, jpg)
             };
             let (a, b) = (pair("IMG_1"), pair("IMG_2"));
+            // files of the other pair's names that the disk does answer for
+            for name in ["IMG_2.CR3", "IMG_2.JPG"] {
+                add_test_photo(&mut s, &write(&tmp.path.join("elsewhere"), name));
+            }
             let locked = tmp.path.join("locked");
             add_test_photo(&mut s, &write(&locked, hidden));
             std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
