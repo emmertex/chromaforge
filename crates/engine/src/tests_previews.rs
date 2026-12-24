@@ -104,7 +104,7 @@ fn one_to_one_pixels_equal_export_pixels_on_corpus_raws() {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/raw"));
     let Ok(rd) = std::fs::read_dir(&dir) else {
-        eprintln!("skipped: no raw corpus at {}", dir.display());
+        lcc_testkit::skip!(Corpus, "no raw corpus at {}", dir.display());
         return;
     };
     // (LCC_CORPUS_RAW_COUNT files, sorted by name; default 3: each is a full-size render)
@@ -114,7 +114,7 @@ fn one_to_one_pixels_equal_export_pixels_on_corpus_raws() {
     let step = (files.len() / count.max(1)).max(1);
     let files: Vec<_> = files.into_iter().step_by(step).take(count).collect();
     if files.is_empty() {
-        eprintln!("skipped: empty raw corpus");
+        lcc_testkit::skip!(Corpus, "empty raw corpus at {}", dir.display());
         return;
     }
     // (the filesystem loader: without it no file decodes)
@@ -136,7 +136,7 @@ fn one_to_one_previews_are_discarded_on_their_own() {
     let id = ids[0];
     let p = s.catalog.photo(id).unwrap().clone();
     s.execute("library.buildPreviews", &json!({"size": "full", "ids": [id.0], "wait": true})).unwrap();
-    let full = Session::full_view_key(&p);
+    let full = Session::full_view_key(&p, s.view_terms(&p));
     // (the view preview is written once the render hands it over)
     assert!(s.media.rendered.contains(full), "1:1 preview built");
     let img = s.media.rendered.get(full).unwrap();
@@ -209,6 +209,7 @@ fn preview_build_makes_the_thumbnail_from_the_views_source() {
     assert!(jobs[0].view_cache.is_some(), "the view renders first");
     jobs[1].source = SourceRef::File {
         path: "/nonexistent/photo.arw".into(),
+        content: lcc_preview::Hash128(0),
         max_edge: 512,
         loader: None,
         fallback: None,

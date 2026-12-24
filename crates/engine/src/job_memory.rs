@@ -75,12 +75,28 @@ pub struct MachineMemory {
     pub android: bool,
 }
 
+/// The system's memory-pressure reading. When there is none, the safeguard that scales a budget by pressure is off,
+/// so say why (once per process, at info level: a desktop without a cgroup pressure file is normal) instead of
+/// letting "not measured" pass for "normal".
+pub(crate) fn system_pressure() -> Option<lcc_sysmem::PressureReading> {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    match lcc_sysmem::pressure::try_pressure() {
+        Ok(reading) => Some(reading),
+        Err(why) => {
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::info!("memory pressure is not measured here ({why:?}); jobs are not held back by it");
+            }
+            None
+        }
+    }
+}
+
 impl MachineMemory {
     /// This computer, now. Reading the cache budget for the first time also sets the caches' limits.
     pub fn here() -> Self {
         Self {
             total: lcc_sysmem::total_memory(),
-            pressure: lcc_sysmem::pressure(),
+            pressure: system_pressure(),
             mem_available: lcc_sysmem::mem_available(),
             container: lcc_sysmem::limits::binding_cgroup().map(|(limit, headroom)| Container { limit, headroom }),
             standing: crate::memory::budget() as u64,

@@ -57,7 +57,7 @@ fn install(s: &mut Session, id: &str) -> Value {
     install_bytes(s, id, &invert_module(id))
 }
 
-fn install_bytes(s: &mut Session, id: &str, bytes: &[u8]) -> Value {
+pub(crate) fn install_bytes(s: &mut Session, id: &str, bytes: &[u8]) -> Value {
     // a directory of this call's own: tests run in parallel and may install the same id
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

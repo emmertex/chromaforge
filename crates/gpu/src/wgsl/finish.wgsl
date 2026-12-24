@@ -1960,7 +1960,10 @@ fn tone_keeping_hue(p: vec3<f32>) -> vec3<f32> {
     let b = p[hi];
     if (b > a) {
         let share = clamp((p[mid] - a) / (b - a), 0.0, 1.0);
-        t[mid] = t[lo] + (t[hi] - t[lo]) * share;
+        let kept = t[lo] + (t[hi] - t[lo]) * share;
+        // (not `t[mid] = kept`: FXC, DirectX 12's shader compiler, rejects a vector channel written at a
+        // computed index, error X3500, and then no kernel is used at all)
+        t = select(t, vec3<f32>(kept), vec3<bool>(mid == 0u, mid == 1u, mid == 2u));
     }
     return t;
 }

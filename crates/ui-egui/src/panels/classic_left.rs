@@ -373,10 +373,14 @@ fn collections_plus(app: &mut LccApp, ui: &mut egui::Ui, ar: Rect, viewport: Rec
     let mut hdr = crate::panels::classic::key_layout(ui, area);
     let plus = icon_button(&mut hdr, "albumNew", Icon::Plus, side.map_or(vec2(26.0, 26.0), |s| vec2(s, s)), false, true, "Create Collection");
     egui::Popup::menu(&plus).show(|ui| {
-        if ui.button(crate::i18n::tr("Create Collection…")).clicked() {
+        let row = ui.button(crate::i18n::tr("Create Collection…"));
+        crate::widgets::register(ui.ctx(), "button:newCollection", row.rect);
+        if row.clicked() {
             app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: false, parent: None, include_selected: true });
         }
-        if ui.button(crate::i18n::tr("Create Smart Collection…")).clicked() {
+        let row = ui.button(crate::i18n::tr("Create Smart Collection…"));
+        crate::widgets::register(ui.ctx(), "button:newSmartCollection", row.rect);
+        if row.clicked() {
             app.ui.dialog = Some(crate::state::Dialog::SmartRules {
                 id: None,
                 name: String::new(),
@@ -385,10 +389,14 @@ fn collections_plus(app: &mut LccApp, ui: &mut egui::Ui, ar: Rect, viewport: Rec
                 publish: None,
             });
         }
-        if ui.button(crate::i18n::tr("Create Smart Collection from Filter…")).clicked() {
+        let row = ui.button(crate::i18n::tr("Create Smart Collection from Filter…"));
+        crate::widgets::register(ui.ctx(), "button:newSmartFromFilter", row.rect);
+        if row.clicked() {
             app.ui.dialog = Some(crate::state::Dialog::NewSmartAlbum { name: String::new(), parent: None });
         }
-        if ui.button(crate::i18n::tr("Create Collection Set…")).clicked() {
+        let row = ui.button(crate::i18n::tr("Create Collection Set…"));
+        crate::widgets::register(ui.ctx(), "button:newCollectionSet", row.rect);
+        if row.clicked() {
             app.ui.dialog = Some(crate::state::Dialog::NewAlbum { name: String::new(), folder: true, parent: None, include_selected: false });
         }
         crate::panels::collections::import_item(app, ui, None);

@@ -183,6 +183,10 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
     {
         return Err(bad("library.import", e));
     }
+    let subfolder = str_param(p, "subfolder").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
+    if let Some(e) = subfolder.as_deref().and_then(crate::import::subfolder_error) {
+        return Err(bad("library.import", e));
+    }
     let metadata_preset = str_param(p, "metadataPreset").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     if let Some(n) = &metadata_preset
         && !s.metadata_presets.iter().any(|m| m.name.eq_ignore_ascii_case(n))
@@ -206,6 +210,7 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         presets,
         keywords: strs(p, "keywords"),
         destination: str_param(p, "destination").map(str::to_string),
+        subfolder,
         organize,
         rename: str_param(p, "rename").map(str::to_string),
         rename_start,
@@ -1293,6 +1298,35 @@ fn show_one(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"count": s.visible().len()}))
 }
 
+/// [`show_source`], noted for Go Back.
+fn choose_source(s: &mut Session, p: &Value) -> Result<Value> {
+    let before = crate::view::SourceHistory::params_of(s);
+    let r = show_source(s, p)?;
+    let after = crate::view::SourceHistory::params_of(s);
+    s.source_history.chose(before, after);
+    Ok(r)
+}
+
+/// `show: true` on a command that made a collection: shows it, as choosing its row would. The switch is its own
+/// view step, so the first Undo returns to what was shown and the next takes the collection away (without one, undoing
+/// the creation would leave All Photographs). `keep_bar`: the filter bar stays as it is, also where a new source would
+/// start unfiltered (Lock Filters off).
+pub(crate) fn show_made(s: &mut Session, p: &Value, id: AlbumId, keep_bar: bool) -> Result<()> {
+    if !bool_or(p, "show", false) {
+        return Ok(());
+    }
+    let before = s.view_state();
+    let bar = keep_bar.then(|| (s.filter.clone(), s.shelved_filter.clone()));
+    choose_source(s, &json!({"kind": "album", "id": id.0}))?;
+    if let Some((filter, shelved)) = bar {
+        s.filter = lcc_catalog::Filter { album: None, ..filter };
+        s.shelved_filter = shelved;
+        s.keep_active_in_view();
+    }
+    s.view_changed("library.source", before);
+    Ok(())
+}
+
 fn can_source_back(s: &Session) -> std::result::Result<(), String> {
     if s.source_history.can_back() { Ok(()) } else { Err("no earlier source".into()) }
 }
@@ -1323,13 +1357,7 @@ pub fn specs() -> Vec<CommandSpec> {
             None,
             "{kind: all|recentlyAdded|previousImport|previousExport|quickCollection|album|recentlyDeleted|picks|memories|missing|libraryFolder, id?: albumId, day?: MM-DD (for memories), path?: a path from library.folders (for libraryFolder), subfolders?: bool (for libraryFolder: Show Photos in Subfolders), mode?: replace|toggle (toggle: add the source to those shown, or take it out)} or {sources: [{kind, id?, path?, subfolders?}, …]}: show several together, each photo of any of them once (recentlyDeleted, memories and missing can't join others: asked with others, the first such is shown alone and the result says so in `replaced`; a source that is gone drops out, listed in `dropped`) → {count, sources?, replaced?, dropped?}",
             always,
-            |s, p| {
-                let before = crate::view::SourceHistory::params_of(s);
-                let r = show_source(s, p)?;
-                let after = crate::view::SourceHistory::params_of(s);
-                s.source_history.chose(before, after);
-                Ok(r)
-            }
+            |s, p| choose_source(s, p)
         ),
         cmd!(
             "library.memories",
@@ -2611,7 +2639,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Collection",
             ["File"],
             None,
-            "{name, parent?: folderId, folder?: bool, addSelected?: bool} → {id, skipped} (skipped: Local photos of the selection, which albums can't hold)",
+            "{name, parent?: folderId, folder?: bool, addSelected?: bool, show?: bool (show the new collection, default false; a set, still empty, is not shown)} → {id, skipped} (skipped: Local photos of the selection, which albums can't hold)",
             always,
             |s, p| {
                 let name = str_param(p, "name").unwrap_or("Untitled Collection").trim().to_string();
@@ -2646,6 +2674,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         },
                     },
                 )?;
+                if !folder {
+                    show_made(s, p, id, false)?;
+                }
                 Ok(json!({"id": id.0, "skipped": skipped}))
             }
         ),
@@ -2654,7 +2685,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Duplicate Collection",
             [],
             None,
-            "{id, name?}: a copy beside the original: a regular collection (same photos and Custom Order), a smart collection (same rules) or a collection set (everything inside it, same order and nesting, as one undo step; saved creations are not copied) → {id, skipped} (skipped: creations left out of a set copy)",
+            "{id, name?, show?: bool (show the copy, default false)}: a copy beside the original: a regular collection (same photos and Custom Order), a smart collection (same rules) or a collection set (everything inside it, same order and nesting, as one undo step; saved creations are not copied) → {id, skipped} (skipped: creations left out of a set copy)",
             always,
             |s, p| {
                 const C: &str = "album.duplicate";
@@ -2680,6 +2711,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     "Duplicate Collection"
                 };
                 s.commit(label, if ops.len() == 1 { ops.remove(0) } else { Op::Batch { ops } })?;
+                show_made(s, p, root, false)?;
                 Ok(json!({"id": root.0, "skipped": skipped}))
             }
         ),
@@ -2688,7 +2720,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Smart Collection…",
             [],
             None,
-            "{name, rules?: partial Filter (rating, ratingOp, flag, label, kind, edited, keyword, camera, lens, dateFrom, dateTo, date, text, album, ruleSet: {match: all|any|none, rules: [{field, op, value} | {group: ruleSet}]}; see album.ruleFields), parent?: folderId}: without `rules`, saves the current view (source + filter)",
+            "{name, rules?: partial Filter (rating, ratingOp, flag, label, kind, edited, keyword, camera, lens, dateFrom, dateTo, date, text, album, ruleSet: {match: all|any|none, rules: [{field, op, value} | {group: ruleSet}]}; see album.ruleFields), parent?: folderId, show?: bool (show the new collection, default false)}: without `rules`, saves the current view (source + filter)",
             always,
             |s, p| {
                 let name = str_param(p, "name").unwrap_or("Smart Collection").trim().to_string();
@@ -2704,6 +2736,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let id = s.catalog.alloc_album_id();
                 let album = Album { parent, smart: Some(Box::new(rules)), ..Album::new(id, name) };
                 s.commit("New Smart Collection", Op::AddAlbum { album })?;
+                show_made(s, p, id, p.get("rules").is_none())?;
                 Ok(json!({"id": id.0, "count": s.catalog.album_count(id)}))
             }
         ),
@@ -3125,7 +3158,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Quick Collection…",
             [],
             None,
-            "{name?: album name (default \"Quick Collection\"), clear?: bool (default true)}: a new album holding the Quick Collection's photos, which is then cleared; one undo step → {id, count}",
+            "{name?: album name (default \"Quick Collection\"), clear?: bool (default true), show?: bool (show the new collection, default false)}: a new album holding the Quick Collection's photos, which is then cleared; one undo step → {id, count}",
             always,
             |s, p| {
                 let quick = s.catalog.quick_collection();
@@ -3143,6 +3176,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     ops.push(Op::SetAlbumCover { id: q, cover: None });
                 }
                 s.commit("Save Quick Collection", Op::Batch { ops })?;
+                show_made(s, p, id, false)?;
                 Ok(json!({"id": id.0, "count": photos.len()}))
             }
         ),
@@ -3470,7 +3504,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Photos",
             ["File"],
             Some("Cmd+Shift+I"),
-            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source, only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`); dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {caption} {headline} {category} {keywords} {copyright} {job_title} {location} {city} {state} {country} {serial} {alt_text} {extended_description} {description_writer} {shutter} {aperture} {focal} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, presetProfile?: bool (a preset's camera profile replaces the raw's; default false: each raw keeps its body's camera profile through the presets), presets?: [presetId] (a stack applied in order after `preset`, one History step each; a browsed photo joining the library gets the presets, keywords and metadata preset too, on top of its own culling and edits, and copied or moved its record follows its file), recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has (a duplicate, one restored from Recently Deleted, one joined from a browsed folder) is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], cameraProfile?: auto (default: each body's own camera profile, else the camera's default) | {all: camera profile id} (every raw of that profile's camera) | {perBody: {body (as profiles.bodies lists it): camera profile id}}, for this import only; a raw whose XMP sidecar sets develop settings keeps its own, onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits, relinked to the file when its own is gone (a file with the same content as a trashed photo whose own file, outside the library's folder, is still there is a photo of its own and imported as new); skip = leave it there and say so, fresh = delete the trashed record and import the file as new), importDuplicates?: bool (false by default = Lightroom's Don't Import Suspected Duplicates: a file whose content the library already has is skipped; true imports it as a new photo; a path already in the library, or a photo in Recently Deleted, is still handled as above), companions?: bool (treat JPEGs next to raw files as companions of the raw, issue #1692: a JPEG with a raw's name beside it is not a photo of its own but the raw's (one thumbnail, one face scan, one set of metadata), and travels with it through copy / move and rename; a raw the library already has is pointed at the JPEG; default = the library's setting, catalog.settings' rawJpegCompanions, on like Lightroom Classic's; a file with a browsed record always joins as its own photo)} → {imported, renameNext? (with rename: the number the next file would get, one above the highest given out), duplicates: [{path, existing, reason, existingDeleted?}], companions?: [{path, raw?}] (JPEGs taken as their raw's companions), restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), album?}",
+            "{paths: [file or folder (recursive)], mode?: add|copy|move (add = reference the files in place; copy = into the library's Originals/YYYY/YYYY-MM-DD/; move = as copy, then each original and its XMP sidecars are removed from the source, only after the copy is verified (a hard link on the same volume, else copied, synced and compared byte for byte) and its catalog record is saved; failed, duplicate and unchecked files keep their sources; a taken name gets -1, -2…; undo removes the photos from the library but leaves the files at the destination), destination?: folder for copies / moves, subfolder?: one folder name made inside the destination, the organize folders inside it (Lightroom Classic's Into Subfolder; plain text made a safe folder name; no `/`), organize?: date (YYYY/YYYY-MM-DD) | month (YYYY/YYYY-MM) | flat | a folder template, e.g. `{date:%Y}/{date:%Y%m%d}` → 2026/20260114 (the template's `/` make the folders, each level expanded with the rename tokens and made a safe folder name: never outside the destination; must be relative, no `..`; a level with missing metadata is `unknown`); dated by capture time, else the import time, rename?: file-name template for copies, original extension added (tokens: {name} {num} {seq} {seq:N} {date} {date:%Y%m%d} {folder} {camera} {lens} {iso} {rating} {title} {creator} {caption} {headline} {category} {keywords} {copyright} {job_title} {location} {city} {state} {country} {serial} {alt_text} {extended_description} {description_writer} {shutter} {aperture} {focal} {ext}; photo.renameTokens explains each; blank = keep names), renameStart?: 1 (must fit this platform; later files are reported failed if the sequence runs out), metadataPreset?: name, dng?: bool (copy raws as DNG; copy only), local?: bool (browsing: the photos stay out of the library, like library.browse; not with move), album?: albumId, albumName?: new album, preset?: presetId, presetProfile?: bool (a preset's camera profile replaces the raw's; default false: each raw keeps its body's camera profile through the presets), presets?: [presetId] (a stack applied in order after `preset`, one History step each; a browsed photo joining the library gets the presets, keywords and metadata preset too, on top of its own culling and edits, and copied or moved its record follows its file), recipe?: [{id: a plain develop control (develop.controls; no white balance, geometry or crop), value}] (a batch-edit recipe: each control is set to its value, clamped to the control's range, on every photo this import adds, after its sidecar, camera default and preset, as one extra History step named Import adjustments; a photo the library already has (a duplicate, one restored from Recently Deleted, one joined from a browsed folder) is not changed; a control a recipe may not name is refused before anything is imported; preset.saveRecipe keeps a recipe for reuse), keywords?: [..], cameraProfile?: auto (default: each body's own camera profile, else the camera's default) | {all: camera profile id} (every raw of that profile's camera) | {perBody: {body (as profiles.bodies lists it): camera profile id}}, for this import only; a raw whose XMP sidecar sets develop settings keeps its own, onDeleted?: restore|skip|fresh (a file that is in Recently Deleted: restore (default) = bring the photo back with its edits, relinked to the file when its own is gone (a file with the same content as a trashed photo whose own file, outside the library's folder, is still there is a photo of its own and imported as new); skip = leave it there and say so, fresh = delete the trashed record and import the file as new), importDuplicates?: bool (false by default = Lightroom's Don't Import Suspected Duplicates: a file whose content the library already has is skipped; true imports it as a new photo; a path already in the library, or a photo in Recently Deleted, is still handled as above), companions?: bool (treat JPEGs next to raw files as companions of the raw, issue #1692: a JPEG with a raw's name beside it is not a photo of its own but the raw's (one thumbnail, one face scan, one set of metadata), and travels with it through copy / move and rename; a raw the library already has is pointed at the JPEG; default = the library's setting, catalog.settings' rawJpegCompanions, on like Lightroom Classic's; a file with a browsed record always joins as its own photo)} → {imported, renameNext? (with rename: the number the next file would get, one above the highest given out), duplicates: [{path, existing, reason, existingDeleted?}], companions?: [{path, raw?}] (JPEGs taken as their raw's companions), restored?: [photoId], failed, skipped: {unreadable, unsupported} (what the folder walk left out, as library.importPreview counts it; a file named in paths is always tried, so it is never counted here), warnings?: [{path, code: cameraProfile|uprightGeometry|unmappedXmp, profile?, mode?: off|auto|level|vertical|full|guided|unknown, fields?}], moved?: [{from, to, sidecars?}], kept?: [{path, reason}] (move: sources left in place and why), album?}",
             always,
             |s, p| {
                 let req = import_params(s, p)?;

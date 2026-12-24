@@ -299,7 +299,8 @@ fn the_delete_key_deletes_without_collections_removes_from_collections_and_refus
 #[test]
 fn the_docs_hold_the_same_table_as_the_engine() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/source-rules.md");
-    let doc = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    // a Windows checkout may have CRLF line endings
+    let doc = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())).replace("\r\n", "\n");
     let (begin, end) = ("<!-- source-rules:begin -->\n", "<!-- source-rules:end -->");
     let at = doc.find(begin).expect("the begin marker") + begin.len();
     let to = doc[at..].find(end).expect("the end marker") + at;

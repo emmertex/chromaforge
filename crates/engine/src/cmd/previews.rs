@@ -296,9 +296,9 @@ pub(crate) fn jobs_for(s: &mut Session, id: lcc_catalog::PhotoId, edge: Option<u
     // a 1:1 preview is kept under its own key, to be discarded on its own
     if edge.is_none()
         && let Some(j) = view.as_mut()
-        && let Some((_, key)) = j.view_cache.as_mut()
+        && let Some(view) = j.view_cache.as_ref()
     {
-        *key = Session::full_view_key(&p);
+        j.view_cache = Some(view.rekeyed(Session::full_view_kept(&p, s.view_terms(&p))));
     }
     // the larger render goes first: the one after it renders from the source it loaded (see
     // `run_photo`), which must not be smaller than what it needs
@@ -311,11 +311,11 @@ pub(crate) fn jobs_for(s: &mut Session, id: lcc_catalog::PhotoId, edge: Option<u
 pub(crate) fn already_built(jobs: &[RenderJob]) -> bool {
     !jobs.is_empty()
         && jobs.iter().all(|j| {
-            if let Some((cache, key)) = &j.view_cache {
+            if let Some(view) = &j.view_cache {
                 let want = j.request.max_w.max(j.request.max_h) as f64;
-                cache.dims(*key).is_some_and(|(w, h)| w.max(h) as f64 >= want * 0.99)
-            } else if let Some((cache, key)) = &j.cache {
-                cache.dims(*key).is_some()
+                view.cache().dims(view.asked()).is_some_and(|(w, h)| w.max(h) as f64 >= want * 0.99)
+            } else if let Some(thumb) = &j.cache {
+                thumb.cache().dims(thumb.asked()).is_some()
             } else {
                 false
             }
@@ -354,7 +354,7 @@ pub struct Building((usize, u64));
 impl Building {
     /// `id` of `jobs` (the cache their results go to tells sessions apart).
     fn take(id: u64, jobs: &[RenderJob]) -> Option<Building> {
-        let cache = jobs.iter().find_map(|j| j.view_cache.as_ref().or(j.cache.as_ref())).map_or(0, |(c, _)| Arc::as_ptr(c) as usize);
+        let cache = jobs.iter().find_map(|j| j.view_cache.as_ref().or(j.cache.as_ref())).map_or(0, |c| Arc::as_ptr(c.cache()) as usize);
         let id = (cache, id);
         let mut b = BUILDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if b.contains(&id) {
@@ -397,7 +397,7 @@ pub(crate) fn run_photo(mut jobs: Vec<RenderJob>) -> bool {
     let decoded = match &first.source {
         crate::media::SourceRef::Loaded(d) => (**d).clone(),
         // (an unreadable photo fails here, as its jobs would)
-        source => match source.load_source_of(first.source_key) {
+        source => match source.load_source() {
             Ok(d) => d,
             Err(e) => {
                 log::info!("building previews: {e}");
@@ -427,14 +427,18 @@ fn run_photo_jobs(jobs: Vec<RenderJob>) -> bool {
         // not left to the cache's deferred writer: a built preview is on disk, for this session
         // and the next. (Taken out of the job: it would only queue the write, and would serve a
         // smaller cached view.)
-        let keep = j.view_cache.take().map(|v| (v, j.cache_generation));
+        // (under the key of what the render is made from and with: the source it was given, which a stand-in may be, and
+        // the AI models installed now)
+        let made = j.loaded_made();
+        let keep = j.view_key_for(made).zip(j.view_cache.take()).map(|(key, view)| ((view.cache().clone(), key), j.cache_generation));
         // (and the photo's latest view / thumbnail, on disk before the photo counts as built: the
         // picture an edited photo shows once its settings change again)
         let latest = j.latest.take();
-        let thumb = j.cache.as_ref().map(|c| c.1);
+        let thumb = j.cache_key_for(made);
         let generation = j.cache_generation;
         let r = j.run();
-        if let Ok(img) = r.rendered.as_ref() {
+        // (a render during which the AI models changed is not kept: either key would name the other model's picture)
+        if let (Ok(img), true) = (r.rendered.as_ref(), made.is_none_or(|m| m.keepable())) {
             let img = Arc::new(img.image.clone());
             let real = match keep {
                 Some(((cache, key), generation)) => {
@@ -780,9 +784,17 @@ pub struct Discarded {
 
 /// Discard the 1:1 previews of `ids` (memory and disk): all of them, or with `older_than` only
 /// those not built or shown for that long. A preview held only in memory (no library on disk) has
-/// no age and is kept unless all go.
+/// no age and is kept unless all go. A photo's 1:1 preview is looked for under its key now and under the keys it had
+/// in an earlier state of what its render depends on ([`Session::full_view_keys`], `KeyTerms::stable_states`): before
+/// its denoised picture was made, before its linear-DNG renderer was known, before any AI model was installed, with the
+/// Content-Aware fill on another network or none. A photo this launch has rendered from a stand-in's file is looked for
+/// under that file too, whatever stands in for it (or the original, back) now ([`crate::media::MediaCache::discard_terms`]:
+/// the session's expectation of the photo, which asks the file system in a synchronous run, is no part of what is looked
+/// for). One made under settings the photo no longer has is not found, as for any edit, nor one made under an AI model
+/// that another has since replaced, or under an earlier denoised picture, or from a stand-in's file this launch has not
+/// read.
 pub fn discard_full(s: &Session, ids: &[lcc_catalog::PhotoId], older_than: Option<std::time::Duration>) -> Discarded {
-    let keys: Vec<_> = ids.iter().filter_map(|id| s.catalog.photo(*id)).map(|p| Session::full_view_key(p)).collect();
+    let keys: Vec<_> = ids.iter().filter_map(|id| s.catalog.photo(*id)).flat_map(|p| s.full_view_keys_of(p)).collect();
     discard_keys(&s.media.rendered, &keys, older_than)
 }
 
@@ -820,7 +832,7 @@ pub(crate) struct OldFullPreviews {
 /// What [`auto_discard`] would look at, or `None` when 1:1 previews never expire.
 fn old_full_previews(s: &Session) -> Option<OldFullPreviews> {
     let age = s.preview_prefs.discard_full.max_age()?;
-    Some(OldFullPreviews { cache: s.media.rendered.clone(), keys: s.catalog.photos().map(|p| Session::full_view_key(p)).collect(), age })
+    Some(OldFullPreviews { cache: s.media.rendered.clone(), keys: s.catalog.photos().flat_map(|p| s.full_view_keys_of(p)).collect(), age })
 }
 
 /// The caches [`OldFullPreviews::discard`] ran for, and the thread it ran on (tests).
@@ -970,7 +982,8 @@ pub(crate) fn refresh_jobs_of(s: &mut Session, ids: &[lcc_catalog::PhotoId]) {
 /// One photo's smart preview to build or discard: (photo, its file in the smart previews folder,
 /// how to load the original at preview size, whether the photo can take a preview-fitted look:
 /// vendor raws and DNGs (whose tone can come from their preview); only those proxies go stale when
-/// the fit changes; an older encoding makes any proxy stale).
+/// the fit changes; an older encoding makes any proxy stale). The source reference carries the photo's file content,
+/// so a proxy is never built from a still-held decode of the file as it was before a Reload.
 #[cfg(not(target_arch = "wasm32"))]
 type SmartJob = (lcc_catalog::PhotoId, std::path::PathBuf, Option<crate::media::SourceRef>, Option<u32>, Option<f32>);
 
@@ -1043,10 +1056,10 @@ struct SmartCounts {
 fn original_only(source: crate::media::SourceRef) -> Option<crate::media::SourceRef> {
     use crate::media::SourceRef;
     match source {
-        SourceRef::File { path, max_edge, loader, denoise, options, .. } => {
-            Some(SourceRef::File { path, max_edge, loader, fallback: None, fallback_fit: false, denoise, options, reduced: None })
+        SourceRef::File { path, content, max_edge, loader, denoise, options, .. } => {
+            Some(SourceRef::File { path, content, max_edge, loader, fallback: None, fallback_fit: false, denoise, options, reduced: None })
         }
-        SourceRef::Loaded(d) if d.info.is_some() && !d.from_proxy && !d.reduced => Some(SourceRef::Loaded(d)),
+        SourceRef::Loaded(d) if d.info.is_some() && !d.from_proxy() && !d.reduced => Some(SourceRef::Loaded(d)),
         _ => None,
     }
 }
@@ -1227,7 +1240,7 @@ pub(crate) fn refresh_stale_smart_previews(s: &mut Session) -> Option<std::threa
         .iter()
         .map(|p| {
             // (rebuilt with the highlight headroom the photo's decode takes, or it would stay stale)
-            let mut source = s.media.origin_ref(&p.source, max_edge);
+            let mut source = s.media.origin_ref(p, max_edge);
             // (and the camera-look fit of its process)
             if let crate::media::SourceRef::File { options, .. } = &mut source {
                 let wanted = crate::media::LoadOptions::of(&p.develop);
@@ -1618,6 +1631,7 @@ mod tests {
         assert!(jobs[0].view_cache.is_some(), "the view renders first");
         jobs[1].source = SourceRef::File {
             path: "/nonexistent/photo.arw".into(),
+            content: lcc_preview::Hash128(0),
             max_edge: 512,
             loader: None,
             fallback: None,

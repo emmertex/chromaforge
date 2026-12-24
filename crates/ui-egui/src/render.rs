@@ -3180,7 +3180,7 @@ mod thumbnail_tests {
     /// render, shown at once and final (the app has no other kind of first picture for a raw).
     fn cache_thumb(session: &mut Session, id: PhotoId, edge: usize, rgba: [u8; 4]) {
         let job = session.thumb_job(id, edge).unwrap();
-        let (cache, key) = job.cache.clone().unwrap();
+        let (cache, key) = job.cache.as_ref().unwrap().asking();
         cache.put(key, Arc::new(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![rgba; 16] }));
     }
 
@@ -4233,7 +4233,7 @@ mod thumbnail_tests {
         let (mut app, work, ctx) = fixture();
         let job = app.session.thumb_job(PhotoId(1), 256).unwrap();
         let expected = job.clone().run().rendered.unwrap().image;
-        let (cache, key) = job.cache.clone().unwrap();
+        let (cache, key) = job.cache.as_ref().unwrap().asking();
         let mut bad = expected.clone();
         bad.data.fill([255, 0, 255, 255]);
         cache.put(key, Arc::new(bad.clone()));
@@ -4830,11 +4830,12 @@ mod extended_linear_tests {
             on_screen: false,
             cache_generation: 0,
             request_id: 1,
-            source_key: None,
+            content: None,
             photo: lcc_catalog::PhotoId(1),
             level: lcc_engine::media::SourceLevel::Full,
             source: lcc_engine::media::SourceRef::File {
                 path: "/tmp/test.jpg".to_string(),
+                content: lcc_preview::Hash128(0),
                 max_edge: 100,
                 loader: None,
                 fallback: None,
