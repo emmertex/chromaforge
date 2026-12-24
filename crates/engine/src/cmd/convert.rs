@@ -353,8 +353,8 @@ pub(crate) fn fill_missing_meta(id: lcc_catalog::PhotoId, ph: &lcc_catalog::Phot
     if m.lens_make.is_empty() {
         m.lens_make = src.lens_make.clone();
     }
-    // the body's serial keys its sensor maps and the camera body; a Lightroom catalog import has
-    // none of these (its catalog gives make, model and lens only)
+    // the body's serial keys its sensor maps and the camera body; a photo imported from a Lightroom catalog has only
+    // the serial the catalog gives, as its maker serial, which stays
     if m.camera_serial.is_empty() {
         m.camera_serial = src.camera_serial.clone();
     }

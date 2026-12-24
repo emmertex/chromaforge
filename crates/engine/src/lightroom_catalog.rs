@@ -114,12 +114,15 @@ const UNREAD_TABLES: [(&str, &str); 5] = [
 ];
 
 /// The key an image row carries its Exif camera model under, where that camera corrects its lens itself
-/// ([`Reader::own_lens_cameras`]). Not `cameraModel`: that fills the record's camera fields.
+/// ([`Reader::exif_cameras`]). Not `cameraModel`: that fills the record's camera fields.
 pub(crate) const EXIF_CAMERA_MODEL: &str = "exifCameraModel";
+
+/// The key an image row carries its camera body's serial number under ([`Reader::exif_cameras`]).
+pub(crate) const EXIF_CAMERA_SERIAL: &str = "exifCameraSerial";
 
 /// The columns the import reads of each table it reads, as Lightroom 6 to Lightroom Classic 16 define them: one
 /// that is missing reads as blank or 0, so [`Reader::report_schema`] names it (issue #1590, entry 4).
-const READ_COLUMNS: [(&str, &[&str]); 10] = [
+const READ_COLUMNS: [(&str, &[&str]); 12] = [
     (
         "Adobe_images",
         &["id_local", "rootFile", "masterImage", "copyName", "rating", "pick", "colorLabels", "captureTime", "orientation", "fileFormat"],
@@ -133,7 +136,24 @@ const READ_COLUMNS: [(&str, &[&str]); 10] = [
     ("AgLibraryKeyword", &["id_local", "name", "parent"]),
     ("AgLibraryKeywordImage", &["image", "tag"]),
     ("Adobe_libraryImageDevelopHistoryStep", &["image", "text"]),
+    ("AgHarvestedExifMetadata", &["image", "cameraModelRef", "cameraSNRef"]),
+    ("AgInternedExifCameraSN", &["id_local", "value"]),
 ];
+
+/// What the catalog's Exif tables say of the camera an image was taken with, as far as the import uses it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ExifCamera {
+    /// Its model, where that camera corrects its lens itself.
+    own_lens_model: Option<String>,
+    serial: Option<String>,
+}
+
+/// A serial number as the catalog states it: trimmed and cut to the length kept of a file's. `None` for a blank one, or one
+/// of zeros alone, which names no body.
+fn stated_serial(value: &str) -> Option<String> {
+    let value = value.trim();
+    value.chars().any(|c| c != '0').then(|| value.chars().take(lcc_meta::MAX_SERIAL).collect())
+}
 
 /// The catalog versions the import has been checked against: 3 to 15. "Checked" means a real catalog of that version
 /// imports with no missing-column warning. A catalog's `Adobe_DBVersion` is the catalog's own version, not the
@@ -517,26 +537,40 @@ impl Reader {
         Ok(out)
     }
 
-    /// Each image whose camera corrects its lens itself (a checked Nikon Z body), with its Exif model:
-    /// `AgHarvestedExifMetadata.cameraModelRef` into `AgInternedExifCameraModel.value`. Streamed, keeping only those
-    /// images (a catalog holds millions of rows). A catalog without the tables gives none.
-    fn own_lens_cameras(&self, warnings: &mut Vec<String>, cancel: &AtomicBool) -> Result<HashMap<i64, String>, String> {
+    /// Each image's camera, as `AgHarvestedExifMetadata` names it: its serial number (`cameraSNRef` into
+    /// `AgInternedExifCameraSN.value`), and its model (`cameraModelRef` into `AgInternedExifCameraModel.value`) where that
+    /// camera corrects its lens itself (a checked Nikon Z body). Streamed (a catalog holds millions of rows). A catalog
+    /// without the tables gives none.
+    fn exif_cameras(&self, warnings: &mut Vec<String>, cancel: &AtomicBool) -> Result<HashMap<i64, ExifCamera>, String> {
         let models: HashMap<i64, String> = self
             .optional_table("AgInternedExifCameraModel", warnings, cancel)?
             .into_iter()
             .filter(|r| lcc_raw::nikon_corrects_lens(text(r, "value")))
             .map(|r| (number(&r, "id_local"), text(&r, "value").trim().to_string()))
             .collect();
+        let serials: HashMap<i64, String> = self
+            .optional_table("AgInternedExifCameraSN", warnings, cancel)?
+            .into_iter()
+            .filter_map(|r| Some((number(&r, "id_local"), stated_serial(text(&r, "value"))?)))
+            .collect();
         let mut out = HashMap::new();
-        if models.is_empty() {
+        if models.is_empty() && serials.is_empty() {
             return Ok(out);
         }
         let read = self.each_row("AgHarvestedExifMetadata", false, false, cancel, |r, _| {
-            if let (Some(image), Some(model)) = (image_of(&r), id_of(&r, "cameraModelRef").and_then(|id| models.get(&id))) {
-                self.memory.charge(model.len().saturating_add(64))?;
-                out.try_reserve(1).map_err(|_| "AgHarvestedExifMetadata: unable to reserve camera models".to_string())?;
-                out.insert(image, model.clone());
+            let Some(image) = image_of(&r) else { return Ok(()) };
+            let camera = ExifCamera {
+                own_lens_model: id_of(&r, "cameraModelRef").and_then(|id| models.get(&id)).cloned(),
+                serial: id_of(&r, "cameraSNRef").and_then(|id| serials.get(&id)).cloned(),
+            };
+            if camera == ExifCamera::default() {
+                return Ok(());
             }
+            // (each goes onto the image's row, under its key)
+            let kept = [&camera.own_lens_model, &camera.serial].into_iter().flatten().fold(64usize, |n, v| n.saturating_add(v.len() + 64));
+            self.memory.charge(kept)?;
+            out.try_reserve(1).map_err(|_| "AgHarvestedExifMetadata: unable to reserve cameras".to_string())?;
+            out.insert(image, camera);
             Ok(())
         });
         if let Err(e) = read {
@@ -1738,7 +1772,7 @@ pub(crate) fn read_lightroom(
     let mut snapshots = reader.grouped("Adobe_libraryImageDevelopSnapshot", &mut warnings, cancel)?;
     done.fetch_add(1, Ordering::Relaxed);
     let as_shot_whites = custom_as_shot(&reader, &develops, cancel, &mut warnings);
-    let own_lens_cameras = reader.own_lens_cameras(&mut warnings, cancel)?;
+    let mut exif_cameras = reader.exif_cameras(&mut warnings, cancel)?;
     ensure_read_active(cancel)?;
     let collections = optional_table("AgLibraryCollection", &mut warnings)?;
     // members stay as read (the archive keeps them); the ones that name no photo join no album
@@ -1819,8 +1853,12 @@ pub(crate) fn read_lightroom(
             }
         };
         let mut image = image;
-        if let Some(model) = own_lens_cameras.get(&id) {
-            image.insert(EXIF_CAMERA_MODEL.into(), Value::String(model.clone()));
+        if let Some(camera) = exif_cameras.remove(&id) {
+            for (key, value) in [(EXIF_CAMERA_MODEL, camera.own_lens_model), (EXIF_CAMERA_SERIAL, camera.serial)] {
+                if let Some(value) = value {
+                    image.insert(key.into(), Value::String(value));
+                }
+            }
         }
         out.photos.push(CatalogPhoto {
             source_id: id,
@@ -5478,6 +5516,8 @@ pub(crate) mod tests {
         let missing: Vec<_> = checked.iter().filter(|w| w.contains("Lightroom table Adobe_images has no")).collect();
         assert_eq!(missing.len(), 1, "{checked:?}");
         assert!(missing[0].contains("masterImage") && missing[0].contains("captureTime") && !missing[0].contains("rating"), "{missing:?}");
+        // (a catalog without the Exif tables lacks no column of theirs)
+        assert!(!checked.iter().any(|w| w.contains("ExifMetadata") || w.contains("ExifCamera")), "{checked:?}");
         for version in ["1500000", "1504001"] {
             let recent = warnings_for(version);
             assert!(!recent.iter().any(|w| w.contains("hasn't been checked against") || w.contains("can't be read")), "{version}: {recent:?}");
@@ -5488,6 +5528,39 @@ pub(crate) mod tests {
                 outside.iter().any(|w| w.contains(&format!("version ({version}) is one this import hasn't been checked against"))),
                 "{version}: {outside:?}"
             );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A catalog Lightroom wrote whose Exif table has lost the serial number's column imports without the numbers and says so.
+    #[test]
+    fn a_missing_serial_number_column_is_reported() {
+        use SqlValue::{Integer as I, Null as N, Text as T};
+        let dir = std::env::temp_dir().join(format!("app-lrcat-serial-column-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("serial.lrcat");
+        for column in ["cameraSNRef", "cameraSerialRef"] {
+            let mut tables = photo_tables((dir.to_str().unwrap(), ""));
+            let columns = if column == "cameraSNRef" {
+                "id_local INTEGER PRIMARY KEY, image INTEGER, cameraModelRef INTEGER, cameraSNRef INTEGER"
+            } else {
+                "id_local INTEGER PRIMARY KEY, image INTEGER, cameraModelRef INTEGER, cameraSerialRef INTEGER"
+            };
+            tables.extend([
+                ("AgHarvestedExifMetadata", columns, vec![N, I(1), N, I(1)]),
+                ("AgInternedExifCameraSN", "id_local INTEGER PRIMARY KEY, searchIndex, value", vec![N, N, T("2000123".into())]),
+                (
+                    "Adobe_variablesTable",
+                    "id_local INTEGER PRIMARY KEY, id_global, name, value",
+                    vec![N, T("a".into()), T("Adobe_DBVersion".into()), T("1300025".into())],
+                ),
+            ]);
+            std::fs::write(&path, native_catalog(&tables)).unwrap();
+            let read = read(&path).unwrap();
+            let there = column == "cameraSNRef";
+            assert_eq!(text(&read.photos[0].image, EXIF_CAMERA_SERIAL), if there { "2000123" } else { "" });
+            let named = read.warnings.iter().filter(|w| w.contains("AgHarvestedExifMetadata has no cameraSNRef column")).count();
+            assert_eq!(named, usize::from(!there), "{:?}", read.warnings);
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

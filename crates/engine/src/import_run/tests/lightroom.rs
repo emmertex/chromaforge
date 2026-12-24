@@ -118,6 +118,9 @@ fn image(r: &mut Rng, id: i64, master: i64) -> CatalogPhoto {
     if file.is_multiple_of(2) {
         o.insert("exifCameraModel".into(), json!(["NIKON Z 9", "NIKON Z 8", "NIKON Z 6_2", "DC-LX100"][file / 2 % 4]));
     }
+    if !file.is_multiple_of(4) {
+        o.insert("exifCameraSerial".into(), json!(format!("200012{file}")));
+    }
     if file.is_multiple_of(3) {
         o.insert("cameraMake".into(), json!("SONY"));
         o.insert("cameraModel".into(), json!(["ILCE-9", "DC-LX100"][file / 3 % 2]));

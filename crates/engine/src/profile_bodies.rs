@@ -267,21 +267,27 @@ impl<'a> Bodies<'a> {
     /// Photo `p`'s body key ([`key_of`]). A raw catalogued without a serial number (browsed or
     /// imported before serials were kept) is known by the serial its file states
     /// ([`FileSerials`]): read now with `wait` (a command, an import), else in the background
-    /// (a render: until it lands, the photo is known as [`key_of`] knows it).
+    /// (a render: until it lands, the photo is known as [`key_of`] knows it). One without a camera model (imported from
+    /// a Lightroom catalog, its original not read yet) has no key, whatever its file states.
     pub fn key_of(&self, p: &Photo, wait: bool) -> Option<String> {
-        if let Some(serial) = self.missing_serial(p, wait) {
-            let model = model_of(p);
-            if !model.is_empty() {
-                return Some(key(model, &serial));
-            }
+        let model = model_of(p);
+        if model.is_empty() {
+            return None;
         }
-        key_of(p)
+        match self.missing_serial(p, wait) {
+            Some(serial) => Some(key(model, &serial)),
+            None => key_of(p),
+        }
     }
 
     /// The serial number raw `p` was catalogued without, as its file states it (`wait` as
-    /// [`Self::key_of`]).
+    /// [`Self::key_of`]). In the background only a file that may state one is read: not where the maker note's is known,
+    /// as Exif then had none when the file was read.
     pub fn missing_serial(&self, p: &Photo, wait: bool) -> Option<String> {
         if !p.meta.camera_serial.trim().is_empty() || !p.develops_raw() {
+            return None;
+        }
+        if !wait && !p.meta.maker_serial.trim().is_empty() {
             return None;
         }
         let lcc_catalog::Source::File { path } = &p.source else { return None };

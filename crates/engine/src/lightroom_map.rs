@@ -16,8 +16,9 @@ use serde_json::Value;
 
 use crate::import::{ImportWarning, NewPhotoLook};
 use crate::lightroom_catalog::{
-    CatalogPhoto, EXIF_CAMERA_MODEL, apply_mapped, capture_one_curve_installed, fill_camera, history_steps, lightroom_orientation, mapped_settings,
-    mapped_settings_from, never_touched, number, snapshot_versions, strip_unset_crs_fields, strip_xmp_sentinels, text, touch_time,
+    CatalogPhoto, EXIF_CAMERA_MODEL, EXIF_CAMERA_SERIAL, apply_mapped, capture_one_curve_installed, fill_camera, history_steps,
+    lightroom_orientation, mapped_settings, mapped_settings_from, never_touched, number, snapshot_versions, strip_unset_crs_fields,
+    strip_xmp_sentinels, text, touch_time,
 };
 
 /// What the mapping reads besides the photo.
@@ -303,6 +304,9 @@ pub(crate) fn start_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, from: StartF
     // import defaults (Constrain Crop, a default preset, copyright), so reading its original later changes nothing
     if catalog_only {
         fill_camera(&mut p.meta, &src.image);
+        // Lightroom doesn't say whether Exif or the maker note gave it the serial number: it is kept as the one that is
+        // shown and searched but tells no bodies apart, and reading the file fills in Exif's
+        p.meta.maker_serial = text(&src.image, EXIF_CAMERA_SERIAL).to_string();
         // a camera's own correction starts on before the file is read, so these defaults, Lightroom's settings,
         // History and snapshots, and Reset all have it
         let model = Some(text(&src.image, EXIF_CAMERA_MODEL)).filter(|m| !m.is_empty()).unwrap_or(&p.meta.camera_model);

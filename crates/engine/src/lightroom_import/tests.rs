@@ -148,6 +148,156 @@ fn an_import_has_no_original_read_for_its_serial_number() {
     }
 }
 
+/// Give the catalog's images the serial numbers `serials` (image, then the value as the catalog has it; `None`: a reference
+/// to no row), and a virtual copy of image 1.
+fn with_serials(tables: &mut Vec<Table>, serials: &[(i64, Option<Field>)]) {
+    let named = |i: i64| (i + 100, i);
+    tables.push(Table {
+        name: "AgHarvestedExifMetadata",
+        columns: "id_local INTEGER PRIMARY KEY, image INTEGER, cameraModelRef INTEGER, cameraSNRef INTEGER",
+        rows: serials.iter().map(|(i, _)| vec![Field::Integer(*i), Field::Integer(*i), Field::Null, Field::Integer(named(*i).0)]).collect(),
+    });
+    tables.push(Table {
+        name: "AgInternedExifCameraSN",
+        columns: "id_local INTEGER PRIMARY KEY, searchIndex, value",
+        rows: serials.iter().filter_map(|(i, v)| Some(vec![Field::Integer(named(*i).0), Field::Null, v.clone()?])).collect(),
+    });
+    let mut copy = tables[3].rows[0].clone();
+    (copy[0], copy[1], copy[5]) = (Field::Integer(500), text("copy-of-1"), Field::Integer(1));
+    tables[3].rows.push(copy);
+}
+
+/// The photos' serial numbers, Exif's and the other, by file name; a virtual copy's under `copy`.
+fn serials(s: &Session) -> std::collections::BTreeMap<String, (String, String)> {
+    let own = |p: &lcc_catalog::Photo| if p.copy_of.is_some() { "copy".into() } else { name(p) };
+    s.catalog.photos().map(|p| (own(p), (p.meta.camera_serial.clone(), p.meta.maker_serial.clone()))).collect()
+}
+
+/// The serial number a catalog gives is on the photo at once, as the one that is searched but tells no bodies apart, in
+/// both importers; a smart collection that asks for it has its photos before any original is read.
+#[test]
+fn a_photo_has_the_serial_number_its_catalog_gives() {
+    let long = "9".repeat(lcc_meta::MAX_SERIAL);
+    let given = [
+        (1, Some(text("  2000123 ")), "2000123"),
+        (2, Some(text(&format!("{long}9"))), long.as_str()),
+        (3, Some(text(&long)), long.as_str()),
+        (4, Some(text("000A")), "000A"),
+        (5, Some(text("0000000")), ""),
+        (6, Some(text("0")), ""),
+        (7, Some(text("  ")), ""),
+        (8, Some(Field::Null), ""),
+        // (Lightroom writes text; a number is not guessed at)
+        (9, Some(Field::Integer(2_000_123)), ""),
+        // no such row
+        (10, None, ""),
+    ];
+    for folder in [true, false] {
+        let mut l = lib("serials-given");
+        if !folder {
+            l.s = session();
+        }
+        let lr = catalog_with(&l.root, "a", 11, |tables| {
+            with_serials(tables, &given.clone().map(|(i, v, _)| (i, v)));
+            // a rendered file has one as well
+            tables[3].rows[3][2] = text("JPG");
+            tables[4].rows.clear();
+            let albums = tables.iter_mut().find(|t| t.name == "AgLibraryCollection").unwrap();
+            albums.rows.push(vec![Field::Integer(3), text("com.adobe.ag.library.smart_collection"), text("My D500"), Field::Null]);
+            tables.push(Table {
+                name: "AgLibraryCollectionContent",
+                columns: "id_local INTEGER PRIMARY KEY, collection INTEGER, content, owningModule",
+                rows: vec![vec![
+                    Field::Integer(1),
+                    Field::Integer(3),
+                    text(r#"s = { { criteria = "cameraSN", operation = "==", value = "2000123", }, combine = "intersect", }"#),
+                    text("ag.library.smart_collection"),
+                ]],
+            });
+        });
+        import(&mut l.s, &lr, json!({})).unwrap();
+        let mut want: std::collections::BTreeMap<String, (String, String)> =
+            given.iter().map(|(i, _, serial)| (format!("{i}.ARW"), (String::new(), serial.to_string()))).collect();
+        // the catalog's Exif table has no row for it
+        want.insert("11.ARW".into(), Default::default());
+        want.insert("copy".into(), (String::new(), "2000123".into()));
+        assert_eq!(serials(&l.s), want, "in a folder: {folder}");
+        let album = l.s.catalog.albums().find(|a| a.name == "My D500").unwrap();
+        assert!(album.is_smart());
+        assert_eq!(l.s.catalog.album_photos(album.id).len(), 2, "the photo and its copy");
+        // nothing opens the files for it, the list of camera bodies included
+        l.s.execute("profiles.bodies", &json!({})).unwrap();
+        assert_eq!(l.s.file_serials.asked(), 0, "in a folder: {folder}");
+    }
+}
+
+/// Reading the original: Exif's number goes beside the catalog's and is the photo's from then on; without one the
+/// catalog's stays.
+#[test]
+fn reading_the_original_keeps_the_serial_number_of_the_catalog_beside_exif_s() {
+    let mut l = lib("serials-read");
+    let lr = catalog_with(&l.root, "a", 4, |tables| {
+        with_serials(tables, &[1, 2, 3].map(|i| (i, Some(text("2000123")))));
+    });
+    for i in 1..=4 {
+        std::fs::write(l.root.join(format!("originals-a/Photos/{i}.ARW")), format!("original {i}")).unwrap();
+    }
+    import(&mut l.s, &lr, json!({})).unwrap();
+    l.s.media.file_probe = Some(std::sync::Arc::new(|path: &str| {
+        let (exif, maker) = match path.rsplit('/').next() {
+            Some("1.ARW") => ("77", "2000123"),
+            Some("2.ARW") => ("", "2000123"),
+            Some("3.ARW") => ("", ""),
+            _ => ("", "555"),
+        };
+        Ok(crate::media::ProbeInfo {
+            format: "ARW".into(),
+            width: 20,
+            height: 10,
+            content_hash: Some(path.into()),
+            meta: lcc_catalog::Meta { camera_serial: exif.into(), maker_serial: maker.into(), ..Default::default() },
+            ..Default::default()
+        })
+    }));
+    l.s.execute("library.readOriginals", &json!({})).unwrap();
+    let have = serials(&l.s);
+    for (file, exif, maker, shown) in
+        [("1.ARW", "77", "2000123", "77"), ("2.ARW", "", "2000123", "2000123"), ("3.ARW", "", "2000123", "2000123"), ("4.ARW", "", "555", "555")]
+    {
+        assert_eq!(have[file], (exif.into(), maker.into()), "{file}");
+        let p = l.s.catalog.photos().find(|p| p.copy_of.is_none() && name(p) == file).unwrap();
+        assert_eq!((p.meta.serial(), p.content_hash.is_some()), (shown, true), "{file}");
+    }
+}
+
+/// A photo that is in the library keeps what it has: importing again fills in no serial number, with Update Existing or
+/// without, in both importers.
+#[test]
+fn importing_again_gives_no_serial_number_to_a_photo_that_is_there() {
+    for folder in [true, false] {
+        let mut l = lib("serials-again");
+        if !folder {
+            l.s = session();
+        }
+        let plain = catalog(&l.root, "a", 2);
+        import(&mut l.s, &plain, json!({})).unwrap();
+        let with_them = catalog_with(&l.root, "a", 2, |tables| {
+            with_serials(tables, &[(1, Some(text("2000123"))), (2, Some(text("2000124")))]);
+            tables[3].rows.truncate(2);
+        });
+        for update in [false, true] {
+            // (the streamed import asks before it updates)
+            let more = if folder { json!({"updateExisting": update, "confirmImport": true}) } else { json!({"updateExisting": update}) };
+            let r = import(&mut l.s, &with_them, more).unwrap();
+            assert_eq!(l.s.catalog.photos().count(), 2, "{r}");
+            if folder {
+                assert_eq!((&r["added"], &r["updated"], &r["unchanged"]), (&json!(0), &json!(0), &json!(2)), "{r}");
+            }
+            assert!(serials(&l.s).values().all(|(exif, maker)| exif.is_empty() && maker.is_empty()), "in a folder: {folder}, update: {update}");
+        }
+    }
+}
+
 #[test]
 fn a_catalog_is_imported_and_said_so() {
     let mut l = lib("whole");

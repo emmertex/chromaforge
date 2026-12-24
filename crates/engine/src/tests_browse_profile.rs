@@ -295,6 +295,26 @@ fn a_file_is_read_for_its_serial_only_when_a_default_could_apply() {
     assert_eq!(asked(&["ILCE-9|55"], "", ""), (0, false), "nothing known of the camera");
 }
 
+/// The list of camera bodies asks a file for its serial number only where that can say which body it is: not without a
+/// camera model, and not where the maker note's number is known.
+#[test]
+fn a_file_is_not_read_for_a_serial_that_can_name_no_body() {
+    let asked = |model: &str, maker_serial: &str| {
+        let mut s = Session::new();
+        let id = browsed(&mut s, "/gone/_SA94454.ARW", "");
+        let mut p = (**s.catalog.photo(id).unwrap()).clone();
+        (p.meta.camera_model, p.meta.camera, p.meta.maker_serial) = (model.into(), model.into(), maker_serial.into());
+        let key = s.body_key(&p, false);
+        (s.file_serials.asked(), key)
+    };
+    let by_name = Some("NIKON D500|file:SA".to_string());
+    assert_eq!(asked("NIKON D500", ""), (1, by_name.clone()));
+    assert_eq!(asked("NIKON D500", " "), (1, by_name.clone()), "a blank one is none");
+    assert_eq!(asked("NIKON D500", "2000123"), (0, by_name), "it still tells no bodies apart");
+    assert_eq!(asked("", ""), (0, None));
+    assert_eq!(asked("", "2000123"), (0, None));
+}
+
 /// [`crate::profile_bodies::any_body_profile`] is true wherever [`crate::profile_bodies::body_profile`] finds one.
 #[test]
 fn no_default_is_lost_to_the_check_in_front_of_it() {

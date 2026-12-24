@@ -312,7 +312,8 @@ pub struct Meta {
     /// have none. Catalog format 31.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera_notes: Option<Box<lcc_meta::CameraNotes>>,
-    /// The body serial the maker note states, for a file whose Exif has none (Nikon DSLRs). Shown and searched
+    /// The body serial the maker note states, for a file whose Exif has none (Nikon DSLRs), or the one a Lightroom
+    /// catalog gives, which doesn't say where it is from. Shown and searched
     /// ([`Meta::serial`]) but not what tells camera bodies apart: sensor maps and default profiles go by
     /// [`Meta::camera_serial`] and the file name. Catalog format 31.
     #[serde(skip_serializing_if = "String::is_empty")]
