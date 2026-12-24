@@ -153,7 +153,7 @@ pub fn parse_shutter_seconds(s: &str) -> Option<f64> {
     match s.split_once('/') {
         Some((n, d)) => {
             let (n, d) = (n.trim().parse::<f64>().ok()?, d.trim().parse::<f64>().ok()?);
-            (n > 0.0 && d > 0.0).then(|| n / d)
+            (n > 0.0 && d > 0.0).then_some(n / d)
         }
         None => s.parse().ok(),
     }
@@ -2133,6 +2133,7 @@ mod merged_colour_tests {
             looks: vec![("cal:lenscal-look".into(), look)],
             default: Some("cal:lenscal-look".into()),
             own_matrix_only: false,
+            gated: vec![],
         });
         lcc_raw::dcp::install_calibrated(list);
         let photo = |lens: &str| {

@@ -141,6 +141,8 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.beforeAfterSplitTopBottom", "Before/After Split Top/Bottom", Some("Alt+Shift+Y"), "View>Before/After"),
     ("view.showOriginal", "Show Before", Some("\\"), "View>Before/After"),
     ("view.zoomFit", "Zoom to Fit", Some("Cmd+0"), "View>Zoom"),
+    // every surveyed photo whole again (the Fit All button)
+    ("view.zoomFitAll", "Fit All", None, ""),
     ("view.zoom100", "Zoom 100%", Some("Cmd+Alt+0"), "View>Zoom"),
     ("view.zoomToggle", "Toggle Zoom", Some("Z"), "View>Zoom"),
     // the ratio a click (and Z / Space) zooms to
@@ -256,15 +258,15 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.colorMixer", "Color Mixer Layout", None, ""),
     ("panel.collapseRight", "Show/Hide Right Panel", None, "Window>Panels"),
     // {solo?}: true opens just that section (⌥-click on its header); otherwise opens or closes it
-    // Lightroom Classic's ⌘1–⌘9, top to bottom (the fork's Tone Curve, Color Mixer, Color Grading and Transform are
-    // in `menus_fork`; Color, split into those, stays a command for older scripts). Window ▸ Edit Panels lists them in
-    // Develop, in the panels' order (`menubar::expanded`)
-    ("section.light", "Basic", Some("Cmd+1"), ""),
+    // The Edit sections by name (more in `menus_fork`; Color, split into several, stays for older scripts). They have no
+    // key of their own: ⌘1–⌘9 go by position (`view.section1`…). Window ▸ Edit Panels lists them in Develop, in the
+    // panels' order (`menubar::expanded`)
+    ("section.light", "Basic", None, ""),
     ("section.color", "Color", None, ""),
-    ("section.effects", "Effects", Some("Cmd+8"), ""),
-    ("section.detail", "Detail", Some("Cmd+5"), ""),
-    ("section.optics", "Lens Corrections", Some("Cmd+6"), ""),
-    ("section.calibration", "Calibration", Some("Cmd+9"), ""),
+    ("section.effects", "Effects", None, ""),
+    ("section.detail", "Detail", None, ""),
+    ("section.optics", "Lens Corrections", None, ""),
+    ("section.calibration", "Calibration", None, ""),
     ("section.retouch", "Retouch", None, ""),
     // {on?}; no params toggles. Opening one Edit section closes the others.
     ("view.soloSections", "Solo Mode", None, "Window>Edit Panels"),
@@ -479,7 +481,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("catalog.chooser", "Choose Catalog…", None, ""),
     ("catalog.welcome", "Welcome…", None, ""),
     ("catalog.promptAtStartup", "Ask Which Catalog to Open at Launch", None, ""),
-    ("dialog.catalogSettings", "Catalog Settings…", None, "Edit"),
+    ("dialog.catalogSettings", "Catalog Settings…", Some("Cmd+Alt+,"), "Edit"),
+    // the backup schedule new catalogs start with (Settings ▸ General ▸ Catalog ▸ New catalogs)
+    ("catalog.defaults", "New Catalog Defaults", None, ""),
     ("dialog.exportCatalog", "Export as Catalog…", None, "File>Catalog"),
     // the desktop's restore from a backup of the catalog (the web build has its own: `file.restoreLibrary`)
     ("dialog.restoreCatalog", "Restore Catalog from Backup…", None, "File>Catalog"),
@@ -1000,6 +1004,12 @@ pub(crate) fn contact_sheet_command(app: &mut LccApp, p: &Value) -> Result<Value
 
 /// Handle UI commands; `None` means "not a UI command — send it to the engine".
 pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    // in Survey the zoom commands are the active photo's own, not the loupe's
+    if app.ui.view == ViewMode::Survey
+        && let Some(r) = crate::panels::survey_zoom::command(app, id)
+    {
+        return Some(r);
+    }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id == "ui.dock.reset", p));
     }
@@ -1771,6 +1781,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             app.crop_hold = None;
             Ok(Value::Null)
         }
+        // (Survey's alone, handled above: nothing to fit elsewhere)
+        "view.zoomFitAll" => Ok(Value::Null),
         "view.zoom100" => {
             // the zoom control's 100 % button; the level its list remembers is left alone
             app.ui.zoom = app.ui.choose_zoom_level(crate::state::HUNDRED_LEVEL).unwrap_or(Zoom::Percent(100.0));
@@ -3151,10 +3163,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         }
         "dialog.cull" => {
             let (burst_gap, similarity) = app.ui.cull_burst.unwrap_or((10.0, 0.93));
-            let active_col = match app.session.source {
-                lcc_engine::LibrarySource::Album(id) => Some(id.0),
-                _ => None,
-            };
+            let active_col = lcc_engine::source_rules::collection_shown_alone(&app.session).map(|a| a.0);
             app.ui.dialog = Some(Dialog::Cull {
                 reject_below: 0.0,
                 pick_best: true,
@@ -4354,36 +4363,48 @@ pub fn menu_entries(app: &LccApp) -> Vec<MenuEntry> {
 /// says so; a collection set keeps them, quietly. True when the key was handled here, false
 /// outside albums (then it deletes the photos from the library). Photo ▸ Delete Photo still deletes from the library everywhere.
 pub fn delete_in_album(app: &mut LccApp, ctx: &egui::Context) -> bool {
-    // several sources shown, a collection among them (first or not): the key can't tell whether to take the photos
-    // out of a collection or delete them, so it does neither and says why (the command's own refusal, asked without
-    // a collection). A union of no collection deletes, as each of its sources does alone.
-    if let Some(members) = app.session.union() {
-        let collection = members.iter().any(|m| matches!(m.source, lcc_engine::LibrarySource::Album(_)));
-        if collection && let Err(e) = app.run("album.removePhotos", json!({})) {
-            app.toast_error(ctx, e);
+    use lcc_engine::source_rules::{Decision, SourceAction, decide};
+    // the sources shown decide (source_rules): outside collections the key deletes; in collections it takes the photos
+    // out of each of them; a smart collection, or a collection among other kinds of source, refuses and says why
+    match decide(&app.session, SourceAction::DeleteKey) {
+        Decision::Photos => false,
+        Decision::Nothing => true,
+        Decision::Refused(why) => {
+            let single_smart = app.session.union().is_none()
+                && matches!(app.session.source, lcc_engine::LibrarySource::Album(a) if app.session.catalog.album(a).is_some_and(|al| al.is_smart()));
+            if single_smart {
+                app.toast(ctx, crate::i18n::tr("Smart collections update automatically: change their rules, or use Photo ▸ Delete Photo"));
+            } else {
+                app.toast_error(ctx, why);
+            }
+            true
         }
-        return collection;
-    }
-    let lcc_engine::LibrarySource::Album(aid) = app.session.source else { return false };
-    let Some(album) = app.session.catalog.album(aid) else { return false };
-    if album.is_smart() {
-        app.toast(ctx, crate::i18n::tr("Smart collections update automatically: change their rules, or use Photo ▸ Delete Photo"));
-        return true;
-    }
-    // a collection set holds no photos of its own: it shows its collections', so there is nothing to remove
-    if album.folder || app.session.selected().is_empty() {
-        return true;
-    }
-    match app.run("album.removePhotos", json!({"id": aid.0})) {
-        Ok(r) => {
-            let n = r.field("removed").as_u64().unwrap_or(0);
-            let name = r.field("album").as_str().unwrap_or_default().to_string();
-            let what = crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n);
-            app.toast(ctx, crate::i18n::tr_format!("Removed {what} from {name}", what = what, name = name));
+        Decision::Collections(albums) => {
+            if app.session.selected().is_empty() {
+                return true;
+            }
+            let params = match albums.as_slice() {
+                [one] if app.session.union().is_none() => json!({"id": one.0}),
+                _ => json!({}),
+            };
+            match app.run("album.removePhotos", params) {
+                Ok(r) => toast_removed(app, ctx, r.field("removed").as_u64().unwrap_or(0), r.field("album").as_str(), albums.len()),
+                Err(e) => app.toast_error(ctx, e),
+            }
+            true
         }
-        Err(e) => app.toast_error(ctx, e),
     }
-    true
+}
+
+/// "Removed 2 photos from Alpha" (one collection, `album` its name) or "… from 3 collections" (several), after
+/// Remove from Collection by the Delete key or the grid's menu.
+pub(crate) fn toast_removed(app: &mut LccApp, ctx: &egui::Context, n: u64, album: Option<&str>, collections: usize) {
+    let what = crate::i18n::tr_format!("{n} photo{}", if n == 1 { "" } else { "s" }, n = n);
+    let name = match album {
+        Some(name) => name.to_string(),
+        None => crate::i18n::tr_format!("{n} collections", n = collections),
+    };
+    app.toast(ctx, crate::i18n::tr_format!("Removed {what} from {name}", what = what, name = name));
 }
 
 /// With Settings → General → "Confirm before deleting" on, open the confirmation dialog instead

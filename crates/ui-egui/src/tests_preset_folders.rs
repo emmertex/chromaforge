@@ -19,6 +19,7 @@ fn preset_folders_and_subfolders_hierarchy() {
     // tall enough for the whole preset list: the list draws only the rows in view, and the rows this test looks for
     // sit below the Navigator and the folders above them
     h.settle(SETTLE);
+    crate::tests_panels::hide_catalog_and_folders(&mut h.app);
     h.app.run("panel.presets", json!({})).unwrap();
 
     h.app.ui.dialog = Some(crate::state::Dialog::CreatePresetFolder { name: "Mastin Labs".into(), parent: None });

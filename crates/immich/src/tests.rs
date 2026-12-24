@@ -281,6 +281,36 @@ fn an_upload_with_a_sidecar_sends_the_file_parts_first() {
     assert!(sidecar < text, "sidecarData comes before the text fields:\n{body}");
 }
 
+/// A raw's sub-second capture time without a zone (`2026-12-23T10:17:33.050`) is sent as a UTC
+/// date-time: Immich 4.0.1 answered 400 "expected ISO 8601 datetime string" to the time as it was.
+#[test]
+fn an_upload_sends_its_dates_as_utc_date_times() {
+    let (url, seen) = serve(|_| response("200 OK", br#"{"id":"asset-1","status":"created"}"#));
+    let c = client(&url, KEY);
+    for created in ["2026-12-23T10:17:33.050", "2026-12-23T21:17:33.05+11:00"] {
+        c.upload(&crate::client::NewAsset {
+            data: crate::client::UploadData::Bytes(b"jpg"),
+            file_name: "IMG_2513.jpg",
+            mime: "image/jpeg",
+            device_asset_id: "device-1",
+            device_id: "app",
+            created,
+            favorite: false,
+            sidecar: None,
+        })
+        .unwrap();
+    }
+    let seen = seen.lock().unwrap();
+    for (r, created) in seen.iter().zip(["2026-12-23T10:17:33.050", "2026-12-23T21:17:33.05+11:00"]) {
+        let body = String::from_utf8_lossy(&r.body);
+        for field in ["fileCreatedAt", "fileModifiedAt"] {
+            let at = body.find(&format!("name=\"{field}\"")).unwrap_or_else(|| panic!("{field} sent:\n{body}"));
+            let value = body[at..].split("\r\n\r\n").nth(1).and_then(|v| v.split("\r\n").next()).unwrap_or_default();
+            assert_eq!(value, "2026-12-23T10:17:33.050Z", "{field} for {created}");
+        }
+    }
+}
+
 #[test]
 fn copying_a_sidecar_sends_only_the_sidecar_flag() {
     let (url, seen) = serve(|_| response("204 No Content", b""));
@@ -1137,7 +1167,7 @@ fn publish_server_with(fail_uploads: usize, arrived: bool, trashed: bool) -> (St
                     response("201 Created", br#"{"id":"as-1","status":"created"}"#)
                 }
             }
-            ("GET", "/api/assets/as-1") => response("200 OK", format!(r#"{{"id":"as-1","isTrashed":{trashed},"deviceId":"dev"}}"#).as_bytes()),
+            ("GET", "/api/assets/as-1") => response("200 OK", format!(r#"{{"id":"as-1","isTrashed":{trashed}}}"#).as_bytes()),
             ("POST", "/api/trash/restore/assets") => response("204 No Content", b""),
             ("PUT", "/api/albums/al-1/assets") | ("PUT", "/api/albums/al-new/assets") => response("200 OK", br#"[{"id":"as-1","success":true}]"#),
             _ => response("404 Not Found", br#"{"message":"Not found"}"#),
@@ -1184,9 +1214,10 @@ fn a_renamed_collection_renames_its_remembered_album() {
 fn failed_uploads_are_retried_without_duplicates() {
     // two 503s, then it goes through
     let (url, seen) = publish_server(2, false);
-    assert_eq!(publish_once(&url, "Old", None).unwrap(), "r:as-1");
+    assert_eq!(publish_once(&url, "Old", None).unwrap(), "r:as-1+u:r", "uploaded by the app");
     assert_eq!(seen.lock().unwrap().iter().filter(|r| r.method == "POST" && r.target == "/api/assets").count(), 3);
-    // the upload arrived although the answer was lost: the retry finds it by checksum
+    // the upload arrived although the answer was lost: the retry finds it by checksum (and can't
+    // tell it from an asset the user had, so it is not marked as the app's: never trashed)
     let (url, seen) = publish_server(1, true);
     assert_eq!(publish_once(&url, "Old", None).unwrap(), "r:as-1");
     assert_eq!(seen.lock().unwrap().iter().filter(|r| r.method == "POST" && r.target == "/api/assets").count(), 1);

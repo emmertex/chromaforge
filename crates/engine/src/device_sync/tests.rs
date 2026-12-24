@@ -1054,7 +1054,7 @@ fn a_device_that_takes_thumbnails_asks_for_them_and_holds_them() {
     assert_eq!(v["catalogue"]["progress"], json!([{"depth": "thumb", "have": 1, "want": 1}]), "{v}");
     // and it renders from the thumbnail
     let src = b.media.source_ref(&pb, crate::media::SourceLevel::Preview).load_source().unwrap();
-    assert!(src.from_proxy);
+    assert!(src.from_proxy());
 }
 
 /// The device with the originals builds ahead what other devices take: a thumbnail for a device
@@ -1160,7 +1160,7 @@ fn opening_a_thumbnail_only_photo_fetches_its_preview_first_and_upgrades_it() {
     // the open photo renders from its thumbnail (its decoded source is held), with an edit made on it
     let pb = b.catalog.photo(opened).unwrap().clone();
     let thumb_src = b.media.source_ref(&pb, crate::media::SourceLevel::Preview).load_source().unwrap();
-    assert!(thumb_src.from_proxy);
+    assert!(thumb_src.from_proxy());
     assert_eq!(thumb_src.image.width, 64, "the thumbnail");
     b.media.insert_source(opened, crate::media::SourceLevel::Preview, thumb_src);
     assert!(b.media.has_source(opened, crate::media::SourceLevel::Preview));
@@ -1190,7 +1190,7 @@ fn opening_a_thumbnail_only_photo_fetches_its_preview_first_and_upgrades_it() {
     assert!(!b.media.has_source(opened, crate::media::SourceLevel::Preview), "the thumbnail's decoded source is dropped");
     assert_ne!(render_key(&mut b), key_before, "the open editor renders afresh");
     let src = b.media.source_ref(&pb, crate::media::SourceLevel::Preview).load_source().unwrap();
-    assert!(src.from_proxy);
+    assert!(src.from_proxy());
     assert_eq!(src.image.width, 128, "from the smart preview now");
     assert_eq!(b.catalog.photo(opened).unwrap().develop.light.exposure, 0.5, "the edit is as it was");
     assert_eq!(takes(&b), before);

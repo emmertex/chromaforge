@@ -34,6 +34,7 @@ sidebar:
 - **At launch**: open the last catalog, or **Ask me** (lists recent catalogs with when each was last opened, and a click on one opens it; the **X** on a row, shown on the
   highlighted row and the one under the pointer, or on every row on a touch screen, removes it from the list and leaves the catalog where it is;
   holding Alt/Option as the window appears asks once).
+- **New catalogs ▸ Back up catalog**: the backup schedule a catalog starts with (never, every time the app exits, once a day, once a week, once a month; once a week unless you change it). It applies to catalogs made from now on, including the new one a Lightroom or Capture One import can make; a catalog that already exists keeps its own schedule. Change one catalog's schedule in **Edit ▸ Catalog Settings…**.
 - **When importing a Lightroom or Capture One catalog**: ask where it goes, or always merge into the open catalog.
 
 ### Startup and updates
@@ -184,15 +185,18 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
 - **Eye focus strip**: each person's sharper eye at 100 % across the top of the loupe, judged sharp, soft or blurry.
   Shown in the Library, and separately **while browsing a folder** before import. Pointing at the strip shows an
   **eye** (zooms the loupe to 100 % on that eye) and a **✕** (hides the strip; its switch in the
-  [quick settings bar](#quick-settings-bar) blinks twice so you know where to turn it back on).
+  [footer](#footer-switches) blinks twice so you know where to turn it back on).
 
-### Quick settings bar
-- Point at the empty stretch of the module bar between the identity plate and the module names: a row of switches
-  fades in, and out again when the pointer leaves. It holds the **info overlay** (Off, Info 1, Info 2), the
-  [on-screen overlay](#image-and-library-edits), the **eye focus strip**, **clipping**, the **focus point**, **face boxes**
-  and the **filmstrip**. A message in the status line there goes away as soon as the pointer arrives.
-- Each switch runs the same command as its menu item. Plug-ins can add their own buttons
-  ([Plug-ins](../../automate/plugins/)).
+### Footer switches
+- The toolbar at the bottom of the window holds the view switches, and which ones show depends on the module and the
+  view. In the loupe (Library and Develop): the **info overlay** (Off, Info 1, Info 2), the
+  [on-screen overlay](#image-and-library-edits), the **eye focus strip**, **clipping**, the **focus point**, **face boxes**,
+  the **filmstrip**, **before and after** and the **zoom** control. Compare and Survey, and each grid, show the ones that
+  apply there (auto advance, the film size, the thumbnail size). The on-screen overlay switch shows in every module.
+- When the window is too narrow for all of them, the ones that do not fit go into a **More** menu at the left end of the
+  switches. Each switch runs the same command as its menu item.
+- A message in the status line goes away after a while, or when you click it; pointing at the module bar no longer
+  dismisses it.
 
 ## Notifications
 How the app tells you what just happened. Two parts: a short message for each change you make (the overlay), and the
@@ -253,8 +257,8 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
   lists them); `view.toolProfileEdit {op, …}` changes your own. The Modern layout's cards show their sections whole.
 
 ### Tool Row and Masking
-- **Tool Row**: show or hide each button under the histogram (Crop, Remove, Red Eye, Masking, Browse Profiles, and
-  the Compact layout's Reset). Edit always stays. Right-click the row to do the same (`panel.show`). Drag a button
+- **Tool Row**: show or hide each button under the histogram (Crop, Remove, Red Eye, Masking, Browse Profiles and
+  Reset). Edit can't be hidden. Right-click any button of the row to do the same (`panel.show`). Hiding the tool in use goes back to the Edit panels, and starting a hidden tool (from its key or menu) shows its button again. Drag a button
   along the row to move it, in the Classic and Compact layouts alike; a line shows where it lands (`panel.order`).
   The order is saved with the catalog.
 - **Detach the mask list** (off by default): the masks show in a window of their own over the photo, which you can

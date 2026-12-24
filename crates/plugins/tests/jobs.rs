@@ -501,10 +501,10 @@ fn a_job_running_through_a_rollback_keeps_its_permissions() {
     let mut m = Manager::open(&dir).unwrap();
     let all = Permissions { catalog: true, metadata_write: true, library_add: true, ..Default::default() };
     m.install_bytes_by_user(&reads_twice(&manifest(true).replace("1.0.0", "0.9.0")), Some(all), false).unwrap();
-    m.install_bytes(&reads_twice(&manifest(true)), None, false).unwrap();
+    m.install_bytes_by_user(&reads_twice(&manifest(true)), None, false).unwrap();
     let Begun::Call(mut call) = m.begin_command("test.job", "go", &json!({}), &[], &Value::Null, &mut NoHost).unwrap() else { panic!() };
     let change: Change = Box::new(|m: &mut Manager| {
-        m.rollback("test.job").unwrap();
+        m.rollback_by_user("test.job").unwrap();
     });
     let mut host = Changer { m: &mut m, change, calls: 0 };
     let outcome = call.run_with(&mut host, &Rec::default());

@@ -36,6 +36,17 @@ impl Kind {
         }
     }
 
+    /// Every network.
+    pub const ALL: [Kind; 2] = [Kind::MiGan, Kind::Lama];
+
+    /// What [`active_id`] says while this network is the one in use (never 0, which is no network).
+    pub fn id(self) -> u64 {
+        match self {
+            Kind::MiGan => 1,
+            Kind::Lama => 2,
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "migan" => Some(Kind::MiGan),
@@ -400,11 +411,12 @@ pub fn clear_failures() {
 
 /// What a cached fill depends on besides pixels: which model made it.
 pub fn active_id() -> u64 {
-    match active_kind() {
-        None => 0,
-        Some(Kind::MiGan) => 1,
-        Some(Kind::Lama) => 2,
-    }
+    active_kind().map_or(0, Kind::id)
+}
+
+/// Every value [`active_id`] can have: 0 (no network in use) and one for each network.
+pub fn all_ids() -> Vec<u64> {
+    std::iter::once(0).chain(Kind::ALL.into_iter().map(Kind::id)).collect()
 }
 
 // ---------- fitting a hole into the 512 × 512 window ----------

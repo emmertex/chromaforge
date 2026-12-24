@@ -143,7 +143,7 @@ impl CustomOp3 for Attention {
         let (q, k, v) = (f32s(s1, l1, "attention q")?, f32s(s2, l2, "attention k")?, f32s(s3, l3, "attention v")?);
         let (bh, lq, d) = l1.shape().dims3()?;
         let (bk, lk, dk) = l2.shape().dims3()?;
-        if bk != bh || dk != d || l3.shape().dims() != l2.shape().dims() || d == 0 || lk == 0 {
+        if bk != bh || dk != d || l3.shape().dims() != l2.shape().dims() || d == 0 || lq == 0 || lk == 0 {
             candle_core::bail!("attention: q {:?}, k {:?}, v {:?}", l1.shape(), l2.shape(), l3.shape())
         }
         let scale = self.scale;
@@ -223,5 +223,40 @@ mod tests {
         let v = Tensor::randn(0f32, 1., (2, 3, 50, 20), &d).unwrap();
         let want = crate::nn::sdpa(&q, &k, &v, None, 0.3).unwrap();
         assert!(close(&attention(&q, &k, &v, 0.3).unwrap(), &want) < 1e-4);
+
+        // the tensor ops are the reference: `nn::sdpa` on the CPU is another fused kernel
+        let reference = crate::nn::sdpa_tensors(&q, &k, &v, None, 0.3).unwrap();
+        assert!(close(&attention(&q, &k, &v, 0.3).unwrap(), &reference) < 1e-4);
+    }
+
+    #[test]
+    fn the_fast_gelu_follows_the_erf_gelu_over_its_range() {
+        let xs: Vec<f32> = (-1200..=1200).map(|i| i as f32 / 100.0).collect();
+        let want = Tensor::from_vec(xs.clone(), xs.len(), &Device::Cpu).unwrap().gelu_erf().unwrap().to_vec1::<f32>().unwrap();
+        for (x, w) in xs.iter().zip(&want) {
+            assert!((gelu(*x) - w).abs() <= 1e-5 * (1.0 + w.abs()), "gelu({x}) = {} vs {w}", gelu(*x));
+        }
+    }
+
+    #[test]
+    fn malformed_shapes_are_errors_not_panics() {
+        let d = Device::Cpu;
+        let t = |shape: &[usize]| Tensor::ones(shape, candle_core::DType::F32, &d).unwrap();
+
+        // 7 values cannot be rows of 3 channels
+        assert!(t(&[7]).apply_op2_no_bwd(&t(&[3]), &BiasAct { gelu: false }).is_err());
+        assert!(t(&[6]).apply_op2_no_bwd(&t(&[3]), &BiasAct { gelu: false }).is_ok());
+        assert!(t(&[4]).apply_op2_no_bwd(&Tensor::zeros(0, candle_core::DType::F32, &d).unwrap(), &BiasAct { gelu: false }).is_err(), "no channels");
+
+        assert!(t(&[6]).apply_op3_no_bwd(&t(&[3]), &t(&[5]), &BiasResidual).is_err(), "residual of another length");
+        assert!(t(&[6]).apply_op3_no_bwd(&t(&[3]), &t(&[6]), &BiasResidual).is_ok());
+
+        let attend = |q: &[usize], k: &[usize]| t(q).apply_op3_no_bwd(&t(k), &t(k), &Attention { scale: 1.0 });
+        assert!(attend(&[2, 5, 4], &[2, 7, 4]).is_ok());
+        assert!(attend(&[2, 0, 4], &[2, 7, 4]).is_err(), "no queries (par_chunks_mut(0) would panic)");
+        assert!(attend(&[2, 5, 4], &[2, 0, 4]).is_err(), "no keys");
+        assert!(attend(&[2, 5, 0], &[2, 7, 0]).is_err(), "no channels");
+        assert!(attend(&[2, 5, 4], &[3, 7, 4]).is_err(), "batch mismatch");
+        assert!(attend(&[2, 5, 4], &[2, 7, 3]).is_err(), "width mismatch");
     }
 }

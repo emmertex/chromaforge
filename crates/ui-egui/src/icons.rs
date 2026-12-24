@@ -127,6 +127,8 @@ icons! {
     Chat,
 
     FaceBox,
+    /// Show clipping: a frame with its two top corners filled.
+    Clipping,
 
     Printer,
     Book,
@@ -843,6 +845,11 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.circle(10.0, 10.0, 7.0);
             pen.line(&[(3.0, 10.0), (17.0, 10.0)]);
             pen.p.add(Shape::ellipse_stroke(pen.pt(10.0, 10.0), vec2(3.0 * pen.k, 7.0 * pen.k), pen.s));
+        }
+        Clipping => {
+            pen.rect(3.0, 3.0, 17.0, 17.0, 2.0);
+            pen.fill(&[(3.0, 3.0), (9.0, 3.0), (3.0, 9.0)]);
+            pen.fill(&[(11.0, 3.0), (17.0, 3.0), (17.0, 9.0)]);
         }
         FaceBox => {
             pen.line(&[(2.5, 7.0), (2.5, 2.5), (7.0, 2.5)]);

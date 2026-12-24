@@ -483,7 +483,7 @@ impl JobHost {
     }
 }
 
-const NO_WRITES: &str = "writes to the catalog other than metadata.setStandard and library.add aren't available in a job yet";
+use super::plugin_held::NO_WRITES;
 
 impl HostApi for JobHost {
     fn catalog(&mut self, method: &str, params: &Value) -> Result<Value, String> {
@@ -769,6 +769,21 @@ mod tests {
     use super::*;
     use crate::cmd::plugins::manager;
     use crate::cmd::plugins::tests::turn;
+
+    /// The queued-work host refuses every catalog write and program start the held host over the session refuses
+    /// (`plugin_held::REFUSED_IN_A_JOB`), with the same words: one list, one text, a test over both hosts.
+    #[test]
+    fn the_job_host_refuses_what_the_held_host_refuses() {
+        let mut s = Session::with_demo();
+        let root = lcc_testkit::TempDir::new("lcc-engine-job-host-refuse");
+        let start = crate::cmd::plugin_held::start_request(&mut s, &root, "test.job.probe");
+        let mut host = JobHost(RelayHost::new(relay_sender(), &s));
+        let answers = crate::cmd::plugin_held::refused_calls(&mut host, start);
+        assert_eq!(answers.iter().map(|(m, _)| *m).collect::<Vec<_>>(), crate::cmd::plugin_held::REFUSED_IN_A_JOB);
+        for (m, r) in &answers {
+            assert!(r.as_ref().err().is_some_and(|e| e.contains(m)), "{m}: {r:?}");
+        }
+    }
 
     /// A job `go` ("Go Far") of plug-in `id` that sends each of `requests`, then replies `reply`.
     fn job_module(id: &str, requests: &[&str], reply: &str) -> Vec<u8> {

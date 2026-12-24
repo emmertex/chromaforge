@@ -10,7 +10,7 @@
 //! - Toggling adds and takes out one source; the last one stays.
 //! - A source that is gone drops out; none left: All Photos.
 //! - Counts, Custom Order, Go Back / Go Forward, Undo and a restart follow the union.
-//! - Remove from Collection and saving the view as a smart collection are refused on a union.
+//! - Remove from Collection on a union with a folder, and saving the view as a smart collection, are refused.
 //! - Removing or renaming a folder of a union keeps the rest; opening another library leaves the union behind.
 //! - A malformed `sources` entry is refused; `anyOf` can't get into smart rules by any road.
 use lcc_catalog::{AlbumId, Flag, Op, Photo, PhotoId, Source};
@@ -262,12 +262,13 @@ fn go_back_and_undo_bring_a_union_back_without_what_is_gone() {
 }
 
 #[test]
-fn remove_from_collection_and_saving_the_view_are_refused_on_a_union() {
+fn remove_from_collection_on_a_union_with_a_folder_and_saving_the_view_are_refused() {
     let (mut s, p, a, b) = session();
-    run(&mut s, "library.source", json!({"sources": [album(a), album(b)]}));
+    // a folder among the sources: it holds no collection to take the photos out of (source_rules: the first refusal)
+    run(&mut s, "library.source", json!({"sources": [album(a), {"kind": "libraryFolder", "path": "/lib/2022"}]}));
     run(&mut s, "library.selectAll", json!({}));
     let why = can(&s, "album.removePhotos").unwrap_err();
-    assert!(why.contains("several sources are shown: pick one collection"), "{why}");
+    assert!(why.contains("“2022”") && why.contains("no album"), "{why}");
     assert!(s.execute("album.removePhotos", &json!({})).is_err());
     assert_eq!(s.catalog.album(AlbumId(a)).unwrap().photos.len(), 2, "nothing taken out");
     // with the collection named it works as before

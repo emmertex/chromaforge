@@ -169,19 +169,12 @@ fn window_edit_panels_takes_in_the_edit_sections_in_develop_only() {
     for tool in ["panel.edit", "panel.profiles", "view.soloSections", "mask.solo"] {
         assert!(ids.contains(&tool), "{tool} stays in Edit Panels: {ids:?}");
     }
-    for (id, key) in [
-        ("section.light", "Cmd+1"),
-        ("section.curve", "Cmd+2"),
-        ("section.mixer", "Cmd+3"),
-        ("section.grading", "Cmd+4"),
-        ("section.detail", "Cmd+5"),
-        ("section.optics", "Cmd+6"),
-        ("section.geometry", "Cmd+7"),
-        ("section.effects", "Cmd+8"),
-        ("section.calibration", "Cmd+9"),
-    ] {
-        let found = items.iter().find(|(i, ..)| i == id).unwrap_or_else(|| panic!("{id} in Edit Panels: {ids:?}"));
-        assert_eq!(found.1.as_deref(), Some(key), "{id} keeps its shortcut");
+    // the keys go by position: Eboda draws neither Primaries nor HSL Curves, and there is no tenth key
+    let drawn = ["light", "levels", "toneEq", "curve", "mixer", "grading", "detail", "retouch", "optics"];
+    for (n, key) in drawn.iter().enumerate() {
+        let id = format!("section.{key}");
+        let found = items.iter().find(|(i, ..)| *i == id).unwrap_or_else(|| panic!("{id} in Edit Panels: {ids:?}"));
+        assert_eq!(found.1, Some(format!("Cmd+{}", n + 1)), "{id} shows the key of its position");
     }
     for id in ["section.levels", "section.toneEq", "section.retouch", "section.lensBlur", "section.pluginFilters"] {
         assert!(ids.contains(&id), "{id} in Edit Panels: {ids:?}");

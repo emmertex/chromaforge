@@ -53,11 +53,15 @@ pub struct Published {
     pub remote_id: String,
     /// Sidecar files written beside it; only these are removed with it.
     pub sidecars: Vec<String>,
+    /// The asset of the previous publication whose places on the service (other collections' albums
+    /// included) moved to this one: the photo's links in the service's other collections that named
+    /// it now name this publication (Immich, issue #2501). `None`: nothing moved.
+    pub replaced: Option<String>,
 }
 
 impl Published {
     pub fn new(remote_id: String) -> Self {
-        Published { remote_id, sidecars: Vec::new() }
+        Published { remote_id, sidecars: Vec::new(), replaced: None }
     }
 }
 
@@ -95,6 +99,13 @@ pub trait PublishService: Send {
         Capabilities::default()
     }
     fn publish(&mut self, up: &Upload<'_>) -> Result<Published, PublishError>;
+    /// Publish `photo` as the service's other collection already has it, without a render: `sibling` is that
+    /// collection's remote id for the photo, up to date with the photo as it is now, and `previous` this collection's
+    /// own (replaced, as in [`Upload::previous`]). `Ok(None)`: not possible here (the default, or the published copy is
+    /// gone), and the photo is rendered and published as usual (issue #2501).
+    fn reuse(&mut self, _photo: PhotoId, _previous: Option<&str>, _sibling: &str) -> Result<Option<Published>, PublishError> {
+        Ok(None)
+    }
     /// Already gone is not an error.
     fn remove(&mut self, remote_id: &str) -> Result<(), PublishError>;
     fn comments(&mut self, _remote_id: &str) -> Result<Vec<Comment>, PublishError> {

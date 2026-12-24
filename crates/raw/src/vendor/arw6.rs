@@ -275,7 +275,7 @@ pub(crate) fn first_half_shift(tile: &[u8], g4: &StreamRef, width2: usize) -> Re
     let mut bits = Bits::new(bytes);
     let mut lines = 0usize;
     while lines < 8 && total.saturating_sub(bits.consumed_bits()) >= 8 {
-        vld_decode_line(&mut bits, total, width2)?;
+        vld_decode_line(&mut bits, width2)?;
         lines += 1;
     }
     // The stop rule is sound because a residual line costs at least 8 bits: an all-zero line of width w costs
@@ -360,8 +360,8 @@ fn decode_stream(tile: &[u8], st: &StreamRef, ntu: usize, w2: usize, layouts: &[
             let mut lines = Vec::with_capacity(line_count(st.group, rows));
             let n = line_count(st.group, rows);
             for _ in 0..n {
-                lines.push(vld_decode_line(&mut bits, total, width)?);
-                if bits.consumed_bits() > total {
+                lines.push(vld_decode_line(&mut bits, width)?);
+                if bits.overrun() {
                     return Err(corrupt("line runs past its half"));
                 }
             }
@@ -402,18 +402,18 @@ fn component(c: usize, streams: &[Vec<HalfLines>], layouts: &[HalfRows], vs: usi
     let (n2l, n2h) = band_rows(n1l, ph[1]);
     let (n3l, n3h) = band_rows(n2l, ph[2]);
     let (w1, w2b, w3) = (w2 >> 1, w2 >> 2, w2 >> 3);
-    let z = Plane::zeros;
+    let z = Plane::try_zeros;
     let mut b = Bands3 {
-        ll3: z(w3, n3l),
-        hl3: z(w3, n3l),
-        lh3: z(w3, n3h),
-        hh3: z(w3, n3h),
-        hl2: z(w2b, n2l),
-        lh2: z(w2b, n2h),
-        hh2: z(w2b, n2h),
-        hl1: z(w1, n1l),
-        lh1: z(w1, n1h),
-        hh1: z(w1, n1h),
+        ll3: z(w3, n3l)?,
+        hl3: z(w3, n3l)?,
+        lh3: z(w3, n3h)?,
+        hh3: z(w3, n3h)?,
+        hl2: z(w2b, n2l)?,
+        lh2: z(w2b, n2h)?,
+        hh2: z(w2b, n2h)?,
+        hl1: z(w1, n1l)?,
+        lh1: z(w1, n1h)?,
+        hh1: z(w1, n1h)?,
     };
     let grp = |g: usize, n: usize| streams.get(3 * g + c).and_then(|s| s.get(n)).ok_or_else(|| corrupt("missing half"));
     for (n, r) in layouts.iter().enumerate() {
@@ -465,7 +465,7 @@ pub(crate) fn decode_tile_planes(tile: &[u8], tw: usize, th: usize) -> Result<Ti
     let comps =
         (0..3).into_par_iter().map(|c| component(c, &streams, &layouts, vs, w2, ph)).collect::<Vec<_>>().into_iter().collect::<Result<Vec<_>>>()?;
     // Residual: g4's lines are the half's plane rows, dequantised with the half's nibble.
-    let mut res = Plane::zeros(w2, vs);
+    let mut res = Plane::try_zeros(w2, vs)?;
     for ((half, lines), r) in streams.get(12).ok_or_else(|| corrupt("missing residual stream"))?.iter().zip(&layouts) {
         for (row, line) in r.t.clone().zip(lines) {
             put(&mut res, row, line, |q| dequant(q, half.qi[0]))?;
@@ -809,7 +809,7 @@ mod tests {
                 let bytes = &tile[half.start..half.start + half.len];
                 let mut bits = Bits::new(bytes);
                 for r in (8 * n as i32 - 6 + s as i32..8 * n as i32 + 2 + s as i32).filter(|&r| (0..24).contains(&r)) {
-                    let line = crate::llvc::vld_decode_line(&mut bits, bytes.len() * 8, 32).unwrap();
+                    let line = crate::llvc::vld_decode_line(&mut bits, 32).unwrap();
                     let want: Vec<i32> = spec.res.row(r as usize).unwrap().iter().map(|&v| quantize(v, 2)).collect();
                     assert_eq!(line, want, "s {s} half {n} row {r}");
                 }
@@ -826,7 +826,7 @@ mod tests {
         vld_encode_line(&vals, 100, &mut w);
         let bytes = w.finish();
         let mut b = Bits::new(&bytes);
-        assert_eq!(crate::llvc::vld_decode_line(&mut b, bytes.len() * 8, 100).unwrap(), vals);
+        assert_eq!(crate::llvc::vld_decode_line(&mut b, 100).unwrap(), vals);
     }
 
     #[test]

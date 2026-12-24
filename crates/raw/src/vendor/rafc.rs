@@ -518,6 +518,190 @@ pub(super) mod tests {
         }
     }
 
+    /// A test-side writer of the format with its own predictor, quantisation and coding state, so that what the
+    /// decoder rebuilds can be compared with the picture that went in. Which vector slot holds which pixel comes from
+    /// the CFA; the slots no pixel maps to are the uncoded ones.
+    fn encode(mosaic: &dyn Fn(usize, usize) -> u16, bits: u32, xtrans: bool, quantizers: Option<&[u8]>) -> Vec<u8> {
+        const WIDTH: usize = 780;
+        let groups = quantizers.map_or(3, <[u8]>::len);
+        let size = if xtrans { 512 } else { 384 };
+        let cfa = if xtrans { Cfa::xtrans() } else { Cfa::bayer_static("RGGB") };
+        let max = (1i32 << bits) - 1;
+        let stripes: Vec<Vec<u8>> = [0, BLOCK]
+            .into_iter()
+            .map(|left| {
+                let mut out = Vec::<bool>::new();
+                // (fine precision, pair phase, column parity, context) -> (sum of magnitudes, count)
+                let mut states = std::collections::HashMap::<(Option<u32>, usize, usize, u32), (u32, u32)>::new();
+                let mut previous = vec![vec![vec![0i32; size + 2]; 2]; 3];
+                let mut last_near = None;
+                for group in 0..groups {
+                    let near = quantizers.map_or(0, |q| i32::from(q[group]));
+                    if last_near.replace(near) != Some(near) {
+                        states.retain(|key, _| key.0.is_some());
+                    }
+                    let mut want = vec![vec![vec![None; size]; 6]; 3];
+                    for y in 0..6 {
+                        for x in 0..BLOCK {
+                            let colour = usize::from(cfa.color_at(x, y));
+                            let line = if colour == 1 { y } else { y / 2 };
+                            let column = if xtrans { 2 * (x / 3) + usize::from(x % 3 != 0) } else { x / 2 };
+                            want[colour][line][column] = Some(i32::from(mosaic(left + x, group * 6 + y)));
+                        }
+                    }
+                    let mut rows = previous.clone();
+                    for pair in 0..6 {
+                        let colours = if pair % 2 == 0 { [0, 1] } else { [1, 2] };
+                        for colour in colours {
+                            let last = rows[colour].last().unwrap().clone();
+                            let mut row = vec![0; size + 2];
+                            (row[0], row[size + 1]) = (last[1], last[size]);
+                            rows[colour].push(row);
+                        }
+                        for even in (0..size + 8).step_by(2) {
+                            for (parity, column) in [(0, Some(even)), (1, even.checked_sub(7))] {
+                                let Some(column) = column.filter(|&c| c < size) else { continue };
+                                for colour in colours {
+                                    let (y, x) = (rows[colour].len() - 1, column + 1);
+                                    let lines = &rows[colour];
+                                    let (nw, n, ne, nn) = (lines[y - 1][x - 1], lines[y - 1][x], lines[y - 1][x + 1], lines[y - 2][x]);
+                                    let (w, e) = (lines[y][x - 1], lines[y][x + 1]);
+                                    let (predict, d1, d2) = if parity == 0 {
+                                        let far = [(nw - n).abs(), (ne - n).abs(), (nn - n).abs()];
+                                        let two = if far[0] > far[1] && far[0] > far[2] {
+                                            ne + nn
+                                        } else if far[1] > far[0] && far[1] > far[2] {
+                                            nw + nn
+                                        } else {
+                                            nw + ne
+                                        };
+                                        ((two + 2 * n) >> 2, n - nn, nw - n)
+                                    } else {
+                                        let between = n >= nw.min(ne) && n <= nw.max(ne);
+                                        (if between { (w + e) >> 1 } else { (w + e + 2 * n) >> 2 }, n - nw, nw - w)
+                                    };
+                                    let line = if colour == 1 { pair } else { pair / 2 };
+                                    let Some(target) = want[colour][line][column] else {
+                                        rows[colour][y][x] = predict;
+                                        continue;
+                                    };
+                                    let precision = match d1.abs() + d2.abs() {
+                                        0..=5 => 0,
+                                        6 => near.min(1),
+                                        7 => near.min(2),
+                                        _ => near,
+                                    };
+                                    let (context, fine) = if precision < near {
+                                        let sign = |v: i32| if v.abs() <= precision { 0 } else { v.signum() };
+                                        (3 * sign(d1) + sign(d2), Some(precision as u32))
+                                    } else {
+                                        let level = |v: i32| {
+                                            let above = [18 + 3 * near, 67 + 5 * near, 276 + 7 * near].iter().filter(|&&t| v.abs() >= t).count();
+                                            v.signum() * if v.abs() <= near { 0 } else { 1 + above as i32 }
+                                        };
+                                        (9 * level(d1) + level(d2), None)
+                                    };
+                                    let step = 2 * precision + 1;
+                                    let range = (max + 2 * precision) / step + 1;
+                                    let diff = target - predict;
+                                    let mut error = (diff.signum() * ((diff.abs() + precision) / step)).rem_euclid(range);
+                                    if error > range / 2 {
+                                        error -= range;
+                                    }
+                                    let mut value = predict + error * step;
+                                    if value < -precision {
+                                        value += range * step;
+                                    } else if value > max + precision {
+                                        value -= range * step;
+                                    }
+                                    rows[colour][y][x] = value.clamp(0, max);
+                                    let coded = if context < 0 { -error } else { error };
+                                    let code = if coded >= 0 { 2 * coded as u32 } else { (-2 * coded) as u32 - 1 };
+                                    let (sum, count) = states
+                                        .entry((fine, pair % 3, parity, context.unsigned_abs()))
+                                        .or_insert((((range as u32 + 32) / 64).max(2), 1));
+                                    let k = (0..32).find(|&k| (*count << k) >= *sum).unwrap();
+                                    let width = 32 - (range as u32 - 1).leading_zeros();
+                                    let limit = 4 * bits - width - 1;
+                                    let mut push = |v: u32, n: u32| out.extend((0..n).rev().map(|i| (v >> i) & 1 != 0));
+                                    if code >> k < limit {
+                                        (0..code >> k).for_each(|_| push(0, 1));
+                                        push(1, 1);
+                                        push(code, k);
+                                    } else {
+                                        (0..limit).for_each(|_| push(0, 1));
+                                        push(1, 1);
+                                        push(code - 1, width);
+                                    }
+                                    *sum += coded.unsigned_abs();
+                                    if *count == 64 {
+                                        *sum /= 2;
+                                        *count /= 2;
+                                    }
+                                    *count += 1;
+                                }
+                            }
+                        }
+                    }
+                    previous = rows.into_iter().map(|mut r| r.split_off(r.len() - 2)).collect();
+                }
+                out.chunks(8).map(|chunk| chunk.iter().enumerate().fold(0, |b, (i, bit)| b | (u8::from(*bit) << (7 - i)))).collect()
+            })
+            .collect();
+        let mut out = b"IS".to_vec();
+        out.extend_from_slice(&[u8::from(quantizers.is_none()), if xtrans { 16 } else { 0 }, bits as u8]);
+        for v in [groups as u16 * 6, 1536, WIDTH as u16, BLOCK as u16] {
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        out.push(2);
+        out.extend_from_slice(&(groups as u16).to_be_bytes());
+        stripes.iter().for_each(|s| out.extend_from_slice(&(s.len() as u32).to_be_bytes()));
+        out.resize(32, 0);
+        for q in quantizers.into_iter().flat_map(|q| [q, q]) {
+            out.extend_from_slice(q);
+            out.resize(out.len() + q.len().div_ceil(16) * 16 - q.len(), 0);
+        }
+        stripes.iter().for_each(|s| out.extend_from_slice(s));
+        out
+    }
+
+    /// A picture with a quiet half (fine coding contexts) and a noisy half over the whole sample range (wrap-around
+    /// at both ends, escapes), black and white patches included.
+    fn test_mosaic(bits: u32) -> impl Fn(usize, usize) -> u16 {
+        let max = (1u32 << bits) - 1;
+        move |x, y| {
+            let noise = (x as u32).wrapping_mul(0x9e37_79b1) ^ (y as u32 + 1).wrapping_mul(0x85eb_ca77);
+            let noise = noise.wrapping_mul(0x2545_f491) >> 8;
+            let v = match x % 400 {
+                0..200 => max / 3 + noise % 7,
+                200..240 => (x as u32 / 8 % 2) * max,
+                _ => noise % (max + 1),
+            };
+            v as u16
+        }
+    }
+
+    /// Lossless streams give back the picture exactly; lossy ones give it back within each group's quantizer. Every
+    /// pixel differs from its neighbours, so a predictor, a coding state, the wrap-around or the placement of a
+    /// vector slot that is off shows up.
+    #[test]
+    fn non_zero_pictures_round_trip() {
+        for bits in [12, 14, 16] {
+            for xtrans in [false, true] {
+                let mosaic = test_mosaic(bits);
+                for quantizers in [None, Some([2, 0, 5].as_slice())] {
+                    let src = encode(&mosaic, bits, xtrans, quantizers);
+                    let out = decode(&src, 780, 18, bits, xtrans, Mode::Full).unwrap_or_else(|e| panic!("{bits} {xtrans} {quantizers:?}: {e}"));
+                    for (i, &got) in out.iter().enumerate() {
+                        let (x, y) = (i % 780, i / 780);
+                        let near = quantizers.map_or(0, |q| u16::from(q[y / 6]));
+                        assert!(got.abs_diff(mosaic(x, y)) <= near, "{bits} {xtrans} near {near} at ({x}, {y}): {got} for {}", mosaic(x, y));
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn residual_sign_wrap_and_escape() {
         // Ordinary codes 0, 1, 2, 3 with k=2; then the escape for -8192.
