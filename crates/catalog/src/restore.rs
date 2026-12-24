@@ -738,7 +738,7 @@ fn plan_targets(
     let taken: BTreeSet<&str> = staged.iter().map(|s| s.path.as_str()).collect();
     let mut aside: Vec<String> = Vec::new();
     // the catalog's files move as one set: one the backup lacks is set aside, never kept beside the others
-    for name in [DB_FILE, crate::journal::LOG, crate::journal::SNAPSHOT] {
+    for name in LIBRARY_FILES.iter().filter(|f| f.class == Class::Catalog).map(|f| f.name) {
         if !backup_has.contains(name) && !taken.contains(name) && here(name)? {
             aside.push(name.to_string());
         }
