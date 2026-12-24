@@ -344,7 +344,7 @@ fn a_photo_has_the_camera_lens_and_exposure_its_catalog_gives() {
             assert_eq!((m.exposure_time, m.aperture, m.focal_mm, m.exposure_bias), (None, None, None, None), "{file}");
         }
         assert_eq!((meta("4.ARW", false).camera, meta("5.ARW", false).camera_model), (long(256), long(256)));
-        // (only the one text Lightroom has for "no lens" is none)
+        // (only the one text Lightroom has for a lens the camera knew nothing of is no name)
         assert_eq!(meta("_SA0006.ARW", false).lens, "0.0 mm f/2.8");
         assert_eq!((meta("_SA0006.ARW", false).camera.as_str(), meta("_SA0006.ARW", false).camera_make.as_str()), ("X-T10", ""));
         // which body it is, only the file says: none is listed but the two with a default, and none is asked for

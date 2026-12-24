@@ -93,8 +93,9 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
     (meta, m.capture_time.as_ref().map(|d| d.to_iso()))
 }
 
-/// What Lightroom writes for the lens of a photo whose file names none.
-const LIGHTROOM_NO_LENS: &str = "0.0 mm f/0.0";
+/// What Lightroom writes for a lens the camera knew nothing of: one without electrical contacts, like a manual-focus
+/// Nikon AI or AI-S lens. Such a lens has no name here, as when its file is read (`lcc_meta::lens_spec_name`).
+const LIGHTROOM_UNKNOWN_LENS: &str = "0.0 mm f/0.0";
 /// The longest camera, lens or maker name taken from a catalog's packet, in characters.
 const MAX_PACKET_NAME: usize = 256;
 
@@ -112,7 +113,7 @@ pub(crate) fn camera_from_packet(m: &mut Meta, packet: &lcc_meta::Metadata) {
         (m.camera_make, m.camera_model) = (make, model);
     }
     let lens = name(&read.lens);
-    if !lens.is_empty() && lens != LIGHTROOM_NO_LENS {
+    if !lens.is_empty() && lens != LIGHTROOM_UNKNOWN_LENS {
         m.lens = lens;
     }
     if !read.lens_make.trim().is_empty() {
