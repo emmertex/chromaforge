@@ -212,7 +212,7 @@ fn a_downgrade_needs_confirming() {
     assert_eq!(std::fs::read(dir.join("t.dg.wasm")).unwrap(), installed);
     assert_eq!(std::fs::read(dir.join("plugins.json")).unwrap(), state);
 
-    let p = m.install_bytes(&older, None, true).unwrap();
+    let p = m.install_bytes_by_user(&older, None, true).unwrap();
     assert_eq!(p.plugin.manifest().version, "1.3.0");
     assert_eq!(p.effective(), Permissions { catalog: true, ..Default::default() }, "grant kept, cut back to the request");
     assert!(p.log.iter().any(|l| l.text == "downgraded from 1.4.0 to 1.3.0"), "{:?}", p.log);

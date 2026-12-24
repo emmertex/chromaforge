@@ -33,12 +33,13 @@
 //!   the red (blue) half on the same knots. The unit is **provisional**: the measurement is borderline (0.399 px
 //!   worst against a 0.3 px budget; per-photo best units scatter from 1.5·10⁶ to 7.2·10⁶, about ±30 % scene bias),
 //!   but it cuts the rms raw-CFA CA over 46 photos from 0.079 to 0.052 px. The table is parsed and [`warp_opcode`]
-//!   converts it to the warp's R and B planes, but they are **not emitted by default**: [`lens_opcodes`] passes
+//!   converts it to the warp's R and B planes, but they are **not emitted by default**: [`distortion`] passes
 //!   `lateral_ca: false`, because applied after demosaic they made the render's CA worse (numbers there). To turn
 //!   them on in code, pass `true` there. When on, a CA value beyond [`CA_MAX_RELATIVE`] or a colour plane that fails
 //!   the fit gate above drops both colour planes, and G alone is applied to all three channels.
 //!
-//! The correction is produced whatever the in-camera flag says. Only bodies listed in [`FULL_FRAME_CROP`] or
+//! The correction is produced whatever the in-camera flag says. [`super::arw_lens`] calls [`distortion`] for the
+//! bodies this module [`claims`] and records what became of the table. Only bodies listed in [`FULL_FRAME_CROP`] or
 //! [`APSC_BODIES`] get it: the unit and the knot spacing are verified on the ILCE-7RM6 and, for distortion, on the
 //! ILCE-6700 (APS-C, 11 knots spanning its own crop, the same unit 15000: 0.73 px worst over 27 photos with three
 //! lenses as rendered, 1.38 px at the 10–18 mm's 10 mm end) and the ZV-E10 (the same APS-C rule with unit 16384:
@@ -127,22 +128,23 @@ pub(crate) struct LensTables {
     pub flags: [Option<i64>; 3],
 }
 
-/// The values of a count-prefixed integer table whose count is in `counts` and fits the array.
-fn table(raw: &Ifd, tag: u16, counts: RangeInclusive<usize>) -> Option<Vec<f64>> {
-    let v = raw.value(tag)?;
-    let count = usize::try_from(v.get_i64(0)?).ok().filter(|n| counts.contains(n) && *n < v.count())?;
-    (1..=count).map(|i| v.get_i64(i).map(|x| x as f64)).collect()
+/// The values of a count-prefixed table: SSHORT, `capacity` values after the count (the layout [`super::arw_lens`]
+/// reads), of which the first `count` are used; `count` in `counts`.
+fn table(raw: &Ifd, tag: u16, capacity: usize, counts: RangeInclusive<usize>) -> Option<Vec<f64>> {
+    let (count, values) = super::arw_lens::sshort_array(raw.value(tag)?, capacity.checked_add(1)?).ok()?.split_first()?;
+    let count = usize::try_from(*count).ok().filter(|n| counts.contains(n))?;
+    values.get(..count).map(|v| v.iter().map(|&x| f64::from(x)).collect())
 }
 
 /// The lens tables of the raw IFD `raw`.
 pub(crate) fn read_tables(raw: &Ifd) -> LensTables {
-    let ca = table(raw, CA_PARAMS, 4..=32).filter(|v| v.len().is_multiple_of(2)).map(|v| {
+    let ca = table(raw, CA_PARAMS, 32, 4..=32).filter(|v| v.len().is_multiple_of(2)).map(|v| {
         let (red, blue) = v.split_at(v.len() / 2);
         (red.to_vec(), blue.to_vec())
     });
     LensTables {
-        distortion: table(raw, DISTORTION_PARAMS, 2..=16),
-        vignetting: table(raw, VIGNETTING_PARAMS, 2..=16),
+        distortion: table(raw, DISTORTION_PARAMS, 16, 2..=16),
+        vignetting: table(raw, VIGNETTING_PARAMS, 16, 2..=16),
         ca,
         flags: [raw.i64(DISTORTION_FLAG), raw.i64(VIGNETTING_FLAG), raw.i64(CA_FLAG)],
     }
@@ -159,12 +161,12 @@ fn knot_spacing(model: &str, knots: usize, crop: Rect) -> Option<f64> {
     }
     let gaps = knots.checked_sub(1).filter(|&n| n > 0)?;
     let half_diagonal = (crop.width as f64).hypot(crop.height as f64) / 2.0;
-    (apsc_unit(model).is_some() && super::arw_lens::is_3_2(crop)).then(|| half_diagonal / gaps as f64)
+    (apsc_unit(model).is_some() && super::arw_lens::is_3_2(crop)).then_some(half_diagonal / gaps as f64)
 }
 
 /// The knot table at radius `r` px: knot `i` at `i · spacing`, linear in between, the last segment extended beyond
 /// the last knot. NaN with fewer than two knots.
-fn interpolate(knots: &[f64], spacing: f64, r: f64) -> f64 {
+pub(super) fn interpolate(knots: &[f64], spacing: f64, r: f64) -> f64 {
     let t = r / spacing;
     // `as` saturates, so a huge `t` lands on the last segment; NaN fails `t > 0`
     let i = if t > 0.0 { (t as usize).min(knots.len().saturating_sub(2)) } else { 0 };
@@ -178,7 +180,7 @@ fn interpolate(knots: &[f64], spacing: f64, r: f64) -> f64 {
 /// largest `source(ρ/z)/ρ` over the border radii `ρ` in [min(x, y), hypot(x, y)] is 1, so the output crop reads
 /// only inside the source crop and touches it (at the corner for pincushion, the short-edge midpoint for barrel).
 /// Bisection over [0.5, 2]; `None` when that range holds no solution or a ratio is not finite.
-fn fill_zoom(source: &dyn Fn(f64) -> f64, x: f64, y: f64) -> Option<f64> {
+pub(super) fn fill_zoom(source: &dyn Fn(f64) -> f64, x: f64, y: f64) -> Option<f64> {
     let (near, far) = (x.min(y), x.hypot(y));
     let overshoots = |z: f64| -> Option<bool> {
         let mut worst = f64::NEG_INFINITY;
@@ -249,8 +251,25 @@ fn gated_warp_opcode(t: &LensTables, knot_spacing: f64, unit: f64, active: Rect,
     Some(Opcode::WarpRectilinear { planes: rgb.unwrap_or_else(|| vec![g]), center: frame.relative_centre(), header: Default::default() })
 }
 
-/// The `OpcodeList3` lens corrections of a Sony raw IFD for the body `model` (Exif `Model`); empty for a body whose
-/// tables are not verified.
+/// Whether `model` (Exif `Model`) is a body whose tables are verified under this module's conventions.
+pub(super) fn claims(model: &str) -> bool {
+    let model = model.trim();
+    FULL_FRAME_CROP.iter().any(|(m, _)| *m == model) || apsc_unit(model).is_some()
+}
+
+/// What became of the raw IFD's distortion table.
+pub(super) enum Distortion {
+    /// No well-formed table.
+    NoTable,
+    /// All zeros: nothing to apply.
+    Neutral,
+    /// The conversion refused it: an unverified body or framing, no frame-filling zoom, or a fit beyond its gate.
+    Rejected,
+    /// The `OpcodeList3` warp.
+    Warp(Opcode),
+}
+
+/// The distortion correction of a Sony raw IFD for the body `model`.
 ///
 /// Distortion only: the lateral CA planes are off (`lateral_ca: false`). Our demosaic already hides about 70 % of the
 /// lens CA (the render shows 0.29 × the CA measured on the raw CFA), while the warp, which runs after demosaic, moves
@@ -259,10 +278,13 @@ fn gated_warp_opcode(t: &LensTables, knot_spacing: f64, unit: f64, active: Rect,
 /// improved. Follow-up: warp the CFA colour planes before demosaic, then turn the planes on here.
 ///
 /// `lens` (Exif `LensModel`) and `focal_mm` (Exif `FocalLength`) select a measured lens exception's spacing and unit.
-pub(crate) fn lens_opcodes(raw: &Ifd, model: &str, lens: Option<&str>, focal_mm: Option<f64>, active: Rect, crop: Rect) -> Vec<Opcode> {
+pub(super) fn distortion(raw: &Ifd, model: &str, lens: Option<&str>, focal_mm: Option<f64>, active: Rect, crop: Rect) -> Distortion {
     let tables = read_tables(raw);
-    let knots = tables.distortion.as_ref().map_or(0, Vec::len);
-    let Some(spacing) = knot_spacing(model, knots, crop) else { return Vec::new() };
+    let Some(knots) = tables.distortion.as_ref() else { return Distortion::NoTable };
+    if knots.iter().all(|&v| v == 0.0) {
+        return Distortion::Neutral;
+    }
+    let Some(spacing) = knot_spacing(model, knots.len(), crop) else { return Distortion::Rejected };
     let op = if let Some(e) = lens_exception(model, lens, focal_mm) {
         gated_warp_opcode(&tables, e.knot_spacing, e.unit, active, crop, false, APSC_FIT_ERROR_PX_AT_1440)
     } else if let Some(unit) = apsc_unit(model) {
@@ -270,7 +292,7 @@ pub(crate) fn lens_opcodes(raw: &Ifd, model: &str, lens: Option<&str>, focal_mm:
     } else {
         warp_opcode(&tables, spacing, active, crop, false)
     };
-    op.into_iter().collect()
+    op.map_or(Distortion::Rejected, Distortion::Warp)
 }
 
 #[cfg(test)]
@@ -316,6 +338,14 @@ mod tests {
     const APSC_G: [f64; 4] = [1.01627551, -0.0618606692, 0.02768349621, -0.005595798468];
     const APSC_R: [f64; 4] = [1.016503991, -0.06206460153, 0.0278447625, -0.005644118171];
     const APSC_B: [f64; 4] = [1.016155702, -0.06162477627, 0.02753315326, -0.005554915901];
+
+    /// The opcodes [`distortion`] gives.
+    fn lens_opcodes(raw: &Ifd, model: &str, lens: Option<&str>, focal_mm: Option<f64>, active: Rect, crop: Rect) -> Vec<Opcode> {
+        match distortion(raw, model, lens, focal_mm, active, crop) {
+            Distortion::Warp(op) => vec![op],
+            _ => Vec::new(),
+        }
+    }
 
     fn knots() -> f64 {
         knot_spacing("ILCE-7RM6", 16, FF_CROP).unwrap()
@@ -421,6 +451,28 @@ mod tests {
         }
     }
 
+    /// One layout, shared with `arw_lens`: SSHORT, the count and then 16 (CA: 32) values, however many are used.
+    #[test]
+    fn tables_of_another_type_or_length_are_not_read() {
+        let distortion = |value: Value| read_tables(&ifd(vec![(DISTORTION_PARAMS, value)])).distortion.map(|d| d.len());
+        let words: Vec<u16> = FF_DISTORTION.iter().map(|&v| v as u16).collect();
+        assert_eq!(distortion(Value::SShort(FF_DISTORTION.to_vec())), Some(16));
+        for (what, value) in [
+            ("SHORT", Value::Short(words)),
+            ("SLONG", Value::SLong(FF_DISTORTION.iter().map(|&v| i32::from(v)).collect())),
+            ("BYTE", Value::Byte(vec![16; 17])),
+            ("16 values for a count of 15", Value::SShort(std::iter::once(15).chain(FF_DISTORTION[1..16].iter().copied()).collect())),
+            ("a trailing value", Value::SShort(FF_DISTORTION.iter().copied().chain([0]).collect())),
+        ] {
+            assert_eq!(distortion(value), None, "{what}");
+        }
+        let ca = |len: usize| {
+            let table: Vec<i16> = std::iter::once(32).chain(std::iter::repeat_n(1, len)).collect();
+            read_tables(&ifd(vec![(CA_PARAMS, Value::SShort(table))])).ca.is_some()
+        };
+        assert!(ca(32) && !ca(31) && !ca(33));
+    }
+
     #[test]
     fn hostile_tables_are_rejected() {
         let folded = [0.0, 2000.0, 1000.0, 3000.0, 2000.0, 4000.0, 3000.0, 5000.0, 4000.0, 6000.0, 5000.0, 7000.0, 6000.0, 8000.0, 7000.0, 9000.0];
@@ -436,11 +488,12 @@ mod tests {
         ] {
             assert!(warp_opcode(&tables_with_distortion(&table), knots(), FF_ACTIVE, FF_CROP, false).is_none(), "{what}");
         }
-        // the same through the IFD, as 64-bit values
-        for v in [i64::MAX / 4, i64::MIN, i64::MAX] {
+        // the same through the IFD, at the type's extremes, and as 64-bit values (not the layout)
+        for v in [i64::MAX / 4, i64::MIN, i64::MAX, i64::from(i16::MAX), i64::from(i16::MIN)] {
             let mut table = vec![v; 17];
             table[0] = 16;
-            let ifd = ifd(vec![(DISTORTION_PARAMS, Value::SLong8(table))]);
+            let value = i16::try_from(v).map_or_else(|_| Value::SLong8(table.clone()), |v| Value::SShort([vec![16], vec![v; 16]].concat()));
+            let ifd = ifd(vec![(DISTORTION_PARAMS, value)]);
             assert!(lens_opcodes(&ifd, "ILCE-7RM6", None, None, FF_ACTIVE, FF_CROP).is_empty(), "{v}");
         }
         // degenerate geometry
@@ -538,7 +591,7 @@ mod tests {
         assert!(matches!(op, Some(Opcode::WarpRectilinear { ref planes, .. }) if planes.len() == 3), "{op:?}");
     }
 
-    /// The default: a valid CA table is read and converts (above), but `lens_opcodes` emits the G plane alone.
+    /// The default: a valid CA table is read and converts (above), but [`distortion`] emits the G plane alone.
     #[test]
     fn lens_opcodes_emit_the_green_plane_only() {
         let ifd = sony_lens_ifd(&FF_DISTORTION, &FF_VIGNETTING, &FF_HQ_CA, [1, 2, 1]);

@@ -957,10 +957,15 @@ fn leaving_the_box_takes_the_offer_the_arrows_stand_on() {
 fn the_keywords_go_to_the_photos_selected_while_typing() {
     let (mut h, ids) = two_selected();
     let other = h.app.session.visible_cloned()[2].0;
+    let selected = |h: &Headless| h.app.session.selected().iter().map(|p| p.0).collect::<Vec<_>>();
+    let before = selected(&h);
     type_keyword(&mut h, "harbour");
     ask(&mut h, "ui.clickWidget", json!({"id": format!("thumb:{other}")}));
-    assert_eq!(h.app.session.selected().iter().map(|p| p.0).collect::<Vec<_>>(), [other], "the click selected it");
+    assert_eq!(selected(&h), before, "a click on a photo while typing only ends the edit");
     assert!(all_have(&h, &ids, "harbour"), "{:?}", keywords_of(&h, ids[0]));
+    assert!(the_box_is_empty(&h));
+    ask(&mut h, "ui.clickWidget", json!({"id": format!("thumb:{other}")}));
+    assert_eq!(selected(&h), [other], "the next click selects it");
     assert!(none_has(&h, &[other], "harbour"));
 }
 

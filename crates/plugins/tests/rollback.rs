@@ -81,7 +81,7 @@ fn an_update_keeps_the_version_it_replaces_and_going_back_restores_it() {
     m.install_bytes_by_user(&v1, Some(Permissions { catalog: true, metadata_write: true, ..Default::default() }), false).unwrap();
     assert_eq!(m.previous_version(ID), None, "a first install has nothing to go back to");
     m.set_settings(ID, &json!({"a": "A", "b": "B"}), &mut NoHost).unwrap();
-    m.install_bytes(&v2, None, false).unwrap();
+    m.install_bytes_by_user(&v2, None, false).unwrap();
     assert_eq!(values(&mut m), json!({"b": "B", "c": "c-default"}), "the update pruned `a`");
     assert_eq!(m.previous_version(ID), Some("1.0.0"));
     m.set_settings(ID, &json!({"c": "C"}), &mut NoHost).unwrap();
@@ -94,7 +94,7 @@ fn an_update_keeps_the_version_it_replaces_and_going_back_restores_it() {
     assert_eq!(m.list().count(), 1, "nothing loads from previous/");
     assert!(m.failed.is_empty(), "{:?}", m.failed);
 
-    let back = m.rollback(ID).unwrap();
+    let back = m.rollback_by_user(ID).unwrap();
     assert_eq!(back.plugin.manifest().version, "1.0.0");
     assert_eq!(back.log.back().map(|l| l.text.as_str()), Some("rolled back from 1.1.0 to 1.0.0"), "{:?}", back.log);
     assert_eq!(back.effective(), Permissions { catalog: true, ..Default::default() }, "the grant as it was, never more");
@@ -143,8 +143,8 @@ fn removing_a_plugin_removes_its_previous_version_unless_its_data_is_kept() {
     assert!(previous(&dir).iter().all(|p| !p.exists()), "removed with the rest");
 }
 
-/// Programs the user granted: the rollback from the plug-in's page keeps them (those the old
-/// version asks for), one from a command drops them, since that version's code is different.
+/// Programs (and every other grant) the user gave: the rollback from the plug-in's page keeps them
+/// (those the old version asks for), one from a command drops them, since that version's code is different.
 #[test]
 fn going_back_keeps_programs_only_from_the_plugins_page() {
     let programs = json!({"catalog": true, "programs": [{"id": "conv", "name": "Converter", "linuxExe": "conv", "windowsExe": "conv.exe", "macBundleIds": ["org.example.conv"]}]});
@@ -165,7 +165,8 @@ fn going_back_keeps_programs_only_from_the_plugins_page() {
             assert_eq!(programs_of(&m), 0, "from a command: dropped");
             assert!(m.get(ID).unwrap().log.iter().any(|l| l.text.contains("code is different")), "and the log says why");
         }
-        assert!(m.get(ID).unwrap().effective().catalog, "the other permissions stay");
+        // every other grant goes the way the programs do: it was given for the code the user saw
+        assert_eq!(m.get(ID).unwrap().effective().catalog, by_user, "the other permissions: kept from the page, dropped from a command");
     }
 }
 
@@ -186,7 +187,7 @@ fn a_rollback_that_cant_be_written_changes_nothing() {
         )
         .unwrap();
         m.set_settings(ID, &json!({"a": "old"}), &mut NoHost).unwrap();
-        m.install_bytes(&version("1.1.0", &["a"], json!({"catalog": true})), None, false).unwrap();
+        m.install_bytes_by_user(&version("1.1.0", &["a"], json!({"catalog": true})), None, false).unwrap();
         m.set_settings(ID, &json!({"a": "new"}), &mut NoHost).unwrap();
         let before = snapshot(&dir);
         let locked = dir.join(read_only);
@@ -214,13 +215,13 @@ fn a_rollback_whose_grant_cant_be_saved_says_so() {
     let mut m = Manager::open(&dir).unwrap();
     let catalog = Permissions { catalog: true, ..Default::default() };
     m.install_bytes_by_user(&version("1.0.0", &["a"], json!({"catalog": true})), Some(catalog), false).unwrap();
-    m.install_bytes(&version("1.1.0", &["a"], json!({"catalog": true})), None, false).unwrap();
+    m.install_bytes_by_user(&version("1.1.0", &["a"], json!({"catalog": true})), None, false).unwrap();
     // a folder where plugins.json goes: the atomic rename over it fails, the module's own write doesn't
     let state = dir.join("plugins.json");
     let saved = std::fs::read(&state).unwrap();
     std::fs::remove_file(&state).unwrap();
     std::fs::create_dir(&state).unwrap();
-    let r = m.rollback(ID).map(|_| ());
+    let r = m.rollback_by_user(ID).map(|_| ());
     std::fs::remove_dir(&state).unwrap();
     std::fs::write(&state, saved).unwrap();
     let Err(Error::Io(e)) = r else { panic!("the failed save is reported: {r:?}") };

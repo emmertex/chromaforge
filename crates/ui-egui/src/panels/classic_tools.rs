@@ -16,15 +16,14 @@ pub(super) fn develop_tools(app: &LccApp) -> bool {
 }
 
 pub(super) fn row(app: &mut LccApp, ui: &mut egui::Ui) {
+    unhide_in_use(app);
     let has_photo = app.session.active().is_some();
     let dense = crate::theme::compact(ui.ctx());
-    let entries: Vec<PanelId> =
-        crate::panels::strip::strip_panels(app).into_iter().filter(|p| *p != PanelId::Edit && (dense || *p != PanelId::Reset)).collect();
+    let entries = buttons(app);
     let develop = app.session.active().and_then(|id| app.session.develop_of(id));
-    // the new look: one joined strip across the panel, Reset in its last cell
+    // the new look: one joined strip across the panel
     if let Some(style) = crate::look::dense(ui) {
-        let tools: Vec<PanelId> = entries.iter().copied().filter(|p| *p != PanelId::Reset).collect();
-        dense_row(app, ui, style, has_photo, &tools, develop.as_deref());
+        dense_row(app, ui, style, has_photo, &entries, develop.as_deref());
         return;
     }
     let width = ui.available_width();
@@ -110,6 +109,25 @@ fn reset_button(app: &mut LccApp, ui: &mut egui::Ui, size: egui::Vec2, has_photo
     resp
 }
 
+/// A tool in use has its button, however it was started (a key, a menu, a mask command): a hidden one is shown
+/// again. Done where the row is drawn, so that no way into a tool can miss it.
+fn unhide_in_use(app: &mut LccApp) {
+    let right = app.ui.right;
+    app.ui.hidden_panels.retain(|p| match p {
+        PanelId::Profiles => right != RightPanel::Profiles,
+        _ => p.right_panel() != Some(right),
+    });
+}
+
+/// The row's buttons after Edit, in both layouts: the shown tools in the user's order, then Reset.
+fn buttons(app: &LccApp) -> Vec<PanelId> {
+    let mut out = crate::panels::strip::strip_panels(app);
+    out.retain(|p| *p != PanelId::Edit);
+    // Reset stays last whatever the saved order says
+    out.sort_by_key(|p| *p == PanelId::Reset);
+    out
+}
+
 fn customisable() -> Vec<PanelId> {
     crate::panels::strip::strip_declared(ModuleId::Develop).iter().copied().filter(|p| *p != PanelId::Edit).collect()
 }
@@ -118,7 +136,9 @@ fn row_menu(app: &mut LccApp, resp: &egui::Response) {
     resp.context_menu(|ui| {
         for q in customisable() {
             let mut on = !app.ui.hidden_panels.contains(&q);
-            if ui.checkbox(&mut on, crate::i18n::tr(crate::panels::classic::title(q))).changed() {
+            let item = ui.checkbox(&mut on, crate::i18n::tr(crate::panels::classic::title(q)));
+            crate::widgets::register(ui.ctx(), format!("menu:toolRow-{}", q.key()), item.rect);
+            if item.changed() {
                 let _ = app.run("panel.show", json!({"panel": q.key(), "visible": on}));
             }
         }
@@ -171,7 +191,7 @@ fn drag_along_row(app: &mut LccApp, ui: &egui::Ui, p: PanelId, grip: &egui::Resp
     }
 }
 
-/// The joined tool strip of the new look: Edit, the tools in the user's order, then Reset, in cells that
+/// The joined tool strip of the new look: Edit, then `tools` (see [`buttons`]), in cells that
 /// share the panel's width from margin to margin, with the room of one pad under it.
 fn dense_row(
     app: &mut LccApp,
@@ -187,7 +207,7 @@ fn dense_row(
     let (row, _) = ui.allocate_exact_size(vec2(width, g.form_row + g.pad), egui::Sense::hover());
     let strip = egui::Rect::from_min_size(row.min + vec2(g.margin, 0.0), vec2((width - 2.0 * g.margin).max(1.0), g.form_row));
     let d = Draw::of(ui);
-    let count = tools.len() + 2;
+    let count = tools.len() + 1;
     let joints = d.joined(strip, &[count]);
     let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     let mut cells: Vec<(String, Icon, bool, bool, String, String, Option<RightPanel>, Option<PanelId>)> = Vec::new();
@@ -204,6 +224,19 @@ fn dense_row(
         None,
     ));
     for p in tools {
+        if *p == PanelId::Reset {
+            cells.push((
+                "toolsReset".into(),
+                Icon::Reset,
+                false,
+                has_photo,
+                crate::i18n::tr("Reset").to_string(),
+                super::super::edit::reset_tip(&app.ui.settings.keymap, mac),
+                None,
+                None,
+            ));
+            continue;
+        }
         if *p == PanelId::Profiles {
             let sc = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, "panel.profiles");
             cells.push((
@@ -233,17 +266,6 @@ fn dense_row(
             Some(*p),
         ));
     }
-    cells.push((
-        "toolsReset".into(),
-        Icon::Reset,
-        false,
-        has_photo,
-        crate::i18n::tr("Reset").to_string(),
-        super::super::edit::reset_tip(&app.ui.settings.keymap, mac),
-        None,
-        None,
-    ));
-    let last = cells.len().saturating_sub(1);
     let mut action: Option<String> = None;
     // the chosen cell is drawn last: it lies in front of its neighbours
     let order =
@@ -280,7 +302,7 @@ fn dense_row(
                         "panel.edit".into()
                     }
                 }
-                (n, _) if n == last => "develop.reset".into(),
+                _ if id == "toolsReset" => "develop.reset".into(),
                 // the tool in use: its drawer closes, back to the panels
                 (_, _) => {
                     let cmd = if id == "profileBrowser" { "profiles" } else { id.as_str() };
@@ -288,9 +310,7 @@ fn dense_row(
                 }
             });
         }
-        if panel.is_some() {
-            crate::panels::classic::side_menu(app, &resp, crate::panels::strip::strip_declared(ModuleId::Develop));
-        }
+        row_menu(app, &resp);
     }
     if let Some(cmd) = action.filter(|c| !c.is_empty()) {
         let _ = app.run(&cmd, json!({}));

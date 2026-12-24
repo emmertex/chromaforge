@@ -16,7 +16,7 @@
 //! (colour models) or skipped (block types). Converting colours is the caller's job.
 
 use crate::error::{PsdError, Result};
-use crate::io::{Reader, WriteExt};
+use crate::io::{Reader, WriteExt, read_utf16_name};
 
 /// File signature.
 pub const SIGNATURE: &[u8; 4] = b"ASEF";
@@ -25,7 +25,7 @@ pub const MAX_SWATCHES: usize = 100_000;
 /// Most groups read from one file.
 pub const MAX_GROUPS: usize = 10_000;
 /// Longest name read or written, in UTF-16 code units.
-pub const MAX_NAME_UNITS: usize = 1024;
+pub const MAX_NAME_UNITS: usize = crate::io::MAX_NAME_UNITS;
 // `put_name` writes the name length as `units.len() as u16 + 1`, so the cap must leave room in a
 // u16; this guards that invariant if the constant is ever raised.
 const _: () = assert!(MAX_NAME_UNITS < u16::MAX as usize);
@@ -139,19 +139,8 @@ fn read_name(r: &mut Reader<'_>) -> Result<String> {
     if r.is_empty() {
         return Ok(String::new());
     }
-    let n = r.u16()? as usize;
-    r.check_count(n as u64, 2)?;
-    let mut units = Vec::with_capacity(n.min(MAX_NAME_UNITS));
-    for _ in 0..n {
-        let u = r.u16()?;
-        if units.len() < MAX_NAME_UNITS {
-            units.push(u);
-        }
-    }
-    while units.last() == Some(&0) {
-        units.pop();
-    }
-    Ok(String::from_utf16_lossy(&units))
+    let n = u64::from(r.u16()?);
+    Ok(read_utf16_name(r, n, MAX_NAME_UNITS)?.text)
 }
 
 fn read_color(body: &mut Reader<'_>) -> Result<AseSwatch> {
