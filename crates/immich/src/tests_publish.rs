@@ -1,5 +1,6 @@
 //! The Immich publish service against a fake server that keeps one asset per checksum (as Immich
-//! does), real album membership, and a device id per asset: what it may trash (review 9f4f G3, G4).
+//! does) and real album membership: what it may trash (review 9f4f G3, G4). Like Immich 3.0 and later,
+//! the server never says which device uploaded an asset; the remote id remembers it (issue #2552).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -10,7 +11,7 @@ use lcc_publish::{PublishService, Upload};
 
 use super::*;
 use crate::client::{Client, ServerOptions};
-use crate::publish::{ImmichPublish, PhotoInfo, PublishSettings, SendMode};
+use crate::publish::{ImmichPublish, PhotoInfo, PublishSettings, SendMode, render_is_own};
 
 const OWN_DEVICE: &str = "desktop-publish";
 
@@ -21,8 +22,6 @@ struct State {
     next: u32,
     trashed: Vec<String>,
     albums: BTreeMap<String, BTreeSet<String>>,
-    /// Asset id → the `deviceId` it was uploaded with (or set by the test).
-    device: HashMap<String, String>,
     /// `POST /assets` requests received, and how many of the next ones answer 503.
     upload_attempts: u32,
     fail_uploads: u32,
@@ -76,9 +75,6 @@ fn server() -> (String, Arc<Mutex<State>>) {
                 }
                 s.next += 1;
                 let id = format!("as-{}", s.next);
-                let text = String::from_utf8_lossy(&req.body).to_string();
-                let device = text.split("name=\"deviceId\"").nth(1).and_then(|x| x.trim_start().lines().next()).unwrap_or("").trim().to_string();
-                s.device.insert(id.clone(), device);
                 if let Some(sum) = s.pending.take() {
                     s.by_checksum.insert(sum, id.clone());
                 }
@@ -92,8 +88,8 @@ fn server() -> (String, Arc<Mutex<State>>) {
             ("GET", p) if p.starts_with("/api/assets/") => {
                 let id = p.trim_start_matches("/api/assets/");
                 let trashed = s.trashed.iter().any(|x| x == id);
-                let device = s.device.get(id).cloned().unwrap_or_else(|| OWN_DEVICE.into());
-                response("200 OK", format!(r#"{{"id":"{id}","isTrashed":{trashed},"deviceId":"{device}"}}"#).as_bytes())
+                // (no `deviceId`: Immich 3.0 removed it)
+                response("200 OK", format!(r#"{{"id":"{id}","isTrashed":{trashed}}}"#).as_bytes())
             }
             (m, p) if p.starts_with("/api/albums/") && p.ends_with("/assets") => {
                 let al = p.trim_start_matches("/api/albums/").trim_end_matches("/assets").to_string();
@@ -148,7 +144,8 @@ fn removing_from_one_collection_spares_a_render_another_still_lists() {
     let (mut a, mut b) = (svc(&url, "A", true, 0, 0), svc(&url, "B", true, 0, 0));
     let ra = publish(&mut a, render, None);
     let rb = publish(&mut b, render, None);
-    assert_eq!(ra, rb, "precondition: one shared asset");
+    assert_eq!(asset_of(&ra), asset_of(&rb), "precondition: one shared asset");
+    assert!(render_is_own(&ra) && !render_is_own(&rb), "A uploaded it, B found it by checksum");
     let asset = asset_of(&ra);
     a.remove(&ra).unwrap();
     let s = st.lock().unwrap();
@@ -164,7 +161,7 @@ fn republishing_spares_the_old_render_another_collection_still_lists() {
     let (mut a, mut b) = (svc(&url, "A", true, 0, 0), svc(&url, "B", true, 0, 0));
     let ra = publish(&mut a, b"\xff\xd8 v1 \xff\xd9", None);
     let rb = publish(&mut b, b"\xff\xd8 v1 \xff\xd9", None);
-    assert_eq!(ra, rb);
+    assert_eq!(asset_of(&ra), asset_of(&rb));
     let old = asset_of(&ra);
     let ra2 = publish(&mut a, b"\xff\xd8 v2 new develop \xff\xd9", Some(&ra));
     assert_ne!(ra2, ra, "a new asset for the new render");
@@ -180,6 +177,7 @@ fn a_render_nobody_else_lists_is_trashed_when_replaced_or_removed() {
     let (url, st) = server();
     let mut a = svc(&url, "A", true, 0, 0);
     let r1 = publish(&mut a, b"\xff\xd8 v1 \xff\xd9", None);
+    assert!(render_is_own(&r1), "the app uploaded it: {r1}");
     let r2 = publish(&mut a, b"\xff\xd8 v2 \xff\xd9", Some(&r1));
     assert!(st.lock().unwrap().trashed.contains(&asset_of(&r1)), "the replaced render goes to the trash");
     a.remove(&r2).unwrap();
@@ -193,7 +191,7 @@ fn an_unchanged_republish_does_not_trash_its_own_render() {
     let mut a = svc(&url, "A", true, 0, 0);
     let r1 = publish(&mut a, b"\xff\xd8 same \xff\xd9", None);
     let r2 = publish(&mut a, b"\xff\xd8 same \xff\xd9", Some(&r1));
-    assert_eq!(r1, r2);
+    assert_eq!(r1, r2, "the same asset, still marked as the app's own");
     let s = st.lock().unwrap();
     assert!(s.trashed.is_empty(), "nothing was trashed: {:?}", s.trashed);
     assert!(s.albums["al-a"].contains(&asset_of(&r2)), "still in the album");
@@ -216,13 +214,32 @@ fn delete_removed_off_only_takes_the_render_out_of_the_album() {
 #[test]
 fn an_asset_the_app_did_not_upload_is_never_trashed() {
     let (url, st) = server();
+    // the phone uploaded these bytes first
+    let phone = b"\xff\xd8 v1 \xff\xd9";
+    st.lock().unwrap().by_checksum.insert(lcc_hash::sha1_bytes(phone).to_base64(), "phone-1".into());
     let mut a = svc(&url, "A", true, 0, 0);
-    let r1 = publish(&mut a, b"\xff\xd8 v1 \xff\xd9", None);
-    st.lock().unwrap().device.insert(asset_of(&r1), "iPhone".into());
+    let r1 = publish(&mut a, phone, None);
+    assert_eq!(asset_of(&r1), "phone-1");
+    assert!(!render_is_own(&r1), "a checksum match is not the app's: {r1}");
     let r2 = publish(&mut a, b"\xff\xd8 v2 \xff\xd9", Some(&r1));
     assert!(st.lock().unwrap().trashed.is_empty(), "the phone's asset is not trashed on re-publish");
-    st.lock().unwrap().device.insert(asset_of(&r2), "iPhone".into());
-    a.remove(&r2).unwrap();
+    a.remove(&r1).unwrap();
+    assert!(st.lock().unwrap().trashed.is_empty(), "nor on removal");
+    assert!(render_is_own(&r2), "the new render is the app's");
+}
+
+/// A remote id without the mark (published before it, or imported from Lightroom's publish
+/// service) is never trashed: nothing says the app uploaded it.
+#[test]
+fn a_render_published_before_the_mark_is_never_trashed() {
+    let (url, st) = server();
+    let mut a = svc(&url, "A", true, 0, 0);
+    let r1 = publish(&mut a, b"\xff\xd8 v1 \xff\xd9", None);
+    let old = format!("r:{}", asset_of(&r1));
+    let r2 = publish(&mut a, b"\xff\xd8 v2 \xff\xd9", Some(&old));
+    assert!(st.lock().unwrap().trashed.is_empty(), "the unmarked render is not trashed on re-publish");
+    assert!(!st.lock().unwrap().albums["al-a"].contains(&asset_of(&r1)), "but it leaves the album");
+    a.remove(&format!("r:{}", asset_of(&r2))).unwrap();
     assert!(st.lock().unwrap().trashed.is_empty(), "nor on removal");
 }
 
