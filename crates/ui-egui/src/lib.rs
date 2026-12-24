@@ -237,6 +237,8 @@ mod tests_canvas_pan;
 #[cfg(test)]
 mod tests_capture_time;
 #[cfg(test)]
+mod tests_catalog_defaults;
+#[cfg(test)]
 mod tests_catalog_ui;
 #[cfg(test)]
 mod tests_chart_profile;
