@@ -479,7 +479,9 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("catalog.chooser", "Choose Catalog…", None, ""),
     ("catalog.welcome", "Welcome…", None, ""),
     ("catalog.promptAtStartup", "Ask Which Catalog to Open at Launch", None, ""),
-    ("dialog.catalogSettings", "Catalog Settings…", None, "Edit"),
+    ("dialog.catalogSettings", "Catalog Settings…", Some("Cmd+Alt+,"), "Edit"),
+    // the backup schedule new catalogs start with (Settings ▸ General ▸ Catalog ▸ New catalogs)
+    ("catalog.defaults", "New Catalog Defaults", None, ""),
     ("dialog.exportCatalog", "Export as Catalog…", None, "File>Catalog"),
     // the desktop's restore from a backup of the catalog (the web build has its own: `file.restoreLibrary`)
     ("dialog.restoreCatalog", "Restore Catalog from Backup…", None, "File>Catalog"),

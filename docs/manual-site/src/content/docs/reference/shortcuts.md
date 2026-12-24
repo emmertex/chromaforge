@@ -119,6 +119,7 @@ sidebar:
 | Key | Command |
 |---|---|
 | `B` | Add to Target Collection |
+| `Ctrl+Alt+,` | Catalog Settings… |
 | `Ctrl+Shift+B` | Clear Quick Collection |
 | `Ctrl+Alt+Shift+C` | Copy Metadata |
 | `Ctrl+'` | Create Virtual Copy |
