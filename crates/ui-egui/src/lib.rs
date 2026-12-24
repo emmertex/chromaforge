@@ -237,6 +237,8 @@ mod tests_canvas_pan;
 #[cfg(test)]
 mod tests_capture_time;
 #[cfg(test)]
+mod tests_catalog_defaults;
+#[cfg(test)]
 mod tests_catalog_ui;
 #[cfg(test)]
 mod tests_chart_profile;
@@ -587,6 +589,8 @@ mod tests_sam_setup;
 mod tests_scroll;
 #[cfg(test)]
 mod tests_second_swap;
+#[cfg(test)]
+mod tests_section_keys;
 #[cfg(test)]
 mod tests_settings_back;
 #[cfg(test)]

@@ -969,12 +969,14 @@ pub fn start_open(app: &mut LccApp, dir: std::path::PathBuf, files: Vec<String>,
         // was a frame of seconds once the worker was done (#979)
         move |task| {
             let open = move || {
+                // (asked before the read, which is what makes the catalog)
+                let new_catalog = lcc_engine::library::resolve_dir(&dir).is_ok_and(|d| crate::catalog_ui::is_new_catalog(&d));
                 lcc_engine::library::prepare_library(&dir).map_err(|e| e.to_string())?;
-                lcc_engine::library::load_catalog(&dir).map_err(|e| e.to_string())
+                lcc_engine::library::load_catalog(&dir).map(|loaded| (loaded, new_catalog)).map_err(|e| e.to_string())
             };
             with_open_progress(&task, open)
         },
-        move |app, ctx, res: Result<lcc_engine::library::LoadedCatalog, String>| {
+        move |app, ctx, res: Result<(lcc_engine::library::LoadedCatalog, bool), String>| {
             // (the gated background readers start on the next frame)
             ctx.request_repaint();
             if let Some(p) = app.library_problem.as_mut() {
@@ -988,7 +990,10 @@ pub fn start_open(app: &mut LccApp, dir: std::path::PathBuf, files: Vec<String>,
                 crate::panels::settings::remember_library(&mut app.ui.settings.recent_libraries, &previous);
             }
             match res {
-                Ok(loaded) => {
+                Ok((loaded, new_catalog)) => {
+                    if new_catalog {
+                        crate::catalog_ui::apply_new_catalog_defaults(app, loaded.dir());
+                    }
                     app.session.stage_catalog(loaded);
                     open_at_launch(app, path, demo);
                     opened_start_view(app, empty_start);

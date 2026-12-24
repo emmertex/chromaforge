@@ -652,6 +652,10 @@ pub struct AppSettings {
     /// default).
     #[serde(deserialize_with = "lenient")]
     pub at_launch: LaunchLibrary,
+    /// The backup schedule a catalog gets when it is made (never applied to one that already
+    /// exists). A value this version doesn't know reads as the default, once a week.
+    #[serde(deserialize_with = "lenient")]
+    pub new_catalog_backup: lcc_catalog::backup_schedule::BackupSchedule,
     pub startup_view: StartupView,
     /// Ask before moving photos to Recently Deleted. Saved under a new key: earlier versions saved
     /// `confirmDelete: false` by default (#1239).
@@ -1015,6 +1019,7 @@ impl Default for AppSettings {
             sam3_dir: String::new(),
             recent_opened: Default::default(),
             at_launch: LaunchLibrary::Last,
+            new_catalog_backup: Default::default(),
             startup_view: StartupView::Last,
             confirm_delete: true,
             ask_before_move: true,
