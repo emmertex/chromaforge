@@ -788,9 +788,13 @@ pub fn finish(s: &mut Session, out: Outcome) -> Result<Value> {
     let made_meanwhile: Vec<PhotoId> =
         s.catalog.photos().filter(|p| !listed.contains(&p.id) && p.copy_of.is_some_and(|m| went.contains(&m))).map(|p| p.id).collect();
     remove.extend(made_meanwhile);
+    // a virtual copy never had a file of its own: removing one leaves the file, with nothing to tell
+    let mut under_copies = BTreeSet::new();
     for (id, path) in &plan.keep_file {
         remove.push(*id);
-        shared.insert(path.clone());
+        let copy = s.catalog.photo(*id).is_some_and(|p| p.copy_of.is_some());
+        let list = if copy { &mut under_copies } else { &mut shared };
+        list.insert(path.clone());
     }
     for id in &plan.no_file {
         let name = s.catalog.photo(*id).map(|p| p.file_name.clone()).unwrap_or_default();
@@ -838,6 +842,7 @@ pub fn finish(s: &mut Session, out: Outcome) -> Result<Value> {
         ));
     }
     shared.append(&mut stray);
+    shared.append(&mut under_copies);
     let kept: Vec<String> = shared.into_iter().collect();
     failed.extend(left);
     let mut out = json!({"deleted": remove.len(), "trashed": trashed, "kept": kept, "failed": failed, "cancelled": cancelled});
@@ -1083,6 +1088,8 @@ mod tests {
         let r = s.execute("photo.deleteFromDisk", &json!({"ids": [copy.0], "confirm": true})).unwrap();
         assert_eq!(r["deleted"], 1);
         assert!(trashed.lock().unwrap().is_empty(), "file was NOT trashed");
+        // a virtual copy never had a file of its own: nothing to say about the one left
+        assert!(r.get("message").is_none(), "{r}");
         assert!(s.catalog.photo(copy).is_none(), "copy was removed");
         assert!(s.catalog.photo(master).is_some(), "master remains");
     }
