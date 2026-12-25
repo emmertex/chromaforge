@@ -1037,7 +1037,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Drag Crop Handle",
             [],
             None,
-            "{handle: topLeft|topRight|bottomRight|bottomLeft|top|right|bottom|left|move | 0..8 | new (draws a new crop from `from` to `to`; with the lock on, `portrait?: bool` stands it upright or lays it flat, default by the longer way of the drag), from: [x,y], to: [x,y] (normalized, straightened frame), start?: [x0,y0,x1,y1] (default: the current crop), keepRatio?: bool (default false)}: drags a crop handle; stops at the image edge, keeps the opposite edges, honours the aspect lock; keepRatio holds the frame's current proportions for this drag even with the lock off (the UI sends it while Shift is held)",
+            "{handle: topLeft|topRight|bottomRight|bottomLeft|top|right|bottom|left|move | 0..8 | new (draws a new crop from `from` to `to`; with the lock on, `portrait?: bool` stands it upright or lays it flat, default by the longer way of the drag), from: [x,y], to: [x,y] (normalized, straightened frame), start?: [x0,y0,x1,y1] (default: the current crop), keepRatio?: bool (default false)}: drags a crop handle (a corner with the lock on also takes `portrait`: the locked ratio stands upright or lies flat, the opposite corner staying; default the box's own); stops at the image edge, keeps the opposite edges, honours the aspect lock; keepRatio holds the frame's current proportions for this drag even with the lock off (the UI sends it while Shift is held)",
             has_active,
             |s, p| {
                 let id = active(s, "crop.drag")?;
@@ -1089,12 +1089,23 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                         return Ok(());
                     };
+                    // a locked corner may be turned while it is pulled (an open lock never is, Shift or not)
+                    let corner = matches!(handle, CropHandle::TopLeft | CropHandle::TopRight | CropHandle::BottomRight | CropHandle::BottomLeft);
+                    let turn = portrait.filter(|_| corner && d.crop.aspect.is_some());
+                    let ratio = ratio.map(|a| if turn.is_some_and(|upright| (a < 1.0) != upright) { 1.0 / a } else { a });
+                    let before = d.crop.geometry.rect_px(w, h);
                     // (Extend Past the Edge lets it reach past the photo, issue #861)
                     d.crop.geometry = if d.crop.extend {
                         lcc_geom::drag_crop_extended(start, handle, from, to, w, h, ratio)
                     } else {
                         drag_crop(start, handle, from, to, w, h, ratio)
                     };
+                    // the lock's two sides are swapped each time the box turns over, as `crop.rotateAspect` swaps them
+                    let after = d.crop.geometry.rect_px(w, h);
+                    let turned = |r: Rect| ((r.width() - r.height()).abs() > 1e-6 * r.width().max(r.height())).then(|| r.width() > r.height());
+                    if turn.is_some() && matches!((turned(before), turned(after)), (Some(a), Some(b)) if a != b) {
+                        d.crop.aspect = d.crop.aspect.map(|(x, y)| (y, x));
+                    }
                     Ok(())
                 })
             }

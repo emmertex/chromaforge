@@ -105,6 +105,8 @@ pub enum Gesture {
         angle: f64,
         /// The view as the drag started: pointer positions mean photo points through it.
         map: CanvasMap,
+        /// A corner of a locked crop: what decides whether the pull turns the box.
+        turn: Option<CornerTurn>,
     },
     /// Straighten tool: a line drawn along something that should be level (or plumb).
     StraightenLine {
@@ -4440,6 +4442,18 @@ fn draw_modifier(m: egui::Modifiers) -> bool {
     m.alt && !m.ctrl && !m.command
 }
 
+/// A locked crop's corner being pulled, for [`lcc_geom::corner_portrait`].
+#[derive(Clone, Copy, Debug)]
+pub struct CornerTurn {
+    /// The box on screen as the drag started, in points.
+    size: (f64, f64),
+    /// Whether it stood upright then, and whether it does now.
+    start: bool,
+    portrait: bool,
+    /// The allowed area ends close past the box's short side ([`lcc_geom::corner_turn_at_edge`]).
+    at_edge: bool,
+}
+
 /// The crop tool on the photo: drawn, and (with `input`) acting on the pointer and the keys.
 #[allow(clippy::too_many_arguments)]
 fn crop_overlay(
@@ -4628,11 +4642,24 @@ fn crop_overlay(
         let pinned = (!still).then_some(CropLayout::Pinned { centre: box_centre, k });
         let zone = ui.data_mut(|m| m.remove_temp::<Option<usize>>(zone_key)).unwrap_or_else(|| crop_zone(&pts, q, inside(q)));
         let (gesture, layout) = match zone {
-            Some(8) => (Gesture::CropHandle { handle: 8, start, angle, map }, pinned),
-            Some(h) => (
-                Gesture::CropHandle { handle: u8::try_from(h.min(8)).unwrap_or(8), start, angle, map: map.clone() },
-                (!still).then_some(CropLayout::Frozen(map)),
-            ),
+            Some(8) => (Gesture::CropHandle { handle: 8, start, angle, map, turn: None }, pinned),
+            Some(h) => {
+                let handle = u8::try_from(h.min(8)).unwrap_or(8);
+                // a locked box that is not square may be turned by a corner
+                let size = (f64::from(pts[0].distance(pts[1])), f64::from(pts[0].distance(pts[3])));
+                let locked = app.session.develop_of(id).is_some_and(|d| d.crop.aspect.is_some());
+                let turn = lcc_geom::CropHandle::from_index(handle)
+                    .filter(|_| h < 4 && locked && (size.0 - size.1).abs() > 1e-3 * size.0.max(size.1))
+                    .map(|corner| {
+                        let (w, ht) = Frame { crop: g, ..frame.clone() }.native_size();
+                        let photo = (w / g.rect.width(), ht / g.rect.height());
+                        let extend = app.session.develop_of(id).is_some_and(|d| d.crop.extend);
+                        let upright = size.1 > size.0;
+                        let at_edge = lcc_geom::corner_turn_at_edge(g, corner, photo.0, photo.1, extend);
+                        CornerTurn { size, start: upright, portrait: upright, at_edge }
+                    });
+                (Gesture::CropHandle { handle, start, angle, map: map.clone(), turn }, (!still).then_some(CropLayout::Frozen(map)))
+            }
             None => (Gesture::CropRotate { start_angle: angle, a0: (q - box_centre).angle() }, pinned),
         };
         app.gesture = Some(gesture);
@@ -4642,7 +4669,7 @@ fn crop_overlay(
         && let Some(q) = resp.interact_pointer_pos()
     {
         match app.gesture.clone() {
-            Some(Gesture::CropHandle { handle, start, angle, map }) => {
+            Some(Gesture::CropHandle { handle, start, angle, map, mut turn }) => {
                 // The crop model decides what the drag does (anchor, aspect lock, image bounds): see
                 // `lcc_geom::drag_crop`; the UI only reports where the pointer started and is.
                 let n = to_straight(map.norm(q), angle, frame);
@@ -4653,10 +4680,20 @@ fn crop_overlay(
                 let (orig, n) = if swap { (n, orig) } else { (orig, n) };
                 // Shift keeps the current proportions for this drag only; the Lock toggle is untouched.
                 let keep_ratio = ui.input(|i| i.modifiers.shift);
-                let _ = app.run(
-                    "crop.drag",
-                    json!({"handle": handle, "from": [orig.x, orig.y], "to": [n.x, n.y], "start": [start.x0, start.y0, start.x1, start.y1], "keepRatio": keep_ratio}),
-                );
+                let mut params = json!({"handle": handle, "from": [orig.x, orig.y], "to": [n.x, n.y], "start": [start.x0, start.y0, start.x1, start.y1], "keepRatio": keep_ratio});
+                if let Some(t) = &mut turn {
+                    // the pulled corner, seen from the fixed one, in screen points (handles 1, 2 are the right
+                    // corners and 2, 3 the bottom ones)
+                    let out = |size: f64, moved: f64, len: f64, plus: bool| size + if plus { moved } else { -moved } * size / len;
+                    let x = out(t.size.0, n.x - orig.x, start.width(), matches!(handle, 1 | 2));
+                    let y = out(t.size.1, n.y - orig.y, start.height(), matches!(handle, 2 | 3));
+                    t.portrait = lcc_geom::corner_portrait(t.start, t.portrait, (x, y), t.size, t.at_edge);
+                    if let Some(p) = params.as_object_mut() {
+                        p.insert("portrait".into(), json!(t.portrait));
+                    }
+                    app.gesture = Some(Gesture::CropHandle { handle, start, angle, map, turn });
+                }
+                let _ = app.run("crop.drag", params);
             }
             Some(Gesture::CropRotate { start_angle, a0 }) => {
                 let a = (q - box_centre).angle();

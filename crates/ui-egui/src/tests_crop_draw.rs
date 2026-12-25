@@ -9,21 +9,21 @@ use crate::headless::Headless;
 use crate::state::RightPanel;
 use crate::{LccApp, Services};
 
-const T: Duration = Duration::from_secs(60);
-const MODES: [&str; 2] = ["photo", "box"];
+pub(crate) const T: Duration = Duration::from_secs(60);
+pub(crate) const MODES: [&str; 2] = ["photo", "box"];
 const CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
 /// What AltGr reports on Windows.
 const ALT_GR: Modifiers = Modifiers { alt: true, ctrl: true, command: true, ..Modifiers::NONE };
 
-type Setup = Vec<(&'static str, Value)>;
+pub(crate) type Setup = Vec<(&'static str, Value)>;
 
-fn exec(h: &mut Headless, command: &str, params: Value) {
+pub(crate) fn exec(h: &mut Headless, command: &str, params: Value) {
     let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
     assert_eq!(r["ok"], true, "{command}: {r}");
 }
 
 /// The Crop tool open on a demo photo (3:2 or close), `setup` run.
-fn open(moves: &str, setup: &[(&str, Value)]) -> Headless {
+pub(crate) fn open(moves: &str, setup: &[(&str, Value)]) -> Headless {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     h.app.ui.tool_overlay = crate::state::ToolOverlay::Always;
@@ -38,24 +38,24 @@ fn open(moves: &str, setup: &[(&str, Value)]) -> Headless {
     h
 }
 
-fn free() -> (&'static str, Value) {
+pub(crate) fn free() -> (&'static str, Value) {
     ("crop.aspect", json!({"aspect": "free"}))
 }
 
-fn ratio(r: &str) -> (&'static str, Value) {
+pub(crate) fn ratio(r: &str) -> (&'static str, Value) {
     ("crop.aspect", json!({"aspect": r}))
 }
 
-fn set(rect: [f64; 4]) -> (&'static str, Value) {
+pub(crate) fn set(rect: [f64; 4]) -> (&'static str, Value) {
     ("crop.set", json!({"rect": rect}))
 }
 
-fn settings(h: &Headless) -> lcc_develop::Crop {
+pub(crate) fn settings(h: &Headless) -> lcc_develop::Crop {
     let id = h.app.session.active().expect("a photo");
     h.app.session.develop_of(id).expect("the photo").crop
 }
 
-fn size(h: &Headless) -> (f64, f64) {
+pub(crate) fn size(h: &Headless) -> (f64, f64) {
     let id = h.app.session.active().expect("a photo");
     let p = h.app.session.catalog.photo(id).expect("the photo");
     let d = h.app.session.develop_of(id).expect("the photo");
@@ -64,57 +64,57 @@ fn size(h: &Headless) -> (f64, f64) {
 }
 
 /// The crop's width over its height, in pixels.
-fn shape(h: &Headless) -> f64 {
+pub(crate) fn shape(h: &Headless) -> f64 {
     let (w, ht) = size(h);
     let r = settings(h).geometry.rect;
     r.width() * w / (r.height() * ht)
 }
 
-fn boxed(h: &Headless) -> Rect {
+pub(crate) fn boxed(h: &Headless) -> Rect {
     Rect::from_points(&[0, 1, 2, 3].map(|i| {
         let id = format!("cropHandle:{i}");
         h.app.widgets.iter().find(|(w, _)| *w == id).map(|(_, r)| r.center()).expect("the crop box's handles")
     }))
 }
 
-fn photo(h: &Headless) -> Rect {
+pub(crate) fn photo(h: &Headless) -> Rect {
     h.app.image_rect.expect("the photo on screen")
 }
 
-fn middle(h: &Headless) -> Pos2 {
+pub(crate) fn middle(h: &Headless) -> Pos2 {
     h.app.canvas_rect.expect("the canvas").center()
 }
 
-fn same(a: Rect, b: Rect, within: f32) -> bool {
+pub(crate) fn same(a: Rect, b: Rect, within: f32) -> bool {
     a.min.distance(b.min) < within && a.max.distance(b.max) < within
 }
 
-fn held(h: &mut Headless, m: Modifiers) {
+pub(crate) fn held(h: &mut Headless, m: Modifiers) {
     h.events.push(egui::Event::ModifiersChanged(m));
 }
 
-fn point(h: &mut Headless, at: Pos2) {
+pub(crate) fn point(h: &mut Headless, at: Pos2) {
     h.events.push(egui::Event::PointerMoved(at));
     h.step();
 }
 
-fn button(h: &mut Headless, at: Pos2, pressed: bool) {
+pub(crate) fn button(h: &mut Headless, at: Pos2, pressed: bool) {
     h.events.push(egui::Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() });
     h.step();
 }
 
-fn press(h: &mut Headless, at: Pos2) {
+pub(crate) fn press(h: &mut Headless, at: Pos2) {
     point(h, at);
     button(h, at, true);
 }
 
-fn move_to(h: &mut Headless, from: Pos2, to: Pos2) {
+pub(crate) fn move_to(h: &mut Headless, from: Pos2, to: Pos2) {
     for k in 1..=4 {
         point(h, from + (to - from) * (k as f32 / 4.0));
     }
 }
 
-fn release(h: &mut Headless, at: Pos2) {
+pub(crate) fn release(h: &mut Headless, at: Pos2) {
     button(h, at, false);
     h.settle(T);
     assert!(h.app.gesture.is_none() && h.app.session.interaction.is_none(), "the drag is over");
@@ -122,7 +122,7 @@ fn release(h: &mut Headless, at: Pos2) {
 }
 
 /// A drag from `from` by `by` with `m` held all along.
-fn drag(h: &mut Headless, m: Modifiers, from: Pos2, by: Vec2) {
+pub(crate) fn drag(h: &mut Headless, m: Modifiers, from: Pos2, by: Vec2) {
     held(h, m);
     press(h, from);
     move_to(h, from, from + by);
