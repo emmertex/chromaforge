@@ -694,6 +694,7 @@ fn zoomed_tiles(
     let c = WindowCtx {
         boost: survey.as_ref().map_or(0, |s| u32::from(s.d.active) * 2),
         may_render: survey.as_ref().map(|s| s.d.may_render),
+        hdr_waits: survey.as_ref().is_some_and(|s| !s.d.active),
         spot_base: None,
         id,
         frame_edge,

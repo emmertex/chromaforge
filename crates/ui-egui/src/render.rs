@@ -3959,6 +3959,7 @@ mod thumbnail_tests {
         let c = WindowCtx {
             boost: 0,
             may_render: None,
+            hdr_waits: false,
             spot_base: None,
             id: PhotoId(1),
             frame_edge: Some(8),

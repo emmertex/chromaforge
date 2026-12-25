@@ -997,6 +997,9 @@ pub(crate) struct WindowCtx {
     pub boost: u32,
     /// Survey: whether it is this photo's turn to render (`None`: the loupe's own rule).
     pub may_render: Option<bool>,
+    /// Survey, not the active photo: its HDR window too waits for the turn. The active one keeps and
+    /// updates its window as the loupe does, or an edit or a held slider would take it away.
+    pub hdr_waits: bool,
     pub(crate) id: PhotoId,
     /// Long edge of the frame the tiles are cut from (`None`: no tiles).
     pub(crate) frame_edge: Option<usize>,
@@ -2036,6 +2039,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let window_ctx = WindowCtx {
         boost: 0,
         may_render: None,
+        hdr_waits: false,
         id,
         spot_base: Some(spot_base),
         frame_edge,
@@ -3965,9 +3969,9 @@ pub(crate) enum HdrPane {
 ///
 /// [`Renderer::reuse_hdr`]: crate::render::Renderer::reuse_hdr
 pub(crate) fn hdr_window(app: &mut LccApp, c: &WindowCtx, v: &WindowView, full: (usize, usize)) -> HdrPane {
-    // Survey's photos take turns: outside its turn, and while a wheel or pinch runs, one asks for
-    // nothing and keeps showing the window it has
-    let waits = c.may_render.is_some_and(|may| !may || c.holding);
+    // Survey's other photos take turns: outside its turn, and while a wheel or pinch runs, one
+    // asks for nothing and keeps showing the window it has
+    let waits = c.hdr_waits && (c.may_render == Some(false) || c.holding);
     if !hdr_shown(app) || (c.holding && !waits) || app.headless_screenshotting {
         return HdrPane::Sdr;
     }

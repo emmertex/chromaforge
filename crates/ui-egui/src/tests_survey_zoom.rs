@@ -906,3 +906,109 @@ fn another_module_releases_the_hdr_windows_and_coming_back_draws_them_again() {
     sharpen_in_turn(&mut h, &ids);
     assert!((0..ids.len()).all(|i| hdr_frame(&h, i).is_some()), "and back");
 }
+
+/// Draw frames, calling `check` after each, until every photo is sharp with nothing rendering, and
+/// for as long again.
+fn every_frame(h: &mut Headless, ids: &[PhotoId], mut check: impl FnMut(&Headless, usize)) {
+    let started = std::time::Instant::now();
+    let (mut frame, mut done) = (0, 0);
+    while done < 100 {
+        h.step();
+        check(h, frame);
+        let busy = (0..ids.len()).any(|i| h.app.renderer.pane_pending(pane(i)));
+        done = if !busy && ids.iter().all(|id| h.app.survey_zoom.sharp(*id)) { done + 1 } else { 0 };
+        frame += 1;
+        assert!(started.elapsed() < T, "sharp: {:?}", ids.iter().map(|id| h.app.survey_zoom.sharp(*id)).collect::<Vec<_>>());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn keys(h: &Headless) -> [u64; 4] {
+    [0, 1, 2, 3].map(|i| hdr_frame(h, i).expect("a window").key)
+}
+
+fn set_exposure(h: &mut Headless, ids: &[PhotoId], value: f32) {
+    let ids: Vec<u64> = ids.iter().map(|p| p.0).collect();
+    h.app.session.execute("develop.set", &json!({"ids": ids, "values": {"light.exposure": value}})).unwrap();
+}
+
+fn sharp_hdr_survey() -> (Headless, Vec<PhotoId>) {
+    let (mut h, ids, _) = hdr_survey(&[0, 1, 2, 3]);
+    look_at(&mut h, &ids, 100.0, (0.5, 0.5));
+    sharpen_in_turn(&mut h, &ids);
+    (h, ids)
+}
+
+/// The photo at 2 is the active one.
+#[test]
+fn an_edit_of_the_active_hdr_photo_never_loses_its_window() {
+    let (mut h, ids) = sharp_hdr_survey();
+    let old = keys(&h);
+    set_exposure(&mut h, &ids[2..3], 1.0);
+    every_frame(&mut h, &ids, |h, frame| assert!(hdr_frame(h, 2).is_some(), "no window in frame {frame}"));
+    assert_ne!(keys(&h)[2], old[2]);
+}
+
+#[test]
+fn a_held_slider_keeps_the_hdr_window_and_releasing_it_sharpens_every_photo() {
+    let (mut h, ids) = sharp_hdr_survey();
+    h.app.ui.settings.high_quality_adjustment_previews = false;
+    let old = keys(&h);
+    h.app.session.begin_interaction("Exposure").unwrap();
+    set_exposure(&mut h, &ids[2..3], 0.5);
+    let mut missing = Vec::new();
+    for frame in 0..300 {
+        h.step();
+        if hdr_frame(&h, 2).is_none() {
+            missing.push(frame);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(missing.is_empty(), "no window in {} of 300 frames", missing.len());
+    let draft = keys(&h)[2];
+    assert_ne!(draft, old[2]);
+    let asked = watch(&h);
+    h.app.session.end_interaction().unwrap();
+    every_frame(&mut h, &ids, |h, frame| assert!(hdr_frame(h, 2).is_some(), "no window in frame {frame}"));
+    assert_ne!(keys(&h)[2], draft, "full quality");
+    goes_quiet(&mut h, &asked, "released");
+}
+
+/// An edit of all four: the active photo keeps a window throughout; another one is dropped at once,
+/// and once its new window is there it stays.
+fn an_edit_of_all(dragging: bool) {
+    let (mut h, ids) = sharp_hdr_survey();
+    h.app.ui.settings.high_quality_adjustment_previews = false;
+    let old = keys(&h);
+    if dragging {
+        h.app.session.begin_interaction("Exposure").unwrap();
+    }
+    set_exposure(&mut h, &ids, 1.0);
+    let mut back = [false; 4];
+    every_frame(&mut h, &ids, |h, frame| {
+        assert!(hdr_frame(h, 2).is_some(), "active: no window in frame {frame}");
+        for i in [0, 1, 3] {
+            let shown = hdr_frame(h, i);
+            assert!(shown.is_none_or(|f| f.key != old[i]), "photo {i}: the old edit in frame {frame}");
+            assert!(shown.is_some() || !back[i], "photo {i}: gone again in frame {frame}");
+            back[i] |= shown.is_some();
+        }
+    });
+    assert!((0..4).all(|i| keys(&h)[i] != old[i]));
+    if dragging {
+        let asked = watch(&h);
+        h.app.session.end_interaction().unwrap();
+        every_frame(&mut h, &ids, |h, frame| assert!(hdr_frame(h, 2).is_some(), "active: no window in frame {frame}"));
+        goes_quiet(&mut h, &asked, "released");
+    }
+}
+
+#[test]
+fn an_edit_of_several_hdr_photos_shows_no_old_window_and_does_not_flicker() {
+    an_edit_of_all(false);
+}
+
+#[test]
+fn a_held_slider_on_several_hdr_photos_does_not_flicker() {
+    an_edit_of_all(true);
+}
