@@ -213,7 +213,10 @@ fn red_lips_keep_their_hue_in_a_photo_of_few_colours() {
     assert!(off18.abs() < 10.0, "V18: {off18:.1} degrees");
 }
 
-/// A photo with many colours says itself what they look like: V18 draws it as V17 does.
+/// A photo with many colours says itself what they look like: V18 draws this one (the colours and shares of a photo of
+/// a colour chart) as V17 does, 0.48 dE2000 apart on average. The limit of 1 is this scene's, not a promise for every
+/// photo: the evenly spread hues of [`hue_wheel`] move by 1.72, and 37 real photos of many cameras by 0.46 in the
+/// median and 2.59 at most.
 #[test]
 fn a_photo_of_many_colours_keeps_its_fit() {
     let (raw, bytes) = raw_of(many_colours, CAMERA);
