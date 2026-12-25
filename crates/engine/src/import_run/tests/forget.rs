@@ -358,3 +358,36 @@ fn child_that_ends_in_a_forget() {
     let outcome = forget(&mut s, id);
     panic!("the process was to end at `{point}`, and the Forget ended {outcome:?}");
 }
+
+/// A photo the import added and later updated has a before-image too: what is left counts it as added, once.
+#[test]
+fn a_failed_start_over_does_not_count_a_photo_the_import_added_among_those_to_put_back() {
+    use lcc_catalog::imports::{BeforeChunk, ChunkRows, ImportChunk, PhotoRow};
+    let src = Src::masters(6, 0);
+    let before = Before { masters: src.masters.iter().map(|m| (m.id, Was::Different)).collect(), existing_album: None };
+    let (_dir, mut s) = library("forget-added-updated", &src, &before);
+    let c = craft_updates(&mut s, &src, &[6], None);
+    let row = PhotoRow { identity: "added".into(), source_id: 100, photo: Some(c.photos[0]), added: true, skipped: false, fp: None };
+    let chunk = ImportChunk {
+        import: c.id,
+        begin: None,
+        kind: ImportKind::Import,
+        cursor: Cursor::Masters { after: Some(1001) },
+        rows: ChunkRows { photos: vec![row], ..Default::default() },
+        before: BeforeChunk::default(),
+        exceptions: Default::default(),
+    };
+    s.catalog.apply(Op::ImportChunk { chunk: Box::new(chunk) }).unwrap();
+    s.checkpoint_now();
+    let mut run = s.begin_start_over(c.id, true).unwrap();
+    // (to where it is a start over in the journal)
+    while s.catalog.import(c.id).unwrap().header.kind != ImportKind::StartOver {
+        run.step(&mut s, TurnHost::Frame);
+    }
+    fault::arm_point("checkpoint.before-commit", 0, Action::Full);
+    let ended = over_finish(&mut s, &mut run);
+    fault::disarm_points();
+    assert_eq!(ended.end, End::Failed(FailKind::DiskFull));
+    let left = forgotten(forget(&mut s, c.id)).left.unwrap();
+    assert_eq!(left.photos_restore_passed + left.photos_not_restored, 5, "{left:?}");
+}

@@ -456,6 +456,32 @@ fn a_library_reopened_under_an_import_says_so_then_asks_about_it() {
     assert_eq!((photos(&l.h), unfinished(&l.h)), (8, 0), "{:?}", l.h.app.lightroom_last);
 }
 
+/// A tear while an import is still reading its catalog: the notice names the import as stopped, as for one that was
+/// writing, and the task does not end first as one of "a different catalog".
+#[test]
+fn a_library_reopened_under_a_catalog_being_read_says_the_import_stopped() {
+    let mut l = lib("torn-reading");
+    let id = l.h.app.session.catalog.alloc_photo_id();
+    let own = lcc_catalog::Source::File { path: "/mine/own.jpg".into() };
+    let mine = lcc_catalog::Photo::new(id, own, "own.jpg", "JPG", 30, 20, "2026-01-01T00:00:00");
+    l.h.app.session.commit("Add", Op::AddPhoto { photo: Box::new(mine) }).unwrap();
+    let lr = fixture::catalog(&l.root, "a", 8);
+    import(&mut l.h, &lr, json!({}));
+    let torn = l.h.app.session.execute_fn("test.tear", |s| {
+        fault::arm(Fault::RollbackFails);
+        let _ = s.catalog.apply(Op::Batch { ops: vec![Op::SetRating { id, rating: 5 }, Op::SetRating { id: PhotoId(987_654), rating: 1 }] });
+        fault::disarm();
+        Ok(json!({}))
+    });
+    assert!(torn.is_err(), "the catalog was torn");
+    for _ in 0..10 {
+        l.h.step();
+    }
+    assert!(l.h.app.lightroom.is_none());
+    let stopped = l.h.app.torn_notice.as_ref().map(|n| n.stopped.clone()).unwrap_or_default();
+    assert_eq!(stopped, [crate::torn_notice::StoppedTask::LightroomImport], "{}", said(&l.h));
+}
+
 #[test]
 fn a_library_that_opens_with_an_unfinished_import_asks_once() {
     let mut l = lib("offer");

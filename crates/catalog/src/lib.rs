@@ -97,6 +97,12 @@ pub use store::{FsStore, MemStore, Store};
 pub use vignetting_maps::{ReferenceState, VignettingMapRecord, reference_photo};
 pub use xmp_state::{SidecarStat, XmpStamp, XmpStatus};
 
+/// Whether an I/O error of this kind means there is no room to write: the drive is full, or the account's share of it is.
+/// The one rule for every writer, so that the same condition is not "drive full" in one place and another failure elsewhere.
+pub fn is_drive_full(kind: std::io::ErrorKind) -> bool {
+    matches!(kind, std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded)
+}
+
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum CatalogError {
     #[error("no such photo {0:?}")]
@@ -114,7 +120,7 @@ pub enum CatalogError {
     Corrupt(String),
     #[error("catalog storage: {0}")]
     Io(String),
-    /// The drive is full. Told by the I/O error's kind ([`std::io::ErrorKind::StorageFull`]), never by its text.
+    /// The drive is full. Told by the I/O error's kind ([`is_drive_full`]), never by its text.
     #[error("catalog storage: the drive is full ({0})")]
     StorageFull(String),
     /// A catalog in memory that an internal error left half changed ([`Catalog::is_suspect`]) is not written to the

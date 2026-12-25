@@ -19,7 +19,6 @@ use lcc_engine::lightroom_job::LightroomProgress;
 use serde_json::{Value, json};
 
 use crate::i18n::tr;
-use crate::json_ext::JsonExt as _;
 use crate::lightroom_import::{Kind, LightroomTask, busy, say_where};
 use crate::torn_notice::{StoppedTask, task_stopped};
 use crate::{CommandError, LccApp};
@@ -354,6 +353,11 @@ fn advance(app: &mut LccApp, task: &LightroomTask, streamed: &mut Streamed) -> N
         if task.is_cancelled() {
             return ends(stopped());
         }
+        // (the library was opened again after an internal error and the window has not taken that yet: it ends this task
+        // and its notice says so, which "a different catalog" here would leave out of it)
+        if app.session.tear_waits() {
+            return Now::Waits;
+        }
         if streamed.generation != app.session.library_generation() {
             return ends(EngineError::Other(tr("Lightroom import belongs to a different open catalog").into()));
         }
@@ -467,7 +471,7 @@ fn ended(app: &mut LccApp, ctx: &egui::Context, mut task: LightroomTask, result:
         EngineError::Cancelled(_) => app.toast(ctx, tr("Lightroom import cancelled")),
         EngineError::ImportStopped { how: StoppedHow::Cancelled, report, .. } => {
             // (cancelled before the first part was recorded: nothing came in, and there is nothing to continue)
-            let nothing_in = !taking_back && report.field("recorded").as_bool() == Some(false);
+            let nothing_in = !taking_back && !crate::lightroom_ask::has_record(&report);
             let message = if nothing_in { tr("Lightroom import cancelled") } else { crate::lightroom_ask::cancelled_message(taking_back) };
             app.toast(ctx, message);
         }

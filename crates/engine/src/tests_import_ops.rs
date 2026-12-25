@@ -9,7 +9,7 @@ use crate::{EngineError, Session};
 
 const ID: ImportId = ImportId(7);
 
-fn chunk() -> Op {
+pub(crate) fn chunk() -> Op {
     Op::ImportChunk {
         chunk: Box::new(ImportChunk {
             import: ID,

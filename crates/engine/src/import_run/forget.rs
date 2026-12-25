@@ -18,14 +18,14 @@
 //!
 //! For a start over that failed, the outcome says what was left ([`StartOverLeft`]), by the cursor.
 
-use lcc_catalog::Op;
 use lcc_catalog::imports::{FailKind, ImportId, ImportKind, ImportStatus};
+use lcc_catalog::{Op, PhotoId};
 
 use super::begin::Cannot;
 use super::counts::left;
 use super::ending::Core;
 use super::exceptions_file::warnings_of_file;
-use super::plan::{before_from, removable_from};
+use super::plan::{Ticker, added_photos, before_from, removable_from};
 use super::{End, FileOutcome};
 use crate::Session;
 use crate::import_turn::{Refusal, Torn, TurnHost, TurnOutcome, Wait};
@@ -158,8 +158,11 @@ impl Session {
             }
         }
         let (chunk, index) = todo.restore_from;
-        let from: Vec<_> = before_from(rec, chunk, index).collect();
-        out.photos_restore_passed = (before_from(rec, 0, 0).count() as u64).saturating_sub(from.len() as u64);
+        // (nothing is put back on a photo the import added: it is counted above, as removed or not)
+        let added = added_photos(rec, &mut Ticker::new(None))?;
+        let updated = |p: &PhotoId| !added.contains(p);
+        let from: Vec<_> = before_from(rec, chunk, index).filter(updated).collect();
+        out.photos_restore_passed = (before_from(rec, 0, 0).filter(updated).count() as u64).saturating_sub(from.len() as u64);
         out.photos_not_restored = from.iter().filter(|p| self.catalog.photo(**p).is_some()).count() as u64;
         Some(out)
     }

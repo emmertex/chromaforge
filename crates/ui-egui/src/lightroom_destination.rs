@@ -89,7 +89,7 @@ fn busy(app: &LccApp) -> Result<(), String> {
 
 pub fn import(app: &mut LccApp, path: &str, req: &Request) -> Result<Value, String> {
     if cfg!(target_arch = "wasm32") {
-        return app.run("library.importLightroom", json!({"path": path}));
+        return app.run(lcc_engine::lightroom_import::IMPORT, json!({"path": path}));
     }
     let on_disk = library_dir(app).is_some();
     // (an import of this catalog that is not finished is asked about first: a second one beside it, into a new library, would
@@ -97,7 +97,7 @@ pub fn import(app: &mut LccApp, path: &str, req: &Request) -> Result<Value, Stri
     let unfinished = crate::lightroom_ask::unfinished(app).iter().any(|i| i.is_of(path));
     let into = req.into.or(unfinished.then_some(Destination::Open));
     match decide(app.ui.settings.lightroom_import, on_disk, library_photos(app), into) {
-        Plan::Merge => app.run("library.importLightroom", json!({"path": path})),
+        Plan::Merge => app.run(lcc_engine::lightroom_import::IMPORT, json!({"path": path})),
         Plan::NewLibrary => into_new_library(app, path, req),
         Plan::Ask { new_library } => {
             busy(app)?;
@@ -142,7 +142,7 @@ fn into_new_library(app: &mut LccApp, path: &str, req: &Request) -> Result<Value
         return Ok(asking);
     }
     let library = app.run("app.newLibrary", json!({"path": location.to_string_lossy(), "name": name}))?;
-    let mut started = app.run("library.importLightroom", json!({"path": path}))?;
+    let mut started = app.run(lcc_engine::lightroom_import::IMPORT, json!({"path": path}))?;
     if let Some(o) = started.as_object_mut() {
         o.insert("library".into(), library);
     }

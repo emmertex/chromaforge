@@ -14,7 +14,7 @@
 //!
 //! **`is_suspect` is asked after every try and every inverse.** A panic in a try (or between it and its inverse), an apply
 //! that tore the catalog, and an inverse that returns an error are all a torn catalog ([`crate::torn`]): the catalog is
-//! marked, and the reopen takes over. Nothing is written from here: a try never sets `chunk_applied`.
+//! marked, and the reopen takes over. Nothing is written from here: a try applies no chunk.
 
 use lcc_catalog::{CatalogError, Op};
 

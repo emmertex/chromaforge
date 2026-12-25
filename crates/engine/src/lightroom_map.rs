@@ -548,32 +548,80 @@ fn keep_description(meta: &mut Meta, own: Meta) {
             *into = own;
         }
     }
-    keep(&mut meta.title, own.title);
-    keep(&mut meta.headline, own.headline);
-    keep(&mut meta.description_writer, own.description_writer);
-    keep(&mut meta.category, own.category);
-    keep(&mut meta.alt_text, own.alt_text);
-    keep(&mut meta.extended_description, own.extended_description);
-    keep(&mut meta.location, own.location);
-    keep(&mut meta.city, own.city);
-    keep(&mut meta.state, own.state);
-    keep(&mut meta.country, own.country);
-    keep(&mut meta.country_code, own.country_code);
-    keep(&mut meta.copyright, own.copyright);
-    keep(&mut meta.usage_terms, own.usage_terms);
-    keep(&mut meta.copyright_url, own.copyright_url);
-    keep(&mut meta.creator, own.creator);
-    keep_all(&mut meta.supplemental_categories, own.supplemental_categories);
-    keep_all(&mut meta.subject_code, own.subject_code);
-    keep_all(&mut meta.regions, own.regions);
-    if own.copyright_status != CopyrightStatus::Unknown {
-        meta.copyright_status = own.copyright_status;
+    // (every field is named, so that a new one has to be placed: kept here, or listed as not part of the description)
+    let Meta {
+        title,
+        headline,
+        description_writer,
+        category,
+        alt_text,
+        extended_description,
+        location,
+        city,
+        state,
+        country,
+        country_code,
+        copyright,
+        usage_terms,
+        copyright_url,
+        creator,
+        supplemental_categories,
+        subject_code,
+        regions,
+        copyright_status,
+        contact,
+        gps,
+        gps_removed,
+        camera: _,
+        camera_make: _,
+        camera_model: _,
+        camera_serial: _,
+        lens_make: _,
+        lens: _,
+        focal_mm: _,
+        aperture: _,
+        shutter: _,
+        exposure_time: _,
+        iso: _,
+        flash: _,
+        exposure_bias: _,
+        lens_range: _,
+        caption: _,
+        keywords: _,
+        focus: _,
+        source_colour: _,
+        image_number: _,
+        mechanical_shutter_count: _,
+        camera_notes: _,
+        maker_serial: _,
+        maker_lens: _,
+    } = own;
+    keep(&mut meta.title, title);
+    keep(&mut meta.headline, headline);
+    keep(&mut meta.description_writer, description_writer);
+    keep(&mut meta.category, category);
+    keep(&mut meta.alt_text, alt_text);
+    keep(&mut meta.extended_description, extended_description);
+    keep(&mut meta.location, location);
+    keep(&mut meta.city, city);
+    keep(&mut meta.state, state);
+    keep(&mut meta.country, country);
+    keep(&mut meta.country_code, country_code);
+    keep(&mut meta.copyright, copyright);
+    keep(&mut meta.usage_terms, usage_terms);
+    keep(&mut meta.copyright_url, copyright_url);
+    keep(&mut meta.creator, creator);
+    keep_all(&mut meta.supplemental_categories, supplemental_categories);
+    keep_all(&mut meta.subject_code, subject_code);
+    keep_all(&mut meta.regions, regions);
+    if copyright_status != CopyrightStatus::Unknown {
+        meta.copyright_status = copyright_status;
     }
-    if !own.contact.is_empty() {
-        meta.contact = own.contact;
+    if !contact.is_empty() {
+        meta.contact = contact;
     }
-    if own.gps.is_some() || own.gps_removed.is_some() {
-        (meta.gps, meta.gps_removed) = (own.gps, own.gps_removed);
+    if gps.is_some() || gps_removed.is_some() {
+        (meta.gps, meta.gps_removed) = (gps, gps_removed);
     }
 }
 

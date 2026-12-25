@@ -2293,7 +2293,7 @@ fn stated_settings(table: &crate::preset_import::Lua) -> HashSet<String> {
 fn fill_left_out_zeros(props: &mut crate::crs::Props, stated: &HashSet<String>) {
     // The test `crs::to_partial` reads an older process version's sliders by: a 2012 slider added to such a table
     // would stop them being read.
-    let new_process = props.keys().any(|name| name.ends_with("2012"));
+    let new_process = crate::crs::states_2012_sliders(props);
     let by_process = if new_process { LEFT_OUT_AT_ZERO_2012 } else { LEFT_OUT_AT_ZERO_OLD };
     for name in LEFT_OUT_AT_ZERO.iter().chain(by_process) {
         if !stated.contains(*name) {

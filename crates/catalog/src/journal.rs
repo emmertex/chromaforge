@@ -321,7 +321,7 @@ pub(crate) fn io_for_test(e: std::io::Error) -> CatalogError {
 
 /// An I/O error as the catalog's own. A full drive is told by the error's kind, never by its text.
 fn io(e: std::io::Error) -> CatalogError {
-    if e.kind() == std::io::ErrorKind::StorageFull { CatalogError::StorageFull(e.to_string()) } else { CatalogError::Io(e.to_string()) }
+    if crate::is_drive_full(e.kind()) { CatalogError::StorageFull(e.to_string()) } else { CatalogError::Io(e.to_string()) }
 }
 
 /// One log line (without the newline) for op number `seq`. For an op that can be written as JSON: one that can't gives
@@ -757,6 +757,8 @@ impl Journal {
         let mut pos = 0usize;
         let mut good_end = 0usize;
         let mut damaged_at: Option<usize> = None;
+        // records that are whole and follow on, but whose change the catalog refused
+        let mut refused = 0usize;
         let mut needs_newline = false;
         while pos < log.len() {
             let (line_end, next, has_nl) = match log[pos..].iter().position(|b| *b == b'\n') {
@@ -791,8 +793,10 @@ impl Journal {
                     report.stale += 1;
                 }
                 Some((seq, op)) if Some(seq) == j.seq.checked_add(1) => {
-                    if catalog.apply(op).is_err() {
+                    if let Err(e) = catalog.apply(op) {
+                        log::error!("catalog log: record {seq} could not be applied: {e}");
                         report.failed += 1;
+                        refused += 1;
                     } else {
                         report.replayed += 1;
                     }
@@ -826,11 +830,18 @@ impl Journal {
             needs_newline = !has_nl;
         }
 
-        if let Some(at) = damaged_at {
+        // (a refused change is in no snapshot: without a copy of the log, the next snapshot would lose it)
+        if damaged_at.is_some() || refused > 0 {
             // a free name: a second damage at the same op must not replace the first copy (issue #2140)
             let name = keep_damaged_log(&mut *j.store, j.seq, &log).map_err(io)?;
-            log::warn!("catalog log damaged at byte {at}; kept as {name}; state recovered up to op {}", j.seq);
+            match damaged_at {
+                Some(at) => log::warn!("catalog log damaged at byte {at}; kept as {name}; state recovered up to op {}", j.seq),
+                None => log::warn!("catalog log: {refused} changes could not be applied; kept as {name}"),
+            }
             report.damaged = Some(name);
+            // (what replay tolerated is what the library now is: a refused change that could not be taken back whole
+            // does not keep it from being saved)
+            catalog.clear_suspect();
             j.snapshot(&catalog)?;
         } else {
             if good_end < log.len() {
@@ -851,11 +862,7 @@ impl Journal {
                          the drive has free space and can be written to, then open the library again",
                         failed.why
                     );
-                    return Err(if failed.kind == std::io::ErrorKind::StorageFull {
-                        CatalogError::StorageFull(said)
-                    } else {
-                        CatalogError::Io(said)
-                    });
+                    return Err(if crate::is_drive_full(failed.kind) { CatalogError::StorageFull(said) } else { CatalogError::Io(said) });
                 }
                 j.log_bytes = good_end as u64 + 1;
             } else {
@@ -1353,7 +1360,7 @@ impl Journal {
         }
         log::error!("catalog: {lost} change(s) were not written to the log: {why}");
         let said = format!("{} change(s) could not be written to the catalog log: {why}", self.lost);
-        Err(if failed.kind == std::io::ErrorKind::StorageFull { CatalogError::StorageFull(said) } else { CatalogError::Io(said) })
+        Err(if crate::is_drive_full(failed.kind) { CatalogError::StorageFull(said) } else { CatalogError::Io(said) })
     }
 
     /// Everything appended is durable (written synchronously, read back, or rewritten).
@@ -1389,7 +1396,8 @@ impl Journal {
 
     /// `n` ops are applied to the catalog that neither the log nor a checkpoint has (an import's chunk whose checkpoint did not
     /// land): they count as lost, so the next snapshot, which writes the whole catalog, counts and saves them
-    /// ([`Journal::wants_snapshot`] is true until then), and an append is refused until it has ([`Journal::append`]).
+    /// ([`Journal::wants_snapshot`] is true until then, but for while a snapshot is already being written), and an append
+    /// is refused until it has ([`Journal::append`]).
     pub fn note_unsaved(&mut self, n: u64) {
         self.lost = self.lost.saturating_add(n);
     }

@@ -9,7 +9,7 @@
 //!    failure here is [`Refusal::NotReady`] with the [`FailKind`] told by the error's kind: nothing of the chunk was done.
 //! 2. **Bind**: the caller's closure makes the op from the live records. It cannot change them.
 //! 3. **Apply** ([`Session::commit_unrecorded_chunk`]): everything `Session::commit` does around an op except what is said
-//!    below, and the chunk is never queued for the log. An error before [`Session::chunk_applied`] is set, with the catalog whole,
+//!    below, and the chunk is never queued for the log. An error before the turn notes the op as applied, with the catalog whole,
 //!    is [`Refusal::Rejected`]: the records are as they were (the revision, the caches and the id counters may have moved on).
 //! 4. **Checkpoint**: one synchronous, whole checkpoint of the catalog with the chunk counted as one unlogged change. The chunk is
 //!    durable if and only if the journal's counters say so ([`Journal::seq`] one past where it was, nothing lost), never by
@@ -190,9 +190,8 @@ fn fail_kind_of_catalog(e: &CatalogError) -> FailKind {
 /// A fault point of the turn, as an engine error of the kind its action says.
 #[cfg(any(test, feature = "test-support"))]
 fn fault_step(point: &'static str) -> Result<()> {
-    lcc_catalog::fault::io(point).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::StorageFull { EngineError::DiskFull(e.to_string()) } else { EngineError::NotSaved(e.to_string()) }
-    })
+    lcc_catalog::fault::io(point)
+        .map_err(|e| if lcc_catalog::is_drive_full(e.kind()) { EngineError::DiskFull(e.to_string()) } else { EngineError::NotSaved(e.to_string()) })
 }
 
 /// A fault point in a step that returns an engine error. Only with the `test-support` feature.
@@ -308,12 +307,12 @@ impl Session {
     ///   the history (the chunk is not an edit made between a run's steps; when it touches records that were there the history
     ///   is cleared, which ends any folding).
     ///
-    /// and with this added: [`Session::chunk_applied`] is set the moment the catalog has taken the op, before any cache is
+    /// and with this added: `applied` is set the moment the catalog has taken the op, before any cache is
     /// refreshed, so that whatever fails after that is told from a refusal; and undo is cleared when the op touches photos,
     /// albums or stacks that were there (an older undo step would put back a state without what the chunk did to them: undoing
     /// an older `SetAlbumPhotos` would drop the members the import appended), or an undo step is at odds with what it adds
     /// ([`at_odds`]); redo is drained, as `commit` does.
-    pub(crate) fn commit_unrecorded_chunk(&mut self, op: Op) -> Result<()> {
+    pub(crate) fn commit_unrecorded_chunk(&mut self, op: Op, applied: &mut bool) -> Result<()> {
         // (`Catalog::apply` refuses an op that ends an import inside a batch: the chunk's batch cannot carry one)
         let mut op = self.with_vignetting_maps(op);
         self.mark_batch(&mut op);
@@ -322,7 +321,7 @@ impl Session {
         point!("turn.before-apply");
         // (a new edit: one that would make a smart album include itself is refused, as for any other)
         let _inverse = self.catalog.apply_new(op)?;
-        self.chunk_applied = true;
+        *applied = true;
         // (at once: whatever fails from here on, the chunk is in the catalog and will be saved, and a step from before it
         // must not outlive it)
         if clears_undo {
@@ -360,7 +359,6 @@ impl Session {
         bind: impl FnOnce(&Catalog) -> std::result::Result<Op, CatalogError>,
     ) -> TurnOutcome {
         let mut progress = Progress::default();
-        self.chunk_applied = false;
         let outcome = guard::catch("import turn", || self.chunk_turn_inner(run, host, bind, &mut progress));
         match outcome {
             Ok(o) => o,
@@ -392,12 +390,11 @@ impl Session {
     }
 
     fn land_chunk(&mut self, op: Op, photos: &[PhotoId], progress: &mut Progress) -> TurnOutcome {
-        if let Err(e) = self.commit_unrecorded_chunk(op) {
+        if let Err(e) = self.commit_unrecorded_chunk(op, &mut progress.applied) {
             if self.catalog.is_suspect() {
                 return self.handed_to_reopen(false);
             }
-            if self.chunk_applied {
-                progress.applied = true;
+            if progress.applied {
                 return self.not_durable(fail_kind_of(&e), &e.to_string());
             }
             return TurnOutcome::Refused(match e {
@@ -408,7 +405,6 @@ impl Session {
                 }
             });
         }
-        progress.applied = true;
         if let Some(o) = self.checkpoint_chunk(progress) {
             return o;
         }
@@ -427,7 +423,6 @@ impl Session {
             return TurnOutcome::Refused(Refusal::NotAnEnding);
         }
         let mut progress = Progress::default();
-        self.chunk_applied = false;
         let outcome = guard::catch("import ending", || self.terminal_turn_inner(run, host, op, &mut progress));
         match outcome {
             Ok(o) => o,
@@ -440,13 +435,11 @@ impl Session {
             return o;
         }
         // (applied alone: no caches to refresh, no undo to clear, and no inverse, which would have to carry what it drops)
-        let applied = self.apply_ending(op);
-        if let Err(e) = applied {
+        if let Err(e) = self.apply_ending(op, &mut progress.applied) {
             if self.catalog.is_suspect() {
                 return self.handed_to_reopen(false);
             }
-            if self.chunk_applied {
-                progress.applied = true;
+            if progress.applied {
                 return self.not_durable(fail_kind_of(&e), &e.to_string());
             }
             return TurnOutcome::Refused(match e {
@@ -454,14 +447,13 @@ impl Session {
                 e => Refusal::NotReady(fail_kind_of(&e)),
             });
         }
-        progress.applied = true;
         self.checkpoint_chunk(progress).unwrap_or(TurnOutcome::Landed)
     }
 
-    fn apply_ending(&mut self, op: Op) -> Result<()> {
+    fn apply_ending(&mut self, op: Op, applied: &mut bool) -> Result<()> {
         point!("turn.before-apply");
         self.catalog.apply(op)?;
-        self.chunk_applied = true;
+        *applied = true;
         point!("turn.applied");
         Ok(())
     }
@@ -569,7 +561,6 @@ impl Session {
                 lib.note_chunk_saved();
             }
             self.logged_ops = self.logged_ops.wrapping_add(1);
-            self.chunk_applied = false;
             return None;
         }
         let (kind, why) = match snapshot {
@@ -585,13 +576,11 @@ impl Session {
         if let Some(lib) = self.library.as_mut() {
             lib.note_unsaved_chunk(why);
         }
-        self.chunk_applied = false;
         TurnOutcome::NotDurable(kind)
     }
 
     /// (c): the catalog is not whole. The reopen of [`crate::torn`] takes over; the import reads as interrupted.
     pub(crate) fn handed_to_reopen(&mut self, landed: bool) -> TurnOutcome {
-        self.chunk_applied = false;
         let reopened = self.reopen_torn_library();
         TurnOutcome::Torn(Torn { landed, reopened })
     }
@@ -603,16 +592,14 @@ impl Session {
         }
         if progress.landed {
             // (after the checkpoint: the store has it)
-            self.chunk_applied = false;
             return TurnOutcome::Landed;
         }
-        if progress.applied || self.chunk_applied {
+        if progress.applied {
             let saved = match (progress.before, self.library.as_ref()) {
                 (Some(before), Some(lib)) => counters_say_saved(&lib.journal, before),
                 _ => false,
             };
             if saved {
-                self.chunk_applied = false;
                 return TurnOutcome::Landed;
             }
             return self.not_durable(FailKind::Internal, "a panic after the chunk was applied");

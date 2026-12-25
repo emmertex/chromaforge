@@ -612,7 +612,7 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
             task.enter(Phase::Committing);
             let mut finalization = None;
             let mut report = None;
-            let committed = app.session.execute_fn("library.importLightroom", |s| {
+            let committed = app.session.execute_fn(lcc_engine::lightroom_import::IMPORT, |s| {
                 let completion = lcc_engine::lightroom_job::commit_prepared(s, *prepared)?;
                 report = Some(completion.report.clone());
                 finalization = Some(completion.finalization);

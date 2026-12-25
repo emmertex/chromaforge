@@ -147,6 +147,9 @@ fn a_log_with_a_record_that_fails_on_replay_still_opens_whole() {
     fault::disarm();
     assert_eq!(report.failed, 1, "{report:?}");
     assert!(!opened.is_suspect(), "what replay tolerated is what the library now is");
+    // the change that was refused is not thrown away with the log: a copy is kept, and named
+    let kept = report.damaged.clone().expect("a copy of the log");
+    assert!(m.files.lock().unwrap().contains_key(&kept), "{kept}");
     // and it saves
     let (_, add) = photo(&mut opened);
     opened.apply(add.clone()).unwrap();

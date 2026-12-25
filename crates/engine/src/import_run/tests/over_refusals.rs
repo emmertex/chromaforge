@@ -413,7 +413,10 @@ fn a_restored_record_names_the_profile_the_shared_store_renamed_it_to_if_the_sto
             record.remapped = true;
             record.at = at_time.to_string();
         }
-        assert_eq!(start_over(&mut s, c.id, 4).end, End::Complete, "{tag}");
+        let ended = start_over(&mut s, c.id, 4);
+        assert_eq!(ended.end, End::Complete, "{tag}");
+        // (a photo that comes back with the profile under its new id is put back, not one that changed since)
+        assert_eq!(ended.result.map(|r| (r.restored, r.kept_changed_since)), Some((6, 0)), "{tag}: merged at {merged_at:?}");
         for id in &ids {
             assert_eq!(live(&s, *id).develop.profile.id, want, "{tag}: merged at {merged_at:?}");
         }

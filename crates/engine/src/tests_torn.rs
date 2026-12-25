@@ -315,3 +315,32 @@ fn a_reopen_that_fails_leaves_the_library_closed() {
     assert_eq!(s.take_torn_end(), Some(TornEnd::LeftClosed(LeftClosedWhy::ReopenFailed)));
     assert_eq!(s.torn_closed(), Some(LeftClosedWhy::ReopenFailed));
 }
+
+/// A sidecar write that does not return (a share that stopped answering) does not keep a torn library from being opened
+/// again, and the writes made after that go out.
+#[cfg(unix)]
+#[test]
+fn a_stuck_sidecar_write_does_not_keep_a_torn_library_from_working() {
+    use crate::sidecar_writer::stall;
+    let (src, _lib, mut s) = crate::tests_library_state_files::used_library("torn-stuck-sidecar");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.set_background_sidecar_writes(true);
+    s.flush_sidecar_writes();
+    let id = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id.0;
+    let (first, second) = (id(&s, "p0.png"), id(&s, "p1.png"));
+    s.set_sidecar_flush_limit(std::time::Duration::from_millis(100));
+    let held = src.join("p0.xmp");
+    let _ = std::fs::remove_file(&held);
+    stall::hold(&held);
+    s.execute("photo.rate", &json!({"ids": [first], "rating": 3})).unwrap();
+    let e = s.execute_fn("test.tear", tearing).unwrap_err();
+    assert_eq!(torn_state(&e), TornState::Reopened, "{e}");
+    s.execute("photo.rate", &json!({"ids": [second], "rating": 4})).unwrap();
+    s.set_sidecar_flush_limit(std::time::Duration::from_secs(10));
+    s.flush_sidecar_writes();
+    let written = std::fs::read_to_string(src.join("p1.xmp"));
+    stall::release(&held);
+    assert!(written.unwrap().contains("<xmp:Rating>4</xmp:Rating>"), "written while the other write is still stuck");
+    s.set_background_sidecar_writes(false);
+    s.close_library().unwrap();
+}

@@ -13,7 +13,7 @@
 //! - a second tear before the user has seen the first one leaves the library closed;
 //! - the window is told through one value in the session ([`TornEnd`]), which it takes once a frame.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{EngineError, Result, Session};
 
@@ -23,8 +23,8 @@ use crate::{EngineError, Result, Session};
 pub enum TornState {
     /// The library was opened again from what is on disk. Recent changes may be lost, and Undo is cleared.
     Reopened,
-    /// The catalog is not saved, and the library is opened again as soon as the backup that is running has ended. No
-    /// command runs until then.
+    /// The catalog is not saved, and the library is opened again as soon as what is running (a command, a backup, a
+    /// restore) has ended. No command runs until then.
     ReopenPending,
     /// The library is closed: a second tear came before the first was seen, or it could not be opened again.
     LeftClosed,
@@ -145,7 +145,7 @@ impl Session {
         Err(self.torn_error(self.pending_state(), &format!("`{id}` was not run")))
     }
 
-    fn pending_state(&self) -> TornState {
+    pub(crate) fn pending_state(&self) -> TornState {
         if self.reopenable() { TornState::ReopenPending } else { TornState::NotReopenable }
     }
 
@@ -164,7 +164,7 @@ impl Session {
                 "the catalog in memory was left half changed by an internal error, so it was not saved. The library was opened again from what is on disk: recent changes may be lost, and Undo was cleared"
             }
             TornState::ReopenPending => {
-                "the catalog in memory was left half changed by an internal error, so it is not saved. The library is opened again from what is on disk as soon as the backup that is running has ended; no command runs until then"
+                "the catalog in memory was left half changed by an internal error, so it is not saved. The library is opened again from what is on disk as soon as what is running has ended; no command runs until then"
             }
             TornState::LeftClosed => {
                 "the catalog in memory was left half changed by an internal error, so it was not saved, and the library was closed. Open it again to go on"
@@ -272,20 +272,31 @@ impl Session {
 
     /// Forget the automatic sidecar writes that have not started, wait (briefly) for the one being made, and drop what the
     /// finished ones report: they are of what the library held before, and the catalog they would be recorded in is gone.
+    /// A write still stuck then (a share that stopped answering) is left to end on a writer of its own, so that the library
+    /// can be opened again meanwhile and what that write did is taken into no library.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drop_sidecar_writes(&mut self) {
         if let Some(w) = &self.sidecar_writer {
-            w.discard_queued();
-            if !w.wait_idle(self.sidecar_flush_limit) {
-                log::warn!("a sidecar write was still running when the library was let go; it finishes in the background");
+            let dropped = w.discard_queued();
+            if dropped > 0 {
+                log::warn!("library: {dropped} sidecar writes that had not started are dropped");
             }
+            let idle = w.wait_idle(self.sidecar_flush_limit);
             w.discard_done();
+            if !idle {
+                log::warn!("a sidecar write was still running when the library was let go; it finishes in the background");
+                if let Some(stuck) = self.sidecar_writer.take() {
+                    stuck.leave();
+                    self.sidecar_writer = crate::sidecar_writer::Writer::start(self.activity.clone());
+                }
+            }
         }
         self.unsaved_sidecars.clear();
     }
 
-    /// `close_library` of a suspect catalog: it writes nothing (no sidecars, no replica, no checkpoint) and lets the
-    /// library go. What was appended to the log before the tear is whole and is made durable.
+    /// `close_library` of a suspect catalog: it writes nothing of the catalog (no sidecars, no replica, no checkpoint) and
+    /// lets the library go. What was appended to the log before the tear is whole and is made durable. What is not the
+    /// catalog's (presets, the machine-learning store, the record of skipped photos) is saved as ever.
     pub(crate) fn close_torn_library(&mut self) -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -310,17 +321,5 @@ impl Session {
         self.renew_library_identity();
         log::warn!("library: closed without saving: the catalog in memory was left half changed by an internal error");
         Ok(())
-    }
-
-    /// `ui.inspect`: where tears stand.
-    pub fn torn_json(&self) -> Value {
-        json!({
-            "suspect": self.catalog.is_suspect(),
-            "noticeUnseen": self.torn.unseen,
-            "closed": self.torn.closed.map(|w| match w {
-                LeftClosedWhy::SecondTear => "secondTear",
-                LeftClosedWhy::ReopenFailed => "reopenFailed",
-            }),
-        })
     }
 }

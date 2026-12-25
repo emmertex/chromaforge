@@ -412,7 +412,7 @@ fn remove_if_there(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn is_full(e: &io::Error) -> bool {
-    matches!(e.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded)
+    crate::is_drive_full(e.kind())
 }
 
 /// What a drive keeps free beside the caches of a backup: it is by default the library's own drive, which the app

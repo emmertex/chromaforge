@@ -624,6 +624,10 @@ pub(crate) fn reload_ops(
         let mut meta = c.meta.clone();
         repair_legacy_shutter(&mut meta, &info.meta);
         if super::read_originals::never_read(c) {
+            // (the same file, so the same body; a copy without it would be another body than its master)
+            if meta.camera_serial.is_empty() {
+                meta.camera_serial = info.meta.camera_serial.clone();
+            }
             take_exact_exposure(&mut meta, &info.meta);
             if lens_range_only(&meta, &info.meta) {
                 meta.lens = info.meta.lens.clone();

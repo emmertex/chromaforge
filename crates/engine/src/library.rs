@@ -1408,14 +1408,7 @@ impl Session {
         }
         // (a catalog an internal error left half changed is not saved; the library is opened again from what is on disk)
         if self.catalog.is_suspect() {
-            return Err(self.torn_error(
-                if self.library.as_ref().is_some_and(|l| l.on_disk) {
-                    crate::torn::TornState::ReopenPending
-                } else {
-                    crate::torn::TornState::NotReopenable
-                },
-                "it was not saved",
-            ));
+            return Err(self.torn_error(self.pending_state(), "it was not saved"));
         }
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
@@ -2339,6 +2332,18 @@ fn torn_notice(report: &LoadReport) -> Option<String> {
 /// edits: closing a library no longer rewrites it). Always worth a word, however few records follow.
 fn damaged_log_notice(report: &LoadReport, dir: &std::path::Path) -> Option<String> {
     let name = report.damaged.as_deref()?;
+    // changes that were read but refused (`failed` counts the unreadable records too)
+    let refused = report.failed.saturating_sub(report.unreadable);
+    if refused > 0 {
+        let what = if refused == 1 { "1 of the recent changes".to_string() } else { format!("{refused} of the recent changes") };
+        return Some(format!(
+            "{what} to this catalog could not be applied, so the library does not show all that was done. Nothing was \
+             deleted: the list of recent changes is kept in the file {name} in {}. Keep that file. To get those changes \
+             back, restore the library's catalog files from a backup made before this happened, or report the problem and \
+             attach that file. If you only want to carry on, nothing needs to be done.",
+            dir.display()
+        ));
+    }
     Some(format!(
         "The library's list of recent changes was damaged part-way, so only the changes made before the damage are in the \
          library now. The changes made after it (ratings, flags, keywords, collections and other edits) are not in what \
@@ -2453,6 +2458,11 @@ mod resolve_tests {
         let r = LoadReport { damaged: Some("catalog.log.damaged-119".into()), ..Default::default() };
         let n = damaged_log_notice(&r, dir).unwrap();
         assert!(n.contains("catalog.log.damaged-119") && n.contains("/lib") && n.contains("nothing was deleted") && n.contains("backup"), "{n}");
+        // changes that were read and refused are said as that; unreadable records are counted apart
+        let said = |failed, unreadable| damaged_log_notice(&LoadReport { failed, unreadable, ..r.clone() }, dir).unwrap();
+        let n = said(3, 1);
+        assert!(n.contains("2 of the recent changes") && n.contains("could not be applied") && n.contains("catalog.log.damaged-119"), "{n}");
+        assert!(said(1, 1).contains("damaged part-way"));
     }
 
     /// Records the catalog store could not decode are said in plain words at open; a library read whole says nothing.

@@ -141,7 +141,7 @@ pub(crate) fn dberr<E: Into<redb::Error> + std::fmt::Display>(e: E) -> CatalogEr
     let damaged = match e.into() {
         redb::Error::Corrupted(_) => true,
         // (told by the kind, never by the text)
-        redb::Error::Io(io) if io.kind() == std::io::ErrorKind::StorageFull => return CatalogError::StorageFull(msg),
+        redb::Error::Io(io) if crate::is_drive_full(io.kind()) => return CatalogError::StorageFull(msg),
         redb::Error::Io(io) => io.kind() == std::io::ErrorKind::InvalidData,
         _ => false,
     };

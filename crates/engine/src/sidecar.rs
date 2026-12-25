@@ -2163,6 +2163,12 @@ fn held_until_read(p: &Photo) -> bool {
     !p.local && p.xmp.is_none() && crate::cmd::read_originals::is_unread(p)
 }
 
+/// Whether automatic writing writes a sidecar for `p`: a master with a file, in the library (`browsed_too`: or only
+/// browsed), and not waiting for its original to be read. The one rule for both ways of writing.
+fn auto_writable(p: &Photo, browsed_too: bool) -> bool {
+    file_path(p).is_some() && p.copy_of.is_none() && (browsed_too || !p.local) && !held_until_read(p)
+}
+
 pub(crate) fn file_path(p: &Photo) -> Option<&str> {
     match &p.source {
         Source::File { path } => Some(path),
@@ -2257,7 +2263,10 @@ fn read_packet_at(original: &str, kind: MediaKind, sidecar: Option<PathBuf>) -> 
 /// original. Reads files: call it off the thread that owns the library.
 pub(crate) fn read_beside(original: &str, naming: SidecarNaming, info: &crate::media::ProbeInfo) -> Option<(SidecarStat, Option<SidecarData>)> {
     let found = find_sidecar(original, naming)?;
-    let stat = stat_file(&found)?;
+    let Some(stat) = stat_file(&found) else {
+        log::warn!("read originals: {}: the sidecar could not be looked at; it is not compared", found.display());
+        return None;
+    };
     let data = match read_packet_at(original, info.kind, Some(found.clone())) {
         Some((packet, from)) => {
             let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
@@ -3041,12 +3050,9 @@ impl Session {
         if self.sidecar_writer.is_some() && self.no_sidecar_repairs() {
             let stamp = (self.clock)();
             for id in ids {
-                let Some(p) = self.catalog.photo(id).filter(|p| file_path(p).is_some() && p.copy_of.is_none() && (browsed_too || !p.local)) else {
+                let Some(p) = self.catalog.photo(id).filter(|p| auto_writable(p, browsed_too)) else {
                     continue;
                 };
-                if held_until_read(p) {
-                    continue;
-                }
                 // a conflict already marked waits for the person to settle it (Read or Save Metadata)
                 if p.xmp.is_some_and(|x| x.disagrees) {
                     log::warn!("auto-write XMP: photo {} has a metadata conflict; its sidecar is left as it is", id.0);
@@ -3091,11 +3097,7 @@ impl Session {
             return;
         }
         for id in ids {
-            if self
-                .catalog
-                .photo(id)
-                .is_some_and(|p| file_path(p).is_some() && p.copy_of.is_none() && (browsed_too || !p.local) && !held_until_read(p))
-            {
+            if self.catalog.photo(id).is_some_and(|p| auto_writable(p, browsed_too)) {
                 // a failure is kept for a retry once the file is reachable: a network share that dropped out mustn't
                 // leave the sidecar silently behind the edit
                 if let Err(e) = self.auto_save_sidecar(id, &owners) {

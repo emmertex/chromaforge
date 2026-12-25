@@ -447,6 +447,12 @@ pub(crate) fn result_dialog(report: &Value, summary: &str) -> Dialog {
     }
 }
 
+/// Whether a stopped import's report says the library has a record of it (`ImportReport::recorded`): with one, it can be
+/// continued, taken back or forgotten.
+pub(crate) fn has_record(report: &Value) -> bool {
+    report.field("recorded").as_bool().unwrap_or(false)
+}
+
 /// An import, or the taking back of one, that began and stopped. `command` and `params`: what was run.
 pub(crate) fn stopped_dialog(report: &Value, taking_back: bool, command: &str, params: Value) -> Dialog {
     let failure = serde_json::from_value::<FailKind>(report.field("failure").clone()).ok();
@@ -454,7 +460,7 @@ pub(crate) fn stopped_dialog(report: &Value, taking_back: bool, command: &str, p
     // (nothing is left to go on with: all of it is done, and only the save is missing)
     let unsaved = report.field("unsaved").as_bool().unwrap_or(false);
     // (nothing to continue either when the import stopped before the library had a record of it)
-    let nothing_in = !taking_back && !unsaved && !report.field("recorded").as_bool().unwrap_or(false);
+    let nothing_in = !taking_back && !unsaved && !has_record(report);
     let summary = match (taking_back, failure) {
         (true, _) if unsaved => {
             tr("The import is taken back, but this catalog is not saved yet. It is saved as soon as its drive can be written.").to_string()
@@ -477,7 +483,7 @@ pub(crate) fn stopped_dialog(report: &Value, taking_back: bool, command: &str, p
         (true, _) => tr("Taking the import back was stopped by an internal error. The log has the details.").to_string(),
         (false, _) => tr("The import was stopped by an internal error. The log has the details.").to_string(),
     };
-    let recorded = !unsaved && (taking_back || report.field("recorded").as_bool().unwrap_or(false));
+    let recorded = !unsaved && (taking_back || has_record(report));
     let mut lines: Vec<String> = match (recorded, taking_back) {
         _ if unsaved => None,
         (_, true) => Some(tr("What it did so far stays done.")),

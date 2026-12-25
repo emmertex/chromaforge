@@ -193,6 +193,13 @@ impl Writer {
     }
 }
 
+impl Writer {
+    /// Give the writer up without waiting: the write it is making ends on its thread, and nobody takes in what it did.
+    pub fn leave(mut self) {
+        self.shutdown(Duration::ZERO);
+    }
+}
+
 impl Drop for Writer {
     /// The queued writes are still made while the process runs (the thread ends when the queue is empty). A write the
     /// app quit before (this waits at most [`SHUTDOWN_LIMIT`]) is lost: its photo is never recorded in step. A photo

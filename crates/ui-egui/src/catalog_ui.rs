@@ -707,16 +707,6 @@ fn combo(ui: &mut egui::Ui, id: &str, label: &str, value: &mut Value, options: &
     });
 }
 
-/// A size for a person: bytes, KB, MB or GB, one decimal from MB up.
-fn size_text(bytes: u64) -> String {
-    match bytes {
-        b if b >= 1 << 30 => format!("{:.1} GB", b as f64 / (1u64 << 30) as f64),
-        b if b >= 1 << 20 => format!("{:.1} MB", b as f64 / (1u64 << 20) as f64),
-        b if b >= 1 << 10 => format!("{} KB", b >> 10),
-        b => format!("{b} B"),
-    }
-}
-
 /// Where backups go and what goes in them.
 fn backup_choices(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value) {
     let mut dir = s["backupDir"].as_str().unwrap_or("").to_string();
@@ -739,7 +729,7 @@ fn backup_choices(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value) {
         crate::widgets::register(ui.ctx(), "check:catalogBackupGenfill", r.rect);
         s["backupGenfill"] = json!(b);
         if let Some(bytes) = s["genfillBytes"].as_u64() {
-            ui.label(egui::RichText::new(crate::i18n::tr_format!("Generative fills take {size} now.", size = size_text(bytes))).weak());
+            ui.label(egui::RichText::new(crate::i18n::tr_format!("Generative fills take {size} now.", size = crate::i18n::file_size(bytes))).weak());
         }
     }
 }

@@ -64,11 +64,7 @@ impl std::fmt::Display for FileError {
 }
 
 fn file_error(source: std::io::Error) -> FileError {
-    let kind = if matches!(source.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) {
-        FailKind::DiskFull
-    } else {
-        FailKind::LogWriteFailed
-    };
+    let kind = if lcc_catalog::is_drive_full(source.kind()) { FailKind::DiskFull } else { FailKind::LogWriteFailed };
     FileError { kind, source }
 }
 
@@ -120,7 +116,8 @@ fn put(w: &mut dyn Write, line: &Line<'_>) -> std::io::Result<()> {
 const WARNINGS_READ: u64 = 16 << 20;
 
 /// The warnings of the file that is there: they are about the source as a whole and nowhere else, so what makes the file again
-/// without the source (Forget) takes them over. A file that is not there, or cannot be read, has none.
+/// without the source (Forget) takes them over. Nothing else holds them: a file that is not there, or cannot be read, has
+/// none, and what is made again is then without them.
 pub fn warnings_of_file(dir: &Path, import: ImportId) -> Vec<String> {
     #[derive(Deserialize)]
     #[serde(tag = "type", rename_all = "camelCase")]
@@ -131,12 +128,25 @@ pub fn warnings_of_file(dir: &Path, import: ImportId) -> Vec<String> {
         #[serde(other)]
         Other,
     }
-    let Ok(file) = std::fs::File::open(exceptions_path(dir, import)) else { return Vec::new() };
+    let file = match std::fs::File::open(exceptions_path(dir, import)) {
+        Ok(file) => file,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("import: the earlier list of exceptions could not be read, so its warnings are not carried over: {e}");
+            }
+            return Vec::new();
+        }
+    };
     let lines = std::io::BufReader::new(file.take(WARNINGS_READ)).lines();
+    let unreadable =
+        |why: String| log::warn!("import: the earlier list of exceptions is damaged, so warnings after that are not carried over: {why}");
     lines
-        .map_while(|line| match serde_json::from_str(&line.ok()?).ok()? {
-            Kept::Warning { text } => Some(text),
-            Kept::Other => None,
+        .map_while(|line| {
+            let line = line.map_err(|e| unreadable(e.to_string())).ok()?;
+            match serde_json::from_str(&line).map_err(|e| unreadable(e.to_string())).ok()? {
+                Kept::Warning { text } => Some(text),
+                Kept::Other => None,
+            }
         })
         .collect()
 }

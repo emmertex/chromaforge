@@ -190,7 +190,8 @@ pub enum StatusWritten {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FileOutcome {
     Written(Written),
-    /// It could not be written (kind: [`FailKind::DiskFull`] or [`FailKind::Internal`]).
+    /// It could not be written (kind: [`FailKind::DiskFull`], [`FailKind::LogWriteFailed`], or [`FailKind::Internal`]
+    /// after a panic).
     Failed(FailKind),
     NotAttempted,
 }

@@ -2150,7 +2150,14 @@ impl LccApp {
     /// What a yes to the question of a large job or a catalog import runs again (kept only where it would).
     fn asked_again(id: &str, params: &Value) -> Option<Value> {
         let asks = |id| {
-            matches!(id, "export.contactSheet" | "print.render" | "library.importLightroom" | "library.startOverImport" | "library.forgetImport")
+            matches!(
+                id,
+                "export.contactSheet"
+                    | "print.render"
+                    | lcc_engine::lightroom_import::IMPORT
+                    | lcc_engine::lightroom_import::START_OVER
+                    | lcc_engine::lightroom_import::FORGET
+            )
         };
         (menubar::is_print_job(id) || asks(id)).then(|| params.clone())
     }
@@ -2291,7 +2298,10 @@ impl LccApp {
             }
             "app.timelapse" => timelapse_ui::job_command(self, id, &params),
             // (what it asks keeps its figures, as theirs do)
-            "library.inspectLightroom" | "library.importLightroom" | "library.startOverImport" | "library.forgetImport" => {
+            "library.inspectLightroom"
+            | lcc_engine::lightroom_import::IMPORT
+            | lcc_engine::lightroom_import::START_OVER
+            | lcc_engine::lightroom_import::FORGET => {
                 // the app's own context: a fresh one's repaints reach no window and its clock starts at zero
                 let ctx = self.tasks.repaint.clone().unwrap_or_default();
                 Some(lightroom_import::command(self, id, &params, &ctx))

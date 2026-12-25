@@ -835,7 +835,7 @@ fn hostile_bytes_in_each_table_give_a_notice_never_a_panic() {
             assert!(c.import(A).is_some());
             let mut c = c;
             c.apply(op(chunk(A, false, 70, 1))).ok();
-            j.snapshot_with_unlogged(&c, 1).ok();
+            assert!(j.snapshot_with_unlogged(&c, 1).is_ok(), "{payload:?}: the library can be saved");
         }
     }
 }

@@ -588,10 +588,6 @@ pub struct Session {
     /// opened (a reopen after a tear included).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) import_run: std::sync::Weak<import_turn::RunToken>,
-    /// An import's chunk or ending is in the catalog, and nothing yet says whether the store has it: whatever fails from here
-    /// on, the records are changed ([`import_turn`]).
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) chunk_applied: bool,
     /// Photos whose sidecar the command's automatic write leaves out: a sidecar was just read onto them (their own
     /// ones: [`Session::commit_sidecar_reads`]), where `skip_auto_write` leaves out every photo of the command; consumed
     /// when the command ends.
@@ -1155,8 +1151,6 @@ impl Session {
             skip_auto_write: false,
             #[cfg(not(target_arch = "wasm32"))]
             import_run: std::sync::Weak::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            chunk_applied: false,
             skip_auto_write_of: Vec::new(),
             people: Default::default(),
             concepts: Default::default(),
@@ -1382,8 +1376,8 @@ impl Session {
         "sync.take",
     ];
 
-    /// Whether an import of this library runs or is not over (interrupted, cancelled, failed, damaged). What fills in photos by
-    /// itself waits until it is: a photo that has changed since the import touched it is not put back when the import is taken
+    /// Whether an import of this library runs or is not over (interrupted, cancelled, failed, damaged). What fills in by
+    /// itself anything of a photo that the import compares waits until it is: a photo that has changed since the import touched it is not put back when the import is taken
     /// back, and one that was added would be reported as changed by the user.
     pub fn photos_wait_for_import(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -1492,6 +1486,9 @@ impl Session {
         // (the automatic version and the sidecar auto-write below would) or sent anywhere. The library is opened again
         // from what is on disk, if it can be now, and the command did not succeed whatever it said.
         if self.depth == 0 && self.catalog.is_suspect() && !suspect_before {
+            // (they are of this command: the next one, after the reopen, writes its sidecars as ever)
+            self.skip_auto_write = false;
+            self.skip_auto_write_of.clear();
             return Err(self.command_tore_the_catalog(id, &r));
         }
         // what it changed, for the overlay (before auto versions and follow-ups add their own)

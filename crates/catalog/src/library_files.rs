@@ -323,7 +323,7 @@ pub const LIBRARY_FILES: &[LibraryFile] = &[
         INTEROP_DIR,
         Class::Foreign,
         true,
-        "archives and lists of exceptions of imports from other programs, about what the source catalog holds, which is the real source; nothing reads one back (issue #2329); the import index in it is kept",
+        "archives and lists of exceptions of imports from other programs, about what the source catalog holds, which is the real source; only Forget reads one back, for its warnings about the source as a whole (issue #2329); the import index in it is kept",
     ),
     left("sync", Class::Undecided, true, "device-sync state (the replica of the library); whether a backup keeps it is not decided"),
     left(

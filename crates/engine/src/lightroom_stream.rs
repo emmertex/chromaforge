@@ -302,8 +302,8 @@ impl LightroomStream {
     /// The lookups for the import of `ask`, with the library as it is now.
     fn lookups(&mut self, ask: &Ask<'_>, ids: &Planner<'_>) {
         let lookups = match &mut self.lookups {
-            Some(l) if l.import == ask.import => l,
-            other => other.insert(Lookups::new(ids.catalog(), ask.import, &self.data.source)),
+            Some(l) if l.import == Some(ask.import) => l,
+            other => other.insert(Lookups::new(ids.catalog(), Some(ask.import), &self.data.source)),
         };
         lookups.catch_up(ids.catalog());
     }
@@ -581,7 +581,8 @@ impl RowAt {
 
 /// What the library knows of the catalog's images.
 struct Lookups {
-    import: ImportId,
+    /// The import that runs (`None`: a look at the catalog outside one).
+    import: Option<ImportId>,
     /// By identity: the photo in the newest row of an earlier import that names one, of any catalog. (A row without a photo,
     /// of an image that was left out then, says nothing about which photo it is.)
     by_identity: HashMap<String, Vec<PhotoId>>,
@@ -627,12 +628,28 @@ pub(crate) fn photos_by_identity(cat: &Catalog, except: Option<ImportId>) -> Has
     out
 }
 
+/// The library photo that each image of the catalog `data` is, by the rule an import matches images with: by what the
+/// imports of this library recorded, else by the import index of older ones (the photo must still have that original), else,
+/// for a master, by its original's path. A photo the user removed is matched as any other.
+pub(crate) fn matched_photos(cat: &Catalog, index: &ImportIndex, data: &CatalogImport) -> HashMap<i64, PhotoId> {
+    let mut lookups = Lookups::new(cat, None, &data.source);
+    lookups.catch_up(cat);
+    let mut out = HashMap::new();
+    for src in &data.photos {
+        let master = number(&src.image, "masterImage") == 0;
+        if let Some(photo) = lookups.library_photo(cat, index, &identity(data, src), src, master) {
+            out.insert(src.source_id, photo.id);
+        }
+    }
+    out
+}
+
 impl Lookups {
-    fn new(cat: &Catalog, import: ImportId, source: &str) -> Lookups {
+    fn new(cat: &Catalog, import: Option<ImportId>, source: &str) -> Lookups {
         let source = key(source);
         let mut earlier = HashMap::new();
         let mut earlier_albums = HashMap::new();
-        let mut others: Vec<_> = cat.imports().iter().filter(|(id, _)| **id != import).map(|(_, rec)| rec).collect();
+        let mut others: Vec<_> = cat.imports().iter().filter(|(id, _)| Some(**id) != import).map(|(_, rec)| rec).collect();
         // (oldest first: the newest row stays)
         others.sort_by_key(|rec| rec.header.ordinal);
         for rec in others {
@@ -648,7 +665,7 @@ impl Lookups {
         }
         Lookups {
             import,
-            by_identity: photos_by_identity(cat, Some(import)),
+            by_identity: photos_by_identity(cat, import),
             earlier,
             mine: HashMap::new(),
             added: HashSet::new(),
@@ -665,7 +682,7 @@ impl Lookups {
 
     /// Take in the chunks this import has made and the photos added to the library since the last ask.
     fn catch_up(&mut self, cat: &Catalog) {
-        if let Some(rec) = cat.import(self.import) {
+        if let Some(rec) = self.import.and_then(|import| cat.import(import)) {
             for (no, rows) in rec.chunks.range(self.next_chunk..) {
                 for row in &rows.photos {
                     self.mine.insert(row.source_id, row.photo);
@@ -702,7 +719,12 @@ impl Lookups {
                 && !self.added.contains(&p.id)
                 && let Some(path) = source_path(p)
             {
-                self.by_path.insert(key(path), p.id);
+                let path = key(path);
+                // (of several at one path, one the user removed does not stand in for one that is still there)
+                let hides = p.deleted && self.by_path.get(&path).and_then(|id| cat.photo(*id)).is_some_and(|q| !q.deleted);
+                if !hides {
+                    self.by_path.insert(path, p.id);
+                }
             }
             self.photos = self.photos.saturating_add(1);
             self.next_photo = PhotoId(p.id.0.saturating_add(1));
@@ -838,7 +860,7 @@ mod tests {
         let mut image = data.photos.into_iter().next().unwrap();
         image.path = paths[0].into();
         let _ = std::fs::remove_dir_all(root);
-        let lookups = Lookups::new(&cat, ImportId(1), "lr");
+        let lookups = Lookups::new(&cat, Some(ImportId(1)), "lr");
         (cat, lookups, image)
     }
 
@@ -849,6 +871,18 @@ mod tests {
         lookups.by_path.insert(key("/a/1.ARW"), PhotoId(2));
         let found = lookups.library_photo(&cat, &ImportIndex::default(), "nothing", &image, true).map(|p| p.id);
         assert_eq!(found, Some(PhotoId(1)));
+    }
+
+    /// A photo that was deleted does not stand in the way of the live one at its path, whichever came first.
+    #[test]
+    fn a_deleted_photo_does_not_hide_the_live_one_at_its_path() {
+        for deleted in [1, 2] {
+            let (mut cat, mut lookups, image) = lookups_of("lookup-deleted", &["/a/1.ARW", "/a/1.ARW"]);
+            cat.apply(lcc_catalog::Op::SetDeleted { id: PhotoId(deleted), deleted: true }).unwrap();
+            lookups.catch_up(&cat);
+            let found = lookups.library_photo(&cat, &ImportIndex::default(), "nothing", &image, true).map(|p| p.id);
+            assert_eq!(found, Some(PhotoId(3 - deleted)), "{deleted} deleted");
+        }
     }
 
     /// An entry of the one-step import's index can name an id that this import has since given to a photo it added.
