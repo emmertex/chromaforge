@@ -597,7 +597,9 @@ fn welcome_ui(
     });
     ui.horizontal(|ui| {
         ui.add_sized([80.0, 20.0], egui::Label::new(crate::i18n::tr("Location")));
-        crate::text_field::TextField::singleline("field:welcomeParent", parent).width(field_width(ui, 280.0, key_width(ui, "Choose…"))).show(ui);
+        crate::text_field::TextField::singleline("field:welcomeParent", parent)
+            .width(field_width(ui, 280.0, crate::dialog_frame::key_width(ui, "Choose…")))
+            .show(ui);
         let r = ui.add_enabled(app.services.pick_folder.is_some(), egui::Button::new(crate::i18n::tr("Choose…")));
         crate::widgets::register(ui.ctx(), "button:welcomeParent", r.rect);
         if r.clicked() {
@@ -677,13 +679,6 @@ fn field_width(ui: &egui::Ui, usual: f32, beside: f32) -> f32 {
     if crate::dialog_frame::fills(ui.ctx(), egui::Id::new("catalog-dialog")) { room.max(60.0) } else { usual }
 }
 
-/// The width a key with this label takes in a row, with the space before it.
-pub(crate) fn key_width(ui: &egui::Ui, label: &str) -> f32 {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let text = ui.painter().layout_no_wrap(crate::i18n::tr(label).to_string(), font, egui::Color32::WHITE).size().x;
-    text + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x
-}
-
 fn text_row(ui: &mut egui::Ui, label: &str, value: &mut String, widget: &str) {
     ui.horizontal(|ui| {
         ui.add_sized([80.0, 20.0], egui::Label::new(crate::i18n::tr(label)));
@@ -695,7 +690,7 @@ fn text_row(ui: &mut egui::Ui, label: &str, value: &mut String, widget: &str) {
 fn folder_row(app: &mut LccApp, ui: &mut egui::Ui, label: &str, value: &mut String, widget: &str, button: &str) {
     ui.horizontal(|ui| {
         ui.add_sized([80.0, 20.0], egui::Label::new(crate::i18n::tr(label)));
-        let r = ui.add(egui::TextEdit::singleline(value).desired_width(field_width(ui, 230.0, key_width(ui, "Choose…"))));
+        let r = ui.add(egui::TextEdit::singleline(value).desired_width(field_width(ui, 230.0, crate::dialog_frame::key_width(ui, "Choose…"))));
         crate::widgets::register(ui.ctx(), widget, r.rect);
         let r = ui.button(crate::i18n::tr("Choose…"));
         crate::widgets::register(ui.ctx(), button, r.rect);

@@ -1531,7 +1531,7 @@ fn show_chooser(app: &mut LccApp, ctx: &egui::Context, problem: &LibraryProblem,
                     button(ui, "libraryOpenAnother", "Open Another…", can_pick, Choice::Choose);
                     button(ui, "libraryNew", "New Catalog…", can_pick, Choice::New);
                     // (in a window made narrow it goes under the others)
-                    if ui.available_size_before_wrap().x < crate::catalog_ui::key_width(ui, "Quit") {
+                    if ui.available_size_before_wrap().x < crate::dialog_frame::key_width(ui, "Quit") {
                         ui.end_row();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

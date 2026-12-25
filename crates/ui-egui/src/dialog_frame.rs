@@ -796,6 +796,13 @@ pub fn sidebar(ui: &mut Ui, prefix: &str, items: &[(&str, &str)], selected: &mut
     changed
 }
 
+/// The width a key with this label takes in a row, with the space before it.
+pub(crate) fn key_width(ui: &egui::Ui, label: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text = ui.painter().layout_no_wrap(crate::i18n::tr(label).to_string(), font, egui::Color32::WHITE).size().x;
+    text + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x
+}
+
 pub fn footer_rule(ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width().max(ui.min_rect().width());
