@@ -107,18 +107,17 @@ pub(crate) fn camera_profile_row(app: &mut LccApp, ui: &mut Ui, id: PhotoId, d: 
     let g = &s.grid;
     let top = row.top();
     let draw = look::Draw::of(ui);
-    draw.label(&cols, row.left(), top + g.control_h / 2.0, crate::i18n::tr("Camera Profile"), s.ink);
+    // "Profile" fits the label column; the whole name is on hover, here and on the drop-down
+    let title = crate::i18n::tr("Camera Profile");
+    draw.label(&cols, row.left(), top + g.control_h / 2.0, crate::i18n::tr("Profile"), s.ink);
+    let label = Rect::from_min_size(pos2(row.left() + cols.margin, top), vec2(cols.label_w, g.control_h));
+    ui.interact(label, ui.id().with("cameraProfileTip"), Sense::hover()).on_hover_text(title);
     let dd = control(row, &cols, top, 0.0, cols.control_w - g.control_h - g.step, g.control_h);
     register(ui.ctx(), "dropdown:basicCameraProfile", dd);
     if rendered {
         parts::dropdown(ui, dd, "basicCameraProfile", crate::i18n::tr("Not used: this DNG holds rendered RGB"), OFF);
     } else {
-        // a name the drop-down cuts already shows in full on hover
-        let fits = draw.wide(&shown) <= dd.width() - 3.0 * g.pad - g.tick;
-        let mut r = parts::dropdown(ui, dd, "basicCameraProfile", &shown, PLAIN);
-        if fits {
-            r = r.on_hover_text(&shown);
-        }
+        let r = parts::dropdown_bare(ui, dd, "basicCameraProfile", &shown, PLAIN).0.on_hover_text(format!("{title}\n{shown}"));
         let mut choice = None;
         egui::Popup::menu(&r).show(|ui| {
             for (o, n) in &options {

@@ -70,6 +70,27 @@ fn compact_shows_the_camera_profile_row_on_a_raw() {
         let r = rect(&h, id).unwrap_or_else(|| panic!("{id}"));
         assert!(panel.contains_rect(r), "{id} {r:?} is inside {panel:?}");
     }
+
+    // the label is drawn whole in the narrowest panel
+    let mut h = h;
+    h.app.ui.right_width = crate::state::RIGHT_WIDTH.min;
+    h.step();
+    h.step();
+    let row = rect(&h, "dropdown:basicCameraProfile").expect("the row, narrow");
+    let panel = rect(&h, "panel:right_panel").expect("the right panel, narrow");
+    assert!((panel.width() - crate::state::RIGHT_WIDTH.min).abs() < 20.0, "narrow: {panel:?}");
+    let drawn: Vec<bool> = h
+        .view
+        .painted_shapes()
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Text(t) if t.galley.job.text == "Profile" && row.y_range().contains(t.pos.y + t.galley.size().y / 2.0) => {
+                Some(t.galley.elided)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(drawn, [false], "one label, not cut");
 }
 
 #[test]
