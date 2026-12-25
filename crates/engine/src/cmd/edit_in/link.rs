@@ -45,6 +45,8 @@ pub fn new_document_id(seed: &str) -> String {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write(seed.as_bytes());
         h.write_u128(now);
+        // (the browser has no process ids: std panics there)
+        #[cfg(not(target_arch = "wasm32"))]
         h.write_u32(std::process::id());
         h.write_usize(i);
         *p = h.finish();

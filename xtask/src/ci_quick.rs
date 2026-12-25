@@ -36,6 +36,8 @@ const STAMP_CONFIG_DIRS: &[&str] = &[".cargo/"];
 /// An entry ending in `/` covers the directory. `embedded_files_are_mapped` keeps this complete.
 const EMBEDDED: &[(&str, &[&str])] = &[
     ("assets/app-icon/", &["lcc-app"]),
+    // the lint `cargo xtask wasm` holds the web build to: checking `lcc-web` runs it
+    ("ci/wasm-clippy/", &["lcc-web"]),
     // `plugin-stamp` is a path dependency of lcc-plugins: a change under it changes what that crate compiles
     ("sdk/stamp/", &["lcc-plugins"]),
     ("assets/camera-profiles/", &["lcc-engine"]),
