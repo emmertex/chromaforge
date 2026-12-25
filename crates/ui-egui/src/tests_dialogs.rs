@@ -244,12 +244,12 @@ fn alternatives_bar_shows_and_goes_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
-    use crate::keyboard::{MenuChoice, Owner, menu_choice, owner};
-    type Step = fn(&mut Headless);
+type Step = fn(&mut Headless);
+
+/// Every window that waits over the app: its name in windows.json, how it opens and how it closes.
+pub(crate) fn window_rows() -> [(&'static str, Step, Step); 29] {
     // (the ⌘/ shortcuts overlay closes on any key: `tests_module_help` checks that key runs nothing)
-    let rows: [(&str, Step, Step); 28] = [
+    [
         ("the quit question", |h| h.app.quit_prompt = Some(crate::QuitPrompt::Unsaved("changes not saved".into())), |h| h.app.quit_prompt = None),
         ("the settings-file notice", |h| h.app.notices.push("settings file unreadable".into()), |h| h.app.notices.clear()),
         (
@@ -291,6 +291,12 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
             |h| click(h, "button:importWarnings.close"),
         ),
         (
+            // (it must be dismissed: Esc leaves it up)
+            "the reopen notice",
+            |h| h.app.torn_notice = Some(crate::torn_notice::TornNotice::default()),
+            |h| click(h, "button:tornNoticeDismiss"),
+        ),
+        (
             "the camera-roll question",
             |h| {
                 h.app.ui.camera_roll_asked = false;
@@ -317,7 +323,7 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
             "a plug-in update's question",
             |h| crate::panels::plugins::show_for_test(&h.view.ctx, "update"),
             |h| {
-                click(h, "button:pluginUpdateCancel");
+                assert!(!h.app.widgets.iter().any(|(w, _)| w == "button:pluginUpdateCancel"), "Esc cancels the question and leaves the manager open");
                 click(h, "plugin-manager:close");
             },
         ),
@@ -378,8 +384,13 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
             |h| h.app.ui.dialog = None,
         ),
         ("Settings", |h| drop(h.app.run("app.settings", json!({})).unwrap()), |h| h.app.ui.dialog = None),
-    ];
+    ]
+}
 
+#[test]
+fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
+    use crate::keyboard::{MenuChoice, Owner, menu_choice, owner};
+    let rows = window_rows();
     let menu = [("view.zoomIn", "Cmd+=", "Equals"), ("view.zoomOut", "Cmd+-", "Minus"), ("library.deleteRejected", "Cmd+Delete", "Backspace")];
     let mut leaks = Vec::new();
 
@@ -388,9 +399,14 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
         "New Catalog (a catalog dialog)",
         "the catalog chooser over the open library",
         "the Export sheet",
+        "Identity Plate Editor",
+        "Find Duplicates",
+        "Review Comments",
+        "Import Warnings",
+        "the camera-roll question",
         "Plug-in Manager",
-        // (Esc closes the manager under it, and the question with it)
-        "a plug-in update's question",
+        "Install Plug-in",
+        "A plug-in's own window",
         "Getting Started",
         "Edit In Presets",
         "Edit Photo",

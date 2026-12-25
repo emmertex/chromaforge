@@ -405,7 +405,7 @@ pub fn save_body(
     ui.horizontal(|ui| {
         crate::text_field::TextField::singleline("field:effectGroup", group)
             .hint(crate::i18n::tr("Group (optional)"))
-            .width(ui.available_width() - 30.0)
+            .width((ui.available_width() - crate::panels::rules_editor::small_button_width(ui, "…") - ui.spacing().item_spacing.x).max(0.0))
             .show(ui);
         let pick = ui.small_button("…").on_hover_text(crate::i18n::tr("Choose a group"));
         register(ui.ctx(), "button:effectGroupPick", pick.rect);
@@ -499,12 +499,15 @@ pub fn manage_body(
     ui.set_min_width(500.0);
     selected.retain(|n| app.session.mask_effects.iter().any(|e| &e.name == n));
     ui.horizontal(|ui| {
+        let n = app.session.mask_effects.len();
+        let count = crate::i18n::tr_format!("{n} preset{}", if n == 1 { "" } else { "s" }, n = n).to_string();
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let count_w = ui.painter().layout_no_wrap(count.clone(), font, t.text_dim).size().x + 2.0 * ui.spacing().item_spacing.x + 8.0;
         crate::text_field::TextField::singleline("field:effectSearch", search)
             .hint(crate::i18n::tr("Search effects"))
-            .width(ui.available_width() - 120.0)
+            .width((ui.available_width() - count_w.max(120.0)).max(80.0))
             .show(ui);
-        let n = app.session.mask_effects.len();
-        ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} preset{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
+        ui.label(egui::RichText::new(count).color(t.text_dim));
     });
     let q = search.trim().to_lowercase();
     let effects = app.session.mask_effects.clone();

@@ -97,6 +97,10 @@ pub struct MergeTask {
     rx: Receiver<Result<MergeOutput, String>>,
 
     guard: Option<TaskGuard>,
+    /// The library the merge was planned in ([`lcc_engine::Session::library_generation`]): its result is imported and stacked
+    /// by that library's photo ids, so it is dropped if another is open when it arrives (the engine opened the library
+    /// again after an internal error).
+    library: u64,
 }
 
 #[derive(Default)]
@@ -149,7 +153,7 @@ fn spawn(app: &LccApp, options: &MergeDialog, ids: &[PhotoId], preview: bool) ->
     std::thread::Builder::new().name("photo-merge".into()).spawn(work).map_err(|e| e.to_string())?;
     #[cfg(target_arch = "wasm32")]
     work();
-    Ok(MergeTask { preview, job, options: options.clone(), progress, cancel, rx, guard: None })
+    Ok(MergeTask { preview, job, options: options.clone(), progress, cancel, rx, guard: None, library: app.session.library_generation() })
 }
 
 pub fn last_options(app: &LccApp, command: &str) -> MergeDialog {
@@ -410,6 +414,16 @@ fn next_in_batch(app: &mut LccApp) -> Result<(), String> {
 }
 
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
+    // a merge of another library ends: what it made is never imported into this one, and the batch after it is not run
+    let now = app.session.library_generation();
+    for slot in [&mut app.merge.preview_task, &mut app.merge.final_task] {
+        if slot.as_ref().is_some_and(|t| t.library != now)
+            && let Some(t) = slot.take()
+        {
+            t.cancel.store(true, Ordering::Relaxed);
+            app.merge.batch.clear();
+        }
+    }
     let dialog_opts = match &app.ui.dialog {
         Some(crate::state::Dialog::Merge { opts }) => Some(opts.clone()),
         _ => None,
@@ -707,7 +721,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut MergeDialog) {
             if opts.is_hdr() {
                 ui.checkbox(&mut opts.align, crate::i18n::tr("Auto Align"));
                 ui.label(egui::RichText::new(crate::i18n::tr("Deghost Amount")).color(t.text_label));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (i, (v, l)) in [("none", "None"), ("low", "Low"), ("medium", "Med"), ("high", "High")].iter().enumerate() {
                         if crate::widgets::text_button(ui, &format!("mergeDeghost-{i}"), l, opts.deghost == *v).clicked() {
                             opts.deghost = v.to_string();

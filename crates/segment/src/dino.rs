@@ -748,9 +748,9 @@ mod tests {
         assert_eq!(interpolated_len(2, 2, usize::MAX), None);
         assert_eq!(interpolated_len(0, usize::MAX, 0), Some(0));
 
-        // interpolate_table honours it end to end: one element over the cap is an error, not an allocation
-        let table = vec![0.5f32; cap + 1];
-        let err = interpolate_table(&table, 1, cap + 1, 1, 1).unwrap_err().to_string();
+        // interpolate_table honours it end to end, from a 17-float table: a 4096 x 4096 x 17 output is over the cap, so
+        // it is an error before anything is allocated (the table check passes: 1 x 1 x 17 floats)
+        let err = interpolate_table(&[0.5f32; 17], 1, 17, 4096, 4096).unwrap_err().to_string();
         assert!(err.contains("too large"), "{err}");
         // a small grid at exactly its size is computed
         assert_eq!(interpolate_table(&[0.5f32; 4], 2, 1, 3, 3).unwrap().len(), 9);

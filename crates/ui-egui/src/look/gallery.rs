@@ -131,8 +131,12 @@ pub fn controls(d: &Draw<'_>, _ui: &Ui) -> f32 {
     sheet.part();
 
     let h = g.control_h;
-    sheet.line("Button", h, EACH, |r, st, _| d.key(r.with_max_x(r.center().x), Mark::Text("Auto"), st));
-    sheet.line("Default button", h, LIVE, |r, st, _| d.go(r.with_max_x(r.center().x), "Export", st));
+    sheet.line("Button", h, EACH, |r, st, _| {
+        d.key(r.with_max_x(r.center().x), Mark::Text("Auto"), st);
+    });
+    sheet.line("Default button", h, LIVE, |r, st, _| {
+        d.go(r.with_max_x(r.center().x), "Export", st);
+    });
     sheet.line("Joined buttons", h, EACH, |r, st, _| {
         let chosen = Some(if st == State::Selected { 0 } else { 2 });
         d.segments(r, &[Mark::Text("Hue"), Mark::Text("Sat"), Mark::Text("Lum")], chosen, joined(st, chosen));
@@ -153,9 +157,15 @@ pub fn controls(d: &Draw<'_>, _ui: &Ui) -> f32 {
         d.segments(r, &tools, chosen, joined(st, chosen));
     });
     let square = |r: Rect| r.with_max_x(r.left() + h);
-    sheet.line("Icon button", h, EACH, |r, st, _| d.key(square(r), Mark::Icon(Icon::Plus, "Add"), st));
-    sheet.line("Pick on photo", h, EACH, |r, st, _| d.key(square(r), Mark::Icon(Icon::PhotoTarget, "Pick on photo"), st));
-    sheet.line("Pick white balance", h, EACH, |r, st, _| d.key(square(r), Mark::Icon(Icon::Picker, "Pick a neutral colour"), st));
+    sheet.line("Icon button", h, EACH, |r, st, _| {
+        d.key(square(r), Mark::Icon(Icon::Plus, "Add"), st);
+    });
+    sheet.line("Pick on photo", h, EACH, |r, st, _| {
+        d.key(square(r), Mark::Icon(Icon::PhotoTarget, "Pick on photo"), st);
+    });
+    sheet.line("Pick white balance", h, EACH, |r, st, _| {
+        d.key(square(r), Mark::Icon(Icon::Picker, "Pick a neutral colour"), st);
+    });
     sheet.line("Tabs on a card", h + g.tick_row, &[0, 1, 2, 3, 4], |r, st, _| {
         let top = r.top() + g.control_h;
         d.tray_under_tabs(Rect::from_min_max(pos2(r.left(), top), pos2(r.right(), r.bottom())));

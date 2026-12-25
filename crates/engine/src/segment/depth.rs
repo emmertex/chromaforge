@@ -15,6 +15,8 @@ use crate::activity::Activity;
 #[derive(Default)]
 pub struct DepthMasks {
     installed_from: Option<PathBuf>,
+    /// Why that model doesn't load, told to the user.
+    pub(crate) refusal: crate::notice::Refusal,
 }
 
 impl DepthMasks {
@@ -23,8 +25,9 @@ impl DepthMasks {
         if want == self.installed_from {
             return;
         }
+        self.refusal.clear();
         match &want {
-            Some(dir) => install(dir, activity.clone()),
+            Some(dir) => install(dir, activity.clone(), self.refusal.clone()),
             None => lcc_pipeline::depth_model::set_depth_model(None),
         }
         self.installed_from = want;
@@ -49,7 +52,7 @@ pub(crate) fn distance(inverse: &[f32], width: usize, height: usize) -> Option<l
 
 /// Install the model in `dir` as the pipeline's depth model (loaded on first use).
 #[cfg(feature = "sam")]
-fn install(dir: &Path, activity: Activity) {
+fn install(dir: &Path, activity: Activity, refusal: crate::notice::Refusal) {
     use std::sync::{Arc, Mutex, PoisonError};
 
     use lcc_segment::depth::DepthModel;
@@ -65,9 +68,12 @@ fn install(dir: &Path, activity: Activity) {
                 log::warn!("depth model on the GPU: {e}; using the CPU");
                 DepthModel::load_cpu(&dir)
             }) {
-                Ok(d) => *m = Some(d),
+                Ok(d) => {
+                    refusal.clear();
+                    *m = Some(d);
+                }
                 Err(e) => {
-                    log::warn!("depth model: {e}");
+                    refusal.set(crate::notice::RefusedModel::Depth, &e.to_string(), &dir);
                     return None;
                 }
             }
@@ -96,7 +102,7 @@ pub(crate) fn install_run<'a>(dir: &Path, files: impl IntoIterator<Item = &'a st
 }
 
 #[cfg(not(feature = "sam"))]
-fn install(_: &Path, _: Activity) {}
+fn install(_: &Path, _: Activity, _: crate::notice::Refusal) {}
 
 #[cfg(test)]
 mod tests {
@@ -114,6 +120,7 @@ mod tests {
     #[cfg(feature = "sam")]
     #[test]
     fn a_damaged_model_selects_nothing_and_never_panics() {
+        let _models = crate::tests_model_keys::Models::take();
         let dir = std::env::temp_dir().join(format!("lcc-depth-engine-damaged-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         std::fs::write(dir.join("config.json"), br#"{"model_type": "depth_anything"}"#).unwrap();
@@ -138,8 +145,17 @@ mod tests {
         });
         let a = lcc_pipeline::auto_mask::for_source(&src, &info, &set);
         assert!(a.depth.is_none());
+        let told = d.refusal.take_untold().expect("a refused model is told to the user");
+        assert!(
+            matches!(&told, crate::notice::Notice::ModelRefused { model: crate::notice::RefusedModel::Depth, folder, .. } if *folder == dir.display().to_string())
+        );
+        assert!(d.refusal.why().is_some(), "Settings keeps showing why");
+        // asked again, the same refusal is not told twice
+        let _ = lcc_pipeline::auto_mask::for_source(&src, &info, &set);
+        assert!(d.refusal.take_untold().is_none());
         d.sync(None, &activity);
         assert!(!d.active());
+        assert!(d.refusal.why().is_none(), "a model taken out of use is no longer refused");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

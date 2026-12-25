@@ -326,7 +326,7 @@ impl EnhanceWork {
     /// The dialog's preview: the middle [`PREVIEW_CROP`] pixels before and after, and an estimate of the full run.
     pub fn preview(&self, cancelled: &(dyn Fn() -> bool + Sync)) -> std::result::Result<EnhancePreview, String> {
         if let (Some(ai), Some(factor)) = (&self.ai, self.kind.ai_factor()) {
-            let t0 = std::time::Instant::now();
+            let t0 = web_time::Instant::now();
             let image = ai.render(factor)?;
             let render = t0.elapsed().as_secs_f64();
             if cancelled() {
@@ -335,7 +335,7 @@ impl EnhanceWork {
             let source_size = (image.width, image.height);
             let crop = middle(&image, PREVIEW_CROP);
             drop(image);
-            let t1 = std::time::Instant::now();
+            let t1 = web_time::Instant::now();
             let up = ai.upscale(&crop, factor, cancelled)?;
             let area = |s: (usize, usize)| (s.0 as f64 * s.1 as f64).max(1.0);
             let estimate_secs = render + t1.elapsed().as_secs_f64() * area(source_size) / area((crop.width, crop.height));
@@ -354,7 +354,7 @@ impl EnhanceWork {
         if cancelled() {
             return Err("cancelled".into());
         }
-        let t0 = std::time::Instant::now();
+        let t0 = web_time::Instant::now();
         let detail = if is_raw { Some(load(lcc_raw::Method::Detail)?) } else { None };
         let decode = t0.elapsed().as_secs_f64();
         drop(bytes);
@@ -368,7 +368,7 @@ impl EnhanceWork {
         }
         let source_size = (frame.image.width, frame.image.height);
         let crop = middle(&frame.image, PREVIEW_CROP);
-        let t1 = std::time::Instant::now();
+        let t1 = web_time::Instant::now();
         let (after, out_size, estimate_secs) = match self.kind {
             EnhanceKind::RawDetails | EnhanceKind::AiSuperResolution(_) | EnhanceKind::AiSharpen => (crop, source_size, decode),
             EnhanceKind::SuperResolution => {
@@ -391,6 +391,10 @@ struct Job {
     total: usize,
     stack: bool,
     guard: TaskGuard,
+    /// The library the job was started in ([`Session::library_generation`]): its results are photos of that one, and are
+    /// imported and stacked by its photo ids, so they are dropped if another is open when they arrive (the library was
+    /// opened again after an internal error, or switched).
+    library: u64,
 }
 
 /// The running Enhance jobs and the outcome of the finished ones.
@@ -586,12 +590,22 @@ impl Session {
                 }
             })
             .map_err(|e| EngineError::Other(format!("could not start {}: {e}", kind.label())))?;
-        self.enhance.jobs.push(Job { kind, rx, left: total, total, stack, guard });
+        self.enhance.jobs.push(Job { kind, rx, left: total, total, stack, guard, library: self.library_generation });
         Ok(json!({"queued": total}))
     }
 
     /// `enhance.pump`: take in finished photos. Cheap when idle.
     pub(crate) fn enhance_pump(&mut self) -> Value {
+        // (a job of another library ends: what it made is never imported into this one)
+        let now = self.library_generation;
+        self.enhance.jobs.retain(|j| {
+            if j.library != now
+                && let Some(flag) = j.guard.cancel_flag()
+            {
+                flag.store(true, Ordering::Relaxed);
+            }
+            j.library == now
+        });
         let mut done = Vec::new();
         let mut i = 0;
         while i < self.enhance.jobs.len() {

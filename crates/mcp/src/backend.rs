@@ -20,6 +20,11 @@ pub trait Backend {
     fn call_typed(&mut self, method: &str, params: Value) -> Result<Value, BackendError> {
         self.call(method, params).map_err(BackendError::from)
     }
+    /// Things that happened on the way that the user must be told (an AI model that was refused), for a shell to print.
+    /// A backend with a window shows its own.
+    fn take_warnings(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     /// True when a real UI is attached (`ui.inspect`, `ui.clickWidget`, `ui.pointer` … work).
     /// (A backend with none is the in-process headless one, which applies the `export` tool's default size itself: the tool
     /// sends it only to a backend with a window, whose own `app.export` writes full size.)

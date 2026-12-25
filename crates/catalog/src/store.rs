@@ -83,7 +83,20 @@ pub struct LogProgress {
     /// Bytes written whole and synced from start.
     pub durable_len: u64,
     /// Write/sync error; subsequent appends are dropped until truncated or replaced.
-    pub failed: Option<String>,
+    pub failed: Option<LogFailure>,
+}
+
+/// Why the log's writer stopped: the kind of the I/O error (a full drive is told by it, never by the text) and its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogFailure {
+    pub kind: io::ErrorKind,
+    pub why: String,
+}
+
+impl LogFailure {
+    pub fn new(kind: io::ErrorKind, why: impl Into<String>) -> LogFailure {
+        LogFailure { kind, why: why.into() }
+    }
 }
 
 /// Error of a write that published its result (rename or new name in place) but whose folder sync then failed: the new
@@ -324,13 +337,14 @@ impl Store for FsStore {
                 // the thread is gone: what it was handed is in its last progress, kept (failed) for the journal to
                 // take in, so ops it never wrote aren't acknowledged; write here from now on
                 let last = w.progress();
-                let why = match &last.failed {
-                    Some(why) => format!("the catalog log writer stopped: {why}"),
-                    None => "the catalog log writer stopped".to_string(),
+                let (kind, why) = match &last.failed {
+                    Some(f) => (f.kind, format!("the catalog log writer stopped: {}", f.why)),
+                    None => (io::ErrorKind::Other, "the catalog log writer stopped".to_string()),
                 };
-                self.stopped = Some((name.to_string(), LogProgress { durable_len: last.durable_len, failed: Some(why.clone()) }));
+                self.stopped =
+                    Some((name.to_string(), LogProgress { durable_len: last.durable_len, failed: Some(LogFailure::new(kind, why.clone())) }));
                 self.log = None;
-                return Err(io::Error::other(why));
+                return Err(io::Error::new(kind, why));
             }
         }
         if self.appender.as_ref().is_none_or(|(n, _)| n != name) {
@@ -711,7 +725,7 @@ mod tests_sync_dir {
         assert!(store.append("s.log", b"b\n").is_err(), "nothing takes the append");
         let p = store.log_progress("s.log").expect("the stopped thread's progress is still reported");
         assert_eq!(p.durable_len, 2);
-        assert!(p.failed.is_some_and(|f| f.contains("stopped")));
+        assert!(p.failed.is_some_and(|f| f.why.contains("stopped")));
         store.truncate("s.log", 2).unwrap();
         assert!(store.log_progress("s.log").is_none(), "cut back: nothing more to report");
         store.append("s.log", b"c\n").unwrap();
@@ -754,7 +768,7 @@ mod tests_sync_dir {
             let id = live.alloc_photo_id();
             let op = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: format!("/p/{}.jpg", id.0) }, "p.jpg", "JPEG", 4, 3, "t")) };
             live.apply(op.clone()).unwrap();
-            j.append(&[op]).unwrap();
+            j.append(live, &[op]).unwrap();
         };
         for _ in 0..5 {
             add(&mut j, &mut live);

@@ -6,7 +6,8 @@
 //!
 //! Sources: RFC 8011 (Print-Job, Get-Job-Attributes, job states). Own design.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use lcc_layout::render::{PhotoSource, RenderOptions, render_page};
 use lcc_layout::{Document, PT_PER_INCH};

@@ -467,6 +467,8 @@ pub(crate) struct State {
     /// Loaded encoder (`(tag, encoder)`).
     #[cfg(not(target_arch = "wasm32"))]
     encoder: Option<(String, Arc<dyn Encoder>)>,
+    /// Why the installed search model doesn't load, told to the user.
+    pub(crate) refusal: crate::notice::Refusal,
     pub store: Option<Store>,
     /// Path to `ml-embeddings-<id>.bin` when the library is on disk.
     pub store_path: Option<PathBuf>,
@@ -535,6 +537,7 @@ impl Default for State {
             downloads: Downloads::default(),
             #[cfg(not(target_arch = "wasm32"))]
             encoder: None,
+            refusal: Default::default(),
             store: None,
             store_path: None,
             in_flight: HashSet::new(),
@@ -1837,6 +1840,9 @@ impl Session {
         }
         let models_dir = self.ml_models_dir.clone().ok_or_else(|| "no ML models folder is configured".to_string())?;
         let (installed, id_opt) = self.ml.cached_models(&models_dir);
+        if id_opt.is_none() {
+            self.ml.refusal.clear();
+        }
         let id = id_opt.ok_or_else(|| {
             "no AI embedding model is installed (install or download one with `ml.models.install` or `ml.models.download`)".to_string()
         })?;
@@ -1858,9 +1864,16 @@ impl Session {
             return Ok(enc);
         }
 
-        let clip = lcc_ml::Clip::load_lazy(&model_dir)
-            .map_err(|e| e.to_string())?
-            .with_accelerator(clip_accelerator_for(Arc::clone(&self.ml.device_choice)));
+        let clip = match lcc_ml::Clip::load_lazy(&model_dir) {
+            Ok(clip) => clip.with_accelerator(clip_accelerator_for(Arc::clone(&self.ml.device_choice))),
+            Err(e) => {
+                let why = e.to_string();
+                // (indexing asks in the background and drops the error: this is how the user hears of it)
+                self.ml.refusal.set(crate::notice::RefusedModel::Search, &why, &model_dir);
+                return Err(why);
+            }
+        };
+        self.ml.refusal.clear();
         let enc: Arc<dyn Encoder> = Arc::new(clip);
         self.ml.save_store_now();
         self.ml.encoder = Some((tag.clone(), Arc::clone(&enc)));

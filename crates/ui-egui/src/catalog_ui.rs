@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use std::path::{Path, PathBuf};
@@ -358,6 +359,20 @@ fn picking_catalog(app: &LccApp) -> bool {
     app.pending_picks.iter().any(|p| p.command == "catalog.open")
 }
 
+/// What each of the catalog dialogs holds, which decides whether the user can resize it (docs/dialog-windows.md).
+fn kind(dialog: &CatalogDialog) -> crate::dialog_window::Kind {
+    use crate::dialog_window::Kind;
+    match dialog {
+        CatalogDialog::XmpConflict { .. } | CatalogDialog::Refine { .. } => Kind::Question,
+        CatalogDialog::Welcome { .. }
+        | CatalogDialog::NewCatalog { .. }
+        | CatalogDialog::Settings { .. }
+        | CatalogDialog::ExportCatalog { .. }
+        | CatalogDialog::ImportCatalog { .. } => Kind::Form,
+        CatalogDialog::RestoreCatalog(_) => Kind::Content,
+    }
+}
+
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if let Some(e) = app.catalog_ui.update_error.take() {
         app.toast_error(ctx, format!("{}: {e}", crate::i18n::tr("Checking for updates when the app starts is still off")));
@@ -392,14 +407,13 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let frame = crate::dialog_frame::card_frame(ctx);
     let window_id = egui::Id::new("catalog-dialog");
     let shown = egui::Window::new(crate::i18n::tr(title))
-        .id(window_id)
         .title_bar(false)
         .order(if welcoming { egui::Order::Foreground } else { egui::Order::Middle })
         .collapsible(false)
-        .resizable(false)
         .frame(frame)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(440.0)
+        .held(kind(&dlg), window_id, 440.0)
+        .page(title)
+        .size_of(title)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr(title), None);
@@ -414,11 +428,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     ui.label(dim("A catalog is a folder: its photos' records, settings and history. The photos themselves stay where they are."));
                     text_row(ui, "Name", name, "field:catalogName");
                     folder_row(app, ui, "Location", parent, "field:catalogParent", "button:catalogParent");
-                    if buttons(ui, "Create", "button:catalogCreate", &mut close) {
-                        action = Some(("catalog.new".into(), json!({"parent": parent, "name": name})));
-                    }
                 }
-                CatalogDialog::Settings { settings } => settings_ui(app, ui, settings, &mut action, &mut close),
+                CatalogDialog::Settings { settings } => settings_ui(app, ui, settings, &mut action),
                 CatalogDialog::ExportCatalog { parent, name, scope, originals, previews } => {
                     let n = app.session.selection.ids.len().max(usize::from(app.session.active().is_some()));
                     ui.horizontal(|ui| {
@@ -433,40 +444,23 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     crate::widgets::register(ui.ctx(), "check:exportCatalogOriginals", r.rect);
                     let r = ui.checkbox(previews, crate::i18n::tr("Include available previews"));
                     crate::widgets::register(ui.ctx(), "check:exportCatalogPreviews", r.rect);
-                    if buttons(ui, "Export Catalog", "button:exportCatalog", &mut close) {
-                        action = Some((
-                            "catalog.export".into(),
-                            json!({"parent": parent, "name": name, "scope": scope, "originals": originals, "previews": previews}),
-                        ));
-                    }
                 }
                 CatalogDialog::ImportCatalog { path, plan, rule } => {
                     ui.label(egui::RichText::new(path.as_str()).color(t.text_label));
                     match plan {
                         Err(e) => {
                             ui.label(egui::RichText::new(e.as_str()).color(egui::Color32::from_rgb(230, 90, 80)));
-                            if buttons(ui, "Close", "button:importCatalogClose", &mut close) {
-                                close = true;
-                            }
                         }
-                        Ok(v) => {
-                            import_preview(ui, v, rule, &t);
-                            if buttons(ui, "Import", "button:importCatalog", &mut close) {
-                                action = Some(("catalog.import".into(), json!({"path": path, "rule": rule})));
-                            }
-                        }
+                        Ok(v) => import_preview(ui, v, rule, &t),
                     }
                 }
-                CatalogDialog::RestoreCatalog(chosen) => crate::restore_ui::body(app, ui, &t, chosen, &mut close, &mut action),
+                CatalogDialog::RestoreCatalog(chosen) => crate::restore_ui::body(app, ui, &t, chosen),
                 CatalogDialog::Refine { picks, unflagged } => {
                     ui.label(crate::i18n::tr("Refine Photos unflags the picked photos in view and rejects the unflagged ones. Rejected photos stay as they are."));
                     ui.label(egui::RichText::new(crate::i18n::tr_format!("Picks to unflag: {n}", n = picks)).strong());
                     ui.label(egui::RichText::new(crate::i18n::tr_format!("Unflagged photos to reject: {n}", n = unflagged)).strong());
-                    if buttons(ui, "Refine", "button:refineConfirm", &mut close) {
-                        action = Some(("library.refine".into(), json!({"confirmed": true})));
-                    }
                 }
-                CatalogDialog::XmpConflict { command, ids, affected } => {
+                CatalogDialog::XmpConflict { command, affected, .. } => {
                     let read = command == "photo.readMetadataFromFile";
                     ui.label(crate::i18n::tr(if read {
                             "Photos changed in the catalog since their metadata file was last read or written: reading replaces those changes with what the file says."
@@ -474,12 +468,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             "Photos whose metadata file another program changed: saving replaces those changes with the catalog's."
                         }));
                     ui.label(egui::RichText::new(format!("{}: {affected}", crate::i18n::tr("Photos affected"))).strong());
-                    if buttons(ui, if read { "Read" } else { "Overwrite" }, "button:xmpConflictConfirm", &mut close) {
-                        action = Some((command.clone(), json!({"ids": ids, "confirmed": true})));
-                    }
                 }
             });
-            layout.footer(ui, |_| {});
+            layout.footer(ui, |ui| foot(app, ui, &mut dlg, &mut close, &mut action));
         });
     crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|w| w.response.rect));
 
@@ -530,6 +521,51 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
+/// The keys at the foot of a catalog dialog, and what they do.
+fn foot(app: &mut LccApp, ui: &mut egui::Ui, dialog: &mut CatalogDialog, close: &mut bool, action: &mut Option<(String, Value)>) {
+    match dialog {
+        CatalogDialog::Welcome { updates, .. } => {
+            ui.add_enabled_ui(!picking_catalog(app), |ui| welcome_foot(app, ui, *updates, action));
+        }
+        CatalogDialog::NewCatalog { parent, name } => {
+            if buttons(ui, "Create", "button:catalogCreate", close) {
+                *action = Some(("catalog.new".into(), json!({"parent": parent, "name": name})));
+            }
+        }
+        CatalogDialog::Settings { settings } => {
+            if buttons(ui, "OK", "button:catalogSettingsOk", close) {
+                *action = Some(settings_chosen(settings));
+            }
+        }
+        CatalogDialog::ExportCatalog { parent, name, scope, originals, previews } => {
+            if buttons(ui, "Export Catalog", "button:exportCatalog", close) {
+                *action = Some((
+                    "catalog.export".into(),
+                    json!({"parent": parent, "name": name, "scope": scope, "originals": originals, "previews": previews}),
+                ));
+            }
+        }
+        CatalogDialog::ImportCatalog { plan: Err(_), .. } => *close |= buttons(ui, "Close", "button:importCatalogClose", close),
+        CatalogDialog::ImportCatalog { path, plan: Ok(_), rule } => {
+            if buttons(ui, "Import", "button:importCatalog", close) {
+                *action = Some(("catalog.import".into(), json!({"path": path, "rule": rule})));
+            }
+        }
+        CatalogDialog::RestoreCatalog(chosen) => crate::restore_ui::foot(ui, chosen, close, action),
+        CatalogDialog::Refine { .. } => {
+            if buttons(ui, "Refine", "button:refineConfirm", close) {
+                *action = Some(("library.refine".into(), json!({"confirmed": true})));
+            }
+        }
+        CatalogDialog::XmpConflict { command, ids, .. } => {
+            let read = command == "photo.readMetadataFromFile";
+            if buttons(ui, if read { "Read" } else { "Overwrite" }, "button:xmpConflictConfirm", close) {
+                *action = Some((command.clone(), json!({"ids": ids, "confirmed": true})));
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn welcome_ui(
     app: &mut LccApp,
@@ -542,7 +578,7 @@ fn welcome_ui(
     foreign: &[String],
     action: &mut Option<(String, Value)>,
 ) {
-    ui.set_width(460.0);
+    ui.set_min_width(ui.available_width().min(460.0));
     let dim = |s: &str| egui::RichText::new(crate::i18n::tr(s)).color(t.text_dim);
     ui.label(dim(
         "{app} keeps the records of your photos, their edits and history in a catalog. Create one to start, or open one you already have. Your photos stay where they are.",
@@ -556,11 +592,13 @@ fn welcome_ui(
     ui.label(egui::RichText::new(crate::i18n::tr("Create a new catalog")).strong());
     ui.horizontal(|ui| {
         ui.add_sized([80.0, 20.0], egui::Label::new(crate::i18n::tr("Name")));
-        crate::text_field::TextField::singleline("field:welcomeName", name).width(360.0).show(ui);
+        let width = field_width(ui, 360.0, 0.0);
+        crate::text_field::at_width(ui, width, |ui| crate::text_field::TextField::singleline("field:welcomeName", name).width(width).show(ui));
     });
     ui.horizontal(|ui| {
         ui.add_sized([80.0, 20.0], egui::Label::new(crate::i18n::tr("Location")));
-        crate::text_field::TextField::singleline("field:welcomeParent", parent).width(280.0).show(ui);
+        let width = field_width(ui, 280.0, crate::dialog_frame::key_width(ui, "Choose…"));
+        crate::text_field::at_width(ui, width, |ui| crate::text_field::TextField::singleline("field:welcomeParent", parent).width(width).show(ui));
         let r = ui.add_enabled(app.services.pick_folder.is_some(), egui::Button::new(crate::i18n::tr("Choose…")));
         crate::widgets::register(ui.ctx(), "button:welcomeParent", r.rect);
         if r.clicked() {
@@ -598,12 +636,16 @@ fn welcome_ui(
             ui.label(egui::RichText::new(f.as_str()).color(t.text_label));
         }
     }
+}
+
+/// Opening a catalog there is already, and leaving.
+fn welcome_foot(app: &mut LccApp, ui: &mut egui::Ui, updates: bool, action: &mut Option<(String, Value)>) {
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         let r = ui.add_enabled(app.services.pick_folder.is_some(), egui::Button::new(crate::i18n::tr("Open Catalog…")));
         crate::widgets::register(ui.ctx(), "button:welcomeOpen", r.rect);
         if r.clicked() {
-            *action = Some(("catalog.open".into(), json!({"checkAtStartup": *updates})));
+            *action = Some(("catalog.open".into(), json!({"checkAtStartup": updates})));
         }
         let r = ui.button(crate::i18n::tr("Quit"));
         crate::widgets::register(ui.ctx(), "button:welcomeQuit", r.rect);
@@ -628,10 +670,23 @@ fn done_message(cmd: &str, v: &Value) -> Option<String> {
     })
 }
 
+/// The width of a text field that shares its row with `beside` points of keys: `usual`, or what a window the user made
+/// narrower or wider leaves.
+fn field_width(ui: &egui::Ui, usual: f32, beside: f32) -> f32 {
+    // (the field's own margin)
+    let room = ui.available_width() - beside - 8.0;
+    if crate::dialog_frame::fills(ui.ctx(), egui::Id::new("catalog-dialog")) { room.max(60.0) } else { usual }
+}
+
+fn field(ui: &mut egui::Ui, value: &mut String, width: f32) -> egui::Response {
+    crate::text_field::at_width(ui, width, |ui| ui.add(egui::TextEdit::singleline(value).desired_width(width)))
+}
+
 fn text_row(ui: &mut egui::Ui, label: &str, value: &mut String, widget: &str) {
     ui.horizontal(|ui| {
         ui.add_sized([80.0, 20.0], egui::Label::new(crate::i18n::tr(label)));
-        let r = ui.add(egui::TextEdit::singleline(value).desired_width(300.0));
+        let width = field_width(ui, 300.0, 0.0);
+        let r = field(ui, value, width);
         crate::widgets::register(ui.ctx(), widget, r.rect);
     });
 }
@@ -639,7 +694,8 @@ fn text_row(ui: &mut egui::Ui, label: &str, value: &mut String, widget: &str) {
 fn folder_row(app: &mut LccApp, ui: &mut egui::Ui, label: &str, value: &mut String, widget: &str, button: &str) {
     ui.horizontal(|ui| {
         ui.add_sized([80.0, 20.0], egui::Label::new(crate::i18n::tr(label)));
-        let r = ui.add(egui::TextEdit::singleline(value).desired_width(230.0));
+        let width = field_width(ui, 230.0, crate::dialog_frame::key_width(ui, "Choose…"));
+        let r = field(ui, value, width);
         crate::widgets::register(ui.ctx(), widget, r.rect);
         let r = ui.button(crate::i18n::tr("Choose…"));
         crate::widgets::register(ui.ctx(), button, r.rect);
@@ -744,7 +800,7 @@ fn backup_choices(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value) {
     }
 }
 
-fn settings_ui(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value, action: &mut Option<(String, Value)>, close: &mut bool) {
+fn settings_ui(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value, action: &mut Option<(String, Value)>) {
     ui.label(egui::RichText::new(crate::i18n::tr("Backup")).strong());
     combo(ui, "catalogBackup", "Back up catalog", &mut s["backup"], SCHEDULES);
     // nothing is backed up with Never: what a backup is made of can't matter (the values are kept)
@@ -767,7 +823,7 @@ fn settings_ui(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value, action: &mut 
         let when = when.get(..19).unwrap_or(&when).replace('T', " ");
         ui.label(egui::RichText::new(format!("{} {}", crate::i18n::tr("Last backup:"), when)).weak());
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let restore = (!s["lastRestore"].is_null()).then_some(("catalog.restoreUndo", "Undo Last Restore"));
         for (cmd, label) in [("catalog.backup", "Back Up Now"), ("catalog.checkIntegrity", "Test Integrity"), ("catalog.optimize", "Optimise")]
             .into_iter()
@@ -796,20 +852,22 @@ fn settings_ui(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value, action: &mut 
     });
     combo(ui, "catalogDiscard", "Discard 1:1 previews", s.field_mut("previews").field_mut("discardFull"), DISCARD);
     combo(ui, "catalogAtImport", "Build at import", s.field_mut("previews").field_mut("atImport"), AT_IMPORT);
-    if buttons(ui, "OK", "button:catalogSettingsOk", close) {
-        if s["backupDir"] == s["defaultBackupDir"] {
-            s["backupDir"] = json!("");
-        }
-        let p = &s["previews"];
-        *action = Some((
-            "catalog.settings".into(),
-            json!({
-                "backup": s["backup"], "backupDir": s["backupDir"], "testIntegrity": s["testIntegrity"], "optimize": s["optimize"],
-                "rawJpegCompanions": s["rawJpegCompanions"], "backupGenfill": s["backupGenfill"],
-                "previews": {"standardEdge": p["standardEdge"], "discardFull": p["discardFull"], "atImport": p["atImport"]},
-            }),
-        ));
+}
+
+/// The command that keeps what Catalog Settings says.
+fn settings_chosen(s: &mut Value) -> (String, Value) {
+    if s["backupDir"] == s["defaultBackupDir"] {
+        s["backupDir"] = json!("");
     }
+    let p = &s["previews"];
+    (
+        "catalog.settings".into(),
+        json!({
+            "backup": s["backup"], "backupDir": s["backupDir"], "testIntegrity": s["testIntegrity"], "optimize": s["optimize"],
+            "rawJpegCompanions": s["rawJpegCompanions"], "backupGenfill": s["backupGenfill"],
+            "previews": {"standardEdge": p["standardEdge"], "discardFull": p["discardFull"], "atImport": p["atImport"]},
+        }),
+    )
 }
 
 fn import_preview(ui: &mut egui::Ui, v: &Value, rule: &mut String, t: &crate::theme::Tokens) {
@@ -846,7 +904,7 @@ fn import_preview(ui: &mut egui::Ui, v: &Value, rule: &mut String, t: &crate::th
         }
     });
     if let Some(changed) = v["changed"].as_array().filter(|c| !c.is_empty()) {
-        egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(120.0).min_scrolled_height(120.0).show(ui, |ui| {
             for c in changed.iter().take(200) {
                 let what = match (c["settingsDiffer"] == true, c["metadataDiffer"] == true) {
                     (true, true) => "settings, metadata",

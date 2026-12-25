@@ -578,6 +578,16 @@ impl View {
 }
 
 const VIEW_SIZE: egui::Vec2 = egui::vec2(640.0, 430.0);
+/// The column of choices beside the picture.
+const SIDE_W: f32 = 260.0;
+
+/// The picture's size: narrower than [`VIEW_SIZE`] where the screen has no room for it beside the choices.
+fn view_size(ctx: &egui::Context) -> egui::Vec2 {
+    // (the window's margins, and the space between the columns)
+    const AROUND: f32 = 36.0 + 12.0 + 24.0;
+    let room = crate::dialog_window::largest(ctx).x - SIDE_W - AROUND;
+    egui::vec2(VIEW_SIZE.x.min(room).max(200.0), VIEW_SIZE.y)
+}
 
 pub fn zoom(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let Some(Dialog::ChartProfile { opts }) = &app.ui.dialog else { return Err("the camera profile dialog isn't open".into()) };
@@ -590,7 +600,8 @@ pub fn zoom(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         .and_then(|s| s.texture.as_ref())
         .map(|t| t.size())
         .ok_or("the chart photo isn't read yet")?;
-    let area = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEW_SIZE);
+    let view = app.tasks.repaint.as_ref().map_or(VIEW_SIZE, view_size);
+    let area = egui::Rect::from_min_size(egui::Pos2::ZERO, view);
     let ppp = app.tasks.repaint.as_ref().map_or(1.0, |c| c.pixels_per_point());
     let view = app.chart_profile.views.get_mut(slot).ok_or("no such chart slot")?;
     match p.get("mode").and_then(Value::as_str).unwrap_or("fit") {
@@ -605,7 +616,7 @@ pub fn zoom(app: &mut LccApp, p: &Value) -> Result<Value, String> {
 
 fn picture(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) {
     let t = crate::theme::Tokens::get(ui.ctx());
-    let (area, response) = ui.allocate_exact_size(VIEW_SIZE, egui::Sense::click_and_drag());
+    let (area, response) = ui.allocate_exact_size(view_size(ui.ctx()), egui::Sense::click_and_drag());
     let painter = ui.painter_at(area);
     painter.rect_filled(area, 4.0, t.canvas);
     crate::widgets::register(ui.ctx(), "chartProfile.picture", area);
@@ -874,8 +885,9 @@ pub fn pick_second(app: &mut LccApp, p: &Value) -> Result<Value, String> {
 fn picker(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) {
     let t = crate::theme::Tokens::get(ui.ctx());
 
-    ui.set_min_width(VIEW_SIZE.x);
-    ui.set_max_width(VIEW_SIZE.x);
+    let width = view_size(ui.ctx()).x;
+    ui.set_min_width(width);
+    ui.set_max_width(width);
     let Some(state) = app.chart_profile.picker.as_mut() else { return };
     let (mut all, mut search) = (state.all_cameras, std::mem::take(&mut state.search));
     ui.horizontal(|ui| {
@@ -919,7 +931,7 @@ fn picker(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) {
         ui.label(egui::RichText::new(crate::i18n::tr("Looking for color charts…")).color(t.text_dim));
     }
     let mut chosen = None;
-    egui::ScrollArea::vertical().id_salt("chartProfilePicker").max_height(VIEW_SIZE.y - 60.0).max_width(VIEW_SIZE.x).auto_shrink([true, false]).show(
+    egui::ScrollArea::vertical().id_salt("chartProfilePicker").max_height(VIEW_SIZE.y - 60.0).max_width(width).auto_shrink([true, false]).show(
         ui,
         |ui| {
             if list.is_empty() {
@@ -1045,7 +1057,8 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) 
                 picker(app, ui, opts);
                 return;
             }
-            ui.horizontal(|ui| {
+            ui.set_max_width(view_size(ui.ctx()).x);
+            ui.horizontal_wrapped(|ui| {
                 if has_second {
                     for (i, label) in [(0, "First Chart"), (1, "Second Chart")] {
                         if crate::widgets::text_button(ui, &format!("chartProfileSlot-{i}"), label, opts.slot == i).clicked() {
@@ -1065,7 +1078,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) 
                 }
                 ui.label(egui::RichText::new(caption).color(t.text_dim));
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (id, label, command) in [
                     ("chartProfileFind", "Find Chart", "cameraProfile.find"),
                     ("chartProfileAlign", "Align to Chart", "cameraProfile.align"),
@@ -1085,7 +1098,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) 
                         && let Some(tex) = app.chart_profile.shots.get(slot).and_then(Option::as_ref).and_then(|s| s.texture.as_ref()).map(|t| t.size())
                         && let Some(view) = app.chart_profile.views.get_mut(slot)
                     {
-                        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, VIEW_SIZE);
+                        let area = egui::Rect::from_min_size(egui::Pos2::ZERO, view_size(ui.ctx()));
                         if mode == "fit" {
                             *view = View::default();
                         } else {
@@ -1097,7 +1110,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) 
         });
         ui.add_space(12.0);
         ui.vertical(|ui| {
-            ui.set_width(260.0);
+            ui.set_width(SIDE_W);
             ui.label(egui::RichText::new(crate::i18n::tr("Profile name")).color(t.text_label));
             let before = opts.name.clone();
             crate::text_field::TextField::singleline("chartProfileName", &mut opts.name).label(crate::i18n::tr("Profile name")).width(250.0).show(ui);

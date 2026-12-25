@@ -10,7 +10,7 @@
 //! given (a few of the user's own raws, so their camera's decode counts) or else the demo photos.
 //! It runs in a session of its own: the library is never touched.
 
-use std::time::Instant;
+use web_time::Instant;
 
 use lcc_develop::{DevelopSettings, Mask, MaskComponent, MaskShape};
 use lcc_geom::Point;

@@ -190,6 +190,10 @@ impl Headless {
 }
 
 impl Backend for Headless {
+    fn take_warnings(&mut self) -> Vec<String> {
+        self.session.take_notices().iter().map(lcc_engine::notice::Notice::english).collect()
+    }
+
     fn set_progress(&mut self, hook: Option<ProgressHook>) {
         self.progress = hook;
     }

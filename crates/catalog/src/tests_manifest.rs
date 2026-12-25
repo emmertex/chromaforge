@@ -19,7 +19,7 @@ fn library(tag: &str, photos: u64) -> (Scratch, std::path::PathBuf, Journal, Cat
         let p = photo(&mut c, i);
         let op = Op::AddPhoto { photo: Box::new(p) };
         c.apply(op.clone()).unwrap();
-        j.append(&[op]).unwrap();
+        j.append(&c, &[op]).unwrap();
     }
     (s, dir, j, c)
 }
@@ -210,7 +210,7 @@ fn two_backups_of_one_library_share_a_chain_and_the_high_water_follows_the_count
     let p = photo(&mut c, 99);
     let op = Op::AddPhoto { photo: Box::new(p) };
     c.apply(op.clone()).unwrap();
-    j.append(&[op]).unwrap();
+    j.append(&c, &[op]).unwrap();
     let third = j.backup(&c, &dir.join(BACKUPS_DIR), 0).unwrap();
     let after = lineage::read(&dir).unwrap().unwrap();
     assert_eq!(after.epochs, chain.epochs);

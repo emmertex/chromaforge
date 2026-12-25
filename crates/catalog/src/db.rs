@@ -131,6 +131,8 @@ pub(crate) fn dberr<E: Into<redb::Error> + std::fmt::Display>(e: E) -> CatalogEr
     let msg = format!("{DB_FILE}: {e}");
     let damaged = match e.into() {
         redb::Error::Corrupted(_) => true,
+        // (told by the kind, never by the text)
+        redb::Error::Io(io) if io.kind() == std::io::ErrorKind::StorageFull => return CatalogError::StorageFull(msg),
         redb::Error::Io(io) => io.kind() == std::io::ErrorKind::InvalidData,
         _ => false,
     };
@@ -237,6 +239,7 @@ impl<'a> Stored<'a> {
             index: _,
             smart_previews: _,
             publish_services: _,
+            suspect: _,
         } = c;
         Stored { photos, albums, stacks, previews, remote, vignetting_maps, head: Head::of(c) }
     }
@@ -2281,7 +2284,7 @@ mod tests_store {
         fill(&mut j, &mut c, 12);
         let op = vignetting_op();
         c.apply(op.clone()).unwrap();
-        j.append(&[op]).unwrap();
+        j.append(&c, &[op]).unwrap();
         j.snapshot(&c).unwrap();
         (s, c)
     }

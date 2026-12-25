@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, Vec2, pos2, vec2};
 
 use crate::LccApp;
@@ -200,7 +201,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
 
         let header = Rect::from_min_size(bg.min, vec2(bg.width(), HEADER_H));
 
-        let traffic = if app.integrated_titlebar && !app.window_is_fullscreen { 68.0 } else { 0.0 };
+        let traffic = crate::panels::topbar::window_buttons_width(app);
         let b = Rect::from_min_size(pos2(header.left() + 10.0 + traffic, header.center().y - 18.0), Vec2::splat(36.0));
         let resp = ui.interact(b, ui.id().with("settings-back"), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, crate::i18n::tr("Back")));
@@ -288,14 +289,12 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
     let pad = look.map_or(WINDOW_PAD, |s| s.grid.gutter);
     // (the new look opens wider: two columns of cards)
     let tabs_w = (if left { 0.0 } else { crate::panels::settings::tab_row_width(ctx) }).max(if look.is_some() { DENSE_WINDOW_W } else { 0.0 });
-    let mut size = crate::panels::settings::window_size(screen.shrink(pad), app.ui.settings.settings_size, tabs_w);
-    if look.is_some() {
-        // (the shell's own gutter around the body takes room from the window)
-        let more = Vec2::new(2.0 * pad, 2.0 * pad + look.map_or(0.0, |s| s.grid.header_h));
-        size.default += more;
-        size.min += more;
-        size.max += more;
-    }
+    // (kept as the size inside the frame and the header bar, which differ between the layouts)
+    let more = Vec2::new(2.0 * pad, 2.0 * pad + look.map_or(0.0, |s| s.grid.header_h));
+    let opens = crate::panels::settings::opens_at(tabs_w) + more;
+    let min = Vec2::from(crate::panels::settings::MIN_SIZE) + more;
+    let saved = crate::panels::settings::chosen_size(app.ui.settings.settings_size).map(|s| (Vec2::from(s) + more).into());
+    let mut kept: Option<[f32; 2]> = saved;
     let frame = match look {
         Some(s) => crate::look::rows::window_frame(s),
         None => egui::Frame::window(&ctx.global_style())
@@ -304,22 +303,13 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
             .stroke(Stroke::new(1.0, Color32::from_white_alpha(26)))
             .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 32, spread: 0, color: Color32::from_black_alpha(110) }),
     };
-    // near the top; a window as tall as the screen allows sits in the middle of it instead, so its
-    // bottom (and Close) stays on screen
-    let room = (screen.height() - size.default.y - 2.0 * pad) / 2.0;
-    let top = (screen.height() * 0.08).clamp(crate::dialog_frame::SCREEN_MARGIN, 96.0).min(room.max(0.0));
-    let shown = egui::Window::new(crate::i18n::tr("Settings"))
-        .id(Id::new(LAYER))
+    egui::Window::new(crate::i18n::tr("Settings"))
         .title_bar(false)
         .collapsible(false)
-        .resizable(true)
         .frame(frame)
-        .default_size(size.default)
-        .min_size(size.min)
-        .max_size(size.max)
-        .pivot(Align2::CENTER_TOP)
-        .default_pos(pos2(screen.center().x, screen.top() + top))
-        .constrain(true)
+        .held(crate::dialog_window::Kind::Form, Id::new(LAYER), opens.x)
+        .sized(opens, min)
+        .kept(&mut kept)
         .show(ctx, |ui| {
             if let Some(s) = look {
                 // the shared shell: the header bar with the title and a close key, then the body inside one gutter
@@ -358,8 +348,7 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
             ui.spacing_mut().item_spacing.y = 8.0;
 
             ui.vertical_centered(|ui| {
-                let h = ui.label(egui::RichText::new(crate::i18n::tr("Settings")).font(t.semibold(16.0)).color(t.text));
-                register(ui.ctx(), "dialog:title", h.rect);
+                crate::dialog_frame::title_label(ui, egui::RichText::new(crate::i18n::tr("Settings")).font(t.semibold(16.0)).color(t.text));
             });
 
             let footer = 2.0 * ui.spacing().item_spacing.y + ui.spacing().interact_size.y + 6.0;
@@ -374,12 +363,8 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
                 }
             });
         });
-    if let Some(w) = &shown {
-        crate::panels::settings::remember_size(
-            app,
-            w.response.rect.size() - Vec2::splat(2.0 * pad) - Vec2::new(0.0, look.map_or(0.0, |s| s.grid.header_h)),
-            size.default - if let Some(s) = look { Vec2::new(2.0 * pad, 2.0 * pad + s.grid.header_h) } else { Vec2::ZERO },
-        );
+    if let Some(size) = kept.filter(|_| kept != saved) {
+        app.ui.settings.settings_size = Some((Vec2::from(size) - more).round().into());
     }
     let layer = egui::LayerId::new(egui::Order::Middle, Id::new(LAYER));
     ctx.move_to_top(layer);
@@ -501,7 +486,15 @@ fn rail_ui(app: &mut LccApp, ui: &mut egui::Ui, rail: Rect, open: &str, wide: bo
             paint(p, Rect::from_center_size(icon_at, Vec2::splat(icon)), s.icon, c);
             if wide {
                 let x = r.left() + icon_x + icon / 2.0 + 10.0;
-                p.text(pos2(x, r.center().y), Align2::LEFT_CENTER, name, t.font(text), if on { t.text } else { t.text_label });
+                let ink = if on { t.text } else { t.text_label };
+                let mut job = egui::text::LayoutJob::simple_singleline(name.to_string(), t.font(text), ink);
+                job.wrap = egui::text::TextWrapping::truncate_at_width((r.right() - x - 6.0).max(0.0));
+                let galley = p.layout_job(job);
+                let whole = !galley.elided;
+                p.galley(pos2(x, r.center().y - galley.size().y / 2.0), galley, ink);
+                if !whole {
+                    resp.clone().on_hover_text(name);
+                }
             }
             if resp.clicked() {
                 picked = Some(s.key);
