@@ -176,3 +176,180 @@ fn a_detached_mask_list_floats_and_leaves_feather_in_the_panel() {
     assert_ne!(r["ok"], true, "{r}");
     assert!(!h.app.ui.settings.masks_detached);
 }
+
+const ROW: [&str; 7] = ["toolsEdit", "crop", "remove", "redeye", "masking", "profileBrowser", "toolsReset"];
+
+fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_json::Value {
+    let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
+    h.settle(SETTLE);
+    r
+}
+
+fn in_layout(compact: bool) -> Headless {
+    let mut h = develop();
+    let r = exec(&mut h, "view.compactLayout", json!({"on": compact}));
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert_eq!(h.app.compact(), compact, "the layout under test");
+    h
+}
+
+#[test]
+fn both_layouts_show_the_same_seven_buttons() {
+    for compact in [false, true] {
+        let h = in_layout(compact);
+        for id in ROW {
+            assert!(rect(&h, &format!("icon:{id}")).is_some(), "compact {compact}: {id} is in the row");
+        }
+    }
+}
+
+#[test]
+fn every_button_but_edit_hides_in_both_layouts() {
+    let keys = [
+        ("crop", "crop"),
+        ("remove", "remove"),
+        ("redEye", "redeye"),
+        ("masking", "masking"),
+        ("profiles", "profileBrowser"),
+        ("reset", "toolsReset"),
+    ];
+    for compact in [false, true] {
+        let mut h = in_layout(compact);
+        for (key, id) in keys {
+            let r = exec(&mut h, "panel.show", json!({"panel": key, "visible": false}));
+            assert_eq!(r["ok"], true, "{r}");
+            assert!(rect(&h, &format!("icon:{id}")).is_none(), "compact {compact}: {id} is hidden");
+            assert_eq!(h.app.ui.right, RightPanel::Edit, "compact {compact}: hiding {id} keeps the panel");
+        }
+        assert!(rect(&h, "icon:toolsEdit").is_some(), "compact {compact}: Edit stays");
+    }
+}
+
+#[test]
+fn edit_cannot_be_hidden() {
+    for compact in [false, true] {
+        let mut h = in_layout(compact);
+        for params in [json!({"panel": "edit", "visible": false}), json!({"panel": "edit"})] {
+            let r = exec(&mut h, "panel.show", params.clone());
+            assert_eq!(r["ok"], false, "compact {compact}: {params}: {r}");
+            assert_eq!(h.app.ui.right, RightPanel::Edit);
+            assert!(rect(&h, "icon:toolsEdit").is_some(), "compact {compact}: Edit stays");
+        }
+    }
+}
+
+#[test]
+fn hiding_the_tool_in_use_goes_back_to_the_edit_panels() {
+    let tools = [
+        ("crop", "panel.crop"),
+        ("remove", "panel.remove"),
+        ("redEye", "panel.redeye"),
+        ("masking", "panel.masking"),
+        ("profiles", "panel.profiles"),
+    ];
+    for compact in [false, true] {
+        let mut h = in_layout(compact);
+        for (key, command) in tools {
+            let r = exec(&mut h, command, json!({}));
+            assert_eq!(r["ok"], true, "{command}: {r}");
+            assert!(h.app.ui.right != RightPanel::Edit, "{command} is in use");
+            let r = exec(&mut h, "panel.show", json!({"panel": key, "visible": false}));
+            assert_eq!(r["ok"], true, "{r}");
+            assert_eq!(h.app.ui.right, RightPanel::Edit, "compact {compact}: hiding {key} keeps the panel open");
+            assert!(rect(&h, "section:light").is_some(), "compact {compact}: {key}: the panels are back");
+            exec(&mut h, "panel.edit", json!({}));
+            assert_eq!(h.app.ui.right, RightPanel::None, "compact {compact}: closing Edit does not bring {key} back");
+            exec(&mut h, "panel.edit", json!({}));
+        }
+    }
+}
+
+#[test]
+fn every_button_opens_the_same_menu_in_both_layouts() {
+    for compact in [false, true] {
+        for id in ROW {
+            let mut h = in_layout(compact);
+            let r = h.request("ui.clickWidget", json!({"id": format!("icon:{id}"), "button": "right"}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            h.settle(SETTLE);
+            for key in ["crop", "remove", "redEye", "masking", "profiles", "reset"] {
+                assert!(rect(&h, &format!("menu:toolRow-{key}")).is_some(), "compact {compact}: {id}'s menu lists {key}");
+            }
+            assert!(rect(&h, "menu:toolRow-edit").is_none(), "compact {compact}: {id}'s menu offers no way to hide Edit");
+        }
+    }
+}
+
+#[test]
+fn reset_stays_last_whatever_the_saved_order_says() {
+    for compact in [false, true] {
+        let mut h = in_layout(compact);
+        let r = exec(&mut h, "panel.order", json!({"order": ["reset", "masking", "crop"], "group": "develop.tools"}));
+        assert_eq!(r["ok"], true, "{r}");
+        let x = |id: &str| rect(&h, &format!("icon:{id}")).unwrap_or_else(|| panic!("{id}")).center().x;
+        assert!(x("masking") < x("toolsReset") && x("profileBrowser") < x("toolsReset"), "compact {compact}: Reset is last");
+    }
+}
+
+#[test]
+fn a_tool_hidden_after_edit_covered_it_does_not_come_back() {
+    let mut h = develop();
+    exec(&mut h, "panel.crop", json!({}));
+    exec(&mut h, "panel.edit", json!({}));
+    exec(&mut h, "panel.show", json!({"panel": "crop", "visible": false}));
+    exec(&mut h, "panel.edit", json!({}));
+    assert_eq!(h.app.ui.right, RightPanel::None);
+}
+
+#[test]
+fn closing_a_tool_does_not_bring_back_hidden_profiles() {
+    let mut h = develop();
+    exec(&mut h, "panel.profiles", json!({}));
+    exec(&mut h, "panel.crop", json!({}));
+    exec(&mut h, "panel.show", json!({"panel": "profiles", "visible": false}));
+    exec(&mut h, "panel.crop", json!({}));
+    assert_eq!(h.app.ui.right, RightPanel::Edit);
+}
+
+#[test]
+fn a_tool_in_use_has_its_button_however_it_was_started() {
+    let starts = [("crop", "crop", "R"), ("remove", "remove", "Q"), ("masking", "masking", "M"), ("masking", "masking", "K")];
+    for compact in [false, true] {
+        for (key, id, press) in starts {
+            let mut h = in_layout(compact);
+            exec(&mut h, "panel.show", json!({"panel": key, "visible": false}));
+            let r = h.request("ui.key", json!({"key": press}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            h.settle(SETTLE);
+            assert!(rect(&h, &format!("icon:{id}")).is_some(), "compact {compact}: {press} brings the {key} button back");
+            exec(&mut h, "panel.edit", json!({}));
+            assert!(!h.app.ui.hidden_panels.iter().any(|p| p.key() == key), "compact {compact}: {key} stays shown after {press}");
+        }
+        for (key, id) in [("profiles", "profileBrowser"), ("redEye", "redeye")] {
+            let mut h = in_layout(compact);
+            exec(&mut h, "panel.show", json!({"panel": key, "visible": false}));
+            exec(&mut h, if key == "profiles" { "panel.profiles" } else { "panel.redeye" }, json!({}));
+            assert!(rect(&h, &format!("icon:{id}")).is_some(), "compact {compact}: the {key} button is back");
+        }
+    }
+}
+
+#[test]
+fn hiding_the_tool_in_use_leaves_a_hidden_column_hidden() {
+    for how in ["edge", "fold"] {
+        let mut h = develop();
+        exec(&mut h, "panel.crop", json!({}));
+        if how == "edge" {
+            exec(&mut h, "panel.sides", json!({"show": false}));
+        } else {
+            click(&mut h, "icon:collapseRight");
+        }
+        assert!(rect(&h, "icon:crop").is_none(), "{how}: the column is hidden");
+        let before = (h.app.ui.right_edge, h.app.ui.right_collapsed);
+        let r = exec(&mut h, "panel.show", json!({"panel": "crop", "visible": false}));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!((h.app.ui.right_edge, h.app.ui.right_collapsed), before, "{how}: the column stays as it was");
+        assert_eq!(h.app.ui.right, RightPanel::Edit, "{how}: the tool is put away");
+    }
+}

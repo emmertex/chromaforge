@@ -100,12 +100,13 @@
 //! active area's, a zoom beyond ±25 %, a correction that folds over) leave the photo uncorrected.
 //!
 //! Not supported ([`RawError::Unsupported`], the embedded preview is shown instead): compression 34826, raw formats
-//! 1 and 3, and bit depths other than the ones above (no samples of any of them).
+//! 1 and 3, bit depths other than the ones above (no samples of any of them), a CFA pattern code outside the four
+//! documented values, and formats 5, 6 and 8 without `0x000a` (they exist at more than one depth).
 
 use super::pef::{Bits, Huffman, diff};
 use super::{active_rows, white_from_data};
 use crate::opcodes::OpticalFrame;
-use crate::{BlackLevel, Cfa, ColorData, MAX_SAMPLES, Mode, Opcode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
+use crate::{BlackLevel, Cfa, ColorData, Mode, Opcode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
 use lcc_geom::Orientation;
 use lcc_tiff::{ByteOrder, Ifd, Tiff, Value, tags as t};
 use rayon::prelude::*;
@@ -373,11 +374,8 @@ fn panasonic_kelvin_presets(ifd: &Ifd, order: ByteOrder) -> Option<crate::kelvin
 
 /// The format-8 tile origins (tag `0x0045`): a count, then (x, y) pairs of `u16`.
 fn origins(ifd: &Ifd, order: ByteOrder) -> Result<Vec<(usize, usize)>> {
-    let a = u16_array(ifd, STRIP_LEFT, order).ok_or_else(|| RawError::Corrupt("RW2 format 8 without tag 0x0045".into()))?;
-    let n = a.first().map_or(0, |&n| n as usize);
-    let at = |i: usize| a.get(i).map(|&v| v as usize);
-    let values: Option<Vec<(usize, usize)>> = (0..n).map(|i| Some((at(1 + 2 * i)?, at(2 + 2 * i)?))).collect();
-    values.filter(|v| !v.is_empty() && v.len() <= MAX_STRIPS).ok_or_else(|| RawError::Corrupt("RW2 format 8: bad list in tag 0x0045".into()))
+    // the list of 32-bit values, each holding x in its low half and y in its high half
+    Ok(list(ifd, STRIP_LEFT, order, true)?.into_iter().map(|v| ((v & 0xffff) as usize, (v >> 16) as usize)).collect())
 }
 
 /// A format-8 `u16` list (count, then the values; `wide`: 32-bit values as low/high pairs).
@@ -559,13 +557,16 @@ fn fill_defects(data: &mut [u16], w: usize, area: Rect) {
     }
 }
 
-fn cfa(code: u16) -> Cfa {
-    Cfa::bayer_static(match code {
-        2 => "GRBG",
-        3 => "GBRG",
-        4 => "BGGR",
-        _ => "RGGB",
-    })
+/// The layout a CFAPattern (`0x0009`) code names; `None` outside its four documented values.
+fn cfa(code: u16) -> Option<Cfa> {
+    let name = match code {
+        1 => Some("RGGB"),
+        2 => Some("GRBG"),
+        3 => Some("GBRG"),
+        4 => Some("BGGR"),
+        _ => None,
+    };
+    name.map(Cfa::bayer_static)
 }
 
 pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
@@ -576,9 +577,38 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     if w == 0 || h == 0 {
         return Err(RawError::Corrupt("RW2 without sensor size".into()));
     }
-    let n = w.checked_mul(h).filter(|n| *n <= MAX_SAMPLES).ok_or(RawError::Limit("image too large"))?;
-    let bits = ifd0.u32(BITS).unwrap_or(12);
+    let n = crate::checked_samples(&[w, h])?;
+    let bits = match ifd0.u32(BITS) {
+        Some(bits) => bits,
+        // these formats exist at more than one depth: taking 12 would unpack another depth with the wrong layout
+        None if matches!(ifd0.u16(RAW_FORMAT), Some(5 | 6 | 8)) => {
+            return Err(RawError::Unsupported("Panasonic raw without BitsPerSample (tag 0x000a): its sample depth is unknown".into()));
+        }
+        None => 12,
+    };
     let encoding = encoding(ifd0, bits)?;
+    let cfa = match ifd0.get(CFA_PATTERN) {
+        // no tag: RGGB is assumed (not verified: whether any real file lacks it)
+        None => Cfa::bayer_static("RGGB"),
+        Some(_) => ifd0
+            .u16(CFA_PATTERN)
+            .and_then(cfa)
+            .ok_or_else(|| RawError::Unsupported(format!("Panasonic raw with CFA pattern code {:?} (tag 0x0009)", ifd0.u64(CFA_PATTERN))))?,
+    };
+    // the recorded black level per colour; a recorded 0 is a value, a missing or negative one is not
+    let recorded = BLACK_RGB.map(|tag| ifd0.f64(tag).map(|v| v as f32).filter(|v| v.is_finite() && *v >= 0.0));
+    let rgb = match recorded {
+        _ if recorded.iter().all(|v| v.unwrap_or(0.0) == 0.0) => [DEFAULT_BLACK; 3],
+        [Some(r), Some(g), Some(b)] => {
+            let offset = match encoding {
+                Encoding::Blocks { kind: Block::Format4 | Block::Format6 { .. }, .. } => CODEC_BLACK_OFFSET,
+                _ => 0.0,
+            };
+            [r, g, b].map(|v| v + offset)
+        }
+        // filling in the others would cast the picture
+        _ => return Err(RawError::Corrupt("RW2 records a black level for only some colours (tags 0x001c to 0x001e)".into())),
+    };
     let src = || {
         let off = get(RAW_OFFSET).or_else(|| get(t::STRIP_OFFSETS)).ok_or_else(|| RawError::Corrupt("RW2 without raw data offset".into()))?;
         bytes.get(off..).ok_or_else(|| RawError::Corrupt("RW2 raw data outside file".into()))
@@ -634,13 +664,6 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
         fill_defects(&mut data, w, active);
     }
 
-    let cfa = cfa(ifd0.u16(CFA_PATTERN).unwrap_or(1));
-    let tags = BLACK_RGB.map(|tag| ifd0.f64(tag).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0) as f32);
-    let offset = match encoding {
-        Encoding::Blocks { kind: Block::Format4 | Block::Format6 { .. }, .. } => CODEC_BLACK_OFFSET,
-        _ => 0.0,
-    };
-    let rgb = if tags.iter().all(|&v| v == 0.0) { [DEFAULT_BLACK; 3] } else { tags.map(|v| v + offset) };
     // per CFA position, anchored at the active area
     let values = cfa.shifted(active.x, active.y).pattern.iter().map(|&c| rgb[c as usize]).collect();
     let black = BlackLevel { repeat_rows: 2, repeat_cols: 2, values, ..Default::default() };
@@ -1313,6 +1336,148 @@ mod tests {
         )
         .unwrap();
         assert_eq!((top, bottom), ([1, 3], [2, 4]), "top-left, bottom-left, top-right, bottom-right");
+    }
+
+    /// Strips whose areas add up to the image but cover some samples twice and others not at all.
+    #[test]
+    fn format8_refuses_overlapping_strips() {
+        let (w, h) = (64usize, 30usize);
+        let px = image(w, h, 520, 16000);
+        let refused = |file: Vec<u8>, what: &str| {
+            for got in [crate::probe_info(&file).map(|_| ()), crate::decode(&file).map(|_| ())] {
+                assert!(matches!(&got, Err(RawError::Corrupt(m)) if m.contains("strips cover")), "{what}: {got:?}");
+            }
+        };
+        // two 32-wide strips (x, y) side by side: the second moved left by one column, or onto the first
+        for left in [31u16, 0] {
+            let file = format8_file(w, h, &px, &[32, 32], &TABLE14, &|t| replace(t, STRIP_LEFT, undefined(&[2, 0, 0, left, 0])));
+            refused(file, "side by side");
+        }
+        // two tile rows: the second moved up by one row
+        let file = format8_tiled_file(w, &px, &[64], &[15, 15], &TABLE14, &|t| replace(t, STRIP_LEFT, undefined(&[2, 0, 0, 0, 14])));
+        refused(file, "tiles");
+    }
+
+    #[test]
+    fn format8_origin_list_holds_one_to_64_tiles() {
+        let origins_of = |n: u16| {
+            let values: Vec<u16> = std::iter::once(n).chain((0..n).flat_map(|i| [i, 2 * i])).collect();
+            let ifd = IfdBuilder::new().with(STRIP_LEFT, undefined(&values));
+            let file = TiffWriter::new(ByteOrder::Little, false).write(&[ifd]).unwrap();
+            origins(&Tiff::parse(&file).unwrap().ifds[0], ByteOrder::Little)
+        };
+        assert_eq!(origins_of(1).unwrap(), [(0, 0)]);
+        assert_eq!(origins_of(64).unwrap().last(), Some(&(63, 126)));
+        assert!(origins_of(0).is_err());
+        assert!(origins_of(65).is_err());
+    }
+
+    /// A packed 12-bit (format 5) file with `edit` applied to the usual tags; samples all `value`.
+    fn edited(value: u16, edit: &dyn Fn(&mut Vec<(u16, Value)>)) -> Vec<u8> {
+        let (w, h) = (90usize, 60usize);
+        let mut tags = vec![short(CFA_PATTERN, 1), short(BITS, 12), short(RAW_FORMAT, 5)];
+        tags.extend(BLACK_RGB.map(|tag| short(tag, 128)));
+        edit(&mut tags);
+        file(w as u16, h as u16, &tags, &rotate(pack(&vec![value; w * h], 12)), &|off| vec![(RAW_OFFSET, Value::Long(vec![off]))])
+    }
+
+    fn both(file: &[u8]) -> [Result<()>; 2] {
+        [crate::probe_info(file).map(|_| ()), crate::decode(file).map(|_| ())]
+    }
+
+    fn without(tags: &mut Vec<(u16, Value)>, tag: u16) {
+        tags.retain(|(t, _)| *t != tag);
+    }
+
+    #[test]
+    fn cfa_pattern_codes_name_the_four_layouts() {
+        for (code, name) in [(1u16, "RGGB"), (2, "GRBG"), (3, "GBRG"), (4, "BGGR")] {
+            let r = crate::decode(&edited(1000, &|t| replace(t, CFA_PATTERN, Value::Short(vec![code])))).unwrap();
+            assert_eq!(r.cfa.unwrap().name(), name, "code {code}");
+        }
+        // no tag: the assumed layout
+        assert_eq!(crate::decode(&edited(1000, &|t| without(t, CFA_PATTERN))).unwrap().cfa.unwrap().name(), "RGGB");
+        for code in [Value::Short(vec![0]), Value::Short(vec![5]), Value::Short(vec![u16::MAX]), Value::Ascii("1".into())] {
+            for got in both(&edited(1000, &|t| replace(t, CFA_PATTERN, code.clone()))) {
+                assert!(matches!(&got, Err(RawError::Unsupported(m)) if m.contains("CFA pattern code")), "{code:?}: {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn formats_with_more_than_one_depth_need_bits_per_sample() {
+        for format in [5u16, 6, 8] {
+            let file = edited(1000, &|t| {
+                replace(t, RAW_FORMAT, Value::Short(vec![format]));
+                without(t, BITS);
+            });
+            for got in both(&file) {
+                assert!(matches!(&got, Err(RawError::Unsupported(m)) if m.contains("BitsPerSample")), "format {format}: {got:?}");
+            }
+        }
+        // format 4 is 12-bit only, so the tag adds nothing
+        let file = edited(1000, &|t| {
+            replace(t, RAW_FORMAT, Value::Short(vec![4]));
+            without(t, BITS);
+        });
+        assert_eq!(crate::decode(&file).unwrap().bits, 12);
+    }
+
+    #[test]
+    fn a_partial_set_of_black_levels_is_refused() {
+        let black = |levels: [Option<u16>; 3]| {
+            edited(1000, &|t| {
+                for (tag, v) in BLACK_RGB.into_iter().zip(levels) {
+                    without(t, tag);
+                    t.extend(v.map(|v| short(tag, v)));
+                }
+            })
+        };
+        let (on, off) = (Some(128), None);
+        for levels in [[off, on, on], [on, off, on], [on, on, off], [on, off, off]] {
+            for got in both(&black(levels)) {
+                assert!(matches!(&got, Err(RawError::Corrupt(m)) if m.contains("only some colours")), "{levels:?}: {got:?}");
+            }
+        }
+        let negative = edited(1000, &|t| replace(t, BLACK_RGB[1], Value::SShort(vec![-1])));
+        assert!(matches!(crate::decode(&negative), Err(RawError::Corrupt(_))), "a negative level is not a level");
+        // none recorded, as no tags or as zeros: the default
+        for levels in [[off; 3], [Some(0); 3], [Some(0), off, off]] {
+            assert_eq!(crate::decode(&black(levels)).unwrap().black.values, vec![DEFAULT_BLACK; 4], "{levels:?}");
+        }
+        // a recorded 0 beside others is a value
+        let r = crate::decode(&black([Some(0), on, on])).unwrap();
+        assert_eq!(r.black.values.iter().filter(|&&v| v == 0.0).count(), 1);
+    }
+
+    #[test]
+    fn a_white_level_not_above_black_falls_back_to_the_full_range() {
+        // every sample 3000: the plateau's lower edge is 3000 - 3000 / 256 = 2989
+        for (black, white) in [(2988u16, 2989.0f32), (2989, 4095.0), (4000, 4095.0)] {
+            let file = edited(3000, &|t| {
+                for tag in BLACK_RGB {
+                    replace(t, tag, Value::Short(vec![black]));
+                }
+            });
+            assert_eq!(crate::decode(&file).unwrap().white, vec![white], "black {black}");
+        }
+    }
+
+    /// The in-camera crop is used up to the active area's far edges, not past them.
+    #[test]
+    fn a_crop_past_the_active_area_is_ignored() {
+        // the active area of `file` is (4, 2) to (90, 60)
+        let crop = |bottom: u16, right: u16| {
+            let file = edited(1000, &|t| {
+                t.extend(CROP.into_iter().zip([12, 10, bottom, right]).map(|(tag, v)| short(tag, v)));
+            });
+            crate::decode(&file).map(|r| (r.crop, r.metadata.width, r.metadata.height)).unwrap()
+        };
+        assert_eq!(crop(60, 90), (Rect::new(6, 10, 80, 48), Some(80), Some(48)), "up to the edges");
+        let whole = (Rect::new(0, 0, 86, 58), Some(86), Some(58));
+        assert_eq!(crop(60, 91), whole, "one column past");
+        assert_eq!(crop(61, 90), whole, "one row past");
+        assert_eq!(crop(u16::MAX, u16::MAX), whole);
     }
 
     fn replace(tags: &mut Vec<(u16, Value)>, tag: u16, v: Value) {

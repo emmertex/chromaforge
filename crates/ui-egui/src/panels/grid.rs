@@ -121,6 +121,9 @@ type StackIndex = HashMap<PhotoId, (StackId, usize)>;
 /// (`None`: no headers) and the grouping.
 type RunsKey = (u64, Option<SortKey>, GroupBy);
 
+/// The runs, the width, thumbnail size and footer (as bits), square, and the held photo of [`layout_held`].
+pub(crate) type LayoutKey = (RunsKey, u32, u32, u32, bool, Option<(usize, u32, u32)>);
+
 /// The most photos an edit may touch for the grid to read only those again (each costs a lookup
 /// and a date parse; past this, reading the whole list is as quick).
 const MAX_FOLLOWED: usize = 4096;
@@ -132,8 +135,8 @@ const MAX_FOLLOWED: usize = 4096;
 #[derive(Default)]
 pub struct GridCache {
     runs: Option<(RunsKey, Arc<Vec<DateRun>>)>,
-    /// Layout by (runs key, width, thumbnail size, square).
-    layout: Option<((RunsKey, u32, u32, u32, bool), Arc<GridLayout>)>,
+    /// Layout by (runs key, width, thumbnail size, square, held photo).
+    pub(crate) layout: Option<(LayoutKey, Arc<GridLayout>)>,
     /// Stack index by generation.
     stacks: Option<(u64, Arc<StackIndex>)>,
     /// How many of the photos are browsed (Local) ones, by generation.
@@ -685,8 +688,10 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     // the desktop's minimum applies off the phone layout (a size from the phone, or a settings file)
     app.ui.thumb_size = app.ui.thumb_size.max(thumb_min(app));
     let pinch = pinch_grid(app, ui, ui.available_rect_before_wrap(), &ids);
-    let target = app.ui.thumb_size.min(thumb_max(app));
     let avail_w = ui.available_width() - 8.0;
+    // Ctrl + wheel, the slider and the keys: the size changes here or has just changed
+    let resized = super::grid_zoom::before_layout(app, ui, ui.available_rect_before_wrap(), &ids, avail_w);
+    let target = app.ui.thumb_size.min(thumb_max(app));
     // (the view puts the most recent year first there, whatever the sort)
     let memories = app.session.source == lcc_engine::LibrarySource::Memories;
     let by = if memories { lcc_catalog::GroupBy::Year } else { resolve_group(app.session.sort.group, target) };
@@ -706,7 +711,10 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     app.caches.grid.step = Some(GridStep { avail_w, footer, runs: runs.clone(), square, cut });
     // the layout only changes with the photos (and their shapes), the grouping, the width and
     // the thumbnail size
-    let lay_key = (runs_key, avail_w.to_bits(), target.to_bits(), footer.to_bits(), square);
+    let held = super::grid_zoom::anchor(app, &ids, avail_w, app.ui.thumb_size, !runs.is_empty());
+    let bits = held.map(|(i, px, fx)| (i, px.to_bits(), fx.to_bits()));
+    let lay_key = (runs_key, avail_w.to_bits(), target.to_bits(), footer.to_bits(), square, bits);
+    let stats = &mut app.caches.grid_stats;
     let lay = match &app.caches.grid.layout {
         Some((k, l)) if *k == lay_key => l.clone(),
         _ => {
@@ -719,7 +727,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
                 app.caches.grid.shapes()
             };
             let spans: Vec<(usize, usize)> = runs.iter().map(|r| (r.start, r.count)).collect();
-            let l = Arc::new(layout_with_footer(shapes, &spans, avail_w, target, square, footer));
+            let l = Arc::new(layout_held(shapes, &spans, avail_w, target, square, footer, held));
             app.caches.grid.layout = Some((lay_key, l.clone()));
             l
         }
@@ -727,6 +735,9 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     let stacks = app.caches.grid.stacks(stats, &app.session.catalog, generation);
     let albums = if app.ui.lib.cell_badges { Some(app.caches.grid.albums(&app.session.catalog, generation)) } else { None };
     let total_h = lay.height + 12.0;
+    let laid =
+        super::grid_zoom::Laid { lay: &lay, ids: &ids, runs: Arc::as_ptr(&runs) as usize, avail_w, area: ui.available_rect_before_wrap(), total_h };
+    let held_to = super::grid_zoom::after_layout(app, ui, resized, laid);
     let active = app.session.selection.active;
     // bring the active photo into view when it changes (keyboard, click, command) or the grid
     // comes back on screen; otherwise the scroll position is the user's
@@ -749,7 +760,8 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     // resized, the thumbnail size or the filter changed): the pixel offset alone would land elsewhere
     let anchor_id = egui::Id::new("grid-anchor");
     let lay_id = (Arc::as_ptr(&lay) as usize, ids.len(), lay.height.to_bits());
-    let last: Option<GridAnchor> = ui.ctx().data(|d| d.get_temp(anchor_id));
+    // (a size change that holds its own photo has this one picked anew)
+    let last: Option<GridAnchor> = ui.ctx().data(|d| d.get_temp(anchor_id)).filter(|_| held_to.is_none());
     // a bar that can be seen and grabbed, its handle always drawn: it says where the view is in the shoot.
     // The Modern layout instead has a finger-sized fast-scroll handle over the edge
     // (`modern_library::scroll_handle`): its thin bar would only be in the way there.
@@ -780,9 +792,10 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     // (a finger's only: a mouse wheel or a trackpad scrolls the area as on Classic)
     let finger_scroll = modern && app.ui.modern.finger_scroll();
     if scroll_to.is_none()
-        && let Some(y) = handle_to.or(pinch_to).or_else(|| last.as_ref().and_then(|a| a.reflow_offset(lay_id, &ids, &lay))).or_else(|| {
-            finger_scroll.then(|| crate::modern_input::scroll_ahead(ui.ctx(), ui.layer_id(), grid_area_id, scroll_rect, total_h)).flatten()
-        })
+        && let Some(y) =
+            held_to.or(handle_to).or(pinch_to).or_else(|| last.as_ref().and_then(|a| a.reflow_offset(lay_id, &ids, &lay))).or_else(|| {
+                finger_scroll.then(|| crate::modern_input::scroll_ahead(ui.ctx(), ui.layer_id(), grid_area_id, scroll_rect, total_h)).flatten()
+            })
     {
         area_ui = area_ui.vertical_scroll_offset(y);
     }
@@ -819,23 +832,29 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         }
         // only the rows on screen and a screen above and below it (their thumbnails are prefetched)
         let prefetch = viewport.expand2(vec2(0.0, viewport.height()));
-        for row in rows_between(&lay.rows, prefetch.top(), prefetch.bottom()) {
-            for i in row.start..row.end {
-                let (Some(&id), Some(&rect)) = (ids.get(i), lay.cells.get(i)) else { continue };
-                visited += 1;
-                if !rect.intersects(prefetch) {
-                    continue;
-                }
-                visible_ids.insert(id);
-                let r = rect.translate(origin.to_vec2());
-                let onscreen = rect.intersects(viewport);
-                cell(app, ui, id, r, square, onscreen, ppp, i);
-                if onscreen {
-                    super::cells::extras(app, ui, id, r, square, i, albums.as_deref());
-                }
-                if let Some((sid, pos)) = stacks.get(&id) {
-                    stack_badge(app, ui, id, *sid, *pos, r, square);
-                }
+        let mut draw: Vec<usize> = rows_between(&lay.rows, prefetch.top(), prefetch.bottom()).iter().flat_map(|r| r.start..r.end).collect();
+        // and those still gliding from elsewhere
+        let (from, to) = (draw.first().copied().unwrap_or(0), draw.last().copied().unwrap_or(0));
+        draw.extend(app.grid_zoom.gliding().into_iter().filter(|i| *i < from || *i > to));
+        for i in draw {
+            let (Some(&id), Some(&place)) = (ids.get(i), lay.cells.get(i)) else { continue };
+            visited += 1;
+            let rect = app.grid_zoom.place(i, place, viewport.top());
+            if !rect.intersects(prefetch) {
+                continue;
+            }
+            visible_ids.insert(id);
+            let r = rect.translate(origin.to_vec2());
+            let onscreen = rect.intersects(viewport);
+            // the thumbnail is asked for at the size the cell ends at
+            app.thumb_scale = place.width() / rect.width().max(1.0);
+            cell(app, ui, id, r, square, onscreen, ppp, i);
+            app.thumb_scale = 1.0;
+            if onscreen {
+                super::cells::extras(app, ui, id, r, square, i, albums.as_deref());
+            }
+            if let Some((sid, pos)) = stacks.get(&id) {
+                stack_badge(app, ui, id, *sid, *pos, r, square);
             }
         }
         // date headers (top to bottom); the current group's header sticks to the top while its
@@ -846,6 +865,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
                 break;
             }
             if let Some(run) = runs.get(g) {
+                let hr = app.grid_zoom.heading(g, *hr, viewport.top());
                 group_header(app, ui, run, &ids, hr.translate(origin.to_vec2()), false);
             }
         }
@@ -1172,6 +1192,99 @@ pub(crate) fn row_geoms(layout: &GridLayout, groups: &[(usize, usize)]) -> Vec<R
 /// labels the Compact layout shows under the thumbnails rather than over them. The pictures keep
 /// their sizes; each cell grows by the footer.
 pub fn layout_with_footer(aspects: &[f32], groups: &[(usize, usize)], avail_w: f32, target: f32, square: bool, footer: f32) -> GridLayout {
+    layout_held(aspects, groups, avail_w, target, square, footer, None)
+}
+
+/// One justified row from `start`: where it ends and how high it is.
+fn row_from(aspects: &[f32], start: usize, end: usize, avail_w: f32, gap: f32, target: f32) -> (usize, f32) {
+    let mut sum = 0.0;
+    let mut j = start;
+    while j < end {
+        sum += aspects.get(j).copied().unwrap_or(1.0).max(0.05);
+        let h = (avail_w - gap * (j - start) as f32) / sum;
+        j += 1;
+        if h <= target {
+            break;
+        }
+    }
+    let row_h = (avail_w - gap * (j - start - 1) as f32) / sum;
+    let h = if j < end || row_h <= target { row_h } else { target };
+    (j, h)
+}
+
+/// The rows of a group, as (start, end, height). With `held` (index, x, fraction) in the group, a row starts so
+/// that the held photo lands near x: rows after it are packed forwards as usual, rows before it backwards from it,
+/// which leaves the uneven row at the start of the group.
+fn group_rows(
+    aspects: &[f32],
+    start: usize,
+    end: usize,
+    avail_w: f32,
+    gap: f32,
+    target: f32,
+    held: Option<(usize, f32, f32)>,
+) -> Vec<(usize, usize, f32)> {
+    let aspect = |k: usize| aspects.get(k).copied().unwrap_or(1.0).max(0.05);
+    let mut break_at = start;
+    if let Some((h, px, fx)) = held.filter(|(h, ..)| (start..end).contains(h)) {
+        let mut best = f32::INFINITY;
+        for s in (start.max(h.saturating_sub(200))..=h).rev() {
+            let (j, height) = row_from(aspects, s, end, avail_w, gap, target);
+            if j <= h {
+                break;
+            }
+            let x = 4.0 + (s..h).map(|k| aspect(k) * height + gap).sum::<f32>();
+            let off = (x + fx * aspect(h) * height - px).abs();
+            if off < best {
+                (best, break_at) = (off, s);
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    let mut i = start;
+    // the usual rows lead up to the break if they happen to end on it
+    while i < break_at {
+        let (j, h) = row_from(aspects, i, end, avail_w, gap, target);
+        rows.push((i, j, h));
+        i = j;
+    }
+    if i != break_at {
+        rows.clear();
+        let mut e = break_at;
+        while e > start {
+            let mut sum = 0.0;
+            let mut s = e;
+            let mut full = false;
+            while s > start && !full {
+                s -= 1;
+                sum += aspect(s);
+                full = (avail_w - gap * (e - s - 1) as f32) / sum <= target;
+            }
+            let row_h = (avail_w - gap * (e - s - 1) as f32) / sum;
+            rows.push((s, e, if full { row_h } else { target }));
+            e = s;
+        }
+        rows.reverse();
+        i = break_at;
+    }
+    while i < end {
+        let (j, h) = row_from(aspects, i, end, avail_w, gap, target);
+        rows.push((i, j, h));
+        i = j;
+    }
+    rows
+}
+
+/// [`layout_with_footer`], holding the photo at `held` (index, layout x, fraction across it) in place sideways.
+pub(crate) fn layout_held(
+    aspects: &[f32],
+    groups: &[(usize, usize)],
+    avail_w: f32,
+    target: f32,
+    square: bool,
+    footer: f32,
+    held: Option<(usize, f32, f32)>,
+) -> GridLayout {
     let footer = if footer.is_finite() { footer.max(0.0) } else { 0.0 };
     let n = aspects.len();
     let whole = [(0, n)];
@@ -1192,36 +1305,34 @@ pub fn layout_with_footer(aspects: &[f32], groups: &[(usize, usize)], avail_w: f
         if square {
             let cols = ((avail_w + gap) / (target + gap)).floor().max(1.0);
             let cw = (avail_w - gap * (cols - 1.0)) / cols;
+            // the held photo keeps its column: the group's first row starts that many cells in
+            let per_row = (cols as usize).max(1);
+            let skip = match held {
+                Some((h, px, _)) if (start..end).contains(&h) => {
+                    let want = ((px - 4.0) / (cw + gap)).floor().clamp(0.0, cols - 1.0) as usize;
+                    (want + per_row - (h - start) % per_row) % per_row
+                }
+                _ => 0,
+            };
             for i in start..end {
-                let k = (i - start) as f32;
+                let k = (i - start + skip) as f32;
                 let (c, r) = (k % cols, (k / cols).floor());
                 if let Some(cell) = out.cells.get_mut(i) {
                     *cell = Rect::from_min_size(pos2(4.0 + c * (cw + gap), y + r * (cw + footer + gap)), vec2(cw, cw + footer));
                 }
             }
-            let per_row = (cols as usize).max(1);
-            for (r, row_start) in (start..end).step_by(per_row).enumerate() {
+            let (mut row_start, mut r) = (start, 0);
+            while row_start < end {
+                let row_end = (row_start + if r == 0 { per_row - skip } else { per_row }).min(end);
                 let top = y + r as f32 * (cw + footer + gap);
-                out.rows.push(GridRow { top, bottom: top + cw + footer, start: row_start, end: (row_start + per_row).min(end) });
+                out.rows.push(GridRow { top, bottom: top + cw + footer, start: row_start, end: row_end });
+                row_start = row_end;
+                r += 1;
             }
-            let rows = ((end - start) as f32 / cols).ceil();
+            let rows = ((end - start + skip) as f32 / cols).ceil();
             y += rows * (cw + footer + gap);
         } else {
-            // justified rows: accumulate aspect ratios until the row is full
-            let mut i = start;
-            while i < end {
-                let mut sum = 0.0;
-                let mut j = i;
-                while j < end {
-                    sum += aspects.get(j).copied().unwrap_or(1.0).max(0.05);
-                    let h = (avail_w - gap * (j - i) as f32) / sum;
-                    j += 1;
-                    if h <= target {
-                        break;
-                    }
-                }
-                let row_h = (avail_w - gap * (j - i - 1) as f32) / sum;
-                let h = if j < end || row_h <= target { row_h } else { target };
+            for (i, j, h) in group_rows(aspects, start, end, avail_w, gap, target, held) {
                 let mut x = 4.0;
                 for k in i..j {
                     let w = aspects.get(k).copied().unwrap_or(1.0).max(0.05) * h;
@@ -1232,7 +1343,6 @@ pub fn layout_with_footer(aspects: &[f32], groups: &[(usize, usize)], avail_w: f
                 }
                 out.rows.push(GridRow { top: y, bottom: y + h + footer, start: i, end: j });
                 y += h + footer + gap;
-                i = j;
             }
         }
         if headed {
@@ -1786,7 +1896,7 @@ fn cell_classic(
         r
     };
     // thumbnail
-    let size = thumb_px(img_rect.width().max(img_rect.height()), ppp);
+    let size = thumb_px(img_rect.width().max(img_rect.height()) * app.thumb_scale, ppp);
     app.sync_thumb_px = size;
     // (a cell off screen, in the rows drawn ahead, waits while Auto Sync changes its photo: it renders when it scrolls
     // into view, or once the edits pause)

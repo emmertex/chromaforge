@@ -15,7 +15,9 @@
 //! - `SensorInfo` (maker note `0x00e0`): sensor width/height and the left/top/right/bottom borders of the image
 //!   area. Light already reaches some columns left of that border (EOS 6D: masked columns 0–70, border 84; 10–36
 //!   such columns on every corpus body), so the masked columns that give the black level are measured from the
-//!   data ([`masked_columns`]) rather than taken as the whole border.
+//!   data ([`masked_columns`]) rather than taken as the whole border. With none to measure, the black level is
+//!   `ColorData`'s `AverageBlackLevel` (versions whose word is known, see [`sraw`]), else 0. Right and bottom borders
+//!   past the frame are clipped to it, as in CR3 (unverified: no CR2 is known to store such borders).
 //! - `ColorBalance` (maker note `0x4001`): as-shot `RGGB` levels at a model-dependent offset; we probe the known
 //!   offsets and accept the first plausible quadruple. The array is 16-bit words; some models store it as UNDEFINED
 //!   bytes (ColorData versions -3 and -4), which are paired up in the maker note's byte order first.
@@ -30,11 +32,13 @@
 
 mod sraw;
 
+use super::cr3;
 use super::{active_rows, black_from_columns, canon_aspect_crop, white_from_data};
 use crate::{BlackLevel, Cfa, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result, ljpeg};
 use lcc_geom::Orientation;
 use lcc_tiff::image::chunk_bytes;
 use lcc_tiff::{ByteOrder, Ifd, Tiff, Value, makernote, tags as t};
+use makernote::MakerNote;
 use std::ops::Range;
 
 const CR2_SLICE: u16 = 0xc640;
@@ -42,7 +46,6 @@ const SRAW_TYPE: u16 = 0xc6c5;
 /// `SRAW_TYPE` value of the YCbCr frames of sRAW / mRAW (IFD2's preview image carries 3).
 const SRAW_YCC: u32 = 4;
 const CR2_CFA_PATTERN: u16 = 0xc5e0;
-const SENSOR_INFO: u16 = 0x00e0;
 const COLOR_BALANCE: u16 = 0x4001;
 /// ShotInfo, whose value 7 is the white-balance setting.
 const SHOT_INFO: u16 = 0x0004;
@@ -50,6 +53,8 @@ const SHOT_INFO: u16 = 0x0004;
 const WB_INFO: u16 = 0x0029;
 /// Canon MakerNote LensModel (`0x0095`, ASCII), written by EOS bodies before EXIF 2.3 `LensModel` (`0xa434`).
 const LENS_MODEL: u16 = 0x0095;
+/// The narrowest left border (`SensorInfo` columns before the image area) that [`masked_columns`] measures.
+pub(super) const MIN_MASKED_BORDER: usize = 6;
 
 fn raw_ifd(tiff: &Tiff) -> Option<&Ifd> {
     tiff.ifds.get(3).or_else(|| tiff.ifds.iter().rev().find(|i| i.contains(CR2_SLICE)))
@@ -79,6 +84,10 @@ fn words(v: &Value, order: ByteOrder) -> Vec<u64> {
 }
 
 /// WB multipliers (R, G, B; G = 1) from one set of levels, when they are plausible.
+///
+/// These bounds are tighter than the ones `cr3::camera_levels` puts on the same kind of levels (ratios 0.1 to 8,
+/// greens 10 % apart, mean green 64 or more): CR3 reads them at the word its `ColorData` version names, while the
+/// CR2 as-shot read tries several offsets ([`wb_from_color_balance`]), where the bounds are what rejects a wrong one.
 fn wb_from_levels(r: f32, g1: f32, g2: f32, b: f32) -> Option<[f32; 3]> {
     if g1 < 256.0 || g2 < 256.0 || r < 64.0 || b < 64.0 || g1 > 16384.0 || (g1 - g2).abs() > 0.05 * g1 {
         return None;
@@ -91,7 +100,8 @@ fn wb_from_levels(r: f32, g1: f32, g2: f32, b: f32) -> Option<[f32; 3]> {
 /// As-shot WB multipliers (R, G, B; G = 1) from the ColorBalance array.
 fn wb_from_color_balance(v: &[u64]) -> Option<[f32; 3]> {
     for off in [63usize, 25, 24, 34, 71, 85, 105, 69, 77] {
-        let q = v.get(off..off + 4)?;
+        // a short array still has the offsets that fit in it
+        let Some(q) = v.get(off..off + 4) else { continue };
         if let Some(wb) = wb_from_levels(q[0] as f32, q[1] as f32, q[2] as f32, q[3] as f32) {
             return Some(wb);
         }
@@ -193,9 +203,9 @@ fn wb_from_wb_info(m: &makernote::MakerNote) -> Option<[f32; 3]> {
 /// The optically black columns left of the image area: from column 2 up to two columns before the first column
 /// whose mean (over the image rows) rises above the leftmost columns' level by more than 1/256 of the remaining
 /// range (at least 16), else up to two columns before the image area. Empty when the border is too narrow.
-fn masked_columns(data: &[u16], width: usize, active: Rect, white: f32) -> Range<usize> {
+pub(super) fn masked_columns(data: &[u16], width: usize, active: Rect, white: f32) -> Range<usize> {
     let limit = active.x.saturating_sub(2).min(width);
-    if limit < 4 || active.height == 0 {
+    if limit < MIN_MASKED_BORDER - 2 || active.height == 0 {
         return 0..0;
     }
     let step = (active.height / 256).max(1);
@@ -207,7 +217,7 @@ fn masked_columns(data: &[u16], width: usize, active: Rect, white: f32) -> Range
                 n += 1;
             }
         }
-        (n > 0).then(|| sum / n as f64)
+        (n > 0).then_some(sum / n as f64)
     };
     let means: Vec<f64> = (2..limit).map_while(column_mean).collect();
     let mut first: Vec<f64> = means.iter().take(8).copied().collect();
@@ -236,6 +246,68 @@ fn preview_agrees(ifd0: &Ifd, crop: Rect) -> bool {
     a.abs_diff(b) * 100 <= a.max(b)
 }
 
+/// The raw IFD's single strip, the lossless-JPEG frame. Without a byte count it runs to the end of the file.
+fn raw_strip<'a>(bytes: &'a [u8], raw: &Ifd) -> Result<&'a [u8]> {
+    let off = raw.u64(t::STRIP_OFFSETS).ok_or(RawError::Tiff(lcc_tiff::TiffError::MissingTag(t::STRIP_OFFSETS)))?;
+    let len = raw.u64(t::STRIP_BYTE_COUNTS).unwrap_or(bytes.len() as u64 - off.min(bytes.len() as u64));
+    let chunk = lcc_tiff::image::Chunk { index: 0, x: 0, y: 0, width: 0, height: 0, plane: 0, offset: off, len };
+    chunk_bytes(bytes, &chunk).ok_or_else(|| RawError::Corrupt("raw strip outside file".into()))
+}
+
+/// The `CR2_SLICE` value `[n, w, last]`: `n` slices of width `w`, then one of width `last`. `None` when the frame is
+/// not sliced: no tag, or `n` = 0 with a zero among the widths. A tag that is present but says something else (not
+/// three numbers, or a zero width beside `n` > 0) is corrupt: read as one slice it would rearrange the sensor
+/// without an error.
+fn cr2_slices(raw: &Ifd) -> Result<Option<[u64; 3]>> {
+    if !raw.contains(CR2_SLICE) {
+        return Ok(None);
+    }
+    match raw.u64s(CR2_SLICE).as_deref() {
+        Some(&[0, w, last]) if w == 0 || last == 0 => Ok(None),
+        Some(&[n, w, last]) if w > 0 && last > 0 => Ok(Some([n, w, last])),
+        _ => Err(RawError::Corrupt("bad CR2 slice layout (tag 0xc640)".into())),
+    }
+}
+
+fn maker_note(bytes: &[u8], tiff: &Tiff) -> Option<MakerNote> {
+    let make = tiff.ifds.first()?.string(t::MAKE).unwrap_or_default();
+    let e = tiff.exif()?.get(t::MAKER_NOTE)?;
+    makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &make)
+}
+
+/// The maker note's `ColorData` array as words.
+fn color_words(mn: Option<&MakerNote>) -> Option<Vec<u64>> {
+    let m = mn?;
+    m.ifd.value(COLOR_BALANCE).map(|v| words(v, m.order))
+}
+
+/// The as-shot WB multipliers: from `ColorData`, else (PowerShot G9) from WBInfo.
+fn as_shot_wb(mn: Option<&MakerNote>, color_data: Option<&[u64]>) -> Option<[f32; 3]> {
+    color_data.and_then(wb_from_color_balance).or_else(|| wb_from_wb_info(mn?))
+}
+
+/// The image area `SensorInfo`'s borders name on a `width` x `height` frame, read as CR3 reads it
+/// ([`cr3::inclusive_rect`]: right and bottom borders past the frame are clipped to it). `None` without the tag, or
+/// when the borders are reversed, start outside the frame or leave less than 2 x 2.
+fn sensor_area(mn: Option<&MakerNote>, width: usize, height: usize) -> Option<Rect> {
+    let bounds = cr3::sensor_info_bounds(mn.map(|m| &m.ifd))?;
+    cr3::inclusive_rect(bounds, width, height).filter(|a| a.width >= 2 && a.height >= 2)
+}
+
+/// The default crop, relative to the image area `area`: the `AspectInfo` rectangle when the camera's own JPEG agrees
+/// with it ([`preview_agrees`]), else the whole area.
+fn default_crop(ifd0: &Ifd, mn: Option<&MakerNote>, area: Rect) -> Rect {
+    let whole = Rect::new(0, 0, area.width, area.height);
+    canon_aspect_crop(mn.map(|m| &m.ifd), whole).filter(|c| preview_agrees(ifd0, *c)).unwrap_or(whole)
+}
+
+/// The lens name from the maker note, for bodies from before Exif `LensModel`.
+fn fill_lens_model(metadata: &mut lcc_meta::Metadata, mn: Option<&MakerNote>) {
+    if metadata.lens_model.is_none() {
+        metadata.lens_model = mn.and_then(|m| m.ifd.string(LENS_MODEL)).filter(|s| !s.is_empty());
+    }
+}
+
 pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let tiff = Tiff::parse(bytes)?;
     let ifd0 = &tiff.ifds[0];
@@ -245,10 +317,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
         Some(v) if v != 1 => return Err(RawError::Unsupported(format!("Canon raw type {v}"))),
         _ => {}
     }
-    let off = raw.u64(t::STRIP_OFFSETS).ok_or(RawError::Tiff(lcc_tiff::TiffError::MissingTag(t::STRIP_OFFSETS)))?;
-    let len = raw.u64(t::STRIP_BYTE_COUNTS).unwrap_or(bytes.len() as u64 - off.min(bytes.len() as u64));
-    let chunk = lcc_tiff::image::Chunk { index: 0, x: 0, y: 0, width: 0, height: 0, plane: 0, offset: off, len };
-    let src = chunk_bytes(bytes, &chunk).ok_or_else(|| RawError::Corrupt("raw strip outside file".into()))?;
+    let src = raw_strip(bytes, raw)?;
     let (fw, fh, nc, prec) = ljpeg::frame_info(src)?;
     let frame = match mode {
         Mode::Full => {
@@ -275,8 +344,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
             total
         }
     };
-    let slices = raw.u64s(CR2_SLICE).filter(|s| s.len() == 3 && s[1] > 0 && s[2] > 0);
-    let widths: Vec<usize> = match &slices {
+    let widths: Vec<usize> = match cr2_slices(raw)? {
         Some(s) => {
             // Clamping the count changes the width and can silently rearrange sensor pixels.
             if s[0] > 64 {
@@ -327,33 +395,26 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     drop(frame);
 
     // maker note: sensor borders and white balance
-    let make = ifd0.string(t::MAKE).unwrap_or_default();
-    let mn =
-        tiff.exif().and_then(|e| e.get(t::MAKER_NOTE)).and_then(|e| makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &make));
+    let mn = maker_note(bytes, &tiff);
     let mut active = Rect::new(0, 0, width, height);
     let mut crop = Rect::new(0, 0, width, height);
-    if let Some(si) = mn.as_ref().and_then(|m| m.ifd.u64s(SENSOR_INFO)).filter(|v| v.len() >= 9) {
-        let (l, tp, r, b) = (si[5] as usize, si[6] as usize, si[7] as usize, si[8] as usize);
-        if r > l && b > tp && r < width && b < height {
-            active = Rect::new(l, tp, r - l + 1, b - tp + 1);
-            // `AspectInfo` is measured from the image area's origin, so it only applies when that area is known.
-            crop = Rect::new(0, 0, active.width, active.height);
-            crop = canon_aspect_crop(mn.as_ref().map(|m| &m.ifd), crop).filter(|c| preview_agrees(ifd0, *c)).unwrap_or(crop);
-        }
+    if let Some(area) = sensor_area(mn.as_ref(), width, height) {
+        active = area;
+        // `AspectInfo` is measured from the image area's origin, so it only applies when that area is known.
+        crop = default_crop(ifd0, mn.as_ref(), area);
     }
-    let color_data = mn.as_ref().and_then(|m| m.ifd.value(COLOR_BALANCE).map(|v| words(v, m.order)));
+    let color_data = color_words(mn.as_ref());
     let kelvin_presets = color_data.as_deref().and_then(kelvin_presets_from_color_data);
-    let wb = color_data.as_deref().and_then(wb_from_color_balance).or_else(|| wb_from_wb_info(mn.as_ref()?));
+    let wb = as_shot_wb(mn.as_ref(), color_data.as_deref());
     let cfa = cfa_from_tag(raw.u64(CR2_CFA_PATTERN)).unwrap_or_else(|| Cfa::bayer_static("RGGB"));
     let white = white_from_data(&active_rows(&data, width, active), prec as u32);
     let black = match masked_columns(&data, width, active, white) {
         cols if cols.len() >= 2 => black_from_columns(&data, width, cols, active.y..active.y + active.height, active),
-        _ => BlackLevel::uniform(0.0),
+        // no masked columns to measure: the black level the camera states in `ColorData`, when its version says where
+        _ => BlackLevel::uniform(color_data.as_deref().and_then(sraw::colour_data_black).filter(|&b| b < white).unwrap_or(0.0)),
     };
     let mut metadata = lcc_meta::from_tiff(&tiff);
-    if metadata.lens_model.is_none() {
-        metadata.lens_model = mn.as_ref().and_then(|m| m.ifd.string(LENS_MODEL)).filter(|s| !s.is_empty());
-    }
+    fill_lens_model(&mut metadata, mn.as_ref());
     metadata.width = Some(crop.width as u32);
     metadata.height = Some(crop.height as u32);
     let img = RawImage {
@@ -385,6 +446,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
 pub(crate) mod tests {
     use super::*;
     use crate::vendor::CANON_ASPECT_INFO;
+    use crate::vendor::cr3::SENSOR_INFO;
     use lcc_tiff::{ByteOrder, IfdBuilder, ImageData, TiffWriter, Value};
 
     /// Build a synthetic CR2: IFD0..IFD2 placeholders + IFD3 holding a sliced 2-component LJ92 frame.
@@ -412,6 +474,21 @@ pub(crate) mod tests {
         note: Option<Vec<u8>>,
         preview: Option<(u32, u32)>,
     ) -> Vec<u8> {
+        synthetic_cr2_file(img, w, h, slices, slices.map(|s| Value::Short(s.to_vec())), note, preview, 14)
+    }
+
+    /// [`synthetic_cr2_preview`] whose stream is cut by `slices`, whose `CR2_SLICE` tag holds `tag`, at `bits` bits.
+    #[allow(clippy::too_many_arguments)]
+    fn synthetic_cr2_file(
+        img: &[u16],
+        w: usize,
+        h: usize,
+        slices: Option<[u16; 3]>,
+        tag: Option<Value>,
+        note: Option<Vec<u8>>,
+        preview: Option<(u32, u32)>,
+        bits: u8,
+    ) -> Vec<u8> {
         let widths: Vec<usize> = match slices {
             Some([n, sw, last]) => {
                 let mut v = vec![sw as usize; n as usize];
@@ -428,7 +505,7 @@ pub(crate) mod tests {
             }
             x0 += sw;
         }
-        let enc = crate::ljpeg::encode(&stream, w / 2, h, 2, 14, 1, 0);
+        let enc = crate::ljpeg::encode(&stream, w / 2, h, 2, bits, 1, 0);
         let mut ifd0 = IfdBuilder::new();
         ifd0.set(t::MAKE, Value::Ascii("Canon".into()));
         ifd0.set(t::MODEL, Value::Ascii("Canon EOS Test".into()));
@@ -447,8 +524,8 @@ pub(crate) mod tests {
         let mut ifd3 = IfdBuilder::new();
         ifd3.set(t::COMPRESSION, Value::Short(vec![6]));
         ifd3.set(CR2_CFA_PATTERN, Value::Long(vec![3]));
-        if let Some(s) = slices {
-            ifd3.set(CR2_SLICE, Value::Short(s.to_vec()));
+        if let Some(tag) = tag {
+            ifd3.set(CR2_SLICE, tag);
         }
         ifd3.set_image(ImageData::Strips { rows_per_strip: h as u32, strips: vec![enc] });
         // (real files also carry a "CR\x02\0" signature at offset 8; probe recognises the structure without it)
@@ -618,6 +695,21 @@ pub(crate) mod tests {
 
     /// [`decode_sized_with_note`] with IFD0 sized `preview`.
     fn decode_sized_with_note_preview(w: usize, h: usize, entries: &[(u16, u16, Vec<u8>)], preview: Option<(u32, u32)>) -> RawImage {
+        let img: Vec<u16> = (0..w * h).map(|i| 1024 + ((i * 7919) % 12000) as u16).collect();
+        decode_of_with_note(&img, w, h, entries, preview, 14)
+    }
+
+    /// A synthetic CR2 of the samples `img` at `bits` bits with a maker note of `entries`, decoded.
+    fn decode_of_with_note(img: &[u16], w: usize, h: usize, entries: &[(u16, u16, Vec<u8>)], preview: Option<(u32, u32)>, bits: u8) -> RawImage {
+        let (note, at) = maker_note_of(entries);
+        let mut bytes = synthetic_cr2_file(img, w, h, None, None, Some(note), preview, bits);
+        patch_maker_note(&mut bytes, &at);
+        crate::decode(&bytes).unwrap()
+    }
+
+    /// A maker note of `entries` (tag, TIFF type, value bytes), each value stored after the IFD, and the (offset
+    /// field, value) positions [`patch_maker_note`] fills in.
+    pub(super) fn maker_note_of(entries: &[(u16, u16, Vec<u8>)]) -> (Vec<u8>, Vec<(usize, usize)>) {
         let ifd_len = 2 + 12 * entries.len() + 4;
         let (mut note, mut data, mut at) = (Vec::new(), Vec::new(), Vec::new());
         note.extend_from_slice(&(entries.len() as u16).to_le_bytes());
@@ -630,20 +722,24 @@ pub(crate) mod tests {
             note.extend_from_slice(&tag.to_le_bytes());
             note.extend_from_slice(&ty.to_le_bytes());
             note.extend_from_slice(&count.to_le_bytes());
+            // a value of four bytes or fewer would be read from the offset field itself
+            assert!(value.len() > 4, "tag {tag:#x}: value stored in the entry");
             at.push((note.len(), ifd_len + data.len()));
             note.extend_from_slice(&0u32.to_le_bytes());
             data.extend_from_slice(value);
         }
         note.extend_from_slice(&0u32.to_le_bytes());
         note.extend_from_slice(&data);
-        let img: Vec<u16> = (0..w * h).map(|i| 1024 + ((i * 7919) % 12000) as u16).collect();
-        let mut bytes = synthetic_cr2_preview(&img, w, h, None, Some(note), preview);
-        let tiff = Tiff::parse(&bytes).unwrap();
+        (note, at)
+    }
+
+    /// Point the offset fields of the [`maker_note_of`] note in `bytes` at its values (relative to the TIFF header).
+    pub(super) fn patch_maker_note(bytes: &mut [u8], at: &[(usize, usize)]) {
+        let tiff = Tiff::parse(bytes).unwrap();
         let off = tiff.exif().unwrap().get(t::MAKER_NOTE).unwrap().offset as usize;
-        for (field, value) in at {
+        for &(field, value) in at {
             bytes[off + field..off + field + 4].copy_from_slice(&((off + value) as u32).to_le_bytes());
         }
-        crate::decode(&bytes).unwrap()
     }
 
     /// Issue #1273: the PowerShot G9 has no `ColorData`; its preset levels are WBInfo (`0x0029`: BYTE, int32 values,
@@ -863,5 +959,201 @@ pub(crate) mod tests {
             let image = decode_sized_with_note_preview(66, 44, &entries, Some((4608, 3456)));
             assert_eq!(image.crop, Rect::new(4, 0, 52, 39));
         }
+    }
+
+    /// The `ColorData` word of each preset's levels and temperature, written out per version (ExifTool's Canon tables,
+    /// see [`preset_rows`]): Daylight, Shade, Cloudy, Tungsten, Flash.
+    #[test]
+    fn preset_positions_per_color_data_version() {
+        type Rows = [(usize, usize); 5];
+        const G1X3: Rows = [(95, 102), (111, 118), (119, 126), (127, 134), (151, 158)];
+        const AT_78: Rows = [(78, 82), (83, 87), (88, 92), (93, 97), (108, 112)];
+        const AT_83: Rows = [(83, 87), (88, 92), (93, 97), (98, 102), (113, 117)];
+        const AT_103: Rows = [(103, 107), (108, 112), (113, 117), (118, 122), (133, 137)];
+        const AT_128: Rows = [(128, 132), (133, 137), (138, 142), (143, 147), (158, 162)];
+        const AT_133: Rows = [(133, 137), (138, 142), (143, 147), (148, 152), (163, 167)];
+        let presets: [(u16, u16, u16); 5] = [(2013, 1479, 5200), (2300, 1280, 7000), (2153, 1374, 6000), (1442, 2089, 3200), (2203, 1371, 6156)];
+        let expected = crate::kelvin_presets::KelvinPresets::from_unordered(
+            presets.map(|(r, b, k)| (f32::from(k), [f32::from(r) / 1024.0, 1.0, f32::from(b) / 1024.0])),
+        )
+        .unwrap();
+        let layouts: [(i16, Rows); 13] = [
+            (-4, G1X3),
+            (1, AT_78),
+            (2, AT_83),
+            (7, AT_83),
+            (9, AT_83),
+            (10, AT_103),
+            (10, AT_128),
+            (11, AT_128),
+            (12, AT_133),
+            (13, AT_133),
+            (14, AT_133),
+            (15, AT_133),
+            (5, AT_83),
+        ];
+        for (version, rows) in layouts {
+            // only the words of the five records, so a position one off reads zeros
+            let mut v = vec![0u64; 200];
+            v[0] = u64::from(version as u16);
+            for ((at, temp_at), (r, b, k)) in rows.into_iter().zip(presets) {
+                v[at..at + 4].copy_from_slice(&[r.into(), 1024, 1024, b.into()]);
+                v[temp_at] = k.into();
+            }
+            assert_eq!(kelvin_presets_from_color_data(&v).as_ref(), Some(&expected), "version {version}");
+        }
+    }
+
+    /// The offsets are tried in a fixed order, and the first plausible one is the as-shot WB.
+    #[test]
+    fn color_balance_offsets_are_tried_in_order() {
+        let order = [63usize, 25, 24, 34, 71, 85, 105, 69, 77];
+        for &off in &order {
+            let mut v = vec![0u64; 120];
+            v[off..off + 4].copy_from_slice(&[2000, 1024, 1024, 1500]);
+            assert!(wb_from_color_balance(&v).is_some(), "offset {off}");
+        }
+        // apart enough to hold two sets of levels: the earlier offset wins
+        for (first, second) in [(63, 25), (24, 34), (34, 71), (71, 85), (85, 105), (105, 69), (69, 77)] {
+            let mut v = vec![0u64; 120];
+            v[first..first + 4].copy_from_slice(&[2000, 1024, 1024, 1500]);
+            v[second..second + 4].copy_from_slice(&[3000, 1024, 1024, 1100]);
+            assert_eq!(wb_from_color_balance(&v), Some([2000.0 / 1024.0, 1.0, 1500.0 / 1024.0]), "{first} before {second}");
+        }
+        // 25 before 24, which overlap: words 25..28 are greens of both readings
+        let mut v = vec![0u64; 120];
+        v[24..29].copy_from_slice(&[2000, 1024, 1024, 1024, 1500]);
+        assert_eq!(wb_from_color_balance(&v), Some([1.0, 1.0, 1500.0 / 1024.0]));
+        // 71 before 69, which overlap likewise (69: words 69..73, 71: words 71..75)
+        let mut v = vec![0u64; 120];
+        v[69..75].copy_from_slice(&[2000, 1024, 1024, 1024, 1024, 1500]);
+        assert_eq!(wb_from_color_balance(&v), Some([1.0, 1.0, 1500.0 / 1024.0]));
+        // an implausible set at an earlier offset is passed over
+        let mut v = vec![0u64; 120];
+        v[63..67].copy_from_slice(&[2000, 1024, 1200, 1500]);
+        v[25..29].copy_from_slice(&[3000, 1024, 1024, 1100]);
+        assert_eq!(wb_from_color_balance(&v), Some([3000.0 / 1024.0, 1.0, 1100.0 / 1024.0]));
+    }
+
+    /// An array too short for a later offset (63, 71, 85 …) is still searched at the offsets that fit in it.
+    #[test]
+    fn a_short_color_balance_array_is_searched_where_it_reaches() {
+        for (len, off) in [(29, 25), (28, 24), (38, 34), (66, 25), (73, 69), (81, 77), (89, 85)] {
+            let mut v = vec![0u64; len];
+            v[off..off + 4].copy_from_slice(&[2000, 1024, 1024, 1500]);
+            assert_eq!(wb_from_color_balance(&v), Some([2000.0 / 1024.0, 1.0, 1500.0 / 1024.0]), "{len} words, offset {off}");
+        }
+        // one word short of the levels
+        let mut v = vec![0u64; 28];
+        v[25..28].copy_from_slice(&[2000, 1024, 1024]);
+        assert_eq!(wb_from_color_balance(&v), None);
+    }
+
+    /// Each plausibility bound at, below and above its limit.
+    #[test]
+    fn wb_level_plausibility_bounds() {
+        let ok = |r: f32, g1: f32, g2: f32, b: f32| wb_from_levels(r, g1, g2, b).is_some();
+        // green floor 256, either green
+        assert!(ok(256.0, 256.0, 256.0, 256.0) && ok(256.0, 257.0, 257.0, 256.0));
+        assert!(!ok(256.0, 255.0, 256.0, 256.0) && !ok(256.0, 256.0, 255.0, 256.0));
+        // red and blue floor 64
+        assert!(ok(64.0, 256.0, 256.0, 64.0) && ok(65.0, 256.0, 256.0, 65.0));
+        assert!(!ok(63.0, 256.0, 256.0, 64.0) && !ok(64.0, 256.0, 256.0, 63.0));
+        // green cap 16384
+        assert!(ok(16000.0, 16384.0, 16384.0, 16000.0) && ok(16000.0, 16383.0, 16383.0, 16000.0));
+        assert!(!ok(16000.0, 16385.0, 16385.0, 16000.0));
+        // greens within 5 % of the first
+        assert!(ok(2000.0, 1000.0, 1049.0, 1500.0) && ok(2000.0, 1000.0, 1050.0, 1500.0) && ok(2000.0, 1000.0, 950.0, 1500.0));
+        assert!(!ok(2000.0, 1000.0, 1051.0, 1500.0) && !ok(2000.0, 1000.0, 949.0, 1500.0) && !ok(2000.0, 1000.0, 1400.0, 1500.0));
+        // ratios to green: 0.25 up to, not including, 6
+        assert!(ok(256.0, 1024.0, 1024.0, 256.0) && ok(6143.0, 1024.0, 1024.0, 6143.0));
+        assert!(!ok(255.0, 1024.0, 1024.0, 1024.0) && !ok(1024.0, 1024.0, 1024.0, 255.0));
+        assert!(!ok(6144.0, 1024.0, 1024.0, 1024.0) && !ok(1024.0, 1024.0, 1024.0, 6144.0));
+    }
+
+    /// A 64 x 10 CR2 whose `CR2_SLICE` tag is `tag`, over an unsliced stream.
+    fn with_slice_tag(tag: Value) -> (Vec<u8>, Vec<u16>) {
+        let img: Vec<u16> = (0..640).map(|i| 1024 + ((i * 7919) % 12000) as u16).collect();
+        (synthetic_cr2_file(&img, 64, 10, None, Some(tag), None, None, 14), img)
+    }
+
+    /// A `CR2_SLICE` that is there but says nothing usable is an error: decoded as one slice, a sliced frame would come
+    /// out rearranged. The forms of "no slices" (`n` = 0) still decode.
+    #[test]
+    fn a_malformed_slice_tag_is_corrupt() {
+        let bad = [
+            Value::Short(vec![1, 0, 64]),
+            Value::Short(vec![1, 32, 0]),
+            Value::Short(vec![2, 0, 0]),
+            Value::Short(vec![1, 32]),
+            Value::Short(vec![1, 16, 16, 32]),
+            Value::Ascii("1 32 32".into()),
+        ];
+        for tag in bad {
+            let (bytes, _) = with_slice_tag(tag.clone());
+            for mode in [Mode::Header, Mode::Full] {
+                let got = decode(&bytes, mode);
+                assert!(matches!(&got, Err(RawError::Corrupt(m)) if m.contains("slice")), "{tag:?} {mode:?}: {:?}", got.map(|r| (r.width, r.height)));
+            }
+        }
+        for tag in [[0u16, 0, 0], [0, 0, 64], [0, 64, 0], [0, 64, 64]] {
+            let (bytes, img) = with_slice_tag(Value::Short(tag.to_vec()));
+            let r = crate::decode(&bytes).unwrap();
+            assert_eq!((r.width, r.height, &r.data), (64, 10, &RawData::U16(img)), "{tag:?}");
+        }
+    }
+
+    fn shorts(v: &[u16]) -> Vec<u8> {
+        v.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// `SensorInfo`'s borders at, just inside and past the frame's edges: a right or bottom border past it is clipped
+    /// (as for CR3), so the masked left and top borders stay out of the picture.
+    #[test]
+    fn sensor_info_borders_at_the_frame_edges() {
+        // 64 x 10 sensor, image area from (8, 2)
+        let area = |l: u16, tp: u16, r: u16, b: u16| decode_with_note(&[(SENSOR_INFO, 3, shorts(&[64, 10, 0, 0, 0, l, tp, r, b]))]).active_area;
+        assert_eq!(area(8, 2, 62, 8), Rect::new(8, 2, 55, 7));
+        assert_eq!(area(8, 2, 63, 9), Rect::new(8, 2, 56, 8));
+        assert_eq!(area(8, 2, 64, 9), Rect::new(8, 2, 56, 8), "right border one past the frame");
+        assert_eq!(area(8, 2, 63, 10), Rect::new(8, 2, 56, 8), "bottom border one past the frame");
+        assert_eq!(area(8, 2, 500, 500), Rect::new(8, 2, 56, 8));
+        // starting outside, reversed, or less than 2 x 2: the tag is ignored
+        let whole = Rect::new(0, 0, 64, 10);
+        assert_eq!(area(62, 8, 63, 9), Rect::new(62, 8, 2, 2));
+        for bad in [(64, 2, 70, 9), (8, 10, 63, 12), (63, 2, 70, 9), (8, 9, 63, 12), (8, 2, 8, 9), (8, 2, 63, 2), (40, 2, 8, 9)] {
+            assert_eq!(area(bad.0, bad.1, bad.2, bad.3), whole, "{bad:?}");
+        }
+    }
+
+    /// `ColorData` of `version` with `AverageBlackLevel` `black` at word `at`.
+    fn color_data_with_black(version: u16, at: usize, black: u16) -> Vec<u8> {
+        let mut words = vec![0u16; 400];
+        words[0] = version;
+        words[at..at + 4].fill(black);
+        shorts(&words)
+    }
+
+    /// With no masked columns to measure (no `SensorInfo`, or a border too narrow), the black level is the one
+    /// `ColorData` states rather than 0; measured columns still win.
+    #[test]
+    fn black_falls_back_to_color_data() {
+        let stated = [(COLOR_BALANCE, 3, color_data_with_black(7, 231, 2048))];
+        assert_eq!(decode_with_note(&stated).black, BlackLevel::uniform(2048.0));
+        let narrow = [(SENSOR_INFO, 3, shorts(&[64, 10, 0, 0, 0, 5, 0, 63, 9])), stated[0].clone()];
+        assert_eq!(decode_with_note(&narrow).black, BlackLevel::uniform(2048.0), "a 5-column border is not measured");
+        // a version whose black level position is not known, or no ColorData: 0, as before
+        assert_eq!(decode_with_note(&[(COLOR_BALANCE, 3, color_data_with_black(3, 231, 2048))]).black, BlackLevel::uniform(0.0));
+        assert_eq!(decode_with_color_data(3, &[0; 8]).black, BlackLevel::uniform(0.0));
+        // columns 0..8 masked at 512: measured, not stated
+        let img: Vec<u16> = (0..640).map(|i| if i % 64 < 8 { 512 } else { 4000 + (i % 1000) as u16 }).collect();
+        let wide = [(SENSOR_INFO, 3, shorts(&[64, 10, 0, 0, 0, 8, 0, 63, 9])), stated[0].clone()];
+        assert_eq!(decode_of_with_note(&img, 64, 10, &wide, None, 14).black.values, vec![512.0; 4]);
+        // a stated black at or above the white level is not used (12-bit frame saturating at 3000)
+        let img = vec![3000u16; 640];
+        let r = decode_of_with_note(&img, 64, 10, &[(COLOR_BALANCE, 3, color_data_with_black(7, 231, 3000))], None, 12);
+        assert_eq!((r.white[0] <= 3000.0, r.black), (true, BlackLevel::uniform(0.0)), "{}", r.white[0]);
+        let r = decode_of_with_note(&img, 64, 10, &[(COLOR_BALANCE, 3, color_data_with_black(7, 231, 1024))], None, 12);
+        assert_eq!(r.black, BlackLevel::uniform(1024.0));
     }
 }
