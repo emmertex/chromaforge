@@ -176,6 +176,7 @@ fn services(originals: Originals, backend: Option<Backend>, files: Files, frozen
         dialog_errors: None,
         pick_display_profile: None,
         screen_profile: None,
+        screen_monitor: None,
         background_clicks: None,
         backup_library: Some(Box::new(move |session: &mut Session| {
             let Some(b) = backup_backend.clone() else { return Err("nothing is stored in this browser session (?store=memory)".into()) };

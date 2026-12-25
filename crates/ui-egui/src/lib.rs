@@ -370,6 +370,8 @@ mod tests_folder_drop;
 #[cfg(test)]
 mod tests_folder_poll;
 #[cfg(test)]
+mod tests_follow_window;
+#[cfg(test)]
 mod tests_footer_switches;
 #[cfg(test)]
 mod tests_footer_tooltips;
@@ -776,6 +778,12 @@ pub type OpenModelFolderFn = std::sync::Arc<dyn Fn(&str) -> Result<(), String> +
 /// The ICC profile of the screen showing the window, as the system colour-manages it (`None`:
 /// not known).
 pub type ScreenProfileFn = Box<dyn FnMut() -> Option<Vec<u8>>>;
+/// Which screen shows the window, as a value that changes when the window moves to another (`None`: not
+/// known). Cheap: asked every frame.
+pub type ScreenMonitorFn = Box<dyn FnMut() -> Option<u64>>;
+/// How long the window and its monitor must have been unchanged before previews take the new monitor's
+/// profile (seconds), so that dragging the window doesn't render the views again and again.
+const MONITOR_SETTLE_S: f64 = 0.3;
 /// Sets whether a click in a background window also acts (`true`) or only brings the window
 /// forward; an error says why it can't.
 pub type BackgroundClicksFn = Box<dyn FnMut(bool) -> Result<(), String>>;
@@ -900,6 +908,8 @@ pub struct Services {
     /// The profile of the screen showing the window, used while none is chosen in Settings ▸
     /// Display (macOS, whose windows aren't colour-managed: issue #787).
     pub screen_profile: Option<ScreenProfileFn>,
+    /// With it, `screen_profile` is read for a new screen only once the window rests there.
+    pub screen_monitor: Option<ScreenMonitorFn>,
     /// Whether a click in a background window also acts or only brings the window forward
     /// (Settings ▸ Interface; macOS only, where the choice exists).
     pub background_clicks: Option<BackgroundClicksFn>,
@@ -1641,6 +1651,10 @@ pub struct LccApp {
     /// and when it was last read (egui time, s).
     pub(crate) screen_profile: Option<Vec<u8>>,
     pub(crate) screen_profile_read: Option<f64>,
+    /// The screen ([`Services::screen_monitor`]) whose profile is in use.
+    pub(crate) screen_monitor: Option<u64>,
+    /// A screen the window is on its way to: (screen, where the window is, since when).
+    screen_monitor_moving: Option<(u64, Option<egui::Rect>, f64)>,
     /// The background-click choice last passed to `services.background_clicks`.
     pub(crate) background_clicks_applied: Option<bool>,
     /// The choice that failed to reach the host, and when (egui time, s) it first failed and last did (see `apply_background_clicks`).
@@ -2068,6 +2082,8 @@ impl LccApp {
             display_error: None,
             screen_profile: None,
             screen_profile_read: None,
+            screen_monitor: None,
+            screen_monitor_moving: None,
             background_clicks_applied: None,
             background_clicks_failed: None,
             library_problem: None,
@@ -3987,6 +4003,7 @@ impl LccApp {
             // none chosen again: the screen's profile is read afresh
             self.screen_profile = None;
             self.screen_profile_read = None;
+            self.screen_monitor = None;
         }
         if self.ui.settings.display_profile.is_empty() {
             self.follow_screen_profile(ctx);
@@ -4024,11 +4041,51 @@ impl LccApp {
     /// another screen is followed. Without the service (or a profile) the display is sRGB.
     fn follow_screen_profile(&mut self, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
-        if self.services.screen_profile.is_none() || self.screen_profile_read.is_some_and(|t| (0.0..1.0).contains(&(now - t))) {
+        if self.services.screen_profile.is_none() || !self.screen_monitor_rests(ctx, now) {
+            return;
+        }
+        if self.screen_profile_read.is_some_and(|t| (0.0..1.0).contains(&(now - t))) {
             return;
         }
         self.screen_profile_read = Some(now);
         self.apply_screen_profile();
+    }
+
+    /// Whether the screen's profile may be read now: not while the window is minimised, or on its way to another
+    /// screen. It has arrived once the screen and the window's place have been unchanged for [`MONITOR_SETTLE_S`];
+    /// one repaint is asked for to see that, since a window let go gets no further input. At the start, and after
+    /// the setting changes, the screen is taken at once.
+    fn screen_monitor_rests(&mut self, ctx: &egui::Context, now: f64) -> bool {
+        let Some(monitor) = self.services.screen_monitor.as_mut() else { return true };
+        let (minimized, place) = ctx.input(|i| (i.viewport().minimized == Some(true), i.viewport().outer_rect));
+        if minimized {
+            return false;
+        }
+        let Some(monitor) = monitor() else { return true };
+        match (self.screen_monitor, self.screen_monitor_moving) {
+            (Some(used), _) if used == monitor => {
+                self.screen_monitor_moving = None;
+                return true;
+            }
+            (None, _) => {}
+            (Some(_), Some((to, at, since))) if to == monitor && at == place => {
+                let left = MONITOR_SETTLE_S - (now - since);
+                if left > 0.0 {
+                    // (egui wakes a predicted frame early)
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(left + 0.02));
+                    return false;
+                }
+            }
+            (Some(_), _) => {
+                self.screen_monitor_moving = Some((monitor, place, now));
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(MONITOR_SETTLE_S + 0.02));
+                return false;
+            }
+        }
+        self.screen_monitor = Some(monitor);
+        self.screen_monitor_moving = None;
+        self.screen_profile_read = None;
+        true
     }
 
     /// Passes Settings ▸ Interface ▸ Click through to the host when it changes
@@ -4074,6 +4131,10 @@ impl LccApp {
 
     /// Read the screen's profile now and show previews through it (sRGB without one).
     pub(crate) fn apply_screen_profile(&mut self) {
+        // a chosen profile is never replaced
+        if !self.ui.settings.display_profile.is_empty() {
+            return;
+        }
         let Some(read) = self.services.screen_profile.as_mut() else { return };
         let icc = read();
         if icc == self.screen_profile {

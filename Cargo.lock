@@ -4639,6 +4639,7 @@ dependencies = [
  "lcc-sysmem",
  "lcc-testkit",
  "lcc-ui-egui",
+ "lcc-winmonitor",
  "log",
  "midir",
  "muda",
@@ -4646,6 +4647,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "pollster 1.0.1",
+ "raw-window-handle",
  "rayon",
  "rfd",
  "serde_json",
@@ -5932,6 +5934,13 @@ dependencies = [
 
 [[package]]
 name = "lcc-winjob"
+version = "26.52.1"
+dependencies = [
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lcc-winmonitor"
 version = "26.52.1"
 dependencies = [
  "windows-sys 0.61.2",
