@@ -539,7 +539,8 @@ fn user_preset<'a>(s: &'a mut Session, p: &Value, c: &str) -> Result<&'a mut Pre
     Ok(pr)
 }
 
-/// Change version `p.index` of the active photo (`f` gets it and the current settings).
+/// Change version `p.index` of the active photo (`f` gets it and the current settings). A change the user makes on
+/// purpose should clear `auto`, or the version is still dropped with the automatic ones.
 fn edit_version(s: &mut Session, p: &Value, c: &str, label: &str, f: impl FnOnce(&mut Version, std::sync::Arc<DevelopSettings>)) -> Result<Value> {
     let id = active(s, c)?;
     let i = index_req(p, "index", c)?;
@@ -2329,7 +2330,11 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("version.rename", "Rename Version", [], None, "{index, name}", has_active, |s, p| {
             let c = "version.rename";
             let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(c, "missing name"))?.to_string();
-            edit_version(s, p, c, "Rename Version", |v, _| v.name = name)
+            edit_version(s, p, c, "Rename Version", |v, _| {
+                v.name = name;
+                // (a version the user named is theirs: it is not dropped with the automatic ones)
+                v.auto = false;
+            })
         }),
         cmd!(
             "version.sync",
@@ -2358,7 +2363,11 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         cmd!("version.update", "Update Version with Current Settings", [], None, "{index}", has_active, |s, p| {
-            edit_version(s, p, "version.update", "Update Version", |v, current| v.settings = current)
+            edit_version(s, p, "version.update", "Update Version", |v, current| {
+                v.settings = current;
+                // (an automatic version the user brought up to date is theirs now)
+                v.auto = false;
+            })
         }),
         cmd!("history.clear", "Clear History", [], None, "{}: keeps the current settings as the only step", has_active, |s, _| {
             let id = active(s, "history.clear")?;
