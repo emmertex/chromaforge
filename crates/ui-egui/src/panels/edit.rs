@@ -1287,6 +1287,9 @@ fn header_rows(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopSett
     if browse || shown_here(app, ui, "option:treatment") {
         treatment_row(app, ui, id, d, browse);
     }
+    if crate::look::active(ui.ctx()) && shown_here(app, ui, "option:cameraProfile") {
+        look_rows::camera_profile_row(app, ui, id, d);
+    }
     header_notices(app, ui, id, d, preview_only);
 }
 
