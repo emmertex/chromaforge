@@ -104,7 +104,9 @@ pub(super) fn body(app: &mut LccApp, ui: &mut Ui, query: &mut String, confirm: &
             .fold(0.0_f32, f32::max)
             .ceil()
     };
-    let left_w = (area.width() * 0.3).clamp(2.0 * key_w + ui.spacing().item_spacing.x + 4.0, 330.0).min(area.width() * 0.5);
+    // (room for two keys beside each other first: long names at large text need more than the usual 330 points)
+    let keys_w = 2.0 * key_w + ui.spacing().item_spacing.x + 4.0;
+    let left_w = (area.width() * 0.3).min(330.0).max(keys_w).min(area.width() * 0.5);
     let left_rect = Rect::from_min_size(area.min, vec2(left_w, area.height()));
     let right_rect = Rect::from_min_max(pos2(left_rect.right() + gap, area.top()), area.max);
     let d = Draw::of(ui);
