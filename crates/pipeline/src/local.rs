@@ -734,7 +734,7 @@ fn denoise_parts(
     if joint_colour_nr_runs(s, scale) {
         apply_nr(img, lum, None, draft);
         if let Some(p) = nrc_params(s, scale) {
-            let _t = crate::profiling().then(std::time::Instant::now);
+            let _t = crate::profiling().then(web_time::Instant::now);
             let (detail, amount) = nrc_sliders(s);
             crate::nrc_joint::denoise(img, &p, detail, amount, colour_noise, s.process.process());
             if let Some(t) = _t {
@@ -853,7 +853,7 @@ pub fn apply_nr(img: &mut Rgb32f, lum: Option<NrLum>, col: Option<NrColor>, draf
         apply_lum(img, nr, |l| guided(l, nr.sigma, nr.eps));
     }
     if let Some(nr) = col {
-        let _t = crate::profiling().then(std::time::Instant::now);
+        let _t = crate::profiling().then(web_time::Instant::now);
         // the half-resolution blur is a (slightly) different look: drafts only, never a final render
         colour_nr(img, nr, draft && nr.sigma >= HALF_RES_NR_SIGMA);
         if let Some(t) = _t {
@@ -867,7 +867,7 @@ fn apply_lum(img: &mut Rgb32f, nr: NrLum, filter: impl FnOnce(&Plane) -> Plane) 
     let w = img.width;
     let knee = nr_contrast_knee(nr.contrast);
     {
-        let _t = crate::profiling().then(std::time::Instant::now);
+        let _t = crate::profiling().then(web_time::Instant::now);
         let l = img.map(log_lum);
         let f = filter(&l);
         for_rows(&mut img.data, w, |y, row| {

@@ -153,6 +153,8 @@ name = "subject_bench"
 required-features = ["sam"]
 
 [dev-dependencies]
+# fault points: a torn batch and a panic in an apply (tests of what the session does with a suspect catalog)
+lcc-catalog = { workspace = true, features = ["test-support"] }
 # EXR export tests read the files back
 exr = { workspace = true }
 lcc-fuzzkit = { workspace = true }

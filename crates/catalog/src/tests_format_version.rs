@@ -44,7 +44,7 @@ fn older_libraries_load_and_are_upgraded() {
         assert_eq!(snapshot_version(&m), u64::from(VERSION), "v{version}");
         assert!(m.get(LOG).unwrap().is_empty(), "v{version}");
         assert_eq!(j.seq(), 3);
-        j.append(&[Op::SetLabelName { label: ColorLabel::ALL[0], name: Some("x".into()) }]).unwrap();
+        j.append(&c, &[Op::SetLabelName { label: ColorLabel::ALL[0], name: Some("x".into()) }]).unwrap();
         drop(j);
         let (_, _, r) = Journal::open(Box::new(m)).unwrap();
         assert_eq!((r.replayed, r.upgraded_from), (1, None), "v{version}");
@@ -83,11 +83,11 @@ fn saved_creation_round_trips_and_undoes() {
     let id = AlbumId(77);
     let add = Op::AddAlbum { album: crate::Album::new(id, "Holiday Book") };
     c.apply(add.clone()).unwrap();
-    j.append(std::slice::from_ref(&add)).unwrap();
+    j.append(&c, std::slice::from_ref(&add)).unwrap();
     let creation = crate::Creation { kind: "book".into(), document: "{\"kind\":\"book\"}".into() };
     let set = Op::SetAlbumCreation { id, creation: Some(creation.clone()) };
     let undo = c.apply(set.clone()).unwrap();
-    j.append(std::slice::from_ref(&set)).unwrap();
+    j.append(&c, std::slice::from_ref(&set)).unwrap();
     drop(j);
     let (_, loaded, _) = Journal::open(Box::new(m)).unwrap();
     assert_eq!(loaded.albums.get(&id).and_then(|a| a.creation.clone()), Some(creation));
@@ -381,7 +381,7 @@ fn v13_library_upgrades_and_ignored_faces_round_trip() {
     assert_eq!(snapshot_version(&m), u64::from(VERSION));
     assert_eq!(catalog.photo(id).unwrap().meta, meta);
     meta.regions[0].kind = lcc_meta::RegionKind::IgnoredFace;
-    j.append(&[Op::SetMeta { id, meta: Box::new(meta.clone()) }]).unwrap();
+    j.append(&base, &[Op::SetMeta { id, meta: Box::new(meta.clone()) }]).unwrap();
     drop(j);
     let (_, reopened, report) = Journal::open(Box::new(m)).unwrap();
     assert_eq!(report.upgraded_from, None);

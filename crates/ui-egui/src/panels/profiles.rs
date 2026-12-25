@@ -14,6 +14,11 @@ use crate::{HoverPreview, LccApp};
 const THUMB_EDGE: usize = 256;
 const COLUMNS: usize = 2;
 
+/// The command that sets camera profile `choice` ("" is the camera's default).
+pub(super) fn camera_profile_command(choice: &str) -> &'static str {
+    if choice.is_empty() { "develop.cameraProfile" } else { "develop.profile" }
+}
+
 fn camera_profile_row(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: PhotoId) {
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
     if !photo.develops_raw() {
@@ -49,8 +54,7 @@ fn camera_profile_row(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, 
         register(ui.ctx(), "cameraProfile", r.response.rect);
     });
     if choice != current {
-        let c = if choice.is_empty() { "develop.cameraProfile" } else { "develop.profile" };
-        let _ = app.run(c, json!({"id": choice}));
+        let _ = app.run(camera_profile_command(&choice), json!({"id": choice}));
     }
     if !current.is_empty()
         && let Some(body) = lcc_engine::profile_bodies::key_of(&photo)

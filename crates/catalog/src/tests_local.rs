@@ -251,7 +251,7 @@ fn forgetting_is_journaled_and_replays() {
     ops.push(Op::SetBrowsed { folder: "/pics/new".into(), at: Some(NOW.into()) });
     browsed(&mut c, "old", OLD);
     browsed(&mut c, "new", NOW);
-    j.append(&ops).unwrap();
+    j.append(&c, &ops).unwrap();
     j.snapshot(&c).unwrap();
     drop(j);
     // reload from the snapshot: baselines still match
@@ -262,7 +262,7 @@ fn forgetting_is_journaled_and_replays() {
     for op in &ops {
         c.apply(op.clone()).unwrap();
     }
-    j.append(&ops).unwrap();
+    j.append(&c, &ops).unwrap();
     let expect = c.to_snapshot();
     drop(j); // crash: replay the log
     let (_, c2, r) = Journal::open(Box::new(m)).unwrap();

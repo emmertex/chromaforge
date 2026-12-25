@@ -8,7 +8,8 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 static ON: AtomicBool = AtomicBool::new(false);
 static SUMS: Mutex<BTreeMap<String, Stage>> = Mutex::new(BTreeMap::new());
