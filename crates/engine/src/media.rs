@@ -8239,7 +8239,11 @@ mod tests {
         let mut want = look_of(&at256).to_vec();
         want.extend_from_slice(&256u64.to_le_bytes());
         want.extend_from_slice(&at256.settings_hash.to_le_bytes());
-        assert_eq!(cache.latest_meta(at256.alias).as_deref(), Some(&want[..]), "look key, then the size and the settings hash as 8 little-endian bytes each");
+        assert_eq!(
+            cache.latest_meta(at256.alias).as_deref(),
+            Some(&want[..]),
+            "look key, then the size and the settings hash as 8 little-endian bytes each"
+        );
         assert_eq!(shown(&cache, &at256), Some(11));
         // the same size again: not written (the size kept is not below this one's)
         let (real, i) = put(&cache, 2, 12);
