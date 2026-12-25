@@ -9,7 +9,8 @@ use serde_json::json;
 
 use super::{LccApp, hdr_button_tip, tool_profile_menu};
 use crate::icons::Icon;
-use crate::look::{self, Cols, Is, Mark, PLAIN, Style, parts};
+use crate::look::{self, Cols, Is, Mark, OFF, PLAIN, Style, parts};
+use crate::popup_typeahead::PopupItems;
 use crate::widgets::register;
 
 /// One full-width row of `h` points and the columns of its width.
@@ -87,6 +88,56 @@ pub(crate) fn tool_row(app: &mut LccApp, ui: &mut Ui) {
     let r = parts::key(ui, gear, "toolProfileSettings", Mark::Icon(Icon::Gear, crate::i18n::tr("Edit Tool Profiles…")), PLAIN);
     if r.clicked() {
         app.run_reported(ui.ctx(), "app.settings", json!({"tab": "develop"}));
+    }
+}
+
+/// The Camera Profile row of a raw: its name in the label column, the profiles in a drop-down, and the key that
+/// makes a profile from a colour chart at the column's end.
+pub(crate) fn camera_profile_row(app: &mut LccApp, ui: &mut Ui, id: PhotoId, d: &DevelopSettings) {
+    let Some(photo) = app.session.catalog.photo(id) else { return };
+    if !photo.develops_raw() {
+        return;
+    }
+    let camera = photo.meta.camera.clone();
+    let rendered = app.session.media.profile_facts(id).rendered_rgb;
+    let current = d.profile.camera.clone();
+    let options = super::shown_camera_profile_options(&app.session.profile_hidden, &camera, &current);
+    let shown = options.iter().find(|(o, _)| *o == current).map(|(_, n)| n.clone()).unwrap_or_else(|| current.clone());
+    let (row, cols, s) = row(ui, s_h(ui, |g| g.control_h + g.pad - g.step));
+    let g = &s.grid;
+    let top = row.top();
+    let draw = look::Draw::of(ui);
+    draw.label(&cols, row.left(), top + g.control_h / 2.0, crate::i18n::tr("Camera Profile"), s.ink);
+    let dd = control(row, &cols, top, 0.0, cols.control_w - g.control_h - g.step, g.control_h);
+    register(ui.ctx(), "dropdown:basicCameraProfile", dd);
+    if rendered {
+        parts::dropdown(ui, dd, "basicCameraProfile", crate::i18n::tr("Not used: this DNG holds rendered RGB"), OFF);
+    } else {
+        // a name the drop-down cuts already shows in full on hover
+        let fits = draw.wide(&shown) <= dd.width() - 3.0 * g.pad - g.tick;
+        let mut r = parts::dropdown(ui, dd, "basicCameraProfile", &shown, PLAIN);
+        if fits {
+            r = r.on_hover_text(&shown);
+        }
+        let mut choice = None;
+        egui::Popup::menu(&r).show(|ui| {
+            for (o, n) in &options {
+                let r = ui.pick_label(*o == current, n);
+                register(ui.ctx(), format!("basicCameraProfile:{o}"), r.rect);
+                if r.clicked() {
+                    choice = Some(o.clone());
+                }
+            }
+        });
+        if let Some(choice) = choice.filter(|c| *c != current) {
+            app.run_reported(ui.ctx(), crate::panels::profiles::camera_profile_command(&choice), json!({"id": choice}));
+        }
+    }
+    let plus = control(row, &cols, top, cols.control_w - g.control_h, g.control_h, g.control_h);
+    register(ui.ctx(), "icon:chartProfile", plus);
+    let name = crate::i18n::tr("Create Camera Profile from Color Chart…");
+    if parts::key(ui, plus, "chartProfile", Mark::Icon(Icon::Plus, name), PLAIN).clicked() {
+        app.run_reported(ui.ctx(), "dialog.cameraProfile", json!({}));
     }
 }
 
