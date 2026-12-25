@@ -901,6 +901,63 @@ pub(crate) fn bilinear_plane(a: &Plane, x: f64, y: f64) -> f32 {
     top + (bot - top) * ty
 }
 
+/// [`Frame::photo_to_source`] for the user orientation `o` (a frame's [`Frame::orient`]).
+pub fn photo_to_source(o: Orientation, p: Point) -> Point {
+    let (x, y) = o.inverse().map(p.x, p.y, 1.0, 1.0);
+    Point::new(x, y)
+}
+
+/// [`Frame::source_to_photo`] for the user orientation `o`.
+pub fn source_to_photo(o: Orientation, p: Point) -> Point {
+    let (x, y) = o.map(p.x, p.y, 1.0, 1.0);
+    Point::new(x, y)
+}
+
+/// Mask coordinates `n` (on the photo before `warp`, normalized to `ow × oh`) → normalized
+/// transformed coordinates. A point the warp can't invert (far outside a strong one) stays put.
+fn mask_to_norm(warp: Option<&Warp>, ow: f64, oh: f64, n: Point) -> Point {
+    match warp.and_then(|w| w.from_source(Point::new(n.x * ow, n.y * oh))) {
+        Some(t) => Point::new(t.x / ow, t.y / oh),
+        None => n,
+    }
+}
+
+/// Steps along each side of a rectangle that [`Frame::photo_rect_in_output`] maps.
+pub const RECT_WALK_STEPS: usize = 24;
+
+/// A rectangle of the photo as it shows in a render ([`Frame::photo_rect_in_output`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MappedRect {
+    /// `[x0, y0, x1, y1]`: the bounds of the mapped outline, in output pixels.
+    pub bounds: [f64; 4],
+    /// Every point of the outline could be placed; otherwise `bounds` hold only the points that could.
+    pub complete: bool,
+}
+
+/// Output pixel → mask coordinates of a frame ([`Frame::out_to_mask`]).
+#[derive(Clone, Debug)]
+pub struct MaskMap {
+    o2t: Affine,
+    to_norm: Affine,
+    ow: f64,
+    oh: f64,
+    warp: Option<Warp>,
+}
+
+impl MaskMap {
+    /// The mask coordinates at output position `p` (px; pixel centres at `x + 0.5`).
+    #[inline]
+    pub fn apply(&self, p: Point) -> Point {
+        match &self.warp {
+            Some(w) => {
+                let s = w.to_source(self.o2t.apply(p), 1);
+                Point::new(s.x / self.ow, s.y / self.oh)
+            }
+            None => self.to_norm.apply(p),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1388,62 +1445,5 @@ mod tests {
         s.geometry.horizontal = -100.0;
         let f = Frame::new(240, 160, &s, false);
         assert!(f.source_to_transformed(Point::new(f64::NAN, 0.5)).is_none());
-    }
-}
-
-/// [`Frame::photo_to_source`] for the user orientation `o` (a frame's [`Frame::orient`]).
-pub fn photo_to_source(o: Orientation, p: Point) -> Point {
-    let (x, y) = o.inverse().map(p.x, p.y, 1.0, 1.0);
-    Point::new(x, y)
-}
-
-/// [`Frame::source_to_photo`] for the user orientation `o`.
-pub fn source_to_photo(o: Orientation, p: Point) -> Point {
-    let (x, y) = o.map(p.x, p.y, 1.0, 1.0);
-    Point::new(x, y)
-}
-
-/// Mask coordinates `n` (on the photo before `warp`, normalized to `ow × oh`) → normalized
-/// transformed coordinates. A point the warp can't invert (far outside a strong one) stays put.
-fn mask_to_norm(warp: Option<&Warp>, ow: f64, oh: f64, n: Point) -> Point {
-    match warp.and_then(|w| w.from_source(Point::new(n.x * ow, n.y * oh))) {
-        Some(t) => Point::new(t.x / ow, t.y / oh),
-        None => n,
-    }
-}
-
-/// Steps along each side of a rectangle that [`Frame::photo_rect_in_output`] maps.
-pub const RECT_WALK_STEPS: usize = 24;
-
-/// A rectangle of the photo as it shows in a render ([`Frame::photo_rect_in_output`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MappedRect {
-    /// `[x0, y0, x1, y1]`: the bounds of the mapped outline, in output pixels.
-    pub bounds: [f64; 4],
-    /// Every point of the outline could be placed; otherwise `bounds` hold only the points that could.
-    pub complete: bool,
-}
-
-/// Output pixel → mask coordinates of a frame ([`Frame::out_to_mask`]).
-#[derive(Clone, Debug)]
-pub struct MaskMap {
-    o2t: Affine,
-    to_norm: Affine,
-    ow: f64,
-    oh: f64,
-    warp: Option<Warp>,
-}
-
-impl MaskMap {
-    /// The mask coordinates at output position `p` (px; pixel centres at `x + 0.5`).
-    #[inline]
-    pub fn apply(&self, p: Point) -> Point {
-        match &self.warp {
-            Some(w) => {
-                let s = w.to_source(self.o2t.apply(p), 1);
-                Point::new(s.x / self.ow, s.y / self.oh)
-            }
-            None => self.to_norm.apply(p),
-        }
     }
 }

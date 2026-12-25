@@ -80,7 +80,7 @@ fn energy(d: &[f32], at: &[bool]) -> Option<f32> {
             n += 1;
         }
     }
-    (n >= MIN_PIXELS).then(|| (sum / n as f64) as f32)
+    (n >= MIN_PIXELS).then_some((sum / n as f64) as f32)
 }
 
 /// The donor: the offset of a patch the hole's shape lies clear of the hole at, and its detail energy.

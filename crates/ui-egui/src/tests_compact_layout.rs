@@ -218,7 +218,7 @@ fn classic_keeps_its_edit_panel_layout() {
     let (sec, fly) = (rect(&classic, "section:optics").expect("Lens Corrections"), rect(&classic, "flyout:defringe").expect("Defringe"));
     assert!(fly.height() >= sec.height() - 10.0, "Classic keeps its boxed sub-tool row: {fly:?} vs {sec:?}");
     assert!(rect(&classic, "check:originalPhoto").is_none(), "Classic's histogram is as it was");
-    assert!(button(&classic, "toolsReset").is_none(), "Classic's tool row has no Reset");
+    assert!(button(&classic, "toolsReset").is_some(), "Classic's tool row ends in Reset, as Compact's does");
 }
 
 #[test]

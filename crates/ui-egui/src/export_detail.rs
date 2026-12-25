@@ -1,5 +1,6 @@
 //! What a zoomed Export preview needs beyond its picture: the file at full size, rendered when first zoomed in
-//! on a file whose picture is smaller, and the part of it on screen.
+//! on a file whose picture is smaller, and the part of it on screen. The web build has no threads: it renders no full
+//! version, and cuts the part on screen on the UI thread.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -88,6 +89,12 @@ impl Detail {
         wish.real.clone().filter(|s| s.of == wish.of).or_else(|| self.full.clone().filter(|s| s.of == wish.of))
     }
 
+    /// Whether the full render in progress has been cancelled; `None` when there is none.
+    #[cfg(test)]
+    pub(crate) fn cancelled(&self) -> Option<bool> {
+        self.job.as_ref().map(|j| j.cancel.load(Ordering::Relaxed))
+    }
+
     /// The long edge of the full version held (tests).
     #[cfg(test)]
     pub(crate) fn full_edge(&self) -> Option<usize> {
@@ -155,7 +162,7 @@ impl Detail {
 pub(crate) fn update(app: &mut LccApp, ctx: &egui::Context, wish: &Wish, at: Placed, area: Rect, ready: bool, paused: bool) {
     let detail = &app.export_picture.detail;
     let source = detail.source(wish);
-    let needs_full = source.is_none() && wish.real.is_none() && detail.error(wish.of).is_none();
+    let needs_full = !app.export_picture.inline() && source.is_none() && wish.real.is_none() && detail.error(wish.of).is_none();
     if needs_full && ready && !paused && detail.job.is_none() {
         start_full(app, ctx, wish);
     }
@@ -191,10 +198,14 @@ fn start_full(app: &mut LccApp, ctx: &egui::Context, wish: &Wish) {
         crate::export_picture::TASK,
         Cancel::Drop("a preview render that writes nothing; a newer one replaces it"),
     );
+    #[cfg(test)]
+    let hold = app.export_picture.hold.clone();
     let started = std::thread::Builder::new().name("lc-export-tab-full".into()).spawn({
         let (cancel, done, ctx, of) = (Arc::clone(&cancel), Arc::clone(&done), ctx.clone(), wish.of);
         move || {
             let _guard = guard;
+            #[cfg(test)]
+            let _held = hold.as_ref().map(|h| h.lock().unwrap_or_else(PoisonError::into_inner));
             let stopped = || cancel.load(Ordering::Relaxed);
             let result = match lcc_engine::export::hold_preview_memory(bytes, &stopped) {
                 None => Err("cancelled".to_string()),
@@ -255,7 +266,7 @@ fn cut(app: &mut LccApp, ctx: &egui::Context, wish: &Wish, source: Source, at: P
     let real = sw.max(sh) >= wish.file[0].max(wish.file[1]);
     let done = Arc::new(Mutex::new(None));
     let display = app.renderer.display().cloned();
-    let started = std::thread::Builder::new().name("lc-export-tab-window".into()).spawn({
+    let work = {
         let (done, ctx, src) = (Arc::clone(&done), ctx.clone(), Arc::clone(&source.sdr));
         move || {
             let (w, h) = (x1 - x0, y1 - y0);
@@ -275,10 +286,17 @@ fn cut(app: &mut LccApp, ctx: &egui::Context, wish: &Wish, source: Source, at: P
             *done.lock().unwrap_or_else(PoisonError::into_inner) = Some(part);
             ctx.request_repaint();
         }
-    });
+    };
+    // without threads it runs here: a crop and a resize of about what the screen shows
+    let started = if app.export_picture.inline() {
+        work();
+        Ok(())
+    } else {
+        std::thread::Builder::new().name("lc-export-tab-window".into()).spawn(work).map(|_| ())
+    };
     let detail = &mut app.export_picture.detail;
     match started {
-        Ok(_) => detail.cut = Some(Cut { of: source.of, covers, scale: at.scale, from, nearest: real && at.scale >= 1.0, done }),
+        Ok(()) => detail.cut = Some(Cut { of: source.of, covers, scale: at.scale, from, nearest: real && at.scale >= 1.0, done }),
         Err(e) => log::warn!("export preview: the zoomed view could not be started: {e}"),
     }
 }

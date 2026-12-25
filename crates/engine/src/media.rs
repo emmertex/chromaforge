@@ -96,7 +96,11 @@ const DROP_PROXY_THUMB_SOURCES: bool = cfg!(target_os = "android");
 /// moved. The same pass keys every kept picture by what its render depends on that survives a restart ([`KeyTerms`]),
 /// which is another key for a photo with a denoised picture, a Content-Aware fill or an AI mask, or whose original is not
 /// there (a smart preview or a thumbnail stands in for it: [`StandIn`]).
-pub const RENDER_CACHE_VERSION: u64 = 101;
+///
+/// 102: the raw-decoder fixes of review 20261223-2029 changed what some raws decode to, with no setting changed: Sony
+/// SRF image area and as-shot white balance, Canon sRAW as-shot white balance and aspect crop, and some white and black
+/// levels.
+pub const RENDER_CACHE_VERSION: u64 = 102;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -4098,6 +4102,24 @@ impl crate::Session {
         let maps: std::collections::BTreeMap<lcc_develop::VignettingMapId, Arc<lcc_develop::EmbeddedVignettingMap>> =
             p.vignetting_map_ids().filter_map(|id| self.catalog.vignetting_map(id).map(|r| (id.clone(), Arc::new(r.map.clone())))).collect();
         (!maps.is_empty()).then(|| lcc_pipeline::vignetting_calibration::VignettingMapStore(Arc::new(maps)))
+    }
+
+    /// One number for what a render of photo `id` is made from: its settings and file, what its record says of the
+    /// source, the flat-field maps it uses and the terms the export job's own key takes (denoise, models, stand-ins).
+    /// A rating, a keyword, an album or another photo's edit leaves it as it is.
+    pub fn render_fingerprint(&self, id: PhotoId) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let Some(p) = self.rendered_photo_of(id) else { return 0 };
+        let terms = self.media.key_terms(&p, &p.develop).at(SourceLevel::Full);
+        let key = memory_key(p.develop.hash64(), 0, 0, true, SourceLevel::Full, id, photo_content_term(&p), terms);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, p.width, p.height, sensor_key(&p), crate::camera_profiles::cache_key()).hash(&mut h);
+        // (where the file is: a relinked original renders again)
+        format!("{:?}{:?}", p.source, source_info(&p)).hash(&mut h);
+        for map in p.vignetting_map_ids() {
+            (map.to_string(), self.catalog.vignetting_map(map).is_some()).hash(&mut h);
+        }
+        h.finish()
     }
 
     /// Build a render job for `id` fitting `max_w × max_h`. `before` renders the unedited look.

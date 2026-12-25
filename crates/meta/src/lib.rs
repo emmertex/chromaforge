@@ -628,6 +628,11 @@ fn extract_embedded(e: Embedded, mut m: Metadata, xmp: Option<XmpData>) -> Metad
 /// item, whichever image it describes (a thumbnail's too), and an item that can't be read counts
 /// as a location; for other files, what [`extract`] reads.
 pub fn embeds_location(bytes: &[u8]) -> bool {
+    if fits::is_fits(bytes) {
+        // as `positions::stated_positions` does: a header this code can't read, or a site card that gives no position,
+        // may hide one, so it counts as a location
+        return fits::observing_site(bytes).is_none_or(|site| site.unreadable || !site.positions.is_empty());
+    }
     heif::embeds_location(bytes).unwrap_or_else(|| extract(bytes).has_location())
 }
 

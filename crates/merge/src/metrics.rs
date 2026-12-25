@@ -62,7 +62,7 @@ pub fn detail_ratio(result: &Plane, reference: &Plane, keep: impl Fn(usize, usiz
         return None;
     }
     let (a, b) = masked_sums(result, reference, keep, |a, b| (a, b));
-    (b > 0.0).then(|| a / b)
+    (b > 0.0).then_some(a / b)
 }
 
 /// How much of `truth`'s fine detail `result` carries: the result's high-pass (√luminance minus a
@@ -74,7 +74,7 @@ pub fn detail_gain(result: &Rgb32f, truth: &Rgb32f, keep: impl Fn(usize, usize) 
         return None;
     }
     let (rt, tt) = masked_sums(&high_pass(result), &high_pass(truth), keep, |r, t| (r * t, t * t));
-    (tt > 0.0).then(|| rt / tt)
+    (tt > 0.0).then_some(rt / tt)
 }
 
 /// How far apart two aligned frames still are.

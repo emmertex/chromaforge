@@ -243,6 +243,30 @@ fn another_signer_over_an_installed_plug_in_asks_first() {
     assert_eq!(listed(&mut s, id).unwrap()["version"], "2.0.0");
 }
 
+/// A signed file over a plug-in installed unsigned has no key to be checked against: the automatic
+/// pass leaves it for the user rather than pinning the key and keeping what was allowed.
+#[test]
+fn the_automatic_pass_leaves_a_signed_version_of_an_unsigned_plug_in() {
+    let _turn = turn();
+    let mut s = Session::with_demo();
+    let mut m = Market::new();
+    let id = "test.market.nowsigned";
+    m.list(id, "1.0.0", "plugin", "vetted", &plugin(id, "1.0.0", json!({})), json!({}));
+    s.execute("marketplace.refresh", &json!({})).unwrap();
+    s.execute("marketplace.install", &json!({"id": id})).unwrap();
+    s.execute("plugin.setAutoUpdate", &json!({"id": id, "on": true})).unwrap();
+    let (v2, fp) = signed(&plugin(id, "2.0.0", json!({})), 7);
+    m.list(id, "2.0.0", "plugin", "vetted", &v2, json!({"signer": fp}));
+    let r = s.execute("marketplace.autoUpdate", &json!({})).unwrap();
+    assert_eq!(r["updated"], json!([]), "{r}");
+    assert!(r["waiting"][0]["why"].as_str().is_some_and(|w| w.contains("was installed unsigned")), "{r}");
+    let now = listed(&mut s, id).unwrap();
+    assert_eq!((now["version"].as_str(), now["signer"].clone()), (Some("1.0.0"), Value::Null), "{now}");
+    // the user's own yes pins it
+    s.execute("marketplace.install", &json!({"id": id, "acceptSigner": fp})).unwrap();
+    assert_eq!(listed(&mut s, id).unwrap()["signer"], fp);
+}
+
 #[test]
 fn the_automatic_pass_installs_only_what_asks_for_nothing_new() {
     let _turn = turn();

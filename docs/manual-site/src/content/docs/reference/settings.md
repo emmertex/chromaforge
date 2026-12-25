@@ -257,8 +257,8 @@ messages at the bottom of the window. Each kind has a **Test** button that shows
   lists them); `view.toolProfileEdit {op, …}` changes your own. The Modern layout's cards show their sections whole.
 
 ### Tool Row and Masking
-- **Tool Row**: show or hide each button under the histogram (Crop, Remove, Red Eye, Masking, Browse Profiles, and
-  the Compact layout's Reset). Edit always stays. Right-click the row to do the same (`panel.show`). Drag a button
+- **Tool Row**: show or hide each button under the histogram (Crop, Remove, Red Eye, Masking, Browse Profiles and
+  Reset). Edit can't be hidden. Right-click any button of the row to do the same (`panel.show`). Hiding the tool in use goes back to the Edit panels, and starting a hidden tool (from its key or menu) shows its button again. Drag a button
   along the row to move it, in the Classic and Compact layouts alike; a line shows where it lands (`panel.order`).
   The order is saved with the catalog.
 - **Detach the mask list** (off by default): the masks show in a window of their own over the photo, which you can

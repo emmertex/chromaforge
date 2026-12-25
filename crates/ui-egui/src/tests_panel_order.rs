@@ -464,9 +464,7 @@ fn tool_row_drag(compact: bool) {
     assert!(right.iter().position(|s| s == "masking") < right.iter().position(|s| s == "crop"), "the right column's group follows: {right:?}");
     assert!(at(&h, "icon:masking") < at(&h, "icon:crop"), "and the row shows it");
     assert!(at(&h, "icon:toolsEdit") < at(&h, "icon:masking"), "Edit stays first");
-    if compact {
-        assert!(at(&h, "icon:masking") < at(&h, "icon:toolsReset"), "Reset stays last");
-    }
+    assert!(at(&h, "icon:masking") < at(&h, "icon:toolsReset"), "Reset stays last");
     assert_ne!(h.app.ui.right, crate::state::RightPanel::Masking, "a drag selects no tool");
     // a click still selects
     let r = h.request("ui.clickWidget", json!({"id": "icon:crop"}), t);

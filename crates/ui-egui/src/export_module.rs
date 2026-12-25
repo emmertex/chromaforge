@@ -464,13 +464,15 @@ fn draw_photo(ui: &egui::Ui, p: &egui::Painter, app: &mut LccApp, id: lcc_catalo
     let mut under = if failed.is_some() { room.bottom() } else { at.rect.bottom().min(room.bottom()) } + 4.0;
     if failed.is_none() {
         let mut line = export_fit::label(file.kind, file.size, at.scale);
-        let more = if shown_of.is_none() {
+        let more = if shown_of.is_none() || app.export_picture.waiting() {
             Some(crate::i18n::tr("Loading preview…").to_string())
         } else if let Some(e) = failed_full {
             Some(e)
         } else {
             let long = file.size[0].max(file.size[1]);
             match (zoomed, source) {
+                // no threads, no full render: the zoom enlarges the first version
+                (Some(_), None) if wanting && app.export_picture.inline() => Some(crate::i18n::tr("Not the full size").to_string()),
                 (Some(_), None) if wanting => Some(crate::i18n::tr("Loading preview…").to_string()),
                 (Some(_), Some(edge)) if edge.saturating_add(1) < long => {
                     Some(crate::i18n::tr_format!("Not the full size: a {n} px version is shown", n = edge))
@@ -785,5 +787,119 @@ mod tests {
         let p = h.app.session.catalog.photo(h.app.session.active().unwrap()).unwrap();
         let line = format!("{} × {} px · 100 % · Not the full size: a 4096 px version is shown", p.width, p.height);
         assert!(h.painted_text().contains(&line), "{line} in {:?}", h.painted_text());
+    }
+
+    /// The web build has no threads: the render runs on the UI thread, after a frame that says it is loading.
+    #[test]
+    fn without_threads_the_page_says_it_is_loading_and_then_has_its_picture() {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), Default::default());
+        app.ui.modern.enabled = false;
+        app.export_picture.run_inline = true;
+        let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+        h.app.run("module.export", json!({})).unwrap();
+        for _ in 0..120 {
+            if h.app.export_picture.waiting() {
+                break;
+            }
+            h.step();
+        }
+        assert!(h.app.export_picture.waiting() && h.app.export_picture.shown.is_none());
+        assert!(h.painted_text().iter().any(|t| t.contains("Loading preview…")), "{:?}", h.painted_text());
+        h.settle(SETTLE);
+        h.step();
+        assert!(!h.app.export_picture.waiting() && h.app.export_picture.shown.is_some());
+        assert!(!h.painted_text().iter().any(|t| t.contains("Loading preview…")));
+    }
+
+    /// A render in progress is left alone by what does not change its picture; an edit of the photo renders again.
+    #[test]
+    fn only_what_changes_the_picture_cancels_or_repeats_its_render() {
+        let mut h = module_at(1.0, long_edge(204));
+        let gate = Arc::new(Mutex::new(()));
+        h.app.export_picture.hold = Some(gate.clone());
+        let held = gate.lock().unwrap();
+        change(&mut h, long_edge(300));
+        for _ in 0..120 {
+            if h.app.export_picture.cancelled().is_some() {
+                break;
+            }
+            h.step();
+        }
+        let renders = h.app.export_picture.renders;
+        let (shown, other) = (h.app.session.active().unwrap(), h.app.session.visible_cloned()[1]);
+        let revision = h.app.session.catalog.revision;
+        h.app.run("photo.rate", json!({"rating": 3, "ids": [other.0]})).unwrap();
+        h.app.run("photo.rate", json!({"rating": 4, "ids": [shown.0]})).unwrap();
+        h.app.run("album.create", json!({"name": "while it renders"})).unwrap();
+        assert!(h.app.session.catalog.touched_since(revision).is_none(), "a broad change");
+        for _ in 0..30 {
+            h.step();
+        }
+        assert_eq!(h.app.export_picture.cancelled(), Some(false), "still the same render");
+        drop(held);
+        h.settle(SETTLE);
+        h.step();
+        assert_eq!(seen(&h).1.into_iter().max(), Some(300));
+        assert_eq!(h.app.export_picture.renders, renders);
+        h.app.run("develop.set", json!({"control": "light.exposure", "value": 0.7})).unwrap();
+        for _ in 0..30 {
+            h.step();
+        }
+        h.settle(SETTLE);
+        assert_eq!(h.app.export_picture.renders, renders + 1);
+    }
+
+    /// The same holds for the full-size render of a zoomed view.
+    #[test]
+    fn only_what_changes_the_picture_cancels_or_repeats_the_full_render() {
+        let mut h = module_at(1.0, long_edge(2600));
+        let gate = Arc::new(Mutex::new(()));
+        h.app.export_picture.hold = Some(gate.clone());
+        let held = gate.lock().unwrap();
+        let r = h.request("ui.key", json!({"key": "Z"}), Duration::from_secs(10));
+        assert_eq!(r["ok"], true, "{r}");
+        for _ in 0..120 {
+            if h.app.export_picture.detail.cancelled().is_some() {
+                break;
+            }
+            h.step();
+        }
+        let (shown, other) = (h.app.session.active().unwrap(), h.app.session.visible_cloned()[1]);
+        let revision = h.app.session.catalog.revision;
+        h.app.run("photo.rate", json!({"rating": 3, "ids": [other.0]})).unwrap();
+        h.app.run("photo.rate", json!({"rating": 4, "ids": [shown.0]})).unwrap();
+        h.app.run("album.create", json!({"name": "while it renders"})).unwrap();
+        assert!(h.app.session.catalog.touched_since(revision).is_none(), "a broad change");
+        for _ in 0..30 {
+            h.step();
+        }
+        assert_eq!(h.app.export_picture.detail.cancelled(), Some(false), "still the same render");
+        drop(held);
+        h.settle(SETTLE);
+        h.step();
+        assert_eq!(h.app.export_picture.detail.full_edge(), Some(2600));
+        assert_eq!(h.app.export_picture.detail.renders, 1);
+    }
+
+    /// The web build renders no full-size version: the zoom enlarges the first one, and the line says so.
+    #[test]
+    fn without_threads_a_zoom_enlarges_the_first_version_and_says_so() {
+        let mut h = module_at(1.0, long_edge(2600));
+        h.app.export_picture.run_inline = true;
+        request(&mut h, "ui.key", json!({"key": "Z"}));
+        assert_eq!(scale(&h), 1.0);
+        assert_eq!(h.app.export_picture.detail.renders, 0);
+        assert!(h.app.export_picture.detail.full_edge().is_none());
+        let text = h.painted_text();
+        assert!(text.iter().any(|t| t.ends_with("· 100 % · Not the full size")), "{text:?}");
+    }
+
+    /// A picture that is the file is cut for the zoomed view without a thread too.
+    #[test]
+    fn without_threads_the_part_on_screen_still_goes_up() {
+        let mut h = module_at(1.0, long_edge(204));
+        h.app.export_picture.run_inline = true;
+        request(&mut h, "ui.key", json!({"key": "Z"}));
+        assert!(widget(&h, WINDOW).is_some());
     }
 }

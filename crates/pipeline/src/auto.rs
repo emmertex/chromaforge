@@ -87,7 +87,7 @@ fn scene_luminances(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Vec
 
 fn log_mean(ys: &[f32]) -> Option<f64> {
     let sum: f64 = ys.iter().map(|y| (*y as f64 / 0.18).log2()).sum();
-    (!ys.is_empty()).then(|| sum / ys.len() as f64)
+    (!ys.is_empty()).then_some(sum / ys.len() as f64)
 }
 
 /// The scene's log-average luminance under the current white balance, in EV relative to middle grey

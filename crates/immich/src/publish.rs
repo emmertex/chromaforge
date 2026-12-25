@@ -8,9 +8,18 @@
 //! Before an upload the SHA-1 is checked with the server (`bulk-upload-check`), so Immich never
 //! stores a duplicate: an asset already there is just put into the album. An original that is
 //! already linked to an Immich asset (IMM-LINK, external libraries: shared originals) is never
-//! uploaded. Re-publishing uploads the new render, moves album membership and sends the old render
-//! to Immich's trash. Removing a photo from the collection takes it out of the album; deleting its
-//! asset is a separate option (`deleteRemoved`, off), and always goes to the trash.
+//! uploaded. Removing a photo from the collection takes it out of the album; deleting its asset is a
+//! separate option (`deleteRemoved`, off), and always goes to the trash.
+//!
+//! One asset per photo across a service's collections (issue #2501), as the Lightroom plug-in keeps
+//! it: a photo another collection of the service already published, up to date, is put into this
+//! collection's album as that asset, with no render and no upload ([`PublishService::reuse`]).
+//! Re-publishing uploads the new render once and gives it every place the old render had (all its
+//! albums, the service's other collections' and the user's own, its stack and shared links:
+//! `PUT /assets/copy`); the old render then leaves them all, and the photo's links in the service's
+//! other collections name the new render ([`Published::replaced`]). The old render goes to the
+//! trash only when the app uploaded it ([`OWN_RENDER`]); any other stays in the timeline, outside
+//! every album, and the app log names it.
 //!
 //! The album is remembered by id (a small state file per collection), so renaming the collection
 //! (or moving it into another collection set: sets become name prefixes, `Set / Collection`)
@@ -251,6 +260,83 @@ impl ImmichPublish {
         Ok(found)
     }
 
+    /// Retire the previous publication `prev` of this collection, now `render` / `original` (both already in
+    /// `album`). The old render's places (every album, its stack, its shared links) go to the new render, then it
+    /// leaves them all and, uploaded by the app, goes to the trash. Returns the old render when its places moved
+    /// ([`Published::replaced`]). When they could not be moved, it only leaves this album, and is trashed only when
+    /// it is in no other album, as before.
+    ///
+    /// The favourite is kept from either: `hearted` says whether the new render already has it (the photo's Pick
+    /// flag, sent with the upload); when it hasn't and the old render has (set in Immich by someone), the new one
+    /// gets it too, so a heart given in Immich survives a re-publish.
+    fn retire(&self, prev: &str, render: Option<&str>, original: Option<&str>, hearted: bool, album: &str) -> Result<Option<String>, PublishError> {
+        let (pr, po) = parse_remote(prev);
+        let prev_own = render_is_own(prev);
+        let mut out_of_album = Vec::new();
+        let mut moved = None;
+        if let Some(pr) = pr.filter(|x| Some(*x) != render && Some(*x) != original) {
+            out_of_album.push(pr.to_string());
+            if let Some(new) = render
+                && !hearted
+            {
+                self.keep_heart(pr, new);
+            }
+            let copied = match render {
+                Some(new) => match self.client.copy_places(pr, new) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log::info!("Immich: could not move the places of the old render {pr} to {new}: {e}");
+                        false
+                    }
+                },
+                None => false,
+            };
+            if copied {
+                // the new render is wherever the old one was: the old one leaves those albums (this one below)
+                match self.client.albums_of(pr) {
+                    Ok(albums) => {
+                        for a in albums.iter().filter(|a| a.id != album) {
+                            if let Err(e) = self.client.album_remove(&a.id, &[pr.to_string()]) {
+                                log::info!("Immich: taking the old render {pr} out of album {}: {e}", a.id);
+                            }
+                        }
+                    }
+                    Err(e) => log::info!("Immich: could not look up the albums of {pr}: {e}"),
+                }
+                moved = Some(pr.to_string());
+            }
+            if !prev_own {
+                log::info!("Immich: the old render {pr} was not uploaded by the app; not trashed");
+            } else if !copied && self.in_other_albums(pr, album) {
+                log::info!("Immich: the old render {pr} is in another album; not trashed");
+            } else if let Err(e) = self.client.trash_assets(&[pr.to_string()]) {
+                log::info!("Immich: trashing the old render: {e}");
+            }
+        }
+        if let Some(po) = po.filter(|x| Some(*x) != original && Some(*x) != render) {
+            out_of_album.push(po.to_string());
+        }
+        if !out_of_album.is_empty() {
+            self.client.album_remove(album, &out_of_album).map_err(err)?;
+        }
+        Ok(moved)
+    }
+
+    /// Give `new` the favourite when `old` has it (a heart set in Immich). The copy of places leaves the favourite
+    /// alone ([`Client::copy_places`]): it would replace the new render's instead of adding to it.
+    fn keep_heart(&self, old: &str, new: &str) {
+        match self.client.asset(old) {
+            Ok(a) if a.is_favorite => {
+                let u = crate::types::AssetUpdate { is_favorite: Some(true), ..Default::default() };
+                if let Err(e) = self.client.update_asset(new, &u) {
+                    log::info!("Immich: could not give {new} the favourite of the old render {old}: {e}");
+                }
+            }
+            Ok(_) | Err(ImmichError::NotFound(_)) => {}
+            Err(e) => log::info!("Immich: could not look up the old render {old}: {e}"),
+        }
+    }
+
     /// Whether `id` is in an album other than `own`: another collection (this catalog's, another
     /// service's, another machine's) publishes it too, or the user filed it somewhere. Trashing it
     /// would take it from there as well, so it is not trashed. Two collections whose renders are
@@ -374,29 +460,39 @@ impl PublishService for ImmichPublish {
                 log::info!("Immich stack: {e}");
             }
         }
-        // re-publish: the old render leaves the album and goes to the trash
-        if let Some(prev) = up.previous {
-            let (pr, po) = parse_remote(prev);
-            let prev_own = render_is_own(prev);
-            let mut out_of_album = Vec::new();
-            if let Some(pr) = pr.filter(|x| Some(*x) != render.as_deref() && Some(*x) != original.as_deref()) {
-                out_of_album.push(pr.to_string());
-                if !prev_own {
-                    log::info!("Immich: the old render {pr} was not uploaded by the app; not trashed");
-                } else if self.in_other_albums(pr, &album) {
-                    log::info!("Immich: the old render {pr} is in another album; not trashed");
-                } else if let Err(e) = self.client.trash_assets(&[pr.to_string()]) {
-                    log::info!("Immich: trashing the old render: {e}");
-                }
-            }
-            if let Some(po) = po.filter(|x| Some(*x) != original.as_deref() && Some(*x) != render.as_deref()) {
-                out_of_album.push(po.to_string());
-            }
-            if !out_of_album.is_empty() {
-                self.client.album_remove(&album, &out_of_album).map_err(err)?;
+        // re-publish: the new render takes the old one's places, and the old one leaves them
+        let replaced = match up.previous {
+            Some(prev) => self.retire(prev, render.as_deref(), original.as_deref(), info.favorite, &album)?,
+            None => None,
+        };
+        Ok(Published { remote_id: remote_id(render.as_deref(), original.as_deref(), own), sidecars: Vec::new(), replaced })
+    }
+
+    fn reuse(&mut self, _photo: PhotoId, previous: Option<&str>, sibling: &str) -> Result<Option<Published>, PublishError> {
+        let (r, o) = parse_remote(sibling);
+        let mode = self.settings.send;
+        // what the other collection sent is what this service sends now (the send mode changed since: published as usual)
+        if r.is_some() != (mode != SendMode::Original) || o.is_some() != (mode != SendMode::Rendered) {
+            return Ok(None);
+        }
+        // and it is still there, out of the trash
+        let mut hearted = false;
+        for id in r.iter().chain(o.iter()) {
+            match self.client.asset(id) {
+                Ok(a) if !a.is_trashed => hearted |= Some(id) == r.as_ref() && a.is_favorite,
+                Ok(_) | Err(ImmichError::NotFound(_)) => return Ok(None),
+                Err(e) => return Err(err(e)),
             }
         }
-        Ok(Published::new(remote_id(render.as_deref(), original.as_deref(), own)))
+        let album = self.album()?;
+        let ids: Vec<String> = r.iter().chain(o.iter().filter(|x| Some(**x) != r)).map(|x| x.to_string()).collect();
+        self.client.album_add(&album, &ids).map_err(err)?;
+        let replaced = match previous {
+            Some(prev) => self.retire(prev, r, o, hearted, &album)?,
+            None => None,
+        };
+        // the same asset, so the same mark: the app uploaded it or it didn't
+        Ok(Some(Published { remote_id: remote_id(r, o, render_is_own(sibling)), sidecars: Vec::new(), replaced }))
     }
 
     fn comments(&mut self, remote_id: &str) -> Result<Vec<Comment>, PublishError> {
