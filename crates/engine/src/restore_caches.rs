@@ -43,7 +43,8 @@ impl CacheOps for EngineCaches {
     }
 
     fn fingerprint(&self, photo: &PhotoFacts) -> u64 {
-        lcc_ml::fingerprint(&crate::media::content_key_of(photo.content_hash.as_deref(), &photo.source, photo.file_size))
+        let browsed = crate::media::browsed_when(photo.local, photo.captured.as_deref(), photo.captured_fallback.as_deref());
+        lcc_ml::fingerprint(&crate::media::content_key_of(photo.content_hash.as_deref(), &photo.source, photo.file_size, browsed))
     }
 
     fn rework(&self, job: &CacheJob<'_>) -> Result<CacheResult, String> {

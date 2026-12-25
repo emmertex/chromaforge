@@ -2321,6 +2321,11 @@ impl LccApp {
         }
         if let Ok(v) = &r {
             edit_in::after_command(self, id, v);
+            // a command that brought photos in without reading them (Add to My Photos, Import
+            // Alternatives): the background reader reads their originals now, not at the next launch
+            if v.get("originalsToRead").and_then(Value::as_u64).is_some_and(|n| n > 0) {
+                read_originals::wake(self);
+            }
         }
         if r.is_ok() && matches!(id, "faces.splitUnknown" | "faces.maintain") {
             self.caches.faces_epoch = self.caches.faces_epoch.wrapping_add(1);

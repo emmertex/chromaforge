@@ -134,3 +134,49 @@ fn files_read_ahead_are_used_by_the_next_batches_each_read_once() {
     read.dedup();
     assert_eq!((n, read.len()), (9, 9), "each original read once: {read:?}");
 }
+
+/// Add to My Photos brings a browsed photo in without reading it (issue #2522: a browse may leave it
+/// without hashes): the reply's `originalsToRead` wakes the reader, which reads it now, not at the
+/// next launch.
+#[test]
+fn add_to_my_photos_wakes_the_reader_for_a_photo_browsed_without_hashes() {
+    let dir = Dir(std::env::temp_dir().join(format!("lc-ui-read-originals-add-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    let card = dir.0.join("card");
+    std::fs::create_dir_all(&card).unwrap();
+    let o = lcc_engine::export::ExportOptions { format: lcc_engine::export::ExportFormat::Png, ..Default::default() };
+    let img = lcc_raster::Rgba8::from_fn(16, 12, |x, y| [(x * 9) as u8, (y * 11) as u8, 40, 255]);
+    std::fs::write(card.join("c.png"), lcc_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+    let mut session = lcc_engine::Session::new().with_fs();
+    session.open_library(dir.0.join("lib"), false).unwrap();
+    session.execute("library.import", &json!({"paths": [card.to_string_lossy()], "mode": "add", "local": true})).unwrap();
+    let p = session.catalog.photos().find(|p| p.local).expect("a browsed record").clone();
+    // as a sparse read leaves a raw: no hashes
+    session
+        .catalog
+        .apply(Op::SetContent {
+            id: p.id,
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size,
+            content_hash: None,
+            preview_only: None,
+            preview_checked: p.preview_checked.clone(),
+        })
+        .unwrap();
+    let mut app = LccApp::new(session, Default::default());
+    let ctx = egui::Context::default();
+    let started = std::time::Instant::now();
+    while !app.ui.originals.settled() {
+        assert!(started.elapsed() < Duration::from_secs(10), "the reader never settled");
+        crate::read_originals::tick(&mut app);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.tasks.is_empty(), "a browsed record is not the reader's");
+    let r = app.run("photo.addToLibrary", json!({"ids": [p.id.0]})).unwrap();
+    assert_eq!(r["originalsToRead"], 1, "{r}");
+    assert!(!app.ui.originals.settled(), "the reply woke the reader");
+    crate::read_originals::tick(&mut app);
+    assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(10)));
+    assert!(app.session.catalog.photo(p.id).unwrap().content_hash.is_some(), "read now, not at the next launch");
+}
