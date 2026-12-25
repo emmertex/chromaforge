@@ -610,16 +610,18 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
     let list = app.session.execute("editIn.presets", &json!({})).ok();
     let open = !crate::dialog_frame::esc_closes_in(app.ui.dialog.is_some(), app.text_focus, ctx, egui::Id::new("edit-in-presets"));
     let mut closed = false;
+    let window_id = egui::Id::new("edit-in-presets");
     let shown = egui::Window::new(tr("Edit In Presets"))
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
-        .default_width(420.0)
         .collapsible(false)
-        .held(egui::Id::new("edit-in-presets"), None)
+        .held(crate::dialog_window::Kind::Form, window_id, 420.0)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, tr("Edit In Presets"), Some("edit-in-presets:close")) {
                 closed = true;
             }
+            let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
+            layout.body(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (kind, builtin) in [("builtin", true), ("user", false)] {
                     for p in list.as_ref().and_then(|l| l[kind].as_array()).into_iter().flatten() {
@@ -712,6 +714,8 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                 }
                 ui.label(egui::RichText::new(tr("Each item opens the selected photos in the editor with one start. {file} in the arguments marks where their paths go; an item's arguments follow the preset's own.")).small().weak());
             }
+            });
+            layout.footer(ui, |ui| {
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button(tr("Save Preset")).clicked() {
@@ -722,7 +726,9 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                     let r = app.session.execute("editIn.deletePreset", &json!({"name": st.draft.name.trim()})).map_err(|e| e.to_string());
                     outcome(st, r, "Preset deleted");
                 }
-                if ui.button(tr("Edit In")).clicked() {
+                let edit = ui.button(tr("Edit In"));
+                crate::widgets::register(ui.ctx(), "button:editInPresetsRun", edit.rect);
+                if edit.clicked() {
                     let mut p = st.draft.to_params();
                     if let Some(o) = p.as_object_mut() {
                         o.remove("name");
@@ -734,7 +740,9 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
             if !st.message.is_empty() {
                 ui.label(egui::RichText::new(&st.message).small());
             }
+            });
         });
+    crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|w| w.response.rect));
 
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
@@ -750,9 +758,8 @@ fn ask_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .held(egui::Id::new("edit-in-ask"), 380.0)
+        .held(crate::dialog_window::Kind::Question, egui::Id::new("edit-in-ask"), 380.0)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, tr("Edit Photo"), Some("edit-in-ask:close")) {
                 cancel = true;
@@ -1029,7 +1036,7 @@ fn actions_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .default_width(360.0)
-        .held(egui::Id::new("actions-panel"), None)
+        .held(crate::dialog_window::Kind::Palette, egui::Id::new("actions-panel"), None)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, tr("Actions"), Some("actions-panel:close")) {
                 closed = true;

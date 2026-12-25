@@ -1380,7 +1380,7 @@ fn mask_list_window(app: &mut LccApp, ctx: &egui::Context, id: PhotoId, d: &lcc_
         .default_width(280.0)
         .min_width(220.0)
         .max_height((usable.height() - 120.0).max(160.0))
-        .held(egui::Id::new("maskListWindow"), None)
+        .held(crate::dialog_window::Kind::Palette, egui::Id::new("maskListWindow"), None)
         .show(ctx, |ui| {
             register(ui.ctx(), "window:maskList", ui.max_rect());
             egui::ScrollArea::vertical().id_salt("maskListScroll").auto_shrink([false, true]).show(ui, |ui| {
@@ -2387,7 +2387,7 @@ fn roles_window(app: &mut LccApp, ctx: &egui::Context) {
         .map(|r| r.all.iter().take(ROLES_SHOWN).map(|b| (b.role.clone(), b.person.clone(), b.scope.words())).collect::<Vec<_>>())
         .map_err(String::clone);
     let window = egui::Window::new(tr("Roles")).open(&mut open).collapsible(false).resizable(false);
-    let shown = window.held(egui::Id::new("rolesWindow"), 320.0).page(listed).show(ctx, |ui| {
+    let shown = window.held(crate::dialog_window::Kind::Palette, egui::Id::new("rolesWindow"), 320.0).page(listed).show(ctx, |ui| {
         let t = Tokens::get(ui.ctx());
         let roles = match &*roles {
             Ok(roles) => roles,

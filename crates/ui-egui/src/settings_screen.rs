@@ -291,14 +291,12 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
     let pad = look.map_or(WINDOW_PAD, |s| s.grid.gutter);
     // (the new look opens wider: two columns of cards)
     let tabs_w = (if left { 0.0 } else { crate::panels::settings::tab_row_width(ctx) }).max(if look.is_some() { DENSE_WINDOW_W } else { 0.0 });
-    let mut size = crate::panels::settings::window_size(screen.shrink(pad), app.ui.settings.settings_size, tabs_w);
-    if look.is_some() {
-        // (the shell's own gutter around the body takes room from the window)
-        let more = Vec2::new(2.0 * pad, 2.0 * pad + look.map_or(0.0, |s| s.grid.header_h));
-        size.default += more;
-        size.min += more;
-        size.max += more;
-    }
+    // (kept as the size inside the frame and the header bar, which differ between the layouts)
+    let more = Vec2::new(2.0 * pad, 2.0 * pad + look.map_or(0.0, |s| s.grid.header_h));
+    let opens = crate::panels::settings::opens_at(tabs_w) + more;
+    let min = Vec2::from(crate::panels::settings::MIN_SIZE) + more;
+    let saved = crate::panels::settings::chosen_size(app.ui.settings.settings_size).map(|s| (Vec2::from(s) + more).into());
+    let mut kept: Option<[f32; 2]> = saved;
     let frame = match look {
         Some(s) => crate::look::rows::window_frame(s),
         None => egui::Frame::window(&ctx.global_style())
@@ -309,19 +307,18 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
     };
     // near the top; a window as tall as the screen allows sits in the middle of it instead, so its
     // bottom (and Close) stays on screen
-    let room = (screen.height() - size.default.y - 2.0 * pad) / 2.0;
+    let height = kept.map_or(opens.y, |s| s[1]).max(min.y).min(crate::dialog_window::largest(ctx).y);
+    let room = (screen.height() - height) / 2.0;
     let top = (screen.height() * 0.08).clamp(crate::dialog_frame::SCREEN_MARGIN, 96.0).min(room.max(0.0));
-    let shown = egui::Window::new(crate::i18n::tr("Settings"))
+    egui::Window::new(crate::i18n::tr("Settings"))
         .title_bar(false)
         .collapsible(false)
-        .resizable(true)
         .frame(frame)
-        .default_size(size.default)
-        .min_size(size.min)
-        .max_size(size.max)
         .pivot(Align2::CENTER_TOP)
         .default_pos(pos2(screen.center().x, screen.top() + top))
-        .held(Id::new(LAYER), None)
+        .held(crate::dialog_window::Kind::Form, Id::new(LAYER), opens.x)
+        .sized(opens, min)
+        .kept(&mut kept)
         .show(ctx, |ui| {
             if let Some(s) = look {
                 // the shared shell: the header bar with the title and a close key, then the body inside one gutter
@@ -376,12 +373,8 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
                 }
             });
         });
-    if let Some(w) = &shown {
-        crate::panels::settings::remember_size(
-            app,
-            w.response.rect.size() - Vec2::splat(2.0 * pad) - Vec2::new(0.0, look.map_or(0.0, |s| s.grid.header_h)),
-            size.default - if let Some(s) = look { Vec2::new(2.0 * pad, 2.0 * pad + s.grid.header_h) } else { Vec2::ZERO },
-        );
+    if let Some(size) = kept.filter(|_| kept != saved) {
+        app.ui.settings.settings_size = Some((Vec2::from(size) - more).round().into());
     }
     let layer = egui::LayerId::new(egui::Order::Middle, Id::new(LAYER));
     ctx.move_to_top(layer);

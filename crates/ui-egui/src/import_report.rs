@@ -363,11 +363,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .default_width(560.0)
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(crate::dialog_frame::usable_rect(ctx).center())
-        .max_height(crate::dialog_frame::max_window_height(ctx))
-        .held(id, None)
+        .held(crate::dialog_window::Kind::Content, id, 560.0)
         .show(ctx, |ui| {
             closed = crate::dialog_frame::card_header(ui, tr("Import Warnings"), Some("import-warnings:close"));
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, id);

@@ -211,7 +211,12 @@ fn the_manager_fits_the_screen_and_keeps_its_size() {
         let after = window(&h);
         assert!((after.width() - first.width()).abs() < 1.0, "stray drags don't widen it: {first:?} → {after:?}");
         assert!(after.right() <= screen[0] && after.left() >= 0.0, "{after:?}");
-        assert!(h.app.ui.presets_manager_size.is_some(), "its size is remembered");
+        assert_eq!(h.app.ui.presets_manager_size, None, "nobody gave it a size yet");
+        drag(&mut h, after.right_bottom() - egui::vec2(1.0, 1.0), after.right_bottom() - egui::vec2(61.0, 41.0));
+        let size = window(&h).size();
+        assert!(size.x < after.width() - 20.0 && size.y < after.height() - 10.0, "{after:?} to {size:?}");
+        let kept = h.app.ui.presets_manager_size.expect("its size is remembered");
+        assert!((egui::Vec2::from(kept) - size).length() < 1.5, "{kept:?} for {size:?}");
     }
 }
 

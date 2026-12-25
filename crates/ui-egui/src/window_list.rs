@@ -10,6 +10,17 @@ pub(crate) struct Window {
     pub id: Option<egui::Id>,
 
     pub checked: Option<egui::Id>,
+
+    /// The window itself, or each dialog it shows.
+    pub shows: Vec<Shown>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Shown {
+    pub name: String,
+    pub content: String,
+    pub width: Option<f32>,
+    pub compact_width: Option<f32>,
 }
 
 pub(crate) static WINDOWS: LazyLock<Vec<Window>> = LazyLock::new(|| {
@@ -21,6 +32,17 @@ pub(crate) static WINDOWS: LazyLock<Vec<Window>> = LazyLock::new(|| {
         .iter()
         .map(|w| {
             let name = s(w, "name").expect("a name");
+            let width = |w: &serde_json::Value, k: &str| w.get(k).and_then(serde_json::Value::as_f64).map(|n| n as f32);
+            let shown = |w: &serde_json::Value| Shown {
+                name: s(w, "name").expect("a name"),
+                content: s(w, "content").expect("what it holds"),
+                width: width(w, "width"),
+                compact_width: width(w, "compactWidth"),
+            };
+            let shows = match w.get("shows").and_then(serde_json::Value::as_array) {
+                Some(dialogs) => dialogs.iter().map(shown).collect(),
+                None => vec![shown(w)],
+            };
             let modal = s(w, "kind").as_deref() == Some("modal");
             let parts: Vec<&str> =
                 w.get("id").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
@@ -31,6 +53,7 @@ pub(crate) static WINDOWS: LazyLock<Vec<Window>> = LazyLock::new(|| {
                 checked: id.filter(|_| modal && w.get("notModalWhen").is_none()),
                 name,
                 modal,
+                shows,
             }
         })
         .collect()

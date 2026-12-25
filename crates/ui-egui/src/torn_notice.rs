@@ -126,10 +126,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
-        .resizable(false)
         .frame(frame)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .held(id, 456.0)
+        .held(crate::dialog_window::Kind::Question, id, 456.0)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, tr("Catalog opened again"), None);

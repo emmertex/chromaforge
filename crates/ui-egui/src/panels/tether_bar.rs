@@ -214,7 +214,7 @@ fn live_view(app: &mut LccApp, ctx: &egui::Context, cam: &Value) {
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .default_width(520.0)
-        .held(egui::Id::new("tether-live-window"), None)
+        .held(crate::dialog_window::Kind::Palette, egui::Id::new("tether-live-window"), None)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, crate::i18n::tr("Live View"), Some("tether-live-window:close")) {
                 open = false;
@@ -306,8 +306,7 @@ fn settings_window(app: &mut LccApp, ctx: &egui::Context) {
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
-        .held(window_id, 380.0)
+        .held(crate::dialog_window::Kind::Form, window_id, 380.0)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, crate::i18n::tr("Tethered Capture Settings"), Some("tether-settings:close")) {
                 open = false;

@@ -1,13 +1,15 @@
-//! How the app's dialogs get their width (`docs/dialog-windows.md`).
+//! How the app's dialogs get their size (`docs/dialog-windows.md`).
 //!
 //! egui sizes a window from its content of the frame before and lays the content out in that size, so a row a few
 //! points wider than its room widens the window with every frame. Here the width goes one way only: it is measured
 //! once when the window opens, held while it is open, and the content is laid out in it and can't change it. It is
 //! measured again when something the layout depends on changes ([`Key`]).
+//!
+//! What a window holds ([`Kind`]) decides whether the user can drag its sides; once they have, its size is theirs.
 
 use std::hash::{Hash, Hasher};
 
-use egui::{Context, Id, InnerResponse, Rect, Ui, UiBuilder, vec2};
+use egui::{Context, Id, InnerResponse, Rect, Ui, UiBuilder, Vec2, vec2};
 
 use crate::dialog_frame::SCREEN_MARGIN;
 
@@ -18,6 +20,10 @@ const NARROW_W: f32 = 240.0;
 /// The height the content is offered. It takes what it needs, so the height follows the content both ways; were it
 /// offered the window's own, a row of keys centred in its room would keep all of it (egui opens a window 400 tall).
 const ROOM_H: f32 = 32.0;
+/// The least height offered to content whose lists take what the window has left.
+const LISTS_H: f32 = 360.0;
+/// On a screen too short for the margins the window may take this much of it.
+const SHORT_H: f32 = 160.0;
 /// An overshoot too small to see.
 const SLACK: f32 = 0.5;
 /// The pass (counted from 0) whose content is measured: the first lays out what remembers its size (grids, the
@@ -46,35 +52,67 @@ struct Held {
     /// How far its content ran past its width when it was widened for that. A row that overshoots any width it is given
     /// does so again in the new one, which is no reason to widen it again.
     answered: f32,
+    /// The height it is drawn at, once known, when its sides can be dragged, and how much of that is the frame's.
+    height: Option<f32>,
+    chrome: f32,
     /// Passes drawn with this key.
     passes: u8,
     /// The pass it was last drawn in: a window not drawn in the pass before has been closed since.
     last: u64,
 }
 
-/// Gives a window a width that is held ([`HeldWindow`]).
-pub trait HoldWidth<'open> {
-    /// The window, with the egui id `id`, opening `width` points wide (frame included), or as much wider as its content
-    /// needs, within the screen. `None`: it sizes itself, as one the user can resize or a phone's sheet does.
-    fn held(self, id: Id, width: impl Into<Option<f32>>) -> HeldWindow<'open>;
+/// What a window holds, which decides whether the user can resize it (docs/dialog-windows.md has the rule).
+/// `windows.json` lists each window's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// An answer or a confirmation: as large as its text and keys, and no more.
+    Question,
+    /// Fields and settings: resizable.
+    Form,
+    /// A list, a grid, a preview or an editor: resizable.
+    Content,
+    /// A tool beside the photo, not a dialog: it says for itself which of its sides can be dragged.
+    Palette,
 }
 
-impl<'open> HoldWidth<'open> for egui::Window<'open> {
-    fn held(self, id: Id, width: impl Into<Option<f32>>) -> HeldWindow<'open> {
-        HeldWindow { window: self.id(id), id, width: width.into(), page: 0, lists: false }
+impl Kind {
+    /// The user can drag the window's sides, both ways, and its size is then theirs.
+    pub fn resizable(self) -> bool {
+        matches!(self, Self::Form | Self::Content)
     }
 }
 
-/// A window whose width is measured when it opens and held while it is open: every dialog the user can't resize.
+/// The smallest the user can make a window that names no smallest size of its own.
+pub const MIN_SIZE: Vec2 = vec2(280.0, 160.0);
+
+/// Gives a window a size that is held ([`HeldWindow`]).
+pub trait HoldWidth<'open> {
+    /// The window, with the egui id `id`, opening `width` points wide (frame included), or as much wider as its content
+    /// needs, within the screen. `None`: its size is not held, as a phone's sheet or a palette with its own.
+    fn held(self, kind: Kind, id: Id, width: impl Into<Option<f32>>) -> HeldWindow<'open>;
+}
+
+impl<'open> HoldWidth<'open> for egui::Window<'open> {
+    fn held(self, kind: Kind, id: Id, width: impl Into<Option<f32>>) -> HeldWindow<'open> {
+        HeldWindow { window: self.id(id), kind, id, width: width.into(), page: 0, lists: false, opens: None, min: MIN_SIZE, sizes: id, kept: None }
+    }
+}
+
+/// A window whose size is measured when it opens and held while it is open, until the user drags one of its sides.
 pub struct HeldWindow<'open> {
     window: egui::Window<'open>,
+    kind: Kind,
     id: Id,
     width: Option<f32>,
     page: u64,
     lists: bool,
+    opens: Option<Vec2>,
+    min: Vec2,
+    sizes: Id,
+    kept: Option<&'open mut Option<[f32; 2]>>,
 }
 
-impl HeldWindow<'_> {
+impl<'open> HeldWindow<'open> {
     /// Which of the window's pages (steps, questions) is shown: each is measured on its own.
     pub fn page(mut self, page: impl Hash) -> Self {
         let mut h = std::hash::DefaultHasher::new();
@@ -89,17 +127,51 @@ impl HeldWindow<'_> {
         self
     }
 
+    /// It opens at this size, both ways, instead of measuring its content, which fills it; the user can make it as small
+    /// as `min`. (Sizes are the window's own, frame included.)
+    pub fn sized(mut self, opens: Vec2, min: Vec2) -> Self {
+        self.width = Some(opens.x);
+        self.opens = Some(opens);
+        self.min = min;
+        self
+    }
+
+    /// One window that shows several dialogs: the size the user gives each is its own.
+    pub fn size_of(mut self, dialog: impl Hash + std::fmt::Debug) -> Self {
+        self.sizes = self.id.with(dialog);
+        self
+    }
+
+    /// The size the user gave it is kept here (across starts, when the app writes it down), not only while the app runs.
+    pub fn kept(mut self, size: &'open mut Option<[f32; 2]>) -> Self {
+        self.kept = Some(size);
+        self
+    }
+
     pub fn show<R>(self, ctx: &Context, add: impl FnOnce(&mut Ui) -> R) -> Option<InnerResponse<Option<R>>> {
-        let Self { window, id, width, page, lists } = self;
+        let Self { window, kind, id, width, page, lists, opens, min, sizes, kept } = self;
         // (below the title bar: opened, moved and sized)
-        let window = window.constrain_to(crate::dialog_frame::usable_rect(ctx));
+        let usable = crate::dialog_frame::usable_rect(ctx);
+        let window = window.constrain_to(usable);
         let Some(asked) = width else {
-            let shown = window.show(ctx, add);
+            crate::dialog_frame::set_fills(ctx, id, false);
+            let shown = if kind == Kind::Palette { window } else { window.resizable(false) }.show(ctx, add);
             #[cfg(test)]
-            note(ctx, id, None);
+            note(ctx, id, kind, None, None);
             return shown;
         };
         let screen = ctx.content_rect().size();
+        let max = largest(ctx);
+        // (never so short that the keys at its foot are out of it)
+        let min = vec2(min.x, min.y.max(crate::dialog_frame::least_height(ctx, id))).min(max);
+        let dragged = kind.resizable() && side_dragged(ctx, id);
+        let user = user_size(ctx, sizes, kept, dragged);
+        if dragged || (kind.resizable() && (user.is_some() || opens.is_some())) {
+            // (clamped each time it is used and kept as the user left it, so it is back once the screen allows)
+            let size = user.or(opens).unwrap_or(max).max(min).min(max);
+            return show_filled(window, ctx, id, kind, Sizes { size, min, max, user, at: sizes, dragged }, asked, add);
+        }
+        crate::dialog_frame::set_fills(ctx, id, false);
         let key = Key {
             page,
             text: crate::theme::ui_font_size(ctx),
@@ -109,7 +181,7 @@ impl HeldWindow<'_> {
             screen: [screen.x.round() as i32, screen.y.round() as i32],
             look: crate::look::active(ctx),
         };
-        let room = room(screen.x);
+        let room = max.x;
         let at = id.with("held-width");
         let now = ctx.cumulative_pass_nr();
         let open = ctx.data(|d| d.get_temp::<Held>(at)).filter(|h| now <= h.last.saturating_add(1));
@@ -118,19 +190,31 @@ impl HeldWindow<'_> {
         let resized = |h: &Held| h.asked == asked && h.key == Key { screen: h.key.screen, ..key };
         let mut held = match open {
             Some(h) if h.key == key => h,
-            Some(h) if resized(&h) => Held { key, width: within(h.wanted, room), passes: 0, ..h },
-            _ => Held { key, width: within(asked, room), asked, wanted: asked, answered: SLACK, passes: 0, last: now },
+            Some(h) if resized(&h) => Held { key, width: within(h.wanted, room), passes: 0, height: None, ..h },
+            _ => Held { key, width: within(asked, room), asked, wanted: asked, answered: SLACK, passes: 0, height: None, chrome: 0.0, last: now },
         };
         let width = held.width;
-        let mut over = 0.0;
-        let shown = window.default_width(width).min_width(width).max_width(width).show(ctx, |ui| {
+        let (mut over, mut took_h) = (0.0, 0.0);
+        let window = window.default_width(width).min_width(width).max_width(width);
+        // (egui gives a window whose sides can be dragged the largest height its content ever had: it is told the height)
+        let window = match held.height.filter(|_| kind.resizable()) {
+            Some(h) => window.resizable(true).min_height(h).max_height(h),
+            None => window.resizable(false),
+        };
+        let shown = window.show(ctx, |ui| {
             // the content gets a region of its own: what it takes beyond the width can't reach the window's size
-            let given = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), if lists { ui.available_height() } else { ROOM_H }));
+            let room_h = match lists {
+                true if kind.resizable() => ui.available_height().max(LISTS_H.min(max.y)),
+                true => ui.available_height(),
+                false => ROOM_H,
+            };
+            let given = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), room_h));
             let mut content = ui.new_child(UiBuilder::new().max_rect(given));
             let out = add(&mut content);
             let took = content.min_rect();
             over = took.right() - given.right();
-            ui.advance_cursor_after_rect(Rect::from_min_size(given.min, vec2(given.width(), took.height())));
+            took_h = took.height();
+            ui.advance_cursor_after_rect(Rect::from_min_size(given.min, vec2(given.width(), took_h)));
             out
         });
         if held.passes == MEASURED_PASS && over > held.answered {
@@ -150,13 +234,132 @@ impl HeldWindow<'_> {
             // (egui may draw the measured pass in this same frame, so the first isn't seen)
             ctx.request_discard("dialog width not measured yet");
         }
+        if let Some(w) = shown.as_ref().filter(|_| kind.resizable() && held.passes >= MEASURED_PASS) {
+            let size = w.response.rect.size();
+            match held.height {
+                None => (held.chrome, held.height) = (size.y - took_h, Some(size.y)),
+                Some(h) if (took_h + held.chrome - h).abs() > SLACK => {
+                    held.height = Some(took_h + held.chrome);
+                    ctx.request_discard("dialog height changed");
+                    ctx.request_repaint();
+                }
+                Some(_) => {}
+            }
+            ctx.data_mut(|d| d.insert_temp(sizes.with(OPENED), size));
+        }
         held.passes = held.passes.saturating_add(1);
         held.last = now;
         ctx.data_mut(|d| d.insert_temp(at, held));
         #[cfg(test)]
-        note(ctx, id, Some(over));
+        note(ctx, id, kind, Some(over), Some(asked));
         shown
     }
+}
+
+/// The size of a window whose content fills it, and what the user can make of it.
+struct Sizes {
+    size: Vec2,
+    min: Vec2,
+    max: Vec2,
+    /// The size the user gave it, as they left it.
+    user: Option<Vec2>,
+    /// The key its sizes are under.
+    at: Id,
+    /// The user is dragging one of its sides.
+    dragged: bool,
+}
+
+/// Shows a window at the size the user gave it, or the one it opens at: its content is laid out in that and can't change it.
+fn show_filled<'open, R>(
+    window: egui::Window<'open>,
+    ctx: &Context,
+    id: Id,
+    kind: Kind,
+    sizes: Sizes,
+    asked: f32,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<InnerResponse<Option<R>>> {
+    let Sizes { size, min, max, user, at, dragged } = sizes;
+    crate::dialog_frame::set_fills(ctx, id, true);
+    let window = window.resizable(true);
+    // (only while a side is dragged does egui decide the size)
+    let window = if dragged { window.min_size(min).max_size(max) } else { window.default_size(size).min_size(size).max_size(size) };
+    let mut sizing = false;
+    let shown = window.show(ctx, |ui| {
+        // (when a drag starts egui lays the content out once, unseen, as narrow as it goes: the least width it can have)
+        sizing = ui.is_sizing_pass();
+        let given = Rect::from_min_size(ui.cursor().min, ui.available_size().max(Vec2::ZERO));
+        let mut content = ui.new_child(UiBuilder::new().max_rect(given));
+        let out = add(&mut content);
+        let w = if sizing { content.min_rect().width() } else { given.width() };
+        ui.advance_cursor_after_rect(Rect::from_min_size(given.min, vec2(w, given.height())));
+        out
+    });
+    if let Some(w) = shown.as_ref().filter(|_| !sizing) {
+        let now = w.response.rect.size();
+        crate::dialog_frame::note_least_height(ctx, id, now.y);
+        if dragged {
+            // (a press on a side that moves nothing gives no size, and a side that isn't moved keeps the one it had,
+            // which a small screen may be cutting)
+            let before = ctx.data(|d| d.get_temp::<Vec2>(at.with(OPENED))).unwrap_or(now);
+            let moved = [(now.x - before.x).abs() > SLACK, (now.y - before.y).abs() > SLACK];
+            if moved[0] || moved[1] {
+                let left = user.unwrap_or(now);
+                let size = vec2(if moved[0] { now.x } else { left.x }, if moved[1] { now.y } else { left.y });
+                // (once moved, a side stays the user's, back where it was as well)
+                let before = vec2(if moved[0] { f32::INFINITY } else { before.x }, if moved[1] { f32::INFINITY } else { before.y });
+                ctx.data_mut(|d| {
+                    d.insert_temp(at.with(USER), size);
+                    d.insert_temp(at.with(OPENED), before);
+                });
+            }
+        } else {
+            ctx.data_mut(|d| d.insert_temp(at.with(OPENED), now));
+        }
+    }
+    #[cfg(test)]
+    note(ctx, id, kind, None, Some(asked));
+    #[cfg(not(test))]
+    let _ = (kind, asked);
+    shown
+}
+
+/// The key under which a window's size is while the user hasn't changed it.
+const OPENED: &str = "opened-size";
+/// The key under which the size the user gave a window is.
+const USER: &str = "user-size";
+
+/// The size the user gave a window, under the key `id`, unclamped. A drag's is written to where it is `kept` once it ends.
+fn user_size(ctx: &Context, id: Id, kept: Option<&mut Option<[f32; 2]>>, dragged: bool) -> Option<Vec2> {
+    let given = ctx.data(|d| d.get_temp::<Vec2>(id.with(USER)));
+    let Some(kept) = kept else { return given };
+    if dragged {
+        return given.or(usable_size(*kept));
+    }
+    if let Some(size) = given {
+        *kept = Some([size.x.round(), size.y.round()]);
+        ctx.data_mut(|d| d.remove::<Vec2>(id.with(USER)));
+    }
+    usable_size(*kept)
+}
+
+/// A size read from the settings, when it is one.
+fn usable_size(size: Option<[f32; 2]>) -> Option<Vec2> {
+    size.map(Vec2::from).filter(|s| s.is_finite() && s.min_elem() > 0.0)
+}
+
+/// Whether the user is dragging a side or a corner of the window `id` (egui's own ids for them, `containers/window.rs`).
+fn side_dragged(ctx: &Context, id: Id) -> bool {
+    const SIDES: [&str; 8] = ["left", "right", "top", "bottom", "right_bottom", "right_top", "left_bottom", "left_top"];
+    let on = ctx.dragged_id().is_some_and(|dragged| {
+        [egui::Order::Middle, egui::Order::Foreground].into_iter().any(|order| {
+            let side = Id::new(egui::LayerId::new(order, id)).with("edge_drag");
+            SIDES.iter().any(|s| side.with(*s) == dragged)
+        })
+    });
+    // (egui applies a drag's last step in the pass after it, so that one counts as well)
+    let was = ctx.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(id.with("side-dragged")), on));
+    on || was
 }
 
 /// A window as it was last drawn, for the tests.
@@ -167,17 +370,20 @@ pub(crate) struct Drawn {
     pub rect: Rect,
     /// How far its content ran past the width it holds (that much is cut off); `None`: its width isn't held.
     pub over: Option<f32>,
+    pub kind: Kind,
+    /// The width it asks to open at.
+    pub asked: Option<f32>,
     pass: u64,
 }
 
 #[cfg(test)]
-fn note(ctx: &Context, id: Id, over: Option<f32>) {
+fn note(ctx: &Context, id: Id, kind: Kind, over: Option<f32>, asked: Option<f32>) {
     let Some(rect) = ctx.memory(|m| m.area_rect(id)) else { return };
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| {
         let all: &mut Vec<Drawn> = d.get_temp_mut_or_default(Id::new("windows-drawn"));
         all.retain(|w| w.id != id);
-        all.push(Drawn { id, rect, over, pass });
+        all.push(Drawn { id, rect, over, kind, asked, pass });
     });
 }
 
@@ -196,6 +402,19 @@ fn room(screen_w: f32) -> f32 {
         return FALLBACK_W;
     }
     (screen_w - 2.0 * SCREEN_MARGIN).max(screen_w.min(NARROW_W)).max(1.0)
+}
+
+/// The largest the user can make a window, and the largest one opens at.
+pub fn largest(ctx: &Context) -> Vec2 {
+    vec2(room(ctx.content_rect().width()), tallest(crate::dialog_frame::usable_rect(ctx).height()))
+}
+
+/// The tallest a window whose content fills it may be in an area `usable_h` tall.
+fn tallest(usable_h: f32) -> f32 {
+    if !usable_h.is_finite() || usable_h <= 0.0 {
+        return SHORT_H;
+    }
+    (usable_h - 2.0 * SCREEN_MARGIN).max(usable_h.min(SHORT_H)).max(1.0)
 }
 
 /// `width` as a window can use it: a number, and no wider than `room`.

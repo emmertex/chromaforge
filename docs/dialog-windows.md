@@ -65,14 +65,168 @@ Read in egui's source, `containers/window.rs`, `resize.rs`, `area.rs` and `modal
    (`dialog_frame::ModalLayout`). The content is offered a short room, since a row of keys centred in its room takes
    all of it, and the window would never be shorter than the 400 points egui opens it at. The windows whose lists
    share the height that is left (every `Dialog`) are offered that instead.
-5. An axis the user can resize is the user's: `held(id, None)` leaves the window to egui, and its size is kept within
-   the screen by whoever opens it. A phone's sheet is as wide as the phone.
+5. Once the user drags a side, that size is theirs (below). A phone's sheet is as wide as the phone, and a palette
+   asks for no width: `held(kind, id, None)` leaves it to egui.
 
 Waiting for a size to settle and keeping that was considered and rejected: a window that grows never settles.
 
 The cost is one extra layout pass in the frame a dialog opens (egui draws it again before showing it), and a third in
 the next frame when the content needed more than the width asked for. After that a dialog is laid out once per frame,
 as before.
+
+## Which windows can be resized
+
+**What a window holds decides whether it can be resized, in both directions or not at all.** A *question* (a few words
+and keys) can't. A *form* (fields and controls to fill in) and *content* (a list, a grid, a preview or an editor) can,
+both ways. A *palette* (a tool that stays beside the photo) has the sides its tool needs. Each window names what it
+holds, `dialog_window::Kind`, in its `held(…)`, and gets its sides from that; none calls `resizable` itself but a
+palette.
+
+What the user gives a window by dragging a side:
+
+- It is theirs. No change of text size, language or content moves it.
+- It is kept while the app runs, for each dialog by itself: a dialog opened again has the size it was given. A few are
+  written to the settings (*across starts* in the table).
+- Each time it is used it is held to the screen, less its margins, and to the window's smallest size, but what is kept
+  is what the user gave. So a smaller screen shows the window smaller, and it has its size back on the larger one.
+- Dragged in one direction only, a window keeps the size it had in the other.
+- Room given to the height goes to the body, and the footer stays at the bottom. Made shorter, the body scrolls. The
+  smallest height is the one in the table, or more where the header, the footer and a little of the body need more.
+
+The largest size of a dialog is the screen, less its margins. A palette stays within the screen; the Histogram leaves 40
+points of its width and Masks 120 of its height. Sizes are in points, with the window's frame. One
+number is a width: the height follows the content. A dialog of `Dialog` has the name it has
+in `state.rs`; two of those aren't there: `import` is a screen over the whole window, and `settings` is the Settings row.
+
+<!-- windows:start, made by `cargo xtask windows --write` -->
+
+| Window | Holds | Resizes | Opens at | Smallest | Size kept | Body scrolls |
+|---|---|---|---|---|---|---|
+| Catalog Opened Again | question | no | 456 | – | – | no |
+| Add Your Camera Roll? | question | no | 436 | – | – | no |
+| `catalog_ui.rs`: Welcome | form | both | 440 | 280 × 160 | until quit | yes |
+| `catalog_ui.rs`: New Catalog | form | both | 440 | 280 × 160 | until quit | yes |
+| `catalog_ui.rs`: Catalog Settings | form | both | 440 | 280 × 160 | until quit | yes |
+| `catalog_ui.rs`: Export as Catalog | form | both | 440 | 280 × 160 | until quit | yes |
+| `catalog_ui.rs`: Import from Another Catalog | form | both | 440 | 280 × 160 | until quit | yes |
+| `catalog_ui.rs`: the XMP conflict | question | no | 440 | – | – | yes |
+| `catalog_ui.rs`: Refine Photos | question | no | 440 | – | – | yes |
+| `catalog_ui.rs`: Restore Catalog from Backup | content | both | 440 | 280 × 160 | until quit | yes |
+| Review Comments | content | both | 560 | 280 × 160 | until quit | yes |
+| Find Duplicates | content | both | 820 | 280 × 160 | until quit | yes |
+| Edit In Presets | form | both | 420 | 280 × 160 | until quit | yes |
+| Edit Photo | question | no | 380 | – | – | no |
+| Actions | palette | both | 360 | – | until quit | yes |
+| Import Warnings | content | both | 560 | 280 × 160 | until quit | yes |
+| Edit Location | palette | no | 300 | – | – | no |
+| Getting Started | form | both | 596 | 280 × 160 | until quit | yes |
+| Edited Version Saved Again | question | no | 380 | – | – | no |
+| `dialogs.rs`: printReview | question | no | 380 | – | – | yes |
+| `dialogs.rs`: jobRefusal | question | no | 380 | – | – | yes |
+| `dialogs.rs`: publishService | form | both | 620 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: publishRepublish | question | no | 380 | – | – | yes |
+| `dialogs.rs`: cropOverlays | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: bookPrefs | form | both | 480 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: timelapse | form | both | 480 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: runPresets | form | both | 480 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: emailPhoto | form | both | 480 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: lightroomResult | content | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: contactSheet | form | both | 480 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: newAlbum | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: renameAlbum | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: textPrompt | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: captureTime | form | both | 440 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: labelNames | form | both | 440 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: renamePhoto | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: rename | form | both | 480 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: renameKeyword | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: renamePerson | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: keywordTag | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: keywordSet | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: keywordCategories | content | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: moveKeyword | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: deleteKeyword | question | no | 380 | – | – | yes |
+| `dialogs.rs`: mergeKeywords | content | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: autoStack | form | both | 480 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: advancedSearch | content | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: newSmartAlbum | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: whatsNew | content | both | 1140, or the screen | 280 × 160 | until quit | yes |
+| `dialogs.rs`: cull | form | both | 540 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: faceMaintenance | form | both | 580 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: qualityScanner | form | both | 540 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: denoiseModel | question | no | 380 | – | – | yes |
+| `dialogs.rs`: faceModel | question | no | 460 | – | – | yes |
+| `dialogs.rs`: systemInfo | content | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: dngValidation | content | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: update | question | no | 500 | – | – | yes |
+| `dialogs.rs`: allMetadata | content | both | 620 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: smartRules | content | both | 680 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: createPreset | form | both | 440 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: createPresetFolder | form | both | 440 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: copySettings | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: syncSettings | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: syncCopies | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: syncSnapshots | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: updatePreset | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: pasteSettings | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: export | form | both | 900, a window in the Compact layout only | 280 × 160 | until quit | yes |
+| `dialogs.rs`: enhance | content | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: merge | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: pixelShiftOffer | question | no | 380 | – | – | yes |
+| `dialogs.rs`: confirmDeleteSources | question | no | 380 | – | – | yes |
+| `dialogs.rs`: chartProfile | content | both | 900 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: samModel | question | no | 380 | – | – | yes |
+| `dialogs.rs`: aiModels | content | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: lightroomCatalog | question | no | 440 | – | – | yes |
+| `dialogs.rs`: lightroomDestination | form | both | 480 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: saveEffect | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: manageEffects | content | both | 560 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: presetsManager | content | both | 920 × four fifths of the screen, 900 at most | 560 × 360 | across starts | yes |
+| `dialogs.rs`: profileManager | content | both | 920 × four fifths of the screen, 900 at most | 560 × 360 | across starts | yes |
+| `dialogs.rs`: deleteEffects | question | no | 380 | – | – | yes |
+| `dialogs.rs`: genfillConsent | question | no | 380 | – | – | yes |
+| `dialogs.rs`: stopWaiting | question | no | 380 | – | – | yes |
+| `dialogs.rs`: vignettingCreateAnyway | question | no | 380 | – | – | yes |
+| `dialogs.rs`: vignettingReplace | question | no | 380 | – | – | yes |
+| `dialogs.rs`: confirmDelete | question | no | 380 | – | – | yes |
+| `dialogs.rs`: confirmPurge | question | no | 380 | – | – | yes |
+| `dialogs.rs`: confirmRemoval | question | no | 380 | – | – | yes |
+| `dialogs.rs`: movePhotos | question | no | 380 | – | – | yes |
+| `dialogs.rs`: moveFolder | question | no | 380 | – | – | yes |
+| `dialogs.rs`: deleteRejected | question | no | 380 | – | – | yes |
+| `dialogs.rs`: removeFolder | question | no | 380 | – | – | yes |
+| `dialogs.rs`: synchronizeFolder | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: about | question | no | 480 | – | – | yes |
+| `dialogs.rs`: shortcuts | content | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: viewOptions | form | both | 380, 700 in Compact | 280 × 160 | until quit | yes |
+| `dialogs.rs`: newPhotoDefault | form | both | 380 | 280 × 160 | until quit | yes |
+| `dialogs.rs`: watermark | form | both | 380 | 280 × 160 | until quit | yes |
+| Custom Metadata (over the Export, Export module and Publish Service settings) | form | both | 620 | 280 × 160 | until quit | yes |
+| Upgrading your catalog | question | no | 476 | – | – | no |
+| Opening your catalog | question | no | 476 | – | – | no |
+| A catalog that couldn't be opened | question | no | 500 | – | – | yes |
+| Open a Catalog (the catalog chooser) | content | both | 536 | 280 × 160 | until quit | yes |
+| A different signer | question | no | 420 | – | – | no |
+| Histogram (the floating histogram) | palette | width | 320 | 220 | until quit | no |
+| Masks (the detached mask list) | palette | both | 280 | 220 | until quit | yes |
+| Roles | palette | no | 320 | – | – | no |
+| The quit questions and the settings-file notice | question | no | 456 | – | – | yes |
+| Share the New Collection? | question | no | 420 | – | – | no |
+| Plug-in Manager | content | both | 850 × 640 | 650 × 420 | until quit | yes |
+| Allow Permission (a plug-in's permission question) | question | no | 420 | – | – | yes |
+| Install Plug-in | question | no | 420 | – | – | yes |
+| A plug-in's own window | form | both | 420 | 280 × 160 | until quit | yes |
+| Update (a plug-in update's question) | question | no | 380 | – | – | no |
+| Live View | palette | both | 520 | – | until quit | no |
+| Tethered Capture Settings | form | both | 380 | 280 × 160 | until quit | yes |
+| Identity Plate Editor | form | both | 560 | 280 × 160 | until quit | yes |
+| Settings | form | both | 900 × 1340 and its frame, wider for its row of tabs | 620 × 420 and its frame | across starts | yes |
+
+<!-- windows:end -->
+
+Before this rule, only these could be resized: Settings, the Presets and the Profile Manager, the Plug-in Manager, Find
+Duplicates, Import Warnings, Review Comments, Edit In Presets and a plug-in's own window, and Export in its width only.
+Every other form and content window in the table is new to it. No question could be, and none can now.
 
 ## Where a window may be
 
@@ -93,6 +247,13 @@ starts its Back key beside the window buttons (`topbar::window_buttons_width`).
 
 ## Adding a window
 
-Build it with `egui::Window::new(…)…held(id, width).show(ctx, …)`, and list it in `windows.json`. A window that shows
-one question or another names the one shown with `.page(…)`. One whose lists share the height the window has left adds
+Build it with `egui::Window::new(…)…held(kind, id, width).show(ctx, …)`, and list it in `windows.json` with what it holds
+and the size it opens at; then `cargo xtask windows --write` adds its row to the table above. `cargo xtask windows` fails
+when the code and the list disagree on the kind of a window or of a dialog in it, on a palette's sides, or on a width
+written as a number. The survey of every window (`tests_all_windows.rs`) checks the kind and the width again as each one
+opens. A new `Dialog` goes in `kind()` in `panels/dialogs.rs` and
+in the `shows` of its entry. Lay a form or content out with `dialog_frame::ModalLayout`, so its body takes the room the
+user gives it. A window that shows several dialogs gives each a size of its own with `.size_of(…)`; one that opens at a
+height as well as a width names both with `.sized(opens, least)`. A window that shows one question or another names the
+one shown with `.page(…)`. One whose lists share the height the window has left adds
 `.with_lists()`; a list of its own height sets both `max_height` and `min_scrolled_height`.

@@ -179,8 +179,7 @@ fn versions_ui(app: &mut LccApp, ctx: &egui::Context) {
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
-        .held(egui::Id::new("immich-resave"), 380.0)
+        .held(crate::dialog_window::Kind::Question, egui::Id::new("immich-resave"), 380.0)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, crate::i18n::tr("Edited Version Saved Again"), Some("immich-resave:close")) {
                 open = false;

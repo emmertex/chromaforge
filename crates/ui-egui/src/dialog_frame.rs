@@ -39,8 +39,58 @@ pub fn max_window_height(ctx: &egui::Context) -> f32 {
     (usable_rect(ctx).height() - 2.0 * SCREEN_MARGIN).max(MIN_BODY * 2.0)
 }
 
+/// Notes whether the window `id` has a height of its own (the user's, or the one it opens at), which its [`ModalLayout`]
+/// then fills, instead of being as tall as its content.
+pub fn set_fills(ctx: &egui::Context, id: Id, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(id.with("dialog-fills"), on));
+}
+
+/// Whether the window `id` has a height its content fills ([`set_fills`]).
+pub fn fills(ctx: &egui::Context, id: Id) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(id.with("dialog-fills"))).unwrap_or(false)
+}
+
+/// In a window with a height of its own: its body has `room` and needs `least`. The window is then never made shorter
+/// than leaves it that ([`least_height`]).
+pub fn note_body_room(ctx: &egui::Context, id: Id, room: f32, least: f32) {
+    ctx.data_mut(|d| d.insert_temp(id.with("dialog-body-short"), least - room));
+}
+
+/// After the window `id` was drawn `height` tall: how short it can be, by what [`note_body_room`] said of its body.
+pub(crate) fn note_least_height(ctx: &egui::Context, id: Id, height: f32) {
+    let Some(short) = ctx.data(|d| d.get_temp::<f32>(id.with("dialog-body-short"))) else { return };
+    remember(ctx, id.with("dialog-least-height"), (height + short).max(0.0));
+}
+
+/// The least height the window `id` was found to need, 0 when it isn't known.
+pub(crate) fn least_height(ctx: &egui::Context, id: Id) -> f32 {
+    ctx.data(|d| d.get_temp::<f32>(id.with("dialog-least-height"))).unwrap_or(0.0)
+}
+
+fn filled_body_key() -> Id {
+    Id::new("dialog-filled-body")
+}
+
+/// The height for the one list of a dialog's body when the window has a height of its own: what the rest of the body
+/// leaves of it (as measured last frame), at least `least`. `None` in a window that is as tall as its content.
+pub fn filled_list(ui: &Ui, preferred: f32, least: f32) -> Option<f32> {
+    let (id, room) = ui.ctx().data(|d| d.get_temp::<Option<(Id, f32)>>(filled_body_key())).flatten()?;
+    let key = id.with("dialog-filled-list");
+    let (last, content) =
+        ui.ctx().data(|d| (d.get_temp::<f32>(key).unwrap_or(preferred), d.get_temp::<f32>(id.with("dialog-body-height")).unwrap_or(room)));
+    // (under a point is rounding)
+    let spare = if (room - content).abs() > 1.0 { room - content } else { 0.0 };
+    let h = (last + spare).min(room).max(least);
+    remember(ui.ctx(), key, h);
+    Some(h)
+}
+
 pub struct ModalLayout {
     id: Id,
+    /// The window has a height of its own: the body takes what the header and the footer leave of it.
+    fills: bool,
+    /// The width of the window's content.
+    width: f32,
 
     max_content: f32,
     top: f32,
@@ -52,21 +102,27 @@ impl ModalLayout {
         Self::begin_with_max(ui, id, max_window_height(ui.ctx()))
     }
 
-    pub fn begin_below(ui: &Ui, id: Id, top: f32) -> Self {
-        let room = (usable_rect(ui.ctx()).height() - top.max(0.0) - SCREEN_MARGIN).max(MIN_BODY * 2.0);
-        Self::begin_with_max(ui, id, room)
-    }
-
     fn begin_with_max(ui: &Ui, id: Id, max_window: f32) -> Self {
+        let (top, width) = (ui.cursor().top(), ui.available_width());
+        if fills(ui.ctx(), id) {
+            // (the body and the footer are a space apart)
+            let max_content = ui.max_rect().bottom() - top - ui.spacing().item_spacing.y;
+            return Self { id, fills: true, width, max_content, top, body_bottom: None };
+        }
         let chrome = ui.ctx().data(|d| d.get_temp::<f32>(id.with("dialog-chrome"))).unwrap_or(GUESS_CHROME);
         let max_content = max_window - chrome.clamp(0.0, 400.0);
-        Self { id, max_content, top: ui.cursor().top(), body_bottom: None }
+        Self { id, fills: false, width, max_content, top, body_bottom: None }
     }
 
+    /// The most room there is for the body.
     pub fn body_max_height(&self, ui: &Ui) -> f32 {
         let footer = ui.ctx().data(|d| d.get_temp::<f32>(self.id.with("dialog-footer"))).unwrap_or(GUESS_FOOTER);
         let header = (ui.cursor().top() - self.top).max(0.0);
-        (self.max_content - header - footer.clamp(0.0, 400.0)).max(MIN_BODY)
+        let room = self.max_content - header - footer.clamp(0.0, 400.0);
+        if self.fills {
+            note_body_room(ui.ctx(), self.id, room, MIN_BODY);
+        }
+        room.max(MIN_BODY)
     }
 
     pub fn body<R>(&mut self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -75,7 +131,10 @@ impl ModalLayout {
         let last = ui.ctx().data(|d| d.get_temp::<f32>(key));
 
         let content = egui::UiBuilder::new().id(self.id.with("dialog-body-content"));
-        let (out, height) = if last.is_some_and(|h| h > max) {
+        // (for a list in it that takes the height the rest leaves: `filled_list`)
+        let room = self.fills.then_some((self.id, max));
+        ui.ctx().data_mut(|d| d.insert_temp(filled_body_key(), room));
+        let (out, height) = if self.fills || last.is_some_and(|h| h > max) {
             let out = egui::ScrollArea::vertical()
                 .id_salt(self.id.with("dialog-body"))
                 .max_height(max)
@@ -88,6 +147,7 @@ impl ModalLayout {
             let out = ui.scope_builder(content, add).inner;
             (out, ui.min_rect().bottom() - top)
         };
+        ui.ctx().data_mut(|d| d.insert_temp(filled_body_key(), None::<(Id, f32)>));
         self.body_bottom = Some(ui.cursor().top());
         remember(ui.ctx(), key, height);
         out
@@ -95,7 +155,14 @@ impl ModalLayout {
 
     pub fn footer<R>(&mut self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         let start = self.body_bottom.unwrap_or_else(|| ui.cursor().top());
-        let out = add(ui);
+        let out = if self.fills {
+            // (a body that is wider than the window doesn't push the keys out of it)
+            let width = self.width.min(ui.available_width());
+            let room = Rect::from_min_size(ui.cursor().min, vec2(width, ui.available_height()));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(room), add).inner
+        } else {
+            add(ui)
+        };
         let end = ui.min_rect().bottom();
         let (id, content) = (self.id, end - self.top);
         remember(ui.ctx(), id.with("dialog-footer"), (end - start).max(0.0));
@@ -120,8 +187,11 @@ pub struct TwoColumns {
 }
 
 impl TwoColumns {
-    pub fn begin(ui: &mut Ui, id: Id, left_w: f32, gap: f32, min_h: f32, max_h: f32) -> Self {
+    pub fn begin(ui: &mut Ui, window: Id, left_w: f32, gap: f32, min_h: f32, max_h: f32) -> Self {
+        let id = window.with("export");
         let content = ui.ctx().data(|d| d.get_temp::<f32>(id.with("two-columns-content"))).unwrap_or(max_h);
+        // (in a window with a height of its own the columns take all of it)
+        let min_h = if fills(ui.ctx(), window) { max_h } else { min_h };
         let h = content.max(min_h).min(max_h).max(MIN_BODY);
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), egui::Sense::hover());
         let left_w = left_w.clamp(0.0, rect.width());

@@ -1130,10 +1130,9 @@ fn upgrade_window(ctx: &egui::Context, path: &str) {
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
-        .resizable(false)
         .frame(frame)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .held(egui::Id::new("library-upgrade"), 476.0)
+        .held(crate::dialog_window::Kind::Question, egui::Id::new("library-upgrade"), 476.0)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr("Upgrading your catalog"), None);
@@ -1177,10 +1176,9 @@ fn opening_window(ctx: &egui::Context, path: &str) {
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
-        .resizable(false)
         .frame(frame)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .held(egui::Id::new("library-opening"), 476.0)
+        .held(crate::dialog_window::Kind::Question, egui::Id::new("library-opening"), 476.0)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr("Opening your catalog"), None);
@@ -1282,10 +1280,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
-        .resizable(false)
         .frame(frame)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .held(window_id, 500.0)
+        .held(crate::dialog_window::Kind::Question, window_id, 500.0)
         .page(kind.title())
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -1485,14 +1482,14 @@ fn show_chooser(app: &mut LccApp, ctx: &egui::Context, problem: &LibraryProblem,
     let can_pick = app.services.pick_folder.is_some();
     let open_now = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
     let frame = crate::dialog_frame::card_frame(ctx);
-    egui::Window::new(crate::i18n::tr("Open a Catalog"))
+    let window_id = egui::Id::new("library-chooser");
+    let shown = egui::Window::new(crate::i18n::tr("Open a Catalog"))
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
-        .resizable(false)
         .frame(frame)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .held(egui::Id::new("library-chooser"), 536.0)
+        .held(crate::dialog_window::Kind::Content, window_id, 536.0)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr("Open a Catalog"), None);
@@ -1500,39 +1497,50 @@ fn show_chooser(app: &mut LccApp, ctx: &egui::Context, problem: &LibraryProblem,
                 let r = ui.label(RichText::new(crate::i18n::tr("No recent catalogs. Open one from a folder, or make a new one.")).color(t.text_dim));
                 register(ui.ctx(), "indicator:noRecentLibraries", r.rect);
             }
-            egui::ScrollArea::vertical().max_height(300.0).min_scrolled_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                for (i, library) in chooser.libraries.iter().enumerate() {
-                    let open = open_now.as_deref() == Some(Path::new(&library.path));
-                    let (r, remove) = recent_row(ui, &t, i, library, RowState { selected: chooser.selected == Some(i), open, touch, today });
-                    // one click opens it, as Return does for the highlighted row (one that can't be opened is only highlighted)
-                    if remove.clicked() {
-                        removed_row = Some(i);
-                    } else if r.clicked() {
-                        clicked_row = Some(i);
+            let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
+            layout.body(ui, |ui| {
+                let list_h = crate::panels::dialogs::list_height(ui, 300.0);
+                egui::ScrollArea::vertical().max_height(list_h).min_scrolled_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (i, library) in chooser.libraries.iter().enumerate() {
+                        let open = open_now.as_deref() == Some(Path::new(&library.path));
+                        let (r, remove) = recent_row(ui, &t, i, library, RowState { selected: chooser.selected == Some(i), open, touch, today });
+                        // one click opens it, as Return does for the highlighted row (one that can't be opened is only highlighted)
+                        if remove.clicked() {
+                            removed_row = Some(i);
+                        } else if r.clicked() {
+                            clicked_row = Some(i);
+                        }
                     }
-                }
+                });
             });
-            if !problem.error.is_empty() {
-                ui.add(egui::Label::new(RichText::new(&problem.error).color(t.caution)).wrap());
-            }
-            let selected = chooser.selected.and_then(|i| chooser.libraries.get(i));
-            let mut button = |ui: &mut egui::Ui, id: &str, label: &str, enabled: bool, c: Choice| {
-                let r = ui.add_enabled(enabled, egui::Button::new(crate::i18n::tr(label)).min_size(vec2(0.0, 26.0)));
-                register(ui.ctx(), format!("button:{id}"), r.rect);
-                if r.clicked() {
-                    choice = Some(c);
+            layout.footer(ui, |ui| {
+                if !problem.error.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(&problem.error).color(t.caution)).wrap());
                 }
-            };
-            ui.horizontal(|ui| {
-                button(ui, "libraryOpen", "Open", selected.is_some_and(|l| l.unavailable.is_none()), Choice::Open);
-                button(ui, "libraryOpenAnother", "Open Another…", can_pick, Choice::Choose);
-                button(ui, "libraryNew", "New Catalog…", can_pick, Choice::New);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    button(ui, "libraryQuit", "Quit", true, Choice::Quit);
+                let selected = chooser.selected.and_then(|i| chooser.libraries.get(i));
+                let mut button = |ui: &mut egui::Ui, id: &str, label: &str, enabled: bool, c: Choice| {
+                    let r = ui.add_enabled(enabled, egui::Button::new(crate::i18n::tr(label)).min_size(vec2(0.0, 26.0)));
+                    register(ui.ctx(), format!("button:{id}"), r.rect);
+                    if r.clicked() {
+                        choice = Some(c);
+                    }
+                };
+                ui.horizontal_wrapped(|ui| {
+                    button(ui, "libraryOpen", "Open", selected.is_some_and(|l| l.unavailable.is_none()), Choice::Open);
+                    button(ui, "libraryOpenAnother", "Open Another…", can_pick, Choice::Choose);
+                    button(ui, "libraryNew", "New Catalog…", can_pick, Choice::New);
+                    // (in a window made narrow it goes under the others)
+                    if ui.available_size_before_wrap().x < crate::catalog_ui::key_width(ui, "Quit") {
+                        ui.end_row();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        button(ui, "libraryQuit", "Quit", true, Choice::Quit);
+                    });
                 });
             });
         });
+    crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|w| w.response.rect));
     if let Some(i) = removed_row {
         // the X forgets that row; the catalog's folder is not touched
         select(app, i);

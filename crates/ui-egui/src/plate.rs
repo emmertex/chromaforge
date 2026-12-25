@@ -153,10 +153,8 @@ pub fn show_setup(app: &mut crate::LccApp, ctx: &egui::Context) {
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
-        .max_height(crate::dialog_frame::max_window_height(ctx))
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .held(window_id, 560.0)
+        .held(crate::dialog_window::Kind::Form, window_id, 560.0)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, crate::i18n::tr("Identity Plate Editor"), Some("identity-plate-setup:close")) {
                 open = false;

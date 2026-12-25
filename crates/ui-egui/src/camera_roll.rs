@@ -158,10 +158,9 @@ pub fn prompt(app: &mut LccApp, ctx: &egui::Context) {
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
-        .resizable(false)
         .frame(frame)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .held(egui::Id::new("camera-roll-prompt"), 436.0)
+        .held(crate::dialog_window::Kind::Question, egui::Id::new("camera-roll-prompt"), 436.0)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr("Add Your Camera Roll?"), None);

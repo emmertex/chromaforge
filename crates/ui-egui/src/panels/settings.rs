@@ -68,8 +68,6 @@ pub const DEFAULT_SIZE: [f32; 2] = [900.0, 1340.0];
 const OLD_DEFAULT_SIZE: [f32; 2] = [900.0, 640.0];
 /// The smallest the user can make it (a small screen can make it smaller still).
 pub const MIN_SIZE: [f32; 2] = [620.0, 420.0];
-/// Room kept free around the window on the screen.
-const SCREEN_MARGIN: f32 = 12.0;
 /// Height of the tab row.
 const TAB_H: f32 = 30.0;
 /// Room on each side of a tab's label: the most that lets every tab fit the row (long names, as
@@ -78,46 +76,16 @@ const TAB_PADS: [f32; 3] = [12.0, 9.0, 7.0];
 /// The same in the new look, where the tabs are keys.
 const DENSE_TAB_PADS: [f32; 3] = [15.0, 12.0, 10.0];
 
-/// The sizes the Settings window opens at and may be resized between on `screen`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WindowSize {
-    pub default: egui::Vec2,
-    pub min: egui::Vec2,
-    pub max: egui::Vec2,
+/// The size the Settings window opens at until the user gives it one: [`DEFAULT_SIZE`], widened to `tabs_w`, the room
+/// its row of tabs takes.
+pub fn opens_at(tabs_w: f32) -> egui::Vec2 {
+    let tabs_w = if tabs_w.is_finite() { tabs_w.ceil() } else { 0.0 };
+    egui::vec2(DEFAULT_SIZE[0].max(tabs_w), DEFAULT_SIZE[1])
 }
 
-/// The Settings window's sizes on `screen`: `saved` (the size the user left it at, else
-/// [`DEFAULT_SIZE`], widened to `tabs_w`, the room its row of tabs takes) within [`MIN_SIZE`] and
-/// the screen. A saved size that is no size at all (NaN, negative: a hand-edited settings file),
-/// or the old default nobody chose, is the default.
-pub fn window_size(screen: egui::Rect, saved: Option<[f32; 2]>, tabs_w: f32) -> WindowSize {
-    let finite = |v: f32| v.is_finite() && v > 0.0;
-    let max = egui::vec2(
-        if finite(screen.width()) { (screen.width() - 2.0 * SCREEN_MARGIN).max(200.0) } else { DEFAULT_SIZE[0] },
-        if finite(screen.height()) { (screen.height() - 2.0 * SCREEN_MARGIN).max(160.0) } else { OLD_DEFAULT_SIZE[1] },
-    );
-    let min = egui::vec2(MIN_SIZE[0], MIN_SIZE[1]).min(max);
-    let fresh = [DEFAULT_SIZE[0].max(if finite(tabs_w) { tabs_w.ceil() } else { 0.0 }), DEFAULT_SIZE[1]];
-    let want = saved.filter(|[w, h]| finite(*w) && finite(*h) && [*w, *h] != OLD_DEFAULT_SIZE).unwrap_or(fresh);
-    let default = egui::vec2(want[0], want[1]).max(min).min(max);
-    WindowSize { default, min, max }
-}
-
-/// Keeps the Settings window's `size` (as the user left it) for the next time it opens. A window
-/// still at the size it opened at (`opened`) when nothing was saved was not sized by the user:
-/// nothing is kept, so it follows the default (a new tab, another language, another screen).
-pub fn remember_size(app: &mut LccApp, size: egui::Vec2, opened: egui::Vec2) {
-    let saved = app.ui.settings.settings_size;
-    let differs = |a: egui::Vec2, [w, h]: [f32; 2]| (w - a.x).abs() > 0.5 || (h - a.y).abs() > 0.5;
-    if size.x.is_finite()
-        && size.y.is_finite()
-        && size.x > 0.0
-        && size.y > 0.0
-        && saved.is_none_or(|kept| differs(size, kept))
-        && (saved.is_some() || differs(size, [opened.x, opened.y]))
-    {
-        app.ui.settings.settings_size = Some([size.x.round(), size.y.round()]);
-    }
+/// The size the user gave it: `saved`, unless that is the old default, which nobody chose.
+pub fn chosen_size(saved: Option<[f32; 2]>) -> Option<[f32; 2]> {
+    saved.filter(|size| *size != OLD_DEFAULT_SIZE)
 }
 
 /// The width (points) the Settings window's row of tabs takes with the most room around each

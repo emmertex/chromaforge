@@ -572,10 +572,9 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
-        .resizable(false)
         .frame(frame)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .held(window_id, CARD_WIDTH + CARD_MARGINS)
+        .held(crate::dialog_window::Kind::Question, window_id, CARD_WIDTH + CARD_MARGINS)
         .page(title)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;

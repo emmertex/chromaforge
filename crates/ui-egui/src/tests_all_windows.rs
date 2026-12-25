@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::dialog_window::{Drawn, drawn};
+use crate::dialog_window::{Drawn, Kind, drawn};
 use crate::headless::Headless;
 use crate::state::Dialog;
 use crate::theme::UiFontSize;
@@ -333,6 +333,42 @@ fn watch(h: &mut Headless, name: &str, problems: &mut Vec<String>) -> Vec<egui::
     windows.iter().map(|w| w.id).collect()
 }
 
+/// Second looks of `tests_dialogs::window_rows` at a `Dialog` or a notice that is opened here by its own name as well.
+const SEEN_BY_ANOTHER_NAME: [&str; 4] =
+    ["a Dialog", "Edit Smart Collection…", "New Collection (a text field with the focus)", "the settings-file notice"];
+
+/// How a window on screen differs from what `windows.json` says of it. `name`: the `Dialog`, or the survey's name.
+fn unlike_the_list(h: &Headless, name: &str, dense: bool) -> Option<String> {
+    use crate::window_list::WINDOWS;
+    let windows = drawn(&h.view.ctx);
+    let by_id = windows.iter().find_map(|w| WINDOWS.iter().find(|l| l.id == Some(w.id)).map(|l| (vec![w], l)));
+    // (one with no id in the list may be over another window: Custom Metadata over Export)
+    let (candidates, listed) = match by_id {
+        Some(found) => found,
+        None => match WINDOWS.iter().find(|l| l.survey == name || l.shows.iter().any(|s| s.name == name)) {
+            Some(l) => (windows.iter().collect(), l),
+            None if SEEN_BY_ANOTHER_NAME.contains(&name) => return None,
+            None => return Some(format!("{name}: windows.json doesn't have it")),
+        },
+    };
+    let says = match listed.shows.as_slice() {
+        [one] => one,
+        // (the survey names one catalog dialog "New Catalog (a catalog dialog)")
+        many => match many.iter().find(|s| s.name == name || name.split(" (").next() == Some(&s.name)) {
+            Some(s) => s,
+            None if SEEN_BY_ANOTHER_NAME.contains(&name) => return None,
+            None => return Some(format!("{name}: windows.json doesn't say what it holds")),
+        },
+    };
+    let width = says.compact_width.filter(|_| dense).or(says.width);
+    let same = |w: &&Drawn| {
+        let holds = format!("{:?}", w.kind).to_lowercase();
+        holds == says.content && (width.is_none() || w.asked.is_none() || w.asked == width)
+    };
+    let is: Vec<_> = candidates.iter().map(|w| (w.kind, w.asked)).collect();
+    (!candidates.iter().any(same)).then(|| format!("{name}: it holds and opens at {is:?}, where windows.json says {says:?}"))
+}
+
 #[test]
 fn every_window_keeps_its_size_once_it_is_open() {
     let (mut problems, mut opened) = (Vec::new(), std::collections::HashSet::new());
@@ -349,6 +385,7 @@ fn every_window_keeps_its_size_once_it_is_open() {
             }
             h.app.ui.dialog = Some(dialog);
             opened.extend(watch(&mut h, &format!("{kind} ({font:?}, compact {dense})"), &mut problems));
+            problems.extend(unlike_the_list(&h, &kind, dense));
             h.app.ui.dialog = None;
             h.step();
             h.step();
@@ -362,6 +399,7 @@ fn every_window_keeps_its_size_once_it_is_open() {
                 let (mut h, mut problems) = (app([1400.0, 1000.0], font, dense), Vec::new());
                 open(&mut h);
                 let ids = watch(&mut h, &format!("{name} ({font:?}, compact {dense})"), &mut problems);
+                problems.extend(unlike_the_list(&h, name, dense));
                 drop(KEEP.take());
                 (problems, ids)
             });
@@ -475,4 +513,125 @@ fn a_long_list_of_backups_shows_more_than_a_few() {
     let at = |id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| r.top()).unwrap_or_else(|| panic!("{id} is missing"));
     let list = at("button:restoreCancel") - at("radio:restoreBackup0");
     assert!((150.0..190.0).contains(&list), "{list} points of list");
+}
+
+/// Drags a window from `from` to `to`.
+fn drag(h: &mut Headless, from: egui::Pos2, to: egui::Pos2) {
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let mut step = |e| {
+        h.events.push(e);
+        h.step();
+    };
+    step(egui::Event::PointerMoved(from));
+    step(egui::Event::PointerMoved(from));
+    step(button(from, true));
+    (1..=6).for_each(|i| step(egui::Event::PointerMoved(from.lerp(to, i as f32 / 6.0))));
+    step(button(to, false));
+    // (off the window: nothing under the pointer changes)
+    step(egui::Event::PointerGone);
+    (0..8).for_each(|_| h.step());
+}
+
+/// A key at the foot of each window that has one: of a `Dialog` (the first three), then of the others.
+const FOOT_KEYS: [&str; 15] = [
+    "button:dialogOk",
+    "button:dialogCancel",
+    "settings:back",
+    "button:catalogCancel",
+    "button:restoreCancel",
+    "button:welcomeQuit",
+    "button:wizardNext",
+    "button:libraryQuit",
+    "button:duplicates.close",
+    "button:importWarnings.close",
+    "button:identityPlateCancel",
+    "button:pluginRunCancel",
+    "button:exportCustomCancel",
+    "button:editInPresetsRun",
+    "tetherStart",
+];
+/// The windows with no keys at their foot.
+const NO_FOOT: [&str; 2] = ["Review Comments", "Plug-in Manager"];
+
+/// What a window does when its corner is dragged in, as small as it goes, and out again.
+fn resize(h: &mut Headless, name: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    (0..8).for_each(|_| h.step());
+    // (one opened over another: the one on top)
+    let all = drawn(&h.view.ctx);
+    let on_top = |w: &&Drawn| h.view.ctx.layer_id_at(w.rect.center()).is_some_and(|l| l.id == w.id);
+    let Some(first) = all.iter().find(on_top).or(all.last()).cloned() else { return vec![format!("{name}: no window opened")] };
+    let now = |h: &Headless| drawn(&h.view.ctx).iter().find(|w| w.id == first.id).map_or(egui::Rect::NOTHING, |w| w.rect);
+    for to in [egui::pos2(-2000.0, -2000.0), egui::pos2(3000.0, 3000.0)] {
+        let was = now(h);
+        let corner = was.right_bottom() - egui::vec2(1.0, 1.0);
+        drag(h, corner, to);
+        let is = now(h);
+        // (named here, not asked of the code: this is the rule)
+        if !matches!(first.kind, Kind::Form | Kind::Content) {
+            if (is.size() - was.size()).length() > 0.5 {
+                problems.push(format!("{name}: a question was resized, {was:?} to {is:?}"));
+            }
+            continue;
+        }
+        if (is.size() - was.size()).length() < 10.0 {
+            problems.push(format!("{name}: it can't be resized ({was:?})"));
+        }
+        let screen = crate::dialog_frame::usable_rect(&h.view.ctx);
+        if !screen.expand(0.5).contains_rect(is) {
+            problems.push(format!("{name}: {is:?} is off the screen"));
+        }
+        // the keys at its foot, and how far they are above its bottom edge
+        let ours = h.app.ui.dialog.as_ref().is_some_and(|d| crate::panels::dialogs::window_id(d) == first.id);
+        let of_a_dialog = |w: &str| FOOT_KEYS[..3].contains(&w);
+        let keys: Vec<_> =
+            h.app.widgets.iter().filter(|(w, _)| FOOT_KEYS.contains(&w.as_str()) && (ours || !of_a_dialog(w))).map(|(_, r)| *r).collect();
+        if keys.is_empty() && !NO_FOOT.iter().any(|n| name.starts_with(n)) {
+            problems.push(format!("{name}: no key at its foot"));
+        }
+        for k in keys {
+            if !is.contains_rect(k) || is.bottom() - k.bottom() > 40.0 {
+                problems.push(format!("{name}: a key at {k:?} isn't at the foot of {is:?}"));
+            }
+        }
+        shot(h, &format!("{name} {}", if to.x < 0.0 { "small" } else { "large" }));
+        (0..20).for_each(|_| h.step());
+        if (now(h).size() - is.size()).length() > 0.5 {
+            problems.push(format!("{name}: {is:?} became {:?} by itself", now(h)));
+        }
+    }
+    problems
+}
+
+#[test]
+fn what_a_window_holds_decides_whether_it_can_be_resized() {
+    let mut problems = Vec::new();
+    for dense in [false, true] {
+        let mut h = app([1400.0, 1000.0], UiFontSize::Medium, dense);
+        for (kind, mut dialog) in dialogs().into_iter().filter(|(kind, _)| !no_window(kind, dense)) {
+            let task = h.app.session.activity.start("test", "Moving photos", lcc_engine::activity::Cancel::Drop("a test"));
+            if let Dialog::StopWaiting { id, .. } = &mut dialog {
+                *id = task.id();
+            }
+            h.app.ui.dialog = Some(dialog);
+            problems.extend(resize(&mut h, &format!("{kind} (compact {dense})")));
+            h.app.ui.dialog = None;
+            h.step();
+            h.step();
+        }
+        let rest = crate::tests_dialogs::window_rows().into_iter().map(|(name, open, _)| (name, open)).chain(more_windows());
+        // (a palette says for itself which of its sides can be dragged)
+        let palette = |name: &str| ["Actions", "Edit Location", "Histogram", "Masks", "Roles", "Roles, none"].contains(&name);
+        for (name, open) in rest.filter(|(name, _)| !no_window(name, dense) && !palette(name)) {
+            let one = std::thread::spawn(move || {
+                let mut h = app([1400.0, 1000.0], UiFontSize::Medium, dense);
+                open(&mut h);
+                let found = resize(&mut h, &format!("{name} (compact {dense})"));
+                drop(KEEP.take());
+                found
+            });
+            problems.extend(one.join().unwrap_or_else(|_| vec![format!("{name}: it panicked")]));
+        }
+    }
+    assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
 }

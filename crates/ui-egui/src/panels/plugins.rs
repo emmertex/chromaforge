@@ -1250,11 +1250,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             .title_bar(false)
             .frame(crate::dialog_frame::card_frame(ctx))
             .collapsible(false)
-            .resizable(true)
-            .default_size(WINDOW_SIZE)
-            // nothing on a page sets the window's width: its text wraps instead
-            .min_size(MIN_SIZE)
-            .held(key(), None)
+            .held(crate::dialog_window::Kind::Content, key(), WINDOW_SIZE.x)
+            // nothing on a page sets the window's size: its text wraps and its lists scroll instead
+            .sized(WINDOW_SIZE, MIN_SIZE)
             .show(ctx, |ui| {
                 use crate::button::{Button, Kind};
                 if crate::dialog_frame::card_header(ui, tr("Plug-in Manager"), Some("plugin-manager:close")) {
@@ -1589,8 +1587,7 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
-        .held(window_id, 420.0)
+        .held(crate::dialog_window::Kind::Question, window_id, 420.0)
         .show(ctx, |ui| {
             crate::dialog_frame::card_header(ui, tr("Allow Permission"), None);
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
@@ -1725,8 +1722,7 @@ fn approval_ui(ctx: &egui::Context, s: &mut State, installs: &Installs, actions:
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
-        .held(window_id, 420.0)
+        .held(crate::dialog_window::Kind::Question, window_id, 420.0)
         .show(ctx, |ui| {
             crate::dialog_frame::card_header(ui, tr("Install Plug-in"), None);
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
@@ -2003,11 +1999,14 @@ impl Row {
 fn dialog_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static str, Value)>) {
     let Some(mut d) = s.dialog.take() else { return };
     let mut keep = true;
+    let window_id = key().with("dialog");
     let shown = egui::Window::new(d.label.clone())
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .held(key().with("dialog"), None)
+        .held(crate::dialog_window::Kind::Form, window_id, 420.0)
+        .size_of((&d.plugin, &d.command))
+        .page((&d.plugin, &d.command))
         .show(ctx, |ui| {
             // the plug-in's own header picture above the command's title
             if let Some(tex) = header_of(ctx, &d.plugin) {
@@ -2015,44 +2014,50 @@ fn dialog_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static str
                 ui.add_space(4.0);
             }
             crate::dialog_frame::card_header(ui, &d.label, None);
-            if let Some(e) = &d.error {
-                ui.colored_label(ui.visuals().warn_fg_color, e);
-            }
-            let scope = format!("{}:{}", d.plugin, d.command);
-            if crate::look::dense(ui).is_some() {
-                crate::dialog_frame::form(ui, 140.0, |ui| {
+            let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
+            layout.body(ui, |ui| {
+                if let Some(e) = &d.error {
+                    ui.colored_label(ui.visuals().warn_fg_color, e);
+                }
+                let scope = format!("{}:{}", d.plugin, d.command);
+                if crate::look::dense(ui).is_some() {
+                    crate::dialog_frame::form(ui, 140.0, |ui| {
+                        for f in &d.fields {
+                            field_ui(ui, &scope, f, &mut d.values);
+                        }
+                    });
+                } else {
                     for f in &d.fields {
                         field_ui(ui, &scope, f, &mut d.values);
                     }
-                });
-            } else {
-                for f in &d.fields {
-                    field_ui(ui, &scope, f, &mut d.values);
                 }
-            }
-            ui.add_space(6.0);
-            if crate::look::dense(ui).is_some() {
-                match crate::dialog_look::foot_keys(ui, &[("Cancel", "button:pluginRunCancel", true), ("Run", "button:pluginRun", true)]) {
-                    Some(0) => keep = false,
-                    Some(_) => {
-                        actions.push(("plugin.run", json!({"plugin": d.plugin, "command": d.command, "args": d.values})));
-                        keep = false;
+            });
+            layout.footer(ui, |ui| {
+                ui.add_space(6.0);
+                if crate::look::dense(ui).is_some() {
+                    match crate::dialog_look::foot_keys(ui, &[("Cancel", "button:pluginRunCancel", true), ("Run", "button:pluginRun", true)]) {
+                        Some(0) => keep = false,
+                        Some(_) => {
+                            actions.push(("plugin.run", json!({"plugin": d.plugin, "command": d.command, "args": d.values})));
+                            keep = false;
+                        }
+                        None => {}
                     }
-                    None => {}
+                } else {
+                    button_row(ui, |ui| {
+                        use crate::button::{Button, Kind};
+                        if Button::new("Run").kind(Kind::Primary).widget("button:pluginRun").show(ui).clicked() {
+                            actions.push(("plugin.run", json!({"plugin": d.plugin, "command": d.command, "args": d.values})));
+                            keep = false;
+                        }
+                        if Button::new("Cancel").widget("button:pluginRunCancel").show(ui).clicked() {
+                            keep = false;
+                        }
+                    });
                 }
-            } else {
-                button_row(ui, |ui| {
-                    use crate::button::{Button, Kind};
-                    if Button::new("Run").kind(Kind::Primary).widget("button:pluginRun").show(ui).clicked() {
-                        actions.push(("plugin.run", json!({"plugin": d.plugin, "command": d.command, "args": d.values})));
-                        keep = false;
-                    }
-                    if Button::new("Cancel").widget("button:pluginRunCancel").show(ui).clicked() {
-                        keep = false;
-                    }
-                });
-            }
+            });
         });
+    crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|w| w.response.rect));
     // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
@@ -2901,8 +2906,7 @@ fn update_ask_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
-        .held(window_id, 380.0)
+        .held(crate::dialog_window::Kind::Question, window_id, 380.0)
         .show(ctx, |ui| {
             crate::dialog_frame::card_header(ui, &ask.name, None);
             ui.label(tr("It asks for more than its update feed said:"));

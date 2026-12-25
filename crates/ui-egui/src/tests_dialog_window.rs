@@ -1,4 +1,4 @@
-//! The width held by `dialog_window` (docs/dialog-windows.md).
+//! The sizes held by `dialog_window` (docs/dialog-windows.md).
 
 use super::*;
 
@@ -16,7 +16,7 @@ const ID: &str = "dialog-window-test";
 fn frame(ctx: &Context, screen: egui::Vec2, width: f32, page: u32, add: impl Fn(&mut Ui)) -> Rect {
     let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, screen)), ..Default::default() };
     let mut out = ctx.run_ui(input, |ui| {
-        let window = egui::Window::new("test").title_bar(false).resizable(false).held(Id::new(ID), width).page(page);
+        let window = egui::Window::new("test").title_bar(false).held(Kind::Question, Id::new(ID), width).page(page);
         window.show(ui.ctx(), |ui| add(ui));
     });
     out.textures_delta.clear();
@@ -211,5 +211,173 @@ fn a_new_width_is_drawn_without_waiting_for_input() {
             ui.allocate_space(vec2(wants, 20.0));
         });
         assert!(one.width() >= 500.0 || ctx.has_requested_repaint(), "{one:?}");
+    }
+}
+
+/// A window that can be resized, in an app of `screen`, and what it was last given.
+struct Sized {
+    ctx: Context,
+    screen: egui::Vec2,
+    kind: Kind,
+    /// The height of its content when it isn't filled.
+    content: f32,
+    opens: Option<egui::Vec2>,
+    kept: Option<[f32; 2]>,
+    keeps: bool,
+    /// Where its footer ended, and how tall its body was.
+    footer: std::cell::Cell<f32>,
+    body: std::cell::Cell<f32>,
+}
+
+impl Sized {
+    fn new(kind: Kind) -> Self {
+        let (footer, body) = Default::default();
+        Self { ctx: Context::default(), screen: SCREEN, kind, content: 200.0, opens: None, kept: None, keeps: false, footer, body }
+    }
+
+    fn step(&mut self, events: Vec<egui::Event>) -> Rect {
+        let id = Id::new(ID);
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.screen)), events, ..Default::default() };
+        let mut kept = self.kept;
+        let mut out = self.ctx.run_ui(input, |ui| {
+            let mut window = egui::Window::new("test").title_bar(false).default_pos(egui::pos2(100.0, 60.0)).held(self.kind, id, 400.0);
+            if let Some(opens) = self.opens {
+                window = window.sized(opens, vec2(300.0, 200.0));
+            }
+            if self.keeps {
+                window = window.kept(&mut kept);
+            }
+            let shown = window.show(ui.ctx(), |ui| {
+                let mut layout = crate::dialog_frame::ModalLayout::begin(ui, id);
+                layout.body(ui, |ui| {
+                    self.body.set(ui.clip_rect().height());
+                    ui.allocate_space(vec2(ui.available_width(), self.content));
+                });
+                layout.footer(ui, |ui| {
+                    ui.allocate_space(vec2(80.0, 24.0));
+                    self.footer.set(ui.min_rect().bottom());
+                });
+            });
+            crate::dialog_frame::ModalLayout::finish(ui.ctx(), id, shown.map(|w| w.response.rect));
+        });
+        out.textures_delta.clear();
+        self.kept = kept;
+        self.ctx.memory(|m| m.area_rect(id)).expect("the window")
+    }
+
+    fn settle(&mut self) -> Rect {
+        after(8, || self.step(vec![]))
+    }
+
+    /// Drags the window from `from` by `by`.
+    fn drag(&mut self, from: egui::Pos2, by: egui::Vec2) -> Rect {
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        self.step(vec![egui::Event::PointerMoved(from)]);
+        self.step(vec![egui::Event::PointerMoved(from)]);
+        self.step(vec![button(from, true)]);
+        for i in 1..=5 {
+            self.step(vec![egui::Event::PointerMoved(from + by * (i as f32 / 5.0))]);
+        }
+        self.step(vec![button(from + by, false)]);
+        self.settle()
+    }
+}
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1.5
+}
+
+#[test]
+fn a_question_has_no_sides_to_drag_and_forms_and_lists_have_both() {
+    for (kind, resizes) in [(Kind::Question, false), (Kind::Form, true), (Kind::Content, true)] {
+        assert_eq!(kind.resizable(), resizes);
+        let mut w = Sized::new(kind);
+        let open = w.settle();
+        assert!(near(open.width(), 400.0) && open.height() < 300.0, "{kind:?} opens as large as its content: {open:?}");
+        assert_eq!(w.settle(), open, "{kind:?}");
+        let dragged = w.drag(open.right_bottom() - vec2(1.0, 1.0), vec2(120.0, 150.0)).size() - open.size();
+        let want = if resizes { vec2(120.0, 150.0) } else { vec2(0.0, 0.0) };
+        assert!(near(dragged.x, want.x) && near(dragged.y, want.y), "{kind:?}: {dragged:?}");
+    }
+}
+
+#[test]
+fn a_size_the_user_gave_is_not_changed_by_the_content() {
+    let mut w = Sized::new(Kind::Form);
+    let open = w.settle();
+    let taller = w.drag(egui::pos2(open.center().x, open.bottom() - 1.0), vec2(0.0, 200.0));
+    assert!(near(taller.height(), open.height() + 200.0), "{open:?} to {taller:?}");
+    let foot = taller.bottom() - w.footer.get();
+    assert!(foot < 20.0, "the footer is at the bottom: {foot} above it");
+    let body = w.body.get();
+    assert!(body > 380.0, "and the body has the room: {body}");
+    for content in [20.0, 900.0, 5000.0] {
+        w.content = content;
+        assert_eq!(w.settle(), taller, "content {content} tall");
+        assert!(near(taller.bottom() - w.footer.get(), foot), "the footer stays");
+    }
+    let shorter = w.drag(egui::pos2(taller.center().x, taller.bottom() - 1.0), vec2(0.0, -1000.0));
+    assert!(shorter.height() < open.height(), "as short as it goes: {shorter:?}");
+    assert!(w.footer.get() <= shorter.bottom() && w.body.get() >= 40.0, "its keys and some of its body are in it");
+}
+
+#[test]
+fn a_press_on_a_side_gives_no_size() {
+    let mut w = Sized::new(Kind::Form);
+    let open = w.settle();
+    assert_eq!(w.drag(egui::pos2(open.right() - 1.0, open.center().y), vec2(0.0, 0.0)), open);
+    w.content += 100.0;
+    assert!(near(w.settle().height(), open.height() + 100.0), "its height still follows its content");
+}
+
+#[test]
+fn a_screen_cuts_the_users_size_only_while_it_is_too_small() {
+    let mut w = Sized::new(Kind::Content);
+    let open = w.settle();
+    let given = w.drag(open.right_bottom() - vec2(1.0, 1.0), vec2(300.0, 250.0)).size();
+    w.screen = vec2(500.0, 360.0);
+    let cut = w.settle();
+    assert!(near(cut.width(), 500.0 - 2.0 * SCREEN_MARGIN) && near(cut.height(), 360.0 - 2.0 * SCREEN_MARGIN), "{cut:?}");
+    // (a side dragged there leaves the other as it was)
+    let shorter = w.drag(egui::pos2(cut.center().x, cut.bottom() - 1.0), vec2(0.0, -60.0)).height();
+    w.screen = SCREEN;
+    let back = w.settle().size();
+    assert!(near(back.x, given.x) && near(back.y, shorter), "{given:?}, then {back:?}");
+}
+
+#[test]
+fn the_text_size_and_the_language_leave_the_users_size() {
+    let mut w = Sized::new(Kind::Form);
+    let open = w.settle();
+    let given = w.drag(open.right_bottom() - vec2(1.0, 1.0), vec2(100.0, 100.0));
+    crate::theme::set_ui_font_size(&w.ctx, crate::theme::UiFontSize::Large);
+    crate::i18n::set_language(crate::i18n::Locale::De);
+    let after = w.settle();
+    crate::i18n::set_language(crate::i18n::Locale::En);
+    assert_eq!(after, given);
+}
+
+#[test]
+fn a_window_that_opens_at_a_size_keeps_the_users_across_starts() {
+    let mut w = Sized { opens: Some(vec2(600.0, 500.0)), keeps: true, ..Sized::new(Kind::Content) };
+    let open = w.settle();
+    assert!(near(open.width(), 600.0) && near(open.height(), 500.0), "{open:?}");
+    assert_eq!(w.kept, None, "the size it opens at is nobody's choice");
+    let given = w.drag(open.right_bottom() - vec2(1.0, 1.0), vec2(-1000.0, 40.0)).size();
+    assert!(near(given.x, 300.0) && near(given.y, 540.0), "no narrower than its least: {given:?}");
+    let kept = w.kept.expect("the user's size is kept");
+    assert!(near(kept[0], given.x) && near(kept[1], given.y), "{kept:?}");
+    // the next start
+    let mut w = Sized { opens: Some(vec2(600.0, 500.0)), keeps: true, kept: Some(kept), ..Sized::new(Kind::Content) };
+    assert!((w.settle().size() - given).length() < 1.5);
+    for nonsense in [[f32::NAN, 400.0], [-5.0, 400.0], [f32::INFINITY, 1.0], [0.0, 0.0]] {
+        let mut w = Sized { opens: Some(vec2(600.0, 500.0)), keeps: true, kept: Some(nonsense), ..Sized::new(Kind::Content) };
+        assert_eq!(w.settle().size(), open.size(), "{nonsense:?}");
+    }
+    for (kept, screen) in [([1e9, 1e9], SCREEN), ([1.0, 1.0], SCREEN), ([900.0, 900.0], vec2(200.0, 100.0))] {
+        let mut w = Sized { opens: Some(vec2(600.0, 500.0)), keeps: true, kept: Some(kept), screen, ..Sized::new(Kind::Content) };
+        let r = w.settle();
+        assert!(r.width() <= screen.x && r.height() <= screen.y && r.width() >= 1.0, "{kept:?} on {screen:?}: {r:?}");
+        assert_eq!(w.kept, Some(kept), "a small screen doesn't change what is kept");
     }
 }

@@ -304,10 +304,9 @@ pub(crate) fn window(app: &mut LccApp, ctx: &egui::Context, o: &mut ExportOption
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
         .order(egui::Order::Foreground)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .held(id, 620.0)
+        .held(crate::dialog_window::Kind::Form, id, 620.0)
         .show(ctx, |ui| {
             crate::dialog_frame::card_header(ui, tr(TITLE), None);
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, id);
