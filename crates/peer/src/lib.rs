@@ -29,6 +29,24 @@ pub enum Error {
     Busy,
     NotPaired,
     Version,
+    /// Nothing answered at an address typed by hand, or something other than the app did.
+    Unreachable,
+    /// The other device answered, but takes no pairing now.
+    NotLooking,
+    /// The device that answered is this one.
+    Itself,
+}
+
+impl Error {
+    /// The name (in `sync.status`, `pairing.problem`) of an error that has a remedy the app words itself.
+    pub fn problem(&self) -> Option<&'static str> {
+        match self {
+            Error::Unreachable => Some("unreachable"),
+            Error::NotLooking => Some("notLooking"),
+            Error::Itself => Some("itself"),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -38,6 +56,11 @@ impl std::fmt::Display for Error {
             Error::Busy => f.write_str("a pairing is already in progress"),
             Error::NotPaired => f.write_str("the two devices aren't paired with each other (any more); pair them again"),
             Error::Version => f.write_str("the two devices run different versions of the app; both devices need the same app version"),
+            Error::Unreachable => f.write_str(
+                "no answer at that address: check it, that both devices are on the same network or VPN, and that Settings ▸ Sync is open in the app there",
+            ),
+            Error::NotLooking => f.write_str("the other device isn't looking for devices: open Settings ▸ Sync there, then pair again"),
+            Error::Itself => f.write_str("that is this device's own address: use one of the other device's"),
         }
     }
 }
