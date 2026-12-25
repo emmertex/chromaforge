@@ -117,6 +117,7 @@
   "AI keywords stopped": "AI キーワードを停止しました",
   "AI masks use models that aren't part of {app}. Each is a one-time download; everything else works without them.": "AI マスクは {app} に含まれないモデルを使います。それぞれ一度だけダウンロードします。ほかの機能はモデルなしで動作します。",
   "AI masks with SAM 3 (Object and Describe in the Masking panel): click an object to select it (⌥-click leaves a": "SAM 3 による AI マスク(マスクパネルのオブジェクトと説明): オブジェクトをクリックして選択(⌥-クリックで",
+  "AI model problem": "AI モデルの問題",
   "AI search": "AI 検索",
   "AI tools": "AI ツール",
   "API key": "API キー",

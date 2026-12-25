@@ -126,6 +126,7 @@
   "AI keywords stopped": "Поиск ключевых слов ИИ остановлен",
   "AI masks use models that aren't part of {app}. Each is a one-time download; everything else works without them.": "ИИ-маски используют модели, которые не входят в {app}. Каждая загружается один раз; всё остальное работает без них.",
   "AI masks with SAM 3 (Object and Describe in the Masking panel): click an object to select it (⌥-click leaves a": "ИИ-маски с SAM 3 (Объект и Описание в панели Маскирование): щёлкните объект, чтобы выделить его (⌥-щелчок оставляет",
+  "AI model problem": "Проблема с моделью ИИ",
   "AI search": "ИИ-поиск",
   "AI tools": "Инструменты ИИ",
   "API key": "API-ключ",

@@ -120,6 +120,7 @@
   "AI keywords stopped": "AI-nyckelord stoppade",
   "AI masks": "AI-masker",
   "AI masks use models that aren't part of {app}. Each is a one-time download; everything else works without them.": "AI-masker använder modeller som inte ingår i {app}. Var och en är en engångsnedladdning; allt annat fungerar utan dem.",
+  "AI model problem": "Problem med AI-modell",
   "AI search": "AI-sökning",
   "AI tools": "AI-verktyg",
   "API key": "API-nyckel",

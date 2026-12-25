@@ -115,6 +115,7 @@
   "AI keywords stopped": "已停止 AI 关键字",
   "AI masks use models that aren't part of {app}. Each is a one-time download; everything else works without them.": "AI 蒙版使用不属于 {app} 的模型。每个模型只需下载一次；其他功能无需它们也能使用。",
   "AI masks with SAM 3 (Object and Describe in the Masking panel): click an object to select it (⌥-click leaves a": "使用 SAM 3 的 AI 蒙版（蒙版面板中的“对象”和“描述”）：点击对象即可选中（⌥ 点击则排除",
+  "AI model problem": "AI 模型问题",
   "AI search": "AI 搜索",
   "AI tools": "AI 工具",
   "API key": "API 密钥",

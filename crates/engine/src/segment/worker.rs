@@ -183,6 +183,25 @@ impl From<lcc_segment::Error> for Failure {
     }
 }
 
+/// A model that didn't load: what to do about it, keeping whether another device may still run
+/// it ([`Failure::Model`]). Files that aren't there at all already say so.
+fn unloadable(e: lcc_segment::Error, name: &str, dir: &std::path::Path) -> Failure {
+    use lcc_segment::Error;
+    if matches!(e, Error::Missing(_) | Error::Sam2Missing(_)) {
+        return e.into();
+    }
+    let say = |why: String| {
+        format!(
+            "{name} couldn't be loaded ({why}). To fix it, delete the model files in {} and download the model again in Settings ▸ AI Models, or copy fresh files there.",
+            dir.display()
+        )
+    };
+    match Failure::from(e) {
+        Failure::Model(why) => Failure::Model(say(why)),
+        Failure::Other(why) => Failure::Other(say(why)),
+    }
+}
+
 /// Counters the session reads without locking.
 #[derive(Default)]
 pub struct Shared {
@@ -497,9 +516,10 @@ fn model<'a>(state: &'a mut State, shared: &Shared, dir: &std::path::Path, place
         let _busy = Flag::raise(&shared.encoding);
         let t = web_time::Instant::now();
         let m = match placement {
-            Placement::Gpu => Sam3::load(dir)?,
-            Placement::Cpu => Sam3::load_cpu(dir)?,
-        };
+            Placement::Gpu => Sam3::load(dir),
+            Placement::Cpu => Sam3::load_cpu(dir),
+        }
+        .map_err(|e| unloadable(e, "The SAM 3 model", dir))?;
         log::info!("SAM 3 loaded in {:?} ({})", t.elapsed(), if m.device().is_cpu() { "CPU" } else { "GPU" });
         state.model = Some((dir.to_path_buf(), m));
         shared.loaded.store(true, Ordering::SeqCst);
@@ -553,9 +573,10 @@ fn sam2_model<'a>(state: &'a mut State, shared: &Shared, dir: &std::path::Path, 
         let _busy = Flag::raise(&shared.encoding);
         let t = web_time::Instant::now();
         let m = match placement {
-            Placement::Gpu => Sam2::load(dir)?,
-            Placement::Cpu => Sam2::load_cpu(dir)?,
-        };
+            Placement::Gpu => Sam2::load(dir),
+            Placement::Cpu => Sam2::load_cpu(dir),
+        }
+        .map_err(|e| unloadable(e, "The SAM 2.1 model", dir))?;
         log::info!("SAM 2.1 loaded in {:?}", t.elapsed());
         state.sam2 = Some((dir.to_path_buf(), m));
         shared.loaded.store(true, Ordering::SeqCst);
@@ -569,7 +590,7 @@ fn owl_model(state: &mut State, shared: &Shared, dir: &std::path::Path) -> Resul
         (state.owl, state.owl_cache) = (None, None);
         let _busy = Flag::raise(&shared.encoding);
         let t = web_time::Instant::now();
-        let m = Owl::load(dir)?;
+        let m = Owl::load(dir).map_err(|e| unloadable(e, "The OWLv2 object finder", dir))?;
         log::info!("OWLv2 loaded in {:?}", t.elapsed());
         state.owl = Some((dir.to_path_buf(), m));
         shared.loaded.store(true, Ordering::SeqCst);
@@ -1111,6 +1132,20 @@ mod tests {
 
     /// OneSlips 9bb601286 (test notes 2026-10-25 note 6): a request the user makes is taken before the background work
     /// queued ahead of it (finishing an import), which goes on after it.
+    #[test]
+    fn a_model_that_does_not_load_says_how_to_fix_it() {
+        let dir = std::path::Path::new("/models/sam2");
+        let damaged = unloadable(lcc_segment::Error::Sam2("tensor x has the wrong shape".into()), "The SAM 2.1 model", dir);
+        assert!(matches!(damaged, Failure::Other(_)));
+        let text = damaged.message();
+        for part in ["The SAM 2.1 model", "wrong shape", "/models/sam2", "download the model again"] {
+            assert!(text.contains(part), "{part:?} is missing from {text}");
+        }
+        // files that aren't there keep their own message
+        let missing = unloadable(lcc_segment::Error::Sam2Missing(dir.to_path_buf()), "The SAM 2.1 model", dir);
+        assert!(!missing.message().contains("delete"));
+    }
+
     #[test]
     fn the_users_requests_go_before_background_work() {
         let shared = Shared::default();

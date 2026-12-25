@@ -114,6 +114,7 @@
   "AI keywords stopped": "Mots-clés IA arrêtés",
   "AI masks use models that aren't part of {app}. Each is a one-time download; everything else works without them.": "Les masques IA utilisent des modèles qui ne font pas partie de {app}. Chacun se télécharge une seule fois ; tout le reste fonctionne sans eux.",
   "AI masks with SAM 3 (Object and Describe in the Masking panel): click an object to select it (⌥-click leaves a": "Masques IA avec SAM 3 (Objet et Décrire dans le panneau Masquage) : cliquez sur un objet pour le sélectionner (⌥-clic laisse un",
+  "AI model problem": "Problème de modèle IA",
   "AI search": "Recherche IA",
   "AI tools": "Outils d’IA",
   "API key": "Clé d’API",
