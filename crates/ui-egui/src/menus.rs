@@ -571,8 +571,23 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("notifications.testFire", "Test a Notification", None, ""),
 ];
 
-fn panel(app: &mut LccApp, ctx: &egui::Context, p: RightPanel, name: &str) {
+/// Whether a tool's command was asked to bring the right column back (`show: true`, as the menus send).
+fn asks_for_panel(p: &Value) -> bool {
+    p.get("show").and_then(Value::as_bool) == Some(true)
+}
+
+/// `show`: bring the right column back if it is off screen. A tool's command leaves it where the user put it unless a
+/// menu (or another click that asks for the tool's panel) says so; every other panel's command shows it.
+fn panel(app: &mut LccApp, ctx: &egui::Context, p: RightPanel, name: &str, show: bool) {
     app.ui.note_right();
+    // asked for the panel of the tool in use while its column is off screen: show it, don't end the tool
+    let reveal = show && !app.ui.modern.enabled && (!app.ui.right_edge || app.ui.right_collapsed) && !app.ui.peek.get(crate::module::Edge::Right);
+    if reveal && app.ui.right == p && crate::docking::exposed(app, crate::docking::Panel::Tools) {
+        app.ui.right_collapsed = false;
+        app.ui.right_edge = true;
+        app.ui.note_right();
+        return;
+    }
     if app.ui.right == p && crate::docking::exposed(app, crate::docking::Panel::Tools) {
         // toggled off: back to exactly what the right column showed before this toggle opened it
         // (closed when it was closed); otherwise a tool closes back to the panel shown before it
@@ -606,15 +621,21 @@ fn panel(app: &mut LccApp, ctx: &egui::Context, p: RightPanel, name: &str) {
             app.ui.view = ViewMode::Detail;
         }
         app.ui.note_right();
-        // opening a panel unfolds the side
-        app.ui.right_collapsed = false;
-        // opening a panel brings its edge back (F8 / Tab hid it)
-        app.ui.right_edge = true;
-        app.ui.hidden_panels.retain(|h| h.right_panel() != Some(p));
-        app.toast(ctx, crate::i18n::tr_format!("{name} On", name = crate::i18n::tr(name)));
         if p.is_edit_tool() && !matches!(app.ui.view, ViewMode::Detail) {
             app.ui.view = ViewMode::Detail;
         }
+        if show {
+            // into the tool's module first: it is that module's column that opens, not the one left behind
+            crate::module::sync(app);
+        }
+        if show || !p.is_tool() {
+            // opening a panel unfolds the side
+            app.ui.right_collapsed = false;
+            // opening a panel brings its edge back (F8 / Tab hid it)
+            app.ui.right_edge = true;
+        }
+        app.ui.hidden_panels.retain(|h| h.right_panel() != Some(p));
+        app.toast(ctx, crate::i18n::tr_format!("{name} On", name = crate::i18n::tr(name)));
     }
     if p != RightPanel::Masking && !matches!(app.ui.tool.as_str(), "wbPicker" | "fringe") {
         app.ui.tool.clear();
@@ -1470,7 +1491,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 }
             } else if app.ui.right == RightPanel::Crop && app.ui.view == ViewMode::Detail {
                 // Esc leaves the crop tool (the crop stays), as C does; the next Esc goes back
-                panel(app, &ctx, RightPanel::Crop, "Crop, Rotate, Geometry");
+                panel(app, &ctx, RightPanel::Crop, "Crop, Rotate, Geometry", false);
             } else if app.ui.view == ViewMode::People && app.ui.person_page.is_some() {
                 app.ui.person_page = None;
             } else if matches!(app.ui.view, ViewMode::Compare | ViewMode::Survey | ViewMode::Reference) {
@@ -2383,7 +2404,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(json!({"filterBar": app.ui.filter_bar}))
         }
         "panel.edit" => {
-            panel(app, &ctx, RightPanel::Edit, "Edit");
+            panel(app, &ctx, RightPanel::Edit, "Edit", false);
             Ok(Value::Null)
         }
         "panel.profiles" => {
@@ -2400,11 +2421,11 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(json!({"open": app.ui.right == RightPanel::Profiles}))
         }
         "panel.crop" => {
-            panel(app, &ctx, RightPanel::Crop, "Crop, Rotate, Geometry");
+            panel(app, &ctx, RightPanel::Crop, "Crop, Rotate, Geometry", asks_for_panel(p));
             Ok(Value::Null)
         }
         "panel.remove" => {
-            panel(app, &ctx, RightPanel::Remove, "Remove");
+            panel(app, &ctx, RightPanel::Remove, "Remove", asks_for_panel(p));
             // back on the tool used last (Heal stays Heal)
             if app.ui.right == RightPanel::Remove && app.ui.tool.is_empty() {
                 let last =
@@ -2414,11 +2435,11 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "panel.masking" => {
-            panel(app, &ctx, RightPanel::Masking, "Masking");
+            panel(app, &ctx, RightPanel::Masking, "Masking", asks_for_panel(p));
             Ok(Value::Null)
         }
         "panel.redeye" => {
-            panel(app, &ctx, RightPanel::RedEye, "Red Eye");
+            panel(app, &ctx, RightPanel::RedEye, "Red Eye", asks_for_panel(p));
             Ok(Value::Null)
         }
         "panel.info" => {
@@ -2429,7 +2450,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                     let _ = app.run("module.library", serde_json::json!({}));
                 }
             } else {
-                panel(app, &ctx, RightPanel::Info, "Info");
+                panel(app, &ctx, RightPanel::Info, "Info", false);
             }
             Ok(Value::Null)
         }
@@ -2443,14 +2464,14 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "panel.versions" => {
-            panel(app, &ctx, RightPanel::Versions, "Versions");
+            panel(app, &ctx, RightPanel::Versions, "Versions", false);
             Ok(Value::Null)
         }
         "panel.editKeywords" => {
             // the Keywords panel with its Keyword List open; the keyword picked there opens in
             // Edit Keyword Tag (with none picked, no dialog opens)
             if app.ui.right != RightPanel::Keywords {
-                panel(app, &ctx, RightPanel::Keywords, "Keywords");
+                panel(app, &ctx, RightPanel::Keywords, "Keywords", false);
             }
             app.ui.folded_sections.retain(|s| s != "keywordList");
             if let Some(k) = app.ui.keyword_list_selected.clone().filter(|k| app.session.catalog.has_keyword(k)) {
@@ -2459,7 +2480,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "panel.activity" => {
-            panel(app, &ctx, RightPanel::Activity, "History");
+            panel(app, &ctx, RightPanel::Activity, "History", false);
             Ok(Value::Null)
         }
         "panel.presets" => {
