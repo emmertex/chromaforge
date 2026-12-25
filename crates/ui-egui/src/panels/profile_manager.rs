@@ -621,7 +621,7 @@ mod tests {
     fn the_users_own_groups_come_first() {
         let m = json!({
             "profiles": [
-                {"id": "lc.color", "name": "Craft Colour", "group": "Basic", "kind": "look", "builtinLabel": true, "usedBy": 2},
+                {"id": "lc.color", "name": "None", "group": "Basic", "kind": "look", "builtinLabel": true, "usedBy": 2},
                 {"id": "lut:mine", "name": "Mine", "group": "My LUTs", "kind": "lut", "usedBy": 0},
             ],
             "cameras": [

@@ -146,3 +146,41 @@ fn develop_settings_is_the_same_submenu_in_library_and_develop() {
     }
     assert_eq!(menus[0], menus[1]);
 }
+
+#[test]
+fn no_look_is_called_none() {
+    assert!(lcc_engine::presets::PROFILES.iter().all(|p| p.name != "Craft Colour"));
+    let (mut h, id, _dir) = raw("none", true);
+    let photo = h.app.session.catalog.photo(id).unwrap().clone();
+    let d = photo.develop.clone();
+    assert_eq!(d.profile.id, "lc.color");
+    let expected = match lcc_engine::camera_profiles::photo_profile(&photo) {
+        Some(p) if d.keeps_camera_look() && p.has_look() => {
+            if p.name.trim().is_empty() {
+                p.model.clone()
+            } else {
+                p.name.clone()
+            }
+        }
+        _ => "None".to_string(),
+    };
+    assert_eq!(crate::panels::edit::profile_row_names(&h.app, id, &d).0, expected);
+
+    h.view.ctx.enable_accesskit();
+    ok(&mut h, "panel.profiles", json!({}));
+    h.step();
+    h.step();
+    let cell = rect(&h, "profileCell:lc.color").expect("the None cell in the browser");
+    let update = h.view.access.as_ref().expect("an accessibility tree");
+    let names: Vec<&str> = update
+        .nodes
+        .iter()
+        .filter(|(_, n)| {
+            n.bounds().is_some_and(|b| {
+                cell.expand(1.0).contains_rect(egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
+            })
+        })
+        .filter_map(|(_, n)| n.label())
+        .collect();
+    assert!(names.contains(&"None"), "{names:?}");
+}
