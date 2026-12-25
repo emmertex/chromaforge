@@ -1877,7 +1877,9 @@ mod apple_photos {
         assert_eq!(out["album"], "Trip \"2026\"");
         assert!(out.get("warning").is_none());
         let args = calls.lock().unwrap()[0].clone();
-        assert_eq!(imported_paths(&args), written, "the files written, in order, as whole arguments");
+        // as paths, not strings: Windows gets `\` from `std::path::absolute` where the export wrote `/`
+        let as_paths = |v: &[String]| v.iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(as_paths(&imported_paths(&args)), as_paths(&written), "the files written, in order, as whole arguments");
         assert!(written.iter().all(|p| std::path::Path::new(p).is_absolute()));
         assert_eq!(args[args.iter().position(|a| a == MARKER).unwrap() + 1], "Trip \"2026\"");
         // a cancelled export adds nothing

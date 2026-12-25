@@ -208,7 +208,7 @@ pub fn controls(d: &Draw<'_>, _ui: &Ui) -> f32 {
         );
     });
     sheet.line("Drop-down", h, EACH, |r, st, _| {
-        d.dropdown(r, "Craft Colour", st);
+        d.dropdown(r, "None", st);
     });
     sheet.part();
 
@@ -747,10 +747,10 @@ pub fn lists(d: &Draw<'_>, _ui: &Ui) -> f32 {
     let at = x + w + 130.0 + g.gutter;
     title(at, y - g.control_h, g.control_w, "Drop-down, open");
     let field = Rect::from_min_size(pos2(at, y), vec2(160.0, g.control_h));
-    d.dropdown(field, "Craft Colour", State::Normal);
+    d.dropdown(field, "None", State::Normal);
     let choices = [
         pick("Craft Neutral", "", false, false, State::Normal),
-        pick("Craft Colour", "", true, false, State::Normal),
+        pick("None", "", true, false, State::Normal),
         pick("Craft Vivid", "", false, false, State::Hover),
         pick("Browse…", "", false, false, State::Normal),
     ];
@@ -924,7 +924,7 @@ pub fn windows(d: &Draw<'_>, _ui: &Ui) -> f32 {
     let y = title(room, line.bottom() + g.pad, rw_in, "Menu with named groups");
     let items = [
         Item::Head("Favorites"),
-        Item::Pick { name: "Craft Colour", keys: "", ticked: true, more: false, is: State::Normal },
+        Item::Pick { name: "None", keys: "", ticked: true, more: false, is: State::Normal },
         Item::Line,
         Item::Head("Recent"),
         Item::Pick { name: "Warm Print", keys: "", ticked: false, more: false, is: State::Hover },
