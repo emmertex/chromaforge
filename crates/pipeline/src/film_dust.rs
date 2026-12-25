@@ -621,7 +621,8 @@ fn line_marks(drop: &Plane, marks: &[bool], film: &impl Fn(usize) -> bool, s: f3
 
 /// The 8-connected blobs of `candidate` pixels of a `w`×`h` image, each as its pixels with
 /// `strength` there; a blob of more than `max_blob` pixels (a bright structure, a whole area) or
-/// fewer than 2 (one noisy pixel) is left out.
+/// fewer than 2 (one noisy pixel) is left out. A blob too large is still followed to its end, so what
+/// remains of it is never started again as smaller blobs of its own.
 fn blobs(w: usize, h: usize, max_blob: usize, candidate: impl Fn(usize) -> bool, strength: impl Fn(usize) -> f32) -> Vec<Vec<(usize, usize, f32)>> {
     let mut seen = vec![false; w * h];
     let mut out = Vec::new();
@@ -639,9 +640,12 @@ fn blobs(w: usize, h: usize, max_blob: usize, candidate: impl Fn(usize) -> bool,
         let mut too_big = false;
         while let Some(i) = stack.pop() {
             let (x, y) = (i % w, i / w);
-            px.push((x, y, strength(i)));
-            if px.len() > max_blob {
-                too_big = true;
+            if !too_big {
+                px.push((x, y, strength(i)));
+                if px.len() > max_blob {
+                    too_big = true;
+                    px = Vec::new();
+                }
             }
             for (dx, dy) in [(-1i64, -1i64), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
                 let (nx, ny) = (x as i64 + dx, y as i64 + dy);
@@ -653,9 +657,7 @@ fn blobs(w: usize, h: usize, max_blob: usize, candidate: impl Fn(usize) -> bool,
                     if let Some(s) = seen.get_mut(j) {
                         *s = true;
                     }
-                    if !too_big {
-                        stack.push(j);
-                    }
+                    stack.push(j);
                 }
             }
         }
@@ -1309,6 +1311,27 @@ mod tests {
         assert!(on_lines(&without) > 200, "without red the lines are marked: {}", on_lines(&without));
         assert!(on_lines(&with) * 10 < on_lines(&without), "with red they aren't: {} vs {}", on_lines(&with), on_lines(&without));
         assert!(with.get(250, 350) > 0.0, "the speck stays marked");
+    }
+
+    /// The pixel counts of the blobs of a `w`×`h` image whose candidates are the first `n` pixels in raster order.
+    fn blob_sizes(w: usize, h: usize, max_blob: usize, n: usize) -> Vec<usize> {
+        blobs(w, h, max_blob, |i| i < n, |_| 1.0).iter().map(Vec::len).collect()
+    }
+
+    /// A blob of exactly `max_blob` pixels is kept, one pixel more and the whole of it is left out: no part of
+    /// it comes back as a smaller blob, however much larger than the limit it is.
+    #[test]
+    fn an_oversized_blob_is_left_out_whole() {
+        assert_eq!(blob_sizes(40, 40, 100, 99), [99]);
+        assert_eq!(blob_sizes(40, 40, 100, 100), [100]);
+        for n in [101, 102, 150, 400, 1600] {
+            assert_eq!(blob_sizes(40, 40, 100, n), Vec::<usize>::new(), "{n} pixels");
+        }
+        assert_eq!(blob_sizes(40, 40, 100, 1), Vec::<usize>::new(), "one noisy pixel");
+        assert_eq!(blob_sizes(40, 40, 100, 2), [2]);
+        // a blob beside an oversized one is still found
+        let got = blobs(40, 40, 100, |i| i < 400 || (i >= 1000 && i < 1003), |_| 1.0);
+        assert_eq!(got.iter().map(Vec::len).collect::<Vec<_>>(), [3]);
     }
 
     #[test]
