@@ -74,7 +74,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             for op in &ops {
                 cat.apply(op.clone())?;
             }
-            j.append(&ops)?;
+            j.append(&cat, &ops)?;
         }
         j.snapshot(&cat)?;
         let first = j.stats().last_snapshot;
@@ -92,7 +92,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             let id = ids.get(k % ids.len().max(1)).copied().unwrap_or(PhotoId(1));
             let op = Op::SetRating { id, rating: (k % 6) as u8 };
             cat.apply(op.clone())?;
-            j.append(std::slice::from_ref(&op))?;
+            j.append(&cat, std::slice::from_ref(&op))?;
             appends.push(j.stats().last_append_ms);
         }
         println!("  append (1 op, fsync): {}", stats(appends));
@@ -103,7 +103,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             while !j.wants_snapshot() {
                 let op = Op::SetRating { id: ids.first().copied().unwrap_or(PhotoId(1)), rating: (j.seq() % 6) as u8 };
                 cat.apply(op.clone())?;
-                j.append(&[op])?;
+                j.append(&cat, &[op])?;
             }
             j.snapshot(&cat)?;
             let s = j.stats().last_snapshot;
@@ -121,7 +121,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             while !j.wants_snapshot() {
                 let op = Op::SetRating { id: ids.first().copied().unwrap_or(PhotoId(1)), rating: (j.seq() % 6) as u8 };
                 cat.apply(op.clone())?;
-                j.append(&[op])?;
+                j.append(&cat, &[op])?;
             }
             let t = Instant::now();
             j.snapshot_in_background(&cat)?;
@@ -130,7 +130,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             while !j.snapshot_written() {
                 let op = Op::SetRating { id: ids.get(1).copied().unwrap_or(PhotoId(1)), rating: (j.seq() % 6) as u8 };
                 cat.apply(op.clone())?;
-                j.append(&[op])?;
+                j.append(&cat, &[op])?;
                 during.push(j.stats().last_append_ms);
             }
             let t = Instant::now();
@@ -163,7 +163,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         for op in &ops {
             cat.apply(op.clone())?;
         }
-        j.append(&ops)?;
+        j.append(&cat, &ops)?;
         j.snapshot(&cat)?;
         let before = j.stats().last_snapshot.bytes;
         let t = Instant::now();
@@ -174,7 +174,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         for op in &ops {
             cat.apply(op.clone())?;
         }
-        j.append(&ops)?;
+        j.append(&cat, &ops)?;
         let apply_ms = ms(t);
         j.snapshot(&cat)?;
         let after = j.stats().last_snapshot.bytes;

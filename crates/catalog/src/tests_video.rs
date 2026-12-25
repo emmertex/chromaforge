@@ -92,7 +92,7 @@ fn format_nine_upgrades_and_video_persists() {
     assert!(c.photo(id).unwrap().video.is_none());
     let op = Op::SetVideoMeta { id, meta: Some(meta()) };
     c.apply(op.clone()).unwrap();
-    j.append(&[op]).unwrap();
+    j.append(&c, &[op]).unwrap();
     drop(j);
     let (_, c2, _) = Journal::open(Box::new(m)).unwrap();
     assert_eq!(c2.photo(id).unwrap().video, Some(meta()));

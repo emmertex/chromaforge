@@ -9,23 +9,22 @@
 //! masks' alphas are evaluated on a white-balanced proxy of the same size (as `mask_tone` does),
 //! so preview, export, zoomed windows, CPU and GPU all measure the same numbers.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::LazyLock;
 
 use lcc_color::perceptual::oklab_from_2020;
-use lcc_color::transfer::srgb_to_linear;
-use lcc_color::{REC2020, SRGB};
-use lcc_develop::{DevelopSettings, Mask};
+use lcc_color::{Mat3, REC2020, SRGB};
+use lcc_develop::{DevelopSettings, LocalAdjustments, Mask};
 use lcc_raster::{Plane, Rgb32f};
 
 use super::{Reference, hue, is_on, saturation, source_rgb, srgb_to_oklab, wrap};
 use crate::geometry::Frame;
 use crate::local::log_lum;
-use crate::masks::Mattes;
+use crate::masks::{Mattes, MattesStamp, Measured};
 use crate::{OutputDepth, OutputSpace, Quality, RenderRequest, SourceInfo};
 
 /// Long edge of the render the main colours are measured on: fixed, so every render size gets the
 /// same numbers.
-pub const PROXY_EDGE: usize = 384;
+pub const PROXY_EDGE: usize = crate::mask_tone::EDGE;
 /// Long edge of the second render for a mask too small to measure on the first ([`SMALL_WEIGHT`]).
 pub const FINE_EDGE: usize = 1024;
 /// A mask with less alpha than this (in proxy pixels) is measured again on the [`FINE_EDGE`] render.
@@ -40,14 +39,13 @@ const BINS: usize = 72;
 /// The peak's neighbourhood that sets the main hue, and the cluster around it (radians).
 const PEAK_HALF: f32 = 0.45;
 const CLUSTER_HALF: f32 = 0.6;
-/// How many measured edits are kept.
-const KEPT: usize = 4;
 
-/// OkLab of a rendered sample: linear sRGB (a deep render's samples) → linear Rec.2020 → OkLab.
-/// The eyedropper (`mask.recolorPick`) reads the same kind of render, so a picked colour is the
-/// colour a measurement of its point finds.
+/// OkLab of a deep render's sample: linear sRGB → linear Rec.2020 → OkLab. A deep render's samples are already decoded
+/// (decoding them again measured every colour too dark). The eyedropper (`mask.recolorPick`) reads the 8-bit render and
+/// decodes it once ([`super::srgb_to_oklab`]), so a picked colour is the colour a measurement of its point finds.
 pub(crate) fn sample_to_oklab(lin: [f32; 3]) -> [f32; 3] {
-    oklab_from_2020(SRGB.to_space(&REC2020).apply_f32(lin.map(|v| srgb_to_linear(v.clamp(0.0, 1.0)))))
+    static TO_WORKING: LazyLock<Mat3> = LazyLock::new(|| SRGB.to_space(&REC2020));
+    oklab_from_2020(TO_WORKING.apply_f32(lin.map(|v| v.clamp(0.0, 1.0))))
 }
 
 /// The main colour of `samples` (OkLab, alpha): the peak of a hue histogram of its coloured pixels
@@ -135,31 +133,56 @@ fn measuring() -> bool {
     MEASURING.with(|m| m.get())
 }
 
+/// [`measuring`] while this is held. Cleared on the way out however the render ends: a render that panicked (caught by
+/// the command or worker that asked for it) left the flag set, and nothing on that thread recolored again.
+struct Measuring;
+
+impl Measuring {
+    fn enter() -> Self {
+        MEASURING.with(|m| m.set(true));
+        Measuring
+    }
+}
+
+impl Drop for Measuring {
+    fn drop(&mut self) {
+        MEASURING.with(|m| m.set(false));
+    }
+}
+
 thread_local! {
     /// How many times this thread ran [`measure_all`] (the cache missed): what the cache tests count.
     #[cfg(test)]
     pub(crate) static MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many measurement renders this thread made ([`measure_pass`]).
+    #[cfg(test)]
+    pub(crate) static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MEASURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The settings the references read: everything but each mask's Recolor amount, target colour and
-/// Range (which act after the measurement, and whose drag must not measure again), and the masks measured (`on`, by
-/// id: what the render's mask cap changes, so a document that fits every cap shares one entry across output sizes).
-fn key_of(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, mattes: Option<&Mattes>, on: &[&Mask]) -> u64 {
+/// Clears the Recolor fields that act after the main colour is measured (Amount, the target colour and Range): the
+/// render measured has Recolor off, and a drag of one of them measures nothing again. The Colour to Replace is not one
+/// of them: it picks which colour is measured.
+fn clear_after_measure(a: &mut LocalAdjustments) {
+    (a.recolor, a.recolor_r, a.recolor_g, a.recolor_b, a.recolor_range) = (0.0, 0.0, 0.0, 0.0, 0.0);
+}
+
+/// The settings the references read: everything but what acts after the measurement ([`clear_after_measure`]; whether
+/// each mask recolors at all still counts), and the masks measured (`on`, by id: what the render's mask cap changes, so
+/// a document that fits every cap shares one entry across output sizes).
+fn key_of(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, on: &[&Mask]) -> u64 {
     let mut m = s.clone();
     for mask in &mut m.masks {
         let a = &mut mask.adjust;
         let on = is_on(a);
-        (a.recolor, a.recolor_r, a.recolor_g, a.recolor_b, a.recolor_range, a.recolor_from_r, a.recolor_from_g, a.recolor_from_b) =
-            (if on { 100.0 } else { 0.0 }, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        clear_after_measure(a);
+        a.recolor = if on { 100.0 } else { 0.0 };
     }
-    let mattes_id = mattes.map(|m| (std::ptr::from_ref(m) as usize, m.bytes()));
     crate::hash_of((
         crate::optics::fingerprint(src),
         format!("{m:?}"),
         format!("{frame:?}"),
         [info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
-        mattes_id,
         on.iter().map(|m| m.id).collect::<Vec<u32>>(),
         // (the proxy the alphas are evaluated on: the camera's local tone map, Smooth Skin, the retouch, the Tone Equalizer)
         crate::reference_proxy_key(info, s),
@@ -172,6 +195,10 @@ fn key_of(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, m
 /// CPU or GPU) gets the same numbers. The last few edits' answers are kept: a Recolor amount,
 /// colour or Range drag measures nothing again (their values are keyed out). Measured on the CPU
 /// even for GPU renders (the GPU reads [`crate::Plan::recolor`] like [`crate::Plan::mask_tone`]).
+///
+/// A `draft` render (a slider being dragged, which changes the measured picture at every step) is
+/// measured cheaper: on a draft-quality render, and on the finer one only for a mask the first did
+/// not find at all. What a draft measured is served to drafts alone.
 pub(crate) fn references(
     src: &Rgb32f,
     info: &SourceInfo,
@@ -179,6 +206,7 @@ pub(crate) fn references(
     frame: &Frame,
     mattes: Option<&Mattes>,
     cap: usize,
+    draft: bool,
 ) -> Vec<(u32, Reference)> {
     if measuring() {
         return Vec::new();
@@ -187,39 +215,45 @@ pub(crate) fn references(
     if on.is_empty() || src.width == 0 || src.height == 0 {
         return Vec::new();
     }
-    type Entry = (u64, Vec<(u32, Reference)>);
-    static LAST: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-    let key = key_of(src, info, s, frame, mattes, &on);
-    {
-        let cache = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(found) = cache.iter().rev().find(|e| e.0 == key) {
-            return found.1.clone();
-        }
+    static KEPT: Measured<Vec<(u32, Reference)>> = Measured::new();
+    // (the mattes are not in the key: the stamp holds them)
+    let key = key_of(src, info, s, frame, &on);
+    let stamp = MattesStamp::of(mattes);
+    // (a full measurement of these settings serves a draft too: a drag of a Recolor slider keeps them)
+    let draft_key = crate::hash_of((key, "draft"));
+    if let Some(found) = KEPT.get(key, &stamp).or_else(|| if draft { KEPT.get(draft_key, &stamp) } else { None }) {
+        return found;
     }
     #[cfg(test)]
     MEASURED.with(|n| n.set(n.get() + 1));
-    let out = measure_all(src, info, s, frame, mattes, &on);
-    let mut cache = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    cache.push((key, out.clone()));
-    if cache.len() > KEPT {
-        cache.remove(0);
+    let out = measure_all(src, info, s, frame, mattes, &on, draft);
+    // (a render cut short measured a picture without all its filters: not this edit's colours)
+    if !crate::was_cut() {
+        KEPT.put(if draft { draft_key } else { key }, stamp, out.clone());
     }
     out
 }
 
 /// Every wanted mask's main colour: a full render of the frame at [`PROXY_EDGE`] px (recolor
 /// disabled), then one [`Reference`] per wanted mask from its alpha's samples; a mask with too
-/// little weight is measured again on a [`FINE_EDGE`] render.
-fn measure_all(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, mattes: Option<&Mattes>, on: &[&Mask]) -> Vec<(u32, Reference)> {
-    let ids: Vec<u32> = on.iter().map(|m| m.id).collect();
-    let froms: Vec<Option<[f32; 3]>> =
-        on.iter().map(|m| s.masks.iter().find(|x| x.id == m.id).and_then(|x| source_rgb(&x.adjust)).map(srgb_to_oklab)).collect();
-    let (first, small) = measure_pass(src, info, s, frame, mattes, &ids, &froms, PROXY_EDGE);
+/// little weight is measured again on a [`FINE_EDGE`] render (in a `draft`, only one with no colour yet).
+fn measure_all(
+    src: &Rgb32f,
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    frame: &Frame,
+    mattes: Option<&Mattes>,
+    on: &[&Mask],
+    draft: bool,
+) -> Vec<(u32, Reference)> {
+    let quality = if draft { Quality::Draft } else { Quality::Full };
+    let (first, mut small) = measure_pass(src, info, s, frame, mattes, on, PROXY_EDGE, quality);
     let mut out: Vec<(u32, Reference)> = first.into_iter().filter_map(|(id, r)| r.map(|r| (id, r))).collect();
+    if draft {
+        small.retain(|m| out.iter().all(|(id, _)| *id != m.id));
+    }
     if !small.is_empty() {
-        let froms2: Vec<Option<[f32; 3]>> =
-            small.iter().map(|id| s.masks.iter().find(|x| x.id == *id).and_then(|x| source_rgb(&x.adjust)).map(srgb_to_oklab)).collect();
-        let (fine, _) = measure_pass(src, info, s, frame, mattes, &small, &froms2, FINE_EDGE);
+        let (fine, _) = measure_pass(src, info, s, frame, mattes, &small, FINE_EDGE, quality);
         for (fid, fr) in fine.into_iter().filter_map(|(id, r)| r.map(|r| (id, r))) {
             match out.iter_mut().find(|(id, _)| *id == fid) {
                 Some(slot) => slot.1 = fr,
@@ -231,69 +265,83 @@ fn measure_all(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Fra
     out
 }
 
-/// One measurement pass on a render of long edge `edge`: per wanted mask id, its [`Reference`] (or
-/// `None`: unmeasurable here), and whether it wants the finer pass (`true` when its total alpha is
+/// One measurement pass on a render of long edge `edge`: per wanted mask, its id and [`Reference`] (or
+/// `None`: unmeasurable here), and the masks that want the finer pass (their total alpha is
 /// under [`SMALL_WEIGHT`]).
 #[allow(clippy::too_many_arguments)]
-fn measure_pass(
+fn measure_pass<'a>(
     src: &Rgb32f,
     info: &SourceInfo,
     s: &DevelopSettings,
     frame: &Frame,
     mattes: Option<&Mattes>,
-    ids: &[u32],
-    froms: &[Option<[f32; 3]>],
+    on: &[&'a Mask],
     edge: usize,
-) -> (Vec<(u32, Option<Reference>)>, Vec<u32>) {
+    quality: Quality,
+) -> (Vec<(u32, Option<Reference>)>, Vec<&'a Mask>) {
     // the proxy is of the frame the colours below are read against: a render showing the whole photo (the crop tool's
     // view, `frame` uncropped) is measured uncropped, or its alphas would be paired with colours of the cropped part
     let cropped = frame.crop != lcc_geom::CropGeometry::default();
-    let req = RenderRequest {
-        depth: OutputDepth::F32Linear,
-        space: OutputSpace::Srgb,
-        quality: Quality::Full,
-        apply_crop: cropped,
-        ..RenderRequest::fit(edge, edge)
-    };
+    let req =
+        RenderRequest { depth: OutputDepth::F32Linear, space: OutputSpace::Srgb, quality, apply_crop: cropped, ..RenderRequest::fit(edge, edge) };
     // a render without Recolor (the measurement runs inside the plan of a render with it on)
     let mut s0 = s.clone();
     for m in &mut s0.masks {
-        let a = &mut m.adjust;
-        (a.recolor, a.recolor_r, a.recolor_g, a.recolor_b, a.recolor_range, a.recolor_from_r, a.recolor_from_g, a.recolor_from_b) =
-            (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        clear_after_measure(&mut m.adjust);
     }
-    MEASURING.with(|m| m.set(true));
-    let rendered = crate::render(src, info, &s0, &req);
-    MEASURING.with(|m| m.set(false));
+    #[cfg(test)]
+    PASSES.with(|n| n.set(n.get() + 1));
+    let rendered = {
+        let _measuring = Measuring::enter();
+        crate::render(src, info, &s0, &req)
+    };
     let samples = match rendered.deep.as_ref().map(|d| (&d.samples, d.width, d.height)) {
         Some((crate::DeepSamples::F32(v), w, h)) => Some((v, w, h)),
         _ => None,
     };
-    let Some((deep, pw, ph)) = samples else { return (ids.iter().map(|id| (*id, None)).collect(), Vec::new()) };
+    let none = || (on.iter().map(|m| (m.id, None)).collect(), Vec::new());
+    let Some((deep, pw, ph)) = samples else { return none() };
     if pw == 0 || ph == 0 {
-        return (ids.iter().map(|id| (*id, None)).collect(), Vec::new());
+        return none();
     }
     // the masks' alphas, on a white-balanced proxy of the rendered size (as mask_tone evaluates them)
     let img = crate::reference_proxy(src, info, s, frame, pw, ph);
     let log_l: Plane = img.map(log_lum);
     let ev = s.light.exposure as f32;
     let lab: Vec<[f32; 3]> = deep.as_chunks::<3>().0.iter().copied().map(sample_to_oklab).collect();
-    let out: Vec<(u32, Option<Reference>, f32)> = ids
-        .iter()
-        .zip(froms)
-        .map(|(id, from)| {
-            let Some(m) = s.masks.iter().find(|m| m.id == *id) else { return (*id, None, 0.0) };
-            let alpha = crate::masks::evaluate_one(m, frame, pw, ph, &img, &log_l, ev, mattes);
-            let mut picked: Vec<([f32; 3], f32)> = Vec::new();
-            for (l, a) in lab.iter().zip(&alpha.data) {
-                if *a > 0.0 && a.is_finite() {
-                    picked.push((*l, *a));
-                }
+    let mut out = Vec::with_capacity(on.len());
+    let mut small = Vec::new();
+    for &m in on {
+        let alpha = crate::masks::evaluate_one(m, frame, pw, ph, &img, &log_l, ev, mattes);
+        let mut picked: Vec<([f32; 3], f32)> = Vec::new();
+        for (l, a) in lab.iter().zip(&alpha.data) {
+            if *a > 0.0 && a.is_finite() {
+                picked.push((*l, *a));
             }
-            let weight: f32 = picked.iter().map(|(_, a)| a).sum();
-            (*id, main_colour(&picked, *from), weight)
-        })
-        .collect();
-    let small = out.iter().filter(|(_, _, w)| *w < SMALL_WEIGHT).map(|(id, _, _)| *id).collect();
-    (out.into_iter().map(|(id, r, _)| (id, r)).collect(), small)
+        }
+        let weight: f32 = picked.iter().map(|(_, a)| a).sum();
+        if weight < SMALL_WEIGHT {
+            small.push(m);
+        }
+        out.push((m.id, main_colour(&picked, source_rgb(&m.adjust).map(srgb_to_oklab))));
+    }
+    (out, small)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A render that panics while measuring does not leave the thread unable to measure.
+    #[test]
+    fn a_panic_while_measuring_clears_the_guard() {
+        assert!(!measuring());
+        let caught = std::panic::catch_unwind(|| {
+            let _measuring = Measuring::enter();
+            assert!(measuring());
+            panic!("inside the measurement");
+        });
+        assert!(caught.is_err());
+        assert!(!measuring());
+    }
 }

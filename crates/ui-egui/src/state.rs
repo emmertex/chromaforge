@@ -1854,12 +1854,12 @@ pub struct UiState {
     pub mask_overlay_pinned: bool,
     /// A mask slider is at work until then: no mask overlay covers the photo.
     #[serde(skip)]
-    pub mask_adjusting_until: Option<std::time::Instant>,
+    pub mask_adjusting_until: Option<web_time::Instant>,
     /// A mask was picked (created, selected, an AI click) until then: its overlay shows for a
     /// moment even when it has settings (issue #1109), so the user sees which mask is on; then
     /// judging by its effect takes over again (the overlay auto rule, upstream PR 2920).
     #[serde(skip)]
-    pub mask_peek_until: Option<std::time::Instant>,
+    pub mask_peek_until: Option<web_time::Instant>,
     /// The (photo, mask) the peek is for: another photo or mask ends it.
     #[serde(skip)]
     pub mask_peek_for: Option<(u64, u32)>,

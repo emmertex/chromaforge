@@ -3292,7 +3292,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // or one preallocated at its final size and filled in later) is tried again. The
                 // watched-folder rule settles by that same size and time, and waits until the file
                 // has been left alone for `lcc_watch::QUIET`.
-                let now = std::time::SystemTime::now();
+                let now = lcc_watch::system_now();
                 let mut candidates: Vec<(String, lcc_watch::Sig)> = Vec::new();
                 for (ps, sig) in listing {
                     if known.contains_key(&ps) {

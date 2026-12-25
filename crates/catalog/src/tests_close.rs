@@ -35,7 +35,7 @@ fn edit(j: &mut Journal, c: &mut Catalog, ops: Vec<Op>) {
     for op in &ops {
         c.apply(op.clone()).unwrap();
     }
-    j.append(&ops).unwrap();
+    j.append(c, &ops).unwrap();
 }
 
 #[test]

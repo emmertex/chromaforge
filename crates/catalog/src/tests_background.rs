@@ -88,7 +88,7 @@ fn edit(j: &mut Journal, live: &mut Catalog, k: u64) {
     if k.is_multiple_of(4) {
         ops.push(one(live, k / 4 + 1));
     }
-    j.append(&ops).unwrap();
+    j.append(live, &ops).unwrap();
 }
 
 fn assert_recovers(g: &Gated, live: &Catalog) -> LoadReport {

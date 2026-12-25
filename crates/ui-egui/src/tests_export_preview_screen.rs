@@ -1,4 +1,4 @@
-//! The Export module's preview of several photos: one at a time, whole, through the full render.
+//! The Export module's preview of several photos: one at a time, whole, as its export renders it.
 
 use std::time::Duration;
 
@@ -6,7 +6,6 @@ use serde_json::json;
 
 use crate::LccApp;
 use crate::headless::Headless;
-use crate::render::Slot;
 
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
@@ -38,7 +37,7 @@ fn module(size: [f32; 2]) -> (Headless, Vec<lcc_catalog::PhotoId>) {
     (h, ids)
 }
 
-/// The photo drawn, fitted inside the preview, and rendered for it (not the grid's thumbnail).
+/// The photo drawn inside the preview, and its export rendered (not the grid's thumbnail).
 #[track_caller]
 fn shows(h: &Headless, id: lcc_catalog::PhotoId) -> egui::Rect {
     let drawn: Vec<&str> = h.app.widgets.iter().map(|(w, _)| w.as_str()).filter(|w| w.starts_with("image:export:")).collect();
@@ -46,8 +45,8 @@ fn shows(h: &Headless, id: lcc_catalog::PhotoId) -> egui::Rect {
     let (image, area) = (rect(h, &format!("image:export:{}", id.0)).unwrap(), rect(h, "view:export:preview").unwrap());
     assert!(area.contains_rect(image), "whole photo in view: {image:?} in {area:?}");
     assert!(image.width() > area.width() * 0.9 - 40.0 || image.height() > area.height() * 0.9 - 90.0, "fitted: {image:?} in {area:?}");
-    let main = h.app.renderer.textures.get(&Slot::Main).expect("the full render");
-    assert_eq!(main.photo, id);
+    let shown = h.app.export_picture.shown.as_ref().expect("the export's render");
+    assert_eq!(shown.photo, id);
     image
 }
 
