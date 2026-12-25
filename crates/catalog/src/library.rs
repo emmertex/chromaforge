@@ -258,17 +258,32 @@ fn expand_names(dir: &Path, wanted: impl IntoIterator<Item = &'static str>) -> s
 
 /// Mark the store with this build's format; a write that fails says the catalog was left unchanged.
 fn mark_upgraded(db: &mut CatalogDb, db_path: &Path, stored: u32) -> Result<()> {
-    db.mark_version().map_err(|e| match e {
-        CatalogError::Io(e) => CatalogError::Io(format!(
+    db.mark_version().map_err(|e| upgrade_failed(e, db_path, stored))?;
+    log::info!("catalog: upgraded {} from format v{stored} to v{}", db_path.display(), crate::journal::VERSION);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn upgrade_failed_for_test(e: CatalogError, db_path: &Path, stored: u32) -> CatalogError {
+    upgrade_failed(e, db_path, stored)
+}
+
+/// What a failed mark of the store's format says: the catalog was left as it was, and what to do about it.
+fn upgrade_failed(e: CatalogError, db_path: &Path, stored: u32) -> CatalogError {
+    let said = |e: String| {
+        format!(
             "can't upgrade {} from catalog format v{stored} to v{} ({e}). The catalog was left unchanged: make sure the library's folder can be written to and has free space, then try again",
             db_path.display(),
             crate::journal::VERSION
-        )),
+        )
+    };
+    match e {
+        CatalogError::Io(e) => CatalogError::Io(said(e)),
+        // (a full drive keeps its kind, and the advice to free space is what it needs most)
+        CatalogError::StorageFull(e) => CatalogError::StorageFull(said(e)),
         // a damaged store keeps its kind (and gets the backup hint)
         e => e,
-    })?;
-    log::info!("catalog: upgraded {} from format v{stored} to v{}", db_path.display(), crate::journal::VERSION);
-    Ok(())
+    }
 }
 
 fn prepare_upgrade_inner(dir: &Path) -> Result<bool> {

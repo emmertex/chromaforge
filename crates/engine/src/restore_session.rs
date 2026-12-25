@@ -80,12 +80,13 @@ impl Session {
             self.restoring = None;
             self.restore_left_closed = false;
             self.restore_of_closed = false;
+            self.torn.library_opened();
         }
     }
 
     /// Empty the session of a library that was closed for a restore and did not open again. What was in memory would look
     /// editable, and nothing would save an edit of it.
-    fn leave_library_closed(&mut self) {
+    pub(crate) fn leave_library_closed(&mut self) {
         self.restore_left_closed = true;
         self.catalog = lcc_catalog::Catalog::new();
         self.catalog.revision = crate::library::next_load_revision();
@@ -269,7 +270,7 @@ impl Session {
     /// theirs, at the reopen, finds nothing to write, where without this it would write the old library's state over the
     /// restored files (`Scanned::reset` skips a reload on an unchanged path, and `Prototypes::save` deletes its file when
     /// its set is empty).
-    fn forget_library_files(&mut self) {
+    pub(crate) fn forget_library_files(&mut self) {
         self.faces.library_changed();
         self.ml.library_changed();
         self.skips.library_changed();

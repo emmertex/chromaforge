@@ -26,6 +26,8 @@ pub struct Subject {
     download: super::download::Downloader,
     /// The folder the installed pipeline model was loaded from.
     installed_from: Option<PathBuf>,
+    /// Why that model doesn't load, told to the user.
+    pub(crate) refusal: crate::notice::Refusal,
 }
 
 impl Subject {
@@ -50,8 +52,9 @@ impl Subject {
         if want == self.installed_from {
             return;
         }
+        self.refusal.clear();
         match &want {
-            Some(dir) => install(dir, activity.clone()),
+            Some(dir) => install(dir, activity.clone(), self.refusal.clone()),
             None => lcc_pipeline::auto_mask::set_subject_model(None),
         }
         self.installed_from = want;
@@ -108,20 +111,26 @@ impl Subject {
 
 /// Install the model in `dir` as the pipeline's subject model (loaded on first use).
 #[cfg(feature = "sam")]
-fn install(dir: &Path, activity: Activity) {
+fn install(dir: &Path, activity: Activity, refusal: crate::notice::Refusal) {
     use std::sync::Arc;
 
+    let folder = dir.to_path_buf();
     let runner = Arc::new(runner::Runner::new(dir.to_path_buf()));
     let run = move |rgb: &[u8], w: usize, h: usize| -> Option<lcc_raster::Plane> {
         let _task = activity.start("segment", "Finding the subject", crate::activity::Cancel::Drop("one model run inside a render; writes nothing"));
         let started = std::time::Instant::now();
         match runner.predict(rgb, w, h) {
             Ok(m) => {
+                refusal.clear();
                 log::info!("subject model: {w}×{h} in {:?} on {}", started.elapsed(), m.on);
                 Some(lcc_raster::Plane { width: m.side, height: m.side, data: m.data })
             }
             Err(e) => {
                 log::warn!("subject model: {e}");
+                // (a model that loads and fails one run, out of memory say, is not refused)
+                if let Some(why) = runner.load_error() {
+                    refusal.set(crate::notice::RefusedModel::Subject, &why, &folder);
+                }
                 None
             }
         }
@@ -364,12 +373,14 @@ pub mod runner {
         checkpoint: Mutex<Option<Arc<Ck>>>,
         cpu: Mutex<Option<BiRefNet>>,
         first: Backend,
+        /// Why the candle model last failed to load (`None` once it has loaded).
+        refused: Mutex<Option<String>>,
     }
 
     impl Runner {
         pub fn new(dir: PathBuf) -> Self {
             let first = first_backend(cfg!(target_os = "macos"), lcc_brand::env("SUBJECT_BACKEND").as_deref());
-            Self { dir, cards: Cards::new(), checkpoint: Mutex::new(None), cpu: Mutex::new(None), first }
+            Self { dir, cards: Cards::new(), checkpoint: Mutex::new(None), cpu: Mutex::new(None), first, refused: Mutex::new(None) }
         }
 
         fn load(&self, card: Card) -> Result<gpu::Subject, String> {
@@ -412,6 +423,11 @@ pub mod runner {
             Ok(Matte { side, data: m.run(&planar, side)?, on: m.device() })
         }
 
+        /// Why the model's files couldn't be loaded at the last try; `None` when they could.
+        pub fn load_error(&self) -> Option<String> {
+            self.refused.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        }
+
         /// The candle model: Metal on macOS (when a GPU is there), else the CPU, one photo at a time.
         pub fn on_cpu(&self, rgb: &[u8], w: usize, h: usize) -> Result<Matte, String> {
             let mut m = self.cpu.lock().unwrap_or_else(PoisonError::into_inner);
@@ -421,8 +437,9 @@ pub mod runner {
                         log::warn!("subject model on the GPU: {e}; using the CPU");
                         BiRefNet::load_cpu(&self.dir)
                     })
-                    .map_err(|e| e.to_string())?;
-                *m = Some(b);
+                    .map_err(|e| e.to_string());
+                *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = b.as_ref().err().cloned();
+                *m = Some(b?);
             }
             let model = m.as_ref().ok_or("no model")?;
             let mut result = model.predict(rgb, w, h);
@@ -560,4 +577,4 @@ pub mod runner {
 }
 
 #[cfg(not(feature = "sam"))]
-fn install(_: &Path, _: Activity) {}
+fn install(_: &Path, _: Activity, _: crate::notice::Refusal) {}

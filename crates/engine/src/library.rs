@@ -419,6 +419,11 @@ struct ViewFile {
     previous_export: Vec<lcc_catalog::PhotoId>,
 }
 
+/// The error of a save that failed: a full drive is told by the catalog error's kind, never by its text.
+fn not_saved(why: &lcc_catalog::CatalogError, reason: String) -> EngineError {
+    if matches!(why, lcc_catalog::CatalogError::StorageFull(_)) { EngineError::DiskFull(reason) } else { EngineError::NotSaved(reason) }
+}
+
 impl Library {
     /// A presets.json save failed (`why`): presets count as unsaved; the frame loop retries after a backoff. Arms both,
     /// for every writer of the file (saver thread, inline write).
@@ -445,6 +450,12 @@ impl Library {
     /// Replace a small file of the library's own atomically.
     pub(crate) fn write_file(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
         self.files.write_atomic(name, data)
+    }
+
+    /// Make what was appended to the catalog log durable (a closing of a library that is not saved: what was appended
+    /// before the tear is whole).
+    pub(crate) fn flush_log(&mut self) -> lcc_catalog::Result<()> {
+        self.journal.flush()
     }
 
     pub fn journal(&self) -> &Journal {
@@ -964,6 +975,7 @@ impl Session {
         // (a sidecar waiting for a retry is a photo of the old library)
         self.unsaved_sidecars.clear();
         self.catalog = catalog;
+        self.torn.library_opened();
         // (nothing of the list the last library showed is this one's)
         self.refresh_view();
         self.library_generation = crate::LIBRARY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1354,9 +1366,20 @@ impl Session {
         if self.backup.is_some() {
             return Ok(());
         }
+        // (a catalog an internal error left half changed is not saved; the library is opened again from what is on disk)
+        if self.catalog.is_suspect() {
+            return Err(self.torn_error(
+                if self.library.as_ref().is_some_and(|l| l.on_disk) {
+                    crate::torn::TornState::ReopenPending
+                } else {
+                    crate::torn::TornState::NotReopenable
+                },
+                "it was not saved",
+            ));
+        }
         let Some(lib) = self.library.as_mut() else { return Ok(()) };
         if !self.pending_log.is_empty() {
-            let mut appended = lib.journal.append(&self.pending_log);
+            let mut appended = lib.journal.append(&self.catalog, &self.pending_log);
             if appended.is_err() && lib.journal.lost() > 0 && self.interaction.is_none() {
                 // a log write failed after earlier changes were handed over (natively the log is
                 // written by a thread of its own): a snapshot now saves them and the queued ones
@@ -1384,7 +1407,7 @@ impl Session {
                 lib.last_error = Some(reason.clone());
                 lib.unsaved_error = Some(reason.clone());
                 lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
-                return Err(EngineError::NotSaved(reason));
+                return Err(not_saved(&e, reason));
             }
             if lib.unsaved_error.take().is_some() {
                 log::info!("library: queued changes written to disk");
@@ -1502,6 +1525,12 @@ impl Session {
     /// Persist if commands left ops pending (cheap; frontends call it once per frame for state
     /// changed outside [`Session::execute`]).
     pub fn persist_if_dirty(&mut self) {
+        // a catalog an internal error left half changed, whose reopen waited for a backup or for the command that was
+        // running (the window learns of it by `take_torn_end`)
+        if self.catalog.is_suspect() {
+            self.reopen_torn_library();
+            return;
+        }
         let backing_off = self.library.as_ref().and_then(|l| l.retry_at).is_some_and(|t| web_time::Instant::now() < t);
         // A log write that failed on the log thread after the last command is learned here, not only by the next
         // command (after the user's last edit nothing else would poll it).
@@ -1580,6 +1609,10 @@ impl Session {
         // a backup in the making is of this library: it is stopped (a closing library is not held still for it)
         #[cfg(not(target_arch = "wasm32"))]
         self.abort_backup();
+        // a catalog an internal error left half changed writes nothing (no sidecars, no replica, no checkpoint)
+        if self.catalog.is_suspect() {
+            return self.close_torn_library();
+        }
         let _ = self.end_interaction();
         // the automatic sidecar writes and ML embeddings still queued are saved before the library goes
         self.flush_sidecar_writes();
@@ -1605,7 +1638,7 @@ impl Session {
             // log is only made durable, as for an error at quit.
             let why = "presets: the background save was still running when the library closed; the newest presets may not be on disk";
             let mut text = why.to_string();
-            if let Err(EngineError::NotSaved(e)) = &persisted {
+            if let Err(EngineError::NotSaved(e) | EngineError::DiskFull(e)) = &persisted {
                 text = format!("{e}; {why}");
             }
             if let Some(lib) = self.library.as_mut() {
@@ -1642,8 +1675,8 @@ impl Session {
         let result = match (persisted, snapshot) {
             (_, Ok(())) => Ok(()),
             // neither the log nor the snapshot took the queued ops
-            (Err(EngineError::NotSaved(e)), Err(s)) if lib.journal.seq().saturating_add(lib.journal.lost()) == before => {
-                Err(EngineError::NotSaved(format!("{e}; snapshot: {s}")))
+            (Err(EngineError::NotSaved(e) | EngineError::DiskFull(e)), Err(s)) if lib.journal.seq().saturating_add(lib.journal.lost()) == before => {
+                Err(not_saved(&s, format!("{e}; snapshot: {s}")))
             }
             (_, Err(s)) => Err(s.into()),
         };
@@ -1676,7 +1709,7 @@ impl Session {
             let reason = e.to_string();
             lib.last_error = Some(reason.clone());
             lib.unsaved_error = Some(reason.clone());
-            EngineError::NotSaved(reason)
+            not_saved(&e, reason)
         })
     }
 

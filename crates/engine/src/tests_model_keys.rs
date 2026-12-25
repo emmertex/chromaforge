@@ -434,6 +434,38 @@ fn the_installers_record_the_identity_of_the_files_they_install() {
     assert_eq!(media::models_identity(), 0, "removed: no model");
 }
 
+/// A photo with no AI mask and the global Lens Blur on reads a model too (its distance map): installing or replacing
+/// one moves its keys, and a job built before the model came keeps its picture under the model it ran with.
+#[test]
+fn a_lens_blur_photo_is_keyed_by_the_models_installed() {
+    let models = Models::take();
+    let cache = Scratch::new("lens-blur");
+    let (mut s, _, b) = launch(&cache.0);
+    let mut d = (*s.develop_of(b).unwrap()).clone();
+    d.lens_blur.enabled = true;
+    d.lens_blur.amount = 50.0;
+    s.set_develop(b, d.clone(), "test").unwrap();
+    assert_eq!(s.view_terms(&photo(&s, b)).models_identity, 0, "no model installed");
+    let early = Kept::of(&mut s, b);
+    let early_memory = early.memory;
+    models.install(ModelSlot::Depth, 0xA);
+    let installed = Kept::of(&mut s, b);
+    assert_ne!(s.view_terms(&photo(&s, b)).models_identity, 0, "the model is in its keys");
+    assert_ne!(installed.memory, early_memory, "what is on screen is rendered again");
+    for job in [early.loupe, early.tile, early.thumb] {
+        assert!(job.run().rendered.is_ok());
+    }
+    for (kind, hit) in installed.hits(&s).into_iter().take(3) {
+        assert!(hit, "{kind}: made with the model, found by a job built with it");
+    }
+    models.install(ModelSlot::Depth, 0xB);
+    assert_ne!(Kept::of(&mut s, b).memory, installed.memory, "another model");
+    // an amount of zero blurs nothing and reads no model
+    d.lens_blur.amount = 0.0;
+    s.set_develop(b, d, "test").unwrap();
+    assert_eq!(s.view_terms(&photo(&s, b)), KeyTerms::default());
+}
+
 /// A job is built, waits, and runs: the picture it makes is kept under the models installed when it ran, not those it was
 /// built with. A job built before a model was installed (the first renders of a launch: the models come after the session
 /// starts) that runs after it would otherwise leave the new model's picture under the key of no model, which a later

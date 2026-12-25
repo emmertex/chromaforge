@@ -159,6 +159,12 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
                 let name = if fast_only { format!("lc-job-fast-{}", i - self.threads) } else { format!("lc-job-{i}") };
                 let spawned = std::thread::Builder::new().name(name).spawn(move || {
                     let _ended = Ended(&shared);
+                    // Android: the render workers take the big cores from the UI thread while the grid scrolls, so
+                    // they run niced. The fast lane (stand-ins a view shows first) stays at normal priority.
+                    #[cfg(target_os = "android")]
+                    if !fast_only {
+                        lcc_sysmem::background_thread_priority();
+                    }
                     if let Some(f) = WORKER_START.get() {
                         f();
                     }

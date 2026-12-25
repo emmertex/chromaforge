@@ -27,7 +27,7 @@ fn a_large_batch_is_written_as_several_records_that_load_back_whole() {
     let (mut j, mut c, _) = Journal::open(Box::new(m.clone())).unwrap();
     let seq0 = j.seq();
     let op = big_batch(&mut c, 200, 50_000); // ~10 MiB > 1 record
-    j.append(&[op]).unwrap();
+    j.append(&c, &[op]).unwrap();
     j.flush().unwrap();
     let log = m.get(LOG).unwrap();
     let records = lines(&log);
@@ -43,7 +43,7 @@ fn a_large_batch_is_written_as_several_records_that_load_back_whole() {
     assert!(loaded.photos().all(|p| p.meta.caption.len() > 50_000));
 
     let small = big_batch(&mut c, 3, 10);
-    j.append(&[small]).unwrap();
+    j.append(&loaded, &[small]).unwrap();
     j.flush().unwrap();
     assert_eq!(lines(&m.get(LOG).unwrap()).len(), records.len() + 1);
 }
@@ -53,7 +53,7 @@ fn a_crash_while_a_large_batch_is_written_keeps_the_records_before_it() {
     let m = MemStore::new();
     let (mut j, mut c, _) = Journal::open(Box::new(m.clone())).unwrap();
     let op = big_batch(&mut c, 200, 50_000);
-    j.append(&[op]).unwrap();
+    j.append(&c, &[op]).unwrap();
     j.flush().unwrap();
     drop(j);
     let log = m.get(LOG).unwrap();

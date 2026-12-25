@@ -9,7 +9,10 @@ mod homography;
 mod real;
 
 pub use crop::{CropGeometry, MAX_EXTEND, crop_fit_angle, max_inscribed_scale};
-pub use crop_drag::{CropHandle, DRAW_TURN_DELAY_DEG, MAX_RATIO, MIN_CROP_FRACTION, drag_crop, drag_crop_extended, draw_crop, draw_portrait};
+pub use crop_drag::{
+    CORNER_TURN_DEAD_POINTS, CORNER_TURN_EDGE_POINTS, CORNER_TURN_MARGIN, CropHandle, DRAW_TURN_DELAY_DEG, MAX_RATIO, MIN_CROP_FRACTION,
+    corner_portrait, corner_turn_at_edge, drag_crop, drag_crop_extended, draw_crop, draw_portrait,
+};
 pub use homography::Homography;
 pub use real::{Interval, Real};
 

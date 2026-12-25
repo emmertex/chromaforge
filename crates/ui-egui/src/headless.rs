@@ -15,7 +15,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use egui::{Color32, ColorImage, RawInput, TextureId, ViewportCommand, ViewportId};
 use serde_json::{Value, json};
@@ -480,6 +481,7 @@ impl Headless {
             || self.app.ui.modern.gesture_busy()
             // (the Export screen's preview renders on its own thread)
             || crate::export_preview::busy(&self.view.ctx)
+            || self.app.export_picture.busy
             || marketplace_busy()
     }
 

@@ -90,7 +90,7 @@ impl LccApp {
         if self.ui.mask_peek_until.is_some() && self.ui.mask_peek_for.is_some_and(|f| Some(f) != here) {
             self.ui.mask_peek_until = None;
         }
-        if self.ui.mask_peek_until.is_some_and(|t| std::time::Instant::now() >= t) {
+        if self.ui.mask_peek_until.is_some_and(|t| web_time::Instant::now() >= t) {
             self.ui.mask_peek_until = None;
         }
         // the luminance map is of the selected mask's luminance range: without one it is over
@@ -134,7 +134,7 @@ impl LccApp {
     pub(crate) fn mask_pick_overlay(&mut self) {
         let judged = self.active_mask_has_settings();
         let peek = self.overlay_choice() == OverlayChoice::Auto && judged;
-        self.ui.mask_peek_until = peek.then(|| std::time::Instant::now() + std::time::Duration::from_millis(crate::MASK_SELECT_PEEK_MS));
+        self.ui.mask_peek_until = peek.then(|| web_time::Instant::now() + std::time::Duration::from_millis(crate::MASK_SELECT_PEEK_MS));
         self.ui.mask_peek_for = peek.then(|| self.session.active().map(|p| p.0).zip(self.session.active_mask)).flatten();
         self.sync_overlay();
     }
@@ -169,7 +169,7 @@ pub(crate) fn mask_overlay_draw(app: &LccApp, d: &DevelopSettings) -> Option<Ove
         return Some(one(m));
     }
     // the selected mask: by the user's choice, or the short peek of a mask just picked
-    let peeking = app.ui.mask_peek_until.is_some_and(|t| std::time::Instant::now() < t);
+    let peeking = app.ui.mask_peek_until.is_some_and(|t| web_time::Instant::now() < t);
     if (app.ui.mask_overlay || peeking)
         && let Some(m) = active
         && !m.components.is_empty()
