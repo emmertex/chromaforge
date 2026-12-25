@@ -394,3 +394,59 @@ fn a_name_being_asked_about_can_still_be_replaced() {
     drop(held);
     assert!(holds(&dir, a, &next));
 }
+
+#[test]
+fn what_is_saved_replaced_or_deleted_during_the_count_is_counted() {
+    let (c, dir) = cache("during");
+    let d = c.disk().unwrap();
+    assert!(d.claim_count(), "as the count in the background");
+    let (a, _) = pair(&c, "a", &picture(1));
+    let (b, b_alias) = pair(&c, "b", &picture(2));
+    let (one, _) = pair(&c, "one", &picture(3));
+    let during = c.clone();
+    // (after the folder was listed and asked, before it is summed)
+    *d.during_count.lock().unwrap() = Some(Box::new(move || {
+        pair(&during, "new", &picture(4));
+        during.put_at(during.generation(), a, picture(5));
+        let d = during.disk().unwrap();
+        d.remove(b);
+        d.remove(b_alias);
+        d.remove(one);
+    }));
+    let size = d.size();
+    assert!(file(&dir, key("new")).exists() && !file(&dir, b).exists(), "the changes were made during it");
+    assert_eq!((size, d.size()), (stored(&dir), stored(&dir)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nothing_is_let_go_before_the_size_is_counted() {
+    let (c, dir) = cache("uncounted");
+    let d = c.disk().unwrap();
+    d.set_budget(1);
+    assert!(d.claim_count(), "as a count that never finishes");
+    let first: Vec<_> = (0..3).map(|i| pair(&c, &format!("p{i}"), &picture(i))).collect();
+    assert!(first.iter().all(|(r, a)| file(&dir, *r).exists() && file(&dir, *a).exists()), "far over the limit, nothing goes");
+    d.count_ended();
+    d.size();
+    pair(&c, "later", &picture(9));
+    assert!(first.iter().all(|(r, _)| !file(&dir, *r).exists()), "counted: the next save cleans up");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_cleanup_stopped_between_two_names_keeps_the_picture_and_the_count() {
+    let (c, dir) = cache("stopped");
+    let d = c.disk().unwrap();
+    d.size();
+    let (a, alias) = pair(&c, "a", &picture(1));
+    let len = d.size();
+    d.set_budget(1);
+    d.deletions_left.store(1, std::sync::atomic::Ordering::Relaxed);
+    d.prune();
+    let left: Vec<_> = [a, alias].into_iter().filter(|k| file(&dir, *k).exists()).collect();
+    assert_eq!(left.len(), 1);
+    assert_eq!((d.size(), stored(&dir), counted_again(&dir)), (len, len, len));
+    assert!(PreviewCache::with_disk(1 << 26, &dir, 1 << 30).get(left[0]).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}

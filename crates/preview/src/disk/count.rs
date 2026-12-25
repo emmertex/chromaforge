@@ -66,6 +66,10 @@ impl DiskCache {
             *self.changed.lock().unwrap_or_else(PoisonError::into_inner) = Some(HashSet::new());
         }
         let mut names: Vec<Name> = self.scan().into_iter().map(|(path, len, modified)| self.name(path, len, modified)).collect();
+        #[cfg(test)]
+        if let Some(run) = self.during_count.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            run();
+        }
         let mut total = self.total.lock().unwrap_or_else(PoisonError::into_inner);
         let mut again = self.changed.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_default();
         // (a temporary file may have been renamed since it was listed)

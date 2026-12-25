@@ -112,6 +112,12 @@ pub struct DiskCache {
     /// Tests only: no file says how many names it has.
     #[cfg(test)]
     pub(crate) cannot_ask: std::sync::atomic::AtomicBool,
+    /// Tests only: run once, between a walk's listing and its sum.
+    #[cfg(test)]
+    pub(crate) during_count: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Tests only: how many names a prune takes away before it stops.
+    #[cfg(test)]
+    pub(crate) deletions_left: std::sync::atomic::AtomicUsize,
 }
 
 impl DiskCache {
@@ -135,6 +141,10 @@ impl DiskCache {
             no_links: Default::default(),
             #[cfg(test)]
             cannot_ask: Default::default(),
+            #[cfg(test)]
+            during_count: Default::default(),
+            #[cfg(test)]
+            deletions_left: std::sync::atomic::AtomicUsize::new(usize::MAX),
         }
     }
 
@@ -645,6 +655,10 @@ impl DiskCache {
         let mut gone = Vec::new();
         for p in names.into_iter().map(|n| n.path) {
             if left <= target {
+                break;
+            }
+            #[cfg(test)]
+            if self.deletions_left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
                 break;
             }
             let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
