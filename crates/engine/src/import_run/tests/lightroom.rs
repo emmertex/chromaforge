@@ -1397,8 +1397,8 @@ fn a_photo_relinked_to_the_path_of_an_image_between_two_turns_is_matched_and_not
 #[test]
 fn a_photo_that_an_undo_brings_back_between_two_turns_is_matched_and_not_added_twice() {
     let (_dir, mut s) = on_disk("undone-between");
-    // (photos that the catalog has nothing to add to)
-    in_one_step(&mut s, &masters([1, 2, 5]), false, &mut ImportIndex::default());
+    // (photos that the catalog has nothing to add to; 6 is the last one there while 5 is deleted)
+    in_one_step(&mut s, &masters([1, 2, 5, 6]), false, &mut ImportIndex::default());
     s.persist().unwrap();
     let mine = at_path(&s, "/lr/0005.jpg")[0];
     s.commit("Remove", Op::RemovePhoto { id: mine }).unwrap();
