@@ -237,10 +237,12 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, dialog: &mut Dialog) {
             ui.add_space(indent);
             caption(ui, tr("Location"));
             let choose = app.services.pick_folder.is_some();
-            let button_w = if choose { 80.0 } else { 0.0 };
+            // the field leaves the button the width its text needs: a width guessed for it was too small at larger
+            // text, and the row, hence the window, grew a little each frame
+            let button_w = if choose { crate::widgets::text_button_width(ui, tr("Choose…")) + ui.spacing().item_spacing.x } else { 0.0 };
             crate::text_field::TextField::singleline("field:lightroomLibraryLocation", location)
                 .label(tr("Location"))
-                .width((ui.available_width() - button_w).max(120.0))
+                .width((ui.available_width() - button_w).max(0.0))
                 .show(ui);
             if choose && crate::widgets::text_button(ui, "lightroomLibraryChoose", tr("Choose…"), false).clicked() {
                 choose_location(app, ui.ctx());

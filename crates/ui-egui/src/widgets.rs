@@ -1566,12 +1566,15 @@ pub fn text_button_wide(ui: &mut Ui, id: &str, label: &str, active: bool, width:
     text_button_sized(ui, id, label, active, Some(width))
 }
 
-fn text_button_sized(ui: &mut Ui, id: &str, label: &str, active: bool, width: Option<f32>) -> Response {
-    let label = if id.starts_with("labelSet-") { label } else { crate::i18n::tr(label) };
+/// The width [`text_button`] takes for `label`, already translated: what a row leaves for a button that follows.
+pub fn text_button_width(ui: &Ui, label: &str) -> f32 {
+    text_button_metrics(ui, label, None).1.x
+}
+
+/// A text button's label, laid out, and its size.
+fn text_button_metrics(ui: &Ui, label: &str, width: Option<f32>) -> (std::sync::Arc<egui::Galley>, egui::Vec2) {
     let t = Tokens::get(ui.ctx());
-
     let finger = crate::dialog_frame::finger_sized(ui);
-
     let dense = t.dense && !finger;
     let font = t.semibold(if finger {
         14.0
@@ -1598,6 +1601,15 @@ fn text_button_sized(ui: &mut Ui, id: &str, label: &str, active: bool, width: Op
             24.0
         },
     );
+    (galley, size)
+}
+
+fn text_button_sized(ui: &mut Ui, id: &str, label: &str, active: bool, width: Option<f32>) -> Response {
+    let label = if id.starts_with("labelSet-") { label } else { crate::i18n::tr(label) };
+    let t = Tokens::get(ui.ctx());
+    let finger = crate::dialog_frame::finger_sized(ui);
+    let dense = t.dense && !finger;
+    let (galley, size) = text_button_metrics(ui, label, width);
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label));
     register(ui.ctx(), format!("button:{id}"), r);
