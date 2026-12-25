@@ -164,3 +164,30 @@ fn a_new_colour_to_replace_recolors_that_colour() {
     assert!(max_diff(&plain, &red, left) > 60, "the red changes");
     assert!(max_diff(&plain, &red, right) <= 2, "the blue stays");
 }
+
+/// The main colour measured under a mask is the colour the photo shows there (what the eyedropper reads off the plain
+/// render): the measurement decoded the render's samples twice and found every colour far too dark.
+#[test]
+fn the_measured_colour_is_the_colour_the_photo_shows() {
+    for (i, lin) in [[0.5, 0.06, 0.05], [0.2, 0.35, 0.6], [0.02, 0.05, 0.03]].into_iter().enumerate() {
+        let src = Rgb32f::from_fn(W, H, |_, _| lin);
+        let s = recolor(100.0);
+        let px = render(&src, &SourceInfo::default(), &masked(Default::default(), all()), &RenderRequest::fit(W, H)).image.data[H / 2 * W + W / 2];
+        let shown = crate::recolor::srgb_to_oklab([0, 1, 2].map(|k| f64::from(px[k]) / 255.0));
+        let found = crate::plan(&src, &SourceInfo::default(), &s, &RenderRequest::fit(W, H)).recolor;
+        let l = found.first().map(|(_, r)| r.l).unwrap_or(f32::NAN);
+        assert!((l - shown[0]).abs() < 0.02, "colour {i}: measured lightness {l}, shown {}", shown[0]);
+    }
+}
+
+/// A flat area recolored at Amount 100 shows the picked colour: with the main colour measured too dark it came out
+/// far lighter than the colour picked.
+#[test]
+fn a_flat_area_takes_the_picked_colour() {
+    let src = Rgb32f::from_fn(W, H, |_, _| [0.5, 0.06, 0.05]);
+    let out = shot(&src, &recolor(100.0)).data[H / 2 * W + W / 2];
+    let target = [0.48, 0.25, 0.69];
+    for k in 0..3 {
+        assert!((f64::from(out[k]) / 255.0 - target[k]).abs() < 0.05, "channel {k}: {out:?} for {target:?}");
+    }
+}

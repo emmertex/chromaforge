@@ -9,9 +9,10 @@
 //! masks' alphas are evaluated on a white-balanced proxy of the same size (as `mask_tone` does),
 //! so preview, export, zoomed windows, CPU and GPU all measure the same numbers.
 
+use std::sync::LazyLock;
+
 use lcc_color::perceptual::oklab_from_2020;
-use lcc_color::transfer::srgb_to_linear;
-use lcc_color::{REC2020, SRGB};
+use lcc_color::{Mat3, REC2020, SRGB};
 use lcc_develop::{DevelopSettings, LocalAdjustments, Mask};
 use lcc_raster::{Plane, Rgb32f};
 
@@ -39,11 +40,12 @@ const BINS: usize = 72;
 const PEAK_HALF: f32 = 0.45;
 const CLUSTER_HALF: f32 = 0.6;
 
-/// OkLab of a rendered sample: linear sRGB (a deep render's samples) → linear Rec.2020 → OkLab.
-/// The eyedropper (`mask.recolorPick`) reads the same kind of render, so a picked colour is the
-/// colour a measurement of its point finds.
+/// OkLab of a deep render's sample: linear sRGB → linear Rec.2020 → OkLab. A deep render's samples are already decoded
+/// (decoding them again measured every colour too dark). The eyedropper (`mask.recolorPick`) reads the 8-bit render and
+/// decodes it once ([`super::srgb_to_oklab`]), so a picked colour is the colour a measurement of its point finds.
 pub(crate) fn sample_to_oklab(lin: [f32; 3]) -> [f32; 3] {
-    oklab_from_2020(SRGB.to_space(&REC2020).apply_f32(lin.map(|v| srgb_to_linear(v.clamp(0.0, 1.0)))))
+    static TO_WORKING: LazyLock<Mat3> = LazyLock::new(|| SRGB.to_space(&REC2020));
+    oklab_from_2020(TO_WORKING.apply_f32(lin.map(|v| v.clamp(0.0, 1.0))))
 }
 
 /// The main colour of `samples` (OkLab, alpha): the peak of a hue histogram of its coloured pixels
