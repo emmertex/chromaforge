@@ -294,7 +294,7 @@ fn recolor_references_are_measured_for_the_kept_masks_only() {
     let recolor = Mask { adjust: LocalAdjustments { recolor: 100.0, ..Default::default() }, ..mask(2) };
     let s = doc(vec![mask(1), recolor]);
     let frame = crate::geometry::Frame::new(16, 16, &s, true);
-    let refs = |cap: usize| crate::recolor::measure::references(&src, &SourceInfo::default(), &s, &frame, None, cap);
+    let refs = |cap: usize| crate::recolor::measure::references(&src, &SourceInfo::default(), &s, &frame, None, cap, false);
     assert!(refs(1).is_empty(), "the Recolor mask is past the cap");
     assert_eq!(refs(2).iter().map(|r| r.0).collect::<Vec<_>>(), [2]);
 }
@@ -368,7 +368,7 @@ fn the_recolor_measurement_is_shared_by_caps_that_keep_the_same_masks() {
     };
     let measure = |s: &DevelopSettings, cap: usize| {
         let frame = crate::geometry::Frame::new(16, 16, s, true);
-        references(&src, &SourceInfo::default(), s, &frame, None, cap)
+        references(&src, &SourceInfo::default(), s, &frame, None, cap, false)
     };
     let measured = |f: &dyn Fn()| {
         let before = MEASURED.with(|n| n.get());

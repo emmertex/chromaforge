@@ -2,6 +2,8 @@
 //! Shapes use normalized oriented-image coords; sizes in long-edge units.
 //! Ops: Add (`max`), Subtract (`a*(1-c)`), Intersect (`a*c`). AI shapes use embedded [`Mattes`] if present, else heuristic.
 
+use std::sync::{Mutex, PoisonError};
+
 use lcc_color::spline::Lut1;
 use lcc_develop::{BrushStroke, LocalAdjustments, Mask, MaskOp, MaskShape, SegMask};
 use lcc_geom::{Orientation, Point};
@@ -92,51 +94,78 @@ impl Mattes {
     /// (`auto_mask::needed`), so comparing the outer `Arc`s missed on every slider tick of a photo
     /// with an AI mask and evaluated all its masks again (about 55 ms of each 45 MP draft).
     pub fn same(a: &std::sync::Arc<Mattes>, b: &std::sync::Arc<Mattes>) -> bool {
+        std::sync::Arc::ptr_eq(a, b) || a.same_planes(b)
+    }
+
+    /// [`Self::same`] for two sets of mattes however they are held.
+    fn same_planes(&self, other: &Mattes) -> bool {
         use std::sync::Arc;
-        Arc::ptr_eq(a, b)
-            || (a.mattes.len() == b.mattes.len()
-                && a.mattes.iter().zip(&b.mattes).all(|((ka, ma), (kb, mb))| ka == kb && Arc::ptr_eq(ma, mb))
-                && match (&a.auto, &b.auto) {
-                    (None, None) => true,
-                    (Some(x), Some(y)) => Arc::ptr_eq(x, y),
-                    _ => false,
-                })
+        self.mattes.len() == other.mattes.len()
+            && self.mattes.iter().zip(&other.mattes).all(|((ka, ma), (kb, mb))| ka == kb && Arc::ptr_eq(ma, mb))
+            && match (&self.auto, &other.auto) {
+                (None, None) => true,
+                (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                _ => false,
+            }
     }
 
     fn of(&self, kinds: &[MatteKind]) -> Vec<&Image<u8>> {
         self.mattes.iter().filter(|(k, _)| kinds.contains(k)).map(|(_, m)| &**m).collect()
     }
 
-    /// The mattes a shape uses instead of its heuristic (empty: none fits).
-    fn for_shape(&self, shape: &MaskShape) -> Vec<&Image<u8>> {
+    /// The mattes a shape uses instead of its heuristic.
+    fn fit(&self, shape: &MaskShape) -> Fit<'_> {
         use MatteKind::*;
         // the whole person: a person matte, else the union of the parts
         let person = || {
             let p = self.of(&[Person]);
             if p.is_empty() { self.of(&[Skin, Hair, Teeth, Glasses]) } else { p }
         };
+        let planes = |planes| Fit { planes, rest: false };
         match shape {
-            MaskShape::Sky => self.of(&[Sky]),
-            MaskShape::Subject => person(),
+            MaskShape::Sky => planes(self.of(&[Sky])),
+            MaskShape::Subject => planes(person()),
             MaskShape::People { parts, .. } => {
-                let wanted: Vec<MatteKind> = parts
-                    .iter()
-                    .filter_map(|p| {
-                        let p = p.to_ascii_lowercase();
-                        [("skin", Skin), ("hair", Hair), ("teeth", Teeth), ("glasses", Glasses)]
-                            .into_iter()
-                            .find(|(n, _)| p.contains(n))
-                            .map(|(_, k)| k)
-                    })
-                    .collect();
                 let whole =
                     parts.is_empty() || parts.iter().any(|p| matches!(p.to_ascii_lowercase().as_str(), "person" | "entire person" | "entireperson"));
-                // parts without a matte (lips, clothes, …) keep the heuristic
-                if whole { person() } else { self.of(&wanted) }
+                if whole {
+                    return planes(person());
+                }
+                let mut wanted: Vec<MatteKind> = Vec::new();
+                // a part without a matte of its own here (lips, clothes, …) is left to the stand-in
+                let mut rest = false;
+                for part in parts {
+                    let part = part.to_ascii_lowercase();
+                    let kind = [("skin", Skin), ("hair", Hair), ("teeth", Teeth), ("glasses", Glasses)]
+                        .into_iter()
+                        .find(|(n, _)| part.contains(n))
+                        .map(|(_, k)| k)
+                        .filter(|k| !self.of(&[*k]).is_empty());
+                    match kind {
+                        Some(k) => wanted.push(k),
+                        None => rest = true,
+                    }
+                }
+                Fit { planes: self.of(&wanted), rest }
             }
-            _ => Vec::new(),
+            _ => planes(Vec::new()),
         }
     }
+
+    /// The automatic selections alone: what stands in for a part the source has no matte of.
+    fn without_source_mattes(&self) -> Mattes {
+        Mattes { mattes: Vec::new(), auto: self.auto.clone() }
+    }
+}
+
+/// How the source's mattes serve a shape ([`Mattes::fit`]).
+#[derive(Default)]
+struct Fit<'a> {
+    /// The mattes the shape is drawn from (empty: none fits).
+    planes: Vec<&'a Image<u8>>,
+    /// The shape also selects something those do not cover, which its stand-in (the automatic selection, else the
+    /// heuristic) has to add.
+    rest: bool,
 }
 
 pub struct Evaluated {
@@ -154,7 +183,7 @@ pub struct Evaluated {
 /// count as dependent (a new shape is re-evaluated rather than wrongly reused).
 fn reads_exposure(shape: &MaskShape, mattes: Option<&Mattes>) -> bool {
     // a shape drawn from the source's matte (an AI sky or subject) reads only the matte
-    if mattes.is_some_and(|m| !m.for_shape(shape).is_empty()) {
+    if mattes.is_some_and(|m| !m.fit(shape).planes.is_empty()) {
         return false;
     }
     !matches!(
@@ -177,12 +206,17 @@ fn reads_exposure(shape: &MaskShape, mattes: Option<&Mattes>) -> bool {
 /// a slider that does not touch the masks reuses them (a drag of a photo with AI masks re-ran
 /// them every tick: most of its render time).
 pub fn alpha_key(masks: &[Mask], ev: f32, w: usize, h: usize, mattes: Option<&Mattes>) -> u64 {
+    alpha_key_of(masks.iter(), ev, w, h, mattes)
+}
+
+/// [`alpha_key`] of masks that are not held side by side (the ones a render keeps).
+pub(crate) fn alpha_key_of<'a>(masks: impl Iterator<Item = &'a Mask>, ev: f32, w: usize, h: usize, mattes: Option<&Mattes>) -> u64 {
     use std::fmt::Write;
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
     let mut parts = String::new();
     let mut exposure = false;
     let mut automatic = false;
-    for m in masks.iter().filter(|m| live(m)) {
+    for m in masks.filter(|m| live(m)) {
         let _ = write!(parts, "{}|{}|{}|{}|{}|{}", m.id, m.invert, m.refine.to_bits(), m.feather.to_bits(), m.adjust.amount.to_bits(), m.on_photo);
         for c in &m.components {
             // (the whole component: a field added to it later counts too)
@@ -196,6 +230,66 @@ pub fn alpha_key(masks: &[Mask], ev: f32, w: usize, h: usize, mattes: Option<&Ma
     // (a mask on an automatic selection changes when a model is installed or removed)
     let models = if automatic { crate::auto_mask::model_generation() } else { 0 };
     BuildHasherDefault::<DefaultHasher>::default().hash_one((parts, w, h, ev, models))
+}
+
+/// How many results a [`Measured`] keeps (the tests run many at once and count misses: they keep more).
+const MEASURED_KEPT: usize = if cfg!(test) { 256 } else { 4 };
+
+/// The mattes and AI models a measurement over mask planes was made with, kept beside its result so that it is served
+/// for the very same ones only. It holds the mattes (sharing their planes), so a plane it remembers can't be freed and
+/// its address taken by another: a render wraps the source's mattes anew every time ([`Mattes::same`]), so the outer
+/// address says nothing, and the same address can come back holding other planes.
+#[derive(Clone)]
+pub(crate) struct MattesStamp {
+    mattes: Option<Mattes>,
+    models: u64,
+}
+
+impl MattesStamp {
+    pub(crate) fn of(mattes: Option<&Mattes>) -> Self {
+        // (the models only reach a measurement through the automatic selections, as in [`alpha_key`])
+        let models = if mattes.is_some_and(|m| m.auto.is_some()) { crate::auto_mask::model_generation() } else { 0 };
+        MattesStamp { mattes: mattes.cloned(), models }
+    }
+
+    fn fits(&self, other: &MattesStamp) -> bool {
+        self.models == other.models
+            && match (&self.mattes, &other.mattes) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_planes(b),
+                _ => false,
+            }
+    }
+}
+
+/// The last few results of a measurement taken over mask planes (the Whites / Blacks ranges, the Recolor main
+/// colours): each under the key of everything else it was made from, and the [`MattesStamp`] of its mattes.
+pub(crate) struct Measured<T>(Mutex<Vec<MeasuredEntry<T>>>);
+
+struct MeasuredEntry<T> {
+    key: u64,
+    stamp: MattesStamp,
+    value: T,
+}
+
+impl<T: Clone> Measured<T> {
+    pub(crate) const fn new() -> Self {
+        Measured(Mutex::new(Vec::new()))
+    }
+
+    /// The result kept under `key` for these mattes.
+    pub(crate) fn get(&self, key: u64, stamp: &MattesStamp) -> Option<T> {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.iter().rev().find(|e| e.key == key && e.stamp.fits(stamp)).map(|e| e.value.clone())
+    }
+
+    pub(crate) fn put(&self, key: u64, stamp: MattesStamp, value: T) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.push(MeasuredEntry { key, stamp, value });
+        if kept.len() > MEASURED_KEPT {
+            kept.remove(0);
+        }
+    }
 }
 
 use lcc_raster::smoothstep as smooth;
@@ -375,7 +469,7 @@ pub fn auto_grid_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, mat
         return None;
     }
     let mattes = mattes?;
-    if !mattes.for_shape(shape).is_empty() {
+    if !mattes.fit(shape).planes.is_empty() {
         return None;
     }
     let grid = mattes.auto.as_deref()?.for_shape(shape).filter(|_| crate::auto_mask::wants(shape))?;
@@ -401,9 +495,17 @@ pub fn shape_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, img: &R
         sample_seg(Some(seg), &[], 1.0, frame, w, h, None, &mut out);
         return out;
     }
-    let fitting = mattes.map(|m| m.for_shape(shape)).unwrap_or_default();
-    if !fitting.is_empty() {
-        return matte_alpha(&fitting, frame, w, h);
+    let fit = mattes.map(|m| m.fit(shape)).unwrap_or_default();
+    if !fit.planes.is_empty() {
+        let mut out = matte_alpha(&fit.planes, frame, w, h);
+        if let Some(m) = mattes.filter(|_| fit.rest) {
+            // one mask selects every part picked: add what stands in for the parts without a matte
+            let stand_in = shape_alpha(shape, frame, w, h, img, log_l, ev, Some(&m.without_source_mattes()));
+            for (v, s) in out.data.iter_mut().zip(&stand_in.data) {
+                *v = v.max(*s);
+            }
+        }
+        return out;
     }
     if let MaskShape::DepthRange { lo, hi, feather } = shape {
         // the depth model's distance grid (none: nothing selected), sampled like the image
@@ -512,12 +614,8 @@ pub fn shape_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, img: &R
             }
             smooth_plane(&mut out, 0.015 * frame_px(frame, w));
         }
-        MaskShape::Background => {
-            let mut s = shape_alpha(&MaskShape::Subject, frame, w, h, img, log_l, ev, mattes);
-            s.data.iter_mut().for_each(|v| *v = 1.0 - *v);
-            out = s;
-        }
-        MaskShape::DepthRange { .. } | MaskShape::Landscape { .. } => {}
+        // (Background returned above; a Depth Range or Landscape without its grid selects nothing)
+        MaskShape::Background | MaskShape::DepthRange { .. } | MaskShape::Landscape { .. } => {}
     }
     out
 }
@@ -722,7 +820,7 @@ pub(crate) fn tonemap_for_select(c: [f32; 3]) -> [f32; 3] {
     c.map(|v| v / (1.0 + v))
 }
 
-/// Colour range: the OkLab distance (a, b at full weight, L at a quarter) at which a pixel leaves
+/// Colour range: the OkLab distance (a, b at full weight, L at half) at which a pixel leaves
 /// the selection for a Refine amount of 0..100. A pixel is fully selected up to half of it and
 /// fades out over the other half (CPU here, `mask.wgsl` kind 3; both take this value).
 ///
@@ -1514,6 +1612,29 @@ mod tests_brush_lrc;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A kept measurement is served for its key and mattes under the same AI models only; the oldest goes first once
+    /// [`MEASURED_KEPT`] are held.
+    #[test]
+    fn kept_measurements_are_served_by_key_and_models() {
+        let kept = Measured::<u32>::new();
+        let stamp = MattesStamp::of(None);
+        let other_models = MattesStamp { models: stamp.models.wrapping_add(1), ..stamp.clone() };
+        kept.put(1, stamp.clone(), 11);
+        kept.put(2, stamp.clone(), 22);
+        assert_eq!(kept.get(1, &stamp), Some(11));
+        assert_eq!(kept.get(3, &stamp), None);
+        assert_eq!(kept.get(1, &other_models), None, "made with other models");
+        assert_eq!(kept.get(1, &MattesStamp::of(Some(&Mattes::default()))), None, "made without mattes");
+        // at capacity every entry is there; one more drops the oldest
+        for k in 3..=MEASURED_KEPT as u64 {
+            kept.put(k, stamp.clone(), 0);
+        }
+        assert_eq!(kept.get(1, &stamp), Some(11));
+        kept.put(u64::MAX, stamp.clone(), 0);
+        assert_eq!(kept.get(1, &stamp), None);
+        assert_eq!(kept.get(2, &stamp), Some(22));
+    }
 
     /// The cap keeps the alpha planes within the budget, except at `MIN_MASKS` (which a huge frame overruns by
     /// design): at, below and above the exact count the budget holds.
@@ -2585,6 +2706,48 @@ mod tests {
         assert!(hair.get(190, 50) > 0.99 && hair.get(10, 50) < 0.01);
         let lips = MaskShape::People { person: 0, parts: vec!["Lips".into()], who: None, seg: None };
         assert_eq!(eval(&lips), shape_alpha(&lips, &f, w, h, &img, &l, 0.0, None));
+    }
+
+    /// A list of parts selects them all: the matted ones from their mattes, the others (lips and clothes have no
+    /// matte; teeth have one, not in this file) by what stands in for each alone.
+    #[test]
+    fn a_part_without_a_matte_is_still_selected_beside_matted_parts() {
+        let (w, h) = (200, 100);
+        let img = Rgb32f::filled(w, h, [0.2; 3]);
+        let l = img.map(crate::local::log_lum);
+        let mut mattes = Mattes::default();
+        mattes.push(MatteKind::Skin, left_matte(w, h, 0.25));
+        mattes.push(MatteKind::Hair, Image::from_fn(w, h, |x, _| if x >= 150 { 255 } else { 0 }));
+        let f = frame(w, h);
+        let people = |parts: &[&str]| MaskShape::People { person: 0, parts: parts.iter().map(|p| p.to_string()).collect(), who: None, seg: None };
+        let eval = |parts: &[&str], m: &Mattes| shape_alpha(&people(parts), &f, w, h, &img, &l, 0.0, Some(m));
+        // automatic selections that found the person in a band the mattes leave empty
+        let mut auto = mattes.clone();
+        let band = Plane { width: w, height: h, data: (0..w * h).map(|i| if (90..110).contains(&(i % w)) { 1.0 } else { 0.0 }).collect() };
+        let none = Plane::new(0, 0);
+        auto.auto = Some(std::sync::Arc::new(crate::auto_mask::AutoMasks {
+            sky: none.clone(),
+            subject: band,
+            water: none.clone(),
+            vegetation: none,
+            person: None,
+            terrain: Vec::new(),
+            depth: None,
+        }));
+        for m in [&mattes, &auto] {
+            let skin = eval(&["Face Skin"], m);
+            assert!(skin.get(10, 50) > 0.99 && skin.get(100, 50) < 0.01, "a matted part alone reads its matte only");
+            for other in ["Lips", "Clothes", "Teeth"] {
+                let alone = eval(&[other], m);
+                assert!(alone.get(100, 50) > 0.3, "{other}: the stand-in selects the middle: {}", alone.get(100, 50));
+                let both = eval(&["Face Skin", other], m);
+                let union: Vec<f32> = skin.data.iter().zip(&alone.data).map(|(a, b)| a.max(*b)).collect();
+                assert_eq!(both.data, union, "skin and {other}");
+                assert_eq!(auto_grid_alpha(&people(&["Face Skin", other]), &f, w, h, Some(m)).map(|a| a.sigma), None, "the card takes this plane");
+            }
+            let matted = eval(&["Face Skin", "Hair"], m);
+            assert!(matted.get(10, 50) > 0.99 && matted.get(190, 50) > 0.99 && matted.get(100, 50) < 0.01, "both matted: no stand-in");
+        }
     }
 
     #[test]
