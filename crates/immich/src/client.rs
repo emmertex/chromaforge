@@ -501,9 +501,10 @@ impl Client {
     /// its shared links, so a re-published render shows wherever the old one did. The favourite and the sidecar are
     /// left alone: Immich's copy would replace the target's favourite (sent with the upload, from the photo's Pick
     /// flag) instead of adding to it, so the caller keeps a heart from either itself. `source` keeps its places too:
-    /// the caller takes it out of them.
+    /// the caller takes it out of them. `stack`: also put `target` in `source`'s stack (off when the caller stacks
+    /// `target` itself: a copy within one stack merges the stack into itself, and Immich deletes it).
     /// Needs `asset.copy`.
-    pub fn copy_places(&self, source: &str, target: &str) -> Result<(), ImmichError> {
+    pub fn copy_places(&self, source: &str, target: &str, stack: bool) -> Result<(), ImmichError> {
         let body = serde_json::json!({
             "sourceId": path_id(source)?,
             "targetId": path_id(target)?,
@@ -511,7 +512,7 @@ impl Client {
             "albums": true,
             "favorite": false,
             "sharedLinks": true,
-            "stack": true,
+            "stack": stack,
         });
         self.send(Method::Put, "/assets/copy", Some(&body), true).map(|_| ())
     }

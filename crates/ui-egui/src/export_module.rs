@@ -902,4 +902,26 @@ mod tests {
         request(&mut h, "ui.key", json!({"key": "Z"}));
         assert!(widget(&h, WINDOW).is_some());
     }
+
+    /// The Library may still be in Survey, whose zoom has commands of its own: on the Export tab they are the
+    /// preview's all the same.
+    #[test]
+    fn surveys_zoom_commands_are_the_previews_on_the_tab() {
+        let mut h = module_at(1.0, long_edge(2048));
+        h.app.run("view.survey", json!({})).unwrap();
+        h.step();
+        h.app.run("module.export", json!({})).unwrap();
+        h.settle(SETTLE);
+        h.step();
+        assert_eq!(h.app.ui.view, crate::state::ViewMode::Survey, "still the view behind the tab");
+        let home = scale(&h);
+        for command in ["view.zoomToggle", "view.zoom100", "view.zoomIn"] {
+            assert_eq!(h.app.run(command, json!({})).unwrap(), serde_json::Value::Null, "{command} is not Survey's");
+            h.step();
+            assert!(scale(&h) > home, "{command} zooms the preview");
+            h.app.run("view.zoomFitAll", json!({})).unwrap();
+            h.step();
+            assert_eq!(scale(&h), home, "Fit All shows the whole picture");
+        }
+    }
 }

@@ -898,7 +898,14 @@ pub fn plan(s: &mut Session, album: AlbumId) -> Result<Plan> {
     for (i, id) in st.new.iter().chain(&st.modified).enumerate() {
         let Some(fp) = s.catalog.photo(*id).map(|p| lcc_publish::fingerprint(p)) else { continue };
         let previous = link(&s.catalog, *id).map(|l| l.remote_id);
-        let sibling = sibling_link(&s.catalog, *id, &svc.id, &acct, &fp);
+        // reusing what this collection already shows would change nothing: a photo marked to republish (its link kept,
+        // its fingerprint cleared) that shares its asset with another collection is rendered and sent again, as Mark to
+        // Republish asks (after an export setting changed, for example). Another collection's own asset is still reused,
+        // as for a photo the Lightroom publish import brought in as modified.
+        let sibling = sibling_link(&s.catalog, *id, &svc.id, &acct, &fp).filter(|sib| {
+            let render = |r: &str| lcc_immich::publish::parse_remote(r).0.map(str::to_string);
+            previous.as_deref().is_none_or(|p| render(p).is_none() || render(p) != render(sib))
+        });
         match crate::export::prepare_guarded(s, *id, &opts, i + 1, guard.clone()) {
             Ok(prepared) => jobs.push(Job { photo: *id, prepared, previous, fingerprint: fp, sibling }),
             Err(e) => failed.push((*id, e)),

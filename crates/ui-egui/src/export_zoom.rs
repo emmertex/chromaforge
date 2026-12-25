@@ -13,7 +13,7 @@ pub(crate) const MAX_SCALE: f32 = 16.0;
 
 /// The zoom commands the tab takes for itself, so that they do not act on the loupe.
 pub(crate) fn is_zoom_command(id: &str) -> bool {
-    matches!(id, "view.zoomToggle" | "view.zoomFit" | "view.zoom100" | "view.zoomIn" | "view.zoomOut")
+    matches!(id, "view.zoomToggle" | "view.zoomFit" | "view.zoomFitAll" | "view.zoom100" | "view.zoomIn" | "view.zoomOut")
 }
 
 /// The picture as it was last drawn: what keys and gestures act on.
@@ -167,7 +167,7 @@ impl Zoom {
         let middle = view.area.center();
         match id {
             "view.zoomToggle" => self.toggle(middle),
-            "view.zoomFit" => (self.scale, self.centre) = (None, (0.5, 0.5)),
+            "view.zoomFit" | "view.zoomFitAll" => (self.scale, self.centre) = (None, (0.5, 0.5)),
             "view.zoom100" => self.set(1.0, middle),
             "view.zoomIn" | "view.zoomOut" => {
                 let now = self.placed().map_or(1.0, |p| p.scale) * 100.0;
