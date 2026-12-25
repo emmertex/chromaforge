@@ -658,8 +658,9 @@ impl DiskCache {
                 break;
             }
             #[cfg(test)]
-            if self.deletions_left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err() {
-                break;
+            match self.deletions_left.load(Ordering::Relaxed) {
+                0 => break,
+                n => self.deletions_left.store(n - 1, Ordering::Relaxed),
             }
             let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
             // (asked now: what is freed is what taking this name away really frees)
