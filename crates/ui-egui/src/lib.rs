@@ -638,6 +638,8 @@ mod tests_stand_in_crop;
 #[cfg(test)]
 mod tests_surface;
 #[cfg(test)]
+mod tests_survey_zoom;
+#[cfg(test)]
 mod tests_switch_drain;
 #[cfg(test)]
 mod tests_switch_library;
@@ -661,6 +663,8 @@ mod tests_titlebar;
 mod tests_toast_sites;
 #[cfg(test)]
 mod tests_tool_exit;
+#[cfg(test)]
+mod tests_tool_keys;
 #[cfg(test)]
 mod tests_tool_overlay;
 #[cfg(test)]
@@ -1469,6 +1473,8 @@ pub struct LccApp {
     pub(crate) whole_since: Option<(lcc_catalog::PhotoId, f64)>,
     /// (photo, look, window frame size) a window was refused for: it reads more than one render holds.
     pub(crate) window_refused: Option<(lcc_catalog::PhotoId, u64, usize)>,
+    /// Each surveyed photo's own zoom ([`panels::survey_zoom`]), never saved.
+    pub(crate) survey_zoom: panels::survey_zoom::SurveyZoom,
     /// (photo, look) whose 1:1 preview was last asked to be read from disk (see `detail`).
     pub(crate) full_preview_loaded: Option<(lcc_catalog::PhotoId, u64)>,
     /// Photo Merge dialog previews and background merges.
@@ -1959,6 +1965,7 @@ impl LccApp {
             eye_key: None,
             whole_since: None,
             window_refused: None,
+            survey_zoom: Default::default(),
             full_preview_loaded: None,
             merge: merge::MergeState::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -4437,6 +4444,7 @@ impl LccApp {
                 m.center(ui, self)
             }
         });
+        panels::survey_zoom::leave_if_hidden(self, importing);
         let mut lap = now_ms();
         module::lights_out(self, &ctx);
         help_overlay::show(self, &ctx);
