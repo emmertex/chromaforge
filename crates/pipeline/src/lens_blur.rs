@@ -462,6 +462,10 @@ mod tests {
     fn the_blur_grows_away_from_the_sharp_band() {
         assert_eq!(coc(0.5, 0.5, 0.2), 0.0);
         assert_eq!(coc(0.59, 0.5, 0.2), 0.0);
+        // the band is the Focal Range in all, half of it to each side: it ends 0.1 from the focus
+        assert_eq!(coc(0.599, 0.5, 0.2), 0.0);
+        assert_eq!(coc(0.401, 0.5, 0.2), 0.0);
+        assert!(coc(0.65, 0.5, 0.2) > 0.0 && coc(0.35, 0.5, 0.2) > 0.0);
         let near = coc(0.75, 0.5, 0.2);
         let far = coc(0.95, 0.5, 0.2);
         assert!(near > 0.0 && near < far && far <= 1.0, "{near} {far}");
