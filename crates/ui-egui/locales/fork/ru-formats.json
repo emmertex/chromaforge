@@ -284,6 +284,7 @@
   "Start at {free}": "Начать с {free}",
   "Step {n} of {total}": "Шаг {n} из {total}",
   "Stop waiting: {task}?": "Прекратить ожидание: {task}?",
+  "Stopped, and not carried on into the reopened catalog: {tasks}": "Остановлено и не продолжено в заново открытом каталоге: {tasks}",
   "Style {n}": "Стиль {n}",
   "Suggested Category {n}": "Предложенная категория {n}",
   "Suggested as {name}: {percent:.0}%": "Предложено имя {name}: {percent:.0}%",

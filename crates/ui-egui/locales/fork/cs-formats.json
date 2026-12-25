@@ -289,6 +289,7 @@
   "Start at {free}": "Začít od {free}",
   "Step {n} of {total}": "Krok {n} z {total}",
   "Stop waiting: {task}?": "Přestat čekat: {task}?",
+  "Stopped, and not carried on into the reopened catalog: {tasks}": "Zastaveno a nepokračuje v znovu otevřeném katalogu: {tasks}",
   "Style {n}": "Styl {n}",
   "Suggested Category {n}": "Navržená kategorie {n}",
   "Suggested as {name}: {percent:.0}%": "Navrženo jako {name}: {percent:.0} %",

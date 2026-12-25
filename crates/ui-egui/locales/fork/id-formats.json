@@ -299,6 +299,7 @@
   "Start at {free}": "Mulai dari {free}",
   "Step {n} of {total}": "Langkah {n} dari {total}",
   "Stop waiting: {task}?": "Berhenti menunggu: {task}?",
+  "Stopped, and not carried on into the reopened catalog: {tasks}": "Dihentikan dan tidak dilanjutkan ke katalog yang dibuka lagi: {tasks}",
   "Style {n}": "Gaya {n}",
   "Suggested Category {n}": "Kategori yang Disarankan {n}",
   "Suggested as {name}: {percent:.0}%": "Disarankan sebagai {name}: {percent:.0}%",

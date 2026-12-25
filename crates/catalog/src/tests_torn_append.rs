@@ -62,11 +62,11 @@ fn partial_append_then_retry_loads_cleanly() {
     let (mut j, mut c, _) = Journal::open(Box::new(probe.clone())).unwrap();
     let add = add_photo(&mut c);
     let first = apply(&mut c, vec![add]);
-    j.append(&first).unwrap();
+    j.append(&c, &first).unwrap();
     let id = c.photos().next().unwrap().id;
     let batch = apply(&mut c, vec![Op::SetRating { id, rating: 3 }, Op::SetFlag { id, flag: Flag::Pick }, Op::SetRating { id, rating: 4 }]);
     let before = probe.get(LOG).unwrap().len();
-    j.append(&batch).unwrap();
+    j.append(&c, &batch).unwrap();
     let batch_len = probe.get(LOG).unwrap().len() - before;
 
     for tear in 1..batch_len {
@@ -74,16 +74,16 @@ fn partial_append_then_retry_loads_cleanly() {
         let (mut j, mut c, _) = Journal::open(Box::new(t.clone())).unwrap();
         let add = add_photo(&mut c);
         let first = apply(&mut c, vec![add]);
-        j.append(&first).unwrap();
+        j.append(&c, &first).unwrap();
         let good_len = t.files.get(LOG).unwrap().len();
         let batch = apply(&mut c, vec![Op::SetRating { id, rating: 3 }, Op::SetFlag { id, flag: Flag::Pick }, Op::SetRating { id, rating: 4 }]);
         t.tear_next_append(tear);
-        assert!(j.append(&batch).is_err(), "tear at {tear}");
+        assert!(j.append(&c, &batch).is_err(), "tear at {tear}");
         // cut back to the last whole record
         assert_eq!(t.files.get(LOG).unwrap().len(), good_len, "tear at {tear}");
-        j.append(&batch).unwrap();
+        j.append(&c, &batch).unwrap();
         let more = apply(&mut c, vec![Op::SetLabel { id, label: Some(ColorLabel::ALL[0]) }]);
-        j.append(&more).unwrap();
+        j.append(&c, &more).unwrap();
         drop(j);
 
         let (_, loaded, r) = Journal::open(Box::new(t.clone())).unwrap();
@@ -99,19 +99,19 @@ fn failed_cut_back_is_done_before_the_next_append() {
     let (mut j, mut c, _) = Journal::open(Box::new(t.clone())).unwrap();
     let add = add_photo(&mut c);
     let first = apply(&mut c, vec![add]);
-    j.append(&first).unwrap();
+    j.append(&c, &first).unwrap();
     let good_len = t.files.get(LOG).unwrap().len();
     let id = c.photos().next().unwrap().id;
     let batch = apply(&mut c, vec![Op::SetRating { id, rating: 2 }, Op::SetRating { id, rating: 5 }]);
     t.truncate_fails.store(true, Ordering::SeqCst);
     t.tear_next_append(30);
-    assert!(j.append(&batch).is_err());
+    assert!(j.append(&c, &batch).is_err());
     assert_eq!(t.files.get(LOG).unwrap().len(), good_len + 30, "the fragment is still there");
     // still unreachable: the retry fails without writing anything after the fragment
-    assert!(j.append(&batch).is_err());
+    assert!(j.append(&c, &batch).is_err());
     assert_eq!(t.files.get(LOG).unwrap().len(), good_len + 30);
     t.truncate_fails.store(false, Ordering::SeqCst);
-    j.append(&batch).unwrap();
+    j.append(&c, &batch).unwrap();
     drop(j);
     let (_, loaded, r) = Journal::open(Box::new(t.clone())).unwrap();
     assert!(r.damaged.is_none(), "{r:?}");
@@ -126,7 +126,7 @@ fn legacy_fragment_glued_to_the_retry_is_skipped() {
     let (mut j, mut c, _) = Journal::open(Box::new(m.clone())).unwrap();
     let add = add_photo(&mut c);
     let first = apply(&mut c, vec![add]);
-    j.append(&first).unwrap();
+    j.append(&c, &first).unwrap();
     let good = m.get(LOG).unwrap();
     let id = c.photos().next().unwrap().id;
     let batch = apply(
@@ -137,11 +137,11 @@ fn legacy_fragment_glued_to_the_retry_is_skipped() {
             Op::SetLabelName { label: ColorLabel::ALL[1], name: Some("Größe ✓".into()) },
         ],
     );
-    j.append(&batch).unwrap();
+    j.append(&c, &batch).unwrap();
     let full = m.get(LOG).unwrap();
     let batch_bytes = &full[good.len()..];
     let later = apply(&mut c, vec![Op::SetRating { id, rating: 1 }]);
-    j.append(&later).unwrap();
+    j.append(&c, &later).unwrap();
     let later_bytes = m.get(LOG).unwrap()[full.len()..].to_vec();
     drop(j);
 
@@ -179,15 +179,15 @@ fn snapshot_with_unlogged_ops_saves_them() {
     let (mut j, mut c, _) = Journal::open(Box::new(t.clone())).unwrap();
     let add = add_photo(&mut c);
     let first = apply(&mut c, vec![add]);
-    j.append(&first).unwrap();
+    j.append(&c, &first).unwrap();
     let id = c.photos().next().unwrap().id;
     let queued = apply(&mut c, vec![Op::SetRating { id, rating: 2 }, Op::SetFlag { id, flag: Flag::Reject }]);
     t.tear_next_append(10);
-    assert!(j.append(&queued).is_err());
+    assert!(j.append(&c, &queued).is_err());
     j.snapshot_with_unlogged(&c, queued.len() as u64).unwrap();
     assert_eq!(j.seq(), 3);
     let after = apply(&mut c, vec![Op::SetRating { id, rating: 5 }]);
-    j.append(&after).unwrap();
+    j.append(&c, &after).unwrap();
     drop(j);
     let (j, loaded, r) = Journal::open(Box::new(t.clone())).unwrap();
     assert_eq!((r.snapshot_seq, r.replayed), (3, 1));
@@ -215,7 +215,7 @@ fn line_of_record_starts_loads_quickly() {
     let (mut j, mut c, _) = Journal::open(Box::new(m.clone())).unwrap();
     let add = add_photo(&mut c);
     let first = apply(&mut c, vec![add]);
-    j.append(&first).unwrap();
+    j.append(&c, &first).unwrap();
     let good = m.get(LOG).unwrap();
     drop(j);
 

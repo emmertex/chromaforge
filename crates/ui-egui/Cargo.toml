@@ -51,6 +51,7 @@ lcc-sync = { workspace = true }
 resvg = { workspace = true }
 
 [dev-dependencies]
+lcc-catalog = { workspace = true, features = ["test-support"] }
 image = { workspace = true }
 # tests record why they skip (`cargo xtask ci` lists the skips)
 lcc-testkit = { workspace = true }

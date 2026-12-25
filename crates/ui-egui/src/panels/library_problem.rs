@@ -121,6 +121,9 @@ pub struct LibraryProblem {
     /// will not open.
     pub can_undo_restore: bool,
     pub has_backups: bool,
+    /// The engine closed the library at `path` after an internal error left the catalog in memory half changed, and did not
+    /// open it again (a typed fact from the session, not found in the error's words).
+    pub torn: Option<lcc_engine::torn::LeftClosedWhy>,
 }
 
 /// Why a library didn't open, from its error: each gets its own words and actions. Only a catalog
@@ -144,6 +147,8 @@ pub enum ProblemKind {
     Permission,
     /// A restore of it was begun and did not finish: its files are part the backup's and part its own.
     RestoreUnfinished,
+    /// The engine closed it after an internal error left the catalog in memory half changed.
+    TornClosed,
     Other,
 }
 
@@ -181,6 +186,7 @@ impl ProblemKind {
             ProblemKind::Missing => "missing",
             ProblemKind::Permission => "permission",
             ProblemKind::RestoreUnfinished => "restoreUnfinished",
+            ProblemKind::TornClosed => "tornClosed",
             ProblemKind::Other => "other",
         }
     }
@@ -195,6 +201,7 @@ impl ProblemKind {
             ProblemKind::Missing => "Your catalog can't be found",
             ProblemKind::Permission => "Your catalog can't be accessed",
             ProblemKind::RestoreUnfinished => "Your catalog's restore did not finish",
+            ProblemKind::TornClosed => "Your catalog was closed after an internal error",
             ProblemKind::NoLocation | ProblemKind::Other => "Your catalog couldn't be opened",
         }
     }
@@ -214,6 +221,9 @@ impl ProblemKind {
             ProblemKind::Permission => "{app} isn't allowed to read or write its folder. Check the folder's permissions, then try again.",
             ProblemKind::RestoreUnfinished => {
                 "A restore of this catalog was begun and did not finish, so its files are part the backup's and part the original's. Nothing was deleted: what the restore replaced is in the catalog's `before-restore` folder. Finish the restore to carry it on to the end, or roll it back to put the catalog back as it was."
+            }
+            ProblemKind::TornClosed => {
+                "An internal error left the catalog in memory half changed, so {app} did not save it and closed it. Everything saved earlier is untouched. Try Again opens the catalog from what is on disk; if that fails, restore it from a backup or open another catalog."
             }
             ProblemKind::NoLocation | ProblemKind::Other => {
                 "Your photos and edits in it are untouched. You can try again (e.g. after closing another program that has it open or reconnecting its drive), open a different catalog or create a new one, or continue without a catalog, though then nothing you do is saved."
@@ -248,9 +258,19 @@ impl LibraryProblem {
         self.path = path;
     }
 
+    /// The window for a library the engine closed after an internal error (`why`), whose folder is `path`.
+    pub fn torn(path: impl Into<String>, why: lcc_engine::torn::LeftClosedWhy) -> LibraryProblem {
+        let mut problem = LibraryProblem::new(path, crate::torn_notice::closed_reason(why));
+        problem.torn = Some(why);
+        problem
+    }
+
     pub fn kind(&self) -> ProblemKind {
         if self.restore_unfinished {
             return ProblemKind::RestoreUnfinished;
+        }
+        if self.torn.is_some() {
+            return ProblemKind::TornClosed;
         }
         ProblemKind::of(&self.path, &self.error)
     }
@@ -1283,7 +1303,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 if problem.path.is_empty() {
                     ui.label(RichText::new(crate::i18n::tr("{app} couldn't find where to keep your catalog.")).color(t.text_label));
                 } else {
-                    ui.label(RichText::new(crate::i18n::tr("{app} couldn't open the catalog at")).color(t.text_label));
+                    let said = if problem.torn.is_some() { "{app} closed the catalog at" } else { "{app} couldn't open the catalog at" };
+                    ui.label(RichText::new(crate::i18n::tr(said)).color(t.text_label));
                     ui.add(egui::Label::new(RichText::new(&problem.path).font(t.semibold(13.0)).color(t.text)).wrap());
                 }
                 // what went wrong, in a soft caution box

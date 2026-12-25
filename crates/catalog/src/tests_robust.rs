@@ -26,7 +26,7 @@ fn sample() -> (Catalog, Vec<Op>) {
     for op in &ops {
         c.apply(op.clone()).unwrap();
     }
-    j.append(&ops).unwrap();
+    j.append(&c, &ops).unwrap();
     let log = String::from_utf8(m.get(LOG).unwrap()).unwrap();
     let ops = log.lines().filter_map(decode_record).map(|(_, op)| op).collect();
     (c, ops)
@@ -51,7 +51,7 @@ fn open_and_use(snap: Option<&[u8]>, log: Option<&[u8]>) {
     let id = c.alloc_photo_id();
     let op = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: "/x.jpg".into() }, "x.jpg", "JPEG", 2, 2, "2026-01-01")) };
     if c.apply(op.clone()).is_ok() {
-        let _ = j.append(&[op]);
+        let _ = j.append(&c, &[op]);
     }
     let _ = j.snapshot(&c);
     drop(j);
@@ -299,17 +299,17 @@ fn full_disk_during_catalog_saves_keeps_the_library() {
         let disk = FullDisk { files: files.clone(), room: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX)) };
         let (mut j, mut c, _) = Journal::open(Box::new(disk.clone())).unwrap();
         let first = add_ops(&mut c, 5);
-        j.append(&first).unwrap();
+        j.append(&c, &first).unwrap();
         j.snapshot(&c).unwrap();
         // the disk fills up
         disk.room.store(room, std::sync::atomic::Ordering::SeqCst);
         let mut saved = 5;
         for _ in 0..20 {
             let ops = add_ops(&mut c, 3);
-            match j.append(&ops) {
+            match j.append(&c, &ops) {
                 Ok(()) => saved += 3,
                 Err(e) => {
-                    assert!(matches!(e, CatalogError::Io(_)), "{e}");
+                    assert!(matches!(e, CatalogError::Io(_) | CatalogError::StorageFull(_)), "{e}");
                     break;
                 }
             }
@@ -383,7 +383,7 @@ fn hostile_creations_never_panic() {
     let id = c.alloc_album_id();
     let add = Op::AddAlbum { album: Album::new(id, "C") };
     c.apply(add.clone()).unwrap();
-    j.append(&[add]).unwrap();
+    j.append(&c, &[add]).unwrap();
     let big = "x".repeat(MAX_CREATION_BYTES + 1);
     let deep = "[".repeat(10_000);
     let docs = ["", "{", "null", "\u{0}", big.as_str(), deep.as_str()];
@@ -392,7 +392,7 @@ fn hostile_creations_never_panic() {
             for target in [Some(id), folder, Some(AlbumId(u64::MAX))].into_iter().flatten() {
                 let op = Op::SetAlbumCreation { id: target, creation: Some(Creation { kind: kind.into(), document: doc.to_string() }) };
                 if c.apply(op.clone()).is_ok() {
-                    j.append(&[op]).unwrap();
+                    j.append(&c, &[op]).unwrap();
                 }
             }
         }
@@ -434,7 +434,7 @@ fn exhausted_sequence_is_an_error() {
     let id = c.alloc_photo_id();
     let op = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: "/z.jpg".into() }, "z.jpg", "JPEG", 2, 2, "2026-01-01")) };
     c.apply(op.clone()).unwrap();
-    assert!(matches!(j.append(&[op]), Err(CatalogError::Corrupt(_))));
+    assert!(matches!(j.append(&c, &[op]), Err(CatalogError::Corrupt(_))));
     drop(j);
     assert!(Journal::open(Box::new(m)).is_ok());
 }

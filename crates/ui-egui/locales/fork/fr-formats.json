@@ -277,6 +277,7 @@
   "Start at {free}": "Commencer à {free}",
   "Step {n} of {total}": "Étape {n} sur {total}",
   "Stop waiting: {task}?": "Arrêter d’attendre : {task} ?",
+  "Stopped, and not carried on into the reopened catalog: {tasks}": "Arrêté, et non repris dans le catalogue rouvert : {tasks}",
   "Style {n}": "Style {n}",
   "Suggested Category {n}": "Catégorie suggérée {n}",
   "Suggested as {name}: {percent:.0}%": "Suggéré comme {name} : {percent:.0} %",
