@@ -4015,11 +4015,15 @@ impl KeptThumb {
     /// The kept thumbnail as a stand-in for a photo whose original is there, while its render for this version and
     /// size is on its way: only when it shows the photo's current settings ([`kept_may_stand_in`], [`kept_newer_than_edit`]).
     pub(crate) fn stand_in(&self) -> Option<Arc<Rgba8>> {
-        // (the file's time is read before the picture: reading a file unused for a long while brings its date forward)
+        // (settled before the picture is read: reading a file unused for a long while brings its date forward, which would
+        // make a picture from before the edit look newer than the edit the next time)
         let saved_at = self.cache.disk().and_then(|d| d.modified(self.alias));
         let trust_old = self.import_look || kept_newer_than_edit(saved_at, self.edited.as_deref());
-        let (img, record) = self.cache.get_latest_with(self.alias)?;
-        kept_may_stand_in(record.as_deref(), self.settings_hash, trust_old).then_some(img)
+        let record = self.cache.latest_meta(self.alias);
+        if !kept_may_stand_in(record.as_deref(), self.settings_hash, trust_old) {
+            return None;
+        }
+        self.cache.get_latest(self.alias)
     }
 
     /// The salt of the keys this job asks under ([`KeyTerms::thumb_salt`]).
@@ -6297,6 +6301,43 @@ mod tests {
         assert!(!kept_newer_than_edit(at(edit + 60), Some("not a date")));
         assert!(kept_newer_than_edit(at(1), None));
         assert!(kept_newer_than_edit(None, None));
+    }
+
+    /// Reading a picture that was unused for over a week brings its file's date forward. A kept thumbnail from before
+    /// the photo's last edit (its record from before records named settings) is refused each time it is asked for, and
+    /// one saved after the edit stands in each time.
+    #[test]
+    fn a_kept_thumbnail_from_before_the_edit_is_refused_every_time() {
+        let now = std::time::SystemTime::now();
+        let day = std::time::Duration::from_secs(24 * 3600);
+        let edit = now.checked_sub(day * 20).unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let edited = chrono::DateTime::from_timestamp(i64::try_from(edit).unwrap(), 0).unwrap().to_rfc3339();
+        for (saved_days_ago, stands_in) in [(30, false), (10, true)] {
+            let dir = std::env::temp_dir().join(format!("lc-kept-date-{saved_days_ago}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let cache = Arc::new(PreviewCache::with_disk(64 << 20, &dir, 64 << 20));
+            let kept = KeptThumb { cache: cache.clone(), generation: cache.generation(), edited: Some(edited.clone()), ..cache_and_kept(256, 100).1 };
+            cache.put_latest_with(kept.generation, kept.alias, Hash128(7), Arc::new(Rgba8::new(7, 5)), true, Some(&[0; 24]));
+            let mut folders = vec![dir.clone()];
+            let mut dated = 0;
+            while let Some(folder) = folders.pop() {
+                for e in std::fs::read_dir(folder).unwrap() {
+                    let path = e.unwrap().path();
+                    if path.is_dir() {
+                        folders.push(path);
+                    } else {
+                        let f = std::fs::File::options().write(true).open(path).unwrap();
+                        f.set_modified(now.checked_sub(day * saved_days_ago).unwrap()).unwrap();
+                        dated += 1;
+                    }
+                }
+            }
+            assert!(dated >= 2, "the picture and its record");
+            for ask in 1..=3 {
+                assert_eq!(kept.stand_in().is_some(), stands_in, "saved {saved_days_ago} days ago, edited 20 days ago, ask {ask}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A file-exists probe that does not answer until dropped (or 30 s, as a backstop): the original's availability
