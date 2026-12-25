@@ -68,8 +68,9 @@ fn key(ui: &mut Ui, d: &Draw<'_>, rect: Rect, id: &str, mark: Mark<'_>, tip: &st
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
 }
 
-/// A slider at the bar's right end: a track and a wheel, as wide as `rect`.
-fn slider(ui: &mut Ui, s: &Style, rect: Rect, id: &str, name: &str, share: f32) -> Option<f32> {
+/// A slider at the bar's right end: a track and a wheel, as wide as `rect`. Returns the share of the
+/// track under the pointer while it is dragged or clicked; with `press`, from the press on.
+fn slider(ui: &mut Ui, s: &Style, rect: Rect, id: &str, name: &str, share: f32, press: bool) -> Option<f32> {
     let resp = ui.interact(rect, egui::Id::new(("bar-slider", id)), Sense::click_and_drag());
     crate::widgets::announce(&resp, crate::i18n::tr(name));
     register(ui.ctx(), id.to_owned(), rect);
@@ -84,7 +85,7 @@ fn slider(ui: &mut Ui, s: &Style, rect: Rect, id: &str, name: &str, share: f32) 
         rect.center().y,
         crate::look::paint::Grip { state, moved: true },
     );
-    let pos = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked())?;
+    let pos = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked() || (press && resp.is_pointer_button_down_on()))?;
     (track.width() > 0.0).then(|| ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0))
 }
 
@@ -129,15 +130,25 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
         if applies(app, Switch::FilmSize) {
             let r = place(110.0, &mut right);
             let share = ((app.ui.film_height() - 100.0) / 140.0).clamp(0.0, 1.0);
-            if let Some(f) = slider(ui, s, r, "slider:filmSize", "Filmstrip size", share) {
+            if let Some(f) = slider(ui, s, r, "slider:filmSize", "Filmstrip size", share, false) {
                 app.ui.film_height = crate::state::FILM_HEIGHT.clamp(100.0 + f * 140.0);
             }
         } else if applies(app, Switch::ThumbSize) {
             let r = place(110.0, &mut right);
             let (min, max) = (crate::state::THUMB_SIZE_MIN, crate::state::THUMB_SIZE_MAX);
-            let share = if max > min { ((app.ui.thumb_size - min) / (max - min)).clamp(0.0, 1.0) } else { 0.0 };
-            if let Some(f) = slider(ui, s, r, "slider:thumbSize", "Thumbnail size", share) {
-                app.ui.thumb_size = min + f * (max - min);
+            // in the library grids the slider goes through the wheel's steps
+            let steps = crate::panels::grid_zoom::Steps::of(app);
+            let share = match &steps {
+                Some(st) => st.share(app.ui.thumb_size),
+                None if max > min => ((app.ui.thumb_size - min) / (max - min)).clamp(0.0, 1.0),
+                None => 0.0,
+            };
+            if let Some(f) = slider(ui, s, r, "slider:thumbSize", "Thumbnail size", share, steps.is_some()) {
+                let size = steps.as_ref().map_or(min + f * (max - min), |st| st.at(f));
+                if size != app.ui.thumb_size {
+                    app.ui.thumb_size = size;
+                    app.grid_zoom.follow(crate::panels::grid_zoom::By::Slider);
+                }
             }
             if library_grid(app) && bar.width() >= 760.0 {
                 right -= g.gutter;

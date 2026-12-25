@@ -332,3 +332,19 @@ fn survey_rings_the_active_tile_in_the_theme_colour_and_x_removes_a_photo() {
         assert_eq!(left, vec![vis[0], vis[2]], "the clicked photo left the survey");
     }
 }
+
+#[test]
+fn the_wheel_over_either_compare_side_zooms_both_about_the_pointer() {
+    let mut h = demo();
+    let vis: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
+    h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [vis[0], vis[1]], "active": vis[0]}}), T);
+    h.request("engine.execute", json!({"command": "view.compare"}), T);
+    h.settle(SETTLE);
+    let img = h.app.image_rect.expect("the candidate is drawn");
+    let at = egui::pos2(img.left() + img.width() * 0.3, img.top() + img.height() * 0.3);
+    h.request("ui.move", json!({"x": at.x, "y": at.y}), T);
+    h.request("ui.zoom", json!({"factor": 4.0}), T);
+    h.settle(SETTLE);
+    assert!(matches!(h.app.ui.zoom, crate::state::Zoom::Percent(_)), "{:?}", h.app.ui.zoom);
+    assert!(h.app.ui.pan.0 < 0.5 && h.app.ui.pan.1 < 0.5, "towards the pointer: {:?}", h.app.ui.pan);
+}

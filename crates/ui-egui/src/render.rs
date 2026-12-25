@@ -130,11 +130,15 @@ pub const HDR_LOUPE: u8 = 0;
 pub const HDR_BEFORE: u8 = 1;
 pub const HDR_SECOND: u8 = 2;
 pub const HDR_COMPARE: u8 = 8;
-pub const HDR_ZOOMED: u8 = 32;
+pub const HDR_ZOOMED: u8 = 64;
 /// The first [`crate::HdrOutput::upload`] slot of the zoomed panes' recent windows
 /// ([`HDR_WINDOW_RING`] each, after the views' own slots): a window kept for going back to it
 /// has a texture of its own, so a new window never overwrites one still drawn.
-const HDR_RING_SLOTS: u8 = 64;
+const HDR_RING_SLOTS: u8 = 128;
+// Each range ends before the next begins, with a full Survey: the views of the Compare / Survey
+// photos, the zoomed panes' views, then the upload slots of the zoomed panes' recent windows.
+const _: () = assert!(HDR_COMPARE as usize + crate::panels::compare::SURVEY_MAX <= HDR_ZOOMED as usize);
+const _: () = assert!(HDR_ZOOMED as usize + PANE_COMPARE as usize + crate::panels::compare::SURVEY_MAX <= HDR_RING_SLOTS as usize);
 /// The view whose frame upload slot `slot` ([`Renderer::hdr_upload_slot`]) holds.
 pub fn hdr_slot_view(slot: u8) -> u8 {
     match slot.checked_sub(HDR_RING_SLOTS) {
@@ -653,6 +657,8 @@ pub const BIG_UPLOAD_BYTES: usize = 32 << 20;
 
 /// The [`Slot::Prefetch`] of the open photo's full-resolution source, decoded ahead of a zoom to 1:1.
 pub const FULL_SOURCE_PREFETCH: u8 = 2;
+/// The [`Slot::Prefetch`] of a surveyed photo's original, decoded ahead of a zoom.
+pub const SURVEY_ORIGINAL_PREFETCH: u8 = u8::MAX;
 
 /// After this long without renders the GPU renderer's pool of recycled buffers is freed. On a phone,
 /// whose GPU buffers are RAM the system wants back, a second and a half: 820 MB sat idle in its pool,
@@ -1659,12 +1665,41 @@ impl Renderer {
         );
     }
 
+    /// Decode an original ahead of a zoom in Survey ([`RenderJob::load_only`]), behind everything else. `false`: not
+    /// here (an offload's workers keep their own sources).
+    pub fn load_original(&mut self, job: RenderJob, priority: u32) -> bool {
+        if self.offload.is_some() {
+            return false;
+        }
+        let slot = Slot::Prefetch(SURVEY_ORIGINAL_PREFETCH);
+        let mut job = job.load_only();
+        job.request_id = lcc_preview::next_tick();
+        self.pending.insert(slot, (job.key, priority));
+        self.requests.insert(slot, Requested { id: job.request_id, source: Some(job.origin.clone()) });
+        let key = job.key;
+        self.pool.submit(slot, key, priority, Box::new(move || Self::run_for(slot, || lcc_engine::memory::in_background(|| job.run()), &None, None)));
+        true
+    }
+
+    /// An original is being decoded ahead.
+    pub fn loading_original(&self) -> bool {
+        self.pending.contains_key(&Slot::Prefetch(SURVEY_ORIGINAL_PREFETCH))
+    }
+
+    /// The decode ahead isn't wanted any more: not started if it still waits, its result dropped if it runs.
+    pub fn cancel_original(&mut self) {
+        let slot = Slot::Prefetch(SURVEY_ORIGINAL_PREFETCH);
+        self.pool.reprioritize(|s, p| (*s != slot).then_some(p));
+        self.pending.remove(&slot);
+        self.requests.remove(&slot);
+    }
+
     /// Prepared-ahead jobs of the photos around the one on screen ([`Slot::Prefetch`]) queued or
     /// running. Not the open photo's full-resolution source ([`FULL_SOURCE_PREFETCH`]): a slow
     /// decode for a zoom that may never come, which must neither take a neighbour's turn nor hold
     /// the background preparation back (it held it for 20 s while a wedding folder was read).
     pub fn prefetches_pending(&self) -> usize {
-        self.pending.keys().filter(|s| matches!(s, Slot::Prefetch(n) if *n != FULL_SOURCE_PREFETCH)).count()
+        self.pending.keys().filter(|s| matches!(s, Slot::Prefetch(n) if *n != FULL_SOURCE_PREFETCH && *n != SURVEY_ORIGINAL_PREFETCH)).count()
     }
 
     /// Slots of photos prepared around the one on screen asked for since the renderer last forgot
@@ -1676,7 +1711,8 @@ impl Renderer {
     /// The jobs asked for in the slots of photos prepared around the one on screen (queued,
     /// running or made).
     pub fn prefetch_keys(&self) -> Vec<u64> {
-        self.prefetched.iter().filter(|(s, _)| matches!(s, Slot::Prefetch(n) if *n != FULL_SOURCE_PREFETCH)).map(|(_, k)| *k).collect()
+        let neighbour = |s: &Slot| matches!(s, Slot::Prefetch(n) if *n != FULL_SOURCE_PREFETCH && *n != SURVEY_ORIGINAL_PREFETCH);
+        self.prefetched.iter().filter(|(s, _)| neighbour(s)).map(|(_, k)| *k).collect()
     }
 
     /// Whether `slot` was last asked for the job of `key` (queued, running or done).
@@ -1843,6 +1879,42 @@ impl Renderer {
             self.requests.remove(&s);
             self.tile_meta.remove(&s);
         }
+    }
+
+    /// Whether a tile or window render of `pane` is queued or running.
+    pub fn pane_pending(&self, pane: u8) -> bool {
+        let hdr = Slot::HdrView(HDR_ZOOMED.saturating_add(pane));
+        self.pending.keys().any(|s| *s == hdr || matches!(s, Slot::Tile { pane: p, .. } | Slot::Window(p) if *p == pane))
+    }
+
+    /// Free what zoomed pane `pane` holds: its tiles, its window and their stage cache, and drop
+    /// its queued renders.
+    pub fn release_pane(&mut self, pane: u8) {
+        self.cancel_tiles(|s| !matches!(s, Slot::Tile { pane: p, .. } if p == pane));
+        self.tiles.retain(|k| k.pane != pane);
+        let window = Slot::Window(pane);
+        self.pool.reprioritize(|s, p| (*s != window).then_some(p));
+        self.queue.retain(|q| q.slot != window);
+        self.pending.remove(&window);
+        self.requests.remove(&window);
+        self.release(window);
+        self.release_hdr_pane(pane);
+    }
+
+    /// Forget the HDR frames of zoomed pane `pane` and its queued HDR render: nothing shows them
+    /// any more (their textures are handed back by [`Self::hdr_unused_slots`]).
+    fn release_hdr_pane(&mut self, pane: u8) {
+        let view = HDR_ZOOMED.saturating_add(pane);
+        let slot = Slot::HdrView(view);
+        self.pool.reprioritize(|s, p| (*s != slot).then_some(p));
+        self.queue.retain(|q| q.slot != slot);
+        self.pending.remove(&slot);
+        self.requests.remove(&slot);
+        self.hdr_view.remove(&view);
+        self.hdr_kept.remove(&view);
+        self.hdr_view_result.remove(&view);
+        self.hdr_geometry.remove(&view);
+        self.stages.remove(&slot);
     }
 
     /// Tile renders queued or running.
@@ -3874,6 +3946,8 @@ mod thumbnail_tests {
         app.session.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edit), label: "hdr".into(), edited: None }).unwrap();
         app.session.media.file_loader = Some(Arc::new(|_, _, _| Err("simulated decode failure".into())));
         let c = WindowCtx {
+            boost: 0,
+            may_render: None,
             spot_base: None,
             id: PhotoId(1),
             frame_edge: Some(8),
@@ -3950,6 +4024,27 @@ mod thumbnail_tests {
         for bad in [[f32::NAN, 1.0], [f32::INFINITY, -5.0], [0.0, 0.0]] {
             let fit = hdr_cache_fit(bad, Some(GB));
             assert!(fit.need > 0 && fit.need <= hdr_cache_fit(uhd, None).need, "{bad:?}: {fit:?}");
+        }
+    }
+
+    // A full Survey's photos and their zoomed panes each upload into slots no other view uses:
+    // the 25th photo's view was the first zoomed pane's, and took its ring of windows
+    #[test]
+    fn a_full_surveys_hdr_upload_slots_never_collide() {
+        let mut r = Renderer::default();
+        let photos = 0..crate::panels::compare::SURVEY_MAX as u8;
+        let whole: Vec<u8> =
+            [HDR_LOUPE, HDR_BEFORE, HDR_SECOND, crate::export_preview::HDR_SLOT].into_iter().chain(photos.clone().map(|i| HDR_COMPARE + i)).collect();
+        for &view in &whole {
+            assert_eq!(r.hdr_upload_slot(view, None), view, "view {view}: a whole-frame view has its own slot");
+        }
+        let at = Some(lcc_pipeline::PixelWindow { x: 0, y: 0, w: 64, h: 64 });
+        let mut taken: std::collections::BTreeSet<u8> = whole.iter().copied().collect();
+        for pane in [PANE_AFTER, PANE_BEFORE].into_iter().chain(photos.map(|i| PANE_COMPARE + i)) {
+            let view = HDR_ZOOMED + pane;
+            let slot = r.hdr_upload_slot(view, at);
+            assert!(taken.insert(slot), "pane {pane}: slot {slot} is another view's");
+            assert_eq!(hdr_slot_view(slot), view, "pane {pane}: slot {slot}");
         }
     }
 
@@ -4851,6 +4946,7 @@ mod extended_linear_tests {
             hdr_texels: None,
             superseded: None,
             discard_source: false,
+            load_only: false,
             latest: None,
             kept: None,
             placement: None,
