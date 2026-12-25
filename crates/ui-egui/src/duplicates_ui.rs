@@ -568,7 +568,7 @@ fn member_cell(session: &mut Session, renderer: &mut Renderer, ui: &mut egui::Ui
             let p = ui.painter();
             p.rect_filled(rect, 3.0, t.skeleton);
             let slot = Slot::Duplicates(index);
-            if !renderer.textures.contains_key(&slot)
+            if !renderer.has_current(slot)
                 && let Some(job) = session.thumb_job(m.id, 384)
                 && let Some(quick) = session.quick_thumb_job(&job)
             {

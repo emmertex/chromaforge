@@ -1467,7 +1467,7 @@ pub fn request_thumb(app: &mut LccApp, id: PhotoId, size: usize, priority: u32) 
         && app.session.catalog.photo(id).is_some_and(|p| !app.session.embedded_thumb_is_final(p));
     // (a stand-in that came back empty is not asked for again: the real render is the first picture; a synced photo
     // off screen needs no stand-in, its render is asked for at once)
-    let quick = if app.renderer.textures.contains_key(&Slot::Thumb(id))
+    let quick = if app.renderer.has_current(Slot::Thumb(id))
         || shows_stand_in
         || priority == SYNC_THUMB_PRIORITY
         || app.renderer.quick_unavailable(id, job.key)

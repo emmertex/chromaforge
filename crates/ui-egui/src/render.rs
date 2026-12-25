@@ -288,6 +288,8 @@ pub struct Tex {
     /// Where the picture lies in its photo and the look it has ([`lcc_engine::placement`]): the
     /// loupe draws it cut to the photo's current crop.
     pub placement: Option<lcc_engine::placement::Placement>,
+    /// Made for a monitor profile no longer in use: shown until its replacement arrives, never counted as current.
+    pub stale: bool,
 }
 
 impl Tex {
@@ -858,7 +860,7 @@ impl Renderer {
             return false;
         }
         let slot = Slot::Thumb(photo.id);
-        if quick && !self.textures.contains_key(&slot) {
+        if quick && !self.has_current(slot) {
             // Stand-in path (`grid::request_thumb`): the embedded preview is still on its way, or
             // the real thumbnail is requested at the background priority whatever the caller's.
             let quick_slot = Slot::ThumbQuick(photo.id);
@@ -1110,6 +1112,7 @@ impl Renderer {
                 t.ms = ms;
                 t.quick = None;
                 t.placement = r.placement;
+                t.stale = false;
             }
             None => {
                 // (`tex` is never drawn while `native` is set)
@@ -1127,6 +1130,7 @@ impl Renderer {
                     warnings: Vec::new(),
                     native: Some(id),
                     placement: r.placement,
+                    stale: false,
                 };
                 self.textures.insert(slot, t);
             }
@@ -1148,9 +1152,64 @@ impl Renderer {
     /// texture is made again for the new one.
     pub fn set_display(&mut self, display: Option<Arc<lcc_engine::display::Display>>) {
         if display.as_ref().map(|d| d.id()) != self.display_id() {
-            self.forget_all();
+            self.outdate_pictures();
         }
         self.display = display;
+    }
+
+    /// The monitor profile changes: every picture held was made for the one before. They stay, so the views aren't
+    /// blank, but count as missing until a new one arrives ([`Tex::stale`]). Whatever is being made is dropped,
+    /// and so is everything that isn't on screen as it is (kept and prepared pictures, stage caches, failures).
+    fn outdate_pictures(&mut self) {
+        self.requests.clear();
+        self.shown_ids.clear();
+        self.epoch = lcc_preview::next_tick();
+        self.pool.reprioritize(|_, _| None);
+        self.pending.clear();
+        self.queue.clear();
+        self.thumb_inputs.clear();
+        self.embedded_thumbs.clear();
+        self.kept_views.clear();
+        self.full_views.clear();
+        self.main_drafts.clear();
+        self.stages.clear();
+        self.quick_tried.clear();
+        self.failed.clear();
+        self.thumb_failures.clear();
+        self.quick_unavailable.clear();
+        self.offline_failed.clear();
+        self.prefetched.clear();
+        self.ready_views.clear();
+        self.adopted.clear();
+        self.held.clear();
+        self.tile_meta.clear();
+        self.window_req.clear();
+        self.tiny.clear();
+        // (made ahead and never drawn from where they are)
+        self.textures.retain(|slot, _| !matches!(slot, Slot::QuickAhead(_)));
+        for t in self.textures.values_mut() {
+            t.stale = true;
+        }
+        self.tiles.outdate();
+    }
+
+    /// Whether `slot` holds a picture made for the monitor profile in use: what a caller that asks only for a
+    /// missing picture goes by.
+    pub fn has_current(&self, slot: Slot) -> bool {
+        self.textures.get(&slot).is_some_and(|t| !t.stale)
+    }
+
+    /// A render for `slot` failed: an outdated picture there would stay in the old colours for good, so it goes
+    /// (and so do the outdated tiles the render was to replace).
+    fn drop_outdated(&mut self, slot: Slot) {
+        if self.textures.get(&slot).is_some_and(|t| t.stale) {
+            self.release(slot);
+        }
+        if let Some(batch) = self.tile_meta.get(&slot) {
+            let keys: std::collections::HashSet<_> = batch.tiles.iter().map(|t| t.0).collect();
+            let gone: std::collections::HashSet<_> = keys.into_iter().filter(|k| self.tiles.is_outdated(k)).collect();
+            self.tiles.retain(|k| !gone.contains(k));
+        }
     }
 
     /// Run `job` for `slot` and make its image ready for `display` (on the worker thread). An
@@ -1217,7 +1276,9 @@ impl Renderer {
             // different priorities (the Slideshow and Print modules and their filmstrip) took it in turns every frame
             return k != key || (p < priority && self.is_queued(slot));
         }
-        if self.textures.get(&slot).is_some_and(|t| t.key == key) || self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev) {
+        if self.textures.get(&slot).is_some_and(|t| t.key == key && !t.stale)
+            || self.failed.get(&slot).is_some_and(|f| f.0 == key && f.2 == self.catalog_rev)
+        {
             return false;
         }
         // the original is missing: not asked for again until a file is found gone or back
@@ -1298,7 +1359,7 @@ impl Renderer {
     /// Is the slot's current texture (or pending request) already for `key`?
     /// Key of what `slot` shows or is rendering next (the pending request wins).
     pub fn wanted(&self, slot: Slot) -> Option<u64> {
-        self.pending.get(&slot).map(|p| p.0).or_else(|| self.textures.get(&slot).map(|t| t.key))
+        self.pending.get(&slot).map(|p| p.0).or_else(|| self.textures.get(&slot).filter(|t| !t.stale).map(|t| t.key))
     }
 
     pub fn is_current(&self, slot: Slot, key: u64) -> bool {
@@ -1858,6 +1919,7 @@ impl Renderer {
             warnings: Vec::new(),
             native: None,
             placement: None,
+            stale: false,
         }
     }
 
@@ -2055,7 +2117,7 @@ impl Renderer {
         let key = job.key;
         let slot = Slot::Variant(key);
         self.variant_used.insert(key, self.frame);
-        if !self.textures.contains_key(&slot) {
+        if !self.has_current(slot) {
             self.request(slot, job, VARIANT_PRIORITY);
         }
         self.textures.get(&slot)
@@ -2350,6 +2412,13 @@ impl Renderer {
                         changed = true;
                         continue;
                     }
+                    // (a stand-in that failed is followed by the real render, which decides for its thumbnail)
+                    if let Slot::Thumb(id) = slot {
+                        self.drop_outdated(Slot::ThumbQuick(id));
+                    }
+                    if !matches!(slot, Slot::ThumbQuick(_)) {
+                        self.drop_outdated(slot);
+                    }
                     if !matches!(slot, Slot::Prefetch(_) | Slot::QuickAhead(_)) {
                         let message = render_failure_message(slot, r.photo, source.as_ref(), &e);
                         #[cfg(test)]
@@ -2438,7 +2507,7 @@ impl Renderer {
                 continue;
             }
             if let Slot::ThumbQuick(id) = slot {
-                if self.textures.contains_key(&Slot::Thumb(id)) {
+                if self.has_current(Slot::Thumb(id)) {
                     continue; // the real thumbnail won the race
                 }
                 if r.quick == Some(QuickSource::Cached) {
@@ -2489,6 +2558,7 @@ impl Renderer {
                     t.ms = ms;
                     t.quick = r.quick;
                     t.placement = r.placement;
+                    t.stale = false;
                 }
                 None => {
                     let tex = ctx.load_texture(name, color, PHOTO_TEXTURE);
@@ -2506,6 +2576,7 @@ impl Renderer {
                             warnings: rendered.warnings,
                             native: None,
                             placement: r.placement,
+                            stale: false,
                         },
                     );
                 }

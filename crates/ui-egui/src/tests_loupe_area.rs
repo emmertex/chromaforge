@@ -21,7 +21,7 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 const NATIVE: [usize; 2] = [3200, 2400];
 const CANVAS: [f32; 2] = [800.0, 600.0];
 
-type Asked = Rc<RefCell<(Vec<(Slot, RenderJob)>, Vec<(Slot, RenderJob)>)>>;
+pub(crate) type Asked = Rc<RefCell<(Vec<(Slot, RenderJob)>, Vec<(Slot, RenderJob)>)>>;
 
 struct Record(Asked);
 
@@ -40,7 +40,7 @@ impl RenderOffload for Record {
 }
 
 /// A 7.7 MP photo of fine detail, open at 1:1.
-fn zoomed() -> (Headless, Asked) {
+pub(crate) fn zoomed() -> (Headless, Asked) {
     zoomed_in(CANVAS)
 }
 

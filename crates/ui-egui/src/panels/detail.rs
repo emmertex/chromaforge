@@ -1245,7 +1245,7 @@ pub(crate) fn request_window(
     let held = |g: crate::render::WindowGeom| {
         (g.photo == c.id && g.full == full && g.key == look && g.full_quality).then(|| crate::region::accurate_part(full, g.window)).flatten()
     };
-    let arrived = app.renderer.window_texture(v.pane).and_then(|(_, g)| held(g));
+    let arrived = app.renderer.window_texture(v.pane).filter(|(t, _)| !t.stale).and_then(|(_, g)| held(g));
     let coming = app.renderer.pending_window(v.pane).and_then(held);
     let missing: Vec<crate::region::TileId> = ids
         .iter()
@@ -1378,7 +1378,7 @@ pub(crate) fn pane_sharp(app: &LccApp, id: PhotoId, pane: u8, view: &crate::regi
     let window = app
         .renderer
         .window_texture(pane)
-        .filter(|(_, g)| g.photo == id && g.full == full && g.key == view.key && g.full_quality)
+        .filter(|(t, g)| !t.stale && g.photo == id && g.full == full && g.key == view.key && g.full_quality)
         .and_then(|(_, g)| crate::region::accurate_part(full, g.window));
     crate::region::tiles_for(full, view.tile, visible_px(full, img, visible), 0).into_iter().all(|(tile, _)| {
         app.renderer.tiles.has_render(&crate::region::TileKey { photo: id, pane, full, tile, look: view.settings })
@@ -1423,6 +1423,8 @@ pub(crate) fn draw_window(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v:
         }
     }
     let mut drag_drawn = false;
+    // the window render of the monitor profile in use: tiles from before a change of it don't cover it again
+    let mut fresh = None;
     if let Some((tex, g)) = app.renderer.window_texture(v.pane)
         && g.photo == c.id
         && (g.full == full || !g.full_quality)
@@ -1430,6 +1432,7 @@ pub(crate) fn draw_window(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v:
     {
         p.image(tex.id(), place_in(v.img, g.full, g.window), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         drag_drawn = true;
+        fresh = crate::region::accurate_part(g.full, g.window).filter(|_| !tex.stale && g.full == full && g.full_quality);
     }
     if drag_drawn && c.interacting {
         // the tiles there are show an earlier value of the slider
@@ -1438,6 +1441,9 @@ pub(crate) fn draw_window(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v:
     for (tile, _) in crate::region::tiles_for(full, view.tile, visible_px(full, v.img, v.visible), 0) {
         let Some(rect) = crate::region::tile_rect(full, view.tile, tile) else { continue };
         let key = crate::region::TileKey { photo: c.id, pane: v.pane, full, tile, look: view.settings };
+        if app.renderer.tiles.is_outdated(&key) && fresh.is_some_and(|a| crate::region::holds(a, rect)) {
+            continue;
+        }
         let Some(tex) = app.renderer.tiles.draw(&key, c.interacting || c.holding) else { continue };
         let dst = place(rect);
         p.image(tex.id(), dst, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
