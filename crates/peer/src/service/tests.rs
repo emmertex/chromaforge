@@ -987,10 +987,20 @@ fn the_addresses_listed_are_reachable_ones_with_the_port() {
         assert_eq!(sa.port(), port, "{addr}");
         match sa.ip() {
             IpAddr::V4(ip) => assert!(!ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified(), "{addr}"),
-            IpAddr::V6(ip) => assert!(ip.segments()[0] & 0xe000 == 0x2000, "{addr}"),
+            IpAddr::V6(_) => panic!("{addr} is listed, but the listener is IPv4 only"),
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The listener is bound to an IPv4 address, so an IPv6 one of this machine (global, unique-local as a VPN's, or
+/// link-local) is no address to type on another device.
+#[test]
+fn no_ipv6_address_is_listed() {
+    let ips = |all: &[&str]| all.iter().map(|a| a.parse::<IpAddr>().unwrap()).collect::<Vec<_>>();
+    let all = ips(&["127.0.0.1", "192.168.1.5", "2a02:8109:b0b::5", "100.64.0.7", "fd7a:115c:a1e0::7", "fe80::1", "169.254.3.4", "::1"]);
+    assert_eq!(listed_addrs(all), ips(&["192.168.1.5", "100.64.0.7"]));
+    assert!([Reach::Lan, Reach::Loopback].iter().all(|r| SocketAddr::from((r.bind_ip(), 0)).is_ipv4()));
 }
 
 #[test]

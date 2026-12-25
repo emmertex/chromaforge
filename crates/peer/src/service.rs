@@ -339,8 +339,8 @@ pub struct Status {
     pub name_collides: bool,
     /// The port connections are accepted on now.
     pub port: u16,
-    /// This machine's addresses other devices can reach it on, as `ip:port` (IPv6 in brackets): every
-    /// interface address that isn't loopback or link-local, then the port ([`Status::port`]).
+    /// This machine's addresses other devices can reach it on, as `ip:port`: every IPv4 interface address that
+    /// isn't loopback or link-local (the listener is IPv4 only), then the port ([`Status::port`]).
     pub addresses: Vec<String>,
     /// The stored pairings couldn't be read at start and were set aside ([`Service::pairings_lost`]).
     pub pairings_lost: bool,
@@ -477,20 +477,21 @@ fn interface_addrs() -> Vec<Ipv4Addr> {
     Vec::new()
 }
 
-/// The addresses of this machine other devices could reach it on: not loopback, not link-local, not
-/// multicast; IPv4 first, then global IPv6.
+/// The addresses of this machine other devices could reach it on.
 fn reachable_addrs() -> Vec<IpAddr> {
-    let mut v4: Vec<IpAddr> = Vec::new();
-    let mut v6: Vec<IpAddr> = Vec::new();
-    for ip in all_interface_ips() {
-        match ip {
-            IpAddr::V4(a) if !(a.is_loopback() || a.is_link_local() || a.is_unspecified() || a.is_multicast() || a.is_broadcast()) => v4.push(ip),
-            // global unicast 2000::/3 only (not unique-local, link-local or loopback)
-            IpAddr::V6(a) if a.segments()[0] & 0xe000 == 0x2000 => v6.push(ip),
-            _ => {}
-        }
-    }
-    v4.extend(v6);
+    listed_addrs(all_interface_ips())
+}
+
+/// Those of `ips` to list: IPv4 only, as the connection listener is (nothing answers at an IPv6 address), and
+/// not loopback, link-local or multicast ones.
+fn listed_addrs(ips: Vec<IpAddr>) -> Vec<IpAddr> {
+    let mut v4: Vec<IpAddr> = ips
+        .into_iter()
+        .filter(|ip| match ip {
+            IpAddr::V4(a) => !(a.is_loopback() || a.is_link_local() || a.is_unspecified() || a.is_multicast() || a.is_broadcast()),
+            IpAddr::V6(_) => false,
+        })
+        .collect();
     v4.dedup();
     v4.truncate(MAX_SHOWN_ADDRS);
     v4

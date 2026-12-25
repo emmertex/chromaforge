@@ -26,8 +26,8 @@ Paired devices on the same network sync directly. No account, no cloud.
 ## Devices on another network (VPN)
 Devices find each other by announcing themselves on the local network, which does not cross a VPN such as Tailscale. For one of those, give the app its address by hand.
 
-1. On the device to be reached, look under *This Device*, at **Address for other devices**: one line for each address of that machine, with its port, and a **Copy** button. The port is picked the first time and kept from then on (a new one only if another program has taken it).
-2. On the other device, type under *Devices*, in the **Address** field of that device, one of those lines, or a name in place of the IP address: `100.64.0.7:4711`, `desk.tailnet.ts.net:4711` or, for IPv6, `[fd7a:115c::1]:4711`. Press Return (or leave the field) to save it. An address that isn't a host and a port from 1 to 65535 is refused with the reason under the field; clear the field to remove the address.
+1. On the device to be reached, look under *This Device*, at **Address for other devices**: one line for each IPv4 address of that machine, with its port, and a **Copy** button (the app doesn't accept connections over IPv6). The port is picked the first time and kept from then on (a new one only if another program has taken it).
+2. On the other device, type under *Devices*, in the **Address** field of that device, one of those lines, or a name in place of the IP address: `100.64.0.7:4711` or `desk.tailnet.ts.net:4711`. Press Return (or leave the field) to save it. An address that isn't a host and a port from 1 to 65535 is refused with the reason under the field; clear the field to remove the address.
 
 The app tries the address once a minute when the device isn't found on the network, and shows it as *Online* while that works. Pairing and every connection are the same as on a local network: only a device you paired is accepted. A device only starts connections to devices it finds, so set the address on each of the two devices (each with the other's address and port).
 
