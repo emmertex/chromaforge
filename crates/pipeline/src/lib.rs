@@ -1423,7 +1423,7 @@ thread_local! {
 /// What film dust removal does to a render: nothing without the pass or while off, else its settings.
 fn film_dust_key(info: &SourceInfo, s: &DevelopSettings) -> u64 {
     match info.infrared.as_ref().filter(|_| film_dust::active(info, s)) {
-        Some(ir) => hash_of((Arc::as_ptr(ir) as usize, ir.width, ir.height, s.film_dust.sensitivity.to_bits(), s.film_dust.expand.to_bits())),
+        Some(ir) => hash_of((film_dust::pass_id(ir), s.film_dust.sensitivity.to_bits(), s.film_dust.expand.to_bits())),
         None => 0,
     }
 }

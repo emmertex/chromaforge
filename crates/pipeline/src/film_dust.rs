@@ -17,7 +17,7 @@
 //! Sources: morphological top-hat transform (J. Serra, "Image Analysis and Mathematical
 //! Morphology", 1982); blob shape from second moments; own design otherwise.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use lcc_raster::{Plane, Rgb32f, Rgba8};
 
@@ -852,16 +852,34 @@ pub fn red_of(src: &Rgb32f, ir: &Plane) -> Option<Plane> {
     })
 }
 
+/// A number standing for the pass `ir` in cache keys: the same for every clone of this `Arc`, and never
+/// given to another one. (An address alone would be: a freed pass's is soon the next one's, and its map
+/// was then served for the next photo.) The list holds each live pass weakly, which keeps its address
+/// from being used again while it is listed.
+pub(crate) fn pass_id(ir: &Arc<Plane>) -> u64 {
+    static PASSES: Mutex<(u64, Vec<(Weak<Plane>, u64)>)> = Mutex::new((0, Vec::new()));
+    let mut guard = PASSES.lock().unwrap_or_else(PoisonError::into_inner);
+    let (last, passes) = &mut *guard;
+    if let Some((_, id)) = passes.iter().find(|(w, _)| std::ptr::eq(w.as_ptr(), Arc::as_ptr(ir))) {
+        return *id;
+    }
+    passes.retain(|(w, _)| w.strong_count() > 0);
+    *last = last.wrapping_add(1);
+    passes.push((Arc::downgrade(ir), *last));
+    *last
+}
+
 /// The defect map of the infrared pass `ir` for `fd` ([`infrared_map`] at `fd`'s sensitivity and
-/// expand, with `src`'s red channel as the reference), kept for the next render: a photo's pass and
-/// settings make the same map every time.
+/// expand, with `src`'s red channel as the reference), kept for the next render: a photo's pass, source
+/// and settings make the same map every time. Kept by the pass ([`pass_id`]) and the source's size and
+/// pixels ([`crate::auto_mask::photo_key`] without an identity: a decode and its denoised copy differ).
 pub fn cached_map(ir: &Arc<Plane>, src: &Rgb32f, fd: &lcc_develop::FilmDust) -> Option<Arc<Plane>> {
     static MAPS: Mutex<Vec<(u64, Arc<Plane>)>> = Mutex::new(Vec::new());
     let long = ir.width.max(ir.height) as f64;
     let expand = if fd.expand.is_finite() { (fd.expand.clamp(-8.0, 40.0) * long / EXPAND_EDGE).round() as i32 } else { 0 };
     let sensitivity = if fd.sensitivity.is_finite() { fd.sensitivity.clamp(0.0, 100.0) as f32 } else { 50.0 };
-    let key =
-        crate::hash_of((Arc::as_ptr(ir) as usize, ir.width, ir.height, ir.data.len(), sensitivity.to_bits(), expand, src.data.as_ptr() as usize));
+    let pixels = crate::auto_mask::photo_key(src, &crate::SourceInfo::default(), &lcc_develop::DevelopSettings::default(), "film dust map", ());
+    let key = crate::hash_of((pass_id(ir), sensitivity.to_bits(), expand, pixels));
     if let Some((_, m)) = MAPS.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(k, _)| *k == key) {
         return Some(m.clone());
     }
