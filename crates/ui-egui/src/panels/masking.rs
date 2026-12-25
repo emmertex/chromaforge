@@ -1290,8 +1290,12 @@ fn mask_rows(
                             if comp_sel { t.text } else { t.text_dim },
                             (r.right() - 74.0 - text_x).max(10.0),
                         );
+                        let elided = g.elided;
                         let at = pos2(text_x, r.center().y - g.size().y / 2.0);
                         ui.painter().galley(at, g, if comp_sel { t.text } else { t.text_dim });
+                        if elided {
+                            resp.clone().on_hover_text(&text);
+                        }
 
                         // Invert this component alone, lit while it is inverted
                         let inv_r = Rect::from_center_size(pos2(r.right() - 58.0, r.center().y), vec2(20.0, 20.0));

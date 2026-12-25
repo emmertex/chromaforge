@@ -286,6 +286,51 @@ the screen.
 A screen that covers the whole window (Import, Export, and Settings in a small one) lies under the bar as well, and
 starts its Back key beside the window buttons (`topbar::window_buttons_width`).
 
+## The worst case
+
+The smallest window the app allows is 900 × 560 points at a UI scale of 100 %: `window_place::MIN_SIZE`, which
+`apps/app/src/main.rs` hands to the system as the least inner size. Every dialog must fit there with Large text in its
+longest language. (At a larger UI scale the same window has fewer points; there only the place of a dialog is checked,
+by `a_tiny_screen_keeps_the_bottom_of_every_phone_sheet`.)
+
+`tests_worst_case.rs` opens each window that way, in both layouts and with the top bar as the title bar as on macOS, and
+each page of Settings. It does so twice: in the smallest window, and in one as narrow but 3000 points tall, which shows
+what the smallest one scrolls away (but for lists and the managers, which scroll at a height of their own). It fails when
+
+- the window is off the screen, or its content is wider than it is;
+- a text is cut off at the side or at the window's foot (scrolled out of a list is fine);
+- a text is shortened with no tooltip that shows it whole;
+- two texts lie over each other, a title runs under its Close key, or a text wraps into a column a letter or two wide;
+- a key in the footer is outside the window, or a window that should have one has none.
+
+It checks each window as it opens. It doesn't see what a click opens inside one (a menu, a folded group, another page of a
+device), a state its sample doesn't have, or the screens that aren't dialogs (Import, and the Classic layout's
+Export). Live View needs a camera, so it isn't opened.
+
+The longest language is measured, not assumed: each message a window shows is laid out in every language in the font it is
+drawn in, and the language with the widest sum is taken. (A text put together from parts counts the same in all.) Georgian is the longest for most windows, then German,
+Russian, French and Ukrainian; Portuguese is for two. The test prints its choice for each window (`LANG …`, with
+`--nocapture`). A second test opens the same windows in English at Medium in a usual app window, as a control: a
+problem there is one of the check's own, or a window that never fits.
+
+Both run with the crate's tests, in about 55 s on a 16-core Mac. A sum can miss the one long word that breaks a row, so
+a third, ignored test takes every language (about nine minutes); run it after a change to a window's rows or to the
+catalogs:
+
+```
+cargo test -p lcc-ui-egui --lib tests_worst_case -- --include-ignored
+```
+
+With `CHROMAFORGE_TEST_SHOTS=<folder>` set, each window in the smallest app window is saved there as
+`worst-<window>-<classic|compact>.png` (but not Opening and Upgrading your catalog, which only show progress).
+
+What makes a window fail, and what to do instead:
+
+- A row that can't wrap: use `horizontal_wrapped`, or put a long note on a line of its own.
+- A text field with a wide `desired_width`: egui caps it at the room there is, so the window never learns how wide it
+  should be. Ask for the width with `text_field::at_width`.
+- A shortened text: give it a tooltip with the whole text (`look::parts`, `text_field::whole_hint` and `whole_text` do).
+
 ## Adding a window
 
 Build it with `egui::Window::new(…)…held(kind, id, width).show(ctx, …)`, and list it in `windows.json` with what it holds

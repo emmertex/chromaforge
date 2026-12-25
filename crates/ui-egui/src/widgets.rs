@@ -1615,9 +1615,10 @@ fn text_button_sized(ui: &mut Ui, id: &str, label: &str, active: bool, width: Op
     register(ui.ctx(), format!("button:{id}"), r);
     if dense && let Some(s) = crate::look::dense(ui) {
         let is = crate::look::Is { selected: active, enabled: ui.is_enabled() };
-        crate::look::Draw::new(ui.painter(), s).key(r, crate::look::Mark::Text(label), crate::look::parts::state_of(&resp, is));
-        return resp;
+        let elided = crate::look::Draw::new(ui.painter(), s).key(r, crate::look::Mark::Text(label), crate::look::parts::state_of(&resp, is));
+        return if elided { resp.on_hover_text(label) } else { resp };
     }
+    let resp = if galley.size().x > r.width() { resp.on_hover_text(label) } else { resp };
     let fill = if active {
         t.pressed
     } else if resp.hovered() {
@@ -1800,7 +1801,8 @@ fn dense_segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option
             crate::widgets::announce_selected(&resp, label.to_string(), active == Some(i));
             register(ui.ctx(), format!("button:{id}-{key}"), joint.content);
             let is = crate::look::Is { selected: active == Some(i), enabled: ui.is_enabled() };
-            d.joint(joint, crate::look::Mark::Text(label), crate::look::parts::state_of(&resp, is));
+            let elided = d.joint(joint, crate::look::Mark::Text(label), crate::look::parts::state_of(&resp, is));
+            let resp = if elided { resp.on_hover_text(label) } else { resp };
             if resp.clicked() {
                 clicked = Some(i);
             }

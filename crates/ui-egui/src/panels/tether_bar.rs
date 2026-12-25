@@ -320,31 +320,41 @@ fn settings_window(app: &mut LccApp, ctx: &egui::Context) {
                         cams.field("cameras").as_array().into_iter().flatten().map(|c| (str_of(c, "id"), str_of(c, "name"))).collect();
                     let none = crate::i18n::tr("None (studio capture: watch a folder)").to_string();
                     let shown = list.iter().find(|(id, _)| *id == form.device).map(|(_, n)| n.clone()).unwrap_or_else(|| none.clone());
-                    let r = egui::ComboBox::from_id_salt("tether-device").selected_text(shown).width(260.0).truncate().show_ui(ui, |ui| {
+                    let r = egui::ComboBox::from_id_salt("tether-device").selected_text(shown.as_str()).width(260.0).truncate().show_ui(ui, |ui| {
                         ui.pick_value(&mut form.device, String::new(), none.clone());
                         for (id, name) in &list {
                             ui.pick_value(&mut form.device, id.clone(), name);
                         }
                     });
                     register(ui.ctx(), "tetherDevice", r.response.rect);
+                    // (the arrow at its end, and the space around it)
+                    crate::text_field::whole_text(ui, &r.response, &shown, 32.0);
                     ui.end_row();
                     if !form.device.is_empty() {
                         ui.label("");
                         ui.checkbox(&mut form.delete_from_card, crate::i18n::tr("Delete from card after download"));
                         ui.end_row();
                     }
-                    ui.label("");
-                    ui.checkbox(&mut form.same_as_previous, crate::i18n::tr("Develop settings: same as previous"));
+                    ui.label(crate::i18n::tr("Develop settings"));
+                    ui.checkbox(&mut form.same_as_previous, crate::i18n::tr("Same as previous"));
                     ui.end_row();
                     ui.label(crate::i18n::tr("Watched folder"));
-                    let r = ui.add(egui::TextEdit::singleline(&mut form.folder).desired_width(260.0).hint_text(crate::i18n::tr(
-                        if form.device.is_empty() { "Where the camera software saves shots" } else { "Optional: where downloads go" },
-                    )));
+                    let hint = crate::i18n::tr(if form.device.is_empty() {
+                        "Where the camera software saves shots"
+                    } else {
+                        "Optional: where downloads go"
+                    });
+                    let r = crate::text_field::at_width(ui, 260.0, |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut form.folder).desired_width(260.0).hint_text(hint))
+                    });
+                    if form.folder.is_empty() {
+                        crate::text_field::whole_hint(ui, &r, hint);
+                    }
                     register(ui.ctx(), "tetherFolder", r.rect);
                     crate::access::label(&r, "Watched folder");
                     ui.end_row();
                     ui.label(crate::i18n::tr("Session name"));
-                    let r = ui.add(egui::TextEdit::singleline(&mut form.session).desired_width(260.0));
+                    let r = crate::text_field::at_width(ui, 260.0, |ui| ui.add(egui::TextEdit::singleline(&mut form.session).desired_width(260.0)));
                     crate::access::label(&r, "Session name");
                     register(ui.ctx(), "tetherSession", r.rect);
                     ui.end_row();
@@ -352,18 +362,28 @@ fn settings_window(app: &mut LccApp, ctx: &egui::Context) {
                     ui.checkbox(&mut form.copy, crate::i18n::tr("Copy shots into Originals/<session>"));
                     ui.end_row();
                     ui.label(crate::i18n::tr("File naming"));
-                    let r =
-                        ui.add_enabled(form.copy, egui::TextEdit::singleline(&mut form.naming).desired_width(260.0).hint_text("{session}-{seq:4}"));
+                    let r = crate::text_field::at_width(ui, 260.0, |ui| {
+                        ui.add_enabled(form.copy, egui::TextEdit::singleline(&mut form.naming).desired_width(260.0).hint_text("{session}-{seq:4}"))
+                    });
                     crate::access::label(&r, "File naming");
                     ui.end_row();
                     ui.label(crate::i18n::tr("Collection"));
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut form.collection).desired_width(260.0).hint_text(crate::i18n::tr("Default: the session name")),
-                    );
+                    let r = crate::text_field::at_width(ui, 260.0, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.collection)
+                                .desired_width(260.0)
+                                .hint_text(crate::i18n::tr("Default: the session name")),
+                        )
+                    });
+                    if form.collection.is_empty() {
+                        crate::text_field::whole_hint(ui, &r, crate::i18n::tr("Default: the session name"));
+                    }
                     crate::access::label(&r, "Default: the session name");
                     ui.end_row();
                     ui.label(crate::i18n::tr("Keywords"));
-                    let r = ui.add(egui::TextEdit::singleline(&mut form.keywords).desired_width(260.0).hint_text("studio, client"));
+                    let r = crate::text_field::at_width(ui, 260.0, |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut form.keywords).desired_width(260.0).hint_text("studio, client"))
+                    });
                     crate::access::label(&r, "Keywords");
                     ui.end_row();
                     ui.label(crate::i18n::tr("Develop preset"));

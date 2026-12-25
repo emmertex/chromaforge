@@ -151,7 +151,7 @@ fn there_is_a_sample_of_every_dialog() {
 
 /// Not a window in this layout: a full screen (Export only outside the Compact layout), or part of the panel (Masks in
 /// the Compact layout).
-fn no_window(name: &str, dense: bool) -> bool {
+pub(crate) fn no_window(name: &str, dense: bool) -> bool {
     match name {
         "import" | "the Export sheet" => true,
         "export" => !dense,
@@ -160,7 +160,7 @@ fn no_window(name: &str, dense: bool) -> bool {
     }
 }
 
-fn app(size: [f32; 2], font: UiFontSize, dense: bool) -> Headless {
+pub(crate) fn app(size: [f32; 2], font: UiFontSize, dense: bool) -> Headless {
     let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() }), size, 1.0);
     h.app.ui.settings.ui_font_size = font;
     h.app.ui.settings.compact_layout = dense;
@@ -173,11 +173,11 @@ const NOT_OPENED: [(&str, &str); 1] = [("Live View", "needs a connected camera; 
 
 thread_local! {
     /// Holds up the task that Upgrading and Opening your catalog are about, until it is dropped.
-    static KEEP: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
+    pub(crate) static KEEP: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
 }
 
 /// The windows neither a `Dialog` nor in the survey of those that wait over the app.
-fn more_windows() -> Vec<(&'static str, fn(&mut Headless))> {
+pub(crate) fn more_windows() -> Vec<(&'static str, fn(&mut Headless))> {
     use crate::catalog_ui::CatalogDialog as C;
     use crate::panels::library_problem::LibraryProblem;
     fn masks(h: &mut Headless) {
@@ -561,7 +561,7 @@ fn drag(h: &mut Headless, from: egui::Pos2, to: egui::Pos2) {
 }
 
 /// A key at the foot of each window that has one: of a `Dialog` (the first three), then of the others.
-const FOOT_KEYS: [&str; 15] = [
+pub(crate) const FOOT_KEYS: [&str; 15] = [
     "button:dialogOk",
     "button:dialogCancel",
     "settings:back",
@@ -579,7 +579,7 @@ const FOOT_KEYS: [&str; 15] = [
     "tetherStart",
 ];
 /// The windows with no keys at their foot.
-const NO_FOOT: [&str; 2] = ["Review Comments", "Plug-in Manager"];
+pub(crate) const NO_FOOT: [&str; 2] = ["Review Comments", "Plug-in Manager"];
 
 /// What a window does when its corner is dragged in, as small as it goes, and out again.
 fn resize(h: &mut Headless, name: &str) -> Vec<String> {

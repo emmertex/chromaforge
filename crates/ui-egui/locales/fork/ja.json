@@ -1079,7 +1079,6 @@
   "Develop settings (DNG only)": "現像設定 (DNG のみ)",
   "Develop settings (DNG only): your edits, so the DNG opens edited elsewhere. They can include mask names, a generative-fill prompt, profile and lens names, and for a flat-field correction the reference shot's camera, serial number and file name.": "現像設定 (DNG のみ): 編集内容です。DNG をほかのアプリでも編集済みの状態で開けます。マスク名、生成塗りつぶしのプロンプト、プロファイル名とレンズ名、フラットフィールド補正では参照ショットのカメラ、シリアル番号、ファイル名が含まれることがあります。",
   "Develop settings only": "現像設定のみ",
-  "Develop settings: same as previous": "現像設定：前と同じ",
   "Develop without Import": "読み込まずに現像",
   "Device Sync…": "デバイス同期…",
   "Device storage": "デバイスのストレージ",

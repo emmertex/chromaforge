@@ -1097,7 +1097,6 @@
   "Develop settings (DNG only)": "Ustawienia wywoływania (tylko DNG)",
   "Develop settings (DNG only): your edits, so the DNG opens edited elsewhere. They can include mask names, a generative-fill prompt, profile and lens names, and for a flat-field correction the reference shot's camera, serial number and file name.": "Ustawienia wywoływania (tylko DNG): Twoje edycje, aby DNG otwierał się z nimi także w innych aplikacjach. Mogą zawierać nazwy masek, polecenie wypełnienia generatywnego, nazwy profili i obiektywów, a przy korekcji płaskiego pola aparat, numer seryjny i nazwę pliku zdjęcia referencyjnego.",
   "Develop settings only": "Tylko ustawienia wywoływania",
-  "Develop settings: same as previous": "Ustawienia wywoływania: jak poprzednio",
   "Develop without Import": "Rozwijaj bez importu",
   "Device Sync…": "Synchronizacja urządzeń…",
   "Device storage": "Pamięć urządzenia",

@@ -1109,6 +1109,9 @@ fn actions_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
                     ui.horizontal(|ui| {
                         let r = ui.add(egui::TextEdit::singleline(&mut st.record_name).hint_text(tr("Action name")).desired_width(180.0));
                         crate::access::label(&r, "Action name");
+                        if st.record_name.is_empty() {
+                            crate::text_field::whole_hint(ui, &r, tr("Action name"));
+                        }
                         if ui.button(tr("Record")).clicked() {
                             let r = app.run("actions.record", json!({"name": st.record_name.trim()}));
                             outcome(st, r, "Recording: edit a photo, then stop");

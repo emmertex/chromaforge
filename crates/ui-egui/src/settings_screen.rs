@@ -486,7 +486,15 @@ fn rail_ui(app: &mut LccApp, ui: &mut egui::Ui, rail: Rect, open: &str, wide: bo
             paint(p, Rect::from_center_size(icon_at, Vec2::splat(icon)), s.icon, c);
             if wide {
                 let x = r.left() + icon_x + icon / 2.0 + 10.0;
-                p.text(pos2(x, r.center().y), Align2::LEFT_CENTER, name, t.font(text), if on { t.text } else { t.text_label });
+                let ink = if on { t.text } else { t.text_label };
+                let mut job = egui::text::LayoutJob::simple_singleline(name.to_string(), t.font(text), ink);
+                job.wrap = egui::text::TextWrapping::truncate_at_width((r.right() - x - 6.0).max(0.0));
+                let galley = p.layout_job(job);
+                let whole = !galley.elided;
+                p.galley(pos2(x, r.center().y - galley.size().y / 2.0), galley, ink);
+                if !whole {
+                    resp.clone().on_hover_text(name);
+                }
             }
             if resp.clicked() {
                 picked = Some(s.key);

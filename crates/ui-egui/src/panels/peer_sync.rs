@@ -1106,7 +1106,8 @@ pub fn dialogs(app: &mut LccApp, ctx: &egui::Context) {
                             }
                         }
                     }
-                    ui.label(RichText::new(tr(why)).size(11.0).color(t.text_dim));
+                    // (a column of its own, in which the words wrap)
+                    ui.vertical(|ui| ui.label(RichText::new(tr(why)).size(11.0).color(t.text_dim)));
                 });
             }
             ui.add_space(4.0);

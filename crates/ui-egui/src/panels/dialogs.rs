@@ -1119,9 +1119,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                                     "confirmed" => has_confirmed_selection && confirmed_mode,
                                     _ => true,
                                 };
-                                let r = ui
-                                    .add_enabled_ui(enabled, |ui| ui.radio_value(scope, value.to_string(), crate::i18n::tr(label)))
-                                    .inner;
+                                // (added by itself, not in a scope: a scope doesn't start a new row)
+                                let r = ui.add_enabled(enabled, egui::RadioButton::new(scope == value, crate::i18n::tr(label)));
+                                if r.clicked() {
+                                    *scope = value.to_string();
+                                }
                                 crate::widgets::register(ui.ctx(), format!("faceMaintenance:scope:{value}"), r.rect);
                             }
                         });
@@ -2382,7 +2384,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         }
                     }
                 }
-                Dialog::Shortcuts => crate::panels::keymap::body(app, ui, &t),
+                Dialog::Shortcuts => crate::panels::keymap::body(app, ui, &t, crate::dialog_window::largest(ui.ctx()).x),
                 // Grid View Style (the fork's Library View Options), then the loupe's Info 1 / Info 2 lines
                 Dialog::ViewOptions if shell => {
                     // the new look: a card for each group, the rows at the card's left edge
@@ -2546,7 +2548,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                                     Err(e) => app.toast_error(ui.ctx(), e),
                                 }
                             }
-                            crate::widgets::named(ui.add(egui::TextEdit::singleline(preset_name).hint_text(crate::i18n::tr("Preset name")).desired_width(ui.available_width())), crate::i18n::tr("Preset name"));
+                            let hint = crate::i18n::tr("Preset name");
+                            let r = crate::widgets::named(ui.add(egui::TextEdit::singleline(preset_name).hint_text(hint).desired_width(ui.available_width())), hint);
+                            if preset_name.is_empty() {
+                                crate::text_field::whole_hint(ui, &r, hint);
+                            }
                         });
                     });
                 }
@@ -6022,7 +6028,7 @@ fn group_checklist_with(
     } else {
         tree(ui);
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let key = |ui: &mut egui::Ui, text: &str| -> egui::Response {
             match crate::look::dense(ui) {
                 Some(s) => crate::button::Button::new(text).min_width(2.0 * s.grid.number_w).min_height(s.grid.footer_key).show(ui),

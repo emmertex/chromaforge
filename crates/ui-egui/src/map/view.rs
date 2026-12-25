@@ -648,8 +648,21 @@ fn location_editor(app: &mut LccApp, ctx: &egui::Context, r: Rect) {
                 ui.colored_label(Tokens::get(ui.ctx()).caution, e);
             }
             ui.add_space(6.0);
+            let keys = [
+                crate::button::Button::new("Delete").danger().desired_size(ui).x,
+                crate::button::Button::new("Cancel").desired_size(ui).x,
+                crate::button::Button::new("Save").primary().desired_size(ui).x,
+            ];
+            let one_row = keys.iter().sum::<f32>() + 2.0 * ui.spacing().item_spacing.x <= ui.available_width();
+            let delete = |ui: &mut egui::Ui| {
+                ed.original.is_some() && crate::button::Button::new("Delete").danger().widget("button:mapLocationDelete").show(ui).clicked()
+            };
+            // (above the others where the three have no room side by side)
+            if !one_row && delete(ui) {
+                action = Some("delete");
+            }
             ui.horizontal(|ui| {
-                if ed.original.is_some() && crate::button::Button::new("Delete").danger().widget("button:mapLocationDelete").show(ui).clicked() {
+                if one_row && delete(ui) {
                     action = Some("delete");
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

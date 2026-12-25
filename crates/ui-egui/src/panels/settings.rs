@@ -579,6 +579,17 @@ pub(crate) fn memory_choices(current: u32, auto: usize, max: usize) -> Vec<(u32,
     opts
 }
 
+/// A hint beside the keys of a row that wraps: on a line of its own when the keys leave no room for it (it would wrap
+/// into the sliver left, a letter a line).
+fn hint_beside(ui: &mut egui::Ui, t: &Tokens, text: &str) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let wide = ui.painter().layout_no_wrap(crate::i18n::tr(text).to_string(), font, t.text).size().x;
+    if ui.layout().main_wrap() && wide > ui.available_size_before_wrap().x {
+        ui.end_row();
+    }
+    hint(ui, t, text);
+}
+
 pub(super) fn hint(ui: &mut egui::Ui, t: &Tokens, text: &str) {
     if let Some(look) = crate::look::dense(ui)
         && crate::dialog_frame::in_form(ui)
@@ -716,7 +727,8 @@ fn shortcuts_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             let _ = app.run("app.keymapExport", serde_json::json!({}));
         }
     });
-    super::keymap::body(app, ui, t);
+    let room = ui.available_width();
+    super::keymap::body(app, ui, t, room);
 }
 
 // ------------------------------------------------------------------------------------- General
@@ -787,7 +799,7 @@ fn general_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 let _ = app.run("app.newLibrary", json!({}));
             }
             if !can {
-                hint(ui, t, crate::i18n::tr("not available here"));
+                hint_beside(ui, t, "not available here");
             }
         });
         // where libraries are folders to choose from (not in the browser, which keeps one)
@@ -1347,7 +1359,11 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             Some(c) => profile_options(&camera).iter().find(|(o, _)| o == c).map(|(_, n)| n.clone()).unwrap_or_else(|| c.clone()),
         };
         let mut pick: Option<Option<String>> = None;
-        let r = crate::widgets::combo_box(&id).width(combo_w(ui, 240.0)).selected_text(shown).show_ui(ui, |ui| {
+        // (as wide as the name, up to the room there is: a profile may be named at any length)
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let whole = ui.painter().layout_no_wrap(shown.clone(), font, t.text).size().x + 34.0;
+        let w = combo_w(ui, whole.max(240.0).min(ui.available_width().max(60.0)));
+        let r = crate::widgets::combo_box(&id).width(w).truncate().selected_text(&shown).show_ui(ui, |ui| {
             if ui.pick_label(current.is_none(), &none_label).clicked() {
                 pick = Some(None);
             }
@@ -1358,6 +1374,7 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
         register(ui.ctx(), format!("combo:{id}"), r.response.rect);
+        crate::text_field::whole_text(ui, &r.response, &shown, 32.0);
         pick
     };
     row(ui, t, crate::i18n::tr("All cameras"), |ui| {
@@ -1401,6 +1418,9 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 let mut text: String = ui.data(|m| m.get_temp(id)).unwrap_or(value.clone());
                 let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text(crate::i18n::tr(hint_text)).desired_width(combo_w(ui, 240.0)));
                 register(ui.ctx(), format!("field:settings.{key}"), r.rect);
+                if text.is_empty() {
+                    crate::text_field::whole_hint(ui, &r, crate::i18n::tr(hint_text));
+                }
                 if r.lost_focus() && text.trim() != value {
                     let _ = app.run("library.preferences", json!({"import": {key: text.trim()}}));
                 }
@@ -2215,7 +2235,7 @@ if r.clicked() {
 app.ui.settings.display_profile.clear();
 }
 if !can {
-hint(ui, t, crate::i18n::tr("not available here"));
+hint_beside(ui, t, "not available here");
 }
 });
 if let Some(e) = &app.display_error {

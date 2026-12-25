@@ -1078,7 +1078,6 @@
   "Develop settings (DNG only)": "顯像設定（僅 DNG）",
   "Develop settings (DNG only): your edits, so the DNG opens edited elsewhere. They can include mask names, a generative-fill prompt, profile and lens names, and for a flat-field correction the reference shot's camera, serial number and file name.": "顯像設定（僅 DNG）：您的編輯，讓 DNG 在其他地方也以編輯後的狀態開啟。其中可能包含遮色片名稱、生成式填色提示、描述檔與鏡頭名稱，以及平場校正時參考照片的相機、序號與檔名。",
   "Develop settings only": "僅編輯設定",
-  "Develop settings: same as previous": "編輯相片設定：與上一張相同",
   "Develop without Import": "不匯入直接修改",
   "Device Sync…": "裝置同步…",
   "Device storage": "裝置儲存空間",

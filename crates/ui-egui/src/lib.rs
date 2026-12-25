@@ -5558,6 +5558,8 @@ mod tests_phone_notice;
 #[cfg(test)]
 mod tests_pill_slider;
 #[cfg(test)]
+mod tests_worst_case;
+#[cfg(test)]
 mod window_list;
 
 /// Frames the window draws before the GPU device is made in the background ([`gpu_warm_up_due`]).

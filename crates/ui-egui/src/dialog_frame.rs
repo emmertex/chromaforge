@@ -155,14 +155,10 @@ impl ModalLayout {
 
     pub fn footer<R>(&mut self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         let start = self.body_bottom.unwrap_or_else(|| ui.cursor().top());
-        let out = if self.fills {
-            // (a body that is wider than the window doesn't push the keys out of it)
-            let width = self.width.min(ui.available_width());
-            let room = Rect::from_min_size(ui.cursor().min, vec2(width, ui.available_height()));
-            ui.scope_builder(egui::UiBuilder::new().max_rect(room), add).inner
-        } else {
-            add(ui)
-        };
+        // (a body that is wider than the window doesn't push the keys out of it)
+        let width = self.width.min(ui.available_width());
+        let room = Rect::from_min_size(ui.cursor().min, vec2(width, ui.available_height()));
+        let out = ui.scope_builder(egui::UiBuilder::new().max_rect(room), add).inner;
         let end = ui.min_rect().bottom();
         let (id, content) = (self.id, end - self.top);
         remember(ui.ctx(), id.with("dialog-footer"), (end - start).max(0.0));
@@ -363,7 +359,15 @@ pub fn form_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> 
         ui.allocate_ui_with_layout(vec2(w, row_h(ui)), Layout::right_to_left(Align::Center), |ui| {
             ui.set_min_width(w);
             if !label.is_empty() {
-                ui.add(egui::Label::new(RichText::new(crate::i18n::tr(label)).color(t.text_label)).truncate());
+                let name = crate::i18n::tr(label);
+                let r = ui.add(egui::Label::new(RichText::new(name).color(t.text_label)).truncate());
+                // (egui shows the whole of a shortened name, but not in a row that is greyed out)
+                if !ui.is_enabled() && r.contains_pointer() {
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    if ui.painter().layout_no_wrap(name.to_string(), font, t.text).size().x > w {
+                        r.on_disabled_hover_text(name);
+                    }
+                }
             }
         });
         ui.add_space((LABEL_GAP - gap).max(0.0));
@@ -592,12 +596,17 @@ pub fn card_header(ui: &mut Ui, title: &str, close: Option<&str>) -> bool {
     }
     let t = Tokens::get(ui.ctx());
     let mut closed = false;
-    ui.horizontal(|ui| {
-        title_label(ui, RichText::new(title).font(t.semibold(16.5)).color(t.text));
-        if let Some(id) = close {
+    let text = RichText::new(title).font(t.semibold(16.5)).color(t.text);
+    ui.horizontal(|ui| match close {
+        None => title_label(ui, text),
+        Some(id) => {
+            let row = ui.available_width();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let b = crate::button::Button::icon_only(crate::icons::Icon::Close, "Close").kind(crate::button::Kind::Ghost).widget(id);
                 closed = b.show(ui).clicked();
+                // (the title in the room the key leaves: a long one wraps, and doesn't run under the key)
+                let room = vec2(ui.available_width().min(row), ui.available_height());
+                ui.allocate_ui_with_layout(room, Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| title_label(ui, text));
             });
         }
     });
@@ -692,6 +701,9 @@ pub fn fold_group(ui: &mut Ui, widget: &str, title: &str, summary: &str, open: &
         let mut job = egui::text::LayoutJob::simple_singleline(summary.to_string(), egui::FontId::proportional(11.5), t.text_dim);
         job.wrap = egui::text::TextWrapping::truncate_at_width(room);
         let g = p.layout_job(job);
+        if g.elided {
+            resp.on_hover_text(summary);
+        }
         p.galley(egui::pos2(bar.right() - 10.0 - g.size().x, bar.center().y - g.size().y / 2.0), g, t.text_dim);
     }
     if *open {

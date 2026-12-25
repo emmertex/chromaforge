@@ -3400,6 +3400,8 @@ fn assisted_culling_asks_about_the_eyes() {
 /// (the answer's `eyesUnavailable`, reported when the background scan completes).
 #[test]
 fn assisted_culling_says_when_the_eyes_were_not_scored() {
+    // (another test's photo on screen would pause the reading of these)
+    lcc_engine::sched::dont_wait_for_other_screens();
     let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
     exec(&mut h, "dialog.cull", json!({}));
     click(&mut h, "button:dialogOk");

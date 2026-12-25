@@ -1077,7 +1077,6 @@
   "Develop settings (DNG only)": "Ajustes de revelado (solo DNG)",
   "Develop settings (DNG only): your edits, so the DNG opens edited elsewhere. They can include mask names, a generative-fill prompt, profile and lens names, and for a flat-field correction the reference shot's camera, serial number and file name.": "Ajustes de revelado (solo DNG): tus ediciones, para que el DNG se abra editado en otras aplicaciones. Pueden incluir nombres de máscaras, una instrucción de relleno generativo, nombres de perfiles y objetivos y, para una corrección de campo plano, la cámara, el número de serie y el nombre de archivo de la toma de referencia.",
   "Develop settings only": "Solo ajustes de revelado",
-  "Develop settings: same as previous": "Ajustes de revelado: igual que la anterior",
   "Develop without Import": "Revelar sin importar",
   "Device Sync…": "Sincronización entre dispositivos…",
   "Device storage": "Almacenamiento del dispositivo",

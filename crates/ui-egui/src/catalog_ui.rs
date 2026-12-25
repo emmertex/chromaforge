@@ -592,13 +592,13 @@ fn welcome_ui(
     ui.label(egui::RichText::new(crate::i18n::tr("Create a new catalog")).strong());
     ui.horizontal(|ui| {
         ui.add_sized([80.0, 20.0], egui::Label::new(crate::i18n::tr("Name")));
-        crate::text_field::TextField::singleline("field:welcomeName", name).width(field_width(ui, 360.0, 0.0)).show(ui);
+        let width = field_width(ui, 360.0, 0.0);
+        crate::text_field::at_width(ui, width, |ui| crate::text_field::TextField::singleline("field:welcomeName", name).width(width).show(ui));
     });
     ui.horizontal(|ui| {
         ui.add_sized([80.0, 20.0], egui::Label::new(crate::i18n::tr("Location")));
-        crate::text_field::TextField::singleline("field:welcomeParent", parent)
-            .width(field_width(ui, 280.0, crate::dialog_frame::key_width(ui, "Choose…")))
-            .show(ui);
+        let width = field_width(ui, 280.0, crate::dialog_frame::key_width(ui, "Choose…"));
+        crate::text_field::at_width(ui, width, |ui| crate::text_field::TextField::singleline("field:welcomeParent", parent).width(width).show(ui));
         let r = ui.add_enabled(app.services.pick_folder.is_some(), egui::Button::new(crate::i18n::tr("Choose…")));
         crate::widgets::register(ui.ctx(), "button:welcomeParent", r.rect);
         if r.clicked() {
@@ -678,10 +678,15 @@ fn field_width(ui: &egui::Ui, usual: f32, beside: f32) -> f32 {
     if crate::dialog_frame::fills(ui.ctx(), egui::Id::new("catalog-dialog")) { room.max(60.0) } else { usual }
 }
 
+fn field(ui: &mut egui::Ui, value: &mut String, width: f32) -> egui::Response {
+    crate::text_field::at_width(ui, width, |ui| ui.add(egui::TextEdit::singleline(value).desired_width(width)))
+}
+
 fn text_row(ui: &mut egui::Ui, label: &str, value: &mut String, widget: &str) {
     ui.horizontal(|ui| {
         ui.add_sized([80.0, 20.0], egui::Label::new(crate::i18n::tr(label)));
-        let r = ui.add(egui::TextEdit::singleline(value).desired_width(field_width(ui, 300.0, 0.0)));
+        let width = field_width(ui, 300.0, 0.0);
+        let r = field(ui, value, width);
         crate::widgets::register(ui.ctx(), widget, r.rect);
     });
 }
@@ -689,7 +694,8 @@ fn text_row(ui: &mut egui::Ui, label: &str, value: &mut String, widget: &str) {
 fn folder_row(app: &mut LccApp, ui: &mut egui::Ui, label: &str, value: &mut String, widget: &str, button: &str) {
     ui.horizontal(|ui| {
         ui.add_sized([80.0, 20.0], egui::Label::new(crate::i18n::tr(label)));
-        let r = ui.add(egui::TextEdit::singleline(value).desired_width(field_width(ui, 230.0, crate::dialog_frame::key_width(ui, "Choose…"))));
+        let width = field_width(ui, 230.0, crate::dialog_frame::key_width(ui, "Choose…"));
+        let r = field(ui, value, width);
         crate::widgets::register(ui.ctx(), widget, r.rect);
         let r = ui.button(crate::i18n::tr("Choose…"));
         crate::widgets::register(ui.ctx(), button, r.rect);
@@ -817,7 +823,7 @@ fn settings_ui(app: &mut LccApp, ui: &mut egui::Ui, s: &mut Value, action: &mut 
         let when = when.get(..19).unwrap_or(&when).replace('T', " ");
         ui.label(egui::RichText::new(format!("{} {}", crate::i18n::tr("Last backup:"), when)).weak());
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let restore = (!s["lastRestore"].is_null()).then_some(("catalog.restoreUndo", "Undo Last Restore"));
         for (cmd, label) in [("catalog.backup", "Back Up Now"), ("catalog.checkIntegrity", "Test Integrity"), ("catalog.optimize", "Optimise")]
             .into_iter()

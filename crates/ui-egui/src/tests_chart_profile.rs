@@ -26,6 +26,8 @@ fn write(dir: &std::path::Path, name: &str, light: &str) -> String {
 
 #[test]
 fn the_dialog_reads_the_chart_photo_and_suggests_a_name() {
+    // (another test's photo on screen would pause the reading of these)
+    lcc_engine::sched::dont_wait_for_other_screens();
     let dir = lcc_testkit::TempDir::new("lcc-ui-chart");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

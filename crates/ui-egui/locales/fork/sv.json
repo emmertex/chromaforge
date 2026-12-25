@@ -1095,7 +1095,6 @@
   "Develop settings (DNG only)": "Framkallningsinställningar (endast DNG)",
   "Develop settings (DNG only): your edits, so the DNG opens edited elsewhere. They can include mask names, a generative-fill prompt, profile and lens names, and for a flat-field correction the reference shot's camera, serial number and file name.": "Framkallningsinställningar (endast DNG): dina redigeringar, så att DNG-filen öppnas redigerad även på andra ställen. De kan innehålla masknamn, en prompt för generativ fyllning, profil- och linsnamn och, för en plattfältskorrigering, referensbildens kamera, serienummer och filnamn.",
   "Develop settings only": "Endast framkallningsinställningar",
-  "Develop settings: same as previous": "Framkallningsinställningar: samma som föregående",
   "Develop without Import": "Utveckla utan import",
   "Device Sync…": "Enhetssynkning…",
   "Device storage": "Enhetens lagring",
