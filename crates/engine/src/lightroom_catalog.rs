@@ -2082,9 +2082,12 @@ pub(crate) fn mapped_settings_from(
     stored_aspect: f64,
 ) -> Result<(Value, Vec<String>), String> {
     let mut root = crate::preset_import::parse_lua(text)?;
+    // (before the "not set" values are taken out: a setting stated that way isn't one the table leaves out)
+    let stated = stated_settings(&root);
     let deferred = strip_lua_sentinels(&mut root);
     // A catalog's develop settings carry no `HasCrop`: `crs::to_partial` takes any crop field as a crop.
     let (mut props, values) = crate::preset_import::lua_settings_props(&root)?;
+    fill_left_out_zeros(&mut props, &stated);
     if let Some((temperature, tint)) = as_shot {
         props.entry("crs:AsShotTemperature".into()).or_insert_with(|| vec![temperature.to_string()]);
         props.entry("crs:AsShotTint".into()).or_insert_with(|| vec![tint.to_string()]);
@@ -2209,6 +2212,94 @@ pub(crate) fn catalog_crop(partial: &mut Value, orientation: Orientation, stored
     let r = Rect::from_points(corner(x0, y0), corner(x1, y1));
     geometry.insert("rect".into(), json!({"x0": r.x0 / ow, "y0": r.y0 / oh, "x1": r.x1 / ow, "y1": r.y1 / oh}));
     geometry.insert("angle".into(), json!(angle));
+}
+
+/// The sliders Lightroom leaves out of a catalog's settings table when they are zero (some of them only some of the
+/// time), under every process version. Not the tone sliders (Exposure through Blacks), nor the others it writes even
+/// at zero: one of those left out says nothing (an Auto Tone not computed yet).
+const LEFT_OUT_AT_ZERO: &[&str] = &[
+    "Texture",
+    "Dehaze",
+    "Vibrance",
+    "Saturation",
+    "HueAdjustmentRed",
+    "HueAdjustmentOrange",
+    "HueAdjustmentYellow",
+    "HueAdjustmentGreen",
+    "HueAdjustmentAqua",
+    "HueAdjustmentBlue",
+    "HueAdjustmentPurple",
+    "HueAdjustmentMagenta",
+    "SaturationAdjustmentRed",
+    "SaturationAdjustmentOrange",
+    "SaturationAdjustmentYellow",
+    "SaturationAdjustmentGreen",
+    "SaturationAdjustmentAqua",
+    "SaturationAdjustmentBlue",
+    "SaturationAdjustmentPurple",
+    "SaturationAdjustmentMagenta",
+    "LuminanceAdjustmentRed",
+    "LuminanceAdjustmentOrange",
+    "LuminanceAdjustmentYellow",
+    "LuminanceAdjustmentGreen",
+    "LuminanceAdjustmentAqua",
+    "LuminanceAdjustmentBlue",
+    "LuminanceAdjustmentPurple",
+    "LuminanceAdjustmentMagenta",
+    "ParametricShadows",
+    "ParametricDarks",
+    "ParametricLights",
+    "ParametricHighlights",
+    "LuminanceSmoothing",
+    "SplitToningShadowSaturation",
+    "SplitToningHighlightSaturation",
+    "SplitToningBalance",
+    "ColorGradeMidtoneSat",
+    "ColorGradeGlobalSat",
+    "ColorGradeShadowLum",
+    "ColorGradeMidtoneLum",
+    "ColorGradeHighlightLum",
+    "ColorGradeGlobalLum",
+    "PostCropVignetteAmount",
+    "GrainAmount",
+    "VignetteAmount",
+    "PerspectiveAspect",
+    "PerspectiveX",
+    "PerspectiveY",
+    "ShadowTint",
+    "RedHue",
+    "RedSaturation",
+    "GreenHue",
+    "GreenSaturation",
+    "BlueHue",
+    "BlueSaturation",
+];
+
+/// The same, for the names only process version 2012 and later has, and only an older one.
+const LEFT_OUT_AT_ZERO_2012: &[&str] = &["Clarity2012"];
+const LEFT_OUT_AT_ZERO_OLD: &[&str] = &["Clarity", "FillLight", "HighlightRecovery"];
+
+/// The names a develop-settings table states, whatever their values.
+fn stated_settings(table: &crate::preset_import::Lua) -> HashSet<String> {
+    match table {
+        crate::preset_import::Lua::Table(_, fields) => fields.iter().map(|(name, _)| name.clone()).collect(),
+        _ => HashSet::new(),
+    }
+}
+
+/// A slider Lightroom leaves out of a catalog's settings table because it is zero is that zero: not what a virtual
+/// copy's master has, nor what the cached XMP packet under the table says. A catalog's tables are whole (unlike a
+/// preset, which leaves a setting out to keep the photo's), so this is for them alone.
+fn fill_left_out_zeros(props: &mut crate::crs::Props, stated: &HashSet<String>) {
+    // The test `crs::to_partial` reads an older process version's sliders by: a 2012 slider added to such a table
+    // would stop them being read.
+    let new_process = props.keys().any(|name| name.ends_with("2012"));
+    let by_process = if new_process { LEFT_OUT_AT_ZERO_2012 } else { LEFT_OUT_AT_ZERO_OLD };
+    for name in LEFT_OUT_AT_ZERO.iter().chain(by_process) {
+        if !stated.contains(*name) {
+            props.entry(format!("crs:{name}")).or_insert_with(|| vec!["0".to_string()]);
+        }
+    }
 }
 
 fn strip_lua_sentinels(value: &mut crate::preset_import::Lua) -> usize {
@@ -4460,7 +4551,7 @@ pub(crate) mod tests {
         let mut data = sample();
         data.photos.truncate(1);
         data.photos[0].image.remove("masterImage");
-        data.photos[0].xmp = lcc_meta::write_xmp(&lcc_meta::Metadata::default(), Some(r#"{"light": "bright", "effects": {"clarity": 40}}"#));
+        data.photos[0].xmp = lcc_meta::write_xmp(&lcc_meta::Metadata::default(), Some(r#"{"light": "bright", "detail": {"sharpen_amount": 80}}"#));
         let image = format!("image {}", data.photos[0].source_id);
         let mut s = crate::Session::new();
         let r = apply(&mut s, data, false).unwrap();
@@ -4472,7 +4563,7 @@ pub(crate) mod tests {
             r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("saved develop settings")).collect();
         assert_eq!(lines.len(), 1, "{lines:?}");
         let p = s.catalog.photos().next().unwrap();
-        assert_eq!((typed[0]["photo"].as_u64(), p.develop.effects.clarity), (Some(p.id.0), 40.0));
+        assert_eq!((typed[0]["photo"].as_u64(), p.develop.detail.sharpen_amount), (Some(p.id.0), 80.0));
     }
 
     #[test]
@@ -4523,6 +4614,23 @@ pub(crate) mod tests {
         let comp = p.develop.masks.first().and_then(|m| m.components.first()).expect("the radial came in");
         let lcc_develop::MaskShape::Radial { center, .. } = &comp.shape else { panic!("not radial: {:?}", comp.shape) };
         assert!(near(*center, 0.3, 0.8), "{center:?}");
+    }
+
+    #[test]
+    fn only_the_sliders_lightroom_leaves_out_at_zero_are_filled_in() {
+        let map = |t: &str| mapped_settings(t, crate::crs::Target::RawAbsolute, 1.0, Orientation::Normal, 1.5).unwrap();
+        let (v, unknown) = map(r#"s = { ProcessVersion = "11.0", Exposure2012 = 0 }"#);
+        // every name filled in is one the mapping reads: none is reported as having no counterpart
+        assert_eq!(unknown, Vec::<String>::new());
+        assert_eq!((&v["effects"]["clarity"], &v["effects"]["texture"], &v["grain"]["amount"]), (&json!(0.0), &json!(0.0), &json!(0.0)));
+        // not a tone slider (Lightroom writes those at zero too), nor white balance
+        assert_eq!((v["light"].get("contrast"), v.get("wb")), (None, None), "{v}");
+        // what a table states stays, and its "not set" is not a zero
+        assert_eq!(map("s = { Exposure2012 = 0, Clarity2012 = 30 }").0["effects"]["clarity"], 30.0);
+        assert_eq!(map("s = { Exposure2012 = 0, Clarity2012 = -999999 }").0["effects"].get("clarity"), None);
+        // an older process version's own sliders are still read
+        let (old, _) = map(r#"s = { ProcessVersion = "5.7", Exposure = 0.5, Contrast = 40 }"#);
+        assert_eq!((&old["light"]["exposure"], &old["light"]["contrast"], &old["effects"]["clarity"]), (&json!(0.5), &json!(15.0), &json!(0.0)));
     }
 
     #[test]

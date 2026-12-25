@@ -182,3 +182,37 @@ fn a_setting_with_no_counterpart_that_only_history_or_a_snapshot_has_is_counted_
     counted.sort();
     assert_eq!(counted, [("Everywhere".to_string(), 1), ("OnlyInASnapshot".to_string(), 1), ("OnlyInHistory".to_string(), 1)]);
 }
+
+/// Lightroom leaves a slider that is at zero out of a settings table: a virtual copy does not take its master's value for it,
+/// and a photo's settings, History steps and snapshots do not take the cached packet's.
+#[test]
+fn a_slider_that_a_settings_table_leaves_out_is_zero() {
+    let stale = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Dehaze="+15" crs:Vibrance="+40"/></rdf:RDF></x:xmpmeta>"#;
+    let text = |sliders: &str| format!("s = {{ ProcessVersion = \"15.4\", {sliders} }}");
+    let state = |id: i64| row(json!({"id_local": id, "name": "Step", "dateCreated": id as f64, "text": text("Exposure2012 = 0.5")}));
+    let mut master = plain(1, 0, 3);
+    master.settings = text("Exposure2012 = 1.25, Clarity2012 = 30, Texture = 20");
+    let mut copy = plain(2, 1, 3);
+    copy.settings = text("Exposure2012 = -0.5");
+    for p in [&mut master, &mut copy] {
+        p.xmp = stale.into();
+        p.history = vec![state(10)];
+        p.snapshots = vec![state(20)];
+    }
+    let data = catalog_of(vec![master, copy]);
+    let (_dir, mut s) = on_disk("left-out-sliders");
+    let mut t = twin(&s);
+    import(&mut s, &data, false);
+    in_one_step(&mut t, &data, false, &mut ImportIndex::default());
+    let sliders = |d: &lcc_develop::DevelopSettings| [d.effects.clarity, d.effects.texture, d.effects.dehaze, d.color.vibrance];
+    for library in [&s, &t] {
+        let photos: Vec<_> = at_path(library, "/lr/0001.jpg").iter().map(|id| library.catalog.photo(*id).unwrap().clone()).collect();
+        assert_eq!(photos.len(), 2);
+        for p in &photos {
+            let own = if p.copy_of.is_some() { [0.0; 4] } else { [30.0, 20.0, 0.0, 0.0] };
+            assert_eq!(sliders(&p.develop), own, "{:?}: current", p.copy_name);
+            assert_eq!(sliders(&p.history[0].settings), [0.0; 4], "{:?}: step", p.copy_name);
+            assert_eq!(sliders(&p.versions[0].settings), [0.0; 4], "{:?}: snapshot", p.copy_name);
+        }
+    }
+}
