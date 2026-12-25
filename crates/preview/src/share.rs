@@ -157,6 +157,8 @@ pub(crate) fn link_over(src: &Path, dst: &Path) -> bool {
 /// Bring the file's date to now, as a write would have.
 pub(crate) fn touch(path: &Path) {
     if let Ok(f) = std::fs::File::options().write(true).open(path) {
-        let _ = f.set_modified(SystemTime::now());
+        #[allow(clippy::disallowed_methods)] // after a successful std::fs call: never reached in the browser
+        let now = SystemTime::now();
+        let _ = f.set_modified(now);
     }
 }
