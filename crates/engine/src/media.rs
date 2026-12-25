@@ -1752,6 +1752,8 @@ impl MediaCache {
             fill: lcc_pipeline::spots::fill_model_stamp(&settings.spots),
             // (a linear DNG whose render an update of the app changed)
             linear_dng: crate::linear_dng::cache_term(p),
+            // (a camera profile over Calibrated camera colour)
+            profile_tone: profile_tone_term(p, settings),
             models_identity: if masks { models_identity() } else { 0 },
             model_generation: if masks { lcc_pipeline::auto_mask::model_generation().wrapping_add(1) } else { 0 },
             // (what stood in, and the file as it was, are put in below: [`KeyTerms::backed_by`])
@@ -3539,6 +3541,10 @@ key_terms! {
     /// apart from the others by being one of too many to name): a discard looks under the one the photo's last render
     /// reported ([`MediaCache::discard_terms`]).
     Stable stand_in_file = 0x0A, at_thumb Zero, earlier never, up_to 0;
+    /// Stable: 1 for a photo with both a camera profile and Calibrated camera colour ([`profile_tone_term`]), whose
+    /// contrast no longer follows that option: its pictures kept before are not found. 0 for any other photo. The
+    /// earlier state is not listed: the cache's size limit takes those pictures.
+    Stable profile_tone = 0x0B, at_thumb Keep, earlier never, up_to 0;
     /// Per process: the auto-mask model generation plus one (so a fresh process is not 0), for such a photo.
     PerProcess model_generation = 0x05, at_thumb Keep, earlier never, up_to 0;
     /// Per process: the last arrival of the photo's file from another device ([`MediaCache::arrival`]): 0 for none, and
@@ -3601,6 +3607,13 @@ pub(crate) fn models_identity_alone(slot: lcc_pipeline::auto_mask::ModelSlot) ->
         *one = lcc_pipeline::auto_mask::model_identity(slot);
     }
     models_identity_of(only)
+}
+
+/// 1 when photo `p` with `settings` has both a camera profile and Calibrated camera colour, else 0
+/// ([`KeyTerms::profile_tone`]).
+pub(crate) fn profile_tone_term(p: &Photo, settings: &DevelopSettings) -> u64 {
+    let calibrated = settings.profile.camera_colour == lcc_develop::CameraColour::Colorimetric;
+    u64::from(calibrated && crate::camera_profiles::photo_profile_with(p, settings).is_some())
 }
 
 impl KeyTerms {

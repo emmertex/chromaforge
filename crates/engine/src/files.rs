@@ -2018,7 +2018,8 @@ fn load_bytes_now(
                             &bytes,
                             lens_geometry.as_ref(),
                             embedded,
-                            options.colour,
+                            // (Calibrated camera colour is a choice for a photo without a camera profile)
+                            lcc_develop::CameraColour::Auto,
                             &mut trace,
                         )
                     });
@@ -2110,7 +2111,9 @@ fn load_bytes_now(
             let mut trace = crate::camera_preview::StartTrace::default();
             // (the photo's process's fit, as the starting colour beside it: `with_fit_gen` is per thread)
             let tone = crate::camera_preview::with_fit_gen(crate::camera_preview::FitGen::of_process(options.process), || {
-                crate::camera_preview::tone_without_profile(copy, own, &bytes, lens_geometry.as_ref(), lens.as_ref(), options.colour, &mut trace)
+                // (Auto, as in the fit before the starting colour)
+                let auto = lcc_develop::CameraColour::Auto;
+                crate::camera_preview::tone_without_profile(copy, own, &bytes, lens_geometry.as_ref(), lens.as_ref(), auto, &mut trace)
             });
             if lcc_pipeline::profiling() {
                 eprintln!("[profile] kept photo tone fitted beside the development in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);

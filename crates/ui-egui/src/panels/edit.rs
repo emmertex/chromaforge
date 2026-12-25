@@ -1390,6 +1390,8 @@ fn header_notices(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
         });
     }
     let camera = app.session.catalog.photo(id).filter(|p| p.develops_raw()).map(|p| p.meta.camera.clone()).unwrap_or_default();
+    // the colour comes from the camera profile while the photo has one, so there is nothing to choose
+    let profiled = app.session.catalog.photo(id).is_some_and(|p| lcc_engine::camera_profiles::photo_profile(p).is_some());
     let seen_key = egui::Id::new("profile.colorimetricCameras");
     if facts.colorimetric && !camera.is_empty() {
         ui.ctx().data_mut(|data| data.get_temp_mut_or_default::<std::collections::BTreeSet<String>>(seen_key).insert(camera.clone()));
@@ -1398,7 +1400,7 @@ fn header_notices(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
         && !facts.known
         && !camera.is_empty()
         && ui.ctx().data(|data| data.get_temp::<std::collections::BTreeSet<String>>(seen_key).is_some_and(|s| s.contains(&camera)));
-    if facts.colorimetric || pending {
+    if !profiled && (facts.colorimetric || pending) {
         egui::Frame::NONE.inner_margin(m(ui, egui::Margin { left: 12, right: 16, top: 0, bottom: 10 }, 0, 3)).show(ui, |ui| {
             let mut on = d.profile.camera_colour == lcc_develop::CameraColour::Colorimetric;
             if pending {
