@@ -477,3 +477,80 @@ fn a_stack_the_import_made_goes_whole_also_when_it_holds_photos_that_were_there_
     assert_eq!(i.s.catalog.stacks().count(), 0);
     assert_eq!(dump(&i.s.catalog), i.was);
 }
+
+// ---- one photo that two records of the source are about
+
+/// Two masters of the source with one path, and one photo in the library with that path: each master's update is a chunk.
+fn one_photo_twice() -> (Src, Before) {
+    let mut src = Src::masters(2, 0);
+    src.masters[1].path = src.masters[0].path.clone();
+    (src, Before { masters: [(10, Was::Different)].into(), existing_album: None })
+}
+
+/// An import of [`one_photo_twice`] with both updates in the library, stopped in between (`between` is what happens there) and
+/// continued by a run of its own; stopped again before it completes.
+fn updated_twice(tag: &str, between: impl FnOnce(&mut Session, PhotoId)) -> (lcc_testkit::TempDir, Session, ImportId, Dump, PhotoId) {
+    let (src, before) = one_photo_twice();
+    let (dir, mut s) = library(tag, &src, &before);
+    let was = dump(&s.catalog);
+    let photo = master(&s, &src, 10);
+    let mut run = s.begin_import(begin_source(true), RunOptions::default()).unwrap();
+    let id = run.import();
+    let one_chunk = |s: &mut Session, run: &mut Run| {
+        run.set_chunk_rows(1);
+        let mut synth = Synth::new(src.clone());
+        while !matches!(run.step(s, TurnHost::Frame, &mut synth), Step::Progress(Progress::Chunk { units: 1, .. })) {}
+        run.cancel();
+        assert_eq!(finish(s, run, &mut synth).end, End::Cancelled);
+    };
+    one_chunk(&mut s, &mut run);
+    drop(run);
+    assert_eq!(s.catalog.photo(photo).unwrap().meta.title, "Title 1");
+    between(&mut s, photo);
+    let mut run = s.continue_import(id, continue_source(true), RunOptions::default()).unwrap();
+    one_chunk(&mut s, &mut run);
+    drop(run);
+    assert_eq!(s.catalog.photo(photo).unwrap().meta.title, "Title 2");
+    (dir, s, id, was, photo)
+}
+
+#[test]
+fn a_continue_keeps_the_first_before_image_only() {
+    let (_dir, mut s, id, was, _) = updated_twice("one-before", |_, _| {});
+    let images: u64 = s.catalog.import(id).unwrap().before.values().map(|b| b.photo_count()).sum();
+    assert_eq!(images, 1, "the record between the two updates is not one to go back to");
+    let ended = start_over(&mut s, id, 10);
+    assert_eq!((ended.end, ended.counts.photos_restored), (End::Complete, 1));
+    assert_eq!(dump(&s.catalog), was);
+}
+
+#[test]
+fn a_photo_that_the_user_changed_between_two_updates_of_it_counts_as_changed_and_stays() {
+    let (_dir, mut s, id, _, photo) = updated_twice("changed-between", |s, photo| {
+        s.commit("Rate", Op::SetRating { id: photo, rating: 5 }).unwrap();
+    });
+    let now = dump(&s.catalog);
+    let counts = start_over_counts(&s.catalog, id, &AtomicBool::new(false)).unwrap().unwrap();
+    assert_eq!((counts.photos_to_restore, counts.photos_kept_changed_since), (0, 1), "{counts:?}");
+    let ended = start_over(&mut s, id, 10);
+    assert_eq!((ended.end, ended.counts.photos_restored), (End::Complete, 0));
+    assert_eq!(ended.result.unwrap().kept_changed_since, 1);
+    assert_eq!(dump(&s.catalog), now, "photo {photo:?} is as it was before the import was taken back");
+}
+
+#[test]
+fn what_the_result_says_was_removed_counts_every_run_of_the_start_over() {
+    let src = Src::masters(6, 0);
+    let mut i = imported("removed-in-all", &src, &Before::default(), false, 4);
+    let mut run = i.s.begin_start_over(i.id, true).unwrap();
+    run.set_turn_rows(2);
+    while i.s.catalog.len() > 1 + 4 {
+        assert!(!matches!(run.step(&mut i.s, TurnHost::Frame), OverStep::Ended(_)));
+    }
+    run.cancel();
+    assert_eq!(over_finish(&mut i.s, &mut run).end, End::Cancelled);
+    drop(run);
+    let ended = go_on(&mut i.s, i.id, 10);
+    assert_eq!((ended.end, ended.counts.photos_removed, ended.result.unwrap().removed), (End::Complete, 4, 6));
+    assert_eq!(dump(&i.s.catalog), i.was);
+}

@@ -208,7 +208,7 @@ impl Session {
             return Err(ContinueRefusal::NeedsConfirmation(Box::new(SourceChanged { stored: h.source_stamp.clone(), now: source.stamp })));
         }
         let mut run = self.new_run(import, None, h.update_existing, h.cursor, State::Resume, options).map_err(ContinueRefusal::Cannot)?;
-        run.has_before = rec.before.values().flat_map(|b| b.groups.iter()).flat_map(|g| g.photos.iter().copied()).collect();
+        run.has_before = super::plan::before_ids(&rec);
         Ok(run)
     }
 

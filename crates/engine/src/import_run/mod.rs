@@ -38,8 +38,8 @@
 //!   saved with one checkpoint. It closes at the end of a phase, and just before a rejected record.
 //! - **A rejected record** ([`search`]): the catalog refuses the batch; the search finds the unit. With `OnRejected::Stop` the
 //!   units before it are committed as a shorter chunk and the import ends `Failed(RecordRejected)` naming the record; with
-//!   `OnRejected::Skip`, or `skip_record` naming it, the unit is replaced by a `skipped` row (an add) or a bound row (an
-//!   update) and a `skip.apply_rejected` line, and the chunk is made again and tried as a new attempt.
+//!   `OnRejected::Skip`, or `skip_record` naming it, the unit is replaced by a `skipped` row (an update's names the
+//!   library's photo) and a `skip.apply_rejected` line, and the chunk is made again and tried as a new attempt.
 //! - **The end.** Cancel is between two turns. When the last phase is done the exceptions file is written
 //!   ([`exceptions_file`]), then the terminal turn `Complete`. [`Session::write_import_exceptions`] is what Forget calls.
 //!
@@ -95,7 +95,8 @@ use crate::Session;
 use crate::before_group::PackLimits;
 use crate::import_turn::{Refusal, Torn, TurnHost, TurnOutcome, Wait};
 use bind::{PackFault, Prepacked, Unfit};
-use ending::{Closed, Core};
+pub(crate) use ending::ride_out;
+use ending::{Closed, Core, Steps};
 use search::{Searched, TryHook};
 
 /// How many units a chunk takes at most (the chunk that creates all the albums is exempt).
@@ -331,6 +332,27 @@ fn next_phase(phase: Phase) -> Option<Phase> {
     }
 }
 
+impl Steps for Run {
+    const NAME: &'static str = "an import step";
+    type Step = Step;
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+
+    fn over(&self) -> Option<Step> {
+        self.end.clone().map(Step::Ended)
+    }
+
+    fn cancel_wanted(&self) -> bool {
+        self.cancel
+    }
+
+    fn close(&mut self, s: &Session, closed: Closed) -> Step {
+        self.close_at(s, closed, None)
+    }
+}
+
 impl Run {
     pub fn import(&self) -> ImportId {
         self.core.id
@@ -388,8 +410,8 @@ impl Run {
         s.write_import_exceptions(self.core.id, &self.warnings)
     }
 
-    /// End as `closed` says (the exceptions file is made when the way it ended wants one).
-    fn close(&mut self, s: &Session, closed: Closed, rejected: Option<Rejected>) -> Step {
+    /// End as `closed` says, at a record when it was `rejected` (the exceptions file is made when the way it ended wants one).
+    fn close_at(&mut self, s: &Session, closed: Closed, rejected: Option<Rejected>) -> Step {
         let file = if closed.file_wanted { self.write_file(s) } else { FileOutcome::NotAttempted };
         self.ended(closed.end, closed.status, file, rejected)
     }
@@ -398,12 +420,7 @@ impl Run {
     /// whose failure does not change the end.
     fn fail(&mut self, s: &mut Session, host: TurnHost, kind: FailKind, rejected: Option<Rejected>) -> Step {
         let closed = self.core.fail(s, host, kind);
-        self.close(s, closed, rejected)
-    }
-
-    fn cancelled(&mut self, s: &mut Session, host: TurnHost) -> Step {
-        let closed = self.core.cancelled(s, host);
-        self.close(s, closed, None)
+        self.close_at(s, closed, rejected)
     }
 
     // ---- the step
@@ -411,36 +428,10 @@ impl Run {
     /// Do the next thing: at most one turn lands. `source` makes the units. When the run ends it lets go of the library at once:
     /// another import may begin while this value is still held.
     pub fn step(&mut self, s: &mut Session, host: TurnHost, source: &mut dyn UnitSource) -> Step {
-        let was_over = self.end.is_some();
-        let step = self.step_inner(s, host, source);
-        if !was_over && matches!(step, Step::Ended(_)) {
-            self.core.release(s);
-        }
-        step
-    }
-
-    /// [`Run::step_logic`], and a panic in it (the maker's, or the run's own) is caught: the catalog is torn and the reopen has
-    /// taken over, or the import ends `Failed(Internal)` with no status written (it reads as interrupted at the next open).
-    fn step_inner(&mut self, s: &mut Session, host: TurnHost, source: &mut dyn UnitSource) -> Step {
-        match crate::guard::catch("an import step", || self.step_logic(s, host, source)) {
-            Ok(step) => step,
-            Err(_panic) => {
-                let closed = self.core.after_panic(s);
-                self.close(s, closed, None)
-            }
-        }
+        self.stepped(s, host, |run, s| run.step_logic(s, host, source))
     }
 
     fn step_logic(&mut self, s: &mut Session, host: TurnHost, source: &mut dyn UnitSource) -> Step {
-        if let Some(e) = &self.end {
-            return Step::Ended(e.clone());
-        }
-        if !self.core.is_current(s) {
-            return self.close(s, Core::interrupted(), None);
-        }
-        if self.cancel {
-            return self.cancelled(s, host);
-        }
         match std::mem::replace(&mut self.state, State::Over) {
             State::Resume => self.step_resume(s, host),
             State::Plan => self.step_plan(s, host, source),
@@ -472,11 +463,7 @@ impl Run {
             }
             match self.step(s, host, source) {
                 Step::Ended(e) => return Ok(e),
-                Step::Waits(Wait::Backup) => {
-                    let _ = s.poll_backup();
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Step::Waits(w) => return Err(w),
+                Step::Waits(w) => ride_out(s, w)?,
                 Step::NeedsUnits => std::thread::sleep(std::time::Duration::from_millis(1)),
                 Step::Progress(p) => each(&p),
             }
@@ -502,7 +489,7 @@ impl Run {
     /// The outcomes that every turn ends the same way for.
     fn after_other(&mut self, s: &mut Session, host: TurnHost, outcome: TurnOutcome) -> Step {
         let closed = self.core.after_other(s, host, outcome);
-        self.close(s, closed, None)
+        self.close(s, closed)
     }
 
     /// Ask for units and apply them, in one step: a plan is never kept while the user can change what it was made from (a
@@ -577,7 +564,7 @@ impl Run {
     }
 
     /// Pack the chunk's before-images. A photo whose record is too large for a group is left out, as a rejected update is
-    /// (a bound row and an exceptions line): a start over could not put it back.
+    /// (a `skipped` row and an exceptions line): a start over could not put it back.
     fn prepare(&mut self, work: &mut Work) -> Result<(), FailKind> {
         for attempt in 0..2 {
             let wanted = bind::wanted(&work.units, &self.has_before);
@@ -634,7 +621,7 @@ impl Run {
                 // (the lines must not be dropped unwritten: the import is not completed, and Continue tries again)
                 let status = match self.core.queue_status(s, host, ImportStatus::Failed(kind)) {
                     Ok(w) => w,
-                    Err(t) => return self.close(s, Core::torn(t), None),
+                    Err(t) => return self.close(s, Core::torn(t)),
                 };
                 self.ended(End::Failed(kind), status, FileOutcome::Failed(kind), None)
             }
@@ -648,13 +635,17 @@ impl Run {
                 let file = std::mem::replace(&mut self.file, FileOutcome::NotAttempted);
                 self.ended(End::Complete, StatusWritten::Written, file, None)
             }
+            // (no status: the before-images are already dropped in memory, and a `Failed` saved over them would leave an import
+            // that a start over can no longer take back. The exceptions file was made a step before, from rows that are gone now)
+            TurnOutcome::NotDurable(kind) => {
+                let file = std::mem::replace(&mut self.file, FileOutcome::NotAttempted);
+                let closed = Core::fail_without_status(kind);
+                self.ended(closed.end, closed.status, file, None)
+            }
             TurnOutcome::Wait(w) => {
                 self.state = State::Terminal;
                 Step::Waits(w)
             }
-            // (no status: the before-images are already dropped in memory, and a `Failed` saved over them would leave an import
-            // that a start over can no longer take back)
-            TurnOutcome::NotDurable(kind) => self.close(s, Core::fail_without_status(kind), None),
             other => self.after_other(s, host, other),
         }
     }
@@ -670,12 +661,12 @@ struct Bound {
 }
 
 /// The unit that stands in for `u` once the catalog refused it (or its before-image could not be kept) and the user's choice
-/// is to leave it out: an add is a `skipped` row, an update a bound row, and an album or a stack a skipped row if it had a
+/// is to leave it out: an add and an update are a `skipped` row (an update's names the library's photo), and an album or a stack a skipped row if it had a
 /// row. Its own lines and counts are dropped, and the one line says why.
 fn skip_unit(u: &Unit, reason: &str) -> Unit {
     let record = match &u.record {
-        Record::AddPhoto { identity, .. } => Record::SkippedPhoto { identity: identity.clone() },
-        Record::ReplacePhoto { identity, live, .. } => Record::BoundPhoto { identity: identity.clone(), photo: live.id },
+        Record::AddPhoto { identity, .. } => Record::SkippedPhoto { identity: identity.clone(), photo: None },
+        Record::ReplacePhoto { identity, live, .. } => Record::SkippedPhoto { identity: identity.clone(), photo: Some(live.id) },
         Record::BoundPhoto { .. } | Record::SkippedPhoto { .. } => u.record.clone(),
         Record::Album { row, .. } => Record::Album {
             row: row.as_ref().map(|r| lcc_catalog::imports::AlbumRow { source_id: r.source_id, album: None, added: false, skipped: true }),
@@ -707,7 +698,8 @@ impl Run {
                 CatalogError::Invalid("the import's units could not be bound to the library as it is".into())
             };
             let ops = bind::unit_ops(cat, units).map_err(|e| unfit(bound, e))?;
-            let rows: ChunkRows = bind::rows_of(units).map_err(|e| unfit(bound, e))?;
+            let changed = bind::changed_between(cat, cat.import(id).map(|rec| &**rec), units, has_before);
+            let rows: ChunkRows = bind::rows_of(units, &changed).map_err(|e| unfit(bound, e))?;
             let wanted = bind::wanted(units, has_before);
             let groups = bind::groups_now(prepacked, &wanted, pack).map_err(|e| unfit(bound, e))?;
             let before: BeforeChunk = bind::before_of(groups, &ops);
@@ -798,7 +790,7 @@ impl Run {
             return self.replan(s, host);
         }
         let (index, reason, tries) = match found {
-            Searched::Torn(t) => return self.close(s, Core::torn(t), None),
+            Searched::Torn(t) => return self.close(s, Core::torn(t)),
             Searched::Unfit(Unfit::Stale) => return self.replan(s, host),
             Searched::Unfit(Unfit::Internal(why)) => {
                 log::error!("import: a chunk could not be bound: {why}");

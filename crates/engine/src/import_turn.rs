@@ -172,8 +172,9 @@ struct Progress {
 /// Worked out from the error's kind, never from its text.
 pub fn fail_kind_of(e: &EngineError) -> FailKind {
     match e {
-        EngineError::DiskFull(_) | EngineError::Catalog(CatalogError::StorageFull(_)) => FailKind::DiskFull,
-        EngineError::NotSaved(_) | EngineError::Catalog(CatalogError::Io(_)) => FailKind::LogWriteFailed,
+        EngineError::Catalog(e) => fail_kind_of_catalog(e),
+        EngineError::DiskFull(_) => FailKind::DiskFull,
+        EngineError::NotSaved(_) => FailKind::LogWriteFailed,
         _ => FailKind::Internal,
     }
 }
@@ -301,7 +302,7 @@ impl Session {
     ///
     /// - queueing it in `pending_log`: its own checkpoint saves it, and a log record of it would be replayed a second time;
     /// - the undo step: an import is not undone, and a chunk's inverse (`Catalog::apply` returns one) is dropped;
-    /// - the follow-ups at the end of `commit` (`upright_after`, `skin_after`, `vignetting_after`): they queue ops, which the
+    /// - the follow-ups at the end of `commit` ([`Session::follow_ups_of`]): they queue ops, which the
     ///   checkpoint would include and the log replay again. They are step 5 ([`Session::follow_ups_for_photos`]).
     /// - `commits`, which counts undo steps (a chunk is none), `trim_undo` (nothing is pushed) and the end of a run's hold on
     ///   the history (the chunk is not an edit made between a run's steps; when it touches records that were there the history
@@ -310,12 +311,13 @@ impl Session {
     /// and with this added: [`Session::chunk_applied`] is set the moment the catalog has taken the op, before any cache is
     /// refreshed, so that whatever fails after that is told from a refusal; and undo is cleared when the op touches photos,
     /// albums or stacks that were there (an older undo step would put back a state without what the chunk did to them: undoing
-    /// an older `SetAlbumPhotos` would drop the members the import appended); redo is drained, as `commit` does.
+    /// an older `SetAlbumPhotos` would drop the members the import appended), or an undo step is at odds with what it adds
+    /// ([`at_odds`]); redo is drained, as `commit` does.
     pub(crate) fn commit_unrecorded_chunk(&mut self, op: Op) -> Result<()> {
         // (`Catalog::apply` refuses an op that ends an import inside a batch: the chunk's batch cannot carry one)
         let mut op = self.with_vignetting_maps(op);
         self.mark_batch(&mut op);
-        let clears_undo = touches_existing(&op, &mut BTreeSet::new(), &mut BTreeSet::new(), 0);
+        let clears_undo = touches_existing(&op, &mut BTreeSet::new(), &mut BTreeSet::new(), 0) || self.undo.iter().any(|step| at_odds(&step.op, &op));
         let seen = self.before_apply(&op)?;
         point!("turn.before-apply");
         // (a new edit: one that would make a smart album include itself is refused, as for any other)
@@ -637,8 +639,6 @@ impl Session {
     /// photos' own settings. Idempotent: a photo that has its analysis is passed over. What they queue is saved by the next
     /// turn's save; a crash loses it and a later run asks again.
     ///
-    /// The third call of `commit`, `vignetting_after`, is not made: it looks only at `SetVignettingMapState`, which a chunk never
-    /// holds (a chunk adds maps, it does not withdraw them).
     pub fn follow_ups_for_photos(&mut self, photos: &[PhotoId]) {
         let ops: Vec<Op> = photos
             .iter()
@@ -648,9 +648,7 @@ impl Session {
         if ops.is_empty() {
             return;
         }
-        let seen = Op::Batch { ops };
-        self.upright_after(&seen);
-        self.skin_after(&seen);
+        self.follow_ups_of(&Op::Batch { ops });
     }
 
     /// [`Session::follow_ups_for_photos`] for every photo that an import added or updated, over all its chunks (the analyses run in
@@ -667,8 +665,9 @@ impl Session {
     }
 }
 
+/// `seq` passes the changes that were lost only when a snapshot that holds them is durable, which is also what forgets them.
 fn counters_say_saved(journal: &lcc_catalog::Journal, before: u64) -> bool {
-    journal.seq() == before.saturating_add(1) && journal.lost() == 0
+    journal.seq() == before.saturating_add(1)
 }
 
 /// The photos of a chunk's rows that are in the library: the ones a follow-up may be wanted for. Looks into batches (nested at
@@ -715,6 +714,37 @@ fn touches_existing(
         Op::SetStack { id, .. } => !made_stacks.contains(id),
         Op::Batch { ops } => depth >= 16 || ops.iter().any(|o| touches_existing(o, made_albums, made_stacks, depth + 1)),
         _ => true,
+    }
+}
+
+/// Whether undoing `step` is at odds with what `chunk` adds:
+///
+/// - a photo that was deleted for good comes back, and the import has added its file again: two records of one file;
+/// - a photo that was added goes, and the import has put photos into an album or a stack, or has made a copy of one;
+/// - a stack comes back or changes, and the import has stacked photos.
+///
+/// Told by the kind of the ops, not photo by photo: undo is cleared more often than it must be, never less.
+fn at_odds(step: &Op, chunk: &Op) -> bool {
+    let adds_photo = |o: &Op| matches!(o, Op::AddPhoto { .. });
+    let adds_stack = |o: &Op| matches!(o, Op::AddStack { .. });
+    let gathers = |o: &Op| match o {
+        Op::AddPhoto { photo } => photo.copy_of.is_some(),
+        Op::AddAlbum { album } => !album.photos.is_empty(),
+        Op::SetAlbumPhotos { .. } | Op::AddStack { .. } | Op::SetStack { .. } => true,
+        _ => false,
+    };
+    let of_a_stack = |o: &Op| matches!(o, Op::AddStack { .. } | Op::SetStack { .. } | Op::RemoveStack { .. });
+    let removes_photo = |o: &Op| matches!(o, Op::RemovePhoto { .. });
+    (holds(chunk, &adds_photo, 0) && holds(step, &adds_photo, 0))
+        || (holds(chunk, &gathers, 0) && holds(step, &removes_photo, 0))
+        || (holds(chunk, &adds_stack, 0) && holds(step, &of_a_stack, 0))
+}
+
+/// Whether `op` is, or holds, one that `is` (nested deeper than 16: taken to be one).
+fn holds(op: &Op, is: &impl Fn(&Op) -> bool, depth: usize) -> bool {
+    match op {
+        Op::Batch { ops } => depth >= 16 || ops.iter().any(|o| holds(o, is, depth + 1)),
+        op => is(op),
     }
 }
 

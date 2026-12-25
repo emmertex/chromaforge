@@ -289,12 +289,14 @@ pub struct PhotoRow {
     pub identity: String,
     /// The source's own id for it.
     pub source_id: i64,
-    /// The photo it is in the library. `None`: left out (a rejected add, a copy of a skipped master).
+    /// The photo it is in the library. `None`: left out (a rejected add, a copy of a skipped master). With `skipped`: the library's
+    /// own photo, whose update was left out.
     pub photo: Option<PhotoId>,
     /// Added by this import (not matched to a photo that was there).
     pub added: bool,
     pub skipped: bool,
-    /// A hash of the record as the import's latest touch of the photo left it (an added or updated photo).
+    /// A hash of the record as the import's latest touch of the photo left it (an added or updated photo). A photo that the import
+    /// updates again after someone changed it keeps the hash from before the change: it goes on counting as changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fp: Option<u64>,
 }

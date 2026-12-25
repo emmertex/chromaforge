@@ -89,3 +89,87 @@ fn a_chunk_that_is_not_applied_leaves_undo_and_redo_alone() {
     assert!(matches!(out, TurnOutcome::Refused(Refusal::Rejected(_))), "{out:?}");
     assert_eq!((s.undo.len(), s.redo.len()), (1, 1));
 }
+
+fn ops(s: &mut Session, label: &str, op: Op) {
+    s.commit(label, op).unwrap();
+}
+
+/// The library has photo 5 and one step to undo: photo 5 deleted for good, or added.
+fn with_step(tag: &str, removed: bool) -> (lcc_testkit::TempDir, Session, crate::import_turn::ImportRun) {
+    let (dir, mut s) = env(tag);
+    let run = s.begin_import_run().unwrap();
+    if removed {
+        ops(&mut s, "Delete", Op::RemovePhoto { id: PhotoId(5) });
+    } else {
+        ops(&mut s, "Add", Op::AddPhoto { photo: Box::new(photo_at(6)) });
+    }
+    assert_eq!(s.undo.len(), 1);
+    (dir, s, run)
+}
+
+/// Undoing a deletion brings the photo back, and the import may have added its file again: two records of one file.
+#[test]
+fn a_chunk_that_adds_photos_clears_undo_when_a_step_would_bring_a_deleted_photo_back() {
+    let (_d, mut s, run) = with_step("undo-delete", true);
+    let adds = Chunk { first: true, after: 5, adds: vec![101], ..Default::default() };
+    assert_eq!(run_chunk(&mut s, &run, TurnHost::Frame, &adds), TurnOutcome::Landed);
+    assert!(s.undo.is_empty());
+    // (a chunk that adds none leaves it)
+    let (_d, mut s, run) = with_step("undo-delete-none", true);
+    let none = Chunk { first: true, after: 5, ..Default::default() };
+    assert_eq!(run_chunk(&mut s, &run, TurnHost::Frame, &none), TurnOutcome::Landed);
+    assert_eq!(s.undo.len(), 1);
+}
+
+/// Undoing an add takes the photo away again, and the import may have put it into an album.
+#[test]
+fn a_chunk_that_fills_albums_clears_undo_when_a_step_would_take_an_added_photo_away() {
+    let (_d, mut s, run) = with_step("undo-add", false);
+    let fills = Chunk { first: true, after: 5, new_album: true, ..Default::default() };
+    assert_eq!(run_chunk(&mut s, &run, TurnHost::Frame, &fills), TurnOutcome::Landed);
+    assert!(s.undo.is_empty());
+    // (a chunk that only adds photos leaves it, and it still undoes)
+    let (_d, mut s, run) = with_step("undo-add-only", false);
+    let adds = Chunk { first: true, after: 5, adds: vec![101], ..Default::default() };
+    assert_eq!(run_chunk(&mut s, &run, TurnHost::Frame, &adds), TurnOutcome::Landed);
+    assert_eq!(s.undo.len(), 1);
+    s.undo_step().unwrap();
+    assert!(s.catalog.photo(PhotoId(6)).is_none() && s.catalog.photo(PhotoId(101)).is_some());
+}
+
+#[test]
+fn a_step_is_at_odds_with_a_chunk_by_what_both_touch() {
+    use crate::import_turn::at_odds;
+    let stack = |id| lcc_catalog::Stack { id: lcc_catalog::StackId(id), photos: vec![PhotoId(1), PhotoId(2)], collapsed: false };
+    let copy = {
+        let mut p = photo_at(7);
+        p.copy_of = Some(PhotoId(1));
+        p
+    };
+    let filled = Album { photos: vec![PhotoId(3)], ..Album::new(AlbumId(9), "Filled") };
+    let add = |p: &Photo| Op::AddPhoto { photo: Box::new(p.clone()) };
+    let photo = add(&photo_at(6));
+    let gone = Op::RemovePhoto { id: PhotoId(6) };
+    let stacked = Op::AddStack { stack: stack(1) };
+    let unstack = Op::RemoveStack { id: lcc_catalog::StackId(2) };
+    let rate = Op::SetRating { id: PhotoId(1), rating: 2 };
+    for (step, chunk, odds) in [
+        (&photo, &photo, true),
+        (&photo, &stacked, false),
+        (&gone, &photo, false),
+        (&gone, &add(&copy), true),
+        (&gone, &stacked, true),
+        (&gone, &Op::AddAlbum { album: filled }, true),
+        (&gone, &Op::AddAlbum { album: Album::new(AlbumId(9), "Empty") }, false),
+        (&unstack, &stacked, true),
+        (&stacked, &stacked, true),
+        (&unstack, &photo, false),
+        (&rate, &photo, false),
+        (&rate, &stacked, false),
+    ] {
+        assert_eq!(at_odds(step, chunk), odds, "{step:?} and {chunk:?}");
+        // (inside batches it is the same)
+        let batch = |o: &Op| Op::Batch { ops: vec![rate.clone(), Op::Batch { ops: vec![o.clone()] }] };
+        assert_eq!(at_odds(&batch(step), &batch(chunk)), odds);
+    }
+}

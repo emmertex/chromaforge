@@ -27,8 +27,9 @@ pub enum Record {
     ReplacePhoto { identity: String, merged: Box<Photo>, live: Arc<Photo> },
     /// A matched photo that nothing changes but that something binds to by source id: a bound row.
     BoundPhoto { identity: String, photo: PhotoId },
-    /// A photo left out (a rejected add, a copy of a master that was left out): a `skipped` row, no photo.
-    SkippedPhoto { identity: String },
+    /// A photo left out: a `skipped` row. `photo`: the library's own photo, when it is an update that was left out (what binds to the
+    /// image by its source id still finds it); `None` for a rejected add, or a copy of a master that was left out.
+    SkippedPhoto { identity: String, photo: Option<PhotoId> },
     /// An album: `ops` as they are (an `AddAlbum`, parents before children), and its row if it has one. An album that is
     /// already there and unchanged gets neither.
     Album { row: Option<AlbumRow>, ops: Vec<Op> },
@@ -156,7 +157,7 @@ pub trait UnitSource {
     /// album is gone) and after a record was left out (`ask.skipped`).
     ///
     /// **What depends on a skipped record is the maker's to see.** A skipped record's own unit is replaced by the run (a
-    /// `skipped` row for an add, a bound row for an update, and a `skip.apply_rejected` line), whatever the maker hands over
+    /// `skipped` row, which names the library's photo for an update, and a `skip.apply_rejected` line), whatever the maker hands over
     /// for it, but the run knows nothing of what hangs on it. A later phase finds the skipped row in this import's rows (a
     /// copy of a skipped master: a `skipped` row of its own and a `MasterSkipped` line; a member or a stack photo that has no
     /// photo: left out). In the **same chunk** (the one that creates the albums), a collection whose set was skipped must be

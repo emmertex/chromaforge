@@ -629,3 +629,47 @@ fn a_second_import_replaces_a_question_and_not_a_run() {
     ends(&mut l.h);
     assert_eq!(photos(&l.h), 5);
 }
+
+/// All of it is done and only the save is missing: the dialog says so, and offers nothing to go on with.
+#[test]
+fn an_import_that_is_done_and_not_saved_is_told_as_that() {
+    let last = {
+        let mut l = lib("unsaved-ref");
+        let lr = fixture::catalog(&l.root, "a", 3);
+        fault::start_listing();
+        import(&mut l.h, &lr, json!({"wait": true}));
+        fault::take_passed().iter().filter(|p| **p == "checkpoint.before-commit").count() - 1
+    };
+    let mut l = lib("unsaved");
+    let lr = fixture::catalog(&l.root, "a", 3);
+    fault::arm_point("checkpoint.before-commit", last, Action::Full);
+    import(&mut l.h, &lr, json!({}));
+    ends(&mut l.h);
+    fault::disarm_points();
+    let Some(Dialog::LightroomStopped { summary, goes_on, details, .. }) = l.h.app.ui.dialog.clone() else { panic!("{:?}", l.h.app.lightroom_last) };
+    assert!(summary.starts_with("The import is complete, but this catalog is not saved yet."), "{summary}");
+    assert_eq!((goes_on, unfinished(&l.h)), (None, 0));
+    assert!(!details.iter().any(|line| line.contains("so far") || line.contains("Nothing was imported")), "{details:?}");
+    shot(&mut l.h, "stopped-unsaved");
+}
+
+#[test]
+fn a_taking_back_that_is_done_and_not_saved_goes_on_only_with_the_import_it_was_for() {
+    use crate::lightroom_ask::stopped_dialog;
+    let report = json!({"status": "failed", "failure": "diskFull", "unsaved": true, "result": {"removed": 3}});
+    for (command, on) in [(lcc_engine::lightroom_import::START_OVER, false), (lcc_engine::lightroom_import::IMPORT, true)] {
+        let Dialog::LightroomStopped { summary, goes_on, details, .. } = stopped_dialog(&report, true, command, json!({"path": "a"})) else {
+            panic!("another dialog")
+        };
+        assert!(summary.starts_with("The import is taken back, but this catalog is not saved yet."), "{summary}");
+        assert_eq!((goes_on.is_some(), details.len()), (on, 0), "{command}: {details:?}");
+    }
+}
+
+/// The message counts all that was taken back, also by the runs before the one that finished it.
+#[test]
+fn the_message_of_a_taking_back_counts_every_run_of_it() {
+    let report = json!({"thisRun": {"photosRemoved": 2}, "result": {"removed": 9, "restored": 1, "keptChangedSince": 4}});
+    let text = crate::lightroom_ask::taken_back_message(&report);
+    assert!(text.contains("9 photos removed, 1 put back") && text.contains("4 changed since then"), "{text}");
+}

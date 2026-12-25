@@ -83,9 +83,8 @@ pub fn tick(app: &mut LccApp) {
         return;
     }
     // While an import of this library is not over its photos wait: a photo is read once, with what the whole import says of
-    // it, and taking the import back would find each one read as changed since. (`library.readOriginals` still reads.)
-    #[cfg(not(target_arch = "wasm32"))]
-    if app.session.import_active() || !app.session.unfinished_imports().is_empty() {
+    // it, and taking the import back would find each one read as changed since. (`library.readOriginals` refuses then.)
+    if app.session.photos_wait_for_import() {
         return;
     }
 

@@ -84,8 +84,10 @@ use lcc_catalog::record::{fp, restored};
 use lcc_catalog::{AlbumId, Catalog, CatalogError, Op, Photo, PhotoId};
 
 use super::begin::Cannot;
-use super::ending::{Closed, Core};
-use super::plan::{Ticker, added_photos, albums_plan, appended_members, before_ids, newest_fps, stacks_plan, stripped};
+use super::ending::{Closed, Core, Steps, ride_out};
+use super::plan::{
+    Ticker, added_photos, albums_plan, appended_members, before_ids, changed_since, newest_fps, removable_from, stacks_plan, stripped,
+};
 use super::{End, StatusWritten};
 use crate::Session;
 use crate::before_group::{GroupError, unpack_group};
@@ -158,6 +160,8 @@ pub struct OverFinal {
     pub passed_over_gone: u64,
     /// Albums the import added that stay: a live album inside them stays.
     pub albums_kept: u64,
+    /// Photos the import added that are not in the library now: over all the runs, and with what the user deleted before.
+    pub removed: u64,
 }
 
 /// The result of a start over.
@@ -330,7 +334,7 @@ fn plan_remove_photos(cat: &Catalog, rec: &ImportRecord, chunk: ChunkNo, row: u6
     let (mut gone, mut pending) = (0u64, 0u64);
     let mut next = (chunk, row);
     let mut exhausted = true;
-    for (no, i, id, live) in super::plan::removable_from(rec, cat, chunk, row) {
+    for (no, i, id, live) in removable_from(rec, cat, chunk, row) {
         if !live {
             pending = pending.saturating_add(1);
             continue;
@@ -409,8 +413,8 @@ fn plan_restore(
         if cache.added.contains(&before.id) {
             return Ok(());
         }
-        // (the record as the import's newest touch of it left it: if it is, nobody has changed it since)
-        if !fp(live).ok().is_some_and(|now| cache.fps.get(&before.id) == Some(&now)) {
+        // (compared with the record as the import's newest touch of it left it)
+        if changed_since(live, cache.fps.get(&before.id).copied()) {
             tally.kept = tally.kept.saturating_add(1);
             return Ok(());
         }
@@ -554,6 +558,27 @@ impl Session {
     }
 }
 
+impl Steps for StartOverRun {
+    const NAME: &'static str = "a start over step";
+    type Step = OverStep;
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+
+    fn over(&self) -> Option<OverStep> {
+        self.end.clone().map(OverStep::Ended)
+    }
+
+    fn cancel_wanted(&self) -> bool {
+        self.cancel
+    }
+
+    fn close(&mut self, _: &Session, closed: Closed) -> OverStep {
+        self.ended(closed.end, closed.status)
+    }
+}
+
 impl StartOverRun {
     pub fn import(&self) -> ImportId {
         self.core.id
@@ -585,34 +610,19 @@ impl StartOverRun {
         OverStep::Ended(e)
     }
 
-    fn close(&mut self, c: Closed) -> OverStep {
-        self.ended(c.end, c.status)
-    }
-
     fn fail(&mut self, s: &mut Session, host: TurnHost, kind: FailKind) -> OverStep {
         let c = self.core.fail(s, host, kind);
-        self.close(c)
+        self.close(s, c)
     }
 
     fn after_other(&mut self, s: &mut Session, host: TurnHost, outcome: TurnOutcome) -> OverStep {
         let c = self.core.after_other(s, host, outcome);
-        self.close(c)
+        self.close(s, c)
     }
 
     /// Do the next thing: at most one turn lands. When the run ends it lets go of the library at once.
     pub fn step(&mut self, s: &mut Session, host: TurnHost) -> OverStep {
-        let was_over = self.end.is_some();
-        let step = match crate::guard::catch("a start over step", || self.step_logic(s, host)) {
-            Ok(step) => step,
-            Err(_panic) => {
-                let c = self.core.after_panic(s);
-                self.close(c)
-            }
-        };
-        if !was_over && matches!(step, OverStep::Ended(_)) {
-            self.core.release(s);
-        }
-        step
+        self.stepped(s, host, |run, s| run.step_logic(s, host))
     }
 
     /// Step until the run is over (for a caller inside a command): a backup that runs is waited for; a wait that this thread
@@ -630,27 +640,13 @@ impl StartOverRun {
             }
             match self.step(s, host) {
                 OverStep::Ended(e) => return Ok(e),
-                OverStep::Waits(Wait::Backup) => {
-                    let _ = s.poll_backup();
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                OverStep::Waits(w) => return Err(w),
+                OverStep::Waits(w) => ride_out(s, w)?,
                 OverStep::Progress(_) => each(&self.counts),
             }
         }
     }
 
     fn step_logic(&mut self, s: &mut Session, host: TurnHost) -> OverStep {
-        if let Some(e) = &self.end {
-            return OverStep::Ended(e.clone());
-        }
-        if !self.core.is_current(s) {
-            return self.close(Core::interrupted());
-        }
-        if self.cancel {
-            let c = self.core.cancelled(s, host);
-            return self.close(c);
-        }
         match std::mem::replace(&mut self.state, State::Over) {
             State::Resume => self.step_resume(s, host),
             State::Switch => self.step_switch(s, host),
@@ -791,7 +787,7 @@ impl StartOverRun {
                 None => acc.passed_over_gone = acc.passed_over_gone.saturating_add(1),
                 Some(_) if added.contains(&before.id) => {}
                 // (the record is the before-image's, as far as an import compares: it was put back, or never needed to be)
-                Some(live) if fp(live).ok().is_some_and(|now| fp(before).ok() == Some(now)) => acc.restored = acc.restored.saturating_add(1),
+                Some(live) if !changed_since(live, fp(before).ok()) => acc.restored = acc.restored.saturating_add(1),
                 Some(_) => acc.kept_changed_since = acc.kept_changed_since.saturating_add(1),
             }
             Ok(())
@@ -807,6 +803,7 @@ impl StartOverRun {
                     let kept = albums_plan(cat, &rec, &mut Ticker::new(None)).map_or(0, |p| p.kept.len() as u64);
                     let mut done = self.counting.acc.clone();
                     done.albums_kept = kept;
+                    done.removed = removable_from(&rec, cat, 0, 0).filter(|(_, _, _, live)| !live).count() as u64;
                     self.result = Some(done);
                     self.state = State::Terminal;
                 } else {
@@ -829,7 +826,7 @@ impl StartOverRun {
                 OverStep::Waits(w)
             }
             // (no status: the record is already gone from memory, and one saved over it would be a record of nothing)
-            TurnOutcome::NotDurable(kind) => self.close(Core::fail_without_status(kind)),
+            TurnOutcome::NotDurable(kind) => self.close(s, Core::fail_without_status(kind)),
             other => self.after_other(s, host, other),
         }
     }

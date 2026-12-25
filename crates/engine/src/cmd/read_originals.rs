@@ -503,6 +503,14 @@ fn read_originals(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.readOriginals";
     // without file access every probe "succeeds" with nothing known
     let fp = file_probe(s).ok_or_else(|| bad(C, "this session has no file access"))?;
+    // (each photo read would count as changed since the import, and keep its version when the import is taken back)
+    if s.photos_wait_for_import() {
+        return Err(bad(
+            C,
+            "an import of this library is running or not finished; continue it (library.importLightroom with `onInterrupted`: \"continue\"), take it back \
+             (library.startOverImport) or keep what it brought in (library.forgetImport), then read the originals",
+        ));
+    }
     // what reading fills in is no edit of the person's: with automatic writing on it must not put the catalog's values
     // over the sidecars the catalog was made from (as the import that added the photos leaves them alone)
     if s.depth > 0 {
@@ -551,7 +559,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Read Originals Not Yet Read",
         [],
         None,
-        "{limit?: int}: read the originals of photos added without reading their file (a Lightroom catalog import adds its photos from the catalog first; the app then reads their originals in the background), at most `limit` of them (default 1024; call again while `remaining` > 0), and fill in what needs the file as Reload from Disk would: content hash, SHA-1, file size, dimensions, empty camera fields, embedded lens corrections, as-shot white balance; not an undo step and never writes an XMP sidecar, ratings, keywords, develop settings and history are kept; files that can't be read (an offline drive) are left for next time; a photo with an XMP sidecar and no XMP stamp yet has the sidecar compared with the catalog's values as an import that reads at once does: in step where they agree, a metadata conflict (counted in `sidecarsDisagree`) where it says something else; a read file whose content matches another library photo is kept and reported in `duplicates` → {checked, updated: [ids], unreadable, sidecarsDisagree, duplicates: [{id, sameAs}], remaining}",
+        "{limit?: int}: read the originals of photos added without reading their file (a Lightroom catalog import adds its photos from the catalog first; the app then reads their originals in the background), at most `limit` of them (default 1024; call again while `remaining` > 0), and fill in what needs the file as Reload from Disk would: content hash, SHA-1, file size, dimensions, empty camera fields, embedded lens corrections, as-shot white balance; not an undo step and never writes an XMP sidecar, ratings, keywords, develop settings and history are kept; files that can't be read (an offline drive) are left for next time; refused while an import of the library is running or not finished; a photo with an XMP sidecar and no XMP stamp yet has the sidecar compared with the catalog's values as an import that reads at once does: in step where they agree, a metadata conflict (counted in `sidecarsDisagree`) where it says something else; a read file whose content matches another library photo is kept and reported in `duplicates` → {checked, updated: [ids], unreadable, sidecarsDisagree, duplicates: [{id, sameAs}], remaining}",
         always,
         read_originals
     )]

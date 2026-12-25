@@ -2839,12 +2839,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let id = album_param(p, "id", "album.delete")?;
                 let folder = s.catalog.album(id).ok_or_else(|| bad("album.delete", "no such collection"))?.folder;
-                let mut children = std::collections::BTreeMap::<AlbumId, Vec<AlbumId>>::new();
-                for album in s.catalog.albums() {
-                    if let Some(parent) = album.parent {
-                        children.entry(parent).or_default().push(album.id);
-                    }
-                }
+                let mut children = s.catalog.album_children_by_parent();
                 // Iterative traversal: even a malformed cycle is rejected before any change.
                 // Reverse parent-first order removes children first; the batch inverse restores
                 // parents first, including memberships, smart rules, covers and manual ordering.
@@ -2856,8 +2851,8 @@ pub fn specs() -> Vec<CommandSpec> {
                         return Err(bad("album.delete", "cycle in collection folders"));
                     }
                     order.push(next);
-                    if let Some(nested) = children.remove(&next) {
-                        pending.extend(nested);
+                    if let Some(nested) = children.remove(&Some(next)) {
+                        pending.extend(nested.iter().map(|a| a.id));
                     }
                 }
                 // the smart collections that stay and test what goes (directly or through another smart collection): their

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use lcc_catalog::Catalog;
-use lcc_catalog::imports::{FailKind, ImportId, Phase};
+use lcc_catalog::imports::{FailKind, ImportId, ImportStatus, Phase};
 use serde::Serialize;
 
 use crate::Session;
@@ -64,7 +64,7 @@ pub struct RejectedRecord {
 pub struct Totals {
     pub added: u64,
     pub updated: u64,
-    /// Images left out, or whose original was: each has a line in the exceptions file.
+    /// Images left out, or whose original was, and photos whose update was: each has a line in the exceptions file.
     pub skipped: u64,
     /// Albums added (the folders among them are in `albumFolders`).
     pub albums: u64,
@@ -143,8 +143,11 @@ pub struct ImportReport {
     pub failure: Option<FailKind>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rejected: Option<RejectedRecord>,
-    /// The library has a record of it, so it can be continued, taken back or forgotten unless it is complete.
+    /// The library has a record of it, so it can be continued, taken back or forgotten unless it is complete (or `unsaved`).
     pub recorded: bool,
+    /// It stopped at the very end: all of it is imported, and only the save of that is missing. The library is saved as soon as
+    /// it can be; until then there is nothing to continue.
+    pub unsaved: bool,
     #[serde(flatten)]
     pub totals: Totals,
     /// Images that were in the library and are as the catalog has them, or that the import leaves as they are. Known only once
@@ -192,6 +195,10 @@ fn file_of(s: &Session, import: ImportId, file: &FileOutcome) -> Option<PathBuf>
     }
 }
 
+/// What is true after an ending that could not be saved.
+const ALL_DONE: &str = "All of it was done already, and that is saved as soon as the library can be written: there is nothing to continue. If the \
+                        app is closed before, the library opens with it unfinished";
+
 impl ImportReport {
     pub fn of(s: &Session, ended: Ended, source: Source) -> ImportReport {
         let (status, failure) = Status::of(&ended.end);
@@ -206,6 +213,7 @@ impl ImportReport {
             failure,
             rejected: ended.rejected.map(|r| RejectedRecord { phase: r.phase, source_id: r.source_id, name: r.name, reason: r.reason }),
             recorded: s.catalog.import(ended.import).is_some(),
+            unsaved: status == Status::Failed && s.catalog.import(ended.import).is_some_and(|rec| rec.header.status == ImportStatus::Complete),
             unchanged: (status == Status::Complete).then(|| source.images.saturating_sub(changed)),
             totals,
             missing_count: source.missing,
@@ -240,7 +248,9 @@ impl ImportReport {
             (Status::Interrupted, _) => "was interrupted: the library was closed or opened again".to_string(),
             _ => "stopped at an internal error; the log has the details".to_string(),
         };
-        let then = if self.recorded {
+        let then = if self.unsaved {
+            ALL_DONE
+        } else if self.recorded {
             "What it brought in so far stays. Run library.importLightroom for the same catalog with `onInterrupted`: \"continue\" to go on"
         } else {
             "Nothing was imported"
@@ -263,12 +273,16 @@ pub struct StartOverReport {
     /// How the updated photos and the albums stand at the end. Absent when it is not complete.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<OverFinal>,
+    /// It stopped at the very end: all of it is taken back, and only the save of that is missing (see [`ImportReport::unsaved`]).
+    pub unsaved: bool,
 }
 
 impl StartOverReport {
-    pub fn of(ended: OverEnded, source: String) -> StartOverReport {
+    pub fn of(s: &Session, ended: OverEnded, source: String) -> StartOverReport {
         let (status, failure) = Status::of(&ended.end);
-        StartOverReport { import: ended.import, source, status, failure, this_run: ended.counts, result: ended.result }
+        // (the record goes with the last step, which was applied; a library that was closed or opened again tells nothing)
+        let unsaved = status == Status::Failed && s.catalog.import(ended.import).is_none();
+        StartOverReport { import: ended.import, source, status, failure, this_run: ended.counts, result: ended.result, unsaved }
     }
 
     pub fn stopped_message(&self) -> String {
@@ -279,6 +293,9 @@ impl StartOverReport {
             (Status::Interrupted, _) => "was interrupted: the library was closed or opened again",
             _ => "stopped at an internal error; the log has the details. library.forgetImport gives it up and keeps what is there",
         };
+        if self.unsaved {
+            return format!("taking back import {} of {} {what}. {ALL_DONE}", self.import, self.source);
+        }
         format!(
             "taking back import {} of {} {what}. What it did so far stays done; library.startOverImport {{\"import\": \"{}\"}} goes on with it",
             self.import, self.source, self.import

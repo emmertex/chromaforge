@@ -10,7 +10,7 @@ fn unit(counts: Vec<Count>) -> Unit {
     Unit {
         source_id: 1,
         name: "u".into(),
-        record: Record::SkippedPhoto { identity: "i".into() },
+        record: Record::SkippedPhoto { identity: "i".into(), photo: None },
         lines: vec![],
         counts,
         after: Cursor::Masters { after: Some(1) },

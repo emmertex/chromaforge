@@ -304,7 +304,7 @@ impl Job {
                     OverStep::Waits(w) => JobStep::Waits(w),
                     OverStep::Progress(_) => JobStep::Working,
                     OverStep::Ended(ended) => {
-                        let report = StartOverReport::of(ended, self.source.clone());
+                        let report = StartOverReport::of(s, ended, self.source.clone());
                         match then.take() {
                             None => JobStep::Done(result(report.status, &report, || report.stopped_message())),
                             Some(next) if report.status == Status::Complete => {

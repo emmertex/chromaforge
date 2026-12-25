@@ -347,7 +347,7 @@ impl Synth {
                 units.push(Unit {
                     source_id: c.id,
                     name: name.clone(),
-                    record: Record::SkippedPhoto { identity },
+                    record: Record::SkippedPhoto { identity, photo: None },
                     lines: vec![line(ExceptionKind::MasterSkipped, c.id, &name, "its master was left out")],
                     counts: vec![],
                     after,

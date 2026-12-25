@@ -1338,3 +1338,80 @@ fn child_that_ends_at_a_point() {
     let ended = on_to_the_end(&mut s, &data);
     panic!("the process was to end at `{point}`, and the run ended {ended:?}");
 }
+
+#[test]
+fn a_refused_image_that_is_left_out_takes_its_copies_with_it_and_everything_else_comes_in() {
+    let (_dir, mut s) = on_disk("refused-image");
+    add(&mut s, "/mine/own.jpg");
+    let mut data = masters(1..=4);
+    data.photos.extend([plain(5, 3, 1), plain(6, 4, 1)]);
+    let skip = RunOptions { on_rejected: OnRejected::Skip, skip_record: None };
+    crate::lightroom_stream::refused::IMAGE.set(Some(3));
+    let mut run = s.begin_import(begin_source(false), skip).unwrap();
+    run.set_chunk_rows(100);
+    let mut stream = source(&s, &data);
+    let ended = finish(&mut s, &mut run, &mut stream);
+    assert_eq!((&ended.end, ended.counts.skipped), (&End::Complete, 1), "{ended:?}");
+    let want = [(1, true), (2, true), (3, false), (4, true), (5, false), (6, true)];
+    assert_eq!(short(&s, ended.import), want.map(|(id, came)| (id, came, came, !came)));
+    let said: Vec<(i64, String)> = lines(&s, ended.import)
+        .iter()
+        .filter(|l| l["type"] == "exception")
+        .map(|l| (l["sourceId"].as_i64().unwrap(), l["kind"].as_str().unwrap().into()))
+        .collect();
+    assert_eq!(said, [(3, "applyRejected".to_string()), (5, "masterSkipped".to_string())]);
+    // stopped at instead, and continued without it by a reader that knows only the rows: the same
+    let (_dir, mut t) = on_disk("refused-image-continued");
+    add(&mut t, "/mine/own.jpg");
+    let mut run = t.begin_import(begin_source(false), RunOptions::default()).unwrap();
+    let mut stream = source(&t, &data);
+    let stopped = finish(&mut t, &mut run, &mut stream);
+    assert_eq!(stopped.rejected.map(|r| r.source_id), Some(3));
+    drop(run);
+    let skip = RunOptions { on_rejected: OnRejected::Stop, skip_record: Some(SkipRecord { phase: Phase::Masters, source_id: 3 }) };
+    let mut run = t.continue_import(stopped.import, continue_source(false), skip).unwrap();
+    let mut stream = source(&t, &data);
+    assert_eq!(finish(&mut t, &mut run, &mut stream).end, End::Complete);
+    crate::lightroom_stream::refused::IMAGE.set(None);
+    assert_eq!(short(&t, stopped.import), short(&s, ended.import));
+    assert_eq!(t.catalog.len(), s.catalog.len());
+}
+
+/// The photo gets its path from the user while the import runs: it is the one, and no second record of the file is made.
+#[test]
+fn a_photo_relinked_to_the_path_of_an_image_between_two_turns_is_matched_and_not_added_twice() {
+    let (_dir, mut s) = on_disk("relinked-between");
+    let mine = add(&mut s, "/elsewhere/five.jpg");
+    let mut run = s.begin_import(begin_source(true), RunOptions::default()).unwrap();
+    run.set_chunk_rows(2);
+    let mut source = source(&s, &masters(1..=6));
+    run.step(&mut s, TurnHost::Frame, &mut source);
+    let to = Source::File { path: "/lr/0005.jpg".into() };
+    s.commit("Relink", Op::Relink { id: mine, file_name: "0005.jpg".into(), source: to, format: None }).unwrap();
+    assert_eq!(finish(&mut s, &mut run, &mut source).end, End::Complete);
+    assert_eq!((s.catalog.len(), at_path(&s, "/lr/0005.jpg")), (6, vec![mine]));
+    assert_eq!(s.catalog.photo(mine).unwrap().rating, 3);
+}
+
+/// A photo deleted for good before the import comes back by an undo while it runs, with the id it had.
+#[test]
+fn a_photo_that_an_undo_brings_back_between_two_turns_is_matched_and_not_added_twice() {
+    let (_dir, mut s) = on_disk("undone-between");
+    // (photos that the catalog has nothing to add to)
+    in_one_step(&mut s, &masters([1, 2, 5]), false, &mut ImportIndex::default());
+    s.persist().unwrap();
+    let mine = at_path(&s, "/lr/0005.jpg")[0];
+    s.commit("Remove", Op::RemovePhoto { id: mine }).unwrap();
+    let mut data = masters(1..=6);
+    // (the first two have copies, so their rows are a chunk of their own)
+    data.photos.extend([plain(11, 1, 1), plain(12, 2, 1)]);
+    let mut run = s.begin_import(begin_source(false), RunOptions::default()).unwrap();
+    run.set_chunk_rows(2);
+    let mut source = source(&s, &data);
+    // (nothing is added or changed yet, so the deletion can still be undone)
+    run.step(&mut s, TurnHost::Frame, &mut source);
+    s.undo_step().unwrap();
+    assert!(s.catalog.photo(mine).is_some());
+    assert_eq!(finish(&mut s, &mut run, &mut source).end, End::Complete);
+    assert_eq!((s.catalog.len(), at_path(&s, "/lr/0005.jpg")), (6 + 2, vec![mine]));
+}

@@ -722,3 +722,27 @@ proptest! {
         prop_assert_eq!(fp(&live).unwrap(), fp(&merged).unwrap());
     }
 }
+
+/// What is kept of where the photos' files are is out of date after a relink, a rename and their undo, and after nothing else.
+#[test]
+fn the_catalog_says_when_a_photo_was_given_another_file() {
+    let mut c = Catalog::new();
+    c.apply(Op::AddPhoto { photo: Box::new(photo(1)) }).unwrap();
+    let at = c.files_changed_at();
+    c.apply(Op::SetRating { id: PhotoId(1), rating: 3 }).unwrap();
+    assert_eq!(c.files_changed_at(), at);
+    let relink = |path: &str| Op::Relink { id: PhotoId(1), file_name: "b.jpg".into(), source: Source::File { path: path.into() }, format: None };
+    // one that is refused with its batch leaves no trace: the next one that goes through is told apart from what was seen here
+    let refused = Op::Batch { ops: vec![relink("/x/b.jpg"), Op::SetRating { id: PhotoId(99), rating: 1 }] };
+    assert!(c.apply(refused).is_err());
+    let seen = c.files_changed_at();
+    assert_eq!(seen, at);
+    let undo = c.apply(relink("/x/b.jpg")).unwrap();
+    let relinked = c.files_changed_at();
+    assert_ne!(relinked, seen);
+    c.apply(undo).unwrap();
+    let undone = c.files_changed_at();
+    assert_ne!(undone, relinked);
+    c.apply(Op::SetFile { id: PhotoId(1), file_name: "c.jpg".into(), source: Source::File { path: "/x/c.jpg".into() } }).unwrap();
+    assert_ne!(c.files_changed_at(), undone);
+}

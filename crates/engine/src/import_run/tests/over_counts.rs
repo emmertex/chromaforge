@@ -183,3 +183,54 @@ pub(super) fn damage_chunk(dir: &lcc_testkit::TempDir, import: ImportId, chunk: 
     w.open_table(table).unwrap().insert((import.0, chunk), b"{\"damaged\":".as_slice()).unwrap();
     w.commit().unwrap();
 }
+
+/// A photo that was in the library, and that the import put into an album of its own and into one of the user's.
+fn a_photo_that_was_there() -> (Src, Before) {
+    let mut src = Src::masters(3, 0);
+    let coll = |id, name: &str, members| SrcColl { id, name: name.into(), parent: None, kind: CollKind::Collection, members, poison: false };
+    src.colls = vec![coll(1, "New", vec![10, 20]), coll(2, "Existing", vec![10])];
+    (src, Before { masters: [(10, Was::Same)].into(), existing_album: Some(("Existing".into(), vec![])) })
+}
+
+#[test]
+fn an_album_counts_as_holding_other_photos_only_for_a_photo_the_import_did_not_put_there() {
+    let (src, before) = a_photo_that_was_there();
+    let mut i = imported("counts-others", &src, &before, false, 4);
+    let counts = |s: &Session| start_over_counts(&s.catalog, i.id, &AtomicBool::new(false)).unwrap().unwrap();
+    let c = counts(&i.s);
+    assert_eq!((c.albums_to_remove, c.albums_to_remove_with_other_photos), (1, 0), "{c:?}");
+    assert_eq!(c.other_albums_holding_removed, 1, "the user's album loses the photo that the import added to it: {c:?}");
+    // the user puts a photo of their own into it
+    let mine = i.s.catalog.photos().find(|p| p.file_name == "mine.jpg").unwrap().id;
+    let album = i.s.catalog.albums().find(|a| a.name == "New").unwrap().clone();
+    i.s.commit("Add", Op::SetAlbumPhotos { id: album.id, photos: [album.photos, vec![mine]].concat() }).unwrap();
+    let c = counts(&i.s);
+    assert_eq!((c.albums_to_remove, c.albums_to_remove_with_other_photos), (1, 1), "{c:?}");
+}
+
+#[test]
+fn a_culling_badge_on_an_added_photo_is_a_change_that_is_lost_and_on_an_updated_one_is_kept() {
+    use lcc_catalog::{CullOverride, CullReport};
+    let src = Src::masters(2, 0);
+    let before = Before { masters: [(10, Was::Different)].into(), existing_album: None };
+    let mut i = imported("counts-badge", &src, &before, true, 4);
+    let photos = [10, 20].map(|m| master(&i.s, &src, m));
+    let badge = |manual| Some(Box::new(CullReport { manual, ..CullReport::manual_only(CullOverride::Select) }));
+    let counts = |s: &Session| {
+        let c = start_over_counts(&s.catalog, i.id, &AtomicBool::new(false)).unwrap().unwrap();
+        (c.photos_to_remove_changed_since, c.photos_to_restore, c.photos_kept_changed_since)
+    };
+    // (a scan is no change of the user's)
+    for id in photos {
+        i.s.commit("Scan", Op::SetCullReport { id, report: badge(None) }).unwrap();
+    }
+    assert_eq!(counts(&i.s), (0, 1, 0));
+    for id in photos {
+        i.s.commit("Badge", Op::SetCullReport { id, report: badge(Some(CullOverride::Select)) }).unwrap();
+    }
+    assert_eq!(counts(&i.s), (1, 1, 0));
+    assert_eq!(start_over(&mut i.s, i.id, 10).end, End::Complete);
+    let restored = i.s.catalog.photo(photos[0]).unwrap();
+    assert_eq!(restored.meta.title, "User's title");
+    assert!(restored.cull_report.as_ref().is_some_and(|r| r.manual.is_some()), "the badge stays on the photo that is put back");
+}

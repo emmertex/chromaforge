@@ -77,7 +77,7 @@ pub struct UnfinishedImport {
 pub struct StartOverCounts {
     /// Photos the import added that are in the library, still to be removed.
     pub photos_to_remove: u64,
-    /// Of those, the ones that have changed since the import (compared with the import's newest `fp` of each): they go, and
+    /// Of those, the ones that have changed since the import (compared with the import's newest `fp` of each; a culling badge set by hand counts too): they go, and
     /// what was changed goes with them.
     pub photos_to_remove_changed_since: u64,
     /// Photos the import added that are not in the library any more.
@@ -90,7 +90,7 @@ pub struct StartOverCounts {
     pub photos_to_restore_gone: u64,
     /// Albums the import added that go (a set or an album with nothing live inside it that stays).
     pub albums_to_remove: u64,
-    /// Of those, the ones that hold a photo that the import did not add: the selection and its order go with the album.
+    /// Of those, the ones that hold a photo that no record of the import is about: the selection and its order go with the album.
     pub albums_to_remove_with_other_photos: u64,
     /// Albums the import added that are kept, because a live album inside them stays (and the folders above those).
     pub albums_kept: u64,
@@ -100,7 +100,8 @@ pub struct StartOverCounts {
     pub stacks_to_remove: u64,
     /// Stacks the import added that are not in the library any more.
     pub stacks_gone: u64,
-    /// Albums that the import did not add (the user's own, or an older import's) that hold photos that go.
+    /// Albums that the import did not add (the user's own, or an older import's) that lose photos: ones that go, and ones
+    /// that the import put into them.
     pub other_albums_holding_removed: u64,
     /// Virtual copies that the import did not add, made from photos that go.
     pub other_copies_of_removed: u64,
@@ -180,7 +181,7 @@ impl UnfinishedImport {
         crate::lightroom_catalog::key(&self.source) == crate::lightroom_catalog::key(source)
     }
 
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         let what = match (self.kind, self.state) {
             (ImportKind::StartOver, UnfinishedState::Damaged) => "being taken back, and damaged",
             (ImportKind::StartOver, _) => "being taken back, and not finished",
@@ -189,7 +190,8 @@ impl UnfinishedImport {
             (_, UnfinishedState::Failed) => "stopped by an error",
             (_, UnfinishedState::Damaged) => "damaged",
         };
-        format!("{} ({}, {what})", self.import, self.source)
+        let source = if self.source.is_empty() { "a catalog whose name can't be read" } else { &self.source };
+        format!("{} ({source}, {what})", self.import)
     }
 }
 
@@ -217,8 +219,8 @@ impl ImportQuestion {
             Self::Discard { import, source, counts: c } => format!(
                 "this takes back import {import} of {source}: {} photos are removed, of which {} have changed since the import and \
                  those changes are lost; {} photos go back to what they were, {} that have changed since keep their current \
-                 version; {} albums and {} stacks are removed, {} of the albums with photos that stay; {} other albums and {} other \
-                 virtual copies hold or come from photos that go. Run it again with `confirmDiscard`: true to go on",
+                 version; {} albums and {} stacks are removed, {} of the albums with photos that stay; {} other albums lose photos, and \
+                 {} other virtual copies come from photos that go. Run it again with `confirmDiscard`: true to go on",
                 c.photos_to_remove,
                 c.photos_to_remove_changed_since,
                 c.photos_to_restore,

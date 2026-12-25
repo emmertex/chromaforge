@@ -161,12 +161,7 @@ pub(super) struct Written {
 
 /// Bring the journal's tables in line with `cat`, writing only what differs from `before` (`full`: everything, into empty
 /// tables). A chunk's rows never change once written; its before-images and exceptions go when the import ends.
-pub(super) fn write(
-    txn: &redb::WriteTransaction,
-    before: &BTreeMap<ImportId, Arc<ImportRecord>>,
-    cat: &Catalog,
-    full: bool,
-) -> Result<Written> {
+pub(super) fn write(txn: &redb::WriteTransaction, before: &BTreeMap<ImportId, Arc<ImportRecord>>, cat: &Catalog, full: bool) -> Result<Written> {
     let now = cat.imports();
     let mut out = Written::default();
     let mut ht = txn.open_table(IMPORT_HEADER).map_err(dberr)?;

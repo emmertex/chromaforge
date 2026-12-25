@@ -271,7 +271,7 @@ fn a_photo_whose_record_is_too_large_to_keep_is_left_out_like_a_rejected_update_
     assert_eq!(ended.counts.too_large, 1);
     let rec = s.catalog.import(ended.import).unwrap();
     let row = rec.chunks.values().flat_map(|c| c.photos.iter()).find(|r| r.photo == Some(id)).unwrap();
-    assert_eq!((row.added, row.skipped, row.fp), (false, false, None), "a bound row, as for a rejected update");
+    assert_eq!((row.added, row.skipped, row.fp), (false, true, None), "left out, and the library's photo named");
     let live = s.catalog.photo(id).unwrap();
     assert_eq!(live.meta.keywords.len(), 4000, "the photo was left as it was");
     assert_eq!(live.rating, (src_rating(&s, 2) + 1) % 6, "not updated");

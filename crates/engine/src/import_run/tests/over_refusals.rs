@@ -431,3 +431,39 @@ fn a_restored_record_names_the_profile_the_shared_store_renamed_it_to_if_the_sto
 fn live(s: &Session, id: PhotoId) -> lcc_catalog::Photo {
     (**s.catalog.photo(id).unwrap()).clone()
 }
+
+/// A library whose newest rows are lost, with the before-image that belongs to them still there: nothing says how the import left
+/// the photo, so nobody can tell whether it has changed since, and it stays as it is.
+#[test]
+fn a_before_image_whose_photo_has_no_row_is_not_put_back() {
+    let src = Src::masters(2, 0);
+    let before = Before { masters: src.masters.iter().map(|m| (m.id, Was::Different)).collect(), existing_album: None };
+    let (dir, mut s) = library("no-row", &src, &before);
+    let mut run = s.begin_import(begin_source(true), RunOptions::default()).unwrap();
+    run.set_chunk_rows(1);
+    let id = run.import();
+    let mut synth = Synth::new(src.clone());
+    while s.catalog.import(id).is_none_or(|r| r.before.len() < 2) {
+        assert!(!matches!(run.step(&mut s, TurnHost::Frame, &mut synth), Step::Ended(_)));
+    }
+    drop(run);
+    let photos = [10, 20].map(|m| master(&s, &src, m));
+    s.commit("Rate", Op::SetRating { id: photos[1], rating: 5 }).unwrap();
+    s.close_library().unwrap();
+    drop(s);
+    {
+        let table: redb::TableDefinition<(u128, u64), &[u8]> = redb::TableDefinition::new("import_chunk");
+        let db = redb::Database::open(dir.join(lcc_catalog::library_files::DB_FILE)).unwrap();
+        let w = db.begin_write().unwrap();
+        assert!(w.open_table(table).unwrap().remove((id.0, 1u64)).unwrap().is_some());
+        w.commit().unwrap();
+    }
+    let mut s = reopen(&dir);
+    assert!(!s.catalog.import_is_damaged(id), "nothing tells that the last rows are missing");
+    let ended = start_over(&mut s, id, 10);
+    assert_eq!((ended.end, ended.counts.photos_restored), (End::Complete, 1));
+    assert_eq!(ended.result.unwrap().kept_changed_since, 1);
+    assert_eq!(s.catalog.photo(photos[0]).unwrap().meta.title, "User's title");
+    let kept = s.catalog.photo(photos[1]).unwrap();
+    assert_eq!((kept.meta.title.as_str(), kept.rating), ("Title 2", 5));
+}

@@ -19,16 +19,17 @@
 //! group is never found by dividing by 50: a group holds between 1 and [`GROUP_MAX`] photos and closes early when its
 //! records are large.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use lcc_catalog::imports::{
     BeforeChunk, BeforeGroup, COUNTER_EXAMPLE_BYTES_MAX, COUNTER_EXAMPLES_MAX, COUNTER_KEYS_MAX, ChunkRows, ExceptionChunk, ExceptionCounter,
-    ExceptionKind, GROUP_MAX, PhotoRow,
+    ExceptionKind, GROUP_MAX, ImportRecord, PhotoRow,
 };
 use lcc_catalog::record::{fp, fp_when_added};
 use lcc_catalog::{AlbumId, Catalog, Op, Photo, PhotoId};
 
+use super::plan::{Ticker, changed_since, newest_fps};
 use super::unit::{Record, Unit};
 use crate::before_group::{GroupError, PackLimits, pack_group_with, pack_groups_with};
 
@@ -153,8 +154,27 @@ pub(super) fn repin(units: &mut [Unit], cat: &Catalog) -> bool {
 
 // ---- rows
 
-/// The rows of the chunk, in the order of the units.
-pub(super) fn rows_of(units: &[Unit]) -> Result<ChunkRows, Unfit> {
+/// The photos of `units` that this import (`rec`) has replaced before and that have changed since: their `fp` is not the one of
+/// the import's newest row of them. With each, that `fp`. An update replaces them all the same (that is what the import was told to
+/// do), but their new row keeps the older `fp`: the photo goes on counting as changed, so that taking the import back leaves it as
+/// it is instead of putting back the record from before both updates, without what the user did in between.
+pub(super) fn changed_between(cat: &Catalog, rec: Option<&ImportRecord>, units: &[Unit], has_before: &HashSet<PhotoId>) -> HashMap<PhotoId, u64> {
+    let again = |u: &Unit| match &u.record {
+        Record::ReplacePhoto { live, .. } if has_before.contains(&live.id) => Some(live.id),
+        _ => None,
+    };
+    let again: HashSet<PhotoId> = units.iter().filter_map(again).collect();
+    // (hardly ever one: two images of the source that are one file)
+    if again.is_empty() {
+        return HashMap::new();
+    }
+    let mut newest = rec.and_then(|rec| newest_fps(rec, Some(&again), &mut Ticker::new(None))).unwrap_or_default();
+    newest.retain(|id, fp| cat.photo(*id).is_some_and(|live| changed_since(live, Some(*fp))));
+    newest
+}
+
+/// The rows of the chunk, in the order of the units. `changed`: [`changed_between`].
+pub(super) fn rows_of(units: &[Unit], changed: &HashMap<PhotoId, u64>) -> Result<ChunkRows, Unfit> {
     let mut rows = ChunkRows::default();
     for u in units {
         match &u.record {
@@ -177,7 +197,7 @@ pub(super) fn rows_of(units: &[Unit]) -> Result<ChunkRows, Unfit> {
                     photo: Some(merged.id),
                     added: false,
                     skipped: false,
-                    fp: Some(fp),
+                    fp: Some(changed.get(&merged.id).copied().unwrap_or(fp)),
                 });
             }
             Record::BoundPhoto { identity, photo } => {
@@ -190,8 +210,15 @@ pub(super) fn rows_of(units: &[Unit]) -> Result<ChunkRows, Unfit> {
                     fp: None,
                 });
             }
-            Record::SkippedPhoto { identity } => {
-                rows.photos.push(PhotoRow { identity: identity.clone(), source_id: u.source_id, photo: None, added: false, skipped: true, fp: None });
+            Record::SkippedPhoto { identity, photo } => {
+                rows.photos.push(PhotoRow {
+                    identity: identity.clone(),
+                    source_id: u.source_id,
+                    photo: *photo,
+                    added: false,
+                    skipped: true,
+                    fp: None,
+                });
             }
             Record::Album { row, .. } => rows.albums.extend(row.iter().cloned()),
             Record::Stack { row, .. } => rows.stacks.extend(row.iter().cloned()),

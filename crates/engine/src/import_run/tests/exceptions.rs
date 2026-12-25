@@ -98,7 +98,7 @@ fn a_name_with_newlines_quotes_and_odd_characters_is_one_json_line() {
 
 #[test]
 fn a_file_that_cannot_be_written_before_complete_fails_the_import_and_nothing_is_dropped_and_continue_writes_it() {
-    for (action, kind) in [(Action::Full, FailKind::DiskFull), (Action::Fail, FailKind::Internal)] {
+    for (action, kind) in [(Action::Full, FailKind::DiskFull), (Action::Fail, FailKind::LogWriteFailed)] {
         let mut src = Src::masters(6, 0);
         src.master_mut(30).poison = true;
         let opts = RunOptions { on_rejected: OnRejected::Skip, skip_record: None };
@@ -150,7 +150,7 @@ fn a_file_that_cannot_be_written_after_a_cancel_or_a_failure_is_logged_and_the_e
     fault::arm_point("exceptions.write", 0, Action::Fail);
     let again = finish(&mut s, &mut run, &mut synth);
     fault::disarm_points();
-    assert_eq!((again.end, again.file), (End::Failed(FailKind::RecordRejected), FileOutcome::Failed(FailKind::Internal)));
+    assert_eq!((again.end, again.file), (End::Failed(FailKind::RecordRejected), FileOutcome::Failed(FailKind::LogWriteFailed)));
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn a_linked_interop_folder_does_not_receive_the_file() {
         std::os::unix::fs::symlink(outside.path(), dir.join("Interop")).unwrap();
         let mut run = s.begin_import(begin_source(false), RunOptions::default()).unwrap();
         let ended = finish(&mut s, &mut run, &mut Synth::new(src));
-        assert_eq!(ended.end, End::Failed(FailKind::Internal));
+        assert_eq!(ended.end, End::Failed(FailKind::LogWriteFailed));
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 }

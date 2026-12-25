@@ -14,20 +14,23 @@
 //! since".
 //!
 //! **Changed since** means: the live record's `fp` (see `lcc_catalog::record::fp`) is not the `fp` of the newest row of this
-//! import that has one. It says nothing of who changed it, or why: the wording to the user is "changed since", never "edited by
-//! you". A photo whose `fp` cannot be worked out counts as changed (the safe direction: an updated photo is kept as it is).
+//! import that has one ([`super::plan::changed_since`]). It says nothing of who changed it, or why: the wording to the user is
+//! "changed since", never "edited by you". A photo whose `fp` cannot be worked out counts as changed (the safe direction: an
+//! updated photo is kept as it is). A photo that goes counts as changed for a culling badge too, which is lost with it.
 //!
 //! **Gone.** A photo, an album or a stack that is not in the library any more is counted apart in every group (the user
 //! deleted it, or an earlier try of the start over removed it); it is never an error and is passed over by the run.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 
 use lcc_catalog::imports::{ImportKind, ImportStatus};
-use lcc_catalog::record::fp;
 use lcc_catalog::{Catalog, PhotoId};
 
-use super::plan::{Ticker, added_photos, albums_plan, before_from, newest_fps, removable_from, stacks_plan};
+use super::plan::{
+    Ticker, added_photos, albums_plan, appended_members, before_from, changed_since, loses_changes, newest_fps, photos_of_rows, removable_from,
+    stacks_plan,
+};
 use lcc_catalog::imports::{ChunkNo, Cursor, ImportId};
 
 pub use crate::import_question::StartOverCounts;
@@ -43,24 +46,26 @@ pub enum CountsRefusal {
 }
 
 /// What of a start over is still to do, from the header's kind and cursor.
-struct Left {
+pub(super) struct Left {
     /// Albums and stacks still to remove.
-    albums: bool,
+    pub albums: bool,
+    /// The albums that lose what the import appended are those after this one (`None`: all have lost it).
+    pub strip_after: Option<Option<u64>>,
     /// Where the photos still to remove begin (`None`: none are left).
-    remove_from: Option<(ChunkNo, u64)>,
+    pub remove_from: Option<(ChunkNo, u64)>,
     /// Where the photos still to restore begin.
-    restore_from: (ChunkNo, u64),
+    pub restore_from: (ChunkNo, u64),
 }
 
-fn left(kind: ImportKind, cursor: Cursor) -> Left {
-    let all = Left { albums: true, remove_from: Some((0, 0)), restore_from: (0, 0) };
+pub(super) fn left(kind: ImportKind, cursor: Cursor) -> Left {
+    let all = Left { albums: true, strip_after: Some(None), remove_from: Some((0, 0)), restore_from: (0, 0) };
     if kind == ImportKind::Import {
         return all;
     }
     match cursor {
-        Cursor::StripAlbums { .. } => Left { albums: false, ..all },
-        Cursor::RemovePhotos { chunk, row } => Left { albums: false, remove_from: Some((chunk, row)), restore_from: (0, 0) },
-        Cursor::RestorePhotos { chunk, index } => Left { albums: false, remove_from: None, restore_from: (chunk, index) },
+        Cursor::StripAlbums { after } => Left { albums: false, strip_after: Some(after), ..all },
+        Cursor::RemovePhotos { chunk, row } => Left { albums: false, strip_after: None, remove_from: Some((chunk, row)), restore_from: (0, 0) },
+        Cursor::RestorePhotos { chunk, index } => Left { albums: false, strip_after: None, remove_from: None, restore_from: (chunk, index) },
         _ => all,
     }
 }
@@ -112,22 +117,20 @@ pub(super) fn count(cat: &Catalog, import: ImportId, t: &mut Ticker<'_>) -> Opti
     }
     let added = added_photos(rec, t)?;
     let newest = newest_fps(rec, None, t)?;
-    // whether the live record is what the import's newest row says: if not, it changed since
-    let unchanged = |id: PhotoId| -> bool { cat.photo(id).is_some_and(|p| fp(p).ok().is_some_and(|now| newest.get(&id) == Some(&now))) };
 
     // the photos that go
     let mut going: HashSet<PhotoId> = HashSet::new();
     if let Some((chunk, row)) = todo.remove_from {
-        for (_, _, id, live) in removable_from(rec, cat, chunk, row) {
+        for (_, _, id, _) in removable_from(rec, cat, chunk, row) {
             if t.tick() {
                 return None;
             }
-            if !live {
+            let Some(live) = cat.photo(id) else {
                 c.photos_to_remove_gone = c.photos_to_remove_gone.saturating_add(1);
                 continue;
-            }
+            };
             c.photos_to_remove = c.photos_to_remove.saturating_add(1);
-            if !unchanged(id) {
+            if loses_changes(live, newest.get(&id).copied()) {
                 c.photos_to_remove_changed_since = c.photos_to_remove_changed_since.saturating_add(1);
             }
             going.insert(id);
@@ -139,14 +142,14 @@ pub(super) fn count(cat: &Catalog, import: ImportId, t: &mut Ticker<'_>) -> Opti
         if t.tick() {
             return None;
         }
-        if cat.photo(id).is_none() {
-            c.photos_to_restore_gone = c.photos_to_restore_gone.saturating_add(1);
-        } else if added.contains(&id) {
+        match cat.photo(id) {
+            None => c.photos_to_restore_gone = c.photos_to_restore_gone.saturating_add(1),
             // (an update of a photo the import added: nothing is put back on it)
-        } else if unchanged(id) {
-            c.photos_to_restore = c.photos_to_restore.saturating_add(1);
-        } else {
-            c.photos_kept_changed_since = c.photos_kept_changed_since.saturating_add(1);
+            Some(_) if added.contains(&id) => {}
+            Some(live) if changed_since(live, newest.get(&id).copied()) => {
+                c.photos_kept_changed_since = c.photos_kept_changed_since.saturating_add(1);
+            }
+            Some(_) => c.photos_to_restore = c.photos_to_restore.saturating_add(1),
         }
     }
 
@@ -159,13 +162,15 @@ pub(super) fn count(cat: &Catalog, import: ImportId, t: &mut Ticker<'_>) -> Opti
     if todo.albums {
         c.albums_to_remove = plan.going.len() as u64;
         c.stacks_to_remove = stacks.live.len() as u64;
+        // (the import puts photos into its albums that were in the library before it: they are no sign of the user)
+        let ours = photos_of_rows(rec, t)?;
         for a in &plan.going {
             if t.tick() {
                 return None;
             }
-            // (a member that the import did not add: the user's own)
+            // (a member that no row of the import names: the user's own)
             let holds_other = match cat.album(*a) {
-                Some(al) => !all_in(&al.photos, &added, t)?,
+                Some(al) => !all_in(&al.photos, &ours, t)?,
                 None => false,
             };
             if holds_other {
@@ -174,9 +179,10 @@ pub(super) fn count(cat: &Catalog, import: ImportId, t: &mut Ticker<'_>) -> Opti
         }
     }
 
-    // what is the user's: albums that hold photos that go, and copies made from them
+    // what is the user's: albums that hold photos that go or that the import appended, and copies made from them
     let import_albums: HashSet<_> = plan.going.iter().chain(plan.kept.iter()).copied().collect();
-    if !going.is_empty() {
+    let appended = if todo.strip_after.is_some() { appended_members(rec) } else { HashMap::new() };
+    if !going.is_empty() || !appended.is_empty() {
         for a in cat.albums() {
             if t.tick() {
                 return None;
@@ -184,7 +190,12 @@ pub(super) fn count(cat: &Catalog, import: ImportId, t: &mut Ticker<'_>) -> Opti
             if import_albums.contains(&a.id) || a.folder || a.smart.is_some() {
                 continue;
             }
-            if any_in(&a.photos, &going, t)? {
+            let extra = appended.get(&a.id).filter(|_| todo.strip_after.flatten().is_none_or(|after| a.id.0 > after));
+            let loses_extra = match extra {
+                Some(extra) => any_in(&a.photos, extra, t)?,
+                None => false,
+            };
+            if loses_extra || any_in(&a.photos, &going, t)? {
                 c.other_albums_holding_removed = c.other_albums_holding_removed.saturating_add(1);
             }
         }

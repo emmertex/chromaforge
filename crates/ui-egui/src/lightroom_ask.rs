@@ -180,7 +180,11 @@ fn path(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(egui::RichText::new(text).color(dim)).wrap_mode(egui::TextWrapMode::Wrap).selectable(true));
 }
 
+/// The catalog's file name. (A damaged record of an import can have lost it.)
 fn file_name(source: &str) -> String {
+    if source.is_empty() {
+        return tr("A catalog whose name can't be read").to_string();
+    }
     source.rsplit(['/', '\\']).next().unwrap_or(source).to_string()
 }
 
@@ -282,7 +286,9 @@ fn unfinished_body(
         for (n, import) in imports.iter().enumerate() {
             ui.add_space(6.0);
             ui.add(egui::Label::new(egui::RichText::new(file_name(&import.source)).strong()).wrap());
-            path(ui, &import.source);
+            if !import.source.is_empty() {
+                path(ui, &import.source);
+            }
             line(ui, state_text(import));
             ui.horizontal_wrapped(|ui| {
                 let mut button = |ui: &mut egui::Ui, id: &str, label: &str, hint: &str, what: Answer| {
@@ -328,15 +334,15 @@ fn discard_lines(c: &StartOverCounts) -> Vec<String> {
         }
     };
     let n = c.photos_to_remove_changed_since;
-    say(n, tr_format!("Of those, edited since the import, and those edits are lost: {count}.", count = n));
+    say(n, tr_format!("Of those, changed since the import, and those changes are lost: {count}.", count = n));
     let n = c.photos_to_restore;
     say(n, tr_format!("Photos that go back to what they were before the import: {count}.", count = n));
     let n = c.photos_kept_changed_since;
-    say(n, tr_format!("Updated photos that you have edited since, which stay as they are now: {count}.", count = n));
+    say(n, tr_format!("Updated photos that have changed since, which stay as they are now: {count}.", count = n));
     let n = c.albums_to_remove;
     say(n, tr_format!("Collections and collection sets removed: {count}.", count = n));
     let n = c.albums_to_remove_with_other_photos;
-    say(n, tr_format!("Of those, collections you have added other photos to (the photos stay): {count}.", count = n));
+    say(n, tr_format!("Of those, collections that also hold other photos (the photos stay): {count}.", count = n));
     let n = c.stacks_to_remove;
     say(n, tr_format!("Stacks removed: {count}.", count = n));
     let n = c.other_albums_holding_removed;
@@ -362,13 +368,13 @@ pub(crate) fn complete_message(report: &Value) -> String {
 }
 
 pub(crate) fn taken_back_message(report: &Value) -> String {
-    let (run, end) = (report.field("thisRun"), report.field("result"));
-    let (removed, restored, kept) = (count(run, "photosRemoved"), count(end, "restored"), count(end, "keptChangedSince"));
+    let end = report.field("result");
+    let (removed, restored, kept) = (count(end, "removed"), count(end, "restored"), count(end, "keptChangedSince"));
     let mut text =
         tr_format!("Import taken back: {removed} photos removed, {restored} put back as they were", removed = removed, restored = restored);
     if kept > 0 {
         text.push_str("; ");
-        text.push_str(&tr_format!("{kept} edited since then and left as they are", kept = kept));
+        text.push_str(&tr_format!("{kept} changed since then and left as they are", kept = kept));
     }
     text
 }
@@ -435,7 +441,15 @@ pub(crate) fn result_dialog(report: &Value, summary: &str) -> Dialog {
 pub(crate) fn stopped_dialog(report: &Value, taking_back: bool, command: &str, params: Value) -> Dialog {
     let failure = serde_json::from_value::<FailKind>(report.field("failure").clone()).ok();
     let rejected = report.get("rejected").filter(|r| r.is_object());
+    // (nothing is left to go on with: all of it is done, and only the save is missing)
+    let unsaved = report.field("unsaved").as_bool().unwrap_or(false);
     let summary = match (taking_back, failure) {
+        (true, _) if unsaved => {
+            tr("The import is taken back, but this catalog is not saved yet. It is saved as soon as its drive can be written.").to_string()
+        }
+        (false, _) if unsaved => {
+            tr("The import is complete, but this catalog is not saved yet. It is saved as soon as its drive can be written.").to_string()
+        }
         (_, Some(FailKind::DiskFull)) => tr("The drive of this catalog is full. Free some space, then continue.").to_string(),
         (_, Some(FailKind::LogWriteFailed)) => tr("This catalog could not be saved. Check its drive, then continue.").to_string(),
         (false, Some(FailKind::RecordRejected)) => match rejected {
@@ -449,15 +463,16 @@ pub(crate) fn stopped_dialog(report: &Value, taking_back: bool, command: &str, p
         (true, _) => tr("Taking the import back was stopped by an internal error. The log has the details.").to_string(),
         (false, _) => tr("The import was stopped by an internal error. The log has the details.").to_string(),
     };
-    let recorded = taking_back || report.field("recorded").as_bool().unwrap_or(false);
-    let mut lines = vec![
-        match (recorded, taking_back) {
-            (_, true) => tr("What it did so far stays done."),
-            (true, _) => tr("What it brought in so far stays."),
-            (false, _) => tr("Nothing was imported."),
-        }
-        .to_string(),
-    ];
+    let recorded = !unsaved && (taking_back || report.field("recorded").as_bool().unwrap_or(false));
+    let mut lines: Vec<String> = match (recorded, taking_back) {
+        _ if unsaved => None,
+        (_, true) => Some(tr("What it did so far stays done.")),
+        (true, _) => Some(tr("What it brought in so far stays.")),
+        (false, _) => Some(tr("Nothing was imported.")),
+    }
+    .map(str::to_string)
+    .into_iter()
+    .collect();
     if !taking_back {
         lines.extend(details(report));
     }
@@ -477,7 +492,8 @@ pub(crate) fn stopped_dialog(report: &Value, taking_back: bool, command: &str, p
     Dialog::LightroomStopped {
         summary,
         details: lines,
-        goes_on: recorded.then(|| (command.to_string(), params)),
+        // (one that is taken back so that another can begin: that one still can)
+        goes_on: (recorded || (unsaved && taking_back && command == IMPORT)).then(|| (command.to_string(), params)),
         rejected: rejected.map(|r| json!({"phase": r.field("phase"), "sourceId": r.field("sourceId")})),
     }
 }

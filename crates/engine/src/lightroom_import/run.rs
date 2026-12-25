@@ -31,7 +31,7 @@ use super::{FORGET, IMPORT, OnInterrupted, Request, START_OVER};
 use crate::activity::{Cancel, TaskGuard};
 use crate::cmd::bad;
 use crate::import_question::{ImportQuestion, Space, UnfinishedImport, UnfinishedState};
-use crate::import_run::{Blocking, Cannot, ContinueRefusal, ForgetOutcome, ForgetRefusal, ImportState, StartOverRefusal};
+use crate::import_run::{Blocking, Cannot, ContinueRefusal, ForgetOutcome, ForgetRefusal, ImportState, StartOverRefusal, ride_out};
 use crate::import_turn::{Refused, Wait};
 use crate::lightroom_catalog::key;
 use crate::{EngineError, Result, Session};
@@ -196,11 +196,7 @@ fn drive(s: &mut Session, mut job: Job, row: &TaskGuard) -> Result<Value> {
     loop {
         match job.step(s, host) {
             JobStep::Done(result) => return result,
-            JobStep::Waits(Wait::Backup) => {
-                let _ = s.poll_backup();
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            JobStep::Waits(why) => return Err(waits(why)),
+            JobStep::Waits(why) => ride_out(s, why).map_err(waits)?,
             JobStep::Working => {
                 let (_, done, total) = job.progress();
                 row.progress(done, total);

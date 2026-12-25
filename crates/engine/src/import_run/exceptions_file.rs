@@ -1,12 +1,12 @@
 //! The exceptions file of an import: `Interop/lightroom-import-<id>.exceptions.jsonl`.
 //!
 //! It is **made from the stored rows** (the exceptions of every chunk of the journal) when an import completes, is cancelled
-//! or fails, and by Forget. It is a derived report, never read by anything, and may be made again. One JSON object a line,
+//! or fails, and by Forget. It is a derived report, which nothing but the making of the next one reads, and may be made again. One JSON object a line,
 //! each with a closed `type`:
 //!
 //! | `type` | fields |
 //! |---|---|
-//! | `warning` | `text`: something about the source as a whole, first in the file (only of the run that wrote the file) |
+//! | `warning` | `text`: something about the source as a whole, first in the file (of the run that wrote the file; Forget keeps those that are there) |
 //! | `exception` | `kind`, `sourceId`, `name`, `reason` (the reason is for the reader; it can hold numbers that differ from run to run) |
 //! | `counter` | `kind`, `field`, `count`, `examples` |
 //! | `overflow` | `chunk`, `count`: counted under keys past the caps of the chunk, which have no counter of their own |
@@ -17,18 +17,16 @@
 //! written as JSON strings.
 
 use std::collections::BTreeSet;
-use std::io::Write;
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use lcc_catalog::imports::{ChunkNo, FailKind, ImportId, ImportRecord};
-use serde::Serialize;
-
-/// The folder of the exceptions files in a library.
-const FOLDER: &str = "Interop";
+use lcc_catalog::library_files::INTEROP_DIR;
+use serde::{Deserialize, Serialize};
 
 /// Where the exceptions file of `import` is in the library `dir`.
 pub fn exceptions_path(dir: &Path, import: ImportId) -> PathBuf {
-    dir.join(FOLDER).join(format!("lightroom-import-{import}.exceptions.jsonl"))
+    dir.join(INTEROP_DIR).join(format!("lightroom-import-{import}.exceptions.jsonl"))
 }
 
 /// What a file holds, in lines.
@@ -51,7 +49,8 @@ impl Written {
     }
 }
 
-/// Why the file was not written: [`FailKind::DiskFull`] for a full drive, [`FailKind::Internal`] for anything else.
+/// Why the file was not written: [`FailKind::DiskFull`] for a full drive, [`FailKind::LogWriteFailed`] for anything else (the library's
+/// folder can't be written: read only, no permission, a drive that went away).
 #[derive(Debug)]
 pub struct FileError {
     pub kind: FailKind,
@@ -68,7 +67,7 @@ fn file_error(source: std::io::Error) -> FileError {
     let kind = if matches!(source.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) {
         FailKind::DiskFull
     } else {
-        FailKind::Internal
+        FailKind::LogWriteFailed
     };
     FileError { kind, source }
 }
@@ -117,6 +116,31 @@ fn put(w: &mut dyn Write, line: &Line<'_>) -> std::io::Result<()> {
     w.write_all(b"\n")
 }
 
+/// The most of a file that is looked through for its warnings, which come first in it.
+const WARNINGS_READ: u64 = 16 << 20;
+
+/// The warnings of the file that is there: they are about the source as a whole and nowhere else, so what makes the file again
+/// without the source (Forget) takes them over. A file that is not there, or cannot be read, has none.
+pub fn warnings_of_file(dir: &Path, import: ImportId) -> Vec<String> {
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "camelCase")]
+    enum Kept {
+        Warning {
+            text: String,
+        },
+        #[serde(other)]
+        Other,
+    }
+    let Ok(file) = std::fs::File::open(exceptions_path(dir, import)) else { return Vec::new() };
+    let lines = std::io::BufReader::new(file.take(WARNINGS_READ)).lines();
+    lines
+        .map_while(|line| match serde_json::from_str(&line.ok()?).ok()? {
+            Kept::Warning { text } => Some(text),
+            Kept::Other => None,
+        })
+        .collect()
+}
+
 /// Write the exceptions file of `rec` into the library `dir`. `unread`: the chunks whose exceptions could not be read when
 /// the library was opened ([`lcc_catalog::Catalog::import_unread_exceptions`]). `warnings`: about the source as a whole.
 pub fn write_exceptions_file(
@@ -126,16 +150,8 @@ pub fn write_exceptions_file(
     unread: &BTreeSet<ChunkNo>,
     warnings: &[String],
 ) -> Result<Written, FileError> {
-    let folder = dir.join(FOLDER);
-    // (a linked folder would send the file somewhere else: refused, as the import index is)
-    match std::fs::symlink_metadata(&folder) {
-        Ok(m) if m.file_type().is_symlink() => {
-            return Err(file_error(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} is a link", folder.display()))));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(&folder).map_err(file_error)?,
-        Err(e) => return Err(file_error(e)),
-    }
+    // (a linked folder would send the file somewhere else: refused, as for the import index)
+    crate::lightroom_archive::prepare_directory(&dir.join(INTEROP_DIR)).map_err(file_error)?;
     point("exceptions.before").map_err(file_error)?;
     let mut written = Written::default();
     lcc_catalog::safe_file::write_atomic_with(&exceptions_path(dir, import), &mut |w| {

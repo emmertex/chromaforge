@@ -239,11 +239,11 @@ fn a_rejected_copy_collection_set_member_list_stack_and_update_is_left_out_in_ea
     // a new master whose add is refused: its copy goes with it (and nothing else changes)
     let w = stop_here("add", &|s| s.master_mut(40).poison = true, &[('m', 40), ('c', 4001)], Phase::Masters);
     assert!(w.ended.counts.chunks > 0);
-    // an update that is refused: the user's record stays, and its row is bound, with no before-image
+    // an update that is refused: the user's record stays, and its row says so and names it, with no before-image
     let w = stop_here("update", &|s| s.master_mut(20).poison = true, &[('m', 20)], Phase::Masters);
     let rec = w.s.catalog.import(w.ended.import).unwrap();
     let row = rec.chunks.values().flat_map(|c| c.photos.iter()).find(|r| r.source_id == 20).unwrap();
-    assert_eq!((row.skipped, row.added, row.fp.is_none(), row.photo.is_some()), (false, false, true, true));
+    assert_eq!((row.skipped, row.added, row.fp.is_none(), row.photo.is_some()), (true, false, true, true));
     stop_here("copy", &|s| s.copies[0].poison = true, &[('c', 4001)], Phase::Copies);
     stop_here("collection", &|s| s.colls[2].poison = true, &[('a', 3)], Phase::Albums);
     // a set that is refused: its collection is made with no parent

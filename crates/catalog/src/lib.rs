@@ -606,6 +606,8 @@ struct Changes {
     broad: u64,
     /// The latest revision made by an op that changed the keyword list ([`Aspects::KEYWORD_LIST`]).
     keyword_list: u64,
+    /// The latest revision made by an op that gave a photo that is there another file.
+    files: u64,
     /// Changes up to this revision are no longer all in `touched`.
     floor: u64,
     /// The revision the last op recorded here made. When the catalog's revision is another, it was set from
@@ -1091,6 +1093,12 @@ impl Catalog {
         Some(if self.changes.keyword_list > revision { photos.with(Aspects::KEYWORD_LIST) } else { photos })
     }
 
+    /// The latest revision at which a photo that was in the library got another file (moved, renamed, relinked): what looks photos
+    /// up by path, and is kept while the library changes, is out of date when this is another number than when it was made.
+    pub fn files_changed_at(&self) -> u64 {
+        self.changes.files
+    }
+
     /// Whether every change since the catalog was at `revision` is remembered photo by photo.
     fn remembers(&self, revision: u64) -> bool {
         self.changes.seen == self.revision && revision <= self.revision && revision >= self.changes.floor && self.changes.broad <= revision
@@ -1152,6 +1160,7 @@ impl Catalog {
         self.forget_other_past();
         let broad = self.changes.broad;
         let keyword_list = self.changes.keyword_list;
+        let files = self.changes.files;
         self.changes.torn = false;
         // (left set when the apply panics: the records are then half changed, whoever catches the panic; an op that goes
         // through afterwards does not make them whole, so what an earlier one left set is remembered)
@@ -1183,6 +1192,7 @@ impl Catalog {
                     }
                     self.changes.broad = broad;
                     self.changes.keyword_list = keyword_list;
+                    self.changes.files = files;
                 }
                 return Err(e);
             }
@@ -1278,6 +1288,9 @@ impl Catalog {
         // An op that changes one photo says which (`photo_mut`, and adding or removing it below). Most other kinds
         // can change what any photo matches or where it sorts: an album's photos or rules, a stack. The keyword
         // list changes only lists of keywords. Listed kind by kind, so a new one has to be put on one side.
+        if matches!(op, Op::SetFile { .. } | Op::Relink { .. }) {
+            self.changes.files = self.revision.saturating_add(1);
+        }
         match &op {
             // (a photo that comes, goes, or changes what it is to the library counts for every tally; so do the
             // rare kinds whose reach nobody has to think about)

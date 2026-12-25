@@ -15,7 +15,64 @@ use lcc_catalog::imports::{FailKind, ImportId, ImportStatus};
 
 use super::{End, StatusWritten};
 use crate::Session;
-use crate::import_turn::{ImportRun, Refusal, Torn, TurnHost, TurnOutcome};
+use crate::import_turn::{ImportRun, Refusal, Torn, TurnHost, TurnOutcome, Wait};
+
+/// What an import and a start over do around each of their steps, in one place.
+pub(super) trait Steps: Sized {
+    /// For the log, when a step panics.
+    const NAME: &'static str;
+    type Step;
+
+    fn core(&self) -> &Core;
+    /// The step that ended the run, if it is over.
+    fn over(&self) -> Option<Self::Step>;
+    fn cancel_wanted(&self) -> bool;
+    /// End as `closed` says.
+    fn close(&mut self, s: &Session, closed: Closed) -> Self::Step;
+
+    /// One step: `logic`, unless the run is over, has lost its library or is to be cancelled. A panic in it (a unit maker's, or the
+    /// run's own) is caught and ends the run ([`Core::after_panic`]). A run that ends lets go of the library at once: another
+    /// may begin while this value is still held.
+    fn stepped(&mut self, s: &mut Session, host: TurnHost, logic: impl FnOnce(&mut Self, &mut Session) -> Self::Step) -> Self::Step {
+        if let Some(last) = self.over() {
+            return last;
+        }
+        let step = crate::guard::catch(Self::NAME, || {
+            if !self.core().is_current(s) {
+                self.close(s, Core::interrupted())
+            } else if self.cancel_wanted() {
+                let closed = self.core().cancelled(s, host);
+                self.close(s, closed)
+            } else {
+                logic(self, s)
+            }
+        });
+        let step = match step {
+            Ok(step) => step,
+            Err(_panic) => {
+                let closed = self.core().after_panic(s);
+                self.close(s, closed)
+            }
+        };
+        if self.over().is_some() {
+            self.core().release(s);
+        }
+        step
+    }
+}
+
+/// Wait, in a caller that has no frame to come back at: a backup that runs is helped on, for a moment. `Err`: a wait that this
+/// thread cannot end (an interaction, another command).
+pub(crate) fn ride_out(s: &mut Session, wait: Wait) -> Result<(), Wait> {
+    match wait {
+        Wait::Backup => {
+            let _ = s.poll_backup();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            Ok(())
+        }
+        Wait::Interaction | Wait::OtherCommand => Err(wait),
+    }
+}
 
 /// How a run ended, before its own result is added to it.
 #[derive(Clone, Debug, PartialEq)]

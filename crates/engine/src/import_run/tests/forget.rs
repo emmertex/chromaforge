@@ -178,7 +178,7 @@ fn a_failed_start_over_says_what_it_had_done_by_its_cursor() {
 
 #[test]
 fn the_exceptions_file_is_made_first_and_if_it_cannot_be_nothing_else_happens() {
-    for (action, kind) in [(Action::Fail, FailKind::Internal), (Action::Full, FailKind::DiskFull)] {
+    for (action, kind) in [(Action::Fail, FailKind::LogWriteFailed), (Action::Full, FailKind::DiskFull)] {
         let (_dir, mut s, id, ..) = interrupted("forget-file-fails", 4);
         let landed = state(&s);
         fault::arm_point("exceptions.write", 0, action);
@@ -283,4 +283,78 @@ fn forgetting_a_damaged_import_leaves_a_library_without_a_notice_that_optimises_
     run.set_chunk_rows(4);
     assert_eq!(finish(&mut s, &mut run, &mut Synth::new(src.clone())).end, End::Complete);
     assert_eq!(canonical(&s.catalog), expected(&src, &before, true, &no_left_out()));
+}
+
+#[test]
+fn forget_keeps_the_warnings_of_the_file_that_is_there() {
+    let (_dir, mut s, id, ..) = interrupted("forget-warnings", 4);
+    let rec = s.catalog.import(id).unwrap().clone();
+    let said = ["one table could not be read".to_string(), "a name with \"quotes\"\nand a line".to_string()];
+    crate::import_run::exceptions_file::write_exceptions_file(s.catalog_dir().unwrap(), id, &rec, &Default::default(), &said).unwrap();
+    let FileOutcome::Written(w) = forgotten(forget(&mut s, id)).file else { panic!("no file") };
+    assert_eq!(w.warnings, 2);
+    let text = std::fs::read_to_string(exceptions_path(s.catalog_dir().unwrap(), id)).unwrap();
+    let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let texts: Vec<&str> = lines.iter().filter(|l| l["type"] == "warning").map(|l| l["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, said);
+}
+
+const CHILD: &str = "import_run::tests::forget::child_that_ends_in_a_forget";
+
+/// The process ends at each point that a Forget passes: the import is then forgotten, or is as it was and can be forgotten.
+#[test]
+fn a_process_that_ends_in_a_forget_leaves_an_import_that_is_forgotten_or_can_be() {
+    let landed = |s: &Session, id| (dump(&s.catalog), s.catalog.import(id).unwrap().chunks.clone());
+    let points = {
+        let (_dir, mut s, id, ..) = interrupted("forget-kill-points", 4);
+        fault::start_listing();
+        forgotten(forget(&mut s, id));
+        numbered(fault::take_passed())
+    };
+    for must in ["exceptions.written", "turn.applied", "checkpoint.before-commit"] {
+        assert!(points.iter().any(|(p, _)| *p == must), "{must}: {points:?}");
+    }
+    let mut left_as_it_was = 0;
+    for (point, nth) in points {
+        let (dir, s, id, ..) = interrupted("forget-kill", 4);
+        let want = landed(&s, id);
+        drop(s);
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CHILD, "--ignored", "--test-threads=1", "--nocapture"])
+            .env("IMPORT_RUN_KILL_DIR", dir.path())
+            .env("IMPORT_RUN_KILL_POINT", point)
+            .env("IMPORT_RUN_KILL_NTH", nth.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!child.success(), "{point}#{nth}: the child was to end there");
+        let mut s = reopen(&dir);
+        assert_eq!(landed(&s, id), want, "{point}#{nth}: what came in stays, with its rows");
+        if status(&s, id) != ImportStatus::Forgotten {
+            left_as_it_was += 1;
+            assert!(!s.catalog.import(id).unwrap().before.is_empty(), "{point}#{nth}: not forgotten, so it can still be taken back");
+            forgotten(forget(&mut s, id));
+        }
+        assert!(s.unfinished_imports().is_empty(), "{point}#{nth}");
+        assert!(exceptions_path(s.catalog_dir().unwrap(), id).exists(), "{point}#{nth}");
+    }
+    assert!(left_as_it_was > 0);
+}
+
+/// The child: opens the library the parent made, arms an abort at the point, and forgets its import.
+#[test]
+#[ignore = "the child of a_process_that_ends_in_a_forget_leaves_an_import_that_is_forgotten_or_can_be"]
+fn child_that_ends_in_a_forget() {
+    let (Some(dir), Some(point), Some(nth)) =
+        (std::env::var_os("IMPORT_RUN_KILL_DIR"), std::env::var("IMPORT_RUN_KILL_POINT").ok(), std::env::var("IMPORT_RUN_KILL_NTH").ok())
+    else {
+        return;
+    };
+    let mut s = Session::new().with_fs();
+    s.open_library(&dir, false).unwrap();
+    let id = the_import(&s);
+    fault::arm_point(Box::leak(point.clone().into_boxed_str()), nth.parse().unwrap(), Action::Abort);
+    let outcome = forget(&mut s, id);
+    panic!("the process was to end at `{point}`, and the Forget ended {outcome:?}");
 }

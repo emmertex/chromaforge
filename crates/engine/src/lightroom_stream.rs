@@ -396,7 +396,7 @@ fn left_out(source_id: i64, name: &str, identity: &str, kind: ExceptionKind, rea
     Unit {
         source_id,
         name: name.into(),
-        record: Record::SkippedPhoto { identity: identity.into() },
+        record: Record::SkippedPhoto { identity: identity.into(), photo: None },
         lines: vec![ExceptionLine { kind, source_id, name: name.into(), reason: reason.into() }],
         counts: Vec::new(),
         after,
@@ -597,6 +597,10 @@ struct Lookups {
     by_path: HashMap<String, PhotoId>,
     /// The photos from this id on are not in `by_path` yet.
     next_photo: PhotoId,
+    /// [`Catalog::files_changed_at`] when `by_path` was made.
+    files_at: u64,
+    /// How many photos the library had when `by_path` was last brought up to date.
+    photos: usize,
 }
 
 /// The library's photo of each image that an import (other than `except`) has a row for, by the image's identity: the newest
@@ -640,6 +644,8 @@ impl Lookups {
             next_chunk: 0,
             by_path: HashMap::new(),
             next_photo: PhotoId(0),
+            files_at: cat.files_changed_at(),
+            photos: 0,
         }
     }
 
@@ -658,6 +664,25 @@ impl Lookups {
                 self.next_chunk = no.saturating_add(1);
             }
         }
+        // (a photo that was given another file while the import ran: one that has the path now may not be known by it)
+        if self.files_at != cat.files_changed_at() {
+            self.files_at = cat.files_changed_at();
+            self.next_photo = PhotoId(0);
+        }
+        self.new_paths(cat);
+        // (more photos or fewer than the new ones account for: a deletion was undone, say, and the photo has the id it had)
+        if self.photos != cat.len() {
+            self.next_photo = PhotoId(0);
+            self.new_paths(cat);
+        }
+    }
+
+    /// Take the paths of the photos from `next_photo` on into `by_path`: all of them anew when it is the first.
+    fn new_paths(&mut self, cat: &Catalog) {
+        if self.next_photo == PhotoId(0) {
+            self.by_path.clear();
+            self.photos = 0;
+        }
         for p in cat.photos_from(self.next_photo) {
             if p.copy_of.is_none()
                 && !self.added.contains(&p.id)
@@ -665,6 +690,7 @@ impl Lookups {
             {
                 self.by_path.insert(key(path), p.id);
             }
+            self.photos = self.photos.saturating_add(1);
             self.next_photo = PhotoId(p.id.0.saturating_add(1));
         }
     }

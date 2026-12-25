@@ -1382,6 +1382,16 @@ impl Session {
         "sync.take",
     ];
 
+    /// Whether an import of this library runs or is not over (interrupted, cancelled, failed, damaged). What fills in photos by
+    /// itself waits until it is: a photo that has changed since the import touched it is not put back when the import is taken
+    /// back, and one that was added would be reported as changed by the user.
+    pub fn photos_wait_for_import(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.import_active() || !self.unfinished_imports().is_empty();
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
     /// The web build builds no backup beside the session and restores through its host.
     #[cfg(target_arch = "wasm32")]
     pub fn backup_running(&self) -> bool {
@@ -1659,7 +1669,7 @@ impl Session {
         self.mark_batch(&mut op);
         let fwd = op.clone();
         let inv = self.apply_through(op, Catalog::apply_new)?;
-        let upright = fwd.clone();
+        let edit = fwd.clone();
         self.pending_log.push(fwd);
         self.undo.push(UndoEntry {
             label: label.to_string(),
@@ -1685,11 +1695,16 @@ impl Session {
             self.pending_sidecar_repairs.append(&mut dropped.retry_sidecars);
         }
         // after the undo step, so a correction worked out now is journalled after the edit it completes
-        self.upright_after(&upright);
-        // photos whose Smooth Skin now wants the skin found get it
-        self.skin_after(&upright);
-        self.vignetting_after(&upright);
+        self.follow_ups_of(&edit);
         Ok(())
+    }
+
+    /// The background work that an edit asks for: an Upright analysis, the search for the skin that Smooth Skin wants, what goes
+    /// with a flat-field map that is withdrawn. An import asks for it too, from its photos' settings.
+    fn follow_ups_of(&mut self, edit: &Op) {
+        self.upright_after(edit);
+        self.skin_after(edit);
+        self.vignetting_after(edit);
     }
 
     /// [`Catalog::apply`] for what brings back what was (an undo or a redo).

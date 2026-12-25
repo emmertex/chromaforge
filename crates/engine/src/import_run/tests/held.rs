@@ -148,3 +148,36 @@ fn an_update_too_large_to_keep_is_counted_once_when_its_chunk_is_made_again() {
     let ended = finish(&mut s, &mut run, &mut Synth::new(src));
     assert_eq!((ended.end, ended.counts.skipped, ended.counts.too_large), (End::Complete, 1, 1));
 }
+
+#[test]
+fn a_chunk_ends_where_the_maker_says_also_past_records_that_need_no_row() {
+    let src = Src::masters(5, 0);
+    let (_dir, mut s) = library("trailing", &src, &Before::default());
+    let mut run = s.begin_import(begin_source(false), RunOptions::default()).unwrap();
+    // (nothing is to be done for the last two of them)
+    let mut maker = Changed { synth: Synth::new(src), change: |_: &Ask<'_>, p: &mut Planned| p.units.retain(|u| u.source_id <= 30) };
+    run.set_chunk_rows(4);
+    assert!(matches!(run.step(&mut s, TurnHost::Frame, &mut maker), Step::Progress(Progress::Chunk { units: 3, .. })));
+    assert_eq!(s.catalog.import(run.import()).unwrap().header.cursor, Cursor::Masters { after: Some(40) });
+}
+
+/// An update that is left out is a row that says so and names the photo: the totals count it, and what hangs on it finds it.
+#[test]
+fn an_update_that_is_left_out_is_a_skipped_row_of_the_library_s_photo() {
+    let mut src = Src::masters(4, 4);
+    src.masters[3].poison = true;
+    let before = Before { masters: [(40, Was::Different), (10, Was::Same)].into(), existing_album: None };
+    let (_dir, mut s) = library("left-out-update", &src, &before);
+    let photo = photo_of(&s, &src, 40);
+    let was = s.catalog.photo(photo).unwrap().clone();
+    let mut run = s.begin_import(begin_source(true), RunOptions { on_rejected: OnRejected::Skip, skip_record: None }).unwrap();
+    let ended = finish(&mut s, &mut run, &mut Synth::new(src));
+    assert_eq!((ended.end, ended.counts.skipped), (End::Complete, 1));
+    let rec = s.catalog.import(ended.import).unwrap();
+    let row = rec.chunks.values().flat_map(|c| c.photos.iter()).find(|r| r.source_id == 40).unwrap();
+    assert_eq!((row.photo, row.added, row.skipped, row.fp), (Some(photo), false, true, None));
+    assert_eq!(s.catalog.photo(photo), Some(&was));
+    assert_eq!(s.catalog.photos().filter(|p| p.copy_of == Some(photo)).count(), 1, "its copy came in");
+    let totals = crate::lightroom_import::report::Totals::of(&s.catalog, ended.import);
+    assert_eq!((totals.skipped, totals.updated, totals.added), (1, 0, 3), "{totals:?}");
+}

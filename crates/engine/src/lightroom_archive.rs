@@ -145,7 +145,7 @@ pub fn store(directory: &Path, data: &CatalogImport) -> Result<Stored, StoreErro
 
 /// [`store`], with the `text` of history steps and snapshots only when `settings`, within `limit` bytes on disk.
 fn store_with(directory: &Path, data: &CatalogImport, settings: bool, limit: u64) -> Result<Stored, StoreError> {
-    prepare_directory(directory)?;
+    prepare_directory(directory).map_err(|e| e.to_string())?;
     let mut managed = managed_files(directory)?;
     managed.sort_by_key(|entry| entry.index);
 
@@ -274,20 +274,25 @@ struct Managed {
     size: u64,
 }
 
-fn prepare_directory(directory: &Path) -> Result<(), String> {
+/// The folder `directory`, made when it is not there; refused as [`require_real_directory`] does.
+pub(crate) fn prepare_directory(directory: &Path) -> io::Result<()> {
     match fs::symlink_metadata(directory) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir_all(directory).map_err(|e| e.to_string())?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir_all(directory)?,
         _ => {}
     }
-    require_real_directory(directory)
+    real_directory(directory)
 }
 
 /// Refuse `directory` when it is a symlink or not a folder, so nothing written below it lands
 /// outside the library. The archive and the import index (`lightroom_job`) both check it.
 pub(crate) fn require_real_directory(directory: &Path) -> Result<(), String> {
-    let meta = fs::symlink_metadata(directory).map_err(|e| e.to_string())?;
+    real_directory(directory).map_err(|e| e.to_string())
+}
+
+fn real_directory(directory: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(directory)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(format!("{} is a link or a file, not a folder", directory.display()));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{} is a link or a file, not a folder", directory.display())));
     }
     Ok(())
 }

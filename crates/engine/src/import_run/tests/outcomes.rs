@@ -171,3 +171,52 @@ fn the_ending_waits_for_an_interaction_and_the_file_is_not_made_twice() {
     assert_eq!(ended.end, End::Complete);
     assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), made, "not made again");
 }
+
+/// The report was made from lines that the ending then dropped: it must not be made a second time, from nothing.
+#[test]
+fn an_ending_that_is_not_durable_keeps_the_exceptions_file_that_was_made_before_it() {
+    let mut src = Src::masters(6, 0);
+    src.master_mut(30).poison = true;
+    let options = RunOptions { on_rejected: OnRejected::Skip, skip_record: None };
+    let start = |tag: &str| {
+        let (dir, mut s) = library(tag, &src, &Before::default());
+        let run = s.begin_import(begin_source(false), options).unwrap();
+        (dir, s, run)
+    };
+    let last = {
+        let (_d, mut s, mut run) = start("nd-file-count");
+        fault::start_listing();
+        assert_eq!(finish(&mut s, &mut run, &mut Synth::new(src.clone())).end, End::Complete);
+        fault::take_passed().iter().filter(|p| **p == "checkpoint.before-commit").count() - 1
+    };
+    let (_dir, mut s, mut run) = start("nd-file");
+    fault::arm_point("checkpoint.before-commit", last, Action::Fail);
+    let ended = finish(&mut s, &mut run, &mut Synth::new(src.clone()));
+    fault::disarm_points();
+    assert_eq!((&ended.end, ended.status), (&End::Failed(FailKind::LogWriteFailed), StatusWritten::NotWritten));
+    let FileOutcome::Written(written) = ended.file else { panic!("the file that was made is named: {:?}", ended.file) };
+    assert_eq!(written.exceptions, 1);
+    let text = std::fs::read_to_string(crate::import_run::exceptions_file::exceptions_path(s.catalog_dir().unwrap(), ended.import)).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+}
+
+#[test]
+fn units_that_went_stale_are_asked_for_again_as_often_as_it_says_and_no_more() {
+    for (stale, end) in [(MAX_REPLANS, End::Complete), (MAX_REPLANS + 1, End::Failed(FailKind::Internal))] {
+        let src = Src::masters(3, 0);
+        let before = Before { masters: [(20, Was::Different)].into(), existing_album: None };
+        let (_dir, mut s, mut run) = run_with(&format!("stale-{stale}"), &src, &before, true, 10);
+        let photo = master(&s, &src, 20);
+        let mut synth = Synth::new(src.clone());
+        // (the photo changes under the units, so many times in a row)
+        let mut left = stale;
+        synth.after_plan = Some(Box::new(move |ids| {
+            if left > 0 {
+                left -= 1;
+                ids.catalog_mut().apply(Op::SetRating { id: photo, rating: (left % 5) as u8 }).unwrap();
+            }
+        }));
+        let ended = finish(&mut s, &mut run, &mut synth);
+        assert_eq!((ended.end, ended.counts.replans), (end, u64::from(stale)));
+    }
+}

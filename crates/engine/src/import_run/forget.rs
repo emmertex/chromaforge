@@ -19,11 +19,14 @@
 //! For a start over that failed, the outcome says what was left ([`StartOverLeft`]), by the cursor.
 
 use lcc_catalog::Op;
-use lcc_catalog::imports::{Cursor, FailKind, ImportId, ImportKind, ImportStatus};
+use lcc_catalog::imports::{FailKind, ImportId, ImportKind, ImportStatus};
 
-use super::FileOutcome;
 use super::begin::Cannot;
-use super::plan::removable_from;
+use super::counts::left;
+use super::ending::Core;
+use super::exceptions_file::warnings_of_file;
+use super::plan::{before_from, removable_from};
+use super::{End, FileOutcome};
 use crate::Session;
 use crate::import_turn::{Refusal, Torn, TurnHost, TurnOutcome, Wait};
 
@@ -105,37 +108,29 @@ impl Session {
         if let Some(w) = self.turn_waits(host) {
             return ForgetOutcome::Waits(w);
         }
-        let guard = match self.begin_import_run() {
-            Ok(g) => g,
+        let core = match self.begin_import_run() {
+            Ok(guard) => Core { guard, id: import },
             Err(_) => return ForgetOutcome::Refused(ForgetRefusal::Cannot(Cannot::RunActive)),
         };
-        let done = crate::guard::catch("Forget", || self.forget_held(&guard, host, import));
+        let done = crate::guard::catch("Forget", || self.forget_held(&core, host));
+        let done = done.unwrap_or_else(|_panic| match core.after_panic(self).end {
+            End::Torn(t) => ForgetOutcome::Torn(t),
+            _ => ForgetOutcome::NotDone(FailKind::Internal),
+        });
         // (let go: whatever happened, nothing else was held)
-        if guard.is_current(self) {
-            self.end_import_run();
-        }
-        drop(guard);
-        match done {
-            Ok(o) => o,
-            Err(_panic) => {
-                if self.catalog.is_suspect() {
-                    return match self.handed_to_reopen(false) {
-                        TurnOutcome::Torn(t) => ForgetOutcome::Torn(t),
-                        _ => ForgetOutcome::NotDone(FailKind::Internal),
-                    };
-                }
-                ForgetOutcome::NotDone(FailKind::Internal)
-            }
-        }
+        core.release(self);
+        done
     }
 
-    fn forget_held(&mut self, guard: &crate::import_turn::ImportRun, host: TurnHost, import: ImportId) -> ForgetOutcome {
+    fn forget_held(&mut self, core: &Core, host: TurnHost) -> ForgetOutcome {
+        let import = core.id;
         let left = self.start_over_left(import);
-        let file = self.write_import_exceptions(import, &[]);
+        let warnings = self.catalog_dir().map(|dir| warnings_of_file(dir, import)).unwrap_or_default();
+        let file = self.write_import_exceptions(import, &warnings);
         if let FileOutcome::Failed(kind) = file {
             return ForgetOutcome::ExceptionsFailed(kind);
         }
-        match self.terminal_turn(guard, host, Op::ImportStatus { import, status: ImportStatus::Forgotten }) {
+        match self.terminal_turn(&core.guard, host, Op::ImportStatus { import, status: ImportStatus::Forgotten }) {
             TurnOutcome::Landed => ForgetOutcome::Forgotten(Forgotten { file, left }),
             TurnOutcome::Wait(w) => ForgetOutcome::Waits(w),
             TurnOutcome::Refused(Refusal::NotRunning) => ForgetOutcome::Interrupted,
@@ -152,32 +147,20 @@ impl Session {
         if rec.header.kind != ImportKind::StartOver {
             return None;
         }
-        let mut left = StartOverLeft::default();
-        // (before the cursor of the removal: none behind it; in the restore: all)
-        let behind = |no: u64, row: usize| match rec.header.cursor {
-            Cursor::RemovePhotos { chunk, row: at } => (no, row as u64) < (chunk, at),
-            Cursor::RestorePhotos { .. } => true,
-            _ => false,
-        };
+        let todo = left(rec.header.kind, rec.header.cursor);
+        let mut out = StartOverLeft::default();
         for (no, row, _, live) in removable_from(rec, &self.catalog, 0, 0) {
-            match (behind(no, row), live) {
-                (true, false) => left.photos_removed = left.photos_removed.saturating_add(1),
-                (false, true) => left.photos_not_removed = left.photos_not_removed.saturating_add(1),
+            let behind = todo.remove_from.is_none_or(|from| (no, row as u64) < from);
+            match (behind, live) {
+                (true, false) => out.photos_removed = out.photos_removed.saturating_add(1),
+                (false, true) => out.photos_not_removed = out.photos_not_removed.saturating_add(1),
                 _ => {}
             }
         }
-        let (at_chunk, at_index) = match rec.header.cursor {
-            Cursor::RestorePhotos { chunk, index } => (chunk, index),
-            // (nothing of the restore was reached)
-            _ => (0, 0),
-        };
-        let reached = matches!(rec.header.cursor, Cursor::RestorePhotos { .. });
-        let all: Vec<_> = super::plan::before_from(rec, 0, 0).collect();
-        let from: Vec<_> = super::plan::before_from(rec, at_chunk, at_index).collect();
-        if reached {
-            left.photos_restore_passed = (all.len() as u64).saturating_sub(from.len() as u64);
-        }
-        left.photos_not_restored = from.iter().filter(|p| self.catalog.photo(**p).is_some()).count() as u64;
-        Some(left)
+        let (chunk, index) = todo.restore_from;
+        let from: Vec<_> = before_from(rec, chunk, index).collect();
+        out.photos_restore_passed = (before_from(rec, 0, 0).count() as u64).saturating_sub(from.len() as u64);
+        out.photos_not_restored = from.iter().filter(|p| self.catalog.photo(**p).is_some()).count() as u64;
+        Some(out)
     }
 }

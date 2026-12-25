@@ -12,7 +12,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use lcc_catalog::imports::{ChunkNo, ImportRecord};
-use lcc_catalog::{Album, AlbumId, Catalog, PhotoId, StackId};
+use lcc_catalog::record::fp;
+use lcc_catalog::{Album, AlbumId, Catalog, Photo, PhotoId, StackId};
 
 /// How many items a loop goes through between two looks at the cancel flag.
 pub(super) const CHECK_EVERY: usize = 2_048;
@@ -91,6 +92,31 @@ pub(super) fn newest_fps(rec: &ImportRecord, only: Option<&HashSet<PhotoId>>, t:
     Some(out)
 }
 
+/// Whether the live record has changed since a record that had this `fp`: THE place that says so. One whose `fp` cannot be worked
+/// out, or that has none to compare with, counts as changed (the safe direction: a photo is then kept as it is, or the user is
+/// told of it).
+pub(super) fn changed_since(live: &Photo, had: Option<u64>) -> bool {
+    fp(live).ok().is_none_or(|now| had != Some(now))
+}
+
+/// [`changed_since`], for a photo that is going to be removed: with it goes the user's own culling badge too, which a restore
+/// keeps and `fp` therefore does not hold. (No import sets one.)
+pub(super) fn loses_changes(live: &Photo, had: Option<u64>) -> bool {
+    changed_since(live, had) || live.cull_report.as_ref().is_some_and(|r| r.manual.is_some())
+}
+
+/// Every photo that a row of the import names, added by it or not.
+pub(super) fn photos_of_rows(rec: &ImportRecord, t: &mut Ticker<'_>) -> Option<HashSet<PhotoId>> {
+    let mut out = HashSet::new();
+    for r in rec.chunks.values().flat_map(|rows| &rows.photos) {
+        if t.tick() {
+            return None;
+        }
+        out.extend(r.photo);
+    }
+    Some(out)
+}
+
 /// The photos the import appended to albums that were there, by album.
 pub(super) fn appended_members(rec: &ImportRecord) -> HashMap<AlbumId, HashSet<PhotoId>> {
     let mut out: HashMap<AlbumId, HashSet<PhotoId>> = HashMap::new();
@@ -154,15 +180,7 @@ pub(super) fn albums_plan(cat: &Catalog, rec: &ImportRecord, t: &mut Ticker<'_>)
         }
     }
     // the live albums inside each album, in one pass
-    let mut children: HashMap<AlbumId, Vec<AlbumId>> = HashMap::new();
-    for a in cat.albums() {
-        if t.tick() {
-            return None;
-        }
-        if let Some(p) = a.parent {
-            children.entry(p).or_default().push(a.id);
-        }
-    }
+    let children = cat.album_children_by_parent();
     let mut by_depth: Vec<(usize, AlbumId)> = Vec::with_capacity(live.len());
     for a in &live {
         if t.tick() {
@@ -180,7 +198,7 @@ pub(super) fn albums_plan(cat: &Catalog, rec: &ImportRecord, t: &mut Ticker<'_>)
             return None;
         }
         // (it goes when everything inside it goes: a live album inside it that is not an added album, or that stays, keeps it)
-        let all_inside_go = children.get(&a).is_none_or(|kids| kids.iter().all(|k| live_set.contains(k) && going_set.contains(k)));
+        let all_inside_go = children.get(&Some(a)).is_none_or(|kids| kids.iter().all(|k| live_set.contains(&k.id) && going_set.contains(&k.id)));
         if all_inside_go {
             going_set.insert(a);
             going.push(a);

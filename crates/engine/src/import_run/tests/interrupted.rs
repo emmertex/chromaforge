@@ -240,3 +240,97 @@ fn sweep_same_session(sweep: Sweep) {
         assert_eq!((s.catalog.imports().len(), status), (1, ImportStatus::Complete), "{what}");
     }
 }
+
+/// What a sweep of a part of an import begins with: `steps` steps of the import are done, and then it is stopped and continued
+/// (`continued`) or told to stop (`cancel`).
+#[derive(Clone, Copy, Debug)]
+struct Part {
+    steps: usize,
+    continued: bool,
+    cancel: bool,
+    options: RunOptions,
+}
+
+impl Part {
+    fn begin(&self, tag: &str, src: &Src, before: &Before) -> (lcc_testkit::TempDir, Session, Run) {
+        let (dir, mut s) = library(tag, src, before);
+        let mut run = s.begin_import(begin_source(true), self.options).unwrap();
+        run.set_chunk_rows(4);
+        let mut synth = Synth::new(src.clone());
+        for _ in 0..self.steps {
+            assert!(!matches!(run.step(&mut s, TurnHost::Frame, &mut synth), Step::Ended(_)));
+        }
+        if self.continued {
+            run.cancel();
+            assert_eq!(finish(&mut s, &mut run, &mut synth).end, End::Cancelled);
+            let id = run.import();
+            drop(run);
+            run = s.continue_import(id, continue_source(true), self.options).unwrap();
+            run.set_chunk_rows(4);
+        }
+        if self.cancel {
+            run.cancel();
+        }
+        (dir, s, run)
+    }
+}
+
+/// Every point of the part, failed at: the library is opened again from what is on disk, and the import goes on to the library
+/// (and the rows) that one without a failure leaves. `through`: points that the part must pass.
+fn sweep_part(tag: &str, src: &Src, part: Part, through: &[&str]) {
+    let (_, before) = mixed();
+    let w = whole(&format!("{tag}-ref"), src, &before, true, 4, part.options);
+    assert_eq!(w.ended.end, End::Complete, "{:?}", w.ended);
+    let want = canonical(&w.s.catalog);
+    let all = {
+        let (_dir, mut s, mut run) = part.begin(&format!("{tag}-list"), src, &before);
+        fault::start_listing();
+        finish(&mut s, &mut run, &mut Synth::new(src.clone()));
+        numbered(fault::take_passed())
+    };
+    for point in through {
+        assert!(all.iter().any(|(p, _)| p == point), "{tag}: {point} is not passed: {all:?}");
+    }
+    for (point, nth, action) in faults(&all, Sweep::Some) {
+        let what = format!("{tag}: {point}#{nth} {action:?}");
+        let (dir, mut s, mut run) = part.begin(tag, src, &before);
+        fault::arm_point(point, nth, action);
+        let ended = finish(&mut s, &mut run, &mut Synth::new(src.clone()));
+        fault::disarm_points();
+        drop(run);
+        drop(s);
+        let mut s = reopen(&dir);
+        if s.catalog.imports().is_empty() || unfinished(&s).is_some() {
+            let again = go_on(&mut s, src, true, 4, part.options);
+            assert_eq!(again.end, End::Complete, "{what}: {again:?} after {:?}", ended.end);
+        }
+        assert_eq!(canonical(&s.catalog), want, "{what} ({:?})", ended.end);
+        let states: Vec<ImportStatus> = s.catalog.imports().values().map(|r| r.header.status).collect();
+        assert_eq!(states, [ImportStatus::Complete], "{what}");
+    }
+}
+
+#[test]
+fn a_failure_while_an_import_is_continued_ends_in_the_same_library_after_another_continue() {
+    let (src, _) = mixed();
+    let part = Part { steps: 3, continued: true, cancel: false, options: RunOptions::default() };
+    sweep_part("second-failure", &src, part, &["turn.applied", "checkpoint.before-commit", "exceptions.write"]);
+}
+
+#[test]
+fn a_failure_while_an_import_is_cancelled_leaves_one_that_continues_to_the_same_library() {
+    let (src, _) = mixed();
+    let part = Part { steps: 3, continued: false, cancel: true, options: RunOptions::default() };
+    sweep_part("cancel-fails", &src, part, &["exceptions.write"]);
+}
+
+#[test]
+fn a_failure_while_refused_records_are_left_out_ends_in_the_same_library_after_a_continue() {
+    let (mut src, _) = mixed();
+    // (an update and an add)
+    src.master_mut(20).poison = true;
+    src.master_mut(30).poison = true;
+    let options = RunOptions { on_rejected: OnRejected::Skip, skip_record: None };
+    let part = Part { steps: 0, continued: false, cancel: false, options };
+    sweep_part("left-out-fails", &src, part, &["search.try", "turn.applied", "exceptions.write"]);
+}

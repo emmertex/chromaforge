@@ -962,3 +962,118 @@ fn the_publish_import_knows_a_virtual_copy_by_what_the_import_recorded() {
     let copy = l.s.catalog.photos().find(|p| p.copy_of.is_some()).unwrap();
     assert_eq!((map.len(), map.get(&9), copy.copy_of), (3, Some(&copy.id), map.get(&1).copied()), "{map:?}");
 }
+
+/// The checkpoints that `f` makes, but for the first `skip`: which one is the last.
+fn last_checkpoint(f: impl FnOnce()) -> usize {
+    fault::start_listing();
+    f();
+    fault::take_passed().iter().filter(|p| **p == "checkpoint.before-commit").count() - 1
+}
+
+/// The last save fails: all of the import is there and there is nothing to continue, and the report says so.
+#[test]
+fn an_import_whose_last_save_fails_says_that_it_is_done_and_not_saved() {
+    let last = {
+        let mut l = lib("unsaved-count");
+        let lr = catalog(&l.root, "a", 3);
+        last_checkpoint(|| assert_eq!(import(&mut l.s, &lr, json!({})).unwrap()["unsaved"], json!(false)))
+    };
+    let mut l = lib("unsaved");
+    let lr = catalog(&l.root, "a", 3);
+    fault::arm_point("checkpoint.before-commit", last, Action::Full);
+    let (how, report, msg) = stopped(import(&mut l.s, &lr, json!({})));
+    fault::disarm_points();
+    assert_eq!(
+        (how, &report["status"], &report["unsaved"], &report["added"]),
+        (StoppedHow::Failed, &json!("failed"), &json!(true), &json!(3)),
+        "{report}"
+    );
+    assert!(msg.contains("nothing to continue") && !msg.contains("onInterrupted"), "{msg}");
+    // it is as the message says: saved once it can be, and over
+    l.s.persist().unwrap();
+    drop(l.s);
+    let s = open(&l.root);
+    assert_eq!((paths(&s).len(), s.unfinished_imports().len()), (3, 0));
+
+    // one that stops before the end is not that
+    let mut l = lib("not-unsaved");
+    let lr = catalog(&l.root, "a", 3);
+    fault::arm_point("checkpoint.before-commit", last - 1, Action::Full);
+    let (_, report, msg) = stopped(import(&mut l.s, &lr, json!({})));
+    fault::disarm_points();
+    assert_eq!((&report["unsaved"], &report["recorded"]), (&json!(false), &json!(true)), "{report}");
+    assert!(msg.contains("onInterrupted"), "{msg}");
+}
+
+#[test]
+fn a_taking_back_whose_last_save_fails_says_that_it_is_done_and_not_saved() {
+    let made = |tag: &str| {
+        let mut l = lib(tag);
+        let lr = catalog(&l.root, "a", 4);
+        let id = stop_at(&mut l.s, &lr, 4).to_string();
+        (l, json!({"import": id, "confirmDiscard": true}))
+    };
+    let last = {
+        let (mut l, params) = made("over-unsaved-count");
+        last_checkpoint(|| {
+            let r = l.s.execute(START_OVER, &params).unwrap();
+            assert_eq!((&r["unsaved"], &r["result"]["removed"]), (&json!(false), &json!(3)), "{r}");
+        })
+    };
+    let (mut l, params) = made("over-unsaved");
+    fault::arm_point("checkpoint.before-commit", last, Action::Full);
+    let (how, report, msg) = stopped(l.s.execute(START_OVER, &params));
+    fault::disarm_points();
+    assert_eq!((how, &report["status"], &report["unsaved"]), (StoppedHow::Failed, &json!("failed"), &json!(true)), "{report}");
+    assert!(msg.contains("nothing to continue"), "{msg}");
+    l.s.persist().unwrap();
+    drop(l.s);
+    let s = open(&l.root);
+    assert_eq!((paths(&s).len(), journal(&s)), (0, 0));
+
+    let (mut l, params) = made("over-not-unsaved");
+    fault::arm_point("checkpoint.before-commit", 1, Action::Full);
+    let (_, report, _) = stopped(l.s.execute(START_OVER, &params));
+    fault::disarm_points();
+    assert_eq!(report["unsaved"], json!(false), "{report}");
+}
+
+/// What changes photos beside an import that is not over makes them count as changed since: it waits, or says why it can't.
+#[test]
+fn originals_are_not_read_and_no_catalog_is_merged_while_an_import_is_not_over() {
+    let mut l = lib("beside");
+    let other = {
+        let mut o = lib("beside-other");
+        let b = catalog(&o.root, "b", 2);
+        import(&mut o.s, &b, json!({})).unwrap();
+        o.s.close_library().unwrap();
+        o
+    };
+    let entry = other.root.join("lib");
+    let merge = json!({"path": entry.to_string_lossy()});
+    let lr = catalog(&l.root, "a", 3);
+    let id = stop_at(&mut l.s, &lr, 3);
+    let before = l.s.catalog.len();
+    let e = l.s.execute("library.readOriginals", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("library.forgetImport") && e.contains("library.startOverImport"), "{e}");
+    assert!(matches!(question(l.s.execute("catalog.import", &merge)), ImportQuestion::Unfinished { imports, .. } if imports[0].import == id));
+    assert_eq!(l.s.catalog.len(), before);
+    // (looking at what it would do is no change)
+    assert!(l.s.execute("catalog.import", &json!({"path": entry.to_string_lossy(), "preview": true})).is_ok());
+    l.s.execute(FORGET, &json!({"import": id.to_string()})).unwrap();
+    l.s.execute("library.readOriginals", &json!({})).unwrap();
+    l.s.execute("catalog.import", &merge).unwrap();
+    assert_eq!(l.s.catalog.len(), before + 2);
+}
+
+#[test]
+fn an_unfinished_import_without_a_source_is_still_named() {
+    let blocking = crate::import_question::UnfinishedImport {
+        import: ImportId(7),
+        source: String::new(),
+        kind: lcc_catalog::imports::ImportKind::Import,
+        state: UnfinishedState::Damaged,
+        failure: None,
+    };
+    assert!(blocking.text().contains("name can't be read"), "{}", blocking.text());
+}
