@@ -66,7 +66,7 @@ fn recolor_colours_are_kept_for_the_same_mattes_however_they_are_wrapped() {
     let (src, info) = (scene(0.002), SourceInfo::default());
     let s = sky(LocalAdjustments { recolor: 100.0, recolor_g: 0.7, ..Default::default() });
     let frame = Frame::new(W, H, &s, false);
-    let references = |m: &Mattes| crate::recolor::measure::references(&src, &info, &s, &frame, Some(m), usize::MAX);
+    let references = |m: &Mattes| crate::recolor::measure::references(&src, &info, &s, &frame, Some(m), usize::MAX, false);
     let measures = || crate::recolor::measure::MEASURED.with(std::cell::Cell::get);
 
     let mut held = Box::new(half(true));
@@ -140,7 +140,7 @@ fn a_recolor_measured_in_a_cut_render_is_measured_again() {
     let s = sky(LocalAdjustments { recolor: 100.0, recolor_g: 0.7, ..Default::default() });
     let frame = Frame::new(W, H, &s, false);
     let m = half(true);
-    let references = || crate::recolor::measure::references(&src, &info, &s, &frame, Some(&m), usize::MAX);
+    let references = || crate::recolor::measure::references(&src, &info, &s, &frame, Some(&m), usize::MAX, false);
     let measures = || crate::recolor::measure::MEASURED.with(std::cell::Cell::get);
     let before = measures();
     let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -152,4 +152,31 @@ fn a_recolor_measured_in_a_cut_render_is_measured_again() {
     assert_eq!(measures(), before + 2, "the cut measurement was not kept");
     references();
     assert_eq!(measures(), before + 2, "the whole one is");
+}
+
+/// A slider drag (draft renders) is measured cheaper than the render at rest: once for a mask the preview-sized pass
+/// sees, however small, where a full render takes the finer pass too. A full measurement serves a draft; a draft's
+/// never serves a full render.
+#[test]
+fn a_drag_is_measured_without_the_finer_pass() {
+    let src = Rgb32f::from_fn(768, 512, |x, _| if x < 384 { [0.6, 0.086, 0.06] } else { [0.02, 0.036, 0.09] });
+    let info = SourceInfo::default();
+    let mut s = sky(LocalAdjustments { recolor: 100.0, recolor_g: 0.7, ..Default::default() });
+    // a small dot: under SMALL_WEIGHT on the preview-sized pass, over MIN_WEIGHT
+    s.masks[0].components[0].shape =
+        MaskShape::Radial { center: lcc_geom::Point::new(0.25, 0.5), rx: 0.008, ry: 0.008, angle: 0.0, feather: 0.0, invert: false };
+    let frame = Frame::new(768, 512, &s, false);
+    let references = |s: &DevelopSettings, draft: bool| crate::recolor::measure::references(&src, &info, s, &frame, None, usize::MAX, draft);
+    let passes = || crate::recolor::measure::PASSES.with(std::cell::Cell::get);
+    let before = passes();
+    s.light.exposure = 0.1;
+    let dragged = references(&s, true);
+    assert_eq!((dragged.len(), passes()), (1, before + 1), "one pass for a drag");
+    assert_eq!(references(&s, true), dragged);
+    assert_eq!(passes(), before + 1, "kept for drafts");
+    let rest = references(&s, false);
+    assert_eq!(passes(), before + 3, "at rest: the preview-sized pass and the finer one");
+    assert!((rest[0].1.l - dragged[0].1.l).abs() < 0.02, "the same colour: {rest:?} {dragged:?}");
+    assert_eq!(references(&s, true), rest);
+    assert_eq!(passes(), before + 3, "the full measurement serves a draft");
 }

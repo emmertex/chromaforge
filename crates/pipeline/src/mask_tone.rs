@@ -85,7 +85,7 @@ pub(crate) fn ranges(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame
         ))
     };
     let stamp = MattesStamp::of(mattes);
-    if let Some(v) = KEPT.get(key, None, &stamp).filter(|v| v.len() == visible.len()) {
+    if let Some(v) = KEPT.get(key, &stamp).filter(|v| v.len() == visible.len()) {
         return v;
     }
     #[cfg(test)]
@@ -102,7 +102,7 @@ pub(crate) fn ranges(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame
             fit(&alpha, &log_l, ev + m.adjust.exposure as f32).unwrap_or(DEFAULT_MASK_TONE)
         })
         .collect();
-    KEPT.put(key, key, stamp, out.clone());
+    KEPT.put(key, stamp, out.clone());
     out
 }
 

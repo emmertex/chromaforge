@@ -268,8 +268,6 @@ pub(crate) struct Measured<T>(Mutex<Vec<MeasuredEntry<T>>>);
 
 struct MeasuredEntry<T> {
     key: u64,
-    /// The key of what a slider drag may not change to be given this result in place of a new one.
-    stand_in: u64,
     stamp: MattesStamp,
     value: T,
 }
@@ -279,16 +277,15 @@ impl<T: Clone> Measured<T> {
         Measured(Mutex::new(Vec::new()))
     }
 
-    /// The result kept under `key`, else (with `stand_in`) the newest one kept under that.
-    pub(crate) fn get(&self, key: u64, stand_in: Option<u64>, stamp: &MattesStamp) -> Option<T> {
+    /// The result kept under `key` for these mattes.
+    pub(crate) fn get(&self, key: u64, stamp: &MattesStamp) -> Option<T> {
         let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let newest = || kept.iter().rev().filter(|e| e.stamp.fits(stamp));
-        newest().find(|e| e.key == key).or_else(|| stand_in.and_then(|s| newest().find(|e| e.stand_in == s))).map(|e| e.value.clone())
+        kept.iter().rev().find(|e| e.key == key && e.stamp.fits(stamp)).map(|e| e.value.clone())
     }
 
-    pub(crate) fn put(&self, key: u64, stand_in: u64, stamp: MattesStamp, value: T) {
+    pub(crate) fn put(&self, key: u64, stamp: MattesStamp, value: T) {
         let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        kept.push(MeasuredEntry { key, stand_in, stamp, value });
+        kept.push(MeasuredEntry { key, stamp, value });
         if kept.len() > MEASURED_KEPT {
             kept.remove(0);
         }
@@ -1620,29 +1617,27 @@ mod tests_brush_lrc;
 mod tests {
     use super::*;
 
-    /// A kept measurement is served for its key and mattes under the same AI models only; a stand-in key serves where
-    /// no result is kept under the key itself; the oldest goes first once [`MEASURED_KEPT`] are held.
+    /// A kept measurement is served for its key and mattes under the same AI models only; the oldest goes first once
+    /// [`MEASURED_KEPT`] are held.
     #[test]
-    fn kept_measurements_are_served_by_key_stand_in_and_models() {
+    fn kept_measurements_are_served_by_key_and_models() {
         let kept = Measured::<u32>::new();
         let stamp = MattesStamp::of(None);
         let other_models = MattesStamp { models: stamp.models.wrapping_add(1), ..stamp.clone() };
-        kept.put(1, 100, stamp.clone(), 11);
-        kept.put(2, 100, stamp.clone(), 22);
-        assert_eq!(kept.get(1, Some(100), &stamp), Some(11), "the key itself first");
-        assert_eq!(kept.get(3, Some(100), &stamp), Some(22), "else the newest under the stand-in key");
-        assert_eq!(kept.get(3, None, &stamp), None);
-        assert_eq!(kept.get(3, Some(101), &stamp), None);
-        assert_eq!(kept.get(1, Some(100), &other_models), None, "made with other models");
-        assert_eq!(kept.get(1, None, &MattesStamp::of(Some(&Mattes::default()))), None, "made without mattes");
+        kept.put(1, stamp.clone(), 11);
+        kept.put(2, stamp.clone(), 22);
+        assert_eq!(kept.get(1, &stamp), Some(11));
+        assert_eq!(kept.get(3, &stamp), None);
+        assert_eq!(kept.get(1, &other_models), None, "made with other models");
+        assert_eq!(kept.get(1, &MattesStamp::of(Some(&Mattes::default()))), None, "made without mattes");
         // at capacity every entry is there; one more drops the oldest
         for k in 3..=MEASURED_KEPT as u64 {
-            kept.put(k, 0, stamp.clone(), 0);
+            kept.put(k, stamp.clone(), 0);
         }
-        assert_eq!(kept.get(1, None, &stamp), Some(11));
-        kept.put(u64::MAX, 0, stamp.clone(), 0);
-        assert_eq!(kept.get(1, None, &stamp), None);
-        assert_eq!(kept.get(2, None, &stamp), Some(22));
+        assert_eq!(kept.get(1, &stamp), Some(11));
+        kept.put(u64::MAX, stamp.clone(), 0);
+        assert_eq!(kept.get(1, &stamp), None);
+        assert_eq!(kept.get(2, &stamp), Some(22));
     }
 
     /// The cap keeps the alpha planes within the budget, except at `MIN_MASKS` (which a huge frame overruns by
