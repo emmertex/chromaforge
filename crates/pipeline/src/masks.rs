@@ -614,12 +614,8 @@ pub fn shape_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, img: &R
             }
             smooth_plane(&mut out, 0.015 * frame_px(frame, w));
         }
-        MaskShape::Background => {
-            let mut s = shape_alpha(&MaskShape::Subject, frame, w, h, img, log_l, ev, mattes);
-            s.data.iter_mut().for_each(|v| *v = 1.0 - *v);
-            out = s;
-        }
-        MaskShape::DepthRange { .. } | MaskShape::Landscape { .. } => {}
+        // (Background returned above; a Depth Range or Landscape without its grid selects nothing)
+        MaskShape::Background | MaskShape::DepthRange { .. } | MaskShape::Landscape { .. } => {}
     }
     out
 }
@@ -824,7 +820,7 @@ pub(crate) fn tonemap_for_select(c: [f32; 3]) -> [f32; 3] {
     c.map(|v| v / (1.0 + v))
 }
 
-/// Colour range: the OkLab distance (a, b at full weight, L at a quarter) at which a pixel leaves
+/// Colour range: the OkLab distance (a, b at full weight, L at half) at which a pixel leaves
 /// the selection for a Refine amount of 0..100. A pixel is fully selected up to half of it and
 /// fades out over the other half (CPU here, `mask.wgsl` kind 3; both take this value).
 ///

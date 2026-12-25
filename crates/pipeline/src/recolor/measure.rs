@@ -24,7 +24,7 @@ use crate::{OutputDepth, OutputSpace, Quality, RenderRequest, SourceInfo};
 
 /// Long edge of the render the main colours are measured on: fixed, so every render size gets the
 /// same numbers.
-pub const PROXY_EDGE: usize = 384;
+pub const PROXY_EDGE: usize = crate::mask_tone::EDGE;
 /// Long edge of the second render for a mask too small to measure on the first ([`SMALL_WEIGHT`]).
 pub const FINE_EDGE: usize = 1024;
 /// A mask with less alpha than this (in proxy pixels) is measured again on the [`FINE_EDGE`] render.
