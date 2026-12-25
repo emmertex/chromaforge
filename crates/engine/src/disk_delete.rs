@@ -2133,6 +2133,17 @@ mod tests {
         let mut s = session_with_trash(&tmp, Vec::new());
         let a = add_test_photo(&mut s, &a_file);
         let b = add_test_photo(&mut s, &b_file);
+        // (its original was read: automatic writing waits for one that was not)
+        let read = lcc_catalog::Op::SetContent {
+            id: b,
+            width: 100,
+            height: 100,
+            file_size: 1,
+            content_hash: Some("read".into()),
+            preview_only: None,
+            preview_checked: String::new(),
+        };
+        s.commit("Read", read).unwrap();
         s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
         s.set_background_sidecar_writes(true);
         s.flush_sidecar_writes();
