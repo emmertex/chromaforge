@@ -385,11 +385,23 @@ fn another_source_under_the_same_pass_has_its_own_map() {
     let bright = |x: usize, y: usize| (x / 25 + y / 25).is_multiple_of(2) && (200..230).contains(&y);
     let noise = |x: usize, y: usize| (((x * 7919 + y * 104_729) % 97) as f32 / 97.0 - 0.5) * 0.02;
     let ir = Arc::new(Plane::from_fn(W, H, |x, y| {
-        let k = if line(x, y) { 1.0 - 0.075 } else if bright(x, y) { 1.075 } else { 1.0 };
+        let k = if line(x, y) {
+            1.0 - 0.075
+        } else if bright(x, y) {
+            1.075
+        } else {
+            1.0
+        };
         (0.6 + noise(x, y)) * k
     }));
     let leaking = Rgb32f::from_fn(W, H, |x, y| {
-        let k = if line(x, y) { 0.4 } else if bright(x, y) { 1.6 } else { 1.0 };
+        let k = if line(x, y) {
+            0.4
+        } else if bright(x, y) {
+            1.6
+        } else {
+            1.0
+        };
         [(0.4 + noise(y, x)) * k; 3]
     });
     let flat = Rgb32f::from_fn(W, H, |_, _| [0.4; 3]);
