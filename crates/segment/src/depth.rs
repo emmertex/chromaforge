@@ -11,7 +11,7 @@ use candle_nn::{Conv2d, Conv2dConfig, LayerNorm, Linear, VarBuilder};
 
 use crate::dino::{self, Block, DINOV2_ATTN};
 use crate::grid::{Filter, normalize_padded, resize_rgb, round_even};
-use crate::nn::{ln, to_vec};
+use crate::nn::{expect_blocks, ln, to_vec};
 use crate::{Error, Result, best_device};
 
 const WHAT: &str = "Depth Anything";
@@ -150,6 +150,7 @@ impl DepthModel {
 
     fn build(vb: VarBuilder, device: Device) -> Result<Self> {
         let bb = vb.pp("backbone");
+        expect_blocks(&bb, "encoder.layer", LAYERS, "norm1.weight", WHAT)?;
         let emb = bb.pp("embeddings");
         let cfg = Conv2dConfig { stride: PATCH, ..Default::default() };
         let patch = candle_nn::conv2d(3, HIDDEN, PATCH, cfg, emb.pp("patch_embeddings.projection"))?;
@@ -324,7 +325,10 @@ mod tests {
 
         assert_eq!(input_size(100, 100), (518, 518));
         let (w, h) = input_size(100_000, 10);
-        assert!(w <= MAX_INPUT && h >= PATCH);
+        assert_eq!((w, h), (TARGET, PATCH), "the short side never drops below one patch");
+        assert_eq!(input_size(518, 100_000), (TARGET, 2044), "the long side stops at the largest multiple of the patch within 2048");
+        assert_eq!(input_size(518, 2100), (TARGET, 2044), "2100 = 150 patches is one patch past the cap");
+        assert_eq!(input_size(518, 2023), (TARGET, 2016), "below the cap nothing is clamped");
     }
 
     #[test]
@@ -332,6 +336,52 @@ mod tests {
         let d = normalized(vec![2.0, 4.0, 3.0, f32::NAN], 2, 2);
         assert_eq!(d.data, vec![0.0, 1.0, 0.5, 0.0]);
         assert!(normalized(vec![1.0; 4], 2, 2).data.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn normalization_ignores_non_finite_values_of_either_sign() {
+        let d = normalized(vec![2.0, f32::INFINITY, 4.0, f32::NEG_INFINITY, 3.0, f32::NAN], 3, 2);
+        assert_eq!(d.data, vec![0.0, 0.0, 1.0, 0.0, 0.5, 0.0], "the range comes from the finite values only");
+        for all_bad in [vec![f32::NAN; 4], vec![f32::INFINITY; 4], vec![f32::NEG_INFINITY, f32::INFINITY, f32::NAN, f32::NAN]] {
+            let d = normalized(all_bad, 2, 2);
+            assert!(d.data.iter().all(|v| *v == 0.0), "nothing finite gives a flat map, not NaN");
+        }
+        assert!(normalized(vec![], 0, 0).data.is_empty());
+    }
+
+    #[test]
+    fn the_whole_network_runs_on_a_tiny_input_and_keeps_its_shapes() {
+        let map = candle_nn::VarMap::new();
+        let model = DepthModel::build(VarBuilder::from_varmap(&map, candle_core::DType::F32, &Device::Cpu), Device::Cpu).unwrap();
+        for (w, h) in [(28usize, 28usize), (42, 28)] {
+            let pixels = Tensor::randn(0f32, 1.0, (1, 3, h, w), &Device::Cpu).unwrap();
+            let (d, stages) = model.raw(&pixels).unwrap();
+            assert_eq!(d.dims(), &[1, h, w], "one depth value per input pixel");
+            assert!(to_vec(&d).unwrap().iter().all(|v| v.is_finite() && *v >= 0.0), "the head ends in a ReLU");
+            assert!(stages.len() >= 4);
+        }
+        // below one patch, or beyond the supported size, is an error rather than an empty grid
+        assert!(model.raw(&Tensor::zeros((1, 3, PATCH - 1, 28), candle_core::DType::F32, &Device::Cpu).unwrap()).is_err());
+        assert!(model.raw(&Tensor::zeros((1, 3, 28, MAX_INPUT + 1), candle_core::DType::F32, &Device::Cpu).unwrap()).is_err());
+    }
+
+    #[test]
+    fn a_deeper_checkpoint_is_refused_before_any_weight_is_read() {
+        let mut t = std::collections::HashMap::new();
+        t.insert(format!("backbone.encoder.layer.{LAYERS}.norm1.weight"), Tensor::zeros(2, candle_core::DType::F32, &Device::Cpu).unwrap());
+        let vb = VarBuilder::from_tensors(t, candle_core::DType::F32, &Device::Cpu);
+        let e = DepthModel::build(vb, Device::Cpu).err().unwrap().to_string();
+        assert!(e.contains("more than the 12 blocks"), "{e}");
+    }
+
+    #[test]
+    fn the_downloader_and_the_loader_agree_on_the_files() {
+        let names: Vec<&str> = crate::models::DEPTH_FILES.iter().map(|f| f.name).collect();
+        let dir = lcc_testkit::TempDir::new("lc-depth-files");
+        for n in &names {
+            std::fs::write(dir.join(n), br#"{"model_type": "depth_anything"}"#).unwrap();
+        }
+        assert!(is_depth_dir(&dir), "a folder with exactly what the downloader fetches is recognised: {names:?}");
     }
 
     #[test]

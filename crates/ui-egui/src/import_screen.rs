@@ -59,10 +59,14 @@ pub(crate) fn alias(ctx: &egui::Context, from: &str, to: &str) {
 pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
     let Some(Dialog::Import { opts }) = app.ui.dialog.clone() else { return };
     let mut d = *opts;
+    // (a window opened empty, File ▸ Import…, gets the remembered number before its files arrive)
+    if d.rename_start == 0 {
+        d.rename_start = app.ui.settings.import_tab.opts.rename_start.max(1);
+    }
     let screen = ctx.content_rect();
     let mut cancel = false;
     let mut go = false;
-    if crate::dialog_frame::esc_closes(false, app.text_focus, ctx) {
+    if crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, egui::Id::new("app-import-dialog")) {
         cancel = true;
     }
     let t = Tokens::get(ctx);
@@ -748,6 +752,26 @@ pub(crate) fn how_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog
                 });
             });
         }
+        // Lightroom Classic's Into Subfolder: one folder inside Into, the Folders below inside it
+        let r = crate::dialog_frame::checkbox(ui, &mut d.into_subfolder, crate::i18n::tr("Into Subfolder"));
+        register(ui.ctx(), "check:importSubfolder", r.rect);
+        if d.into_subfolder {
+            form_row(ui, "Subfolder", |ui| {
+                if crate::dialog_frame::lib_form(ui) {
+                    let rect = ui.max_rect();
+                    let tf =
+                        crate::text_field::TextField::singleline("field:importSubfolder", &mut d.subfolder).hint(crate::i18n::tr("Subfolder name"));
+                    crate::panels::lib_form::text_in(ui, rect, tf, "field:importSubfolder", 1);
+                    return;
+                }
+                let r =
+                    ui.add(egui::TextEdit::singleline(&mut d.subfolder).hint_text(crate::i18n::tr("Subfolder name")).desired_width(f32::INFINITY));
+                register(ui.ctx(), "field:importSubfolder", r.rect);
+            });
+            if let Some(e) = lcc_engine::import::subfolder_error(&d.subfolder) {
+                note(ui, egui::RichText::new(e).color(t.caution));
+            }
+        }
         form_row(ui, "Folders", |ui| {
             let opts = [("date", "By day"), ("month", "By month"), ("flat", "One folder"), ("custom", "Custom…")];
             let key = if d.organize.is_empty() { "date".to_string() } else { d.organize.clone() };
@@ -800,6 +824,14 @@ pub(crate) fn how_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog
             crate::import::tag_help(ui, "importRename", &mut d.rename, template_id(rename_id, "field:importRename", ui), TemplateKind::Rename);
         }
         crate::import::unknown_tags_warning(ui, &d.rename, TemplateKind::Rename);
+        // where {seq} starts, only while the template writes it (a hidden number is kept); the last
+        // import that wrote numbers leaves the next one here
+        if lcc_engine::rename::uses_seq(&d.rename) {
+            form_row(ui, "Start at", |ui| {
+                let r = ui.add(egui::DragValue::new(&mut d.rename_start).range(1..=crate::import::RENAME_START_MAX));
+                register(ui.ctx(), "field:importRenameStart", r.rect);
+            });
+        }
         // (the Import tab has no scanned files: its example is the first browsed photo it would take)
         let probe = if d.candidates.is_empty() { tab_example_dialog(app, d) } else { None };
         if let Some(example) = crate::import::example_destination(app, probe.as_ref().unwrap_or(d)) {

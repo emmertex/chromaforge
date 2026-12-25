@@ -12,7 +12,7 @@ fn raw_in_develop(h: &mut crate::headless::Headless, lens: &str) -> lcc_catalog:
     run(h, "library.select", json!({"ids": [id.0]}));
     run(h, "module.develop", json!({}));
     run(h, "develop.merge", json!({"settings": {"optics": {"lens_profile": true}}, "label": "Lens Corrections"}));
-    h.app.ui.open_sections = vec!["optics".into()];
+    h.app.ui.only_sections_open(&["optics"]);
     if !h.app.ui.section_open("optics") {
         h.app.ui.toggle_section("optics");
     }

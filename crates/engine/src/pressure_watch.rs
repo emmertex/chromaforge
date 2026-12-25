@@ -140,7 +140,7 @@ pub struct Watch<'a> {
 }
 
 fn read_system() -> Option<PressureReading> {
-    lcc_sysmem::pressure()
+    crate::job_memory::system_pressure()
 }
 
 fn sleep_here(slept: Duration) {

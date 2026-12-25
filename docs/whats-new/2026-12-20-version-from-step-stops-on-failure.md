@@ -1,0 +1,2 @@
+### Create Version from Step stops when the step can't be reached
+- "Create Version from Step" in a History step's menu makes no version when the photo can't be taken to that step, and says why; before, it made a version of the photo's current settings under the step's name. Restoring, updating or deleting a version and the History steps (Go to step, Return to Latest, Clear History) also say when they fail instead of doing nothing.

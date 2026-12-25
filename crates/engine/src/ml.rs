@@ -173,8 +173,23 @@ struct MlSettings {
     paused: Option<bool>,
 }
 
+/// Most bytes the settings file may have.
+const MAX_SETTINGS_BYTES: u64 = 1 << 20;
+
 fn read_settings(dir: &Path) -> MlSettings {
-    std::fs::read(dir.join(SETTINGS_FILE)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    // (a FIFO or a device named for the file is not opened, and a file past the limit is not read)
+    let path = dir.join(SETTINGS_FILE);
+    match lcc_readcap::read(&path, MAX_SETTINGS_BYTES) {
+        Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
+            log::warn!("ml: {} is not used: {e}", path.display());
+            MlSettings::default()
+        }),
+        Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => MlSettings::default(),
+        Err(e) => {
+            log::warn!("ml: {} is not used: {e}", path.display());
+            MlSettings::default()
+        }
+    }
 }
 
 fn write_settings(dir: &Path, settings: &MlSettings) -> Result<(), String> {
@@ -882,12 +897,18 @@ fn photo_fingerprint(photo: &Photo) -> u64 {
     fingerprint(&crate::media::content_key(photo))
 }
 
+/// Most entries of the models folder that are looked at.
+const MAX_MODEL_FOLDERS: usize = 4096;
+
 fn installed_manifests(models_dir: &Path) -> Vec<ModelManifest> {
-    let Ok(rd) = std::fs::read_dir(models_dir) else {
+    let Ok(listing) = lcc_readcap::list_dir_capped(models_dir, MAX_MODEL_FOLDERS) else {
         return Vec::new();
     };
+    if listing.truncated {
+        log::warn!("ml: the models folder {} holds more than {MAX_MODEL_FOLDERS} entries; the rest are not looked at", models_dir.display());
+    }
     let mut out = Vec::new();
-    for entry in rd.flatten() {
+    for entry in listing.entries {
         let path = entry.path();
         if !path.is_dir() {
             continue;
@@ -1229,18 +1250,27 @@ impl Session {
             obj.insert("availableDevices".into(), Value::Array(available_devices));
             // ONNX Runtime (#491): where the AI models can run on the graphics card; never loaded by this query
             obj.insert("onnxRuntime".into(), json!(lcc_onnxrt::status()));
+            // `status()` answers with strings; the restart flag is a flag, so it is a boolean in the JSON
+            if let Some(runtime) = obj.get_mut("onnxRuntime").and_then(Value::as_object_mut) {
+                let pending = lcc_onnxrt::library_change_pending();
+                runtime.insert("restartRequired".into(), Value::Bool(pending));
+            }
         }
         Ok(base)
     }
 
     /// Configure and optionally probe an externally installed ONNX Runtime library or its containing bundle folder.
+    ///
+    /// The path is always saved, even when ONNX Runtime is already loaded in this process: a shared library cannot be
+    /// swapped once it is loaded, so the answer says the app has to be started again (`restartRequired`) instead of
+    /// refusing the choice.
     pub(crate) fn ml_onnx_runtime_configure(&mut self, p: &Value) -> crate::Result<Value> {
         let path = p
             .get("path")
             .and_then(Value::as_str)
             .ok_or_else(|| bad("ml.onnxRuntime.configure", "`path` must be a library file, a folder, or an empty string for automatic discovery"))?;
         let path = if path.trim().is_empty() { None } else { Some(std::path::PathBuf::from(path.trim())) };
-        lcc_onnxrt::set_library_override(path.clone()).map_err(|e| bad("ml.onnxRuntime.configure", e.to_string()))?;
+        let change = lcc_onnxrt::set_library_override(path.clone()).map_err(|e| bad("ml.onnxRuntime.configure", e.to_string()))?;
         let probe = match p.get("probe") {
             None => false,
             Some(Value::Bool(value)) => *value,
@@ -1255,6 +1285,13 @@ impl Session {
         let nvidia_gpu_detected = false;
         let tensor_rt_available = runtime.as_ref().is_some_and(|rt| rt.providers.contains(&lcc_onnxrt::Provider::TensorRt));
         let cuda_available = runtime.as_ref().is_some_and(|rt| rt.providers.contains(&lcc_onnxrt::Provider::Cuda));
+        // the saved path waits for the next start when the library is already loaded and the path changed
+        let restart_required = change == lcc_onnxrt::LibraryChange::AfterRestart || lcc_onnxrt::library_change_pending();
+        // `status()` answers with strings; the restart flag is a flag, so it is a boolean in the JSON
+        let mut status = json!(status);
+        if let Some(runtime) = status.as_object_mut() {
+            runtime.insert("restartRequired".into(), Value::Bool(restart_required));
+        }
         Ok(json!({
             "libraryOrFolder": path.as_ref().map(|p| p.display().to_string()),
             "runtime": status,
@@ -1263,6 +1300,9 @@ impl Session {
             "tensorRtAvailable": tensor_rt_available,
             "cudaAvailable": cuda_available,
             "checked": probe,
+            "restartRequired": restart_required,
+            // the library this process runs on, next to the saved path
+            "activeLibrary": runtime.as_ref().map(|rt| rt.library.display().to_string()),
         }))
     }
 
@@ -1488,6 +1528,14 @@ impl Session {
         let src_dir = PathBuf::from(src_str);
 
         let manifest = ModelManifest::verify_dir(&src_dir).map_err(|e| bad(C, e.to_string()))?;
+        // The checks the encoder makes when it first opens the model (a context length past the cap, a vocabulary that
+        // does not fit the weights, a manifest without the files the app reads) run now, on the source, so a model that
+        // could never be used is refused here and does not become the selected embedder. (Nothing is loaded: sizes, the
+        // weights' header and the tokenizer files only.)
+        #[cfg(not(target_arch = "wasm32"))]
+        if manifest.role == Role::Embedder {
+            lcc_ml::Clip::load_lazy(&src_dir).map_err(|e| bad(C, e.to_string()))?;
+        }
         let dst_dir = models_dir.join(&manifest.id);
         let same_dir = std::fs::canonicalize(&src_dir).ok().zip(std::fs::canonicalize(&dst_dir).ok()).is_some_and(|(a, b)| a == b);
 
@@ -2745,5 +2793,83 @@ impl Session {
             "lastFit": null,
             "libraryPhotos": 0,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests_hostile_reads {
+    use super::*;
+
+    #[test]
+    fn the_ml_settings_file_is_read_to_its_cap_and_a_fifo_is_not_opened() {
+        let dir = lcc_testkit::TempDir::new("lc-ml-settings");
+        let file = dir.join(SETTINGS_FILE);
+        let padded = |len: u64| {
+            let mut text = String::from("{\"enabled\":false}");
+            text.push_str(&" ".repeat(usize::try_from(len).unwrap() - text.len()));
+            text
+        };
+        for (len, used) in [(MAX_SETTINGS_BYTES - 1, true), (MAX_SETTINGS_BYTES, true), (MAX_SETTINGS_BYTES + 1, false)] {
+            std::fs::write(&file, padded(len)).unwrap();
+            assert_eq!(read_settings(&dir).enabled == Some(false), used, "{len} bytes");
+        }
+        std::fs::remove_file(&file).unwrap();
+        if !lcc_testkit::make_fifo(&file) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let d = dir.to_path_buf();
+        assert_eq!(lcc_testkit::within(10, move || read_settings(&d).enabled).expect("a FIFO must not be opened"), None);
+    }
+}
+
+/// I03: `ml.models.install` runs the checks the encoder makes when it opens a model, so a model that could never be
+/// used is refused at install time, leaves nothing in the models folder and is not selected.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::unwrap_used, clippy::expect_used)] // (helpers outside `#[test]` functions)
+mod tests_install_checks {
+    use super::*;
+
+    /// Rewrites `name` in a synthetic model directory and brings its manifest entry (size, digest) in step, so the
+    /// manifest is still genuine and only the content differs.
+    fn replace_file(dir: &Path, name: &str, bytes: &[u8]) {
+        std::fs::write(dir.join(name), bytes).unwrap();
+        let mut manifest = ModelManifest::read_dir(dir).unwrap();
+        let (size, sha) = lcc_ml::sha256_file(&dir.join(name), 1 << 20).unwrap();
+        let entry = manifest.files.iter_mut().find(|f| f.name == name).unwrap();
+        entry.size_bytes = size;
+        entry.sha256 = sha;
+        std::fs::write(dir.join(lcc_ml::MANIFEST_FILE), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+    }
+
+    fn refused(tag: &str, tamper: impl FnOnce(&Path)) -> String {
+        let d = lcc_testkit::TempDir::new(tag);
+        let (src, models) = (d.join("src"), d.join("ml-models"));
+        lcc_ml::Clip::write_synthetic_dir(&src, "test-clip").unwrap();
+        tamper(&src);
+        // the tampered model still passes the manifest's own check, as a model from an untrusted source would
+        ModelManifest::verify_dir(&src).expect("the manifest is in step with the files");
+        let mut s = Session::new();
+        s.ml_models_dir = Some(models.clone());
+        let err = s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap_err().to_string();
+        assert!(!models.join("test-clip").exists(), "nothing is installed");
+        assert_eq!(s.execute("ml.models.list", &json!({})).unwrap()["selectedEmbedder"], Value::Null, "nothing is selected");
+        err
+    }
+
+    #[test]
+    fn a_model_whose_manifest_leaves_out_a_file_the_app_reads_is_refused_at_install() {
+        let err = refused("lc-install-nomerges", |src| {
+            let mut manifest = ModelManifest::read_dir(src).unwrap();
+            manifest.files.retain(|f| f.name != "merges.txt");
+            std::fs::write(src.join(lcc_ml::MANIFEST_FILE), serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        });
+        assert!(err.contains("merges.txt"), "{err}");
+    }
+
+    #[test]
+    fn a_model_with_a_vocabulary_beyond_its_embedding_table_is_refused_at_install() {
+        let err = refused("lc-install-foreignvocab", |src| replace_file(src, "vocab.json", br#"{"a</w>": 1, "b</w>": 4000000}"#));
+        assert!(err.contains("vocab"), "{err}");
     }
 }

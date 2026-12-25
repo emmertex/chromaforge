@@ -234,7 +234,7 @@ fn upright_render(s: &mut Session, id: lcc_catalog::PhotoId) -> lcc_raster::Rgba
     let opts = crate::export::ExportOptions::from_json(
         &json!({"format": "tiff", "tiffCompression": "none", "bitDepth": 8, "longEdge": 256, "colorSpace": "srgb", "metadata": "none"}),
     );
-    let tiff = crate::export::prepare_export(s, id, &opts, 1).unwrap().run().unwrap().bytes;
+    let tiff = crate::export::prepare_export(s, id, &opts, 1).unwrap().run().unwrap().into_contents().unwrap();
     lcc_codecs::decode(&tiff, lcc_codecs::DecodeOptions::default()).unwrap().to_srgb8()
 }
 
@@ -440,4 +440,47 @@ fn a_cleared_position_and_a_corrected_date_reach_the_dngs_exif() {
     s.execute("photo.setCaptureTime", &json!({"time": "2025-03-04T05:06:07"})).unwrap();
     let r = s.execute("photo.updateDngPreview", &json!({})).unwrap();
     assert_eq!((r["updated"][0]["exifDate"].as_bool(), r["updated"][0]["exifGps"].as_bool()), (Some(false), Some(false)), "{r}");
+}
+
+/// Which merge a linear DNG is (it decides the colour NR's noise model) is read from what the merge stored in the file. A
+/// turn in the app is an edit: it does not touch the file, and the app's own rewrite of the file, with the photo's
+/// XMP, leaves the orientation the merge stored. So a panorama turned in the app stays a panorama, and a focus stack
+/// turned back upright stays one.
+#[test]
+fn turning_a_merge_in_the_app_never_changes_what_merge_it_is() {
+    use lcc_geom::Orientation as O;
+    use lcc_raw::linear_source::{LinearSource, linear_source, photo_merge_software};
+    let merge = |orientation: O| {
+        let camera = lcc_raw::ColorData {
+            illuminant: [21, 0],
+            color_matrix: [Some(lcc_color::Mat3([[1.3, -0.2, -0.1], [-0.4, 1.5, 0.05], [0.0, -0.1, 0.8]])), None],
+            as_shot_neutral: Some([0.5, 1.0, 0.7]),
+            ..Default::default()
+        };
+        let image = lcc_raster::Rgb32f::from_fn(64, 48, |x, y| [0.1 + x as f32 / 200.0, 0.1 + y as f32 / 150.0, 0.2]);
+        let metadata = lcc_meta::Metadata {
+            make: Some("NIKON CORPORATION".into()),
+            model: Some("NIKON Z 8".into()),
+            software: Some(photo_merge_software()),
+            ..Default::default()
+        };
+        let colour = lcc_merge::FrameColor::Camera(Box::new(camera));
+        lcc_merge::write_linear_dng(&image, &colour, orientation, &metadata, 0.0, lcc_merge::DngSamples::U16, &[], 0).unwrap()
+    };
+    for (stored, turns, source) in [(O::Normal, 1, Some(LinearSource::Panorama)), (O::Rotate90, 3, None)] {
+        let original = merge(stored);
+        assert_eq!(linear_source(&original), source, "the fixture, stored {stored:?}");
+        let (mut s, _dir, file) = with_dng("dng-merge-turned", &original);
+        let id = s.catalog.photos().next().unwrap().id;
+        for _ in 0..turns {
+            s.execute("photo.rotateRight", &json!({})).unwrap();
+        }
+        assert_ne!(s.develop_of(id).unwrap_or_default().orientation, O::Normal, "the edit has the turn");
+        assert_eq!(std::fs::read(&file).unwrap(), original, "a turn leaves the file alone");
+        let r = s.execute("photo.updateDngPreview", &json!({})).unwrap();
+        assert_eq!(r["updated"].as_array().map(Vec::len), Some(1), "{r}");
+        let rewritten = std::fs::read(&file).unwrap();
+        assert_ne!(rewritten, original, "the update rewrote the file");
+        assert_eq!(linear_source(&rewritten), source, "stored {stored:?}, after the rewrite");
+    }
 }

@@ -143,11 +143,7 @@ fn fitted_head_path(models_dir: &std::path::Path, model_id: &str) -> PathBuf {
 }
 
 fn read_capped(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut bytes = Vec::new();
-    f.take(orient::MAX_HEAD_BYTES + 1).read_to_end(&mut bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(bytes)
+    lcc_readcap::read(path, orient::MAX_HEAD_BYTES).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn verdict_json(f: &Found, applied: bool, not_applied: Option<NotApplied>) -> Value {
@@ -262,6 +258,9 @@ impl Session {
         let name = self.catalog.photo(id).map(|p| p.file_name.clone()).unwrap_or_default();
         let enc = Arc::clone(enc);
         let mut job = Some(job);
+        // The queue runs a job again on the CPU when the graphics card fails it (`JobError::Device`), so the four
+        // views, once made, are kept: the render job runs only once.
+        let mut views: Option<[RgbImage; orient::CLASSES]> = None;
         let key = format!("{KEY}{}", id.0);
         let pace = Arc::clone(&self.ml.orient.pace);
         let work = Job::new(key, move |ctx: &Ctx| -> Result<Output, JobError> {
@@ -270,21 +269,27 @@ impl Session {
             if priority == Priority::Background {
                 wait_for_spare(&pace, ctx)?;
             }
-            let rendered = job
-                .take()
-                .ok_or_else(|| JobError::Failed("the photo's render was already used".into()))?
-                .run()
-                .rendered
-                .map_err(|e| JobError::Failed(format!("the photo could not be rendered: {e}")))?;
-            ctx.check()?;
-            let img = &rendered.image;
-            let mut rgb = Vec::with_capacity(img.data.len() * 3);
-            for px in &img.data {
-                rgb.extend_from_slice(&[px[0], px[1], px[2]]);
-            }
-            let rgb = RgbImage::new(img.width as u32, img.height as u32, rgb).map_err(JobError::Failed)?;
-            let embeddings = enc.encode_images(&orient::views(&rgb), ctx)?;
-            Ok(Box::new(ViewsOutput { id, shown, embeddings }))
+            let four = match views.take() {
+                Some(four) => four,
+                None => {
+                    let rendered = job
+                        .take()
+                        .ok_or_else(|| JobError::Failed("the photo's render was already used".into()))?
+                        .run()
+                        .rendered
+                        .map_err(|e| JobError::Failed(format!("the photo could not be rendered: {e}")))?;
+                    ctx.check()?;
+                    let img = &rendered.image;
+                    let mut rgb = Vec::with_capacity(img.data.len() * 3);
+                    for px in &img.data {
+                        rgb.extend_from_slice(&[px[0], px[1], px[2]]);
+                    }
+                    orient::views(&RgbImage::new(img.width as u32, img.height as u32, rgb).map_err(JobError::Failed)?)
+                }
+            };
+            let embeddings = enc.encode_images(&four, ctx);
+            views = Some(four);
+            Ok(Box::new(ViewsOutput { id, shown, embeddings: embeddings? }))
         })
         .name(name)
         .priority(priority);
@@ -864,6 +869,17 @@ mod tests {
 
     /// A library with `photos` (`(name, turns)`), the synthetic CLIP installed and [`EdgeEncoder`] standing in for it.
     fn session_with(tag: &str, photos: &[(&str, u8)]) -> (Session, PathBuf, String) {
+        session_on(tag, photos, Preference::Cpu, Box::new(|| Err("cpu test".into())), |m| Arc::new(EdgeEncoder(m)))
+    }
+
+    /// [`session_with`] on a queue of `preference` and `probe`, the embedder made by `encoder`.
+    fn session_on(
+        tag: &str,
+        photos: &[(&str, u8)],
+        preference: Preference,
+        probe: lcc_ml::Probe,
+        encoder: impl FnOnce(ModelManifest) -> Arc<dyn Encoder>,
+    ) -> (Session, PathBuf, String) {
         let d = temp_dir(tag);
         let models_dir = d.join("ml-models");
         let src = d.join("clip-src");
@@ -882,10 +898,10 @@ mod tests {
             .collect();
         s.execute("library.import", &json!({"paths": paths})).unwrap();
         s.execute("ml.models.install", &json!({"path": src.to_string_lossy(), "acknowledged": true})).unwrap();
-        s.ml_queue_with(Config { preference: Preference::Cpu, ..Config::default() }, Box::new(|| Err("cpu test".into())));
+        s.ml_queue_with(Config { preference, ..Config::default() }, probe);
         let manifest = ModelManifest::read_dir(&models_dir.join("test-clip")).unwrap();
         let tag = manifest.tag();
-        s.ml.encoder = Some((tag.clone(), Arc::new(EdgeEncoder(manifest))));
+        s.ml.encoder = Some((tag.clone(), encoder(manifest)));
         (s, models_dir, tag)
     }
 
@@ -972,6 +988,25 @@ mod tests {
         assert_eq!(orientation(&s, "cw.png"), Orientation::Normal);
         assert_eq!(orientation(&s, "down.png"), Orientation::Normal);
         assert_eq!(orientation(&s, "ccw.png"), Orientation::Normal);
+    }
+
+    /// The queue runs a job again on the CPU when the graphics card fails it: the photo's views, made on the first
+    /// run, must still be there for the second (N03), so a failing card changes no answer.
+    #[test]
+    fn a_photo_the_graphics_card_fails_is_finished_on_the_cpu() {
+        let photos = [("upright.png", 0), ("cw.png", 1), ("down.png", 2)];
+        let (mut s, models, tag) = session_on("gpufails", &photos, Preference::Auto, Box::new(|| Ok("Test GPU".into())), |m| {
+            Arc::new(crate::tests_ml::FailsOnGpu(Arc::new(EdgeEncoder(m))))
+        });
+        write_head(&models, &tag);
+        let ids: Vec<u64> = photos.iter().map(|(n, _)| id_of(&s, n).0).collect();
+        let r = s.execute("photo.autoOrient", &json!({"ids": ids, "wait": true, "apply": false})).unwrap();
+        assert_eq!(r["done"], true, "{r}");
+        let turn_of = |name: &str| r["photos"].as_array().unwrap().iter().find(|p| p["id"] == id_of(&s, name).0).map(|p| p["turn"].clone());
+        assert_eq!(turn_of("upright.png"), Some(json!(0)), "{r}");
+        assert_eq!(turn_of("cw.png"), Some(json!(270)), "{r}");
+        assert_eq!(turn_of("down.png"), Some(json!(180)), "{r}");
+        assert_eq!(s.ml_queue().status().device.map(|d| d.kind), Some(lcc_ml::Kind::Cpu), "the card was given up");
     }
 
     /// Each reason a photo is not turned has its place in the order of the checks, and a turned photo has none.
@@ -1131,5 +1166,21 @@ mod tests {
         assert_eq!(pump["orientFitDone"]["cancelled"], true, "{pump}");
         assert!(!s.ml.orient.busy());
         assert!(!fitted_head_path(&models, "test-clip").exists());
+    }
+
+    #[test]
+    fn a_fitted_orientation_file_is_refused_past_its_cap_and_a_fifo_is_not_opened() {
+        let dir = lcc_testkit::TempDir::new("lc-mlorient-head");
+        let file = dir.join("orientation-x.json");
+        std::fs::write(&file, vec![b' '; usize::try_from(orient::MAX_HEAD_BYTES).unwrap()]).unwrap();
+        assert_eq!(read_capped(&file).unwrap().len() as u64, orient::MAX_HEAD_BYTES, "at the cap");
+        std::fs::write(&file, vec![b' '; usize::try_from(orient::MAX_HEAD_BYTES).unwrap() + 1]).unwrap();
+        assert!(read_capped(&file).is_err(), "one over");
+        std::fs::remove_file(&file).unwrap();
+        if !lcc_testkit::make_fifo(&file) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        assert!(lcc_testkit::within(10, move || read_capped(&file).map(|_| ())).expect("a FIFO must not be opened").is_err());
     }
 }

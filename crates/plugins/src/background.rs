@@ -86,34 +86,69 @@ impl Background {
     }
 
     /// What of a stored list holds up (`plugins.json` may have been edited by hand): entries with a
-    /// bad id, an empty or relative path, bad patterns or an interval out of range are dropped, as
-    /// are repeated ids and those past the most a plug-in may have.
+    /// bad id, a relative path, bad patterns or an interval out of range are dropped, as are
+    /// repeated ids and those past the most a plug-in may have. Each one dropped is logged.
+    ///
+    /// A path with `..` in it is kept (it is absolute, and a started watch is stored resolved, so
+    /// it has none) but never runs: [`lexically_granted`] and [`Permissions::check_path`] both
+    /// refuse it, so `plugin.list` shows it as `notGranted`.
     pub fn sanitized(self) -> Background {
-        let mut out = Background::default();
-        for w in self.watches {
-            let ok = crate::manifest::valid_id(&w.id)
-                && !w.path.is_empty()
-                && Path::new(&w.path).is_absolute()
-                && check_patterns(&w.patterns).is_ok()
-                && !out.watches.iter().any(|o| o.id == w.id);
-            if ok && out.watches.len() < MAX_WATCHES {
-                out.watches.push(w);
-            }
-        }
-        for t in self.timers {
-            let ok = crate::manifest::valid_id(&t.id)
-                && (MIN_TIMER_SECONDS..=MAX_TIMER_SECONDS).contains(&t.every_seconds)
-                && !out.timers.iter().any(|o| o.id == t.id);
-            if ok && out.timers.len() < MAX_TIMERS {
-                out.timers.push(t);
-            }
+        let (out, notes) = self.sanitize_noting();
+        for n in &notes {
+            log::warn!("plugins.json: {n}");
         }
         out
     }
 
-    /// `watch.list`'s answer.
+    /// [`Background::sanitized`] with what it dropped and why, one line each.
+    fn sanitize_noting(self) -> (Background, Vec<String>) {
+        let mut out = Background::default();
+        let mut notes = Vec::new();
+        for w in self.watches {
+            let why = if !crate::manifest::valid_id(&w.id) {
+                Some("its id is not 1-64 characters of A-Z a-z 0-9 . _ -")
+            } else if !Path::new(&w.path).is_absolute() {
+                Some("its folder is not an absolute path")
+            } else if check_patterns(&w.patterns).is_err() {
+                Some("its patterns are not valid")
+            } else if out.watches.iter().any(|o| o.id == w.id) {
+                Some("an earlier watch has the same id")
+            } else if out.watches.len() >= MAX_WATCHES {
+                Some("the plug-in already has the most watches it may have")
+            } else {
+                None
+            };
+            match why {
+                None => out.watches.push(w),
+                Some(why) => notes.push(format!("a stored watch {:?} is dropped: {why}", shown_id(&w.id))),
+            }
+        }
+        for t in self.timers {
+            let why = if !crate::manifest::valid_id(&t.id) {
+                Some("its id is not 1-64 characters of A-Z a-z 0-9 . _ -".to_string())
+            } else if !(MIN_TIMER_SECONDS..=MAX_TIMER_SECONDS).contains(&t.every_seconds) {
+                Some(format!("its interval of {} seconds is outside {MIN_TIMER_SECONDS}..={MAX_TIMER_SECONDS}", t.every_seconds))
+            } else if out.timers.iter().any(|o| o.id == t.id) {
+                Some("an earlier timer has the same id".to_string())
+            } else if out.timers.len() >= MAX_TIMERS {
+                Some("the plug-in already has the most timers it may have".to_string())
+            } else {
+                None
+            };
+            match why {
+                None => out.timers.push(t),
+                Some(why) => notes.push(format!("a stored timer {:?} is dropped: {why}", shown_id(&t.id))),
+            }
+        }
+        (out, notes)
+    }
+
+    /// `watch.list`'s answer: the same shape as `watch.start`'s reply, `patterns` always there
+    /// (`plugins.json` leaves it out when empty, so this is not the stored form).
     pub fn list(&self) -> Value {
-        json!({"watches": self.watches, "timers": self.timers})
+        let watches: Vec<Value> =
+            self.watches.iter().map(|w| json!({"id": w.id, "path": w.path, "recursive": w.recursive, "patterns": w.patterns})).collect();
+        json!({"watches": watches, "timers": self.timers})
     }
 
     /// Adds watch `w`, in place of one with its id. Past [`MAX_WATCHES`] (a new id): an error.
@@ -159,15 +194,51 @@ impl Background {
 }
 
 /// Reads a stored [`Background`] entry by entry: one that can't be read (a negative interval, a
-/// path that isn't text) is dropped instead of making all of `plugins.json` unreadable. Checked
-/// further by [`Background::sanitized`].
+/// path that isn't text) is dropped, and logged, instead of making all of `plugins.json`
+/// unreadable. Checked further by [`Background::sanitized`].
 pub(crate) fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Background, D::Error> {
     let v = Value::deserialize(d)?;
-    let each = |key: &str| v.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
-    Ok(Background {
-        watches: each("watches").into_iter().filter_map(|w| serde_json::from_value(w).ok()).collect(),
-        timers: each("timers").into_iter().filter_map(|t| serde_json::from_value(t).ok()).collect(),
-    })
+    let (b, notes) = read_noting(&v);
+    for n in &notes {
+        log::warn!("plugins.json: {n}");
+    }
+    Ok(b)
+}
+
+/// [`lenient`] on `v`, with what it couldn't read, one line each.
+fn read_noting(v: &Value) -> (Background, Vec<String>) {
+    let mut notes = Vec::new();
+    if !matches!(v, Value::Object(_) | Value::Null) {
+        notes.push("the stored background work is not an object; all of it is dropped".to_string());
+    }
+    let b = Background { watches: read_list(v, "watches", "watch", &mut notes), timers: read_list(v, "timers", "timer", &mut notes) };
+    (b, notes)
+}
+
+/// The entries of `v[key]` that read as `T`; each one that doesn't (and a `key` that isn't a list)
+/// is noted.
+fn read_list<T: serde::de::DeserializeOwned>(v: &Value, key: &str, what: &str, notes: &mut Vec<String>) -> Vec<T> {
+    let items = match v.get(key) {
+        None | Some(Value::Null) => return Vec::new(),
+        Some(Value::Array(a)) => a,
+        Some(_) => {
+            notes.push(format!("the stored {key} are not a list; all of them are dropped"));
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for item in items {
+        match T::deserialize(item) {
+            Ok(t) => out.push(t),
+            Err(e) => notes.push(format!("a stored {what} can't be read and is dropped: {e}")),
+        }
+    }
+    out
+}
+
+/// An id from a stored entry as a log line shows it (it may be anything, and long).
+fn shown_id(id: &str) -> String {
+    id.chars().take(40).collect()
 }
 
 /// What should run now for one plug-in ([`crate::Manager::background_plan`]): its watches whose
@@ -227,25 +298,33 @@ pub fn may_watch(perms: &Permissions, path: &str) -> bool {
 }
 
 /// Whether `path` is inside one of `perms`' folders as both are written (Windows' `\\?\` prefix
-/// aside, letters in either case there), without looking at the filesystem.
+/// aside, letters in either case there), without looking at the filesystem. A path with `..` in it
+/// is never granted this way. A link inside a folder that now leads elsewhere still
+/// counts here (so a drive that is away keeps its watch); what a hook may read is checked where
+/// the folder leads when it is called ([`crate::Manager::watch_call`]), so only what
+/// `plugin.list` shows and what the service plans can be off until then.
 pub fn lexically_granted(perms: &Permissions, path: &str) -> bool {
     let p = plain(path);
     let p = Path::new(&p);
-    if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
+    if !p.is_absolute() || has_parent_refs(p) {
         return false;
     }
+    // (a root with `..` in it can't hold `p`, which has none: `starts_with` compares whole components)
     perms.fs.iter().any(|r| {
         let r = plain(&r.path);
         let r = Path::new(&r);
-        r.is_absolute() && !r.components().any(|c| matches!(c, Component::ParentDir)) && p.starts_with(r)
+        r.is_absolute() && p.starts_with(r)
     })
 }
 
-/// `path` without Windows' verbatim prefix (`\\?\C:\x` → `C:\x`, `\\?\UNC\server\x` →
-/// `\\server\x`), lower-cased on Windows (its file names ignore case); as it is elsewhere.
+fn has_parent_refs(p: &Path) -> bool {
+    p.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+/// `path` without Windows' verbatim prefix where that names the same file ([`crate::paths::plain`],
+/// the one rule for that), lower-cased on Windows (its file names ignore case); as it is elsewhere.
 pub fn plain(path: &str) -> String {
-    let p =
-        if let Some(rest) = path.strip_prefix(r"\\?\UNC\") { format!(r"\\{rest}") } else { path.strip_prefix(r"\\?\").unwrap_or(path).to_string() };
+    let p = crate::paths::shown(path);
     if cfg!(windows) { p.to_lowercase() } else { p }
 }
 
@@ -297,11 +376,21 @@ pub fn matches(patterns: &[String], name: &str) -> bool {
     patterns.is_empty() || patterns.iter().any(|p| glob(p, name))
 }
 
+/// `c` in lower case, one character for one: a letter whose lower case is longer (`İ` becomes `i`
+/// and a combining dot) stays as it is, so `?` still stands for that one letter.
+fn fold(c: char) -> char {
+    let mut lower = c.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(l), None) => l,
+        _ => c,
+    }
+}
+
 /// `name` against one pattern, by the usual greedy match with one backtrack point (linear in
 /// practice, never recursive).
 fn glob(pattern: &str, name: &str) -> bool {
-    let p: Vec<char> = pattern.chars().flat_map(char::to_lowercase).collect();
-    let s: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
+    let p: Vec<char> = pattern.chars().map(fold).collect();
+    let s: Vec<char> = name.chars().map(fold).collect();
     let (mut pi, mut si) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
     while si < s.len() {
@@ -344,9 +433,27 @@ mod tests {
         assert!(matches(&p(&["a*b*c"]), "aXXbYYc"));
         assert!(!matches(&p(&["a*b*c"]), "aXXbYY"));
         assert!(matches(&p(&["é*"]), "École.jpg"), "letters match either case beyond ASCII");
-        // a pathological pattern stays quick
-        let long = "*a".repeat(60);
-        assert!(!matches(&[long], &"a".repeat(100).replace('a', "b")));
+    }
+
+    #[test]
+    fn a_letter_with_a_longer_lower_case_is_still_one_character() {
+        let p = |s: &str| vec![s.to_string()];
+        assert!(matches(&p("?.jpg"), "\u{130}.jpg"), "`?` stands for the one letter İ (its lower case is two characters)");
+        assert!(!matches(&p("?.jpg"), "\u{130}\u{130}.jpg"));
+        assert!(matches(&p("\u{130}*"), "\u{130}x"), "and the letter itself still matches itself");
+        assert!(matches(&p("I*"), "i.jpg"));
+    }
+
+    #[test]
+    fn a_pathological_pattern_is_checked_in_time() {
+        // the worst a stored pattern can do: many `*`s that each backtrack against a long name
+        let name_len = 4096;
+        let pat = format!("{}b", "*a".repeat(MAX_PATTERN_CHARS / 2 - 1));
+        assert_eq!(pat.chars().count(), MAX_PATTERN_CHARS - 1);
+        let start = std::time::Instant::now();
+        assert!(!matches(std::slice::from_ref(&pat), &"a".repeat(name_len)), "no `b` in the name");
+        assert!(matches(std::slice::from_ref(&pat), &format!("{}b", "a".repeat(name_len))), "and one `b` at the end matches");
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
     }
 
     #[test]
@@ -381,5 +488,195 @@ mod tests {
         assert!(b.stop(true, "t0"));
         assert!(!b.stop(true, "t0"));
         assert!(!b.stop(false, "t1"), "a timer isn't a watch");
+    }
+
+    fn w(id: &str, path: &str) -> WatchSpec {
+        WatchSpec { id: id.into(), path: path.into(), recursive: false, patterns: Vec::new() }
+    }
+
+    fn t(id: &str, every_seconds: u64) -> TimerSpec {
+        TimerSpec { id: id.into(), every_seconds }
+    }
+
+    fn granting(root: &Path) -> Permissions {
+        Permissions { fs: vec![crate::permissions::FsRoot { path: root.display().to_string(), write: false }], ..Permissions::default() }
+    }
+
+    /// A folder that exists, and a sibling of it that is not under it.
+    fn root_and_outside() -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!("lcc-bg-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = std::env::temp_dir().join(format!("lcc-bg-outside-{}", std::process::id()));
+        (root, outside)
+    }
+
+    #[test]
+    fn a_path_with_dot_dot_is_never_granted() {
+        let (root, outside) = root_and_outside();
+        let perms = granting(&root);
+        let inside = root.join("sub").display().to_string();
+        assert!(lexically_granted(&perms, &inside), "a path under the root is");
+        assert!(lexically_granted(&perms, &root.display().to_string()), "so is the root itself");
+        // `..` climbs out of the root while still starting with it as written
+        let climbs = root.join("..").join(outside.file_name().unwrap()).display().to_string();
+        assert!(!lexically_granted(&perms, &climbs));
+        assert!(!may_watch(&perms, &climbs), "the filesystem check refuses it too");
+        let climbs_back_in = root.join("sub").join("..").join("x").display().to_string();
+        assert!(!lexically_granted(&perms, &climbs_back_in), "even one that stays inside: it is not as written");
+        assert!(!lexically_granted(&perms, "relative/dir"));
+        assert!(!lexically_granted(&perms, ""));
+        // a granted root that has `..` in it grants nothing this way
+        let odd = granting(&root.join("..").join(root.file_name().unwrap()));
+        assert!(!lexically_granted(&odd, &inside));
+    }
+
+    #[test]
+    fn a_stored_watch_with_dot_dot_is_kept_but_never_runs() {
+        let (root, outside) = root_and_outside();
+        let climbs = root.join("..").join(outside.file_name().unwrap()).display().to_string();
+        let s = Background { watches: vec![w("up", &climbs)], timers: Vec::new() }.sanitized();
+        assert_eq!(s.watches.len(), 1, "it is absolute: sanitizing keeps it");
+        let perms = granting(&root);
+        assert!(!may_watch(&perms, &s.watches[0].path));
+        assert_eq!(shown_state("lcc-bg-test-dotdot", &perms, &s.watches[0]), "notGranted");
+    }
+
+    #[test]
+    fn a_plan_keeps_the_watches_the_plugin_may_read() {
+        let (root, outside) = root_and_outside();
+        let inside = root.join("in").display().to_string();
+        let out = outside.display().to_string();
+        let planned = Planned {
+            plugin: "lcc-bg-test-plan".into(),
+            plugin_name: "Plan".into(),
+            watches: vec![w("in", &inside), w("out", &out)],
+            timers: vec![t("tick", 60)],
+        };
+        let c = Candidate { planned: planned.clone(), perms: granting(&root) };
+        let kept = c.checked().expect("a watch and a timer");
+        assert_eq!(kept.watches.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["in"]);
+        assert_eq!(kept.timers.len(), 1);
+        let perms = granting(&root);
+        assert_eq!(shown_state("lcc-bg-test-plan", &perms, &w("in", &inside)), "active");
+        assert_eq!(shown_state("lcc-bg-test-plan", &perms, &w("out", &out)), "notGranted");
+        // nothing granted and no timers: nothing to run
+        let none = Planned { timers: Vec::new(), watches: vec![w("out", &out)], ..planned };
+        assert!(Candidate { planned: none, perms: granting(&root) }.checked().is_none());
+    }
+
+    #[test]
+    fn a_stored_timer_interval_is_kept_between_its_bounds() {
+        let timers = vec![
+            t("below", MIN_TIMER_SECONDS - 1),
+            t("floor", MIN_TIMER_SECONDS),
+            t("ceiling", MAX_TIMER_SECONDS),
+            t("above", MAX_TIMER_SECONDS + 1),
+            t("zero", 0),
+        ];
+        let s = Background { watches: Vec::new(), timers }.sanitized();
+        assert_eq!(s.timers.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["floor", "ceiling"]);
+    }
+
+    #[test]
+    fn a_stored_list_keeps_at_most_the_most_a_plugin_may_have() {
+        let abs = std::env::temp_dir().display().to_string();
+        let watches: Vec<_> = (0..=MAX_WATCHES).map(|i| w(&format!("w{i}"), &abs)).collect();
+        let timers: Vec<_> = (0..=MAX_TIMERS).map(|i| t(&format!("t{i}"), 60)).collect();
+        let (s, notes) = Background { watches, timers }.sanitize_noting();
+        assert_eq!(s.watches.len(), MAX_WATCHES);
+        assert_eq!(s.timers.len(), MAX_TIMERS);
+        assert_eq!(s.watches.last().map(|x| x.id.as_str()), Some("w15"), "the first ones stay");
+        assert_eq!(notes.len(), 2, "and each one past the most is noted: {notes:?}");
+    }
+
+    #[test]
+    fn what_a_stored_list_loses_is_noted() {
+        let abs = std::env::temp_dir().display().to_string();
+        let b = Background {
+            watches: vec![w("ok", &abs), w("ok", &abs), w("bad id!", &abs), w("rel", "relative/x"), w("empty", "")],
+            timers: vec![t("ok", 60), t("fast", 1), t("slow", u64::MAX)],
+        };
+        let (s, notes) = b.sanitize_noting();
+        assert_eq!((s.watches.len(), s.timers.len()), (1, 1));
+        assert_eq!(notes.len(), 6, "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("bad id!")), "an entry is named: {notes:?}");
+        // what is kept is not noted
+        let (_, quiet) = Background { watches: vec![w("ok", &abs)], timers: vec![t("ok", 60)] }.sanitize_noting();
+        assert!(quiet.is_empty());
+    }
+
+    #[test]
+    fn a_stored_entry_that_cant_be_read_is_dropped_and_noted() {
+        let v = json!({
+            "watches": [{"id": "a", "path": "/x"}, {"id": 7, "path": "/x"}, {"id": "b"}],
+            "timers": [{"id": "t", "everySeconds": 60}, {"id": "neg", "everySeconds": -5}],
+        });
+        let (b, notes) = read_noting(&v);
+        assert_eq!(b.watches.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert_eq!(b.timers.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["t"]);
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        // what is not a list, or not an object, loses everything and says so
+        let (b, notes) = read_noting(&json!({"watches": "/x", "timers": 3}));
+        assert!(b.is_empty());
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        let (b, notes) = read_noting(&json!([1, 2]));
+        assert!(b.is_empty());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        // nothing stored, or `null`, is not a loss
+        for quiet in [json!({}), json!(null), json!({"watches": null})] {
+            let (b, notes) = read_noting(&quiet);
+            assert!(b.is_empty() && notes.is_empty(), "{quiet}: {notes:?}");
+        }
+    }
+
+    #[test]
+    fn watch_list_has_the_shape_watch_start_answers_with() {
+        let mut b = Background::default();
+        b.start_watch(w("plain", "/x")).unwrap();
+        b.start_watch(WatchSpec { patterns: vec!["*.nef".into()], recursive: true, ..w("some", "/y") }).unwrap();
+        b.start_timer(t("tick", 60)).unwrap();
+        let l = b.list();
+        let watches = l["watches"].as_array().unwrap();
+        assert_eq!(watches[0], json!({"id": "plain", "path": "/x", "recursive": false, "patterns": []}), "patterns is there when it is empty");
+        assert_eq!(watches[1], json!({"id": "some", "path": "/y", "recursive": true, "patterns": ["*.nef"]}));
+        assert_eq!(l["timers"], json!([{"id": "tick", "everySeconds": 60}]));
+        // the stored form still leaves an empty list out
+        assert!(serde_json::to_value(&b).unwrap()["watches"][0].get("patterns").is_none());
+    }
+
+    #[test]
+    fn starting_a_watch_replaces_by_id_and_caps() {
+        let mut b = Background::default();
+        let before = generation();
+        for i in 0..MAX_WATCHES {
+            b.start_watch(w(&format!("w{i}"), "/x")).unwrap();
+        }
+        assert!(generation() > before);
+        assert!(b.start_watch(w("more", "/x")).is_err(), "one past the most is refused");
+        assert_eq!(b.watches.len(), MAX_WATCHES);
+        b.start_watch(w("w0", "/changed")).expect("an id it has is replaced, not counted again");
+        assert_eq!(b.watches.len(), MAX_WATCHES);
+        assert_eq!(b.watches[0].path, "/changed");
+        assert!(b.stop(false, "w0"));
+        b.start_watch(w("more", "/x")).expect("room again after a stop");
+        assert!(!b.stop(true, "w1"), "a watch isn't a timer");
+    }
+
+    #[test]
+    fn pattern_limits_are_at_the_documented_numbers() {
+        let ok = |v: Vec<String>| check_patterns(&v).is_ok();
+        let n = |c: char, k: usize| c.to_string().repeat(k);
+        assert!(ok(Vec::new()));
+        assert!(ok(vec!["*".into(); MAX_PATTERNS]), "32 patterns");
+        assert!(!ok(vec!["*".into(); MAX_PATTERNS + 1]), "33 patterns");
+        assert!(ok(vec![n('a', MAX_PATTERN_CHARS)]), "128 characters");
+        assert!(!ok(vec![n('a', MAX_PATTERN_CHARS + 1)]), "129 characters");
+        assert!(ok(vec![n('\u{e9}', MAX_PATTERN_CHARS)]), "counted in characters, not bytes");
+        assert!(!ok(vec![n('\u{e9}', MAX_PATTERN_CHARS + 1)]));
+        assert!(!ok(vec![String::new()]), "an empty pattern");
+        for bad in ["a/b", "a\\b", "a\nb", "a\u{7f}b", "a\0b"] {
+            assert!(!ok(vec![bad.into()]), "{bad:?}");
+        }
+        assert!(ok(vec!["IMG_????.*".into(), "a b".into()]));
     }
 }

@@ -9,6 +9,7 @@ use lcc_geo::LatLon;
 use super::{Job, SearchFailure};
 use crate::LccApp;
 use crate::i18n::tr;
+use crate::module::PanelId;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
@@ -68,6 +69,7 @@ pub fn search_online(app: &mut LccApp, q: &str) -> Result<Value, String> {
         let endpoint = app.map.prefs.endpoint.clone();
         let query = q.to_string();
         let (tx, rx) = std::sync::mpsc::channel();
+        // (no row: one short query, over in a moment)
         let spawned = std::thread::Builder::new().name("map-search".into()).spawn(move || {
             let r =
                 lcc_geo::geocode::Nominatim::new(&endpoint).and_then(|n| n.search(lcc_geo::geocode::Consent::Granted, &query)).map_err(|e| match e {
@@ -91,6 +93,9 @@ pub(crate) fn go_to_location(app: &mut LccApp, name: &str) {
     app.map.active_location = Some(l.name);
     app.map.location_matches.clear();
 }
+
+/// What a stopped online lookup sends back in place of its places: nothing to apply, nothing to report.
+const CANCELLED: &str = "cancelled";
 
 pub fn lookup(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let overwrite = p.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
@@ -121,10 +126,19 @@ pub fn lookup(app: &mut LccApp, p: &Value) -> Result<Value, String> {
                 }
                 let endpoint = app.map.prefs.endpoint.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
+                // (the row can be stopped: the lookup asks it before each photo, and a stopped run applies nothing)
+                let row = app.session.activity.start("geocode", "Looking up places", lcc_engine::activity::Cancel::Yes);
                 let spawned = std::thread::Builder::new().name("map-geocode".into()).spawn(move || {
-                    // the same loop as `map.reverseGeocode` provider online ([`online::lookup`]), then the places are
+                    // the same loop as `map.reverseGeocode` provider online ([`online::lookup_watched`]), then the places are
                     // applied on the UI thread by that command's `given` provider, `stopped` included
-                    let r = online::lookup(&endpoint, &batch.todo).map(|found| found.given_params(overwrite)).map_err(|e| e.to_string());
+                    let total = batch.todo.len() as u64;
+                    let r = online::lookup_watched(&endpoint, &batch.todo, &mut |n| {
+                        row.progress(n as u64, total);
+                        !row.is_cancelled()
+                    })
+                    .map_err(|e| e.to_string())
+                    .and_then(|found| if found.cancelled { Err(CANCELLED.to_string()) } else { Ok(found.given_params(overwrite)) });
+                    drop(row);
                     let _ = tx.send(r);
                 });
                 spawned.map_err(|e| e.to_string())?;
@@ -186,6 +200,7 @@ pub fn poll_jobs(app: &mut LccApp, ctx: &egui::Context) {
                     Ok(v) => report_lookup(app, ctx, &v),
                     Err(e) => app.toast_error(ctx, e),
                 },
+                Ok(Err(e)) if e == CANCELLED => {}
                 Ok(Err(e)) => app.toast_error(ctx, e),
                 Err(TryRecvError::Empty) => keep.push(Job::Geocode(rx)),
                 Err(TryRecvError::Disconnected) => {}
@@ -307,177 +322,159 @@ fn location_matches(app: &mut LccApp, ui: &mut egui::Ui, search: Rect) {
     }
 }
 
-fn section(ui: &mut egui::Ui, title: &str, open: bool, body: impl FnOnce(&mut egui::Ui)) {
-    crate::widgets::folding_section(ui, &format!("map:{title}"), RichText::new(tr(title)).strong(), open, body);
-}
-
 pub fn panel(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.chrome);
     ui.painter().line_segment([r.left_top(), r.left_bottom()], egui::Stroke::new(1.0, t.divider));
     register(ui.ctx(), "map:side", r);
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink(10.0)).layout(egui::Layout::top_down(egui::Align::Min)));
-    egui::ScrollArea::vertical().id_salt("map-side-scroll").auto_shrink([false, false]).show(&mut child, |ui| {
-        ui.spacing_mut().item_spacing.y = 6.0;
-        style_section(app, ui);
-        selected_section(app, ui);
-        locations_section(app, ui);
-        track_section(app, ui);
-        geocode_section(app, ui);
-        let results = app.map.results.clone();
-        if !results.is_empty() {
-            section(ui, "Search Results", true, |ui| {
-                for (name, p) in results {
-                    if ui.link(&name).clicked() {
-                        let z = app.map.prefs.zoom.max(11.0);
-                        app.map.set_view(p, z);
-                    }
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::Min)));
+    // (Search Results is there only after a search)
+    crate::panels::classic::stack(app, &mut child, crate::module::MAP_RIGHT, "map-side-scroll", crate::module::panel_applies, |app, ui, p| match p {
+        PanelId::MapStyle => style_section(app, ui),
+        PanelId::MapMetadata => selected_section(app, ui),
+        PanelId::MapLocations => locations_section(app, ui),
+        PanelId::MapTrack => track_section(app, ui),
+        PanelId::MapGeocode => geocode_section(app, ui),
+        PanelId::MapResults => {
+            for (name, p) in app.map.results.clone() {
+                if ui.link(&name).clicked() {
+                    let z = app.map.prefs.zoom.max(11.0);
+                    app.map.set_view(p, z);
                 }
-            });
+            }
         }
+        _ => {}
     });
 }
 
 fn selected_section(app: &mut LccApp, ui: &mut egui::Ui) {
     let photos: Vec<std::sync::Arc<lcc_catalog::Photo>> =
         app.session.selected().iter().filter_map(|i| app.session.catalog.photo(*i).cloned()).collect();
-    section(ui, "Metadata", true, |ui| {
-        if photos.is_empty() {
-            ui.label(RichText::new(tr("Select a photo on the map or in the filmstrip to see and edit its location and metadata.")).weak().size(11.0));
-            return;
-        }
-        let ids: Vec<u64> = photos.iter().map(|p| p.id.0).collect();
-        if photos.len() > 1 {
-            ui.label(
-                RichText::new(format!(
-                    "{} {} · {} {}",
-                    photos.len(),
-                    tr("selected photos"),
-                    tr("differing values show"),
-                    crate::panels::metadata::MIXED
-                ))
+    if photos.is_empty() {
+        ui.label(RichText::new(tr("Select a photo on the map or in the filmstrip to see and edit its location and metadata.")).weak().size(11.0));
+        return;
+    }
+    let ids: Vec<u64> = photos.iter().map(|p| p.id.0).collect();
+    if photos.len() > 1 {
+        ui.label(
+            RichText::new(format!("{} {} · {} {}", photos.len(), tr("selected photos"), tr("differing values show"), crate::panels::metadata::MIXED))
                 .weak()
                 .size(11.0),
-            );
-        }
-        crate::panels::metadata::gps(app, ui, &photos, &ids);
-        for (key, label, lines) in [
-            ("location", "Sublocation", 1usize),
-            ("city", "City", 1),
-            ("state", "State / Region", 1),
-            ("country", "Country", 1),
-            ("countryCode", "Country Code", 1),
-        ] {
-            crate::panels::metadata::text_field(app, ui, &photos, &ids, label, key, lines);
-        }
-        ui.separator();
-        for (key, label, lines) in [("title", "Title", 1usize), ("headline", "Headline", 1), ("caption", "Caption", 3), ("keywords", "Keywords", 2)] {
-            crate::panels::metadata::text_field(app, ui, &photos, &ids, label, key, lines);
-        }
-    });
+        );
+    }
+    crate::panels::metadata::gps(app, ui, &photos, &ids);
+    for (key, label, lines) in [
+        ("location", "Sublocation", 1usize),
+        ("city", "City", 1),
+        ("state", "State / Region", 1),
+        ("country", "Country", 1),
+        ("countryCode", "Country Code", 1),
+    ] {
+        crate::panels::metadata::text_field(app, ui, &photos, &ids, label, key, lines);
+    }
+    ui.separator();
+    for (key, label, lines) in [("title", "Title", 1usize), ("headline", "Headline", 1), ("caption", "Caption", 3), ("keywords", "Keywords", 2)] {
+        crate::panels::metadata::text_field(app, ui, &photos, &ids, label, key, lines);
+    }
 }
 
 fn style_section(app: &mut LccApp, ui: &mut egui::Ui) {
-    section(ui, "Map Style", true, |ui| {
-        let servers = app.map.servers();
-        let cur = app.map.server();
-        egui::ComboBox::from_id_salt("map-style").selected_text(cur.name.clone()).width(240.0).show_ui(ui, |ui| {
-            for s in &servers {
-                if ui.pick_label(s.id == cur.id, &s.name).clicked() {
-                    let _ = app.run("map.style", json!({"id": s.id}));
-                }
+    let servers = app.map.servers();
+    let cur = app.map.server();
+    egui::ComboBox::from_id_salt("map-style").selected_text(cur.name.clone()).width(240.0).show_ui(ui, |ui| {
+        for s in &servers {
+            if ui.pick_label(s.id == cur.id, &s.name).clicked() {
+                let _ = app.run("map.style", json!({"id": s.id}));
             }
-        });
-        egui::CollapsingHeader::new(tr("Add Tile Server")).id_salt("map-add-server").show(ui, |ui| {
-            let (n, u, a) = &mut app.map.new_server;
-            let r = ui.add(egui::TextEdit::singleline(n).hint_text(tr("Name")));
-            crate::access::label(&r, "Name");
-            let r = ui.add(egui::TextEdit::singleline(u).hint_text("https://…/{z}/{x}/{y}.png"));
-            crate::access::label(&r, "Tile URL");
-            let r = ui.add(egui::TextEdit::singleline(a).hint_text(tr("Attribution (shown on the map)")));
-            crate::access::label(&r, "Attribution (shown on the map)");
-            if ui.button(tr("Add")).clicked() {
-                let (n, u, a) = app.map.new_server.clone();
-                match app.run("map.addServer", json!({"name": n, "url": u, "attribution": a})) {
-                    Ok(_) => app.map.new_server = Default::default(),
-                    Err(e) => app.toast_error(ui.ctx(), e),
-                }
-            }
-        });
-        if let Some((bytes, files)) = app.map.tiles.cache_usage() {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(crate::i18n::tr_format!("Tile cache: {mb} MB, {n} tiles", mb = bytes / (1024 * 1024), n = files)).weak().size(11.0),
-                );
-                if ui.small_button(tr("Clear")).clicked() {
-                    let _ = app.run("map.tileCache", json!({"clear": true}));
-                }
-            });
         }
     });
+    egui::CollapsingHeader::new(tr("Add Tile Server")).id_salt("map-add-server").show(ui, |ui| {
+        let (n, u, a) = &mut app.map.new_server;
+        let r = ui.add(egui::TextEdit::singleline(n).hint_text(tr("Name")));
+        crate::access::label(&r, "Name");
+        let r = ui.add(egui::TextEdit::singleline(u).hint_text("https://…/{z}/{x}/{y}.png"));
+        crate::access::label(&r, "Tile URL");
+        let r = ui.add(egui::TextEdit::singleline(a).hint_text(tr("Attribution (shown on the map)")));
+        crate::access::label(&r, "Attribution (shown on the map)");
+        if ui.button(tr("Add")).clicked() {
+            let (n, u, a) = app.map.new_server.clone();
+            match app.run("map.addServer", json!({"name": n, "url": u, "attribution": a})) {
+                Ok(_) => app.map.new_server = Default::default(),
+                Err(e) => app.toast_error(ui.ctx(), e),
+            }
+        }
+    });
+    if let Some((bytes, files)) = app.map.tiles.cache_usage() {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(crate::i18n::tr_format!("Tile cache: {mb} MB, {n} tiles", mb = bytes / (1024 * 1024), n = files)).weak().size(11.0),
+            );
+            if ui.small_button(tr("Clear")).clicked() {
+                let _ = app.run("map.tileCache", json!({"clear": true}));
+            }
+        });
+    }
 }
 
 fn locations_section(app: &mut LccApp, ui: &mut egui::Ui) {
-    section(ui, "Saved Locations", true, |ui| {
-        let list = app.run("map.locations", json!({})).ok().and_then(|v| v.field("locations").as_array().cloned()).unwrap_or_default();
-        let picked: Vec<u64> = app.session.selected().iter().map(|id| id.0).collect();
-        for l in &list {
-            let name = l["name"].as_str().unwrap_or("").to_string();
-            let private = l["private"].as_bool().unwrap_or(false);
-            let row = ui.horizontal(|ui| {
-                let here = l["selected"].as_u64().unwrap_or(0) as usize;
-                let all = !picked.is_empty() && here == picked.len();
-                let mut ticked = all;
-                let tip = if picked.is_empty() {
-                    tr("Select photos to move them to this location")
-                } else if all {
-                    tr("The selected photos are in this location")
-                } else {
-                    tr("Move the selected photos to this location")
-                };
-                let b = ui
-                    .add_enabled(!picked.is_empty(), egui::Checkbox::without_text(&mut ticked).indeterminate(here > 0 && !all))
-                    .on_hover_text(tip)
-                    .on_disabled_hover_text(tip);
-                crate::widgets::register(ui.ctx(), format!("map:locationHere:{name}"), b.rect);
-                if b.clicked() && !all {
-                    place_at_location(app, ui.ctx(), picked.clone(), &name);
-                }
-                let label = format!("{}{}  ({})", if private { "🔒 " } else { "" }, name, l["photos"].as_u64().unwrap_or(0));
-                let link = ui.link(label);
-                let link = if private { link.on_hover_text(tr("Private: photos here are exported without their location")) } else { link };
-                if link.clicked() {
-                    app.map.active_location = Some(name.clone());
-                    let _ = app.run("map.search", json!({"query": name}));
-                }
-                let b = ui.small_button(tr("Edit…")).on_hover_text(tr("Edit this saved location"));
-                crate::widgets::register(ui.ctx(), format!("map:locationEdit:{name}"), b.rect);
-                if b.clicked() {
-                    match super::open_edit_location(app, &name) {
-                        Ok(()) => {
-                            let _ = app.run("map.search", json!({"query": name}));
-                        }
-                        Err(e) => app.toast_error(ui.ctx(), e),
+    let list = app.run("map.locations", json!({})).ok().and_then(|v| v.field("locations").as_array().cloned()).unwrap_or_default();
+    let picked: Vec<u64> = app.session.selected().iter().map(|id| id.0).collect();
+    for l in &list {
+        let name = l["name"].as_str().unwrap_or("").to_string();
+        let private = l["private"].as_bool().unwrap_or(false);
+        let row = ui.horizontal(|ui| {
+            let here = l["selected"].as_u64().unwrap_or(0) as usize;
+            let all = !picked.is_empty() && here == picked.len();
+            let mut ticked = all;
+            let tip = if picked.is_empty() {
+                tr("Select photos to move them to this location")
+            } else if all {
+                tr("The selected photos are in this location")
+            } else {
+                tr("Move the selected photos to this location")
+            };
+            let b = ui
+                .add_enabled(!picked.is_empty(), egui::Checkbox::without_text(&mut ticked).indeterminate(here > 0 && !all))
+                .on_hover_text(tip)
+                .on_disabled_hover_text(tip);
+            crate::widgets::register(ui.ctx(), format!("map:locationHere:{name}"), b.rect);
+            if b.clicked() && !all {
+                place_at_location(app, ui.ctx(), picked.clone(), &name);
+            }
+            let label = format!("{}{}  ({})", if private { "🔒 " } else { "" }, name, l["photos"].as_u64().unwrap_or(0));
+            let link = ui.link(label);
+            let link = if private { link.on_hover_text(tr("Private: photos here are exported without their location")) } else { link };
+            if link.clicked() {
+                app.map.active_location = Some(name.clone());
+                let _ = app.run("map.search", json!({"query": name}));
+            }
+            let b = ui.small_button(tr("Edit…")).on_hover_text(tr("Edit this saved location"));
+            crate::widgets::register(ui.ctx(), format!("map:locationEdit:{name}"), b.rect);
+            if b.clicked() {
+                match super::open_edit_location(app, &name) {
+                    Ok(()) => {
+                        let _ = app.run("map.search", json!({"query": name}));
                     }
+                    Err(e) => app.toast_error(ui.ctx(), e),
                 }
-                if ui.small_button("×").on_hover_text(tr("Delete this saved location")).clicked() {
-                    let _ = app.run("map.deleteLocation", json!({"name": name}));
-                }
-            });
-            crate::widgets::register(ui.ctx(), format!("map:locationRow:{name}"), row.response.rect);
-            location_drop(app, ui, row.response.rect, &name);
-        }
-        if list.is_empty() {
-            ui.label(RichText::new(tr("Right-click the map and choose New Location Here…, or add one at the map's centre.")).weak().size(11.0));
-        }
-        ui.separator();
-        let b = ui.button(tr("New Location at Map Centre…"));
-        crate::widgets::register(ui.ctx(), "map:newLocationAtCentre", b.rect);
-        if b.clicked() {
-            let c = app.map.centre();
-            super::open_new_location(app, c, None);
-        }
-    });
+            }
+            if ui.small_button("×").on_hover_text(tr("Delete this saved location")).clicked() {
+                let _ = app.run("map.deleteLocation", json!({"name": name}));
+            }
+        });
+        crate::widgets::register(ui.ctx(), format!("map:locationRow:{name}"), row.response.rect);
+        location_drop(app, ui, row.response.rect, &name);
+    }
+    if list.is_empty() {
+        ui.label(RichText::new(tr("Right-click the map and choose New Location Here…, or add one at the map's centre.")).weak().size(11.0));
+    }
+    ui.separator();
+    let b = ui.button(tr("New Location at Map Centre…"));
+    crate::widgets::register(ui.ctx(), "map:newLocationAtCentre", b.rect);
+    if b.clicked() {
+        let c = app.map.centre();
+        super::open_new_location(app, c, None);
+    }
 }
 
 fn location_drop(app: &mut LccApp, ui: &mut egui::Ui, rect: egui::Rect, name: &str) {
@@ -506,130 +503,125 @@ fn place_at_location(app: &mut LccApp, ctx: &egui::Context, ids: Vec<u64>, name:
 }
 
 fn track_section(app: &mut LccApp, ui: &mut egui::Ui) {
-    section(ui, "Tracklog", true, |ui| {
-        if ui.button(tr("Load Tracklog…")).clicked()
-            && let Err(e) = app.run("map.loadTrack", json!({}))
+    if ui.button(tr("Load Tracklog…")).clicked()
+        && let Err(e) = app.run("map.loadTrack", json!({}))
+    {
+        app.toast_error(ui.ctx(), e);
+    }
+    let mut remove = None;
+    for (i, tr_) in app.map.tracks.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut tr_.shown, "");
+            ui.label(format!("{} ({})", tr_.track.name, tr_.track.points()));
+            if ui.small_button("×").clicked() {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove
+        && i < app.map.tracks.len()
+    {
+        app.map.tracks.remove(i);
+    }
+    if app.map.tracks.iter().any(|t| t.track.timed) {
+        ui.horizontal(|ui| {
+            ui.label(tr("Camera time zone"));
+            let r = ui.add(egui::TextEdit::singleline(&mut app.map.offset).hint_text("+02:00").desired_width(70.0));
+            crate::access::label(&r, "Camera time zone");
+            if r.has_focus() {
+                app.text_focus = true;
+            }
+        });
+        if ui
+            .button(tr("Set Offset from Active Photo"))
+            .on_hover_text(tr("The active photo was taken where it is geotagged (or at the map's centre): match it to the track"))
+            .clicked()
         {
-            app.toast_error(ui.ctx(), e);
-        }
-        let mut remove = None;
-        for (i, tr_) in app.map.tracks.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut tr_.shown, "");
-                ui.label(format!("{} ({})", tr_.track.name, tr_.track.points()));
-                if ui.small_button("×").clicked() {
-                    remove = Some(i);
-                }
-            });
-        }
-        if let Some(i) = remove
-            && i < app.map.tracks.len()
-        {
-            app.map.tracks.remove(i);
-        }
-        if app.map.tracks.iter().any(|t| t.track.timed) {
-            ui.horizontal(|ui| {
-                ui.label(tr("Camera time zone"));
-                let r = ui.add(egui::TextEdit::singleline(&mut app.map.offset).hint_text("+02:00").desired_width(70.0));
-                crate::access::label(&r, "Camera time zone");
-                if r.has_focus() {
-                    app.text_focus = true;
-                }
-            });
-            if ui
-                .button(tr("Set Offset from Active Photo"))
-                .on_hover_text(tr("The active photo was taken where it is geotagged (or at the map's centre): match it to the track"))
-                .clicked()
-            {
-                let path = app.map.tracks.iter().rev().find(|t| t.track.timed).map(|t| t.path.clone()).unwrap_or_default();
-                let mut p = json!({"path": path});
-                if let Some(id) = app.session.active() {
-                    let has_gps = app.session.catalog.photo(id).is_some_and(|ph| ph.meta.gps.is_some());
-                    *p.field_mut("id") = json!(id.0);
-                    if !has_gps {
-                        let c = app.map.centre();
-                        *p.field_mut("lat") = json!(c.lat);
-                        *p.field_mut("lon") = json!(c.lon);
-                    }
-                }
-                match app.run("map.trackOffset", p) {
-                    Ok(v) => app.map.offset = v.field("offset").as_str().unwrap_or("").to_string(),
-                    Err(e) => app.toast_error(ui.ctx(), e),
+            let path = app.map.tracks.iter().rev().find(|t| t.track.timed).map(|t| t.path.clone()).unwrap_or_default();
+            let mut p = json!({"path": path});
+            if let Some(id) = app.session.active() {
+                let has_gps = app.session.catalog.photo(id).is_some_and(|ph| ph.meta.gps.is_some());
+                *p.field_mut("id") = json!(id.0);
+                if !has_gps {
+                    let c = app.map.centre();
+                    *p.field_mut("lat") = json!(c.lat);
+                    *p.field_mut("lon") = json!(c.lon);
                 }
             }
-            let has_sel = !app.session.selection.ids.is_empty();
-            if ui.add_enabled(has_sel, egui::Button::new(tr("Auto-Tag Selected Photos"))).clicked() {
-                match app.run("map.autoTag", json!({})) {
-                    Ok(v) => {
-                        let msg = crate::i18n::tr_format!("Tagged {n} photos from the tracklog", n = v.field("tagged").as_u64().unwrap_or(0))
-                            + &crate::menus::unplaceable_note(v.field("skipped"));
-                        app.toast(ui.ctx(), msg)
-                    }
-                    Err(e) => app.toast_error(ui.ctx(), e),
-                }
-            }
-        }
-    });
-}
-
-fn geocode_section(app: &mut LccApp, ui: &mut egui::Ui) {
-    section(ui, "Reverse Geocoding", false, |ui| {
-        ui.label(RichText::new(tr("Fills Sublocation, City, State and Country from GPS. Off until you choose a provider.")).weak().size(11.0));
-        let cur = app.map.prefs.geocoder.clone();
-        for (key, label) in [("off", "Off"), ("offline", "Offline (GeoNames place list)"), ("online", "Online (Nominatim-compatible server)")] {
-            if ui.radio(cur == key, tr(label)).clicked() {
-                let _ = app.run("map.geocoder", json!({"provider": key}));
-            }
-        }
-        match cur.as_str() {
-            "offline" => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let st = app.run("map.geocodeStatus", json!({})).unwrap_or_default();
-                    let have = st.field("offline").field("downloaded").as_bool().unwrap_or(false);
-                    ui.label(RichText::new(lcc_geo::geocode::GEONAMES_ATTRIBUTION).weak().size(11.0));
-                    let busy = app.session.place_names.downloading();
-                    let label =
-                        if have { tr("Update Place Names (from geonames.org)") } else { tr("Download Place Names (from geonames.org, ~3 MB)") };
-                    if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
-                        start_download(app, ui.ctx());
-                    }
-                    for note in place_notes(&app.session.place_names.notes()) {
-                        ui.label(RichText::new(note).color(ui.visuals().warn_fg_color).size(11.0));
-                    }
-                }
-            }
-            "online" => {
-                let r = ui.add(egui::TextEdit::singleline(&mut app.map.prefs.endpoint).desired_width(240.0));
-                crate::access::label(&r, "Geocoding server");
-                if r.has_focus() {
-                    app.text_focus = true;
-                }
-                if r.lost_focus() {
-                    app.map.save();
-                }
-                let mut consent = app.map.prefs.online_consent;
-                if ui.checkbox(&mut consent, tr("Allow sending photo positions and searches to this server")).changed() {
-                    let _ = app.run("map.geocoder", json!({"consent": consent}));
-                }
-                ui.label(
-                    RichText::new(format!("{} {}", tr("At most one request per second."), lcc_geo::geocode::NOMINATIM_ATTRIBUTION)).weak().size(11.0),
-                );
-            }
-            _ => {}
-        }
-        let busy = app.map.jobs.iter().any(|j| matches!(j, Job::Geocode(_)));
-        let can = cur != "off" && !app.session.selection.ids.is_empty() && !busy;
-        let look_up = ui.add_enabled(can, egui::Button::new(tr("Look Up Selected Photos")));
-        crate::widgets::register(ui.ctx(), "button:mapLookUp", look_up.rect);
-        if look_up.clicked() {
-            match app.run("map.lookup", json!({})) {
-                Ok(v) if v.get("pending").is_some() => app.toast(ui.ctx(), tr("Looking up locations…")),
-                Ok(v) => report_lookup(app, ui.ctx(), &v),
+            match app.run("map.trackOffset", p) {
+                Ok(v) => app.map.offset = v.field("offset").as_str().unwrap_or("").to_string(),
                 Err(e) => app.toast_error(ui.ctx(), e),
             }
         }
-    });
+        let has_sel = !app.session.selection.ids.is_empty();
+        if ui.add_enabled(has_sel, egui::Button::new(tr("Auto-Tag Selected Photos"))).clicked() {
+            match app.run("map.autoTag", json!({})) {
+                Ok(v) => {
+                    let msg = crate::i18n::tr_format!("Tagged {n} photos from the tracklog", n = v.field("tagged").as_u64().unwrap_or(0))
+                        + &crate::menus::unplaceable_note(v.field("skipped"));
+                    app.toast(ui.ctx(), msg)
+                }
+                Err(e) => app.toast_error(ui.ctx(), e),
+            }
+        }
+    }
+}
+
+fn geocode_section(app: &mut LccApp, ui: &mut egui::Ui) {
+    ui.label(RichText::new(tr("Fills Sublocation, City, State and Country from GPS. Off until you choose a provider.")).weak().size(11.0));
+    let cur = app.map.prefs.geocoder.clone();
+    for (key, label) in [("off", "Off"), ("offline", "Offline (GeoNames place list)"), ("online", "Online (Nominatim-compatible server)")] {
+        if ui.radio(cur == key, tr(label)).clicked() {
+            let _ = app.run("map.geocoder", json!({"provider": key}));
+        }
+    }
+    match cur.as_str() {
+        "offline" => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let st = app.run("map.geocodeStatus", json!({})).unwrap_or_default();
+                let have = st.field("offline").field("downloaded").as_bool().unwrap_or(false);
+                ui.label(RichText::new(lcc_geo::geocode::GEONAMES_ATTRIBUTION).weak().size(11.0));
+                let busy = app.session.place_names.downloading();
+                let label = if have { tr("Update Place Names (from geonames.org)") } else { tr("Download Place Names (from geonames.org, ~3 MB)") };
+                if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+                    start_download(app, ui.ctx());
+                }
+                for note in place_notes(&app.session.place_names.notes()) {
+                    ui.label(RichText::new(note).color(ui.visuals().warn_fg_color).size(11.0));
+                }
+            }
+        }
+        "online" => {
+            let r = ui.add(egui::TextEdit::singleline(&mut app.map.prefs.endpoint).desired_width(240.0));
+            crate::access::label(&r, "Geocoding server");
+            if r.has_focus() {
+                app.text_focus = true;
+            }
+            if r.lost_focus() {
+                app.map.save();
+            }
+            let mut consent = app.map.prefs.online_consent;
+            if ui.checkbox(&mut consent, tr("Allow sending photo positions and searches to this server")).changed() {
+                let _ = app.run("map.geocoder", json!({"consent": consent}));
+            }
+            ui.label(
+                RichText::new(format!("{} {}", tr("At most one request per second."), lcc_geo::geocode::NOMINATIM_ATTRIBUTION)).weak().size(11.0),
+            );
+        }
+        _ => {}
+    }
+    let busy = app.map.jobs.iter().any(|j| matches!(j, Job::Geocode(_)));
+    let can = cur != "off" && !app.session.selection.ids.is_empty() && !busy;
+    let look_up = ui.add_enabled(can, egui::Button::new(tr("Look Up Selected Photos")));
+    crate::widgets::register(ui.ctx(), "button:mapLookUp", look_up.rect);
+    if look_up.clicked() {
+        match app.run("map.lookup", json!({})) {
+            Ok(v) if v.get("pending").is_some() => app.toast(ui.ctx(), tr("Looking up locations…")),
+            Ok(v) => report_lookup(app, ui.ctx(), &v),
+            Err(e) => app.toast_error(ui.ctx(), e),
+        }
+    }
 }
 
 /// What a finished place-names download had to say ([`PlaceNames::notes`]), worded for the user: files that

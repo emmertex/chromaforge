@@ -1,3 +1,0 @@
-## Fixes
-
-- **Sidecar and catalog saving:** a failed background write of the catalog log is reported as unsaved at the next frame or command and saved by a snapshot; folder, sync and Immich sidecar reads and saves wait for queued writes and keep photos in step with their files; AI keywords and captions leave a sidecar another app changed as it is (named in `fileErrors` and `leftAsIs`; the app's finish message doesn't say so, the photo shows the conflict badge); metadata preset import is linear and capped at 10,000 per import (reported in `failed`, `leftOut` and a `metadataPresetCapReached` warning) and refuses newer `.lcmeta` files.

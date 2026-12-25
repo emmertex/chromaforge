@@ -126,7 +126,16 @@ fn install(dir: &Path, activity: Activity) {
             }
         }
     };
-    lcc_pipeline::auto_mask::set_subject_model(Some(Arc::new(run)));
+    install_run(dir, lcc_segment::fetch::BIREFNET_FILES.iter().map(|f| f.name), Arc::new(run));
+}
+
+/// Install `run` as the pipeline's subject model, named for the render caches by the files of `files` in `dir` as they
+/// are now (taken here, once: [`super::identity::model_identity`]). The one place the subject model is installed from
+/// files, with or without the model code itself (the default build's tests call it with a stand-in).
+#[cfg(any(feature = "sam", test))]
+pub(crate) fn install_run<'a>(dir: &Path, files: impl IntoIterator<Item = &'a str>, run: std::sync::Arc<lcc_pipeline::auto_mask::SubjectModel>) {
+    let identity = super::identity::model_identity(dir, files);
+    lcc_pipeline::auto_mask::set_subject_model_identified(Some(run), identity);
 }
 
 /// Runs the subject model on the graphics cards — one model per card, each photo on the card that would finish it

@@ -53,8 +53,8 @@ fn demo(size: [f32; 2], ui: serde_json::Value) -> Headless {
 }
 
 /// The fork's Library draws its Classic panels on the left (Navigator, Catalog, Folders,
-/// Collections); Develop draws its own Classic stack (Navigator, Presets, Versions, History,
-/// Collections) and keeps upstream's reorderable sections (Albums, Local, By Date, Folders,
+/// Collections); Develop draws its own Classic stack (Navigator, Catalog, Folders, Presets,
+/// Versions, History, Collections) and keeps upstream's reorderable sections (Albums, Local, By Date, Folders,
 /// Keywords under My Photos) as one more panel of that column, hidden until it is asked for. These
 /// tests are about those sections, so they ask for that panel and leave the rest of the column
 /// out: the loupe with the edit panel, whatever view `ui` asks for.
@@ -67,10 +67,16 @@ fn sections_demo(size: [f32; 2], mut ui: serde_json::Value) -> Headless {
     h
 }
 
+/// Take Catalog and Folders out of Develop's column, for a test of what is drawn further down it.
+pub(crate) fn hide_catalog_and_folders(app: &mut LccApp) {
+    app.ui.hidden_panels.extend([crate::module::PanelId::Catalog, crate::module::PanelId::Folders]);
+}
+
 /// Leave only Develop's "My Photos" panel (upstream's sidebar) in the left column.
 pub(crate) fn my_photos_only(h: &mut Headless) {
     use crate::module::PanelId;
-    h.app.ui.hidden_panels = vec![PanelId::Navigator, PanelId::Presets, PanelId::Versions, PanelId::History, PanelId::Collections];
+    h.app.ui.hidden_panels =
+        vec![PanelId::Navigator, PanelId::Catalog, PanelId::Folders, PanelId::Presets, PanelId::Versions, PanelId::History, PanelId::Collections];
     h.settle(SETTLE);
 }
 
@@ -318,18 +324,18 @@ fn sidebar_sections_collapse_and_remember_it() {
         h.step();
     };
     // By Date lists years while open; its header folds them away and back
-    assert!(has(&h, "sidebarSection:byDate"));
+    assert!(has(&h, "classicPanel:dates"));
     let year_rows = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("source:date:")).count();
     assert!(year_rows(&h) > 0, "the demo library has dated photos");
-    click(&mut h, "sidebarSection:byDate");
+    click(&mut h, "classicPanel:dates");
     assert_eq!(year_rows(&h), 0, "folded");
-    assert!(h.app.ui.sidebar_section_collapsed("byDate") && !h.app.ui.sidebar_section_collapsed("panel:collections"));
-    assert!(has(&h, "sidebarSection:byDate"), "the header stays so it can be reopened");
+    assert!(h.app.ui.sidebar_section_collapsed("panel:dates") && !h.app.ui.sidebar_section_collapsed("panel:collections"));
+    assert!(has(&h, "classicPanel:dates"), "the header stays so it can be reopened");
     // the choice survives a save/load of the UI state
     let saved = serde_json::to_value(&h.app.ui).unwrap();
     let back: crate::state::UiState = serde_json::from_value(saved).unwrap();
-    assert!(back.sidebar_section_collapsed("byDate"));
-    click(&mut h, "sidebarSection:byDate");
+    assert!(back.sidebar_section_collapsed("panel:dates"));
+    click(&mut h, "classicPanel:dates");
     assert!(year_rows(&h) > 0, "unfolded again");
     // Albums folds too, and the plus button inside its header still works on its own
     click(&mut h, "classicPanel:collections");
@@ -440,18 +446,14 @@ fn sidebar_sections_are_arranged_hidden_shown_and_reset() {
         assert!(!h.app.widgets.iter().any(|(w, _)| w.starts_with("source:date:")), "a hidden section draws no rows");
     }
     usual_sidebar(&mut h);
-    // unchecked in Window ▸ Sidebar Sections a section leaves the sidebar, and comes back as it was; kept with the UI state
+    // hidden by the command a section leaves the sidebar, and comes back as it was; kept with the UI state
     {
-        let checked = |h: &Headless, id: &str| sidebar_menu_items(h).into_iter().find(|(s, _)| s == id).unwrap_or_else(|| panic!("no {id} item")).1;
-        assert_eq!(checked(&h, "byDate"), Some(true));
         assert!(has(&h, "sidebarSection:byDate"));
         // folded first: it must come back folded
         click(&mut h, "sidebarSection:byDate");
         let r = exec(&mut h, "view.sidebarSection", json!({"section": "byDate"}));
         assert_eq!(r, json!({"section": "byDate", "show": false, "collapsed": true}));
         assert!(!has(&h, "sidebarSection:byDate"), "the header is gone");
-        assert_eq!(checked(&h, "byDate"), Some(false));
-        assert_eq!(checked(&h, "albums"), Some(true), "the others stay");
         // saved and read back
         let back = serde_json::from_value::<crate::UiState>(serde_json::to_value(&h.app.ui).unwrap()).unwrap().sanitized();
         assert!(back.sidebar.is_hidden(crate::sidebar::SidebarSection::ByDate));
@@ -515,7 +517,7 @@ fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_jso
 }
 
 /// The Window ▸ Sidebar Sections items: (section id or command, checked).
-fn sidebar_menu_items(h: &Headless) -> Vec<(String, Option<bool>)> {
+pub(crate) fn sidebar_menu_items(h: &Headless) -> Vec<(String, Option<bool>)> {
     use crate::menubar::MenuNode;
     let bar = crate::menubar::menu_bar(&h.app);
     let view = &bar.iter().find(|(t, _)| t == "Window").expect("Window menu").1;
@@ -529,7 +531,7 @@ fn sidebar_menu_items(h: &Headless) -> Vec<(String, Option<bool>)> {
     children
         .iter()
         .filter_map(|n| match n {
-            MenuNode::Item { id, params, checked, .. } => Some((params["section"].as_str().unwrap_or(id).to_string(), *checked)),
+            MenuNode::Item { id, params, checked, .. } => Some((params["panel"].as_str().unwrap_or(id).to_string(), *checked)),
             _ => None,
         })
         .collect()
@@ -539,7 +541,8 @@ fn sidebar_menu_items(h: &Headless) -> Vec<(String, Option<bool>)> {
 /// with what it takes, and changes nothing.
 #[test]
 fn sidebar_commands_refuse_what_they_cannot_read() {
-    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
+    // (Develop with My Photos shown: the older layout's one reader)
+    let mut h = sections_demo([1400.0, 900.0], json!({"leftPanel": true}));
     for (params, says) in [
         (json!({}), "`section` is needed (albums|local|byDate|folders|keywords)"),
         (json!({"section": 3}), "`section` is needed"),
@@ -2532,24 +2535,29 @@ fn navigator_panel_presets_and_click_to_pan() {
     assert!(!h.app.widgets.iter().any(|(w, _)| w == "navigator:image"));
 }
 
-/// A collection set's context menu duplicates it with what is inside (a set is not a source, so none is shown), and one undo removes it.
+/// A collection set's context menu duplicates it with what is inside and shows the copy; the first undo goes back and the second removes it.
 #[test]
-fn duplicating_a_collection_set_from_its_menu_copies_it_and_undoes_in_one_step() {
+fn duplicating_a_collection_set_from_its_menu_shows_the_copy_and_undoes_in_two_steps() {
     let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
     let set = h.app.session.catalog.albums().find(|a| a.folder && a.name == "Travel 2026").unwrap().id;
     let inside = h.app.session.catalog.album_children(Some(set)).len();
     assert!(inside > 0);
     let before = h.app.session.catalog.albums().count();
+    let shown = h.app.session.source;
     right_click(&mut h, &format!("source:folder:{}", set.0));
     click(&mut h, &format!("albumDuplicate:{}", set.0));
     let copy = h.app.session.catalog.albums().find(|a| a.folder && a.name == "Travel 2026 copy").expect("the copy is beside the set").id;
     assert_eq!(h.app.session.catalog.album_children(Some(copy)).len(), inside, "everything inside is copied");
-    assert!(!h.app.ui.status.contains("no such collection"), "a set can't be shown as a source, so none is asked for: {}", h.app.ui.status);
+    assert_eq!(h.app.session.source, lcc_engine::LibrarySource::Album(copy), "the copy is shown");
     assert!(!popup_open(&h));
     h.app.run("edit.undo", json!({})).unwrap();
     h.step();
+    assert_eq!(h.app.session.source, shown, "the first undo goes back");
+    assert!(h.app.session.catalog.album(copy).is_some());
+    h.app.run("edit.undo", json!({})).unwrap();
     h.step();
-    assert_eq!(h.app.session.catalog.albums().count(), before, "one undo removes the whole copy");
+    h.step();
+    assert_eq!(h.app.session.catalog.albums().count(), before, "the second undo removes the whole copy");
     assert!(h.app.session.catalog.album(copy).is_none());
 }
 
@@ -3067,8 +3075,8 @@ fn delete_from_disk_dialog_trashes_file_and_removes_from_catalog() {
 
     let trashed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let t_clone = trashed.clone();
-    h.app.session.trash = Some(std::sync::Arc::new(move |p: &std::path::Path| {
-        t_clone.lock().unwrap().push(p.to_path_buf());
+    h.app.session.trash = Some(std::sync::Arc::new(move |paths: &[std::path::PathBuf]| {
+        t_clone.lock().unwrap().extend(paths.iter().cloned());
         Ok(())
     }));
 
@@ -3080,6 +3088,8 @@ fn delete_from_disk_dialog_trashes_file_and_removes_from_catalog() {
     assert!(has(&h, "button:dialogDeleteFromDisk"));
 
     click(&mut h, "button:dialogDeleteFromDisk");
+    // (the files go to the trash in the background)
+    h.settle(std::time::Duration::from_secs(30));
     assert_eq!(h.app.ui.dialog, None);
     assert!(trashed.lock().unwrap().contains(&file));
     assert!(h.app.session.catalog.photo(id).is_none());
@@ -3135,8 +3145,8 @@ fn delete_dialog_acts_on_the_photos_it_asked_about() {
     let (third, _) = add("third.jpg");
     let trashed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let t_clone = trashed.clone();
-    h.app.session.trash = Some(std::sync::Arc::new(move |p: &std::path::Path| {
-        t_clone.lock().unwrap().push(p.to_path_buf());
+    h.app.session.trash = Some(std::sync::Arc::new(move |paths: &[std::path::PathBuf]| {
+        t_clone.lock().unwrap().extend(paths.iter().cloned());
         Ok(())
     }));
 
@@ -3147,6 +3157,8 @@ fn delete_dialog_acts_on_the_photos_it_asked_about() {
     h.step();
     exec(&mut h, "library.select", json!({"ids": [other.0]}));
     click(&mut h, "button:dialogDeleteFromDisk");
+    // (the files go to the trash in the background)
+    h.settle(std::time::Duration::from_secs(30));
     assert_eq!(h.app.ui.dialog, None);
     let gone = trashed.lock().unwrap().clone();
     assert_eq!(gone, vec![asked_file], "only the confirmed photo's file goes to the trash");
@@ -3867,4 +3879,215 @@ fn face_maintenance_scope_choices_wrap_whole() {
         assert!(r.width() > r.height(), "{id} is wider than it is high: {r:?}");
     }
     assert_eq!(seen, 7, "every scope choice is shown");
+}
+
+fn library_demo() -> Headless {
+    demo([1400.0, 1200.0], json!({"view": "photoGrid", "leftPanel": true}))
+}
+
+/// Develop with its left column as shipped: My Photos hidden, the other left panels shown.
+fn develop_demo() -> Headless {
+    let h = demo([1400.0, 1200.0], json!({"view": "detail", "right": "edit", "leftPanel": true}));
+    assert_eq!(h.app.ui.module, crate::module::ModuleId::Develop);
+    h
+}
+
+fn top_of(h: &Headless, id: &str) -> f32 {
+    widget(h, id).top()
+}
+
+fn date_rows(h: &Headless) -> usize {
+    h.app.widgets.iter().filter(|(w, _)| w.starts_with("source:date:")).count()
+}
+
+/// By Date is a left panel of Library's column of its own, with the header the others have, after Catalog; hiding it
+/// leaves Catalog drawn, and folding Catalog leaves By Date drawn.
+#[test]
+fn by_date_is_a_panel_of_its_own_and_catalog_does_not_hold_it() {
+    use crate::module::PanelId;
+    let mut h = library_demo();
+    let left = crate::module::get(crate::module::ModuleId::Library).left_panels();
+    let at = left.iter().position(|p| *p == PanelId::Dates).expect("By Date is one of Library's left panels");
+    assert_eq!(left[at - 1], PanelId::Catalog, "after Catalog");
+    assert_eq!(crate::panels::classic::title(PanelId::Dates), "By Date");
+    assert!(has(&h, "classicPanel:catalog") && has(&h, "classicPanel:dates") && has(&h, "classicPanel:folders"));
+    assert!(top_of(&h, "classicPanel:catalog") < top_of(&h, "classicPanel:dates"), "By Date is under Catalog");
+    assert!(top_of(&h, "classicPanel:dates") < top_of(&h, "classicPanel:folders"), "and above Folders");
+    assert!(date_rows(&h) > 0, "the demo library has dated photos");
+    let catalog_rows = |h: &Headless| has(h, "source:all");
+    assert!(catalog_rows(&h));
+    // hiding By Date leaves Catalog's rows
+    exec(&mut h, "panel.show", json!({"panel": "dates", "visible": false}));
+    assert!(!has(&h, "classicPanel:dates") && date_rows(&h) == 0);
+    assert!(has(&h, "classicPanel:catalog") && catalog_rows(&h), "Catalog is still drawn");
+    exec(&mut h, "panel.show", json!({"panel": "dates", "visible": true}));
+    assert!(has(&h, "classicPanel:dates") && date_rows(&h) > 0);
+    // folding Catalog leaves By Date's rows; folding By Date leaves Catalog's
+    click(&mut h, "classicPanel:catalog");
+    assert!(!catalog_rows(&h), "Catalog folded");
+    assert!(has(&h, "classicPanel:dates") && date_rows(&h) > 0, "By Date is not part of Catalog");
+    click(&mut h, "classicPanel:catalog");
+    click(&mut h, "classicPanel:dates");
+    assert_eq!(date_rows(&h), 0, "By Date folded");
+    assert!(catalog_rows(&h), "Catalog is still open");
+}
+
+/// The left panels a module's Window ▸ Sidebar Sections lists, in order, with whether each is checked.
+fn sidebar_menu_panels(h: &Headless) -> Vec<(String, bool)> {
+    sidebar_menu_items(h)
+        .into_iter()
+        .filter(|(id, _)| id != "view.sidebarReset")
+        .map(|(id, checked)| (id, checked.expect("a panel entry is a check item")))
+        .collect()
+}
+
+/// Window ▸ Sidebar Sections lists exactly the left panels of the module on screen, checked while shown, and
+/// unchecking an entry hides its panel through `panel.show` (as the header's menu does) and checking it shows it.
+#[test]
+fn window_sidebar_sections_lists_the_left_panels_of_the_module_and_hides_them() {
+    use crate::module::{DEVELOP_LEFT, LIBRARY_LEFT};
+    for (mut h, left, name) in [(library_demo(), LIBRARY_LEFT, "Library"), (develop_demo(), DEVELOP_LEFT, "Develop")] {
+        let listed: Vec<String> = sidebar_menu_panels(&h).into_iter().map(|(id, _)| id).collect();
+        let panels: Vec<String> = crate::panels::classic::ordered_all(&h.app, left).iter().map(|p| p.key()).collect();
+        assert_eq!(listed, panels, "{name}: the menu lists the module's left panels");
+        assert!(!listed.iter().any(|id| id == "keywords"), "{name}: Keywords has no left panel: {listed:?}");
+        for (id, checked) in sidebar_menu_panels(&h) {
+            let hidden = h.app.ui.hidden_panels.iter().any(|p| p.key() == id);
+            assert_eq!(checked, !hidden, "{name}: {id} is checked while shown");
+        }
+        // unchecking an entry hides its panel, checking it brings it back
+        let target = if name == "Library" { "dates" } else { "history" };
+        let drawn = |h: &Headless| has(h, &format!("classicPanel:{target}"));
+        assert!(drawn(&h), "{name}: {target} is drawn");
+        let params = json!({"panel": target});
+        crate::menubar::run_item(&mut h.app, "panel.show", params.clone()).unwrap();
+        h.settle(SETTLE);
+        assert!(!drawn(&h), "{name}: {target} left the column");
+        assert!(sidebar_menu_panels(&h).iter().any(|(id, c)| id == target && !c), "{name}: {target} is unchecked");
+        crate::menubar::run_item(&mut h.app, "panel.show", params).unwrap();
+        h.settle(SETTLE);
+        assert!(drawn(&h), "{name}: {target} is back");
+        assert!(sidebar_menu_panels(&h).iter().any(|(id, c)| id == target && *c), "{name}: {target} is checked again");
+    }
+}
+
+/// A sidebar arrangement saved before By Date was a panel (hidden and folded in the older layout) hides and folds
+/// nothing in the column, since that layout never did.
+#[test]
+fn an_older_settings_file_with_by_date_hidden_still_shows_its_panel() {
+    let mut h = library_demo();
+    let r = h.request("ui.set", json!({"sidebar": [{"id": "byDate", "hidden": true, "collapsed": true}]}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(h.app.ui.sidebar.is_hidden(crate::sidebar::SidebarSection::ByDate), "the old flag is kept as it was");
+    assert!(has(&h, "classicPanel:dates"), "By Date is drawn");
+    assert!(date_rows(&h) > 0, "and open");
+}
+
+/// `view.sidebarSection` in Library and Develop (My Photos hidden) acts on the panel of the section, and refuses a
+/// section that has none there; with My Photos shown it arranges that panel's sections as before.
+#[test]
+fn view_sidebar_section_follows_the_left_panels_and_refuses_a_section_without_one() {
+    let refused = |h: &mut Headless, params: serde_json::Value| -> String {
+        let r = h.request("engine.execute", json!({"command": "view.sidebarSection", "params": params}), T);
+        assert_eq!(r["ok"], false, "{r}");
+        r["error"].as_str().unwrap_or_default().to_string()
+    };
+    let mut h = library_demo();
+    let r = exec(&mut h, "view.sidebarSection", json!({"section": "byDate", "show": false}));
+    assert_eq!((r["panel"].as_str(), r["show"].as_bool()), (Some("dates"), Some(false)), "{r}");
+    assert!(!has(&h, "classicPanel:dates"));
+    let r = exec(&mut h, "view.sidebarSection", json!({"section": "byDate"}));
+    assert_eq!(r["show"], true, "no flag flips it back: {r}");
+    assert!(has(&h, "classicPanel:dates"));
+    let r = exec(&mut h, "view.sidebarSection", json!({"section": "byDate", "collapsed": true}));
+    assert_eq!(r["collapsed"], true, "{r}");
+    assert_eq!(date_rows(&h), 0, "folded");
+    let before = h.app.ui.sidebar.clone();
+    let e = refused(&mut h, json!({"section": "keywords", "show": false}));
+    assert!(e.contains("no `keywords` section") && e.contains("panel.show"), "{e}");
+    assert_eq!(h.app.ui.sidebar, before, "nothing was set where nothing reads it");
+    // Develop's own column has Collections but no By Date
+    let mut h = develop_demo();
+    exec(&mut h, "view.sidebarSection", json!({"section": "albums", "show": false}));
+    assert!(h.app.ui.hidden_panels.contains(&crate::module::PanelId::Collections));
+    let e = refused(&mut h, json!({"section": "byDate"}));
+    assert!(e.contains("no `byDate` section"), "{e}");
+}
+
+/// The other panels keep their order and their hiding, from the menu and from the commands.
+#[test]
+fn the_other_left_panels_keep_their_order_and_hiding() {
+    use crate::module::{LIBRARY_LEFT, PanelId};
+    let mut h = library_demo();
+    exec(&mut h, "panel.order", json!({"order": ["folders", "catalog", "dates"]}));
+    let order = crate::panels::classic::ordered(&h.app, LIBRARY_LEFT);
+    assert_eq!(&order[..3], [PanelId::Folders, PanelId::Catalog, PanelId::Dates], "{order:?}");
+    assert!(top_of(&h, "classicPanel:folders") < top_of(&h, "classicPanel:catalog"));
+    crate::menubar::run_item(&mut h.app, "panel.show", json!({"panel": "folders"})).unwrap();
+    h.settle(SETTLE);
+    assert!(!has(&h, "classicPanel:folders") && has(&h, "classicPanel:catalog") && has(&h, "classicPanel:dates"));
+    assert!(!crate::panels::classic::ordered(&h.app, LIBRARY_LEFT).contains(&PanelId::Folders));
+    assert!(crate::panels::classic::ordered_all(&h.app, LIBRARY_LEFT).contains(&PanelId::Folders), "hidden, not forgotten");
+}
+
+/// Develop's column offers Catalog and Folders between the Navigator and the presets, without By Date.
+#[test]
+fn develop_offers_catalog_and_folders_without_by_date() {
+    let h = develop_demo();
+    let column: Vec<String> = crate::panels::classic::ordered(&h.app, crate::module::DEVELOP_LEFT).iter().map(|p| p.key()).collect();
+    assert_eq!(column, ["navigator", "catalog", "folders", "presets", "versions", "history", "collections"]);
+    assert!(has(&h, "classicPanel:catalog") && has(&h, "classicPanel:folders"), "both are drawn");
+    assert!(top_of(&h, "classicPanel:catalog") < top_of(&h, "classicPanel:folders"), "Catalog is above Folders");
+    assert!(!has(&h, "classicPanel:dates"), "By Date stays out of Develop");
+}
+
+/// A click on a Catalog entry or a folder in Develop changes the photos shown, and Develop stays on screen.
+#[test]
+fn choosing_a_catalog_entry_or_a_folder_in_develop_changes_the_source() {
+    let mut h = develop_demo();
+    for (i, path) in ["/pics/trip/a.jpg", "/pics/trip/b.jpg", "/pics/home/c.jpg"].into_iter().enumerate() {
+        let id = h.app.session.catalog.alloc_photo_id();
+        let file = lcc_catalog::Source::File { path: path.into() };
+        let p = lcc_catalog::Photo::new(id, file, &format!("{i}.jpg"), "JPEG", 60, 40, "2026-01-01");
+        h.app.session.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    }
+    h.settle(SETTLE);
+    click(&mut h, "libraryFolderToggle:/pics");
+    click(&mut h, "source:libfolder:/pics/trip");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.visible_cloned().len(), 2, "the folder's two photos are shown");
+    assert_eq!(h.app.ui.module, crate::module::ModuleId::Develop, "a folder leaves Develop on screen");
+    click(&mut h, "source:picks");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.source, lcc_engine::LibrarySource::Picks, "the Catalog entry is the source");
+    assert_eq!(h.app.ui.module, crate::module::ModuleId::Develop, "a Catalog entry leaves Develop on screen");
+}
+
+/// A folder to be shown (Photo ▸ Show in Folders) opens in Develop's Folders panel, and in My Photos' Folders section
+/// when that panel is the one shown.
+#[test]
+fn show_in_folders_from_develop_opens_the_row_in_whichever_folder_list_is_shown() {
+    use crate::module::PanelId;
+    for my_photos in [false, true] {
+        let mut h = develop_demo();
+        let id = h.app.session.catalog.alloc_photo_id();
+        let file = lcc_catalog::Source::File { path: "/pics/trip/a.jpg".into() };
+        let p = lcc_catalog::Photo::new(id, file, "a.jpg", "JPEG", 60, 40, "2026-01-01");
+        h.app.session.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        if my_photos {
+            my_photos_only(&mut h);
+            let r = h.request("ui.set", json!({"sidebar": [{"id": "folders", "collapsed": true}]}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            assert!(!h.app.ui.hidden_panels.contains(&PanelId::Sources));
+        } else {
+            crate::panels::classic::set_open(&mut h.app, PanelId::Folders, false);
+        }
+        h.settle(SETTLE);
+        assert!(!has(&h, "source:libfolder:/pics/trip"));
+        h.app.ui.reveal_folder = Some("/pics/trip".into());
+        h.settle(SETTLE);
+        h.step();
+        assert!(has(&h, "source:libfolder:/pics/trip"), "my photos {my_photos}: the folder's row is opened");
+    }
 }

@@ -11,7 +11,10 @@ pub struct ExportModule;
 
 pub static EXPORT: ExportModule = ExportModule;
 
-const PREVIEW_MAX: usize = 200;
+/// Room under the preview for the arrows and "2 of 4".
+const NAV_H: f32 = 32.0;
+/// How far from the middle the arrows sit.
+const NAV_ARROW_X: f32 = 64.0;
 const COLUMN_DEFAULT_W: f32 = 500.0;
 const COLUMN_MIN_W: f32 = 320.0;
 
@@ -201,73 +204,99 @@ impl Module for ExportModule {
     }
 }
 
+/// Which of several photos the preview shows. The arrows move it; the selection, and so what is
+/// exported, stays as it is.
+#[derive(Clone)]
+struct Shown {
+    /// The photos and the active one when this was chosen: another selection, order or active
+    /// photo (a click in the filmstrip) starts over. Shared, so that a large selection is copied
+    /// only when it changes, not every frame.
+    ids: std::sync::Arc<[lcc_catalog::PhotoId]>,
+    active: Option<lcc_catalog::PhotoId>,
+    at: usize,
+}
+
+fn shown_id() -> egui::Id {
+    egui::Id::new("export-module-shown")
+}
+
+/// One photo, whole, fitted to the area as it will be exported (crop and edits). With several, the
+/// active one first and arrows to the others under it.
 fn preview(ui: &mut egui::Ui, app: &mut LccApp, ids: &[lcc_catalog::PhotoId], rect: Rect) {
     let t = Tokens::get(ui.ctx());
     register(ui.ctx(), "view:export:preview", rect);
     let p = ui.painter_at(rect);
     p.rect_filled(rect, 0.0, t.grid_bg);
     let pad = 16.0;
-    let caption = match ids.len() {
+    let n = ids.len();
+    let caption = match n {
         0 => crate::i18n::tr("No photo to export: select photos in the filmstrip").to_string(),
-        n if n > PREVIEW_MAX => crate::i18n::tr_format!("{n} photos to export (first {m} shown)", n = n, m = PREVIEW_MAX),
         n => crate::i18n::tr_format!("{n} photo{} to export", if n == 1 { "" } else { "s" }, n = n),
     };
     p.text(pos2(rect.left() + pad, rect.top() + pad), Align2::LEFT_TOP, caption, t.font(14.0), t.text_dim);
-    let top = rect.top() + pad + 28.0;
-    let inner_w = (rect.width() - 2.0 * pad).max(40.0);
-    let gap = 10.0;
-    let n = ids.len().min(PREVIEW_MAX);
     if n == 0 {
         return;
     }
-
-    let target = if n <= 1 {
-        inner_w.min(rect.bottom() - top - pad)
-    } else if n <= 4 {
-        inner_w / 2.0
-    } else {
-        160.0
+    let active = app.session.active();
+    let shown = ui.data(|d| d.get_temp::<Shown>(shown_id())).filter(|s| *s.ids == *ids && s.active == active);
+    let (shown_ids, mut at) = match shown {
+        Some(s) => (s.ids, s.at),
+        None => (ids.into(), active.and_then(|a| ids.iter().position(|id| *id == a)).unwrap_or(0)),
     };
-    let cols = ((inner_w + gap) / (target.max(120.0) + gap)).floor().max(1.0) as usize;
-    let cell = ((inner_w - gap * (cols as f32 - 1.0)) / cols as f32).max(20.0);
-    let cell_h = if n == 1 { (rect.bottom() - top - pad).max(20.0) } else { cell };
-    for (i, id) in ids.iter().take(n).enumerate() {
-        let (row, col) = (i / cols, i % cols);
-        let r = Rect::from_min_size(pos2(rect.left() + pad + col as f32 * (cell + gap), top + row as f32 * (cell_h + gap)), vec2(cell, cell_h));
-        if r.top() > rect.bottom() {
-            break;
+    let nav_h = if n > 1 { NAV_H } else { 0.0 };
+    let top = rect.top() + pad + 28.0;
+    let area = Rect::from_min_max(pos2(rect.left() + pad, top), pos2(rect.right() - pad, (rect.bottom() - pad - nav_h).max(top + 20.0)));
+    let area = area.with_max_x(area.right().max(area.left() + 20.0));
+    if n > 1 {
+        let middle = pos2(rect.center().x, rect.bottom() - pad / 2.0 - NAV_H / 2.0);
+        let button = vec2(28.0, 24.0);
+        let arrow = |ui: &mut egui::Ui, dx: f32, id: &str, icon, name: &str| {
+            let r = Rect::from_center_size(middle + vec2(dx, 0.0), button);
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r).id_salt(id));
+            crate::widgets::icon_button(&mut child, id, icon, button, false, true, name).clicked()
+        };
+        if arrow(ui, -NAV_ARROW_X, "exportPrevious", crate::icons::Icon::ChevronLeft, "Previous Photo") {
+            at = (at + n - 1) % n;
         }
-        p.rect_filled(r, 4.0, t.chrome);
-        draw_photo(&p, app, *id, r.shrink(6.0), ids.len() == 1);
+        if arrow(ui, NAV_ARROW_X, "exportNext", crate::icons::Icon::ChevronRight, "Next Photo") {
+            at = (at + 1) % n;
+        }
+        let of_n = crate::i18n::tr_format!("{i} of {n}", i = at + 1, n = n);
+        p.text(middle, Align2::CENTER_CENTER, of_n, t.font(13.0), t.text);
+    }
+    at = at.min(n - 1);
+    ui.data_mut(|d| d.insert_temp(shown_id(), Shown { ids: shown_ids, active, at }));
+    if let Some(id) = ids.get(at) {
+        p.rect_filled(area, 4.0, t.chrome);
+        draw_photo(&p, app, *id, area.shrink(6.0));
     }
 }
 
-fn draw_photo(p: &egui::Painter, app: &mut LccApp, id: lcc_catalog::PhotoId, r: Rect, full: bool) {
+fn draw_photo(p: &egui::Painter, app: &mut LccApp, id: lcc_catalog::PhotoId, r: Rect) {
     let ppp = p.ctx().pixels_per_point();
-    let size = (r.width().max(r.height()).max(120.0) * ppp) as usize;
-    crate::panels::grid::request_thumb(app, id, size, 8);
-    if full {
-        let w = (r.width() * ppp).max(8.0) as usize;
-        let h = (r.height() * ppp).max(8.0) as usize;
-        let job = app.session.loupe_job(id, w, h, true).map(|job| job.with_display_fit(w, h));
-        if let Some(job) = job {
-            app.renderer.request(crate::render::Slot::Main, job, 60);
-        }
+    // the grid's picture stands in until the render is there
+    crate::panels::grid::request_thumb(app, id, (r.width().max(r.height()).max(120.0) * ppp) as usize, 8);
+    let w = (r.width() * ppp).max(8.0) as usize;
+    let h = (r.height() * ppp).max(8.0) as usize;
+    if let Some(job) = app.session.loupe_job(id, w, h, true).map(|job| job.with_display_fit(w, h)) {
+        app.renderer.request(crate::render::Slot::Main, job, 60);
     }
-
-    let shown: Option<(egui::TextureId, [usize; 2])> = if full {
-        app.renderer.textures.get(&crate::render::Slot::Main).filter(|t| t.photo == id && t.quick.is_none()).map(|t| (t.id(), t.size))
-    } else {
-        None
-    }
-    .or_else(|| app.renderer.thumb(id).map(|t| (t.id(), t.size)));
+    let shown: Option<(egui::TextureId, [usize; 2])> = app
+        .renderer
+        .textures
+        .get(&crate::render::Slot::Main)
+        .filter(|t| t.photo == id && t.quick.is_none())
+        .map(|t| (t.id(), t.size))
+        .or_else(|| app.renderer.thumb(id).map(|t| (t.id(), t.size)));
     let Some((tex, [w, h])) = shown else {
         p.rect_filled(r, 0.0, Color32::from_gray(60));
         return;
     };
     let aspect = w.max(1) as f32 / h.max(1) as f32;
     let fit = if r.width() / r.height().max(1.0) > aspect { vec2(r.height() * aspect, r.height()) } else { vec2(r.width(), r.width() / aspect) };
-    p.image(tex, Rect::from_center_size(r.center(), fit), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    let at = Rect::from_center_size(r.center(), fit);
+    register(p.ctx(), format!("image:export:{}", id.0), at);
+    p.image(tex, at, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
 }
 
 #[cfg(test)]

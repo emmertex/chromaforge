@@ -11,9 +11,10 @@ import { Aside } from '@astrojs/starlight/components';
 <Shot name="develop" alt="Develop with light and colour sliders" />
 
 - **Basic**: exposure, contrast, **Brightness** (lifts or darkens the midtones, black and white stay fixed; -100 to +100), highlights, shadows, whites, blacks, **Contrast Mode** (**Luminance** / **RGB** for per-channel Contrast and Blacks); white balance (presets, eyedropper; the selector's loupe shows the sampled colour values, and while it hovers the photo the Navigator previews the white balance a click there would set); vibrance, saturation; colour / B&W.
+- From process **V17**, Highlights, Shadows, Contrast, Whites, Blacks and the Tone Curve's four regions follow Lightroom Classic's measured response (see [Process versions](../process-versions/)).
 - **Profile**: look and camera profile, with an Amount slider. See [Colour, grading and profiles](../colour/).
 - **Levels**: black, midtone, white and output levels per channel. See [Colour, grading and profiles](../colour/#levels).
-- **Tone Curve**: point curve (RGB and per channel), parametric, targeted adjustment on the image.
+- **Tone Curve**: point curve (RGB and per channel), parametric (its four sliders listed Highlights, Lights, Darks, Shadows), targeted adjustment on the image. A point keeps at least 1 % of the graph from its neighbours, dragged or typed.
 - **Color Mixer**: eight-band HSL, B&W mix, **Point Color**.
 - **Color Grading**: see [Colour, grading and profiles](../colour/).
 - **Detail**: sharpening, noise reduction, AI denoise, super resolution.
@@ -22,6 +23,9 @@ import { Aside } from '@astrojs/starlight/components';
 - **Retouch**, **Lens Corrections**, **Transform**.
 - **HDR** headroom controls for HDR displays.
 - **Edit title** shares the button row with Auto, B&W and HDR.
+- A raw whose camera the app has no colour matrices for (and a rendered file) has a relative **Temp** and **Tint** (-100 to +100, 0 is as shot); the Edit panel and the Modern dock both show 0 / 0 while White Balance is **As Shot**.
+- The eye on a section's bar switches that section's effect off and on. Basic's eye also covers its Color part: it shows when Basic or Color has been switched off (by a command or a sidecar file), and one click turns both on again.
+- When a change cannot be made, a message gives the reason (once per drag or click).
 - Double-click a slider to reset it to the photo's own default (a raw starts with Sharpening 40, not 0). Every slider is also a command.
 - **Before / After** shows the difference; **Soft proof** (`S`) previews the output colour space.
 

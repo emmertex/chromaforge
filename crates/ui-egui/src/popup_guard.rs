@@ -70,3 +70,144 @@ pub fn end(app: &crate::LccApp, ctx: &Context) {
         ctx.data_mut(|d| d.insert_temp(slot(), Seen { over: Some(now), ..seen }));
     }
 }
+
+/// A click away from an open popup only dismisses it, as Esc would: the press (and its release) never reach the
+/// widgets under the pointer. egui's own check closes the popup after the widgets have seen the click, so the
+/// click acts twice.
+///
+/// [`Shield::filter`] runs over a frame's raw events before egui reads them: it takes out a press that lands outside
+/// the open popup (and the release that ends it), and [`Shield::dismiss`] then closes the popup before anything is
+/// drawn. What is under the pointer is asked at the press, not noted earlier: egui remembers the place of every menu
+/// it has ever shown, and those must not count.
+///
+/// A text field being typed in is dismissed the same way by a click on a photo ([`Shield::photo`]): it ends the edit and
+/// keeps the selection. A click on a control still ends the edit and works the control.
+#[derive(Default)]
+pub struct Shield {
+    /// The window's context, from the last frame drawn.
+    ctx: Option<Context>,
+    /// The menu bar's menu titles: a click on one switches the open menu to it, as on every menu bar.
+    titles: Vec<egui::Rect>,
+    /// A press of this button was taken out, so its release goes too.
+    held: [bool; egui::NUM_POINTER_BUTTONS],
+    /// A press was taken out this frame: close the popup.
+    close: bool,
+    /// A press was taken out this frame: end the edit in the focused text field.
+    end_edit: bool,
+    /// The widgets of the last frame whose click selects or zooms a photo.
+    photos: Vec<Id>,
+}
+
+fn slot_of(b: egui::PointerButton) -> usize {
+    match b {
+        egui::PointerButton::Primary => 0,
+        egui::PointerButton::Secondary => 1,
+        egui::PointerButton::Middle => 2,
+        egui::PointerButton::Extra1 => 3,
+        egui::PointerButton::Extra2 => 4,
+    }
+}
+
+/// Is `pos` on the open popup or a submenu of it? A submenu opens above its menu; a dialog the popup was opened from,
+/// a message or a panel lies below it.
+fn on_popup(ctx: &Context, pos: Pos2) -> bool {
+    let Some(hit) = ctx.layer_id_at(pos).filter(|l| matches!(l.order, Order::Foreground | Order::Tooltip)) else { return false };
+    // (back to front)
+    let layers: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+    let place = |found: &dyn Fn(&egui::LayerId) -> bool| layers.iter().position(found);
+    match (place(&|l| Popup::is_id_open(ctx, l.id)), place(&|l| *l == hit)) {
+        (Some(popup), Some(hit)) => hit >= popup,
+        // (a popup drawn under another id: anything above the panels may be it)
+        _ => true,
+    }
+}
+
+/// The widget a click at `pos` goes to: the topmost one there that takes clicks or drags.
+fn widget_at(ctx: &Context, pos: Pos2) -> Option<Id> {
+    let layer = ctx.layer_id_at(pos)?;
+    ctx.viewport(|v| {
+        let there = v.prev_pass.widgets.get_layer(layer).filter(|w| w.enabled && w.sense.interactive() && w.interact_rect.contains(pos));
+        there.last().map(|w| w.id)
+    })
+}
+
+/// Does a tool take clicks and drags on the photo, with this tool panel open? Its click is the tool's, as a button's is
+/// the button's, so the photo is not marked with [`Shield::photo`] then.
+pub fn photo_tool_in_use(app: &crate::LccApp, right: crate::state::RightPanel) -> bool {
+    use crate::state::RightPanel;
+    !app.ui.tool.is_empty() || app.ui.draw_faces || matches!(right, RightPanel::Crop | RightPanel::Remove | RightPanel::Masking | RightPanel::RedEye)
+}
+
+fn ended_slot() -> Id {
+    Id::new("click-away-ended-edit")
+}
+
+/// Did a click away end the edit in a text field this frame? That press reaches no widget, so a box that closes on a
+/// press outside it asks here too.
+pub fn ended_edit(ctx: &Context) -> bool {
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<u64>(ended_slot())) == Some(frame)
+}
+
+impl Shield {
+    /// Call while drawing, for a widget whose click selects or zooms a photo (or clears the selection).
+    pub fn photo(&mut self, widget: &egui::Response) {
+        self.photos.push(widget.id);
+    }
+
+    /// Call after the frame is drawn, with the menu bar's titles.
+    pub fn publish(&mut self, ctx: &Context, titles: impl Iterator<Item = egui::Rect>) {
+        self.titles.clear();
+        self.titles.extend(titles);
+        if self.ctx.is_none() {
+            self.ctx = Some(ctx.clone());
+        }
+    }
+
+    /// Call on each frame's raw events, before egui reads them.
+    pub fn filter(&mut self, raw: &mut egui::RawInput) {
+        let Self { ctx: Some(ctx), titles, held, close, end_edit, photos } = self else { return };
+        raw.events.retain(|event| {
+            let egui::Event::PointerButton { pos, button, pressed, .. } = event else { return true };
+            // (a right-click elsewhere asks for a menu of its own: it moves an open context menu)
+            if *button == egui::PointerButton::Secondary {
+                return true;
+            }
+            let Some(held) = held.get_mut(slot_of(*button)) else { return true };
+            if !*pressed {
+                return !std::mem::take(held);
+            }
+            // (an earlier press in this frame has already dismissed what was open)
+            if *close || *end_edit {
+                return true;
+            }
+            if Popup::is_any_open(ctx) {
+                *close = !titles.iter().any(|r| r.contains(*pos)) && !on_popup(ctx, *pos);
+            } else if ctx.text_edit_focused() {
+                *end_edit = widget_at(ctx, *pos).is_some_and(|w| photos.contains(&w));
+            }
+            *held = *close || *end_edit;
+            !*held
+        });
+    }
+
+    /// Call before the frame is drawn: closes the popup, or ends the edit, a click away was taken out for.
+    pub fn dismiss(&mut self, ctx: &Context) {
+        if std::mem::take(&mut self.close) {
+            Popup::close_all(ctx);
+            ctx.request_repaint();
+        }
+        if std::mem::take(&mut self.end_edit) {
+            ctx.memory_mut(|m| {
+                if let Some(field) = m.focused() {
+                    m.surrender_focus(field);
+                }
+            });
+            // (read before `data_mut`: asking the context again inside it would deadlock)
+            let frame = ctx.cumulative_frame_nr();
+            ctx.data_mut(|d| d.insert_temp(ended_slot(), frame));
+            ctx.request_repaint();
+        }
+        self.photos.clear();
+    }
+}

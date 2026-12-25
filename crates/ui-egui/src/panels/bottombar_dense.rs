@@ -11,15 +11,15 @@ use crate::icons::Icon;
 use crate::look::parts::state_of;
 use crate::look::style::Style;
 use crate::look::{Draw, Is, Mark, State};
-use crate::state::{ViewMode, Zoom};
+use crate::panels::footer_table::{self, Switch, applies};
+use crate::state::Zoom;
 use crate::widgets::register;
 
 /// Whether the toolbar shows its Auto Sync switch. In Develop the panel with the sliders carries its own,
-/// so the toolbar's goes while that panel is open.
-pub(crate) fn auto_sync_in_bar(app: &LccApp) -> bool {
-    let develop = app.ui.module == crate::module::ModuleId::Develop;
-    let sliders_open = develop && app.ui.right.is_edit_tool() && crate::module::edge_visible(app, crate::module::Edge::Right);
-    !app.importing() && !sliders_open
+/// so the toolbar's goes only where that switch was drawn in this pass (the rule of the Classic bar, from one source: with
+/// Develop open and no photo there is no panel switch, so this one stays).
+pub(crate) fn auto_sync_in_bar(app: &LccApp, ctx: &egui::Context) -> bool {
+    applies(app, Switch::AutoSync) && !app.importing() && !super::right::sync_switch_on_screen(ctx)
 }
 
 /// One key of a group: its registered id, what it shows, its tooltip.
@@ -68,8 +68,9 @@ fn key(ui: &mut Ui, d: &Draw<'_>, rect: Rect, id: &str, mark: Mark<'_>, tip: &st
     if tip.is_empty() { resp } else { resp.on_hover_text(tip) }
 }
 
-/// A slider at the bar's right end: a track and a wheel, as wide as `rect`.
-fn slider(ui: &mut Ui, s: &Style, rect: Rect, id: &str, name: &str, share: f32) -> Option<f32> {
+/// A slider at the bar's right end: a track and a wheel, as wide as `rect`. Returns the share of the
+/// track under the pointer while it is dragged or clicked; with `press`, from the press on.
+fn slider(ui: &mut Ui, s: &Style, rect: Rect, id: &str, name: &str, share: f32, press: bool) -> Option<f32> {
     let resp = ui.interact(rect, egui::Id::new(("bar-slider", id)), Sense::click_and_drag());
     crate::widgets::announce(&resp, crate::i18n::tr(name));
     register(ui.ctx(), id.to_owned(), rect);
@@ -84,7 +85,7 @@ fn slider(ui: &mut Ui, s: &Style, rect: Rect, id: &str, name: &str, share: f32) 
         rect.center().y,
         crate::look::paint::Grip { state, moved: true },
     );
-    let pos = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked())?;
+    let pos = resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked() || (press && resp.is_pointer_button_down_on()))?;
     (track.width() > 0.0).then(|| ((pos.x - track.left()) / track.width()).clamp(0.0, 1.0))
 }
 
@@ -106,7 +107,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
             *right -= w;
             at(*right, w)
         };
-        if auto_sync_in_bar(app) && bar.width() >= 360.0 {
+        if auto_sync_in_bar(app, ui.ctx()) && bar.width() >= 360.0 {
             let on = app.session.auto_sync;
             let name = crate::i18n::tr("Auto Sync");
             let w = d.wide(name) + g.step + g.switch_w;
@@ -119,72 +120,124 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
             d.switch(sw, on, state);
             d.text(Rect::from_min_max(r.min, pos2(sw.left() - g.step, r.bottom())), egui::Align::Min, cy, d.body(), name);
             let tip = if on { "Auto Sync is on: edits change every selected photo" } else { "Auto Sync is off: edits change the active photo only" };
-            if resp.on_hover_text(crate::i18n::tr(tip)).clicked()
-                && let Err(e) = app.run("develop.autoSync", json!({"on": !on}))
-            {
-                app.toast_error(ui.ctx(), e);
+            if resp.on_hover_text(crate::i18n::tr(tip)).clicked() {
+                app.run_reported(ui.ctx(), "develop.autoSync", json!({"on": !on}));
             }
             right -= g.gutter;
         }
         let compact_zoom = bar.width() < 360.0 + 2.0 * g.margin;
         let mut left_limit = right;
-        if matches!(app.ui.view, ViewMode::Compare | ViewMode::Survey) {
-            let r = place(kh, &mut right);
-            if key(
-                ui,
-                &d,
-                r,
-                "icon:autoAdvance",
-                Mark::Icon(Icon::ChevronRight, "Auto Advance"),
-                "Auto Advance after rating or flagging",
-                app.ui.auto_advance,
-                true,
-            )
-            .clicked()
-            {
-                let _ = app.run("view.autoAdvance", json!({}));
-            }
-            right -= g.step;
-        }
-        if app.ui.view == ViewMode::Survey {
+        if applies(app, Switch::FilmSize) {
             let r = place(110.0, &mut right);
             let share = ((app.ui.film_height() - 100.0) / 140.0).clamp(0.0, 1.0);
-            if let Some(f) = slider(ui, s, r, "slider:filmSize", "Filmstrip size", share) {
+            if let Some(f) = slider(ui, s, r, "slider:filmSize", "Filmstrip size", share, false) {
                 app.ui.film_height = crate::state::FILM_HEIGHT.clamp(100.0 + f * 140.0);
             }
-        } else if matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare) {
-            let detail = app.ui.view == ViewMode::Detail;
-            let mut items = vec![Item {
-                id: "icon:filmstrip".into(),
-                mark: Mark::Icon(Icon::Filmstrip, "Filmstrip"),
-                tip: "Filmstrip (/)",
-                on: app.ui.filmstrip,
-            }];
-            if detail {
-                items.push(Item {
-                    id: "icon:faceBoxes".into(),
-                    mark: Mark::Icon(Icon::FaceBox, "Face boxes"),
-                    tip: "Face boxes",
-                    on: app.ui.face_boxes,
-                });
+        } else if applies(app, Switch::ThumbSize) {
+            let r = place(110.0, &mut right);
+            let (min, max) = (crate::state::THUMB_SIZE_MIN, crate::state::THUMB_SIZE_MAX);
+            // in the library grids the slider goes through the wheel's steps
+            let steps = crate::panels::grid_zoom::Steps::of(app);
+            let share = match &steps {
+                Some(st) => st.share(app.ui.thumb_size),
+                None if max > min => ((app.ui.thumb_size - min) / (max - min)).clamp(0.0, 1.0),
+                None => 0.0,
+            };
+            if let Some(f) = slider(ui, s, r, "slider:thumbSize", "Thumbnail size", share, steps.is_some()) {
+                let size = steps.as_ref().map_or(min + f * (max - min), |st| st.at(f));
+                if size != app.ui.thumb_size {
+                    app.ui.thumb_size = size;
+                    app.grid_zoom.follow(crate::panels::grid_zoom::By::Slider);
+                }
             }
-            items.push(Item {
-                id: "icon:beforeAfter".into(),
-                mark: Mark::Icon(Icon::BeforeAfter, "Before and after"),
-                tip: "Before/After (Y)",
-                on: app.ui.before_after.is_layout(),
-            });
-            let r = place(items.len() as f32 * kh, &mut right);
-            if let Some(i) = group(ui, &d, r, &items, true) {
-                let cmd = match items.get(i).map(|it| it.id.as_str()) {
-                    Some("icon:filmstrip") => "view.filmstrip",
-                    Some("icon:faceBoxes") => "view.faceBoxes",
-                    _ => "view.beforeAfter",
-                };
-                let _ = app.run(cmd, json!({}));
+            if library_grid(app) && bar.width() >= 760.0 {
+                right -= g.gutter;
+                let items: Vec<Item<'_>> = [
+                    ("slideshowPlay", Icon::Play, "Impromptu Slideshow"),
+                    ("navNext", Icon::ChevronRight, "Next Photo"),
+                    ("navPrevious", Icon::ChevronLeft, "Previous Photo"),
+                    ("rotateRight", Icon::RotateRight, "Rotate Right"),
+                    ("rotateLeft", Icon::RotateLeft, "Rotate Left"),
+                ]
+                .into_iter()
+                .map(|(id, icon, tip)| Item { id: format!("icon:{id}"), mark: Mark::Icon(icon, tip), tip, on: false })
+                .collect();
+                let r = place(items.len() as f32 * kh, &mut right);
+                if let Some(i) = group(ui, &d, r, &items, true) {
+                    let cmd = ["view.slideshow", "library.next", "library.previous", "photo.rotateRight", "photo.rotateLeft"];
+                    if let Some(c) = cmd.get(i) {
+                        app.run_reported(ui.ctx(), c, json!({}));
+                    }
+                }
             }
+        }
+        // what the left end and the middle need before the icon switches may take room
+        let active = app.session.active().and_then(|id| app.session.catalog.photo(id).map(|p| (p.rating, p.flag, p.label)));
+        let (rating, flag, label) = active.unwrap_or((0, Flag::None, None));
+        let library = app.ui.module == crate::module::ModuleId::Library;
+        let labels = library;
+        let has_clip = app.session.clipboard.is_some();
+        let copy_text = crate::i18n::tr(if has_clip { "Paste Edit Settings" } else { "Copy Edit Settings" });
+        let stars_w = d.stars_w();
+        let copy_w = d.key_w(copy_text);
+        let tail = if labels {
+            5.0 * kh
+        } else if !library {
+            copy_w + g.step + kh
+        } else {
+            0.0
+        };
+        let need = stars_w + g.gutter + 3.0 * kh + if tail > 0.0 { g.gutter + tail } else { 0.0 };
+        // the icon switches as one run (the overlays, then the photo-view switches), with the zoom control left of them: the
+        // ones the window has no room for are in a menu at the run's left end, the leftmost first
+        let list = 2.0 * g.number_w;
+        let zoom_w = if applies(app, Switch::Zoom) { g.gutter + list + if compact_zoom { 0.0 } else { g.step + list } } else { 0.0 };
+        let bag = footer_table::bag(app);
+        let shown = footer_table::keys_shown(
+            &bag,
+            right - left_x,
+            (if library_grid(app) { 520.0 } else { 270.0 }) + g.gutter + need + g.gutter + zoom_w,
+            kh,
+            0.0,
+        );
+        if let Some(shown) = shown {
             right -= g.gutter;
-            let list = 2.0 * g.number_w;
+            let blink = footer_table::eye_blink(app, ui.ctx());
+            // the last ones stay, the first go into the menu
+            let (rest, now) = bag.split_at(bag.len().saturating_sub(shown));
+            let tips: Vec<String> = now.iter().map(|d| d.tooltip(ui, app)).collect();
+            let items: Vec<Item<'_>> = now
+                .iter()
+                .zip(&tips)
+                .map(|(d, tip)| Item { id: format!("icon:{}", d.id), mark: Mark::Icon(d.icon, crate::i18n::tr(d.label)), tip, on: d.on })
+                .collect();
+            if !items.is_empty() {
+                let r = place(items.len() as f32 * kh, &mut right);
+                let clicked = group(ui, &d, r, &items, true);
+                if let Some(i) = now.iter().position(|d| footer_table::blinks(d.id)) {
+                    // the key's own part of the joined group (the keys are as wide as they are tall, side by side)
+                    let key_rect = Rect::from_min_size(pos2(r.left() + i as f32 * kh, r.top()), vec2(kh, r.height()));
+                    footer_table::paint_blink(ui.painter(), key_rect, blink, s.accent);
+                }
+                if let Some(d) = clicked.and_then(|i| now.get(i)) {
+                    app.run_reported(ui.ctx(), d.command, json!({}));
+                }
+            }
+            if !rest.is_empty() {
+                let r = place(kh, &mut right);
+                let resp = key(ui, &d, r, "icon:moreSwitches", Mark::Icon(Icon::More, "More"), "More", false, true);
+                if rest.iter().any(|d| footer_table::blinks(d.id)) {
+                    footer_table::paint_blink(ui.painter(), r, blink, s.accent);
+                }
+                let mut run = None;
+                egui::Popup::menu(&resp).show(|ui| run = footer_table::more_menu(ui, rest));
+                if let Some(command) = run {
+                    app.run_reported(ui.ctx(), command, json!({}));
+                }
+            }
+        }
+        if applies(app, Switch::Zoom) {
+            right -= g.gutter;
             let r = place(list, &mut right);
             let text = match app.ui.zoom {
                 Zoom::Fit => "Fit".to_string(),
@@ -205,6 +258,9 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
                     ("400%", Zoom::Percent(400.0)),
                 ] {
                     if ui.selectable_label(app.ui.zoom == z, crate::i18n::tr(label)).clicked() {
+                        if z == Zoom::Fit {
+                            app.crop_hold = None;
+                        }
                         app.ui.zoom = z;
                         app.ui.pan = (0.5, 0.5);
                     }
@@ -219,33 +275,6 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
                 resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, &text));
                 d.dropdown(r, &text, state_of(&resp, Is { selected: false, enabled: true }));
                 egui::Popup::menu(&resp).show(|ui| click_zoom_menu(app, ui));
-            }
-        } else {
-            let r = place(110.0, &mut right);
-            let (min, max) = (crate::state::THUMB_SIZE_MIN, crate::state::THUMB_SIZE_MAX);
-            let share = if max > min { ((app.ui.thumb_size - min) / (max - min)).clamp(0.0, 1.0) } else { 0.0 };
-            if let Some(f) = slider(ui, s, r, "slider:thumbSize", "Thumbnail size", share) {
-                app.ui.thumb_size = min + f * (max - min);
-            }
-            if library_grid(app) && bar.width() >= 760.0 {
-                right -= g.gutter;
-                let items: Vec<Item<'_>> = [
-                    ("slideshowPlay", Icon::Play, "Impromptu Slideshow"),
-                    ("navNext", Icon::ChevronRight, "Next Photo"),
-                    ("navPrevious", Icon::ChevronLeft, "Previous Photo"),
-                    ("rotateRight", Icon::RotateRight, "Rotate Right"),
-                    ("rotateLeft", Icon::RotateLeft, "Rotate Left"),
-                ]
-                .into_iter()
-                .map(|(id, icon, tip)| Item { id: format!("icon:{id}"), mark: Mark::Icon(icon, tip), tip, on: false })
-                .collect();
-                let r = place(items.len() as f32 * kh, &mut right);
-                if let Some(i) = group(ui, &d, r, &items, true) {
-                    let cmd = ["view.slideshow", "library.next", "library.previous", "photo.rotateRight", "photo.rotateLeft"];
-                    if let Some(c) = cmd.get(i) {
-                        let _ = app.run(c, json!({}));
-                    }
-                }
             }
         }
         left_limit = left_limit.min(right) - g.gutter;
@@ -262,7 +291,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
             if let Some(i) = group(ui, &d, r, &items, true)
                 && let Some((id, ..)) = VIEW_MODES.get(i)
             {
-                let _ = app.run(&format!("view.{id}"), json!({}));
+                app.run_reported(ui.ctx(), &format!("view.{id}"), json!({}));
             }
             x = r.right() + g.gutter;
             let grid = library_grid(app);
@@ -270,7 +299,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
                 let r = at(x, kh);
                 if key(ui, &d, r, "icon:painter", Mark::Icon(Icon::Brush, "Painter"), "Painter (⌥⌘K)", app.ui.lib.painter.is_some(), true).clicked()
                 {
-                    let _ = app.run("tool.painter", json!({}));
+                    app.run_reported(ui.ctx(), "tool.painter", json!({}));
                 }
                 x = r.right() + g.step;
             }
@@ -296,7 +325,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
             egui::Popup::menu(&resp).show(|ui| {
                 for &(id, _, mode, label) in VIEW_MODES {
                     if ui.selectable_label(app.ui.view == mode, crate::i18n::tr(label)).clicked() {
-                        let _ = app.run(&format!("view.{id}"), json!({}));
+                        app.run_reported(ui.ctx(), &format!("view.{id}"), json!({}));
                         ui.close();
                     }
                 }
@@ -307,22 +336,6 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
         }
 
         // ---- the middle: the open photo's marks, as far as there is room
-        let active = app.session.active().and_then(|id| app.session.catalog.photo(id).map(|p| (p.rating, p.flag, p.label)));
-        let (rating, flag, label) = active.unwrap_or((0, Flag::None, None));
-        let library = app.ui.module == crate::module::ModuleId::Library;
-        let labels = library;
-        let has_clip = app.session.clipboard.is_some();
-        let copy_text = crate::i18n::tr(if has_clip { "Paste Edit Settings" } else { "Copy Edit Settings" });
-        let stars_w = d.stars_w();
-        let copy_w = d.key_w(copy_text);
-        let tail = if labels {
-            5.0 * kh
-        } else if !library {
-            copy_w + g.step + kh
-        } else {
-            0.0
-        };
-        let need = stars_w + g.gutter + 3.0 * kh + if tail > 0.0 { g.gutter + tail } else { 0.0 };
         let span = left_limit - x;
         if span < stars_w {
             return;
@@ -351,7 +364,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
         if let Some(r) = set {
             let mut params = json!({"rating": r});
             super::compare::target_active(app, &mut params);
-            let _ = app.run("photo.rate", params);
+            app.run_reported(ui.ctx(), "photo.rate", params);
         }
         cx = srect.right() + g.gutter;
         if with_flags {
@@ -366,7 +379,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
                 let f = ["none", "pick", "reject"].get(i).copied().unwrap_or("none");
                 let mut params = json!({"flag": f});
                 super::compare::target_active(app, &mut params);
-                let _ = app.run("photo.flag", params);
+                app.run_reported(ui.ctx(), "photo.flag", params);
             }
             cx = r.right() + g.gutter;
         }
@@ -394,17 +407,16 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut Ui, s: &'static Style) {
             {
                 let mut params = json!({"label": if label == Some(*l) { "none" } else { key }});
                 super::compare::target_active(app, &mut params);
-                let _ = app.run("photo.label", params);
+                app.run_reported(ui.ctx(), "photo.label", params);
             }
         } else if with_flags && with_tail && !library {
             let r = at(cx, copy_w);
             if key(ui, &d, r, "button:copySettings", Mark::Text(copy_text), copy_text, false, active.is_some()).clicked() {
-                let _ = if has_clip { app.run("develop.paste", json!({})) } else { app.run("develop.copy", json!({})) };
-                app.toast(ui.ctx(), crate::i18n::tr(if has_clip { "Settings pasted" } else { "Edit settings copied" }));
+                super::bottombar::copy_or_paste_settings(app, ui.ctx(), has_clip);
             }
             let r = at(r.right() + g.step, kh);
             if key(ui, &d, r, "icon:copyGear", Mark::Icon(Icon::Gear, "Copy Settings…"), "Copy Settings…", false, true).clicked() {
-                let _ = app.run("dialog.copySettings", json!({}));
+                app.run_reported(ui.ctx(), "dialog.copySettings", json!({}));
             }
         }
     });

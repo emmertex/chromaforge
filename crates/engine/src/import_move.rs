@@ -629,11 +629,23 @@ pub(crate) const COPY_CHUNK: usize = 1 << 20;
 /// copy, which would hide which of the two a stuck copy waits on, is given up for this: one more
 /// pass over each byte in memory.
 pub(crate) fn copy_in_chunks<W: Write>(from: &mut impl Read, to: &mut W) -> io::Result<u64> {
+    copy_in_chunks_checked(from, to, &mut |_| Ok(()))
+}
+
+/// [`copy_in_chunks`], asking `before(copied)` ahead of every chunk (the first included, with the bytes copied so far):
+/// its error ends the copy and is returned as it is. For a copy that can be cancelled or whose source may change under
+/// it (an export's large Original, [`crate::export::copy_file`]); the one chunked copy of the engine.
+pub(crate) fn copy_in_chunks_checked<W: Write + ?Sized>(
+    from: &mut impl Read,
+    to: &mut W,
+    before: &mut dyn FnMut(u64) -> io::Result<()>,
+) -> io::Result<u64> {
     let mut from = crate::bounded_read::counting(from);
     let mut to = crate::bounded_read::counting_writer(to);
     let mut buf = vec![0u8; COPY_CHUNK];
     let mut total = 0u64;
     loop {
+        before(total)?;
         let n = fill(&mut from, &mut buf)?;
         let Some(chunk) = buf.get(..n).filter(|c| !c.is_empty()) else { break };
         to.write_all(chunk)?;

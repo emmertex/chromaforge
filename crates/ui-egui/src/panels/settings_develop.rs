@@ -90,7 +90,7 @@ fn tool_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     hint(ui, t, "The buttons under the histogram. Right-click the row to move them.");
     for p in crate::panels::strip::strip_declared(crate::module::ModuleId::Develop).iter().filter(|p| **p != crate::module::PanelId::Edit) {
         let mut on = !app.ui.hidden_panels.contains(p);
-        let label = if *p == crate::module::PanelId::Reset { "Reset (Compact layout)" } else { crate::panels::classic::title(*p) };
+        let label = crate::panels::classic::title(*p);
         if check(ui, &format!("toolRow:{}", p.key()), &mut on, label) {
             let _ = app.run("panel.show", json!({"panel": p.key(), "visible": on}));
         }

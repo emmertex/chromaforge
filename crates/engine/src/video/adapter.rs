@@ -36,9 +36,7 @@ pub fn meta(s: &mut Session, id: PhotoId) -> Result<VideoMeta> {
     let be = backend(s)?;
     let path = clip_path(s, id)?;
     let info = be.probe(&path).map_err(|e| EngineError::Other(format!("can't read the video: {e}")))?;
-    if !(info.duration.is_finite() && info.duration > 0.0) || info.fps_num == 0 || info.fps_den == 0 {
-        return Err(EngineError::Other("can't read the video: no duration or frame rate".into()));
-    }
+    info.check().map_err(|e| EngineError::Other(format!("can't read the video: {e}")))?;
     let m = info.to_meta();
     s.apply_unrecorded(Op::SetVideoMeta { id, meta: Some(m.clone()) })?;
     Ok(m)

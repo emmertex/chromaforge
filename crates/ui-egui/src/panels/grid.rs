@@ -121,6 +121,9 @@ type StackIndex = HashMap<PhotoId, (StackId, usize)>;
 /// (`None`: no headers) and the grouping.
 type RunsKey = (u64, Option<SortKey>, GroupBy);
 
+/// The runs, the width, thumbnail size and footer (as bits), square, and the held photo of [`layout_held`].
+pub(crate) type LayoutKey = (RunsKey, u32, u32, u32, bool, Option<(usize, u32, u32)>);
+
 /// The most photos an edit may touch for the grid to read only those again (each costs a lookup
 /// and a date parse; past this, reading the whole list is as quick).
 const MAX_FOLLOWED: usize = 4096;
@@ -132,8 +135,8 @@ const MAX_FOLLOWED: usize = 4096;
 #[derive(Default)]
 pub struct GridCache {
     runs: Option<(RunsKey, Arc<Vec<DateRun>>)>,
-    /// Layout by (runs key, width, thumbnail size, square).
-    layout: Option<((RunsKey, u32, u32, u32, bool), Arc<GridLayout>)>,
+    /// Layout by (runs key, width, thumbnail size, square, held photo).
+    pub(crate) layout: Option<(LayoutKey, Arc<GridLayout>)>,
     /// Stack index by generation.
     stacks: Option<(u64, Arc<StackIndex>)>,
     /// How many of the photos are browsed (Local) ones, by generation.
@@ -342,11 +345,10 @@ impl GridCache {
         match &self.publish {
             Some((g, r)) if *g == generation => r.clone(),
             _ => {
-                let r = match session.source {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    lcc_engine::LibrarySource::Album(a) => lcc_engine::cmd::publish::sections(session, a).map(|m| Arc::new(publish_runs(&m, ids))),
-                    _ => None,
-                };
+                #[cfg(not(target_arch = "wasm32"))]
+                let r = sections_album(session).and_then(|a| lcc_engine::cmd::publish::sections(session, a)).map(|m| Arc::new(publish_runs(&m, ids)));
+                #[cfg(target_arch = "wasm32")]
+                let r = None;
                 self.publish = Some((generation, r.clone()));
                 r
             }
@@ -686,17 +688,14 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     // the desktop's minimum applies off the phone layout (a size from the phone, or a settings file)
     app.ui.thumb_size = app.ui.thumb_size.max(thumb_min(app));
     let pinch = pinch_grid(app, ui, ui.available_rect_before_wrap(), &ids);
-    let target = app.ui.thumb_size.min(thumb_max(app));
     let avail_w = ui.available_width() - 8.0;
+    // Ctrl + wheel, the slider and the keys: the size changes here or has just changed
+    let resized = super::grid_zoom::before_layout(app, ui, ui.available_rect_before_wrap(), &ids, avail_w);
+    let target = app.ui.thumb_size.min(thumb_max(app));
     // (the view puts the most recent year first there, whatever the sort)
     let memories = app.session.source == lcc_engine::LibrarySource::Memories;
     let by = if memories { lcc_catalog::GroupBy::Year } else { resolve_group(app.session.sort.group, target) };
-    let group_key = match app.session.source {
-        lcc_engine::LibrarySource::RecentlyDeleted => None,
-        lcc_engine::LibrarySource::RecentlyAdded => Some(SortKey::ImportDate),
-        _ if memories => Some(SortKey::CaptureDate),
-        _ => Some(app.session.sort.key),
-    };
+    let group_key = group_key(&app.session);
     let runs_key = (generation, group_key, by);
     // Compact: the culling marks sit in a strip under each picture, which grows every cell
     let footer = if app.compact() { super::grid_look::foot_height(crate::look::style_ctx(ui.ctx()), target) } else { 0.0 };
@@ -712,7 +711,10 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     app.caches.grid.step = Some(GridStep { avail_w, footer, runs: runs.clone(), square, cut });
     // the layout only changes with the photos (and their shapes), the grouping, the width and
     // the thumbnail size
-    let lay_key = (runs_key, avail_w.to_bits(), target.to_bits(), footer.to_bits(), square);
+    let held = super::grid_zoom::anchor(app, &ids, avail_w, app.ui.thumb_size, !runs.is_empty());
+    let bits = held.map(|(i, px, fx)| (i, px.to_bits(), fx.to_bits()));
+    let lay_key = (runs_key, avail_w.to_bits(), target.to_bits(), footer.to_bits(), square, bits);
+    let stats = &mut app.caches.grid_stats;
     let lay = match &app.caches.grid.layout {
         Some((k, l)) if *k == lay_key => l.clone(),
         _ => {
@@ -725,7 +727,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
                 app.caches.grid.shapes()
             };
             let spans: Vec<(usize, usize)> = runs.iter().map(|r| (r.start, r.count)).collect();
-            let l = Arc::new(layout_with_footer(shapes, &spans, avail_w, target, square, footer));
+            let l = Arc::new(layout_held(shapes, &spans, avail_w, target, square, footer, held));
             app.caches.grid.layout = Some((lay_key, l.clone()));
             l
         }
@@ -733,6 +735,9 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     let stacks = app.caches.grid.stacks(stats, &app.session.catalog, generation);
     let albums = if app.ui.lib.cell_badges { Some(app.caches.grid.albums(&app.session.catalog, generation)) } else { None };
     let total_h = lay.height + 12.0;
+    let laid =
+        super::grid_zoom::Laid { lay: &lay, ids: &ids, runs: Arc::as_ptr(&runs) as usize, avail_w, area: ui.available_rect_before_wrap(), total_h };
+    let held_to = super::grid_zoom::after_layout(app, ui, resized, laid);
     let active = app.session.selection.active;
     // bring the active photo into view when it changes (keyboard, click, command) or the grid
     // comes back on screen; otherwise the scroll position is the user's
@@ -755,7 +760,8 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     // resized, the thumbnail size or the filter changed): the pixel offset alone would land elsewhere
     let anchor_id = egui::Id::new("grid-anchor");
     let lay_id = (Arc::as_ptr(&lay) as usize, ids.len(), lay.height.to_bits());
-    let last: Option<GridAnchor> = ui.ctx().data(|d| d.get_temp(anchor_id));
+    // (a size change that holds its own photo has this one picked anew)
+    let last: Option<GridAnchor> = ui.ctx().data(|d| d.get_temp(anchor_id)).filter(|_| held_to.is_none());
     // a bar that can be seen and grabbed, its handle always drawn: it says where the view is in the shoot.
     // The Modern layout instead has a finger-sized fast-scroll handle over the edge
     // (`modern_library::scroll_handle`): its thin bar would only be in the way there.
@@ -772,6 +778,8 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
     });
     let mut viewport_seen = Rect::NOTHING;
+    // a click on the grid's empty space (below the last row, or beside a photo) clears the selection
+    let mut empty_click = false;
     // a pinch keeps the photo under the fingers where they are, whatever the size does to the rows
     let pinch_to = pinch.and_then(|h| {
         let i = ids.iter().position(|p| *p == h.photo)?;
@@ -784,9 +792,10 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     // (a finger's only: a mouse wheel or a trackpad scrolls the area as on Classic)
     let finger_scroll = modern && app.ui.modern.finger_scroll();
     if scroll_to.is_none()
-        && let Some(y) = handle_to.or(pinch_to).or_else(|| last.as_ref().and_then(|a| a.reflow_offset(lay_id, &ids, &lay))).or_else(|| {
-            finger_scroll.then(|| crate::modern_input::scroll_ahead(ui.ctx(), ui.layer_id(), grid_area_id, scroll_rect, total_h)).flatten()
-        })
+        && let Some(y) =
+            held_to.or(handle_to).or(pinch_to).or_else(|| last.as_ref().and_then(|a| a.reflow_offset(lay_id, &ids, &lay))).or_else(|| {
+                finger_scroll.then(|| crate::modern_input::scroll_ahead(ui.ctx(), ui.layer_id(), grid_area_id, scroll_rect, total_h)).flatten()
+            })
     {
         area_ui = area_ui.vertical_scroll_offset(y);
     }
@@ -812,8 +821,10 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         // the content's background comes before the cells and headers, which sit above it, so only a
         // click on empty space reaches it
         let (area, area_resp) = ui.allocate_exact_size(vec2(ui.available_width(), total_h), Sense::click());
+        app.popup_shield.photo(&area_resp);
         // named for screen readers (and the accessibility test): it is the grid itself
         area_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Other, true, crate::i18n::tr("Grid")));
+        empty_click = area_resp.clicked();
         let origin = area.min;
         app.grid_scroll = Some(viewport.top());
         if let Some(r) = scroll_to {
@@ -821,23 +832,29 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         }
         // only the rows on screen and a screen above and below it (their thumbnails are prefetched)
         let prefetch = viewport.expand2(vec2(0.0, viewport.height()));
-        for row in rows_between(&lay.rows, prefetch.top(), prefetch.bottom()) {
-            for i in row.start..row.end {
-                let (Some(&id), Some(&rect)) = (ids.get(i), lay.cells.get(i)) else { continue };
-                visited += 1;
-                if !rect.intersects(prefetch) {
-                    continue;
-                }
-                visible_ids.insert(id);
-                let r = rect.translate(origin.to_vec2());
-                let onscreen = rect.intersects(viewport);
-                cell(app, ui, id, r, square, onscreen, ppp, i);
-                if onscreen {
-                    super::cells::extras(app, ui, id, r, square, i, albums.as_deref());
-                }
-                if let Some((sid, pos)) = stacks.get(&id) {
-                    stack_badge(app, ui, id, *sid, *pos, r, square);
-                }
+        let mut draw: Vec<usize> = rows_between(&lay.rows, prefetch.top(), prefetch.bottom()).iter().flat_map(|r| r.start..r.end).collect();
+        // and those still gliding from elsewhere
+        let (from, to) = (draw.first().copied().unwrap_or(0), draw.last().copied().unwrap_or(0));
+        draw.extend(app.grid_zoom.gliding().into_iter().filter(|i| *i < from || *i > to));
+        for i in draw {
+            let (Some(&id), Some(&place)) = (ids.get(i), lay.cells.get(i)) else { continue };
+            visited += 1;
+            let rect = app.grid_zoom.place(i, place, viewport.top());
+            if !rect.intersects(prefetch) {
+                continue;
+            }
+            visible_ids.insert(id);
+            let r = rect.translate(origin.to_vec2());
+            let onscreen = rect.intersects(viewport);
+            // the thumbnail is asked for at the size the cell ends at
+            app.thumb_scale = place.width() / rect.width().max(1.0);
+            cell(app, ui, id, r, square, onscreen, ppp, i);
+            app.thumb_scale = 1.0;
+            if onscreen {
+                super::cells::extras(app, ui, id, r, square, i, albums.as_deref());
+            }
+            if let Some((sid, pos)) = stacks.get(&id) {
+                stack_badge(app, ui, id, *sid, *pos, r, square);
             }
         }
         // date headers (top to bottom); the current group's header sticks to the top while its
@@ -848,6 +865,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
                 break;
             }
             if let Some(run) = runs.get(g) {
+                let hr = app.grid_zoom.heading(g, *hr, viewport.top());
                 group_header(app, ui, run, &ids, hr.translate(origin.to_vec2()), false);
             }
         }
@@ -866,6 +884,10 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     });
     // (where the bar is: the viewport is narrower by the bar's width while there is one)
     register(ui.ctx(), "gridViewport", scrolled.inner_rect);
+    if empty_click {
+        // no photo selected and no active photo (Cmd+D clears the active photo too)
+        let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
+    }
     // where the view is in the shoot: "1,234 / 2,233" by the scroll bar while it is dragged or the view scrolls.
     // The phone's fast-scroll handle carries a small date label instead (below).
     if date_label(modern, crate::modern::phone(app)) {
@@ -993,6 +1015,12 @@ pub fn row_distance(app: &mut LccApp, down: bool) -> Option<u64> {
     if !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid) {
         return None;
     }
+    laid_out_distance(app, down)
+}
+
+/// [`row_distance`] for the grid as last laid out, whichever view is up now: the row width a key in a one-photo view
+/// uses when the primary window's grid is the one that applies. None when no grid is laid out for the current photos.
+pub fn laid_out_distance(app: &mut LccApp, down: bool) -> Option<u64> {
     let active = app.session.selection.active?;
     let (generation, _) = app.session.visible_shared();
     let i = app.session.visible_position(active)?;
@@ -1164,6 +1192,99 @@ pub(crate) fn row_geoms(layout: &GridLayout, groups: &[(usize, usize)]) -> Vec<R
 /// labels the Compact layout shows under the thumbnails rather than over them. The pictures keep
 /// their sizes; each cell grows by the footer.
 pub fn layout_with_footer(aspects: &[f32], groups: &[(usize, usize)], avail_w: f32, target: f32, square: bool, footer: f32) -> GridLayout {
+    layout_held(aspects, groups, avail_w, target, square, footer, None)
+}
+
+/// One justified row from `start`: where it ends and how high it is.
+fn row_from(aspects: &[f32], start: usize, end: usize, avail_w: f32, gap: f32, target: f32) -> (usize, f32) {
+    let mut sum = 0.0;
+    let mut j = start;
+    while j < end {
+        sum += aspects.get(j).copied().unwrap_or(1.0).max(0.05);
+        let h = (avail_w - gap * (j - start) as f32) / sum;
+        j += 1;
+        if h <= target {
+            break;
+        }
+    }
+    let row_h = (avail_w - gap * (j - start - 1) as f32) / sum;
+    let h = if j < end || row_h <= target { row_h } else { target };
+    (j, h)
+}
+
+/// The rows of a group, as (start, end, height). With `held` (index, x, fraction) in the group, a row starts so
+/// that the held photo lands near x: rows after it are packed forwards as usual, rows before it backwards from it,
+/// which leaves the uneven row at the start of the group.
+fn group_rows(
+    aspects: &[f32],
+    start: usize,
+    end: usize,
+    avail_w: f32,
+    gap: f32,
+    target: f32,
+    held: Option<(usize, f32, f32)>,
+) -> Vec<(usize, usize, f32)> {
+    let aspect = |k: usize| aspects.get(k).copied().unwrap_or(1.0).max(0.05);
+    let mut break_at = start;
+    if let Some((h, px, fx)) = held.filter(|(h, ..)| (start..end).contains(h)) {
+        let mut best = f32::INFINITY;
+        for s in (start.max(h.saturating_sub(200))..=h).rev() {
+            let (j, height) = row_from(aspects, s, end, avail_w, gap, target);
+            if j <= h {
+                break;
+            }
+            let x = 4.0 + (s..h).map(|k| aspect(k) * height + gap).sum::<f32>();
+            let off = (x + fx * aspect(h) * height - px).abs();
+            if off < best {
+                (best, break_at) = (off, s);
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    let mut i = start;
+    // the usual rows lead up to the break if they happen to end on it
+    while i < break_at {
+        let (j, h) = row_from(aspects, i, end, avail_w, gap, target);
+        rows.push((i, j, h));
+        i = j;
+    }
+    if i != break_at {
+        rows.clear();
+        let mut e = break_at;
+        while e > start {
+            let mut sum = 0.0;
+            let mut s = e;
+            let mut full = false;
+            while s > start && !full {
+                s -= 1;
+                sum += aspect(s);
+                full = (avail_w - gap * (e - s - 1) as f32) / sum <= target;
+            }
+            let row_h = (avail_w - gap * (e - s - 1) as f32) / sum;
+            rows.push((s, e, if full { row_h } else { target }));
+            e = s;
+        }
+        rows.reverse();
+        i = break_at;
+    }
+    while i < end {
+        let (j, h) = row_from(aspects, i, end, avail_w, gap, target);
+        rows.push((i, j, h));
+        i = j;
+    }
+    rows
+}
+
+/// [`layout_with_footer`], holding the photo at `held` (index, layout x, fraction across it) in place sideways.
+pub(crate) fn layout_held(
+    aspects: &[f32],
+    groups: &[(usize, usize)],
+    avail_w: f32,
+    target: f32,
+    square: bool,
+    footer: f32,
+    held: Option<(usize, f32, f32)>,
+) -> GridLayout {
     let footer = if footer.is_finite() { footer.max(0.0) } else { 0.0 };
     let n = aspects.len();
     let whole = [(0, n)];
@@ -1184,36 +1305,34 @@ pub fn layout_with_footer(aspects: &[f32], groups: &[(usize, usize)], avail_w: f
         if square {
             let cols = ((avail_w + gap) / (target + gap)).floor().max(1.0);
             let cw = (avail_w - gap * (cols - 1.0)) / cols;
+            // the held photo keeps its column: the group's first row starts that many cells in
+            let per_row = (cols as usize).max(1);
+            let skip = match held {
+                Some((h, px, _)) if (start..end).contains(&h) => {
+                    let want = ((px - 4.0) / (cw + gap)).floor().clamp(0.0, cols - 1.0) as usize;
+                    (want + per_row - (h - start) % per_row) % per_row
+                }
+                _ => 0,
+            };
             for i in start..end {
-                let k = (i - start) as f32;
+                let k = (i - start + skip) as f32;
                 let (c, r) = (k % cols, (k / cols).floor());
                 if let Some(cell) = out.cells.get_mut(i) {
                     *cell = Rect::from_min_size(pos2(4.0 + c * (cw + gap), y + r * (cw + footer + gap)), vec2(cw, cw + footer));
                 }
             }
-            let per_row = (cols as usize).max(1);
-            for (r, row_start) in (start..end).step_by(per_row).enumerate() {
+            let (mut row_start, mut r) = (start, 0);
+            while row_start < end {
+                let row_end = (row_start + if r == 0 { per_row - skip } else { per_row }).min(end);
                 let top = y + r as f32 * (cw + footer + gap);
-                out.rows.push(GridRow { top, bottom: top + cw + footer, start: row_start, end: (row_start + per_row).min(end) });
+                out.rows.push(GridRow { top, bottom: top + cw + footer, start: row_start, end: row_end });
+                row_start = row_end;
+                r += 1;
             }
-            let rows = ((end - start) as f32 / cols).ceil();
+            let rows = ((end - start + skip) as f32 / cols).ceil();
             y += rows * (cw + footer + gap);
         } else {
-            // justified rows: accumulate aspect ratios until the row is full
-            let mut i = start;
-            while i < end {
-                let mut sum = 0.0;
-                let mut j = i;
-                while j < end {
-                    sum += aspects.get(j).copied().unwrap_or(1.0).max(0.05);
-                    let h = (avail_w - gap * (j - i) as f32) / sum;
-                    j += 1;
-                    if h <= target {
-                        break;
-                    }
-                }
-                let row_h = (avail_w - gap * (j - i - 1) as f32) / sum;
-                let h = if j < end || row_h <= target { row_h } else { target };
+            for (i, j, h) in group_rows(aspects, start, end, avail_w, gap, target, held) {
                 let mut x = 4.0;
                 for k in i..j {
                     let w = aspects.get(k).copied().unwrap_or(1.0).max(0.05) * h;
@@ -1224,7 +1343,6 @@ pub fn layout_with_footer(aspects: &[f32], groups: &[(usize, usize)], avail_w: f
                 }
                 out.rows.push(GridRow { top: y, bottom: y + h + footer, start: i, end: j });
                 y += h + footer + gap;
-                i = j;
             }
         }
         if headed {
@@ -1259,6 +1377,7 @@ pub(crate) fn selection_ring(p: &egui::Painter, t: &Tokens, photo: Rect, state: 
 fn group_header(app: &mut LccApp, ui: &mut egui::Ui, run: &DateRun, ids: &[PhotoId], r: Rect, pinned: bool) {
     let t = Tokens::get(ui.ctx());
     let resp = ui.interact(r, egui::Id::new(("group-header", run.start, pinned)), Sense::click());
+    app.popup_shield.photo(&resp);
     crate::widgets::announce(&resp, if run.key.is_empty() { crate::i18n::tr("Unknown date").to_string() } else { run.key.clone() });
     if !pinned {
         register(ui.ctx(), format!("group:{}", if run.key.is_empty() { "unknown" } else { &run.key }), r);
@@ -1370,6 +1489,8 @@ pub fn request_thumb(app: &mut LccApp, id: PhotoId, size: usize, priority: u32) 
     }
     match quick {
         Some(q) => {
+            // (a stand-in from the thumbnail cache is the thumbnail itself: it leaves a tiny copy as a render does)
+            app.renderer.tiny.asked(id, job.key, Arc::as_ptr(&job.settings) as usize);
             app.renderer.request_quick(Slot::ThumbQuick(id), q, stand_in_priority(priority));
             // (the real thumbnail behind the stand-in is background work: not while a cell on
             // screen waits for its first picture)
@@ -1412,7 +1533,7 @@ fn retry_found_original(app: &mut LccApp, id: PhotoId) {
     }
 }
 
-/// A cell of `photo` with no thumbnail yet (scrolled here from far away) gets the tiny copy of the photo's look as
+/// A grid or filmstrip cell of `photo` with no thumbnail yet (scrolled here from far away) gets the tiny copy of the photo's look as
 /// its first picture, in this frame ([`crate::tiny_tier`]); the thumbnail that follows replaces it.
 pub(crate) fn show_tiny_first(app: &mut LccApp, ctx: &egui::Context, photo: &lcc_catalog::Photo) {
     if app.renderer.thumb(photo.id).is_none() {
@@ -1655,11 +1776,12 @@ fn cell(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool,
     if crate::libtools::paint_cell(app, ui, &resp, id) {
         return;
     }
+    app.popup_shield.photo(&resp);
     if resp.clicked() {
         let m = ui.input(|i| i.modifiers);
         // on the picture: this photo becomes the active one and a selection stays; on the frame: this photo alone
         let on_picture = resp.interact_pointer_pos().is_none_or(|at| img_rect.contains(at));
-        let _ = app.run("library.select", json!({"ids": [id.0], "mode": click_mode(m, on_picture)}));
+        let _ = app.run("library.select", json!({"ids": [id.0], "mode": click_mode(m, on_picture || app.session.selection.active == Some(id))}));
     }
     if resp.double_clicked() {
         open_photo(app, id);
@@ -1774,7 +1896,7 @@ fn cell_classic(
         r
     };
     // thumbnail
-    let size = thumb_px(img_rect.width().max(img_rect.height()), ppp);
+    let size = thumb_px(img_rect.width().max(img_rect.height()) * app.thumb_scale, ppp);
     app.sync_thumb_px = size;
     // (a cell off screen, in the rows drawn ahead, waits while Auto Sync changes its photo: it renders when it scrolls
     // into view, or once the edits pause)
@@ -1852,10 +1974,6 @@ fn cell_classic(
         let mut right = bar.right();
         if photo.is_edited() {
             paint(p, Rect::from_min_size(pos2(right - 20.0, bar.center().y - 7.0), vec2(14.0, 14.0)), Icon::Sliders, t.text_label);
-            right -= 20.0;
-        }
-        if photo.exported.is_some() {
-            paint(p, Rect::from_min_size(pos2(right - 20.0, bar.center().y - 7.0), vec2(14.0, 14.0)), Icon::Share, t.text_label);
             right -= 20.0;
         }
         if let Some(l) = photo.label {
@@ -2468,6 +2586,24 @@ fn mark(app: &mut LccApp, t: MenuTargets, cmd: &str, params: serde_json::Value) 
     }
 }
 
+/// The collection whose publish sections (new, modified, published) the grid shows: a collection shown alone, never
+/// the first of several sources shown together (the view is theirs together). (Publishing is native-only.)
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn sections_album(session: &lcc_engine::Session) -> Option<lcc_catalog::AlbumId> {
+    lcc_engine::source_rules::collection_shown_alone(session)
+}
+
+/// What the grid's date headers group by: none in Recently Deleted, the import date in Recently Added shown alone (not
+/// among several sources), the capture date in On This Day, else the sort's key.
+fn group_key(session: &lcc_engine::Session) -> Option<SortKey> {
+    match session.source {
+        lcc_engine::LibrarySource::RecentlyDeleted => None,
+        lcc_engine::LibrarySource::RecentlyAdded if session.union().is_none() => Some(SortKey::ImportDate),
+        lcc_engine::LibrarySource::Memories => Some(SortKey::CaptureDate),
+        _ => Some(session.sort.key),
+    }
+}
+
 /// One row of the photo menu: its name, and the key the keymap gives `cmd` in a column of its own.
 fn row(app: &LccApp, ui: &mut egui::Ui, label: &str, cmd: &str, enabled: bool) -> egui::Response {
     let mut b = egui::Button::new(crate::i18n::tr(label));
@@ -2644,8 +2780,43 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 t.select_for_dialog(app);
                 let _ = app.run("dialog.newAlbum", json!({}));
             }
+            // several sources shown, a collection among them: Remove from Collection as the rule says (source_rules:
+            // from each collection when all of them are, else disabled with the reason); no cover, since which
+            // collection is meant can't be told
+            if crate::menubar::union_has_collection(app) {
+                use lcc_engine::source_rules::{Decision, SourceAction, decide};
+                let decision = decide(&app.session, SourceAction::RemoveFromCollection);
+                let why = match &decision {
+                    Decision::Collections(_) => None,
+                    Decision::Refused(why) => Some(why.clone()),
+                    Decision::Photos | Decision::Nothing => Some(lcc_engine::source_rules::NO_ALBUM.to_string()),
+                };
+                let r = item(ui, "removeFromAlbum", crate::i18n::tr("Remove from Collection"), why.is_none());
+                let r = match why.as_deref() {
+                    Some(why) => r.on_disabled_hover_text(why),
+                    None => r,
+                };
+                if r.clicked() {
+                    let collections = match &decision {
+                        Decision::Collections(albums) => albums.len(),
+                        _ => 0,
+                    };
+                    match app.run("album.removePhotos", t.ids(json!({}))) {
+                        // the same word as the Delete key's
+                        Ok(r) => crate::menus::toast_removed(
+                            app,
+                            ui.ctx(),
+                            r.field("removed").as_u64().unwrap_or(0),
+                            r.field("album").as_str(),
+                            collections,
+                        ),
+                        Err(e) => app.toast_error(ui.ctx(), e),
+                    }
+                }
+            }
             // in a (non-smart) album: remove the menu's photos, or make this photo the cover
             if let lcc_engine::LibrarySource::Album(aid) = app.session.source
+                && app.session.union().is_none()
                 && app.session.catalog.album(aid).is_some_and(|a| !a.folder && !a.is_smart())
             {
                 if item(ui, "removeFromAlbum", crate::i18n::tr("Remove from Collection"), true).clicked() {
@@ -2662,6 +2833,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     // (publishing is native-only)
     #[cfg(not(target_arch = "wasm32"))]
     if let lcc_engine::LibrarySource::Album(aid) = app.session.source
+        && app.session.union().is_none()
         && lcc_engine::cmd::publish::is_published_collection(&app.session, aid)
     {
         let published = lcc_engine::cmd::publish::any_published(&app.session, aid, &t.photos(&app.session));
@@ -3009,6 +3181,22 @@ mod tests {
         assert!(a.reflow_offset((2, none.len(), 0), &none, &lay).is_none());
         assert!(GridAnchor::follow(Some(a), (2, none.len(), 0), &none, &lay, view, None).is_some());
         assert!(GridAnchor::follow(None, (3, 0, 0), &[], &layout(&[], &[], 1000.0, 160.0, false), view, None).is_none());
+    }
+
+    /// Among several sources shown, the grid neither groups by Recently Added's import date nor shows the first
+    /// collection's publish sections: the view is the sources' together.
+    #[test]
+    fn several_sources_shown_take_neither_the_import_date_grouping_nor_the_first_collections_sections() {
+        let mut s = lcc_engine::Session::new();
+        let a = s.execute("album.create", &serde_json::json!({"name": "A"})).unwrap()["id"].as_u64().unwrap();
+        s.execute("library.source", &serde_json::json!({"kind": "recentlyAdded"})).unwrap();
+        assert_eq!(group_key(&s), Some(SortKey::ImportDate), "Recently Added alone groups by import date");
+        s.execute("library.source", &serde_json::json!({"sources": [{"kind": "recentlyAdded"}, {"kind": "album", "id": a}]})).unwrap();
+        assert_eq!(group_key(&s), Some(s.sort.key), "with a collection: the sort's key");
+        s.execute("library.source", &serde_json::json!({"kind": "album", "id": a})).unwrap();
+        assert_eq!(sections_album(&s), Some(lcc_catalog::AlbumId(a)), "a collection alone");
+        s.execute("library.source", &serde_json::json!({"sources": [{"kind": "album", "id": a}, {"kind": "picks"}]})).unwrap();
+        assert_eq!(sections_album(&s), None, "the first of several");
     }
 
     #[test]

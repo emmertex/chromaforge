@@ -127,11 +127,16 @@ icons! {
     Chat,
 
     FaceBox,
+    /// Show clipping: a frame with its two top corners filled.
+    Clipping,
 
     Printer,
     Book,
     Slideshow,
     Globe,
+
+    /// Exported: a box with an arrow leaving it (unlike Share, which marks a published photo).
+    Exported,
 
     MapPin,
 
@@ -455,6 +460,9 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.line(&[(12.2, 12.2), (16.5, 16.5)]);
         }
         Filter => pen.closed(&[(3.0, 4.0), (17.0, 4.0), (11.5, 10.5), (11.5, 16.0), (8.5, 14.5), (8.5, 10.5)]),
+        Exported => {
+            lucide!(pen, ["M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4", "m16 17 5-5-5-5", "M21 12H9"]);
+        }
         Bell => {
             lucide!(pen, ["M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9", "M10.3 21a1.94 1.94 0 0 0 3.4 0"]);
         }
@@ -837,6 +845,11 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.circle(10.0, 10.0, 7.0);
             pen.line(&[(3.0, 10.0), (17.0, 10.0)]);
             pen.p.add(Shape::ellipse_stroke(pen.pt(10.0, 10.0), vec2(3.0 * pen.k, 7.0 * pen.k), pen.s));
+        }
+        Clipping => {
+            pen.rect(3.0, 3.0, 17.0, 17.0, 2.0);
+            pen.fill(&[(3.0, 3.0), (9.0, 3.0), (3.0, 9.0)]);
+            pen.fill(&[(11.0, 3.0), (17.0, 3.0), (17.0, 9.0)]);
         }
         FaceBox => {
             pen.line(&[(2.5, 7.0), (2.5, 2.5), (7.0, 2.5)]);

@@ -409,7 +409,32 @@ fn extend_by_step(app: &mut LccApp, step: i64) {
 /// Shift+↑ / Shift+↓ in a grid's top or bottom row: the grid is laid out and no cell lies above or below
 /// the active photo (`row_distance` is 0 there; None while the grid isn't laid out).
 fn grid_extend_sideways(app: &mut LccApp, f: &str) -> bool {
-    matches!(f, "grid:extend:up" | "grid:extend:down") && crate::panels::grid::row_distance(app, f == "grid:extend:down") == Some(0)
+    matches!(f, "grid:extend:up" | "grid:extend:down") && extend_distance(app, f == "grid:extend:down") == Some(0)
+}
+
+/// How many photos Shift+↑ / Shift+↓ reach from the active one: a row of the grid that applies, None when no grid is
+/// laid out for the photos in view. In a grid, that grid's own layout. In a view that shows one photo at a time, the
+/// Secondary Display's grid when it shows Grid (its columns as drawn at the last frame), else the primary window's grid
+/// as last laid out.
+fn extend_distance(app: &mut LccApp, down: bool) -> Option<u64> {
+    if library_grid(app) {
+        return crate::panels::grid::row_distance(app, down);
+    }
+    let Some(shape) = crate::panels::second::grid_shape(app) else {
+        return crate::panels::grid::laid_out_distance(app, down);
+    };
+    let at = app.session.active().and_then(|active| app.session.visible_position(active))?;
+    u64::try_from(crate::panels::second::rows_apart(shape, at, down)).ok()
+}
+
+/// A view of the photos that shows one at a time (or a few side by side) rather than a grid, in a module that works on
+/// the library's selection: Shift+arrows extend the selection there too, as in a grid. The full-screen preview covers
+/// the photos in view, so it waits as the grid keys do.
+fn single_photo_view(app: &LccApp) -> bool {
+    use crate::state::ViewMode;
+    !app.ui.fullscreen
+        && matches!(app.ui.module, crate::module::ModuleId::Library | crate::module::ModuleId::Develop)
+        && matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare | ViewMode::Survey | ViewMode::Reference)
 }
 
 /// The id the culling path takes for a rating or label command (`rate:3:0`, `label:red`).
@@ -638,6 +663,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     // The grid navigation keys act on the photos in view, so they wait while the full-screen preview
     // covers the grid: a key must not move the selection onto photos nobody can see.
     let grid_navigation = grid && !app.ui.fullscreen;
+    let extend_keys = grid_navigation || single_photo_view(app);
     // keys the user gave to a known command: the fixed bindings below (aliases, ratings) yield to
     // them; so do keys the active set gives a command (Classic's ⇧E is the secondary loupe, not export)
     let taken: Vec<(Modifiers, Key)> = saved_keys(keymap).map(|(_, k)| k).chain(classic::taken()).collect();
@@ -730,6 +756,8 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
                     fire.push(id.to_string());
                 }
             }
+        }
+        if extend_keys {
             // Shift+arrows and Ctrl+Shift+arrows (as in the Windows file manager, where Ctrl keeps a
             // scattered selection; here Shift already adds to the selection, so both do the same):
             // ← / → add the previous / next photo of the view, ↑ / ↓ every photo up to the cell above /
@@ -750,10 +778,14 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     });
     // While the Masking panel is open, a plain H toggles the mask pins (View > Show Mask Pins)
     // instead of opening Remove; a Remove key moved elsewhere still opens it. The full-screen
-    // preview and a hidden tools panel show no panel, so H keeps its own binding there.
+    // preview and a hidden tools panel show no panel, so H keeps its own binding there. So does a
+    // column off screen where H is the Remove key (the Modern layout has no right column to hide);
+    // where it isn't, the pins are all H does.
+    let pins = app.ui.modern.enabled || crate::module::edge_visible(app, crate::module::Edge::Right) || !fire.iter().any(|f| f == "panel.remove");
     if h_press
         && tool_panel(app) == crate::state::RightPanel::Masking
         && !app.ui.fullscreen
+        && pins
         && crate::docking::exposed(app, crate::docking::Panel::Tools)
     {
         let _ = app.run("view.maskPins", json!({}));
@@ -763,6 +795,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     if h_press
         && tool_panel(app) == crate::state::RightPanel::Remove
         && !app.ui.fullscreen
+        && pins
         && crate::docking::exposed(app, crate::docking::Panel::Tools)
     {
         let _ = app.run("view.spotPins", json!({}));
@@ -808,6 +841,14 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     // X is both reject and swap crop aspect: when both fire in one press the swap runs once (issue #293)
     let rotate_fired = fire.iter().any(|f| f == "crop.rotateAspect");
     for f in fire {
+        // outside the grids a slider under the pointer (or focused) takes ↑ / ↓, Shift's larger step included; ← / →
+        // still extend, as plain ← / → still browse then
+        if matches!(f.as_str(), "grid:extend:up" | "grid:extend:down")
+            && !library_grid(app)
+            && crate::widgets::arrows_go_to_a_slider(ctx, &app.widgets)
+        {
+            continue;
+        }
         if let Some(plugin) = f.strip_prefix(PLUGIN_ADD) {
             // Add <filter>: on every selected photo that has none; the Develop panel's section opens
             match app.run("develop.pluginFilter.addTo", json!({"plugin": plugin})) {
@@ -820,9 +861,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
                         (n, _) => crate::i18n::tr_format!("{name} added to {n} photos", name = name, n = n),
                     };
                     app.toast(ctx, text);
-                    if !app.ui.section_open(lcc_develop::PLUGIN_FILTERS_SECTION) {
-                        app.ui.toggle_section(lcc_develop::PLUGIN_FILTERS_SECTION);
-                    }
+                    app.ui.show_section(lcc_develop::PLUGIN_FILTERS_SECTION);
                 }
                 Err(e) => app.toast_error(ctx, e),
             }
@@ -853,7 +892,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
             // becomes the active photo. While the grid isn't laid out for the photos in view, the key
             // does nothing.
             let down = f == "grid:extend:down";
-            let reach = crate::panels::grid::row_distance(app, down).and_then(|d| usize::try_from(d).ok()).unwrap_or(0);
+            let reach = extend_distance(app, down).and_then(|d| usize::try_from(d).ok()).unwrap_or(0);
             let vis = app.session.visible_cloned();
             let run: Vec<u64> = app
                 .session

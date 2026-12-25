@@ -20,6 +20,8 @@
 pub mod depth;
 #[cfg(feature = "sam")]
 mod download;
+#[cfg(any(feature = "sam", test))]
+pub(crate) mod identity;
 pub mod models;
 mod parts;
 pub mod scene;
@@ -57,7 +59,13 @@ pub const NOT_INSTALLED: &str = "The SAM 3 model is not installed";
 /// Longest a waiting command (CLI, MCP) waits for the model (loading on a CPU can take minutes).
 #[cfg_attr(not(feature = "sam"), allow(dead_code))]
 const WAIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
-/// Most clicks one Object selection takes (the model's prompt grows with each).
+/// Most clicks one Object selection takes (the model's prompt grows with each): the models' own
+/// limit, which the model crate enforces at every entry point that takes clicks.
+#[cfg(feature = "sam")]
+pub const MAX_CLICKS: usize = lcc_segment::MAX_CLICKS;
+/// Without the model crate (a build with no AI masks) the limit is only checked here, so a stored
+/// or requested selection is refused the same way.
+#[cfg(not(feature = "sam"))]
 pub const MAX_CLICKS: usize = 64;
 
 /// One click of an Object selection (normalized image coordinates).

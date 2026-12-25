@@ -4,7 +4,7 @@ members = ["crates/*", "apps/*", "xtask"]
 exclude = ["vendor", "sdk"]
 
 [workspace.package]
-version = "26.50.2"
+version = "26.52.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.95"
@@ -20,6 +20,8 @@ lcc-denoise = { path = "crates/denoise", default-features = false }
 lcc-geom = { path = "crates/geom" }
 lcc-faces = { path = "crates/faces" }
 lcc-sysmem = { path = "crates/sysmem" }
+lcc-zipread = { path = "crates/zipread" }
+lcc-readcap = { path = "crates/readcap" }
 lcc-diag = { path = "crates/diag" }
 lcc-libraw = { path = "crates/libraw" }
 lcc-dnglab = { path = "crates/dnglab" }
@@ -170,6 +172,30 @@ wasm-bindgen = "0.2.129"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
 web-sys = "0.3"
+
+# FilmCraft (https://github.com/storytold/filmcraft, MIT OR Apache-2.0) at the emmertex fork's pin: one revision for every crate that
+# uses it (lcc-video, lcc-video-export, lcc-codecs, the engine and the app's tests); never `filmcraft-codecs`/`-media`/`-export`
+# (they pull symphonia, MPL-2.0). Move the pin here, once; docs/video.md names it.
+filmcraft-aac = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-ac3 = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-apv = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-av1 = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-bitstream = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-color = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-dnx = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-frame = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-h264 = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-h264enc = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-hevc = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-isobmff = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-matroska = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-mpeg2v = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-mpegts = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-mxf = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-opus = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-prores = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-time = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
+filmcraft-vp9 = { git = "https://github.com/emmertex/filmcraft", rev = "4b82c5a1337dfad846a4a50e868c57ae4502f06c" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

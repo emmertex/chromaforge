@@ -113,6 +113,17 @@ pub fn take_escape(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("lc-escape-taken"), frame));
 }
 
+/// The modal window on top as the frame is drawn (egui fixes it at the start of each pass from the last one's: a window
+/// drawn later in the frame takes the layer over only for the next). A window that closes on Esc asks [`esc_for`] with it, so one Esc closes only the top one.
+pub fn top_modal(ctx: &egui::Context) -> Option<egui::LayerId> {
+    ctx.memory(|m| m.top_modal_layer())
+}
+
+/// Whether Esc is this window's: nothing else was on top at the start of the frame, or it was this window.
+pub fn esc_for(own: Option<egui::LayerId>, top_before: Option<egui::LayerId>) -> bool {
+    top_before.is_none_or(|t| own == Some(t))
+}
+
 pub fn escape_taken(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<u64>(egui::Id::new("lc-escape-taken"))) == Some(ctx.cumulative_frame_nr())
 }
@@ -1226,13 +1237,38 @@ pub fn nudged(spec: &ControlSpec, value: f64, steps: f64) -> f64 {
 }
 
 pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>, badge: Option<&str>) -> (Response, Option<bool>) {
+    header_sensing(ui, id, title, open, enabled, badge, Sense::click())
+}
+
+/// [`section_header`] that can also be dragged: an Edit section's header, which moves its panel
+/// (`panels::classic::drag_to_reorder`).
+pub fn section_header_draggable(
+    ui: &mut Ui,
+    id: &str,
+    title: &str,
+    open: bool,
+    enabled: Option<bool>,
+    badge: Option<&str>,
+) -> (Response, Option<bool>) {
+    header_sensing(ui, id, title, open, enabled, badge, Sense::click_and_drag())
+}
+
+fn header_sensing(
+    ui: &mut Ui,
+    id: &str,
+    title: &str,
+    open: bool,
+    enabled: Option<bool>,
+    badge: Option<&str>,
+    sense: Sense,
+) -> (Response, Option<bool>) {
     if crate::theme::compact(ui.ctx()) {
-        return dense_section_header(ui, id, title, open, enabled, badge);
+        return dense_section_header(ui, id, title, open, enabled, badge, sense);
     }
     let title = crate::i18n::tr(title);
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), sense);
 
     begin_slider_group(ui, id);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
@@ -1324,11 +1360,19 @@ pub(crate) fn paint_section_band(p: &egui::Painter, r: Rect, t: &Tokens, hovered
     p.rect_filled(Rect::from_min_max(r.left_top(), pos2(r.right(), r.top() + 1.0)), 0.0, t.divider);
 }
 
-fn dense_section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>, badge: Option<&str>) -> (Response, Option<bool>) {
+fn dense_section_header(
+    ui: &mut Ui,
+    id: &str,
+    title: &str,
+    open: bool,
+    enabled: Option<bool>,
+    badge: Option<&str>,
+    sense: Sense,
+) -> (Response, Option<bool>) {
     let title = crate::i18n::tr(title);
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(vec2(w, crate::theme::COMPACT_SECTION_H), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(vec2(w, crate::theme::COMPACT_SECTION_H), sense);
     begin_slider_group(ui, id);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
     register(ui.ctx(), format!("section:{id}"), r);
@@ -1823,9 +1867,14 @@ pub fn icon_button(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: 
 }
 
 pub fn command_tooltip(ui: &Ui, label: &str, shortcut: Option<&str>) -> String {
+    command_tooltip_for(ui.ctx().os() == egui::os::OperatingSystem::Mac, label, shortcut)
+}
+
+/// [`command_tooltip`] for a caller that has no `Ui`: `label (shortcut)`, the shortcut written for `mac` or not.
+pub fn command_tooltip_for(mac: bool, label: &str, shortcut: Option<&str>) -> String {
     let label = crate::i18n::tr(label);
     match shortcut {
-        Some(sc) => format!("{label} ({})", crate::menubar::shortcut_text(sc, ui.ctx().os() == egui::os::OperatingSystem::Mac)),
+        Some(sc) => format!("{label} ({})", crate::menubar::shortcut_text(sc, mac)),
         None => label.to_string(),
     }
 }

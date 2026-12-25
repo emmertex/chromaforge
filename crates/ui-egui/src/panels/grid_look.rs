@@ -28,8 +28,8 @@ pub fn foot_height(s: &Style, target: f32) -> f32 {
 
 /// The cell's marks for one photo, from `x0` to `x1` in `foot`, in `ink`. Marks shrink with the foot
 /// (`k` is its height over the kit's) and drop out from the least important when the cell is narrow:
-/// first the export mark, then the edit mark, then the stars fold into one star and a number.
-pub(super) fn foot_marks(d: &Draw, foot: Rect, x0: f32, x1: f32, photo: &Photo, flag: Option<Icon>, ink: Color32, k: f32) -> Rect {
+/// first the export mark (Compare's; a grid cell has it as a badge), then the edit mark, then the stars fold into one star and a number.
+pub(super) fn foot_marks(d: &Draw, foot: Rect, x0: f32, x1: f32, photo: &Photo, flag: Option<Icon>, ink: Color32, k: f32, exported: bool) -> Rect {
     let g = &d.s.grid;
     let tick = (g.tick * k).round().max(8.0);
     let step = (g.step * k).round().max(2.0);
@@ -42,7 +42,7 @@ pub(super) fn foot_marks(d: &Draw, foot: Rect, x0: f32, x1: f32, photo: &Photo, 
     if photo.is_edited() {
         right_items.push(1);
     }
-    if photo.exported.is_some() {
+    if exported && photo.exported.is_some() {
         right_items.push(2);
     }
     let left_w = |folded: bool| {
@@ -249,7 +249,7 @@ pub(crate) fn cell_look(app: &mut LccApp, ui: &mut egui::Ui, photo: &Photo, resp
     let ink = if flag == Some(Icon::FlagReject) { on_foot(d.s.rejected, ink) } else { ink };
 
     // the picture
-    let size = thumb_px(pic.width().max(pic.height()), ppp);
+    let size = thumb_px(pic.width().max(pic.height()) * app.thumb_scale, ppp);
     request_thumb(app, id, size, if onscreen { 10 } else { 5 });
     super::grid::show_tiny_first(app, ui.ctx(), photo);
     if onscreen {
@@ -325,7 +325,7 @@ pub(crate) fn cell_look(app: &mut LccApp, ui: &mut egui::Ui, photo: &Photo, resp
     register(ui.ctx(), format!("cellmarks:{}", id.0), marks);
     let shown_marks = show_badges || photo.label.is_some();
     let tick = (g.tick * k).round().max(8.0);
-    let free = if shown_marks { foot_marks(&d, foot, marks.left(), marks.right(), photo, flag, ink, k) } else { marks };
+    let free = if shown_marks { foot_marks(&d, foot, marks.left(), marks.right(), photo, flag, ink, k, false) } else { marks };
     photo_overlays(ui, photo, shown, square, Overlays { copy_tag: !header_done, lift: 6.0 });
     let frame = ui.ctx().cumulative_frame_nr();
     ui.ctx().data_mut(|data| data.insert_temp(slot(id.0), Drawn { frame, shown, copy_on_photo: !header_done, free, tick, ink, head }));

@@ -37,6 +37,7 @@ mod nikon;
 mod nikon_af_points;
 mod nikon_lens_ids;
 mod nikon_notes;
+mod positions;
 mod psd;
 pub mod tags;
 mod xmp;
@@ -56,6 +57,7 @@ pub use iptc::parse_iptc;
 pub use jpeg_xmp_write::{JpegXmpWriteError, merge_jpeg_xmp};
 pub use lcc_geom::{Orientation, Rect};
 pub use nikon_notes::CameraNotes;
+pub use positions::{UnverifiablePosition, stated_positions};
 pub use tags::{TagRow, file_tag_rows, tag_rows};
 pub use xmp::{
     CRS_NS, FILTERS_PREFIX, IGNORED_FACE_TYPE, LC_NS, MAX_FILTER_PART, VIDEO_PREFIX, XmpData, XmpError, XmpPluginFilter, XmpValue, parse_xmp,
@@ -76,6 +78,19 @@ pub struct Gps {
     pub longitude: f64,
     /// Metres above sea level (negative below).
     pub altitude: Option<f64>,
+}
+
+impl Gps {
+    /// Whether the latitude and longitude are a place on the globe (numbers within ±90 and ±180): what is written into a file.
+    pub fn on_globe(&self) -> bool {
+        Self::within_globe(self.latitude, self.longitude)
+    }
+
+    /// [`Self::on_globe`] for a latitude and longitude not yet made into a position (a number that is not one is not
+    /// on the globe). The one range test every reader and writer of a position takes.
+    pub fn within_globe(latitude: f64, longitude: f64) -> bool {
+        latitude.abs() <= 90.0 && longitude.abs() <= 180.0
+    }
 }
 
 /// Exif `Flash` value decoded.
@@ -321,8 +336,9 @@ impl Metadata {
         self.lens_model.clone().or_else(|| self.maker_note_lens.clone()).or_else(|| self.lens_spec.and_then(lens_spec_name))
     }
 
-    /// The place names that make a location ([`Self::has_location`], [`Self::clear_location`]).
-    fn place_names(&self) -> [&Option<String>; 5] {
+    /// The place names that make a location ([`Self::has_location`], [`Self::clear_location`]; a library's fields are
+    /// put into them by `lcc_catalog::Meta::write_location`, which a test holds to this list).
+    pub fn place_names(&self) -> [&Option<String>; 5] {
         [&self.sublocation, &self.city, &self.state, &self.country, &self.country_code]
     }
 
@@ -330,6 +346,13 @@ impl Metadata {
     /// sublocation, city, state, country or country code). What [`Self::clear_location`] removes.
     pub fn has_location(&self) -> bool {
         self.gps.is_some() || self.place_names().into_iter().flatten().any(|value| !value.trim().is_empty())
+    }
+
+    /// The position every writer puts in a file ([`write_exif`], [`write_xmp`] and its sidecars, the OpenEXR header):
+    /// `gps` when it is a place on the globe ([`Gps::on_globe`]), else none, with an altitude that is not a finite
+    /// number left out. One rule for all of them, so a coordinate the readers refuse is written by none.
+    pub fn writable_gps(&self) -> Option<Gps> {
+        self.gps.filter(Gps::on_globe).map(|g| Gps { altitude: g.altitude.filter(|a| a.is_finite()), ..g })
     }
 
     /// Remove the location: GPS coordinates and every place name [`Self::has_location`] looks at.
@@ -605,6 +628,11 @@ fn extract_embedded(e: Embedded, mut m: Metadata, xmp: Option<XmpData>) -> Metad
 /// item, whichever image it describes (a thumbnail's too), and an item that can't be read counts
 /// as a location; for other files, what [`extract`] reads.
 pub fn embeds_location(bytes: &[u8]) -> bool {
+    if fits::is_fits(bytes) {
+        // as `positions::stated_positions` does: a header this code can't read, or a site card that gives no position,
+        // may hide one, so it counts as a location
+        return fits::observing_site(bytes).is_none_or(|site| site.unreadable || !site.positions.is_empty());
+    }
     heif::embeds_location(bytes).unwrap_or_else(|| extract(bytes).has_location())
 }
 
@@ -650,7 +678,14 @@ impl XmpData {
 /// The XMP properties of a GPS position, part of [`LOCATION_XMP_PROPERTIES`]: what a position
 /// cleared in the library ([`Metadata::gps`] alone) means.
 pub const GPS_XMP_PROPERTIES: &[&str] =
-    &["exif:GPSLatitude", "exif:GPSLongitude", "exif:GPSAltitude", "exif:GPSDestLatitude", "exif:GPSDestLongitude", "exif:GPSAreaInformation"];
+    &["exif:GPSLatitude", "exif:GPSLongitude", XMP_GPS_ALTITUDE, XMP_GPS_DEST_LATITUDE, XMP_GPS_DEST_LONGITUDE, "exif:GPSAreaInformation"];
+
+/// The altitude of a position: with the map datum it is no place by itself, so it is the one of
+/// [`GPS_XMP_PROPERTIES`] the private-places check does not take for one.
+pub(crate) const XMP_GPS_ALTITUDE: &str = "exif:GPSAltitude";
+/// The two coordinates of a destination (the place the camera pointed at, a second position in the file).
+pub(crate) const XMP_GPS_DEST_LATITUDE: &str = "exif:GPSDestLatitude";
+pub(crate) const XMP_GPS_DEST_LONGITUDE: &str = "exif:GPSDestLongitude";
 
 /// Whether the flattened XMP property `key` is part of a GPS position ([`GPS_XMP_PROPERTIES`]).
 pub fn is_gps_property(key: &str) -> bool {
@@ -863,6 +898,46 @@ mod tests {
         assert!(!is_location_property("photoshop:CityX") && !is_location_property("dc:title"));
         assert!(GPS_XMP_PROPERTIES.iter().all(|k| LOCATION_XMP_PROPERTIES.contains(k) && is_gps_property(k)), "a position is a location");
         assert!(!is_gps_property("photoshop:City"));
+    }
+
+    /// B08: a position that is not a place on the globe is written by none of the writers (Exif, XMP and its sidecars,
+    /// the OpenEXR header), and one that is, by all of them: they take the one rule, [`Metadata::writable_gps`].
+    #[test]
+    fn the_writers_agree_on_which_positions_are_written() {
+        let wrote = |m: &Metadata| {
+            let exif = lcc_tiff::Tiff::parse(&write_exif(m).unwrap()).unwrap().gps().is_some();
+            let xmp = parse_xmp(&write_xmp(m, None)).unwrap().states(is_gps_property);
+            let anonymous = parse_xmp(&write_xmp_anonymous(m, &[], &[])).unwrap().states(is_gps_property);
+            (exif, xmp, anonymous, exr_carries(m).gps.is_some())
+        };
+        let with = |latitude: f64, longitude: f64| Metadata { gps: Some(Gps { latitude, longitude, altitude: Some(12.0) }), ..Default::default() };
+        for (latitude, longitude) in [(90.0, 180.0), (-90.0, -180.0), (0.0, 0.0), (89.999, 179.999)] {
+            assert_eq!(wrote(&with(latitude, longitude)), (true, true, true, true), "{latitude}, {longitude} is a place");
+        }
+        for (latitude, longitude) in [
+            (90.001, 0.0),
+            (-90.001, 0.0),
+            (0.0, 180.001),
+            (0.0, -180.001),
+            (f64::NAN, 0.0),
+            (0.0, f64::NAN),
+            (f64::INFINITY, 0.0),
+            (0.0, f64::NEG_INFINITY),
+            (1.0e300, 1.0e300),
+        ] {
+            assert_eq!(wrote(&with(latitude, longitude)), (false, false, false, false), "{latitude}, {longitude} is none");
+        }
+        // an altitude that is no number is left out of a position that is written, by all of them
+        let high = Metadata { gps: Some(Gps { latitude: 1.0, longitude: 2.0, altitude: Some(f64::INFINITY) }), ..Default::default() };
+        assert_eq!(high.writable_gps(), Some(Gps { latitude: 1.0, longitude: 2.0, altitude: None }));
+        assert_eq!(wrote(&high), (true, true, true, true));
+        assert!(!parse_xmp(&write_xmp(&high, None)).unwrap().states(|k| k == XMP_GPS_ALTITUDE));
+        assert_eq!(exr_carries(&high).gps.and_then(|g| g.altitude), None);
+        assert_eq!(read_exif(&write_exif(&high).unwrap()).gps.and_then(|g| g.altitude), None);
+        // the range test every reader takes is the same one: the edge of the globe is in it, the next number out is not
+        assert!(Gps::within_globe(90.0, 180.0) && Gps::within_globe(-90.0, -180.0));
+        assert!(!Gps::within_globe(90.0 + f64::EPSILON * 100.0, 0.0) && !Gps::within_globe(0.0, 180.0 + f64::EPSILON * 400.0));
+        assert!(!Gps::within_globe(f64::NAN, 0.0) && !Gps::within_globe(0.0, f64::NAN));
     }
 
     #[test]

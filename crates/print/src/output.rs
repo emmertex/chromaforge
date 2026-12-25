@@ -30,10 +30,14 @@ pub struct PdfOptions {
     /// The ICC profile the photos are encoded in (the printer profile after
     /// [`crate::color::ColorJob`]); `None` = sRGB (untagged DeviceRGB).
     pub photo_profile: Option<Arc<Vec<u8>>>,
+    /// The `{Page}` and `{Pages}` of each page, in page order, where they are not simply the page's place in the
+    /// document (a book's covers are page 0 and only its interior pages count). Empty, or a page past its end:
+    /// every page counts, from 1.
+    pub page_counts: Vec<(usize, usize)>,
 }
 
 /// Called before each page (0-based) with the page count; return `false` to cancel.
-pub type Progress<'a> = &'a mut dyn FnMut(usize, usize) -> bool;
+pub use lcc_layout::render::Progress;
 
 /// A finished output and anything that went wrong on the way (missing photos are drawn as grey
 /// slots and reported here).
@@ -131,7 +135,8 @@ pub fn to_pdf(
         if page.background != lcc_layout::WHITE {
             out.fill(Path::rect(bg), paint(page.background));
         }
-        let infos = lcc_layout::tokens::page_infos(layout, &|id| photos.info(id), pi + 1, n);
+        let (num, total) = opt.page_counts.get(pi).copied().unwrap_or((pi + 1, n));
+        let infos = lcc_layout::tokens::page_infos(layout, &|id| photos.info(id), num, total);
         for (ci, cell) in layout.cells.iter().enumerate() {
             let r = prect(&cell.rect, margin, margin);
             match &cell.kind {
@@ -208,7 +213,7 @@ pub fn to_pdf(
                     }
                 }
                 CellKind::Text(t) => {
-                    let s = lcc_layout::tokens::text_of(t, &infos, pi + 1, n);
+                    let s = lcc_layout::tokens::text_of(t, &infos, num, total);
                     if s.is_empty() || cell.rect.w <= 0.0 || cell.rect.h <= 0.0 {
                         continue;
                     }

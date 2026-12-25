@@ -1,0 +1,2 @@
+### A raw's sidecar is never replaced by an export
+- An Overwrite export named like a file that is already in the folder (`IMG_1.jpg`) no longer replaces the sidecar (`IMG_1.xmp`) of another file of that name (the camera's `IMG_1.NEF`); it takes the next number, as when the exported file's name is free. Renaming photos and exporting now decide whose a sidecar is the same way, for names that differ in letter case or in how an accent is stored.

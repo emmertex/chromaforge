@@ -707,6 +707,26 @@ impl Catalog {
         }
     }
 
+    /// The full path of the one keyword (a level above another counts) whose own name is `name`,
+    /// whatever its case; `None` when several or none are, or `name` is a path.
+    pub fn keyword_named(&self, name: &str) -> Option<String> {
+        let name = clean(&typed_path(name)).to_lowercase();
+        if name.is_empty() || name.contains(SEP) {
+            return None;
+        }
+        let ix = self.keyword_index();
+        let mut named = ix.entries.iter().chain(&ix.levels).filter(|e| e.leaf() == name);
+        let first = named.next()?;
+        // (two spellings of one keyword are one keyword)
+        named.all(|e| e.lower == first.lower).then(|| self.keyword_path(&first.path).unwrap_or_else(|| first.path.clone()))
+    }
+
+    /// What Return in the Add keyword box gives for `typed`: the one keyword of that name
+    /// ([`Self::keyword_named`]), else [`Self::typed_keyword`].
+    pub fn keyword_on_return(&self, typed: &str) -> String {
+        self.keyword_named(typed).unwrap_or_else(|| self.typed_keyword(typed))
+    }
+
     /// `path` with each level the library has spelled as the library spells it (`TRAVEL|Rome` next
     /// to `travel|italy` is `travel|Rome`).
     fn spelled(&self, path: &str) -> String {
@@ -853,29 +873,19 @@ impl Catalog {
     }
 
     /// Keyword suggestions for a photo that has `current` keywords: with a typed `prefix`, the
-    /// library's keywords containing it (those starting with it first); otherwise keywords that
+    /// library's keywords containing it, and the levels above keywords whose own name contains it
+    /// (an exact name first, then names starting with it, a keyword before those inside it);
+    /// otherwise keywords that
     /// appear together with `current` on other photos, then the most used ones. Most frequent
     /// first, at most `n`, never one of `current`.
     pub fn keyword_suggestions(&self, current: &[String], prefix: &str, n: usize) -> Vec<String> {
         let ix = self.keyword_index();
         let current: std::collections::HashSet<String> = current.iter().map(|c| c.to_lowercase()).collect();
         let q = prefix.trim().to_lowercase();
-        let mut scored: Vec<(i64, &KeywordEntry)> = if !q.is_empty() {
-            ix.entries
-                .iter()
-                .filter(|e| !current.contains(&e.lower))
-                .filter_map(|e| {
-                    let rank = if e.lower.starts_with(&q) || e.leaf().starts_with(&q) {
-                        2
-                    } else if e.lower.contains(&q) {
-                        1
-                    } else {
-                        return None;
-                    };
-                    Some((rank * 1_000_000 + e.count as i64, e))
-                })
-                .collect()
-        } else {
+        if !q.is_empty() {
+            return ix.matching(&q, &current).into_iter().take(n).map(|e| e.path.clone()).collect();
+        }
+        let mut scored: Vec<(i64, &KeywordEntry)> = {
             // how many of the photos with one of `current` have each other keyword
             let mut co = vec![0i64; ix.entries.len()];
             let mut seen = std::collections::HashSet::new();
@@ -898,6 +908,255 @@ impl Catalog {
         // (stable: of two spellings with the same score, the first listed)
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.lower.cmp(&b.1.lower)));
         scored.into_iter().take(n).map(|(_, e)| e.path.clone()).collect()
+    }
+}
+
+/// A keyword of the library as [`KeywordIndex`] keeps it.
+#[derive(Debug)]
+pub(crate) struct KeywordEntry {
+    /// As written.
+    path: String,
+    lower: String,
+    /// How many library photos have it (as written).
+    count: usize,
+}
+
+impl KeywordEntry {
+    /// Its own name, lower-case (the last level).
+    fn leaf(&self) -> &str {
+        self.lower.rsplit(SEP).next().unwrap_or(&self.lower)
+    }
+}
+
+/// The library's keywords, worked out once for what the Keywording panel asks on every selection
+/// change and keystroke (with a keyword list of thousands, scanning it each time lagged the UI).
+/// Built on first use; any op that can change keywords drops it (see [`crate::index`]).
+#[derive(Debug, Default)]
+pub(crate) struct KeywordIndex {
+    /// The keywords library photos have (each spelling once), then the listed ones no photo has.
+    entries: Vec<KeywordEntry>,
+    /// For each library photo, its keywords (indexes into `entries`).
+    photo_keywords: Vec<Vec<usize>>,
+    /// Lower-case keyword → the library photos having it (indexes into `photo_keywords`).
+    photos_with: HashMap<String, Vec<usize>>,
+    /// Lower-case keyword or level path above one → the first keyword (listed ones first, then
+    /// the photos') that is it or is below it, as written.
+    containing: HashMap<String, String>,
+    /// The levels above keywords that are no keyword of their own (not listed, on no photo):
+    /// offered when something typed names them.
+    levels: Vec<KeywordEntry>,
+    /// Lower-case keyword or level → how often photos have it or a keyword below it.
+    under: HashMap<String, usize>,
+    pub(crate) default_parent: Option<String>,
+}
+
+impl KeywordIndex {
+    pub(crate) fn build(cat: &Catalog) -> KeywordIndex {
+        let mut ix = KeywordIndex::default();
+        let mut by_path: BTreeMap<&str, usize> = BTreeMap::new();
+        let library: Vec<&Vec<String>> = cat.photos().filter(|p| p.in_library()).map(|p| &p.meta.keywords).collect();
+        for kws in &library {
+            for k in kws.iter() {
+                *by_path.entry(k.as_str()).or_default() += 1;
+            }
+        }
+        let mut id_of: HashMap<&str, usize> = HashMap::new();
+        for (i, (k, count)) in by_path.into_iter().enumerate() {
+            id_of.insert(k, i);
+            ix.entries.push(KeywordEntry { path: k.to_string(), lower: k.to_lowercase(), count });
+        }
+        let used: std::collections::HashSet<String> = ix.entries.iter().map(|e| e.lower.clone()).collect();
+        for l in cat.keyword_list.values() {
+            let lower = l.path.to_lowercase();
+            if !used.contains(&lower) {
+                ix.entries.push(KeywordEntry { path: l.path.clone(), lower, count: 0 });
+            }
+        }
+        let mut with: Vec<Vec<usize>> = vec![Vec::new(); ix.entries.len()];
+        for (p, kws) in library.iter().enumerate() {
+            let ids: Vec<usize> = kws.iter().filter_map(|k| id_of.get(k.as_str()).copied()).collect();
+            for &e in &ids {
+                if let Some(list) = with.get_mut(e)
+                    && list.last() != Some(&p)
+                {
+                    list.push(p);
+                }
+            }
+            ix.photo_keywords.push(ids);
+        }
+        for (e, photos) in ix.entries.iter().zip(with) {
+            if !photos.is_empty() {
+                let list = ix.photos_with.entry(e.lower.clone()).or_default();
+                list.extend(photos);
+                // (two spellings of one keyword on one photo: the photo once)
+                list.sort_unstable();
+                list.dedup();
+            }
+        }
+        // (what `is_under` matches: the keyword itself, and each level path above it, down to the
+        // levels the tree keeps; each spelling once, the first found winning. Every level of a keyword
+        // thousands deep was a copy of most of it each: gigabytes for one keyword.)
+        let listed = cat.keyword_list.values().map(|l| &l.path);
+        let mut done = std::collections::HashSet::new();
+        for x in listed.chain(library.iter().flat_map(|kws| kws.iter())).filter(|x| done.insert(x.as_str())) {
+            let lower = x.to_lowercase();
+            let ends = lower.match_indices(SEP).map(|(i, _)| i).take(MAX_TREE_LEVELS).chain(std::iter::once(lower.len()));
+            for end in ends {
+                if let Some(above) = lower.get(..end) {
+                    ix.containing.entry(above.to_string()).or_insert_with(|| x.clone());
+                }
+            }
+        }
+        let entries: std::collections::HashSet<&str> = ix.entries.iter().map(|e| e.lower.as_str()).collect();
+        for (lower, x) in ix.containing.iter().filter(|(lower, _)| !entries.contains(lower.as_str())) {
+            let parts = lower.split(SEP).count();
+            let path = x.split(SEP).map(str::trim).filter(|s| !s.is_empty()).take(parts).collect::<Vec<_>>().join("|");
+            ix.levels.push(KeywordEntry { path, lower: lower.clone(), count: 0 });
+        }
+        for e in ix.entries.iter().filter(|e| e.count > 0) {
+            let ends = e.lower.match_indices(SEP).map(|(i, _)| i).take(MAX_TREE_LEVELS).chain(std::iter::once(e.lower.len()));
+            for above in ends.filter_map(|end| e.lower.get(..end)) {
+                *ix.under.entry(above.to_string()).or_default() += e.count;
+            }
+        }
+        ix.default_parent = cat.keyword_list.values().find(|l| l.info.new_keywords_inside).map(|l| l.path.clone());
+        ix
+    }
+
+    /// The keywords matching the lower-case `q`, but none of `current`, best first: the one named
+    /// `q`, names starting with it, names (or paths) containing it, then keywords that match only
+    /// through a level above them. A keyword whose own name matches comes before those inside it.
+    fn matching(&self, q: &str, current: &std::collections::HashSet<String>) -> Vec<&KeywordEntry> {
+        // the match reaches into the keyword's own name (also for a typed path, `places|lis`)
+        let own = |e: &KeywordEntry| e.lower.rfind(q).is_some_and(|at| at + q.len() > e.lower.len() - e.leaf().len());
+        let rank = |e: &KeywordEntry| {
+            if e.leaf() == q {
+                4
+            } else if e.leaf().starts_with(q) {
+                3
+            } else if e.lower.starts_with(q) || own(e) {
+                2
+            } else {
+                1
+            }
+        };
+        let listed = self.entries.iter().filter(|e| e.lower.contains(q));
+        let above = self.levels.iter().filter(|e| e.lower.contains(q) && own(e));
+        let mut found: Vec<(u8, &KeywordEntry)> = listed.chain(above).filter(|e| !current.contains(&e.lower)).map(|e| (rank(e), e)).collect();
+        // the best rank inside each level, so a matching level is never listed after what it holds
+        // (short of an exact name, which stays first)
+        let mut inside: HashMap<&str, u8> = HashMap::new();
+        for (r, e) in &found {
+            for above in e.lower.match_indices(SEP).take(MAX_TREE_LEVELS).filter_map(|(i, _)| e.lower.get(..i)) {
+                let best = inside.entry(above).or_default();
+                *best = (*best).max((*r).min(3));
+            }
+        }
+        for (r, e) in &mut found {
+            if own(e) {
+                *r = (*r).max(inside.get(e.lower.as_str()).copied().unwrap_or(0));
+            }
+        }
+        // a level matching by its own name weighs what is inside it too (so it is not listed after that);
+        // the others keep their own count
+        let weight = |e: &KeywordEntry| if own(e) { self.under.get(&e.lower).copied().unwrap_or(0) } else { e.count };
+        // (stable: of two spellings with the same score, the first listed)
+        found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| weight(b.1).cmp(&weight(a.1))).then_with(|| a.1.lower.cmp(&b.1.lower)));
+        found.into_iter().map(|(_, e)| e).collect()
+    }
+
+    /// The keyword tree, from the index: each distinct keyword's levels worked out once, then the
+    /// photos counted through their keyword ids (each photo once per level). The keyword list goes
+    /// first and then the photos in order, so a level's name and path are as first written.
+    pub(crate) fn tree(&self, cat: &Catalog) -> Vec<KeywordNode> {
+        // every keyword level (`travel`, `travel|italy`…), one per lower-case path; `seen` is the
+        // last photo counted (photo numbers start at 1), `sort` the name's list order key (`names::sort_key`)
+        struct Level {
+            name: String,
+            sort: String,
+            path: String,
+            count: usize,
+            seen: usize,
+        }
+        #[derive(Default)]
+        struct Tree {
+            levels: Vec<Level>,
+            by_lower: HashMap<String, usize>,
+            kids: Vec<Vec<usize>>,
+            roots: Vec<usize>,
+        }
+        let mut t = Tree::default();
+        // a keyword's levels (its own and those above it), added to the tree when new
+        fn chain_of(t: &mut Tree, k: &str) -> Vec<usize> {
+            let Tree { levels, by_lower, kids, roots } = t;
+            let mut chain: Vec<usize> = Vec::new();
+            let mut path = String::new();
+            let mut lower = String::new();
+            for part in self::levels(k) {
+                if !path.is_empty() {
+                    path.push(SEP);
+                    lower.push(SEP);
+                }
+                path.push_str(part);
+                lower.push_str(&part.to_lowercase());
+                let i = match by_lower.get(&lower) {
+                    Some(&i) => i,
+                    None => {
+                        let i = levels.len();
+                        match chain.last().and_then(|&p| kids.get_mut(p)) {
+                            Some(k) => k.push(i),
+                            None => roots.push(i),
+                        }
+                        levels.push(Level { name: part.to_string(), sort: crate::names::sort_key(part), path: path.clone(), count: 0, seen: 0 });
+                        kids.push(Vec::new());
+                        by_lower.insert(lower.clone(), i);
+                        i
+                    }
+                };
+                chain.push(i);
+            }
+            chain
+        }
+        // the keyword list first (no photos counted): a listed keyword is there without photos
+        for l in cat.listed_keywords() {
+            chain_of(&mut t, &l.path);
+        }
+        // each keyword entry's levels, worked out the first time a photo has it
+        let mut chains: Vec<Option<Vec<usize>>> = vec![None; self.entries.len()];
+        for (photo, ids) in self.photo_keywords.iter().enumerate() {
+            for &e in ids {
+                let Some(slot) = chains.get_mut(e) else { continue };
+                if slot.is_none() {
+                    let path = self.entries.get(e).map(|x| x.path.as_str()).unwrap_or_default();
+                    *slot = Some(chain_of(&mut t, path));
+                }
+                for &i in slot.iter().flatten() {
+                    let Some(l) = t.levels.get_mut(i) else { continue };
+                    if l.seen != photo + 1 {
+                        l.seen = photo + 1;
+                        l.count += 1;
+                    }
+                }
+            }
+        }
+        // (recursion as deep as MAX_TREE_LEVELS)
+        fn build(mut list: Vec<usize>, levels: &[Level], kids: &mut [Vec<usize>]) -> Vec<KeywordNode> {
+            list.sort_by(|&a, &b| levels.get(a).map(|l| (&l.sort, &l.name)).cmp(&levels.get(b).map(|l| (&l.sort, &l.name))));
+            list.into_iter()
+                .filter_map(|i| {
+                    let lv = levels.get(i)?;
+                    let below = kids.get_mut(i).map(std::mem::take).unwrap_or_default();
+                    let children = build(below, levels, kids);
+                    Some(KeywordNode { name: lv.name.clone(), path: lv.path.clone(), count: lv.count, children })
+                })
+                .collect()
+        }
+        build(t.roots, &t.levels, &mut t.kids)
+    }
+
+    /// The first keyword that is `lower` or is below it, as written.
+    pub(crate) fn containing(&self, lower: &str) -> Option<&str> {
+        self.containing.get(lower).map(String::as_str)
     }
 }
 
@@ -2060,6 +2319,32 @@ mod tests {
         assert_eq!(c.to_snapshot(), before);
     }
 
+    /// A level above keywords is offered by its own name, ahead of what it holds, and one name
+    /// that only one keyword has is that keyword.
+    #[test]
+    fn a_level_above_keywords_is_offered_and_found_by_its_name() {
+        let (c, _) = lib(&[&["Plants|Apocynaceae|Hoya"], &["Plants|Apocynaceae|Apocynum"], &["Plants|Apocynaceae|Apocynum"]]);
+        let offered =
+            |c: &Catalog, current: &[&str], typed: &str| c.keyword_suggestions(&current.iter().map(|s| s.to_string()).collect::<Vec<_>>(), typed, 8);
+        let all = ["Plants|Apocynaceae", "Plants|Apocynaceae|Apocynum", "Plants|Apocynaceae|Hoya"];
+        assert_eq!(offered(&c, &[], "Apoc"), all);
+        assert_eq!(offered(&c, &[], "CYN"), all, "a part of the name, whatever its case");
+        assert_eq!(offered(&c, &["plants|apocynaceae"], "apoc"), all[1..], "not what the photo has");
+        assert_eq!(offered(&c, &[], "plants|apo"), all, "a path typed in part");
+        assert_eq!(offered(&c, &[], "hoya"), ["Plants|Apocynaceae|Hoya"]);
+        assert!(!offered(&c, &[], "").contains(&"Plants|Apocynaceae".to_string()), "only when something is typed");
+
+        assert_eq!(c.keyword_named(" APOCYNACEAE ").as_deref(), Some("Plants|Apocynaceae"));
+        assert_eq!(c.keyword_on_return("hoya"), "Plants|Apocynaceae|Hoya");
+        assert_eq!(c.keyword_named("Apocyn"), None);
+        assert_eq!(c.keyword_named("Plants|Apocynaceae"), None, "a path goes as typed");
+        let (two, _) = lib(&[&["Plants|Iris"], &["Eyes|Iris"]]);
+        assert_eq!(two.keyword_named("iris"), None);
+        assert_eq!(two.keyword_on_return("iris"), "iris");
+        // the keyword tree and what Purge takes off are the same as ever
+        assert_eq!(c.keyword_list.len(), 0);
+    }
+
     #[test]
     fn suggestions_rank_co_occurrence_and_prefixes() {
         let (c, _) = lib(&[&["dog", "park"], &["dog", "park", "ball"], &["dog", "beach"], &["cat"], &["cat"], &["cat"], &["parade"], &["eagle"]]);
@@ -2082,195 +2367,5 @@ mod tests {
         let flat = ["Rome".to_string(), "Seaside".to_string()];
         let hierarchical = ["travel|ITALY|rome".to_string()];
         assert_eq!(from_file(&flat, &hierarchical), ["travel|ITALY|rome", "Seaside"]);
-    }
-}
-
-/// A keyword of the library as [`KeywordIndex`] keeps it.
-#[derive(Debug)]
-pub(crate) struct KeywordEntry {
-    /// As written.
-    path: String,
-    lower: String,
-    /// How many library photos have it (as written).
-    count: usize,
-}
-
-impl KeywordEntry {
-    /// Its own name, lower-case (the last level).
-    fn leaf(&self) -> &str {
-        self.lower.rsplit(SEP).next().unwrap_or(&self.lower)
-    }
-}
-
-/// The library's keywords, worked out once for what the Keywording panel asks on every selection
-/// change and keystroke (with a keyword list of thousands, scanning it each time lagged the UI).
-/// Built on first use; any op that can change keywords drops it (see [`crate::index`]).
-#[derive(Debug, Default)]
-pub(crate) struct KeywordIndex {
-    /// The keywords library photos have (each spelling once), then the listed ones no photo has.
-    entries: Vec<KeywordEntry>,
-    /// For each library photo, its keywords (indexes into `entries`).
-    photo_keywords: Vec<Vec<usize>>,
-    /// Lower-case keyword → the library photos having it (indexes into `photo_keywords`).
-    photos_with: HashMap<String, Vec<usize>>,
-    /// Lower-case keyword or level path above one → the first keyword (listed ones first, then
-    /// the photos') that is it or is below it, as written.
-    containing: HashMap<String, String>,
-    pub(crate) default_parent: Option<String>,
-}
-
-impl KeywordIndex {
-    pub(crate) fn build(cat: &Catalog) -> KeywordIndex {
-        let mut ix = KeywordIndex::default();
-        let mut by_path: BTreeMap<&str, usize> = BTreeMap::new();
-        let library: Vec<&Vec<String>> = cat.photos().filter(|p| p.in_library()).map(|p| &p.meta.keywords).collect();
-        for kws in &library {
-            for k in kws.iter() {
-                *by_path.entry(k.as_str()).or_default() += 1;
-            }
-        }
-        let mut id_of: HashMap<&str, usize> = HashMap::new();
-        for (i, (k, count)) in by_path.into_iter().enumerate() {
-            id_of.insert(k, i);
-            ix.entries.push(KeywordEntry { path: k.to_string(), lower: k.to_lowercase(), count });
-        }
-        let used: std::collections::HashSet<String> = ix.entries.iter().map(|e| e.lower.clone()).collect();
-        for l in cat.keyword_list.values() {
-            let lower = l.path.to_lowercase();
-            if !used.contains(&lower) {
-                ix.entries.push(KeywordEntry { path: l.path.clone(), lower, count: 0 });
-            }
-        }
-        let mut with: Vec<Vec<usize>> = vec![Vec::new(); ix.entries.len()];
-        for (p, kws) in library.iter().enumerate() {
-            let ids: Vec<usize> = kws.iter().filter_map(|k| id_of.get(k.as_str()).copied()).collect();
-            for &e in &ids {
-                if let Some(list) = with.get_mut(e)
-                    && list.last() != Some(&p)
-                {
-                    list.push(p);
-                }
-            }
-            ix.photo_keywords.push(ids);
-        }
-        for (e, photos) in ix.entries.iter().zip(with) {
-            if !photos.is_empty() {
-                let list = ix.photos_with.entry(e.lower.clone()).or_default();
-                list.extend(photos);
-                // (two spellings of one keyword on one photo: the photo once)
-                list.sort_unstable();
-                list.dedup();
-            }
-        }
-        // (what `is_under` matches: the keyword itself, and each level path above it, down to the
-        // levels the tree keeps; each spelling once, the first found winning. Every level of a keyword
-        // thousands deep was a copy of most of it each: gigabytes for one keyword.)
-        let listed = cat.keyword_list.values().map(|l| &l.path);
-        let mut done = std::collections::HashSet::new();
-        for x in listed.chain(library.iter().flat_map(|kws| kws.iter())).filter(|x| done.insert(x.as_str())) {
-            let lower = x.to_lowercase();
-            let ends = lower.match_indices(SEP).map(|(i, _)| i).take(MAX_TREE_LEVELS).chain(std::iter::once(lower.len()));
-            for end in ends {
-                if let Some(above) = lower.get(..end) {
-                    ix.containing.entry(above.to_string()).or_insert_with(|| x.clone());
-                }
-            }
-        }
-        ix.default_parent = cat.keyword_list.values().find(|l| l.info.new_keywords_inside).map(|l| l.path.clone());
-        ix
-    }
-
-    /// The keyword tree, from the index: each distinct keyword's levels worked out once, then the
-    /// photos counted through their keyword ids (each photo once per level). The keyword list goes
-    /// first and then the photos in order, so a level's name and path are as first written.
-    pub(crate) fn tree(&self, cat: &Catalog) -> Vec<KeywordNode> {
-        // every keyword level (`travel`, `travel|italy`…), one per lower-case path; `seen` is the
-        // last photo counted (photo numbers start at 1), `sort` the name's list order key (`names::sort_key`)
-        struct Level {
-            name: String,
-            sort: String,
-            path: String,
-            count: usize,
-            seen: usize,
-        }
-        #[derive(Default)]
-        struct Tree {
-            levels: Vec<Level>,
-            by_lower: HashMap<String, usize>,
-            kids: Vec<Vec<usize>>,
-            roots: Vec<usize>,
-        }
-        let mut t = Tree::default();
-        // a keyword's levels (its own and those above it), added to the tree when new
-        fn chain_of(t: &mut Tree, k: &str) -> Vec<usize> {
-            let Tree { levels, by_lower, kids, roots } = t;
-            let mut chain: Vec<usize> = Vec::new();
-            let mut path = String::new();
-            let mut lower = String::new();
-            for part in self::levels(k) {
-                if !path.is_empty() {
-                    path.push(SEP);
-                    lower.push(SEP);
-                }
-                path.push_str(part);
-                lower.push_str(&part.to_lowercase());
-                let i = match by_lower.get(&lower) {
-                    Some(&i) => i,
-                    None => {
-                        let i = levels.len();
-                        match chain.last().and_then(|&p| kids.get_mut(p)) {
-                            Some(k) => k.push(i),
-                            None => roots.push(i),
-                        }
-                        levels.push(Level { name: part.to_string(), sort: crate::names::sort_key(part), path: path.clone(), count: 0, seen: 0 });
-                        kids.push(Vec::new());
-                        by_lower.insert(lower.clone(), i);
-                        i
-                    }
-                };
-                chain.push(i);
-            }
-            chain
-        }
-        // the keyword list first (no photos counted): a listed keyword is there without photos
-        for l in cat.listed_keywords() {
-            chain_of(&mut t, &l.path);
-        }
-        // each keyword entry's levels, worked out the first time a photo has it
-        let mut chains: Vec<Option<Vec<usize>>> = vec![None; self.entries.len()];
-        for (photo, ids) in self.photo_keywords.iter().enumerate() {
-            for &e in ids {
-                let Some(slot) = chains.get_mut(e) else { continue };
-                if slot.is_none() {
-                    let path = self.entries.get(e).map(|x| x.path.as_str()).unwrap_or_default();
-                    *slot = Some(chain_of(&mut t, path));
-                }
-                for &i in slot.iter().flatten() {
-                    let Some(l) = t.levels.get_mut(i) else { continue };
-                    if l.seen != photo + 1 {
-                        l.seen = photo + 1;
-                        l.count += 1;
-                    }
-                }
-            }
-        }
-        // (recursion as deep as MAX_TREE_LEVELS)
-        fn build(mut list: Vec<usize>, levels: &[Level], kids: &mut [Vec<usize>]) -> Vec<KeywordNode> {
-            list.sort_by(|&a, &b| levels.get(a).map(|l| (&l.sort, &l.name)).cmp(&levels.get(b).map(|l| (&l.sort, &l.name))));
-            list.into_iter()
-                .filter_map(|i| {
-                    let lv = levels.get(i)?;
-                    let below = kids.get_mut(i).map(std::mem::take).unwrap_or_default();
-                    let children = build(below, levels, kids);
-                    Some(KeywordNode { name: lv.name.clone(), path: lv.path.clone(), count: lv.count, children })
-                })
-                .collect()
-        }
-        build(t.roots, &t.levels, &mut t.kids)
-    }
-
-    /// The first keyword that is `lower` or is below it, as written.
-    pub(crate) fn containing(&self, lower: &str) -> Option<&str> {
-        self.containing.get(lower).map(String::as_str)
     }
 }

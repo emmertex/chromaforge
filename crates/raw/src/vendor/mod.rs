@@ -27,7 +27,7 @@ mod nef_lens;
 pub use nef_lens::corrects_in_camera;
 pub mod nefc;
 mod nefhe;
-mod nefx;
+pub(crate) mod nefx;
 pub mod orf;
 pub mod pef;
 pub mod raf;
@@ -36,7 +36,7 @@ mod raf_superccd;
 mod rafc;
 pub mod rw2;
 mod sr2;
-mod srf;
+pub(crate) mod srf;
 pub mod srw;
 mod srwc;
 

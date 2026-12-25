@@ -121,6 +121,54 @@ fn masks_and_parts_past_the_limits_are_refused_not_cut() {
     assert_eq!(state(&s), before);
 }
 
+/// Review b64b #143: `mask.duplicate`, a brush stroke that would make a new mask and `mask.component` duplicate went past the limits (the
+/// catalog then cut the LAST mask, or the new one the selection pointed at, without a word). They are refused like `mask.add`, and the
+/// last copy below the limit still works.
+#[test]
+fn duplicating_and_painting_past_the_mask_limits_is_refused_not_cut() {
+    let mut s = Session::with_demo();
+    for _ in 0..lcc_develop::MAX_MASKS - 1 {
+        s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    }
+    let stroke = json!({"points": [[0.1, 0.1], [0.2, 0.2]]});
+    // one below the limit: the copy is made, and now the photo holds the most it may
+    s.execute("mask.duplicate", &json!({})).unwrap();
+    assert_eq!(s.develop_of(s.active().unwrap()).unwrap().masks.len(), lcc_develop::MAX_MASKS);
+    let before = state(&s);
+    let last = s.develop_of(s.active().unwrap()).unwrap().masks.last().map(|m| m.id);
+    for params in [json!({}), json!({"invert": true}), json!({"id": 1})] {
+        let e = s.execute("mask.duplicate", &params).unwrap_err().to_string();
+        assert!(e.contains("at most"), "{params}: {e}");
+        assert_eq!(state(&s), before, "{params} changed the session");
+    }
+    // a stroke with no mask to go into would start a new one: refused, the next-mask settings untouched
+    s.active_mask = None;
+    let before = state(&s);
+    let e = s.execute("mask.brushStroke", &stroke).unwrap_err().to_string();
+    assert!(e.contains("at most"), "{e}");
+    assert_eq!(state(&s), before);
+    assert_eq!(s.develop_of(s.active().unwrap()).unwrap().masks.last().map(|m| m.id), last, "no mask was cut");
+    // a stroke into an existing mask is still fine at the limit
+    s.execute("mask.brushStroke", &json!({"id": 1, "points": [[0.1, 0.1], [0.2, 0.2]]})).unwrap();
+
+    // parts: one below the limit duplicates, at it the duplicate (and a stroke that would add a Brush part) is refused
+    s.execute("mask.deleteAll", &json!({})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    for _ in 1..lcc_develop::MAX_MASK_COMPONENTS - 1 {
+        s.execute("mask.addComponent", &json!({"op": "add", "kind": "radial"})).unwrap();
+    }
+    s.execute("mask.component", &json!({"component": 0, "action": "duplicate"})).unwrap();
+    let before = state(&s);
+    for k in [0, 1, lcc_develop::MAX_MASK_COMPONENTS - 1] {
+        let e = s.execute("mask.component", &json!({"component": k, "action": "duplicate"})).unwrap_err().to_string();
+        assert!(e.contains("at most"), "{k}: {e}");
+        assert_eq!(state(&s), before, "duplicating part {k} changed the session");
+    }
+    let e = s.execute("mask.brushStroke", &stroke).unwrap_err().to_string();
+    assert!(e.contains("at most"), "{e}");
+    assert_eq!(state(&s), before);
+}
+
 /// Audit ENG-12: a malformed `id` to mask.adjust is refused, not taken for "no mask named" (which would have set the
 /// next mask's settings instead).
 #[test]

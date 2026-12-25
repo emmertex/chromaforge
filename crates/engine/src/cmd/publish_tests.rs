@@ -35,10 +35,13 @@ fn library(tag: &str) -> (lcc_testkit::TempDir, Session) {
     let mut s = Session::new().with_fs();
     s.open_library(root.join("lib"), false).unwrap();
     let bin = root.join("trash");
-    s.trash = Some(std::sync::Arc::new(move |p: &Path| {
+    s.trash = Some(std::sync::Arc::new(move |paths: &[std::path::PathBuf]| {
         std::fs::create_dir_all(&bin).map_err(|e| e.to_string())?;
-        let name = p.file_name().ok_or("no file name")?;
-        std::fs::rename(p, bin.join(name)).map_err(|e| e.to_string())
+        for p in paths {
+            let name = p.file_name().ok_or("no file name")?;
+            std::fs::rename(p, bin.join(name)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
     }));
     (root, s)
 }
@@ -977,6 +980,128 @@ fn begin_failures_fail_every_photo_and_finish_failures_warn() {
     assert_eq!(s.execute("publish.status", &json!({"collection": r["collection"]})).unwrap()["pending"], 0, "the photos stay published");
 }
 
+/// What a sent photo's render left out without failing (here Lens Blur with no depth model) is in the run's warnings,
+/// named for the file; the service's own failure to finish comes first.
+#[test]
+fn a_publish_run_reports_what_a_render_left_out() {
+    let (root, mut s) = library("render-warnings");
+    let ids = import(&mut s, &root, 2);
+    let out = root.join("published");
+    s.execute("publish.createService", &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "naming": "{name}"}}))
+        .unwrap();
+    s.execute("library.select", &json!({"ids": [ids[0]], "active": ids[0]})).unwrap();
+    s.execute("lensBlur.set", &json!({"amount": 60})).unwrap();
+    let st = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web"})).unwrap();
+    let coll = st["collection"].as_u64().unwrap();
+    s.execute("album.addPhotos", &json!({"id": coll, "ids": ids})).unwrap();
+    let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    let run = &r["runs"][0];
+    assert_eq!(run["published"].as_array().unwrap().len(), 2, "{r}");
+    let want = format!("p0.jpg: {}", lcc_pipeline::lens_blur::NO_MODEL_WARNING);
+    assert_eq!(run["warnings"], json!([want]), "{r}");
+    // a warning that names the file already names it once
+    assert_eq!(super::named_warning("a.jpg", "a.jpg: left out"), "a.jpg: left out");
+    assert_eq!(super::named_warning("a.jpg", "a.jpg left out"), "a.jpg: a.jpg left out");
+
+    let (_root, mut s, plan, _log) = recorded_plan("warning-order", 1, false, true);
+    let mut sent = plan.send_photos(&mut |_, _| true);
+    sent.out.warnings.push("p0.jpg: a photo's".into());
+    let r = super::apply(&mut s, sent.finish()).unwrap();
+    assert!(r["warnings"][0].as_str().unwrap().contains("index not written"), "{r}");
+    assert_eq!(r["warnings"][1], "p0.jpg: a photo's", "{r}");
+}
+
+/// A publish takes its photos' privacy choices again as its run starts: a place marked private between the plan and
+/// the run is out of the file names and the metadata (FX-243).
+#[test]
+fn a_planned_publish_takes_the_privacy_choices_it_starts_with() {
+    let (root, mut s) = library("plan-privacy");
+    let ids = import(&mut s, &root, 1);
+    s.execute("photo.setMeta", &json!({"ids": ids, "gps": [48.8566, 2.3522], "city": "Paris"})).unwrap();
+    let out = root.join("published");
+    s.execute("publish.createService", &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "naming": "trip_{city}"}}))
+        .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let st = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap();
+    let mut plan = super::plan(&mut s, lcc_catalog::AlbumId(st["collection"].as_u64().unwrap())).unwrap();
+    let job = |plan: &super::Plan| plan.jobs[0].prepared.name_and_notes().0;
+    assert_eq!(job(&plan), "trip_Paris.jpg");
+    assert!(plan.jobs[0].prepared.render_metadata().is_some_and(|m| m.gps.is_some() && m.city.as_deref() == Some("Paris")));
+    s.execute("map.saveLocation", &json!({"name": "Home", "lat": 48.8566, "lon": 2.3522, "radius": 2000, "private": true})).unwrap();
+    plan.refresh_privacy(&s);
+    assert_eq!(job(&plan), "trip_.jpg");
+    assert!(plan.jobs[0].prepared.render_metadata().is_some_and(|m| m.gps.is_none() && m.city.is_none()), "the position and place names are out");
+}
+
+/// A service's stored export settings may hold a depth its format lacks (written before #1952): the run drops that
+/// one and goes on. A key this version doesn't know (a newer version's privacy choice, after a downgrade) stops the run,
+/// naming it: photos are never sent without a setting that could not be read.
+#[test]
+fn a_publish_run_drops_an_old_depth_but_refuses_a_key_it_does_not_know() {
+    let (root, mut s) = library("stored-settings");
+    let ids = import(&mut s, &root, 1);
+    let out = root.join("published");
+    s.execute("publish.createService", &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "naming": "{name}"}}))
+        .unwrap();
+    let st = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web"})).unwrap();
+    let coll = st["collection"].as_u64().unwrap();
+    s.execute("album.addPhotos", &json!({"id": coll, "ids": ids})).unwrap();
+    let file = root.join("lib").join("publish.json");
+    let stored = |s: &mut Session, edit: &dyn Fn(&mut Value)| {
+        let mut cfg: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        edit(&mut cfg["services"][0]["export"]);
+        std::fs::write(&file, serde_json::to_vec(&cfg).unwrap()).unwrap();
+        s.execute("publish.run", &json!({"collection": coll}))
+    };
+    // a key from a newer version: refused, by name, with nothing sent
+    let e = stored(&mut s, &|x| x["removeLocationInfoV2"] = json!(true)).expect_err("refused").to_string();
+    assert!(e.contains("removeLocationInfoV2") && e.contains("doesn't know"), "{e}");
+    assert!(!out.exists() || std::fs::read_dir(&out).unwrap().next().is_none(), "nothing was sent");
+    let e = stored(&mut s, &|x| x["watermark"] = json!({"text": "c", "fromANewerVersion": 1})).expect_err("refused").to_string();
+    assert!(e.contains("fromANewerVersion"), "{e}");
+    // a depth the format doesn't have is the one thing a run drops
+    let r = stored(&mut s, &|x| {
+        x.as_object_mut().unwrap().retain(|k, _| matches!(k.as_str(), "format" | "naming"));
+        x["bitDepth"] = json!(16);
+    })
+    .unwrap();
+    assert_eq!(r["runs"][0]["published"].as_array().unwrap().len(), 1, "{r}");
+    // what a caller types is still checked
+    let e = s.execute("publish.createService", &json!({"name": "Two", "dir": out.to_string_lossy(), "export": {"fromANewerVersion": true}}));
+    assert!(e.is_err(), "{e:?}");
+}
+
+/// The one reading of a service's stored export settings, which the run and the Publish Service dialog both take
+/// ([`super::read_stored_export`]): what the run sends under, and what the dialog shows.
+#[test]
+fn stored_export_settings_are_read_one_way_for_the_run_and_the_dialog() {
+    use super::read_stored_export;
+    // known settings: both the same options
+    let read = read_stored_export("Disk", &json!({"format": "jpeg", "quality": 77, "longEdge": 1200}));
+    let run = read.run.expect("a run sends under them");
+    assert_eq!((run.quality, run.resize.map(|r| r.value)), (77, Some(1200.0)));
+    assert_eq!(read.shown, run, "the dialog shows what the run sends");
+    // a key this version doesn't know, at the top and in the watermark: the run refuses, naming the service and the key, and
+    // the dialog still has the settings it knows
+    for (stored, key) in [
+        (json!({"format": "png", "removeLocationInfoV2": true}), "removeLocationInfoV2"),
+        (json!({"format": "png", "watermark": {"text": "c", "fromANewerVersion": 1}}), "watermark.fromANewerVersion"),
+    ] {
+        let read = read_stored_export("Disk", &stored);
+        let why = read.run.expect_err("refused").to_string();
+        assert!(why.contains(key) && why.contains("\"Disk\"") && why.contains("nothing was sent"), "{why}");
+        assert_eq!(read.shown.format, crate::export::ExportFormat::Png, "{stored}");
+    }
+    // the depth a format lacks is dropped by both, and a value `from_params` rejects is the run's refusal only
+    let read = read_stored_export("Disk", &json!({"format": "jpeg", "bitDepth": 16}));
+    assert_eq!((read.run.expect("sent").bit_depth, read.shown.bit_depth), (None, None));
+    let read = read_stored_export("Disk", &json!({"format": "jpeg", "quality": "high"}));
+    assert!(read.run.is_err(), "a stored value of the wrong kind is refused by the run");
+    // nothing stored: the defaults, for both
+    let read = read_stored_export("Disk", &json!({}));
+    assert_eq!(read.run.expect("sent"), read.shown);
+}
+
 /// The photos a smart collection holds, sorted.
 fn held(s: &Session, smart: u64) -> Vec<u64> {
     let mut v: Vec<u64> = s.catalog.photos().filter(|p| s.catalog.album_contains(lcc_catalog::AlbumId(smart), p)).map(|p| p.id.0).collect();
@@ -1477,4 +1602,108 @@ fn changing_a_services_metadata_selection_marks_no_photo_modified() {
     }
     let list = s.execute("publish.services", &json!({})).unwrap();
     assert_eq!(list["services"][0]["export"]["metadataFields"], json!(["gps"]));
+}
+
+/// A service that publishes one asset per photo across its collections (issue #2501), as the Immich one does: it
+/// reuses what another collection published, and a re-publish says which old render's places moved.
+struct OneAsset {
+    log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// What `publish` answers, and the render whose places it says moved.
+    answer: (String, Option<String>),
+}
+
+impl lcc_publish::PublishService for OneAsset {
+    fn kind(&self) -> &'static str {
+        "test"
+    }
+    fn publish(&mut self, up: &lcc_publish::Upload<'_>) -> Result<lcc_publish::Published, lcc_publish::PublishError> {
+        self.log.lock().unwrap().push(format!("publish {} after {:?}", up.photo.0, up.previous));
+        let mut p = lcc_publish::Published::new(self.answer.0.clone());
+        p.replaced = self.answer.1.clone();
+        Ok(p)
+    }
+    fn reuse(
+        &mut self,
+        photo: lcc_catalog::PhotoId,
+        previous: Option<&str>,
+        sibling: &str,
+    ) -> Result<Option<lcc_publish::Published>, lcc_publish::PublishError> {
+        self.log.lock().unwrap().push(format!("reuse {} {sibling} after {previous:?}", photo.0));
+        Ok(Some(lcc_publish::Published::new(sibling.to_string())))
+    }
+    fn remove(&mut self, _: &str) -> Result<(), lcc_publish::PublishError> {
+        Ok(())
+    }
+}
+
+/// Run collection `coll` with a [`OneAsset`] service answering `answer`; the service's log.
+fn run_one_asset(s: &mut Session, coll: lcc_catalog::AlbumId, answer: (&str, Option<&str>)) -> Vec<String> {
+    let mut plan = super::plan(s, coll).unwrap();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (l, answer) = (log.clone(), (answer.0.to_string(), answer.1.map(str::to_string)));
+    plan.open = Some(Box::new(move || Ok(Box::new(OneAsset { log: l, answer }) as Box<dyn lcc_publish::PublishService>)));
+    let out = plan.execute(&mut |_, _| true);
+    super::apply(s, out).unwrap();
+    log.lock().unwrap().clone()
+}
+
+/// Issue #2501: a photo another collection of the service has published, up to date, is published as that (no
+/// render); after an edit, a re-publish in one collection that moved the old render's places updates the other
+/// collection's link too, so it is up to date as well.
+#[test]
+fn a_service_keeps_one_asset_per_photo_across_its_collections() {
+    let (root, mut s) = library("one-asset");
+    let ids = import(&mut s, &root, 1);
+    let out = root.join("published");
+    s.execute("publish.createService", &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "original", "naming": "{name}"}}))
+        .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let coll = |s: &mut Session, name: &str| {
+        let st = s.execute("publish.createCollection", &json!({"service": "Disk", "name": name, "addSelected": true})).unwrap();
+        lcc_catalog::AlbumId(st["collection"].as_u64().unwrap())
+    };
+    let (a, b) = (coll(&mut s, "A"), coll(&mut s, "B"));
+    let log = run_one_asset(&mut s, a, ("r:as-1+u:r", None));
+    assert_eq!(log, vec![format!("publish {} after None", ids[0])], "nothing to reuse yet");
+    let log = run_one_asset(&mut s, b, ("never", None));
+    assert_eq!(log, vec![format!("reuse {} r:as-1+u:r after None", ids[0])], "B reuses A's asset, no render");
+    let status = |s: &mut Session, c: lcc_catalog::AlbumId| s.execute("publish.status", &json!({"collection": c.0})).unwrap();
+    assert_eq!(status(&mut s, b)["published"], json!([ids[0]]));
+
+    // an edit: A re-publishes, the service moves the old render's places (B's album) to the new one
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    let log = run_one_asset(&mut s, a, ("r:as-2+u:r", Some("as-1")));
+    assert_eq!(log, vec![format!("publish {} after Some(\"r:as-1+u:r\")", ids[0])], "B's copy is not up to date: rendered");
+    let st = status(&mut s, b);
+    assert_eq!((st["published"].clone(), st["pending"].as_u64()), (json!([ids[0]]), Some(0)), "B follows: {st}");
+    let link_b = s.catalog.remote_of(lcc_catalog::PhotoId(ids[0])).find(|r| r.account_id.ends_with(&format!("/{}", b.0))).unwrap();
+    assert_eq!(link_b.remote_id, "r:as-2+u:r");
+
+    // Mark to Republish asks for a new render, even though B has the photo up to date
+    s.execute("publish.markToRepublish", &json!({"collection": a.0, "ids": ids})).unwrap();
+    let log = run_one_asset(&mut s, a, ("r:as-4+u:r", Some("as-2")));
+    assert_eq!(log, vec![format!("publish {} after Some(\"r:as-2+u:r\")", ids[0])], "rendered, not reused");
+    assert_eq!(status(&mut s, b)["published"], json!([ids[0]]), "and B follows the new render");
+
+    // a link without a fingerprint to another asset than B's (as the Lightroom publish import leaves a photo Lightroom
+    // would re-publish) still reuses B's: one asset, not a new render beside it
+    let acct_a = s.catalog.remote_of(lcc_catalog::PhotoId(ids[0])).find(|r| r.account_id.ends_with(&format!("/{}", a.0))).unwrap().account_id.clone();
+    s.apply_system(lcc_catalog::Catalog::link_remote_op(lcc_catalog::RemoteIdentity {
+        photo_id: lcc_catalog::PhotoId(ids[0]),
+        service: lcc_publish::SERVICE.into(),
+        account_id: acct_a,
+        remote_id: "r:lr-9".into(),
+        remote_checksum: None,
+        remote_updated_at: None,
+        last_synced_at: None,
+        sync_state: lcc_catalog::SyncState::Synced,
+    }))
+    .unwrap();
+    let log = run_one_asset(&mut s, a, ("never", None));
+    assert_eq!(log, vec![format!("reuse {} r:as-4+u:r after Some(\"r:lr-9\")", ids[0])], "B's asset reused");
+
+    // a service that moved nothing leaves B as it was (modified, after another edit)
+    s.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    run_one_asset(&mut s, a, ("r:as-3+u:r", None));
+    assert_eq!(status(&mut s, b)["modified"], json!([ids[0]]));
 }

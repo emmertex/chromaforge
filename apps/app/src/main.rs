@@ -384,10 +384,13 @@ fn record_gpu_lost(marker: Option<&std::path::Path>, reason: &str) {
 /// `--memory` session, which leaves the disk as it found it).
 fn gpu_lost_check_at(marker: Option<&std::path::Path>, in_memory: bool) -> Option<String> {
     let m = marker?;
-    let reason = std::fs::read_to_string(m).ok()?;
+    let reason = lcc_readcap::read_text(m, 64 << 10, lcc_readcap::Follow::Links);
+    // (removed whether or not it could be read: a marker that is too large or not text would otherwise stay, and fail
+    // the same way at every start)
     if !in_memory {
         let _ = std::fs::remove_file(m);
     }
+    let reason = reason.ok()?;
     Some(format!(
         "{} stopped last time after the graphics driver reset the GPU ({}) while photos rendered on it, so GPU rendering \
          is now off and photos render on the CPU. To try the GPU again, turn on Settings ▸ Performance ▸ Use the GPU for rendering; \
@@ -469,10 +472,13 @@ fn decode_saved_ui(bytes: &[u8]) -> Result<(UiState, bool), String> {
     Ok((ui, recovered))
 }
 
+/// The largest settings file read (a layout is some kilobytes; the file is not trusted).
+const MAX_PREFS_FILE: u64 = 16 * 1024 * 1024;
+
 fn load_prefs_at(path: &std::path::Path, set_aside_damaged: bool) -> (Option<UiState>, Option<String>, bool) {
-    let bytes = match std::fs::read(path) {
+    let bytes = match lcc_readcap::read(path, MAX_PREFS_FILE) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None, false),
+        Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return (None, None, false),
         Err(e) => {
             let msg = format!("The app settings ({}) couldn't be read: {e}. Defaults are used, and the file isn't overwritten.", path.display());
             return (None, Some(msg), true);
@@ -1167,11 +1173,12 @@ const MAX_SURFACE_FILE: u64 = 16 * 1024 * 1024;
 
 impl lcc_ui_egui::surface::SurfaceStore for SurfaceFile {
     fn load(&self) -> Result<Option<String>, String> {
-        match std::fs::metadata(&self.0) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        use lcc_readcap::{Follow, ReadError};
+        match lcc_readcap::read_text(&self.0, MAX_SURFACE_FILE, Follow::Links) {
+            Ok(text) => Ok(Some(text)),
+            Err(ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(ReadError::TooLarge(_)) => Err(format!("{} is too large", self.0.display())),
             Err(e) => Err(format!("{}: {e}", self.0.display())),
-            Ok(m) if m.len() > MAX_SURFACE_FILE => Err(format!("{} is too large", self.0.display())),
-            Ok(_) => std::fs::read_to_string(&self.0).map(Some).map_err(|e| format!("{}: {e}", self.0.display())),
         }
     }
 
@@ -1356,6 +1363,8 @@ OPTIONS:
                    (surface formats, colour spaces, display headroom) to stderr and logs/hdr-probe.log
   --version, --help
 
+COMMAND-LINE TOOL: {cli}, or {bin} {opt} <command> … as the first arguments.
+
 ENVIRONMENT:
   {P}_CONFIG_DIR=DIR   use this settings folder instead of the platform default (empty = no settings folder).
                    Without it, a portable.txt file next to the program puts the folder beside it
@@ -1371,10 +1380,24 @@ ENVIRONMENT:
                    <settings folder>/logs/{bin}.log (previous runs: {bin}.1.log, {bin}.2.log)
 ";
 
+/// The error for an option the app doesn't know. A command meant for the command-line tool lands here when
+/// the program was started under another name (a resolved link), so it says how to reach the tool.
+fn unknown_option_text(option: &str) -> String {
+    format!(
+        "{bin}: unknown option `{option}`\nIf this is a command for the command-line tool, run `{cli}`, or start {bin} with `{opt}` first: `{bin} {opt} <command> …`.\n\n{help}",
+        bin = lcc_brand::BINARY,
+        cli = lcc_brand::CLI_BINARY,
+        opt = CLI_OPTION,
+        help = help(),
+    )
+}
+
 fn help() -> String {
     HELP.replace("{bin}", lcc_brand::BINARY)
         .replace("{scheme}", lcc_brand::URL_SCHEME)
         .replace("{lib}", lcc_brand::LIBRARY_DEFAULT)
+        .replace("{cli}", lcc_brand::CLI_BINARY)
+        .replace("{opt}", CLI_OPTION)
         .replace("{P}", lcc_brand::ENV_PREFIX)
         .replace("{app}", lcc_brand::DISPLAY_NAME)
 }
@@ -1398,7 +1421,7 @@ impl egui::DroppedFile for OpenedFile {
         &self.0
     }
     fn bytes(&self) -> Result<Vec<u8>, String> {
-        std::fs::read(&self.0).map_err(|e| e.to_string())
+        lcc_readcap::read(&self.0, lcc_engine::bounded_read::MAX_MEDIA_BYTES).map_err(|e| e.to_string())
     }
 }
 
@@ -1672,7 +1695,7 @@ fn run() -> eframe::Result {
                 return Ok(());
             }
             o if o.starts_with("--") => {
-                eprintln!("{}: unknown option `{o}`\n\n{}", lcc_brand::BINARY, help());
+                eprintln!("{}", unknown_option_text(o));
                 std::process::exit(2);
             }
             // one of the app's links (`<scheme>://sync?path=…`): followed once the window is up

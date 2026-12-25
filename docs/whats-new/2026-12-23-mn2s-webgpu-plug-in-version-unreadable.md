@@ -1,0 +1,2 @@
+### WebGPU plug-in on Windows when its version cannot be read
+- On Windows the app checks that the WebGPU plug-in was built from an ONNX Runtime version it has been tested with, because a newer one ends the app. When the plug-in's version could not be read (the file was held open by a virus scan, had no version information, or was too large to read), the check used to let the plug-in through. It now keeps the plug-in out and says why in the ONNX Runtime status, naming the setting that allows it anyway.

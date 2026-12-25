@@ -226,6 +226,10 @@ macro_rules! controls {
 
 use Track::*;
 
+/// The crop angle (Straighten) reaches this many degrees either way: the `crop.angle` control's range, what `crop.set`,
+/// `crop.straighten` and `crop.autoStraighten` hold the angle to and what a settings document is held to when it arrives.
+pub const CROP_ANGLE_MAX: f64 = 45.0;
+
 controls! {
     "profile.amount" => profile.amount, "Amount", Profile, 0, 200, 100, 1, 0, Plain;
     "wb.temp" => wb.temp, "Temp", Color, 2000, 50000, 6500, 50, 0, Temp;
@@ -237,7 +241,7 @@ controls! {
     "light.shadows" => light.shadows, "Shadows", Light, -100, 100, 0, 1, 0, Centered => Ramp;
     "light.whites" => light.whites, "Whites", Light, -100, 100, 0, 1, 0, Centered => Ramp;
     "light.blacks" => light.blacks, "Blacks", Light, -100, 100, 0, 1, 0, Centered => Ramp;
-    "hdr.maxEv" => hdr.max_ev, "Headroom", Light, 0, 5, 3, 0.1, 1, Plain;
+    "hdr.maxEv" => hdr.max_ev, "Headroom", Light, 0, 5, 2.3, 0.1, 1, Plain;
     "hdr.sdrBrightness" => hdr.sdr_brightness, "SDR Brightness", Light, -100, 100, 0, 1, 0, Centered;
     "hdr.sdrContrast" => hdr.sdr_contrast, "SDR Contrast", Light, -100, 100, 0, 1, 0, Centered;
     "hdr.sdrHighlights" => hdr.sdr_highlights, "SDR Highlights", Light, -100, 100, 0, 1, 0, Centered;
@@ -435,7 +439,7 @@ controls! {
     "calibration.greenSat" => calibration.green_sat, "Green Saturation", Calibration, -100, 100, 0, 1, 0, Gradient { from: "#7a7a7a", to: "#40b050" };
     "calibration.blueHue" => calibration.blue_hue, "Blue Hue", Calibration, -100, 100, 0, 1, 0, Gradient { from: "#30a0d0", to: "#8040d0" };
     "calibration.blueSat" => calibration.blue_sat, "Blue Saturation", Calibration, -100, 100, 0, 1, 0, Gradient { from: "#7a7a7a", to: "#3a60e0" };
-    "crop.angle" => crop.geometry.angle, "Straighten", Geometry, -45, 45, 0, 0.01, 2, Centered;
+    "crop.angle" => crop.geometry.angle, "Straighten", Geometry, -CROP_ANGLE_MAX, CROP_ANGLE_MAX, 0, 0.01, 2, Centered;
     "sensor.pixelFix" => sensor.pixel_fix, "Fix Hot and Dead Pixels", Sensor, 0, 1, 1, 1, 0, Plain;
     "sensor.highlightMode" => sensor.highlight_mode, "Highlight Reconstruction", Sensor, 0, 2, 0, 1, 0, Plain;
     "filmDust.remove" => film_dust.remove, "Remove Film Dust", Sensor, 0, 1, 0, 1, 0, Plain;

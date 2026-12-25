@@ -22,6 +22,7 @@ pub mod geometry;
 pub mod glow;
 pub mod grade;
 pub mod grain;
+pub mod hl_edge;
 pub mod lens_blur;
 pub mod levels;
 pub mod local;
@@ -31,6 +32,8 @@ pub mod mask_space;
 pub mod mask_tone;
 pub mod masks;
 pub mod meter;
+pub mod mixer_measured;
+pub mod negev_lift;
 pub mod nrc_joint;
 #[cfg(test)]
 mod nrc_joint_reference;
@@ -48,9 +51,11 @@ pub mod sensor_noise;
 pub mod settings_turn;
 pub mod skin;
 pub mod source_stage;
+pub mod split_v9;
 pub mod spots;
 pub mod tone;
 pub mod tone_eq;
+pub mod tone_lift;
 pub mod transform;
 pub mod upright;
 pub mod vignetting_calibration;
@@ -72,9 +77,16 @@ pub use tone::ToneMap;
 /// Camera-space WB model (DNG spec ch. 6); re-evaluates camera matrices at the chosen white ([`local::wb_matrix_for`]).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CameraColor {
-    /// File colour tags (profile look excluded; applied at load).
+    /// The file's colour tags. Their profile look is left out (applied at load), except for its hue/saturation map
+    /// and look table when [`Self::deferred_tables_gain`] says they wait for the white balance.
     pub tags: lcc_raw::ColorData,
     pub developed_for: lcc_color::Xy,
+    /// Process V17 (`LoadOptions::defer_tables`): the source pixels are white-balanced, matrixed and scaled by this
+    /// baseline-exposure gain, but the tags' hue/saturation map and look table are not in them yet; the scene-linear
+    /// stage applies them after the white balance, at the chosen white ([`local::white_balance`]). `None`: any
+    /// tables were applied while decoding, at the as-shot white.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_tables_gain: Option<f32>,
 }
 
 /// Photo identity across decode sizes ([`SourceInfo::identity`]).
@@ -180,6 +192,10 @@ pub struct SourceInfo {
     /// the joint colour NR's noise model from process V14 ([`colour_noise`]). `None` for every other source (no mosaic, a
     /// layout or development not carried) and for a decode not asked for it (an edit on V13 or earlier).
     pub sensor_noise: Option<Arc<sensor_noise::SourceNoise>>,
+    /// The noise of a merge that holds linear RGB and no mosaic, and how the decode developed it
+    /// ([`sensor_noise::LinearSourceNoise`]): the joint colour NR's noise model from process V16. `None` for every other source
+    /// and for a decode not asked for it. Never together with `sensor_noise`.
+    pub linear_noise: Option<Arc<sensor_noise::LinearSourceNoise>>,
 }
 
 /// Hot, dead and stuck pixels corrected on a raw's mosaic while it was decoded.
@@ -243,6 +259,7 @@ impl Default for SourceInfo {
             bits_per_sample: None,
             float: false,
             sensor_noise: None,
+            linear_noise: None,
         }
     }
 }
@@ -456,6 +473,10 @@ pub(crate) struct Prepared {
     pub masks: Vec<masks::Evaluated>,
     /// The masks' own Whites / Blacks tone ranges ([`Plan::mask_tone`]).
     pub mask_tone: Vec<[f32; 4]>,
+    /// The global Highlights / Shadows table of process V17 ([`Plan::tone_lift`]).
+    pub tone_lift: Option<Arc<tone_lift::Lift>>,
+    /// Process V17's extra Highlights pull next to clipped areas ([`Plan::edge_pull`]).
+    pub edge_pull: Option<Arc<hl_edge::EdgePull>>,
     /// The masks' Recolor main colours by mask id ([`Plan::recolor`]); copied from the plan in
     /// `render_impl`, so the GPU path reads the same numbers ([`crate::recolor`]).
     pub recolor: Vec<(u32, recolor::Reference)>,
@@ -483,6 +504,8 @@ impl Prepared {
             masks: Vec::new(),
             mask_tone: Vec::new(),
             recolor: Vec::new(),
+            tone_lift: None,
+            edge_pull: None,
             px_per_long,
             mask_cap,
         }
@@ -711,6 +734,12 @@ pub struct Plan<'a> {
     /// render of the whole frame ([`mask_tone`]), so previews, zoomed windows and exports agree; empty when no mask
     /// has Whites or Blacks (the masks then use [`finish::DEFAULT_MASK_TONE`]).
     pub mask_tone: Vec<[f32; 4]>,
+    /// Process V17's global Highlights / Shadows curve for this photo ([`tone_lift`]), from a fixed-size render of
+    /// the whole frame so previews, zoomed windows and exports agree; `None` before V17 or with both at 0.
+    pub tone_lift: Option<Arc<tone_lift::Lift>>,
+    /// Process V17's extra pull of a raw's Highlights − next to clipped areas ([`hl_edge`]), over the whole output
+    /// frame; `None` without it.
+    pub edge_pull: Option<Arc<hl_edge::EdgePull>>,
     /// Each visible mask's Recolor main colour, by mask id, measured on a fixed-size render of the
     /// whole frame ([`recolor::measure`]), so previews, zoomed windows, exports and the GPU agree;
     /// empty when no mask has Recolor on. A mask without an entry here recolors nothing.
@@ -985,6 +1014,9 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     };
     let mask_tone = mask_tone::ranges(src, info, s, &whole_frame, mattes.as_deref(), mask_cap);
     let recolor = recolor::measure::references(src, info, s, &whole_frame, mattes.as_deref(), mask_cap);
+    let shown = finish::shown_tone(s, info);
+    let tone_lift = if tone_lift::active(s) { tone_lift::for_frame(aux(), info, s, &whole_frame, shown.as_ref()) } else { None };
+    let edge_pull = hl_edge::for_frame(aux(), info, s, &whole_frame, (full_w, full_h), origin, shown.as_ref());
     Plan {
         settings,
         frame,
@@ -1003,6 +1035,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         eyes,
         fixed_air,
         mask_tone,
+        tone_lift,
+        edge_pull,
         recolor,
         keep,
         mattes,
@@ -1029,22 +1063,35 @@ fn joint_nr_reach(s: &DevelopSettings, detail_scale: f32) -> f64 {
 }
 
 /// Whether the joint colour NR filters the sensor's noise carried to the render ([`sensor_noise`]) rather than the
-/// noise measured on the render: from process V14, for a source that has it ([`SourceInfo::sensor_noise`]), unless a
+/// noise measured on the render: from process V14, for a source that has it ([`SourceInfo::sensor_noise`]),
+/// from V16 for a merge that has its own ([`SourceInfo::linear_noise`], which V14 leaves alone), unless a
 /// stage before the colour NR changes the noise in a way not carried: the camera's local tone map (a gain that varies
 /// over the picture) and a mix with the AI-denoised picture. (Source plug-in filters keep the measured noise too:
 /// [`colour_noise`] asks before this.)
 pub fn carries_sensor_noise(info: &SourceInfo, s: &DevelopSettings) -> bool {
-    s.process.process() >= lcc_develop::Process::V14 && info.sensor_noise.is_some() && !local_tone::enabled(info, s) && s.denoise_amount() <= 0.0
+    let known = (s.process.process() >= lcc_develop::Process::V14 && info.sensor_noise.is_some()) || linear_noise(info, s).is_some();
+    known && !local_tone::enabled(info, s) && s.denoise_amount() <= 0.0
+}
+
+/// A merge's own noise, for a process that reads it.
+fn linear_noise<'a>(info: &'a SourceInfo, s: &DevelopSettings) -> Option<&'a sensor_noise::LinearSourceNoise> {
+    info.linear_noise.as_deref().filter(|_| s.process.process() >= lcc_develop::Process::V16)
 }
 
 /// The sensor's noise carried to the whole output frame of `p` ([`carries_sensor_noise`]): the source's development
 /// and decode, then the frame's orientation, prefilter and sample to its full size, under the render's white balance.
 fn carried_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc_joint::JointNoise> {
     let s = &*p.settings;
-    let source = info.sensor_noise.as_deref().filter(|_| carries_sensor_noise(info, s))?;
+    if !carries_sensor_noise(info, s) {
+        return None;
+    }
     let (fw, fh) = p.full_size;
     let steps = p.whole_frame.noise_steps(src.width, src.height, fw, fh);
-    source.joint_noise(&steps, local::wb_matrix_for(info, s))
+    let wb = local::wb_matrix_for(info, s);
+    match &info.sensor_noise {
+        Some(mosaic) => mosaic.joint_noise(&steps, wb),
+        None => linear_noise(info, s)?.joint_noise(&steps, wb),
+    }
 }
 
 /// The joint colour NR's noise model of the whole frame. From process V14, for a source that has the sensor's noise,
@@ -1123,7 +1170,7 @@ fn colour_noise_key(
         lum,
         detail_scale.to_bits(),
         // (the sensor's noise, when the model is carried from it)
-        carries_sensor_noise(info, s).then(|| info.sensor_noise.as_ref().map(|n| n.key())),
+        carries_sensor_noise(info, s).then(|| (info.sensor_noise.as_ref().map(|n| n.key()), linear_noise(info, s).map(|n| n.key()))),
     ))
 }
 
@@ -1247,6 +1294,7 @@ pub fn lin_cpu(img: &mut Rgb32f, info: &SourceInfo, p: &Plan<'_>) {
     }
     // (before the white balance: the gain's input is the as-shot development, as in the file)
     local_tone::apply(img, info, p);
+    // (process V17: the camera profile's tables with it, after the white balance, DNG spec ch. 6)
     local::white_balance(img, info, s);
     optics::defringe(img, s, p.px_per_long / optics::DEFRINGE_REF_LONG);
     // a Generative spot changes nothing until its patch is there (not generated yet, moved since,
@@ -1533,6 +1581,8 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
         prep.air = a;
     }
     prep.mask_tone = plan.mask_tone.clone();
+    prep.tone_lift = plan.tone_lift.clone();
+    prep.edge_pull = plan.edge_pull.clone();
     prep.recolor = plan.recolor.clone();
     lap("prepare", &mut t);
     if let Some((a, c)) = shared {
@@ -1958,6 +2008,8 @@ mod tests_glow;
 #[cfg(test)]
 mod tests_hdr;
 #[cfg(test)]
+mod tests_linear_noise;
+#[cfg(test)]
 mod tests_local_curve;
 #[cfg(test)]
 mod tests_mask_cap;
@@ -1975,6 +2027,8 @@ mod tests_nr_scale;
 mod tests_pixel_scale;
 #[cfg(test)]
 mod tests_plugin_filters;
+#[cfg(test)]
+mod tests_profile_tables;
 #[cfg(test)]
 mod tests_recolor_render;
 #[cfg(test)]

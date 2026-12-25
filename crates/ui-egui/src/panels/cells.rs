@@ -90,6 +90,10 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
         badges.push(("cull", icon, super::metadata::cull_tooltip(report), color));
     }
     if cell_badges {
+        if let Some(at) = &p.exported {
+            let tip = crate::i18n::tr_format!("Exported {date}", date = at.get(..10).unwrap_or(at));
+            badges.push(("exported", Icon::Exported, tip, Color32::WHITE));
+        }
         if cropped(&p.develop) {
             badges.push(("cropped", Icon::Crop, crate::i18n::tr("Cropped").to_string(), Color32::WHITE));
         }
@@ -165,7 +169,8 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
                 _ => None,
             };
             if let Some(cmd) = panel {
-                let _ = app.run(cmd, json!({}));
+                // a click on the badge asks to see the panel it opens
+                let _ = app.run(cmd, json!({"show": true}));
             }
             if key == "gps" {
                 let _ = app.run("module.map", json!({}));

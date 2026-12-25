@@ -695,6 +695,23 @@ fn open(app: &mut LccApp, path: Option<String>, demo: bool) {
     }
 }
 
+/// [`open`] for the catalog a launch read (or upgraded) on a worker: no catalog is open, so there is none to close, and
+/// a row running meanwhile (the ML queue's indexing starts a moment after launch) must not turn the open into the
+/// question about closing one, which would leave the "couldn't be opened" window up with no error.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_at_launch(app: &mut LccApp, path: String, demo: bool) {
+    let before = std::mem::replace(&mut app.switch_answered, true);
+    // (a panic in the open must not leave later switches unasked: the flag is put back either way)
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| open(app, Some(path), demo)));
+    app.switch_answered = before;
+    if r.is_err() {
+        log::error!("opening the catalog at launch failed unexpectedly");
+        if let Some(p) = app.library_problem.as_mut() {
+            p.error = crate::i18n::tr("Opening the catalog stopped unexpectedly. Try again, or choose another one.").to_string();
+        }
+    }
+}
+
 /// A catalog chosen in this window didn't open (at once, or after Switch Anyway): the window shows why, and marks its
 /// row. A failed switch reopens the library that was open behind the launch list, so the list stays over that one.
 pub(crate) fn open_failed(app: &mut LccApp, path: Option<String>, e: String) {
@@ -898,13 +915,15 @@ pub fn start_upgrade(app: &mut LccApp, dir: std::path::PathBuf, files: Vec<Strin
         UPGRADE_LABEL,
         crate::tasks::Row::Show("library", lcc_engine::activity::Cancel::MustFinish("upgrades the catalog's format on disk")),
         move || lcc_engine::library::migrate_library(&dir).map_err(|e| e.to_string()),
-        move |app, _ctx, res: Result<bool, String>| {
+        move |app, ctx, res: Result<bool, String>| {
+            // (the gated background readers start on the next frame)
+            ctx.request_repaint();
             if let Some(p) = app.library_problem.as_mut() {
                 p.upgrading = false;
             }
             match res {
                 Ok(_) => {
-                    open(app, Some(path), false);
+                    open_at_launch(app, path, false);
                     opened_start_view(app, empty_start);
                 }
                 Err(e) => {
@@ -950,12 +969,16 @@ pub fn start_open(app: &mut LccApp, dir: std::path::PathBuf, files: Vec<String>,
         // was a frame of seconds once the worker was done (#979)
         move |task| {
             let open = move || {
+                // (asked before the read, which is what makes the catalog)
+                let new_catalog = lcc_engine::library::resolve_dir(&dir).is_ok_and(|d| crate::catalog_ui::is_new_catalog(&d));
                 lcc_engine::library::prepare_library(&dir).map_err(|e| e.to_string())?;
-                lcc_engine::library::load_catalog(&dir).map_err(|e| e.to_string())
+                lcc_engine::library::load_catalog(&dir).map(|loaded| (loaded, new_catalog)).map_err(|e| e.to_string())
             };
             with_open_progress(&task, open)
         },
-        move |app, _ctx, res: Result<lcc_engine::library::LoadedCatalog, String>| {
+        move |app, ctx, res: Result<(lcc_engine::library::LoadedCatalog, bool), String>| {
+            // (the gated background readers start on the next frame)
+            ctx.request_repaint();
             if let Some(p) = app.library_problem.as_mut() {
                 p.opening = false;
             }
@@ -967,9 +990,12 @@ pub fn start_open(app: &mut LccApp, dir: std::path::PathBuf, files: Vec<String>,
                 crate::panels::settings::remember_library(&mut app.ui.settings.recent_libraries, &previous);
             }
             match res {
-                Ok(loaded) => {
+                Ok((loaded, new_catalog)) => {
+                    if new_catalog {
+                        crate::catalog_ui::apply_new_catalog_defaults(app, loaded.dir());
+                    }
                     app.session.stage_catalog(loaded);
-                    open(app, Some(path), demo);
+                    open_at_launch(app, path, demo);
                     opened_start_view(app, empty_start);
                 }
                 Err(e) => {
@@ -1261,10 +1287,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     ui.add(egui::Label::new(RichText::new(&problem.path).font(t.semibold(13.0)).color(t.text)).wrap());
                 }
                 // what went wrong, in a soft caution box
-                egui::Frame::NONE.fill(t.caution.gamma_multiply(0.12)).corner_radius(10.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(egui::Label::new(RichText::new(&problem.error).color(t.caution)).wrap());
-                });
+                if !problem.error.is_empty() {
+                    egui::Frame::NONE.fill(t.caution.gamma_multiply(0.12)).corner_radius(10.0).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(&problem.error).color(t.caution)).wrap());
+                    });
+                }
                 ui.add(egui::Label::new(RichText::new(crate::i18n::tr(kind.advice())).color(t.text_dim)).wrap());
             });
             layout.footer(ui, |ui| {

@@ -1,7 +1,11 @@
 //! How hard the system is pressed for memory.
 //!
-//! A reading only ever holds a job back or warns about it: budgets are sized from the total, never from this.
-//! Unknown is `None`, never a guess.
+//! A [`Trust::Trusted`] reading scales what is left of the memory pool when a job is granted its budget (the engine's
+//! `grant` takes half of the room at warn and a quarter at critical) and pauses a running job at critical; stopping
+//! one is off, by decision (the engine's `CRITICAL_STOPS_JOB`). An [`Trust::Advisory`] reading is only shown. The pool
+//! itself is sized from the total, never from this.
+//! Unknown is `None`, never a guess; [`try_pressure`] says which kind of unknown it is ([`Unmeasured`]), so a caller
+//! can tell "not measured" from "normal".
 //!
 //! - **macOS:** the memory-pressure dispatch source, which calls back when the level changes. Apple doesn't support
 //!   reading the level by `sysctl`; it is read so only for the level at start-up, and to let go of a warning that no
@@ -25,7 +29,8 @@ pub enum Pressure {
 /// How far a reading may be acted on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trust {
-    /// Measured on this kind of system: may shrink a job's budget or stop it.
+    /// Measured on this kind of system: may shrink a job's budget and pause it at critical (stopping it is a policy
+    /// the engine keeps off).
     Trusted,
     /// May only be shown.
     Advisory,
@@ -44,8 +49,33 @@ pub fn watch_pressure() {
     let _ = macos::watching();
 }
 
-/// The system's memory pressure now; `None` where it can't be told.
+/// Why there is no pressure reading. Only a reading says "normal": every one of these is "not measured", and the
+/// safeguard that scales a budget by pressure is then off, so a caller that cares logs the reason once (or shows it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unmeasured {
+    /// This platform has no pressure source at all.
+    NoSource,
+    /// macOS: the dispatch source could not be created.
+    SourceNotStarted,
+    /// macOS: the source is listening, but neither the start-up read nor an event has given a level yet.
+    NoLevelYet,
+    /// Linux: no pressure file applies (a memory limit that is a cgroup v1 one has none, and no cgroup was found).
+    NoFile,
+    /// Linux: the file could not be opened or read (it is not there: the kernel was built or booted without
+    /// pressure-stall information, or the cgroup has no `memory.pressure`; or it vanished).
+    Unreadable,
+    /// Linux: the file was read, but holds no `some avg10=` figure from 0 to 100 (a format this code does not know).
+    Unparseable,
+}
+
+/// The system's memory pressure now; `None` where it can't be told (see [`try_pressure`] for why).
 pub fn pressure() -> Option<PressureReading> {
+    try_pressure().ok()
+}
+
+/// [`pressure`] with the reason there is none. Reading it is as cheap as `pressure`; nothing here treats the absence
+/// as normal.
+pub fn try_pressure() -> Result<PressureReading, Unmeasured> {
     level_now().map(|(level, trust)| PressureReading { level, trust })
 }
 
@@ -73,28 +103,51 @@ pub const MACOS_TRUST: Trust = Trust::Advisory;
 /// - the same with 1 GiB of swap allowed: 27 and then 41 four to seven seconds before the kill.
 ///
 /// So a warning is a real stall, never a full cache; it comes tens of seconds after a stall starts and a critical
-/// level comes only moments before a kill. Both fit what they are used for (the next claim is held back; nothing is
-/// stopped, see `CRITICAL_STOPS_JOB`).
+/// level comes only moments before a kill. Both fit what they are used for (the next claim's budget is shrunk and a
+/// running job pauses at critical; nothing is stopped, see `CRITICAL_STOPS_JOB`).
 #[cfg(any(target_os = "linux", test))]
 pub const fn trust_of_linux_file(own_cgroup: bool) -> Trust {
     if own_cgroup { Trust::Trusted } else { Trust::Advisory }
 }
 
 #[cfg(target_os = "macos")]
-fn level_now() -> Option<(Pressure, Trust)> {
-    macos::watching().then(|| (macos::STORED.read(macos::now_ms(), macos::seed), MACOS_TRUST))
+fn level_now() -> Result<(Pressure, Trust), Unmeasured> {
+    let level = level_of_store(macos::watching(), &macos::STORED, macos::now_ms(), macos::seed)?;
+    Ok((level, MACOS_TRUST))
+}
+
+/// The level the macOS store stands for: unmeasured while the source is not listening, and while no level has been
+/// learned (from the start-up read or an event): not a guess of normal.
+#[cfg(any(target_os = "macos", test))]
+fn level_of_store(watching: bool, stored: &Stored, now_ms: u64, seed: impl FnOnce() -> Option<Pressure>) -> Result<Pressure, Unmeasured> {
+    if !watching {
+        return Err(Unmeasured::SourceNotStarted);
+    }
+    stored.read(now_ms, seed).ok_or(Unmeasured::NoLevelYet)
 }
 
 #[cfg(target_os = "linux")]
-fn level_now() -> Option<(Pressure, Trust)> {
-    let file = crate::limits::pressure_file()?;
-    let text = crate::limits::read_capped(&file.path, crate::limits::READ_CAP)?;
-    parse_psi(&text.text).map(|v| (level_from_psi(v), trust_of_linux_file(file.own_cgroup)))
+fn level_now() -> Result<(Pressure, Trust), Unmeasured> {
+    reading_of_file(crate::limits::pressure_file())
+}
+
+/// What a pressure-stall file (or the lack of one) stands for.
+#[cfg(any(target_os = "linux", test))]
+fn reading_of_file(file: Option<crate::limits::PressureFile>) -> Result<(Pressure, Trust), Unmeasured> {
+    let file = file.ok_or(Unmeasured::NoFile)?;
+    let text = crate::limits::read_capped(&file.path, crate::limits::READ_CAP).ok_or(Unmeasured::Unreadable)?;
+    reading_of_stall_file(&text.text, file.own_cgroup)
+}
+
+/// What a pressure-stall file's text and whose file it is stand for.
+#[cfg(any(target_os = "linux", test))]
+fn reading_of_stall_file(text: &str, own_cgroup: bool) -> Result<(Pressure, Trust), Unmeasured> {
+    parse_psi(text).map(|v| (level_from_psi(v), trust_of_linux_file(own_cgroup))).ok_or(Unmeasured::Unparseable)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn level_now() -> Option<(Pressure, Trust)> {
-    None
+fn level_now() -> Result<(Pressure, Trust), Unmeasured> {
+    Err(Unmeasured::NoSource)
 }
 
 /// `some avg10` of a pressure-stall file: the percentage of the last ten seconds in which some task waited for memory.
@@ -151,15 +204,26 @@ pub fn seed_level(value: i32) -> Option<Pressure> {
 const STALE_MS: u64 = 60_000;
 
 /// The last level and when it was set, in one word so that an event and a reader never see half of each other: two
-/// bits of level, the rest milliseconds since the process's first reading.
+/// bits of level (the fourth value: none learned yet), the rest milliseconds since the process's first reading.
 #[cfg(any(target_os = "macos", test))]
 struct Stored(AtomicU64);
 
 #[cfg(any(target_os = "macos", test))]
 impl Stored {
+    /// A store that already knows the level is normal.
+    #[cfg(test)]
     const fn normal() -> Self {
         Self(AtomicU64::new(0))
     }
+
+    /// A store that has learned no level yet: [`Stored::read`] says `None` until one is set.
+    #[cfg(any(target_os = "macos", test))]
+    const fn unset() -> Self {
+        Self(AtomicU64::new(Self::UNSET))
+    }
+
+    /// The level bits of a store that has learned nothing.
+    const UNSET: u64 = 3;
 
     fn pack(level: Pressure, ms: u64) -> u64 {
         let code = match level {
@@ -170,11 +234,12 @@ impl Stored {
         (ms.min(u64::MAX >> 2) << 2) | code
     }
 
-    fn unpack(word: u64) -> (Pressure, u64) {
+    fn unpack(word: u64) -> (Option<Pressure>, u64) {
         let level = match word & 3 {
-            1 => Pressure::Warn,
-            2 => Pressure::Critical,
-            _ => Pressure::Normal,
+            0 => Some(Pressure::Normal),
+            1 => Some(Pressure::Warn),
+            2 => Some(Pressure::Critical),
+            _ => None,
         };
         (level, word >> 2)
     }
@@ -183,21 +248,22 @@ impl Stored {
         self.0.store(Self::pack(level, now_ms), Ordering::SeqCst);
     }
 
-    /// The level at `now_ms`. A warning or critical level older than [`STALE_MS`] is checked with `seed`: it stays,
-    /// as if just set, if the system still says pressed, and becomes normal otherwise. An event that arrives
-    /// meanwhile wins.
-    fn read(&self, now_ms: u64, seed: impl FnOnce() -> Option<Pressure>) -> Pressure {
+    /// The level at `now_ms`; `None` while none has been learned. A warning or critical level older than
+    /// [`STALE_MS`] is checked with `seed`: it stays, as if just set, if the system still says pressed, and becomes
+    /// normal otherwise. An event that arrives meanwhile wins.
+    fn read(&self, now_ms: u64, seed: impl FnOnce() -> Option<Pressure>) -> Option<Pressure> {
         let old = self.0.load(Ordering::SeqCst);
         let (level, set_at) = Self::unpack(old);
+        let level = level?;
         if level == Pressure::Normal || now_ms.saturating_sub(set_at) <= STALE_MS {
-            return level;
+            return Some(level);
         }
         let kept = match seed() {
             Some(Pressure::Warn | Pressure::Critical) => level,
             Some(Pressure::Normal) | None => Pressure::Normal,
         };
         match self.0.compare_exchange(old, Self::pack(kept, now_ms), Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => kept,
+            Ok(_) => Some(kept),
             Err(newer) => Self::unpack(newer).0,
         }
     }
@@ -215,7 +281,7 @@ mod macos {
     /// `DISPATCH_MEMORYPRESSURE_NORMAL | _WARN | _CRITICAL` (dispatch/source.h).
     const ALL_LEVELS: usize = 0x1 | 0x2 | 0x4;
 
-    pub static STORED: Stored = Stored::normal();
+    pub static STORED: Stored = Stored::unset();
 
     unsafe extern "C" {
         /// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` is this symbol's address; its contents are never read.
@@ -334,17 +400,17 @@ mod tests {
     fn a_warning_is_checked_again_after_a_minute() {
         let stored = Stored::normal();
         let unasked = || panic!("not stale");
-        assert_eq!(stored.read(u64::MAX, unasked), Pressure::Normal, "normal is never stale");
+        assert_eq!(stored.read(u64::MAX, unasked), Some(Pressure::Normal), "normal is never stale");
         stored.set(Pressure::Critical, 1_000);
-        assert_eq!(stored.read(60_999, unasked), Pressure::Critical, "59.999 s");
-        assert_eq!(stored.read(61_000, unasked), Pressure::Critical, "60 s");
+        assert_eq!(stored.read(60_999, unasked), Some(Pressure::Critical), "59.999 s");
+        assert_eq!(stored.read(61_000, unasked), Some(Pressure::Critical), "60 s");
         // still pressed: it stays, and is not asked about again for another minute
-        assert_eq!(stored.read(61_001, || Some(Pressure::Warn)), Pressure::Critical);
-        assert_eq!(stored.read(121_001, unasked), Pressure::Critical);
-        assert_eq!(stored.read(121_002, || Some(Pressure::Normal)), Pressure::Normal);
-        assert_eq!(stored.read(u64::MAX, unasked), Pressure::Normal);
+        assert_eq!(stored.read(61_001, || Some(Pressure::Warn)), Some(Pressure::Critical));
+        assert_eq!(stored.read(121_001, unasked), Some(Pressure::Critical));
+        assert_eq!(stored.read(121_002, || Some(Pressure::Normal)), Some(Pressure::Normal));
+        assert_eq!(stored.read(u64::MAX, unasked), Some(Pressure::Normal));
         stored.set(Pressure::Warn, 0);
-        assert_eq!(stored.read(60_001, || None), Pressure::Normal, "a level that can't be checked is let go");
+        assert_eq!(stored.read(60_001, || None), Some(Pressure::Normal), "a level that can't be checked is let go");
     }
 
     #[test]
@@ -355,14 +421,120 @@ mod tests {
             stored.set(Pressure::Critical, 100_000);
             Some(Pressure::Normal)
         });
-        assert_eq!(level, Pressure::Critical);
+        assert_eq!(level, Some(Pressure::Critical));
+    }
+
+    /// Where the start-up read failed no level is known: that is `None`, not a guess of normal. The first event (or
+    /// read) that does know sets it.
+    #[test]
+    fn a_store_that_has_learned_nothing_is_unknown() {
+        let unasked = || panic!("nothing to check");
+        let stored = Stored::unset();
+        assert_eq!(stored.read(0, unasked), None);
+        assert_eq!(stored.read(u64::MAX, unasked), None, "it does not age into normal");
+        stored.set(Pressure::Normal, 5);
+        assert_eq!(stored.read(5, unasked), Some(Pressure::Normal));
+        // a store that knows normal is not unknown
+        assert_eq!(Stored::normal().read(0, unasked), Some(Pressure::Normal));
+    }
+
+    #[test]
+    fn a_stored_word_keeps_every_level_and_saturates_a_huge_time() {
+        for level in [Pressure::Normal, Pressure::Warn, Pressure::Critical] {
+            assert_eq!(Stored::unpack(Stored::pack(level, 121_002)), (Some(level), 121_002), "{level:?}");
+        }
+        // past 62 bits the time saturates; it must not wrap round to 0 (which would look just set)
+        let (level, ms) = Stored::unpack(Stored::pack(Pressure::Warn, 1 << 62));
+        assert_eq!(level, Some(Pressure::Warn));
+        assert_eq!(ms, (1 << 62) - 1);
+        assert_eq!(Stored::unpack(Stored::pack(Pressure::Critical, u64::MAX)), (Some(Pressure::Critical), u64::MAX >> 2));
+    }
+
+    /// A stall file's reading carries whose file it is: only the process's own cgroup's is trusted.
+    #[test]
+    fn a_stall_file_reading_carries_its_trust() {
+        let warn = "some avg10=12.00 avg60=0.00 avg300=0.00 total=0\n";
+        assert_eq!(reading_of_stall_file(warn, true), Ok((Pressure::Warn, Trust::Trusted)));
+        assert_eq!(reading_of_stall_file(warn, false), Ok((Pressure::Warn, Trust::Advisory)));
+        assert_eq!(reading_of_stall_file("some avg10=3.00\n", true), Ok((Pressure::Normal, Trust::Trusted)));
+        assert_eq!(reading_of_stall_file("some avg10=40.00\n", false), Ok((Pressure::Critical, Trust::Advisory)));
+    }
+
+    /// A scratch file removed on drop.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn with(name: &str, text: Option<&str>) -> Scratch {
+            let path = std::env::temp_dir().join(format!("lcc-sysmem-pressure-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            if let Some(text) = text {
+                std::fs::write(&path, text).expect("a scratch file");
+            }
+            Scratch(path)
+        }
+
+        fn file(&self, own_cgroup: bool) -> Option<crate::limits::PressureFile> {
+            Some(crate::limits::PressureFile { path: self.0.clone(), own_cgroup })
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Every way a Linux reading can be missing says which way it was, and none of them is a level: the consumer
+    /// must not be able to read "not measured" as "normal".
+    #[test]
+    fn a_missing_stall_reading_says_why_it_is_missing() {
+        // no file applies (a cgroup v1 limit has none)
+        assert_eq!(reading_of_file(None), Err(Unmeasured::NoFile));
+        // the file is not there (pressure-stall information off in the kernel, a cgroup without `memory.pressure`)
+        let gone = Scratch::with("gone", None);
+        assert_eq!(reading_of_file(gone.file(true)), Err(Unmeasured::Unreadable));
+        // a folder where the file should be cannot be read as text either
+        let folder = std::env::temp_dir();
+        assert_eq!(reading_of_file(Some(crate::limits::PressureFile { path: folder, own_cgroup: true })), Err(Unmeasured::Unreadable));
+        // the file is there but is not the format this code knows: no `some` line, no `avg10=`, not a number, out of range
+        for (i, text) in ["", "full avg10=5.00\n", "some avg60=5.00\n", "some avg10=lots\n", "some avg10=101.00\n"].into_iter().enumerate() {
+            let bad = Scratch::with(&format!("bad{i}"), Some(text));
+            assert_eq!(reading_of_file(bad.file(true)), Err(Unmeasured::Unparseable), "{text:?}");
+        }
+        // and a good file is a reading, with its trust
+        let good = Scratch::with("good", Some("some avg10=12.00 avg60=0.00 avg300=0.00 total=0\n"));
+        assert_eq!(reading_of_file(good.file(true)), Ok((Pressure::Warn, Trust::Trusted)));
+        assert_eq!(reading_of_file(good.file(false)), Ok((Pressure::Warn, Trust::Advisory)));
+    }
+
+    /// The macOS reading: not listening and nothing learned are each their own "unmeasured", and only a learned level
+    /// is a reading (a store that guessed normal would hide the first two).
+    #[test]
+    fn a_store_gives_a_level_only_when_it_is_listening_and_has_learned_one() {
+        let unasked = || panic!("nothing to check");
+        let blank = Stored::unset();
+        assert_eq!(level_of_store(false, &blank, 0, unasked), Err(Unmeasured::SourceNotStarted));
+        assert_eq!(level_of_store(true, &blank, 0, unasked), Err(Unmeasured::NoLevelYet));
+        let learned = Stored::unset();
+        learned.set(Pressure::Warn, 10);
+        assert_eq!(level_of_store(true, &learned, 10, unasked), Ok(Pressure::Warn));
+        // not listening wins over a level that is there: the source is the thing that is missing
+        assert_eq!(level_of_store(false, &learned, 10, unasked), Err(Unmeasured::SourceNotStarted));
+        // a store that was set to normal on purpose is a reading
+        assert_eq!(level_of_store(true, &Stored::normal(), 0, unasked), Ok(Pressure::Normal));
     }
 
     #[test]
     fn only_a_limited_cgroups_own_file_is_trusted() {
         assert_eq!(trust_of_linux_file(true), Trust::Trusted);
         assert_eq!(trust_of_linux_file(false), Trust::Advisory, "the system's file");
-        assert_eq!(MACOS_TRUST, Trust::Advisory, "the events come about two minutes late");
+    }
+
+    /// The decision of 2026-12-17: macOS events come about two minutes late, so they are only ever shown. A change
+    /// to `Trusted` needs the measurements the decision asks for, not just this line.
+    #[test]
+    fn a_mac_reading_is_never_acted_on() {
+        assert_ne!(MACOS_TRUST, Trust::Trusted);
     }
 
     /// Lines read from the 2 GiB container on 2026-12-17 (`tools/x3-pressure` in the lab repo): a full clean cache,
@@ -386,13 +558,23 @@ mod tests {
         }
     }
 
+    /// The wiring, not just the store: the real macOS store starts with no level learned, so before the source has
+    /// been started the answer is "unmeasured", never a guessed normal; once started, the start-up read fills it and
+    /// the reading is advisory. This test is the only one in this binary that starts the source, so what it sees
+    /// first is the store as it was built.
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_mac_has_a_reading() {
+    fn a_mac_has_no_level_until_it_has_learned_one_and_then_a_reading() {
+        let unasked = || panic!("nothing to check");
+        assert_eq!(macos::STORED.read(0, unasked), None, "the store the source writes to starts with no level");
         watch_pressure();
-        let reading = pressure().expect("the source is created");
-        assert_eq!(reading.trust, MACOS_TRUST);
-        assert!(macos::seed().is_some(), "the system reports a level");
+        assert!(macos::watching(), "the source is created");
+        // (the level itself is the host's; whether the system answers the start-up read is the host's too)
+        if macos::seed().is_some() {
+            let reading = try_pressure().expect("a level was learned at start-up");
+            assert_eq!(reading.trust, MACOS_TRUST);
+            assert!(pressure().is_some());
+        }
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]

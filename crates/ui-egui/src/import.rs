@@ -98,6 +98,11 @@ pub struct ImportDialog {
     pub keywords: String,
     /// Copy: destination folder ("" = the library's Originals/).
     pub destination: String,
+    /// Copy: a folder made inside the destination, the organized folders inside it (Lightroom
+    /// Classic's Into Subfolder): [`ImportDialog::subfolder`].
+    pub into_subfolder: bool,
+    /// Copy: the subfolder's name (kept while Into Subfolder is off).
+    pub subfolder: String,
     /// Copy: `date` (YYYY/YYYY-MM-DD), `month`, `flat` or `custom` ([`ImportDialog::folder_template`]).
     pub organize: String,
     /// Copy, `custom`: the folder template, e.g. `{date:%Y}/{date:%Y%m%d}`.
@@ -387,6 +392,9 @@ impl ImportDialog {
             if !self.destination.trim().is_empty() {
                 *params.field_mut("destination") = json!(self.destination.trim());
             }
+            if let Some(sub) = self.subfolder_param()? {
+                *params.field_mut("subfolder") = json!(sub);
+            }
             if let Some(o) = self.organize_param()? {
                 *params.field_mut("organize") = json!(o);
             }
@@ -399,6 +407,17 @@ impl ImportDialog {
             }
         }
         Ok(params)
+    }
+
+    /// The `subfolder` param: the name, while Into Subfolder is on.
+    pub fn subfolder_param(&self) -> Result<Option<String>, String> {
+        if !self.into_subfolder {
+            return Ok(None);
+        }
+        if let Some(e) = lcc_engine::import::subfolder_error(&self.subfolder) {
+            return Err(e);
+        }
+        Ok(Some(self.subfolder.trim().to_string()))
     }
 
     pub fn organize_param(&self) -> Result<Option<String>, String> {
@@ -1892,6 +1911,21 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
                 d.destination.clear();
             }
         });
+        // Lightroom Classic's Into Subfolder: one folder inside the destination, the Folders below inside it
+        field(ui, "Into Subfolder", |ui| {
+            let r = ui.checkbox(&mut d.into_subfolder, "");
+            register(ui.ctx(), "check:importSubfolder", r.rect);
+            let r = ui.add_enabled(
+                d.into_subfolder,
+                egui::TextEdit::singleline(&mut d.subfolder).hint_text(crate::i18n::tr("Subfolder name")).desired_width(220.0),
+            );
+            register(ui.ctx(), "field:importSubfolder", r.rect);
+        });
+        if d.into_subfolder
+            && let Some(e) = lcc_engine::import::subfolder_error(&d.subfolder)
+        {
+            ui.label(egui::RichText::new(e).color(Tokens::get(ui.ctx()).caution).small());
+        }
         field(ui, "Folders", |ui| {
             let opts = [
                 ("date", "By day (YYYY/YYYY-MM-DD)"),
@@ -1965,14 +1999,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
             tag_help(ui, "importRename", &mut d.rename, rename_id, TemplateKind::Rename);
         }
         unknown_tags_warning(ui, &d.rename, TemplateKind::Rename);
-        // where {seq} starts; the last import with renaming leaves the next number here
-        if !d.rename.trim().is_empty() {
-            d.rename_start = d.rename_start.clamp(1, RENAME_START_MAX);
-            field(ui, "Start at", |ui| {
-                let r = ui.add(egui::DragValue::new(&mut d.rename_start).range(1..=RENAME_START_MAX));
-                register(ui.ctx(), "field:importRenameStart", r.rect);
-            });
-        }
         if let Some(example) = example_destination(app, d) {
             let t = Tokens::get(ui.ctx());
             let r = ui.label(egui::RichText::new(crate::i18n::tr_format!("Example: {example}", example = example)).color(t.text_dim));
@@ -2591,6 +2617,7 @@ pub fn example_destination(app: &LccApp, d: &ImportDialog) -> Option<String> {
     };
     let sep = std::path::MAIN_SEPARATOR_STR;
     let mut parts = vec![root];
+    parts.extend(d.subfolder_param().ok().flatten().and_then(|n| lcc_engine::import::subfolder_folder(&n)));
     parts.extend(organize.folders(&q));
     parts.push(name);
     Some(parts.join(sep))
@@ -2998,6 +3025,27 @@ pub(crate) fn auto_import_take(app: &mut LccApp, r: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Into Subfolder: the name goes to the import while the box is on, and the example path shows
+    /// it between the destination and the organized folders; a path is refused before anything runs.
+    #[test]
+    fn into_subfolder_goes_to_the_import_and_the_example() {
+        let app = crate::LccApp::new(lcc_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let mut d =
+            ImportDialog { copy: true, destination: "/dest".into(), organize: "flat".into(), subfolder: "Trip 2026".into(), ..Default::default() };
+        assert_eq!(d.subfolder_param(), Ok(None), "off: no subfolder, whatever name is kept");
+        d.into_subfolder = true;
+        assert_eq!(d.subfolder_param(), Ok(Some("Trip 2026".into())));
+        d.candidates = vec![lcc_engine::import::ImportCandidate { path: "/card/IMG_1.CR2".into(), name: "IMG_1.CR2".into(), ..Default::default() }];
+        d.checked = vec![true];
+        let sep = std::path::MAIN_SEPARATOR_STR;
+        let example = example_destination(&app, &d).expect("example");
+        assert_eq!(example, ["/dest", "Trip 2026", "IMG_1.CR2"].join(sep));
+        d.subfolder = "a/b".into();
+        assert!(d.subfolder_param().is_err());
+        d.subfolder = "  ".into();
+        assert!(d.subfolder_param().is_err(), "on with no name: said, not ignored");
+    }
 
     #[test]
     fn grid_height_follows_the_window() {

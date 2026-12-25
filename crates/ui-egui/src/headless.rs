@@ -681,7 +681,7 @@ mod tests {
         let widgets = |h: &mut Headless| h.request("ui.widgets", json!({}), t).to_string();
         h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);
         h.request("ui.set", json!({"module": "develop", "view": "detail", "right": "edit"}), t);
-        h.app.ui.open_sections = vec!["detail".to_string()];
+        h.app.ui.only_sections_open(&["detail"]);
         h.settle(SETTLE);
         h.step();
         h.step();
@@ -737,7 +737,7 @@ mod tests {
         let jpeg = add(&mut h, 2, "IMG_0002.jpg", "JPEG", MediaKind::Image, None);
         let raw = add(&mut h, 3, "DSC_0003.NEF", "NEF", MediaKind::Raw, None);
         h.request("ui.set", json!({"module": "develop", "view": "detail", "right": "edit"}), t);
-        h.app.ui.open_sections = vec!["detail".to_string()];
+        h.app.ui.only_sections_open(&["detail"]);
         let shown = |h: &mut Headless, id: PhotoId| {
             h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);
             h.settle(SETTLE);
@@ -775,7 +775,7 @@ mod tests {
         p.kind = MediaKind::Image;
         h.app.session.commit("setup", Op::AddPhoto { photo: Box::new(p) }).unwrap();
         h.request("ui.set", json!({"view": "detail"}), t);
-        h.app.ui.open_sections = vec!["detail".to_string()];
+        h.app.ui.only_sections_open(&["detail"]);
         h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);
         h.settle(SETTLE);
         h.step();
@@ -2805,6 +2805,7 @@ mod tests {
     fn preset_hover_previews_and_create_preset_groups() {
         let mut h = demo([1400.0, 900.0]);
         let t = Duration::from_secs(10);
+        crate::tests_panels::hide_catalog_and_folders(&mut h.app);
         h.request("ui.set", json!({"view": "detail"}), t);
         // (preset groups start folded)
         let groups: Vec<String> = h.app.session.presets.iter().map(|p| format!("preset:{}", p.group)).collect();
@@ -2872,6 +2873,7 @@ mod tests {
     fn presets_panel_with_thousands_of_presets_builds_only_visible_rows() {
         let mut h = demo([1400.0, 900.0]);
         let t = Duration::from_secs(10);
+        crate::tests_panels::hide_catalog_and_folders(&mut h.app);
         let many = (0..5000)
             .map(|i| lcc_develop::Preset {
                 id: format!("user.big.{i}"),
@@ -2935,12 +2937,19 @@ mod tests {
         assert_eq!(r["ok"], true, "{r}");
         let smart = h.app.session.catalog.albums().find(|a| a.is_smart()).expect("smart album").id;
         assert_eq!(h.app.session.catalog.album_count(smart), n);
+        assert_eq!(h.app.session.source, lcc_engine::LibrarySource::Album(smart), "the new collection is shown");
+        // back to every photo for the rest
+        h.app.session.execute("library.source", &json!({"kind": "all"})).unwrap();
+        h.step();
         let r = h.request("ui.clickWidget", json!({"id": "dropdown:filter-faces"}), t);
         assert_eq!(r["ok"], true, "dropdown:filter-faces: {r}");
         h.request("engine.execute", json!({"command": "library.filter", "params": {"faces": "1"}}), t);
         assert_eq!(h.app.session.filter.faces.as_deref(), Some("1"));
         let chips = lcc_engine::filter_chips(&h.app.session.filter, &h.app.session.catalog);
         assert!(chips.iter().any(|c| c.label == "Faces: 1"));
+        // (the dropdown is still open: a click away from it would only close it)
+        h.request("ui.key", json!({"key": "Escape"}), t);
+        h.step();
         h.request("ui.clickWidget", json!({"id": "button:filterClear"}), t);
         assert_eq!(h.app.session.filter, Default::default());
         assert_eq!(h.app.session.visible_cloned().len(), all);
@@ -3454,6 +3463,50 @@ mod tests {
         let written = std::fs::read_dir(&out).unwrap().next().unwrap().unwrap().path();
         assert!(std::fs::read(&written).unwrap().starts_with(&[0xFF, 0xD8]), "{written:?} is a JPEG");
         let _ = std::fs::remove_dir_all(&out);
+    }
+
+    /// The desktop app's `app.export` remembers an export through the one function every front end calls
+    /// (`Session::remember_export`), as the headless backend does (`lcc-mcp`'s
+    /// `a_headless_export_is_remembered_as_every_front_end_remembers_it`). The two differ in one intended way: the
+    /// app has no default size (an `app.export` with no size writes full size; the MCP tool and the headless backend
+    /// are what default it to 3000 px), so it passes none, and a size-less export remembers no size.
+    #[test]
+    fn an_app_export_is_remembered_as_every_front_end_remembers_it() {
+        let out = lcc_testkit::TempDir::new("lc-export-remembered");
+        let mut h = demo([1200.0, 900.0]);
+        let t = Duration::from_secs(10);
+        h.app.services.write = Some(Box::new(|p: &str, bytes: &[u8]| lcc_engine::export::write_file(p, bytes)));
+        let ids: Vec<lcc_catalog::PhotoId> = h.app.session.visible_cloned().into_iter().take(2).collect();
+        let mut reference = lcc_engine::Session::with_demo();
+        let dir = out.join("folder").to_string_lossy().to_string();
+        let named = json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "dir": dir, "format": "png"});
+        for call in [json!({"longEdge": 32}), json!({})] {
+            let mut p = named.clone();
+            p.as_object_mut().unwrap().extend(call.as_object().unwrap().clone());
+            let r = h.request("engine.execute", json!({"command": "app.export", "params": p.clone()}), t);
+            assert_eq!(r["ok"], true, "{r}");
+            reference.remember_export(&p, &dir, false, &ids);
+            assert_eq!(h.app.session.last_export, reference.last_export, "{p}");
+            assert_eq!(h.app.session.previous_export, reference.previous_export);
+        }
+        assert!(h.app.session.last_export.as_ref().is_some_and(|l| l.get("longEdge").is_none()), "a size-less app export remembers no size");
+        // ... because it wrote none: the photo at its own full (cropped) size, where the tool and the headless backend write 3000 px
+        let full = lcc_engine::export::output_size(h.app.session.catalog.photo(ids[0]).unwrap(), &lcc_engine::export::ExportOptions::default());
+        let written = h.request(
+            "engine.execute",
+            json!({"command": "app.export", "params": {"ids": [ids[0].0], "dir": dir, "format": "png", "conflict": "overwrite"}}),
+            t,
+        );
+        assert_eq!(written["ok"], true, "{written}");
+        let file = &written["result"]["files"][0];
+        assert_eq!((file["width"].as_u64(), file["height"].as_u64()), (Some(full.0 as u64), Some(full.1 as u64)), "{written}");
+        // no folder named: the folder of the last export (the app's own rule), remembered as the folder it went to
+        let p = json!({"ids": [ids[0].0], "format": "png", "longEdge": 32});
+        let r = h.request("engine.execute", json!({"command": "app.export", "params": p.clone()}), t);
+        assert_eq!(r["ok"], true, "{r}");
+        reference.remember_export(&p, &dir, false, &ids[..1]);
+        assert_eq!(h.app.session.last_export, reference.last_export);
+        assert_eq!(h.app.session.last_export.as_ref().and_then(|l| l["dir"].as_str()), Some(dir.as_str()));
     }
 
     /// #1800: a foreground `app.export` goes on past a photo that fails, as the MCP export does: every other photo is
@@ -4598,7 +4651,7 @@ mod tests {
         h.request("ui.set", json!({"view": "detail", "right": "edit"}), t);
         let r = h.request("engine.execute", json!({"command": "develop.set", "params": {"values": {"grain.amount": 40.0}}}), t);
         assert_eq!(r["ok"], true, "{r}");
-        h.app.ui.open_sections = vec!["effects".to_string()];
+        h.app.ui.only_sections_open(&["effects"]);
         h.settle(SETTLE);
         let amount = |h: &Headless| h.app.session.develop_of(h.app.session.active().unwrap()).unwrap().grain.amount;
         let slider = h.app.widgets.iter().find(|(id, _)| id == "slider:grain.amount").map(|(_, r)| *r).expect("the Grain slider");

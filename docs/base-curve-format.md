@@ -6,7 +6,7 @@ A **base curve** replaces a raw photo's base tone (camera look tone or generic r
 
 - Folder: `<config>/base-curves` (`%APPDATA%\Chromaforge\base-curves` or `<exe>\ChromaforgeData\base-curves` portable) or `CHROMAFORGE_BASE_CURVES`.
 - Filename `<name>.json` → photo stores id `base:<name>`. Named `Linear.json` / `Soft shoulder.json` overrides bundled curve.
-- Ignored with warning if >1 MB, invalid, or unsupported newer version. Missing file keeps id, warns in UI/export, falls back to default base tone, and resumes when restored.
+- Ignored with warning if >1 MB, invalid, or unsupported newer version. The picker's **Refresh** rescans the folder and says in a message how many files were not used and why (the first three reasons). The picker lists the first 200 curves and ends with `N more…`; its filter box (from nine curves) searches all of them. Missing file keeps id, warns in UI/export, falls back to default base tone, and resumes when restored.
 - File content is hashed into photo settings hash (replacing file refreshes previews).
 
 ## Bundled curves

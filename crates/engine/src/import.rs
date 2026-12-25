@@ -47,12 +47,16 @@ pub const EXTENSIONS: &[&str] = &[
     "heic", "heif", "avif", // a HEIC without the `heif` feature is reported as failed
     "iiq", "crw", "mrw", "x3f", "kdc", "mos", "erf", "3fr", "fff", "mef", "gpr",
     // FITS, the format of astrophotography cameras and software (issue #1604)
-    "fits", "fit", "fts", // video clips (MediaKind::Video; see VIDEO_EXTENSIONS)
-    "mp4", "m4v", "mov", "mkv", "webm", "mts", "m2ts", "3gp", "mxf",
+    "fits", "fit", "fts", // video clips (MediaKind::Video; the same list as VIDEO_EXTENSIONS, pinned by a test)
+    "mp4", "m4v", "mov", "mkv", "webm", "mts", "m2ts", "3gp", "mxf", "mpg", "mpeg", "vob", "m2v",
 ];
 
-/// Video clip extensions (lower case): imported as [`MediaKind::Video`].
-pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "mts", "m2ts", "3gp", "mxf"];
+/// Video clip extensions (lower case): imported as [`MediaKind::Video`]. The one list of what is a video by
+/// name: file import, dropped bytes and a Lightroom catalog's videos ([`crate::lightroom_catalog`]) all ask it.
+/// It names containers `lcc-video` opens (which sniffs the content, not the extension, so the list is only the
+/// front door): MP4/MOV family, Matroska, MPEG-TS (`.mts`/`.m2ts`; not `.ts`, which is TypeScript's), MPEG program
+/// streams and MXF. AVI and WMV are not here: nothing opens them, so they are not offered.
+pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "mts", "m2ts", "3gp", "mxf", "mpg", "mpeg", "vob", "m2v"];
 
 /// Whether a file name's extension is a video clip's.
 pub fn is_video_name(name: &str) -> bool {
@@ -121,6 +125,11 @@ pub struct ImportOptions {
     pub local: bool,
     /// Copy: where the copies go (default: the library's `Originals/`).
     pub destination: Option<String>,
+    /// Copy: one folder made inside the destination, the organized folders inside it (Lightroom
+    /// Classic's Into Subfolder): `Trip 2026` puts a By-day import under
+    /// `<destination>/Trip 2026/2026/2026-10-31/`. A plain name, made safe as a folder level is
+    /// ([`subfolder_error`] first).
+    pub subfolder: Option<String>,
     /// Copy: the folders inside the destination.
     pub organize: Organize,
     /// Copy: a file-name template for the copies ([`crate::rename::expand`] tokens: `{name}`,
@@ -1554,7 +1563,10 @@ pub fn scan_with_subfolders(input: ScanInput, paths: &[String], progress: &ScanP
 pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &ScanProgress) -> ScanOutput {
     use std::sync::atomic::Ordering::Relaxed;
     let by_path = library_files(&input.library, &files);
-    let todo: Vec<String> = files.iter().filter(|f| !by_path.contains_key(Path::new(f))).cloned().collect();
+    // a browsed record without hashes (a browse hashes nothing, issue #2522) is read like a new file:
+    // its content decides whether it is a duplicate
+    let unhashed = |f: &String| by_path.get(Path::new(f)).is_some_and(|(_, c, h)| c.local && h.is_none());
+    let todo: Vec<String> = files.iter().filter(|f| !by_path.contains_key(Path::new(f)) || unhashed(f)).cloned().collect();
     progress.total.store(todo.len(), Relaxed);
     // probes from a preceding `scan` are reused when the file is unchanged (same size and modification time);
     // (a file that can't be looked at counts as unchanged; one that can is reused only as it was, size and
@@ -1582,8 +1594,17 @@ pub(crate) fn scan_files(mut input: ScanInput, files: Vec<String>, progress: &Sc
             let mut c = c.clone();
             c.name = Path::new(&f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone());
             // a browsed file the library has the content of (or an earlier file here promotes) is a duplicate
+            // (the probe read here is kept for the import that follows, as a new file's is)
+            let read = match probes.remove(&f) {
+                Some(Ok(info)) if c.local && hash.is_none() => {
+                    let h = info.content_hash.clone();
+                    kept.insert(f.clone(), info);
+                    h
+                }
+                _ => None,
+            };
             if c.local
-                && let Some(h) = hash
+                && let Some(h) = hash.as_ref().or(read.as_ref())
             {
                 match seen_hash.get(h) {
                     Some(existing) => {
@@ -1819,10 +1840,25 @@ pub struct Prepared {
     items: Vec<PreparedItem>,
 }
 
+/// The hashes an import's read of a file gave (its full probe's): what a browsed record a browse left
+/// without them takes when it joins the library (issue #2522). Empty for a record that has them.
+#[derive(Clone, Debug, Default)]
+struct ReadHashes {
+    content: Option<String>,
+    sha1: Option<String>,
+}
+
+impl ReadHashes {
+    fn of(info: &ProbeInfo) -> ReadHashes {
+        ReadHashes { content: info.content_hash.clone(), sha1: info.sha1.clone() }
+    }
+}
+
 #[derive(Debug)]
 enum PreparedItem {
-    /// A Local (browsed) record imported for real.
-    Promote(PhotoId),
+    /// A Local (browsed) record imported for real, with the hashes this import's read of its file gave
+    /// when the browse left it without them (issue #2522).
+    Promote(PhotoId, ReadHashes),
     Duplicate {
         path: String,
         existing: Option<PhotoId>,
@@ -1951,7 +1987,7 @@ impl Prepared {
                     out.push(i.path.clone());
                 }
                 PreparedItem::Interrupted(..)
-                | PreparedItem::Promote(_)
+                | PreparedItem::Promote(..)
                 | PreparedItem::Duplicate { .. }
                 | PreparedItem::Failed(..)
                 | PreparedItem::Kept(_) => {}
@@ -2030,6 +2066,37 @@ impl Prepared {
     }
 }
 
+/// Why `name` can't be an import's subfolder ([`ImportOptions::subfolder`]), if it can't: it is one
+/// folder name, not a path.
+pub fn subfolder_error(name: &str) -> Option<String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Some("the subfolder has no name".into());
+    }
+    if n.contains(['/', '\\']) {
+        return Some("the subfolder is one folder name (for more levels, choose Folders ▸ Custom…)".into());
+    }
+    if matches!(n, "." | "..") || subfolder_name(Some(n)).is_none() {
+        return Some("the subfolder needs a name a folder can have".into());
+    }
+    None
+}
+
+/// The folder an import's subfolder `name` makes ([`ImportOptions::subfolder`]): what the Import
+/// window's example shows. `None`: a name with nothing left.
+pub fn subfolder_folder(name: &str) -> Option<String> {
+    subfolder_name(Some(name))
+}
+
+/// The folder an import's subfolder `name` makes: trimmed and made a safe folder name (as a folder
+/// template's levels are); `None` for no subfolder, or a name with nothing left.
+fn subfolder_name(name: Option<&str>) -> Option<String> {
+    let n = name.map(str::trim).filter(|n| !n.is_empty())?;
+    let safe = crate::rename::portable_name(n, '-');
+    let safe = safe.trim_matches(['.', ' ']);
+    (!safe.is_empty() && safe != "..").then(|| safe.to_string())
+}
+
 fn normalize_import_path(path: &str) -> String {
     let path = path.replace('\\', "/");
     if cfg!(windows) { path.to_lowercase() } else { path }
@@ -2056,7 +2123,11 @@ impl ImportJob {
             .as_deref()
             .filter(|d| !d.trim().is_empty())
             .map(std::path::PathBuf::from)
-            .or_else(|| lib_dir.as_ref().map(|l| l.join("Originals")));
+            .or_else(|| lib_dir.as_ref().map(|l| l.join("Originals")))
+            .map(|root| match subfolder_name(opts.subfolder.as_deref()) {
+                Some(sub) => root.join(sub),
+                None => root,
+            });
         if matches!(mode, ImportMode::Copy | ImportMode::Move) && copy_root.is_none() {
             return Err(crate::EngineError::Other("copying or moving needs a destination folder or an open catalog".into()));
         }
@@ -2064,6 +2135,9 @@ impl ImportJob {
         // browsing a folder shows its files (Local records for every one of them): no companions
         // there, the pairing is for what joins the library
         let companions = !opts.local && opts.companions.unwrap_or_else(|| s.raw_jpeg_companions());
+        // browsing describes files from their headers and hashes nothing (issue #2522): the import
+        // that takes them reads them again ([`ImportJob::known`])
+        let probe = if opts.local { s.media.browse_probe.clone().or_else(|| s.media.file_probe.clone()) } else { s.media.file_probe.clone() };
         Ok(ImportJob {
             seq: Some(opts.rename_start.max(1)),
             opts,
@@ -2074,7 +2148,7 @@ impl ImportJob {
             by_path: HashMap::new(),
             by_hash: HashMap::new(),
             trashed_hash: HashMap::new(),
-            probe: s.media.file_probe.clone(),
+            probe,
             file_bytes: s.media.file_bytes.clone(),
             cache: std::mem::take(&mut s.import_probes),
             naming: s.xmp.naming,
@@ -2209,9 +2283,13 @@ impl ImportJob {
     }
 
     /// The number the next file would get for `{seq}`: one above the highest assigned so far.
-    /// `None` while none has been assigned (no rename template, an import that adds in place, or only
-    /// duplicates so far) and once the last representable number is used.
+    /// `None` while none has been assigned (no rename template or one without `{seq}`, an import that
+    /// adds in place, or only duplicates so far) and once the last representable number is used.
     pub(crate) fn rename_next(&self) -> Option<usize> {
+        // (every renamed file counts `seq` up, but only a template with `{seq}` writes it)
+        if !self.opts.rename.as_deref().is_some_and(crate::rename::uses_seq) {
+            return None;
+        }
         self.seq.filter(|n| *n > self.opts.rename_start.max(1))
     }
 
@@ -2439,6 +2517,9 @@ impl ImportJob {
         match self.by_path.get(f) {
             None => Known::New,
             Some((id, true, hash)) if !self.opts.local && self.transfers(f) => Known::Follows { id: *id, hash: hash.as_deref() },
+            // browsed without hashes (issue #2522): read like a file that is copied, the record
+            // following it where it is, so the duplicate check and the record get its hashes
+            Some((id, true, None)) if !self.opts.local => Known::Follows { id: *id, hash: None },
             Some((id, true, hash)) if !self.opts.local => Known::Joins { id: *id, hash: hash.as_deref() },
             Some((id, _, _)) => Known::Library(*id),
         }
@@ -2491,7 +2572,7 @@ impl ImportJob {
                 self.by_path.insert(f.clone(), (id, false, hash));
                 self.following.insert(f);
                 self.done.fetch_add(1, Relaxed);
-                Sorted::Item(PreparedItem::Promote(id))
+                Sorted::Item(PreparedItem::Promote(id, ReadHashes::default()))
             }
             Known::Library(id) => {
                 self.done.fetch_add(1, Relaxed);
@@ -2516,7 +2597,10 @@ impl ImportJob {
     /// whether one still holds ([`keep_import_probe`]) is asked of its file's disk by the file's
     /// own job, on its volume ([`probe_all_cached`]), never by planning.
     fn take_cached(&mut self, todo: &[String]) -> HashMap<String, ProbeInfo> {
-        todo.iter().filter_map(|f| self.cache.remove(f).map(|i| (f.clone(), i))).collect()
+        let local = self.opts.local;
+        // a probe without hashes (a browse's, issue #2522) only serves another browse: an import
+        // reads the file again, for its duplicate check, Copy's verification and the record
+        todo.iter().filter_map(|f| self.cache.remove(f).filter(|i| local || i.content_hash.is_some()).map(|i| (f.clone(), i))).collect()
     }
 
     /// The item of a file whose probe failed, in its place: a cause outside the file (a volume
@@ -2647,17 +2731,22 @@ impl ImportJob {
             }
             _ => path.clone(),
         };
-        if let Some(h) = &info.content_hash
-            && !self.opts.import_duplicates
-        {
-            self.by_hash.insert(h.clone(), None);
+        if let Some(h) = &info.content_hash {
+            // a browsed record joining where it is holds its content from now on, as one joined
+            // unread does ([`ImportJob::sort_file`]); a new file is one earlier in this import
+            if promote.is_some() {
+                self.by_hash.insert(h.clone(), promote);
+            } else if !self.opts.import_duplicates {
+                self.by_hash.insert(h.clone(), None);
+            }
         }
         self.done.fetch_add(1, Relaxed);
         Planned {
             kept,
             next: Next::Item(match promote {
-                // (planned for a transfer that turned out not to need one: joins where it is)
-                Some(id) => PreparedItem::Promote(id),
+                // (planned for a transfer that turned out not to need one, or read because a browse
+                // left it without hashes: joins where it is)
+                Some(id) => PreparedItem::Promote(id, ReadHashes::of(&info)),
                 None => PreparedItem::Ready(Box::new(ReadyFile {
                     path,
                     stored,
@@ -2740,13 +2829,39 @@ impl ImportJob {
     }
 }
 
+/// The ops that give browsed record `p` the hashes `read`, from the full probe of its file, when the
+/// browse left it without them (issue #2522: a browse hashes nothing). Its other facts stay.
+fn hash_ops(p: Option<&Photo>, read: &ReadHashes) -> Vec<Op> {
+    let Some(p) = p else { return Vec::new() };
+    let mut ops = Vec::new();
+    if p.content_hash.is_none()
+        && let Some(h) = &read.content
+    {
+        ops.push(Op::SetContent {
+            id: p.id,
+            width: p.width,
+            height: p.height,
+            file_size: p.file_size,
+            content_hash: Some(h.clone()),
+            preview_only: p.preview_only.clone(),
+            preview_checked: p.preview_checked.clone(),
+        });
+    }
+    if p.sha1.is_none()
+        && let Some(sha1) = read.sha1.as_ref().filter(|h| lcc_catalog::is_sha1_hex(h))
+    {
+        ops.push(Op::SetSha1 { id: p.id, sha1: Some(sha1.clone()) });
+    }
+    ops
+}
+
 /// What the library knows of a file before it is read ([`ImportJob::known`]), its content hash
 /// as `H`.
 enum Known<H> {
     /// Not in the library: read, then planned.
     New,
-    /// A browsed (Local) record whose file is copied or moved: read and planned, the record
-    /// following the file.
+    /// A browsed (Local) record whose file is copied or moved, or that a browse left without
+    /// hashes (issue #2522): read and planned, the record following the file.
     Follows { id: PhotoId, hash: Option<H> },
     /// A browsed (Local) record that joins the library where it is, unread.
     Joins { id: PhotoId, hash: Option<H> },
@@ -3384,17 +3499,19 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
     let mut in_place: std::collections::HashSet<String> = Default::default();
     for it in prepared.items {
         match it {
-            PreparedItem::Promote(id) => {
+            PreparedItem::Promote(id, read) => {
                 if s.catalog.photo(id).is_some_and(|p| p.local) {
                     ops.push(Op::SetLocal { id, local: false });
+                    ops.extend(hash_ops(s.catalog.photo(id).map(|p| &**p), &read));
                     promote_ops(s, id, opts, &now, &mut ops);
                 }
                 // "Import as new": a trashed photo with the same content is replaced, as for a new file
                 if let Some(old) = s
                     .catalog
                     .photo(id)
-                    .and_then(|p| p.content_hash.as_ref())
-                    .and_then(|h| trash_content.get(crate::sync::base_hash(h)).map(|(_, id)| id))
+                    .and_then(|p| p.content_hash.clone())
+                    .or_else(|| read.content.clone())
+                    .and_then(|h| trash_content.get(crate::sync::base_hash(&h)).map(|(_, id)| id))
                     && purged.insert(*old)
                 {
                     purge.push(*old);
@@ -3468,6 +3585,8 @@ fn commit_prepared_inner(s: &mut Session, opts: &ImportOptions, now: &str, prepa
                 let format = s.catalog.photo(id).filter(|p| p.format != info.format).map(|_| info.format.clone());
                 ops.push(Op::Relink { id, file_name, source: Source::File { path: stored.clone() }, format });
                 ops.push(Op::SetLocal { id, local: false });
+                // a record browsed without hashes (issue #2522) takes the ones this import's read gave
+                ops.extend(hash_ops(s.catalog.photo(id).map(|p| &**p), &ReadHashes::of(&info)));
                 promote_ops(s, id, opts, &now, &mut ops);
                 // the raw this import added: a companion skipped beside it is its (source path)
                 stored_of.insert(path, id);
@@ -3858,6 +3977,10 @@ impl Session {
         let id = PhotoId(u64::MAX - slot);
         let mut p = Photo::new(id, Source::File { path: c.path.clone() }, &c.name, &c.format, c.width.max(1), c.height.max(1), "");
         p.kind = c.kind;
+        // (the candidate's file size is the content its decode is named for, [`crate::media::photo_source_key`]: a file
+        // replaced under the same path by one of another size is never decoded from the old file's still-held decode.
+        // The thumbnail's own key above takes the size too)
+        p.file_size = c.file_size;
         if let Some(info) = self.import_probes.get(&c.path) {
             p.as_shot_wb = info.as_shot_wb;
             p.embedded_lens = info.embedded_lens.map(Box::new);
@@ -3866,14 +3989,16 @@ impl Session {
         p.develop = std::sync::Arc::new(p.import_defaults());
         let edge = edge.clamp(64, crate::media::SourceLevel::Thumb.max_edge());
         let level = crate::media::SourceLevel::Thumb;
-        let source = self.media.origin_ref(&p.source, level.max_edge());
+        let source = self.media.origin_ref(&p, level.max_edge());
         let key = lcc_preview::Hasher128::new().str(&c.path).u64(c.file_size).u64(edge as u64).finish().0 as u64;
         let small = crate::media::RenderJob {
             drawn_view_cache: false,
             on_screen: false,
             request_id: 0,
             cache_generation: self.media.rendered.generation(),
-            source_key: None,
+            // (None: no catalog photo of this id; the content the decode is named for, and a returned result is held
+            // to, is the one the source reference carries, set from `p` above: [`RenderJob::source_key`])
+            content: None,
             photo: id,
             level,
             source,
@@ -3891,9 +4016,11 @@ impl Session {
             hdr_texels: None,
             superseded: None,
             discard_source: false,
+            load_only: false,
             latest: None,
             kept: None,
             placement: None,
+            larger_face_keys: Vec::new(),
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),
@@ -3992,6 +4119,26 @@ mod prepared_tests {
         let unique: std::collections::HashSet<_> = calibration.iter().collect();
         assert_eq!(calibration.len(), unique.len(), "a duplicate extension would be walked twice");
         assert!(!calibration.contains(&"dng"), "a DNG carries its own matrices and is not fitted to its preview");
+    }
+
+    /// The list of video extensions is the one source of what a video is by name: the import's list
+    /// carries every entry (the folder scan and pickers read that one), each is lower case and listed
+    /// once, and a name is a video exactly when its extension is listed (AVI and WMV, which nothing
+    /// opens, and TypeScript's `.ts` are not).
+    #[test]
+    fn video_extensions_are_import_extensions() {
+        for ext in VIDEO_EXTENSIONS {
+            assert!(EXTENSIONS.contains(ext), "{ext} is not an import extension");
+            assert_eq!(*ext, ext.to_lowercase(), "{ext} must be lower case");
+            assert!(is_video_name(&format!("clip.{ext}")) && is_video_name(&format!("CLIP.{}", ext.to_uppercase())), "{ext}");
+            assert!(is_supported(Path::new(&format!("clip.{ext}"))), "{ext}");
+        }
+        let unique: std::collections::HashSet<_> = VIDEO_EXTENSIONS.iter().collect();
+        assert_eq!(VIDEO_EXTENSIONS.len(), unique.len());
+        for ext in ["avi", "wmv", "ts", "jpg"] {
+            assert!(!is_video_name(&format!("clip.{ext}")), "{ext}");
+        }
+        assert!(!is_video_name("mp4"), "a name without an extension");
     }
 
     /// Nikon's merged pixel-shift NEFX is a raw the app decodes, whatever case its extension is in.
@@ -4234,7 +4381,7 @@ mod prepared_tests {
                 let sorted = job.sort_file(f.to_string(), &mut HashMap::new());
                 let todo = matches!(sorted, Sorted::Todo(_));
                 assert_eq!(may_read, todo && !cached, "local {local}: {f}");
-                let promoted = matches!(sorted, Sorted::Item(PreparedItem::Promote(_)));
+                let promoted = matches!(sorted, Sorted::Item(PreparedItem::Promote(..)));
                 assert_eq!(hash.is_some(), promoted, "local {local}: {f}");
             }
         }

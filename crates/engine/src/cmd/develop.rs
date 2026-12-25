@@ -1,7 +1,10 @@
 //! Develop commands. All operate on the active photo unless `ids` are given (sync).
 
 use lcc_catalog::{Op, PhotoId, Version};
-use lcc_develop::{DevelopSettings, Preset, ProcessVersion, Section, SettingsGroup, SettingsPick, Treatment, Upright, WbMode, controls};
+use lcc_develop::{
+    DevelopSettings, Preset, ProcessVersion, Section, SettingsGroup, SettingsPick, Treatment, Upright, WbMode,
+    controls::{self, CROP_ANGLE_MAX},
+};
 use lcc_geom::{CropGeometry, CropHandle, MIN_CROP_FRACTION, Point, Rect, crop_fit_angle, drag_crop};
 use serde_json::{Value, json};
 
@@ -207,7 +210,7 @@ pub(crate) fn set_crop_of(s: &mut Session, id: PhotoId, c: &str, rect: Option<[f
         }
         d.crop.geometry.rect = r;
     }
-    let angle = angle.map(|a| a.clamp(-45.0, 45.0));
+    let angle = angle.map(|a| a.clamp(-CROP_ANGLE_MAX, CROP_ANGLE_MAX));
     d.crop.geometry = match (rect, angle) {
         // a new angle alone turns the crop as Straighten does (issue #742)
         (None, Some(a)) => d.crop.geometry.with_angle(a, w, h),
@@ -352,14 +355,41 @@ enum Turn {
     AsGiven,
 }
 
+/// Make `d`'s crop `cw × ch` pixels, keeping its centre ([`CropGeometry::reshaped`]). One that may
+/// extend past the photo keeps that reach instead of being pushed inside (issue #861).
+fn reshape_crop(d: &mut DevelopSettings, w: f64, h: f64, cw: f64, ch: f64) {
+    let now = d.crop.geometry;
+    d.crop.geometry = if d.crop.extend && !now.is_largest(w, h) && cw > 0.0 && ch > 0.0 {
+        let c = now.rect_px(w, h).center();
+        CropGeometry { rect: Rect::from_center(c, cw, ch).scale(1.0 / w, 1.0 / h), angle: now.angle }.bounded_extended(w, h)
+    } else {
+        now.reshaped(cw, ch, w, h)
+    };
+}
+
+/// The two crops an X went between, for this session only: a second X goes back to the very crop
+/// there was, also when the first had to move or shrink it. Never saved.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CropSwap {
+    frame: (f64, f64, lcc_geom::Orientation),
+    before: lcc_develop::Crop,
+    after: lcc_develop::Crop,
+}
+
 fn set_aspect(d: &mut DevelopSettings, w: f64, h: f64, aspect: Option<(u32, u32)>, turn: Turn) {
     let r = d.crop.geometry.rect_px(w, h);
     let landscape = if (r.width() - r.height()).abs() > 1e-6 * r.width().max(r.height()) { r.width() > r.height() } else { w >= h };
     let aspect = aspect.map(|(aw, ah)| if turn == Turn::LikeCrop && (aw >= ah) != landscape { (ah, aw) } else { (aw, ah) });
     d.crop.aspect = aspect;
-    let a = aspect.map(|(aw, ah)| aw as f64 / ah as f64);
-    let angle = d.crop.geometry.angle;
-    d.crop.geometry = crop_fit_angle(w, h, angle, a);
+    let Some((aw, ah)) = aspect else { return };
+    // the same area in the new shape (a crop of no size: the largest)
+    let (a, area) = (f64::from(aw) / f64::from(ah), (r.width() * r.height()).max(0.0));
+    let (cw, ch) = ((area * a).sqrt(), (area / a).sqrt());
+    if area > 0.0 && area.is_finite() {
+        reshape_crop(d, w, h, cw, ch);
+    } else {
+        d.crop.geometry = crop_fit_angle(w, h, d.crop.geometry.angle, Some(a));
+    }
 }
 
 /// Another photo is selected besides the active one (Crop to Same Aspect Ratio has someone to act on).
@@ -1007,17 +1037,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "Drag Crop Handle",
             [],
             None,
-            "{handle: topLeft|topRight|bottomRight|bottomLeft|top|right|bottom|left|move | 0..8, from: [x,y], to: [x,y] (normalized, straightened frame), start?: [x0,y0,x1,y1] (default: the current crop), keepRatio?: bool (default false)}: drags a crop handle; stops at the image edge, keeps the opposite edges, honours the aspect lock; keepRatio holds the frame's current proportions for this drag even with the lock off (the UI sends it while Shift is held)",
+            "{handle: topLeft|topRight|bottomRight|bottomLeft|top|right|bottom|left|move | 0..8 | new (draws a new crop from `from` to `to`; with the lock on, `portrait?: bool` stands it upright or lays it flat, default by the longer way of the drag), from: [x,y], to: [x,y] (normalized, straightened frame), start?: [x0,y0,x1,y1] (default: the current crop), keepRatio?: bool (default false)}: drags a crop handle; stops at the image edge, keeps the opposite edges, honours the aspect lock; keepRatio holds the frame's current proportions for this drag even with the lock off (the UI sends it while Shift is held)",
             has_active,
             |s, p| {
                 let id = active(s, "crop.drag")?;
                 let (w, h) = crop_dims(s, id);
+                // (no handle: a new crop is drawn)
                 let handle = match p.get("handle") {
-                    Some(Value::String(n)) => CropHandle::from_name(n),
-                    Some(v) => v.as_u64().and_then(|i| u8::try_from(i).ok()).and_then(CropHandle::from_index),
-                    None => None,
-                }
-                .ok_or_else(|| bad("crop.drag", "unknown handle"))?;
+                    Some(Value::String(n)) if n == "new" => None,
+                    Some(Value::String(n)) => Some(CropHandle::from_name(n).ok_or_else(|| bad("crop.drag", "unknown handle"))?),
+                    Some(v) => Some(
+                        v.as_u64()
+                            .and_then(|i| u8::try_from(i).ok())
+                            .and_then(CropHandle::from_index)
+                            .ok_or_else(|| bad("crop.drag", "unknown handle"))?,
+                    ),
+                    None => return Err(bad("crop.drag", "unknown handle")),
+                };
+                let portrait = p.get("portrait").and_then(Value::as_bool);
                 let point = |k: &str| -> Result<Point> {
                     match numbers(p.get(k)).as_deref() {
                         Some([x, y]) if x.is_finite() && y.is_finite() => Ok(Point::new(*x, *y)),
@@ -1039,6 +1076,19 @@ pub fn specs() -> Vec<CommandSpec> {
                     // orientation is reinterpreted per image, so the frame itself is the truth.
                     // `keepRatio` (Shift held) asks for the same thing for one drag without touching the lock.
                     let ratio = (d.crop.aspect.is_some() || keep_ratio).then(|| start.rect_px(w, h).aspect()).filter(|a| a.is_finite() && *a > 0.0);
+                    let Some(handle) = handle else {
+                        // the lock keeps its two sides, turned the way the drag asks
+                        let ratio = ratio.filter(|_| d.crop.aspect.is_some()).map(|a| {
+                            let upright = portrait.unwrap_or_else(|| lcc_geom::draw_portrait(None, (to.x - from.x) * w, (to.y - from.y) * h));
+                            if (a < 1.0) == upright { a } else { 1.0 / a }
+                        });
+                        d.crop.geometry = lcc_geom::draw_crop(start, from, to, w, h, ratio, d.crop.extend);
+                        let r = d.crop.geometry.rect_px(w, h);
+                        if (r.width() - r.height()).abs() > 1e-6 * r.width().max(r.height()) {
+                            d.crop.aspect = d.crop.aspect.map(|(x, y)| if x != y && (x > y) != (r.width() > r.height()) { (y, x) } else { (x, y) });
+                        }
+                        return Ok(());
+                    };
                     // (Extend Past the Edge lets it reach past the photo, issue #861)
                     d.crop.geometry = if d.crop.extend {
                         lcc_geom::drag_crop_extended(start, handle, from, to, w, h, ratio)
@@ -1059,7 +1109,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let id = active(s, "crop.straighten")?;
                 let (w, h) = crop_dims(s, id);
-                let angle = f64_req(p, "angle", "crop.straighten")?.clamp(-45.0, 45.0);
+                let angle = f64_req(p, "angle", "crop.straighten")?.clamp(-CROP_ANGLE_MAX, CROP_ANGLE_MAX);
                 edit(s, "crop.straighten", "Straighten", |d| {
                     // keep the current crop if it still fits, else shrink it about its centre until it does
                     // (one that may extend past the photo keeps its reach, issue #861)
@@ -1083,7 +1133,7 @@ pub fn specs() -> Vec<CommandSpec> {
             };
             // Same convention as the crop angle (verified: a horizon descending 6° to the right
             // comes out level with angle = level ≈ −6°).
-            let angle = level.clamp(-45.0, 45.0);
+            let angle = level.clamp(-CROP_ANGLE_MAX, CROP_ANGLE_MAX);
             s.execute("crop.straighten", &json!({"angle": (angle * 100.0).round() / 100.0}))?;
             Ok(json!({"changed": true, "angle": angle}))
         }),
@@ -1145,19 +1195,51 @@ pub fn specs() -> Vec<CommandSpec> {
                 })
             }
         ),
-        cmd!("crop.rotateAspect", "Rotate Crop Aspect", [], Some("X"), "{}", has_active, |s, _| {
-            let id = active(s, "crop.rotateAspect")?;
-            let (w, h) = crop_dims(s, id);
-            edit(s, "crop.rotateAspect", "Rotate Crop", |d| {
-                let r = d.crop.geometry.rect_px(w, h);
-                // a degenerate crop has no aspect to rotate: fall back to the image's own
-                let a = Some(r.height() / r.width()).filter(|a| a.is_finite() && *a > 0.0);
-                d.crop.aspect = d.crop.aspect.map(|(x, y)| (y, x));
-                let angle = d.crop.geometry.angle;
-                d.crop.geometry = crop_fit_angle(w, h, angle, a);
-                Ok(())
-            })
-        }),
+        cmd!(
+            "crop.rotateAspect",
+            "Rotate Crop Aspect",
+            [],
+            Some("X"),
+            "{}: swaps the crop's width and height about its centre, moving it and only then shrinking it if it would leave the photo; an uncropped photo takes the largest crop; pressed again it gives back the crop there was",
+            has_active,
+            |s, _| {
+                let id = active(s, "crop.rotateAspect")?;
+                let (w, h) = crop_dims(s, id);
+                let now = s.develop_of(id).unwrap_or_default();
+                let frame = (w, h, now.orientation);
+                let (from, last) = (now.crop, s.crop_swaps.get(&id).copied().filter(|x| x.frame == frame));
+                let back = last.and_then(|x| {
+                    if x.after == from {
+                        Some(x.before)
+                    } else if x.before == from {
+                        Some(x.after)
+                    } else {
+                        None
+                    }
+                });
+                let mut to = from;
+                let done = edit(s, "crop.rotateAspect", "Rotate Crop", |d| {
+                    if let Some(back) = back {
+                        d.crop = back;
+                    } else {
+                        let r = d.crop.geometry.rect_px(w, h);
+                        d.crop.aspect = d.crop.aspect.map(|(x, y)| (y, x));
+                        // a degenerate crop has no shape to turn: the image's own
+                        if r.width() > 0.0 && r.height() > 0.0 && (r.width() * r.height()).is_finite() {
+                            reshape_crop(d, w, h, r.height(), r.width());
+                        } else {
+                            d.crop.geometry = crop_fit_angle(w, h, d.crop.geometry.angle, None);
+                        }
+                    }
+                    to = d.crop;
+                    Ok(())
+                })?;
+                if back.is_none() {
+                    s.crop_swaps.insert(id, CropSwap { frame, before: from, after: to });
+                }
+                Ok(done)
+            }
+        ),
         cmd!("crop.reset", "Reset Crop", [], Some("Cmd+Alt+R"), "{}", has_active, |s, _| {
             edit(s, "crop.reset", "Reset Crop", |d| {
                 d.crop = Default::default();

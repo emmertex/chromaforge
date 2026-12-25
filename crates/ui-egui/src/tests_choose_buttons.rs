@@ -175,7 +175,7 @@ fn welcome_choose_fills_the_location() {
 #[test]
 fn catalog_settings_choose_fills_the_backup_folder() {
     let (mut h, asked) = app();
-    h.app.catalog_ui.dialog = Some(CatalogDialog::Settings { settings: json!({"backup": "never", "backupDir": ""}) });
+    h.app.catalog_ui.dialog = Some(CatalogDialog::Settings { settings: json!({"backup": "weekly", "backupDir": ""}) });
     h.settle(SETTLE);
     click(&mut h, "button:catalogBackupDir");
     answer(&mut h, &asked, PickKind::Folder, &["/backups"]);

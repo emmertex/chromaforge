@@ -341,8 +341,23 @@ fn header_probe_of(format: RawFormat) -> HeaderProbe {
 fn header_probe_reads_samples(format: Option<RawFormat>, compression: Option<u16>) -> Option<&'static str> {
     match (format, compression) {
         (Some(f), _) if header_probe_of(f) == HeaderProbe::Samples => Some("its header probe reads samples"),
+        _ => header_probe_decodes_image(format, compression),
+    }
+}
+
+/// Why a header probe of a file of `format` whose raw image is coded `compression` (when known) decodes far into its
+/// image, if it does: a PEF (one without crop tags in its maker note decodes the whole image for its dark borders),
+/// Sony's Compressed RAW 2 (the start of every tile) and Samsung's compressed strips (the whole strip). A reader that
+/// keeps only the start of each image (the engine's browse read) gives such a probe zeros, so it reads these whole;
+/// the other formats whose probe reads samples (NEF, NRW, ORF, ERF, MEF) read only the start of the image, and are not
+/// named here. Pentax's own compression (65535) under a format of SRW is a Pentax-built Samsung body's PEF that a probe
+/// of the file's head alone took for an SRW (its maker note past the head).
+pub fn header_probe_decodes_image(format: Option<RawFormat>, compression: Option<u16>) -> Option<&'static str> {
+    match (format, compression) {
+        (Some(RawFormat::Pef), _) => Some("a PEF header probe may decode the image for its dark borders"),
         (_, Some(32766)) => Some("an ARW6 header probe reads its tiles"),
         (Some(RawFormat::Srw), Some(32770 | 32772 | 32773)) => Some("a compressed SRW header probe decodes its strip"),
+        (Some(RawFormat::Srw), Some(65535)) => Some("a Samsung-made PEF header probe may decode the image for its dark borders"),
         _ => None,
     }
 }
@@ -414,6 +429,11 @@ fn tiff_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
         return HeaderPlan::Whole(why);
     }
     let Ok(tiff) = Tiff::parse(bytes) else { return HeaderPlan::Whole("TIFF structure") };
+    // An SRF counts as ARW, whose row in the table is `Headers`, but its probe measures black and white balance from
+    // the samples; the model, not the format, tells them apart.
+    if format == Some(RawFormat::Arw) && tiff.ifds.first().is_some_and(|i| crate::vendor::srf::applies(&i.string(t::MODEL).unwrap_or_default())) {
+        return HeaderPlan::Whole("an SRF header probe reads its samples");
+    }
     let mut holes = Ranges::new();
     let mut spans = Vec::new();
     for ifd in tiff.all_ifds() {

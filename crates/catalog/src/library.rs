@@ -61,10 +61,21 @@ pub fn find_entry(dir: &Path) -> Option<PathBuf> {
     if preferred.is_file() {
         return Some(preferred);
     }
-    let rd = std::fs::read_dir(dir).ok()?;
-    rd.filter_map(|e| e.ok().map(|e| e.path()))
-        .find(|p| p.is_file() && p.extension().and_then(|x| x.to_str()).is_some_and(|x| lcc_brand::catalog_exts().any(|c| c.eq_ignore_ascii_case(x))))
+    let listing = lcc_readcap::list_dir_capped(dir, MAX_FIND_ENTRY_SCAN).ok()?;
+    let found = listing.entries.iter().map(std::fs::DirEntry::path).find(|p| {
+        p.is_file() && p.extension().and_then(|x| x.to_str()).is_some_and(|x| lcc_brand::catalog_exts().any(|c| c.eq_ignore_ascii_case(x)))
+    });
+    if found.is_none() && listing.truncated {
+        log::warn!(
+            "catalog: {} holds more than {MAX_FIND_ENTRY_SCAN} entries; the catalog file was not found among the first of them",
+            dir.display()
+        );
+    }
+    found
 }
+
+/// Most entries of a folder looked at to find its catalog file.
+const MAX_FIND_ENTRY_SCAN: usize = 100_000;
 
 /// Resolve entry-point file or catalog directory to the catalog directory.
 pub fn resolve(path: &Path) -> Result<PathBuf> {
@@ -96,15 +107,12 @@ pub fn resolve(path: &Path) -> Result<PathBuf> {
 pub(crate) const MAX_ENTRY_FILE: u64 = 64 << 10;
 
 fn read_entry_file(path: &Path) -> Result<Vec<u8>> {
-    use std::io::Read;
-    // (the file the user picked, so a link to it is followed; `resolve` only gets here for a regular file)
-    let file = std::fs::File::open(path).map_err(ioe)?;
-    let mut bytes = Vec::new();
-    file.take(MAX_ENTRY_FILE.saturating_add(1)).read_to_end(&mut bytes).map_err(ioe)?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_ENTRY_FILE {
-        return Err(CatalogError::Corrupt(format!("{}: too large to be a catalog entry file", path.display())));
-    }
-    Ok(bytes)
+    // (the file the user picked, so a link to it is followed; a FIFO or a device swapped in for it is not opened)
+    lcc_readcap::read(path, MAX_ENTRY_FILE).map_err(|e| match e {
+        lcc_readcap::ReadError::TooLarge(_) => CatalogError::Corrupt(format!("{}: too large to be a catalog entry file", path.display())),
+        lcc_readcap::ReadError::Io(e) => ioe(e),
+        lcc_readcap::ReadError::NotAFile => CatalogError::Corrupt(format!("{}: not a regular file", path.display())),
+    })
 }
 
 pub fn create(parent: &Path, name: &str) -> Result<PathBuf> {
@@ -498,12 +506,14 @@ const MAX_BACKUP_SCAN: usize = 100_000;
 /// The paths in `root`, at most `cap` of them; a folder with more says so in the log (the rest are not looked at, so
 /// the newest backup or the oldest to prune may be among them). `None` if the folder can't be listed.
 fn list_capped(root: &Path, cap: usize) -> Option<Vec<PathBuf>> {
-    let mut entries = std::fs::read_dir(root).ok()?.filter_map(|e| e.ok().map(|e| e.path()));
-    let listed: Vec<PathBuf> = entries.by_ref().take(cap).collect();
-    if entries.next().is_some() {
+    let listing = lcc_readcap::list_dir_capped(root, cap).ok()?;
+    if listing.truncated {
         log::warn!("backups: {} holds more than {cap} entries; only the first {cap} were looked at", root.display());
     }
-    Some(listed)
+    if listing.unreadable > 0 {
+        log::warn!("backups: {} entries of {} could not be read", listing.unreadable, root.display());
+    }
+    Some(listing.entries.iter().map(std::fs::DirEntry::path).collect())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -601,24 +611,15 @@ const MAX_SETTINGS_BYTES: u64 = 16 << 20;
 /// `Ok(None)`: no such file. `Err((true, _))`: it was read and doesn't parse; `Err((false, _))`: it can't be used as
 /// it is (unreadable, not a regular file, or past [`MAX_SETTINGS_BYTES`]) and is left alone.
 fn read_settings<T: serde::de::DeserializeOwned>(file: &Path) -> std::result::Result<Option<T>, (bool, String)> {
-    use std::io::Read;
     // (a link to the file is followed, as a settings folder kept by a dotfile manager has them; a FIFO or a device
     // would block the read, and a huge file would fill memory)
-    match std::fs::metadata(file) {
-        Ok(m) if !m.is_file() => return Err((false, format!("{} is not a regular file", file.display()))),
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err((false, e.to_string())),
-    }
-    let mut bytes = Vec::new();
-    match std::fs::File::open(file) {
-        Ok(f) => f.take(MAX_SETTINGS_BYTES.saturating_add(1)).read_to_end(&mut bytes).map_err(|e| (false, e.to_string()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err((false, e.to_string())),
+    let bytes = match lcc_readcap::read(file, MAX_SETTINGS_BYTES) {
+        Ok(b) => b,
+        Err(lcc_readcap::ReadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(lcc_readcap::ReadError::NotAFile) => return Err((false, format!("{} is not a regular file", file.display()))),
+        Err(lcc_readcap::ReadError::TooLarge(_)) => return Err((false, format!("{} is more than {MAX_SETTINGS_BYTES} bytes", file.display()))),
+        Err(lcc_readcap::ReadError::Io(e)) => return Err((false, e.to_string())),
     };
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SETTINGS_BYTES {
-        return Err((false, format!("{} is more than {MAX_SETTINGS_BYTES} bytes", file.display())));
-    }
     serde_json::from_slice(&bytes).map(Some).map_err(|e| (true, e.to_string()))
 }
 
@@ -672,20 +673,32 @@ pub(crate) fn stamp(secs: i64) -> String {
     crate::dates::civil(secs).replace('T', " ").replace(':', "")
 }
 
+/// The format version a v3 JSON snapshot says it has (0: none is there, it can't be read or it says none). Only the header
+/// is wanted, and the catalog in the file is skipped, not built: the file is read as a stream, so a snapshot of gigabytes
+/// is never held in memory by this step (the upgrade then reads the library whole). A plain file, never a link: `open_regular`.
+fn snapshot_version(snapshot: &Path) -> u32 {
+    #[derive(Deserialize)]
+    struct Header {
+        #[serde(default)]
+        version: u32,
+    }
+    match crate::safe_file::open_regular(snapshot, std::fs::OpenOptions::new().read(true)) {
+        Ok(Some(file)) => {
+            let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::new(file));
+            // (the whole document must be one value, as when it was parsed from the bytes: `{"version":9}garbage` has none)
+            Header::deserialize(&mut de).and_then(|h| de.end().map(|()| h)).ok().map_or(0, |h| h.version)
+        }
+        _ => 0,
+    }
+}
+
 /// Migrate v3 JSON snapshot+log -> v4 `redb` store with backup.
 fn migrate_v3(store: Box<dyn Store>, dir: &Path) -> Result<(Box<dyn Store>, CatalogDb, u32, PathBuf)> {
     if let Some(f) = foreign_format(dir) {
         return Err(CatalogError::Foreign(format!("{SNAPSHOT}: format {f:?}")));
     }
     let _running = crate::progress::Running::start(MigrationKind::V3ToV4, dir.display().to_string());
-    #[derive(Deserialize)]
-    struct Header {
-        #[serde(default)]
-        version: u32,
-    }
-    // the header only (the catalog in it is skipped, not built)
-    let from =
-        crate::safe_file::read_no_follow(&dir.join(SNAPSHOT)).ok().and_then(|b| serde_json::from_slice::<Header>(&b).ok()).map_or(0, |h| h.version);
+    let from = snapshot_version(&dir.join(SNAPSHOT));
     // a library a newer build wrote is refused before anything is copied, as the open refuses it (journal.rs: "a newer
     // format is refused, untouched")
     if from > VERSION {
@@ -785,29 +798,7 @@ impl RecentCatalogs {
 
 // ---- backup, integrity, optimise
 
-/// When to back up (checked on exit, as Lightroom does).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum BackupSchedule {
-    Never,
-    EveryExit,
-    Daily,
-    #[default]
-    Weekly,
-    Monthly,
-}
-
-impl BackupSchedule {
-    fn interval_secs(self) -> Option<i64> {
-        match self {
-            BackupSchedule::Never => None,
-            BackupSchedule::EveryExit => Some(0),
-            BackupSchedule::Daily => Some(86_400),
-            BackupSchedule::Weekly => Some(7 * 86_400),
-            BackupSchedule::Monthly => Some(30 * 86_400),
-        }
-    }
-}
+pub use crate::backup_schedule::BackupSchedule;
 
 /// `catalog-settings.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2314,5 +2305,67 @@ mod tests {
         let ok = format!("{{\"format\":\"lcc-catalog\",\"version\":{VERSION},\"seq\":0,\"catalog\":{{}}}}\n");
         std::fs::write(s.path().join(SNAPSHOT), ok).unwrap();
         assert!(!matches!(migrate(s.path()), Err(CatalogError::Newer(_))));
+    }
+
+    #[test]
+    fn the_snapshot_version_is_read_from_the_header_and_a_huge_body_is_streamed_past() {
+        let s = Scratch::new("snap-version");
+        let snap = s.path().join(SNAPSHOT);
+        assert_eq!(snapshot_version(&snap), 0, "no file");
+        std::fs::write(&snap, "").unwrap();
+        assert_eq!(snapshot_version(&snap), 0, "empty");
+        std::fs::write(&snap, "not json").unwrap();
+        assert_eq!(snapshot_version(&snap), 0, "not a snapshot");
+        std::fs::write(&snap, "{\"catalog\":{}}").unwrap();
+        assert_eq!(snapshot_version(&snap), 0, "a header with no version says none");
+        std::fs::write(&snap, "{\"version\":3,\"catalog\":{}}\n").unwrap();
+        assert_eq!(snapshot_version(&snap), 3);
+        // the version after a body of some megabytes: read through it, with nothing but the buffer held
+        let body = format!("{{\"catalog\":{{\"photos\":[{}0]}},\"version\":4}}", "0,".repeat(4 << 20));
+        std::fs::write(&snap, body).unwrap();
+        assert_eq!(snapshot_version(&snap), 4);
+        // anything after the document makes it no snapshot, as before it was read as a stream; blanks after it do not
+        std::fs::write(&snap, "{\"version\":9}garbage").unwrap();
+        assert_eq!(snapshot_version(&snap), 0, "trailing bytes");
+        std::fs::write(&snap, "{\"version\":9} \n\n").unwrap();
+        assert_eq!(snapshot_version(&snap), 9, "trailing blanks");
+        std::fs::write(&snap, "{\"version\":9").unwrap();
+        assert_eq!(snapshot_version(&snap), 0, "cut short");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_or_a_link_for_the_snapshot_says_no_version_and_is_not_opened() {
+        let s = Scratch::new("snap-version-fifo");
+        let snap = s.path().join(SNAPSHOT);
+        if !fifo(&snap) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let at = snap.clone();
+        assert_eq!(within_five_seconds(move || snapshot_version(&at)), 0);
+        std::fs::remove_file(&snap).unwrap();
+        let real = s.path().join("real.snap");
+        std::fs::write(&real, "{\"version\":9}").unwrap();
+        std::os::unix::fs::symlink(&real, &snap).unwrap();
+        assert_eq!(snapshot_version(&snap), 0, "a link is never followed for the app's own file");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_for_the_entry_file_is_refused_and_a_file_at_the_cap_is_read() {
+        let s = Scratch::new("entry-file");
+        let entry = s.path().join("entry.lcc");
+        if !fifo(&entry) {
+            lcc_testkit::skip!(System, "mkfifo is not available");
+            return;
+        }
+        let at = entry.clone();
+        assert!(within_five_seconds(move || read_entry_file(&at).is_err()));
+        std::fs::remove_file(&entry).unwrap();
+        for (len, ok) in [(MAX_ENTRY_FILE - 1, true), (MAX_ENTRY_FILE, true), (MAX_ENTRY_FILE + 1, false)] {
+            std::fs::write(&entry, vec![b' '; usize::try_from(len).unwrap()]).unwrap();
+            assert_eq!(read_entry_file(&entry).is_ok(), ok, "{len} bytes");
+        }
     }
 }

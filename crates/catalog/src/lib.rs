@@ -4,6 +4,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod advanced_search;
+pub mod backup_schedule;
 pub mod dates;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod db;
@@ -77,7 +78,7 @@ use lcc_develop::DevelopSettings;
 pub use local::{DEFAULT_FORGET_DAYS, ForgetPlan, LocalRecords, folder_of};
 pub use lock::{LibraryLock, LockError, LockOwner};
 pub use model::*;
-pub use query::{DateGroup, Filter, MatchOp, Person, RatingOp, Sort, SortKey, Tally, date_groups_from, mix64, valid_month_day};
+pub use query::{DateGroup, Filter, MatchOp, Person, RatingOp, Sort, SortKey, SourceTerm, Tally, date_groups_from, mix64, valid_month_day};
 pub use remote::{PreviewEntry, RemoteIdentity, RemoteKey, RemoteTable, SyncState};
 pub use rules::{Match, Rule, RuleSet};
 use serde::{Deserialize, Serialize};
@@ -1283,12 +1284,14 @@ impl Catalog {
                 let next = id.0.checked_add(1).ok_or_else(|| CatalogError::Invalid(format!("photo id {} is out of range", id.0)))?;
                 self.next_photo = self.next_photo.max(next);
                 self.index.file_changed(id, None, file_path(&photo.source));
+                self.index.copy_changed(id, photo.copy_of, true);
                 self.photos.insert(id, Arc::new(*photo));
                 Op::RemovePhoto { id }
             }
             Op::RemovePhoto { id } => {
                 let p = self.photos.remove(&id).ok_or(CatalogError::NoPhoto(id))?;
                 self.index.file_changed(id, file_path(&p.source), None);
+                self.index.copy_changed(id, p.copy_of, false);
                 // album membership is restored by the batch the engine builds (see `delete_permanently`)
                 Op::AddPhoto { photo: Box::new((*p).clone()) }
             }
@@ -2213,6 +2216,8 @@ mod tests_album_loops;
 #[cfg(test)]
 mod tests_album_order;
 #[cfg(test)]
+mod tests_any_of;
+#[cfg(test)]
 mod tests_background;
 #[cfg(test)]
 mod tests_backup_prune;
@@ -2220,6 +2225,8 @@ mod tests_backup_prune;
 mod tests_checksums;
 #[cfg(test)]
 mod tests_close;
+#[cfg(test)]
+mod tests_copies_of;
 #[cfg(test)]
 mod tests_cull;
 #[cfg(test)]

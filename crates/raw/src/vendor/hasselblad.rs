@@ -117,12 +117,14 @@ pub(crate) fn rgb_preview(tiff: &Tiff, bytes: &[u8]) -> Option<Vec<u8>> {
     TiffWriter::new(ByteOrder::Little, false).write(&[ifd]).ok()
 }
 
-/// Take the camera matrices (and the illuminants they belong to) of `from`; the rest of `color` stays.
+/// Take the camera matrices (and the illuminants they belong to) of `from`; the rest of `color` stays. `AnalogBalance`
+/// is a factor of the same camera-to-XYZ product, so the header's is taken when the outer file states none.
 fn adopt_matrices(color: &mut ColorData, from: &ColorData) {
     color.illuminant = from.illuminant;
     color.color_matrix = from.color_matrix;
     color.forward_matrix = from.forward_matrix;
     color.camera_calibration = from.camera_calibration;
+    color.analog_balance = color.analog_balance.or(from.analog_balance);
 }
 
 #[cfg(test)]
@@ -346,5 +348,39 @@ mod tests {
         assert!(bytes.len() < 8 * 2000 * 3);
         let preview = rgb_preview(&Tiff::parse(&bytes).unwrap(), &bytes).expect("the complete 4 x 3 preview");
         assert_eq!(wrapped(&preview), (4, 3, (0..36).collect(), false));
+    }
+
+    /// Every colour tag of the camera-to-XYZ product comes over from the embedded header: both illuminants and their
+    /// colour, forward and calibration matrices, and `AnalogBalance` unless the outer file states its own.
+    #[test]
+    fn the_whole_camera_matrix_set_is_adopted() {
+        let matrix = |k: i32| Value::SRational((0..9).map(|i| (if i % 4 == 0 { k } else { 0 }, 100)).collect());
+        let mut ifd0 = rgb_ifd();
+        for (tag, k) in [
+            (t::COLOR_MATRIX_1, 11),
+            (t::COLOR_MATRIX_2, 12),
+            (t::FORWARD_MATRIX_1, 13),
+            (t::FORWARD_MATRIX_2, 14),
+            (t::CAMERA_CALIBRATION_1, 15),
+            (t::CAMERA_CALIBRATION_2, 16),
+        ] {
+            ifd0.set(tag, matrix(k));
+        }
+        ifd0.set(t::CALIBRATION_ILLUMINANT_1, Value::Short(vec![17]));
+        ifd0.set(t::CALIBRATION_ILLUMINANT_2, Value::Short(vec![21]));
+        ifd0.set(t::ANALOG_BALANCE, Value::Rational(vec![(3, 2), (1, 1), (5, 4)]));
+        let header = TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap();
+        let color = decode_file(&fff(Some(header), false)).unwrap().color;
+        let first = |m: [Option<lcc_color::Mat3>; 2]| m.map(|m| m.map(|m| m.0[0][0]));
+        assert_eq!(color.illuminant, [17, 21]);
+        assert_eq!(first(color.color_matrix), [Some(0.11), Some(0.12)]);
+        assert_eq!(first(color.forward_matrix), [Some(0.13), Some(0.14)]);
+        assert_eq!(first(color.camera_calibration), [Some(0.15), Some(0.16)]);
+        assert_eq!(color.analog_balance, Some([1.5, 1.0, 1.25]));
+
+        let from = ColorData { analog_balance: Some([1.5, 1.0, 1.25]), ..Default::default() };
+        let mut own = ColorData { analog_balance: Some([1.0, 1.0, 1.1]), ..Default::default() };
+        adopt_matrices(&mut own, &from);
+        assert_eq!(own.analog_balance, Some([1.0, 1.0, 1.1]));
     }
 }

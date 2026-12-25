@@ -163,8 +163,7 @@ fn handle(state: &Shared, down: &AtomicBool, m: &str, t: &str, key: Option<&str>
             if let Some(xml) = sidecar_part(body) {
                 st.sidecars.insert(id.clone(), xml);
             }
-            // like the real server, the asset remembers the uploading device (`deviceId` form field)
-            let device = text.split("name=\"deviceId\"").nth(1).and_then(|x| x.trim_start().lines().next()).unwrap_or("").trim().to_string();
+            // (like Immich 3.0 and later: the `deviceId` form field is ignored, never returned)
             let mut checksum = format!("name:{name}");
             if st.real_uploads
                 && let Some(data) = file_part(body)
@@ -172,7 +171,7 @@ fn handle(state: &Shared, down: &AtomicBool, m: &str, t: &str, key: Option<&str>
                 checksum = lcc_hash::sha1_bytes(&data).to_base64();
                 st.bytes.insert(id.clone(), data);
             }
-            st.assets.push(json!({"id": id, "type": "IMAGE", "deviceId": device, "originalFileName": name, "updatedAt": now, "checksum": checksum, "exifInfo": {}, "tags": []}));
+            st.assets.push(json!({"id": id, "type": "IMAGE", "originalFileName": name, "updatedAt": now, "checksum": checksum, "exifInfo": {}, "tags": []}));
             resp("201 Created", "application/json", json!({"id": id, "status": "created"}).to_string().as_bytes())
         }
         ("POST", "/api/assets/bulk-upload-check") => {
@@ -679,26 +678,27 @@ fn publish_to_immich_albums_renders_and_stacks() {
     let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
     assert_eq!(r["runs"][0]["published"].as_array().unwrap().len(), 1, "{r}");
     let first = r["runs"][0]["published"][0]["remoteId"].as_str().unwrap().to_string();
-    assert!(first.starts_with("r:up-"), "{first}");
+    assert!(first.starts_with("r:up-") && lcc_immich::publish::render_is_own(&first), "uploaded by the app: {first}");
+    let asset = |remote: &str| lcc_immich::publish::parse_remote(remote).0.unwrap().to_string();
     {
         let st = state.lock().unwrap();
         assert_eq!(st.albums.len(), 1);
         assert_eq!(st.albums[0].1, "Web");
-        assert_eq!(st.albums[0].2, vec![first.trim_start_matches("r:").to_string()]);
+        assert_eq!(st.albums[0].2, vec![asset(&first)]);
     }
     // an edit, then re-publish: the new render replaces the old one, which goes to the trash
     s.execute("photo.rate", &json!({"ids": [one.0], "rating": 4})).unwrap();
     let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
     let second = r["runs"][0]["published"][0]["remoteId"].as_str().unwrap().to_string();
     assert_ne!(first, second);
-    assert_eq!(remote(&state, first.trim_start_matches("r:"))["isTrashed"], true);
-    assert_eq!(state.lock().unwrap().albums[0].2, vec![second.trim_start_matches("r:").to_string()]);
+    assert_eq!(remote(&state, &asset(&first))["isTrashed"], true);
+    assert_eq!(state.lock().unwrap().albums[0].2, vec![asset(&second)]);
     // taken out of the collection: out of the album, not deleted (deleteRemoved is off)
     s.execute("album.removePhotos", &json!({"id": coll, "ids": [one.0]})).unwrap();
     let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
     assert_eq!(r["runs"][0]["removed"], json!([one.0]), "{r}");
     assert!(state.lock().unwrap().albums[0].2.is_empty());
-    assert_eq!(remote(&state, second.trim_start_matches("r:"))["isTrashed"], Value::Null);
+    assert_eq!(remote(&state, &asset(&second))["isTrashed"], Value::Null);
 
     // both: render on top of the original; a linked original is never uploaded again
     let svc2 = s
@@ -712,7 +712,7 @@ fn publish_to_immich_albums_renders_and_stacks() {
     let uploads = state.lock().unwrap().uploads;
     let r = s.execute("publish.run", &json!({"collection": st["collection"]})).unwrap();
     let id = r["runs"][0]["published"][0]["remoteId"].as_str().unwrap().to_string();
-    assert!(id.ends_with("+o:bbbb-2"), "the linked asset is the original: {id}");
+    assert_eq!(lcc_immich::publish::parse_remote(&id).1, Some("bbbb-2"), "the linked asset is the original: {id}");
     let st = state.lock().unwrap();
     assert_eq!(st.uploads, uploads + 1, "only the render was uploaded");
     assert_eq!(st.stacks.last().unwrap()[1], "bbbb-2");
@@ -845,7 +845,6 @@ fn replace_leaves_an_asset_the_app_did_not_upload() {
     let Setup { mut s, state, one, dir, .. } = setup("versions-foreign");
     {
         let mut st = state.lock().unwrap();
-        st.asset_mut("aaaa-1").unwrap()["deviceId"] = json!("iPhone");
         st.albums.push(("album-x".into(), "Trip".into(), vec!["aaaa-1".into()]));
     }
     let r = s.execute("immich.uploadVersion", &json!({"id": one.0, "resave": "replace", "background": false})).unwrap();
@@ -855,7 +854,8 @@ fn replace_leaves_an_asset_the_app_did_not_upload() {
     assert!(r["warnings"].to_string().contains("not uploaded by this app"), "the user is told: {r}");
 }
 
-/// The same for an asset the server cannot name an uploader for (no `deviceId`): not ours.
+/// The same for an asset with no known uploader (Immich 3.0 and later never return `deviceId`): not
+/// in this app's list of uploads, so not ours.
 #[test]
 fn replace_leaves_an_asset_with_no_known_uploader() {
     let Setup { mut s, state, one, dir, .. } = setup("versions-nodevice");

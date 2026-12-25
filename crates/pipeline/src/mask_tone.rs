@@ -76,6 +76,7 @@ pub(crate) fn ranges(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame
             crate::optics::fingerprint(src),
             format!("{frame:?}"),
             [t.to_bits(), tint.to_bits(), info.as_shot_temp.to_bits(), info.as_shot_tint.to_bits()],
+            crate::local::white_balance_key(info, s),
             ev.to_bits(),
             exposures,
             // (the proxy the tones are measured on: the camera's local tone map, Smooth Skin, the retouch, the Tone Equalizer)

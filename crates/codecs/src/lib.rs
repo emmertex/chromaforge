@@ -39,6 +39,7 @@ pub mod print;
 pub mod printer;
 pub mod proof;
 mod psd;
+pub use psd::MAX_SIDE as PSD_MAX_SIDE;
 mod sniff;
 pub mod space;
 mod tiff_codec;
@@ -87,6 +88,58 @@ pub enum Error {
     TooLarge(u64, u64),
     #[error("encode error: {0}")]
     Encode(String),
+    /// A panic in a third-party decoder or encoder was caught: a crash the caller was spared, not a refusal of the
+    /// file. Typed, so nothing has to recognise it by its wording ([`Error::is_caught_panic`], [`caught_panics`]).
+    #[error("{0}")]
+    Panicked(Caught),
+}
+
+impl Error {
+    /// Whether this is the report of a panic one of the guards caught ([`Error::Panicked`]) and not a refusal of the file:
+    /// a bug to fix, which a test that feeds hostile input must tell from a refusal.
+    pub fn is_caught_panic(&self) -> bool {
+        matches!(self, Error::Panicked(_))
+    }
+}
+
+/// Where a panic was caught ([`Error::Panicked`]): the one definition of what each guard says (and of what it is, for
+/// whoever branches on it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caught {
+    /// [`decode`] or [`decode_jpeg_with_fallback`], decoding a file of this format.
+    Decoder(Format),
+    /// [`read_header`], reading the headers of a file of this format.
+    HeaderReader(Format),
+    /// An encoder of this name (a third-party crate that asserts internally): a panic is an export error, not a crash.
+    Encoder(&'static str),
+}
+
+impl std::fmt::Display for Caught {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Caught::Decoder(format) => write!(f, "malformed {format:?} data: decoder panicked"),
+            Caught::HeaderReader(format) => write!(f, "malformed {format:?} data: header reader panicked"),
+            Caught::Encoder(name) => write!(f, "encode error: {name} panicked"),
+        }
+    }
+}
+
+/// How many panics the guards of this crate have caught in this process ([`Error::Panicked`] made). For a test that
+/// feeds hostile input through code that turns an [`Error`] into text (so its caller cannot ask
+/// [`Error::is_caught_panic`]) and must still see that a decoder panicked: the count did not move. Process-wide, so
+/// it is read as a before and an after.
+pub fn caught_panics() -> u64 {
+    CAUGHT_PANICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static CAUGHT_PANICS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Run `f` and answer a panic in it as [`Error::Panicked`] at `guard`: the one place a panic is made an error.
+fn guarded<T>(guard: Caught, f: impl FnOnce() -> Result<T> + std::panic::UnwindSafe) -> Result<T> {
+    std::panic::catch_unwind(f).unwrap_or_else(|_| {
+        CAUGHT_PANICS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(Error::Panicked(guard))
+    })
 }
 
 /// Format [`Error::TooLarge`] with exact pixel counts past [`DEFAULT_MAX_PIXELS`] (512 × 2^20; issue #1477).
@@ -264,10 +317,10 @@ pub(crate) fn mat_apply(m: &[[f32; 3]; 3], p: [f32; 3]) -> [f32; 3] {
 /// Decode any supported format (see [`Format::can_decode`]).
 ///
 /// Malformed input yields an error, never a panic: on unwinding targets a panic inside a third-party
-/// decoder is caught and reported as [`Error::Malformed`].
+/// decoder is caught and reported as [`Error::Panicked`].
 pub fn decode(bytes: &[u8], opts: DecodeOptions) -> Result<Decoded> {
     let format = sniff(bytes).ok_or(Error::UnknownFormat)?;
-    std::panic::catch_unwind(|| decode_unguarded(bytes, format, &opts)).unwrap_or_else(|_| Err(Error::Malformed(format, "decoder panicked".into())))
+    guarded(Caught::Decoder(format), || decode_unguarded(bytes, format, &opts))
 }
 
 /// What a file's headers say about its image: enough to catalogue it without decoding pixels.
@@ -287,8 +340,7 @@ pub struct Header {
 /// Catches third-party panics on unwinding targets.
 pub fn read_header(bytes: &[u8]) -> Result<Header> {
     let format = sniff(bytes).ok_or(Error::UnknownFormat)?;
-    std::panic::catch_unwind(|| read_header_unguarded(bytes, format))
-        .unwrap_or_else(|_| Err(Error::Malformed(format, "header reader panicked".into())))
+    guarded(Caught::HeaderReader(format), || read_header_unguarded(bytes, format))
 }
 
 /// [`read_header`] without the panic guard (for fuzzing our own code paths).
@@ -324,8 +376,7 @@ pub const HEADER_CHECK_PIXELS: u64 = 1 << 22;
 /// A JPEG carrying ICC or EXIF metadata keeps its own interpretation. The fallback is applied
 /// before transfer decoding and linear-light resizing, never to already-resampled pixels.
 pub fn decode_jpeg_with_fallback(bytes: &[u8], opts: DecodeOptions, fallback: NamedSpace) -> Result<Decoded> {
-    std::panic::catch_unwind(|| jpeg::decode_with_fallback(bytes, &opts, Some(fallback)))
-        .unwrap_or_else(|_| Err(Error::Malformed(Format::Jpeg, "decoder panicked".into())))
+    guarded(Caught::Decoder(Format::Jpeg), || jpeg::decode_with_fallback(bytes, &opts, Some(fallback)))
 }
 
 /// [`decode`] without the panic guard (for fuzzing our own code paths).
@@ -366,6 +417,49 @@ fn check_has_pixels(format: Format, image: &Rgb32f) -> Result<()> {
         return Err(Error::Malformed(format, "image has no pixels".into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod caught_panic_tests {
+    use super::*;
+
+    /// A panic inside a guarded call is an `Error::Panicked` at the guard that caught it, which says so by its type
+    /// (`is_caught_panic`), counts itself ([`caught_panics`]) and says what it always said; an ordinary refusal and a
+    /// success pass through and are not taken for one. (The engine's no-panic probe relies on the count to
+    /// tell a crash the guard hid from a refusal.) A refusal whose text quotes the words of a guard is a refusal still.
+    #[test]
+    fn a_caught_panic_is_typed_counted_and_says_what_it_always_said() {
+        let guards = [
+            (Caught::Decoder(Format::Png), "malformed Png data: decoder panicked"),
+            (Caught::HeaderReader(Format::Jpeg), "malformed Jpeg data: header reader panicked"),
+            (Caught::Encoder("JPEG XL encoder"), "encode error: JPEG XL encoder panicked"),
+        ];
+        for (guard, said) in guards {
+            let before = caught_panics();
+            let r: Result<u8> = guarded(guard, || panic!("a decoder blew up"));
+            let e = r.expect_err("a panic is an error, not a crash");
+            assert!(matches!(&e, Error::Panicked(g) if *g == guard), "{e:?}");
+            assert!(e.is_caught_panic(), "{e}");
+            assert_eq!(e.to_string(), said);
+            // (process-wide: other tests' panics count too, so at least this one)
+            assert!(caught_panics() > before, "{said}: counted");
+        }
+        // a refusal, even one that quotes a guard's words, is not a caught panic; nor is a success
+        let refusals = [
+            Error::UnknownFormat,
+            Error::Unsupported(Format::Heif, "no HEIC in this build"),
+            Error::Malformed(Format::Png, "decoder panicked".into()),
+            Error::Malformed(Format::Png, "header reader panicked".into()),
+            Error::TooLarge(1, 1),
+            Error::Encode("JPEG XL encoder panicked".into()),
+        ];
+        for refusal in refusals {
+            assert!(!refusal.is_caught_panic(), "{refusal}");
+        }
+        let passed: Result<u8> = guarded(Caught::Decoder(Format::Png), || Err(Error::Malformed(Format::Png, "truncated".into())));
+        assert!(!passed.expect_err("passes through").is_caught_panic());
+        assert_eq!(guarded(Caught::Decoder(Format::Png), || Ok(7u8)).ok(), Some(7));
+    }
 }
 
 #[cfg(test)]

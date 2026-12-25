@@ -8,7 +8,7 @@ Sub-docs: [parity-checklist.md](parity-checklist.md), [gaps.md](gaps.md), [raw-p
 
 | Metric | Value | Basis |
 |---|---|---|
-| **Feature breadth** (checklist) | **91.7%** of 641 in-scope rows (P0 98.0%, P1 95.6%, P2 83.8%; recounted 2026-12-11 after CF-AI-AESTHETIC #488, 2026-12-09 after LR-EDIT-DETAIL-NR ✅ gap 44 closed, 2026-12-04 after LR-EDIT-DETAIL-NR 🟡 gap 44 & 2026-11-28 CF-AUTO-ORIENT #490) | **measured**: [parity-checklist.md](parity-checklist.md) (`cargo xtask parity`: ✅=1, 🟡=0.5, 🚫=excluded) |
+| **Feature breadth** (checklist) | **91.7%** of 643 in-scope rows (P0 98.0%, P1 95.6%, P2 83.9%; recounted 2026-12-22 after LRC-LIB-MULTISOURCE ✅ gap 46 closed, 2026-12-11 after CF-AI-AESTHETIC #488, 2026-12-09 after LR-EDIT-DETAIL-NR ✅ gap 44 closed, 2026-12-04 after LR-EDIT-DETAIL-NR 🟡 gap 44 & 2026-11-28 CF-AUTO-ORIENT #490) | **measured**: [parity-checklist.md](parity-checklist.md) (`cargo xtask parity`: ✅=1, 🟡=0.5, 🚫=excluded) |
 | **Feature breadth** (use-weighted) | **~77%** | estimated (Features table) |
 | **Ready for real work** (full target) | **~62%** (57–67%) | estimated (weighted dimension sum) |
 | **Mainstream practitioner** | **~52%** (47–57%) | estimated (`75.6% × 0.804 × 0.85`) |

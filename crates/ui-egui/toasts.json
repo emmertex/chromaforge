@@ -70,7 +70,15 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/book.rs::op::toast::<said>",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/book.rs::op::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/book.rs::center::toast::<said>",
    "class": "failure"
   },
   {
@@ -91,6 +99,10 @@
   },
   {
    "key": "crates/ui-egui/src/catalog_ui.rs::show::toast_error::{}: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/catalog_ui.rs::show::toast_error::{}: {e}#2",
    "class": "failure"
   },
   {
@@ -150,6 +162,26 @@
   {
    "key": "crates/ui-egui/src/cull_scan.rs::show_message_toast::Toast::new::<text>",
    "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/disk_delete.rs::command::toast::{n} rejected photos moved to the trash",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/disk_delete.rs::command::toast_error::<partial>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/disk_delete.rs::command::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/disk_delete.rs::command::toast_error::<crate::i18n::tr(DIED)>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/disk_delete.rs::apply::toast_error::<crate::i18n::tr(OTHER_LIBRARY)>",
+   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/dng_update_task.rs::poll::toast::DNG previews were updated in a different catalog",
@@ -225,6 +257,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/edit_in.rs::say_warnings::Toast::new::<text>",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/edit_in.rs::after_command::Toast::new::Couldn't open the editor: {e}",
    "class": "failure"
   },
@@ -250,6 +286,30 @@
   },
   {
    "key": "crates/ui-egui/src/edit_in.rs::run_preset::toast_error::<e.clone()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::say::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::say::toast::Saved export preset “{}”",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::save_new::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::update_preset::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::start::toast::Saved export preset “{}”",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/export_popup.rs::start::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -768,13 +828,19 @@
    "class": "guidance"
   },
   {
-   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast::Removed {what} from {name}",
+   "key": "crates/ui-egui/src/menus.rs::toast_removed::toast::Removed {what} from {name}",
    "class": "result",
    "note": "album.removePhotos: check whether the pill reports an album change"
   },
   {
+   "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast_error::<why>",
+   "class": "failure",
+   "note": "the sources shown refuse the key (source_rules: a collection among other kinds of source): the first refusing source's reason"
+  },
+  {
    "key": "crates/ui-egui/src/menus.rs::delete_in_album::toast_error::<e>",
-   "class": "failure"
+   "class": "failure",
+   "note": "album.removePhotos failed on the collections shown"
   },
   {
    "key": "crates/ui-egui/src/menus.rs::ask_delete_rejected::toast::No rejected photos here",
@@ -793,11 +859,7 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/menus.rs::edit_in_inner::toast::{name} opened for editing; it is stacked with the original",
-   "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/menus.rs::edit_in_inner::toast::{n} photos opened for editing; each is stacked with its original",
+   "key": "crates/ui-egui/src/menus.rs::edit_in_inner::toast::<edit_external_notice(&paths, &lcc_engine::export_warnings::w>",
    "class": "result"
   },
   {
@@ -885,8 +947,32 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/modern_sources.rs::picker::report::<result>",
+   "key": "crates/ui-egui/src/source_pick.rs::clicked::report::<result>",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/naming_box.rs::remember::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/naming_box.rs::show::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/naming_box.rs::show::toast::Saved naming preset “{}”",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/naming_box.rs::show::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/naming_box.rs::show::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/source_pick.rs::clicked::toast::“{}” can't be shown with other sources: it is shown alone",
+   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/notes_view.rs::open_link::toast_error::<e>",
@@ -954,21 +1040,9 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/bottombar.rs::centre::toast::<crate::i18n::tr(msg)>",
+   "key": "crates/ui-egui/src/panels/bottombar.rs::copy_or_paste_settings::toast::<crate::i18n::tr(done)>",
    "class": "result",
    "note": "pasting repeats the pill (develop.paste), copying does not"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/bottombar.rs::right_side::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/bottombar_dense.rs::show::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/bottombar_dense.rs::show::toast::Settings pasted",
-   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/panels/classic.rs::library_sync_bar::toast_error::<e>",
@@ -976,10 +1050,6 @@
   },
   {
    "key": "crates/ui-egui/src/panels/classic.rs::dense_sync_bar::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/classic_crop.rs::extend_controls::toast_error::Fill Edges failed: {e}",
    "class": "failure"
   },
   {
@@ -1139,10 +1209,6 @@
   {
    "key": "crates/ui-egui/src/panels/denoise.rs::watch_downloads::toast::<text>",
    "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/detail.rs::show::toast_error::<e>",
-   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/detail.rs::add_face_pill::toast_error::<e>",
@@ -1312,28 +1378,12 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/edit.rs::tool_profile_menu::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/edit.rs::lens_blur_body::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/edit.rs::section_with::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/edit.rs::section_with::toast_error::<e>#2",
-   "class": "failure"
+   "key": "crates/ui-egui/src/panels/edit.rs::base_curve_row::toast::<notice>",
+   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/panels/edit.rs::set_tat::toast::Targeted adjustment on: drag up or down on the photo · Esc to stop",
    "class": "guidance"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/edit.rs::wb_rows::toast_error::<e>",
-   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/edit.rs::start_vignetting_calibration_create::toast_error::<e.to_string()>",
@@ -1580,10 +1630,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/left.rs::choose_local_folder::toast_error::<e>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/left.rs::folder_tree::toast_error::<e>",
    "class": "failure"
   },
@@ -1695,10 +1741,6 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/left.rs::choose_new_location::toast::{n} photos relinked",
-   "class": "result"
-  },
-  {
    "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#4",
    "class": "failure"
   },
@@ -1707,12 +1749,12 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#6",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast::Path copied",
    "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#6",
+   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#7",
@@ -1721,6 +1763,14 @@
   {
    "key": "crates/ui-egui/src/panels/left.rs::folder_item::toast_error::<e>#8",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::choose_local_folder::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::choose_new_location::toast::{n} photos relinked",
+   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/panels/left.rs::choose_new_location::toast_error::<e>",
@@ -1791,87 +1841,15 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/masking.rs::section_header::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::section_header::toast_error::<e>#2",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::mask_rows::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::who_picker::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::roles_window::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::path_controls::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::start_object::toast::Click the object to select it · ⌥-click leaves a part out",
+   "key": "crates/ui-egui/src/panels/masking.rs::begin_object::toast::<hint>",
    "class": "guidance"
   },
   {
-   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast::Click the photo to pick a colour · ⇧-click adds more",
+   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast::<hint>",
    "class": "guidance"
   },
   {
    "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast::Click the object to select it · ⌥-click leaves a part out",
-   "class": "guidance"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast_error::<e>#2",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast_error::<e>#3",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast::Click to place points · drag to pull out a curve · ⌥-drag a handle to bend one side",
-   "class": "guidance"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast_error::<e>#4",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast::Drag round what to select; the outline closes when you let go",
-   "class": "guidance"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast_error::<e>#5",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast::Click the photo to pick the tones · drag over an area for its range",
-   "class": "guidance"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast_error::<e>#6",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast::Click the photo to make a Depth Range mask",
-   "class": "guidance"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast_error::<e>#7",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast_error::<e>#8",
    "class": "failure"
   },
   {
@@ -1935,11 +1913,11 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast_error::<e>#4",
-   "class": "failure"
+   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast::Saved. Restart {app} to go back to the library beside the app.",
+   "class": "guidance"
   },
   {
-   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast_error::<e>#5",
+   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast_error::<e>#4",
    "class": "failure"
   },
   {
@@ -1963,11 +1941,23 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/ml_models.rs::choose_runtime::toast_error::<e>",
+   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast::The check above is about the library in use now; the one just saved is in use from the next start of {app}.",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::onnx_runtime_library_row::toast_error::<e>#5",
    "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/ml_models.rs::model_row::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::choose_runtime::toast::Saved. Restart {app} to load this ONNX Runtime library.",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/ml_models.rs::choose_runtime::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -2164,6 +2154,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/presets_manager.rs::choose_preset_folder::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/presets_manager/dense.rs::body::toast::<msg>",
    "class": "result"
   },
@@ -2285,44 +2279,17 @@
    "note": "\"Healed n\" repeats the pill (spot.findBlemishes); \"No blemishes found\" does not"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::custom_aspect::toast_error::<e>",
-   "class": "failure"
+   "key": "crates/ui-egui/src/panels/right.rs::custom_aspect::toast::Give the ratio a name to save it",
+   "class": "refusal",
+   "note": "Save in the aspect menu with no name typed"
   },
   {
    "key": "crates/ui-egui/src/panels/right.rs::custom_aspect::toast_error::The aspect needs two positive numbers with a ratio between 1:20 and 20:1",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::aspect_menu::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/right.rs::aspect_menu::toast_error::<e>#2",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/right.rs::aspect_menu::toast_error::<e>#3",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/right.rs::aspect_menu::toast_error::<e>#4",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/right.rs::fill_model_section::toast_error::<e>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/right.rs::film_dust_mask::toast_error::<e>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/right.rs::detect_cables::toast::Removing {n} cable{}",
    "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/right.rs::detect_cables::toast_error::<e>",
-   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/right.rs::find_dust::toast::Removing dust from {n} photos",
@@ -2333,15 +2300,16 @@
    "class": "refusal"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::find_dust::toast_error::<e>",
-   "class": "failure"
+   "key": "crates/ui-egui/src/panels/right.rs::find_dust::toast::Healed {n} dust spot{}",
+   "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::keywording::toast_error::<e>",
-   "class": "failure"
+   "key": "crates/ui-egui/src/panels/right.rs::give_keywords::toast::Nothing to add: type a keyword, or several with commas between them",
+   "class": "refusal",
+   "note": "Return on text with no keyword in it"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::upright_note::toast::<note.to_string()>",
+   "key": "crates/ui-egui/src/panels/right.rs::upright_note::toast::<note>",
    "class": "refusal",
    "note": "Upright found nothing to correct"
   },
@@ -2351,10 +2319,6 @@
   },
   {
    "key": "crates/ui-egui/src/panels/settings.rs::general_tab::toast_error::{}: {e}",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/presets_manager.rs::choose_preset_folder::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -2595,10 +2559,6 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/quick_bar.rs::show::toast_error::<e>",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/recheck.rs::tick::toast::1 raw can now be developed from its raw data",
    "class": "result"
   },
@@ -2705,15 +2665,11 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/slideshow_ui.rs::left_column::toast_error::<e>",
+   "key": "crates/ui-egui/src/slideshow_ui.rs::templates_panel::toast_error::<e>",
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/slideshow_ui.rs::left_column::toast_error::<e>#2",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/slideshow_ui.rs::choose_templates_to_import::toast_error::<e>",
+   "key": "crates/ui-egui/src/slideshow_ui.rs::saved_panel::toast_error::<e>",
    "class": "failure"
   },
   {
@@ -2722,6 +2678,10 @@
   },
   {
    "key": "crates/ui-egui/src/slideshow_ui.rs::right_column::report::<result>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/slideshow_ui.rs::choose_templates_to_import::toast_error::<e>",
    "class": "failure"
   },
   {

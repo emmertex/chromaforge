@@ -260,6 +260,82 @@ fn multi_page_document_round_trips() {
     assert_eq!(d.to_bytes().unwrap(), bytes);
 }
 
+/// The ToUnicode map of the first font of a one-page document, as (CID, text) pairs.
+fn to_unicode_of(bytes: &[u8]) -> Vec<(u16, String)> {
+    let doc = parse(bytes);
+    let page = *doc.get_pages().get(&1).unwrap();
+    let res = dict(&doc, doc.get_dictionary(page).unwrap().get(b"Resources").unwrap());
+    let f0 = dict(&doc, dict(&doc, res.get(b"Font").unwrap()).get(b"F0").unwrap());
+    let cmap = String::from_utf8_lossy(&stream(&doc, f0.get(b"ToUnicode").unwrap()).decompressed_content().unwrap()).into_owned();
+    let mut pairs = Vec::new();
+    let mut in_chars = false;
+    for line in cmap.lines() {
+        if line.contains("beginbfchar") || line.contains("endbfchar") {
+            in_chars = line.contains("begin");
+            continue;
+        }
+        let parts: Vec<&str> = line.split(['<', '>']).filter(|t| !t.trim().is_empty()).collect();
+        if in_chars
+            && let [cid, uni] = parts[..]
+            && cid.len() == 4
+            && let Ok(cid) = u16::from_str_radix(cid, 16)
+        {
+            let units: Vec<u16> = (0..uni.len() / 4).filter_map(|i| u16::from_str_radix(uni.get(i * 4..i * 4 + 4)?, 16).ok()).collect();
+            pairs.push((cid, String::from_utf16_lossy(&units)));
+        }
+    }
+    pairs
+}
+
+/// Copying text out of a PDF gives the letters that were set: a glyph no character of the font's map names (a
+/// ligature, a contextual form) is the letters the layout's cluster says it replaced.
+#[test]
+fn to_unicode_names_the_letters_a_ligature_replaced() {
+    let mut e = lcc_text::TextEngine::new();
+    let mut l = laid_out(&mut e, "fi", 30.0);
+    assert_eq!(l.glyphs.len(), 2);
+    // a glyph of the font that its character map does not reach, standing for both letters as one cluster
+    let font = skrifa::FontRef::new(lcc_text::fonts::INTER_REGULAR).unwrap();
+    let reached: std::collections::BTreeSet<u32> = font.charmap().mappings().map(|(_, g)| g.to_u32()).collect();
+    let odd = (1..u32::from(font.maxp().unwrap().num_glyphs()))
+        .find(|g| !reached.contains(g) && font.outline_glyphs().get(GlyphId::new(*g)).is_some())
+        .expect("a glyph outside the character map");
+    let (x, advance) = (l.glyphs[0].x, l.clusters.iter().map(|c| c.advance).sum());
+    l.glyphs.truncate(1);
+    l.glyphs[0].id = odd;
+    l.clusters = vec![lcc_text::ClusterInfo { range: 0..2, x, advance, line: 0, rtl: false }];
+    let mut d = Document::new();
+    let mut p = Page::new(595.0, 842.0);
+    p.text(&l, "fi", (40.0, 100.0), 1.0);
+    d.push_page(p).unwrap();
+    let pairs = to_unicode_of(&d.to_bytes().unwrap());
+    assert!(pairs.iter().any(|p| p.1 == "fi"), "the ligature glyph has no text: {pairs:?}");
+    // and a layout that says nothing of its clusters falls back to the font's own map
+    let mut bare = laid_out(&mut e, "fi", 30.0);
+    bare.clusters.clear();
+    let mut d = Document::new();
+    let mut p = Page::new(595.0, 842.0);
+    p.text(&bare, "fi", (40.0, 100.0), 1.0);
+    d.push_page(p).unwrap();
+    let pairs = to_unicode_of(&d.to_bytes().unwrap());
+    assert!(pairs.iter().any(|p| p.1 == "f") && pairs.iter().any(|p| p.1 == "i"), "{pairs:?}");
+}
+
+/// Every glyph of an ordinary layout is given its own letter from the clusters, over several lines and with kerning.
+#[test]
+fn glyph_texts_follow_the_letters_over_lines_and_kerning() {
+    let mut e = lcc_text::TextEngine::new();
+    for (s, width) in [("The quick brown fox jumps over the lazy dog", 150.0), ("AVATAR To Wa Yo", 1000.0), ("ÀÉÎõü crème brûlée", 130.0)] {
+        let mut block = lcc_text::TextBlock::plain(s, "Inter", 20.0);
+        block.shape = lcc_text::TextShape::Box { x: 0.0, y: 0.0, width, height: 400.0 };
+        let l = e.layout(&block, 72.0);
+        assert!(l.lines.len() > 1 || width > 500.0, "the premise: {s:?} wraps");
+        let said: String = glyph_texts(&l, s).into_iter().flatten().collect();
+        let letters: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(said, letters, "{s:?}");
+    }
+}
+
 /// The subset program keeps exactly the glyphs drawn (plus .notdef), each with the outline of
 /// the source glyph, and ToUnicode maps them back to the text.
 #[test]
