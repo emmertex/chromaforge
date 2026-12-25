@@ -308,8 +308,9 @@ device), a state its sample doesn't have, or the screens that aren't dialogs (Im
 Export). Live View needs a camera, so it isn't opened.
 
 The longest language is measured, not assumed: each message a window shows is laid out in every language in the font it is
-drawn in, and the language with the widest sum is taken. (A text put together from parts counts the same in all.) Georgian is the longest for most windows, then German,
-Russian, French and Ukrainian; Portuguese is for two. The test prints its choice for each window (`LANG …`, with
+drawn in, and the language with the widest sum is taken. (A text put together from parts counts the same in all.) Georgian is the longest for
+most windows, then German, Russian and French. (A build without craft-fonts leaves out the languages it would draw as empty
+boxes, so set `CRAFT_FONTS_DIR`, as CI does.) The test prints its choice for each window (`LANG …`, with
 `--nocapture`). A second test opens the same windows in English at Medium in a usual app window, as a control: a
 problem there is one of the check's own, or a window that never fits.
 

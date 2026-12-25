@@ -154,6 +154,14 @@ fn open(size: [f32; 2], font: UiFontSize, dense: bool, language: Locale, name: &
     (h, texts)
 }
 
+/// The languages this build has the letters of: without craft-fonts (`CRAFT_FONTS_DIR`) Georgian and the CJK languages are
+/// drawn as empty boxes, which are wider than any letter.
+fn drawable() -> impl Iterator<Item = Locale> {
+    let bundled = |l: Locale| matches!(l.script(), "Latn" | "Cyrl");
+    let served = |l: Locale| lcc_engine::craft_fonts().iter().any(|font| font.serves(l.script()));
+    Locale::available().filter(move |l| bundled(*l) || served(*l))
+}
+
 /// The language whose words are widest in a window: those of its texts that are whole messages, measured in the
 /// fonts they are drawn in.
 fn widest(dense: bool, name: &str, window: &Opens) -> (Locale, f32) {
@@ -166,7 +174,7 @@ fn widest(dense: bool, name: &str, window: &Opens) -> (Locale, f32) {
         texts.iter().map(one).sum()
     };
     let english = width(Locale::En).max(1.0);
-    let all = Locale::available().map(|l| (l, width(l) / english));
+    let all = drawable().map(|l| (l, width(l) / english));
     all.max_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((Locale::En, 1.0))
 }
 
@@ -326,6 +334,10 @@ fn in_language(name: &str, window: &Opens, dense: bool, language: Locale, pictur
 
 #[test]
 fn every_window_fits_the_smallest_app_window_at_large_text_in_its_longest_language() {
+    let missing: Vec<&str> = Locale::available().filter(|l| !drawable().any(|d| d == *l)).map(Locale::code).collect();
+    if !missing.is_empty() {
+        lcc_testkit::skip!(Fonts, "{}: built without a craft-fonts face", missing.join(", "));
+    }
     let problems = every_window(|name, window, dense, out| {
         let (language, times) = widest(dense, name, window);
         println!("LANG {name} {dense} {} x{times:.2}", language.code());
@@ -348,7 +360,7 @@ fn every_window_fits_a_usual_app_window_in_english() {
 #[ignore = "nine minutes: the longest language of each window is in the test above"]
 fn every_window_fits_the_smallest_app_window_at_large_text_in_every_language() {
     let problems = every_window(|name, window, dense, out| {
-        for language in Locale::available() {
+        for language in drawable() {
             in_language(name, window, dense, language, false, out);
             drop(KEEP.take());
         }
