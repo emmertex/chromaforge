@@ -40,10 +40,11 @@ impl FilmDefect {
     }
 }
 
-/// Most defects reported from the picture: the strongest are kept.
+/// Most defects reported from the picture: the strongest are kept, and the rest counted ([`Found::skipped`]).
 const MAX_DEFECTS: usize = 150;
 /// Most defects reported from the infrared pass, which is sure of each one: a dusty frame has a
-/// few hundred (each is one heal spot, so there is a limit still).
+/// few hundred (each is one heal spot, so there is a limit still). The largest are kept, and the rest
+/// counted ([`Found::skipped`]).
 const MAX_DEFECTS_INFRARED: usize = 400;
 /// Most points on a hair's path.
 const MAX_PATH_POINTS: usize = 48;
@@ -115,12 +116,27 @@ fn rank_line(line: &[f32], out: &mut [f32], r: usize, max: bool, b: &mut RankBuf
     }
 }
 
+/// What a search gives: the defects, and how many more there were past the most it reports.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Found {
+    pub defects: Vec<FilmDefect>,
+    pub skipped: usize,
+}
+
+/// The first `max` of `all` (in the order to keep them) that are `wanted`, and how many wanted ones that leaves out.
+fn keep_wanted(mut all: Vec<FilmDefect>, wanted: impl Fn(&FilmDefect) -> bool, max: usize) -> Found {
+    all.retain(|d| wanted(d));
+    let skipped = all.len().saturating_sub(max);
+    all.truncate(max);
+    Found { defects: all, skipped }
+}
+
 /// Film dust, hair and scratches in a rendered positive; `sensitivity` 0..100 (higher finds
-/// fainter ones).
-pub fn detect(img: &Rgba8, sensitivity: f32) -> Vec<FilmDefect> {
+/// fainter ones). Only defects `wanted` are reported (and count towards the most reported).
+pub fn detect(img: &Rgba8, sensitivity: f32, wanted: impl Fn(&FilmDefect) -> bool) -> Found {
     let (w, h) = (img.width, img.height);
     if w < 64 || h < 64 || img.data.len() < w * h {
-        return Vec::new();
+        return Found::default();
     }
     let long = w.max(h) as f32;
     let l = Plane::from_fn(w, h, |x, y| {
@@ -190,8 +206,7 @@ pub fn detect(img: &Rgba8, sensitivity: f32) -> Vec<FilmDefect> {
         }
     }
     out.sort_by(|a, b| b.strength.total_cmp(&a.strength));
-    out.truncate(MAX_DEFECTS);
-    out
+    keep_wanted(out, wanted, MAX_DEFECTS)
 }
 
 /// Film dust, hairs and scratches from a scanner's infrared pass `ir` (the picture's size, 0..1:
@@ -200,14 +215,15 @@ pub fn detect(img: &Rgba8, sensitivity: f32) -> Vec<FilmDefect> {
 /// below its local level are defects, whatever the picture shows there; a blob too large for a
 /// speck or too wide for a line is a patch (one round heal spot over it). Outside the film
 /// (the scanner's gate, where the pass is dark everywhere) nothing is reported. `red`: the photo's
-/// red channel at the pass's size, which takes the picture's leak out ([`infrared_map`]).
-pub fn detect_infrared(ir: &Plane, red: Option<&Plane>, luma: &Plane, sensitivity: f32) -> Vec<FilmDefect> {
+/// red channel at the pass's size, which takes the picture's leak out ([`infrared_map`]). Only defects
+/// `wanted` are reported (and count towards the most reported), the largest first.
+pub fn detect_infrared(ir: &Plane, red: Option<&Plane>, luma: &Plane, sensitivity: f32, wanted: impl Fn(&FilmDefect) -> bool) -> Found {
     let (w, h) = (ir.width, ir.height);
     if luma.width != w || luma.height != h || luma.data.len() < w * h {
-        return Vec::new();
+        return Found::default();
     }
     // (the marks' own shape: a caller that wants them grown grows the spots it makes of them)
-    let Some(map) = infrared_map(ir, red, sensitivity, 0) else { return Vec::new() };
+    let Some(map) = infrared_map(ir, red, sensitivity, 0) else { return Found::default() };
     let long = w.max(h) as f32;
     let r = closing_radius(long);
     let margin = 2 * r + 1;
@@ -217,15 +233,11 @@ pub fn detect_infrared(ir: &Plane, red: Option<&Plane>, luma: &Plane, sensitivit
     };
     // a hair may cross the whole frame, a patch be a few percent of the long edge across
     let max_blob = ((0.6 * long) * (0.012 * long)).max(256.0) as usize;
-    let mut out = Vec::new();
-    for px in blobs(w, h, max_blob, candidate, |i| map.data.get(i).copied().unwrap_or(0.0)) {
-        if let Some(d) = classify(&px, luma, long, Certainty::Infrared) {
-            out.push(d);
-        }
-    }
-    out.sort_by(|a, b| b.strength.total_cmp(&a.strength));
-    out.truncate(MAX_DEFECTS_INFRARED);
-    out
+    // the map says only marked or not, so what tells the marks apart is their size
+    let mut marks = blobs(w, h, max_blob, candidate, |i| map.data.get(i).copied().unwrap_or(0.0));
+    marks.sort_by_key(|px| std::cmp::Reverse(px.len()));
+    let out = marks.iter().filter_map(|px| classify(px, luma, long, Certainty::Infrared)).collect();
+    keep_wanted(out, wanted, MAX_DEFECTS_INFRARED)
 }
 
 /// The window the spot search ([`detect_infrared`]) leaves along the frame's edge.
@@ -1139,6 +1151,10 @@ mod tests {
         img
     }
 
+    fn all(_: &FilmDefect) -> bool {
+        true
+    }
+
     fn dab(img: &mut Rgba8, cx: usize, cy: usize, r: i64) {
         let w = img.width;
         for dy in -r..=r {
@@ -1165,7 +1181,7 @@ mod tests {
             img.data[y as usize * w + x as usize] = [245, 245, 245, 255];
             img.data[(y as usize + 1) * w + x as usize] = [245, 245, 245, 255];
         }
-        let found = detect(&img, 50.0);
+        let found = detect(&img, 50.0, all).defects;
         let specks: Vec<_> = found.iter().filter(|d| !d.is_line()).collect();
         let hairs: Vec<_> = found.iter().filter(|d| d.is_line()).collect();
         for (x, y) in [(100, 100), (300, 80), (500, 200), (650, 120)] {
@@ -1194,8 +1210,8 @@ mod tests {
                 img.data[y * w + x] = [250, 250, 250, 255];
             }
         }
-        assert!(detect(&img, 50.0).is_empty());
-        assert!(detect(&scene(w, h), 100.0).len() <= 2);
+        assert!(detect(&img, 50.0, all).defects.is_empty());
+        assert!(detect(&scene(w, h), 100.0, all).defects.len() <= 2);
     }
 
     /// An infrared pass: flat with a gentle falloff, a few dark specks, a thin dark hair and a
@@ -1225,7 +1241,7 @@ mod tests {
             ir.data[(y as usize + 1) * w + x as usize] = 0.2;
         }
         dip(&mut ir, 400, 500, 4, 0.1);
-        let found = detect_infrared(&ir, None, &luma, 50.0);
+        let found = detect_infrared(&ir, None, &luma, 50.0, all).defects;
         let specks: Vec<_> = found.iter().filter(|d| !d.is_line()).collect();
         for (x, y) in [(100, 100), (300, 80), (500, 200), (650, 120)] {
             let (nx, ny) = (x as f64 / w as f64, y as f64 / h as f64);
@@ -1240,7 +1256,7 @@ mod tests {
         // nothing at the gate's edge, and nothing on a clean pass
         assert!(found.iter().all(|d| d.points.iter().all(|p| p.0 > 0.03 && p.0 < 0.97 && p.1 > 0.03 && p.1 < 0.97)), "{found:?}");
         let clean = Plane::from_fn(w, h, |_, y| 0.6 - 0.1 * y as f32 / h as f32);
-        assert!(detect_infrared(&clean, None, &luma, 100.0).is_empty());
+        assert!(detect_infrared(&clean, None, &luma, 100.0, all).defects.is_empty());
     }
 
     /// Expand grows every mark of the map by that many pixels (and a negative value shrinks it),
@@ -1348,31 +1364,92 @@ mod tests {
         assert_eq!(blob_sizes(40, 40, 100, 1), Vec::<usize>::new(), "one noisy pixel");
         assert_eq!(blob_sizes(40, 40, 100, 2), [2]);
         // a blob beside an oversized one is still found
-        let got = blobs(40, 40, 100, |i| i < 400 || (i >= 1000 && i < 1003), |_| 1.0);
+        let got = blobs(40, 40, 100, |i| i < 400 || (1000..1003).contains(&i), |_| 1.0);
         assert_eq!(got.iter().map(Vec::len).collect::<Vec<_>>(), [3]);
+    }
+
+    /// A pass with `n` specks of radius 1 on a grid, and the last `big` of them of radius 3.
+    fn dusty_pass(n: usize, big: usize) -> (Plane, Plane) {
+        let (w, h) = (800usize, 600usize);
+        let mut ir = Plane::from_fn(w, h, |_, _| 0.6);
+        for k in 0..n {
+            let (cx, cy) = (30 + (k % 30) * 24, 30 + (k / 30) * 24);
+            let r: i64 = if k + big >= n { 3 } else { 1 };
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx * dx + dy * dy <= r * r {
+                        ir.data[(cy as i64 + dy) as usize * w + (cx as i64 + dx) as usize] = 0.05;
+                    }
+                }
+            }
+        }
+        (ir, Plane::from_fn(w, h, |_, _| 0.5))
+    }
+
+    /// At most 400 marks of the pass are reported, and the rest are counted: none below, at or above it goes unsaid.
+    #[test]
+    fn marks_past_the_most_reported_are_counted() {
+        for (n, kept, skipped) in [(399, 399, 0), (400, 400, 0), (401, 400, 1), (520, 400, 120)] {
+            let (ir, luma) = dusty_pass(n, 0);
+            let got = detect_infrared(&ir, None, &luma, 50.0, all);
+            assert_eq!((got.defects.len(), got.skipped), (kept, skipped), "{n} specks");
+        }
+    }
+
+    /// The largest marks are the ones kept, wherever in the frame they are, and a mark that isn't wanted (outside the
+    /// crop) takes no place among them.
+    #[test]
+    fn the_cap_keeps_the_largest_wanted_marks() {
+        let (ir, luma) = dusty_pass(520, 5);
+        let got = detect_infrared(&ir, None, &luma, 50.0, all);
+        let smallest = got.defects.iter().map(|d| d.radius).fold(f64::INFINITY, f64::min);
+        assert_eq!(got.defects.iter().filter(|d| d.radius > smallest).count(), 5, "the five large specks, last in the frame");
+        // the lower half of the frame only: all of it is reported, none of its places taken by the upper half
+        let lower = |d: &FilmDefect| d.points[0].1 > 0.5;
+        let (half, every) = (detect_infrared(&ir, None, &luma, 50.0, lower), detect_infrared(&ir, None, &luma, 50.0, all));
+        let below = (0..520).filter(|k| (30 + (k / 30) * 24) as f64 / 600.0 > 0.5).count();
+        assert!(below < 400 && every.skipped > 0, "{below}");
+        assert_eq!((half.defects.len(), half.skipped), (below, 0));
+        assert!(half.defects.iter().all(lower));
+    }
+
+    /// The same for the picture's search: at most 150 marks, the rest counted, unwanted ones apart.
+    #[test]
+    fn marks_past_the_most_reported_from_the_picture_are_counted() {
+        for (n, kept, skipped) in [(149, 149, 0), (150, 150, 0), (151, 150, 1), (180, 150, 30)] {
+            let mut img = Rgba8 { width: 800, height: 600, data: vec![[120, 120, 120, 255]; 800 * 600] };
+            for k in 0..n {
+                dab(&mut img, 30 + (k % 20) * 36, 30 + (k / 20) * 36, 1);
+            }
+            let got = detect(&img, 50.0, all);
+            assert_eq!((got.defects.len(), got.skipped), (kept, skipped), "{n} specks");
+            let none = detect(&img, 50.0, |_| false);
+            assert_eq!((none.defects.len(), none.skipped), (0, 0));
+        }
     }
 
     #[test]
     fn hostile_input_never_panics() {
         for (w, h) in [(0, 0), (1, 1), (63, 63), (64, 64), (1000, 64)] {
             let img = Rgba8::new(w, h);
-            let _ = detect(&img, 50.0);
+            let _ = detect(&img, 50.0, all);
         }
         let short = Rgba8 { width: 100, height: 100, data: vec![[0; 4]; 10] };
-        assert!(detect(&short, 50.0).is_empty());
-        let _ = detect(&scene(200, 200), f32::NAN);
+        assert!(detect(&short, 50.0, all).defects.is_empty());
+        let _ = detect(&scene(200, 200), f32::NAN, all);
         for (w, h) in [(0, 0), (1, 1), (63, 63), (64, 64)] {
-            let _ = detect_infrared(&Plane::new(w, h), Some(&Plane::new(w, h)), &Plane::new(w, h), 50.0);
+            let _ = detect_infrared(&Plane::new(w, h), Some(&Plane::new(w, h)), &Plane::new(w, h), 50.0, all);
         }
-        let _ = detect_infrared(&Plane::new(100, 100), None, &Plane::new(90, 100), 50.0);
+        let _ = detect_infrared(&Plane::new(100, 100), None, &Plane::new(90, 100), 50.0, all);
         let short = Plane { width: 100, height: 100, data: vec![0.0; 10] };
-        assert!(detect_infrared(&short, None, &Plane::new(100, 100), 50.0).is_empty());
+        assert!(detect_infrared(&short, None, &Plane::new(100, 100), 50.0, all).defects.is_empty());
         assert!(infrared_map(&short, None, 50.0, 0).is_none());
         let _ = detect_infrared(
             &Plane::from_fn(200, 200, |_, _| f32::NAN),
             Some(&Plane::from_fn(200, 200, |_, _| f32::NAN)),
             &Plane::new(200, 200),
             f32::NAN,
+            all,
         );
         let _ = infrared_map(&Plane::from_fn(200, 200, |_, _| 0.5), Some(&Plane::new(3, 3)), 50.0, i32::MIN);
     }
