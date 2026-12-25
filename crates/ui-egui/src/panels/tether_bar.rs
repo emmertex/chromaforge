@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use serde_json::{Value, json};
@@ -210,10 +211,10 @@ fn live_view(app: &mut LccApp, ctx: &egui::Context, cam: &Value) {
     ctx.request_repaint_after(std::time::Duration::from_secs_f64(LIVE_EVERY));
     let mut open = true;
     egui::Window::new(crate::i18n::tr("Live View"))
-        .id(egui::Id::new("tether-live-window"))
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .default_width(520.0)
+        .held(egui::Id::new("tether-live-window"), None)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, crate::i18n::tr("Live View"), Some("tether-live-window:close")) {
                 open = false;
@@ -302,11 +303,11 @@ fn settings_window(app: &mut LccApp, ctx: &egui::Context) {
     let mut start = false;
     let window_id = egui::Id::new("tether-settings");
     let shown = egui::Window::new(crate::i18n::tr("Tethered Capture Settings"))
-        .id(window_id)
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
         .resizable(false)
+        .held(window_id, 380.0)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, crate::i18n::tr("Tethered Capture Settings"), Some("tether-settings:close")) {
                 open = false;
@@ -320,7 +321,7 @@ fn settings_window(app: &mut LccApp, ctx: &egui::Context) {
                         cams.field("cameras").as_array().into_iter().flatten().map(|c| (str_of(c, "id"), str_of(c, "name"))).collect();
                     let none = crate::i18n::tr("None (studio capture: watch a folder)").to_string();
                     let shown = list.iter().find(|(id, _)| *id == form.device).map(|(_, n)| n.clone()).unwrap_or_else(|| none.clone());
-                    let r = egui::ComboBox::from_id_salt("tether-device").selected_text(shown).width(260.0).show_ui(ui, |ui| {
+                    let r = egui::ComboBox::from_id_salt("tether-device").selected_text(shown).width(260.0).truncate().show_ui(ui, |ui| {
                         ui.pick_value(&mut form.device, String::new(), none.clone());
                         for (id, name) in &list {
                             ui.pick_value(&mut form.device, id.clone(), name);
@@ -377,6 +378,7 @@ fn settings_window(app: &mut LccApp, ctx: &egui::Context) {
                     egui::ComboBox::from_id_salt("tether-preset")
                         .selected_text(shown)
                         .width(260.0)
+                        .truncate()
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show_ui(ui, |ui| {
                             if ui.pick_value(&mut form.preset, String::new(), crate::i18n::tr("None")).clicked() {
@@ -390,7 +392,7 @@ fn settings_window(app: &mut LccApp, ctx: &egui::Context) {
                     ui.label(crate::i18n::tr("Metadata preset"));
                     let metas: Vec<String> = app.session.metadata_presets.iter().map(|m| m.name.clone()).collect();
                     let shown = if form.metadata_preset.is_empty() { crate::i18n::tr("None").to_string() } else { form.metadata_preset.clone() };
-                    egui::ComboBox::from_id_salt("tether-meta").selected_text(shown).width(260.0).show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("tether-meta").selected_text(shown).width(260.0).truncate().show_ui(ui, |ui| {
                         ui.pick_value(&mut form.metadata_preset, String::new(), crate::i18n::tr("None"));
                         for name in &metas {
                             ui.pick_value(&mut form.metadata_preset, name.clone(), name);

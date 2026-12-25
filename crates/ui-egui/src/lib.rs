@@ -63,6 +63,7 @@ mod cull_scan;
 pub mod date_picker;
 pub mod dialog_frame;
 pub mod dialog_look;
+pub mod dialog_window;
 pub mod disk_delete;
 pub mod display_set;
 pub mod dng_update_task;
@@ -207,6 +208,8 @@ mod tests_adjustment_quality;
 mod tests_album_picker;
 #[cfg(test)]
 mod tests_album_remove;
+#[cfg(test)]
+mod tests_all_windows;
 #[cfg(test)]
 mod tests_appearance;
 #[cfg(test)]

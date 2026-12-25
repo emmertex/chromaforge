@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
@@ -595,13 +596,12 @@ fn location_editor(app: &mut LccApp, ctx: &egui::Context, r: Rect) {
     let mut action: Option<&str> = None;
     let mut typing = false;
     egui::Window::new(title)
-        .id(window_id)
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
         .resizable(false)
-        .default_width(300.0)
         .fixed_pos(r.min + vec2(48.0, 12.0))
+        .held(window_id, 300.0)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, title, Some("mapLocation:close")) {
                 action = Some("cancel");

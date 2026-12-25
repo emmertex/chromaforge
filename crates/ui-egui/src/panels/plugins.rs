@@ -37,6 +37,7 @@
 //! Every other action is an engine `plugin.*` command. State lives in a static here (no app field); the shell only
 //! needs the calls in `run`, `show`, `menu_items`, `after_export` and [`take_drop`].
 
+use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1246,7 +1247,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         let open = !esc || super::marketplace::esc_answers(&mut market);
         let mut closed = false;
         let shown = egui::Window::new(tr("Plug-in Manager"))
-            .id(key())
             .title_bar(false)
             .frame(crate::dialog_frame::card_frame(ctx))
             .collapsible(false)
@@ -1254,6 +1254,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             .default_size(WINDOW_SIZE)
             // nothing on a page sets the window's width: its text wraps instead
             .min_size(MIN_SIZE)
+            .held(key(), None)
             .show(ctx, |ui| {
                 use crate::button::{Button, Kind};
                 if crate::dialog_frame::card_header(ui, tr("Plug-in Manager"), Some("plugin-manager:close")) {
@@ -1585,11 +1586,11 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
     let window_id = key().with("ask");
     let mut answer = None;
     let shown = egui::Window::new(tr("Allow Permission"))
-        .id(window_id)
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
         .resizable(false)
+        .held(window_id, 420.0)
         .show(ctx, |ui| {
             crate::dialog_frame::card_header(ui, tr("Allow Permission"), None);
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
@@ -1721,11 +1722,11 @@ fn approval_ui(ctx: &egui::Context, s: &mut State, installs: &Installs, actions:
     let mut keep = true;
     let window_id = key().with("approve");
     let shown = egui::Window::new(tr("Install Plug-in"))
-        .id(window_id)
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
         .resizable(false)
+        .held(window_id, 420.0)
         .show(ctx, |ui| {
             crate::dialog_frame::card_header(ui, tr("Install Plug-in"), None);
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
@@ -2003,10 +2004,10 @@ fn dialog_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static str
     let Some(mut d) = s.dialog.take() else { return };
     let mut keep = true;
     let shown = egui::Window::new(d.label.clone())
-        .id(key().with("dialog"))
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
+        .held(key().with("dialog"), None)
         .show(ctx, |ui| {
             // the plug-in's own header picture above the command's title
             if let Some(tex) = header_of(ctx, &d.plugin) {
@@ -2897,11 +2898,11 @@ fn update_ask_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static
     let mut keep = true;
     let window_id = key().with("update-ask");
     let shown = egui::Window::new(tr("Update"))
-        .id(window_id)
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
         .resizable(false)
+        .held(window_id, 380.0)
         .show(ctx, |ui| {
             crate::dialog_frame::card_header(ui, &ask.name, None);
             ui.label(tr("It asks for more than its update feed said:"));

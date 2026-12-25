@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use chrono::DateTime;
@@ -145,7 +146,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let (mut again, mut closed) = (false, false);
     let current = app.review_comments.collection;
     let shown = egui::Window::new(tr("Review Comments"))
-        .id(id)
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
@@ -153,6 +153,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         .pivot(egui::Align2::CENTER_CENTER)
         .default_pos(ctx.content_rect().center())
         .max_height(crate::dialog_frame::max_window_height(ctx))
+        .held(id, None)
         .show(ctx, |ui| {
             closed = crate::dialog_frame::card_header(ui, tr("Review Comments"), Some("review-comments:close"));
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, id);

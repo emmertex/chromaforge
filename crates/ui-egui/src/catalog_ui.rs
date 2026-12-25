@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use std::path::{Path, PathBuf};
@@ -392,14 +393,14 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let frame = crate::dialog_frame::card_frame(ctx);
     let window_id = egui::Id::new("catalog-dialog");
     let shown = egui::Window::new(crate::i18n::tr(title))
-        .id(window_id)
         .title_bar(false)
         .order(if welcoming { egui::Order::Foreground } else { egui::Order::Middle })
         .collapsible(false)
         .resizable(false)
         .frame(frame)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(440.0)
+        .held(window_id, 440.0)
+        .page(title)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr(title), None);
@@ -846,7 +847,7 @@ fn import_preview(ui: &mut egui::Ui, v: &Value, rule: &mut String, t: &crate::th
         }
     });
     if let Some(changed) = v["changed"].as_array().filter(|c| !c.is_empty()) {
-        egui::ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(120.0).min_scrolled_height(120.0).show(ui, |ui| {
             for c in changed.iter().take(200) {
                 let what = match (c["settingsDiffer"] == true, c["metadataDiffer"] == true) {
                     (true, true) => "settings, metadata",

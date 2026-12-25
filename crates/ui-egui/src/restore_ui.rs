@@ -142,7 +142,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &crate::theme::Tokens, c: &m
     }
     ui.label(egui::RichText::new(crate::i18n::tr("Choose the backup to restore:")).strong());
     let mut picked = None;
-    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+    egui::ScrollArea::vertical().max_height(150.0).min_scrolled_height(150.0).show(ui, |ui| {
         for (i, b) in c.backups.iter().enumerate() {
             let before_upgrade = b.field("kind") == "beforeUpgrade";
             let label = if before_upgrade { crate::i18n::tr_format!("{when} (before an upgrade)", when = when(b)) } else { when(b) };

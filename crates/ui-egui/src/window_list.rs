@@ -6,6 +6,9 @@ pub(crate) struct Window {
 
     pub survey: String,
 
+    /// The id it is drawn with, when it has one of its own.
+    pub id: Option<egui::Id>,
+
     pub checked: Option<egui::Id>,
 }
 
@@ -24,6 +27,7 @@ pub(crate) static WINDOWS: LazyLock<Vec<Window>> = LazyLock::new(|| {
             let id = parts.split_first().map(|(first, rest)| rest.iter().fold(egui::Id::new(*first), |id, part| id.with(*part)));
             Window {
                 survey: s(w, "survey").unwrap_or_else(|| name.clone()),
+                id,
                 checked: id.filter(|_| modal && w.get("notModalWhen").is_none()),
                 name,
                 modal,

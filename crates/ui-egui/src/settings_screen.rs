@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, Vec2, pos2, vec2};
 
 use crate::LccApp;
@@ -309,7 +310,6 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
     let room = (screen.height() - size.default.y - 2.0 * pad) / 2.0;
     let top = (screen.height() * 0.08).clamp(crate::dialog_frame::SCREEN_MARGIN, 96.0).min(room.max(0.0));
     let shown = egui::Window::new(crate::i18n::tr("Settings"))
-        .id(Id::new(LAYER))
         .title_bar(false)
         .collapsible(false)
         .resizable(true)
@@ -320,6 +320,7 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
         .pivot(Align2::CENTER_TOP)
         .default_pos(pos2(screen.center().x, screen.top() + top))
         .constrain(true)
+        .held(Id::new(LAYER), None)
         .show(ctx, |ui| {
             if let Some(s) = look {
                 // the shared shell: the header bar with the title and a close key, then the body inside one gutter

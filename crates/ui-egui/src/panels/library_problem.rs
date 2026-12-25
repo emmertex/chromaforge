@@ -15,6 +15,7 @@
 //! "Checking…" (it can still be opened: opening says why if it can't), and File ▸ Open Recent
 //! Library keeps it enabled; the same answers grey out the menu's entries.
 
+use crate::dialog_window::HoldWidth as _;
 use std::path::{Path, PathBuf};
 
 use egui::{Align2, RichText, vec2};
@@ -1126,16 +1127,14 @@ fn upgrade_window(ctx: &egui::Context, path: &str) {
     let progress = lcc_engine::library::migration_progress();
     let frame = crate::dialog_frame::card_frame(ctx);
     egui::Window::new(crate::i18n::tr("Upgrading your catalog"))
-        .id(egui::Id::new("library-upgrade"))
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .frame(frame)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(460.0)
+        .held(egui::Id::new("library-upgrade"), 476.0)
         .show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 64.0).clamp(240.0, 440.0));
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr("Upgrading your catalog"), None);
             ui.label(RichText::new(crate::i18n::tr("{app} is moving the catalog at")).color(t.text_label));
@@ -1175,16 +1174,14 @@ fn opening_window(ctx: &egui::Context, path: &str) {
     let progress = lcc_engine::library::migration_progress();
     let frame = crate::dialog_frame::card_frame(ctx);
     egui::Window::new(crate::i18n::tr("Opening your catalog"))
-        .id(egui::Id::new("library-opening"))
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .frame(frame)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(460.0)
+        .held(egui::Id::new("library-opening"), 476.0)
         .show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 64.0).clamp(240.0, 440.0));
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr("Opening your catalog"), None);
             ui.label(RichText::new(crate::i18n::tr("{app} is opening the catalog at")).color(t.text_label));
@@ -1282,18 +1279,15 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let kind = problem.kind();
     let window_id = egui::Id::new("library-problem");
     let shown = egui::Window::new(crate::i18n::tr(kind.title()))
-        .id(window_id)
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .frame(frame)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(480.0)
+        .held(window_id, 500.0)
+        .page(kind.title())
         .show(ctx, |ui| {
-            // a fixed width (narrower on a phone): a wrapped label in an auto-sized, centred window would move it every frame
-            let w = (ctx.content_rect().width() - 64.0).clamp(240.0, 460.0);
-            ui.set_width(w);
             ui.spacing_mut().item_spacing.y = 8.0;
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
             layout.body(ui, |ui| {
@@ -1492,24 +1486,21 @@ fn show_chooser(app: &mut LccApp, ctx: &egui::Context, problem: &LibraryProblem,
     let open_now = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
     let frame = crate::dialog_frame::card_frame(ctx);
     egui::Window::new(crate::i18n::tr("Open a Catalog"))
-        .id(egui::Id::new("library-chooser"))
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .frame(frame)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(520.0)
+        .held(egui::Id::new("library-chooser"), 536.0)
         .show(ctx, |ui| {
-            // a fixed width (narrower on a phone): a wrapped label in an auto-sized, centred window would move it every frame
-            ui.set_width((ctx.content_rect().width() - 64.0).clamp(240.0, 500.0));
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr("Open a Catalog"), None);
             if chooser.libraries.is_empty() {
                 let r = ui.label(RichText::new(crate::i18n::tr("No recent catalogs. Open one from a folder, or make a new one.")).color(t.text_dim));
                 register(ui.ctx(), "indicator:noRecentLibraries", r.rect);
             }
-            egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(300.0).min_scrolled_height(300.0).auto_shrink([false, true]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for (i, library) in chooser.libraries.iter().enumerate() {
                     let open = open_now.as_deref() == Some(Path::new(&library.path));

@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use egui::epaint::{Mesh, Vertex};
@@ -410,7 +411,6 @@ fn floating_histogram(app: &mut LccApp, ctx: &egui::Context, id: PhotoId) {
     let at = pos2(screen.right() - app.ui.right_width - 340.0, screen.top() + 90.0);
     let mut open = true;
     egui::Window::new(crate::i18n::tr("Histogram"))
-        .id(egui::Id::new("histogramWindow"))
         .open(&mut open)
         .collapsible(true)
         .resizable([true, false])
@@ -418,6 +418,7 @@ fn floating_histogram(app: &mut LccApp, ctx: &egui::Context, id: PhotoId) {
         .default_width(320.0)
         .min_width(220.0)
         .max_width((screen.width() - 40.0).max(220.0))
+        .held(egui::Id::new("histogramWindow"), None)
         .show(ctx, |ui| {
             register(ui.ctx(), "window:histogram", ui.max_rect());
             ui.spacing_mut().item_spacing.y = 0.0;

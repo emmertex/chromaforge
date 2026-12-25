@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use std::cell::RefCell;
@@ -610,11 +611,11 @@ fn presets_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
     let open = !crate::dialog_frame::esc_closes_in(app.ui.dialog.is_some(), app.text_focus, ctx, egui::Id::new("edit-in-presets"));
     let mut closed = false;
     let shown = egui::Window::new(tr("Edit In Presets"))
-        .id(egui::Id::new("edit-in-presets"))
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .default_width(420.0)
         .collapsible(false)
+        .held(egui::Id::new("edit-in-presets"), None)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, tr("Edit In Presets"), Some("edit-in-presets:close")) {
                 closed = true;
@@ -746,13 +747,12 @@ fn ask_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
     let mut go = false;
     let mut cancel = crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, egui::Id::new("edit-in-ask"));
     let shown = egui::Window::new(tr("Edit Photo"))
-        .id(egui::Id::new("edit-in-ask"))
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .default_width(380.0)
+        .held(egui::Id::new("edit-in-ask"), 380.0)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, tr("Edit Photo"), Some("edit-in-ask:close")) {
                 cancel = true;
@@ -1026,10 +1026,10 @@ fn actions_window(app: &mut LccApp, ctx: &egui::Context, st: &mut WorkflowUi) {
     let open = !crate::dialog_frame::esc_closes_in(app.ui.dialog.is_some(), app.text_focus, ctx, egui::Id::new("actions-panel"));
     let mut closed = false;
     egui::Window::new(tr("Actions"))
-        .id(egui::Id::new("actions-panel"))
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .default_width(360.0)
+        .held(egui::Id::new("actions-panel"), None)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, tr("Actions"), Some("actions-panel:close")) {
                 closed = true;

@@ -1,5 +1,6 @@
 //! Modal dialogs (new album, rename, create preset, choose settings to copy, export, about, shortcuts).
 
+use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use lcc_develop::{ControlSpec, Section, SettingsGroup, SettingsPick, Track};
@@ -467,7 +468,45 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     // before the window: drawing it closes a dropdown the click lands outside of
     let popup_was_open = egui::Popup::is_any_open(ctx);
     let heading = crate::i18n::tr(&title).to_string();
-    let shown = egui::Window::new(heading.clone()).id(window_id)
+    // the width the dialog opens at
+    let width = if sheet {
+        sheet_w(screen, insets)
+    } else {
+        match dlg {
+            Dialog::Import { .. } => crate::import::DIALOG_SIZE[0],
+            Dialog::SmartRules { .. } => 680.0,
+            Dialog::ChartProfile { .. } => 900.0,
+            Dialog::AllMetadata { .. } => 620.0,
+            Dialog::Update => 500.0,
+            Dialog::About => 480.0,
+            Dialog::WhatsNew => whats_new_width(screen.width()),
+            Dialog::FaceModel { .. } => 460.0,
+            Dialog::LightroomCatalog { .. } => 440.0,
+            Dialog::LightroomDestination { .. } => 480.0,
+            Dialog::ManageEffects { .. } => 560.0,
+            Dialog::PresetsManager { .. } | Dialog::ProfileManager { .. } => presets_size.x,
+            // (the preset column beside a form: its label column, then the controls)
+            Dialog::Export { .. } => 900.0_f32.min(screen.width() - 2.0 * crate::dialog_frame::SCREEN_MARGIN),
+            Dialog::ViewOptions if shell && screen.width() > 1000.0 => 700.0,
+            Dialog::Rename { .. }
+            | Dialog::ContactSheet { .. }
+            | Dialog::Timelapse { .. }
+            | Dialog::RunPresets { .. }
+            | Dialog::EmailPhoto { .. } => 480.0,
+            Dialog::CaptureTime { .. } | Dialog::LabelNames { .. } | Dialog::CreatePreset { .. } | Dialog::CreatePresetFolder { .. } => 440.0,
+            // (a wider column than most: the weight sliders sit beside their labels)
+            Dialog::QualityScanner { .. } | Dialog::Cull { .. } => 540.0,
+            Dialog::BookPrefs { .. } | Dialog::AutoStack { .. } => 480.0,
+            Dialog::FaceMaintenance { .. } => 580.0,
+            // (the Export dialog's sections, in a column of their own)
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::PublishService { .. } => 620.0,
+            _ => DIALOG_W,
+        }
+    };
+    // (these the user can resize, or they keep a width of their own; every other dialog's is held)
+    let own_width = sheet || import || export || presets || settings;
+    let shown = egui::Window::new(heading.clone())
         .title_bar(false)
         .collapsible(false)
         .resizable([import || export || presets, import || presets])
@@ -496,8 +535,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             sheet_w(screen, insets)
         } else if presets {
             crate::panels::presets_manager::MIN_SIZE[0].min(presets_max.x)
-        } else if matches!(dlg, Dialog::WhatsNew) {
-            whats_new_width(screen.width())
         } else {
             widest
         })
@@ -512,33 +549,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         } else {
             f32::INFINITY
         })
-        .default_width(if sheet { sheet_w(screen, insets) } else { match dlg {
-            Dialog::Import { .. } => crate::import::DIALOG_SIZE[0],
-            Dialog::SmartRules { .. } => 680.0,
-            Dialog::ChartProfile { .. } => 900.0,
-            Dialog::AllMetadata { .. } => 620.0,
-            Dialog::Update => 500.0,
-            Dialog::About => 480.0,
-            Dialog::WhatsNew => whats_new_width(screen.width()),
-            Dialog::FaceModel { .. } => 460.0,
-            Dialog::LightroomCatalog { .. } => 440.0,
-            Dialog::LightroomDestination { .. } => 480.0,
-            Dialog::ManageEffects { .. } => 560.0,
-            Dialog::PresetsManager { .. } | Dialog::ProfileManager { .. } => presets_size.x,
-            // (the preset column beside a form: its label column, then the controls)
-            Dialog::Export { .. } => 900.0_f32.min(screen.width() - 2.0 * crate::dialog_frame::SCREEN_MARGIN),
-            Dialog::ViewOptions if shell && screen.width() > 1000.0 => 700.0,
-            Dialog::Rename { .. } | Dialog::ContactSheet { .. } | Dialog::Timelapse { .. } | Dialog::RunPresets { .. } | Dialog::EmailPhoto { .. } => 480.0,
-            Dialog::CaptureTime { .. } | Dialog::LabelNames { .. } | Dialog::CreatePreset { .. } | Dialog::CreatePresetFolder { .. } => 440.0,
-            // (a wider column than most: the weight sliders sit beside their labels)
-            Dialog::QualityScanner { .. } | Dialog::Cull { .. } => 540.0,
-            Dialog::BookPrefs { .. } | Dialog::AutoStack { .. } => 480.0,
-            Dialog::FaceMaintenance { .. } => 580.0,
-            // (the Export dialog's sections, in a column of their own)
-            #[cfg(not(target_arch = "wasm32"))]
-            Dialog::PublishService { .. } => 620.0,
-            _ => DIALOG_W,
-        } })
+        .default_width(width)
+        .held(window_id, (!own_width).then_some(width))
+        .page(&title)
+        .with_lists()
         .show(ctx, |ui_outer| {
             // the header bar of the new look: the title and a close key
             let closed_by_key = shell && crate::dialog_look::title_bar(ui_outer, &heading);

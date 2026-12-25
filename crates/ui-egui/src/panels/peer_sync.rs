@@ -7,6 +7,7 @@
 //! [`dialogs`] asks how to share a collection created while syncing; [`waiting`] counts what needs an answer (the top
 //! bar's cloud shows it).
 
+use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1080,12 +1081,11 @@ pub fn dialogs(app: &mut LccApp, ctx: &egui::Context) {
     }
     let t = Tokens::get(ctx);
     let shown = egui::Window::new(tr("Share the New Collection?"))
-        .id(egui::Id::new("syncUndecided"))
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .held(egui::Id::new("syncUndecided"), 420.0)
         .show(ctx, |ui| {
-            register(ui.ctx(), "dialog:syncUndecided", ui.max_rect());
             ui.label(
                 RichText::new(tr_format!("“{name}” is new. What may the other devices syncing this catalog have of it?", name = name)).color(t.text),
             );
@@ -1116,6 +1116,7 @@ pub fn dialogs(app: &mut LccApp, ctx: &egui::Context) {
             }
         });
     if let Some(w) = &shown {
+        register(ctx, "dialog:syncUndecided", w.response.rect);
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
     }
 }

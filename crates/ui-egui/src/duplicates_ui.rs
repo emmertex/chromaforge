@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -273,7 +274,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let marked = finder.marked();
     let stackable: Vec<Vec<PhotoId>> = finder.groups.iter().map(|g| g.members.iter().map(|m| m.id).collect()).collect();
     let shown = egui::Window::new(tr("Find Duplicates"))
-        .id(id)
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
@@ -281,6 +281,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         .pivot(Align2::CENTER_CENTER)
         .default_pos(ctx.content_rect().center())
         .max_height(crate::dialog_frame::max_window_height(ctx))
+        .held(id, None)
         .show(ctx, |ui| {
             closed = crate::dialog_frame::card_header(ui, tr("Find Duplicates"), Some("find-duplicates:close"));
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, id);

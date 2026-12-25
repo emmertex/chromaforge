@@ -1805,7 +1805,10 @@ fn dense_segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option
                 clicked = Some(i);
             }
         }
-        ui.add_space(2.0);
+        // (in a row this space would go beside the keys, past the width they were given)
+        if ui.layout().main_dir().is_vertical() {
+            ui.add_space(2.0);
+        }
     }
     clicked
 }

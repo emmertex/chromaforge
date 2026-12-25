@@ -14,6 +14,7 @@ use egui::{Align2, RichText};
 use lcc_engine::torn::LeftClosedWhy;
 
 use crate::LccApp;
+use crate::dialog_window::HoldWidth as _;
 use crate::i18n::tr;
 use crate::theme::Tokens;
 use crate::widgets::register;
@@ -122,16 +123,14 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let id = egui::Id::new("torn-notice");
     let frame = crate::dialog_frame::card_frame(ctx);
     let shown = egui::Window::new(tr("Catalog opened again"))
-        .id(id)
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
         .resizable(false)
         .frame(frame)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(440.0)
+        .held(id, 456.0)
         .show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 64.0).clamp(240.0, 420.0));
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, tr("Catalog opened again"), None);
             ui.add(

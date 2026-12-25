@@ -1,5 +1,6 @@
 //! The Masking panel: create masks, list them, edit components and local adjustments.
 
+use crate::dialog_window::HoldWidth as _;
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Rect, Sense, Stroke, pos2, vec2};
 use lcc_catalog::PhotoId;
@@ -1372,13 +1373,13 @@ fn mask_list_window(app: &mut LccApp, ctx: &egui::Context, id: PhotoId, d: &lcc_
     let at = pos2(screen.right() - app.ui.right_width - 300.0, screen.top() + 90.0);
     let mut hovered = None;
     let shown = egui::Window::new(crate::i18n::tr("Masks"))
-        .id(egui::Id::new("maskListWindow"))
         .collapsible(true)
         .resizable(true)
         .default_pos(at.max(screen.min))
         .default_width(280.0)
         .min_width(220.0)
         .max_height((screen.height() - 120.0).max(160.0))
+        .held(egui::Id::new("maskListWindow"), None)
         .show(ctx, |ui| {
             register(ui.ctx(), "window:maskList", ui.max_rect());
             egui::ScrollArea::vertical().id_salt("maskListScroll").auto_shrink([false, true]).show(ui, |ui| {
@@ -2378,65 +2379,70 @@ fn roles_window(app: &mut LccApp, ctx: &egui::Context) {
     let album_name = |id: u64| app.session.catalog.album(lcc_catalog::AlbumId(id)).map(|a| a.name.clone());
     let mut open = true;
     let mut clear: Option<(String, serde_json::Value)> = None;
-    egui::Window::new(tr("Roles")).id(egui::Id::new("rolesWindow")).open(&mut open).collapsible(false).resizable(false).default_width(320.0).show(
-        ctx,
-        |ui| {
-            let t = Tokens::get(ui.ctx());
-            register(ui.ctx(), "window:roles", ui.max_rect());
-            let roles = match &*roles {
-                Ok(roles) => roles,
-                Err(why) => {
-                    let r = ui.label(egui::RichText::new(format!("{} {why}", tr("The roles couldn't be read:"))).color(ui.visuals().error_fg_color));
-                    register(ui.ctx(), "roles:error", r.rect);
-                    return;
-                }
-            };
-            if roles.all.is_empty() && roles.unreadable == 0 {
-                let r = ui.label(egui::RichText::new(tr("No roles yet. Give one with Set Role… under a People mask.")).color(t.text_dim));
-                register(ui.ctx(), "roles:empty", r.rect);
+    // (its columns are as wide as the names in them, so another list is measured again)
+    let listed = roles
+        .as_ref()
+        .as_ref()
+        .map(|r| r.all.iter().take(ROLES_SHOWN).map(|b| (b.role.clone(), b.person.clone(), b.scope.words())).collect::<Vec<_>>())
+        .map_err(String::clone);
+    let window = egui::Window::new(tr("Roles")).open(&mut open).collapsible(false).resizable(false);
+    let shown = window.held(egui::Id::new("rolesWindow"), 320.0).page(listed).show(ctx, |ui| {
+        let t = Tokens::get(ui.ctx());
+        let roles = match &*roles {
+            Ok(roles) => roles,
+            Err(why) => {
+                let r = ui.label(egui::RichText::new(format!("{} {why}", tr("The roles couldn't be read:"))).color(ui.visuals().error_fg_color));
+                register(ui.ctx(), "roles:error", r.rect);
                 return;
             }
-            egui::Grid::new("rolesGrid").num_columns(4).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
-                for (i, b) in roles.all.iter().take(ROLES_SHOWN).enumerate() {
-                    let colour = if role_applies(&roles.here, b) { t.text } else { t.text_dim };
-                    ui.label(egui::RichText::new(&b.role).color(colour).strong());
-                    ui.label(egui::RichText::new(&b.person).color(colour));
-                    let words = ui.label(egui::RichText::new(b.scope.words()).color(t.text_dim).size(11.5));
-                    if let Some(hover) = b.scope.hover(album_name) {
-                        words.on_hover_text(hover);
-                    }
-                    // (a scope this window does not know is not cleared: the engine would have to be guessed at)
-                    let scope = b.scope.clear_scope();
-                    let button = ui.add_enabled_ui(scope.is_some(), |ui| text_button(ui, &format!("roleClear:{i}"), tr("Clear"), false)).inner;
-                    let button = button.on_disabled_hover_text(tr("This window can't clear a scope like this one"));
-                    if button.clicked()
-                        && let Some(scope) = scope
-                    {
-                        clear = Some((b.role.clone(), scope));
-                    }
-                    ui.end_row();
+        };
+        if roles.all.is_empty() && roles.unreadable == 0 {
+            let r = ui.label(egui::RichText::new(tr("No roles yet. Give one with Set Role… under a People mask.")).color(t.text_dim));
+            register(ui.ctx(), "roles:empty", r.rect);
+            return;
+        }
+        egui::Grid::new("rolesGrid").num_columns(4).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+            for (i, b) in roles.all.iter().take(ROLES_SHOWN).enumerate() {
+                let colour = if role_applies(&roles.here, b) { t.text } else { t.text_dim };
+                ui.label(egui::RichText::new(&b.role).color(colour).strong());
+                ui.label(egui::RichText::new(&b.person).color(colour));
+                let words = ui.label(egui::RichText::new(b.scope.words()).color(t.text_dim).size(11.5));
+                if let Some(hover) = b.scope.hover(album_name) {
+                    words.on_hover_text(hover);
                 }
-            });
-            if roles.all.len() > ROLES_SHOWN {
-                let r = ui.label(
-                    egui::RichText::new(crate::i18n::tr_format!(
-                        "Showing the first {shown} of {total} roles; clear some to see the rest",
-                        shown = ROLES_SHOWN,
-                        total = roles.all.len()
-                    ))
-                    .color(t.text_dim),
-                );
-                register(ui.ctx(), "roles:more", r.rect);
+                // (a scope this window does not know is not cleared: the engine would have to be guessed at)
+                let scope = b.scope.clear_scope();
+                let button = ui.add_enabled_ui(scope.is_some(), |ui| text_button(ui, &format!("roleClear:{i}"), tr("Clear"), false)).inner;
+                let button = button.on_disabled_hover_text(tr("This window can't clear a scope like this one"));
+                if button.clicked()
+                    && let Some(scope) = scope
+                {
+                    clear = Some((b.role.clone(), scope));
+                }
+                ui.end_row();
             }
-            if roles.unreadable > 0 {
-                let r = ui.label(
-                    egui::RichText::new(crate::i18n::tr_format!("{n} roles could not be read", n = roles.unreadable))
-                        .color(ui.visuals().error_fg_color),
-                );
-                register(ui.ctx(), "roles:unreadable", r.rect);
-            }
-        },
-    );
+        });
+        if roles.all.len() > ROLES_SHOWN {
+            let r = ui.label(
+                egui::RichText::new(crate::i18n::tr_format!(
+                    "Showing the first {shown} of {total} roles; clear some to see the rest",
+                    shown = ROLES_SHOWN,
+                    total = roles.all.len()
+                ))
+                .color(t.text_dim),
+            );
+            register(ui.ctx(), "roles:more", r.rect);
+        }
+        if roles.unreadable > 0 {
+            let r = ui.label(
+                egui::RichText::new(crate::i18n::tr_format!("{n} roles could not be read", n = roles.unreadable)).color(ui.visuals().error_fg_color),
+            );
+            register(ui.ctx(), "roles:unreadable", r.rect);
+        }
+    });
+    if let Some(w) = &shown {
+        register(ctx, "window:roles", w.response.rect);
+    }
     if !open {
         app.ui.roles_window = false;
     }

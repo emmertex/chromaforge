@@ -405,7 +405,7 @@ pub fn save_body(
     ui.horizontal(|ui| {
         crate::text_field::TextField::singleline("field:effectGroup", group)
             .hint(crate::i18n::tr("Group (optional)"))
-            .width(ui.available_width() - 30.0)
+            .width((ui.available_width() - crate::panels::rules_editor::small_button_width(ui, "…") - ui.spacing().item_spacing.x).max(0.0))
             .show(ui);
         let pick = ui.small_button("…").on_hover_text(crate::i18n::tr("Choose a group"));
         register(ui.ctx(), "button:effectGroupPick", pick.rect);
