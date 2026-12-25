@@ -1408,12 +1408,31 @@ fn component_controls(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId, mask:
     // each component's sliders in a scope of its own: two radial components each have a
     // Feather slider, and without it both took the same egui id
     ui.push_id(("componentControls", mask, i), |ui| range_controls(app, ui, mask, i, shape));
+    skipped_parts_note(app, ui, photo, shape);
     if comp_sel
         && (app.ui.show_people_who || app.ui.role_draft.is_some())
         && let MaskShape::People { .. } = shape
     {
         who_picker(app, ui, photo, mask, i, shape);
     }
+}
+
+/// A People mask on a photo with mattes of its own selects only the picked parts it has a matte for: name the others.
+fn skipped_parts_note(app: &LccApp, ui: &mut egui::Ui, photo: PhotoId, shape: &MaskShape) {
+    // (only such a shape reads the source's mattes, and reading the photo's facts is not free)
+    if !matches!(shape, MaskShape::People { seg: None, .. }) {
+        return;
+    }
+    let info = app.session.source_info(photo);
+    let Some(text) = info.mattes.as_deref().and_then(|m| skipped_parts_text(m, shape)) else { return };
+    let note = ui.add(egui::Label::new(egui::RichText::new(text).color(Tokens::get(ui.ctx()).text_dim)).wrap());
+    register(ui.ctx(), "maskSkippedParts", note.rect);
+}
+
+/// The words of [`skipped_parts_note`]; `None` when `mattes` leave no picked part of `shape` out.
+pub(crate) fn skipped_parts_text(mattes: &lcc_pipeline::masks::Mattes, shape: &MaskShape) -> Option<String> {
+    let names: Vec<String> = mattes.skipped_parts(shape).into_iter().map(|p| crate::i18n::tr(p).to_string()).collect();
+    (!names.is_empty()).then(|| crate::i18n::tr_format!("Not selected, the photo has no matte for: {parts}", parts = names.join(", ")))
 }
 
 /// The selected mask's Add / Subtract / Intersect / Invert bar, then Refine Edges and Feather.

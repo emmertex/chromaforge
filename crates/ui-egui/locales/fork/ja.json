@@ -1486,6 +1486,7 @@
   "Find Eyes Ahead": "先回りして目を検出",
   "Find Faces Again…": "顔を再検出…",
   "Find Film Dust and Hair": "フィルムのゴミと毛を検出",
+  "Find Film Dust left out 1 mark: more than one run or one photo can take": "フィルムのゴミ検出で 1 個の傷が除外されました: 1 回の実行または 1 枚の写真の上限を超えています",
   "Find Keywords with AI": "AI でキーワードを検出",
   "Find Place": "場所を検索",
   "Find Previous Process Photos": "以前のプロセスバージョンの写真を検索",

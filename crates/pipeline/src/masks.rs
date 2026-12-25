@@ -115,6 +115,23 @@ impl Mattes {
 
     /// The mattes a shape uses instead of its heuristic (empty: none fits).
     fn for_shape(&self, shape: &MaskShape) -> Vec<&Image<u8>> {
+        self.split(shape).0
+    }
+
+    /// The picked parts of a People shape that a render leaves out: the shape is drawn from the mattes of the parts the
+    /// source has one for, and these have none. Empty for any other shape, for a selection the people models computed
+    /// (it reads no matte), for the whole person, and when no picked part has a matte (the analysis then selects for the
+    /// whole shape).
+    pub fn skipped_parts<'s>(&self, shape: &'s MaskShape) -> Vec<&'s str> {
+        if matches!(shape, MaskShape::People { seg: Some(_), .. }) {
+            return Vec::new();
+        }
+        let (mattes, unmatted) = self.split(shape);
+        if mattes.is_empty() { Vec::new() } else { unmatted }
+    }
+
+    /// [`Self::for_shape`] with the parts of a People shape that have no matte here.
+    fn split<'s>(&self, shape: &'s MaskShape) -> (Vec<&Image<u8>>, Vec<&'s str>) {
         use MatteKind::*;
         // the whole person: a person matte, else the union of the parts
         let person = || {
@@ -122,25 +139,31 @@ impl Mattes {
             if p.is_empty() { self.of(&[Skin, Hair, Teeth, Glasses]) } else { p }
         };
         match shape {
-            MaskShape::Sky => self.of(&[Sky]),
-            MaskShape::Subject => person(),
+            MaskShape::Sky => (self.of(&[Sky]), Vec::new()),
+            MaskShape::Subject => (person(), Vec::new()),
             MaskShape::People { parts, .. } => {
-                let wanted: Vec<MatteKind> = parts
-                    .iter()
-                    .filter_map(|p| {
-                        let p = p.to_ascii_lowercase();
-                        [("skin", Skin), ("hair", Hair), ("teeth", Teeth), ("glasses", Glasses)]
-                            .into_iter()
-                            .find(|(n, _)| p.contains(n))
-                            .map(|(_, k)| k)
-                    })
-                    .collect();
                 let whole =
                     parts.is_empty() || parts.iter().any(|p| matches!(p.to_ascii_lowercase().as_str(), "person" | "entire person" | "entireperson"));
-                // parts without a matte (lips, clothes, …) keep the heuristic
-                if whole { person() } else { self.of(&wanted) }
+                if whole {
+                    return (person(), Vec::new());
+                }
+                let (mut wanted, mut unmatted) = (Vec::new(), Vec::new());
+                for part in parts {
+                    let name = part.to_ascii_lowercase();
+                    let kind = [("skin", Skin), ("hair", Hair), ("teeth", Teeth), ("glasses", Glasses)]
+                        .into_iter()
+                        .find(|(n, _)| name.contains(n))
+                        .map(|(_, k)| k)
+                        .filter(|k| !self.of(&[*k]).is_empty());
+                    match kind {
+                        Some(k) => wanted.push(k),
+                        None => unmatted.push(part.as_str()),
+                    }
+                }
+                // with no part matted the whole shape keeps the heuristic
+                (self.of(&wanted), unmatted)
             }
-            _ => Vec::new(),
+            _ => (Vec::new(), Vec::new()),
         }
     }
 }
@@ -2691,5 +2714,25 @@ mod tests {
         let shape = MaskShape::People { person: 1, parts: vec!["Face Skin".into()], who: None, seg: Some(seg) };
         let a = shape_alpha(&shape, &frame(w, h), w, h, &img, &l, 0.0, Some(&mattes));
         assert!(a.get(190, 50) > 0.9 && a.get(10, 50) < 0.1, "{} {}", a.get(190, 50), a.get(10, 50));
+    }
+
+    /// A People shape on a source with mattes names the picked parts no matte covers, and only when others are matted.
+    #[test]
+    fn the_parts_a_source_has_no_matte_for_are_named() {
+        let mut mattes = Mattes::default();
+        mattes.push(MatteKind::Skin, left_matte(8, 4, 0.5));
+        let people = |parts: &[&str]| MaskShape::People { person: 0, parts: parts.iter().map(|p| p.to_string()).collect(), who: None, seg: None };
+        assert_eq!(mattes.skipped_parts(&people(&["Face Skin", "Lips", "Teeth"])), ["Lips", "Teeth"]);
+        assert!(mattes.skipped_parts(&people(&["Face Skin", "Body Skin"])).is_empty(), "every part has a matte");
+        assert!(mattes.skipped_parts(&people(&["Lips"])).is_empty(), "none has: the analysis selects, nothing is dropped");
+        assert!(mattes.skipped_parts(&people(&["Entire Person", "Lips"])).is_empty());
+        assert!(mattes.skipped_parts(&people(&[])).is_empty());
+        assert!(mattes.skipped_parts(&MaskShape::Sky).is_empty());
+        assert!(Mattes::default().skipped_parts(&people(&["Face Skin", "Lips"])).is_empty());
+        let mut computed = people(&["Face Skin", "Lips"]);
+        if let MaskShape::People { seg, .. } = &mut computed {
+            *seg = Some(lcc_develop::SegMask::from_logits(1, &[1.0]));
+        }
+        assert!(mattes.skipped_parts(&computed).is_empty(), "the people models' own selection reads no matte");
     }
 }

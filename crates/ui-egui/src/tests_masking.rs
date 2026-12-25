@@ -3987,3 +3987,16 @@ fn a_thumbnail_shows_the_tones_the_render_selects() {
         assert!(h.step_until(Duration::from_secs(60), white_at_centre), "{thumb} is white where its tone was picked");
     }
 }
+
+/// The masking panel's note for a photo whose own mattes leave a picked part out.
+#[test]
+fn a_people_mask_says_which_parts_the_photos_mattes_leave_out() {
+    use lcc_pipeline::masks::{MatteKind, Mattes};
+    let mut mattes = Mattes::default();
+    mattes.push(MatteKind::Skin, lcc_raster::Image { width: 2, height: 2, data: vec![255; 4] });
+    let people =
+        |parts: &[&str]| lcc_develop::MaskShape::People { person: 0, parts: parts.iter().map(|p| p.to_string()).collect(), who: None, seg: None };
+    let text = |parts: &[&str]| crate::panels::masking::skipped_parts_text(&mattes, &people(parts));
+    assert!(text(&["Face Skin", "Lips"]).is_some_and(|t| t.ends_with(": Lips")), "{:?}", text(&["Face Skin", "Lips"]));
+    assert_eq!(text(&["Face Skin"]), None);
+}
