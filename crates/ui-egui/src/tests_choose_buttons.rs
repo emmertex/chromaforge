@@ -575,6 +575,34 @@ fn onnx_runtime_choose_file_and_folder_configure_the_runtime() {
 }
 
 #[test]
+fn a_failed_onnx_runtime_configure_is_retried_when_the_saved_bundle_appears() {
+    let dir = lcc_testkit::TempDir::new("lc-restored-ort");
+    let _ = std::fs::remove_dir_all(&dir);
+    let bundle = dir.join("ORT-TensorRT-Bundle");
+    let bundle_text = bundle.to_string_lossy().to_string();
+    let mut app = LccApp::new(lcc_engine::Session::with_demo(), Default::default());
+    let ctx = egui::Context::default();
+    // The settings file still names the external bundle, but the drive is not there at startup.
+    app.ui.settings.onnx_runtime_library = bundle_text.clone();
+    app.apply_settings(&ctx);
+    assert_ne!(
+        app.onnx_runtime_library_applied.as_deref(),
+        Some(bundle_text.as_str()),
+        "a refused path was not taken by the engine, so it must be tried again"
+    );
+
+    // The drive and bundle come back: the next settings pass saves and activates the choice.
+    std::fs::create_dir_all(&bundle).unwrap();
+    app.apply_settings(&ctx);
+    assert_eq!(
+        app.onnx_runtime_library_applied.as_deref(),
+        Some(bundle_text.as_str()),
+        "the restored bundle is configured without restarting the app"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn surface_layouts_export_and_import_through_the_chooser() {
     for loupedeck in [false, true] {
         let (dir, path) = temp("lc-choose-surface");

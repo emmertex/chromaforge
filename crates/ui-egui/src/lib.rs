@@ -3844,10 +3844,12 @@ impl LccApp {
         }
         let runtime_library = self.ui.settings.onnx_runtime_library.clone();
         if self.onnx_runtime_library_applied.as_ref() != Some(&runtime_library) {
-            if let Err(e) = self.session.execute("ml.onnxRuntime.configure", &serde_json::json!({"path": runtime_library})) {
-                log::warn!("Could not configure the selected ONNX Runtime library: {e}");
+            match self.session.execute("ml.onnxRuntime.configure", &serde_json::json!({"path": runtime_library})) {
+                Ok(_) => self.onnx_runtime_library_applied = Some(runtime_library),
+                // The saved path may name a drive or folder that is missing at this start: leave it
+                // pending so a later pass configures the bundle as soon as it is available.
+                Err(e) => log::warn!("Could not configure the selected ONNX Runtime library: {e}"),
             }
-            self.onnx_runtime_library_applied = Some(runtime_library);
         }
         let ml_device = self.ui.settings.ml_device.clone();
         if self.ml_device_applied.is_none() && ml_device.is_empty() {
