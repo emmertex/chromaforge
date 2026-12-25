@@ -4389,6 +4389,7 @@ impl LccApp {
         i18n::set_language(self.ui.language);
         let ctx = ui.ctx().clone();
         widgets::sync_section_folds(&ctx, &mut self.ui.section_open);
+        dialog_frame::note_title_bar(&ctx, panels::topbar::title_bar_height(self, &ctx));
         shortcuts::set_active(self.ui.settings.keymap_set);
         motion::set(&ctx, self.ui.settings.reduce_motion);
         if !self.fonts_ready {

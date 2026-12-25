@@ -279,7 +279,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         .collapsible(false)
         .default_width(820.0)
         .pivot(Align2::CENTER_CENTER)
-        .default_pos(ctx.content_rect().center())
+        .default_pos(crate::dialog_frame::usable_rect(ctx).center())
         .max_height(crate::dialog_frame::max_window_height(ctx))
         .held(id, None)
         .show(ctx, |ui| {

@@ -7,8 +7,36 @@ const MIN_BODY: f32 = 60.0;
 const GUESS_CHROME: f32 = 64.0;
 const GUESS_FOOTER: f32 = 44.0;
 
+/// The least height left for windows under a title bar, on a screen with less than that and the bar.
+const MIN_USABLE_H: f32 = 160.0;
+
+fn title_bar_key(ctx: &egui::Context) -> Id {
+    Id::new("title-bar-height").with(ctx.viewport_id())
+}
+
+/// Noted at the start of each frame: how tall the title bar is that this window's content lies under (macOS draws the
+/// window buttons over the app's own top bar and moves the window by it), 0 where there is none.
+pub fn note_title_bar(ctx: &egui::Context, height: f32) {
+    // (the key asks the context for its viewport, so it is made before the memory is locked)
+    let key = title_bar_key(ctx);
+    ctx.data_mut(|d| d.insert_temp(key, height));
+}
+
+/// Where dialogs and other windows may be: the screen below the title bar. Under the bar a window's own title is
+/// hard to drag, since the system can take the press.
+pub fn usable_rect(ctx: &egui::Context) -> Rect {
+    let (screen, key) = (ctx.content_rect(), title_bar_key(ctx));
+    let bar = ctx.data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
+    below_title_bar(screen, bar)
+}
+
+fn below_title_bar(screen: Rect, bar: f32) -> Rect {
+    let bar = if bar.is_finite() { bar.min(screen.height() - MIN_USABLE_H).max(0.0) } else { 0.0 };
+    screen.with_min_y(screen.top() + bar)
+}
+
 pub fn max_window_height(ctx: &egui::Context) -> f32 {
-    (ctx.content_rect().height() - 2.0 * SCREEN_MARGIN).max(MIN_BODY * 2.0)
+    (usable_rect(ctx).height() - 2.0 * SCREEN_MARGIN).max(MIN_BODY * 2.0)
 }
 
 pub struct ModalLayout {
@@ -25,7 +53,7 @@ impl ModalLayout {
     }
 
     pub fn begin_below(ui: &Ui, id: Id, top: f32) -> Self {
-        let room = (ui.ctx().content_rect().height() - top.max(0.0) - SCREEN_MARGIN).max(MIN_BODY * 2.0);
+        let room = (usable_rect(ui.ctx()).height() - top.max(0.0) - SCREEN_MARGIN).max(MIN_BODY * 2.0);
         Self::begin_with_max(ui, id, room)
     }
 
@@ -775,5 +803,25 @@ mod modal_body_tests {
             frame(&ctx, Vec::new(), &mut header);
             assert_eq!(body_height(&ctx), settled, "the layout settles instead of alternating");
         }
+    }
+}
+
+#[cfg(test)]
+mod usable_tests {
+    use super::*;
+
+    #[test]
+    fn a_tiny_screen_still_gives_windows_a_place() {
+        let at = egui::pos2;
+        for size in [[0.0, 0.0], [1.0, 1.0], [200.0, 40.0], [900.0, 170.0], [900.0, 560.0], [1e6, 1e6], [-5.0, -5.0]] {
+            let screen = Rect::from_min_size(at(0.0, 0.0), size.into());
+            for bar in [0.0, 42.0, 1e9, -3.0, f32::NAN, f32::INFINITY] {
+                let r = below_title_bar(screen, bar);
+                assert!(r.top() >= screen.top() && r.height() >= screen.height().min(MIN_USABLE_H), "{size:?} {bar}: {r:?}");
+                assert_eq!((r.left(), r.right(), r.bottom()), (screen.left(), screen.right(), screen.bottom()));
+            }
+        }
+        let screen = Rect::from_min_size(at(0.0, 0.0), vec2(900.0, 560.0));
+        assert_eq!(below_title_bar(screen, 42.0).top(), 42.0);
     }
 }

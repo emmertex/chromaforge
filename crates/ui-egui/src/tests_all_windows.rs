@@ -382,6 +382,91 @@ fn every_window_keeps_its_size_once_it_is_open() {
     assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
 }
 
+/// Opens every window in an app of `size` at `zoom` whose top bar is the title bar, and says which are over the bar.
+fn over_the_bar(size: [f32; 2], zoom: f32, dense: bool, skip: fn(&str) -> bool) -> Vec<String> {
+    let start = move || {
+        let mut h = app(size, UiFontSize::Large, dense);
+        h.app.integrated_titlebar = true;
+        h.view.ctx.set_zoom_factor(zoom);
+        h.settle(T);
+        h
+    };
+    let over = move |h: &mut Headless, name: &str| {
+        for _ in 0..12 {
+            h.step();
+        }
+        let top = crate::dialog_frame::usable_rect(&h.view.ctx).top();
+        assert!(top > 20.0, "there is a title bar");
+        let windows = drawn(&h.view.ctx);
+        let problem = match windows.iter().find(|w| w.rect.top() < top - 0.5) {
+            Some(w) => format!("{:?} is over the bar ({top} tall)", w.rect),
+            None if windows.is_empty() => "no window opened".into(),
+            None => return None,
+        };
+        Some(format!("{name} ({size:?}, zoom {zoom}): {problem}"))
+    };
+    let mut problems = Vec::new();
+    let mut h = start();
+    for (kind, mut dialog) in dialogs().into_iter().filter(|(kind, _)| !no_window(kind, dense) && !skip(kind)) {
+        let task = h.app.session.activity.start("test", "Moving photos", lcc_engine::activity::Cancel::Drop("a test"));
+        if let Dialog::StopWaiting { id, .. } = &mut dialog {
+            *id = task.id();
+        }
+        h.app.ui.dialog = Some(dialog);
+        problems.extend(over(&mut h, &kind));
+        h.app.ui.dialog = None;
+        h.step();
+        h.step();
+    }
+    let rest = crate::tests_dialogs::window_rows().into_iter().map(|(name, open, _)| (name, open)).chain(more_windows());
+    for (name, open) in rest.filter(|(name, _)| !no_window(name, dense) && !skip(name)) {
+        let one = std::thread::spawn(move || {
+            let mut h = start();
+            open(&mut h);
+            let problem = over(&mut h, name);
+            drop(KEEP.take());
+            problem
+        });
+        problems.extend(one.join().unwrap_or_else(|_| Some(format!("{name} ({size:?}, zoom {zoom}): it panicked"))));
+    }
+    problems
+}
+
+#[test]
+fn no_window_opens_over_the_title_bar() {
+    // (the key that opens the custom metadata window is scrolled out of the smallest window)
+    let mut problems = over_the_bar([900.0, 560.0], 1.0, false, |name| name == "the custom metadata window");
+    // (a usual window at a large UI scale)
+    problems.extend(over_the_bar([2100.0, 1500.0], 1.5, true, |_| false));
+    assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
+}
+
+#[test]
+fn a_tiny_screen_keeps_the_bottom_of_every_phone_sheet() {
+    // (the smallest window at the largest UI scale: 300 by 187 points, less than a dialog's header and footer
+    // need. Every dialog is a phone's sheet there)
+    let mut h = app([900.0, 560.0], UiFontSize::Large, false);
+    h.app.integrated_titlebar = true;
+    h.view.ctx.set_zoom_factor(3.0);
+    h.settle(T);
+    // (Settings covers the whole of a small window; the other needs a task to ask about)
+    let shown = |kind: &str| !no_window(kind, false) && !["settings", "stopWaiting"].contains(&kind);
+    for (kind, dialog) in dialogs().into_iter().filter(|(kind, _)| shown(kind)) {
+        h.app.ui.dialog = Some(dialog);
+        (0..12).for_each(|_| h.step());
+        let usable = crate::dialog_frame::usable_rect(&h.view.ctx);
+        assert!(usable.height() >= 160.0, "{usable:?}");
+        let windows = drawn(&h.view.ctx);
+        assert!(!windows.is_empty(), "{kind} opened");
+        for w in windows {
+            assert!((w.rect.bottom() - usable.bottom()).abs() < 1.0, "{kind}: {:?} ends off the screen {usable:?}", w.rect);
+        }
+        h.app.ui.dialog = None;
+        h.step();
+        h.step();
+    }
+}
+
 #[test]
 fn a_long_list_of_backups_shows_more_than_a_few() {
     let mut h = app([1400.0, 1000.0], UiFontSize::Medium, false);

@@ -1368,6 +1368,7 @@ fn mask_rows(
 /// their own over the photo, as Lightroom Classic floats them, so the panel keeps the mask's sliders without the list
 /// above them to scroll past. It moves and sizes freely; its context menu, and the setting, dock it again.
 fn mask_list_window(app: &mut LccApp, ctx: &egui::Context, id: PhotoId, d: &lcc_develop::DevelopSettings, popup_open_at_start: bool) -> Option<u32> {
+    let usable = crate::dialog_frame::usable_rect(ctx);
     let screen = ctx.content_rect();
     // first shown at the photo's top right, beside the right panel
     let at = pos2(screen.right() - app.ui.right_width - 300.0, screen.top() + 90.0);
@@ -1375,10 +1376,10 @@ fn mask_list_window(app: &mut LccApp, ctx: &egui::Context, id: PhotoId, d: &lcc_
     let shown = egui::Window::new(crate::i18n::tr("Masks"))
         .collapsible(true)
         .resizable(true)
-        .default_pos(at.max(screen.min))
+        .default_pos(at.max(usable.min))
         .default_width(280.0)
         .min_width(220.0)
-        .max_height((screen.height() - 120.0).max(160.0))
+        .max_height((usable.height() - 120.0).max(160.0))
         .held(egui::Id::new("maskListWindow"), None)
         .show(ctx, |ui| {
             register(ui.ctx(), "window:maskList", ui.max_rect());

@@ -201,7 +201,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
 
         let header = Rect::from_min_size(bg.min, vec2(bg.width(), HEADER_H));
 
-        let traffic = if app.integrated_titlebar && !app.window_is_fullscreen { 68.0 } else { 0.0 };
+        let traffic = crate::panels::topbar::window_buttons_width(app);
         let b = Rect::from_min_size(pos2(header.left() + 10.0 + traffic, header.center().y - 18.0), Vec2::splat(36.0));
         let resp = ui.interact(b, ui.id().with("settings-back"), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, crate::i18n::tr("Back")));
@@ -283,6 +283,8 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
     egui::Area::new(Id::new("settings-dim")).order(egui::Order::Middle).fixed_pos(screen.min).interactable(false).show(ctx, |ui| {
         ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(140));
     });
+    // (from here on, where the window may be)
+    let screen = crate::dialog_frame::usable_rect(ctx);
     // (the sizes are the content's, inside the frame's margin)
     // (at least as wide as the row of tabs, so none is under More until the user narrows it)
     let look = crate::look::active(ctx).then(|| crate::look::style_ctx(ctx));
@@ -319,7 +321,6 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
         .max_size(size.max)
         .pivot(Align2::CENTER_TOP)
         .default_pos(pos2(screen.center().x, screen.top() + top))
-        .constrain(true)
         .held(Id::new(LAYER), None)
         .show(ctx, |ui| {
             if let Some(s) = look {

@@ -91,6 +91,8 @@ impl HeldWindow<'_> {
 
     pub fn show<R>(self, ctx: &Context, add: impl FnOnce(&mut Ui) -> R) -> Option<InnerResponse<Option<R>>> {
         let Self { window, id, width, page, lists } = self;
+        // (below the title bar: opened, moved and sized)
+        let window = window.constrain_to(crate::dialog_frame::usable_rect(ctx));
         let Some(asked) = width else {
             let shown = window.show(ctx, add);
             #[cfg(test)]

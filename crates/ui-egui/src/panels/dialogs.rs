@@ -303,6 +303,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     egui::Area::new(egui::Id::new("dialog-dim")).order(egui::Order::Middle).fixed_pos(screen.min).interactable(false).show(ctx, |ui| {
         ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha(140));
     });
+    // (from here on, where the window may be)
+    let screen = crate::dialog_frame::usable_rect(ctx);
     let mut close = false;
     let mut confirm = false;
     // Return presses OK in a dialog without a text field of its own (Lightroom's default button);
@@ -4704,7 +4706,8 @@ pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
         crate::widgets::register(ui.ctx(), "dialog:window", bg);
         // header
         let header = egui::Rect::from_min_size(bg.min, egui::vec2(bg.width(), 56.0));
-        let b = egui::Rect::from_min_size(egui::pos2(header.left() + 10.0, header.center().y - 18.0), egui::Vec2::splat(36.0));
+        let traffic = crate::panels::topbar::window_buttons_width(app);
+        let b = egui::Rect::from_min_size(egui::pos2(header.left() + 10.0 + traffic, header.center().y - 18.0), egui::Vec2::splat(36.0));
         let back = ui.interact(b, ui.id().with("export-back"), egui::Sense::click());
         back.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, crate::i18n::tr("Back")));
         crate::widgets::register(ui.ctx(), "export:back", b);

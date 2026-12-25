@@ -74,6 +74,23 @@ The cost is one extra layout pass in the frame a dialog opens (egui draws it aga
 the next frame when the content needed more than the width asked for. After that a dialog is laid out once per frame,
 as before.
 
+## Where a window may be
+
+On macOS the app's own top bar is the window's title bar: the system draws its window buttons over the bar and moves
+the app window by it. A dialog whose title lies under the bar is hard to drag, since the system can take the press
+before the app sees it. So `held(…)` keeps every window, as it opens and as it is dragged, in
+`dialog_frame::usable_rect(ctx)`: the screen below the title bar, or the whole screen where the bar isn't the title bar
+(full screen, Windows, Linux). Work out a window's size and place from that rect, not from `ctx.content_rect()`, which
+is for what covers the whole screen (the dimming behind a dialog).
+
+A window dragged up stops at the bar with its title below it, so it can always be dragged back. A very small screen
+gives up part of the bar's strip rather than leave no room. At extreme UI scales a
+dialog can still be taller than what is left: a phone's sheet then runs off the top and keeps the keys in its footer on
+the screen.
+
+A screen that covers the whole window (Import, Export, and Settings in a small one) lies under the bar as well, and
+starts its Back key beside the window buttons (`topbar::window_buttons_width`).
+
 ## Adding a window
 
 Build it with `egui::Window::new(…)…held(id, width).show(ctx, …)`, and list it in `windows.json`. A window that shows
