@@ -132,3 +132,24 @@ fn whites_ranges_tell_apart_mask_fields_that_read_alike_run_together() {
     ranges(&s);
     assert_eq!(measures(), before + 3, "placed on the photo");
 }
+
+/// A measurement made while this thread's render was cut short is not kept: its picture lacked what was cut.
+#[test]
+fn a_recolor_measured_in_a_cut_render_is_measured_again() {
+    let (src, info) = (scene(0.005), SourceInfo::default());
+    let s = sky(LocalAdjustments { recolor: 100.0, recolor_g: 0.7, ..Default::default() });
+    let frame = Frame::new(W, H, &s, false);
+    let m = half(true);
+    let references = || crate::recolor::measure::references(&src, &info, &s, &frame, Some(&m), usize::MAX);
+    let measures = || crate::recolor::measure::MEASURED.with(std::cell::Cell::get);
+    let before = measures();
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    crate::with_cancel(Some(flag), || {
+        crate::note_cut();
+        references()
+    });
+    references();
+    assert_eq!(measures(), before + 2, "the cut measurement was not kept");
+    references();
+    assert_eq!(measures(), before + 2, "the whole one is");
+}

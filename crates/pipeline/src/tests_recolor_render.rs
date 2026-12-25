@@ -142,3 +142,25 @@ fn recolor_in_the_uncropped_view_of_a_cropped_photo_recolors_its_area() {
     // the unmasked half is untouched
     assert!(max_diff(&a, &b, 100..155) <= 2);
 }
+
+/// Changing the Colour to Replace of a recolor that is on changes which colour of the area is recolored, at once: the
+/// main colour measured for the old one was kept and served for the new one.
+#[test]
+fn a_new_colour_to_replace_recolors_that_colour() {
+    // a red left half and a blue right half, both under the mask
+    let src = Rgb32f::from_fn(W, H, |x, _| if x < W / 2 { [0.5, 0.06, 0.05] } else { [0.05, 0.06, 0.5] });
+    let plain = shot(&src, &masked(lcc_develop::LocalAdjustments::default(), all()));
+    let replacing = |from: [f64; 3]| {
+        let mut a = lcc_develop::LocalAdjustments::default();
+        (a.recolor, a.recolor_r, a.recolor_g, a.recolor_b) = (100.0, 0.2, 0.7, 0.2);
+        (a.recolor_from_r, a.recolor_from_g, a.recolor_from_b) = (from[0], from[1], from[2]);
+        shot(&src, &masked(a, all()))
+    };
+    let (left, right) = (5..W / 2 - 5, W / 2 + 5..W - 5);
+    let blue = replacing([0.25, 0.27, 0.74]);
+    assert!(max_diff(&plain, &blue, right.clone()) > 60, "the blue changes");
+    assert!(max_diff(&plain, &blue, left.clone()) <= 2, "the red stays");
+    let red = replacing([0.74, 0.27, 0.25]);
+    assert!(max_diff(&plain, &red, left) > 60, "the red changes");
+    assert!(max_diff(&plain, &red, right) <= 2, "the blue stays");
+}
