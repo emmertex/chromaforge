@@ -2807,6 +2807,7 @@
   "Painter (⌥⌘K)": "Maalaustyökalu (⌥⌘K)",
   "Pair": "Muodosta pariliitos",
   "Pair Device": "Muodosta pariliitos laitteeseen",
+  "Pair Device by Address": "Muodosta pariliitos osoitteella",
   "Pair Kerning": "Parivälistys",
   "Pair a device above to sync this catalog with it.": "Muodosta yllä pariliitos laitteeseen synkronoidaksesi tämän katalogin sen kanssa.",
   "Paired Devices": "Pariliitetyt laitteet",

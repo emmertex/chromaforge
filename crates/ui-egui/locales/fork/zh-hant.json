@@ -2775,6 +2775,7 @@
   "Painter (⌥⌘K)": "筆刷（⌥⌘K）",
   "Pair": "配對",
   "Pair Device": "配對裝置",
+  "Pair Device by Address": "依位址配對裝置",
   "Pair Kerning": "字偶間距",
   "Pair a device above to sync this catalog with it.": "在上方配對裝置，以便與其同步此目錄。",
   "Paired Devices": "已配對的裝置",

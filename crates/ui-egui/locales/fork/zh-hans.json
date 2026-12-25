@@ -2734,6 +2734,7 @@
   "Painter (⌥⌘K)": "喷涂工具（⌥⌘K）",
   "Pair": "配对",
   "Pair Device": "配对设备",
+  "Pair Device by Address": "按地址配对设备",
   "Pair Kerning": "字偶间距",
   "Pair a device above to sync this catalog with it.": "在上方配对设备，以便与其同步此目录。",
   "Paired Devices": "已配对的设备",
