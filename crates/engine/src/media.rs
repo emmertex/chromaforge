@@ -1285,6 +1285,10 @@ pub struct MediaCache {
     /// reduced decode or nothing (`Err`), never a second full decode; `None`: no such picture.
     pub draft_loader: Option<ReducedLoader>,
     pub file_probe: Option<FileProbe>,
+    /// What browsing a folder in the Import tab describes files with (issue #2522): a header probe that reads a
+    /// TIFF-based raw without the inside of its image data and hashes nothing, so a card's photos show at a fraction
+    /// of the reads. `None`: [`Self::file_probe`]. An import reads each file again with that one.
+    pub browse_probe: Option<FileProbe>,
     pub preview_loader: Option<PreviewLoader>,
     /// Reads a photo file's bytes (Photo Merge); `None` = the local file system.
     pub file_bytes: Option<crate::merge::ByteReader>,
@@ -1407,6 +1411,7 @@ impl Default for MediaCache {
             reduced_loader: None,
             draft_loader: None,
             file_probe: None,
+            browse_probe: None,
             preview_loader: None,
             file_bytes: None,
             smart_dir: None,
@@ -4043,15 +4048,27 @@ fn embedded_thumb_key(k: Hash128) -> Hash128 {
 
 /// What identifies a photo's pixels for caching: its content hash, else its source.
 pub fn content_key(p: &Photo) -> String {
-    content_key_of(p.content_hash.as_deref(), &p.source, p.file_size)
+    content_key_of(p.content_hash.as_deref(), &p.source, p.file_size, browsed_when(p.local, p.captured.as_deref(), p.captured_fallback.as_deref()))
 }
 
-/// [`content_key`] from the parts of a photo that make it (a restore reads only these from the catalog it checks caches against).
-pub fn content_key_of(content_hash: Option<&str>, source: &Source, file_size: u64) -> String {
+/// What tells two files apart at one path and size for a browsed photo without a hash (issue #2522: a browse reads a
+/// raw sparsely and hashes nothing): its capture time, else its file's date. A card reuses its file names, and an
+/// uncompressed raw has one size per camera, so a new photo at an old path must not find the old one's thumbnail.
+/// `None` for a library photo: its key stays as it was.
+pub fn browsed_when<'a>(local: bool, captured: Option<&'a str>, fallback: Option<&'a str>) -> Option<&'a str> {
+    if local { captured.or(fallback) } else { None }
+}
+
+/// [`content_key`] from the parts of a photo that make it (a restore reads only these from the catalog it checks caches
+/// against). `browsed`: [`browsed_when`].
+pub fn content_key_of(content_hash: Option<&str>, source: &Source, file_size: u64, browsed: Option<&str>) -> String {
     match (content_hash, source) {
         (Some(h), _) => h.to_string(),
         (None, Source::Demo { scene }) => format!("demo:{scene}"),
-        (None, Source::File { path }) => format!("file:{path}:{file_size}"),
+        (None, Source::File { path }) => match browsed {
+            Some(when) => format!("file:{path}:{file_size}:{when}"),
+            None => format!("file:{path}:{file_size}"),
+        },
     }
 }
 

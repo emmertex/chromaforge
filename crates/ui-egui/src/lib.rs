@@ -370,6 +370,8 @@ mod tests_grid;
 #[cfg(test)]
 mod tests_grid_style;
 #[cfg(test)]
+mod tests_grid_zoom;
+#[cfg(test)]
 mod tests_guided_guides;
 #[cfg(test)]
 mod tests_hdr_zoom_cache;
@@ -1391,6 +1393,10 @@ pub struct LccApp {
     /// Scroll offsets (points) of the photo grid (vertical) and the filmstrip (horizontal) as
     /// drawn last (`ui.inspect` → `scroll`).
     pub grid_scroll: Option<f32>,
+    /// Thumbnail size changes in the library grids ([`panels::grid_zoom`]).
+    pub grid_zoom: panels::grid_zoom::GridZoom,
+    /// How much wider the grid cell being drawn ends up than it is now (1 unless it is gliding).
+    pub(crate) thumb_scale: f32,
     /// Per-photo zoom memory and the mirror mode's pointer rects ([`view_state`]).
     pub view_state: view_state::ViewState,
     pub film_scroll: Option<f32>,
@@ -1930,6 +1936,8 @@ impl LccApp {
             image_rect: None,
             right_panel_rect: None,
             grid_scroll: None,
+            grid_zoom: Default::default(),
+            thumb_scale: 1.0,
             view_state: Default::default(),
             film_scroll: None,
             widgets: vec![],
@@ -2313,6 +2321,11 @@ impl LccApp {
         }
         if let Ok(v) = &r {
             edit_in::after_command(self, id, v);
+            // a command that brought photos in without reading them (Add to My Photos, Import
+            // Alternatives): the background reader reads their originals now, not at the next launch
+            if v.get("originalsToRead").and_then(Value::as_u64).is_some_and(|n| n > 0) {
+                read_originals::wake(self);
+            }
         }
         if r.is_ok() && matches!(id, "faces.splitUnknown" | "faces.maintain") {
             self.caches.faces_epoch = self.caches.faces_epoch.wrapping_add(1);

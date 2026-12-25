@@ -30,6 +30,7 @@ pub(crate) mod footer_table;
 pub mod genfill;
 pub mod grid;
 pub mod grid_look;
+pub mod grid_zoom;
 pub mod histogram;
 pub mod index_controls;
 pub mod keymap;

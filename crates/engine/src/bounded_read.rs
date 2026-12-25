@@ -154,6 +154,14 @@ impl<R: Read> CountingReader<R> {
     }
 }
 
+/// A seek moves without reading: nothing to count (the sparse read, [`crate::sparse_read`], seeks between the parts
+/// it reads).
+impl<R: std::io::Seek> std::io::Seek for CountingReader<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
 impl<R: Read> Read for CountingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let cap = buf.len().min(MAX_READ_CHUNK);

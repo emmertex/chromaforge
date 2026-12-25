@@ -124,8 +124,8 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "choose the frames to bring in (not the photo itself)"));
     }
     let same_edit = bool_or(p, "sameEdit", true);
-    let mut ops: Vec<Op> =
-        chosen.iter().filter(|id| s.catalog.photo(**id).is_some_and(|ph| ph.local)).map(|id| Op::SetLocal { id: *id, local: false }).collect();
+    let promoted: Vec<PhotoId> = chosen.iter().copied().filter(|id| s.catalog.photo(*id).is_some_and(|ph| ph.local)).collect();
+    let mut ops: Vec<Op> = promoted.iter().map(|id| Op::SetLocal { id: *id, local: false }).collect();
     let added = ops.len();
     if same_edit && let Some(edit) = s.develop_of(original) {
         // the edit, not what belongs to the original's own pixels (spots, red eye)
@@ -142,7 +142,9 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         s.commit("Import Alternatives", Op::Batch { ops })?;
     }
     go_back(s, &chosen);
-    Ok(json!({"imported": added, "chosen": chosen.iter().map(|i| i.0).collect::<Vec<_>>(), "sameEdit": same_edit}))
+    // (as Add to My Photos: a browsed frame without hashes is read by the background reader)
+    let to_read = crate::cmd::browse::originals_to_read(s, &promoted);
+    Ok(json!({"imported": added, "chosen": chosen.iter().map(|i| i.0).collect::<Vec<_>>(), "sameEdit": same_edit, "originalsToRead": to_read}))
 }
 
 fn close(s: &mut Session, _: &Value) -> Result<Value> {
@@ -165,7 +167,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Alternatives",
             [],
             None,
-            "{ids?, sameEdit?: bool (default true)} → {imported, chosen, sameEdit}: the chosen frames (default: the selection) join the library, with the original's edit (not its spot removal or red eye) when sameEdit; one undo step; then back to the view the alternatives were asked from, the original and the new ones selected",
+            "{ids?, sameEdit?: bool (default true)} → {imported, chosen, sameEdit, originalsToRead}: the chosen frames (default: the selection) join the library, with the original's edit (not its spot removal or red eye) when sameEdit; one undo step; then back to the view the alternatives were asked from, the original and the new ones selected",
             always,
             import
         ),
