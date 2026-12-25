@@ -616,8 +616,8 @@ impl Backing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Made {
     pub backing: Backing,
-    /// [`models_identity`] when the render began, for a render whose masks use an automatic
-    /// selection (`None`: it uses none, or this is not known: the job's own).
+    /// [`models_identity`] when the render began, for a render that reads a model ([`lcc_pipeline::auto_mask::reads_a_model`];
+    /// `None`: it reads none, or this is not known: the job's own).
     models: Option<u64>,
     /// [`lcc_pipeline::auto_mask::model_generation`] before the models' identity was read: a render during which it moved
     /// may have used either model, and is kept under neither ([`Self::keepable`]).
@@ -1744,16 +1744,16 @@ impl MediaCache {
     /// The [`KeyTerms`] of a render of photo `p` with `settings` that is made from `backing`: the one place the terms
     /// are put together, whoever knows what backs the render (the prediction of a job, a discard that predicts nothing).
     fn key_terms_backed(&self, p: &Photo, settings: &DevelopSettings, backing: Backing) -> KeyTerms {
-        // (AI masks on an automatic selection re-render when a model is installed, removed or replaced by another)
-        let masks = lcc_pipeline::auto_mask::needed(settings);
+        // (AI masks on an automatic selection, and Lens Blur, re-render when a model is installed, removed or replaced)
+        let models = lcc_pipeline::auto_mask::reads_a_model(settings);
         let terms = KeyTerms {
             denoise: self.denoise_salt(p.id, settings),
             // (a Content-Aware spot when its network is switched, arrives or goes)
             fill: lcc_pipeline::spots::fill_model_stamp(&settings.spots),
             // (a linear DNG whose render an update of the app changed)
             linear_dng: crate::linear_dng::cache_term(p),
-            models_identity: if masks { models_identity() } else { 0 },
-            model_generation: if masks { lcc_pipeline::auto_mask::model_generation().wrapping_add(1) } else { 0 },
+            models_identity: if models { models_identity() } else { 0 },
+            model_generation: if models { lcc_pipeline::auto_mask::model_generation().wrapping_add(1) } else { 0 },
             // (what stood in, and the file as it was, are put in below: [`KeyTerms::backed_by`])
             stand_in: 0,
             stand_in_file: 0,
@@ -2329,11 +2329,11 @@ impl RenderJob {
     /// [`Self::made_by`] given the lookup of the film inputs the render asked for (`film`: [`Self::film_lookup`] of the
     /// source's info), so a render that has them and a key made of what it ran with have the same answer.
     fn made_with(&self, source: &DecodedSource, film: Option<&crate::files::FilmLookup>) -> Made {
-        let masks = lcc_pipeline::auto_mask::needed(&self.settings);
+        let reads = lcc_pipeline::auto_mask::reads_a_model(&self.settings);
         // (the generation before the identity: an installer records its identity before it moves the generation, so a
         // generation that has not moved when the render is done means the identity read here is the one it ran with)
-        let generation = masks.then(lcc_pipeline::auto_mask::model_generation);
-        let models = masks.then(models_identity);
+        let generation = reads.then(lcc_pipeline::auto_mask::model_generation);
+        let models = reads.then(models_identity);
         // (a stand-in has no denoised picture: its key keeps the term the job asked under; the photo's own file is kept
         // under the picture it actually took: none when the saved one could not be read)
         let denoise = if source.from_proxy() || self.settings.denoise_amount() <= 0.0 {
@@ -3521,8 +3521,8 @@ key_terms! {
     /// Stable: the linear-DNG renderer ([`crate::linear_dng::cache_term`]). 0 for any other photo, or one not read yet.
     Stable linear_dng = 0x03, at_thumb Keep, earlier cleared, up_to 1;
     /// Stable: which AI models are installed ([`models_identity`]: a hash of each model's path,
-    /// file length and modification time, taken when it was installed), for a photo whose masks use an automatic
-    /// selection. 0 for any other photo, or when no model is installed. Another model (another path, or a file with
+    /// file length and modification time, taken when it was installed), for a photo whose render reads one (masks with an
+    /// automatic selection, or Lens Blur). 0 for any other photo, or when no model is installed. Another model (another path, or a file with
     /// another size or time) is another value, in every launch; a file replaced under a running launch is read by the
     /// next one (the installer reads its version once).
     Stable models_identity = 0x04, at_thumb Keep, earlier other_model_sets, up_to 4;

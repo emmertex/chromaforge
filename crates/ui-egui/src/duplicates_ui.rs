@@ -1,7 +1,8 @@
+use crate::dialog_window::HoldWidth as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use egui::{Align2, Color32, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
+use egui::{Color32, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
 use lcc_catalog::PhotoId;
 use lcc_engine::Session;
 use lcc_engine::activity::TaskHandle;
@@ -254,10 +255,14 @@ enum Action {
 }
 
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
+    if !app.duplicates.as_ref().is_some_and(|f| f.open) {
+        return;
+    }
+    let id = egui::Id::new("find-duplicates");
+    let esc = crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, id);
     let LccApp { duplicates, session, renderer, .. } = app;
     let Some(finder) = duplicates.as_mut().filter(|f| f.open) else { return };
     let t = Tokens::get(ctx);
-    let id = egui::Id::new("find-duplicates");
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut action: Option<Action> = None;
     let mut close = false;
@@ -273,14 +278,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let marked = finder.marked();
     let stackable: Vec<Vec<PhotoId>> = finder.groups.iter().map(|g| g.members.iter().map(|m| m.id).collect()).collect();
     let shown = egui::Window::new(tr("Find Duplicates"))
-        .id(id)
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .default_width(820.0)
-        .pivot(Align2::CENTER_CENTER)
-        .default_pos(ctx.content_rect().center())
-        .max_height(crate::dialog_frame::max_window_height(ctx))
+        .held(crate::dialog_window::Kind::Content, id, 820.0)
         .show(ctx, |ui| {
             closed = crate::dialog_frame::card_header(ui, tr("Find Duplicates"), Some("find-duplicates:close"));
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, id);
@@ -444,7 +445,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
     }
-    if closed || close {
+    if closed || close || esc {
         finder.open = false;
         forget = true;
     }

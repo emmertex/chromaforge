@@ -77,7 +77,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
 
         let header = Rect::from_min_size(bg.min, vec2(bg.width(), HEADER_H));
 
-        let traffic = if app.integrated_titlebar && !app.window_is_fullscreen { 68.0 } else { 0.0 };
+        let traffic = crate::panels::topbar::window_buttons_width(app);
         let b = Rect::from_min_size(pos2(header.left() + 10.0 + traffic, header.center().y - 18.0), Vec2::splat(36.0));
         let resp = ui.interact(b, ui.id().with("import-back"), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, crate::i18n::tr("Back")));

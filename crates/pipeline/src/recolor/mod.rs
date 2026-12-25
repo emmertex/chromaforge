@@ -132,7 +132,10 @@ pub fn parse_hex(s: &str) -> Option<[f64; 3]> {
     }
     let digits: Vec<u8> = match h.len() {
         3 => h.chars().map(|c| c.to_digit(16).map(|d| (d * 17) as u8)).collect::<Option<_>>()?,
-        6 => (0..3).map(|i| h.get(2 * i..2 * i + 2).and_then(|p| u8::from_str_radix(p, 16).ok())).collect::<Option<_>>()?,
+        // (checked first: `from_str_radix` takes a sign, so "+1" read as a pair)
+        6 if h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            (0..3).map(|i| h.get(2 * i..2 * i + 2).and_then(|p| u8::from_str_radix(p, 16).ok())).collect::<Option<_>>()?
+        }
         _ => return None,
     };
     let [r, g, b] = digits.as_slice() else { return None };

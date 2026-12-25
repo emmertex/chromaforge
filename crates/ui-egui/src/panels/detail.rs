@@ -1666,11 +1666,11 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let draft_drag = interacting && (!hq || app.hq_drag.fell_back());
     let overlay = view_overlay(app, &d, ui.input(|i| i.modifiers.alt));
     // an overlay hidden while a mask slider worked comes back once it rests, input or not
-    if let Some(left) = app.ui.mask_adjusting_until.map(|t| t.saturating_duration_since(std::time::Instant::now())).filter(|d| !d.is_zero()) {
+    if let Some(left) = app.ui.mask_adjusting_until.map(|t| t.saturating_duration_since(web_time::Instant::now())).filter(|d| !d.is_zero()) {
         ui.ctx().request_repaint_after(left);
     }
     // a picked mask's peek overlay goes again when its moment is up (issue #1109)
-    if let Some(left) = app.ui.mask_peek_until.map(|t| t.saturating_duration_since(std::time::Instant::now())).filter(|d| !d.is_zero()) {
+    if let Some(left) = app.ui.mask_peek_until.map(|t| t.saturating_duration_since(web_time::Instant::now())).filter(|d| !d.is_zero()) {
         ui.ctx().request_repaint_after(left);
     }
     // a drag drafts at full size where the GPU draws the view (by the GPU's own rule, `handles`;
@@ -4034,7 +4034,7 @@ pub(crate) fn mask_gesture(app: &LccApp) -> bool {
 /// the crop angle, a transform with its fine grid) keep them.
 pub(crate) fn adjusting(app: &LccApp) -> bool {
     let slider = app.ui.dragging_control.as_deref().is_some_and(|c| !shapes_graphics(c));
-    let mask_slider = app.ui.right == RightPanel::Masking && app.ui.mask_adjusting_until.is_some_and(|t| std::time::Instant::now() < t);
+    let mask_slider = app.ui.right == RightPanel::Masking && app.ui.mask_adjusting_until.is_some_and(|t| web_time::Instant::now() < t);
     slider || mask_slider || app.surface.adjusting()
 }
 
@@ -6229,7 +6229,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     if let Some(h) = resp.hover_pos().or_else(|| held.and_then(|_| ui.input(|i| i.pointer.latest_pos())))
         && let Some((mid, ci, handle)) = held.or_else(|| grab(h))
         && let Some(shape) = d.masks.iter().find(|m| m.id == mid).and_then(|m| m.components.get(ci)).map(|c| &c.shape)
-        && !app.ui.mask_adjusting_until.is_some_and(|t| std::time::Instant::now() < t)
+        && !app.ui.mask_adjusting_until.is_some_and(|t| web_time::Instant::now() < t)
         && app.ui.mask_new.is_none()
     {
         let mmap = map.for_mask_id(d, Some(mid));

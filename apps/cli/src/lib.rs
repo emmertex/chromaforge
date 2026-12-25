@@ -1005,6 +1005,9 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         };
         writeln!(out, "{line}").map_err(|e| e.to_string())?;
+        for warning in backend.take_warnings() {
+            eprintln!("lcc-cli: warning: {warning}");
+        }
         if failed > 0 && !keep_going {
             break;
         }

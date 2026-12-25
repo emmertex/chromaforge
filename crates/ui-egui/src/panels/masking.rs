@@ -1,5 +1,6 @@
 //! The Masking panel: create masks, list them, edit components and local adjustments.
 
+use crate::dialog_window::HoldWidth as _;
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Rect, Sense, Stroke, pos2, vec2};
 use lcc_catalog::PhotoId;
@@ -11,6 +12,7 @@ use super::look_rows;
 use crate::LccApp;
 use crate::command_error::CommandError;
 use crate::icons::{Icon, paint};
+use crate::mask_thumbs::Slot;
 use crate::state::BrushPreset;
 use crate::theme::Tokens;
 use crate::widgets::{divider, icon_button, one_line, register, slider, text_button};
@@ -1040,7 +1042,7 @@ fn mask_rows(
 
             // the mask's thumbnail (white on black over the photo); its kind's icon until it is ready
             let thumb_r = Rect::from_min_size(pos2(r.left() + 21.0, r.center().y - 16.0), vec2(32.0, 32.0));
-            match crate::mask_thumbs::thumb(app, ui.ctx(), id, d, m) {
+            match crate::mask_thumbs::thumb(app, ui.ctx(), id, d, m, Slot::Mask(m.id)) {
                 Some(tex) => {
                     crate::mask_thumbs::paint(ui.painter(), thumb_r, Some(&tex), if sel { t.text } else { t.text_dim.gamma_multiply(0.5) });
                     register(ui.ctx(), format!("maskThumb:{}", m.id), thumb_r);
@@ -1261,7 +1263,7 @@ fn mask_rows(
                         register(ui.ctx(), format!("componentIcon:{i}"), icon_r);
                         // the component's own thumbnail (made into a mask of its own)
                         let alone = component_alone(c, cur_m.on_photo);
-                        match crate::mask_thumbs::thumb(app, ui.ctx(), id, &cur_d, &alone) {
+                        match crate::mask_thumbs::thumb(app, ui.ctx(), id, &cur_d, &alone, Slot::Component(cur_m.id, i)) {
                             Some(tex) => {
                                 crate::mask_thumbs::paint(
                                     ui.painter(),
@@ -1288,8 +1290,12 @@ fn mask_rows(
                             if comp_sel { t.text } else { t.text_dim },
                             (r.right() - 74.0 - text_x).max(10.0),
                         );
+                        let elided = g.elided;
                         let at = pos2(text_x, r.center().y - g.size().y / 2.0);
                         ui.painter().galley(at, g, if comp_sel { t.text } else { t.text_dim });
+                        if elided {
+                            resp.clone().on_hover_text(&text);
+                        }
 
                         // Invert this component alone, lit while it is inverted
                         let inv_r = Rect::from_center_size(pos2(r.right() - 58.0, r.center().y), vec2(20.0, 20.0));
@@ -1366,18 +1372,19 @@ fn mask_rows(
 /// their own over the photo, as Lightroom Classic floats them, so the panel keeps the mask's sliders without the list
 /// above them to scroll past. It moves and sizes freely; its context menu, and the setting, dock it again.
 fn mask_list_window(app: &mut LccApp, ctx: &egui::Context, id: PhotoId, d: &lcc_develop::DevelopSettings, popup_open_at_start: bool) -> Option<u32> {
+    let usable = crate::dialog_frame::usable_rect(ctx);
     let screen = ctx.content_rect();
     // first shown at the photo's top right, beside the right panel
     let at = pos2(screen.right() - app.ui.right_width - 300.0, screen.top() + 90.0);
     let mut hovered = None;
     let shown = egui::Window::new(crate::i18n::tr("Masks"))
-        .id(egui::Id::new("maskListWindow"))
         .collapsible(true)
         .resizable(true)
-        .default_pos(at.max(screen.min))
+        .default_pos(at.max(usable.min))
         .default_width(280.0)
         .min_width(220.0)
-        .max_height((screen.height() - 120.0).max(160.0))
+        .max_height((usable.height() - 120.0).max(160.0))
+        .held(crate::dialog_window::Kind::Palette, egui::Id::new("maskListWindow"), None)
         .show(ctx, |ui| {
             register(ui.ctx(), "window:maskList", ui.max_rect());
             egui::ScrollArea::vertical().id_salt("maskListScroll").auto_shrink([false, true]).show(ui, |ui| {
@@ -1407,12 +1414,31 @@ fn component_controls(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId, mask:
     // each component's sliders in a scope of its own: two radial components each have a
     // Feather slider, and without it both took the same egui id
     ui.push_id(("componentControls", mask, i), |ui| range_controls(app, ui, mask, i, shape));
+    skipped_parts_note(app, ui, photo, shape);
     if comp_sel
         && (app.ui.show_people_who || app.ui.role_draft.is_some())
         && let MaskShape::People { .. } = shape
     {
         who_picker(app, ui, photo, mask, i, shape);
     }
+}
+
+/// A People mask on a photo with mattes of its own selects only the picked parts it has a matte for: name the others.
+fn skipped_parts_note(app: &LccApp, ui: &mut egui::Ui, photo: PhotoId, shape: &MaskShape) {
+    // (only such a shape reads the source's mattes, and reading the photo's facts is not free)
+    if !matches!(shape, MaskShape::People { seg: None, .. }) {
+        return;
+    }
+    let info = app.session.source_info(photo);
+    let Some(text) = info.mattes.as_deref().and_then(|m| skipped_parts_text(m, shape)) else { return };
+    let note = ui.add(egui::Label::new(egui::RichText::new(text).color(Tokens::get(ui.ctx()).text_dim)).wrap());
+    register(ui.ctx(), "maskSkippedParts", note.rect);
+}
+
+/// The words of [`skipped_parts_note`]; `None` when `mattes` leave no picked part of `shape` out.
+pub(crate) fn skipped_parts_text(mattes: &lcc_pipeline::masks::Mattes, shape: &MaskShape) -> Option<String> {
+    let names: Vec<String> = mattes.skipped_parts(shape).into_iter().map(|p| crate::i18n::tr(p).to_string()).collect();
+    (!names.is_empty()).then(|| crate::i18n::tr_format!("Not selected, the photo has no matte for: {parts}", parts = names.join(", ")))
 }
 
 /// The selected mask's Add / Subtract / Intersect / Invert bar, then Refine Edges and Feather.
@@ -2358,65 +2384,70 @@ fn roles_window(app: &mut LccApp, ctx: &egui::Context) {
     let album_name = |id: u64| app.session.catalog.album(lcc_catalog::AlbumId(id)).map(|a| a.name.clone());
     let mut open = true;
     let mut clear: Option<(String, serde_json::Value)> = None;
-    egui::Window::new(tr("Roles")).id(egui::Id::new("rolesWindow")).open(&mut open).collapsible(false).resizable(false).default_width(320.0).show(
-        ctx,
-        |ui| {
-            let t = Tokens::get(ui.ctx());
-            register(ui.ctx(), "window:roles", ui.max_rect());
-            let roles = match &*roles {
-                Ok(roles) => roles,
-                Err(why) => {
-                    let r = ui.label(egui::RichText::new(format!("{} {why}", tr("The roles couldn't be read:"))).color(ui.visuals().error_fg_color));
-                    register(ui.ctx(), "roles:error", r.rect);
-                    return;
-                }
-            };
-            if roles.all.is_empty() && roles.unreadable == 0 {
-                let r = ui.label(egui::RichText::new(tr("No roles yet. Give one with Set Role… under a People mask.")).color(t.text_dim));
-                register(ui.ctx(), "roles:empty", r.rect);
+    // (its columns are as wide as the names in them, so another list is measured again)
+    let listed = roles
+        .as_ref()
+        .as_ref()
+        .map(|r| r.all.iter().take(ROLES_SHOWN).map(|b| (b.role.clone(), b.person.clone(), b.scope.words())).collect::<Vec<_>>())
+        .map_err(String::clone);
+    let window = egui::Window::new(tr("Roles")).open(&mut open).collapsible(false).resizable(false);
+    let shown = window.held(crate::dialog_window::Kind::Palette, egui::Id::new("rolesWindow"), 320.0).page(listed).show(ctx, |ui| {
+        let t = Tokens::get(ui.ctx());
+        let roles = match &*roles {
+            Ok(roles) => roles,
+            Err(why) => {
+                let r = ui.label(egui::RichText::new(format!("{} {why}", tr("The roles couldn't be read:"))).color(ui.visuals().error_fg_color));
+                register(ui.ctx(), "roles:error", r.rect);
                 return;
             }
-            egui::Grid::new("rolesGrid").num_columns(4).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
-                for (i, b) in roles.all.iter().take(ROLES_SHOWN).enumerate() {
-                    let colour = if role_applies(&roles.here, b) { t.text } else { t.text_dim };
-                    ui.label(egui::RichText::new(&b.role).color(colour).strong());
-                    ui.label(egui::RichText::new(&b.person).color(colour));
-                    let words = ui.label(egui::RichText::new(b.scope.words()).color(t.text_dim).size(11.5));
-                    if let Some(hover) = b.scope.hover(album_name) {
-                        words.on_hover_text(hover);
-                    }
-                    // (a scope this window does not know is not cleared: the engine would have to be guessed at)
-                    let scope = b.scope.clear_scope();
-                    let button = ui.add_enabled_ui(scope.is_some(), |ui| text_button(ui, &format!("roleClear:{i}"), tr("Clear"), false)).inner;
-                    let button = button.on_disabled_hover_text(tr("This window can't clear a scope like this one"));
-                    if button.clicked()
-                        && let Some(scope) = scope
-                    {
-                        clear = Some((b.role.clone(), scope));
-                    }
-                    ui.end_row();
+        };
+        if roles.all.is_empty() && roles.unreadable == 0 {
+            let r = ui.label(egui::RichText::new(tr("No roles yet. Give one with Set Role… under a People mask.")).color(t.text_dim));
+            register(ui.ctx(), "roles:empty", r.rect);
+            return;
+        }
+        egui::Grid::new("rolesGrid").num_columns(4).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+            for (i, b) in roles.all.iter().take(ROLES_SHOWN).enumerate() {
+                let colour = if role_applies(&roles.here, b) { t.text } else { t.text_dim };
+                ui.label(egui::RichText::new(&b.role).color(colour).strong());
+                ui.label(egui::RichText::new(&b.person).color(colour));
+                let words = ui.label(egui::RichText::new(b.scope.words()).color(t.text_dim).size(11.5));
+                if let Some(hover) = b.scope.hover(album_name) {
+                    words.on_hover_text(hover);
                 }
-            });
-            if roles.all.len() > ROLES_SHOWN {
-                let r = ui.label(
-                    egui::RichText::new(crate::i18n::tr_format!(
-                        "Showing the first {shown} of {total} roles; clear some to see the rest",
-                        shown = ROLES_SHOWN,
-                        total = roles.all.len()
-                    ))
-                    .color(t.text_dim),
-                );
-                register(ui.ctx(), "roles:more", r.rect);
+                // (a scope this window does not know is not cleared: the engine would have to be guessed at)
+                let scope = b.scope.clear_scope();
+                let button = ui.add_enabled_ui(scope.is_some(), |ui| text_button(ui, &format!("roleClear:{i}"), tr("Clear"), false)).inner;
+                let button = button.on_disabled_hover_text(tr("This window can't clear a scope like this one"));
+                if button.clicked()
+                    && let Some(scope) = scope
+                {
+                    clear = Some((b.role.clone(), scope));
+                }
+                ui.end_row();
             }
-            if roles.unreadable > 0 {
-                let r = ui.label(
-                    egui::RichText::new(crate::i18n::tr_format!("{n} roles could not be read", n = roles.unreadable))
-                        .color(ui.visuals().error_fg_color),
-                );
-                register(ui.ctx(), "roles:unreadable", r.rect);
-            }
-        },
-    );
+        });
+        if roles.all.len() > ROLES_SHOWN {
+            let r = ui.label(
+                egui::RichText::new(crate::i18n::tr_format!(
+                    "Showing the first {shown} of {total} roles; clear some to see the rest",
+                    shown = ROLES_SHOWN,
+                    total = roles.all.len()
+                ))
+                .color(t.text_dim),
+            );
+            register(ui.ctx(), "roles:more", r.rect);
+        }
+        if roles.unreadable > 0 {
+            let r = ui.label(
+                egui::RichText::new(crate::i18n::tr_format!("{n} roles could not be read", n = roles.unreadable)).color(ui.visuals().error_fg_color),
+            );
+            register(ui.ctx(), "roles:unreadable", r.rect);
+        }
+    });
+    if let Some(w) = &shown {
+        register(ctx, "window:roles", w.response.rect);
+    }
     if !open {
         app.ui.roles_window = false;
     }
@@ -3234,7 +3265,7 @@ fn dense_mask_row(
     let dd = Draw::new(&painter, s);
     let hovered = ui.rect_contains_pointer(r);
     let state = parts::state_of(resp, Is { selected: sel, enabled: true });
-    let tex = crate::mask_thumbs::thumb(app, ui.ctx(), photo, d, m);
+    let tex = crate::mask_thumbs::thumb(app, ui.ctx(), photo, d, m, Slot::Mask(m.id));
     let icon = m.components.first().map(|c| kind_label(&c.shape).1).unwrap_or(Icon::Mask);
     let border = if sel { s.ink } else { s.ink_dim };
     let picture = |p: &egui::Painter, rect: Rect| match &tex {
@@ -3376,7 +3407,7 @@ fn dense_component_row(
     let state = parts::state_of(&resp, Is { selected: comp_sel, enabled: true });
     let (_, icon) = kind_label(&c.shape);
     let alone = component_alone(c, cur_m.on_photo);
-    let tex = crate::mask_thumbs::thumb(app, ui.ctx(), photo, cur_d, &alone);
+    let tex = crate::mask_thumbs::thumb(app, ui.ctx(), photo, cur_d, &alone, Slot::Component(cur_m.id, i));
     let border = if comp_sel { s.ink } else { s.ink_dim };
     let picture = |p: &egui::Painter, rect: Rect| match &tex {
         Some(t) => crate::mask_thumbs::paint(p, rect, Some(t), border),

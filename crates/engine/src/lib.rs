@@ -122,6 +122,7 @@ pub mod linear_dng;
 pub mod link;
 pub mod logging;
 pub mod machine_test;
+pub mod mask_coverage;
 pub mod media;
 pub mod memory;
 pub mod merge;
@@ -3785,6 +3786,9 @@ mod tests_merge;
 mod tests_ml;
 #[cfg(test)]
 mod tests_model_keys;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_model_refused;
 #[cfg(test)]
 mod tests_move_to_share;
 #[cfg(test)]

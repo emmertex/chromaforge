@@ -153,7 +153,7 @@ pub fn hand_off(desktop: &dyn Desktop, os: Os, files: &[PathBuf], subject: &str,
 
 /// A fresh folder under the system temp folder for the files of one message (`<prefix>-email-…`).
 pub fn temp_dir(prefix: &str) -> Result<PathBuf, String> {
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let stamp = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let dir = std::env::temp_dir().join(format!("{prefix}-email-{}-{stamp}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("could not make a temporary folder for the files: {e}"))?;
     Ok(dir)

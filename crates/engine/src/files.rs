@@ -1249,7 +1249,7 @@ pub fn film_inputs_lookup(path: &str, options: LoadOptions) -> FilmLookup {
 /// [`film_inputs_lookup`] against `memo`: the process's own is the only one outside a test, and a test's is what lets the
 /// memo's bound be driven past its cap without every other test's files in it. The cap is set here and nowhere else.
 fn film_inputs_lookup_in(memo: &FilmMemo, path: &str, options: LoadOptions) -> FilmLookup {
-    film_inputs_lookup_with(memo, path, options, crate::camera_profiles::cache_key(), std::time::Instant::now, || {})
+    film_inputs_lookup_with(memo, path, options, crate::camera_profiles::cache_key(), web_time::Instant::now, || {})
 }
 
 /// [`film_inputs_lookup_in`] with the installed camera profiles' key (`profiles`), `clock` for the time and `after_stat`
@@ -1260,7 +1260,7 @@ fn film_inputs_lookup_with(
     path: &str,
     options: LoadOptions,
     profiles: u64,
-    clock: impl Fn() -> std::time::Instant,
+    clock: impl Fn() -> web_time::Instant,
     after_stat: impl FnOnce(),
 ) -> FilmLookup {
     let Some(stamp) = file_stamp(path) else { return FilmLookup::Unread };
@@ -1300,7 +1300,7 @@ pub const UNDECODABLE_RETRY: std::time::Duration = std::time::Duration::from_sec
 /// never that it could not be read), when, and whether the stamp it was made under can tell the file's rewrites apart.
 struct Remembered {
     found: FilmLookup,
-    at: std::time::Instant,
+    at: web_time::Instant,
     tells_rewrites: bool,
 }
 
@@ -1316,7 +1316,7 @@ impl Remembered {
 
     /// What was found, unless it has aged out at `now` (strictly inside the interval it is believed; at the interval the
     /// file is asked again).
-    fn still_good_at(&self, now: std::time::Instant) -> Option<FilmLookup> {
+    fn still_good_at(&self, now: web_time::Instant) -> Option<FilmLookup> {
         match self.lasts() {
             Some(lasts) if now.saturating_duration_since(self.at) >= lasts => None,
             _ => Some(self.found.clone()),
@@ -1336,7 +1336,7 @@ impl FilmMemo {
         self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     /// What the memo says of `key` at `now`: nothing if it holds no entry or what it holds has aged out.
-    fn recall(&self, key: &str, now: std::time::Instant) -> Option<FilmLookup> {
+    fn recall(&self, key: &str, now: web_time::Instant) -> Option<FilmLookup> {
         self.entries().get(key)?.still_good_at(now)
     }
     #[cfg(test)]
@@ -1368,7 +1368,7 @@ fn film_inputs_remembered(
     cap: usize,
     key: String,
     tells_rewrites: bool,
-    clock: impl Fn() -> std::time::Instant,
+    clock: impl Fn() -> web_time::Instant,
     current: impl FnOnce() -> bool,
     look: impl FnOnce() -> FilmLookup,
 ) -> FilmLookup {
@@ -1653,7 +1653,7 @@ pub(crate) fn repair_decoded(raw: &mut lcc_raw::RawImage, bytes: &[u8], opts: &R
     let pixels = lcc_pipeline::meter::time("raw defects", || repair_pixels(raw, &opts));
     // single outlier photosites, replaced in the mosaic before anything is developed from it (#1345)
     if outliers {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let n = raw.suppress_hot_pixels();
         lcc_pipeline::meter::add("raw hot pixels", t.elapsed());
         if lcc_pipeline::profiling() {

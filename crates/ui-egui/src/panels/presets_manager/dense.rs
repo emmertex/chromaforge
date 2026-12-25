@@ -91,8 +91,12 @@ pub(super) fn body(app: &mut LccApp, ui: &mut Ui, query: &mut String, confirm: &
     // the room: the rest of the window less the footer (measured last frame) and the keys under the lists
     let footer = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new(super::WINDOW).with("dialog-footer"))).unwrap_or(48.0).clamp(0.0, 200.0);
     let spacing = ui.spacing().item_spacing.y;
-    let keys_h = s.grid.footer_key + 2.0 * spacing;
-    let height = (ui.max_rect().bottom() - ui.cursor().top() - footer - keys_h - 2.0 * spacing - 12.0).max(120.0);
+    // (as measured last frame: they take more rows where the window has no room for all of them in one)
+    let keys_id = egui::Id::new(super::WINDOW).with("keys-height");
+    let keys_h = ui.ctx().data(|d| d.get_temp::<f32>(keys_id)).unwrap_or(s.grid.footer_key) + 2.0 * spacing;
+    let room = ui.max_rect().bottom() - ui.cursor().top() - footer - keys_h - 2.0 * spacing;
+    crate::dialog_frame::note_body_room(ui.ctx(), egui::Id::new(super::WINDOW), room, super::LIST_MIN_H);
+    let height = room.max(super::LIST_MIN_H);
     let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let gap = 8.0;
     // the keys under the lists are all of one size: as wide as the longest name
@@ -104,7 +108,9 @@ pub(super) fn body(app: &mut LccApp, ui: &mut Ui, query: &mut String, confirm: &
             .fold(0.0_f32, f32::max)
             .ceil()
     };
-    let left_w = (area.width() * 0.3).clamp(2.0 * key_w + ui.spacing().item_spacing.x + 4.0, 330.0).min(area.width() * 0.5);
+    // (room for two keys beside each other first: long names at large text need more than the usual 330 points)
+    let keys_w = 2.0 * key_w + ui.spacing().item_spacing.x + 4.0;
+    let left_w = (area.width() * 0.3).min(330.0).max(keys_w).min(area.width() * 0.5);
     let left_rect = Rect::from_min_size(area.min, vec2(left_w, area.height()));
     let right_rect = Rect::from_min_max(pos2(left_rect.right() + gap, area.top()), area.max);
     let d = Draw::of(ui);
@@ -116,12 +122,16 @@ pub(super) fn body(app: &mut LccApp, ui: &mut Ui, query: &mut String, confirm: &
     let heads = [(left_rect, tr("Groups").to_string()), (right_rect, crate::i18n::builtin_label(&chosen, false).to_string())];
     for (r, title) in &heads {
         let room = Rect::from_min_max(pos2(r.left() + name_x, r.top() + 2.0), pos2(r.right() - 8.0, r.top() + head_h));
-        d.text(room, Align::Min, room.center().y, d.strong(), title);
+        if d.text(room, Align::Min, room.center().y, d.strong(), title).elided {
+            ui.interact(room, ui.id().with(("list-head", title)), Sense::hover()).on_hover_text(title);
+        }
     }
     let at_x = right_rect.left() + right_rect.width() * AT_IMPORT_AT;
     {
         let room = Rect::from_center_size(pos2(at_x, right_rect.top() + 2.0 + (head_h - 2.0) / 2.0), vec2(70.0, head_h));
-        d.text(room, Align::Center, room.center().y, d.strong(), tr("At Import"));
+        if d.text(room, Align::Center, room.center().y, d.strong(), tr("At Import")).elided {
+            ui.interact(room, ui.id().with("at-import-head"), Sense::hover()).on_hover_text(tr("At Import"));
+        }
     }
     // the groups
     let row_h = s.grid.list_row;
@@ -217,18 +227,34 @@ pub(super) fn body(app: &mut LccApp, ui: &mut Ui, query: &mut String, confirm: &
     // the keys under the lists: groups at the left, files at the right
     let t2 = t;
     let keys = vec2(key_w, s.grid.footer_key);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().interact_size = keys;
-        ui.spacing_mut().button_padding.x = 4.0;
-        let w = left_w;
-        ui.allocate_ui_with_layout(vec2(w, s.grid.footer_key), egui::Layout::left_to_right(Align::Center), |ui| {
+    let keys_top = ui.cursor().top();
+    let files_w = 4.0 * key_w + 3.0 * ui.spacing().item_spacing.x;
+    if left_w + gap + files_w > area.width() {
+        // (no room for them all in a row: each as wide as its own words, in as many rows as it takes)
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().interact_size = vec2(0.0, keys.y);
             toolbar_groups(app, ui, &t2, confirm, rename, &mut actions);
-        });
-        ui.add_space(gap - ui.spacing().item_spacing.x);
-        ui.allocate_ui_with_layout(vec2(ui.available_width(), s.grid.footer_key), egui::Layout::left_to_right(Align::Center), |ui| {
             toolbar_files(app, ui, &mut actions);
         });
-    });
+    } else {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size = keys;
+            ui.spacing_mut().button_padding.x = 4.0;
+            let w = left_w;
+            ui.allocate_ui_with_layout(vec2(w, s.grid.footer_key), egui::Layout::left_to_right(Align::Center), |ui| {
+                toolbar_groups(app, ui, &t2, confirm, rename, &mut actions);
+            });
+            ui.add_space(gap - ui.spacing().item_spacing.x);
+            ui.allocate_ui_with_layout(vec2(ui.available_width(), s.grid.footer_key), egui::Layout::left_to_right(Align::Center), |ui| {
+                toolbar_files(app, ui, &mut actions);
+            });
+        });
+    }
+    let keys_h = (ui.min_rect().bottom() - keys_top).max(s.grid.footer_key);
+    if ui.ctx().data(|d| d.get_temp::<f32>(keys_id)).is_none_or(|h| (h - keys_h).abs() > 0.5) {
+        ui.ctx().data_mut(|d| d.insert_temp(keys_id, keys_h));
+        ui.ctx().request_discard("the manager's keys measured");
+    }
     let group_drag = matches!(table::dragged(ui.ctx(), KEY), Some(Dragged::Group(_)));
     ui.ctx().data_mut(|d| {
         if group_drag {

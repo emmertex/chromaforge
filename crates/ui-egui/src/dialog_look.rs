@@ -31,6 +31,10 @@ fn paint_bar(ui: &mut Ui, bar: Rect, title: &str, close: Option<&str>) -> bool {
     let room = Rect::from_min_max(pos2(bar.left() + g.gutter, bar.top()), pos2(room_right, bar.bottom()));
     let placed = d.text(room, Align::Min, bar.center().y, text, &shown);
     crate::widgets::register(ui.ctx(), "dialog:title", placed.rect.expand2(vec2(0.0, 3.0)));
+    if placed.elided {
+        // (it only hovers: the window is still dragged by its title)
+        ui.interact(placed.rect, ui.id().with("look-title"), Sense::hover()).on_hover_text(&shown);
+    }
     let Some(resp) = resp else { return false };
     if resp.hovered() || resp.is_pointer_button_down_on() {
         d.face(key, d.round(), if resp.is_pointer_button_down_on() { &s.key.pressed } else { &s.key.hover });
@@ -122,7 +126,9 @@ pub fn slider_row(ui: &mut Ui, id: &str, label: &str, at: &mut f32, shown: &str,
     };
     let d = Draw::of(ui);
     let mid = row.center().y;
-    d.text(label_rect, Align::Max, mid, d.body(), crate::i18n::tr(label));
+    if d.text(label_rect, Align::Max, mid, d.body(), crate::i18n::tr(label)).elided {
+        ui.interact(label_rect, ui.id().with((id, "name")), Sense::hover()).on_hover_text(crate::i18n::tr(label));
+    }
     let y = track.top() + (track.height() / 2.0).floor();
     let line = Rect::from_min_size(pos2(track.left(), y - g.track_h / 2.0), vec2(track.width(), g.track_h));
     let [_, middle, _] = s.track;
@@ -269,7 +275,10 @@ pub fn number_field<T: Num>(ui: &mut Ui, id: &str, value: &mut T, [lo, hi]: [f64
 pub fn foot_keys(ui: &mut Ui, keys: &[(&str, &str, bool)]) -> Option<usize> {
     let s = look::style_of(ui);
     let d = Draw::of(ui);
-    let w = keys.iter().map(|(l, ..)| d.key_w(crate::i18n::tr(l))).fold(2.0 * s.grid.number_w, f32::max).ceil();
+    let widest = keys.iter().map(|(l, ..)| d.key_w(crate::i18n::tr(l))).fold(2.0 * s.grid.number_w, f32::max).ceil();
+    // (each as wide as its own words where the window has no room for all of one size)
+    let gaps = ui.spacing().item_spacing.x * keys.len().saturating_sub(1) as f32;
+    let w = if widest * keys.len() as f32 + gaps > ui.available_width() { 0.0 } else { widest };
     let mut pressed = None;
     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
         for (i, (label, id, enabled)) in keys.iter().enumerate().rev() {
