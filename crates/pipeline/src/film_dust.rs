@@ -971,8 +971,9 @@ pub fn reach(s: &lcc_develop::DevelopSettings, info: &crate::SourceInfo) -> f64 
 /// from the mark's edge inwards, each pixel the weighted mean of its already-known neighbours
 /// (the 4-neighbours counting twice the diagonals), then a few passes of smoothing over the filled
 /// pixels alone, so the fill carries the surroundings' tone and gradient without the seams a
-/// single pass leaves. Texture isn't invented: a filled speck is smooth, as a scanner's own
-/// infrared cleaning leaves it. False when nothing was marked.
+/// single pass leaves. Texture isn't invented; only the film's grain, which a smooth fill lacks, is
+/// put back: each filled pixel borrows the fine detail of a clean pixel a short way off. False when
+/// nothing was marked.
 pub fn inpaint(img: &mut Rgb32f, mask: &Plane) -> bool {
     inpaint_at(img, mask, (0, 0))
 }
