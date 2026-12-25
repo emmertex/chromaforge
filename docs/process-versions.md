@@ -56,7 +56,6 @@ Notable in-place landings (affect all processes):
   - `reference_proxy` / `masked_image`: Whites/Blacks fits, Recolor alphas, and Colour/Luminance Range pickers read post-Tone Equalizer/Smooth Skin/retouch/local tone map/Source plug-in filter image.
   - Unsourced Clone/Heal spots (e.g. sidecar/CLI): always pick source from 512 px original; NaN offsets treated as unsourced.
 - **Mask Recolor main colour (2026-12-24):** `recolor::measure` decoded the render's already-linear samples a second time, so every main colour read far too dark and recolored areas came out too light. Every edit with a mask Recolor on (Amount above 0) renders differently: the area now takes the picked colour.
-- **People mask parts (2026-12-24):** with the file's own mattes and no people-model selection, a picked part without a matte (lips, clothes) was dropped from a mask that also had matted parts. It now adds what that part selects alone (the Subject analysis), so such a mask selects more.
 - **Base curves:** `profile.base_curve` overrides `base_tone` regardless of process when non-empty (omitted from JSON when empty).
 
 ## Adding a New Process

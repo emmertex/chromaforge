@@ -113,59 +113,36 @@ impl Mattes {
         self.mattes.iter().filter(|(k, _)| kinds.contains(k)).map(|(_, m)| &**m).collect()
     }
 
-    /// The mattes a shape uses instead of its heuristic.
-    fn fit(&self, shape: &MaskShape) -> Fit<'_> {
+    /// The mattes a shape uses instead of its heuristic (empty: none fits).
+    fn for_shape(&self, shape: &MaskShape) -> Vec<&Image<u8>> {
         use MatteKind::*;
         // the whole person: a person matte, else the union of the parts
         let person = || {
             let p = self.of(&[Person]);
             if p.is_empty() { self.of(&[Skin, Hair, Teeth, Glasses]) } else { p }
         };
-        let planes = |planes| Fit { planes, rest: false };
         match shape {
-            MaskShape::Sky => planes(self.of(&[Sky])),
-            MaskShape::Subject => planes(person()),
+            MaskShape::Sky => self.of(&[Sky]),
+            MaskShape::Subject => person(),
             MaskShape::People { parts, .. } => {
+                let wanted: Vec<MatteKind> = parts
+                    .iter()
+                    .filter_map(|p| {
+                        let p = p.to_ascii_lowercase();
+                        [("skin", Skin), ("hair", Hair), ("teeth", Teeth), ("glasses", Glasses)]
+                            .into_iter()
+                            .find(|(n, _)| p.contains(n))
+                            .map(|(_, k)| k)
+                    })
+                    .collect();
                 let whole =
                     parts.is_empty() || parts.iter().any(|p| matches!(p.to_ascii_lowercase().as_str(), "person" | "entire person" | "entireperson"));
-                if whole {
-                    return planes(person());
-                }
-                let mut wanted: Vec<MatteKind> = Vec::new();
-                // a part without a matte of its own here (lips, clothes, …) is left to the stand-in
-                let mut rest = false;
-                for part in parts {
-                    let part = part.to_ascii_lowercase();
-                    let kind = [("skin", Skin), ("hair", Hair), ("teeth", Teeth), ("glasses", Glasses)]
-                        .into_iter()
-                        .find(|(n, _)| part.contains(n))
-                        .map(|(_, k)| k)
-                        .filter(|k| !self.of(&[*k]).is_empty());
-                    match kind {
-                        Some(k) => wanted.push(k),
-                        None => rest = true,
-                    }
-                }
-                Fit { planes: self.of(&wanted), rest }
+                // parts without a matte (lips, clothes, …) keep the heuristic
+                if whole { person() } else { self.of(&wanted) }
             }
-            _ => planes(Vec::new()),
+            _ => Vec::new(),
         }
     }
-
-    /// The automatic selections alone: what stands in for a part the source has no matte of.
-    fn without_source_mattes(&self) -> Mattes {
-        Mattes { mattes: Vec::new(), auto: self.auto.clone() }
-    }
-}
-
-/// How the source's mattes serve a shape ([`Mattes::fit`]).
-#[derive(Default)]
-struct Fit<'a> {
-    /// The mattes the shape is drawn from (empty: none fits).
-    planes: Vec<&'a Image<u8>>,
-    /// The shape also selects something those do not cover, which its stand-in (the automatic selection, else the
-    /// heuristic) has to add.
-    rest: bool,
 }
 
 pub struct Evaluated {
@@ -183,7 +160,7 @@ pub struct Evaluated {
 /// count as dependent (a new shape is re-evaluated rather than wrongly reused).
 fn reads_exposure(shape: &MaskShape, mattes: Option<&Mattes>) -> bool {
     // a shape drawn from the source's matte (an AI sky or subject) reads only the matte
-    if mattes.is_some_and(|m| !m.fit(shape).planes.is_empty()) {
+    if mattes.is_some_and(|m| !m.for_shape(shape).is_empty()) {
         return false;
     }
     !matches!(
@@ -469,7 +446,7 @@ pub fn auto_grid_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, mat
         return None;
     }
     let mattes = mattes?;
-    if !mattes.fit(shape).planes.is_empty() {
+    if !mattes.for_shape(shape).is_empty() {
         return None;
     }
     let grid = mattes.auto.as_deref()?.for_shape(shape).filter(|_| crate::auto_mask::wants(shape))?;
@@ -495,17 +472,9 @@ pub fn shape_alpha(shape: &MaskShape, frame: &Frame, w: usize, h: usize, img: &R
         sample_seg(Some(seg), &[], 1.0, frame, w, h, None, &mut out);
         return out;
     }
-    let fit = mattes.map(|m| m.fit(shape)).unwrap_or_default();
-    if !fit.planes.is_empty() {
-        let mut out = matte_alpha(&fit.planes, frame, w, h);
-        if let Some(m) = mattes.filter(|_| fit.rest) {
-            // one mask selects every part picked: add what stands in for the parts without a matte
-            let stand_in = shape_alpha(shape, frame, w, h, img, log_l, ev, Some(&m.without_source_mattes()));
-            for (v, s) in out.data.iter_mut().zip(&stand_in.data) {
-                *v = v.max(*s);
-            }
-        }
-        return out;
+    let fitting = mattes.map(|m| m.for_shape(shape)).unwrap_or_default();
+    if !fitting.is_empty() {
+        return matte_alpha(&fitting, frame, w, h);
     }
     if let MaskShape::DepthRange { lo, hi, feather } = shape {
         // the depth model's distance grid (none: nothing selected), sampled like the image
@@ -2706,48 +2675,6 @@ mod tests {
         assert!(hair.get(190, 50) > 0.99 && hair.get(10, 50) < 0.01);
         let lips = MaskShape::People { person: 0, parts: vec!["Lips".into()], who: None, seg: None };
         assert_eq!(eval(&lips), shape_alpha(&lips, &f, w, h, &img, &l, 0.0, None));
-    }
-
-    /// A list of parts selects them all: the matted ones from their mattes, the others (lips and clothes have no
-    /// matte; teeth have one, not in this file) by what stands in for each alone.
-    #[test]
-    fn a_part_without_a_matte_is_still_selected_beside_matted_parts() {
-        let (w, h) = (200, 100);
-        let img = Rgb32f::filled(w, h, [0.2; 3]);
-        let l = img.map(crate::local::log_lum);
-        let mut mattes = Mattes::default();
-        mattes.push(MatteKind::Skin, left_matte(w, h, 0.25));
-        mattes.push(MatteKind::Hair, Image::from_fn(w, h, |x, _| if x >= 150 { 255 } else { 0 }));
-        let f = frame(w, h);
-        let people = |parts: &[&str]| MaskShape::People { person: 0, parts: parts.iter().map(|p| p.to_string()).collect(), who: None, seg: None };
-        let eval = |parts: &[&str], m: &Mattes| shape_alpha(&people(parts), &f, w, h, &img, &l, 0.0, Some(m));
-        // automatic selections that found the person in a band the mattes leave empty
-        let mut auto = mattes.clone();
-        let band = Plane { width: w, height: h, data: (0..w * h).map(|i| if (90..110).contains(&(i % w)) { 1.0 } else { 0.0 }).collect() };
-        let none = Plane::new(0, 0);
-        auto.auto = Some(std::sync::Arc::new(crate::auto_mask::AutoMasks {
-            sky: none.clone(),
-            subject: band,
-            water: none.clone(),
-            vegetation: none,
-            person: None,
-            terrain: Vec::new(),
-            depth: None,
-        }));
-        for m in [&mattes, &auto] {
-            let skin = eval(&["Face Skin"], m);
-            assert!(skin.get(10, 50) > 0.99 && skin.get(100, 50) < 0.01, "a matted part alone reads its matte only");
-            for other in ["Lips", "Clothes", "Teeth"] {
-                let alone = eval(&[other], m);
-                assert!(alone.get(100, 50) > 0.3, "{other}: the stand-in selects the middle: {}", alone.get(100, 50));
-                let both = eval(&["Face Skin", other], m);
-                let union: Vec<f32> = skin.data.iter().zip(&alone.data).map(|(a, b)| a.max(*b)).collect();
-                assert_eq!(both.data, union, "skin and {other}");
-                assert_eq!(auto_grid_alpha(&people(&["Face Skin", other]), &f, w, h, Some(m)).map(|a| a.sigma), None, "the card takes this plane");
-            }
-            let matted = eval(&["Face Skin", "Hair"], m);
-            assert!(matted.get(10, 50) > 0.99 && matted.get(190, 50) > 0.99 && matted.get(100, 50) < 0.01, "both matted: no stand-in");
-        }
     }
 
     #[test]
