@@ -873,6 +873,12 @@
       "sort": "scoped"
     },
     {
+      "file": "crates/preview/src/disk/count.rs",
+      "thread": "lc-preview-size",
+      "sort": "infra",
+      "reason": "counts the preview cache once after its first save; reads only, nothing waits for it"
+    },
+    {
       "file": "crates/preview/src/lib.rs",
       "thread": "lc-preview-size",
       "sort": "infra",
