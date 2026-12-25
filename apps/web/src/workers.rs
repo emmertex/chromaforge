@@ -506,7 +506,7 @@ impl RenderOffload for Workers {
         set(&msg, "id", &id.into());
         set(&msg, "job", &text.into());
         let namespace = g.index.namespace();
-        let w = &mut g.workers[i];
+        let Some(w) = g.workers.get_mut(i) else { return Some(job) };
         if let Err(e) = w.worker.post_message(&msg) {
             log::warn!("render worker {i}: {e:?}");
             return Some(job);

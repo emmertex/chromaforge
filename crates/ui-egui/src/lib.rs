@@ -2449,7 +2449,7 @@ impl LccApp {
         if r.is_ok() && id == "mask.adjust" && self.ui.mask_overlay_auto {
             // Judge local adjustments on the photo: while a slider is at work nothing covers it, not even
             // an overlay switched on with O (it comes back when the slider rests)
-            self.ui.mask_adjusting_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(MASK_ADJUST_HIDE_MS));
+            self.ui.mask_adjusting_until = Some(web_time::Instant::now() + std::time::Duration::from_millis(MASK_ADJUST_HIDE_MS));
         }
         if r.is_ok() && matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate" | "mask.select") {
             // A picked mask with settings peeks its overlay for a moment so the user sees which mask is on (#1109)
@@ -2473,6 +2473,8 @@ impl LccApp {
                     Some(i18n::tr("Queued: it starts when the running preview build finishes").to_string())
                 }
                 "develop.autoSync" => Some(format!("{}: {}", i18n::tr("Auto Sync"), i18n::tr(if self.session.auto_sync { "On" } else { "Off" }))),
+                // Find Film Dust takes only so many marks: say when some were left out
+                "spot.findFilmDust" => r.as_ref().ok().and_then(film_dust_left_out),
                 // a vignetting calibration left off photos without a fitting reference (Apply, Sync, Paste)
                 "vignettingCalibration.apply" | "develop.sync" | "develop.paste" => {
                     let skipped = r
@@ -3309,7 +3311,7 @@ impl LccApp {
     pub fn shutdown(&mut self, timeout: std::time::Duration) -> bool {
         lcc_engine::gpu::begin_shutdown();
         #[cfg(not(target_arch = "wasm32"))]
-        let t0 = std::time::Instant::now();
+        let t0 = web_time::Instant::now();
         let stopped = self.renderer.shutdown(timeout);
         #[cfg(not(target_arch = "wasm32"))]
         let timeout = timeout.saturating_sub(t0.elapsed());
@@ -5605,6 +5607,15 @@ pub(crate) fn integrity_passed_message(done: &Value) -> String {
     }
 }
 
+/// What to say after Find Film Dust answered `reply`: that marks were left out, when some were.
+fn film_dust_left_out(reply: &Value) -> Option<String> {
+    match reply["skipped"].as_u64().unwrap_or(0) {
+        0 => None,
+        1 => Some(i18n::tr("Find Film Dust left out 1 mark: more than one run or one photo can take").to_string()),
+        n => Some(i18n::tr_format!("Find Film Dust left out {n} marks: more than one run or one photo can take", n = n)),
+    }
+}
+
 #[cfg(test)]
 mod tests_integrity_message {
     use serde_json::json;
@@ -5641,5 +5652,21 @@ mod tests_integrity_message {
         let said = super::integrity_passed_message(&two);
         assert_ne!(said, plain);
         assert!(said.contains('2') && !said.contains('3'), "the two that count: {said}");
+    }
+}
+
+#[cfg(test)]
+mod tests_left_out {
+    use serde_json::json;
+
+    use super::film_dust_left_out;
+
+    #[test]
+    fn find_film_dust_says_something_only_when_it_left_marks_out() {
+        let said = |v| film_dust_left_out(&v);
+        assert_eq!(said(json!({"skipped": 0})), None);
+        assert_eq!(said(json!({})), None);
+        assert!(said(json!({"skipped": 1})).is_some_and(|s| s.contains("1 mark:")));
+        assert!(said(json!({"skipped": 2})).is_some_and(|s| s.contains("2 marks:")));
     }
 }

@@ -122,6 +122,7 @@ pub mod linear_dng;
 pub mod link;
 pub mod logging;
 pub mod machine_test;
+pub mod mask_coverage;
 pub mod media;
 pub mod memory;
 pub mod merge;

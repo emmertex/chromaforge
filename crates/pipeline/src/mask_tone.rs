@@ -5,9 +5,8 @@
 //!
 //! The tones are measured once per mask on a fixed-size render of the whole frame (white-balanced and exposed,
 //! [`EDGE`] px on the long side), whatever is being rendered: the preview, a zoomed window and the export all
-//! use the same ranges, so they agree. The last result is kept, keyed by everything it depends on.
-
-use std::sync::{Mutex, PoisonError};
+//! use the same ranges, so they agree. The last few results are kept ([`Measured`]), each under everything it depends
+//! on.
 
 use lcc_develop::{DevelopSettings, Mask};
 use lcc_raster::{Plane, Rgb32f};
@@ -16,7 +15,7 @@ use crate::SourceInfo;
 use crate::finish::DEFAULT_MASK_TONE;
 use crate::geometry::Frame;
 use crate::local::log_lum;
-use crate::masks::{self, Mattes};
+use crate::masks::{self, Mattes, MattesStamp, Measured};
 
 /// Long edge of the render the tones are measured on.
 pub const EDGE: usize = 384;
@@ -40,8 +39,13 @@ const LO: f32 = -12.0;
 const HI: f32 = 6.0;
 const BINS: usize = 360;
 
-type Cached = (u64, Vec<[f32; 4]>);
-static LAST: Mutex<Option<Cached>> = Mutex::new(None);
+static KEPT: Measured<Vec<[f32; 4]>> = Measured::new();
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread measured (the cache missed): what the cache tests count.
+    pub(crate) static MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// The masks whose Whites or Blacks do something.
 fn wants(m: &Mask) -> bool {
@@ -66,12 +70,9 @@ pub(crate) fn ranges(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame
         let exposures: Vec<(u64, u64, u64)> =
             visible.iter().map(|m| (m.adjust.exposure.to_bits(), u64::from(wants(m)), m.adjust.amount.to_bits())).collect();
         let (t, tint) = crate::local::effective_wb(info, s);
-        // (what the masks' alphas depend on: their components and amounts, the frame, the mattes)
-        let shapes: Vec<String> = visible.iter().map(|m| format!("{}{}{}{:?}", m.invert, m.refine, m.feather, m.components)).collect();
-        let mattes_id = mattes.map(|m| (std::ptr::from_ref(m) as usize, m.bytes()));
         BuildHasherDefault::<DefaultHasher>::default().hash_one((
-            shapes,
-            mattes_id,
+            // (what the masks' alphas depend on beyond the frame and the mattes, which the stamp holds)
+            masks::alpha_key_of(visible.iter().copied(), ev, w, h, mattes),
             (w, h),
             crate::optics::fingerprint(src),
             format!("{frame:?}"),
@@ -83,12 +84,12 @@ pub(crate) fn ranges(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame
             crate::reference_proxy_key(info, s),
         ))
     };
-    if let Some((k, v)) = LAST.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
-        && *k == key
-        && v.len() == visible.len()
-    {
-        return v.clone();
+    let stamp = MattesStamp::of(mattes);
+    if let Some(v) = KEPT.get(key, &stamp).filter(|v| v.len() == visible.len()) {
+        return v;
     }
+    #[cfg(test)]
+    MEASURES.with(|n| n.set(n.get() + 1));
     let img = crate::reference_proxy(src, info, s, frame, w, h);
     let log_l = img.map(log_lum);
     let out: Vec<[f32; 4]> = visible
@@ -101,7 +102,10 @@ pub(crate) fn ranges(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame
             fit(&alpha, &log_l, ev + m.adjust.exposure as f32).unwrap_or(DEFAULT_MASK_TONE)
         })
         .collect();
-    *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some((key, out.clone()));
+    // (a render cut short measured a picture without all its filters: not this edit's tones)
+    if !crate::was_cut() {
+        KEPT.put(key, stamp, out.clone());
+    }
     out
 }
 

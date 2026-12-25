@@ -60,7 +60,7 @@ fn fs_exists(path: &str) -> bool {
 struct Kept {
     there: bool,
     /// When it was checked.
-    at: std::time::Instant,
+    at: web_time::Instant,
     /// Whether [`State::there`] has an entry for the file (one at most): from when it was found there
     /// until its turn to be forgotten comes, even if it was found gone meanwhile.
     listed: bool,
@@ -103,7 +103,7 @@ impl State {
     fn remember(&mut self, path: String, ok: bool) -> bool {
         let old = self.known.get(&path).copied();
         let (listed, used) = old.map_or((false, false), |k| (k.listed, k.used));
-        let mut kept = Kept { there: ok, at: std::time::Instant::now(), listed, used };
+        let mut kept = Kept { there: ok, at: web_time::Instant::now(), listed, used };
         if ok && !listed {
             self.make_room();
             self.there.push_back(path.clone());
@@ -255,7 +255,7 @@ impl Availability {
         } else {
             st.known.get(path).copied()
         };
-        if ask && kept.is_none_or(|kept| std::time::Instant::now().saturating_duration_since(kept.at) >= RECHECK) && !st.queued.contains(path) {
+        if ask && kept.is_none_or(|kept| web_time::Instant::now().saturating_duration_since(kept.at) >= RECHECK) && !st.queued.contains(path) {
             st.queued.insert(path.to_string());
             st.queue.push_back(path.to_string());
             self.start(st, wake);

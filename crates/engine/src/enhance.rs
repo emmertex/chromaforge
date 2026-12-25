@@ -326,7 +326,7 @@ impl EnhanceWork {
     /// The dialog's preview: the middle [`PREVIEW_CROP`] pixels before and after, and an estimate of the full run.
     pub fn preview(&self, cancelled: &(dyn Fn() -> bool + Sync)) -> std::result::Result<EnhancePreview, String> {
         if let (Some(ai), Some(factor)) = (&self.ai, self.kind.ai_factor()) {
-            let t0 = std::time::Instant::now();
+            let t0 = web_time::Instant::now();
             let image = ai.render(factor)?;
             let render = t0.elapsed().as_secs_f64();
             if cancelled() {
@@ -335,7 +335,7 @@ impl EnhanceWork {
             let source_size = (image.width, image.height);
             let crop = middle(&image, PREVIEW_CROP);
             drop(image);
-            let t1 = std::time::Instant::now();
+            let t1 = web_time::Instant::now();
             let up = ai.upscale(&crop, factor, cancelled)?;
             let area = |s: (usize, usize)| (s.0 as f64 * s.1 as f64).max(1.0);
             let estimate_secs = render + t1.elapsed().as_secs_f64() * area(source_size) / area((crop.width, crop.height));
@@ -354,7 +354,7 @@ impl EnhanceWork {
         if cancelled() {
             return Err("cancelled".into());
         }
-        let t0 = std::time::Instant::now();
+        let t0 = web_time::Instant::now();
         let detail = if is_raw { Some(load(lcc_raw::Method::Detail)?) } else { None };
         let decode = t0.elapsed().as_secs_f64();
         drop(bytes);
@@ -368,7 +368,7 @@ impl EnhanceWork {
         }
         let source_size = (frame.image.width, frame.image.height);
         let crop = middle(&frame.image, PREVIEW_CROP);
-        let t1 = std::time::Instant::now();
+        let t1 = web_time::Instant::now();
         let (after, out_size, estimate_secs) = match self.kind {
             EnhanceKind::RawDetails | EnhanceKind::AiSuperResolution(_) | EnhanceKind::AiSharpen => (crop, source_size, decode),
             EnhanceKind::SuperResolution => {
