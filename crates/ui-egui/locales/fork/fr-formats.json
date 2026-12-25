@@ -407,6 +407,7 @@
   "{n} backups there can't be used: {why}": "Sauvegardes inutilisables à cet emplacement : {n}. {why}",
   "{n} change{} saved in memory but not written to disk: {e}\n{app} retries automatically; quitting now would lose {}.": "{n} modification{} enregistrée(s) en mémoire mais non écrite(s) sur le disque : {e}\n{app} réessaiera automatiquement ; quitter maintenant entraînerait la perte de {}.",
   "{n} change{} saved in memory but not written to disk: {e}. {app} will retry": "{n} modification{} enregistrée(s) en mémoire mais non écrite(s) sur le disque : {e}. {app} réessaiera.",
+  "{n} chart patches are too bright to read and were left out. For the best profile, photograph the chart about one stop darker.": "{n} plages de la charte sont trop claires et ont été écartées. Pour un profil optimal, photographiez la charte environ un diaphragme plus sombre.",
   "{n} collections": "{n} collections",
   "{n} earlier template files were left out (the first ones were read)": "{n} anciens fichiers de modèle ont été ignorés (les premiers ont été lus)",
   "{n} earlier templates were left out: there is no room for more user templates": "{n} anciens modèles ont été ignorés : il n’y a plus de place pour d’autres modèles personnels",

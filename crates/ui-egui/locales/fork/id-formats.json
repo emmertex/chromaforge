@@ -437,6 +437,7 @@
   "{n} backups there can't be used: {why}": "{n} cadangan di sana tidak dapat digunakan: {why}",
   "{n} change{} saved in memory but not written to disk: {e}\n{app} retries automatically; quitting now would lose {}.": "{n} perubahan{:.0} tersimpan di memori tetapi belum ditulis ke disk: {e}\n{app} mencoba lagi secara otomatis; keluar sekarang akan menghilangkan perubahan tersebut.{:.0}",
   "{n} change{} saved in memory but not written to disk: {e}. {app} will retry": "{n} perubahan{:.0} tersimpan di memori tetapi belum ditulis ke disk: {e}. {app} akan mencoba lagi",
+  "{n} chart patches are too bright to read and were left out. For the best profile, photograph the chart about one stop darker.": "{n} petak kartu terlalu terang dan dilewati. Untuk profil terbaik, foto kartu sekitar satu stop lebih gelap.",
   "{n} collections": "{n} koleksi",
   "{n} earlier template files were left out (the first ones were read)": "{n} berkas templat sebelumnya dilewati (yang pertama dibaca)",
   "{n} earlier templates were left out: there is no room for more user templates": "{n} templat sebelumnya dilewati: tidak ada ruang untuk templat pengguna lagi",

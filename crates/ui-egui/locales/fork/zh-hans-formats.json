@@ -415,6 +415,7 @@
   "{n} backups there can't be used: {why}": "那里有 {n} 个备份无法使用：{why}",
   "{n} change{} saved in memory but not written to disk: {e}\n{app} retries automatically; quitting now would lose {}.": "{n} 项更改已保存在内存中，但尚未写入磁盘：{e}\n{app} 会自动重试；现在退出将丢失这些更改。{0:.0}{1:.0}",
   "{n} change{} saved in memory but not written to disk: {e}. {app} will retry": "{n} 项更改{0:.0}已保存在内存中，但未写入磁盘：{e}。{app} 会重试",
+  "{n} chart patches are too bright to read and were left out. For the best profile, photograph the chart about one stop darker.": "色卡中有 {n} 个色块过亮，已略过。为获得最佳配置文件，请将色卡拍暗约一档。",
   "{n} collections": "{n} 个收藏夹",
   "{n} earlier template files were left out (the first ones were read)": "已跳过 {n} 个以前的模板文件（已读取前面的文件）",
   "{n} earlier templates were left out: there is no room for more user templates": "已跳过 {n} 个以前的模板：用户模板已无空位",

@@ -438,6 +438,7 @@
   "{n} backups there can't be used: {why}": "Varmuuskopiot, joita siellä ei voi käyttää: {n}. {why}",
   "{n} change{} saved in memory but not written to disk: {e}\n{app} retries automatically; quitting now would lose {}.": "Muistissa olevia muutoksia, joita ei ole kirjoitettu levylle: {n}{:.0}: {e}\n{app} yrittää automaattisesti uudelleen; jos lopetat nyt, ne{:.0} menetetään.",
   "{n} change{} saved in memory but not written to disk: {e}. {app} will retry": "Muistissa olevia muutoksia, joita ei ole kirjoitettu levylle: {n}{:.0}: {e}. {app} yrittää uudelleen",
+  "{n} chart patches are too bright to read and were left out. For the best profile, photograph the chart about one stop darker.": "{n} kortin ruutua on liian kirkkaita ja jätettiin pois. Parhaan profiilin saat kuvaamalla kortin noin yhden aukon tummempana.",
   "{n} collections": "Kokoelmat: {n}",
   "{n} earlier template files were left out (the first ones were read)": "{n} aiempaa mallipohjatiedostoa jätettiin pois (ensimmäiset luettiin)",
   "{n} earlier templates were left out: there is no room for more user templates": "{n} aiempaa mallipohjaa jätettiin pois: omille mallipohjille ei ole enempää tilaa",

@@ -424,6 +424,7 @@
   "{n} Stars": "{n} stelle",
   "{n} alternatives in the catalog": "{n} alternative nel catalogo",
   "{n} backups there can't be used: {why}": "Backup presenti lì che non si possono usare: {n}. {why}",
+  "{n} chart patches are too bright to read and were left out. For the best profile, photograph the chart about one stop darker.": "{n} tessere della tavola sono troppo chiare e sono state escluse. Per il profilo migliore, fotografa la tavola circa uno stop più scura.",
   "{n} collections": "{n} raccolte",
   "{n} earlier template files were left out (the first ones were read)": "{n} file di modelli precedenti sono stati ignorati (sono stati letti i primi)",
   "{n} earlier templates were left out: there is no room for more user templates": "{n} modelli precedenti sono stati ignorati: non c’è spazio per altri modelli personali",

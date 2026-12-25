@@ -423,6 +423,7 @@
   "{n} Stars": "Gwiazdki: {n}",
   "{n} alternatives in the catalog": "Alternatywy w katalogu: {n}",
   "{n} backups there can't be used: {why}": "Kopie zapasowe w tym miejscu, których nie można użyć: {n}. {why}",
+  "{n} chart patches are too bright to read and were left out. For the best profile, photograph the chart about one stop darker.": "Pominięte pola tablicy, które są zbyt jasne: {n}. Aby uzyskać najlepszy profil, sfotografuj tablicę o około jeden stopień ciemniej.",
   "{n} collections": "Kolekcje: {n}",
   "{n} earlier template files were left out (the first ones were read)": "Pominięto {n} wcześniejszych plików szablonów (pierwsze zostały odczytane)",
   "{n} earlier templates were left out: there is no room for more user templates": "Pominięto {n} wcześniejszych szablonów: nie ma miejsca na kolejne szablony użytkownika",

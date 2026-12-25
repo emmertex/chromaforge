@@ -415,6 +415,7 @@
   "{n} backups there can't be used: {why}": "那裡有 {n} 個備份無法使用：{why}",
   "{n} change{} saved in memory but not written to disk: {e}\n{app} retries automatically; quitting now would lose {}.": "{n} 項變更{:.0}已保留在記憶體，但尚未寫入磁碟：{e}\n{app} 會自動重試；現在結束程式會遺失{}。",
   "{n} change{} saved in memory but not written to disk: {e}. {app} will retry": "{n} 項變更{:.0}已儲存在記憶體中，但未寫入磁碟：{e}。{app} 會重試",
+  "{n} chart patches are too bright to read and were left out. For the best profile, photograph the chart about one stop darker.": "色卡中有 {n} 個色塊過亮，已略過。為取得最佳描述檔，請將色卡拍暗約一級。",
   "{n} collections": "{n} 個收藏集",
   "{n} earlier template files were left out (the first ones were read)": "已略過 {n} 個以前的範本檔案（已讀取前面的檔案）",
   "{n} earlier templates were left out: there is no room for more user templates": "已略過 {n} 個以前的範本：使用者範本已無空位",
