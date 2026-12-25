@@ -1851,3 +1851,35 @@ fn the_issue_694_sequence_runs_the_same_in_both_layouts() {
         assert!(develop(&h).masks.iter().all(|m| m.id != mask), "{tag}: the mask is gone");
     }
 }
+
+#[test]
+fn a_gesture_on_the_part_of_a_track_under_the_footer_is_refused() {
+    let mut h = masking_panel_of(false, 1400.0);
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange", "lo": 0.2, "hi": 0.8}));
+    h.step();
+    let track = widget(&h, "lumRange:0").expect("the range track");
+    let footer_top = |h: &Headless| {
+        let panel = h.app.right_panel_rect.expect("the right panel was drawn");
+        crate::panels::right::footer_rect(panel, crate::panels::right::SYNC_BAR_H).top()
+    };
+    // a window short enough for the footer to begin 6 pt below the top of the track
+    let height = 1400.0 - (footer_top(&h) - (track.top() + 6.0));
+    let mut h = masking_panel_of(false, height);
+    exec(&mut h, "mask.add", json!({"kind": "luminanceRange", "lo": 0.2, "hi": 0.8}));
+    h.step();
+    let track = widget(&h, "lumRange:0").expect("the range track");
+    assert!(track.top() < footer_top(&h) && track.bottom() > footer_top(&h) + 6.0, "the footer cuts the track: {track}");
+    for method in ["ui.clickWidget", "ui.dragWidget", "ui.hoverWidget"] {
+        let r = h.request(method, json!({"id": "lumRange:0", "fx": 0.2, "fy": 0.95, "dx": 60.0}), T);
+        assert_eq!(r["ok"], false, "{method}: {r}");
+        let error = r["error"].as_str().unwrap_or_default();
+        assert!(error.contains("`lumRange:0` is hidden") && error.contains("ui.scroll"), "{method}: {r}");
+        assert!(h.app.synthetic.is_empty(), "{method}: nothing is queued");
+    }
+    // the part on show still takes the drag
+    let r = h.request("ui.dragWidget", json!({"id": "lumRange:0", "fx": 0.2, "fy": 0.1, "dx": 60.0, "steps": 4}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    let MaskShape::LuminanceRange { lo, .. } = develop(&h).masks[0].components[0].shape else { panic!("a luminance mask") };
+    assert!(lo > 0.2, "the drag moved the low end: {lo}");
+}
