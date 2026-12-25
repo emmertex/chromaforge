@@ -586,7 +586,7 @@
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/lightroom_streamed.rs::ended::toast::<crate::lightroom_ask::cancelled_message(taking_back)>",
+   "key": "crates/ui-egui/src/lightroom_streamed.rs::ended::toast::<message>#2",
    "class": "result"
   },
   {
@@ -2580,6 +2580,10 @@
   },
   {
    "key": "crates/ui-egui/src/quality_scan.rs::pump::Toast::new::<text>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/read_originals.rs::tick::toast::<message>",
    "class": "result"
   },
   {

@@ -229,6 +229,28 @@ fn an_album_that_is_a_folder_or_a_smart_album_by_now_gets_no_photos_and_that_is_
 }
 
 #[test]
+fn an_import_in_one_step_says_too_when_an_album_can_t_be_given_photos() {
+    for folder in [true, false] {
+        let (_dir, mut s) = on_disk("takes-none-one-step");
+        let data = small();
+        let mut index = ImportIndex::default();
+        assert!(!in_one_step(&mut s, &data, false, &mut index).iter().any(|w| w.contains("can't be given photos")));
+        let id = s.catalog.albums().find(|a| a.name == "Trip").unwrap().id;
+        let mut other = s.catalog.album(id).unwrap().clone();
+        other.photos.clear();
+        other.folder = folder;
+        other.smart = (!folder).then(Default::default);
+        s.commit("Edit", Op::Batch { ops: vec![Op::RemoveAlbum { id }, Op::AddAlbum { album: other }] }).unwrap();
+        let warnings = in_one_step(&mut s, &data, false, &mut index);
+        assert_eq!(warnings.iter().filter(|w| w.contains("can't be given photos")).count(), 1, "{folder}: {warnings:?}");
+        let mut none = data.clone();
+        none.members.clear();
+        let warnings = in_one_step(&mut s, &none, false, &mut index);
+        assert!(!warnings.iter().any(|w| w.contains("can't be given photos")), "nothing was to be added: {warnings:?}");
+    }
+}
+
+#[test]
 fn a_smart_collection_made_static_is_said_once_and_that_it_could_be_smart_by_now_every_time() {
     let (_dir, mut s) = on_disk("static");
     let mut data = masters(1..=2);
@@ -513,10 +535,10 @@ fn hostile_collections_and_stacks_neither_panic_nor_end_the_import() {
     let mut data = masters(1..=1);
     collection(&mut data, 1, "A", SET, 2);
     collection(&mut data, 2, "B", SET, 1);
-    let made = LightroomStream::new(&s, data.clone(), ImportIndex::default());
-    if made.is_ok() {
-        import(&mut s, &data, true);
-    }
+    let before = dump(&s.catalog);
+    let refused = LightroomStream::new(&s, data.clone(), ImportIndex::default()).err().expect("a catalog with sets in each other is refused");
+    assert!(refused.contains("cycle") || refused.contains("deep") || refused.contains("loop"), "{refused}");
+    assert_eq!(dump(&s.catalog), before);
 }
 
 #[test]

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use lcc_catalog::{Catalog, Flag, MediaKind, Photo, PhotoId, Source};
+use lcc_catalog::{Catalog, CopyrightStatus, Flag, MediaKind, Meta, Photo, PhotoId, Source};
 use lcc_geom::Orientation;
 use serde_json::Value;
 
@@ -53,6 +53,8 @@ pub(crate) struct Started {
     existing: bool,
     /// The record holds no edits of the library's own.
     fresh: bool,
+    /// The library's Copy Name stayed although the catalog has another.
+    kept_name: bool,
 }
 
 /// What the import left out or changed of one photo.
@@ -73,6 +75,8 @@ pub(crate) enum MapNote {
     SnapshotsUnreadable(usize),
     /// The library's own capture time is not a date, so the catalog's was not applied.
     LibraryCaptureTimeKept(String),
+    /// The catalog's colour label is a name that stands for no label here.
+    LabelNotImported(String),
 }
 
 impl MapNote {
@@ -97,6 +101,9 @@ impl MapNote {
             Self::LibraryCaptureTimeKept(t) => format!(
                 "image {image}: the library's capture time “{t}” is not a date, so {source}'s was not applied (undoing the import could not restore it)"
             ),
+            Self::LabelNotImported(name) => {
+                format!("image {image}: {source}'s colour label “{name}” is not one of the label names here; not imported")
+            }
         }
     }
 }
@@ -287,7 +294,8 @@ pub(crate) fn start_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, from: StartF
             let mut p = Photo::new(id, source, &file_name(), text(&src.image, "fileFormat"), upright_w, upright_h, ctx.now);
             // (a Capture One variant with a camera model and a film curve of a raw is one, whatever its extension)
             let c1_raw = src.capture_one.as_deref().is_some_and(|c| c.film_curve.is_some());
-            if c1_raw || ["RAW", "DNG", "ARW", "CR2", "CR3", "NEF", "NRW", "RAF", "ORF", "RW2", "PEF"].contains(&p.format.to_uppercase().as_str()) {
+            // (Lightroom's format says RAW or DNG; Capture One's is the extension)
+            if c1_raw || ["RAW", "DNG"].iter().any(|f| p.format.eq_ignore_ascii_case(f)) || crate::import::is_raw_pair_name(&src.path) {
                 p.kind = MediaKind::Raw;
             }
             p
@@ -295,7 +303,12 @@ pub(crate) fn start_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, from: StartF
     };
     // Lightroom gives any photo a Copy Name, not only a virtual copy (some use it as a short title).
     let copy_name = text(&src.image, "copyName");
-    p.copy_name = if is_copy { Some(copy_name.to_string()) } else { Some(copy_name.to_string()).filter(|n| !n.is_empty()) };
+    let named = if is_copy { Some(copy_name.to_string()) } else { Some(copy_name.to_string()).filter(|n| !n.is_empty()) };
+    // (one the library's photo has stays, like the rest of what describes it)
+    let kept_name = keeps_own(ctx, existing, fresh) && p.copy_name.as_deref().is_some_and(|n| !n.is_empty()) && p.copy_name != named;
+    if !kept_name {
+        p.copy_name = named;
+    }
     // Offline videos bypass file probing; Lightroom's format still identifies their kind.
     if text(&src.image, "fileFormat").eq_ignore_ascii_case("VIDEO") {
         p.kind = MediaKind::Video;
@@ -326,7 +339,13 @@ pub(crate) fn start_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, from: StartF
         }
         ctx.look.apply_to(&mut p);
     }
-    Started { photo: p, existing, fresh }
+    Started { photo: p, existing, fresh, kept_name }
+}
+
+/// Whether what the library's photo already says of itself stays: it is a photo of the library with work of its own,
+/// and Update Existing is off.
+fn keeps_own(ctx: &MapContext<'_>, existing: bool, fresh: bool) -> bool {
+    existing && !fresh && !ctx.update_existing
 }
 
 /// How the catalog dates the photo's last edit.
@@ -357,7 +376,7 @@ struct Frame {
 
 /// Put the catalog's data on the record.
 pub(crate) fn map_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, started: Started, tally: &mut CaptureOneTally) -> Mapped {
-    let Started { photo: p, existing, fresh } = started;
+    let Started { photo: p, existing, fresh, kept_name } = started;
     // Every photo Lightroom has carries its edit date (below), so a date alone doesn't say the library edited it:
     // its settings or its History do.
     let library_edits = existing && !fresh && p.edited.is_some() && (p.is_edited() || !p.history.is_empty());
@@ -365,8 +384,12 @@ pub(crate) fn map_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, started: Start
     // A photo the library already had keeps its own rating, flag, label, keywords and caption unless Update
     // Existing is on: changes made in Lightroom since come in only when asked (issue #1591, entry 1; Andrew's
     // decision 2026-12-11). Counted as kept only where they differ from the catalog's.
-    let kept_marks =
-        (existing && !fresh && !ctx.update_existing).then(|| (p.rating, p.flag, p.label, p.meta.keywords.clone(), p.meta.caption.clone()));
+    let kept_marks = keeps_own(ctx, existing, fresh).then(|| (p.rating, p.flag, p.label, p.meta.keywords.clone(), p.meta.caption.clone()));
+    // What else it says of itself stays too, and the catalog fills in only what is empty.
+    // (a capture time of its own that is no date is dealt with where it is set, and named there)
+    let kept_description =
+        keeps_own(ctx, existing, fresh).then(|| (p.meta.clone(), p.captured_stated().filter(|c| settable_capture_time(Some(c))).map(str::to_string)));
+    let had_label = p.label;
     let time = EditTime { touched: touch_time(&src.image), untouched: never_touched(&src.image) };
     let previous_develop = (p.develop.clone(), p.edited.clone());
     let frame = Frame {
@@ -377,7 +400,7 @@ pub(crate) fn map_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, started: Start
         was_local: p.local,
         photo: p,
         keep_develop,
-        kept: false,
+        kept: kept_name,
         untimed: false,
         history_steps: 0,
         snapshots: 0,
@@ -435,7 +458,13 @@ pub(crate) fn map_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, started: Start
         -1 => Flag::Reject,
         _ => Flag::None,
     };
-    p.label = ctx.catalog.label_from_name(text(&src.image, "colorLabels"));
+    let label = text(&src.image, "colorLabels");
+    p.label = ctx.catalog.label_from_name(label);
+    // (a name that means nothing here says nothing about the label the photo has)
+    if p.label.is_none() && !label.trim().is_empty() {
+        p.label = had_label;
+        m.notes.push(MapNote::LabelNotImported(label.trim().to_string()));
+    }
     fill_camera(&mut p.meta, &src.image);
     // A capture time the library can't hold would fail the whole batch at `SetCaptured`, and an
     // impossible date (2026-02-30) would roll over to another day in date grouping: it is left
@@ -459,7 +488,15 @@ pub(crate) fn map_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, started: Start
         p.meta.keywords = src.keywords.clone();
     }
     // (develop settings count as kept when the library edited them since the catalog's last edit time it took)
-    m.kept = keep_develop && p.edited != time.touched;
+    m.kept |= keep_develop && p.edited != time.touched;
+    if let Some((own, captured)) = kept_description {
+        let from_catalog = (p.meta.clone(), p.captured.clone());
+        keep_description(&mut p.meta, own);
+        if captured.is_some() {
+            p.captured = captured;
+        }
+        m.kept |= (&p.meta, &p.captured) != (&from_catalog.0, &from_catalog.1);
+    }
     if let Some((rating, flag, label, keywords, caption)) = kept_marks {
         m.kept |= p.rating != rating || p.flag != flag || p.label != label || p.meta.keywords != keywords || p.meta.caption != caption;
         (p.rating, p.flag, p.label, p.meta.keywords, p.meta.caption) = (rating, flag, label, keywords, caption);
@@ -496,6 +533,48 @@ pub(crate) fn map_photo(ctx: &MapContext<'_>, src: &CatalogPhoto, started: Start
     // Import still joins the library, and a virtual copy must inherit that membership.
     m.photo.local = false;
     m
+}
+
+/// Put back on `meta` everything that `own`, the library's description of the photo, says: title, place, rights, IPTC
+/// text, position (or that it was taken away) and regions. What `own` leaves empty keeps what `meta` has.
+fn keep_description(meta: &mut Meta, own: Meta) {
+    fn keep(into: &mut String, own: String) {
+        if !own.is_empty() {
+            *into = own;
+        }
+    }
+    fn keep_all<T>(into: &mut Vec<T>, own: Vec<T>) {
+        if !own.is_empty() {
+            *into = own;
+        }
+    }
+    keep(&mut meta.title, own.title);
+    keep(&mut meta.headline, own.headline);
+    keep(&mut meta.description_writer, own.description_writer);
+    keep(&mut meta.category, own.category);
+    keep(&mut meta.alt_text, own.alt_text);
+    keep(&mut meta.extended_description, own.extended_description);
+    keep(&mut meta.location, own.location);
+    keep(&mut meta.city, own.city);
+    keep(&mut meta.state, own.state);
+    keep(&mut meta.country, own.country);
+    keep(&mut meta.country_code, own.country_code);
+    keep(&mut meta.copyright, own.copyright);
+    keep(&mut meta.usage_terms, own.usage_terms);
+    keep(&mut meta.copyright_url, own.copyright_url);
+    keep(&mut meta.creator, own.creator);
+    keep_all(&mut meta.supplemental_categories, own.supplemental_categories);
+    keep_all(&mut meta.subject_code, own.subject_code);
+    keep_all(&mut meta.regions, own.regions);
+    if own.copyright_status != CopyrightStatus::Unknown {
+        meta.copyright_status = own.copyright_status;
+    }
+    if !own.contact.is_empty() {
+        meta.contact = own.contact;
+    }
+    if own.gps.is_some() || own.gps_removed.is_some() {
+        (meta.gps, meta.gps_removed) = (own.gps, own.gps_removed);
+    }
 }
 
 /// Whether `SetCaptured` takes this capture time (none is one).
@@ -590,6 +669,15 @@ fn lightroom_settings(ctx: &MapContext<'_>, src: &CatalogPhoto, frame: Frame, fr
     // Lightroom's own switch, on: the photo's edit, not the camera's default
     let adobe_on = mapped.as_ref().is_ok_and(|(v, _)| crate::crs::turns_lens_on(v));
     let has_steps = !(src.history.is_empty() && src.snapshots.is_empty());
+    // (settings with no counterpart that only a History step or a snapshot has are reported like the photo's own)
+    let elsewhere = std::cell::RefCell::new(Vec::new());
+    let step = |t: &str| {
+        let mapped = own(mapped_settings(t, target, aspect, orientation, stored_aspect));
+        if let Ok((_, unknown)) = &mapped {
+            elsewhere.borrow_mut().extend(unknown.iter().cloned());
+        }
+        mapped
+    };
     let steps_base = if has_steps && !fresh && mapped.is_ok() { steps_base(ctx, src, frame, &m.photo) } else { base.clone() };
     let mut dated = false;
     match apply_mapped(&base, own(mapped)) {
@@ -601,8 +689,7 @@ fn lightroom_settings(ctx: &MapContext<'_>, src: &CatalogPhoto, frame: Frame, fr
         }
         Err(e) => m.notes.push(MapNote::SettingsUnreadable(e)),
     }
-    let (steps, skipped, left_out) =
-        history_steps(&src.history, &steps_base, &m.photo.develop, |t| own(mapped_settings(t, target, aspect, orientation, stored_aspect)));
+    let (steps, skipped, left_out) = history_steps(&src.history, &steps_base, &m.photo.develop, step);
     if skipped > 0 {
         m.notes.push(MapNote::HistoryUnreadable(skipped));
     }
@@ -615,14 +702,18 @@ fn lightroom_settings(ctx: &MapContext<'_>, src: &CatalogPhoto, frame: Frame, fr
         // (the position was one in the History that is replaced; the photo is at the new one's end)
         m.photo.history_cursor = None;
     }
-    let (versions, skipped) =
-        snapshot_versions(&src.snapshots, &steps_base, ctx.now, |t| own(mapped_settings(t, target, aspect, orientation, stored_aspect)));
+    let (versions, skipped) = snapshot_versions(&src.snapshots, &steps_base, ctx.now, step);
     if skipped > 0 {
         m.notes.push(MapNote::SnapshotsUnreadable(skipped));
     }
     if !versions.is_empty() {
         m.snapshots = versions.len();
         m.photo.versions = versions;
+    }
+    for key in elsewhere.into_inner() {
+        if !m.unmapped.contains(&key) {
+            m.unmapped.push(key);
+        }
     }
     // (kept until here so History and snapshots read the photo as one whose camera corrects it)
     if adobe_on && m.photo.embedded_lens.as_deref() == Some(&crate::files::unread_camera_lens()) {

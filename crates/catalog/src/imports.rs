@@ -448,6 +448,8 @@ pub enum ExceptionKind {
     CaptureTimeInvalid,
     /// The library's own capture time is not a date and stays: the source's was not applied.
     LibraryCaptureTimeKept,
+    /// The source's colour label is a name that stands for no label here: it was not imported.
+    LabelNotImported,
     /// The source has no edit time that can be read.
     EditTimeMissing,
     /// A develop setting with no counterpart here (counted by its name, never a line).

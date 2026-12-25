@@ -187,12 +187,43 @@ impl UnfinishedImport {
             (ImportKind::StartOver, _) => "being taken back, and not finished",
             (_, UnfinishedState::Interrupted) => "interrupted",
             (_, UnfinishedState::Cancelled) => "cancelled",
-            (_, UnfinishedState::Failed) => "stopped by an error",
+            (_, UnfinishedState::Failed) => match self.failure {
+                Some(FailKind::DiskFull) => "stopped because the drive was full",
+                Some(FailKind::LogWriteFailed) => "stopped because the library could not be written",
+                Some(FailKind::RecordRejected) => "stopped at a record the library refuses",
+                Some(FailKind::Internal) | None => "stopped by an error",
+            },
             (_, UnfinishedState::Damaged) => "damaged",
         };
         let source = if self.source.is_empty() { "a catalog whose name can't be read" } else { &self.source };
         format!("{} ({source}, {what})", self.import)
     }
+}
+
+/// What can be run for these imports: only what would not be refused.
+fn choices(imports: &[UnfinishedImport]) -> String {
+    let any = |can: fn(&UnfinishedImport) -> bool| imports.iter().any(can);
+    let mut runs = Vec::new();
+    let go_on = any(|i| i.kind == ImportKind::Import && i.can_go_on());
+    // (a new import can begin only once nothing else is in its way)
+    let again = imports.len() == 1 && any(UnfinishedImport::can_go_on);
+    let importing = "Run library.importLightroom for the same catalog with `onInterrupted`: ";
+    match (go_on, again) {
+        (true, true) => runs.push(format!("{importing}\"continue\" to go on with it, or \"startOver\" to take it back and begin again")),
+        (true, false) => runs.push(format!("{importing}\"continue\" to go on with it")),
+        (false, true) => runs.push(format!("{importing}\"startOver\" to finish taking it back and begin again")),
+        (false, false) => {}
+    }
+    if any(UnfinishedImport::can_be_taken_back) {
+        runs.push("library.startOverImport {\"import\": id} takes back what it did".to_string());
+    }
+    if any(|i| i.kind == ImportKind::StartOver && i.can_go_on()) {
+        runs.push("library.startOverImport {\"import\": id} goes on with a taking back".to_string());
+    }
+    if any(UnfinishedImport::can_be_forgotten) {
+        runs.push("library.forgetImport {\"import\": id} keeps what it brought in".to_string());
+    }
+    runs.join(". ")
 }
 
 impl ImportQuestion {
@@ -203,13 +234,7 @@ impl ImportQuestion {
                 let named: Vec<String> = imports.iter().take(NAMED_IN_MESSAGE).map(UnfinishedImport::text).collect();
                 let more = imports.len().saturating_sub(named.len());
                 let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-                format!(
-                    "an import into this library is not finished: {}{more}. Run library.importLightroom for the same catalog with \
-                     `onInterrupted`: \"continue\" to go on with it, or \"startOver\" to take it back and begin again. For any of \
-                     them, library.startOverImport {{\"import\": id}} takes back what it did, and library.forgetImport \
-                     {{\"import\": id}} keeps what it brought in",
-                    named.join("; ")
-                )
+                format!("an import into this library is not finished: {}{more}. {}", named.join("; "), choices(imports))
             }
             Self::SourceChanged { import, source } => format!(
                 "{source} has changed since import {import} of it began. Continuing does not pick up changes made there to photos \
@@ -365,8 +390,71 @@ mod tests {
         for (n, more) in [(4, None), (5, None), (6, Some("and 1 more"))] {
             let imports = (0..n).map(|i| UnfinishedImport { import: ImportId(i), ..imports[0].clone() }).collect();
             let m = ImportQuestion::Unfinished { source: source.clone(), imports }.message();
-            assert_eq!(m.contains("more. Run"), more.is_some(), "{n}: {m}");
+            assert_eq!(m.contains(" more. "), more.is_some(), "{n}: {m}");
             assert!(more.is_none_or(|t| m.contains(t)), "{n}: {m}");
+        }
+    }
+
+    fn unfinished(kind: ImportKind, state: UnfinishedState) -> UnfinishedImport {
+        UnfinishedImport { import: id(), source: "/lr/a.lrcat".into(), kind, state, failure: None }
+    }
+
+    /// Kind × state: what can be done with each. (`forget_import` refuses a taking back that can still be finished.)
+    #[test]
+    fn what_an_unfinished_import_can_be_done_with_by_kind_and_state() {
+        use UnfinishedState::{Cancelled, Damaged, Failed, Interrupted};
+        for (kind, state, go_on, take_back, forget) in [
+            (ImportKind::Import, Interrupted, true, true, true),
+            (ImportKind::Import, Cancelled, true, true, true),
+            (ImportKind::Import, Failed, true, true, true),
+            (ImportKind::Import, Damaged, false, false, true),
+            (ImportKind::StartOver, Interrupted, true, false, false),
+            (ImportKind::StartOver, Cancelled, true, false, false),
+            (ImportKind::StartOver, Failed, true, false, true),
+            (ImportKind::StartOver, Damaged, false, false, true),
+        ] {
+            let i = unfinished(kind, state);
+            assert_eq!((i.can_go_on(), i.can_be_taken_back(), i.can_be_forgotten()), (go_on, take_back, forget), "{kind:?} {state:?}");
+        }
+    }
+
+    #[test]
+    fn the_message_offers_only_what_would_not_be_refused() {
+        let says = |imports: &[UnfinishedImport]| ImportQuestion::Unfinished { source: "a".into(), imports: imports.to_vec() }.message();
+        let interrupted = unfinished(ImportKind::Import, UnfinishedState::Interrupted);
+        let damaged = unfinished(ImportKind::Import, UnfinishedState::Damaged);
+        let taking_back = unfinished(ImportKind::StartOver, UnfinishedState::Interrupted);
+        let m = says(std::slice::from_ref(&interrupted));
+        for word in ["\"continue\"", "\"startOver\"", "startOverImport", "forgetImport"] {
+            assert!(m.contains(word), "{word}: {m}");
+        }
+        let m = says(&[interrupted.clone(), interrupted]);
+        assert!(m.contains("\"continue\"") && !m.contains("\"startOver\""), "one is in the way of a new one: {m}");
+        let m = says(std::slice::from_ref(&damaged));
+        assert!(m.contains("forgetImport") && !m.contains("onInterrupted") && !m.contains("startOverImport"), "{m}");
+        let m = says(std::slice::from_ref(&taking_back));
+        assert!(m.contains("\"startOver\"") && m.contains("goes on with a taking back"), "{m}");
+        assert!(!m.contains("\"continue\"") && !m.contains("forgetImport") && !m.contains("takes back what it did"), "{m}");
+    }
+
+    #[test]
+    fn the_message_says_why_an_import_stopped() {
+        for (failure, words) in [
+            (Some(FailKind::DiskFull), "drive was full"),
+            (Some(FailKind::LogWriteFailed), "could not be written"),
+            (Some(FailKind::RecordRejected), "record the library refuses"),
+            (Some(FailKind::Internal), "stopped by an error"),
+            (None, "stopped by an error"),
+        ] {
+            let i = UnfinishedImport { failure, ..unfinished(ImportKind::Import, UnfinishedState::Failed) };
+            assert!(i.text().contains(words), "{failure:?}: {}", i.text());
+        }
+    }
+
+    #[test]
+    fn sizes_are_in_gigabytes_from_one_on() {
+        for (bytes, words) in [(0, "0 MB"), (1, "1 MB"), ((1 << 30) - 1, "1024 MB"), (1 << 30, "1.0 GB"), (3 << 29, "1.5 GB")] {
+            assert_eq!(megabytes(bytes), words, "{bytes}");
         }
     }
 

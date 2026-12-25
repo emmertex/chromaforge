@@ -81,7 +81,7 @@ pub struct Prepared {
 impl Preparation {
     /// What is needed of the session, as it is now.
     pub(crate) fn of(s: &Session, path: &Path) -> Preparation {
-        let index = s.catalog_dir().map(|d| d.join(lcc_catalog::library_files::INTEROP_DIR).join("lightroom-index.json"));
+        let index = s.catalog_dir().map(|d| d.join(lcc_catalog::library_files::LIGHTROOM_INDEX));
         Preparation { path: path.to_path_buf(), index, look: Look::of(s), now: (s.clock)() }
     }
 

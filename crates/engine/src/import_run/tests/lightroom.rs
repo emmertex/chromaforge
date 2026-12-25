@@ -21,6 +21,7 @@ use crate::lightroom_map::settable_capture_time;
 use crate::lightroom_stream::LightroomStream;
 
 mod albums;
+mod kept;
 
 const SOURCE: &str = "/lr/cat.lrcat";
 const NOW: &str = "2026-12-23T10:00:00";

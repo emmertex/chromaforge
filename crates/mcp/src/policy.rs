@@ -196,7 +196,7 @@ impl Policy {
     fn check_route(&self, id: &str, params: &mut Value) -> Result<(), String> {
         self.deny_check(id)?;
         match id {
-            lcc_engine::lightroom_import::IMPORT if params.get("onInterrupted").and_then(Value::as_str) == Some("startOver") => {
+            lcc_engine::lightroom_import::IMPORT if lcc_engine::lightroom_import::decides_an_unfinished_import(id, params) => {
                 Err(format!("`onInterrupted: startOver` {A_PERSONS}"))
             }
             "library.import" if self.safe => self.check_import(params),

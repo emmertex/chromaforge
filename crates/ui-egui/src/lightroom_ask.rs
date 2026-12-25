@@ -93,7 +93,14 @@ fn command_for(answer: Answer, import: &UnfinishedImport, source: &str, params: 
     let of_it = if import.is_of(source) { params.clone() } else { json!({"path": import.source}) };
     match (answer, import.kind) {
         (Answer::Keep, _) => (FORGET, id),
-        (Answer::Continue, ImportKind::Import) => (IMPORT, with(&of_it, "onInterrupted", json!("continue"))),
+        // (one that is continued goes on as it began: the engine refuses another `updateExisting`)
+        (Answer::Continue, ImportKind::Import) => {
+            let mut params = with(&of_it, "onInterrupted", json!("continue"));
+            if let Some(p) = params.as_object_mut() {
+                p.remove("updateExisting");
+            }
+            (IMPORT, params)
+        }
         (Answer::TakeBack, _) if import.is_of(source) => (IMPORT, with(&of_it, "onInterrupted", json!("startOver"))),
         (Answer::TakeBack, _) | (Answer::Continue, ImportKind::StartOver) => (START_OVER, id),
     }
@@ -122,12 +129,12 @@ fn answer(app: &mut LccApp, dialog: &Dialog, import: &UnfinishedImport, answer: 
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn unfinished(app: &LccApp) -> Vec<UnfinishedImport> {
+pub(crate) fn unfinished(app: &LccApp) -> Vec<UnfinishedImport> {
     lcc_engine::lightroom_import::unfinished(&app.session)
 }
 
 #[cfg(target_arch = "wasm32")]
-fn unfinished(_app: &LccApp) -> Vec<UnfinishedImport> {
+pub(crate) fn unfinished(_app: &LccApp) -> Vec<UnfinishedImport> {
     Vec::new()
 }
 
@@ -196,6 +203,7 @@ fn state_text(import: &UnfinishedImport) -> &'static str {
         (_, UnfinishedState::Cancelled) => tr("It was cancelled."),
         (_, UnfinishedState::Failed) => match import.failure {
             Some(FailKind::DiskFull) => tr("It stopped because the drive was full."),
+            Some(FailKind::LogWriteFailed) => tr("It stopped because this catalog could not be saved."),
             Some(FailKind::RecordRejected) => tr("It stopped at a record that could not be imported."),
             _ => tr("It was stopped by an error."),
         },
@@ -343,6 +351,8 @@ fn discard_lines(c: &StartOverCounts) -> Vec<String> {
     say(n, tr_format!("Collections and collection sets removed: {count}.", count = n));
     let n = c.albums_to_remove_with_other_photos;
     say(n, tr_format!("Of those, collections that also hold other photos (the photos stay): {count}.", count = n));
+    let n = c.albums_kept;
+    say(n, tr_format!("Collections and collection sets kept, because something inside them stays: {count}.", count = n));
     let n = c.stacks_to_remove;
     say(n, tr_format!("Stacks removed: {count}.", count = n));
     let n = c.other_albums_holding_removed;
@@ -443,6 +453,8 @@ pub(crate) fn stopped_dialog(report: &Value, taking_back: bool, command: &str, p
     let rejected = report.get("rejected").filter(|r| r.is_object());
     // (nothing is left to go on with: all of it is done, and only the save is missing)
     let unsaved = report.field("unsaved").as_bool().unwrap_or(false);
+    // (nothing to continue either when the import stopped before the library had a record of it)
+    let nothing_in = !taking_back && !unsaved && !report.field("recorded").as_bool().unwrap_or(false);
     let summary = match (taking_back, failure) {
         (true, _) if unsaved => {
             tr("The import is taken back, but this catalog is not saved yet. It is saved as soon as its drive can be written.").to_string()
@@ -450,6 +462,8 @@ pub(crate) fn stopped_dialog(report: &Value, taking_back: bool, command: &str, p
         (false, _) if unsaved => {
             tr("The import is complete, but this catalog is not saved yet. It is saved as soon as its drive can be written.").to_string()
         }
+        (_, Some(FailKind::DiskFull)) if nothing_in => tr("The drive of this catalog is full. Free some space, then import again.").to_string(),
+        (_, Some(FailKind::LogWriteFailed)) if nothing_in => tr("This catalog could not be saved. Check its drive, then import again.").to_string(),
         (_, Some(FailKind::DiskFull)) => tr("The drive of this catalog is full. Free some space, then continue.").to_string(),
         (_, Some(FailKind::LogWriteFailed)) => tr("This catalog could not be saved. Check its drive, then continue.").to_string(),
         (false, Some(FailKind::RecordRejected)) => match rejected {
@@ -517,4 +531,148 @@ pub(crate) fn go_on(app: &mut LccApp, dialog: &Dialog, leave_out_all: bool) -> R
         None => params.clone(),
     };
     app.run(command, params)
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests {
+    use lcc_engine::lightroom_import::report::{ImportReport, Status, ThisRun, Totals};
+
+    use super::*;
+
+    fn report() -> ImportReport {
+        ImportReport {
+            import: lcc_catalog::imports::ImportId(1),
+            source: "/lr/a.lrcat".into(),
+            status: Status::Complete,
+            failure: None,
+            rejected: None,
+            recorded: true,
+            unsaved: false,
+            totals: Totals {
+                added: 101,
+                updated: 102,
+                skipped: 103,
+                albums: 104,
+                album_folders: 105,
+                smart_albums: 106,
+                stacks: 107,
+                first_photo: Some(1),
+            },
+            unchanged: Some(108),
+            missing_count: 109,
+            originals_to_read: 0,
+            settings_warnings: Vec::new(),
+            settings_warnings_more: 110,
+            warnings: vec!["a warning about the catalog".into()],
+            warnings_more: 111,
+            exceptions_file: Some("Interop/x.jsonl".into()),
+            exceptions: 112,
+            this_run: ThisRun::default(),
+        }
+    }
+
+    /// The window reads the report by its field names: each figure of the engine's report must come out in a line.
+    #[test]
+    fn every_figure_of_a_report_is_told() {
+        let value = serde_json::to_value(report()).unwrap();
+        let text = details(&value).join("\n");
+        for figure in ["103", "104", "105", "106", "107", "108", "109", "110", "111", "Interop/x.jsonl", "a warning about the catalog"] {
+            assert!(text.contains(figure), "{figure}: {text}");
+        }
+        let message = complete_message(&value);
+        assert!(message.contains("101") && message.contains("102"), "{message}");
+    }
+
+    #[test]
+    fn a_take_back_tells_its_figures() {
+        let end = lcc_engine::lightroom_import::report::StartOverReport {
+            import: lcc_catalog::imports::ImportId(1),
+            source: "a".into(),
+            status: Status::Complete,
+            failure: None,
+            this_run: Default::default(),
+            result: Some(lcc_engine::import_run::OverFinal { removed: 201, restored: 202, kept_changed_since: 203, ..Default::default() }),
+            unsaved: false,
+        };
+        let message = taken_back_message(&serde_json::to_value(end).unwrap());
+        for figure in ["201", "202", "203"] {
+            assert!(message.contains(figure), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_question_of_a_take_back_says_which_collections_stay() {
+        let lines = |kept| discard_lines(&StartOverCounts { albums_kept: kept, ..Default::default() }).join("\n");
+        assert!(lines(7).contains("kept, because something inside them stays: 7"));
+        assert!(!lines(0).contains("kept"));
+    }
+
+    #[test]
+    fn a_stop_offers_to_go_on_only_when_something_is_in() {
+        let params = json!({"path": "a", "updateExisting": true, "onRejected": "skip", "confirmNotLive": true, "confirmImport": true});
+        for (failure, recorded, words) in [
+            (FailKind::DiskFull, false, "then import again"),
+            (FailKind::DiskFull, true, "then continue"),
+            (FailKind::LogWriteFailed, false, "then import again"),
+            (FailKind::LogWriteFailed, true, "then continue"),
+        ] {
+            let report = ImportReport { status: Status::Failed, failure: Some(failure), recorded, ..report() };
+            let dialog = stopped_dialog(&serde_json::to_value(report).unwrap(), false, IMPORT, params.clone());
+            let Dialog::LightroomStopped { summary, goes_on, .. } = dialog else { panic!() };
+            assert!(summary.contains(words), "{failure:?} {recorded}: {summary}");
+            // what the answers that are still of use said is kept, the others are not said again
+            let kept = json!({"path": "a", "onInterrupted": "continue", "onRejected": "skip", "confirmNotLive": true});
+            assert_eq!(goes_on, recorded.then(|| (IMPORT.to_string(), kept)), "{failure:?} {recorded}");
+        }
+    }
+
+    #[test]
+    fn an_import_that_could_not_be_saved_is_listed_as_that() {
+        let of = |failure| UnfinishedImport {
+            import: lcc_catalog::imports::ImportId(1),
+            source: "a".into(),
+            kind: ImportKind::Import,
+            state: UnfinishedState::Failed,
+            failure: Some(failure),
+        };
+        assert!(state_text(&of(FailKind::LogWriteFailed)).contains("could not be saved"));
+    }
+
+    /// Why an import stopped is worded once for a command and once for the window: the two name the same cause.
+    #[test]
+    fn the_command_and_the_window_give_the_same_cause_of_a_stop() {
+        use lcc_catalog::imports::FailKind;
+        for kind in [FailKind::LogWriteFailed, FailKind::DiskFull, FailKind::RecordRejected, FailKind::Internal] {
+            // (no catch-all arm: a new kind has to be worded in both places)
+            let (command, window) = match kind {
+                FailKind::LogWriteFailed => ("could not be written", "could not be saved"),
+                FailKind::DiskFull => ("drive is full", "is full"),
+                FailKind::RecordRejected => ("record the library refuses", "record that could not be imported"),
+                FailKind::Internal => ("internal error", "internal error"),
+            };
+            let stopped = ImportReport { status: Status::Failed, failure: Some(kind), ..report() };
+            assert!(stopped.stopped_message().contains(command), "{kind:?}: {}", stopped.stopped_message());
+            let value = serde_json::to_value(&stopped).unwrap();
+            let Dialog::LightroomStopped { summary, .. } = stopped_dialog(&value, false, "library.importLightroom", json!({"path": "a"})) else {
+                panic!("not the dialog of a stop");
+            };
+            assert!(summary.contains(window), "{kind:?}: {summary}");
+        }
+    }
+
+    #[test]
+    fn warnings_past_the_most_that_are_listed_are_counted() {
+        for (listed, more, counted) in [
+            (MAX_LINES - 1, 0, None),
+            (MAX_LINES, 0, None),
+            (MAX_LINES + 1, 0, Some("1 more warnings.")),
+            (MAX_LINES + 1, 2, Some("3 more warnings.")),
+            (1, 2, Some("2 more warnings.")),
+        ] {
+            let lines = details(&json!({"warnings": vec!["w"; listed], "warningsMore": more}));
+            assert_eq!(lines.iter().filter(|l| *l == "w").count(), listed.min(MAX_LINES), "{listed} {more}");
+            assert_eq!(lines.iter().find(|l| l.ends_with("more warnings.")).map(String::as_str), counted, "{listed} {more}");
+        }
+    }
 }

@@ -92,7 +92,11 @@ pub fn import(app: &mut LccApp, path: &str, req: &Request) -> Result<Value, Stri
         return app.run("library.importLightroom", json!({"path": path}));
     }
     let on_disk = library_dir(app).is_some();
-    match decide(app.ui.settings.lightroom_import, on_disk, library_photos(app), req.into) {
+    // (an import of this catalog that is not finished is asked about first: a second one beside it, into a new library, would
+    // leave the person with two halves and no question)
+    let unfinished = crate::lightroom_ask::unfinished(app).iter().any(|i| i.is_of(path));
+    let into = req.into.or(unfinished.then_some(Destination::Open));
+    match decide(app.ui.settings.lightroom_import, on_disk, library_photos(app), into) {
         Plan::Merge => app.run("library.importLightroom", json!({"path": path})),
         Plan::NewLibrary => into_new_library(app, path, req),
         Plan::Ask { new_library } => {

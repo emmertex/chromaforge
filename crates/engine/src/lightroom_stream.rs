@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use lcc_catalog::imports::{AlbumRow, ChunkNo, ChunkRows, Cursor, ExceptionKind, ExceptionLine, FailKind, ImportId, PhotoRow};
 use lcc_catalog::record::{is_unchanged, updated};
-use lcc_catalog::{AlbumId, Catalog, Photo, PhotoId, StackId};
+use lcc_catalog::{AlbumId, Catalog, MediaKind, Photo, PhotoId, StackId};
 use rayon::prelude::*;
 
 use crate::import::{ImportDefaults, ImportWarning, NewPhotoLook};
@@ -479,12 +479,17 @@ impl<'a> One<'a> {
     fn of_the_library(self, catalog: &Catalog, lookups: &Lookups, live: Arc<Photo>) -> Result<Option<Unit>, FailKind> {
         let mapped = self.map(catalog, StartFrom::Library { live: &live, added_now: false });
         let (planned, kept_time) = onto_live(&live, &mapped, self.src);
-        let merged = updated(&planned, &live).map_err(|e| {
+        let mut merged = updated(&planned, &live).map_err(|e| {
             log::error!("import: image {}: {e}", self.src.source_id);
             FailKind::Internal
         })?;
+        // (a video that an earlier release stored as a still, for want of a probe that knew it: an update keeps the
+        // library's kind, so the repair is made here, as the import in one step makes it)
+        if mapped.photo.kind == MediaKind::Video {
+            merged.kind = MediaKind::Video;
+        }
         let (lines, counts) = self.report(&mapped, kept_time);
-        let unchanged = is_unchanged(&live, &merged);
+        let unchanged = merged.kind == live.kind && is_unchanged(&live, &merged);
         if unchanged && (!(self.named || !lines.is_empty()) || lookups.is_known(self.src.source_id, &self.identity, live.id)) {
             return Ok(None);
         }
@@ -522,6 +527,7 @@ fn kind_of(note: &MapNote) -> ExceptionKind {
         MapNote::HistoryTrimmed(_) => ExceptionKind::HistoryTrimmed,
         MapNote::SnapshotsUnreadable(_) => ExceptionKind::SnapshotsLeftOut,
         MapNote::LibraryCaptureTimeKept(_) => ExceptionKind::LibraryCaptureTimeKept,
+        MapNote::LabelNotImported(_) => ExceptionKind::LabelNotImported,
     }
 }
 
@@ -578,7 +584,7 @@ struct Lookups {
     import: ImportId,
     /// By identity: the photo in the newest row of an earlier import that names one, of any catalog. (A row without a photo,
     /// of an image that was left out then, says nothing about which photo it is.)
-    by_identity: HashMap<String, PhotoId>,
+    by_identity: HashMap<String, Vec<PhotoId>>,
     /// By the image's id: the newest row of an earlier import of this catalog, with or without a photo.
     earlier: HashMap<i64, RowAt>,
     /// By the image's id: this import's own rows.
@@ -603,14 +609,22 @@ struct Lookups {
     photos: usize,
 }
 
-/// The library's photo of each image that an import (other than `except`) has a row for, by the image's identity: the newest
-/// row that names a photo. Whether that photo still is the image is the caller's to check: it must have the image's path.
-pub(crate) fn photos_by_identity(cat: &Catalog, except: Option<ImportId>) -> HashMap<String, PhotoId> {
+/// The library's photos of each image that an import (other than `except`) has a row for, by the image's identity, the oldest
+/// row first. A copy of a catalog has the same identities for other files, so which of them is the image is the caller's to
+/// choose: the newest that has the image's path.
+pub(crate) fn photos_by_identity(cat: &Catalog, except: Option<ImportId>) -> HashMap<String, Vec<PhotoId>> {
     let mut imports: Vec<_> = cat.imports().iter().filter(|(id, _)| Some(**id) != except).map(|(_, rec)| rec).collect();
     // (oldest first: the newest row stays)
     imports.sort_by_key(|rec| rec.header.ordinal);
     let rows = imports.into_iter().flat_map(|rec| rec.chunks.values()).flat_map(|rows| rows.photos.iter());
-    rows.filter_map(|row| Some((row.identity.clone(), row.photo?))).collect()
+    let mut out: HashMap<String, Vec<PhotoId>> = HashMap::new();
+    for (identity, photo) in rows.filter_map(|row| Some((&row.identity, row.photo?))) {
+        let photos = out.entry(identity.clone()).or_default();
+        if photos.last() != Some(&photo) {
+            photos.push(photo);
+        }
+    }
+    out
 }
 
 impl Lookups {
@@ -706,11 +720,9 @@ impl Lookups {
     ) -> Option<&'c Arc<Photo>> {
         let path = key(&src.path);
         let there = |id: PhotoId| cat.photo(id).filter(|p| source_path(p).is_some_and(|q| key(q) == path));
-        let named = match self.by_identity.get(identity) {
-            Some(id) => Some(*id),
-            None => index.photos.get(identity).copied().map(PhotoId).filter(|id| !self.added.contains(id)),
-        };
-        if let Some(p) = named.and_then(there) {
+        let recorded = self.by_identity.get(identity).and_then(|ids| ids.iter().rev().copied().find_map(there));
+        let indexed = || index.photos.get(identity).copied().map(PhotoId).filter(|id| !self.added.contains(id)).and_then(there);
+        if let Some(p) = recorded.or_else(indexed) {
             return Some(p);
         }
         if !master {
@@ -763,6 +775,107 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use super::*;
+
+    #[test]
+    fn every_note_has_its_kind_in_the_file_of_exceptions() {
+        use crate::lightroom_albums::CollectionNote as C;
+        use ExceptionKind as K;
+        use MapNote as M;
+        let s = String::new;
+        for (note, kind) in [
+            (M::PacketSettings(s()), K::PacketUnreadable),
+            (M::PacketUnreadable(s()), K::PacketUnreadable),
+            (M::CaptureTime(s()), K::CaptureTimeInvalid),
+            (M::InheritedCaptureTime(s()), K::CaptureTimeInvalid),
+            (M::SettingsUnreadable(s()), K::SettingsUnreadable),
+            (M::HistoryUnreadable(1), K::HistoryStepsLeftOut),
+            (M::HistoryTrimmed(1), K::HistoryTrimmed),
+            (M::SnapshotsUnreadable(1), K::SnapshotsLeftOut),
+            (M::LibraryCaptureTimeKept(s()), K::LibraryCaptureTimeKept),
+            (M::LabelNotImported(s()), K::LabelNotImported),
+        ] {
+            assert_eq!(kind_of(&note), kind, "{note:?}");
+        }
+        let mut data = crate::lightroom_fixture::dir("note-kinds");
+        data.push("a.lrcat");
+        crate::lightroom_fixture::write(&data, &crate::lightroom_fixture::one_photo(&data, ""));
+        let mut data_read = crate::lightroom_catalog::read(&data).unwrap();
+        data_read.collections = vec![serde_json::from_value(serde_json::json!({"id_local": 1, "name": "c", "parent": 0})).unwrap()];
+        let all = crate::lightroom_albums::Collections::of(&data_read);
+        let c = all.get(1).unwrap();
+        for (note, kind) in [
+            (C::Duplicate { kept: s(), photos: false }, K::CollectionDuplicated),
+            (C::Moved { why: s(), into: None }, K::CollectionMoved),
+            (C::SetNotCreated, K::SetNotCreated),
+            (C::StaysStatic, K::SmartMadeStatic),
+            (C::MadeStatic(s()), K::SmartMadeStatic),
+            (C::RulesLost(Vec::new()), K::SmartRulesLost),
+            (C::LayoutNotImported(s()), K::LayoutNotImported),
+            (C::LayoutChanged(s()), K::LayoutChanged),
+            (C::LayoutNotAdded, K::LayoutNotAdded),
+            (C::TakesNoPhotos { album: s(), folder: false }, K::AlbumTakesNoPhotos),
+        ] {
+            assert_eq!(albums::line(c, &note).kind, kind);
+        }
+        if let Some(dir) = data.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A library with a photo at each of `paths` (ids from 1 on), the lookups of an import into it, and one image of a
+    /// catalog, at the first path.
+    fn lookups_of(tag: &str, paths: &[&str]) -> (Catalog, Lookups, CatalogPhoto) {
+        let mut cat = Catalog::default();
+        for path in paths {
+            let id = cat.alloc_photo_id();
+            let photo = Photo::new(id, lcc_catalog::Source::File { path: (*path).into() }, "x", "ARW", 3, 2, "2026-01-01T00:00:00");
+            cat.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        }
+        let root = crate::lightroom_fixture::dir(tag);
+        let count = AtomicUsize::new(0);
+        let lr = crate::lightroom_fixture::catalog(&root, "a", 1);
+        let (data, _) = crate::lightroom_catalog::read_stamped(&lr, &AtomicBool::new(false), &count, &count).unwrap();
+        let mut image = data.photos.into_iter().next().unwrap();
+        image.path = paths[0].into();
+        let _ = std::fs::remove_dir_all(root);
+        let lookups = Lookups::new(&cat, ImportId(1), "lr");
+        (cat, lookups, image)
+    }
+
+    #[test]
+    fn a_path_entry_that_no_longer_holds_is_looked_up_again() {
+        let (cat, mut lookups, image) = lookups_of("lookup-moved", &["/a/1.ARW", "/a/2.ARW"]);
+        lookups.catch_up(&cat);
+        lookups.by_path.insert(key("/a/1.ARW"), PhotoId(2));
+        let found = lookups.library_photo(&cat, &ImportIndex::default(), "nothing", &image, true).map(|p| p.id);
+        assert_eq!(found, Some(PhotoId(1)));
+    }
+
+    /// An entry of the one-step import's index can name an id that this import has since given to a photo it added.
+    #[test]
+    fn a_stale_index_entry_does_not_match_a_photo_this_import_added() {
+        let (cat, mut lookups, image) = lookups_of("lookup-stale", &["/a/1.ARW"]);
+        let index = ImportIndex { photos: [("image".to_string(), 1)].into(), ..Default::default() };
+        lookups.added.insert(PhotoId(1));
+        lookups.catch_up(&cat);
+        assert!(lookups.library_photo(&cat, &index, "image", &image, true).is_none());
+        lookups.added.clear();
+        assert_eq!(lookups.library_photo(&cat, &index, "image", &image, false).map(|p| p.id), Some(PhotoId(1)));
+    }
+
+    /// A row is written anew when the image's identity is another one now: the next import, which may have nothing else to
+    /// find a virtual copy by, looks for the new one.
+    #[test]
+    fn an_image_is_known_only_with_the_same_photo_and_identity() {
+        let (_, mut lookups, _) = lookups_of("lookup-known", &["/a/1.ARW"]);
+        let row = PhotoRow { identity: "a".into(), source_id: 7, photo: Some(PhotoId(1)), added: false, skipped: false, fp: None };
+        let rows = Arc::new(ChunkRows { photos: vec![row], ..Default::default() });
+        lookups.earlier.insert(7, RowAt { rows, at: 0 });
+        assert!(lookups.is_known(7, "a", PhotoId(1)));
+        for (image, identity, photo) in [(7, "b", 1), (7, "a", 2), (8, "a", 1)] {
+            assert!(!lookups.is_known(image, identity, PhotoId(photo)), "{image} {identity} {photo}");
+        }
+    }
 
     /// What there is one of for every photo goes to the thread that frees it: whatever stays is freed by the window's.
     #[test]

@@ -9,7 +9,7 @@ use lcc_catalog::{Op, PhotoId, Source};
 use serde_json::{Value, json};
 
 use super::test_support::leave_unfinished;
-use super::*;
+use super::{job, *};
 use crate::EngineError;
 use crate::import_question::{ImportQuestion, Question, StoppedHow, UnfinishedState};
 use crate::lightroom_fixture::{Field, Table, catalog, catalog_with, text};
@@ -930,6 +930,223 @@ fn an_import_in_one_step_waits_for_an_unfinished_one() {
     assert!(!l.root.join("lib/Interop/lightroom-index.json").exists(), "nothing of it was written");
 }
 
+/// An action may have been written by an agent: it may continue an unfinished import, not take it back or give it up.
+#[test]
+fn a_played_action_can_t_take_back_or_give_up_an_unfinished_import() {
+    let mut l = lib("action-refused");
+    let lr = catalog(&l.root, "a", 3);
+    let id = leave_unfinished(&mut l.s, &lr, false).unwrap().to_string();
+    let path = lr.to_string_lossy().into_owned();
+    for (command, params) in [
+        (START_OVER, json!({"import": id, "confirmDiscard": true})),
+        (FORGET, json!({"import": id})),
+        (IMPORT, json!({"path": path, "onInterrupted": "startOver", "confirmDiscard": true})),
+    ] {
+        let action = json!({"name": "End it", "steps": [{"command": command, "params": params}], "perPhoto": false});
+        l.s.execute("actions.save", &json!({"action": action})).unwrap();
+        let e = l.s.execute("actions.play", &json!({"name": "End it"})).unwrap_err();
+        assert!(e.to_string().contains("an action can't do"), "{command}: {e}");
+        assert_eq!(l.s.unfinished_imports().len(), 1, "{command}: it is still there");
+    }
+    let go_on = json!({"command": IMPORT, "params": {"path": path, "onInterrupted": "continue"}});
+    l.s.execute("actions.save", &json!({"action": {"name": "Go on", "steps": [go_on], "perPhoto": false}})).unwrap();
+    l.s.execute("actions.play", &json!({"name": "Go on"})).unwrap();
+    assert!(l.s.unfinished_imports().is_empty());
+}
+
+// ---- the job, as a window drives it
+
+/// The import of `lr` up to where the library would change.
+fn ready(s: &mut Session, lr: &Path, more: Value) -> (job::Order, job::Prepared) {
+    let request = Request::parse(&with(lr, more)).unwrap();
+    let Ok(job::Asked::Go(order)) = job::Order::of(s, request) else { panic!("asked") };
+    let prepared = order.preparation(s).run(&AtomicBool::new(false), &AtomicUsize::new(0), &AtomicUsize::new(0)).unwrap();
+    (order, prepared)
+}
+
+fn done(s: &mut Session, job: &mut job::Job, mut each: impl FnMut(&Session, &job::Job)) -> Result<Value> {
+    for _ in 0..10_000 {
+        match job.step(s, crate::import_turn::TurnHost::Frame) {
+            job::JobStep::Done(result) => return result,
+            job::JobStep::Waits(_) => panic!("nothing to wait for"),
+            job::JobStep::Working => each(s, job),
+        }
+    }
+    panic!("it does not end")
+}
+
+/// The catalog is written between the first look at it and the read: what was said before the look is not a yes to that.
+#[test]
+fn a_catalog_that_changes_before_it_is_read_is_asked_about_when_the_run_begins() {
+    let mut l = lib("changed-late");
+    let lr = catalog(&l.root, "a", 3);
+    let id = leave_unfinished(&mut l.s, &lr, false).unwrap();
+    let request = Request::parse(&with(&lr, json!({"onInterrupted": "continue"}))).unwrap();
+    let Ok(job::Asked::Go(order)) = job::Order::of(&mut l.s, request) else { panic!("asked") };
+    touch(&lr);
+    let prepared = order.preparation(&l.s).run(&AtomicBool::new(false), &AtomicUsize::new(0), &AtomicUsize::new(0)).unwrap();
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let Err(e) = order.begin(&mut l.s, prepared, cancel) else { panic!("it began") };
+    assert_eq!(question(Err(e)), ImportQuestion::SourceChanged { import: id, source: lr.to_string_lossy().into() });
+}
+
+#[test]
+fn a_cancelled_job_stops_between_two_turns() {
+    let mut l = lib("job-cancel");
+    let lr = catalog(&l.root, "a", 6);
+    let (order, prepared) = ready(&mut l.s, &lr, json!({}));
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let mut job = order.begin(&mut l.s, prepared, cancel.clone()).unwrap();
+    let stop = cancel.clone();
+    let r = done(&mut l.s, &mut job, |s, _| {
+        if s.catalog.photos().count() > 0 {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    let (how, ..) = stopped(r);
+    assert_eq!((how, l.s.unfinished_imports().len()), (StoppedHow::Cancelled, 1));
+}
+
+/// Starting over: the new import begins only once the old one is taken back whole.
+#[test]
+fn a_take_back_that_stops_does_not_let_the_new_import_begin() {
+    let mut l = lib("over-cancel");
+    let lr = catalog(&l.root, "a", 3);
+    let id = leave_unfinished(&mut l.s, &lr, false).unwrap();
+    let (order, prepared) = ready(&mut l.s, &lr, json!({"onInterrupted": "startOver", "confirmDiscard": true}));
+    let mut job = order.begin(&mut l.s, prepared, std::sync::Arc::new(AtomicBool::new(true))).unwrap();
+    let (how, _, message) = stopped(done(&mut l.s, &mut job, |_, _| {}));
+    assert!(message.contains("The new import did not begin"), "{message}");
+    let left = l.s.unfinished_imports();
+    assert_eq!((how, left.len(), left[0].import), (StoppedHow::Cancelled, 1, id));
+}
+
+/// Whatever goes wrong at any point of starting over (a full drive, a panic), the library opens again and the catalog can
+/// still be imported whole.
+#[test]
+fn starting_over_survives_a_fault_at_every_point() {
+    let start = json!({"onInterrupted": "startOver", "confirmDiscard": true});
+    let points = {
+        let mut l = lib("points");
+        let lr = catalog(&l.root, "a", 3);
+        leave_unfinished(&mut l.s, &lr, false).unwrap();
+        fault::start_listing();
+        import(&mut l.s, &lr, start.clone()).unwrap();
+        fault::take_passed().into_iter().collect::<std::collections::BTreeSet<_>>()
+    };
+    assert!(!points.is_empty());
+    for point in points {
+        for action in [Action::Full, Action::Panic] {
+            let mut l = lib("fault");
+            let lr = catalog(&l.root, "a", 3);
+            leave_unfinished(&mut l.s, &lr, false).unwrap();
+            fault::arm_point(point, 0, action);
+            let _ = import(&mut l.s, &lr, start.clone());
+            fault::disarm_points();
+            let Lib { root, s } = l;
+            drop(s);
+            let mut s = open(&root);
+            let again = if s.unfinished_imports().is_empty() { json!({}) } else { start.clone() };
+            import(&mut s, &lr, again).unwrap_or_else(|e| panic!("{point} {action:?}: {e}"));
+            assert!(s.unfinished_imports().is_empty(), "{point} {action:?}");
+            assert_eq!(paths(&s), ["1.ARW", "2.ARW", "3.ARW"], "{point} {action:?}");
+        }
+    }
+}
+
+const KILLED_CHILD: &str = "lightroom_import::tests::child_that_ends_while_starting_over";
+
+/// The process ends between taking the old import back and beginning the new one (each of the two has kill tests of its
+/// own): the library opens again, and the catalog can still be imported whole.
+#[test]
+fn starting_over_survives_the_process_ending_between_the_two() {
+    let listed = |run: &dyn Fn(&mut Session, &Path, ImportId)| {
+        let mut l = lib("kill-points");
+        let lr = catalog(&l.root, "a", 3);
+        let id = leave_unfinished(&mut l.s, &lr, false).unwrap();
+        fault::start_listing();
+        run(&mut l.s, &lr, id);
+        fault::take_passed()
+    };
+    let start = json!({"onInterrupted": "startOver", "confirmDiscard": true});
+    let both = listed(&|s, lr, _| drop(import(s, lr, start.clone()).unwrap()));
+    let back = listed(&|s, _, id| drop(s.execute(START_OVER, &json!({"import": id.to_string(), "confirmDiscard": true})).unwrap()));
+    let end = back.len();
+    assert!(end >= 2 && both.len() > end + 1 && both[..end] == back[..], "{back:?}\n{both:?}");
+    // the last two passes of the take-back, and the first two after it
+    for at in end - 2..end + 2 {
+        let point = both[at];
+        let nth = both[..at].iter().filter(|p| **p == point).count().to_string();
+        let mut l = lib("kill");
+        let lr = catalog(&l.root, "a", 3);
+        leave_unfinished(&mut l.s, &lr, false).unwrap();
+        let Lib { root, s } = l;
+        drop(s);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", KILLED_CHILD, "--ignored", "--test-threads=1"])
+            .env("LRIMPORT_KILL_DIR", &*root)
+            .env("LRIMPORT_KILL_POINT", point)
+            .env("LRIMPORT_KILL_NTH", &nth)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        // (101 is a failed test: the child got past the point)
+        assert!(!status.success() && status.code() != Some(101), "{point} {nth}: {status}");
+        let mut s = open(&root);
+        let again = if s.unfinished_imports().is_empty() { json!({}) } else { start.clone() };
+        import(&mut s, &lr, again).unwrap_or_else(|e| panic!("{point} {nth}: {e}"));
+        assert!(s.unfinished_imports().is_empty(), "{point} {nth}");
+        assert_eq!(paths(&s), ["1.ARW", "2.ARW", "3.ARW"], "{point} {nth}");
+    }
+}
+
+#[test]
+#[ignore = "the child of starting_over_survives_the_process_ending_between_the_two"]
+fn child_that_ends_while_starting_over() {
+    let var = |name| std::env::var(name).ok();
+    let (Some(root), Some(point), Some(nth)) = (var("LRIMPORT_KILL_DIR"), var("LRIMPORT_KILL_POINT"), var("LRIMPORT_KILL_NTH")) else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let mut s = open(&root);
+    fault::arm_point(Box::leak(point.into_boxed_str()), nth.parse().unwrap(), Action::Abort);
+    let out = import(&mut s, &root.join("a.lrcat"), json!({"onInterrupted": "startOver", "confirmDiscard": true}));
+    panic!("the process was to end at the point, and the import returned {out:?}");
+}
+
+/// Taking an import back changes photos, and with automatic writing on that must not reach the sidecars: they lie beside
+/// the originals, where Lightroom reads them.
+#[test]
+fn starting_over_writes_no_sidecar_with_automatic_writing_on() {
+    let mut l = lib("over-sidecars");
+    let lr = catalog(&l.root, "a", 3);
+    import(&mut l.s, &lr, json!({})).unwrap();
+    // (until its original has been read, automatic writing leaves a photo's sidecar alone anyway)
+    l.s.media.file_probe = Some(std::sync::Arc::new(|path: &str| {
+        Ok(crate::media::ProbeInfo { format: "ARW".into(), width: 20, height: 10, content_hash: Some(path.into()), ..Default::default() })
+    }));
+    l.s.execute("library.readOriginals", &json!({})).unwrap();
+    let id = l.s.catalog.photos().find(|p| name(p) == "1.ARW").unwrap().id;
+    l.s.commit("Rate", Op::SetRating { id, rating: 1 }).unwrap();
+    let again = leave_unfinished(&mut l.s, &lr, true).unwrap();
+    let sidecars = || {
+        let dir = l.root.join("originals-a/Photos");
+        std::fs::read_dir(dir).unwrap().filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "xmp")).count()
+    };
+    let before = sidecars();
+    l.s.xmp.auto_write = true;
+    assert_eq!(l.s.catalog.photo(id).unwrap().rating, 3, "the unfinished import changed it");
+    l.s.execute(START_OVER, &json!({"import": again.to_string(), "confirmDiscard": true})).unwrap();
+    assert_eq!(l.s.catalog.photo(id).unwrap().rating, 1, "and taking it back did again");
+    l.s.flush_sidecar_writes();
+    assert_eq!(sidecars(), before);
+    // (and a change of the user's own does write one: the sidecars here are not out of its reach)
+    l.s.execute("photo.rate", &json!({"ids": [id.0], "rating": 2})).unwrap();
+    l.s.flush_sidecar_writes();
+    assert_eq!(sidecars(), before + 1);
+}
+
 // ---- which library photo an image is, for the publish import
 
 #[test]
@@ -938,11 +1155,36 @@ fn the_recorded_photo_of_an_image_is_the_newest_row_s() {
     let lr = catalog(&l.root, "a", 2);
     import(&mut l.s, &lr, json!({})).unwrap();
     let by = crate::lightroom_stream::photos_by_identity(&l.s.catalog, None);
-    let mut ids: Vec<PhotoId> = by.values().copied().collect();
+    let mut ids: Vec<PhotoId> = by.values().flatten().copied().collect();
     ids.sort();
     assert_eq!(ids, l.s.catalog.photos().map(|p| p.id).collect::<Vec<_>>());
     let only = *l.s.catalog.imports().keys().next().unwrap();
     assert!(crate::lightroom_stream::photos_by_identity(&l.s.catalog, Some(only)).is_empty());
+}
+
+/// A copy of a catalog, with its files elsewhere, has the same identities: importing the first again still finds its own
+/// photos, virtual copies too, which no path fallback would.
+#[test]
+fn a_copy_of_a_catalog_does_not_hide_the_virtual_copies_of_the_first() {
+    let mut l = lib("two-of-a");
+    let with_copy = |tables: &mut Vec<Table>| {
+        let mut copy = tables[3].rows[0].clone();
+        copy[0] = Field::Integer(9);
+        copy[1] = text("a-copy-9");
+        copy[5] = Field::Integer(1);
+        tables[3].rows.push(copy);
+    };
+    let first = catalog_with(&l.root, "a", 2, with_copy);
+    let second = catalog_with(&l.root.join("moved"), "a", 2, with_copy);
+    import(&mut l.s, &first, json!({})).unwrap();
+    import(&mut l.s, &second, json!({})).unwrap();
+    assert_eq!(l.s.catalog.photos().count(), 6);
+    assert_eq!(import(&mut l.s, &first, json!({})).unwrap()["added"], json!(0));
+    assert_eq!(l.s.catalog.photos().count(), 6);
+    let data = crate::lightroom_catalog::read(&first).unwrap();
+    let map = crate::lightroom_publish::photo_map(&l.s, &data).unwrap();
+    let copy = map.get(&9).and_then(|id| l.s.catalog.photo(*id)).expect("the copy is found");
+    assert_eq!(copy.copy_of, map.get(&1).copied());
 }
 
 /// (a copy has its master's path, so nothing but the import's record says which photo it is)

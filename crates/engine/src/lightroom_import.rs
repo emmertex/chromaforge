@@ -9,7 +9,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod job;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) mod report;
+pub mod report;
 #[cfg(not(target_arch = "wasm32"))]
 mod run;
 #[cfg(test)]
@@ -30,6 +30,17 @@ pub(crate) use run::refuse_while_unfinished;
 pub const IMPORT: &str = "library.importLightroom";
 pub const START_OVER: &str = "library.startOverImport";
 pub const FORGET: &str = "library.forgetImport";
+
+/// Whether running `command` with `params` ends an unfinished import for good: it removes the photos the import added, with
+/// whatever was done to them since, or gives up that they can still be taken out. Only a person decides that, so MCP and
+/// action playback refuse it.
+pub fn decides_an_unfinished_import(command: &str, params: &Value) -> bool {
+    match command {
+        START_OVER | FORGET => true,
+        IMPORT => params.get("onInterrupted").and_then(Value::as_str) == Some("startOver"),
+        _ => false,
+    }
+}
 
 /// What to do when an import of the same catalog is not finished.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

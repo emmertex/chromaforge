@@ -19,6 +19,7 @@ use lcc_engine::lightroom_job::LightroomProgress;
 use serde_json::{Value, json};
 
 use crate::i18n::tr;
+use crate::json_ext::JsonExt as _;
 use crate::lightroom_import::{Kind, LightroomTask, busy, say_where};
 use crate::torn_notice::{StoppedTask, task_stopped};
 use crate::{CommandError, LccApp};
@@ -354,7 +355,7 @@ fn advance(app: &mut LccApp, task: &LightroomTask, streamed: &mut Streamed) -> N
             return ends(stopped());
         }
         if streamed.generation != app.session.library_generation() {
-            return ends(EngineError::Other("Lightroom import belongs to a different open catalog".into()));
+            return ends(EngineError::Other(tr("Lightroom import belongs to a different open catalog").into()));
         }
     }
     // (also while it counts, and before the counts would open it again)
@@ -400,7 +401,7 @@ fn advance(app: &mut LccApp, task: &LightroomTask, streamed: &mut Streamed) -> N
                 Ok(None) => ends(stopped()),
                 Err(e) => ends(e),
             },
-            _ => ends(EngineError::Other("Lightroom worker stopped unexpectedly".into())),
+            _ => ends(EngineError::Other(tr("Lightroom worker stopped unexpectedly").into())),
         },
         Work::Running(mut job) => {
             let began = Instant::now();
@@ -464,13 +465,20 @@ fn ended(app: &mut LccApp, ctx: &egui::Context, mut task: LightroomTask, result:
     let taking_back = phase == Some(JobPhase::TakingBack);
     match e {
         EngineError::Cancelled(_) => app.toast(ctx, tr("Lightroom import cancelled")),
-        EngineError::ImportStopped { how: StoppedHow::Cancelled, .. } => app.toast(ctx, crate::lightroom_ask::cancelled_message(taking_back)),
+        EngineError::ImportStopped { how: StoppedHow::Cancelled, report, .. } => {
+            // (cancelled before the first part was recorded: nothing came in, and there is nothing to continue)
+            let nothing_in = !taking_back && report.field("recorded").as_bool() == Some(false);
+            let message = if nothing_in { tr("Lightroom import cancelled") } else { crate::lightroom_ask::cancelled_message(taking_back) };
+            app.toast(ctx, message);
+        }
         // (the notice of the reopen says that it was stopped, and the unfinished import is asked about after that)
         EngineError::ImportStopped { how: StoppedHow::Interrupted, .. } if app.session.tear_waits() => {
             task_stopped(app, StoppedTask::LightroomImport)
         }
         // (the library was closed or opened again without one)
         EngineError::ImportStopped { how: StoppedHow::Interrupted, msg, .. } => app.toast_error(ctx, msg),
+        // (whoever waits for it has the error, and goes on by a call: no dialog waits for them)
+        EngineError::ImportStopped { .. } if streamed.waited => {}
         EngineError::ImportStopped { report, .. } => {
             app.lightroom_result = Some(crate::lightroom_ask::stopped_dialog(&report, taking_back, streamed.command, streamed.params));
             crate::lightroom_import::show_result(app);

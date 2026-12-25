@@ -17,7 +17,7 @@ use crate::lightroom_catalog::{CatalogImport, Row, id_of, image_of, number, text
 use crate::lightroom_print::SavedPrint;
 
 /// How deep a collection can be nested (`lightroom_catalog::validate` refuses a deeper catalog).
-const MAX_NESTING: usize = 64;
+pub(crate) const MAX_NESTING: usize = 64;
 
 /// What a collection is, by its `creationId`: the one place that says so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +255,17 @@ impl Collection {
     }
 }
 
+/// What to say of collection `c` when `album`, the library's album of it, can't be given its photos (it is a folder or a smart
+/// album by now) and `new`, those it doesn't have, is not empty. A set that is a folder and a smart collection that is a smart
+/// album are as they should be.
+pub(crate) fn takes_no_photos(c: &Collection, album: &Album, new: &[PhotoId]) -> Option<CollectionNote> {
+    if !(album.folder || album.is_smart()) || new.is_empty() {
+        return None;
+    }
+    let as_it_is_there = if album.folder { c.kind == CollectionKind::Set } else { c.kind == CollectionKind::Smart };
+    (!as_it_is_there).then(|| CollectionNote::TakesNoPhotos { album: album.name.clone(), folder: album.folder })
+}
+
 /// Whether albums `from` test album `to`, directly or through the smart albums they test: those of the library, and `queued`,
 /// the smart albums this import adds (each with the albums it tests). Loops already there end the search.
 /// (`Catalog::apply_new` refuses an album that would include itself. The rules test ordinary collections only, so only a library
@@ -337,7 +348,7 @@ impl CollectionNote {
             Self::StaysStatic => {
                 format!("{name}: an earlier import created a static album; it stays static (delete it and reimport to get a smart album)")
             }
-            Self::MadeStatic(why) => format!("{name}: {why}; imported current membership (rules kept in archive)"),
+            Self::MadeStatic(why) => format!("{name}: {why}; imported current membership (the rules are only in the Lightroom catalog)"),
             Self::RulesLost(lost) => {
                 let lost = lost.iter().map(|n| format!("“{n}”")).collect::<Vec<_>>().join(", ");
                 format!(
@@ -345,7 +356,9 @@ impl CollectionNote {
                 )
             }
             Self::LayoutNotImported(why) => {
-                format!("{name}: its print layout isn't imported: {why}; imported as a plain collection (layout kept in archive)")
+                format!(
+                    "{name}: its print layout isn't imported: {why}; imported as a plain collection (the layout is only in the Lightroom catalog)"
+                )
             }
             Self::LayoutChanged(what) => format!("{name}: saved print: {what}"),
             Self::LayoutNotAdded => format!(

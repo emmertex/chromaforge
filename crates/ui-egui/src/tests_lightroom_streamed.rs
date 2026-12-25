@@ -673,3 +673,114 @@ fn the_message_of_a_taking_back_counts_every_run_of_it() {
     let text = crate::lightroom_ask::taken_back_message(&report);
     assert!(text.contains("9 photos removed, 1 put back") && text.contains("4 changed since then"), "{text}");
 }
+
+/// File ▸ Import Lightroom Catalog on the catalog of an unfinished import asks about that import: it does not offer a new
+/// library beside it.
+#[test]
+fn the_menu_asks_about_the_unfinished_import_of_the_catalog_first() {
+    let mut l = lib("menu");
+    let lr = half(&mut l, "a", 6);
+    l.h.app.ui.dialog = None;
+    l.h.app.run("file.importLightroom", json!({"path": lr.to_string_lossy()})).unwrap();
+    assert!(matches!(question(&mut l.h), ImportQuestion::Unfinished { .. }));
+}
+
+/// The command that met the unfinished import said `updateExisting`: continuing goes on as the import began.
+#[test]
+fn continue_from_the_question_leaves_update_existing_as_it_began() {
+    let mut l = lib("continue-update");
+    let lr = fixture::catalog(&l.root, "a", 4);
+    leave_unfinished(&mut l.h.app.session, &lr, false).unwrap();
+    l.h.app.ui.dialog = None;
+    import(&mut l.h, &lr, json!({"updateExisting": true}));
+    question(&mut l.h);
+    click(&mut l.h, "button:dialogOk");
+    ends(&mut l.h);
+    assert_eq!((photos(&l.h), unfinished(&l.h)), (4, 0), "{:?}", l.h.app.lightroom_last);
+}
+
+#[test]
+fn a_command_that_waits_leaves_no_dialog_when_the_import_stops() {
+    let mut l = lib("wait-stop");
+    let own = lcc_catalog::Source::File { path: "/mine/own.jpg".into() };
+    let id = l.h.app.session.catalog.alloc_photo_id();
+    let mine = lcc_catalog::Photo::new(id, own, "own.jpg", "JPG", 30, 20, "2026-01-01T00:00:00");
+    l.h.app.session.commit("Add", Op::AddPhoto { photo: Box::new(mine) }).unwrap();
+    let lr = fixture::catalog(&l.root, "a", 6);
+    refuse_image(Some(3));
+    let r = l.h.request("command", json!({"id": IMPORT, "params": of(&lr, json!({"wait": true}))}), T);
+    refuse_image(None);
+    assert_eq!((&r["ok"], &r["errorKind"]), (&json!(false), &json!("importStopped")), "{r}");
+    for _ in 0..5 {
+        l.h.step();
+    }
+    assert!(l.h.app.lightroom.is_none() && l.h.app.ui.dialog.is_none(), "{:?}", l.h.app.ui.dialog);
+}
+
+/// What was read for one library never lands in another: the library is opened again while the import waits for its yes,
+/// and the yes comes before the next frame.
+#[test]
+fn a_yes_after_the_library_changed_does_not_land_what_was_read() {
+    let mut l = lib("other-library");
+    let lr = fixture::catalog(&l.root, "a", 3);
+    import(&mut l.h, &lr, json!({"updateExisting": true}));
+    question(&mut l.h);
+    l.h.app.session.close_library().unwrap();
+    l.h.app.session.open_library(l.root.join("second"), false).unwrap();
+    import(&mut l.h, &lr, json!({"updateExisting": true, "confirmImport": true}));
+    let status = l.h.app.run(IMPORT, json!({"status": true})).unwrap();
+    assert_eq!(status["phase"], "reading", "read again for this library: {status}");
+    assert_eq!(photos(&l.h), 0);
+}
+
+/// A catalog imported into `l`, its first original a real picture, and the originals not read yet.
+fn unread(l: &mut Lib) -> PhotoId {
+    let lr = fixture::catalog(&l.root, "a", 3);
+    let original = l.root.join("originals-a/Photos/1.ARW");
+    std::fs::remove_file(&original).unwrap();
+    let img = lcc_raster::Rgba8 { width: 8, height: 8, data: vec![[90, 20, 150, 255]; 64] };
+    std::fs::write(&original, lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).unwrap()).unwrap();
+    l.h.app.session.execute(IMPORT, &of(&lr, json!({}))).unwrap();
+    l.h.app.session.catalog.photos().find(|p| p.file_name == "1.ARW").unwrap().id
+}
+
+/// Until a batch of originals is being read (the record of those that are away is looked at first, on its own thread).
+#[track_caller]
+fn starts_reading(h: &mut Headless) {
+    crate::read_originals::wake(&mut h.app);
+    let began = std::time::Instant::now();
+    while h.app.tasks.is_empty() {
+        assert!(began.elapsed() < T, "no batch is being read");
+        crate::read_originals::tick(&mut h.app);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn hash(h: &Headless, id: PhotoId) -> Option<String> {
+    h.app.session.catalog.photo(id).unwrap().content_hash.clone()
+}
+
+/// A batch of originals that is being read when an import begins is not applied: the photo would count as changed since
+/// the import.
+#[test]
+fn originals_read_while_an_import_began_are_not_applied() {
+    let mut l = lib("batch-import");
+    let id = unread(&mut l);
+    starts_reading(&mut l.h);
+    let other = fixture::catalog(&l.root, "b", 2);
+    leave_unfinished(&mut l.h.app.session, &other, false).unwrap();
+    assert!(crate::tasks::wait(&mut l.h.app, &egui::Context::default(), T));
+    assert_eq!(hash(&l.h, id), None);
+    assert!(!l.h.app.ui.originals.tried(id), "it is read once the import is over");
+}
+
+#[test]
+fn originals_read_for_a_library_that_was_opened_again_are_dropped() {
+    let mut l = lib("batch-library");
+    let id = unread(&mut l);
+    starts_reading(&mut l.h);
+    l.h.app.session.close_library().unwrap();
+    l.h.app.session.open_library(l.root.join("lib"), false).unwrap();
+    assert!(crate::tasks::wait(&mut l.h.app, &egui::Context::default(), T));
+    assert_eq!(hash(&l.h, id), None, "the same id and path, and still not this reading's to fill");
+}

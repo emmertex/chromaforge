@@ -525,17 +525,21 @@ fn read_originals(s: &mut Session, p: &Value) -> Result<Value> {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // the next batches' files are read while one is applied (and across their volumes)
     let mut reader = OriginalsReader::new(fp);
-    while checked < limit {
-        let (batch, next) = next_batch(&s.catalog, &tried, BATCH, limit.saturating_sub(checked));
+    // (files that aren't there don't count towards `limit`: enough of them would else keep every call from the rest)
+    let mut towards_limit = 0usize;
+    while towards_limit < limit {
+        let (batch, next) = next_batch(&s.catalog, &tried, BATCH, limit.saturating_sub(towards_limit));
         if batch.is_empty() {
             break;
         }
-        checked = checked.saturating_add(batch.len());
+        let listed = batch.len();
+        checked = checked.saturating_add(listed);
         tried.extend(batch.iter().map(|u| u.id));
         let plan = sidecar_plan(s, &batch);
         let mut results = reader.read(batch, &next, &cancel, &|_| {});
         let sidecars = read_sidecars(&mut results, &plan, &cancel);
         let gone = away(&results);
+        towards_limit = towards_limit.saturating_add(listed.saturating_sub(gone.len()));
         remember_away(s, &gone);
         let r = apply(s, results, sidecars)?;
         disagree = disagree.saturating_add(r.sidecars_disagree);
@@ -559,7 +563,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Read Originals Not Yet Read",
         [],
         None,
-        "{limit?: int}: read the originals of photos added without reading their file (a Lightroom catalog import adds its photos from the catalog first; the app then reads their originals in the background), at most `limit` of them (default 1024; call again while `remaining` > 0), and fill in what needs the file as Reload from Disk would: content hash, SHA-1, file size, dimensions, empty camera fields, embedded lens corrections, as-shot white balance; not an undo step and never writes an XMP sidecar, ratings, keywords, develop settings and history are kept; files that can't be read (an offline drive) are left for next time; refused while an import of the library is running or not finished; a photo with an XMP sidecar and no XMP stamp yet has the sidecar compared with the catalog's values as an import that reads at once does: in step where they agree, a metadata conflict (counted in `sidecarsDisagree`) where it says something else; a read file whose content matches another library photo is kept and reported in `duplicates` → {checked, updated: [ids], unreadable, sidecarsDisagree, duplicates: [{id, sameAs}], remaining}",
+        "{limit?: int}: read the originals of photos added without reading their file (a Lightroom catalog import adds its photos from the catalog first; the app then reads their originals in the background), at most `limit` of them (default 1024, not counting files that aren't there; call again while `remaining` > 0 and `updated` isn't empty), and fill in what needs the file as Reload from Disk would: content hash, SHA-1, file size, dimensions, empty camera fields, embedded lens corrections, as-shot white balance; not an undo step and never writes an XMP sidecar, ratings, keywords, develop settings and history are kept; files that can't be read (an offline drive) are left for next time; refused while an import of the library is running or not finished; a photo with an XMP sidecar and no XMP stamp yet has the sidecar compared with the catalog's values as an import that reads at once does: in step where they agree, a metadata conflict (counted in `sidecarsDisagree`) where it says something else; a read file whose content matches another library photo is kept and reported in `duplicates` → {checked, updated: [ids], unreadable, sidecarsDisagree, duplicates: [{id, sameAs}], remaining}",
         always,
         read_originals
     )]
@@ -652,6 +656,27 @@ mod tests {
         let r = s.execute("library.readOriginals", &json!({})).unwrap();
         assert_eq!(r["checked"], DEFAULT_LIMIT, "{}", r["checked"]);
         assert_eq!(r["remaining"], 3);
+    }
+
+    /// A script loops on `limit`: files that aren't there must not use it up, or the ones after them are never read.
+    #[test]
+    fn files_that_are_not_there_do_not_count_towards_the_limit() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let photos = vec![
+            unread_photo(1, "/offline/a.NEF"),
+            unread_photo(2, "/offline/b.NEF"),
+            unread_photo(3, "/x/c.NEF"),
+            unread_photo(4, "/x/d.NEF"),
+            unread_photo(5, "/x/e.NEF"),
+        ];
+        let mut s = session_with(photos, probe_hashing(calls));
+        let r = s.execute("library.readOriginals", &json!({"limit": 2})).unwrap();
+        assert_eq!((&r["updated"], &r["checked"], &r["remaining"]), (&json!([3, 4]), &json!(4), &json!(3)), "{r}");
+        let r = s.execute("library.readOriginals", &json!({"limit": 2})).unwrap();
+        assert_eq!(r["updated"], json!([5]), "{r}");
+        let r = s.execute("library.readOriginals", &json!({"limit": 2})).unwrap();
+        assert_eq!((&r["updated"], &r["remaining"]), (&json!([]), &json!(2)), "the loop ends here: {r}");
+        assert_eq!(s.execute("library.readOriginals", &json!({"limit": 0})).unwrap()["checked"], 0);
     }
 
     #[test]

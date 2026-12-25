@@ -14,7 +14,7 @@ use std::time::SystemTime;
 #[cfg(test)]
 static AFTER_DATABASE_INIT_HOOK: std::sync::Mutex<Vec<(PathBuf, fn(&Path))>> = std::sync::Mutex::new(Vec::new());
 
-use crate::lightroom_albums::{Collection, CollectionKind, CollectionNote, Collections, NewSmartAlbums, ToStack, to_stack};
+use crate::lightroom_albums::{Collection, CollectionKind, CollectionNote, Collections, MAX_NESTING, NewSmartAlbums, ToStack, to_stack};
 use crate::lightroom_map::{CaptureOneTally, MapContext, StartFrom, keep_unsettable_capture_time, map_photo, settable_capture_time, start_photo};
 #[cfg(test)]
 use crate::lightroom_sqlite::wal_checksum;
@@ -1088,7 +1088,7 @@ fn validate(data: &CatalogImport) -> Result<(), String> {
         let mut seen = HashSet::new();
         let mut at = *id;
         while let Some(r) = collections.get(&at) {
-            if seen.len() >= 64 || !seen.insert(at) {
+            if seen.len() >= MAX_NESTING || !seen.insert(at) {
                 return Err("cyclic or overly deep collection hierarchy".into());
             }
             at = number(r, "parent");
@@ -2634,6 +2634,10 @@ pub(crate) fn apply_prepared(s: &mut crate::Session, mut data: CatalogImport, co
         // Reimport branches on the existing album's kind: its name/hierarchy and (for a smart album)
         // its possibly user-edited rules are kept; a regular album only gains new members.
         let existing = s.catalog.album(id).map(|a| (a.folder, a.is_smart(), a.photos.clone()));
+        if let Some(there) = s.catalog.album(id) {
+            let new: Vec<PhotoId> = members.iter().copied().filter(|p| !there.photos.contains(p)).collect();
+            warnings.extend(crate::lightroom_albums::takes_no_photos(collection, there, &new).map(|n| note(collection, &n)));
+        }
         // an earlier import's plain album of a saved print gains its layout; one that has a layout keeps it
         let is_print = collection.kind == CollectionKind::SavedPrint;
         let gains_layout = is_print && s.catalog.album(id).is_some_and(|a| !a.folder && !a.is_smart() && a.creation.is_none());
@@ -6112,6 +6116,28 @@ pub(crate) mod tests {
             [SkippedImage { image: 1, reason: SkipReason::MissingFile }, SkippedImage { image: 2, reason: SkipReason::MasterSkipped }]
         );
         validate(&catalog).unwrap();
+    }
+
+    /// Sets inside one another: as many as the limit are read, each after the one it is in; one more is refused.
+    #[test]
+    fn collections_nest_to_the_limit_and_no_deeper() {
+        for n in [MAX_NESTING - 1, MAX_NESTING, MAX_NESTING + 1] {
+            let mut data = sample();
+            let set = |i: usize| row(json!({"id_local": i, "name": "s", "creationId": "com.adobe.ag.library.group", "parent": i - 1}));
+            // (the deepest first: the order has to come from the parents)
+            data.collections = (1..=n).rev().map(set).collect();
+            data.members.clear();
+            assert_eq!(validate(&data).is_ok(), n <= MAX_NESTING, "{n}");
+            if n <= MAX_NESTING {
+                let all = Collections::of(&data);
+                let order: Vec<i64> = all.parents_first().iter().map(|c| c.id).collect();
+                assert_eq!(order, (1..=n as i64).collect::<Vec<_>>(), "{n}");
+                let deepest = all.get(n as i64).unwrap();
+                // (none of those above is a folder: it goes to the top)
+                assert_eq!(all.parent(deepest, &|_| false), (None, true), "{n}");
+                assert_eq!(all.parent(deepest, &|_| true), (Some(n as i64 - 1), false), "{n}");
+            }
+        }
     }
 
     #[test]

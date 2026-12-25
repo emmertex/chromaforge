@@ -22,7 +22,9 @@ use lcc_catalog::{Album, AlbumId, Catalog, Creation, Op, PhotoId, Stack};
 
 use super::{Image, LightroomStream, Lookups, SOURCE};
 use crate::import_run::{Ask, Planned, Planner, Record, Supply, Unit};
-use crate::lightroom_albums::{Collection, CollectionKind, CollectionNote, Collections, Duplicate, NewSmartAlbums, ToStack, to_stack, too_few_line};
+use crate::lightroom_albums::{
+    Collection, CollectionKind, CollectionNote, Collections, Duplicate, NewSmartAlbums, ToStack, takes_no_photos, to_stack, too_few_line,
+};
 use crate::lightroom_catalog::{ImportIndex, collection_key};
 
 /// An ask ends once its albums hold this many photos together, those of the source included (an album with more is one by
@@ -79,7 +81,7 @@ impl Standing {
     }
 }
 
-fn line(c: &Collection, note: &CollectionNote) -> ExceptionLine {
+pub(super) fn line(c: &Collection, note: &CollectionNote) -> ExceptionLine {
     let kind = match note {
         CollectionNote::Duplicate { .. } => ExceptionKind::CollectionDuplicated,
         CollectionNote::Moved { .. } => ExceptionKind::CollectionMoved,
@@ -281,10 +283,7 @@ fn members(ask: &Ask<'_>, photos: &Photos<'_>, book: &Collections, standing: &St
             let have: HashSet<PhotoId> = album.photos.iter().copied().collect();
             let new = photos.of_collection(c, &have);
             if album.folder || album.is_smart() {
-                let as_it_is_there = if album.folder { c.kind == CollectionKind::Set } else { c.kind == CollectionKind::Smart };
-                if !as_it_is_there && !new.is_empty() {
-                    notes.push(line(c, &CollectionNote::TakesNoPhotos { album: album.name.clone(), folder: album.folder }));
-                }
+                notes.extend(takes_no_photos(c, album, &new).map(|n| line(c, &n)));
             } else {
                 if !mine {
                     // (what an earlier import has said of an album is not said again)

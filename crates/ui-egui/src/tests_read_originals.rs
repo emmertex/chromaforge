@@ -164,6 +164,8 @@ fn the_background_task_compares_sidecars_and_writes_none() {
     assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(10)));
     app.session.flush_sidecar_writes();
     assert_eq!(app.session.catalog.photo(ids[0]).unwrap().meta.camera, "Fixture Camera", "the read filled in the camera");
+    let said = app.ui.toast().map(|t| t.text.to_string()).unwrap_or_default();
+    assert!(said.contains("metadata conflicts") && said.contains(": 1."), "the disagreement is said: {said}");
     assert_eq!(app.session.xmp_status(ids[0]), lcc_catalog::XmpStatus::InSync);
     assert_eq!(app.session.xmp_status(ids[1]), lcc_catalog::XmpStatus::Conflict);
     assert_eq!(app.session.xmp_status(ids[2]), lcc_catalog::XmpStatus::Unknown, "the offline original is not read, nor compared");
