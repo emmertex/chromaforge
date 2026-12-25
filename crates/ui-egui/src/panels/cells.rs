@@ -169,7 +169,8 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
                 _ => None,
             };
             if let Some(cmd) = panel {
-                let _ = app.run(cmd, json!({}));
+                // a click on the badge asks to see the panel it opens
+                let _ = app.run(cmd, json!({"show": true}));
             }
             if key == "gps" {
                 let _ = app.run("module.map", json!({}));

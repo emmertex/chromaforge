@@ -662,6 +662,8 @@ mod tests_toast_sites;
 #[cfg(test)]
 mod tests_tool_exit;
 #[cfg(test)]
+mod tests_tool_keys;
+#[cfg(test)]
 mod tests_tool_overlay;
 #[cfg(test)]
 mod tests_tool_pan;
