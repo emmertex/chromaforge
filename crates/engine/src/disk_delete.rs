@@ -272,6 +272,8 @@ pub(crate) struct Plan {
     pub keep_file: Vec<(PhotoId, String)>,
     /// Photos with no file on disk (demo scenes): they stay.
     pub no_file: Vec<PhotoId>,
+    /// Untouched browse records of leaving companion JPEGs, each with its JPEG: they are not another use of it.
+    pub browsed: Vec<(PhotoId, PathBuf)>,
     /// Where photos that stay say files are, as their own or as a companion, by [`name_key`], for the names of the
     /// files leaving: the worker asks the disk whether one of them is a leaving file (a linked folder, say).
     staying: BTreeMap<String, BTreeSet<PathBuf>>,
@@ -304,10 +306,30 @@ pub(crate) fn plan(cat: &Catalog, targets: &[PhotoId]) -> Plan {
         }
     }
     let wanted: HashSet<String> = by_path.keys().map(|p| name_key(p)).chain(companions.values().flatten().map(|c| name_key(c))).collect();
+    // browsing a folder lists each pair's JPEG as a Local record of its own: one nothing was done to and nothing
+    // refers to (what browsing may itself forget) is no other use of the file
+    let mut theirs: HashMap<String, Vec<&str>> = HashMap::new();
+    for c in companions.values().flatten() {
+        theirs.entry(crate::sidecar_owner::path_key(c)).or_default().push(c);
+    }
+    let listed: Vec<(PhotoId, &str)> = cat
+        .photos()
+        .filter(|p| p.local && p.companion_jpeg.is_none() && !leaving.contains(&p.id))
+        .filter_map(|p| {
+            let Source::File { path } = &p.source else { return None };
+            if !wanted.contains(&name_key(path)) {
+                return None;
+            }
+            let c = theirs.get(&crate::sidecar_owner::path_key(path))?.iter().find(|c| **c == path.as_str() || same_path(c, path))?;
+            Some((p.id, *c))
+        })
+        .collect();
+    let forgettable: HashSet<PhotoId> = cat.forgettable_local(&listed.iter().map(|(id, _)| *id).collect::<Vec<_>>()).into_iter().collect();
+    plan.browsed = listed.into_iter().filter(|(id, _)| forgettable.contains(id)).map(|(id, c)| (id, PathBuf::from(c))).collect();
     // what a photo that stays (in the library, in Recently Deleted or seen in Local) still uses, of those names; and
     // the same by whole path, ignoring spelling
     let mut spelled: HashMap<String, BTreeSet<&str>> = HashMap::new();
-    for p in cat.photos().filter(|p| !leaving.contains(&p.id)) {
+    for p in cat.photos().filter(|p| !leaving.contains(&p.id) && !forgettable.contains(&p.id)) {
         let file = match &p.source {
             Source::File { path } => Some(path.as_str()),
             _ => None,
@@ -783,11 +805,15 @@ pub fn finish(s: &mut Session, out: Outcome) -> Result<Value> {
         };
         return Err(EngineError::Other(format!("Nothing was moved to the system trash. {why}")));
     }
-    let op = s.catalog.delete_photos_permanently_ops(&remove);
-    // the files are gone: a sidecar write stuck on a share must not leave their photos behind
-    s.commit_files_gone("Delete from Disk", op)?;
     // (a JPEG left beside one raw may have gone as another's)
     let went: HashSet<&String> = trashed.iter().collect();
+    // the browse records of the companions that went have no file now; asked again, as one may have been changed
+    // while the files were going
+    let fileless: Vec<PhotoId> = plan.browsed.iter().filter(|(_, c)| went.contains(&c.to_string_lossy().to_string())).map(|(id, _)| *id).collect();
+    let forget = s.catalog.forgettable_local(&fileless);
+    let op = s.catalog.delete_photos_permanently_ops(&[remove.as_slice(), &forget].concat());
+    // the files are gone: a sidecar write stuck on a share must not leave their photos behind
+    s.commit_files_gone("Delete from Disk", op)?;
     stray.retain(|c| !went.contains(c));
     let mut message = Vec::new();
     // some files went and some didn't: say so, as the photos whose file stayed are still in the library (issue #1588)
@@ -1844,6 +1870,56 @@ mod tests {
         s.selection = crate::Selection::single(ids[0]);
         let all: Vec<u64> = ids.iter().map(|id| id.0).collect();
         s.execute("photo.deleteFromDisk", &json!({"ids": all, "confirm": true})).unwrap()
+    }
+
+    /// Browsing a folder lists a pair's JPEG as a Local record of its own. Untouched, it is no other use of the file:
+    /// the JPEG goes with its raw, and the record with it. One the user did something to, or that something refers to,
+    /// keeps the file.
+    #[test]
+    fn a_companion_that_was_only_browsed_goes_with_its_raw() {
+        for case in ["untouched", "rated", "copied", "second-raw", "rated-meanwhile"] {
+            let tmp = TempDir::new(&format!("browsed-{case}"));
+            let src = tmp.path.join("src");
+            let raw = write(&src, "IMG_1.CR3");
+            let jpg = src.join("IMG_1.JPG");
+            let pixels = [90u8; 12];
+            let image = lcc_codecs::EncodeImage::new(2, 2, 3, lcc_codecs::Samples::U8(&pixels));
+            std::fs::write(&jpg, lcc_codecs::encode_jpeg(&image, 90, Default::default(), &Default::default()).unwrap()).unwrap();
+            // (`with_fs` installs the system trash: the test's own goes in after it)
+            let mut s = Session::new().with_fs();
+            s.trash = Some(moving_trash(tmp.path.join("bin"), Vec::new(), Arc::new(Mutex::new(Vec::new()))));
+            let id = add_test_photo(&mut s, &raw);
+            set_companion(&mut s, id, &jpg);
+            s.execute("library.browse", &json!({"path": src})).unwrap();
+            let seen = s.catalog.photos().find(|p| p.local).expect("the JPEG is listed").id;
+            let rate = |s: &mut Session| s.commit("Rate", lcc_catalog::Op::SetRating { id: seen, rating: 3 }).unwrap();
+            match case {
+                "rated" => rate(&mut s),
+                "copied" => drop(add_virtual_copy(&mut s, seen)),
+                "second-raw" => {
+                    let other = write(&tmp.path.join("elsewhere"), "IMG_1.DNG");
+                    let other = add_test_photo(&mut s, &other);
+                    set_companion(&mut s, other, &jpg);
+                }
+                _ => {}
+            }
+            let goes = case == "untouched" || case == "rated-meanwhile";
+            assert_eq!(preview(&s.catalog, &[id]), (1, 1 + usize::from(goes)), "{case}");
+            s.selection = crate::Selection::single(id);
+            let job = prepare(&mut s, &json!({"ids": [id.0], "confirm": true})).unwrap();
+            let task = s.activity.start(KIND, "test", crate::activity::Cancel::Yes);
+            let out = trash_files(job, &task.handle());
+            drop(task);
+            if case == "rated-meanwhile" {
+                rate(&mut s);
+            }
+            let r = finish(&mut s, out).unwrap();
+            assert!(!raw.exists(), "{case}: {r}");
+            assert_eq!(jpg.exists(), !goes, "{case}: {r}");
+            assert_eq!(r["deleted"], 1, "{case}: {r}");
+            assert_eq!(s.catalog.photo(seen).is_some(), case != "untouched", "{case}: {r}");
+            assert_eq!(r["message"].as_str().is_some_and(|m| m.contains("another photo")), !goes, "{case}: {r}");
+        }
     }
 
     /// A raw+JPEG photo is one shot: both files go, with both sidecars and the one they share, and the preview
