@@ -370,6 +370,8 @@ mod tests_grid;
 #[cfg(test)]
 mod tests_grid_style;
 #[cfg(test)]
+mod tests_grid_zoom;
+#[cfg(test)]
 mod tests_guided_guides;
 #[cfg(test)]
 mod tests_hdr_zoom_cache;
@@ -1391,6 +1393,10 @@ pub struct LccApp {
     /// Scroll offsets (points) of the photo grid (vertical) and the filmstrip (horizontal) as
     /// drawn last (`ui.inspect` → `scroll`).
     pub grid_scroll: Option<f32>,
+    /// Thumbnail size changes in the library grids ([`panels::grid_zoom`]).
+    pub grid_zoom: panels::grid_zoom::GridZoom,
+    /// How much wider the grid cell being drawn ends up than it is now (1 unless it is gliding).
+    pub(crate) thumb_scale: f32,
     /// Per-photo zoom memory and the mirror mode's pointer rects ([`view_state`]).
     pub view_state: view_state::ViewState,
     pub film_scroll: Option<f32>,
@@ -1930,6 +1936,8 @@ impl LccApp {
             image_rect: None,
             right_panel_rect: None,
             grid_scroll: None,
+            grid_zoom: Default::default(),
+            thumb_scale: 1.0,
             view_state: Default::default(),
             film_scroll: None,
             widgets: vec![],
