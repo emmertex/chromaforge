@@ -102,6 +102,10 @@ x11rb = { version = "0.13", default-features = false, features = ["randr"] }
 [target.'cfg(windows)'.dependencies]
 # the display's WCS profile association (registry, safe API): screen_profile_windows
 winreg = "0.55"
+# which monitor the window is on, and its registry entry (the unsafe calls are in the crate)
+lcc-winmonitor = { workspace = true }
+# the window's handle, to ask that
+raw-window-handle = "0.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = { workspace = true }

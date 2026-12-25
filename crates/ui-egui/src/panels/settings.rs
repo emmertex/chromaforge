@@ -3219,6 +3219,7 @@ pub fn display_profile(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         app.display_error = None;
         app.screen_profile = None;
         app.screen_profile_read = None;
+        app.screen_monitor = None;
         if app.ui.settings.display_profile.is_empty() {
             app.apply_screen_profile();
         }

@@ -853,6 +853,16 @@ fn file_dialog() -> rfd::FileDialog {
 
 /// The platform services; `cc` is the window the file dialogs belong to (its `egui_ctx` repaints
 /// when a dialog closes), and `log_file` is for Help ▸ Open Log Folder.
+/// The window's Win32 handle.
+#[cfg(windows)]
+fn window_handle(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
 fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>) -> Services {
     let ctx = cc.egui_ctx.clone();
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1036,12 +1046,17 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
             Box::new(move || reader.icc())
         }),
         #[cfg(windows)]
-        screen_profile: Some({
-            let mut reader = screen_profile_windows::ScreenProfile::default();
-            Box::new(move || reader.icc())
+        screen_profile: window_handle(cc).map(|window| {
+            let mut reader = screen_profile_windows::ScreenProfile::new(window);
+            Box::new(move || reader.icc()) as lcc_ui_egui::ScreenProfileFn
         }),
         #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
         screen_profile: None,
+        // Windows: which monitor the window is on, so a move to another one is followed once the window rests
+        #[cfg(windows)]
+        screen_monitor: window_handle(cc).map(|window| Box::new(move || lcc_winmonitor::monitor_of_window(window)) as lcc_ui_egui::ScreenMonitorFn),
+        #[cfg(not(windows))]
+        screen_monitor: None,
         // Settings ▸ Interface ▸ Click through: macOS asks the window's view on
         // each such click; elsewhere the click is always passed on
         #[cfg(target_os = "macos")]
