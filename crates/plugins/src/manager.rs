@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use crate::background::{Background, Candidate, Planned, WatchSpec};
 use crate::context::{CallContext, HostApi, JobReporter, Unwatched};
 use crate::manifest::{Field, dialog_args, parse_version, version_order};
-use crate::permissions::{Permissions, Request, refused_root};
+use crate::permissions::{Group, Permissions, Request, refused_root};
 use crate::runtime::{Limits, LogLine, ManifestSource, Plugin};
 use crate::settings::{MAX_SETTINGS_BYTES, SettingsStore, command_scope, destination_scope};
 use crate::signature::{Signature, Signer};
@@ -239,18 +239,37 @@ impl Installed {
         self.grant.with_chosen(&chosen).intersect(&requested).without_refused(|p| self.refused.iter().any(|(r, _)| r == p))
     }
 
+    /// Drops the trusted certificates and host keys of hosts that are no longer granted or chosen
+    /// ([`Permissions::without_unreachable`]), so a host chosen again is decided again. Whether
+    /// anything went, and so the grant needs saving.
+    fn forget_unreachable_trust(&mut self) -> bool {
+        let kept = self.grant.without_unreachable(&self.chosen());
+        let forgot = kept != self.grant;
+        self.grant = kept;
+        forgot
+    }
+
     /// Where `r` stands: allowed, denied (on a date), refused (a folder that can't be granted)
     /// or never asked.
     pub fn state(&self, r: &Request) -> RequestState {
         if let Some((_, why)) = self.refused.iter().find(|(p, _)| r.group == crate::Group::Fs && r.value.as_deref() == Some(p)) {
             RequestState::Refused(why.clone())
-        } else if self.effective().holds(r) {
+        } else if self.effective().holds(r) && self.write_allowed(r) {
             RequestState::Allowed
         } else if let Some(d) = self.denied.iter().find(|d| d.request == *r) {
             RequestState::Denied(d.on.clone())
         } else {
             RequestState::Never
         }
+    }
+
+    /// Whether a folder `r` that is held is held as asked: a root the manifest wants writable (an
+    /// update can turn a read-only one into that) only counts with its `write` granted. True for
+    /// every other request.
+    fn write_allowed(&self, r: &Request) -> bool {
+        let (crate::Group::Fs, Some(path)) = (r.group, r.value.as_deref()) else { return true };
+        let asked = self.requested().fs.iter().any(|f| f.path == path && f.write);
+        !asked || self.effective().fs.iter().any(|f| f.path == path && f.write)
     }
 
     /// Each request of the manifest with its state, as `plugin.list` gives them.
@@ -264,6 +283,11 @@ impl Installed {
                 if r.group == crate::Group::Fs {
                     v["write"] = json!(requested.fs.iter().any(|f| Some(&f.path) == r.value.as_ref() && f.write));
                     v["exists"] = json!(r.value.as_deref().is_none_or(crate::permissions::root_exists));
+                    // a folder granted for reading stays readable while the write an update added isn't
+                    // allowed: the request isn't `allowed`, yet the read is there to see and take back
+                    if !self.write_allowed(&r) && self.effective().holds(&r) {
+                        v["readHeld"] = json!(true);
+                    }
                 }
                 match self.state(&r) {
                     RequestState::Allowed => v["state"] = json!("allowed"),
@@ -564,10 +588,14 @@ pub enum SignerAnswer {
 
 /// What `current` (`None`: not installed) becomes when a file signed as `file` installs over it,
 /// or why that needs the user's yes. `trusted`: a file the user had installed (a rollback).
-fn decide_pin(name: &str, current: Option<&Pin>, file: &Signature, answer: &SignerAnswer, trusted: bool) -> Result<Pin> {
+/// `by_user`: the install is the user's own (their file pick or click): a signed file over an
+/// unsigned plug-in is then pinned without asking, since they chose it; from a command it needs
+/// the user's yes to that signer ([`SignerAnswer::Signer`]), as a changed signer does.
+fn decide_pin(name: &str, current: Option<&Pin>, file: &Signature, answer: &SignerAnswer, trusted: bool, by_user: bool) -> Result<Pin> {
     let signer = file.signer();
     let current = match current {
-        None | Some(Pin::None) => return Ok(Pin::of(file)),
+        None => return Ok(Pin::of(file)),
+        Some(Pin::None) if signer.is_none() || by_user || trusted => return Ok(Pin::of(file)),
         Some(Pin::Key(k)) if signer == Some(*k) => return Ok(Pin::Key(*k)),
         Some(c) => c,
     };
@@ -579,6 +607,7 @@ fn decide_pin(name: &str, current: Option<&Pin>, file: &Signature, answer: &Sign
     }
     let was = match current {
         Pin::Key(k) => format!("was installed signed by {}", k.fingerprint()),
+        Pin::None => "was installed unsigned".to_string(),
         _ => "has a pinned signer in plugins.json that can't be read".to_string(),
     };
     Err(signer_error(name, &was, file))
@@ -597,6 +626,27 @@ fn answered(file: &Signature, answer: &SignerAnswer) -> Option<Pin> {
         (Signature::None, SignerAnswer::Unsigned) => Some(Pin::None),
         _ => None,
     }
+}
+
+/// Clears every `folder` and `host` setting of `fields` in `settings`: the folders and hosts the
+/// user chose for code that is gone. The lines say what was cleared, or why it couldn't be.
+fn clear_chosen(settings: &Mutex<SettingsStore>, fields: &[Field]) -> Vec<String> {
+    let mut s = settings.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut lines = Vec::new();
+    for group in [Group::Fs, Group::Network] {
+        for key in s.chosen_keys(fields, group, None) {
+            match s.set(&key, None) {
+                Ok(()) => lines.push(format!("setting {key}: choice cleared, this version's code is different; choose it again in its settings")),
+                Err(e) => lines.push(format!("setting {key}: its choice couldn't be cleared ({e})")),
+            }
+        }
+    }
+    if !lines.is_empty()
+        && let Err(e) = s.save()
+    {
+        lines.push(format!("settings: {e}"));
+    }
+    lines
 }
 
 /// Why a file signed as `file` needs the user's yes: plug-in `name` `was` (how it was signed).
@@ -1495,7 +1545,7 @@ impl Manager {
         }
         // before anything is written: a file not signed by the pinned key needs the user's yes
         let old_pin = self.pin(&id);
-        let pin = decide_pin(&plugin.manifest().name, old_pin.as_ref(), plugin.signature(), signer, rollback)?;
+        let pin = decide_pin(&plugin.manifest().name, old_pin.as_ref(), plugin.signature(), signer, rollback, by_user)?;
         let pin_line = match (&old_pin, &pin) {
             (_, Pin::Key(k)) if old_pin.as_ref().and_then(Pin::signer) == Some(*k) => None,
             (None | Some(Pin::None), Pin::Key(k)) => Some(format!("signed by {}: pinned as its signer", k.fingerprint())),
@@ -1509,16 +1559,26 @@ impl Manager {
         };
         // a module that stopped loading keeps its grant for the version that replaces it
         let mut previous = self.plugins.get(&id).map(|i| i.grant.clone()).or_else(|| self.kept.get(&id).map(|e| e.grant.clone())).unwrap_or_default();
-        // programs were allowed for the code the user saw: different code from a command keeps
-        // none (a module that stopped loading counts as different)
+        // every grant was given for the code the user saw: different code from a command (a
+        // module that stopped loading counts as different) starts with none of them, and the user
+        // allows again what it asks for in the Plug-in Manager
         let same_code = self.plugins.get(&id).is_some_and(|i| i.plugin.digest() == plugin.digest());
         let mut dropped = Vec::new();
+        let forget_chosen = !by_user && !same_code && !rollback;
         if !by_user && !same_code {
-            let declared = &plugin.manifest().permissions.programs;
-            dropped = std::mem::take(&mut previous.programs)
+            let asked = &plugin.manifest().permissions;
+            let had = std::mem::take(&mut previous);
+            dropped = had
+                .requests()
                 .into_iter()
-                .filter(|p| declared.iter().any(|d| d.id == p.id))
-                .map(|p| format!("{}: this version's code is different, so it may no longer start it; allow it again in the Plug-in Manager", p.name))
+                .filter(|r| asked.asks_for(r))
+                .map(|r| match (r.group, r.value.as_deref()) {
+                    (Group::Programs, Some(id)) => {
+                        let name = had.program(id).map_or(id, |p| p.name.as_str());
+                        format!("{name}: this version's code is different, so it may no longer start it; allow it again in the Plug-in Manager")
+                    }
+                    _ => format!("{r}: this version's code is different, so what you allowed is not kept; allow it again in the Plug-in Manager"),
+                })
                 .collect();
         }
         // a grant from a command never adds to what the plug-in had: a fresh install starts with
@@ -1650,6 +1710,11 @@ impl Manager {
         };
         if let Err(e) = pruned {
             log.push_back(LogLine::host(format!("settings: {e}")));
+        }
+        // a folder or host the user chose is a grant too: not for different code from a command
+        // (a rollback's settings come back after this, see `rollback_as`)
+        if forget_chosen {
+            log.extend(clear_chosen(&settings, &plugin.manifest().settings).into_iter().map(LogLine::host));
         }
         let mut installed = Installed {
             plugin: Arc::new(plugin),
@@ -1795,6 +1860,10 @@ impl Manager {
                     lines.push(format!("settings: the ones kept couldn't be put back ({e}); it keeps the current ones"));
                 }
             }
+        }
+        // the folders and hosts chosen for the version that went are no grant to this one, from a command
+        if !by_user && let Some(p) = self.plugins.get(id) {
+            lines.extend(clear_chosen(&p.settings, &p.plugin.manifest().settings));
         }
         self.previous.remove(id);
         if let Err(e) = discard_previous(&dir, id) {
@@ -2129,7 +2198,7 @@ impl Manager {
         if !p.plugin.manifest().permissions.asks_for(r) {
             return Err(Error::Params(format!("{id} doesn't ask for `{r}`")));
         }
-        p.grant = p.grant.without(r);
+        p.grant = p.grant.without(r).without_unreachable(&p.chosen());
         p.denied.retain(|d| d.request != *r);
         p.denied.push(Denial { request: r.clone(), on: on.to_string() });
         p.share_effective();
@@ -2152,7 +2221,7 @@ impl Manager {
                 s.save()?;
             }
         }
-        p.grant = p.grant.without(r);
+        p.grant = p.grant.without(r).without_unreachable(&p.chosen());
         p.share_effective();
         p.push_log(format!("revoked {r}"));
         let e = p.effective();
@@ -2213,9 +2282,14 @@ impl Manager {
         let refused = self.refused_roots(&p.requested());
         let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
         p.refused = refused;
+        let forgot = p.forget_unreachable_trust();
         p.share_effective();
         p.push_log(line);
-        Ok(p.effective())
+        let effective = p.effective();
+        if forgot {
+            self.save()?;
+        }
+        Ok(effective)
     }
 
     /// Notes a secret value of plug-in `id` that the user typed in its Settings, so its log hides
@@ -2510,10 +2584,13 @@ impl Manager {
         p.store = Some(store);
         p.busy = None;
         // the watches and timers it started or stopped are kept for the next start
-        if background_changed && let Err(e) = self.save() {
-            log::warn!("plug-in {id}: its background work couldn't be saved to plugins.json: {e}");
-        }
+        let unsaved = if background_changed { self.save().err() } else { None };
         let Some(p) = self.plugins.get_mut(&id) else { return Err(Error::NotFound(id)) };
+        if let Some(e) = unsaved {
+            // the call already answered that they started: the plug-in's log, not only the app's, says they won't resume
+            log::warn!("plug-in {id}: its background work couldn't be saved to plugins.json: {e}");
+            p.push_log(format!("its watches and timers couldn't be saved to plugins.json ({e}): they stop when the app quits"));
+        }
         let Some(outcome) = outcome else {
             saved?;
             return Err(Error::Failed("cancelled".into()));
@@ -2908,7 +2985,11 @@ impl Manager {
         let refused = self.refused_roots(&requested);
         let p = self.plugins.get_mut(id).ok_or_else(|| Error::NotFound(id.into()))?;
         p.refused = refused;
+        let forgot = p.forget_unreachable_trust();
         p.share_effective();
+        if forgot {
+            self.save()?;
+        }
         Ok(values)
     }
 

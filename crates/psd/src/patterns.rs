@@ -23,7 +23,10 @@
 use crate::compression::{Compression, MAX_DECODED_BYTES, PlaneLayout, decode_planes, encode_planes};
 use crate::error::{PsdError, Result};
 use crate::header::Version;
+use crate::io::{Reader, read_utf16_name};
 
+/// Longest pattern name read, in UTF-16 code units, and the longest one written (counting its NUL).
+const MAX_NAME_UNITS: usize = 65_536;
 /// Largest pattern edge accepted (Photoshop's own limit is far lower).
 const MAX_EDGE: u32 = 30_000;
 /// Budget for zero-padded channel planes summed over every pattern of one parse (a block, a `.pat`
@@ -94,11 +97,6 @@ pub fn mode_channels(mode: u32) -> usize {
     }
 }
 
-struct Rd<'a> {
-    b: &'a [u8],
-    p: usize,
-}
-
 struct PatternChannel<'a> {
     data: &'a [u8],
     compression: Compression,
@@ -108,36 +106,11 @@ struct PatternChannel<'a> {
     y: usize,
 }
 
-impl<'a> Rd<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = self.p.checked_add(n).ok_or(PsdError::LimitExceeded("pattern length overflow"))?;
-        if end > self.b.len() {
-            return Err(PsdError::UnexpectedEof { offset: self.p, needed: end - self.b.len() });
-        }
-        let s = &self.b[self.p..end];
-        self.p = end;
-        Ok(s)
-    }
-    fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-    fn u16(&mut self) -> Result<u16> {
-        let s = self.take(2)?;
-        Ok(u16::from_be_bytes([s[0], s[1]]))
-    }
-    fn u32(&mut self) -> Result<u32> {
-        let s = self.take(4)?;
-        Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
-    }
-    fn i32(&mut self) -> Result<i32> {
-        Ok(self.u32()? as i32)
-    }
-    fn rect(&mut self) -> Result<[i32; 4]> {
-        Ok([self.i32()?, self.i32()?, self.i32()?, self.i32()?])
-    }
+fn read_rect(r: &mut Reader<'_>) -> Result<[i32; 4]> {
+    Ok([r.i32()?, r.i32()?, r.i32()?, r.i32()?])
 }
 
-fn read_pattern(r: &mut Rd, budget: &mut PatternBudget) -> Result<PsdPattern> {
+fn read_pattern(r: &mut Reader<'_>, budget: &mut PatternBudget) -> Result<PsdPattern> {
     let version = r.u32()?;
     if version != 1 {
         return Err(PsdError::invalid(format!("pattern version {version}")));
@@ -145,19 +118,19 @@ fn read_pattern(r: &mut Rd, budget: &mut PatternBudget) -> Result<PsdPattern> {
     let mode = r.u32()?;
     let _h = r.u16()?;
     let _w = r.u16()?;
-    let n = r.u32()? as usize;
-    if n > 65_536 {
+    let n = u64::from(r.u32()?);
+    // A name over the limit is refused, not cut: the writer ([`write_pattern`]) never writes one.
+    if n > MAX_NAME_UNITS as u64 {
         return Err(PsdError::LimitExceeded("pattern name length"));
     }
-    let units: Vec<u16> = r.take(n * 2)?.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
-    let name = String::from_utf16_lossy(&units).trim_end_matches('\0').to_string();
+    let name = read_utf16_name(r, n, MAX_NAME_UNITS)?.text;
     let idl = r.u8()? as usize;
-    let id = String::from_utf8_lossy(r.take(idl)?).to_string();
+    let id = String::from_utf8_lossy(r.bytes(idl)?).to_string();
     let palette = if mode == 2 {
-        let p = r.take(768)?.to_vec();
+        let p = r.bytes(768)?.to_vec();
         // Some writers follow the palette with 4 extra bytes (ag-psd skips them).
-        if r.b.get(r.p..r.p + 4).is_some_and(|v| v != [0, 0, 0, 3]) {
-            r.take(4)?;
+        if r.peek_rest().get(..4).is_some_and(|v| v != [0, 0, 0, 3]) {
+            r.skip(4)?;
         }
         Some(p)
     } else {
@@ -168,9 +141,8 @@ fn read_pattern(r: &mut Rd, budget: &mut PatternBudget) -> Result<PsdPattern> {
         return Err(PsdError::invalid(format!("virtual memory array list version {vver}")));
     }
     let len = r.u32()? as usize;
-    let body = r.take(len)?;
-    let mut v = Rd { b: body, p: 0 };
-    let [top, left, bottom, right] = v.rect()?;
+    let mut v = Reader::new(r.bytes(len)?);
+    let [top, left, bottom, right] = read_rect(&mut v)?;
     let w = right.checked_sub(left).ok_or(PsdError::LimitExceeded("pattern width overflow"))?;
     let h = bottom.checked_sub(top).ok_or(PsdError::LimitExceeded("pattern height overflow"))?;
     if w <= 0 || h <= 0 || w as u32 > MAX_EDGE || h as u32 > MAX_EDGE {
@@ -189,7 +161,7 @@ fn read_pattern(r: &mut Rd, budget: &mut PatternBudget) -> Result<PsdPattern> {
     let mut channels = Vec::new();
     let mut first_depth: Option<u16> = None;
     for _ in 0..count + 2 {
-        if v.p >= body.len() {
+        if v.is_empty() {
             break;
         }
         if v.u32()? == 0 {
@@ -203,10 +175,10 @@ fn read_pattern(r: &mut Rd, budget: &mut PatternBudget) -> Result<PsdPattern> {
             return Err(PsdError::invalid("short virtual memory array"));
         }
         let d32 = v.u32()?;
-        let [ct, cl, cb, cr] = v.rect()?;
+        let [ct, cl, cb, cr] = read_rect(&mut v)?;
         let d16 = v.u16()?;
         let comp = v.u8()?;
-        let data = v.take(alen - 23)?;
+        let data = v.bytes(alen - 23)?;
         let d = if matches!(d16, 1 | 8 | 16 | 32) { d16 } else { d32 as u16 };
         if !matches!(d, 1 | 8 | 16 | 32) {
             return Err(PsdError::invalid(format!("pattern depth {d}")));
@@ -368,7 +340,9 @@ fn write_pattern(p: &PsdPattern, out: &mut Vec<u8>) -> Result<()> {
     out.extend_from_slice(&p.mode.to_be_bytes());
     out.extend_from_slice(&(p.height as u16).to_be_bytes());
     out.extend_from_slice(&(p.width as u16).to_be_bytes());
-    let units: Vec<u16> = p.name.encode_utf16().chain(std::iter::once(0)).collect();
+    // Cut on a character boundary so the reader accepts what is written (it refuses longer names).
+    let mut units = crate::io::utf16_units(&p.name, MAX_NAME_UNITS - 1);
+    units.push(0);
     out.extend_from_slice(&(units.len() as u32).to_be_bytes());
     for u in units {
         out.extend_from_slice(&u.to_be_bytes());
@@ -435,17 +409,17 @@ pub fn parse_pattern_block(data: &[u8]) -> Result<Vec<PsdPattern>> {
 /// The budget is charged only for patterns that are returned.
 pub fn parse_pattern_block_with(data: &[u8], budget: &mut PatternBudget) -> Result<Vec<PsdPattern>> {
     let mut left = budget.clone();
-    let mut r = Rd { b: data, p: 0 };
+    let mut r = Reader::new(data);
     let mut out = Vec::new();
-    while r.p + 4 <= data.len() {
+    while r.remaining() >= 4 {
         let len = r.u32()? as usize;
         if len == 0 {
             break;
         }
-        let body = r.take(len)?;
-        out.push(read_pattern(&mut Rd { b: body, p: 0 }, &mut left)?);
+        let mut body = Reader::new(r.bytes(len)?);
+        out.push(read_pattern(&mut body, &mut left)?);
         let pad = (4 - len % 4) % 4;
-        r.p = (r.p + pad).min(data.len());
+        r.skip(pad.min(r.remaining()))?;
     }
     *budget = left;
     Ok(out)
@@ -476,10 +450,10 @@ pub fn block_key(depth: u16) -> [u8; 4] {
 
 /// Parses a `.pat` pattern file.
 pub fn parse_pat_file(data: &[u8]) -> Result<Vec<PsdPattern>> {
-    let mut r = Rd { b: data, p: 0 };
-    let sig = r.take(4)?;
-    if sig != b"8BPT" {
-        return Err(PsdError::InvalidSignature { expected: "8BPT", found: [sig[0], sig[1], sig[2], sig[3]] });
+    let mut r = Reader::new(data);
+    let sig = r.array::<4>()?;
+    if &sig != b"8BPT" {
+        return Err(PsdError::InvalidSignature { expected: "8BPT", found: sig });
     }
     let _version = r.u16()?;
     let count = r.u32()?;
@@ -766,5 +740,18 @@ mod tests {
         let vma = pattern_vma_rect_offset(4, &p);
         set_i32(&mut block, vma + 8, 0);
         assert!(parse_pattern_block(&block).is_err());
+    }
+
+    #[test]
+    fn a_name_longer_than_the_readers_limit_is_cut_by_the_writer_not_refused_on_read() {
+        let mut p = pat(8, false);
+        p.name = "n".repeat(70_000);
+        let back = parse_pat_file(&write_pat_file(std::slice::from_ref(&p)).unwrap()).unwrap();
+        assert_eq!(back[0].name.len(), 65_535);
+        // The reader's own limit is 65,536 units counting the NUL: one more is refused.
+        let mut bytes = write_pat_file(&[pat(8, false)]).unwrap();
+        let name_len_at = 10 + 4 + 4 + 2 + 2; // signature, version, count, then version, mode, height, width
+        bytes[name_len_at..name_len_at + 4].copy_from_slice(&65_537u32.to_be_bytes());
+        assert!(matches!(parse_pat_file(&bytes), Err(PsdError::LimitExceeded(_))));
     }
 }

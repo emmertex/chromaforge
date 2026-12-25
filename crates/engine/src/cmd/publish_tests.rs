@@ -1603,3 +1603,107 @@ fn changing_a_services_metadata_selection_marks_no_photo_modified() {
     let list = s.execute("publish.services", &json!({})).unwrap();
     assert_eq!(list["services"][0]["export"]["metadataFields"], json!(["gps"]));
 }
+
+/// A service that publishes one asset per photo across its collections (issue #2501), as the Immich one does: it
+/// reuses what another collection published, and a re-publish says which old render's places moved.
+struct OneAsset {
+    log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// What `publish` answers, and the render whose places it says moved.
+    answer: (String, Option<String>),
+}
+
+impl lcc_publish::PublishService for OneAsset {
+    fn kind(&self) -> &'static str {
+        "test"
+    }
+    fn publish(&mut self, up: &lcc_publish::Upload<'_>) -> Result<lcc_publish::Published, lcc_publish::PublishError> {
+        self.log.lock().unwrap().push(format!("publish {} after {:?}", up.photo.0, up.previous));
+        let mut p = lcc_publish::Published::new(self.answer.0.clone());
+        p.replaced = self.answer.1.clone();
+        Ok(p)
+    }
+    fn reuse(
+        &mut self,
+        photo: lcc_catalog::PhotoId,
+        previous: Option<&str>,
+        sibling: &str,
+    ) -> Result<Option<lcc_publish::Published>, lcc_publish::PublishError> {
+        self.log.lock().unwrap().push(format!("reuse {} {sibling} after {previous:?}", photo.0));
+        Ok(Some(lcc_publish::Published::new(sibling.to_string())))
+    }
+    fn remove(&mut self, _: &str) -> Result<(), lcc_publish::PublishError> {
+        Ok(())
+    }
+}
+
+/// Run collection `coll` with a [`OneAsset`] service answering `answer`; the service's log.
+fn run_one_asset(s: &mut Session, coll: lcc_catalog::AlbumId, answer: (&str, Option<&str>)) -> Vec<String> {
+    let mut plan = super::plan(s, coll).unwrap();
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (l, answer) = (log.clone(), (answer.0.to_string(), answer.1.map(str::to_string)));
+    plan.open = Some(Box::new(move || Ok(Box::new(OneAsset { log: l, answer }) as Box<dyn lcc_publish::PublishService>)));
+    let out = plan.execute(&mut |_, _| true);
+    super::apply(s, out).unwrap();
+    log.lock().unwrap().clone()
+}
+
+/// Issue #2501: a photo another collection of the service has published, up to date, is published as that (no
+/// render); after an edit, a re-publish in one collection that moved the old render's places updates the other
+/// collection's link too, so it is up to date as well.
+#[test]
+fn a_service_keeps_one_asset_per_photo_across_its_collections() {
+    let (root, mut s) = library("one-asset");
+    let ids = import(&mut s, &root, 1);
+    let out = root.join("published");
+    s.execute("publish.createService", &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "original", "naming": "{name}"}}))
+        .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let coll = |s: &mut Session, name: &str| {
+        let st = s.execute("publish.createCollection", &json!({"service": "Disk", "name": name, "addSelected": true})).unwrap();
+        lcc_catalog::AlbumId(st["collection"].as_u64().unwrap())
+    };
+    let (a, b) = (coll(&mut s, "A"), coll(&mut s, "B"));
+    let log = run_one_asset(&mut s, a, ("r:as-1+u:r", None));
+    assert_eq!(log, vec![format!("publish {} after None", ids[0])], "nothing to reuse yet");
+    let log = run_one_asset(&mut s, b, ("never", None));
+    assert_eq!(log, vec![format!("reuse {} r:as-1+u:r after None", ids[0])], "B reuses A's asset, no render");
+    let status = |s: &mut Session, c: lcc_catalog::AlbumId| s.execute("publish.status", &json!({"collection": c.0})).unwrap();
+    assert_eq!(status(&mut s, b)["published"], json!([ids[0]]));
+
+    // an edit: A re-publishes, the service moves the old render's places (B's album) to the new one
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    let log = run_one_asset(&mut s, a, ("r:as-2+u:r", Some("as-1")));
+    assert_eq!(log, vec![format!("publish {} after Some(\"r:as-1+u:r\")", ids[0])], "B's copy is not up to date: rendered");
+    let st = status(&mut s, b);
+    assert_eq!((st["published"].clone(), st["pending"].as_u64()), (json!([ids[0]]), Some(0)), "B follows: {st}");
+    let link_b = s.catalog.remote_of(lcc_catalog::PhotoId(ids[0])).find(|r| r.account_id.ends_with(&format!("/{}", b.0))).unwrap();
+    assert_eq!(link_b.remote_id, "r:as-2+u:r");
+
+    // Mark to Republish asks for a new render, even though B has the photo up to date
+    s.execute("publish.markToRepublish", &json!({"collection": a.0, "ids": ids})).unwrap();
+    let log = run_one_asset(&mut s, a, ("r:as-4+u:r", Some("as-2")));
+    assert_eq!(log, vec![format!("publish {} after Some(\"r:as-2+u:r\")", ids[0])], "rendered, not reused");
+    assert_eq!(status(&mut s, b)["published"], json!([ids[0]]), "and B follows the new render");
+
+    // a link without a fingerprint to another asset than B's (as the Lightroom publish import leaves a photo Lightroom
+    // would re-publish) still reuses B's: one asset, not a new render beside it
+    let acct_a = s.catalog.remote_of(lcc_catalog::PhotoId(ids[0])).find(|r| r.account_id.ends_with(&format!("/{}", a.0))).unwrap().account_id.clone();
+    s.apply_system(lcc_catalog::Catalog::link_remote_op(lcc_catalog::RemoteIdentity {
+        photo_id: lcc_catalog::PhotoId(ids[0]),
+        service: lcc_publish::SERVICE.into(),
+        account_id: acct_a,
+        remote_id: "r:lr-9".into(),
+        remote_checksum: None,
+        remote_updated_at: None,
+        last_synced_at: None,
+        sync_state: lcc_catalog::SyncState::Synced,
+    }))
+    .unwrap();
+    let log = run_one_asset(&mut s, a, ("never", None));
+    assert_eq!(log, vec![format!("reuse {} r:as-4+u:r after Some(\"r:lr-9\")", ids[0])], "B's asset reused");
+
+    // a service that moved nothing leaves B as it was (modified, after another edit)
+    s.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    run_one_asset(&mut s, a, ("r:as-3+u:r", None));
+    assert_eq!(status(&mut s, b)["modified"], json!([ids[0]]));
+}

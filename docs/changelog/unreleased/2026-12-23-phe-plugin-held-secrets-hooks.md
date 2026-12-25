@@ -1,0 +1,5 @@
+## Fixes
+
+- **Plug-in jobs and secrets are bounded:** a job's held metadata edits are limited by the text they write across photos (64 MB), not only by the size of the call, so one call naming thousands of photos with a multi-megabyte caption fails with a message instead of exhausting memory; a plug-in keeps at most 256 secrets; and a catalog write a job doesn't hold is refused by the held-write host itself, whichever host the job runs over.
+- **Plug-in secrets are all deleted on removal:** a value typed into a `secret` setting is listed with the plug-in's other secrets, so removing the plug-in finds it even when the manifest no longer names the setting, and a later removal also deletes keys an earlier removal left pending while the secret store was locked. A damaged pending list is set aside, not overwritten.
+- **Plug-in hooks can remove photos:** `library.remove` from a program-end, watch or timer hook is relayed to the session like the hook's other catalog writes, instead of failing as "not available"; a job's summary says when a photo left the library rather than that it changed.

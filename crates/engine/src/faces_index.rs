@@ -605,235 +605,6 @@ impl Drop for Scanned {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rect(x: f64) -> Rect {
-        Rect { x0: x, y0: 0.1, x1: x + 0.2, y1: 0.4 }
-    }
-
-    fn temp(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("lc-faceindex-{name}-{}.bin", std::process::id()))
-    }
-
-    #[test]
-    fn embeddings_survive_a_save_and_load_and_append() {
-        let path = temp("roundtrip");
-        let _ = std::fs::remove_file(&path);
-        let mut a = Index::default();
-        a.reset("m@abc", 3, Some(path.clone()));
-        a.insert(7, &rect(0.1), vec![1.0, 0.0, 0.5]);
-        a.insert(8, &rect(0.3), vec![0.0, 1.0, 0.25]);
-        a.save().unwrap();
-        a.insert(9, &rect(0.5), vec![0.5, 0.5, 0.5]);
-        a.save().unwrap(); // appended
-        let mut b = Index::default();
-        b.reset("m@abc", 3, Some(path.clone()));
-        assert_eq!(b.len(), 3);
-        assert_eq!(b.get(8, &rect(0.3)).map(|e| e.to_vec()), Some(vec![0.0, 1.0, 0.25]));
-        assert!(b.contains(9, &rect(0.5)) && !b.contains(9, &rect(0.6)) && !b.contains(1, &rect(0.5)));
-        let _ = std::fs::remove_file(path);
-    }
-
-    /// Issue #1616: a cache written before every scan aligned the faces it embedded may hold faces cut by their box,
-    /// so it is not read; the file is written anew, with the new version, at the first save.
-    #[test]
-    fn a_cache_from_before_faces_were_always_aligned_is_embedded_again() {
-        // 2: box-cut in the scans that only embed; 3: loose regions box-cut everywhere
-        for old in [2u8, 3] {
-            let path = temp(&format!("oldversion{old}"));
-            let _ = std::fs::remove_file(&path);
-            let mut a = Index::default();
-            a.reset("m@abc+mirror", 3, Some(path.clone()));
-            a.insert(1, &rect(0.1), vec![1.0, 0.0, 0.0]);
-            a.save().unwrap();
-            let mut bytes = std::fs::read(&path).unwrap();
-            assert_eq!(&bytes[..4], b"LCFE", "the file starts with its magic");
-            bytes[4] = old;
-            std::fs::write(&path, &bytes).unwrap();
-            let mut b = Index::default();
-            b.reset("m@abc+mirror", 3, Some(path.clone()));
-            assert_eq!(b.len(), 0, "nothing of the version {old} file is used");
-            assert!(b.needs(1, &rect(0.1)), "so its one face is to be embedded again");
-            b.insert(2, &rect(0.3), vec![0.0, 1.0, 0.0]);
-            b.save().unwrap();
-            let mut again = Index::default();
-            again.reset("m@abc+mirror", 3, Some(path.clone()));
-            assert_eq!(again.len(), 1, "written fresh: the new face only, not appended after the old records");
-            assert!(again.contains(2, &rect(0.3)) && again.needs(1, &rect(0.1)));
-            let _ = std::fs::remove_file(path);
-        }
-    }
-
-    #[test]
-    fn another_model_a_damaged_file_or_a_torn_tail_are_handled() {
-        let path = temp("other");
-        let _ = std::fs::remove_file(&path);
-        let mut a = Index::default();
-        a.reset("m@abc", 3, Some(path.clone()));
-        a.insert(1, &rect(0.1), vec![1.0, 0.0, 0.0]);
-        a.insert(2, &rect(0.2), vec![0.0, 1.0, 0.0]);
-        a.save().unwrap();
-        // another model: nothing is loaded, and saving replaces the file for the new model
-        let mut other = Index::default();
-        other.reset("n@def", 4, Some(path.clone()));
-        assert_eq!(other.len(), 0);
-        other.insert(5, &rect(0.1), vec![1.0, 0.0, 0.0, 0.0]);
-        other.save().unwrap();
-        let mut again = Index::default();
-        again.reset("n@def", 4, Some(path.clone()));
-        assert_eq!(again.len(), 1);
-        let mut old = Index::default();
-        old.reset("m@abc", 3, Some(path.clone()));
-        assert_eq!(old.len(), 0, "the old model's records are gone");
-        // a torn last record loses only that record
-        let bytes = std::fs::read(&path).unwrap();
-        std::fs::write(&path, &bytes[..bytes.len() - 5]).unwrap();
-        let mut torn = Index::default();
-        torn.reset("n@def", 4, Some(path.clone()));
-        assert_eq!(torn.len(), 0);
-        // garbage of every kind is ignored
-        for junk in [Vec::new(), b"LCFE".to_vec(), b"LCFE\x01\xff\xff".to_vec(), vec![0xff; 200], b"LCFE\x02\x00\x00".to_vec()] {
-            std::fs::write(&path, &junk).unwrap();
-            let mut j = Index::default();
-            j.reset("n@def", 4, Some(path.clone()));
-            assert_eq!(j.len(), 0);
-        }
-        // and a missing file is fine
-        let _ = std::fs::remove_file(&path);
-        let mut m = Index::default();
-        m.reset("n@def", 4, Some(path.clone()));
-        assert_eq!(m.len(), 0);
-    }
-
-    #[test]
-    fn non_finite_boxes_and_vectors_do_not_break_the_keys() {
-        assert_eq!(region_key(&Rect { x0: f64::NAN, y0: f64::INFINITY, x1: 1e300, y1: -1e300 }), [0, 0, 10_000_000, -10_000_000]);
-        let path = temp("nan");
-        let _ = std::fs::remove_file(&path);
-        let mut a = Index::default();
-        a.reset("m@abc", 2, Some(path.clone()));
-        a.insert(1, &rect(0.1), vec![f32::NAN, 1.0]);
-        a.save().unwrap();
-        let mut b = Index::default();
-        b.reset("m@abc", 2, Some(path.clone()));
-        assert_eq!(b.len(), 0, "a non-finite vector is not loaded back");
-        let _ = std::fs::remove_file(path);
-    }
-
-    /// A cache past 1 GiB (about half a million faces of a 512-number model) is still read, and later saves append to
-    /// it instead of starting it over with only this session's faces (issue #2997).
-    #[test]
-    fn a_cache_larger_than_a_gibibyte_is_still_loaded_and_appended_to() {
-        let path = temp("large");
-        let _ = std::fs::remove_file(&path);
-        let dim = 512;
-        let mut a = Index::default();
-        a.reset("m@abc", dim, Some(path.clone()));
-        a.insert(7, &rect(0.1), vec![0.5; dim]);
-        a.save().unwrap();
-        drop(a);
-        // grow the file (sparsely) by whole zero records to just past 1 GiB
-        let record = 8 + 16 + 16 + dim as u64 * 4;
-        let len = std::fs::metadata(&path).unwrap().len();
-        let records = ((1u64 << 30) - len) / record + 2;
-        let grown = len + records * record;
-        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(grown).unwrap();
-        let mut b = Index::default();
-        b.reset("m@abc", dim, Some(path.clone()));
-        assert!(b.contains(7, &rect(0.1)), "photo 7's embedding is loaded");
-        assert!(!b.needs(7, &rect(0.1)));
-        b.insert(8, &rect(0.3), vec![0.25; dim]);
-        b.save().unwrap();
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), grown + record, "the new face is appended");
-        drop(b);
-        let _ = std::fs::remove_file(path);
-    }
-
-    /// The faces and the search of a photo whose file was replaced are dropped from the files too, not only from memory:
-    /// they don't come back at the next launch (issue #1524).
-    #[test]
-    fn a_forgotten_photo_stays_forgotten_after_reloading() {
-        let dir = std::env::temp_dir().join(format!("lc-faces-forget-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (emb, scan) = (dir.join("face-embeddings.bin"), dir.join("face-scanned.bin"));
-        let mut a = Index::default();
-        a.reset("m@abc", 2, Some(emb.clone()));
-        a.insert(1, &rect(0.1), vec![1.0, 0.0]);
-        a.insert(2, &rect(0.1), vec![0.0, 1.0]);
-        a.save().unwrap();
-        a.forget_photo(1);
-        assert!(a.has_unsaved());
-        a.save().unwrap();
-        a.insert(3, &rect(0.1), vec![1.0, 1.0]);
-        a.save().unwrap();
-        let mut b = Index::default();
-        b.reset("m@abc", 2, Some(emb));
-        assert!(!b.contains(1, &rect(0.1)) && b.contains(2, &rect(0.1)) && b.contains(3, &rect(0.1)));
-        let mut s = Scanned::default();
-        s.reset(Some(scan.clone()));
-        s.insert(1);
-        s.insert(2);
-        s.save().unwrap();
-        s.remove(1);
-        assert!(s.has_unsaved());
-        s.save().unwrap();
-        s.insert(3);
-        s.save().unwrap();
-        let mut t = Scanned::default();
-        t.reset(Some(scan));
-        assert!(!t.contains(1) && t.contains(2) && t.contains(3));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A torn last record (a crash or a full disk while appending) does not shift the records appended after it
-    /// (issue #2129).
-    #[test]
-    fn records_appended_after_a_torn_tail_stay_aligned() {
-        let dir = std::env::temp_dir().join(format!("lc-faces-torn-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let (emb, scan) = (dir.join("face-embeddings.bin"), dir.join("face-scanned.bin"));
-        let junk = |p: &Path| {
-            let mut f = std::fs::OpenOptions::new().append(true).open(p).unwrap();
-            f.write_all(&[0x3f; 5]).unwrap();
-        };
-        let mut a = Index::default();
-        a.reset("m@abc", 3, Some(emb.clone()));
-        a.insert(7, &rect(0.1), vec![1.0, 0.0, 0.5]);
-        a.save().unwrap();
-        drop(a);
-        junk(&emb);
-        let mut b = Index::default();
-        b.reset("m@abc", 3, Some(emb.clone()));
-        b.insert(9, &rect(0.5), vec![0.5, 0.25, 0.125]);
-        b.save().unwrap();
-        drop(b);
-        let mut c = Index::default();
-        c.reset("m@abc", 3, Some(emb));
-        assert_eq!(c.len(), 2);
-        assert_eq!(c.get(7, &rect(0.1)).map(|e| e.to_vec()), Some(vec![1.0, 0.0, 0.5]));
-        assert_eq!(c.get(9, &rect(0.5)).map(|e| e.to_vec()), Some(vec![0.5, 0.25, 0.125]));
-        let mut s = Scanned::default();
-        s.reset(Some(scan.clone()));
-        s.insert(42);
-        s.save().unwrap();
-        drop(s);
-        junk(&scan);
-        let mut t = Scanned::default();
-        t.reset(Some(scan.clone()));
-        t.insert(43);
-        t.save().unwrap();
-        drop(t);
-        let mut u = Scanned::default();
-        u.reset(Some(scan));
-        assert!(u.contains(42) && u.contains(43) && u.len() == 2);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 /// The work a one-shot face maintenance scan does in addition to the continuous library indexer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FaceScanMode {
@@ -1090,5 +861,234 @@ impl FacesState {
         self.suggestions.forget_photo(id.0);
         self.scanned.remove(id.0);
         self.scan_failed.remove(&id.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: f64) -> Rect {
+        Rect { x0: x, y0: 0.1, x1: x + 0.2, y1: 0.4 }
+    }
+
+    fn temp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("lc-faceindex-{name}-{}.bin", std::process::id()))
+    }
+
+    #[test]
+    fn embeddings_survive_a_save_and_load_and_append() {
+        let path = temp("roundtrip");
+        let _ = std::fs::remove_file(&path);
+        let mut a = Index::default();
+        a.reset("m@abc", 3, Some(path.clone()));
+        a.insert(7, &rect(0.1), vec![1.0, 0.0, 0.5]);
+        a.insert(8, &rect(0.3), vec![0.0, 1.0, 0.25]);
+        a.save().unwrap();
+        a.insert(9, &rect(0.5), vec![0.5, 0.5, 0.5]);
+        a.save().unwrap(); // appended
+        let mut b = Index::default();
+        b.reset("m@abc", 3, Some(path.clone()));
+        assert_eq!(b.len(), 3);
+        assert_eq!(b.get(8, &rect(0.3)).map(|e| e.to_vec()), Some(vec![0.0, 1.0, 0.25]));
+        assert!(b.contains(9, &rect(0.5)) && !b.contains(9, &rect(0.6)) && !b.contains(1, &rect(0.5)));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Issue #1616: a cache written before every scan aligned the faces it embedded may hold faces cut by their box,
+    /// so it is not read; the file is written anew, with the new version, at the first save.
+    #[test]
+    fn a_cache_from_before_faces_were_always_aligned_is_embedded_again() {
+        // 2: box-cut in the scans that only embed; 3: loose regions box-cut everywhere
+        for old in [2u8, 3] {
+            let path = temp(&format!("oldversion{old}"));
+            let _ = std::fs::remove_file(&path);
+            let mut a = Index::default();
+            a.reset("m@abc+mirror", 3, Some(path.clone()));
+            a.insert(1, &rect(0.1), vec![1.0, 0.0, 0.0]);
+            a.save().unwrap();
+            let mut bytes = std::fs::read(&path).unwrap();
+            assert_eq!(&bytes[..4], b"LCFE", "the file starts with its magic");
+            bytes[4] = old;
+            std::fs::write(&path, &bytes).unwrap();
+            let mut b = Index::default();
+            b.reset("m@abc+mirror", 3, Some(path.clone()));
+            assert_eq!(b.len(), 0, "nothing of the version {old} file is used");
+            assert!(b.needs(1, &rect(0.1)), "so its one face is to be embedded again");
+            b.insert(2, &rect(0.3), vec![0.0, 1.0, 0.0]);
+            b.save().unwrap();
+            let mut again = Index::default();
+            again.reset("m@abc+mirror", 3, Some(path.clone()));
+            assert_eq!(again.len(), 1, "written fresh: the new face only, not appended after the old records");
+            assert!(again.contains(2, &rect(0.3)) && again.needs(1, &rect(0.1)));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn another_model_a_damaged_file_or_a_torn_tail_are_handled() {
+        let path = temp("other");
+        let _ = std::fs::remove_file(&path);
+        let mut a = Index::default();
+        a.reset("m@abc", 3, Some(path.clone()));
+        a.insert(1, &rect(0.1), vec![1.0, 0.0, 0.0]);
+        a.insert(2, &rect(0.2), vec![0.0, 1.0, 0.0]);
+        a.save().unwrap();
+        // another model: nothing is loaded, and saving replaces the file for the new model
+        let mut other = Index::default();
+        other.reset("n@def", 4, Some(path.clone()));
+        assert_eq!(other.len(), 0);
+        other.insert(5, &rect(0.1), vec![1.0, 0.0, 0.0, 0.0]);
+        other.save().unwrap();
+        let mut again = Index::default();
+        again.reset("n@def", 4, Some(path.clone()));
+        assert_eq!(again.len(), 1);
+        let mut old = Index::default();
+        old.reset("m@abc", 3, Some(path.clone()));
+        assert_eq!(old.len(), 0, "the old model's records are gone");
+        // a torn last record loses only that record
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() - 5]).unwrap();
+        let mut torn = Index::default();
+        torn.reset("n@def", 4, Some(path.clone()));
+        assert_eq!(torn.len(), 0);
+        // garbage of every kind is ignored
+        for junk in [Vec::new(), b"LCFE".to_vec(), b"LCFE\x01\xff\xff".to_vec(), vec![0xff; 200], b"LCFE\x02\x00\x00".to_vec()] {
+            std::fs::write(&path, &junk).unwrap();
+            let mut j = Index::default();
+            j.reset("n@def", 4, Some(path.clone()));
+            assert_eq!(j.len(), 0);
+        }
+        // and a missing file is fine
+        let _ = std::fs::remove_file(&path);
+        let mut m = Index::default();
+        m.reset("n@def", 4, Some(path.clone()));
+        assert_eq!(m.len(), 0);
+    }
+
+    #[test]
+    fn non_finite_boxes_and_vectors_do_not_break_the_keys() {
+        assert_eq!(region_key(&Rect { x0: f64::NAN, y0: f64::INFINITY, x1: 1e300, y1: -1e300 }), [0, 0, 10_000_000, -10_000_000]);
+        let path = temp("nan");
+        let _ = std::fs::remove_file(&path);
+        let mut a = Index::default();
+        a.reset("m@abc", 2, Some(path.clone()));
+        a.insert(1, &rect(0.1), vec![f32::NAN, 1.0]);
+        a.save().unwrap();
+        let mut b = Index::default();
+        b.reset("m@abc", 2, Some(path.clone()));
+        assert_eq!(b.len(), 0, "a non-finite vector is not loaded back");
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A cache past 1 GiB (about half a million faces of a 512-number model) is still read, and later saves append to
+    /// it instead of starting it over with only this session's faces (issue #2997).
+    #[test]
+    fn a_cache_larger_than_a_gibibyte_is_still_loaded_and_appended_to() {
+        let path = temp("large");
+        let _ = std::fs::remove_file(&path);
+        let dim = 512;
+        let mut a = Index::default();
+        a.reset("m@abc", dim, Some(path.clone()));
+        a.insert(7, &rect(0.1), vec![0.5; dim]);
+        a.save().unwrap();
+        drop(a);
+        // grow the file (sparsely) by whole zero records to just past 1 GiB
+        let record = 8 + 16 + 16 + dim as u64 * 4;
+        let len = std::fs::metadata(&path).unwrap().len();
+        let records = ((1u64 << 30) - len) / record + 2;
+        let grown = len + records * record;
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(grown).unwrap();
+        let mut b = Index::default();
+        b.reset("m@abc", dim, Some(path.clone()));
+        assert!(b.contains(7, &rect(0.1)), "photo 7's embedding is loaded");
+        assert!(!b.needs(7, &rect(0.1)));
+        b.insert(8, &rect(0.3), vec![0.25; dim]);
+        b.save().unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), grown + record, "the new face is appended");
+        drop(b);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The faces and the search of a photo whose file was replaced are dropped from the files too, not only from memory:
+    /// they don't come back at the next launch (issue #1524).
+    #[test]
+    fn a_forgotten_photo_stays_forgotten_after_reloading() {
+        let dir = std::env::temp_dir().join(format!("lc-faces-forget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (emb, scan) = (dir.join("face-embeddings.bin"), dir.join("face-scanned.bin"));
+        let mut a = Index::default();
+        a.reset("m@abc", 2, Some(emb.clone()));
+        a.insert(1, &rect(0.1), vec![1.0, 0.0]);
+        a.insert(2, &rect(0.1), vec![0.0, 1.0]);
+        a.save().unwrap();
+        a.forget_photo(1);
+        assert!(a.has_unsaved());
+        a.save().unwrap();
+        a.insert(3, &rect(0.1), vec![1.0, 1.0]);
+        a.save().unwrap();
+        let mut b = Index::default();
+        b.reset("m@abc", 2, Some(emb));
+        assert!(!b.contains(1, &rect(0.1)) && b.contains(2, &rect(0.1)) && b.contains(3, &rect(0.1)));
+        let mut s = Scanned::default();
+        s.reset(Some(scan.clone()));
+        s.insert(1);
+        s.insert(2);
+        s.save().unwrap();
+        s.remove(1);
+        assert!(s.has_unsaved());
+        s.save().unwrap();
+        s.insert(3);
+        s.save().unwrap();
+        let mut t = Scanned::default();
+        t.reset(Some(scan));
+        assert!(!t.contains(1) && t.contains(2) && t.contains(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A torn last record (a crash or a full disk while appending) does not shift the records appended after it
+    /// (issue #2129).
+    #[test]
+    fn records_appended_after_a_torn_tail_stay_aligned() {
+        let dir = std::env::temp_dir().join(format!("lc-faces-torn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (emb, scan) = (dir.join("face-embeddings.bin"), dir.join("face-scanned.bin"));
+        let junk = |p: &Path| {
+            let mut f = std::fs::OpenOptions::new().append(true).open(p).unwrap();
+            f.write_all(&[0x3f; 5]).unwrap();
+        };
+        let mut a = Index::default();
+        a.reset("m@abc", 3, Some(emb.clone()));
+        a.insert(7, &rect(0.1), vec![1.0, 0.0, 0.5]);
+        a.save().unwrap();
+        drop(a);
+        junk(&emb);
+        let mut b = Index::default();
+        b.reset("m@abc", 3, Some(emb.clone()));
+        b.insert(9, &rect(0.5), vec![0.5, 0.25, 0.125]);
+        b.save().unwrap();
+        drop(b);
+        let mut c = Index::default();
+        c.reset("m@abc", 3, Some(emb));
+        assert_eq!(c.len(), 2);
+        assert_eq!(c.get(7, &rect(0.1)).map(|e| e.to_vec()), Some(vec![1.0, 0.0, 0.5]));
+        assert_eq!(c.get(9, &rect(0.5)).map(|e| e.to_vec()), Some(vec![0.5, 0.25, 0.125]));
+        let mut s = Scanned::default();
+        s.reset(Some(scan.clone()));
+        s.insert(42);
+        s.save().unwrap();
+        drop(s);
+        junk(&scan);
+        let mut t = Scanned::default();
+        t.reset(Some(scan.clone()));
+        t.insert(43);
+        t.save().unwrap();
+        drop(t);
+        let mut u = Scanned::default();
+        u.reset(Some(scan));
+        assert!(u.contains(42) && u.contains(43) && u.len() == 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

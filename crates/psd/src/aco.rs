@@ -6,12 +6,12 @@
 //! Unknown color spaces are preserved verbatim for round-trip.
 
 use crate::error::{PsdError, Result};
-use crate::io::{Reader, WriteExt};
+use crate::io::{Reader, WriteExt, read_utf16_name};
 
 /// Most swatches in one file (the counts are 16-bit).
 pub const MAX_SWATCHES: usize = u16::MAX as usize;
 /// Longest name read or written, in UTF-16 code units (Photoshop's own limit is far lower).
-pub const MAX_NAME_UNITS: usize = 1024;
+pub const MAX_NAME_UNITS: usize = crate::io::MAX_NAME_UNITS;
 
 /// Colour space ids of the `.aco` colour record.
 pub mod space {
@@ -109,19 +109,7 @@ fn read_record(r: &mut Reader<'_>) -> Result<AcoColor> {
 
 fn read_name(r: &mut Reader<'_>) -> Result<String> {
     let n = u64::from(r.u32()?);
-    r.check_count(n, 2)?;
-    let n = usize::try_from(n).map_err(|_| PsdError::LimitExceeded("swatch name length"))?;
-    let mut units = Vec::with_capacity(n.min(MAX_NAME_UNITS));
-    for _ in 0..n {
-        let u = r.u16()?;
-        if units.len() < MAX_NAME_UNITS {
-            units.push(u);
-        }
-    }
-    while units.last() == Some(&0) {
-        units.pop();
-    }
-    Ok(String::from_utf16_lossy(&units))
+    Ok(read_utf16_name(r, n, MAX_NAME_UNITS)?.text)
 }
 
 fn read_section(r: &mut Reader<'_>, named: bool) -> Result<Vec<AcoSwatch>> {
@@ -159,7 +147,8 @@ pub fn parse(data: &[u8]) -> Result<AcoFile> {
 }
 
 /// Write an `.aco` file: a version 1 section followed by a version 2 section with the names,
-/// as Photoshop writes them. Fails when there are more than [`MAX_SWATCHES`] swatches.
+/// as Photoshop writes them. Fails when there are more than [`MAX_SWATCHES`] swatches. A name
+/// longer than [`MAX_NAME_UNITS`] units is cut there (never inside a surrogate pair) without an error.
 pub fn write(swatches: &[AcoSwatch]) -> Result<Vec<u8>> {
     let count = u16::try_from(swatches.len()).map_err(|_| PsdError::LimitExceeded("an .aco file holds at most 65535 swatches"))?;
     let mut out = Vec::with_capacity(8 + swatches.len() * 40);
@@ -280,5 +269,31 @@ mod tests {
     fn too_many_swatches_is_an_error() {
         let many = vec![AcoSwatch { name: String::new(), color: AcoColor::Gray(0) }; MAX_SWATCHES + 1];
         assert!(write(&many).is_err());
+    }
+
+    #[test]
+    fn a_version_2_section_header_after_version_1_is_taken_as_version_2() {
+        // Pins the boundary: after a whole v1 section, `00 02` plus a count starts a v2 section.
+        // Three trailing bytes are padding, whatever they are; four bytes `00 02 00 00` are an
+        // empty v2 section, and an empty v2 section replaces the v1 swatches (Photoshop reads v2).
+        let v1 = [0u8, 1, 0, 1, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0];
+        for (tail, swatches, names) in [(&[0u8, 2, 0][..], 1usize, false), (&[0, 0, 0, 0], 1, false), (&[0, 2, 0, 0], 0, true)] {
+            let mut bytes = v1.to_vec();
+            bytes.extend_from_slice(tail);
+            let f = parse(&bytes).unwrap();
+            assert_eq!((f.swatches.len(), f.has_names), (swatches, names), "tail {tail:?}");
+        }
+        // A truncated v2 section after a good v1 section fails the whole file (documented).
+        let mut bytes = v1.to_vec();
+        bytes.extend_from_slice(&[0, 2, 0, 1, 0, 0]);
+        assert!(parse(&bytes).is_err());
+    }
+
+    #[test]
+    fn the_swatch_count_limit_is_inclusive() {
+        let all = vec![AcoSwatch { name: String::new(), color: AcoColor::Gray(1) }; MAX_SWATCHES];
+        let bytes = write(&all).unwrap();
+        assert_eq!(parse(&bytes).unwrap().swatches.len(), 65535);
+        assert!(write(&vec![all[0].clone(); 65536]).is_err());
     }
 }

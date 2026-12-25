@@ -96,7 +96,11 @@ const DROP_PROXY_THUMB_SOURCES: bool = cfg!(target_os = "android");
 /// moved. The same pass keys every kept picture by what its render depends on that survives a restart ([`KeyTerms`]),
 /// which is another key for a photo with a denoised picture, a Content-Aware fill or an AI mask, or whose original is not
 /// there (a smart preview or a thumbnail stands in for it: [`StandIn`]).
-pub const RENDER_CACHE_VERSION: u64 = 101;
+///
+/// 102: the raw-decoder fixes of review 20261223-2029 changed what some raws decode to, with no setting changed: Sony
+/// SRF image area and as-shot white balance, Canon sRAW as-shot white balance and aspect crop, and some white and black
+/// levels.
+pub const RENDER_CACHE_VERSION: u64 = 102;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -1265,6 +1269,8 @@ pub struct MediaCache {
     full: Vec<(PhotoId, DecodedSource, u64)>,
     /// How many full-resolution originals to keep (LRU, at least one).
     full_capacity: usize,
+    /// Originals a view holds on to, the most wanted first ([`Self::set_kept_originals`]).
+    kept: Vec<PhotoId>,
     /// The photo the loupe shows ([`Self::set_on_screen`]): its original is not evicted for the budget.
     on_screen: Option<PhotoId>,
     /// How many previews to keep (LRU).
@@ -1393,6 +1399,7 @@ impl Default for MediaCache {
             previews: Vec::new(),
             full: Vec::new(),
             full_capacity: 1,
+            kept: Vec::new(),
             on_screen: None,
             preview_capacity: 0,
             budget,
@@ -1484,10 +1491,25 @@ impl MediaCache {
         }
     }
 
+    /// The originals a view holds on to (Survey's), the most wanted first. The budget does not evict them, and past
+    /// the capacity the others go first (the least recently used), then the last of these. The caller lists no more
+    /// than fit the budget.
+    pub fn set_kept_originals(&mut self, ids: Vec<PhotoId>) {
+        self.kept = ids;
+    }
+
     fn trim_full(&mut self) {
         while self.full.len() > self.full_capacity {
-            let oldest = self.full.iter().enumerate().min_by_key(|(_, e)| e.2).map(|(i, _)| i).unwrap_or(0);
-            self.full.remove(oldest);
+            // (`None`, not kept, sorts after every kept place when reversed: it goes first)
+            let kept = &self.kept;
+            let goes = self
+                .full
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, e)| (kept.iter().position(|id| *id == e.0).unwrap_or(usize::MAX), std::cmp::Reverse(e.2)))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            self.full.remove(goes);
         }
     }
 
@@ -1525,7 +1547,7 @@ impl MediaCache {
             let candidates = [
                 self.thumbs.oldest_tick().map(|t| (t, 0)),
                 self.previews.iter().filter(|e| Some(e.2) != newest_preview).map(|e| e.2).min().map(|t| (t, 1)),
-                self.full.iter().filter(|e| Some(e.0) != self.on_screen).map(|e| e.2).min().map(|t| (t, 2)),
+                self.full.iter().filter(|e| Some(e.0) != self.on_screen && !self.kept.contains(&e.0)).map(|e| e.2).min().map(|t| (t, 2)),
                 self.rendered.oldest_tick().map(|t| (t, 3)),
             ];
             let Some((tick, which)) = candidates.into_iter().flatten().min() else { break };
@@ -2069,6 +2091,8 @@ pub struct RenderJob {
     /// crop decodes a preview-sized source, which must not push the loupe's preview out of the
     /// few the session keeps (its result goes to the thumbnail cache anyway; issue #1197).
     pub discard_source: bool,
+    /// Only decode the source and hand it back for the session's cache; nothing is rendered ([`RenderJob::load_only`]).
+    pub load_only: bool,
     /// Shrink a full-quality result to fit this size (physical pixels) with a Lanczos filter once
     /// it is rendered. The loupe renders a little larger than it is drawn (its edge is rounded up
     /// to a 64 px step) and the window would otherwise shrink the texture with 2-tap bilinear sampling, which blurs fine detail at
@@ -2386,6 +2410,12 @@ impl RenderJob {
         self
     }
 
+    /// Decode the source and render nothing: an original made ready ahead of the view that needs it.
+    pub fn load_only(mut self) -> Self {
+        self.load_only = true;
+        self
+    }
+
     pub fn draft(mut self) -> Self {
         if self.request.quality != Quality::Draft {
             self.request.quality = Quality::Draft;
@@ -2547,6 +2577,24 @@ impl RenderJob {
 
     /// The photo's render.
     fn run_photo(self) -> RenderResult {
+        if self.load_only {
+            return match self.source.load_source() {
+                Ok(source) => RenderResult {
+                    loaded: (!matches!(self.source, SourceRef::Loaded(_)))
+                        .then(|| DecodedSource { built_on_arrival: self.built_on_arrival(), ..source }),
+                    rendered: Ok(Rendered {
+                        image: Rgba8 { width: 0, height: 0, data: Vec::new() },
+                        histogram: Histogram::of_srgb8(&Rgba8 { width: 0, height: 0, data: Vec::new() }),
+                        deep: None,
+                        warnings: Vec::new(),
+                        coverage: None,
+                        alpha: None,
+                    }),
+                    ..self.failed(String::new())
+                },
+                Err(e) => self.failed(e),
+            };
+        }
         // the loupe: a cached view render of these settings at least this big is the render (a
         // built preview, or the render kept from an earlier visit, is not rendered again)
         if let Some((mut image, full)) = self.cached_view_parts() {
@@ -4261,6 +4309,7 @@ impl crate::Session {
             hdr_texels: None,
             superseded: None,
             discard_source,
+            load_only: false,
             larger_face_keys: Vec::new(),
         })
     }
@@ -4372,6 +4421,7 @@ impl crate::Session {
             hdr_texels: None,
             superseded: None,
             discard_source: false,
+            load_only: false,
             latest: None,
             kept: None,
             placement: None,
@@ -4450,6 +4500,7 @@ impl crate::Session {
             hdr_texels: None,
             superseded: None,
             discard_source: false,
+            load_only: false,
             latest: None,
             kept: None,
             placement: None,
@@ -6145,6 +6196,27 @@ mod tests {
         };
         s.media.insert(p.id, SourceLevel::Full, Arc::new(Rgb32f::from_fn(w, h, px)));
         (s, p.id, w, h)
+    }
+
+    #[test]
+    fn kept_originals_outlast_the_budget_and_are_given_up_last() {
+        let img = |w: usize| Arc::new(Rgb32f::new(w, w));
+        let mut m = MediaCache::default();
+        m.set_full_capacity(3);
+        m.set_kept_originals(vec![PhotoId(1), PhotoId(2)]);
+        for id in 1..=3 {
+            m.insert(PhotoId(id), SourceLevel::Full, img(500));
+        }
+        // one over the capacity: the one not kept goes first, although it isn't the oldest
+        m.insert(PhotoId(4), SourceLevel::Full, img(500));
+        let held = |m: &MediaCache| (1..=4).filter(|id| m.has_source(PhotoId(*id), SourceLevel::Full)).collect::<Vec<_>>();
+        assert_eq!(held(&m), [1, 2, 4]);
+        // the budget takes what isn't kept
+        m.set_budget(0);
+        assert_eq!(held(&m), [1, 2]);
+        // then the last of the kept
+        m.set_full_capacity(1);
+        assert_eq!(held(&m), [1]);
     }
 
     /// A photo with no original (a synced one) but a smart preview in the sharded place gets its grid thumbnail
