@@ -259,3 +259,24 @@ fn read_photos_and_videos_are_written_as_before() {
     f.edit(f.cut_off, 2);
     assert!(f.sidecar(f.cut_off).exists(), "a video has no content hash to wait for");
 }
+
+/// A photo that is only browsed was never a catalog's: with sidecars for browsed photos on it is written at once, whether
+/// or not the browse recorded a content hash for it (nothing would read it later).
+#[test]
+fn a_browsed_photo_without_a_hash_is_written_at_once() {
+    for background in [false, true] {
+        let mut f = Later::new(&format!("later-hold-browsed-{background}"), true);
+        f.s.xmp.write_browsed = true;
+        f.s.set_background_sidecar_writes(background);
+        let file = f.dir.join("browsed.png");
+        write_png(&file, 9);
+        let id = f.s.catalog.alloc_photo_id();
+        let mut p = Photo::new(id, Source::File { path: file.to_string_lossy().into() }, "browsed.png", "PNG", 40, 24, "2026-01-01");
+        p.local = true;
+        f.s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        f.edit(id, 2);
+        f.s.set_background_sidecar_writes(false);
+        let written = std::fs::read_to_string(f.sidecar(id)).expect("a browsed photo's sidecar");
+        assert!(written.contains("<xmp:Rating>2</xmp:Rating>"), "background = {background}: {written}");
+    }
+}
