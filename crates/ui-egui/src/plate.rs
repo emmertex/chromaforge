@@ -148,7 +148,7 @@ pub fn show_setup(app: &mut crate::LccApp, ctx: &egui::Context) {
     let t = crate::theme::Tokens::get(ctx);
     let mut actions: Vec<(&str, Value)> = Vec::new();
     let window_id = egui::Id::new("identity-plate-setup");
-    let mut open = true;
+    let mut open = !crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, window_id);
     let shown = egui::Window::new(crate::i18n::tr("Identity Plate Editor"))
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))

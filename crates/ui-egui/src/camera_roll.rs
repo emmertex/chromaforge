@@ -152,14 +152,15 @@ pub fn prompt(app: &mut LccApp, ctx: &egui::Context) {
         return;
     }
     let t = Tokens::get(ctx);
-    let mut choice = None;
+    let id = egui::Id::new("camera-roll-prompt");
+    let mut choice = crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, id).then_some(false);
     let frame = crate::dialog_frame::card_frame(ctx);
     let shown = egui::Window::new(crate::i18n::tr("Add Your Camera Roll?"))
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
         .frame(frame)
-        .held(crate::dialog_window::Kind::Question, egui::Id::new("camera-roll-prompt"), 436.0)
+        .held(crate::dialog_window::Kind::Question, id, 436.0)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr("Add Your Camera Roll?"), None);

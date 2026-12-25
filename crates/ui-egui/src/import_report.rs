@@ -355,7 +355,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let Some(report) = app.import_report.as_mut().filter(|r| r.open) else { return };
     let t = Tokens::get(ctx);
     let id = egui::Id::new("import-warnings");
-    let mut open = true;
+    let mut open = !crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, id);
     let mut chosen: Option<Vec<u64>> = None;
     let (mut copy, mut save, mut close) = (false, false, false);
     let mut closed = false;

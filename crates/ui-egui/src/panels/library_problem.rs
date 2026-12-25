@@ -870,9 +870,34 @@ pub fn offer_list(app: &mut LccApp) -> Result<(), String> {
     Ok(())
 }
 
-/// The launch list on screen (no dialog over it, e.g. New Library's name).
+/// Something the launch list gives way to: the window restoring a catalog, and the restore itself.
+#[cfg(not(target_arch = "wasm32"))]
+fn restoring(app: &LccApp) -> bool {
+    app.session.restore_running() || matches!(app.catalog_ui.dialog, Some(crate::catalog_ui::CatalogDialog::RestoreCatalog(_)))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn restoring(_: &LccApp) -> bool {
+    false
+}
+
+/// A card of [`crate::panels::notices::show`], the module's key list or Getting Started is over the launch list: the keys
+/// aren't the list's.
+fn card_over(app: &LccApp) -> bool {
+    app.help.open
+        || app.onboarding.wizard.is_some()
+        || app.quit_prompt.is_some()
+        || app.task_drain.is_some()
+        || !app.notices.is_empty()
+        || app.session.backup_running()
+}
+
+/// The launch list on screen with nothing over it (New Library's name, a quit question, a notice).
 fn chooser_shown(app: &LccApp) -> Option<&Chooser> {
-    let p = app.library_problem.as_ref().filter(|p| !p.dismissed)?;
+    let p = app.library_problem.as_ref().filter(|p| !p.dismissed && !p.opening && !p.upgrading)?;
+    if restoring(app) || card_over(app) {
+        return None;
+    }
     p.chooser.as_ref().filter(|_| app.ui.dialog.is_none())
 }
 
@@ -1252,8 +1277,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         return;
     }
     // (the restore window it opened, and the restore itself, go first; this comes back if the catalog still isn't open)
-    #[cfg(not(target_arch = "wasm32"))]
-    if app.session.restore_running() || matches!(app.catalog_ui.dialog, Some(crate::catalog_ui::CatalogDialog::RestoreCatalog(_))) {
+    if restoring(app) {
         return;
     }
     if let Some(chooser) = &problem.chooser {

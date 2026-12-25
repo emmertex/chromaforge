@@ -1237,14 +1237,19 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             refresh_page(app, &mut s, e);
         }
         let mut market = super::marketplace::begin(s.outer == Outer::Marketplace);
-        // Esc answers the Marketplace's signer question first (its Cancel); closes the window only with none up
+        // Esc answers an update's question or the Marketplace's signer question first (its Cancel); closes the window only with none up
         // (a question is a layer over the manager, but the manager takes the Esc that answers it)
-        let esc = if super::marketplace::asking(&market) || s.update_ask.is_some() {
-            crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx)
-        } else {
-            crate::dialog_frame::esc_closes_in(app.ui.dialog.is_some(), app.text_focus, ctx, key())
-        };
-        let open = !esc || super::marketplace::esc_answers(&mut market);
+        let mut own = vec![key()];
+        if super::marketplace::asking(&market) {
+            own.push(super::marketplace::signer_key());
+        }
+        if s.update_ask.is_some() {
+            own.push(update_ask_key());
+        }
+        // (any other window on top, such as Allow Permission, keeps the Esc from the manager)
+        let on_top = crate::widgets::top_modal(ctx).is_none_or(|top| own.contains(&top.id));
+        let esc = on_top && crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx);
+        let open = !esc || s.update_ask.take().is_some() || super::marketplace::esc_answers(&mut market);
         let mut closed = false;
         let shown = egui::Window::new(tr("Plug-in Manager"))
             .title_bar(false)
@@ -1377,8 +1382,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             None => {}
         }
     }
-    approval_ui(ctx, &mut s, &installs, &mut actions);
-    dialog_ui(ctx, &mut s, &mut actions);
+    approval_ui(ctx, app.text_focus, &mut s, &installs, &mut actions);
+    dialog_ui(ctx, app.text_focus, &mut s, &mut actions);
     update_ask_ui(ctx, &mut s, &mut actions);
     for (id, p) in actions {
         s.message.clear();
@@ -1582,6 +1587,7 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
         ctx.request_repaint_after(std::time::Duration::try_from_secs_f64((ALLOW_AFTER - waited).clamp(0.0, ALLOW_AFTER)).unwrap_or_default());
     }
     let window_id = key().with("ask");
+    // no Esc: Deny is saved for the plug-in, so a stray key must not give it
     let mut answer = None;
     let shown = egui::Window::new(tr("Allow Permission"))
         .title_bar(false)
@@ -1695,7 +1701,7 @@ fn toast_result(app: &mut LccApp, ctx: &egui::Context, v: &Value) {
 }
 
 /// The install dialog: each permission the plug-in may ask for, for information; new ones marked.
-fn approval_ui(ctx: &egui::Context, s: &mut State, installs: &Installs, actions: &mut Vec<(&'static str, Value)>) {
+fn approval_ui(ctx: &egui::Context, text_focus: bool, s: &mut State, installs: &Installs, actions: &mut Vec<(&'static str, Value)>) {
     let Some(pending) = s.pending.take() else { return };
     let m = pending.info.field("manifest").clone();
     let installed = pending.info.field("installed").clone();
@@ -1717,8 +1723,8 @@ fn approval_ui(ctx: &egui::Context, s: &mut State, installs: &Installs, actions:
     let downgrade = pending.info.field("downgrade").as_bool() == Some(true);
     // another signer than the pinned one, or none: installing is the user's yes to it
     let signer_changed = pending.info.field("matchesPin") == false;
-    let mut keep = true;
     let window_id = key().with("approve");
+    let mut keep = !crate::dialog_frame::esc_closes_in(false, text_focus, ctx, window_id);
     let shown = egui::Window::new(tr("Install Plug-in"))
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
@@ -1997,10 +2003,10 @@ impl Row {
     }
 }
 
-fn dialog_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static str, Value)>) {
+fn dialog_ui(ctx: &egui::Context, text_focus: bool, s: &mut State, actions: &mut Vec<(&'static str, Value)>) {
     let Some(mut d) = s.dialog.take() else { return };
-    let mut keep = true;
     let window_id = key().with("dialog");
+    let mut keep = !crate::dialog_frame::esc_closes_in(false, text_focus, ctx, window_id);
     let shown = egui::Window::new(d.label.clone())
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
@@ -2896,13 +2902,17 @@ fn saved_server_label(name: &str) -> String {
     tr_format!("Log in to the saved upload server {name} with its saved password or key", name = name)
 }
 
+fn update_ask_key() -> egui::Id {
+    key().with("update-ask")
+}
+
 /// The question an update asks when its file wants permission groups its feed didn't declare:
 /// what it asks for, then **Update Anyway** (downloaded and checked again, then installed; none
 /// of it is granted) or **Cancel**.
 fn update_ask_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static str, Value)>) {
     let Some(ask) = s.update_ask.take() else { return };
     let mut keep = true;
-    let window_id = key().with("update-ask");
+    let window_id = update_ask_key();
     let shown = egui::Window::new(tr("Update"))
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))

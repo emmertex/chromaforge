@@ -264,7 +264,7 @@ fn more_windows() -> Vec<(&'static str, fn(&mut Headless))> {
 }
 
 /// Thirty backups to choose from.
-fn backups() -> crate::restore_ui::Chosen {
+pub(crate) fn backups() -> crate::restore_ui::Chosen {
     crate::restore_ui::Chosen {
         folder: "/Users/me/Pictures/Backups".into(),
         backups: (0..30).map(|i| json!({"name": format!("backup {i}"), "path": "/nowhere"})).collect(),

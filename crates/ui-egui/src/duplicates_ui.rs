@@ -255,10 +255,14 @@ enum Action {
 }
 
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
+    if !app.duplicates.as_ref().is_some_and(|f| f.open) {
+        return;
+    }
+    let id = egui::Id::new("find-duplicates");
+    let esc = crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, id);
     let LccApp { duplicates, session, renderer, .. } = app;
     let Some(finder) = duplicates.as_mut().filter(|f| f.open) else { return };
     let t = Tokens::get(ctx);
-    let id = egui::Id::new("find-duplicates");
     #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
     let mut action: Option<Action> = None;
     let mut close = false;
@@ -441,7 +445,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
     }
-    if closed || close {
+    if closed || close || esc {
         finder.open = false;
         forget = true;
     }

@@ -142,6 +142,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let all = choices(app);
     let id = egui::Id::new("review-comments");
+    let esc = crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, id);
     let mut chosen: Option<u64> = None;
     let (mut again, mut closed) = (false, false);
     let current = app.review_comments.collection;
@@ -226,7 +227,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
     }
-    if closed {
+    if closed || esc {
         app.review_comments.open = false;
     }
     if let Some(a) = chosen.filter(|a| Some(*a) != current)

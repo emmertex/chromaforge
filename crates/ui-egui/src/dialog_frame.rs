@@ -608,8 +608,8 @@ pub fn card_header(ui: &mut Ui, title: &str, close: Option<&str>) -> bool {
 /// [`esc_closes`] for the window whose egui id is `id`: Esc is its only when it is the top modal window (one Esc closes
 /// only the top of several windows; [`crate::widgets::esc_for`]).
 pub fn esc_closes_in(app_dialog_open: bool, text_focus: bool, ctx: &egui::Context, id: egui::Id) -> bool {
-    let own = egui::LayerId::new(egui::Order::Middle, id);
-    crate::widgets::esc_for(Some(own), crate::widgets::top_modal(ctx)) && esc_closes(app_dialog_open, text_focus, ctx)
+    // (by id: some windows, such as the camera-roll question, are in the foreground order)
+    crate::widgets::top_modal(ctx).is_none_or(|top| top.id == id) && esc_closes(app_dialog_open, text_focus, ctx)
 }
 
 pub fn esc_closes(app_dialog_open: bool, text_focus: bool, ctx: &egui::Context) -> bool {

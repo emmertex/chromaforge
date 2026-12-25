@@ -38,7 +38,7 @@ struct State {
 }
 
 /// Signer question's window id (under the Plug-in Manager's, like its other questions).
-fn signer_key() -> egui::Id {
+pub(super) fn signer_key() -> egui::Id {
     egui::Id::new("plugin-manager").with("signer")
 }
 

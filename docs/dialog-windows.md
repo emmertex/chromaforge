@@ -235,6 +235,16 @@ Before this rule, only these could be resized: Settings, the Presets and the Pro
 Duplicates, Import Warnings, Review Comments, Edit In Presets and a plug-in's own window, and Export in its width only.
 Every other form and content window in the table is new to it. No question could be, and none can now.
 
+## Esc
+
+Esc is the window's Cancel or Close, never its main action. `dialog_frame::esc_closes_in(false, app.text_focus, ctx, id)`,
+with the window's own id, is true when the window is on top, no field or dropdown has the keys and Esc was pressed; it
+takes the key. Do then what the window's Cancel or Close does. ⌘W on macOS sends the same Esc, and so does Back on
+Android, except to the windows `keyboard::close_tool_window` and `modern::back` close themselves.
+
+A window whose every answer is kept (Allow Permission: Deny is saved for the plug-in) takes no Esc. Say so in the manual
+(`reference/shortcuts.md`), and leave its row in `tests_dialogs.rs` out of `esc_closes`.
+
 ## Where a window opens
 
 **A window opens in the middle of the screen. A form or content the user has moved opens where they left it, until the

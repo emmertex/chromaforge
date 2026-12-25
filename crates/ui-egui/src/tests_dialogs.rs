@@ -323,7 +323,7 @@ pub(crate) fn window_rows() -> [(&'static str, Step, Step); 29] {
             "a plug-in update's question",
             |h| crate::panels::plugins::show_for_test(&h.view.ctx, "update"),
             |h| {
-                click(h, "button:pluginUpdateCancel");
+                assert!(!h.app.widgets.iter().any(|(w, _)| w == "button:pluginUpdateCancel"), "Esc cancels the question and leaves the manager open");
                 click(h, "plugin-manager:close");
             },
         ),
@@ -399,9 +399,14 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
         "New Catalog (a catalog dialog)",
         "the catalog chooser over the open library",
         "the Export sheet",
+        "Identity Plate Editor",
+        "Find Duplicates",
+        "Review Comments",
+        "Import Warnings",
+        "the camera-roll question",
         "Plug-in Manager",
-        // (Esc closes the manager under it, and the question with it)
-        "a plug-in update's question",
+        "Install Plug-in",
+        "A plug-in's own window",
         "Getting Started",
         "Edit In Presets",
         "Edit Photo",
