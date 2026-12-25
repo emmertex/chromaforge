@@ -746,6 +746,44 @@ fn particle_grain_field_matches() {
     check("grain field, window", &src, &info, &s, &req);
 }
 
+/// An actual Lens Blur render (the global blur with Boost, and a mask's) is the same from both renderers, whole
+/// and as a zoomed window: the GPU renderer runs the CPU's blur on the scene-linear image it reads back.
+#[test]
+fn lens_blur_renders_match() {
+    if !gpu() {
+        return;
+    }
+    let (w, h) = (640, 427);
+    let src = scene(3, w, h);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let global = DevelopSettings {
+        lens_blur: lcc_develop::LensBlur { enabled: true, amount: 80.0, boost: 60.0, focal_distance: 0.0, focal_range: 10.0, ..Default::default() },
+        ..Default::default()
+    };
+    let masked = DevelopSettings {
+        masks: vec![Mask {
+            components: vec![MaskComponent {
+                anchor: None,
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.9) },
+            }],
+            adjust: lcc_develop::LocalAdjustments { lens_blur: 80.0, lens_blur_boost: 60.0, ..Default::default() },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let window = lcc_pipeline::PixelWindow { x: 160, y: 120, w: 320, h: 200 };
+    for (name, s) in [("lens blur", global), ("lens blur in a mask", masked)] {
+        let full = RenderRequest::fit(w, h);
+        let plain = render(&src, &info, &DevelopSettings::default(), &full).image;
+        assert!(diff(&plain, &render(&src, &info, &s, &full).image).0 > 0.5, "{name}: the blur is visible");
+        check(name, &src, &info, &s, &full);
+        check(&format!("window: {name}"), &src, &info, &s, &RenderRequest { window: Some(window), ..full });
+    }
+}
+
 fn cases() -> Vec<(&'static str, Edit)> {
     vec![
         ("default", |_| {}),
