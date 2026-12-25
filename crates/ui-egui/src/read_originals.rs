@@ -122,17 +122,20 @@ pub fn tick(app: &mut LccApp) {
             cancel: Arc::new(AtomicBool::new(false)),
         })
         .clone();
+    // (which sidecars to look at, worked out here with the library: they are read with the files, off this thread)
+    let plan = read_originals::sidecar_plan(&app.session, &batch);
     let worker_cancel = cancel.clone();
     let stopped = cancel.clone();
     let work = move |task: lcc_engine::activity::TaskHandle| {
         task.progress(done_before, total);
         let mut reader = reader.lock().unwrap_or_else(PoisonError::into_inner);
-        let results = reader.read(batch, &next, &worker_cancel, &|done| task.progress(done_before.saturating_add(done as u64).min(total), total));
+        let mut results = reader.read(batch, &next, &worker_cancel, &|done| task.progress(done_before.saturating_add(done as u64).min(total), total));
+        let sidecars = read_originals::read_sidecars(&mut results, &plan, &worker_cancel);
         // (which of the files that couldn't be read aren't there: looked at here, off the UI thread)
         let away = read_originals::away(&results);
-        (results, away)
+        (results, away, sidecars)
     };
-    let done = move |app: &mut LccApp, _ctx: &egui::Context, (results, away): (Vec<_>, Vec<_>)| {
+    let done = move |app: &mut LccApp, _ctx: &egui::Context, (results, away, sidecars): (Vec<_>, Vec<_>, Vec<_>)| {
         if app.session.library_generation() != library {
             return;
         }
@@ -144,7 +147,7 @@ pub fn tick(app: &mut LccApp) {
             app.ui.originals.run = None;
         }
         read_originals::remember_away(&mut app.session, &away);
-        match read_originals::apply(&mut app.session, results) {
+        match read_originals::apply(&mut app.session, results, sidecars) {
             Ok(r) => {
                 for (id, same) in r.duplicates {
                     log::info!("reading originals: photo {} has the same file content as photo {}", id.0, same.0);

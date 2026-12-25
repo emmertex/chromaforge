@@ -17,6 +17,8 @@ fn session() -> Result<Session> {
             "2026-10-09",
         );
         photo.rating = rating;
+        // (an original that was read: automatic writing leaves one that wasn't alone)
+        photo.content_hash = Some(format!("hash-{id}"));
         s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) })?;
     }
     s.execute("library.sort", &json!({"key": "fileName", "ascending": true}))?;

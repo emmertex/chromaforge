@@ -3915,6 +3915,8 @@ pub(crate) fn orientation_change(from: lcc_geom::Orientation, to: lcc_geom::Orie
 }
 
 #[cfg(test)]
+mod tests_read_originals_sidecars;
+#[cfg(test)]
 mod tests_view_filter;
 #[cfg(test)]
 mod tests_view_follow;

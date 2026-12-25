@@ -1,0 +1,2 @@
+### Sidecars are compared when the originals are read later
+- A Lightroom catalog import that reads the originals afterwards in the background now compares each photo's XMP sidecar with the catalog's values once its original is read, as an import that reads them at once does. A sidecar that agrees starts in step; one that says something else is marked as a metadata conflict, so automatic writing no longer overwrites it unnoticed. `library.readOriginals` reports the count as `sidecarsDisagree`.

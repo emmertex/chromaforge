@@ -190,11 +190,10 @@ fn unowned_shared_stem_repair_does_not_block_healthy_jpeg_full_sidecar_save() {
     let mut photo = Photo::new(raw_id, Source::File { path: raw.to_string_lossy().into_owned() }, "old.CR3", "CR3", 4, 3, "");
     photo.kind = MediaKind::Raw;
     s.catalog.apply(Op::AddPhoto { photo: Box::new(photo) }).unwrap();
-    s.catalog
-        .apply(Op::AddPhoto {
-            photo: Box::new(Photo::new(jpeg_id, Source::File { path: jpeg.to_string_lossy().into_owned() }, "Trip.jpg", "JPEG", 4, 3, "")),
-        })
-        .unwrap();
+    // (an original that was read: automatic writing leaves one that wasn't alone)
+    let mut healthy = Photo::new(jpeg_id, Source::File { path: jpeg.to_string_lossy().into_owned() }, "Trip.jpg", "JPEG", 4, 3, "");
+    healthy.content_hash = Some("read".into());
+    s.catalog.apply(Op::AddPhoto { photo: Box::new(healthy) }).unwrap();
     let fs = PartialRename { sidecar: old.clone(), photo: moved };
     let plans = s.plan_rename_with(&fs, &[raw_id], "Trip", 1);
     assert!(s.execute_fn("photo.rename", |s| Ok(json!({"renamed": s.apply_rename_with(&fs, &plans)?}))).is_err());
