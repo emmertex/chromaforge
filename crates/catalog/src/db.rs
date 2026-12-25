@@ -1821,7 +1821,7 @@ impl CatalogDb {
                 }
             }
             drop(ff);
-            let written = imports_store::write(&txn, &self.base.imports, &cat.imports, full)?;
+            let written = imports_store::write(&txn, &self.base.imports, cat, full)?;
             stats.import_values_written = written.values;
             cleared = written.cleared;
 

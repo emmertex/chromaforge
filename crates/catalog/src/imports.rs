@@ -262,6 +262,23 @@ impl ImportHeader {
     pub fn is_consistent(&self) -> bool {
         self.cursor.phase().kind() == self.kind && self.source_stamp.is_well_formed()
     }
+
+    /// What stands in, in memory only, for a stored header that cannot be read: an unfinished import that names no source.
+    /// Its import is damaged ([`Catalog::import_is_damaged`]), so of this nothing is used but that the import is there and
+    /// can be forgotten. The store keeps the unreadable value until then.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn stand_in() -> ImportHeader {
+        ImportHeader {
+            source: String::new(),
+            source_stamp: SourceStamp { len: 0, head: Packed::default(), wal: None },
+            update_existing: false,
+            started: String::new(),
+            ordinal: 0,
+            kind: ImportKind::Import,
+            status: ImportStatus::Running,
+            cursor: Cursor::Masters { after: None },
+        }
+    }
 }
 
 /// The row of one source photo.
@@ -627,6 +644,16 @@ pub(crate) struct DamagedImports {
     pub(crate) damaged: BTreeSet<ImportId>,
     /// The chunks whose exceptions value could not be read, by import: lines of a report are missing for them.
     pub(crate) unread_exceptions: BTreeMap<ImportId, BTreeSet<ChunkNo>>,
+    /// The imports whose header is a stand-in ([`ImportHeader::stand_in`]); each is in `damaged` too.
+    pub(crate) no_header: BTreeSet<ImportId>,
+}
+
+impl DamagedImports {
+    fn over(&mut self, import: ImportId) {
+        self.damaged.remove(&import);
+        self.unread_exceptions.remove(&import);
+        self.no_header.remove(&import);
+    }
 }
 
 impl PartialEq for DamagedImports {
@@ -683,8 +710,8 @@ impl Catalog {
         self.imports.get(&id)
     }
 
-    /// Whether the import is damaged: it is not over, and when the library was opened one of its chunk or before-image
-    /// values could not be read, or its chunk numbers had a gap. Worked out then and held in memory, never stored. An
+    /// Whether the import is damaged: it is not over, and when the library was opened its header or one of its chunk or
+    /// before-image values could not be read, or its chunk numbers had a gap. Worked out then and held in memory, never stored. An
     /// exceptions value that could not be read does not count (it costs lines of a report, not data), and an import that
     /// is `Complete` or `Forgotten` is not damaged, whatever of its rows is missing: its way out must stay open.
     pub fn import_is_damaged(&self, id: ImportId) -> bool {
@@ -694,6 +721,19 @@ impl Catalog {
     /// Set by the load of the store: the imports it found damaged.
     pub(crate) fn set_damaged_imports(&mut self, damaged: BTreeSet<ImportId>) {
         self.damaged_imports.damaged = damaged;
+    }
+
+    /// Set by the load of the store: the imports whose header it could not read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_imports_without_header(&mut self, no_header: BTreeSet<ImportId>) {
+        self.damaged_imports.no_header = no_header;
+    }
+
+    /// Whether the import's header is a stand-in, which the store must not get in the place of the one it could not read
+    /// (the import would no longer be damaged at the next open).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn import_header_is_stand_in(&self, id: ImportId) -> bool {
+        self.damaged_imports.no_header.contains(&id)
     }
 
     /// Set by the load of the store: for each import the chunks whose exceptions value it could not read.
@@ -818,8 +858,7 @@ impl Catalog {
             // (what is dropped cannot come back: no inverse, and a batch refuses it)
             rec.before.clear();
             rec.exceptions.clear();
-            self.damaged_imports.damaged.remove(&import);
-            self.damaged_imports.unread_exceptions.remove(&import);
+            self.damaged_imports.over(import);
             return Ok(Op::Batch { ops: Vec::new() });
         }
         Ok(Op::ImportStatus { import, status: was })
@@ -827,8 +866,7 @@ impl Catalog {
 
     pub(crate) fn import_drop(&mut self, import: ImportId) -> Result<Op> {
         self.imports.remove(&import).ok_or_else(no_import)?;
-        self.damaged_imports.damaged.remove(&import);
-        self.damaged_imports.unread_exceptions.remove(&import);
+        self.damaged_imports.over(import);
         Ok(Op::Batch { ops: Vec::new() })
     }
 }

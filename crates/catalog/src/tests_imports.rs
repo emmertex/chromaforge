@@ -582,14 +582,29 @@ fn one_damaged_value_in_each_of_the_four_tables() {
             let (_j, c, r) = open_damaged(&s);
             assert!(r.unreadable >= 1, "{table}: counted, so Optimise is refused");
             if table == "header" {
-                assert!(c.import(A).is_none(), "an import with no readable header is not seen");
-                assert_eq!(r.unreadable, 1 + 3 + 3 + 3, "and its other values can't be placed: they are counted too");
-            } else {
-                assert!(c.import(A).is_some(), "{table}");
-                assert_eq!(c.import_is_damaged(A), damages, "{table}: only a chunk or before-image value makes an import damaged");
-                assert_eq!(r.unreadable, 1, "{table}");
+                let rec = c.import(A).unwrap();
+                assert_eq!((rec.chunks.len(), rec.before.len(), rec.exceptions.len()), (3, 3, 3), "the header costs only itself");
             }
+            assert!(c.import(A).is_some(), "{table}");
+            assert_eq!(c.import_is_damaged(A), damages, "{table}: only the exceptions do not make an import damaged");
+            assert_eq!(r.unreadable, 1, "{table}");
         }
+    }
+}
+
+/// Before-images that are intact as bytes and as JSON but say something impossible must not pass as "nothing to put back".
+#[test]
+fn before_images_that_are_not_well_formed_make_the_import_damaged() {
+    let sealed = |b: &BeforeChunk| {
+        let key = (A.0, 1u64);
+        crate::sealed::seal_json("import_before", <(u128, u64) as redb::Value>::as_bytes(&key).as_ref(), b).unwrap()
+    };
+    for (n, well_formed) in [(0, false), (1, true), (GROUP_MAX, true), (GROUP_MAX + 1, false)] {
+        let (s, _) = library("imports-malformed-before");
+        put(s.path(), BEFORE, (A.0, 1), &sealed(&BeforeChunk { groups: vec![group(1, n)], albums: vec![] }));
+        let (_j, c, r) = open_damaged(&s);
+        assert_eq!(c.import_is_damaged(A), !well_formed, "{n} photos in a group");
+        assert_eq!((r.unreadable, c.import(A).unwrap().before.contains_key(&1)), (usize::from(!well_formed), well_formed), "{n}");
     }
 }
 
@@ -688,6 +703,61 @@ fn forgetting_deletes_what_could_not_be_read_and_the_library_is_clean_and_optimi
             None => assert!(c.import(A).is_none()),
         }
         j.optimize(&c).unwrap();
+    }
+}
+
+/// Every way a header can be missing: failing its checksum, not parsing, parsing into nonsense, not there at all, and with
+/// nothing else of the import readable. The import is there and damaged, nothing but Forget changes the store, and after
+/// that the library is clean.
+#[test]
+fn an_import_without_a_readable_header_can_be_forgotten() {
+    let of_two_kinds = br#"{"source":"s","sourceStamp":{"len":0,"head":""},"updateExisting":false,"started":"t","ordinal":0,"kind":"startOver","status":"running","cursor":{"phase":"masters","after":null}}"#;
+    let sealed = |json: &[u8]| crate::sealed::seal("import_header", &A.0.to_le_bytes(), json);
+    for (what, header, others_too) in [
+        ("checksum", Some(DAMAGED.to_vec()), false),
+        ("no JSON", Some(sealed(DAMAGED)), false),
+        ("inconsistent", Some(sealed(of_two_kinds)), false),
+        ("not there", None, false),
+        ("nothing readable", Some(DAMAGED.to_vec()), true),
+    ] {
+        for end in [status(A, ImportStatus::Forgotten), Op::ImportDrop { import: A }] {
+            let (s, _) = library("imports-no-header");
+            {
+                let db = redb::Database::open(s.path().join(DB_FILE)).unwrap();
+                let w = db.begin_write().unwrap();
+                {
+                    let mut t = w.open_table(HEADER).unwrap();
+                    t.remove(A.0).unwrap();
+                    if let Some(h) = &header {
+                        t.insert(A.0, h.as_slice()).unwrap();
+                    }
+                }
+                w.commit().unwrap();
+            }
+            if others_too {
+                for no in 0..3 {
+                    [CHUNK, BEFORE, EXCEPTIONS].into_iter().for_each(|t| put(s.path(), t, (A.0, no), DAMAGED));
+                }
+            }
+            let bad = usize::from(header.is_some()) + if others_too { 9 } else { 0 };
+            let (mut j, mut c, r) = open(s.path());
+            assert_eq!(r.unreadable, bad, "{what}");
+            assert!(c.import_is_damaged(A), "{what}");
+            assert_eq!(refusal(c.apply(op(chunk(A, false, 90, 1)))), ImportRefusal::ImportDamaged, "{what}");
+            // (a status that ends nothing, as a log can hold one: the stand-in is not written over the header)
+            c.apply(status(A, ImportStatus::Cancelled)).unwrap();
+            j.snapshot_with_unlogged(&c, 1).unwrap();
+            drop(j);
+            let (mut j, mut c, r) = open(s.path());
+            assert_eq!((r.unreadable, c.import_is_damaged(A)), (bad, true), "{what}: as damaged as it was");
+            c.apply(end.clone()).unwrap();
+            j.snapshot_with_unlogged(&c, 2).unwrap();
+            j.optimize(&c).unwrap_or_else(|e| panic!("{what}: Optimise works without a reopen: {e}"));
+            drop(j);
+            let (_j, c, r) = open(s.path());
+            assert_eq!((r.unreadable, c.import_is_damaged(A)), (0, false), "{what}");
+            assert_eq!(c.import(A).is_some(), !matches!(end, Op::ImportDrop { .. }), "{what}");
+        }
     }
 }
 

@@ -1,6 +1,8 @@
 //! The import journal's four tables ([`crate::imports`]): reading them at open and bringing them in line at a checkpoint.
 //!
-//! A value that cannot be read is counted, left where it is, and costs only itself: the rest of its import still reads.
+//! A value that cannot be read is counted, left where it is, and costs only itself: the rest of its import still reads. That
+//! holds for the header too: an import without a readable one gets a stand-in in memory ([`ImportHeader::stand_in`]), so that
+//! it is there to be forgotten.
 //! Whether that makes the import damaged is worked out here (never stored): see [`crate::Catalog::import_is_damaged`].
 //! The checkpoint of an import's end (`Complete`, `Forgotten`, or the record's removal) deletes by the import's whole key
 //! range, the values that could not be read included, so that a library does not carry a notice, and refuse to be
@@ -18,15 +20,16 @@ use super::{
 use crate::imports::{BeforeChunk, ChunkRows, ExceptionChunk, ImportHeader, ImportId, ImportRecord};
 use crate::{Catalog, CatalogError, Result};
 
-/// Which of the three tables keyed by import and chunk number a value is in.
+/// Which of the four tables a value is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum ImportTable {
+    Header,
     Chunk,
     Before,
     Exceptions,
 }
 
-/// A value of the journal: its table, its import and its chunk number.
+/// A value of the journal: its table, its import and its chunk number (0 for a header, which has none).
 pub(super) type ImportKey = (ImportTable, u128, u64);
 
 /// What the load found that it could not read.
@@ -36,16 +39,8 @@ pub(super) struct Unread {
     pub(super) values: BTreeMap<ImportKey, bool>,
 }
 
-fn table_of(t: ImportTable) -> (ByChunk, &'static str) {
-    match t {
-        ImportTable::Chunk => (IMPORT_CHUNK, T_IMPORT_CHUNK),
-        ImportTable::Before => (IMPORT_BEFORE, T_IMPORT_BEFORE),
-        ImportTable::Exceptions => (IMPORT_EXCEPTIONS, T_IMPORT_EXCEPTIONS),
-    }
-}
-
 /// Read the journal into `cat`. Each value that cannot be read adds to `bad` (and to `damaged` when it failed its checksum)
-/// and is noted in `unread`; a value whose import has no readable header cannot be placed and is counted too.
+/// and is noted in `unread`.
 pub(super) fn load(
     r: &redb::ReadTransaction,
     cat: &mut Catalog,
@@ -68,9 +63,10 @@ pub(super) fn load(
         let json = match sealed::open_at::<u128>(T_IMPORT_HEADER, &id, v.value(), strict) {
             Ok(json) => json,
             Err(b) => {
-                log::warn!("catalog: import {id:032x} left out: {b}");
+                log::warn!("catalog: import {id:032x} is damaged: {b}");
                 *bad += 1;
                 *damaged += 1;
+                unread.values.insert((ImportTable::Header, id, 0), true);
                 continue;
             }
         };
@@ -79,22 +75,24 @@ pub(super) fn load(
                 found.insert(ImportId(id), ImportRecord::new(h));
             }
             _ => {
-                log::warn!("catalog: import {id:032x} has a header that can't be read; left out");
+                log::warn!("catalog: import {id:032x} has a header that can't be read");
                 *bad += 1;
+                unread.values.insert((ImportTable::Header, id, 0), false);
             }
         }
     }
-    // (the imports that have a chunk or before-image value that could not be read)
-    let mut unreadable_data: BTreeSet<ImportId> = BTreeSet::new();
+    let with_header: BTreeSet<ImportId> = found.keys().copied().collect();
+    fn record(found: &mut BTreeMap<ImportId, ImportRecord>, id: u128) -> &mut ImportRecord {
+        found.entry(ImportId(id)).or_insert_with(|| ImportRecord::new(ImportHeader::stand_in()))
+    }
     fn each<V: DeserializeOwned>(
         r: &redb::ReadTransaction,
-        which: ImportTable,
+        (which, def, name): (ImportTable, ByChunk, &str),
         strict: bool,
         (bad, damaged): (&mut usize, &mut usize),
         unread: &mut Unread,
         mut put: impl FnMut(u128, u64, V) -> Option<()>,
     ) -> Result<()> {
-        let (def, name) = table_of(which);
         let t = match r.open_table(def) {
             Ok(t) => t,
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
@@ -106,7 +104,7 @@ pub(super) fn load(
             let opened = sealed::open_at::<(u128, u64)>(name, &key, v.value(), strict);
             let checksum_failed = opened.is_err();
             let value = opened.ok().and_then(|json| serde_json::from_slice::<V>(json).ok());
-            // `put`: None when the value cannot be used (does not parse as it should, or no import holds it)
+            // `put`: None when the value cannot be used (it is not well formed)
             let placed = value.and_then(|v| put(key.0, key.1, v)).is_some();
             if !placed {
                 *bad += 1;
@@ -118,28 +116,32 @@ pub(super) fn load(
         }
         Ok(())
     }
-    each::<ChunkRows>(r, ImportTable::Chunk, strict, (bad, damaged), unread, |id, no, rows| {
-        let rec = found.get_mut(&ImportId(id))?;
-        rec.chunks.insert(no, Arc::new(rows));
+    each::<ChunkRows>(r, (ImportTable::Chunk, IMPORT_CHUNK, T_IMPORT_CHUNK), strict, (bad, damaged), unread, |id, no, rows| {
+        record(&mut found, id).chunks.insert(no, Arc::new(rows));
         Some(())
     })?;
-    each::<BeforeChunk>(r, ImportTable::Before, strict, (bad, damaged), unread, |id, no, b| {
-        let rec = found.get_mut(&ImportId(id))?;
-        b.is_well_formed().then(|| rec.before.insert(no, Arc::new(b)))?;
+    each::<BeforeChunk>(r, (ImportTable::Before, IMPORT_BEFORE, T_IMPORT_BEFORE), strict, (bad, damaged), unread, |id, no, b| {
+        b.is_well_formed().then(|| record(&mut found, id).before.insert(no, Arc::new(b)))?;
         Some(())
     })?;
-    each::<ExceptionChunk>(r, ImportTable::Exceptions, strict, (bad, damaged), unread, |id, no, x| {
-        let rec = found.get_mut(&ImportId(id))?;
-        x.is_well_formed().then(|| rec.exceptions.insert(no, Arc::new(x)))?;
+    each::<ExceptionChunk>(r, (ImportTable::Exceptions, IMPORT_EXCEPTIONS, T_IMPORT_EXCEPTIONS), strict, (bad, damaged), unread, |id, no, x| {
+        x.is_well_formed().then(|| record(&mut found, id).exceptions.insert(no, Arc::new(x)))?;
         Some(())
     })?;
+    // (an import of which nothing at all could be read is there to be forgotten too)
+    for (_, id, _) in unread.values.keys() {
+        record(&mut found, *id);
+    }
+    let no_header: BTreeSet<ImportId> = found.keys().filter(|id| !with_header.contains(id)).copied().collect();
     // (an exceptions value that cannot be read costs lines of a report, not data)
-    unreadable_data.extend(unread.values.keys().filter(|(table, _, _)| *table != ImportTable::Exceptions).map(|(_, id, _)| ImportId(*id)));
-    let damaged_imports = found.iter().filter(|(id, rec)| unreadable_data.contains(id) || rec.has_gap()).map(|(id, _)| *id).collect();
-    cat.set_damaged_imports(damaged_imports);
+    let unreadable_data: BTreeSet<ImportId> =
+        unread.values.keys().filter(|(table, _, _)| *table != ImportTable::Exceptions).map(|(_, id, _)| ImportId(*id)).collect();
+    let is_damaged = |id: &ImportId, rec: &ImportRecord| no_header.contains(id) || unreadable_data.contains(id) || rec.has_gap();
+    cat.set_damaged_imports(found.iter().filter(|(id, rec)| is_damaged(id, rec)).map(|(id, _)| *id).collect());
+    cat.set_imports_without_header(no_header);
     let mut unread_exceptions: BTreeMap<ImportId, BTreeSet<u64>> = BTreeMap::new();
     for (table, id, no) in unread.values.keys() {
-        if *table == ImportTable::Exceptions && found.contains_key(&ImportId(*id)) {
+        if *table == ImportTable::Exceptions {
             unread_exceptions.entry(ImportId(*id)).or_default().insert(*no);
         }
     }
@@ -153,18 +155,19 @@ pub(super) fn load(
 pub(super) struct Written {
     /// Values written.
     pub(super) values: usize,
-    /// Values deleted by the key range of an import's end (read or not).
+    /// Values deleted by the key range of an import's end (read or not), and the headers written or deleted.
     pub(super) cleared: Vec<ImportKey>,
 }
 
-/// Bring the journal's tables in line with `now`, writing only what differs from `before` (`full`: everything, into empty
+/// Bring the journal's tables in line with `cat`, writing only what differs from `before` (`full`: everything, into empty
 /// tables). A chunk's rows never change once written; its before-images and exceptions go when the import ends.
 pub(super) fn write(
     txn: &redb::WriteTransaction,
     before: &BTreeMap<ImportId, Arc<ImportRecord>>,
-    now: &BTreeMap<ImportId, Arc<ImportRecord>>,
+    cat: &Catalog,
     full: bool,
 ) -> Result<Written> {
+    let now = cat.imports();
     let mut out = Written::default();
     let mut ht = txn.open_table(IMPORT_HEADER).map_err(dberr)?;
     let mut ct = txn.open_table(IMPORT_CHUNK).map_err(dberr)?;
@@ -173,6 +176,7 @@ pub(super) fn write(
     // an import that is gone: all four tables, by its whole key range
     for id in before.keys().filter(|id| !now.contains_key(id)) {
         ht.remove(id.0).map_err(dberr)?;
+        out.cleared.push((ImportTable::Header, id.0, 0));
         for (which, t) in [(ImportTable::Chunk, &mut ct), (ImportTable::Before, &mut bt), (ImportTable::Exceptions, &mut xt)] {
             clear_range(t, which, id.0, &mut out.cleared, |_| false)?;
         }
@@ -182,10 +186,11 @@ pub(super) fn write(
         if old.is_some_and(|o| Arc::ptr_eq(o, rec)) {
             continue;
         }
-        if old.is_none_or(|o| o.header != rec.header) {
+        if old.is_none_or(|o| o.header != rec.header) && !cat.import_header_is_stand_in(*id) {
             let json = sealed::seal_json(T_IMPORT_HEADER, &id.0.to_le_bytes(), rec.header.as_ref()).map_err(|e| CatalogError::Io(e.to_string()))?;
             ht.insert(id.0, json.as_slice()).map_err(dberr)?;
             out.values += 1;
+            out.cleared.push((ImportTable::Header, id.0, 0));
         }
         sync(&mut ct, T_IMPORT_CHUNK, id.0, old.map(|o| &o.chunks), &rec.chunks, &mut out.values)?;
         sync(&mut bt, T_IMPORT_BEFORE, id.0, old.map(|o| &o.before), &rec.before, &mut out.values)?;
