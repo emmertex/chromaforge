@@ -11,6 +11,7 @@ use super::look_rows;
 use crate::LccApp;
 use crate::command_error::CommandError;
 use crate::icons::{Icon, paint};
+use crate::mask_thumbs::Slot;
 use crate::state::BrushPreset;
 use crate::theme::Tokens;
 use crate::widgets::{divider, icon_button, one_line, register, slider, text_button};
@@ -1040,7 +1041,7 @@ fn mask_rows(
 
             // the mask's thumbnail (white on black over the photo); its kind's icon until it is ready
             let thumb_r = Rect::from_min_size(pos2(r.left() + 21.0, r.center().y - 16.0), vec2(32.0, 32.0));
-            match crate::mask_thumbs::thumb(app, ui.ctx(), id, d, m) {
+            match crate::mask_thumbs::thumb(app, ui.ctx(), id, d, m, Slot::Mask(m.id)) {
                 Some(tex) => {
                     crate::mask_thumbs::paint(ui.painter(), thumb_r, Some(&tex), if sel { t.text } else { t.text_dim.gamma_multiply(0.5) });
                     register(ui.ctx(), format!("maskThumb:{}", m.id), thumb_r);
@@ -1261,7 +1262,7 @@ fn mask_rows(
                         register(ui.ctx(), format!("componentIcon:{i}"), icon_r);
                         // the component's own thumbnail (made into a mask of its own)
                         let alone = component_alone(c, cur_m.on_photo);
-                        match crate::mask_thumbs::thumb(app, ui.ctx(), id, &cur_d, &alone) {
+                        match crate::mask_thumbs::thumb(app, ui.ctx(), id, &cur_d, &alone, Slot::Component(cur_m.id, i)) {
                             Some(tex) => {
                                 crate::mask_thumbs::paint(
                                     ui.painter(),
@@ -3234,7 +3235,7 @@ fn dense_mask_row(
     let dd = Draw::new(&painter, s);
     let hovered = ui.rect_contains_pointer(r);
     let state = parts::state_of(resp, Is { selected: sel, enabled: true });
-    let tex = crate::mask_thumbs::thumb(app, ui.ctx(), photo, d, m);
+    let tex = crate::mask_thumbs::thumb(app, ui.ctx(), photo, d, m, Slot::Mask(m.id));
     let icon = m.components.first().map(|c| kind_label(&c.shape).1).unwrap_or(Icon::Mask);
     let border = if sel { s.ink } else { s.ink_dim };
     let picture = |p: &egui::Painter, rect: Rect| match &tex {
@@ -3376,7 +3377,7 @@ fn dense_component_row(
     let state = parts::state_of(&resp, Is { selected: comp_sel, enabled: true });
     let (_, icon) = kind_label(&c.shape);
     let alone = component_alone(c, cur_m.on_photo);
-    let tex = crate::mask_thumbs::thumb(app, ui.ctx(), photo, cur_d, &alone);
+    let tex = crate::mask_thumbs::thumb(app, ui.ctx(), photo, cur_d, &alone, Slot::Component(cur_m.id, i));
     let border = if comp_sel { s.ink } else { s.ink_dim };
     let picture = |p: &egui::Painter, rect: Rect| match &tex {
         Some(t) => crate::mask_thumbs::paint(p, rect, Some(t), border),
