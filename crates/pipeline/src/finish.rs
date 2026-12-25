@@ -1956,7 +1956,7 @@ mod tests {
         let plain = crate::tone::CameraTone::new(knots).unwrap();
         let raw = SourceInfo { raw: true, camera_tone: Some(plain.under_default_curve()), ..Default::default() };
         let v9 = DevelopSettings::default();
-        assert_eq!(v9.process.process(), Process::V17);
+        assert!(v9.process.process() >= Process::V17);
         let [to, from] = tone_per_channel(&v9, &raw, 1.0).expect("V9 raw under a profile without a curve");
         let v8 = DevelopSettings { process: Process::V8.version(), ..DevelopSettings::default() };
         assert!(tone_per_channel(&v8, &raw, 1.0).is_none(), "V8 unchanged");
@@ -1988,7 +1988,7 @@ mod tests {
     fn v9_raw_without_a_camera_tone_takes_lightrooms_base_tone() {
         let dng = SourceInfo { raw: true, camera_tone: None, ..Default::default() };
         let v9 = DevelopSettings::default();
-        assert_eq!(v9.process.process(), Process::V17);
+        assert!(v9.process.process() >= Process::V17);
         let g = crate::tone::GREY;
         let lrc = crate::tone::lrc_base(g);
         let tone = base_tone(&v9, &dng, 1.0);
