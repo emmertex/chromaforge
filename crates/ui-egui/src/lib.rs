@@ -372,6 +372,8 @@ mod tests_grid;
 #[cfg(test)]
 mod tests_grid_style;
 #[cfg(test)]
+mod tests_grid_zoom;
+#[cfg(test)]
 mod tests_guided_guides;
 #[cfg(test)]
 mod tests_hdr_zoom_cache;
@@ -638,6 +640,8 @@ mod tests_stand_in_crop;
 #[cfg(test)]
 mod tests_surface;
 #[cfg(test)]
+mod tests_survey_zoom;
+#[cfg(test)]
 mod tests_switch_drain;
 #[cfg(test)]
 mod tests_switch_library;
@@ -661,6 +665,8 @@ mod tests_titlebar;
 mod tests_toast_sites;
 #[cfg(test)]
 mod tests_tool_exit;
+#[cfg(test)]
+mod tests_tool_keys;
 #[cfg(test)]
 mod tests_tool_overlay;
 #[cfg(test)]
@@ -1389,6 +1395,10 @@ pub struct LccApp {
     /// Scroll offsets (points) of the photo grid (vertical) and the filmstrip (horizontal) as
     /// drawn last (`ui.inspect` → `scroll`).
     pub grid_scroll: Option<f32>,
+    /// Thumbnail size changes in the library grids ([`panels::grid_zoom`]).
+    pub grid_zoom: panels::grid_zoom::GridZoom,
+    /// How much wider the grid cell being drawn ends up than it is now (1 unless it is gliding).
+    pub(crate) thumb_scale: f32,
     /// Per-photo zoom memory and the mirror mode's pointer rects ([`view_state`]).
     pub view_state: view_state::ViewState,
     pub film_scroll: Option<f32>,
@@ -1469,6 +1479,8 @@ pub struct LccApp {
     pub(crate) whole_since: Option<(lcc_catalog::PhotoId, f64)>,
     /// (photo, look, window frame size) a window was refused for: it reads more than one render holds.
     pub(crate) window_refused: Option<(lcc_catalog::PhotoId, u64, usize)>,
+    /// Each surveyed photo's own zoom ([`panels::survey_zoom`]), never saved.
+    pub(crate) survey_zoom: panels::survey_zoom::SurveyZoom,
     /// (photo, look) whose 1:1 preview was last asked to be read from disk (see `detail`).
     pub(crate) full_preview_loaded: Option<(lcc_catalog::PhotoId, u64)>,
     /// Photo Merge dialog previews and background merges.
@@ -1928,6 +1940,8 @@ impl LccApp {
             image_rect: None,
             right_panel_rect: None,
             grid_scroll: None,
+            grid_zoom: Default::default(),
+            thumb_scale: 1.0,
             view_state: Default::default(),
             film_scroll: None,
             widgets: vec![],
@@ -1961,6 +1975,7 @@ impl LccApp {
             eye_key: None,
             whole_since: None,
             window_refused: None,
+            survey_zoom: Default::default(),
             full_preview_loaded: None,
             merge: merge::MergeState::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -2311,6 +2326,11 @@ impl LccApp {
         }
         if let Ok(v) = &r {
             edit_in::after_command(self, id, v);
+            // a command that brought photos in without reading them (Add to My Photos, Import
+            // Alternatives): the background reader reads their originals now, not at the next launch
+            if v.get("originalsToRead").and_then(Value::as_u64).is_some_and(|n| n > 0) {
+                read_originals::wake(self);
+            }
         }
         if r.is_ok() && matches!(id, "faces.splitUnknown" | "faces.maintain") {
             self.caches.faces_epoch = self.caches.faces_epoch.wrapping_add(1);
@@ -4444,6 +4464,7 @@ impl LccApp {
                 m.center(ui, self)
             }
         });
+        panels::survey_zoom::leave_if_hidden(self, importing);
         let mut lap = now_ms();
         module::lights_out(self, &ctx);
         help_overlay::show(self, &ctx);

@@ -29,6 +29,12 @@ struct State {
     refuse_copy: bool,
     /// Assets with the favourite (a heart).
     hearted: BTreeSet<String>,
+    /// Assets deleted for good: Immich answers 400 for them, not 404.
+    deleted: BTreeSet<String>,
+    /// Assets whose look-up fails with a server error.
+    broken: BTreeSet<String>,
+    /// The `stack` flag of each `PUT /assets/copy`.
+    copy_stacks: Vec<bool>,
 }
 
 fn server() -> (String, Arc<Mutex<State>>) {
@@ -91,6 +97,12 @@ fn server() -> (String, Arc<Mutex<State>>) {
                 s.trashed.extend(ids);
                 response("204 No Content", b"")
             }
+            ("GET", p) if p.starts_with("/api/assets/") && s.broken.contains(p.trim_start_matches("/api/assets/")) => {
+                response("500 Internal Server Error", b"{}")
+            }
+            ("GET", p) if p.starts_with("/api/assets/") && s.deleted.contains(p.trim_start_matches("/api/assets/")) => {
+                response("400 Bad Request", br#"{"message":"Not found or no asset.read access"}"#)
+            }
             ("GET", p) if p.starts_with("/api/assets/") => {
                 let id = p.trim_start_matches("/api/assets/");
                 let trashed = s.trashed.iter().any(|x| x == id);
@@ -132,6 +144,7 @@ fn server() -> (String, Arc<Mutex<State>>) {
                     return response("403 Forbidden", br#"{"message":"Missing permission: asset.copy"}"#);
                 }
                 let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                s.copy_stacks.push(v["stack"] == true);
                 let (from, to) = (v["sourceId"].as_str().unwrap_or_default().to_string(), v["targetId"].as_str().unwrap_or_default().to_string());
                 if v["albums"] == true {
                     for set in s.albums.values_mut() {
@@ -149,6 +162,10 @@ fn server() -> (String, Arc<Mutex<State>>) {
 }
 
 fn svc(url: &str, album: &str, delete_removed: bool, client_retries: u32, upload_retries: u32) -> ImmichPublish {
+    svc_sending(url, album, delete_removed, client_retries, upload_retries, SendMode::Rendered)
+}
+
+fn svc_sending(url: &str, album: &str, delete_removed: bool, client_retries: u32, upload_retries: u32, send: SendMode) -> ImmichPublish {
     let o = ServerOptions {
         retries: client_retries,
         backoff: Duration::from_millis(1),
@@ -156,8 +173,10 @@ fn svc(url: &str, album: &str, delete_removed: bool, client_retries: u32, upload
         ..ServerOptions::default()
     };
     let mut photos = HashMap::new();
-    photos.insert(PhotoId(1), PhotoInfo { created: "2024-01-01T00:00:00.000Z".into(), original_name: "a.jpg".into(), ..Default::default() });
-    let settings = PublishSettings { account: String::new(), send: SendMode::Rendered, delete_removed };
+    // (the original already on Immich, for `both`: nothing to read from disk)
+    let linked = (send != SendMode::Rendered).then(|| "orig-1".to_string());
+    photos.insert(PhotoId(1), PhotoInfo { created: "2024-01-01T00:00:00.000Z".into(), original_name: "a.jpg".into(), linked, ..Default::default() });
+    let settings = PublishSettings { account: String::new(), send, delete_removed };
     ImmichPublish::new(Client::new(url, lcc_credentials::Secret::new(KEY), &o).unwrap(), settings, album, OWN_DEVICE, photos)
         .with_upload_retry(upload_retries, Duration::from_millis(1))
 }
@@ -408,4 +427,33 @@ fn a_heart_given_in_immich_survives_a_republish() {
     st.lock().unwrap().hearted.clear();
     let r4 = publish(&mut a, b"\xff\xd8 v4 \xff\xd9", Some(&r3));
     assert!(st.lock().unwrap().hearted.is_empty(), "no heart, none given: {r4}");
+}
+
+/// An asset deleted for good (Immich's trash emptied) answers 400, not 404: the other collection's
+/// copy can't be reused, and the photo is rendered and published as usual instead of failing.
+#[test]
+fn an_asset_deleted_for_good_is_not_reused_and_does_not_fail_the_photo() {
+    let (url, st) = server();
+    st.lock().unwrap().deleted.insert("gone-2".into());
+    let mut a = svc(&url, "A", true, 0, 0);
+    assert!(a.reuse(PhotoId(1), None, "r:gone-2+u:r").unwrap().is_none());
+    // a failure that says nothing about the asset (the server) fails the photo, as a publish would: rendering anyway
+    // could leave a second asset beside the other collection's
+    st.lock().unwrap().broken.insert("as-7".into());
+    assert!(a.reuse(PhotoId(1), None, "r:as-7+u:r").is_err());
+    assert!(st.lock().unwrap().albums["al-a"].is_empty());
+}
+
+/// With `both`, the publish stacks the new render with the original itself, so the copy of places
+/// leaves the stack alone (a copy within one stack would merge it into itself and delete it);
+/// renders only, the new render joins the old one's stack.
+#[test]
+fn the_stack_is_copied_only_when_the_publish_does_not_stack_the_render_itself() {
+    for (send, stack) in [(SendMode::Both, false), (SendMode::Rendered, true)] {
+        let (url, st) = server();
+        let mut a = svc_sending(&url, "A", true, 0, 0, send);
+        let r1 = publish(&mut a, b"\xff\xd8 v1 \xff\xd9", None);
+        publish(&mut a, b"\xff\xd8 v2 \xff\xd9", Some(&r1));
+        assert_eq!(st.lock().unwrap().copy_stacks, vec![stack], "{send:?}");
+    }
 }

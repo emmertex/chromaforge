@@ -52,6 +52,14 @@ pub struct PhotoFacts {
     pub content_hash: Option<String>,
     #[serde(default)]
     pub meta: FactsMeta,
+    /// Browsed, not in the library; and its capture time, else its file's date: what tells a browsed photo without a
+    /// hash from another file at its path (the engine's cache key).
+    #[serde(default)]
+    pub local: bool,
+    #[serde(default)]
+    pub captured: Option<String>,
+    #[serde(default)]
+    pub captured_fallback: Option<String>,
 }
 
 /// The regions of a photo's metadata.

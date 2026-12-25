@@ -262,6 +262,13 @@ fn forget_local(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+/// How many of `ids`, now library photos, have an original still to be read
+/// ([`crate::cmd::read_originals::is_unread`]): what a reply reports as `originalsToRead`, so the app
+/// wakes its background reader.
+pub(crate) fn originals_to_read(s: &Session, ids: &[PhotoId]) -> usize {
+    ids.iter().filter(|id| s.catalog.photo(**id).is_some_and(|p| !p.local && crate::cmd::read_originals::is_unread(p))).count()
+}
+
 /// The browsed photos among `ids` (default: the selection) become library photos.
 fn add_to_library(s: &mut Session, p: &Value) -> Result<Value> {
     let ids: Vec<PhotoId> = s.targets(p)?.into_iter().filter(|id| s.catalog.photo(*id).is_some_and(|ph| ph.local)).collect();
@@ -269,6 +276,7 @@ fn add_to_library(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"added": 0}));
     }
     let n = ids.len();
+    let added = ids.clone();
     let mut ops: Vec<Op> = Vec::new();
     for id in ids {
         ops.push(Op::SetLocal { id, local: false });
@@ -287,7 +295,9 @@ fn add_to_library(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.commit("Add to My Photos", Op::Batch { ops })?;
-    Ok(json!({"added": n}))
+    // nothing is read here: a photo a browse left without hashes (issue #2522) is read by the
+    // background originals reader, which the app wakes for this
+    Ok(json!({"added": n, "originalsToRead": originals_to_read(s, &added)}))
 }
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -369,7 +379,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add to My Photos",
             ["Photo", "File"],
             None,
-            "{ids?}: browsed (Local) photos join the library",
+            "{ids?} → {added, originalsToRead}: browsed (Local) photos join the library, unread (originalsToRead: those still without hashes, which the background originals reader reads)",
             always,
             add_to_library
         ),
