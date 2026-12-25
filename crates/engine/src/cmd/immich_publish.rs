@@ -63,7 +63,7 @@ pub fn opener(s: &mut Session, svc: &ServiceConfig, coll: &CollectionConfig, pho
         );
     }
     let name = album_name(&s.catalog, svc, coll);
-    let state = s.immich_dir().map(|d| d.join("publish").join(state_name(&svc.id, coll)));
+    let state = s.immich_dir().map(|d| d.join(lcc_catalog::library_files::IMMICH_PUBLISH_SUBDIR).join(state_name(&svc.id, coll)));
     Ok(Some(Box::new(move || {
         let mut p = ImmichPublish::new(client, settings, &name, DEVICE, info);
         if let Some(st) = state {

@@ -2234,9 +2234,9 @@ fn upgrade_notice(report: &LoadReport) -> Option<String> {
     let (from, kept) = (report.upgraded_from?, report.upgrade_backup.as_ref()?);
     Some(format!(
         "{UPGRADE_NOTICE_START} from format v{from} to v{}, so older versions of the app can't open the library \
-         itself any more. A copy of it as it was is kept, unchanged, in {}: to go back to an older version, quit, copy the files \
-         in that folder over the library's own (or open the folder in the older version). Changes made since the upgrade are \
-         not in the copy.",
+         itself any more. A copy of it as it was is kept, unchanged, in {}: to go back to an older version, quit and open that \
+         folder in the older version. Don't copy its files over the library's own: what you then did in the older version would be \
+         lost when this one next opened the library. Changes made since the upgrade are not in the copy.",
         lcc_catalog::journal::VERSION,
         kept.display()
     ))

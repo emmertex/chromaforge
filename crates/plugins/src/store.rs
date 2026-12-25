@@ -15,6 +15,11 @@ type Photos = BTreeMap<String, Map<String, Value>>;
 const FORMAT: u64 = 2;
 const LEGACY_KEY: &str = "(unclaimed)";
 
+/// The name values set aside are kept under: no library id has a space.
+fn aside_scope(library: &str, tag: &str) -> String {
+    format!("{library} before-restore {tag}")
+}
+
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct File {
     format: u64,
@@ -77,6 +82,42 @@ impl NamespaceStore {
         }
         self.dirty = true;
         true
+    }
+
+    /// The values of `library`'s photos numbered `from` and up are moved out from under it, kept under `tag`: a restored
+    /// catalog gives those numbers to other photos. What is already kept under `tag` is never written over: a photo that has
+    /// values there keeps these where they are. → how many photos' values moved. ([`NamespaceStore::bring_back`].)
+    pub fn set_aside(&mut self, library: &str, from: u64, tag: &str) -> usize {
+        if library.is_empty() {
+            return 0;
+        }
+        let scope = std::mem::take(&mut self.scope);
+        // (values from before they were kept per library are this one's, as when it is next used)
+        self.set_scope(library);
+        self.scope = scope;
+        let aside = aside_scope(library, tag);
+        let taken: std::collections::BTreeSet<String> = self.libraries.get(&aside).map(|p| p.keys().cloned().collect()).unwrap_or_default();
+        let Some(photos) = self.libraries.get_mut(library) else { return 0 };
+        let going: Vec<String> = photos.keys().filter(|k| k.parse::<u64>().is_ok_and(|id| id >= from) && !taken.contains(*k)).cloned().collect();
+        let moved: Photos = going.iter().filter_map(|k| photos.remove_entry(k)).collect();
+        if photos.is_empty() {
+            self.libraries.remove(library);
+        }
+        let n = moved.len();
+        if n > 0 {
+            self.libraries.entry(aside).or_default().extend(moved);
+            self.dirty = true;
+        }
+        n
+    }
+
+    /// Undo [`NamespaceStore::set_aside`]: what was set aside under `tag` is `library`'s again.
+    pub fn bring_back(&mut self, library: &str, tag: &str) -> usize {
+        let Some(photos) = self.libraries.remove(&aside_scope(library, tag)) else { return 0 };
+        let n = photos.len();
+        self.libraries.entry(library.to_string()).or_default().extend(photos);
+        self.dirty = true;
+        n
     }
 
     fn data(&self) -> Option<&Photos> {
@@ -168,6 +209,42 @@ mod tests {
     /// `p.json` in an empty Temp folder of the test's own, removed when the test ends.
     fn tmp(name: &str) -> lcc_testkit::TempFile {
         lcc_testkit::TempFile::new(&format!("lcc-ns-{name}"), "p.json")
+    }
+
+    /// The values of ids a restored catalog gives out again move aside, the rest stay, and an undo brings them back.
+    #[test]
+    fn values_of_reissued_photo_ids_are_set_aside_and_come_back() {
+        let path = tmp("aside");
+        let mut s = NamespaceStore::open(path.to_path_buf()).unwrap();
+        s.set_scope("B");
+        s.set("9", "job", json!("b9")).unwrap();
+        s.set_scope("A");
+        for id in ["3", "4", "5", "not-a-number"] {
+            s.set(id, "job", json!(id)).unwrap();
+        }
+        assert_eq!(s.set_aside("A", 4, "2026-01-01 000000"), 2, "four and five");
+        // under the same tag again: what is kept there is not written over, and the value that would have stays put
+        s.set_scope("A");
+        s.set("4", "job", json!("a later 4")).unwrap();
+        s.set("6", "job", json!("6")).unwrap();
+        assert_eq!(s.set_aside("A", 4, "2026-01-01 000000"), 1, "six only");
+        assert_eq!(s.get("4")["job"], "a later 4");
+        assert_eq!(s.set_aside("A", 4, "another time"), 1);
+        assert_eq!(s.bring_back("A", "another time"), 1);
+        s.set("4", "job", Value::Null).unwrap();
+        s.save().unwrap();
+        let mut s = NamespaceStore::open(path.to_path_buf()).unwrap();
+        s.set_scope("A");
+        assert_eq!(s.photos(), vec!["3".to_string(), "not-a-number".to_string()]);
+        s.set("4", "job", json!("the new photo's")).unwrap();
+        assert_eq!(s.bring_back("A", "another stamp"), 0);
+        assert_eq!(s.bring_back("A", "2026-01-01 000000"), 3);
+        assert_eq!(s.get("4")["job"], "4");
+        assert_eq!(s.get("5")["job"], "5");
+        s.set_scope("B");
+        assert_eq!(s.get("9")["job"], "b9", "another library's are not touched");
+        assert_eq!(s.set_aside("", 0, "x"), 0);
+        assert_eq!(s.set_aside("C", 0, "x"), 0, "nothing of its own");
     }
 
     #[test]

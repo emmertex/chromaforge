@@ -2481,7 +2481,8 @@ impl LccApp {
                     && id == "catalog.backup"
                 {
                     let left = serde_json::from_value::<Option<lcc_catalog::manifest::CachesLeftOut>>(v["cachesLeftOut"].clone()).ok().flatten();
-                    for message in left.map(backup_ui::left_out_messages).unwrap_or_default() {
+                    let linked = serde_json::from_value::<Vec<String>>(v["linkedLeftOut"].clone()).unwrap_or_default();
+                    for message in left.map(backup_ui::left_out_messages).unwrap_or_default().into_iter().chain(backup_ui::linked_message(&linked)) {
                         self.ui.show_toast(Toast::new(ToastKind::Error, message, now));
                     }
                 }

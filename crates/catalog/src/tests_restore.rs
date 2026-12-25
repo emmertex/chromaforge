@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use lcc_testkit::crash::Crash;
+
 use crate::library::{BACKUPS_DIR, CatalogSettings};
 use crate::lineage;
 use crate::lock::LibraryLock;
@@ -126,6 +128,7 @@ fn world_with(tag: &str, extra: &[(&str, &[u8])]) -> World {
     settings.last_backup = Some(1_700_000_000);
     settings.backup_mark = Some("a mark".into());
     settings.keep_backups = 3;
+    settings.panels = Some(serde_json::json!({"library": 240}));
     settings.save(&lib).unwrap();
     drop(j);
     drop(c);
@@ -327,6 +330,7 @@ fn the_settings_are_merged_not_copied() {
     assert_eq!(now.library_id, backed_up.library_id, "the same library keeps its id");
     assert_eq!(now.keep_backups, backed_up.keep_backups, "the other settings are the backup's");
     assert_ne!(now.keep_backups, 3);
+    assert_eq!(now.panels, Some(serde_json::json!({"library": 240})), "the widths of this machine's side columns stay");
 }
 
 #[test]
@@ -566,7 +570,10 @@ fn nested(w: &World, tag: &str, n: u64, end_state: &BTreeMap<String, Vec<u8>>, b
         if rj::state(&y.lib) == JournalState::Present(Direction::RollingBack) {
             assert!(finish(&y.lib, &lock(&y.lib)).is_err(), "op {n}/{m}: a roll back that began is not finished");
         }
-        roll_back(&y.lib, &lock(&y.lib)).unwrap_or_else(|e| panic!("op {n}/{m}: the second roll back: {e}"));
+        // (a crash after the record was retired is a roll back that is done)
+        if rj::state(&y.lib) != JournalState::Absent {
+            roll_back(&y.lib, &lock(&y.lib)).unwrap_or_else(|e| panic!("op {n}/{m}: the second roll back: {e}"));
+        }
         let mut back = tree(&y.lib);
         back.retain(|k, _| !k.starts_with("restore-abandoned/") && !k.starts_with(".restore-staging"));
         let mut want = before.clone();
@@ -927,11 +934,24 @@ fn a_probe_of_a_rename_puts_the_name_back() {
     write(s.path(), "catalog.redb", b"store");
     restore::probe_rename(&s.path().join("catalog.redb")).unwrap();
     assert_eq!(read(s.path(), "catalog.redb"), b"store");
-    // a probe that was stopped between its two renames is put right by the next
-    std::fs::rename(s.path().join("catalog.redb"), s.path().join("catalog.redb.probe.tmp")).unwrap();
-    restore::probe_rename(&s.path().join("catalog.redb")).unwrap();
-    assert_eq!(read(s.path(), "catalog.redb"), b"store");
     assert!(restore::probe_rename(&s.path().join("missing")).is_err());
+
+    // a probe that was stopped between its two renames is put right by the next restore
+    let w = world("rs-probe-stranded");
+    let store = read(&w.lib, "catalog.redb");
+    std::fs::rename(w.lib.join("catalog.redb"), w.lib.join("catalog.redb.probe.tmp")).unwrap();
+    write(&w.lib, "Immich/link/stranded.json.probe.tmp", b"stranded");
+    // the import index is probed where it is, in a folder of its own
+    std::fs::rename(w.lib.join("Interop/lightroom-index.json"), w.lib.join("Interop/lightroom-index.json.probe.tmp")).unwrap();
+    // (one whose name is taken again is left alone)
+    write(&w.lib, "people.json.probe.tmp", b"old");
+    let p = plan(&w);
+    assert_eq!(read(&w.lib, "catalog.redb"), store);
+    assert_eq!(read(&w.lib, "Immich/link/stranded.json"), b"stranded");
+    assert_eq!(read(&w.lib, "Interop/lightroom-index.json"), b"index after the backup");
+    assert_eq!(read(&w.lib, "people.json.probe.tmp"), b"old");
+    assert_eq!(read(&w.lib, "people.json"), b"people after the backup");
+    assert!(p.targets().iter().any(|t| t.path == "catalog.redb" && t.original));
 }
 
 // ---- the guard at the places that open a library ---------------------------------------------------------------------
@@ -1670,6 +1690,7 @@ fn a_journal_too_large_to_read_back_is_not_written() {
         backup: "b".into(),
         direction: Direction::Forward,
         targets: (0..n).map(target).collect(),
+        installing: false,
         restored: None,
     };
     assert!(rj::fits(&journal(50_000)), "as many as are added one by one fit");
@@ -1811,4 +1832,901 @@ fn a_disk_that_fills_while_the_caches_are_staged_does_not_stop_the_restore() {
     assert!(p.report().caches_not_restored.no_room, "{:?}", p.report());
     apply(p).unwrap();
     assert!(!w.lib.join("denoise/k2.lcdn").exists());
+}
+
+// ---- what is tied to the catalog, and the backup against its manifest -------------------------------------------------
+
+fn set_aside(p: &restore::Plan) -> Vec<String> {
+    p.targets().iter().filter(|t| t.kind == rj::Kind::SetAside).map(|t| t.path.clone()).collect()
+}
+
+fn forget_in_manifest(backup: &Path, name: &str) {
+    let mut m = manifest::read(backup).unwrap().unwrap();
+    m.files.retain(|f| f.name != name);
+    manifest::write(backup, &m).unwrap();
+}
+
+/// Everything the one list names is set aside when the backup lacks it, and the restore can record and do it.
+#[test]
+fn everything_tied_to_the_catalog_is_set_aside() {
+    let w = world("rs-tied");
+    // (what a Lightroom import remembers names albums by id, and this backup was taken before there was such an import)
+    std::fs::remove_dir_all(w.backup.join("Interop")).unwrap();
+    forget_in_manifest(&w.backup, "Interop");
+    let index = "Interop/lightroom-index.json";
+    let tied = ["sync", "Immich/sync", "Immich/publish/c.album", "Immich/link/acct.json", "publish.json", "import-finishing.json", index];
+    for name in ["Immich/sync/a.json", "Immich/publish/c.album", "publish.json", "import-finishing.json"] {
+        write(&w.lib, name, b"of the catalog being replaced");
+    }
+    write(&w.lib, "Immich/publish/notes.txt", b"not the app's");
+    for name in tied {
+        assert!(crate::library_files::is_catalog_tied(name), "{name}");
+        rj::valid_path(name).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    for name in ["Immich", "Immich/link", "Immich/link/a/b.json", "Immich/publish/notes.txt", "Immich/downloads/x.jpg", "sync2"] {
+        assert!(!crate::library_files::is_catalog_tied(name), "{name}");
+    }
+    let previewed = restore::preview(&w.lib, &w.backup, None).unwrap();
+    let p = plan(&w);
+    for name in tied {
+        assert!(set_aside(&p).contains(&name.to_string()), "{name}: {:?}", set_aside(&p));
+        assert!(previewed.items.iter().any(|i| i.path == name && i.action == Action::SetAside), "{name} in the preview");
+    }
+    let stamp = p.stamp().to_string();
+    apply(p).unwrap();
+    for name in tied {
+        assert!(!w.lib.join(name).exists(), "{name}");
+        assert!(w.lib.join(format!("before-restore {stamp}")).join(name).exists(), "{name} is kept aside");
+    }
+    assert!(w.lib.join("Immich/publish/notes.txt").is_file() && w.lib.join("Immich/downloads/x.jpg").is_file());
+}
+
+/// A publish list the backup holds replaces the library's, as any other file of the user's.
+#[test]
+fn a_publish_list_in_the_backup_replaces_the_librarys() {
+    let w = world_with("rs-publish", &[("publish.json", b"services at the backup")]);
+    write(&w.lib, "publish.json", b"services after the backup");
+    apply(plan(&w)).unwrap();
+    assert_eq!(read(&w.lib, "publish.json"), b"services at the backup");
+}
+
+/// What is tied to the catalog and only reached through a link can't be set aside, so nothing is restored.
+#[cfg(unix)]
+#[test]
+fn tied_state_behind_a_link_refuses_the_restore() {
+    for linked in ["Immich", "Immich/sync", "Immich/link", "Immich/publish"] {
+        let w = world("rs-linked-tied");
+        write(&w.lib, "Immich/sync/a.json", b"bases");
+        write(&w.lib, "Immich/publish/c.album", b"album");
+        let elsewhere = w.s.path().join("elsewhere");
+        std::fs::rename(w.lib.join(linked), &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, w.lib.join(linked)).unwrap();
+        refused(&w, linked);
+        assert!(restore::preview(&w.lib, &w.backup, None).is_err(), "{linked}: the preview says so too");
+    }
+    // a linked folder with nothing of the app's in it is no obstacle
+    let w = world("rs-linked-empty");
+    let elsewhere = w.s.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("notes.txt"), b"not the app's").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, w.lib.join("Immich/publish")).unwrap();
+    plan(&w);
+}
+
+/// Linked fills of ids the restored catalog gives out again refuse a restore whose backup holds no fills; fills of ids it
+/// already has do not.
+#[cfg(unix)]
+#[test]
+fn linked_fills_of_reissued_ids_refuse_the_restore() {
+    for (id, stops) in [(3u64, false), (4, true), (9, true)] {
+        let w = world("rs-linked-fills");
+        std::fs::remove_dir_all(w.backup.join("genfill")).unwrap();
+        forget_in_manifest(&w.backup, "genfill");
+        let next = manifest::read(&w.backup).unwrap().unwrap().next_photo.unwrap();
+        assert_eq!(next, 4, "three photos at the backup");
+        std::fs::remove_dir_all(w.lib.join("genfill")).unwrap();
+        let elsewhere = w.s.path().join("elsewhere");
+        write(&elsewhere, &format!("{id}/a.lcpatch"), b"fill");
+        std::os::unix::fs::symlink(&elsewhere, w.lib.join("genfill")).unwrap();
+        if stops {
+            refused(&w, "fills behind a link");
+        } else {
+            plan(&w);
+        }
+    }
+}
+
+/// A file the manifest lists and the backup has lost stops the restore; a lost cache is only said.
+#[test]
+fn a_backup_that_lost_a_listed_file_is_refused() {
+    for name in ["people.json", "genfill", "Profiles", "Interop/lightroom-index.json", "catalog-settings.json"] {
+        let w = world("rs-lost");
+        assert!(w.backup.join(name).exists(), "{name} was in the backup");
+        let at = w.backup.join(name);
+        if at.is_dir() { std::fs::remove_dir_all(at) } else { std::fs::remove_file(at) }.unwrap();
+        refused(&w, name);
+        let e = restore::preview(&w.lib, &w.backup, None).err().unwrap_or_else(|| panic!("{name}: previewed"));
+        assert!(e.to_string().contains("listed in the backup's manifest"), "{name}: {e}");
+    }
+    let w = world("rs-lost-cache");
+    std::fs::remove_file(w.backup.join("ml-embeddings-a.bin")).unwrap();
+    for notes in [restore::preview(&w.lib, &w.backup, None).unwrap().notes, plan(&w).report().notes.clone()] {
+        assert!(notes.iter().any(|n| n.contains("ml-embeddings-a.bin")), "{notes:?}");
+    }
+}
+
+/// A copy tool that drops empty folders does not make a backup refused: a folder listed with no files holds nothing.
+/// The library's folder of that name stays as it is. One listed with a file is still refused when it is gone.
+#[test]
+fn an_empty_folder_a_copy_dropped_does_not_stop_the_restore() {
+    for files in [0u64, 1] {
+        let w = world("rs-dropped-empty");
+        std::fs::remove_dir_all(w.backup.join("Profiles")).unwrap();
+        let mut m = manifest::read(&w.backup).unwrap().unwrap();
+        m.files.iter_mut().find(|f| f.name == "Profiles").unwrap().files = Some(files);
+        manifest::write(&w.backup, &m).unwrap();
+        write(&w.lib, "Profiles/look.cube", b"look since");
+        if files > 0 {
+            refused(&w, "one file listed");
+            continue;
+        }
+        let applied = apply(plan(&w)).unwrap();
+        drop(applied);
+        assert_eq!(read(&w.lib, "Profiles/look.cube"), b"look since");
+    }
+}
+
+/// A backup that says it holds `catalog.log` no longer is still a set: the library's log is not left beside the store.
+#[test]
+fn a_backup_with_no_log_takes_the_librarys_log_out_of_the_way() {
+    let w = world("rs-nolog");
+    let _ = std::fs::remove_file(w.backup.join("catalog.log"));
+    forget_in_manifest(&w.backup, "catalog.log");
+    write(&w.lib, "catalog.log", b"");
+    let p = plan(&w);
+    assert!(set_aside(&p).contains(&"catalog.log".to_string()), "{:?}", set_aside(&p));
+}
+
+/// The files a restore reads and does not stage are checked against the manifest too.
+#[test]
+fn a_changed_settings_lineage_or_index_is_refused() {
+    for name in ["catalog-settings.json", "lineage.json", "Interop/lightroom-index.json"] {
+        let w = world("rs-changed-unstaged");
+        let mut bytes = read(&w.backup, name);
+        let last = bytes.len() - 1;
+        bytes[last] ^= 1;
+        std::fs::write(w.backup.join(name), bytes).unwrap();
+        refused(&w, name);
+        assert!(restore::preview(&w.lib, &w.backup, None).is_err(), "{name}: the preview says so too");
+    }
+}
+
+/// The preview shows what the restore would do: no plan for a file cut short, and no settings it would not use.
+#[test]
+fn the_preview_refuses_and_lists_as_the_restore_does() {
+    let w = world("rs-preview-cut");
+    let bytes = read(&w.backup, "people.json");
+    std::fs::write(w.backup.join("people.json"), &bytes[..bytes.len() - 1]).unwrap();
+    assert!(restore::preview(&w.lib, &w.backup, None).is_err());
+
+    // (with no manifest, a settings file that can't be used is found by reading it)
+    let w = world("rs-preview-settings");
+    std::fs::remove_file(w.backup.join(MANIFEST_FILE)).unwrap();
+    write(&w.backup, "catalog-settings.json", b"not settings");
+    let previewed = restore::preview(&w.lib, &w.backup, None).unwrap();
+    let p = plan(&w);
+    let listed = |items: &[restore::Item]| items.iter().any(|i| i.path == "catalog-settings.json");
+    assert!(!listed(&previewed.items) && !listed(&p.report().items));
+    for notes in [&previewed.notes, &p.report().notes] {
+        assert!(notes.iter().any(|n| n.contains("can't be used, so the library's own settings stay")), "{notes:?}");
+    }
+    // and its counter is the backup store's, so the fills made since show in the preview as they do in the plan
+    let aside = |items: &[restore::Item]| items.iter().filter(|i| i.action == Action::SetAside).map(|i| i.path.clone()).collect::<Vec<_>>();
+    assert_eq!(aside(&previewed.items), aside(&p.report().items));
+}
+
+#[test]
+fn settings_of_the_library_that_cannot_be_read_are_said_to_be_lost() {
+    let w = world("rs-settings-lost");
+    write(&w.lib, "catalog-settings.json", b"damaged");
+    let p = plan(&w);
+    assert!(p.report().notes.iter().any(|n| n.contains("go back to their defaults")), "{:?}", p.report().notes);
+}
+
+#[test]
+fn the_lock_of_another_folder_is_refused() {
+    let w = world("rs-wrong-lock");
+    let other = w.s.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let e = plan_and_stage(&w.lib, &w.backup, Some(lock(&other)), &CopyControl::NONE).err().expect("refused");
+    assert!(e.to_string().contains("another folder"), "{e}");
+}
+
+#[test]
+fn a_catalog_that_fails_its_own_check_is_not_installed() {
+    let w = world("rs-check-false");
+    restore::FAIL_THE_CHECK.with(|f| f.set(true));
+    refused(&w, "the store's own check");
+    restore::FAIL_THE_CHECK.with(|f| f.set(false));
+    plan(&w);
+}
+
+/// The import index of a backup that is a link, a folder or behind a link is not followed, nor passed over.
+#[cfg(unix)]
+#[test]
+fn a_linked_or_folder_import_index_in_a_backup_is_refused() {
+    for what in ["link", "folder", "linked folder"] {
+        let w = world("rs-hostile-index");
+        std::fs::remove_file(w.backup.join(MANIFEST_FILE)).unwrap();
+        let index = w.backup.join("Interop/lightroom-index.json");
+        match what {
+            "link" => {
+                std::fs::remove_file(&index).unwrap();
+                std::os::unix::fs::symlink(w.lib.join("people.json"), &index).unwrap();
+            }
+            "folder" => {
+                std::fs::remove_file(&index).unwrap();
+                std::fs::create_dir(&index).unwrap();
+            }
+            _ => {
+                let elsewhere = w.s.path().join("elsewhere");
+                std::fs::rename(w.backup.join("Interop"), &elsewhere).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, w.backup.join("Interop")).unwrap();
+            }
+        }
+        refused(&w, what);
+    }
+}
+
+/// The drive filling while the caches are staged leaves all of them out, as the note says.
+#[test]
+fn a_drive_that_fills_during_the_caches_restores_none_of_them() {
+    use crate::upgrade_backup::{FAULT, Fault};
+    let w = world("rs-full-caches");
+    let previewed = restore::preview(&w.lib, &w.backup, None).unwrap();
+    let settings = std::fs::metadata(w.backup.join("catalog-settings.json")).unwrap().len();
+    FAULT.with(|f| f.set(Some(Fault::DiskFull { after: previewed.bytes - settings - 1 })));
+    let p = plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE);
+    FAULT.with(|f| f.set(None));
+    let p = p.expect("the catalog and the user's files fit");
+    assert!(p.report().caches_not_restored.no_room);
+    for cache in ["face-embeddings-m.bin", "ml-embeddings-a.bin"] {
+        assert!(!p.targets().iter().any(|t| t.path == cache && t.kind == rj::Kind::Replace), "{cache}: {:?}", p.targets());
+    }
+}
+
+#[test]
+fn a_store_of_the_library_that_cannot_be_read_is_said() {
+    let w = world("rs-store-unread");
+    write(&w.lib, "catalog.redb", b"not a store");
+    let p = plan(&w);
+    assert!(p.report().notes.iter().any(|n| n.contains("can't be read to see how far it got")), "{:?}", p.report().notes);
+}
+
+/// The staged folders are flushed before anything may move on their strength: where that fails, nothing is planned.
+#[test]
+fn a_staging_folder_that_cannot_be_flushed_stops_the_restore() {
+    let w = world("rs-flush");
+    let fault = crate::safe_file::fail_dir_syncs();
+    let e = plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE).err().expect("refused");
+    drop(fault);
+    assert!(e.to_string().contains("staging folder can't be flushed"), "{e}");
+    plan(&w);
+}
+
+/// One folder under two names (a case-insensitive drive) is still itself.
+#[test]
+fn a_library_is_not_restored_from_itself_under_another_name() {
+    let w = world("rs-itself");
+    let other = w.s.path().join("LIB");
+    if !other.exists() {
+        return;
+    }
+    let e = restore::preview(&w.lib, &other, None).expect_err("refused");
+    assert!(e.to_string().contains("from itself"), "{e}");
+}
+
+// ---- replaying a journal --------------------------------------------------------------------------------------------
+
+/// Stop a restore of `w` once `ready` holds, trying each operation in turn on a fresh copy.
+fn stopped_when(w: &World, tag: &str, ready: impl Fn(&World, &rj::RestoreJournal) -> bool) -> World {
+    for at in 1..300 {
+        let x = w.fresh_copy(&format!("{tag}-{at}"));
+        if !crash_at(&x, at) {
+            break;
+        }
+        if let Ok(Some(j)) = rj::read(&x.lib)
+            && ready(&x, &j)
+        {
+            return x;
+        }
+    }
+    panic!("{tag}: no operation leaves that state");
+}
+
+fn aside_of(w: &World, j: &rj::RestoreJournal) -> PathBuf {
+    w.lib.join(format!("before-restore {}", j.stamp))
+}
+
+fn staged_of(w: &World, j: &rj::RestoreJournal) -> PathBuf {
+    w.lib.join(format!(".restore-{}.staged", j.stamp))
+}
+
+#[test]
+fn a_folder_with_the_right_size_and_the_wrong_number_of_files_is_not_committed() {
+    let w = world("rs-count");
+    let p = plan(&w);
+    let staged = w.lib.join(format!(".restore-{}.staged", p.stamp()));
+    std::fs::write(staged.join("genfill/7/extra.lcpatch"), b"").unwrap();
+    let e = apply(p).expect_err("not committed");
+    assert!(e.to_string().contains("genfill isn't what was staged"), "{e}");
+    assert_eq!(rj::state(&w.lib), JournalState::Present(Direction::Forward));
+}
+
+#[test]
+fn a_restore_that_is_done_is_not_rolled_back() {
+    let w = world("rs-done-rb");
+    apply(plan(&w)).unwrap();
+    let before = tree(&w.lib);
+    let e = roll_back(&w.lib, &lock(&w.lib)).expect_err("refused");
+    assert!(e.to_string().contains("Undo it instead"), "{e}");
+    assert_eq!(tree(&w.lib), before);
+    assert_eq!(rj::state(&w.lib), JournalState::Present(Direction::Committed));
+}
+
+/// With the set-aside copy gone, a file of the staged size is a restored one only while the staging says the restore was
+/// at that point.
+#[test]
+fn a_file_of_the_right_size_is_not_taken_for_restored_without_the_staging() {
+    let w = world("rs-nostaging");
+    apply(plan(&w)).unwrap();
+    let mut j = rj::read(&w.lib).unwrap().unwrap();
+    assert!(j.installing, "recorded");
+    j.direction = Direction::Forward;
+    rj::write(&w.lib, &j).unwrap();
+    std::fs::remove_dir_all(aside_of(&w, &j)).unwrap();
+    assert!(finish(&w.lib, &lock(&w.lib)).is_err());
+    std::fs::create_dir(staged_of(&w, &j)).unwrap();
+    finish(&w.lib, &lock(&w.lib)).unwrap();
+}
+
+/// Before the restore has recorded that files are going in, an original that lost its staged copy is never taken for a
+/// restored file, whatever its size.
+#[test]
+fn an_original_that_never_moved_is_not_taken_for_restored() {
+    let w = world("rs-never-moved");
+    let x = stopped_when(&w, "rs-never-moved", |x, j| !j.installing && x.lib.join("people.json").exists());
+    let j = rj::read(&x.lib).unwrap().unwrap();
+    let staged = staged_of(&x, &j).join("people.json");
+    let size = std::fs::metadata(&staged).unwrap().len() as usize;
+    std::fs::write(x.lib.join("people.json"), vec![b'z'; size]).unwrap();
+    std::fs::remove_file(staged).unwrap();
+    assert!(finish(&x.lib, &lock(&x.lib)).is_err());
+    assert_eq!(rj::state(&x.lib), JournalState::Present(Direction::Forward));
+}
+
+/// A roll back that stopped and then lost what was set aside is not called done.
+#[test]
+fn a_roll_back_that_stopped_is_not_completed_without_the_originals() {
+    let w = world("rs-rb-lost");
+    let x = stopped_when(&w, "rs-rb-lost", |_, j| j.installing && j.direction == Direction::Forward);
+    let mut refused = 0;
+    for m in 2..200 {
+        let y = copy_of_crashed(&x, &format!("rs-rb-lost-y{m}"));
+        let g = restore_apply::kill_at_op(m);
+        let done = roll_back(&y.lib, &lock(&y.lib)).is_ok();
+        drop(g);
+        if done {
+            break;
+        }
+        let Ok(Some(j)) = rj::read(&y.lib) else { continue };
+        let aside = aside_of(&y, &j);
+        if j.direction != Direction::RollingBack || !j.targets.iter().any(|t| t.original && aside.join(&t.path).exists()) {
+            continue;
+        }
+        std::fs::remove_dir_all(&aside).unwrap();
+        let before = tree(&y.lib);
+        let e = roll_back(&y.lib, &lock(&y.lib)).expect_err("refused");
+        assert!(e.to_string().contains("can't be completed"), "op {m}: {e}");
+        assert_eq!(tree(&y.lib), before, "op {m}");
+        refused += 1;
+    }
+    assert!(refused > 3, "{refused}");
+}
+
+/// Something else wrote where a restore was about to put a file: Finish says to roll back, and a roll back keeps both.
+#[test]
+fn a_file_written_by_something_else_mid_restore_can_be_rolled_back() {
+    let w = world("rs-outsider");
+    let x = stopped_when(&w, "rs-outsider", |x, j| {
+        !x.lib.join("people.json").exists() && aside_of(x, j).join("people.json").exists() && staged_of(x, j).join("people.json").exists()
+    });
+    write(&x.lib, "people.json", b"written by something else");
+    let e = finish(&x.lib, &lock(&x.lib)).expect_err("refused");
+    assert!(e.to_string().contains("Roll the restore back instead"), "{e}");
+    let stamp = rj::read(&x.lib).unwrap().unwrap().stamp;
+    roll_back(&x.lib, &lock(&x.lib)).unwrap();
+    assert_eq!(read(&x.lib, "people.json"), b"people after the backup");
+    assert_eq!(read(&x.lib, &format!("restore-abandoned-{stamp}/people.json")), b"written by something else");
+
+    // one where the library had nothing: it is left where it is
+    let w = world("rs-outsider-new");
+    std::fs::remove_file(w.lib.join("people.json")).unwrap();
+    let x = stopped_when(&w, "rs-outsider-new", |x, j| !x.lib.join("people.json").exists() && staged_of(x, j).join("people.json").exists());
+    write(&x.lib, "people.json", b"written by something else");
+    roll_back(&x.lib, &lock(&x.lib)).unwrap();
+    assert_eq!(read(&x.lib, "people.json"), b"written by something else");
+}
+
+#[test]
+fn every_nested_folder_a_file_moves_in_or_out_of_is_flushed() {
+    let w = world("rs-synced");
+    let p = plan(&w);
+    let aside = w.lib.join(format!("before-restore {}", p.stamp()));
+    let abandoned = w.lib.join(format!("restore-abandoned-{}", p.stamp()));
+    let synced = || restore_apply::SYNCED.with(|s| s.take());
+    synced();
+    {
+        let _count = restore_apply::count_ops();
+        apply(p).unwrap();
+    }
+    let seen = synced();
+    for folder in [aside.join("Interop"), aside.join("Immich/link"), aside.join("Immich"), w.lib.join("Immich/link"), w.lib.join("Interop")] {
+        assert!(seen.contains(&folder), "{}: {seen:?}", folder.display());
+    }
+    let x =
+        stopped_when(&world("rs-synced-rb"), "rs-synced-rb", |x, j| j.installing && !staged_of(x, j).join("Interop/lightroom-index.json").exists());
+    let j = rj::read(&x.lib).unwrap().unwrap();
+    synced();
+    roll_back(&x.lib, &lock(&x.lib)).unwrap();
+    let seen = synced();
+    let abandoned = x.lib.join(abandoned.file_name().unwrap()).with_file_name(format!("restore-abandoned-{}", j.stamp));
+    for folder in [x.lib.join("Immich/link"), x.lib.join("Interop"), abandoned.join("Interop"), aside_of(&x, &j).join("Interop")] {
+        assert!(seen.contains(&folder), "{}: {seen:?}", folder.display());
+    }
+}
+
+/// A journal replayed in a folder whose insides have been swapped for links moves nothing through them.
+#[cfg(unix)]
+#[test]
+fn a_replayed_journal_moves_nothing_through_a_link() {
+    for linked in ["Immich", "before-restore", "staged", "restore-abandoned"] {
+        let w = world("rs-replay-link");
+        let x = stopped_when(&w, &format!("rs-replay-{linked}"), |_, j| j.installing);
+        let j = rj::read(&x.lib).unwrap().unwrap();
+        let at = match linked {
+            "before-restore" => aside_of(&x, &j),
+            "staged" => staged_of(&x, &j),
+            "restore-abandoned" => x.lib.join(format!("restore-abandoned-{}", j.stamp)),
+            _ => x.lib.join(linked),
+        };
+        let elsewhere = x.s.path().join("elsewhere");
+        if at.exists() {
+            std::fs::rename(&at, &elsewhere).unwrap();
+        } else {
+            std::fs::create_dir(&elsewhere).unwrap();
+        }
+        std::os::unix::fs::symlink(&elsewhere, &at).unwrap();
+        let (before, outside) = (journal_bytes(&x), tree(&elsewhere));
+        assert!(finish(&x.lib, &lock(&x.lib)).is_err(), "{linked}: finish");
+        assert!(roll_back(&x.lib, &lock(&x.lib)).is_err(), "{linked}: roll back");
+        assert_eq!(tree(&elsewhere), outside, "{linked}: nothing outside moved");
+        assert_eq!(journal_bytes(&x), before, "{linked}: nothing recorded");
+    }
+}
+
+fn journal_bytes(w: &World) -> Vec<u8> {
+    read(&w.lib, JOURNAL_FILE)
+}
+
+#[test]
+fn an_undo_takes_only_the_record_of_that_restore() {
+    let w = world("rs-wrong-record");
+    let p = plan(&w);
+    let (restored, stamp) = (p.restored(), p.stamp().to_string());
+    let lock = apply(p).unwrap().lock.unwrap();
+    restore_apply::retire_committed(&w.lib, &lock).unwrap();
+    let other = "2026-01-01 000000";
+    std::fs::rename(w.lib.join(format!("before-restore {stamp}")), w.lib.join(format!("before-restore {other}"))).unwrap();
+    let before = tree(&w.lib);
+    let e = undo(&w.lib, &lock, other, &restored).expect_err("refused");
+    assert!(e.to_string().contains("another restore"), "{e}");
+    assert_eq!(tree(&w.lib), before);
+    assert!(undo(&w.lib, &lock, "../elsewhere", &restored).is_err());
+}
+
+#[test]
+fn a_journal_that_appeared_since_the_plan_is_not_written_over() {
+    let w = world("rs-late-journal");
+    let p = plan(&w);
+    let other = rj::RestoreJournal {
+        format: rj::FORMAT,
+        stamp: "2026-01-01 000000".into(),
+        backup: "b".into(),
+        direction: Direction::Forward,
+        targets: Vec::new(),
+        installing: false,
+        restored: None,
+    };
+    rj::write(&w.lib, &other).unwrap();
+    assert!(matches!(apply(p), Err(RestoreError::Refused(_))));
+    assert_eq!(rj::read(&w.lib).unwrap(), Some(other));
+
+    let w = world("rs-late-garbage");
+    let p = plan(&w);
+    std::fs::write(w.lib.join(JOURNAL_FILE), b"garbage").unwrap();
+    let e = apply(p).expect_err("refused");
+    assert!(e.to_string().contains("isn't a restore's journal"), "it says why: {e}");
+    assert_eq!(read(&w.lib, JOURNAL_FILE), b"garbage");
+}
+
+#[test]
+fn a_restore_that_did_not_finish_is_not_filed_away_and_an_unreadable_one_keeps_its_staging() {
+    let w = world("rs-unfiled").stop_at(4);
+    assert_eq!(rj::state(&w.lib), JournalState::Present(Direction::Forward));
+    restore_apply::retire_committed(&w.lib, &lock(&w.lib)).unwrap();
+    assert_eq!(rj::state(&w.lib), JournalState::Present(Direction::Forward));
+
+    let j = rj::read(&w.lib).unwrap().unwrap();
+    assert!(restore_apply::stale_staging(&w.lib, None).unwrap().is_empty());
+    std::fs::write(w.lib.join(JOURNAL_FILE), b"garbage").unwrap();
+    assert!(restore_apply::stale_staging(&w.lib, None).unwrap().is_empty());
+    std::fs::remove_file(w.lib.join(JOURNAL_FILE)).unwrap();
+    assert_eq!(restore_apply::stale_staging(&w.lib, None).unwrap(), vec![staged_of(&w, &j)]);
+}
+
+/// One leftover that can't be removed does not keep the others.
+#[cfg(unix)]
+#[test]
+fn one_leftover_staging_folder_that_cannot_be_removed_does_not_keep_the_others() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world("rs-leftovers");
+    let (stuck, next) = (w.lib.join(".restore-2026-01-01 000000.staged"), w.lib.join(".restore-2026-01-02 000000.staged"));
+    write(&stuck, "held/a", b"x");
+    write(&next, "a", b"x");
+    std::fs::set_permissions(stuck.join("held"), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let removed = restore_apply::remove_stale_staging(&w.lib, &lock(&w.lib), None);
+    std::fs::set_permissions(stuck.join("held"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    // (as root the permission does not bind and both go)
+    assert!(!next.exists(), "{removed:?}");
+    assert_eq!(removed.is_err(), stuck.exists(), "{removed:?}");
+}
+
+#[test]
+fn the_lock_of_another_folder_finishes_nothing() {
+    let w = world("rs-finish-lock").stop_at(6);
+    let other = w.s.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let wrong = lock(&other);
+    let before = tree(&w.lib);
+    assert!(finish(&w.lib, &wrong).is_err());
+    assert!(roll_back(&w.lib, &wrong).is_err());
+    assert!(restore_apply::retire_committed(&w.lib, &wrong).is_err());
+    assert!(restore_apply::remove_stale_staging(&w.lib, &wrong, None).is_err());
+    assert_eq!(tree(&w.lib), before);
+}
+
+/// An empty `before-restore` folder (a restore stopped before its record, or one taken back) does not stand in the way of
+/// undoing an earlier one; one that holds a file does.
+#[test]
+fn an_empty_set_aside_folder_is_not_a_later_restore() {
+    for (held, undone) in [(None, true), (Some("Interop/x"), false)] {
+        let w = world("rs-phantom");
+        let p = plan(&w);
+        let (restored, stamp) = (p.restored(), p.stamp().to_string());
+        let lock = apply(p).unwrap().lock.unwrap();
+        let later = w.lib.join("before-restore 2099-01-01 000000");
+        std::fs::create_dir_all(later.join("Interop")).unwrap();
+        if let Some(name) = held {
+            write(&later, name, b"x");
+        }
+        assert_eq!(undo(&w.lib, &lock, &stamp, &restored).is_ok(), undone, "{held:?}");
+    }
+}
+
+/// A rolled-back restore whose record was never retired is retired by the next one, not written over.
+#[test]
+fn a_record_of_a_roll_back_is_retired_before_the_next_restore() {
+    let w = world("rs-unretired").stop_at(8);
+    let mut j = rj::read(&w.lib).unwrap().unwrap();
+    roll_back(&w.lib, &lock(&w.lib)).unwrap();
+    let abandoned = w.lib.join(format!("restore-abandoned-{}", j.stamp));
+    std::fs::remove_dir_all(&abandoned).unwrap();
+    j.direction = Direction::RolledBack;
+    rj::write(&w.lib, &j).unwrap();
+    apply(plan(&w)).unwrap();
+    assert!(abandoned.join(JOURNAL_FILE).is_file());
+}
+
+// ---- operations that fail -------------------------------------------------------------------------------------------
+
+/// What a library holds that a restore must never lose: each file of `before` is in place, or set aside, or (once a roll
+/// back ran) back.
+fn whole_again(before: &BTreeMap<String, Vec<u8>>, w: &World, what: &str) {
+    let mut now = tree(&w.lib);
+    now.retain(|k, _| !k.starts_with("restore-abandoned/") && !k.starts_with(".restore-staging"));
+    let mut want = before.clone();
+    want.retain(|k, _| !k.starts_with(".restore-staging"));
+    assert_eq!(now.keys().collect::<Vec<_>>(), want.keys().collect::<Vec<_>>(), "{what}");
+    for (name, bytes) in &want {
+        assert_eq!(now.get(name), Some(bytes), "{what}: {name}");
+    }
+}
+
+/// Any one operation failing as a full or failing drive would, the restore goes on to a whole library one way: it is
+/// refused with nothing changed, done, or left to be finished or rolled back, and both work.
+#[test]
+fn a_restore_survives_any_one_operation_failing() {
+    let template = world("rs-io");
+    let before = tree(&template.lib);
+    let total = reference(&template.fresh_copy("rs-io-ref")).1;
+    for flush_only in [false, true] {
+        let (mut refused, mut stopped) = (0, 0);
+        for n in 1..=total {
+            let w = template.fresh_copy(&format!("rs-io-{n}-{flush_only}"));
+            let p = plan(&w);
+            let g = restore_apply::fail_at_op(n, flush_only);
+            let r = apply(p);
+            drop(g);
+            every_original_survives(&before, &tree(&w.lib));
+            match r {
+                Ok(_) => assert_eq!(rj::state(&w.lib), JournalState::Present(Direction::Committed), "op {n}"),
+                Err(RestoreError::Incomplete { .. }) => {
+                    stopped += 1;
+                    let rb = copy_of_crashed(&w, &format!("rs-io-{n}-{flush_only}-r"));
+                    finish(&w.lib, &lock(&w.lib)).unwrap_or_else(|e| panic!("op {n}: finish: {e}"));
+                    roll_back(&rb.lib, &lock(&rb.lib)).unwrap_or_else(|e| panic!("op {n}: roll back: {e}"));
+                    whole_again(&before, &rb, &format!("op {n}: rolled back"));
+                }
+                Err(e) => {
+                    refused += 1;
+                    assert_eq!(rj::state(&w.lib), JournalState::Absent, "op {n}: {e}");
+                    whole_again(&before, &w, &format!("op {n}: refused"));
+                }
+            }
+        }
+        // (nothing moves until the record is on disk and flushed)
+        assert!(refused >= 3 && stopped > 10, "{refused} refused, {stopped} stopped");
+    }
+}
+
+#[test]
+fn a_roll_back_survives_any_one_operation_failing() {
+    let template = world("rs-io-rb");
+    let before = tree(&template.lib);
+    let x = stopped_when(&template, "rs-io-rb", |_, j| j.installing);
+    for flush_only in [false, true] {
+        for n in 1..200 {
+            let y = copy_of_crashed(&x, &format!("rs-io-rb-{n}-{flush_only}"));
+            let g = restore_apply::fail_at_op(n, flush_only);
+            let ran = restore_apply::ops_so_far();
+            let r = roll_back(&y.lib, &lock(&y.lib));
+            let ran = restore_apply::ops_so_far() - ran;
+            drop(g);
+            if rj::state(&y.lib) != JournalState::Absent {
+                assert!(r.is_err(), "op {n}");
+                roll_back(&y.lib, &lock(&y.lib)).unwrap_or_else(|e| panic!("op {n}: roll back again: {e}"));
+            }
+            whole_again(&before, &y, &format!("op {n} {flush_only}"));
+            if ran < n {
+                break;
+            }
+        }
+    }
+}
+
+/// An undo killed at any of its operations, and a filing of the record killed, are carried on by the same calls.
+#[test]
+fn an_undo_killed_at_every_operation_can_be_carried_on() {
+    let template = world("rs-undo-kill");
+    let before = tree(&template.lib);
+    let p = plan(&template);
+    let (restored, stamp) = (p.restored(), p.stamp().to_string());
+    apply(p).unwrap();
+    for filed in [false, true] {
+        for n in 1..200 {
+            let w = template.fresh_copy(&format!("rs-undo-kill-{n}-{filed}"));
+            let held = lock(&w.lib);
+            if filed {
+                let g = restore_apply::kill_at_op(n);
+                let cut = restore_apply::retire_committed(&w.lib, &held).is_err();
+                drop(g);
+                if !cut && n > 3 {
+                    break;
+                }
+                restore_apply::retire_committed(&w.lib, &held).unwrap();
+            }
+            let g = restore_apply::kill_at_op(n);
+            let done = undo(&w.lib, &held, &stamp, &restored).is_ok();
+            drop(g);
+            if rj::state(&w.lib) == JournalState::Present(Direction::RollingBack) {
+                roll_back(&w.lib, &held).unwrap_or_else(|e| panic!("op {n}: roll back: {e}"));
+            } else if !done && w.lib.join(format!("before-restore {stamp}")).join("catalog.redb").exists() {
+                undo(&w.lib, &held, &stamp, &restored).unwrap_or_else(|e| panic!("op {n}: undo again: {e}"));
+            }
+            let mut back = tree(&w.lib);
+            back.retain(|k, _| !k.starts_with("restore-abandoned/") && !k.starts_with("before-restore/"));
+            for (name, bytes) in &before {
+                if !name.ends_with("lineage.json") && !name.starts_with("before-restore/") {
+                    assert_eq!(back.get(name), Some(bytes), "op {n} {filed}: {name} is back");
+                }
+            }
+            if done {
+                break;
+            }
+        }
+    }
+}
+
+/// A restore that goes on without a lock says so in its report, once; one that holds the lock says nothing.
+#[test]
+fn a_restore_without_a_lock_says_so_in_its_report() {
+    for held in [false, true] {
+        let w = world("rs-unlocked");
+        if !held {
+            // (a lock file that can't be opened as a file, as on a drive that does not lock)
+            let _ = std::fs::remove_file(w.lib.join("catalog.lock"));
+            std::fs::create_dir(w.lib.join("catalog.lock")).unwrap();
+        }
+        let mut p = plan_and_stage(&w.lib, &w.backup, Some(lock(&w.lib)), &CopyControl::NONE).unwrap();
+        assert_eq!(p.lock_unsupported(), !held);
+        p.allow_unlocked();
+        p.allow_unlocked();
+        let said = p.report().notes.iter().filter(|n| n.contains("without the lock")).count();
+        assert_eq!(said, usize::from(!held), "{held}");
+        p.rework_caches(&LineOps, &ReworkOptions::default()).unwrap();
+        assert_eq!(p.report().notes.iter().filter(|n| n.contains("without the lock")).count(), usize::from(!held), "kept");
+    }
+}
+
+// ---- crashes outside the moves --------------------------------------------------------------------------------------
+
+/// The `.restore-…` folders in `dir`.
+fn staging_folders(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir() && p.file_name().unwrap().to_string_lossy().starts_with(".restore-"))
+        .collect();
+    found.sort();
+    found
+}
+
+/// The library's own files, without the staging: a probe's name is read as the name it was moved from.
+fn own_files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    without_staging(tree(dir)).into_iter().map(|(k, v)| (k.strip_suffix(".probe.tmp").map_or_else(|| k.clone(), str::to_string), v)).collect()
+}
+
+/// A library whose staging was cut off by a crash: its staged folder is left, and no restore owns it.
+fn with_stale_staging(tag: &str) -> World {
+    let count = world(&format!("{tag}-count"));
+    let watch = Crash::at(&count.lib, 0);
+    drop(plan(&count));
+    let steps = watch.steps();
+    drop(watch);
+    let w = world(tag);
+    let watch = Crash::at(&w.lib, steps);
+    drop(plan(&w));
+    assert!(watch.strike().unwrap());
+    assert_eq!(staging_folders(&w.lib).len(), 1);
+    w
+}
+
+/// Staging killed before each of its file operations, in turn (with an earlier crash's staging folder and a stopped
+/// probe's file to clear on the way): no restore is pending, the library's own files are as they were, what is left over
+/// is named as stale staging, and the next restore clears it and ends as one that was never cut off.
+#[test]
+fn staging_killed_at_every_operation_leaves_the_library_and_the_next_restore_clears_it() {
+    let template = with_stale_staging("rs-stage-kill");
+    std::fs::rename(template.lib.join("prefs.json"), template.lib.join("prefs.json.probe.tmp")).unwrap();
+    let before = own_files(&template.lib);
+    let end = template.fresh_copy("rs-stage-kill-end");
+    apply(plan(&end)).unwrap();
+    let end_state = without_staging(tree(&end.lib));
+    let mut n = 1;
+    loop {
+        let w = template.fresh_copy(&format!("rs-stage-kill-{n}"));
+        let watch = Crash::at(&w.lib, n);
+        drop(plan(&w));
+        if !watch.strike().unwrap() {
+            break;
+        }
+        assert_eq!(rj::state(&w.lib), JournalState::Absent, "op {n}");
+        restore_apply::guard(&w.lib).unwrap_or_else(|e| panic!("op {n}: the library doesn't open: {e}"));
+        assert_eq!(own_files(&w.lib), before, "op {n}: nothing of the library changed");
+        assert_eq!(restore_apply::stale_staging(&w.lib, None).unwrap(), staging_folders(&w.lib), "op {n}: what is left is named");
+
+        apply(plan(&w)).unwrap_or_else(|e| panic!("op {n}: the next restore: {e}"));
+        assert_eq!(staging_folders(&w.lib), Vec::<PathBuf>::new(), "op {n}: nothing is left staged");
+        assert_eq!(without_staging(tree(&w.lib)), end_state, "op {n}: the next restore ends as an undisturbed one");
+        assert!(!tree(&w.lib).keys().any(|k| k.ends_with(".probe.tmp")), "op {n}: the probe's file has its name back");
+        n += 1;
+    }
+    assert!(n > 40, "{n} crash points is too few for staging a library like this");
+}
+
+/// Removing stale staging, killed between folders and part way through one: the library's own files are untouched, and
+/// the folder is still named and still removed afterwards.
+#[test]
+fn removing_stale_staging_killed_part_way_can_be_done_again() {
+    let template = with_stale_staging("rs-stale-kill");
+    let staged = staging_folders(&template.lib).remove(0);
+    // (a second one, as an older crash left it)
+    copy_tree(&staged, &template.lib.join(".restore-2020-01-01 000000.partial"));
+    let before = own_files(&template.lib);
+
+    // between the folders
+    for n in 1..=3 {
+        let w = template.fresh_copy(&format!("rs-stale-kill-between-{n}"));
+        let held = lock(&w.lib);
+        let watch = Crash::at(&w.lib, n);
+        assert_eq!(restore_apply::remove_stale_staging(&w.lib, &held, None).unwrap(), 2);
+        drop(held);
+        assert_eq!(watch.strike().unwrap(), n <= 2, "op {n}: one crash point before each folder");
+        assert_eq!(own_files(&w.lib), before, "op {n}");
+        let left = if n <= 2 { 3 - n as usize } else { 0 };
+        assert_eq!(restore_apply::stale_staging(&w.lib, None).unwrap().len(), left, "op {n}");
+        assert_eq!(restore_apply::remove_stale_staging(&w.lib, &lock(&w.lib), None).unwrap(), left, "op {n}");
+        assert_eq!(staging_folders(&w.lib), Vec::<PathBuf>::new(), "op {n}");
+    }
+
+    // part way through a folder: its files go one at a time, in whatever order; here each prefix of them has gone
+    let files: Vec<String> = tree(&staged).into_keys().collect();
+    assert!(files.len() > 5 && files.iter().any(|f| f == "lineage.json"), "{files:?}");
+    for gone in 1..=files.len() {
+        let w = template.fresh_copy(&format!("rs-stale-kill-in-{gone}"));
+        let folder = w.lib.join(staged.file_name().unwrap());
+        for name in &files[..gone] {
+            std::fs::remove_file(folder.join(name)).unwrap();
+        }
+        assert_eq!(restore_apply::stale_staging(&w.lib, None).unwrap().len(), 2, "{gone} files gone");
+        apply(plan(&w)).unwrap_or_else(|e| panic!("{gone} files gone: the next restore: {e}"));
+        assert_eq!(staging_folders(&w.lib), Vec::<PathBuf>::new(), "{gone} files gone");
+    }
+}
+
+/// Recording where the restored library stands, killed at each operation: the record stays whole (the old standing or the
+/// new), an undo checked against a standing it lags is refused with nothing moved, and recording again makes it possible.
+/// (The app records once, right after the restore or finish: after a kill there, an undo can stay refused, with the
+/// set-aside files kept.)
+#[test]
+fn recording_the_standing_killed_at_every_operation_leaves_a_whole_record() {
+    let template = world("rs-standing-kill");
+    let before = tree(&template.lib);
+    let p = plan(&template);
+    let (restored, stamp) = (p.restored(), p.stamp().to_string());
+    apply(p).unwrap();
+    let now = Restored { seq: restored.seq.map(|s| s + 3), next_photo: restored.next_photo.map(|n| n + 3), ..restored };
+    let (seq, next) = (now.seq.unwrap(), now.next_photo.unwrap());
+    let record = |dir: &Path| restore_apply::record_standing(dir, &stamp, seq, next);
+    let mut n = 1;
+    loop {
+        let w = template.fresh_copy(&format!("rs-standing-kill-{n}"));
+        let watch = Crash::at(&w.lib, n);
+        record(&w.lib).unwrap();
+        let cut = watch.strike().unwrap();
+        let journal = rj::read(&w.lib).unwrap().expect("a record");
+        assert_eq!(journal.direction, Direction::Committed, "op {n}");
+        assert_eq!(journal.restored, Some(if cut { restored } else { now }), "op {n}: the standing is one or the other");
+        let held = lock(&w.lib);
+        if cut {
+            let at_crash = tree(&w.lib);
+            let refused = undo(&w.lib, &held, &stamp, &now).expect_err("the library stands past the record");
+            assert!(refused.to_string().contains("has changed since"), "op {n}: {refused}");
+            assert_eq!(tree(&w.lib), at_crash, "op {n}: nothing moved");
+            record(&w.lib).unwrap();
+        }
+        undo(&w.lib, &held, &stamp, &now).unwrap_or_else(|e| panic!("op {n}: undo: {e}"));
+        let back = tree(&w.lib);
+        for (name, bytes) in &before {
+            if !name.ends_with("lineage.json") {
+                assert_eq!(back.get(name), Some(bytes), "op {n}: {name} is back");
+            }
+        }
+        if !cut {
+            break;
+        }
+        n += 1;
+    }
+    assert!(n > 2, "{n}: the write of the record has points before and after its temporary file");
 }

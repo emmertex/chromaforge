@@ -747,6 +747,13 @@ fn set_head_counter(dir: &Path, field: &str, value: u64) {
 fn a_stale_head_is_written_by_the_first_checkpoint_so_a_removed_id_is_not_reused() {
     let s = base_library("close-stale-head", 6);
     set_head_counter(s.path(), "next_photo", 1);
+    // what a restore asks: the head record says one thing, the load counts past the ids in the store
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        assert_eq!(crate::restore_apply::standing_of(s.path()).next_photo, Some(1));
+        let loaded = crate::restore_apply::next_photo_of(s.path()).unwrap();
+        assert!(loaded > 6, "{loaded}");
+    }
     let before = state(s.path());
     pause();
     // a session with no edit: the store and the log are left alone, the head stays as it is

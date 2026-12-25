@@ -206,6 +206,7 @@
   "Not carried over from “{}” (configure manually): {}": "Nepřevzato z „{}“ (nastavte ručně): {}",
   "Not emailed: {why}. The photos are in {dir}": "Neodesláno e-mailem: {why}. Fotografie jsou v {dir}",
   "Not in a collection on {device}": "V žádné sbírce na {device}",
+  "Not in the backup, because a link leads elsewhere: {names}": "Není v záloze, protože odkaz vede jinam: {names}",
   "Not updated automatically: {reason}": "Neaktualizuje se automaticky: {reason}",
   "Not {}": "Není to {}",
   "Not {}: keep this face unknown": "Není to {}: obličej zůstane neznámý",

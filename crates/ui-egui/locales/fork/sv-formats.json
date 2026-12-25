@@ -215,6 +215,7 @@
   "Not carried over from “{}” (configure manually): {}": "Fördes inte över från ”{}” (ställ in manuellt): {}",
   "Not emailed: {why}. The photos are in {dir}": "Inte skickat via e-post: {why}. Fotona finns i {dir}",
   "Not in a collection on {device}": "I ingen samling på {device}",
+  "Not in the backup, because a link leads elsewhere: {names}": "Finns inte i säkerhetskopian eftersom en länk leder någon annanstans: {names}",
   "Not updated automatically: {reason}": "Uppdateras inte automatiskt: {reason}",
   "Not {}": "Inte {}",
   "Not {}: keep this face unknown": "Inte {}: ansiktet förblir namnlöst",

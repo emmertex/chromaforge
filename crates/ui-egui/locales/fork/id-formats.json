@@ -210,6 +210,7 @@
   "Not carried over from “{}” (configure manually): {}": "Tidak terbawa dari “{}” (atur secara manual): {}",
   "Not emailed: {why}. The photos are in {dir}": "Tidak dikirim lewat email: {why}. Foto ada di {dir}",
   "Not in a collection on {device}": "Tidak dalam koleksi di {device}",
+  "Not in the backup, because a link leads elsewhere: {names}": "Tidak ada dalam cadangan, karena tautan mengarah ke tempat lain: {names}",
   "Not updated automatically: {reason}": "Tidak diperbarui otomatis: {reason}",
   "Not {}": "Bukan {}",
   "Not {}: keep this face unknown": "Bukan {}: wajah ini tetap tanpa nama",

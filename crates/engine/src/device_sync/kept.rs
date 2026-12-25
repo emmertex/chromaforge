@@ -60,7 +60,7 @@ pub(crate) struct Kept {
 }
 
 fn path(dir: &Path) -> PathBuf {
-    dir.join("sync").join("previews.json")
+    dir.join(lcc_catalog::library_files::DEVICE_SYNC_DIR).join("previews.json")
 }
 
 /// The largest list read (some 100 bytes a preview).

@@ -206,6 +206,7 @@
   "Not carried over from “{}” (configure manually): {}": "Nie przeniesiono z „{}” (skonfiguruj ręcznie): {}",
   "Not emailed: {why}. The photos are in {dir}": "Nie wysłano e-mailem: {why}. Zdjęcia są w {dir}",
   "Not in a collection on {device}": "W żadnej kolekcji na {device}",
+  "Not in the backup, because a link leads elsewhere: {names}": "Nie ma w kopii zapasowej, ponieważ dowiązanie prowadzi gdzie indziej: {names}",
   "Not updated automatically: {reason}": "Nie jest aktualizowana automatycznie: {reason}",
   "Not {}": "To nie {}",
   "Not {}: keep this face unknown": "To nie {}: twarz pozostanie bez nazwy",
