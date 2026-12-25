@@ -135,7 +135,7 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
   use, and **Test my machine**.
 
 ### Thumbnail cache and local folders
-- **Size limit** of the thumbnail cache (Automatic, a size, or Custom in GB), what is **in use**, and **Clear Cache**.
+- **Size limit** of the thumbnail cache (Automatic, a size, or Custom in GB), what is **in use**, and **Clear Cache**. A preview kept under two names is stored and counted once, where the drive can share files (hard links).
 - **Forget unchanged photos**: photos seen in Local but never added or changed leave the catalog after a while.
   Files stay on disk.
 

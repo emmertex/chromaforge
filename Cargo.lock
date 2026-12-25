@@ -5543,6 +5543,7 @@ dependencies = [
  "lcc-sysmem",
  "log",
  "siphasher",
+ "winapi-util",
  "zune-core",
  "zune-jpeg",
 ]
