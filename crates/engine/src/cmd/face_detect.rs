@@ -10,7 +10,7 @@
 //! (`crate::sidecar`), which is not rewritten for them.
 
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use web_time::Instant;
 
 use lcc_catalog::Op;
 use lcc_develop::DevelopSettings;

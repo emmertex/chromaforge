@@ -445,7 +445,7 @@ pub fn plan(w: usize, h: usize, s: &DevelopSettings, frame: &Frame, ppl: f64) ->
     let b = grid.bounds_above(MIN_LOGIT)?;
     let (sx0, sx1, sy0, sy1) = photo_box_in_output(frame, b, w, h)?;
     // the skin's coverage over that box
-    let t = crate::profiling().then(std::time::Instant::now);
+    let t = crate::profiling().then(web_time::Instant::now);
     let cover = grid_coverage(&grid, frame, w, h, (sx0, sx1, sy0, sy1));
     if let Some(t) = t {
         eprintln!("    skin coverage ({}×{}): {:.1} ms", cover.width, cover.height, t.elapsed().as_secs_f64() * 1e3);
@@ -554,7 +554,7 @@ fn smooth_bucket(img: &mut Rgb32f, work: &Work, b: &Bucket) {
     };
     // the bands' input: log luminance and colour ratios, premultiplied by the skin's coverage
     let mut lab = Image::<[f32; 4]>::new(rw, rh);
-    let t = crate::profiling().then(std::time::Instant::now);
+    let t = crate::profiling().then(web_time::Instant::now);
     {
         let src = &*img;
         par_rows(&mut lab.data, rw, |y, row| {
@@ -580,7 +580,7 @@ fn smooth_bucket(img: &mut Rgb32f, work: &Work, b: &Bucket) {
     let low = crate::timed("skin low band", || Reduced::of(&lab, b.low_sigma()));
     let [_, k_mid, k_low, k_chroma, tex, even, even_c, _, _] = combine_constants(&p);
     let rows = img.data.get_mut(ry0 * w..ry1 * w).unwrap_or(&mut []);
-    let t = crate::profiling().then(std::time::Instant::now);
+    let t = crate::profiling().then(web_time::Instant::now);
     par_rows(rows, w, |y, row| {
         let gy = ry0 + y;
         for x in 0..rw {

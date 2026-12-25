@@ -1118,7 +1118,7 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
     }
     #[cfg(test)]
     COLOUR_NOISE_RUNS.with(|c| c.set(c.get() + 1));
-    let t = profiling().then(std::time::Instant::now);
+    let t = profiling().then(web_time::Instant::now);
     let (lum, _) = local::nr_params(s, p.detail_scale);
     // the source oriented and prefiltered once for all tiles
     let sampled = full.sample_windows(src, fw, fh, &windows);
@@ -1440,13 +1440,13 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     let rendition = settings_for(edit, req);
     let s: &DevelopSettings = &rendition;
     // `Instant::now()` panics on wasm32-unknown-unknown: only read the clock when profiling.
-    let lap = |what: &str, t: &mut Option<std::time::Instant>| {
+    let lap = |what: &str, t: &mut Option<web_time::Instant>| {
         if let Some(t) = t {
             eprintln!("  {what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
-            *t = std::time::Instant::now();
+            *t = web_time::Instant::now();
         }
     };
-    let mut t = profiling().then(std::time::Instant::now);
+    let mut t = profiling().then(web_time::Instant::now);
     let src_img: &Rgb32f = match &src {
         Src::Borrowed(r) => r,
         Src::Shared(a) => a,
@@ -1939,7 +1939,7 @@ pub fn timed<R>(what: &str, f: impl FnOnce() -> R) -> R {
     if !profiling() {
         return f();
     }
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let r = f();
     eprintln!("    {what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
     r

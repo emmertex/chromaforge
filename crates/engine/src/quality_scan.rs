@@ -801,7 +801,7 @@ impl Session {
     /// `timedOut: true`): the scan itself goes on, to be taken in by `photo.qualityScanPump` or looked at with `status`, and
     /// is never reported as done before it is. A scan that ends without a summary answers what the state machine says.
     fn wait_for_quality_scan(&mut self, limit: std::time::Duration) -> Value {
-        let began = std::time::Instant::now();
+        let began = web_time::Instant::now();
         let mut last: Option<(Value, Value)> = None;
         loop {
             let step = self.quality_scan_advance();
