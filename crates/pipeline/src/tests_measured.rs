@@ -61,6 +61,28 @@ fn whites_ranges_are_kept_for_the_same_mattes_however_they_are_wrapped() {
     assert!((left[0][1] - right[0][1]).abs() > 1.0, "the dim half has its own range: {left:?} {right:?}");
 }
 
+/// A render cut short at its cancel may have measured a picture without all its filters: nothing of it is kept.
+#[test]
+fn a_range_measured_by_a_cut_render_is_not_kept() {
+    let (src, info) = (scene(0.003), SourceInfo::default());
+    let s = sky(LocalAdjustments { whites: 50.0, ..Default::default() });
+    let frame = Frame::new(W, H, &s, false);
+    let mattes = half(true);
+    let ranges = || crate::mask_tone::ranges(&src, &info, &s, &frame, Some(&mattes), usize::MAX);
+    let measures = || crate::mask_tone::MEASURES.with(std::cell::Cell::get);
+    let before = measures();
+    let (_, cut) = crate::with_cancel(None, || {
+        crate::note_cut();
+        ranges()
+    });
+    assert!(cut);
+    assert_eq!(measures(), before + 1);
+    ranges();
+    assert_eq!(measures(), before + 2, "the next render measures again");
+    ranges();
+    assert_eq!(measures(), before + 2, "a whole render's measurement is kept");
+}
+
 #[test]
 fn recolor_colours_are_kept_for_the_same_mattes_however_they_are_wrapped() {
     let (src, info) = (scene(0.002), SourceInfo::default());

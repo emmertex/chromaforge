@@ -102,7 +102,10 @@ pub(crate) fn ranges(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame
             fit(&alpha, &log_l, ev + m.adjust.exposure as f32).unwrap_or(DEFAULT_MASK_TONE)
         })
         .collect();
-    KEPT.put(key, stamp, out.clone());
+    // (a render cut short measured a picture without all its filters: not this edit's tones)
+    if !crate::was_cut() {
+        KEPT.put(key, stamp, out.clone());
+    }
     out
 }
 
