@@ -257,11 +257,11 @@ fn labels_survive_the_journal_without_a_snapshot() {
         let id = c.alloc_photo_id();
         let op = Op::AddPhoto { photo: Box::new(Photo::new(id, Source::File { path: p.into() }, "a.jpg", "JPEG", 6, 4, "2026-01-01")) };
         c.apply(op.clone()).unwrap();
-        j.append(std::slice::from_ref(&op)).unwrap();
+        j.append(&c, std::slice::from_ref(&op)).unwrap();
     }
     let op = c.folder_label_op("/pics/trip", Some(ColorLabel::Yellow));
     c.apply(op.clone()).unwrap();
-    j.append(std::slice::from_ref(&op)).unwrap();
+    j.append(&c, std::slice::from_ref(&op)).unwrap();
     drop(j);
     let (_, reopened, r) = Journal::open(Box::new(m)).unwrap();
     assert!(r.replayed >= 2, "{r:?}");

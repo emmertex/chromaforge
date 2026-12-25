@@ -29,6 +29,20 @@ pub const QUIET: Duration = Duration::from_secs(2);
 
 const QUIET_NANOS: u64 = QUIET.as_secs() * 1_000_000_000;
 
+/// The wall clock as a [`SystemTime`] (the type file modification times come in). Use this instead of
+/// `SystemTime::now`, which panics on wasm32.
+pub fn system_now() -> SystemTime {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SystemTime::now()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let since = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap_or_default();
+        UNIX_EPOCH.checked_add(since).unwrap_or(UNIX_EPOCH)
+    }
+}
+
 /// Nanoseconds since 1970; a time before 1970 or past `u64` nanoseconds is unknown.
 fn nanos(t: SystemTime) -> Option<u64> {
     t.duration_since(UNIX_EPOCH).ok().and_then(|d| u64::try_from(d.as_nanos()).ok())
@@ -77,7 +91,7 @@ impl<K: Eq + Hash + Clone> Settle<K> {
     /// ones that settled since the last look, in listing order. Those are forgotten, as are files
     /// that went away; the others are remembered for the next look.
     pub fn look<I: IntoIterator<Item = (K, Sig)>>(&mut self, listing: I) -> Vec<(K, Sig)> {
-        self.look_at(listing, SystemTime::now())
+        self.look_at(listing, system_now())
     }
 
     /// [`Settle::look`] as of `now` (the clock the files' modification times are held against).
@@ -169,7 +183,7 @@ impl<K: Eq + Hash + Clone> Retries<K> {
 
     /// [`Retries::failed_at`] now.
     pub fn failed(&mut self, key: &K) -> Retry {
-        self.failed_at(key, SystemTime::now())
+        self.failed_at(key, system_now())
     }
 
     /// Whether `key` may be looked at as of `now`: it never failed, or its wait is over. A file

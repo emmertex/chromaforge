@@ -34,7 +34,7 @@ pub fn install_hook(log: Option<PathBuf>) {
     panic::set_hook(Box::new(move |info| {
         default(info);
         let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
-        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let secs = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
         let Some(log) = &log else { return };
         if let Some(dir) = log.parent() {

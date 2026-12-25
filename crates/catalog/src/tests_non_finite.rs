@@ -117,7 +117,7 @@ fn a_non_finite_number_in_an_optional_field_is_saved_as_unknown() {
     let id = p.id;
     let op = Op::AddPhoto { photo: Box::new(p) };
     c.apply(op.clone()).unwrap();
-    j.append(&[op]).unwrap();
+    j.append(&c, &[op]).unwrap();
     j.snapshot(&c).unwrap();
     drop(j);
     let (_j, back, r) = open(s.path());

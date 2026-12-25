@@ -14,7 +14,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use lcc_catalog::{
     AlbumId, Analysis, CULL_REPORT_VERSION, ColorLabel, CullBadge, CullOverride, CullReasons, CullReport, CullThresholds, EyesState, FaceCullScore,

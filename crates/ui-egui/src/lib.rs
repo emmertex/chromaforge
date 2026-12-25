@@ -73,7 +73,9 @@ mod edit_in;
 pub mod email_photo;
 mod enhance_pump;
 pub mod enhance_ui;
+mod export_fit;
 pub mod export_module;
+mod export_picture;
 pub mod export_popup;
 mod export_preview;
 pub mod export_task;
@@ -181,6 +183,7 @@ pub mod timelapse_ui;
 pub mod titlebar;
 pub mod toast;
 pub mod tool_profiles;
+pub mod torn_notice;
 pub mod video_ui;
 pub mod video_view;
 pub mod view_state;
@@ -231,6 +234,8 @@ mod tests_button;
 #[cfg(test)]
 mod tests_camera_colour;
 #[cfg(test)]
+mod tests_camera_profile_row;
+#[cfg(test)]
 mod tests_canvas_keys;
 #[cfg(test)]
 mod tests_canvas_pan;
@@ -267,6 +272,8 @@ mod tests_context_targets;
 mod tests_copy_paste_dialogs;
 #[cfg(test)]
 mod tests_crop_aspects;
+#[cfg(test)]
+mod tests_crop_corner_turn;
 #[cfg(test)]
 mod tests_crop_draw;
 #[cfg(test)]
@@ -673,6 +680,8 @@ mod tests_tool_pan;
 mod tests_tool_profiles;
 #[cfg(test)]
 mod tests_tool_row;
+#[cfg(test)]
+mod tests_torn_notice;
 #[cfg(test)]
 mod tests_touch_feel;
 #[cfg(test)]
@@ -1253,6 +1262,8 @@ pub struct LccApp {
     pub headless_host: bool,
     /// Warnings to show one at a time (damaged settings files…, issue #103).
     pub notices: Vec<String>,
+    /// Those of [`LccApp::notices`] that are about an AI model, so their window is titled for it.
+    pub model_notices: Vec<String>,
     /// Quitting (or a catalog switch) was stopped to ask first: changes couldn't be saved, or tasks are running.
     pub quit_prompt: Option<QuitPrompt>,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
@@ -1492,6 +1503,11 @@ pub struct LccApp {
     pub import: Option<import::ImportTask>,
     /// The last import's XMP warnings (File ▸ More Imports ▸ Import Warnings…).
     pub import_report: Option<import_report::Report>,
+    /// The notice that the engine opened the library again after an internal error, shown until it is dismissed
+    /// ([`torn_notice`]).
+    pub torn_notice: Option<torn_notice::TornNotice>,
+    /// Tasks that were stopped by such a reopen before its notice was up.
+    pub(crate) torn_stopped: Vec<torn_notice::StoppedTask>,
     /// The Find Duplicates window (Library ▸ Find Duplicates…).
     pub duplicates: Option<duplicates_ui::Finder>,
     /// Library ▸ Review Comments.
@@ -1596,6 +1612,8 @@ pub struct LccApp {
     /// The Export screen's preview's HDR texture ([`export_preview`]), while it has one: freed
     /// when the screen closes or the preview shows SDR.
     pub export_preview_hdr: Option<egui::TextureId>,
+    /// The Export tab's picture ([`export_picture`]).
+    pub(crate) export_picture: export_picture::Picture,
     /// The last GPU event told (`lcc_gpu::events_after`: the graphics card stopped
     /// responding, was restarted …).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -1835,6 +1853,8 @@ impl LccApp {
     }
 
     pub fn new(mut session: Session, services: Services) -> Self {
+        // the window shows the notice of a reopen after an internal error, and says when it is dismissed
+        session.set_torn_notice_by_window(true);
         if cfg!(test) {
             // unit tests never open the file manager or start other programs
             session.desktop = std::sync::Arc::new(lcc_engine::desktop::Recorder::default());
@@ -1874,6 +1894,7 @@ impl LccApp {
             deferred_tabs: Vec::new(),
             headless_host: false,
             notices: vec![],
+            model_notices: vec![],
             quit_prompt: None,
             quit_confirmed: false,
             task_drain: None,
@@ -1979,6 +2000,8 @@ impl LccApp {
             enhance: enhance_ui::EnhanceUi::default(),
             import: None,
             import_report: None,
+            torn_notice: None,
+            torn_stopped: Vec::new(),
             duplicates: None,
             review_comments: comments_ui::View::default(),
             scan: None,
@@ -2028,6 +2051,7 @@ impl LccApp {
             startup_update_check: false,
             hdr_display_sdr: false,
             export_preview_hdr: None,
+            export_picture: Default::default(),
             hdr_headroom: None,
             gpu_event_seen: 0,
             last_screen: egui::Vec2::ZERO,
@@ -2425,7 +2449,7 @@ impl LccApp {
         if r.is_ok() && id == "mask.adjust" && self.ui.mask_overlay_auto {
             // Judge local adjustments on the photo: while a slider is at work nothing covers it, not even
             // an overlay switched on with O (it comes back when the slider rests)
-            self.ui.mask_adjusting_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(MASK_ADJUST_HIDE_MS));
+            self.ui.mask_adjusting_until = Some(web_time::Instant::now() + std::time::Duration::from_millis(MASK_ADJUST_HIDE_MS));
         }
         if r.is_ok() && matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate" | "mask.select") {
             // A picked mask with settings peeks its overlay for a moment so the user sees which mask is on (#1109)
@@ -2449,6 +2473,8 @@ impl LccApp {
                     Some(i18n::tr("Queued: it starts when the running preview build finishes").to_string())
                 }
                 "develop.autoSync" => Some(format!("{}: {}", i18n::tr("Auto Sync"), i18n::tr(if self.session.auto_sync { "On" } else { "Off" }))),
+                // Find Film Dust takes only so many marks: say when some were left out
+                "spot.findFilmDust" => r.as_ref().ok().and_then(film_dust_left_out),
                 // a vignetting calibration left off photos without a fitting reference (Apply, Sync, Paste)
                 "vignettingCalibration.apply" | "develop.sync" | "develop.paste" => {
                     let skipped = r
@@ -3285,7 +3311,7 @@ impl LccApp {
     pub fn shutdown(&mut self, timeout: std::time::Duration) -> bool {
         lcc_engine::gpu::begin_shutdown();
         #[cfg(not(target_arch = "wasm32"))]
-        let t0 = std::time::Instant::now();
+        let t0 = web_time::Instant::now();
         let stopped = self.renderer.shutdown(timeout);
         #[cfg(not(target_arch = "wasm32"))]
         let timeout = timeout.saturating_sub(t0.elapsed());
@@ -3387,6 +3413,10 @@ impl LccApp {
         // the Export screen's preview (its renders, its HDR texture) goes with the screen
         if !matches!(self.ui.dialog, Some(state::Dialog::Export { .. })) {
             export_preview::forget(self, ctx);
+        }
+        // the Export tab's picture goes with the tab
+        if self.ui.module != module::ModuleId::Export {
+            self.export_picture.forget();
         }
         // a session saved on the Export module opens on Library in the new look, where Export is a popup
         if self.ui.module == module::ModuleId::Export && self.compact() {
@@ -3676,6 +3706,7 @@ impl LccApp {
         }
         self.lap(&mut lap, "logic.cards");
         self.session.persist_if_dirty();
+        torn_notice::pump(self, ctx);
         self.lap(&mut lap, "logic.save");
         // an import being finished: kept in the library until done, taken up again after a restart
         if self.session.finishing_tick() {
@@ -4462,6 +4493,7 @@ impl LccApp {
         panels::second::show(self, &ctx);
         panels::notices::show(self, &ctx);
         import_report::show(self, &ctx);
+        torn_notice::show(self, &ctx);
         duplicates_ui::show(self, &ctx);
         comments_ui::show(self, &ctx);
         panels::dialogs::show(self, &ctx);
@@ -5575,6 +5607,15 @@ pub(crate) fn integrity_passed_message(done: &Value) -> String {
     }
 }
 
+/// What to say after Find Film Dust answered `reply`: that marks were left out, when some were.
+fn film_dust_left_out(reply: &Value) -> Option<String> {
+    match reply["skipped"].as_u64().unwrap_or(0) {
+        0 => None,
+        1 => Some(i18n::tr("Find Film Dust left out 1 mark: more than one run or one photo can take").to_string()),
+        n => Some(i18n::tr_format!("Find Film Dust left out {n} marks: more than one run or one photo can take", n = n)),
+    }
+}
+
 #[cfg(test)]
 mod tests_integrity_message {
     use serde_json::json;
@@ -5611,5 +5652,21 @@ mod tests_integrity_message {
         let said = super::integrity_passed_message(&two);
         assert_ne!(said, plain);
         assert!(said.contains('2') && !said.contains('3'), "the two that count: {said}");
+    }
+}
+
+#[cfg(test)]
+mod tests_left_out {
+    use serde_json::json;
+
+    use super::film_dust_left_out;
+
+    #[test]
+    fn find_film_dust_says_something_only_when_it_left_marks_out() {
+        let said = |v| film_dust_left_out(&v);
+        assert_eq!(said(json!({"skipped": 0})), None);
+        assert_eq!(said(json!({})), None);
+        assert!(said(json!({"skipped": 1})).is_some_and(|s| s.contains("1 mark:")));
+        assert!(said(json!({"skipped": 2})).is_some_and(|s| s.contains("2 marks:")));
     }
 }

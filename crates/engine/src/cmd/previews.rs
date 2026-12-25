@@ -803,7 +803,7 @@ pub fn discard_full(s: &Session, ids: &[lcc_catalog::PhotoId], older_than: Optio
 
 /// [`discard_full`] of the 1:1 previews under `keys` in `cache`: the part that looks on disk.
 fn discard_keys(cache: &lcc_preview::PreviewCache, keys: &[lcc_preview::Hash128], older_than: Option<std::time::Duration>) -> Discarded {
-    let now = std::time::SystemTime::now();
+    let now = lcc_watch::system_now();
     let mut d = Discarded::default();
     for &key in keys {
         if !cache.contains(key) {

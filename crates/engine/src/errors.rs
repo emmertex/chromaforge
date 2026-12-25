@@ -55,6 +55,8 @@ pub enum ErrorKind {
     ResourceLimit,
     /// The job is large enough to ask about first: nothing ran.
     NeedsConfirmation,
+    /// The catalog in memory was left half changed by an internal error and was not saved: see [`crate::torn`].
+    LibraryTorn,
     Other,
 }
 
@@ -91,6 +93,7 @@ impl ErrorKind {
             Self::ModelMissing(_) => "modelMissing",
             Self::ResourceLimit => "resourceLimit",
             Self::NeedsConfirmation => "needsConfirmation",
+            Self::LibraryTorn => "libraryTorn",
             Self::Other => "other",
         }
     }
@@ -98,7 +101,8 @@ impl ErrorKind {
     /// The `errorKind` a reply carries: only the kinds a caller acts on have one. Every other error reply is the
     /// message alone.
     pub fn sent_name(self) -> Option<&'static str> {
-        matches!(self, Self::Cancelled | Self::ModelMissing(_) | Self::ResourceLimit | Self::NeedsConfirmation).then(|| self.wire_name())
+        matches!(self, Self::Cancelled | Self::ModelMissing(_) | Self::ResourceLimit | Self::NeedsConfirmation | Self::LibraryTorn)
+            .then(|| self.wire_name())
     }
 }
 
@@ -120,6 +124,7 @@ impl EngineError {
             Self::ModelMissing { model, .. } => Some(json!({"model": model.wire_name()})),
             Self::ResourceLimit { refusal, .. } => serde_json::to_value(refusal).ok(),
             Self::NeedsConfirmation { review, .. } => serde_json::to_value(review).ok(),
+            Self::LibraryTorn { state, .. } => Some(json!({"state": state.wire_name()})),
             _ => None,
         }
     }
@@ -138,6 +143,9 @@ impl EngineError {
             Self::ModelMissing { model, .. } => ErrorKind::ModelMissing(*model),
             Self::ResourceLimit { .. } => ErrorKind::ResourceLimit,
             Self::NeedsConfirmation { .. } => ErrorKind::NeedsConfirmation,
+            Self::LibraryTorn { .. } => ErrorKind::LibraryTorn,
+            // (a full drive is a failed save, whatever it says: the kind of reply is the same)
+            Self::DiskFull(_) => ErrorKind::NotSaved,
             Self::Other(_) => ErrorKind::Other,
         }
     }
@@ -173,7 +181,7 @@ mod tests {
     ];
 
     #[test]
-    fn every_kind_and_model_has_its_own_wire_name_and_only_four_kinds_are_sent() {
+    fn every_kind_and_model_has_its_own_wire_name_and_only_five_kinds_are_sent() {
         let kinds = [
             ErrorKind::UnknownCommand,
             ErrorKind::Disabled,
@@ -186,12 +194,13 @@ mod tests {
             ErrorKind::ModelMissing(AiModel::Sam3),
             ErrorKind::ResourceLimit,
             ErrorKind::NeedsConfirmation,
+            ErrorKind::LibraryTorn,
             ErrorKind::Other,
         ];
         let names: std::collections::BTreeSet<&str> = kinds.iter().map(|k| k.wire_name()).collect();
         assert_eq!(names.len(), kinds.len());
         let typed: Vec<&str> = kinds.iter().filter_map(|k| k.sent_name()).collect();
-        assert_eq!(typed, ["cancelled", "modelMissing", "resourceLimit", "needsConfirmation"]);
+        assert_eq!(typed, ["cancelled", "modelMissing", "resourceLimit", "needsConfirmation", "libraryTorn"]);
         let models: std::collections::BTreeSet<&str> = MODELS.iter().map(|m| m.wire_name()).collect();
         assert_eq!(models.len(), MODELS.len());
     }

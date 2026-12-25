@@ -17,6 +17,8 @@ use crate::activity::Activity;
 #[derive(Default)]
 pub struct SceneMasks {
     installed_from: Option<PathBuf>,
+    /// Why that model doesn't load, told to the user.
+    pub(crate) refusal: crate::notice::Refusal,
 }
 
 impl SceneMasks {
@@ -25,8 +27,9 @@ impl SceneMasks {
         if want == self.installed_from {
             return;
         }
+        self.refusal.clear();
         match &want {
-            Some(dir) => install(dir, activity.clone()),
+            Some(dir) => install(dir, activity.clone(), self.refusal.clone()),
             None => lcc_pipeline::scene_model::set_scene_model(None),
         }
         self.installed_from = want;
@@ -103,9 +106,10 @@ pub(crate) fn selection(s: &lcc_segment::scene::Scene) -> lcc_pipeline::scene_mo
 
 /// Install the model in `dir` as the pipeline's scene model (loaded on first use).
 #[cfg(feature = "sam")]
-fn install(dir: &Path, activity: Activity) {
+fn install(dir: &Path, activity: Activity, refusal: crate::notice::Refusal) {
     use std::sync::Arc;
 
+    let folder = dir.to_path_buf();
     let runner = Arc::new(runner::SceneRunner::new(dir.to_path_buf()));
     let run = move |rgb: &[u8], w: usize, h: usize| -> Option<lcc_pipeline::scene_model::SceneSelection> {
         let _task = activity.start(
@@ -116,11 +120,15 @@ fn install(dir: &Path, activity: Activity) {
         let started = std::time::Instant::now();
         match runner.segment(rgb, w, h) {
             Ok((s, on)) => {
+                refusal.clear();
                 log::info!("scene model: {w}×{h} in {:?} on {on}", started.elapsed());
                 Some(selection(&s))
             }
             Err(e) => {
                 log::warn!("scene model: {e}");
+                if let Some(why) = runner.load_error() {
+                    refusal.set(crate::notice::RefusedModel::Scene, &why, &folder);
+                }
                 None
             }
         }
@@ -153,11 +161,13 @@ pub mod runner {
         cards: Cards<gpu::Scene>,
         checkpoint: Mutex<Option<Arc<Ck>>>,
         cpu: Mutex<Option<SceneModel>>,
+        /// Why the candle model last failed to load (`None` once it has loaded).
+        refused: Mutex<Option<String>>,
     }
 
     impl SceneRunner {
         pub fn new(dir: PathBuf) -> Self {
-            Self { dir, cards: Cards::new(), checkpoint: Mutex::new(None), cpu: Mutex::new(None) }
+            Self { dir, cards: Cards::new(), checkpoint: Mutex::new(None), cpu: Mutex::new(None), refused: Mutex::new(None) }
         }
 
         fn load(&self, card: Card) -> Result<gpu::Scene, String> {
@@ -193,6 +203,11 @@ pub mod runner {
             cpu::postprocess_values(raw.mask_logits, raw.class_logits, raw.queries, iw, ih).map_err(|e| e.to_string())
         }
 
+        /// Why the model's files couldn't be loaded at the last try; `None` when they could.
+        pub fn load_error(&self) -> Option<String> {
+            self.refused.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        }
+
         /// The candle model: Metal on macOS (when a GPU is there), else the CPU.
         pub fn on_cpu(&self, rgb: &[u8], w: usize, h: usize) -> Result<Scene, String> {
             let mut m = self.cpu.lock().unwrap_or_else(PoisonError::into_inner);
@@ -202,8 +217,9 @@ pub mod runner {
                         log::warn!("scene model on the GPU: {e}; using the CPU");
                         SceneModel::load_cpu(&self.dir)
                     })
-                    .map_err(|e| e.to_string())?;
-                *m = Some(s);
+                    .map_err(|e| e.to_string());
+                *self.refused.lock().unwrap_or_else(PoisonError::into_inner) = s.as_ref().err().cloned();
+                *m = Some(s?);
             }
             m.as_ref().ok_or("no model")?.segment(rgb, w, h).map_err(|e| e.to_string())
         }
@@ -257,7 +273,7 @@ pub mod runner {
 }
 
 #[cfg(not(feature = "sam"))]
-fn install(_: &Path, _: Activity) {}
+fn install(_: &Path, _: Activity, _: crate::notice::Refusal) {}
 
 #[cfg(all(test, feature = "sam"))]
 mod tests {

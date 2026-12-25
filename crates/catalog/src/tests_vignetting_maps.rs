@@ -122,7 +122,7 @@ fn the_table_survives_snapshots_checkpoints_and_the_log() {
     ];
     // (the photo is already in `c`; the log gets both ops)
     c.apply(ops[1].clone()).unwrap();
-    j.append(&ops).unwrap();
+    j.append(&c, &ops).unwrap();
     drop(j);
     // replayed from the log
     let (mut j, c2, _) = Journal::open(Box::new(FsStore::open(s.path()).unwrap())).unwrap();
@@ -297,11 +297,11 @@ fn a_withdrawn_map_survives_a_checkpoint() {
     let id = VignettingMapId::of(&m);
     let add = Op::AddVignettingMap { id: id.clone(), record: record(&m, None) };
     c.apply(add.clone()).unwrap();
-    j.append(&[add]).unwrap();
+    j.append(&c, &[add]).unwrap();
     j.snapshot(&c).unwrap();
     let wd = Op::SetVignettingMapState { id: id.clone(), withdrawn: true };
     c.apply(wd.clone()).unwrap();
-    j.append(&[wd]).unwrap();
+    j.append(&c, &[wd]).unwrap();
     j.snapshot(&c).unwrap();
     drop(j);
     let (c2, _, _) = crate::db::CatalogDb::open(&s.path().join(DB_FILE)).and_then(|mut d| d.load()).unwrap();

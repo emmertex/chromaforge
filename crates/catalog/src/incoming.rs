@@ -72,6 +72,7 @@ pub const SETTLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// True if mtime is within `SETTLE` or in the future (skewed NAS clock); `false` if unavailable.
 pub fn recently_modified(path: &Path) -> bool {
     let Ok(t) = std::fs::metadata(path).and_then(|m| m.modified()) else { return false };
+    #[allow(clippy::disallowed_methods)] // after a successful std::fs call: never reached in the browser
     modified_recently(std::time::SystemTime::now(), t)
 }
 

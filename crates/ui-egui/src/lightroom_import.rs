@@ -166,6 +166,17 @@ pub fn is_running(app: &LccApp) -> bool {
     app.lightroom.is_some()
 }
 
+/// The engine opened the library again after an internal error: the Lightroom task (reading, preparing or finishing) ends
+/// and is never committed into the reopened library. Whether there was one. What it prepared is rolled back by the worker
+/// when it finds nobody to receive it ([`spawn_prepare`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn stop_for_reopen(app: &mut LccApp) -> bool {
+    let Some(mut task) = app.lightroom.take() else { return false };
+    task.cancel();
+    app.lightroom_last = None;
+    true
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn busy(app: &LccApp) -> Result<(), String> {
     if app.lightroom.is_some() || app.tasks.is_running(crate::lightroom_publish::LABEL) {
@@ -535,6 +546,12 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
                 finalization = Some(completion.finalization);
                 Ok(completion.report)
             });
+            // (the catalog was left half changed and the library opened again: this import is not in it, so the archive and
+            // the index it would finish are not written, and the originals are not read for it)
+            if let Err(e @ lcc_engine::EngineError::LibraryTorn { .. }) = &committed {
+                terminal(app, ctx, &task, json!({"error": e.to_string()}));
+                return;
+            }
             let report = report.unwrap_or(Value::Null);
             if report.get("originalsToRead").and_then(Value::as_u64).is_some_and(|n| n > 0) {
                 crate::read_originals::wake(app);

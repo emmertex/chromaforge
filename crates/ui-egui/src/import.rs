@@ -514,9 +514,26 @@ pub struct ImportTask {
     pub finish_previews: Option<String>,
     /// The photos this import added or restored, in order (for the finishing).
     ids: Vec<u64>,
+    /// The library the run was made for ([`lcc_engine::Session::library_generation`], taken when the run starts: the job
+    /// holds what that library knew). Another one open by the time a batch is committed (the engine opened the library
+    /// again after an internal error) ends the import: its batches are never committed into it.
+    library: Option<u64>,
 }
 
 impl ImportTask {
+    /// Stop the import: the worker ends at its next file, and nothing it readied is committed. (Dropping the run does
+    /// the same; this says it.)
+    pub(crate) fn stop(self) {
+        if let Some(run) = &self.run {
+            run.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The library this import works on is not the open one any more.
+    fn library_changed(&self, app: &LccApp) -> bool {
+        self.library.is_some_and(|g| g != app.session.library_generation())
+    }
+
     /// An import of `paths` (files or folders) with `library.import` params (without `paths`).
     pub fn new(paths: Vec<String>, params: Value, undo0: usize, browse: bool) -> Self {
         ImportTask { total: paths.len(), queue: paths, params, undo0, browse, ..Default::default() }
@@ -681,6 +698,10 @@ impl ImportRun {
 /// A folder scan running on a worker thread (a network share can take minutes to read; the
 /// window must keep answering meanwhile).
 pub struct ScanTask {
+    /// The library the scan was made in ([`lcc_engine::Session::library_generation`]): what it found (the files the
+    /// library has, the albums and stacks it names) is of that one. If the engine opened the library again meanwhile the
+    /// result is dropped.
+    library: u64,
     pub(crate) progress: std::sync::Arc<ScanProgress>,
     rx: std::sync::mpsc::Receiver<ScanOutput>,
     /// Open the review with "copy into the library" checked (a camera / card).
@@ -764,8 +785,19 @@ pub fn open_with_subfolders(app: &mut LccApp, paths: Vec<String>, subfolders: bo
     #[cfg(target_arch = "wasm32")]
     job();
     let guard = scan_guard(app, &progress, false);
-    app.scan =
-        Some(ScanTask { progress, rx, copy: false, destination: None, album: None, browse: false, sources, guard, subfolders, camera_roll: false });
+    app.scan = Some(ScanTask {
+        library: app.session.library_generation(),
+        progress,
+        rx,
+        copy: false,
+        destination: None,
+        album: None,
+        browse: false,
+        sources,
+        guard,
+        subfolders,
+        camera_roll: false,
+    });
     Ok(json!({"scanning": true}))
 }
 
@@ -793,7 +825,19 @@ pub fn rescan_with_subfolders(app: &mut LccApp, d: &ImportDialog, subfolders: bo
     #[cfg(target_arch = "wasm32")]
     job();
     let guard = scan_guard(app, &progress, false);
-    app.scan = Some(ScanTask { progress, rx, copy, destination: None, album, browse: false, sources, guard, subfolders, camera_roll: false });
+    app.scan = Some(ScanTask {
+        library: app.session.library_generation(),
+        progress,
+        rx,
+        copy,
+        destination: None,
+        album,
+        browse: false,
+        sources,
+        guard,
+        subfolders,
+        camera_roll: false,
+    });
     Ok(json!({"scanning": true}))
 }
 
@@ -892,6 +936,7 @@ pub fn browse(app: &mut LccApp, path: &str, subfolders: Option<bool>, show: Opti
     job();
     let guard = scan_guard(app, &progress, true);
     app.scan = Some(ScanTask {
+        library: app.session.library_generation(),
         progress,
         rx,
         copy: false,
@@ -935,6 +980,11 @@ pub fn poll_scan(app: &mut LccApp, ctx: &egui::Context) {
     };
     let Some(task) = app.scan.take() else { return };
     if task.progress.cancel.load(Ordering::Relaxed) {
+        return;
+    }
+    // (the library was opened again after an internal error: what the scan found is about the one before)
+    if task.library != app.session.library_generation() {
+        crate::torn_notice::task_stopped(app, crate::torn_notice::StoppedTask::FolderScan);
         return;
     }
     app.session.import_probes = out.probes;
@@ -1069,6 +1119,7 @@ pub(crate) fn stall_scan_of(app: &mut LccApp, browse: bool) -> Box<dyn std::any:
     let (tx, rx) = std::sync::mpsc::channel::<ScanOutput>();
     let guard = scan_guard(app, &progress, false);
     app.scan = Some(ScanTask {
+        library: app.session.library_generation(),
         progress,
         rx,
         copy: false,
@@ -1081,6 +1132,13 @@ pub(crate) fn stall_scan_of(app: &mut LccApp, browse: bool) -> Box<dyn std::any:
         camera_roll: false,
     });
     Box::new(tx)
+}
+
+/// An import of `paths` started the way a drop of photos starts one (tests).
+#[cfg(test)]
+pub(crate) fn start_paths_for_test(app: &mut LccApp, paths: Vec<String>) {
+    let undo0 = app.session.undo.len();
+    app.import = Some(ImportTask::new(paths, json!({"mode": "add"}), undo0, false));
 }
 
 /// Whether an import or any scan (the review's, or a Local folder browse) is running, or a finished scan's
@@ -1098,6 +1156,11 @@ pub fn can_open(app: &LccApp) -> bool {
 }
 
 impl ScanTask {
+    /// Stop the scan: its worker ends at its next file and what it found is not used.
+    pub(crate) fn stop(self) {
+        self.progress.cancel.store(true, Ordering::Relaxed);
+    }
+
     /// `{done, total}` for `ui.inspect` (total is 0 while the folders are still being listed).
     pub fn status(&self) -> Value {
         json!({"done": self.progress.done.load(Ordering::Relaxed), "total": self.progress.total.load(Ordering::Relaxed)})
@@ -1330,6 +1393,7 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
         }
         match started {
             Ok(run) => {
+                task.library = Some(app.session.library_generation());
                 // (reading a folder to browse it is not the user's own work the way an import is:
                 // the photos being culled meanwhile are prepared, and their neighbours made ahead;
                 // as an "import" it held all of that back for the whole read, 90 s for a wedding)
@@ -1356,6 +1420,11 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
         task.moved_on = true;
     }
     for prepared in batches.into_iter().flatten() {
+        // (a batch is never committed into a library other than the one its files were readied against: the one a
+        // command of this very frame, or the batch before, had the engine open again)
+        if task.library_changed(app) {
+            break;
+        }
         commit_batch(app, &mut task, prepared);
         // arriving photos don't take over the selection
         if let Some(sel) = &task.keep_selection {
@@ -1365,6 +1434,11 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
         if task.browse && app.session.source == lcc_engine::LibrarySource::Folder {
             app.session.keep_active_in_view();
         }
+    }
+    if task.library_changed(app) {
+        crate::torn_notice::task_stopped(app, crate::torn_notice::StoppedTask::Import);
+        task.stop();
+        return;
     }
     task.left = Some((app.session.selection.clone(), app.session.source));
     if let Some(run) = &task.run {
@@ -3355,6 +3429,7 @@ mod worker_died_tests {
         let progress = std::sync::Arc::new(ScanProgress::default());
         let guard = scan_guard(&app, &progress, false);
         app.scan = Some(ScanTask {
+            library: app.session.library_generation(),
             progress,
             rx,
             copy: false,

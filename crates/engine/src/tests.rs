@@ -1349,6 +1349,110 @@ fn leaving_an_edited_photo_keeps_an_auto_version() {
     assert_eq!(autos, crate::AUTO_VERSIONS);
 }
 
+/// One more automatic version on `ids[0]`: edit it, then leave it for `ids[1]`.
+fn leave_edited(s: &mut Session, ids: &[u64], n: usize) {
+    s.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.5 + 0.01 * n as f64})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[1]]})).unwrap();
+}
+
+/// A photo whose only versions are `n` automatic ones, the oldest first, then the active photo is `ids[0]` again.
+fn with_autos(n: usize) -> (Session, Vec<u64>) {
+    let mut s = demo();
+    let ids: Vec<u64> = s.catalog.photos().take(2).map(|p| p.id.0).collect();
+    for i in 0..n {
+        leave_edited(&mut s, &ids, i);
+    }
+    s.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+    (s, ids)
+}
+
+fn versions_of(s: &Session, id: u64) -> Vec<lcc_catalog::Version> {
+    s.catalog.photo(lcc_catalog::PhotoId(id)).unwrap().versions.clone()
+}
+
+fn autos_in(v: &[lcc_catalog::Version]) -> usize {
+    v.iter().filter(|v| v.auto).count()
+}
+
+#[test]
+fn a_renamed_version_is_kept_when_automatic_ones_are_dropped() {
+    // one below, exactly at, and one above the limit, counted in automatic versions added after the rename
+    for extra in [crate::AUTO_VERSIONS - 1, crate::AUTO_VERSIONS, crate::AUTO_VERSIONS + 1] {
+        let (mut s, ids) = with_autos(1);
+        let first = versions_of(&s, ids[0])[0].created.clone();
+        s.execute("version.rename", &json!({"index": 0, "name": "  Keeper "})).unwrap();
+        let v = versions_of(&s, ids[0]);
+        assert!(!v[0].auto, "a named version is no longer automatic");
+        assert_eq!(v[0].name, "Keeper", "the name is trimmed");
+        assert_eq!(v[0].created, first, "only the name and the kind change");
+        for i in 0..extra {
+            leave_edited(&mut s, &ids, 1 + i);
+        }
+        let v = versions_of(&s, ids[0]);
+        assert!(v.iter().any(|x| x.name == "Keeper" && !x.auto), "extra={extra}: the version the user named is still there");
+        // `extra` automatic versions were added after it: all kept up to the limit, the oldest of them dropped past it
+        assert_eq!(autos_in(&v), extra.min(crate::AUTO_VERSIONS), "extra={extra}");
+        assert_eq!(v.len(), 1 + extra.min(crate::AUTO_VERSIONS), "extra={extra}");
+    }
+}
+
+#[test]
+fn an_updated_version_is_kept_when_automatic_ones_are_dropped() {
+    for extra in [crate::AUTO_VERSIONS - 1, crate::AUTO_VERSIONS, crate::AUTO_VERSIONS + 1] {
+        let (mut s, ids) = with_autos(1);
+        s.execute("develop.set", &json!({"control": "light.exposure", "value": -0.7})).unwrap();
+        s.execute("version.update", &json!({"index": 0})).unwrap();
+        let v = versions_of(&s, ids[0]);
+        assert!(!v[0].auto, "an updated version is no longer automatic");
+        assert_eq!(v[0].settings.light.exposure, -0.7, "it took the current settings");
+        for i in 0..extra {
+            leave_edited(&mut s, &ids, 1 + i);
+        }
+        let v = versions_of(&s, ids[0]);
+        assert!(v.iter().any(|x| !x.auto && x.settings.light.exposure == -0.7), "extra={extra}: the updated version is still there");
+        assert_eq!(autos_in(&v), extra.min(crate::AUTO_VERSIONS), "extra={extra}");
+    }
+}
+
+#[test]
+fn an_untouched_automatic_version_is_still_dropped_at_the_limit() {
+    for (n, oldest_kept) in [(crate::AUTO_VERSIONS - 1, true), (crate::AUTO_VERSIONS, true), (crate::AUTO_VERSIONS + 1, false)] {
+        let (s, ids) = with_autos(n);
+        let v = versions_of(&s, ids[0]);
+        assert_eq!(autos_in(&v), n.min(crate::AUTO_VERSIONS), "n={n}");
+        assert_eq!(v.iter().any(|x| x.settings.light.exposure == 0.5), oldest_kept, "n={n}: the oldest automatic version");
+    }
+}
+
+#[test]
+fn undoing_a_rename_or_update_makes_the_version_automatic_again() {
+    let (mut s, ids) = with_autos(2);
+    let before = versions_of(&s, ids[0]);
+    s.execute("version.rename", &json!({"index": 1, "name": "Mine"})).unwrap();
+    assert!(!versions_of(&s, ids[0])[1].auto);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(versions_of(&s, ids[0]), before, "name, kind and settings are back");
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": -0.7})).unwrap();
+    s.execute("version.update", &json!({"index": 0})).unwrap();
+    assert!(!versions_of(&s, ids[0])[0].auto);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let v = versions_of(&s, ids[0]);
+    assert!(v[0].auto && v[0].settings == before[0].settings && v[0].name == before[0].name);
+}
+
+#[test]
+fn renaming_with_an_empty_name_changes_nothing() {
+    let (mut s, ids) = with_autos(1);
+    let (before, undo) = (versions_of(&s, ids[0]), s.undo.len());
+    for p in [json!({"index": 0, "name": ""}), json!({"index": 0, "name": "   "}), json!({"index": 0})] {
+        let e = s.execute("version.rename", &p).unwrap_err();
+        assert!(e.to_string().contains("missing name"), "{p}: {e}");
+    }
+    assert_eq!(versions_of(&s, ids[0]), before, "still automatic, same name");
+    assert_eq!(s.undo.len(), undo, "no undo step");
+}
+
 #[test]
 fn match_total_exposures() {
     use lcc_catalog::PhotoId;
