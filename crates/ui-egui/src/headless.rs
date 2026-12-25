@@ -480,6 +480,7 @@ impl Headless {
             || self.app.ui.modern.gesture_busy()
             // (the Export screen's preview renders on its own thread)
             || crate::export_preview::busy(&self.view.ctx)
+            || self.app.export_picture.busy
             || marketplace_busy()
     }
 

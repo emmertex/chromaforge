@@ -3880,6 +3880,29 @@ pub fn output_size(p: &lcc_catalog::Photo, o: &ExportOptions) -> (usize, usize) 
     }
 }
 
+/// The size in pixels of the file an export of `p` under `o` writes: a rendered file's [`output_size`], a movie's (even
+/// sides), a lossy DNG's scaled frame, else the original's own (an Original, and a DNG that keeps the raw data).
+pub fn written_size(p: &lcc_catalog::Photo, o: &ExportOptions) -> (usize, usize) {
+    let own = (p.width as usize, p.height as usize);
+    if !o.format.is_rendered() {
+        let lossy = o.format == ExportFormat::Dng && o.dng_compression == DngCompression::Lossy;
+        let Some(resize) = o.resize.as_ref().filter(|_| lossy) else { return own };
+        let (long, edge) = (own.0.max(own.1), lossy_long_edge(p, resize) as usize);
+        if long <= edge {
+            return own;
+        }
+        let k = edge as f64 / long as f64;
+        let side = |v: usize| ((v as f64 * k).round() as usize).max(1);
+        return (side(own.0), side(own.1));
+    }
+    if is_video_clip(p) {
+        let movie = ExportOptions { resize: o.video_max_side.map(Resize::long_edge), ..o.clone() };
+        let (w, h) = output_size(p, &movie);
+        return ((w & !1).max(2), (h & !1).max(2));
+    }
+    output_size(p, o)
+}
+
 /// Render photo `id` at the requested size and encode it (or copy / convert its original for
 /// [`ExportFormat::Original`] / [`ExportFormat::Dng`]).
 pub fn export_photo(session: &mut crate::Session, id: lcc_catalog::PhotoId, o: &ExportOptions, seq: usize) -> Result<Exported, String> {
@@ -4554,6 +4577,17 @@ pub const PREVIEW_LONG_EDGE: u32 = 4096;
 /// [`ExportFormat::Dng`], a video clip), the photo as developed, as a JPEG would be. A clip's is a still of its poster
 /// frame without what a movie doesn't take ([`movie_ignored_note`]), sized as the movie is.
 pub fn prepare_preview(session: &mut crate::Session, id: lcc_catalog::PhotoId, o: &ExportOptions) -> Result<PreparedExport, String> {
+    prepare_preview_at(session, id, o, PREVIEW_LONG_EDGE)
+}
+
+/// [`prepare_preview`] with no render longer than `max_edge` pixels on its long edge: a larger file is previewed at that
+/// size, sharpened and watermarked to match.
+pub fn prepare_preview_at(
+    session: &mut crate::Session,
+    id: lcc_catalog::PhotoId,
+    o: &ExportOptions,
+    max_edge: u32,
+) -> Result<PreparedExport, String> {
     let developed;
     let capped;
     // the preview's size over the file's: 1 unless the preview is made smaller than the file (FX-228)
@@ -4579,7 +4613,7 @@ pub fn prepare_preview(session: &mut crate::Session, id: lcc_catalog::PhotoId, o
     } else {
         o
     };
-    let edge = usize::try_from(PREVIEW_LONG_EDGE).unwrap_or(usize::MAX);
+    let edge = usize::try_from(max_edge).unwrap_or(usize::MAX);
     let too_big =
         if o.format.is_rendered() { session.catalog.photo(id).map(|p| output_size(p, o)).filter(|(w, h)| (*w).max(*h) > edge) } else { None };
     let o = if !o.format.is_rendered() {
@@ -4589,8 +4623,8 @@ pub fn prepare_preview(session: &mut crate::Session, id: lcc_catalog::PhotoId, o
         // a full-size export of a large photo is previewed at a smaller size (a preview needn't hold a 50 MP float
         // image): with the export's own resize, so its resampling is the same. Its output sharpening and the
         // watermark's smallest size are in the file's pixels, so they are scaled to the preview's (`preview_until`).
-        preview_scale = PREVIEW_LONG_EDGE as f32 / w.max(h) as f32;
-        capped = ExportOptions { resize: Some(Resize::long_edge(PREVIEW_LONG_EDGE)), ..o.clone() };
+        preview_scale = max_edge as f32 / w.max(h) as f32;
+        capped = ExportOptions { resize: Some(Resize::long_edge(max_edge)), ..o.clone() };
         &capped
     } else {
         o
@@ -5041,6 +5075,14 @@ impl PreparedExport {
     pub fn keep_hdr(mut self, want: bool) -> Self {
         self.want_hdr = want;
         self
+    }
+
+    /// [`Self::preview_until`] on the device the file itself is rendered on: the GPU, or the processor when the GPU is
+    /// turned off for exports ([`set_export_gpu`]), taking turns behind the window's own renders as an export does.
+    pub fn preview_as_exported_until(self, stop: &dyn Fn() -> bool) -> Result<ExportPreview, String> {
+        let gpu = self.gpu;
+        let render = || lcc_gpu::as_batch(|| self.preview_until(stop));
+        if gpu { render() } else { lcc_gpu::on_cpu(render) }
     }
 
     /// The export's picture without encoding it ([`ExportPreview`]), giving up once `stop()` says

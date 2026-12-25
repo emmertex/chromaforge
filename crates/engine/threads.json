@@ -952,6 +952,11 @@
       "sort": "row"
     },
     {
+      "file": "crates/ui-egui/src/export_picture.rs",
+      "thread": "lc-export-tab-preview",
+      "sort": "row"
+    },
+    {
       "file": "crates/ui-egui/src/export_preview.rs",
       "thread": "lc-export-preview",
       "sort": "row"

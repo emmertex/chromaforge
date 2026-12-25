@@ -556,7 +556,7 @@ visible menu bar yet: the menu model is only exposed through the control channel
 | MENU-FILE-NEWFOLDER | New Folder… | P0 | ✅ | `cmd:dialog.newFolder` | ⇧⌘N; Library menu |
 | MENU-FILE-NEWSMART | New Smart Album… | P1 | ✅ | `cmd:dialog.newSmartAlbum` | saves the current view (source + filter); Library menu |
 | MENU-FILE-IMPORTPROFILES | Import Profiles & Presets… | P1 | ✅ | `cmd:file.importPresets` | presets in every common format and .cube LUT profiles (see LR-IMP-PROFILES) |
-| MENU-FILE-EXPORT | Export… | P0 | ✅ | `cmd:file.export`, `cmd:module.export`, `cmd:dialog.export` | opens the Export module (photo preview, settings in a resizable right column, `crates/ui-egui/src/export_module.rs`); touch layouts open the Export dialog |
+| MENU-FILE-EXPORT | Export… | P0 | ✅ | `cmd:file.export`, `cmd:module.export`, `cmd:dialog.export` | opens the Export module (a preview at the export's own size, never enlarged, with the file's size and the scale under it, `crates/ui-egui/src/export_module.rs`, `export_picture.rs`, `export_fit.rs`; settings in a resizable right column); touch layouts open the Export dialog |
 | MENU-FILE-EXPORTPREV | Export with Previous | P0 | ✅ | `cmd:app.exportPrevious` | ⌥⇧⌘E |
 | MENU-FILE-EXPORTPRESETS | Export preset submenu | P0 | ✅ | `cmd:app.export` (`preset`), `crates/ui-egui/src/menubar.rs` (Export with Preset) | built-ins, then user presets, then Custom… (the dialog); exports to the last folder |
 | MENU-FILE-SHARE | Share / get link / invite | OOS | 🚫 | | |

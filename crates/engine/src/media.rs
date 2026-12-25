@@ -4165,6 +4165,24 @@ impl crate::Session {
         (!maps.is_empty()).then(|| lcc_pipeline::vignetting_calibration::VignettingMapStore(Arc::new(maps)))
     }
 
+    /// One number for what a render of photo `id` is made from: its settings and file, what its record says of the
+    /// source, the flat-field maps it uses and the terms the export job's own key takes (denoise, models, stand-ins).
+    /// A rating, a keyword, an album or another photo's edit leaves it as it is.
+    pub fn render_fingerprint(&self, id: PhotoId) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let Some(p) = self.rendered_photo_of(id) else { return 0 };
+        let terms = self.media.key_terms(&p, &p.develop).at(SourceLevel::Full);
+        let key = memory_key(p.develop.hash64(), 0, 0, true, SourceLevel::Full, id, photo_content_term(&p), terms);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, p.width, p.height, sensor_key(&p), crate::camera_profiles::cache_key()).hash(&mut h);
+        // (where the file is: a relinked original renders again)
+        format!("{:?}{:?}", p.source, source_info(&p)).hash(&mut h);
+        for map in p.vignetting_map_ids() {
+            (map.to_string(), self.catalog.vignetting_map(map).is_some()).hash(&mut h);
+        }
+        h.finish()
+    }
+
     /// Build a render job for `id` fitting `max_w × max_h`. `before` renders the unedited look.
     pub fn render_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, before: bool, apply_crop: bool) -> Option<RenderJob> {
         self.build_job(id, max_w, max_h, before, apply_crop, None)
