@@ -1175,6 +1175,47 @@ fn a_jpeg_the_library_holds_as_a_companion_is_not_imported_again() {
     }
 }
 
+/// A Lightroom catalog that lists only a JPEG with the bytes of a companion the library holds gets a record of that
+/// JPEG: a duplicate's record is built from the record it duplicates, and a companion's holder is the raw, so deleting
+/// the raw would have trashed the catalog's file.
+#[test]
+fn a_catalog_jpeg_the_library_holds_as_a_companion_is_not_recorded_as_the_raw() {
+    use crate::lightroom_fixture::{Field, one_photo, text, write};
+    let jpeg = small_jpeg(10);
+    let base = temp_dir("held-catalog");
+    let (card, dest) = (base.join("card"), base.join("dest"));
+    raw_and_jpeg(&card, &jpeg);
+    let mut s = session();
+    let r = import_move(&mut s, &[&card], &dest, json!({"organize": "flat"}));
+    let raw = r["imported"][0].as_u64().unwrap();
+    // the newest holder of the companion is a virtual copy of the raw
+    s.execute("photo.virtualCopy", &json!({"ids": [raw]})).unwrap();
+
+    let file = base.join("lr").join("Photos").join("r.JPG");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, &jpeg).unwrap();
+    let mut tables = one_photo(&base.join("lr"), "s = { Exposure2012 = 1 }");
+    for table in &mut tables {
+        if table.name == "AgLibraryFile" {
+            table.rows[0] = vec![Field::Integer(1), text("file-1"), text("r"), text("JPG"), Field::Integer(1), text("r.JPG")];
+        }
+        if table.name == "Adobe_images" {
+            table.rows[0][2] = text("JPG");
+        }
+    }
+    let catalog = base.join("test.lrcat");
+    write(&catalog, &tables);
+    let before: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
+    let r = s.execute("library.importLightroom", &json!({"path": catalog})).unwrap();
+
+    let new: Vec<_> = s.catalog.photos().filter(|p| !before.contains(&p.id)).collect();
+    assert_eq!(new.len(), 1, "{r}");
+    let p = new[0];
+    assert_eq!((p.file_name.as_str(), p.kind, p.copy_of, p.companion_jpeg.as_deref()), ("r.JPG", lcc_catalog::MediaKind::Image, None, None), "{r}");
+    assert_eq!(p.file_size, jpeg.len() as u64, "{r}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
 /// A JPEG beside a raw is that raw's companion, to the review as to the import, even with the bytes of a companion the
 /// library holds.
 #[test]

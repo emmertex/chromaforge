@@ -224,6 +224,7 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
         recipe: super::recipe_param(p, "library.import")?,
         import_duplicates: bool_or(p, "importDuplicates", false),
         companions: p.get("companions").and_then(Value::as_bool),
+        import_held_companions: false,
         plugin_hooks: bool_or(p, "pluginHooks", true),
         // the command is how agents, scripts and background flows import: never attended
         attended: false,

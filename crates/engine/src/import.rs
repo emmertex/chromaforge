@@ -173,6 +173,11 @@ pub struct ImportOptions {
     /// Move. `None` = the library's setting ([`lcc_catalog::CatalogSettings::raw_jpeg_companions`],
     /// on by default, as Lightroom Classic's default).
     pub companions: Option<bool>,
+    /// Import a JPEG that the library holds as a raw's companion as a photo of its own, instead of
+    /// reporting it as a duplicate of that raw ([`HeldCompanions`]). A catalog import sets it: the
+    /// catalog lists the JPEG as a photo, and it builds a duplicate's record as a copy of the record
+    /// it duplicates, which here would be the raw's. Off by default.
+    pub import_held_companions: bool,
     /// The plug-ins' `beforeImport` hook is asked about each file (the default). Off for a
     /// plug-in's own output (`library.add`), so a hook never re-asks about it.
     pub plugin_hooks: bool,
@@ -2320,7 +2325,7 @@ impl ImportJob {
         }
         self.by_hash.extend(by_hash.into_iter().map(|(h, (_, id))| (h, id)));
         self.trashed_hash.extend(trashed.into_iter().map(|(h, (_, held))| (h, held)));
-        if self.companions && !self.opts.import_duplicates {
+        if self.companions && !self.opts.import_duplicates && !self.opts.import_held_companions {
             self.held = HeldCompanions::of(&library);
         }
         Some(library)
