@@ -2158,8 +2158,9 @@ fn stem_key_into(key: &mut String, original: &str) {
 /// from the catalog alone) and it has never been in step with a sidecar. A sidecar beside it may say something the
 /// catalog doesn't; reading the original compares the two ([`crate::cmd::read_originals`]), and an edit made until then
 /// shows as a conflict if the sidecar differs. Written at the next edit after the read. Save Metadata to File still writes.
+/// A photo that is only browsed never waits: no later read is made for it.
 fn held_until_read(p: &Photo) -> bool {
-    p.xmp.is_none() && crate::cmd::read_originals::is_unread(p)
+    !p.local && p.xmp.is_none() && crate::cmd::read_originals::is_unread(p)
 }
 
 pub(crate) fn file_path(p: &Photo) -> Option<&str> {
