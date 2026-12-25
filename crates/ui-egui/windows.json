@@ -6,7 +6,7 @@
     "`count`: how many windows the function draws, when more than one. `notModalWhen`: a modal that isn't one at those times. `id`: the window's egui id, `Id::new` of the first, then `.with` of each other;",
     "with it, the UI tests fail on a modal shown while `keyboard::modal_open` is false. `cargo xtask windows` (a step of `ci`) checks the list.",
     "`content`: what it holds (question, form, content or palette), which decides whether it can be resized; a window that shows several dialogs lists each in `shows`, by its name (its `variant` of the enum, when that is another). `width`: what it asks to open at, `compactWidth` in the Compact layout.",
-    "`opens`, `least` and `kept`: where these aren't the usual ones. `scrolls`: false when a body too tall for the screen doesn't scroll. `resizable`: a palette's sides.",
+    "`opens`, `least` and `kept`: where these aren't the usual ones. `scrolls`: false when a body too tall for the screen doesn't scroll. `resizable` and `at`: a palette's sides, and where it opens.",
     "The table in docs/dialog-windows.md is made from this: `cargo xtask windows --write`."
   ],
   "windows": [
@@ -31,12 +31,12 @@
     { "name": "Edit In Presets", "file": "src/edit_in.rs", "function": "presets_window", "kind": "modal", "id": ["edit-in-presets"], "content": "form", "width": 420 },
     { "name": "Edit Photo", "file": "src/edit_in.rs", "function": "ask_window", "kind": "modal", "id": ["edit-in-ask"], "content": "question", "width": 380, "scrolls": false },
     {
-      "name": "Actions", "file": "src/edit_in.rs", "function": "actions_window", "kind": "exception", "id": ["actions-panel"], "content": "palette", "resizable": "both", "opens": "360",
+      "name": "Actions", "file": "src/edit_in.rs", "function": "actions_window", "kind": "exception", "id": ["actions-panel"], "content": "palette", "at": "the top left, beside other palettes", "resizable": "both", "opens": "360",
       "reason": "a recording is made of the keys and clicks on the photos, so they must reach them while it is open"
     },
     { "name": "Import Warnings", "file": "src/import_report.rs", "function": "show", "kind": "modal", "id": ["import-warnings"], "content": "content", "width": 560 },
     {
-      "name": "Edit Location", "file": "src/map/view.rs", "function": "location_editor", "kind": "exception", "id": ["map-location-editor"], "content": "palette", "width": 300, "resizable": "no", "scrolls": false,
+      "name": "Edit Location", "file": "src/map/view.rs", "function": "location_editor", "kind": "exception", "id": ["map-location-editor"], "content": "palette", "at": "the map's top left", "width": 300, "resizable": "no", "scrolls": false,
       "reason": "the location's circle and its handles are dragged on the map while it is open, as Lightroom Classic's Edit Location allows"
     },
     { "name": "Getting Started", "file": "src/onboarding.rs", "function": "show", "kind": "modal", "id": ["getting-started"], "content": "form", "width": 596 },
@@ -139,15 +139,15 @@
     },
     { "name": "A different signer", "file": "src/panels/marketplace.rs", "function": "signer_ask_ui", "kind": "modal", "id": ["plugin-manager", "signer"], "survey": "the Marketplace's signer question", "content": "question", "width": 420, "scrolls": false },
     {
-      "name": "Histogram (the floating histogram)", "file": "src/panels/edit.rs", "function": "floating_histogram", "kind": "exception", "id": ["histogramWindow"], "content": "palette", "resizable": "width", "least": "220", "opens": "320", "scrolls": false,
+      "name": "Histogram (the floating histogram)", "file": "src/panels/edit.rs", "function": "floating_histogram", "kind": "exception", "id": ["histogramWindow"], "content": "palette", "at": "the photo's top right, beside the right panel", "resizable": "width", "least": "220", "opens": "320", "scrolls": false,
       "reason": "a scope beside the photo while editing (issue #2097): the photo and the panels stay in use with it up"
     },
     {
-      "name": "Masks (the detached mask list)", "file": "src/panels/masking.rs", "function": "mask_list_window", "kind": "exception", "id": ["maskListWindow"], "content": "palette", "resizable": "both", "least": "220", "opens": "280",
+      "name": "Masks (the detached mask list)", "file": "src/panels/masking.rs", "function": "mask_list_window", "kind": "exception", "id": ["maskListWindow"], "content": "palette", "at": "the photo's top right, beside the right panel", "resizable": "both", "least": "220", "opens": "280",
       "reason": "a tool palette beside the photo while masking, as Lightroom Classic floats its mask list: the photo and the panel stay in use with it up"
     },
     {
-      "name": "Roles", "file": "src/panels/masking.rs", "function": "roles_window", "kind": "exception", "id": ["rolesWindow"], "content": "palette", "width": 320, "resizable": "no", "scrolls": false,
+      "name": "Roles", "file": "src/panels/masking.rs", "function": "roles_window", "kind": "exception", "id": ["rolesWindow"], "content": "palette", "at": "the top left, beside other palettes", "width": 320, "resizable": "no", "scrolls": false,
       "reason": "a reference list that follows the photo: moving to the next photo shows that photo's roles first"
     },
     { "name": "The quit questions and the settings-file notice", "file": "src/panels/notices.rs", "function": "window", "kind": "modal", "survey": "the quit question", "content": "question", "width": 456 },
@@ -158,7 +158,7 @@
     { "name": "A plug-in's own window", "file": "src/panels/plugins.rs", "function": "dialog_ui", "kind": "modal", "id": ["plugin-manager", "dialog"], "content": "form", "width": 420 },
     { "name": "Update (a plug-in update's question)", "file": "src/panels/plugins.rs", "function": "update_ask_ui", "kind": "modal", "id": ["plugin-manager", "update-ask"], "survey": "a plug-in update's question", "content": "question", "width": 380, "scrolls": false },
     {
-      "name": "Live View", "file": "src/panels/tether_bar.rs", "function": "live_view", "kind": "exception", "id": ["tether-live-window"], "content": "palette", "resizable": "both", "opens": "520", "scrolls": false,
+      "name": "Live View", "file": "src/panels/tether_bar.rs", "function": "live_view", "kind": "exception", "id": ["tether-live-window"], "content": "palette", "at": "the top left, beside other palettes", "resizable": "both", "opens": "520", "scrolls": false,
       "reason": "the camera's live picture while shooting: the photos coming in are rated and flagged with it open"
     },
     { "name": "Tethered Capture Settings", "file": "src/panels/tether_bar.rs", "function": "settings_window", "kind": "modal", "id": ["tether-settings"], "content": "form", "width": 380 },

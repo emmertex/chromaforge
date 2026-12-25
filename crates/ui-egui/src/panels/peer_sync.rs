@@ -1082,8 +1082,8 @@ pub fn dialogs(app: &mut LccApp, ctx: &egui::Context) {
     let t = Tokens::get(ctx);
     let shown = egui::Window::new(tr("Share the New Collection?"))
         .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .held(crate::dialog_window::Kind::Question, egui::Id::new("syncUndecided"), 420.0)
+        .page(album)
         .show(ctx, |ui| {
             ui.label(
                 RichText::new(tr_format!("“{name}” is new. What may the other devices syncing this catalog have of it?", name = name)).color(t.text),

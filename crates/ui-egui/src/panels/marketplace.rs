@@ -841,7 +841,6 @@ fn signer_ask_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
         .held(crate::dialog_window::Kind::Question, signer_key(), 420.0)
         .show(ctx, |ui| {
             crate::dialog_frame::card_header(ui, tr("A different signer"), None);

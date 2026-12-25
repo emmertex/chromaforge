@@ -1,5 +1,5 @@
 use crate::dialog_window::HoldWidth as _;
-use egui::{Align2, RichText, vec2};
+use egui::{RichText, vec2};
 use serde_json::Value;
 use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
@@ -159,7 +159,6 @@ pub fn prompt(app: &mut LccApp, ctx: &egui::Context) {
         .order(egui::Order::Foreground)
         .collapsible(false)
         .frame(frame)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .held(crate::dialog_window::Kind::Question, egui::Id::new("camera-roll-prompt"), 436.0)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;

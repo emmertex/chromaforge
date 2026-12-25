@@ -333,6 +333,32 @@ fn watch(h: &mut Headless, name: &str, problems: &mut Vec<String>) -> Vec<egui::
     windows.iter().map(|w| w.id).collect()
 }
 
+/// The window on top opens in the middle unless it is a palette, and is dragged by the top of it.
+fn moves(h: &mut Headless, name: &str, problems: &mut Vec<String>) {
+    let ctx = h.view.ctx.clone();
+    // (one may be over another, as Custom Metadata is over Export)
+    let (all, top) = (drawn(&ctx), crate::widgets::top_modal(&ctx));
+    let Some(w) = all.iter().find(|w| top.is_some_and(|t| t.id == w.id)).or(all.last()).cloned() else { return };
+    let usable = crate::dialog_frame::usable_rect(&ctx);
+    if w.kind != Kind::Palette && (w.rect.center() - usable.center()).length() > 1.0 {
+        problems.push(format!("{name}: it opens at {:?}, not in the middle of {usable:?}", w.rect));
+    }
+    // (on its title, whose text must not take the drag)
+    let title = h.app.widgets.iter().rev().find(|(id, r)| id == "dialog:title" && w.rect.contains_rect(*r)).map(|(_, r)| r.center());
+    let from = title.unwrap_or(egui::pos2(w.rect.center().x, w.rect.top() + 9.0));
+    let press = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let by = egui::vec2(24.0, 0.0);
+    for event in [egui::Event::PointerMoved(from), press(from, true), egui::Event::PointerMoved(from + by), press(from + by, false)] {
+        h.events.push(event);
+        h.step();
+    }
+    (0..3).for_each(|_| h.step());
+    match drawn(&ctx).iter().find(|d| d.id == w.id) {
+        Some(now) if (now.rect.min - w.rect.min - by).length() < 1.0 && (now.rect.size() - w.rect.size()).length() < 1.0 => {}
+        now => problems.push(format!("{name}: dragged by its top from {:?}, it is at {:?}", w.rect, now.map(|n| n.rect))),
+    }
+}
+
 /// Second looks of `tests_dialogs::window_rows` at a `Dialog` or a notice that is opened here by its own name as well.
 const SEEN_BY_ANOTHER_NAME: [&str; 4] =
     ["a Dialog", "Edit Smart Collection…", "New Collection (a text field with the focus)", "the settings-file notice"];
@@ -370,7 +396,7 @@ fn unlike_the_list(h: &Headless, name: &str, dense: bool) -> Option<String> {
 }
 
 #[test]
-fn every_window_keeps_its_size_once_it_is_open() {
+fn every_window_keeps_its_size_once_it_is_open_and_can_be_moved() {
     let (mut problems, mut opened) = (Vec::new(), std::collections::HashSet::new());
     for (font, dense) in [(UiFontSize::Medium, false), (UiFontSize::Large, true)] {
         let mut h = app([1400.0, 1000.0], font, dense);
@@ -386,6 +412,7 @@ fn every_window_keeps_its_size_once_it_is_open() {
             h.app.ui.dialog = Some(dialog);
             opened.extend(watch(&mut h, &format!("{kind} ({font:?}, compact {dense})"), &mut problems));
             problems.extend(unlike_the_list(&h, &kind, dense));
+            moves(&mut h, &format!("{kind} ({font:?}, compact {dense})"), &mut problems);
             h.app.ui.dialog = None;
             h.step();
             h.step();
@@ -400,6 +427,7 @@ fn every_window_keeps_its_size_once_it_is_open() {
                 open(&mut h);
                 let ids = watch(&mut h, &format!("{name} ({font:?}, compact {dense})"), &mut problems);
                 problems.extend(unlike_the_list(&h, name, dense));
+                moves(&mut h, &format!("{name} ({font:?}, compact {dense})"), &mut problems);
                 drop(KEEP.take());
                 (problems, ids)
             });
@@ -634,4 +662,18 @@ fn what_a_window_holds_decides_whether_it_can_be_resized() {
         }
     }
     assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
+}
+
+#[test]
+fn a_notice_that_follows_another_is_in_the_middle() {
+    let mut h = app([1400.0, 1000.0], UiFontSize::Medium, false);
+    h.app.notices = vec!["The first file couldn't be read.".into(), "The second file couldn't be read.".into()];
+    h.settle(T);
+    let mut problems = Vec::new();
+    moves(&mut h, "the first notice", &mut problems);
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:noticeOk"}), T)["ok"], true);
+    h.settle(T);
+    assert_eq!(h.app.notices.len(), 1, "the second is up");
+    moves(&mut h, "the second notice", &mut problems);
+    assert!(problems.is_empty(), "{problems:?}");
 }

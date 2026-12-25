@@ -219,11 +219,15 @@ struct Sized {
     ctx: Context,
     screen: egui::Vec2,
     kind: Kind,
+    title_bar: bool,
     /// The height of its content when it isn't filled.
     content: f32,
     opens: Option<egui::Vec2>,
     kept: Option<[f32; 2]>,
     keeps: bool,
+    page: u32,
+    /// What the system takes of the screen's left and right.
+    insets: f32,
     /// Where its footer ended, and how tall its body was.
     footer: std::cell::Cell<f32>,
     body: std::cell::Cell<f32>,
@@ -232,15 +236,30 @@ struct Sized {
 impl Sized {
     fn new(kind: Kind) -> Self {
         let (footer, body) = Default::default();
-        Self { ctx: Context::default(), screen: SCREEN, kind, content: 200.0, opens: None, kept: None, keeps: false, footer, body }
+        Self {
+            ctx: Context::default(),
+            screen: SCREEN,
+            kind,
+            title_bar: false,
+            content: 200.0,
+            opens: None,
+            kept: None,
+            keeps: false,
+            page: 0,
+            insets: 0.0,
+            footer,
+            body,
+        }
     }
 
     fn step(&mut self, events: Vec<egui::Event>) -> Rect {
         let id = Id::new(ID);
-        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.screen)), events, ..Default::default() };
+        let safe_area_insets = Some(egui::SafeAreaInsets(egui::epaint::MarginF32::symmetric(self.insets, 0.0)));
+        let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, self.screen));
+        let input = egui::RawInput { screen_rect, safe_area_insets, events, ..Default::default() };
         let mut kept = self.kept;
         let mut out = self.ctx.run_ui(input, |ui| {
-            let mut window = egui::Window::new("test").title_bar(false).default_pos(egui::pos2(100.0, 60.0)).held(self.kind, id, 400.0);
+            let mut window = egui::Window::new("test").title_bar(self.title_bar).held(self.kind, id, 400.0).page(self.page);
             if let Some(opens) = self.opens {
                 window = window.sized(opens, vec2(300.0, 200.0));
             }
@@ -263,6 +282,15 @@ impl Sized {
         out.textures_delta.clear();
         self.kept = kept;
         self.ctx.memory(|m| m.area_rect(id)).expect("the window")
+    }
+
+    /// It isn't drawn for a few frames.
+    fn close(&mut self) {
+        after(3, || {
+            let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, self.screen));
+            let mut out = self.ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |_| {});
+            out.textures_delta.clear();
+        });
     }
 
     fn settle(&mut self) -> Rect {
@@ -379,5 +407,152 @@ fn a_window_that_opens_at_a_size_keeps_the_users_across_starts() {
         let r = w.settle();
         assert!(r.width() <= screen.x && r.height() <= screen.y && r.width() >= 1.0, "{kept:?} on {screen:?}: {r:?}");
         assert_eq!(w.kept, Some(kept), "a small screen doesn't change what is kept");
+    }
+}
+
+/// A place in a window's header that nothing else is at.
+fn header(r: Rect) -> egui::Pos2 {
+    egui::pos2(r.center().x, r.top() + 9.0)
+}
+
+#[test]
+fn a_window_opens_in_the_middle_and_stays_there_as_its_content_changes() {
+    for kind in [Kind::Question, Kind::Form, Kind::Content] {
+        let mut w = Sized::new(kind);
+        for content in [200.0, 40.0, 400.0] {
+            w.content = content;
+            let r = w.settle();
+            assert!((r.center() - (SCREEN / 2.0).to_pos2()).length() < 1.5, "{kind:?}, content {content}: {r:?}");
+        }
+        w.screen = vec2(1000.0, 700.0);
+        assert!((w.settle().center() - egui::pos2(500.0, 350.0)).length() < 1.5, "{kind:?}: another screen");
+    }
+}
+
+#[test]
+fn a_moved_window_reopens_where_it_was_left_and_a_question_in_the_middle() {
+    for (kind, back) in [(Kind::Question, false), (Kind::Form, true), (Kind::Content, true)] {
+        let mut w = Sized::new(kind);
+        let open = w.settle();
+        let moved = w.drag(header(open), vec2(130.0, -70.0));
+        assert!((moved.min - open.min - vec2(130.0, -70.0)).length() < 1.5, "{kind:?} can be moved: {open:?} to {moved:?}");
+        w.content = 260.0;
+        assert_eq!(w.settle().min, moved.min, "{kind:?}: it stays there while it is open");
+        w.content = 200.0;
+        w.close();
+        let again = w.settle();
+        assert_eq!(again.min, if back { moved.min } else { open.min }, "{kind:?}: opened again");
+        let mut w = Sized { title_bar: true, ..Sized::new(kind) };
+        let open = w.settle();
+        assert!((open.center() - (SCREEN / 2.0).to_pos2()).length() < 1.5, "{kind:?} with a title bar opens in the middle: {open:?}");
+        let moved = w.drag(header(open), vec2(130.0, -70.0));
+        assert!((moved.min - open.min - vec2(130.0, -70.0)).length() < 1.5, "{kind:?} with a title bar: {open:?} to {moved:?}");
+        // a press that moves nothing doesn't count as a place
+        let mut w = Sized::new(kind);
+        let open = w.settle();
+        w.drag(header(open), vec2(0.0, 0.0));
+        w.content = 400.0;
+        assert!((w.settle().center() - open.center()).length() < 1.5, "{kind:?}: still in the middle");
+    }
+}
+
+#[test]
+fn resizing_a_window_moves_only_the_side_that_is_dragged() {
+    for opens in [None, Some(vec2(600.0, 500.0))] {
+        let mut w = Sized { opens, ..Sized::new(Kind::Form) };
+        let open = w.settle();
+        let wider = w.drag(egui::pos2(open.right() - 1.0, open.center().y), vec2(90.0, 0.0));
+        assert!(near(wider.left(), open.left()) && near(wider.right(), open.right() + 90.0), "{open:?} to {wider:?}");
+        let left = w.drag(egui::pos2(wider.left() + 1.0, wider.center().y), vec2(-50.0, 0.0));
+        assert!(near(left.left(), wider.left() - 50.0) && near(left.right(), wider.right()), "{wider:?} to {left:?}");
+        w.close();
+        assert_eq!(w.settle(), left, "and it opens there again");
+    }
+}
+
+#[test]
+fn a_place_off_the_screen_is_brought_back_and_returns_with_the_screen() {
+    let mut w = Sized::new(Kind::Form);
+    let open = w.settle();
+    let moved = w.drag(header(open), vec2(380.0, 250.0));
+    for screen in [vec2(600.0, 400.0), vec2(300.0, 200.0), vec2(1.0, 1.0)] {
+        w.screen = screen;
+        w.close();
+        let r = w.settle();
+        assert!(r.min.x >= 0.0 && r.min.y >= 0.0, "{screen:?}: {r:?}");
+        assert!(screen.x < 100.0 || Rect::from_min_size(egui::Pos2::ZERO, screen).contains_rect(r), "{screen:?}: {r:?}");
+    }
+    w.screen = SCREEN;
+    w.close();
+    assert_eq!(w.settle().min, moved.min, "a small screen doesn't change where it was left");
+    // dragged past the edge it stays inside
+    let out = w.drag(header(moved), vec2(-3000.0, -3000.0));
+    assert_eq!(out.min, egui::Pos2::ZERO);
+}
+
+#[test]
+fn a_place_that_is_no_place_gives_the_middle() {
+    let mut w = Sized::new(Kind::Form);
+    let open = w.settle();
+    for at in [egui::pos2(f32::NAN, 10.0), egui::pos2(f32::INFINITY, f32::NEG_INFINITY)] {
+        w.ctx.data_mut(|d| d.insert_temp(Id::new(ID).with(PLACE), Place { at: Some(at), ..Place::default() }));
+        assert_eq!(w.settle(), open, "{at:?}");
+    }
+    w.ctx.data_mut(|d| d.insert_temp(Id::new(ID).with(PLACE), Place { at: Some(egui::pos2(1e30, -1e30)), moving: true, page: 1, last: u64::MAX }));
+    let r = w.settle();
+    assert!(Rect::from_min_size(egui::Pos2::ZERO, SCREEN).contains_rect(r), "{r:?}");
+}
+
+#[test]
+fn dialogs_that_share_a_window_have_a_place_each() {
+    let ctx = Context::default();
+    let frame = |which: &str, events: Vec<egui::Event>| {
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, SCREEN)), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let window = egui::Window::new("test").title_bar(false).held(Kind::Form, Id::new(ID), 300.0).size_of(which.to_string());
+            window.show(ui.ctx(), |ui| ui.allocate_space(vec2(200.0, 100.0)));
+        });
+        out.textures_delta.clear();
+        ctx.memory(|m| m.area_rect(Id::new(ID))).expect("the window")
+    };
+    let open = after(5, || frame("a", vec![]));
+    let at = header(open);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    for events in [vec![egui::Event::PointerMoved(at)], vec![button(at, true)], vec![egui::Event::PointerMoved(at + vec2(80.0, 60.0))]] {
+        frame("a", events);
+    }
+    frame("a", vec![button(at + vec2(80.0, 60.0), false)]);
+    let moved = after(3, || frame("a", vec![]));
+    assert_eq!(moved.min, open.min + vec2(80.0, 60.0));
+    assert_eq!(after(3, || frame("b", vec![])).min, open.min, "the other opens in the middle");
+    assert_eq!(after(3, || frame("a", vec![])).min, moved.min, "and this one where it was left");
+}
+
+#[test]
+fn a_moved_window_survives_a_screen_with_no_room_and_a_title_bar() {
+    let mut w = Sized::new(Kind::Form);
+    let open = w.settle();
+    let top = w.drag(header(open), vec2(0.0, -1000.0));
+    assert_eq!(top.top(), 0.0);
+    // (insets that leave less than nothing)
+    w.insets = 400.0;
+    w.screen = vec2(500.0, 300.0);
+    w.settle();
+    (w.insets, w.screen) = (0.0, SCREEN);
+    assert_eq!(w.settle().min, top.min, "and is where it was left");
+    // left at the top with no title bar there, then opened below one
+    w.close();
+    crate::dialog_frame::note_title_bar(&w.ctx, 40.0);
+    assert_eq!(w.settle().min, egui::pos2(top.left(), 40.0));
+}
+
+#[test]
+fn the_next_question_a_window_asks_is_in_the_middle() {
+    for (kind, stays) in [(Kind::Question, false), (Kind::Form, true)] {
+        let mut w = Sized::new(kind);
+        let open = w.settle();
+        let moved = w.drag(header(open), vec2(150.0, 60.0));
+        w.page = 1;
+        assert_eq!(w.settle().min, if stays { moved.min } else { open.min }, "{kind:?}");
     }
 }

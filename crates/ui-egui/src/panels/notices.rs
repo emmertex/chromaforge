@@ -3,7 +3,7 @@
 //! are only in memory or while tasks that would be cut short are running (issue #345).
 
 use crate::dialog_window::HoldWidth as _;
-use egui::{Align2, vec2};
+use egui::vec2;
 
 use crate::theme::Tokens;
 use crate::{LccApp, QuitPrompt};
@@ -573,9 +573,9 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&
         .order(egui::Order::Foreground)
         .collapsible(false)
         .frame(frame)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .held(crate::dialog_window::Kind::Question, window_id, CARD_WIDTH + CARD_MARGINS)
-        .page(title)
+        // (the notices are a queue, told apart by their text; a question's text may count up while it is asked)
+        .page((title, (id == "settings-notice").then_some(text)))
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr(title), None);

@@ -600,7 +600,7 @@ fn location_editor(app: &mut LccApp, ctx: &egui::Context, r: Rect) {
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
         .resizable(false)
-        .fixed_pos(r.min + vec2(48.0, 12.0))
+        .default_pos(r.min + vec2(48.0, 12.0))
         .held(crate::dialog_window::Kind::Palette, window_id, 300.0)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, title, Some("mapLocation:close")) {

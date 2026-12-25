@@ -380,7 +380,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         .order(egui::Order::Foreground)
         .collapsible(false)
         .frame(crate::dialog_frame::card_frame(ctx))
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .held(crate::dialog_window::Kind::Form, window_id, 596.0)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;

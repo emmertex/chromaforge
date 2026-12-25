@@ -1588,6 +1588,7 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
         .held(crate::dialog_window::Kind::Question, window_id, 420.0)
+        .page((&asking.ask.plugin, &asking.label))
         .show(ctx, |ui| {
             crate::dialog_frame::card_header(ui, tr("Allow Permission"), None);
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);

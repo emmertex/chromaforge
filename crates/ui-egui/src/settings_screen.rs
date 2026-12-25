@@ -283,8 +283,6 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
     egui::Area::new(Id::new("settings-dim")).order(egui::Order::Middle).fixed_pos(screen.min).interactable(false).show(ctx, |ui| {
         ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(140));
     });
-    // (from here on, where the window may be)
-    let screen = crate::dialog_frame::usable_rect(ctx);
     // (the sizes are the content's, inside the frame's margin)
     // (at least as wide as the row of tabs, so none is under More until the user narrows it)
     let look = crate::look::active(ctx).then(|| crate::look::style_ctx(ctx));
@@ -305,17 +303,10 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
             .stroke(Stroke::new(1.0, Color32::from_white_alpha(26)))
             .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 32, spread: 0, color: Color32::from_black_alpha(110) }),
     };
-    // near the top; a window as tall as the screen allows sits in the middle of it instead, so its
-    // bottom (and Close) stays on screen
-    let height = kept.map_or(opens.y, |s| s[1]).max(min.y).min(crate::dialog_window::largest(ctx).y);
-    let room = (screen.height() - height) / 2.0;
-    let top = (screen.height() * 0.08).clamp(crate::dialog_frame::SCREEN_MARGIN, 96.0).min(room.max(0.0));
     egui::Window::new(crate::i18n::tr("Settings"))
         .title_bar(false)
         .collapsible(false)
         .frame(frame)
-        .pivot(Align2::CENTER_TOP)
-        .default_pos(pos2(screen.center().x, screen.top() + top))
         .held(crate::dialog_window::Kind::Form, Id::new(LAYER), opens.x)
         .sized(opens, min)
         .kept(&mut kept)
@@ -357,8 +348,7 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
             ui.spacing_mut().item_spacing.y = 8.0;
 
             ui.vertical_centered(|ui| {
-                let h = ui.label(egui::RichText::new(crate::i18n::tr("Settings")).font(t.semibold(16.0)).color(t.text));
-                register(ui.ctx(), "dialog:title", h.rect);
+                crate::dialog_frame::title_label(ui, egui::RichText::new(crate::i18n::tr("Settings")).font(t.semibold(16.0)).color(t.text));
             });
 
             let footer = 2.0 * ui.spacing().item_spacing.y + ui.spacing().interact_size.y + 6.0;

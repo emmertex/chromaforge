@@ -5,11 +5,12 @@
 //! once when the window opens, held while it is open, and the content is laid out in it and can't change it. It is
 //! measured again when something the layout depends on changes ([`Key`]).
 //!
-//! What a window holds ([`Kind`]) decides whether the user can drag its sides; once they have, its size is theirs.
+//! What a window holds ([`Kind`]) decides whether the user can drag its sides; once they have, its size is theirs. It
+//! also decides where the window opens: in the middle, or where the user left it ([`place`]).
 
 use std::hash::{Hash, Hasher};
 
-use egui::{Context, Id, InnerResponse, Rect, Ui, UiBuilder, Vec2, vec2};
+use egui::{Context, Id, InnerResponse, Pos2, Rect, Ui, UiBuilder, Vec2, vec2};
 
 use crate::dialog_frame::SCREEN_MARGIN;
 
@@ -65,13 +66,13 @@ struct Held {
 /// `windows.json` lists each window's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// An answer or a confirmation: as large as its text and keys, and no more.
+    /// An answer or a confirmation: as large as its text and keys, and no more; always opens in the middle.
     Question,
-    /// Fields and settings: resizable.
+    /// Fields and settings: resizable, and opens where it was left.
     Form,
-    /// A list, a grid, a preview or an editor: resizable.
+    /// A list, a grid, a preview or an editor: resizable, and opens where it was left.
     Content,
-    /// A tool beside the photo, not a dialog: it says for itself which of its sides can be dragged.
+    /// A tool beside the photo, not a dialog: it says for itself which of its sides can be dragged, and where it opens.
     Palette,
 }
 
@@ -94,7 +95,19 @@ pub trait HoldWidth<'open> {
 
 impl<'open> HoldWidth<'open> for egui::Window<'open> {
     fn held(self, kind: Kind, id: Id, width: impl Into<Option<f32>>) -> HeldWindow<'open> {
-        HeldWindow { window: self.id(id), kind, id, width: width.into(), page: 0, lists: false, opens: None, min: MIN_SIZE, sizes: id, kept: None }
+        HeldWindow {
+            window: self.id(id),
+            kind,
+            id,
+            width: width.into(),
+            page: 0,
+            lists: false,
+            opens: None,
+            min: MIN_SIZE,
+            sizes: id,
+            kept: None,
+            aside: 0.0,
+        }
     }
 }
 
@@ -110,6 +123,7 @@ pub struct HeldWindow<'open> {
     min: Vec2,
     sizes: Id,
     kept: Option<&'open mut Option<[f32; 2]>>,
+    aside: f32,
 }
 
 impl<'open> HeldWindow<'open> {
@@ -148,8 +162,20 @@ impl<'open> HeldWindow<'open> {
         self
     }
 
+    /// A phone's sheet: `width` wide, fixed to the bottom of the screen, moved by `offset`.
+    pub fn sheet(mut self, width: f32, offset: Vec2) -> Self {
+        self.window = self.window.default_width(width).min_width(width).max_width(width).anchor(egui::Align2::CENTER_BOTTOM, offset);
+        self
+    }
+
+    /// It opens this far to the right of the middle (a phone's cutout takes one side of the screen).
+    pub fn aside(mut self, x: f32) -> Self {
+        self.aside = x;
+        self
+    }
+
     pub fn show<R>(self, ctx: &Context, add: impl FnOnce(&mut Ui) -> R) -> Option<InnerResponse<Option<R>>> {
-        let Self { window, kind, id, width, page, lists, opens, min, sizes, kept } = self;
+        let Self { window, kind, id, width, page, lists, opens, min, sizes, kept, aside } = self;
         // (below the title bar: opened, moved and sized)
         let usable = crate::dialog_frame::usable_rect(ctx);
         let window = window.constrain_to(usable);
@@ -160,16 +186,23 @@ impl<'open> HeldWindow<'open> {
             note(ctx, id, kind, None, None);
             return shown;
         };
+        // (egui overrules the place of a window that is dragged by its title bar only, as one with a title bar is)
+        let window = if kind == Kind::Palette { window } else { window.drag_area(egui::WindowDrag::Anywhere) };
         let screen = ctx.content_rect().size();
         let max = largest(ctx);
         // (never so short that the keys at its foot are out of it)
         let min = vec2(min.x, min.y.max(crate::dialog_frame::least_height(ctx, id))).min(max);
         let dragged = kind.resizable() && side_dragged(ctx, id);
         let user = user_size(ctx, sizes, kept, dragged);
+        let middle = usable.center() + vec2(aside, 0.0);
         if dragged || (kind.resizable() && (user.is_some() || opens.is_some())) {
             // (clamped each time it is used and kept as the user left it, so it is back once the screen allows)
             let size = user.or(opens).unwrap_or(max).max(min).min(max);
-            return show_filled(window, ctx, id, kind, Sizes { size, min, max, user, at: sizes, dragged }, asked, add);
+            // (while a side is dragged egui moves the corner itself)
+            let window = if dragged { window } else { place(window, ctx, id, sizes, (kind, page), middle, Some(size)) };
+            let shown = show_filled(window, ctx, id, kind, Sizes { size, min, max, user, at: sizes, dragged }, asked, add);
+            note_place(ctx, id, sizes, dragged);
+            return shown;
         }
         crate::dialog_frame::set_fills(ctx, id, false);
         let key = Key {
@@ -194,6 +227,7 @@ impl<'open> HeldWindow<'open> {
             _ => Held { key, width: within(asked, room), asked, wanted: asked, answered: SLACK, passes: 0, height: None, chrome: 0.0, last: now },
         };
         let width = held.width;
+        let window = if kind == Kind::Palette { window } else { place(window, ctx, id, sizes, (kind, page), middle, None) };
         let (mut over, mut took_h) = (0.0, 0.0);
         let window = window.default_width(width).min_width(width).max_width(width);
         // (egui gives a window whose sides can be dragged the largest height its content ever had: it is told the height)
@@ -246,6 +280,9 @@ impl<'open> HeldWindow<'open> {
                 Some(_) => {}
             }
             ctx.data_mut(|d| d.insert_temp(sizes.with(OPENED), size));
+        }
+        if kind != Kind::Palette {
+            note_place(ctx, id, sizes, dragged);
         }
         held.passes = held.passes.saturating_add(1);
         held.last = now;
@@ -324,6 +361,70 @@ fn show_filled<'open, R>(
     shown
 }
 
+/// Where a window is, in the memory of this run only.
+#[derive(Clone, Copy, Default)]
+struct Place {
+    /// Its top left corner, where the user left it; `None`: it is in the middle.
+    at: Option<Pos2>,
+    /// The user is moving it, or one of its sides.
+    moving: bool,
+    /// Which of its pages it shows.
+    page: u64,
+    /// The pass it was last drawn in.
+    last: u64,
+}
+
+/// Puts a window (its places under the key `at`) where the user left it, or in the `middle`. A question is only left
+/// where it is while it is open, and the next one the window asks (another `page`) is in the middle again. `size`: its
+/// size, when it is known before it is drawn.
+fn place<'open>(
+    window: egui::Window<'open>,
+    ctx: &Context,
+    id: Id,
+    at: Id,
+    (kind, page): (Kind, u64),
+    middle: Pos2,
+    size: Option<Vec2>,
+) -> egui::Window<'open> {
+    let mut left = ctx.data(|d| d.get_temp::<Place>(at.with(PLACE))).unwrap_or_default();
+    let opened = ctx.cumulative_pass_nr() > left.last.saturating_add(1);
+    if opened || left.page != page {
+        left.moving &= !opened;
+        left.page = page;
+        if !kind.resizable() {
+            left.at = None;
+        }
+        ctx.data_mut(|d| d.insert_temp(at.with(PLACE), left));
+    }
+    // (kept as the user left it: the window is held inside the screen each time it is drawn)
+    // (`Rect::clamp` panics on a screen turned inside out, as insets larger than it make it)
+    let usable = crate::dialog_frame::usable_rect(ctx);
+    window.current_pos(left.at.filter(|p| p.is_finite()).map(|p| p.min(usable.max).max(usable.min)).unwrap_or_else(|| {
+        let size = size.or_else(|| ctx.memory(|m| m.area_rect(id)).map(|r| r.size())).unwrap_or_default();
+        middle - size / 2.0
+    }))
+}
+
+/// Keeps where the user has moved the window to. `side`: one of its sides is being dragged.
+fn note_place(ctx: &Context, id: Id, at: Id, side: bool) {
+    let Some(rect) = ctx.memory(|m| m.area_rect(id)) else { return };
+    let grabbed = side || ctx.dragged_id() == Some(id.with("move"));
+    // (a press that moves nothing leaves the window where it is, and in the middle)
+    let far = ctx.input(|i| i.pointer.press_origin().zip(i.pointer.latest_pos()).is_some_and(|(from, to)| from.distance(to) > SLACK));
+    let last = ctx.cumulative_pass_nr();
+    ctx.data_mut(|d| {
+        let p: &mut Place = d.get_temp_mut_or_default(at.with(PLACE));
+        // (a side's last step comes in the pass after the button is up)
+        p.moving = grabbed && (far || p.moving);
+        if p.moving {
+            p.at = Some(rect.min);
+        }
+        p.last = last;
+    });
+}
+
+/// The key under which the place of a window is.
+const PLACE: &str = "place";
 /// The key under which a window's size is while the user hasn't changed it.
 const OPENED: &str = "opened-size";
 /// The key under which the size the user gave a window is.

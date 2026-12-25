@@ -577,15 +577,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             _ => DIALOG_W,
         }
     };
-    let window = egui::Window::new(heading.clone()).title_bar(false).collapsible(false).frame(frame).anchor(
-        if sheet { egui::Align2::CENTER_BOTTOM } else { egui::Align2::CENTER_CENTER },
-        [(insets.left - insets.right) / 2.0, if sheet { -insets.bottom } else { 0.0 }],
-    );
+    let window = egui::Window::new(heading.clone()).title_bar(false).collapsible(false).frame(frame);
     let kind = kind(&dlg);
-    // (a phone's sheet is as wide as the phone)
+    // (between a phone's cutouts)
+    let aside = (insets.left - insets.right) / 2.0;
     let window = if sheet {
-        let w = sheet_w(screen, insets);
-        window.default_width(w).min_width(w).max_width(w).held(kind, window_id, None)
+        window.held(kind, window_id, None).sheet(width, egui::vec2(aside, -insets.bottom))
     } else if presets {
         let opens = egui::vec2(width, (screen.height() * 0.8).min(900.0));
         window.held(kind, window_id, width).sized(opens, crate::panels::presets_manager::MIN_SIZE.into()).kept(&mut kept)
@@ -595,6 +592,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let shown = window
         .page(&title)
         .with_lists()
+        .aside(aside)
         .show(ctx, |ui_outer| {
             // the header bar of the new look: the title and a close key
             let closed_by_key = shell && crate::dialog_look::title_bar(ui_outer, &heading);
@@ -605,8 +603,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             }
             if !shell {
                 // the title, left-aligned at the card's top (no title bar)
-                let h = ui.label(egui::RichText::new(&heading).font(t.semibold(16.0)).color(t.text));
-                crate::widgets::register(ui.ctx(), "dialog:title", h.rect);
+                crate::dialog_frame::title_label(ui, egui::RichText::new(&heading).font(t.semibold(16.0)).color(t.text));
                 ui.add_space(2.0);
             }
             // fixed header / scrolling body / fixed footer (buttons), capped to the screen

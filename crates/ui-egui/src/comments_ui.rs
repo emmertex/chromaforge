@@ -149,8 +149,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(crate::dialog_frame::usable_rect(ctx).center())
         .held(crate::dialog_window::Kind::Content, id, 560.0)
         .show(ctx, |ui| {
             closed = crate::dialog_frame::card_header(ui, tr("Review Comments"), Some("review-comments:close"));

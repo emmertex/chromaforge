@@ -2,7 +2,7 @@ use crate::dialog_window::HoldWidth as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use egui::{Align2, Color32, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
+use egui::{Color32, Rect, RichText, Sense, Stroke, StrokeKind, vec2};
 use lcc_catalog::PhotoId;
 use lcc_engine::Session;
 use lcc_engine::activity::TaskHandle;
@@ -277,8 +277,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .pivot(Align2::CENTER_CENTER)
-        .default_pos(crate::dialog_frame::usable_rect(ctx).center())
         .held(crate::dialog_window::Kind::Content, id, 820.0)
         .show(ctx, |ui| {
             closed = crate::dialog_frame::card_header(ui, tr("Find Duplicates"), Some("find-duplicates:close"));

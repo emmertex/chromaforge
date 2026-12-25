@@ -18,7 +18,7 @@
 use crate::dialog_window::HoldWidth as _;
 use std::path::{Path, PathBuf};
 
-use egui::{Align2, RichText, vec2};
+use egui::{RichText, vec2};
 use serde_json::json;
 
 use crate::LccApp;
@@ -1131,7 +1131,6 @@ fn upgrade_window(ctx: &egui::Context, path: &str) {
         .order(egui::Order::Foreground)
         .collapsible(false)
         .frame(frame)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .held(crate::dialog_window::Kind::Question, egui::Id::new("library-upgrade"), 476.0)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -1177,7 +1176,6 @@ fn opening_window(ctx: &egui::Context, path: &str) {
         .order(egui::Order::Foreground)
         .collapsible(false)
         .frame(frame)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .held(crate::dialog_window::Kind::Question, egui::Id::new("library-opening"), 476.0)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
@@ -1281,15 +1279,13 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         .order(egui::Order::Foreground)
         .collapsible(false)
         .frame(frame)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .held(crate::dialog_window::Kind::Question, window_id, 500.0)
         .page(kind.title())
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
             layout.body(ui, |ui| {
-                let h = ui.label(RichText::new(crate::i18n::tr(kind.title())).font(t.semibold(17.0)).color(t.text));
-                register(ui.ctx(), "dialog:title", h.rect);
+                crate::dialog_frame::title_label(ui, RichText::new(crate::i18n::tr(kind.title())).font(t.semibold(17.0)).color(t.text));
                 ui.add_space(2.0);
                 if problem.path.is_empty() {
                     ui.label(RichText::new(crate::i18n::tr("{app} couldn't find where to keep your catalog.")).color(t.text_label));
@@ -1488,7 +1484,6 @@ fn show_chooser(app: &mut LccApp, ctx: &egui::Context, problem: &LibraryProblem,
         .order(egui::Order::Foreground)
         .collapsible(false)
         .frame(frame)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .held(crate::dialog_window::Kind::Content, window_id, 536.0)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;

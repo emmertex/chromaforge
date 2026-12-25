@@ -580,6 +580,12 @@ pub fn card_frame(ctx: &egui::Context) -> egui::Frame {
         .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 32, spread: 0, color: egui::Color32::from_black_alpha(110) })
 }
 
+/// A dialog's title: the window is dragged by it, so its text can't be selected (that would take the drag).
+pub fn title_label(ui: &mut Ui, text: RichText) {
+    let h = ui.add(egui::Label::new(text).selectable(false));
+    crate::widgets::register(ui.ctx(), "dialog:title", h.rect);
+}
+
 pub fn card_header(ui: &mut Ui, title: &str, close: Option<&str>) -> bool {
     if crate::look::dense(ui).is_some() {
         return crate::dialog_look::card_bar(ui, title, close);
@@ -587,8 +593,7 @@ pub fn card_header(ui: &mut Ui, title: &str, close: Option<&str>) -> bool {
     let t = Tokens::get(ui.ctx());
     let mut closed = false;
     ui.horizontal(|ui| {
-        let h = ui.label(RichText::new(title).font(t.semibold(16.5)).color(t.text));
-        crate::widgets::register(ui.ctx(), "dialog:title", h.rect);
+        title_label(ui, RichText::new(title).font(t.semibold(16.5)).color(t.text));
         if let Some(id) = close {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let b = crate::button::Button::icon_only(crate::icons::Icon::Close, "Close").kind(crate::button::Kind::Ghost).widget(id);

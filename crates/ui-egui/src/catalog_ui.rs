@@ -411,7 +411,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         .order(if welcoming { egui::Order::Foreground } else { egui::Order::Middle })
         .collapsible(false)
         .frame(frame)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .held(kind(&dlg), window_id, 440.0)
         .page(title)
         .size_of(title)
