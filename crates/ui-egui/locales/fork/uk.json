@@ -1028,7 +1028,6 @@
   "Develop settings (DNG only)": "Налаштування обробки (лише DNG)",
   "Develop settings (DNG only): your edits, so the DNG opens edited elsewhere. They can include mask names, a generative-fill prompt, profile and lens names, and for a flat-field correction the reference shot's camera, serial number and file name.": "Налаштування обробки (лише DNG): ваші зміни, щоб DNG відкривався обробленим і в інших програмах. Вони можуть містити назви масок, запит генеративного заповнення, назви профілів і об’єктивів, а для корекції плоского поля: камеру, серійний номер і назву файлу опорного знімка.",
   "Develop settings only": "Лише налаштування обробки",
-  "Develop settings: same as previous": "Налаштування обробки: як у попереднього",
   "Develop without Import": "Опрацювати без імпорту",
   "Device Sync…": "Синхронізація пристроїв…",
   "Device storage": "Пам’ять пристрою",

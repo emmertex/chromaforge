@@ -8,7 +8,7 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(60);
 const ID: &str = "test.uisigned";
 
-fn module(version: &str) -> Vec<u8> {
+pub(crate) fn module(version: &str) -> Vec<u8> {
     let manifest = format!(r#"{{"id":"{ID}","name":"Signed","version":"{version}"}}"#);
     let src = format!(
         r#"(module (memory (export "memory") 2)

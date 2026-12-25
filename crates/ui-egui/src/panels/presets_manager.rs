@@ -40,62 +40,12 @@ pub const WINDOW: &str = "app-presets-manager";
 /// The list's key (its group headers' widgets, and its drag and drop).
 const KEY: &str = "presetsManager";
 /// The width the window opens at the first time (capped to the screen).
-const DEFAULT_W: f32 = 920.0;
+pub const DEFAULT_W: f32 = 920.0;
 /// The smallest the window can be made.
 pub const MIN_SIZE: [f32; 2] = [560.0, 360.0];
+/// The list is never shorter than this.
+pub(super) const LIST_MIN_H: f32 = 120.0;
 const COLS: Columns = Columns { info_w: 110.0 };
-
-/// The window's content size: the one the user chose last (remembered across starts), else a
-/// sensible first size; always inside `screen` (less its margins).
-pub fn window_size(remembered: Option<[f32; 2]>, screen: egui::Rect) -> egui::Vec2 {
-    let max = max_size(screen);
-    let first = egui::vec2(DEFAULT_W, (screen.height() * 0.8).min(900.0));
-    let size = remembered.map(|[w, h]| egui::vec2(w, h)).filter(|s| s.x.is_finite() && s.y.is_finite()).unwrap_or(first);
-    egui::vec2(size.x.clamp(MIN_SIZE[0].min(max.x), max.x), size.y.clamp(MIN_SIZE[1].min(max.y), max.y))
-}
-
-/// The largest the window's content may be on `screen`: the screen less the margins and the
-/// window's frame.
-pub fn max_size(screen: egui::Rect) -> egui::Vec2 {
-    let m = 2.0 * crate::dialog_frame::SCREEN_MARGIN;
-    // (the frame's margins: 18 left and right, 14 top and bottom)
-    egui::vec2((screen.width() - m - 36.0).max(200.0), (screen.height() - m - 28.0).max(200.0))
-}
-
-/// After a frame of the window: remember the size it is left at (`remembered`), once the pointer
-/// is up (not in the middle of a drag). `asked`: the size it was opened at; `shown`: its
-/// rectangle's. The two differ by a constant (the frame's parts the rectangle leaves out), learnt
-/// on the first frames it is open, so the size remembered opens the window at the size it was left.
-pub fn note_size(ctx: &egui::Context, remembered: &mut Option<[f32; 2]>, asked: egui::Vec2, shown: egui::Vec2) {
-    note_size_of(ctx, WINDOW, remembered, asked, shown);
-}
-
-/// [`note_size`] for the manager window `window` (the Profile Manager sizes itself the same way).
-pub fn note_size_of(ctx: &egui::Context, window: &str, remembered: &mut Option<[f32; 2]>, asked: egui::Vec2, shown: egui::Vec2) {
-    let id = egui::Id::new(window).with("sizeDelta");
-    let now = ctx.cumulative_frame_nr();
-    // (the last frame it was seen, frames shown since it opened, asked less shown)
-    let (last, n, delta) = ctx.data(|d| d.get_temp::<(u64, u32, Option<egui::Vec2>)>(id)).unwrap_or((0, 0, None));
-    let n = if last.saturating_add(1) == now { n.saturating_add(1) } else { 0 };
-    let delta = match delta {
-        Some(d) => Some(d),
-        // (settled after a few frames; a difference too large to be the frame's is none)
-        None if n >= 3 => {
-            let d = asked - shown;
-            Some(if d.x.abs() < 80.0 && d.y.abs() < 80.0 && d.is_finite() { d } else { egui::Vec2::ZERO })
-        }
-        None => None,
-    };
-    ctx.data_mut(|d| d.insert_temp(id, (now, n, delta)));
-    let Some(delta) = delta else { return };
-    let size = shown + delta;
-    if size.is_finite()
-        && !ctx.input(|i| i.pointer.any_down())
-        && remembered.is_none_or(|[w, h]| (w - size.x).abs() > 0.5 || (h - size.y).abs() > 0.5)
-    {
-        *remembered = Some([size.x.round(), size.y.round()]);
-    }
-}
 
 /// The manager's state between frames that the dialog doesn't hold.
 #[derive(Clone, Default)]
@@ -299,10 +249,10 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, query: &mut String, confirm: &m
     };
     // the rest of the window, less the footer below (measured last frame)
     let footer = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new(WINDOW).with("dialog-footer"))).unwrap_or(48.0).clamp(0.0, 200.0);
-    // (with room to spare: a body taller than the window would make the window grow to fit it, a
-    // little more each frame)
     let spacing = ui.spacing().item_spacing.y;
-    let height = (ui.max_rect().bottom() - ui.cursor().top() - footer - 2.0 * spacing - 12.0).max(120.0);
+    let room = ui.max_rect().bottom() - ui.cursor().top() - footer - 2.0 * spacing;
+    crate::dialog_frame::note_body_room(ui.ctx(), egui::Id::new(WINDOW), room, LIST_MIN_H);
+    let height = room.max(LIST_MIN_H);
     let hs = heights(ui.ctx(), &list);
     let drawn = table::virtual_list(ui, "presetsManagerList", &hs, height, |ui, i| {
         let Some(row) = list.get(i) else { return };
@@ -747,29 +697,4 @@ pub(crate) fn choose_preset_folder(app: &mut LccApp, ctx: &egui::Context) {
         }
     };
     crate::pick::choose(app, ctx, "file.importPresets", &serde_json::json!({}), "path", req, crate::pick::folder_now, Some(answer));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_window_fits_the_screen() {
-        let small = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
-        let big = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(3840.0, 2160.0));
-        let m = max_size(small);
-        let s = window_size(None, small);
-        assert!(s.x <= m.x && s.y <= m.y, "{s:?} inside {m:?}");
-        // a remembered size larger than this screen is cut to it
-        let s = window_size(Some([5000.0, 4000.0]), small);
-        assert!(s.x <= m.x && s.y <= m.y, "{s:?}");
-        // a sensible first size on a 4K screen, not the screen's width
-        let s = window_size(None, big);
-        assert_eq!(s.x, DEFAULT_W);
-        assert!(s.y <= 900.0);
-        // the size the user chose is kept
-        assert_eq!(window_size(Some([1200.0, 700.0]), big), egui::vec2(1200.0, 700.0));
-        // nonsense reads as none
-        assert_eq!(window_size(Some([f32::NAN, 700.0]), big), window_size(None, big));
-    }
 }

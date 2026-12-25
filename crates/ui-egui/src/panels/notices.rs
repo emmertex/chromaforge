@@ -2,7 +2,8 @@
 //! the library opened (and host warnings such as a damaged `ui.json`), and quitting while changes
 //! are only in memory or while tasks that would be cut short are running (issue #345).
 
-use egui::{Align2, vec2};
+use crate::dialog_window::HoldWidth as _;
+use egui::vec2;
 
 use crate::theme::Tokens;
 use crate::{LccApp, QuitPrompt};
@@ -568,18 +569,14 @@ fn window(ctx: &egui::Context, id: &str, title: &str, text: &str, hint: Option<&
     let frame = crate::dialog_frame::card_frame(ctx);
     let window_id = egui::Id::new(id);
     let shown = egui::Window::new(crate::i18n::tr(title))
-        .id(window_id)
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
-        .resizable(false)
         .frame(frame)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(440.0)
+        .held(crate::dialog_window::Kind::Question, window_id, CARD_WIDTH + CARD_MARGINS)
+        // (the notices are a queue, told apart by their text; a question's text may count up while it is asked)
+        .page((title, (id == "settings-notice").then_some(text)))
         .show(ctx, |ui| {
-            // a fixed width: a wrapped label in an auto-sized, centred window would move it every frame; on a
-            // narrow screen (a phone) the card's width less its margins, so it isn't wider than the screen
-            ui.set_width(CARD_WIDTH.min(screen.width() - 2.0 * crate::dialog_frame::SCREEN_MARGIN - CARD_MARGINS));
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, crate::i18n::tr(title), None);
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);

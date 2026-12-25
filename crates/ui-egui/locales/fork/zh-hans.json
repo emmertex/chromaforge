@@ -1056,7 +1056,6 @@
   "Develop settings (DNG only)": "修改照片设置（仅 DNG）",
   "Develop settings (DNG only): your edits, so the DNG opens edited elsewhere. They can include mask names, a generative-fill prompt, profile and lens names, and for a flat-field correction the reference shot's camera, serial number and file name.": "修改照片设置（仅 DNG）：您的编辑，使 DNG 在其他地方也以编辑后的状态打开。其中可能包含蒙版名称、生成式填充提示词、配置文件和镜头名称，以及平场校正时参考照片的相机、序列号和文件名。",
   "Develop settings only": "仅修改照片设置",
-  "Develop settings: same as previous": "修改照片设置：与上一张相同",
   "Develop without Import": "不导入直接修改",
   "Device Sync…": "设备同步…",
   "Device storage": "设备存储",

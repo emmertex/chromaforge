@@ -918,7 +918,7 @@ pub(crate) fn body(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, id: e
     let two_columns = ui.available_width() >= 640.0;
     let ExportForm { opts, full_size, resize, preset_name, limit_kb, dir } = f;
     let left_w = if two_columns { SIDEBAR_W + 4.0 } else { 0.0 };
-    let cols = crate::dialog_frame::TwoColumns::begin(ui, id.with("export"), left_w, 12.0, if two_columns { 320.0 } else { 0.0 }, max_h);
+    let cols = crate::dialog_frame::TwoColumns::begin(ui, id, left_w, 12.0, if two_columns { 320.0 } else { 0.0 }, max_h);
     if two_columns {
         ui.scope_builder(egui::UiBuilder::new().max_rect(cols.left).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
             let mut f = ExportForm {

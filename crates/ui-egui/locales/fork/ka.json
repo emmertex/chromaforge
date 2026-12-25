@@ -1131,7 +1131,6 @@
   "Develop settings (DNG only)": "დამუშავების პარამეტრები (მხოლოდ DNG)",
   "Develop settings (DNG only): your edits, so the DNG opens edited elsewhere. They can include mask names, a generative-fill prompt, profile and lens names, and for a flat-field correction the reference shot's camera, serial number and file name.": "დამუშავების პარამეტრები (მხოლოდ DNG): თქვენი ცვლილებები, რათა DNG სხვაგანაც დამუშავებული გაიხსნას. ისინი შეიძლება შეიცავდეს ნიღბების სახელებს, გენერაციული შევსების მოთხოვნას, პროფილებისა და ობიექტივების სახელებს, ხოლო ბრტყელი ველის კორექციისას: საცნობარო კადრის კამერას, სერიულ ნომერს და ფაილის სახელს.",
   "Develop settings only": "მხოლოდ დამუშავების პარამეტრები",
-  "Develop settings: same as previous": "დამუშავების პარამეტრები: წინას მსგავსად",
   "Develop without Import": "დამუშავება იმპორტის გარეშე",
   "Device Sync…": "მოწყობილობების სინქრონიზაცია…",
   "Device storage": "მოწყობილობის მეხსიერება",

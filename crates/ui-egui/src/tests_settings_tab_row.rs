@@ -87,9 +87,8 @@ fn classic_settings_is_a_window_with_one_row_of_tabs() {
         }
     }
 
-    let big = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2560.0, 1600.0));
     let tabs_w = crate::panels::settings::tab_row_width(&h.view.ctx);
-    assert!(tabs_w > 0.0 && crate::panels::settings::window_size(big, None, tabs_w).default.x >= tabs_w);
+    assert!(tabs_w > 0.0 && crate::panels::settings::opens_at(tabs_w).x >= tabs_w);
 }
 
 #[test]
@@ -149,23 +148,7 @@ fn a_small_window_keeps_the_tabs_and_close_on_screen() {
 }
 
 #[test]
-fn window_sizes_and_the_tab_row_fit_the_screen_and_ignore_nonsense() {
-    use crate::panels::settings::{DEFAULT_SIZE, MIN_SIZE, window_size};
-    let big = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
-    let fresh = window_size(big, None, 0.0);
-    assert_eq!(fresh.default.x, DEFAULT_SIZE[0]);
-
-    assert!(fresh.default.y <= 1080.0 && fresh.default.y == fresh.max.y.min(DEFAULT_SIZE[1]), "{fresh:?}");
-    assert_eq!(window_size(big, Some([1000.0, 700.0]), 0.0).default, egui::vec2(1000.0, 700.0));
-    assert_eq!(window_size(big, Some([f32::NAN, -3.0]), 0.0).default, fresh.default);
-    assert_eq!(window_size(big, Some([10.0, 10.0]), 0.0).default, egui::vec2(MIN_SIZE[0], MIN_SIZE[1]));
-    let small = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 400.0));
-    let s = window_size(small, Some([5000.0, 5000.0]), 5000.0);
-    assert!(s.default.x <= 500.0 && s.default.y <= 400.0 && s.min.x <= s.max.x && s.min.y <= s.max.y, "{s:?}");
-    let nan = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(f32::NAN, f32::INFINITY));
-    let s = window_size(nan, None, f32::INFINITY);
-    assert!(s.default.x.is_finite() && s.default.y.is_finite(), "{s:?}");
-
+fn the_tab_row_fits_its_room_and_ignores_nonsense() {
     {
         use crate::panels::settings::fit_tabs;
         let widths = [80.0; 6];
@@ -200,15 +183,45 @@ fn window_sizes_and_the_tab_row_fit_the_screen_and_ignore_nonsense() {
     }
 
     {
-        use crate::panels::settings::{DEFAULT_SIZE, window_size};
-        let big = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2560.0, 1600.0));
-        assert_eq!(window_size(big, None, 1180.0).default.x, 1180.0);
-        assert_eq!(window_size(big, None, 300.0).default.x, DEFAULT_SIZE[0]);
-        assert_eq!(window_size(big, Some([900.0, 640.0]), 1180.0).default.x, 1180.0, "the old default is not a choice");
-        assert_eq!(window_size(big, Some([1000.0, 700.0]), 1180.0).default, egui::vec2(1000.0, 700.0));
-        assert!(window_size(big, None, f32::NAN).default.x.is_finite());
-        let laptop = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1366.0, 768.0));
-        let s = window_size(laptop, None, 1180.0);
-        assert!(s.default.y <= 768.0 && s.default.x <= 1366.0, "fits the screen: {s:?}");
+        use crate::panels::settings::{DEFAULT_SIZE, chosen_size, opens_at};
+        assert_eq!(opens_at(1180.0).x, 1180.0);
+        for tabs_w in [300.0, 0.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(opens_at(tabs_w), egui::Vec2::from(DEFAULT_SIZE));
+        }
+        assert_eq!(chosen_size(Some([900.0, 640.0])), None, "the old default is not a choice");
+        assert_eq!(chosen_size(Some([1000.0, 700.0])), Some([1000.0, 700.0]));
+    }
+}
+
+#[test]
+fn settings_keeps_the_size_the_user_gives_it_in_either_layout() {
+    for dense in [false, true] {
+        let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() }), [1600.0, 1000.0], 1.0);
+        h.app.ui.settings.compact_layout = dense;
+        settings(&mut h, json!({"tab": "general"}));
+        steps(&mut h, 6);
+        let id = egui::Id::new(crate::settings_screen::LAYER);
+        let window = |h: &Headless| h.view.ctx.memory(|m| m.area_rect(id)).expect("Settings");
+        assert_eq!(h.app.ui.settings.settings_size, None, "the size it opens at is nobody's choice");
+        let open = window(&h);
+        let corner = open.right_bottom() - egui::vec2(1.0, 1.0);
+        let r = h.request("ui.drag", json!({"x": corner.x, "y": corner.y, "toX": corner.x - 80.0, "toY": corner.y - 200.0}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        steps(&mut h, 6);
+        let given = window(&h);
+        assert!(given.width() < open.width() - 50.0 && given.height() < open.height() - 150.0, "{open:?} to {given:?}");
+        assert!(h.app.ui.settings.settings_size.is_some());
+        // (the row of tabs, wider in another language, doesn't widen it, nor does another tab)
+        h.app.ui.language = crate::i18n::Locale::De;
+        settings(&mut h, json!({"tab": "performance"}));
+        steps(&mut h, 6);
+        assert_eq!(window(&h).size(), given.size(), "compact {dense}");
+        let close = rect(&h, "settings:back").expect("Close");
+        assert!(given.contains_rect(close) && given.bottom() - close.bottom() < 40.0, "Close is at the foot: {close:?} in {given:?}");
+        h.app.ui.dialog = None;
+        steps(&mut h, 3);
+        settings(&mut h, json!({}));
+        steps(&mut h, 6);
+        assert_eq!(window(&h).size(), given.size(), "and it opens at it again");
     }
 }

@@ -63,6 +63,7 @@ mod cull_scan;
 pub mod date_picker;
 pub mod dialog_frame;
 pub mod dialog_look;
+pub mod dialog_window;
 pub mod disk_delete;
 pub mod display_set;
 pub mod dng_update_task;
@@ -208,6 +209,8 @@ mod tests_album_picker;
 #[cfg(test)]
 mod tests_album_remove;
 #[cfg(test)]
+mod tests_all_windows;
+#[cfg(test)]
 mod tests_appearance;
 #[cfg(test)]
 mod tests_background_clicks;
@@ -302,6 +305,8 @@ mod tests_curve;
 mod tests_date_picker;
 #[cfg(test)]
 mod tests_develop_panels;
+#[cfg(test)]
+mod tests_dialog_esc;
 #[cfg(test)]
 mod tests_dialog_fit;
 #[cfg(test)]
@@ -4386,6 +4391,7 @@ impl LccApp {
         i18n::set_language(self.ui.language);
         let ctx = ui.ctx().clone();
         widgets::sync_section_folds(&ctx, &mut self.ui.section_open);
+        dialog_frame::note_title_bar(&ctx, panels::topbar::title_bar_height(self, &ctx));
         shortcuts::set_active(self.ui.settings.keymap_set);
         motion::set(&ctx, self.ui.settings.reduce_motion);
         if !self.fonts_ready {
@@ -5551,6 +5557,8 @@ mod tests_phone_menus;
 mod tests_phone_notice;
 #[cfg(test)]
 mod tests_pill_slider;
+#[cfg(test)]
+mod tests_worst_case;
 #[cfg(test)]
 mod window_list;
 
