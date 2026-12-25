@@ -2477,7 +2477,7 @@ pub(crate) fn candidate_cell(app: &mut LccApp, ui: &mut egui::Ui, d: &mut Import
     p.rect_filled(img, 3.0, t.skeleton);
     // thumbnail (background job; the grid only asks for the cells in view)
     let slot = Slot::Import(i as u32);
-    if !app.renderer.textures.contains_key(&slot)
+    if !app.renderer.has_current(slot)
         && let Some(job) = app.session.candidate_thumb_job(&c, 192, i as u64)
     {
         app.renderer.request_quick(slot, job, 4);

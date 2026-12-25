@@ -57,6 +57,13 @@ impl TinyTier {
         self.pics.insert(id, TinyPic { tag, image: Arc::new(crate::render::color_image(&tiny)) });
     }
 
+    /// Forget every copy (they are in the colours of a monitor profile no longer in use).
+    pub fn clear(&mut self) {
+        self.pics.clear();
+        self.shown.clear();
+        self.asked.clear();
+    }
+
     /// The texture of photo `id`'s tiny copy, made at once when there is a copy of the look at `tag`
     /// (a cell on screen has no thumbnail yet).
     pub fn show(&mut self, ctx: &egui::Context, id: PhotoId, tag: usize) -> Option<&Tex> {
@@ -84,6 +91,7 @@ impl TinyTier {
                 warnings: Vec::new(),
                 native: None,
                 placement: None,
+                stale: false,
             },
         );
         self.shown.get(&id)

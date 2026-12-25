@@ -131,6 +131,7 @@ fn micro(points: usize, pending: bool) {
                     warnings: Vec::new(),
                     native: None,
                     placement: None,
+                    stale: false,
                 },
             );
         }

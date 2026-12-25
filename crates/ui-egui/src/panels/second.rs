@@ -651,6 +651,7 @@ mod tests {
             warnings: Vec::new(),
             native: Some(egui::TextureId::User(7)),
             placement: None,
+            stale: false,
         };
         let area = Rect::from_min_size(pos2(10.0, 20.0), vec2(300.0, 300.0));
         let r = tex_rect(area, &tex);
