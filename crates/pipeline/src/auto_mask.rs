@@ -130,6 +130,13 @@ pub fn needed(s: &DevelopSettings) -> bool {
     s.masks.iter().any(|m| m.components.iter().any(|c| wants(&c.shape)))
 }
 
+/// Whether a render of `s` reads an AI model: an automatic mask selection, or the global Lens Blur, whose distance map
+/// is the Depth model's (else made from the Subject selection). The render caches key such a photo by which models are
+/// installed.
+pub fn reads_a_model(s: &DevelopSettings) -> bool {
+    needed(s) || s.lens_blur.active()
+}
+
 /// Whether the Subject selection is all analysis `s`'s masks read: every automatic one is a Subject, a Background, or
 /// an Object found by its hint ([`AutoMasks::for_shape`]).
 fn only_subject(s: &DevelopSettings) -> bool {

@@ -15,10 +15,10 @@ use std::borrow::Cow;
 /// Under `<PREFIX>_PROFILE`: print how long the step since the last lap took (`t` restarts),
 /// with the thread and the time since the first lap (photos side by side overlap or queue).
 /// The stage meter ([`lcc_pipeline::meter`]) records each lap as stage `export <what>`.
-fn lap(what: &str, t: &mut Option<std::time::Instant>) {
-    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+fn lap(what: &str, t: &mut Option<web_time::Instant>) {
+    static EPOCH: std::sync::OnceLock<web_time::Instant> = std::sync::OnceLock::new();
     if let Some(t) = t {
-        let now = std::time::Instant::now();
+        let now = web_time::Instant::now();
         let took = now.saturating_duration_since(*t);
         if lcc_pipeline::meter::on() {
             lcc_pipeline::meter::add(&format!("export {what}"), took);
@@ -191,8 +191,8 @@ fn source_buffer(path: &str, len: u64) -> Result<Vec<u8>, String> {
 }
 
 /// A clock for [`lap`] when profiling or metering (never read otherwise: `Instant::now` panics on wasm32).
-fn lap_clock() -> Option<std::time::Instant> {
-    (lcc_pipeline::profiling() || lcc_pipeline::meter::on()).then(std::time::Instant::now)
+fn lap_clock() -> Option<web_time::Instant> {
+    (lcc_pipeline::profiling() || lcc_pipeline::meter::on()).then(web_time::Instant::now)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -4421,7 +4421,7 @@ fn render_pair(
     mix: bool,
     gpu: bool,
     check: &dyn Fn() -> Result<(), String>,
-    t: &mut Option<std::time::Instant>,
+    t: &mut Option<web_time::Instant>,
 ) -> Result<(lcc_pipeline::Rendered, Option<DeepImage>, Option<String>), String> {
     let mut job = job;
     let mut hdr_job = hdr_job;

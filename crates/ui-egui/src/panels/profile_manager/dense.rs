@@ -66,7 +66,9 @@ pub(super) fn body(app: &mut LccApp, ui: &mut Ui, query: &mut String, confirm: &
     let footer = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new(super::WINDOW).with("dialog-footer"))).unwrap_or(48.0).clamp(0.0, 200.0);
     let spacing = ui.spacing().item_spacing.y;
     let keys_h = s.grid.footer_key + 2.0 * spacing;
-    let height = (ui.max_rect().bottom() - ui.cursor().top() - footer - keys_h - 2.0 * spacing - 12.0).max(120.0);
+    let room = ui.max_rect().bottom() - ui.cursor().top() - footer - keys_h - 2.0 * spacing;
+    crate::dialog_frame::note_body_room(ui.ctx(), egui::Id::new(super::WINDOW), room, crate::panels::presets_manager::LIST_MIN_H);
+    let height = room.max(crate::panels::presets_manager::LIST_MIN_H);
     let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let gap = 8.0;
     let key_w = {

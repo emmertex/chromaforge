@@ -131,7 +131,14 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, error: &mut Option<String>) {
             let _ = crate::links::open(app, &m.license_url);
         }
         let d = &m.download;
-        if m.installed {
+        if let (true, Some(why)) = (m.installed, &m.problem) {
+            let text = crate::i18n::tr_format!(
+                "Installed, but it couldn't be loaded ({why}). To fix it, delete {folder} and download it again.",
+                why = why,
+                folder = m.dir.as_deref().unwrap_or_default()
+            );
+            ui.label(egui::RichText::new(text).color(t.caution));
+        } else if m.installed {
             ui.label(egui::RichText::new(crate::i18n::tr("Installed")).color(t.text_dim));
         } else if d.running {
             running = true;

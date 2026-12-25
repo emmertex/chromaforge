@@ -538,6 +538,12 @@ fn layout_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
                     .collect();
                 if keys.is_empty() { name.to_string() } else { format!("{name} · {}", keys.join(", ")) }
             };
+            // (a drop-down doesn't start a new line by itself when the room left is too narrow for it)
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let wide = ui.painter().layout_no_wrap(text.clone(), font, t.text).size().x + 40.0;
+            if wide > ui.available_size_before_wrap().x {
+                ui.end_row();
+            }
             let r = egui::ComboBox::from_id_salt("surfaceToolPage").selected_text(text).show_ui(ui, |ui| {
                 for p in &tools {
                     if ui.pick_label(p.name == page_key, when(&p.name)).clicked() {

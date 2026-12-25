@@ -4977,6 +4977,7 @@ dependencies = [
  "lcc-testkit",
  "serde",
  "serde_json",
+ "web-time",
 ]
 
 [[package]]
@@ -5361,6 +5362,7 @@ dependencies = [
  "rustfft",
  "serde",
  "thiserror 2.0.21",
+ "web-time",
 ]
 
 [[package]]
@@ -5506,6 +5508,7 @@ dependencies = [
  "serde",
  "serde_json",
  "wat",
+ "web-time",
 ]
 
 [[package]]
@@ -5566,6 +5569,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "web-time",
 ]
 
 [[package]]
@@ -5890,6 +5894,7 @@ version = "26.52.1"
 dependencies = [
  "serde",
  "serde_json",
+ "web-time",
 ]
 
 [[package]]

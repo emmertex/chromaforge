@@ -1,5 +1,6 @@
 //! Modal dialogs (new album, rename, create preset, choose settings to copy, export, about, shortcuts).
 
+use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use lcc_develop::{ControlSpec, Section, SettingsGroup, SettingsPick, Track};
@@ -238,10 +239,99 @@ pub(crate) fn whats_new_width(screen_w: f32) -> f32 {
 /// Help ▸ What's New: upstream's docs/whats-new.md and our docs/whats-new/ entries, joined by build.rs.
 pub const WHATS_NEW: &str = include_str!(concat!(env!("OUT_DIR"), "/whats-new.md"));
 
-/// The import review, Export and Settings keep window ids of their own, so the size each is given
-/// doesn't carry over to the other dialogs.
-///
-/// Every other dialog has a window id of its own kind: egui keeps a window's size (and never
+/// What each dialog holds, which decides whether the user can resize it (docs/dialog-windows.md).
+pub(crate) fn kind(dialog: &Dialog) -> crate::dialog_window::Kind {
+    use crate::dialog_window::Kind;
+    match dialog {
+        Dialog::PrintReview { .. }
+        | Dialog::JobRefusal { .. }
+        | Dialog::DeleteKeyword { .. }
+        | Dialog::DenoiseModel { .. }
+        | Dialog::FaceModel { .. }
+        | Dialog::Update
+        | Dialog::PixelShiftOffer { .. }
+        | Dialog::ConfirmDeleteSources { .. }
+        | Dialog::SamModel { .. }
+        | Dialog::LightroomCatalog { .. }
+        | Dialog::DeleteEffects { .. }
+        | Dialog::GenfillConsent { .. }
+        | Dialog::StopWaiting { .. }
+        | Dialog::VignettingCreateAnyway { .. }
+        | Dialog::VignettingReplace { .. }
+        | Dialog::ConfirmDelete { .. }
+        | Dialog::ConfirmPurge { .. }
+        | Dialog::ConfirmRemoval { .. }
+        | Dialog::MovePhotos { .. }
+        | Dialog::MoveFolder { .. }
+        | Dialog::DeleteRejected { .. }
+        | Dialog::RemoveFolder { .. }
+        | Dialog::About => Kind::Question,
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::PublishRepublish { .. } => Kind::Question,
+        Dialog::CropOverlays { .. }
+        | Dialog::BookPrefs { .. }
+        | Dialog::Timelapse { .. }
+        | Dialog::RunPresets { .. }
+        | Dialog::EmailPhoto { .. }
+        | Dialog::ContactSheet { .. }
+        | Dialog::NewAlbum { .. }
+        | Dialog::RenameAlbum { .. }
+        | Dialog::TextPrompt { .. }
+        | Dialog::CaptureTime { .. }
+        | Dialog::LabelNames { .. }
+        | Dialog::RenamePhoto { .. }
+        | Dialog::Rename { .. }
+        | Dialog::RenameKeyword { .. }
+        | Dialog::RenamePerson { .. }
+        | Dialog::KeywordTag { .. }
+        | Dialog::KeywordSet { .. }
+        | Dialog::MoveKeyword { .. }
+        | Dialog::AutoStack { .. }
+        | Dialog::NewSmartAlbum { .. }
+        | Dialog::Cull { .. }
+        | Dialog::FaceMaintenance { .. }
+        | Dialog::QualityScanner { .. }
+        | Dialog::CreatePreset { .. }
+        | Dialog::CreatePresetFolder { .. }
+        | Dialog::CopySettings { .. }
+        | Dialog::SyncSettings { .. }
+        | Dialog::SyncCopies { .. }
+        | Dialog::SyncSnapshots { .. }
+        | Dialog::UpdatePreset { .. }
+        | Dialog::PasteSettings { .. }
+        | Dialog::Export { .. }
+        | Dialog::Merge { .. }
+        | Dialog::Settings { .. }
+        | Dialog::LightroomDestination { .. }
+        | Dialog::SaveEffect { .. }
+        | Dialog::SynchronizeFolder { .. }
+        | Dialog::ViewOptions
+        | Dialog::NewPhotoDefault { .. }
+        | Dialog::Watermark { .. } => Kind::Form,
+        #[cfg(not(target_arch = "wasm32"))]
+        Dialog::PublishService { .. } => Kind::Form,
+        // (Import is a screen, not a window)
+        Dialog::Import { .. }
+        | Dialog::LightroomResult { .. }
+        | Dialog::KeywordCategories { .. }
+        | Dialog::MergeKeywords { .. }
+        | Dialog::AdvancedSearch { .. }
+        | Dialog::WhatsNew
+        | Dialog::SystemInfo { .. }
+        | Dialog::DngValidation { .. }
+        | Dialog::AllMetadata { .. }
+        | Dialog::SmartRules { .. }
+        | Dialog::Enhance { .. }
+        | Dialog::ChartProfile { .. }
+        | Dialog::AiModels { .. }
+        | Dialog::ManageEffects { .. }
+        | Dialog::PresetsManager { .. }
+        | Dialog::ProfileManager { .. }
+        | Dialog::Shortcuts => Kind::Content,
+    }
+}
+
+/// Every dialog has a window id of its own kind: egui keeps a window's size (and never
 /// shrinks it to its content), so a wide dialog (the Presets Manager, Chart Profile) left every
 /// later one that shared its id as wide, e.g. Create Collection ~2000 points with a full-width
 /// Name field. Each kind now starts at its own default width.
@@ -302,6 +392,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     egui::Area::new(egui::Id::new("dialog-dim")).order(egui::Order::Middle).fixed_pos(screen.min).interactable(false).show(ctx, |ui| {
         ui.painter().rect_filled(screen, 0.0, egui::Color32::from_black_alpha(140));
     });
+    // (from here on, where the window may be)
+    let screen = crate::dialog_frame::usable_rect(ctx);
     let mut close = false;
     let mut confirm = false;
     // Return presses OK in a dialog without a text field of its own (Lightroom's default button);
@@ -440,80 +532,21 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(26)))
             .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 32, spread: 0, color: egui::Color32::from_black_alpha(110) })
     };
-    // The import review can be resized (its photo grid takes the room); it keeps a window id of its
-    // own so the size it is given doesn't carry over to the other dialogs. Its content scrolls
-    // rather than growing the window when the options below the grid get taller (e.g. Copy).
-    let import = matches!(dlg, Dialog::Import { .. });
-    // Export lays out its own columns (presets beside the settings, which scroll) and can be made
-    // wider (a large UI font); its height follows its content, capped to the window.
+    // Export lays out its own columns (presets beside the settings, which scroll).
     let export = matches!(dlg, Dialog::Export { .. });
-    // The Presets Manager can be resized and keeps the size it is given (remembered across
-    // starts), capped to the screen; its list fills it and never widens it.
-    // (the Profile Manager is sized the same way, with a size of its own)
+    // The two managers' lists fill the window and never widen it; each keeps the size it is given, across starts.
     let profiles_manager = matches!(dlg, Dialog::ProfileManager { .. });
     let presets = matches!(dlg, Dialog::PresetsManager { .. }) || profiles_manager;
-    let remembered = if profiles_manager { app.ui.profile_manager_size } else { app.ui.presets_manager_size };
-    let presets_size = crate::panels::presets_manager::window_size(remembered, screen);
-    let presets_max = crate::panels::presets_manager::max_size(screen);
+    let mut kept = if profiles_manager { app.ui.profile_manager_size } else { app.ui.presets_manager_size };
     let window_id = window_id(&dlg);
-    // Settings keeps its top edge, and the widest it has been, while tabs of different sizes are
-    // shown, so its tab row stays under the pointer (centred like the others, the row jumped with
-    // each tab's height)
-    let settings = matches!(dlg, Dialog::Settings { .. });
-    let top = (screen.height() * 0.08).clamp(crate::dialog_frame::SCREEN_MARGIN, 96.0);
-    let widest_id = window_id.with("widest");
-    let widest = if settings { ctx.data(|d| d.get_temp::<f32>(widest_id)).unwrap_or(0.0).min(screen.width() * 0.9) } else { 0.0 };
-    let mut content_w = 0.0f32;
     // before the window: drawing it closes a dropdown the click lands outside of
     let popup_was_open = egui::Popup::is_any_open(ctx);
     let heading = crate::i18n::tr(&title).to_string();
-    let shown = egui::Window::new(heading.clone()).id(window_id)
-        .title_bar(false)
-        .collapsible(false)
-        .resizable([import || export || presets, import || presets])
-        .vscroll(import)
-        .resize(|r| {
-            if import {
-                r.default_height(crate::import::DIALOG_SIZE[1])
-            } else if presets {
-                r.default_height(presets_size.y).min_size(crate::panels::presets_manager::MIN_SIZE).max_size(presets_max)
-            } else {
-                r
-            }
-        })
-        .frame(frame)
-        .anchor(
-            if sheet {
-                egui::Align2::CENTER_BOTTOM
-            } else if settings {
-                egui::Align2::CENTER_TOP
-            } else {
-                egui::Align2::CENTER_CENTER
-            },
-            [(insets.left - insets.right) / 2.0, if sheet { -insets.bottom } else if settings { top } else { 0.0 }],
-        )
-        .min_width(if sheet {
-            sheet_w(screen, insets)
-        } else if presets {
-            crate::panels::presets_manager::MIN_SIZE[0].min(presets_max.x)
-        } else if matches!(dlg, Dialog::WhatsNew) {
-            whats_new_width(screen.width())
-        } else {
-            widest
-        })
-        .max_width(if sheet {
-            sheet_w(screen, insets)
-        } else if presets {
-            // (before the others: the Presets Manager keeps its own cap)
-            presets_max.x
-        } else if export || !settings {
-            // never wider than the window (a full-width field fills the dialog, not the screen)
-            (screen.width() - 2.0 * crate::dialog_frame::SCREEN_MARGIN).max(320.0)
-        } else {
-            f32::INFINITY
-        })
-        .default_width(if sheet { sheet_w(screen, insets) } else { match dlg {
-            Dialog::Import { .. } => crate::import::DIALOG_SIZE[0],
+    // the width the dialog opens at
+    let width = if sheet {
+        sheet_w(screen, insets)
+    } else {
+        match dlg {
             Dialog::SmartRules { .. } => 680.0,
             Dialog::ChartProfile { .. } => 900.0,
             Dialog::AllMetadata { .. } => 620.0,
@@ -524,11 +557,15 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             Dialog::LightroomCatalog { .. } => 440.0,
             Dialog::LightroomDestination { .. } => 480.0,
             Dialog::ManageEffects { .. } => 560.0,
-            Dialog::PresetsManager { .. } | Dialog::ProfileManager { .. } => presets_size.x,
+            Dialog::PresetsManager { .. } | Dialog::ProfileManager { .. } => crate::panels::presets_manager::DEFAULT_W,
             // (the preset column beside a form: its label column, then the controls)
             Dialog::Export { .. } => 900.0_f32.min(screen.width() - 2.0 * crate::dialog_frame::SCREEN_MARGIN),
             Dialog::ViewOptions if shell && screen.width() > 1000.0 => 700.0,
-            Dialog::Rename { .. } | Dialog::ContactSheet { .. } | Dialog::Timelapse { .. } | Dialog::RunPresets { .. } | Dialog::EmailPhoto { .. } => 480.0,
+            Dialog::Rename { .. }
+            | Dialog::ContactSheet { .. }
+            | Dialog::Timelapse { .. }
+            | Dialog::RunPresets { .. }
+            | Dialog::EmailPhoto { .. } => 480.0,
             Dialog::CaptureTime { .. } | Dialog::LabelNames { .. } | Dialog::CreatePreset { .. } | Dialog::CreatePresetFolder { .. } => 440.0,
             // (a wider column than most: the weight sliders sit beside their labels)
             Dialog::QualityScanner { .. } | Dialog::Cull { .. } => 540.0,
@@ -538,7 +575,24 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::PublishService { .. } => 620.0,
             _ => DIALOG_W,
-        } })
+        }
+    };
+    let window = egui::Window::new(heading.clone()).title_bar(false).collapsible(false).frame(frame);
+    let kind = kind(&dlg);
+    // (between a phone's cutouts)
+    let aside = (insets.left - insets.right) / 2.0;
+    let window = if sheet {
+        window.held(kind, window_id, None).sheet(width, egui::vec2(aside, -insets.bottom))
+    } else if presets {
+        let opens = egui::vec2(width, (screen.height() * 0.8).min(900.0));
+        window.held(kind, window_id, width).sized(opens, crate::panels::presets_manager::MIN_SIZE.into()).kept(&mut kept)
+    } else {
+        window.held(kind, window_id, width)
+    };
+    let shown = window
+        .page(&title)
+        .with_lists()
+        .aside(aside)
         .show(ctx, |ui_outer| {
             // the header bar of the new look: the title and a close key
             let closed_by_key = shell && crate::dialog_look::title_bar(ui_outer, &heading);
@@ -549,19 +603,13 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             }
             if !shell {
                 // the title, left-aligned at the card's top (no title bar)
-                let h = ui.label(egui::RichText::new(&heading).font(t.semibold(16.0)).color(t.text));
-                crate::widgets::register(ui.ctx(), "dialog:title", h.rect);
+                crate::dialog_frame::title_label(ui, egui::RichText::new(&heading).font(t.semibold(16.0)).color(t.text));
                 ui.add_space(2.0);
             }
-            // fixed header (tabs) / scrolling body / fixed footer (buttons), capped to the screen;
-            // the import review sizes and scrolls itself (it can be resized)
-            let mut layout = if settings {
-                crate::dialog_frame::ModalLayout::begin_below(ui, window_id, top)
-            } else {
-                crate::dialog_frame::ModalLayout::begin(ui, window_id)
-            };
-            // (Settings keeps its category list in place and scrolls its content itself)
-            let settings_height = layout.body_max_height(ui);
+            // fixed header / scrolling body / fixed footer (buttons), capped to the screen
+            let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
+            // (Export's columns scroll by themselves)
+            let export_height = layout.body_max_height(ui);
             // dialogs laid out as a form (a label column beside the controls)
             let formed = matches!(
                 dlg,
@@ -1071,9 +1119,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                                     "confirmed" => has_confirmed_selection && confirmed_mode,
                                     _ => true,
                                 };
-                                let r = ui
-                                    .add_enabled_ui(enabled, |ui| ui.radio_value(scope, value.to_string(), crate::i18n::tr(label)))
-                                    .inner;
+                                // (added by itself, not in a scope: a scope doesn't start a new row)
+                                let r = ui.add_enabled(enabled, egui::RadioButton::new(scope == value, crate::i18n::tr(label)));
+                                if r.clicked() {
+                                    *scope = value.to_string();
+                                }
                                 crate::widgets::register(ui.ctx(), format!("faceMaintenance:scope:{value}"), r.rect);
                             }
                         });
@@ -1372,7 +1422,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     if !details.is_empty() {
                         ui.add_space(8.0);
                         // every warning, scrolled and copyable (#1309)
-                        egui::ScrollArea::vertical().id_salt("lightroom_result_details").max_height(320.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt("lightroom_result_details").max_height(list_height(ui, 320.0)).show(ui, |ui| {
                             for detail in details.iter() {
                                 ui.add(egui::Label::new(detail).wrap().selectable(true));
                             }
@@ -1387,13 +1437,15 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
                 Dialog::DngValidation { summary, damaged, unverifiable } => {
                     ui.label(summary.as_str());
+                    // (in a window whose height is the user's, the dialog scrolls instead)
+                    let files_h = if crate::dialog_frame::fills(ui.ctx(), window_id) { f32::INFINITY } else { 160.0 };
                     for (heading, lines) in [(crate::i18n::tr("Damaged files"), damaged), (crate::i18n::tr("Could not be verified"), unverifiable)] {
                         if lines.is_empty() {
                             continue;
                         }
                         ui.add_space(8.0);
                         ui.label(egui::RichText::new(heading).color(t.text_dim));
-                        egui::ScrollArea::vertical().id_salt(heading).max_height(160.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().id_salt(heading).max_height(files_h).show(ui, |ui| {
                             for line in lines.iter() {
                                 ui.add(egui::Label::new(line.as_str()).wrap().selectable(true));
                             }
@@ -2008,9 +2060,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 Dialog::Export { opts, full_size, resize, preset_name, limit_kb, dir, .. } => {
                     let form = ExportForm { opts, full_size, resize, preset_name, limit_kb, dir };
                     if crate::look::active(ui.ctx()) {
-                        crate::export_popup::body(app, ui, form, window_id, settings_height)
+                        crate::export_popup::body(app, ui, form, window_id, export_height)
                     } else {
-                        export_body(app, ui, form, window_id, settings_height)
+                        export_body(app, ui, form, window_id, export_height)
                     }
                 }
                 Dialog::Merge { opts } => crate::merge::body(app, ui, opts),
@@ -2332,7 +2384,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         }
                     }
                 }
-                Dialog::Shortcuts => crate::panels::keymap::body(app, ui, &t),
+                Dialog::Shortcuts => crate::panels::keymap::body(app, ui, &t, crate::dialog_window::largest(ui.ctx()).x),
                 // Grid View Style (the fork's Library View Options), then the loupe's Info 1 / Info 2 lines
                 Dialog::ViewOptions if shell => {
                     // the new look: a card for each group, the rows at the card's left edge
@@ -2496,13 +2548,17 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                                     Err(e) => app.toast_error(ui.ctx(), e),
                                 }
                             }
-                            crate::widgets::named(ui.add(egui::TextEdit::singleline(preset_name).hint_text(crate::i18n::tr("Preset name")).desired_width(ui.available_width())), crate::i18n::tr("Preset name"));
+                            let hint = crate::i18n::tr("Preset name");
+                            let r = crate::widgets::named(ui.add(egui::TextEdit::singleline(preset_name).hint_text(hint).desired_width(ui.available_width())), hint);
+                            if preset_name.is_empty() {
+                                crate::text_field::whole_hint(ui, &r, hint);
+                            }
                         });
                     });
                 }
             };
-            // the import review sizes and scrolls itself
-            if import || export || presets {
+            // (these scroll by themselves)
+            if export || presets {
                 body(ui);
             } else if formed {
                 // labels right-aligned in a column, controls, checkboxes and notes beside them
@@ -2805,9 +2861,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 }
             });
             });
-            if import {
-                crate::import::note_dialog_bottom(ui);
-            }
             };
             if shell {
                 crate::dialog_look::body_frame_with(ui_outer, 6, &mut shell_body);
@@ -2817,28 +2870,18 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             if closed_by_key {
                 close = true;
             }
-            content_w = ui_outer.min_rect().width();
         });
-    if settings && content_w > widest + 0.5 {
-        ctx.data_mut(|d| d.insert_temp(widest_id, content_w));
+    crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|w| w.response.rect));
+    if profiles_manager {
+        app.ui.profile_manager_size = kept;
+    } else if presets {
+        app.ui.presets_manager_size = kept;
     }
-    if !import {
-        crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|w| w.response.rect));
-    }
-    // the size the Presets Manager was left at (once the pointer is up: not in the middle of a drag)
-    if let Some(w) = shown.as_ref().filter(|_| presets) {
-        if profiles_manager {
-            let window = crate::panels::profile_manager::WINDOW;
-            crate::panels::presets_manager::note_size_of(ctx, window, &mut app.ui.profile_manager_size, presets_size, w.response.rect.size());
-        } else {
-            crate::panels::presets_manager::note_size(ctx, &mut app.ui.presets_manager_size, presets_size, w.response.rect.size());
-        }
-    }
-    if let Some(w) = &shown {
-        // (the import review keeps its hand-picked photos however the click lands)
-        if app.ui.settings.close_dialogs_outside && !import && clicked_backdrop(ctx, w.response.rect, popup_was_open) {
-            close = true;
-        }
+    if let Some(w) = &shown
+        && app.ui.settings.close_dialogs_outside
+        && clicked_backdrop(ctx, w.response.rect, popup_was_open)
+    {
+        close = true;
     }
     let own_layer = shown.as_ref().map(|w| w.response.layer_id);
     if let Some(w) = shown {
@@ -3060,7 +3103,11 @@ const DIALOG_LIST_CHROME: f32 = 200.0;
 /// The height for a list in a dialog that scrolls on its own (What's New, All Metadata, the
 /// shortcuts, smart-album rules): `preferred`, or less on a short window so the dialog fits it
 /// (see [`crate::dialog_frame`]) rather than scrolling a list inside a scrolling dialog.
+/// In a window whose height is the user's: what the rest of the dialog leaves.
 pub fn list_height(ui: &egui::Ui, preferred: f32) -> f32 {
+    if let Some(h) = crate::dialog_frame::filled_list(ui, preferred, preferred.min(DIALOG_MIN_LIST)) {
+        return h;
+    }
     let room = crate::dialog_frame::max_window_height(ui.ctx()) - DIALOG_LIST_CHROME;
     preferred.min(room).max(preferred.min(DIALOG_MIN_LIST))
 }
@@ -4430,7 +4477,7 @@ fn export_body(app: &mut LccApp, ui: &mut egui::Ui, f: ExportForm<'_>, id: egui:
     let two_columns = ui.available_width() >= EXPORT_TWO_COLUMNS_W;
     let ExportForm { opts, full_size, resize, preset_name, limit_kb, dir } = f;
     let left_w = if two_columns { EXPORT_PRESETS_W } else { 0.0 };
-    let cols = crate::dialog_frame::TwoColumns::begin(ui, id.with("export"), left_w, 12.0, if two_columns { 320.0 } else { 0.0 }, max_h);
+    let cols = crate::dialog_frame::TwoColumns::begin(ui, id, left_w, 12.0, if two_columns { 320.0 } else { 0.0 }, max_h);
     if two_columns {
         ui.scope_builder(egui::UiBuilder::new().max_rect(cols.left).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
             let f = ExportForm {
@@ -4690,7 +4737,8 @@ pub(crate) fn export_screen(app: &mut LccApp, ctx: &egui::Context) {
         crate::widgets::register(ui.ctx(), "dialog:window", bg);
         // header
         let header = egui::Rect::from_min_size(bg.min, egui::vec2(bg.width(), 56.0));
-        let b = egui::Rect::from_min_size(egui::pos2(header.left() + 10.0, header.center().y - 18.0), egui::Vec2::splat(36.0));
+        let traffic = crate::panels::topbar::window_buttons_width(app);
+        let b = egui::Rect::from_min_size(egui::pos2(header.left() + 10.0 + traffic, header.center().y - 18.0), egui::Vec2::splat(36.0));
         let back = ui.interact(b, ui.id().with("export-back"), egui::Sense::click());
         back.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, crate::i18n::tr("Back")));
         crate::widgets::register(ui.ctx(), "export:back", b);
@@ -5980,7 +6028,7 @@ fn group_checklist_with(
     } else {
         tree(ui);
     }
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let key = |ui: &mut egui::Ui, text: &str| -> egui::Response {
             match crate::look::dense(ui) {
                 Some(s) => crate::button::Button::new(text).min_width(2.0 * s.grid.number_w).min_height(s.grid.footer_key).show(ui),
