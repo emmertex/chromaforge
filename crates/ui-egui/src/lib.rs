@@ -231,6 +231,8 @@ mod tests_button;
 #[cfg(test)]
 mod tests_camera_colour;
 #[cfg(test)]
+mod tests_camera_profile_row;
+#[cfg(test)]
 mod tests_canvas_keys;
 #[cfg(test)]
 mod tests_canvas_pan;

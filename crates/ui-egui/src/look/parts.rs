@@ -766,10 +766,16 @@ pub fn header(ui: &Ui, rect: Rect, id: impl Hash + std::fmt::Debug, title: &str,
 
 /// A sunken drop-down showing `text`. The list that opens from it is yours: use [`super::rows::menu`].
 pub fn dropdown(ui: &Ui, rect: Rect, id: impl Hash + std::fmt::Debug, text: &str, is: Is) -> Response {
+    let (resp, placed) = dropdown_bare(ui, rect, id, text, is);
+    full_text(resp, placed, text)
+}
+
+/// [`dropdown`] without the hover text of a cut name, for a caller whose hover text already holds the name.
+pub fn dropdown_bare(ui: &Ui, rect: Rect, id: impl Hash + std::fmt::Debug, text: &str, is: Is) -> (Response, Placed) {
     let resp = touch(ui, rect, id, sense(is));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, is.enabled, text));
     let placed = Draw::of(ui).dropdown(rect, text, state_of(&resp, is));
-    full_text(resp, placed, text)
+    (resp, placed)
 }
 
 /// A tick box and its name; a click flips `on`. Returns the response of the whole target.
