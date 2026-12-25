@@ -2,6 +2,8 @@
 //! Shapes use normalized oriented-image coords; sizes in long-edge units.
 //! Ops: Add (`max`), Subtract (`a*(1-c)`), Intersect (`a*c`). AI shapes use embedded [`Mattes`] if present, else heuristic.
 
+use std::sync::{Mutex, PoisonError};
+
 use lcc_color::spline::Lut1;
 use lcc_develop::{BrushStroke, LocalAdjustments, Mask, MaskOp, MaskShape, SegMask};
 use lcc_geom::{Orientation, Point};
@@ -92,15 +94,19 @@ impl Mattes {
     /// (`auto_mask::needed`), so comparing the outer `Arc`s missed on every slider tick of a photo
     /// with an AI mask and evaluated all its masks again (about 55 ms of each 45 MP draft).
     pub fn same(a: &std::sync::Arc<Mattes>, b: &std::sync::Arc<Mattes>) -> bool {
+        std::sync::Arc::ptr_eq(a, b) || a.same_planes(b)
+    }
+
+    /// [`Self::same`] for two sets of mattes however they are held.
+    fn same_planes(&self, other: &Mattes) -> bool {
         use std::sync::Arc;
-        Arc::ptr_eq(a, b)
-            || (a.mattes.len() == b.mattes.len()
-                && a.mattes.iter().zip(&b.mattes).all(|((ka, ma), (kb, mb))| ka == kb && Arc::ptr_eq(ma, mb))
-                && match (&a.auto, &b.auto) {
-                    (None, None) => true,
-                    (Some(x), Some(y)) => Arc::ptr_eq(x, y),
-                    _ => false,
-                })
+        self.mattes.len() == other.mattes.len()
+            && self.mattes.iter().zip(&other.mattes).all(|((ka, ma), (kb, mb))| ka == kb && Arc::ptr_eq(ma, mb))
+            && match (&self.auto, &other.auto) {
+                (None, None) => true,
+                (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                _ => false,
+            }
     }
 
     fn of(&self, kinds: &[MatteKind]) -> Vec<&Image<u8>> {
@@ -177,12 +183,17 @@ fn reads_exposure(shape: &MaskShape, mattes: Option<&Mattes>) -> bool {
 /// a slider that does not touch the masks reuses them (a drag of a photo with AI masks re-ran
 /// them every tick: most of its render time).
 pub fn alpha_key(masks: &[Mask], ev: f32, w: usize, h: usize, mattes: Option<&Mattes>) -> u64 {
+    alpha_key_of(masks.iter(), ev, w, h, mattes)
+}
+
+/// [`alpha_key`] of masks that are not held side by side (the ones a render keeps).
+pub(crate) fn alpha_key_of<'a>(masks: impl Iterator<Item = &'a Mask>, ev: f32, w: usize, h: usize, mattes: Option<&Mattes>) -> u64 {
     use std::fmt::Write;
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
     let mut parts = String::new();
     let mut exposure = false;
     let mut automatic = false;
-    for m in masks.iter().filter(|m| live(m)) {
+    for m in masks.filter(|m| live(m)) {
         let _ = write!(parts, "{}|{}|{}|{}|{}|{}", m.id, m.invert, m.refine.to_bits(), m.feather.to_bits(), m.adjust.amount.to_bits(), m.on_photo);
         for c in &m.components {
             // (the whole component: a field added to it later counts too)
@@ -196,6 +207,69 @@ pub fn alpha_key(masks: &[Mask], ev: f32, w: usize, h: usize, mattes: Option<&Ma
     // (a mask on an automatic selection changes when a model is installed or removed)
     let models = if automatic { crate::auto_mask::model_generation() } else { 0 };
     BuildHasherDefault::<DefaultHasher>::default().hash_one((parts, w, h, ev, models))
+}
+
+/// How many results a [`Measured`] keeps (the tests run many at once and count misses: they keep more).
+const MEASURED_KEPT: usize = if cfg!(test) { 256 } else { 4 };
+
+/// The mattes and AI models a measurement over mask planes was made with, kept beside its result so that it is served
+/// for the very same ones only. It holds the mattes (sharing their planes), so a plane it remembers can't be freed and
+/// its address taken by another: a render wraps the source's mattes anew every time ([`Mattes::same`]), so the outer
+/// address says nothing, and the same address can come back holding other planes.
+#[derive(Clone)]
+pub(crate) struct MattesStamp {
+    mattes: Option<Mattes>,
+    models: u64,
+}
+
+impl MattesStamp {
+    pub(crate) fn of(mattes: Option<&Mattes>) -> Self {
+        // (the models only reach a measurement through the automatic selections, as in [`alpha_key`])
+        let models = if mattes.is_some_and(|m| m.auto.is_some()) { crate::auto_mask::model_generation() } else { 0 };
+        MattesStamp { mattes: mattes.cloned(), models }
+    }
+
+    fn fits(&self, other: &MattesStamp) -> bool {
+        self.models == other.models
+            && match (&self.mattes, &other.mattes) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same_planes(b),
+                _ => false,
+            }
+    }
+}
+
+/// The last few results of a measurement taken over mask planes (the Whites / Blacks ranges, the Recolor main
+/// colours): each under the key of everything else it was made from, and the [`MattesStamp`] of its mattes.
+pub(crate) struct Measured<T>(Mutex<Vec<MeasuredEntry<T>>>);
+
+struct MeasuredEntry<T> {
+    key: u64,
+    /// The key of what a slider drag may not change to be given this result in place of a new one.
+    stand_in: u64,
+    stamp: MattesStamp,
+    value: T,
+}
+
+impl<T: Clone> Measured<T> {
+    pub(crate) const fn new() -> Self {
+        Measured(Mutex::new(Vec::new()))
+    }
+
+    /// The result kept under `key`, else (with `stand_in`) the newest one kept under that.
+    pub(crate) fn get(&self, key: u64, stand_in: Option<u64>, stamp: &MattesStamp) -> Option<T> {
+        let kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let newest = || kept.iter().rev().filter(|e| e.stamp.fits(stamp));
+        newest().find(|e| e.key == key).or_else(|| stand_in.and_then(|s| newest().find(|e| e.stand_in == s))).map(|e| e.value.clone())
+    }
+
+    pub(crate) fn put(&self, key: u64, stand_in: u64, stamp: MattesStamp, value: T) {
+        let mut kept = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.push(MeasuredEntry { key, stand_in, stamp, value });
+        if kept.len() > MEASURED_KEPT {
+            kept.remove(0);
+        }
+    }
 }
 
 use lcc_raster::smoothstep as smooth;
@@ -1514,6 +1588,31 @@ mod tests_brush_lrc;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A kept measurement is served for its key and mattes under the same AI models only; a stand-in key serves where
+    /// no result is kept under the key itself; the oldest goes first once [`MEASURED_KEPT`] are held.
+    #[test]
+    fn kept_measurements_are_served_by_key_stand_in_and_models() {
+        let kept = Measured::<u32>::new();
+        let stamp = MattesStamp::of(None);
+        let other_models = MattesStamp { models: stamp.models.wrapping_add(1), ..stamp.clone() };
+        kept.put(1, 100, stamp.clone(), 11);
+        kept.put(2, 100, stamp.clone(), 22);
+        assert_eq!(kept.get(1, Some(100), &stamp), Some(11), "the key itself first");
+        assert_eq!(kept.get(3, Some(100), &stamp), Some(22), "else the newest under the stand-in key");
+        assert_eq!(kept.get(3, None, &stamp), None);
+        assert_eq!(kept.get(3, Some(101), &stamp), None);
+        assert_eq!(kept.get(1, Some(100), &other_models), None, "made with other models");
+        assert_eq!(kept.get(1, None, &MattesStamp::of(Some(&Mattes::default()))), None, "made without mattes");
+        // at capacity every entry is there; one more drops the oldest
+        for k in 3..=MEASURED_KEPT as u64 {
+            kept.put(k, 0, stamp.clone(), 0);
+        }
+        assert_eq!(kept.get(1, None, &stamp), Some(11));
+        kept.put(u64::MAX, 0, stamp.clone(), 0);
+        assert_eq!(kept.get(1, None, &stamp), None);
+        assert_eq!(kept.get(2, None, &stamp), Some(22));
+    }
 
     /// The cap keeps the alpha planes within the budget, except at `MIN_MASKS` (which a huge frame overruns by
     /// design): at, below and above the exact count the budget holds.

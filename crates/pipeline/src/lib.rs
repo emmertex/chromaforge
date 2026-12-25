@@ -2022,6 +2022,8 @@ mod tests_mask_ranges;
 #[cfg(test)]
 mod tests_mask_reference;
 #[cfg(test)]
+mod tests_measured;
+#[cfg(test)]
 mod tests_nr_scale;
 #[cfg(test)]
 mod tests_pixel_scale;

@@ -9,8 +9,6 @@
 //! masks' alphas are evaluated on a white-balanced proxy of the same size (as `mask_tone` does),
 //! so preview, export, zoomed windows, CPU and GPU all measure the same numbers.
 
-use std::sync::{Mutex, PoisonError};
-
 use lcc_color::perceptual::oklab_from_2020;
 use lcc_color::transfer::srgb_to_linear;
 use lcc_color::{REC2020, SRGB};
@@ -20,7 +18,7 @@ use lcc_raster::{Plane, Rgb32f};
 use super::{Reference, hue, is_on, saturation, source_rgb, srgb_to_oklab, wrap};
 use crate::geometry::Frame;
 use crate::local::log_lum;
-use crate::masks::Mattes;
+use crate::masks::{Mattes, MattesStamp, Measured};
 use crate::{OutputDepth, OutputSpace, Quality, RenderRequest, SourceInfo};
 
 /// Long edge of the render the main colours are measured on: fixed, so every render size gets the
@@ -40,8 +38,6 @@ const BINS: usize = 72;
 /// The peak's neighbourhood that sets the main hue, and the cluster around it (radians).
 const PEAK_HALF: f32 = 0.45;
 const CLUSTER_HALF: f32 = 0.6;
-/// How many measured edits are kept.
-const KEPT: usize = 4;
 
 /// OkLab of a rendered sample: linear sRGB (a deep render's samples) → linear Rec.2020 → OkLab.
 /// The eyedropper (`mask.recolorPick`) reads the same kind of render, so a picked colour is the
@@ -145,7 +141,7 @@ thread_local! {
 /// The settings the references read: everything but each mask's Recolor amount, target colour and
 /// Range (which act after the measurement, and whose drag must not measure again), and the masks measured (`on`, by
 /// id: what the render's mask cap changes, so a document that fits every cap shares one entry across output sizes).
-fn key_of(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, mattes: Option<&Mattes>, on: &[&Mask]) -> u64 {
+fn key_of(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, on: &[&Mask]) -> u64 {
     let mut m = s.clone();
     for mask in &mut m.masks {
         let a = &mut mask.adjust;
@@ -153,13 +149,11 @@ fn key_of(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, m
         (a.recolor, a.recolor_r, a.recolor_g, a.recolor_b, a.recolor_range, a.recolor_from_r, a.recolor_from_g, a.recolor_from_b) =
             (if on { 100.0 } else { 0.0 }, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     }
-    let mattes_id = mattes.map(|m| (std::ptr::from_ref(m) as usize, m.bytes()));
     crate::hash_of((
         crate::optics::fingerprint(src),
         format!("{m:?}"),
         format!("{frame:?}"),
         [info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
-        mattes_id,
         on.iter().map(|m| m.id).collect::<Vec<u32>>(),
         // (the proxy the alphas are evaluated on: the camera's local tone map, Smooth Skin, the retouch, the Tone Equalizer)
         crate::reference_proxy_key(info, s),
@@ -187,23 +181,17 @@ pub(crate) fn references(
     if on.is_empty() || src.width == 0 || src.height == 0 {
         return Vec::new();
     }
-    type Entry = (u64, Vec<(u32, Reference)>);
-    static LAST: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-    let key = key_of(src, info, s, frame, mattes, &on);
-    {
-        let cache = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(found) = cache.iter().rev().find(|e| e.0 == key) {
-            return found.1.clone();
-        }
+    static KEPT: Measured<Vec<(u32, Reference)>> = Measured::new();
+    // (the mattes are not in the key: the stamp holds them)
+    let key = key_of(src, info, s, frame, &on);
+    let stamp = MattesStamp::of(mattes);
+    if let Some(found) = KEPT.get(key, None, &stamp) {
+        return found;
     }
     #[cfg(test)]
     MEASURED.with(|n| n.set(n.get() + 1));
     let out = measure_all(src, info, s, frame, mattes, &on);
-    let mut cache = LAST.lock().unwrap_or_else(PoisonError::into_inner);
-    cache.push((key, out.clone()));
-    if cache.len() > KEPT {
-        cache.remove(0);
-    }
+    KEPT.put(key, key, stamp, out.clone());
     out
 }
 
