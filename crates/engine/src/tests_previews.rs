@@ -480,3 +480,23 @@ fn stored_once(dir: &std::path::Path, after: &str) {
         assert_eq!(dates.len(), 1, "after {after}: {} names of one picture are {} files", names.len(), dates.len());
     }
 }
+
+/// Discarding a 1:1 preview that shares its file with the photo's latest view frees no bytes and
+/// is still counted as removed (issue #2295).
+#[test]
+fn discarding_shared_full_previews_counts_them() {
+    let dir = std::env::temp_dir().join(format!("lc-previews-discard-shared-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::with_demo();
+    s.media.attach_disk_cache(&dir, 1 << 30);
+    let ids: Vec<u64> = s.catalog.photos().map(|p| p.id.0).take(2).collect();
+    s.execute("library.buildPreviews", &json!({"size": "full", "ids": ids, "wait": true})).unwrap();
+    stored_once(&dir, "building 1:1");
+    // (a cache opened again holds nothing in memory: only the files say what there was)
+    s.media.attach_disk_cache(&dir, 1 << 30);
+    let before = s.media.rendered.disk().unwrap().size();
+    let removed = s.execute("library.discardPreviews", &json!({"ids": ids})).unwrap();
+    assert_eq!(removed["removed"], json!(2), "{removed}");
+    assert_eq!(s.media.rendered.disk().unwrap().size(), before, "the pictures stay as the latest views");
+    let _ = std::fs::remove_dir_all(&dir);
+}

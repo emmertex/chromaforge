@@ -235,3 +235,162 @@ fn a_picture_read_from_the_cache_is_linked_under_its_second_name() {
     assert!(one_file(&file(&dir, key("kept")), &file(&dir, key("real"))));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// What the cache's files really take: each stored file once, however many names it has.
+fn stored(dir: &Path) -> u64 {
+    let mut seen = std::collections::HashSet::new();
+    let mut sum = 0;
+    for shard in std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.path().is_dir()) {
+        for f in std::fs::read_dir(shard.path()).unwrap().flatten() {
+            if share::identity_at(&f.path()).is_none_or(|i| seen.insert(i.file)) {
+                sum += std::fs::metadata(f.path()).unwrap().len();
+            }
+        }
+    }
+    sum
+}
+
+/// The size as a restart would count it.
+fn counted_again(dir: &Path) -> u64 {
+    disk::DiskCache::new(dir, 1 << 30).size()
+}
+
+/// `name` and its alias, two names of one file.
+fn pair(c: &Arc<PreviewCache>, name: &str, img: &Arc<Rgba8>) -> (Hash128, Hash128) {
+    let (real, alias) = (key(name), key(&format!("{name} latest")));
+    c.put_at(c.generation(), real, img.clone());
+    c.put_latest(c.generation(), alias, real, img.clone(), true);
+    (real, alias)
+}
+
+#[test]
+fn a_picture_with_two_names_counts_once_and_frees_with_its_last() {
+    let (c, dir) = cache("count");
+    let d = c.disk().unwrap();
+    d.size();
+    let (a, alias) = pair(&c, "a", &picture(1));
+    let len = std::fs::metadata(file(&dir, a)).unwrap().len();
+    assert_eq!((d.size(), stored(&dir), counted_again(&dir)), (len, len, len));
+    assert_eq!(d.remove(a), Some(0), "the picture stays under the other name");
+    assert_eq!((d.size(), counted_again(&dir)), (len, len));
+    assert_eq!(d.remove(alias), Some(len));
+    assert_eq!((d.size(), d.remove(alias)), (0, None));
+}
+
+#[test]
+fn a_shared_picture_that_frees_nothing_still_counts_as_removed() {
+    let (c, dir) = cache("removed");
+    let (a, alias) = pair(&c, "a", &picture(1));
+    drop(c);
+    // (a fresh one: nothing in memory, so only the disk can say there was one)
+    let c = PreviewCache::with_disk(1 << 26, &dir, 1 << 30);
+    assert!(c.remove(a));
+    assert!(c.remove(alias));
+    assert!(!c.remove(alias));
+}
+
+#[test]
+fn replacing_one_of_two_names_adds_the_new_picture_only() {
+    let (c, dir) = cache("replace");
+    let d = c.disk().unwrap();
+    let (first, second) = (picture(1), picture(2));
+    let (a, alias) = pair(&c, "a", &first);
+    let one = d.size();
+    c.put_at(c.generation(), a, second.clone());
+    let two = std::fs::metadata(file(&dir, a)).unwrap().len();
+    assert_eq!((d.size(), stored(&dir), counted_again(&dir)), (one + two, one + two, one + two));
+    // the other name follows: the first picture's last name goes
+    c.put_latest(c.generation(), alias, a, second, true);
+    assert_eq!((d.size(), stored(&dir), counted_again(&dir)), (two, two, two));
+}
+
+#[test]
+fn a_file_that_cant_be_asked_counts_in_full_and_no_links_is_as_before() {
+    for no_links in [false, true] {
+        let (c, dir) = cache(if no_links { "nolinks-count" } else { "noask" });
+        let d = c.disk().unwrap();
+        d.no_links.store(no_links, std::sync::atomic::Ordering::Relaxed);
+        d.cannot_ask.store(!no_links, std::sync::atomic::Ordering::Relaxed);
+        d.size();
+        let (a, _) = pair(&c, "a", &picture(1));
+        let len = std::fs::metadata(file(&dir, a)).unwrap().len();
+        assert_eq!(d.size(), len * 2);
+        assert_eq!(d.remove(a), Some(len));
+        assert_eq!(d.size(), len);
+    }
+}
+
+#[test]
+fn a_full_cache_frees_whole_files_and_keeps_a_protected_one_under_both_names() {
+    let (c, dir) = cache("full");
+    let d = c.disk().unwrap();
+    d.size();
+    let pairs: Vec<_> = (0..10).map(|i| pair(&c, &format!("p{i}"), &picture(i))).collect();
+    for (i, (real, _)) in pairs.iter().enumerate() {
+        // (oldest first; both names have the file's date)
+        let f = std::fs::File::options().write(true).open(file(&dir, *real)).unwrap();
+        f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000 + i as u64)).unwrap();
+    }
+    drop(c);
+    let c = PreviewCache::with_disk(1 << 26, &dir, 1 << 30);
+    let d = c.disk().unwrap();
+    let before = d.size();
+    // the oldest file is protected under one name only
+    d.keep_last([pairs[0].1]);
+    d.set_budget(before * 3 / 4);
+    d.prune();
+    let target = before * 3 / 4 / 5 * 4;
+    assert!(d.size() <= target && d.size() + before / 9 > target, "no further than needed: {} of {target}", d.size());
+    assert_eq!((d.size(), counted_again(&dir)), (stored(&dir), stored(&dir)));
+    let there = |k: Hash128| file(&dir, k).exists();
+    assert!(there(pairs[0].0) && there(pairs[0].1), "protected by the alias: both stay");
+    assert!(!there(pairs[1].0) && !there(pairs[1].1), "the oldest unprotected goes whole");
+    assert!(pairs.iter().all(|(r, a)| there(*r) == there(*a)), "no file is left under one name");
+}
+
+#[test]
+fn saving_does_not_wait_for_a_count_and_the_count_takes_it_in() {
+    let (c, dir) = cache("claimed");
+    let d = c.disk().unwrap();
+    assert!(d.claim_count(), "as while another thread counts");
+    pair(&c, "a", &picture(1));
+    assert_eq!(d.known_size(), None, "saved without walking the folder");
+    d.count_ended();
+    assert_eq!(d.size(), stored(&dir));
+}
+
+#[test]
+fn a_count_beside_writes_ends_right() {
+    let (c, dir) = cache("beside");
+    std::thread::scope(|s| {
+        for t in 0..3u8 {
+            let c = &c;
+            s.spawn(move || {
+                for i in 0..40u8 {
+                    let (a, alias) = pair(c, &format!("{t}-{}", i % 10), &picture(t * 40 + i));
+                    if i % 7 == 0 {
+                        c.disk().unwrap().remove(a);
+                    } else if i % 11 == 0 {
+                        c.disk().unwrap().remove(alias);
+                    }
+                }
+            });
+        }
+        // (far under its budget, a prune only counts the folder again)
+        for _ in 0..40 {
+            c.disk().unwrap().prune();
+        }
+    });
+    assert_eq!(c.disk().unwrap().size(), stored(&dir));
+}
+
+#[test]
+fn a_name_being_asked_about_can_still_be_replaced() {
+    let (c, dir) = cache("asking");
+    let (a, _) = pair(&c, "a", &picture(1));
+    let held = share::open_to_ask(&file(&dir, a)).unwrap();
+    let next = picture(2);
+    c.put_at(c.generation(), a, next.clone());
+    drop(held);
+    assert!(holds(&dir, a, &next));
+}

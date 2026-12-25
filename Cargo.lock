@@ -5539,6 +5539,7 @@ dependencies = [
  "lcc-raster",
  "log",
  "siphasher",
+ "winapi-util",
  "zune-core",
  "zune-jpeg",
 ]

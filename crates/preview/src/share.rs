@@ -89,6 +89,49 @@ pub(crate) fn is_real_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
 }
 
+/// Which file a name is of, and how many names that file has.
+#[derive(Clone, Copy)]
+pub(crate) struct Identity {
+    pub(crate) file: (u64, u64),
+    pub(crate) names: u64,
+}
+
+#[cfg(unix)]
+pub(crate) fn identity(f: &std::fs::File) -> Option<Identity> {
+    use std::os::unix::fs::MetadataExt;
+    let m = f.metadata().ok()?;
+    Some(Identity { file: (m.dev(), m.ino()), names: m.nlink() })
+}
+
+#[cfg(windows)]
+pub(crate) fn identity(f: &std::fs::File) -> Option<Identity> {
+    let h = winapi_util::Handle::from_file(f.try_clone().ok()?);
+    let i = winapi_util::file::information(&h).ok()?;
+    // (file index 0 is no identity)
+    (i.file_index() != 0).then(|| Identity { file: (i.volume_serial_number(), i.file_index()), names: i.number_of_links() })
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn identity(_: &std::fs::File) -> Option<Identity> {
+    None
+}
+
+/// The file at `path`, opened to ask about it.
+pub(crate) fn open_to_ask(path: &Path) -> Option<std::fs::File> {
+    let mut open = std::fs::File::options();
+    // (on Windows for its attributes only: it needs no access to the contents)
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::access_mode(&mut open, 0x80);
+    #[cfg(not(windows))]
+    open.read(true);
+    open.open(path).ok()
+}
+
+/// [`identity`] of the file at `path`; `None` where it can't be asked.
+pub(crate) fn identity_at(path: &Path) -> Option<Identity> {
+    identity(&open_to_ask(path)?)
+}
+
 /// Make `dst` a second name of the file `src`, replacing what is at `dst`: a link under a
 /// temporary name first, then renamed over, so `dst` holds a whole picture at every moment.
 /// The temporary name has the shape of the cache's own temp files, so one a crash leaves behind is
