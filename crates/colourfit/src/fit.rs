@@ -421,13 +421,9 @@ fn lut_for(tone: &[[f32; 2]]) -> Result<pipe::Lut> {
     pipe::Lut::build(Some(&t))
 }
 
-fn d50_xyz() -> [f64; 3] {
-    D50.to_xyz()
-}
-
 /// Rows of each forward matrix sum to the D50 white (FM maps the camera's neutral to D50).
 fn project_fm(x: &mut [f64]) {
-    let d = d50_xyz();
+    let d = D50.to_xyz();
     for m in 0..2 {
         for i in 0..3 {
             let o = m * 9 + i * 3;
@@ -564,8 +560,6 @@ fn real_errors(set: &[&PhotoSamples], pairs: &[Pair], before: Option<lcc_raw::dc
         .unzip())
 }
 
-/// Fit the calibration from the collected photos (all of one camera model). The result passes
-/// `Calibration::validate` and carries held-out ΔE00 before/after per look in `evidence`.
 /// A look's name for `editor`: Lightroom's profile names as they are; another editor's look (an export folder's
 /// name) led by the editor's name, so "Standard" from Capture One becomes "Capture One Standard" and never takes a
 /// Lightroom look's id.
@@ -592,6 +586,8 @@ fn of_lens(photos: &[PhotoSamples], lens: &str) -> Result<Vec<PhotoSamples>> {
     Ok(keep)
 }
 
+/// Fit the calibration from the collected photos (all of one camera model). The result passes
+/// `Calibration::validate` and carries held-out ΔE00 before/after per look in `evidence`.
 pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
     let renamed: Vec<PhotoSamples>;
     let photos = if opts.editor == Editor::Lightroom {

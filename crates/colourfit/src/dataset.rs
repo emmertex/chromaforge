@@ -241,6 +241,25 @@ fn pair_samples(ours: &Ours, export: &Path, per_photo: usize) -> std::result::Re
     Ok(s)
 }
 
+/// One export per look of a raw's pairs, so a photo exported twice (TIFF and JPEG) does not count twice: the TIFF,
+/// else the first by path. The others go in `skipped`.
+fn one_per_look<'a>(mut mine: Vec<&'a Pair>, exports: &[Export], skipped: &mut Vec<(String, String)>) -> Vec<&'a Pair> {
+    let tiff = |p: &Path| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tif") || e.eq_ignore_ascii_case("tiff"));
+    mine.sort_by_key(|p| exports.get(p.export).map(|e| (!tiff(&e.path), e.path.clone())));
+    let mut looks: Vec<&str> = Vec::new();
+    mine.retain(|p| {
+        let Some(e) = exports.get(p.export) else { return false };
+        let look = e.look.trim();
+        if looks.contains(&look) {
+            skipped.push((file_name(&e.path), format!("the raw already has an export with the look {look:?}")));
+            return false;
+        }
+        looks.push(look);
+        true
+    });
+    mine
+}
+
 /// Exactly one camera model among `models` (make + model), else an error naming them.
 fn single_model(models: &[(String, String)]) -> Result<()> {
     let mut seen: Vec<String> = models.iter().map(|(mk, md)| format!("{mk} {md}").trim().to_string()).collect();
@@ -338,7 +357,7 @@ pub fn collect(raws: &[PathBuf], exports: &[ExportSet], opts: &CollectOptions) -
             let mut out = Vec::new();
             let mut skipped = Vec::new();
             let Some(rf) = raw_files.get(ri) else { return (out, skipped) };
-            let mine: Vec<&Pair> = pairs.iter().filter(|p| p.raw == ri).collect();
+            let mine = one_per_look(pairs.iter().filter(|p| p.raw == ri).collect(), &export_files, &mut skipped);
             let ours = match develop_ours(&rf.path, reg) {
                 Ok(o) => o,
                 Err(e) => {
@@ -457,6 +476,18 @@ mod tests {
 #[cfg(test)]
 mod read_tests {
     use super::*;
+
+    #[test]
+    fn a_raw_exported_twice_with_one_look_counts_once() {
+        let export = |path: &str, look: &str| Export { path: path.into(), look: look.into(), temp_tint: None, model: String::new(), time_key: None };
+        let exports = [export("a.jpg", "Adobe Color"), export("a.tif", "Adobe Color"), export("b.jpg", "Adobe Standard")];
+        let pairs: Vec<Pair> = (0..3).map(|export| Pair { raw: 0, export }).collect();
+        let mut skipped = Vec::new();
+        let kept: Vec<usize> = one_per_look(pairs.iter().collect(), &exports, &mut skipped).iter().map(|p| p.export).collect();
+        assert_eq!(kept, [1, 2]);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].0, "a.jpg");
+    }
 
     /// A device or a pipe is not a photo: reading one could block or never end.
     #[cfg(unix)]

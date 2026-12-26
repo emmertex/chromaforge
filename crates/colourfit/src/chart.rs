@@ -767,10 +767,23 @@ pub fn parse_corners(s: &str) -> Option<[[f64; 2]; 4]> {
     Some([[g(0), g(1)], [g(2), g(3)], [g(4), g(5)], [g(6), g(7)]])
 }
 
-/// Where a shot's preview goes inside `dir`.
-pub fn preview_path(dir: &Path, shot: &Shot) -> PathBuf {
-    let stem = shot.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "shot".into());
-    dir.join(format!("{stem}.chart.png"))
+/// Where each shot's preview goes inside `dir`: named for the shot, numbered when two folders' shots share a name.
+pub fn preview_paths(dir: &Path, shots: &[Shot]) -> Vec<PathBuf> {
+    let mut taken = std::collections::BTreeSet::new();
+    shots
+        .iter()
+        .map(|shot| {
+            let stem = shot.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "shot".into());
+            let mut name = stem.clone();
+            let mut n = 1;
+            // (without case: the folder may not tell names apart by it)
+            while !taken.insert(name.to_lowercase()) {
+                n += 1;
+                name = format!("{stem}-{n}");
+            }
+            dir.join(format!("{name}.chart.png"))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -799,6 +812,14 @@ mod tests {
         for bad in ["", "purple", "100", "NaN", "1e9"] {
             assert!(Light::parse(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn previews_of_shots_with_one_name_do_not_overwrite_each_other() {
+        let shot = |path: &str| Shot { path: path.into(), light: Light::parse("d65").unwrap(), corners: crate::testraw::CHART_CORNERS };
+        let got = preview_paths(Path::new("out"), &[shot("a/IMG.arw"), shot("b/img.arw"), shot("c/IMG-2.arw"), shot("d/x.arw")]);
+        let names: Vec<_> = got.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["IMG.chart.png", "img-2.chart.png", "IMG-2-2.chart.png", "x.chart.png"]);
     }
 
     #[test]
