@@ -148,7 +148,8 @@ pub fn focals_from_homography(h: &Homography) -> (Option<f64>, Option<f64>) {
     (f0, f1)
 }
 
-fn centred(h: &Homography, ci: (f64, f64), cj: (f64, f64)) -> Homography {
+/// `h` (image `i` pixels to image `j` pixels) between coordinates centred on `ci` and `cj`.
+pub(super) fn centred(h: &Homography, ci: (f64, f64), cj: (f64, f64)) -> Homography {
     let ti = Homography([1.0, 0.0, ci.0, 0.0, 1.0, ci.1, 0.0, 0.0, 1.0]);
     let tj_inv = Homography([1.0, 0.0, -cj.0, 0.0, 1.0, -cj.1, 0.0, 0.0, 1.0]);
     tj_inv.mul(h).mul(&ti)
@@ -196,6 +197,8 @@ pub fn initial_cameras(ids: &[usize], sizes: &[(usize, usize)], pairs: &[PairMat
             let Some(rk) = cams[known].map(|c| c.r) else { continue };
             cams[new] = Some(Camera { f: f0, r: linalg::mul3(&rel, &rk), cx: c(new).0, cy: c(new).1 });
             grew = true;
+            // the next edge is the strongest one touching the tree as it is now
+            break;
         }
         if !grew {
             break;
@@ -211,7 +214,6 @@ pub struct Adjusted {
     /// RMS reprojection error (pixels) before and after.
     pub rms_before: f64,
     pub rms: f64,
-    pub iterations: usize,
 }
 
 struct Obs {
@@ -244,9 +246,9 @@ fn perturb(c: &Camera, k: usize, eps: f64) -> Camera {
 }
 
 /// Levenberg–Marquardt over (rotation increment, focal) of every camera except the anchor's
-/// rotation (gauge freedom). At most `max_per_pair` matches per pair are used.
+/// rotation (gauge freedom). A pair's matches are thinned to every k-th, so that fewer than twice
+/// `max_per_pair` of them are used.
 pub fn bundle_adjust(cams: &[Option<Camera>], pairs: &[PairMatch], anchor: usize, max_per_pair: usize) -> Adjusted {
-    let n = cams.len();
     let idx: Vec<Option<usize>> = {
         let mut k = 0;
         cams.iter()
@@ -292,10 +294,7 @@ pub fn bundle_adjust(cams: &[Option<Camera>], pairs: &[PairMatch], anchor: usize
     };
     let (mut c0, rms_before) = cost(&cur);
     let mut lambda = 1e-3;
-    let mut iterations = 0;
-    let _ = n;
     for _ in 0..100 {
-        iterations += 1;
         // normal equations (Huber IRLS weights)
         let (jtj, jtr) = obs
             .par_iter()
@@ -384,7 +383,7 @@ pub fn bundle_adjust(cams: &[Option<Camera>], pairs: &[PairMatch], anchor: usize
         }
     }
     let (_, rms) = cost(&cur);
-    Adjusted { cameras: cur, rms_before, rms, iterations }
+    Adjusted { cameras: cur, rms_before, rms }
 }
 
 /// Rotate the world so that it is level: "down" (+y) is the direction most perpendicular to every

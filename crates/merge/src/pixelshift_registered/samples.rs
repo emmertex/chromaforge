@@ -4,6 +4,7 @@
 //! geometry of the active area. A sample is read by active-area site `(x, y)`; the colour follows from the Bayer layout.
 
 use super::series::GreenSeries;
+use crate::pixelshift::frame_levels;
 use lcc_raw::{Cfa, RawData, RawImage};
 
 /// Samples by frame and active-area site.
@@ -48,10 +49,7 @@ impl Mosaics {
         if a.width == 0 || a.height == 0 || a.x.saturating_add(a.width) > first.width || a.y.saturating_add(a.height) > first.height {
             return Err("the raw frames have no valid active area".into());
         }
-        let b = &first.black;
-        if !b.delta_h.is_empty() || !b.delta_v.is_empty() || b.values.windows(2).any(|v| v[0] != v[1]) {
-            return Err("the black level of these frames varies by position".into());
-        }
+        let (black, white) = frame_levels(first)?;
         let cfa = first.cfa.as_ref().ok_or("no colour filter array")?;
         let mut table = [1u8; 4];
         for (i, t) in table.iter_mut().enumerate() {
@@ -68,8 +66,8 @@ impl Mosaics {
             aw: a.width,
             ah: a.height,
             table,
-            black: f64::from(b.mean()),
-            white: f64::from(first.white.first().copied().unwrap_or(16383.0)),
+            black: f64::from(black),
+            white: f64::from(white),
             crop,
             cfa: first.cfa.clone(),
         })
@@ -86,7 +84,8 @@ impl Mosaics {
         {
             return Err("a frame has a different size from the first".into());
         }
-        if f64::from(frame.black.mean()) != self.black || f64::from(frame.white.first().copied().unwrap_or(16383.0)) != self.white {
+        let (black, white) = frame_levels(&frame)?;
+        if f64::from(black) != self.black || f64::from(white) != self.white {
             return Err("a frame has different black or white levels from the first".into());
         }
         if frame.cpp != 1 || frame.cfa.as_ref().is_none_or(|c| !c.is_bayer()) {
@@ -124,7 +123,8 @@ impl Mosaics {
         if x_origin.checked_add(aw).is_none_or(|x| x > stride) || y_origin.checked_add(ah).is_none_or(|y| y > height) || aw == 0 || ah == 0 {
             return Err("active area outside the mosaic".into());
         }
-        if frames.iter().any(|f| f.len() < stride * height) || frames.len() > super::series::MAX_FRAMES {
+        let needed = stride.checked_mul(height).ok_or("the mosaic size overflows")?;
+        if frames.iter().any(|f| f.len() < needed) || frames.len() > super::series::MAX_FRAMES {
             return Err("frames do not fit the mosaic".into());
         }
         Ok(Mosaics { frames, stride, height, x_origin, y_origin, aw, ah, table, black, white, crop: [0, 0, aw, ah], cfa: None })
@@ -138,11 +138,6 @@ impl Mosaics {
     /// Parity of `x + y` at green sites of the active area.
     pub fn green_parity(&self) -> usize {
         (0..4).find(|&i| self.table[i] == 1).map_or(0, |i| ((i & 1) + (i >> 1)) & 1)
-    }
-
-    /// Raw row index of the first active-area row.
-    pub fn row_origin(&self) -> usize {
-        self.y_origin
     }
 
     /// The green series of these frames (the half-width layout of [`GreenSeries`]).

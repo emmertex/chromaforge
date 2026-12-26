@@ -1029,6 +1029,11 @@ pub(crate) fn contact_sheet_command(app: &mut LccApp, p: &Value) -> Result<Value
 
 /// Handle UI commands; `None` means "not a UI command — send it to the engine".
 pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    // on the Export tab the zoom commands are its preview's, never the loupe's or Survey's (before any view's own)
+    if app.ui.module == crate::module::ModuleId::Export && crate::export_zoom::is_zoom_command(id) {
+        app.export_zoom.command(id);
+        return Some(Ok(Value::Null));
+    }
     // in Survey the zoom commands are the active photo's own, not the loupe's
     if app.ui.view == ViewMode::Survey
         && let Some(r) = crate::panels::survey_zoom::command(app, id)

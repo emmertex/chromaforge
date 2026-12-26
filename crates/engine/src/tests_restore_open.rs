@@ -22,6 +22,7 @@ fn half_restored(tag: &str) -> lcc_testkit::TempDir {
         backup: "a backup".to_string(),
         direction: Direction::Forward,
         targets: vec![Target { path: "people.json".into(), kind: Kind::Replace, original: false, folder: false, bytes: 1, files: 1 }],
+        installing: false,
         restored: Some(Restored::default()),
     };
     rj::write(dir.path(), &journal).unwrap();

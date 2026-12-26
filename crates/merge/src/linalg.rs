@@ -2,45 +2,37 @@
 //! 3×3 rotations (Rodrigues). Textbook methods (Golub & Van Loan, "Matrix Computations", §8.5 for
 //! Jacobi); sizes here are tiny (≤ a few hundred unknowns), so clarity beats speed.
 
+use lcc_color::Mat3;
+
 /// 3×3 matrix, row-major.
 pub type M3 = [[f64; 3]; 3];
 
 pub const I3: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
+// the 3×3 algebra is lcc_color's; these take the bare arrays the solvers here work on
 pub fn mul3(a: &M3, b: &M3) -> M3 {
-    let mut r = [[0.0; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            r[i][j] = (0..3).map(|k| a[i][k] * b[k][j]).sum();
-        }
-    }
-    r
+    Mat3(*a).mul(&Mat3(*b)).0
 }
 
 pub fn apply3(a: &M3, v: [f64; 3]) -> [f64; 3] {
-    [0, 1, 2].map(|i| a[i][0] * v[0] + a[i][1] * v[1] + a[i][2] * v[2])
+    Mat3(*a).apply(v)
 }
 
 pub fn transpose3(a: &M3) -> M3 {
-    [0, 1, 2].map(|i| [a[0][i], a[1][i], a[2][i]])
+    Mat3(*a).transpose().0
 }
 
 pub fn det3(a: &M3) -> f64 {
-    a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
-        + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0])
+    Mat3(*a).determinant()
 }
 
+/// The inverse; `None` for a singular matrix, or one that is not finite.
 pub fn inv3(a: &M3) -> Option<M3> {
-    let d = det3(a);
-    if d.abs() < 1e-300 || !d.is_finite() {
+    let m = Mat3(*a);
+    if !m.determinant().is_finite() {
         return None;
     }
-    let c = |r0: usize, c0: usize, r1: usize, c1: usize| a[r0][c0] * a[r1][c1] - a[r0][c1] * a[r1][c0];
-    Some([
-        [c(1, 1, 2, 2) / d, -c(0, 1, 2, 2) / d, c(0, 1, 1, 2) / d],
-        [-c(1, 0, 2, 2) / d, c(0, 0, 2, 2) / d, -c(0, 0, 1, 2) / d],
-        [c(1, 0, 2, 1) / d, -c(0, 0, 2, 1) / d, c(0, 0, 1, 1) / d],
-    ])
+    m.inverse().map(|i| i.0)
 }
 
 pub fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -96,7 +88,8 @@ pub fn rotation_vector(r: &M3) -> [f64; 3] {
     a.map(|v| v * s)
 }
 
-/// Nearest rotation to `m` (polar decomposition via a few Newton iterations X ← (X + X⁻ᵀ)/2).
+/// Nearest rotation to `m` (polar decomposition via a few Newton iterations X ← (X + X⁻ᵀ)/2). An `m` nearer a
+/// reflection has its last column flipped, which gives a rotation but not the nearest one.
 pub fn orthonormalize(m: &M3) -> M3 {
     let mut x = *m;
     for _ in 0..20 {
