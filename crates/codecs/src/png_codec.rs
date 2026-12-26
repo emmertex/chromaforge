@@ -81,17 +81,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     };
     let raw = Raw { width: out.width as usize, height: out.height as usize, model, alpha, premultiplied: false, buf: samples, bit_depth: depth };
 
-    // `png::get_text()` inflates unboundedly; use bounded decompression and drop oversized XMP.
-    let xmp = info
-        .utf8_text
-        .iter()
-        .find(|t| t.keyword == "XML:com.adobe.xmp")
-        .and_then(|t| {
-            let mut t = t.clone();
-            t.decompress_text_with_limit(MAX_TEXT_CHUNK).ok()?;
-            t.get_text().ok()
-        })
-        .or_else(|| info.uncompressed_latin1_text.iter().find(|t| t.keyword == "XML:com.adobe.xmp").map(|t| t.text.clone()));
+    let xmp = xmp_of(info);
     let exif = info.exif_metadata.as_ref().map(|e| {
         let e = e.to_vec();
         // Some writers keep the JPEG "Exif\0\0" prefix.
@@ -99,6 +89,35 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     });
     let meta = Meta { icc: info.icc_profile.as_ref().map(|c| c.to_vec()), exif, xmp, hint: container_hint(info), ..Default::default() };
     finish(F, raw, meta, (w, h), opts)
+}
+
+const XMP_KEYWORD: &str = "XML:com.adobe.xmp";
+
+/// The XMP packet of a PNG: from `iTXt`, else from the Latin-1 chunks `tEXt` and `zTXt`.
+/// `png::get_text()` inflates unboundedly; compressed text is expanded under [`MAX_TEXT_CHUNK`] and
+/// a packet past it is dropped.
+fn xmp_of(info: &png::Info) -> Option<String> {
+    let international = info.utf8_text.iter().find(|t| t.keyword == XMP_KEYWORD).and_then(|t| {
+        let mut t = t.clone();
+        t.decompress_text_with_limit(MAX_TEXT_CHUNK).ok()?;
+        t.get_text().ok()
+    });
+    let plain = || info.uncompressed_latin1_text.iter().find(|t| t.keyword == XMP_KEYWORD).map(|t| utf8_behind_latin1(&t.text));
+    let compressed = || {
+        info.compressed_latin1_text.iter().find(|t| t.keyword == XMP_KEYWORD).and_then(|t| {
+            let mut t = t.clone();
+            t.decompress_text_with_limit(MAX_TEXT_CHUNK).ok()?;
+            t.get_text().ok().map(|text| utf8_behind_latin1(&text))
+        })
+    };
+    international.or_else(plain).or_else(compressed)
+}
+
+/// `text` was read as Latin-1, one character per byte. Writers put UTF-8 packets in these chunks all the same:
+/// when the bytes are UTF-8, that is what they are.
+fn utf8_behind_latin1(text: &str) -> String {
+    let bytes: Option<Vec<u8>> = text.chars().map(|c| u8::try_from(u32::from(c)).ok()).collect();
+    bytes.and_then(|b| String::from_utf8(b).ok()).unwrap_or_else(|| text.to_string())
 }
 
 pub fn icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -239,6 +258,43 @@ mod tests {
         out.extend(data);
         let c = crc(&out[start..]);
         out.extend(c.to_be_bytes());
+    }
+
+    /// A 1 x 1 picture with `chunk` (length, type, data, CRC) before its `IEND`.
+    fn png_with_chunk(chunk: &[u8]) -> Vec<u8> {
+        let mut base = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut base, 1, 1);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[0x7F]).unwrap();
+            w.finish().unwrap();
+        }
+        let split = base.len() - 12;
+        [&base[..split], chunk, &base[split..]].concat()
+    }
+
+    /// Writers put a UTF-8 packet in `tEXt` although the chunk is nominally Latin-1, and compress it in `zTXt`.
+    #[test]
+    fn xmp_in_latin1_text_chunks_is_read() {
+        use png::text_metadata::{EncodableTextChunk, ZTXtChunk};
+        let packet = "<x:xmpmeta><dc:title>Café 山</dc:title></x:xmpmeta>";
+        let mut raw = Vec::new();
+        chunk(&mut raw, b"tEXt", &[b"XML:com.adobe.xmp\0", packet.as_bytes()].concat());
+        let d = crate::decode(&png_with_chunk(&raw), DecodeOptions::default()).unwrap();
+        assert_eq!(d.xmp.as_deref(), Some(packet));
+        // a packet that really is Latin-1 stays so
+        let mut raw = Vec::new();
+        chunk(&mut raw, b"tEXt", b"XML:com.adobe.xmp\0<x>Caf\xe9</x>");
+        let d = crate::decode(&png_with_chunk(&raw), DecodeOptions::default()).unwrap();
+        assert_eq!(d.xmp.as_deref(), Some("<x>Café</x>"));
+        for (text, read) in [("<x:xmpmeta/>".to_string(), true), ("x".repeat(8 << 20), false)] {
+            let mut raw = Vec::new();
+            ZTXtChunk::new("XML:com.adobe.xmp", text.clone()).encode(&mut raw).unwrap();
+            let d = crate::decode(&png_with_chunk(&raw), DecodeOptions::default()).unwrap();
+            assert_eq!(d.xmp, read.then_some(text));
+        }
     }
 
     /// A compressed text chunk is expanded by `png` through our own cap: an XMP document
