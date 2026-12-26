@@ -7,3 +7,4 @@
 - Boundary Warp no longer leaves a dark line along the edges.
 - A panorama with a photo pointing straight up or down keeps the whole of it.
 - A panorama is never larger than the megapixels asked for.
+- Mostly black photos (night skies, black backdrops) can be aligned: their black no longer counts as their brightness.
