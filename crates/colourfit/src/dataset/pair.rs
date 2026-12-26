@@ -204,9 +204,9 @@ pub fn baseline_sliders() -> impl Iterator<Item = String> {
 }
 
 fn has_masks(props: &BTreeMap<String, Vec<String>>) -> bool {
-    props.iter().any(|(k, v)| {
-        k.strip_prefix("crs:").is_some_and(|n| MASKS.iter().any(|m| n.starts_with(m))) && v.iter().any(|s| !s.trim().is_empty())
-    })
+    props
+        .iter()
+        .any(|(k, v)| k.strip_prefix("crs:").is_some_and(|n| MASKS.iter().any(|m| n.starts_with(m))) && v.iter().any(|s| !s.trim().is_empty()))
 }
 
 /// Lightroom writes every unused Point Colour slot as -1.
@@ -273,6 +273,7 @@ pub fn baseline_problem(props: &BTreeMap<String, Vec<String>>) -> Option<String>
 }
 
 /// Every export in the sets, with its look name, Lightroom temperature / tint and capture metadata.
+#[cfg(test)]
 pub fn export_files(sets: &[ExportSet], skipped: &mut Vec<(String, String)>) -> Vec<Export> {
     export_files_with(sets, ExportCheck::LightroomBaseline, skipped)
 }
@@ -288,7 +289,8 @@ pub enum ExportCheck {
     Any,
 }
 
-/// [`export_files`] with another check.
+/// Every export in the sets that passes `check`, with its look name, Lightroom temperature / tint and capture
+/// metadata.
 pub fn export_files_with(sets: &[ExportSet], check: ExportCheck, skipped: &mut Vec<(String, String)>) -> Vec<Export> {
     let mut out = Vec::new();
     // every export under each folder, its subfolders included; a file reached through two folders counts once
@@ -448,7 +450,9 @@ pub fn pair(raws: &[RawFile], exports: &[Export], skipped: &mut Vec<(String, Str
         let by_stem = |cands: &mut dyn Iterator<Item = usize>| {
             let fits: Vec<usize> = cands
                 .filter(|&i| {
-                    raws.get(i).is_some_and(|r| stem_matches(&stem(&r.path), &es) && (e.model.is_empty() || r.model.is_empty() || same_model(&r.model, &e.model)))
+                    raws.get(i).is_some_and(|r| {
+                        stem_matches(&stem(&r.path), &es) && (e.model.is_empty() || r.model.is_empty() || same_model(&r.model, &e.model))
+                    })
                 })
                 .collect();
             let whole: Vec<usize> = fits.iter().copied().filter(|&i| raws.get(i).is_some_and(|r| stem(&r.path) == es)).collect();

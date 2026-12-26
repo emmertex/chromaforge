@@ -242,5 +242,4 @@ mod tests {
             assert!((wrap180(got - h) - shift(h)).abs() < 0.05, "{c:?}: hue {h}, moved {}", wrap180(got - h));
         }
     }
-
 }

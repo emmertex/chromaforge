@@ -8,7 +8,7 @@ pub(crate) mod register;
 mod sample;
 
 use crate::{Error, Result};
-use grid::{Grid, fit_long, reduce_rgb, height_like};
+use grid::{Grid, fit_long, height_like, reduce_rgb};
 use lcc_camdb::calibration::Editor;
 use pair::{Export, ExportCheck, Pair, RawFile};
 pub use pair::{baseline_problem, baseline_sliders, edited_groups, has_raw_extension};
@@ -276,7 +276,9 @@ fn probe_files<'a>(raws: impl Iterator<Item = &'a Path>) -> std::collections::BT
     let mut folders: std::collections::BTreeMap<&Path, Vec<String>> = std::collections::BTreeMap::new();
     raws.filter(|p| {
         let Some(dir) = p.parent() else { return false };
-        let stems = folders.entry(dir).or_insert_with(|| crate::probe::read_manifest(dir).map_or_else(|_| Vec::new(), |m| m.files.into_iter().map(|f| f.stem).collect()));
+        let stems = folders
+            .entry(dir)
+            .or_insert_with(|| crate::probe::read_manifest(dir).map_or_else(|_| Vec::new(), |m| m.files.into_iter().map(|f| f.stem).collect()));
         p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| stems.iter().any(|x| x.eq_ignore_ascii_case(s)))
     })
     .map(Path::to_path_buf)

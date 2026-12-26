@@ -30,9 +30,9 @@
 use crate::dataset::{DngMatrices, PhotoSamples};
 use crate::deltae;
 use crate::{Error, Result};
-use lcc_raw::dcp::same_lens;
 use lcc_camdb::calibration::{Calibration, CameraModel, CctBin, DeltaE, Editor, Evidence, LICENCE, Look, LookEvidence, MAX_LOOKS, VERSION};
 use lcc_color::{D50, D65, Mat3, SRGB, Xy};
+use lcc_raw::dcp::same_lens;
 use lcc_raw::profile::ToneCurve;
 
 pub(crate) mod linalg;
@@ -205,7 +205,9 @@ fn fit_white(photos: &[&PhotoSamples], prior: &[Mat3; 2]) -> ([Mat3; 2], u32) {
         return (*prior, 0);
     }
     let unused = |photos: usize| {
-        eprintln!("note: the white points of {photos} photo(s) gave no usable colour matrices: the starting ones (the file's or the camera database's) are kept");
+        eprintln!(
+            "note: the white points of {photos} photo(s) gave no usable colour matrices: the starting ones (the file's or the camera database's) are kept"
+        );
         (*prior, 0)
     };
     let Some(x) = linalg::solve(a, b) else { return unused(seen.len()) };

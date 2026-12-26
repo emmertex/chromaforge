@@ -99,7 +99,8 @@ mod tests {
         // what the collector checks: the preset itself is at the baseline
         assert!(crate::dataset::baseline_problem(&props).is_none());
         // and it resets every slider the check refuses, so a photo it was applied to passes
-        let mut edited: std::collections::BTreeMap<String, Vec<String>> = crate::dataset::baseline_sliders().map(|k| (format!("crs:{k}"), vec!["7".into()])).collect();
+        let mut edited: std::collections::BTreeMap<String, Vec<String>> =
+            crate::dataset::baseline_sliders().map(|k| (format!("crs:{k}"), vec!["7".into()])).collect();
         edited.insert("crs:PointColors".into(), vec!["0.5, 0.2, 0.1".into()]);
         for k in ["crs:HueAdjustmentMagenta", "crs:ColorGradeGlobalLum", "crs:RedHue", "crs:LensManualDistortionAmount", "crs:PointColors"] {
             assert!(edited.contains_key(k), "{k}");

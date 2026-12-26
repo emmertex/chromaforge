@@ -1,6 +1,6 @@
 //! Compare two renders of one photo: register, then report CIEDE2000 (overall, tone, hue, signed bias) and optional ΔE00 map.
 //! Sources: own design; CIEDE2000 (Sharma, Wu, Dalal 2005); registration in [`crate::dataset`].
-use crate::dataset::grid::{Grid, bilinear, fit_long, reduce_rgb, height_like};
+use crate::dataset::grid::{Grid, bilinear, fit_long, height_like, reduce_rgb};
 use crate::dataset::register;
 use crate::deltae::{de2000, quantile};
 use crate::{Error, Result};

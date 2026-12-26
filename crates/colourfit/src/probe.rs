@@ -296,7 +296,13 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest> {
         return Err(Error(format!("{}: probe version {} (this tool reads {VERSION}); write the probes again", p.display(), m.version)));
     }
     let ok = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
-    if m.width == 0 || m.height == 0 || m.patches.is_empty() || m.patches.len() > 10_000 || !m.patches.iter().all(|p| p.pos.iter().all(|v| ok(*v))) || !m.half.iter().all(|v| ok(*v)) {
+    if m.width == 0
+        || m.height == 0
+        || m.patches.is_empty()
+        || m.patches.len() > 10_000
+        || !m.patches.iter().all(|p| p.pos.iter().all(|v| ok(*v)))
+        || !m.half.iter().all(|v| ok(*v))
+    {
         return Err(Error(format!("{}: not a usable probe manifest", p.display())));
     }
     Ok(m)
@@ -727,7 +733,9 @@ mod tests {
         std::fs::write(d.join(MANIFEST), "{not json").unwrap();
         assert!(read_manifest(&d).is_err(), "garbage");
         let manifest = |width: u32, height: u32, half: f32| {
-            format!(r#"{{"version":1,"make":"a","model":"b","unique_camera_model":"c","width":{width},"height":{height},"half":[{half},0.1],"patches":[{{"camera":[0,0,0],"balanced":[0,0,0],"pos":[0.5,0.5]}}],"files":[]}}"#)
+            format!(
+                r#"{{"version":1,"make":"a","model":"b","unique_camera_model":"c","width":{width},"height":{height},"half":[{half},0.1],"patches":[{{"camera":[0,0,0],"balanced":[0,0,0],"pos":[0.5,0.5]}}],"files":[]}}"#
+            )
         };
         std::fs::write(d.join(MANIFEST), manifest(10, 10, 0.1)).unwrap();
         assert!(read_manifest(&d).is_ok());

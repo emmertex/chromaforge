@@ -50,14 +50,7 @@ fn cov(vals: &[f32]) -> f32 {
 
 /// Sample pairs from 2×2 cells. `cam`/`cam_max`: camera RGB & per-cell max; `xyz`/`xyz_max`: export at same pixel
 /// size & its per-cell largest channel; `t`: ours -> export.
-pub fn sample(
-    cam: &Grid<[f32; 3]>,
-    cam_max: &Grid<f32>,
-    xyz: &Grid<[f32; 3]>,
-    xyz_max: &Grid<f32>,
-    t: &Transform,
-    per_photo: usize,
-) -> Vec<Sample> {
+pub fn sample(cam: &Grid<[f32; 3]>, cam_max: &Grid<f32>, xyz: &Grid<[f32; 3]>, xyz_max: &Grid<f32>, t: &Transform, per_photo: usize) -> Vec<Sample> {
     let (pw, ph) = (cam.w / 2, cam.h / 2);
     let (bx, by) = ((pw as f32 * BORDER).ceil() as usize, (ph as f32 * BORDER).ceil() as usize);
     let ours = (cam.w, cam.h);

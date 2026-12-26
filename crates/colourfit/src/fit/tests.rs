@@ -395,7 +395,8 @@ fn fit_keeps_a_dngs_own_baseline_out_when_the_tone_is_the_raws() {
 fn fit_does_not_count_a_probe_as_a_converted_dng() {
     let (model, tone) = truth();
     let mut photos = synthetic(&model, &lut_for(&tone).unwrap());
-    let probes: Vec<PhotoSamples> = photos.iter().take(4).map(|p| PhotoSamples { probe: true, photo: p.photo + 100, ..converted(p, &model) }).collect();
+    let probes: Vec<PhotoSamples> =
+        photos.iter().take(4).map(|p| PhotoSamples { probe: true, photo: p.photo + 100, ..converted(p, &model) }).collect();
     photos.extend(probes);
     let cal = fit(&photos, &FitOptions { rounds: 1, ..Default::default() }).unwrap();
     assert_eq!(cal.camera.dng_baseline_exposure, Some(0.0));
@@ -409,7 +410,8 @@ fn fit_for_a_lens_takes_that_lens_only() {
     for p in &mut photos {
         p.lens = Some("Wide 24mm".into());
     }
-    let others: Vec<PhotoSamples> = photos.iter().take(6).map(|p| PhotoSamples { lens: Some("Tele 85mm".into()), photo: p.photo + 100, ..p.clone() }).collect();
+    let others: Vec<PhotoSamples> =
+        photos.iter().take(6).map(|p| PhotoSamples { lens: Some("Tele 85mm".into()), photo: p.photo + 100, ..p.clone() }).collect();
     let n = photos.iter().filter(|p| !p.held_out).count();
     photos.extend(others);
     photos.push(PhotoSamples { lens: None, photo: 200, ..photos[0].clone() });

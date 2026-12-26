@@ -598,7 +598,11 @@ fn errors_through(color: &lcc_raw::ColorData, d: &Sampled, b: &Balanced, neutral
 /// The colour the app renders a camera's raw with now, short of an imported profile and the fits to its JPEG, for
 /// the report's "before": the calibration, else the file's own matrices, else the camera database, else the neutral
 /// fallback. With where it came from.
-fn before_color(calibrated: Option<&lcc_raw::ColorData>, file: &lcc_raw::ColorData, database: Option<&lcc_camdb::Entry>) -> (lcc_raw::ColorData, String) {
+fn before_color(
+    calibrated: Option<&lcc_raw::ColorData>,
+    file: &lcc_raw::ColorData,
+    database: Option<&lcc_camdb::Entry>,
+) -> (lcc_raw::ColorData, String) {
     if let Some(c) = calibrated {
         return (c.clone(), "the bundled calibration".into());
     }

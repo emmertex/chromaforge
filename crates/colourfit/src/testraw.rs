@@ -16,7 +16,8 @@ pub fn dng(square: [f64; 4], list3: Vec<Opcode>) -> Vec<u8> {
 }
 
 /// The centres of the corner patches of [`chart`] (dark skin, bluish green, black, white), as fractions.
-pub const CHART_CORNERS: [[f64; 2]; 4] = [[72.0 / 640.0, 72.0 / 448.0], [552.0 / 640.0, 72.0 / 448.0], [552.0 / 640.0, 360.0 / 448.0], [72.0 / 640.0, 360.0 / 448.0]];
+pub const CHART_CORNERS: [[f64; 2]; 4] =
+    [[72.0 / 640.0, 72.0 / 448.0], [552.0 / 640.0, 72.0 / 448.0], [552.0 / 640.0, 360.0 / 448.0], [72.0 / 640.0, 360.0 / 448.0]];
 
 /// A 640 × 448 DNG of a 6 × 4 chart whose patches read `camera` (black-subtracted, 1 = white level).
 pub fn chart(camera: &[[f64; 3]; 24], list3: Vec<Opcode>) -> Vec<u8> {

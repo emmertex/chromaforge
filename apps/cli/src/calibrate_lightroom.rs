@@ -389,7 +389,9 @@ fn fit_cmd(args: &[String]) -> Result<(), String> {
     print_contents(&cal);
     println!();
     println!("Send this file: {}", json_path.display());
-    println!("  It holds only the numbers listed above: no images, file names, dates, serial numbers or locations (a lens model only with --lens, or from a --base file made with it).");
+    println!(
+        "  It holds only the numbers listed above: no images, file names, dates, serial numbers or locations (a lens model only with --lens, or from a --base file made with it)."
+    );
     if lcc_brand::CALIBRATION_DISCORD.is_empty() {
         println!("  Open an issue on {} and attach it (licence {}).", lcc_brand::REPOSITORY, calibration::LICENCE);
     } else {
@@ -496,8 +498,8 @@ fn add(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let file = file.ok_or("add needs the contributed calibration FILE")?;
-    let text = lcc_readcap::read_text(Path::new(&file), calibration::MAX_FILE as u64, lcc_readcap::Follow::Links)
-        .map_err(|e| format!("{file}: {e}"))?;
+    let text =
+        lcc_readcap::read_text(Path::new(&file), calibration::MAX_FILE as u64, lcc_readcap::Follow::Links).map_err(|e| format!("{file}: {e}"))?;
     let mut cal = Calibration::parse(&text).map_err(|e| format!("{file}: {e}"))?;
     if contributor.is_some() || lens.is_some() {
         if let Some(c) = contributor {
