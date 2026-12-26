@@ -31,7 +31,7 @@ Malformed inputs, bad args, corrupt catalog/settings, full disk → actionable e
 - **Activity stack** ([`docs/background-tasks.md`](docs/background-tasks.md)): off-UI-thread work > a moment holds `TaskGuard` from `session.activity.start(kind, label, cancel)`. No own progress UI.
 - **Resolution independence:** normalized image coordinates, relative radii; previews == exports.
 - **Time via `chrono`** (no hand-rolled calendar math). Past chrono's range: shift by whole 400-year Gregorian cycles (146,097 days), compute, add cycles back.
-- **Localized UI text:** `tr`/`tr_format!`; fork messages in `crates/ui-egui/locales/fork/`, complete in every language ([`docs/localization.md`](docs/localization.md)).
+- **Localized UI text:** `tr`/`tr_format!`; messages in `crates/ui-egui/locales/`, complete in every language ([`docs/localization.md`](docs/localization.md)).
 - **Release notes:** one file per change in `docs/whats-new/` (+ `docs/changelog/unreleased/` if notable); never touch frozen `docs/whats-new.md` or released changelogs (`cargo xtask notes --check`).
 - **Manual moves with product:** user-visible changes update `docs/manual-site/src/content/docs/` in the same commit ([`docs/manual-site/AUTHORING.md`](docs/manual-site/AUTHORING.md)); fix false sentences, retake/`<NeedsImage>` shots, mention `"Manual: <pages>"` in commit/PR. Releases: [`docs/release-process.md`](docs/release-process.md).
 

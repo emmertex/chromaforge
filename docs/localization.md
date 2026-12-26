@@ -58,11 +58,11 @@ Per-language notes: [`localization-zh-hans.md`](localization-zh-hans.md), [`loca
 | `{cli}` | `cli_binary` | command-line hints |
 | `{env}` | `env_prefix` | environment-variable hints |
 
-## Fork catalogs (`locales/fork/`)
+## Catalog files
 
-- Upstream `locales/<code>.json` and `locales/<code>-formats.json` stay untouched. Chromaforge additions/overrides go in `locales/fork/<code>.json` and `locales/fork/<code>-formats.json` (merged at build).
+- There is one set: `locales/<code>.json` (plain messages) and `locales/<code>-formats.json` (format strings) under `crates/ui-egui/`. A new message goes there, in every language.
 - **Formatting invariant:** Sorted by Unicode code-point order (`BTreeMap` / Python `sorted`), 2-space indent, raw UTF-8 (no `\u` escapes beyond JSON control chars), trailing `\n` (Python: `json.dumps(catalog, indent=2, ensure_ascii=False, sort_keys=True) + "\n"`).
-- **Workflow:** Add keys anywhere → `cargo xtask i18n --sort` (aborts with file/key/line/col on invalid JSON or duplicate keys) → commit. Enforced by `cargo xtask i18n --check` (part of `cargo xtask ci --fast`).
+- **Workflow:** Add keys anywhere → `cargo xtask i18n --sort` (aborts with file/key/line/col on invalid JSON or duplicate keys) → commit. Enforced by `cargo xtask i18n --check` (part of `cargo xtask ci --fast`), which also fails on a folder inside `locales/`.
 
 ## Testing and previewing
 
@@ -76,13 +76,12 @@ cargo test -p lcc-ui-egui --lib -- --exact i18n::tests::translation_gaps_report 
 |---|---|
 | Missing/empty catalog keys, table labels (commands/controls/rules), `tr_format!`, or scanned literals (excl. What's New) | `i18n::tests::no_language_has_translation_gaps` |
 | Untranslated literal in `tr`, `tr_format!`, `crate::button::Button`, `.tip(`, `section_header`/`hint`/`row`, or `trf!` | `tests_i18n_coverage::ui_text_is_in_every_catalog` |
-| Fork message (`locales/fork/`) missing from any language | `tests_i18n_coverage::every_catalog_carries_every_message` |
 | Toured screens painting English where translation exists (missed `tr` on runtime/table strings) | `tests_i18n_sweep` |
 | `tr_format!` written with escapes or `r"…"` | `tests_i18n_coverage::format_messages_are_spelled_as_their_macro_arms` |
 | Catalog contextual key absent from `CONTEXTUAL` | `tests_i18n_coverage::contextual_entries_name_a_lookup_in_the_code` |
 | `CONTEXTUAL` entry unused in source (excl. smart-album values) or source `"ctx\|en"` unlisted | `tests_i18n_coverage::every_contextual_lookup_is_asked_for_in_the_code` |
-| Invalid JSON, duplicate key, or mismatched placeholders | `i18n::tests::catalogs_load`, `…::fork_catalogs_are_valid_json`, `…::catalogs_agree_on_placeholders` |
-| Unsorted/malformatted fork catalog | `cargo xtask i18n --check` |
+| Invalid JSON, duplicate key, or mismatched placeholders | `i18n::tests::catalogs_load`, `…::catalogs_agree_on_placeholders` |
+| Unsorted or malformatted catalog, or a second catalog folder | `cargo xtask i18n --check` |
 
 - `crates/ui-egui/src/i18n_scan.rs` inspects direct string literals; runtime/table strings are caught by `tests_i18n_sweep`. `translation_gaps_report` always passes and prints untranslated What's New lines (only allowed gap).
 - Preview headless or via control channel (`--control 7980`):

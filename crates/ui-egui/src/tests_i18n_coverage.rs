@@ -6,12 +6,7 @@ fn catalog(code: &str, formats: bool) -> BTreeMap<String, String> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
     let name = if formats { format!("{code}-formats.json") } else { format!("{code}.json") };
     let text = std::fs::read_to_string(dir.join(&name)).unwrap_or_else(|e| panic!("{name}: {e}"));
-    let mut messages: BTreeMap<String, String> = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
-
-    if let Ok(text) = std::fs::read_to_string(dir.join("fork").join(&name)) {
-        messages.extend(serde_json::from_str::<BTreeMap<String, String>>(&text).unwrap_or_else(|e| panic!("fork/{name}: {e}")));
-    }
-    messages
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
 fn translated() -> impl Iterator<Item = Locale> {
@@ -180,16 +175,14 @@ fn ui_text_has_no_em_dashes() {
     let has = |s: &str| s.contains(DASH) || s.contains("\\u{2014}");
     let mut found = Vec::new();
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
-    for sub in [dir.clone(), dir.join("fork")] {
-        for entry in std::fs::read_dir(&sub).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().is_some_and(|e| e == "json") {
-                let text = std::fs::read_to_string(&path).unwrap();
-                let messages: BTreeMap<String, String> = serde_json::from_str(&text).unwrap();
-                for (k, v) in &messages {
-                    if has(k) || has(v) {
-                        found.push(format!("{}: {k:?} = {v:?}", path.display()));
-                    }
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "json") {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let messages: BTreeMap<String, String> = serde_json::from_str(&text).unwrap();
+            for (k, v) in &messages {
+                if has(k) || has(v) {
+                    found.push(format!("{}: {k:?} = {v:?}", path.display()));
                 }
             }
         }

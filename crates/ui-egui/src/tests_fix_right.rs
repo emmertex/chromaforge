@@ -168,14 +168,13 @@ fn the_sync_bars_key_says_and_does_one_thing_per_state_in_both_layouts() {
     assert_eq!(sent[0], sent[1], "Classic and the new look send the same commands");
 }
 
-/// The catalog (the English words as keys) of one language, the fork's messages over the base ones.
+/// The catalog (the English words as keys) of one language, plain and format messages.
 fn catalog(code: &str) -> std::collections::BTreeMap<String, String> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
     let read = |path: std::path::PathBuf| -> std::collections::BTreeMap<String, String> {
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))).unwrap_or_default()
     };
     let mut messages = read(dir.join(format!("{code}.json")));
-    messages.extend(read(dir.join("fork").join(format!("{code}.json"))));
     messages.extend(read(dir.join(format!("{code}-formats.json"))));
     messages
 }

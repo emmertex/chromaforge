@@ -1,4 +1,5 @@
-//! `cargo xtask i18n --check|--sort`: keep fork catalogs (`crates/ui-egui/locales/fork/*.json`) sorted by code point in 2-space UTF-8 JSON.
+//! `cargo xtask i18n --check|--sort`: keep the catalogs (`crates/ui-egui/locales/*.json`) sorted by code point in 2-space UTF-8 JSON.
+//! There is one set of them: a folder inside `locales/` fails the check.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -6,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 
-const FORK_DIR: &str = "crates/ui-egui/locales/fork";
+const DIR: &str = "crates/ui-egui/locales";
 
 const USAGE: &str = "usage: cargo xtask i18n --check | --sort";
 
@@ -74,11 +75,14 @@ fn first_out_of_order(entries: &[(String, String)]) -> Option<(&str, &str)> {
 }
 
 fn catalogs(root: &Path) -> Result<Vec<PathBuf>, String> {
-    let dir = root.join(FORK_DIR);
+    let dir = root.join(DIR);
     let mut paths = Vec::new();
-    for entry in std::fs::read_dir(&dir).map_err(|e| format!("{FORK_DIR}: {e}"))? {
-        let path = entry.map_err(|e| format!("{FORK_DIR}: {e}"))?.path();
-        if path.is_file() && path.extension().is_some_and(|ext| ext == "json") {
+    for entry in std::fs::read_dir(&dir).map_err(|e| format!("{DIR}: {e}"))? {
+        let path = entry.map_err(|e| format!("{DIR}: {e}"))?.path();
+        if path.is_dir() {
+            return Err(format!("i18n: {} is a second catalog folder; put its messages in {DIR}/<code>.json", shown(&path)));
+        }
+        if path.extension().is_some_and(|ext| ext == "json") {
             paths.push(path);
         }
     }
@@ -88,7 +92,7 @@ fn catalogs(root: &Path) -> Result<Vec<PathBuf>, String> {
 
 fn shown(path: &Path) -> String {
     let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
-    format!("{FORK_DIR}/{name}")
+    format!("{DIR}/{name}")
 }
 
 fn read(path: &Path) -> Result<(String, Entries), String> {
@@ -121,11 +125,11 @@ pub fn check(root: &Path) -> Result<(), String> {
     }
     if !problems.is_empty() {
         return Err(format!(
-            "i18n: fork catalogs to fix (keys in Unicode code-point order; add a key anywhere, then run `cargo xtask i18n \
+            "i18n: catalogs to fix (keys in Unicode code-point order; add a key anywhere, then run `cargo xtask i18n \
              --sort`; docs/localization.md):{problems}"
         ));
     }
-    println!("i18n: {} fork catalogs sorted", paths.len());
+    println!("i18n: {} catalogs sorted", paths.len());
     Ok(())
 }
 
@@ -146,7 +150,7 @@ pub fn sort(root: &Path) -> Result<(), String> {
         }
     }
     if !problems.is_empty() {
-        return Err(format!("i18n: fork catalogs to fix first; nothing changed:{problems}"));
+        return Err(format!("i18n: catalogs to fix first; nothing changed:{problems}"));
     }
     for (path, text) in &sorted {
         // Atomic write via temp + rename.
@@ -157,7 +161,7 @@ pub fn sort(root: &Path) -> Result<(), String> {
         })?;
         println!("i18n: sorted {}", shown(path));
     }
-    println!("i18n: {} of {} fork catalogs rewritten, all sorted", sorted.len(), paths.len());
+    println!("i18n: {} of {} catalogs rewritten, all sorted", sorted.len(), paths.len());
     Ok(())
 }
 
@@ -172,25 +176,18 @@ mod tests {
     struct Root(PathBuf);
 
     impl Root {
-        fn new(test: &str, fork: &[(&str, &str)], main: &[(&str, &str)]) -> Root {
+        fn new(test: &str, files: &[(&str, &str)]) -> Root {
             let root = std::env::temp_dir().join(format!("xtask-i18n-{}-{test}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(root.join(FORK_DIR)).unwrap();
-            for (name, text) in fork {
-                std::fs::write(root.join(FORK_DIR).join(name), text).unwrap();
-            }
-            for (name, text) in main {
-                std::fs::write(root.join("crates/ui-egui/locales").join(name), text).unwrap();
+            std::fs::create_dir_all(root.join(DIR)).unwrap();
+            for (name, text) in files {
+                std::fs::write(root.join(DIR).join(name), text).unwrap();
             }
             Root(root)
         }
 
-        fn fork(&self, name: &str) -> String {
-            std::fs::read_to_string(self.0.join(FORK_DIR).join(name)).unwrap()
-        }
-
-        fn main(&self, name: &str) -> String {
-            std::fs::read_to_string(self.0.join("crates/ui-egui/locales").join(name)).unwrap()
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.0.join(DIR).join(name)).unwrap()
         }
     }
 
@@ -206,9 +203,9 @@ mod tests {
     #[test]
     fn keys_sort_in_code_point_order() {
         let shuffled = "{\"é\": \"\", \"b\": \"\", \"Z\": \"\", \"中\": \"\", \"a|x\": \"\", \"a\": \"\", \"{app}\": \"\"}";
-        let root = Root::new("code-points", &[("ja.json", shuffled)], &[]);
+        let root = Root::new("code-points", &[("ja.json", shuffled)]);
         sort(&root.0).unwrap();
-        let keys: Vec<String> = parse(&root.fork("ja.json")).unwrap().into_iter().map(|(k, _)| k).collect();
+        let keys: Vec<String> = parse(&root.read("ja.json")).unwrap().into_iter().map(|(k, _)| k).collect();
         assert_eq!(keys, ["Z", "a", "a|x", "b", "{app}", "é", "中"]);
     }
 
@@ -240,62 +237,62 @@ mod tests {
     #[test]
     fn check_reports_order_format_and_repeated_keys() {
         {
-            let root = Root::new("check-order", &[("de.json", SORTED), ("fr.json", UNSORTED)], &[]);
+            let root = Root::new("check-order", &[("de.json", SORTED), ("fr.json", UNSORTED)]);
             let err = check(&root.0).unwrap_err();
-            assert!(err.contains("locales/fork/fr.json: \"a\" is out of order"), "the error should name the file and key: {err}");
+            assert!(err.contains("locales/fr.json: \"a\" is out of order"), "the error should name the file and key: {err}");
             assert!(!err.contains("de.json"), "a sorted catalog should not be reported: {err}");
         }
         {
-            let root = Root::new("check-format", &[("de.json", SORTED), ("de-formats.json", "{}\n")], &[]);
+            let root = Root::new("check-format", &[("de.json", SORTED), ("de-formats.json", "{}\n")]);
             assert_eq!(check(&root.0), Ok(()));
-            let crlf = Root::new("check-crlf", &[("de.json", &SORTED.replace('\n', "\r\n"))], &[]);
+            let crlf = Root::new("check-crlf", &[("de.json", &SORTED.replace('\n', "\r\n"))]);
             assert_eq!(check(&crlf.0), Ok(()), "a Windows checkout's line endings should pass");
             for (test, text) in
                 [("indent", "{\n    \"a\": \"1\"\n}\n"), ("newline", "{\n  \"a\": \"1\"\n}"), ("escape", "{\n  \"a\": \"\\u00fc\"\n}\n")]
             {
-                let root = Root::new(test, &[("de.json", text)], &[]);
+                let root = Root::new(test, &[("de.json", text)]);
                 let err = check(&root.0).unwrap_err();
                 assert!(err.contains("de.json: in order, but not in the catalog format"), "{test}: {err}");
             }
         }
         {
             let dup = "{\n  \"b\": \"2\",\n  \"b\": \"3\"\n}\n";
-            let root = Root::new("dup", &[("de.json", dup), ("fr.json", UNSORTED)], &[]);
+            let root = Root::new("dup", &[("de.json", dup), ("fr.json", UNSORTED)]);
             let err = check(&root.0).unwrap_err();
-            assert!(err.contains("locales/fork/de.json: the key \"b\" appears twice"), "{err}");
+            assert!(err.contains("locales/de.json: the key \"b\" appears twice"), "{err}");
             let err = sort(&root.0).unwrap_err();
-            assert!(err.contains("locales/fork/de.json: the key \"b\" appears twice"), "{err}");
-            assert_eq!(root.fork("de.json"), dup, "a broken catalog should be left as it is");
-            assert_eq!(root.fork("fr.json"), UNSORTED, "no catalog should be written while one is broken");
+            assert!(err.contains("locales/de.json: the key \"b\" appears twice"), "{err}");
+            assert_eq!(root.read("de.json"), dup, "a broken catalog should be left as it is");
+            assert_eq!(root.read("fr.json"), UNSORTED, "no catalog should be written while one is broken");
         }
     }
 
     #[test]
     fn sort_keeps_every_entry_and_a_second_run_changes_nothing() {
         let messy = "{\"zebra\":\"Zebra\",\"Apple\":\"Apfel\",\n\"émigré\":\"x\", \"apple\": \"\"}";
-        let root = Root::new("sort", &[("de.json", messy), ("de-formats.json", UNSORTED), ("ja.json", SORTED)], &[]);
+        let root = Root::new("sort", &[("de.json", messy), ("de-formats.json", UNSORTED), ("ja.json", SORTED)]);
         sort(&root.0).unwrap();
         let mut before = parse(messy).unwrap();
         before.sort();
-        assert_eq!(parse(&root.fork("de.json")).unwrap(), before, "sorting should keep every key and value");
-        assert_eq!(root.fork("de.json"), "{\n  \"Apple\": \"Apfel\",\n  \"apple\": \"\",\n  \"zebra\": \"Zebra\",\n  \"émigré\": \"x\"\n}\n");
-        assert_eq!(root.fork("de-formats.json"), SORTED);
+        assert_eq!(parse(&root.read("de.json")).unwrap(), before, "sorting should keep every key and value");
+        assert_eq!(root.read("de.json"), "{\n  \"Apple\": \"Apfel\",\n  \"apple\": \"\",\n  \"zebra\": \"Zebra\",\n  \"émigré\": \"x\"\n}\n");
+        assert_eq!(root.read("de-formats.json"), SORTED);
         assert_eq!(check(&root.0), Ok(()));
-        let once: Vec<String> = ["de.json", "de-formats.json", "ja.json"].iter().map(|n| root.fork(n)).collect();
+        let once: Vec<String> = ["de.json", "de-formats.json", "ja.json"].iter().map(|n| root.read(n)).collect();
         sort(&root.0).unwrap();
-        let twice: Vec<String> = ["de.json", "de-formats.json", "ja.json"].iter().map(|n| root.fork(n)).collect();
+        let twice: Vec<String> = ["de.json", "de-formats.json", "ja.json"].iter().map(|n| root.read(n)).collect();
         assert_eq!(once, twice, "a second sort should change nothing");
     }
 
     #[test]
-    fn upstream_catalogs_are_neither_checked_nor_sorted() {
-        let root = Root::new("main", &[("de.json", UNSORTED)], &[("de.json", UNSORTED), ("de-formats.json", "{\"b\":\"\",\"a\":\"\"}")]);
-        let err = check(&root.0).unwrap_err();
-        assert!(!err.contains("locales/de"), "upstream's catalogs should not be checked: {err}");
-        sort(&root.0).unwrap();
-        assert_eq!(root.fork("de.json"), SORTED);
-        assert_eq!(root.main("de.json"), UNSORTED, "upstream's catalog should be left as it is");
-        assert_eq!(root.main("de-formats.json"), "{\"b\":\"\",\"a\":\"\"}");
-        assert_eq!(check(&root.0), Ok(()), "upstream's unsorted catalogs should not fail the check");
+    fn a_second_catalog_folder_fails_the_check_and_the_sort() {
+        let root = Root::new("second", &[("de.json", UNSORTED)]);
+        std::fs::create_dir(root.0.join(DIR).join("extra")).unwrap();
+        std::fs::write(root.0.join(DIR).join("extra/de.json"), SORTED).unwrap();
+        for run in [check, sort] {
+            let err = run(&root.0).unwrap_err();
+            assert!(err.contains("locales/extra is a second catalog folder"), "the error should name the folder: {err}");
+        }
+        assert_eq!(root.read("de.json"), UNSORTED, "nothing should be rewritten while there are two sets");
     }
 }

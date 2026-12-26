@@ -8,7 +8,7 @@ use std::sync::{Mutex, PoisonError};
 
 use lcc_engine::activity::{Activity, Cancel, TaskGuard};
 
-/// The row's label (translated by the stack; in every `locales/fork/<code>.json`).
+/// The row's label (translated by the stack; in every `locales/<code>.json`).
 pub const LABEL: &str = "Copying picked files";
 
 /// The copies in flight, by the activity's task number.

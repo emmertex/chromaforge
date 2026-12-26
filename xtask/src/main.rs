@@ -73,7 +73,7 @@ commands:
                   historical (provenance only); --release gathers the changelog entries into
                   docs/changelog/<version>.md and deletes them
   i18n --check | --sort
-                  the fork's message catalogs (crates/ui-egui/locales/fork/*.json): --check (in ci) fails when
+                  the message catalogs (crates/ui-egui/locales/*.json): --check (in ci) fails when
                   one is out of key order, not in the catalog format, or not a JSON object of strings each key
                   once; --sort rewrites them in order (docs/localization.md)
   onnxruntime fetch --dest DIR [--platform P]
