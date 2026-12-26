@@ -135,6 +135,43 @@ fn files_read_ahead_are_used_by_the_next_batches_each_read_once() {
     assert_eq!((n, read.len()), (9, 9), "each original read once: {read:?}");
 }
 
+/// The background task compares each sidecar with the catalog's values as the command does (the sidecar is read with
+/// the original, off the UI thread), and it writes no sidecar, with automatic writing on: what reading fills in (the
+/// camera here) is not an edit.
+#[test]
+fn the_background_task_compares_sidecars_and_writes_none() {
+    let dir = Dir(std::env::temp_dir().join(format!("lc-ui-read-originals-sidecars-{}", std::process::id())));
+    let (mut app, ids) = app_with_unread_photos(&dir.0, 3);
+    let ctx = egui::Context::default();
+    let rating_in = |rating: u8| {
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="{rating}"/></rdf:RDF></x:xmpmeta>"#
+        )
+    };
+    let rating = app.session.catalog.photo(ids[0]).unwrap().rating;
+    let files = dir.0.join("files");
+    std::fs::write(files.join("photo-0.xmp"), rating_in(rating)).unwrap();
+    std::fs::write(files.join("photo-1.xmp"), rating_in(rating + 1)).unwrap();
+    let before = (std::fs::read(files.join("photo-0.xmp")).unwrap(), std::fs::read(files.join("photo-1.xmp")).unwrap());
+    let real = app.session.media.file_probe.clone().expect("file access");
+    app.session.media.file_probe = Some(std::sync::Arc::new(move |path: &str| {
+        let mut info = real(path)?;
+        info.meta.camera = "Fixture Camera".into();
+        Ok(info)
+    }));
+    app.session.xmp.auto_write = true;
+    crate::read_originals::tick(&mut app);
+    assert!(crate::tasks::wait(&mut app, &ctx, Duration::from_secs(10)));
+    app.session.flush_sidecar_writes();
+    assert_eq!(app.session.catalog.photo(ids[0]).unwrap().meta.camera, "Fixture Camera", "the read filled in the camera");
+    assert_eq!(app.session.xmp_status(ids[0]), lcc_catalog::XmpStatus::InSync);
+    assert_eq!(app.session.xmp_status(ids[1]), lcc_catalog::XmpStatus::Conflict);
+    assert_eq!(app.session.xmp_status(ids[2]), lcc_catalog::XmpStatus::Unknown, "the offline original is not read, nor compared");
+    let after = (std::fs::read(files.join("photo-0.xmp")).unwrap(), std::fs::read(files.join("photo-1.xmp")).unwrap());
+    assert!(after == before, "no sidecar was written");
+    assert!(!files.join("photo-2.xmp").exists());
+}
+
 /// Add to My Photos brings a browsed photo in without reading it (issue #2522: a browse may leave it
 /// without hashes): the reply's `originalsToRead` wakes the reader, which reads it now, not at the
 /// next launch.

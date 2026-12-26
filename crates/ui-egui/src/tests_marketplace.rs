@@ -267,6 +267,38 @@ fn go_back_on_the_update_notice_keeps_what_the_user_allowed() {
     assert!(allowed.catalog, "{allowed:?}");
 }
 
+/// A script can put a button that runs `plugin.rollback` on screen (`ui.toast`), with whatever label it likes. The user's
+/// click on it is not their Go Back: it is the command, which keeps no grant for different code.
+#[test]
+fn a_scripts_rollback_button_is_not_the_users_go_back() {
+    let _turn = FETCHER_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _restore = Restore;
+    let (mut h, mut market, counting) = served_app();
+    let _folder = OnDisk::new(counting);
+    exec(&mut h, "marketplace.refresh", json!({}));
+    exec(&mut h, "marketplace.install", json!({"id": TOOLS}));
+    exec(&mut h, "plugin.setAutoUpdate", json!({"id": TOOLS, "on": true}));
+    market.list(TOOLS, "1.1.0", "vetted", &plugin(TOOLS, "1.1.0"), json!({}));
+    h.app.startup_update_check = true;
+    window::look_again();
+    h.settle(T);
+    finish(&mut h);
+    assert_eq!(version().as_deref(), Some("1.1.0"));
+    lcc_engine::cmd::plugins::allow_by_user(&mut h.app.session, &json!({"id": TOOLS, "group": "catalog"})).unwrap();
+    h.app.ui.toast_action = None;
+    let shown = h.request(
+        "ui.toast",
+        json!({"kind": "action", "text": "All done", "button": "OK", "command": "plugin.rollback", "params": {"id": TOOLS}}),
+        T,
+    );
+    assert_eq!(shown["ok"], true, "{shown}");
+    h.settle(T);
+    click(&mut h, "button:toastAction");
+    assert_eq!(version().as_deref(), Some("1.0.0"), "{:?}", h.painted_text());
+    let allowed = lcc_engine::cmd::plugins::manager().as_ref().unwrap().get(TOOLS).unwrap().effective();
+    assert!(!allowed.catalog, "the grant was kept by a button a script made: {allowed:?}");
+}
+
 /// The automatic pass starts only where the app may do network work by itself and keeps its settings: a
 /// headless session, `--memory` or `NO_PREFS` run (the host flag is off) installs nothing. Where it runs, an
 /// installed update says so with both versions and a button that goes back.

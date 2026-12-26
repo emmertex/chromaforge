@@ -133,7 +133,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, error: &mut Option<String>) {
         let d = &m.download;
         if let (true, Some(why)) = (m.installed, &m.problem) {
             let text = crate::i18n::tr_format!(
-                "Installed, but it couldn't be loaded ({why}). To fix it, delete {folder} and download it again.",
+                "Installed, but it couldn't be loaded ({why}). If its files are damaged, delete {folder} and download it again.",
                 why = why,
                 folder = m.dir.as_deref().unwrap_or_default()
             );

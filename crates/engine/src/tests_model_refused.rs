@@ -48,7 +48,7 @@ fn each_refusal_says_what_stops_working_and_names_the_folder() {
         (RefusedModel::Search, "AI search"),
     ] {
         let text = Notice::ModelRefused { model, why: "the reason".into(), folder: "/the/folder".into() }.english();
-        for part in [lost, "the reason", "/the/folder", "To fix it", "AI Models"] {
+        for part in [lost, "the reason", "/the/folder", "If its files are damaged", "AI Models"] {
             assert!(text.contains(part), "{model:?}: {part:?} is missing from {text}");
         }
     }

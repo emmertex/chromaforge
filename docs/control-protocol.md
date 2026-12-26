@@ -70,7 +70,7 @@ catalog metadata before confirming: stated fields can overwrite catalog values.
 | `ui.pointer` | `{events: [{kind: down\|drag\|up, x, y}], alt?, shift?, cmd?}` | Normalized image-coord gesture (Detail) |
 | `ui.key` / `ui.text` | `{key, action?: press\|down\|repeat\|up, cmd?, shift?, alt?, ctrl?}` / `{text}` | Keyboard / text (`Space` ignores `repeat`) |
 | `ui.scroll` / `ui.zoom` | `{dx, dy, cmd?, ctrl?, shift?, alt?}` / `{factor}` | Scroll pan/zoom; pinch zoom at pointer |
-| `ui.toast` | `{text, kind?: message\|error\|action\|sticky, key?, clear?, seconds?, button?, command?, params?}` | Toast control (text ≤500 chars, button ≤40, `seconds` 0.1–600) |
+| `ui.toast` | `{text, kind?: message\|error\|action\|sticky, key?, clear?, seconds?, button?, command?, params?}` | Toast control (text ≤500 chars, button ≤40, `seconds` 0.1–600). An `action` button runs its `command` as that command: a `plugin.rollback` one is not the user's own **Go Back**, so it keeps no grant for different code ([plugins](plugins.md)) |
 | `messages.settings` / `notifications.testFire` | `{size?, opacity?, displayMs?, position?, background?}` / `{kind}` | Message styling (`size` 0.5–2, `opacity` 0.1–1, `displayMs` 500–10000); test notification |
 | `ui.clipboard` | `{action: cut\|copy\|paste, text?}` | Focused `TextField` clipboard |
 | `ui.set` / `ui.resize` / `ui.zoomFactor` | partial state / `{width?, height?}` / `{factor}` | Defaults 1600×1000; UI scale 0.5–3. (The *command* `ui.setValue {id, value}`, run with `engine.execute`, is another thing: it moves one interface value such as `ui.brushSize`; see `command_list`) |

@@ -1595,6 +1595,9 @@ pub struct ToastAction {
     pub command: String,
     pub params: serde_json::Value,
     pub until: f64,
+    /// The app itself put up this Go Back after updating a plug-in, so a click on it is the user's own Go Back and keeps
+    /// what they allowed. Never set for a button a script describes (`ui.toast`): that runs its command and no more.
+    pub users_go_back: bool,
 }
 
 /// The crop-mask strengths (percent) the Crop panel and `view.cropMaskOpacity` offer; 0 is Off.

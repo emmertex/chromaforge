@@ -1,0 +1,2 @@
+### Automatic XMP writing waits until the original is read
+- After a Lightroom catalog import that reads the originals later, **Automatically Write Changes into XMP** passes over a photo whose original is not read yet, so an early edit can no longer overwrite its sidecar unchecked. Once the original is read, the sidecar is compared with the catalog and the next edit writes it; an edit made meanwhile to a photo whose sidecar says something else shows as a metadata conflict. **Save Metadata to File** writes at any time.
