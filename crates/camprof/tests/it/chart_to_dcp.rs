@@ -152,6 +152,52 @@ fn the_same_light_twice_is_refused() {
 }
 
 #[test]
+fn which_photo_each_calibration_came_from_is_told() {
+    use lcc_camprof::{Located, Shot, build_dual};
+    let (day, dc) = frame_under("D65");
+    let (tung, tc) = frame_under("A");
+    let opts = BuildOptions { camera_model: "X".into(), ..Default::default() };
+    let day = Shot { frame: &day, located: Located { corners: dc, turns: 0, score: None, chart: lcc_camprof::chart() }, illuminant: "D65" };
+    let tung = Shot { frame: &tung, located: Located { corners: tc, turns: 0, score: None, chart: lcc_camprof::chart() }, illuminant: "StdA" };
+    // the lower colour temperature is the first calibration, whichever way they were given
+    assert_eq!(build_dual(&day, &tung, &opts).unwrap().source, [1, 0]);
+    assert_eq!(build_dual(&tung, &day, &opts).unwrap().source, [0, 1]);
+}
+
+#[test]
+fn lights_less_than_25_mired_apart_are_refused_and_others_accepted() {
+    use lcc_camprof::{Located, Shot, build_dual};
+    let (tung, tc) = frame_under("A");
+    let (day, dc) = frame_under("D65");
+    let opts = BuildOptions { camera_model: "X".into(), ..Default::default() };
+    let shot = |f, c, l| Shot { frame: f, located: Located { corners: c, turns: 0, score: None, chart: lcc_camprof::chart() }, illuminant: l };
+    // the camera sees two lights, but D65 and D75 are 21 mired apart as named
+    let e = build_dual(&shot(&tung, tc, "D65"), &shot(&day, dc, "D75"), &opts).unwrap_err();
+    assert!(e.to_string().contains("mired apart"), "{e}");
+    // D55 and D65 are 28 apart
+    build_dual(&shot(&tung, tc, "D55"), &shot(&day, dc, "D65"), &opts).expect("far enough apart");
+}
+
+#[test]
+fn a_light_has_one_name_and_one_temperature() {
+    let (frame, truth) = frame(0);
+    let located = lcc_camprof::Located { corners: truth, turns: 0, score: None, chart: lcc_camprof::chart() };
+    for (given, is) in [("a", "A"), ("StdA", "A"), (" d55 ", "D55"), ("D-65", "D65")] {
+        let opts = BuildOptions { camera_model: "X".into(), illuminant: given.into(), ..Default::default() };
+        assert_eq!(build(&frame, &located, &opts).unwrap().illuminant, is, "{given}");
+        assert_eq!(lcc_camprof::illuminant_cct(given), lcc_camprof::illuminant_cct(is), "{given}");
+    }
+    for name in lcc_camprof::ILLUMINANTS {
+        // the fit orders the lights by these; the renderer weighs them by the DCP's codes
+        let code = u16::from(lcc_camprof::illuminants::ExifLightSource::from_name(name).unwrap().tag());
+        assert_eq!(lcc_camprof::illuminant_cct(name), lcc_raw::color::illuminant_temperature(code), "{name}");
+    }
+    for other in ["b", "Daylight", "shade", "6500K", ""] {
+        assert_eq!(lcc_camprof::illuminant_cct(other), None, "{other}");
+    }
+}
+
+#[test]
 fn a_spydercheckr_24_is_found_as_itself_and_profiled() {
     let chart = &lcc_camprof::reference::SPYDERCHECKR_24;
     let (w, h) = (900usize, 600usize);

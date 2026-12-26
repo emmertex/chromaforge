@@ -491,15 +491,15 @@ pub fn build(first: (&Prepared, &Request), second: Option<(&Prepared, &Request)>
         &options,
     )
     .map_err(|e| e.to_string())?;
-    // (build_dual puts the lower colour temperature first)
-    let first_is_low = lcc_camprof::illuminant_cct(&ia).unwrap_or(0.0) <= lcc_camprof::illuminant_cct(&ib).unwrap_or(0.0);
+    let source = dual.source;
     let [low, high] = dual.calibrations;
     warnings.extend(clipped_warning(low.patches_clipped + high.patches_clipped));
-    let calibrations = if first_is_low {
-        vec![Calibration { built: low, shot: 0, estimated: ea }, Calibration { built: high, shot: 1, estimated: eb }]
-    } else {
-        vec![Calibration { built: low, shot: 1, estimated: eb }, Calibration { built: high, shot: 0, estimated: ea }]
-    };
+    let lights = [ea, eb];
+    let calibrations = [low, high]
+        .into_iter()
+        .zip(source)
+        .map(|(built, shot)| Calibration { built, shot, estimated: lights.get(shot).copied().flatten() })
+        .collect();
     Ok(Outcome { dcp: dual.dcp, warnings, calibrations })
 }
 

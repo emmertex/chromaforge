@@ -157,11 +157,11 @@ pub fn build(frame: &RawFrame, located: &Located, opts: &BuildOptions) -> Result
     if !located.corners.is_usable() {
         return Err(CamprofError::NoChart("the chart corners don't make a usable grid".into()));
     }
-    let illuminant = opts.illuminant.trim();
-    if !ILLUMINANTS.iter().any(|i| i.eq_ignore_ascii_case(illuminant)) {
-        return Err(CamprofError::Options(format!("unknown illuminant `{illuminant}` (one of {})", ILLUMINANTS.join(", "))));
-    }
-    let illuminant = illuminant.to_ascii_uppercase();
+    let given = opts.illuminant.trim();
+    let Some(illuminant) = canonical_illuminant(given) else {
+        return Err(CamprofError::Options(format!("unknown illuminant `{given}` (one of {})", ILLUMINANTS.join(", "))));
+    };
+    let illuminant = illuminant.to_string();
     if opts.camera_model.trim().is_empty() {
         return Err(CamprofError::Options("the camera's name (UniqueCameraModel) is empty".into()));
     }
@@ -232,10 +232,21 @@ pub fn build(frame: &RawFrame, located: &Located, opts: &BuildOptions) -> Result
     })
 }
 
+/// The one of [`ILLUMINANTS`] that `name` names (any case; `StdA` is `A`), else `None`.
+pub fn canonical_illuminant(name: &str) -> Option<&'static str> {
+    let light = illuminants::ExifLightSource::from_name(name)?;
+    let short = match light {
+        illuminants::ExifLightSource::StandardLightA => "A",
+        other => other.name(),
+    };
+    ILLUMINANTS.iter().copied().find(|i| *i == short)
+}
+
+/// How a light reads in a profile's name: `Tungsten` for A, `Daylight` for D55, else the name itself.
 pub fn light_code(illuminant: &str) -> &str {
-    match illuminant.trim().to_ascii_uppercase().as_str() {
-        "A" | "STDA" => "Tungsten",
-        "D55" => "Daylight",
+    match canonical_illuminant(illuminant) {
+        Some("A") => "Tungsten",
+        Some("D55") => "Daylight",
         _ => illuminant.trim(),
     }
 }
@@ -278,15 +289,10 @@ pub fn file_stem(name: &str) -> String {
     out
 }
 
+/// Colour temperature (K) of one of [`ILLUMINANTS`], as the renderer has it for the DCP's `CalibrationIlluminant`.
 pub fn illuminant_cct(name: &str) -> Option<f64> {
-    Some(match name.trim().to_ascii_uppercase().as_str() {
-        "A" | "STDA" => 2856.0,
-        "D50" => 5003.0,
-        "D55" => 5503.0,
-        "D65" => 6504.0,
-        "D75" => 7504.0,
-        _ => return None,
-    })
+    let light = illuminants::ExifLightSource::from_name(canonical_illuminant(name)?)?;
+    lcc_raw::color::illuminant_temperature(u16::from(light.tag()))
 }
 
 /// Nearest [`ILLUMINANTS`] entry to `cct` in mired.
@@ -313,6 +319,8 @@ pub struct Shot<'a> {
 pub struct BuiltDual {
     pub dcp: Dcp,
     pub calibrations: [Built; 2],
+    /// Which of the two shots each of `calibrations` came from (0: the first one given).
+    pub source: [usize; 2],
 }
 
 /// Build a dual-illuminant profile from two shots >= `MIN_MIRED_APART` apart.
@@ -338,7 +346,7 @@ pub fn build_dual(a: &Shot<'_>, b: &Shot<'_>, opts: &BuildOptions) -> Result<Bui
             "the greys of the two chart photos read the same to the camera: they were taken under the same light, whatever it is called".into(),
         ));
     }
-    let (low, high) = if ta <= tb { (first, second) } else { (second, first) };
+    let (low, high, source) = if ta <= tb { (first, second, [0, 1]) } else { (second, first, [1, 0]) };
     let name = if opts.name.trim().is_empty() {
         default_name(opts.camera_model.trim(), &format!("{} + {}", low.illuminant, high.illuminant), opts.natural, "")
     } else {
@@ -360,7 +368,7 @@ pub fn build_dual(a: &Shot<'_>, b: &Shot<'_>, opts: &BuildOptions) -> Result<Bui
     color.forward_matrix = [c1.forward_matrix[0], c2.forward_matrix[0]];
     color.profile.hue_sat_map = maps;
     let dcp = Dcp { name, model: low.dcp.model.clone(), color, copyright: String::new() };
-    Ok(BuiltDual { dcp, calibrations: [low, high] })
+    Ok(BuiltDual { dcp, calibrations: [low, high], source })
 }
 
 /// `UniqueCameraModel` string: `model` if it starts with `make`'s first word, else `<TitleCase(make[0])> <model>`.

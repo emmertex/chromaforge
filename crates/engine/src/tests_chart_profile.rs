@@ -116,6 +116,11 @@ fn two_lights_make_a_dual_illuminant_profile() {
     assert_eq!(out.dcp.color.illuminant, [17, 21], "calibration 1 is the lower colour temperature");
     assert_eq!(out.calibrations.len(), 2);
     assert!(out.calibrations.iter().all(|c| c.built.mean_delta_e < 1.0));
+    // each calibration says which photo it came from: D65 was given first, the tungsten one is calibration 1
+    let shots = |out: &cp::Outcome| out.calibrations.iter().map(|c| (c.shot, c.built.illuminant.clone())).collect::<Vec<_>>();
+    assert_eq!(shots(&out), [(1, "A".to_string()), (0, "D65".to_string())]);
+    let swapped = cp::build((&pa, &ra), Some((&pd, &rd)), &Default::default()).unwrap();
+    assert_eq!(shots(&swapped), [(0, "A".to_string()), (1, "D65".to_string())]);
     // the same light twice is refused
     assert!(cp::build((&pd, &rd), Some((&pd, &rd)), &Default::default()).is_err());
     let _ = std::fs::remove_dir_all(&dir);
