@@ -199,7 +199,9 @@ fn ui_text_has_no_em_dashes() {
             found.push(format!("command {}: {:?} {:?}", c.id, c.label, c.params));
         }
     }
-    for line in crate::panels::dialogs::WHATS_NEW.lines().filter(|l| has(l)) {
+    // what no release holds yet: a released changelog is never edited
+    let waiting = crate::notes_view::parsed().iter().filter(|group| group.heading == lcc_notes::UNRELEASED);
+    for line in waiting.flat_map(|group| &group.lines).filter(|l| has(l)) {
         found.push(format!("What's New: {line}"));
     }
 

@@ -27,6 +27,8 @@ lcc-geo = { workspace = true }
 web-time = { workspace = true }
 lcc-engine = { workspace = true }
 lcc-layout = { workspace = true }
+# release notes as the app shows them (What's New, Check for Updates)
+lcc-notes = { workspace = true }
 lcc-pdf = { workspace = true }
 lcc-print = { workspace = true }
 lcc-preview = { workspace = true }
@@ -81,6 +83,6 @@ base64 = { workspace = true }
 
 [build-dependencies]
 lcc-brand = { workspace = true }
-# What's New: joins docs/whats-new/ and docs/whats-new.md into $OUT_DIR/whats-new.md
+# What's New: joins the release notes in docs/changelog/ into $OUT_DIR/whats-new.md
 lcc-notes = { workspace = true }
 serde_json = { workspace = true }

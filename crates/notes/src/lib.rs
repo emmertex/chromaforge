@@ -1,13 +1,16 @@
-//! Release notes, one file per change, so two pull requests never edit the same file.
+//! Release notes: one file per user-visible change, so two pull requests never edit the same file, and one text for both
+//! places that show it.
 //!
-//! - **What's New** (Help ▸ What's New): `docs/whats-new/<YYYY-MM-DD>-<slug>.md`, one `### Heading` and its lines.
-//!   `docs/whats-new.md` holds upstream's entries only; [`join_whats_new`] merges both, newest date first, at build
-//!   time (`crates/ui-egui/build.rs`), and nothing merged is committed.
-//! - **Changelog:** `docs/changelog/unreleased/<YYYY-MM-DD>-<slug>.md`, one `## Section` and its bullets;
-//!   [`release_changelog`] gathers them into `docs/changelog/<version>.md` (`cargo xtask notes --release`).
+//! - **An entry** is `docs/changelog/unreleased/<YYYY-MM-DD>-<slug>.md`: one `## Section` from [`SECTIONS`] and its
+//!   bullets. A bullet's own line is for people using the app; bullets indented under it are detail.
+//! - **A release** gathers them into `docs/changelog/<version>.md` ([`release_changelog`], `cargo xtask notes --release`),
+//!   which is the release page's text, detail included.
+//! - **The app** (Help ▸ What's New, Check for Updates) shows [`app_view`]: the bullets without their detail. What's New is
+//!   [`whats_new`]: the entries not released yet, then the newest [`RELEASES_SHOWN`] releases, joined at build time
+//!   (`crates/ui-egui/build.rs`); nothing joined is committed.
 //!
-//! The date in a name is the day it was written: it places a What's New entry and orders entries within a changelog
-//! section. Errors name the file and the problem; nothing here panics.
+//! The date in an entry's name only orders it within its section. Errors name the file and the problem; nothing here
+//! panics.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -16,30 +19,37 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::path::Path;
 
-/// Files in an entry folder that are not entries: its README, and upstream's stamp.
-pub const NOT_ENTRIES: &[&str] = &["README.md", UPSTREAM_STAMP];
-/// Hash of `docs/whats-new.md` at the last upstream merge, in `docs/whats-new/`.
-pub const UPSTREAM_STAMP: &str = "upstream.sha256";
-/// Changelog sections in release order; a section not named here goes after these.
-pub const SECTION_ORDER: &[&str] = &[
+/// Files in the entry folder that are not entries.
+pub const NOT_ENTRIES: &[&str] = &["README.md"];
+/// The sections an entry may use, in the order a release lists them. Older releases use other names too.
+pub const SECTIONS: &[&str] = &[
     "Highlights",
-    "Develop and masking",
     "Develop",
     "Library",
     "Import, export and formats",
-    "Import",
-    "Display",
+    "Print, book and slideshow",
+    "Sync and sharing",
     "Interface",
+    "Controllers",
+    "Plug-ins",
+    "AI models",
     "Performance",
-    "Updater and security",
-    "Release builds and CI",
-    "From upstream",
-    "Upstream merge",
     "Fixes",
+    "Updates and security",
+    "Release builds and CI",
     "Development",
 ];
-/// Title of the joined What's New when upstream's file has none.
-const DEFAULT_TITLE: &str = "# What's new in {app}";
+/// Sections on the release page but not in the app: those for people who build it, and the lists of names the published
+/// notes end with (`.github/scripts/release-contributors.sh`).
+pub const NOT_IN_APP: &[&str] = &["Release builds and CI", "Development", "New Contributors", "Contributors"];
+/// The most characters a bullet may show in the app.
+pub const MAX_BULLET: usize = 240;
+/// How many releases What's New holds.
+pub const RELEASES_SHOWN: usize = 20;
+/// What's New's title.
+const TITLE: &str = "# What's new in {app}";
+/// The heading of the entries no release has yet.
+pub const UNRELEASED: &str = "Not released yet";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
@@ -56,30 +66,13 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// `docs/whats-new/`: starts with `### Heading`.
-    WhatsNew,
-    /// `docs/changelog/unreleased/`: starts with `## Section`.
-    Changelog,
-}
-
-impl Kind {
-    fn marker(self) -> &'static str {
-        match self {
-            Kind::WhatsNew => "### ",
-            Kind::Changelog => "## ",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     /// The file name, `YYYY-MM-DD-<slug>.md`.
     pub name: String,
     /// `YYYY-MM-DD`, from the name.
     pub date: String,
-    /// The heading's text: the What's New title or the changelog section.
+    /// The section, from the `## ` heading.
     pub heading: String,
     /// The lines under the heading, blank ends trimmed; every line ends in `\n`.
     pub body: String,
@@ -179,7 +172,7 @@ fn heading_levels<'a>(lines: impl IntoIterator<Item = &'a str>) -> impl Iterator
     })
 }
 
-pub fn parse_entry(kind: Kind, name: &str, text: &str) -> Result<Entry, Error> {
+pub fn parse_entry(name: &str, text: &str) -> Result<Entry, Error> {
     let date = entry_date(name).map_err(|m| error(name, m))?;
     let text = clean(text);
     let lines: Vec<&str> = text.lines().collect();
@@ -187,27 +180,21 @@ pub fn parse_entry(kind: Kind, name: &str, text: &str) -> Result<Entry, Error> {
         return Err(error(name, "empty"));
     };
     let head = lines.get(first).copied().unwrap_or_default().trim_end();
-    let want = kind.marker();
-    let what = match kind {
-        Kind::WhatsNew => "a What's New entry starts with `### <title>`",
-        Kind::Changelog => "a changelog entry starts with `## <section>` (e.g. `## Fixes`)",
-    };
-    let Some(heading) = head.strip_prefix(want).map(str::trim).filter(|h| !h.is_empty()) else {
-        return Err(error(name, format!("line {}: {what}", first + 1)));
+    let Some(heading) = head.strip_prefix("## ").map(str::trim).filter(|h| !h.is_empty()) else {
+        return Err(error(name, format!("line {}: an entry starts with `## <section>` (e.g. `## Fixes`)", first + 1)));
     };
     let rest = lines.get(first + 1..).unwrap_or_default();
     for (i, (_, level)) in heading_levels(rest.iter().copied()).enumerate() {
         let n = first + 2 + i;
-        let bad = match (kind, level) {
-            (Kind::WhatsNew, Some(1 | 2)) => Some("a `#` or `##` heading: the date comes from the file name"),
-            (Kind::WhatsNew, Some(3)) => Some("a second `###` heading: one entry per file"),
-            (Kind::Changelog, Some(1)) => Some("a `#` heading: the release's title comes from `--release`"),
-            (Kind::Changelog, Some(2)) => Some("a second `##` section: one section per file"),
-            _ => None,
+        let bad = match level {
+            Some(1) => "a `#` heading: the release's title comes from `--release`",
+            Some(2) => "a second `##` section: one section per file",
+            _ => continue,
         };
-        if let Some(bad) = bad {
-            return Err(error(name, format!("line {n}: {bad}")));
-        }
+        return Err(error(name, format!("line {n}: {bad}")));
+    }
+    if open_fence(rest) {
+        return Err(error(name, "a code fence that isn't closed would swallow the sections after this one"));
     }
     let body = trimmed_block(rest);
     if body.is_empty() {
@@ -216,9 +203,42 @@ pub fn parse_entry(kind: Kind, name: &str, text: &str) -> Result<Entry, Error> {
     Ok(Entry { name: name.to_string(), date, heading: heading.to_string(), body })
 }
 
+/// Whether a code fence is still open after the last of `lines`: a line added there would be code.
+fn open_fence(lines: &[&str]) -> bool {
+    heading_levels(lines.iter().copied().chain(["## "])).last().is_some_and(|(_, level)| level.is_none())
+}
+
+/// What a well-formed entry has to change before a release can take it: a section not in [`SECTIONS`], no bullet, a
+/// bullet longer than [`MAX_BULLET`] in the app, an em dash in what the app shows (its text has none), or `{app}` (which only
+/// the app fills in, not the release page).
+pub fn to_fix(entry: &Entry) -> Vec<String> {
+    let mut out = Vec::new();
+    if !SECTIONS.contains(&entry.heading.as_str()) {
+        out.push(format!("`## {}` is not one of the sections: {}", entry.heading, SECTIONS.join("; ")));
+    }
+    let shown = short_lines(&entry.body);
+    if !shown.iter().any(|(_, l)| l.starts_with("- ")) {
+        out.push("no `- ` bullet".to_string());
+    }
+    for bullet in shown.iter().filter_map(|(_, l)| l.strip_prefix("- ")) {
+        let n = bullet.chars().count();
+        if n > MAX_BULLET {
+            let start: String = bullet.chars().take(40).collect();
+            out.push(format!("the bullet \"{start}…\" has {n} characters; at most {MAX_BULLET}, the rest as `  - ` bullets under it"));
+        }
+    }
+    if shown.iter().any(|(_, l)| l.contains('\u{2014}')) {
+        out.push("an em dash in a line the app shows: use a comma, colon, full stop or parentheses".to_string());
+    }
+    if entry.body.contains("{app}") {
+        out.push("`{app}` shows as written on the release page: say \"the app\"".to_string());
+    }
+    out
+}
+
 /// Reads and checks every entry in `dir`, oldest first (date, then name). A missing folder has none; hidden files
 /// (`.DS_Store`) and [`NOT_ENTRIES`] are skipped; any other non-entry is an error.
-pub fn read_entries(kind: Kind, dir: &Path) -> Result<Vec<Entry>, Vec<Error>> {
+pub fn read_entries(dir: &Path) -> Result<Vec<Entry>, Vec<Error>> {
     let shown = dir.display().to_string();
     let listing = match std::fs::read_dir(dir) {
         Ok(listing) => listing,
@@ -248,7 +268,7 @@ pub fn read_entries(kind: Kind, dir: &Path) -> Result<Vec<Entry>, Vec<Error>> {
             continue;
         }
         match std::fs::read_to_string(&path) {
-            Ok(text) => match parse_entry(kind, &name, &text) {
+            Ok(text) => match parse_entry(&name, &text) {
                 Ok(entry) => entries.push(entry),
                 Err(e) => errors.push(error(&file, e.message)),
             },
@@ -284,68 +304,32 @@ fn sections(text: &str) -> Sections<'_> {
     out
 }
 
-/// What's New as the app shows it: upstream's `docs/whats-new.md` with our entries added. Dates run newest first; for
-/// a date both have, one `## date` section holds our entries (by file name) then upstream's text unchanged.
-/// Upstream's title is kept, and a `##` section of its that isn't a date comes after the dates, in its order.
-pub fn join_whats_new(upstream: &str, entries: &[Entry]) -> String {
-    let upstream = clean(upstream);
-    let parsed = sections(&upstream);
-    let title = trimmed_block(&parsed.preamble);
-    let mut out = if title.is_empty() { format!("{DEFAULT_TITLE}\n") } else { title };
-    let (dated, undated): (Vec<_>, Vec<_>) = parsed.sections.iter().partition(|(d, _)| d.get(..10).is_some_and(valid_date));
-    let dates: BTreeSet<&str> = dated.iter().map(|(d, _)| d.as_str()).chain(entries.iter().map(|e| e.date.as_str())).collect();
-    for date in dates.into_iter().rev() {
-        out.push_str(&format!("\n## {date}\n"));
-        let mut ours: Vec<&Entry> = entries.iter().filter(|e| e.date == date).collect();
-        ours.sort_by(|a, b| a.name.cmp(&b.name));
-        for entry in ours {
-            out.push_str(&format!("\n### {}\n{}", entry.heading, entry.body));
-        }
-        for (_, lines) in dated.iter().filter(|(d, _)| d == date) {
-            push_block(&mut out, lines);
-        }
-    }
-    for (title, lines) in undated {
-        out.push_str(&format!("\n## {title}\n"));
-        push_block(&mut out, lines);
-    }
-    out
-}
-
-/// Adds a section's lines, without blank ends, after a blank line; nothing when they're all blank.
-fn push_block(out: &mut String, lines: &[&str]) {
-    let block = trimmed_block(lines);
-    if !block.is_empty() {
-        out.push('\n');
-        out.push_str(&block);
-    }
-}
-
-/// A changelog section's position: [`SECTION_ORDER`] first, then others in first-appearance order.
+/// A changelog section's position: [`SECTIONS`] first, then others in first-appearance order.
 fn section_rank(section: &str, unknown: &[String]) -> usize {
-    SECTION_ORDER
-        .iter()
-        .position(|s| *s == section)
-        .unwrap_or_else(|| SECTION_ORDER.len() + unknown.iter().position(|s| s == section).unwrap_or(unknown.len()))
+    SECTIONS.iter().position(|s| *s == section).unwrap_or_else(|| SECTIONS.len() + unknown.iter().position(|s| s == section).unwrap_or(unknown.len()))
 }
 
 /// `docs/changelog/<version>.md` with `entries` gathered in: each under its `## Section`, after any entries already
 /// there, in date order. `existing` (the file as started by hand) is kept as written and gains its missing sections at
-/// the end; without it, a new file titled `# <version>` with sections in [`SECTION_ORDER`].
-pub fn release_changelog(existing: Option<&str>, version: &str, entries: &[Entry]) -> String {
+/// the end; without it, a new file with sections in [`SECTIONS`] order. The title is `# <version> (<date>)`.
+pub fn release_changelog(existing: Option<&str>, version: &str, date: &str, entries: &[Entry]) -> String {
     let mut sorted: Vec<&Entry> = entries.iter().collect();
     sorted.sort_by(|a, b| (&a.date, &a.name).cmp(&(&b.date, &b.name)));
     let mut unknown: Vec<String> = Vec::new();
     for e in &sorted {
-        if !SECTION_ORDER.contains(&e.heading.as_str()) && !unknown.contains(&e.heading) {
+        if !SECTIONS.contains(&e.heading.as_str()) && !unknown.contains(&e.heading) {
             unknown.push(e.heading.clone());
         }
     }
     let existing = existing.map(clean);
     let parsed = existing.as_deref().map(sections);
-    let mut out = match &parsed {
-        Some(p) if !trimmed_block(&p.preamble).is_empty() => trimmed_block(&p.preamble),
-        _ => format!("# {version}\n"),
+    let title = format!("# {version} ({date})");
+    let started = parsed.as_ref().map(|p| trimmed_block(&p.preamble)).unwrap_or_default();
+    // the title by hand, dated or not, gives way to the dated one; a text without a title gains it
+    let mut out = match started.split_once('\n') {
+        Some((first, rest)) if first.starts_with("# ") => format!("{title}\n{rest}"),
+        _ if started.is_empty() => format!("{title}\n"),
+        _ => format!("{title}\n\n{started}"),
     };
     let mut done: BTreeSet<&str> = BTreeSet::new();
     let bodies = |section: &str| -> String { sorted.iter().filter(|e| e.heading == section).map(|e| e.body.as_str()).collect() };
@@ -374,193 +358,200 @@ pub fn release_changelog(existing: Option<&str>, version: &str, entries: &[Entry
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn entry(kind: Kind, name: &str, text: &str) -> Entry {
-        parse_entry(kind, name, text).unwrap_or_else(|e| panic!("{e}"))
+/// A bullet of a release from before the limit, cut to it: the sentences that fit, else its bold lead, else the words
+/// that fit and "…". The release page has the rest.
+fn shortened(bullet: &str) -> String {
+    if bullet.chars().count() <= MAX_BULLET {
+        return bullet.to_string();
     }
-
-    #[test]
-    fn names_carry_a_real_date_and_a_plain_slug() {
-        for good in ["2026-10-16-release-notes.md", "2024-02-29-leap.md", "2026-01-31-a.md", "2026-10-16-v2-fix.md"] {
-            assert!(entry_date(good).is_ok(), "{good} should be accepted");
-        }
-        for bad in [
-            "2026-10-16-release-notes.txt",
-            "2026-10-16.md",
-            "2026-10-16-.md",
-            "2026-10-16_notes.md",
-            "2023-02-29-not-leap.md",
-            "2026-13-01-month.md",
-            "2026-04-31-day.md",
-            "2026-00-10-zero.md",
-            "26-10-16-short.md",
-            "2026-10-16-Capital.md",
-            "2026-10-16-two--dashes.md",
-            "2026-10-16-trailing-.md",
-            "2026-10-16-spa ce.md",
-            "notes.md",
-            "README.md",
-        ] {
-            assert!(entry_date(bad).is_err(), "{bad} should be refused");
-        }
+    // never inside code, bold or parentheses, whose other half would be lost
+    let whole = |s: &str| s.matches('`').count() % 2 == 0 && s.matches("**").count() % 2 == 0 && s.matches('(').count() == s.matches(')').count();
+    let starts_a_sentence = |rest: &str| rest.starts_with(|c: char| c.is_uppercase() || matches!(c, '`' | '*' | '['));
+    let cut = bullet
+        .match_indices(". ")
+        .filter_map(|(at, _)| bullet.split_at_checked(at + 1))
+        .take_while(|(before, _)| before.chars().count() <= MAX_BULLET)
+        .filter(|(before, rest)| whole(before) && starts_a_sentence(rest.trim_start()))
+        .last();
+    if let Some((before, _)) = cut {
+        return before.to_string();
     }
+    let lead = bullet.strip_prefix("**").and_then(|b| b.split_once("**")).map(|(lead, _)| lead.trim_end_matches([':', ' ']));
+    if let Some(lead) = lead.filter(|l| !l.is_empty() && l.chars().count() < MAX_BULLET) {
+        return format!("**{lead}**");
+    }
+    let words = bullet.match_indices(' ').map(|(at, _)| bullet.get(..at).unwrap_or_default());
+    let fit = words.take_while(|w| w.chars().count() < MAX_BULLET).filter(|w| whole(w) && !w.is_empty()).last();
+    fit.map_or_else(|| bullet.to_string(), |w| format!("{}…", w.trim_end_matches([',', ';', ':', '.', ' '])))
+}
 
-    #[test]
-    fn hostile_names_and_texts_are_errors_not_panics() {
-        // multi-byte characters around the byte offsets the name is cut at
-        for name in ["2026-10-1é-x.md", "2026-10-16é-x.md", "é", "", ".md", "2026-10-16-\u{0}.md", "２０２６-10-16-x.md"] {
-            assert!(entry_date(name).is_err(), "{name:?} should be refused");
-        }
-        for text in ["", "\n\n", "###", "### ", "#", "##\n", "\u{feff}", "\r\n\r\n", "### é\n", "#é x\n- y"] {
-            for kind in [Kind::WhatsNew, Kind::Changelog] {
-                let _ = parse_entry(kind, "2026-10-16-x.md", text);
+/// A bullet as the app shows it: without issue numbers (`(#12)`, `(#12, #34)`) and a closing "Thanks @name."
+fn plain_bullet(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(" (#") {
+        let (before, tail) = rest.split_at(at);
+        let inner = tail.get(2..).unwrap_or_default();
+        // stops at the first character no list of issues has, so hostile text is still read in one pass
+        let list = inner.find(|c: char| !(c.is_ascii_digit() || matches!(c, '#' | ',' | ' ')));
+        let end = list
+            .filter(|end| inner.get(*end..).is_some_and(|r| r.starts_with(')')))
+            .filter(|end| inner.get(..*end).is_some_and(|refs| refs.split(", ").all(|r| r.strip_prefix('#').is_some_and(|n| digits(n).is_some()))));
+        out.push_str(before);
+        match end {
+            Some(end) => rest = inner.get(end + 1..).unwrap_or_default(),
+            None => {
+                out.push_str(" (#");
+                rest = tail.get(3..).unwrap_or_default();
             }
         }
-        let _ = join_whats_new("## \n## 2026\n#\n", &[]);
-        let _ = release_changelog(Some("## \n##\n"), "", &[]);
     }
-
-    #[test]
-    fn a_whats_new_entry_is_one_titled_block() {
-        let e = entry(Kind::WhatsNew, "2026-10-16-x.md", "\n### Faster grid  \n- It scrolls.\n  Smoothly.\n\n- Twice.\n\n");
-        assert_eq!(e.date, "2026-10-16");
-        assert_eq!(e.heading, "Faster grid");
-        assert_eq!(e.body, "- It scrolls.\n  Smoothly.\n\n- Twice.\n", "the body keeps its lines, without blank ends");
-        let crlf = entry(Kind::WhatsNew, "2026-10-16-x.md", "\u{feff}### A\r\n- b\r\n");
-        assert_eq!((crlf.heading.as_str(), crlf.body.as_str()), ("A", "- b\n"), "a BOM and CRLF are read as plain lines");
-        let refused = [
-            ("", "empty"),
-            ("- no heading\n", "starts with `### <title>`"),
-            ("## 2026-10-16\n### A\n- b\n", "starts with `### <title>`"),
-            ("### A\n## 2026-10-16\n- b\n", "line 2: a `#` or `##` heading"),
-            ("### A\n- b\n# Title\n", "line 3: a `#` or `##` heading"),
-            ("### A\n- b\n### B\n- c\n", "line 3: a second `###` heading"),
-            ("### A\n\n\n", "nothing under the heading"),
-            ("###A\n- b\n", "starts with `### <title>`"),
-        ];
-        for (text, want) in refused {
-            let e = parse_entry(Kind::WhatsNew, "2026-10-16-x.md", text).err().unwrap_or_else(|| panic!("{text:?} should be refused"));
-            assert!(e.message.contains(want), "{text:?}: {} should say {want}", e.message);
-            assert_eq!(e.file, "2026-10-16-x.md", "the error names the file");
-        }
-        assert!(parse_entry(Kind::WhatsNew, "2026-10-16-x.md", "### A\n- #hashtag and `## code`\n").is_ok(), "only real headings count");
-        let fenced = "### A\nRun:\n```sh\n# a comment\n## another\n```\n";
-        assert!(parse_entry(Kind::WhatsNew, "2026-10-16-x.md", fenced).is_ok(), "a `#` line in a code block is not a heading");
-        let after = "### A\n```\n# x\n```\n## 2026-10-16\n";
-        assert!(parse_entry(Kind::WhatsNew, "2026-10-16-x.md", after).is_err(), "headings after the block count again");
-    }
-
-    #[test]
-    fn a_changelog_entry_is_one_section() {
-        let e = entry(Kind::Changelog, "2026-10-16-x.md", "## Fixes\n\n- **A:** b. (no PR)\n### Detail\n- c\n");
-        assert_eq!(e.heading, "Fixes");
-        assert_eq!(e.body, "- **A:** b. (no PR)\n### Detail\n- c\n", "`###` subheadings stay in the body");
-        for (text, want) in [
-            ("### Fixes\n- a\n", "starts with `## <section>`"),
-            ("## Fixes\n- a\n## Library\n- b\n", "a second `##` section"),
-            ("## Fixes\n# 0.9.1\n", "a `#` heading"),
-            ("## Fixes\n", "nothing under the heading"),
-        ] {
-            let e = parse_entry(Kind::Changelog, "2026-10-16-x.md", text).err().unwrap_or_else(|| panic!("{text:?} should be refused"));
-            assert!(e.message.contains(want), "{text:?}: {} should say {want}", e.message);
+    out.push_str(rest);
+    if let Some(at) = out.rfind(" Thanks @") {
+        let names = out.get(at + 8..).unwrap_or_default().trim_end_matches('.');
+        let is_name = |w: &str| w.strip_prefix('@').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        if names.split([' ', ',']).filter(|w| !w.is_empty()).all(|w| w == "and" || is_name(w)) {
+            out.truncate(at);
         }
     }
-
-    const UPSTREAM: &str = "# What's new in {app}\n\n## 2026-10-14\n\n### Up B\n- b\n\n### Up C\n- c\n\n## 2026-10-12\n\n### Up A\n- a\n";
-
-    #[test]
-    fn whats_new_joins_by_date_with_ours_first_and_upstream_unchanged() {
-        let ours = [
-            entry(Kind::WhatsNew, "2026-10-14-zz.md", "### Ours 2\n- two\n"),
-            entry(Kind::WhatsNew, "2026-10-14-aa.md", "### Ours 1\n- one\n"),
-            entry(Kind::WhatsNew, "2026-10-16-new.md", "### Newest\n- n\n"),
-            entry(Kind::WhatsNew, "2026-10-13-mid.md", "### Between\n- m\n"),
-        ];
-        let joined = join_whats_new(UPSTREAM, &ours);
-        let want = "# What's new in {app}\n\n## 2026-10-16\n\n### Newest\n- n\n\n## 2026-10-14\n\n### Ours 1\n- one\n\n### Ours 2\n- two\n\n### Up B\n- b\n\n### Up C\n- c\n\n## 2026-10-13\n\n### Between\n- m\n\n## 2026-10-12\n\n### Up A\n- a\n";
-        assert_eq!(joined, want);
-        assert_eq!(join_whats_new(UPSTREAM, &[]), UPSTREAM, "upstream's file alone comes out unchanged");
-        assert!(join_whats_new("", &ours).starts_with("# What's new in {app}\n\n## 2026-10-16\n"), "a title even without upstream's");
-    }
-
-    #[test]
-    fn whats_new_merges_a_date_upstream_lists_twice() {
-        let up = "# T\n\n## 2026-10-14\n\n### A\n- a\n\n## 2026-10-12\n\n### B\n- b\n\n## 2026-10-14\n\n### C\n- c\n";
-        let joined = join_whats_new(up, &[]);
-        assert_eq!(joined, "# T\n\n## 2026-10-14\n\n### A\n- a\n\n### C\n- c\n\n## 2026-10-12\n\n### B\n- b\n");
-        let fenced = "# T\n\n## 2026-10-14\n\n### A\n```\n## not a date\n```\n";
-        assert_eq!(join_whats_new(fenced, &[]), fenced, "a `##` line in upstream's code block starts no section");
-        let mixed = "# T\n\n## 2026-10-14\n\n### A\n```\n~~~\n## still code\n```\n";
-        assert_eq!(join_whats_new(mixed, &[]), mixed, "a fence closes only on its own mark");
-        let undated = "# T\n\n## Earlier releases\n\n- old\n\n## 2026-10-12\n\n### B\n- b\n";
-        let ours = [entry(Kind::WhatsNew, "2026-10-16-x.md", "### X\n- x\n")];
-        assert_eq!(
-            join_whats_new(undated, &ours),
-            "# T\n\n## 2026-10-16\n\n### X\n- x\n\n## 2026-10-12\n\n### B\n- b\n\n## Earlier releases\n\n- old\n",
-            "a section that isn't a date follows the dates"
-        );
-        let suffixed = "# T\n\n## 2026-10-14 (0.9.0)\n\n### B\n- b  \n  hard break\n\n## 2026-10-12\n\n### C\n- c\n\n## Earlier releases\n\n- old\n";
-        assert_eq!(join_whats_new(suffixed, &[]), suffixed, "a dated heading with a suffix stays among the dates, lines as written");
-    }
-
-    #[test]
-    fn a_new_release_file_lists_sections_in_the_usual_order() {
-        let entries = [
-            entry(Kind::Changelog, "2026-10-17-b.md", "## Fixes\n- **Later fix**\n"),
-            entry(Kind::Changelog, "2026-10-16-a.md", "## Fixes\n- **Earlier fix**\n"),
-            entry(Kind::Changelog, "2026-10-16-z.md", "## Plug-ins\n- **Odd one**\n"),
-            entry(Kind::Changelog, "2026-10-18-c.md", "## Library\n- **Grid**\n"),
-            entry(Kind::Changelog, "2026-10-18-d.md", "## Highlights\n- **Big**\n"),
-        ];
-        let out = release_changelog(None, "0.9.1", &entries);
-        let want = "# 0.9.1\n\n## Highlights\n\n- **Big**\n\n## Library\n\n- **Grid**\n\n## Fixes\n\n- **Earlier fix**\n- **Later fix**\n\n## Plug-ins\n\n- **Odd one**\n";
-        assert_eq!(out, want);
-    }
-
-    #[test]
-    fn a_started_release_file_keeps_its_text_and_gains_the_entries() {
-        let started = "# 0.9.1\n\nIntro written by hand.\n\n## Fixes\n\n- **By hand**\n\n## Notes\n\nKept as is.\n";
-        let entries = [
-            entry(Kind::Changelog, "2026-10-16-a.md", "## Fixes\n- **Gathered**\n"),
-            entry(Kind::Changelog, "2026-10-16-b.md", "## Library\n- **New section**\n"),
-        ];
-        let out = release_changelog(Some(started), "0.9.1", &entries);
-        let want = "# 0.9.1\n\nIntro written by hand.\n\n## Fixes\n\n- **By hand**\n- **Gathered**\n\n## Notes\n\nKept as is.\n\n## Library\n\n- **New section**\n";
-        assert_eq!(out, want);
-        let paragraph = release_changelog(Some("# 0.9.1\n\n## Fixes\n\nA paragraph.\n"), "0.9.1", &entries[..1]);
-        assert_eq!(paragraph, "# 0.9.1\n\n## Fixes\n\nA paragraph.\n\n- **Gathered**\n", "a paragraph and a list stay apart");
-    }
-
-    #[test]
-    fn reading_a_folder_reports_every_bad_file_and_skips_finder_files() {
-        let dir = std::env::temp_dir().join(format!("lcc-notes-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        for (name, text) in [
-            ("2026-10-16-b.md", "### B\n- b\n"),
-            ("2026-10-15-a.md", "### A\n- a\n"),
-            ("README.md", "# How entries work\n"),
-            ("upstream.sha256", "abc\n"),
-            (".DS_Store", "\0\0"),
-            ("notes.txt", "x"),
-            ("2026-10-16-bad.md", "- no heading\n"),
-        ] {
-            std::fs::write(dir.join(name), text).unwrap();
-        }
-        let errors = read_entries(Kind::WhatsNew, &dir).err().unwrap_or_default();
-        let files: Vec<String> = errors.iter().map(|e| Path::new(&e.file).file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
-        assert_eq!(files, ["2026-10-16-bad.md", "notes.txt", "sub"], "each bad file is named once: {errors:?}");
-        for name in ["notes.txt", "2026-10-16-bad.md"] {
-            std::fs::remove_file(dir.join(name)).unwrap();
-        }
-        std::fs::remove_dir(dir.join("sub")).unwrap();
-        let entries = read_entries(Kind::WhatsNew, &dir).unwrap();
-        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, ["2026-10-15-a.md", "2026-10-16-b.md"], "oldest first; README, the stamp and .DS_Store skipped");
-        assert_eq!(read_entries(Kind::WhatsNew, &dir.join("missing")), Ok(Vec::new()), "no folder, no entries");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    out.trim_end().to_string()
 }
+
+/// `text`'s lines as the app shows them: each bullet on one line without its detail, headings and paragraphs as written,
+/// blank lines left out. Each with its heading level.
+fn short_lines(text: &str) -> Vec<(Option<usize>, String)> {
+    /// Where an indented line belongs.
+    enum At {
+        /// To the bullet or paragraph that is the last line out: it is wrapped.
+        Line,
+        /// To a bullet's detail.
+        Detail,
+        /// To nothing.
+        Start,
+    }
+    let mut out: Vec<(Option<usize>, String)> = Vec::new();
+    let mut at = At::Start;
+    for (line, level) in heading_levels(text.lines()) {
+        let line = line.trim_end();
+        let trimmed = line.trim_start();
+        let indented = trimmed.len() < line.len();
+        if trimmed.is_empty() {
+            // what is indented after a blank line is a further paragraph of the bullet
+            at = if matches!(at, At::Start) { At::Start } else { At::Detail };
+        } else if level.is_some() {
+            out.push((level, line.to_string()));
+            at = At::Start;
+        } else if indented && matches!(at, At::Detail) {
+        } else if indented && matches!(at, At::Line) {
+            if ["- ", "* ", "+ ", "```", "~~~"].iter().any(|m| trimmed.starts_with(m)) {
+                at = At::Detail;
+            } else if let Some((_, last)) = out.last_mut() {
+                last.push(' ');
+                last.push_str(trimmed);
+            }
+        } else {
+            out.push((None, line.to_string()));
+            at = if line.starts_with("- ") { At::Line } else { At::Start };
+        }
+    }
+    for (_, line) in &mut out {
+        if let Some(bullet) = line.strip_prefix("- ") {
+            *line = format!("- {}", plain_bullet(bullet));
+        }
+    }
+    out
+}
+
+/// Release notes as the app shows them: each bullet on one line without its detail, issue numbers and thanks; no title,
+/// and no section of [`NOT_IN_APP`]. A heading with nothing under it is left out.
+pub fn app_view(notes: &str) -> String {
+    let mut out = String::new();
+    let (mut hidden, mut waiting) = (false, None);
+    for (level, line) in short_lines(&clean(notes)) {
+        match level {
+            Some(1) => {}
+            Some(2) => {
+                hidden = NOT_IN_APP.contains(&line.get(3..).unwrap_or_default().trim());
+                waiting = Some(line);
+            }
+            _ if hidden => {}
+            _ => {
+                if let Some(heading) = waiting.take() {
+                    out.push_str(&format!("{}{heading}\n", if out.is_empty() { "" } else { "\n" }));
+                }
+                match line.strip_prefix("- ") {
+                    Some(bullet) => out.push_str(&format!("- {}", shortened(bullet))),
+                    None => out.push_str(&line),
+                }
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// A release's changelog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub version: String,
+    /// The whole file.
+    pub text: String,
+}
+
+/// The date in a changelog's title, `# <version> (<YYYY-MM-DD>)`.
+pub fn release_date(text: &str) -> Option<&str> {
+    let title = text.lines().find(|l| !l.trim().is_empty())?.trim_end();
+    let date = title.strip_prefix("# ")?.strip_suffix(')')?.rsplit_once(" (")?.1;
+    valid_date(date).then_some(date)
+}
+
+/// Orders versions: the numbers, then a prerelease (`0.9.0-rc1`) before its release.
+fn version_key(version: &str) -> (Vec<u32>, bool, &str) {
+    let (numbers, pre) = version.split_once('-').map_or((version, None), |(n, p)| (n, Some(p)));
+    (numbers.split('.').map(|n| digits(n).unwrap_or(0)).collect(), pre.is_none(), pre.unwrap_or_default())
+}
+
+/// The released changelogs in `dir` (`docs/changelog/`), newest version first. A file not named after a version is
+/// not one.
+pub fn read_releases(dir: &Path) -> Result<Vec<Release>, Error> {
+    let failed = |path: &Path, e: std::io::Error| error(&path.display().to_string(), e.to_string());
+    let mut out = Vec::new();
+    for item in std::fs::read_dir(dir).map_err(|e| failed(dir, e))? {
+        let path = item.map_err(|e| failed(dir, e))?.path();
+        let version = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".md"));
+        let Some(version) = version.filter(|v| v.starts_with(|c: char| c.is_ascii_digit())) else { continue };
+        let text = std::fs::read_to_string(&path).map_err(|e| failed(&path, e))?;
+        out.push(Release { version: version.to_string(), text });
+    }
+    out.sort_by(|a, b| version_key(&b.version).cmp(&version_key(&a.version)));
+    Ok(out)
+}
+
+/// Help ▸ What's New: a `## ` group for the entries no release has yet (none without entries), then one for each of the
+/// newest [`RELEASES_SHOWN`] of `releases` (newest first), headed `<version> (<date>)`, or the version alone when its
+/// title has no date. Sections are `### ` inside a group.
+pub fn whats_new(unreleased: &[Entry], releases: &[Release]) -> String {
+    let mut out = format!("{TITLE}\n");
+    let mut group = |heading: &str, notes: &str| {
+        out.push_str(&format!("\n## {heading}\n"));
+        for line in app_view(notes).lines() {
+            match line.strip_prefix("## ") {
+                Some(section) => out.push_str(&format!("### {section}\n")),
+                None => out.push_str(&format!("{line}\n")),
+            }
+        }
+    };
+    if !unreleased.is_empty() {
+        group(UNRELEASED, &release_changelog(None, UNRELEASED, "", unreleased));
+    }
+    for r in releases.iter().take(RELEASES_SHOWN) {
+        match release_date(&r.text) {
+            Some(date) => group(&format!("{} ({date})", r.version), &r.text),
+            None => group(&r.version, &r.text),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;

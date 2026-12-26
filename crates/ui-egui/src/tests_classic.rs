@@ -45,35 +45,34 @@ pub(crate) fn click(h: &mut Headless, id: &str) {
     h.step();
 }
 
-/// Help ▸ What's New shows upstream's file and every entry file in docs/whats-new/, line for line (so their
-/// translations still match), and nothing else but the date headings that group them.
+/// Help ▸ What's New is the entries not released yet, then the newest releases with their version and date, and only
+/// what the app shows of them. `app.whatsNew` gives scripts the same text.
 #[test]
-fn whats_new_shows_upstreams_file_and_every_entry_file() {
-    let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs");
-    let mut sources = vec![std::fs::read_to_string(docs.join("whats-new.md")).unwrap()];
-    for item in std::fs::read_dir(docs.join("whats-new")).unwrap().flatten() {
-        let name = item.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".md") && name != "README.md" {
-            sources.push(std::fs::read_to_string(item.path()).unwrap());
-        }
+fn whats_new_is_the_waiting_entries_then_the_newest_releases() {
+    let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/changelog");
+    let entries = lcc_notes::read_entries(&docs.join("unreleased")).unwrap();
+    let releases = lcc_notes::read_releases(&docs).unwrap();
+    let text = crate::panels::dialogs::WHATS_NEW;
+    let groups: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("## ")).collect();
+    let waiting = usize::from(!entries.is_empty());
+    assert_eq!(groups.first() == Some(&lcc_notes::UNRELEASED), !entries.is_empty(), "{groups:?}");
+    let newest: Vec<&str> = releases.iter().map(|r| r.version.as_str()).take(groups.len() - waiting).collect();
+    let shown: Vec<&str> = groups[waiting..].iter().map(|g| g.split(' ').next().unwrap()).collect();
+    assert_eq!(shown, newest, "the newest releases, newest first");
+    assert!(shown.len() >= lcc_notes::RELEASES_SHOWN.min(releases.len()), "as many as the app holds: {}", shown.len());
+    for g in &groups[waiting..] {
+        let date = g.split_once(" (").and_then(|(_, d)| d.strip_suffix(')'));
+        assert!(date.is_some_and(lcc_notes::valid_date), "a release says when it was published: {g:?}");
     }
-    assert!(sources.len() > 1, "docs/whats-new/ holds entries");
-    let shown: std::collections::BTreeSet<&str> = crate::panels::dialogs::WHATS_NEW.lines().map(str::trim_end).collect();
-    let written: std::collections::BTreeSet<&str> = sources.iter().flat_map(|s| s.lines()).map(str::trim_end).collect();
-    let lost: Vec<&&str> = written.difference(&shown).collect();
-    assert!(lost.is_empty(), "every line of the entries and of upstream's file is shown; missing: {lost:?}");
-    let extra: Vec<&&str> =
-        shown.difference(&written).filter(|l| !l.strip_prefix("## ").is_some_and(|d| d.len() == 10 && d.starts_with("20"))).collect();
-    assert!(extra.is_empty(), "nothing but date headings is added: {extra:?}");
-    let dates: Vec<&str> = crate::panels::dialogs::WHATS_NEW
-        .lines()
-        .filter_map(|l| l.strip_prefix("## "))
-        .filter(|d| d.starts_with(|c: char| c.is_ascii_digit()))
-        .collect();
-    let mut newest_first = dates.clone();
-    newest_first.sort_by(|a, b| b.cmp(a));
-    newest_first.dedup();
-    assert_eq!(dates, newest_first, "each date once, newest first");
+    assert!(!text.lines().any(|l| l.starts_with(' ')), "no detail bullets");
+    for hidden in lcc_notes::NOT_IN_APP {
+        assert!(!text.contains(&format!("### {hidden}\n")), "{hidden} is for the release page only");
+    }
+
+    let mut h = demo();
+    let r = h.request("engine.execute", json!({"command": "app.whatsNew", "params": {}}), T);
+    let told = r["result"]["text"].as_str().or_else(|| r["text"].as_str()).unwrap_or_default();
+    assert_eq!(told, crate::i18n::brand_fill(text), "{}", r.to_string().chars().take(200).collect::<String>());
 }
 
 /// Library's panels act on the selection, in one session. Quick Develop: a step button adds to every selected

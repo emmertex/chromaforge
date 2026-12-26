@@ -11253,6 +11253,7 @@ version = "26.52.1"
 dependencies = [
  "base64",
  "brotli",
+ "chrono",
  "ed25519-dalek 2.2.0",
  "flate2",
  "getrandom 0.3.4",

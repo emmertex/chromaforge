@@ -5,7 +5,7 @@ Per-language notes: [`localization-zh-hans.md`](localization-zh-hans.md), [`loca
 
 ## Adding a language
 
-1. **Translate catalogs:** Copy `locales/ja.json` and `locales/ja-formats.json` → `locales/<code>.json` and `locales/<code>-formats.json`. Keep English keys byte-identical. Translate every string/format non-empty (coverage tests fail on missing/empty entries, except Help ▸ What's New lines). `-formats.json` also holds date patterns (`{year}`, `{month} {year}`, `{weekday}, {day} {month} {year}`, …); weekdays go in plain JSON.
+1. **Translate catalogs:** Copy `locales/ja.json` and `locales/ja-formats.json` → `locales/<code>.json` and `locales/<code>-formats.json`. Keep English keys byte-identical. Translate every string/format non-empty (coverage tests fail on missing/empty entries, except the release notes' own lines in Help ▸ What's New). `-formats.json` also holds date patterns (`{year}`, `{month} {year}`, `{weekday}, {day} {month} {year}`, …); weekdays go in plain JSON.
 2. **Register in `crates/ui-egui/src/i18n.rs` (`language_table!`):**
    ```rust
    language_table! {
@@ -42,6 +42,7 @@ Per-language notes: [`localization-zh-hans.md`](localization-zh-hans.md), [`loca
 | `time-lapse` | Frame | Time-lapse export dialog: Fit / Fill |
 | `color wheels` | Log | Develop ▸ Primaries (Witchcraft): Color / Log switch |
 | `plug-in tab` | Log | Plug-in Manager Log tab |
+| `release notes` | Highlights | What's New and update notes: a release's main changes |
 
 - **`tr_format!` (`crates/ui-egui/build.rs`):** Generates one `macro_rules!` arm per English message and checks Rust `format!` against call-site args:
   ```rust
@@ -74,7 +75,7 @@ cargo test -p lcc-ui-egui --lib -- --exact i18n::tests::translation_gaps_report 
 
 | Fails on | Test |
 |---|---|
-| Missing/empty catalog keys, table labels (commands/controls/rules), `tr_format!`, or scanned literals (excl. What's New) | `i18n::tests::no_language_has_translation_gaps` |
+| Missing/empty catalog keys, table labels (commands/controls/rules), `tr_format!`, or scanned literals (excl. the release notes' bullets; their section names count) | `i18n::tests::no_language_has_translation_gaps` |
 | Untranslated literal in `tr`, `tr_format!`, `crate::button::Button`, `.tip(`, `section_header`/`hint`/`row`, or `trf!` | `tests_i18n_coverage::ui_text_is_in_every_catalog` |
 | Fork message (`locales/fork/`) missing from any language | `tests_i18n_coverage::every_catalog_carries_every_message` |
 | Toured screens painting English where translation exists (missed `tr` on runtime/table strings) | `tests_i18n_sweep` |
@@ -94,4 +95,4 @@ cargo test -p lcc-ui-egui --lib -- --exact i18n::tests::translation_gaps_report 
 ## Settings & release notes
 
 - Settings file stores BCP-47 code (never Rust enum variant). `languageSystem` marks System default; `language` then holds what it last resolved to. The desktop (`sys-locale`) and web hosts pass the system's languages to `set_default_language`; headless runs don't. `CHROMAFORGE_LANGUAGE` accepts OS locale forms (`zh_Hans`, `zh-CN`, `en_US`, `ja_JP.UTF-8`), falling back to base language.
-- Help ▸ What's New joins `docs/whats-new.md` + `docs/whats-new/` at build time; each heading or wrapped bullet line (without `- ` / `### `) is looked up by exact line match (re-wrapping invalidates translations).
+- Help ▸ What's New shows the short bullets of `docs/changelog/` (`lcc_notes::whats_new`, joined at build time). Section names (`lcc_notes::SECTIONS`) are translated in every language; bullets are looked up by their exact text and stay English unless a catalog has them (none need to).

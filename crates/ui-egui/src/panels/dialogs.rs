@@ -236,7 +236,7 @@ pub(crate) fn whats_new_width(screen_w: f32) -> f32 {
     (3.0 * DIALOG_W).min(room).max(1.0)
 }
 
-/// Help ▸ What's New: upstream's docs/whats-new.md and our docs/whats-new/ entries, joined by build.rs.
+/// Help ▸ What's New: the entries not released yet and the newest releases' changelogs, joined by build.rs.
 pub const WHATS_NEW: &str = include_str!(concat!(env!("OUT_DIR"), "/whats-new.md"));
 
 /// What each dialog holds, which decides whether the user can resize it (docs/dialog-windows.md).

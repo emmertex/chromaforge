@@ -28,6 +28,8 @@ Fixes #
 
 Manual: <!-- the pages updated, or "none, no user-visible change" -->
 
+Release note: <!-- the entry added in docs/changelog/unreleased/, or "none, no user-visible change" -->
+
 ## Screenshots
 
 <!-- For a visible change: before and after, labelled. Never a screenshot of an Adobe app. -->

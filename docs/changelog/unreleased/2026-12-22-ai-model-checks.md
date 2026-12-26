@@ -1,0 +1,8 @@
+## AI models
+
+- **Damaged or mismatched AI models are refused with the reason**, instead of giving wrong results or using all the memory.
+  - **Model checks:** installing an AI search (CLIP) model refuses a text context above 1,024 positions, a vocabulary with token ids beyond the weights' embedding table, and a manifest that does not list `model.safetensors`, `vocab.json` and `merges.txt`. The orientation classifier fit is refused, with the best accuracy reached, when no confidence level meets its accuracy target. A graphics card runner that failed is made again after the device preference is set again.
+  - **Damaged AI model files:** a `config.json`, `vocab.json`, `merges.txt` or `.safetensors` file that is damaged, oversize or not a plain file is refused with an error that names the file and the problem, rather than reported as missing or read without a limit. Prompts for AI masks and describe are cut to what the model reads before they are tokenized, so a very long prompt no longer stalls the worker.
+  - **OWLv2 padding and model-file checks:** the OWLv2 object finder behind Describe pads non-square photos with gray as the reference does (it was black), and OWLv2 and BiRefNet model files with wrong tensor shapes, an oversized attention window, no attention heads or a non-batch-norm layer where one is expected are refused with a clear error instead of loading; a BiRefNet deformable-convolution bias is now applied.
+- **You are told when an installed model can't be loaded:** why, what stops working and how to fix it. Settings ▸ AI Models shows the reason too.
+- **Describe finds objects near the edge more reliably** when SAM 3 isn't installed.

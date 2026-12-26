@@ -1,26 +1,32 @@
-# Changelog entries for the next release
+# Release-note entries
 
-Each change of ours that the release's changelog should mention is one file here, so pull requests never edit the
-same changelog file. At release, `cargo xtask notes --release <version>` gathers them into
-`docs/changelog/<version>.md` and deletes them.
+Each change a user can notice is one file here, so pull requests never edit the same file. The entry is the only text
+to write: the app shows its short bullets (Help ▸ What's New, Check for Updates), and the release page shows all of it.
+At release, `cargo xtask notes --release <version>` gathers the entries into `docs/changelog/<version>.md` and deletes
+them.
 
-- **Name:** `<YYYY-MM-DD>-<slug>.md`: the day you write it, then a few words in lowercase letters, digits and
-  hyphens, e.g. `2026-10-16-faster-grid.md`. Within a section, entries are listed oldest first.
-- **Content:** one `## Section` heading and its bullets, written as in the released changelogs
-  (`docs/changelog/26.45.2.md`): a bold lead, what changed and credits. Add the issue as `(#n)` if you know its
-  number when you write the entry; leave it out otherwise. Don't cite a PR (Chromaforge's or upstream's), and don't
-  make a later commit just to add a number:
+```markdown
+## Library
 
-  ```markdown
-  ## Library
+- **Faster grid:** scrolling a large library no longer stutters. (#123)
+  - The grid keeps the rows around the view decoded. Thanks @someone.
+```
 
-  - **Faster grid:** scrolling a large library no longer stutters (#123). Thanks @someone.
-  ```
+- **Name:** `<YYYY-MM-DD>-<slug>.md`: the day you write it, then a few words in lowercase letters, digits and hyphens,
+  e.g. `2026-12-26-faster-grid.md`. Within a section, entries are listed oldest first.
+- **Content:** one `## Section` and its bullets, each on one line.
+- **A bullet** is for people using the app: what they can do now, or what no longer goes wrong. At most 240 characters.
+  Say "the app", not its name.
+- **Detail** goes in bullets indented by two spaces under it, for the release page only: how it works, limits, numbers,
+  credits. Most entries need none.
+- **Issue:** end with `(#n)` if you know its number when you write the entry; leave it out otherwise. The app doesn't
+  show it. Don't cite a PR, and don't make a later commit just to add a number.
+- **Sections**, in the order a release lists them: Highlights, Develop, Library, Import, export and formats, Print, book
+  and slideshow, Sync and sharing, Interface, Controllers, Plug-ins, AI models, Performance, Fixes, Updates and
+  security, Release builds and CI, Development. The app leaves out the last two. Highlights is for the few changes a
+  release is about.
+- **No entry** for a change no user can notice (a refactor, a test, a document).
 
-- **Sections**, in the order a release lists them: Highlights, Develop and masking, Develop, Library, Import,
-  export and formats, Import, Display, Interface, Performance, Updater and security, Release builds and CI, From
-  upstream, Upstream merge, Fixes, Development. Another name is fine; it goes after these.
-- `cargo xtask notes --check` (part of `cargo xtask ci`) checks every entry's name and shape.
-- **At release:** `cargo xtask notes --release <version> --dry-run` shows the result. Without `--dry-run`, it
-  writes the file, adding to the matching sections of one already started by hand (its introduction and other
-  text are kept). Then edit it as usual.
+`cargo xtask notes --check` (part of `cargo xtask ci`) fails on an entry it can't read, and warns about a long bullet, an
+em dash or `{app}` in one, a section that isn't listed or an entry in the former `docs/whats-new/`; a release waits until the warnings are gone.
+`cargo xtask ci --quick` also warns when a branch changes the manual without adding an entry.
