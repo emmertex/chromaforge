@@ -953,7 +953,7 @@ pub enum SourceRef {
         /// A thumbnail's loader, used instead of `loader` (see [`ReducedLoader`]); `None` for every other job.
         reduced: Option<ReducedLoader>,
         /// The picture of the photo that was in memory when an export chose to read the file again
-        /// (`Session::bin_for_export`): used when the original can't be read (its drive was unplugged since the last
+        /// (`Session::read_export_source_afresh`): used when the original can't be read (its drive was unplugged since the last
         /// check, or it is locked). `None` for every other job.
         in_memory: Option<Box<SourceRef>>,
     },
@@ -5235,6 +5235,7 @@ impl crate::Session {
         let mut job = self.render_job(id, max_w, max_h, false, true).ok_or("no such photo")?;
         self.full_resolution_source(id, &mut job)?;
         self.bin_for_export(id, &mut job);
+        self.read_small_export_afresh(id, &mut job);
         // An export is made from the denoised picture its Denoise amount asks for, made when the job runs if the
         // background queue has not got to it. (A source kept in memory may lack the picture, so the job reads the file.)
         if let Some(wanted) = self.denoise_for_export(id, &job.settings)? {
@@ -5302,22 +5303,41 @@ impl crate::Session {
             return;
         }
         // The window's decode of the photo (box-fitted for the screen, or a whole demosaic after a zoom) is a different
-        // picture from the binned one: read the file again, so an edit exports to the same file whether or not the photo
-        // was looked at first. An original that is known to be missing keeps what is in memory: there is no file to read.
-        // Its answer can be old, so the picture in memory goes along and is used if the read fails.
-        if matches!(job.source, SourceRef::Loaded(_) | SourceRef::Fit { .. })
-            && !matches!(&p.source, Source::File { path } if self.media.availability.is_offline(path))
-        {
-            let kept = std::mem::replace(&mut job.source, self.media.source_ref_uncached(&p, job.level));
-            if let SourceRef::File { in_memory, fallback, .. } = &mut job.source {
-                *in_memory = Some(Box::new(kept));
-                // (it comes before the smart preview, which may be smaller)
-                *fallback = None;
-            }
-        }
+        // picture from the binned one.
+        self.read_export_source_afresh(&p, job);
         if let SourceRef::File { max_edge, options, reduced: None, .. } = &mut job.source {
             *max_edge = edge;
             options.keep_binned = true;
+        }
+    }
+
+    /// A thumbnail-level source can be one decoded at that size or one fitted from the loupe's preview, and they are
+    /// not the same pixels: a small export of a still reads its own, so it doesn't depend on what was looked at. (Above
+    /// that level, a decode of the original held in memory is the one a fresh read would make.)
+    fn read_small_export_afresh(&mut self, id: PhotoId, job: &mut RenderJob) {
+        if job.level != SourceLevel::Thumb {
+            return;
+        }
+        let Some(p) = self.rendered_photo_of(id) else { return };
+        if p.kind != MediaKind::Video {
+            self.read_export_source_afresh(&p, job);
+        }
+    }
+
+    /// Replace a source taken from memory with one that reads the photo again. An original known to be missing keeps
+    /// what is in memory: there is no file to read. That answer can be old, so the picture in memory goes along and is
+    /// used if the read fails.
+    fn read_export_source_afresh(&mut self, p: &Photo, job: &mut RenderJob) {
+        if !matches!(job.source, SourceRef::Loaded(_) | SourceRef::Fit { .. })
+            || matches!(&p.source, Source::File { path } if self.media.availability.is_offline(path))
+        {
+            return;
+        }
+        let kept = std::mem::replace(&mut job.source, self.media.source_ref_uncached(p, job.level));
+        if let SourceRef::File { in_memory, fallback, .. } = &mut job.source {
+            *in_memory = Some(Box::new(kept));
+            // (it comes before the smart preview, which may be smaller)
+            *fallback = None;
         }
     }
 

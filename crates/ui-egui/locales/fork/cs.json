@@ -1035,7 +1035,6 @@
   "Develop settings (DNG only)": "Nastavení vyvolání (jen DNG)",
   "Develop settings (DNG only): your edits, so the DNG opens edited elsewhere. They can include mask names, a generative-fill prompt, profile and lens names, and for a flat-field correction the reference shot's camera, serial number and file name.": "Nastavení vyvolání (jen DNG): vaše úpravy, aby se DNG i jinde otevřelo upravené. Mohou obsahovat názvy masek, zadání generativní výplně, názvy profilů a objektivů a u korekce plochého pole fotoaparát, sériové číslo a název souboru referenčního snímku.",
   "Develop settings only": "Jen nastavení vyvolání",
-  "Develop settings: same as previous": "Nastavení vyvolání: stejné jako u předchozí",
   "Develop without Import": "Vyvíjet bez importu",
   "Device Sync…": "Synchronizace zařízení…",
   "Device storage": "Úložiště zařízení",

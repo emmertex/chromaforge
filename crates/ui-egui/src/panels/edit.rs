@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use egui::epaint::{Mesh, Vertex};
@@ -405,19 +406,20 @@ fn histogram_icon(ui: &egui::Ui, rect: Rect, name: &str, icon: Icon, active: boo
 /// The histogram floated free (`view.histogram.float`): a window over the photo that moves and sizes
 /// freely, holding the histogram and its second one. Closing it docks the histogram again.
 fn floating_histogram(app: &mut LccApp, ctx: &egui::Context, id: PhotoId) {
+    let usable = crate::dialog_frame::usable_rect(ctx);
     let screen = ctx.content_rect();
     // first shown at the photo's top right, beside the right panel
     let at = pos2(screen.right() - app.ui.right_width - 340.0, screen.top() + 90.0);
     let mut open = true;
     egui::Window::new(crate::i18n::tr("Histogram"))
-        .id(egui::Id::new("histogramWindow"))
         .open(&mut open)
         .collapsible(true)
         .resizable([true, false])
-        .default_pos(at.max(screen.min))
+        .default_pos(at.max(usable.min))
         .default_width(320.0)
         .min_width(220.0)
-        .max_width((screen.width() - 40.0).max(220.0))
+        .max_width((usable.width() - 40.0).max(220.0))
+        .held(crate::dialog_window::Kind::Palette, egui::Id::new("histogramWindow"), None)
         .show(ctx, |ui| {
             register(ui.ctx(), "window:histogram", ui.max_rect());
             ui.spacing_mut().item_spacing.y = 0.0;

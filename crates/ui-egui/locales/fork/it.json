@@ -1034,7 +1034,6 @@
   "Develop settings (DNG only)": "Impostazioni di sviluppo (solo DNG)",
   "Develop settings (DNG only): your edits, so the DNG opens edited elsewhere. They can include mask names, a generative-fill prompt, profile and lens names, and for a flat-field correction the reference shot's camera, serial number and file name.": "Impostazioni di sviluppo (solo DNG): le tue modifiche, così il DNG si apre modificato anche altrove. Possono includere nomi di maschere, un prompt di riempimento generativo, nomi di profili e obiettivi e, per una correzione flat-field, la fotocamera, il numero di serie e il nome del file dello scatto di riferimento.",
   "Develop settings only": "Solo impostazioni di sviluppo",
-  "Develop settings: same as previous": "Impostazioni di sviluppo: come la precedente",
   "Develop without Import": "Sviluppa senza importare",
   "Device Sync…": "Sincronizzazione tra dispositivi…",
   "Device storage": "Memoria del dispositivo",

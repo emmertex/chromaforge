@@ -1142,7 +1142,6 @@
   "Develop settings (DNG only)": "Thiết lập chỉnh sửa (chỉ DNG)",
   "Develop settings (DNG only): your edits, so the DNG opens edited elsewhere. They can include mask names, a generative-fill prompt, profile and lens names, and for a flat-field correction the reference shot's camera, serial number and file name.": "Thiết lập chỉnh sửa (chỉ DNG): các chỉnh sửa của bạn, để DNG mở ra đã được chỉnh sửa ở nơi khác. Chúng có thể gồm tên mặt nạ, lời nhắc tô lấp tạo sinh, tên hồ sơ và ống kính, và với hiệu chỉnh flat-field là máy ảnh, số sê-ri và tên tệp của ảnh tham chiếu.",
   "Develop settings only": "Chỉ thiết lập chỉnh sửa",
-  "Develop settings: same as previous": "Thiết lập chỉnh sửa: giống ảnh trước",
   "Develop without Import": "Xử lý mà không nhập",
   "Device Sync…": "Đồng bộ thiết bị…",
   "Device storage": "Bộ nhớ thiết bị",

@@ -7,6 +7,7 @@
 //! each window opening (newest releases). Network waits run on a worker with an activity-stack row; installing runs
 //! here, where the session is.
 
+use crate::dialog_window::HoldWidth as _;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
@@ -37,7 +38,7 @@ struct State {
 }
 
 /// Signer question's window id (under the Plug-in Manager's, like its other questions).
-fn signer_key() -> egui::Id {
+pub(super) fn signer_key() -> egui::Id {
     egui::Id::new("plugin-manager").with("signer")
 }
 
@@ -837,14 +838,11 @@ fn signer_ask_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static
     let Some(ask) = s.ask.clone() else { return };
     let mut keep = true;
     let shown = egui::Window::new(tr("A different signer"))
-        .id(signer_key())
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .held(crate::dialog_window::Kind::Question, signer_key(), 420.0)
         .show(ctx, |ui| {
-            ui.set_max_width(440.0);
             crate::dialog_frame::card_header(ui, tr("A different signer"), None);
             ui.label(&ask.reason);
             ui.add_space(8.0);
