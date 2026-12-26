@@ -9,13 +9,15 @@ mod sample;
 
 use crate::{Error, Result};
 use grid::{Grid, fit_long, reduce_rgb};
-use pair::{Export, Pair, RawFile};
-pub use pair::{baseline_problem, edited_groups, has_raw_extension};
+use lcc_camdb::calibration::Editor;
+use pair::{Export, ExportCheck, Pair, RawFile};
+pub use pair::{baseline_problem, baseline_sliders, edited_groups, has_raw_extension};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 
-/// A folder of Lightroom exports, searched with its subfolders. Each export's look is its `crs:CameraProfile`, else
-/// the name of the folder it sits in (so one root with a subfolder per profile works).
+/// A folder of exports, searched with its subfolders. A Lightroom export's look is its `crs:Look/crs:Name`, else its
+/// `crs:CameraProfile`, else the name of the folder it sits in (so one root with a subfolder per profile works);
+/// another editor's is always the folder.
 #[derive(Clone, Debug)]
 pub struct ExportSet {
     pub dir: PathBuf,
@@ -62,7 +64,7 @@ pub struct DngMatrices {
 pub struct PhotoSamples {
     /// Stable anonymous id within this run (index), never a file name.
     pub photo: usize,
-    /// `crs:CameraProfile` name of the export, e.g. "Adobe Standard".
+    /// The export's look (see [`ExportSet`]), e.g. "Adobe Standard".
     pub look: String,
     pub make: String,
     pub model: String,
@@ -91,11 +93,13 @@ pub struct CollectOptions {
     pub hold_out: f64,
     /// Cap of samples per photo (default 3000).
     pub per_photo: usize,
+    /// The editor the exports are from: only Lightroom's can be checked to be at the baseline preset.
+    pub editor: Editor,
 }
 
 impl Default for CollectOptions {
     fn default() -> Self {
-        CollectOptions { proxy: 256, hold_out: 0.2, per_photo: 3000 }
+        CollectOptions { proxy: 256, hold_out: 0.2, per_photo: 3000, editor: Editor::Lightroom }
     }
 }
 
@@ -268,7 +272,8 @@ pub fn pair_files(raws: &[PathBuf], exports: &[ExportSet], baseline: bool) -> Re
     if raw_files.is_empty() {
         return Err(Error("no raw files found".into()));
     }
-    let export_files: Vec<Export> = pair::export_files_with(exports, baseline, &mut skipped);
+    let check = if baseline { ExportCheck::LightroomBaseline } else { ExportCheck::Any };
+    let export_files: Vec<Export> = pair::export_files_with(exports, check, &mut skipped);
     if export_files.is_empty() {
         return Err(Error("no usable exports found (TIFF or JPEG)".into()));
     }
@@ -292,7 +297,8 @@ pub fn collect(raws: &[PathBuf], exports: &[ExportSet], opts: &CollectOptions) -
     if raw_files.is_empty() {
         return Err(Error("no raw files found".into()));
     }
-    let export_files: Vec<Export> = pair::export_files(exports, &mut report.skipped);
+    let check = if opts.editor == Editor::Lightroom { ExportCheck::LightroomBaseline } else { ExportCheck::OtherEditor };
+    let export_files: Vec<Export> = pair::export_files_with(exports, check, &mut report.skipped);
     if export_files.is_empty() {
         return Err(Error("no usable exports found (16-bit TIFF or JPEG, at the baseline preset)".into()));
     }

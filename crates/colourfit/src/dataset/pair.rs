@@ -154,6 +154,10 @@ const ZERO: &[&str] = &[
     "ColorGradeShadowSat",
     "ColorGradeHighlightSat",
     "ColorGradeGlobalSat",
+    "ColorGradeMidtoneLum",
+    "ColorGradeShadowLum",
+    "ColorGradeHighlightLum",
+    "ColorGradeGlobalLum",
     "ShadowTint",
     "RedHue",
     "RedSaturation",
@@ -163,6 +167,38 @@ const ZERO: &[&str] = &[
     "BlueSaturation",
 ];
 const HSL_PREFIX: &[&str] = &["HueAdjustment", "SaturationAdjustment", "LuminanceAdjustment"];
+const HSL_COLOURS: &[&str] = &["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"];
+/// Lightroom's local adjustment lists.
+const MASKS: &[&str] = &["MaskGroupBasedCorrections", "GradientBasedCorrections", "CircularGradientBasedCorrections", "PaintBasedCorrections"];
+const CURVES: &[&str] = &["crs:ToneCurvePV2012", "crs:ToneCurvePV2012Red", "crs:ToneCurvePV2012Green", "crs:ToneCurvePV2012Blue"];
+
+/// Every slider that must be zero at the baseline, the colour mixer's included: what [`baseline_problem`] checks and
+/// the baseline preset resets.
+pub fn baseline_sliders() -> impl Iterator<Item = String> {
+    ZERO.iter().map(|k| k.to_string()).chain(HSL_PREFIX.iter().flat_map(|p| HSL_COLOURS.iter().map(move |c| format!("{p}{c}"))))
+}
+
+fn has_masks(props: &BTreeMap<String, Vec<String>>) -> bool {
+    props.iter().any(|(k, v)| {
+        k.strip_prefix("crs:").is_some_and(|n| MASKS.iter().any(|m| n.starts_with(m))) && v.iter().any(|s| !s.trim().is_empty())
+    })
+}
+
+/// Lightroom writes every unused Point Colour slot as -1.
+fn point_colours_used(props: &BTreeMap<String, Vec<String>>) -> bool {
+    props.get("crs:PointColors").is_some_and(|lines| !lines.iter().all(|l| l.split(',').all(|n| n.trim().parse::<f64>().is_ok_and(|x| x == -1.0))))
+}
+
+fn curve_bent(props: &BTreeMap<String, Vec<String>>) -> bool {
+    CURVES.iter().any(|k| {
+        props.get(*k).is_some_and(|items| {
+            !items.iter().all(|it| {
+                it.split_once(',')
+                    .is_some_and(|(x, y)| matches!((x.trim().parse::<f64>(), y.trim().parse::<f64>()), (Ok(x), Ok(y)) if (x - y).abs() < 0.5))
+            })
+        })
+    })
+}
 
 /// Why the export is not at the baseline preset, if it is not.
 pub fn baseline_problem(props: &BTreeMap<String, Vec<String>>) -> Option<String> {
@@ -199,28 +235,36 @@ pub fn baseline_problem(props: &BTreeMap<String, Vec<String>>) -> Option<String>
     {
         return Some(format!("white balance is \"{wb}\", not As Shot"));
     }
-    for k in ["crs:ToneCurvePV2012", "crs:ToneCurvePV2012Red", "crs:ToneCurvePV2012Green", "crs:ToneCurvePV2012Blue"] {
-        if let Some(items) = props.get(k) {
-            let linear = items.iter().all(|it| {
-                it.split_once(',')
-                    .is_some_and(|(x, y)| matches!((x.trim().parse::<f64>(), y.trim().parse::<f64>()), (Ok(x), Ok(y)) if (x - y).abs() < 0.5))
-            });
-            if !linear {
-                return Some("tone curve is not linear".into());
-            }
-        }
+    if curve_bent(props) {
+        return Some("tone curve is not linear".into());
+    }
+    if has_masks(props) {
+        return Some("local adjustments (export without masks)".into());
+    }
+    if point_colours_used(props) {
+        return Some("not at the baseline preset (Point Color)".into());
     }
     None
 }
 
 /// Every export in the sets, with its look name, Lightroom temperature / tint and capture metadata.
 pub fn export_files(sets: &[ExportSet], skipped: &mut Vec<(String, String)>) -> Vec<Export> {
-    export_files_with(sets, true, skipped)
+    export_files_with(sets, ExportCheck::LightroomBaseline, skipped)
 }
 
-/// [`export_files`]; `baseline` refuses exports that are not at the baseline preset (a fit needs them, a
-/// verification of edits does not).
-pub fn export_files_with(sets: &[ExportSet], baseline: bool, skipped: &mut Vec<(String, String)>) -> Vec<Export> {
+/// What an export has to show to be taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportCheck {
+    /// A Lightroom fit: the export carries its develop settings and they are the baseline preset.
+    LightroomBaseline,
+    /// Another editor's fit: its settings cannot be read, and `crs` values say nothing about its render.
+    OtherEditor,
+    /// A verification of edits: any export.
+    Any,
+}
+
+/// [`export_files`] with another check.
+pub fn export_files_with(sets: &[ExportSet], check: ExportCheck, skipped: &mut Vec<(String, String)>) -> Vec<Export> {
     let mut out = Vec::new();
     // every export under each folder, its subfolders included; a file reached through two folders counts once
     let mut files: Vec<PathBuf> = Vec::new();
@@ -233,38 +277,41 @@ pub fn export_files_with(sets: &[ExportSet], baseline: bool, skipped: &mut Vec<(
     }
     let mut seen = std::collections::HashSet::new();
     files.retain(|p| seen.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.clone())));
-    {
-        for path in files.into_iter().take(MAX_FILES) {
-            let bytes = match read_file(&path) {
-                Ok(b) => b,
-                Err(e) => {
-                    skipped.push((file_name(&path), e));
+    for path in files {
+        let bytes = match read_file(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                skipped.push((file_name(&path), e));
+                continue;
+            }
+        };
+        if lcc_codecs::sniff(&bytes).is_none() {
+            skipped.push((file_name(&path), "not an image".into()));
+            continue;
+        }
+        let meta = lcc_meta::extract(&bytes);
+        let mut props = lcc_meta::embedded(&bytes).xmp.and_then(|x| lcc_meta::parse_xmp(&x).ok()).map(|d| d.properties).unwrap_or_default();
+        match check {
+            ExportCheck::LightroomBaseline => {
+                let why = if !props.contains_key("crs:ProcessVersion") && !props.contains_key("crs:HasSettings") {
+                    Some("no Lightroom develop settings, so edits would not show (export with Metadata: All)".into())
+                } else {
+                    baseline_problem(&props)
+                };
+                if let Some(why) = why {
+                    skipped.push((file_name(&path), why));
                     continue;
                 }
-            };
-            if lcc_codecs::sniff(&bytes).is_none() {
-                skipped.push((file_name(&path), "not an image".into()));
-                continue;
             }
-            let meta = lcc_meta::extract(&bytes);
-            let props = lcc_meta::embedded(&bytes).xmp.and_then(|x| lcc_meta::parse_xmp(&x).ok()).map(|d| d.properties).unwrap_or_default();
-            if let Some(why) = baseline_problem(&props).filter(|_| baseline) {
-                skipped.push((file_name(&path), why));
-                continue;
-            }
-            // the profile chosen in Lightroom: a creative profile ("Adobe Color", "Adobe Vivid"…) is a Look on top
-            // of the camera profile ("Adobe Standard"), else the camera profile itself, else the export's folder
-            let folder = path.parent().map(file_name).unwrap_or_default();
-            let look = look_name(&props).unwrap_or(folder);
-            let temp_tint = num(&props, "crs:Temperature").zip(num(&props, "crs:Tint"));
-            out.push(Export {
-                path,
-                look,
-                temp_tint,
-                model: meta.model.unwrap_or_default().trim().to_string(),
-                time_key: time_key(&meta.capture_time),
-            });
+            ExportCheck::OtherEditor => props.clear(),
+            ExportCheck::Any => {}
         }
+        // the profile chosen in Lightroom: a creative profile ("Adobe Color", "Adobe Vivid"…) is a Look on top
+        // of the camera profile ("Adobe Standard"), else the camera profile itself, else the export's folder
+        let folder = path.parent().map(file_name).unwrap_or_default();
+        let look = look_name(&props).unwrap_or(folder);
+        let temp_tint = num(&props, "crs:Temperature").zip(num(&props, "crs:Tint"));
+        out.push(Export { path, look, temp_tint, model: meta.model.unwrap_or_default().trim().to_string(), time_key: time_key(&meta.capture_time) });
     }
     out
 }
@@ -287,21 +334,13 @@ pub fn edited_groups(props: &BTreeMap<String, Vec<String>>) -> Vec<&'static str>
     if any(&["Exposure2012", "Contrast2012", "Highlights2012", "Shadows2012", "Whites2012", "Blacks2012"]) {
         g.push("light");
     }
-    let curve_bent = ["crs:ToneCurvePV2012", "crs:ToneCurvePV2012Red", "crs:ToneCurvePV2012Green", "crs:ToneCurvePV2012Blue"].iter().any(|k| {
-        props.get(*k).is_some_and(|items| {
-            !items.iter().all(|it| {
-                it.split_once(',')
-                    .is_some_and(|(x, y)| matches!((x.trim().parse::<f64>(), y.trim().parse::<f64>()), (Ok(x), Ok(y)) if (x - y).abs() < 0.5))
-            })
-        })
-    });
-    if curve_bent || any(&["ParametricShadows", "ParametricDarks", "ParametricLights", "ParametricHighlights"]) {
+    if curve_bent(props) || any(&["ParametricShadows", "ParametricDarks", "ParametricLights", "ParametricHighlights"]) {
         g.push("tone curve");
     }
     if any(&["Texture", "Clarity2012", "Dehaze", "Vibrance", "Saturation"]) {
         g.push("presence");
     }
-    if has_prefix(HSL_PREFIX) {
+    if has_prefix(HSL_PREFIX) || point_colours_used(props) {
         g.push("colour mixer");
     }
     if any(&[
@@ -311,6 +350,10 @@ pub fn edited_groups(props: &BTreeMap<String, Vec<String>>) -> Vec<&'static str>
         "ColorGradeShadowSat",
         "ColorGradeHighlightSat",
         "ColorGradeGlobalSat",
+        "ColorGradeMidtoneLum",
+        "ColorGradeShadowLum",
+        "ColorGradeHighlightLum",
+        "ColorGradeGlobalLum",
     ]) {
         g.push("colour grading");
     }
@@ -332,8 +375,7 @@ pub fn edited_groups(props: &BTreeMap<String, Vec<String>>) -> Vec<&'static str>
     if yes("HasCrop") {
         g.push("crop");
     }
-    const MASKS: &[&str] = &["MaskGroupBasedCorrections", "GradientBasedCorrections", "CircularGradientBasedCorrections", "PaintBasedCorrections"];
-    if props.keys().any(|k| MASKS.iter().any(|m| k.starts_with(&format!("crs:{m}")))) {
+    if has_masks(props) {
         g.push("masks");
     }
     if g.is_empty() {
@@ -345,7 +387,8 @@ pub fn edited_groups(props: &BTreeMap<String, Vec<String>>) -> Vec<&'static str>
 fn same_model(a: &str, b: &str) -> bool {
     let n = |s: &str| s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect::<String>();
     let (a, b) = (n(a), n(b));
-    !a.is_empty() && !b.is_empty() && (a == b || a.contains(&b) || b.contains(&a))
+    // one may carry the make in front ("Canon EOS R5"); "EOS R" is not "EOS R5"
+    !a.is_empty() && !b.is_empty() && (a.ends_with(&b) || b.ends_with(&a))
 }
 
 fn same_time(a: TimeKey, b: TimeKey) -> bool {
@@ -376,8 +419,15 @@ pub fn pair(raws: &[RawFile], exports: &[Export], skipped: &mut Vec<(String, Str
                 .collect(),
             None => Vec::new(),
         };
+        // another camera model's raw is never the export's; a raw of the export's whole stem beats one it only starts with
         let by_stem = |cands: &mut dyn Iterator<Item = usize>| {
-            cands.filter(|&i| raws.get(i).is_some_and(|r| stem_matches(&stem(&r.path), &es))).collect::<Vec<_>>()
+            let fits: Vec<usize> = cands
+                .filter(|&i| {
+                    raws.get(i).is_some_and(|r| stem_matches(&stem(&r.path), &es) && (e.model.is_empty() || r.model.is_empty() || same_model(&r.model, &e.model)))
+                })
+                .collect();
+            let whole: Vec<usize> = fits.iter().copied().filter(|&i| raws.get(i).is_some_and(|r| stem(&r.path) == es)).collect();
+            if whole.is_empty() { fits } else { whole }
         };
         let pick = match by_time.len() {
             1 => by_time.first().copied(),
@@ -491,6 +541,91 @@ mod tests {
         let got: Vec<(usize, usize)> = p.iter().map(|p| (p.export, p.raw)).collect();
         assert_eq!(got, vec![(0, 1), (1, 2), (3, 0)]);
         assert_eq!(sk.len(), 1);
+    }
+
+    #[test]
+    fn local_edits_grade_luminance_and_point_colours_are_not_the_baseline() {
+        let masked = |k: &str| {
+            let p = props(&[(k, "Mask 1")]);
+            (baseline_problem(&p).is_some(), edited_groups(&p))
+        };
+        for k in [
+            "MaskGroupBasedCorrections/crs:CorrectionName",
+            "GradientBasedCorrections/crs:What",
+            "CircularGradientBasedCorrections/crs:What",
+            "PaintBasedCorrections/crs:What",
+        ] {
+            assert_eq!(masked(k), (true, vec!["masks"]), "{k}");
+        }
+        for k in ["ColorGradeShadowLum", "ColorGradeMidtoneLum", "ColorGradeHighlightLum", "ColorGradeGlobalLum"] {
+            let p = props(&[(k, "-12")]);
+            assert!(baseline_problem(&p).is_some(), "{k}");
+            assert_eq!(edited_groups(&p), vec!["colour grading"], "{k}");
+        }
+        // Lightroom writes unused point colour slots as -1
+        let mut p = BTreeMap::new();
+        p.insert("crs:PointColors".to_string(), vec!["-1.000000, -1.000000, -1.000000".to_string()]);
+        assert_eq!((baseline_problem(&p), edited_groups(&p)), (None, vec!["default"]));
+        p.insert("crs:PointColors".to_string(), vec!["0.5, 0.2, 0.1".to_string()]);
+        assert!(baseline_problem(&p).is_some());
+        assert_eq!(edited_groups(&p), vec!["colour mixer"]);
+    }
+
+    /// A Lightroom export without its develop settings cannot be told from an edited one.
+    #[test]
+    fn a_lightroom_fit_needs_the_develop_settings_in_the_export() {
+        let dir = lcc_testkit::TempDir::new("colourfit-settings");
+        let tiff = |name: &str, xmp: Option<&str>| {
+            let data = [90u8; 48];
+            let img = lcc_codecs::EncodeImage { width: 4, height: 4, channels: 3, samples: lcc_codecs::Samples::U8(&data) };
+            let meta = lcc_codecs::EncodeMeta { xmp, ..Default::default() };
+            let bytes = lcc_codecs::encode_tiff(&img, Default::default(), &meta).unwrap();
+            std::fs::write(dir.path().join(name), bytes).unwrap();
+        };
+        let packet = |attrs: &str| {
+            format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" {attrs}/></rdf:RDF></x:xmpmeta>"#
+            )
+        };
+        tiff("bare.tif", None);
+        tiff("broken.tif", Some("<x:xmpmeta"));
+        tiff("metadata-only.tif", Some(&packet("")));
+        tiff("settings.tif", Some(&packet(r#"crs:ProcessVersion="15.4" crs:Exposure2012="0.00" crs:CameraProfile="Adobe Standard""#)));
+        let sets = [ExportSet { dir: dir.path().to_path_buf() }];
+        let run = |check| {
+            let mut skipped = Vec::new();
+            let found = export_files_with(&sets, check, &mut skipped);
+            (found, skipped)
+        };
+        let (found, skipped) = run(ExportCheck::LightroomBaseline);
+        assert_eq!(found.iter().map(|e| file_name(&e.path)).collect::<Vec<_>>(), ["settings.tif"]);
+        assert_eq!(found[0].look, "Adobe Standard");
+        assert_eq!(skipped.iter().filter(|(_, why)| why.contains("Lightroom develop settings")).count(), 3, "{skipped:?}");
+        // another editor's exports have none, and any `crs` values in them say nothing about that editor's render
+        let (found, skipped) = run(ExportCheck::OtherEditor);
+        assert_eq!((found.len(), skipped.len()), (4, 0), "{skipped:?}");
+        let folder = file_name(dir.path());
+        assert!(found.iter().all(|e| e.look == folder && e.temp_tint.is_none()));
+        assert_eq!(run(ExportCheck::Any).0.len(), 4);
+    }
+
+    #[test]
+    fn a_model_name_is_not_another_that_contains_it() {
+        assert!(same_model("EOS R5", "Canon EOS R5"));
+        assert!(same_model("NIKON Z 6_2", "nikon z6_2"));
+        assert!(!same_model("EOS R", "Canon EOS R5"));
+        assert!(!same_model("D800", "D800E"));
+        assert!(!same_model("", "D800"));
+    }
+
+    #[test]
+    fn a_whole_stem_beats_a_stem_it_starts_with_and_another_camera_is_not_taken() {
+        let raws = [raw("a/A.CR3", "EOS R5", None), raw("a/A-1.CR3", "EOS R5", None), raw("a/B.CR3", "EOS R6", None)];
+        let exports = [export("x/A-1.tif", "", None), export("x/B.tif", "Canon EOS R5", None)];
+        let mut sk = Vec::new();
+        let got: Vec<(usize, usize)> = pair(&raws, &exports, &mut sk).iter().map(|p| (p.export, p.raw)).collect();
+        assert_eq!(got, vec![(0, 1)]);
+        assert_eq!(sk.len(), 1, "{sk:?}");
     }
 
     #[test]

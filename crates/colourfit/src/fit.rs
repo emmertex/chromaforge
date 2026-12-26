@@ -13,7 +13,7 @@
 //! 4. `HueSatMap1/2` (90 × 30 × 1, ProPhoto HSV): each sample's target inverted through the pipeline to a scene
 //!    colour, the needed correction splatted at the table input, solved with smoothness; the StdA table shrinks
 //!    toward the shared one when few low-CCT photos back it. Refined for `rounds` rounds on residuals.
-//! 5. Every other look (exports with another `crs:CameraProfile`): its own tone curve and a look table on top of the
+//! 5. Every other look (exports of another profile, `crs:Look` else `crs:CameraProfile`): its own tone curve and a look table on top of the
 //!    base camera model.
 //! 6. Closed loop through the real decode ([`real`]): the candidate is installed as an imported profile, the training
 //!    raws are rendered at a small size and read at the samples' positions, and the gap between the real render and

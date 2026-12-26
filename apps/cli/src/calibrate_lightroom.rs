@@ -322,7 +322,7 @@ fn fit_cmd(args: &[String]) -> Result<(), String> {
         }
         None => None,
     };
-    let (mut photos, report) = dataset::collect(&raws, &exports, &CollectOptions::default()).map_err(|e| e.to_string())?;
+    let (mut photos, report) = dataset::collect(&raws, &exports, &CollectOptions { editor, ..Default::default() }).map_err(|e| e.to_string())?;
     if let Some(names) = &hold_out {
         for p in &mut photos {
             let file = p.raw_path.file_name().map(|f| f.to_string_lossy().to_lowercase()).unwrap_or_default();
