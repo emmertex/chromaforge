@@ -138,6 +138,46 @@ impl Frame {
     }
 }
 
+/// What a frame's RGB values mean, as far as putting frames together goes: raw camera colour of one camera model, or
+/// linear colour of some primaries. A stitch or a stack adds pixels of several frames and tags the result with one
+/// frame's colour, so the frames must [match](ColourKind::matches).
+#[derive(Clone, Debug)]
+pub(crate) enum ColourKind {
+    Camera(Option<String>),
+    Linear(Mat3),
+}
+
+impl ColourKind {
+    pub(crate) fn of(f: &Frame) -> ColourKind {
+        match &f.color {
+            FrameColor::Camera(_) => ColourKind::Camera(f.metadata.model.clone()),
+            FrameColor::Linear { to_xyz_d50 } => ColourKind::Linear(*to_xyz_d50),
+        }
+    }
+
+    /// Whether the values of both mean the same colour. Profiles of one colour space differ in the fourth decimal; a
+    /// raw that names no camera can't be told from another.
+    pub(crate) fn matches(&self, other: &ColourKind) -> bool {
+        match (self, other) {
+            (ColourKind::Camera(a), ColourKind::Camera(b)) => a.is_none() || b.is_none() || a == b,
+            (ColourKind::Linear(a), ColourKind::Linear(b)) => a.0.iter().flatten().zip(b.0.iter().flatten()).all(|(a, b)| (a - b).abs() < 2e-3),
+            _ => false,
+        }
+    }
+
+    /// `Err` unless every one of `kinds` matches the first.
+    pub(crate) fn require_one<'a>(kinds: impl IntoIterator<Item = &'a ColourKind>) -> Result<()> {
+        let mut kinds = kinds.into_iter();
+        let Some(first) = kinds.next() else { return Ok(()) };
+        if kinds.all(|k| first.matches(k)) {
+            return Ok(());
+        }
+        Err(crate::MergeError::Mismatch(
+            "the photos' colour differs (raw and rendered files, different colour profiles or different cameras); merge photos of one kind".into(),
+        ))
+    }
+}
+
 /// EV of a capture from its EXIF: log2(t · ISO / N²). ISO defaults to 100 and N to 1 when absent
 /// (only ratios between frames matter); `None` without an exposure time.
 pub fn exif_exposure(m: &Metadata) -> Option<f64> {

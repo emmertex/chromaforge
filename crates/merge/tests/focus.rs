@@ -235,3 +235,28 @@ fn small_versions_are_read_four_at_a_time() {
     let peak = peak.load(SeqCst);
     assert!((2..=4).contains(&peak), "{peak} small versions read at once");
 }
+
+/// Camera RGB and linear RGB (a raw among JPEGs) are not one colour space, and the result takes one frame's colour.
+#[test]
+fn frames_of_different_colour_are_not_stacked() {
+    let (_, frames) = synth::focus_bracket(320, 240, 3).unwrap();
+    let load = |i: usize, _: Load| -> Result<Frame, MergeError> {
+        let mut f = Frame::from_linear_rec2020(frames[i].clone(), None);
+        if i == 1 {
+            f.color = lcc_merge::frame::FrameColor::Camera(Box::default());
+        }
+        Ok(f)
+    };
+    let err = stack_focus(3, &load, &FocusOptions::default(), &no_progress).map(|r| r.reference).unwrap_err();
+    assert!(err.to_string().contains("colour"), "{err}");
+}
+
+/// Equal exposures measure as equal in frames large enough that the brightness thumbnails are many times smaller than the
+/// alignment's versions, over a stack long enough for an error per step to add up.
+#[test]
+fn equal_exposures_measure_as_equal_in_a_large_stack() {
+    let (_, frames) = synth::focus_bracket(1200, 800, 6).unwrap();
+    let load = |i: usize, _: Load| -> Result<Frame, MergeError> { Ok(Frame::from_linear_rec2020(frames[i].clone(), None)) };
+    let r = stack_focus(frames.len(), &load, &FocusOptions::default(), &no_progress).unwrap();
+    assert_eq!(r.ev, vec![0.0; 6]);
+}

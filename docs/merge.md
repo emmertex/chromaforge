@@ -22,10 +22,11 @@ Algorithms in `crates/merge` (L3, clean-room from published papers cited in modu
   - Radiance: Measured exposure ratios (EXIF fallback); linear weighted mean with `k · (1 − smoothstep(0.8·clip, 0.96·clip, max channel within 1 px))`. Moving clipped highlights preserved (darker moved objects dropped). Deghost: ≤ 2048 px per-pixel consistency vs reference (down to 0.1% clip), dilated/feathered.
   - Output: 16-bit float DNG carrying reference `OpcodeList3` (`WarpRectilinear`, `WarpRectilinear2`, `FixVignetteRadial`, `Opcode::cropped`) if orientations match.
 - **Panorama (`pano/`, `vignette.rs`, `compensate_exposure`, `level.rs`):**
+  - Used photos must share their colour kind (raw camera colour of one model, or linear colour of one set of primaries), have every opcode read and be within 60 EV of each other. A photo with the zenith or nadir inside it makes the projection spherical and extends the canvas to the pole.
   - MOPS features, pairwise RANSAC + Brown & Lowe verification, focal from homographies/EXIF 35 mm, MST rotation chain, LM bundle adjustment (rotations + focals), straightening.
   - Projections: `spherical`, `cylindrical`, `perspective`; `auto` = perspective `< 110°` FOV, cylindrical `< 90°` vertical FOV, else spherical.
   - Exposure/seam leveling: EXIF → shared residual vignetting `ln V = c₁r² + c₂r⁴ + c₃r⁶` (d'Angelo 2007; rejected if factor > 1.6) → 8-bin overlap LS gain + flare offset (camera-white subtracted, ≤ 0.5 px) → ≤ 384-cell Laplace membrane seam leveling (Levin et al. 2004, low frequencies) → centre-weighted log-space Laplacian multi-band blend. (`CHROMAFORGE_PROFILE=1` logs overlap levels.)
-  - Post: Separable edge Boundary Warp, largest-inscribed-rect Auto Crop (stored in develop crop), push–pull diffusion Fill Edges. Output: 16-bit int DNG (16-bit float for HDR panorama).
+  - Post: Separable edge Boundary Warp, largest-inscribed-rect Auto Crop (stored in develop crop; none with Fill Edges), push–pull diffusion Fill Edges. Output: 16-bit int DNG (16-bit float for HDR panorama).
 - **Focus Stack (`focus.rs`):**
   - Capture-time/filename order; two-pass streaming (1 full-size frame in memory at a time).
   - Pass 1 (≤ 1200 px, mosaic-binned raws): neighbour-to-neighbour similarity alignment (3-frame bridge on failure; unchained frames reported in `skipped`), most-magnified frame = reference; brightness from unclipped luma-thumbnail sums (steps `< 0.05 EV` snapped to 0; EXIF fallback).

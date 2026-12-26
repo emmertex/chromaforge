@@ -18,6 +18,12 @@ pub(crate) fn luma(c: [f32; 3]) -> f32 {
     0.25 * c[0] + 0.6 * c[1] + 0.15 * c[2]
 }
 
+/// [`luma`] in double precision, for sums that feed a solve.
+#[inline]
+pub(crate) fn luma64(c: [f32; 3]) -> f64 {
+    0.25 * f64::from(c[0]) + 0.6 * f64::from(c[1]) + 0.15 * f64::from(c[2])
+}
+
 /// The motion models a fit chooses among, simplest first: (model, name, fewest inliers).
 pub type Models = [(Model, &'static str, usize)];
 

@@ -54,7 +54,6 @@ struct Sample {
 /// the overlaps don't say enough, or the fit is implausible.
 pub(crate) fn estimate(tiles: &[Option<Tile>], clip: &[f32]) -> Option<[f64; 3]> {
     let n = tiles.len();
-    let lum = |p: [f32; 3]| 0.25 * p[0] as f64 + 0.6 * p[1] as f64 + 0.15 * p[2] as f64;
     let pairs: Vec<(usize, usize)> = (0..n).flat_map(|i| (i + 1..n).map(move |j| (i, j))).collect();
     let mut samples: Vec<Sample> = pairs
         .par_iter()
@@ -78,7 +77,7 @@ pub(crate) fn estimate(tiles: &[Option<Tile>], clip: &[f32]) -> Option<[f64; 3]>
                     if wa <= 0.0 || wb <= 0.0 || pa.iter().any(|v| *v >= ca * 0.95) || pb.iter().any(|v| *v >= cb * 0.95) {
                         continue;
                     }
-                    let (la, lb) = (lum(pa), lum(pb));
+                    let (la, lb) = (crate::align::luma64(pa), crate::align::luma64(pb));
                     if la > 0.0 && lb > 0.0 && la.is_finite() && lb.is_finite() {
                         raw.push((la, lb, r2_of(a, ka), r2_of(b, kb)));
                     }
