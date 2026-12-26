@@ -35,6 +35,7 @@ mod desktop_entry;
 mod dialog_filter;
 mod displays;
 mod editors;
+mod first_frame;
 mod hdr_display;
 mod hdr_probe;
 mod logging;
@@ -61,6 +62,7 @@ mod window_gpu;
 use dialog_filter::FileDialogExt as _;
 use lcc_engine::Session;
 use lcc_engine::control_auth;
+use lcc_engine::gpu::steps;
 use lcc_ui_egui::panels::library_problem::{Launch, LibraryProblem};
 use lcc_ui_egui::{LccApp, Services, UiState};
 
@@ -147,6 +149,12 @@ fn offer_window_device(rs: &eframe::egui_wgpu::RenderState) -> WindowTextures {
     WindowTextures { device: rs.device.clone(), queue: rs.queue.clone(), renderer: rs.renderer.clone() }
 }
 
+/// Where the start is with its first frame ([`first_frame::FirstFrame`]).
+fn first_frame() -> std::sync::MutexGuard<'static, first_frame::FirstFrame> {
+    static FIRST: std::sync::LazyLock<std::sync::Mutex<first_frame::FirstFrame>> = std::sync::LazyLock::new(Default::default);
+    FIRST.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl eframe::App for App {
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         // The transparency-capable window selects compositor presentation; the UI itself
@@ -216,7 +224,12 @@ impl eframe::App for App {
         {
             self.0.renderer.set_screen_textures(Box::new(t));
         }
+        let frame_nr = ui.ctx().cumulative_frame_nr();
+        first_frame().starts(frame_nr, window_gpu::frame_acquired());
         self.0.ui(ui);
+        if let Some(wait) = first_frame().drawn(frame_nr) {
+            ui.ctx().request_repaint_after(wait);
+        }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // the control port's token file doesn't outlive a clean quit
@@ -1854,7 +1867,10 @@ fn run() -> eframe::Result {
     let compose_window = prefs.as_ref().is_some_and(|ui| ui.settings.compose_window) && std::env::var_os("WGPU_BACKEND").is_none();
     let win_files = std::sync::Arc::new(window_files(in_memory));
     let window_gpu::Chosen { renderer, mut wgpu_options, which: window_renderer, notice: window_notice } =
-        window_gpu::choose(&win_files, compose_window, prefs.as_ref().and_then(|u| window_preference(u.settings.gpu_backend)));
+        steps::run("choosing the window renderer", || {
+            window_gpu::choose(&win_files, compose_window, prefs.as_ref().and_then(|u| window_preference(u.settings.gpu_backend)))
+        });
+    let opening = steps::Step::begin("opening the window");
     // HDR display output: an extended-range float surface where the platform and display offer it
     hdr_display::configure(&mut wgpu_options);
     window_gpu::watch_device_loss(&mut wgpu_options, win_files.clone(), window_renderer);
@@ -1911,6 +1927,8 @@ fn run() -> eframe::Result {
             lcc_brand::DISPLAY_NAME,
             options,
             Box::new(move |cc| {
+                opening.done();
+                let setting_up = steps::Step::begin("setting up the app");
                 // opened files that arrive from now on wake the window, which takes them as drops
                 let opened_ctx = cc.egui_ctx.clone();
                 lcc_opendocs::set_waker(move || opened_ctx.request_repaint());
@@ -2119,6 +2137,8 @@ fn run() -> eframe::Result {
                 let window_device = offers_window_device(lcc_brand::env("GPU_WINDOW").as_deref(), display.is_hdr(), HDR_WINDOW_GUARD);
                 let window_textures = cc.wgpu_render_state.as_ref().filter(|_| gpu_on && window_device).map(offer_window_device);
                 window_gpu::set_context(&cc.egui_ctx);
+                setting_up.done();
+                first_frame().prepare();
                 Ok(Box::new(App(
                     app,
                     writer,

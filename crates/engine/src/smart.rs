@@ -215,7 +215,7 @@ pub fn encode_with(img: &Rgb32f, info: Option<&SourceInfo>, headroom: f32) -> Re
 }
 
 /// [`encode_with`] for a source whose camera look is the fit of `look` ([`crate::camera_preview::FitGen::look_version`]:
-/// processes V1 to V14 keep an older fit than V17's).
+/// a photo keeps the fit of its process, V1 to V16's, V17's or V18's).
 pub fn encode_for(img: &Rgb32f, info: Option<&SourceInfo>, headroom: f32, look: u32) -> Result<Vec<u8>, String> {
     encode_as_for(img, info, &SMART, headroom, look)
 }
@@ -655,8 +655,9 @@ fn header_headroom(head: &serde_json::Value) -> f32 {
 /// headroom than the photo's decode now takes (`headroom`, stops; `None`: not a raw, not checked).
 ///
 /// `look` is the fit the photo's decode makes ([`crate::camera_preview::FitGen::look_version`]), `None` when it takes
-/// no per-file look. A photo on processes V1 to V9 keeps the fit of [`crate::camera_preview::LOOK_VERSION_V14`]: its
-/// proxy is current only at exactly that fit (a V17 build's newer one would show a look the photo doesn't have).
+/// no per-file look. A photo on processes V1 to V16 keeps the fit of [`crate::camera_preview::LOOK_VERSION_V14`], one on
+/// V17 that of [`crate::camera_preview::LOOK_VERSION_V17`]: its proxy is current only at exactly that fit (a newer one
+/// would show a look the photo doesn't have).
 pub fn is_stale_for(path: &Path, look: Option<u32>, headroom: Option<f32>) -> bool {
     header_of(path).is_some_and(|h| {
         header_encode_version(&h) < ENCODE_VERSION
@@ -712,7 +713,7 @@ pub fn look_checked(dir: &Path) -> bool {
     let (Some(look), Some(enc)) = (versions.next(), versions.next()) else { return false };
     // (a marker from before linear DNGs were checked has no third number)
     let linear = versions.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0) >= crate::linear_dng::VERSION;
-    // (the fourth: the fit processes V1 to V14 keep; a marker written before it was recorded checks the folder once
+    // (the fourth: the fit processes V1 to V16 keep; a marker written before it was recorded checks the folder once
     // more, for the proxies of those photos a build fitted with V17's look)
     let v14 = versions.next().and_then(|v| v.parse::<u32>().ok()) == Some(crate::camera_preview::LOOK_VERSION_V14);
     match (look.parse::<u64>(), enc.parse::<u64>()) {
@@ -991,11 +992,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A proxy records the camera-look fit it was made with: a photo on processes V1 to V9 takes exactly the fit of
-    /// LOOK 22 (one a V17 build fitted with its newer look is stale for it), a V17 photo the current fit or a newer one.
+    /// A proxy records the camera-look fit it was made with: a photo on processes V1 to V16 takes exactly the fit of LOOK 32
+    /// and one on V17 exactly that of 33 (a newer look is stale for them), a V18 photo the current fit or a newer one.
     #[test]
     fn a_proxy_is_current_only_for_the_fit_of_its_photos_process() {
-        use crate::camera_preview::{LOOK_VERSION, LOOK_VERSION_V14};
+        use crate::camera_preview::{LOOK_VERSION, LOOK_VERSION_V14, LOOK_VERSION_V17};
         let dir = temp("fitgen");
         let img = lcc_scenes::demo_library()[0].render(32, 20);
         let (old, cur, newer) = (dir.join("old.lcsp"), dir.join("cur.lcsp"), dir.join("newer.lcsp"));
@@ -1006,6 +1007,12 @@ mod tests {
         assert!(!is_stale_for(&old, v8, None) && is_stale_for(&old, v9, None));
         assert!(is_stale_for(&cur, v8, None) && !is_stale_for(&cur, v9, None));
         assert!(is_stale_for(&newer, v8, None) && !is_stale_for(&newer, v9, None), "a newer build's proxy is left alone");
+        // the fit of V17 between them: a proxy a V17 build made stays its photo's, and is rebuilt once the photo is on V18
+        let v17 = dir.join("v17.lcsp");
+        std::fs::write(&v17, encode_for(&img, None, 0.0, LOOK_VERSION_V17).unwrap()).unwrap();
+        let want = Some(LOOK_VERSION_V17);
+        assert!(!is_stale_for(&v17, want, None) && is_stale_for(&v17, v8, None) && is_stale_for(&v17, v9, None));
+        assert!([&old, &cur, &newer].into_iter().all(|p| is_stale_for(p, want, None)));
         assert!(!is_stale_for(&old, None, None) && !is_stale_for(&cur, None, None), "no per-file look: never stale for it");
         let _ = std::fs::remove_dir_all(&dir);
     }

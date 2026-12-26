@@ -477,12 +477,17 @@ pub fn choice_profile(id: &str) -> Option<std::sync::Arc<lcc_raw::dcp::Dcp>> {
 /// The camera profile photo `p` develops with, as the catalog knows the photo (its choice and camera): `None` for a
 /// photo not developed from raw data, the app's own colour, or a camera without a profile.
 pub fn photo_profile(p: &lcc_catalog::Photo) -> Option<std::sync::Arc<lcc_raw::dcp::Dcp>> {
+    photo_profile_with(p, &p.develop)
+}
+
+/// [`photo_profile`] of photo `p` developed with `settings` instead of its own.
+pub(crate) fn photo_profile_with(p: &lcc_catalog::Photo, settings: &lcc_develop::DevelopSettings) -> Option<std::sync::Arc<lcc_raw::dcp::Dcp>> {
     if !p.develops_raw() {
         return None;
     }
     // a DNG carries its own colour matrices (no per-photo JPEG fit), which a DNG-only calibration serves (#1119)
     let own_matrix = p.format.eq_ignore_ascii_case("dng");
-    lcc_raw::dcp::resolve_camera_file(&p.develop.profile.camera, &p.meta.camera, own_matrix)
+    lcc_raw::dcp::resolve_camera_file(&settings.profile.camera, &p.meta.camera, own_matrix)
 }
 
 /// Whether photo `p` develops "As profile": its camera profile has a look of its own and the photo keeps it (the

@@ -495,12 +495,12 @@ pub fn decode_reporting(bytes: &[u8]) -> lcc_raw::Result<(lcc_raw::RawImage, Use
 }
 
 /// [`decode`] as a photo on process number `process` reads a file: processes V1 to V14 read a Sony "12-bit uncompressed"
-/// ARW's levels as they always did ([`lcc_raw::decode_v8_levels`]), V17 as `lcc-raw` now reads them. Another decoder's
+/// ARW's levels as they always did ([`lcc_raw::decode_v8_levels`]), V17 on as `lcc-raw` now reads them. Another decoder's
 /// choice is the same for every process.
 pub fn decode_at(bytes: &[u8], process: u32) -> lcc_raw::Result<lcc_raw::RawImage> {
     let read = match crate::camera_preview::FitGen::of_process(process) {
         crate::camera_preview::FitGen::V14 => lcc_raw::decode_v8_levels,
-        crate::camera_preview::FitGen::Current => lcc_raw::decode,
+        crate::camera_preview::FitGen::V17 | crate::camera_preview::FitGen::Current => lcc_raw::decode,
     };
     decode_reporting_with(bytes, read).map(|(r, _)| r)
 }

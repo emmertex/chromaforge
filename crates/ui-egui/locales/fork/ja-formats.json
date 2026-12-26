@@ -423,6 +423,7 @@
   "{n} backups there can't be used: {why}": "その場所にある {n} 件のバックアップは使用できません：{why}",
   "{n} change{} saved in memory but not written to disk: {e}\n{app} retries automatically; quitting now would lose {}.": "{n}件の変更{:.0}をディスクに保存できません：{e}\n自動で再試行します。終了すると変更が失われます{:.0}",
   "{n} change{} saved in memory but not written to disk: {e}. {app} will retry": "{n}件の変更{:.0}はメモリに保存しましたが、ディスクには書き込めていません：{e}。{app}が再試行します",
+  "{n} chart patches are too bright to read and were left out. For the best profile, photograph the chart about one stop darker.": "チャートの{n}個のパッチが明るすぎるため除外されました。最良のプロファイルにするには、チャートを約1段暗く撮影してください。",
   "{n} collections": "{n} 個のコレクション",
   "{n} earlier template files were left out (the first ones were read)": "以前のテンプレートファイル {n} 件を除外しました（先頭のものは読み込み済み）",
   "{n} earlier templates were left out: there is no room for more user templates": "以前のテンプレート {n} 件を除外しました: ユーザーテンプレートの空きがありません",

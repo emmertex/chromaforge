@@ -379,6 +379,12 @@ pub enum Process {
     /// Calibration moves each ProPhoto primary in CIE xy around white as Lightroom Classic does (hue turns it,
     /// Saturation scales its distance from white), measured on Lightroom Classic's charts.
     V17,
+    /// A raw whose starting colour is learnt from its camera JPEG keeps the colours the photo shows too little of: the
+    /// fitted colour matrix is held to the camera model's standard colour where the photo leaves it open
+    /// (`lcc_engine`'s `camera_preview::STANDARD_PULL`). In a photo of navy, white and skin alone the matrix was free to
+    /// turn red into purple. The rendering itself is V17's, and so is the colour of every photo that isn't fitted to its
+    /// JPEG or whose camera has no standard colour in the camera database.
+    V18,
 }
 
 /// How much of the AI-denoised picture to mix in for a Denoise slider fraction `a` (0 to 1) under
@@ -399,13 +405,14 @@ pub fn denoise_weight(process: Process, a: f32) -> f32 {
         | Process::V14
         | Process::V15
         | Process::V16
-        | Process::V17 => 1.0 - (1.0 - a).powi(3),
+        | Process::V17
+        | Process::V18 => 1.0 - (1.0 - a).powi(3),
     }
 }
 
 impl Process {
     /// Every process, oldest first.
-    pub const ALL: [Process; 17] = [
+    pub const ALL: [Process; 18] = [
         Process::V1,
         Process::V2,
         Process::V3,
@@ -423,8 +430,9 @@ impl Process {
         Process::V15,
         Process::V16,
         Process::V17,
+        Process::V18,
     ];
-    pub const LATEST: Process = Process::V17;
+    pub const LATEST: Process = Process::V18;
 
     pub const fn version(self) -> ProcessVersion {
         match self {
@@ -445,6 +453,7 @@ impl Process {
             Process::V15 => ProcessVersion(15),
             Process::V16 => ProcessVersion(16),
             Process::V17 => ProcessVersion(17),
+            Process::V18 => ProcessVersion(18),
         }
     }
 }

@@ -60,7 +60,7 @@ Up to 48 of the selected photos are tiled. Click a photo to make it the active o
 - With `Shift`, a click, the wheel, a pinch or a drag works on every photo at once: all take the same zoom and the same place in the picture.
 - `Z`, `Space`, **Zoom In**, **Zoom Out**, **Zoom to Fit** and **Zoom 100%** act on the active photo only.
 - **Fit All**, above the photos while any of them is zoomed, shows them all whole again. Adding or removing a photo does the same.
-- A zoomed photo marked **Preview** is not drawn from its own pixels yet. Of the HDR photos shown in HDR, only the active one gets sharp detail; the others keep the mark until you make them active.
+- A zoomed photo marked **Preview** is not drawn from its own pixels yet. Zoomed photos are sharpened one after another, the active one first, HDR photos shown in HDR too, so with several of them it takes a while.
 - The zoom is kept while you survey the same photos, and is not saved. The zoom of the loupe, Develop and Compare stays as it was.
 
 **Loading ahead:** once Survey has drawn its photos, it reads their originals one after another, the active one first, so that zooming in is quicker. It reads as many as memory allows and leaves some free for other apps; the rest are read when you zoom into them. To let more load ahead, choose a higher **Memory for caches** in **Settings ▸ Performance** (no restart needed): see [Performance](../../platforms/performance/#rendering). The web version does not load ahead. While Survey is open the app uses several GB more, depending on **Memory for caches**; leaving Survey frees it (after HDR photos some of it stays in use).

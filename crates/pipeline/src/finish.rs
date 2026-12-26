@@ -599,7 +599,8 @@ impl FinishParams {
             | Process::V14
             | Process::V15
             | Process::V16
-            | Process::V17 => true,
+            | Process::V17
+            | Process::V18 => true,
         };
         let particles = if effects && finite_frame && v7 { crate::grain::GrainParams::new(&s.grain, px_per_long) } else { None };
         let grain = (s.grain.amount > 0.0 && effects && finite_frame && !v7).then(|| {
@@ -770,7 +771,7 @@ pub fn shown_tone(s: &DevelopSettings, info: &SourceInfo) -> Option<ToneMap> {
 /// (0.22 vs 0.25; 0.40 before). Lightness is unchanged. HDR renders keep the tone on luminance (not measured). A raw
 /// without a camera tone takes the same base curve ([`ToneMap::lrc_default`]) on luminance: its colour isn't measured.
 fn tone_per_channel(s: &DevelopSettings, info: &SourceInfo, peak: f32) -> Option<[[[f32; 3]; 3]; 2]> {
-    let lrc_base = s.process.process() == Process::V17
+    let lrc_base = s.process.process() >= Process::V17
         && peak <= 1.0
         && tones_as_raw(s, info)
         // (a base curve the photo selects replaces the camera's tone: `base_tone_at` returns its film tone)
@@ -834,13 +835,13 @@ fn base_tone_at(s: &DevelopSettings, info: &SourceInfo, peak: f32, lrc_hdr: bool
                 None => ToneMap::display_hdr(contrast, l.whites, blacks, peak),
             }
         }
-        // V17: an SDR display-referred source's Exposure up, Whites and Blacks follow Lightroom Classic's
-        Process::V17 if !raw && peak <= 1.0 => ToneMap::display_lrc(contrast, l.whites, blacks, l.exposure),
+        // V17 on: an SDR display-referred source's Exposure up, Whites and Blacks follow Lightroom Classic's
+        Process::V17 | Process::V18 if !raw && peak <= 1.0 => ToneMap::display_lrc(contrast, l.whites, blacks, l.exposure),
         // an HDR render of a raw unrolls the SDR curve's shoulder up to the headroom. Display-referred sources
         // (float TIFFs, JPEGs) keep the older HDR curve: it already matched LrC's within 0.2 EV on float TIFF charts,
         // and the LrC raw tone put them 0.4-0.7 EV too bright
-        Process::V17 if lrc_hdr && raw && peak > 1.0 => ToneMap::hdr_from_sdr(&v9(1.0), peak),
-        Process::V17 => v9(peak),
+        Process::V17 | Process::V18 if lrc_hdr && raw && peak > 1.0 => ToneMap::hdr_from_sdr(&v9(1.0), peak),
+        Process::V17 | Process::V18 => v9(peak),
     }
 }
 
@@ -1955,7 +1956,7 @@ mod tests {
         let plain = crate::tone::CameraTone::new(knots).unwrap();
         let raw = SourceInfo { raw: true, camera_tone: Some(plain.under_default_curve()), ..Default::default() };
         let v9 = DevelopSettings::default();
-        assert_eq!(v9.process.process(), Process::V17);
+        assert!(v9.process.process() >= Process::V17);
         let [to, from] = tone_per_channel(&v9, &raw, 1.0).expect("V9 raw under a profile without a curve");
         let v8 = DevelopSettings { process: Process::V8.version(), ..DevelopSettings::default() };
         assert!(tone_per_channel(&v8, &raw, 1.0).is_none(), "V8 unchanged");
@@ -1987,7 +1988,7 @@ mod tests {
     fn v9_raw_without_a_camera_tone_takes_lightrooms_base_tone() {
         let dng = SourceInfo { raw: true, camera_tone: None, ..Default::default() };
         let v9 = DevelopSettings::default();
-        assert_eq!(v9.process.process(), Process::V17);
+        assert!(v9.process.process() >= Process::V17);
         let g = crate::tone::GREY;
         let lrc = crate::tone::lrc_base(g);
         let tone = base_tone(&v9, &dng, 1.0);

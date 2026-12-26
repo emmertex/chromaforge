@@ -15,6 +15,9 @@ To prevent native crashes in unused drivers (e.g., Windows 11 Intel UHD 630 `igv
 | macOS | Metal |
 | Linux / BSD | Vulkan (window list includes GL for eframe default; no GL compiled) |
 
+### A Start That Shows No Window
+The log file gets a `start-up: <step>: started` line before each window renderer probe (Windows), each listing of graphics cards for editing at start-up, and each main-thread step up to the first frame on screen, then a second line when it ends. A step with no second line is where the start stopped. Steps run on several threads, so look for every unfinished one, not only the last line (`lcc_gpu::steps`). A window that is minimised or hidden draws no frame, so its first-frame steps stay open until it is shown.
+
 ### Env Overrides (Read at Launch)
 - `CHROMAFORGE_GPU_BACKEND=dx12 | vulkan | metal | gl | auto | off` (or comma list): overrides window + compute (`off` disables compute GPU only; unknown/uncompiled backends like `gl` warn and skip). Falls back to `WGPU_BACKEND`.
 - `CHROMAFORGE_GPU=0`: disables GPU rendering, AI Denoise, face GPU models, and SAM 3 Metal (window unaffected).

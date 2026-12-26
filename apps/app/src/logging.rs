@@ -588,6 +588,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A file that refuses writes (here opened for reading; a full disk is the same to the sink)
+    /// is dropped, and logging goes on.
+    #[test]
+    fn a_log_file_that_cannot_be_written_stops_nothing() {
+        let dir = temp_dir("unwritable");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("read-only.log");
+        std::fs::write(&path, "").expect("file");
+        let logger = AppLogger::new(Filter::parse(DEFAULT_FILTER), false);
+        logger.sink.lock().unwrap_or_else(PoisonError::into_inner).attach(File::open(&path).expect("open"));
+        record(&logger, log::Level::Info, "app", "start-up: a step: started");
+        record(&logger, log::Level::Info, "app", "start-up: a step: done in 1 ms");
+        assert_eq!(read(&path), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_logger_filters_records_and_writes_them_to_the_attached_file() {
         use log::Log;

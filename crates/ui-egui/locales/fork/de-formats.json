@@ -423,6 +423,7 @@
   "{n} backups there can't be used: {why}": "Dort nicht verwendbare Sicherungen: {n}. {why}",
   "{n} change{} saved in memory but not written to disk: {e}\n{app} retries automatically; quitting now would lose {}.": "Ungespeicherte Änderungen: {n}{0:.0} im Arbeitsspeicher, aber nicht auf dem Datenträger: {e}\n{app} versucht es automatisch erneut; beim Beenden gingen diese Änderungen verloren.{1:.0}",
   "{n} change{} saved in memory but not written to disk: {e}. {app} will retry": "Änderungen nur im Arbeitsspeicher gespeichert: {n}{:.0}: {e}. {app} versucht es erneut",
+  "{n} chart patches are too bright to read and were left out. For the best profile, photograph the chart about one stop darker.": "{n} Farbfelder der Karte sind zu hell und wurden ausgelassen. Für das beste Profil fotografieren Sie die Karte etwa eine Blendenstufe dunkler.",
   "{n} collections": "{n} Sammlungen",
   "{n} earlier template files were left out (the first ones were read)": "{n} frühere Vorlagendateien wurden ausgelassen (die ersten wurden gelesen)",
   "{n} earlier templates were left out: there is no room for more user templates": "{n} frühere Vorlagen wurden ausgelassen: Für weitere eigene Vorlagen ist kein Platz",
