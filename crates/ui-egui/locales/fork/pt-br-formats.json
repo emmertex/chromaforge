@@ -233,6 +233,7 @@
   "Photos: {photos}. Pages: {pages}.": "Fotos: {photos}. Páginas: {pages}.",
   "Picks to unflag: {n}": "Escolhidas a desmarcar: {n}",
   "Pixel Shift: {reason}": "Pixel Shift: {reason}",
+  "Pixel-shift series from {camera} are not supported yet: only the Nikon Z 8 has been measured": "Séries Pixel Shift da {camera} ainda não são compatíveis: apenas a Nikon Z 8 foi medida",
   "Place at {name}": "Colocar em {name}",
   "Plug-ins were given only the first {given} exported files; {left} were not.": "Os plug-ins receberam apenas os primeiros {given} arquivos exportados; {left} ficaram de fora.",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "Predefinição: {name}. Máscaras de IA ignoradas que esta versão não consegue calcular: {masks}",

@@ -1309,6 +1309,29 @@ fn the_first_16_frames_of_a_32_shot_series_are_not_taken_for_a_16_shot_series() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The pixel-shift figures the merge uses (the placement table, the noise level, the camera-filled rows) are the Z 8's:
+/// a complete series of another body is refused by name, and nothing is written.
+#[test]
+fn a_series_from_a_body_that_has_not_been_measured_is_refused_by_name() {
+    let dir = std::env::temp_dir().join(format!("lcc-ps-body-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session::new().with_fs();
+    let other = mode_series(&mut s, &dir, "z9", 16, 16);
+    for (_, path) in &other {
+        let mut bytes = std::fs::read(path).unwrap();
+        let at = bytes.windows(9).position(|w| w == b"NIKON Z 8").unwrap();
+        bytes[at..at + 9].copy_from_slice(b"NIKON Z 9");
+        std::fs::write(path, bytes).unwrap();
+    }
+    let refused = s.plan_pixel_shift_checked(&other).unwrap_err();
+    assert!(matches!(&refused, crate::merge::PixelShiftRefusal::UnsupportedCamera { camera } if camera.contains("Z 9")), "{refused:?}");
+    let ids: Vec<u64> = other.iter().map(|(id, _)| id.0).collect();
+    let err = s.execute("merge.pixelShift", &json!({"ids": ids})).unwrap_err().to_string();
+    assert!(err.contains("NIKON Z 9"), "{err}");
+    assert!(std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).all(|e| e.file_name().to_string_lossy().ends_with(".nef")), "no file written");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A merged DNG whose XMP says how it was made.
 fn merged_dng_made(registration: Option<lcc_raw::merge_provenance::Registration>) -> Vec<u8> {
     use lcc_geom::Orientation;

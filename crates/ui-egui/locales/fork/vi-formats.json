@@ -264,6 +264,7 @@
   "Photos: {photos}. Pages: {pages}.": "Ảnh: {photos}. Trang: {pages}.",
   "Picks to unflag: {n}": "Ảnh chọn sẽ bỏ cờ: {n}",
   "Pixel Shift: {reason}": "Pixel Shift: {reason}",
+  "Pixel-shift series from {camera} are not supported yet: only the Nikon Z 8 has been measured": "Chưa hỗ trợ chuỗi Pixel Shift từ {camera}: mới chỉ đo Nikon Z 8",
   "Place at {name}": "Đặt tại {name}",
   "Plug-ins were given only the first {given} exported files; {left} were not.": "Các plugin chỉ nhận được {given} tệp đã xuất đầu tiên; {left} tệp không được chuyển.",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "Thiết lập sẵn: {name}. Đã bỏ qua mặt nạ AI mà bản dựng này không tính được: {masks}",

@@ -244,6 +244,7 @@
   "Photos: {photos}. Pages: {pages}.": "Kuvia: {photos}. Sivuja: {pages}.",
   "Picks to unflag: {n}": "Liputuksen poistettavat valinnat: {n}",
   "Pixel Shift: {reason}": "Pixel Shift: {reason}",
+  "Pixel-shift series from {camera} are not supported yet: only the Nikon Z 8 has been measured": "Kameran {camera} Pixel Shift -sarjoja ei vielä tueta: vain Nikon Z 8 on mitattu",
   "Place at {name}": "Sijoita kohteeseen {name}",
   "Plug-ins were given only the first {given} exported files; {left} were not.": "Laajennuksille annettiin vain {given} ensimmäistä vietyä tiedostoa; {left} jäi antamatta.",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "Esiasetus: {name}. Ohitetut tekoälymaskit, joita tämä versio ei osaa laskea: {masks}",

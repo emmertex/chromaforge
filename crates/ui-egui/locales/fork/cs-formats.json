@@ -238,6 +238,7 @@
   "Photos: {photos}. Pages: {pages}.": "Fotografie: {photos}. Stránky: {pages}.",
   "Picks to unflag: {n}": "Vybrané k odznačení: {n}",
   "Pixel Shift: {reason}": "Pixel Shift: {reason}",
+  "Pixel-shift series from {camera} are not supported yet: only the Nikon Z 8 has been measured": "Série Pixel Shift z fotoaparátu {camera} zatím nejsou podporovány: proměřen byl jen Nikon Z 8",
   "Place at {name}": "Umístit do: {name}",
   "Plug-ins were given only the first {given} exported files; {left} were not.": "Zásuvné moduly dostaly jen prvních {given} exportovaných souborů; {left} jich nedostaly.",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "Přednastavení: {name}. Přeskočené masky AI, které toto sestavení neumí vypočítat: {masks}",

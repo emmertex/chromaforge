@@ -118,6 +118,9 @@ pub enum PixelShiftRefusal {
     /// A series with a shot count that has not been measured.
     #[error("Pixel Shift: {0}-shot series are not supported yet")]
     Unsupported(u16),
+    /// A series from a body whose pixel shift has not been measured ([`lcc_merge::pixelshift::measured_camera`]).
+    #[error("Pixel Shift: series from {camera} are not supported yet: only the Nikon Z 8 has been measured")]
+    UnsupportedCamera { camera: String },
 }
 
 /// Where a merge writes its result before a free name is looked for: next to the first source, or in `output_dir`.
@@ -1523,6 +1526,12 @@ impl Session {
             return Err(PixelShiftRefusal::Unsupported(shots));
         }
         let series = detect(&headers).map_err(PixelShiftRefusal::Series)?;
+        // the series is of one camera (or `detect` refused it)
+        let camera = headers.first().and_then(|h| h.camera.as_deref()).unwrap_or_default();
+        if !lcc_merge::pixelshift::measured_camera(camera) {
+            let camera = if camera.is_empty() { "an unnamed camera".to_string() } else { camera.to_string() };
+            return Err(PixelShiftRefusal::UnsupportedCamera { camera });
+        }
         let ordered: Vec<(PhotoId, String)> = series.order.iter().map(|&i| sources[i].clone()).collect();
         let frames = series
             .order

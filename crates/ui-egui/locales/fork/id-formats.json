@@ -243,6 +243,7 @@
   "Photos: {photos}. Pages: {pages}.": "Foto: {photos}. Halaman: {pages}.",
   "Picks to unflag: {n}": "Pilihan yang tandanya dihapus: {n}",
   "Pixel Shift: {reason}": "Pixel Shift: {reason}",
+  "Pixel-shift series from {camera} are not supported yet: only the Nikon Z 8 has been measured": "Seri Pixel Shift dari {camera} belum didukung: baru Nikon Z 8 yang sudah diukur",
   "Place at {name}": "Tempatkan di {name}",
   "Plug-ins were given only the first {given} exported files; {left} were not.": "Plug-in hanya menerima {given} file pertama yang diekspor; {left} tidak diberikan.",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "Preset: {name}. Mask AI yang dilewati karena build ini tidak dapat menghitungnya: {masks}",
