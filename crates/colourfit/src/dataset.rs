@@ -146,11 +146,7 @@ fn develop_ours(path: &Path, reg: usize) -> std::result::Result<Ours, String> {
     let bytes = read_file(path)?;
     let mut raw = lcc_raw::decode(&bytes).map_err(|e| format!("raw decode failed: {e}"))?;
     // the raw's own lens corrections, as far as the app applies them to the file by default
-    let mut lens = lcc_engine::files::embedded_lens(&raw.info());
-    if let Some(l) = &mut lens {
-        l.on_by_default &= !lcc_raw::read_sensor_window(&bytes, [raw.active_area.width, raw.active_area.height]).may_be_a_smaller_area();
-    }
-    if !crate::fit::real::lens_on_by_default(path, lens.as_ref()) {
+    if !crate::fit::real::lens_applied_by_default(path, &bytes, &raw) {
         raw.opcodes.list3.retain(|op| !op.is_lens_correction());
     }
     drop(bytes);

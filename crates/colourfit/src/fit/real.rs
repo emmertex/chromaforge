@@ -51,6 +51,16 @@ pub(crate) fn lens_on_by_default(path: &Path, lens: Option<&lcc_develop::Embedde
     lcc_catalog::model::lens_correction_built_in(format, lens)
 }
 
+/// Whether the app applies a decoded raw's (`bytes`, read from `path`) own lens corrections by default.
+pub(crate) fn lens_applied_by_default(path: &Path, bytes: &[u8], raw: &lcc_raw::RawImage) -> bool {
+    let mut lens = lcc_engine::files::embedded_lens(&raw.info());
+    if let Some(l) = &mut lens {
+        // (a camera's correction does not start on for a frame that may not be its whole image area)
+        l.on_by_default &= !lcc_raw::read_sensor_window(bytes, [raw.active_area.width, raw.active_area.height]).may_be_a_smaller_area();
+    }
+    lens_on_by_default(path, lens.as_ref())
+}
+
 /// The raw in `bytes` (read from `path`) as the app decodes a photo nobody has edited, with camera choice `camera`,
 /// and whether its lens corrections are on for such a photo.
 pub(crate) fn load(path: &Path, bytes: &[u8], edge: usize, camera: &str) -> Result<(lcc_raster::Rgb32f, lcc_pipeline::SourceInfo, bool)> {

@@ -19,10 +19,7 @@ const CHROMA_EDGES: [f32; 3] = [8.0, 20.0, 40.0];
 
 /// CIE L*a*b* (D50) of XYZ D50.
 pub fn lab(xyz: [f32; 3]) -> [f32; 3] {
-    const W: [f32; 3] = [0.9642, 1.0, 0.8249];
-    let f = |t: f32| if t > 216.0 / 24389.0 { t.cbrt() } else { (24389.0 / 27.0 * t + 16.0) / 116.0 };
-    let (fx, fy, fz) = (f(xyz[0] / W[0]), f(xyz[1] / W[1]), f(xyz[2] / W[2]));
-    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+    lcc_color::lab::xyz_d50_to_lab(xyz.map(f64::from)).map(|v| v as f32)
 }
 
 fn bin_of(xyz: [f32; 3]) -> usize {
