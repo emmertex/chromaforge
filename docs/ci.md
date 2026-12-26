@@ -1,15 +1,15 @@
 # CI and landing changes
 
-> **Last updated:** 2026-11-29 (`CHROMAFORGE_SKIP_LAN_TESTS` via `lcc_testkit::lan_tests`)
+> **Last updated:** 2026-12-24 (code-owner approval and the `release` PR, as the rulesets have them)
 
 ## Branch & PR workflow (`staging` → `main` → `release`)
 
-- **Default branch**: `staging`. Open PRs against `staging`, enable auto-merge (`gh pr merge <n> --repo <owner>/<repo> --auto --merge`). PRs to `staging` run fast gate only (no tests).
-- **Batching to `main`**: open batch PR `staging` → `main` (`gh pr create --base main --head staging --fill`), auto-merge. Runs full gate + SIL.
-- **Rulesets** protect `refs/heads/main` and `refs/heads/staging` explicitly (never `~DEFAULT_BRANCH`): no force-push, no delete, PR required (0 approvals, merge commits), `"Linux (cargo xtask ci)"` must pass.
+- **Default branch**: `staging`. Open PRs against `staging`. PRs to `staging` run fast gate only (no tests), so don't enable auto-merge on them: whoever merges reads the diff first.
+- **Batching to `main`**: open batch PR `staging` → `main` (`gh pr create --base main --head staging --fill`), enable auto-merge (`gh pr merge <n> --repo <owner>/<repo> --auto --merge`); only this PR uses it. Runs full gate + SIL.
+- **Rulesets** protect `refs/heads/main` and `refs/heads/staging` explicitly (never `~DEFAULT_BRANCH`): no force-push, no delete, PR required (no approvals except as below, merge commits), `"Linux (cargo xtask ci)"` must pass. A PR touching a code-owned path ([`CODEOWNERS`](../.github/CODEOWNERS)) also needs a code owner's approval.
 - **`staging`, `main`, `release` are permanent**: never `--delete-branch`, never use `main` as a PR head.
 - **Urgent fixes on `main`**: branch `fix/...` from `main`, PR to `main`, then sync back via throwaway branch (`git switch -c sync/main-to-staging-<date> origin/main` → PR to `staging`).
-- **`release` branch**: `release-source.yml` rejects PRs whose tree differs from `main` tip. Dispatch CI on commit (all 3 OSes green), verify green Nightly ancestor, then push to `release` (`release.yml` skips re-running CI).
+- **`release` branch**: `release-source.yml` rejects PRs whose tree differs from `main` tip. Dispatch CI on commit (all 3 OSes green), verify green Nightly ancestor, then merge a PR into `release`, which needs one approval from someone other than the author and the last pusher ([`release-process.md`](release-process.md); `release.yml` skips re-running CI).
 
 ## Gate matrix
 
@@ -36,7 +36,7 @@
 ## Fuzzing & loopback mocks
 
 - **Nightly fuzz** (`.github/workflows/fuzz.yml`): `cargo xtask fuzz all --parallel --secs 1800` across `raw`, `tiff`, `codecs`, `meta`, `develop`, `lightroom`, `peer`; crashes uploaded as `fuzz-crashes` (`target/fuzz/crashes/`, `logs/`). Fold crash inputs into SIL hostile-input tables.
-- **No external network in tests**: in-process `127.0.0.1` `TcpListener` mocks for genfill (`crates/genfill/src/cloud/mock.rs`, `tests_hostile.rs`), Immich (`crates/immich/src/tests.rs`, `tests_immich_sync.rs`), IPP (`crates/print/testprinter.rs`, `tests_mockprinter.rs`), slideshow (SIL).
+- **No external network in tests**: in-process `127.0.0.1` `TcpListener` mocks for genfill (`crates/genfill/src/cloud/mock.rs`, `tests_hostile.rs`), Immich (`crates/immich/src/tests.rs`, `tests_immich_sync.rs`), IPP (`crates/print/src/testprinter.rs`, `tests_mockprinter.rs`), slideshow (SIL).
 
 ## Nightly & release gate (`.github/workflows/nightly.yml`, 03:17 UTC)
 

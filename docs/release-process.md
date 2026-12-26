@@ -5,7 +5,7 @@ Workflow: [`.github/workflows/release.yml`](../.github/workflows/release.yml) (r
 ## Permissions & Rules
 
 - `release` environment (all signing secrets) is restricted to `release` branch; `release` ruleset forbids deletion/force-push and requires PR review (admin `emmertex` can bypass via `gh pr merge --admin`).
-- [`.github/CODEOWNERS`](../.github/CODEOWNERS) owns `.github/workflows/`, `.github/scripts/`, `packaging/`, `xtask/` (review required on `main`).
+- [`.github/CODEOWNERS`](../.github/CODEOWNERS) owns `.github/workflows/`, `.github/scripts/`, `packaging/`, `xtask/` (review required on `main` and `staging`).
 - Manual dispatch: `gh workflow run release.yml --ref <branch> -f dry_run=true` (`-f only=<comma-list>` from `macos,windows,linux,flatpak,android,web,riscv64,freebsd`) runs unsigned with no draft/upload. `dry_run=false` works only on `release`.
 
 ## Release Steps

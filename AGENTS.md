@@ -5,15 +5,16 @@ Chromaforge: clean-room, Rust-first photo library + non-destructive raw develope
 - **Upstream is ideas-only:** never take upstream code/PRs/commits/patches/merges regardless of licence. Write original code. Divergences: Rust-first (not pure Rust), black-box measurement of other apps (incl. Lightroom) may ship as fitted data.
 
 ## Session start
-1. [`docs/status.md`](docs/status.md) → named plan (`plan/` is gitignored) + crate docs. Only ask if the plan says it's the user's call.
+1. [`docs/status.md`](docs/status.md) + the crate docs.
 2. [`docs/target-app-parity.md`](docs/target-app-parity.md) + [`docs/raw-parity.md`](docs/raw-parity.md): downgrade wrong ✅ rows to 🟡.
 3. Pick work from [`docs/gaps.md`](docs/gaps.md) (`B` = beta blocker); tracker: [`docs/parity-checklist.md`](docs/parity-checklist.md). Update rows + gap + parity numbers in the same commit; `cargo xtask parity` verifies.
 
 ## How work lands
-- PRs target `staging` (default branch), never `main`. Start from latest `staging`, re-merge before pushing. Full flow: [`docs/ci.md`](docs/ci.md).
+- Before building, read [`CONTRIBUTING.md`](CONTRIBUTING.md) → Pick & Claim; before opening a PR, → Pull Requests, and fill the [PR template](.github/PULL_REQUEST_TEMPLATE.md) (title, `Fixes #<n>`, what was checked).
+- PRs target `staging` (default branch), never `main`. Start from latest `staging`; merging it in again before pushing is best-effort, needed for a conflict (merge, never rebase). Full flow: [`docs/ci.md`](docs/ci.md).
 - Never delete, rename, or force-push `staging`/`main`/`release`; never `--delete-branch` on a PR headed by one.
 - Pre-push: `cargo xtask ci --quick` (+ `cargo xtask sil` if pipeline/develop changed). Don't run full suite locally.
-- Open PR once when ready. Commits: one task id (`M2.3: local Laplacian highlights/shadows`), green states only, end with environment attribution line.
+- Open PR once when ready. Commits: one task id (`M2.3: local Laplacian highlights/shadows`), or `Area: summary` when there is none, green states only, end with environment attribution line.
 
 ## Never crash (outranks features)
 Malformed inputs, bad args, corrupt catalog/settings, full disk → actionable error, never panic. Fix crashes before building on them.
@@ -57,10 +58,9 @@ Malformed inputs, bad args, corrupt catalog/settings, full disk → actionable e
 
 ## Running the app
 - `cargo xtask run -- --control 7980`: app + JSON-lines control server ([`docs/control-protocol.md`](docs/control-protocol.md)). Never use OS-level synthetic input (osascript/cliclick/accessibility).
-- Headless: `cargo run --release -p lcc-cli -- snapshot --demo --script tour.jsonl -o out.png --size 1600x1000`. Compare UI against `plan/lightroom/screenshots/`.
+- Headless: `cargo run --release -p lcc-cli -- snapshot --demo --script tour.jsonl -o out.png --size 1600x1000`.
 - MCP: `cargo run -p lcc-cli -- mcp` (`--demo`/`--connect`; [`docs/mcp.md`](docs/mcp.md)). Quick render: `cargo run -p lcc-cli -- render in.jpg -o out.jpg --set light.exposure=1`.
 - Export via `lcc_engine::export`; UI-only commands in `crates/ui-egui/src/menus.rs`; text boxes use `TextField` (`crates/ui-egui/src/text_field.rs`), not `egui::TextEdit`; unique widget ids; new `egui::Window`s in `crates/ui-egui/windows.json` (`cargo xtask windows`); a new thread start gets an activity row (`docs/background-tasks.md`) or an entry in `crates/engine/threads.json` saying why not (`cargo xtask threads`).
-- Shell: use `/bin/mv -f` and `/bin/cp -f` (`mv`/`cp` are interactive aliases).
 - Nix: `nix build` / `nix develop`.
 - Parallel agents: own git worktree, `CARGO_TARGET_DIR=target/agent-<name>`, control port `18000–19999` (never `7980`), own scratch folder; never `rm -rf` shared paths; delete target dir after; keep every `Cargo.toml` valid (`crates/*` glob).
 
