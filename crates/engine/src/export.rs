@@ -3121,7 +3121,14 @@ fn encode_gain_map_with_quality(
     let hdr_lin: &[[f32; 3]] = hv.as_chunks::<3>().0;
     lap("gain map: SDR to linear", &mut t);
     check()?;
-    let (map, gm) = gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &gainmap::GainMapOptions::default()).map_err(|e| e.to_string())?;
+    // one gain per colour, at half resolution: a bright saturated colour keeps its colour (JPEG only; the
+    // AVIF writer takes a single channel)
+    let options = gainmap::GainMapOptions { multichannel: true, ..Default::default() };
+    let (map, mut gm) = gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &options).map_err(|e| e.to_string())?;
+    // the headroom is what a screen needs to show the picture: no more than the HDR render reaches, however
+    // large a gain is (a channel that is black in the SDR picture only has a large one)
+    let peak = hdr_peak(hdr_lin.get(..w * h).unwrap_or(hdr_lin), w);
+    gm.alternate_headroom = gm.alternate_headroom.min(peak.log2()).max(1e-3);
     drop(sdr_lin);
     lap("gain map: compute", &mut t);
     check()?;
@@ -3139,6 +3146,19 @@ fn encode_gain_map_with_quality(
     });
     lap("gain map: JPEG encode", &mut t);
     r
+}
+
+/// The highest value any colour channel of `hdr` (linear, SDR white = 1, `width` pixels a row) reaches, at
+/// least 1; rows in parallel.
+fn hdr_peak(hdr: &[[f32; 3]], width: usize) -> f32 {
+    let width = width.max(1);
+    let mut rows = vec![1.0f32; hdr.len().div_ceil(width)];
+    lcc_raster::par_rows(&mut rows, 1, |y, peak| {
+        if let (Some(row), Some(peak)) = (hdr.chunks(width).nth(y), peak.first_mut()) {
+            *peak = row.iter().flatten().fold(*peak, |a, &v| a.max(v));
+        }
+    });
+    rows.into_iter().fold(1.0, f32::max)
 }
 
 /// The linear values of an 8-bit image encoded with `trc` (a table of the 256 levels: the same
@@ -7167,6 +7187,50 @@ mod tests {
         assert!(decoded.meta.alternate_headroom > 1.0, "the gain map must survive size limiting");
         let impossible = encode_gain_map_jpeg(&img, &hdr, &ExportOptions { limit_kb: Some(1), ..opts }, None);
         assert!(impossible.is_err_and(|e| e.contains("cannot fit within 1 KB")));
+    }
+
+    /// A `w` x `h` HDR JPEG of one flat picture with a patch in the middle: `sdr` (8-bit codes) and `hdr` (linear) are
+    /// (surround, patch), in the output space `space`.
+    fn patch_jpeg(space: OutputSpace, sdr: ([u8; 3], [u8; 3]), hdr: ([f32; 3], [f32; 3])) -> Vec<u8> {
+        let inside = |x: usize, y: usize| (24..40).contains(&x) && (24..40).contains(&y);
+        let img = Rgba8::from_fn(64, 64, |x, y| {
+            let [r, g, b] = if inside(x, y) { sdr.1 } else { sdr.0 };
+            [r, g, b, 255]
+        });
+        let samples = (0..64 * 64).flat_map(|i| if inside(i % 64, i / 64) { hdr.1 } else { hdr.0 }).collect();
+        let deep = DeepImage { width: 64, height: 64, space, samples: DeepSamples::F32(samples) };
+        let o = ExportOptions { hdr: true, quality: 95, color_space: space, ..Default::default() };
+        encode_gain_map_jpeg(&img, &deep, &o, None).unwrap()
+    }
+
+    /// A highlight that is nearly white in the SDR picture and strongly red in HDR stays red: the map holds one gain
+    /// per colour (a single brightness gain brings it back pale pink).
+    #[test]
+    fn an_hdr_jpeg_keeps_the_colour_of_a_saturated_highlight() {
+        use lcc_codecs::gainmap;
+        for space in [OutputSpace::Srgb, OutputSpace::DisplayP3] {
+            let red = [4.0, 0.2, 0.15];
+            let bytes = patch_jpeg(space, ([128, 128, 128], [255, 232, 232]), ([0.216, 0.216, 0.216], red));
+            let gm = gainmap::read_jpeg(&bytes).unwrap();
+            assert_eq!((gm.gain.channels, gm.gain.width, gm.gain.height), (3, 32, 32), "{space:?}");
+            let d = lcc_codecs::decode(&bytes, lcc_codecs::DecodeOptions::default()).unwrap();
+            let mut lin = d.image.data.clone();
+            gainmap::apply(&mut lin, 64, 64, &gm.gain, &gm.meta, 1.0).unwrap();
+            let got = lin[32 * 64 + 32];
+            for c in 0..3 {
+                assert!((got[c] - red[c]).abs() <= 0.05 + 0.05 * red[c], "{space:?}: {got:?}, not {red:?}");
+            }
+        }
+    }
+
+    /// A channel that is black in SDR but not in HDR has a gain of about five stops, in a picture that reaches
+    /// twice SDR white (one stop): the headroom says one stop, or screens with less than five show it too dark.
+    #[test]
+    fn an_hdr_jpegs_headroom_never_exceeds_the_hdr_peak() {
+        let bytes = patch_jpeg(OutputSpace::Srgb, ([188, 0, 0], [255, 255, 255]), ([0.5, 0.5, 0.0], [2.0, 2.0, 2.0]));
+        let gm = lcc_codecs::gainmap::read_jpeg(&bytes).unwrap();
+        assert!(gm.meta.max[1] > 4.0, "the case has a large gain: {:?}", gm.meta.max);
+        assert!((gm.meta.alternate_headroom - 1.0).abs() < 1e-3, "headroom {}", gm.meta.alternate_headroom);
     }
 
     fn gain_map_pair(w: usize, h: usize) -> (Rgba8, DeepImage) {
