@@ -209,10 +209,7 @@ impl SlicesResource {
                 let vd = VersionedDescriptor::read(&mut r)?;
                 let d = &vd.descriptor;
                 let slices = match d.get("slices") {
-                    Some(Value::List(items)) => items
-                        .iter()
-                        .filter_map(|v| v.as_object().map(slice_from_descriptor))
-                        .collect(),
+                    Some(Value::List(items)) => items.iter().filter_map(|v| v.as_object().map(slice_from_descriptor)).collect(),
                     _ => Vec::new(),
                 };
                 Ok(SlicesResource { version, bounds: d_bounds(d, "bounds").unwrap_or_default(), group_name: d_text(d, "baseName"), slices })
@@ -367,7 +364,8 @@ impl SlicesResource {
                 }
                 if s.color != [0; 4] {
                     let [a, r, g, b] = s.color.map(|v| Value::Integer(i32::from(v)));
-                    d = d.with("bgColor", Value::Descriptor(Descriptor::new("RGBC").with("Rd  ", r).with("Grn ", g).with("Bl  ", b).with("alpha", a)));
+                    d = d
+                        .with("bgColor", Value::Descriptor(Descriptor::new("RGBC").with("Rd  ", r).with("Grn ", g).with("Bl  ", b).with("alpha", a)));
                 }
                 let background = if s.color == [0; 4] { "None" } else { "Clr " };
                 d.with("Nm  ", Value::Text(UnicodeString::new(&s.name)))

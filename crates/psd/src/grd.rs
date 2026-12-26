@@ -178,11 +178,8 @@ pub fn parse(data: &[u8]) -> Result<Vec<GrdGradient>> {
         return Err(PsdError::Unsupported(format!("gradient file version {version} (only version 5, Photoshop 6 and later)")));
     }
     let (vd, _) = VersionedDescriptor::parse_prefix(data.get(6..).unwrap_or_default())?;
-    let out: Vec<GrdGradient> = list(&vd.descriptor, "GrdL")
-        .iter()
-        .take(MAX_GRADIENTS)
-        .filter_map(|v| obj(v.as_object()?, "Grad").map(gradient))
-        .collect();
+    let out: Vec<GrdGradient> =
+        list(&vd.descriptor, "GrdL").iter().take(MAX_GRADIENTS).filter_map(|v| obj(v.as_object()?, "Grad").map(gradient)).collect();
     if out.is_empty() {
         return Err(PsdError::invalid("the gradient file holds no gradients"));
     }

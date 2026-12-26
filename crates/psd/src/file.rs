@@ -364,7 +364,10 @@ impl PsdFile {
         // header, the section lengths, the global mask's and the merged image's compression
         let mut n = 64u64;
         n = n.saturating_add(sum(&mut self.resources.iter().map(|r| r.data.len().saturating_add(r.name.len()).saturating_add(16))));
-        n = n.saturating_add(sum(&mut self.global_blocks.iter().map(|b| b.data.len().saturating_add(b.padding.as_ref().map_or(3, Vec::len)).saturating_add(16))));
+        n = n.saturating_add(sum(&mut self
+            .global_blocks
+            .iter()
+            .map(|b| b.data.len().saturating_add(b.padding.as_ref().map_or(3, Vec::len)).saturating_add(16))));
         for info in self.layer_info.iter().chain(&self.section_layer_info) {
             let padding = info.padding.as_ref().map_or(1, Vec::len) as u64;
             n = n.saturating_add(info.unpadded_len(self.header.version)?).saturating_add(padding);

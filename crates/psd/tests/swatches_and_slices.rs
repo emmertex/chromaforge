@@ -3,9 +3,7 @@
 use lcc_psd::descriptor::{Value, VersionedDescriptor};
 use lcc_psd::grd::{self, GrdColor, GrdGradient, GrdStop};
 use lcc_psd::slices::{SliceRecord, SlicesResource};
-use lcc_psd::{
-    Descriptor, LayerMask, LayerSpec, MaskData, MaskParameters, PixelData, PsdBuilder, PsdFile, Rect,
-};
+use lcc_psd::{Descriptor, LayerMask, LayerSpec, MaskData, MaskParameters, PixelData, PsdBuilder, PsdFile, Rect};
 
 #[test]
 fn every_stop_colour_model_is_written_as_itself() {
@@ -46,9 +44,7 @@ fn v7(d: &Descriptor) -> Vec<u8> {
 fn slices_stored_as_global_objects_are_read() {
     let bounds = Descriptor::new("Rct1").with("Top ", Value::Integer(2)).with("Rght", Value::Integer(30));
     let one = Descriptor::new("slice").with("sliceID", Value::Integer(3)).with("bounds", Value::GlobalObject(bounds.clone()));
-    let d = Descriptor::new("null")
-        .with("bounds", Value::GlobalObject(bounds))
-        .with("slices", Value::List(vec![Value::GlobalObject(one)]));
+    let d = Descriptor::new("null").with("bounds", Value::GlobalObject(bounds)).with("slices", Value::List(vec![Value::GlobalObject(one)]));
     let r = SlicesResource::from_bytes(&v7(&d)).unwrap();
     assert_eq!(r.bounds, [2, 0, 0, 30]);
     assert_eq!(r.slices.len(), 1);
@@ -71,8 +67,7 @@ fn a_mask_built_with_parameters_reads_back_with_them() {
     let mut b = PsdBuilder::new(2, 2);
     b.push_layer(LayerSpec::new("a", 0, 0, 2, 2, PixelData::Rgba8(vec![7; 16])));
     let plain = LayerMask::new(Rect::from_xywh(0, 0, 2, 2), 0, 0);
-    let parameters =
-        MaskParameters { flags: 0, user_density: Some(200), user_feather: Some(1.5), vector_density: None, vector_feather: Some(2.0) };
+    let parameters = MaskParameters { flags: 0, user_density: Some(200), user_feather: Some(1.5), vector_density: None, vector_feather: Some(2.0) };
     let with = LayerMask { parameters: Some(parameters), ..plain.clone() };
     let claims_but_has_none = LayerMask { flags: LayerMask::FLAG_PARAMETERS, ..plain };
     for mask in [with, claims_but_has_none] {
@@ -80,8 +75,10 @@ fn a_mask_built_with_parameters_reads_back_with_them() {
         file.layers_mut()[0].mask = MaskData::Mask(mask.clone());
         let back = PsdFile::from_bytes(&file.to_bytes().unwrap()).unwrap();
         let MaskData::Mask(m) = &back.layers()[0].mask else { panic!("{:?}", back.layers()[0].mask) };
-        assert_eq!(m.parameters.map(|p| (p.user_density, p.user_feather, p.vector_density, p.vector_feather)),
-            mask.parameters.map(|p| (p.user_density, p.user_feather, p.vector_density, p.vector_feather)));
+        assert_eq!(
+            m.parameters.map(|p| (p.user_density, p.user_feather, p.vector_density, p.vector_feather)),
+            mask.parameters.map(|p| (p.user_density, p.user_feather, p.vector_density, p.vector_feather))
+        );
         assert_eq!(m.flags & LayerMask::FLAG_PARAMETERS != 0, mask.parameters.is_some());
     }
 }

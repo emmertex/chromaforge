@@ -221,8 +221,10 @@ impl ImageSourceData {
         for layer in self.layer_info.iter_mut().flat_map(|i| &mut i.layers) {
             keep(&mut layer.blocks);
         }
-        let warnings =
-            (dropped > 0).then(|| format!("{dropped} little-endian block(s) of unknown layout dropped: a PSD cannot hold them")).into_iter().collect();
+        let warnings = (dropped > 0)
+            .then(|| format!("{dropped} little-endian block(s) of unknown layout dropped: a PSD cannot hold them"))
+            .into_iter()
+            .collect();
         let placement = if matches!(&self.layer_info_key, b"Lr16" | b"Lr32") && self.layer_info.is_some() {
             LayerInfoPlacement::GlobalBlock { index: 0, signature: *b"8BIM", key: self.layer_info_key, padding: None }
         } else {
@@ -1491,38 +1493,52 @@ pub mod transcode {
             if !(1..=3).contains(&version) {
                 return Err(PsdError::invalid(format!("filter effects version {version}")));
             }
-            self.sized_region(true, |t| {
-                while !t.r.is_empty() {
-                    t.pascal(1)?;
-                    t.u32()?;
-                    t.sized_region(true, |it| {
-                        let top = it.i32()?;
-                        it.i32()?;
-                        let bottom = it.i32()?;
-                        it.i32()?;
-                        let rect_h = height(top, bottom);
-                        it.u32()?;
-                        let max = it.u32()?;
-                        if max > crate::filter_effects::MAX_SLOTS {
-                            return Err(PsdError::LimitExceeded("filter effects: too many channels"));
-                        }
-                        for _ in 0..max.saturating_add(2) {
-                            if it.u32()? != 0 {
-                                it.effects_plane(rect_h)?;
+            // one section per smart object, each padded to 4, as `FilterEffects::parse` reads them
+            loop {
+                let len = self.r.clone().u64()?;
+                self.sized_region(true, |t| {
+                    while !t.r.is_empty() {
+                        t.pascal(1)?;
+                        t.u32()?;
+                        t.sized_region(true, |it| {
+                            let top = it.i32()?;
+                            it.i32()?;
+                            let bottom = it.i32()?;
+                            it.i32()?;
+                            let rect_h = height(top, bottom);
+                            it.u32()?;
+                            let max = it.u32()?;
+                            if max > crate::filter_effects::MAX_SLOTS {
+                                return Err(PsdError::LimitExceeded("filter effects: too many channels"));
                             }
+                            for _ in 0..max.saturating_add(2) {
+                                if it.u32()? != 0 {
+                                    it.effects_plane(rect_h)?;
+                                }
+                            }
+                            Ok(())
+                        })?;
+                        if !t.r.is_empty() && t.u8()? != 0 {
+                            let top = t.i32()?;
+                            t.i32()?;
+                            let bottom = t.i32()?;
+                            t.i32()?;
+                            t.effects_plane(height(top, bottom))?;
                         }
-                        Ok(())
-                    })?;
-                    if !t.r.is_empty() && t.u8()? != 0 {
-                        let top = t.i32()?;
-                        t.i32()?;
-                        let bottom = t.i32()?;
-                        t.i32()?;
-                        t.effects_plane(height(top, bottom))?;
                     }
+                    Ok(())
+                })?;
+                let pad = ((4 - len % 4) % 4).min(self.remaining() as u64);
+                self.raw(pad as usize)?;
+                let rest = self.r.peek_rest();
+                // what is left is the zero padding of the block, copied by the caller
+                if rest.iter().all(|&b| b == 0) && rest.len() <= 3 {
+                    return Ok(());
                 }
-                Ok(())
-            })
+                if rest.len() < 8 {
+                    return Err(PsdError::invalid(format!("filter effects: {} unexpected bytes after the data", rest.len())));
+                }
+            }
         }
 
         fn effects_plane(&mut self, rows: Rows) -> Result<()> {
@@ -2885,6 +2901,27 @@ mod tests {
         let (little, _) = d.to_bytes(ByteOrder::Little).unwrap();
         let (back, _) = ImageSourceData::from_bytes(&little).unwrap();
         assert_eq!(FilterEffects::parse(&back.global_blocks[0].data).unwrap(), fx);
+    }
+
+    /// Every smart object's section is converted, not only the first. A round trip alone cannot
+    /// tell: what is left unconverted comes back unchanged.
+    #[test]
+    fn every_filter_effects_section_is_converted() {
+        use crate::filter_effects::{EffectsPlane, FilterEffects, FilterEffectsItem};
+        let plane = EffectsPlane::encode(Compression::Rle, &[1, 2, 3, 4, 5, 6], 3, 2, 8).unwrap();
+        let rect = crate::layer::Rect { top: 0, left: 0, bottom: 2, right: 3 };
+        let item =
+            FilterEffectsItem { id: "x".into(), version: 1, rect, depth: 8, max_channels: 1, slots: vec![Some(plane), None, None], mask: None };
+        // the block's data as it is in a little-endian TIFF: after the header, signature and key
+        let little = |items: usize| {
+            let fx = FilterEffects { version: 1, items: vec![item.clone(); items] };
+            let d = ImageSourceData { global_blocks: vec![TaggedBlock::new(*b"FEid", fx.to_bytes())], ..Default::default() };
+            let (out, _) = d.to_bytes(ByteOrder::Little).unwrap();
+            let len = u32::from_le_bytes(out[44..48].try_into().unwrap()) as usize;
+            out[48..48 + len].to_vec()
+        };
+        let one = little(1);
+        assert_eq!(little(3)[4..], one[4..].repeat(3));
     }
 
     #[test]
