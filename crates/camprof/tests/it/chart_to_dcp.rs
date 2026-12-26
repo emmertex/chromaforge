@@ -227,3 +227,53 @@ fn a_patch_with_a_few_blown_pixels_counts_as_blown_from_two_percent() {
     assert_eq!(built_from(&with_white(1.08, 20)).patches_clipped, 1, "5 % of the pixels");
     assert_eq!(built_from(&with_white(1.08, 200)).patches_clipped, 0, "0.5 % of the pixels");
 }
+
+/// What the app shows of the written profile: the DCP read back and rendered by the renderer's own colour model and
+/// hue/saturation map, at the as-shot white a click on a grey patch gives, its exposure matched on the greys. Returns
+/// the mean and largest CIEDE2000 against the chart.
+fn rendered_by_the_app(frame: &RawFrame, located: &lcc_camprof::Located, built: &lcc_camprof::Built) -> (f64, f64) {
+    use lcc_camprof::color::{ciede2000, lab_to_xyz};
+    use lcc_color::{D50, D65, REC2020, bradford};
+    let back = lcc_raw::dcp::parse(&lcc_raw::dcp::write(&built.dcp).unwrap()).unwrap();
+    let measured = lcc_camprof::reference::measure_rotated(frame, located.chart, &located.corners, lcc_camprof::SAMPLE_FRACTION, located.turns);
+    let greys: Vec<usize> = built.neutral_ids.iter().map(|id| measured.ids.iter().position(|i| i == id).unwrap()).collect();
+    let mut neutral = [0.0f64; 3];
+    for &i in &greys {
+        let c = measured.camera_rgb[i].v;
+        for (n, v) in neutral.iter_mut().zip(c) {
+            *n += v / c[1] / greys.len() as f64;
+        }
+    }
+    let mut color = back.color.clone();
+    color.as_shot_neutral = Some(neutral);
+    let white = lcc_raw::color::neutral_to_xy(&color, neutral);
+    let matrix = lcc_raw::color::camera_to_xyz_d50(&color, white);
+    let tables = lcc_raw::profile::ProfileTables::new(&color.profile, lcc_raw::color::illuminant_weight(&color, white)).expect("a map");
+    let into = REC2020.from_xyz().mul(&bradford(D50, D65));
+    let out = bradford(D65, D50).mul(&REC2020.to_xyz());
+    let rendered: Vec<[f64; 3]> = measured
+        .camera_rgb
+        .iter()
+        .map(|c| {
+            let working = into.apply(matrix.apply(c.v)).map(|v| v as f32);
+            out.apply(tables.apply(working, 1.0).map(f64::from))
+        })
+        .collect();
+    let reference: Vec<Vec3> = (0..measured.ids.len()).map(|i| measured.reference_lab(i)).collect();
+    let d50 = lcc_camprof::target::dng_d50();
+    let gain = (greys.iter().map(|&i| (lab_to_xyz(reference[i], d50).v[1] / rendered[i][1]).ln()).sum::<f64>() / greys.len() as f64).exp();
+    let errors: Vec<f64> =
+        rendered.iter().zip(&reference).map(|(xyz, lab)| ciede2000(lab_to_xyz(*lab, d50), Vec3::from_array(xyz.map(|v| v * gain)), d50)).collect();
+    (errors.iter().sum::<f64>() / errors.len() as f64, errors.iter().copied().fold(0.0, f64::max))
+}
+
+#[test]
+fn the_written_dcp_renders_the_chart_as_well_as_the_report_says() {
+    let (frame, _) = frame(0);
+    let found = find_chart(&frame).expect("the chart is found");
+    let opts = BuildOptions { camera_model: "the app Test Camera".into(), ..Default::default() };
+    let built = build(&frame, &found, &opts).unwrap();
+    let (mean, max) = rendered_by_the_app(&frame, &found, &built);
+    assert!((mean - built.mean_delta_e).abs() < 0.3, "app {mean}, report {}", built.mean_delta_e);
+    assert!(max < built.max_delta_e + 1.0, "app {max}, report {}", built.max_delta_e);
+}
