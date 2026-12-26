@@ -69,7 +69,7 @@ fn frame_header(seg: &[u8]) -> Result<Sof, RawError> {
         return Err(err("bad frame header"));
     }
     let mut comps = Vec::with_capacity(n);
-    for c in specs.chunks_exact(3) {
+    for c in specs.as_chunks::<3>().0 {
         if c[1] != 0x11 {
             return Err(RawError::Unsupported("subsampled DCT JPEG".into()));
         }

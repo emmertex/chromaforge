@@ -1490,7 +1490,9 @@ mod jpeg_coding_tests {
     #[test]
     fn a_dct_tile_is_placed_row_by_row() {
         // (image width, frame width, frame height) over one 16 × 16 tile
-        for (what, iw, fw, fh) in [("wider than the tile", 16, 24, 16), ("edge tile at its in-image width", 8, 8, 16), ("packed two to a row", 16, 8, 32)] {
+        for (what, iw, fw, fh) in
+            [("wider than the tile", 16, 24, 16), ("edge tile at its in-image width", 8, 8, 16), ("packed two to a row", 16, 8, 32)]
+        {
             let px: Vec<u16> = (0..fw * fh).map(|i| (200 + (i % fw) * 40 + (i / fw) * 100) as u16).collect();
             let jpg = dctjpeg::tests::encode(&px, fw, fh, 12, 1, 0);
             let info = ImageInfo {
@@ -1509,7 +1511,8 @@ mod jpeg_coding_tests {
                 byte_counts: vec![jpg.len() as u64],
             };
             let chunk = info.chunks(jpg.len() as u64)[0];
-            let ChunkPx::U16(out) = decode_chunk(&jpg, &info, &chunk, ByteOrder::Little, Packing::Msb, 1, 12, false).unwrap_or_else(|e| panic!("{what}: {e}"))
+            let ChunkPx::U16(out) =
+                decode_chunk(&jpg, &info, &chunk, ByteOrder::Little, Packing::Msb, 1, 12, false).unwrap_or_else(|e| panic!("{what}: {e}"))
             else {
                 panic!("{what}: not integer samples")
             };
