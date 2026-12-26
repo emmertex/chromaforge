@@ -2,7 +2,7 @@
 
 use lcc_psd::atn::{self, AtnAction, AtnFile, AtnItem};
 use lcc_psd::descriptor::{Id, MAX_DEPTH, Value};
-use lcc_psd::{Descriptor, PsdError};
+use lcc_psd::{Descriptor, LayerSpec, PixelData, PsdBuilder, PsdError, PsdFile, TaggedBlock, Version};
 
 /// A descriptor with `levels` descriptors nested inside it.
 fn nested(levels: usize) -> Descriptor {
@@ -51,4 +51,40 @@ fn more_actions_or_steps_than_a_set_reads_back_are_refused() {
     let many_steps = |n| AtnFile { actions: vec![AtnAction { items: vec![AtnItem::default(); n], ..Default::default() }], ..Default::default() };
     assert!(atn::write(&many_steps(atn::MAX_ITEMS)).is_ok());
     assert!(atn::write(&many_steps(atn::MAX_ITEMS + 1)).is_err());
+}
+
+/// A 4x3 layered file of the given version.
+fn small_file(version: Version) -> PsdFile {
+    let mut b = PsdBuilder::new(4, 3).version(version);
+    b.push_layer(LayerSpec::new("a", 0, 0, 4, 3, PixelData::Rgba8(vec![7; 48])));
+    b.build().unwrap()
+}
+
+/// The channel and image bytes were encoded for the version the file had: the other one stores
+/// its row lengths in another width.
+#[test]
+fn a_file_whose_version_was_changed_is_not_written() {
+    for (from, to) in [(Version::Psd, Version::Psb), (Version::Psb, Version::Psd)] {
+        let file = small_file(from);
+        assert!(file.to_bytes().is_ok());
+
+        let mut changed = file.clone();
+        changed.header.version = to;
+        assert!(changed.to_bytes().is_err(), "layers and merged image of a {from:?} file");
+
+        // the merged image alone
+        changed.layer_info = None;
+        assert!(changed.to_bytes().is_err(), "merged image of a {from:?} file");
+    }
+}
+
+#[test]
+fn a_little_endian_block_is_not_put_into_a_psd() {
+    for signature in [*b"MIB8", *b"46B8"] {
+        let mut layer = LayerSpec::new("a", 0, 0, 1, 1, PixelData::Rgba8(vec![7; 4]));
+        layer.extra_blocks.push(TaggedBlock { signature, key: *b"abcd", data: vec![1, 2, 3, 4], padding: None });
+        let mut b = PsdBuilder::new(1, 1);
+        b.push_layer(layer);
+        assert!(b.build().is_err());
+    }
 }

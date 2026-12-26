@@ -1,6 +1,6 @@
 //! The top-level [`PsdFile`] model, parser and writer.
 
-use crate::compression::{Compression, MAX_DECODED_BYTES, decode_planes, validate_planes};
+use crate::compression::{Compression, MAX_DECODED_BYTES, decode_planes, rle_is_whole, validate_planes};
 use crate::error::{PsdError, Result};
 use crate::header::{ColorMode, Header, PSD_MAX_SIDE, Version};
 use crate::image_data::ImageData;
@@ -311,8 +311,30 @@ impl PsdFile {
         Ok(decoded)
     }
 
-    /// Serializes the file.
+    /// Refuses channel or merged image data encoded for the other version: its RLE row lengths
+    /// are of another width, so it would be written as a corrupt file. Damaged data is not
+    /// refused, only data that is whole as the other version and not as this one.
+    fn check_encoded_version(&self) -> Result<()> {
+        let v = self.header.version;
+        let other = match v {
+            Version::Psd => Version::Psb,
+            Version::Psb => Version::Psd,
+        };
+        let stale = |data: &[u8], rows: usize| !rle_is_whole(data, rows, v) && rle_is_whole(data, rows, other);
+        let layers = self.layers().iter().flat_map(|l| l.channels.iter().map(move |c| (l, c)));
+        let layer_stale = layers
+            .filter(|(_, c)| c.compression == Some(Compression::Rle))
+            .any(|(l, c)| l.channel_rect(c.id).size().is_ok_and(|(_, h)| stale(&c.data, h)));
+        let merged_rows = (self.header.height as usize).saturating_mul(usize::from(self.header.channels));
+        if layer_stale || (self.image_data.compression == Compression::Rle && stale(&self.image_data.data, merged_rows)) {
+            return Err(PsdError::invalid("pixel data is encoded for the other of PSD and PSB; re-encode it"));
+        }
+        Ok(())
+    }
+
+    /// Serializes the file. Pixel data must have been encoded for the header's version.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        self.check_encoded_version()?;
         let v = self.header.version;
         let psb = v.is_psb();
         // Reserve the pixel data up front: appending it to an empty Vec reallocates and copies

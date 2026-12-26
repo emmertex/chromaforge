@@ -346,6 +346,9 @@ impl PsdBuilder {
     }
 
     fn layer_record(&self, spec: &LayerSpec, cc: usize, id: u32, version: Version) -> Result<LayerRecord> {
+        if spec.extra_blocks.iter().any(TaggedBlock::is_foreign_order) {
+            return Err(PsdError::invalid(format!("layer {:?}: a little-endian block cannot go into a PSD", spec.name)));
+        }
         let rect = Rect::from_xywh(spec.left, spec.top, spec.width, spec.height);
         if rect.width() != i64::from(spec.width) || rect.height() != i64::from(spec.height) {
             return Err(PsdError::LimitExceeded("layer rectangle does not fit in 32-bit coordinates"));

@@ -203,13 +203,32 @@ impl ImageSourceData {
     /// Assembles a PSD model from this data plus the parts a TIFF stores natively: the header
     /// (dimensions, depth, colour mode, channel count), the image resources (tag 34377) and the
     /// merged image (the TIFF's pixels).
-    pub fn into_psd(self, header: Header, resources: Vec<ImageResource>, image_data: ImageData) -> PsdFile {
+    ///
+    /// A block kept in little-endian layout ([`TaggedBlock::is_foreign_order`]) cannot go into a
+    /// PSD: it is dropped, and the returned warnings say so. Layers were encoded for
+    /// [`Self::version`], so a header of the other version is an error.
+    pub fn into_psd(mut self, header: Header, resources: Vec<ImageResource>, image_data: ImageData) -> Result<(PsdFile, Vec<String>)> {
+        if self.layer_info.is_some() && header.version != self.version {
+            return Err(PsdError::invalid(format!("the layers are {:?} data and the header says {:?}", self.version, header.version)));
+        }
+        let mut dropped = 0usize;
+        let mut keep = |blocks: &mut Vec<TaggedBlock>| {
+            let before = blocks.len();
+            blocks.retain(|b| !b.is_foreign_order());
+            dropped += before - blocks.len();
+        };
+        keep(&mut self.global_blocks);
+        for layer in self.layer_info.iter_mut().flat_map(|i| &mut i.layers) {
+            keep(&mut layer.blocks);
+        }
+        let warnings =
+            (dropped > 0).then(|| format!("{dropped} little-endian block(s) of unknown layout dropped: a PSD cannot hold them")).into_iter().collect();
         let placement = if matches!(&self.layer_info_key, b"Lr16" | b"Lr32") && self.layer_info.is_some() {
             LayerInfoPlacement::GlobalBlock { index: 0, signature: *b"8BIM", key: self.layer_info_key, padding: None }
         } else {
             LayerInfoPlacement::Section
         };
-        PsdFile {
+        let file = PsdFile {
             header,
             color_mode_data: Vec::new(),
             resources,
@@ -219,7 +238,8 @@ impl ImageSourceData {
             global_blocks: self.global_blocks,
             layer_mask_trailing: self.trailing,
             image_data,
-        }
+        };
+        Ok((file, warnings))
     }
 }
 
@@ -2258,7 +2278,7 @@ mod tests {
             let back = roundtrip(&d);
             assert_eq!(back.layer_info_key, d.layer_info_key);
             // The 16/32-bit model goes back into a PSD as a global block, like Photoshop's.
-            let psd = back.into_psd(file.header.clone(), file.resources.clone(), file.image_data.clone());
+            let psd = back.into_psd(file.header.clone(), file.resources.clone(), file.image_data.clone()).unwrap().0;
             assert!(matches!(psd.layer_info_placement, LayerInfoPlacement::GlobalBlock { .. }));
             let again = PsdFile::from_bytes(&psd.to_bytes().unwrap()).unwrap();
             assert_eq!(known(&ImageSourceData::from_psd(&again)).layer_info, known(&d).layer_info);
@@ -3202,13 +3222,31 @@ mod tests {
         let d = ImageSourceData::from_psd(&file);
         let (little, _) = d.to_bytes(ByteOrder::Little).unwrap();
         let (back, _) = ImageSourceData::from_bytes(&little).unwrap();
-        let psd = back.into_psd(file.header.clone(), file.resources.clone(), file.image_data.clone());
+        let psd = back.into_psd(file.header.clone(), file.resources.clone(), file.image_data.clone()).unwrap().0;
         let bytes = psd.to_bytes().unwrap();
         let again = PsdFile::from_bytes(&bytes).unwrap();
         let expected = known(&ImageSourceData::from_psd(&file));
         assert_eq!(known(&ImageSourceData::from_psd(&again)).layer_info, expected.layer_info);
         assert_eq!(again.global_blocks, expected.global_blocks);
         assert_eq!(again.layer_tree().len(), file.layer_tree().len());
+    }
+
+    /// A PSD takes neither a little-endian block nor channel data of the other version.
+    #[test]
+    fn into_psd_drops_what_a_psd_cannot_take() {
+        let file = testgen::layered(Version::Psd, ColorMode::Grayscale, 8, Compression::Rle);
+        let mut d = ImageSourceData::from_psd(&file);
+        let foreign = TaggedBlock { signature: *b"MIB8", key: *b"abcd", data: vec![1, 2, 3, 4], padding: None };
+        d.global_blocks.push(foreign.clone());
+        d.layer_info.as_mut().unwrap().layers[0].blocks.push(foreign);
+        let mut other = file.header.clone();
+        other.version = Version::Psb;
+        assert!(d.clone().into_psd(other, Vec::new(), file.image_data.clone()).is_err(), "PSD layers under a PSB header");
+        let (psd, warnings) = d.into_psd(file.header.clone(), Vec::new(), file.image_data.clone()).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].starts_with("2 "), "{warnings:?}");
+        assert!(psd.global_blocks.iter().all(|b| !b.is_foreign_order()));
+        assert!(psd.layers().iter().flat_map(|l| &l.blocks).all(|b| !b.is_foreign_order()));
     }
 
     /// Global blocks are padded as they are written, not on a copy: the bytes are those of the

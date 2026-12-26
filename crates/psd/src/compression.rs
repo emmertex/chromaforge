@@ -318,6 +318,15 @@ fn inflate_checked(data: &[u8], expected: u64, keep: bool) -> Result<Vec<u8>> {
     }
 }
 
+/// Whether `data` is exactly a table of `rows` row lengths of `version`'s width followed by the
+/// rows it counts.
+pub(crate) fn rle_is_whole(data: &[u8], rows: usize, version: Version) -> bool {
+    let size: usize = if version.is_psb() { 4 } else { 2 };
+    let Some(table) = rows.checked_mul(size).and_then(|n| data.get(..n)) else { return false };
+    let sum = table.chunks_exact(size).try_fold(0u64, |sum, c| sum.checked_add(c.iter().fold(0, |v, &b| (v << 8) | u64::from(b))));
+    sum == data.len().checked_sub(table.len()).map(|n| n as u64)
+}
+
 fn read_count(r: &mut Reader<'_>, v: Version) -> Result<usize> {
     Ok(if v.is_psb() { r.u32()? as usize } else { r.u16()? as usize })
 }
