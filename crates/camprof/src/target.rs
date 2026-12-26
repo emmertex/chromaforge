@@ -407,7 +407,7 @@ pub fn xyz_hex(xyz: Vec3, wp: Vec3) -> String {
 
 /// DNG D50 white point from xy `(0.3457, 0.3585)` via `xy_to_xyz_lightest`.
 pub fn dng_d50() -> Vec3 {
-    crate::color::xy_to_xyz_lightest(0.3457, 0.3585, Vec3::ONE)
+    Vec3::from_array(lcc_color::D50.to_xyz())
 }
 
 /// ICC `wtpt` D50 (`crate::color::D50`).
