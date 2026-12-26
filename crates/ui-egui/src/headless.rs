@@ -6001,6 +6001,9 @@ mod tests {
                 Ok(egui::TextureId::User(700 + u64::from(view)))
             }
         }
+        // (the photo has no source colour, so a background reader starts on it and `settle` waits
+        // for it; the reader would stay paused while any other test had a picture rendering)
+        lcc_engine::sched::dont_wait_for_other_screens();
         for native in [[3264, 2448], [6000, 4000], [3265, 2449]] {
             for ppp in [1.0, 1.25, 1.5, 2.0] {
                 for hdr in [false, true] {
@@ -6056,19 +6059,31 @@ mod tests {
                     h.app.run("develop.beginInteraction", json!({"label": "Exposure"})).unwrap();
                     assert!(h.settle(SETTLE));
                     assert_eq!(bounds(&h), still, "drag: {native:?}, {ppp}x, HDR {hdr}");
+                    // (headless frames take about 1 ms but each counts as 1/60 s, so the refine of a
+                    // still photo would come due long before a draft has rendered and could replace
+                    // it unseen: hold the drag in drafts until the draft has been looked at)
+                    h.app.still_refine.never = true;
                     h.app.run("develop.set", json!({"values": {"light.exposure": 0.25}})).unwrap();
-                    // (a drag drafts once it changes the photo, not when it begins, and the full
-                    // render replaces the draft soon after: watch the frames in between)
-                    let mut drafted = false;
-                    for _ in 0..2000 {
-                        h.step();
-                        if shown_size(&h) != still_size {
-                            drafted = true;
-                            assert_eq!(bounds(&h), still, "draft: {native:?}, {ppp}x, HDR {hdr}");
-                            break;
-                        }
+                    // (a drag drafts once it changes the photo, not when it begins)
+                    assert!(
+                        h.step_until(SETTLE, |h| {
+                            assert_eq!(bounds(h), still, "draft: {native:?}, {ppp}x, HDR {hdr}");
+                            shown_size(h) != still_size
+                        }),
+                        "the test exercises a real texture-size transition: {native:?}, {ppp}x, HDR {hdr}"
+                    );
+                    // the full render then takes the draft's place in the open drag (an HDR drag
+                    // shows its drafts until the release)
+                    h.app.still_refine.never = false;
+                    if !hdr {
+                        assert!(
+                            h.step_until(SETTLE, |h| {
+                                assert_eq!(bounds(h), still, "refine: {native:?}, {ppp}x");
+                                shown_size(h) == still_size
+                            }),
+                            "the full render replaces the draft: {native:?}, {ppp}x"
+                        );
                     }
-                    assert!(drafted, "the test exercises a real texture-size transition");
                     assert!(h.settle(SETTLE));
                     assert_eq!(bounds(&h), still, "update: {native:?}, {ppp}x, HDR {hdr}");
                     h.app.run("develop.endInteraction", json!({})).unwrap();
