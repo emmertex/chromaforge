@@ -1078,13 +1078,19 @@ pub(crate) fn to_library_for_import(app: &mut LccApp) {
     }
 }
 
-pub fn sync(app: &mut LccApp) {
+/// Go to the module an Undo or Redo brought back, from the Import tab too: left waiting there, the request would
+/// take over whichever module is opened next.
+pub(crate) fn follow_undo(app: &mut LccApp) {
     if let Some(key) = app.session.take_module_request()
         && let Some(to) = ModuleId::parse(&key)
         && to != app.ui.module
     {
         let _ = switch(app, to);
     }
+}
+
+pub fn sync(app: &mut LccApp) {
+    follow_undo(app);
     app.session.follow_module(app.ui.module.key());
     let now = (app.ui.view, app.ui.right);
     if app.ui.module.is_placeholder() {

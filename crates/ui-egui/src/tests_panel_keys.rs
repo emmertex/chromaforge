@@ -521,3 +521,107 @@ fn import_columns_peek_at_the_window_edge_when_the_screen_mode_hides_them() {
     hover(&mut h, 1399.0);
     assert_eq!(import_sides(&h), (false, true), "the Settings column at the right edge");
 }
+
+fn hover(h: &mut Headless, x: f32, y: f32) {
+    let r = h.request("ui.move", json!({"x": x, "y": y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+}
+
+/// The top bar and the module bar, as drawn.
+fn bars(h: &Headless) -> (bool, bool) {
+    (drawn(h, "icon:appearance"), drawn(h, "module:library"))
+}
+
+/// The Import tab and Develop, each the way it is reached, in the same state otherwise.
+fn import_and_develop(set: impl Fn(&mut LccApp)) -> [(&'static str, Headless); 2] {
+    let mut import = importing([1400.0, 900.0]);
+    let mut develop = start(&MODULES[1]);
+    for h in [&mut import, &mut develop] {
+        hover(h, 700.0, 500.0);
+        set(&mut h.app);
+        h.step();
+        h.step();
+    }
+    [("Import", import), ("Develop", develop)]
+}
+
+#[test]
+fn the_import_tab_has_the_same_bars_as_a_module_in_every_screen_mode() {
+    use crate::module::ScreenMode::*;
+    // (at rest, with the pointer at the window's top edge)
+    for (mode, rest, top) in [
+        (Normal, (true, true), (true, true)),
+        (FullScreenMenu, (true, true), (true, true)),
+        (FullScreen, (false, true), (false, true)),
+        (FullScreenHidePanels, (false, false), (false, true)),
+    ] {
+        for (name, mut h) in import_and_develop(|app| app.ui.screen_mode = mode) {
+            assert_eq!(bars(&h), rest, "{name}, {mode:?}: top bar and module bar");
+            hover(&mut h, 700.0, 1.0);
+            assert_eq!(bars(&h), top, "{name}, {mode:?}: with the pointer at the top");
+            hover(&mut h, 700.0, 500.0);
+            assert_eq!(bars(&h), rest, "{name}, {mode:?}: and away again");
+        }
+    }
+}
+
+#[test]
+fn a_hidden_module_bar_shows_itself_at_the_top_edge_in_the_import_tab_as_in_a_module() {
+    for auto in [false, true] {
+        for (name, mut h) in import_and_develop(|app| {
+            app.ui.module_bar = false;
+            app.ui.auto_show.top = auto;
+        }) {
+            assert_eq!(bars(&h), (true, false), "{name}: hidden");
+            hover(&mut h, 700.0, 1.0);
+            assert_eq!(bars(&h), (true, auto), "{name}: at the top edge, auto show {auto}");
+            hover(&mut h, 700.0, 500.0);
+            assert_eq!(bars(&h), (true, false), "{name}: gone when the pointer leaves");
+        }
+    }
+}
+
+/// The notice that nothing is saved (a library that would not open, Continue Without Saving) shows in the Import tab too.
+#[test]
+fn the_import_tab_shows_the_temporary_session_notice() {
+    for (name, h) in import_and_develop(|app| {
+        app.library_problem = Some(crate::panels::library_problem::LibraryProblem {
+            dismissed: true,
+            ..crate::panels::library_problem::LibraryProblem::new("lib", "no")
+        });
+    }) {
+        assert!(drawn(&h, "indicator:temporarySession"), "{name}");
+    }
+}
+
+/// The view and right panel of a browsed photo don't move the Import tab to another module.
+#[test]
+fn an_editing_panel_set_in_the_import_tab_leaves_the_tab_on_show() {
+    let mut h = importing([1400.0, 900.0]);
+    h.app.ui.view = crate::state::ViewMode::Detail;
+    h.app.ui.right = crate::state::RightPanel::Edit;
+    h.step();
+    h.step();
+    assert!(crate::import_tab::showing(&h.app) && drawn(&h, "panel:importTab"));
+    assert_eq!(h.app.ui.module, ModuleId::Library);
+}
+
+/// An Undo in the Import tab of a step taken in Develop (another photo) goes there at once, and doesn't come back over a later module.
+#[test]
+fn an_undo_in_the_import_tab_goes_to_its_module_at_once() {
+    let mut h = demo();
+    h.app.ui.settings.import_as_tab = true;
+    go(&mut h, ModuleId::Develop);
+    command(&mut h, "library.next");
+    to_import(&mut h);
+    let r = h.request("ui.key", json!({"key": "z", "cmd": true}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    assert_eq!(h.app.ui.module, ModuleId::Develop, "another photo was chosen in Develop");
+    assert!(!crate::import_tab::showing(&h.app), "and the tab is left");
+    go(&mut h, ModuleId::Library);
+    h.settle(T);
+    assert_eq!(h.app.ui.module, ModuleId::Library, "Library stays on show");
+}
