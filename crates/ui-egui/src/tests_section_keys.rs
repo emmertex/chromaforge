@@ -251,15 +251,15 @@ fn the_window_menu_shows_each_sections_current_key() {
     go(&mut h, ModuleId::Develop);
     exec(&mut h, "view.gradingMode", json!({"mode": "eboda"}));
     exec(&mut h, "panel.order", json!({"group": "develop.edit", "order": ["detail", "light"]}));
-    let items = window_keys(&h.app, "Edit Panels");
+    let items = window_keys(&h.app, "Right Panels");
     let key = |id: &str| items.iter().find(|(i, _)| i == id).and_then(|(_, k)| k.clone());
-    assert_eq!(key("section.detail").as_deref(), Some("Cmd+1"), "{items:?}");
-    assert_eq!(key("section.light").as_deref(), Some("Cmd+2"), "{items:?}");
-    assert_eq!(key("section.calibration"), None, "past the ninth: {items:?}");
+    assert_eq!(key("detail").as_deref(), Some("Cmd+1"), "{items:?}");
+    assert_eq!(key("light").as_deref(), Some("Cmd+2"), "{items:?}");
+    assert_eq!(key("calibration"), None, "past the ninth: {items:?}");
 
     go(&mut h, ModuleId::Map);
     let first = keys(&h)[0].clone();
-    let items = window_keys(&h.app, "Sidebar Sections");
+    let items = window_keys(&h.app, "Right Panels");
     let shortcut = items.iter().find(|(i, _)| *i == first).and_then(|(_, k)| k.clone());
     assert_eq!(shortcut.as_deref(), Some("Cmd+1"), "{items:?}");
 }
@@ -268,7 +268,7 @@ fn the_window_menu_shows_each_sections_current_key() {
 #[test]
 fn the_native_menu_takes_no_accelerator_for_a_sections_position_key() {
     let mut h = demo();
-    for (m, submenu) in [(ModuleId::Develop, "Edit Panels"), (ModuleId::Map, "Sidebar Sections")] {
+    for (m, submenu) in [(ModuleId::Develop, "Right Panels"), (ModuleId::Map, "Right Panels")] {
         go(&mut h, m);
         let bar = crate::menubar::menu_bar(&h.app);
         let window = &bar.iter().find(|(t, _)| t == "Window").expect("the Window menu").1;
@@ -282,7 +282,7 @@ fn the_native_menu_takes_no_accelerator_for_a_sections_position_key() {
         let mut hinted = 0;
         for n in rows {
             let MenuNode::Item { id, params, label, shortcut: Some(sc), .. } = n else { continue };
-            if !(id.starts_with("section.") || id == "panel.show") {
+            if id != "panel.show" {
                 continue;
             }
             let (text, accelerator) = crate::menubar::native_item_presentation(&h.app.ui.settings.keymap, &id, &params, &label, Some(&sc));
@@ -292,10 +292,12 @@ fn the_native_menu_takes_no_accelerator_for_a_sections_position_key() {
         }
         assert!(hinted > 0, "{m:?} shows section keys");
     }
-    // a key the user gave a section by name runs that row, so the menu may have it
+    // a key the user gave a section by name folds it, and the row shows or hides it: the menu must not take it either
+    go(&mut h, ModuleId::Develop);
     crate::shortcuts::assign(&mut h.app.ui.settings.keymap, "section.detail", Some("Cmd+5")).expect("the user's own key");
-    let (_, own) = crate::menubar::native_item_presentation(&h.app.ui.settings.keymap, "section.detail", &Value::Null, "Detail", Some("Cmd+5"));
-    assert_eq!(own, Some("Cmd+5"));
+    let (_, own) =
+        crate::menubar::native_item_presentation(&h.app.ui.settings.keymap, "panel.show", &json!({"panel": "detail"}), "Detail", Some("Cmd+5"));
+    assert_eq!(own, None);
 }
 
 #[test]

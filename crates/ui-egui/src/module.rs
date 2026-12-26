@@ -1000,7 +1000,7 @@ pub fn show_edit_for_section(app: &mut LccApp) -> bool {
     true
 }
 /// `section.<id>`: folds or unfolds an Edit section (⌥ / `solo`: opens it alone), from the Edit panel's header,
-/// Window ▸ Edit Panels and ⌘1–9. A section whose panel is hidden is shown again, open. In Library there is no Edit
+/// Window ▸ Right Panels and ⌘1–9. A section whose panel is hidden is shown again, open. In Library there is no Edit
 /// panel to open a section of: nothing happens.
 pub fn run_section(app: &mut LccApp, id: &str, solo: bool) {
     if !show_edit_for_section(app) {
