@@ -5,7 +5,7 @@
 //! hides panels (`panel.show`), and the order is the user's (`panel.order`). Solo Mode and the folds
 //! are kept for each column of each module (`UiState::columns`), and saved with the catalog.
 
-use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
+use egui::{Color32, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::json;
 
 use crate::LccApp;
@@ -135,6 +135,50 @@ pub fn title(p: PanelId) -> &'static str {
     }
 }
 
+/// The measures of a side panel's header in the Classic layout, the same for every panel of every module
+/// ([`paint_header`]). The Compact layout's header is the kit's (`look::Draw::header`).
+pub(crate) mod head {
+    pub const HEIGHT: f32 = 32.0;
+    /// The title's size (semibold).
+    pub const TITLE: f32 = 12.5;
+    /// From the column's outer edge to the middle of the disclosure triangle.
+    pub const TRIANGLE: f32 = 16.0;
+    /// From the outer edge to the title, which comes beside the triangle.
+    pub const BESIDE: f32 = 30.0;
+    /// From the inner edge to the end of the longest title, in a header with nothing else there.
+    pub const MARGIN: f32 = 14.0;
+    /// From the inner edge to the middle of the panel's own button there (the + of Folders and Collections, the eye of
+    /// a Develop panel).
+    pub const BUTTON: f32 = 16.0;
+}
+
+/// Where [`paint_header`] ended the title, on the side away from the triangle, and whether it had to be cut.
+pub(crate) struct PaintedHeader {
+    pub title_end: f32,
+    pub elided: bool,
+}
+
+/// Paint a Classic side panel's header in `r`: the line that parts it from the panel above, the disclosure triangle at
+/// the column's outer edge (`edge`) and the title beside it, cut to fit. `keep` points at the inner edge are left for
+/// what the panel draws there. A right column's header is a left one's mirror image.
+pub(crate) fn paint_header(ui: &egui::Ui, r: Rect, edge: Edge, name: &str, open: bool, hovered: bool, keep: f32) -> PaintedHeader {
+    let t = Tokens::get(ui.ctx());
+    let painter = ui.painter();
+    painter.line_segment([pos2(r.left(), r.top()), pos2(r.right(), r.top())], Stroke::new(1.0, t.divider));
+    // between the visible edges when the column scrolls sideways
+    let (left, right) = (ui.clip_rect().left().max(r.left()), ui.clip_rect().right().min(r.right()));
+    let room = right - left - head::BESIDE - keep.max(head::MARGIN);
+    let galley = crate::widgets::one_line(painter, name, t.semibold(head::TITLE), t.text, room);
+    let (w, elided) = (galley.size().x, galley.elided);
+    let (tri, from, title_end) = match edge {
+        Edge::Left => (left + head::TRIANGLE, left + head::BESIDE, left + head::BESIDE + w),
+        _ => (right - head::TRIANGLE, right - head::BESIDE - w, right - head::BESIDE - w),
+    };
+    triangle(painter, pos2(tri, r.center().y), edge, open, if hovered { t.text } else { t.text_dim });
+    painter.galley(pos2(from, r.center().y - galley.size().y / 2.0), galley, t.text);
+    PaintedHeader { title_end, elided }
+}
+
 /// A Classic panel header: a disclosure triangle and the title, the full width; a click folds the
 /// panel, the context menu lists the side's panels (show/hide) and Solo Mode. Returns the header
 /// rect and whether the panel is open. `widget id`: `classicPanel:<key>`.
@@ -142,14 +186,11 @@ pub fn header(app: &mut LccApp, ui: &mut egui::Ui, p: PanelId, side: &[PanelId])
     header_inset(app, ui, p, side, 0.0)
 }
 
-/// [`header`] with room for the panel's own buttons.
-/// `right_inset` points at the bar's right end are kept for what the panel draws there (the presets
-/// put their Create and More buttons at the edge, as the sections of upstream's sidebar do with
-/// their own), so the disclosure triangle does not land on them.
-pub fn header_inset(app: &mut LccApp, ui: &mut egui::Ui, p: PanelId, side: &[PanelId], right_inset: f32) -> (Rect, bool) {
-    let t = Tokens::get(ui.ctx());
+/// [`header`] with room for the panel's own buttons: the title stops `keep` points before the inner edge
+/// (Presets' Create and More, the + of Folders and Collections).
+pub fn header_inset(app: &mut LccApp, ui: &mut egui::Ui, p: PanelId, side: &[PanelId], keep: f32) -> (Rect, bool) {
     let dense = crate::look::dense(ui);
-    let height = dense.map_or(28.0, |s| s.grid.header_h);
+    let height = dense.map_or(head::HEIGHT, |s| s.grid.header_h);
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
     register(ui.ctx(), format!("classicPanel:{}", p.key()), r);
     if resp.clicked() {
@@ -168,13 +209,8 @@ pub fn header_inset(app: &mut LccApp, ui: &mut egui::Ui, p: PanelId, side: &[Pan
         header_menu(app, &resp, side_edge(side));
         return (r, open);
     }
-    let painter = ui.painter();
-    painter.line_segment([pos2(r.left(), r.top()), pos2(r.right(), r.top())], Stroke::new(1.0, t.divider));
-    let col = if resp.hovered() { t.text } else { t.text_dim };
-    // at the visible edge when the column scrolls sideways
-    let right = ui.clip_rect().right().min(r.right()) - right_inset;
-    triangle(painter, pos2(right - 16.0, r.center().y), open, col);
-    painter.text(pos2(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, name, t.semibold(12.5), t.text);
+    let placed = paint_header(ui, r, side_edge(side), name, open, resp.hovered(), keep);
+    let resp = if placed.elided { resp.on_hover_text(name) } else { resp };
     header_menu(app, &resp, side_edge(side));
     (r, open)
 }
@@ -384,12 +420,14 @@ pub fn stack(
     empty_space_menu(app, ui, column, side_edge(side));
 }
 
-/// A small disclosure triangle (down when `open`), painted.
-pub fn triangle(p: &egui::Painter, c: egui::Pos2, open: bool, col: Color32) {
+/// A small disclosure triangle, painted: down when `open`, else towards the middle of the window from the column's
+/// `edge` (right in a left column, left in a right one).
+fn triangle(p: &egui::Painter, c: egui::Pos2, edge: Edge, open: bool, col: Color32) {
+    let x = if edge == Edge::Left { 1.0 } else { -1.0 };
     let pts = if open {
         vec![c + vec2(-4.0, -2.0), c + vec2(4.0, -2.0), c + vec2(0.0, 3.0)]
     } else {
-        vec![c + vec2(-2.0, -4.0), c + vec2(3.0, 0.0), c + vec2(-2.0, 4.0)]
+        vec![c + vec2(-2.0 * x, -4.0), c + vec2(3.0 * x, 0.0), c + vec2(-2.0 * x, 4.0)]
     };
     p.add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
 }

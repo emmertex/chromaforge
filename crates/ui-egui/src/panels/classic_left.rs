@@ -6,6 +6,7 @@ use serde_json::json;
 use crate::LccApp;
 use crate::icons::Icon;
 use crate::module::PanelId;
+use crate::panels::classic::head;
 use crate::widgets::icon_button;
 
 /// The two buttons of the bar under a column: (widget id, label, command).
@@ -225,7 +226,7 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, viewport: Rect, side: &[PanelId]
                 }
             }
             PanelId::Folders => {
-                let (r, open) = crate::panels::classic::header(app, ui, p, side);
+                let (r, open) = crate::panels::classic::header_inset(app, ui, p, side, 2.0 * head::BUTTON);
                 crate::panels::folders::header_buttons(app, ui, r, viewport);
                 if open {
                     tray(ui, |ui| folders_body(app, ui));
@@ -237,9 +238,8 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, viewport: Rect, side: &[PanelId]
                 }
             }
             PanelId::Collections => {
-                let (r, open) = crate::panels::classic::header(app, ui, p, side);
-                // left of the header's disclosure triangle
-                let reserve = if crate::look::dense(ui).is_some() { 0.0 } else { 26.0 };
+                let (r, open) = crate::panels::classic::header_inset(app, ui, p, side, 2.0 * head::BUTTON);
+                let reserve = if crate::look::dense(ui).is_some() { 0.0 } else { head::BUTTON - 13.0 };
                 let mut vp = viewport;
                 vp.max.x -= reserve;
                 collections_plus(app, ui, Rect::from_min_max(r.min, pos2(r.right() - reserve, r.bottom())), vp);
@@ -257,13 +257,15 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, viewport: Rect, side: &[PanelId]
                 // (its usual share; the grip under it makes it taller or shorter, remembered)
                 let usual = if avail.is_finite() { (avail * 0.5).clamp(200.0, 420.0) } else { 320.0 };
                 let (min, max) = (120.0, 4000.0);
-                let h = if open { crate::panels::pane_size::height(app, "presets", usual, min, max) } else { crate::panels::presets::HEADER_H };
-                ui.add_space(6.0);
+                let h = if open { crate::panels::pane_size::height(app, "presets", usual, min, max) } else { crate::panels::presets::header_h(ui) };
+                // (Classic: as close to its neighbours as every other panel)
+                let gap = if crate::look::dense(ui).is_some() { 6.0 } else { 0.0 };
+                ui.add_space(gap);
                 ui.allocate_ui(vec2(ui.available_width(), h), |ui| crate::panels::presets::show(app, ui, side, true));
                 if open {
                     crate::panels::pane_size::grip(app, ui, "presets", h, min, max);
                 } else {
-                    ui.add_space(6.0);
+                    ui.add_space(gap);
                 }
             }
             PanelId::Versions => {
@@ -535,7 +537,7 @@ mod tests_look {
             classic.step();
         }
         assert_eq!(rect(&classic, "source:all").map(|r| r.height()), Some(super::super::ROW_HEIGHT), "Classic row is as before");
-        assert_eq!(rect(&classic, "classicPanel:catalog").map(|r| r.height()), Some(28.0), "Classic header is as before");
+        assert_eq!(rect(&classic, "classicPanel:catalog").map(|r| r.height()), Some(crate::panels::classic::head::HEIGHT), "Classic header");
     }
 
     #[test]

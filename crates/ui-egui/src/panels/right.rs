@@ -277,7 +277,7 @@ fn look_sync_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, s: &'static crate
 pub fn metadata_panel(app: &mut LccApp, ui: &mut egui::Ui) {
     match app.session.active() {
         Some(id) if crate::look::dense(ui).is_some() => super::metadata::show_dense(app, ui, id),
-        Some(id) => super::metadata::show(app, ui, id),
+        Some(id) => super::metadata::show_body(app, ui, id),
         None => {
             ui.label(crate::i18n::tr("No photo selected"));
         }

@@ -1019,6 +1019,8 @@ fn double_click_in_crop_box_applies_the_crop() {
 fn option_digit_toggles_keyword_from_set() {
     // Keywording (and its keyword-set buttons) is the Library module's panel
     let mut h = library_loupe();
+    // (Quick Develop folded: the keyword set is on screen)
+    crate::panels::classic::set_open(&mut h.app, crate::module::PanelId::QuickDevelop, false);
     exec(&mut h, "panel.keywords", json!({}));
     // ⌘K left the cursor in the Add keyword box: click the photo so ⌥1 reaches the keyword set
     let c = h.app.image_rect.expect("image on screen").center();

@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::icons::{Icon, paint};
 use crate::module::PanelId;
+use crate::panels::classic::head;
 use crate::theme::Tokens;
 use crate::widgets::{divider, icon_button, register, slider};
 use crate::{HoverPreview, LccApp};
@@ -20,9 +21,13 @@ use crate::{HoverPreview, LccApp};
 /// Long edge of preset thumbnails (px).
 const THUMB_EDGE: usize = 128;
 
-/// Height of the panel's Classic header ([`crate::panels::classic::header`]): folded, it is all
-/// the panel takes in the left column.
-pub const HEADER_H: f32 = 28.0;
+/// Height of the panel's header where it is no Classic column's panel (Compact, docked, Modern's card).
+const HEADER_H: f32 = 28.0;
+
+/// Height of the panel's header in a side column: folded, it is all the panel takes there.
+pub fn header_h(ui: &egui::Ui) -> f32 {
+    if crate::look::dense(ui).is_some() { HEADER_H } else { head::HEIGHT }
+}
 
 /// The preset amount slider may replace only the undo step it created.
 #[derive(Clone)]
@@ -136,7 +141,10 @@ pub fn set_shown(app: &mut LccApp, open: bool) {
 /// column and lets it fold); otherwise whole, with a plain header (docking).
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], in_column: bool) {
     let t = Tokens::get(ui.ctx());
-    egui::Frame::NONE.fill(t.chrome).stroke(egui::Stroke::new(1.0, t.divider)).show(ui, |ui| {
+    // Classic: a panel of the column as any other, with the line of its header and no frame or lines of its own
+    let plain = in_column && crate::look::dense(ui).is_none();
+    let frame = if plain { egui::Stroke::NONE } else { egui::Stroke::new(1.0, t.divider) };
+    egui::Frame::NONE.fill(t.chrome).stroke(frame).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         // The panel's own Classic header in the left column (issue #75): the chevron folds the
         // list to give the panels below the room, as every panel folds. The header keeps
@@ -154,7 +162,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], in_column: bo
             painter.text(pos2(r.left() + 14.0, r.center().y), Align2::LEFT_CENTER, name, t.semibold(12.5), t.text);
             (r, true)
         };
-        let classic_keys = Rect::from_min_max(pos2(hr.right() - 80.0, hr.top()), hr.right_bottom());
+        let keys_right = if plain { hr.right() + 13.0 - head::BUTTON } else { hr.right() };
+        let classic_keys = Rect::from_min_max(pos2(hr.right() - 80.0, hr.top()), pos2(keys_right, hr.bottom()));
         let (area, side) = super::classic::key_area(ui, hr, ui.clip_rect().right(), 2, classic_keys);
         let mut hdr = super::classic::key_layout(ui, area);
         let key_size = side.map_or(vec2(26.0, 22.0), |s| vec2(s, s));
@@ -189,13 +198,13 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], in_column: bo
                 let _ = app.run("file.exportPresets", json!({}));
             }
         });
-        // folded: the header is the whole panel, and the hairline under it closes it off from the
-        // panels below
-        if !unfolded {
+        // folded, the header is the whole panel
+        if !plain {
             divider(ui);
+        }
+        if !unfolded {
             return;
         }
-        divider(ui);
         // amount slider (applies to the last applied preset)
         let amt_id = egui::Id::new("preset-amount");
         let last: Option<AppliedPreset> = ui.data(|d| d.get_temp(amt_id));

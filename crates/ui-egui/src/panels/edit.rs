@@ -645,7 +645,8 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     ui.ctx().data_mut(|m| m.insert_temp(egui::Id::new(TOOL_FILTER), true));
     // the profile rows head Basic; with Basic hidden (by the tool profile or its panel) they head the panel
     let basic = crate::tool_profiles::group_shown(app, "light") && !app.ui.hidden_panels.contains(&PanelId::Light);
-    tool_profile_row(app, ui);
+    // (Classic: the first panel's header has the line that parts it from the row above)
+    tool_profile_row(app, ui, !basic);
     if !basic {
         header_rows(app, ui, id, &d, cx.preview_only.as_deref(), false);
     }
@@ -1232,7 +1233,7 @@ pub(super) fn tool_profile_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     }
 }
 
-fn tool_profile_row(app: &mut LccApp, ui: &mut egui::Ui) {
+fn tool_profile_row(app: &mut LccApp, ui: &mut egui::Ui, line: bool) {
     if crate::look::active(ui.ctx()) {
         look_rows::tool_row(app, ui);
         return;
@@ -1267,7 +1268,9 @@ fn tool_profile_row(app: &mut LccApp, ui: &mut egui::Ui) {
             });
         });
     });
-    divider(ui);
+    if line {
+        divider(ui);
+    }
 }
 
 fn custom_control(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: &str, raw: bool) {
@@ -1723,9 +1726,6 @@ fn section_with(
             ui.add_space(s.grid.step);
         }
         crate::video_ui::video_gate(ui, blocked, |ui| body(app, ui, d));
-    }
-    if !crate::look::active(ui.ctx()) {
-        divider(ui);
     }
 }
 

@@ -1259,12 +1259,8 @@ pub fn nudged(spec: &ControlSpec, value: f64, steps: f64) -> f64 {
     spec.snap(value + unit * steps)
 }
 
-pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>, badge: Option<&str>) -> (Response, Option<bool>) {
-    header_sensing(ui, id, title, open, enabled, badge, Sense::click())
-}
-
-/// [`section_header`] that can also be dragged: an Edit section's header, which moves its panel
-/// (`panels::classic::drag_to_reorder`).
+/// The header of a Develop panel: it can be dragged, which moves the panel (`panels::classic::drag_to_reorder`), and in
+/// the Classic layout it is the side panels' one header (`panels::classic::paint_header`) at the right-hand side.
 pub fn section_header_draggable(
     ui: &mut Ui,
     id: &str,
@@ -1273,25 +1269,45 @@ pub fn section_header_draggable(
     enabled: Option<bool>,
     badge: Option<&str>,
 ) -> (Response, Option<bool>) {
-    header_sensing(ui, id, title, open, enabled, badge, Sense::click_and_drag())
+    use crate::panels::classic::{head, paint_header};
+    if crate::theme::compact(ui.ctx()) {
+        return dense_section_header(ui, id, title, open, enabled, badge, Sense::click_and_drag());
+    }
+    let title = crate::i18n::tr(title);
+    let t = Tokens::get(ui.ctx());
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), head::HEIGHT), Sense::click_and_drag());
+    begin_slider_group(ui, id);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
+    register(ui.ctx(), format!("section:{id}"), r);
+    // from the inner edge: the eye, the badge, then the title beside the triangle
+    let eye_room = if enabled.is_some() { 2.0 * head::BUTTON } else { head::MARGIN };
+    let badge_room = badge.map_or(0.0, |b| BADGE_GAP + badge_galley(ui.painter(), b, &t).size().x + 2.0 * BADGE_PAD);
+    let hovered = ui.rect_contains_pointer(r);
+    let placed = paint_header(ui, r, crate::module::Edge::Right, title, open, hovered, eye_room + badge_room);
+    if let Some(b) = badge {
+        section_badge(ui, id, pos2(placed.title_end - badge_room, r.center().y), b, &t);
+    }
+    let mut toggled = None;
+    if let Some(on) = enabled
+        && (hovered || !on)
+    {
+        let left = ui.clip_rect().left().max(r.left());
+        let eye = Rect::from_center_size(pos2(left + head::BUTTON, r.center().y), vec2(18.0, 18.0));
+        toggled = section_eye(ui, id, eye, on);
+    }
+    let resp = if placed.elided { resp.on_hover_text(title) } else { resp };
+    (resp, toggled)
 }
 
-fn header_sensing(
-    ui: &mut Ui,
-    id: &str,
-    title: &str,
-    open: bool,
-    enabled: Option<bool>,
-    badge: Option<&str>,
-    sense: Sense,
-) -> (Response, Option<bool>) {
+/// The header of a fold inside a panel (a mask's Lens Blur).
+pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>, badge: Option<&str>) -> (Response, Option<bool>) {
     if crate::theme::compact(ui.ctx()) {
-        return dense_section_header(ui, id, title, open, enabled, badge, sense);
+        return dense_section_header(ui, id, title, open, enabled, badge, Sense::click());
     }
     let title = crate::i18n::tr(title);
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), sense);
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
 
     begin_slider_group(ui, id);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
@@ -1318,10 +1334,18 @@ fn header_sensing(
     (resp, toggled)
 }
 
+/// Between a header's title and its badge, and inside the badge on each side of its text.
+const BADGE_GAP: f32 = 8.0;
+const BADGE_PAD: f32 = 7.0;
+
+fn badge_galley(p: &egui::Painter, text: &str, t: &Tokens) -> std::sync::Arc<egui::Galley> {
+    p.layout_no_wrap(crate::i18n::tr(text).to_string(), t.font(9.5), t.accent)
+}
+
 fn section_badge(ui: &Ui, id: &str, at: Pos2, text: &str, t: &Tokens) {
     let p = ui.painter();
-    let galley = p.layout_no_wrap(crate::i18n::tr(text).to_string(), t.font(9.5), t.accent);
-    let (h, pad) = (15.0, 7.0);
+    let galley = badge_galley(p, text, t);
+    let (h, pad) = (15.0, BADGE_PAD);
     let r = Rect::from_min_size(pos2(at.x, at.y - h / 2.0), vec2(galley.size().x + 2.0 * pad, h));
     p.rect(r, h / 2.0, t.accent.gamma_multiply(0.13), Stroke::new(1.0, t.accent.gamma_multiply(0.55)), egui::StrokeKind::Inside);
     p.galley(pos2(r.left() + pad, r.center().y - galley.size().y / 2.0), galley, t.accent);

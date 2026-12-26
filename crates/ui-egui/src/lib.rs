@@ -536,6 +536,8 @@ mod tests_overlay_on;
 #[cfg(test)]
 mod tests_panel_folds;
 #[cfg(test)]
+mod tests_panel_headers;
+#[cfg(test)]
 mod tests_panel_keys;
 #[cfg(test)]
 mod tests_panel_order;

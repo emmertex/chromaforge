@@ -2119,7 +2119,7 @@ fn a_local_folders_menu_renames_by_its_own_name_and_grays_out_remove_inside_a_pl
     let _cleanup = Cleanup(dir.to_path_buf());
     let place = dir.join("place").to_string_lossy().to_string();
     let inner = dir.join("place").join("inner").to_string_lossy().to_string();
-    let mut h = folders_app_with_services(&["/pics/trip/a.jpg"], [1400.0, 900.0], reveal_and_pick_services(Ok(())));
+    let mut h = folders_app_with_services(&["/pics/trip/a.jpg"], [1400.0, 1000.0], reveal_and_pick_services(Ok(())));
     h.app.run("local.addRoot", json!({"path": place})).unwrap();
     assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| *w == format!("source:local:{place}"))));
     right_click(&mut h, &format!("source:local:{place}"));
