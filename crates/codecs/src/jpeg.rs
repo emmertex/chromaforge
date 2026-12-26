@@ -398,7 +398,8 @@ fn scaled_request(w: u32, h: u32, mw: u32, mh: u32) -> (u16, u16) {
     (tw as u16, th as u16)
 }
 
-/// Fast path: embedded JPEG preview (EXIF IFD1 or largest MPF) with long edge ≥ `max_edge`.
+/// Fast path: an embedded JPEG preview (EXIF IFD1 or MPF) with the main image's aspect: the smallest with a long edge
+/// ≥ `max_edge`, else the largest ≥ `min_edge` (the two are equal unless a caller accepts a smaller preview).
 pub(crate) fn embedded_thumbnail(bytes: &[u8], max_edge: u32, min_edge: u32) -> Option<Thumbnail> {
     let m = parse_markers(bytes)?;
     let summary = m.exif.as_deref().map(exif::summarize).unwrap_or_default();

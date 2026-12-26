@@ -307,7 +307,7 @@ impl SourceSpace {
         self.to_space(&WORKING)
     }
 
-    /// True when the pixels need a matrix to reach the working space.
+    /// True when the pixels are already in the working space, so no matrix is needed.
     pub fn is_working(&self) -> bool {
         self.named == Some(NamedSpace::Rec2020)
     }
