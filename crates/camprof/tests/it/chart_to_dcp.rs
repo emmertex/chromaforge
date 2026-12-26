@@ -21,7 +21,7 @@ fn close(a: &ChartCorners, b: &ChartCorners, tol: f64) -> bool {
 
 #[test]
 fn the_chart_is_found_profiled_and_the_dcp_reads_back() {
-    for turns in [0u8, 1] {
+    for turns in [0u8, 1, 2, 3] {
         let (frame, truth) = frame(turns);
         let found = find_chart(&frame).expect("the chart is found");
         assert_eq!(found.chart.key, "cc24", "the ColorChecker is not taken for another chart");
@@ -30,7 +30,7 @@ fn the_chart_is_found_profiled_and_the_dcp_reads_back() {
         assert!(close(&found.corners, &truth, 12.0), "{:?} vs {truth:?}", found.corners);
         let opts = BuildOptions { camera_model: "the app Test Camera".into(), name: "Chart D55".into(), ..Default::default() };
         let built = build(&frame, &found, &opts).unwrap();
-        assert_eq!(built.patches.len(), 24 - (built.patches_read - built.patches_used));
+        assert_eq!(built.patches.len(), built.patches_read);
         assert!(built.mean_delta_e < 1.0, "mean ΔE {}", built.mean_delta_e);
         assert!(built.max_delta_e < 3.0, "max ΔE {}", built.max_delta_e);
         // the table does work the matrix alone cannot
@@ -157,7 +157,8 @@ fn a_spydercheckr_24_is_found_as_itself_and_profiled() {
     let (w, h) = (900usize, 600usize);
     let d55 = lcc_camprof::illuminants::white_point_by_name("1931_2", "D55").unwrap();
     // upright (4 columns, 6 rows) and on its side, as it lies in a landscape photo
-    for (turns, truth) in [(0u8, ChartCorners::from_rect(330.0, 90.0, 260.0, 390.0)), (1, ChartCorners::from_rect(220.0, 150.0, 420.0, 280.0))] {
+    let (tall, wide) = (ChartCorners::from_rect(330.0, 90.0, 260.0, 390.0), ChartCorners::from_rect(220.0, 150.0, 420.0, 280.0));
+    for (turns, truth) in [(0u8, tall), (1, wide), (2, tall), (3, wide)] {
         let data = synthetic::chart_frame_of(chart, w, h, &truth, turns, d55, 0.55);
         let frame = RawFrame::from_rgb(w, h, data).unwrap();
         let found = find_chart(&frame).expect("the SpyderCHECKR is found");

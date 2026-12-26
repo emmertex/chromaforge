@@ -169,11 +169,15 @@ pub fn resolve_orientation(frame: &RawFrame, chart: &Chart, placement: &Placemen
     let mut errors: [Option<f64>; 4] = [None; 4];
     let mut best_turns = placement.quarter_turns;
     let mut best_error = f64::INFINITY;
-    let options = FitOptions { make_lut: false, ..options.clone() };
+    // The fit needs a named light (a chart measurement carries none). The reference values are D50,
+    // so that is the light when the caller names none.
+    let light = options.illuminant_name.clone().unwrap_or_else(|| "D50".into());
+    let white = crate::illuminants::white_point_by_name(&options.observer_name, &light).unwrap_or(crate::color::D50);
+    let options = FitOptions { make_lut: false, illuminant_name: Some(light), ..options.clone() };
 
     for turns in candidates {
         let measurement = reference::measure_rotated(frame, chart, &placement.corners, sample_fraction, turns);
-        let target = measurement.to_patch_set(crate::color::D50);
+        let target = measurement.to_patch_set(white);
         match profile::fit(&target, &options, &mut |_| {}) {
             Ok((_, report)) => {
                 let error = report.matrix_mean_de;
