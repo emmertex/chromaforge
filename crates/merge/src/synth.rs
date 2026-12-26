@@ -1,5 +1,5 @@
 //! Synthetic merge inputs from procedural scenes (tests, demos, UI checks — no media files):
-//! exposure brackets as linear DNGs and overlapping panorama views as PNGs.
+//! exposure brackets as linear DNGs, and overlapping panorama views and focus brackets as images.
 
 use lcc_geom::Orientation;
 use lcc_meta::Metadata;
@@ -17,6 +17,13 @@ fn scene(kind: lcc_scenes::Kind) -> Result<lcc_scenes::Scene> {
         .ok_or_else(|| MergeError::Mismatch(format!("no {kind:?} scene in the demo library")))
 }
 
+/// The factor that puts the median of `img`'s green channel at `target`.
+fn median_green_scale(img: &Rgb32f, target: f32) -> f32 {
+    let mut l: Vec<f32> = img.data.iter().map(|p| p[1]).collect();
+    l.sort_by(|a, b| a.total_cmp(b));
+    target / l.get(l.len() / 2).copied().unwrap_or(0.0).max(1e-6)
+}
+
 fn srgb_color() -> FrameColor {
     FrameColor::Linear { to_xyz_d50: lcc_color::bradford(lcc_color::D65, lcc_color::D50).mul(&lcc_color::SRGB.to_xyz()) }
 }
@@ -26,9 +33,7 @@ fn srgb_color() -> FrameColor {
 pub fn bracket_dngs(w: usize, h: usize, evs: &[f64]) -> Result<Vec<Vec<u8>>> {
     let m = 12usize;
     let truth = scene(lcc_scenes::Kind::OceanSunset)?.render(w + 2 * m, h + 2 * m);
-    let mut l: Vec<f32> = truth.data.iter().map(|p| p[1]).collect();
-    l.sort_by(|a, b| a.total_cmp(b));
-    let s = 0.18 / l.get(l.len() / 2).copied().unwrap_or(0.0).max(1e-6);
+    let s = median_green_scale(&truth, 0.18);
     let to_srgb = lcc_color::REC2020.to_space(&lcc_color::SRGB).to_f32();
     evs.iter()
         .enumerate()
@@ -57,9 +62,7 @@ pub fn bracket_dngs(w: usize, h: usize, evs: &[f64]) -> Result<Vec<Vec<u8>>> {
 /// as a 200° × 70° spherical environment, `w × h` pixels with focal length `f`, as linear sRGB.
 pub fn pano_views(w: usize, h: usize, f: f64, yaws: &[f64]) -> Result<Vec<Rgb32f>> {
     let env = scene(lcc_scenes::Kind::Canyon)?.render(2400, 840);
-    let mut l: Vec<f32> = env.data.iter().map(|p| p[1]).collect();
-    l.sort_by(|a, b| a.total_cmp(b));
-    let s = 0.25 / l.get(l.len() / 2).copied().unwrap_or(0.0).max(1e-6);
+    let s = median_green_scale(&env, 0.25);
     let (theta, phi) = (200.0f64, 70.0f64);
     Ok(yaws
         .iter()
@@ -95,9 +98,7 @@ pub fn focus_bracket(w: usize, h: usize, n: usize) -> Result<(Rgb32f, Vec<Rgb32f
     }
     let m = (w.max(h) / 20).max(4);
     let big = scene(lcc_scenes::Kind::Macro)?.render(w + 2 * m, h + 2 * m);
-    let mut l: Vec<f32> = big.data.iter().map(|p| p[1]).collect();
-    l.sort_by(|a, b| a.total_cmp(b));
-    let s = 0.25 / l.get(l.len() / 2).copied().unwrap_or(0.0).max(1e-6);
+    let s = median_green_scale(&big, 0.25);
     let big = big.map(|p| p.map(|v| (v * s).min(1.0)));
     // blur levels of the whole scene, up to 10 px at 640 px wide (a whole depth range from the focus)
     let max_sigma = 10.0 * w as f32 / 640.0;
