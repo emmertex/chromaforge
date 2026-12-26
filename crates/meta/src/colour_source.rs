@@ -96,7 +96,8 @@ fn le32(b: &[u8], p: usize) -> Option<u32> {
     Some(u32::from_le_bytes([*v.first()?, *v.get(1)?, *v.get(2)?, *v.get(3)?]))
 }
 
-fn tidy(s: &str) -> String {
+/// A profile name as it is shown: no control characters, no surrounding space, at most [`MAX_NAME`] characters.
+pub fn tidy_profile_name(s: &str) -> String {
     s.trim_matches(|c: char| c == '\0' || c.is_whitespace()).chars().filter(|c| !c.is_control()).take(MAX_NAME).collect()
 }
 
@@ -144,7 +145,7 @@ pub fn icc_description(icc: &[u8]) -> Option<String> {
             }
             _ => return None,
         };
-        let name = tidy(&name);
+        let name = tidy_profile_name(&name);
         return (!name.is_empty()).then_some(name);
     }
     None
