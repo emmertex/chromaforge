@@ -213,14 +213,14 @@ impl<'de> Deserialize<'de> for Locale {
 
 thread_local! {
     static LOCALE: std::cell::Cell<Locale> = const { std::cell::Cell::new(Locale::En) };
-    /// The host's answer for the "Auto" language ([`set_default_language`]).
+    /// The host's answer for System default ([`set_default_language`]).
     static DEFAULT_LANGUAGE: std::cell::Cell<Option<Locale>> = const { std::cell::Cell::new(None) };
 }
 
-/// Install the language the "Auto" setting resolves to when nothing is stored. The browser host
-/// calls this once at startup with the browser's own languages ([`locale_from_tags`]); the
-/// desktop host doesn't: there Auto keeps following the environment. Must run before the UI state
-/// is first constructed.
+/// Install the language System default resolves to. The browser and desktop hosts call this once at
+/// startup with the browser's or the system's own languages ([`locale_from_tags`]); headless runs
+/// and tests don't, so they never depend on the machine. Must run before the UI state is first
+/// constructed or loaded.
 pub fn set_default_language(language: Locale) {
     DEFAULT_LANGUAGE.with(|slot| slot.set(Some(language)));
 }
@@ -236,9 +236,9 @@ fn first_in_build(build_language: Option<&str>, tags: &[String]) -> Option<Local
     tags.iter().filter_map(|tag| Locale::parse_tag(tag)).find(|language| Locale::offered_by(build_language, *language))
 }
 
-/// The UI language "Auto" resolves to: the environment's (`<ENV_PREFIX>_LANGUAGE=zh-hans`, for
-/// headless runs), or the host-installed default ([`set_default_language`], the browser's languages
-/// on the web), else English; in a single-language build, English unless that is the build's language.
+/// The UI language System default resolves to: the environment's (`<ENV_PREFIX>_LANGUAGE=zh-hans`, for
+/// headless runs), or the host-installed default ([`set_default_language`], the browser's or the
+/// system's languages), else English; in a single-language build, English unless that is the build's language.
 pub fn default_language() -> Locale {
     let env = lcc_brand::env("LANGUAGE").and_then(|value| Locale::parse_tag(&value));
     default_in(lcc_engine::fonts::BUILD_LANGUAGE, env, DEFAULT_LANGUAGE.with(std::cell::Cell::get))
@@ -1013,7 +1013,7 @@ mod tests {
         assert_eq!(Locale::parse_tag("xx"), None);
     }
 
-    /// The web host's "Auto" (issue #2085): the browser's `navigator.languages` in order, first
+    /// The web host's System default (issue #2085): the browser's `navigator.languages` in order, first
     /// shipped language wins, unsupported tags are skipped, an empty or foreign list stays English
     /// ([`default_language`] fallback).
     #[test]
@@ -2080,7 +2080,8 @@ mod picker_order_tests {
             lcc_testkit::skip!(Fonts, "a single-language build offers only its language and English");
             return;
         }
-        let menu: Vec<&str> = crate::menus::LANGUAGE_COMMANDS.iter().map(|c| c.1).collect();
+        // (System default, above them, is not a language)
+        let menu: Vec<&str> = crate::menus::LANGUAGE_COMMANDS.iter().filter(|c| c.0 != crate::menus::SYSTEM_LANGUAGE_COMMAND).map(|c| c.1).collect();
         let picker: Vec<&str> = Locale::for_picker().into_iter().map(Locale::name).collect();
         assert_eq!(menu, picker, "Edit ▸ Language and the Settings row list the languages the same way");
     }

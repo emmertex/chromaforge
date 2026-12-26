@@ -85,6 +85,7 @@ struct Look {
     font: crate::theme::UiFontSize,
     grading: crate::state::GradingMode,
     language: crate::i18n::Locale,
+    language_system: bool,
 }
 
 impl Look {
@@ -99,6 +100,7 @@ impl Look {
             font: s.ui_font_size,
             grading: s.grading_mode,
             language: app.ui.language,
+            language_system: app.ui.language_system,
         }
     }
 
@@ -113,6 +115,7 @@ impl Look {
         s.ui_font_size = self.font;
         s.grading_mode = self.grading;
         app.ui.language = self.language;
+        app.ui.language_system = self.language_system;
         crate::i18n::set_language(self.language);
     }
 }
@@ -557,16 +560,8 @@ fn interface_page(app: &mut LccApp, ui: &mut Ui) -> bool {
         }
     });
     ui.label(RichText::new(tr("Language")).strong());
-    let current = crate::panels::settings::language_label(ui.ctx(), app.ui.language);
-    let combo = egui::ComboBox::from_id_salt("wizardLanguage").selected_text(current).width(220.0).height(320.0).show_ui(ui, |ui| {
-        for (i, language) in crate::i18n::Locale::for_picker().into_iter().enumerate() {
-            let label = crate::panels::settings::language_label(ui.ctx(), language);
-            let r = ui.pick_value(&mut app.ui.language, language, label);
-            register(ui.ctx(), format!("button:wizardLanguage-{i}"), r.rect);
-        }
-    });
-    register(ui.ctx(), "combo:wizardLanguage", combo.response.rect);
-    crate::i18n::set_language(app.ui.language);
+    let combo = crate::panels::settings::language_combo(ui, app, "wizardLanguage", 220.0, 320.0);
+    register(ui.ctx(), "combo:wizardLanguage", combo.rect);
     ui.label(RichText::new(tr("Grading Mode")).strong());
     ui.horizontal_wrapped(|ui| {
         for (m, label) in [(crate::state::GradingMode::Witchcraft, "Witchcraft"), (crate::state::GradingMode::Eboda, "Eboda")] {

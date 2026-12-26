@@ -409,7 +409,10 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
     let panel = |p: RightPanel| Some(u.right == p);
     match id {
         // Every language's command is checked when it is the active one.
-        _ if crate::menus::language_from_command(id).is_some() => Some(crate::menus::language_from_command(id) == Some(u.language)),
+        crate::menus::SYSTEM_LANGUAGE_COMMAND => Some(u.language_system),
+        _ if crate::menus::language_from_command(id).is_some() => {
+            Some(!u.language_system && crate::menus::language_from_command(id) == Some(u.language))
+        }
         "develop.autoSync" => Some(app.session.auto_sync),
         "webui.guides" => Some(u.web.show_guides),
         "view.photoCounts" => Some(u.show_counts),

@@ -27,7 +27,7 @@ sidebar:
   default) or in a row along the **Top** (Compact's default). Each layout keeps its own choice; Modern always lists them
   on the left.
 - **Grading Mode**: Witchcraft or Eboda; see [Two grading modes](../../develop/colour/#two-grading-modes).
-- **Language**: the app's language; English first, then by each language's own name.
+- **Language**: the app's language. **System default** follows your system's preferred languages (see [Languages](../../platforms/languages/)); below it, English first, then by each language's own name.
 
 ### Catalog
 - **Location** of the open catalog, **Open Catalog…** and **New Catalog…**.

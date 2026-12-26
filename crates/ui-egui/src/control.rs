@@ -713,6 +713,13 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
                     }
                     // the sections' folds live in `sidebar` and the panels' in `columns`, as do older names a script sets
                     u.adopt_panel_folds();
+                    // a language named by a script is a choice, as one picked in the menu; asking for
+                    // System default resolves it now
+                    if p.get("languageSystem").and_then(Value::as_bool) == Some(true) {
+                        u.follow_system_language();
+                    } else if p.get("language").is_some() {
+                        u.language_system = false;
+                    }
                     // a script's values get the same range checks as a settings file's
                     u.clamp_ranges();
                     u.toasts = app.ui.toasts.clone();
