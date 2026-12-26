@@ -3097,7 +3097,8 @@ pub enum QuickSource {
     /// A thumbnail-level develop render made for the occasion.
     Small,
     /// The photo's latest render, made with earlier settings (an edited photo whose render for its
-    /// current settings is on its way: its edit as last seen, never the unedited camera JPEG).
+    /// current settings is on its way: its edit as last seen, never the unedited camera JPEG). Also the photo's kept
+    /// thumbnail of its current settings from an earlier version of the app or another size ([`KeptThumb::stand_in`]).
     Last,
     /// A fast draft of an edited raw with its settings, developed from the camera's JPEG instead of
     /// the sensor data (crop, tone and colour edits as they will look, white balance as shot): what
@@ -3147,6 +3148,9 @@ pub struct QuickJob {
     /// `cached` or `embedded` is kept as it. Set by [`crate::Session::quick_thumb_job`] only (`None`: the loupe's
     /// stand-ins, whose `cached` are views, never a grid thumbnail).
     pub kept: Option<KeptThumb>,
+    /// [`Self::kept`] stands in when nothing before it does ([`KeptThumb::stand_in`], shown as [`QuickSource::Last`]):
+    /// the grid thumbnail's stand-ins only.
+    pub kept_stands_in: bool,
 }
 
 impl QuickJob {
@@ -3238,6 +3242,13 @@ impl QuickJob {
         }
         if let Some((img, have)) = latest.into_iter().next() {
             return done(rendered(fitted(img)), Some(QuickSource::Last), have);
+        }
+        // the photo's kept thumbnail of these settings (an earlier version of the app made it, or at another size): what
+        // the cell shows while the render for this version and size is on its way, never empty loading dots
+        if self.kept_stands_in
+            && let Some(img) = kept.and_then(KeptThumb::stand_in)
+        {
+            return done(rendered(fitted(img)), Some(QuickSource::Last), want);
         }
         if let Some((path, loader, edge, job)) = self.draft.as_ref()
             && let Some(r) = draft_from_camera_jpeg(path, loader, *edge, job)
@@ -3940,7 +3951,8 @@ pub(crate) const KEPT_VERSIONS: u64 = 8;
 /// Where a grid thumbnail of the photo's own settings keeps its photo's last picture, and how to find one an
 /// earlier version of the app rendered: what the cell shows while the original is missing (a drive that isn't
 /// mounted), when an update or a camera profile has changed the thumbnail's key since the photo was last seen.
-/// Never read for a photo whose original is there: that one renders afresh.
+/// For a photo whose original is there, its kept thumbnail of the current settings stands in while the render for this
+/// version and size is on its way ([`KeptThumb::stand_in`]).
 #[derive(Clone)]
 pub struct KeptThumb {
     cache: Arc<PreviewCache>,
@@ -3960,9 +3972,60 @@ pub struct KeptThumb {
     /// A thumbnail of this look stored at a larger size serves this job, fitted down ([`Self::larger_keys`]): a
     /// phone's ([`MediaCache::phone_thumbs`]). A computer renders each size.
     serve_larger: bool,
+    /// The photo has only its import look ([`crate::import::has_import_look`]): a kept thumbnail whose record names no
+    /// settings (kept before records did) may stand in for it, as may one saved after the photo's last edit ([`kept_may_stand_in`]).
+    import_look: bool,
+    /// When the photo was last edited (its catalog `edited` time; `None`: never edited): a kept thumbnail saved after
+    /// it shows the photo's current settings ([`kept_newer_than_edit`]).
+    edited: Option<String>,
+}
+
+/// Whether a kept thumbnail with `record` ([`KeptThumb::keep`]) may stand in for a photo whose settings hash is
+/// `settings_hash`: a record that names settings, when they are these; one kept before records did, when `trust_old`
+/// (the photo has its import look, or the picture was saved after the photo's last edit: [`kept_newer_than_edit`]).
+pub(crate) fn kept_may_stand_in(record: Option<&[u8]>, settings_hash: u64, trust_old: bool) -> bool {
+    match record.and_then(|r| r.get(24..32)).and_then(|b| <[u8; 8]>::try_from(b).ok()) {
+        Some(b) => u64::from_le_bytes(b) == settings_hash,
+        None => trust_old,
+    }
+}
+
+/// Whether a kept thumbnail saved at `saved_at` (its file's time) shows the settings of a photo last edited at
+/// `edited` (its catalog edit time): saved after the edit, or the photo was never edited. An edit time or file time
+/// that can't be read never trusts it.
+pub(crate) fn kept_newer_than_edit(saved_at: Option<std::time::SystemTime>, edited: Option<&str>) -> bool {
+    let Some(edited) = edited else {
+        return true;
+    };
+    let Some(edit_secs) = lcc_catalog::dates::instant(edited) else {
+        return false;
+    };
+    let Some(saved_secs) = saved_at.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).and_then(|d| i64::try_from(d.as_secs()).ok()) else {
+        return false;
+    };
+    saved_secs > edit_secs
 }
 
 impl KeptThumb {
+    /// Whether a kept thumbnail is there to stand in (cheap: no picture is read).
+    pub(crate) fn has_picture(&self) -> bool {
+        self.cache.has(self.alias)
+    }
+
+    /// The kept thumbnail as a stand-in for a photo whose original is there, while its render for this version and
+    /// size is on its way: only when it shows the photo's current settings ([`kept_may_stand_in`], [`kept_newer_than_edit`]).
+    pub(crate) fn stand_in(&self) -> Option<Arc<Rgba8>> {
+        // (settled before the picture is read: reading a file unused for a long while brings its date forward, which would
+        // make a picture from before the edit look newer than the edit the next time)
+        let saved_at = self.cache.disk().and_then(|d| d.modified(self.alias));
+        let trust_old = self.import_look || kept_newer_than_edit(saved_at, self.edited.as_deref());
+        let record = self.cache.latest_meta(self.alias);
+        if !kept_may_stand_in(record.as_deref(), self.settings_hash, trust_old) {
+            return None;
+        }
+        self.cache.get_latest(self.alias)
+    }
+
     /// The salt of the keys this job asks under ([`KeyTerms::thumb_salt`]).
     #[cfg(test)]
     fn salt(&self) -> u64 {
@@ -4001,10 +4064,11 @@ impl KeptThumb {
         let mut record = self.kept_at(0, self.version).predicted().0.to_le_bytes().to_vec();
         let look = record.clone();
         record.extend_from_slice(&(self.bucket as u64).to_le_bytes());
+        record.extend_from_slice(&self.settings_hash.to_le_bytes());
         let has = self.cache.latest_meta(self.alias);
         let same_look = has.as_deref().and_then(|r| r.get(..16)) == Some(&look[..]);
         let size = has.as_deref().and_then(|r| r.get(16..24)).and_then(|b| <[u8; 8]>::try_from(b).ok()).map(u64::from_le_bytes);
-        if same_look && size.is_some_and(|s| s >= self.bucket as u64) && self.cache.has(self.alias) {
+        if same_look && size.is_some_and(|s| s >= self.bucket as u64) && has.as_deref().is_some_and(|r| r.len() >= 32) && self.cache.has(self.alias) {
             return;
         }
         self.cache.put_latest_with(self.generation, self.alias, real, img, false, Some(&record));
@@ -4316,6 +4380,8 @@ impl crate::Session {
             terms,
             level,
             serve_larger: self.media.phone_thumbs,
+            import_look: crate::import::has_import_look(&p),
+            edited: p.edited.clone(),
         });
         let placement = (!before).then(|| self.placement_with(&p, &settings, apply_crop));
         Some(RenderJob {
@@ -4813,6 +4879,7 @@ impl crate::Session {
             draft,
             want: Some(want),
             kept: None,
+            kept_stands_in: false,
         })
     }
 
@@ -4841,6 +4908,7 @@ impl crate::Session {
             draft: None,
             want: None,
             kept: None,
+            kept_stands_in: false,
         })
     }
 
@@ -4859,6 +4927,9 @@ impl crate::Session {
     /// ([`QuickSource::Last`]), else a fast draft of its edit from the camera JPEG
     /// ([`QuickSource::Draft`]), else the thumbnail render itself ([`QuickSource::Small`]: never an error where none
     /// of those reads). `None` when it has none of them: its render is the first picture.
+    ///
+    /// A photo whose thumbnail for this version and size is not cached shows its kept thumbnail of the same settings
+    /// first ([`KeptThumb::stand_in`]): after an update of the app, or at another cell size.
     pub fn quick_thumb_job(&mut self, job: &RenderJob) -> Option<QuickJob> {
         let p = self.catalog.photo(job.photo)?.clone();
         let edge = job.request.max_w.max(job.request.max_h);
@@ -4873,7 +4944,8 @@ impl crate::Session {
                 None
             } else {
                 let jpeg = self.embedded_stand_in_of(&p);
-                if jpeg.is_none() && !latest.iter().any(|(c, k)| c.has(*k)) {
+                let kept_ready = job.kept.as_ref().is_some_and(KeptThumb::has_picture);
+                if jpeg.is_none() && !kept_ready && !latest.iter().any(|(c, k)| c.has(*k)) {
                     return None;
                 }
                 jpeg.map(|(path, l)| {
@@ -4901,9 +4973,34 @@ impl crate::Session {
                 draft,
                 want: job.placement,
                 kept: job.kept.clone(),
+                kept_stands_in: true,
             });
         }
-        let (path, l) = self.embedded_stand_in_of(&p)?;
+        let Some((path, l)) = self.embedded_stand_in_of(&p) else {
+            // no camera JPEG stands in ([`Self::embedded_stand_in_of`]): the photo's kept thumbnail of these settings does,
+            // from an earlier version of the app or another size; with none, its render is its first picture
+            // (its thumbnail for these settings and this size is cached: the render job shows it at once, as before)
+            if job.cache.as_ref().is_some_and(|c| c.cache().has(c.asked())) {
+                return None;
+            }
+            let kept = job.kept.clone().filter(KeptThumb::has_picture)?;
+            return Some(QuickJob {
+                request_id: 0,
+                photo: job.photo,
+                key: job.key,
+                cached: job.cache.as_ref().map(JobCache::asking).into_iter().collect(),
+                embedded: None,
+                embedded_cache: None,
+                embedded_on_disk: false,
+                small: None,
+                latest: Vec::new(),
+                fit: Some((edge, edge)),
+                draft: None,
+                want: job.placement,
+                kept: Some(kept),
+                kept_stands_in: true,
+            });
+        };
         Some(QuickJob {
             request_id: 0,
             photo: job.photo,
@@ -4920,6 +5017,7 @@ impl crate::Session {
             draft: None,
             want: None,
             kept: job.kept.clone(),
+            kept_stands_in: false,
         })
     }
 
@@ -6174,6 +6272,7 @@ mod thumbnail_hash_tests {
             draft: None,
             want: None,
             kept: None,
+            kept_stands_in: false,
         };
         let r = quick.run();
         assert_eq!((r.request_id, r.key), (7, 9));
@@ -6211,6 +6310,73 @@ mod thumbnail_hash_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kept_records_stand_in_only_for_their_settings() {
+        let mut rec = vec![0u8; 16];
+        rec.extend_from_slice(&8u64.to_le_bytes());
+        rec.extend_from_slice(&77u64.to_le_bytes());
+        assert!(kept_may_stand_in(Some(&rec), 77, false));
+        assert!(!kept_may_stand_in(Some(&rec), 78, false));
+        assert!(!kept_may_stand_in(Some(&rec), 78, true));
+        let old = &rec[..24];
+        assert!(!kept_may_stand_in(Some(old), 77, false));
+        assert!(kept_may_stand_in(Some(old), 77, true));
+        assert!(!kept_may_stand_in(None, 77, false));
+        assert!(kept_may_stand_in(None, 77, true));
+    }
+
+    #[test]
+    fn an_old_kept_thumbnail_stands_in_only_when_saved_after_the_last_edit() {
+        let at = |secs: u64| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        // 2026-12-18T18:55:21+10:00
+        let edit = 1_797_584_121;
+        let edited = Some("2026-12-18T18:55:21+10:00");
+        assert!(kept_newer_than_edit(at(edit + 60), edited));
+        assert!(!kept_newer_than_edit(at(edit - 60), edited));
+        assert!(!kept_newer_than_edit(at(edit), edited));
+        assert!(!kept_newer_than_edit(None, edited));
+        assert!(!kept_newer_than_edit(at(edit + 60), Some("not a date")));
+        assert!(kept_newer_than_edit(at(1), None));
+        assert!(kept_newer_than_edit(None, None));
+    }
+
+    /// Reading a picture that was unused for over a week brings its file's date forward. A kept thumbnail from before
+    /// the photo's last edit (its record from before records named settings) is refused each time it is asked for, and
+    /// one saved after the edit stands in each time.
+    #[test]
+    fn a_kept_thumbnail_from_before_the_edit_is_refused_every_time() {
+        let now = std::time::SystemTime::now();
+        let day = std::time::Duration::from_secs(24 * 3600);
+        let edit = now.checked_sub(day * 20).unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let edited = chrono::DateTime::from_timestamp(i64::try_from(edit).unwrap(), 0).unwrap().to_rfc3339();
+        for (saved_days_ago, stands_in) in [(30, false), (10, true)] {
+            let dir = std::env::temp_dir().join(format!("lc-kept-date-{saved_days_ago}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let cache = Arc::new(PreviewCache::with_disk(64 << 20, &dir, 64 << 20));
+            let kept = KeptThumb { cache: cache.clone(), generation: cache.generation(), edited: Some(edited.clone()), ..cache_and_kept(256, 100).1 };
+            cache.put_latest_with(kept.generation, kept.alias, Hash128(7), Arc::new(Rgba8::new(7, 5)), true, Some(&[0; 24]));
+            let mut folders = vec![dir.clone()];
+            let mut dated = 0;
+            while let Some(folder) = folders.pop() {
+                for e in std::fs::read_dir(folder).unwrap() {
+                    let path = e.unwrap().path();
+                    if path.is_dir() {
+                        folders.push(path);
+                    } else {
+                        let f = std::fs::File::options().write(true).open(path).unwrap();
+                        f.set_modified(now.checked_sub(day * saved_days_ago).unwrap()).unwrap();
+                        dated += 1;
+                    }
+                }
+            }
+            assert!(dated >= 2, "the picture and its record");
+            for ask in 1..=3 {
+                assert_eq!(kept.stand_in().is_some(), stands_in, "saved {saved_days_ago} days ago, edited 20 days ago, ask {ask}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 
     /// A file-exists probe that does not answer until dropped (or 30 s, as a backstop): the original's availability
     /// is not known yet, and the check's worker ends with the test instead of sleeping on.
@@ -7992,6 +8158,8 @@ mod tests {
             terms: KeyTerms { denoise: 9, ..Default::default() },
             level: SourceLevel::Thumb,
             serve_larger: false,
+            import_look: false,
+            edited: None,
         };
         (cache, kept)
     }
@@ -8089,7 +8257,7 @@ mod tests {
         assert_eq!(kept.keys_at(256, version).count(), 1);
     }
 
-    /// What `keep` writes beside the kept thumbnail: the 16-byte look key and the 8-byte size, and when the kept thumbnail
+    /// What `keep` writes beside the kept thumbnail: the 16-byte look key, the 8-byte size and the 8-byte settings hash, and when the kept thumbnail
     /// is written again (not for the same size or a smaller one of the same look; for a larger one, another look, a missing
     /// picture, and any record that is not this look's and size).
     #[test]
@@ -8108,7 +8276,12 @@ mod tests {
         at256.keep(real, i);
         let mut want = look_of(&at256).to_vec();
         want.extend_from_slice(&256u64.to_le_bytes());
-        assert_eq!(cache.latest_meta(at256.alias).as_deref(), Some(&want[..]), "look key, then the size as 8 little-endian bytes");
+        want.extend_from_slice(&at256.settings_hash.to_le_bytes());
+        assert_eq!(
+            cache.latest_meta(at256.alias).as_deref(),
+            Some(&want[..]),
+            "look key, then the size and the settings hash as 8 little-endian bytes each"
+        );
         assert_eq!(shown(&cache, &at256), Some(11));
         // the same size again: not written (the size kept is not below this one's)
         let (real, i) = put(&cache, 2, 12);
@@ -8151,6 +8324,7 @@ mod tests {
             ("16 bytes: the look, no size", look.clone()),
             ("23 bytes: the look, 7 bytes of a size", [&look[..], &256u64.to_le_bytes()[..7]].concat()),
             ("24 bytes of 0xFF", vec![0xFF; 24]),
+            ("the look and the size, from before records named the settings", [&look[..], &256u64.to_le_bytes()[..]].concat()),
             ("the look and a size below this one's", [&look[..], &255u64.to_le_bytes()[..]].concat()),
             ("a placement's JSON", placement_bytes(Some(&sample_placement())).expect("a placement")),
             ("a placement's JSON cut at 24 bytes", placement),
@@ -8164,6 +8338,7 @@ mod tests {
             assert_eq!(shown(&cache, &kept), Some(22), "{what}: replaced");
             let mut want = look_of(&kept).to_vec();
             want.extend_from_slice(&256u64.to_le_bytes());
+            want.extend_from_slice(&kept.settings_hash.to_le_bytes());
             assert_eq!(cache.latest_meta(kept.alias).as_deref(), Some(&want[..]), "{what}: with a record of its own");
         }
     }
@@ -8172,6 +8347,7 @@ mod tests {
     fn want_record(k: &KeptThumb, size: u64) -> Vec<u8> {
         let mut r = thumb_key(&k.content_key, k.settings_hash, 0, k.version, k.sensor, k.salt()).0.to_le_bytes().to_vec();
         r.extend_from_slice(&size.to_le_bytes());
+        r.extend_from_slice(&k.settings_hash.to_le_bytes());
         r
     }
 
