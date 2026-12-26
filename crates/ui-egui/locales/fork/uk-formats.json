@@ -195,6 +195,7 @@
   "New {n}": "Нові: {n}",
   "No backup to restore from was found in {folder}.": "У папці {folder} не знайдено резервної копії, з якої можна відновити.",
   "None of these {} faces is {}": "Жодне з цих облич ({}) не {}",
+  "Not applied to a chart photo of another camera: the profile is for “{model}”.": "Не застосовано до знімка мішені з іншої камери: профіль призначено для «{model}».",
   "Not available on this computer: keeping them needs about {need} MB of graphics memory on this screen, and the graphics card has {have} MB. The app uses at most a quarter of it for them, so the rest stays free for the photo itself and other apps. Zoomed HDR views still work; going back to one renders it again.": "Недоступно на цьому комп’ютері: для їх зберігання потрібно близько {need} МБ графічної пам’яті на цьому екрані, а відеокарта має {have} МБ. Застосунок використовує для них не більше чверті, щоб решта лишалася вільною для самого фото та інших застосунків. Збільшені HDR-подання і далі працюють; повернення до одного з них рендерить його знову.",
   "Not carried over from “{}” (configure manually): {}": "Не перенесено з «{}» (налаштуйте вручну): {}",
   "Not emailed: {why}. The photos are in {dir}": "Не надіслано поштою: {why}. Фото в {dir}",

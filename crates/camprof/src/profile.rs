@@ -198,7 +198,7 @@ pub struct FitReport {
     pub neutral_ids: Vec<String>,
     pub neutral_id: String,
     pub neutral_is_lightest: bool,
-    /// Max CIEDE2000 of neutral patches from neutral axis.
+    /// Max a*b* chroma of the neutral patches' reference colours.
     pub neutral_de: f64,
     /// RMS CIEDE2000 of `color_matrix` (equals `forward_matrix` at calibration white).
     pub color_matrix_rms_de: f64,
@@ -277,11 +277,12 @@ pub fn fit(ps: &PatchSet, opts: &FitOptions, progress: &mut dyn FnMut(f64)) -> R
         }
     }
     report.patches_used = weights.iter().filter(|w| **w > 0.0).count();
-    if report.patches_clipped > 0 && report.patches_used < MIN_PATCHES {
-        return Err(ProfileError::Fit(format!(
-            "{} of the chart's {n} patches are too bright to read: photograph the chart about one stop darker",
-            report.patches_clipped
-        )));
+    if report.patches_used < MIN_PATCHES {
+        return Err(ProfileError::Fit(if report.patches_clipped > 0 {
+            format!("{} of the chart's {n} patches are too bright to read: photograph the chart about one stop darker", report.patches_clipped)
+        } else {
+            format!("only {} of the chart's {n} patches can be used; a profile needs {MIN_PATCHES}", report.patches_used)
+        }));
     }
 
     let neutrals = neutral_patches(&ref_lab, &weights);
@@ -331,13 +332,8 @@ pub fn fit(ps: &PatchSet, opts: &FitOptions, progress: &mut dyn FnMut(f64)) -> R
     let exposure = neutral_exposure(&fm, &balanced, &reference, &neutrals);
     progress(0.75);
 
-    let inverse = fm.inverted().ok_or_else(|| ProfileError::Fit("the forward matrix is singular".into()))?;
-    let mut color_matrix = Mat3::from_diagonal(neutral) * inverse * to_pcs;
-    let peak = (color_matrix * d50).max();
-    if !(peak > 0.0) || !color_matrix.is_finite() {
-        return Err(ProfileError::Fit("the colour matrix is degenerate".into()));
-    }
-    color_matrix = color_matrix.scaled(1.0 / peak);
+    let color_matrix = color_matrix_of(neutral, &fm, calib_wp)
+        .ok_or_else(|| ProfileError::Fit("the forward matrix is singular or the colour matrix is degenerate".into()))?;
 
     let predicted: Vec<Vec3> = balanced.iter().map(|c| fm * *c * exposure).collect();
     let matrix_errors: Vec<f64> = predicted.iter().zip(reference.iter()).map(|(p, r)| ciede2000(*r, *p, d50)).collect();
@@ -401,11 +397,13 @@ pub fn fit(ps: &PatchSet, opts: &FitOptions, progress: &mut dyn FnMut(f64)) -> R
             "the {} channel's luminance share is held at {f} in the forward matrix{free_shares}; \
                  less renders colours more saturated than the chart's darker and darker{}",
             channels.join(" and "),
-            if free.is_some() {
-                ". The profile follows the free fit wherever its luminance holds up and the \
-                     floored matrix beyond, which is also the DCP's ForwardMatrix"
-            } else {
-                ""
+            match (free.is_some(), dcp_forward_matrix.is_none()) {
+                (true, true) => {
+                    ". The profile follows the free fit wherever its luminance holds up and the \
+                         floored matrix beyond, which is also the DCP's ForwardMatrix"
+                }
+                (true, false) => ". The profile follows the free fit wherever its luminance holds up and the floored matrix beyond",
+                (false, _) => "",
             }
         ));
     }
@@ -436,6 +434,15 @@ pub fn fit(ps: &PatchSet, opts: &FitOptions, progress: &mut dyn FnMut(f64)) -> R
     }
     report.lut_mean_de = weighted_mean(&prof.lut_patch_errors, &weights);
     Ok((prof, report))
+}
+
+/// DNG `ColorMatrix` from the camera's neutral and a white-locked `forward` matrix under the light `white`:
+/// `diag(wb) * fm^-1 * CAT(white -> D50)`, scaled so `max(cm * D50) = 1`.
+fn color_matrix_of(neutral: Vec3, forward: &Mat3, white: Vec3) -> Option<Mat3> {
+    let d50 = crate::color::D50;
+    let cm = Mat3::from_diagonal(neutral) * forward.inverted()? * bradford_map_white(white, d50);
+    let peak = (cm * d50).max();
+    (peak > 0.0 && cm.is_finite()).then(|| cm.scaled(1.0 / peak)).filter(Mat3::is_finite)
 }
 
 /// Mid-grey indices (`w > 0`, `C* < 3`, `L*` in `25..=92`).
@@ -755,12 +762,10 @@ impl Profile {
         adapt * inverse * cam * scale
     }
 
-    /// Derive DNG `ColorMatrix` (`max(cm * D50) = 1`) consistent with a white-locked `forward` matrix.
-    pub fn color_matrix_for(&self, forward: &Mat3) -> Mat3 {
-        let to_pcs = bradford_map_white(self.illuminant_white_point, crate::color::D50);
-        let cm = Mat3::from_diagonal(self.white_balance) * forward.inverted_or_identity() * to_pcs;
-        let peak = (cm * crate::color::D50).max();
-        if peak > 0.0 { cm.scaled(1.0 / peak) } else { cm }
+    /// Derive DNG `ColorMatrix` (`max(cm * D50) = 1`) consistent with a white-locked `forward` matrix; `None` if
+    /// `forward` is singular or the result is degenerate.
+    pub fn color_matrix_for(&self, forward: &Mat3) -> Option<Mat3> {
+        color_matrix_of(self.white_balance, forward, self.illuminant_white_point)
     }
 
     pub fn has_correction_table(&self) -> bool {
@@ -952,14 +957,14 @@ mod tests {
     fn the_colour_matrix_for_the_forward_matrix_is_the_profiles_own() {
         let ps = synthetic_target(camera_with_negative_blue_luminance());
         let (prof, _) = fit(&ps, &FitOptions::default(), &mut |_| {}).unwrap();
-        let derived = prof.color_matrix_for(&prof.forward_matrix);
+        let derived = prof.color_matrix_for(&prof.forward_matrix).unwrap();
         for r in 0..3 {
             for c in 0..3 {
                 assert!((derived[r][c] - prof.color_matrix[r][c]).abs() < 1.0e-12);
             }
         }
         let base = prof.dcp_forward_matrix.unwrap();
-        let n = prof.color_matrix_for(&base) * prof.illuminant_white_point;
+        let n = prof.color_matrix_for(&base).unwrap() * prof.illuminant_white_point;
         assert!((n / n.max()).distance(&prof.white_balance) < 1.0e-9, "{n:?}");
     }
 
@@ -1128,6 +1133,29 @@ mod tests {
         let ps = PatchSet { white_level_fractions: false, ..photographed(95.0) };
         let (_, report) = fit(&ps, &FitOptions::default(), &mut |_| {}).unwrap();
         assert_eq!((report.patches_clipped, report.patches_used), (0, ps.len()));
+    }
+
+    #[test]
+    fn fewer_than_six_patches_in_use_is_an_error_however_they_went_out_of_use() {
+        let ps = photographed(0.9);
+        for (used, fits) in [(5, false), (6, true)] {
+            // weighted out: none of them is blown
+            let mut opts = FitOptions { make_lut: false, ..Default::default() };
+            opts.weights.patch_weight = (0..ps.len()).map(|i| if i < used { 1.0 } else { 0.0 }).collect();
+            let got = fit(&ps, &opts, &mut |_| {});
+            match got {
+                Ok((_, report)) => assert!(fits && report.patches_used == used, "{used}: {}", report.patches_used),
+                Err(e) => assert!(!fits && e.to_string().contains("patches"), "{used}: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_singular_forward_matrix_gives_no_colour_matrix() {
+        let (prof, _) = fit(&photographed(0.9), &FitOptions { make_lut: false, ..Default::default() }, &mut |_| {}).unwrap();
+        let again = prof.color_matrix_for(&prof.forward_matrix).expect("the fit's own");
+        assert!(again.v.iter().flatten().zip(prof.color_matrix.v.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9));
+        assert_eq!(prof.color_matrix_for(&Mat3::from_rows([1.0, 1.0, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0])), None);
     }
 
     #[test]

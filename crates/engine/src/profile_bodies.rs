@@ -255,6 +255,17 @@ impl crate::Session {
         key_of(p)
     }
 
+    /// The body keys of the photos `ids` (each once), reading serial numbers the catalog lacks from the files.
+    pub fn body_keys(&self, ids: &[lcc_catalog::PhotoId]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for k in ids.iter().filter_map(|id| self.catalog.photo(*id)).filter_map(|p| self.body_key(p, true)) {
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        out
+    }
+
     /// The serial number raw `p` was catalogued without, as its file states it (`wait` as
     /// [`Self::body_key`]).
     pub fn missing_serial(&self, p: &Photo, wait: bool) -> Option<String> {

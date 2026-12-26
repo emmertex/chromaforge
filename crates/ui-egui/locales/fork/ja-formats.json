@@ -199,6 +199,7 @@
   "New {n}": "新規（{n}）",
   "No backup to restore from was found in {folder}.": "{folder} に復元できるバックアップが見つかりませんでした。",
   "None of these {} faces is {}": "この {} 件の顔に {} はいません",
+  "Not applied to a chart photo of another camera: the profile is for “{model}”.": "別のカメラのチャート写真には適用しませんでした。このプロファイルは「{model}」用です。",
   "Not available on this computer: keeping them needs about {need} MB of graphics memory on this screen, and the graphics card has {have} MB. The app uses at most a quarter of it for them, so the rest stays free for the photo itself and other apps. Zoomed HDR views still work; going back to one renders it again.": "このコンピューターでは利用できません：保持するにはこの画面で約 {need} MB のグラフィックメモリが必要ですが、グラフィックカードには {have} MB しかありません。アプリはその最大 4 分の 1 しか使わないため、残りは写真自体や他のアプリのために空けておかれます。ズームした HDR 表示は引き続き使えますが、戻ると再びレンダリングされます。",
   "Not carried over from “{}” (configure manually): {}": "「{}」から引き継がれなかった項目（手動で設定してください）：{}",
   "Not emailed: {why}. The photos are in {dir}": "メールを作成できませんでした: {why}。写真は {dir} にあります",

@@ -208,6 +208,7 @@
   "New {n}": "Baru {n}",
   "No backup to restore from was found in {folder}.": "Tidak ditemukan cadangan untuk dipulihkan di {folder}.",
   "None of these {} faces is {}": "Tidak ada dari {} wajah ini yang merupakan {}",
+  "Not applied to a chart photo of another camera: the profile is for “{model}”.": "Tidak diterapkan ke foto bagan dari kamera lain: profil ini untuk “{model}”.",
   "Not available on this computer: keeping them needs about {need} MB of graphics memory on this screen, and the graphics card has {have} MB. The app uses at most a quarter of it for them, so the rest stays free for the photo itself and other apps. Zoomed HDR views still work; going back to one renders it again.": "Tidak tersedia di komputer ini: menyimpannya memerlukan sekitar {need} MB memori grafis di layar ini, sedangkan kartu grafis memiliki {have} MB. Aplikasi memakai paling banyak seperempatnya untuk itu, agar sisanya tetap bebas untuk foto itu sendiri dan aplikasi lain. Tampilan HDR yang diperbesar tetap berfungsi; kembali ke salah satunya akan merendernya ulang.",
   "Not carried over from “{}” (configure manually): {}": "Tidak terbawa dari “{}” (atur secara manual): {}",
   "Not emailed: {why}. The photos are in {dir}": "Tidak dikirim lewat email: {why}. Foto ada di {dir}",

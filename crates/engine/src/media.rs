@@ -5205,6 +5205,17 @@ impl crate::Session {
         r.rendered
     }
 
+    /// [`Self::render_now`] of `id` developed with `settings` in place of its own, from a decode of its own (a
+    /// picture in memory was decoded for the photo's own settings); nothing is cached or committed.
+    pub(crate) fn render_now_with(&mut self, id: PhotoId, max_w: usize, max_h: usize, settings: &DevelopSettings) -> Result<Rendered, String> {
+        lcc_pipeline::check_output_size(max_w, max_h)?;
+        let mut photo = (*self.rendered_photo_of(id).ok_or("no such photo")?).clone();
+        photo.develop = Arc::new(settings.clone());
+        let mut job = self.preview_job(id, max_w, max_h, true, settings).ok_or("no such photo")?;
+        job.source = self.media.source_ref_uncached(&photo, job.level);
+        job.run().rendered
+    }
+
     /// Synchronous render for export: like [`Self::render_now`], into colour space `space` with
     /// sample format `depth`.
     pub fn render_export(

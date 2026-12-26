@@ -199,6 +199,7 @@
   "New {n}": "Novas {n}",
   "No backup to restore from was found in {folder}.": "Nenhum backup para restaurar foi encontrado em {folder}.",
   "None of these {} faces is {}": "Nenhum destes {} rostos é {}",
+  "Not applied to a chart photo of another camera: the profile is for “{model}”.": "Não aplicado a uma foto de cartela de outra câmera: o perfil é para “{model}”.",
   "Not available on this computer: keeping them needs about {need} MB of graphics memory on this screen, and the graphics card has {have} MB. The app uses at most a quarter of it for them, so the rest stays free for the photo itself and other apps. Zoomed HDR views still work; going back to one renders it again.": "Não disponível neste computador: mantê-las precisa de cerca de {need} MB de memória gráfica nesta tela, e a placa de vídeo tem {have} MB. O aplicativo usa no máximo um quarto dela para isso, então o restante fica livre para a própria foto e outros aplicativos. As visualizações HDR ampliadas continuam funcionando; voltar a uma delas a renderiza de novo.",
   "Not carried over from “{}” (configure manually): {}": "Não transferido de “{}” (configure manualmente): {}",
   "Not emailed: {why}. The photos are in {dir}": "Não enviado por e-mail: {why}. As fotos estão em {dir}",
