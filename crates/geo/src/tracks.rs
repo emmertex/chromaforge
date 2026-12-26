@@ -47,17 +47,7 @@ pub fn parse(name: &str, text: &str) -> Result<Track, GeoError> {
 
 fn parse_gpx(text: &str) -> Result<Track, GeoError> {
     let log = lcc_meta::parse_gpx(text).map_err(|e| GeoError::Invalid(e.to_string()))?;
-    let mut segments: Vec<Vec<LatLon>> = Vec::new();
-    let mut last = None;
-    for p in &log.points {
-        if last != Some(p.segment) || segments.is_empty() {
-            segments.push(Vec::new());
-            last = Some(p.segment);
-        }
-        if let Some(s) = segments.last_mut() {
-            s.push(LatLon::new(p.latitude, p.longitude));
-        }
-    }
+    let segments = log.path.iter().map(|s| s.iter().map(|&(lat, lon)| LatLon::new(lat, lon)).collect()).collect();
     Ok(Track { name: String::new(), segments, span: log.span(), timed: !log.points.is_empty() })
 }
 
@@ -167,6 +157,23 @@ fn parse_geojson(text: &str) -> Result<Track, GeoError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Times are for geotagging; a track without them, or with some missing, is still drawn, in file order.
+    #[test]
+    fn untimed_and_overlapping_gpx_points_are_drawn_in_file_order() {
+        let untimed = r#"<gpx><trk><trkseg><trkpt lat="1" lon="1"/><trkpt lat="2" lon="2"/></trkseg></trk></gpx>"#;
+        let t = parse("route.gpx", untimed).unwrap();
+        assert_eq!((t.segments.clone(), t.timed, t.span), (vec![vec![LatLon::new(1.0, 1.0), LatLon::new(2.0, 2.0)]], false, None));
+        let mixed = r#"<gpx><trk><trkseg>
+            <trkpt lat="1" lon="1"><time>2024-05-01T10:00:00Z</time></trkpt><trkpt lat="2" lon="2"/>
+            <trkpt lat="3" lon="3"><time>2024-05-01T10:20:00Z</time></trkpt></trkseg>
+            <trkseg><trkpt lat="4" lon="4"><time>2024-05-01T10:10:00Z</time></trkpt>
+            <trkpt lat="5" lon="5"><time>2024-05-01T10:30:00Z</time></trkpt></trkseg></trk></gpx>"#;
+        let t = parse("mixed.gpx", mixed).unwrap();
+        assert_eq!(t.segments.iter().map(Vec::len).collect::<Vec<_>>(), [3, 2]);
+        assert_eq!(t.segments[0][1], LatLon::new(2.0, 2.0));
+        assert!(t.timed && t.span.is_some());
+    }
 
     #[test]
     fn tracks_parse_and_junk_is_an_error() {
