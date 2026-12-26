@@ -1019,6 +1019,8 @@ fn double_click_in_crop_box_applies_the_crop() {
 fn option_digit_toggles_keyword_from_set() {
     // Keywording (and its keyword-set buttons) is the Library module's panel
     let mut h = library_loupe();
+    // (Quick Develop folded: the keyword set is on screen)
+    crate::panels::classic::set_open(&mut h.app, crate::module::PanelId::QuickDevelop, false);
     exec(&mut h, "panel.keywords", json!({}));
     // ⌘K left the cursor in the Add keyword box: click the photo so ⌥1 reaches the keyword set
     let c = h.app.image_rect.expect("image on screen").center();
@@ -1360,7 +1362,7 @@ fn local_folder_tree_expands_and_browses() {
     std::fs::create_dir_all(base.join(".hidden")).unwrap();
     let mut h = library_loupe();
     exec(&mut h, "view.leftPanel", json!({"show": true}));
-    h.app.ui.toggle_sidebar_section("panel:navigator");
+    crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
     // the Local Folders panel at the top of the column (it comes last by default)
     h.app.ui.panel_order = vec![crate::module::PanelId::Local];
     h.hide_home_above(&base);
@@ -3040,6 +3042,9 @@ fn the_next_mask_settings_are_inert_until_a_mask_exists() {
     let mut h = detail("panel.masking");
     h.step();
     assert!(h.app.widgets.iter().any(|(id, _)| id == "maskNextSettings"), "the next mask's settings show");
+    // (folded, it leaves the row clear of the footer)
+    h.app.ui.histogram = false;
+    h.step();
     let drag = |h: &mut Headless| {
         // near its top: the lower part of the row is under the footer
         let r = h.request("ui.dragWidget", json!({"id": "slider:exposure", "fx": 0.1, "fy": 0.2, "dx": 600.0, "steps": 8}), T);

@@ -310,7 +310,14 @@ fn shown_ids(selected: Vec<PhotoId>, id: PhotoId, target_only: bool) -> Vec<Phot
     if target_only { vec![id] } else { selected }
 }
 
+/// The Info panel: a heading of its own, then the metadata.
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
+    super::right::header(ui, "Metadata");
+    show_body(app, ui, id);
+}
+
+/// The metadata without a heading (Library's Metadata panel has its name in the panel's header).
+pub fn show_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let t = Tokens::get(ui.ctx());
     let targets = shown_ids(app.session.selected(), id, app.ui.settings.metadata_target_only);
     let photos: Vec<Arc<Photo>> = {
@@ -324,7 +331,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     };
     let Some(active) = photos.iter().find(|p| p.id == id).or(photos.first()).cloned() else { return };
     let ids: Vec<u64> = photos.iter().map(|p| p.id.0).collect();
-    super::right::header(ui, "Metadata");
     padded(ui, |ui| {
         toolbar(app, ui, &ids);
         if photos.len() > 1 {

@@ -396,6 +396,8 @@ mod tests_help_links;
 #[cfg(test)]
 mod tests_histogram_drag;
 #[cfg(test)]
+mod tests_histogram_header;
+#[cfg(test)]
 mod tests_histogram_modes;
 #[cfg(test)]
 mod tests_histogram_panel;
@@ -534,11 +536,17 @@ mod tests_osd;
 #[cfg(test)]
 mod tests_overlay_on;
 #[cfg(test)]
+mod tests_panel_folds;
+#[cfg(test)]
+mod tests_panel_headers;
+#[cfg(test)]
 mod tests_panel_keys;
 #[cfg(test)]
 mod tests_panel_order;
 #[cfg(test)]
 mod tests_panel_restore;
+#[cfg(test)]
+mod tests_panel_shown;
 #[cfg(test)]
 mod tests_panel_widths;
 #[cfg(test)]
@@ -4468,21 +4476,12 @@ impl LccApp {
         // Order matters: earlier panels take the full edge (top bar spans the window; the tool strip,
         // right panels and left panel run to the bottom; the bottom bar sits between them).
         let touch = modern::on(self);
+        module::follow_undo(self);
         // the Import tab (Settings ▸ Import ▸ Cull before import) takes the window under the top bar
         import_tab::keep_in_step(self);
         let importing = import_tab::showing(self);
         let mut lap = now_ms();
-        let m = if importing && !touch {
-            panels::topbar::show(self, ui);
-            if module::edge_visible(self, module::Edge::Top) {
-                module::module_bar(self, ui);
-            }
-            module::get(self.ui.module)
-        } else if touch {
-            modern::edges(self, ui, &ctx)
-        } else {
-            shell::edges(self, ui, &ctx)
-        };
+        let m = if touch { modern::edges(self, ui, &ctx) } else { shell::edges(self, ui, &ctx) };
         let t = theme::Tokens::get(&ctx);
         let bg = if matches!(self.ui.view, state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Survey | state::ViewMode::Reference)
         {

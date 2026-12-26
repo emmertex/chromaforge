@@ -131,8 +131,8 @@ fn library_panels_act_on_the_selection() {
     assert_eq!(h.app.session.filter.keyword.as_deref(), Some("Anna"));
 
     // Collections: the target collection shows under the tree; its × goes back to the Quick Collection
-    h.app.ui.toggle_sidebar_section("panel:catalog");
-    h.app.ui.toggle_sidebar_section("panel:folders");
+    crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Catalog);
+    crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Folders);
     let album = run(&mut h, "album.create", json!({"name": "Keepers"}))["id"].as_u64().unwrap();
     assert!(has(&h, "collectionsTarget") && !has(&h, "collectionsTargetClear"));
     run(&mut h, "album.setTarget", json!({"id": album}));
@@ -328,7 +328,7 @@ fn develop_column_is_its_own_classic_stack() {
 
     // Issue #75: the Presets panel folds from its own Classic header, exactly as the panels below it do. Folded,
     // the panels below are that much higher up the column; the header and its buttons stay either way.
-    let open = |h: &Headless| classic::is_open_with_key(&h.app, crate::panels::presets::IN_COLUMN_KEY);
+    let open = |h: &Headless| classic::is_open(&h.app, crate::module::PanelId::Presets);
     let open_bottom = presets_bottom(&h);
     let versions_top = top(&h, "classicPanel:versions");
     click(&mut h, "classicPanel:presets");
@@ -409,7 +409,7 @@ fn folded_panels_and_solo_mode_survive_a_restart() {
     click(&mut h, "module:develop");
     h.settle(SETTLE);
     assert!(!classic::is_open(&h.app, PanelId::Versions) && !has(&h, "button:versionCreate"), "Develop's folded panel stays folded");
-    assert!(h.app.ui.single_panel, "Solo Mode is back on in Develop");
+    assert!(h.app.ui.solo(crate::module::DEVELOP_RIGHT_COLUMN), "Solo Mode is back on in Develop");
     if let Some(s) = &section {
         assert!(!h.app.ui.section_open(s), "the folded edit section {s} stays folded");
     }

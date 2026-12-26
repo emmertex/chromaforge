@@ -695,8 +695,24 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
                         let ids: Vec<&str> = ids.iter().filter_map(Value::as_str).take(64).collect();
                         u.only_sections_open(&ids);
                     }
-                    // the sections' folds now live in `sidebar`; the Classic panels' `panel:*` folds stay
-                    u.collapsed_sidebar.retain(|id| crate::sidebar::SidebarSection::from_id(id).is_none());
+                    // `histogram`, as scripts set it: folded or unfolded in both modules that have one
+                    if p.get("histogram").is_some_and(Value::is_boolean) {
+                        u.columns.values_mut().for_each(|c| c.histogram = None);
+                    } else if u.module != app.ui.module {
+                        // (a module changed here is changed as a switch does it)
+                        let to = std::mem::replace(&mut u.module, app.ui.module);
+                        u.swap_histogram(to);
+                        u.module = to;
+                    }
+                    // (`singlePanel: true` is adopted below; off is not in the state a script's object is laid over)
+                    if p.get("singlePanel").and_then(Value::as_bool) == Some(false) {
+                        let module = u.module;
+                        for column in crate::module::columns().filter(|c| c.module == module) {
+                            u.set_solo(column.name, false);
+                        }
+                    }
+                    // the sections' folds live in `sidebar` and the panels' in `columns`, as do older names a script sets
+                    u.adopt_panel_folds();
                     // a script's values get the same range checks as a settings file's
                     u.clamp_ranges();
                     u.toasts = app.ui.toasts.clone();

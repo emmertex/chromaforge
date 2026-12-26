@@ -140,8 +140,8 @@ fn a_map_job_ends_in_the_kind_of_message_its_outcome_calls_for() {
 #[test]
 fn deleting_an_album_a_smart_collection_tests_offers_undo_as_a_button_message() {
     let mut h = demo();
-    h.app.ui.toggle_sidebar_section("panel:navigator");
     click(&mut h, "module:library");
+    crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
     h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), T);
     h.settle(T);
     let album = run(&mut h, "album.create", json!({"name": "Target", "addSelected": false}))["id"].as_u64().unwrap();

@@ -1741,7 +1741,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(json!({"show": app.ui.frame_rate}))
         }
         "view.leftPanel" => {
-            app.ui.left_panel = !app.ui.left_panel;
+            crate::module::toggle_left(app);
             Ok(Value::Null)
         }
         "view.rightPanel" => {
@@ -1758,13 +1758,16 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 }
             } else {
                 crate::module::toggle_right(app);
-                if app.ui.right_collapsed && app.ui.right.is_edit_tool() && !matches!(app.ui.tool.as_str(), "wbPicker" | "fringe") {
+                if !crate::module::edge_shown(app, crate::module::Edge::Right)
+                    && app.ui.right.is_edit_tool()
+                    && !matches!(app.ui.tool.as_str(), "wbPicker" | "fringe")
+                {
                     // hiding a tool ends it, as closing its panel does
                     app.ui.tool.clear();
                     let _ = app.session.end_interaction();
                 }
             }
-            Ok(json!({"open": !app.ui.right_collapsed}))
+            Ok(json!({"open": crate::module::edge_shown(app, crate::module::Edge::Right)}))
         }
         "view.beforeAfter" => {
             app.ui.before_after = if app.ui.before_after == BeforeAfter::SideBySide { BeforeAfter::Off } else { BeforeAfter::SideBySide };
@@ -2047,7 +2050,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             if crate::modern::on(app) {
                 crate::modern::toggle_histogram(app);
             } else {
-                app.ui.histogram = !app.ui.histogram;
+                app.ui.set_histogram_open(app.ui.module, !app.ui.histogram);
             }
             Ok(Value::Null)
         }
@@ -2067,7 +2070,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 None => cur.next(),
             };
             app.ui.histogram_mode = next.name().into();
-            app.ui.histogram = true;
+            app.ui.set_histogram_open(app.ui.module, true);
             Ok(json!({"mode": next.name()}))
         }
         "view.histogram.second" => {
@@ -2088,7 +2091,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             };
             app.ui.histogram_second = next.map(|m| m.name().to_string()).unwrap_or_default();
             if next.is_some() {
-                app.ui.histogram = true;
+                app.ui.set_histogram_open(app.ui.module, true);
             }
             Ok(json!({"mode": next.map(|m| m.name())}))
         }
@@ -2101,6 +2104,11 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             };
             app.ui.histogram_floating = on;
             if on {
+                // (one window for every module: it stays when the module changes)
+                for module in [crate::module::ModuleId::Library, crate::module::ModuleId::Develop] {
+                    app.ui.set_histogram_open(module, true);
+                }
+                // (in Map or Print, the state they carry too)
                 app.ui.histogram = true;
             }
             Ok(json!({"on": on}))
@@ -2120,7 +2128,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 None => cur.next(),
             };
             app.ui.histogram_scale = next.name().into();
-            app.ui.histogram = true;
+            app.ui.set_histogram_open(app.ui.module, true);
             Ok(json!({"scale": next.name()}))
         }
         "view.maskOverlay" => {
@@ -2385,8 +2393,9 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Some(other) => Err(format!("mask.solo: unknown section {other} (one of {})", crate::state::MASK_SECTIONS.join(", "))),
         },
         "view.soloSections" => bool_param(id, p, "on").map(|on| {
-            app.ui.set_single_panel(on.unwrap_or(!app.ui.single_panel));
-            json!({"soloSections": app.ui.single_panel})
+            let column = crate::module::DEVELOP_RIGHT_COLUMN;
+            app.ui.set_solo(column, on.unwrap_or(!app.ui.solo(column)));
+            json!({"soloSections": app.ui.solo(column)})
         }),
         "view.filterBar" => {
             // Develop's loupe has its own bar above the photo (#1317): the photo stays

@@ -56,11 +56,34 @@ pub fn menu_button<'a, R>(ui: &mut Ui, atoms: impl egui::IntoAtoms<'a>, contents
 }
 
 pub fn context_menu(response: &Response, add_contents: impl FnOnce(&mut Ui)) -> Option<egui::InnerResponse<()>> {
-    let limit = (response.ctx.content_rect().height() - 24.0).max(120.0);
+    let popup = egui::Popup::context_menu(response).close_behavior(context_menu_close(response, egui::PopupCloseBehavior::CloseOnClick));
+    scrolling_menu(popup, &response.ctx, response.id, add_contents)
+}
+
+/// [`context_menu`] for the empty space of `rect`: it opens on a right-click there that no control took. Nothing is laid
+/// over the space, so what is drawn in it takes its clicks as before.
+pub fn empty_space_menu(ui: &Ui, rect: Rect, id: egui::Id, add_contents: impl FnOnce(&mut Ui)) {
+    let ctx = ui.ctx();
+    let at = ctx.input(|i| if i.pointer.secondary_clicked() { i.pointer.interact_pos() } else { None });
+    let opened = at.is_some_and(|pos| rect.intersect(ui.clip_rect()).contains(pos) && ctx.layer_id_at(pos) == Some(ui.layer_id()))
+        && ctx.interaction_snapshot(|s| s.clicked.is_none());
+    // (the click that opens it is not one outside it)
+    let close = if opened { egui::PopupCloseBehavior::IgnoreClicks } else { egui::PopupCloseBehavior::CloseOnClick };
+    let popup = egui::Popup::new(id, ctx.clone(), egui::PopupAnchor::PointerFixed, ui.layer_id())
+        .kind(egui::PopupKind::Menu)
+        .layout(egui::Layout::top_down_justified(egui::Align::Min))
+        .style(egui::containers::menu::menu_style)
+        .open_memory(opened.then_some(egui::SetOpenCommand::Bool(true)))
+        .close_behavior(close);
+    scrolling_menu(popup, ctx, id, add_contents);
+}
+
+fn scrolling_menu(popup: egui::Popup<'_>, ctx: &egui::Context, id: egui::Id, add_contents: impl FnOnce(&mut Ui)) -> Option<egui::InnerResponse<()>> {
+    let limit = (ctx.content_rect().height() - 24.0).max(120.0);
     // (judged from the pass before: the first pass of a tall menu is drawn whole)
-    let tall_id = response.id.with("context-menu-tall");
-    let tall = response.ctx.data(|d| d.get_temp::<bool>(tall_id)).unwrap_or(false);
-    egui::Popup::context_menu(response).close_behavior(context_menu_close(response, egui::PopupCloseBehavior::CloseOnClick)).show(|ui| {
+    let tall_id = id.with("context-menu-tall");
+    let tall = ctx.data(|d| d.get_temp::<bool>(tall_id)).unwrap_or(false);
+    popup.show(|ui| {
         // (the items get new ids when the menu turns tall, which happens on its second pass, before any
         // key can have put the highlight on one; a scroll area around every menu changes how they size)
         let height = if tall {
@@ -1236,12 +1259,8 @@ pub fn nudged(spec: &ControlSpec, value: f64, steps: f64) -> f64 {
     spec.snap(value + unit * steps)
 }
 
-pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>, badge: Option<&str>) -> (Response, Option<bool>) {
-    header_sensing(ui, id, title, open, enabled, badge, Sense::click())
-}
-
-/// [`section_header`] that can also be dragged: an Edit section's header, which moves its panel
-/// (`panels::classic::drag_to_reorder`).
+/// The header of a Develop panel: it can be dragged, which moves the panel (`panels::classic::drag_to_reorder`), and in
+/// the Classic layout it is the side panels' one header (`panels::classic::paint_header`) at the right-hand side.
 pub fn section_header_draggable(
     ui: &mut Ui,
     id: &str,
@@ -1250,25 +1269,45 @@ pub fn section_header_draggable(
     enabled: Option<bool>,
     badge: Option<&str>,
 ) -> (Response, Option<bool>) {
-    header_sensing(ui, id, title, open, enabled, badge, Sense::click_and_drag())
+    use crate::panels::classic::{head, paint_header};
+    if crate::theme::compact(ui.ctx()) {
+        return dense_section_header(ui, id, title, open, enabled, badge, Sense::click_and_drag());
+    }
+    let title = crate::i18n::tr(title);
+    let t = Tokens::get(ui.ctx());
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), head::HEIGHT), Sense::click_and_drag());
+    begin_slider_group(ui, id);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
+    register(ui.ctx(), format!("section:{id}"), r);
+    // from the inner edge: the eye, the badge, then the title beside the triangle
+    let eye_room = if enabled.is_some() { 2.0 * head::BUTTON } else { head::MARGIN };
+    let badge_room = badge.map_or(0.0, |b| BADGE_GAP + badge_galley(ui.painter(), b, &t).size().x + 2.0 * BADGE_PAD);
+    let hovered = ui.rect_contains_pointer(r);
+    let placed = paint_header(ui, r, crate::module::Edge::Right, title, open, hovered, eye_room + badge_room);
+    if let Some(b) = badge {
+        section_badge(ui, id, pos2(placed.title_end - badge_room, r.center().y), b, &t);
+    }
+    let mut toggled = None;
+    if let Some(on) = enabled
+        && (hovered || !on)
+    {
+        let left = ui.clip_rect().left().max(r.left());
+        let eye = Rect::from_center_size(pos2(left + head::BUTTON, r.center().y), vec2(18.0, 18.0));
+        toggled = section_eye(ui, id, eye, on);
+    }
+    let resp = if placed.elided { resp.on_hover_text(title) } else { resp };
+    (resp, toggled)
 }
 
-fn header_sensing(
-    ui: &mut Ui,
-    id: &str,
-    title: &str,
-    open: bool,
-    enabled: Option<bool>,
-    badge: Option<&str>,
-    sense: Sense,
-) -> (Response, Option<bool>) {
+/// The header of a fold inside a panel (a mask's Lens Blur).
+pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>, badge: Option<&str>) -> (Response, Option<bool>) {
     if crate::theme::compact(ui.ctx()) {
-        return dense_section_header(ui, id, title, open, enabled, badge, sense);
+        return dense_section_header(ui, id, title, open, enabled, badge, Sense::click());
     }
     let title = crate::i18n::tr(title);
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), sense);
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
 
     begin_slider_group(ui, id);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
@@ -1295,10 +1334,18 @@ fn header_sensing(
     (resp, toggled)
 }
 
+/// Between a header's title and its badge, and inside the badge on each side of its text.
+const BADGE_GAP: f32 = 8.0;
+const BADGE_PAD: f32 = 7.0;
+
+fn badge_galley(p: &egui::Painter, text: &str, t: &Tokens) -> std::sync::Arc<egui::Galley> {
+    p.layout_no_wrap(crate::i18n::tr(text).to_string(), t.font(9.5), t.accent)
+}
+
 fn section_badge(ui: &Ui, id: &str, at: Pos2, text: &str, t: &Tokens) {
     let p = ui.painter();
-    let galley = p.layout_no_wrap(crate::i18n::tr(text).to_string(), t.font(9.5), t.accent);
-    let (h, pad) = (15.0, 7.0);
+    let galley = badge_galley(p, text, t);
+    let (h, pad) = (15.0, BADGE_PAD);
     let r = Rect::from_min_size(pos2(at.x, at.y - h / 2.0), vec2(galley.size().x + 2.0 * pad, h));
     p.rect(r, h / 2.0, t.accent.gamma_multiply(0.13), Stroke::new(1.0, t.accent.gamma_multiply(0.55)), egui::StrokeKind::Inside);
     p.galley(pos2(r.left() + pad, r.center().y - galley.size().y / 2.0), galley, t.accent);
