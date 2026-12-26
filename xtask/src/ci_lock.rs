@@ -8,13 +8,16 @@ use std::time::{Duration, Instant};
 const POLL: Duration = Duration::from_secs(2);
 
 pub struct Held {
-    _file: File,
+    file: File,
     owner: PathBuf,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.owner);
+        // closing alone isn't enough: a program being started meanwhile holds a copy of the file,
+        // and the lock would stay with it until that program has started
+        let _ = self.file.unlock();
     }
 }
 
@@ -72,7 +75,7 @@ pub fn try_acquire(dir: &Path, slots: usize, owner: &str) -> Result<Option<Held>
                 {
                     eprintln!("ci lock: could not record the owner in {} ({e}; {w}): waiting runs may show a stale owner", owner_file.display());
                 }
-                return Ok(Some(Held { _file: file, owner: owner_file }));
+                return Ok(Some(Held { file, owner: owner_file }));
             }
             Err(TryLockError::WouldBlock) => continue,
             Err(TryLockError::Error(e)) => return Err(format!("ci lock: {}: {e} ({})", path.display(), lock_hint())),
@@ -143,5 +146,17 @@ mod tests {
             assert_eq!(holders(&dir, 2), ["a", "b"]);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn a_dropped_lock_is_free_while_a_copy_of_its_file_is_still_open() {
+        let dir = scratch("copy");
+        let held = try_acquire(&dir, 1, "first").unwrap().expect("free slot");
+        // a program another thread is starting holds such a copy until it has started
+        let copy = held.file.try_clone().unwrap();
+        drop(held);
+        assert!(try_acquire(&dir, 1, "second").unwrap().is_some(), "the dropped lock is free");
+        drop(copy);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
