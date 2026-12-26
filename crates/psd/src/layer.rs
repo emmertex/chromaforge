@@ -562,6 +562,10 @@ impl LayerRecord {
     /// Decodes a channel's samples (planar, big-endian).
     pub fn decode_channel(&self, id: i16, depth: u16, version: Version) -> Result<Vec<u8>> {
         let ch = self.channel(id).ok_or_else(|| PsdError::invalid(format!("layer has no channel {id}")))?;
+        // the mask's samples are of the mask's rectangle, which only its record says
+        if matches!(id, CHANNEL_USER_MASK | CHANNEL_REAL_USER_MASK) && !matches!(self.mask, MaskData::Mask(_)) {
+            return Err(PsdError::invalid(format!("mask channel {id} without a mask record")));
+        }
         let (w, h) = self.channel_rect(id).size()?;
         ch.decode(w, h, depth, version)
     }

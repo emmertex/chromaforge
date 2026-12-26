@@ -152,7 +152,9 @@ impl SectionMarks {
 /// A complete PSD/PSB file.
 ///
 /// `PsdFile::from_bytes(b)?.to_bytes()? == b` for unmodified well-formed
-/// files, and `from_bytes(to_bytes(f)) == f` for any model `f`.
+/// files, and `from_bytes(to_bytes(f)) == f` for a model in canonical form (what the format
+/// cannot express reads back normalized: global blocks with no global layer mask gain an empty
+/// one).
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PsdFile {

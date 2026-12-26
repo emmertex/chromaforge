@@ -123,6 +123,9 @@ fn interleave(mode: ColorMode, color: &[Cow<'_, [u8]>], alpha: Option<&[u8]>, pa
     if color.len() != color_channel_count(mode)? || color.iter().any(|p| p.len() != n) || alpha.is_some_and(|p| p.len() != n) {
         return Err(PsdError::invalid("channel size mismatch"));
     }
+    if mode == ColorMode::Indexed && palette.len() < 768 {
+        return Err(PsdError::invalid("indexed pixels without a 768-byte palette"));
+    }
     let len = n
         .checked_mul(4)
         .filter(|&len| len as u64 <= crate::compression::MAX_DECODED_BYTES)
