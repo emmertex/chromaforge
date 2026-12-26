@@ -97,6 +97,8 @@ pub struct HdrResult {
     pub orientation: lcc_geom::Orientation,
     pub metadata: lcc_meta::Metadata,
     pub baseline_exposure: f64,
+    /// The reference frame's exposure ([`Frame::exposure`]), whose units `radiance` is in.
+    pub exposure: Option<f64>,
     /// The reference frame's lens corrections, for `radiance` ([`Frame::lens`]).
     pub lens: Vec<lcc_raw::Opcode>,
     /// The reference frame's unread opcodes ([`Frame::unread_opcodes`]): the DNG written from `radiance` refuses them.
@@ -484,6 +486,7 @@ fn merge_hdr_impl(mut frames: Vec<HdrFrame>, opts: &HdrOptions, progress: &Progr
         orientation: rf.orientation,
         metadata: rf.metadata.clone(),
         baseline_exposure: rf.baseline_exposure,
+        exposure: rf.exposure.filter(|e| e.is_finite()),
         lens: rf.lens.clone(),
         unread_opcodes: rf.unread_opcodes,
         wb_multipliers,

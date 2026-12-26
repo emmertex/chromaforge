@@ -186,6 +186,14 @@ fn bounds(frames: &[Frame], cams: &[Option<Camera>], proj: Projection, f: f64) -
     (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
 }
 
+/// A rectilinear canvas over this many times the photos' own pixels is mostly stretched corners.
+const MAX_PERSPECTIVE_GROWTH: f64 = 12.0;
+
+/// Whether a perspective canvas with these bounds is too large for photos of `area` pixels together.
+fn perspective_too_wide((x0, y0, x1, y1): (f64, f64, f64, f64), area: f64) -> bool {
+    (x1 - x0) * (y1 - y0) > MAX_PERSPECTIVE_GROWTH * area
+}
+
 /// Auto projection: perspective when the field of view is moderate and the rectilinear canvas
 /// stays compact; cylindrical for wide but not tall panoramas; spherical otherwise.
 pub fn choose_projection(frames: &[Frame], cams: &[Option<Camera>]) -> Projection {
@@ -252,6 +260,18 @@ impl Canvas {
     }
 }
 
+/// The part of `canvas` a frame's tile takes, `(x0, y0, width, height)`, from its surface bounds (relative to the
+/// canvas origin, at scale 1) at `scale`; `None` when nothing of it is on the canvas.
+fn tile_box((x0, y0, x1, y1): (f64, f64, f64, f64), scale: f64, canvas: &Canvas) -> Option<(usize, usize, usize, usize)> {
+    let (unit, pad) = (canvas.unit, 2.0 * canvas.unit as f64);
+    let tx0 = (((x0 * scale - pad).max(0.0) as usize) / unit) * unit;
+    let ty0 = (((y0 * scale - pad).max(0.0) as usize) / unit) * unit;
+    let tx1 = (((x1 * scale + pad).max(0.0) as usize).min(canvas.pw)).div_ceil(unit) * unit;
+    let ty1 = (((y1 * scale + pad).max(0.0) as usize).min(canvas.ph)).div_ceil(unit) * unit;
+    let (w, h) = (tx1.min(canvas.pw).saturating_sub(tx0), ty1.min(canvas.ph).saturating_sub(ty0));
+    (w > 0 && h > 0).then_some((tx0, ty0, w, h))
+}
+
 /// One image resampled onto its canvas tile.
 struct Tile {
     x0: usize,
@@ -312,33 +332,59 @@ pub fn register(frames: &[Frame], progress: &Progress) -> Result<(Vec<Option<Cam
 }
 
 /// A frame's focal length in pixels, from EXIF's 35 mm equivalent. A value that isn't finite or
-/// is beyond 20 long edges (the bound the homography estimate gets) is no focal length at all.
+/// is outside 0.1 to 20 long edges (the bounds the homography estimate gets) is no focal length at all.
 fn exif_focal(frame: &Frame) -> Option<f64> {
     let long = frame.width().max(frame.height()) as f64;
-    frame.metadata.focal_length_35mm.filter(|v| *v > 1.0).map(|f35| f35 / 36.0 * long).filter(|f| f.is_finite() && *f < 20.0 * long)
+    frame
+        .metadata
+        .focal_length_35mm
+        .filter(|v| *v > 1.0)
+        .map(|f35| f35 / 36.0 * long)
+        .filter(|f| f.is_finite() && *f > 0.1 * long && *f < 20.0 * long)
 }
 
-/// Stitch `frames` (oriented, linear) into a panorama.
+/// The shortest long edge a panorama is shrunk to for memory (pixels).
+const MIN_FITTED_EDGE: usize = 64;
+
+/// Memory a stitch holds for each pixel of a photo's tile on the canvas (bytes): its colour, weight and radius.
+pub const TILE_BYTES_PER_PIXEL: usize = size_of::<[f32; 3]>() + size_of::<f32>() + size_of::<u16>();
+
+/// The most a stitch may allocate for its output, in pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct OutputLimits {
+    /// The canvas, padded for the blend.
+    pub pixels: usize,
+    /// The photos' tiles on the canvas together ([`TILE_BYTES_PER_PIXEL`] each): more than the canvas by as much as
+    /// the photos overlap.
+    pub tile_pixels: usize,
+}
+
+impl OutputLimits {
+    pub const NONE: OutputLimits = OutputLimits { pixels: usize::MAX, tile_pixels: usize::MAX };
+}
+
+/// Stitch `frames` (linear) into a panorama.
 pub fn stitch(frames: Vec<Frame>, opts: &PanoOptions, progress: &Progress) -> Result<PanoResult> {
-    stitch_with_output_pixel_limit(frames, opts, usize::MAX, progress)
+    stitch_within_limits(frames, opts, OutputLimits::NONE, progress)
 }
 
-/// Stitch a panorama scaled so its padded output canvas fits within `max_output_pixels`.
+/// Stitch a panorama scaled so that its output fits within `limits`.
 ///
-/// The scale accounts for the output border and tile padding after projection geometry is known.
-/// A final limit check runs before tile or blend buffers are allocated.
-pub fn stitch_with_output_pixel_limit(
-    mut frames: Vec<Frame>,
-    opts: &PanoOptions,
-    max_output_pixels: usize,
-    progress: &Progress,
-) -> Result<PanoResult> {
+/// Each frame's lens corrections ([`Frame::lens`]) are applied first, then its orientation. The scale accounts for the
+/// output border and tile padding after projection geometry is known. A final limit check runs before tile or blend
+/// buffers are allocated.
+pub fn stitch_within_limits(mut frames: Vec<Frame>, opts: &PanoOptions, limits: OutputLimits, progress: &Progress) -> Result<PanoResult> {
     let n = frames.len();
     if n < 2 {
         return Err(MergeError::TooFew(n, 2));
     }
     if n > MAX_FRAMES {
         return Err(MergeError::TooMany(n, MAX_FRAMES));
+    }
+    // the stitched picture cannot carry them: they describe each photo's own pixels, before it is turned
+    for f in &mut frames {
+        f.apply_lens().map_err(out_of_memory)?;
+        f.orient();
     }
     check(progress, 0.01, "Finding features")?;
     let (cams, rms_before, rms) = register(&frames, progress)?;
@@ -363,7 +409,7 @@ pub fn stitch_with_output_pixel_limit(
         return Err(MergeError::NoOverlap(format!("the field of view ({:.0}°) is too wide for a perspective projection", fov.0)));
     };
     let area: f64 = used.iter().map(|&i| (frames[i].width() * frames[i].height()) as f64).sum();
-    if projection == Projection::Perspective && (bx1 - bx0) * (by1 - by0) > 12.0 * area {
+    if projection == Projection::Perspective && perspective_too_wide((bx0, by0, bx1, by1), area) {
         return Err(MergeError::NoOverlap(format!("the field of view ({:.0}°) is too wide for a perspective projection", fov.0)));
     }
     // output scale: native resolution, limited to max_megapixels and the longest edge
@@ -379,13 +425,26 @@ pub fn stitch_with_output_pixel_limit(
     let overflow = || MergeError::NoOverlap("the panorama output dimensions overflow".into());
     let at = |scale: f64| Canvas::new(bx1 - bx0, by1 - by0, scale);
     let mut canvas = at(s).ok_or_else(overflow)?;
-    if !canvas.fits(max_px, max_output_pixels) {
+    // how many tile pixels the photos take on the canvas at a scale: surface coordinates grow with it
+    let boxes: Vec<(f64, f64, f64, f64)> =
+        used.iter().filter_map(|&i| surface_box(frames[i].width(), frames[i].height(), &cams[i]?, projection, fmed, 32)).collect();
+    let tile_pixels = |scale: f64, c: &Canvas| -> usize {
+        boxes
+            .iter()
+            .filter_map(|&(x0, y0, x1, y1)| {
+                let (_, _, w, h) = tile_box((x0 - bx0, y0 - by0, x1 - bx0, y1 - by0), scale, c)?;
+                Some(w.saturating_mul(h))
+            })
+            .fold(0, usize::saturating_add)
+    };
+    let fits = |scale: f64, c: &Canvas| c.fits(max_px, limits.pixels) && tile_pixels(scale, c) <= limits.tile_pixels;
+    if !fits(s, &canvas) {
         // Find the largest scale whose canvas, including its +1 border and (for the caller's memory limit) multiband
         // tile padding, fits. The final check below remains a guard against regressions.
         let (mut low, mut high) = (0.0, s);
         for _ in 0..64 {
             let candidate = low + (high - low) * 0.5;
-            if at(candidate).is_some_and(|c| c.fits(max_px, max_output_pixels)) {
+            if at(candidate).is_some_and(|c| fits(candidate, &c)) {
                 low = candidate;
             } else {
                 high = candidate;
@@ -393,13 +452,19 @@ pub fn stitch_with_output_pixel_limit(
         }
         s = low;
         canvas = at(s).ok_or_else(overflow)?;
+        // a few pixels across is no panorama: the memory given is too little for these photos
+        if canvas.cw.max(canvas.ch) < MIN_FITTED_EDGE {
+            return Err(MergeError::NoOverlap("there is not enough memory to make a panorama of these photos; select fewer photos".into()));
+        }
     }
-    let Canvas { cw, ch, levels, unit, pw, ph, pixels: output_pixels } = canvas;
+    let Canvas { cw, ch, levels, pw, ph, pixels: output_pixels, .. } = canvas;
     let f_out = fmed * s;
     let (ox, oy) = (bx0 * s, by0 * s);
-    if output_pixels > max_output_pixels {
+    let tiled = tile_pixels(s, &canvas);
+    if output_pixels > limits.pixels || tiled > limits.tile_pixels {
         return Err(MergeError::NoOverlap(format!(
-            "the projected panorama needs {output_pixels} output pixels, above the Photo Merge memory limit of {max_output_pixels}; lower the panorama size or select fewer photos"
+            "the projected panorama needs {output_pixels} output pixels and {tiled} pixels of its photos on them, above the Photo Merge memory limit of {} and {}; lower the panorama size or select fewer photos",
+            limits.pixels, limits.tile_pixels
         )));
     }
     check(progress, 0.45, "Projecting")?;
@@ -420,16 +485,7 @@ pub fn stitch_with_output_pixel_limit(
             let Some(c) = cams[i] else { return Ok(None) };
             let fr = &frames[i];
             let Some((x0, y0, x1, y1)) = surface_box(fr.width(), fr.height(), &c, projection, f_out, 32) else { return Ok(None) };
-            let (x0, y0, x1, y1) = (x0 - ox, y0 - oy, x1 - ox, y1 - oy);
-            let pad = 2.0 * unit as f64;
-            let tx0 = (((x0 - pad).max(0.0) as usize) / unit) * unit;
-            let ty0 = (((y0 - pad).max(0.0) as usize) / unit) * unit;
-            let tx1 = (((x1 + pad).max(0.0) as usize).min(pw)).div_ceil(unit) * unit;
-            let ty1 = (((y1 + pad).max(0.0) as usize).min(ph)).div_ceil(unit) * unit;
-            let (tw, th) = (tx1.min(pw).saturating_sub(tx0), ty1.min(ph).saturating_sub(ty0));
-            if tw == 0 || th == 0 {
-                return Ok(None);
-            }
+            let Some((tx0, ty0, tw, th)) = tile_box((x0 - ox, y0 - oy, x1 - ox, y1 - oy), 1.0, &canvas) else { return Ok(None) };
             let (fw, fh) = (fr.width() as f64, fr.height() as f64);
             let len = tw.saturating_mul(th);
             let mut rgb = lcc_raster::try_vec(len, [0f32; 3], tw, th)?;
@@ -605,6 +661,26 @@ fn compensated(p: [f32; 3], g: f32, o: f32, n: [f32; 3]) -> [f32; 3] {
 /// Brightness bins each overlap's paired pixels are averaged into.
 const EXPOSURE_BINS: usize = 8;
 
+/// Where two tiles overlap on the canvas: `(x0, y0, x1, y1)`, the ends excluded.
+fn overlap_rect(a: &Tile, b: &Tile) -> Option<(usize, usize, usize, usize)> {
+    let (x0, y0) = (a.x0.max(b.x0), a.y0.max(b.y0));
+    let (x1, y1) = ((a.x0 + a.w).min(b.x0 + b.w), (a.y0 + a.h).min(b.y0 + b.h));
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+}
+
+/// A canvas pixel inside [`overlap_rect`] that both tiles cover: its index in each and the two values.
+fn seen_by_both(a: &Tile, b: &Tile, x: usize, y: usize) -> Option<(usize, usize, [f32; 3], [f32; 3])> {
+    let ka = (y - a.y0) * a.w + x - a.x0;
+    let kb = (y - b.y0) * b.w + x - b.x0;
+    let covered = *a.wgt.get(ka)? > 0.0 && *b.wgt.get(kb)? > 0.0;
+    covered.then_some((ka, kb, *a.rgb.get(ka)?, *b.rgb.get(kb)?))
+}
+
+/// Whether no channel is within 5% of `clip` or past it: overlaps are compared below the frames' saturation.
+fn unclipped(p: [f32; 3], clip: f32) -> bool {
+    p.iter().all(|v| *v < clip * 0.95)
+}
+
 /// Exposure compensation: a gain `gᵢ` and a black offset `oᵢ` per image, `v' = gᵢ·v − oᵢ`.
 ///
 /// In every overlap the pixels both images see (unclipped) are paired, sorted by brightness and
@@ -627,23 +703,16 @@ fn compensate_exposure(tiles: &[Option<Tile>], gains: &mut [f64], frames: &[Fram
         let Some(a) = &tiles[i] else { continue };
         for j in i + 1..n {
             let Some(b) = &tiles[j] else { continue };
-            let (x0, y0) = (a.x0.max(b.x0), a.y0.max(b.y0));
-            let (x1, y1) = ((a.x0 + a.w).min(b.x0 + b.w), (a.y0 + a.h).min(b.y0 + b.h));
+            let Some((x0, y0, x1, y1)) = overlap_rect(a, b) else { continue };
             let mut v: Vec<(f64, f64)> = Vec::new();
             for y in (y0..y1).step_by(2) {
                 for x in (x0..x1).step_by(2) {
-                    let ka = (y - a.y0) * a.w + x - a.x0;
-                    let kb = (y - b.y0) * b.w + x - b.x0;
-                    let (Some(&wa), Some(&wb), Some(&pa), Some(&pb)) = (a.wgt.get(ka), b.wgt.get(kb), a.rgb.get(ka), b.rgb.get(kb)) else { continue };
+                    let Some((ka, kb, pa, pb)) = seen_by_both(a, b, x, y) else { continue };
                     // clipped is judged on the values the frame recorded: the vignetting correction scaled them by `f`
                     let (fa, fb) = vignette_c.map_or((1.0, 1.0), |c| {
                         (vignette::factor(c, a.r2.get(ka).copied().unwrap_or(0)), vignette::factor(c, b.r2.get(kb).copied().unwrap_or(0)))
                     });
-                    if wa > 0.0
-                        && wb > 0.0
-                        && pa.iter().all(|v| *v < frames[i].clip * 0.95 * fa)
-                        && pb.iter().all(|v| *v < frames[j].clip * 0.95 * fb)
-                    {
+                    if unclipped(pa, frames[i].clip * fa) && unclipped(pb, frames[j].clip * fb) {
                         v.push((crate::align::luma64(pa), crate::align::luma64(pb)));
                     }
                 }
@@ -789,6 +858,26 @@ mod exposure_tests {
 
     /// A frame looking straight up (or down) has the pole inside it: no border point shows that latitude, and every
     /// longitude meets there.
+    #[test]
+    fn an_exif_focal_length_is_used_between_a_tenth_and_twenty_long_edges() {
+        let focal = |f35: f64| {
+            let mut f = Frame::from_linear_rec2020(Rgb32f::new(360, 240), None);
+            f.metadata.focal_length_35mm = Some(f35);
+            exif_focal(&f)
+        };
+        assert_eq!(focal(3.6), None);
+        assert_eq!(focal(3.7), Some(37.0));
+        assert_eq!(focal(719.0), Some(7190.0));
+        assert_eq!(focal(720.0), None);
+    }
+
+    #[test]
+    fn a_perspective_canvas_may_be_twelve_times_the_photos_and_no_more() {
+        assert!(!perspective_too_wide((0.0, 0.0, 1200.0, 100.0), 10_000.0));
+        assert!(perspective_too_wide((0.0, 0.0, 1200.01, 100.0), 10_000.0));
+        assert!(!perspective_too_wide((-600.0, -50.0, 600.0, 50.0), 10_000.0));
+    }
+
     #[test]
     fn a_frame_looking_at_a_pole_has_bounds_up_to_it() {
         use std::f64::consts::{FRAC_PI_2, PI};

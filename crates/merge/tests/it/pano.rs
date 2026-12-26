@@ -5,8 +5,9 @@
 use lcc_merge::frame::{Frame, FrameColor};
 use lcc_merge::linalg::{self, M3};
 use lcc_merge::no_progress;
-use lcc_merge::pano::{PanoOptions, Projection, stitch};
+use lcc_merge::pano::{OutputLimits, PanoOptions, Projection, stitch, stitch_within_limits};
 use lcc_raster::Rgb32f;
+use lcc_raw::Opcode;
 
 const THETA: f64 = 200.0; // degrees of longitude covered by the environment map
 const PHI: f64 = 70.0;
@@ -141,7 +142,7 @@ fn check(res: &lcc_merge::pano::PanoResult, rs: &[M3], e: &Rgb32f, f: f64) -> (f
         errs.push(er);
         emap.data[k] = [er * 5.0, 1.0 - er * 5.0, 0.0];
     }
-    if let Ok(dir) = std::env::var("LC_MERGE_DUMP") {
+    if let Some(dir) = lcc_brand::env("MERGE_DUMP") {
         let tag = format!("{:?}-{}", res.projection, w);
         ppm(&format!("{dir}/{tag}.ppm"), &res.image);
         ppm(&format!("{dir}/{tag}-err.ppm"), &emap);
@@ -400,4 +401,48 @@ fn a_panorama_never_exceeds_the_megapixels_asked() {
         let n = r.image.width * r.image.height;
         assert!(n as f64 <= mp * 1e6 && n as f64 > 0.95 * mp * 1e6, "{mp} MP asked, {} × {}", r.image.width, r.image.height);
     }
+}
+
+/// A raw's lens corrections are applied to each photo before it is stitched, in the unturned pixels they were written
+/// for: the stitched picture has no other way to get them.
+#[test]
+fn lens_corrections_are_applied_before_stitching() {
+    use lcc_geom::Orientation;
+    let lens = [Opcode::FixVignetteRadial { k: [0.5, 0.0, 0.0, 0.0, 0.0], center: [0.45, 0.5], header: Default::default() }];
+    let opts = PanoOptions { projection: Projection::Cylindrical, ..Default::default() };
+    // stored upside down, as a camera held that way records it
+    let stored = || -> Vec<Frame> {
+        let mut frames = three_frames();
+        for f in &mut frames {
+            f.image = f.image.oriented(Orientation::Rotate180);
+            f.orientation = Orientation::Rotate180;
+        }
+        frames
+    };
+    let mut carried = stored();
+    let mut applied = stored();
+    for (c, a) in carried.iter_mut().zip(&mut applied) {
+        c.lens = lens.to_vec();
+        lcc_raw::opcodes::apply_list3(&lens, &mut a.image).unwrap();
+        a.orient();
+    }
+    let got = stitch(carried, &opts, &no_progress).unwrap();
+    let want = stitch(applied, &opts, &no_progress).unwrap();
+    assert!(got.image == want.image, "the corrections were not applied");
+}
+
+/// Tiles hold every pixel a photo covers on the canvas, so photos that overlap much cost more memory than the canvas
+/// alone says: the canvas shrinks until both fit.
+#[test]
+fn a_panorama_keeps_within_the_tile_pixels_given() {
+    let opts = PanoOptions { projection: Projection::Cylindrical, ..Default::default() };
+    let limited = |tile_pixels: usize| {
+        let limits = OutputLimits { pixels: usize::MAX, tile_pixels };
+        stitch_within_limits(three_frames(), &opts, limits, &no_progress).map(|r| r.image.width * r.image.height)
+    };
+    let full = limited(usize::MAX).unwrap();
+    // three 640×480 photos are about 920 000 tile pixels at their own scale
+    let small = limited(300_000).unwrap();
+    assert!(small < full / 2 && small > full / 8, "{small} of {full}");
+    assert!(limited(100).is_err(), "no panorama fits");
 }

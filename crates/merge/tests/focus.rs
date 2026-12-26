@@ -260,3 +260,16 @@ fn equal_exposures_measure_as_equal_in_a_large_stack() {
     let r = stack_focus(frames.len(), &load, &FocusOptions::default(), &no_progress).unwrap();
     assert_eq!(r.ev, vec![0.0; 6]);
 }
+
+/// A frame's brightness is changed by 4 EV at most: what is reported is what was done.
+#[test]
+fn the_reported_exposure_difference_is_the_one_applied() {
+    let (_, frames) = synth::focus_bracket(480, 320, 3).unwrap();
+    let load = |i: usize, _: Load| -> Result<Frame, MergeError> {
+        let dim = if i == 0 { 1.0 / 32.0 } else { 1.0 };
+        Ok(Frame::from_linear_rec2020(frames[i].map(|p| p.map(|v| v * dim)), None))
+    };
+    let r = stack_focus(3, &load, &FocusOptions::default(), &no_progress).unwrap();
+    assert!(r.skipped.is_empty() && r.ev.iter().all(|e| e.abs() <= 4.0), "{:?} {:?}", r.ev, r.skipped);
+    assert!(r.ev.iter().any(|e| e.abs() == 4.0), "{:?}", r.ev);
+}

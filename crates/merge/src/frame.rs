@@ -128,6 +128,12 @@ impl Frame {
         self.image.height
     }
 
+    /// Apply the lens corrections to the pixels, for a merge whose result cannot carry them (a panorama). They are
+    /// written for the unturned pixels: before [`Self::orient`].
+    pub fn apply_lens(&mut self) -> std::result::Result<(), lcc_raster::AllocError> {
+        lcc_raw::opcodes::apply_list3(&std::mem::take(&mut self.lens), &mut self.image)
+    }
+
     /// Apply the display orientation to the pixels. The lens corrections, written for the unturned pixels, are dropped.
     pub fn orient(&mut self) {
         if self.orientation != Orientation::Normal {
@@ -397,8 +403,9 @@ fn raw_frame(
     orient: bool,
     colour: &RawColour,
 ) -> Result<Frame> {
-    // Lens corrections stay with the develop settings ("profile corrections"): frames are merged uncorrected, and
-    // the output DNG carries the reference frame's corrections, re-expressed for the default crop `develop` keeps.
+    // Lens corrections stay with the develop settings ("profile corrections"): frames of a bracket or stack are merged
+    // uncorrected, and the output DNG carries the reference frame's corrections, re-expressed for the default crop
+    // `develop` keeps. A panorama applies each frame's own before stitching ([`Frame::apply_lens`]).
     // The DNG 1.6 skip rule is applied here: the `WarpRectilinear` / `WarpFisheye` that follows an optional `WarpRectilinear2`
     // is dropped, so the `WarpRectilinear2` left has no fallback and is made required (flag bit 0 cleared, a reader that
     // cannot apply it must say so rather than leave the picture uncorrected). Every other part of an opcode's header (its
