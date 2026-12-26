@@ -202,9 +202,7 @@ impl MergeJob {
             (merged, registration, fallback)
         } else {
             // the plain merge: frames are placed one at a time (the merged image is the only large buffer)
-            let step = |f: f32| {
-                progress(SCAN_SHARE + (0.80 - SCAN_SHARE) * f, &plain_stage(f, plan.count))
-            };
+            let step = |f: f32| progress(SCAN_SHARE + (0.80 - SCAN_SHARE) * f, &plain_stage(f, plan.count));
             let mut plain_load = |i: usize| load(i);
             let merged = pixelshift::merge_series(pattern, 0..self.sources.len(), &mut plain_load, &step).map_err(|e| e.to_string())?;
             let memory = wanted.then(|| REASON_MEMORY.to_string());
