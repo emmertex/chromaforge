@@ -5,7 +5,7 @@
 ## Shooting & running
 
 - Shoot raw, even glare-free light (45° or side daylight; optional 2nd shot under tungsten/halogen for 2-illuminant DNG interpolation). Expose white patch unclipped; any WB setting works (greys read from chart).
-- Locate centers of the 4 corner patches in `[0, 1]` image fractions (any perimeter order):
+- Locate centers of the 4 corner patches in `[0, 1]` fractions of the photo as the app shows it (any perimeter order). Corners that don't read like the chart are refused.
 
 ```sh
 chromaforge-cli calibrate-chart \
@@ -15,12 +15,12 @@ chromaforge-cli calibrate-chart \
 ```
 
 - Flags:
-  - `--light`: `daylight` (D55, default), `d65`, `d50`, `shade` (D75), `tungsten` (Illum A), or kelvin (`3200`). Mapped to nearest DNG standard illuminant.
+  - `--light`: `daylight` (D55, default), `d65`, `d50`, `shade` (D75), `tungsten` (Illum A), or kelvin (`3200`). Mapped to nearest DNG standard illuminant; shots that map to the same one must be under the same light.
   - `--chart 2005`: pre-Nov 2014 pigment reference (default: post-Nov 2014).
-  - `--preview DIR`: patch-box overlay images (red box = clipped patch).
+  - `--preview DIR`: patch-box overlay images (red box = clipped patch), numbered when two shots share a file name.
   - `--dcp FILE`: test profile (`Camera ▸ Import DCP`).
   - `--report FILE.json`: full JSON report.
-- Output: per-patch CIEDE2000 (before vs after) and a TOML block for `crates/camdb/data/cameras/<maker>.toml` (`provenance = "chart"`).
+- Output: per-patch CIEDE2000 (before, the camera's colour as the app has it now: its calibration, else the file's own matrices, else the camera database; and after) and a TOML block for `crates/camdb/data/cameras/<maker>.toml` (`provenance = "chart"`).
 
 ## Method & limits
 
