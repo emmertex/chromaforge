@@ -148,6 +148,15 @@ const BRANDS: &[(&str, &[&str])] = &[("PANASONIC", &[]), ("LEICA", &[]), ("PENTA
 /// How Sony names its raw-shooting bodies, for a model given without its make (a Lightroom catalog's camera).
 const SONY_MODEL_PREFIXES: &[&str] = &["DSC-", "DSLR-", "ILCA-", "ILCE-", "ILME-", "NEX-", "SLT-", "UMC-", "ZV-"];
 
+/// `model` without a leading brand word (any casing), if it starts with one.
+pub(crate) fn strip_brand<'a>(model: &'a str, brand: &str) -> Option<&'a str> {
+    model
+        .get(..brand.len())
+        .zip(model.get(brand.len()..))
+        .filter(|(p, rest)| p.eq_ignore_ascii_case(brand) && rest.starts_with(' '))
+        .map(|(_, rest)| rest.trim_start())
+}
+
 /// Whether this Exif make/model is edited in Kelvin through its presets: a Sony body other than
 /// [`WITHOUT_PRESETS`]; a make-less model named as Sony names bodies; a [`MODELS`] entry; a
 /// [`FUJI_MODELS`] body (Fujifilm or DxO make); a [`BRANDS`] body; or [`crate::kelvin_builtin`].
@@ -159,11 +168,7 @@ pub fn covers(make: Option<&str>, model: &str) -> bool {
     let model = model.trim();
     let brand = make.and_then(|m| m.split_whitespace().next());
     let listed = MODELS.iter().any(|(b, m)| {
-        let bare = model
-            .get(..b.len())
-            .zip(model.get(b.len()..))
-            .filter(|(p, rest)| p.eq_ignore_ascii_case(b) && rest.starts_with(' '))
-            .map_or(model, |(_, rest)| rest.trim_start());
+        let bare = strip_brand(model, b).unwrap_or(model);
         brand.is_none_or(|x| x.eq_ignore_ascii_case(b)) && bare.eq_ignore_ascii_case(m)
     });
     if listed {
@@ -176,13 +181,7 @@ pub fn covers(make: Option<&str>, model: &str) -> bool {
         return true;
     }
     // the brand is the make, or leads the model (Ricoh's Pentax bodies: make RICOH, model "PENTAX K-3 Mark III")
-    let bare = |b: &str| {
-        model
-            .get(..b.len())
-            .zip(model.get(b.len()..))
-            .filter(|(p, rest)| p.eq_ignore_ascii_case(b) && rest.starts_with(' '))
-            .map(|(_, rest)| rest.trim_start())
-    };
+    let bare = |b: &str| strip_brand(model, b);
     let branded = BRANDS.iter().any(|(b, skip)| {
         let rest = match (brand, bare(b)) {
             (Some(x), _) if x.eq_ignore_ascii_case(b) => bare(b).unwrap_or(model),
@@ -194,7 +193,7 @@ pub fn covers(make: Option<&str>, model: &str) -> bool {
     if branded {
         return true;
     }
-    let model = model.strip_prefix("SONY ").or_else(|| model.strip_prefix("Sony ")).unwrap_or(model);
+    let model = strip_brand(model, "SONY").unwrap_or(model);
     let sony = match make {
         Some(m) => m.split_whitespace().next().is_some_and(|b| b.eq_ignore_ascii_case("SONY")),
         None => SONY_MODEL_PREFIXES.iter().any(|p| model.get(..p.len()).is_some_and(|m| m.eq_ignore_ascii_case(p))),
@@ -209,6 +208,11 @@ pub fn covers_camera(camera: &str) -> bool {
     let Some(words) = crate::spectral::camera_words(camera) else {
         return false;
     };
+    // a split inside a skipped model's name would hide it from [`covers`]'s skip list
+    let joined = words.join(" ");
+    if BRANDS.iter().any(|(b, skip)| strip_brand(&joined, b).is_some_and(|rest| skip.iter().any(|s| rest.eq_ignore_ascii_case(s)))) {
+        return false;
+    }
     (1..words.len()).any(|i| covers(Some(&words[..i].join(" ")), &words[i..].join(" "))) || covers(None, camera)
 }
 
@@ -241,6 +245,12 @@ fn log_point(m: [f32; 3]) -> [f64; 2] {
     [(m[0] as f64 / m[1] as f64).ln(), (m[2] as f64 / m[1] as f64).ln()]
 }
 
+/// Whether the curve goes on from `a` to `b`: warmer to cooler, red rising and blue falling.
+fn rises(a: (f32, [f32; 3]), b: (f32, [f32; 3])) -> bool {
+    let (p, q) = (log_point(a.1), log_point(b.1));
+    a.0 < b.0 && q[0] > p[0] && q[1] < p[1]
+}
+
 fn locus_uv(t: f64) -> (f64, f64) {
     cct::xy_to_uv(cct::temp_tint_to_xy(t, 0.0))
 }
@@ -252,10 +262,7 @@ impl KelvinPresets {
         let points: Vec<_> = points.into_iter().take(MAX_POINTS + 1).collect();
         let ok = (3..=MAX_POINTS).contains(&points.len())
             && points.iter().all(|(k, m)| *k > 0.0 && k.is_finite() && usable(*m))
-            && points.windows(2).all(|w| {
-                let (a, b) = (log_point(w[0].1), log_point(w[1].1));
-                w[0].0 < w[1].0 && b[0] > a[0] && b[1] < a[1]
-            });
+            && points.windows(2).all(|w| rises(w[0], w[1]));
         ok.then(|| KelvinPresets {
             points: points.into_iter().map(|(k, m)| (k, [m[0] / m[1], 1.0, m[2] / m[1]])).collect(),
             pair: None,
@@ -271,11 +278,7 @@ impl KelvinPresets {
         pts.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut kept: Vec<(f32, [f32; 3])> = Vec::with_capacity(pts.len());
         for p in pts {
-            let fits = kept.last().is_none_or(|q| {
-                let (a, b) = (log_point(q.1), log_point(p.1));
-                q.0 < p.0 && b[0] > a[0] && b[1] < a[1]
-            });
-            if fits {
+            if kept.last().is_none_or(|q| rises(*q, p)) {
                 kept.push(p);
             }
         }
@@ -609,5 +612,18 @@ mod tests {
             // D850 has no Kelvin presets; still not covered through the joined path
             assert!(!covers_camera("NIKON CORPORATION NIKON D850"));
         }
+    }
+
+    /// A body listed as having no presets stays so however its make and model are written.
+    #[test]
+    fn a_skipped_body_is_not_covered_by_any_spelling() {
+        for c in ["PENTAX K-3 Mark III Monochrome", "pentax k-3 mark iii monochrome", "RICOH PENTAX K-3 Mark III Monochrome"] {
+            assert!(!covers_camera(c), "{c}");
+        }
+        assert!(covers_camera("PENTAX K-3 Mark III") && covers_camera("RICOH PENTAX K-3 Mark III"));
+        for (make, model) in [(Some("SONY"), "sony DSC-R1"), (Some("Sony"), "SoNy DSC-V3"), (None, "sony DSC-F828")] {
+            assert!(!covers(make, model), "{make:?} {model}");
+        }
+        assert!(covers(Some("SONY"), "sony ILCE-1") && covers(None, "sony ILCE-1"));
     }
 }
