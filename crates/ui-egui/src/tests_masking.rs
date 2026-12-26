@@ -14,9 +14,14 @@ const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
 fn detail(panel: &str) -> Headless {
+    detail_of(panel, 1000.0)
+}
+
+/// [`detail`] in a window `height` points tall (a tall one keeps a whole panel on show).
+fn detail_of(panel: &str, height: f32) -> Headless {
     let services = Services { png: None, ..Default::default() };
     let app = LccApp::new(lcc_engine::Session::with_demo(), services);
-    let mut h = Headless::new(app, [1200.0, 1000.0], 1.0);
+    let mut h = Headless::new(app, [1200.0, height], 1.0);
     let r = h.request("ui.set", json!({"view": "detail", "moduleBar": false}), T);
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("engine.execute", json!({"command": panel}), T);
@@ -3815,7 +3820,8 @@ fn shift_wheel_changes_brush_and_radial_feather() {
 /// mode's, the checkbox shows and sets the one in use, and both are saved with the settings.
 #[test]
 fn painting_and_erasing_each_keep_their_own_auto_mask() {
-    let mut h = detail("panel.masking");
+    // (tall: a build with the AI features has more above the brush's checkbox)
+    let mut h = detail_of("panel.masking", 2000.0);
     let r = h.request("ui.set", json!({"brushAutoMask": true}), T);
     assert_eq!(r["ok"], true, "{r}");
     exec(&mut h, "tool.brush", json!({"new": true}));

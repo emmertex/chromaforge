@@ -131,7 +131,8 @@ pub(crate) fn dialogs() -> Vec<(String, Dialog)> {
 
 /// The variants of `Dialog`, read from its source.
 fn variants() -> Vec<String> {
-    let source = include_str!("state.rs");
+    // (a Windows checkout may end its lines with CRLF)
+    let source = include_str!("state.rs").replace("\r\n", "\n");
     let body = source.split("pub enum Dialog {").nth(1).unwrap().split("\n}\n").next().unwrap();
     let name = |l: &str| {
         let l = l.strip_prefix("    ")?;
