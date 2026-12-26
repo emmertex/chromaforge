@@ -97,7 +97,7 @@ pub fn toolchain() -> Option<String> {
 
 /// Test data present: how many of the pinned raw samples, other corpus files, craft-fonts.
 pub fn data(root: &Path, pinned_raw: &[&str]) -> Value {
-    let corpus = std::env::var_os(crate::env_name("CORPUS")).map(PathBuf::from).unwrap_or_else(|| root.join("corpus"));
+    let corpus = crate::corpus::dir(root);
     let count = |sub: &str| -> usize { std::fs::read_dir(corpus.join(sub)).map(|d| d.flatten().filter(|e| e.path().is_file()).count()).unwrap_or(0) };
     let pinned = pinned_raw.iter().filter(|name| corpus.join("raw").join(name).is_file()).count();
     let fonts = std::env::var_os("CRAFT_FONTS_DIR").filter(|d| !d.is_empty()).map(PathBuf::from);
@@ -107,8 +107,8 @@ pub fn data(root: &Path, pinned_raw: &[&str]) -> Value {
             "raw_pinned": pinned,
             "raw_pinned_total": pinned_raw.len(),
             "raw_files": count("raw"),
-            "images": count("images"),
-            "pngsuite": count("pngsuite"),
+            "video": count("video"),
+            "people": count("people"),
         },
         "craft_fonts": {
             "set": fonts.is_some(),
@@ -377,7 +377,7 @@ fn data_line(report: &Value) -> String {
         (Some(true), _) => "CRAFT_FONTS_DIR set but not found",
         _ => "no CRAFT_FONTS_DIR",
     };
-    format!("corpus: {} of {} pinned raws, {} images, {} PngSuite files; {fonts}", n("raw_pinned"), n("raw_pinned_total"), n("images"), n("pngsuite"))
+    format!("corpus: {} of {} pinned raws, {} videos, {} portraits; {fonts}", n("raw_pinned"), n("raw_pinned_total"), n("video"), n("people"))
 }
 
 fn commit_line(report: &Value) -> String {
