@@ -68,6 +68,8 @@ fn synthetic(model: &Model, lut: &pipe::Lut) -> Vec<PhotoSamples> {
                 raw_path: PathBuf::new(),
                 export_path: PathBuf::new(),
                 dng: None,
+                probe: false,
+                lens: None,
             }
         })
         .collect()
@@ -370,4 +372,73 @@ fn the_models_profile_is_the_calibrations() {
         (got.baseline_exposure, got.raw_baseline_exposure, got.dng_baseline_exposure),
         (written.baseline_exposure, written.raw_baseline_exposure, written.dng_baseline_exposure)
     );
+}
+
+/// `photo` as a converted DNG of the same camera: colour matrices of its own.
+fn converted(photo: &PhotoSamples, model: &Model) -> PhotoSamples {
+    let dng = DngMatrices { illuminant: [17, 21], color_matrix: model.cm.map(Some), forward_matrix: [None, None] };
+    PhotoSamples { dng: Some(dng), ..photo.clone() }
+}
+
+/// Too few DNGs among the raws to estimate the raws' baseline: the tone then holds the camera's, so the DNGs' own must
+/// not be added on top.
+#[test]
+fn fit_keeps_a_dngs_own_baseline_out_when_the_tone_is_the_raws() {
+    let (model, tone) = truth();
+    let mut photos = synthetic(&model, &lut_for(&tone).unwrap());
+    photos[1] = converted(&photos[1], &model);
+    let cal = fit(&photos, &FitOptions { rounds: 1, ..Default::default() }).unwrap();
+    assert_eq!((cal.camera.raw_baseline_exposure, cal.camera.dng_baseline_exposure), (None, Some(0.0)));
+}
+
+/// A probe DNG added to a set of raws has colour matrices but is no converted photo.
+#[test]
+fn fit_does_not_count_a_probe_as_a_converted_dng() {
+    let (model, tone) = truth();
+    let mut photos = synthetic(&model, &lut_for(&tone).unwrap());
+    let probes: Vec<PhotoSamples> = photos.iter().take(4).map(|p| PhotoSamples { probe: true, photo: p.photo + 100, ..converted(p, &model) }).collect();
+    photos.extend(probes);
+    let cal = fit(&photos, &FitOptions { rounds: 1, ..Default::default() }).unwrap();
+    assert_eq!(cal.camera.dng_baseline_exposure, Some(0.0));
+}
+
+/// `--lens` is a selection, not a label: the other lenses' photos are left out.
+#[test]
+fn fit_for_a_lens_takes_that_lens_only() {
+    let (model, tone) = truth();
+    let mut photos = synthetic(&model, &lut_for(&tone).unwrap());
+    for p in &mut photos {
+        p.lens = Some("Wide 24mm".into());
+    }
+    let others: Vec<PhotoSamples> = photos.iter().take(6).map(|p| PhotoSamples { lens: Some("Tele 85mm".into()), photo: p.photo + 100, ..p.clone() }).collect();
+    let n = photos.iter().filter(|p| !p.held_out).count();
+    photos.extend(others);
+    photos.push(PhotoSamples { lens: None, photo: 200, ..photos[0].clone() });
+    let opts = |lens: &str| FitOptions { rounds: 1, lens: Some(lens.into()), ..Default::default() };
+    let cal = fit(&photos, &opts("wide  24MM")).unwrap();
+    assert_eq!(cal.lens.as_deref(), Some("wide  24MM"));
+    assert_eq!(cal.evidence.photos as usize, n);
+    let err = fit(&photos, &opts("Macro 100mm")).unwrap_err();
+    assert!(err.0.contains("Macro 100mm") && err.0.contains("Tele 85mm"), "{err}");
+}
+
+#[test]
+fn fit_on_base_keeps_the_base_files_lens() {
+    let (model, tone) = truth();
+    let lensed = |mut set: Vec<PhotoSamples>, lens: &str| {
+        for p in &mut set {
+            p.lens = Some(lens.into());
+        }
+        set
+    };
+    let lut = lut_for(&tone).unwrap();
+    let one = FitOptions { rounds: 1, ..Default::default() };
+    let base = fit(&lensed(synthetic(&model, &lut), "Wide 24mm"), &FitOptions { lens: Some("Wide 24mm".into()), ..one.clone() }).unwrap();
+    let more = lensed(other_look(&model, "Adobe Color"), "Wide 24mm");
+    let cal = fit_on_base(&more, &base, false, &one).unwrap();
+    assert_eq!(cal.lens.as_deref(), Some("Wide 24mm"));
+    let tele = lensed(other_look(&model, "Adobe Color"), "Tele 85mm");
+    assert!(fit_on_base(&tele, &base, false, &one).is_err(), "photos of another lens than the file's");
+    let err = fit_on_base(&more, &base, false, &FitOptions { lens: Some("Tele 85mm".into()), ..one }).unwrap_err();
+    assert!(err.0.contains("Wide 24mm"), "{err}");
 }

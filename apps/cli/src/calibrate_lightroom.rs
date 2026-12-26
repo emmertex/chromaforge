@@ -362,14 +362,13 @@ fn fit_cmd(args: &[String]) -> Result<(), String> {
     if since_process.is_some() && base.is_none() {
         return Err("--since-process needs --base: it adds look entries next to an existing calibration's".into());
     }
-    let opts = FitOptions { contributor, editor, rounds: 0, since_process };
+    let opts = FitOptions { contributor, editor, rounds: 0, since_process, lens: lens.map(|l: String| l.trim().to_string()) };
     let mut cal = match &base {
         Some(b) => fit::fit_on_base(&photos, b, replace, &opts),
         None => fit::fit(&photos, &opts),
     }
     .map_err(|e| e.to_string())?;
     cal.tool_version = env!("CARGO_PKG_VERSION").to_string();
-    cal.lens = lens;
     cal.validate().map_err(|e| format!("the fit produced an invalid calibration: {e}"))?;
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let json_path = out.join(cal.file_name());
@@ -391,7 +390,7 @@ fn fit_cmd(args: &[String]) -> Result<(), String> {
     print_contents(&cal);
     println!();
     println!("Send this file: {}", json_path.display());
-    println!("  It holds only the numbers listed above: no images, file names, dates, serial numbers or locations (a lens model only with --lens).");
+    println!("  It holds only the numbers listed above: no images, file names, dates, serial numbers or locations (a lens model only with --lens, or from a --base file made with it).");
     if lcc_brand::CALIBRATION_DISCORD.is_empty() {
         println!("  Open an issue on {} and attach it (licence {}).", lcc_brand::REPOSITORY, calibration::LICENCE);
     } else {

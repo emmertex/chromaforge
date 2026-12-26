@@ -30,6 +30,7 @@
 use crate::dataset::{DngMatrices, PhotoSamples};
 use crate::deltae;
 use crate::{Error, Result};
+use lcc_raw::dcp::same_lens;
 use lcc_camdb::calibration::{Calibration, CameraModel, CctBin, DeltaE, Editor, Evidence, LICENCE, Look, LookEvidence, MAX_LOOKS, VERSION};
 use lcc_color::{D50, D65, Mat3, SRGB, Xy};
 use lcc_raw::profile::ToneCurve;
@@ -54,6 +55,9 @@ pub struct FitOptions {
     /// [`fit_on_base`] only: add the fitted looks as entries for this process number and newer
     /// ([`Look::since_process`]), so photos on older processes keep the base file's looks.
     pub since_process: Option<u32>,
+    /// Fit the photos of this lens (Exif `LensModel`) only and file the calibration for it; [`fit_on_base`] takes the
+    /// base file's lens when this is `None`.
+    pub lens: Option<String>,
 }
 
 const T_A: f64 = 2856.0;
@@ -268,12 +272,14 @@ const RAW_BASELINE_RANGE: f64 = 1.5;
 /// tell it apart from the tone curve: the tone fitted on the DNGs alone, the raw baseline is the one that brings the
 /// raws' pairs closest (median ΔE00) through that tone. `None` with too few of either kind.
 fn fit_raw_baseline(model: &Model, photos: &[&PhotoSamples], pairs: &[Pair]) -> Result<Option<f64>> {
-    let own = |i: usize| photos.get(i).is_some_and(|p| p.dng.is_some());
-    let dngs = (0..photos.len()).filter(|i| own(*i)).count();
-    if dngs < RAW_BASELINE_PHOTOS || photos.len().saturating_sub(dngs) < RAW_BASELINE_PHOTOS {
+    // probes are neither: they have matrices and are no converted photo
+    let own = |i: usize| photos.get(i).is_some_and(|p| p.dng.is_some() && !p.probe);
+    let raw = |i: usize| photos.get(i).is_some_and(|p| p.dng.is_none());
+    if (0..photos.len()).filter(|i| own(*i)).count() < RAW_BASELINE_PHOTOS || (0..photos.len()).filter(|i| raw(*i)).count() < RAW_BASELINE_PHOTOS {
         return Ok(None);
     }
-    let (dng_pairs, raw_pairs): (Vec<Pair>, Vec<Pair>) = pairs.iter().partition(|s| own(s.photo));
+    let dng_pairs: Vec<Pair> = pairs.iter().filter(|s| own(s.photo)).cloned().collect();
+    let raw_pairs: Vec<Pair> = pairs.iter().filter(|s| raw(s.photo)).cloned().collect();
     if dng_pairs.len() < 50 || raw_pairs.len() < 50 {
         return Ok(None);
     }
@@ -535,6 +541,21 @@ pub fn look_name_for(editor: Editor, name: &str) -> String {
     if name.is_empty() { editor.name().to_string() } else { format!("{} {name}", editor.name()) }
 }
 
+/// The photos taken through `lens`, for a lens's own calibration. Probes are charts without a lens and stay.
+fn of_lens(photos: &[PhotoSamples], lens: &str) -> Result<Vec<PhotoSamples>> {
+    let keep: Vec<PhotoSamples> = photos.iter().filter(|p| p.probe || p.lens.as_deref().is_some_and(|l| same_lens(l, lens))).cloned().collect();
+    if !photos.is_empty() && keep.iter().all(|p| p.probe) {
+        let mut seen: Vec<&str> = photos.iter().filter(|p| !p.probe).map(|p| p.lens.as_deref().unwrap_or("none named")).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        return Err(Error(format!("no photo names the lens {lens:?} (Exif LensModel); the photos' lenses: {}", seen.join(", "))));
+    }
+    if keep.len() < photos.len() {
+        eprintln!("note: {} photo(s) of other lenses than {lens:?} left out", photos.len() - keep.len());
+    }
+    Ok(keep)
+}
+
 pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
     let renamed: Vec<PhotoSamples>;
     let photos = if opts.editor == Editor::Lightroom {
@@ -550,6 +571,14 @@ pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
             })
             .collect();
         &renamed
+    };
+    let selected: Vec<PhotoSamples>;
+    let photos = match &opts.lens {
+        Some(lens) => {
+            selected = of_lens(photos, lens)?;
+            &selected
+        }
+        None => photos,
     };
     let first = photos.first().ok_or_else(|| Error("no photos to fit: collect pairs of raws and exports first".into()))?;
     let (make, model_name) = (first.make.trim().to_string(), first.model.trim().to_string());
@@ -593,7 +622,7 @@ pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
     }
 
     // 1. white points
-    let prior = prior(&make, &model_name, train.iter().find_map(|p| p.dng.as_ref()));
+    let prior = prior(&make, &model_name, train.iter().filter(|p| !p.probe).find_map(|p| p.dng.as_ref()));
     let (cm, white_points) = fit_white(&train, &prior.cm);
     let mut model = Model { cm, fm: Some(prior.fm_target), hsm: None, raw_baseline: 0.0, dng_baseline: None };
 
@@ -605,25 +634,33 @@ pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
     let no_look = LookModel::default();
     let mut tone = fit_tone(&tone_pairs(&model, &no_look, &base_train, &base_pairs))?;
     let mut lut = lut_for(&tone)?;
-    for _ in 0..2 {
-        let fm = fit_fm(&model, model.fm.unwrap_or(prior.fm_target), prior.fm_target, &base_train, &base_pairs, &lut);
+    // forward matrix then tone, each with the other fixed
+    let alternate = |model: &mut Model, lut: &pipe::Lut| {
+        let fm = fit_fm(model, model.fm.unwrap_or(prior.fm_target), prior.fm_target, &base_train, &base_pairs, lut);
         model.fm = Some(fm);
-        tone = fit_tone(&tone_pairs(&model, &no_look, &base_train, &base_pairs))?;
-        lut = lut_for(&tone)?;
+        let tone = fit_tone(&tone_pairs(model, &no_look, &base_train, &base_pairs))?;
+        let lut = lut_for(&tone)?;
+        Ok::<_, Error>((tone, lut))
+    };
+    for _ in 0..2 {
+        (tone, lut) = alternate(&mut model, &lut)?;
     }
     // a set of converted DNGs and raws: the raws' baseline, then the tone and matrices again with it (issue #1485)
     let raw_baseline = fit_raw_baseline(&model, &base_train, &base_pairs)?;
     if let Some(b) = raw_baseline {
         model.raw_baseline = b;
-        let fm = fit_fm(&model, model.fm.unwrap_or(prior.fm_target), prior.fm_target, &base_train, &base_pairs, &lut);
-        model.fm = Some(fm);
-        tone = fit_tone(&tone_pairs(&model, &no_look, &base_train, &base_pairs))?;
-        lut = lut_for(&tone)?;
-    }
-
-    // raws alone (no converted DNG): the tone holds the camera's baseline, so a DNG's own would count it twice
-    if train.iter().all(|p| p.dng.is_none()) {
-        model.dng_baseline = Some(0.0);
+        (tone, lut) = alternate(&mut model, &lut)?;
+    } else {
+        // no baseline of the raws' own and mostly raws: the tone holds the camera's baseline, so a DNG's own would count it
+        // twice (a probe is not a converted photo)
+        let raws = base_train.iter().filter(|p| p.dng.is_none()).count();
+        let converted = base_train.iter().filter(|p| p.dng.is_some() && !p.probe).count();
+        if raws > converted {
+            model.dng_baseline = Some(0.0);
+            if converted > 0 {
+                (tone, lut) = alternate(&mut model, &lut)?;
+            }
+        }
     }
 
     // 4. hue/saturation map
@@ -771,6 +808,7 @@ pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
     };
     let mut cal = assemble(&who, &model, &looks, prior_fm, evidence);
     cal.own_matrix_only = own_matrix_only;
+    cal.lens = opts.lens.clone();
     cal.validate().map_err(|e| Error(format!("the fitted calibration is not valid: {e}")))?;
     Ok(cal)
 }
@@ -792,6 +830,20 @@ pub fn fit_on_base(photos: &[PhotoSamples], base: &Calibration, replace: bool, o
     if photos.is_empty() {
         return Err(Error("no photos to fit: collect pairs of raws and exports first".into()));
     }
+    let lens = match (&base.lens, &opts.lens) {
+        (Some(own), Some(asked)) if !same_lens(own, asked) => {
+            return Err(Error(format!("the base calibration is for the lens {own:?}, not {asked:?}")));
+        }
+        (own, asked) => own.clone().or_else(|| asked.clone()),
+    };
+    let selected: Vec<PhotoSamples>;
+    let photos = match &lens {
+        Some(lens) => {
+            selected = of_lens(photos, lens)?;
+            &selected
+        }
+        None => photos,
+    };
     if photos.iter().any(|p| !base.matches(Some(&p.make), &p.model)) {
         return Err(Error(format!("the photos are not all of the base calibration's camera ({} {})", base.make, base.model)));
     }
@@ -942,6 +994,7 @@ pub fn fit_on_base(photos: &[PhotoSamples], base: &Calibration, replace: bool, o
     }
 
     let mut cal = base.clone();
+    cal.lens = lens;
     cal.tool_version = env!("CARGO_PKG_VERSION").into();
     if let Some(c) = opts.contributor.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
         cal.contributor = Some(c.to_string());

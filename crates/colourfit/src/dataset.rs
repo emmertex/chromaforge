@@ -76,6 +76,10 @@ pub struct PhotoSamples {
     pub export_path: PathBuf,
     /// The raw's own colour matrices, when it has any.
     pub dng: Option<DngMatrices>,
+    /// One of this tool's probe DNGs ([`crate::probe`]): a chart with colour matrices, not a converted photo.
+    pub probe: bool,
+    /// The raw's lens (Exif `LensModel`), when it names one.
+    pub lens: Option<String>,
 }
 
 /// Options for collecting.
@@ -129,6 +133,7 @@ struct Ours {
     white: White,
     make: String,
     model: String,
+    lens: Option<String>,
     dng: Option<DngMatrices>,
 }
 
@@ -166,6 +171,7 @@ fn develop_ours(path: &Path, reg: usize) -> std::result::Result<Ours, String> {
         white,
         make: m.make.clone().unwrap_or_default().trim().to_string(),
         model: m.model.clone().unwrap_or_default().trim().to_string(),
+        lens: m.lens_model.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string),
     })
 }
 
@@ -232,6 +238,18 @@ fn single_model(models: &[(String, String)]) -> Result<()> {
     Ok(())
 }
 
+/// The raws among `raws` that a probe manifest in their folder lists as one of its files.
+fn probe_files<'a>(raws: impl Iterator<Item = &'a Path>) -> std::collections::BTreeSet<PathBuf> {
+    let mut folders: std::collections::BTreeMap<&Path, Vec<String>> = std::collections::BTreeMap::new();
+    raws.filter(|p| {
+        let Some(dir) = p.parent() else { return false };
+        let stems = folders.entry(dir).or_insert_with(|| crate::probe::read_manifest(dir).map_or_else(|_| Vec::new(), |m| m.files.into_iter().map(|f| f.stem).collect()));
+        p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| stems.iter().any(|x| x.eq_ignore_ascii_case(s)))
+    })
+    .map(Path::to_path_buf)
+    .collect()
+}
+
 /// Hold out every `round(1 / share)`-th raw (by capture time), never all of them.
 fn held_out(order: usize, n: usize, share: f64) -> bool {
     if !(share.is_finite() && share > 0.0) || n < 2 {
@@ -295,6 +313,7 @@ pub fn collect(raws: &[PathBuf], exports: &[ExportSet], opts: &CollectOptions) -
         ra.map(|r| (r.time_key, &r.path)).cmp(&rb.map(|r| (r.time_key, &r.path)))
     });
     let n_raws = order.len();
+    let probes = probe_files(used.iter().filter_map(|&i| raw_files.get(i)).map(|r| r.path.as_path()));
 
     let results: Vec<(Vec<PhotoSamples>, Vec<(String, String)>)> = order
         .par_iter()
@@ -325,6 +344,8 @@ pub fn collect(raws: &[PathBuf], exports: &[ExportSet], opts: &CollectOptions) -
                         raw_path: rf.path.clone(),
                         export_path: ex.path.clone(),
                         dng: ours.dng,
+                        probe: probes.contains(&rf.path),
+                        lens: ours.lens.clone(),
                     }),
                     Err(e) => skipped.push((file_name(&ex.path), e)),
                 }
