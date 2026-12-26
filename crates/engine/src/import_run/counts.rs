@@ -143,9 +143,9 @@ pub(super) fn count(cat: &Catalog, import: ImportId, t: &mut Ticker<'_>) -> Opti
             return None;
         }
         match cat.photo(id) {
+            // (an update of a photo the import added: nothing is put back on it, and when it has gone it was one to remove)
+            _ if added.contains(&id) => {}
             None => c.photos_to_restore_gone = c.photos_to_restore_gone.saturating_add(1),
-            // (an update of a photo the import added: nothing is put back on it)
-            Some(_) if added.contains(&id) => {}
             Some(live) if changed_since(live, newest.get(&id).copied()) => {
                 c.photos_kept_changed_since = c.photos_kept_changed_since.saturating_add(1);
             }

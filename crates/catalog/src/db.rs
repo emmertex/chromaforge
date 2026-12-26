@@ -2632,6 +2632,19 @@ mod tests_store {
                     c.apply(Op::ImportChunk { chunk: Box::new(more) }).unwrap();
                 }),
             ),
+            (
+                "an import removed",
+                Box::new(|c: &mut Catalog| {
+                    c.imports.clear();
+                }),
+            ),
+            (
+                "an import added",
+                Box::new(|c: &mut Catalog| {
+                    let first = c.imports.values().next().unwrap().clone();
+                    c.imports.insert(crate::imports::ImportId(0xADDED), first);
+                }),
+            ),
             ("next_photo", Box::new(|c: &mut Catalog| c.next_photo += 1)),
             ("next_album", Box::new(|c: &mut Catalog| c.next_album += 1)),
             ("next_stack", Box::new(|c: &mut Catalog| c.next_stack += 1)),

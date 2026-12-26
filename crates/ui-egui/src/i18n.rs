@@ -722,6 +722,16 @@ pub(crate) fn file_size(bytes: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Each unit begins at its own size, not a byte before.
+    #[test]
+    fn a_size_changes_unit_at_the_boundary() {
+        use super::file_size;
+        assert_eq!([0, 1023, 1024, 2047].map(file_size), ["0 B", "1023 B", "1 KB", "1 KB"]);
+        assert_eq!([(1 << 20) - 1, 1 << 20].map(file_size), ["1023 KB", "1.0 MB"]);
+        // (a size just under the next unit rounds up in its own)
+        assert_eq!([(1 << 30) - 1, 1 << 30, 3 << 29].map(file_size), ["1024.0 MB", "1.0 GB", "1.5 GB"]);
+    }
+
     /// The fast-scroll handle's label: day, month and year forms, and nothing for a key that is no date.
     #[test]
     fn the_scroll_label_is_a_short_date_for_each_grouping() {

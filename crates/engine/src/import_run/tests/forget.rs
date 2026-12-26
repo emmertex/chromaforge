@@ -359,13 +359,35 @@ fn child_that_ends_in_a_forget() {
     panic!("the process was to end at `{point}`, and the Forget ended {outcome:?}");
 }
 
-/// A photo the import added and later updated has a before-image too: what is left counts it as added, once.
+/// A start over removes a photo the import added, and puts nothing back on it.
 #[test]
-fn a_failed_start_over_does_not_count_a_photo_the_import_added_among_those_to_put_back() {
+fn a_start_over_puts_nothing_back_on_a_photo_the_import_added() {
+    let (_dir, mut s, c) = added_and_updated("over-added-updated");
+    let mut run = s.begin_start_over(c.id, true).unwrap();
+    let ended = over_finish(&mut s, &mut run);
+    assert_eq!(ended.end, End::Complete);
+    assert!(s.catalog.photo(c.photos[0]).is_none_or(|p| p.deleted), "removed");
+    let result = ended.result.unwrap();
+    // (it was removed: not one of the updated photos that are gone, nor one kept, in the turns' counts or the final ones)
+    assert_eq!((ended.counts.photos_restored, ended.counts.photos_restore_gone), (5, 0));
+    assert_eq!((result.restored, result.kept_changed_since, result.passed_over_gone), (5, 0, 0));
+}
+
+/// The same in the counts shown before: an added photo the user has since removed is not an updated one that is gone.
+#[test]
+fn the_counts_before_a_start_over_do_not_miss_an_added_photo_the_user_removed() {
+    let (_dir, mut s, c) = added_and_updated("over-added-gone");
+    s.catalog.apply(Op::RemovePhoto { id: c.photos[0] }).unwrap();
+    let counts = start_over_counts(&s.catalog, c.id, &AtomicBool::new(false)).unwrap().unwrap();
+    assert_eq!((counts.photos_to_restore, counts.photos_to_restore_gone), (5, 0));
+}
+
+/// Six photos the import updated, the first of which it also added.
+fn added_and_updated(tag: &str) -> (lcc_testkit::TempDir, Session, Crafted) {
     use lcc_catalog::imports::{BeforeChunk, ChunkRows, ImportChunk, PhotoRow};
     let src = Src::masters(6, 0);
     let before = Before { masters: src.masters.iter().map(|m| (m.id, Was::Different)).collect(), existing_album: None };
-    let (_dir, mut s) = library("forget-added-updated", &src, &before);
+    let (dir, mut s) = library(tag, &src, &before);
     let c = craft_updates(&mut s, &src, &[6], None);
     let row = PhotoRow { identity: "added".into(), source_id: 100, photo: Some(c.photos[0]), added: true, skipped: false, fp: None };
     let chunk = ImportChunk {
@@ -379,6 +401,13 @@ fn a_failed_start_over_does_not_count_a_photo_the_import_added_among_those_to_pu
     };
     s.catalog.apply(Op::ImportChunk { chunk: Box::new(chunk) }).unwrap();
     s.checkpoint_now();
+    (dir, s, c)
+}
+
+/// A photo the import added and later updated has a before-image too: what is left counts it as added, once.
+#[test]
+fn a_failed_start_over_does_not_count_a_photo_the_import_added_among_those_to_put_back() {
+    let (_dir, mut s, c) = added_and_updated("forget-added-updated");
     let mut run = s.begin_start_over(c.id, true).unwrap();
     // (to where it is a start over in the journal)
     while s.catalog.import(c.id).unwrap().header.kind != ImportKind::StartOver {

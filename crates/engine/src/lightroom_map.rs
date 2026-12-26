@@ -869,3 +869,56 @@ fn capture_one_settings(
     m.unmapped = unknown;
     applies
 }
+
+#[cfg(test)]
+mod keep_description_tests {
+    use lcc_catalog::{CopyrightStatus, Meta};
+
+    /// Every field of the library's description stays over what a catalog says, and what the library leaves empty is filled.
+    #[test]
+    fn every_field_of_the_librarys_description_stays() {
+        let described = |tag: &str, at: f64| {
+            let s = |field: &str| format!("{tag} {field}");
+            Meta {
+                title: s("title"),
+                headline: s("headline"),
+                description_writer: s("writer"),
+                category: s("category"),
+                alt_text: s("alt"),
+                extended_description: s("extended"),
+                location: s("location"),
+                city: s("city"),
+                state: s("state"),
+                country: s("country"),
+                country_code: s("code"),
+                copyright: s("copyright"),
+                usage_terms: s("usage"),
+                copyright_url: s("url"),
+                creator: s("creator"),
+                supplemental_categories: vec![s("supplemental")],
+                subject_code: vec![s("subject")],
+                regions: vec![lcc_meta::Region {
+                    rect: Default::default(),
+                    kind: lcc_meta::RegionKind::Face,
+                    name: Some(s("name")),
+                    description: None,
+                }],
+                copyright_status: if at < 0.0 { CopyrightStatus::PublicDomain } else { CopyrightStatus::Copyrighted },
+                contact: lcc_meta::CreatorContact { email: s("email"), ..Default::default() },
+                gps: Some((at, at)),
+                ..Default::default()
+            }
+        };
+        let (own, catalogs) = (described("own", 1.0), described("catalog", -1.0));
+        let mut meta = catalogs.clone();
+        super::keep_description(&mut meta, own.clone());
+        assert_eq!(meta, own);
+        let mut meta = catalogs.clone();
+        super::keep_description(&mut meta, Meta::default());
+        assert_eq!(meta, catalogs, "an empty field takes the catalog's");
+        // a position the user took away stays away
+        let mut meta = catalogs.clone();
+        super::keep_description(&mut meta, Meta { gps_removed: Some((3.0, 3.0)), ..Default::default() });
+        assert_eq!((meta.gps, meta.gps_removed), (None, Some((3.0, 3.0))));
+    }
+}

@@ -222,3 +222,21 @@ fn a_log_write_that_failed_on_a_full_drive_is_a_storage_full_error() {
     assert!(j.lost() > 0);
     assert!(d.0.join(LOG).exists());
 }
+
+/// The same on a drive, where a snapshot in the background writes the store on a thread of its own.
+#[test]
+fn a_background_snapshot_refuses_a_suspect_catalog_on_a_drive_too() {
+    let dir = Dir::new("background");
+    let open = || Journal::open(Box::new(crate::FsStore::open(&dir.0).unwrap())).unwrap();
+    let (mut j, mut c, _) = open();
+    let (id, op) = photo(&mut c);
+    c.apply(op.clone()).unwrap();
+    j.append(&c, &[op]).unwrap();
+    j.snapshot(&c).unwrap();
+    let was = c.photo(id).unwrap().rating;
+    tear(&mut c, id);
+    assert_refused("snapshot_in_background", j.snapshot_in_background(&c));
+    drop(j);
+    let (_j, back, _) = open();
+    assert_eq!(back.photo(id).unwrap().rating, was);
+}

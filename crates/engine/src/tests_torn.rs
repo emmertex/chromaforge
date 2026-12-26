@@ -344,3 +344,130 @@ fn a_stuck_sidecar_write_does_not_keep_a_torn_library_from_working() {
     s.set_background_sidecar_writes(false);
     s.close_library().unwrap();
 }
+
+/// Sidecar writes of the torn catalog that had not started are dropped, whether the library is opened again or closed:
+/// nothing of it goes out beside the originals.
+#[cfg(unix)]
+#[test]
+fn queued_sidecar_writes_of_a_torn_catalog_are_never_made() {
+    use crate::sidecar_writer::stall;
+    for close in [false, true] {
+        let (src, _lib, mut s) = crate::tests_library_state_files::used_library(if close { "torn-queued-close" } else { "torn-queued-reopen" });
+        s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+        s.set_background_sidecar_writes(true);
+        s.flush_sidecar_writes();
+        let id = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id.0;
+        let (first, second) = (id(&s, "p0.png"), id(&s, "p1.png"));
+        s.set_sidecar_flush_limit(std::time::Duration::from_millis(100));
+        let held = src.join("p0.xmp");
+        let _ = std::fs::remove_file(&held);
+        stall::hold(&held);
+        s.execute("photo.rate", &json!({"ids": [first], "rating": 3})).unwrap();
+        s.execute("photo.rate", &json!({"ids": [second], "rating": 4})).unwrap();
+        if close {
+            fault::arm(Fault::RollbackFails);
+            assert!(s.catalog.apply(failing_batch(PhotoId(first), 5)).is_err());
+            fault::disarm();
+            s.close_library().unwrap();
+        } else {
+            let e = s.execute_fn("test.tear", tearing).unwrap_err();
+            assert_eq!(torn_state(&e), TornState::Reopened, "{e}");
+        }
+        stall::release(&held);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !held.exists() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(held.exists(), "close = {close}: the write that had started ends");
+        // (a queued write would follow it at once)
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let other = std::fs::read_to_string(src.join("p1.xmp")).unwrap_or_default();
+        assert!(!other.contains("<xmp:Rating>4</xmp:Rating>"), "close = {close}: {other}");
+    }
+}
+
+/// While the catalog is suspect nothing runs through `execute_fn` either (the window's own imports commit through it),
+/// and nothing of it is saved.
+#[test]
+fn a_suspect_catalog_runs_nothing_and_is_not_saved() {
+    let (_src, lib, mut s) = crate::tests_library_state_files::used_library("torn-refused");
+    let id = s.selection.active.unwrap();
+    let on_disk = files_of(&lib);
+    fault::arm(Fault::RollbackFails);
+    assert!(s.catalog.apply(failing_batch(id, 5)).is_err());
+    fault::disarm();
+    let mut ran = false;
+    let e = s.execute_fn("test.after", |_| {
+        ran = true;
+        Ok(json!({}))
+    });
+    assert_eq!(torn_state(&e.unwrap_err()), TornState::ReopenPending);
+    assert!(!ran, "the command did not run");
+    assert_eq!(torn_state(&s.persist().unwrap_err()), TornState::ReopenPending);
+    assert_eq!(files_of(&lib), on_disk);
+    s.close_library().unwrap();
+}
+
+/// What counts as the user's next action after a reopen, with no window: a command from outside, not one that another
+/// command runs.
+#[test]
+fn a_nested_command_is_not_the_users_next_action() {
+    let (_src, _lib, mut s) = crate::tests_library_state_files::used_library("torn-next-action");
+    assert!(s.execute_fn("test.tear", tearing).is_err());
+    let e = s.execute_fn("test.outer", |s| {
+        s.command_from_outside();
+        Ok(json!({}))
+    });
+    assert!(e.is_ok(), "{e:?}");
+    // the command above was the user's: seen. A tear now reopens, and a tear inside a nested command of it counts once
+    assert!(!s.torn_notice_unseen());
+    s.set_torn_notice_by_window(true);
+    assert!(s.execute_fn("test.tear", tearing).is_err());
+    assert!(s.torn_notice_unseen());
+    s.set_torn_notice_by_window(false);
+    s.depth += 1;
+    s.command_from_outside();
+    assert!(s.torn_notice_unseen(), "a command inside another is not the user's action");
+    s.depth -= 1;
+    s.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    assert!(!s.torn_notice_unseen(), "`execute` is");
+    s.close_library().unwrap();
+}
+
+/// A save of the presets still on its way lands before a torn library reads the file again.
+#[test]
+fn a_preset_save_on_its_way_is_not_lost_to_the_reopen() {
+    use lcc_catalog::{FsStore, Store};
+    /// The library's folder, written to late.
+    struct Slow(FsStore);
+    impl Store for Slow {
+        fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+            self.0.read(name)
+        }
+        fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            self.0.write_atomic(name, data)
+        }
+        fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+            self.0.append(name, data)
+        }
+        fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+            self.0.truncate(name, len)
+        }
+        fn describe(&self) -> String {
+            "slow".into()
+        }
+    }
+    let (_src, lib, mut s) = crate::tests_library_state_files::used_library("torn-presets");
+    s.persist().unwrap();
+    assert!(s.flush_presets());
+    s.preset_folders.push("Landing".into());
+    let snapshot = crate::presets_save::Snapshot::of(&s);
+    s.preset_folders.retain(|f| f != "Landing");
+    let saver = s.presets_saver.get_or_insert_with(|| crate::presets_save::Saver::start().unwrap());
+    saver.save(snapshot, Box::new(Slow(FsStore::open(&lib).unwrap())), "presets.json", 0);
+    let e = s.execute_fn("test.tear", tearing).unwrap_err();
+    assert_eq!(torn_state(&e), TornState::Reopened, "{e}");
+    assert!(s.preset_folders.iter().any(|f| f == "Landing"), "{:?}", s.preset_folders);
+    s.close_library().unwrap();
+}

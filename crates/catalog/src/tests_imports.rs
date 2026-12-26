@@ -1103,3 +1103,23 @@ fn the_checkpoint_lists_the_points_it_passed_and_a_point_armed_stops_it_there_wi
     j.snapshot_with_unlogged(&c, 1).expect("the first pass goes by");
     fault::disarm_points();
 }
+
+/// An exceptions value that is intact as bytes and as JSON but past its caps is not taken in; it costs only lines of a report.
+#[test]
+fn an_exceptions_value_that_is_not_well_formed_is_left_out_and_counted() {
+    let (s, _) = library("imports-bad-exceptions");
+    let examples = vec!["x".into(); COUNTER_EXAMPLES_MAX + 1];
+    let bad = ExceptionChunk {
+        counters: vec![ExceptionCounter { kind: ExceptionKind::ApplyRejected, field: "f".into(), count: 1, examples }],
+        ..Default::default()
+    };
+    assert!(!bad.is_well_formed());
+    let key = (A.0, 1u64);
+    let sealed = crate::sealed::seal_json("import_exceptions", <(u128, u64) as redb::Value>::as_bytes(&key).as_ref(), &bad).unwrap();
+    put(s.path(), EXCEPTIONS, key, &sealed);
+    let (_j, c, r) = open_damaged(&s);
+    assert_eq!(r.unreadable, 1);
+    let rec = c.import(A).unwrap();
+    assert_eq!(rec.exceptions.keys().copied().collect::<Vec<_>>(), [0, 2]);
+    assert!(!c.import_is_damaged(A));
+}

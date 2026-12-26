@@ -885,6 +885,39 @@ mod tests {
         }
     }
 
+    /// A catalog imported more than once: the image is the photo of the newest row that still has its path, before what the
+    /// older index says.
+    #[test]
+    fn the_newest_row_whose_photo_has_the_path_is_the_image() {
+        use lcc_catalog::Op;
+        use lcc_catalog::imports::{BeforeChunk, Cursor, ImportBegin, ImportChunk, ImportKind, ImportStatus, Packed, SourceStamp};
+        let (mut cat, _, image) = lookups_of("lookup-newest", &["/a/1.ARW", "/a/1.ARW", "/b/2.ARW"]);
+        for n in 1..=3u64 {
+            let row = PhotoRow { identity: "x".into(), source_id: 1, photo: Some(PhotoId(n)), added: false, skipped: false, fp: None };
+            let chunk = ImportChunk {
+                import: ImportId(u128::from(n)),
+                begin: Some(ImportBegin {
+                    source: "lr".into(),
+                    source_stamp: SourceStamp { len: 1, head: Packed(vec![1]), wal: None },
+                    update_existing: false,
+                    started: "2026-01-01T00:00:00".into(),
+                }),
+                kind: ImportKind::Import,
+                cursor: Cursor::Masters { after: None },
+                rows: ChunkRows { photos: vec![row], ..Default::default() },
+                before: BeforeChunk::default(),
+                exceptions: Default::default(),
+            };
+            cat.apply(Op::ImportChunk { chunk: Box::new(chunk) }).unwrap();
+            cat.apply(Op::ImportStatus { import: ImportId(u128::from(n)), status: ImportStatus::Cancelled }).unwrap();
+        }
+        let mut lookups = Lookups::new(&cat, None, "lr");
+        lookups.catch_up(&cat);
+        let index = ImportIndex { photos: [("x".to_string(), 1)].into(), ..Default::default() };
+        // (the newest names a photo of another file)
+        assert_eq!(lookups.library_photo(&cat, &index, "x", &image, false).map(|p| p.id), Some(PhotoId(2)));
+    }
+
     /// An entry of the one-step import's index can name an id that this import has since given to a photo it added.
     #[test]
     fn a_stale_index_entry_does_not_match_a_photo_this_import_added() {

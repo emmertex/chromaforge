@@ -406,13 +406,14 @@ fn plan_restore(
     let mut ops = Vec::new();
     let mut tally = TurnTally::default();
     let walked = walk(rec, chunk, index, limit, |before| {
+        // (a photo the import added was removed, not restored: its update is not one of the gone)
+        if cache.added.contains(&before.id) {
+            return Ok(());
+        }
         let Some(live) = cat.photo(before.id) else {
             tally.restore_gone = tally.restore_gone.saturating_add(1);
             return Ok(());
         };
-        if cache.added.contains(&before.id) {
-            return Ok(());
-        }
         // (compared with the record as the import's newest touch of it left it)
         if changed_since(live, cache.fps.get(&before.id).copied()) {
             tally.kept = tally.kept.saturating_add(1);
@@ -784,8 +785,8 @@ impl StartOverRun {
         let mut acc = self.counting.acc.clone();
         let walked = walk(&rec, self.counting.at.0, self.counting.at.1, self.turn_rows, |before| {
             match cat.photo(before.id) {
+                _ if added.contains(&before.id) => {}
                 None => acc.passed_over_gone = acc.passed_over_gone.saturating_add(1),
-                Some(_) if added.contains(&before.id) => {}
                 // (the record is the before-image's, as far as an import compares: it was put back, or never needed to be)
                 Some(live) if !changed_since(live, fp(before).ok()) => acc.restored = acc.restored.saturating_add(1),
                 Some(_) => acc.kept_changed_since = acc.kept_changed_since.saturating_add(1),

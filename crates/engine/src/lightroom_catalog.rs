@@ -4629,6 +4629,41 @@ pub(crate) mod tests {
         assert_eq!(map("s = { Exposure2012 = 0, Clarity2012 = 30 }").0["effects"]["clarity"], 30.0);
         assert_eq!(map("s = { Exposure2012 = 0, Clarity2012 = -999999 }").0["effects"].get("clarity"), None);
         // an older process version's own sliders are still read
+        // the whole set, for both process versions: a name dropped from a list would let a virtual copy keep its master's
+        let filled = |t: &str| {
+            let mut props = crate::crs::Props::new();
+            if t == "new" {
+                props.insert("crs:Exposure2012".into(), vec!["0".into()]);
+            }
+            fill_left_out_zeros(&mut props, &HashSet::new());
+            let mut names: Vec<String> = props.keys().filter_map(|k| k.strip_prefix("crs:")).map(str::to_string).collect();
+            names.retain(|n| n != "Exposure2012");
+            names.sort_unstable();
+            names
+        };
+        // (stated here by group, not taken from the constants: what Lightroom leaves out of a table is a fact about it)
+        let whole = |by_process: &[&str]| {
+            let mut names: Vec<String> = ["Texture", "Dehaze", "Vibrance", "Saturation", "LuminanceSmoothing", "ShadowTint"]
+                .iter()
+                .chain(by_process)
+                .map(|n| n.to_string())
+                .collect();
+            for colour in ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"] {
+                names.extend(["Hue", "Saturation", "Luminance"].map(|k| format!("{k}Adjustment{colour}")));
+            }
+            names.extend(["Shadows", "Darks", "Lights", "Highlights"].map(|n| format!("Parametric{n}")));
+            names.extend(["ShadowSaturation", "HighlightSaturation", "Balance"].map(|n| format!("SplitToning{n}")));
+            names.extend(["MidtoneSat", "GlobalSat", "ShadowLum", "MidtoneLum", "HighlightLum", "GlobalLum"].map(|n| format!("ColorGrade{n}")));
+            names.extend(["PostCropVignetteAmount", "GrainAmount", "VignetteAmount"].map(str::to_string));
+            names.extend(["Aspect", "X", "Y"].map(|n| format!("Perspective{n}")));
+            for primary in ["Red", "Green", "Blue"] {
+                names.extend(["Hue", "Saturation"].map(|k| format!("{primary}{k}")));
+            }
+            names.sort_unstable();
+            names
+        };
+        assert_eq!(filled("new"), whole(&["Clarity2012"]));
+        assert_eq!(filled("old"), whole(&["Clarity", "FillLight", "HighlightRecovery"]));
         let (old, _) = map(r#"s = { ProcessVersion = "5.7", Exposure = 0.5, Contrast = 40 }"#);
         assert_eq!((&old["light"]["exposure"], &old["light"]["contrast"], &old["effects"]["clarity"]), (&json!(0.5), &json!(15.0), &json!(0.0)));
     }
