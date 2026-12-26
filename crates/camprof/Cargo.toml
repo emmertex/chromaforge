@@ -14,3 +14,4 @@ workspace = true
 [dependencies]
 lcc-raw = { workspace = true }
 lcc-color = { workspace = true }
+lcc-geom = { workspace = true }

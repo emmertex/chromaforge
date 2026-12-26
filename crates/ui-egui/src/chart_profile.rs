@@ -699,7 +699,7 @@ fn picture(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) {
     let Some(px) = cp::corners_from_normalized(&prep.frame, corners) else { return };
     let chart = opts.chart(slot);
     let turns = opts.turns_at(slot) % 4;
-    let layout = if turns % 2 == 1 { camprof::reference::Layout { columns: chart.layout.rows, rows: chart.layout.columns } } else { chart.layout };
+    let layout = chart.layout.turned(turns);
     let (fw, fh) = (prep.frame.width.max(1) as f64, prep.frame.height.max(1) as f64);
     let extent = px.patch_extent(layout, camprof::SAMPLE_FRACTION);
     let green = egui::Color32::from_rgb(80, 220, 120);

@@ -7,7 +7,7 @@
 
 use crate::frame::RawFrame;
 use crate::linalg::Vec3;
-use crate::reference::{ChartCorners, ChartMeasurement, Layout, lerp};
+use crate::reference::{ChartCorners, ChartMeasurement, Layout};
 
 /// Planar gain `c0 + cu*u + cv*v` over normalized grid `(u, v)` in `0..=1`, mean 1 at patch centers.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -26,18 +26,7 @@ impl Falloff {
     }
 }
 
-/// Frame grid dimensions for `turns` quarter-turns (odd swaps rows/cols, matching [`super::measure_rotated`]).
-pub fn frame_layout(chart_layout: Layout, turns: u8) -> Layout {
-    if turns % 2 == 1 { Layout { columns: chart_layout.rows, rows: chart_layout.columns } } else { chart_layout }
-}
-
-fn point(corners: &ChartCorners, u: f64, v: f64) -> [f64; 2] {
-    let top = lerp(corners.top_left, corners.top_right, u);
-    let bottom = lerp(corners.bottom_left, corners.bottom_right, u);
-    lerp(top, bottom, v)
-}
-
-/// Fit planar falloff from inter-patch card gaps (`layout` in frame coords via [`frame_layout`]).
+/// Fit planar falloff from inter-patch card gaps (`layout` in frame coords via [`Layout::turned`]).
 /// Returns `None` if <6 valid gap samples or any corner gain `<= 0.2`.
 pub fn falloff(frame: &RawFrame, corners: &ChartCorners, layout: Layout) -> Option<Falloff> {
     let columns = layout.columns.max(1);
@@ -58,7 +47,7 @@ pub fn falloff(frame: &RawFrame, corners: &ChartCorners, layout: Layout) -> Opti
     }
     let mut samples: Vec<(f64, f64, f64)> = Vec::with_capacity(points.len());
     for (u, v) in points {
-        let [x, y] = point(corners, u, v);
+        let [x, y] = corners.point(u, v);
         if !(x.is_finite() && y.is_finite()) {
             continue;
         }
@@ -363,7 +352,7 @@ mod tests {
         let frame = lit_frame(&corners, chart, 0.2, 0.015);
         let mut m = reference::measure_rotated(&frame, chart, &corners, 0.56, 0);
         assert!(ramp_spread(&m) > 1.5, "the painted chart should be uneven");
-        let layout = frame_layout(chart.layout, 0);
+        let layout = chart.layout.turned(0);
         let f = falloff(&frame, &corners, layout).expect("the card's surface is sampled");
         assert!((f.range - 1.0 / 0.8).abs() < 0.05, "range {}", f.range);
         flatten(&mut m, &f, layout);
@@ -392,7 +381,7 @@ mod tests {
     fn even_out_keeps_a_correction_that_helps_and_drops_one_that_does_not() {
         let chart = &reference::SPYDERCHECKR_24;
         let corners = ChartCorners::from_rect(60.0, 40.0, 240.0, 360.0);
-        let layout = frame_layout(chart.layout, 0);
+        let layout = chart.layout.turned(0);
         let uneven = lit_frame(&corners, chart, 0.2, 0.015);
         let mut m = reference::measure_rotated(&uneven, chart, &corners, 0.56, 0);
         let out = even_out(&uneven, &corners, layout, &mut m);
@@ -423,7 +412,7 @@ mod tests {
     fn the_light_is_left_as_it_is_when_a_grey_patch_is_blown() {
         let chart = &reference::SPYDERCHECKR_24;
         let corners = ChartCorners::from_rect(60.0, 40.0, 240.0, 360.0);
-        let layout = frame_layout(chart.layout, 0);
+        let layout = chart.layout.turned(0);
         let uneven = lit_frame(&corners, chart, 0.2, 0.015);
         let brightest = |grey: bool| {
             let lab = |i: usize| chart.patches[i].lab;
@@ -459,7 +448,7 @@ mod tests {
         let corners = ChartCorners::from_rect(60.0, 40.0, 240.0, 360.0);
         let frame = lit_frame(&corners, chart, 0.0, 0.0);
         let m = reference::measure_rotated(&frame, chart, &corners, 0.56, 0);
-        let f = falloff(&frame, &corners, frame_layout(chart.layout, 0)).expect("sampled");
+        let f = falloff(&frame, &corners, chart.layout.turned(0)).expect("sampled");
         assert!((f.range - 1.0).abs() < 0.01, "range {}", f.range);
         let g = glare(&m).expect("neutrals");
         assert!(g.v.iter().all(|c| *c < 0.002), "glare {:?}", g.v);

@@ -11,6 +11,7 @@ use crate::frame::RawFrame;
 use crate::linalg::Vec3;
 use crate::profile::CLIP_LEVEL;
 use crate::target::{Patch, PatchSet};
+use lcc_geom::{Homography, Point};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
@@ -21,6 +22,11 @@ pub struct Layout {
 impl Layout {
     pub fn patches(self) -> usize {
         self.columns * self.rows
+    }
+
+    /// The grid as it lies in the frame after `turns` quarter turns: an odd number swaps columns and rows.
+    pub fn turned(self, turns: u8) -> Layout {
+        if turns % 2 == 1 { Layout { columns: self.rows, rows: self.columns } } else { self }
     }
 }
 
@@ -230,18 +236,28 @@ impl ChartCorners {
         turns.iter().all(|t| *t > 0.0) || turns.iter().all(|t| *t < 0.0)
     }
 
-    /// Bilinear centre of patch `index` in `layout`.
+    /// Where the grid's point `(u, v)` (each `0..=1`, from the top left) lies in the frame. A chart is flat, so
+    /// the four corners fix a perspective view of it (the same mapping `lcc_geom` and the colour fit use); corners
+    /// that fix none (three in a line) are interpolated.
+    pub fn point(&self, u: f64, v: f64) -> [f64; 2] {
+        let unit = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].map(|(x, y)| Point::new(x, y));
+        let quad = self.points().map(|[x, y]| Point::new(x, y));
+        match Homography::from_quads(&unit, &quad) {
+            Some(h) => {
+                let p = h.apply(Point::new(u, v));
+                [p.x, p.y]
+            }
+            None => lerp(lerp(self.top_left, self.top_right, u), lerp(self.bottom_left, self.bottom_right, u), v),
+        }
+    }
+
+    /// Centre of patch `index` in `layout`.
     pub fn patch_centre(&self, layout: Layout, index: usize) -> [f64; 2] {
         let columns = layout.columns.max(1);
         let rows = layout.rows.max(1);
         let column = (index % columns) as f64;
         let row = (index / columns) as f64;
-        let u = (column + 0.5) / columns as f64;
-        let v = (row + 0.5) / rows as f64;
-
-        let top = lerp(self.top_left, self.top_right, u);
-        let bottom = lerp(self.bottom_left, self.bottom_right, u);
-        lerp(top, bottom, v)
+        self.point((column + 0.5) / columns as f64, (row + 0.5) / rows as f64)
     }
 
     /// Half-extent `[hx, hy]` in frame pixels for `fraction` of a cell (`centre - extent .. centre + extent`).
@@ -258,7 +274,7 @@ impl ChartCorners {
     }
 }
 
-pub(crate) fn lerp(a: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] {
+fn lerp(a: [f64; 2], b: [f64; 2], t: f64) -> [f64; 2] {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }
 
@@ -340,7 +356,7 @@ pub fn measure(frame: &RawFrame, chart: &Chart, corners: &ChartCorners, sample_f
 /// Sample un-demosaiced camera-native RGB with screen-order `corners` and `quarter_turns` CW (`0..4`; odd turns transpose `layout`).
 pub fn measure_rotated(frame: &RawFrame, chart: &Chart, corners: &ChartCorners, sample_fraction: f64, quarter_turns: u8) -> ChartMeasurement {
     let turns = quarter_turns % 4;
-    let layout = if turns % 2 == 1 { Layout { columns: chart.layout.rows, rows: chart.layout.columns } } else { chart.layout };
+    let layout = chart.layout.turned(turns);
     let half_width = frame.width;
     let half_height = frame.height;
     let count = layout.patches();
@@ -562,6 +578,21 @@ mod tests {
         let back = turned.transposed();
         assert_eq!(back.patches, COLORCHECKER_CLASSIC.patches);
         assert_eq!(back.layout, COLORCHECKER_CLASSIC.layout);
+    }
+
+    #[test]
+    fn a_grid_seen_at_an_angle_is_placed_in_perspective() {
+        // nearer side longer: the grid's middle is where the diagonals cross, not the corners' average (50, 50)
+        let corners = ChartCorners { top_left: [0.0, 0.0], top_right: [100.0, 20.0], bottom_right: [100.0, 80.0], bottom_left: [0.0, 100.0] };
+        let middle = corners.patch_centre(Layout { columns: 1, rows: 1 }, 0);
+        assert!((middle[0] - 62.5).abs() < 1e-9 && (middle[1] - 50.0).abs() < 1e-9, "{middle:?}");
+        for (point, (u, v)) in corners.points().iter().zip([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]) {
+            let got = corners.point(u, v);
+            assert!((got[0] - point[0]).abs() < 1e-9 && (got[1] - point[1]).abs() < 1e-9, "{got:?} vs {point:?}");
+        }
+        // corners that fix no view are interpolated, and stay finite
+        let line = ChartCorners { top_left: [0.0, 0.0], top_right: [10.0, 0.0], bottom_right: [20.0, 0.0], bottom_left: [30.0, 0.0] };
+        assert!(line.point(0.5, 0.5).iter().all(|v| v.is_finite()));
     }
 
     #[test]

@@ -4717,6 +4717,7 @@ name = "lcc-camprof"
 version = "26.52.1"
 dependencies = [
  "lcc-color",
+ "lcc-geom",
  "lcc-raw",
 ]
 

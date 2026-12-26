@@ -198,6 +198,25 @@ fn a_light_has_one_name_and_one_temperature() {
 }
 
 #[test]
+fn uneven_light_is_evened_out_on_a_chart_lying_any_way_round() {
+    for turns in [0u8, 1, 2, 3] {
+        let (plain, corners) = frame(turns);
+        // the greys lie in one row of the chart: across the frame, or down it when the chart is on its side
+        let ramp = |i: usize| {
+            let along = if turns % 2 == 0 { (i % plain.width) as f32 / plain.width as f32 } else { (i / plain.width) as f32 / plain.height as f32 };
+            1.0 - 0.3 * along
+        };
+        let data: Vec<[f32; 3]> = plain.pixels().iter().enumerate().map(|(i, p)| p.map(|v| v * ramp(i))).collect();
+        let lit = RawFrame::from_rgb(plain.width, plain.height, data).unwrap();
+        let located = lcc_camprof::Located { corners, turns, score: None, chart: lcc_camprof::chart() };
+        let opts = BuildOptions { camera_model: "X".into(), ..Default::default() };
+        let built = build(&lit, &located, &opts).unwrap();
+        assert!(built.notes.iter().any(|n| n.ends_with("correction kept")), "turns {turns}: {:?}", built.notes);
+        assert!(built.mean_delta_e < 1.0, "turns {turns}: mean ΔE {}", built.mean_delta_e);
+    }
+}
+
+#[test]
 fn a_spydercheckr_24_is_found_as_itself_and_profiled() {
     let chart = &lcc_camprof::reference::SPYDERCHECKR_24;
     let (w, h) = (900usize, 600usize);

@@ -171,11 +171,8 @@ pub fn build(frame: &RawFrame, located: &Located, opts: &BuildOptions) -> Result
     if measurement.sample_counts.contains(&0) {
         return Err(CamprofError::NoChart("part of the chart grid lies outside the picture".into()));
     }
-    let light_notes = if opts.even_light {
-        uneven::even_out(frame, &located.corners, uneven::frame_layout(chart.layout, turns), &mut measurement).describe()
-    } else {
-        Vec::new()
-    };
+    let light_notes =
+        if opts.even_light { uneven::even_out(frame, &located.corners, chart.layout.turned(turns), &mut measurement).describe() } else { Vec::new() };
     let patch_set = measurement.to_patch_set(white);
     let fit_options = profile::FitOptions {
         illuminant_name: Some(illuminant.clone()),
