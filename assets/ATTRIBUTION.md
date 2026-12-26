@@ -87,6 +87,11 @@ covers a whole directory), or if a licence file referenced in the Licence column
 | `crates/pipeline/data/camera_raw_hsl.bin` | Measured Color Mixer response (hue / saturation / value tables in HSV of linear ProPhoto RGB, 72 × 9 × 9 nodes per slider kind at ±25/50/75/100, and per-hue band weights), read by `crates/pipeline/src/mixer_measured.rs` for process V9 | fusaocom (PhotoCraft contributors) | [storytold/photocraft#12228](https://github.com/storytold/photocraft/pull/12228) at commit [46ff8b8](https://github.com/storytold/photocraft/blob/46ff8b8e0835b3376f8f6f303b92c626cb8904bb/crates/algo/data/camera_raw_hsl.bin) (`crates/algo/data/camera_raw_hsl.bin`): measured black-box on Photoshop 2026's Camera Raw Filter with a synthetic RGB cube; aggregate colour-response numbers only, no Adobe code, profile or image data | MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`, also the source repository's licences) | 2026-11-08 | none (byte-identical, sha256 5378ccb1…e1f9); checked against Lightroom Classic exports of our own colour charts |
 
 Notes
+- The interface catalogs (`crates/ui-egui/locales/*.json`) also hold the messages that were in `locales/fork/`. Those
+  had no label of their own; each stays under the licence it was contributed under, the workspace's at the time (MIT;
+  from 2026-11-10 `MIT OR GPL-3.0-or-later`; from 2026-11-30 `GPL-3.0-or-later` only). The rows above describe the
+  original translators' catalogs. Each combined file is distributed under `GPL-3.0-or-later`. Nobody's contribution is
+  relicensed.
 - Fonts authored or published by Adobe (Source Sans/Serif/Code, Source Han, …) are not used, even though some are
   OFL-licensed: the asset rule excludes anything from Adobe. Source Sans 3 was removed on 2026-09-30 and replaced by Inter.
 - CJK fonts (BIZ UDPGothic, BIZ UDMincho, Shippori Mincho, Noto Sans CJK SC) are not in this repository. They live in

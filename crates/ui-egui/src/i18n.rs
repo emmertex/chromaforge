@@ -63,9 +63,7 @@ macro_rules! language_table {
                             .iter()
                             .map(|language| {
                                 let catalog = match *language { $(Self::$variant => Some($catalog),)* _ => None };
-                                let mut messages = parse(catalog);
-                                messages.extend(parse(crate::i18n_fork::overlay(language.code())));
-                                (*language, messages)
+                                (*language, parse(catalog))
                             })
                             .collect()
                     })
@@ -1137,9 +1135,7 @@ mod tests {
     #[test]
     fn translated_catalogs_do_not_use_missing_menu_triangles() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
-        // upstream's catalogs and the fork's rows the build merges over them (`locales/fork/`)
-        let entries = std::fs::read_dir(&dir).unwrap().chain(std::fs::read_dir(dir.join("fork")).unwrap());
-        for entry in entries {
+        for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_none_or(|ext| ext != "json") {
                 continue;
@@ -1899,15 +1895,14 @@ mod tests {
             .collect()
     }
 
-    /// `locales/<code>-formats.json` with the fork's rows (`locales/fork/`) over it, as `build.rs`
-    /// compiles them into `tr_format!`, without empty translations.
+    /// `locales/<code>-formats.json` as `build.rs`
+    /// compiles it into `tr_format!`, without empty translations.
     fn formats_catalog(code: &str) -> BTreeMap<String, String> {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
         let read = |path: std::path::PathBuf| -> BTreeMap<String, String> {
             std::fs::read_to_string(path).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
         };
         let mut messages = read(dir.join(format!("{code}-formats.json")));
-        messages.extend(read(dir.join("fork").join(format!("{code}-formats.json"))));
         messages.retain(|_, text| !text.is_empty());
         messages
     }

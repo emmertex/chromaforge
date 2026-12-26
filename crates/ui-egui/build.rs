@@ -25,7 +25,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
     // The directory itself, so a catalog added or removed reruns this script.
     println!("cargo:rerun-if-changed=locales");
-    println!("cargo:rerun-if-changed=locales/fork");
     let out = PathBuf::from(env::var("OUT_DIR")?);
     fs::write(out.join("tr-formats.rs"), generate()?)?;
     fs::write(out.join("whats-new.md"), whats_new()?)?;
@@ -82,7 +81,6 @@ fn generate() -> Result<String, Box<dyn std::error::Error>> {
         let variant = variant_for(code)?;
         let mut messages: BTreeMap<String, String> =
             serde_json::from_str(&fs::read_to_string(&path)?).map_err(|error| format!("locales/{name}: {error}"))?;
-        messages.extend(fork_overlay(&name)?);
         messages.retain(|_, translated| !translated.is_empty());
         catalogs.push((code.to_string(), variant, messages));
     }
@@ -125,14 +123,4 @@ fn generate() -> Result<String, Box<dyn std::error::Error>> {
 fn brand_fill(text: &str) -> String {
     let esc = |s: &str| s.replace('{', "{{").replace('}', "}}");
     text.replace("{app}", &esc(lcc_brand::DISPLAY_NAME)).replace("{cli}", &esc(lcc_brand::CLI_BINARY)).replace("{env}", &esc(lcc_brand::ENV_PREFIX))
-}
-
-/// The fork's own messages for a catalog (`locales/fork/<name>`, fork-owned), over upstream's.
-fn fork_overlay(name: &str) -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
-    let path = PathBuf::from("locales/fork").join(name);
-    if !path.exists() {
-        return Ok(BTreeMap::new());
-    }
-    println!("cargo:rerun-if-changed=locales/fork/{name}");
-    Ok(serde_json::from_str(&fs::read_to_string(&path)?).map_err(|error| format!("locales/fork/{name}: {error}"))?)
 }

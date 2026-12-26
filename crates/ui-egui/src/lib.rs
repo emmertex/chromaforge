@@ -92,7 +92,6 @@ pub mod headless;
 pub mod help_link;
 pub mod help_overlay;
 pub mod i18n;
-mod i18n_fork;
 pub mod icons;
 pub mod import;
 pub mod import_report;

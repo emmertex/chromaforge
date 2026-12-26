@@ -63,7 +63,7 @@ Fixes #
 
 - [ ] No new panic path in non-test code: no `unwrap` / `expect` / `panic!`, no indexing or unchecked arithmetic on a
       number from a file, a person or an agent (`get`, `checked_mul`, NaN and char boundaries handled)
-- [ ] New text on screen goes through `tr()` and has a translation in every language under `crates/ui-egui/locales/fork/`; a new shortcut is
+- [ ] New text on screen goes through `tr()` and has a translation in every language under `crates/ui-egui/locales/`; a new shortcut is
       free in `docs/library-shortcuts.md`
 - [ ] The feature's rows in `docs/parity-checklist.md` and its entry in `docs/gaps.md` are updated, honestly (🟡 when
       it is partial), in the same commit
