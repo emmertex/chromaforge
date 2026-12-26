@@ -81,7 +81,8 @@ pub fn find_chart(frame: &RawFrame) -> Option<Located> {
         .map(|(found, chart)| Located { corners: found.corners, turns: found.quarter_turns % 4, score: Some(found.score), chart })
 }
 
-/// Snap hand-placed corners onto the chart (preserves `turns`). `None` if too far.
+/// Snap hand-placed corners onto the chart, keeping the grid's shape as placed (preserves `turns`). `None` when
+/// the chart is not within a patch of them ([`align::align`]).
 pub fn refine(frame: &RawFrame, chart: &'static reference::Chart, corners: &ChartCorners, turns: u8) -> Option<Located> {
     if !corners.is_usable() {
         return None;

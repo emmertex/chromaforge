@@ -273,7 +273,7 @@ pub struct ChartMeasurement {
     /// Reference XYZ under fitting illuminant.
     pub reference_xyz: Vec<Vec3>,
     pub ids: Vec<String>,
-    /// Max-over-channels relative std dev per patch; `INFINITY` if 0 samples.
+    /// Max-over-channels relative std dev per patch; `INFINITY` if 0 samples or no channel has any signal.
     pub variation: Vec<f64>,
     pub sample_counts: Vec<usize>,
     /// Blown patches, from the pixels as read: the mean or at least [`CLIPPED_SHARE`] of the pixels reach
@@ -384,15 +384,19 @@ pub fn measure_rotated(frame: &RawFrame, chart: &Chart, corners: &ChartCorners, 
 
         let mut mean = [0.0f64; 3];
         let mut spread = 0.0f64;
+        // a patch with no signal at all has no evenness to speak of
+        let mut signal = false;
         if n > 0 {
             for c in 0..3 {
                 mean[c] = sums[c] / n as f64;
                 let var = (sums_sq[c] / n as f64 - mean[c] * mean[c]).max(0.0);
                 if mean[c] > 0.0 {
+                    signal = true;
                     spread = spread.max(var.sqrt() / mean[c]);
                 }
             }
-        } else {
+        }
+        if !signal {
             spread = f64::INFINITY;
         }
 
@@ -410,6 +414,13 @@ pub fn measure_rotated(frame: &RawFrame, chart: &Chart, corners: &ChartCorners, 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_patch_with_no_signal_is_not_taken_for_an_even_one() {
+        let black = crate::frame::RawFrame::from_rgb(120, 80, vec![[0.0; 3]; 9600]).unwrap();
+        let measured = super::measure(&black, &super::COLORCHECKER_CLASSIC, &super::ChartCorners::from_rect(0.0, 0.0, 120.0, 80.0), 0.6);
+        assert!(measured.variation.iter().all(|v| v.is_infinite()), "{:?}", measured.variation);
+    }
+
     use super::*;
 
     #[test]
