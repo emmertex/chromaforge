@@ -2,7 +2,7 @@
 
 use crate::compression::{Compression, MAX_DECODED_BYTES, decode_planes, validate_planes};
 use crate::error::{PsdError, Result};
-use crate::header::{ColorMode, Header, Version};
+use crate::header::{ColorMode, Header, PSD_MAX_SIDE, Version};
 use crate::image_data::ImageData;
 use crate::io::{Reader, WriteExt};
 use crate::layer::{LayerInfo, LayerRecord};
@@ -449,7 +449,7 @@ impl PsdFile {
     /// Checks structural invariants that the writer relies on.
     pub fn validate(&self) -> Result<()> {
         self.header.validate()?;
-        if self.header.version == Version::Psd && (self.header.width > 30_000 || self.header.height > 30_000) {
+        if self.header.version == Version::Psd && (self.header.width > PSD_MAX_SIDE || self.header.height > PSD_MAX_SIDE) {
             return Err(PsdError::LimitExceeded("PSD dimensions exceed 30000; use PSB"));
         }
         if self.header.color_mode == ColorMode::Indexed && self.color_mode_data.len() != 768 {

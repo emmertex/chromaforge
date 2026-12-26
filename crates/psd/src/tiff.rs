@@ -1697,6 +1697,7 @@ pub mod transcode {
                 PsdError::Invalid(_) => "invalid",
                 PsdError::Decompress(_) => "decompress",
                 PsdError::Unsupported(_) => "unsupported",
+                PsdError::Cancelled => "cancelled",
             }
         }
 
