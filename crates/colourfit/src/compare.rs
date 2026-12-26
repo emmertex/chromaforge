@@ -1,6 +1,6 @@
 //! Compare two renders of one photo: register, then report CIEDE2000 (overall, tone, hue, signed bias) and optional ΔE00 map.
 //! Sources: own design; CIEDE2000 (Sharma, Wu, Dalal 2005); registration in [`crate::dataset`].
-use crate::dataset::grid::{Grid, bilinear, fit_long, reduce_rgb};
+use crate::dataset::grid::{Grid, bilinear, fit_long, reduce_rgb, height_like};
 use crate::dataset::register;
 use crate::deltae::{de2000, quantile};
 use crate::{Error, Result};
@@ -32,7 +32,8 @@ const HUES: [(&str, f64, f64); 8] = [
 
 #[derive(Clone, Debug)]
 pub struct CompareOptions {
-    /// Long edge of the comparison grid (pixels); both renders are area-reduced to it (never enlarged).
+    /// Long edge of the comparison grid (pixels): the reference is area-reduced to it (never enlarged), and the test
+    /// render is brought to the reference's grid.
     pub long_edge: usize,
     /// Register the test render against the reference (scale + shift); off compares pixel for pixel.
     pub align: bool,
@@ -92,8 +93,9 @@ pub struct CompareReport {
     pub map: Vec<f32>,
 }
 
-/// Decode an image to linear XYZ D50, oriented, area-reduced to fit `long` (or, with `width`, to that width).
-fn decode_xyz(name: &str, bytes: &[u8], long: usize, width: Option<usize>) -> Result<Grid<[f32; 3]>> {
+/// Decode an image to linear XYZ D50, oriented, area-reduced to fit `long` (or, with `like`, to the width of that
+/// `(width, height)`, which it must have the shape of).
+fn decode_xyz(name: &str, bytes: &[u8], long: usize, like: Option<(usize, usize)>) -> Result<Grid<[f32; 3]>> {
     let edge = u32::try_from(long.saturating_mul(4)).unwrap_or(u32::MAX);
     let d = lcc_codecs::decode(bytes, lcc_codecs::DecodeOptions::fit(edge, edge)).map_err(|e| Error(format!("{name}: cannot decode: {e}")))?;
     let m = d.space.to_xyz_d50;
@@ -102,8 +104,17 @@ fn decode_xyz(name: &str, bytes: &[u8], long: usize, width: Option<usize>) -> Re
         return Err(Error(format!("{name}: image too small to compare ({}×{})", img.width, img.height)));
     }
     let src = Grid { w: img.width, h: img.height, data: img.data.iter().map(|p| m.apply_f32(*p)).collect() };
-    let (w, h) = match width {
-        Some(w) => (w.max(1), ((src.h as f64 * w as f64 / src.w as f64).round() as usize).max(1)),
+    let (w, h) = match like {
+        Some((w, h)) => match height_like(src.w, src.h, w, h, MAX_ASPECT) {
+            Some(got) => (w, got),
+            None => {
+                return Err(Error(format!(
+                    "the renders have different shapes ({:.3} vs {:.3}): one is cropped or rotated; export both uncropped",
+                    w as f64 / h.max(1) as f64,
+                    src.w as f64 / src.h.max(1) as f64
+                )));
+            }
+        },
         // never upscale: it adds nothing to compare
         None => fit_long(src.w, src.h, long.min(src.w.max(src.h))),
     };
@@ -177,15 +188,7 @@ pub fn compare(reference: &Path, test: &Path, opts: &CompareOptions) -> Result<C
 pub fn compare_bytes(reference: (&str, &[u8]), test: (&str, &[u8]), opts: &CompareOptions) -> Result<CompareReport> {
     let long = opts.long_edge.clamp(32, 4096);
     let a = decode_xyz(reference.0, reference.1, long, None)?;
-    let b = decode_xyz(test.0, test.1, long, Some(a.w))?;
-    let (ra, rb) = (a.h as f64 / a.w as f64, b.h as f64 / b.w as f64);
-    if (ra / rb - 1.0).abs() > MAX_ASPECT {
-        return Err(Error(format!(
-            "the renders have different shapes ({:.3} vs {:.3}): one is cropped or rotated; export both uncropped",
-            1.0 / ra,
-            1.0 / rb
-        )));
-    }
+    let b = decode_xyz(test.0, test.1, long, Some((a.w, a.h)))?;
     let t = if opts.align {
         let la = register::feature(&a.map(|p| p[1]));
         let lb = register::feature(&b.map(|p| p[1]));
@@ -406,6 +409,11 @@ mod tests {
         {
             assert!(compare(a, b, &CompareOptions::default()).is_err(), "{} vs {}", a.display(), b.display());
         }
+        // the other render's height is checked before a grid of it is made
+        assert_eq!(height_like(16, 4_000_000, 4096, 2730, 0.03), None);
+        assert_eq!(height_like(600, 400, 300, 200, 0.03), Some(200));
+        assert_eq!(height_like(600, 400, 300, 207, 0.03), None);
+        assert_eq!(height_like(0, 0, 0, 0, 0.03), Some(1));
         // extreme sizes are clamped, not trusted
         assert!(compare(&good, &good, &CompareOptions { long_edge: 0, align: true }).is_ok());
         assert!(compare(&good, &good, &CompareOptions { long_edge: usize::MAX, align: false }).is_ok());

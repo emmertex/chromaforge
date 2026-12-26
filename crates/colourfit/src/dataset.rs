@@ -8,7 +8,7 @@ pub(crate) mod register;
 mod sample;
 
 use crate::{Error, Result};
-use grid::{Grid, fit_long, reduce_rgb};
+use grid::{Grid, fit_long, reduce_rgb, height_like};
 use lcc_camdb::calibration::Editor;
 use pair::{Export, ExportCheck, Pair, RawFile};
 pub use pair::{baseline_problem, baseline_sliders, edited_groups, has_raw_extension};
@@ -199,8 +199,9 @@ fn white_of(c: &lcc_raw::ColorData, wb: Option<[f32; 3]>) -> White {
     White { neutral, lightroom_temp_tint: None, baseline_exposure: be, analog_balance }
 }
 
-/// Decode an export to linear XYZ D50, oriented, reduced to width `w`.
-fn decode_theirs(path: &Path, w: usize) -> std::result::Result<Grid<[f32; 3]>, String> {
+/// Decode an export to linear XYZ D50, oriented, reduced to width `w`, with each cell's largest linear value in any
+/// channel of the export's own colour space (1 = clipped). `h` is our render's height, whose shape it must have.
+fn decode_theirs(path: &Path, w: usize, h: usize) -> std::result::Result<(Grid<[f32; 3]>, Grid<f32>), String> {
     let bytes = read_file(path)?;
     let box_edge = u32::try_from(w.saturating_mul(4)).unwrap_or(u32::MAX);
     let d = lcc_codecs::decode(&bytes, lcc_codecs::DecodeOptions::fit(box_edge, box_edge)).map_err(|e| format!("export decode failed: {e}"))?;
@@ -210,25 +211,28 @@ fn decode_theirs(path: &Path, w: usize) -> std::result::Result<Grid<[f32; 3]>, S
     if img.width < 16 || img.height < 16 {
         return Err("export too small".into());
     }
-    let src = Grid { w: img.width, h: img.height, data: img.data.iter().map(|p| m.apply_f32(*p)).collect() };
-    let h = ((src.h as f64 * w as f64 / src.w as f64).round() as usize).max(1);
-    Ok(reduce_rgb(&src, w, h, |p| p[1]).0)
+    let src = Grid { w: img.width, h: img.height, data: img.data };
+    let Some(got) = height_like(src.w, src.h, w, h, MAX_ASPECT) else {
+        return Err(format!(
+            "aspect ratio differs from the raw ({:.3} vs {:.3}): cropped or rotated export?",
+            src.w as f64 / src.h as f64,
+            w as f64 / h.max(1) as f64
+        ));
+    };
+    let (linear, max) = reduce_rgb(&src, w, got, |p| p[0].max(p[1]).max(p[2]));
+    Ok((linear.map(|p| m.apply_f32(p)), max))
 }
 
 /// Register and sample one export against our develop.
 fn pair_samples(ours: &Ours, export: &Path, per_photo: usize) -> std::result::Result<Vec<Sample>, String> {
-    let theirs = decode_theirs(export, ours.cam.w)?;
-    let (ao, ae) = (ours.cam.h as f64 / ours.cam.w as f64, theirs.h as f64 / theirs.w as f64);
-    if (ao / ae - 1.0).abs() > MAX_ASPECT {
-        return Err(format!("aspect ratio differs from the raw ({:.3} vs {:.3}): cropped or rotated export?", 1.0 / ae, 1.0 / ao));
-    }
+    let (theirs, theirs_max) = decode_theirs(export, ours.cam.w, ours.cam.h)?;
     let la = register::feature(&ours.cam.map(|p| 0.25 * p[0] + 0.5 * p[1] + 0.25 * p[2]));
     let lb = register::feature(&theirs.map(|p| p[1]));
     let t = register::register(&la, &lb, 0.04, 0.04);
     if t.score < MIN_SCORE {
         return Err(format!("could not register the export with the raw (correlation {:.2})", t.score));
     }
-    let s = sample::sample(&ours.cam, &ours.cam_max, &theirs, &t, per_photo);
+    let s = sample::sample(&ours.cam, &ours.cam_max, &theirs, &theirs_max, &t, per_photo);
     if s.is_empty() {
         return Err("no usable colour samples (all clipped, black or textured)".into());
     }

@@ -14,6 +14,7 @@ lcc-brand = { workspace = true }
 lcc-camdb = { workspace = true }
 lcc-camprof = { workspace = true }
 lcc-color = { workspace = true }
+lcc-fidelity = { workspace = true }
 lcc-raw = { workspace = true }
 lcc-raster = { workspace = true }
 lcc-catalog = { workspace = true }

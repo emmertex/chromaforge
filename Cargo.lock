@@ -4886,6 +4886,7 @@ dependencies = [
  "lcc-color",
  "lcc-develop",
  "lcc-engine",
+ "lcc-fidelity",
  "lcc-meta",
  "lcc-pipeline",
  "lcc-raster",

@@ -504,12 +504,7 @@ fn table_round(model: &mut Model, look: &mut LookModel, which: Which, photos: &[
     match which {
         Which::HueSat => {
             let total = shared.total().max(1e-9);
-            let blend = |own: &table::Splat| -> Vec<[f64; 3]> {
-                let c = own.solve(SMOOTH);
-                let k = own.total() / (own.total() + 0.3 * total);
-                cs.iter().zip(&c).map(|(s, o)| std::array::from_fn(|i| s[i] + (o[i] - s[i]) * k)).collect()
-            };
-            let (ca, cd) = (blend(&a), blend(&d));
+            let (ca, cd) = (a.blend_with(&cs, total, SMOOTH), d.blend_with(&cs, total, SMOOTH));
             let [ta, td] = model.hsm.clone().unwrap_or([table::identity(), table::identity()]);
             model.hsm = Some([table::compose(&ta, &ca, 1.0), table::compose(&td, &cd, 1.0)]);
         }
