@@ -69,9 +69,8 @@ pub fn super_resolve(img: &Rgb32f, progress: &(dyn Fn(f32) -> bool + Sync)) -> R
         }
         err.data.par_chunks_mut(w).zip(src.data.par_chunks(w)).zip(est.data.par_chunks(2 * ow)).for_each(|((out, row), block)| {
             let (top, bottom) = block.split_at(ow);
-            for (((o, s), a), b) in out.iter_mut().zip(row).zip(top.chunks_exact(2)).zip(bottom.chunks_exact(2)) {
-                let &[a0, a1] = a else { continue };
-                let &[b0, b1] = b else { continue };
+            let (top, bottom) = (top.as_chunks::<2>().0, bottom.as_chunks::<2>().0);
+            for (((o, s), &[a0, a1]), &[b0, b1]) in out.iter_mut().zip(row).zip(top).zip(bottom) {
                 *o = [0, 1, 2].map(|c| s[c] - (0.25 * a0[c] + 0.25 * a1[c] + 0.25 * b0[c] + 0.25 * b1[c]));
             }
         });
