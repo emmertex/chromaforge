@@ -722,6 +722,8 @@ mod tests_wb_selector;
 #[cfg(test)]
 mod tests_window_config;
 #[cfg(test)]
+mod tests_window_menu;
+#[cfg(test)]
 mod tests_witchcraft;
 #[cfg(test)]
 mod tests_wording;

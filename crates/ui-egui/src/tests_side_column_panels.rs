@@ -52,13 +52,14 @@ fn each_modules_blocks_are_panels_with_the_shared_header() {
 }
 
 /// `panel.show` hides and shows a panel of any module, `panel.order` moves one, a fold keeps its panel's header, and
-/// Window ▸ Sidebar Sections lists the module's own panels, left then right.
+/// Window ▸ Left Panels and Right Panels list the module's own panels.
 #[test]
 fn panel_commands_and_the_window_menu_reach_each_modules_panels() {
     for (command, id) in MODULES {
         let mut h = on_screen(command);
         let first = declared(id).into_iter().find(|p| !sometimes(*p)).expect("a panel");
-        let listed: Vec<String> = crate::tests_panels::sidebar_menu_items(&h).into_iter().map(|(id, _)| id).collect();
+        let listed: Vec<String> =
+            ["Left Panels", "Right Panels"].iter().flat_map(|sub| crate::tests_panels::window_panel_items(&h, sub)).map(|(id, _)| id).collect();
         for p in declared(id) {
             // (a panel that has nothing to show now, such as Print's Cells for a single image, is left out)
             let applies = module::panel_applies(&h.app, p);

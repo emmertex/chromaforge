@@ -175,7 +175,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // a shortcut, the control channel and MCP all reach them by id.
     ("view.histogram.mode", "Histogram Mode", None, "Window>Panels"),
     ("view.histogram.scale", "Histogram Scale", None, "Window>Panels"),
-    // {mode?}: Window ▸ Second Histogram lists the modes (`menu_choices`)
+    // {mode?}: Window ▸ Histogram lists the modes (`menu_choices`)
     ("view.histogram.second", "Second Histogram", None, "Window>Second Histogram"),
     // {on?}: the histogram in a window of its own over the photo (issue #2097)
     ("view.histogram.float", "Float Histogram", None, "Window>Panels"),
@@ -259,7 +259,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("panel.collapseRight", "Show/Hide Right Panel", None, "Window>Panels"),
     // {solo?}: true opens just that section (⌥-click on its header); otherwise opens or closes it
     // The Edit sections by name (more in `menus_fork`; Color, split into several, stays for older scripts). They have no
-    // key of their own: ⌘1–⌘9 go by position (`view.section1`…). Window ▸ Edit Panels lists them in Develop, in the
+    // key of their own: ⌘1–⌘9 go by position (`view.section1`…). Window ▸ Right Panels lists them in Develop, in the
     // panels' order (`menubar::expanded`)
     ("section.light", "Basic", None, ""),
     ("section.color", "Color", None, ""),
