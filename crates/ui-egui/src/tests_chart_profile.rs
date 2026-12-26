@@ -26,6 +26,8 @@ fn write(dir: &std::path::Path, name: &str, light: &str) -> String {
 
 #[test]
 fn the_dialog_reads_the_chart_photo_and_suggests_a_name() {
+    // (another test's photo on screen would pause the reading of these)
+    lcc_engine::sched::dont_wait_for_other_screens();
     let dir = lcc_testkit::TempDir::new("lcc-ui-chart");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -55,4 +57,20 @@ fn the_dialog_reads_the_chart_photo_and_suggests_a_name() {
         assert!(crate::menus::run_ui_command(&mut h.app, cmd, &p).unwrap().is_err(), "{cmd} {p}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_report_shows_what_the_build_warns_of() {
+    use crate::chart_profile::report_warnings;
+    let report = |left_out: [u64; 2], warnings: serde_json::Value| json!({"warnings": warnings, "calibrations": left_out.map(|n| json!({"patchesLeftOut": n}))});
+    assert!(report_warnings(&report([0, 0], json!([]))).is_empty());
+    let one = lcc_engine::chart_profiling::clipped_warning(1).unwrap();
+    assert_eq!(report_warnings(&report([1, 0], json!([one]))), vec![one.clone()], "said once");
+    let three = lcc_engine::chart_profiling::clipped_warning(3).unwrap();
+    assert_eq!(report_warnings(&report([1, 2], json!(["Another thing", three]))), vec![three.clone(), "Another thing".to_string()]);
+    crate::i18n::set_language(crate::i18n::Locale::De);
+    let german = report_warnings(&report([3, 0], json!([three])));
+    crate::i18n::set_language(crate::i18n::Locale::En);
+    assert_eq!(german.len(), 1);
+    assert!(german[0].starts_with("3 Farbfelder"), "{german:?}");
 }

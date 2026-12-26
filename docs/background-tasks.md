@@ -86,6 +86,15 @@ rows (previews', AI masks', skin queue's).
 | Model downloads / Lightroom import / face scan | `face_download.rs`, `lightroom_import.rs`, `cmd/face_recognize.rs` | `TaskHandle`; `set_cancellable(false)` on commit; `set_controls` |
 | Fills / AI Denoise / sidecars / scans / ML / dust | `render.rs`, `denoise.rs`, `sidecar_writer.rs`, `focus_scan.rs`, `source_colour_scan.rs`, `ml/src/queue.rs`, `cmd/sensor.rs` | `Cancel::Drop`; continuous batch+child; 0.5 s delay; `spare_pace` pumps |
 
+## The library under a task
+
+A task that holds a library, or a result made for it, takes `Session::library_generation()` when it starts and compares it
+before it commits or applies anything (or resets with the stores' `library_changed`). The engine opens the library again by
+itself after an internal error left the catalog in memory half changed (`crates/engine/src/torn.rs`), and a switch of
+catalogs cannot wait for a task as the user's switch does: the eager import, a folder scan and the Lightroom import are
+stopped by the window (`crates/ui-egui/src/torn_notice.rs`), and a result for an older generation is dropped. A new task of
+this kind does the same; `tests_torn_notice.rs` is the pattern.
+
 ## Testing
 
 Assert via `session.activity.list()` (`kind`, `label`, `total`, `cancellable`), `activity.cancel(id)`, and row removal on finish. Patterns: `crates/ui-egui/src/tests_activity.rs`, `tests_sync.rs`, `export_task.rs`, `tests_denoise.rs`. Wait for `activity:cancel:<id>` (0.5 s display delay) before clicking `✕`.

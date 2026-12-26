@@ -476,3 +476,96 @@ fn the_kept_tone_fitted_beside_the_development_changes_nothing() {
     assert_eq!((after.width, after.height), (before.width, before.height));
     assert!(after.data == before.data, "the same pixels");
 }
+
+const SONY: &str = "dcp:layers-test-sony-chart";
+
+/// A small Sony raw (no colour matrices in the file) with a camera JPEG of its scene, whose contrast is the camera's own.
+fn sony_raw_with_camera_jpeg() -> Vec<u8> {
+    use lcc_tiff::{IfdBuilder, ImageData, TiffWriter, Value, tags as t};
+    let (w, h) = (192usize, 128usize);
+    let scene = |i: usize| 0.01 + 0.5 * ((i % w) as f32 / w as f32) * (0.3 + 0.7 * (i / w) as f32 / h as f32);
+    let mosaic: Vec<u8> = (0..w * h).flat_map(|i| ((512.0 + scene(i) * (16383.0 - 512.0)).round() as u16).to_le_bytes()).collect();
+    let srgb = |v: f32| if v <= 0.003_130_8 { 12.92 * v } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    let pixels: Vec<u8> = (0..w * h).flat_map(|i| [(srgb(1.0 - (-3.0 * scene(i)).exp()).clamp(0.0, 1.0) * 255.0).round() as u8; 3]).collect();
+    let image = lcc_codecs::EncodeImage::new(w as u32, h as u32, 3, lcc_codecs::Samples::U8(&pixels));
+    let jpeg = lcc_codecs::encode_jpeg(&image, 95, lcc_codecs::ChromaSubsampling::S444, &Default::default()).unwrap();
+    // (the JPEG lies after the TIFF: its place is known once the TIFF has been written)
+    let tiff = |jpeg_at: u32| {
+        let mut raw = IfdBuilder::new();
+        raw.set(t::MAKE, Value::Ascii("SONY".into()));
+        raw.set(t::MODEL, Value::Ascii("ILCE-7M4".into()));
+        raw.set(t::IMAGE_WIDTH, Value::Long(vec![w as u32]));
+        raw.set(t::IMAGE_LENGTH, Value::Long(vec![h as u32]));
+        raw.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![1]));
+        raw.set(t::PHOTOMETRIC, Value::Short(vec![t::photometric::CFA]));
+        raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![16]));
+        raw.set(t::COMPRESSION, Value::Short(vec![1]));
+        raw.set(t::WHITE_LEVEL, Value::Long(vec![16383]));
+        raw.set(0x7310, Value::Short(vec![512; 4]));
+        raw.set(0x7313, Value::Short(vec![1024; 4]));
+        raw.set(0x0201, Value::Long(vec![jpeg_at]));
+        raw.set(0x0202, Value::Long(vec![jpeg.len() as u32]));
+        raw.set_image(ImageData::Strips { rows_per_strip: h as u32, strips: vec![mosaic.clone()] });
+        TiffWriter::default().write(&[raw]).unwrap()
+    };
+    let at = tiff(0).len() as u32;
+    let mut file = tiff(at);
+    assert_eq!(file.len() as u32, at);
+    file.extend(jpeg);
+    file
+}
+
+/// Calibrated camera colour is a choice for a photo without a camera profile: under a chart-made profile (no tone curve of
+/// its own) a tick left on changes nothing, whether the tone is fitted beside the development or before it.
+#[test]
+fn calibrated_camera_colour_changes_nothing_under_a_camera_profile() {
+    use lcc_develop::CameraColour::{Auto, Colorimetric};
+    use std::sync::atomic::Ordering;
+    let _lock = install();
+    let mut list: Vec<(String, lcc_raw::dcp::Dcp)> =
+        lcc_raw::dcp::library().into_iter().filter(|(k, _)| k != SONY).map(|(k, d)| (k, (*d).clone())).collect();
+    list.push((SONY.into(), lcc_raw::dcp::Dcp { model: "SONY ILCE-7M4".into(), ..profile("Sony Chart", false) }));
+    lcc_raw::dcp::install_library(list);
+    let bytes = sony_raw_with_camera_jpeg();
+    let load = |colour, camera: &str| {
+        crate::files::load_bytes_with(&bytes, 192, LoadOptions { colour, camera: camera.into(), ..Default::default() }).unwrap()
+    };
+    // without a profile the option is there and does something
+    let ((_, auto), (_, ticked)) = (load(Auto, "lc"), load(Colorimetric, "lc"));
+    assert!(auto.colorimetric, "offered for this camera");
+    assert_ne!(auto.camera_tone, ticked.camera_tone, "the option changes the contrast without a profile");
+    for off in [false, true] {
+        crate::files::TONE_BESIDE_OFF.store(off, Ordering::Relaxed);
+        let ((plain, info), (with_tick, ticked_info)) = (load(Auto, SONY), load(Colorimetric, SONY));
+        crate::files::TONE_BESIDE_OFF.store(false, Ordering::Relaxed);
+        assert!(info.camera_tone.is_some(), "the photo keeps its camera JPEG's contrast under the profile");
+        assert!(!info.colorimetric, "nothing to choose under a profile");
+        assert_eq!(info.camera_tone, ticked_info.camera_tone, "the same contrast (off: {off})");
+        assert!(plain.data == with_tick.data, "the same pixels (off: {off})");
+    }
+}
+
+/// A picture of a photo with both a camera profile and Calibrated camera colour, kept before the option stopped changing
+/// its contrast, is not found again; every other photo keeps its keys.
+#[test]
+fn only_a_photo_with_both_a_camera_profile_and_calibrated_colour_has_new_keys() {
+    let _lock = install();
+    let mut p = Photo::new(PhotoId(1), Source::File { path: "/p/a.arw".into() }, "a.arw", "ARW", 60, 40, "2026-01-01");
+    p.kind = MediaKind::Raw;
+    p.meta.camera = format!("{MAKE} {MODEL}");
+    let s = Session::new();
+    let terms = |camera: &str, colour| {
+        let mut d = lcc_develop::DevelopSettings::default();
+        d.profile.camera = camera.into();
+        d.profile.camera_colour = colour;
+        s.media.key_terms(&p, &d)
+    };
+    use lcc_develop::CameraColour::{Auto, Colorimetric};
+    let none = crate::media::KeyTerms::default();
+    for (camera, colour) in [("lc", Auto), ("lc", Colorimetric), (PLAIN, Auto), (WITH_LOOK, Auto)] {
+        assert_eq!(terms(camera, colour), none, "{camera} {colour:?} keeps its keys");
+        assert_eq!(terms(camera, colour).persisted(), 0);
+    }
+    assert_eq!(terms(PLAIN, Colorimetric).profile_tone, 1);
+    assert_ne!(terms(PLAIN, Colorimetric).persisted(), 0, "a kept picture of both is under another key");
+}

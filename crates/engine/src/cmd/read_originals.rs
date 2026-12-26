@@ -15,6 +15,11 @@
 //! automatic reading from then on ([`crate::skip_record`], issue #2236), until it is back (looked
 //! at when the library opens) or the photo changes.
 //!
+//! A photo with an XMP sidecar and no XMP stamp yet has the sidecar compared with the catalog's values, as an import
+//! that reads its originals at once does ([`crate::Session::stamp_compared`]): in step where they agree, a metadata
+//! conflict where the sidecar says something else. The sidecar is read where the original is read ([`read_sidecars`]),
+//! never on the thread that owns the library.
+//!
 //! The work is split like [`crate::cmd::recheck`]: [`unread`] lists photos (no file-system calls),
 //! [`probe_cancellable_with_progress`] reads files without the session, and [`apply`] applies the
 //! results as the app's own bookkeeping (journaled, not an undo step). Agents and the CLI use
@@ -85,6 +90,51 @@ pub fn count_unread(cat: &Catalog) -> usize {
 /// session), where nothing can be read.
 pub fn file_probe(s: &Session) -> Option<FileProbe> {
     s.media.file_probe.clone()
+}
+
+/// The photos of a batch whose sidecars are to be looked at, with how each one's sidecar is named: those with no XMP
+/// stamp yet (one that has a stamp keeps it). Worked out with the library, ahead of the read; no file-system calls.
+pub type SidecarPlan = std::collections::HashMap<PhotoId, crate::sidecar::SidecarNaming>;
+
+/// [`SidecarPlan`] of `batch`.
+pub fn sidecar_plan(s: &Session, batch: &[Unread]) -> SidecarPlan {
+    let ids: Vec<PhotoId> =
+        batch.iter().map(|u| u.id).filter(|id| s.catalog.photo(*id).is_some_and(|p| p.xmp.is_none() && p.copy_of.is_none() && !p.local)).collect();
+    let namings = s.sidecar_namings(&ids);
+    ids.into_iter().zip(namings).collect()
+}
+
+/// A photo's sidecar as it was when its original was read.
+#[derive(Clone, Debug)]
+pub struct SidecarSeen {
+    id: PhotoId,
+    /// The sidecar's size and time from before it was read: what the photo is recorded in step with.
+    stat: lcc_catalog::SidecarStat,
+    /// What it says; `None` when it could not be read.
+    data: Option<crate::sidecar::SidecarData>,
+}
+
+/// The sidecars of the photos of `plan` among `results` that were read. Once `cancel` is set no more are read, and an
+/// original whose sidecar was not looked at counts as not read: recorded as read it would not be listed again, and its
+/// sidecar would never be compared. Reads files: call it where the originals were read, off the thread that owns the
+/// library.
+pub fn read_sidecars(
+    results: &mut [(Unread, std::result::Result<ProbeInfo, String>)],
+    plan: &SidecarPlan,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Vec<SidecarSeen> {
+    let mut out = Vec::new();
+    for (item, result) in results {
+        let (Ok(info), Some(naming)) = (&*result, plan.get(&item.id)) else { continue };
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            *result = Err("not probed".to_string());
+            continue;
+        }
+        if let Some((stat, data)) = crate::sidecar::read_beside(&item.path, *naming, info) {
+            out.push(SidecarSeen { id: item.id, stat, data });
+        }
+    }
+    out
 }
 
 /// Read each listed file, reporting completed files and stopping before starting more after
@@ -327,13 +377,17 @@ pub struct ReadOriginals {
     /// photo (an ordinary import would have skipped it as a duplicate). Both records are kept, since
     /// the newly read one may carry the catalog's edits; the pair is reported so the user can choose.
     pub duplicates: Vec<(PhotoId, PhotoId)>,
+    /// Photos whose XMP sidecar says something other than the catalog (marked as a metadata conflict).
+    pub sidecars_disagree: usize,
 }
 
 /// Apply the probes: each photo gets the ops Reload would give it, all in one batch that is
 /// journaled but isn't an undo step. A photo that changed since it was listed (relinked, read by
-/// another run, removed) is skipped.
-pub fn apply(s: &mut Session, results: Vec<(Unread, std::result::Result<ProbeInfo, String>)>) -> Result<ReadOriginals> {
+/// another run, removed) is skipped. Then the sidecars read with them ([`read_sidecars`]) are compared with the
+/// photos as they are now, those of photos that have no XMP stamp yet.
+pub fn apply(s: &mut Session, results: Vec<(Unread, std::result::Result<ProbeInfo, String>)>, sidecars: Vec<SidecarSeen>) -> Result<ReadOriginals> {
     let (mut ops, mut hashed) = (Vec::new(), Vec::new());
+    let mut taken: HashSet<PhotoId> = HashSet::new();
     let mut out = ReadOriginals::default();
     let mut hashes: std::collections::HashMap<String, PhotoId> = s
         .catalog
@@ -349,6 +403,7 @@ pub fn apply(s: &mut Session, results: Vec<(Unread, std::result::Result<ProbeInf
         if !s.catalog.photo(item.id).is_some_and(|p| item.current(p)) {
             continue;
         }
+        taken.insert(item.id);
         if let Some(h) = info.content_hash.as_deref() {
             let key = crate::sync::base_hash(h).to_string();
             match hashes.get(&key) {
@@ -364,6 +419,13 @@ pub fn apply(s: &mut Session, results: Vec<(Unread, std::result::Result<ProbeInf
     if !ops.is_empty() {
         s.apply_system(Op::Batch { ops })?;
     }
+    // (after the ops above: the comparison is with the photo as it is now, its file facts read)
+    let compare = sidecars
+        .into_iter()
+        .filter(|c| taken.contains(&c.id) && s.catalog.photo(c.id).is_some_and(|p| p.xmp.is_none()))
+        .map(|c| (c.id, c.stat, c.data))
+        .collect();
+    out.sidecars_disagree = s.stamp_compared(compare);
     crate::cmd::convert::queue_link_check(s, &hashed);
     for id in &out.updated {
         s.media.forget(*id);
@@ -434,12 +496,17 @@ fn read_originals(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.readOriginals";
     // without file access every probe "succeeds" with nothing known
     let fp = file_probe(s).ok_or_else(|| bad(C, "this session has no file access"))?;
+    // what reading fills in is no edit of the person's: with automatic writing on it must not put the catalog's values
+    // over the sidecars the catalog was made from (as the import that added the photos leaves them alone)
+    if s.depth > 0 {
+        s.skip_auto_write = true;
+    }
     let limit = match p.get("limit") {
         None | Some(Value::Null) => DEFAULT_LIMIT,
         Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(C, "`limit` must be a whole number ≥ 0"))?,
     };
     let mut tried = HashSet::new();
-    let (mut updated, mut unreadable, mut checked, mut duplicates) = (Vec::new(), 0usize, 0usize, Vec::new());
+    let (mut updated, mut unreadable, mut checked, mut duplicates, mut disagree) = (Vec::new(), 0usize, 0usize, Vec::new(), 0usize);
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // the next batches' files are read while one is applied (and across their volumes)
     let mut reader = OriginalsReader::new(fp);
@@ -450,10 +517,13 @@ fn read_originals(s: &mut Session, p: &Value) -> Result<Value> {
         }
         checked = checked.saturating_add(batch.len());
         tried.extend(batch.iter().map(|u| u.id));
-        let results = reader.read(batch, &next, &cancel, &|_| {});
+        let plan = sidecar_plan(s, &batch);
+        let mut results = reader.read(batch, &next, &cancel, &|_| {});
+        let sidecars = read_sidecars(&mut results, &plan, &cancel);
         let gone = away(&results);
         remember_away(s, &gone);
-        let r = apply(s, results)?;
+        let r = apply(s, results, sidecars)?;
+        disagree = disagree.saturating_add(r.sidecars_disagree);
         updated.extend(r.updated);
         unreadable = unreadable.saturating_add(r.unreadable);
         duplicates.extend(r.duplicates);
@@ -462,6 +532,7 @@ fn read_originals(s: &mut Session, p: &Value) -> Result<Value> {
         "checked": checked,
         "updated": updated.iter().map(|i| i.0).collect::<Vec<_>>(),
         "unreadable": unreadable,
+        "sidecarsDisagree": disagree,
         "duplicates": duplicates.iter().map(|(a, b)| json!({"id": a.0, "sameAs": b.0})).collect::<Vec<_>>(),
         "remaining": count_unread(&s.catalog),
     }))
@@ -473,7 +544,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Read Originals Not Yet Read",
         [],
         None,
-        "{limit?: int}: read the originals of photos added without reading their file (a Lightroom catalog import adds its photos from the catalog first; the app then reads their originals in the background), at most `limit` of them (default 1024; call again while `remaining` > 0), and fill in what needs the file as Reload from Disk would: content hash, SHA-1, file size, dimensions, empty camera fields, embedded lens corrections, as-shot white balance; not an undo step, ratings, keywords, develop settings and history are kept; files that can't be read (an offline drive) are left for next time; a read file whose content matches another library photo is kept and reported in `duplicates` → {checked, updated: [ids], unreadable, duplicates: [{id, sameAs}], remaining}",
+        "{limit?: int}: read the originals of photos added without reading their file (a Lightroom catalog import adds its photos from the catalog first; the app then reads their originals in the background), at most `limit` of them (default 1024; call again while `remaining` > 0), and fill in what needs the file as Reload from Disk would: content hash, SHA-1, file size, dimensions, empty camera fields, embedded lens corrections, as-shot white balance; not an undo step and never writes an XMP sidecar, ratings, keywords, develop settings and history are kept; files that can't be read (an offline drive) are left for next time; a photo with an XMP sidecar and no XMP stamp yet has the sidecar compared with the catalog's values as an import that reads at once does: in step where they agree, a metadata conflict (counted in `sidecarsDisagree`) where it says something else; a read file whose content matches another library photo is kept and reported in `duplicates` → {checked, updated: [ids], unreadable, sidecarsDisagree, duplicates: [{id, sameAs}], remaining}",
         always,
         read_originals
     )]
@@ -658,7 +729,7 @@ mod tests {
                 Some(r) => r.read(listed, &next, &cancel, &|_| {}),
                 None => probe_cancellable_with_progress(probe, listed, &cancel, &|_| {}),
             };
-            out.push(apply(s, results).unwrap());
+            out.push(apply(s, results, Vec::new()).unwrap());
         }
         let hashes = s.catalog.photos().map(|p| p.content_hash.clone()).collect();
         (out, hashes)
@@ -865,12 +936,12 @@ mod tests {
         let listed = unread(&s.catalog, &HashSet::new(), 10);
         let cancelled = probe_cancellable_with_progress(&probe, listed.clone(), &std::sync::Arc::new(AtomicBool::new(true)), &|_| {});
         assert_eq!(calls.load(Ordering::Relaxed), 0, "a cancelled run reads no file");
-        assert!(apply(&mut s, cancelled).unwrap().updated.is_empty());
+        assert!(apply(&mut s, cancelled, Vec::new()).unwrap().updated.is_empty());
         let results = probe_cancellable_with_progress(&probe, listed, &std::sync::Arc::new(AtomicBool::new(false)), &|_| {});
         s.catalog
             .apply(Op::Relink { id: PhotoId(1), file_name: "a.NEF".into(), source: Source::File { path: "/y/a.NEF".into() }, format: None })
             .unwrap();
-        assert!(apply(&mut s, results).unwrap().updated.is_empty(), "the relinked photo is not given another file's facts");
+        assert!(apply(&mut s, results, Vec::new()).unwrap().updated.is_empty(), "the relinked photo is not given another file's facts");
         assert!(s.catalog.photo(PhotoId(1)).unwrap().content_hash.is_none());
     }
 

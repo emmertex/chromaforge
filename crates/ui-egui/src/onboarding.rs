@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use crate::popup_typeahead::PopupItems;
 use egui::{RichText, Ui};
 use serde_json::{Value, json};
@@ -371,36 +372,28 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let popup_open = egui::Popup::is_any_open(ctx);
     let t = crate::theme::Tokens::get(ctx);
     let window_id = egui::Id::new("getting-started");
-    let width = (ctx.content_rect().width() - 2.0 * crate::dialog_frame::SCREEN_MARGIN).clamp(240.0, 560.0);
     let mut nav: Option<&str> = None;
     let mut undo = false;
     let mut topic: Option<&'static str> = None;
     let shown = egui::Window::new(tr("Getting Started"))
-        .id(window_id)
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
-        .resizable(false)
         .frame(crate::dialog_frame::card_frame(ctx))
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .fixed_size([width, 0.0])
+        .held(crate::dialog_window::Kind::Form, window_id, 596.0)
         .show(ctx, |ui| {
-            ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, tr(title_of(w.step)), None);
             ui.label(
                 RichText::new(crate::i18n::tr_format!("Step {n} of {total}", n = w.step + 1, total = STEP_FINISH + 1)).color(t.text_dim).small(),
             );
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, window_id);
-            layout.body(ui, |ui| {
-                ui.set_width(width);
-                match w.step {
-                    STEP_AI => ai_page(ui, &t, &mut w),
-                    STEP_INTERFACE => undo = interface_page(app, ui),
-                    STEP_SETTINGS => settings_page(app, ui, &t),
-                    STEP_FINISH => finish_page(ui, &t, &w),
-                    s => topic = tour_page(ui, &t, s),
-                }
+            layout.body(ui, |ui| match w.step {
+                STEP_AI => ai_page(ui, &t, &mut w),
+                STEP_INTERFACE => undo = interface_page(app, ui),
+                STEP_SETTINGS => settings_page(app, ui, &t),
+                STEP_FINISH => finish_page(ui, &t, &w),
+                s => topic = tour_page(ui, &t, s),
             });
             layout.footer(ui, |ui| {
                 ui.separator();

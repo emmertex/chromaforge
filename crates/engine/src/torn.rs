@@ -1,0 +1,319 @@
+//! A catalog in memory that an internal error left half changed.
+//!
+//! An op applied to the catalog can fail half way (a batch whose rollback fails too) or panic. The records are then not
+//! what any saved state, or any state the user made, would give: [`lcc_catalog::Catalog::is_suspect`]. Nothing of such a
+//! catalog may reach the store, the log, the XMP sidecars next to the originals or the device-sync replica. What keeps it
+//! from the store is in the catalog crate (the journal's four writers refuse it). What this module does is the rest:
+//!
+//! - the outermost command that finds the catalog suspect skips everything that writes (the automatic version, the
+//!   sidecar auto-write, the save) and goes straight to the reopen ([`Session::run_command`]);
+//! - a command that starts while it is suspect is refused, closing and opening another library apart;
+//! - the library is opened again from what is on disk, once no command runs and no backup is being built, **not** through
+//!   `close_library`, which would first write sidecars and the replica from memory;
+//! - a second tear before the user has seen the first one leaves the library closed;
+//! - the window is told through one value in the session ([`TornEnd`]), which it takes once a frame.
+
+use serde_json::{Value, json};
+
+use crate::{EngineError, Result, Session};
+
+/// How an error that came from a torn catalog stands, for code that decides on it (`errorData.state`). Part of the wire
+/// contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TornState {
+    /// The library was opened again from what is on disk. Recent changes may be lost, and Undo is cleared.
+    Reopened,
+    /// The catalog is not saved, and the library is opened again as soon as the backup that is running has ended. No
+    /// command runs until then.
+    ReopenPending,
+    /// The library is closed: a second tear came before the first was seen, or it could not be opened again.
+    LeftClosed,
+    /// The session holds no folder to open the library from again. The catalog is not saved, and no command runs.
+    NotReopenable,
+}
+
+impl TornState {
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::Reopened => "reopened",
+            Self::ReopenPending => "reopenPending",
+            Self::LeftClosed => "leftClosed",
+            Self::NotReopenable => "notReopenable",
+        }
+    }
+}
+
+/// Why a library was left closed after a tear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeftClosedWhy {
+    /// The catalog tore again before the first reopen was seen (the dialog dismissed, or without a window the next command
+    /// from outside): opening it a second time could repeat for ever.
+    SecondTear,
+    /// What is on disk could not be opened.
+    ReopenFailed,
+}
+
+/// What an automatic reopen left, until the window has taken it ([`Session::take_torn_end`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TornEnd {
+    /// The library is open again from what is on disk.
+    Reopened,
+    /// The library is closed.
+    LeftClosed(LeftClosedWhy),
+}
+
+/// What the session keeps of tears.
+#[derive(Debug, Default)]
+pub(crate) struct Torn {
+    /// What the last reopen left, for the window (taken once).
+    end: Option<TornEnd>,
+    /// The library was reopened and the user has not yet seen it: a tear now leaves it closed. Cleared by the dialog's
+    /// dismissal, or, without a window, by the next command from outside; by opening any library.
+    unseen: bool,
+    /// A window will show the notice and say when it is dismissed ([`Session::set_torn_notice_by_window`]).
+    window: bool,
+    /// Why the library is closed, while it is closed because of a tear.
+    closed: Option<LeftClosedWhy>,
+}
+
+impl Torn {
+    /// A library was opened (any): what the last one's tears said no longer holds.
+    pub(crate) fn library_opened(&mut self) {
+        self.unseen = false;
+        self.closed = None;
+    }
+}
+
+/// The commands that run while the catalog is suspect: they change nothing of it.
+const RUN_WHILE_TORN: &[&str] = &["catalog.info", "activity.cancel"];
+
+impl Session {
+    /// Whether the catalog in memory may be half changed ([`lcc_catalog::Catalog::is_suspect`]): until the library has been
+    /// opened again, no command runs.
+    pub fn is_torn(&self) -> bool {
+        self.catalog.is_suspect()
+    }
+
+    /// What the last reopen after a tear left, once: the window calls it each frame, tells the interface that the library
+    /// under it was replaced (the pictures of records that are gone), and shows the dialog, or for a closed library the
+    /// problem window.
+    pub fn take_torn_end(&mut self) -> Option<TornEnd> {
+        self.torn.end.take()
+    }
+
+    /// Why the library is closed, while it is closed because of a tear.
+    pub fn torn_closed(&self) -> Option<LeftClosedWhy> {
+        self.torn.closed
+    }
+
+    /// A window shows the notice of a reopen and calls [`Session::dismiss_torn_notice`] when it is dismissed. Without one
+    /// (the command line, MCP, a headless host) the next command from outside counts as the user having seen it:
+    /// commands cannot be told apart otherwise, since the app runs some by itself on timers through the same entry point.
+    pub fn set_torn_notice_by_window(&mut self, on: bool) {
+        self.torn.window = on;
+    }
+
+    /// The user dismissed the notice of a reopen: a tear from now on reopens the library again.
+    pub fn dismiss_torn_notice(&mut self) {
+        self.torn.unseen = false;
+    }
+
+    /// The notice of a reopen has not been dismissed.
+    pub fn torn_notice_unseen(&self) -> bool {
+        self.torn.unseen
+    }
+
+    /// A command from outside begins: without a window it is the user's next action.
+    pub(crate) fn command_from_outside(&mut self) {
+        if self.depth == 0 && !self.torn.window {
+            self.torn.unseen = false;
+        }
+    }
+
+    /// The refusal of a command that starts while the catalog is suspect (the reopen is waiting for a backup, or the
+    /// session has no folder to open the library from again). Closing, quitting and opening another library are not
+    /// commands of the engine: they go through [`Session::close_library`] and [`Session::open_library`].
+    pub(crate) fn refuse_while_torn(&self, id: &str) -> Result<()> {
+        if !self.catalog.is_suspect() || RUN_WHILE_TORN.contains(&id) {
+            return Ok(());
+        }
+        Err(self.torn_error(self.pending_state(), &format!("`{id}` was not run")))
+    }
+
+    fn pending_state(&self) -> TornState {
+        if self.reopenable() { TornState::ReopenPending } else { TornState::NotReopenable }
+    }
+
+    /// There is a folder to open the library from again.
+    fn reopenable(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.library.as_ref().is_some_and(|l| l.on_disk);
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    /// The error of a command that met a torn catalog, saying `state` and, in words, what became of `what`.
+    pub(crate) fn torn_error(&self, state: TornState, what: &str) -> EngineError {
+        let said = match state {
+            TornState::Reopened => {
+                "the catalog in memory was left half changed by an internal error, so it was not saved. The library was opened again from what is on disk: recent changes may be lost, and Undo was cleared"
+            }
+            TornState::ReopenPending => {
+                "the catalog in memory was left half changed by an internal error, so it is not saved. The library is opened again from what is on disk as soon as the backup that is running has ended; no command runs until then"
+            }
+            TornState::LeftClosed => {
+                "the catalog in memory was left half changed by an internal error, so it was not saved, and the library was closed. Open it again to go on"
+            }
+            TornState::NotReopenable => {
+                "the catalog in memory was left half changed by an internal error, so it is not saved, and this catalog is not kept in a folder, so it can't be opened again. Nothing more can be saved: close it and open the library again"
+            }
+        };
+        EngineError::LibraryTorn { state, msg: format!("{said} ({what})") }
+    }
+
+    /// The outermost command `id` ended and left the catalog suspect: nothing it did is saved, written beside the originals
+    /// or sent to a device, and the library is opened again if it can be now. `result` is how the command itself ended; it
+    /// is not returned, since a command whose records were then dropped did not succeed, but it is said.
+    pub(crate) fn command_tore_the_catalog(&mut self, id: &str, result: &Result<Value>) -> EngineError {
+        let how = match result {
+            Ok(_) => "it reported success".to_string(),
+            Err(e) => e.to_string(),
+        };
+        log::error!("library: command `{id}` left the catalog half changed ({how}); it is not saved");
+        let state = self.reopen_torn_library().map_or_else(|| self.pending_state(), Self::state_of);
+        self.torn_error(state, &format!("`{id}`: {how}"))
+    }
+
+    fn state_of(end: TornEnd) -> TornState {
+        match end {
+            TornEnd::Reopened => TornState::Reopened,
+            TornEnd::LeftClosed(_) => TornState::LeftClosed,
+        }
+    }
+
+    /// Open the library again from what is on disk if the catalog is suspect and that can be done now: no command is
+    /// running, no backup is being built (it reads the store, which is sound; the reopen waits for it and no change can be
+    /// saved meanwhile) and the library is in a folder. `None`: nothing was done.
+    ///
+    /// Built from the restore's parts (the stores forget what they hold, the lock is handed over, the library opens as it is
+    /// in its folder), and not from `close_library`: that writes the queued sidecars and the device-sync replica from
+    /// memory, and a checkpoint of the records. Queued sidecar writes are dropped, and so is the replica in memory (the one on disk is read again). (The ML
+    /// store is still saved: it comes from pixels, keyed by photo id, and is harmless.)
+    ///
+    /// The window learns of it through [`Session::take_torn_end`]. A second tear before the first has been seen leaves
+    /// the library closed instead.
+    pub fn reopen_torn_library(&mut self) -> Option<TornEnd> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.catalog.is_suspect() || self.depth != 0 || self.backup.is_some() || self.restore.is_some() {
+                return None;
+            }
+            let dir = self.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone())?;
+            let second = self.torn.unseen;
+            let lock = self.let_the_library_go(dir);
+            let end = if second {
+                // (the lock is let go with the library)
+                drop(lock);
+                self.leave_library_closed();
+                TornEnd::LeftClosed(LeftClosedWhy::SecondTear)
+            } else {
+                match self.reopen_after_restore(lock) {
+                    Ok(_) => TornEnd::Reopened,
+                    Err(e) => {
+                        log::error!("library: it could not be opened again after an internal error: {e}");
+                        TornEnd::LeftClosed(LeftClosedWhy::ReopenFailed)
+                    }
+                }
+            };
+            match end {
+                TornEnd::Reopened => {
+                    self.torn.library_opened();
+                    self.torn.unseen = true;
+                }
+                TornEnd::LeftClosed(why) => {
+                    // (the session is closed for this folder, as after a restore that did not leave it open)
+                    self.restore_left_closed = true;
+                    self.torn.closed = Some(why);
+                }
+            }
+            self.torn.end = Some(end);
+            Some(end)
+        }
+        #[cfg(target_arch = "wasm32")]
+        None
+    }
+
+    /// Everything of the suspect catalog that must not be written is let go: queued sidecar writes, the queued log ops,
+    /// the interaction, and the library's journal and stores. The library's lock is handed back for the reopen.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn let_the_library_go(&mut self, dir: std::path::PathBuf) -> Option<lcc_catalog::lock::LibraryLock> {
+        self.drop_sidecar_writes();
+        crate::device_sync::drop_replica(self);
+        // (the presets are not the catalog's and are sound: a save on its way lands before the file is read again)
+        let _ = self.flush_presets();
+        self.pending_log.clear();
+        self.interaction = None;
+        self.forget_library_files();
+        let lock = self.take_library_lock();
+        // (the journal's drop waits for a snapshot in flight, which holds a whole earlier state)
+        self.library = None;
+        self.restoring = Some(dir);
+        self.restore_left_closed = false;
+        self.restore_of_closed = false;
+        lock
+    }
+
+    /// Forget the automatic sidecar writes that have not started, wait (briefly) for the one being made, and drop what the
+    /// finished ones report: they are of what the library held before, and the catalog they would be recorded in is gone.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn drop_sidecar_writes(&mut self) {
+        if let Some(w) = &self.sidecar_writer {
+            w.discard_queued();
+            if !w.wait_idle(self.sidecar_flush_limit) {
+                log::warn!("a sidecar write was still running when the library was let go; it finishes in the background");
+            }
+            w.discard_done();
+        }
+        self.unsaved_sidecars.clear();
+    }
+
+    /// `close_library` of a suspect catalog: it writes nothing (no sidecars, no replica, no checkpoint) and lets the
+    /// library go. What was appended to the log before the tear is whole and is made durable.
+    pub(crate) fn close_torn_library(&mut self) -> Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.drop_sidecar_writes();
+            crate::device_sync::drop_replica(self);
+            self.ml.save_store_now();
+            self.skips.save();
+        }
+        // the presets are not the catalog's and are sound: a save on its way lands, and the saver, which outlives this
+        // library, must not trust in the next one what it knew of this one's file
+        let _ = self.flush_presets();
+        if let Some(saver) = self.presets_saver.as_ref() {
+            saver.forget_hashes();
+        }
+        self.pending_log.clear();
+        self.interaction = None;
+        if let Some(lib) = self.library.as_mut()
+            && let Err(e) = lib.flush_log()
+        {
+            log::error!("library: closing: the catalog log could not be flushed: {e}");
+        }
+        self.renew_library_identity();
+        log::warn!("library: closed without saving: the catalog in memory was left half changed by an internal error");
+        Ok(())
+    }
+
+    /// `ui.inspect`: where tears stand.
+    pub fn torn_json(&self) -> Value {
+        json!({
+            "suspect": self.catalog.is_suspect(),
+            "noticeUnseen": self.torn.unseen,
+            "closed": self.torn.closed.map(|w| match w {
+                LeftClosedWhy::SecondTear => "secondTear",
+                LeftClosedWhy::ReopenFailed => "reopenFailed",
+            }),
+        })
+    }
+}

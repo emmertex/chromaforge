@@ -667,7 +667,7 @@ fn denoise_with(img: &mut Rgb32f, params: &NrcParams, step: usize, detail: f32, 
     if img.is_empty() || strength <= 0.0 {
         return;
     }
-    let start = crate::profiling().then(std::time::Instant::now);
+    let start = crate::profiling().then(web_time::Instant::now);
     // A maximum 2x grid keeps colour boundaries visible even at high strength. The old grid
     // grew to 16x with the radius, making the colour loss inseparable from slider strength.
     let step = if img.width.is_multiple_of(step) && img.height.is_multiple_of(step) { step } else { 1 };
@@ -701,10 +701,10 @@ fn denoise_with(img: &mut Rgb32f, params: &NrcParams, step: usize, detail: f32, 
             }
         });
     }
-    let lap = |what: &str, t: &mut Option<std::time::Instant>| {
+    let lap = |what: &str, t: &mut Option<web_time::Instant>| {
         if let Some(t0) = t {
             eprintln!("      joint {what}: {:.0} ms", t0.elapsed().as_secs_f64() * 1e3);
-            *t = Some(std::time::Instant::now());
+            *t = Some(web_time::Instant::now());
         }
     };
     let mut tt = start;

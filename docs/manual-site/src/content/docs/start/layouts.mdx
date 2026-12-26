@@ -36,7 +36,7 @@ import { Aside } from '@astrojs/starlight/components';
 | Map, Book, Print, Web, Slideshow modules | **Window ▸ Modules ▸ …** |
 | Export | **☰ ▸ Shortcuts ▸ Export…**, **File ▸ Export with Preset** |
 | Settings, Layout, Grading Mode | **☰ ▸ Shortcuts ▸ Settings…**, **Edit ▸ Settings…**, **Window ▸ Grading Mode** |
-| Copy / Paste / Sync settings, Create / Manage Presets, camera profile from chart | **Photo ▸ Develop Settings** |
+| Copy / Paste / Sync settings, Create / Manage Presets, camera profile from chart | **Photo ▸ Develop Settings** (Compact: also the + on the Camera Profile row in Basic) |
 | Before / After split views, zoom | **View ▸ Before/After**, **View ▸ Zoom** |
 | Mask and crop overlays | **View ▸ Tool Overlay** |
 | Profile Browser, Red Eye, Guided Upright, WB picker, brush size | **Window ▸ Edit Panels**, **Window ▸ Tools** |
@@ -50,3 +50,9 @@ import { Aside } from '@astrojs/starlight/components';
 ## Export and Rename in Compact
 
 In the Compact layout, Export opens as a popup over Library and Develop: tick one or more presets, check where the files go and their names, then export. Rename opens a box that keeps your last name pattern. Classic and Modern keep the Export module.
+
+## Dialogs
+
+- A dialog opens in the middle of the app window. Drag it by its top, or by any empty part of it, to move it. One with fields, a list, a grid or a preview opens where you left it until you quit the app; a question always opens in the middle. If the app window is too small for the place you left a dialog at, the dialog is shown at the edge. On a phone, or in a very narrow window, dialogs are sheets at the bottom of the screen and don't move.
+- A window with fields to fill in, or with a list, a grid or a preview, can be resized: drag an edge or a corner. The extra room goes to its contents and the buttons stay at the bottom. A question can't be resized.
+- A dialog you resized opens at that size until you quit the app. Settings, the Presets Manager and the Profile Manager keep their size after that as well. In a smaller app window a dialog is shown smaller, and has its size back in a larger one.

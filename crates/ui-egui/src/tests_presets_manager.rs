@@ -211,7 +211,12 @@ fn the_manager_fits_the_screen_and_keeps_its_size() {
         let after = window(&h);
         assert!((after.width() - first.width()).abs() < 1.0, "stray drags don't widen it: {first:?} → {after:?}");
         assert!(after.right() <= screen[0] && after.left() >= 0.0, "{after:?}");
-        assert!(h.app.ui.presets_manager_size.is_some(), "its size is remembered");
+        assert_eq!(h.app.ui.presets_manager_size, None, "nobody gave it a size yet");
+        drag(&mut h, after.right_bottom() - egui::vec2(1.0, 1.0), after.right_bottom() - egui::vec2(61.0, 41.0));
+        let size = window(&h).size();
+        assert!(size.x < after.width() - 20.0 && size.y < after.height() - 10.0, "{after:?} to {size:?}");
+        let kept = h.app.ui.presets_manager_size.expect("its size is remembered");
+        assert!((egui::Vec2::from(kept) - size).length() < 1.5, "{kept:?} for {size:?}");
     }
 }
 
@@ -473,4 +478,29 @@ fn the_presets_menu_opens_the_manager() {
     click(&mut h, "icon:presetMore");
     click(&mut h, "presetMenu:manage");
     assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::PresetsManager { .. })), "{:?}", h.app.ui.dialog.is_some());
+}
+
+/// In the Compact layout the keys once needed more than the left list's widest, which crashed the app.
+#[test]
+fn the_manager_opens_at_every_text_size_in_every_language() {
+    for size in [[1400.0, 900.0], [900.0, 560.0]] {
+        let mut h = manager(size, vec![preset(0, "Warm", "Mine")]);
+        h.app.ui.settings.compact_layout = true;
+        for font in crate::theme::UiFontSize::ALL {
+            h.app.ui.settings.ui_font_size = font;
+            for language in crate::i18n::Locale::ALL {
+                h.app.ui.language = *language;
+                h.step();
+                h.step();
+                assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::PresetsManager { .. })), "{size:?} {font:?} {language:?}");
+                let (group, restore) = (rect(&h, "button:presetsManagerNewGroup"), rect(&h, "button:presetsManagerRestore"));
+                assert!(group.right() <= restore.left(), "{size:?} {font:?} {language:?}: {group:?} {restore:?}");
+                // (up to half the window: the longest names need more than that on the smallest one)
+                if size[0] > 1000.0 {
+                    let import = rect(&h, "button:presetsManagerImport");
+                    assert!(restore.right() <= import.left(), "{size:?} {font:?} {language:?}: {restore:?} {import:?}");
+                }
+            }
+        }
+    }
 }

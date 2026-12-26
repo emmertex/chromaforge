@@ -100,6 +100,71 @@ pub fn draw_portrait(was: Option<bool>, dx: f64, dy: f64) -> bool {
     if steep.is_finite() { steep > turn_at } else { was.unwrap_or(false) }
 }
 
+/// How far past its short side, as a fraction of that side, a locked crop's corner must be pulled before the box turns.
+pub const CORNER_TURN_MARGIN: f64 = 0.10;
+
+/// What is enough instead of [`CORNER_TURN_MARGIN`], in screen points past the box's edge, when the allowed area ends
+/// closer than that margin on that side.
+pub const CORNER_TURN_EDGE_POINTS: f64 = 20.0;
+
+/// Within this many screen points of the fixed corner a pulled corner turns nothing: the angle jitters there.
+pub const CORNER_TURN_DEAD_POINTS: f64 = 20.0;
+
+/// Whether `start` has less than [`CORNER_TURN_MARGIN`] of its short side left to the edge of the allowed area, on the
+/// side where the corner `handle` would pull the box past that short side: below or above a landscape box, right or
+/// left of a portrait one. `false` for a side or the move handle, and for non-finite numbers.
+pub fn corner_turn_at_edge(start: CropGeometry, handle: CropHandle, w: f64, h: f64, extend: bool) -> bool {
+    use CropHandle::{BottomLeft, BottomRight, TopLeft, TopRight};
+    let r = start.rect;
+    if !matches!(handle, TopLeft | TopRight | BottomRight | BottomLeft)
+        || ![w, h, start.angle, r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite())
+        || w <= 0.0
+        || h <= 0.0
+    {
+        return false;
+    }
+    let mut out = r;
+    if r.height() * h > r.width() * w {
+        let m = r.width() * CORNER_TURN_MARGIN;
+        if matches!(handle, TopRight | BottomRight) { out.x1 += m } else { out.x0 -= m }
+    } else {
+        let m = r.height() * CORNER_TURN_MARGIN;
+        if matches!(handle, BottomRight | BottomLeft) { out.y1 += m } else { out.y0 -= m }
+    }
+    if extend {
+        let (room, o) = (start.extended_bounds(w, h), out.scale(w, h));
+        o.x0 < room.x0 || o.y0 < room.y0 || o.x1 > room.x1 || o.y1 > room.y1
+    } else {
+        !CropGeometry { rect: out, angle: start.angle }.is_within_image(w, h)
+    }
+}
+
+/// Whether a locked crop whose corner is being pulled stands upright.
+///
+/// `corner` is where the pulled corner has been taken, seen from the fixed (opposite) corner and positive towards the
+/// box's side; `size` is the box as the drag started; both in screen points. `start` is whether the box stood upright
+/// then, `was` the answer for the drag so far, `at_edge` is [`corner_turn_at_edge`].
+///
+/// The box turns once the corner is [`DRAW_TURN_DELAY_DEG`] past the 45° diagonal *and* past the box's short side by
+/// [`CORNER_TURN_MARGIN`] (at the edge: by [`CORNER_TURN_EDGE_POINTS`]). It turns back as far past the diagonal the
+/// other way, or once the corner is inside the starting box again. Near the fixed corner, or past it, nothing changes.
+pub fn corner_portrait(start: bool, was: bool, corner: (f64, f64), size: (f64, f64), at_edge: bool) -> bool {
+    let ((x, y), (w, h)) = (corner, size);
+    if ![x, y, w, h].iter().all(|v| v.is_finite()) || x <= 0.0 || y <= 0.0 || x.hypot(y) < CORNER_TURN_DEAD_POINTS {
+        return was;
+    }
+    let steep = draw_portrait(Some(was), x, y);
+    if was == start {
+        let (out, side) = if start { (x, w) } else { (y, h) };
+        let need = side + if at_edge { CORNER_TURN_EDGE_POINTS } else { side * CORNER_TURN_MARGIN };
+        if out > need { steep } else { was }
+    } else if (x <= w && y <= h) || steep == start {
+        start
+    } else {
+        was
+    }
+}
+
 /// Draw a new crop from `from` (where the drag started) to `to` (normalized, straightened frame) on a `w × h` image.
 /// `start` is the crop there was: its angle is kept, and it is returned when there is nothing to draw yet. `aspect` is
 /// the locked width/height pixel ratio of the new crop, if any; `extend` lets it reach past the photo as in
@@ -1164,6 +1229,51 @@ mod tests {
         // the same in every quadrant
         assert!(at(None, 180.0 - 60.0) && at(None, 240.0) && !at(None, 170.0) && !at(None, -20.0));
         assert!(draw_portrait(Some(true), f64::NAN, 1.0));
+    }
+
+    #[test]
+    fn a_pulled_corner_turns_past_the_angle_and_the_short_side() {
+        let size = (300.0, 200.0);
+        let turn = |was, x: f64, y: f64| corner_portrait(false, was, (x, y), size, false);
+        assert!(!turn(false, 100.0, 219.0) && turn(false, 100.0, 221.0), "10 % past the short side");
+        assert!(!turn(false, 180.0, 250.0) && turn(false, 160.0, 250.0), "55° from the longer side");
+        assert!(turn(true, 200.0, 250.0), "between the two lines it stays turned");
+        assert!(!turn(true, 400.0, 250.0), "back below 35°");
+        assert!(!turn(true, 250.0, 190.0), "back inside the starting box");
+        // a portrait box is the same with the axes swapped
+        let tall = |was, x: f64, y: f64| corner_portrait(true, was, (x, y), (200.0, 300.0), false);
+        assert!(tall(true, 219.0, 100.0) && !tall(true, 221.0, 100.0) && !tall(false, 250.0, 200.0) && tall(false, 190.0, 250.0));
+        // at the edge of the allowed area 20 points are enough
+        assert!(!corner_portrait(false, false, (100.0, 219.0), size, true) && corner_portrait(false, false, (100.0, 221.0), size, true));
+        let big = (900.0, 600.0);
+        assert!(!corner_portrait(false, false, (100.0, 625.0), big, false) && corner_portrait(false, false, (100.0, 625.0), big, true));
+    }
+
+    #[test]
+    fn near_or_past_the_fixed_corner_and_bad_numbers_turn_nothing() {
+        for was in [false, true] {
+            for corner in [(2.0, 19.0), (19.0, 2.0), (0.0, 900.0), (-5.0, 900.0), (900.0, -5.0), (f64::NAN, 1.0), (1.0, f64::INFINITY)] {
+                assert_eq!(corner_portrait(false, was, corner, (300.0, 200.0), true), was, "{corner:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_edge_is_close_when_less_than_a_tenth_of_the_short_side_is_left() {
+        let at = |r: CropGeometry, h: CropHandle, extend| corner_turn_at_edge(r, h, W, H, extend);
+        let full = geo(0.0, 0.0, 1.0, 1.0);
+        for hd in [TopLeft, TopRight, BottomRight, BottomLeft] {
+            assert!(at(full, hd, false), "{hd:?}");
+            assert!(!at(geo(0.3, 0.3, 0.7, 0.7), hd, false), "{hd:?}");
+        }
+        assert!(!at(full, Top, false) && !at(full, Move, false), "corners only");
+        // only the side the box would grow past its short side on counts
+        let low = geo(0.1, 0.5, 0.7, 0.98);
+        assert!(at(low, BottomRight, false) && !at(low, TopRight, false));
+        assert!(!at(low, BottomRight, true), "extending, there is room past the photo");
+        let mut bad = full;
+        bad.angle = f64::NAN;
+        assert!(!at(bad, TopLeft, false) && !corner_turn_at_edge(full, TopLeft, 0.0, H, false));
     }
 
     /// A move takes the frame by `pointer - grab` (right/down positive); swapping the two moves it the opposite way by

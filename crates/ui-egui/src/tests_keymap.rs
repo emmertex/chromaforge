@@ -184,6 +184,17 @@ fn classic_keys_parse_and_do_not_conflict() {
     }
 }
 
+/// The Classic default found by hash is the one a scan of the table finds: the first entry for the id, else the command's own.
+#[test]
+fn a_classic_default_is_the_tables_first_entry() {
+    use crate::shortcuts::{CLASSIC, KeymapSet, bindable, default_in};
+    for b in bindable() {
+        let scanned = CLASSIC.iter().find(|(id, _)| *id == b.id).map_or(b.default, |(_, sc)| *sc);
+        assert_eq!(default_in(KeymapSet::Classic, b), scanned, "{}", b.id);
+        assert_eq!(default_in(KeymapSet::Alternative, b), b.default, "{}", b.id);
+    }
+}
+
 /// In either set no two commands share a key on any platform: `Cmd` and `Ctrl` are the same key on Windows and Linux, so
 /// `Cmd+Shift+H` (Histogram) and `Ctrl+Shift+H` (HDR with Last Settings) collided there until the Alternative Histogram key moved.
 #[test]

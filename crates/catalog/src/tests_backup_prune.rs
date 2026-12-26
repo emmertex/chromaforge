@@ -161,7 +161,7 @@ fn a_backup_that_cannot_be_flushed_never_prunes_the_older_ones() {
     let id = c.photos().map(|p| p.id).next().unwrap();
     let rate = Op::SetRating { id, rating: 3 };
     c.apply(rate.clone()).unwrap();
-    j.append(&[rate]).unwrap();
+    j.append(&c, &[rate]).unwrap();
     FAULT.with(|f| f.set(Some(Fault::FlushFails)));
     let failed = j.backup(&c, &root, 1);
     FAULT.with(|f| f.set(None));

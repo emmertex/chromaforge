@@ -293,7 +293,7 @@ async fn flush(files: Files, backend: Backend, dir: String, flushing: Rc<Cell<bo
             };
             if let Err(e) = r {
                 log::error!("saving {} failed: {e}", op.name());
-                files.failed(&ops[i..]);
+                files.failed(ops.get(i..).unwrap_or_default());
                 files.set_error(Some(e));
                 failed_at.set(perf_now());
                 break 'outer;

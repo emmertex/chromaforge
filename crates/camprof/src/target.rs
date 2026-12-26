@@ -61,6 +61,8 @@ pub struct Patch {
     pub matrix_weight: f64,
     pub cam: Vec3,
     pub xyz: Vec3,
+    /// Too bright for the sensor as read, before any light correction. Counts only with [`PatchSet::white_level_fractions`].
+    pub clipped: bool,
     /// Scratch space for LUT build.
     pub tmp: Vec3,
 }
@@ -89,6 +91,9 @@ pub struct PatchSet {
     pub illuminant_white_point: Vec3,
     pub class_names: Vec<String>,
     pub patches: Vec<Patch>,
+    /// `cam` holds fractions of the camera's white level read from a photo, whose reader set [`Patch::clipped`]. A blown
+    /// patch can read above 1 (the raw maximum can be above the stated white level). False: unscaled values, such as a `.ti3`'s.
+    pub white_level_fractions: bool,
 }
 
 impl PatchSet {

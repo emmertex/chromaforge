@@ -156,7 +156,7 @@ fn v9_lrc_base_tone_per_channel() {
     .under_default_curve();
     let info = SourceInfo { raw: true, relative_wb: true, camera_tone: Some(curve), ..Default::default() };
     let mut s = DevelopSettings::default();
-    assert_eq!(s.process.process(), Process::V17);
+    assert!(s.process.process() >= Process::V17);
     check("V9 base tone per channel", &src, &info, &s, &RenderRequest::fit(320, 240));
     for (ev, contrast) in [(-1.0, 0.0), (-3.0, 25.0), (1.5, -20.0)] {
         s.light.exposure = ev;
@@ -701,6 +701,87 @@ fn banded_full_size_render_matches() {
         ..Default::default()
     }];
     check("banded 3000×2000", &src, &SourceInfo { raw: true, ..Default::default() }, &s, &RenderRequest::fit(w, h));
+}
+
+/// The current film grain at sizes where single grains are drawn: the explicit particle field, alone and
+/// cross-faded with the Gaussian noise. The V7 case of [`cases`] renders too small to reach either.
+#[test]
+fn particle_grain_field_matches() {
+    if !gpu() {
+        return;
+    }
+    use lcc_pipeline::grain::GrainParams;
+    let info = SourceInfo { raw: true, ..Default::default() };
+    // (name, Size, Roughness, Response, Color, width, height, cross-faded with the noise)
+    for (name, size, rough, response, color, w, h, blended) in [
+        ("grain field", 100.0, 60.0, 0.0, 30.0, 1600, 1066, false),
+        ("grain field, halo, response", 100.0, 10.0, 60.0, 0.0, 1600, 1066, false),
+        ("grain field and noise", 100.0, 60.0, -60.0, 100.0, 900, 600, true),
+        ("grain fine, halo, blended", 25.0, 20.0, 0.0, 30.0, 3000, 2000, true),
+    ] {
+        let src = scene(3, w, h);
+        let mut s = DevelopSettings::default();
+        s.grain.amount = 60.0;
+        s.grain.size = size;
+        s.grain.roughness = rough;
+        s.grain.response = response;
+        s.grain.color = color;
+        // (an uncropped full-size render: its long edge is the grain's pixels per long edge)
+        let gp = GrainParams::new(&s.grain, w as f64).expect("grain is on");
+        assert!(gp.w_field > 0.0, "{name}: single grains are drawn");
+        assert_eq!(gp.w_noise > 0.0, blended, "{name}: field {} noise {}", gp.w_field, gp.w_noise);
+        let req = RenderRequest::fit(w, h);
+        check(name, &src, &info, &s, &req);
+        let mut plain = s.clone();
+        plain.grain.amount = 0.0;
+        assert!(diff(&render(&src, &info, &plain, &req).image, &render(&src, &info, &s, &req).image).0 > 1.0, "{name}: the grain is visible");
+    }
+    // a zoomed window of the same: the grains sit at the whole photo's positions on both renderers
+    let mut s = DevelopSettings::default();
+    s.grain.amount = 60.0;
+    s.grain.size = 100.0;
+    let src = scene(1, 1600, 1066);
+    let window = lcc_pipeline::PixelWindow { x: 900, y: 500, w: 480, h: 360 };
+    let req = RenderRequest { window: Some(window), ..RenderRequest::fit(1600, 1066) };
+    check("grain field, window", &src, &info, &s, &req);
+}
+
+/// An actual Lens Blur render (the global blur with Boost, and a mask's) is the same from both renderers, whole
+/// and as a zoomed window: the GPU renderer runs the CPU's blur on the scene-linear image it reads back.
+#[test]
+fn lens_blur_renders_match() {
+    if !gpu() {
+        return;
+    }
+    let (w, h) = (640, 427);
+    let src = scene(3, w, h);
+    let info = SourceInfo { raw: true, ..Default::default() };
+    let global = DevelopSettings {
+        lens_blur: lcc_develop::LensBlur { enabled: true, amount: 80.0, boost: 60.0, focal_distance: 0.0, focal_range: 10.0, ..Default::default() },
+        ..Default::default()
+    };
+    let masked = DevelopSettings {
+        masks: vec![Mask {
+            components: vec![MaskComponent {
+                anchor: None,
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Linear { start: Point::new(0.5, 0.0), end: Point::new(0.5, 0.9) },
+            }],
+            adjust: lcc_develop::LocalAdjustments { lens_blur: 80.0, lens_blur_boost: 60.0, ..Default::default() },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let window = lcc_pipeline::PixelWindow { x: 160, y: 120, w: 320, h: 200 };
+    for (name, s) in [("lens blur", global), ("lens blur in a mask", masked)] {
+        let full = RenderRequest::fit(w, h);
+        let plain = render(&src, &info, &DevelopSettings::default(), &full).image;
+        assert!(diff(&plain, &render(&src, &info, &s, &full).image).0 > 0.5, "{name}: the blur is visible");
+        check(name, &src, &info, &s, &full);
+        check(&format!("window: {name}"), &src, &info, &s, &RenderRequest { window: Some(window), ..full });
+    }
 }
 
 fn cases() -> Vec<(&'static str, Edit)> {

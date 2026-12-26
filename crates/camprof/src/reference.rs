@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use crate::color;
 use crate::frame::RawFrame;
 use crate::linalg::Vec3;
+use crate::profile::CLIP_LEVEL;
 use crate::target::{Patch, PatchSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,12 +276,19 @@ pub struct ChartMeasurement {
     /// Max-over-channels relative std dev per patch; `INFINITY` if 0 samples.
     pub variation: Vec<f64>,
     pub sample_counts: Vec<usize>,
+    /// Blown patches, from the pixels as read: the mean or at least [`CLIPPED_SHARE`] of the pixels reach
+    /// [`CLIP_LEVEL`]. Light corrections leave it as it is.
+    pub clipped: Vec<bool>,
 }
+
+/// The share of a patch's pixels at [`CLIP_LEVEL`] or above that makes the patch count as blown.
+pub const CLIPPED_SHARE: f64 = 0.02;
 
 impl ChartMeasurement {
     /// Convert to `PatchSet` Bradford-adapted from D50 to `illuminant_white`.
     pub fn to_patch_set(&self, illuminant_white: Vec3) -> PatchSet {
         let mut set = PatchSet::new();
+        set.white_level_fractions = true;
         let adapt = color::white_map(color::Cat::Bradford, d50(), illuminant_white);
         for index in 0..self.ids.len() {
             let lab = self.reference_lab(index);
@@ -289,9 +297,15 @@ impl ChartMeasurement {
             let mut patch = Patch::new(self.ids[index].clone());
             patch.xyz = xyz;
             patch.cam = self.camera_rgb[index];
+            patch.clipped = self.is_clipped(index);
             set.push(patch, None);
         }
         set
+    }
+
+    /// Whether patch `index` is blown.
+    pub fn is_clipped(&self, index: usize) -> bool {
+        self.clipped.get(index).copied().unwrap_or(false)
     }
 
     /// Recover D50 CIELAB from `reference_xyz`.
@@ -334,6 +348,7 @@ pub fn measure_rotated(frame: &RawFrame, chart: &Chart, corners: &ChartCorners, 
     let mut camera_rgb = Vec::with_capacity(count);
     let mut variation = Vec::with_capacity(count);
     let mut sample_counts = Vec::with_capacity(count);
+    let mut clipped = Vec::with_capacity(count);
     let mut ids = Vec::with_capacity(count);
     let mut reference_xyz = Vec::with_capacity(count);
 
@@ -356,7 +371,11 @@ pub fn measure_rotated(frame: &RawFrame, chart: &Chart, corners: &ChartCorners, 
         let mut sums = [0.0f64; 3];
         let mut sums_sq = [0.0f64; 3];
         let n = values.len();
+        let mut blown = 0usize;
         for value in &values {
+            if value.max() >= CLIP_LEVEL {
+                blown += 1;
+            }
             for c in 0..3 {
                 sums[c] += value.v[c];
                 sums_sq[c] += value.v[c] * value.v[c];
@@ -380,12 +399,13 @@ pub fn measure_rotated(frame: &RawFrame, chart: &Chart, corners: &ChartCorners, 
         camera_rgb.push(Vec3::new(mean[0], mean[1], mean[2]));
         variation.push(spread);
         sample_counts.push(n);
+        clipped.push(mean.iter().any(|v| *v >= CLIP_LEVEL) || (n > 0 && blown as f64 >= CLIPPED_SHARE * n as f64));
         let patch = &chart.patches[chart_index];
         ids.push(patch.id.to_string());
         reference_xyz.push(color::lab_to_xyz(Vec3::new(patch.lab[0], patch.lab[1], patch.lab[2]), d50()));
     }
 
-    ChartMeasurement { camera_rgb, reference_xyz, ids, variation, sample_counts }
+    ChartMeasurement { camera_rgb, reference_xyz, ids, variation, sample_counts, clipped }
 }
 
 #[cfg(test)]

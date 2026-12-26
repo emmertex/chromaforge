@@ -1,6 +1,6 @@
 use egui::{Sense, vec2};
 use lcc_develop::Mask;
-use lcc_engine::cmd::mask_effects::{self as fx, FIELDS, MaskEffect};
+use lcc_engine::cmd::mask_effects::{self as fx, FIELDS, MaskEffect, RECOLOR_FIELDS};
 use serde_json::{Value, json};
 
 use crate::LccApp;
@@ -11,22 +11,36 @@ use crate::widgets::register;
 pub fn field_label(k: &str) -> &'static str {
     match k {
         "color_hue" | "color_sat" => "Color",
+        "lens_blur" => "Lens Blur",
+        k if RECOLOR_FIELDS.contains(&k) => "Recolor",
         _ => super::masking::LOCAL.iter().find(|s| s.id == k).map_or("", |s| s.label),
     }
 }
 
-fn checklist() -> Vec<&'static str> {
-    FIELDS.iter().copied().filter(|k| *k != "color_hue").collect()
+pub(crate) fn checklist() -> Vec<&'static str> {
+    FIELDS.iter().copied().filter(|k| has_box(k)).collect()
+}
+
+/// Whether `k` has a box of its own in New Effect Preset: a tint's hue goes with its saturation,
+/// and Recolor's colours and Range with its Amount.
+fn has_box(k: &str) -> bool {
+    k != "color_hue" && (k == "recolor" || !RECOLOR_FIELDS.contains(&k))
 }
 
 pub fn summary(e: &MaskEffect) -> String {
     let fields = e.field_list();
-    let mut parts: Vec<String> = fx::changed_fields(&e.adjust)
+    let changed = fx::changed_fields(&e.adjust);
+    let shown: Vec<&str> = changed.iter().map(String::as_str).filter(|k| fields.contains(k)).collect();
+    // Recolor is named once: with its Amount, or bare for a preset holding only other parts of it
+    let bare_recolor = (!shown.contains(&"recolor")).then(|| shown.iter().copied().find(|k| RECOLOR_FIELDS.contains(k))).flatten();
+    let mut parts: Vec<String> = shown
         .iter()
-        .filter(|k| fields.contains(&k.as_str()) && k.as_str() != "color_hue")
+        .copied()
+        .filter(|k| has_box(k) || Some(*k) == bare_recolor)
         .map(|k| {
             let v = fx::get(&e.adjust, k);
-            match k.as_str() {
+            match k {
+                _ if Some(k) == bare_recolor => crate::i18n::tr(field_label(k)).to_string(),
                 "exposure" => format!("{} {:+.2}", crate::i18n::tr(field_label(k)), v),
                 "color_sat" => format!("{} {:.0}°/{:.0}", crate::i18n::tr("Color"), e.adjust.color_hue, v),
                 _ => format!("{} {:+.0}", crate::i18n::tr(field_label(k)), v),
@@ -405,7 +419,7 @@ pub fn save_body(
     ui.horizontal(|ui| {
         crate::text_field::TextField::singleline("field:effectGroup", group)
             .hint(crate::i18n::tr("Group (optional)"))
-            .width(ui.available_width() - 30.0)
+            .width((ui.available_width() - crate::panels::rules_editor::small_button_width(ui, "…") - ui.spacing().item_spacing.x).max(0.0))
             .show(ui);
         let pick = ui.small_button("…").on_hover_text(crate::i18n::tr("Choose a group"));
         register(ui.ctx(), "button:effectGroupPick", pick.rect);
@@ -449,7 +463,7 @@ pub fn save_body(
                 *fields = match id {
                     "all" => list.iter().map(|k| k.to_string()).collect(),
                     "none" => Vec::new(),
-                    _ => changed.iter().filter(|k| k.as_str() != "color_hue").cloned().collect(),
+                    _ => changed.iter().filter(|k| has_box(k)).cloned().collect(),
                 };
             }
         }
@@ -477,6 +491,9 @@ pub fn save_confirm(app: &mut LccApp, name: &str, group: &str, fields: &[String]
     if keep.iter().any(|f| f == "color_sat") {
         keep.push("color_hue".into());
     }
+    if keep.iter().any(|f| f == "recolor") {
+        keep.extend(RECOLOR_FIELDS.iter().skip(1).map(|k| k.to_string()));
+    }
     let all = checklist().iter().all(|k| keep.iter().any(|f| f == k));
     let mut p = json!({"name": name.trim(), "group": group.trim(), "amount": amount});
     crate::json_set(&mut p, "fields", if all { json!("all") } else { json!(keep) });
@@ -499,12 +516,15 @@ pub fn manage_body(
     ui.set_min_width(500.0);
     selected.retain(|n| app.session.mask_effects.iter().any(|e| &e.name == n));
     ui.horizontal(|ui| {
+        let n = app.session.mask_effects.len();
+        let count = crate::i18n::tr_format!("{n} preset{}", if n == 1 { "" } else { "s" }, n = n).to_string();
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let count_w = ui.painter().layout_no_wrap(count.clone(), font, t.text_dim).size().x + 2.0 * ui.spacing().item_spacing.x + 8.0;
         crate::text_field::TextField::singleline("field:effectSearch", search)
             .hint(crate::i18n::tr("Search effects"))
-            .width(ui.available_width() - 120.0)
+            .width((ui.available_width() - count_w.max(120.0)).max(80.0))
             .show(ui);
-        let n = app.session.mask_effects.len();
-        ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} preset{}", if n == 1 { "" } else { "s" }, n = n)).color(t.text_dim));
+        ui.label(egui::RichText::new(count).color(t.text_dim));
     });
     let q = search.trim().to_lowercase();
     let effects = app.session.mask_effects.clone();

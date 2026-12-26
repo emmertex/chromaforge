@@ -193,7 +193,7 @@ fn hostile_values_stay_finite() {
 fn hex_colours_round_trip_and_bad_ones_are_refused() {
     assert_eq!(parse_hex("#7a3fb0").map(to_hex).as_deref(), Some("#7a3fb0"));
     assert_eq!(parse_hex(" 73b ").map(to_hex).as_deref(), Some("#7733bb"));
-    for bad in ["", "#12", "#12345g", "#1234567", "#éé1", "zzz"] {
+    for bad in ["", "#12", "#12345g", "#1234567", "#éé1", "zzz", "#+1+2+3", "+1+"] {
         assert_eq!(parse_hex(bad), None, "{bad}");
     }
     assert_eq!(to_hex([f64::NAN, 2.0, -1.0]), "#00ff00");

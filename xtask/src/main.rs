@@ -87,9 +87,10 @@ commands:
                   every place the app raises an on-screen message is on the list in
                   crates/ui-egui/toasts.json, every entry still has its place, and no text that came from an
                   error is shown by a plain toast (in ci)
-  windows [--check]
+  windows [--check | --write]
                   every egui window in crates/ui-egui/src is listed in crates/ui-egui/windows.json as a
-                  modal or an exception with its reason, and every entry still has its window (in ci)
+                  modal or an exception with its reason, with what it holds, and every entry still has its
+                  window (in ci); --write makes the table in docs/dialog-windows.md from the list again
   deny            cargo deny check licenses sources (deny.toml), skipped with a message if cargo-deny is missing
   docs [--check]  render README.md.in and docs/**/*.md.in ({{app}}, {{binary}}, … from brand.toml) into
                   the .md next to each; --check fails when one is out of date
@@ -624,7 +625,20 @@ fn wasm_check(together: bool, only: Option<&std::collections::BTreeSet<String>>)
         println!("  {:<6} {p}", if *ok { "ok" } else { "FAIL" });
     }
     let failed = results.iter().filter(|r| !r.1).count();
-    if failed == 0 { Ok(()) } else { Err(format!("{failed} crate(s) failed the wasm check")) }
+    if failed != 0 {
+        return Err(format!("{failed} crate(s) failed the wasm check"));
+    }
+    wasm_clock_check()
+}
+
+/// The std clocks compile for wasm32 and panic when the browser runs them. Clippy, pointed at
+/// `ci/wasm-clippy/clippy.toml`, refuses them in every workspace crate the web app links, in the code that is
+/// compiled for wasm32 only.
+fn wasm_clock_check() -> Result<(), String> {
+    let mut c = cargo();
+    c.args(["clippy", "--target", "wasm32-unknown-unknown", "-p", "lcc-web", "--", "-A", "clippy::all", "-D", "clippy::disallowed_methods"]);
+    c.env("CLIPPY_CONF_DIR", root().join("ci").join("wasm-clippy"));
+    run(c, "cargo clippy --target wasm32-unknown-unknown -p lcc-web (no std clock in the web build)")
 }
 
 /// `bench-catalog`: the catalog crate's `bench_catalog` example, release build (see its docs).

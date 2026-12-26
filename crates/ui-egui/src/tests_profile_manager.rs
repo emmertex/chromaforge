@@ -121,6 +121,13 @@ fn the_manager_fits_the_screen_and_keeps_its_size() {
             h.step();
         }
         assert_eq!(window(&h).size(), first.size(), "no growth frame after frame");
+        assert_eq!(h.app.ui.profile_manager_size, None, "nobody gave it a size yet");
+        let corner = first.right_bottom() - egui::vec2(1.0, 1.0);
+        let r = h.request("ui.drag", json!({"x": corner.x, "y": corner.y, "toX": corner.x - 60.0, "toY": corner.y - 40.0}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        for _ in 0..10 {
+            h.step();
+        }
         assert!(h.app.ui.profile_manager_size.is_some(), "its size is remembered");
         assert!(h.app.ui.presets_manager_size.is_none(), "apart from the Presets Manager's");
     }
