@@ -32,17 +32,33 @@ pub fn parse(name: &str, text: &str) -> Result<Track, GeoError> {
     let head = text.trim_start();
     let t = if head.starts_with('{') {
         parse_geojson(text)?
-    } else if text.contains("<gpx") {
-        parse_gpx(text)?
-    } else if text.contains("<kml") {
-        parse_kml(text)?
     } else {
-        return Err(GeoError::Invalid("not a GPX, KML or GeoJSON track".into()));
+        match root_element(text) {
+            Some("gpx") => parse_gpx(text)?,
+            Some("kml") => parse_kml(text)?,
+            _ => return Err(GeoError::Invalid("not a GPX, KML or GeoJSON track".into())),
+        }
     };
     if t.points() == 0 {
         return Err(GeoError::Invalid("the file has no track points".into()));
     }
     Ok(Track { name: name.to_string(), ..t })
+}
+
+/// The local name of an XML document's root element, past the declaration, comments and document type.
+fn root_element(text: &str) -> Option<&str> {
+    let mut rest = text;
+    loop {
+        rest = rest.get(rest.find('<')?..)?;
+        rest = if let Some(comment) = rest.strip_prefix("<!--") {
+            comment.split_once("-->")?.1
+        } else if rest.starts_with("<?") || rest.starts_with("<!") {
+            rest.split_once('>')?.1
+        } else {
+            let name = rest.get(1..)?.split(|c: char| c.is_whitespace() || c == '>' || c == '/').next()?;
+            return name.rsplit(':').next();
+        };
+    }
 }
 
 fn parse_gpx(text: &str) -> Result<Track, GeoError> {
@@ -173,6 +189,17 @@ mod tests {
         assert_eq!(t.segments.iter().map(Vec::len).collect::<Vec<_>>(), [3, 2]);
         assert_eq!(t.segments[0][1], LatLon::new(2.0, 2.0));
         assert!(t.timed && t.span.is_some());
+    }
+
+    /// The format is the root element's, however the file writes its namespace.
+    #[test]
+    fn the_root_element_names_the_format() {
+        let gpx = "<?xml version=\"1.0\"?><!-- <kml> --><g:gpx xmlns:g=\"http://www.topografix.com/GPX/1/1\"><g:trk><g:trkseg>\
+                   <g:trkpt lat=\"1\" lon=\"2\"/></g:trkseg></g:trk></g:gpx>";
+        assert_eq!(parse("a.gpx", gpx).unwrap().points(), 1);
+        for junk in ["<", "<!--", "<?xml", "<!DOCTYPE", "<a><gpx/></a>", "\u{feff}<"] {
+            assert!(parse("x", junk).is_err(), "{junk}");
+        }
     }
 
     #[test]
