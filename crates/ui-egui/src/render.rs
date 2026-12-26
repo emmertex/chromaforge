@@ -359,6 +359,8 @@ struct Requested {
 struct Queued {
     slot: Slot,
     priority: u32,
+    /// As in the pool ([`JobPool::reorder`]).
+    rank: u32,
     seq: u64,
     job: RenderJob,
 }
@@ -556,6 +558,9 @@ pub struct Renderer {
     stages: HashMap<Slot, Arc<StageCache>>,
     /// Slot → key of the last quick job requested for it (each is tried once).
     quick_tried: HashMap<Slot, u64>,
+    /// The photos whose waiting thumbnail render Auto Sync asked for ([`crate::LccApp::sync_catchup`]): never dropped,
+    /// and back at Auto Sync's place when the filmstrip cell that moved one up is out of view ([`crate::film_queue`]).
+    pub(crate) sync_asked: std::collections::HashSet<PhotoId>,
     /// Jobs that failed (unreadable or missing file…), by slot and job key, with the error and
     /// the photo: not requested again until the key changes (an edit, another size) — the grid
     /// asks every frame.
@@ -791,6 +796,7 @@ impl Renderer {
             window_req: HashMap::new(),
             window_shown: HashMap::new(),
             quick_tried: HashMap::new(),
+            sync_asked: std::collections::HashSet::new(),
             failed: HashMap::new(),
             thumb_failures: HashMap::new(),
             quick_unavailable: std::collections::HashSet::new(),
@@ -1477,7 +1483,7 @@ impl Renderer {
         if self.offload.is_some() {
             self.seq += 1;
             self.queue.retain(|q| q.slot != slot);
-            self.queue.push(Queued { slot, priority, seq: self.seq, job });
+            self.queue.push(Queued { slot, priority, rank: 0, seq: self.seq, job });
             self.dispatch(); // an idle worker starts now rather than next frame
             return;
         }
@@ -1957,7 +1963,7 @@ impl Renderer {
     /// Hand queued jobs to the offload (best first) while it has room.
     fn dispatch(&mut self) {
         let Some(off) = self.offload.as_mut() else { return };
-        while let Some(i) = self.queue.iter().enumerate().max_by_key(|(_, q)| (q.priority, q.seq)).map(|(i, _)| i) {
+        while let Some(i) = self.queue.iter().enumerate().max_by_key(|(_, q)| (q.priority, q.rank, q.seq)).map(|(i, _)| i) {
             let q = self.queue.swap_remove(i);
             if let Some(job) = off.try_start(q.slot, q.job) {
                 self.queue.push(Queued { job, ..q });
@@ -2729,6 +2735,79 @@ impl Renderer {
         if hidden {
             self.evict_thumbs(&std::collections::HashSet::new(), HIDDEN_THUMBS);
         }
+    }
+
+    /// Auto Sync asked for photo `id`'s thumbnail: its render is remembered as Auto Sync's while it is out.
+    pub(crate) fn note_sync_asked(&mut self, id: PhotoId) {
+        if self.is_pending(Slot::Thumb(id)) {
+            self.sync_asked.insert(id);
+        }
+    }
+
+    /// Forget the Auto Sync renders that are done.
+    pub(crate) fn sync_asked_settle(&mut self) {
+        let pending = &self.pending;
+        self.sync_asked.retain(|id| pending.contains_key(&Slot::Thumb(*id)));
+    }
+
+    /// Give each waiting thumbnail render (not the stand-ins: they have workers of their own) a new priority and rank:
+    /// `f(photo, priority, rank)`, `None` to drop it, so that its cell asks for it afresh. Renders that have started are
+    /// not touched. Whether any was dropped.
+    pub(crate) fn reorder_thumbs(&mut self, mut f: impl FnMut(PhotoId, u32, u32) -> Option<(u32, u32)>) -> bool {
+        let mut moved = Vec::new();
+        let mut place = |id: PhotoId, p: u32, rank: u32| {
+            let new = f(id, p, rank);
+            if new.is_none_or(|n| n.0 != p) {
+                moved.push((id, new.map(|n| n.0)));
+            }
+            new
+        };
+        self.pool.reorder(|s, p, rank| match s {
+            Slot::Thumb(id) => place(*id, p, rank),
+            _ => Some((p, rank)),
+        });
+        self.queue.retain_mut(|q| {
+            let Slot::Thumb(id) = q.slot else { return true };
+            let Some((p, rank)) = place(id, q.priority, q.rank) else { return false };
+            (q.priority, q.rank) = (p, rank);
+            true
+        });
+        let mut dropped = false;
+        for (id, p) in moved {
+            let slot = Slot::Thumb(id);
+            match p {
+                Some(p) => {
+                    if let Some(at) = self.pending.get_mut(&slot) {
+                        at.1 = p;
+                    }
+                }
+                None => {
+                    dropped = true;
+                    self.pending.remove(&slot);
+                    self.requests.remove(&slot);
+                    self.fill_jobs.remove(&slot);
+                    self.thumb_inputs.remove(&id);
+                }
+            }
+        }
+        if dropped {
+            let pending = &self.pending;
+            self.tiny.keep_asked(|id| pending.contains_key(&Slot::Thumb(id)) || pending.contains_key(&Slot::ThumbQuick(id)));
+        }
+        dropped
+    }
+
+    /// The waiting thumbnail renders with their priority and rank.
+    #[cfg(test)]
+    pub(crate) fn waiting_thumbs(&self) -> Vec<(PhotoId, u32, u32)> {
+        let mut waiting = Vec::new();
+        self.pool.reorder(|s, p, rank| {
+            if let Slot::Thumb(id) = s {
+                waiting.push((*id, p, rank));
+            }
+            Some((p, rank))
+        });
+        waiting
     }
 
     /// Drop thumbnails that aren't in `keep` (bounded memory for huge libraries), and queued
