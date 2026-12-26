@@ -431,17 +431,37 @@ fn decode_chunk(data: &[u8], info: &ImageInfo, c: &Chunk, order: ByteOrder, pack
             // A lossless frame may hold at most twice the tile's samples, with no floor: a 65,536-sample floor let each
             // of many tiny tiles decode (and keep) a frame far larger than the tile budget counts (adapted from
             // craft-libs #2232). DCT tiles keep the floor: they are padded to whole MCUs.
-            let f = match jpeg_coding(src) {
+            let coding = jpeg_coding(src);
+            let f = match coding {
                 JpegCoding::Dct => dctjpeg::decode(src, n.saturating_mul(2).max(1 << 16))?,
                 JpegCoding::Lossless => ljpeg::decode(src, n.saturating_mul(2))?,
             };
-            if f.data.len() < n {
-                // Some writers encode edge tiles smaller than nominal: accept a frame that covers the rows inside the image.
-                if f.data.is_empty() || f.data.len() % (cw * cpp) != 0 || f.data.len() / (cw * cpp) < vh {
-                    return Err(RawError::Corrupt(format!("lossless JPEG tile has {} samples, expected {n}", f.data.len())));
+            let row = cw.saturating_mul(cpp);
+            // A lossless frame is re-tiled by its sample count: writers code a CFA tile as two or four components of a
+            // fraction of its width. A DCT frame states a picture, so it is re-tiled that way only when it holds
+            // exactly the tile's samples and its rows divide the tile's (or the other way round); any other width is
+            // placed row by row, or the rows would shear.
+            let width = f.width.saturating_mul(f.components).max(1);
+            let raster = coding == JpegCoding::Lossless || width == row || (f.data.len() == n && (width % row == 0 || row % width == 0));
+            let mut v = if raster {
+                if f.data.len() < n {
+                    // Some writers encode edge tiles smaller than nominal: accept a frame that covers the rows inside the image.
+                    if f.data.is_empty() || f.data.len() % row != 0 || f.data.len() / row < vh {
+                        return Err(RawError::Corrupt(format!("JPEG tile has {} samples, expected {n}", f.data.len())));
+                    }
                 }
-            }
-            let mut v = f.data;
+                f.data
+            } else {
+                if width < vw.saturating_mul(cpp) || f.height < vh {
+                    return Err(RawError::Corrupt(format!("JPEG tile is {width} samples by {}, expected {row} by {ch}", f.height)));
+                }
+                let mut v = vec![0u16; n];
+                for (dst, src) in v.chunks_exact_mut(row).zip(f.data.chunks_exact(width)) {
+                    let k = row.min(width);
+                    dst[..k].copy_from_slice(&src[..k]);
+                }
+                v
+            };
             v.resize(n, 0);
             // a larger frame's surplus is not kept: the tile holds what the decode budget counts for it
             v.shrink_to_fit();
@@ -1464,6 +1484,47 @@ mod jpeg_coding_tests {
         assert!(matches!(check_jpeg_frame(&frame(0xc0, 10, 0x11)), Err(RawError::Unsupported(_))), "10-bit DCT");
         assert!(check_jpeg_frame(&ljpeg::encode(&[300u16; 16], 4, 4, 1, 14, 1, 0)).is_ok());
         assert!(check_jpeg_frame(b"not a jpeg").is_err());
+    }
+
+    /// A DCT tile is placed by the width of its frame, not by counting samples: a frame wider than the tile (or an
+    /// edge tile coded at its in-image width) must not shear the rows. A frame of exactly the tile's samples in
+    /// another shape that divides the tile's rows stays a raster packing, as for lossless tiles.
+    #[test]
+    fn a_dct_tile_is_placed_row_by_row() {
+        // (image width, frame width, frame height) over one 16 × 16 tile
+        for (what, iw, fw, fh) in [("wider than the tile", 16, 24, 16), ("edge tile at its in-image width", 8, 8, 16), ("packed two to a row", 16, 8, 32)] {
+            let px: Vec<u16> = (0..fw * fh).map(|i| (200 + (i % fw) * 40 + (i / fw) * 100) as u16).collect();
+            let jpg = dctjpeg::tests::encode(&px, fw, fh, 12, 1, 0);
+            let info = ImageInfo {
+                width: iw as u32,
+                height: 16,
+                bits_per_sample: vec![12],
+                samples_per_pixel: 1,
+                compression: comp::JPEG,
+                photometric: lcc_tiff::tags::photometric::CFA,
+                planar: 1,
+                predictor: 1,
+                sample_format: 1,
+                new_subfile_type: 0,
+                layout: lcc_tiff::image::Layout::Tiles { tile_width: 16, tile_height: 16 },
+                offsets: vec![0],
+                byte_counts: vec![jpg.len() as u64],
+            };
+            let chunk = info.chunks(jpg.len() as u64)[0];
+            let ChunkPx::U16(out) = decode_chunk(&jpg, &info, &chunk, ByteOrder::Little, Packing::Msb, 1, 12, false).unwrap_or_else(|e| panic!("{what}: {e}"))
+            else {
+                panic!("{what}: not integer samples")
+            };
+            assert_eq!(out.len(), 256, "{what}");
+            let packed = fw * fh == 256 && fw < 16;
+            for y in 0..16 {
+                for x in 0..iw {
+                    let at = y * 16 + x;
+                    let want = if packed { px[at] } else { px[y * fw + x] };
+                    assert!(out[at].abs_diff(want) <= 4, "{what}: ({x}, {y}) is {}, not {want}", out[at]);
+                }
+            }
+        }
     }
 }
 
