@@ -193,7 +193,7 @@ fn replay_keeps_a_smart_album_with_a_rule_it_cannot_read_and_lists_nothing() {
     let add = Op::AddAlbum { album: Album { smart: Some(Box::new(filter)), ..Album::new(id, "From a newer build") } };
     c.apply(add.clone()).unwrap();
     ops.push(add);
-    j.append(&ops).unwrap();
+    j.append(&c, &ops).unwrap();
     j.flush().unwrap();
     drop(j);
     let (_, loaded, report) = Journal::open(Box::new(m)).unwrap();
@@ -254,7 +254,7 @@ fn replaying_the_removal_of_a_tested_collection_matches_the_live_apply() {
     let (mut j, mut c, _) = Journal::open(Box::new(m.clone())).unwrap();
     let mut live = |op: Op, c: &mut Catalog| {
         c.apply(op.clone()).unwrap();
-        j.append(&[op]).unwrap();
+        j.append(c, &[op]).unwrap();
     };
     let mut ids = Vec::new();
     for i in 0..3 {

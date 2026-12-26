@@ -10,7 +10,8 @@ const SEARCH: &str = "shortcuts-search";
 const SHOW_ALL: &str = "shortcuts-show-all";
 const MODULE_ONLY: &str = "shortcuts-module-only";
 
-pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
+/// `room`: how wide the list may get.
+pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, room: f32) {
     let mac = ui.ctx().os() == egui::os::OperatingSystem::Mac;
     capture(app, ui.ctx());
     let dense = crate::look::active(ui.ctx());
@@ -36,6 +37,9 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 .desired_width(super::settings::combo_w(ui, 220.0)),
         );
         register(ui.ctx(), "field:shortcutsSearch", r.rect);
+        if search.is_empty() {
+            crate::text_field::whole_hint(ui, &r, crate::i18n::tr("Search commands or keys"));
+        }
         let r = ui.checkbox(&mut show_all, crate::i18n::tr("Show commands without a shortcut"));
         register(ui.ctx(), "check:shortcuts.showAll", r.rect);
         let r = ui.checkbox(&mut module_only, crate::i18n::tr_format!("Only {} keys", crate::i18n::tr(module.label())));
@@ -48,7 +52,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     });
     let module_only = module_only && search.trim().is_empty();
     ui.horizontal(|ui| {
-        ui.label(RichText::new(crate::i18n::tr("Click a shortcut, then press the new keys (Esc cancels).")).size(11.0).color(t.text_dim));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let r = ui.add_enabled(!app.ui.settings.keymap.is_empty(), egui::Button::new(crate::i18n::tr("Reset All")));
             register(ui.ctx(), "button:shortcutsResetAll", r.rect);
@@ -56,6 +59,9 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 let _ = app.run("app.resetShortcuts", serde_json::json!({}));
                 app.recording_shortcut = None;
             }
+            // (beside the key, in the room it leaves)
+            let how = RichText::new(crate::i18n::tr("Click a shortcut, then press the new keys (Esc cancels).")).size(11.0).color(t.text_dim);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(how).wrap()));
         });
     });
     ui.add_space(4.0);
@@ -75,6 +81,9 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         .collect();
     rows.sort_by_cached_key(|(b, _)| lcc_catalog::names::name_key(crate::i18n::tr(b.label)));
 
+    // (a long name wraps: the keys and the command's id beside it stay in view)
+    let name_max = (room - 340.0).max(160.0).min(room * 0.45);
+    let id_max = (room - name_max - 210.0).max(80.0);
     let h = crate::panels::dialogs::list_height(ui, 400.0);
     let h = if crate::dialog_frame::plain(ui) { (ui.clip_rect().bottom() - ui.cursor().top() - 8.0).max(h) } else { h };
     egui::ScrollArea::vertical().max_height(h).min_scrolled_height(h).auto_shrink([false, false]).id_salt("shortcuts-list").show(ui, |ui| {
@@ -83,7 +92,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             ui,
             |ui| {
                 for (b, sc) in &rows {
-                    row(app, ui, t, b, sc.as_deref(), mac);
+                    row(app, ui, t, b, sc.as_deref(), mac, [name_max, id_max]);
                 }
                 if rows.is_empty() {
                     ui.label(RichText::new(crate::i18n::tr("No matching commands")).color(t.text_dim));
@@ -238,7 +247,7 @@ fn menu_text(sc: &str, mac: bool) -> String {
     crate::menubar::shortcut_text(sc, mac)
 }
 
-fn row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, b: &Bindable, sc: Option<&str>, mac: bool) {
+fn row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, b: &Bindable, sc: Option<&str>, mac: bool, [name_max, id_max]: [f32; 2]) {
     let changed = app.ui.settings.keymap.contains_key(b.id) || (sc.is_none() && b.default().is_some());
     let mut name = RichText::new(crate::i18n::tr(b.label)).color(t.text);
     if changed {
@@ -258,7 +267,12 @@ fn row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, b: &Bindable, sc: Option
         .inner
         .on_hover_text(hover);
     } else {
-        ui.label(name).on_hover_text(hover);
+        ui.scope(|ui| {
+            ui.set_max_width(name_max);
+            ui.add(egui::Label::new(name).wrap())
+        })
+        .inner
+        .on_hover_text(hover);
     }
     let recording = app.recording_shortcut.as_deref() == Some(b.id);
     let text = if recording {
@@ -292,7 +306,10 @@ fn row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, b: &Bindable, sc: Option
         }
     });
     if !dense {
-        ui.label(RichText::new(b.id).size(10.5).color(t.text_dim));
+        ui.scope(|ui| {
+            ui.set_max_width(id_max);
+            ui.add(egui::Label::new(RichText::new(b.id).size(10.5).color(t.text_dim)).truncate());
+        });
     }
     ui.end_row();
 }

@@ -16,7 +16,7 @@ use crate::pixelshift::{Merged, Pattern};
 use crate::{MergeError, Result};
 use lcc_raw::RawImage;
 use rayon::prelude::*;
-use std::time::Instant;
+use web_time::Instant;
 
 /// Frames decoded at the same time (each is about 91 MB of samples once decoded, plus its file).
 const DECODE_AT_ONCE: usize = 4;

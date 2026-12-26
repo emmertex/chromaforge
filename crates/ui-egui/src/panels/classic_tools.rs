@@ -143,7 +143,7 @@ fn row_menu(app: &mut LccApp, resp: &egui::Response) {
             }
         }
         ui.separator();
-        crate::panels::classic::side_menu_items(app, ui, crate::panels::strip::strip_declared(ModuleId::Develop));
+        crate::panels::classic::column_menu_end(app, ui, crate::module::Edge::Right);
     });
 }
 

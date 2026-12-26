@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -175,11 +176,10 @@ fn versions_ui(app: &mut LccApp, ctx: &egui::Context) {
     let (mut go, mut open) =
         (false, !crate::dialog_frame::esc_closes_in(app.ui.dialog.is_some(), app.text_focus, ctx, egui::Id::new("immich-resave")));
     let shown = egui::Window::new(crate::i18n::tr("Edited Version Saved Again"))
-        .id(egui::Id::new("immich-resave"))
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .resizable(false)
+        .held(crate::dialog_window::Kind::Question, egui::Id::new("immich-resave"), 380.0)
         .show(ctx, |ui| {
             if crate::dialog_frame::card_header(ui, crate::i18n::tr("Edited Version Saved Again"), Some("immich-resave:close")) {
                 open = false;

@@ -113,7 +113,7 @@ pub fn wb_floors(p: Process) -> bool {
         | Process::V10
         | Process::V11
         | Process::V12 => true,
-        Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 => false,
+        Process::V13 | Process::V14 | Process::V15 | Process::V16 | Process::V17 | Process::V18 => false,
     }
 }
 
@@ -487,7 +487,8 @@ pub fn dehaze_patch_radius(s: &DevelopSettings, px_per_long: f64) -> usize {
         | Process::V14
         | Process::V15
         | Process::V16
-        | Process::V17 => ((DEHAZE_PATCH * px_per_long).round().max(1.0) as usize).min(DEHAZE_PATCH_MAX),
+        | Process::V17
+        | Process::V18 => ((DEHAZE_PATCH * px_per_long).round().max(1.0) as usize).min(DEHAZE_PATCH_MAX),
     }
 }
 
@@ -559,7 +560,8 @@ pub fn tone_base_detail(s: &DevelopSettings, px_per_long: f64) -> usize {
         | Process::V14
         | Process::V15
         | Process::V16
-        | Process::V17 => base_detail_radius(px_per_long),
+        | Process::V17
+        | Process::V18 => base_detail_radius(px_per_long),
     }
 }
 
@@ -734,7 +736,7 @@ fn denoise_parts(
     if joint_colour_nr_runs(s, scale) {
         apply_nr(img, lum, None, draft);
         if let Some(p) = nrc_params(s, scale) {
-            let _t = crate::profiling().then(std::time::Instant::now);
+            let _t = crate::profiling().then(web_time::Instant::now);
             let (detail, amount) = nrc_sliders(s);
             crate::nrc_joint::denoise(img, &p, detail, amount, colour_noise, s.process.process());
             if let Some(t) = _t {
@@ -853,7 +855,7 @@ pub fn apply_nr(img: &mut Rgb32f, lum: Option<NrLum>, col: Option<NrColor>, draf
         apply_lum(img, nr, |l| guided(l, nr.sigma, nr.eps));
     }
     if let Some(nr) = col {
-        let _t = crate::profiling().then(std::time::Instant::now);
+        let _t = crate::profiling().then(web_time::Instant::now);
         // the half-resolution blur is a (slightly) different look: drafts only, never a final render
         colour_nr(img, nr, draft && nr.sigma >= HALF_RES_NR_SIGMA);
         if let Some(t) = _t {
@@ -867,7 +869,7 @@ fn apply_lum(img: &mut Rgb32f, nr: NrLum, filter: impl FnOnce(&Plane) -> Plane) 
     let w = img.width;
     let knee = nr_contrast_knee(nr.contrast);
     {
-        let _t = crate::profiling().then(std::time::Instant::now);
+        let _t = crate::profiling().then(web_time::Instant::now);
         let l = img.map(log_lum);
         let f = filter(&l);
         for_rows(&mut img.data, w, |y, row| {

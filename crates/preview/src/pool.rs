@@ -14,6 +14,8 @@ struct Entry<S, R> {
     slot: S,
     key: u64,
     priority: u32,
+    /// The order among jobs of one priority, highest first ([`JobPool::reorder`]); 0 for every job as submitted.
+    rank: u32,
     seq: u64,
     /// May start while a job of its slot that is not one of these runs ([`JobPool::submit_overtaking`]).
     overtakes: bool,
@@ -159,6 +161,12 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
                 let name = if fast_only { format!("lc-job-fast-{}", i - self.threads) } else { format!("lc-job-{i}") };
                 let spawned = std::thread::Builder::new().name(name).spawn(move || {
                     let _ended = Ended(&shared);
+                    // Android: the render workers take the big cores from the UI thread while the grid scrolls, so
+                    // they run niced. The fast lane (stand-ins a view shows first) stays at normal priority.
+                    #[cfg(target_os = "android")]
+                    if !fast_only {
+                        lcc_sysmem::background_thread_priority();
+                    }
                     if let Some(f) = WORKER_START.get() {
                         f();
                     }
@@ -251,19 +259,27 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
         let (lock, cv) = (&self.shared.queue, &self.shared.cv);
         let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
         q.retain(|e| e.slot != slot);
-        q.push(Entry { slot, key, priority, seq: self.seq, overtakes, cheap, job });
+        q.push(Entry { slot, key, priority, rank: 0, seq: self.seq, overtakes, cheap, job });
         // (all: a fast-lane worker woken for a job it may not take would leave it waiting)
         cv.notify_all();
     }
 
     /// Change queued jobs' priorities: `f(slot, priority)` returns the new priority, or `None` to
-    /// drop the job. Returns the dropped slots.
+    /// drop the job. Returns the dropped slots. (A job moved to another priority loses its rank there.)
     pub fn reprioritize(&self, mut f: impl FnMut(&S, u32) -> Option<u32>) -> Vec<S> {
+        self.reorder(|s, p, rank| f(s, p).map(|new| (new, if new == p { rank } else { 0 })))
+    }
+
+    /// Change queued jobs' priorities and their ranks, the order among jobs of one priority: `f(slot, priority, rank)`
+    /// returns the new ones, or `None` to drop the job. Jobs of one priority and rank (0 unless given one here) run
+    /// newest first. Returns the dropped slots.
+    pub fn reorder(&self, mut f: impl FnMut(&S, u32, u32) -> Option<(u32, u32)>) -> Vec<S> {
         let mut dropped = Vec::new();
         let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.retain_mut(|e| match f(&e.slot, e.priority) {
-            Some(p) => {
+        q.retain_mut(|e| match f(&e.slot, e.priority, e.rank) {
+            Some((p, rank)) => {
                 e.priority = p;
+                e.rank = rank;
                 true
             }
             None => {
@@ -311,7 +327,7 @@ impl<S: Copy + Eq + Hash + Send + 'static, R: Send + 'static> JobPool<S, R> {
     }
 }
 
-/// Pop the best job (highest priority, newest first; `fast_only`: of the fast slots only). Blocks
+/// Pop the best job (highest priority, then highest rank, newest first; `fast_only`: of the fast slots only). Blocks
 /// when `wait` until one is queued or the pool shuts down. The flag says the job counts as
 /// background work ([`JobPool::cap_background`]).
 fn take<S: PartialEq + Copy, R>(shared: &Shared<S, R>, wait: bool, fast_only: bool) -> Option<(Entry<S, R>, bool)> {
@@ -333,7 +349,7 @@ fn take<S: PartialEq + Copy, R>(shared: &Shared<S, R>, wait: bool, fast_only: bo
                 // (an overtaking job waits only for another overtaking job of its slot)
                 .filter(|(_, e)| !busy.iter().any(|(s, o)| *s == e.slot && (*o || !e.overtakes)))
                 .filter(|(_, e)| (!fast_only || cheap(e)) && (room || !background(e)))
-                .max_by_key(|(_, e)| (e.priority, e.seq))
+                .max_by_key(|(_, e)| (e.priority, e.rank, e.seq))
                 .map(|(i, e)| (i, background(e)))
         };
         if let Some((i, background)) = best {

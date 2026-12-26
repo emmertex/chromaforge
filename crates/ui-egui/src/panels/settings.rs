@@ -68,8 +68,6 @@ pub const DEFAULT_SIZE: [f32; 2] = [900.0, 1340.0];
 const OLD_DEFAULT_SIZE: [f32; 2] = [900.0, 640.0];
 /// The smallest the user can make it (a small screen can make it smaller still).
 pub const MIN_SIZE: [f32; 2] = [620.0, 420.0];
-/// Room kept free around the window on the screen.
-const SCREEN_MARGIN: f32 = 12.0;
 /// Height of the tab row.
 const TAB_H: f32 = 30.0;
 /// Room on each side of a tab's label: the most that lets every tab fit the row (long names, as
@@ -78,46 +76,16 @@ const TAB_PADS: [f32; 3] = [12.0, 9.0, 7.0];
 /// The same in the new look, where the tabs are keys.
 const DENSE_TAB_PADS: [f32; 3] = [15.0, 12.0, 10.0];
 
-/// The sizes the Settings window opens at and may be resized between on `screen`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WindowSize {
-    pub default: egui::Vec2,
-    pub min: egui::Vec2,
-    pub max: egui::Vec2,
+/// The size the Settings window opens at until the user gives it one: [`DEFAULT_SIZE`], widened to `tabs_w`, the room
+/// its row of tabs takes.
+pub fn opens_at(tabs_w: f32) -> egui::Vec2 {
+    let tabs_w = if tabs_w.is_finite() { tabs_w.ceil() } else { 0.0 };
+    egui::vec2(DEFAULT_SIZE[0].max(tabs_w), DEFAULT_SIZE[1])
 }
 
-/// The Settings window's sizes on `screen`: `saved` (the size the user left it at, else
-/// [`DEFAULT_SIZE`], widened to `tabs_w`, the room its row of tabs takes) within [`MIN_SIZE`] and
-/// the screen. A saved size that is no size at all (NaN, negative: a hand-edited settings file),
-/// or the old default nobody chose, is the default.
-pub fn window_size(screen: egui::Rect, saved: Option<[f32; 2]>, tabs_w: f32) -> WindowSize {
-    let finite = |v: f32| v.is_finite() && v > 0.0;
-    let max = egui::vec2(
-        if finite(screen.width()) { (screen.width() - 2.0 * SCREEN_MARGIN).max(200.0) } else { DEFAULT_SIZE[0] },
-        if finite(screen.height()) { (screen.height() - 2.0 * SCREEN_MARGIN).max(160.0) } else { OLD_DEFAULT_SIZE[1] },
-    );
-    let min = egui::vec2(MIN_SIZE[0], MIN_SIZE[1]).min(max);
-    let fresh = [DEFAULT_SIZE[0].max(if finite(tabs_w) { tabs_w.ceil() } else { 0.0 }), DEFAULT_SIZE[1]];
-    let want = saved.filter(|[w, h]| finite(*w) && finite(*h) && [*w, *h] != OLD_DEFAULT_SIZE).unwrap_or(fresh);
-    let default = egui::vec2(want[0], want[1]).max(min).min(max);
-    WindowSize { default, min, max }
-}
-
-/// Keeps the Settings window's `size` (as the user left it) for the next time it opens. A window
-/// still at the size it opened at (`opened`) when nothing was saved was not sized by the user:
-/// nothing is kept, so it follows the default (a new tab, another language, another screen).
-pub fn remember_size(app: &mut LccApp, size: egui::Vec2, opened: egui::Vec2) {
-    let saved = app.ui.settings.settings_size;
-    let differs = |a: egui::Vec2, [w, h]: [f32; 2]| (w - a.x).abs() > 0.5 || (h - a.y).abs() > 0.5;
-    if size.x.is_finite()
-        && size.y.is_finite()
-        && size.x > 0.0
-        && size.y > 0.0
-        && saved.is_none_or(|kept| differs(size, kept))
-        && (saved.is_some() || differs(size, [opened.x, opened.y]))
-    {
-        app.ui.settings.settings_size = Some([size.x.round(), size.y.round()]);
-    }
+/// The size the user gave it: `saved`, unless that is the old default, which nobody chose.
+pub fn chosen_size(saved: Option<[f32; 2]>) -> Option<[f32; 2]> {
+    saved.filter(|size| *size != OLD_DEFAULT_SIZE)
 }
 
 /// The width (points) the Settings window's row of tabs takes with the most room around each
@@ -611,6 +579,17 @@ pub(crate) fn memory_choices(current: u32, auto: usize, max: usize) -> Vec<(u32,
     opts
 }
 
+/// A hint beside the keys of a row that wraps: on a line of its own when the keys leave no room for it (it would wrap
+/// into the sliver left, a letter a line).
+fn hint_beside(ui: &mut egui::Ui, t: &Tokens, text: &str) {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let wide = ui.painter().layout_no_wrap(crate::i18n::tr(text).to_string(), font, t.text).size().x;
+    if ui.layout().main_wrap() && wide > ui.available_size_before_wrap().x {
+        ui.end_row();
+    }
+    hint(ui, t, text);
+}
+
 pub(super) fn hint(ui: &mut egui::Ui, t: &Tokens, text: &str) {
     if let Some(look) = crate::look::dense(ui)
         && crate::dialog_frame::in_form(ui)
@@ -748,7 +727,8 @@ fn shortcuts_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             let _ = app.run("app.keymapExport", serde_json::json!({}));
         }
     });
-    super::keymap::body(app, ui, t);
+    let room = ui.available_width();
+    super::keymap::body(app, ui, t, room);
 }
 
 // ------------------------------------------------------------------------------------- General
@@ -819,7 +799,7 @@ fn general_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 let _ = app.run("app.newLibrary", json!({}));
             }
             if !can {
-                hint(ui, t, crate::i18n::tr("not available here"));
+                hint_beside(ui, t, "not available here");
             }
         });
         // where libraries are folders to choose from (not in the browser, which keeps one)
@@ -1379,7 +1359,11 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             Some(c) => profile_options(&camera).iter().find(|(o, _)| o == c).map(|(_, n)| n.clone()).unwrap_or_else(|| c.clone()),
         };
         let mut pick: Option<Option<String>> = None;
-        let r = crate::widgets::combo_box(&id).width(combo_w(ui, 240.0)).selected_text(shown).show_ui(ui, |ui| {
+        // (as wide as the name, up to the room there is: a profile may be named at any length)
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let whole = ui.painter().layout_no_wrap(shown.clone(), font, t.text).size().x + 34.0;
+        let w = combo_w(ui, whole.max(240.0).min(ui.available_width().max(60.0)));
+        let r = crate::widgets::combo_box(&id).width(w).truncate().selected_text(&shown).show_ui(ui, |ui| {
             if ui.pick_label(current.is_none(), &none_label).clicked() {
                 pick = Some(None);
             }
@@ -1390,6 +1374,7 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             }
         });
         register(ui.ctx(), format!("combo:{id}"), r.response.rect);
+        crate::text_field::whole_text(ui, &r.response, &shown, 32.0);
         pick
     };
     row(ui, t, crate::i18n::tr("All cameras"), |ui| {
@@ -1433,6 +1418,9 @@ fn import_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 let mut text: String = ui.data(|m| m.get_temp(id)).unwrap_or(value.clone());
                 let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text(crate::i18n::tr(hint_text)).desired_width(combo_w(ui, 240.0)));
                 register(ui.ctx(), format!("field:settings.{key}"), r.rect);
+                if text.is_empty() {
+                    crate::text_field::whole_hint(ui, &r, crate::i18n::tr(hint_text));
+                }
                 if r.lost_focus() && text.trim() != value {
                     let _ = app.run("library.preferences", json!({"import": {key: text.trim()}}));
                 }
@@ -2247,7 +2235,7 @@ if r.clicked() {
 app.ui.settings.display_profile.clear();
 }
 if !can {
-hint(ui, t, crate::i18n::tr("not available here"));
+hint_beside(ui, t, "not available here");
 }
 });
 if let Some(e) = &app.display_error {
@@ -2826,7 +2814,9 @@ pub(crate) fn can_switch_library(app: &LccApp) -> Result<(), String> {
     if app.session.restore_running() {
         return Err("wait for the restore to finish before switching catalogs".into());
     }
-    if app.session.backup_running() {
+    // (a catalog an internal error left half changed waits for the backup to end to be opened again; opening another one
+    // is not held back by it: the switch stops the backup and writes nothing of that catalog)
+    if app.session.backup_running() && !app.session.is_torn() {
         return Err("wait for the backup to finish, or cancel it, before switching catalogs".into());
     }
     Ok(())

@@ -12,8 +12,8 @@ pub struct GenfillUi {
     pub plan: Option<(u64, Value)>,
     pub key_input: std::collections::BTreeMap<String, String>,
     pub preview: Option<(u64, egui::TextureHandle, [usize; 2])>,
-    pub providers: Option<(std::time::Instant, Vec<Value>)>,
-    pub results: Option<(std::time::Instant, u64, Vec<Value>)>,
+    pub providers: Option<(web_time::Instant, Vec<Value>)>,
+    pub results: Option<(web_time::Instant, u64, Vec<Value>)>,
 }
 
 impl std::fmt::Debug for GenfillUi {
@@ -30,7 +30,7 @@ fn providers(app: &mut LccApp) -> Vec<Value> {
     }
     let list: Vec<Value> =
         app.session.execute("genfill.providers", &json!({})).ok().and_then(|v| v.field("providers").as_array().cloned()).unwrap_or_default();
-    app.ui.genfill.providers = Some((std::time::Instant::now(), list.clone()));
+    app.ui.genfill.providers = Some((web_time::Instant::now(), list.clone()));
     list
 }
 
@@ -85,7 +85,7 @@ pub fn detect_objects(app: &mut LccApp, p: &Value) -> Result<Value, String> {
 }
 
 fn not_on_photo(app: &mut LccApp, photo: lcc_catalog::PhotoId) -> Vec<Value> {
-    let fresh = |at: &std::time::Instant| at.elapsed() < std::time::Duration::from_secs(2);
+    let fresh = |at: &web_time::Instant| at.elapsed() < std::time::Duration::from_secs(2);
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -100,7 +100,7 @@ fn not_on_photo(app: &mut LccApp, photo: lcc_catalog::PhotoId) -> Vec<Value> {
         _ => {
             let list: Vec<Value> =
                 app.session.execute("genfill.results", &json!({})).ok().and_then(|v| v.field("results").as_array().cloned()).unwrap_or_default();
-            app.ui.genfill.results = Some((std::time::Instant::now(), key, list.clone()));
+            app.ui.genfill.results = Some((web_time::Instant::now(), key, list.clone()));
             list
         }
     };
@@ -108,7 +108,7 @@ fn not_on_photo(app: &mut LccApp, photo: lcc_catalog::PhotoId) -> Vec<Value> {
 }
 
 fn ago(made: u64) -> String {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let s = now.saturating_sub(made);
     match s {
         0..120 => crate::i18n::tr("just now").to_string(),

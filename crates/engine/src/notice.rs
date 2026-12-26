@@ -3,6 +3,74 @@
 //! Every notice is also logged in English as it is queued ([`crate::Session::notify`]): that
 //! log line is all the MCP server shows, since it never takes the queue (bounded at 64).
 
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// An AI model the app carries on without when it can't be loaded, so nothing else would say
+/// so ([`Notice::ModelRefused`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusedModel {
+    /// Subject and Background masks fall back to the built-in method.
+    Subject,
+    /// Depth Range masks select nothing; Lens Blur estimates depth from the subject.
+    Depth,
+    /// Sky and Landscape selections fall back to the photo analysis.
+    Scene,
+    /// AI search and what is built on its index stop working.
+    Search,
+}
+
+/// The latest failure to load one model, written by whichever thread loads it. The user is told
+/// once: again only for another reason or folder, or after the model has loaded in between.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Refusal(Arc<Mutex<Option<Refused>>>);
+
+#[derive(Debug)]
+struct Refused {
+    model: RefusedModel,
+    why: String,
+    folder: String,
+    told: bool,
+}
+
+impl Refusal {
+    pub(crate) fn set(&self, model: RefusedModel, why: &str, folder: &Path) {
+        let folder = folder.display().to_string();
+        let why = why.replace(&format!("{folder}{}", std::path::MAIN_SEPARATOR), "");
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if slot.as_ref().is_some_and(|r| r.why == why && r.folder == folder) {
+            return;
+        }
+        let new = Refused { model, why, folder, told: false };
+        log::warn!("{}", new.notice().english());
+        *slot = Some(new);
+    }
+
+    /// The model loaded, or is no longer the one in use.
+    pub(crate) fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Why the model in use doesn't load (`None`: it does, or nothing has tried).
+    pub(crate) fn why(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|r| r.why.clone())
+    }
+
+    /// The notice not handed out yet.
+    pub(crate) fn take_untold(&self) -> Option<Notice> {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let r = slot.as_mut().filter(|r| !r.told)?;
+        r.told = true;
+        Some(r.notice())
+    }
+}
+
+impl Refused {
+    fn notice(&self) -> Notice {
+        Notice::ModelRefused { model: self.model, why: self.why.clone(), folder: self.folder.clone() }
+    }
+}
+
 /// One thing to tell the user ([`crate::Session::take_notices`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
@@ -15,6 +83,8 @@ pub enum Notice {
     /// Changes from the device `device` are stamped about `minutes` minutes in the future: they
     /// are held back (not lost) until this device's clock catches up, so its clock is wrong.
     SyncHeldFuture { device: String, minutes: u64 },
+    /// The files of an installed AI model in `folder` were refused or couldn't be loaded (`why`).
+    ModelRefused { model: RefusedModel, why: String, folder: String },
 }
 
 impl Notice {
@@ -30,6 +100,20 @@ impl Notice {
             Notice::SyncHeldFuture { device, minutes } => format!(
                 "Changes from {device} are dated {minutes} minutes in the future, so they are held back until then. Set the clock on {device} to the right time."
             ),
+            Notice::ModelRefused { model, why, folder } => match model {
+                RefusedModel::Subject => format!(
+                    "The Subject model couldn't be loaded ({why}), so Subject and Background masks use the simpler built-in method. To fix it, delete {folder} and download the model again in Settings ▸ AI Models."
+                ),
+                RefusedModel::Depth => format!(
+                    "The depth model couldn't be loaded ({why}), so Depth Range masks select nothing and Lens Blur estimates depth from the subject. To fix it, delete {folder} and download the model again in Settings ▸ AI Models."
+                ),
+                RefusedModel::Scene => format!(
+                    "The sky and landscape model couldn't be loaded ({why}), so those masks use the built-in photo analysis. To fix it, delete {folder} and download the model again in Settings ▸ AI Models."
+                ),
+                RefusedModel::Search => format!(
+                    "The search model in {folder} couldn't be loaded ({why}), so AI search and the features that use it don't work. To fix it, remove the model in Settings ▸ AI Models and download it again."
+                ),
+            },
         }
     }
 }
@@ -37,7 +121,11 @@ impl Notice {
 impl crate::Session {
     /// Notices not handed out yet (each is handed out once).
     pub fn take_notices(&mut self) -> Vec<Notice> {
-        std::mem::take(&mut self.notices)
+        let mut out = std::mem::take(&mut self.notices);
+        // (models are loaded on render and job threads, which have no session to tell)
+        let models = [&self.segmenter.subject.refusal, &self.segmenter.depth.refusal, &self.segmenter.scene.refusal, &self.ml.refusal];
+        out.extend(models.into_iter().filter_map(Refusal::take_untold));
+        out
     }
 
     /// Queues a notice for the user (an equal one still waiting is not repeated).

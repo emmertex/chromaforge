@@ -1,7 +1,13 @@
 use crate::{LccApp, module, panels, state};
 
+/// The window's edges in Classic and Compact: the top bar and module bar over every module and the Import tab, then the
+/// module's own columns and toolbar. The Import tab lays out its columns and toolbar itself.
 pub(crate) fn edges(app: &mut LccApp, ui: &mut egui::Ui, ctx: &egui::Context) -> &'static dyn module::Module {
-    module::sync(app);
+    let importing = crate::import_tab::showing(app);
+    // in the Import tab the view and the right panel say nothing about the module: it is Library's until the tab is left
+    if !importing {
+        module::sync(app);
+    }
     // Visualize Spots is a view of the Remove tool in Develop: it goes with the tool or the module
     if app.ui.visualize_spots && !(app.ui.right == state::RightPanel::Remove && app.ui.module == module::ModuleId::Develop) {
         app.ui.visualize_spots = false;
@@ -15,6 +21,9 @@ pub(crate) fn edges(app: &mut LccApp, ui: &mut egui::Ui, ctx: &egui::Context) ->
         module::module_bar(app, ui);
     }
     panels::library_problem::banner(app, ui);
+    if importing {
+        return m;
+    }
     let (has_left, has_right) = (left_shown(app, m), right_shown(app, m));
     let pair = (has_left && has_right).then(|| ui.max_rect().width());
     if has_right {

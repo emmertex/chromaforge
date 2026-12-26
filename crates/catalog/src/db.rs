@@ -52,6 +52,14 @@ pub struct PhotoFacts {
     pub content_hash: Option<String>,
     #[serde(default)]
     pub meta: FactsMeta,
+    /// Browsed, not in the library; and its capture time, else its file's date: what tells a browsed photo without a
+    /// hash from another file at its path (the engine's cache key).
+    #[serde(default)]
+    pub local: bool,
+    #[serde(default)]
+    pub captured: Option<String>,
+    #[serde(default)]
+    pub captured_fallback: Option<String>,
 }
 
 /// The regions of a photo's metadata.
@@ -123,6 +131,8 @@ pub(crate) fn dberr<E: Into<redb::Error> + std::fmt::Display>(e: E) -> CatalogEr
     let msg = format!("{DB_FILE}: {e}");
     let damaged = match e.into() {
         redb::Error::Corrupted(_) => true,
+        // (told by the kind, never by the text)
+        redb::Error::Io(io) if io.kind() == std::io::ErrorKind::StorageFull => return CatalogError::StorageFull(msg),
         redb::Error::Io(io) => io.kind() == std::io::ErrorKind::InvalidData,
         _ => false,
     };
@@ -229,6 +239,7 @@ impl<'a> Stored<'a> {
             index: _,
             smart_previews: _,
             publish_services: _,
+            suspect: _,
         } = c;
         Stored { photos, albums, stacks, previews, remote, vignetting_maps, head: Head::of(c) }
     }
@@ -2273,7 +2284,7 @@ mod tests_store {
         fill(&mut j, &mut c, 12);
         let op = vignetting_op();
         c.apply(op.clone()).unwrap();
-        j.append(&[op]).unwrap();
+        j.append(&c, &[op]).unwrap();
         j.snapshot(&c).unwrap();
         (s, c)
     }

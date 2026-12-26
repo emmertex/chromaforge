@@ -305,8 +305,14 @@ pub fn lens_for_bytes(bytes: &[u8], picked: Option<&crate::lens_profiles::GivenL
 /// ([`lcc_codecs::read_header`], which refuses truncated files but can't see damage inside
 /// compressed data that is all there: such a file imports and shows as unreadable when rendered).
 pub fn probe_bytes(name: &str, bytes: &[u8]) -> Result<ProbeInfo, String> {
-    let content_hash = Some(lcc_preview::hash_bytes(bytes).to_string());
-    let sha1 = Some(lcc_hash::sha1_bytes(bytes).to_hex());
+    probe_bytes_hashed(name, bytes, true)
+}
+
+/// [`probe_bytes`], with the content hash and SHA-1 only when `hashed`: a browse's header probe
+/// ([`fs_browse_probe`]) hashes nothing, since its bytes may be a sparse read of the file.
+pub fn probe_bytes_hashed(name: &str, bytes: &[u8], hashed: bool) -> Result<ProbeInfo, String> {
+    let content_hash = hashed.then(|| lcc_preview::hash_bytes(bytes).to_string());
+    let sha1 = hashed.then(|| lcc_hash::sha1_bytes(bytes).to_hex());
     if crate::import::is_video_name(name) {
         // A video clip: catalogued as MediaKind::Video. Its stream facts (size, duration, codec) come from
         // the video backend's probe, which fills `Photo::video`; until then it is described by its file only.
@@ -1243,7 +1249,7 @@ pub fn film_inputs_lookup(path: &str, options: LoadOptions) -> FilmLookup {
 /// [`film_inputs_lookup`] against `memo`: the process's own is the only one outside a test, and a test's is what lets the
 /// memo's bound be driven past its cap without every other test's files in it. The cap is set here and nowhere else.
 fn film_inputs_lookup_in(memo: &FilmMemo, path: &str, options: LoadOptions) -> FilmLookup {
-    film_inputs_lookup_with(memo, path, options, crate::camera_profiles::cache_key(), std::time::Instant::now, || {})
+    film_inputs_lookup_with(memo, path, options, crate::camera_profiles::cache_key(), web_time::Instant::now, || {})
 }
 
 /// [`film_inputs_lookup_in`] with the installed camera profiles' key (`profiles`), `clock` for the time and `after_stat`
@@ -1254,7 +1260,7 @@ fn film_inputs_lookup_with(
     path: &str,
     options: LoadOptions,
     profiles: u64,
-    clock: impl Fn() -> std::time::Instant,
+    clock: impl Fn() -> web_time::Instant,
     after_stat: impl FnOnce(),
 ) -> FilmLookup {
     let Some(stamp) = file_stamp(path) else { return FilmLookup::Unread };
@@ -1294,7 +1300,7 @@ pub const UNDECODABLE_RETRY: std::time::Duration = std::time::Duration::from_sec
 /// never that it could not be read), when, and whether the stamp it was made under can tell the file's rewrites apart.
 struct Remembered {
     found: FilmLookup,
-    at: std::time::Instant,
+    at: web_time::Instant,
     tells_rewrites: bool,
 }
 
@@ -1310,7 +1316,7 @@ impl Remembered {
 
     /// What was found, unless it has aged out at `now` (strictly inside the interval it is believed; at the interval the
     /// file is asked again).
-    fn still_good_at(&self, now: std::time::Instant) -> Option<FilmLookup> {
+    fn still_good_at(&self, now: web_time::Instant) -> Option<FilmLookup> {
         match self.lasts() {
             Some(lasts) if now.saturating_duration_since(self.at) >= lasts => None,
             _ => Some(self.found.clone()),
@@ -1330,7 +1336,7 @@ impl FilmMemo {
         self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     /// What the memo says of `key` at `now`: nothing if it holds no entry or what it holds has aged out.
-    fn recall(&self, key: &str, now: std::time::Instant) -> Option<FilmLookup> {
+    fn recall(&self, key: &str, now: web_time::Instant) -> Option<FilmLookup> {
         self.entries().get(key)?.still_good_at(now)
     }
     #[cfg(test)]
@@ -1362,7 +1368,7 @@ fn film_inputs_remembered(
     cap: usize,
     key: String,
     tells_rewrites: bool,
-    clock: impl Fn() -> std::time::Instant,
+    clock: impl Fn() -> web_time::Instant,
     current: impl FnOnce() -> bool,
     look: impl FnOnce() -> FilmLookup,
 ) -> FilmLookup {
@@ -1647,7 +1653,7 @@ pub(crate) fn repair_decoded(raw: &mut lcc_raw::RawImage, bytes: &[u8], opts: &R
     let pixels = lcc_pipeline::meter::time("raw defects", || repair_pixels(raw, &opts));
     // single outlier photosites, replaced in the mosaic before anything is developed from it (#1345)
     if outliers {
-        let t = std::time::Instant::now();
+        let t = web_time::Instant::now();
         let n = raw.suppress_hot_pixels();
         lcc_pipeline::meter::add("raw hot pixels", t.elapsed());
         if lcc_pipeline::profiling() {
@@ -2012,7 +2018,8 @@ fn load_bytes_now(
                             &bytes,
                             lens_geometry.as_ref(),
                             embedded,
-                            options.colour,
+                            // (Calibrated camera colour is a choice for a photo without a camera profile)
+                            lcc_develop::CameraColour::Auto,
                             &mut trace,
                         )
                     });
@@ -2104,7 +2111,9 @@ fn load_bytes_now(
             let mut trace = crate::camera_preview::StartTrace::default();
             // (the photo's process's fit, as the starting colour beside it: `with_fit_gen` is per thread)
             let tone = crate::camera_preview::with_fit_gen(crate::camera_preview::FitGen::of_process(options.process), || {
-                crate::camera_preview::tone_without_profile(copy, own, &bytes, lens_geometry.as_ref(), lens.as_ref(), options.colour, &mut trace)
+                // (Auto, as in the fit before the starting colour)
+                let auto = lcc_develop::CameraColour::Auto;
+                crate::camera_preview::tone_without_profile(copy, own, &bytes, lens_geometry.as_ref(), lens.as_ref(), auto, &mut trace)
             });
             if lcc_pipeline::profiling() {
                 eprintln!("[profile] kept photo tone fitted beside the development in {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
@@ -3180,6 +3189,67 @@ pub(crate) fn probe_still_valid(path: &str, info: &ProbeInfo) -> bool {
     }
 }
 
+/// The Import tab's browse probe (issue #2522): a file described as [`fs_hooks`]' probe describes it, but a
+/// TIFF-based raw (CR2, NEF, ARW, DNG, ORF…) is read without the inside of its image data
+/// ([`crate::sparse_read`]) and not hashed (its bytes are not the file's). Anything else, or a raw whose directories
+/// don't parse or whose sparse read the probe refuses, is read whole by the full probe, and keeps the hashes that read
+/// gave: an import or Add to My Photos then need not read it again. An import reads a browsed file that has no
+/// hashes again with the full probe, so what joins the library carries its hashes.
+pub fn fs_browse_probe() -> FileProbe {
+    let (_, full) = fs_hooks();
+    Arc::new(move |path: &str| browse_probe_file(path, &full, || {}))
+}
+
+/// [`fs_browse_probe`] for one file. `full` is the whole-file probe it falls back on; `after_stamp` runs once the
+/// file's modification time has been taken and before anything is read (a seam for a test, as [`probe_file`]'s).
+///
+/// The time is taken BEFORE the read, as [`probe_file`] does: a file rewritten while it is read keeps the older time,
+/// so the next scan sees it as changed. The fallbacks to `full` carry this time too: never newer than the bytes read.
+fn browse_probe_file(path: &str, full: &FileProbe, after_stamp: impl FnOnce()) -> Result<ProbeInfo, String> {
+    let stamp = file_modified(path);
+    after_stamp();
+    if crate::import::is_video_name(path) || lcc_catalog::incoming::still_being_written(std::path::Path::new(path)) {
+        return full(path).map(|info| stamped(info, stamp));
+    }
+    // (the sparse buffer is the file's size, as the full probe's read: the same memory gate)
+    let len = std::fs::metadata(path).map(|m| usize::try_from(m.len()).unwrap_or(usize::MAX)).unwrap_or(0);
+    let permit = crate::memory::work_gate().acquire_for_job(len).map_err(|e| format!("{path}: {e}"))?;
+    let sparse = match crate::sparse_read::read(std::path::Path::new(path), crate::bounded_read::MAX_MEDIA_BYTES) {
+        Ok(Some(s)) => s,
+        // not a classic TIFF: the full probe (which takes its own permit), its hashes kept
+        Ok(None) => {
+            drop(permit);
+            return full(path).map(|info| stamped(info, stamp));
+        }
+        Err(e) => return Err(format!("{path}: {e}")),
+    };
+    // (as the full probe: a short file still being written is left for a later scan)
+    if lcc_catalog::incoming::declared_end_past(&sparse.bytes, sparse.bytes.len() as u64)
+        && lcc_catalog::incoming::recently_modified(std::path::Path::new(path))
+    {
+        return Err(format!("{path}: {}", lcc_catalog::incoming::STILL_BEING_WRITTEN));
+    }
+    let probed = {
+        let _computing = crate::memory::computing();
+        probe_bytes_hashed(path, &sparse.bytes, false)
+    };
+    match probed {
+        Ok(info) => Ok(stamped(info, stamp)),
+        // (a file the sparse read can't describe may still be one the whole file describes)
+        Err(_) => {
+            drop(sparse);
+            drop(permit);
+            full(path).map(|info| stamped(info, stamp))
+        }
+    }
+}
+
+/// `info` with the modification time taken before its file was read ([`browse_probe_file`]).
+fn stamped(mut info: ProbeInfo, stamp: Option<String>) -> ProbeInfo {
+    info.file_modified = stamp;
+    info
+}
+
 impl crate::Session {
     /// Install the filesystem file hooks (desktop, CLI, MCP headless), and on macOS the Apple Photos
     /// runner ([`crate::apple_photos::osascript`]; installed, not run).
@@ -3193,6 +3263,7 @@ impl crate::Session {
         self.media.reduced_loader = Some(fs_reduced_loader());
         self.media.draft_loader = Some(fs_draft_loader());
         self.media.file_probe = Some(p);
+        self.media.browse_probe = Some(fs_browse_probe());
         self.media.preview_loader = Some(fs_preview_loader());
         self.media.denoise.loader = Some(fs_pair_loader());
         #[cfg(target_os = "macos")]
@@ -6897,6 +6968,44 @@ pub(crate) mod tests {
             assert!(!probe_still_valid(&p, &info), "{name}: so the probe is not reused");
             // and an undisturbed probe is reusable
             let again = probe_file(&p, || {}).expect("probes again");
+            assert!(probe_still_valid(&p, &again), "{name}");
+        }
+    }
+
+    /// The browse probe (a sparse read, no hashes) records the file's time from before the read too: a raw rewritten at
+    /// the same size while it is read has another time by the next scan, so its probe is not reused.
+    #[test]
+    fn a_rewrite_during_the_browse_probe_is_seen_as_a_change_by_the_next_scan() {
+        let dir = lcc_testkit::TempDir::new("lc-files-browse-stamp-order");
+        let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let (_, full) = fs_hooks();
+        // a raw past the sparse read's minimum (read sparsely) and a small one (the whole-file fallback)
+        for (name, (w, h)) in [("big.dng", (1024usize, 1100usize)), ("small.dng", (64, 48))] {
+            let dng = |seed: u16| {
+                crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", crate::tests_browse_hashes::noise(w * h, seed), None, Default::default())
+            };
+            // (the rewrite writes the same bytes: what counts is the time it leaves)
+            let content = dng(300);
+            let rewrite = content.clone();
+            assert_eq!(content.len(), rewrite.len(), "{name}: the same size");
+            let path = dir.path().join(name);
+            std::fs::write(&path, &content).unwrap();
+            set_mtime(&path, t0).unwrap();
+            let p = path.to_string_lossy().into_owned();
+            let before = file_modified(&p);
+            let rewriting = path.clone();
+            let info = browse_probe_file(&p, &full, move || {
+                std::fs::write(&rewriting, &rewrite).unwrap();
+                set_mtime(&rewriting, t0 + std::time::Duration::from_secs(5)).unwrap();
+            })
+            .expect("the raw probes");
+            // (the sparse read hashes nothing; the whole-file fallback keeps the hash of the bytes it read, under the
+            // older time, so that probe is not reused either)
+            assert_eq!(info.content_hash.is_some(), name == "small.dng", "{name}: hashed only when read whole");
+            assert_eq!(info.file_modified, before, "{name}: the time is the one before the rewrite");
+            assert_ne!(file_modified(&p), before, "{name}: the file has another time now");
+            assert!(!probe_still_valid(&p, &info), "{name}: so the probe is not reused");
+            let again = browse_probe_file(&p, &full, || {}).expect("probes again");
             assert!(probe_still_valid(&p, &again), "{name}");
         }
     }

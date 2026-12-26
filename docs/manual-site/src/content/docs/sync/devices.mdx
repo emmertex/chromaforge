@@ -9,27 +9,37 @@ import { Aside } from '@astrojs/starlight/components';
 import Shot from '../../../components/Shot.astro';
 import NeedsImage from '../../../components/NeedsImage.astro';
 
-Paired devices on the same network sync directly. No account, no cloud.
+Paired devices sync directly, on the same network or over a VPN. No account, no cloud.
 
 <Shot name="settings-sync" alt="Settings ▸ Sync: this device's name and the search for devices on the network, before any device is paired" />
 
 <NeedsImage what="Settings ▸ Sync with a paired device online, the catalog syncing and the Collections table with its choices and pills" />
 
 ## Setup
-- Open **Settings ▸ Sync** on both devices; both must be on the same network. Devices appear under *Devices* while the tab is open.
+- Open **Settings ▸ Sync** on both devices. Devices on the same network appear under *Devices* while the tab is open; one on another network is [paired by its address](#devices-on-another-network-vpn).
 - **Name**: every device needs its own name. Change it at the top of the tab; a name another device already has is refused, with the reason next to the field.
 - **Pair**: click **Pair** beside the other device. Both screens show a six-digit code; click **Codes Match** on both. **Cancel** ends a pairing at any stage.
 - A paired device shows *Online* or *Offline*. *Not paired on the other device* means it was removed there: pair again.
 - **Remove…** forgets a device (you are asked first). It also stops syncing the open catalog with it.
-- Nothing found after ten seconds? The tab lists what to check: the same network (not a guest Wi-Fi), a firewall letting the app through (UDP port 5353), no VPN (a device that has an address is tried every minute, VPN or not).
+- Nothing found after ten seconds? The tab lists what to check: the same network (not a guest Wi-Fi), a firewall letting the app through (UDP port 5353), no VPN (a device that has an address is tried every minute, VPN or not). A device on another network is never listed: enter its address.
 
 ## Devices on another network (VPN)
-Devices find each other by announcing themselves on the local network, which does not cross a VPN such as Tailscale. For one of those, give the app its address by hand.
+Devices find each other by announcing themselves on the local network, which does not cross a VPN such as Tailscale. Pair such a device by its address, once.
 
-1. On the device to be reached, look under *This Device*, at **Address for other devices**: one line for each address of that machine, with its port, and a **Copy** button. The port is picked the first time and kept from then on (a new one only if another program has taken it).
-2. On the other device, type under *Devices*, in the **Address** field of that device, one of those lines, or a name in place of the IP address: `100.64.0.7:4711`, `desk.tailnet.ts.net:4711` or, for IPv6, `[fd7a:115c::1]:4711`. Press Return (or leave the field) to save it. An address that isn't a host and a port from 1 to 65535 is refused with the reason under the field; clear the field to remove the address.
+1. Open **Settings ▸ Sync** on both devices.
+2. On one of them, look under *This Device*, at **Address for other devices**: one line for each IPv4 address of that machine, with its port, and a **Copy** button (the app doesn't accept connections over IPv6). The port is picked the first time and kept from then on (a new one only if another program has taken it).
+3. On the other, type one of those lines under *Devices*, in **Device not listed? Enter its address:**, and click **Pair** or press Return. A name can stand in place of the IP address: `100.64.0.7:4711` or `desk.tailnet.ts.net:4711`.
+4. Compare the six-digit code and click **Codes Match** on both, as on a local network.
 
-The app tries the address once a minute when the device isn't found on the network, and shows it as *Online* while that works. Pairing and every connection are the same as on a local network: only a device you paired is accepted. A device only starts connections to devices it finds, so set the address on each of the two devices (each with the other's address and port).
+<NeedsImage what="Settings ▸ Sync with an address typed in the box for a device that isn't listed, and the addresses of this device (made-up ones) under This Device" />
+
+- An address that isn't a host and a port from 1 to 65535 is refused with the reason under the field. If the pairing fails, the tab says what to check: nothing answers at the address, the other device isn't looking (its Sync tab is closed), or the address is this device's own.
+- Both devices then remember each other's address: the one you typed on keeps what you typed, the other one keeps where the connection came from, unless it has an address for that device already.
+- It is in the **Address** field of each paired device, under *Devices*. Change it there if it changes; press Return (or leave the field) to save it, and clear the field to remove it.
+
+The app tries the address once a minute when the device isn't found on the network, and shows it as *Online* while that works. Only a device you paired is accepted.
+
+If the other device runs an older version of the app, it doesn't get this device's address by itself: type it into the **Address** field there. With an address on one side only, changes still travel both ways, but those made on the side without one can wait until the other side has something to send.
 
 ## Sync a catalog
 Under *This Catalog*, click **Sync with ‹device›…** and choose:
@@ -89,7 +99,7 @@ Hover a pill for the same in words.
 ## Not built yet
 - Virtual copies, versions and history, and the keyword tree don't travel.
 - Both devices need the same release of the app (the first two numbers of its version: 26.47.1 and 26.47.3 sync, 26.46 and 26.47 don't; the message names both versions), and their clocks within five minutes of each other. A change stamped more than five minutes ahead of this device's clock is held back until it is due, and a notice names the device it came from: set that device's clock right. Only the fields dated in the future wait (the rest of the photo's changes arrive at once), and held changes are kept, so nothing is lost, while a device whose clock ran far ahead can't make its edits win over everyone's later ones.
-- Devices on the same network find each other by themselves; across networks (a VPN) each needs the other's address typed in. Importing identical bytes a second time doesn't sync as a new photo.
+- Devices on the same network find each other by themselves; across networks (a VPN) you type an address once, to pair them. Importing identical bytes a second time doesn't sync as a new photo.
 
 ## Privacy
 - Only your paired devices are contacted. Remove every device in **Settings ▸ Sync** to stop. See [Privacy](../../platforms/settings-and-privacy/).

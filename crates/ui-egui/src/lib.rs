@@ -63,6 +63,7 @@ mod cull_scan;
 pub mod date_picker;
 pub mod dialog_frame;
 pub mod dialog_look;
+pub mod dialog_window;
 pub mod disk_delete;
 pub mod display_set;
 pub mod dng_update_task;
@@ -73,13 +74,16 @@ mod edit_in;
 pub mod email_photo;
 mod enhance_pump;
 pub mod enhance_ui;
+mod export_fit;
 pub mod export_module;
+mod export_picture;
 pub mod export_popup;
 mod export_preview;
 pub mod export_task;
 pub mod eye_strip;
 pub mod eyedropper;
 pub mod face_menu;
+mod film_queue;
 mod focus_scan;
 pub mod focus_watch;
 pub mod folder_poll;
@@ -143,6 +147,7 @@ pub mod print_ui;
 pub mod progress;
 mod quality_scan;
 pub mod rating;
+mod reach;
 pub mod read_originals;
 pub mod recheck;
 pub mod region;
@@ -181,6 +186,7 @@ pub mod timelapse_ui;
 pub mod titlebar;
 pub mod toast;
 pub mod tool_profiles;
+pub mod torn_notice;
 pub mod video_ui;
 pub mod video_view;
 pub mod view_state;
@@ -204,6 +210,8 @@ mod tests_adjustment_quality;
 mod tests_album_picker;
 #[cfg(test)]
 mod tests_album_remove;
+#[cfg(test)]
+mod tests_all_windows;
 #[cfg(test)]
 mod tests_appearance;
 #[cfg(test)]
@@ -230,6 +238,8 @@ mod tests_bulk_timing;
 mod tests_button;
 #[cfg(test)]
 mod tests_camera_colour;
+#[cfg(test)]
+mod tests_camera_profile_row;
 #[cfg(test)]
 mod tests_canvas_keys;
 #[cfg(test)]
@@ -268,6 +278,8 @@ mod tests_copy_paste_dialogs;
 #[cfg(test)]
 mod tests_crop_aspects;
 #[cfg(test)]
+mod tests_crop_corner_turn;
+#[cfg(test)]
 mod tests_crop_draw;
 #[cfg(test)]
 mod tests_crop_frame;
@@ -295,6 +307,8 @@ mod tests_curve;
 mod tests_date_picker;
 #[cfg(test)]
 mod tests_develop_panels;
+#[cfg(test)]
+mod tests_dialog_esc;
 #[cfg(test)]
 mod tests_dialog_fit;
 #[cfg(test)]
@@ -342,6 +356,8 @@ mod tests_extend_keys;
 #[cfg(test)]
 mod tests_eye_blink;
 #[cfg(test)]
+mod tests_film_queue;
+#[cfg(test)]
 mod tests_film_strip;
 #[cfg(test)]
 mod tests_filmstrip;
@@ -379,6 +395,8 @@ mod tests_hdr_zoom_cache;
 mod tests_help_links;
 #[cfg(test)]
 mod tests_histogram_drag;
+#[cfg(test)]
+mod tests_histogram_header;
 #[cfg(test)]
 mod tests_histogram_modes;
 #[cfg(test)]
@@ -518,11 +536,17 @@ mod tests_osd;
 #[cfg(test)]
 mod tests_overlay_on;
 #[cfg(test)]
+mod tests_panel_folds;
+#[cfg(test)]
+mod tests_panel_headers;
+#[cfg(test)]
 mod tests_panel_keys;
 #[cfg(test)]
 mod tests_panel_order;
 #[cfg(test)]
 mod tests_panel_restore;
+#[cfg(test)]
+mod tests_panel_shown;
 #[cfg(test)]
 mod tests_panel_widths;
 #[cfg(test)]
@@ -673,6 +697,8 @@ mod tests_tool_pan;
 mod tests_tool_profiles;
 #[cfg(test)]
 mod tests_tool_row;
+#[cfg(test)]
+mod tests_torn_notice;
 #[cfg(test)]
 mod tests_touch_feel;
 #[cfg(test)]
@@ -1253,6 +1279,8 @@ pub struct LccApp {
     pub headless_host: bool,
     /// Warnings to show one at a time (damaged settings files…, issue #103).
     pub notices: Vec<String>,
+    /// Those of [`LccApp::notices`] that are about an AI model, so their window is titled for it.
+    pub model_notices: Vec<String>,
     /// Quitting (or a catalog switch) was stopped to ask first: changes couldn't be saved, or tasks are running.
     pub quit_prompt: Option<QuitPrompt>,
     /// Quit Anyway was chosen: the window may close with unsaved changes.
@@ -1436,6 +1464,8 @@ pub struct LccApp {
     /// What the loupe's look-ahead was made for last (photo, stepping back, catalog revision,
     /// edge), so it is worked out again only when one of them changes ([`panels::detail`]).
     pub(crate) look_ahead_made_for: Option<(lcc_catalog::PhotoId, bool, u64, usize)>,
+    /// The order the loupe's filmstrip gets its thumbnails in ([`film_queue`]).
+    pub(crate) film_queue: film_queue::FilmQueue,
     /// The frame ([`render::Renderer::frame`]) in which a cell on screen or the loupe last lacked
     /// its first picture ([`LccApp::pictures_missing`]).
     pub pictures_missing_pass: Option<u64>,
@@ -1492,6 +1522,11 @@ pub struct LccApp {
     pub import: Option<import::ImportTask>,
     /// The last import's XMP warnings (File ▸ More Imports ▸ Import Warnings…).
     pub import_report: Option<import_report::Report>,
+    /// The notice that the engine opened the library again after an internal error, shown until it is dismissed
+    /// ([`torn_notice`]).
+    pub torn_notice: Option<torn_notice::TornNotice>,
+    /// Tasks that were stopped by such a reopen before its notice was up.
+    pub(crate) torn_stopped: Vec<torn_notice::StoppedTask>,
     /// The Find Duplicates window (Library ▸ Find Duplicates…).
     pub duplicates: Option<duplicates_ui::Finder>,
     /// Library ▸ Review Comments.
@@ -1596,6 +1631,8 @@ pub struct LccApp {
     /// The Export screen's preview's HDR texture ([`export_preview`]), while it has one: freed
     /// when the screen closes or the preview shows SDR.
     pub export_preview_hdr: Option<egui::TextureId>,
+    /// The Export tab's picture ([`export_picture`]).
+    pub(crate) export_picture: export_picture::Picture,
     /// The last GPU event told (`lcc_gpu::events_after`: the graphics card stopped
     /// responding, was restarted …).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -1794,10 +1831,12 @@ impl LccApp {
         if self.sync_catchup_armed {
             self.sync_catchup_armed = false;
             self.sync_catchup = self.session.selection.ids.iter().copied().collect();
+            self.renderer.sync_asked_settle();
         }
         for _ in 0..panels::grid::SYNC_THUMBS_PER_FRAME {
             let Some(id) = self.sync_catchup.pop_front() else { return };
             panels::grid::request_thumb(self, id, self.sync_thumb_px, panels::grid::SYNC_THUMB_PRIORITY);
+            self.renderer.note_sync_asked(id);
         }
         if !self.sync_catchup.is_empty() {
             ctx.request_repaint();
@@ -1835,6 +1874,8 @@ impl LccApp {
     }
 
     pub fn new(mut session: Session, services: Services) -> Self {
+        // the window shows the notice of a reopen after an internal error, and says when it is dismissed
+        session.set_torn_notice_by_window(true);
         if cfg!(test) {
             // unit tests never open the file manager or start other programs
             session.desktop = std::sync::Arc::new(lcc_engine::desktop::Recorder::default());
@@ -1874,6 +1915,7 @@ impl LccApp {
             deferred_tabs: Vec::new(),
             headless_host: false,
             notices: vec![],
+            model_notices: vec![],
             quit_prompt: None,
             quit_confirmed: false,
             task_drain: None,
@@ -1952,6 +1994,7 @@ impl LccApp {
             thumb_first: Default::default(),
             loupe_drawn: None,
             look_ahead_made_for: None,
+            film_queue: film_queue::FilmQueue::default(),
             pictures_missing_pass: None,
             prep_at: None,
             prep_backward: false,
@@ -1979,6 +2022,8 @@ impl LccApp {
             enhance: enhance_ui::EnhanceUi::default(),
             import: None,
             import_report: None,
+            torn_notice: None,
+            torn_stopped: Vec::new(),
             duplicates: None,
             review_comments: comments_ui::View::default(),
             scan: None,
@@ -2028,6 +2073,7 @@ impl LccApp {
             startup_update_check: false,
             hdr_display_sdr: false,
             export_preview_hdr: None,
+            export_picture: Default::default(),
             hdr_headroom: None,
             gpu_event_seen: 0,
             last_screen: egui::Vec2::ZERO,
@@ -2321,6 +2367,11 @@ impl LccApp {
         }
         if let Ok(v) = &r {
             edit_in::after_command(self, id, v);
+            // a command that brought photos in without reading them (Add to My Photos, Import
+            // Alternatives): the background reader reads their originals now, not at the next launch
+            if v.get("originalsToRead").and_then(Value::as_u64).is_some_and(|n| n > 0) {
+                read_originals::wake(self);
+            }
         }
         if r.is_ok() && matches!(id, "faces.splitUnknown" | "faces.maintain") {
             self.caches.faces_epoch = self.caches.faces_epoch.wrapping_add(1);
@@ -2420,7 +2471,7 @@ impl LccApp {
         if r.is_ok() && id == "mask.adjust" && self.ui.mask_overlay_auto {
             // Judge local adjustments on the photo: while a slider is at work nothing covers it, not even
             // an overlay switched on with O (it comes back when the slider rests)
-            self.ui.mask_adjusting_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(MASK_ADJUST_HIDE_MS));
+            self.ui.mask_adjusting_until = Some(web_time::Instant::now() + std::time::Duration::from_millis(MASK_ADJUST_HIDE_MS));
         }
         if r.is_ok() && matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate" | "mask.select") {
             // A picked mask with settings peeks its overlay for a moment so the user sees which mask is on (#1109)
@@ -2444,6 +2495,8 @@ impl LccApp {
                     Some(i18n::tr("Queued: it starts when the running preview build finishes").to_string())
                 }
                 "develop.autoSync" => Some(format!("{}: {}", i18n::tr("Auto Sync"), i18n::tr(if self.session.auto_sync { "On" } else { "Off" }))),
+                // Find Film Dust takes only so many marks: say when some were left out
+                "spot.findFilmDust" => r.as_ref().ok().and_then(film_dust_left_out),
                 // a vignetting calibration left off photos without a fitting reference (Apply, Sync, Paste)
                 "vignettingCalibration.apply" | "develop.sync" | "develop.paste" => {
                     let skipped = r
@@ -3281,7 +3334,7 @@ impl LccApp {
     pub fn shutdown(&mut self, timeout: std::time::Duration) -> bool {
         lcc_engine::gpu::begin_shutdown();
         #[cfg(not(target_arch = "wasm32"))]
-        let t0 = std::time::Instant::now();
+        let t0 = web_time::Instant::now();
         let stopped = self.renderer.shutdown(timeout);
         #[cfg(not(target_arch = "wasm32"))]
         let timeout = timeout.saturating_sub(t0.elapsed());
@@ -3383,6 +3436,10 @@ impl LccApp {
         // the Export screen's preview (its renders, its HDR texture) goes with the screen
         if !matches!(self.ui.dialog, Some(state::Dialog::Export { .. })) {
             export_preview::forget(self, ctx);
+        }
+        // the Export tab's picture goes with the tab
+        if self.ui.module != module::ModuleId::Export {
+            self.export_picture.forget();
         }
         // a session saved on the Export module opens on Library in the new look, where Export is a popup
         if self.ui.module == module::ModuleId::Export && self.compact() {
@@ -3672,6 +3729,7 @@ impl LccApp {
         }
         self.lap(&mut lap, "logic.cards");
         self.session.persist_if_dirty();
+        torn_notice::pump(self, ctx);
         self.lap(&mut lap, "logic.save");
         // an import being finished: kept in the library until done, taken up again after a restart
         if self.session.finishing_tick() {
@@ -4165,6 +4223,7 @@ impl LccApp {
 
     /// Frame timings once layout is done (`t0`: when layout started).
     fn end_frame(&mut self, ctx: &egui::Context, t0: f64) {
+        film_queue::settle(self, ctx);
         theme::set_ui_font_size(ctx, self.ui.settings.ui_font_size);
         theme::set_slider_layout(ctx, self.slider_layout());
         theme::set_compact(ctx, self.compact());
@@ -4351,6 +4410,7 @@ impl LccApp {
         i18n::set_language(self.ui.language);
         let ctx = ui.ctx().clone();
         widgets::sync_section_folds(&ctx, &mut self.ui.section_open);
+        dialog_frame::note_title_bar(&ctx, panels::topbar::title_bar_height(self, &ctx));
         shortcuts::set_active(self.ui.settings.keymap_set);
         motion::set(&ctx, self.ui.settings.reduce_motion);
         if !self.fonts_ready {
@@ -4417,21 +4477,12 @@ impl LccApp {
         // Order matters: earlier panels take the full edge (top bar spans the window; the tool strip,
         // right panels and left panel run to the bottom; the bottom bar sits between them).
         let touch = modern::on(self);
+        module::follow_undo(self);
         // the Import tab (Settings ▸ Import ▸ Cull before import) takes the window under the top bar
         import_tab::keep_in_step(self);
         let importing = import_tab::showing(self);
         let mut lap = now_ms();
-        let m = if importing && !touch {
-            panels::topbar::show(self, ui);
-            if module::edge_visible(self, module::Edge::Top) {
-                module::module_bar(self, ui);
-            }
-            module::get(self.ui.module)
-        } else if touch {
-            modern::edges(self, ui, &ctx)
-        } else {
-            shell::edges(self, ui, &ctx)
-        };
+        let m = if touch { modern::edges(self, ui, &ctx) } else { shell::edges(self, ui, &ctx) };
         let t = theme::Tokens::get(&ctx);
         let bg = if matches!(self.ui.view, state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Survey | state::ViewMode::Reference)
         {
@@ -4458,6 +4509,7 @@ impl LccApp {
         panels::second::show(self, &ctx);
         panels::notices::show(self, &ctx);
         import_report::show(self, &ctx);
+        torn_notice::show(self, &ctx);
         duplicates_ui::show(self, &ctx);
         comments_ui::show(self, &ctx);
         panels::dialogs::show(self, &ctx);
@@ -5516,6 +5568,8 @@ mod tests_phone_notice;
 #[cfg(test)]
 mod tests_pill_slider;
 #[cfg(test)]
+mod tests_worst_case;
+#[cfg(test)]
 mod window_list;
 
 /// Frames the window draws before the GPU device is made in the background ([`gpu_warm_up_due`]).
@@ -5571,6 +5625,15 @@ pub(crate) fn integrity_passed_message(done: &Value) -> String {
     }
 }
 
+/// What to say after Find Film Dust answered `reply`: that marks were left out, when some were.
+fn film_dust_left_out(reply: &Value) -> Option<String> {
+    match reply["skipped"].as_u64().unwrap_or(0) {
+        0 => None,
+        1 => Some(i18n::tr("Find Film Dust left out 1 mark: more than one run or one photo can take").to_string()),
+        n => Some(i18n::tr_format!("Find Film Dust left out {n} marks: more than one run or one photo can take", n = n)),
+    }
+}
+
 #[cfg(test)]
 mod tests_integrity_message {
     use serde_json::json;
@@ -5607,5 +5670,21 @@ mod tests_integrity_message {
         let said = super::integrity_passed_message(&two);
         assert_ne!(said, plain);
         assert!(said.contains('2') && !said.contains('3'), "the two that count: {said}");
+    }
+}
+
+#[cfg(test)]
+mod tests_left_out {
+    use serde_json::json;
+
+    use super::film_dust_left_out;
+
+    #[test]
+    fn find_film_dust_says_something_only_when_it_left_marks_out() {
+        let said = |v| film_dust_left_out(&v);
+        assert_eq!(said(json!({"skipped": 0})), None);
+        assert_eq!(said(json!({})), None);
+        assert!(said(json!({"skipped": 1})).is_some_and(|s| s.contains("1 mark:")));
+        assert!(said(json!({"skipped": 2})).is_some_and(|s| s.contains("2 marks:")));
     }
 }

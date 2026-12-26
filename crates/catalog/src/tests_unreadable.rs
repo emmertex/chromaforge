@@ -97,7 +97,7 @@ fn optimise_keeps_a_record_the_load_could_not_read() {
     let id = c.photos().next().unwrap().id;
     let op = Op::SetRating { id, rating: 4 };
     c.apply(op.clone()).unwrap();
-    j.append(&[op]).unwrap();
+    j.append(&c, &[op]).unwrap();
     j.snapshot(&c).unwrap();
     drop(j);
     assert_eq!(stored(s.path(), PHOTOS, key).as_deref(), Some(DAMAGED));
@@ -128,13 +128,13 @@ fn a_store_changed_by_another_writer_keeps_a_record_the_load_could_not_read() {
     let ids: Vec<PhotoId> = cb.photos().map(|p| p.id).collect();
     let op = Op::SetRating { id: ids[1], rating: 2 };
     cb.apply(op.clone()).unwrap();
-    b.append(&[op]).unwrap();
+    b.append(&cb, &[op]).unwrap();
     b.snapshot(&cb).unwrap();
     drop(b);
     // a is still on the generation it loaded
     let op = Op::SetRating { id: ids[2], rating: 3 };
     ca.apply(op.clone()).unwrap();
-    a.append(&[op]).unwrap();
+    a.append(&ca, &[op]).unwrap();
     let e = a.snapshot(&ca).expect_err("the whole rewrite is refused");
     assert!(e.to_string().contains("could not be read"), "{e}");
     drop(a);
@@ -171,7 +171,7 @@ fn the_scheduled_backup_keeps_a_record_the_load_could_not_read() {
     let id = c.photos().next().unwrap().id;
     let op = Op::SetRating { id, rating: 5 };
     c.apply(op.clone()).unwrap();
-    j.append(&[op]).unwrap();
+    j.append(&c, &[op]).unwrap();
     let made = j.backup_if_due(&c).unwrap();
     assert!(made.is_some(), "the backup is made");
     drop(j);
@@ -196,7 +196,7 @@ fn edit_save_reopen(dir: &Path) -> (LoadReport, LoadReport) {
     let id = c.photos().next().unwrap().id;
     let op = Op::SetRating { id, rating: 3 };
     c.apply(op.clone()).unwrap();
-    j.append(&[op]).unwrap();
+    j.append(&c, &[op]).unwrap();
     j.snapshot(&c).unwrap();
     drop(j);
     let (_, _, second) = open(dir);
@@ -279,7 +279,7 @@ fn the_counters_lie_past_the_ids_of_records_that_could_not_be_read() {
     for op in &ops {
         c.apply(op.clone()).unwrap();
     }
-    j.append(&ops).unwrap();
+    j.append(&c, &ops).unwrap();
     j.snapshot(&c).unwrap();
     drop(j);
     for (table, key) in [(PHOTOS, photo), (COLLECTIONS, album), (STACKS, stack)] {
@@ -320,7 +320,7 @@ fn a_misfiled_record_never_replaces_the_record_of_its_real_key() {
     assert!(c.albums().count() == 1 && c.stacks().count() == 1, "the misfiled records are not loaded");
     let op = Op::RenameAlbum { id: album, name: "Renamed".into() };
     c.apply(op.clone()).unwrap();
-    j.append(&[op]).unwrap();
+    j.append(&c, &[op]).unwrap();
     j.snapshot(&c).unwrap();
     drop(j);
     assert_ne!(stored(s.path(), COLLECTIONS, album.0), Some(real_album), "the real album was renamed");

@@ -39,12 +39,14 @@ pub struct Link {
 /// A fresh `xmp.did:` id (128 bits from the time, the process and `seed`).
 pub fn new_document_id(seed: &str) -> String {
     use std::hash::{BuildHasher, Hasher};
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let mut parts = [0u64; 2];
     for (i, p) in parts.iter_mut().enumerate() {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write(seed.as_bytes());
         h.write_u128(now);
+        // (the browser has no process ids: std panics there)
+        #[cfg(not(target_arch = "wasm32"))]
         h.write_u32(std::process::id());
         h.write_usize(i);
         *p = h.finish();

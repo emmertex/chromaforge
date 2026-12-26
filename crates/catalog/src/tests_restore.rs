@@ -82,7 +82,7 @@ fn world_with(tag: &str, extra: &[(&str, &[u8])]) -> World {
         let p = photo(&mut c, i);
         let op = Op::AddPhoto { photo: Box::new(p) };
         c.apply(op.clone()).unwrap();
-        j.append(&[op]).unwrap();
+        j.append(&c, &[op]).unwrap();
     }
     write(&lib, "people.json", b"people at the backup");
     write(&lib, "prefs.json", b"prefs at the backup");
@@ -109,7 +109,7 @@ fn world_with(tag: &str, extra: &[(&str, &[u8])]) -> World {
         let p = photo(&mut c, i);
         let op = Op::AddPhoto { photo: Box::new(p) };
         c.apply(op.clone()).unwrap();
-        j.append(&[op]).unwrap();
+        j.append(&c, &[op]).unwrap();
     }
     write(&lib, "people.json", b"people after the backup");
     write(&lib, "face-scanned.bin", b"scanned after the backup");
@@ -1427,7 +1427,7 @@ fn the_facts_of_a_staged_catalog_include_what_only_its_log_holds() {
         let id = p.id.0;
         let op = Op::AddPhoto { photo: Box::new(p) };
         c.apply(op.clone()).unwrap();
-        j.append(&[op]).unwrap();
+        j.append(c, &[op]).unwrap();
         id
     };
     let folded = add(&mut j, &mut c, 0);

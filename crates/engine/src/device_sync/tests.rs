@@ -246,6 +246,56 @@ fn an_address_is_set_checked_and_saved_and_the_port_is_kept() {
     assert_eq!(saved_port_and_address(&path), (Some(port as u16), None));
 }
 
+/// Two devices that never find each other (another multicast port each, as on two networks) pair by the address one of
+/// them types; a bad address is an error and starts nothing, and one where no device pairs says why by name.
+#[test]
+fn a_device_on_another_network_is_paired_by_its_address() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-pair-address");
+    let port = 35000 + (std::process::id() % 1000) as u16 * 2;
+    let (mut a, mut b) = (session(&dir, "a", port), session(&dir, "b", port + 1));
+    for s in [&mut a, &mut b] {
+        s.execute("sync.find", &json!({"on": true})).unwrap();
+    }
+    for p in [
+        json!({}),
+        json!({"address": null}),
+        json!({"address": 4711}),
+        json!({"address": ""}),
+        json!({"address": "tablet"}),
+        json!({"address": "tablet:0"}),
+    ] {
+        assert!(a.execute("sync.pairAddress", &p).is_err(), "{p}");
+        assert!(status(&mut a)["pairing"].is_null(), "{p}: no pairing starts");
+    }
+    let until = |s: &mut Session, stage: &str| {
+        let t = Instant::now();
+        loop {
+            let v = status(s);
+            if v["pairing"]["stage"] == stage {
+                return v;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "timed out waiting for {stage}: {v}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let (a_port, b_port) = (status(&mut a)["port"].as_u64().unwrap(), status(&mut b)["port"].as_u64().unwrap());
+    a.execute("sync.pairAddress", &json!({"address": format!("127.0.0.1:{a_port}")})).unwrap();
+    let v = until(&mut a, "failed");
+    assert_eq!(v["pairing"]["problem"], "itself", "{v}");
+    let address = format!("127.0.0.1:{b_port}");
+    let v = a.execute("sync.pairAddress", &json!({"address": format!(" {address} ")})).unwrap();
+    assert_eq!(v["pairing"]["incoming"], false, "{v}");
+    let (va, vb) = (until(&mut a, "confirm"), until(&mut b, "confirm"));
+    assert!(va["pairing"]["code"].is_string() && va["pairing"]["code"] == vb["pairing"]["code"], "{va} {vb}");
+    assert_eq!(va["found"], json!([]), "found on no network");
+    for s in [&mut a, &mut b] {
+        s.execute("sync.confirm", &json!({"accept": true})).unwrap();
+    }
+    let (va, vb) = (until(&mut a, "paired"), until(&mut b, "paired"));
+    assert_eq!(va["paired"][0]["address"], address.as_str());
+    assert_eq!(vb["paired"][0]["address"], format!("127.0.0.1:{a_port}"));
+}
+
 // ── in-process exchanges (no network): the catalogue side of sync ─────────────────────────────
 
 /// Runs the SHA-1 back-fill until nothing is left to hash.
@@ -1411,4 +1461,46 @@ fn previews_fetched_on_open_are_evicted_least_recently_viewed_first() {
     assert_eq!(l.kept.entries.keys().collect::<Vec<_>>(), vec![&p[1].0], "the preview held that no collection takes");
     let e = l.kept.entries[&p[1].0];
     assert!(e.viewed >= t0 && e.bytes == preview.len() as u64, "{e:?}");
+}
+
+/// What the replica in memory learned while the catalog tore is not in the library that is opened again, so it goes with
+/// the catalog: kept, its next look would take what the reopened library lacks for edits made here, and send them.
+#[test]
+fn a_torn_catalogs_replica_is_neither_saved_nor_kept() {
+    use lcc_catalog::fault::{self, Fault};
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-torn");
+    let (mut a, ap) = super::testing::offline(&dir, "a");
+    let (mut b, bp) = super::testing::offline(&dir, "b");
+    super::testing::offline_group(&mut a, &ap, &mut b, &bp);
+    let lib_dir = a.catalog_dir().unwrap().to_path_buf();
+    let tear = |s: &mut Session| {
+        fault::arm(Fault::PanicInApply);
+        let op = lcc_catalog::Op::RemoveAlbum { id: lcc_catalog::AlbumId(1) };
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.catalog.apply(op)));
+        fault::disarm();
+        assert!(r.is_err() && s.is_torn());
+        let lib = s.device_sync.lib.as_mut().unwrap();
+        lib.replica.invited.insert("told-while-torn".into());
+        lib.dirty = true;
+    };
+    let known = |s: &Session| s.device_sync.lib.as_ref().unwrap().replica.invited.contains("told-while-torn");
+    a.device_sync.lib.as_mut().unwrap().dirty = true;
+    super::flush(&mut a);
+    let saved = || std::fs::read(super::replica_path(&lib_dir)).unwrap();
+    let before = saved();
+
+    tear(&mut a);
+    super::flush(&mut a);
+    assert_eq!(saved(), before, "not saved while the catalog is torn");
+    assert!(a.reopen_torn_library().is_some());
+    super::ensure_lib(&mut a);
+    assert!(!known(&a), "the reopened library's replica is the one on disk");
+    super::flush(&mut a);
+
+    a.dismiss_torn_notice();
+    tear(&mut a);
+    a.close_library().unwrap();
+    a.open_library(dir.join("other-lib"), false).unwrap();
+    super::ensure_lib(&mut a);
+    assert_eq!(saved(), before, "nor when another library is opened after it");
 }

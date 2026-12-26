@@ -61,11 +61,11 @@ fn a_replayed_move_of_a_set_into_its_own_descendant_is_skipped() {
         let id = cat.alloc_album_id();
         let add = Op::AddAlbum { album: Album { folder: true, parent, ..Album::new(id, name) } };
         cat.apply(add.clone()).unwrap();
-        j.append(&[add]).unwrap();
+        j.append(&cat, &[add]).unwrap();
         ids.push(id);
         parent = Some(id);
     }
-    j.append(&[Op::MoveAlbum { id: ids[0], parent: Some(ids[2]) }]).unwrap();
+    j.append(&cat, &[Op::MoveAlbum { id: ids[0], parent: Some(ids[2]) }]).unwrap();
     j.flush().unwrap();
     drop(j);
     let (_, loaded, report) = Journal::open(Box::new(m)).unwrap();

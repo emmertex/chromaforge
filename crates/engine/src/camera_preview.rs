@@ -75,31 +75,46 @@ use lcc_raw::{
 /// `hold_level`), fitted tone curves are no steeper than a log-log slope of 4 between knots (`limit_elasticity`), and a
 /// Sony "12-bit uncompressed" ARW takes the 14-bit scale from its word layout, not its brightest sample.
 ///
-/// A photo on V1 to V15 keeps the fit of 32 ([`LOOK_VERSION_V14`]), so a saved edit never changes.
-pub const LOOK_VERSION: u32 = 33;
+/// A photo on V1 to V16 keeps the fit of 32 ([`LOOK_VERSION_V14`]), so a saved edit never changes.
+///
+/// 34: process V18's fit. It is the fit of 33 with the photo's own colour matrix held to the camera model's standard colour
+/// ([`standard_colour`], [`STANDARD_PULL`]) where the photo has too few colours to say what the others look like. A photo
+/// on V17 keeps the fit of 33 ([`LOOK_VERSION_V17`]).
+pub const LOOK_VERSION: u32 = 34;
 
-/// The fit of [`LOOK_VERSION`] 32, the last one processes V1 to V15 have.
+/// The fit of [`LOOK_VERSION`] 33, process V17's.
+pub const LOOK_VERSION_V17: u32 = 33;
+
+/// The fit of [`LOOK_VERSION`] 32, the last one processes V1 to V16 have.
 pub const LOOK_VERSION_V14: u32 = 32;
 
 /// Which camera-look fit a decode makes: the one of its photo's process. Processes V1 to V15 keep the fit of
 /// [`LOOK_VERSION_V14`] (the tone curve smoothed by its slope alone, no bound on its steepness), so an edit saved under
-/// them looks as it did; V17 takes the later fit changes (32).
+/// them looks as it did; V17 takes the fit of [`LOOK_VERSION_V17`], V18 the newest one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FitGen {
     V14,
+    V17,
     Current,
 }
 
 impl FitGen {
     /// The fit of process number `process` (`LoadOptions::process`).
     pub(crate) fn of_process(process: u32) -> FitGen {
-        if process >= lcc_develop::Process::V17.version().0 { FitGen::Current } else { FitGen::V14 }
+        if process >= lcc_develop::Process::V18.version().0 {
+            FitGen::Current
+        } else if process >= lcc_develop::Process::V17.version().0 {
+            FitGen::V17
+        } else {
+            FitGen::V14
+        }
     }
 
     /// The [`LOOK_VERSION`] this fit writes into a smart preview.
     pub(crate) fn look_version(self) -> u32 {
         match self {
             FitGen::V14 => LOOK_VERSION_V14,
+            FitGen::V17 => LOOK_VERSION_V17,
             FitGen::Current => LOOK_VERSION,
         }
     }
@@ -763,6 +778,23 @@ pub(crate) enum LookFrom {
     ProfileDefaultTone,
 }
 
+/// The colour the camera model's own matrices give ([`colorimetric_camera`]), as a matrix on the colours the look is
+/// fitted from: those are the raw's under the fallback `transform`, `M0 · wb0 · camera`, and the model's are
+/// `M1 · wb1 · camera`, so it is `M1 · diag(wb1 / wb0) · M0⁻¹`. `None` when the camera database has no such entry, or when
+/// the numbers give no finite matrix: the look is then fitted as before process V18.
+fn standard_colour(raw: &RawImage, transform: &CameraTransform) -> Option<Mat3> {
+    let entry = colorimetric_camera(raw)?;
+    let mut tags = raw.color.clone();
+    tags.illuminant = entry.illuminants;
+    tags.color_matrix = entry.color_matrix;
+    tags.forward_matrix = entry.forward_matrix;
+    let model = lcc_raw::color::camera_transform_of(&tags, lcc_raw::color::as_shot_white_of(&tags, raw.wb_multipliers));
+    let [r, g, b] =
+        std::array::from_fn(|c| f64::from(model.wb.get(c).copied().unwrap_or(1.0)) / f64::from(transform.wb.get(c).copied().unwrap_or(1.0)));
+    let standard = model.matrix.mul(&Mat3::diag(r, g, b)).mul(&transform.matrix.inverse()?);
+    standard.0.iter().flatten().all(|v| v.is_finite()).then_some(standard)
+}
+
 /// [`fit_preview`], saying where its look came from. `embedded`: the file's embedded lens correction, whose vignetting
 /// the render applies (see [`proxies`]).
 pub(crate) fn fit_preview_from(
@@ -785,7 +817,9 @@ pub(crate) fn fit_preview_from(
     // Sony's Dynamic Range Optimizer (on by default) brightens the camera JPEG's darker regions,
     // not the raw: keep the colour fitted to the JPEG, take the tone curve without DRO.
     let dro = lcc_raw::embedded_preview_dynamic_range_optimized(bytes) == Some(true);
-    let fitted = fit_look_with(&sensor, &reference, &clipped, colour.clone(), dro);
+    // process V18 on: what the photo's few colours leave open follows the camera model's standard colour
+    let standard = if fit_gen() == FitGen::Current { standard_colour(raw, transform) } else { None };
+    let fitted = fit_look_with(&sensor, &reference, &clipped, colour.clone(), standard, dro);
     let tone_only = |colour| {
         let unclipped = without_clipped(&sensor, &clipped);
         let bright = HighlightCheck { pairs: highlights(&sensor, &reference), dro, grey: true };
@@ -868,7 +902,7 @@ fn scaled_clip(ev: f64) -> f32 {
 /// [`fit_look_with`] for a photo without Sony's DRO.
 #[cfg(test)]
 fn fit_look(sensor: &Rgb32f, reference: &Rgb32f, clipped: &[bool], colour: Option<(Mat3, Option<HsvTable>)>) -> Option<CameraLook> {
-    fit_look_with(sensor, reference, clipped, colour, false)
+    fit_look_with(sensor, reference, clipped, colour, None, false)
 }
 
 /// The photo's look, refitted without the proxy pixels whose sensor values are clipped.
@@ -889,19 +923,29 @@ fn fit_look(sensor: &Rgb32f, reference: &Rgb32f, clipped: &[bool], colour: Optio
 /// replace a look fitted away from edges). A photo that had no look gets one when the search
 /// without the clipped pixels finds it, and otherwise the [`fit_partial`] look when that is clearly
 /// closer to the camera JPEG than the neutral fallback.
-fn fit_look_with(sensor: &Rgb32f, reference: &Rgb32f, clipped: &[bool], colour: Option<(Mat3, Option<HsvTable>)>, dro: bool) -> Option<CameraLook> {
+///
+/// `standard`: the camera model's standard colour ([`standard_colour`]), which the photo's own colour matrix is held to
+/// ([`fit_matrix`]).
+fn fit_look_with(
+    sensor: &Rgb32f,
+    reference: &Rgb32f,
+    clipped: &[bool],
+    colour: Option<(Mat3, Option<HsvTable>)>,
+    standard: Option<Mat3>,
+    dro: bool,
+) -> Option<CameraLook> {
     let unclipped = without_clipped(sensor, clipped);
     // from the proxies as they are: the retries' filters (clipped pixels, edges) don't remove them
     let bright = HighlightCheck { pairs: highlights(sensor, reference), dro, grey: false };
-    let Some((look, attempt)) = search_ordered(sensor, reference, colour.clone(), TONE_FITS, &bright) else {
+    let Some((look, attempt)) = search_ordered(sensor, reference, colour.clone(), standard, TONE_FITS, &bright) else {
         return unclipped
             .as_ref()
-            .and_then(|u| search_ordered(u, reference, colour, TONE_FITS, &bright))
+            .and_then(|u| search_ordered(u, reference, colour, standard, TONE_FITS, &bright))
             .map(|(look, _)| look)
-            .or_else(|| fit_partial(unclipped.as_ref().unwrap_or(sensor), reference, &bright));
+            .or_else(|| fit_partial(unclipped.as_ref().unwrap_or(sensor), reference, standard, &bright));
     };
     let Some(unclipped) = unclipped else { return Some(look) };
-    let refit = fit_attempt(&unclipped, reference, &colour, attempt, &bright);
+    let refit = fit_attempt(&unclipped, reference, &colour, standard, attempt, &bright);
     if refit.is_none() && lcc_pipeline::profiling() {
         eprintln!("[profile] camera look: no fit without the clipped pixels on the accepted attempt, keeping the fit on all pixels");
     }
@@ -1294,7 +1338,7 @@ fn fit_dng_tone(raw: &RawImage, bytes: &[u8], transform: &CameraTransform, lens:
     let bright = HighlightCheck { pairs: highlights(&sensor, &reference), dro: false, grey: false };
     let look = TONE_FITS.iter().find_map(|&tone| {
         [false, true].into_iter().find_map(|away_from_edges| {
-            fit_attempt(fit_on, &reference, &colour, Attempt { tone, profile: true, away_from_edges, dark: true }, &bright)
+            fit_attempt(fit_on, &reference, &colour, None, Attempt { tone, profile: true, away_from_edges, dark: true }, &bright)
         })
     });
     let Some(look) = look else { return refuse("fit") };
@@ -1854,7 +1898,7 @@ fn extend_tone(photo: &CameraTone, pooled: &CameraTone) -> CameraTone {
 /// A camera profile's colour model (matrix from white-balanced camera RGB, hue/saturation table)
 /// fitted to pairs pooled from many photos.
 pub(crate) fn fit_profile(pairs: &[([f64; 3], [f64; 3])]) -> Option<(Mat3, Option<HsvTable>)> {
-    let matrix = fit_matrix(pairs)?;
+    let matrix = fit_matrix(pairs, None)?;
     Some((matrix, fit_hue_sat(pairs, &matrix)))
 }
 
@@ -2130,8 +2174,20 @@ fn fit_tone_with_shadows(
     Some(candidate)
 }
 
-/// Ridge-regularised 3×3 chromaticity matrix (luminance-normalised RGB) on the training pairs.
-fn fit_matrix(pairs: &[([f64; 3], [f64; 3])]) -> Option<Mat3> {
+/// How strongly [`fit_matrix`] holds a photo's own matrix to the camera model's standard colour, as a share of the pairs'
+/// total weight. The directions of colour the photo shows plenty of outweigh it; the others follow it. Measured on Canon
+/// EOS 1300D photos of navy, white and skin, whose red had turned purple (38° off the camera JPEG): 8° off here, 15° at
+/// a third of it, 9° at three times it, where 7 of 22 photos of other cameras moved away from their JPEGs (2 here).
+const STANDARD_PULL: f64 = 3e-3;
+
+/// How strongly [`fit_matrix`] holds the matrix to the identity without a standard colour: only enough to solve it.
+const IDENTITY_PULL: f64 = 1e-4;
+
+/// Ridge-regularised 3×3 chromaticity matrix (luminance-normalised RGB) on the training pairs. A photo with few colours
+/// leaves some directions of colour open, and the least-squares matrix then sends every colour it doesn't show anywhere
+/// (red to purple): the ridge pulls to `standard`, the camera model's own colour ([`STANDARD_PULL`]), or without one a
+/// little to the identity ([`IDENTITY_PULL`]).
+fn fit_matrix(pairs: &[([f64; 3], [f64; 3])], standard: Option<Mat3>) -> Option<Mat3> {
     let mut gram = [[0.0; 3]; 3];
     let mut cross = [[0.0; 3]; 3];
     for (i, (x, y)) in pairs.iter().enumerate() {
@@ -2156,10 +2212,13 @@ fn fit_matrix(pairs: &[([f64; 3], [f64; 3])]) -> Option<Mat3> {
     if trace <= 0.0 || !condition.is_finite() || condition > 1e6 {
         return None;
     }
-    let regularization = trace * 1e-4;
+    let (towards, pull) = standard.map_or((Mat3::IDENTITY, IDENTITY_PULL), |s| (s, STANDARD_PULL));
+    let regularization = trace * pull;
     for i in 0..3 {
         gram[i][i] += regularization;
-        cross[i][i] += regularization;
+        for (sum, to) in cross[i].iter_mut().zip(towards.0[i]) {
+            *sum += regularization * to;
+        }
     }
     let matrix = Mat3(cross).mul(&Mat3(gram).inverse()?);
     matrix.0.iter().flatten().all(|v| v.is_finite() && v.abs() < 8.0).then_some(matrix)
@@ -2183,7 +2242,7 @@ fn fit_pairs_with(sensor: &Rgb32f, reference: &Rgb32f, colour: Option<(Mat3, Opt
 /// The look from [`search_ordered`] without its attempt.
 #[cfg(test)]
 fn fit_pairs_ordered(sensor: &Rgb32f, reference: &Rgb32f, colour: Option<(Mat3, Option<HsvTable>)>, order: &[ToneFit]) -> Option<CameraLook> {
-    search_ordered(sensor, reference, colour, order, &HighlightCheck { pairs: highlights(sensor, reference), dro: false, grey: false })
+    search_ordered(sensor, reference, colour, None, order, &HighlightCheck { pairs: highlights(sensor, reference), dro: false, grey: false })
         .map(|(look, _)| look)
 }
 
@@ -2218,6 +2277,7 @@ fn search_ordered(
     sensor: &Rgb32f,
     reference: &Rgb32f,
     colour: Option<(Mat3, Option<HsvTable>)>,
+    standard: Option<Mat3>,
     order: &[ToneFit],
     bright: &HighlightCheck,
 ) -> Option<(CameraLook, Attempt)> {
@@ -2226,7 +2286,7 @@ fn search_ordered(
         profiles.iter().find_map(|&profile| {
             [false, true].into_iter().find_map(|away_from_edges| {
                 let attempt = Attempt { tone, profile, away_from_edges, dark: false };
-                fit_attempt(sensor, reference, &colour, attempt, bright).map(|look| (look, attempt))
+                fit_attempt(sensor, reference, &colour, standard, attempt, bright).map(|look| (look, attempt))
             })
         })
     })
@@ -2236,17 +2296,20 @@ fn fit_attempt(
     sensor: &Rgb32f,
     reference: &Rgb32f,
     colour: &Option<(Mat3, Option<HsvTable>)>,
+    standard: Option<Mat3>,
     attempt: Attempt,
     bright: &HighlightCheck,
 ) -> Option<CameraLook> {
     let colour = if attempt.profile { colour.clone() } else { None };
-    fit_pairs_on(sensor, reference, colour, attempt.away_from_edges.then_some(EDGE_CONTRAST), attempt.tone, attempt.dark, bright)
+    fit_pairs_on(sensor, reference, colour, standard, attempt.away_from_edges.then_some(EDGE_CONTRAST), attempt.tone, attempt.dark, bright)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fit_pairs_on(
     sensor: &Rgb32f,
     reference: &Rgb32f,
     colour: Option<(Mat3, Option<HsvTable>)>,
+    standard: Option<Mat3>,
     edge_limit: Option<f32>,
     tone_fit: ToneFit,
     dark: bool,
@@ -2258,7 +2321,7 @@ fn fit_pairs_on(
     let candidates = match colour {
         Some(given) => vec![given],
         None => {
-            let matrix = fit_matrix(&pairs)?;
+            let matrix = fit_matrix(&pairs, standard)?;
             vec![(matrix, fit_hue_sat(&pairs, &matrix)), (matrix, None)]
         }
     };
@@ -2395,11 +2458,17 @@ fn rank_correlation_ties(pairs: &[([f64; 3], [f64; 3])]) -> f64 {
 /// and in gamma-encoded display values, and when the JPEG shows the same picture
 /// ([`PARTIAL_MIN_RANK_CORRELATION`]). There is no limit on its own error: it only has to be clearly
 /// closer to the camera JPEG than what the photo would get otherwise.
-fn fit_partial(sensor: &Rgb32f, reference: &Rgb32f, highlights: &HighlightCheck) -> Option<CameraLook> {
-    [None, Some(EDGE_CONTRAST)].into_iter().find_map(|edge_limit| fit_partial_on(sensor, reference, edge_limit, highlights))
+fn fit_partial(sensor: &Rgb32f, reference: &Rgb32f, standard: Option<Mat3>, highlights: &HighlightCheck) -> Option<CameraLook> {
+    [None, Some(EDGE_CONTRAST)].into_iter().find_map(|edge_limit| fit_partial_on(sensor, reference, standard, edge_limit, highlights))
 }
 
-fn fit_partial_on(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, highlights: &HighlightCheck) -> Option<CameraLook> {
+fn fit_partial_on(
+    sensor: &Rgb32f,
+    reference: &Rgb32f,
+    standard: Option<Mat3>,
+    edge_limit: Option<f32>,
+    highlights: &HighlightCheck,
+) -> Option<CameraLook> {
     // as for a known colour model: enough signal for the tone, but no monochrome reference
     let (pairs, bright) = collect_pairs(sensor, reference, 0.005, edge_limit, false)?;
     let related = rank_correlation(&pairs);
@@ -2411,7 +2480,7 @@ fn fit_partial_on(sensor: &Rgb32f, reference: &Rgb32f, edge_limit: Option<f32>, 
     }
     let spread = |y: &[f64; 3]| y.iter().copied().fold(f64::NEG_INFINITY, f64::max) - y.iter().copied().fold(f64::INFINITY, f64::min);
     let colourful = pairs.iter().filter(|(_, y)| spread(y) > 0.05).count() >= pairs.len() / 20;
-    let matrix = match colourful.then(|| fit_matrix(&pairs)).flatten() {
+    let matrix = match colourful.then(|| fit_matrix(&pairs, standard)).flatten() {
         Some(own) => Mat3(std::array::from_fn(|r| {
             std::array::from_fn(|c| Mat3::IDENTITY.0[r][c] + PARTIAL_MATRIX_WEIGHT * (own.0[r][c] - Mat3::IDENTITY.0[r][c]))
         })),
@@ -3060,7 +3129,7 @@ fn fit_tone(pairs: Vec<(f64, f64)>) -> Option<CameraTone> {
 fn bounded(knots: [[f32; 2]; 32], pairs: &[(f64, f64)]) -> Option<[[f32; 2]; 32]> {
     match fit_gen() {
         FitGen::V14 => Some(knots),
-        FitGen::Current => limit_elasticity(knots, pairs),
+        FitGen::V17 | FitGen::Current => limit_elasticity(knots, pairs),
     }
 }
 
@@ -4775,7 +4844,7 @@ mod tests {
     }
 
     /// Processes V1 to V9 keep the camera-look fit they had (LOOK 22): the two-population step of #1904 is not
-    /// bounded and the smoothed curve is not held at the fitted level, both only for V17's fit; the fit is chosen per
+    /// bounded and the smoothed curve is not held at the fitted level, both only for V17's fit and later ones; the fit is chosen per
     /// decode and put back after it.
     #[test]
     fn processes_v1_to_v9_keep_the_fit_of_look_22() {
@@ -4812,12 +4881,12 @@ mod tests {
         let new = with_smooth_tone(fitted.clone());
         let d = |l: &CameraLook| (l.tone.apply(0.18) / fitted.tone.apply(0.18)).ln();
         assert!(d(&old) < -0.02 && d(&new).abs() < 0.01, "V8 {:+.4}, V17 {:+.4} in log at grey", d(&old), d(&new));
-        // V1 to V14 keep the camera look staging has (LOOK 32); the newer fit is V17's
+        // V1 to V16 keep the fit of LOOK 32, V17 that of 33; the newest is V18's
         assert_eq!(
-            (FitGen::of_process(8), FitGen::of_process(14), FitGen::of_process(17), FitGen::of_process(1)),
-            (FitGen::V14, FitGen::V14, FitGen::Current, FitGen::V14)
+            [1, 8, 14, 16, 17, 18, 19].map(FitGen::of_process),
+            [FitGen::V14, FitGen::V14, FitGen::V14, FitGen::V14, FitGen::V17, FitGen::Current, FitGen::Current]
         );
-        assert_eq!((FitGen::V14.look_version(), FitGen::Current.look_version()), (LOOK_VERSION_V14, LOOK_VERSION));
+        assert_eq!([FitGen::V14, FitGen::V17, FitGen::Current].map(FitGen::look_version), [32, 33, LOOK_VERSION]);
     }
 
     /// Smoothing keeps a fitted curve's level: a smooth camera curve that bends down in log-log all
@@ -5320,7 +5389,7 @@ mod tests {
         assert_eq!((none.matrix.0, none.tone), (all.matrix.0, all.tone));
         // without clipped pixels the refit keeps the accepted attempt (here: all pixels, own colour, quantile tone)
         let check = HighlightCheck { pairs: highlights(&sensor, &reference), dro: false, grey: false };
-        let (_, attempt) = search_ordered(&sensor, &reference, None, TONE_FITS, &check).unwrap();
+        let (_, attempt) = search_ordered(&sensor, &reference, None, None, TONE_FITS, &check).unwrap();
         assert_eq!(attempt, Attempt { tone: ToneFit::Quantile, profile: false, away_from_edges: false, dark: false });
         assert!(without_clipped(&sensor, &[true; 3]).is_none(), "a mask of another size is ignored");
     }
@@ -5559,7 +5628,7 @@ mod tests {
         let mut reference = sensor.clone();
         reference.map_in_place(|p| displayed(p.map(f64::from), &neutral).map(|v| v as f32));
         let check = HighlightCheck { pairs: highlights(&sensor, &reference), dro: false, grey: false };
-        assert!(fit_partial(&sensor, &reference, &check).is_none(), "no clear gain over the fallback");
+        assert!(fit_partial(&sensor, &reference, None, &check).is_none(), "no clear gain over the fallback");
         // an unrelated picture
         for (i, p) in reference.data.iter_mut().enumerate() {
             *p = [0.05 + (i % 7) as f32 * 0.07, 0.05 + (i % 19) as f32 * 0.02, 0.05 + (i % 29) as f32 * 0.01];
@@ -6029,9 +6098,15 @@ mod tests {
         }
         let colour = Some((Mat3::IDENTITY, None));
         let check = HighlightCheck { pairs: highlights(&sensor, &reference), dro: false, grey: false };
-        let look =
-            fit_attempt(&sensor, &reference, &colour, Attempt { tone: ToneFit::Quantile, profile: true, away_from_edges: false, dark: true }, &check)
-                .expect("tone fitted");
+        let look = fit_attempt(
+            &sensor,
+            &reference,
+            &colour,
+            None,
+            Attempt { tone: ToneFit::Quantile, profile: true, away_from_edges: false, dark: true },
+            &check,
+        )
+        .expect("tone fitted");
         assert_eq!(look.matrix, Mat3::IDENTITY);
         assert!(look.hue_sat.is_none());
         let (fitted, default) = (ToneMap::camera(&look.tone, 0.0, 0.0, 0.0), ToneMap::new(0.0, 0.0, 0.0));
@@ -6481,7 +6556,7 @@ mod tests {
             *dst = p.map(|v| v * (0.6 + (y - 0.07) * 0.25) / y);
         }
         let neutral = luma(displayed([0.9; 3], &ToneMap::new(0.0, 0.0, 0.0)));
-        if let Some(look) = fit_look_with(&sensor, &reference, &vec![false; sensor.data.len()], None, true) {
+        if let Some(look) = fit_look_with(&sensor, &reference, &vec![false; sensor.data.len()], None, None, true) {
             let look = with_dro_off_tone(look);
             let tone = ToneMap::camera(&look.tone, 0.0, 0.0, 0.0);
             let correction = look.hue_sat.as_ref().and_then(HueSat::new);
@@ -6582,3 +6657,7 @@ mod one_clip_level_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests_few_colours.rs"]
+mod tests_few_colours;

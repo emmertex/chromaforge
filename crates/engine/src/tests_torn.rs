@@ -1,0 +1,317 @@
+//! A catalog an internal error left half changed is never saved, never written beside the originals, and the library is
+//! opened again from what is on disk; and what that costs the user is said, once, and not repeated for ever.
+
+use std::path::Path;
+
+use lcc_catalog::fault::{self, Fault};
+use lcc_catalog::{Op, PhotoId};
+use serde_json::{Value, json};
+
+use crate::torn::{LeftClosedWhy, TornEnd, TornState};
+use crate::{EngineError, ErrorKind, Session};
+
+/// An op batch whose second op fails, so the first has to be taken back.
+fn failing_batch(id: PhotoId, rating: u8) -> Op {
+    Op::Batch { ops: vec![Op::SetRating { id, rating }, Op::SetRating { id: PhotoId(987_654), rating: 1 }] }
+}
+
+/// A command that tears the catalog: its batch fails and the rollback of the first op fails too (a fault point), and it
+/// says nothing of it.
+fn tearing(s: &mut Session) -> crate::Result<Value> {
+    let id = s.selection.active.expect("an active photo");
+    fault::arm(Fault::RollbackFails);
+    let r = s.catalog.apply(failing_batch(id, 5));
+    assert!(r.is_err());
+    fault::disarm();
+    Ok(json!({"swallowed": true}))
+}
+
+fn files_of(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().is_file())
+        .filter(|e| ["catalog.log", "catalog.db", "catalog.snap"].contains(&e.file_name().to_string_lossy().as_ref()))
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), std::fs::read(e.path()).unwrap()))
+        .collect();
+    v.sort();
+    v
+}
+
+fn rating_of(s: &Session, id: PhotoId) -> u8 {
+    s.catalog.photo(id).unwrap().rating
+}
+
+fn torn_state(e: &EngineError) -> TornState {
+    match e {
+        EngineError::LibraryTorn { state, .. } => *state,
+        other => panic!("not a torn error: {other:?}"),
+    }
+}
+
+#[test]
+fn a_torn_batch_is_not_saved_and_the_library_is_opened_again() {
+    let (_src, lib, mut s) = crate::tests_library_state_files::used_library("torn-batch");
+    let id = s.selection.active.unwrap();
+    s.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    let generation = s.library_generation();
+    let on_disk = files_of(&lib);
+
+    let e = s.execute_fn("test.tear", tearing).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::LibraryTorn, "{e}");
+    assert_eq!(torn_state(&e), TornState::Reopened);
+    assert_eq!(e.wire_data(), Some(json!({"state": "reopened"})));
+
+    assert!(!s.is_torn(), "the reopened catalog is whole");
+    assert_ne!(s.library_generation(), generation, "a reopen is a new library generation, as every open");
+    assert_eq!(rating_of(&s, id), 2, "what the torn batch changed is gone, what was saved is there");
+    assert_eq!(files_of(&lib), on_disk, "nothing of the torn catalog reached the store or the log");
+    assert_eq!(s.take_torn_end(), Some(TornEnd::Reopened));
+    assert_eq!(s.take_torn_end(), None, "the window takes it once");
+    // the library works again
+    s.execute("photo.rate", &json!({"rating": 3})).unwrap();
+    s.close_library().unwrap();
+}
+
+#[test]
+fn a_panic_in_an_apply_is_a_tear_too() {
+    let (_src, lib, mut s) = crate::tests_library_state_files::used_library("torn-panic");
+    let id = s.selection.active.unwrap();
+    s.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    let on_disk = files_of(&lib);
+
+    fault::arm(Fault::PanicInApply);
+    let e = s.execute("photo.rate", &json!({"rating": 5})).unwrap_err();
+    fault::disarm();
+    assert_eq!(torn_state(&e), TornState::Reopened, "{e}");
+    assert_eq!(rating_of(&s, id), 2);
+    assert_eq!(files_of(&lib), on_disk);
+    s.close_library().unwrap();
+}
+
+#[test]
+fn a_catalog_that_only_failed_a_batch_whole_is_not_suspect() {
+    let (_src, _lib, mut s) = crate::tests_library_state_files::used_library("torn-clean-failure");
+    let id = s.selection.active.unwrap();
+    let before = rating_of(&s, id);
+    assert!(s.catalog.apply(failing_batch(id, 5)).is_err());
+    assert!(!s.is_torn(), "a failed batch the rollback took back whole changes nothing");
+    assert_eq!(rating_of(&s, id), before);
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    s.close_library().unwrap();
+}
+
+/// A nested command that ignores the error of a command that tore the catalog, with automatic sidecar writing on: the
+/// outermost command still ends in the reopen, and no sidecar is written.
+#[test]
+fn a_nested_command_that_ignores_the_tear_writes_no_sidecar() {
+    let (src, _lib, mut s) = crate::tests_library_state_files::used_library("torn-nested");
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    let has_sidecar = || std::fs::read_dir(&*src).unwrap().filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().ends_with(".xmp"));
+    let id = s.selection.active.unwrap();
+
+    let e = s
+        .execute_fn("test.outer", |s| {
+            // an ordinary change the command made (auto-write would write its sidecar) ...
+            s.execute("photo.rate", &json!({"rating": 5}))?;
+            // ... then a nested command that tears, whose error the outer one ignores ...
+            let _ = s.execute_fn("test.inner", tearing);
+            // ... and a further command, refused, whose error is ignored as well
+            let again = s.execute("photo.rate", &json!({"rating": 1}));
+            assert!(matches!(again, Err(EngineError::LibraryTorn { .. })), "{again:?}");
+            Ok(json!({}))
+        })
+        .unwrap_err();
+    assert_eq!(torn_state(&e), TornState::Reopened);
+    assert!(!has_sidecar(), "a sidecar was written from a torn catalog");
+    assert_ne!(rating_of(&s, id), 5, "the rating of the torn command is gone");
+    // the same command on a whole catalog does write one: the check above can fail
+    s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    let written: Vec<_> = std::fs::read_dir(&*src).unwrap().filter_map(Result::ok).map(|e| e.file_name()).collect();
+    assert!(written.iter().any(|n| n.to_string_lossy().ends_with(".xmp")), "auto-write wrote nothing for a whole catalog: {written:?}");
+    s.close_library().unwrap();
+}
+
+/// The same with a panic, and a change the outer command commits itself afterwards: one that goes through does not make the
+/// catalog whole.
+#[test]
+fn a_commit_after_a_nested_panic_does_not_save_the_torn_catalog() {
+    let (_src, lib, mut s) = crate::tests_library_state_files::used_library("torn-nested-panic");
+    s.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    let (id, on_disk) = (s.selection.active.unwrap(), files_of(&lib));
+    let e = s
+        .execute_fn("test.outer", |s| {
+            fault::arm(Fault::PanicInApply);
+            let inner = s.execute_fn("test.inner", |s| s.commit("Rate", Op::SetRating { id, rating: 4 }).map(|()| json!({})));
+            fault::disarm();
+            assert!(inner.is_err(), "the panic is the nested command's error");
+            s.commit("Rate", Op::SetRating { id, rating: 5 })?;
+            Ok(json!({}))
+        })
+        .unwrap_err();
+    assert_eq!(torn_state(&e), TornState::Reopened);
+    assert_eq!(rating_of(&s, id), 2, "what was saved before");
+    assert_eq!(files_of(&lib), on_disk);
+    s.close_library().unwrap();
+}
+
+/// The reopen waits for a running backup: meanwhile nothing is saved, no command runs, and closing writes nothing.
+#[test]
+fn a_tear_during_a_backup_waits_for_it_and_closing_writes_nothing() {
+    use lcc_catalog::manifest::Reason;
+    let (src, lib, mut s) = crate::tests_library_state_files::used_library("torn-backup");
+    s.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    s.hold_backup_start(true);
+    s.start_backup(Some(&src.join("b")), Reason::Manual).unwrap();
+    let on_disk = files_of(&lib);
+    let generation = s.library_generation();
+
+    // (the tear happens in a command that is not refused by the backup: a direct apply in a command of its own)
+    let e = s.run_command("test.tear", None, tearing).unwrap_err();
+    assert_eq!(torn_state(&e), TornState::ReopenPending, "{e}");
+    assert!(s.is_torn() && s.library_generation() == generation, "not reopened while the backup runs");
+    assert_eq!(s.take_torn_end(), None);
+    // no command runs; a refusal says so in a typed way
+    let refused = s.execute("photo.rate", &json!({"rating": 1})).unwrap_err();
+    assert_eq!(torn_state(&refused), TornState::ReopenPending);
+    // the frame loop does not reopen it while the backup runs
+    s.persist_if_dirty();
+    assert!(s.is_torn() && s.take_torn_end().is_none());
+    assert_eq!(files_of(&lib), on_disk, "nothing was saved meanwhile");
+
+    // just after the backup has ended, the frame loop reopens it
+    s.cancel_backup();
+    s.hold_backup_start(false);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while s.backup_running() {
+        let _ = s.poll_backup();
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    s.persist_if_dirty();
+    assert!(!s.is_torn());
+    assert_eq!(s.take_torn_end(), Some(TornEnd::Reopened));
+    s.close_library().unwrap();
+}
+
+#[test]
+fn quitting_during_the_wait_for_a_backup_writes_nothing() {
+    use lcc_catalog::manifest::Reason;
+    let (src, lib, mut s) = crate::tests_library_state_files::used_library("torn-quit");
+    s.execute("photo.rate", &json!({"rating": 2})).unwrap();
+    s.hold_backup_start(true);
+    s.start_backup(Some(&src.join("b")), Reason::Manual).unwrap();
+    let on_disk = files_of(&lib);
+    let _ = s.run_command("test.tear", None, tearing);
+    assert!(s.is_torn());
+    s.close_library().unwrap();
+    assert!(!s.backup_running(), "closing stops the backup");
+    assert_eq!(files_of(&lib), on_disk, "no checkpoint of the torn catalog");
+    s.hold_backup_start(false);
+    drop(s);
+    // and what was saved before the tear is what opens
+    let mut again = Session::new().with_fs();
+    again.open_library(&lib, false).unwrap();
+    assert!(!again.is_torn());
+}
+
+#[test]
+fn without_a_folder_the_command_fails_typed_and_the_session_stays() {
+    let mut s = Session::new();
+    s.open_library_in(
+        crate::library::LibraryStores {
+            dir: "mem".into(),
+            catalog: Box::new(lcc_catalog::MemStore::new()),
+            files: Box::new(lcc_catalog::MemStore::new()),
+            on_disk: false,
+        },
+        true,
+    )
+    .unwrap();
+    let e = s.execute_fn("test.tear", tearing).unwrap_err();
+    assert_eq!(torn_state(&e), TornState::NotReopenable, "{e}");
+    assert!(s.is_torn());
+    let refused = s.execute("photo.rate", &json!({"rating": 1})).unwrap_err();
+    assert_eq!(torn_state(&refused), TornState::NotReopenable);
+    // what asks only to look still runs
+    let looked = s.execute("catalog.info", &json!({}));
+    assert!(!matches!(looked, Err(EngineError::LibraryTorn { .. })), "{looked:?}");
+}
+
+/// A second tear before the first has been seen leaves the library closed; after it was dismissed it reopens again. A command
+/// the app runs by itself in between is not the user's action.
+#[test]
+fn a_second_tear_before_the_notice_is_dismissed_leaves_the_library_closed() {
+    let (_src, lib, mut s) = crate::tests_library_state_files::used_library("torn-second-tear");
+    s.set_torn_notice_by_window(true);
+    assert!(s.execute_fn("test.tear", tearing).is_err());
+    assert_eq!(s.take_torn_end(), Some(TornEnd::Reopened));
+    assert!(s.torn_notice_unseen());
+    // an app timer's command between the two is not the user's action
+    s.execute("catalog.info", &json!({})).unwrap();
+    assert!(s.torn_notice_unseen());
+
+    let e = s.execute_fn("test.tear", tearing).unwrap_err();
+    assert_eq!(torn_state(&e), TornState::LeftClosed, "{e}");
+    assert_eq!(s.take_torn_end(), Some(TornEnd::LeftClosed(LeftClosedWhy::SecondTear)));
+    assert!(s.library.is_none() && s.torn_closed() == Some(LeftClosedWhy::SecondTear));
+    assert_eq!(s.restore_stopped().map(Path::to_path_buf), Some(lib.to_path_buf()), "the problem window has the folder");
+    // commands say so, typed
+    let refused = s.execute("photo.rate", &json!({"rating": 1})).unwrap_err();
+    assert_eq!(torn_state(&refused), TornState::LeftClosed);
+    // opening a library ends it
+    s.open_library(&lib, false).unwrap();
+    assert!(s.torn_closed().is_none() && !s.torn_notice_unseen());
+    s.close_library().unwrap();
+}
+
+#[test]
+fn a_tear_after_the_notice_was_dismissed_reopens_again() {
+    let (_src, _lib, mut s) = crate::tests_library_state_files::used_library("torn-dismissed");
+    s.set_torn_notice_by_window(true);
+    assert!(s.execute_fn("test.tear", tearing).is_err());
+    s.dismiss_torn_notice();
+    let e = s.execute_fn("test.tear", tearing).unwrap_err();
+    assert_eq!(torn_state(&e), TornState::Reopened, "{e}");
+    assert_eq!(s.take_torn_end(), Some(TornEnd::Reopened));
+    s.close_library().unwrap();
+}
+
+#[test]
+fn without_a_window_the_next_command_from_outside_counts() {
+    let (_src, _lib, mut s) = crate::tests_library_state_files::used_library("torn-no-window");
+    assert!(s.execute_fn("test.tear", tearing).is_err());
+    assert!(s.torn_notice_unseen());
+    // the next command from outside is the user's action: a tear in it reopens
+    let e = s.execute_fn("test.tear", tearing).unwrap_err();
+    assert_eq!(torn_state(&e), TornState::Reopened, "{e}");
+    s.close_library().unwrap();
+}
+
+#[test]
+fn opening_another_library_ends_the_notice() {
+    let (_src, _lib, mut s) = crate::tests_library_state_files::used_library("torn-other-a");
+    s.set_torn_notice_by_window(true);
+    assert!(s.execute_fn("test.tear", tearing).is_err());
+    let other = crate::tests_library_state_files::temp_dir("torn-other-b");
+    s.close_library().unwrap();
+    s.open_library(&other, false).unwrap();
+    assert!(!s.torn_notice_unseen(), "a tear in the new library is the first there");
+    s.close_library().unwrap();
+}
+
+/// A reopen that cannot open what is on disk leaves the library closed, with its own reason.
+#[test]
+fn a_reopen_that_fails_leaves_the_library_closed() {
+    let (_src, lib, mut s) = crate::tests_library_state_files::used_library("torn-reopen-fails");
+    // the folder is gone when the reopen looks for it
+    let r = s.execute_fn("test.tear", |s| {
+        let r = tearing(s);
+        std::fs::remove_dir_all(&lib).unwrap();
+        r
+    });
+    let e = r.unwrap_err();
+    assert_eq!(torn_state(&e), TornState::LeftClosed, "{e}");
+    assert_eq!(s.take_torn_end(), Some(TornEnd::LeftClosed(LeftClosedWhy::ReopenFailed)));
+    assert_eq!(s.torn_closed(), Some(LeftClosedWhy::ReopenFailed));
+}

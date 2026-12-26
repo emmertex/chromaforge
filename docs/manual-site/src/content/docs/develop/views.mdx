@@ -5,6 +5,8 @@ sidebar:
   order: 14
 ---
 
+import { Image } from 'astro:assets';
+import floatShot from '../../../assets/histogram-floating.png';
 import Shot from '../../../components/Shot.astro';
 import NeedsImage from '../../../components/NeedsImage.astro';
 import { Aside } from '@astrojs/starlight/components';
@@ -26,7 +28,10 @@ import { Aside } from '@astrojs/starlight/components';
 
 - **Histogram** is the photo's even under a diagnostic view (the clipping view, the mask, Spot or Point Color range overlay); with a display profile set it reads the overlay's pixels as sRGB there, so it can differ slightly from the one without the overlay. Modes: RGB, Luminance, Separated, Chroma; scopes **Vectorscope**, **Waveform**, **RGB Parade**; linear or log scale. Colour readout in RGB, HSL or Lab.
 - **Drag on the histogram** to change Blacks, Shadows, Exposure, Highlights, Whites.
-- **Fold, float and a second histogram**: the row under the histogram holds three small buttons. The one beside the mode menu shows or hides a **second histogram** under the first (right-click it, or use **Window ▸ Second Histogram**, to choose what it draws, such as RGB Parade under an RGB histogram). The chevron at the far right **folds the histogram** to a slim bar, giving its room to the sliders; click the bar to unfold it. **Window ▸ Panels ▸ Histogram** and its shortcut (`Ctrl+Alt+Shift+H`, `Ctrl+0` with the Lightroom Classic keys; `⌘` on macOS) do the same. The button beside the chevron **floats the histogram** (both histograms) in a window of its own that you can move anywhere over the photo and widen; the bar left in the panel, the window's close button or **Window ▸ Panels ▸ Float Histogram** docks it again. Agents: `view.histogram`, `view.histogram.second {"mode": "parade"}`, `view.histogram.float {"on": true}`. <NeedsImage what="the histogram's bottom row with the second-histogram, float and fold buttons, and the histogram floating over the photo" />
+- **Fold, float and a second histogram**: click the **Histogram** header at the top of the right column to **fold the histogram**, giving its room to the panels under it; click it again to unfold it. **Window ▸ Panels ▸ Histogram** and its shortcut (`Ctrl+Alt+Shift+H`, `Ctrl+0` with the Lightroom Classic keys; `⌘` on macOS) do the same. Library and Develop each keep their own, saved with the catalog. The histogram is always at the top of the column: its header has no panel menu and can't be dragged, and Solo Mode, Expand All Panels and Collapse All Panels leave it as it is. The button at the left of the header **floats the histogram** (both histograms) in a window of its own that you can move anywhere over the photo and widen; the header, the window's close button or **Window ▸ Panels ▸ Float Histogram** docks it again. The button beside the mode menu, under the plot, shows or hides a **second histogram** under the first (right-click it, or use **Window ▸ Second Histogram**, to choose what it draws, such as RGB Parade under an RGB histogram). In the Compact layout the histogram has no header: the buttons that fold and float it are under the plot too, beside the mode menu, and folded it leaves a slim bar to click. Agents: `view.histogram`, `view.histogram.second {"mode": "parade"}`, `view.histogram.float {"on": true}`.
+
+<Image src={floatShot} alt="The histogram in a window of its own over the photo, and its folded header at the top of the right column with the float button at the left" width={660} />
+
 - **Soft Proofing** (`S`): preview the output colour space or a CMYK/ICC profile with intent and paper-and-ink simulation.
 - **Secondary Display** (**Window ▸ Show Secondary Display**) shows photos on another display ([Secondary Display](../../output/secondary-display/)).
 - **High quality adjustment previews**: **Settings ▸ Performance**. Keeps the preview at full quality while a slider is dragged. Off by default.

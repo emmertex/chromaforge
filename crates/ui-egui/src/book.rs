@@ -2600,12 +2600,16 @@ mod tests {
         let largest = h.app.ui.book.book.clone();
         run(&mut h, "book.select", json!({"page": 1, "cell": 0}));
         run(&mut h, "book.cell", json!({"zoom": 10}));
-        run(&mut h, "book.settings", json!({"resolution": 600}));
+        run(&mut h, "book.settings", json!({"resolution": 600, "cover": "none"}));
+        // only the page with the too-small photo: at 600 dpi the whole book takes minutes on a slow runner
+        h.app.ui.book.book.pages.truncate(1);
         assert_eq!(h.app.run("book.export", json!({})).unwrap()["waiting"], "dialog");
         h.step();
         let shown = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
         assert!(shown.contains("below the resolution"), "{shown:?}");
         assert!(h.step_until(Duration::from_secs(120), |_| !with_status(|s| s.running)));
+        let result = with_status(|s| s.result.clone());
+        assert!(matches!(result, Some(Ok(_))), "the export from the save window should succeed: {result:?}");
         h.app.ui.book.book = largest;
         h.app.services.picker = None;
 

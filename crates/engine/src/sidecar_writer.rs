@@ -129,6 +129,24 @@ impl Writer {
         s.current.clone().or_else(|| s.queue.front().and_then(|id| s.jobs.get(id)).and_then(|j| j.preferred.parent().map(PathBuf::from)))
     }
 
+    /// Forget every write that has not started, and what the finished ones left to take in. A write being made goes on
+    /// (it is of what the library held before): its result is dropped by [`Writer::discard_done`] once it has ended.
+    pub fn discard_queued(&self) -> usize {
+        let mut s = lock(&self.shared);
+        let n = s.jobs.len();
+        s.queue.clear();
+        s.jobs.clear();
+        // (the batch's count is of what was queued: nothing queued is left to count)
+        s.batch_total = s.batch_done;
+        self.shared.1.notify_all();
+        n
+    }
+
+    /// Drop the results of the writes that finished, without taking them in.
+    pub fn discard_done(&self) {
+        lock(&self.shared).done.clear();
+    }
+
     /// Wait until every queued write is made, at most `timeout`. Whether it is idle.
     pub fn wait_idle(&self, timeout: Duration) -> bool {
         let until = Instant::now() + timeout;

@@ -1735,6 +1735,9 @@ pub struct UiState {
     /// Width of the Import tab's Folders panel in points (its right edge is dragged to resize it; within
     /// [`LEFT_WIDTH`]).
     pub import_sources_width: f32,
+    /// Whether the Import tab shows its Folders column, and its settings column (F7, F8 and Tab there).
+    pub import_sources_shown: bool,
+    pub import_settings_shown: bool,
     /// Presets panel: show a live thumbnail of the photo with each preset.
     pub preset_thumbs: bool,
     pub filmstrip: bool,
@@ -1780,12 +1783,20 @@ pub struct UiState {
     pub open_sections: Vec<String>,
     /// Open flyouts (curve, mixer, grading…).
     pub open_flyouts: Vec<String>,
-    /// Solo Mode (`view.soloSections`): opening one Edit section closes the others.
+    /// Solo Mode as settings files held it before it was kept per column: one switch for the module on show.
+    /// [`Self::adopt_panel_folds`] moves it to [`Self::columns`]; always false after.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub single_panel: bool,
+    /// Solo Mode and the folded panels of each side column, by its name (`library.left`,
+    /// [`crate::module::columns`]). The Edit panels' folds (`develop.right`) are in [`Self::section_open`].
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty", deserialize_with = "lenient_columns")]
+    pub columns: std::collections::BTreeMap<String, ColumnFolds>,
     /// Solo Mode for the Masking panel's sections (`mask.solo`, issue #1305): opening one of
     /// [`MASK_SECTIONS`] folds the others.
     pub mask_solo: bool,
     pub show_clipping: bool,
+    /// Whether the histogram at the top of the right column is unfolded, in the module on show. Library and Develop each
+    /// keep their own ([`Self::histogram_open`]).
     pub histogram: bool,
     /// Which distribution the Histogram panel draws and how tall its bins are, as the *names* of a
     /// [`lcc_raster::HistogramMode`] / [`lcc_raster::HistogramScale`]
@@ -1854,12 +1865,12 @@ pub struct UiState {
     pub mask_overlay_pinned: bool,
     /// A mask slider is at work until then: no mask overlay covers the photo.
     #[serde(skip)]
-    pub mask_adjusting_until: Option<std::time::Instant>,
+    pub mask_adjusting_until: Option<web_time::Instant>,
     /// A mask was picked (created, selected, an AI click) until then: its overlay shows for a
     /// moment even when it has settings (issue #1109), so the user sees which mask is on; then
     /// judging by its effect takes over again (the overlay auto rule, upstream PR 2920).
     #[serde(skip)]
-    pub mask_peek_until: Option<std::time::Instant>,
+    pub mask_peek_until: Option<web_time::Instant>,
     /// The (photo, mask) the peek is for: another photo or mask ends it.
     #[serde(skip)]
     pub mask_peek_for: Option<(u64, u32)>,
@@ -1942,9 +1953,8 @@ pub struct UiState {
     pub export_preview_hdr: bool,
     /// The left sidebar's sections: their order, which are hidden and which are folded shut.
     pub sidebar: crate::sidebar::SidebarLayout,
-    /// The ids of other folded panels (the Classic modules' `panel:<key>` panels), saved here. Settings files
-    /// from before [`UiState::sidebar`] listed the folded sidebar sections here too: [`UiState::sanitized`]
-    /// moves those over, so only the `panel:<key>` ids stay (unknown ids are dropped).
+    /// The folded sidebar sections and side panels (`panel:<key>`) as older settings files listed them.
+    /// [`UiState::sanitized`] moves them to [`UiState::sidebar`] and [`UiState::columns`]; always empty after.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub collapsed_sidebar: Vec<String>,
     /// Preset and profile groups the user folded or unfolded (`preset:<group>`, `profile:<group>`,
@@ -3420,6 +3430,8 @@ impl Default for UiState {
             right_width: RIGHT_WIDTH.default,
             import_settings_width: RIGHT_WIDTH.default,
             import_sources_width: LEFT_WIDTH.default,
+            import_sources_shown: true,
+            import_settings_shown: true,
             right: RightPanel::Edit,
             toggle_return: None,
             tool_return: None,
@@ -3446,6 +3458,7 @@ impl Default for UiState {
             open_sections: vec!["light".into(), "primaries".into()],
             open_flyouts: vec![],
             single_panel: false,
+            columns: Default::default(),
             mask_solo: false,
             show_clipping: false,
             histogram: true,
@@ -3945,7 +3958,7 @@ impl UiState {
     }
     /// Folds or unfolds the Edit section `id`. In Solo Mode, unfolding one folds the other sections.
     pub fn set_section_open(&mut self, id: &str, open: bool) {
-        if open && self.single_panel {
+        if open && self.solo(crate::module::DEVELOP_RIGHT_COLUMN) {
             self.fold_sections_but(id);
         }
         self.section_open.insert(section_key(id), open);
@@ -4029,13 +4042,119 @@ impl UiState {
             }
         }
     }
-    /// Turns Solo Mode on or off (one setting for every panel, the Edit sections' too). Turning it on keeps only
-    /// the section opened last.
-    pub fn set_single_panel(&mut self, on: bool) {
-        self.single_panel = on;
-        if on {
+    /// Whether Solo Mode is on in the side column named `column` ([`crate::module::Column::name`]).
+    pub fn solo(&self, column: &str) -> bool {
+        self.columns.get(column).is_some_and(|c| c.solo)
+    }
+    /// Turns Solo Mode on or off in one side column. Turning it on for the Edit panels keeps only the one opened last.
+    pub fn set_solo(&mut self, column: &str, on: bool) {
+        self.columns.entry(column.to_string()).or_default().solo = on;
+        if on && column == crate::module::DEVELOP_RIGHT_COLUMN {
             let keep = self.last_opened_section().unwrap_or_default().to_string();
             self.fold_sections_but(&keep);
+        }
+    }
+    /// Whether panel `p` is unfolded in `module`'s side column (a panel of no column: yes).
+    pub fn panel_open(&self, module: crate::module::ModuleId, p: crate::module::PanelId) -> bool {
+        if p.is_edit_section() {
+            return self.section_open(&p.key());
+        }
+        !crate::module::column_of(module, p).and_then(|c| self.columns.get(c.name)).is_some_and(|c| c.folded.contains(&p))
+    }
+    /// Folds or unfolds panel `p` in `module`'s side column. In the column's Solo Mode, unfolding one folds the others.
+    pub fn set_panel_open(&mut self, module: crate::module::ModuleId, p: crate::module::PanelId, open: bool) {
+        if open == self.panel_open(module, p) {
+            return;
+        }
+        if p.is_edit_section() {
+            return self.set_section_open(&p.key(), open);
+        }
+        let Some(column) = crate::module::column_of(module, p) else { return };
+        if open && self.solo(column.name) {
+            self.fold_column(&column, false);
+        }
+        self.fold_panel(&column, p, open);
+    }
+    /// Folds or unfolds every panel of a side column, Solo Mode or not. The folds inside a panel stay as they are.
+    pub fn fold_column(&mut self, column: &crate::module::Column, open: bool) {
+        for p in column.panels {
+            self.fold_panel(column, *p, open);
+        }
+    }
+    /// Folds or unfolds one panel and leaves the rest of its column alone, Solo Mode or not.
+    pub fn fold_panel(&mut self, column: &crate::module::Column, p: crate::module::PanelId, open: bool) {
+        if p.is_edit_section() {
+            let id = p.key();
+            if open {
+                self.open_section_first(&id);
+            } else {
+                self.section_open.insert(section_key(&id), false);
+                self.open_sections.retain(|s| *s != id);
+            }
+            return;
+        }
+        let folded = &mut self.columns.entry(column.name.to_string()).or_default().folded;
+        folded.retain(|q| *q != p);
+        if !open {
+            folded.push(p);
+        }
+    }
+    /// Whether the histogram is unfolded in `module` (Library or Develop: no other has one).
+    pub fn histogram_open(&self, module: crate::module::ModuleId) -> bool {
+        if module == self.module {
+            return self.histogram;
+        }
+        let column = crate::module::columns().find(|c| c.module == module && c.has_histogram());
+        column.and_then(|c| self.columns.get(c.name)?.histogram).unwrap_or(self.histogram)
+    }
+    /// Folds or unfolds the histogram in `module` and leaves the other module's as it is. A module that has none folds or
+    /// unfolds both.
+    pub fn set_histogram_open(&mut self, module: crate::module::ModuleId, open: bool) {
+        let with: Vec<_> = crate::module::columns().filter(crate::module::Column::has_histogram).collect();
+        let both = !with.iter().any(|c| c.module == module);
+        for column in with {
+            let now = if both || column.module == module { open } else { self.histogram_open(column.module) };
+            self.columns.entry(column.name.to_string()).or_default().histogram = Some(now);
+        }
+        if both || module == self.module {
+            self.histogram = open;
+        }
+    }
+    /// The module on show is being left for `to`: it keeps its histogram's fold, and what shows is `to`'s.
+    pub fn swap_histogram(&mut self, to: crate::module::ModuleId) {
+        if crate::module::columns().any(|c| c.module == self.module && c.has_histogram()) {
+            self.set_histogram_open(self.module, self.histogram);
+        }
+        self.histogram = self.histogram_open(to);
+    }
+    /// Moves what older settings held for every module at once into the columns: a folded panel is folded in every
+    /// module that shows it, and a module's Solo Mode is on in both its columns.
+    pub fn adopt_panel_folds(&mut self) {
+        use crate::module::{ModuleId, PanelId, columns};
+        let mut solo: Vec<ModuleId> = Vec::new();
+        if std::mem::take(&mut self.single_panel) {
+            solo.push(self.module);
+        }
+        for (module, layout) in &mut self.layouts {
+            // (the module on show's layout is from when it was last left: the switch above is newer)
+            if std::mem::take(&mut layout.solo) && *module != self.module {
+                solo.push(*module);
+            }
+        }
+        for column in columns().filter(|c| solo.contains(&c.module)) {
+            self.columns.entry(column.name.to_string()).or_default().solo = true;
+        }
+        for id in std::mem::take(&mut self.collapsed_sidebar) {
+            // Develop's Presets folded under a key of its own; one folded under the usual key never showed
+            let p = match id.strip_prefix("panel:") {
+                Some("presets-inline") => Some(PanelId::Presets),
+                Some("presets") | None => None,
+                Some(key) => PanelId::parse(key).filter(|p| !p.is_edit_section()),
+            };
+            let Some(p) = p else { continue };
+            for column in columns().filter(|c| c.panels.contains(&p)) {
+                self.fold_panel(&column, p, false);
+            }
         }
     }
     /// Whether the preset / profile group `key` is unfolded: as the user left it, else open only
@@ -4054,21 +4173,16 @@ impl UiState {
         self.tree_open.insert(key.to_string(), open);
     }
 
-    /// Whether the sidebar section or panel with this id is folded shut (one never folded: no).
+    /// Whether the sidebar section with this id is folded shut (one never folded, or no section: no).
+    #[cfg(test)]
     pub fn sidebar_section_collapsed(&self, id: &str) -> bool {
-        match crate::sidebar::SidebarSection::from_id(id) {
-            Some(s) => self.sidebar.is_collapsed(s),
-            None => self.collapsed_sidebar.iter().any(|c| c == id),
-        }
+        crate::sidebar::SidebarSection::from_id(id).is_some_and(|s| self.sidebar.is_collapsed(s))
     }
-    /// Fold or unfold the sidebar section or panel with this id.
+    /// Fold or unfold the sidebar section with this id.
+    #[cfg(test)]
     pub fn toggle_sidebar_section(&mut self, id: &str) {
         if let Some(s) = crate::sidebar::SidebarSection::from_id(id) {
             self.sidebar.toggle_collapsed(s);
-        } else if self.collapsed_sidebar.iter().any(|c| c == id) {
-            self.collapsed_sidebar.retain(|c| c != id);
-        } else {
-            self.collapsed_sidebar.push(id.to_string());
         }
     }
     pub fn flyout_open(&self, id: &str) -> bool {
@@ -4125,7 +4239,7 @@ impl UiState {
         self.clamp_ranges();
         self.adopt_open_sections();
         self.sidebar.adopt_collapsed(&self.collapsed_sidebar);
-        self.collapsed_sidebar.retain(|id| id.starts_with("panel:"));
+        self.adopt_panel_folds();
         // A settings file written before Develop had its Classic column knows nothing of the
         // "My Photos" panel that column offers (upstream's sidebar, kept for upstream pulls): it
         // starts hidden there, so the column is what Develop shows, as for a fresh install.
@@ -4268,6 +4382,34 @@ fn deserialize_section_open<'de, D: serde::Deserializer<'de>>(d: D) -> Result<st
     let value = serde_json::Value::deserialize(d)?;
     let Some(map) = value.as_object() else { return Ok(Default::default()) };
     Ok(map.iter().filter_map(|(k, v)| v.as_bool().map(|b| (k.clone(), b))).take(1024).collect())
+}
+
+/// One side column's Solo Mode and folded panels ([`UiState::columns`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ColumnFolds {
+    pub solo: bool,
+    pub folded: Vec<crate::module::PanelId>,
+    /// Whether the histogram above the panels is unfolded ([`UiState::histogram_open`]); `None`: as the module on show has
+    /// it, for settings from before each module kept its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub histogram: Option<bool>,
+}
+
+/// The `columns` map, read leniently: a column that exists, with the panels it has; the rest is ignored.
+fn lenient_columns<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::collections::BTreeMap<String, ColumnFolds>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    let mut out = std::collections::BTreeMap::new();
+    for column in crate::module::columns() {
+        let Some(saved) = value.get(column.name).and_then(serde_json::Value::as_object) else { continue };
+        let named = |p: &crate::module::PanelId| {
+            saved.get("folded").and_then(serde_json::Value::as_array).is_some_and(|l| l.iter().any(|v| v.as_str() == Some(p.key().as_str())))
+        };
+        let folded = column.panels.iter().copied().filter(|p| !p.is_edit_section() && named(p)).collect();
+        let solo = saved.get("solo").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let histogram = saved.get("histogram").and_then(serde_json::Value::as_bool).filter(|_| column.has_histogram());
+        out.insert(column.name.to_string(), ColumnFolds { solo, folded, histogram });
+    }
+    Ok(out)
 }
 
 /// A setting read leniently: a value that isn't one of its own (a hand-edited file, a newer

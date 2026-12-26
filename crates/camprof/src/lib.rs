@@ -128,6 +128,8 @@ pub struct PatchReport {
     pub reference_lab: [f64; 3],
     /// CIELAB D50.
     pub rendered_lab: [f64; 3],
+    /// Too bright to read: not in the fit, nor in the mean and largest ΔE.
+    pub left_out: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +141,8 @@ pub struct Built {
     pub matrix_mean_delta_e: f64,
     pub patches_read: usize,
     pub patches_used: usize,
+    /// Patches too bright to read, left out of the fit and of the ΔE figures.
+    pub patches_clipped: usize,
     pub neutral_ids: Vec<String>,
     pub patches: Vec<PatchReport>,
     pub notes: Vec<String>,
@@ -204,9 +208,10 @@ pub fn build(frame: &RawFrame, located: &Located, opts: &BuildOptions) -> Result
             matrix_delta_e: prof.matrix_patch_errors.get(i).copied().unwrap_or(f64::NAN),
             reference_lab: lab(*reference),
             rendered_lab: lab(rendered),
+            left_out: report.clipped_ids.contains(id),
         });
     }
-    let errors: Vec<f64> = patches.iter().map(|p| p.delta_e).filter(|d| d.is_finite()).collect();
+    let errors: Vec<f64> = patches.iter().filter(|p| !p.left_out).map(|p| p.delta_e).filter(|d| d.is_finite()).collect();
     let max_delta_e = errors.iter().copied().fold(0.0, f64::max);
     let mean_delta_e = if errors.is_empty() { report.lut_mean_de } else { errors.iter().sum::<f64>() / errors.len() as f64 };
     Ok(Built {
@@ -217,6 +222,7 @@ pub fn build(frame: &RawFrame, located: &Located, opts: &BuildOptions) -> Result
         matrix_mean_delta_e: report.matrix_mean_de,
         patches_read: report.patches_read,
         patches_used: report.patches_used,
+        patches_clipped: report.patches_clipped,
         neutral_ids: report.neutral_ids,
         patches,
         notes: light_notes.into_iter().chain(report.notes).collect(),

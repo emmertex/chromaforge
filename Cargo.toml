@@ -138,7 +138,7 @@ tiff = "0.11"
 image-webp = "0.2"
 webp = { version = "0.3", default-features = false }
 exr = { version = "1.74", default-features = false } # BSD-3-Clause, pure Rust (no unsafe) OpenEXR; scene-linear export
-moxcms = { version = "0.9", default-features = false, features = ["lut"] }
+moxcms = { version = "0.9.3", default-features = false, features = ["lut"] }
 jxl-oxide = { version = "0.12", default-features = false }
 jixel = "=0.3.4" # BSD-3-Clause OR Apache-2.0, pure-Rust JPEG XL encoder (export; port of libjxl-tiny)
 oxideav-jpegxs = { version = "0.0.8", default-features = false } # MIT, pure Rust entropy/DWT primitives for Nikon HE

@@ -1013,7 +1013,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         info.mattes.clone()
     };
     let mask_tone = mask_tone::ranges(src, info, s, &whole_frame, mattes.as_deref(), mask_cap);
-    let recolor = recolor::measure::references(src, info, s, &whole_frame, mattes.as_deref(), mask_cap);
+    let recolor = recolor::measure::references(src, info, s, &whole_frame, mattes.as_deref(), mask_cap, req.quality == Quality::Draft);
     let shown = finish::shown_tone(s, info);
     let tone_lift = if tone_lift::active(s) { tone_lift::for_frame(aux(), info, s, &whole_frame, shown.as_ref()) } else { None };
     let edge_pull = hl_edge::for_frame(aux(), info, s, &whole_frame, (full_w, full_h), origin, shown.as_ref());
@@ -1118,7 +1118,7 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
     }
     #[cfg(test)]
     COLOUR_NOISE_RUNS.with(|c| c.set(c.get() + 1));
-    let t = profiling().then(std::time::Instant::now);
+    let t = profiling().then(web_time::Instant::now);
     let (lum, _) = local::nr_params(s, p.detail_scale);
     // the source oriented and prefiltered once for all tiles
     let sampled = full.sample_windows(src, fw, fh, &windows);
@@ -1423,7 +1423,7 @@ thread_local! {
 /// What film dust removal does to a render: nothing without the pass or while off, else its settings.
 fn film_dust_key(info: &SourceInfo, s: &DevelopSettings) -> u64 {
     match info.infrared.as_ref().filter(|_| film_dust::active(info, s)) {
-        Some(ir) => hash_of((Arc::as_ptr(ir) as usize, ir.width, ir.height, s.film_dust.sensitivity.to_bits(), s.film_dust.expand.to_bits())),
+        Some(ir) => hash_of((film_dust::pass_id(ir), s.film_dust.sensitivity.to_bits(), s.film_dust.expand.to_bits())),
         None => 0,
     }
 }
@@ -1440,13 +1440,13 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     let rendition = settings_for(edit, req);
     let s: &DevelopSettings = &rendition;
     // `Instant::now()` panics on wasm32-unknown-unknown: only read the clock when profiling.
-    let lap = |what: &str, t: &mut Option<std::time::Instant>| {
+    let lap = |what: &str, t: &mut Option<web_time::Instant>| {
         if let Some(t) = t {
             eprintln!("  {what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
-            *t = std::time::Instant::now();
+            *t = web_time::Instant::now();
         }
     };
-    let mut t = profiling().then(std::time::Instant::now);
+    let mut t = profiling().then(web_time::Instant::now);
     let src_img: &Rgb32f = match &src {
         Src::Borrowed(r) => r,
         Src::Shared(a) => a,
@@ -1939,7 +1939,7 @@ pub fn timed<R>(what: &str, f: impl FnOnce() -> R) -> R {
     if !profiling() {
         return f();
     }
-    let t = std::time::Instant::now();
+    let t = web_time::Instant::now();
     let r = f();
     eprintln!("    {what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
     r
@@ -2021,6 +2021,8 @@ mod tests_mask_point_color;
 mod tests_mask_ranges;
 #[cfg(test)]
 mod tests_mask_reference;
+#[cfg(test)]
+mod tests_measured;
 #[cfg(test)]
 mod tests_nr_scale;
 #[cfg(test)]

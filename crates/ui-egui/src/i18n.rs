@@ -1497,8 +1497,9 @@ mod tests {
 
     /// Upstream's My Photos sidebar is one of Develop's Classic panels now, hidden until it is
     /// asked for: the tests that look for its labels (Meine Fotos, Мої фото, My Photos) show it
-    /// first, so what they read is on screen.
+    /// first, so what they read is on screen. (Develop is entered before: a module's first visit shows its own panels.)
     fn show_my_photos(app: &mut crate::LccApp) {
+        app.run("module.switch", serde_json::json!({"module": "develop"})).unwrap();
         app.ui.hidden_panels.retain(|p| *p != crate::module::PanelId::Sources);
     }
 

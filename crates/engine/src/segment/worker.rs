@@ -30,6 +30,7 @@ use lcc_segment::{
 };
 
 use super::{Input, Prompt, Tag};
+use crate::mask_coverage::MaskCoverageJob;
 use crate::media::RenderJob;
 
 /// Unload the model after this long without a request.
@@ -96,6 +97,8 @@ pub struct Job {
     pub key: u64,
     /// Renders the model input when the cache doesn't hold `key` (always for a detail pass).
     pub render: Option<RenderJob>,
+    /// [`Kind::Learn`] only: renders what its mask selects, over the frame of the model input.
+    pub coverage: Option<MaskCoverageJob>,
     /// The photo's file, when it is missing on disk (for a clearer error if rendering fails).
     pub missing: Option<String>,
     pub kind: Kind,
@@ -180,6 +183,25 @@ impl From<&str> for Failure {
 impl From<lcc_segment::Error> for Failure {
     fn from(e: lcc_segment::Error) -> Self {
         if matches!(e, lcc_segment::Error::Candle(_)) { Failure::Model(e.to_string()) } else { Failure::Other(e.to_string()) }
+    }
+}
+
+/// A model that didn't load: what to do about it, keeping whether another device may still run
+/// it ([`Failure::Model`]). Files that aren't there at all already say so.
+fn unloadable(e: lcc_segment::Error, name: &str, dir: &std::path::Path) -> Failure {
+    use lcc_segment::Error;
+    if matches!(e, Error::Missing(_) | Error::Sam2Missing(_)) {
+        return e.into();
+    }
+    let say = |why: String| {
+        format!(
+            "{name} couldn't be loaded ({why}). To fix it, delete the model files in {} and download the model again in Settings ▸ AI Models, or copy fresh files there.",
+            dir.display()
+        )
+    };
+    match Failure::from(e) {
+        Failure::Model(why) => Failure::Model(say(why)),
+        Failure::Other(why) => Failure::Other(say(why)),
     }
 }
 
@@ -497,9 +519,10 @@ fn model<'a>(state: &'a mut State, shared: &Shared, dir: &std::path::Path, place
         let _busy = Flag::raise(&shared.encoding);
         let t = web_time::Instant::now();
         let m = match placement {
-            Placement::Gpu => Sam3::load(dir)?,
-            Placement::Cpu => Sam3::load_cpu(dir)?,
-        };
+            Placement::Gpu => Sam3::load(dir),
+            Placement::Cpu => Sam3::load_cpu(dir),
+        }
+        .map_err(|e| unloadable(e, "The SAM 3 model", dir))?;
         log::info!("SAM 3 loaded in {:?} ({})", t.elapsed(), if m.device().is_cpu() { "CPU" } else { "GPU" });
         state.model = Some((dir.to_path_buf(), m));
         shared.loaded.store(true, Ordering::SeqCst);
@@ -553,9 +576,10 @@ fn sam2_model<'a>(state: &'a mut State, shared: &Shared, dir: &std::path::Path, 
         let _busy = Flag::raise(&shared.encoding);
         let t = web_time::Instant::now();
         let m = match placement {
-            Placement::Gpu => Sam2::load(dir)?,
-            Placement::Cpu => Sam2::load_cpu(dir)?,
-        };
+            Placement::Gpu => Sam2::load(dir),
+            Placement::Cpu => Sam2::load_cpu(dir),
+        }
+        .map_err(|e| unloadable(e, "The SAM 2.1 model", dir))?;
         log::info!("SAM 2.1 loaded in {:?}", t.elapsed());
         state.sam2 = Some((dir.to_path_buf(), m));
         shared.loaded.store(true, Ordering::SeqCst);
@@ -569,7 +593,7 @@ fn owl_model(state: &mut State, shared: &Shared, dir: &std::path::Path) -> Resul
         (state.owl, state.owl_cache) = (None, None);
         let _busy = Flag::raise(&shared.encoding);
         let t = web_time::Instant::now();
-        let m = Owl::load(dir)?;
+        let m = Owl::load(dir).map_err(|e| unloadable(e, "The OWLv2 object finder", dir))?;
         log::info!("OWLv2 loaded in {:?}", t.elapsed());
         state.owl = Some((dir.to_path_buf(), m));
         shared.loaded.store(true, Ordering::SeqCst);
@@ -701,8 +725,8 @@ fn sam2_job(state: &mut State, shared: &Shared, job: &mut Job, placement: Placem
     let input = state.sam2_input.as_ref().ok_or("the photo is not available")?;
     match kind {
         Kind::Clicks(clicks) => Ok(Some(SegMask::from_logits(side, &m.segment_clicks(enc, &clicks)?.logits))),
-        Kind::Learn { mask } => {
-            let alpha = mask_alpha(&mask, input, 128);
+        Kind::Learn { .. } => {
+            let alpha = job.coverage.take().ok_or("the photo is not available")?.run_for_edits().alpha?;
             let (emb, es, dim) = enc.embedding()?;
             let (aw, ah) = (alpha.width.max(1), alpha.height.max(1));
             let at = |u: f32, v: f32| {
@@ -803,36 +827,6 @@ fn faces_job(
         })
         .collect();
     Ok(serde_json::Value::Array(out))
-}
-
-/// The alpha of `mask` over the model input, on a grid of about `edge` cells on the long side
-/// (the mask's coordinates are the uncropped photo's, which the input is).
-pub(crate) fn mask_alpha(mask: &lcc_develop::Mask, input: &Input, edge: usize) -> lcc_raster::Plane {
-    let (w, h) = (input.w.max(1), input.h.max(1));
-    let s = edge.max(8) as f64 / w.max(h) as f64;
-    let (gw, gh) = (((w as f64 * s).round() as usize).max(1), ((h as f64 * s).round() as usize).max(1));
-    let lin = |v: u8| {
-        let c = f32::from(v) / 255.0;
-        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-    };
-    let px = |x: usize, y: usize| -> [f32; 3] {
-        let (sx, sy) = ((x * w / gw).min(w - 1), (y * h / gh).min(h - 1));
-        let i = (sy * w + sx) * 3;
-        match input.rgb.get(i..i + 3) {
-            Some([r, g, b]) => [lin(*r), lin(*g), lin(*b)],
-            _ => [0.0; 3],
-        }
-    };
-    let img = lcc_raster::Rgb32f::from_fn(gw, gh, px);
-    let log_l = lcc_raster::Plane::from_fn(gw, gh, |x, y| {
-        let p = img.data.get(y * gw + x).copied().unwrap_or_default();
-        (0.2627 * p[0] + 0.678 * p[1] + 0.0593 * p[2]).max(1e-6).log2()
-    });
-    let frame = lcc_pipeline::geometry::Frame::new(gw, gh, &lcc_develop::DevelopSettings::default(), false);
-    let mut m = mask.clone();
-    m.visible = true;
-    m.adjust.amount = 100.0;
-    lcc_pipeline::masks::evaluate_one(&m, &frame, gw, gh, &img, &log_l, 0.0, None)
 }
 
 fn remote_job(state: &mut State, shared: &Shared, job: &mut Job, endpoint: &str) -> Result<Option<SegMask>, String> {
@@ -1106,11 +1100,37 @@ mod tests {
     fn job(tag: Tag, reply: &mpsc::Sender<Outcome>) -> Job {
         // an empty folder: loading fails with an error (no model files)
         let dir = std::env::temp_dir().join(format!("lc-sam3-worker-none-{}", std::process::id()));
-        Job { dir, detector: None, key: 1, render: None, missing: None, kind: Kind::Prepare, tag, reply: reply.clone(), cancel: None, low: false }
+        Job {
+            dir,
+            detector: None,
+            key: 1,
+            render: None,
+            coverage: None,
+            missing: None,
+            kind: Kind::Prepare,
+            tag,
+            reply: reply.clone(),
+            cancel: None,
+            low: false,
+        }
     }
 
     /// OneSlips 9bb601286 (test notes 2026-10-25 note 6): a request the user makes is taken before the background work
     /// queued ahead of it (finishing an import), which goes on after it.
+    #[test]
+    fn a_model_that_does_not_load_says_how_to_fix_it() {
+        let dir = std::path::Path::new("/models/sam2");
+        let damaged = unloadable(lcc_segment::Error::Sam2("tensor x has the wrong shape".into()), "The SAM 2.1 model", dir);
+        assert!(matches!(damaged, Failure::Other(_)));
+        let text = damaged.message();
+        for part in ["The SAM 2.1 model", "wrong shape", "/models/sam2", "download the model again"] {
+            assert!(text.contains(part), "{part:?} is missing from {text}");
+        }
+        // files that aren't there keep their own message
+        let missing = unloadable(lcc_segment::Error::Sam2Missing(dir.to_path_buf()), "The SAM 2.1 model", dir);
+        assert!(!missing.message().contains("delete"));
+    }
+
     #[test]
     fn the_users_requests_go_before_background_work() {
         let shared = Shared::default();

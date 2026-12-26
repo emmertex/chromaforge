@@ -38,6 +38,21 @@ fn window_handle(app: &LccApp, ui: &mut egui::Ui, bar: Rect, search_rect: Rect) 
     }
 }
 
+/// How tall this bar is.
+fn height(ctx: &egui::Context) -> f32 {
+    if crate::look::active(ctx) { crate::look::film::MENU_BAR } else { Tokens::get(ctx).top_bar_h }
+}
+
+/// How much of the window's top is its title bar: this bar, where the system draws the window buttons over it.
+pub(crate) fn title_bar_height(app: &LccApp, ctx: &egui::Context) -> f32 {
+    if app.integrated_titlebar && !app.window_is_fullscreen { height(ctx) } else { 0.0 }
+}
+
+/// How much of the title bar's left the system's window buttons take, for a screen that covers the whole window.
+pub(crate) fn window_buttons_width(app: &LccApp) -> f32 {
+    if app.integrated_titlebar && !app.window_is_fullscreen { 68.0 } else { 0.0 }
+}
+
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let left = match (app.integrated_titlebar, app.window_is_fullscreen) {
@@ -48,7 +63,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let dense = crate::look::dense(ui);
     let left = if let Some(s) = dense { if app.integrated_titlebar { left } else { s.grid.margin as i8 } } else { left };
     egui::Panel::top("top_bar")
-        .exact_size(if dense.is_some() { crate::look::film::MENU_BAR } else { t.top_bar_h })
+        .exact_size(height(ui.ctx()))
         .frame(egui::Frame::NONE.fill(dense.map_or(t.chrome, |s| s.panel)).inner_margin(egui::Margin { left, right: 12, top: 0, bottom: 0 }))
         .show(ui, |ui| {
             let full = ui.max_rect();
@@ -73,9 +88,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             }
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if icon_button(ui, "sidebar", Icon::Sidebar, vec2(30.0, 30.0), app.ui.left_panel, true, crate::i18n::tr("Show/hide My Photos panel"))
-                    .clicked()
-                {
+                let on = crate::module::edge_shown(app, crate::module::Edge::Left);
+                if icon_button(ui, "sidebar", Icon::Sidebar, vec2(30.0, 30.0), on, true, crate::i18n::tr("Show/hide My Photos panel")).clicked() {
                     let _ = app.run("view.leftPanel", json!({}));
                 }
                 if !app.native_menu {

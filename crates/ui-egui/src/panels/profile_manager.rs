@@ -304,7 +304,9 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, query: &mut String, confirm: &m
     let look_groups: Vec<String> = built.groups.iter().filter(|g| !g.camera).map(|g| g.name.clone()).collect();
     let footer = ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::new(WINDOW).with("dialog-footer"))).unwrap_or(48.0).clamp(0.0, 200.0);
     let spacing = ui.spacing().item_spacing.y;
-    let height = (ui.max_rect().bottom() - ui.cursor().top() - footer - 2.0 * spacing - 12.0).max(120.0);
+    let room = ui.max_rect().bottom() - ui.cursor().top() - footer - 2.0 * spacing;
+    crate::dialog_frame::note_body_room(ui.ctx(), egui::Id::new(WINDOW), room, super::presets_manager::LIST_MIN_H);
+    let height = room.max(super::presets_manager::LIST_MIN_H);
     let confirm_h = table::confirm_h(ui.ctx());
     let hs: Vec<f32> = list.iter().map(|r| if matches!(r, Row::Confirm(_)) { confirm_h } else { table::row_h(ui.ctx()) }).collect();
     let drawn = table::virtual_list(ui, "profileManagerList", &hs, height, |ui, ri| {
@@ -621,7 +623,7 @@ mod tests {
     fn the_users_own_groups_come_first() {
         let m = json!({
             "profiles": [
-                {"id": "lc.color", "name": "Craft Colour", "group": "Basic", "kind": "look", "builtinLabel": true, "usedBy": 2},
+                {"id": "lc.color", "name": "None", "group": "Basic", "kind": "look", "builtinLabel": true, "usedBy": 2},
                 {"id": "lut:mine", "name": "Mine", "group": "My LUTs", "kind": "lut", "usedBy": 0},
             ],
             "cameras": [
