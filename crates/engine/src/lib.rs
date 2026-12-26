@@ -3798,6 +3798,8 @@ mod tests_naming;
 #[cfg(test)]
 mod tests_organize;
 #[cfg(test)]
+mod tests_parity_ids;
+#[cfg(test)]
 #[cfg(feature = "sam")]
 mod tests_people_corpus;
 #[cfg(test)]
