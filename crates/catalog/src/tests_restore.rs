@@ -2315,6 +2315,7 @@ fn a_replayed_journal_moves_nothing_through_a_link() {
     }
 }
 
+#[cfg(unix)]
 fn journal_bytes(w: &World) -> Vec<u8> {
     read(&w.lib, JOURNAL_FILE)
 }

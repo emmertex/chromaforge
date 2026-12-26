@@ -1093,6 +1093,7 @@ fn a_placement_tries_its_limit_of_names_and_no_more() {
 }
 
 /// Every file under `dir` with its bytes.
+#[cfg(unix)]
 fn contents(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
     files_under(dir).into_iter().map(|f| (f.clone(), std::fs::read(dir.join(&f)).unwrap())).collect()
 }
@@ -1240,6 +1241,7 @@ fn a_jpeg_beside_a_raw_is_not_taken_for_a_held_companion() {
 
 /// A card with each shape a move handles: a photo with a stem sidecar, one with its own sidecar, two photos sharing a
 /// stem sidecar, and a raw with its companion JPEG and the JPEG's sidecar.
+#[cfg(unix)]
 fn mixed_card(card: &Path) {
     write_png(&card.join("a.png"), 1);
     std::fs::write(card.join("a.xmp"), xmp(1)).unwrap();
@@ -1263,6 +1265,7 @@ fn mixed_card(card: &Path) {
 }
 
 /// The files the catalog points at: each photo's own, and its companion JPEG.
+#[cfg(unix)]
 fn recorded_files(s: &Session) -> Vec<PathBuf> {
     let companions = s.catalog.photos().filter_map(|p| p.companion_jpeg.clone());
     photo_paths(s).into_iter().chain(companions).map(PathBuf::from).collect()
@@ -1273,6 +1276,9 @@ fn recorded_files(s: &Session) -> Vec<PathBuf> {
 /// file it records is there, whole; a photo is gone from the card only if a saved record holds its bytes, and a sidecar
 /// only if its bytes are beside such a photo. Then the next move leaves every photo recorded, and names each one that it
 /// leaves on the card. (What it does not name: a sidecar left alone on the card, whose copy is in the library.)
+///
+/// Not on Windows: the picture of the kill is a copy of the open library, and Windows refuses to read its locked store.
+#[cfg(unix)]
 #[test]
 fn a_move_killed_at_every_operation_loses_nothing_and_the_next_one_recovers_it() {
     let photos = ["a.png", "b.png", "s.png", "s.jpg", "r.DNG", "r.JPG"];

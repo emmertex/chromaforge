@@ -1531,7 +1531,9 @@ fn has_content(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library_files::{GENFILL_DIR, INTEROP_DIR, LIGHTROOM_INDEX, kept_state};
+    #[cfg(unix)]
+    use crate::library_files::GENFILL_DIR;
+    use crate::library_files::{INTEROP_DIR, LIGHTROOM_INDEX, kept_state};
     use crate::tests_v4::{Scratch, fill, older_store};
 
     fn open(dir: &Path) -> (Journal, Catalog, LoadReport) {

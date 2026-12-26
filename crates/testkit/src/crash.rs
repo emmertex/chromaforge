@@ -110,7 +110,13 @@ fn copy_entry(a: &Path, b: &Path) -> io::Result<()> {
     if meta.file_type().is_symlink() {
         return std::os::unix::fs::symlink(std::fs::read_link(a)?, b);
     }
-    std::fs::copy(a, b)?;
+    // Windows refuses to read a file locked through another handle, as the library's lock file is while the library is
+    // open. That one is empty, and an empty file needs no read.
+    if cfg!(windows) && meta.len() == 0 {
+        std::fs::File::create(b)?;
+    } else {
+        std::fs::copy(a, b)?;
+    }
     let modified = meta.modified()?;
     std::fs::OpenOptions::new().write(true).open(b)?.set_modified(modified)
 }
