@@ -2570,6 +2570,7 @@
   "Not started": "未开始",
   "Not supported": "不支持",
   "Not synced yet.": "尚未同步。",
+  "Not the full size": "并非完整尺寸",
   "Not used: this DNG holds rendered RGB": "未使用：此 DNG 包含已渲染的 RGB",
   "Nothing (keep this catalog's version)": "不替换（保留此目录的版本）",
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi) and that a firewall lets the app through (UDP port 5353 for finding devices). Devices with an address are tried every minute.": "尚未找到任何设备。请检查两台设备是否在同一网络（不是访客 Wi-Fi），以及防火墙是否允许该应用（用于查找设备的 UDP 端口 5353）。设有地址的设备每分钟尝试一次。",

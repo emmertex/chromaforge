@@ -236,6 +236,7 @@
   "Not in a collection on {device}": "Không thuộc bộ sưu tập nào trên {device}",
   "Not in the backup, because a link leads elsewhere: {names}": "Không có trong bản sao lưu vì liên kết dẫn đến nơi khác: {names}",
   "Not selected, the photo has no matte for: {parts}": "Chưa được chọn, ảnh không có mặt nạ cho: {parts}",
+  "Not the full size: a {n} px version is shown": "Không phải kích thước đầy đủ: đang hiển thị bản {n} px",
   "Not updated automatically: {reason}": "Không tự động cập nhật: {reason}",
   "Not {}": "Không phải {}",
   "Not {}: keep this face unknown": "Không phải {}: khuôn mặt này giữ nguyên chưa đặt tên",

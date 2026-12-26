@@ -202,6 +202,7 @@
   "Not in a collection on {device}": "Поза колекціями на {device}",
   "Not in the backup, because a link leads elsewhere: {names}": "Немає в резервній копії, оскільки посилання веде в інше місце: {names}",
   "Not selected, the photo has no matte for: {parts}": "Не виділено, у фото немає маски для: {parts}",
+  "Not the full size: a {n} px version is shown": "Не повний розмір: показано версію {n} px",
   "Not updated automatically: {reason}": "Не оновлюється автоматично: {reason}",
   "Not {}": "Не {}",
   "Not {}: keep this face unknown": "Не {}: обличчя залишиться без імені",

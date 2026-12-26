@@ -220,6 +220,7 @@
   "Not in a collection on {device}": "I ingen samling på {device}",
   "Not in the backup, because a link leads elsewhere: {names}": "Finns inte i säkerhetskopian eftersom en länk leder någon annanstans: {names}",
   "Not selected, the photo has no matte for: {parts}": "Inte markerat, fotot har ingen mask för: {parts}",
+  "Not the full size: a {n} px version is shown": "Inte full storlek: en version på {n} px visas",
   "Not updated automatically: {reason}": "Uppdateras inte automatiskt: {reason}",
   "Not {}": "Inte {}",
   "Not {}: keep this face unknown": "Inte {}: ansiktet förblir namnlöst",

@@ -2610,6 +2610,7 @@
   "Not started": "Не начато",
   "Not supported": "Не поддерживается",
   "Not synced yet.": "Ещё не синхронизировано.",
+  "Not the full size": "Не полный размер",
   "Not used: this DNG holds rendered RGB": "Не используется: этот DNG содержит отрендеренный RGB",
   "Nothing (keep this catalog's version)": "Ничего (оставить версию этого каталога)",
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi) and that a firewall lets the app through (UDP port 5353 for finding devices). Devices with an address are tried every minute.": "Пока ничего не найдено. Проверьте, что оба устройства в одной сети (не гостевой Wi-Fi) и что брандмауэр пропускает приложение (UDP-порт 5353 для поиска устройств). Устройства с адресом проверяются каждую минуту.",

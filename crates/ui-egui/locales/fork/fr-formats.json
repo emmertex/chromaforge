@@ -202,6 +202,7 @@
   "Not in a collection on {device}": "Dans aucune collection sur {device}",
   "Not in the backup, because a link leads elsewhere: {names}": "Absent de la sauvegarde, car un lien mène ailleurs : {names}",
   "Not selected, the photo has no matte for: {parts}": "Non sélectionné, la photo n’a pas de masque pour : {parts}",
+  "Not the full size: a {n} px version is shown": "Pas la taille réelle : une version de {n} px est affichée",
   "Not updated automatically: {reason}": "Pas de mise à jour automatique : {reason}",
   "Not {}": "Pas {}",
   "Not {}: keep this face unknown": "Pas {} : ce visage reste inconnu",

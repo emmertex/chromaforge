@@ -211,6 +211,7 @@
   "Not in a collection on {device}": "V žádné sbírce na {device}",
   "Not in the backup, because a link leads elsewhere: {names}": "Není v záloze, protože odkaz vede jinam: {names}",
   "Not selected, the photo has no matte for: {parts}": "Nevybráno, fotografie k tomu nemá masku: {parts}",
+  "Not the full size: a {n} px version is shown": "Není to plná velikost: zobrazena je verze {n} px",
   "Not updated automatically: {reason}": "Neaktualizuje se automaticky: {reason}",
   "Not {}": "Není to {}",
   "Not {}: keep this face unknown": "Není to {}: obličej zůstane neznámý",

@@ -2607,6 +2607,7 @@
   "Not started": "未開始",
   "Not supported": "非対応",
   "Not synced yet.": "まだ同期していません。",
+  "Not the full size": "フルサイズではありません",
   "Not used: this DNG holds rendered RGB": "使用しません：この DNG はレンダリング済み RGB です",
   "Nothing (keep this catalog's version)": "何もしない（このカタログの内容を保持）",
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi) and that a firewall lets the app through (UDP port 5353 for finding devices). Devices with an address are tried every minute.": "まだ見つかりません。両方のデバイスが同じネットワーク（ゲスト Wi-Fi 以外）にあること、ファイアウォールがアプリを許可していること（デバイス検出用の UDP ポート 5353）を確認してください。住所を設定したデバイスは 1 分ごとに試されます。",

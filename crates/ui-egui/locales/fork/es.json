@@ -2602,6 +2602,7 @@
   "Not started": "Sin iniciar",
   "Not supported": "No compatible",
   "Not synced yet.": "Aún no sincronizado.",
+  "Not the full size": "No es el tamaño completo",
   "Not used: this DNG holds rendered RGB": "No se usa: este DNG contiene RGB renderizado",
   "Nothing (keep this catalog's version)": "Nada (conservar la versión de este catálogo)",
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi) and that a firewall lets the app through (UDP port 5353 for finding devices). Devices with an address are tried every minute.": "Aún no se ha encontrado nada. Comprueba que ambos dispositivos estén en la misma red (no una wifi de invitados) y que un cortafuegos deje pasar la aplicación (puerto UDP 5353 para encontrar dispositivos). Los dispositivos con dirección se prueban cada minuto.",
