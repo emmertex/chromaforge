@@ -168,8 +168,6 @@
   "Painting “{k}”: click photos to add or remove it · Esc stops": "「{k}」を適用中：写真をクリックして付け外し・Escで終了",
   "Previews ready for {done} photo{plural}": "{done}枚のプレビューが完成しました{plural:.0}",
   "Removed {what} from {name}": "{what}を{name}から除去しました",
-  "Renames “{from}” on {n} photo{} (keywords below it too). Use | for levels, e.g. Travel|Italy. An existing name merges the two.": "{n}枚の写真の「{from}」の名前を変更します{:.0}（下位のキーワードも含む）。階層は | で区切ります（例：旅行|イタリア）。既存の名前にすると2つを統合します",
-  "Replace {} with:": "{}を次に置換：",
   "Scores {scope} for focus and exposure and finds similar shots taken within seconds of each other (bursts).": "{scope}のピントと露出を評価し、数秒以内に撮影した似た写真（連写）を検出します",
   "Tagged {n} photo{} from the tracklog": "GPS軌跡から{n}枚の写真に位置情報を付けました{:.0}",
   "The SAM 3 download failed: {e}": "SAM 3のダウンロードに失敗しました：{e}",

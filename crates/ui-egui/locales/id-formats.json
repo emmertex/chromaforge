@@ -172,8 +172,6 @@
   "Painting “{k}”: click photos to add or remove it · Esc stops": "Menerapkan “{k}”: klik foto untuk menambahkan atau menghapusnya · Esc untuk berhenti",
   "Previews ready for {done} photo{plural}": "Pratinjau untuk {done} foto{plural:.0} sudah siap",
   "Removed {what} from {name}": "{what} dihapus dari {name}",
-  "Renames “{from}” on {n} photo{} (keywords below it too). Use | for levels, e.g. Travel|Italy. An existing name merges the two.": "Mengganti nama “{from}” di {n} foto{:.0} (termasuk kata kunci di bawahnya). Gunakan | untuk tingkatan, mis. Liburan|Italia. Jika nama sudah ada, keduanya akan digabungkan.",
-  "Replace {} with:": "Ganti {} dengan:",
   "Scores {scope} for focus and exposure and finds similar shots taken within seconds of each other (bursts).": "Menilai fokus dan eksposur {scope}, lalu mencari bidikan serupa yang diambil berselang beberapa detik (bidikan beruntun).",
   "Tagged {n} photo{} from the tracklog": "{n} foto diberi lokasi dari log jejak GPS{:.0}",
   "The SAM 3 download failed: {e}": "Gagal mengunduh SAM 3: {e}",

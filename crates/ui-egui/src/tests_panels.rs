@@ -52,32 +52,16 @@ fn demo(size: [f32; 2], ui: serde_json::Value) -> Headless {
     h
 }
 
-/// The fork's Library draws its Classic panels on the left (Navigator, Catalog, Folders,
-/// Collections); Develop draws its own Classic stack (Navigator, Catalog, Folders, Presets,
-/// Versions, History, Collections) and keeps upstream's reorderable sections (Albums, Local, By Date, Folders,
-/// Keywords under My Photos) as one more panel of that column, hidden until it is asked for. These
-/// tests are about those sections, so they ask for that panel and leave the rest of the column
-/// out: the loupe with the edit panel, whatever view `ui` asks for.
-fn sections_demo(size: [f32; 2], mut ui: serde_json::Value) -> Headless {
-    ui["view"] = json!("detail");
-    ui["right"] = json!("edit");
-    let mut h = demo(size, ui);
-    assert_eq!(h.app.ui.module, crate::module::ModuleId::Develop);
-    my_photos_only(&mut h);
-    h
+/// Leave only the source panels (Catalog, Folders, Collections) in Develop's left column.
+pub(crate) fn sources_only(h: &mut Headless) {
+    use crate::module::PanelId;
+    h.app.ui.hidden_panels = vec![PanelId::Navigator, PanelId::Presets, PanelId::Versions, PanelId::History];
+    h.settle(SETTLE);
 }
 
 /// Take Catalog and Folders out of Develop's column, for a test of what is drawn further down it.
 pub(crate) fn hide_catalog_and_folders(app: &mut LccApp) {
     app.ui.hidden_panels.extend([crate::module::PanelId::Catalog, crate::module::PanelId::Folders]);
-}
-
-/// Leave only Develop's "My Photos" panel (upstream's sidebar) in the left column.
-pub(crate) fn my_photos_only(h: &mut Headless) {
-    use crate::module::PanelId;
-    h.app.ui.hidden_panels =
-        vec![PanelId::Navigator, PanelId::Catalog, PanelId::Folders, PanelId::Presets, PanelId::Versions, PanelId::History, PanelId::Collections];
-    h.settle(SETTLE);
 }
 
 fn widget(h: &Headless, id: &str) -> egui::Rect {
@@ -352,160 +336,9 @@ fn sidebar_sections_collapse_and_remember_it() {
     assert_eq!(rows(&h, "keywordList:"), 0, "keywords folded");
     click(&mut h, "classicPanel:keywordList");
     assert!(rows(&h, "keywordList:") > 0);
-    if has(&h, "sidebarSection:local") {
-        click(&mut h, "sidebarSection:local");
-        assert_eq!(rows(&h, "source:local:"), 0, "local folded");
-        assert!(!has(&h, "source:local:browse"), "Browse Folder… folds with it");
-        click(&mut h, "sidebarSection:local");
-        assert!(!h.app.ui.sidebar_section_collapsed("local"));
-    }
     // a click on the plus is the button's, not the header's
     click(&mut h, "icon:albumNew");
     assert!(open(&h.app.ui, "collections"), "the plus does not fold Collections");
-}
-
-/// Given a settings file from before sections could be arranged (it lists the folded ones as
-/// `collapsedSidebar`), when it is loaded, then those sections are still folded, and what is
-/// saved from then on is the arrangement alone.
-#[test]
-fn folded_sections_of_an_older_settings_file_stay_folded() {
-    let old = json!({"leftPanel": true, "collapsedSidebar": ["byDate", "keywords", "no such section"]});
-    let ui = serde_json::from_value::<crate::UiState>(old).unwrap().sanitized();
-    assert!(ui.sidebar_section_collapsed("byDate") && ui.sidebar_section_collapsed("keywords") && !ui.sidebar_section_collapsed("albums"));
-    let saved = serde_json::to_value(&ui).unwrap();
-    assert!(saved.get("collapsedSidebar").is_none(), "{saved}");
-    assert_eq!(saved["sidebar"][2], json!({"id": "byDate", "hidden": false, "collapsed": true}));
-}
-
-/// Given a settings file whose sidebar arrangement is damaged, when it is loaded, then the rest of
-/// the settings load and the sidebar draws every section.
-#[test]
-fn a_damaged_sidebar_arrangement_does_not_lose_the_settings() {
-    for sidebar in [json!("oops"), json!([{"id": "folders"}, {"id": "folders"}, 7, {"id": "ghost"}]), json!({"albums": 1})] {
-        let saved = json!({"leftPanel": true, "leftWidth": 300.0, "sidebar": sidebar});
-        let ui = serde_json::from_value::<crate::UiState>(saved.clone()).unwrap().sanitized();
-        assert_eq!(ui.left_width, 300.0, "{saved}");
-        assert_eq!(ui.sidebar.sections().len(), crate::sidebar::SidebarSection::ALL.len(), "{saved}");
-    }
-}
-
-/// Put the sidebar back to its usual arrangement: every section shown and open, in the usual order.
-fn usual_sidebar(h: &mut Headless) {
-    // (refused when there is nothing to reset: the sidebar is the usual one either way)
-    h.request("engine.execute", json!({"command": "view.sidebarReset", "params": {}}), T);
-    h.step();
-    h.step();
-    assert!(h.app.ui.sidebar.is_default(), "the usual arrangement");
-}
-
-/// The sections drawn in the sidebar, top to bottom.
-fn sections_drawn(h: &Headless) -> Vec<String> {
-    let mut drawn: Vec<(f32, String)> =
-        h.app.widgets.iter().filter_map(|(w, r)| w.strip_prefix("sidebarSection:").map(|id| (r.top(), id.to_string()))).collect();
-    drawn.sort_by(|a, b| a.0.total_cmp(&b.0));
-    drawn.into_iter().map(|(_, id)| id).collect()
-}
-
-/// One sidebar through its arrangement: an order and hidden sections are drawn as arranged; a
-/// section is hidden and shown from Window ▸ Left Panels, from its header and from the My
-/// Photos title; Reset brings every section back; hiding a section leaves what the grid shows,
-/// and a new album brings a hidden Albums section back.
-#[test]
-fn sidebar_sections_are_arranged_hidden_shown_and_reset() {
-    let mut h = sections_demo([1400.0, 1400.0], json!({"view": "photoGrid", "leftPanel": true}));
-    // Reset Sidebar Sections is only offered when there is something to reset, and shows and opens every section again
-    {
-        let reset_enabled = |h: &Headless| {
-            let bar = crate::menubar::menu_bar(&h.app);
-            let json = serde_json::to_string(&bar).unwrap();
-            // the item as the menu model describes it
-            let at = json.find("view.sidebarReset").expect("the reset item");
-            json[at..].split("enabled\":").nth(1).is_some_and(|rest| rest.starts_with("true"))
-        };
-        assert!(!reset_enabled(&h), "nothing to reset yet");
-        exec(&mut h, "view.sidebarSection", json!({"section": "albums", "show": false}));
-        exec(&mut h, "view.sidebarSection", json!({"section": "keywords", "collapsed": true}));
-        assert!(reset_enabled(&h));
-        assert!(!has(&h, "sidebarSection:albums"));
-        exec(&mut h, "view.sidebarReset", json!({}));
-        assert!(h.app.ui.sidebar.is_default());
-        assert!(has(&h, "sidebarSection:albums") && !h.app.ui.sidebar_section_collapsed("keywords"));
-    }
-    // the sections are drawn in the order arranged, a hidden one not at all
-    {
-        // (Local is not on every platform)
-        let listed = |drawn: &[String]| drawn.iter().filter(|s| s.as_str() != "local").cloned().collect::<Vec<_>>();
-        let usual = sections_drawn(&h);
-        assert_eq!(listed(&usual), ["albums", "byDate", "folders", "keywords"], "{usual:?}");
-        // the demo library was imported from no folder: Folders says so in place of rows
-        assert!(has(&h, "sidebarEmpty:folders") && !has(&h, "sidebarEmpty:keywords"));
-        let r = h.request("ui.set", json!({"sidebar": [{"id": "keywords"}, {"id": "byDate", "hidden": true}, {"id": "albums"}]}), T);
-        assert_eq!(r["ok"], true, "{r}");
-        h.settle(SETTLE);
-        let drawn = sections_drawn(&h);
-        assert_eq!(listed(&drawn), ["keywords", "albums", "folders"], "{drawn:?}");
-        assert!(!h.app.widgets.iter().any(|(w, _)| w.starts_with("source:date:")), "a hidden section draws no rows");
-    }
-    usual_sidebar(&mut h);
-    // hidden by the command a section leaves the sidebar, and comes back as it was; kept with the UI state
-    {
-        assert!(has(&h, "sidebarSection:byDate"));
-        // folded first: it must come back folded
-        click(&mut h, "sidebarSection:byDate");
-        let r = exec(&mut h, "view.sidebarSection", json!({"section": "byDate"}));
-        assert_eq!(r, json!({"section": "byDate", "show": false, "collapsed": true}));
-        assert!(!has(&h, "sidebarSection:byDate"), "the header is gone");
-        // saved and read back
-        let back = serde_json::from_value::<crate::UiState>(serde_json::to_value(&h.app.ui).unwrap()).unwrap().sanitized();
-        assert!(back.sidebar.is_hidden(crate::sidebar::SidebarSection::ByDate));
-        let r = exec(&mut h, "view.sidebarSection", json!({"section": "byDate"}));
-        assert_eq!(r["show"], true);
-        assert!(has(&h, "sidebarSection:byDate") && h.app.ui.sidebar_section_collapsed("byDate"), "back, still folded");
-        // saying what is wanted, instead of flipping it: showing a shown section changes nothing
-        let r = exec(&mut h, "view.sidebarSection", json!({"section": "byDate", "show": true, "collapsed": false}));
-        assert_eq!(r, json!({"section": "byDate", "show": true, "collapsed": false}));
-        assert!(h.app.widgets.iter().any(|(w, _)| w.starts_with("source:date:")), "open again: its rows are drawn");
-    }
-    usual_sidebar(&mut h);
-    // hidden from its header's menu, brought back from the menu of the My Photos title, which is always there
-    {
-        right_click(&mut h, "sidebarSection:keywords");
-        assert!(popup_open(&h), "the header has a menu");
-        click(&mut h, "sidebarMenu:hide");
-        assert!(!has(&h, "sidebarSection:keywords") && !popup_open(&h));
-        assert!(!h.app.widgets.iter().any(|(w, _)| w.starts_with("source:keyword:")), "its rows went with it");
-        right_click(&mut h, "sidebarTitle");
-        assert!(popup_open(&h), "the title has the menu too");
-        assert!(!has(&h, "sidebarMenu:hide"), "the title is no section: nothing to hide");
-        click(&mut h, "sidebarMenu:section:keywords");
-        assert!(has(&h, "sidebarSection:keywords"));
-        // …and from there every section can go back to the usual arrangement
-        exec(&mut h, "view.sidebarSection", json!({"section": "byDate", "show": false}));
-        right_click(&mut h, "sidebarTitle");
-        click(&mut h, "sidebarMenu:reset");
-        assert!(h.app.ui.sidebar.is_default());
-    }
-    usual_sidebar(&mut h);
-    // hiding Albums while an album is shown leaves the grid showing the album
-    {
-        let album = h.app.session.execute("album.create", &json!({"name": "Kept"})).unwrap()["id"].as_u64().unwrap();
-        exec(&mut h, "library.source", json!({"kind": "album", "id": album}));
-        let shown = h.app.session.source;
-        exec(&mut h, "view.sidebarSection", json!({"section": "albums", "show": false}));
-        assert!(!has(&h, &format!("source:album:{album}")));
-        assert_eq!(h.app.session.source, shown);
-    }
-    // an album made while Albums is hidden (and folded) brings Albums back, open, so it can be seen
-    {
-        exec(&mut h, "view.sidebarSection", json!({"section": "albums", "show": false, "collapsed": true}));
-        exec(&mut h, "dialog.newAlbum", json!({"name": "Fresh"}));
-        let r = h.request("ui.dialog.confirm", json!({}), T);
-        assert_eq!(r["ok"], true, "{r}");
-        h.step();
-        h.step();
-        let id = h.app.session.catalog.albums().find(|a| a.name == "Fresh").expect("the album was made").id.0;
-        assert!(has(&h, "sidebarSection:albums") && has(&h, &format!("source:album:{id}")));
-    }
 }
 
 /// Run a command that must succeed; its result.
@@ -535,306 +368,10 @@ pub(crate) fn window_panel_items(h: &Headless, label: &str) -> Vec<(String, Opti
         .unwrap_or_default()
         .iter()
         .filter_map(|n| match n {
-            MenuNode::Item { id, params, checked, .. } if id == "panel.show" || id == "view.sidebarReset" => {
-                Some((params["panel"].as_str().unwrap_or(id).to_string(), *checked))
-            }
+            MenuNode::Item { id, params, checked, .. } if id == "panel.show" => Some((params["panel"].as_str().unwrap_or(id).to_string(), *checked)),
             _ => None,
         })
         .collect()
-}
-
-/// A command that names no section, an unknown one, or a flag that is no true / false is refused
-/// with what it takes, and changes nothing.
-#[test]
-fn sidebar_commands_refuse_what_they_cannot_read() {
-    // (Develop with My Photos shown: the older layout's one reader)
-    let mut h = sections_demo([1400.0, 900.0], json!({"leftPanel": true}));
-    for (params, says) in [
-        (json!({}), "`section` is needed (albums|local|byDate|folders|keywords)"),
-        (json!({"section": 3}), "`section` is needed"),
-        (json!({"section": "map"}), "unknown section `map`"),
-        (json!({"section": "albums", "show": "no"}), "`show` must be true or false"),
-        (json!({"section": "albums", "collapsed": 1}), "`collapsed` must be true or false"),
-    ] {
-        let r = h.request("engine.execute", json!({"command": "view.sidebarSection", "params": params}), T);
-        assert_eq!(r["ok"], false, "{params}: {r}");
-        assert!(r.to_string().contains(says), "{params}: {r}");
-    }
-    assert!(h.app.ui.sidebar.is_default());
-    // an arrangement set through the control channel is checked: a wrong one is refused and leaves the sidebar as it was; the older `collapsedSidebar` list still folds and unfolds
-    {
-        exec(&mut h, "view.sidebarSection", json!({"section": "keywords", "show": false}));
-        let arranged = h.app.ui.sidebar.clone();
-        for bad in [json!(null), json!({"albums": 1}), json!([{"id": "keywrods", "hidden": true}]), json!(["albums", "albums"])] {
-            let r = h.request("ui.set", json!({"sidebar": bad}), T);
-            assert_eq!(r["ok"], false, "{bad}: {r}");
-            assert_eq!(h.app.ui.sidebar, arranged, "{bad}");
-        }
-        let r = h.request("ui.set", json!({"collapsedSidebar": ["byDate"]}), T);
-        assert_eq!(r["ok"], true, "{r}");
-        assert!(h.app.ui.sidebar_section_collapsed("byDate") && !h.app.ui.sidebar_section_collapsed("albums"));
-        assert!(h.app.ui.sidebar.is_hidden(crate::sidebar::SidebarSection::Keywords), "the rest of the arrangement stays");
-        let r = h.request("ui.set", json!({"collapsedSidebar": []}), T);
-        assert_eq!(r["ok"], true, "{r}");
-        assert!(!h.app.ui.sidebar_section_collapsed("byDate"));
-        // a name it doesn't know, or both ways of saying it at once, is refused and changes nothing
-        exec(&mut h, "view.sidebarSection", json!({"section": "albums", "collapsed": true}));
-        let arranged = h.app.ui.sidebar.clone();
-        for bad in [json!({"collapsedSidebar": ["albms"]}), json!({"collapsedSidebar": [], "sidebar": [{"id": "albums", "collapsed": true}]})] {
-            let r = h.request("ui.set", bad.clone(), T);
-            assert_eq!(r["ok"], false, "{bad}: {r}");
-            assert_eq!(h.app.ui.sidebar, arranged, "{bad}");
-        }
-    }
-}
-
-/// Press on `from`, move to `to` over a few frames, and release there (after `before_release`).
-fn drag_between(h: &mut Headless, from: egui::Pos2, to: egui::Pos2, before_release: Vec<egui::Event>) {
-    let m = egui::Modifiers::NONE;
-    h.app.synthetic.push(egui::Event::PointerMoved(from));
-    h.app.synthetic.push(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: m });
-    h.step();
-    for i in 1..=8 {
-        h.app.synthetic.push(egui::Event::PointerMoved(from + (to - from) * (i as f32 / 8.0)));
-        h.step();
-    }
-    h.step();
-    for e in before_release {
-        h.app.synthetic.push(e);
-        h.step();
-    }
-    h.app.synthetic.push(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: m });
-    h.step();
-    h.step();
-    h.step();
-}
-
-fn header(h: &Headless, id: &str) -> egui::Rect {
-    widget(h, &format!("sidebarSection:{id}"))
-}
-
-/// Given the sidebar, when a section's header is dragged above another section and released,
-/// then the section is listed there, the others keeping their order; while it is dragged a line
-/// shows where it would go; and the new order is part of the saved UI state.
-#[test]
-fn dragging_a_header_moves_its_section() {
-    // folders too: photos imported from a folder
-    let mut h = folders_sections_app(&["/pics/trip/a.jpg"], [1400.0, 1400.0]);
-    let usual = sections_drawn(&h);
-    let with_local = usual.contains(&"local".to_string());
-    let listed = |ids: &[&str]| ids.iter().filter(|s| with_local || **s != "local").map(|s| s.to_string()).collect::<Vec<_>>();
-    assert_eq!(usual, listed(&["albums", "local", "byDate", "folders", "keywords"]));
-    assert!(has(&h, "sidebarEmpty:keywords"), "no keywords in this library: the section says so and stays");
-    // Folders, dragged to just above Albums
-    let (from, to) = (header(&h, "folders").center(), header(&h, "albums").center() - egui::vec2(0.0, 12.0));
-    h.app.synthetic.push(egui::Event::PointerMoved(from));
-    h.app.synthetic.push(egui::Event::PointerButton {
-        pos: from,
-        button: egui::PointerButton::Primary,
-        pressed: true,
-        modifiers: egui::Modifiers::NONE,
-    });
-    h.step();
-    for i in 1..=8 {
-        h.app.synthetic.push(egui::Event::PointerMoved(from + (to - from) * (i as f32 / 8.0)));
-        h.step();
-    }
-    h.step();
-    assert_eq!(h.app.ui.dragging_section, Some(crate::sidebar::SidebarSection::Folders));
-    let line = widget(&h, "sidebarSectionDrop");
-    assert!(
-        line.center().y < header(&h, "albums").top() && line.center().y > header(&h, "albums").top() - 10.0,
-        "the line is in the gap above Albums: {line:?}"
-    );
-    h.app.synthetic.push(egui::Event::PointerButton {
-        pos: to,
-        button: egui::PointerButton::Primary,
-        pressed: false,
-        modifiers: egui::Modifiers::NONE,
-    });
-    h.step();
-    h.step();
-    h.step();
-    assert_eq!(h.app.ui.dragging_section, None);
-    assert!(!has(&h, "sidebarSectionDrop"));
-    assert_eq!(sections_drawn(&h), listed(&["folders", "albums", "local", "byDate", "keywords"]));
-    // dragged below everything: last
-    // (above the column's Import / Export bar when it has one, #118: the bar is not part of the list)
-    let foot =
-        h.app.widgets.iter().find(|(w, _)| w.starts_with("button:leftBar-")).map_or(widget(&h, "panel:left_panel").bottom(), |(_, r)| r.top() - 11.0);
-    let end = egui::pos2(header(&h, "keywords").center().x, foot - 20.0);
-    let from = header(&h, "albums").center();
-    drag_between(&mut h, from, end, Vec::new());
-    assert_eq!(sections_drawn(&h), listed(&["folders", "local", "byDate", "keywords", "albums"]));
-    // kept with the UI state
-    let back = serde_json::from_value::<crate::UiState>(serde_json::to_value(&h.app.ui).unwrap()).unwrap().sanitized();
-    assert_eq!(back.sidebar, h.app.ui.sidebar);
-    // the header still folds its section with a click
-    click(&mut h, "sidebarSection:folders");
-    assert!(h.app.ui.sidebar_section_collapsed("folders"));
-}
-
-/// A drag that ends with Esc, or is released away from the sidebar, moves nothing.
-#[test]
-fn a_section_drag_that_is_given_up_moves_nothing() {
-    let mut h = sections_demo([1400.0, 1400.0], json!({"view": "photoGrid", "leftPanel": true}));
-    let usual = sections_drawn(&h);
-    let (from, to) = (header(&h, "keywords").center(), header(&h, "albums").center() - egui::vec2(0.0, 12.0));
-    let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
-    drag_between(&mut h, from, to, vec![esc]);
-    assert_eq!((sections_drawn(&h), h.app.ui.dragging_section), (usual.clone(), None), "Esc");
-    // released over the photos
-    drag_between(&mut h, from, egui::pos2(800.0, to.y), Vec::new());
-    assert_eq!((sections_drawn(&h), h.app.ui.dragging_section), (usual.clone(), None), "released outside");
-    assert!(h.app.ui.sidebar.is_default());
-}
-
-/// An album dragged to the Albums header is not a section drag, and the other way round.
-#[test]
-fn dragging_a_section_is_not_dragging_an_album() {
-    let mut h = sections_demo([1400.0, 1400.0], json!({"view": "photoGrid", "leftPanel": true}));
-    let (from, to) = (header(&h, "albums").center(), header(&h, "keywords").center() + egui::vec2(0.0, 4.0));
-    let before = h.app.session.catalog.revision;
-    h.app.synthetic.push(egui::Event::PointerMoved(from));
-    h.app.synthetic.push(egui::Event::PointerButton {
-        pos: from,
-        button: egui::PointerButton::Primary,
-        pressed: true,
-        modifiers: egui::Modifiers::NONE,
-    });
-    h.step();
-    h.app.synthetic.push(egui::Event::PointerMoved(from + (to - from) * 0.5));
-    h.step();
-    h.step();
-    assert!(h.app.ui.dragging_section.is_some() && h.app.ui.dragging_album.is_none());
-    h.app.synthetic.push(egui::Event::PointerButton {
-        pos: to,
-        button: egui::PointerButton::Primary,
-        pressed: false,
-        modifiers: egui::Modifiers::NONE,
-    });
-    h.step();
-    h.step();
-    assert_eq!(h.app.session.catalog.revision, before, "no album moved");
-    assert!(!h.app.ui.sidebar.is_default(), "the section did");
-    // …and an album dragged onto another section's header moves no section
-    let album = h.app.session.catalog.albums().find(|a| !a.folder).expect("the demo library has albums").id.0;
-    let arranged = h.app.ui.sidebar.clone();
-    let (from, to) = (widget(&h, &format!("source:album:{album}")).center(), header(&h, "keywords").center());
-    drag_between(&mut h, from, to, Vec::new());
-    assert_eq!((h.app.ui.sidebar.clone(), h.app.ui.dragging_section), (arranged, None));
-}
-
-/// Given a section's header menu, Move Up and Move Down move it one shown section at a time
-/// (stepping over hidden ones), and the command says when there is nowhere to go.
-#[test]
-fn a_section_moves_up_and_down_from_its_menu() {
-    let mut h = sections_demo([1400.0, 1400.0], json!({"view": "photoGrid", "leftPanel": true}));
-    // (Local is not on every platform: taken out, so the same sections are there everywhere)
-    exec(&mut h, "view.sidebarSection", json!({"section": "local", "show": false}));
-    exec(&mut h, "view.sidebarSection", json!({"section": "folders", "show": false}));
-    assert_eq!(sections_drawn(&h), ["albums", "byDate", "keywords"]);
-    right_click(&mut h, "sidebarSection:keywords");
-    click(&mut h, "sidebarMenu:moveUp");
-    assert_eq!(sections_drawn(&h), ["albums", "keywords", "byDate"]);
-    right_click(&mut h, "sidebarSection:albums");
-    click(&mut h, "sidebarMenu:moveDown");
-    assert_eq!(sections_drawn(&h), ["keywords", "albums", "byDate"], "one step, over the hidden sections");
-    // the ends: nowhere to go
-    let r = exec(&mut h, "view.sidebarMoveSection", json!({"section": "keywords", "direction": "up"}));
-    assert_eq!(r["moved"], false, "{r}");
-    let r = exec(&mut h, "view.sidebarMoveSection", json!({"section": "byDate", "direction": "down"}));
-    assert_eq!(r["moved"], false, "{r}");
-    // above a named section, or last
-    let r = exec(&mut h, "view.sidebarMoveSection", json!({"section": "byDate", "before": "keywords"}));
-    assert_eq!(r["moved"], true, "{r}");
-    assert_eq!(sections_drawn(&h), ["byDate", "keywords", "albums"]);
-    exec(&mut h, "view.sidebarMoveSection", json!({"section": "byDate", "before": null}));
-    assert_eq!(sections_drawn(&h), ["keywords", "albums", "byDate"]);
-    assert_eq!(h.app.ui.sidebar.sections().last().map(|s| s.id.id()), Some("byDate"));
-    for (params, says) in [
-        (json!({"section": "albums"}), "give either `direction`"),
-        (json!({"section": "albums", "direction": "up", "before": null}), "give either `direction`"),
-        (json!({"section": "albums", "direction": "left"}), "`direction` must be"),
-        (json!({"section": "albums", "before": "map"}), "`before` must be a section"),
-        (json!({"direction": "up"}), "`section` is needed"),
-    ] {
-        let r = h.request("engine.execute", json!({"command": "view.sidebarMoveSection", "params": params}), T);
-        assert_eq!(r["ok"], false, "{params}: {r}");
-        assert!(r.to_string().contains(says), "{params}: {r}");
-    }
-}
-
-/// Where a dragged section goes: above the first section whose middle is below the pointer.
-#[test]
-fn a_dragged_section_goes_above_the_section_it_is_over_the_top_half_of() {
-    use crate::panels::left::{PlacedSection, section_drop_before};
-    use crate::sidebar::SidebarSection::{Albums, ByDate, Keywords};
-    let placed = [
-        PlacedSection { section: Albums, top: 100.0, bottom: 300.0, open: true, rows: 1 },
-        PlacedSection { section: ByDate, top: 310.0, bottom: 344.0, open: true, rows: 1 },
-        PlacedSection { section: Keywords, top: 354.0, bottom: 500.0, open: true, rows: 1 },
-    ];
-    for (y, before) in [
-        (0.0, Some(Albums)),
-        (199.0, Some(Albums)),
-        (201.0, Some(ByDate)),
-        (326.0, Some(ByDate)),
-        (328.0, Some(Keywords)),
-        (430.0, None),
-        (9e9, None),
-    ] {
-        assert_eq!(section_drop_before(&placed, y), before, "{y}");
-    }
-    assert_eq!(section_drop_before(&[], 10.0), None);
-    assert_eq!(section_drop_before(&placed, f32::NAN), None);
-}
-
-/// Given a section longer than the sidebar, when its header scrolls out of sight, then a copy of
-/// the header stays at the top of the sidebar for as long as the section's rows are there; a
-/// click on it folds the section and brings the section's own header into view.
-#[test]
-fn the_header_of_a_long_section_stays_in_sight() {
-    let mut h = sections_demo([1400.0, 700.0], json!({"view": "photoGrid", "leftPanel": true}));
-    for i in 0..40 {
-        h.app.session.execute("album.create", &json!({"name": format!("Album {i:02}")})).unwrap();
-    }
-    h.step();
-    h.step();
-    assert!(!h.app.widgets.iter().any(|(w, _)| w.starts_with("sidebarSectionPinned:")), "nothing is pinned while every header is in sight");
-    let own = header(&h, "albums");
-    let c = egui::pos2(own.center().x, 400.0);
-    let scroll = |h: &mut Headless, dy: f32| {
-        // the wheel scrolls what the pointer is over
-        h.request("ui.move", json!({"x": c.x, "y": c.y}), T);
-        let r = h.request("ui.scroll", json!({"dy": dy}), T);
-        assert_eq!(r["ok"], true, "{r}");
-        for _ in 0..60 {
-            h.step();
-        }
-    };
-    scroll(&mut h, -500.0);
-    assert!(header(&h, "albums").top() < own.top() - 300.0, "the sidebar scrolled");
-    let pinned = widget(&h, "sidebarSectionPinned:albums");
-    let first_row = h
-        .app
-        .widgets
-        .iter()
-        .filter(|(w, r)| w.starts_with("source:album:") && r.bottom() > pinned.bottom())
-        .map(|(_, r)| r.top())
-        .fold(f32::MAX, f32::min);
-    assert!(
-        pinned.top() > header(&h, "albums").bottom() && first_row < pinned.bottom() + 29.0,
-        "at the top of the rows in view: {pinned:?} {first_row}"
-    );
-    assert!(h.app.widgets.iter().any(|(w, r)| w == "icon:albumNew" && pinned.contains_rect(*r)), "with its buttons");
-    // folded from the pinned header: Albums' own header is what the sidebar shows now
-    click(&mut h, "sidebarSectionPinned:albums");
-    h.settle(SETTLE);
-    assert!(h.app.ui.sidebar_section_collapsed("albums"));
-    assert!(!has(&h, "sidebarSectionPinned:albums"), "a folded section has no rows to pin its header over");
-    let own = header(&h, "albums");
-    assert!((own.top() - pinned.top()).abs() < 1.0, "its own header is where the pinned one was, at the top of the list: {own:?} {pinned:?}");
 }
 
 /// Scroll the sidebar (the pointer over it) by `dy`.
@@ -845,253 +382,6 @@ pub(crate) fn scroll_sidebar(h: &mut Headless, dy: f32) {
     for _ in 0..60 {
         h.step();
     }
-}
-
-/// Given a pinned Albums header with album folders scrolled beneath it, when an album is dragged
-/// onto the pinned header and released, then it goes to the top level — what the header shows —
-/// and not into the folder hidden under the header.
-#[test]
-fn a_drop_on_the_pinned_header_is_not_a_drop_on_the_row_beneath_it() {
-    let mut h = sections_demo([1400.0, 700.0], json!({"view": "photoGrid", "leftPanel": true}));
-    let make = |h: &mut Headless, params: serde_json::Value| h.app.session.execute("album.create", &params).unwrap()["id"].as_u64().unwrap();
-    for i in 0..30 {
-        make(&mut h, json!({"name": format!("Folder {i:02}"), "folder": true}));
-    }
-    let last = make(&mut h, json!({"name": "Zz last", "folder": true}));
-    let best = make(&mut h, json!({"name": "Best", "parent": last}));
-    h.step();
-    h.step();
-    let parent = |h: &Headless| h.app.session.catalog.album(lcc_catalog::AlbumId(best)).unwrap().parent.map(|p| p.0);
-    let row = |h: &Headless| widget(h, &format!("source:album:{best}"));
-    // far enough that Best is in view and Albums' own header is not
-    for _ in 0..8 {
-        if row(&h).bottom() < 600.0 {
-            break;
-        }
-        scroll_sidebar(&mut h, -200.0);
-    }
-    let pinned = widget(&h, "sidebarSectionPinned:albums");
-    assert!(row(&h).bottom() < 600.0 && row(&h).top() > pinned.bottom(), "Best is in view below the pinned header: {:?}", row(&h));
-    let beneath = h.app.widgets.iter().filter(|(w, r)| w.starts_with("source:folder:") && r.contains(pinned.center())).count();
-    assert_eq!(beneath, 1, "a folder row lies under the middle of the pinned header");
-    let from = row(&h).center();
-    drag_between(&mut h, from, pinned.center(), Vec::new());
-    assert_eq!(parent(&h), None, "to the top level, as the header said");
-}
-
-/// Given a long section scrolled so that its header is pinned, when another section is dragged up
-/// to the top edge, then the sidebar scrolls up to reach the sections above, although the pointer
-/// is over the pinned header there. A section picked up by the pinned header itself does not
-/// start scrolling until the pointer has left it.
-#[test]
-fn a_section_dragged_to_the_top_edge_scrolls_past_the_pinned_header() {
-    let mut h = sections_demo([1400.0, 700.0], json!({"view": "photoGrid", "leftPanel": true}));
-    for i in 0..40 {
-        h.app.session.execute("album.create", &json!({"name": format!("Album {i:02}")})).unwrap();
-    }
-    h.step();
-    let press = |h: &mut Headless, at: egui::Pos2| {
-        h.app.synthetic.push(egui::Event::PointerMoved(at));
-        h.app.synthetic.push(egui::Event::PointerButton {
-            pos: at,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::NONE,
-        });
-        h.step();
-    };
-    let hold = |h: &mut Headless, at: egui::Pos2, frames: usize| {
-        for _ in 0..frames {
-            h.app.synthetic.push(egui::Event::PointerMoved(at));
-            h.step();
-        }
-    };
-    let give_up = |h: &mut Headless| {
-        h.app.synthetic.push(egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        h.step();
-        h.app.synthetic.push(egui::Event::PointerButton {
-            pos: egui::pos2(800.0, 400.0),
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        h.step();
-        h.step();
-    };
-    // Local's header is in view below the albums, Albums' is pinned
-    for _ in 0..12 {
-        if has(&h, "sidebarSectionPinned:albums") && header(&h, "byDate").top() < 600.0 {
-            break;
-        }
-        scroll_sidebar(&mut h, -200.0);
-    }
-    let pinned = widget(&h, "sidebarSectionPinned:albums");
-    let own = |h: &Headless| header(h, "albums").top();
-    // picked up by the pinned header: held inside it, nothing scrolls
-    let start = own(&h);
-    press(&mut h, pinned.center());
-    hold(&mut h, pinned.center() + egui::vec2(12.0, 3.0), 12);
-    assert_eq!(h.app.ui.dragging_section, Some(crate::sidebar::SidebarSection::Albums));
-    assert_eq!(own(&h), start, "still on the header it was picked up by");
-    give_up(&mut h);
-    // By Date, picked up by its own header and taken to the top edge: the sidebar scrolls up
-    let start = own(&h);
-    let from = header(&h, "byDate").center();
-    press(&mut h, from);
-    hold(&mut h, from - egui::vec2(0.0, 60.0), 3);
-    hold(&mut h, pinned.center(), 30);
-    assert!(own(&h) > start + 20.0, "scrolled towards the sections above: {start} -> {}", own(&h));
-    give_up(&mut h);
-    assert!(h.app.ui.sidebar.is_default());
-}
-
-/// The pinned header belongs to the section whose rows are at the top of the sidebar: scrolling on
-/// into the next section pushes it out and pins that section's header instead.
-#[test]
-fn the_next_section_takes_over_the_pinned_header() {
-    let mut h = sections_demo([1400.0, 500.0], json!({"view": "photoGrid", "leftPanel": true, "sidebar": ["albums", "keywords"]}));
-    exec(&mut h, "view.sidebarSection", json!({"section": "local", "show": false}));
-    exec(&mut h, "view.sidebarSection", json!({"section": "byDate", "show": false}));
-    exec(&mut h, "view.sidebarSection", json!({"section": "folders", "show": false}));
-    for i in 0..12 {
-        h.app.session.execute("album.create", &json!({"name": format!("Album {i:02}")})).unwrap();
-    }
-    h.step();
-    let pinned = |h: &Headless| -> Vec<String> {
-        h.app.widgets.iter().filter_map(|(w, _)| w.strip_prefix("sidebarSectionPinned:").map(str::to_string)).collect()
-    };
-    let mut seen = Vec::new();
-    for _ in 0..30 {
-        scroll_sidebar(&mut h, -60.0);
-        let now = pinned(&h);
-        assert!(now.len() <= 1, "one header at a time: {now:?}");
-        if let Some(id) = now.first().filter(|id| seen.last() != Some(*id)) {
-            seen.push(id.clone());
-        }
-    }
-    assert_eq!(seen, ["albums", "keywords"]);
-}
-
-/// Given the Keywords header, when its + is clicked, then Create Keyword Tag opens (for a keyword
-/// at the usual place, whatever is picked in the Keyword List) and the section does not fold;
-/// and the keyword made there is listed in the section.
-#[test]
-fn the_keywords_header_creates_a_keyword() {
-    let mut h = sections_demo([1400.0, 1400.0], json!({"view": "photoGrid", "leftPanel": true}));
-    // something picked in the Keyword List: not where a keyword made from the sidebar goes
-    h.app.ui.keyword_list_selected = Some("aurora".into());
-    let (button, head) = (widget(&h, "icon:keywordNew"), header(&h, "keywords"));
-    assert!(head.contains_rect(button), "the + is in the header: {button:?} in {head:?}");
-    click(&mut h, "icon:keywordNew");
-    assert!(!h.app.ui.sidebar_section_collapsed("keywords"), "the + does not fold Keywords");
-    let Some(crate::state::Dialog::KeywordTag { editing, name, parent, .. }) = h.app.ui.dialog.as_mut() else { panic!("{:?}", h.app.ui.dialog) };
-    assert_eq!((editing.clone(), parent.clone()), (None, None));
-    *name = "zebra crossing".into();
-    let r = h.request("ui.dialog.confirm", json!({}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.step();
-    h.step();
-    assert!(has(&h, "source:keyword:zebra crossing"), "the new keyword is listed");
-    // the sidebar scrolls to it: it is listed last, below what the panel shows
-    h.settle(SETTLE);
-    let (row, panel) = (widget(&h, "source:keyword:zebra crossing"), widget(&h, "panel:left_panel"));
-    assert!(panel.contains_rect(row), "the new keyword is in sight: {row:?} in {panel:?}");
-}
-
-/// A folded section's row count sits to the left of its header button; a section without a button
-/// has its count at the edge.
-#[test]
-fn a_folded_section_shows_its_count_beside_its_header_button() {
-    let mut h = sections_demo([1400.0, 1400.0], json!({"view": "photoGrid", "leftPanel": true}));
-    for (section, button) in [("keywords", "icon:keywordNew"), ("albums", "icon:albumNew")] {
-        click(&mut h, &format!("sidebarSection:{section}"));
-        assert!(h.app.ui.sidebar_section_collapsed(section));
-        let (count, plus) = (widget(&h, &format!("sidebarSectionCount:{section}")), widget(&h, button));
-        assert!(count.right() <= plus.left(), "{section}: the count {count:?} is left of the button {plus:?}");
-    }
-    // By Date has no button: its count goes where the others have theirs
-    click(&mut h, "sidebarSection:byDate");
-    let (plain, beside_button) = (widget(&h, "sidebarSectionCount:byDate"), widget(&h, "sidebarSectionCount:keywords"));
-    assert!(plain.right() >= widget(&h, "icon:keywordNew").left() && plain.right() > beside_button.right() + 20.0, "{plain:?} {beside_button:?}");
-    // a folded section says how many rows it holds (unless photo counts are off); an open one
-    // doesn't need to
-    usual_sidebar(&mut h);
-    assert!(!has(&h, "sidebarSectionCount:byDate"));
-    click(&mut h, "sidebarSection:byDate");
-    assert!(has(&h, "sidebarSectionCount:byDate"));
-    exec(&mut h, "view.photoCounts", json!({"show": false}));
-    assert!(!has(&h, "sidebarSectionCount:byDate"));
-    // an empty section has nothing to count
-    exec(&mut h, "view.photoCounts", json!({"show": true}));
-    click(&mut h, "sidebarSection:folders");
-    assert!(h.app.ui.sidebar_section_collapsed("folders") && !has(&h, "sidebarSectionCount:folders"));
-}
-
-/// Given Keywords is folded and new keywords go inside a parent, when a keyword is made with the
-/// header's +, then Keywords opens, and so does the parent, so the new keyword is there to see.
-/// A keyword made elsewhere (the Keyword List) leaves the sidebar as it is.
-#[test]
-fn a_keyword_made_from_the_header_is_shown() {
-    let mut h = sections_demo([1400.0, 1400.0], json!({"view": "photoGrid", "leftPanel": true}));
-    exec(&mut h, "keyword.create", json!({"name": "places", "parent": null}));
-    exec(&mut h, "keyword.setDefaultParent", json!({"keyword": "places"}));
-    click(&mut h, "sidebarSection:keywords");
-    assert!(h.app.ui.sidebar_section_collapsed("keywords"));
-    let confirm = |h: &mut Headless, name: &str| {
-        let Some(crate::state::Dialog::KeywordTag { name: n, .. }) = h.app.ui.dialog.as_mut() else { panic!("{:?}", h.app.ui.dialog) };
-        *n = name.into();
-        let r = h.request("ui.dialog.confirm", json!({}), T);
-        assert_eq!(r["ok"], true, "{r}");
-        h.step();
-        h.step();
-    };
-    // from the Keyword List: nothing is revealed
-    h.app.ui.dialog = Some(crate::panels::keyword_list::create_dialog(&h.app));
-    confirm(&mut h, "harbour");
-    assert!(h.app.ui.sidebar_section_collapsed("keywords") && !has(&h, "source:keyword:places|harbour"));
-    // from the header's +
-    click(&mut h, "icon:keywordNew");
-    confirm(&mut h, "lighthouse");
-    assert!(!h.app.ui.sidebar_section_collapsed("keywords"), "Keywords opened");
-    assert!(has(&h, "source:keyword:places|lighthouse"), "and its parent, down to the new keyword");
-}
-
-/// A press on a header's button that turns into a drag is not a drag of the section.
-#[test]
-fn dragging_from_a_header_button_does_not_drag_the_section() {
-    let mut h = sections_demo([1400.0, 1400.0], json!({"view": "photoGrid", "leftPanel": true}));
-    for button in ["icon:keywordNew", "icon:albumNew"] {
-        let from = widget(&h, button).center();
-        h.app.synthetic.push(egui::Event::PointerMoved(from));
-        h.app.synthetic.push(egui::Event::PointerButton {
-            pos: from,
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::NONE,
-        });
-        h.step();
-        for i in 1..=6 {
-            h.app.synthetic.push(egui::Event::PointerMoved(from - egui::vec2(8.0 * i as f32, 30.0 * i as f32)));
-            h.step();
-            assert_eq!(h.app.ui.dragging_section, None, "{button}");
-        }
-        let to = from - egui::vec2(48.0, 180.0);
-        h.app.synthetic.push(egui::Event::PointerButton {
-            pos: to,
-            button: egui::PointerButton::Primary,
-            pressed: false,
-            modifiers: egui::Modifiers::NONE,
-        });
-        h.step();
-        h.step();
-    }
-    assert!(h.app.ui.sidebar.is_default());
 }
 
 /// Albums nest in folders like the other sidebar trees: a folder row has a disclosure triangle
@@ -1633,12 +923,12 @@ fn dragging_an_album_to_the_albums_header_takes_it_to_the_top_level() {
     let (from, header) = (t.row(t.best).center(), t.albums_header());
     t.drag(from, &[(header, 3)]);
     assert_eq!(t.parent(t.best), None, "moved out of Trips");
-    assert!(!t.h.app.ui.sidebar_section_collapsed("albums"), "dropping on the header does not fold it");
+    assert!(crate::panels::classic::is_open(&t.h.app, crate::module::PanelId::Collections), "dropping on the header does not fold it");
     // a top-level album has nowhere to go: dropping it on the header does nothing
     let (from, header) = (t.row(t.best).center(), t.albums_header());
     t.drag(from, &[(header, 3)]);
     assert_eq!(t.parent(t.best), None);
-    assert!(!t.h.app.ui.sidebar_section_collapsed("albums"));
+    assert!(crate::panels::classic::is_open(&t.h.app, crate::module::PanelId::Collections));
     t.h.app.session.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(t.parent(t.best), Some(t.trips), "one undo puts it back");
     // dropping beside an album in another folder moves the album there, at that place
@@ -1672,15 +962,6 @@ fn folders_app(paths: &[&str]) -> Headless {
 
 fn folders_app_sized(paths: &[&str], size: [f32; 2]) -> Headless {
     folders_app_with(paths, size, json!({"view": "photoGrid", "leftPanel": true, "moduleBar": false}))
-}
-
-/// [`folders_app_sized`] in Develop, whose left column draws upstream's sections as its
-/// "My Photos" panel (see [`sections_demo`]).
-fn folders_sections_app(paths: &[&str], size: [f32; 2]) -> Headless {
-    let mut h = folders_app_with(paths, size, json!({"view": "detail", "right": "edit", "leftPanel": true, "moduleBar": false}));
-    assert_eq!(h.app.ui.module, crate::module::ModuleId::Develop);
-    my_photos_only(&mut h);
-    h
 }
 
 fn folders_app_with(paths: &[&str], size: [f32; 2], ui: serde_json::Value) -> Headless {
@@ -1878,7 +1159,7 @@ fn show_in_folders_chooses_the_photos_folder_and_opens_the_rows_above_it() {
     assert!(crate::menus::ui_enabled(&h.app, "app.showInFolders"));
     // (the fork's Library column is Classic's: its Folders panel, folded here)
     crate::panels::classic::set_open(&mut h.app, PanelId::Folders, false);
-    h.app.run("view.leftPanel", json!({})).unwrap();
+    h.app.run("panel.left", json!({})).unwrap();
     h.step();
     assert!(!h.app.ui.left_panel && !has(&h, "source:libfolder:/pics"), "the column is hidden");
     let r = h.request("ui.menu.invoke", json!({"id": "app.showInFolders"}), T);
@@ -2732,9 +2013,7 @@ fn local_photos_cannot_be_added_to_albums_until_they_join_my_photos() {
     assert!(h.app.session.catalog.photo(local).unwrap().local);
     // Local folded: on Windows the temp folder lies under the home folder, so browsing it opens Local
     // at every folder on the way, which pushes the album row below the window
-    if !h.app.ui.sidebar_section_collapsed("local") {
-        h.app.ui.toggle_sidebar_section("local");
-    }
+    crate::panels::classic::set_open(&mut h.app, crate::module::PanelId::Local, false);
     h.settle(SETTLE);
     let thumb = widget(&h, &format!("thumb:{}", local.0));
 
@@ -3942,11 +3221,7 @@ fn by_date_is_a_panel_of_its_own_and_catalog_does_not_hold_it() {
 
 /// The left panels a module's Window ▸ Left Panels lists, in order, with whether each is checked.
 fn left_menu_panels(h: &Headless) -> Vec<(String, bool)> {
-    left_menu_items(h)
-        .into_iter()
-        .filter(|(id, _)| id != "view.sidebarReset")
-        .map(|(id, checked)| (id, checked.expect("a panel entry is a check item")))
-        .collect()
+    left_menu_items(h).into_iter().map(|(id, checked)| (id, checked.expect("a panel entry is a check item"))).collect()
 }
 
 /// Window ▸ Left Panels lists exactly the left panels of the module on screen, checked while shown, and
@@ -3977,50 +3252,6 @@ fn window_left_panels_lists_the_left_panels_of_the_module_and_hides_them() {
         assert!(drawn(&h), "{name}: {target} is back");
         assert!(left_menu_panels(&h).iter().any(|(id, c)| id == target && *c), "{name}: {target} is checked again");
     }
-}
-
-/// A sidebar arrangement saved before By Date was a panel (hidden and folded in the older layout) hides and folds
-/// nothing in the column, since that layout never did.
-#[test]
-fn an_older_settings_file_with_by_date_hidden_still_shows_its_panel() {
-    let mut h = library_demo();
-    let r = h.request("ui.set", json!({"sidebar": [{"id": "byDate", "hidden": true, "collapsed": true}]}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.settle(SETTLE);
-    assert!(h.app.ui.sidebar.is_hidden(crate::sidebar::SidebarSection::ByDate), "the old flag is kept as it was");
-    assert!(has(&h, "classicPanel:dates"), "By Date is drawn");
-    assert!(date_rows(&h) > 0, "and open");
-}
-
-/// `view.sidebarSection` in Library and Develop (My Photos hidden) acts on the panel of the section, and refuses a
-/// section that has none there; with My Photos shown it arranges that panel's sections as before.
-#[test]
-fn view_sidebar_section_follows_the_left_panels_and_refuses_a_section_without_one() {
-    let refused = |h: &mut Headless, params: serde_json::Value| -> String {
-        let r = h.request("engine.execute", json!({"command": "view.sidebarSection", "params": params}), T);
-        assert_eq!(r["ok"], false, "{r}");
-        r["error"].as_str().unwrap_or_default().to_string()
-    };
-    let mut h = library_demo();
-    let r = exec(&mut h, "view.sidebarSection", json!({"section": "byDate", "show": false}));
-    assert_eq!((r["panel"].as_str(), r["show"].as_bool()), (Some("dates"), Some(false)), "{r}");
-    assert!(!has(&h, "classicPanel:dates"));
-    let r = exec(&mut h, "view.sidebarSection", json!({"section": "byDate"}));
-    assert_eq!(r["show"], true, "no flag flips it back: {r}");
-    assert!(has(&h, "classicPanel:dates"));
-    let r = exec(&mut h, "view.sidebarSection", json!({"section": "byDate", "collapsed": true}));
-    assert_eq!(r["collapsed"], true, "{r}");
-    assert_eq!(date_rows(&h), 0, "folded");
-    let before = h.app.ui.sidebar.clone();
-    let e = refused(&mut h, json!({"section": "keywords", "show": false}));
-    assert!(e.contains("no `keywords` section") && e.contains("panel.show"), "{e}");
-    assert_eq!(h.app.ui.sidebar, before, "nothing was set where nothing reads it");
-    // Develop's own column has Collections but no By Date
-    let mut h = develop_demo();
-    exec(&mut h, "view.sidebarSection", json!({"section": "albums", "show": false}));
-    assert!(h.app.ui.hidden_panels.contains(&crate::module::PanelId::Collections));
-    let e = refused(&mut h, json!({"section": "byDate"}));
-    assert!(e.contains("no `byDate` section"), "{e}");
 }
 
 /// The other panels keep their order and their hiding, from the menu and from the commands.
@@ -4072,30 +3303,20 @@ fn choosing_a_catalog_entry_or_a_folder_in_develop_changes_the_source() {
     assert_eq!(h.app.ui.module, crate::module::ModuleId::Develop, "a Catalog entry leaves Develop on screen");
 }
 
-/// A folder to be shown (Photo ▸ Show in Folders) opens in Develop's Folders panel, and in My Photos' Folders section
-/// when that panel is the one shown.
+/// A folder to be shown (Photo ▸ Show in Folders) opens in Develop's Folders panel.
 #[test]
-fn show_in_folders_from_develop_opens_the_row_in_whichever_folder_list_is_shown() {
+fn show_in_folders_from_develop_opens_the_folders_row() {
     use crate::module::PanelId;
-    for my_photos in [false, true] {
-        let mut h = develop_demo();
-        let id = h.app.session.catalog.alloc_photo_id();
-        let file = lcc_catalog::Source::File { path: "/pics/trip/a.jpg".into() };
-        let p = lcc_catalog::Photo::new(id, file, "a.jpg", "JPEG", 60, 40, "2026-01-01");
-        h.app.session.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
-        if my_photos {
-            my_photos_only(&mut h);
-            let r = h.request("ui.set", json!({"sidebar": [{"id": "folders", "collapsed": true}]}), T);
-            assert_eq!(r["ok"], true, "{r}");
-            assert!(!h.app.ui.hidden_panels.contains(&PanelId::Sources));
-        } else {
-            crate::panels::classic::set_open(&mut h.app, PanelId::Folders, false);
-        }
-        h.settle(SETTLE);
-        assert!(!has(&h, "source:libfolder:/pics/trip"));
-        h.app.ui.reveal_folder = Some("/pics/trip".into());
-        h.settle(SETTLE);
-        h.step();
-        assert!(has(&h, "source:libfolder:/pics/trip"), "my photos {my_photos}: the folder's row is opened");
-    }
+    let mut h = develop_demo();
+    let id = h.app.session.catalog.alloc_photo_id();
+    let file = lcc_catalog::Source::File { path: "/pics/trip/a.jpg".into() };
+    let p = lcc_catalog::Photo::new(id, file, "a.jpg", "JPEG", 60, 40, "2026-01-01");
+    h.app.session.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+    crate::panels::classic::set_open(&mut h.app, PanelId::Folders, false);
+    h.settle(SETTLE);
+    assert!(!has(&h, "source:libfolder:/pics/trip"));
+    h.app.ui.reveal_folder = Some("/pics/trip".into());
+    h.settle(SETTLE);
+    h.step();
+    assert!(has(&h, "source:libfolder:/pics/trip"), "the folder's row is opened");
 }

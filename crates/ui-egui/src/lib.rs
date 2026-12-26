@@ -164,7 +164,6 @@ mod sharp_hold;
 /// The module shell's frame steps (fork-owned).
 mod shell;
 pub mod shortcuts;
-pub mod sidebar;
 pub mod slideshow_show;
 pub mod slideshow_ui;
 pub mod soft_keyboard;
@@ -270,7 +269,6 @@ mod tests_colour_export;
 mod tests_compact_layout;
 #[cfg(test)]
 mod tests_compare;
-#[cfg(test)]
 #[cfg(test)]
 mod tests_context_menus;
 #[cfg(test)]
@@ -442,8 +440,6 @@ mod tests_keyword_list;
 #[cfg(test)]
 mod tests_keyword_set;
 #[cfg(test)]
-mod tests_keyword_sidebar;
-#[cfg(test)]
 mod tests_keywording;
 #[cfg(test)]
 mod tests_labels;
@@ -451,6 +447,8 @@ mod tests_labels;
 mod tests_launch_library;
 #[cfg(test)]
 mod tests_layout_image;
+#[cfg(test)]
+mod tests_left_column;
 #[cfg(test)]
 mod tests_lens_db;
 #[cfg(test)]
@@ -4561,7 +4559,6 @@ impl LccApp {
         panels::grid::drag_feedback(self, &ctx);
         panels::left::album_drag_feedback(self, &ctx);
         panels::left::folder_drag_feedback(self, &ctx);
-        panels::left::section_drag_feedback(self, &ctx);
         panels::keyword_list::drag_feedback(self, &ctx);
         panels::surface_osd::show(self, &ctx);
         panels::presets::picker_frame(self, &ctx);

@@ -38,7 +38,7 @@ fn shows_newest(h: &mut Headless, how: &str) -> AlbumId {
     newest
 }
 
-/// Library's Classic column, or Develop's "My Photos" panel.
+/// Library's left column, or Develop's.
 fn sidebar(classic: bool) -> Headless {
     let mut h = demo();
     if classic {
@@ -46,7 +46,7 @@ fn sidebar(classic: bool) -> Headless {
     } else {
         ask(&mut h, "ui.set", json!({"view": "detail", "right": "edit"}));
         ask(&mut h, "ui.set", json!({"leftPanel": true}));
-        crate::tests_panels::my_photos_only(&mut h);
+        crate::tests_panels::sources_only(&mut h);
     }
     h
 }

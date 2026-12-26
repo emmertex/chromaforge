@@ -410,7 +410,6 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.survey" => Some(u.view == ViewMode::Survey),
         "view.people" => Some(u.view == ViewMode::People),
         "view.reference" => Some(u.view == ViewMode::Reference),
-        "view.leftPanel" => Some(crate::module::edge_shown(app, crate::module::Edge::Left)),
         "view.faceBoxes" => Some(u.face_boxes),
         crate::face_menu::DRAW_REGIONS => Some(u.draw_faces),
         "view.hdrPreview" => Some(u.hdr_preview),
@@ -554,11 +553,6 @@ fn left_panel_rows(app: &LccApp) -> Vec<MenuNode> {
     if left.contains(&PanelId::Catalog) {
         v.push(MenuNode::Separator);
         v.push(command_row(app, "view.photoCounts", "Show Photo Counts"));
-    }
-    // the older layout is read only by My Photos' column: its reset is offered where that is drawn
-    if left.contains(&PanelId::Sources) && !app.ui.hidden_panels.contains(&PanelId::Sources) {
-        v.push(MenuNode::Separator);
-        v.push(item("view.sidebarReset", Value::Null, "Reset Sidebar Sections", None, !app.ui.sidebar.is_default(), None));
     }
     v
 }

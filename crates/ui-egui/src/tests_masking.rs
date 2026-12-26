@@ -1366,7 +1366,7 @@ fn local_folder_tree_expands_and_browses() {
     std::fs::create_dir_all(base.join("Trip/Day 1")).unwrap();
     std::fs::create_dir_all(base.join(".hidden")).unwrap();
     let mut h = library_loupe();
-    exec(&mut h, "view.leftPanel", json!({"show": true}));
+    exec(&mut h, "panel.left", json!({"show": true}));
     crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
     // the Local Folders panel at the top of the column (it comes last by default)
     h.app.ui.panel_order = vec![crate::module::PanelId::Local];
@@ -1404,7 +1404,7 @@ fn local_folder_listed_twice_opens_and_closes_each_row() {
     // tall enough that both rows sit above the left column's Import / Export bar (#118): a row
     // scrolled under it is still registered, and a click there lands on the bar
     assert_eq!(h.request("ui.resize", json!({"width": 1600, "height": 1400}), T)["ok"], true);
-    exec(&mut h, "view.leftPanel", json!({"show": true}));
+    exec(&mut h, "panel.left", json!({"show": true}));
     h.hide_home_above(&base);
     let (base_s, inner_s) = (base.to_string_lossy().to_string(), inner.to_string_lossy().to_string());
     let sub = inner.join("Sub").to_string_lossy().to_string();

@@ -41,7 +41,7 @@ fn app_with(paths: &[(PathBuf, bool)], services: Services) -> Headless {
 
     app.ui.settings.import_as_tab = false;
     let mut h = Headless::new(app, [1300.0, 1600.0], 1.0);
-    let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true, "sidebar": ["folders"]}), std::time::Duration::from_secs(10));
+    let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true}), std::time::Duration::from_secs(10));
     assert_eq!(r["ok"], true, "{r}");
     for _ in 0..6 {
         h.step();
@@ -54,9 +54,7 @@ fn widget(h: &Headless, id: &str) -> Option<Rect> {
 }
 
 fn fold_local(h: &mut Headless) {
-    if !h.app.ui.sidebar_section_collapsed("local") {
-        h.app.ui.toggle_sidebar_section("local");
-    }
+    crate::panels::classic::set_open(&mut h.app, crate::module::PanelId::Local, false);
     h.step();
     h.step();
 }

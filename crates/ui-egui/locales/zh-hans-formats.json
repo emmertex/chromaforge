@@ -172,8 +172,6 @@
   "Painting “{k}”: click photos to add or remove it · Esc stops": "正在应用“{k}”：单击照片以添加或移除 · 按 Esc 停止",
   "Previews ready for {done} photo{plural}": "已为 {done} 张照片生成预览{plural:.0}",
   "Removed {what} from {name}": "已从 {name} 移除{what}",
-  "Renames “{from}” on {n} photo{} (keywords below it too). Use | for levels, e.g. Travel|Italy. An existing name merges the two.": "在 {n} 张照片上重命名“{from}”{0:.0}（其下级关键字也一并处理）。用 | 分隔层级，例如 Travel|Italy。改为已有名称时，两者将合并。",
-  "Replace {} with:": "将 {0} 替换为：",
   "Scores {scope} for focus and exposure and finds similar shots taken within seconds of each other (bursts).": "为{scope}评估对焦和曝光，并找出相隔几秒内拍摄的相似照片（连拍）。",
   "Tagged {n} photo{} from the tracklog": "已根据轨迹日志标记 {n} 张照片{0:.0}",
   "The SAM 3 download failed: {e}": "SAM 3 下载失败：{e}",

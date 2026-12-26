@@ -146,14 +146,12 @@ hasn't moved, and *Place kept* is how long it stays where they moved it ([Where 
 | `dialogs.rs`: labelNames | form | both | 440 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: renamePhoto | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: rename | form | both | 480 | 280 × 160 | until quit | the middle | until quit | yes |
-| `dialogs.rs`: renameKeyword | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: renamePerson | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: keywordTag | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: keywordSet | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: keywordCategories | content | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: moveKeyword | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: deleteKeyword | question | no | 380 | – | – | the middle | while open | yes |
-| `dialogs.rs`: mergeKeywords | content | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: autoStack | form | both | 480 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: advancedSearch | content | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |
 | `dialogs.rs`: newSmartAlbum | form | both | 380 | 280 × 160 | until quit | the middle | until quit | yes |

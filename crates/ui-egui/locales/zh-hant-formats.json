@@ -168,8 +168,6 @@
   "Painting “{k}”: click photos to add or remove it · Esc stops": "正在套用「{k}」：點擊照片即可加入或移除 · 按 Esc 停止",
   "Previews ready for {done} photo{plural}": "已為 {done} 張照片建立預覽{plural:.0}",
   "Removed {what} from {name}": "已從 {name} 移除{what}",
-  "Renames “{from}” on {n} photo{} (keywords below it too). Use | for levels, e.g. Travel|Italy. An existing name merges the two.": "在 {n} 張照片上重新命名「{from}」{:.0}（其下層關鍵字一併處理）。以 | 區隔層級，例如 Travel|Italy。改為現有名稱時，兩者會合併。",
-  "Replace {} with:": "將 {} 取代為：",
   "Scores {scope} for focus and exposure and finds similar shots taken within seconds of each other (bursts).": "為{scope}評估焦點與曝光，並找出相隔數秒內拍攝的相似照片（連拍）。",
   "Tagged {n} photo{} from the tracklog": "已依軌跡記錄標記 {n} 張照片的位置{:.0}",
   "The SAM 3 download failed: {e}": "SAM 3 下載失敗：{e}",
