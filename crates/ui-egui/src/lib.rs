@@ -83,6 +83,7 @@ pub mod export_task;
 pub mod eye_strip;
 pub mod eyedropper;
 pub mod face_menu;
+mod film_queue;
 mod focus_scan;
 pub mod focus_watch;
 pub mod folder_poll;
@@ -354,6 +355,8 @@ mod tests_export_preview_screen;
 mod tests_extend_keys;
 #[cfg(test)]
 mod tests_eye_blink;
+#[cfg(test)]
+mod tests_film_queue;
 #[cfg(test)]
 mod tests_film_strip;
 #[cfg(test)]
@@ -1453,6 +1456,8 @@ pub struct LccApp {
     /// What the loupe's look-ahead was made for last (photo, stepping back, catalog revision,
     /// edge), so it is worked out again only when one of them changes ([`panels::detail`]).
     pub(crate) look_ahead_made_for: Option<(lcc_catalog::PhotoId, bool, u64, usize)>,
+    /// The order the loupe's filmstrip gets its thumbnails in ([`film_queue`]).
+    pub(crate) film_queue: film_queue::FilmQueue,
     /// The frame ([`render::Renderer::frame`]) in which a cell on screen or the loupe last lacked
     /// its first picture ([`LccApp::pictures_missing`]).
     pub pictures_missing_pass: Option<u64>,
@@ -1818,10 +1823,12 @@ impl LccApp {
         if self.sync_catchup_armed {
             self.sync_catchup_armed = false;
             self.sync_catchup = self.session.selection.ids.iter().copied().collect();
+            self.renderer.sync_asked_settle();
         }
         for _ in 0..panels::grid::SYNC_THUMBS_PER_FRAME {
             let Some(id) = self.sync_catchup.pop_front() else { return };
             panels::grid::request_thumb(self, id, self.sync_thumb_px, panels::grid::SYNC_THUMB_PRIORITY);
+            self.renderer.note_sync_asked(id);
         }
         if !self.sync_catchup.is_empty() {
             ctx.request_repaint();
@@ -1979,6 +1986,7 @@ impl LccApp {
             thumb_first: Default::default(),
             loupe_drawn: None,
             look_ahead_made_for: None,
+            film_queue: film_queue::FilmQueue::default(),
             pictures_missing_pass: None,
             prep_at: None,
             prep_backward: false,
@@ -4206,6 +4214,7 @@ impl LccApp {
 
     /// Frame timings once layout is done (`t0`: when layout started).
     fn end_frame(&mut self, ctx: &egui::Context, t0: f64) {
+        film_queue::settle(self, ctx);
         theme::set_ui_font_size(ctx, self.ui.settings.ui_font_size);
         theme::set_slider_layout(ctx, self.slider_layout());
         theme::set_compact(ctx, self.compact());

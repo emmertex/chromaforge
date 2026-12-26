@@ -1450,6 +1450,7 @@ pub(crate) fn draw_window(p: &egui::Painter, app: &mut LccApp, c: &WindowCtx, v:
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let full = ui.max_rect();
+    app.film_queue.loupe(app.renderer.frame());
     let fullscreen = app.ui.fullscreen;
     let show_film = crate::module::edge_visible(app, crate::module::Edge::Bottom) && !fullscreen;
     let film_h = if show_film { app.ui.film_height() } else { 0.0 };
@@ -3354,6 +3355,8 @@ pub(crate) const AHEAD_WHILE_HOLDING: usize = 30;
 const BEHIND: usize = 1;
 /// The look-ahead's priority: below the loupe's own render (100), above everything else.
 const AHEAD_PRIORITY: u32 = 96;
+/// The priority of the thumbnails made ahead. The filmstrip's cells in view share it and go first ([`crate::film_queue`]).
+pub(crate) const AHEAD_THUMB_PRIORITY: u32 = AHEAD_PRIORITY + 2;
 /// Thumbnails the loupe keeps while stepping (as many as the grid keeps), and how many photos on
 /// either side of the open one stay when it trims them.
 const MAX_LOUPE_THUMBS: usize = 600;
@@ -3442,8 +3445,10 @@ fn look_ahead(app: &mut LccApp, ids: &[PhotoId], i: usize, edge: usize, crop: bo
     // fifth of a second: a quarter of the steps showed nothing at all (2026-11-10 culling sweep);
     // while it is held, the thumbnails go further ahead.
     let thumbs_ahead = if app.loupe_timing.holding() { AHEAD_WHILE_HOLDING } else { AHEAD };
-    for nid in ahead_and_behind(ids, i, app.prep_backward, thumbs_ahead, BEHIND) {
-        super::grid::request_thumb(app, nid, AHEAD_THUMB_EDGE, AHEAD_PRIORITY + 2);
+    let thumbs = ahead_and_behind(ids, i, app.prep_backward, thumbs_ahead, BEHIND);
+    app.film_queue.look_ahead(&thumbs);
+    for nid in thumbs {
+        super::grid::request_thumb(app, nid, AHEAD_THUMB_EDGE, AHEAD_THUMB_PRIORITY);
     }
     // (an edited photo's stand-in made ahead is its last render, if any: never a raw decode for a
     // thumbnail ahead, which would take the cores from the render the user waits for)
@@ -8100,7 +8105,11 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
             }
             let (area, _) = ui.allocate_exact_size(vec2(ids.len() as f32 * cell_w, r.height() - 16.0), Sense::hover());
             app.film_scroll = Some(vp.left());
+            app.film_queue.strip(app.renderer.frame());
             for (i, id) in ids.iter().enumerate() {
+                if Some(*id) == active {
+                    app.film_queue.active(i);
+                }
                 let cr = Rect::from_min_size(pos2(area.left() + i as f32 * cell_w, area.top()), vec2(cell_w, area.height()));
                 let local = Rect::from_min_size(pos2(i as f32 * cell_w, 0.0), cr.size());
                 // centred when it, or a neighbour beside it, is (partly) off screen, as in Lightroom Classic: the
@@ -8111,6 +8120,7 @@ fn filmstrip_strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                 if !local.intersects(vp.expand2(vec2(cell_w * 4.0, 0.0))) {
                     continue;
                 }
+                app.film_queue.cell(i, *id, local.intersects(vp));
                 // in the Map module photos are dragged from the strip onto the map to geotag them
                 let map = app.ui.module == crate::module::ModuleId::Map;
                 // in a regular album, or in a folder of the Folders panel shown on its own, they are dragged along
