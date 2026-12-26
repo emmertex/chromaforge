@@ -167,6 +167,11 @@ fn key(s: &str) -> String {
     s.split(|c: char| c.is_whitespace() || c == '_').filter(|w| !w.is_empty()).map(str::to_uppercase).collect::<Vec<_>>().join(" ")
 }
 
+/// Whether two camera names are one camera to the profiles: case, spacing and underscores aside.
+pub fn same_camera(a: &str, b: &str) -> bool {
+    key(a) == key(b)
+}
+
 /// Whether a profile for `profile_model` (a `UniqueCameraModel`) is for the camera an image
 /// names: its Exif model, else make and model joined (Adobe's unique names usually are
 /// "make model", e.g. `RICOH GR III` for make `RICOH IMAGING COMPANY, LTD.`, model `GR III`).

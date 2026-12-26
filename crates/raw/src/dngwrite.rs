@@ -412,11 +412,13 @@ pub fn write_dng_anonymous(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec
     write_dng_named(raw, opts, true)
 }
 
-/// The `UniqueCameraModel` [`write_dng`] makes from a camera's Exif make and model (empty when both are).
+/// The `UniqueCameraModel` [`write_dng`] makes from a camera's Exif make and model (empty when both are): the model
+/// alone when it already begins with the maker's first word (`NIKON CORPORATION`, `NIKON Z 8`).
 pub fn unique_camera_model(make: &str, model: &str) -> String {
-    let model_includes_make = !make.is_empty()
-        && model.get(..make.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(make))
-        && model.get(make.len()..).is_some_and(|suffix| suffix.chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_'));
+    let maker = make.split_whitespace().next().unwrap_or_default();
+    let model_includes_make = !maker.is_empty()
+        && model.get(..maker.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(maker))
+        && model.get(maker.len()..).is_some_and(|suffix| suffix.chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_'));
     if model_includes_make || make.is_empty() {
         model.to_owned()
     } else if model.is_empty() {
@@ -891,6 +893,22 @@ pub fn write_rendered_dng_with(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_maker_is_not_repeated_in_the_unique_camera_model() {
+        for (make, model, unique) in [
+            ("NIKON CORPORATION", "NIKON Z 8", "NIKON Z 8"),
+            ("Canon", "Canon EOS R5", "Canon EOS R5"),
+            ("SONY", "ILCE-9", "SONY ILCE-9"),
+            ("Leica Camera AG", "LEICA M11", "LEICA M11"),
+            ("RICOH IMAGING COMPANY, LTD.", "GR III", "RICOH IMAGING COMPANY, LTD. GR III"),
+            ("Sony", "SonyX", "Sony SonyX"),
+            ("", "X", "X"),
+            ("Y", "", "Y"),
+        ] {
+            assert_eq!(super::unique_camera_model(make, model), unique, "{make} / {model}");
+        }
+    }
+
     use super::*;
     use crate::{BlackLevel, OpcodeLists, RawData, RawFormat, RawImage, Rect};
 

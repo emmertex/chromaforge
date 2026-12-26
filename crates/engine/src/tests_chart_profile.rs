@@ -154,6 +154,130 @@ fn a_blown_chart_is_profiled_with_a_warning() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A chart photo built into a profile, and imported into a session.
+fn built_and_imported(dir: &std::path::Path) -> (Session, lcc_catalog::PhotoId, lcc_raw::dcp::Dcp) {
+    let path = dir.join("CHART_0001.dng");
+    std::fs::write(&path, lit_dng("D55", true)).unwrap();
+    // with_fs: the import reads the camera from the file, as the app's does
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let id = lcc_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+    assert_eq!(s.catalog.photo(id).unwrap().meta.camera, "Demo Chart Camera");
+    let prep = cp::prepare_path(&path.to_string_lossy()).unwrap();
+    let out = cp::build((&prep, &cp::Request::default()), None, &Default::default()).unwrap();
+    (s, id, out.dcp)
+}
+
+/// A profile is chosen for a photo by the camera its Exif names: one named for another camera would render as the
+/// default, so it is not applied, and the answer says so.
+#[test]
+fn a_profile_for_another_camera_is_not_applied_and_says_so() {
+    let _profiles = crate::camera_profiles::test_library_lock();
+    let dir = temp_dir("othercam");
+    let (mut s, id, mut dcp) = built_and_imported(&dir);
+    let lib = dir.join("dcp");
+    dcp.model = "Other Camera".into();
+    let before = s.catalog.photo(id).unwrap().develop.profile.camera.clone();
+    let body = vec!["Demo Chart Camera|1".to_string()];
+    let r = cp::install(&mut s, &lib, &dcp, &body, OnExists::Fail, &[id]).unwrap();
+    assert_eq!((&r["applied"], &r["notApplied"], &r["bodies"]), (&json!([]), &json!([id.0]), &json!([])), "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().develop.profile.camera, before);
+    let mut report = json!({"warnings": ["kept"]});
+    cp::merge_installed(&mut report, &r);
+    let warnings = report["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2, "{report}");
+    assert!(warnings[1].as_str().unwrap().contains("Other Camera"), "{report}");
+    assert_eq!(report["notApplied"], json!([id.0]));
+    // the same camera written another way is the same camera
+    dcp.model = "demo  CHART_camera".into();
+    dcp.name = "Written another way".into();
+    let r = cp::install(&mut s, &lib, &dcp, &[], OnExists::Fail, &[id]).unwrap();
+    assert_eq!((&r["applied"], &r["notApplied"]), (&json!([id.0]), &json!([])), "{r}");
+    // and so two profiles of one name for it clash
+    dcp.model = "Demo Chart Camera".into();
+    let e = cp::install(&mut s, &lib, &dcp, &[], OnExists::Fail, &[]).unwrap_err();
+    assert!(e.to_string().contains("already there"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A linear DNG of rendered colour (a merge, a Render to DNG) takes no camera profile, so none is made from one.
+#[test]
+fn a_photo_of_rendered_colour_is_not_profiled() {
+    use lcc_raw::{BlackLevel, ColorData, Mat3, RawData, RawImage, Rect};
+    let identity = Mat3([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    let (w, h) = (64usize, 48usize);
+    let mut raw = lcc_raw::decode(&lit_dng("D55", true)).unwrap();
+    (raw.width, raw.height, raw.cpp) = (w, h, 3);
+    raw.data = RawData::U16((0..w * h * 3).map(|i| (i % 3000) as u16).collect());
+    raw.cfa = None;
+    raw.black = BlackLevel::uniform(0.0);
+    raw.white = vec![65535.0];
+    (raw.active_area, raw.crop) = (Rect::new(0, 0, w, h), Rect::new(0, 0, w, h));
+    raw.color = ColorData {
+        illuminant: [23, 0],
+        color_matrix: [Some(identity), None],
+        forward_matrix: [Some(identity), None],
+        as_shot_neutral: Some([1.0; 3]),
+        ..Default::default()
+    };
+    assert!(lcc_raw::color::is_rendered_rgb(&raw.color));
+    let _: &RawImage = &raw;
+    let bytes = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
+    let e = cp::prepare(&bytes).map(|_| ()).unwrap_err();
+    assert!(e.contains("rendered colour"), "{e}");
+}
+
+/// `AnalogBalance` is a gain already in the file's samples, and the renderer puts it in front of the profile's
+/// `ColorMatrix` again, so the fitted matrix is stored without it.
+#[test]
+fn the_analog_balance_is_not_counted_twice() {
+    let dir = temp_dir("ab");
+    let plain = lit_dng("D55", true);
+    let ab = [2.0, 1.0, 1.5];
+    let mut raw = lcc_raw::decode(&plain).unwrap();
+    raw.color.analog_balance = Some(ab);
+    let tagged = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
+    let built = |name: &str, bytes: &[u8]| {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let prep = cp::prepare_path(&path.to_string_lossy()).unwrap();
+        cp::build((&prep, &cp::Request::default()), None, &Default::default()).unwrap().dcp.color
+    };
+    let (without, with) = (built("plain.dng", &plain), built("tagged.dng", &tagged));
+    assert_eq!(with.forward_matrix, without.forward_matrix);
+    let (cm, was) = (with.color_matrix[0].unwrap(), without.color_matrix[0].unwrap());
+    for r in 0..3 {
+        for c in 0..3 {
+            assert!((cm.0[r][c] * ab[r] - was.0[r][c]).abs() < 1e-9, "{r} {c}: {cm:?} {was:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Corners that can't be moved onto the chart are used as given, and the answer says so.
+#[test]
+fn a_failed_alignment_is_said() {
+    let dir = temp_dir("align");
+    let path = dir.join("CHART.dng");
+    std::fs::write(&path, lit_dng("D55", true)).unwrap();
+    let prep = cp::prepare_path(&path.to_string_lossy()).unwrap();
+    let request = |corners: ChartCorners| cp::Request {
+        corners: Some(cp::normalized_corners(&prep.frame, &corners)),
+        turns: Some(0),
+        refine: true,
+        ..Default::default()
+    };
+    let mut warnings = Vec::new();
+    cp::locate(&prep, &request(truth()), &mut warnings).unwrap();
+    assert_eq!(warnings, Vec::<String>::new());
+    // a grid that leaves the picture can't be searched around
+    let off = ChartCorners::from_rect(-5.0, 2.0, 60.0, 40.0);
+    let found = cp::locate(&prep, &request(off), &mut warnings).unwrap();
+    assert!((found.corners.top_left[0] + 5.0).abs() < 1e-9, "{:?}", found.corners);
+    assert!(warnings.len() == 1 && warnings[0].contains("aligned"), "{warnings:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn hostile_chart_requests_are_errors() {
     let dir = temp_dir("hostile");

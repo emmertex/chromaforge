@@ -371,15 +371,8 @@ fn build_now(app: &mut LccApp, opts: &ChartProfileDialog, on_exists: cp::OnExist
     };
     let apply: Vec<PhotoId> = (0..2).filter_map(|i| shot(i).and_then(|s| s.photo)).collect();
 
-    let bodies: Vec<String> = {
-        let mut b: Vec<String> = Vec::new();
-        for k in apply.iter().filter_map(|id| app.session.catalog.photo(*id).and_then(|p| lcc_engine::profile_bodies::key_of(p))) {
-            if !b.contains(&k) {
-                b.push(k);
-            }
-        }
-        b
-    };
+    // the key each photo's renders use, with the serial number read from the file when the catalog has none
+    let bodies = app.session.body_keys(&apply);
     let fp = fingerprint(app, opts);
     app.chart_profile.error = None;
     crate::tasks::spawn(
@@ -396,9 +389,7 @@ fn build_now(app: &mut LccApp, opts: &ChartProfileDialog, on_exists: cp::OnExist
             let library =
                 lcc_engine::camera_profiles::dcp_library_dir().ok_or("no camera-profiles folder (no configuration folder on this system)")?;
             let installed = cp::install(&mut app.session, &library, &dcp, &bodies, on_exists, &apply).map_err(|e| e.to_string())?;
-            if let (Some(o), Some(i)) = (report.as_object_mut(), installed.as_object()) {
-                o.extend(i.clone());
-            }
+            cp::merge_installed(&mut report, &installed);
             Ok(report)
         }) {
             Ok(report) => {
@@ -771,8 +762,14 @@ pub(crate) fn report_warnings(report: &Value) -> Vec<String> {
         )),
     }
     let told = usize::try_from(n).ok().and_then(cp::clipped_warning);
+    let model = report["cameraModel"].as_str().unwrap_or_default();
+    let left_as = report["notApplied"].as_array().map_or(0, Vec::len);
+    if left_as > 0 {
+        lines.push(crate::i18n::tr_format!("Not applied to a chart photo of another camera: the profile is for “{model}”.", model = model));
+    }
+    let said = cp::not_applied_warning(model, left_as);
     let all = report["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
-    lines.extend(all.filter(|w| told.as_deref() != Some(*w)).map(str::to_string));
+    lines.extend(all.filter(|w| told.as_deref() != Some(*w) && said.as_deref() != Some(*w)).map(str::to_string));
     lines
 }
 

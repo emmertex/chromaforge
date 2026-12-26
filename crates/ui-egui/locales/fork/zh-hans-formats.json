@@ -199,6 +199,7 @@
   "New {n}": "新照片 {n}",
   "No backup to restore from was found in {folder}.": "在 {folder} 中未找到可供还原的备份。",
   "None of these {} faces is {}": "这 {} 张人脸都不是 {}",
+  "Not applied to a chart photo of another camera: the profile is for “{model}”.": "未应用到另一台相机的色卡照片：此配置文件适用于“{model}”。",
   "Not available on this computer: keeping them needs about {need} MB of graphics memory on this screen, and the graphics card has {have} MB. The app uses at most a quarter of it for them, so the rest stays free for the photo itself and other apps. Zoomed HDR views still work; going back to one renders it again.": "此电脑不可用：在此屏幕上保留它们约需 {need} MB 显存，而显卡只有 {have} MB。应用最多使用其中的四分之一，其余部分留给照片本身和其他应用。缩放的 HDR 视图仍可使用；返回某个视图时会重新渲染。",
   "Not carried over from “{}” (configure manually): {}": "未从“{}”沿用（请手动配置）：{}",
   "Not emailed: {why}. The photos are in {dir}": "未能通过电子邮件发送：{why}。照片位于 {dir}",
