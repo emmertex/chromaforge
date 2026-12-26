@@ -1,7 +1,18 @@
 //! Staged DCP decode (`Dcp::apply` -> `camera_transform_of` -> profile tables) for reading table inputs.
 use lcc_color::{D50, D65, Mat3, PROPHOTO, REC2020, bradford};
 use lcc_raw::ColorData;
+use lcc_raw::dcp::Dcp;
 use lcc_raw::profile::{HsvTable, ProfileLook};
+
+/// What a photo's own file says that the decode under a profile reads ([`Dcp::apply`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FileColour {
+    /// Colour matrices of its own (a DNG).
+    pub has_matrix: bool,
+    /// `BaselineExposure` (EV).
+    pub baseline: f64,
+    pub analog_balance: Option<[f64; 3]>,
+}
 
 /// Linear Rec.2020 D65 -> linear ProPhoto (D50), as `ProfileTables`.
 pub fn to_prophoto() -> Mat3 {
@@ -61,13 +72,15 @@ fn mat_apply_f32(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
 }
 
 impl Model {
-    pub fn color_data(&self, look: &LookModel, file_baseline: f64, neutral: [f64; 3]) -> ColorData {
-        ColorData {
+    /// The model with `look` as the camera profile the app applies.
+    pub fn profile(&self, look: &LookModel) -> Dcp {
+        let color = ColorData {
             illuminant: super::ILLUMINANTS,
             color_matrix: self.cm.map(Some),
             forward_matrix: self.fm.map_or([None, None], |f| f.map(Some)),
-            baseline_exposure: file_baseline + look.offset,
-            as_shot_neutral: Some(neutral),
+            baseline_exposure: look.offset,
+            raw_baseline_exposure: self.raw_baseline,
+            dng_baseline_exposure: self.dng_baseline,
             profile: ProfileLook {
                 hue_sat_map: self.hsm.clone().map(|[a, b]| [Some(a), Some(b)]).unwrap_or_default(),
                 look_table: look.table.clone(),
@@ -75,11 +88,27 @@ impl Model {
                 gain_table_map: None,
             },
             ..Default::default()
-        }
+        };
+        Dcp { model: String::new(), name: String::new(), copyright: String::new(), color }
     }
 
-    pub fn photo(&self, look: &LookModel, file_baseline: f64, neutral: [f64; 3]) -> PhotoDecode {
-        let color = self.color_data(look, file_baseline, neutral);
+    /// The colour data a photo of `file` decodes with under this model and `look`: [`Dcp::apply`] on the file's own
+    /// tags, so the baseline exposure and the analog balance are the ones the render uses.
+    pub fn color_data(&self, look: &LookModel, file: &FileColour, neutral: [f64; 3]) -> ColorData {
+        let mut color = ColorData {
+            // (`apply` only asks whether the file has a matrix; the profile's replace it)
+            color_matrix: [file.has_matrix.then_some(Mat3::IDENTITY), None],
+            analog_balance: file.analog_balance,
+            baseline_exposure: file.baseline,
+            as_shot_neutral: Some(neutral),
+            ..Default::default()
+        };
+        self.profile(look).apply(&mut color);
+        color
+    }
+
+    pub fn photo(&self, look: &LookModel, file: &FileColour, neutral: [f64; 3]) -> PhotoDecode {
+        let color = self.color_data(look, file, neutral);
         let white = lcc_raw::color::as_shot_white_of(&color, None);
         let t = lcc_raw::color::camera_transform_of(&color, white);
         let g = lcc_raw::color::illuminant_weight(&color, white);
@@ -115,11 +144,12 @@ impl PhotoDecode {
         self.stages(camera).scene
     }
 
-    /// Scene-linear Rec.2020 -> pre-gain ProPhoto (inverse of last steps, without look table).
+    /// The exposure gain between the hue/saturation map and the look table.
     pub fn gain(&self) -> f32 {
         self.gain
     }
 
+    /// Scene-linear Rec.2020 -> ProPhoto (the inverse of the decode's last step).
     pub fn to_prophoto(&self, scene: [f64; 3]) -> [f32; 3] {
         mat_apply_f32(&self.to, scene.map(|v| v as f32))
     }

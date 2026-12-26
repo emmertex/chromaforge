@@ -30,6 +30,8 @@ pub struct White {
     pub lightroom_temp_tint: Option<(f64, f64)>,
     /// File's baseline exposure (EV).
     pub baseline_exposure: f64,
+    /// File's `AnalogBalance`, which a camera profile keeps and which is part of how `neutral` reads as a white.
+    pub analog_balance: Option<[f64; 3]>,
 }
 
 /// One colour pair: our camera RGB (black-subtracted, white = 1, not white-balanced, no matrix) and Lightroom's
@@ -179,7 +181,8 @@ fn white_of(c: &lcc_raw::ColorData, wb: Option<[f32; 3]>) -> White {
         .or_else(|| norm(lcc_raw::color::camera_neutral(c, lcc_raw::color::as_shot_white_of(c, wb))))
         .unwrap_or([1.0; 3]);
     let be = if c.baseline_exposure.is_finite() { c.baseline_exposure } else { 0.0 };
-    White { neutral, lightroom_temp_tint: None, baseline_exposure: be }
+    let analog_balance = c.analog_balance.filter(|a| a.iter().all(|v| v.is_finite() && *v > 0.0));
+    White { neutral, lightroom_temp_tint: None, baseline_exposure: be, analog_balance }
 }
 
 /// Decode an export to linear XYZ D50, oriented, reduced to width `w`.

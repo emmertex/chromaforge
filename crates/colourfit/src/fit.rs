@@ -40,7 +40,7 @@ pub(crate) mod pipe;
 mod real;
 mod table;
 
-use model::{LookModel, Model, PhotoDecode};
+use model::{FileColour, LookModel, Model, PhotoDecode};
 
 /// Options for the fit.
 #[derive(Clone, Debug, Default)]
@@ -174,6 +174,9 @@ fn fit_white(photos: &[&PhotoSamples], prior: &[Mat3; 2]) -> ([Mat3; 2], u32) {
         }
         let (Some((t, xy)), Some(n)) = (lr_white(p), neutral(p)) else { continue };
         seen.push(p.photo);
+        // the camera sees `AnalogBalance · ColorMatrix · white`
+        let ab = p.white.analog_balance.filter(|a| a.iter().all(|v| v.is_finite() && *v > 0.0)).unwrap_or([1.0; 3]);
+        let n: [f64; 3] = std::array::from_fn(|i| n[i] / ab[i]);
         let len = n.iter().map(|v| v * v).sum::<f64>().sqrt();
         let n = n.map(|v| v / len);
         let w = xy.to_xyz();
@@ -247,14 +250,12 @@ fn pairs(photos: &[&PhotoSamples], cap: usize) -> Vec<Pair> {
     out
 }
 
-fn decodes(model: &Model, look: &LookModel, photos: &[&PhotoSamples]) -> Vec<Option<PhotoDecode>> {
-    photos.iter().map(|p| neutral(p).map(|n| model.photo(look, baseline(p) + raw_baseline_of(model, p), n))).collect()
+fn file_colour(p: &PhotoSamples) -> FileColour {
+    FileColour { has_matrix: p.dng.is_some(), baseline: baseline(p), analog_balance: p.white.analog_balance }
 }
 
-/// The model's raw baseline where `p` is a raw without colour tags of its own (no `BaselineExposure` either), as
-/// `Dcp::apply` adds it; 0 for a file with its own tags.
-fn raw_baseline_of(model: &Model, p: &PhotoSamples) -> f64 {
-    if p.dng.is_none() && model.raw_baseline.is_finite() { model.raw_baseline } else { 0.0 }
+fn decodes(model: &Model, look: &LookModel, photos: &[&PhotoSamples]) -> Vec<Option<PhotoDecode>> {
+    photos.iter().map(|p| neutral(p).map(|n| model.photo(look, &file_colour(p), n))).collect()
 }
 
 /// Fewest photos of each kind (converted DNGs, raws without colour tags) [`fit_raw_baseline`] estimates from.
@@ -1164,7 +1165,7 @@ fn cct_bins(set: &[&PhotoSamples], model: &Model) -> Vec<CctBin> {
         seen.push(p.photo);
         let t = lr_white(p).map(|(t, _)| t).or_else(|| {
             let n = neutral(p)?;
-            let white = model.photo(&LookModel::default(), 0.0, n).white;
+            let white = model.photo(&LookModel::default(), &file_colour(p), n).white;
             Some(lcc_color::cct::xy_to_temp_tint(white).0)
         });
         let Some(t) = t.filter(|t| t.is_finite() && *t > 0.0) else { continue };

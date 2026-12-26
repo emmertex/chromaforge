@@ -47,7 +47,7 @@ fn synthetic(model: &Model, lut: &pipe::Lut) -> Vec<PhotoSamples> {
             let n = cm.apply(xy.to_xyz());
             let n = n.map(|v| v / n[1]);
             // Lightroom renders every photo with the camera's baseline (a raw's own, a DNG's from its file)
-            let dec = model.photo(&LookModel::default(), model.raw_baseline, n);
+            let dec = model.photo(&LookModel::default(), &FileColour::default(), n);
             let samples = (0..300)
                 .map(|_| {
                     let k = 0.02 + 0.6 * rng.next().powi(2);
@@ -62,7 +62,7 @@ fn synthetic(model: &Model, lut: &pipe::Lut) -> Vec<PhotoSamples> {
                 look: "Adobe Standard".into(),
                 make: "TESTCAM".into(),
                 model: "Synthetic 1".into(),
-                white: White { neutral: n, lightroom_temp_tint: Some((t, 0.0)), baseline_exposure: 0.0 },
+                white: White { neutral: n, lightroom_temp_tint: Some((t, 0.0)), baseline_exposure: 0.0, analog_balance: None },
                 samples,
                 held_out: i % 5 == 0,
                 raw_path: PathBuf::new(),
@@ -283,4 +283,91 @@ fn fit_on_base_refuses_what_it_cannot_file_before_fitting() {
     let many: Vec<PhotoSamples> = (0..max).map(|i| PhotoSamples { look: format!("Look {i}"), ..unfittable[0].clone() }).collect();
     let err = fit_on_base(&many, &base, false, &FitOptions::default()).unwrap_err();
     assert!(err.0.contains(&format!("{max} looks")), "{err}");
+}
+
+/// A converted DNG under a model fitted on raws alone renders at the model's DNG baseline, not the file's
+/// (`Dcp::apply`), so the analytic decode the fit works with must too.
+#[test]
+fn the_analytic_decode_takes_the_baseline_the_profile_gives_a_dng() {
+    let (model, tone) = truth();
+    let photos = synthetic(&model, &lut_for(&tone).unwrap());
+    let mut dng = photos[0].clone();
+    dng.white.baseline_exposure = 0.5;
+    dng.dng = Some(DngMatrices { illuminant: [17, 21], color_matrix: model.cm.map(Some), forward_matrix: [None, None] });
+    let gain = |m: &Model| decodes(m, &LookModel::default(), &[&dng])[0].as_ref().unwrap().gain();
+    assert!((gain(&model) - 2f32.powf(0.5)).abs() < 1e-5, "the file's own without one in the model");
+    let raws_only = Model { dng_baseline: Some(0.0), ..model.clone() };
+    assert!((gain(&raws_only) - 1.0).abs() < 1e-5, "{}", gain(&raws_only));
+}
+
+/// `AnalogBalance` scales the camera's values before the neutral is read as a white, and a profile keeps the file's.
+#[test]
+fn analog_balance_is_part_of_the_white() {
+    let (model, tone) = truth();
+    let photos = synthetic(&model, &lut_for(&tone).unwrap());
+    let balanced: Vec<PhotoSamples> = photos
+        .iter()
+        .cloned()
+        .map(|mut p| {
+            p.white.analog_balance = Some([2.0, 1.0, 1.25]);
+            p.white.neutral = [p.white.neutral[0] * 2.0, p.white.neutral[1], p.white.neutral[2] * 1.25];
+            p
+        })
+        .collect();
+    let white = |p: &PhotoSamples| decodes(&model, &LookModel::default(), &[p])[0].as_ref().unwrap().white;
+    let (a, b) = (white(&photos[3]), white(&balanced[3]));
+    assert!((a.x - b.x).abs() < 1e-6 && (a.y - b.y).abs() < 1e-6, "{a:?} vs {b:?}");
+    let fit = |set: &[PhotoSamples]| fit_white(&set.iter().collect::<Vec<_>>(), &model.cm).0;
+    for (x, y) in fit(&photos).iter().zip(&fit(&balanced)) {
+        for (x, y) in x.0.iter().flatten().zip(y.0.iter().flatten()) {
+            assert!((x - y).abs() < 1e-9, "{x} vs {y}");
+        }
+    }
+}
+
+/// The decode the fit models is the app's: hue/saturation map, exposure gain, look table, in that order.
+#[test]
+fn the_analytic_decode_orders_the_profile_tables_as_the_app_does() {
+    let (model, tone) = truth();
+    let photos = synthetic(&model, &lut_for(&tone).unwrap());
+    let mut table = table::identity();
+    for (i, e) in table.data.iter_mut().enumerate() {
+        *e = [8.0 * (i as f32 * 0.07).sin(), 1.0 + 0.2 * (i as f32 * 0.03).cos(), 0.9];
+    }
+    let look = LookModel { offset: 0.4, table: Some(table) };
+    let d = decodes(&model, &look, &[&photos[2]])[0].clone().unwrap();
+    let color = model.color_data(&look, &FileColour::default(), photos[2].white.neutral);
+    let g = lcc_raw::color::illuminant_weight(&color, d.white);
+    let tables = lcc_raw::profile::ProfileTables::new(&color.profile, g).unwrap();
+    for camera in [[0.3, 0.4, 0.2], [0.05, 0.2, 0.4], [0.6, 0.3, 0.1]] {
+        let st = d.stages(camera);
+        // (the decode's input to the tables, taken back from the map's input)
+        let (_, _, _, from) = tables.parts();
+        let rec: [f32; 3] = std::array::from_fn(|i| from[i][0] * st.hsm_in[0] + from[i][1] * st.hsm_in[1] + from[i][2] * st.hsm_in[2]);
+        let want = tables.apply(rec, d.gain());
+        for c in 0..3 {
+            assert!((st.scene[c] - f64::from(want[c])).abs() < 1e-4, "{camera:?}: {:?} vs {want:?}", st.scene);
+        }
+    }
+}
+
+/// The profile the analytic model decodes with is the one the written calibration applies.
+#[test]
+fn the_models_profile_is_the_calibrations() {
+    let (model, tone) = truth();
+    let model = Model { raw_baseline: 0.3, dng_baseline: Some(0.0), ..model };
+    let look = LookModel { offset: 0.2, table: Some(table::identity()) };
+    let fitted = FittedLook { name: "Adobe Standard".into(), look: look.clone(), lut: lut_for(&tone).unwrap(), tone };
+    let who = Who { make: "TESTCAM", model: "Synthetic 1", contributor: None, editor: Editor::Lightroom };
+    let cal = assemble(&who, &model, &[fitted], model.fm.unwrap(), Evidence::default());
+    let mut written = cal.look_dcp(&cal.looks[0]).color;
+    written.profile.tone_curve = None;
+    let got = model.profile(&look).color;
+    assert_eq!(got.illuminant, written.illuminant);
+    assert_eq!((got.color_matrix, got.forward_matrix), (written.color_matrix, written.forward_matrix));
+    assert_eq!(got.profile, written.profile);
+    assert_eq!(
+        (got.baseline_exposure, got.raw_baseline_exposure, got.dng_baseline_exposure),
+        (written.baseline_exposure, written.raw_baseline_exposure, written.dng_baseline_exposure)
+    );
 }
