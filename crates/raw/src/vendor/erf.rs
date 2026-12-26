@@ -104,7 +104,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let mut d = vec![0u16; n];
     unpack(src, &mut d);
     let white = super::white_from_data(&d, 12);
-    let wb = crate::wb_estimate::as_shot(bytes, &crate::wb_estimate::Frame { data: &d, width: w, crop, cfa: &cfa, black: &black, white });
+    let wb = crate::wb_estimate::as_shot(bytes, &crate::wb_estimate::Frame { data: &d, width: w, crop, cfa: &cfa, black: &black, black_origin: (0, 0), white });
     let data = if mode == Mode::Full { RawData::U16(d) } else { RawData::U16(Vec::new()) };
     let mut metadata = lcc_meta::from_tiff(&tiff);
     metadata.width = Some(crop.width as u32);

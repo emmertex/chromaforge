@@ -541,7 +541,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let white = super::white_from_data(&d, bits);
     let crop = Rect::new(0, 0, active.width, active.height);
     let wb = stored.or_else(|| {
-        let frame = crate::wb_estimate::Frame { data: &d, width: w, crop: active, cfa: &cfa, black: &black, white };
+        let frame = crate::wb_estimate::Frame { data: &d, width: w, crop: active, cfa: &cfa, black: &black, black_origin: (active.x, active.y), white };
         crate::wb_estimate::as_shot(bytes, &frame)
     });
     let orientation = match c.rotation.unwrap_or(0).rem_euclid(360) {

@@ -81,7 +81,7 @@ pub(crate) fn decode(bytes: &[u8], tiff: &Tiff, mode: Mode) -> Result<RawImage> 
     let cfa = Cfa::bayer_static(if left % 2 == 1 { "GRBG" } else { "RGGB" });
     let black = BlackLevel::uniform(level);
     let wb =
-        crate::wb_estimate::as_shot(bytes, &crate::wb_estimate::Frame { data: &data, width: w, crop: area, cfa: &cfa, black: &black, white: WHITE });
+        crate::wb_estimate::as_shot(bytes, &crate::wb_estimate::Frame { data: &data, width: w, crop: area, cfa: &cfa, black: &black, black_origin: (area.x, area.y), white: WHITE });
     if mode == Mode::Header {
         data = Vec::new();
     }
