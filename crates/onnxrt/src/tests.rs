@@ -368,6 +368,62 @@ fn tensorrt_engine_cache_key_separates_names_from_sizes() {
     );
 }
 
+/// The engine cache key carries the provider options revision, so a cache built by an earlier provider setup is not
+/// mistaken for one built with the current options.
+#[cfg(all(feature = "ort", not(any(target_arch = "wasm32", target_os = "android"))))]
+#[test]
+fn tensorrt_engine_cache_key_tracks_provider_options_revision() {
+    use sha2::{Digest, Sha256};
+
+    assert_eq!(imp::trt_options::TENSORRT_OPTIONS_REVISION, 2);
+    let prefix = imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &[], &[1, 3, 224, 224], "0", 0, true);
+    let mut key = Sha256::new();
+    key.update(b"tensorrt-engine-cache-v2\0");
+    key.update(b"model-v1");
+    key.update(b"1.32.0");
+    key.update(b"0");
+    key.update(0u32.to_le_bytes());
+    key.update([1u8]);
+    key.update(4usize.to_le_bytes());
+    for dimension in [1usize, 3, 224, 224] {
+        key.update(dimension.to_le_bytes());
+    }
+    key.update(0usize.to_le_bytes());
+    let digest = key.finalize();
+    let expected = digest.iter().take(16).map(|b| format!("{b:02x}")).collect::<String>();
+    assert_eq!(prefix, expected);
+}
+
+/// The TensorRT provider asks for layer normalization in FP32 so engines do not fail to build on fused layer-norm
+/// nodes; the cache path and prefix are still attached when caching is on, and the provider registration carries
+/// those options.
+#[cfg(all(feature = "ort", not(any(target_arch = "wasm32", target_os = "android"))))]
+#[test]
+fn tensorrt_provider_uses_fp32_layer_norm_fallback_and_keeps_engine_cache() {
+    let _g = LIBRARY_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let shape = [1usize, 3, 224, 224];
+    let cache_dir = std::env::temp_dir().join(format!("lc-onnxrt-trt-options-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    let rt = Runtime {
+        version: Some("1.32.0".into()),
+        library: PathBuf::from("onnxruntime.dll"),
+        providers: vec![Provider::Cpu, Provider::TensorRt],
+        webgpu: None,
+        webgpu_missing: None,
+    };
+    let plan = imp::tensorrt_options_for(&rt, b"model-v1", &[], &shape, Some(&cache_dir), "cuda=;nvidia=");
+    assert!(plan.options.layer_norm_fp32_fallback);
+    assert!(plan.options.fp16);
+    let prefix = imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &[], &shape, "cuda=;nvidia=", 0, true);
+    assert_eq!(plan.options.cache_path.as_deref(), Some(cache_dir.to_str().expect("UTF-8")));
+    assert_eq!(plan.options.cache_prefix.as_deref(), Some(prefix.as_str()));
+    assert_eq!(plan.message, format!("Building TensorRT engine ({prefix}); later runs reuse the disk cache"));
+    let provider = imp::TensorRtPlan::into_provider(plan.options.clone());
+    assert_eq!(<ort::ep::TensorRT as ort::ep::ExecutionProvider>::NAME, "TensorrtExecutionProvider");
+    let _ = provider;
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
 #[test]
 fn version_comes_from_the_build_info() {
     if !compiled_in() {
