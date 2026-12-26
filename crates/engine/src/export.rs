@@ -3094,6 +3094,11 @@ pub fn encode_gain_map_jpeg(sdr: &Rgba8, hdr: &DeepImage, o: &ExportOptions, met
     encode_gain_map_with_quality(Cow::Borrowed(sdr), hdr, o, meta, &never_cancelled).map(|(bytes, _)| bytes)
 }
 
+/// The highest JPEG quality of a gain map in a file with a size limit. Measured on generated pictures with limits of
+/// 1400 to 250 KB: the picture then settles on a quality no lower than with a one-channel map at quality 92, and the
+/// colours rebuilt from the map stay close to those of a map at quality 92.
+const LIMITED_GAIN_MAP_QUALITY: u8 = 70;
+
 /// [`encode_gain_map_jpeg`], with the JPEG quality a file-size limit settled on (None without one).
 fn encode_gain_map_with_quality(
     sdr: Cow<'_, Rgba8>,
@@ -3136,7 +3141,9 @@ fn encode_gain_map_with_quality(
     let em = embedded.encode_meta();
     let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
     // the gain map is encoded once; a file size limit only encodes the primary image again
-    let gain_jpeg = gainmap::encode_gain(&map, &gm, o.quality).map_err(|e| e.to_string())?;
+    // (with a limit set the map is compressed more, or its three channels would take the room from the picture)
+    let map_quality = if o.limit_kb.is_some() { o.quality.min(LIMITED_GAIN_MAP_QUALITY) } else { o.quality };
+    let gain_jpeg = gainmap::encode_gain(&map, &gm, map_quality).map_err(|e| e.to_string())?;
     let e = EncodeImage::rgba8(&base);
     let fixed = gain_jpeg.len() + embedded.len();
     check()?;
@@ -7231,6 +7238,35 @@ mod tests {
         let gm = lcc_codecs::gainmap::read_jpeg(&bytes).unwrap();
         assert!(gm.meta.max[1] > 4.0, "the case has a large gain: {:?}", gm.meta.max);
         assert!((gm.meta.alternate_headroom - 1.0).abs() < 1e-3, "headroom {}", gm.meta.alternate_headroom);
+    }
+
+    /// With a file size limit the gain map is compressed more, so the picture keeps the room: the map is smaller than
+    /// without a limit even when the limit is generous, and a saturated highlight still comes back in its colour.
+    #[test]
+    fn a_file_size_limit_compresses_the_gain_map_more() {
+        use lcc_codecs::gainmap;
+        // noise in both renditions (a flat map compresses to nothing at any quality), with a red patch in the middle
+        let noise = |i: usize| (i as u32).wrapping_mul(2_654_435_761) >> 24;
+        let inside = |i: usize| (48..80).contains(&(i % 128)) && (48..80).contains(&(i / 128));
+        let red = [4.0, 0.2, 0.15];
+        let img = Rgba8::from_fn(128, 128, |x, y| if inside(y * 128 + x) { [255, 232, 232, 255] } else { [128, 128, 128, 255] });
+        let samples = (0..128 * 128)
+            .flat_map(|i| if inside(i) { red } else { [0, 1, 2].map(|c| 0.2 + noise(i * 3 + c) as f32 / 255.0) })
+            .collect();
+        let deep = DeepImage { width: 128, height: 128, space: OutputSpace::Srgb, samples: DeepSamples::F32(samples) };
+        let free = ExportOptions { hdr: true, quality: 92, ..Default::default() };
+        let limited = ExportOptions { limit_kb: Some(10_000), ..free.clone() };
+        let [a, b] = [free, limited].map(|o| encode_gain_map_jpeg(&img, &deep, &o, None).unwrap());
+        // the gain map is the file's last picture
+        let map_len = |f: &[u8]| f.len() - f.windows(3).rposition(|w| w == [0xFF, 0xD8, 0xFF]).unwrap();
+        assert!(map_len(&b) * 5 < map_len(&a) * 4, "map of {} bytes with a limit, {} without", map_len(&b), map_len(&a));
+        let gm = gainmap::read_jpeg(&b).unwrap();
+        let mut lin = lcc_codecs::decode(&b, lcc_codecs::DecodeOptions::default()).unwrap().image.data;
+        gainmap::apply(&mut lin, 128, 128, &gm.gain, &gm.meta, 1.0).unwrap();
+        let got = lin[64 * 128 + 64];
+        for c in 0..3 {
+            assert!((got[c] - red[c]).abs() <= 0.1 + 0.1 * red[c], "{got:?}, not {red:?}");
+        }
     }
 
     fn gain_map_pair(w: usize, h: usize) -> (Rgba8, DeepImage) {
