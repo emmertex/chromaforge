@@ -142,6 +142,14 @@ fn guarded<T>(guard: Caught, f: impl FnOnce() -> Result<T> + std::panic::UnwindS
     })
 }
 
+/// [`guarded`] for a colour-management step, which answers `None` when it can't: a panic is counted all the same.
+pub(crate) fn guarded_option<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        CAUGHT_PANICS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        None
+    })
+}
+
 /// Format [`Error::TooLarge`] with exact pixel counts past [`DEFAULT_MAX_PIXELS`] (512 × 2^20; issue #1477).
 /// Refusals under the limit indicate a decoder memory budget or failed allocation.
 fn too_large_message(w: u64, h: u64) -> String {

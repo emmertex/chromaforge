@@ -8,6 +8,7 @@ use lcc_color::{REC2020, SRGB};
 use moxcms::{ColorProfile, DataColorSpace, Layout, RenderingIntent, TransformOptions};
 
 use crate::display::MAX_PROFILE_BYTES;
+use crate::guarded_option as guarded;
 pub use crate::proof::ProofIntent as PrintIntent;
 
 pub const PRINT_GRID: usize = 33;
@@ -28,10 +29,6 @@ pub struct PrinterTransform {
     pub description: Option<String>,
     /// Device black (linear Rec.2020 luminance) mapped by BPC; 0 when off.
     pub black_point: f32,
-}
-
-fn guarded<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok().flatten()
 }
 
 impl PrinterTransform {
