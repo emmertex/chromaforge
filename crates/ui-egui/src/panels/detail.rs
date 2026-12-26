@@ -999,6 +999,9 @@ pub(crate) struct WindowCtx {
     pub boost: u32,
     /// Survey: whether it is this photo's turn to render (`None`: the loupe's own rule).
     pub may_render: Option<bool>,
+    /// Survey, not the active photo: its HDR window too waits for the turn. The active one keeps and
+    /// updates its window as the loupe does, or an edit or a held slider would take it away.
+    pub hdr_waits: bool,
     pub(crate) id: PhotoId,
     /// Long edge of the frame the tiles are cut from (`None`: no tiles).
     pub(crate) frame_edge: Option<usize>,
@@ -2038,6 +2041,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let window_ctx = WindowCtx {
         boost: 0,
         may_render: None,
+        hdr_waits: false,
         id,
         spot_base: Some(spot_base),
         frame_edge,
@@ -3967,11 +3971,17 @@ pub(crate) enum HdrPane {
 ///
 /// [`Renderer::reuse_hdr`]: crate::render::Renderer::reuse_hdr
 pub(crate) fn hdr_window(app: &mut LccApp, c: &WindowCtx, v: &WindowView, full: (usize, usize)) -> HdrPane {
-    if !hdr_shown(app) || c.holding || app.headless_screenshotting {
+    // Survey's other photos take turns: outside its turn, and while a wheel or pinch runs, one
+    // asks for nothing and keeps showing the window it has
+    let waits = c.hdr_waits && (c.may_render == Some(false) || c.holding);
+    if !hdr_shown(app) || (c.holding && !waits) || app.headless_screenshotting {
         return HdrPane::Sdr;
     }
     if !v.before && (c.overlay != lcc_pipeline::Overlay::None || c.proof.is_some()) {
         return HdrPane::Sdr;
+    }
+    if waits {
+        return held_hdr_window(app, c, v, full);
     }
     let Some(win) = crate::region::window_for(full.0, full.1, visible_px(full, v.target, v.visible), crate::region::max_span(c.texture_side)) else {
         return HdrPane::Sdr;
@@ -3994,14 +4004,39 @@ pub(crate) fn hdr_window(app: &mut LccApp, c: &WindowCtx, v: &WindowView, full: 
         return HdrPane::Frame(frame);
     }
     let slot = Slot::HdrView(hdr_view);
-    // the whole frame's HDR render this pane is drawn over
-    let under = match v.pane {
+    let underlay = hdr_underlay(app, c.id, v.pane);
+    if underlay && app.renderer.is_pending(slot) && app.renderer.failed_key(slot) != Some(key) { HdrPane::Pending } else { HdrPane::Sdr }
+}
+
+/// Whether the whole frame's HDR render that zoomed pane `pane` is drawn over shows photo `id`.
+fn hdr_underlay(app: &LccApp, id: PhotoId, pane: u8) -> bool {
+    let under = match pane {
         crate::render::PANE_AFTER => crate::render::HDR_LOUPE,
         crate::render::PANE_BEFORE => crate::render::HDR_BEFORE,
         pane => crate::render::HDR_COMPARE.saturating_add(pane.saturating_sub(crate::render::PANE_COMPARE)),
     };
-    let underlay = app.renderer.hdr_view.get(&under).is_some_and(|h| h.photo == c.id);
-    if underlay && app.renderer.is_pending(slot) && app.renderer.failed_key(slot) != Some(key) { HdrPane::Pending } else { HdrPane::Sdr }
+    app.renderer.hdr_view.get(&under).is_some_and(|h| h.photo == id)
+}
+
+/// [`hdr_window`] for a Survey pane that may not render now: the window it has, while a render of
+/// that same part would still give those pixels (the zoom, the settings and the display's headroom
+/// are unchanged), else nothing over the whole frame.
+fn held_hdr_window(app: &mut LccApp, c: &WindowCtx, v: &WindowView, full: (usize, usize)) -> HdrPane {
+    if app.session.catalog.photo(c.id).is_none_or(|p| !p.develop.hdr.enabled) {
+        return HdrPane::Sdr;
+    }
+    let view = crate::render::HDR_ZOOMED.saturating_add(v.pane);
+    if let Some(held) = app.renderer.hdr_view.get(&view).copied().filter(|f| f.photo == c.id)
+        && let Some(window) = held.window
+    {
+        let job = app.session.region_job(c.id, full.0, full.1, window, !c.crop_tool).map(|j| j.with_hidden_grading(app.ui.grading_hidden_for(c.id)));
+        let headroom = app.services.hdr_output.as_mut().and_then(|o| o.headroom());
+        if job.is_some_and(|j| hdr_view_job(j, headroom).key == held.key) {
+            return HdrPane::Frame(held);
+        }
+        app.renderer.forget_hdr_frame(view);
+    }
+    if hdr_underlay(app, c.id, v.pane) { HdrPane::Pending } else { HdrPane::Sdr }
 }
 
 /// The diagnostic overlay the loupe shows (the selected mask, Point Color's visualized range,
