@@ -293,7 +293,9 @@ impl LayerMask {
     fn write(&self, out: &mut Vec<u8>) {
         self.rect.write(out);
         out.put_u8(self.default_color);
-        out.put_u8(self.flags);
+        // the flag bytes announce what follows, so they are written from what is there
+        let has_parameters = if self.parameters.is_some() { Self::FLAG_PARAMETERS } else { 0 };
+        out.put_u8(self.flags & !Self::FLAG_PARAMETERS | has_parameters);
         let write_real = |out: &mut Vec<u8>| {
             if let Some(real) = &self.real {
                 out.put_u8(real.flags);
@@ -305,7 +307,9 @@ impl LayerMask {
             write_real(out);
         }
         if let Some(p) = &self.parameters {
-            out.put_u8(p.flags);
+            let present = [p.user_density.is_some(), p.user_feather.is_some(), p.vector_density.is_some(), p.vector_feather.is_some()];
+            let present = present.iter().enumerate().fold(0u8, |f, (bit, &on)| f | u8::from(on) << bit);
+            out.put_u8(p.flags & 0xF0 | present);
             if let Some(v) = p.user_density {
                 out.put_u8(v);
             }

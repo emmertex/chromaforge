@@ -100,10 +100,7 @@ fn hue(h: f32) -> f32 {
 }
 
 fn obj<'a>(d: &'a Descriptor, k: &str) -> Option<&'a Descriptor> {
-    match d.get(k)? {
-        Value::Descriptor(o) | Value::GlobalObject(o) => Some(o),
-        _ => None,
-    }
+    d.get(k)?.as_object()
 }
 fn list<'a>(d: &'a Descriptor, k: &str) -> &'a [Value] {
     match d.get(k) {
@@ -149,7 +146,7 @@ fn gradient(g: &Descriptor) -> GrdGradient {
     };
     let mut out = GrdGradient { name, noise: enum_is(g, "GrdF", "ClNs"), ..Default::default() };
     for v in list(g, "Clrs").iter().take(MAX_STOPS) {
-        let Value::Descriptor(s) = v else { continue };
+        let Some(s) = v.as_object() else { continue };
         let c = if enum_is(s, "Type", "FrgC") {
             Some(GrdColor::Foreground)
         } else if enum_is(s, "Type", "BckC") {
@@ -162,7 +159,7 @@ fn gradient(g: &Descriptor) -> GrdGradient {
         }
     }
     for v in list(g, "Trns").iter().take(MAX_STOPS) {
-        let Value::Descriptor(s) = v else { continue };
+        let Some(s) = v.as_object() else { continue };
         out.opacity.push((location(s), finite(num(s, "Opct").unwrap_or(100.0) / 100.0).unwrap_or(1.0).clamp(0.0, 1.0), midpoint(s)));
     }
     out
@@ -184,10 +181,7 @@ pub fn parse(data: &[u8]) -> Result<Vec<GrdGradient>> {
     let out: Vec<GrdGradient> = list(&vd.descriptor, "GrdL")
         .iter()
         .take(MAX_GRADIENTS)
-        .filter_map(|v| match v {
-            Value::Descriptor(d) => obj(d, "Grad").map(gradient),
-            _ => None,
-        })
+        .filter_map(|v| obj(v.as_object()?, "Grad").map(gradient))
         .collect();
     if out.is_empty() {
         return Err(PsdError::invalid("the gradient file holds no gradients"));
@@ -195,7 +189,25 @@ pub fn parse(data: &[u8]) -> Result<Vec<GrdGradient>> {
     Ok(out)
 }
 
-/// Writes a version 5 `.grd` file (RGB / foreground / background stops; used by tests).
+/// A stop colour as its descriptor, the inverse of [`color`]; `None` for the live colours.
+fn color_descriptor(c: GrdColor) -> Option<Descriptor> {
+    let with = |class: &str, parts: &[(&str, f32, f64)]| {
+        parts.iter().fold(Descriptor::new(class), |d, &(key, v, scale)| d.with(key, Value::Double(f64::from(v) * scale)))
+    };
+    Some(match c {
+        GrdColor::Rgb([r, g, b]) => with("RGBC", &[("Rd  ", r, 255.0), ("Grn ", g, 255.0), ("Bl  ", b, 255.0)]),
+        GrdColor::Hsb([h, s, b]) => Descriptor::new("HSBC")
+            .with("H   ", Value::UnitFloat { unit: *b"#Ang", value: f64::from(h) })
+            .with("Strt", Value::Double(f64::from(s) * 100.0))
+            .with("Brgh", Value::Double(f64::from(b) * 100.0)),
+        GrdColor::Cmyk([c, m, y, k]) => with("CMYC", &[("Cyn ", c, 100.0), ("Mgnt", m, 100.0), ("Ylw ", y, 100.0), ("Blck", k, 100.0)]),
+        GrdColor::Lab([l, a, b]) => with("LbCl", &[("Lmnc", l, 1.0), ("A   ", a, 1.0), ("B   ", b, 1.0)]),
+        GrdColor::Gray(g) => with("Grsc", &[("Gry ", g, 100.0)]),
+        GrdColor::Foreground | GrdColor::Background => return None,
+    })
+}
+
+/// Writes a version 5 `.grd` file (custom or noise gradients; used by tests).
 pub fn write(gradients: &[GrdGradient]) -> Vec<u8> {
     use crate::descriptor::{Id, UnicodeString};
     let en = |t: &str, v: &str| Value::Enumerated { type_id: Id::new(t), value: Id::new(v) };
@@ -206,19 +218,14 @@ pub fn write(gradients: &[GrdGradient]) -> Vec<u8> {
                 .stops
                 .iter()
                 .map(|s| {
-                    let (ty, c) = match s.color {
-                        GrdColor::Foreground => ("FrgC", None),
-                        GrdColor::Background => ("BckC", None),
-                        GrdColor::Rgb([r, gg, b]) => ("UsrS", Some((r, gg, b))),
-                        _ => ("UsrS", Some((0.0, 0.0, 0.0))),
+                    let ty = match s.color {
+                        GrdColor::Foreground => "FrgC",
+                        GrdColor::Background => "BckC",
+                        _ => "UsrS",
                     };
                     let mut d = Descriptor::new("Clrt");
-                    if let Some((r, gg, b)) = c {
-                        let rgb = Descriptor::new("RGBC")
-                            .with("Rd  ", Value::Double(f64::from(r) * 255.0))
-                            .with("Grn ", Value::Double(f64::from(gg) * 255.0))
-                            .with("Bl  ", Value::Double(f64::from(b) * 255.0));
-                        d = d.with("Clr ", Value::Descriptor(rgb));
+                    if let Some(c) = color_descriptor(s.color) {
+                        d = d.with("Clr ", Value::Descriptor(c));
                     }
                     Value::Descriptor(
                         d.with("Type", en("Clry", ty))

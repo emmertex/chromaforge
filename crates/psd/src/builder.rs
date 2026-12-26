@@ -46,11 +46,8 @@ impl PixelData {
     }
     /// Samples per pixel including alpha.
     fn spp(&self) -> usize {
-        match self.mode_depth().0 {
-            ColorMode::Rgb => 4,
-            ColorMode::Grayscale => 2,
-            _ => 5,
-        }
+        // every mode of a PixelData has a fixed number of colour channels
+        usize::from(self.mode_depth().0.color_channels().unwrap_or(4)) + 1
     }
     fn len(&self) -> usize {
         match self {
@@ -314,11 +311,10 @@ impl PsdBuilder {
     }
 
     fn color_channels(&self) -> Result<usize> {
-        match self.color_mode {
-            ColorMode::Rgb => Ok(3),
-            ColorMode::Grayscale => Ok(1),
-            ColorMode::Cmyk => Ok(4),
-            m => Err(PsdError::Unsupported(format!("builder color mode {m:?}"))),
+        let supported = matches!(self.color_mode, ColorMode::Rgb | ColorMode::Grayscale | ColorMode::Cmyk);
+        match self.color_mode.color_channels().filter(|_| supported) {
+            Some(n) => Ok(usize::from(n)),
+            None => Err(PsdError::Unsupported(format!("builder color mode {:?}", self.color_mode))),
         }
     }
 

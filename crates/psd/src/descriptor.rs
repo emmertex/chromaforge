@@ -229,6 +229,16 @@ pub enum Value {
     ObjectArray(ObjectArray),
 }
 
+impl Value {
+    /// The object this value is: `Objc` or `GlbO`.
+    pub(crate) fn as_object(&self) -> Option<&Descriptor> {
+        match self {
+            Value::Descriptor(d) | Value::GlobalObject(d) => Some(d),
+            _ => None,
+        }
+    }
+}
+
 /// `ObAr` object array. Undocumented in the Adobe spec; the layout follows
 /// ag-psd (MIT): a u32 (observed as the element count / version 16) followed
 /// by a descriptor-shaped body whose values are usually `UnFl`.
