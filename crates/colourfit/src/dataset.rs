@@ -10,7 +10,7 @@ mod sample;
 use crate::{Error, Result};
 use grid::{Grid, fit_long, reduce_rgb};
 use pair::{Export, Pair, RawFile};
-pub use pair::{baseline_problem, edited_groups};
+pub use pair::{baseline_problem, edited_groups, has_raw_extension};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 
@@ -435,5 +435,20 @@ mod tests {
         assert!((w.neutral[0] - 0.5).abs() < 1e-9);
         let w = white_of(&c, Some([0.0, f32::NAN, 1.0]));
         assert!(w.neutral.iter().all(|v| v.is_finite()));
+    }
+}
+
+#[cfg(test)]
+mod raw_extension_tests {
+    use std::path::Path;
+
+    #[test]
+    fn every_raw_the_app_imports_is_found_by_name() {
+        for name in ["a.NEFX", "b.gpr", "c.ari", "d.sr2", "e.mef", "f.k25", "g.mos", "h.ORI", "i.fff"] {
+            assert!(super::has_raw_extension(Path::new(name)), "{name}");
+        }
+        for name in ["a.jpg", "a.tif", "a.xmp", "raw", "a."] {
+            assert!(!super::has_raw_extension(Path::new(name)), "{name}");
+        }
     }
 }

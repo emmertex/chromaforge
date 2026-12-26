@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 const MAX_DEPTH: usize = 8;
 const MAX_FILES: usize = 100_000;
 
+/// Extensions of camera raws (the one list the fit, the probe check and the CLI search folders by).
 const RAW_EXT: &[&str] = &[
-    "3fr", "ari", "arw", "bay", "cr2", "cr3", "crw", "dcr", "dng", "erf", "fff", "iiq", "k25", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf",
-    "ori", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw", "x3f",
+    "3fr", "ari", "arw", "bay", "cr2", "cr3", "crw", "dcr", "dng", "erf", "fff", "gpr", "iiq", "k25", "kdc", "mef", "mos", "mrw", "nef", "nefx",
+    "nrw", "orf", "ori", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw", "x3f",
 ];
 const EXPORT_EXT: &[&str] = &["tif", "tiff", "jpg", "jpeg"];
 
@@ -44,6 +45,11 @@ pub struct Pair {
 
 fn ext_in(p: &Path, list: &[&str]) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| list.iter().any(|l| e.eq_ignore_ascii_case(l)))
+}
+
+/// Whether a file's extension is a camera raw's.
+pub fn has_raw_extension(p: &Path) -> bool {
+    ext_in(p, RAW_EXT)
 }
 
 fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, skipped: &mut Vec<(String, String)>) {

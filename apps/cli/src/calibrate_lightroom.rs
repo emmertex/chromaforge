@@ -221,12 +221,10 @@ fn preset(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Files below `dir` that look like raws (by content, else by extension), skipping hidden folders.
+/// Files below `dir` that look like raws (by extension, else by content), skipping hidden folders.
 fn raws_in(path: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-    const EXT: &[&str] =
-        &["arw", "cr2", "cr3", "crw", "dng", "nef", "nrw", "raf", "orf", "rw2", "rwl", "pef", "srw", "x3f", "3fr", "iiq", "erf", "mrw", "kdc", "dcr"];
     if path.is_file() {
-        let by_ext = path.extension().and_then(|e| e.to_str()).is_some_and(|e| EXT.iter().any(|x| e.eq_ignore_ascii_case(x)));
+        let by_ext = lcc_colourfit::dataset::has_raw_extension(path);
         let by_content = || {
             use std::io::Read;
             let mut head = vec![0u8; 64 << 10];
