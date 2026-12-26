@@ -17,7 +17,7 @@ fn device(p: &Value, cmd: &str) -> crate::Result<String> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(query "sync.status", "Sync Status", [], None, "{} → {running, available, deviceId, name, finding, found: [{deviceId, name}], paired: [{deviceId, name, online, pairedAt, address}], port, addresses: [ip:port], pairing: {deviceId, name, code, stage, message?} | null, offers: [{deviceId, name, catalogue, mode, keeper, needsEmptyCatalogue}], links: {<deviceId>: {running, last, error, sent, received, files}}, catalogue: {name, photos, unkeyed, progress: [{depth: preview|full, have, want}], group: {id, mode, keeper, devices: [{deviceId, name, me, online, paired, left}], invited} | null, collections: [{id, album, name, kind, owner, ownerName, mine, grant, take, most, takes, photos, progress: [{depth, have, want}], letters, pill}], undecided: [{album, name}]} | null}", always, |s, _p| sync::status(s)),
+        cmd!(query "sync.status", "Sync Status", [], None, "{} → {running, available, deviceId, name, finding, found: [{deviceId, name}], paired: [{deviceId, name, online, pairedAt, address}], port, addresses: [ip:port], pairing: {deviceId, name, code, stage, incoming, message?, problem?: unreachable|notLooking|itself} | null, offers: [{deviceId, name, catalogue, mode, keeper, needsEmptyCatalogue}], links: {<deviceId>: {running, last, error, sent, received, files}}, catalogue: {name, photos, unkeyed, progress: [{depth: preview|full, have, want}], group: {id, mode, keeper, devices: [{deviceId, name, me, online, paired, left}], invited} | null, collections: [{id, album, name, kind, owner, ownerName, mine, grant, take, most, takes, photos, progress: [{depth, have, want}], letters, pill}], undecided: [{album, name}]} | null}", always, |s, _p| sync::status(s)),
         cmd!(query "sync.find", "Find Devices", [], None, "{on: bool}: look for devices to pair with (while Settings ▸ Sync is open) → sync.status", always, |s, p| {
             let on = bool_req(p, "on", "sync.find")?;
             sync::find(s, on)
@@ -26,6 +26,10 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(query "sync.pair", "Pair Device", [], None, "{device}: pair with a device that is looking for one (both screens then show a code) → sync.status", always, |s, p| {
             let d = device(p, "sync.pair")?;
             sync::pair(s, &d)
+        }),
+        cmd!(query "sync.pairAddress", "Pair Device by Address", [], None, "{address}: pair with the device at `host:port`, for one the network doesn't announce (a VPN such as Tailscale); it must be looking for devices, and both screens then show a code. A missing or malformed `address` is an error; no answer there and the like end the pairing as `failed` → sync.status", always, |s, p| {
+            let address = str_param(p, "address").ok_or_else(|| bad("sync.pairAddress", "missing `address` (host:port)"))?;
+            sync::pair_address(s, address)
         }),
         cmd!(query "sync.confirm", "Confirm Pairing", [], None, "{accept: bool}: whether both screens show the same code → sync.status", always, |s, p| {
             let accept = bool_req(p, "accept", "sync.confirm")?;

@@ -276,7 +276,7 @@ impl Channel {
         };
         let (hello, eph) = parse_hello(&theirs)?;
         if hello.device.eq_ignore_ascii_case(&me.device_id) {
-            return Err(Error::Protocol("connected to itself".into()));
+            return Err(Error::Itself);
         }
         let (first, second) = if initiator { (&mine, &theirs) } else { (&theirs, &mine) };
         let transcript = transcript(&commit_msg, first, second);
