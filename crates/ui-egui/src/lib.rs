@@ -542,6 +542,8 @@ mod tests_panel_order;
 #[cfg(test)]
 mod tests_panel_restore;
 #[cfg(test)]
+mod tests_panel_shown;
+#[cfg(test)]
 mod tests_panel_widths;
 #[cfg(test)]
 mod tests_panels;

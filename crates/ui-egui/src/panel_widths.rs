@@ -19,6 +19,11 @@
 //! saves every column; until then the catalog shows the last-used one's (`ui.json`). A column, panel or value that is
 //! none is dropped on read.
 //!
+//! And what shows, under one `"shown"` key: `{"shown": {"<module>": {"left": bool, "right": bool, "hidden":
+//! ["<panel>", …]}, "import": {"left": bool, "right": bool}}}`. The first column or panel shown or hidden in a catalog
+//! saves every module visited so far; until then the catalog shows the last-used one's (`ui.json`). A module, panel or
+//! value that is none is dropped on read.
+//!
 //! Every value is read on its own: one that is not a number is the default width, one outside the limits is brought
 //! into them, and a key that names nothing is kept as it is.
 
@@ -28,7 +33,7 @@ use serde_json::{Map, Value};
 
 use crate::LccApp;
 use crate::module::{ModuleId, PanelId, columns};
-use crate::state::{LEFT_WIDTH, RIGHT_WIDTH};
+use crate::state::{LEFT_WIDTH, RIGHT_WIDTH, RightPanel};
 
 /// Seconds a change waits before it is saved, so a drag writes the file about once a second, not every frame.
 const SAVE_SECONDS: f64 = 1.0;
@@ -37,6 +42,9 @@ const IMPORT_SOURCES: &str = "import:sources";
 const IMPORT_SETTINGS: &str = "import:settings";
 const ORDER: &str = "order";
 const FOLDS: &str = "folds";
+const SHOWN: &str = "shown";
+/// The Import tab's entry under [`SHOWN`].
+const IMPORT: &str = "import";
 
 fn left_key(module: ModuleId) -> String {
     format!("{}:left", module.key())
@@ -70,6 +78,8 @@ pub struct PanelWidths {
     seen_order: std::collections::BTreeMap<ModuleId, Vec<PanelId>>,
     /// Every column's Solo Mode and open panels as last compared ([`folds_of`]).
     seen_folds: Vec<(bool, Vec<bool>)>,
+    /// What shows in every module visited and in the Import tab, as last compared ([`shown_of`]).
+    seen_shown: std::collections::BTreeMap<&'static str, Shown>,
     /// Since when a change has waited to be saved.
     dirty_since: Option<f64>,
     failing: bool,
@@ -85,6 +95,9 @@ fn read(value: Option<&Value>) -> Map<String, Value> {
             }
             if key == FOLDS {
                 return (key.clone(), read_folds(v));
+            }
+            if key == SHOWN {
+                return (key.clone(), read_shown(v));
             }
             let limits = if key.ends_with(":right") || key == IMPORT_SETTINGS { RIGHT_WIDTH } else { LEFT_WIDTH };
             let known = key.ends_with(":left") || key.ends_with(":right") || key == IMPORT_SOURCES || key == IMPORT_SETTINGS;
@@ -149,6 +162,56 @@ fn read_folds(value: &Value) -> Value {
         let open = open.filter_map(|key| saved.get("open")?.get(&key).filter(|v| v.is_boolean()).map(|v| (key, v.clone())));
         keep.insert("open".into(), Value::Object(open.collect()));
         out.insert(column.name.to_string(), Value::Object(keep));
+    }
+    Value::Object(out)
+}
+
+/// Which side columns show, and the hidden panels of those the module has (the Import tab has none).
+type Shown = (bool, bool, Vec<PanelId>);
+
+/// The panels `module` has that can be hidden, each once, in the order its groups declare them.
+fn hideable(module: ModuleId) -> Vec<PanelId> {
+    let mut out: Vec<PanelId> = Vec::new();
+    for p in crate::module::groups().iter().filter(|g| g.module == module).flat_map(|g| g.members) {
+        // (Edit is the way back from every tool)
+        if *p != PanelId::Edit && !out.contains(p) {
+            out.push(*p);
+        }
+    }
+    out
+}
+
+/// Develop's right column is off the screen because no panel is open in it (`shell`); entering Develop opens one again.
+/// The Modern layout has no column, and none is its usual state.
+fn develop_column_closed(u: &crate::UiState) -> bool {
+    u.module == ModuleId::Develop && u.right == RightPanel::None && !u.modern.enabled
+}
+
+/// What shows in every module visited (one never entered has no state yet) and in the Import tab.
+fn shown_of(app: &LccApp) -> std::collections::BTreeMap<&'static str, Shown> {
+    let u = &app.ui;
+    let of = |m: ModuleId, left: bool, right: bool, hidden: &[PanelId]| {
+        (m.key(), (left, right, hideable(m).into_iter().filter(|p| hidden.contains(p)).collect()))
+    };
+    let mut out: std::collections::BTreeMap<&'static str, Shown> =
+        u.layouts.iter().map(|(m, l)| of(*m, l.shown.left, l.shown.right && !l.collapsed, &l.hidden)).collect();
+    out.extend([of(u.module, u.left_panel, u.right_edge && !u.right_collapsed && !develop_column_closed(u), &u.hidden_panels)]);
+    out.insert(IMPORT, (u.import_sources_shown, u.import_settings_shown, Vec::new()));
+    out
+}
+
+/// What the catalog says shows, as `value` holds it: a module that exists, with the panels of it that exist.
+fn read_shown(value: &Value) -> Value {
+    let mut out = Map::new();
+    for (key, module) in ModuleId::ALL.iter().map(|m| (m.key(), Some(*m))).chain([(IMPORT, None)]) {
+        let Some(Value::Object(saved)) = value.get(key) else { continue };
+        let mut keep: Map<String, Value> =
+            ["left", "right"].iter().filter_map(|side| Some((side.to_string(), saved.get(*side).filter(|v| v.is_boolean())?.clone()))).collect();
+        if let (Some(m), Some(Value::Array(list))) = (module, saved.get("hidden")) {
+            let named: Vec<PanelId> = list.iter().filter_map(Value::as_str).filter_map(PanelId::parse).collect();
+            keep.insert("hidden".into(), hideable(m).iter().filter(|p| named.contains(p)).map(|p| Value::String(p.key())).collect());
+        }
+        out.insert(key.to_string(), Value::Object(keep));
     }
     Value::Object(out)
 }
@@ -225,6 +288,94 @@ impl PanelWidths {
         self.seen_folds = now;
     }
 
+    /// The columns and panels the catalog says `module` shows are what it shows now: the module on show's state, or the
+    /// one its layout holds.
+    fn apply_shown(&self, app: &mut LccApp, module: ModuleId) {
+        let Some(saved) = self.entries.get(SHOWN).and_then(|s| s.get(module.key())) else { return };
+        let u = &mut app.ui;
+        let (left, right_edge, collapsed, hidden) = if module == u.module {
+            (&mut u.left_panel, &mut u.right_edge, &mut u.right_collapsed, &mut u.hidden_panels)
+        } else if let Some(l) = u.layouts.get_mut(&module) {
+            (&mut l.shown.left, &mut l.shown.right, &mut l.collapsed, &mut l.hidden)
+        } else {
+            return;
+        };
+        let flag = |side: &str| saved.get(side).and_then(Value::as_bool);
+        if let Some(on) = flag("left") {
+            *left = on;
+        }
+        if let Some(on) = flag("right") {
+            (*right_edge, *collapsed) = (on, false);
+        }
+        if let Some(list) = saved.get("hidden").and_then(Value::as_array) {
+            let own = hideable(module);
+            hidden.retain(|p| !own.contains(p));
+            hidden.extend(list.iter().filter_map(Value::as_str).filter_map(PanelId::parse));
+        }
+    }
+
+    /// The panel left open in `module`'s right column is one the catalog just opened shows: a tool it hides goes back to
+    /// the Edit panels, another panel it hides closes, and Develop's column, if it shows, has its Edit panels in it.
+    fn fit_open_panel(&self, app: &mut LccApp, module: ModuleId) {
+        let Some(saved) = self.entries.get(SHOWN).and_then(|s| s.get(module.key())) else { return };
+        let u = &mut app.ui;
+        let closed = module == u.module && develop_column_closed(u) && saved.get("right").and_then(Value::as_bool) == Some(true);
+        let (hidden, right) = if module == u.module {
+            (&u.hidden_panels, &mut u.right)
+        } else if let Some(l) = u.layouts.get_mut(&module) {
+            (&l.hidden, &mut l.right)
+        } else {
+            return;
+        };
+        if closed {
+            *right = RightPanel::Edit;
+        }
+        if hidden.iter().any(|p| p.right_panel() == Some(*right) || (*p == PanelId::Profiles && *right == RightPanel::Profiles)) {
+            *right = if right.is_edit_tool() { RightPanel::Edit } else { RightPanel::None };
+        }
+    }
+
+    /// Everything the catalog says shows is what shows now, in the modules visited and the Import tab.
+    fn apply_all_shown(&self, app: &mut LccApp) {
+        for module in ModuleId::ALL {
+            self.apply_shown(app, module);
+            self.fit_open_panel(app, module);
+        }
+        let import = |side: &str| self.entries.get(SHOWN)?.get(IMPORT)?.get(side)?.as_bool();
+        if let Some(on) = import("left") {
+            app.ui.import_sources_shown = on;
+        }
+        if let Some(on) = import("right") {
+            app.ui.import_settings_shown = on;
+        }
+    }
+
+    /// A column or panel shown or hidden since this was last looked at: every module visited is what the catalog holds
+    /// now. A module entered for the first time is no change of its own.
+    fn sync_shown(&mut self, app: &LccApp) {
+        let now = shown_of(app);
+        if now == self.seen_shown {
+            return;
+        }
+        let changed = now.iter().any(|(key, state)| self.seen_shown.get(key).is_some_and(|was| was != state));
+        if changed || self.entries.contains_key(SHOWN) {
+            let mut saved = match self.entries.remove(SHOWN) {
+                // (a module not visited yet keeps what the catalog holds for it)
+                Some(Value::Object(m)) => m,
+                _ => Map::new(),
+            };
+            for (key, (left, right, hidden)) in &now {
+                let mut state = Map::from_iter([("left".to_string(), Value::Bool(*left)), ("right".to_string(), Value::Bool(*right))]);
+                if *key != IMPORT {
+                    state.insert("hidden".into(), hidden.iter().map(|p| Value::String(p.key())).collect());
+                }
+                saved.insert(key.to_string(), Value::Object(state));
+            }
+            self.entries.insert(SHOWN.to_string(), Value::Object(saved));
+        }
+        self.seen_shown = now;
+    }
+
     /// `module`'s groups, as the interface holds them, are what the catalog holds. `flat` is the module's flat order
     /// (the module on show's, or the one its layout was left with).
     fn take_order(&mut self, flat: &[PanelId], before: &[PanelId], module: ModuleId) {
@@ -272,6 +423,14 @@ impl PanelWidths {
     }
 }
 
+/// `module` has just got its first state (entered, or its order set from elsewhere): it shows what the open catalog
+/// holds for it.
+pub(crate) fn first_visit(app: &mut LccApp, module: ModuleId) {
+    let pw = std::mem::take(&mut app.panel_widths);
+    pw.apply_shown(app, module);
+    app.panel_widths = pw;
+}
+
 /// Each frame: a catalog that has just opened gets its widths applied (nothing of the previous one is written into
 /// it); a module switch gives the new module its own pair; otherwise changed widths are saved, about once a second.
 pub fn tick(app: &mut LccApp, ctx: &egui::Context, now: f64) {
@@ -305,6 +464,7 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context, now: f64) {
         pw.sync_order(app, None);
     }
     pw.sync_folds(app);
+    pw.sync_shown(app);
     pw.seen = widths_of(app);
     pw.seen_order = orders_of(app);
     let changed = Some(Value::Object(pw.entries.clone())) != pw.written && !(pw.entries.is_empty() && pw.written.is_none());
@@ -336,6 +496,8 @@ fn opened(app: &mut LccApp, dir: Option<PathBuf>) {
     pw.apply_order(app, app.ui.module);
     pw.apply_folds(app);
     pw.seen_folds = folds_of(app);
+    pw.apply_all_shown(app);
+    pw.seen_shown = shown_of(app);
     pw.seen = widths_of(app);
     pw.seen_order = orders_of(app);
     app.panel_widths = pw;
@@ -361,6 +523,7 @@ pub fn flush(app: &mut LccApp) {
         pw.seen = widths;
     }
     pw.sync_folds(app);
+    pw.sync_shown(app);
     if pw.module == Some(module) {
         pw.sync_order(app, None);
         pw.seen_order = orders_of(app);

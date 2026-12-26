@@ -1119,6 +1119,10 @@ fn swap(app: &mut LccApp, to: ModuleId, full: bool) {
     app.session.module_switched(to.key());
     if let Some(l) = app.ui.layouts.get(&to).cloned() {
         apply(app, &l, full);
+    } else {
+        // its own panels, not those hidden in the module left; the columns stay as they are
+        app.ui.hidden_panels = crate::UiState::default().hidden_panels;
+        crate::panel_widths::first_visit(app, to);
     }
 
     if to == ModuleId::Library && app.ui.right.is_edit_tool() {
@@ -1689,13 +1693,15 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
                 if let Some(bad) = order.iter().find(|q| !group.members.contains(q)) {
                     return Err(format!("{} is not in group {name}", bad.key()));
                 }
-                // (a module not yet visited gets the layout it would have been entered with, the one on show's: a
-                // default one would reset the columns on the first visit)
+                // (a module not yet visited gets the layout it would be entered with: the columns on show, its own
+                // panels, and what the catalog holds for it)
                 if group.module != app.ui.module && !app.ui.layouts.contains_key(&group.module) {
                     let mut seed = capture(app);
                     // (the order it holds is the module on show's: this module's own starts empty)
                     seed.order.clear();
+                    seed.hidden = crate::UiState::default().hidden_panels;
                     app.ui.layouts.insert(group.module, seed);
+                    crate::panel_widths::first_visit(app, group.module);
                 }
                 let flat = if group.module == app.ui.module {
                     &mut app.ui.panel_order

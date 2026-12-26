@@ -2807,8 +2807,9 @@ mod tests {
     fn preset_hover_previews_and_create_preset_groups() {
         let mut h = demo([1400.0, 900.0]);
         let t = Duration::from_secs(10);
-        crate::tests_panels::hide_catalog_and_folders(&mut h.app);
         h.request("ui.set", json!({"view": "detail"}), t);
+        h.step();
+        crate::tests_panels::hide_catalog_and_folders(&mut h.app);
         // (preset groups start folded)
         let groups: Vec<String> = h.app.session.presets.iter().map(|p| format!("preset:{}", p.group)).collect();
         h.app.ui.group_open.extend(groups.into_iter().map(|g| (g, true)));
@@ -2875,7 +2876,6 @@ mod tests {
     fn presets_panel_with_thousands_of_presets_builds_only_visible_rows() {
         let mut h = demo([1400.0, 900.0]);
         let t = Duration::from_secs(10);
-        crate::tests_panels::hide_catalog_and_folders(&mut h.app);
         let many = (0..5000)
             .map(|i| lcc_develop::Preset {
                 id: format!("user.big.{i}"),
@@ -2890,6 +2890,8 @@ mod tests {
         // groups start folded: unfold them all, so thousands of rows could be built
         h.app.ui.group_open.extend((0..10).map(|g| (format!("preset:Big {g:02}"), true)));
         h.request("ui.set", json!({"view": "detail"}), t);
+        h.step();
+        crate::tests_panels::hide_catalog_and_folders(&mut h.app);
         h.request("engine.execute", json!({"command": "panel.presets"}), t);
         h.app.ui.preset_thumbs = true;
         h.settle(SETTLE);
