@@ -36,6 +36,9 @@ mod dialog_filter;
 mod displays;
 mod editors;
 mod hdr_display;
+#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(windows, test))]
+mod hdr_gamut_windows;
 mod hdr_probe;
 mod logging;
 mod logi_plugin;
@@ -44,7 +47,6 @@ mod native_dialog;
 #[cfg(target_os = "macos")]
 mod native_menu;
 mod reveal;
-#[cfg(any(target_os = "linux", windows))]
 mod screen_icc;
 #[cfg(target_os = "macos")]
 mod screen_profile;
@@ -1062,6 +1064,12 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
         }),
         #[cfg(not(windows))]
         screen_monitor: None,
+        #[cfg(windows)]
+        screen_hdr: window_handle(cc).map(|window| {
+            Box::new(move || lcc_winmonitor::monitor_of_window(window).and_then(lcc_winmonitor::hdr) == Some(true)) as lcc_ui_egui::ScreenHdrFn
+        }),
+        #[cfg(not(windows))]
+        screen_hdr: None,
         // Settings ▸ Interface ▸ Click through: macOS asks the window's view on
         // each such click; elsewhere the click is always passed on
         #[cfg(target_os = "macos")]
@@ -1161,7 +1169,18 @@ fn services(cc: &eframe::CreationContext<'_>, log_file: Option<&std::path::Path>
         system_theme: appearance::service(),
         // playing video frames graded on the window GPU (wgpu renderer only)
         video_gpu: cc.wgpu_render_state.as_ref().map(|s| Box::new(video_gpu::WindowVideoGpu::new(s)) as Box<dyn lcc_ui_egui::VideoGpu>),
-        hdr_output: cc.wgpu_render_state.as_ref().and_then(hdr_display::WindowHdr::new).map(|h| Box::new(h) as Box<dyn lcc_ui_egui::HdrOutput>),
+        hdr_output: cc.wgpu_render_state.as_ref().and_then(hdr_display::WindowHdr::new).map(|h| {
+            // Windows: while the window's monitor is in HDR, HDR views go out to that monitor's colour range
+            #[cfg(windows)]
+            let h = match window_handle(cc) {
+                Some(window) => {
+                    let mut range = hdr_gamut_windows::HdrGamut::new(window);
+                    h.with_gamut(Box::new(move || range.space()))
+                }
+                None => h,
+            };
+            Box::new(h) as Box<dyn lcc_ui_egui::HdrOutput>
+        }),
         surface_store: surface_store(),
         pick_surface_file: Some(Box::new(|| {
             file_dialog()

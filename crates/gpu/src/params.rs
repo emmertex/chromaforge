@@ -223,6 +223,9 @@ const FIELDS: &[(&str, usize)] = &[
     ("TONE_PC_FROM", 9),
     ("SHADOW_TINT", 1),
     ("OUT_M", 9),
+    // an HDR view rendered into a display's primaries: its linear floats go out as linear sRGB (negatives kept)
+    ("DEEP_WIDE", 1),
+    ("DEEP_TO_SRGB", 9),
     ("OUT_INV", 9),
     ("OUT_Y", 3),
     ("OUT_TRC", 1),
@@ -657,6 +660,10 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], curves: &[Op
     }
     p.f("SHADOW_TINT", fp.shadow_tint);
     p.fs("OUT_M", fp.to_out.as_flattened());
+    if let Some(m) = &fp.deep_to_srgb {
+        p.b("DEEP_WIDE", true);
+        p.fs("DEEP_TO_SRGB", m.as_flattened());
+    }
     match lcc_pipeline::finish::inv3(&fp.to_out) {
         Some(m) => p.fs("OUT_INV", m.as_flattened()),
         // singular output matrix (never in practice): no split, as the CPU

@@ -2210,9 +2210,12 @@ fn display_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     cards.card_help(ui, "Monitor profile", "display", |ui| {
 let current = app.renderer.display().cloned();
 let screen = current.as_ref().is_some_and(|d| d.path == crate::SCREEN_PROFILE);
+// Windows in HDR with no profile chosen: none is applied because Windows converts the colours itself
+let windows_hdr = current.is_none() && app.ui.settings.display_profile.is_empty() && app.services.screen_hdr.as_mut().is_some_and(|hdr| hdr());
 row(ui, t, crate::i18n::tr("Profile"), |ui| {
 let name = match &current {
 Some(d) => d.profile.description.clone(),
+None if windows_hdr => crate::i18n::tr("Managed by Windows (HDR)").to_string(),
 None => crate::i18n::tr("None (the display is treated as sRGB)").to_string(),
 };
 ui.label(RichText::new(name).color(t.text));
@@ -2268,13 +2271,12 @@ let text = [("red", "R"), ("green", "G"), ("blue", "B")].map(xy).join("   ");
 ui.label(RichText::new(text).size(11.0).color(t.text_dim));
 });
 }
-hint(
-ui,
-t,
-crate::i18n::tr(
-"Photos are shown through your monitor's ICC profile, so colours are right on wide-gamut and calibrated displays, and the Detail view uses the display's whole gamut. The histogram, the preview caches and exports are not affected.",
-),
-);
+let about = if windows_hdr {
+"Windows manages this monitor's colours while it is in HDR, so no monitor profile is applied. Only the HDR view shows colours beyond sRGB. The histogram, the preview caches and exports are not affected."
+} else {
+"Photos are shown through your monitor's ICC profile, so colours are right on wide-gamut and calibrated displays, and the Detail view uses the display's whole gamut. The histogram, the preview caches and exports are not affected."
+};
+hint(ui, t, crate::i18n::tr(about));
 #[cfg(target_os = "linux")]
 hint(ui, t, crate::i18n::tr("Profiles assigned in your desktop's colour settings are usually in ~/.local/share/icc."));
 });

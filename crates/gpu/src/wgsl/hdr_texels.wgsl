@@ -1,6 +1,6 @@
 // An HDR view's texture on the device (`lcc_engine::hdr_texture::encode_pixel`): the deep render's
-// linear floats (SDR white = 1) as `Rgba16Float` texels for the window's headroom. Negatives and
-// non-numbers to 0, brighter than the headroom scaled down to it keeping their hue, sRGB-encoded
+// linear floats (SDR white = 1) as `Rgba16Float` texels for the window's headroom. Non-numbers
+// to 0, negatives kept (colours outside sRGB), brighter than the headroom scaled down to it keeping their hue, sRGB-encoded
 // and continued above 1, alpha 1; two words per pixel (red and green, blue and alpha), as the
 // texture's bytes lie. P: n (pixels), offset (word of the first float in src), headroom (bits).
 // Bindings: src (the render's output words), dst.
@@ -17,7 +17,7 @@ fn finite_or_0(v: f32) -> f32 {
     if (v != v || abs(v) > 3.4028234e38) {
         return 0.0;
     }
-    return max(v, 0.0);
+    return v;
 }
 
 @compute @workgroup_size(256)

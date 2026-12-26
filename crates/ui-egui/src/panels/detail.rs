@@ -3855,9 +3855,28 @@ pub(crate) fn hdr_view_job(mut job: lcc_engine::media::RenderJob, headroom: Opti
     job
 }
 
-/// Whether HDR edits show in HDR now: an HDR display and View ▸ HDR Preview on.
+/// Whether HDR edits show from the float texture now: an HDR display, and View ▸ HDR Preview on or a monitor in HDR
+/// mode with a colour range of its own ([`crate::HdrOutput::gamut`]), where the SDR rendition goes past sRGB too.
 pub(crate) fn hdr_shown(app: &LccApp) -> bool {
-    app.hdr_headroom.is_some() && app.ui.hdr_preview
+    app.hdr_headroom.is_some() && (app.ui.hdr_preview || app.hdr_gamut.is_some())
+}
+
+/// `job` ([`hdr_view_job`]) fitted to the monitor's colour range instead of sRGB; with HDR Preview off (`sdr`), of
+/// the photo's SDR rendition.
+pub(crate) fn wide_view_job(
+    mut job: lcc_engine::media::RenderJob,
+    gamut: Option<lcc_pipeline::DisplaySpace>,
+    sdr: bool,
+) -> lcc_engine::media::RenderJob {
+    if let Some(g) = gamut {
+        job.request.display = Some(g);
+        job.key ^= g.id.wrapping_mul(0xd6e8_feb8_6659_fd93);
+        if sdr {
+            job.settings = std::sync::Arc::new(job.settings.sdr_rendition().into_owned());
+            job.key ^= 0x5344_525f_5649_4557;
+        }
+    }
+    job
 }
 
 /// Whether photo `id`'s develop settings are being edited now (a slider drag): the views that
@@ -3889,7 +3908,7 @@ pub(crate) fn request_hdr(app: &mut LccApp, view: u8, job: lcc_engine::media::Re
         app.renderer.set_surface_extended_linear(o.extended());
     }
     let job = if edited && editing(app, job.photo) && adjust_drafts(app) { job.draft() } else { job };
-    let mut job = hdr_view_job(job, headroom);
+    let mut job = wide_view_job(hdr_view_job(job, headroom), app.hdr_gamut, !app.ui.hdr_preview);
     // (on the GPU its texture's texels are made there, for the headroom the output uploads with)
     job.hdr_texels = app.services.hdr_output.as_ref().and_then(|o| o.texel_headroom());
     app.renderer.prepare_hdr_view(view, &job);

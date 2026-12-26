@@ -169,6 +169,13 @@ impl DisplaySpace {
         Some(DisplaySpace { from_working: from.to_f32(), to_working: to_working.to_f32(), luma: luma.map(|v| v as f32), id })
     }
 
+    /// Linear sRGB ← linear display RGB: an HDR view rendered into this display's primaries is handed to the window
+    /// as these values, negative where a colour lies outside sRGB (scRGB).
+    pub fn to_linear_srgb(&self) -> [[f32; 3]; 3] {
+        let from_working = REC2020.to_space(&SRGB).to_f32();
+        std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| from_working[r][k] * self.to_working[k][c]).sum()))
+    }
+
     /// A display that is exactly `space`'s primaries (tests, and the sRGB identity).
     pub fn of(space: OutputSpace, id: u64) -> Option<DisplaySpace> {
         DisplaySpace::new(space.rgb_space().to_space(&REC2020), id)

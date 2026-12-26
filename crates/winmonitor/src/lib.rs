@@ -46,7 +46,7 @@ pub fn registry_entry(monitor: u64) -> Option<String> {
 pub fn advanced_color(monitor: u64) -> Option<bool> {
     #[cfg(windows)]
     {
-        win::advanced_color(monitor)
+        win::color_mode(monitor).and_then(converts_in_mode)
     }
     #[cfg(not(windows))]
     {
@@ -54,6 +54,37 @@ pub fn advanced_color(monitor: u64) -> Option<bool> {
         None
     }
 }
+
+/// Whether `monitor` is in HDR. `None` when Windows can't say, or this isn't Windows. Before Windows 11 24H2 this
+/// is "advanced colour enabled", which automatic colour management sets too.
+pub fn hdr(monitor: u64) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        win::color_mode(monitor).filter(|&mode| converts_in_mode(mode).is_some()).map(|mode| mode == HDR_MODE)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = monitor;
+        None
+    }
+}
+
+/// The device interface path of the monitor shown on `monitor` (`\\?\DISPLAY#…`), which names its registry entry
+/// (where its EDID is). `None` when Windows can't say, or this isn't Windows.
+pub fn device_path(monitor: u64) -> Option<String> {
+    #[cfg(windows)]
+    {
+        win::device_path(monitor)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = monitor;
+        None
+    }
+}
+
+#[cfg(any(windows, test))]
+const HDR_MODE: u32 = 2;
 
 /// The `activeColorMode` of the 24H2 query: 0 SDR, 1 automatic colour management (wide colour), 2 HDR.
 #[cfg(any(windows, test))]
@@ -113,6 +144,8 @@ mod tests {
     #[test]
     fn nothing_is_answered_elsewhere() {
         assert_eq!(advanced_color(1), None);
+        assert_eq!(hdr(1), None);
+        assert_eq!(device_path(1), None);
         assert_eq!(monitor_of_window(1), None);
         assert_eq!(registry_entry(1), None);
     }
@@ -122,5 +155,7 @@ mod tests {
     fn a_monitor_that_does_not_exist_has_no_entry() {
         assert_eq!(registry_entry(0), None);
         assert_eq!(advanced_color(0), None);
+        assert_eq!(hdr(0), None);
+        assert_eq!(device_path(0), None);
     }
 }

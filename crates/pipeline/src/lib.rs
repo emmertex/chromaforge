@@ -329,7 +329,8 @@ pub struct RenderRequest {
     /// the result is that window's pixels, as in the whole render. See [`PixelWindow`].
     pub window: Option<PixelWindow>,
     /// Previews for a monitor with a display profile: render 8-bit into its primaries instead of
-    /// `space` (see [`DisplaySpace`]; ignored by deep renders).
+    /// `space` (see [`DisplaySpace`]). Of the deep renders only [`OutputDepth::F32Hdr`] does the same: its samples are
+    /// then linear sRGB, negative where a colour lies outside sRGB.
     pub display: Option<DisplaySpace>,
     /// Filter of the downscale to the output size.
     pub downscale: Downscale,
@@ -1618,7 +1619,7 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     }
     let post = finish::Post { stack: &display_filters, frame: plan.filter_frame.clone(), warnings: std::cell::RefCell::new(&mut warnings) };
     if req.depth != OutputDepth::U8 {
-        let deep = finish::finish_deep(&prep, s, frame, info, req.space, req.depth, req.proof, &post);
+        let deep = finish::finish_deep(&prep, s, frame, info, req.space, req.depth, req.display.as_ref(), req.proof, &post);
         // (a window the joint colour NR grew is cut back to the request)
         let deep = match plan.keep {
             Some(k) => deep.crop(k.x, k.y, k.w, k.h),
