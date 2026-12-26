@@ -109,11 +109,7 @@ fn crs_props(bytes: &[u8]) -> (Option<String>, lcc_engine::crs::Props) {
 fn sidecar_props(raw: &Path) -> Option<lcc_engine::crs::Props> {
     let candidates = [raw.with_extension("xmp"), raw.with_extension("XMP"), PathBuf::from(format!("{}.xmp", raw.display()))];
     candidates.iter().find_map(|p| {
-        let len = std::fs::metadata(p).ok()?.len();
-        if len > 64 << 20 {
-            return None;
-        }
-        let text = std::fs::read_to_string(p).ok()?;
+        let text = lcc_readcap::read_text(p, 64 << 20, lcc_readcap::Follow::Links).ok()?;
         lcc_meta::parse_xmp(&text).ok().map(|d| d.properties)
     })
 }

@@ -56,9 +56,14 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<PathBuf>, skipped: &mut Vec<(Str
     walk_ext(dir, depth, RAW_EXT, out, skipped);
 }
 
-/// Files with one of `exts` under `dir` and its subfolders (depth- and count-capped, links not followed).
-fn walk_ext(dir: &Path, depth: usize, exts: &[&str], out: &mut Vec<PathBuf>, skipped: &mut Vec<(String, String)>) {
-    if depth > MAX_DEPTH || out.len() >= MAX_FILES {
+/// Files with one of `exts` under `dir` and its subfolders (depth- and count-capped, links not followed); what is
+/// left out goes in `skipped`.
+pub(crate) fn walk_ext(dir: &Path, depth: usize, exts: &[&str], out: &mut Vec<PathBuf>, skipped: &mut Vec<(String, String)>) {
+    if depth > MAX_DEPTH {
+        skipped.push((file_name(dir), "nested too deeply: not searched".into()));
+        return;
+    }
+    if out.len() >= MAX_FILES {
         return;
     }
     let rd = match std::fs::read_dir(dir) {
@@ -68,14 +73,34 @@ fn walk_ext(dir: &Path, depth: usize, exts: &[&str], out: &mut Vec<PathBuf>, ski
             return;
         }
     };
-    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    let mut entries = Vec::new();
+    for e in rd {
+        match e {
+            Ok(e) => entries.push(e.path()),
+            Err(e) => skipped.push((file_name(dir), format!("cannot list an entry: {e}"))),
+        }
+    }
     entries.sort();
     for p in entries {
-        // never follow links out of the tree
-        let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
+        let md = match std::fs::symlink_metadata(&p) {
+            Ok(md) => md,
+            Err(e) => {
+                skipped.push((file_name(&p), format!("cannot read: {e}")));
+                continue;
+            }
+        };
         if md.is_dir() {
             walk_ext(&p, depth + 1, exts, out, skipped);
-        } else if md.is_file() && ext_in(&p, exts) && out.len() < MAX_FILES {
+        } else if md.is_symlink() {
+            // never follow links out of the tree (or round in a loop)
+            if ext_in(&p, exts) || p.is_dir() {
+                skipped.push((file_name(&p), "a link is not followed: name it itself".into()));
+            }
+        } else if md.is_file() && ext_in(&p, exts) {
+            if out.len() >= MAX_FILES {
+                skipped.push((file_name(dir), format!("more than {MAX_FILES} files: the rest left out")));
+                return;
+            }
             out.push(p);
         }
     }
@@ -634,5 +659,36 @@ mod tests {
         let mut sk = Vec::new();
         walk(Path::new("/definitely/not/here"), 0, &mut out, &mut sk);
         assert!(out.is_empty() && sk.len() == 1);
+    }
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::*;
+
+    #[test]
+    fn what_the_walk_leaves_out_is_named() {
+        let dir = lcc_testkit::TempDir::new("colourfit-walk");
+        let mut deep = dir.path().to_path_buf();
+        for i in 0..=MAX_DEPTH {
+            deep.push(format!("d{i}"));
+            std::fs::create_dir_all(&deep).unwrap();
+            if i + 1 >= MAX_DEPTH {
+                std::fs::write(deep.join(format!("at{}.arw", i + 1)), b"x").unwrap();
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(deep.join(format!("at{}.arw", MAX_DEPTH + 1)), dir.path().join("link.arw")).unwrap();
+            std::os::unix::fs::symlink(dir.path().join("d0"), dir.path().join("again")).unwrap();
+        }
+        let (mut found, mut skipped) = (Vec::new(), Vec::new());
+        walk_ext(dir.path(), 0, &["arw"], &mut found, &mut skipped);
+        assert_eq!(found.iter().map(|p| file_name(p)).collect::<Vec<_>>(), vec![format!("at{MAX_DEPTH}.arw")]);
+        assert!(skipped.iter().any(|(n, why)| *n == format!("d{MAX_DEPTH}") && why.contains("deep")), "{skipped:?}");
+        #[cfg(unix)]
+        for link in ["link.arw", "again"] {
+            assert!(skipped.iter().any(|(n, why)| n == link && why.contains("link")), "{link}: {skipped:?}");
+        }
     }
 }

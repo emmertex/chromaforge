@@ -316,7 +316,8 @@ fn fit_cmd(args: &[String]) -> Result<(), String> {
     eprintln!("calibrate-lightroom: {} raw file(s), {} export folder(s); pairing and sampling…", raws.len(), exports.len());
     let base = match &base {
         Some(path) => {
-            let text = std::fs::read_to_string(path).map_err(|e| format!("--base {}: {e}", path.display()))?;
+            let text = lcc_readcap::read_text(path, calibration::MAX_FILE as u64, lcc_readcap::Follow::Links)
+                .map_err(|e| format!("--base {}: {e}", path.display()))?;
             let cal = calibration::Calibration::parse(&text).map_err(|e| format!("--base {}: {e}", path.display()))?;
             Some(cal)
         }
@@ -495,11 +496,8 @@ fn add(args: &[String]) -> Result<(), String> {
         i += 1;
     }
     let file = file.ok_or("add needs the contributed calibration FILE")?;
-    let meta = std::fs::metadata(&file).map_err(|e| format!("{file}: {e}"))?;
-    if meta.len() > calibration::MAX_FILE as u64 {
-        return Err(format!("{file}: {} bytes is too large for a calibration", meta.len()));
-    }
-    let text = std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
+    let text = lcc_readcap::read_text(Path::new(&file), calibration::MAX_FILE as u64, lcc_readcap::Follow::Links)
+        .map_err(|e| format!("{file}: {e}"))?;
     let mut cal = Calibration::parse(&text).map_err(|e| format!("{file}: {e}"))?;
     if contributor.is_some() || lens.is_some() {
         if let Some(c) = contributor {

@@ -295,20 +295,13 @@ fn read_patch(img: &lcc_raster::Rgb32f, h: &[[f64; 3]; 3], u: f64, v: f64, half:
     rgb.iter().all(|v| v.is_finite()).then_some((rgb, mx, [x0, y0, x1, y1]))
 }
 
-/// Largest raw file read.
-const MAX_FILE: u64 = 2 << 30;
-
 /// Decode and develop a shot (camera RGB, oriented), and read the patches for the best of the eight orientations.
 pub fn sample(shot: &Shot, edition: Edition) -> Result<Sampled> {
     let name = crate::dataset::file_name(&shot.path);
     if !shot.corners.iter().flatten().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
         return Err(Error(format!("{name}: corners must be fractions of the photo's width and height (0 to 1)")));
     }
-    let len = std::fs::metadata(&shot.path).map_err(|e| Error(format!("{name}: {e}")))?.len();
-    if len > MAX_FILE {
-        return Err(Error(format!("{name}: file too large")));
-    }
-    let bytes = std::fs::read(&shot.path).map_err(|e| Error(format!("{name}: {e}")))?;
+    let bytes = crate::dataset::read_file(&shot.path).map_err(|e| Error(format!("{name}: {e}")))?;
     let mut raw = lcc_raw::decode(&bytes).map_err(|e| Error(format!("{name}: not a raw this app reads: {e}")))?;
     // the corners are of the photo as the app shows it: a lens warp the app doesn't apply by default would move the
     // patches (the vignette correction moves nothing and evens the chart's exposure, so it stays)

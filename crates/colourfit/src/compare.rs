@@ -97,9 +97,7 @@ pub struct CompareReport {
 /// `(width, height)`, which it must have the shape of).
 fn decode_xyz(name: &str, bytes: &[u8], long: usize, like: Option<(usize, usize)>) -> Result<Grid<[f32; 3]>> {
     let edge = u32::try_from(long.saturating_mul(4)).unwrap_or(u32::MAX);
-    let d = lcc_codecs::decode(bytes, lcc_codecs::DecodeOptions::fit(edge, edge)).map_err(|e| Error(format!("{name}: cannot decode: {e}")))?;
-    let m = d.space.to_xyz_d50;
-    let img = d.image.into_oriented(lcc_raw::Orientation::from_exif(d.orientation));
+    let (img, m) = crate::dataset::decode_image(bytes, edge).map_err(|e| Error(format!("{name}: cannot decode: {e}")))?;
     if img.width < 16 || img.height < 16 {
         return Err(Error(format!("{name}: image too small to compare ({}×{})", img.width, img.height)));
     }

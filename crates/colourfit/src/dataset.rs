@@ -3,7 +3,7 @@
 //! Sources: own design (pairing by camera model and capture time; registration in [`register`]; sampling in
 //! [`sample`]).
 pub(crate) mod grid;
-mod pair;
+pub(crate) mod pair;
 pub(crate) mod register;
 mod sample;
 
@@ -119,11 +119,15 @@ const MIN_SCORE: f32 = 0.35;
 const MAX_ASPECT: f64 = 0.03;
 
 pub(crate) fn read_file(p: &Path) -> std::result::Result<Vec<u8>, String> {
-    let len = std::fs::metadata(p).map_err(|e| format!("cannot read: {e}"))?.len();
-    if len > MAX_FILE {
-        return Err("file too large".into());
-    }
-    std::fs::read(p).map_err(|e| format!("cannot read: {e}"))
+    lcc_readcap::read(p, MAX_FILE).map_err(|e| format!("cannot read: {e}"))
+}
+
+/// An image file (an export or a render) decoded, box-reduced to no less than `edge`, and oriented, with the matrix
+/// from its linear colour to XYZ D50.
+pub(crate) fn decode_image(bytes: &[u8], edge: u32) -> std::result::Result<(lcc_raster::Rgb32f, lcc_color::Mat3), lcc_codecs::Error> {
+    let d = lcc_codecs::decode(bytes, lcc_codecs::DecodeOptions::fit(edge, edge))?;
+    let m = d.space.to_xyz_d50;
+    Ok((d.image.into_oriented(lcc_raw::Orientation::from_exif(d.orientation)), m))
 }
 
 pub(crate) fn file_name(p: &Path) -> String {
@@ -204,10 +208,8 @@ fn white_of(c: &lcc_raw::ColorData, wb: Option<[f32; 3]>) -> White {
 fn decode_theirs(path: &Path, w: usize, h: usize) -> std::result::Result<(Grid<[f32; 3]>, Grid<f32>), String> {
     let bytes = read_file(path)?;
     let box_edge = u32::try_from(w.saturating_mul(4)).unwrap_or(u32::MAX);
-    let d = lcc_codecs::decode(&bytes, lcc_codecs::DecodeOptions::fit(box_edge, box_edge)).map_err(|e| format!("export decode failed: {e}"))?;
+    let (img, m) = decode_image(&bytes, box_edge).map_err(|e| format!("export decode failed: {e}"))?;
     drop(bytes);
-    let m = d.space.to_xyz_d50;
-    let img = d.image.into_oriented(lcc_raw::Orientation::from_exif(d.orientation));
     if img.width < 16 || img.height < 16 {
         return Err("export too small".into());
     }
@@ -449,6 +451,19 @@ mod tests {
         assert!((w.neutral[0] - 0.5).abs() < 1e-9);
         let w = white_of(&c, Some([0.0, f32::NAN, 1.0]));
         assert!(w.neutral.iter().all(|v| v.is_finite()));
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    /// A device or a pipe is not a photo: reading one could block or never end.
+    #[cfg(unix)]
+    #[test]
+    fn only_plain_files_are_read() {
+        assert!(read_file(Path::new("/dev/null")).is_err());
+        assert!(read_file(Path::new("/")).is_err());
     }
 }
 
