@@ -1,8 +1,9 @@
-//! Which monitor a window is on, and where Windows keeps that monitor's colour profiles:
-//! [`monitor_of_window`] (cheap: asked every frame) and [`registry_entry`] (the `NNNN` of the monitor's
+//! Which monitor a window is on, how Windows treats its colours, and where it keeps its colour profiles:
+//! [`monitor_of_window`] (cheap: asked every frame), [`advanced_color`] and [`registry_entry`] (the `NNNN` of the monitor's
 //! subkey under the display class, where the profile associations of this very monitor are). Entries left
 //! over from monitors no longer connected are never looked for.
-//! Sources: Win32 docs (MonitorFromWindow, GetMonitorInfoW, EnumDisplayDevicesW).
+//! Sources: Win32 docs (MonitorFromWindow, GetMonitorInfoW, EnumDisplayDevicesW, QueryDisplayConfig,
+//! DisplayConfigGetDeviceInfo).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(windows)]
@@ -37,6 +38,40 @@ pub fn registry_entry(monitor: u64) -> Option<String> {
     }
 }
 
+/// Whether Windows converts the colours of what is shown on `monitor`, taking it as sRGB (or scRGB): the
+/// monitor is in HDR or has automatic colour management on. `None` when Windows can't say, or this isn't
+/// Windows. Takes a fraction of a millisecond or more: not for every frame.
+///
+/// Windows 11 24H2 and later name the mode in use. Before that only "advanced colour enabled" is read.
+pub fn advanced_color(monitor: u64) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        win::advanced_color(monitor)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = monitor;
+        None
+    }
+}
+
+/// The `activeColorMode` of the 24H2 query: 0 SDR, 1 automatic colour management (wide colour), 2 HDR.
+#[cfg(any(windows, test))]
+fn converts_in_mode(mode: u32) -> Option<bool> {
+    match mode {
+        0 => Some(false),
+        1 | 2 => Some(true),
+        _ => None,
+    }
+}
+
+/// The flags of the older query: only bit 1, "advanced colour enabled", counts. "Wide colour enforced" (bit 2)
+/// can be set for a monitor in SDR.
+#[cfg(any(windows, test))]
+fn converts_by_flags(flags: u32) -> bool {
+    flags & 0b10 != 0
+}
+
 /// The entry a display's device key names: its last part, four digits.
 #[cfg(any(windows, test))]
 fn entry_of_key(key: &str) -> Option<String> {
@@ -58,9 +93,26 @@ mod tests {
         assert_eq!(entry_of_key(""), None);
     }
 
+    #[test]
+    fn the_modes_of_the_24h2_query() {
+        assert_eq!(converts_in_mode(0), Some(false), "SDR");
+        assert_eq!(converts_in_mode(1), Some(true), "automatic colour management");
+        assert_eq!(converts_in_mode(2), Some(true), "HDR");
+        assert_eq!(converts_in_mode(3), None);
+    }
+
+    #[test]
+    fn only_enabled_counts_in_the_older_query() {
+        assert!(!converts_by_flags(0));
+        assert!(!converts_by_flags(0b0001), "supported");
+        assert!(!converts_by_flags(0b0101), "supported, wide colour enforced");
+        assert!(converts_by_flags(0b0011), "supported, enabled");
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn nothing_is_answered_elsewhere() {
+        assert_eq!(advanced_color(1), None);
         assert_eq!(monitor_of_window(1), None);
         assert_eq!(registry_entry(1), None);
     }
@@ -69,5 +121,6 @@ mod tests {
     #[test]
     fn a_monitor_that_does_not_exist_has_no_entry() {
         assert_eq!(registry_entry(0), None);
+        assert_eq!(advanced_color(0), None);
     }
 }
