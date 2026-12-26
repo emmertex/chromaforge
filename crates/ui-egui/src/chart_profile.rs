@@ -258,8 +258,14 @@ fn adjust_in(state: &mut ChartProfileState, opts: &mut ChartProfileDialog, comma
     let prep = state.shots.get(slot).and_then(|s| s.as_ref()).and_then(|s| s.prepared.clone()).ok_or("the chart photo isn't read yet")?;
     match command {
         "cameraProfile.turn" => {
+            // the next turn the grid's shape allows: A01 moves to another corner the chart can have it in
+            let chart = opts.chart(slot);
+            let corners = opts.corners_at(slot).and_then(|c| cp::corners_from_normalized(&prep.frame, c));
             let t = opts.turns.get_mut(slot).ok_or("no such chart slot")?;
             *t = (*t + 1) % 4;
+            if corners.is_some_and(|c| c.contradicts_turns(chart, *t)) {
+                *t = (*t + 1) % 4;
+            }
         }
         "cameraProfile.find" => {
             let found =

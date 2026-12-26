@@ -167,6 +167,9 @@ pub fn build(frame: &RawFrame, located: &Located, opts: &BuildOptions) -> Result
     }
     let white = illuminants::white_point_by_name("1931_2", &illuminant).map_err(|e| CamprofError::Options(e.to_string()))?;
     let turns = located.turns % 4;
+    if located.corners.contradicts_turns(chart, turns) {
+        return Err(CamprofError::NoChart("the grid lies the other way round from the chart: turn it a quarter turn".into()));
+    }
     let mut measurement = reference::measure_rotated(frame, chart, &located.corners, SAMPLE_FRACTION, turns);
     if measurement.sample_counts.contains(&0) {
         return Err(CamprofError::NoChart("part of the chart grid lies outside the picture".into()));

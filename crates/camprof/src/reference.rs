@@ -13,6 +13,10 @@ use crate::profile::CLIP_LEVEL;
 use crate::target::{Patch, PatchSet};
 use lcc_geom::{Homography, Point};
 
+/// How much longer than it should be the short way of a grid may look (perspective) before the quarter turn is taken
+/// to be wrong: the charts are 1.5 to 1.
+pub const SHAPE_SLACK: f64 = 1.2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {
     pub columns: usize,
@@ -220,7 +224,17 @@ impl ChartCorners {
         [self.top_left, self.top_right, self.bottom_right, self.bottom_left]
     }
 
-    /// True if all edges >= 8 px and quadrilateral is strictly convex (non-self-intersecting).
+    /// True if the grid's shape says `turns` is a quarter turn out: it is clearly (by more than [`SHAPE_SLACK`])
+    /// wider than tall where the chart so turned is taller than wide, or the other way round.
+    pub fn contradicts_turns(&self, chart: &Chart, turns: u8) -> bool {
+        let width = (distance(self.top_left, self.top_right) + distance(self.bottom_left, self.bottom_right)) / 2.0;
+        let height = (distance(self.top_left, self.bottom_left) + distance(self.top_right, self.bottom_right)) / 2.0;
+        let layout = chart.layout.turned(turns);
+        if layout.rows > layout.columns { width > height * SHAPE_SLACK } else { height > width * SHAPE_SLACK }
+    }
+
+    /// True if all edges >= 8 px, the quadrilateral is strictly convex (non-self-intersecting) and its corners go
+    /// round clockwise on screen (the other way round is a mirrored grid, which no chart is).
     pub fn is_usable(&self) -> bool {
         let p = self.points();
         for i in 0..4 {
@@ -232,8 +246,7 @@ impl ChartCorners {
             }
         }
         let cross = |o: [f64; 2], a: [f64; 2], b: [f64; 2]| (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
-        let turns: Vec<f64> = (0..4).map(|i| cross(p[i], p[(i + 1) % 4], p[(i + 2) % 4])).collect();
-        turns.iter().all(|t| *t > 0.0) || turns.iter().all(|t| *t < 0.0)
+        (0..4).all(|i| cross(p[i], p[(i + 1) % 4], p[(i + 2) % 4]) > 0.0)
     }
 
     /// Where the grid's point `(u, v)` (each `0..=1`, from the top left) lies in the frame. A chart is flat, so
@@ -357,8 +370,6 @@ pub fn measure(frame: &RawFrame, chart: &Chart, corners: &ChartCorners, sample_f
 pub fn measure_rotated(frame: &RawFrame, chart: &Chart, corners: &ChartCorners, sample_fraction: f64, quarter_turns: u8) -> ChartMeasurement {
     let turns = quarter_turns % 4;
     let layout = chart.layout.turned(turns);
-    let half_width = frame.width;
-    let half_height = frame.height;
     let count = layout.patches();
 
     let mut camera_rgb = Vec::with_capacity(count);
@@ -378,12 +389,10 @@ pub fn measure_rotated(frame: &RawFrame, chart: &Chart, corners: &ChartCorners, 
         let (chart_row, chart_column) = chart_cell(turns, frame_row, frame_column, chart_rows, chart_columns);
         let chart_index = (chart_row * chart_columns + chart_column).min(count - 1);
         let centre = corners.patch_centre(layout, index);
-        let x0 = (centre[0] - extent[0]).floor().max(0.0) as usize;
-        let x1 = ((centre[0] + extent[0]).ceil() as usize).min(half_width);
-        let y0 = (centre[1] - extent[1]).floor().max(0.0) as usize;
-        let y1 = ((centre[1] + extent[1]).ceil() as usize).min(half_height);
-
-        let (values, _, _) = frame.block_means(1, [x0, y0, x1.max(x0 + 1), y1.max(y0 + 1)]);
+        let values = match frame.window(centre, extent) {
+            Some(window) => frame.block_means(1, window).0,
+            None => Vec::new(),
+        };
         let mut sums = [0.0f64; 3];
         let mut sums_sq = [0.0f64; 3];
         let n = values.len();
@@ -578,6 +587,25 @@ mod tests {
         let back = turned.transposed();
         assert_eq!(back.patches, COLORCHECKER_CLASSIC.patches);
         assert_eq!(back.layout, COLORCHECKER_CLASSIC.layout);
+    }
+
+    #[test]
+    fn a_grid_contradicts_a_quarter_turn_only_when_clearly_the_wrong_way_round() {
+        let chart = &COLORCHECKER_CLASSIC;
+        for (width, height, wrong_upright, wrong_turned) in [
+            (300.0, 200.0, false, true),
+            (200.0, 300.0, true, false),
+            (100.0, 119.0, false, false),
+            (100.0, 121.0, true, false),
+            (119.0, 100.0, false, false),
+            (121.0, 100.0, false, true),
+        ] {
+            let corners = ChartCorners::from_rect(0.0, 0.0, width, height);
+            assert_eq!(corners.contradicts_turns(chart, 0), wrong_upright, "{width} x {height}");
+            assert_eq!(corners.contradicts_turns(chart, 2), wrong_upright, "{width} x {height}");
+            assert_eq!(corners.contradicts_turns(chart, 1), wrong_turned, "{width} x {height}");
+            assert_eq!(corners.contradicts_turns(chart, 3), wrong_turned, "{width} x {height}");
+        }
     }
 
     #[test]

@@ -51,11 +51,8 @@ pub fn falloff(frame: &RawFrame, corners: &ChartCorners, layout: Layout) -> Opti
         if !(x.is_finite() && y.is_finite()) {
             continue;
         }
-        let x0 = (x - half[0]).floor().max(0.0) as usize;
-        let y0 = (y - half[1]).floor().max(0.0) as usize;
-        let x1 = (x + half[0]).ceil().max(0.0) as usize;
-        let y1 = (y + half[1]).ceil().max(0.0) as usize;
-        let (values, _, _) = frame.block_means(1, [x0, y0, x1.max(x0 + 1), y1.max(y0 + 1)]);
+        let Some(window) = frame.window([x, y], half) else { continue };
+        let (values, _, _) = frame.block_means(1, window);
         if values.is_empty() {
             continue;
         }

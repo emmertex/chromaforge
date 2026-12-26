@@ -217,6 +217,31 @@ fn uneven_light_is_evened_out_on_a_chart_lying_any_way_round() {
 }
 
 #[test]
+fn a_grid_that_cannot_be_the_chart_is_refused_not_profiled() {
+    let (frame, truth) = frame(0);
+    let chart = lcc_camprof::chart();
+    let opts = BuildOptions { camera_model: "X".into(), ..Default::default() };
+    let error = |corners: ChartCorners, turns: u8| {
+        let located = lcc_camprof::Located { corners, turns, score: None, chart };
+        build(&frame, &located, &opts).map(|b| b.mean_delta_e).unwrap_err().to_string()
+    };
+    // a quarter turn would lay 4 columns over a grid that is 6 wide
+    for turns in [1, 3] {
+        assert!(error(truth, turns).contains("quarter turn"), "{}", error(truth, turns));
+    }
+    // mirrored: the corners go round the other way
+    let [tl, tr, br, bl] = truth.points();
+    let mirrored = ChartCorners { top_left: tr, top_right: tl, bottom_right: bl, bottom_left: br };
+    assert!(error(mirrored, 0).contains("usable grid"), "{}", error(mirrored, 0));
+    // partly off the picture, on every side (left and above as much as right and below)
+    for (dx, dy) in [(-300.0, 0.0), (0.0, -220.0), (360.0, 0.0), (0.0, 240.0)] {
+        let [top_left, top_right, bottom_right, bottom_left] = truth.points().map(|p| [p[0] + dx, p[1] + dy]);
+        let moved = ChartCorners { top_left, top_right, bottom_right, bottom_left };
+        assert!(error(moved, 0).contains("outside the picture"), "{dx} {dy}: {}", error(moved, 0));
+    }
+}
+
+#[test]
 fn a_spydercheckr_24_is_found_as_itself_and_profiled() {
     let chart = &lcc_camprof::reference::SPYDERCHECKR_24;
     let (w, h) = (900usize, 600usize);
