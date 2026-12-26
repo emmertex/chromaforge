@@ -2551,6 +2551,7 @@
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi) and that a firewall lets the app through (UDP port 5353 for finding devices). Devices with an address are tried every minute.": "Ancora nulla trovato. Verifica che entrambi i dispositivi siano sulla stessa rete (non una Wi-Fi ospiti) e che un firewall lasci passare l’app (porta UDP 5353 per trovare i dispositivi). I dispositivi con un indirizzo vengono provati ogni minuto.",
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi), that a firewall lets the app through (UDP port 5353 for finding devices), and that no VPN is on.": "Ancora nulla trovato. Verifica che entrambi i dispositivi siano sulla stessa rete (non una Wi-Fi ospiti), che un firewall lasci passare l’app (porta UDP 5353 per trovare i dispositivi) e che nessuna VPN sia attiva.",
   "Nothing in the library matches": "Nulla nella libreria corrisponde",
+  "Nothing in this Loupedeck profile can be brought over. Your bindings are unchanged.": "Non è possibile importare nulla da questo profilo Loupedeck. Le assegnazioni restano invariate.",
   "Nothing leaves this computer, nothing to pay, no account. Follows a written prompt.": "Nulla lascia questo computer, nulla da pagare, nessun account. Segue un'istruzione scritta.",
   "Nothing logged yet.": "Ancora niente nel log.",
   "Nothing new is allowed: it asks when it needs one.": "Non viene concesso nulla di nuovo: lo chiederà quando servirà.",

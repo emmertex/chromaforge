@@ -2513,6 +2513,7 @@
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi) and that a firewall lets the app through (UDP port 5353 for finding devices). Devices with an address are tried every minute.": "Поки нічого не знайдено. Перевірте, що обидва пристрої в одній мережі (не гостьовий Wi-Fi) і що брандмауер пропускає застосунок (UDP-порт 5353 для пошуку пристроїв). Пристрої з адресою перевіряються щохвилини.",
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi), that a firewall lets the app through (UDP port 5353 for finding devices), and that no VPN is on.": "Поки нічого не знайдено. Перевірте, що обидва пристрої в одній мережі (не гостьовий Wi-Fi), що брандмауер пропускає застосунок (UDP-порт 5353 для пошуку пристроїв) і що VPN вимкнено.",
   "Nothing in the library matches": "У бібліотеці нічого не підходить",
+  "Nothing in this Loupedeck profile can be brought over. Your bindings are unchanged.": "З цього профілю Loupedeck нічого перенести. Ваші призначення не змінено.",
   "Nothing is fetched until you accept. The model is kept on this computer only; {app} never uploads or shares it.": "Нічого не завантажується до вашої згоди. Модель зберігається лише на цьому комп’ютері; {app} ніколи не вивантажує й не поширює її.",
   "Nothing leaves this computer, nothing to pay, no account. Follows a written prompt.": "Ніщо не залишає цей комп’ютер, нічого платити, без облікового запису. Виконує письмову вказівку.",
   "Nothing logged yet.": "У журналі поки порожньо.",

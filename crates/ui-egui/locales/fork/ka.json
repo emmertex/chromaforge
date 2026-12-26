@@ -2771,6 +2771,7 @@
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi) and that a firewall lets the app through (UDP port 5353 for finding devices). Devices with an address are tried every minute.": "ჯერ ვერაფერი მოიძებნა. შეამოწმეთ, რომ ორივე მოწყობილობა ერთ ქსელშია (არა სტუმრის Wi-Fi) და ბრანდმაუერი აპს ატარებს (UDP პორტი 5353 მოწყობილობების საპოვნელად). მისამართის მქონე მოწყობილობები ყოველ წუთს მოწმდება.",
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi), that a firewall lets the app through (UDP port 5353 for finding devices), and that no VPN is on.": "ჯერ ვერაფერი მოიძებნა. შეამოწმეთ, რომ ორივე მოწყობილობა ერთ ქსელშია (არა სტუმრის Wi-Fi), ბრანდმაუერი აპს ატარებს (UDP პორტი 5353 მოწყობილობების საპოვნელად) და VPN გამორთულია.",
   "Nothing in the library matches": "ბიბლიოთეკაში არაფერი ემთხვევა",
+  "Nothing in this Loupedeck profile can be brought over. Your bindings are unchanged.": "ამ Loupedeck პროფილიდან ვერაფრის გადმოტანა ვერ ხერხდება. თქვენი მინიჭებები უცვლელია.",
   "Nothing leaves this computer, nothing to pay, no account. Follows a written prompt.": "ამ კომპიუტერს არაფერი ტოვებს, არაფრის გადახდა, ანგარიშის გარეშე. მიჰყვება დაწერილ მითითებას.",
   "Nothing logged yet.": "ჟურნალში ჯერ არაფერია.",
   "Nothing new is allowed: it asks when it needs one.": "ახალი არაფერი დაიშვება: საჭიროების დროს იკითხავს.",

@@ -2615,6 +2615,7 @@
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi) and that a firewall lets the app through (UDP port 5353 for finding devices). Devices with an address are tried every minute.": "Пока ничего не найдено. Проверьте, что оба устройства в одной сети (не гостевой Wi-Fi) и что брандмауэр пропускает приложение (UDP-порт 5353 для поиска устройств). Устройства с адресом проверяются каждую минуту.",
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi), that a firewall lets the app through (UDP port 5353 for finding devices), and that no VPN is on.": "Пока ничего не найдено. Проверьте, что оба устройства в одной сети (не гостевой Wi-Fi), что брандмауэр пропускает приложение (UDP-порт 5353 для поиска устройств) и что VPN выключен.",
   "Nothing in the library matches": "В библиотеке ничего не подходит",
+  "Nothing in this Loupedeck profile can be brought over. Your bindings are unchanged.": "Из этого профиля Loupedeck нечего перенести. Ваши назначения не изменены.",
   "Nothing is fetched until you accept. The model is kept on this computer only; {app} never uploads or shares it.": "Ничего не загружается, пока вы не согласитесь. Модель хранится только на этом компьютере; {app} никогда не выгружает её и не передаёт другим.",
   "Nothing leaves this computer, nothing to pay, no account. Follows a written prompt.": "Ничего не покидает этот компьютер, ничего не нужно платить, без учётной записи. Следует письменному запросу.",
   "Nothing logged yet.": "В журнале пока пусто.",

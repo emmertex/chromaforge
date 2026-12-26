@@ -2575,6 +2575,7 @@
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi) and that a firewall lets the app through (UDP port 5353 for finding devices). Devices with an address are tried every minute.": "尚未找到任何设备。请检查两台设备是否在同一网络（不是访客 Wi-Fi），以及防火墙是否允许该应用（用于查找设备的 UDP 端口 5353）。设有地址的设备每分钟尝试一次。",
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi), that a firewall lets the app through (UDP port 5353 for finding devices), and that no VPN is on.": "尚未找到任何设备。请检查两台设备是否在同一网络（不是访客 Wi-Fi）、防火墙是否允许该应用（用于查找设备的 UDP 端口 5353），以及是否未开启 VPN。",
   "Nothing in the library matches": "图库中没有匹配项",
+  "Nothing in this Loupedeck profile can be brought over. Your bindings are unchanged.": "此 Loupedeck 配置文件中没有可导入的内容。您的按键分配保持不变。",
   "Nothing is fetched until you accept. The model is kept on this computer only; {app} never uploads or shares it.": "在你接受之前不会下载任何内容。模型只保存在本机上；{app} 绝不会上传或分享它。",
   "Nothing leaves this computer, nothing to pay, no account. Follows a written prompt.": "内容不离开这台电脑，无需付费，无需账户。按文字提示生成。",
   "Nothing logged yet.": "尚无日志。",

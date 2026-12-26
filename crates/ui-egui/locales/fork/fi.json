@@ -2640,6 +2640,7 @@
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi) and that a firewall lets the app through (UDP port 5353 for finding devices). Devices with an address are tried every minute.": "Mitään ei löytynyt vielä. Tarkista, että molemmat laitteet ovat samassa verkossa (ei vieras-Wi-Fi) ja että palomuuri päästää sovelluksen läpi (UDP-portti 5353 laitteiden etsintään). Laitteita, joilla on osoite, kokeillaan minuutin välein.",
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi), that a firewall lets the app through (UDP port 5353 for finding devices), and that no VPN is on.": "Mitään ei löytynyt vielä. Tarkista, että molemmat laitteet ovat samassa verkossa (ei vieras-Wi-Fi), että palomuuri päästää sovelluksen läpi (UDP-portti 5353 laitteiden etsintään) ja ettei VPN ole päällä.",
   "Nothing in the library matches": "Mikään kirjastossa ei täsmää",
+  "Nothing in this Loupedeck profile can be brought over. Your bindings are unchanged.": "Tästä Loupedeck-profiilista ei voi tuoda mitään. Määritykset pysyvät ennallaan.",
   "Nothing leaves this computer, nothing to pay, no account. Follows a written prompt.": "Mikään ei lähde tältä tietokoneelta, ei maksuja, ei tiliä. Noudattaa kirjoitettua kehotetta.",
   "Nothing logged yet.": "Lokissa ei ole vielä mitään.",
   "Nothing new is allowed: it asks when it needs one.": "Mitään uutta ei sallita: se kysyy, kun tarvitsee.",

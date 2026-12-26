@@ -2547,6 +2547,7 @@
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi) and that a firewall lets the app through (UDP port 5353 for finding devices). Devices with an address are tried every minute.": "Zatím nic nenalezeno. Zkontrolujte, že obě zařízení jsou ve stejné síti (ne v síti Wi-Fi pro hosty) a že firewall aplikaci propouští (port UDP 5353 pro hledání zařízení). Zařízení s adresou se zkoušejí každou minutu.",
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi), that a firewall lets the app through (UDP port 5353 for finding devices), and that no VPN is on.": "Zatím nic nenalezeno. Zkontrolujte, že obě zařízení jsou ve stejné síti (ne v síti Wi-Fi pro hosty), že firewall aplikaci propouští (port UDP 5353 pro hledání zařízení) a že není zapnutá VPN.",
   "Nothing in the library matches": "Nic v knihovně neodpovídá",
+  "Nothing in this Loupedeck profile can be brought over. Your bindings are unchanged.": "Z tohoto profilu Loupedeck nelze nic převést. Vaše přiřazení zůstávají beze změny.",
   "Nothing leaves this computer, nothing to pay, no account. Follows a written prompt.": "Nic neopustí tento počítač, nic se neplatí, žádný účet. Řídí se psaným zadáním.",
   "Nothing logged yet.": "Zatím nic nezaznamenáno.",
   "Nothing new is allowed: it asks when it needs one.": "Nic nového není povoleno: zeptá se, až to bude potřebovat.",

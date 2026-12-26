@@ -2657,6 +2657,7 @@
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi) and that a firewall lets the app through (UDP port 5353 for finding devices). Devices with an address are tried every minute.": "Belum ada yang ditemukan. Periksa bahwa kedua perangkat berada di jaringan yang sama (bukan Wi-Fi tamu) dan firewall mengizinkan aplikasi (port UDP 5353 untuk menemukan perangkat). Perangkat yang punya alamat dicoba setiap menit.",
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi), that a firewall lets the app through (UDP port 5353 for finding devices), and that no VPN is on.": "Belum ada yang ditemukan. Periksa bahwa kedua perangkat berada di jaringan yang sama (bukan Wi-Fi tamu), firewall mengizinkan aplikasi (port UDP 5353 untuk menemukan perangkat), dan tidak ada VPN yang aktif.",
   "Nothing in the library matches": "Tidak ada yang cocok di pustaka",
+  "Nothing in this Loupedeck profile can be brought over. Your bindings are unchanged.": "Tidak ada isi profil Loupedeck ini yang dapat dibawa. Pengaturan tombol Anda tidak berubah.",
   "Nothing leaves this computer, nothing to pay, no account. Follows a written prompt.": "Tidak ada yang keluar dari komputer ini, tidak perlu membayar, tanpa akun. Mengikuti perintah tertulis.",
   "Nothing logged yet.": "Belum ada yang dicatat.",
   "Nothing new is allowed: it asks when it needs one.": "Tidak ada izin baru yang diberikan: plug-in akan bertanya saat memerlukannya.",

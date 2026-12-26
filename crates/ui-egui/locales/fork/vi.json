@@ -2799,6 +2799,7 @@
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi) and that a firewall lets the app through (UDP port 5353 for finding devices). Devices with an address are tried every minute.": "Chưa tìm thấy gì. Hãy kiểm tra rằng cả hai thiết bị cùng mạng (không phải Wi-Fi khách) và tường lửa cho phép ứng dụng (cổng UDP 5353 để tìm thiết bị). Thiết bị có địa chỉ được thử mỗi phút.",
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi), that a firewall lets the app through (UDP port 5353 for finding devices), and that no VPN is on.": "Chưa tìm thấy gì. Hãy kiểm tra rằng cả hai thiết bị cùng mạng (không phải Wi-Fi khách), tường lửa cho phép ứng dụng (cổng UDP 5353 để tìm thiết bị) và không bật VPN.",
   "Nothing in the library matches": "Không có gì trong thư viện khớp",
+  "Nothing in this Loupedeck profile can be brought over. Your bindings are unchanged.": "Không có gì trong hồ sơ Loupedeck này có thể chuyển sang. Các gán phím của bạn giữ nguyên.",
   "Nothing leaves this computer, nothing to pay, no account. Follows a written prompt.": "Không có gì rời khỏi máy tính này, không phải trả phí, không cần tài khoản. Làm theo lời nhắc bằng chữ.",
   "Nothing logged yet.": "Chưa ghi nhật ký gì.",
   "Nothing new is allowed: it asks when it needs one.": "Không có quyền mới nào được cấp: nó sẽ hỏi khi cần.",

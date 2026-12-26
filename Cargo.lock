@@ -4847,6 +4847,7 @@ dependencies = [
  "lcc-geom",
  "lcc-heif",
  "lcc-meta",
+ "lcc-psd",
  "lcc-raster",
  "lcc-testkit",
  "lcc-tiff",

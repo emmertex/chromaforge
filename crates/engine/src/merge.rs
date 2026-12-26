@@ -39,11 +39,13 @@ pub const BRACKET_NOT_DETECTED: &str = "could not tell from the photos' EXIF how
 pub const PREVIEW_EDGE: usize = 1024;
 /// Photos a preview decodes at once.
 const PREVIEW_LOADS: usize = 4;
+// a focus stack reads its small versions this many at a time: the estimate must count as many decoders
+const _: () = assert!(lcc_merge::focus::PARALLEL_LOADS <= PREVIEW_LOADS);
 
 /// HDR saturation maps, validity masks and alignment working copies above the retained RGB frames.
 const HDR_WORKING_BYTES_PER_PIXEL: usize = 12;
 /// The largest one-off decoder working set, per source pixel.
-const DECODE_WORKING_BYTES_PER_PIXEL: usize = 16;
+pub(crate) const DECODE_WORKING_BYTES_PER_PIXEL: usize = 16;
 /// Preview frames retained between option changes (PR #2010).
 const PREVIEW_CACHE_RESERVE_BYTES: usize = 512 << 20;
 

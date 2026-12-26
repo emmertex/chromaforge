@@ -2695,6 +2695,7 @@
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi) and that a firewall lets the app through (UDP port 5353 for finding devices). Devices with an address are tried every minute.": "Jeszcze nic nie znaleziono. Sprawdź, czy oba urządzenia są w tej samej sieci (nie w sieci Wi-Fi dla gości) i czy zapora przepuszcza aplikację (port UDP 5353 do wyszukiwania urządzeń). Urządzenia z adresem są sprawdzane co minutę.",
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi), that a firewall lets the app through (UDP port 5353 for finding devices), and that no VPN is on.": "Jeszcze nic nie znaleziono. Sprawdź, czy oba urządzenia są w tej samej sieci (nie w sieci Wi-Fi dla gości), czy zapora przepuszcza aplikację (port UDP 5353 do wyszukiwania urządzeń) i czy żadna sieć VPN nie jest włączona.",
   "Nothing in the library matches": "Nic w bibliotece nie pasuje",
+  "Nothing in this Loupedeck profile can be brought over. Your bindings are unchanged.": "Z tego profilu Loupedeck nie da się niczego przenieść. Przypisania pozostają bez zmian.",
   "Nothing leaves this computer, nothing to pay, no account. Follows a written prompt.": "Nic nie opuszcza tego komputera, nic do zapłaty, bez konta. Wykonuje pisemne polecenie.",
   "Nothing logged yet.": "Dziennik jest jeszcze pusty.",
   "Nothing new is allowed: it asks when it needs one.": "Nic nowego nie zostaje dozwolone: zapyta, gdy będzie potrzebować.",

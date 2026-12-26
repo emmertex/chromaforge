@@ -2612,6 +2612,7 @@
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi) and that a firewall lets the app through (UDP port 5353 for finding devices). Devices with an address are tried every minute.": "まだ見つかりません。両方のデバイスが同じネットワーク（ゲスト Wi-Fi 以外）にあること、ファイアウォールがアプリを許可していること（デバイス検出用の UDP ポート 5353）を確認してください。住所を設定したデバイスは 1 分ごとに試されます。",
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi), that a firewall lets the app through (UDP port 5353 for finding devices), and that no VPN is on.": "まだ見つかりません。両方のデバイスが同じネットワーク（ゲスト Wi-Fi 以外）にあること、ファイアウォールがアプリを許可していること（デバイス検出用の UDP ポート 5353）、VPN がオフであることを確認してください。",
   "Nothing in the library matches": "ライブラリに一致するものはありません",
+  "Nothing in this Loupedeck profile can be brought over. Your bindings are unchanged.": "この Loupedeck プロファイルには取り込める項目がありません。割り当ては変更されていません。",
   "Nothing is fetched until you accept. The model is kept on this computer only; {app} never uploads or shares it.": "同意するまで何もダウンロードしません。モデルはこのコンピューターにのみ保存され、{app}がアップロードや共有をすることはありません。",
   "Nothing leaves this computer, nothing to pay, no account. Follows a written prompt.": "このコンピューターから何も出ず、支払いもアカウントも不要。書かれた指示に従います。",
   "Nothing logged yet.": "まだログはありません。",

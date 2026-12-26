@@ -2697,6 +2697,7 @@
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi) and that a firewall lets the app through (UDP port 5353 for finding devices). Devices with an address are tried every minute.": "Inget hittat än. Kontrollera att båda enheterna är på samma nätverk (inte ett gäst-wifi) och att en brandvägg släpper igenom appen (UDP-port 5353 för att hitta enheter). Enheter med en adress testas varje minut.",
   "Nothing found yet. Check that both devices are on the same network (not a guest Wi-Fi), that a firewall lets the app through (UDP port 5353 for finding devices), and that no VPN is on.": "Inget hittat än. Kontrollera att båda enheterna är på samma nätverk (inte ett gäst-wifi), att en brandvägg släpper igenom appen (UDP-port 5353 för att hitta enheter) och att inget VPN är på.",
   "Nothing in the library matches": "Inget i biblioteket matchar",
+  "Nothing in this Loupedeck profile can be brought over. Your bindings are unchanged.": "Ingenting i den här Loupedeck-profilen kan föras över. Dina tilldelningar är oförändrade.",
   "Nothing leaves this computer, nothing to pay, no account. Follows a written prompt.": "Inget lämnar den här datorn, inget att betala, inget konto. Följer en skriven instruktion.",
   "Nothing logged yet.": "Inget loggat än.",
   "Nothing new is allowed: it asks when it needs one.": "Inget nytt tillåts: det frågar när det behöver något.",

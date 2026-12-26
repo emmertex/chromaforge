@@ -3117,6 +3117,7 @@ mod tests {
     fn every_photo_a_drag_edits_follows_it() {
         let d = std::sync::Arc::new(lcc_develop::DevelopSettings::default());
         let i = lcc_engine::Interaction {
+            serial: 1,
             label: "Exposure".into(),
             photo: PhotoId(1),
             original: d.clone(),
