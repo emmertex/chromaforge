@@ -19,7 +19,6 @@ const EDITABLE: &[&str] = &["jpg", "jpeg", "tif", "tiff", "png", "psd", "psb", "
 pub(crate) const MAX_LAYERS: usize = 64;
 /// Max 16-bit canvas*layers pixels in memory for Open as Layers.
 pub(crate) const MAX_LAYER_PIXELS: u64 = 800_000_000;
-/// PSD v1 max side; larger documents use PSB.
 
 /// How Edit In hands the photo over.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
