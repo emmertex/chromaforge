@@ -991,6 +991,27 @@ fn thumbnail_from_mpf_preview() {
     assert!(t.image.get(5, 5)[1] > 150);
 }
 
+/// A camera or editor writes the preview in the main image's colour space, usually without saying so again.
+#[test]
+fn an_untagged_preview_takes_the_main_images_colour_space() {
+    let green = |i: &Rgba8, icc: Option<&[u8]>| {
+        encode_jpeg(&EncodeImage::rgba8(i), 95, ChromaSubsampling::S444, &EncodeMeta { icc, ..Default::default() }).unwrap()
+    };
+    let adobe = lcc_codecs::icc::write_named(NamedSpace::AdobeRgb);
+    let main = green(&Rgba8::filled(1600, 1200, [120, 200, 90, 255]), Some(&adobe));
+    let preview = green(&Rgba8::filled(640, 480, [120, 200, 90, 255]), None);
+    let expected = decode(&main, DecodeOptions::fit(256, 256)).unwrap().to_srgb8().get(5, 5);
+    assert!(expected[0] < 100, "Adobe RGB reads differently from sRGB: {expected:?}");
+    let t = decode_thumbnail(&with_mpf_preview(&main, &preview), 256).unwrap();
+    assert_eq!(t.source, ThumbnailSource::MpfPreview);
+    let got = t.image.get(5, 5);
+    assert!((0..3).all(|k| got[k].abs_diff(expected[k]) <= 3), "{got:?} vs {expected:?}");
+    // a preview that carries its own profile keeps it
+    let tagged = green(&Rgba8::filled(640, 480, [120, 200, 90, 255]), Some(&lcc_codecs::icc::write_named(NamedSpace::Srgb)));
+    let got = decode_thumbnail(&with_mpf_preview(&main, &tagged), 256).unwrap().image.get(5, 5);
+    assert!(got[0].abs_diff(120) <= 3, "{got:?}");
+}
+
 #[test]
 fn print_resolution_is_written() {
     let data = vec![128u8; 4 * 4 * 3];

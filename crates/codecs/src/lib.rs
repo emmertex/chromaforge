@@ -376,7 +376,7 @@ pub const HEADER_CHECK_PIXELS: u64 = 1 << 22;
 /// A JPEG carrying ICC or EXIF metadata keeps its own interpretation. The fallback is applied
 /// before transfer decoding and linear-light resizing, never to already-resampled pixels.
 pub fn decode_jpeg_with_fallback(bytes: &[u8], opts: DecodeOptions, fallback: NamedSpace) -> Result<Decoded> {
-    guarded(Caught::Decoder(Format::Jpeg), || jpeg::decode_with_fallback(bytes, &opts, Some(fallback)))
+    guarded(Caught::Decoder(Format::Jpeg), || jpeg::decode_with_fallback(bytes, &opts, Some(jpeg::Inherited { space: Some(fallback), icc: None })))
 }
 
 /// [`decode`] without the panic guard (for fuzzing our own code paths).
