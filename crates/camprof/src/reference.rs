@@ -1,8 +1,8 @@
 // Ported from RADcamProfiles (github.com/OneSlips/RADcamProfiles, commit dd8003f, crates/engine/src/reference/mod.rs),
 // Copyright (c) 2026 RAD Films - Roman Alurkoff, MIT; relicensed MIT OR Apache-2.0 by its author.
-// Modified by the porting contributors (2026): the ColorChecker 24 (before Nov 2014) only, the app's frame type.
+// Modified by the porting contributors (2026): the ColorChecker 24 (before Nov 2014) and SpyderCHECKR 24 only, the app's
+// frame type, perspective patch placement.
 //! Built-in chart definitions (D50 CIELAB), patch-grid geometry ([`ChartCorners`]), and un-demosaiced raw measurement.
-//! External charts are loaded via [`file`].
 
 use std::borrow::Cow;
 
@@ -299,7 +299,7 @@ fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
 pub struct ChartMeasurement {
     /// Camera-native mean RGB per patch (reading order).
     pub camera_rgb: Vec<Vec3>,
-    /// Reference XYZ under fitting illuminant.
+    /// Reference XYZ, D50.
     pub reference_xyz: Vec<Vec3>,
     pub ids: Vec<String>,
     /// Max-over-channels relative std dev per patch; `INFINITY` if 0 samples or no channel has any signal.
@@ -339,14 +339,8 @@ impl ChartMeasurement {
 
     /// Recover D50 CIELAB from `reference_xyz`.
     pub fn reference_lab(&self, index: usize) -> Vec3 {
-        let xyz = self.reference_xyz[index];
-        let adapt = color::white_map(color::Cat::Bradford, xyz_white(), d50());
-        color::xyz_to_lab(adapt * xyz, d50())
+        color::xyz_to_lab(self.reference_xyz[index], d50())
     }
-}
-
-fn xyz_white() -> Vec3 {
-    d50()
 }
 
 /// Map `(frame_row, frame_column)` (in rotated grid) under `turns` CW quarter turns to `(chart_row, chart_column)` (pure rotation).
@@ -429,9 +423,10 @@ pub fn measure_rotated(frame: &RawFrame, chart: &Chart, corners: &ChartCorners, 
         variation.push(spread);
         sample_counts.push(n);
         clipped.push(mean.iter().any(|v| *v >= CLIP_LEVEL) || (n > 0 && blown as f64 >= CLIPPED_SHARE * n as f64));
-        let patch = &chart.patches[chart_index];
-        ids.push(patch.id.to_string());
-        reference_xyz.push(color::lab_to_xyz(Vec3::new(patch.lab[0], patch.lab[1], patch.lab[2]), d50()));
+        // (a chart short of patches for its layout, which no built-in one is, leaves the rest unnamed and black)
+        let (id, lab) = chart.patches.get(chart_index).map_or_else(|| (String::new(), [0.0; 3]), |p| (p.id.to_string(), p.lab));
+        ids.push(id);
+        reference_xyz.push(color::lab_to_xyz(Vec3::new(lab[0], lab[1], lab[2]), d50()));
     }
 
     ChartMeasurement { camera_rgb, reference_xyz, ids, variation, sample_counts, clipped }

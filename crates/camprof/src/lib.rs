@@ -165,6 +165,9 @@ pub fn build(frame: &RawFrame, located: &Located, opts: &BuildOptions) -> Result
     if opts.camera_model.trim().is_empty() {
         return Err(CamprofError::Options("the camera's name (UniqueCameraModel) is empty".into()));
     }
+    if opts.camera_model.chars().any(char::is_control) {
+        return Err(CamprofError::Options("the camera's name (UniqueCameraModel) has control characters".into()));
+    }
     let white = illuminants::white_point_by_name("1931_2", &illuminant).map_err(|e| CamprofError::Options(e.to_string()))?;
     let turns = located.turns % 4;
     if located.corners.contradicts_turns(chart, turns) {

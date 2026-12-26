@@ -99,6 +99,12 @@ fn bad_options_are_errors() {
         let opts = BuildOptions { camera_model: model.into(), illuminant: light.into(), ..Default::default() };
         assert!(build(&f, &located, &opts).is_err(), "{model:?} {light:?}");
     }
+    // the camera's name is refused for itself, whatever the picture
+    for model in ["\u{0}", "Cam\u{0}era", "Cam\nera"] {
+        let opts = BuildOptions { camera_model: model.into(), illuminant: "D65".into(), ..Default::default() };
+        let e = build(&f, &located, &opts).unwrap_err().to_string();
+        assert!(e.contains("camera's name"), "{model:?}: {e}");
+    }
     let opts = BuildOptions { camera_model: "X".into(), ..Default::default() };
     let a = Shot { frame: &f, located, illuminant: "D55" };
     let same = Shot { frame: &f, located, illuminant: "D55" };

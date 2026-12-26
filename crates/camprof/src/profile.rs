@@ -198,7 +198,7 @@ pub struct FitReport {
     pub neutral_ids: Vec<String>,
     pub neutral_id: String,
     pub neutral_is_lightest: bool,
-    /// Max CIEDE2000 of neutral patches from neutral axis.
+    /// Max a*b* chroma of the neutral patches' reference colours.
     pub neutral_de: f64,
     /// RMS CIEDE2000 of `color_matrix` (equals `forward_matrix` at calibration white).
     pub color_matrix_rms_de: f64,
@@ -397,11 +397,13 @@ pub fn fit(ps: &PatchSet, opts: &FitOptions, progress: &mut dyn FnMut(f64)) -> R
             "the {} channel's luminance share is held at {f} in the forward matrix{free_shares}; \
                  less renders colours more saturated than the chart's darker and darker{}",
             channels.join(" and "),
-            if free.is_some() {
-                ". The profile follows the free fit wherever its luminance holds up and the \
-                     floored matrix beyond, which is also the DCP's ForwardMatrix"
-            } else {
-                ""
+            match (free.is_some(), dcp_forward_matrix.is_none()) {
+                (true, true) => {
+                    ". The profile follows the free fit wherever its luminance holds up and the \
+                         floored matrix beyond, which is also the DCP's ForwardMatrix"
+                }
+                (true, false) => ". The profile follows the free fit wherever its luminance holds up and the floored matrix beyond",
+                (false, _) => "",
             }
         ));
     }
