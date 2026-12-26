@@ -404,13 +404,13 @@ fn an_import_of_nothing_but_duplicates_keeps_the_number_and_says_so() {
         exec(&mut h, "view.importTab", json!({}));
         exec(&mut h, "library.browse", json!({"path": again.to_string_lossy()}));
         exec(&mut h, "library.selectAll", json!({}));
-        click(&mut h, "importGo");
+        // not `click`: it settles, and the message is gone again before slow previews are built
+        let r = h.request("ui.clickWidget", json!({"id": "importGo"}), T);
+        assert_eq!(r["ok"], true, "{layout}: {r}");
+        let said = |h: &Headless| h.painted_text().iter().any(|t| t.contains("Already in the catalog: 3 photos"));
+        assert!(h.step_until(T, said), "{layout}: {:?}", h.painted_text());
         assert!(h.step_until(T, |h| h.app.import.is_none()), "{layout}: the import ends");
-        for _ in 0..3 {
-            h.step();
-        }
-        let said = h.painted_text();
-        assert!(said.iter().any(|t| t.contains("Already in the catalog: 3 photos")), "{layout}: {said:?}");
+        h.settle(T);
         assert_eq!(names(&dest), ["Shot_5001.png", "Shot_5002.png", "Shot_5003.png"], "{layout}: nothing more was copied");
         assert_eq!(tab_start(&h), 5004, "{layout}: no number was written");
     }
