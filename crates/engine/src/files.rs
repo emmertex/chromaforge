@@ -2747,9 +2747,9 @@ impl PreviewRead {
 /// Why it exists: a 56 MB Fuji RAF keeps its JPEG in the first 5.6 MB (measured: `DSCF9492.RAF`),
 /// so reading the file whole to extract it costs ten times the bytes — and on a network share ten
 /// times the wait (measured on that file: 2.5 s local against 25.6 s over SMB). `embedded_preview`
-/// still needs the whole container, so the header comes back with the window; for a preview taken
-/// out of a container that carries no preview colour space of its own (Nikon's maker note) the
-/// whole-file fallback stays in charge.
+/// still needs the whole container, so the header comes back with the window. A preview whose colour
+/// space the container declares (Nikon's maker note) is answered by the plan route, which reads it
+/// ([`PreviewRead::adobe_rgb`]).
 pub fn preview_window(path: &str, max_edge: usize) -> Result<Option<(Vec<u8>, Vec<u8>, PreviewRead)>, String> {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -2834,7 +2834,7 @@ const PLAN_PREFIX: u64 = 64 * 1024;
 /// this path's cost is the bytes read, not a promise about RSS.
 ///
 /// `None` — the caller's cue to read the file whole, exactly as when the header declines — when the
-/// planner says it cannot describe the file (NEF, ORF and PEF probe from samples; a structure it
+/// planner says it cannot describe the file (ORF and PEF probe from samples; a structure it
 /// does not trust), when the ranges it names do not fit the buffer or want most of the file, or when
 /// the quick path could not reproduce what the whole-file path shows (the two container facts
 /// below). The planner's contract is the one its corpus test asserts over real files (what it loaded
