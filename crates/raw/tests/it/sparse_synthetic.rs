@@ -1224,7 +1224,8 @@ fn raw_tiff_of(make: &str, width: u32, bits: u16, compression: u16, strip: u64, 
 
 /// Every format whose header probe reads sample data (`header_probe_of`'s `Samples` rows: NEF, NRW, ORF, PEF, Epson ERF and
 /// Mamiya MEF) is planned whole, for a header plan and for a preview plan, from a file of its own shape: a row dropped from
-/// the table would plan a file of that format in part and hand its header probe zeros where it reads samples. (The table is a
+/// the table would plan a file of that format in part and hand its header probe zeros where it reads samples. A NEF is the
+/// one exception, and only for a preview plan, which runs no header probe. (The table is a
 /// `match` over every `RawFormat` variant with no wildcard arm, so a format added to the enum does not compile until it is
 /// given a row; this test is what holds each existing row to the planner's behaviour.)
 #[test]
@@ -1246,7 +1247,9 @@ fn every_format_whose_header_probe_reads_samples_is_planned_whole() {
         assert_eq!(lcc_raw::probe(file), Some(*format), "the premise: this file is a {format:?}");
         assert!(lcc_tiff::Tiff::parse(file).is_ok(), "{format:?}: the premise: the reader reads it");
         for (what, r) in [("header", run(file, file.len() as u64, 0)), ("preview", run_preview(file, file.len() as u64, 0))] {
-            assert_eq!(r.plan, HeaderPlan::Whole("its header probe reads samples"), "{format:?}, {what} plan");
+            let want =
+                if *format == RawFormat::Nef && what == "preview" { HeaderPlan::Ready } else { HeaderPlan::Whole("its header probe reads samples") };
+            assert_eq!(r.plan, want, "{format:?}, {what} plan");
         }
         // and the plan of a fully loaded buffer says so at once, with no round of loading
         let mut head = Ranges::new();
