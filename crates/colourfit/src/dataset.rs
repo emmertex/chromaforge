@@ -144,7 +144,15 @@ struct Ours {
 /// Decode, develop (camera RGB, no white balance, no matrix), orient and reduce a raw to long edge `reg`.
 fn develop_ours(path: &Path, reg: usize) -> std::result::Result<Ours, String> {
     let bytes = read_file(path)?;
-    let raw = lcc_raw::decode(&bytes).map_err(|e| format!("raw decode failed: {e}"))?;
+    let mut raw = lcc_raw::decode(&bytes).map_err(|e| format!("raw decode failed: {e}"))?;
+    // the raw's own lens corrections, as far as the app applies them to the file by default
+    let mut lens = lcc_engine::files::embedded_lens(&raw.info());
+    if let Some(l) = &mut lens {
+        l.on_by_default &= !lcc_raw::read_sensor_window(&bytes, [raw.active_area.width, raw.active_area.height]).may_be_a_smaller_area();
+    }
+    if !crate::fit::real::lens_on_by_default(path, lens.as_ref()) {
+        raw.opcodes.list3.retain(|op| !op.is_lens_correction());
+    }
     drop(bytes);
     let long = raw.width.max(raw.height);
     // bin to about twice the registration grid (fast), else demosaic
@@ -456,5 +464,32 @@ mod raw_extension_tests {
         for name in ["a.jpg", "a.tif", "a.xmp", "raw", "a."] {
             assert!(!super::has_raw_extension(Path::new(name)), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod lens_tests {
+    use super::*;
+    use crate::testraw;
+
+    /// Samples are read where the app's render shows them: a raw's own lens corrections are in the develop exactly
+    /// when the app applies them to the raw by default (a DNG's, not an ARW's).
+    #[test]
+    fn samples_are_read_where_the_apps_render_shows_them() {
+        let dir = lcc_testkit::TempDir::new("colourfit-lens");
+        let bytes = testraw::dng([0.74, 0.74, 0.86, 0.86], vec![testraw::warp()]);
+        let centres = ["a.dng", "a.arw"].map(|name| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let ours = develop_ours(&path, 512).map_err(|e| e.to_string()).unwrap();
+            let sampled = testraw::bright_centre(ours.cam.w, ours.cam.h, |i| f64::from(ours.cam.data[i][1]));
+            let shown = crate::fit::real::render(&path, "lc").unwrap();
+            let rendered = testraw::bright_centre(shown.w, shown.h, |i| shown.data[i][1]);
+            for c in 0..2 {
+                assert!((sampled[c] - rendered[c]).abs() < 0.008, "{name}: sampled {sampled:?}, rendered {rendered:?}");
+            }
+            sampled
+        });
+        assert!(centres[0][0] - centres[1][0] > 0.02, "the DNG's warp moves the square: {centres:?}");
     }
 }

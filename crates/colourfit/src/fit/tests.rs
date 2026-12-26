@@ -79,7 +79,6 @@ fn synthetic(model: &Model, lut: &pipe::Lut) -> Vec<PhotoSamples> {
 fn fit_recovers_a_known_profile() {
     let (model, tone) = truth();
     let lut = lut_for(&tone).unwrap();
-    eprintln!("zero-slider render per-pixel: {}", lut.per_pixel);
     let photos = synthetic(&model, &lut);
     let cal = fit(&photos, &FitOptions { contributor: Some("Test".into()), rounds: 3, ..Default::default() }).unwrap();
     cal.validate().unwrap();
@@ -441,4 +440,26 @@ fn fit_on_base_keeps_the_base_files_lens() {
     assert!(fit_on_base(&tele, &base, false, &one).is_err(), "photos of another lens than the file's");
     let err = fit_on_base(&more, &base, false, &FitOptions { lens: Some("Tele 85mm".into()), ..one }).unwrap_err();
     assert!(err.0.contains("Wide 24mm"), "{err}");
+}
+
+/// A `dcp:` choice applies only to a camera its model names, and `fit --base` takes photos by the calibration's
+/// aliases: the candidate must render on each raw under the raw's own model.
+#[test]
+fn the_candidate_renders_whatever_model_the_base_file_calls_the_camera() {
+    let dir = lcc_testkit::TempDir::new("colourfit-candidate");
+    let path = dir.path().join("a.dng");
+    std::fs::write(&path, crate::testraw::dng([0.3, 0.3, 0.7, 0.7], Vec::new())).unwrap();
+    let (model, tone) = truth();
+    let mut photo = synthetic(&model, &lut_for(&tone).unwrap()).swap_remove(0);
+    photo.raw_path = path;
+    let pairs = [Pair { photo: 0, camera: [0.0; 3], xyz: [0.0; 3], lab: [0.0; 3], w: 1.0, pos: [0.5, 0.5] }];
+    let read = |name: &str, offset: f64| {
+        let dcp = lcc_raw::dcp::Dcp { model: name.into(), ..model.profile(&LookModel { offset, table: None }) };
+        real_outputs(&[&photo], &pairs, Some(dcp)).unwrap()[0].unwrap()
+    };
+    let named = read(crate::testraw::MODEL, -2.0);
+    let other = read("Another Name", -2.0);
+    let flat = read(crate::testraw::MODEL, 0.0);
+    assert!(named[1] < flat[1] * 0.9, "the offset shows: {named:?} vs {flat:?}");
+    assert!((named[1] - other[1]).abs() < 1e-6, "{named:?} vs {other:?}");
 }

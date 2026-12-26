@@ -1,5 +1,6 @@
 //! Local HTML report (held-out ΔE00 + side-by-side crops). Contains user photos: never transmitted.
 use crate::dataset::PhotoSamples;
+use crate::fit::real::{CANDIDATE, load, with_candidate};
 use crate::{Error, Result};
 use lcc_camdb::calibration::{Calibration, Look};
 use std::fmt::Write as _;
@@ -7,7 +8,6 @@ use std::path::{Path, PathBuf};
 
 /// Report image long edge (px).
 const EDGE: usize = 360;
-const CANDIDATE: &str = "dcp:colourfit-candidate";
 
 fn escape(s: &str) -> String {
     s.chars()
@@ -21,17 +21,17 @@ fn escape(s: &str) -> String {
         .collect()
 }
 
-fn render_png(bytes: &[u8], camera: &str) -> Result<Vec<u8>> {
-    let options = lcc_engine::media::LoadOptions { camera: camera.to_string(), ..Default::default() };
-    let (img, info) = lcc_engine::files::load_bytes_with(bytes, EDGE, options).map_err(Error)?;
-    let out = lcc_pipeline::render(&img, &info, &lcc_develop::DevelopSettings::default(), &lcc_pipeline::RenderRequest::fit(EDGE, EDGE));
+fn render_png(path: &Path, camera: &str) -> Result<Vec<u8>> {
+    let bytes = crate::dataset::read_file(path).map_err(Error)?;
+    let (img, info, lens) = load(path, &bytes, EDGE, camera)?;
+    let mut settings = lcc_develop::DevelopSettings::default();
+    settings.optics.lens_profile = lens;
+    let out = lcc_pipeline::render(&img, &info, &settings, &lcc_pipeline::RenderRequest::fit(EDGE, EDGE));
     lcc_codecs::encode::encode_png(&lcc_codecs::encode::EncodeImage::rgba8(&out.image), &Default::default()).map_err(|e| Error(e.to_string()))
 }
 
 fn photo_images(dir: &Path, n: usize, p: &PhotoSamples) -> Result<[String; 3]> {
-    let raw = std::fs::read(&p.raw_path).map_err(|e| Error(format!("reading a raw: {e}")))?;
-    let export = std::fs::read(&p.export_path).map_err(|e| Error(format!("reading an export: {e}")))?;
-    let images = [render_png(&raw, "lc")?, render_png(&raw, CANDIDATE)?, render_png(&export, "")?];
+    let images = [render_png(&p.raw_path, "lc")?, render_png(&p.raw_path, CANDIDATE)?, render_png(&p.export_path, "")?];
     let mut names = [String::new(), String::new(), String::new()];
     for ((png, tag), name) in images.iter().zip(["before", "after", "lightroom"]).zip(names.iter_mut()) {
         *name = format!("p{n}-{tag}.png");
@@ -81,8 +81,6 @@ pub fn write(dir: &Path, cal: &Calibration, photos: &[PhotoSamples], max_photos:
         );
     }
     html.push_str("</table><p>ΔE00 against Lightroom on photos the fit did not see.</p>");
-    // Candidate renders through imported-profile registry; save/restore existing entries.
-    let saved = lcc_raw::dcp::library();
     let mut shown = 0usize;
     let mut chosen: Vec<&PhotoSamples> = photos.iter().filter(|p| p.held_out).collect();
     if chosen.is_empty() {
@@ -91,12 +89,11 @@ pub fn write(dir: &Path, cal: &Calibration, photos: &[PhotoSamples], max_photos:
     for p in chosen.into_iter().take(max_photos) {
         let look: Option<&Look> = cal.looks.iter().find(|l| l.name == p.look.trim()).or_else(|| cal.default_look());
         let Some(look) = look else { continue };
-        let mut list: Vec<(String, lcc_raw::dcp::Dcp)> = saved.iter().map(|(id, d)| (id.clone(), (**d).clone())).collect();
-        list.push((CANDIDATE.to_string(), cal.look_dcp(look)));
-        lcc_raw::dcp::install_library(list);
+        // (the raw's own camera name: a `dcp:` choice applies only where its model names it)
+        let candidate = lcc_raw::dcp::Dcp { model: p.model.clone(), ..cal.look_dcp(look) };
         shown += 1;
         let _ = write!(html, "<h2>Photo {shown} ({})</h2>", escape(&look.name));
-        match photo_images(dir, shown, p) {
+        match with_candidate(candidate, || photo_images(dir, shown, p)) {
             Ok([b, a, l]) => {
                 let _ = write!(
                     html,
@@ -110,7 +107,6 @@ pub fn write(dir: &Path, cal: &Calibration, photos: &[PhotoSamples], max_photos:
             }
         }
     }
-    lcc_raw::dcp::install_library(saved.iter().map(|(id, d)| (id.clone(), (**d).clone())).collect());
     html.push_str("</body></html>\n");
     let path = dir.join("index.html");
     std::fs::write(&path, html).map_err(|e| Error(format!("writing the report: {e}")))?;

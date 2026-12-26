@@ -15,6 +15,7 @@ lcc-camdb = { workspace = true }
 lcc-color = { workspace = true }
 lcc-raw = { workspace = true }
 lcc-raster = { workspace = true }
+lcc-catalog = { workspace = true }
 lcc-codecs = { workspace = true }
 lcc-meta = { workspace = true }
 lcc-develop = { workspace = true }

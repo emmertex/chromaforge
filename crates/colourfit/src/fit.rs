@@ -38,7 +38,8 @@ use lcc_raw::profile::ToneCurve;
 pub(crate) mod linalg;
 mod model;
 pub(crate) mod pipe;
-mod real;
+pub(crate) mod real;
+pub(crate) use pipe::render_to_xyz;
 mod table;
 
 use model::{FileColour, LookModel, Model, PhotoDecode};
@@ -1103,16 +1104,37 @@ fn real_outputs(set: &[&PhotoSamples], pairs: &[Pair], candidate: Option<lcc_raw
     }
     let mut job_of: Vec<Option<usize>> = vec![None; set.len()];
     let mut jobs: Vec<(&std::path::Path, Vec<[f32; 2]>)> = Vec::new();
+    let mut models: Vec<&str> = Vec::new();
     for (i, (p, pos)) in set.iter().zip(positions).enumerate() {
         if !pos.is_empty()
             && let Some(j) = job_of.get_mut(i)
         {
             *j = Some(jobs.len());
             jobs.push((p.raw_path.as_path(), pos));
+            models.push(p.model.as_str());
         }
     }
     let got = match candidate {
-        Some(d) => real::with_candidate(d, || real::read_back(&jobs, real::CANDIDATE))?,
+        // a `dcp:` choice applies only where its model names the raw's, and a base file may call the camera something
+        // else (an alias): the candidate takes each raw's own name
+        Some(d) => {
+            let mut got = vec![Vec::new(); jobs.len()];
+            let mut names = models.clone();
+            names.sort_unstable();
+            names.dedup();
+            for name in names {
+                let (at, of_name): (Vec<usize>, Vec<_>) =
+                    jobs.iter().zip(&models).enumerate().filter(|(_, (_, m))| **m == name).map(|(i, (j, _))| (i, j.clone())).unzip();
+                let candidate = lcc_raw::dcp::Dcp { model: name.to_string(), ..d.clone() };
+                let read = real::with_candidate(candidate, || real::read_back(&of_name, real::CANDIDATE))?;
+                for (i, r) in at.into_iter().zip(read) {
+                    if let Some(slot) = got.get_mut(i) {
+                        *slot = r;
+                    }
+                }
+            }
+            got
+        }
         None => real::read_back(&jobs, "lc")?,
     };
     Ok(slot

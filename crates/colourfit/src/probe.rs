@@ -356,22 +356,15 @@ impl OurProbe {
         // (or `render`) gets, so a camera with a calibration is compared as it renders there
         lcc_engine::camera_profiles::install_dcps();
         let bytes = crate::dataset::read_file(path).map_err(Error)?;
-        let (img, info) = lcc_engine::files::load_bytes_with(&bytes, EDGE, lcc_engine::media::LoadOptions::default()).map_err(Error)?;
+        let (img, info) = lcc_engine::files::load_bytes_with(&bytes, EDGE, lcc_engine::media::LoadOptions::fresh_raw()).map_err(Error)?;
         Ok(OurProbe { img, info })
     }
 
     fn patches(&self, s: &lcc_develop::DevelopSettings, m: &Manifest) -> Result<Vec<Option<[f64; 3]>>> {
-        use lcc_pipeline::{DeepSamples, OutputDepth, OutputSpace, RenderRequest};
+        use lcc_pipeline::{OutputDepth, OutputSpace, RenderRequest};
         let req = RenderRequest { depth: OutputDepth::F32Linear, space: OutputSpace::ProPhoto, ..RenderRequest::fit(EDGE, EDGE) };
-        let out = lcc_pipeline::render(&self.img, &self.info, s, &req);
-        let deep = out.deep.ok_or_else(|| Error("render: no float output".into()))?;
-        let DeepSamples::F32(px) = deep.samples else { return Err(Error("render: no float samples".into())) };
-        let mat = lcc_color::PROPHOTO.to_xyz();
-        let grid: Vec<[f64; 3]> = px.as_chunks::<3>().0.iter().map(|c| mat.apply([f64::from(c[0]), f64::from(c[1]), f64::from(c[2])])).collect();
-        if grid.len() < deep.width.saturating_mul(deep.height) {
-            return Err(Error("render: short output".into()));
-        }
-        Ok(patch_means(&grid, deep.width, deep.height, m))
+        let (w, h, grid) = crate::fit::render_to_xyz(&self.img, &self.info, s, &req)?;
+        Ok(patch_means(&grid, w, h, m))
     }
 }
 
