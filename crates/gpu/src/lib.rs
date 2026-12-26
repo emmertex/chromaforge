@@ -57,6 +57,8 @@ mod render;
 #[cfg(not(target_arch = "wasm32"))]
 mod slot;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod steps;
+#[cfg(not(target_arch = "wasm32"))]
 mod strokes;
 #[cfg(not(target_arch = "wasm32"))]
 mod upload;
@@ -1123,8 +1125,7 @@ fn kind_across<T: Send + 'static>(
 /// card and suits, else one of its own on it.
 #[cfg(not(target_arch = "wasm32"))]
 fn editing_device(backends: wgpu::Backends, window: Option<WindowDevice>) -> Result<ctx::Gpu, backend::CreateFailure> {
-    let instance = ctx::instance(backends);
-    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    let (_instance, adapters) = backend::list_adapters("for editing", backends);
     let entries = remember_adapters(&adapters);
     let saved = cards::card();
     let res = cards::resolve_card(&entries, backend::wanted_adapter().as_deref(), saved.as_ref());
@@ -1263,8 +1264,7 @@ fn start_helper() {
         return;
     }
     let Some(backends) = backend::compute_backends() else { return helper::stop() };
-    let instance = ctx::instance(backends);
-    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    let (_instance, adapters) = backend::list_adapters("for the second card", backends);
     let entries = remember_adapters(&adapters);
     let editing = EDITING_CARD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     let primary = editing.and_then(|k| entries.iter().position(|e| e.key == k));

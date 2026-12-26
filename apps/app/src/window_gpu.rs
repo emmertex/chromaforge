@@ -29,9 +29,11 @@
 use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupExisting};
 use eframe::wgpu;
 use lcc_engine::gpu::backend::{self, Backends, WindowRenderer};
+use lcc_engine::gpu::steps::Step;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Seek, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Environment variable counting automatic relaunches after a failed start (bounds the chain). The
@@ -410,7 +412,20 @@ pub fn watch_device_loss(options: &mut WgpuConfiguration, files: std::sync::Arc<
         }
         action
     });
-    options.on_frame_acquired = Some(std::sync::Arc::new(|| watch().acquired()));
+    // (glow has no surface to wait for)
+    FRAME_ACQUIRED.store(which == WindowRenderer::Glow, Ordering::Relaxed);
+    options.on_frame_acquired = Some(std::sync::Arc::new(|| {
+        FRAME_ACQUIRED.store(true, Ordering::Relaxed);
+        watch().acquired();
+    }));
+}
+
+static FRAME_ACQUIRED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a frame has had something to be painted into, so it can have reached the screen: the first
+/// frames are dropped while the window is still hidden.
+pub fn frame_acquired() -> bool {
+    FRAME_ACQUIRED.load(Ordering::Relaxed)
 }
 
 static REPLACED: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
@@ -527,7 +542,9 @@ fn pick_probed(
                 // creation and egui pipeline compile: if the driver kills the
                 // start, the marker survives so the next launch tries it last
                 files.arm(r);
+                let step = Step::begin(format!("probing the {} renderer", r.name()));
                 let probed = std::panic::catch_unwind(|| probe(b, compose_window)).unwrap_or_else(|_| Err("panicked".into()));
+                step.ended(if probed.is_ok() { "passed" } else { "failed" });
                 match probed {
                     Ok(e) => return Some((r, Some(e))),
                     Err(e) => {
@@ -767,6 +784,37 @@ mod tests {
         f.arm(WindowRenderer::Glow);
         assert!(!f.armed() && !relaunch_after_failure(&f, Vec::new()));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The log's last start-up step waits on this: glow has nothing to wait for, wgpu a surface.
+    /// (one test for both: the flag is the process's)
+    #[test]
+    fn only_a_wgpu_window_waits_for_a_frame_to_have_a_surface() {
+        let files = std::sync::Arc::new(Files::new(None));
+        let mut options = WgpuConfiguration::default();
+        watch_device_loss(&mut options, files.clone(), WindowRenderer::Glow);
+        assert!(frame_acquired(), "glow");
+        watch_device_loss(&mut options, files, WindowRenderer::Wgpu(Backends::empty()));
+        assert!(!frame_acquired(), "no surface yet");
+        let hook = options.on_frame_acquired.expect("the hook is installed");
+        hook();
+        assert!(frame_acquired());
+    }
+
+    /// A probe that hangs leaves the first line; one that fails says how long it took. Glow is not probed.
+    #[test]
+    fn each_renderer_probe_is_logged_before_and_after() {
+        crate::first_frame::captured::install();
+        // (a backend with no adapter anywhere: the probe fails without a driver)
+        let none = WindowRenderer::Wgpu(Backends::empty());
+        let order = [none, WindowRenderer::Glow];
+        let chosen = pick_probed(&Files::new(None), &order, &mut Vec::new(), false);
+        assert!(matches!(chosen, Some((WindowRenderer::Glow, None))));
+        let lines = crate::first_frame::captured::lines_with(&format!("probing the {} renderer", none.name()));
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].ends_with(": started"), "{lines:?}");
+        assert!(lines[1].contains(": failed in "), "{lines:?}");
+        assert!(crate::first_frame::captured::lines_with("probing the glow").is_empty());
     }
 
     /// #1624: a renderer skipped by the probe (here DX12 → Vulkan, as when Vulkan is forced) is no pop-up; a died start or a
