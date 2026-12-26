@@ -143,9 +143,19 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
   and lingered on again. Other devices don't track what this one holds (`Item::Photo::here` isn't read): one that
   asks this device for the preview is told it isn't here, as for any file it lacks.
 
+## Pairing by address
+
+`sync.pairAddress {address}` (`Service::pair_address`) pairs with a device mDNS doesn't find, on the same path as `sync.pair`:
+
+- The address goes through `parse_address`; the lookup (at most 3 s) and the connection (5 s) are on the pairing's thread. A pairing cancelled meanwhile stops before the other device is asked.
+- Nothing about who may pair changes: the other device must be looking for devices (its Sync tab is open), both people confirm the code, and nothing is stored before both did. With no advertised id to compare with, the device that answers is refused if it is this one, or if it is known here under another key.
+- The side that typed stores what was typed as the peer's `address`, in place of an older one. It also sends its listening port (`port` in the pairing request, only when dialling a typed address); the other side stores the connection's source IP with that port, if it has no address for the device yet. Nothing but the port is taken from the message, and a loopback or link-local source is not stored. Versions before the field ignore it and don't send it: then only the typing side has an address.
+- Both need one: a device starts exchanges only with devices it can reach. An exchange carries changes both ways whoever starts it, but the regular look-in every 20 s is the job of the device with the lower id, so with one address changes can wait until the device that has it sends something.
+- `pairing.problem` in `sync.status` names a failure there is something to do about: `unreachable`, `notLooking`, `itself`.
+
 ## Files on disk
 
-- `Chromaforge/sync/peers.json`: device identity and paired peers. `listenPort` is the TCP port the listener was on: the service picks a free one on the first run, saves it, and binds it again at every start (if it is taken, a new free one is picked, saved and logged), so a manual address on another device keeps working; `sync.status` lists this machine's non-loopback, non-link-local addresses as `addresses` (`ip:port`), shown under This Device. An optional per-peer `address`, set in Settings ▸ Sync (sync command `sync.setAddress`) and left out when unset, is `host:port`, tried every 60 s when mDNS hasn't found the device (a hostname is looked up for at most 3 s, so a slow lookup doesn't hold up the other devices' checks; a reply makes it online for 90 s, a failure drops it at once; pairing again keeps it; connections still go through the paired handshake).
+- `Chromaforge/sync/peers.json`: device identity and paired peers. `listenPort` is the TCP port the listener was on: the service picks a free one on the first run, saves it, and binds it again at every start (if it is taken, a new free one is picked, saved and logged), so a manual address on another device keeps working; `sync.status` lists this machine's non-loopback, non-link-local IPv4 addresses as `addresses` (`ip:port`), shown under This Device. The listener is IPv4 only on purpose (a global IPv6 address has no NAT in front of it), so IPv6 addresses aren't listed; a typed one is still dialled. An optional per-peer `address`, set by a pairing by address or in Settings ▸ Sync (sync command `sync.setAddress`) and left out when unset, is `host:port`, tried every 60 s when mDNS hasn't found the device (a hostname is looked up for at most 3 s, so a slow lookup doesn't hold up the other devices' checks; a reply makes it online for 90 s, a failure drops it at once; pairing again from the found list keeps it; connections still go through the paired handshake).
 - `<catalogue>/sync/replica.json`: catalog replica (group, collections, records).
 - `<catalogue>/sync/previews.json`: previews kept on open, by photo key: last viewed (Unix ms) and size.
 - `<catalogue>/Synced/`: peer-fetched originals and previews.
@@ -157,6 +167,6 @@ Tracked in [gaps.md](gaps.md) (gaps 31–33):
 - Virtual copies, versions, history, and hierarchical keyword trees do not sync.
 - Requires matching `lcc_sync::proto::VERSION` (3 since thumbnails; older refused with "update the app on both devices") and `lcc_sync::proto::release_line` (first two version numbers; patch releases sync, #1294). Pairing `lcc-peer-v2` (≥26.47.0) rejects ≤26.46 ("connection closed" on older peer).
 - Max clock skew: 5 minutes (refused with error beyond that).
-- mDNS is LAN only (devices across a VPN need a manual `address`); mDNS is IPv4 on one interface without RFC 6762 probing; untested against Apple Bonjour / Android NSD.
+- mDNS is LAN only (devices across a VPN are paired by address); mDNS is IPv4 on one interface without RFC 6762 probing; untested against Apple Bonjour / Android NSD.
 - Re-importing identical bytes maps to the existing photo, not a new one.
 - Tested over loopback on a single machine only; untested between separate physical devices.

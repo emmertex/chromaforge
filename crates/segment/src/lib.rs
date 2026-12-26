@@ -91,7 +91,7 @@ pub use tracker::{Click, Decoded};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("SAM 3 model: {0}")]
+    #[error("{0}")]
     Model(String),
     #[error("SAM 3 model files not found in {0} (expected model.safetensors, vocab.json, merges.txt)")]
     Missing(PathBuf),

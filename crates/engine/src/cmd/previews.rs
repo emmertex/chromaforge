@@ -800,7 +800,7 @@ pub fn discard_full(s: &Session, ids: &[lcc_catalog::PhotoId], older_than: Optio
 
 /// [`discard_full`] of the 1:1 previews under `keys` in `cache`: the part that looks on disk.
 fn discard_keys(cache: &lcc_preview::PreviewCache, keys: &[lcc_preview::Hash128], older_than: Option<std::time::Duration>) -> Discarded {
-    let now = std::time::SystemTime::now();
+    let now = lcc_watch::system_now();
     let mut d = Discarded::default();
     for &key in keys {
         if !cache.contains(key) {
@@ -988,7 +988,7 @@ pub(crate) fn refresh_jobs_of(s: &mut Session, ids: &[lcc_catalog::PhotoId]) {
 type SmartJob = (lcc_catalog::PhotoId, std::path::PathBuf, Option<crate::media::SourceRef>, Option<u32>, Option<f32>);
 
 /// The camera-look fit a photo's proxy must have been made with (`smart::is_stale_for`), `None` when it takes no
-/// per-file look: that of its process (V1 to V9 keep an older fit than V17's, `camera_preview::FitGen`).
+/// per-file look: that of its process (V1 to V16, V17 and V18 each have theirs, `camera_preview::FitGen`).
 #[cfg(not(target_arch = "wasm32"))]
 fn proxy_look(p: &lcc_catalog::Photo) -> Option<u32> {
     preview_fitted_look(p).then(|| crate::camera_preview::FitGen::of_process(crate::media::LoadOptions::of(&p.develop).process).look_version())

@@ -10,13 +10,13 @@
 //! Dismissing the notice is the user's action: commands cannot be told apart from the app's own on timers, so a second
 //! tear before it is dismissed leaves the library closed instead of opening it again for ever.
 
-use egui::{Align2, RichText};
+use egui::RichText;
 use lcc_engine::torn::LeftClosedWhy;
 
 use crate::LccApp;
+use crate::dialog_window::HoldWidth as _;
 use crate::i18n::tr;
 use crate::theme::Tokens;
-use crate::widgets::register;
 
 /// A task that was working on the library when it was opened again, and was stopped: it does not go on into the new one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,16 +122,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let id = egui::Id::new("torn-notice");
     let frame = crate::dialog_frame::card_frame(ctx);
     let shown = egui::Window::new(tr("Catalog opened again"))
-        .id(id)
         .title_bar(false)
         .order(egui::Order::Foreground)
         .collapsible(false)
-        .resizable(false)
         .frame(frame)
-        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .default_width(440.0)
+        .held(crate::dialog_window::Kind::Question, id, 456.0)
         .show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 64.0).clamp(240.0, 420.0));
             ui.spacing_mut().item_spacing.y = 8.0;
             crate::dialog_frame::card_header(ui, tr("Catalog opened again"), None);
             ui.add(
@@ -162,7 +158,6 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         });
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
-        register(ctx, "dialog:title", w.response.rect);
     }
     if dismissed {
         dismiss(app);

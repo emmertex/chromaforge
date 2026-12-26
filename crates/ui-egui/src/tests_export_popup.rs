@@ -202,6 +202,85 @@ fn another_export_running_makes_the_button_add_to_queue() {
     finish(&mut h);
 }
 
+/// What differs between two runs' files, sorted by name: empty when they are the same. A failure that shows only on
+/// another machine has to say enough by itself: which file, where in it, and which pixels.
+fn differences(direct: &[(String, Vec<u8>)], popup: &[(String, Vec<u8>)]) -> String {
+    let names = |v: &[(String, Vec<u8>)]| v.iter().map(|f| f.0.clone()).collect::<Vec<_>>();
+    if names(direct) != names(popup) {
+        return format!("file names: {:?} from app.export, {:?} from the popup", names(direct), names(popup));
+    }
+    let mut out = Vec::new();
+    for ((name, a), (_, b)) in direct.iter().zip(popup) {
+        if a == b {
+            continue;
+        }
+        let at = a.iter().zip(b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
+        let apart: Vec<_> = a.iter().zip(b).enumerate().filter(|(_, (x, y))| x != y).map(|(i, _)| i).collect();
+        let last = apart.last().copied().unwrap_or(at);
+        // a few bytes from each, to tell a header or a date from picture data
+        let around = |v: &[u8]| v.get(at.saturating_sub(8)..v.len().min(at.saturating_add(8))).unwrap_or_default().escape_ascii().to_string();
+        let mut line = format!(
+            "{name}: {} and {} bytes, first differing at {at} ({} positions differ, the last at {last}; around the first: \"{}\" from app.export, \"{}\" from the popup)",
+            a.len(),
+            b.len(),
+            apart.len(),
+            around(a),
+            around(b)
+        );
+        match (image::load_from_memory(a), image::load_from_memory(b)) {
+            (Ok(a), Ok(b)) => {
+                let (a, b) = (a.to_rgb8(), b.to_rgb8());
+                if a.dimensions() != b.dimensions() {
+                    line += &format!("; {:?} and {:?} pixels", a.dimensions(), b.dimensions());
+                } else {
+                    let changed: Vec<_> = a.enumerate_pixels().zip(b.pixels()).filter(|((_, _, p), q)| p != q).collect();
+                    line += &format!("; {} decoded pixels differ", changed.len());
+                    if let Some(((x, y, p), q)) = changed.first() {
+                        line += &format!(", the first at ({x}, {y}): {:?} from app.export, {:?} from the popup", p.0, q.0);
+                    }
+                }
+            }
+            _ => line += "; not both decodable",
+        }
+        out.push(line);
+    }
+    out.join("\n")
+}
+
+#[test]
+fn a_difference_between_two_runs_is_described_by_file_byte_and_pixel() {
+    let png = |changed: bool| {
+        let img = image::RgbImage::from_fn(4, 3, |x, y| if changed && (x, y) == (2, 1) { image::Rgb([9, 8, 7]) } else { image::Rgb([1, 2, 3]) });
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        out.into_inner()
+    };
+    let (same, other) = (png(false), png(true));
+    let run = |b: &[u8]| vec![("a.png".to_string(), same.clone()), ("b.png".to_string(), b.to_vec())];
+    assert_eq!(differences(&run(&same), &run(&same)), "");
+    let report = differences(&run(&same), &run(&other));
+    let at = same.iter().zip(&other).position(|(x, y)| x != y).unwrap();
+    let apart = same.iter().zip(&other).filter(|(x, y)| x != y).count();
+    assert!(
+        report.starts_with(&format!("b.png: {} and {} bytes, first differing at {at} ({apart} positions differ, ", same.len(), other.len())),
+        "{report}"
+    );
+    assert!(report.ends_with("; 1 decoded pixels differ, the first at (2, 1): [1, 2, 3] from app.export, [9, 8, 7] from the popup"), "{report}");
+    // bytes that differ without changing a pixel: one added after the picture's end
+    let longer = [&same[..], b"!"].concat();
+    let report = differences(&run(&same), &run(&longer));
+    let n = same.len();
+    let tail = same[n - 8..].escape_ascii().to_string();
+    assert_eq!(
+        report,
+        format!(
+            "b.png: {n} and {} bytes, first differing at {n} (0 positions differ, the last at {n}; around the first: \"{tail}\" from app.export, \"{tail}!\" from the popup); 0 decoded pixels differ",
+            n + 1
+        )
+    );
+    assert!(differences(&run(&same), &run(&same)[..1]).starts_with("file names:"));
+}
+
 /// The same settings give the same files and names through the popup as through `app.export`.
 #[test]
 fn the_popup_writes_what_the_export_command_writes() {
@@ -231,7 +310,8 @@ fn the_popup_writes_what_the_export_command_writes() {
     direct.sort();
     popup.sort();
     assert_eq!(direct.len(), 3);
-    assert_eq!(direct, popup, "same names, same bytes");
+    let differ = differences(&direct, &popup);
+    assert!(differ.is_empty(), "same names, same bytes:\n{differ}");
 }
 
 #[test]

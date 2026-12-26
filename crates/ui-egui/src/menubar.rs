@@ -70,6 +70,11 @@ pub fn native_menu_delivers(sc: &str) -> bool {
     sc.split('+').any(|part| matches!(part, "Cmd" | "Ctrl") || part.strip_prefix('F').is_some_and(|n| n.parse::<u8>().is_ok()))
 }
 
+/// The commands behind the panel tools' menu rows.
+fn is_tool_command(id: &str) -> bool {
+    matches!(id, "panel.crop" | "panel.remove" | "panel.masking" | "panel.redeye")
+}
+
 /// Native label and accelerator for a menu row. A grid row may borrow the cycle key as a
 /// hint, but must not consume a modified key and turn cycling into direct grid selection.
 /// AppKit has no separate shortcut-hint column: borrowed native-owned keys are appended to
@@ -87,6 +92,8 @@ pub fn native_item_presentation<'a>(
     // never the row's own click, so the menu must not take it
     let hinted = matches!(id, "view.photoGrid" | "view.squareGrid" | "panel.show") || id.starts_with("section.");
     let borrowed = hinted && shortcut != crate::shortcuts::shortcut_of(keymap, id);
+    // a tool's row, clicked, shows its panel (`run_item`) and its key does not, so AppKit must not take the key
+    let borrowed = borrowed || is_tool_command(id);
     match shortcut.filter(|sc| borrowed && native_menu_delivers(sc)) {
         Some(sc) => (format!("{label} ({})", shortcut_text(sc, true)), None),
         None => (label.to_string(), shortcut),
@@ -418,7 +425,7 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.survey" => Some(u.view == ViewMode::Survey),
         "view.people" => Some(u.view == ViewMode::People),
         "view.reference" => Some(u.view == ViewMode::Reference),
-        "view.leftPanel" => Some(u.left_panel),
+        "view.leftPanel" => Some(crate::module::edge_shown(app, crate::module::Edge::Left)),
         "view.faceBoxes" => Some(u.face_boxes),
         crate::face_menu::DRAW_REGIONS => Some(u.draw_faces),
         "view.hdrPreview" => Some(u.hdr_preview),
@@ -453,7 +460,8 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.autoAdvance" => Some(u.auto_advance),
         "view.filterBar" => Some(u.filter_bar_shown()),
         "library.toggleFilters" => Some(!app.session.filters_off()),
-        "view.soloSections" => Some(u.single_panel),
+        "view.soloSections" => Some(u.solo(crate::module::DEVELOP_RIGHT_COLUMN)),
+        "panel.solo" => Some(crate::module::solo_here(app)),
         "mask.solo" => Some(u.mask_solo),
         "view.navigator" => Some(u.navigator),
         "view.layoutImage" => Some(u.layout_image.show && !u.layout_image.path.trim().is_empty()),
@@ -1413,6 +1421,12 @@ pub fn run_item(app: &mut LccApp, id: &str, params: Value) -> Result<Value, Stri
     if culling_cmd {
         crate::panels::compare::target_active(app, &mut params);
     }
+    // a menu item for a tool asks for its panel; a key, a surface or a script leaves the column as it is
+    if is_tool_command(id)
+        && let Some(o) = params.as_object_mut()
+    {
+        o.entry("show").or_insert(Value::Bool(true));
+    }
     if id == "library.deleteRejected" && params.get("files").is_none() {
         // always asked: it can move files to the trash
         return crate::menus::ask_delete_rejected(app);
@@ -1909,6 +1923,20 @@ mod tests {
         assert_eq!(a.ui.view, ViewMode::SquareGrid);
         run_item(&mut a, "view.gridToggle", Value::Null).unwrap();
         assert_eq!(a.ui.view, ViewMode::PhotoGrid);
+    }
+
+    /// A tool row clicked in a menu shows its panel, so AppKit must not take a tool's key.
+    #[test]
+    fn a_rebound_tool_key_stays_with_egui() {
+        let keymap = crate::shortcuts::Keymap::new();
+        for id in ["panel.crop", "panel.remove", "panel.masking", "panel.redeye"] {
+            for key in ["Cmd+R", "Ctrl+R", "F4"] {
+                let (label, accelerator) = native_item_presentation(&keymap, id, &Value::Null, "Crop", Some(key));
+                assert_eq!(accelerator, None, "egui keeps {id} on {key}");
+                assert!(label.ends_with(&format!("({})", shortcut_text(key, true))), "{label}");
+            }
+            assert_eq!(native_item_presentation(&keymap, id, &Value::Null, "Crop", Some("R")).1, Some("R"));
+        }
     }
 
     /// #2500: native hints never install a borrowed modifier/function key as a direct-grid

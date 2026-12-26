@@ -249,7 +249,7 @@ pub(crate) fn cell_look(app: &mut LccApp, ui: &mut egui::Ui, photo: &Photo, resp
     let ink = if flag == Some(Icon::FlagReject) { on_foot(d.s.rejected, ink) } else { ink };
 
     // the picture
-    let size = thumb_px(pic.width().max(pic.height()), ppp);
+    let size = thumb_px(pic.width().max(pic.height()) * app.thumb_scale, ppp);
     request_thumb(app, id, size, if onscreen { 10 } else { 5 });
     super::grid::show_tiny_first(app, ui.ctx(), photo);
     if onscreen {

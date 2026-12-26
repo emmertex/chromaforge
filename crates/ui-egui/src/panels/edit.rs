@@ -1,3 +1,4 @@
+use crate::dialog_window::HoldWidth as _;
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use egui::epaint::{Mesh, Vertex};
@@ -331,15 +332,21 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     show_controls(app, ui, id);
 }
 
-/// The histogram at the top of the right panel. Folded (`view.histogram` off) or floated into a window
-/// of its own (`view.histogram.float`), it leaves a slim bar that unfolds or docks it again, so the panel
-/// never loses the way back to it (issue #2097).
+/// The histogram at the top of the right panel, folded with `view.histogram` and floated into a window of its own with
+/// `view.histogram.float`. In the Classic layout it is under a header like the panels' ([`histogram_header`]). In the
+/// Compact one it leaves a slim bar while folded or floating. Either way the panel keeps the way back to it (issue #2097).
 pub fn pinned_histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
+    let compact = crate::look::dense(ui).is_some();
+    if !compact {
+        histogram_header(app, ui);
+    }
     if app.ui.histogram && !app.ui.histogram_floating {
         histogram(app, ui, id);
         return;
     }
-    histogram_bar(app, ui);
+    if compact {
+        histogram_bar(app, ui);
+    }
     if app.ui.histogram && app.ui.histogram_floating {
         floating_histogram(app, ui.ctx(), id);
     }
@@ -350,7 +357,43 @@ fn histogram_tip(app: &LccApp, ui: &egui::Ui, label: &str, command: &str) -> Str
     crate::widgets::command_tooltip(ui, label, crate::shortcuts::shortcut_of(&app.ui.settings.keymap, command))
 }
 
-/// The slim bar the histogram leaves in the panel while it is folded or floating: the bar unfolds a folded
+/// The histogram's header in the Classic layout: the side panels' one header, with the button that floats or docks the
+/// histogram at the inner edge. A click folds or unfolds the histogram, or docks a floating one. It is no panel of the
+/// column: it has no menu and doesn't drag, and Solo Mode, Expand All and Collapse All leave it alone.
+fn histogram_header(app: &mut LccApp, ui: &mut egui::Ui) {
+    use super::classic::{head, paint_header};
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), head::HEIGHT), Sense::click());
+    register(ui.ctx(), "histogram:header", r);
+    let floating = app.ui.histogram_floating;
+    let open = app.ui.histogram && !floating;
+    let name = crate::i18n::tr("Histogram");
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, name));
+    let placed = paint_header(ui, r, crate::module::Edge::Right, name, open, resp.hovered(), 2.0 * head::BUTTON);
+    let left = ui.clip_rect().left().max(r.left());
+    let float_clicked = float_button(app, ui, Rect::from_center_size(pos2(left + head::BUTTON, r.center().y), vec2(20.0, 18.0)));
+    let resp = if placed.elided { resp.on_hover_text(name) } else { resp };
+    if resp.clicked() && !float_clicked {
+        if floating && app.ui.histogram {
+            app.run_reported(ui.ctx(), "view.histogram.float", json!({"on": false}));
+        } else {
+            app.run_reported(ui.ctx(), "view.histogram", json!({}));
+        }
+    }
+}
+
+/// The button that floats the histogram, or docks a floating one, in `rect`. Returns whether it was clicked.
+fn float_button(app: &mut LccApp, ui: &egui::Ui, rect: Rect) -> bool {
+    let floating = app.ui.histogram_floating;
+    let (icon, label) = if floating { (Icon::SidebarRight, "Dock Histogram") } else { (Icon::PopOut, "Float Histogram") };
+    let tip = histogram_tip(app, ui, label, "view.histogram.float");
+    let clicked = histogram_icon(ui, rect, "histogram:float", icon, false, &tip).clicked();
+    if clicked {
+        app.run_reported(ui.ctx(), "view.histogram.float", json!({"on": !floating}));
+    }
+    clicked
+}
+
+/// The slim bar the histogram leaves in the panel while it is folded or floating (Compact): the bar unfolds a folded
 /// histogram (or docks a floating one), and its icon at the right floats or docks it.
 fn histogram_bar(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
@@ -368,12 +411,8 @@ fn histogram_bar(app: &mut LccApp, ui: &mut egui::Ui) {
     paint(p, Rect::from_center_size(pos2(r.left() + 14.0, r.center().y), vec2(12.0, 12.0)), chevron, col);
     p.text(pos2(r.left() + 26.0, r.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Histogram"), t.font(11.5), col);
     let icon_rect = Rect::from_center_size(pos2(r.right() - crate::widgets::PAD_R - 10.0, r.center().y), vec2(20.0, 18.0));
-    let (icon, label, on) = if floating { (Icon::SidebarRight, "Dock Histogram", false) } else { (Icon::PopOut, "Float Histogram", true) };
-    let tip = histogram_tip(app, ui, label, "view.histogram.float");
-    let icon_clicked = histogram_icon(ui, icon_rect, "histogram:float", icon, false, &tip).clicked();
-    if icon_clicked {
-        app.run_reported(ui.ctx(), "view.histogram.float", json!({"on": on}));
-    } else if resp.on_hover_text(bar_tip).clicked() {
+    let icon_clicked = float_button(app, ui, icon_rect);
+    if !icon_clicked && resp.on_hover_text(bar_tip).clicked() {
         app.run_reported(ui.ctx(), bar_command, if bar_command == "view.histogram.float" { json!({"on": false}) } else { json!({}) });
     }
 }
@@ -405,19 +444,20 @@ fn histogram_icon(ui: &egui::Ui, rect: Rect, name: &str, icon: Icon, active: boo
 /// The histogram floated free (`view.histogram.float`): a window over the photo that moves and sizes
 /// freely, holding the histogram and its second one. Closing it docks the histogram again.
 fn floating_histogram(app: &mut LccApp, ctx: &egui::Context, id: PhotoId) {
+    let usable = crate::dialog_frame::usable_rect(ctx);
     let screen = ctx.content_rect();
     // first shown at the photo's top right, beside the right panel
     let at = pos2(screen.right() - app.ui.right_width - 340.0, screen.top() + 90.0);
     let mut open = true;
     egui::Window::new(crate::i18n::tr("Histogram"))
-        .id(egui::Id::new("histogramWindow"))
         .open(&mut open)
         .collapsible(true)
         .resizable([true, false])
-        .default_pos(at.max(screen.min))
+        .default_pos(at.max(usable.min))
         .default_width(320.0)
         .min_width(220.0)
-        .max_width((screen.width() - 40.0).max(220.0))
+        .max_width((usable.width() - 40.0).max(220.0))
+        .held(crate::dialog_window::Kind::Palette, egui::Id::new("histogramWindow"), None)
         .show(ctx, |ui| {
             register(ui.ctx(), "window:histogram", ui.max_rect());
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -643,19 +683,19 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     ui.ctx().data_mut(|m| m.insert_temp(egui::Id::new(TOOL_FILTER), true));
     // the profile rows head Basic; with Basic hidden (by the tool profile or its panel) they head the panel
     let basic = crate::tool_profiles::group_shown(app, "light") && !app.ui.hidden_panels.contains(&PanelId::Light);
-    tool_profile_row(app, ui);
+    // (Classic: the first panel's header has the line that parts it from the row above)
+    tool_profile_row(app, ui, !basic);
     if !basic {
         header_rows(app, ui, id, &d, cx.preview_only.as_deref(), false);
     }
-    // each section is a panel of the Edit stack, in the user's order; the header menu lists the ones that apply here
+    // each section is a panel of the Edit stack, in the user's order
     let applies = |app: &LccApp, p: PanelId| section_of(p).is_some_and(|s| (s.shown)(app, &d) && crate::tool_profiles::group_shown(app, s.key));
-    let menu: Vec<PanelId> = crate::panels::classic::ordered_all(app, DEVELOP_EDIT).into_iter().filter(|p| applies(app, *p)).collect();
     for p in crate::panels::classic::ordered(app, DEVELOP_EDIT) {
         let Some(s) = section_of(p).filter(|_| applies(app, p)) else { continue };
         if s.key == "optics" {
             refresh_lens_profiles(app, ui.ctx(), id, &d);
         }
-        let head = Head { key: s.key, panel: p, title: s.title, switch: s.eye.shown(&d), badge: s.badge, menu: &menu };
+        let head = Head { key: s.key, panel: p, title: s.title, switch: s.eye.shown(&d), badge: s.badge };
         section_with(app, ui, &d, &head, |app, ui, d| (s.body)(app, ui, &cx, d));
     }
     ui.add_space(40.0);
@@ -1231,7 +1271,7 @@ pub(super) fn tool_profile_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     }
 }
 
-fn tool_profile_row(app: &mut LccApp, ui: &mut egui::Ui) {
+fn tool_profile_row(app: &mut LccApp, ui: &mut egui::Ui, line: bool) {
     if crate::look::active(ui.ctx()) {
         look_rows::tool_row(app, ui);
         return;
@@ -1266,7 +1306,9 @@ fn tool_profile_row(app: &mut LccApp, ui: &mut egui::Ui) {
             });
         });
     });
-    divider(ui);
+    if line {
+        divider(ui);
+    }
 }
 
 fn custom_control(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: &str, raw: bool) {
@@ -1286,6 +1328,9 @@ fn custom_control(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: 
 fn header_rows(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopSettings, preview_only: Option<&str>, browse: bool) {
     if browse || shown_here(app, ui, "option:treatment") {
         treatment_row(app, ui, id, d, browse);
+    }
+    if crate::look::active(ui.ctx()) && shown_here(app, ui, "option:cameraProfile") {
+        look_rows::camera_profile_row(app, ui, id, d);
     }
     header_notices(app, ui, id, d, preview_only);
 }
@@ -1387,6 +1432,8 @@ fn header_notices(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
         });
     }
     let camera = app.session.catalog.photo(id).filter(|p| p.develops_raw()).map(|p| p.meta.camera.clone()).unwrap_or_default();
+    // the colour comes from the camera profile while the photo has one, so there is nothing to choose
+    let profiled = app.session.catalog.photo(id).is_some_and(|p| lcc_engine::camera_profiles::photo_profile(p).is_some());
     let seen_key = egui::Id::new("profile.colorimetricCameras");
     if facts.colorimetric && !camera.is_empty() {
         ui.ctx().data_mut(|data| data.get_temp_mut_or_default::<std::collections::BTreeSet<String>>(seen_key).insert(camera.clone()));
@@ -1395,7 +1442,7 @@ fn header_notices(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, d: &DevelopS
         && !facts.known
         && !camera.is_empty()
         && ui.ctx().data(|data| data.get_temp::<std::collections::BTreeSet<String>>(seen_key).is_some_and(|s| s.contains(&camera)));
-    if facts.colorimetric || pending {
+    if !profiled && (facts.colorimetric || pending) {
         egui::Frame::NONE.inner_margin(m(ui, egui::Margin { left: 12, right: 16, top: 0, bottom: 10 }, 0, 3)).show(ui, |ui| {
             let mut on = d.profile.camera_colour == lcc_develop::CameraColour::Colorimetric;
             if pending {
@@ -1683,8 +1730,6 @@ struct Head<'a> {
     /// The eye switch is on the header.
     switch: bool,
     badge: Option<&'a str>,
-    /// The sections the header menu lists with a check (the ones that apply to this photo and mode).
-    menu: &'a [PanelId],
 }
 
 /// A section of the Edit stack: its header (fold, Alt-click solo, the eye, dragged to move the panel, the panels'
@@ -1712,36 +1757,13 @@ fn section_with(
         // (`section.<id>` exists for every id of SECTIONS)
         app.run_reported(ui.ctx(), &format!("section.{id}"), json!({"solo": solo}));
     }
-    crate::widgets::context_menu(&resp, |ui| {
-        // the panels' menu: each section with a check (shown or hidden), Solo Mode, fold all, the column's hiding
-        for q in head.menu {
-            let mut shown = !app.ui.hidden_panels.contains(q);
-            let item = ui.checkbox(&mut shown, crate::i18n::tr(section_title(*q)));
-            register(ui.ctx(), format!("sectionMenu:show:{}", q.key()), item.rect);
-            if item.clicked() {
-                app.run_reported(ui.ctx(), "panel.show", json!({"panel": q.key(), "visible": shown}));
-                ui.close();
-            }
-        }
-        ui.separator();
-        let mut solo = app.ui.single_panel;
-        let item = ui.checkbox(&mut solo, crate::i18n::tr("Solo Mode"));
-        register(ui.ctx(), "sectionMenu:solo", item.rect);
-        if item.clicked() {
-            app.run_reported(ui.ctx(), "view.soloSections", json!({"on": solo}));
-            ui.close();
-        }
-        crate::panels::classic::fold_and_hide_items(app, ui, head.menu);
-    });
+    crate::panels::classic::header_menu(app, &resp, crate::module::Edge::Right);
     if open {
         // the new look: one pad under the bar
         if let Some(s) = crate::look::dense(ui) {
             ui.add_space(s.grid.step);
         }
         crate::video_ui::video_gate(ui, blocked, |ui| body(app, ui, d));
-    }
-    if !crate::look::active(ui.ctx()) {
-        divider(ui);
     }
 }
 
@@ -1889,7 +1911,7 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let (r, resp) = ui.allocate_exact_size(vec2(w, HistogramGeometry::height(ui, mode, legend)), Sense::click_and_drag());
     crate::widgets::announce(&resp, crate::i18n::tr("Histogram"));
     register(ui.ctx(), "histogram", r);
-    let HistogramGeometry { plot, well, menu: menu_rect, second: second_rect, float: float_rect, fold: fold_rect, footer, original } =
+    let HistogramGeometry { plot, well, menu: menu_rect, second: second_rect, float_fold, footer, original } =
         HistogramGeometry::new(ui, r, mode, legend);
     let p = ui.painter();
     register(ui.ctx(), "histogram:plot", plot);
@@ -2042,8 +2064,8 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         crate::i18n::tr(scale.label())
     ));
     egui::Popup::menu(&menu).show(|ui| histogram_display_menu(app, ui, mode, scale));
-    // the panel's own toggles (issue #2097): the second histogram beside the mode menu; floating and
-    // folding at the far end of the row (in the dense layout, all three before the mode menu)
+    // the panel's own toggles (issue #2097), beside the mode menu: the second histogram, and in the Compact layout
+    // floating and folding, which Classic has on the header
     let second_on = !app.ui.histogram_second.is_empty();
     let second_tip =
         format!("{}\n{}", crate::i18n::tr("Second Histogram"), crate::i18n::tr("Click to show or hide it. Right-click to choose what it draws."));
@@ -2053,17 +2075,13 @@ pub(crate) fn histogram(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         app.run_reported(ui.ctx(), "view.histogram.second", json!({}));
     }
     crate::widgets::context_menu(&second_resp, |ui| second_histogram_menu(app, ui));
-    let floating = app.ui.histogram_floating;
-    let (float_icon, float_label) = if floating { (Icon::SidebarRight, "Dock Histogram") } else { (Icon::PopOut, "Float Histogram") };
-    let float_tip = histogram_tip(app, ui, float_label, "view.histogram.float");
-    if histogram_icon(ui, float_rect, "histogram:float", float_icon, false, &float_tip).clicked() {
-        icon_clicked = true;
-        app.run_reported(ui.ctx(), "view.histogram.float", json!({"on": !floating}));
-    }
-    let fold_tip = histogram_tip(app, ui, "Hide Histogram", "view.histogram");
-    if histogram_icon(ui, fold_rect, "histogram:fold", Icon::ChevronUp, false, &fold_tip).clicked() {
-        icon_clicked = true;
-        app.run_reported(ui.ctx(), "view.histogram", json!({}));
+    if let Some([float_rect, fold_rect]) = float_fold {
+        icon_clicked |= float_button(app, ui, float_rect);
+        let fold_tip = histogram_tip(app, ui, "Hide Histogram", "view.histogram");
+        if histogram_icon(ui, fold_rect, "histogram:fold", Icon::ChevronUp, false, &fold_tip).clicked() {
+            icon_clicked = true;
+            app.run_reported(ui.ctx(), "view.histogram", json!({}));
+        }
     }
     if clicked && !menu_clicked && !icon_clicked {
         app.run_reported(ui.ctx(), "view.clipping", json!({}));
@@ -2201,15 +2219,14 @@ fn mode_button(ui: &egui::Ui, p: &egui::Painter, rect: Rect, salt: &str, mode: H
 }
 
 /// Where the parts of the panel's histogram go in the rectangle it was given, for the layout in use: the plot (and, in the new look,
-/// the well round it), the mode menu, the three toggles (second histogram, float, fold) and the line that reads the pointer or the
+/// the well round it), the mode menu, the second histogram's toggle, those that float and fold it (Compact only) and the line that reads the pointer or the
 /// EXIF, with the Original Photo box where the layout has one. Worked out once, before anything is drawn.
 struct HistogramGeometry {
     plot: Rect,
     well: Option<Rect>,
     menu: Rect,
     second: Rect,
-    float: Rect,
-    fold: Rect,
+    float_fold: Option<[Rect; 2]>,
     footer: Rect,
     original: Option<Rect>,
 }
@@ -2260,17 +2277,14 @@ impl HistogramGeometry {
         };
         let icon = vec2(20.0, 18.0);
         let y = menu.center().y;
-        let [second, float, fold] = if dense {
-            let x = menu.left() - 2.0 - icon.x / 2.0;
-            [0.0, 1.0, 2.0].map(|k| Rect::from_center_size(pos2(x - k * (icon.x + 2.0), y), icon))
+        // (Compact: all three before the mode menu, the fold leftmost)
+        let before = |k: f32| Rect::from_center_size(pos2(menu.left() - 2.0 - icon.x / 2.0 - k * (icon.x + 2.0), y), icon);
+        let (second, float_fold) = if dense {
+            (before(0.0), Some([before(1.0), before(2.0)]))
         } else {
-            let right = r.right() - crate::widgets::PAD_R - icon.x / 2.0;
-            [
-                Rect::from_center_size(pos2(menu.right() + 2.0 + icon.x / 2.0, y), icon),
-                Rect::from_center_size(pos2(right - icon.x - 2.0, y), icon),
-                Rect::from_center_size(pos2(right, y), icon),
-            ]
+            (Rect::from_center_size(pos2(menu.right() + 2.0 + icon.x / 2.0, y), icon), None)
         };
+        let buttons_left = before(2.0).left();
         // the colour under the pointer in the loupe, and the tonal zone the pointer is on, replace the EXIF strip while either is
         // there (the histogram's own readout comes first: it is what the pointer is on); centred in the room the mode selector
         // leaves, so the two never run into each other in a narrow panel (the new look: the reading row's middle, between the
@@ -2283,25 +2297,25 @@ impl HistogramGeometry {
                 + crate::look::Draw::of(ui).wide(crate::i18n::tr("Original Photo"))
                 + s.grid.gutter;
             let mid = r.bottom() - s.grid.reading_row / 2.0;
-            Rect::from_min_max(pos2(from, mid - 13.0), pos2((fold.left() - s.grid.pad).max(from + 1.0), mid + 13.0))
+            Rect::from_min_max(pos2(from, mid - 13.0), pos2((buttons_left - s.grid.pad).max(from + 1.0), mid + 13.0))
         } else if dense {
             // the EXIF line across the whole width, over the options row
             Rect::from_min_max(pos2(r.left(), r.bottom() - options - 26.0), pos2(r.right(), r.bottom() - options))
         } else {
-            Rect::from_min_max(pos2(second.right() + 4.0, r.bottom() - 26.0), pos2(float.left() - 4.0, r.bottom()))
+            Rect::from_min_max(pos2(second.right() + 4.0, r.bottom() - 26.0), pos2(r.right() - crate::widgets::PAD_R, r.bottom()))
         };
         let original = if let Some(s) = look {
             let mid = r.bottom() - s.grid.reading_row / 2.0;
             Some(Rect::from_min_max(
                 pos2(r.left() + s.grid.margin, mid - s.grid.control_h / 2.0),
-                pos2(fold.left() - 4.0, mid + s.grid.control_h / 2.0),
+                pos2(buttons_left - 4.0, mid + s.grid.control_h / 2.0),
             ))
         } else if dense {
-            Some(Rect::from_min_max(pos2(r.left() + crate::widgets::PAD_L, r.bottom() - options), pos2(fold.left() - 4.0, r.bottom())))
+            Some(Rect::from_min_max(pos2(r.left() + crate::widgets::PAD_L, r.bottom() - options), pos2(buttons_left - 4.0, r.bottom())))
         } else {
             None
         };
-        HistogramGeometry { plot, well, menu, second, float, fold, footer, original }
+        HistogramGeometry { plot, well, menu, second, float_fold, footer, original }
     }
 }
 

@@ -423,14 +423,19 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
         "ui.clickWidget" | "ui.dragWidget" | "ui.hoverWidget" => {
             let Some(id) = s("id") else { return err("missing `id`") };
             let Some(r) = widget_rect(app, id) else { return err(format!("no widget `{id}` on screen (see ui.widgets)")) };
-            // a widget laid out past the window's edge (a panel scrolled away from it) can't take a pointer
-            // event: say so instead of answering ok for a click that lands on nothing
-            if !ctx.content_rect().intersects(r) {
-                return err(format!("widget `{id}` is outside the window (scrolled out of view): scroll it into view first (ui.scroll)"));
-            }
             let m = modifiers(p);
             // optional relative position inside the widget (0..1)
             let at = egui::pos2(r.left() + r.width() * f("fx").unwrap_or(0.5) as f32, r.top() + r.height() * f("fy").unwrap_or(0.5) as f32);
+            // a point the widget does not show: say so instead of answering ok for a press that lands on
+            // something else, or on nothing
+            let gesture = match req.method.as_str() {
+                "ui.clickWidget" => crate::reach::Gesture::Click,
+                "ui.dragWidget" => crate::reach::Gesture::Drag,
+                _ => crate::reach::Gesture::Hover,
+            };
+            if let Some(why) = crate::reach::hidden(ctx, r, at, gesture) {
+                return err(format!("widget `{id}` is hidden at that point, {why}: scroll it into view (ui.scroll) or pick another fx/fy"));
+            }
             if req.method == "ui.hoverWidget" {
                 app.synthetic.push(egui::Event::PointerMoved(at));
             } else if req.method == "ui.clickWidget" {
@@ -690,8 +695,24 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
                         let ids: Vec<&str> = ids.iter().filter_map(Value::as_str).take(64).collect();
                         u.only_sections_open(&ids);
                     }
-                    // the sections' folds now live in `sidebar`; the Classic panels' `panel:*` folds stay
-                    u.collapsed_sidebar.retain(|id| crate::sidebar::SidebarSection::from_id(id).is_none());
+                    // `histogram`, as scripts set it: folded or unfolded in both modules that have one
+                    if p.get("histogram").is_some_and(Value::is_boolean) {
+                        u.columns.values_mut().for_each(|c| c.histogram = None);
+                    } else if u.module != app.ui.module {
+                        // (a module changed here is changed as a switch does it)
+                        let to = std::mem::replace(&mut u.module, app.ui.module);
+                        u.swap_histogram(to);
+                        u.module = to;
+                    }
+                    // (`singlePanel: true` is adopted below; off is not in the state a script's object is laid over)
+                    if p.get("singlePanel").and_then(Value::as_bool) == Some(false) {
+                        let module = u.module;
+                        for column in crate::module::columns().filter(|c| c.module == module) {
+                            u.set_solo(column.name, false);
+                        }
+                    }
+                    // the sections' folds live in `sidebar` and the panels' in `columns`, as do older names a script sets
+                    u.adopt_panel_folds();
                     // a script's values get the same range checks as a settings file's
                     u.clamp_ranges();
                     u.toasts = app.ui.toasts.clone();

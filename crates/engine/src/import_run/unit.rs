@@ -150,7 +150,7 @@ pub enum Supply {
     Failed(lcc_catalog::imports::FailKind),
 }
 
-/// Whoever makes units for a run (the Lightroom reader in PR 2; the synthetic driver in the tests).
+/// Whoever makes units for a run (the Lightroom reader; the synthetic driver in the tests).
 pub trait UnitSource {
     /// Units from `ask.cursor` on, each made from the library **as it is during this call**, one unit for a record (and a photo
     /// of the library in one unit at most: a second would replace what the first made). Asked again for the same cursor when a unit went stale (its `live` record changed, an

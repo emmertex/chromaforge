@@ -778,10 +778,14 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     });
     // While the Masking panel is open, a plain H toggles the mask pins (View > Show Mask Pins)
     // instead of opening Remove; a Remove key moved elsewhere still opens it. The full-screen
-    // preview and a hidden tools panel show no panel, so H keeps its own binding there.
+    // preview and a hidden tools panel show no panel, so H keeps its own binding there. So does a
+    // column off screen where H is the Remove key (the Modern layout has no right column to hide);
+    // where it isn't, the pins are all H does.
+    let pins = app.ui.modern.enabled || crate::module::edge_visible(app, crate::module::Edge::Right) || !fire.iter().any(|f| f == "panel.remove");
     if h_press
         && tool_panel(app) == crate::state::RightPanel::Masking
         && !app.ui.fullscreen
+        && pins
         && crate::docking::exposed(app, crate::docking::Panel::Tools)
     {
         let _ = app.run("view.maskPins", json!({}));
@@ -791,6 +795,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
     if h_press
         && tool_panel(app) == crate::state::RightPanel::Remove
         && !app.ui.fullscreen
+        && pins
         && crate::docking::exposed(app, crate::docking::Panel::Tools)
     {
         let _ = app.run("view.spotPins", json!({}));

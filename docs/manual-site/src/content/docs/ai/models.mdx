@@ -15,6 +15,7 @@ import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 - **Object masks use**: Automatic (SAM 3 if installed, else SAM 2.1), SAM 3, or SAM 2.1.
 - **Sky, Landscape and People masks use**: Photo analysis (default, no download) or EoMT.
 - **SAM 3 model folder**: choose another drive, or point at a folder that already has the files.
+- **A model that can't be loaded** (damaged files, or files from another version) is reported on screen with the reason. Until it is fixed, Subject and Background masks use the built-in method, Sky and Landscape masks the photo analysis, Depth Range masks select nothing, and AI search stops working. Delete the folder the message names (for the search model, remove the model in **AI Models**), then download it again.
 - Denoise and upscaler models, faces and the search model have their own sections: Settings ▸ **AI Denoise**, **Faces**, and the Semantic search section of **AI Models**.
 
 ## Models

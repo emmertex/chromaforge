@@ -112,6 +112,21 @@ fn read_total_ram() -> Option<usize> {
     lcc_sysmem::total_memory().map(|b| usize::try_from(b).unwrap_or(usize::MAX))
 }
 
+/// Physical memory other programs don't hold right now (bytes); `None` where it can't be told.
+pub fn free_memory() -> Option<u64> {
+    lcc_sysmem::free_memory()
+}
+
+/// What work done only ahead of time leaves free for other programs: 4 GB, or an eighth of a larger computer's memory.
+pub fn reserve_for_others() -> u64 {
+    total_ram().map_or(0, |ram| ram as u64 / 8).max(4 << 30)
+}
+
+/// Whether the system says it is short of memory (where it says so at all).
+pub fn under_pressure() -> bool {
+    lcc_sysmem::pressure().is_some_and(|p| p.level != lcc_sysmem::Pressure::Normal)
+}
+
 static BUDGET: AtomicUsize = AtomicUsize::new(0);
 
 pub fn budget() -> usize {

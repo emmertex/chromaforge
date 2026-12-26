@@ -124,16 +124,27 @@ pub fn flatten(measurement: &mut ChartMeasurement, falloff: &Falloff, layout: La
     }
 }
 
-/// Per-channel glare offset via `slope * Y + offset` fit on unclipped neutrals (`|a*|, |b*| < 4`, `0 < rgb < 0.95`).
+/// Whether a patch of reference colour `lab` is one of the chart's greys (`|a*|, |b*| < 4`).
+fn is_grey(lab: Vec3) -> bool {
+    lab.v[1].abs() < 4.0 && lab.v[2].abs() < 4.0
+}
+
+/// Whether one or more of the chart's greys are too bright to read ([`ChartMeasurement::clipped`]).
+fn grey_is_blown(measurement: &ChartMeasurement) -> bool {
+    (0..measurement.camera_rgb.len()).any(|i| measurement.is_clipped(i) && is_grey(measurement.reference_lab(i)))
+}
+
+/// Per-channel glare offset via `slope * Y + offset` fit on unclipped neutrals (`|a*|, |b*| < 4`, `0 < rgb < 0.95`, not
+/// [`ChartMeasurement::clipped`]).
 /// Negative offsets clamp to `0.0`; returns `None` if `< 4` neutrals or singular.
 pub fn glare(measurement: &ChartMeasurement) -> Option<Vec3> {
     let mut points: Vec<(f64, [f64; 3])> = Vec::new();
     for (index, rgb) in measurement.camera_rgb.iter().enumerate() {
         let lab = measurement.reference_lab(index);
-        if lab.v[1].abs() >= 4.0 || lab.v[2].abs() >= 4.0 {
+        if !is_grey(lab) {
             continue;
         }
-        if rgb.v.iter().any(|c| !c.is_finite() || *c >= 0.95 || *c <= 0.0) {
+        if measurement.is_clipped(index) || rgb.v.iter().any(|c| !c.is_finite() || *c >= 0.95 || *c <= 0.0) {
             continue;
         }
         let y = ((lab.v[0] + 16.0) / 116.0).powi(3);
@@ -167,17 +178,17 @@ pub fn remove_glare(measurement: &mut ChartMeasurement, offset: Vec3) {
     }
 }
 
-/// `max(G / Y) / min(G / Y)` over unclipped neutrals (`|a*|, |b*| < 4`, `0 < rgb < 0.95`); `1.0` = linear, `None` if `< 4`.
+/// `max(G / Y) / min(G / Y)` over unclipped neutrals (`|a*|, |b*| < 4`, `0 < rgb < 0.95`, not [`ChartMeasurement::clipped`]); `1.0` = linear, `None` if `< 4`.
 pub fn ramp_spread(measurement: &ChartMeasurement) -> Option<f64> {
     let mut lo = f64::INFINITY;
     let mut hi = 0.0f64;
     let mut n = 0;
     for (index, rgb) in measurement.camera_rgb.iter().enumerate() {
         let lab = measurement.reference_lab(index);
-        if lab.v[1].abs() >= 4.0 || lab.v[2].abs() >= 4.0 {
+        if !is_grey(lab) {
             continue;
         }
-        if rgb.v.iter().any(|c| !c.is_finite() || *c >= 0.95 || *c <= 0.0) {
+        if measurement.is_clipped(index) || rgb.v.iter().any(|c| !c.is_finite() || *c >= 0.95 || *c <= 0.0) {
             continue;
         }
         let y = ((lab.v[0] + 16.0) / 116.0).powi(3);
@@ -200,6 +211,8 @@ pub struct EvenOut {
     pub before: Option<f64>,
     pub after: Option<f64>,
     pub kept: bool,
+    /// One or more greys are too bright to read: the rest can't tell whether a correction helps, so none is applied.
+    pub grey_blown: bool,
 }
 
 impl EvenOut {
@@ -214,7 +227,9 @@ impl EvenOut {
             None => "glare: too few unclipped neutral patches".into(),
         });
         let show = |v: Option<f64>| v.map_or("?".into(), |v| format!("{v:.2}"));
-        lines.push(if self.kept {
+        lines.push(if self.grey_blown {
+            "the light across the chart was left as it is, because the brightest grey patches could not be read".into()
+        } else if self.kept {
             format!("neutral ramp {} -> {} of linear: correction kept", show(self.before), show(self.after))
         } else {
             format!("neutral ramp {} -> {}: the light is not a plane with even glare here; correction discarded", show(self.before), show(self.after))
@@ -223,7 +238,8 @@ impl EvenOut {
     }
 }
 
-/// Apply [`falloff`]+[`flatten`] then [`glare`]+[`remove_glare`]; commits only if `after < before && after <= KEEP_SPREAD`.
+/// Apply [`falloff`]+[`flatten`] then [`glare`]+[`remove_glare`]; commits only if `after < before && after <= KEEP_SPREAD`
+/// and no grey is too bright to read: the darker greys alone accept corrections that make the profile worse.
 pub fn even_out(frame: &RawFrame, corners: &ChartCorners, layout: Layout, measurement: &mut ChartMeasurement) -> EvenOut {
     let before = ramp_spread(measurement);
     let mut corrected = measurement.clone();
@@ -236,11 +252,12 @@ pub fn even_out(frame: &RawFrame, corners: &ChartCorners, layout: Layout, measur
         remove_glare(&mut corrected, g);
     }
     let after = ramp_spread(&corrected);
-    let kept = matches!((before, after), (Some(b), Some(a)) if a < b && a <= KEEP_SPREAD);
+    let grey_blown = grey_is_blown(measurement);
+    let kept = !grey_blown && matches!((before, after), (Some(b), Some(a)) if a < b && a <= KEEP_SPREAD);
     if kept {
         *measurement = corrected;
     }
-    EvenOut { falloff, glare, before, after, kept }
+    EvenOut { falloff, glare, before, after, kept, grey_blown }
 }
 
 fn fit_plane(samples: &[(f64, f64, f64)]) -> Option<[f64; 3]> {
@@ -388,6 +405,52 @@ mod tests {
         assert!(!out.kept);
         assert_eq!(m.camera_rgb.len(), copy.camera_rgb.len());
         assert_eq!(out.describe().len(), 3);
+    }
+
+    /// `frame` with patch `index` too bright to read.
+    fn with_blown(frame: &RawFrame, corners: &ChartCorners, layout: Layout, index: usize) -> RawFrame {
+        let (centre, half) = (corners.patch_centre(layout, index), corners.patch_extent(layout, 0.8));
+        let mut data = frame.pixels().to_vec();
+        for y in (centre[1] - half[1]) as usize..(centre[1] + half[1]) as usize {
+            for x in (centre[0] - half[0]) as usize..(centre[0] + half[0]) as usize {
+                data[y * frame.width + x] = [1.08; 3];
+            }
+        }
+        RawFrame::from_rgb(frame.width, frame.height, data).expect("well formed")
+    }
+
+    #[test]
+    fn the_light_is_left_as_it_is_when_a_grey_patch_is_blown() {
+        let chart = &reference::SPYDERCHECKR_24;
+        let corners = ChartCorners::from_rect(60.0, 40.0, 240.0, 360.0);
+        let layout = frame_layout(chart.layout, 0);
+        let uneven = lit_frame(&corners, chart, 0.2, 0.015);
+        let brightest = |grey: bool| {
+            let lab = |i: usize| chart.patches[i].lab;
+            let of_kind = |i: &usize| is_grey(Vec3::new(lab(*i)[0], lab(*i)[1], lab(*i)[2])) == grey;
+            (0..chart.patches.len()).filter(of_kind).max_by(|a, b| lab(*a)[0].total_cmp(&lab(*b)[0])).expect("a patch")
+        };
+        let evened = |frame: &RawFrame| {
+            let read = reference::measure_rotated(frame, chart, &corners, 0.56, 0);
+            let mut m = read.clone();
+            let out = even_out(frame, &corners, layout, &mut m);
+            (read, m, out)
+        };
+        let left = "the light across the chart was left as it is, because the brightest grey patches could not be read";
+
+        let (read, m, out) = evened(&with_blown(&uneven, &corners, layout, brightest(true)));
+        assert!(matches!((out.before, out.after), (Some(b), Some(a)) if a < b && a <= KEEP_SPREAD), "the greys left would accept it: {out:?}");
+        assert!(out.grey_blown && !out.kept, "{out:?}");
+        assert!(m.camera_rgb.iter().zip(&read.camera_rgb).all(|(a, b)| a.v == b.v), "every patch as it was read");
+        assert!(out.describe().iter().any(|l| l == left), "{:?}", out.describe());
+
+        // without the blown patch, and with a blown colour, the light is evened out as ever
+        for frame in [uneven.clone(), with_blown(&uneven, &corners, layout, brightest(false))] {
+            let (read, m, out) = evened(&frame);
+            assert!(out.kept && !out.grey_blown, "{out:?}");
+            assert!(m.camera_rgb.iter().zip(&read.camera_rgb).any(|(a, b)| a.v != b.v));
+            assert!(!out.describe().iter().any(|l| l == left));
+        }
     }
 
     #[test]

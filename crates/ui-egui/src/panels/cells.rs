@@ -169,7 +169,8 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
                 _ => None,
             };
             if let Some(cmd) = panel {
-                let _ = app.run(cmd, json!({}));
+                // a click on the badge asks to see the panel it opens
+                let _ = app.run(cmd, json!({"show": true}));
             }
             if key == "gps" {
                 let _ = app.run("module.map", json!({}));
@@ -319,9 +320,12 @@ pub fn view_options(app: &mut LccApp, ui: &mut egui::Ui) {
     if crate::dialog_frame::in_form(ui) && crate::look::dense(ui).is_some() {
         // the new look: a card, and the two cell styles as joined keys
         crate::dialog_frame::group_begin(ui, Some("Grid View Style"));
-        let g = crate::look::style_of(ui).grid;
+        let style = crate::look::style_of(ui);
+        let g = style.grid;
         let names = [crate::i18n::tr("Compact Cells").to_string(), crate::i18n::tr("Expanded Cells").to_string()];
-        let each = names.iter().map(|n| n.chars().count() as f32 * 6.0 + 2.0 * g.pad).fold(g.number_w, f32::max);
+        let font = egui::FontId::proportional(style.text.body);
+        let wide = |n: &String| ui.painter().layout_no_wrap(n.clone(), font.clone(), style.ink).size().x.ceil() + 2.0 * (g.pad + g.line);
+        let each = names.iter().map(wide).fold(g.number_w, f32::max).min(ui.available_width() / 2.0);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(each * 2.0, g.control_h), egui::Sense::hover());
         for (i, id) in ["radio:viewOptions.compact", "radio:viewOptions.expanded"].into_iter().enumerate() {
             register(ui.ctx(), id, egui::Rect::from_min_size(rect.min + egui::vec2(each * i as f32, 0.0), egui::vec2(each, rect.height())));

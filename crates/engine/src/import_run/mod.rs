@@ -7,7 +7,7 @@
 //! [`ImportRun`] guard of [`crate::import_turn`], so nothing else replaces the library while it lives; dropping it ends the
 //! run, and the import reads as interrupted at the next open.
 //!
-//! # For whoever makes the units (PR 2 is written against this)
+//! # For whoever makes the units
 //!
 //! Implement [`UnitSource`]; the rest of the interface is in [`unit`]. In short:
 //!

@@ -362,12 +362,12 @@ fn back_cancels_the_marketplace_signer_question_then_closes_the_marketplace() {
     assert!(h.app.ui.modern.group.is_some(), "Back leaves the card behind the Marketplace open");
 }
 
-/// Back closes the Edit In windows and the Immich, sync and tethering questions as Esc does, each
+/// Back closes the Edit In and plug-in windows and the Immich, sync and tethering questions as Esc does, each
 /// by its own way out, and leaves what is behind them alone.
 #[test]
-fn back_closes_the_edit_in_immich_sync_and_tethering_windows() {
+fn back_closes_the_edit_in_immich_sync_tethering_and_plugin_windows() {
     type Step = fn(&mut Headless);
-    let windows: [(&str, Step); 5] = [
+    let windows: [(&str, Step); 8] = [
         ("Edit In Presets", |h| drop(exec(h, "dialog.editInPresets", json!({})))),
         ("Edit Photo", |_| crate::edit_in::ask_for_test()),
         ("Edited Version Saved Again", |h| crate::panels::connections::ask_resave(h.app.session.active().unwrap().0)),
@@ -377,6 +377,9 @@ fn back_closes_the_edit_in_immich_sync_and_tethering_windows() {
                 "catalogue": {"name": "Main", "photos": 0, "unkeyed": 0, "group": group, "collections": [], "undecided": [{"album": 7, "name": "New"}]}}));
         }),
         ("Tethered Capture Settings", |h| drop(exec(h, "tether.start", json!({})))),
+        ("Plug-in Manager", |h| drop(exec(h, "plugins.manager", json!({"open": true})))),
+        ("Install Plug-in", |h| crate::panels::plugins::show_for_test(&h.view.ctx, "approve")),
+        ("A plug-in's own window", |h| crate::panels::plugins::show_for_test(&h.view.ctx, "dialog")),
     ];
     for (name, open) in windows {
         let mut h = develop([800.0, 1280.0]);

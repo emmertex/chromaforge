@@ -1679,6 +1679,29 @@ fn a_service_keeps_one_asset_per_photo_across_its_collections() {
     let link_b = s.catalog.remote_of(lcc_catalog::PhotoId(ids[0])).find(|r| r.account_id.ends_with(&format!("/{}", b.0))).unwrap();
     assert_eq!(link_b.remote_id, "r:as-2+u:r");
 
+    // Mark to Republish asks for a new render, even though B has the photo up to date
+    s.execute("publish.markToRepublish", &json!({"collection": a.0, "ids": ids})).unwrap();
+    let log = run_one_asset(&mut s, a, ("r:as-4+u:r", Some("as-2")));
+    assert_eq!(log, vec![format!("publish {} after Some(\"r:as-2+u:r\")", ids[0])], "rendered, not reused");
+    assert_eq!(status(&mut s, b)["published"], json!([ids[0]]), "and B follows the new render");
+
+    // a link without a fingerprint to another asset than B's (as the Lightroom publish import leaves a photo Lightroom
+    // would re-publish) still reuses B's: one asset, not a new render beside it
+    let acct_a = s.catalog.remote_of(lcc_catalog::PhotoId(ids[0])).find(|r| r.account_id.ends_with(&format!("/{}", a.0))).unwrap().account_id.clone();
+    s.apply_system(lcc_catalog::Catalog::link_remote_op(lcc_catalog::RemoteIdentity {
+        photo_id: lcc_catalog::PhotoId(ids[0]),
+        service: lcc_publish::SERVICE.into(),
+        account_id: acct_a,
+        remote_id: "r:lr-9".into(),
+        remote_checksum: None,
+        remote_updated_at: None,
+        last_synced_at: None,
+        sync_state: lcc_catalog::SyncState::Synced,
+    }))
+    .unwrap();
+    let log = run_one_asset(&mut s, a, ("never", None));
+    assert_eq!(log, vec![format!("reuse {} r:as-4+u:r after Some(\"r:lr-9\")", ids[0])], "B's asset reused");
+
     // a service that moved nothing leaves B as it was (modified, after another edit)
     s.execute("photo.rate", &json!({"rating": 2})).unwrap();
     run_one_asset(&mut s, a, ("r:as-3+u:r", None));

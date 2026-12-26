@@ -1,7 +1,10 @@
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
+use lcc_engine::export::{DngCompression, ExportFormat};
 use serde_json::json;
 
 use crate::LccApp;
+use crate::export_fit::{self, Kind};
+use crate::export_picture::{self, FileInfo, Wish};
 use crate::module::{Edge, Module, ModuleId, ModuleKey, PanelId};
 use crate::state::Dialog;
 use crate::theme::Tokens;
@@ -20,6 +23,10 @@ const COLUMN_MIN_W: f32 = 320.0;
 
 const COLUMN_MAX_SHARE: f32 = 0.7;
 const FOOTER_H: f32 = 48.0;
+
+const LABEL: &str = "label:exportSize";
+const NOTE: &str = "label:exportNote";
+const DEVELOPED: &str = "The preview shows the photo as developed.";
 
 #[derive(Clone)]
 struct Form {
@@ -112,7 +119,7 @@ impl Module for ExportModule {
 
         if !crate::module::edge_visible(app, Edge::Right) {
             let ids = targets(app);
-            preview(ui, app, &ids, area);
+            preview(ui, app, &ids, &form, area);
             ui.allocate_rect(area, Sense::hover());
             ui.data_mut(|d| d.insert_temp(form_id(), form));
             return;
@@ -134,7 +141,7 @@ impl Module for ExportModule {
         let preview_rect = Rect::from_min_max(area.min, pos2(area.right() - col_w, area.bottom()));
         let col_rect = Rect::from_min_max(pos2(preview_rect.right(), area.top()), area.max);
         let ids = targets(app);
-        preview(ui, app, &ids, preview_rect);
+        preview(ui, app, &ids, &form, preview_rect);
 
         ui.painter().rect_filled(col_rect, 0.0, t.chrome);
         let line = if drag.hovered() || drag.dragged() { t.accent } else { t.divider };
@@ -220,9 +227,9 @@ fn shown_id() -> egui::Id {
     egui::Id::new("export-module-shown")
 }
 
-/// One photo, whole, fitted to the area as it will be exported (crop and edits). With several, the
+/// One photo as it will be exported ([`draw_photo`]). With several, the
 /// active one first and arrows to the others under it.
-fn preview(ui: &mut egui::Ui, app: &mut LccApp, ids: &[lcc_catalog::PhotoId], rect: Rect) {
+fn preview(ui: &mut egui::Ui, app: &mut LccApp, ids: &[lcc_catalog::PhotoId], form: &Form, rect: Rect) {
     let t = Tokens::get(ui.ctx());
     register(ui.ctx(), "view:export:preview", rect);
     let p = ui.painter_at(rect);
@@ -235,6 +242,7 @@ fn preview(ui: &mut egui::Ui, app: &mut LccApp, ids: &[lcc_catalog::PhotoId], re
     };
     p.text(pos2(rect.left() + pad, rect.top() + pad), Align2::LEFT_TOP, caption, t.font(14.0), t.text_dim);
     if n == 0 {
+        app.export_picture.forget();
         return;
     }
     let active = app.session.active();
@@ -268,35 +276,108 @@ fn preview(ui: &mut egui::Ui, app: &mut LccApp, ids: &[lcc_catalog::PhotoId], re
     ui.data_mut(|d| d.insert_temp(shown_id(), Shown { ids: shown_ids, active, at }));
     if let Some(id) = ids.get(at) {
         p.rect_filled(area, 4.0, t.chrome);
-        draw_photo(&p, app, *id, area.shrink(6.0));
+        draw_photo(ui, &p, app, *id, form, area.shrink(6.0));
     }
 }
 
-fn draw_photo(p: &egui::Painter, app: &mut LccApp, id: lcc_catalog::PhotoId, r: Rect) {
-    let ppp = p.ctx().pixels_per_point();
-    // the grid's picture stands in until the render is there
-    crate::panels::grid::request_thumb(app, id, (r.width().max(r.height()).max(120.0) * ppp) as usize, 8);
-    let w = (r.width() * ppp).max(8.0) as usize;
-    let h = (r.height() * ppp).max(8.0) as usize;
-    if let Some(job) = app.session.loupe_job(id, w, h, true).map(|job| job.with_display_fit(w, h)) {
-        app.renderer.request(crate::render::Slot::Main, job, 60);
+/// Under the picture: its label and, where needed, a note.
+const LABEL_H: f32 = 22.0;
+const NOTE_H: f32 = 40.0;
+
+/// What the picture of photo `id` is to be in `room`, or why the export has none.
+fn wish(app: &LccApp, id: lcc_catalog::PhotoId, form: &Form, room: Rect, ppp: f32) -> Option<Result<(Wish, Option<&'static str>), String>> {
+    let p = app.session.catalog.photo(id)?;
+    let mut opts = lcc_engine::export::ExportOptions { resize: (!form.full_size).then_some(form.resize), limit_kb: None, ..form.opts.clone() };
+    let size: [usize; 2] = lcc_engine::export::written_size(p, &opts).into();
+    let video = lcc_engine::export::is_video_clip(p);
+    let (mut kind, mut note, mut picture) = (Kind::Picture, video.then_some(crate::export_preview::VIDEO), size);
+    if !opts.format.is_rendered() {
+        if opts.format == ExportFormat::Dng {
+            if p.kind != lcc_catalog::MediaKind::Raw {
+                return Some(Err(crate::i18n::tr("DNG export needs a raw photo").to_string()));
+            }
+            kind = if opts.dng_compression == DngCompression::Lossy { Kind::LossyDng } else { Kind::RawDng };
+            note = Some(DEVELOPED);
+        } else {
+            kind = Kind::Original;
+            note = Some(crate::export_preview::FILE_COPIED);
+        }
+        // the file is not the picture: the photo as developed, without what only a rendered file gets
+        opts = lcc_engine::export::ExportOptions { format: ExportFormat::Jpeg, resize: None, hdr: false, ..Default::default() };
+        picture = lcc_engine::export::output_size(p, &opts).into();
     }
-    let shown: Option<(egui::TextureId, [usize; 2])> = app
-        .renderer
-        .textures
-        .get(&crate::render::Slot::Main)
-        .filter(|t| t.photo == id && t.quick.is_none())
-        .map(|t| (t.id(), t.size))
-        .or_else(|| app.renderer.thumb(id).map(|t| (t.id(), t.size)));
-    let Some((tex, [w, h])) = shown else {
-        p.rect_filled(r, 0.0, Color32::from_gray(60));
-        return;
+    let placed = export_fit::place(picture, room, ppp);
+    let edge = export_fit::render_edge(picture, placed.px);
+    let file = FileInfo { kind, size, picture };
+    Some(Ok((Wish { photo: id, opts, edge, px: placed.px, file }, note)))
+}
+
+/// The photo as the export writes it, never enlarged, with the file's size beside it. Until it is rendered, a new
+/// photo shows its thumbnail and the same photo keeps the picture it had.
+fn draw_photo(ui: &egui::Ui, p: &egui::Painter, app: &mut LccApp, id: lcc_catalog::PhotoId, form: &Form, r: Rect) {
+    let t = Tokens::get(ui.ctx());
+    let ctx = ui.ctx().clone();
+    let ppp = ctx.pixels_per_point();
+    let under_it = if form.opts.format.is_rendered() && !app.session.catalog.photo(id).is_some_and(|p| lcc_engine::export::is_video_clip(p)) {
+        LABEL_H
+    } else {
+        LABEL_H + NOTE_H
     };
-    let aspect = w.max(1) as f32 / h.max(1) as f32;
-    let fit = if r.width() / r.height().max(1.0) > aspect { vec2(r.height() * aspect, r.height()) } else { vec2(r.width(), r.width() / aspect) };
-    let at = Rect::from_center_size(r.center(), fit);
-    register(p.ctx(), format!("image:export:{}", id.0), at);
-    p.image(tex, at, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    let room = Rect::from_min_max(r.min, pos2(r.right(), (r.bottom() - under_it).max(r.top() + 1.0)));
+    let say = |text: String, color: Color32, top: f32, widget: &str| {
+        let galley = p.layout(text, t.font(12.5), color, r.width().max(60.0));
+        let at = Rect::from_min_size(pos2(r.center().x - galley.size().x / 2.0, top), galley.size());
+        p.galley(at.min, galley, color);
+        register(&ctx, widget.to_string(), at);
+    };
+    let (wish, note) = match wish(app, id, form, room, ppp) {
+        None => return,
+        Some(Err(why)) => {
+            app.export_picture.forget();
+            say(why, t.text_dim, room.center().y, NOTE);
+            return;
+        }
+        Some(Ok(w)) => w,
+    };
+    let file = wish.file;
+    let paused = matches!(app.ui.dialog, Some(Dialog::Export { .. })) || app.session.activity.list().iter().any(|a| a.batch && a.kind == "export");
+    export_picture::update(app, &ctx, wish, paused);
+
+    let failed = app.export_picture.error().map(str::to_string);
+    let shown = app.export_picture.shown.as_ref().filter(|s| s.photo == id && failed.is_none()).map(|s| (s.tex.id(), s.file));
+    // the label and the picture always describe the same file
+    let (tex, file, ready) = match shown {
+        Some((tex, file)) => (Some(tex), file, true),
+        None => {
+            // the grid's picture stands in until the render is there
+            crate::panels::grid::request_thumb(app, id, (room.width().max(room.height()).max(120.0) * ppp) as usize, 8);
+            (app.renderer.thumb(id).map(|t| t.id()).filter(|_| failed.is_none()), file, false)
+        }
+    };
+    let at = export_fit::place(file.picture, room, ppp);
+    let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    match (tex, &failed) {
+        (Some(tex), _) => {
+            p.image(tex, at.rect, full, Color32::WHITE);
+            register(&ctx, format!("image:export:{}", id.0), at.rect);
+        }
+        (None, None) => {
+            p.rect_filled(at.rect, 0.0, Color32::from_gray(60));
+        }
+        (None, Some(e)) => say(e.clone(), t.text_dim, room.center().y, NOTE),
+    }
+    let mut under = if failed.is_some() { room.bottom() } else { at.rect.bottom() } + 4.0;
+    if failed.is_none() {
+        let mut line = export_fit::label(file.kind, file.size, at.scale);
+        if !ready || app.export_picture.waiting() {
+            line = format!("{line} · {}", crate::i18n::tr("Loading preview…"));
+        }
+        say(line, t.text, under, LABEL);
+        under += LABEL_H;
+    }
+    if let Some(note) = note {
+        say(crate::i18n::tr(note).to_string(), t.text_dim, under, NOTE);
+    }
 }
 
 #[cfg(test)]
@@ -375,5 +456,159 @@ mod tests {
         h.app.run("app.exportFolder", json!({"dir": "/pics/default"})).unwrap();
         h.settle(SETTLE);
         assert_eq!(shown_folder(&h), "/pics/default");
+    }
+
+    /// The Export module on the demo library at `ppp`, its form changed by `set`.
+    fn module_at(ppp: f32, set: impl FnOnce(&mut Form)) -> Headless {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), Default::default());
+        app.ui.modern.enabled = false;
+        let mut h = Headless::new(app, [1400.0, 900.0], ppp);
+        h.app.run("module.export", json!({})).unwrap();
+        h.settle(SETTLE);
+        h.step();
+        change(&mut h, set);
+        h.settle(SETTLE);
+        h.settle(SETTLE);
+        h
+    }
+
+    fn change(h: &mut Headless, set: impl FnOnce(&mut Form)) {
+        let mut form = h.view.ctx.data(|d| d.get_temp::<Form>(form_id())).expect("the module's settings are up");
+        set(&mut form);
+        h.view.ctx.data_mut(|d| d.insert_temp(form_id(), form));
+    }
+
+    fn long_edge(px: u32) -> impl FnOnce(&mut Form) {
+        move |f| {
+            f.opts.format = ExportFormat::Jpeg;
+            f.full_size = false;
+            f.resize = lcc_engine::export::Resize::long_edge(px);
+        }
+    }
+
+    /// The picture's size in screen pixels, its texture's and the line beside it.
+    fn seen(h: &Headless) -> ([f32; 2], [usize; 2], String) {
+        let id = h.app.session.active().unwrap();
+        let (_, at) = h.app.widgets.iter().find(|(w, _)| w.as_str() == format!("image:export:{}", id.0)).expect("a picture");
+        let ppp = h.view.ctx.pixels_per_point();
+        let tex = h.app.export_picture.shown.as_ref().expect("rendered").tex.size();
+        let line = h.painted_text().into_iter().find(|t| t.contains(" px")).expect("the size line");
+        ([at.width() * ppp, at.height() * ppp], tex, line)
+    }
+
+    #[test]
+    fn a_small_export_is_never_enlarged_at_any_windows_scaling() {
+        for ppp in [1.0, 1.25, 1.5] {
+            let h = module_at(ppp, long_edge(204));
+            let (screen, tex, line) = seen(&h);
+            assert_eq!(tex[0].max(tex[1]), 204, "{ppp}: {tex:?}");
+            assert!((screen[0] - tex[0] as f32).abs() < 0.01 && (screen[1] - tex[1] as f32).abs() < 0.01, "{ppp}: {screen:?} {tex:?}");
+            assert_eq!(line, format!("{} × {} px · 100 %", tex[0], tex[1]), "{ppp}");
+        }
+    }
+
+    #[test]
+    fn a_large_export_is_scaled_down_and_the_line_keeps_the_files_size() {
+        let h = module_at(1.25, long_edge(2048));
+        let (screen, tex, line) = seen(&h);
+        assert!(tex[0].max(tex[1]) < 2048, "scaled to the screen: {tex:?}");
+        assert!((screen[0] - tex[0] as f32).abs() < 0.01, "one texel on one screen pixel: {screen:?} {tex:?}");
+        assert!(line.starts_with("2048 × "), "{line}");
+        assert!(line.ends_with(" %") && !line.contains("· 100 %"), "{line}");
+    }
+
+    /// A slider being dragged asks for a new size every frame: nothing is rendered until it rests, and the picture
+    /// shown stays.
+    #[test]
+    fn a_changing_size_renders_once_and_keeps_the_old_picture_meanwhile() {
+        let mut h = module_at(1.0, long_edge(204));
+        let renders = h.app.export_picture.renders;
+        for px in [210, 220, 230, 240, 250] {
+            change(&mut h, long_edge(px));
+            h.step();
+            assert_eq!(seen(&h).1.into_iter().max(), Some(204), "the old picture");
+        }
+        h.settle(SETTLE);
+        h.step();
+        assert_eq!(seen(&h).1.into_iter().max(), Some(250));
+        assert_eq!(h.app.export_picture.renders, renders + 1);
+    }
+
+    #[test]
+    fn an_original_says_it_is_the_unchanged_file_with_its_own_size() {
+        let h = module_at(1.0, |f| f.opts.format = ExportFormat::Original);
+        let p = h.app.session.catalog.photo(h.app.session.active().unwrap()).unwrap();
+        let line = format!("Original file, unchanged · {} × {} px", p.width, p.height);
+        assert!(h.painted_text().contains(&line), "{line} in {:?}", h.painted_text());
+        assert!(h.painted_text().iter().any(|t| t.contains("exported unchanged")));
+    }
+
+    #[test]
+    fn leaving_the_tab_drops_the_picture() {
+        let mut h = module_at(1.0, long_edge(204));
+        assert!(h.app.export_picture.shown.is_some());
+        h.app.run("module.library", json!({})).unwrap();
+        h.step();
+        assert!(h.app.export_picture.shown.is_none() && !h.app.export_picture.busy);
+    }
+
+    /// The web build has no threads: the render runs on the UI thread, after a frame that says it is loading.
+    #[test]
+    fn without_threads_the_page_says_it_is_loading_and_then_has_its_picture() {
+        let mut app = LccApp::new(lcc_engine::Session::with_demo(), Default::default());
+        app.ui.modern.enabled = false;
+        app.export_picture.run_inline = true;
+        let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+        h.app.run("module.export", json!({})).unwrap();
+        for _ in 0..120 {
+            if h.app.export_picture.waiting() {
+                break;
+            }
+            h.step();
+        }
+        assert!(h.app.export_picture.waiting() && h.app.export_picture.shown.is_none());
+        assert!(h.painted_text().iter().any(|t| t.contains("Loading preview…")), "{:?}", h.painted_text());
+        h.settle(SETTLE);
+        h.step();
+        assert!(!h.app.export_picture.waiting() && h.app.export_picture.shown.is_some());
+        assert!(!h.painted_text().iter().any(|t| t.contains("Loading preview…")));
+    }
+
+    /// A render in progress is left alone by what does not change its picture; an edit of the photo renders again.
+    #[test]
+    fn only_what_changes_the_picture_cancels_or_repeats_its_render() {
+        let mut h = module_at(1.0, long_edge(204));
+        let gate = Arc::new(Mutex::new(()));
+        h.app.export_picture.hold = Some(gate.clone());
+        let held = gate.lock().unwrap();
+        change(&mut h, long_edge(300));
+        for _ in 0..120 {
+            if h.app.export_picture.cancelled().is_some() {
+                break;
+            }
+            h.step();
+        }
+        let renders = h.app.export_picture.renders;
+        let (shown, other) = (h.app.session.active().unwrap(), h.app.session.visible_cloned()[1]);
+        let revision = h.app.session.catalog.revision;
+        h.app.run("photo.rate", json!({"rating": 3, "ids": [other.0]})).unwrap();
+        h.app.run("photo.rate", json!({"rating": 4, "ids": [shown.0]})).unwrap();
+        h.app.run("album.create", json!({"name": "while it renders"})).unwrap();
+        assert!(h.app.session.catalog.touched_since(revision).is_none(), "a broad change");
+        for _ in 0..30 {
+            h.step();
+        }
+        assert_eq!(h.app.export_picture.cancelled(), Some(false), "still the same render");
+        drop(held);
+        h.settle(SETTLE);
+        h.step();
+        assert_eq!(seen(&h).1.into_iter().max(), Some(300));
+        assert_eq!(h.app.export_picture.renders, renders);
+        h.app.run("develop.set", json!({"control": "light.exposure", "value": 0.7})).unwrap();
+        for _ in 0..30 {
+            h.step();
+        }
+        h.settle(SETTLE);
+        assert_eq!(h.app.export_picture.renders, renders + 1);
     }
 }

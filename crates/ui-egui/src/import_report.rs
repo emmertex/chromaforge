@@ -5,6 +5,7 @@
 //! group, and copies or saves the full list; File ▸ More Imports ▸ Import Warnings… opens it again.
 //! Fork-owned.
 
+use crate::dialog_window::HoldWidth as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{RichText, vec2};
@@ -354,19 +355,15 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let Some(report) = app.import_report.as_mut().filter(|r| r.open) else { return };
     let t = Tokens::get(ctx);
     let id = egui::Id::new("import-warnings");
-    let mut open = true;
+    let mut open = !crate::dialog_frame::esc_closes_in(false, app.text_focus, ctx, id);
     let mut chosen: Option<Vec<u64>> = None;
     let (mut copy, mut save, mut close) = (false, false, false);
     let mut closed = false;
     let shown = egui::Window::new(tr("Import Warnings"))
-        .id(id)
         .title_bar(false)
         .frame(crate::dialog_frame::card_frame(ctx))
         .collapsible(false)
-        .default_width(560.0)
-        .pivot(egui::Align2::CENTER_CENTER)
-        .default_pos(ctx.content_rect().center())
-        .max_height(crate::dialog_frame::max_window_height(ctx))
+        .held(crate::dialog_window::Kind::Content, id, 560.0)
         .show(ctx, |ui| {
             closed = crate::dialog_frame::card_header(ui, tr("Import Warnings"), Some("import-warnings:close"));
             let mut layout = crate::dialog_frame::ModalLayout::begin(ui, id);

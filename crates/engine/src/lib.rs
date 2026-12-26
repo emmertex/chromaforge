@@ -133,6 +133,7 @@ pub mod linear_dng;
 pub mod link;
 pub mod logging;
 pub mod machine_test;
+pub mod mask_coverage;
 pub mod media;
 pub mod memory;
 pub mod merge;
@@ -195,6 +196,7 @@ mod source_colour;
 mod source_colour_scan;
 pub mod source_report;
 pub mod source_rules;
+pub mod sparse_read;
 pub mod spill;
 pub mod subject_store;
 pub mod sync;
@@ -3661,6 +3663,8 @@ mod tests_backup_task;
 #[cfg(test)]
 mod tests_brightness;
 #[cfg(test)]
+mod tests_browse_hashes;
+#[cfg(test)]
 mod tests_browse_profile;
 #[cfg(test)]
 mod tests_cache_keys;
@@ -3731,6 +3735,8 @@ mod tests_export_metadata_custom;
 mod tests_export_new_files;
 #[cfg(test)]
 mod tests_export_privacy;
+#[cfg(test)]
+mod tests_export_small_source;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_export_video;
@@ -3854,6 +3860,9 @@ mod tests_merge;
 mod tests_ml;
 #[cfg(test)]
 mod tests_model_keys;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_model_refused;
 #[cfg(test)]
 mod tests_move_to_share;
 #[cfg(test)]

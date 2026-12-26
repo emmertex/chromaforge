@@ -508,7 +508,9 @@ fn no_command_that_the_overlay_reports_also_toasts_when_run_with_no_parameters()
             continue;
         }
         reported.push(spec.id.to_owned());
-        if h.app.ui.toast().is_some() {
+        // (what a run left out is no change, so the overlay can't say it: the one message a reported command may add)
+        let left_out = spec.id == "spot.findFilmDust" && h.app.ui.toasts.iter().all(|t| t.text.starts_with("Find Film Dust left out"));
+        if h.app.ui.toast().is_some() && !left_out {
             problems.push(format!("{}: the overlay reports it, and it toasts: {:?}", spec.id, h.app.ui.toasts));
         }
     }

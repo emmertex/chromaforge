@@ -33,6 +33,7 @@ struct Case {
     answer: Value,
     control: Way,
     mcp: Way,
+    action: Way,
 }
 
 fn lib(root: &Path) -> PathBuf {
@@ -76,6 +77,7 @@ fn cases() -> Vec<Case> {
             answer: json!({"onInterrupted": "continue"}),
             control: Way::Asks,
             mcp: Way::Asks,
+            action: Way::Asks,
         },
         Case {
             question: "sourceChanged",
@@ -89,6 +91,7 @@ fn cases() -> Vec<Case> {
             answer: json!({"confirmSourceChanged": true}),
             control: Way::Asks,
             mcp: Way::Asks,
+            action: Way::Asks,
         },
         Case {
             question: "import",
@@ -99,6 +102,7 @@ fn cases() -> Vec<Case> {
             answer: json!({"confirmImport": true}),
             control: Way::Asks,
             mcp: Way::Asks,
+            action: Way::Asks,
         },
         Case {
             question: "notLive",
@@ -110,6 +114,7 @@ fn cases() -> Vec<Case> {
             answer: json!({"confirmNotLive": true}),
             control: Way::Asks,
             mcp: Way::Asks,
+            action: Way::Asks,
         },
         Case {
             question: "notLive",
@@ -121,6 +126,7 @@ fn cases() -> Vec<Case> {
             answer: json!({"confirmNotLive": true}),
             control: Way::Asks,
             mcp: Way::Refused,
+            action: Way::Refused,
         },
         Case {
             question: "discard",
@@ -128,6 +134,7 @@ fn cases() -> Vec<Case> {
             answer: json!({"confirmDiscard": true}),
             control: Way::Asks,
             mcp: Way::Refused,
+            action: Way::Refused,
         },
         Case {
             question: "discard",
@@ -138,6 +145,7 @@ fn cases() -> Vec<Case> {
             answer: json!({"confirmDiscard": true}),
             control: Way::Asks,
             mcp: Way::Refused,
+            action: Way::Refused,
         },
     ]
 }
@@ -246,6 +254,7 @@ fn every_question_is_asked_and_answered_through_every_way_in() {
             let way = match name {
                 "control" => case.control,
                 "mcp" => case.mcp,
+                "action" => case.action,
                 _ => Way::Asks,
             };
             let root = lcc_testkit::TempDir::new(&format!("lcc-questions-{n}-{name}"));
@@ -260,9 +269,10 @@ fn every_question_is_asked_and_answered_through_every_way_in() {
             assert_eq!(reply["ok"], json!(false), "{what}: {reply}");
             let error = reply["error"].as_str().unwrap_or_default().to_string();
             if way == Way::Refused {
+                let why = if name == "action" { "which an action can't do" } else { "only a person decides" };
                 for params in [&params, &answered] {
                     let reply = way_in.run(command, params);
-                    assert!(reply["error"].as_str().unwrap_or_default().contains("only a person decides"), "{what}: {reply}");
+                    assert!(reply["error"].as_str().unwrap_or_default().contains(why), "{what}: {reply}");
                 }
                 drop(way_in);
                 assert_eq!(state(&root), before, "{what}");

@@ -17,7 +17,7 @@ use super::positions::{MeasureError, Options, Progress, SeriesFit, Start, measur
 use super::samples::Samples;
 use super::series::GreenSeries;
 use super::tiles::{Tile, select_tiles};
-use std::time::Instant;
+use web_time::Instant;
 
 /// Fewest converged tiles for a measurement to be trusted (the registration's own bar; the model fit needs only
 /// [`super::positions::MIN_CONVERGED_TILES`] and the per-tile gain [`super::gain::GAIN_MIN_TILES`]).

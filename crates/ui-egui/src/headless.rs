@@ -15,7 +15,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use web_time::Instant;
 
 use egui::{Color32, ColorImage, RawInput, TextureId, ViewportCommand, ViewportId};
 use serde_json::{Value, json};
@@ -480,6 +481,7 @@ impl Headless {
             || self.app.ui.modern.gesture_busy()
             // (the Export screen's preview renders on its own thread)
             || crate::export_preview::busy(&self.view.ctx)
+            || self.app.export_picture.busy
             || marketplace_busy()
     }
 
@@ -2805,8 +2807,9 @@ mod tests {
     fn preset_hover_previews_and_create_preset_groups() {
         let mut h = demo([1400.0, 900.0]);
         let t = Duration::from_secs(10);
-        crate::tests_panels::hide_catalog_and_folders(&mut h.app);
         h.request("ui.set", json!({"view": "detail"}), t);
+        h.step();
+        crate::tests_panels::hide_catalog_and_folders(&mut h.app);
         // (preset groups start folded)
         let groups: Vec<String> = h.app.session.presets.iter().map(|p| format!("preset:{}", p.group)).collect();
         h.app.ui.group_open.extend(groups.into_iter().map(|g| (g, true)));
@@ -2873,7 +2876,6 @@ mod tests {
     fn presets_panel_with_thousands_of_presets_builds_only_visible_rows() {
         let mut h = demo([1400.0, 900.0]);
         let t = Duration::from_secs(10);
-        crate::tests_panels::hide_catalog_and_folders(&mut h.app);
         let many = (0..5000)
             .map(|i| lcc_develop::Preset {
                 id: format!("user.big.{i}"),
@@ -2888,6 +2890,8 @@ mod tests {
         // groups start folded: unfold them all, so thousands of rows could be built
         h.app.ui.group_open.extend((0..10).map(|g| (format!("preset:Big {g:02}"), true)));
         h.request("ui.set", json!({"view": "detail"}), t);
+        h.step();
+        crate::tests_panels::hide_catalog_and_folders(&mut h.app);
         h.request("engine.execute", json!({"command": "panel.presets"}), t);
         h.app.ui.preset_thumbs = true;
         h.settle(SETTLE);
@@ -4416,7 +4420,7 @@ mod tests {
         };
         let ids = |h: &mut Headless| -> Vec<String> { rects(h).into_iter().map(|(id, _)| id).collect() };
         h.request("ui.set", json!({"leftPanel": true}), t);
-        h.app.ui.toggle_sidebar_section("panel:navigator");
+        crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
         // the Local Folders panel at the top of the column (it comes last by default)
         h.app.ui.panel_order = vec![crate::module::PanelId::Local];
         h.hide_home_above(&dir);
@@ -4517,7 +4521,7 @@ mod tests {
         }
         let path = dir.to_string_lossy().to_string();
         h.request("ui.set", json!({"leftPanel": true}), t);
-        h.app.ui.toggle_sidebar_section("panel:navigator");
+        crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
         h.app.ui.panel_order = vec![crate::module::PanelId::Local];
         h.hide_home_above(&dir);
         let r = h.request("engine.execute", json!({"command": "local.addRoot", "params": {"path": path}}), t);

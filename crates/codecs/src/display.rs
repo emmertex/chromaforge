@@ -423,6 +423,65 @@ mod tests {
         assert!(red.data[0][0] < 245 && red.data[0][1] > 30, "{:?}", red.data[0]);
     }
 
+    /// An XYZ LUT (`mft2`) profile of a Display P3 panel with a gamma 2.2 response, laid out like a
+    /// calibrator's "XYZ LUT + matrix" profile: the PCS -> device table's 3x3 matrix does the XYZ ->
+    /// linear device step, so it is far from the identity; its input curves encode, and the CLUT
+    /// changes nothing.
+    fn xyz_lut_p3_gamma22() -> Vec<u8> {
+        use moxcms::{LutDataType, LutStore, LutType, LutWarehouse, Matrix3d, ProfileClass, ToneReprCurve};
+        let to_xyz = crate::space::rgb_to_xyz_d50(&DISPLAY_P3);
+        // PCS XYZ is encoded with 1.0 at 32768 / 65535
+        let matrix = to_xyz.inverse().unwrap().0.map(|r| r.map(|v| v * 65535.0 / 32768.0));
+        let identity = [0u16, 65535];
+        let encode: Vec<u16> = (0..4096).map(|i| ((i as f64 / 4095.0).powf(1.0 / 2.2) * 65535.0).round() as u16).collect();
+        let b2a = LutWarehouse::Lut(LutDataType {
+            num_input_channels: 3,
+            num_output_channels: 3,
+            num_clut_grid_points: 2,
+            matrix: Matrix3d { v: matrix },
+            num_input_table_entries: 4096,
+            num_output_table_entries: 2,
+            input_table: LutStore::Store16([&encode[..], &encode, &encode].concat()),
+            // the first input changes slowest
+            clut_table: LutStore::Store16((0..8).flat_map(|i| [i >> 2, i >> 1, i].map(|b| (b & 1) * 65535)).collect()),
+            output_table: LutStore::Store16([identity, identity, identity].concat()),
+            lut_type: LutType::Lut16,
+        });
+        let mut p = ColorProfile::new_srgb();
+        p.cicp = None;
+        p.profile_class = ProfileClass::DisplayDevice;
+        let m = to_xyz.0;
+        p.red_colorant = xyzd([m[0][0], m[1][0], m[2][0]]);
+        p.green_colorant = xyzd([m[0][1], m[1][1], m[2][1]]);
+        p.blue_colorant = xyzd([m[0][2], m[1][2], m[2][2]]);
+        let trc = ToneReprCurve::Parametric(vec![2.2]);
+        p.red_trc = Some(trc.clone());
+        p.green_trc = Some(trc.clone());
+        p.blue_trc = Some(trc);
+        p.lut_b_to_a_colorimetric = Some(b2a.clone());
+        p.lut_b_to_a_perceptual = Some(b2a);
+        p.encode().unwrap()
+    }
+
+    /// The PCS -> device matrix of an XYZ LUT profile is applied (without it, white, grey and
+    /// colours all come out wrong, with a yellow cast).
+    #[test]
+    fn xyz_lut_profile_applies_its_matrix() {
+        let d = DisplayProfile::from_icc(&xyz_lut_p3_gamma22()).unwrap();
+        assert_eq!(d.kind, DisplayKind::Lut);
+        let srgb = [[255, 255, 255, 255], [128, 128, 128, 255], [255, 0, 0, 255]];
+        // sRGB -> the panel's linear light -> its gamma 2.2 code values
+        let to_panel = SRGB.to_space(&DISPLAY_P3);
+        let want = srgb.map(|p| {
+            let lin = [0, 1, 2].map(|k| lcc_color::transfer::srgb_to_linear(p[k] as f32 / 255.0));
+            let c = to_panel.apply_f32(lin).map(|v| (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0).round() as u8);
+            [c[0], c[1], c[2], 255]
+        });
+        let mut got = img(&srgb);
+        d.from_srgb(&mut got).unwrap();
+        assert!(got.data.iter().zip(want).all(|(a, b)| close(*a, b, 2)), "{:?} vs {want:?}", got.data);
+    }
+
     #[test]
     fn ids_identify_profiles() {
         let a = DisplayProfile::from_icc(&icc::write_named(NamedSpace::DisplayP3)).unwrap();

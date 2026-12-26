@@ -212,6 +212,7 @@ impl DiskCache {
                 // this session, and only a file that was not used for a long while has its date
                 // brought forward (for the sessions after).
                 self.read.lock().unwrap_or_else(|e| e.into_inner()).insert(key.0);
+                #[allow(clippy::disallowed_methods)] // after a successful std::fs call: never reached in the browser
                 let now = std::time::SystemTime::now();
                 let unused = std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|at| now.duration_since(at).ok());
                 if unused.is_some_and(|d| d > STALE)
@@ -268,6 +269,7 @@ impl DiskCache {
         };
         self.hits.fetch_add(1, Ordering::Relaxed);
         self.read.lock().unwrap_or_else(|e| e.into_inner()).insert(key.0);
+        #[allow(clippy::disallowed_methods)] // after a successful std::fs call: never reached in the browser
         let now = std::time::SystemTime::now();
         let unused = std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|at| now.duration_since(at).ok());
         if unused.is_some_and(|d| d > STALE)

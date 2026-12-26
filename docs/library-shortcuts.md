@@ -30,6 +30,9 @@ Enter opens the active photo without changing the selection. Text fields, dialog
 - `=` / `+` enlarges, `-` shrinks within `90–480 pt` (commands `view.thumbSizeUp` / `view.thumbSizeDown`, returning `{"size"}`, persisted):
   - **Square Grid:** ±1 column; **Photo Grid:** next size changing a row count (excluding final orphan row); **People:** ±30 pt.
   - **Detail (loupe):** switches to last-shown grid and resizes. Inactive in Compare, Survey, Reference, and text fields.
+- `Cmd/Ctrl + wheel` (Photo Grid, Square Grid, the Import tab's grid): larger or smaller, one notch per step. Steps are 20% apart in Photo Grid and one column in Square Grid. The size slider uses the same steps; the keys keep theirs.
+- **The photo that stays in place:** under the pointer for the wheel; for the slider and the keys the active photo if on screen, else the middle one. In Square Grid with date headings it keeps its height and moves to its new column. At the top or end of the library it may move.
+- Photos glide to their new places (150 ms; not with **Reduce motion**).
 - `Cmd/Ctrl + =` / `Cmd/Ctrl + -`: Zoom In / Out in loupe; in Grid, `Cmd/Ctrl + =` opens active photo at Fit (`Cmd/Ctrl + -` no-op).
 
 ## Keyword Sets

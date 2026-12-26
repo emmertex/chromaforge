@@ -27,7 +27,7 @@ static CACHE: Mutex<Memory> = Mutex::new(Memory::new());
 /// gave nothing usable (or panicked). They are kept apart so a run of failed photos cannot push good grids out.
 struct Memory {
     grids: Vec<(u64, Plane)>,
-    failed: Vec<(u64, std::time::Instant)>,
+    failed: Vec<(u64, web_time::Instant)>,
 }
 
 impl Memory {
@@ -96,7 +96,7 @@ pub(crate) fn depth(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Opt
 /// [`depth`] with `model` given (the installed one, read after `stamp`, [`crate::auto_mask::keep`]; a test's own, so the
 /// installed one is left alone).
 fn depth_with(stamp: u64, model: &DepthModel, src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Plane> {
-    depth_in(&CACHE, stamp, std::time::Instant::now(), &std::time::Instant::now, model, src, info, s)
+    depth_in(&CACHE, stamp, web_time::Instant::now(), &web_time::Instant::now, model, src, info, s)
 }
 
 /// [`depth_with`] against a given memory and clocks, so the expiry is testable without waiting and without the
@@ -111,8 +111,8 @@ fn depth_with(stamp: u64, model: &DepthModel, src: &Rgb32f, info: &SourceInfo, s
 fn depth_in(
     cache: &Mutex<Memory>,
     stamp: u64,
-    now: std::time::Instant,
-    clock: &dyn Fn() -> std::time::Instant,
+    now: web_time::Instant,
+    clock: &dyn Fn() -> web_time::Instant,
     model: &DepthModel,
     src: &Rgb32f,
     info: &SourceInfo,

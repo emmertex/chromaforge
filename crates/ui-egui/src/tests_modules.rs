@@ -406,8 +406,12 @@ fn develops_tools_close_to_the_edit_panel_stay_in_develop_and_are_its_own() {
         assert_eq!((h.app.ui.module, h.app.ui.right), (ModuleId::Develop, panel), "{cmd} opens {panel:?} again");
     }
 
+    if h.app.ui.right != RightPanel::Edit {
+        run(&mut h, "panel.edit", json!({}));
+    }
+    // close the column, not back to the tool Edit was opened from
+    h.app.ui.toggle_return = None;
     run(&mut h, "panel.edit", json!({}));
-    run(&mut h, "panel.show", json!({"panel": "edit", "visible": false}));
     assert_eq!((h.app.ui.module, h.app.ui.right), (ModuleId::Develop, RightPanel::None));
 
     run(&mut h, "view.photoGrid", json!({}));
