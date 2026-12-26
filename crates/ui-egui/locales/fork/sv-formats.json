@@ -250,6 +250,7 @@
   "Photos: {photos}. Pages: {pages}.": "Foton: {photos}. Sidor: {pages}.",
   "Picks to unflag: {n}": "Val att avflagga: {n}",
   "Pixel Shift: {reason}": "Pixel Shift: {reason}",
+  "Pixel-shift series from {camera} are not supported yet: only the Nikon Z 8 has been measured": "Pixel Shift-serier från {camera} stöds inte ännu: bara Nikon Z 8 har mätts upp",
   "Place at {name}": "Placera vid {name}",
   "Plug-ins were given only the first {given} exported files; {left} were not.": "Tilläggen fick bara de första {given} exporterade filerna; {left} lämnades inte över.",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "Förinställning: {name}. Hoppade över AI-masker som den här versionen inte kan beräkna: {masks}",

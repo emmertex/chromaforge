@@ -235,6 +235,7 @@
   "Photos: {photos}. Pages: {pages}.": "Фотографий: {photos}. Страниц: {pages}.",
   "Picks to unflag: {n}": "Выбранных, с которых снимется отметка: {n}",
   "Pixel Shift: {reason}": "Pixel Shift: {reason}",
+  "Pixel-shift series from {camera} are not supported yet: only the Nikon Z 8 has been measured": "Серии Pixel Shift с камеры {camera} пока не поддерживаются: измерена только Nikon Z 8",
   "Place at {name}": "Поместить в {name}",
   "Plug-ins were given only the first {given} exported files; {left} were not.": "Плагинам переданы только первые {given} экспортированных файлов; не переданы: {left}.",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "Набор настроек: {name}. Пропущены маски ИИ, которые эта сборка не умеет вычислять: {masks}",

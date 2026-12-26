@@ -10,9 +10,9 @@
 //!    none of them is left out (and reported), and so is every frame not chained to the largest
 //!    group. The frame that sees the smallest part of the scene becomes the reference, so every
 //!    other frame covers it.
-//! 2. **Brightness**: each frame's against the one it is chained to, measured as the median log
-//!    ratio of their aligned luminance thumbnails where both are well exposed (EXIF only when that
-//!    fails: auto ISO may change the tags without changing the raw data), chained to the reference.
+//! 2. **Brightness**: each frame's against the one it is chained to, measured as the ratio of the sums of their
+//!    aligned luminance thumbnails where both are well exposed (EXIF only when that fails: auto ISO may change the
+//!    tags without changing the raw data), chained to the reference and held to ±4 EV.
 //! 3. **Fuse** at full size, one frame at a time ([`Fuser`]), outwards from the reference: each
 //!    frame's chained alignment is refined at full size against its neighbour, already aligned
 //!    ([`crate::refine`], a similarity; on small versions 8× below the frame the chain was up to
@@ -43,8 +43,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::align::{self, Alignment, model_name};
 use crate::features::Features;
-use crate::frame::{Frame, FrameColor, consensus_of};
-use crate::pano::blend::{Buf, down_into, sub_up, up};
+use crate::frame::{ColourKind, Frame, FrameColor, consensus_of};
+use crate::pano::blend::{Buf, add_up, down_into, sub_up};
 use crate::refine;
 use crate::{MergeError, Progress, Result, check};
 
@@ -138,6 +138,7 @@ struct Small {
     gain: f32,
     /// [`Frame::wb_multipliers`].
     wb: Option<[f32; 3]>,
+    colour: ColourKind,
 }
 
 /// The merge error for a frame-sized buffer that couldn't be reserved.
@@ -179,6 +180,7 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
             clip: f.clip,
             gain,
             wb: f.wb_multipliers,
+            colour: ColourKind::of(&f),
         })
     };
     // a few at a time: reading a raw takes the whole sensor's samples, binned or not
@@ -191,6 +193,7 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
     if small.iter().any(|s| s.width != sw || s.height != sh) {
         return Err(MergeError::Mismatch("focus stacking needs photos of the same size".into()));
     }
+    ColourKind::require_one(small.iter().map(|s| &s.colour))?;
 
     // links: `link[i] = (j, j → i)` with j < i, the nearest earlier frame i aligns to
     let mut link: Vec<Option<(usize, Alignment)>> = vec![None; n];
@@ -247,8 +250,7 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
         let Some(inv) = h.inverse() else { return f64::INFINITY };
         let (w, ht) = (sw as f64, sh as f64);
         let c: Vec<Point> = [(0.0, 0.0), (w, 0.0), (w, ht), (0.0, ht)].iter().map(|&(x, y)| inv.apply(Point::new(x, y))).collect();
-        let s: f64 = (0..4).map(|k| c[k].x * c[(k + 1) % 4].y - c[(k + 1) % 4].x * c[k].y).sum();
-        let a = s.abs() / 2.0;
+        let a = align::polygon_area(&c);
         if a.is_finite() { a } else { f64::INFINITY }
     };
     let reference = used.iter().copied().min_by(|&a, &b| footprint(&chain[a]).total_cmp(&footprint(&chain[b])).then(a.cmp(&b))).unwrap_or(best);
@@ -266,7 +268,10 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
             lb[i] = lb[*j] + if step.abs() < STEADY * std::f64::consts::LN_2 { 0.0 } else { step };
         }
     }
-    let ev: Vec<f64> = (0..n).map(|i| if root[i] == best { (lb[i] - lb[reference]) / std::f64::consts::LN_2 } else { 0.0 }).collect();
+    // held to what the gain may be, so the report says what was done
+    let ev: Vec<f64> = (0..n)
+        .map(|i| if root[i] == best { ((lb[i] - lb[reference]) / std::f64::consts::LN_2).clamp(-MAX_GAIN_EV, MAX_GAIN_EV) } else { 0.0 })
+        .collect();
     check(progress, 0.3, "Stacking")?;
 
     // 3. fuse at full size, one frame at a time, outwards from the reference: each frame's chained alignment is
@@ -306,7 +311,7 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
             (false, None) => (if opts.align { model_name::SIMILARITY } else { model_name::NONE }, 0, 0.0),
         };
         alignments[i] = Alignment { h: hfull, model, inliers, rms };
-        let gain = (-ev[i] * std::f64::consts::LN_2).exp().clamp(1.0 / 16.0, 16.0) as f32;
+        let gain = (-ev[i] * std::f64::consts::LN_2).exp() as f32;
         if opts.align {
             let l = refine::luma(&f.image, small[i].gain, f.clip);
             if i == reference {
@@ -414,6 +419,14 @@ fn local_max(p: &Plane, r: usize) -> Plane {
     Plane::from_fn(p.width, p.height, |x, y| (y.saturating_sub(r)..=(y + r).min(p.height - 1)).map(|j| rows.get(x, j)).fold(f32::MIN, f32::max))
 }
 
+/// The most a frame's brightness is changed to match the reference (EV).
+const MAX_GAIN_EV: f64 = 4.0;
+
+/// Peak memory of a stack per pixel of its largest frame, beyond the decoder's own (bytes): the fuser's pyramids (48:
+/// two of 3 channels and three of 1, a third more for their levels), the frame being added (12) and up to three
+/// luminance planes beside it (12).
+pub const WORKING_BYTES_PER_PIXEL: usize = 72;
+
 /// Soft max-activity pyramid fusion (see the module docs), one frame at a time: [`Fuser::fill`]
 /// puts a frame on the canvas, [`Fuser::add`] adds its pyramid to the weighted sums.
 struct Fuser {
@@ -496,7 +509,7 @@ impl Fuser {
             // energy of the band's luminance, summed over the window
             let mut e = Plane::new(band.w, band.h);
             e.data.par_iter_mut().zip(band.data.par_chunks(3)).for_each(|(e, b)| {
-                let y = 0.25 * b[0] + 0.6 * b[1] + 0.15 * b[2];
+                let y = align::luma([b[0], b[1], b[2]]);
                 *e = y * y;
             });
             let e = gaussian(&e, ACTIVITY_SIGMA);
@@ -564,11 +577,10 @@ impl Fuser {
         }
         drop(wsum);
         let Some(mut res) = acc.pop() else { return Buf::new(fw, fh, 3) };
-        while let Some(band) = acc.pop() {
-            let mut u = up(&res, band.w, band.h);
-            drop(res);
-            u.data.par_iter_mut().zip(band.data.par_iter()).for_each(|(a, b)| *a += b);
-            res = u;
+        // in place: nothing more is allocated
+        while let Some(mut band) = acc.pop() {
+            add_up(&mut band, &res);
+            res = band;
         }
         res
     }

@@ -128,6 +128,12 @@ impl Frame {
         self.image.height
     }
 
+    /// Apply the lens corrections to the pixels, for a merge whose result cannot carry them (a panorama). They are
+    /// written for the unturned pixels: before [`Self::orient`].
+    pub fn apply_lens(&mut self) -> std::result::Result<(), lcc_raster::AllocError> {
+        lcc_raw::opcodes::apply_list3(&std::mem::take(&mut self.lens), &mut self.image)
+    }
+
     /// Apply the display orientation to the pixels. The lens corrections, written for the unturned pixels, are dropped.
     pub fn orient(&mut self) {
         if self.orientation != Orientation::Normal {
@@ -135,6 +141,46 @@ impl Frame {
             self.orientation = Orientation::Normal;
             self.lens.clear();
         }
+    }
+}
+
+/// What a frame's RGB values mean, as far as putting frames together goes: raw camera colour of one camera model, or
+/// linear colour of some primaries. A stitch or a stack adds pixels of several frames and tags the result with one
+/// frame's colour, so the frames must [match](ColourKind::matches).
+#[derive(Clone, Debug)]
+pub(crate) enum ColourKind {
+    Camera(Option<String>),
+    Linear(Mat3),
+}
+
+impl ColourKind {
+    pub(crate) fn of(f: &Frame) -> ColourKind {
+        match &f.color {
+            FrameColor::Camera(_) => ColourKind::Camera(f.metadata.model.clone()),
+            FrameColor::Linear { to_xyz_d50 } => ColourKind::Linear(*to_xyz_d50),
+        }
+    }
+
+    /// Whether the values of both mean the same colour. Profiles of one colour space differ in the fourth decimal; a
+    /// raw that names no camera can't be told from another.
+    pub(crate) fn matches(&self, other: &ColourKind) -> bool {
+        match (self, other) {
+            (ColourKind::Camera(a), ColourKind::Camera(b)) => a.is_none() || b.is_none() || a == b,
+            (ColourKind::Linear(a), ColourKind::Linear(b)) => a.0.iter().flatten().zip(b.0.iter().flatten()).all(|(a, b)| (a - b).abs() < 2e-3),
+            _ => false,
+        }
+    }
+
+    /// `Err` unless every one of `kinds` matches the first.
+    pub(crate) fn require_one<'a>(kinds: impl IntoIterator<Item = &'a ColourKind>) -> Result<()> {
+        let mut kinds = kinds.into_iter();
+        let Some(first) = kinds.next() else { return Ok(()) };
+        if kinds.all(|k| first.matches(k)) {
+            return Ok(());
+        }
+        Err(crate::MergeError::Mismatch(
+            "the photos' colour differs (raw and rendered files, different colour profiles or different cameras); merge photos of one kind".into(),
+        ))
     }
 }
 
@@ -357,8 +403,9 @@ fn raw_frame(
     orient: bool,
     colour: &RawColour,
 ) -> Result<Frame> {
-    // Lens corrections stay with the develop settings ("profile corrections"): frames are merged uncorrected, and
-    // the output DNG carries the reference frame's corrections, re-expressed for the default crop `develop` keeps.
+    // Lens corrections stay with the develop settings ("profile corrections"): frames of a bracket or stack are merged
+    // uncorrected, and the output DNG carries the reference frame's corrections, re-expressed for the default crop
+    // `develop` keeps. A panorama applies each frame's own before stitching ([`Frame::apply_lens`]).
     // The DNG 1.6 skip rule is applied here: the `WarpRectilinear` / `WarpFisheye` that follows an optional `WarpRectilinear2`
     // is dropped, so the `WarpRectilinear2` left has no fallback and is made required (flag bit 0 cleared, a reader that
     // cannot apply it must say so rather than leave the picture uncorrected). Every other part of an opcode's header (its

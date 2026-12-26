@@ -235,6 +235,7 @@
   "Photos: {photos}. Pages: {pages}.": "照片：{photos}。页数：{pages}。",
   "Picks to unflag: {n}": "将取消标记的选用照片：{n}",
   "Pixel Shift: {reason}": "像素偏移：{reason}",
+  "Pixel-shift series from {camera} are not supported yet: only the Nikon Z 8 has been measured": "暂不支持 {camera} 的像素偏移系列：目前只测量过 Nikon Z 8",
   "Place at {name}": "放到 {name}",
   "Plug-ins were given only the first {given} exported files; {left} were not.": "增效工具只收到了前 {given} 个导出文件；另有 {left} 个未传递。",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "预设：{name}。已跳过此版本无法计算的 AI 蒙版：{masks}",

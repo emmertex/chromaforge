@@ -235,6 +235,7 @@
   "Photos: {photos}. Pages: {pages}.": "写真：{photos}。ページ：{pages}。",
   "Picks to unflag: {n}": "フラグを外す採用写真: {n}",
   "Pixel Shift: {reason}": "ピクセルシフト: {reason}",
+  "Pixel-shift series from {camera} are not supported yet: only the Nikon Z 8 has been measured": "{camera} のピクセルシフトシリーズにはまだ対応していません。測定済みのカメラは Nikon Z 8 のみです",
   "Place at {name}": "{name} に配置",
   "Plug-ins were given only the first {given} exported files; {left} were not.": "プラグインには書き出したファイルの最初の {given} 件だけが渡されました。{left} 件は渡されていません。",
   "Preset: {name}. Skipped AI masks this build can't compute: {masks}": "プリセット: {name}。このビルドでは計算できない AI マスクをスキップしました: {masks}",
