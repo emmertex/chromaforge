@@ -2215,11 +2215,17 @@ let name = match &current {
 Some(d) => d.profile.description.clone(),
 None => crate::i18n::tr("None (the display is treated as sRGB)").to_string(),
 };
-ui.label(RichText::new(name).color(t.text));
-if screen {
-hint(ui, t, crate::i18n::tr("this screen's profile"));
-}
+let r = ui.add(egui::Label::new(RichText::new(name).color(t.text)).wrap());
+register(ui.ctx(), "label:settingsDisplayProfile", r.rect);
 });
+// under the name, not beside it: a long name left the hint a sliver, a letter or two a line. A row
+// of its own with no label, so it starts where the name starts
+if screen {
+row(ui, t, "", |ui| {
+let r = ui.scope(|ui| hint(ui, t, crate::i18n::tr("this screen's profile"))).response;
+register(ui.ctx(), "label:settingsDisplayScreen", r.rect);
+});
+}
 row(ui, t, "", |ui| {
 let can = app.services.pick_display_profile.is_some();
 let r = ui.add_enabled(can, egui::Button::new(crate::i18n::tr("Choose Profile…")));
