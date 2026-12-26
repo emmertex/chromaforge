@@ -734,6 +734,13 @@ pub fn columns() -> impl Iterator<Item = Column> {
     })
 }
 
+impl Column {
+    /// Whether the histogram is pinned at the top of this column, above its panels.
+    pub fn has_histogram(&self) -> bool {
+        self.edge == Edge::Right && matches!(self.module, ModuleId::Library | ModuleId::Develop)
+    }
+}
+
 /// `module`'s column that holds panel `p`.
 pub fn column_of(module: ModuleId, p: PanelId) -> Option<Column> {
     columns().find(|c| c.module == module && c.panels.contains(&p))
@@ -1113,6 +1120,7 @@ fn swap(app: &mut LccApp, to: ModuleId, full: bool) {
     }
     let saved = capture(app);
     app.ui.layouts.insert(from, saved);
+    app.ui.swap_histogram(to);
     app.ui.previous_module = Some(from);
     app.ui.module = to;
 

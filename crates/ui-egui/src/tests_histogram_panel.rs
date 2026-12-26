@@ -24,6 +24,12 @@ fn edit_panel() -> Headless {
     h
 }
 
+/// The Compact layout, where the bar is (Classic has a header: `tests_histogram_header`).
+fn compact(h: &mut Headless) {
+    h.app.run("view.compactLayout", json!({"on": true})).expect("Compact");
+    h.settle(SETTLE);
+}
+
 fn on_screen(h: &Headless, id: &str) -> bool {
     h.app.widgets.iter().any(|(w, _)| w == id)
 }
@@ -31,6 +37,7 @@ fn on_screen(h: &Headless, id: &str) -> bool {
 #[test]
 fn the_histogram_folds_to_a_bar_and_unfolds_from_it() {
     let mut h = edit_panel();
+    compact(&mut h);
     assert!(on_screen(&h, "histogram:plot"), "the histogram is drawn");
     assert!(h.click_as_user("histogram:fold"), "the fold chevron is on screen");
     assert!(!h.app.ui.histogram, "the chevron folded the histogram");
@@ -57,6 +64,7 @@ fn the_second_histogram_button_toggles_it() {
 #[test]
 fn the_histogram_floats_in_a_window_and_docks_again() {
     let mut h = edit_panel();
+    compact(&mut h);
     assert!(h.click_as_user("histogram:float"));
     assert!(h.app.ui.histogram_floating, "the float button floated it");
     h.settle(SETTLE);

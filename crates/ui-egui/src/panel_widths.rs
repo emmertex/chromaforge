@@ -17,7 +17,8 @@
 //! And each column's Solo Mode and folded panels, under one `"folds"` key: `{"folds": {"<module>.<left|right>":
 //! {"solo": bool, "open": {"<panel>": bool}}}}` (`crate::module::columns`). The first fold or Solo change in a catalog
 //! saves every column; until then the catalog shows the last-used one's (`ui.json`). A column, panel or value that is
-//! none is dropped on read.
+//! none is dropped on read. The right column of Library and of Develop also has `"histogram": bool`, whether the histogram
+//! above its panels is unfolded.
 //!
 //! And what shows, under one `"shown"` key: `{"shown": {"<module>": {"left": bool, "right": bool, "hidden":
 //! ["<panel>", …]}, "import": {"left": bool, "right": bool}}}`. The first column or panel shown or hidden in a catalog
@@ -76,8 +77,8 @@ pub struct PanelWidths {
     seen: Widths,
     /// Each module's flat panel order as last compared (an empty one for a module with none yet).
     seen_order: std::collections::BTreeMap<ModuleId, Vec<PanelId>>,
-    /// Every column's Solo Mode and open panels as last compared ([`folds_of`]).
-    seen_folds: Vec<(bool, Vec<bool>)>,
+    /// Every column's Solo Mode, open panels and histogram as last compared ([`folds_of`]).
+    seen_folds: Vec<Folds>,
     /// What shows in every module visited and in the Import tab, as last compared ([`shown_of`]).
     seen_shown: std::collections::BTreeMap<&'static str, Shown>,
     /// Since when a change has waited to be saved.
@@ -144,9 +145,19 @@ fn read_order(value: &Value) -> Value {
     Value::Object(out)
 }
 
-/// Every column's Solo Mode and which of its panels are open, in the order [`columns`] and each column declare them.
-fn folds_of(app: &LccApp) -> Vec<(bool, Vec<bool>)> {
-    columns().map(|c| (app.ui.solo(c.name), c.panels.iter().map(|p| app.ui.panel_open(c.module, *p)).collect())).collect()
+/// A column's Solo Mode, which of its panels are open in the order it declares them, and whether its histogram is (if it
+/// has one).
+type Folds = (bool, Vec<bool>, Option<bool>);
+
+/// Every column's folds, in the order [`columns`] declares them.
+fn folds_of(app: &LccApp) -> Vec<Folds> {
+    let u = &app.ui;
+    columns()
+        .map(|c| {
+            let open = c.panels.iter().map(|p| u.panel_open(c.module, *p)).collect();
+            (u.solo(c.name), open, c.has_histogram().then(|| u.histogram_open(c.module)))
+        })
+        .collect()
 }
 
 /// The saved folds as `value` holds them: a column that exists, with the panels of it that exist.
@@ -157,6 +168,9 @@ fn read_folds(value: &Value) -> Value {
         let mut keep = Map::new();
         if let Some(solo @ Value::Bool(_)) = saved.get("solo") {
             keep.insert("solo".into(), solo.clone());
+        }
+        if let Some(open @ Value::Bool(_)) = saved.get("histogram").filter(|_| column.has_histogram()) {
+            keep.insert("histogram".into(), open.clone());
         }
         let open = column.panels.iter().map(|p| p.key());
         let open = open.filter_map(|key| saved.get("open")?.get(&key).filter(|v| v.is_boolean()).map(|v| (key, v.clone())));
@@ -271,6 +285,9 @@ impl PanelWidths {
             if let Some(solo) = saved.get("solo").and_then(Value::as_bool) {
                 app.ui.columns.entry(column.name.to_string()).or_default().solo = solo;
             }
+            if let Some(open) = saved.get("histogram").and_then(Value::as_bool) {
+                app.ui.set_histogram_open(column.module, open);
+            }
         }
     }
 
@@ -280,9 +297,13 @@ impl PanelWidths {
         if now == self.seen_folds {
             return;
         }
-        let saved = columns().zip(&now).map(|(column, (solo, open))| {
+        let saved = columns().zip(&now).map(|(column, (solo, open, histogram))| {
             let open: Map<String, Value> = column.panels.iter().zip(open).map(|(p, open)| (p.key(), Value::Bool(*open))).collect();
-            (column.name.to_string(), serde_json::json!({"solo": solo, "open": open}))
+            let mut saved = Map::from_iter([("solo".to_string(), Value::Bool(*solo)), ("open".to_string(), Value::Object(open))]);
+            if let Some(open) = histogram {
+                saved.insert("histogram".into(), Value::Bool(*open));
+            }
+            (column.name.to_string(), Value::Object(saved))
         });
         self.entries.insert(FOLDS.to_string(), Value::Object(saved.collect()));
         self.seen_folds = now;

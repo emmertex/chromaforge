@@ -3042,6 +3042,9 @@ fn the_next_mask_settings_are_inert_until_a_mask_exists() {
     let mut h = detail("panel.masking");
     h.step();
     assert!(h.app.widgets.iter().any(|(id, _)| id == "maskNextSettings"), "the next mask's settings show");
+    // (folded, it leaves the row clear of the footer)
+    h.app.ui.histogram = false;
+    h.step();
     let drag = |h: &mut Headless| {
         // near its top: the lower part of the row is under the footer
         let r = h.request("ui.dragWidget", json!({"id": "slider:exposure", "fx": 0.1, "fy": 0.2, "dx": 600.0, "steps": 8}), T);

@@ -695,6 +695,15 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
                         let ids: Vec<&str> = ids.iter().filter_map(Value::as_str).take(64).collect();
                         u.only_sections_open(&ids);
                     }
+                    // `histogram`, as scripts set it: folded or unfolded in both modules that have one
+                    if p.get("histogram").is_some_and(Value::is_boolean) {
+                        u.columns.values_mut().for_each(|c| c.histogram = None);
+                    } else if u.module != app.ui.module {
+                        // (a module changed here is changed as a switch does it)
+                        let to = std::mem::replace(&mut u.module, app.ui.module);
+                        u.swap_histogram(to);
+                        u.module = to;
+                    }
                     // (`singlePanel: true` is adopted below; off is not in the state a script's object is laid over)
                     if p.get("singlePanel").and_then(Value::as_bool) == Some(false) {
                         let module = u.module;

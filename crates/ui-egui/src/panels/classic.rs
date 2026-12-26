@@ -446,7 +446,7 @@ pub fn right_column(app: &mut LccApp, ui: &mut egui::Ui, pair: Option<f32>) {
         ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| library_sync_bar(app, ui, bar));
         let mut rest = egui::Rect::from_min_max(full.min, pos2(full.right(), bar.top()));
         // the histogram pinned above the scrolling panels, as in Develop's Edit panel (folded or
-        // floating: the bar that brings it back)
+        // floating: its header, or Compact's bar, that brings it back)
         if let Some(id) = app.session.active() {
             let pinned = ui.scope_builder(egui::UiBuilder::new().max_rect(rest), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;

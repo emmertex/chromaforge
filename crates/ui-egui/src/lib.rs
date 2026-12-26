@@ -396,6 +396,8 @@ mod tests_help_links;
 #[cfg(test)]
 mod tests_histogram_drag;
 #[cfg(test)]
+mod tests_histogram_header;
+#[cfg(test)]
 mod tests_histogram_modes;
 #[cfg(test)]
 mod tests_histogram_panel;

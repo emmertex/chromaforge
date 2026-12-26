@@ -2050,7 +2050,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             if crate::modern::on(app) {
                 crate::modern::toggle_histogram(app);
             } else {
-                app.ui.histogram = !app.ui.histogram;
+                app.ui.set_histogram_open(app.ui.module, !app.ui.histogram);
             }
             Ok(Value::Null)
         }
@@ -2070,7 +2070,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 None => cur.next(),
             };
             app.ui.histogram_mode = next.name().into();
-            app.ui.histogram = true;
+            app.ui.set_histogram_open(app.ui.module, true);
             Ok(json!({"mode": next.name()}))
         }
         "view.histogram.second" => {
@@ -2091,7 +2091,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             };
             app.ui.histogram_second = next.map(|m| m.name().to_string()).unwrap_or_default();
             if next.is_some() {
-                app.ui.histogram = true;
+                app.ui.set_histogram_open(app.ui.module, true);
             }
             Ok(json!({"mode": next.map(|m| m.name())}))
         }
@@ -2104,6 +2104,11 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             };
             app.ui.histogram_floating = on;
             if on {
+                // (one window for every module: it stays when the module changes)
+                for module in [crate::module::ModuleId::Library, crate::module::ModuleId::Develop] {
+                    app.ui.set_histogram_open(module, true);
+                }
+                // (in Map or Print, the state they carry too)
                 app.ui.histogram = true;
             }
             Ok(json!({"on": on}))
@@ -2123,7 +2128,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 None => cur.next(),
             };
             app.ui.histogram_scale = next.name().into();
-            app.ui.histogram = true;
+            app.ui.set_histogram_open(app.ui.module, true);
             Ok(json!({"scale": next.name()}))
         }
         "view.maskOverlay" => {

@@ -1795,6 +1795,8 @@ pub struct UiState {
     /// [`MASK_SECTIONS`] folds the others.
     pub mask_solo: bool,
     pub show_clipping: bool,
+    /// Whether the histogram at the top of the right column is unfolded, in the module on show. Library and Develop each
+    /// keep their own ([`Self::histogram_open`]).
     pub histogram: bool,
     /// Which distribution the Histogram panel draws and how tall its bins are, as the *names* of a
     /// [`lcc_raster::HistogramMode`] / [`lcc_raster::HistogramScale`]
@@ -4097,6 +4099,34 @@ impl UiState {
             folded.push(p);
         }
     }
+    /// Whether the histogram is unfolded in `module` (Library or Develop: no other has one).
+    pub fn histogram_open(&self, module: crate::module::ModuleId) -> bool {
+        if module == self.module {
+            return self.histogram;
+        }
+        let column = crate::module::columns().find(|c| c.module == module && c.has_histogram());
+        column.and_then(|c| self.columns.get(c.name)?.histogram).unwrap_or(self.histogram)
+    }
+    /// Folds or unfolds the histogram in `module` and leaves the other module's as it is. A module that has none folds or
+    /// unfolds both.
+    pub fn set_histogram_open(&mut self, module: crate::module::ModuleId, open: bool) {
+        let with: Vec<_> = crate::module::columns().filter(crate::module::Column::has_histogram).collect();
+        let both = !with.iter().any(|c| c.module == module);
+        for column in with {
+            let now = if both || column.module == module { open } else { self.histogram_open(column.module) };
+            self.columns.entry(column.name.to_string()).or_default().histogram = Some(now);
+        }
+        if both || module == self.module {
+            self.histogram = open;
+        }
+    }
+    /// The module on show is being left for `to`: it keeps its histogram's fold, and what shows is `to`'s.
+    pub fn swap_histogram(&mut self, to: crate::module::ModuleId) {
+        if crate::module::columns().any(|c| c.module == self.module && c.has_histogram()) {
+            self.set_histogram_open(self.module, self.histogram);
+        }
+        self.histogram = self.histogram_open(to);
+    }
     /// Moves what older settings held for every module at once into the columns: a folded panel is folded in every
     /// module that shows it, and a module's Solo Mode is on in both its columns.
     pub fn adopt_panel_folds(&mut self) {
@@ -4359,6 +4389,10 @@ fn deserialize_section_open<'de, D: serde::Deserializer<'de>>(d: D) -> Result<st
 pub struct ColumnFolds {
     pub solo: bool,
     pub folded: Vec<crate::module::PanelId>,
+    /// Whether the histogram above the panels is unfolded ([`UiState::histogram_open`]); `None`: as the module on show has
+    /// it, for settings from before each module kept its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub histogram: Option<bool>,
 }
 
 /// The `columns` map, read leniently: a column that exists, with the panels it has; the rest is ignored.
@@ -4372,7 +4406,8 @@ fn lenient_columns<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::collec
         };
         let folded = column.panels.iter().copied().filter(|p| !p.is_edit_section() && named(p)).collect();
         let solo = saved.get("solo").and_then(serde_json::Value::as_bool).unwrap_or(false);
-        out.insert(column.name.to_string(), ColumnFolds { solo, folded });
+        let histogram = saved.get("histogram").and_then(serde_json::Value::as_bool).filter(|_| column.has_histogram());
+        out.insert(column.name.to_string(), ColumnFolds { solo, folded, histogram });
     }
     Ok(out)
 }
