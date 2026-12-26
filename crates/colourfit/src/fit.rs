@@ -30,7 +30,7 @@
 use crate::dataset::{DngMatrices, PhotoSamples};
 use crate::deltae;
 use crate::{Error, Result};
-use lcc_camdb::calibration::{Calibration, CameraModel, CctBin, DeltaE, Editor, Evidence, LICENCE, Look, LookEvidence, VERSION};
+use lcc_camdb::calibration::{Calibration, CameraModel, CctBin, DeltaE, Editor, Evidence, LICENCE, Look, LookEvidence, MAX_LOOKS, VERSION};
 use lcc_color::{D50, D65, Mat3, SRGB, Xy};
 use lcc_raw::profile::ToneCurve;
 
@@ -65,6 +65,12 @@ const LM_SAMPLES: usize = 3000;
 const TABLE_SAMPLES: usize = 40_000;
 /// Closed-loop rounds through the real decode.
 const LOOP_ROUNDS: usize = 2;
+/// The calibration illuminants every fitted camera model is for: StdA and D65.
+const ILLUMINANTS: [u16; 2] = [17, 21];
+
+fn too_many_looks(n: usize) -> Error {
+    Error(format!("{n} looks: a calibration holds at most {MAX_LOOKS} looks, so fit fewer profiles at once"))
+}
 
 /// Calibration-1 (StdA) weight of a white of temperature `t` (inverse-CCT interpolation, DNG chapter 6).
 fn g_of_temp(t: f64) -> f64 {
@@ -546,7 +552,8 @@ pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
     };
     let first = photos.first().ok_or_else(|| Error("no photos to fit: collect pairs of raws and exports first".into()))?;
     let (make, model_name) = (first.make.trim().to_string(), first.model.trim().to_string());
-    if photos.iter().any(|p| p.make.trim() != make || p.model.trim() != model_name) {
+    // (without case, as `dataset::collect` matches them)
+    if photos.iter().any(|p| !p.make.trim().eq_ignore_ascii_case(&make) || !p.model.trim().eq_ignore_ascii_case(&model_name)) {
         return Err(Error("the photos come from more than one camera model: fit one model at a time".into()));
     }
     let rounds = if opts.rounds == 0 { 3 } else { opts.rounds.min(8) };
@@ -562,6 +569,9 @@ pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
     if names.iter().any(|(n, _)| lcc_camdb::calibration::look_id(n) == lcc_camdb::calibration::LOOK_PREFIX) {
         return Err(Error("an export has no usable profile name (crs:CameraProfile)".into()));
     }
+    if names.len() > MAX_LOOKS {
+        return Err(too_many_looks(names.len()));
+    }
     let base = names
         .iter()
         .find(|(n, _)| n == "Adobe Standard")
@@ -572,6 +582,13 @@ pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
     let base_train: Vec<&PhotoSamples> = train.iter().copied().filter(|p| p.look.trim() == base).collect();
     if base_train.is_empty() {
         return Err(Error(format!("no training photos for the base look {base:?}: hold out fewer photos")));
+    }
+    // the base look ships with the camera model, so it must be checked on photos it was not fitted on
+    let held_base: Vec<&PhotoSamples> = photos.iter().filter(|p| p.held_out && p.look.trim() == base).collect();
+    if pairs(&held_base, TABLE_SAMPLES).is_empty() {
+        return Err(Error(format!(
+            "no held-out photos of the base look {base:?} to check it on: collect with a hold-out share above 0, hold out some of its photos, or add photos"
+        )));
     }
 
     // 1. white points
@@ -691,9 +708,11 @@ pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
             after: a,
             since_process: None,
         };
+        if held.is_empty() {
+            eprintln!("note: look {:?}: no held-out photo of it, so it is kept without a check", evidence.name);
+        }
         rows.push((evidence, plain, !held.is_empty()));
     }
-    let gated = rows.iter().filter(|r| r.2).count();
     // the base look decides the calibration's reach: beating the app's current colour serves every file; losing to
     // it (on raws that is the look fitted to each one's camera JPEG) but beating the plain colour serves only files
     // with matrices of their own, which get no such fit (issue #1119); losing to both is refused
@@ -740,9 +759,6 @@ pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
         look_evidence.push(e);
     }
     looks.retain(|l| !dropped.contains(&l.name));
-    if gated == 0 {
-        return Err(Error("no held-out photos to check the fit on: collect with a hold-out share above 0, or add photos".into()));
-    }
 
     let evidence = Evidence {
         photos: count_photos(&train),
@@ -781,6 +797,17 @@ pub fn fit_on_base(photos: &[PhotoSamples], base: &Calibration, replace: bool, o
     if base.editor != opts.editor {
         return Err(Error(format!("the base calibration is for {}, the exports for {}", base.editor.name(), opts.editor.name())));
     }
+    if opts.since_process.is_some_and(|p| p < 2) {
+        return Err(Error("--since-process: a look entry for newer processes starts at process 2 or later".into()));
+    }
+    // the fit's model interpolates between these two only: under other codes it would gate another camera model than the
+    // file renders with
+    if base.camera.illuminants != ILLUMINANTS {
+        return Err(Error(format!(
+            "the base calibration's colour matrices are for illuminants {:?}: looks can be added only on {ILLUMINANTS:?} (StdA and D65)",
+            base.camera.illuminants
+        )));
+    }
     let rounds = if opts.rounds == 0 { 3 } else { opts.rounds.min(8) };
     let renamed: Vec<PhotoSamples> = photos
         .iter()
@@ -806,6 +833,10 @@ pub fn fit_on_base(photos: &[PhotoSamples], base: &Calibration, replace: bool, o
         return Err(Error(format!(
             "the base calibration already has the look {n:?}: export another profile, or pass --replace-looks to refit it on the base's camera model"
         )));
+    }
+    let looks_after = base.looks.len() + names.iter().filter(|n| existing(n).is_none()).count();
+    if looks_after > MAX_LOOKS {
+        return Err(too_many_looks(looks_after));
     }
     let train: Vec<&PhotoSamples> = renamed.iter().filter(|p| !p.held_out).collect();
     let cam = &base.camera;
@@ -909,9 +940,6 @@ pub fn fit_on_base(photos: &[PhotoSamples], base: &Calibration, replace: bool, o
         return Err(Error("no fitted look beats the base file's colour on its held-out photos; nothing to add".into()));
     }
 
-    if since.is_some_and(|p| p < 2) {
-        return Err(Error("--since-process: a look entry for newer processes starts at process 2 or later".into()));
-    }
     let mut cal = base.clone();
     cal.tool_version = env!("CARGO_PKG_VERSION").into();
     if let Some(c) = opts.contributor.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
@@ -987,7 +1015,7 @@ fn assemble(who: &Who, model: &Model, looks: &[FittedLook], prior_fm: [Mat3; 2],
         contributor: who.contributor.map(|c| c.trim().to_string()).filter(|c| !c.is_empty()),
         licence: LICENCE.into(),
         camera: CameraModel {
-            illuminants: [17, 21],
+            illuminants: ILLUMINANTS,
             color_matrix: model.cm,
             forward_matrix: model.fm.unwrap_or(prior_fm),
             hue_sat_map: model.hsm.clone(),

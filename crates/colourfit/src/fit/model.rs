@@ -63,7 +63,7 @@ fn mat_apply_f32(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
 impl Model {
     pub fn color_data(&self, look: &LookModel, file_baseline: f64, neutral: [f64; 3]) -> ColorData {
         ColorData {
-            illuminant: [17, 21],
+            illuminant: super::ILLUMINANTS,
             color_matrix: self.cm.map(Some),
             forward_matrix: self.fm.map_or([None, None], |f| f.map(Some)),
             baseline_exposure: file_baseline + look.offset,

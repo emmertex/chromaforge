@@ -230,3 +230,57 @@ fn gate_verdict_scopes_a_fit_that_loses_to_the_per_photo_fit() {
     // hostile numbers never pass
     assert_eq!(gate_verdict((d(f32::NAN, 4.0), d(1.0, 1.0)), (d(f32::NAN, f32::NAN), d(1.0, 1.0))), Verdict::Fails);
 }
+
+/// Makes and models are matched without case, as `dataset::collect` matches them: probes written with
+/// `--make testcam` fit beside the real raws of TESTCAM.
+#[test]
+fn fit_takes_one_camera_whatever_the_case_of_its_name() {
+    let (model, tone) = truth();
+    let mut photos = synthetic(&model, &lut_for(&tone).unwrap());
+    photos[0].make = "testcam".into();
+    photos[1].model = "SYNTHETIC 1".into();
+    fit(&photos, &FitOptions { rounds: 1, ..Default::default() }).unwrap();
+}
+
+/// The base look ships with the camera model, so it must be checked on photos it was not fitted on: another look's
+/// held-out photos don't stand in for it.
+#[test]
+fn fit_refuses_a_base_look_with_no_held_out_photo() {
+    let (model, tone) = truth();
+    let mut photos = synthetic(&model, &lut_for(&tone).unwrap());
+    for p in &mut photos {
+        p.held_out = false;
+    }
+    photos.extend(other_look(&model, "Adobe Color"));
+    let err = fit(&photos, &FitOptions { rounds: 1, ..Default::default() }).unwrap_err();
+    assert!(err.0.contains("Adobe Standard") && err.0.contains("held-out"), "{err}");
+}
+
+#[test]
+fn fit_refuses_more_looks_than_a_calibration_holds_before_fitting() {
+    let (model, tone) = truth();
+    let photos = synthetic(&model, &lut_for(&tone).unwrap());
+    let max = lcc_camdb::calibration::MAX_LOOKS;
+    let many: Vec<PhotoSamples> = (0..=max).map(|i| PhotoSamples { look: format!("Look {i}"), ..photos[0].clone() }).collect();
+    let err = fit(&many, &FitOptions::default()).unwrap_err();
+    assert!(err.0.contains(&format!("{max} looks")), "{err}");
+}
+
+/// Checks on `fit --base` that don't need the fit come first: the photos here could not be fitted at all.
+#[test]
+fn fit_on_base_refuses_what_it_cannot_file_before_fitting() {
+    let (model, tone) = truth();
+    let photos = synthetic(&model, &lut_for(&tone).unwrap());
+    let base = fit(&photos, &FitOptions { rounds: 1, ..Default::default() }).unwrap();
+    let unfittable: Vec<PhotoSamples> = photos.iter().map(|p| PhotoSamples { look: "Other".into(), samples: Vec::new(), ..p.clone() }).collect();
+    let err = fit_on_base(&unfittable, &base, false, &FitOptions { since_process: Some(1), ..Default::default() }).unwrap_err();
+    assert!(err.0.contains("--since-process"), "{err}");
+    let mut swapped = base.clone();
+    swapped.camera.illuminants = [21, 17];
+    let err = fit_on_base(&unfittable, &swapped, false, &FitOptions::default()).unwrap_err();
+    assert!(err.0.contains("illuminant"), "{err}");
+    let max = lcc_camdb::calibration::MAX_LOOKS;
+    let many: Vec<PhotoSamples> = (0..max).map(|i| PhotoSamples { look: format!("Look {i}"), ..unfittable[0].clone() }).collect();
+    let err = fit_on_base(&many, &base, false, &FitOptions::default()).unwrap_err();
+    assert!(err.0.contains(&format!("{max} looks")), "{err}");
+}
