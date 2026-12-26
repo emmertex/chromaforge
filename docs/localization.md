@@ -93,5 +93,5 @@ cargo test -p lcc-ui-egui --lib -- --exact i18n::tests::translation_gaps_report 
 
 ## Settings & release notes
 
-- Settings file stores BCP-47 code (never Rust enum variant). `CHROMAFORGE_LANGUAGE` accepts OS locale forms (`zh_Hans`, `zh-CN`, `en_US`, `ja_JP.UTF-8`), falling back to base language.
+- Settings file stores BCP-47 code (never Rust enum variant). `languageSystem` marks System default; `language` then holds what it last resolved to. The desktop (`sys-locale`) and web hosts pass the system's languages to `set_default_language`; headless runs don't. `CHROMAFORGE_LANGUAGE` accepts OS locale forms (`zh_Hans`, `zh-CN`, `en_US`, `ja_JP.UTF-8`), falling back to base language.
 - Help ▸ What's New joins `docs/whats-new.md` + `docs/whats-new/` at build time; each heading or wrapped bullet line (without `- ` / `### `) is looked up by exact line match (re-wrapping invalidates translations).

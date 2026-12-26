@@ -17,9 +17,13 @@ pub type UiCommand = (&'static str, &'static str, Option<&'static str>, &'static
 mod fork;
 pub(crate) use fork::updates_disabled_by_env;
 
+/// Edit → Language → System default: follow the system's language rather than a chosen one.
+pub const SYSTEM_LANGUAGE_COMMAND: &str = "app.language.system";
+
 /// The "Edit → Language" entries, one per language in [`crate::i18n::Locale::ALL`], so a language
 /// has a matching menu command (also listed through the control channel). Tests check coverage.
 pub const LANGUAGE_COMMANDS: &[UiCommand] = &[
+    ("app.language.system", "System default", None, "Edit>Language"),
     ("app.language.english", crate::i18n::Locale::En.name(), None, "Edit>Language"),
     // The picker order (`Locale::for_picker`): alphabetical by the language's own name after
     // English; Cyrillic, Georgian, then CJK names follow the Latin ones. A test keeps them equal.
@@ -1096,9 +1100,10 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
     if id == "notifications.testFire" {
         return Some(crate::notifications::test_fire(app, p));
     }
-    if let Some(language) = language_from_command(id) {
+    let chosen = language_from_command(id);
+    if chosen.is_some() || id == SYSTEM_LANGUAGE_COMMAND {
         // a language this build left out is English, as `set_language` shows it
-        app.ui.language = language.or_english();
+        app.ui.choose_language(chosen);
         // Immediately, not on the next frame: the reply and anything else run this frame
         // (menus rebuilt from it, toasts) are already in the new language.
         crate::i18n::set_language(app.ui.language);

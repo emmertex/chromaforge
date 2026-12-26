@@ -1648,6 +1648,12 @@ pub struct UiState {
     pub docking: Option<crate::docking::Workspace>,
     #[serde(default = "crate::i18n::default_language")]
     pub language: crate::i18n::Locale,
+    /// Settings ▸ General ▸ Language is System default: `language` is what that resolved to
+    /// ([`Self::follow_system_language`]). On for a new install. A settings file without it was
+    /// written by someone who already had a language, which is kept: hence the field's own default,
+    /// off, over the struct's.
+    #[serde(default)]
+    pub language_system: bool,
     /// The eye focus strip across the top of the loupe (`view.eyeFocus`): each person's sharper
     /// eye at 100 %, with how sharp it is. On and off apart while browsing a folder to cull it (on
     /// at first) and in the library (off at first); see `LccApp::eye_focus_on`.
@@ -3394,6 +3400,7 @@ impl Default for UiState {
             eye_focus: false,
             eye_focus_import: true,
             language: crate::i18n::default_language(),
+            language_system: true,
             camera_roll_asked: false,
             camera_roll_watch: false,
             preview_build_seen: None,
@@ -4237,8 +4244,29 @@ impl UiState {
         Some(z)
     }
 
+    /// Choose System default.
+    pub fn follow_system_language(&mut self) {
+        self.language_system = true;
+        self.language = crate::i18n::default_language();
+    }
+
+    /// Choose a language, or System default with None. A language this build left out is English.
+    pub fn choose_language(&mut self, choice: Option<crate::i18n::Locale>) {
+        match choice {
+            Some(language) => {
+                self.language_system = false;
+                self.language = language.or_english();
+            }
+            None => self.follow_system_language(),
+        }
+    }
+
     /// Clamp values restored from disk.
     pub fn sanitized(mut self) -> Self {
+        // the system's language may have changed since the last run
+        if self.language_system {
+            self.follow_system_language();
+        }
         self.clamp_ranges();
         self.adopt_open_sections();
         self.sidebar.adopt_collapsed(&self.collapsed_sidebar);
