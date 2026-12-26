@@ -1741,7 +1741,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(json!({"show": app.ui.frame_rate}))
         }
         "view.leftPanel" => {
-            app.ui.left_panel = !app.ui.left_panel;
+            crate::module::toggle_left(app);
             Ok(Value::Null)
         }
         "view.rightPanel" => {
@@ -1758,13 +1758,16 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 }
             } else {
                 crate::module::toggle_right(app);
-                if app.ui.right_collapsed && app.ui.right.is_edit_tool() && !matches!(app.ui.tool.as_str(), "wbPicker" | "fringe") {
+                if !crate::module::edge_shown(app, crate::module::Edge::Right)
+                    && app.ui.right.is_edit_tool()
+                    && !matches!(app.ui.tool.as_str(), "wbPicker" | "fringe")
+                {
                     // hiding a tool ends it, as closing its panel does
                     app.ui.tool.clear();
                     let _ = app.session.end_interaction();
                 }
             }
-            Ok(json!({"open": !app.ui.right_collapsed}))
+            Ok(json!({"open": crate::module::edge_shown(app, crate::module::Edge::Right)}))
         }
         "view.beforeAfter" => {
             app.ui.before_after = if app.ui.before_after == BeforeAfter::SideBySide { BeforeAfter::Off } else { BeforeAfter::SideBySide };

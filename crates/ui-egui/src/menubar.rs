@@ -425,7 +425,7 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.survey" => Some(u.view == ViewMode::Survey),
         "view.people" => Some(u.view == ViewMode::People),
         "view.reference" => Some(u.view == ViewMode::Reference),
-        "view.leftPanel" => Some(u.left_panel),
+        "view.leftPanel" => Some(crate::module::edge_shown(app, crate::module::Edge::Left)),
         "view.faceBoxes" => Some(u.face_boxes),
         crate::face_menu::DRAW_REGIONS => Some(u.draw_faces),
         "view.hdrPreview" => Some(u.hdr_preview),

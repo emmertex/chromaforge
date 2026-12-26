@@ -4471,6 +4471,9 @@ impl LccApp {
         // the Import tab (Settings ▸ Import ▸ Cull before import) takes the window under the top bar
         import_tab::keep_in_step(self);
         let importing = import_tab::showing(self);
+        if importing && !touch {
+            module::auto_show(self, &ctx);
+        }
         let mut lap = now_ms();
         let m = if importing && !touch {
             panels::topbar::show(self, ui);

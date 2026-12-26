@@ -963,6 +963,10 @@ pub fn numbered_sections(app: &LccApp) -> Vec<PanelId> {
 /// `view.section<n>` (⌘1–⌘9): folds or unfolds the `n`th of [`numbered_sections`]. If it wasn't on screen (the column
 /// hidden, or another tool or panel in it), it comes on screen open. A position with no section does nothing.
 pub fn run_section_at(app: &mut LccApp, n: usize) {
+    // the Import tab's columns have no numbered sections, and Library's are off screen
+    if crate::import_tab::showing(app) {
+        return;
+    }
     let Some(p) = n.checked_sub(1).and_then(|i| numbered_sections(app).get(i).copied()) else { return };
     let column = edge_visible(app, Edge::Right);
     if app.ui.module == ModuleId::Develop {
@@ -1059,6 +1063,21 @@ fn swap(app: &mut LccApp, to: ModuleId, full: bool) {
     }
 }
 
+/// The Import tab opens over Library: the module it opens from keeps its own panels, and Library's are what is there
+/// when the tab is left.
+pub(crate) fn to_library_for_import(app: &mut LccApp) {
+    if app.ui.module != ModuleId::Library {
+        // Undo has no step for it: the tab is not one of the modules it goes back through
+        app.without_view_steps(|app| swap(app, ModuleId::Library, true));
+        app.ui.tool.clear();
+        let _ = app.session.end_interaction();
+    }
+    // culling happens in Library's grid and loupe
+    if !matches!(app.ui.view, ViewMode::PhotoGrid | ViewMode::SquareGrid | ViewMode::Detail) {
+        app.ui.view = app.ui.grid_style;
+    }
+}
+
 pub fn sync(app: &mut LccApp) {
     if let Some(key) = app.session.take_module_request()
         && let Some(to) = ModuleId::parse(&key)
@@ -1108,11 +1127,16 @@ pub fn switch(app: &mut LccApp, to: ModuleId) -> Result<Value, String> {
         app.run("dialog.export", json!({}))?;
         return Ok(json!({"module": app.ui.module}));
     }
+    // the Import tab shares Library's id, so Library is a switch from there too
+    let importing = crate::import_tab::showing(app);
     if app.ui.module == to {
+        if importing {
+            crate::import_tab::switch(app, crate::import_tab::Tab::Library)?;
+        }
         return Ok(json!({"module": to}));
     }
 
-    if crate::import_tab::showing(app) {
+    if importing {
         if crate::import_tab::acts_in_place(to) && app.session.source == lcc_engine::LibrarySource::Folder && app.session.active().is_some() {
             return crate::import_tab::open_without_import(app, to);
         }
@@ -1162,20 +1186,39 @@ fn bool_param(p: &Value, key: &str) -> Option<bool> {
     p.get(key).and_then(Value::as_bool)
 }
 
-fn edge_shown(app: &LccApp, e: Edge) -> bool {
+/// Whether an edge is switched on. The Import tab shares Library's id but has side columns of its own,
+/// so it has a state of its own for them.
+pub(crate) fn edge_shown(app: &LccApp, e: Edge) -> bool {
+    let importing = crate::import_tab::showing(app);
     match e {
         Edge::Top => app.ui.module_bar,
         Edge::Bottom => app.ui.filmstrip,
+        Edge::Left if importing => app.ui.import_sources_shown,
+        Edge::Right if importing => app.ui.import_settings_shown,
         Edge::Left => app.ui.left_panel,
-
         Edge::Right => app.ui.right_edge && !app.ui.right_collapsed,
     }
 }
 
+/// The width of a side column, the Import tab's own while that is on show.
+fn side_width(app: &LccApp, left: bool) -> f32 {
+    match (crate::import_tab::showing(app), left) {
+        (true, true) => app.ui.import_sources_width,
+        (true, false) => app.ui.import_settings_width,
+        (false, true) => app.ui.left_width,
+        (false, false) => app.ui.right_width,
+    }
+}
+
+pub fn toggle_left(app: &mut LccApp) {
+    let on = !edge_shown(app, Edge::Left);
+    set_edge(app, Edge::Left, on);
+}
+
 pub fn toggle_right(app: &mut LccApp) -> bool {
     let on = !edge_shown(app, Edge::Right);
-    if on {
-        set_edge(app, Edge::Right, true);
+    if on || crate::import_tab::showing(app) {
+        set_edge(app, Edge::Right, on);
     } else {
         app.ui.right_collapsed = true;
         app.ui.peek.set(Edge::Right, false);
@@ -1184,9 +1227,12 @@ pub fn toggle_right(app: &mut LccApp) -> bool {
 }
 
 fn set_edge(app: &mut LccApp, e: Edge, on: bool) {
+    let importing = crate::import_tab::showing(app);
     match e {
         Edge::Top => app.ui.module_bar = on,
         Edge::Bottom => app.ui.filmstrip = on,
+        Edge::Left if importing => app.ui.import_sources_shown = on,
+        Edge::Right if importing => app.ui.import_settings_shown = on,
         Edge::Left => app.ui.left_panel = on,
         Edge::Right => {
             app.ui.right_edge = on;
@@ -1202,7 +1248,7 @@ fn set_edge(app: &mut LccApp, e: Edge, on: bool) {
 fn edges_json(app: &LccApp) -> Value {
     json!({
         "module": app.ui.module,
-        "top": app.ui.module_bar, "bottom": app.ui.filmstrip, "left": app.ui.left_panel, "right": edge_shown(app, Edge::Right),
+        "top": app.ui.module_bar, "bottom": app.ui.filmstrip, "left": edge_shown(app, Edge::Left), "right": edge_shown(app, Edge::Right),
         "toolbar": app.ui.toolbar, "autoShow": app.ui.auto_show, "autoHide": app.ui.auto_hide, "solo": app.ui.single_panel,
     })
 }
@@ -1774,8 +1820,8 @@ pub fn auto_show(app: &mut LccApp, ctx: &egui::Context) {
             continue;
         }
         let (at_edge, inside) = match e {
-            Edge::Left => (pos.x <= r.left() + AT, pos.x <= r.left() + app.ui.left_width + 24.0),
-            Edge::Right => (pos.x >= r.right() - AT, pos.x >= r.right() - app.ui.right_width - 72.0),
+            Edge::Left => (pos.x <= r.left() + AT, pos.x <= r.left() + side_width(app, true) + 24.0),
+            Edge::Right => (pos.x >= r.right() - AT, pos.x >= r.right() - side_width(app, false) - 72.0),
             Edge::Top => (pos.y <= r.top() + AT, pos.y <= r.top() + 110.0),
             Edge::Bottom => (pos.y >= r.bottom() - AT, pos.y >= r.bottom() - 160.0),
         };

@@ -1735,6 +1735,9 @@ pub struct UiState {
     /// Width of the Import tab's Folders panel in points (its right edge is dragged to resize it; within
     /// [`LEFT_WIDTH`]).
     pub import_sources_width: f32,
+    /// Whether the Import tab shows its Folders column, and its settings column (F7, F8 and Tab there).
+    pub import_sources_shown: bool,
+    pub import_settings_shown: bool,
     /// Presets panel: show a live thumbnail of the photo with each preset.
     pub preset_thumbs: bool,
     pub filmstrip: bool,
@@ -3420,6 +3423,8 @@ impl Default for UiState {
             right_width: RIGHT_WIDTH.default,
             import_settings_width: RIGHT_WIDTH.default,
             import_sources_width: LEFT_WIDTH.default,
+            import_sources_shown: true,
+            import_settings_shown: true,
             right: RightPanel::Edit,
             toggle_return: None,
             tool_return: None,
