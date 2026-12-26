@@ -444,9 +444,14 @@ fn corpus_raws(n: usize) -> Vec<PathBuf> {
     if n == 0 {
         return vec![];
     }
-    let dir = std::env::var_os("SIL_CORPUS").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/raw"));
-    let mut files = vec![];
-    collect_files(&dir, &mut files, 0);
+    let files = match std::env::var_os("SIL_CORPUS") {
+        Some(dir) => {
+            let mut files = vec![];
+            collect_files(Path::new(&dir), &mut files, 0);
+            files
+        }
+        None => lcc_testkit::corpus::files("raw"),
+    };
     let mut by_ext: std::collections::BTreeMap<String, (u64, PathBuf)> = Default::default();
     for f in files {
         let ext = f.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -786,7 +791,7 @@ fn sil_workflow() {
 
 /// Raws from the corpus (skipped without one): import, develop, export JPEG and DNG.
 #[test]
-fn sil_raw_workflow() {
+fn sil_raw_corpus_workflow() {
     if corpus_raws(1).is_empty() {
         lcc_testkit::skip!(Corpus, "no corpus raws (cargo xtask corpus --download, or SIL_CORPUS)");
         return;

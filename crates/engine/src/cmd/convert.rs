@@ -1176,13 +1176,7 @@ mod tests {
     /// gets it on Reload, the render changes to the corrected one, and Undo takes it all back.
     #[test]
     fn corpus_reload_corrects_an_rw2_catalogued_without_lens_data() {
-        let root =
-            lcc_brand::env_os("CORPUS").map(std::path::PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus"));
-        let f = root.join("raw/rw2-panasonic-gx80.rw2");
-        if !f.exists() {
-            lcc_testkit::skip!(Corpus, "{} absent", f.display());
-            return;
-        }
+        let Some(f) = lcc_testkit::corpus::file("raw", "rw2-panasonic-gx80.rw2") else { return };
         let mut s = Session::new().with_fs();
         s.execute("library.import", &json!({"paths": [f.to_string_lossy()]})).unwrap();
         let id = s.active().unwrap();
