@@ -339,13 +339,34 @@ impl TaggedBlock {
         version: Version,
         alignment: usize,
     ) -> Result<()> {
+        Self::write_framed(out, signature, key, padding, version, alignment, |out| {
+            out.put(data);
+            Ok(())
+        })
+    }
+
+    /// Writes a block whose data `body` appends: the one place that frames a block, so data that
+    /// is large need not be built apart first.
+    pub(crate) fn write_framed(
+        out: &mut Vec<u8>,
+        signature: [u8; 4],
+        key: [u8; 4],
+        padding: Option<&[u8]>,
+        version: Version,
+        alignment: usize,
+        body: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
         out.put(&signature);
         out.put(&key);
-        out.put_len(data.len() as u64, uses_long_length(version, &key))?;
-        out.put(data);
+        let long = uses_long_length(version, &key);
+        let at = out.begin_len(long);
+        let start = out.len();
+        body(out)?;
+        let len = out.len() - start;
+        out.end_len(at, long)?;
         match padding {
             Some(p) => out.put(p),
-            None => out.extend(std::iter::repeat_n(0u8, Self::default_padding(data.len(), alignment))),
+            None => out.extend(std::iter::repeat_n(0u8, Self::default_padding(len, alignment))),
         }
         Ok(())
     }

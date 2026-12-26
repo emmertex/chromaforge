@@ -234,6 +234,7 @@ impl ImageSourceData {
             resources,
             layer_info: self.layer_info,
             layer_info_placement: placement,
+            section_layer_info: None,
             global_layer_mask: self.global_layer_mask,
             global_blocks: self.global_blocks,
             layer_mask_trailing: self.trailing,

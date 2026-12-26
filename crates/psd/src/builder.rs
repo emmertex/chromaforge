@@ -525,6 +525,7 @@ impl PsdBuilder {
             resources,
             layer_info,
             layer_info_placement,
+            section_layer_info: None,
             global_layer_mask: has_layers.then(GlobalLayerMask::default),
             global_blocks: Vec::new(),
             layer_mask_trailing: Vec::new(),
