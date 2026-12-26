@@ -413,9 +413,8 @@ mod tests {
     /// Two logs of the same hour in one file interleave when sorted by time; each still interpolates within itself.
     #[test]
     fn overlapping_segments_interpolate_within_themselves() {
-        let point = |lat: u32, second: u32| {
-            format!(r#"<trkpt lat="{lat}" lon="7"><time>2026-05-01T10:0{}:{:02}Z</time></trkpt>"#, second / 60, second % 60)
-        };
+        let point =
+            |lat: u32, second: u32| format!(r#"<trkpt lat="{lat}" lon="7"><time>2026-05-01T10:0{}:{:02}Z</time></trkpt>"#, second / 60, second % 60);
         let gpx = format!(
             "<gpx><trk><trkseg>{}{}{}</trkseg><trkseg>{}{}</trkseg></trk></gpx>",
             point(10, 0),

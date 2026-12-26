@@ -135,11 +135,7 @@ const NAMES: &[(u16, &str)] = &[
 /// GPS tags reuse low numbers, so they are looked up separately.
 fn name(group: &str, tag: u16) -> String {
     let gps = group == "GPS";
-    NAMES
-        .iter()
-        .find(|(t, n)| *t == tag && n.starts_with("GPS") == gps)
-        .map(|(_, n)| n.to_string())
-        .unwrap_or_else(|| format!("Tag 0x{tag:04X}"))
+    NAMES.iter().find(|(t, n)| *t == tag && n.starts_with("GPS") == gps).map(|(_, n)| n.to_string()).unwrap_or_else(|| format!("Tag 0x{tag:04X}"))
 }
 
 fn rational(n: f64, d: f64) -> String {
