@@ -52,6 +52,9 @@
 - **Package size red**: a download grew more than 10 % over its budget entry (the log lists each file against its entry). Find what grew, or, if the growth is wanted, re-seed with `cargo xtask package-size --update <files>` and say why in the PR. Linux only; Android and the other OSes are checked at release time.
 - **Release gate**: `release.yml` checks newest completed `nightly.yml` ancestor of release commit (`git merge-base --is-ancestor`); non-success blocks tag release.
 - **Skip gate** (`cargo xtask skips check` / `write --report <path>`): checks `target/ci/report.json` against `ci/skip-allowlist.toml`. Excludes `probe` skips (`CHROMAFORGE_PROBES=1`, `cargo xtask bench --strict` >20% regression gate).
+  - Every command of the `test` step records its skips (`CHROMAFORGE_SKIP_LOG` → `target/ci/skips-test.jsonl`): nextest or plain `cargo test`, doc tests, each quarantined test.
+  - The caps are provisional until a green nightly has recorded the real numbers: then `skips write` from its report.
+  - **No CI run covers the People masks on real photos** (`crates/engine/src/tests_people_corpus.rs`): the nightly has the photos but not the models (`CHROMAFORGE_MEDIAPIPE_ROOT`). Their `model` skips are in the report. Run them by hand after a change to People masks or face recognition.
 - **LAN tests**: default `Reach::Loopback` avoids OS firewall prompts; multicast tests require `CHROMAFORGE_LAN_TESTS` (`lcc_testkit::lan_tests`); `CHROMAFORGE_SKIP_LAN_TESTS` skips all device-sync tests; macOS CI skips LAN discovery (`two_devices_find_each_other_over_the_network`) due to runner timeout.
 
 ## Model reference job (`.github/workflows/models.yml`, Sun 04:41 UTC)
