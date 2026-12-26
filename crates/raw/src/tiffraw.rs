@@ -565,11 +565,6 @@ fn jxl_chunk_check(src: &[u8], cw: usize, ch: usize, vw: usize, vh: usize, cpp: 
 /// edge tiles of real files are mostly inside the image.
 const MAX_PADDING_FACTOR: usize = 32;
 
-/// The most samples a tiled JPEG chunk or a white-balance preview may decode to: far more than
-/// any real lossy tile or preview carries, and small enough that a JPEG header alone cannot size
-/// a multi-gigabyte allocation.
-pub(crate) const MAX_JPEG_SAMPLES: usize = 1 << 26;
-
 /// Decode one baseline JPEG chunk to 8-bit samples: (samples, width, height, channels), refused from
 /// its header when it would decode to more than `max_samples` samples.
 pub(crate) fn lossy_jpeg_limited(src: &[u8], cpp: usize, max_edge: usize, max_samples: Option<usize>) -> Result<(Vec<u8>, usize, usize, usize)> {
@@ -1050,6 +1045,9 @@ mod lossy_tests {
         // half of the visible rows are missing
         assert!(decode(8, 4).is_err());
     }
+
+    /// A sample budget far above any real lossy tile or preview.
+    const MAX_JPEG_SAMPLES: usize = 1 << 26;
 
     /// A lossy JPEG whose header alone claims more samples than any real tile or preview (here
     /// 40000 × 40000 × 3) is refused from the header, before the decoder allocates its output
