@@ -15,7 +15,7 @@ use lcc_raw::RawImage;
 /// the chosen (or the camera's default) `.dcp` or calibration look, else the file's own matrices, else the starting
 /// colour the app fits for a raw without matrices. Returns the profile's name when a `.dcp` or look was applied.
 /// `process` is the photo's process number: the calibration look and the fitted starting colour are the ones it
-/// renders with (processes V1 to V8 keep theirs, `camera_preview::FitGen`), so an export matches the render.
+/// renders with (each process keeps its fit, `camera_preview::FitGen`), so an export matches the render.
 pub(crate) fn with_photo_colour_at(raw: &mut RawImage, bytes: &[u8], choice: &str, process: u32) -> Option<String> {
     let meta = raw.metadata.clone();
     let applied = crate::camera_profiles::apply_choice_with(&mut raw.color, &meta, choice, true, process);
