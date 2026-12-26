@@ -153,17 +153,15 @@ pub(crate) fn keep_copy<S: AsRef<str>>(dir: &Path, from: u32, to: u32, files: &[
 fn keep_copy_inner<S: AsRef<str>>(dir: &Path, from: u32, to: u32, files: &[S], point: Point) -> io::Result<PathBuf> {
     let root = dir.join(BACKUPS_DIR);
     std::fs::create_dir_all(&root)?;
+    // (the folder of backups may be new: its name in the library's folder is part of the copy)
+    crate::safe_file::try_sync_dir(dir)?;
     remove_partials(&root);
     let stamp = crate::library::stamp(now_secs());
-    let mut name = format!("{BEFORE_UPGRADE_PREFIX}{to} {stamp}");
-    for n in 2..1000 {
-        if !root.join(&name).exists() && !root.join(format!(".{name}.partial")).exists() {
-            break;
-        }
-        name = format!("{BEFORE_UPGRADE_PREFIX}{to} {stamp}-{n}");
-    }
+    let name = free_copy_name(&root, &format!("{BEFORE_UPGRADE_PREFIX}{to} {stamp}"))?;
     let partial = root.join(format!(".{name}.partial"));
     let done = root.join(&name);
+    #[cfg(test)]
+    lcc_testkit::crash::step(&partial);
     std::fs::create_dir(&partial)?;
     match fill(dir, &partial, from, to, files, point) {
         Ok(()) => {}
@@ -172,15 +170,19 @@ fn keep_copy_inner<S: AsRef<str>>(dir: &Path, from: u32, to: u32, files: &[S], p
         #[cfg(test)]
         Err(e) if is_simulated_crash(&e) => return Err(e),
         Err(e) => {
-            let _ = std::fs::remove_dir_all(&partial);
+            remove_unfinished(&partial);
             return Err(e);
         }
     }
+    #[cfg(test)]
+    lcc_testkit::crash::step(&partial);
     if let Err(e) = std::fs::rename(&partial, &done) {
-        let _ = std::fs::remove_dir_all(&partial);
+        remove_unfinished(&partial);
         return Err(e);
     }
-    crate::safe_file::sync_dir(&root);
+    #[cfg(test)]
+    lcc_testkit::crash::step(&done);
+    crate::safe_file::try_sync_dir(&root)?;
     log::info!("catalog: kept a copy of {} (format v{from}) in {} before upgrading it to v{to}", dir.display(), done.display());
     Ok(done)
 }
@@ -197,36 +199,81 @@ pub(crate) fn with_entry_and_settings<S: AsRef<str>>(dir: &Path, files: &[S]) ->
 }
 
 fn fill<S: AsRef<str>>(dir: &Path, to_dir: &Path, from: u32, to: u32, files: &[S], point: Point) -> io::Result<()> {
-    copy_all(dir, to_dir, &with_entry_and_settings(dir, files), &[], &CopyControl::NONE)?;
+    copy_all(dir, to_dir, &with_entry_and_settings(dir, files), &CopyControl::NONE)?;
     let text = format!(
         "This folder keeps the library's catalog as it was before it was upgraded from format v{from} to v{to}.\n\
          The version of the app that made the library can open this folder as a library.\n\
-         To go back: quit the app, then copy these files over the ones in the library's folder\n\
-         (or open this folder in the older version). Edits made after the upgrade are not in it.\n"
+         To go back: quit the app, then open this folder in the older version, as a library of its own.\n\
+         Don't copy its files over the ones in the library's folder: the newer catalog would stay beside them,\n\
+         and what you then did in the older version would be lost when the newer one next opened the library.\n\
+         Edits made after the upgrade are not in this folder.\n"
     );
+    #[cfg(test)]
+    lcc_testkit::crash::step(to_dir);
     let mut f = File::create(to_dir.join(README))?;
+    #[cfg(test)]
+    lcc_testkit::crash::step(to_dir);
     f.write_all(text.as_bytes())?;
     crate::safe_file::sync_file(&f, false)?;
+    #[cfg(test)]
+    lcc_testkit::crash::step(to_dir);
     // the manifest last: the copy is whole once it is there (the library id is read, not minted: an upgrade does not
     // give a library an identity it did not have)
     let library_id = crate::library::CatalogSettings::load(dir).library_id;
-    let lineage = crate::lineage::read(to_dir).ok().flatten();
+    let lineage = crate::lineage::read(to_dir).unwrap_or_else(|e| {
+        log::warn!("upgrade: the copy's manifest records no lineage, which can't be read: {e}");
+        None
+    });
     let manifest = Manifest::of_copy(to_dir, Reason::BeforeUpgrade, library_id, from, point, lineage, &CopyControl::NONE)?;
+    #[cfg(test)]
+    lcc_testkit::crash::step(to_dir);
     crate::manifest::write(to_dir, &manifest)?;
-    crate::safe_file::sync_dir(to_dir);
+    #[cfg(test)]
+    lcc_testkit::crash::step(to_dir);
+    sync_tree(to_dir)
+}
+
+/// Flush `dir` and every folder below it, deepest first: a file's own flush need not cover the folder entry that names
+/// it, and older backups are pruned on the strength of this one.
+pub(crate) fn sync_tree(dir: &Path) -> io::Result<()> {
+    let mut folders = vec![dir.to_path_buf()];
+    let mut next = 0;
+    while let Some(folder) = folders.get(next).cloned() {
+        for entry in std::fs::read_dir(&folder)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                folders.push(entry.path());
+            }
+        }
+        next += 1;
+    }
+    for folder in folders.iter().rev() {
+        crate::safe_file::try_sync_dir(folder)?;
+    }
     Ok(())
 }
 
 /// (the plain copy, for the tests of it: a backup takes [`copy_synced_trees`])
 #[cfg(test)]
 pub(crate) fn copy_synced(dir: &Path, to_dir: &Path, names: &[String]) -> io::Result<()> {
-    copy_synced_trees(dir, to_dir, names, &[], &CopyControl::NONE).map(|_| ())
+    copy_synced_trees(dir, to_dir, names, &CopyControl::NONE).map(|_| ())
 }
 
-/// [`copy_synced`], where each of `trees` (a name among `names`) that is a folder is taken whole, at any depth.
-pub(crate) fn copy_synced_trees(dir: &Path, to_dir: &Path, names: &[String], trees: &[String], ctl: &CopyControl) -> io::Result<CachesLeftOut> {
-    let left = copy_all(dir, to_dir, names, trees, ctl)?;
-    crate::safe_file::sync_dir(to_dir);
+/// What a copy does not hold although the library has it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct NotCopied {
+    pub caches: CachesLeftOut,
+    /// Names of the user's own files that are behind a link to somewhere else, which a copy does not follow.
+    pub linked: Vec<String>,
+    /// Why a folder of the copy could not be flushed: the files are written and read back, but a power cut may lose
+    /// some of their names, so nothing older is to be given up for this copy.
+    pub unflushed: Option<String>,
+}
+
+/// [`copy_all`], with every folder of the copy flushed (a failure to flush is told in the answer, not an error).
+pub(crate) fn copy_synced_trees(dir: &Path, to_dir: &Path, names: &[String], ctl: &CopyControl) -> io::Result<NotCopied> {
+    let mut left = copy_all(dir, to_dir, names, ctl)?;
+    left.unflushed = sync_tree(to_dir).err().map(|e| e.to_string());
     Ok(left)
 }
 
@@ -237,19 +284,24 @@ pub(crate) fn copy_synced_trees(dir: &Path, to_dir: &Path, names: &[String], tre
 /// folder of the library itself, not a link to somewhere else. A name that is none of these is skipped. The progress
 /// counts every byte of all of them once. A failure names the file. A folder among `trees` is taken whole instead, at
 /// any depth ([`files_in_tree`]): its links are not followed, and a file that is gone by the time it is copied (a fill
-/// deleted while the backup ran) is skipped, not a failed backup.
-fn copy_all(dir: &Path, to_dir: &Path, names: &[String], trees: &[String], ctl: &CopyControl) -> io::Result<CachesLeftOut> {
+/// deleted while the backup ran) is skipped, not a failed backup. Which names are trees is the table's to say
+/// ([`crate::library_files::LibraryFile::tree`]). A name behind a link is not copied, and is named in the answer.
+fn copy_all(dir: &Path, to_dir: &Path, names: &[String], ctl: &CopyControl) -> io::Result<NotCopied> {
     // what a backup must hold goes first; the caches it takes when it can come after, and never fail it
     let (caches, required): (Vec<&String>, Vec<&String>) =
         names.iter().partition(|name| crate::library_files::entry_for(name).is_some_and(|f| f.remade));
     let mut sources: Vec<CopyFile> = Vec::new();
+    let mut linked = Vec::new();
     for name in required {
-        list_sources(dir, to_dir, name, trees.contains(name), &mut sources)?;
+        if let Listing::Linked = list_sources(dir, to_dir, name, &mut sources)? {
+            log::warn!("backup: {name} is behind a link, so it is not in the copy");
+            linked.push(name.clone());
+        }
     }
     let mut left = CachesLeftOut::default();
     let mut cached: Vec<CopyFile> = Vec::new();
     for name in &caches {
-        match list_sources(dir, to_dir, name, trees.contains(*name), &mut cached) {
+        match list_sources(dir, to_dir, name, &mut cached) {
             Ok(Listing::Taken) => {}
             // (the app follows a link to a cache folder moved elsewhere, a backup does not: it must say so)
             Ok(Listing::Linked) => left.failed += 1,
@@ -319,7 +371,7 @@ fn copy_all(dir: &Path, to_dir: &Path, names: &[String], trees: &[String], ctl: 
             remove_if_there(&to_dir.join(name))?;
         }
     }
-    Ok(left)
+    Ok(NotCopied { caches: left, linked, unflushed: None })
 }
 
 /// One file a copy takes: its name in the copy, where it is, and whether it is one of a folder taken whole.
@@ -332,36 +384,64 @@ struct CopyFile {
 /// What [`list_sources`] found of a name.
 enum Listing {
     Taken,
-    /// A folder that is a link, or lies behind one: nothing of it is copied.
+    /// A folder that is a link, or a name that lies behind one (or points to nothing): nothing of it is copied.
     Linked,
 }
 
-/// Add to `sources` the files of `name` (a file, a folder, or with `whole` a folder at any depth) of the library in
-/// `dir`, making its folder in `to_dir`.
-fn list_sources(dir: &Path, to_dir: &Path, name: &str, whole: bool, sources: &mut Vec<CopyFile>) -> io::Result<Listing> {
-    if !inside_real_folders(dir, name) {
-        return Ok(Listing::Linked);
-    }
-    let src = dir.join(name);
+/// Add to `sources` the files of `name` (a file, a folder, or a folder taken whole) of the library in `dir`, making
+/// its folder in `to_dir`. A name that is not there adds nothing. One that can't be looked at is an error, never "not
+/// there": a copy without it would be reported as whole.
+fn list_sources(dir: &Path, to_dir: &Path, name: &str, sources: &mut Vec<CopyFile>) -> io::Result<Listing> {
     let named = |e: io::Error| io::Error::new(e.kind(), format!("backup of {name}: {e}"));
-    if whole {
+    let src = dir.join(name);
+    match folders_of(dir, name).map_err(named)? {
+        Folders::Real => {}
+        Folders::Missing => return Ok(Listing::Taken),
+        // (only what is really there behind the link is something left out)
+        Folders::Elsewhere => return Ok(if src.try_exists().map_err(named)? { Listing::Linked } else { Listing::Taken }),
+    }
+    let entry = match std::fs::symlink_metadata(&src) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Listing::Taken),
+        Err(e) => return Err(named(e)),
+    };
+    let link = entry.file_type().is_symlink();
+    if crate::library_files::entry_for(name).is_some_and(|f| f.tree) {
         // (a link is not the library's own folder: not followed)
-        if !std::fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
-            if std::fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_symlink()) {
-                log::warn!("backup: {} is a link, so it was not copied", src.display());
-                return Ok(Listing::Linked);
-            }
+        if link {
+            return Ok(Listing::Linked);
+        }
+        if !entry.is_dir() {
             return Ok(Listing::Taken);
         }
-        let inside = files_in_tree(&src, MAX_TREE_ENTRIES).map_err(named)?;
+        let inside = files_in_tree(&src, max_tree_entries()).map_err(named)?;
         std::fs::create_dir(to_dir.join(name)).map_err(named)?;
-        // (a folder of content-named files: only the finished ones, never one still being written)
+        // (a folder of content-named files: only the finished ones, never one still being written; nor any other
+        // tree's unfinished `.tmp`)
         let only = crate::library_files::entry_for(name).and_then(|f| f.content_named);
-        let inside = inside.into_iter().filter(|(file, _)| only.is_none_or(|x| Path::new(file).extension().is_some_and(|e| e == x)));
+        let inside = inside.into_iter().filter(|(file, _)| {
+            let extension = Path::new(file).extension();
+            match only {
+                Some(x) => extension.is_some_and(|e| e == x),
+                None => extension.is_none_or(|e| e != "tmp"),
+            }
+        });
         sources.extend(inside.map(|(file, path)| CopyFile { name: format!("{name}/{file}"), path, in_tree: true }));
-    } else if src.is_file() {
+        return Ok(Listing::Taken);
+    }
+    // a linked file or flat folder is read through: the copy holds what the app reads
+    let target = if link {
+        match std::fs::metadata(&src) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Listing::Linked),
+            Err(e) => return Err(named(e)),
+        }
+    } else {
+        entry
+    };
+    if target.is_file() {
         sources.push(CopyFile { name: name.to_string(), path: src, in_tree: false });
-    } else if src.is_dir() {
+    } else if target.is_dir() {
         let inside = files_in(&src, MAX_SCAN).map_err(named)?;
         std::fs::create_dir(to_dir.join(name)).map_err(named)?;
         sources.extend(inside.into_iter().map(|(file, path)| CopyFile { name: format!("{name}/{file}"), path, in_tree: false }));
@@ -428,8 +508,22 @@ fn caches_fit(free: u64, bytes: u64, required: u64) -> bool {
 
 /// The most files, folders and links a tree taken whole may hold; one with more is an error, not a partial copy.
 pub(crate) const MAX_TREE_ENTRIES: usize = 1_000_000;
+
+/// Names [`MAX_TREE_ENTRIES`] where a test lowers it.
+#[cfg(test)]
+pub(crate) const TREE_ENTRIES_LIMIT: &str = "tree entries";
+
+#[cfg(not(test))]
+pub(crate) fn max_tree_entries() -> usize {
+    MAX_TREE_ENTRIES
+}
+
+#[cfg(test)]
+pub(crate) fn max_tree_entries() -> usize {
+    lcc_testkit::limit::or(TREE_ENTRIES_LIMIT, MAX_TREE_ENTRIES)
+}
 /// How deep a tree taken whole may go (`genfill/<photo>/edge/` is three below the library).
-const MAX_TREE_DEPTH: usize = 8;
+pub(crate) const MAX_TREE_DEPTH: usize = 8;
 
 /// The regular files of the tree under `root` as `(name, path)`, the name relative to `root` with `/` between its
 /// parts, sorted by name. Links are neither followed nor taken. A tree with more than `cap` entries, or one deeper than
@@ -454,6 +548,8 @@ pub(crate) fn files_in_tree(root: &Path, cap: usize) -> io::Result<Vec<(String, 
                 pending.push((entry.path(), format!("{name}/"), depth + 1));
             } else if kind.is_file() {
                 found.push((name, entry.path()));
+            } else {
+                log::warn!("backup: {} is a link or not a plain file, so it is left out", entry.path().display());
             }
         }
     }
@@ -461,9 +557,18 @@ pub(crate) fn files_in_tree(root: &Path, cap: usize) -> io::Result<Vec<(String, 
     Ok(found)
 }
 
-/// Each folder in `name` (`Interop` in `Interop/lightroom-index.json`) is a real folder of `dir`: not missing, not a
-/// file, not a link. A name with no folder in it passes.
-pub(crate) fn inside_real_folders(dir: &Path, name: &str) -> bool {
+/// What stands where the folders of a name (`Interop` in `Interop/lightroom-index.json`) should be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Folders {
+    /// Each is a real folder of the library (a name with no folder in it, too).
+    Real,
+    /// One is not there, so neither is the name.
+    Missing,
+    /// One is a link to somewhere else, or not a folder.
+    Elsewhere,
+}
+
+pub(crate) fn folders_of(dir: &Path, name: &str) -> io::Result<Folders> {
     let mut path = dir.to_path_buf();
     let mut parts = name.split('/').peekable();
     while let Some(part) = parts.next() {
@@ -471,11 +576,14 @@ pub(crate) fn inside_real_folders(dir: &Path, name: &str) -> bool {
             break;
         }
         path.push(part);
-        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
-            return false;
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Ok(Folders::Elsewhere),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Folders::Missing),
+            Err(e) => return Err(e),
         }
     }
-    true
+    Ok(Folders::Real)
 }
 
 /// The regular files directly in `folder` as `(name, path)`; a folder with more than `cap` entries is an error (a copy
@@ -487,8 +595,12 @@ fn files_in(folder: &Path, cap: usize) -> io::Result<Vec<(String, PathBuf)>> {
             return Err(io::Error::other(format!("{} holds more than {cap} entries", folder.display())));
         }
         let entry = entry?;
-        if entry.path().is_file() {
-            found.push((entry.file_name().to_string_lossy().into_owned(), entry.path()));
+        // (a link to a file is read through, as the app reads it; a stat that fails is a failed copy, not a smaller one)
+        match std::fs::metadata(entry.path()) {
+            Ok(m) if m.is_file() => found.push((entry.file_name().to_string_lossy().into_owned(), entry.path())),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => log::warn!("backup: {} points to nothing, or is gone", entry.path().display()),
+            Err(e) => return Err(e),
         }
     }
     Ok(found)
@@ -539,7 +651,11 @@ fn copy_verified_as(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, c
         crate::safe_file::open_regular(src, std::fs::OpenOptions::new().read(true))?
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{} is not there", src.display())))?
     };
+    #[cfg(test)]
+    lcc_testkit::crash::step(dst);
     let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+    #[cfg(test)]
+    lcc_testkit::crash::step(dst);
     let mut buf = vec![0u8; CHUNK];
     // (a prefix copy stops at the length the file had when it was opened; a whole copy reads to the end)
     let mut left = if prefix { input.metadata()?.len() } else { u64::MAX };
@@ -581,6 +697,8 @@ fn copy_verified_as(src: &Path, dst: &Path, progress: Option<(u64, &mut u64)>, c
     if fault() == Some(Fault::FlushFails) {
         return Err(io::Error::other("the copy could not be flushed to disk (simulated)"));
     }
+    #[cfg(test)]
+    lcc_testkit::crash::step(dst);
     crate::safe_file::sync_file(&out, false)?;
     drop(out);
     #[cfg(test)]
@@ -662,12 +780,37 @@ fn read_full(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n)
 }
 
+/// The first of `base`, `base-2` … `base-999` under which `root` holds neither a copy nor one being made.
+fn free_copy_name(root: &Path, base: &str) -> io::Result<String> {
+    for n in 1..1_000u32 {
+        let name = if n == 1 { base.to_string() } else { format!("{base}-{n}") };
+        if !root.join(&name).exists() && !root.join(format!(".{name}.partial")).exists() {
+            return Ok(name);
+        }
+    }
+    Err(io::Error::other(format!("{} already holds 999 copies under this name", root.display())))
+}
+
+fn remove_unfinished(folder: &Path) {
+    if let Err(e) = std::fs::remove_dir_all(folder) {
+        log::warn!("backups: the unfinished copy in {} could not be removed: {e}", folder.display());
+    }
+}
+
 fn remove_partials(root: &Path) {
-    let Ok(listing) = lcc_readcap::list_dir_capped(root, MAX_SCAN) else { return };
+    let listing = match lcc_readcap::list_dir_capped(root, MAX_SCAN) {
+        Ok(listing) => listing,
+        Err(e) => {
+            log::warn!("backups: {} can't be listed for unfinished copies: {e}", root.display());
+            return;
+        }
+    };
     for e in &listing.entries {
         let name = e.file_name().to_string_lossy().into_owned();
         if name.strip_prefix('.').is_some_and(|n| n.starts_with(BEFORE_UPGRADE_PREFIX)) && name.ends_with(".partial") && e.path().is_dir() {
-            let _ = std::fs::remove_dir_all(e.path());
+            #[cfg(test)]
+            lcc_testkit::crash::step(&e.path());
+            remove_unfinished(&e.path());
         }
     }
     if listing.unreadable > 0 {
@@ -681,6 +824,122 @@ fn remove_partials(root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp(tag: &str) -> crate::tests_v4::Scratch {
+        crate::tests_v4::Scratch::new(tag)
+    }
+
+    /// Only unfinished pre-upgrade copies are swept: not a folder of the user's, not another backup being built.
+    #[test]
+    fn only_unfinished_upgrade_copies_are_removed() {
+        let s = temp("rsd-partials");
+        let gone = format!(".{BEFORE_UPGRADE_PREFIX}5 2026-10-10 153005.partial");
+        let kept = [
+            "holiday.partial".to_string(),
+            ".holiday.partial".to_string(),
+            ".2026-10-10 153005.abc.partial".to_string(),
+            format!("{BEFORE_UPGRADE_PREFIX}5 2026-10-10 153005.partial"),
+            format!(".{BEFORE_UPGRADE_PREFIX}5 2026-10-10 153005"),
+        ];
+        for name in kept.iter().chain([&gone]) {
+            std::fs::create_dir_all(s.path().join(name)).unwrap();
+            std::fs::write(s.path().join(name).join("x"), b"x").unwrap();
+        }
+        remove_partials(s.path());
+        assert!(!s.path().join(&gone).exists());
+        for name in &kept {
+            assert!(s.path().join(name).join("x").is_file(), "{name}");
+        }
+    }
+
+    /// The read-back compares every byte, not only the first piece read.
+    #[test]
+    fn a_difference_after_the_first_piece_is_found() {
+        let s = temp("rsd-compare");
+        let (a, b) = (s.path().join("a"), s.path().join("b"));
+        let bytes: Vec<u8> = (0..2 * CHUNK + 7).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&a, &bytes).unwrap();
+        let compare = |f: fn(&mut File, &mut File) -> io::Result<bool>| f(&mut File::open(&a).unwrap(), &mut File::open(&b).unwrap()).unwrap();
+        std::fs::write(&b, &bytes).unwrap();
+        assert!(compare(same_bytes) && compare(starts_with));
+        for at in [CHUNK - 1, CHUNK, 2 * CHUNK + 6] {
+            let mut other = bytes.clone();
+            other[at] ^= 0xff;
+            std::fs::write(&b, &other).unwrap();
+            assert!(!compare(same_bytes), "byte {at}");
+            assert!(!compare(starts_with), "byte {at}");
+        }
+    }
+
+    /// What a restore stages from is never read through a link, even one put there after the files were listed.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_that_follows_no_link_refuses_one() {
+        let s = temp("rsd-nofollow");
+        let (real, link, out) = (s.path().join("real"), s.path().join("link"), s.path().join("out"));
+        std::fs::write(&real, b"not the backup's").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(copy_verified_no_follow(&link, &out, None, &CopyControl::NONE).is_err());
+        assert!(!out.exists());
+        copy_verified(&link, &out, None, &CopyControl::NONE).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"not the backup's", "a backup of the library follows it");
+    }
+
+    /// A library file that is a link is copied as what it holds; a name that can't be looked at fails the copy rather
+    /// than being left out of it; a tree's unfinished files are not taken.
+    #[cfg(unix)]
+    #[test]
+    fn linked_files_are_copied_and_what_cannot_be_looked_at_fails_the_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let s = temp("rsd-stat");
+        let (from, to) = (s.path().join("from"), s.path().join("to"));
+        std::fs::create_dir_all(from.join("genfill").join("7")).unwrap();
+        std::fs::create_dir_all(from.join("Profiles")).unwrap();
+        std::fs::write(from.join("genfill/7/a-0.lcpatch"), b"fill").unwrap();
+        std::fs::write(from.join("genfill/7/a-0.lcpatch.tmp"), b"half").unwrap();
+        std::fs::write(s.path().join("real.json"), b"linked presets").unwrap();
+        std::os::unix::fs::symlink(s.path().join("real.json"), from.join("presets.json")).unwrap();
+        std::os::unix::fs::symlink(s.path().join("nothing"), from.join("people.json")).unwrap();
+        let names: Vec<String> = ["presets.json", "people.json", "genfill", "Profiles"].map(String::from).into();
+        std::fs::create_dir(&to).unwrap();
+        let left = copy_synced_trees(&from, &to, &names, &CopyControl::NONE).unwrap();
+        assert_eq!(std::fs::read(to.join("presets.json")).unwrap(), b"linked presets");
+        assert!(std::fs::symlink_metadata(to.join("presets.json")).unwrap().is_file());
+        assert_eq!(left.linked, ["people.json"], "a link to nothing is said, not passed over");
+        assert!(to.join("genfill/7/a-0.lcpatch").is_file() && !to.join("genfill/7/a-0.lcpatch.tmp").exists());
+
+        // a folder that can be listed but not looked into: the names in it can't be stat'd
+        std::fs::write(from.join("Profiles/x.lcp"), b"profile").unwrap();
+        let mode = |m: u32| std::fs::set_permissions(&from, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o600);
+        if std::fs::symlink_metadata(from.join("presets.json")).is_ok() {
+            mode(0o755);
+            return; // run by a user no mode stops
+        }
+        let again = s.path().join("again");
+        std::fs::create_dir(&again).unwrap();
+        let refused = copy_synced_trees(&from, &again, &names, &CopyControl::NONE);
+        mode(0o755);
+        assert!(refused.is_err(), "{refused:?}");
+    }
+
+    /// A copy whose folders could not be flushed says so.
+    #[test]
+    fn a_copy_whose_folders_cannot_be_flushed_says_so() {
+        let s = temp("rsd-flush");
+        let (from, to) = (s.path().join("from"), s.path().join("to"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::write(from.join("presets.json"), b"p").unwrap();
+        let names = ["presets.json".to_string()];
+        let left = {
+            let _fault = crate::safe_file::fail_dir_syncs();
+            copy_synced_trees(&from, &to, &names, &CopyControl::NONE).unwrap()
+        };
+        assert!(left.unflushed.is_some());
+        std::fs::remove_file(to.join("presets.json")).unwrap();
+        assert_eq!(copy_synced_trees(&from, &to, &names, &CopyControl::NONE).unwrap().unflushed, None);
+    }
 
     /// A reader that fails with `Interrupted` `times` times, then reads `data` (a signal arriving mid-copy).
     struct Flaky {
@@ -773,6 +1032,107 @@ mod tests {
         }
         assert_eq!(read_retrying(&mut Broken, &mut buf).unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
+
+    /// The copy kept before an upgrade takes a tree, and its manifest reads it, up to the entry limit and no further.
+    #[test]
+    fn a_tree_with_more_entries_than_the_limit_is_neither_copied_nor_recorded_in_part() {
+        let _limit = lcc_testkit::limit::lower(TREE_ENTRIES_LIMIT, 3);
+        for n in [2usize, 3, 4] {
+            let s = temp(&format!("tree-limit-{n}"));
+            let (dir, to) = (s.0.join("library"), s.0.join("copy"));
+            std::fs::create_dir_all(dir.join("genfill")).unwrap();
+            std::fs::create_dir_all(&to).unwrap();
+            for i in 0..n {
+                std::fs::write(dir.join(format!("genfill/{i}.lcpatch")), [1u8; 10]).unwrap();
+            }
+            let copied = copy_synced_trees(&dir, &to, &["genfill".to_string()], &CopyControl::NONE);
+            let manifest = || Manifest::of_copy(&dir, Reason::BeforeUpgrade, None, 5, Point::default(), None, &CopyControl::NONE);
+            if n <= 3 {
+                copied.unwrap();
+                assert_eq!(std::fs::read_dir(to.join("genfill")).unwrap().count(), n);
+                assert_eq!(manifest().unwrap().files.iter().find(|e| e.name == "genfill").and_then(|e| e.files), Some(n as u64));
+            } else {
+                for e in [copied.map(|_| ()).unwrap_err(), manifest().map(|_| ()).unwrap_err()] {
+                    assert!(e.to_string().contains("more than 3 entries"), "{e}");
+                }
+            }
+        }
+    }
+
+    /// The names of a copy are the one asked for, then `-2` … `-999`; a copy being made holds its name too. With all of
+    /// them taken none is made: the last name is not used twice.
+    #[test]
+    fn the_name_of_a_copy_is_the_first_free_of_999() {
+        let s = temp("copy-names");
+        let base = "Before upgrade to v9";
+        let taken = |n: u32| if n == 1 { base.to_string() } else { format!("{base}-{n}") };
+        assert_eq!(free_copy_name(&s.0, base).unwrap(), base);
+        std::fs::create_dir(s.0.join(format!(".{base}.partial"))).unwrap();
+        assert_eq!(free_copy_name(&s.0, base).unwrap(), taken(2));
+        for n in 2..998 {
+            std::fs::create_dir(s.0.join(taken(n))).unwrap();
+        }
+        assert_eq!(free_copy_name(&s.0, base).unwrap(), taken(998), "two left");
+        std::fs::create_dir(s.0.join(taken(998))).unwrap();
+        assert_eq!(free_copy_name(&s.0, base).unwrap(), taken(999), "the last");
+        std::fs::create_dir(s.0.join(taken(999))).unwrap();
+        let e = free_copy_name(&s.0, base).expect_err("none left");
+        assert!(e.to_string().contains("999 copies"), "{e}");
+    }
+
+    /// The copy kept before an upgrade, killed before each of its file operations (with an earlier crash's unfinished copy
+    /// to clear on the way): the library is untouched, a folder under the copy's own name is always a whole copy, and the
+    /// next attempt makes one and clears what was left unfinished.
+    #[test]
+    fn the_copy_before_an_upgrade_killed_at_every_operation_is_never_taken_for_whole_when_it_is_not() {
+        let names = ["people.json", "genfill"].map(str::to_string);
+        let held = ["people.json", "genfill/7/a.lcpatch", "genfill/7/b.lcpatch", "catalog.redb"];
+        let library = |dir: &Path| {
+            std::fs::create_dir_all(dir.join("genfill/7")).unwrap();
+            for name in held {
+                std::fs::write(dir.join(name), format!("the bytes of {name}")).unwrap();
+            }
+            let stale = dir.join(BACKUPS_DIR).join(format!(".{BEFORE_UPGRADE_PREFIX}5 2020-01-01 000000.partial"));
+            std::fs::create_dir_all(&stale).unwrap();
+            std::fs::write(stale.join("people.json"), b"half").unwrap();
+        };
+        let names = [names.to_vec(), vec!["catalog.redb".to_string()]].concat();
+        let copies = |dir: &Path| -> (Vec<PathBuf>, Vec<PathBuf>) {
+            let mut all: Vec<PathBuf> = std::fs::read_dir(dir.join(BACKUPS_DIR)).map(|d| d.map(|e| e.unwrap().path()).collect()).unwrap_or_default();
+            all.sort();
+            all.into_iter().partition(|p| p.file_name().unwrap().to_string_lossy().starts_with('.'))
+        };
+        let whole = |copy: &Path, n: u64| {
+            for name in held {
+                let got = std::fs::read(copy.join(name)).unwrap_or_else(|e| panic!("op {n}: {name} in the copy: {e}"));
+                assert_eq!(got, format!("the bytes of {name}").into_bytes(), "op {n}: {name}");
+            }
+            assert!(copy.join(README).is_file() && copy.join(crate::manifest::MANIFEST_FILE).is_file(), "op {n}");
+            let listed = crate::manifest::read_typed(copy).unwrap_or_else(|_| panic!("op {n}: the manifest reads")).expect("a manifest");
+            assert!(listed.files.iter().any(|f| f.name == "genfill" && f.files == Some(2)), "op {n}");
+        };
+        let mut n = 1;
+        loop {
+            let s = temp(&format!("copy-kill-{n}"));
+            let dir = s.0.join("library");
+            library(&dir);
+            let watch = lcc_testkit::crash::Crash::at(&dir, n);
+            keep_copy(&dir, 4, 5, &names, Point::default()).unwrap();
+            if !watch.strike().unwrap() {
+                break;
+            }
+            for name in held {
+                assert_eq!(std::fs::read(dir.join(name)).unwrap(), format!("the bytes of {name}").into_bytes(), "op {n}");
+            }
+            let (_, done) = copies(&dir);
+            done.iter().for_each(|copy| whole(copy, n));
+            let next = keep_copy(&dir, 4, 5, &names, Point::default()).unwrap_or_else(|e| panic!("op {n}: the next copy: {e}"));
+            whole(&next, n);
+            assert_eq!(copies(&dir).0, Vec::<PathBuf>::new(), "op {n}: no unfinished copy is left");
+            n += 1;
+        }
+        assert!(n > 20, "{n} crash points is too few for a copy of this library");
+    }
 }
 
 #[cfg(test)]
@@ -795,7 +1155,7 @@ mod cache_copy_tests {
         // (the caches are named first: they are still copied last)
         let names = ["denoise", "ml-embeddings-a.bin", "people.json"].map(str::to_string);
         FAULT.with(|f| f.set(fault));
-        let r = copy_synced_trees(dir, to, &names, &["denoise".to_string()], &CopyControl::NONE);
+        let r = copy_synced_trees(dir, to, &names, &CopyControl::NONE).map(|left| left.caches);
         FAULT.with(|f| f.set(None));
         r
     }
@@ -895,6 +1255,25 @@ mod cache_copy_tests {
             assert_eq!(to.join("denoise/a.lcdn").exists(), copied, "{tag}");
             assert_eq!(std::fs::read(to.join("people.json")).unwrap(), [1u8; 10], "{tag}: what the copy must hold is always there");
         }
+    }
+
+    /// Both limits of a tree taken whole, at their edges: one more level or entry is an error, never a shorter list.
+    #[test]
+    fn a_tree_is_listed_up_to_its_depth_and_entry_limits_and_not_past() {
+        let dir = lcc_testkit::TempDir::new("lcc-tree-limits");
+        let root = dir.join("tree");
+        let mut deep = root.clone();
+        for level in 0..MAX_TREE_DEPTH {
+            deep.push(format!("l{level}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("f"), b"x").unwrap();
+        // (the folders and the one file)
+        let entries = MAX_TREE_DEPTH + 1;
+        assert_eq!(files_in_tree(&root, entries).unwrap().len(), 1, "exactly at both");
+        assert!(files_in_tree(&root, entries - 1).is_err());
+        std::fs::create_dir(deep.join("one-more")).unwrap();
+        assert!(files_in_tree(&root, usize::MAX).is_err());
     }
 
     #[test]

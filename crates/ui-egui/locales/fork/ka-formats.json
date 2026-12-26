@@ -235,6 +235,7 @@
   "Not carried over from “{}” (configure manually): {}": "„{}“-დან არ გადავიდა (ხელით დააყენეთ): {}",
   "Not emailed: {why}. The photos are in {dir}": "ელფოსტით არ გაიგზავნა: {why}. ფოტოები არის აქ: {dir}",
   "Not in a collection on {device}": "არცერთ კოლექციაში {device}-ზე",
+  "Not in the backup, because a link leads elsewhere: {names}": "არ არის სარეზერვო ასლში, რადგან ბმული სხვა ადგილას მიდის: {names}",
   "Not selected, the photo has no matte for: {parts}": "არ არის არჩეული, ფოტოს არ აქვს ნიღაბი ამისთვის: {parts}",
   "Not updated automatically: {reason}": "ავტომატურად არ ახლდება: {reason}",
   "Not {}": "არ არის {}",

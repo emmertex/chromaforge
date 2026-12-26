@@ -422,6 +422,7 @@ fn a_library_whose_restore_did_not_finish_is_a_kind_of_its_own() {
         backup: "a backup".to_string(),
         direction: Direction::Forward,
         targets: Vec::new(),
+        installing: false,
         restored: Some(Restored::default()),
     };
     rj::write(dir.path(), &j).unwrap();
@@ -534,6 +535,7 @@ fn the_problem_window_finishes_or_rolls_back_a_restore_that_stopped() {
         backup: "a backup".to_string(),
         direction: Direction::Forward,
         targets: vec![Target { path: "people.json".into(), kind: Kind::Replace, original: true, folder: false, bytes: 1, files: 1 }],
+        installing: false,
         restored: Some(Restored::default()),
     };
     rj::write(&lib, &journal).unwrap();
