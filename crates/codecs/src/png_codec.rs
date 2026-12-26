@@ -30,6 +30,16 @@ fn idat_bytes(b: &[u8]) -> u64 {
     total
 }
 
+/// Reject an IHDR claiming more pixel bytes (`bits` per pixel) than the IDAT can inflate to (upstream #3912).
+fn check_fillable(bytes: &[u8], w: u32, h: u32, bits: u64) -> Result<()> {
+    let pixel_bytes = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(bits) / 8;
+    let idat = idat_bytes(bytes);
+    if pixel_bytes > idat.saturating_mul(MAX_DEFLATE_RATIO) {
+        return Err(err(format!("{w}×{h} image data cannot come from {idat} bytes of IDAT")));
+    }
+    Ok(())
+}
+
 fn err(e: impl std::fmt::Display) -> Error {
     Error::Malformed(F, e.to_string())
 }
@@ -51,12 +61,7 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
         (i.width, i.height, samples * i.bit_depth as u64)
     };
     check_size(F, w as u64, h as u64, opts)?;
-    // Reject IHDR claiming more pixel bytes than IDAT can inflate to (upstream #3912).
-    let pixel_bytes = (w as u64).saturating_mul(h as u64).saturating_mul(bits) / 8;
-    let idat = idat_bytes(bytes);
-    if pixel_bytes > idat.saturating_mul(MAX_DEFLATE_RATIO) {
-        return Err(err(format!("{w}×{h} image data cannot come from {idat} bytes of IDAT")));
-    }
+    check_fillable(bytes, w, h, bits)?;
     let size = reader.output_buffer_size().ok_or_else(|| err("buffer size overflow"))?;
     if size as u64 > opts.max_bytes {
         return Err(Error::TooLarge(w.into(), h.into()));
@@ -191,6 +196,14 @@ pub(crate) fn header(b: &[u8]) -> Result<(u32, u32, u16)> {
     if !after_idat {
         return Err(err("truncated image data"));
     }
+    // (the bits the IDAT holds: an indexed image holds indices, whatever the decode expands them to)
+    let samples: u64 = match color {
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => 1,
+    };
+    check_fillable(b, w, h, samples * u64::from(depth))?;
     Ok((w, h, exif.map(crate::exif::summarize).unwrap_or_default().orientation.unwrap_or(1)))
 }
 
@@ -332,6 +345,20 @@ mod tests {
         let opts = DecodeOptions { max_pixels: 1 << 30, max_bytes: 1 << 40, ..DecodeOptions::default() };
         // refused by the inflate bound itself, not later by the empty IDAT once the 3.2 GB buffer is made
         assert!(matches!(crate::decode(&png, opts), Err(crate::Error::Malformed(_, m)) if m.contains("cannot come from")));
+    }
+
+    /// The probe holds the same inflate bound as the decode.
+    #[test]
+    fn the_header_probe_refuses_an_ihdr_its_data_cannot_fill() {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend(8000u32.to_be_bytes());
+        ihdr.extend(8000u32.to_be_bytes());
+        ihdr.extend([16, 6, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        chunk(&mut png, b"IDAT", &[0x78, 0x01, 0x01, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01]);
+        chunk(&mut png, b"IEND", &[]);
+        assert!(matches!(crate::read_header(&png), Err(crate::Error::Malformed(_, m)) if m.contains("cannot come from")));
     }
 
     /// The pixels come from the IDAT chunks only: bytes elsewhere in the file don't lift the inflate bound (upstream #3912).
