@@ -1,7 +1,7 @@
 //! A change of the monitor profile leaves no view blank: every picture stays until its replacement is there, and none
 //! stays in the old colours.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -24,6 +24,8 @@ const SETTLE: Duration = Duration::from_secs(120);
 struct Switches {
     hold: Rc<Cell<bool>>,
     fail: Rc<Cell<bool>>,
+    /// The slot of every render started.
+    started: Rc<RefCell<Vec<Slot>>>,
 }
 
 struct Gate {
@@ -36,6 +38,7 @@ impl RenderOffload for Gate {
         if self.switches.hold.get() {
             return Some(job);
         }
+        self.switches.started.borrow_mut().push(slot);
         self.jobs.push((slot, job));
         None
     }
@@ -211,6 +214,49 @@ fn a_failed_zoomed_render_leaves_nothing_old_on_screen() {
     assert!(h.app.renderer.window_texture(PANE_AFTER).is_none_or(|(t, _)| !t.stale), "no old window");
     let stale = old_on_screen(&h);
     assert!(stale.is_empty(), "tiles on screen in the old colours: {stale:?}");
+}
+
+#[test]
+fn the_second_window_takes_the_colours_of_a_profile_applied_where_there_was_none() {
+    let (mut h, switches) = demo(ViewMode::PhotoGrid);
+    h.app.ui.second_window = true;
+    assert!(h.settle(SETTLE));
+    replaced_once(&mut h, &switches, Slot::Second);
+}
+
+#[test]
+fn a_playing_slideshow_takes_the_colours_of_a_profile_applied_where_there_was_none() {
+    let (mut h, switches) = demo(ViewMode::PhotoGrid);
+    let ids = h.app.session.visible_cloned();
+    let first = Slot::Show(ids[0]);
+    let mut s = lcc_classic_slideshow::Settings::default();
+    s.playback.slide_secs = 600.0;
+    crate::slideshow_show::play_ids(&mut h.app, ids, &s, 1, true).expect("plays");
+    assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.contains_key(&first) && !h.app.renderer.is_pending(first)));
+    replaced_once(&mut h, &switches, first);
+}
+
+/// A profile applied where there was none, while `slot` is on screen: its picture stays until the one for the profile
+/// replaces it, and that one is asked for once.
+fn replaced_once(h: &mut Headless, switches: &Switches, slot: Slot) {
+    assert_eq!(h.app.renderer.display_id(), None, "no profile yet");
+    let shown = |h: &Headless| h.app.renderer.textures.get(&slot).and_then(|t| t.pixels.clone());
+    let before = shown(h);
+    assert!(before.is_some(), "a picture on screen");
+    switches.hold.set(true);
+    switch(h);
+    for _ in 0..10 {
+        h.step();
+        assert_eq!(shown(h), before, "the old picture until the new one is there");
+    }
+    switches.started.borrow_mut().clear();
+    switches.hold.set(false);
+    assert!(h.step_until(SETTLE, |h| current(h, slot)), "{slot:?} keeps the old colours");
+    assert_ne!(shown(h), before);
+    for _ in 0..10 {
+        h.step();
+    }
+    assert_eq!(switches.started.borrow().iter().filter(|&&s| s == slot).count(), 1, "asked for once, not every frame");
 }
 
 /// The places of the zoomed view on screen where a tile from before the change would be drawn.
