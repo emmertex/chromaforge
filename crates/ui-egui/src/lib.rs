@@ -552,6 +552,8 @@ mod tests_panel_widths;
 #[cfg(test)]
 mod tests_panels;
 #[cfg(test)]
+mod tests_parity_ids;
+#[cfg(test)]
 mod tests_phone_viewer_memory;
 #[cfg(test)]
 mod tests_pickers;
@@ -675,6 +677,8 @@ mod tests_sync_linger;
 mod tests_sync_onboarding;
 #[cfg(test)]
 mod tests_sync_renders;
+#[cfg(test)]
+mod tests_system_language;
 #[cfg(test)]
 mod tests_tallies;
 #[cfg(test)]
