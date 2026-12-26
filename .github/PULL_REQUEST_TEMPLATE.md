@@ -1,9 +1,10 @@
 <!--
 Title: start with the checklist id or the issue, as the commits do:
 `LR-IMP-FORMATS: folder import finds Sony SR2 and SRF files`, or `Issue #123: …` when there is no checklist row.
+With neither, `Area: summary`.
 
 One change per pull request. Unrelated fixes and clean-ups (clippy, formatting, a second feature) go in their own:
-small ones land fast, bundles get sent back to be split. The rules are in AGENTS.md.
+small ones land fast, bundles get sent back to be split. The rules are in CONTRIBUTING.md and AGENTS.md.
 
 Delete the sections and lines that don't apply, and these comments. A translation or a one-line fix needs only the
 first three sections.
@@ -26,10 +27,9 @@ Fixes #
 
 ## How it was checked
 
-- [ ] `cargo xtask ci --quick`, `cargo xtask sil` and `cargo test -p` for the touched crates pass on this branch, up to
-      date with `staging` (merged in, not rebased)
-- [ ] A test that fails without this change (for a crash fix: a hostile-input check that the bad input gives an
-      error, not a panic)
+- [ ] `cargo xtask ci --quick` (and `cargo xtask sil` if pipeline or develop changed) passes on this branch
+- [ ] A test that fails without this change: I ran it without the change and saw it fail (for a crash fix: a
+      hostile-input check that the bad input gives an error, not a panic)
 - [ ] User-visible change: ran the app and looked at the result
 
 <!-- Numbers, when it changes rendering, decoding or speed: before and after, on more than one photo or camera
@@ -54,7 +54,7 @@ Fixes #
 - **Where it came from:** <!-- for a decoder, camera or lens data, or fitted constants: the public spec, your own
   measurements, or observed output, and the files measured. Material that forbids derivation is out (Adobe
   profiles/files, CC BY-NC/ND, no licence); anything permitting derivatives, sharing and commercial use is in —
-  AGENTS.md → "Third-party sources". Name the source on a `Sources:` line. -->
+  AGENTS.md → "Licence and derivation". Name the source on a `Sources:` line. -->
 - **New dependencies, `unsafe`, build scripts, network access, spawned processes, deleted files, CI or `xtask` gate
   changes:** <!-- each with its reason, or "none". Dependencies are Rust (a C/C++ library only as AGENTS.md → "Rust first" allows) and use `workspace = true`; actions are
   pinned by SHA; downloads are checked against a sha256; nothing leaves the machine unless the person asked. -->
@@ -63,7 +63,7 @@ Fixes #
 
 - [ ] No new panic path in non-test code: no `unwrap` / `expect` / `panic!`, no indexing or unchecked arithmetic on a
       number from a file, a person or an agent (`get`, `checked_mul`, NaN and char boundaries handled)
-- [ ] New text on screen goes through `tr()` and has its key in `crates/ui-egui/locales/*.json`; a new shortcut is
+- [ ] New text on screen goes through `tr()` and has a translation in every language under `crates/ui-egui/locales/fork/`; a new shortcut is
       free in `docs/library-shortcuts.md`
 - [ ] The feature's rows in `docs/parity-checklist.md` and its entry in `docs/gaps.md` are updated, honestly (🟡 when
       it is partial), in the same commit
