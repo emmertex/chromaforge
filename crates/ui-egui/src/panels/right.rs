@@ -97,6 +97,9 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             });
             ui.data_mut(|d| d.insert_temp(egui::Id::new(AREA), scrolled.id));
         });
+        if app.ui.right == RightPanel::Edit {
+            super::classic::empty_space_menu(app, ui, body, crate::module::Edge::Right);
+        }
         if let Some(f) = footer {
             ui.scope_builder(egui::UiBuilder::new().max_rect(f), |ui| sync_bar(app, ui, f));
         }
@@ -274,7 +277,7 @@ fn look_sync_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, s: &'static crate
 pub fn metadata_panel(app: &mut LccApp, ui: &mut egui::Ui) {
     match app.session.active() {
         Some(id) if crate::look::dense(ui).is_some() => super::metadata::show_dense(app, ui, id),
-        Some(id) => super::metadata::show(app, ui, id),
+        Some(id) => super::metadata::show_body(app, ui, id),
         None => {
             ui.label(crate::i18n::tr("No photo selected"));
         }

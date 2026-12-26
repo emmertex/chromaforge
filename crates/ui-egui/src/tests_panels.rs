@@ -45,7 +45,7 @@ fn demo(size: [f32; 2], ui: serde_json::Value) -> Headless {
     let app = LccApp::new(lcc_engine::Session::with_demo(), services);
     let mut h = Headless::new(app, size, 1.0);
     // these tests measure the sources list: the Navigator above it is folded
-    h.app.ui.toggle_sidebar_section("panel:navigator");
+    crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
     let r = h.request("ui.set", ui, T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
@@ -323,26 +323,27 @@ fn sidebar_sections_collapse_and_remember_it() {
         h.step();
         h.step();
     };
+    let open = |u: &crate::state::UiState, p: &str| u.panel_open(crate::module::ModuleId::Library, crate::module::PanelId::parse(p).unwrap());
     // By Date lists years while open; its header folds them away and back
     assert!(has(&h, "classicPanel:dates"));
     let year_rows = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("source:date:")).count();
     assert!(year_rows(&h) > 0, "the demo library has dated photos");
     click(&mut h, "classicPanel:dates");
     assert_eq!(year_rows(&h), 0, "folded");
-    assert!(h.app.ui.sidebar_section_collapsed("panel:dates") && !h.app.ui.sidebar_section_collapsed("panel:collections"));
+    assert!(!open(&h.app.ui, "dates") && open(&h.app.ui, "collections"));
     assert!(has(&h, "classicPanel:dates"), "the header stays so it can be reopened");
     // the choice survives a save/load of the UI state
     let saved = serde_json::to_value(&h.app.ui).unwrap();
     let back: crate::state::UiState = serde_json::from_value(saved).unwrap();
-    assert!(back.sidebar_section_collapsed("panel:dates"));
+    assert!(!open(&back, "dates"));
     click(&mut h, "classicPanel:dates");
     assert!(year_rows(&h) > 0, "unfolded again");
     // Albums folds too, and the plus button inside its header still works on its own
     click(&mut h, "classicPanel:collections");
-    assert!(h.app.ui.sidebar_section_collapsed("panel:collections"));
+    assert!(!open(&h.app.ui, "collections"));
     assert!(has(&h, "icon:albumNew"), "the Create Album button stays in the header");
     click(&mut h, "classicPanel:collections");
-    assert!(!h.app.ui.sidebar_section_collapsed("panel:collections"));
+    assert!(open(&h.app.ui, "collections"));
     // Keywords and Local fold their rows too
     // (the Keyword List header stays a drop target for the top level while folded: not a row)
     let rows = |h: &Headless, prefix: &str| h.app.widgets.iter().filter(|(w, _)| w.starts_with(prefix) && w != "keywordList:topLevel").count();
@@ -360,7 +361,7 @@ fn sidebar_sections_collapse_and_remember_it() {
     }
     // a click on the plus is the button's, not the header's
     click(&mut h, "icon:albumNew");
-    assert!(!h.app.ui.sidebar_section_collapsed("panel:collections"), "the plus does not fold Collections");
+    assert!(open(&h.app.ui, "collections"), "the plus does not fold Collections");
 }
 
 /// Given a settings file from before sections could be arranged (it lists the folded ones as
@@ -406,7 +407,7 @@ fn sections_drawn(h: &Headless) -> Vec<String> {
 }
 
 /// One sidebar through its arrangement: an order and hidden sections are drawn as arranged; a
-/// section is hidden and shown from Window ▸ Sidebar Sections, from its header and from the My
+/// section is hidden and shown from Window ▸ Left Panels, from its header and from the My
 /// Photos title; Reset brings every section back; hiding a section leaves what the grid shows,
 /// and a new album brings a hidden Albums section back.
 #[test]
@@ -516,22 +517,27 @@ fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_jso
     r["result"].clone()
 }
 
-/// The Window ▸ Sidebar Sections items: (section id or command, checked).
-pub(crate) fn sidebar_menu_items(h: &Headless) -> Vec<(String, Option<bool>)> {
+/// The panel rows of Window ▸ Left Panels, then the reset: (panel or command, checked).
+pub(crate) fn left_menu_items(h: &Headless) -> Vec<(String, Option<bool>)> {
+    window_panel_items(h, "Left Panels")
+}
+
+/// The rows of one Window submenu that show a panel (and the sidebar's reset): (panel or command, checked).
+pub(crate) fn window_panel_items(h: &Headless, label: &str) -> Vec<(String, Option<bool>)> {
     use crate::menubar::MenuNode;
     let bar = crate::menubar::menu_bar(&h.app);
-    let view = &bar.iter().find(|(t, _)| t == "Window").expect("Window menu").1;
-    let children = view
-        .iter()
-        .find_map(|n| match n {
-            MenuNode::Submenu { label, children } if label == "Sidebar Sections" => Some(children.clone()),
-            _ => None,
-        })
-        .expect("Window ▸ Sidebar Sections");
+    let window = &bar.iter().find(|(t, _)| t == "Window").expect("Window menu").1;
+    let children = window.iter().find_map(|n| match n {
+        MenuNode::Submenu { label: l, children } if l == label => Some(children.clone()),
+        _ => None,
+    });
     children
+        .unwrap_or_default()
         .iter()
         .filter_map(|n| match n {
-            MenuNode::Item { id, params, checked, .. } => Some((params["panel"].as_str().unwrap_or(id).to_string(), *checked)),
+            MenuNode::Item { id, params, checked, .. } if id == "panel.show" || id == "view.sidebarReset" => {
+                Some((params["panel"].as_str().unwrap_or(id).to_string(), *checked))
+            }
             _ => None,
         })
         .collect()
@@ -1332,8 +1338,8 @@ struct AlbumTree {
 fn album_tree() -> AlbumTree {
     let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
     // the Collections panel's tree is what these tests drag in: the panels above it are folded
-    h.app.ui.toggle_sidebar_section("panel:catalog");
-    h.app.ui.toggle_sidebar_section("panel:folders");
+    crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Catalog);
+    crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Folders);
     let make = |h: &mut Headless, params: serde_json::Value| h.app.session.execute("album.create", &params).unwrap()["id"].as_u64().unwrap();
     let archive = make(&mut h, json!({"name": "Archive", "folder": true}));
     let trips = make(&mut h, json!({"name": "Trips", "folder": true}));
@@ -1701,7 +1707,7 @@ fn folders_app_prepared(paths: &[&str], size: [f32; 2], ui: serde_json::Value, s
     let mut app = LccApp::new(session, services);
     prepare(&mut app);
     let mut h = Headless::new(app, size, 1.0);
-    h.app.ui.toggle_sidebar_section("panel:navigator");
+    crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
     // (the module bar off: these layouts were sized before it existed)
     let r = h.request("ui.set", ui, T);
     assert_eq!(r["ok"], true, "{r}");
@@ -2118,7 +2124,7 @@ fn a_local_folders_menu_renames_by_its_own_name_and_grays_out_remove_inside_a_pl
     let _cleanup = Cleanup(dir.to_path_buf());
     let place = dir.join("place").to_string_lossy().to_string();
     let inner = dir.join("place").join("inner").to_string_lossy().to_string();
-    let mut h = folders_app_with_services(&["/pics/trip/a.jpg"], [1400.0, 900.0], reveal_and_pick_services(Ok(())));
+    let mut h = folders_app_with_services(&["/pics/trip/a.jpg"], [1400.0, 1000.0], reveal_and_pick_services(Ok(())));
     h.app.run("local.addRoot", json!({"path": place})).unwrap();
     assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| *w == format!("source:local:{place}"))));
     right_click(&mut h, &format!("source:local:{place}"));
@@ -2509,7 +2515,7 @@ fn date_and_keyword_rows_show_their_photos_from_any_source() {
 #[test]
 fn navigator_panel_presets_and_click_to_pan() {
     let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid", "leftPanel": true}));
-    h.app.ui.toggle_sidebar_section("panel:navigator");
+    crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
     h.step();
     h.step();
     let r = h.request("ui.clickWidget", json!({"id": "navigator:1:1"}), T);
@@ -3934,26 +3940,26 @@ fn by_date_is_a_panel_of_its_own_and_catalog_does_not_hold_it() {
     assert!(catalog_rows(&h), "Catalog is still open");
 }
 
-/// The left panels a module's Window ▸ Sidebar Sections lists, in order, with whether each is checked.
-fn sidebar_menu_panels(h: &Headless) -> Vec<(String, bool)> {
-    sidebar_menu_items(h)
+/// The left panels a module's Window ▸ Left Panels lists, in order, with whether each is checked.
+fn left_menu_panels(h: &Headless) -> Vec<(String, bool)> {
+    left_menu_items(h)
         .into_iter()
         .filter(|(id, _)| id != "view.sidebarReset")
         .map(|(id, checked)| (id, checked.expect("a panel entry is a check item")))
         .collect()
 }
 
-/// Window ▸ Sidebar Sections lists exactly the left panels of the module on screen, checked while shown, and
+/// Window ▸ Left Panels lists exactly the left panels of the module on screen, checked while shown, and
 /// unchecking an entry hides its panel through `panel.show` (as the header's menu does) and checking it shows it.
 #[test]
-fn window_sidebar_sections_lists_the_left_panels_of_the_module_and_hides_them() {
+fn window_left_panels_lists_the_left_panels_of_the_module_and_hides_them() {
     use crate::module::{DEVELOP_LEFT, LIBRARY_LEFT};
     for (mut h, left, name) in [(library_demo(), LIBRARY_LEFT, "Library"), (develop_demo(), DEVELOP_LEFT, "Develop")] {
-        let listed: Vec<String> = sidebar_menu_panels(&h).into_iter().map(|(id, _)| id).collect();
+        let listed: Vec<String> = left_menu_panels(&h).into_iter().map(|(id, _)| id).collect();
         let panels: Vec<String> = crate::panels::classic::ordered_all(&h.app, left).iter().map(|p| p.key()).collect();
         assert_eq!(listed, panels, "{name}: the menu lists the module's left panels");
         assert!(!listed.iter().any(|id| id == "keywords"), "{name}: Keywords has no left panel: {listed:?}");
-        for (id, checked) in sidebar_menu_panels(&h) {
+        for (id, checked) in left_menu_panels(&h) {
             let hidden = h.app.ui.hidden_panels.iter().any(|p| p.key() == id);
             assert_eq!(checked, !hidden, "{name}: {id} is checked while shown");
         }
@@ -3965,11 +3971,11 @@ fn window_sidebar_sections_lists_the_left_panels_of_the_module_and_hides_them() 
         crate::menubar::run_item(&mut h.app, "panel.show", params.clone()).unwrap();
         h.settle(SETTLE);
         assert!(!drawn(&h), "{name}: {target} left the column");
-        assert!(sidebar_menu_panels(&h).iter().any(|(id, c)| id == target && !c), "{name}: {target} is unchecked");
+        assert!(left_menu_panels(&h).iter().any(|(id, c)| id == target && !c), "{name}: {target} is unchecked");
         crate::menubar::run_item(&mut h.app, "panel.show", params).unwrap();
         h.settle(SETTLE);
         assert!(drawn(&h), "{name}: {target} is back");
-        assert!(sidebar_menu_panels(&h).iter().any(|(id, c)| id == target && *c), "{name}: {target} is checked again");
+        assert!(left_menu_panels(&h).iter().any(|(id, c)| id == target && *c), "{name}: {target} is checked again");
     }
 }
 

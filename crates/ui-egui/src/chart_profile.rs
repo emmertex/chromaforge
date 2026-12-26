@@ -746,6 +746,30 @@ fn magnifier(painter: &egui::Painter, area: egui::Rect, img: egui::Rect, tex: &e
     crate::widgets::register(painter.ctx(), "chartProfile.magnifier", rect);
 }
 
+/// What a finished build's report warns of, in the app's language: the patches too bright to read, then the rest as they are.
+pub(crate) fn report_warnings(report: &Value) -> Vec<String> {
+    let left_out = |c: &Value| c["patchesLeftOut"].as_u64().unwrap_or(0);
+    let n = report["calibrations"].as_array().map_or(0, |cals| cals.iter().map(left_out).fold(0, u64::saturating_add));
+    let mut lines = Vec::new();
+    match n {
+        0 => {}
+        1 => lines.push(
+            crate::i18n::tr(
+                "1 chart patch is too bright to read and was left out. For the best profile, photograph the chart about one stop darker.",
+            )
+            .to_string(),
+        ),
+        n => lines.push(crate::i18n::tr_format!(
+            "{n} chart patches are too bright to read and were left out. For the best profile, photograph the chart about one stop darker.",
+            n = n
+        )),
+    }
+    let told = usize::try_from(n).ok().and_then(cp::clipped_warning);
+    let all = report["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    lines.extend(all.filter(|w| told.as_deref() != Some(*w)).map(str::to_string));
+    lines
+}
+
 fn report_grid(ui: &mut egui::Ui, cal: &Value) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let patches = cal["patches"].as_array().cloned().unwrap_or_default();
@@ -761,6 +785,16 @@ fn report_grid(ui: &mut egui::Ui, cal: &Value) {
             ui.painter().rect_filled(top, 0.0, swatch(&p["referenceLab"]));
             ui.painter().rect_filled(bottom, 0.0, swatch(&p["renderedLab"]));
             let de = p["deltaE"].as_f64().unwrap_or(f64::NAN);
+            let named = format!("{} {}", p["id"].as_str().unwrap_or(""), p["name"].as_str().unwrap_or(""));
+            let number = egui::pos2(rect.center().x, rect.max.y - 9.0);
+            if p["leftOut"].as_bool() == Some(true) {
+                ui.painter().text(number, egui::Align2::CENTER_CENTER, "–", t.font(10.5), t.text_dim);
+                resp.on_hover_text(named);
+                if (i + 1) % 6 == 0 {
+                    ui.end_row();
+                }
+                continue;
+            }
             let colour = if de < 1.0 {
                 t.text_dim
             } else if de < 2.5 {
@@ -768,8 +802,8 @@ fn report_grid(ui: &mut egui::Ui, cal: &Value) {
             } else {
                 t.caution
             };
-            ui.painter().text(egui::pos2(rect.center().x, rect.max.y - 9.0), egui::Align2::CENTER_CENTER, format!("{de:.2}"), t.font(10.5), colour);
-            resp.on_hover_text(format!("{} {}: ΔE {de:.2}", p["id"].as_str().unwrap_or(""), p["name"].as_str().unwrap_or("")));
+            ui.painter().text(number, egui::Align2::CENTER_CENTER, format!("{de:.2}"), t.font(10.5), colour);
+            resp.on_hover_text(format!("{named}: ΔE {de:.2}"));
             if (i + 1) % 6 == 0 {
                 ui.end_row();
             }
@@ -1205,6 +1239,9 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) 
                     egui::RichText::new(crate::i18n::tr_format!("“{name}” added to Camera Profiles", name = report.get("name").and_then(Value::as_str).unwrap_or("")))
                         .color(t.text),
                 );
+                for warning in report_warnings(&report) {
+                    ui.label(egui::RichText::new(warning).color(t.caution));
+                }
                 let cals = report.get("calibrations").and_then(Value::as_array).cloned().unwrap_or_default();
                 if cals.len() > 1 {
                     ui.horizontal(|ui| {

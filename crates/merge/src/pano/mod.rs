@@ -57,6 +57,14 @@ impl Default for PanoOptions {
 /// The largest panorama, in megapixels (Lightroom's limit too); a bigger one is scaled down.
 pub const MAX_MEGAPIXELS: f64 = 512.0;
 
+/// The camera's white in `f`'s units, scaled to luminance 1: what a flare offset adds in proportion to
+/// ([`Frame::camera_neutral`]; grey for linear colour or an unknown white).
+fn flare_white(f: &Frame) -> [f32; 3] {
+    let n = f.camera_neutral().unwrap_or([1.0; 3]).map(|v| v as f32);
+    let l = 0.25 * n[0] + 0.6 * n[1] + 0.15 * n[2];
+    if l > 0.0 && n.iter().all(|v| v.is_finite() && *v > 0.0) { n.map(|v| v / l) } else { [1.0; 3] }
+}
+
 /// The merge error for a canvas-sized buffer that couldn't be reserved.
 fn out_of_memory(e: lcc_raster::AllocError) -> MergeError {
     MergeError::Output(format!("{e}; lower the panorama size or select fewer photos"))
@@ -437,17 +445,7 @@ pub fn stitch_with_output_pixel_limit(
     // each frame as the blend takes it: gain, then the flare offset in the camera's white (flare is the light's colour,
     // not grey in camera RGB: equal R, G and B pushed a channel of dark pixels to zero, a pink seam), never more than
     // half a pixel's value
-    let neutral: Vec<[f32; 3]> = frames
-        .iter()
-        .map(|f| {
-            let n = match &f.color {
-                FrameColor::Camera(c) => c.as_shot_neutral.unwrap_or([1.0; 3]).map(|v| v as f32),
-                FrameColor::Linear { .. } => [1.0; 3],
-            };
-            let l = 0.25 * n[0] + 0.6 * n[1] + 0.15 * n[2];
-            if l > 0.0 && n.iter().all(|v| v.is_finite() && *v > 0.0) { n.map(|v| v / l) } else { [1.0; 3] }
-        })
-        .collect();
+    let neutral: Vec<[f32; 3]> = frames.iter().map(flare_white).collect();
     let compensate = |i: usize, p: [f32; 3]| -> [f32; 3] {
         compensated(
             p,
@@ -661,6 +659,24 @@ fn compensate_exposure(tiles: &[Option<Tile>], gains: &mut [f64], frames: &[Fram
 #[cfg(test)]
 mod exposure_tests {
     use super::*;
+
+    /// The flare offset is added in the camera's white: from the colour tags' neutral, else from the frame's
+    /// multipliers (a raw with a matrix and no neutral), grey when neither says or for linear colour.
+    #[test]
+    fn flare_is_added_in_the_white_the_frame_has() {
+        let linear = Frame::from_linear_rec2020(Rgb32f::new(2, 2), None);
+        let camera = |neutral: Option<[f64; 3]>, wb: Option<[f32; 3]>| {
+            let tags = lcc_raw::ColorData { as_shot_neutral: neutral, ..Default::default() };
+            flare_white(&Frame { color: FrameColor::Camera(Box::new(tags)), wb_multipliers: wb, ..linear.clone() })
+        };
+        let white = |n: [f32; 3]| n.map(|v| v / (0.25 * n[0] + 0.6 * n[1] + 0.15 * n[2]));
+        assert_eq!(camera(None, Some([2.0, 1.0, 4.0])), white([0.5, 1.0, 0.25]));
+        assert_eq!(camera(Some([0.8, 1.0, 0.6]), Some([2.0, 1.0, 4.0])), white([0.8, 1.0, 0.6]));
+        for unusable in [None, Some([0.0, 1.0, 1.0]), Some([f32::INFINITY, 1.0, 1.0])] {
+            assert_eq!(camera(None, unusable), [1.0; 3], "{unusable:?}");
+        }
+        assert_eq!(flare_white(&Frame { wb_multipliers: Some([2.0, 1.0, 4.0]), ..linear }), [1.0; 3]);
+    }
 
     fn tile(x0: usize, f: impl Fn(usize) -> f32) -> Tile {
         let (w, h) = (200usize, 100usize);

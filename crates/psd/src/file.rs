@@ -60,6 +60,79 @@ impl GlobalLayerMask {
     }
 }
 
+fn is_transparency_marker(key: &[u8; 4]) -> bool {
+    matches!(key, b"Mtrn" | b"Mt16" | b"Mt32")
+}
+
+/// The rule of [`PsdFile::merged_has_alpha`]. `negative_count` is the sign of the layer info's
+/// layer count, `None` when there is no layer info.
+fn transparency_rule(header: &Header, negative_count: Option<bool>, marked: bool, named_channels: bool) -> bool {
+    let Some(color) = header.color_mode.color_channels() else {
+        return false;
+    };
+    header.channels > color
+        && match negative_count {
+            Some(negative) => negative || marked,
+            None => marked || !named_channels,
+        }
+}
+
+/// [`PsdFile::merged_has_alpha`] for a reader that takes only the merged image: the answer from
+/// the header, the bytes of the layer and mask information section (without its length field) and
+/// whether a resource of [`ids::ALPHA_CHANNEL_NAMES`] is there. No layer record or channel is
+/// read or copied. Damage ends the walk, and what was read before it decides.
+pub fn merged_alpha_in_section(header: &Header, section: &[u8], named_channels: bool) -> bool {
+    let mut seen = SectionMarks::default();
+    // (an error is only where the walk stopped)
+    let _ = seen.read(header, section);
+    // the layer info PsdFile would take: a deep file's Lr16 / Lr32 block, else the section's, or
+    // an 8-bit file's first such block when the section holds no layers
+    let count = match (header.depth, seen.block) {
+        (16 | 32, Some(block)) => block,
+        (16 | 32, None) => seen.section,
+        (_, Some(block)) if seen.section.is_none_or(|c| c == 0) => block.or(seen.section),
+        _ => seen.section,
+    };
+    transparency_rule(header, count.map(|c| c < 0), seen.marked, named_channels)
+}
+
+/// What [`merged_alpha_in_section`] reads out of the section.
+#[derive(Default)]
+struct SectionMarks {
+    /// The layer count of the section's own layer info.
+    section: Option<i16>,
+    /// The first global block that holds layers for this depth: its layer count, `None` inside
+    /// when it is too short to have one.
+    block: Option<Option<i16>>,
+    marked: bool,
+}
+
+impl SectionMarks {
+    fn read(&mut self, header: &Header, section: &[u8]) -> Result<()> {
+        let count = |body: &[u8]| body.first_chunk::<2>().map(|b| i16::from_be_bytes(*b));
+        let mut r = Reader::new(section);
+        let len = r.len_field(header.version.is_psb())?;
+        let len = len.min(r.remaining() as u64);
+        self.section = count(r.bytes_u64(len)?);
+        let mask = r.u32()?;
+        r.bytes_u64(u64::from(mask))?;
+        read_blocks_with(&mut r, header.version, 4, |_, _, key, data, _| {
+            self.marked |= is_transparency_marker(&key);
+            let holds_layers = match header.depth {
+                16 => &key == b"Lr16",
+                32 => &key == b"Lr32",
+                _ => matches!(&key, b"Layr" | b"Lr16" | b"Lr32"),
+            };
+            if holds_layers && self.block.is_none() {
+                self.block = Some(count(data));
+            }
+            // every block is consumed: nothing is kept
+            true
+        })?;
+        Ok(())
+    }
+}
+
 /// A complete PSD/PSB file.
 ///
 /// `PsdFile::from_bytes(b)?.to_bytes()? == b` for unmodified well-formed
@@ -363,19 +436,14 @@ impl PsdFile {
     /// `true` if the merged image carries a transparency channel: its first extra channel, when
     /// the layer count was stored negative or a "Saving Merged Transparency" global block (`Mtrn`,
     /// `Mt16`, `Mt32`) is present. Photoshop marks 32-bit documents with `Mt32` and a positive
-    /// layer count (psd-tools transparentbg.psd).
+    /// layer count (psd-tools transparentbg.psd). A file with no layer info has nowhere to store
+    /// that sign: its extra channel is transparency unless a resource names the extra channels
+    /// ([`ids::ALPHA_CHANNEL_NAMES`]), as a saved selection is named. A reader of the merged image
+    /// alone gets the same answer from [`merged_alpha_in_section`].
     pub fn merged_has_alpha(&self) -> bool {
-        let Some(color) = self.header.color_mode.color_channels() else {
-            return false;
-        };
-        if self.header.channels <= color {
-            return false;
-        }
-        let marked = self.global_blocks.iter().any(|b| matches!(&b.key, b"Mtrn" | b"Mt16" | b"Mt32"));
-        match &self.layer_info {
-            Some(li) => li.merged_alpha || marked,
-            None => true,
-        }
+        let marked = self.global_blocks.iter().any(|b| is_transparency_marker(&b.key));
+        let named = self.resources.iter().any(|r| ids::ALPHA_CHANNEL_NAMES.contains(&r.id) && !r.data.is_empty());
+        transparency_rule(&self.header, self.layer_info.as_ref().map(|i| i.merged_alpha), marked, named)
     }
 
     /// Checks structural invariants that the writer relies on.

@@ -83,6 +83,7 @@ pub mod export_task;
 pub mod eye_strip;
 pub mod eyedropper;
 pub mod face_menu;
+mod film_queue;
 mod focus_scan;
 pub mod focus_watch;
 pub mod folder_poll;
@@ -146,6 +147,7 @@ pub mod print_ui;
 pub mod progress;
 mod quality_scan;
 pub mod rating;
+mod reach;
 pub mod read_originals;
 pub mod recheck;
 pub mod region;
@@ -356,6 +358,8 @@ mod tests_extend_keys;
 #[cfg(test)]
 mod tests_eye_blink;
 #[cfg(test)]
+mod tests_film_queue;
+#[cfg(test)]
 mod tests_film_strip;
 #[cfg(test)]
 mod tests_filmstrip;
@@ -393,6 +397,8 @@ mod tests_hdr_zoom_cache;
 mod tests_help_links;
 #[cfg(test)]
 mod tests_histogram_drag;
+#[cfg(test)]
+mod tests_histogram_header;
 #[cfg(test)]
 mod tests_histogram_modes;
 #[cfg(test)]
@@ -532,15 +538,23 @@ mod tests_osd;
 #[cfg(test)]
 mod tests_overlay_on;
 #[cfg(test)]
+mod tests_panel_folds;
+#[cfg(test)]
+mod tests_panel_headers;
+#[cfg(test)]
 mod tests_panel_keys;
 #[cfg(test)]
 mod tests_panel_order;
 #[cfg(test)]
 mod tests_panel_restore;
 #[cfg(test)]
+mod tests_panel_shown;
+#[cfg(test)]
 mod tests_panel_widths;
 #[cfg(test)]
 mod tests_panels;
+#[cfg(test)]
+mod tests_parity_ids;
 #[cfg(test)]
 mod tests_phone_viewer_memory;
 #[cfg(test)]
@@ -666,6 +680,8 @@ mod tests_sync_onboarding;
 #[cfg(test)]
 mod tests_sync_renders;
 #[cfg(test)]
+mod tests_system_language;
+#[cfg(test)]
 mod tests_tallies;
 #[cfg(test)]
 mod tests_temp_slider;
@@ -711,6 +727,8 @@ mod tests_vignetting_calibration_ui;
 mod tests_wb_selector;
 #[cfg(test)]
 mod tests_window_config;
+#[cfg(test)]
+mod tests_window_menu;
 #[cfg(test)]
 mod tests_witchcraft;
 #[cfg(test)]
@@ -1454,6 +1472,8 @@ pub struct LccApp {
     /// What the loupe's look-ahead was made for last (photo, stepping back, catalog revision,
     /// edge), so it is worked out again only when one of them changes ([`panels::detail`]).
     pub(crate) look_ahead_made_for: Option<(lcc_catalog::PhotoId, bool, u64, usize)>,
+    /// The order the loupe's filmstrip gets its thumbnails in ([`film_queue`]).
+    pub(crate) film_queue: film_queue::FilmQueue,
     /// The frame ([`render::Renderer::frame`]) in which a cell on screen or the loupe last lacked
     /// its first picture ([`LccApp::pictures_missing`]).
     pub pictures_missing_pass: Option<u64>,
@@ -1819,10 +1839,12 @@ impl LccApp {
         if self.sync_catchup_armed {
             self.sync_catchup_armed = false;
             self.sync_catchup = self.session.selection.ids.iter().copied().collect();
+            self.renderer.sync_asked_settle();
         }
         for _ in 0..panels::grid::SYNC_THUMBS_PER_FRAME {
             let Some(id) = self.sync_catchup.pop_front() else { return };
             panels::grid::request_thumb(self, id, self.sync_thumb_px, panels::grid::SYNC_THUMB_PRIORITY);
+            self.renderer.note_sync_asked(id);
         }
         if !self.sync_catchup.is_empty() {
             ctx.request_repaint();
@@ -1980,6 +2002,7 @@ impl LccApp {
             thumb_first: Default::default(),
             loupe_drawn: None,
             look_ahead_made_for: None,
+            film_queue: film_queue::FilmQueue::default(),
             pictures_missing_pass: None,
             prep_at: None,
             prep_backward: false,
@@ -2540,6 +2563,7 @@ impl LccApp {
                             command: "ml.captions.download".into(),
                             params: serde_json::json!({"acknowledged": true}),
                             until,
+                            users_go_back: false,
                         });
                         if let Some(ctx) = self.tasks.repaint.as_ref() {
                             ctx.request_repaint();
@@ -2558,6 +2582,7 @@ impl LccApp {
                             command: "app.settings".into(),
                             params: serde_json::json!({"section": "semanticSearch"}),
                             until,
+                            users_go_back: false,
                         });
                         if let Some(ctx) = self.tasks.repaint.as_ref() {
                             ctx.request_repaint();
@@ -2580,6 +2605,7 @@ impl LccApp {
                                 command: "app.settings".into(),
                                 params: serde_json::json!({"section": "autoOrient"}),
                                 until,
+                                users_go_back: false,
                             });
                             if let Some(ctx) = self.tasks.repaint.as_ref() {
                                 ctx.request_repaint();
@@ -2594,6 +2620,7 @@ impl LccApp {
                                 command: "app.settings".into(),
                                 params: serde_json::json!({"section": "semanticSearch"}),
                                 until,
+                                users_go_back: false,
                             });
                             if let Some(ctx) = self.tasks.repaint.as_ref() {
                                 ctx.request_repaint();
@@ -2814,7 +2841,8 @@ impl LccApp {
     pub fn toast_with_action(&mut self, ctx: &egui::Context, text: impl Into<String>, button: impl Into<String>, command: &str, params: Value) {
         let text = text.into();
         let until = ctx.input(|i| i.time) + toast::stay_seconds(ToastKind::Action, &text, self.ui.settings.messages.info_seconds());
-        self.ui.toast_action = Some(state::ToastAction { text, button: button.into(), command: command.to_string(), params, until });
+        self.ui.toast_action =
+            Some(state::ToastAction { text, button: button.into(), command: command.to_string(), params, until, users_go_back: false });
         ctx.request_repaint();
     }
 
@@ -3505,6 +3533,7 @@ impl LccApp {
             }
             self.perf.was_busy = busy;
             self.last_time = now;
+            self.surface.clock(now);
             self.lap(&mut lap, "logic.frameClock");
             self.drain_control(ctx);
             self.lap(&mut lap, "logic.control");
@@ -4207,6 +4236,7 @@ impl LccApp {
 
     /// Frame timings once layout is done (`t0`: when layout started).
     fn end_frame(&mut self, ctx: &egui::Context, t0: f64) {
+        film_queue::settle(self, ctx);
         theme::set_ui_font_size(ctx, self.ui.settings.ui_font_size);
         theme::set_slider_layout(ctx, self.slider_layout());
         theme::set_compact(ctx, self.compact());
@@ -4460,21 +4490,12 @@ impl LccApp {
         // Order matters: earlier panels take the full edge (top bar spans the window; the tool strip,
         // right panels and left panel run to the bottom; the bottom bar sits between them).
         let touch = modern::on(self);
+        module::follow_undo(self);
         // the Import tab (Settings ▸ Import ▸ Cull before import) takes the window under the top bar
         import_tab::keep_in_step(self);
         let importing = import_tab::showing(self);
         let mut lap = now_ms();
-        let m = if importing && !touch {
-            panels::topbar::show(self, ui);
-            if module::edge_visible(self, module::Edge::Top) {
-                module::module_bar(self, ui);
-            }
-            module::get(self.ui.module)
-        } else if touch {
-            modern::edges(self, ui, &ctx)
-        } else {
-            shell::edges(self, ui, &ctx)
-        };
+        let m = if touch { modern::edges(self, ui, &ctx) } else { shell::edges(self, ui, &ctx) };
         let t = theme::Tokens::get(&ctx);
         let bg = if matches!(self.ui.view, state::ViewMode::Detail | state::ViewMode::Compare | state::ViewMode::Survey | state::ViewMode::Reference)
         {

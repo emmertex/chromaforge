@@ -127,7 +127,8 @@ fn restore_takes_back_a_declared_key_another_command_holds() {
 fn record(h: &mut Headless, search: &str, id: &str) {
     if h.app.ui.dialog.is_none() {
         h.app.run("app.shortcuts", json!({})).unwrap();
-        h.step();
+        // (the dialog re-centres once it knows its width: a click before then lands beside its mark)
+        h.settle(SETTLE);
         h.step();
         click(h, "field:shortcutsSearch");
         assert_eq!(h.request("ui.text", json!({"text": search}), T)["ok"], true);

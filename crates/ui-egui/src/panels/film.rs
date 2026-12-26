@@ -138,7 +138,11 @@ pub(crate) fn strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
             app.film_scroll = Some(vp.left());
             let painter = ui.painter().clone();
             let d = Draw::new(&painter, s);
+            app.film_queue.strip(app.renderer.frame());
             for (i, id) in ids.iter().enumerate() {
+                if Some(*id) == active {
+                    app.film_queue.active(i);
+                }
                 let cr = Rect::from_min_size(pos2(area.left() + i as f32 * pitch, area.top()), size.cell);
                 let local = Rect::from_min_size(pos2(i as f32 * pitch, 0.0), cr.size());
                 // centred when it is (partly) off screen; a click on a visible thumbnail leaves the strip alone
@@ -148,6 +152,7 @@ pub(crate) fn strip(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                 if !local.intersects(vp.expand2(vec2(pitch * 4.0, 0.0))) {
                     continue;
                 }
+                app.film_queue.cell(i, *id, local.intersects(vp));
                 one(app, ui, &d, *id, cr, local.intersects(vp), &size, thumb_px);
             }
             // the empty space after the last photo clears the selection and the active photo; the gaps between the cells, above

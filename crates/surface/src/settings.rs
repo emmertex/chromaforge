@@ -301,6 +301,70 @@ impl Default for SurfaceSettings {
     }
 }
 
+/// Bring `profiles` written in format `from` up to [`FORMAT_VERSION`]; the mask pages that were merged.
+fn migrate(profiles: &mut [Profile], from: u32) -> Vec<crate::defaults::MaskPagesMerged> {
+    if from < 2 {
+        for p in profiles.iter_mut() {
+            swap_encoders(&mut p.base);
+            for pg in &mut p.pages {
+                swap_encoders(&mut pg.bindings);
+            }
+        }
+    }
+    if from < 3 {
+        let erase = crate::binding::Binding::command_with("tool.brush", serde_json::json!({"op": "subtract"}));
+        for p in profiles.iter_mut() {
+            for b in p.base.values_mut().chain(p.pages.iter_mut().flat_map(|pg| pg.bindings.values_mut())) {
+                if *b == erase {
+                    *b = crate::binding::Binding::command("brush.erase");
+                }
+            }
+        }
+    }
+    if from < 4 { profiles.iter_mut().filter_map(crate::defaults::merge_mask_pages).collect() } else { Vec::new() }
+}
+
+/// Why a layout file (`.lcsurface`) can't be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LayoutError {
+    /// Not a layout: what is wrong with it.
+    NotALayout(String),
+    /// Written in a later format than this one reads.
+    Newer(u64),
+}
+
+#[derive(Serialize)]
+struct Layout<'a> {
+    version: u32,
+    #[serde(flatten)]
+    profile: &'a Profile,
+}
+
+/// One profile as a layout file, with the format it is written in.
+pub fn layout_to_json(profile: &Profile) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(&Layout { version: FORMAT_VERSION, profile })
+}
+
+/// The profile in a layout file, brought up to this format. A file that says no format (written before layout files
+/// did) is taken as it is.
+pub fn layout_from_json(text: &str) -> Result<Profile, LayoutError> {
+    let bad = |why: &str| LayoutError::NotALayout(why.to_string());
+    let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| bad(&e.to_string()))?;
+    if v.get("base").is_none() && v.get("pages").is_none() {
+        return Err(bad("no `base` or `pages`"));
+    }
+    let version = match v.get("version") {
+        None => u64::from(FORMAT_VERSION),
+        Some(n) => n.as_u64().ok_or_else(|| bad("`version` is not a number"))?,
+    };
+    if version > u64::from(FORMAT_VERSION) {
+        return Err(LayoutError::Newer(version));
+    }
+    let mut profile: Profile = serde_json::from_value(v).map_err(|e| bad(&e.to_string()))?;
+    migrate(std::slice::from_mut(&mut profile), u32::try_from(version).unwrap_or(FORMAT_VERSION));
+    Ok(profile)
+}
+
 pub fn hex_color(s: &str, fallback: &str) -> String {
     let t = s.trim().trim_start_matches('#');
     if t.len() == 6 && t.chars().all(|c| c.is_ascii_hexdigit()) { format!("#{}", t.to_ascii_uppercase()) } else { fallback.to_string() }
@@ -324,27 +388,7 @@ impl SurfaceSettings {
         if s.version > FORMAT_VERSION {
             return Err(format!("control-surfaces.json is from a newer version of the app (format {}, this one reads {FORMAT_VERSION})", s.version));
         }
-        if s.version < 2 {
-            for p in &mut s.profiles {
-                swap_encoders(&mut p.base);
-                for pg in &mut p.pages {
-                    swap_encoders(&mut pg.bindings);
-                }
-            }
-        }
-        if s.version < 3 {
-            let erase = crate::binding::Binding::command_with("tool.brush", serde_json::json!({"op": "subtract"}));
-            for p in &mut s.profiles {
-                for b in p.base.values_mut().chain(p.pages.iter_mut().flat_map(|pg| pg.bindings.values_mut())) {
-                    if *b == erase {
-                        *b = crate::binding::Binding::command("brush.erase");
-                    }
-                }
-            }
-        }
-        if s.version < 4 {
-            s.merged_mask_pages = s.profiles.iter_mut().filter_map(crate::defaults::merge_mask_pages).collect();
-        }
+        s.merged_mask_pages = migrate(&mut s.profiles, s.version);
         s.sanitize();
         Ok(s)
     }

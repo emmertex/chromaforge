@@ -46,7 +46,7 @@ fn headless(session: lcc_engine::Session) -> Headless {
     let mut h = Headless::new(app, [1400.0, 1400.0], 1.0);
     h.view.ctx.enable_accesskit();
     // (the Navigator closed, so the collections fit the column)
-    h.app.ui.toggle_sidebar_section("panel:navigator");
+    crate::panels::classic::toggle(&mut h.app, crate::module::PanelId::Navigator);
     let r = h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true, "moduleBar": false}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);

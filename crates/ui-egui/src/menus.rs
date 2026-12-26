@@ -17,9 +17,13 @@ pub type UiCommand = (&'static str, &'static str, Option<&'static str>, &'static
 mod fork;
 pub(crate) use fork::updates_disabled_by_env;
 
+/// Edit → Language → System default: follow the system's language rather than a chosen one.
+pub const SYSTEM_LANGUAGE_COMMAND: &str = "app.language.system";
+
 /// The "Edit → Language" entries, one per language in [`crate::i18n::Locale::ALL`], so a language
 /// has a matching menu command (also listed through the control channel). Tests check coverage.
 pub const LANGUAGE_COMMANDS: &[UiCommand] = &[
+    ("app.language.system", "System default", None, "Edit>Language"),
     ("app.language.english", crate::i18n::Locale::En.name(), None, "Edit>Language"),
     // The picker order (`Locale::for_picker`): alphabetical by the language's own name after
     // English; Cyrillic, Georgian, then CJK names follow the Latin ones. A test keeps them equal.
@@ -175,7 +179,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     // a shortcut, the control channel and MCP all reach them by id.
     ("view.histogram.mode", "Histogram Mode", None, "Window>Panels"),
     ("view.histogram.scale", "Histogram Scale", None, "Window>Panels"),
-    // {mode?}: Window ▸ Second Histogram lists the modes (`menu_choices`)
+    // {mode?}: Window ▸ Histogram lists the modes (`menu_choices`)
     ("view.histogram.second", "Second Histogram", None, "Window>Second Histogram"),
     // {on?}: the histogram in a window of its own over the photo (issue #2097)
     ("view.histogram.float", "Float Histogram", None, "Window>Panels"),
@@ -259,7 +263,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("panel.collapseRight", "Show/Hide Right Panel", None, "Window>Panels"),
     // {solo?}: true opens just that section (⌥-click on its header); otherwise opens or closes it
     // The Edit sections by name (more in `menus_fork`; Color, split into several, stays for older scripts). They have no
-    // key of their own: ⌘1–⌘9 go by position (`view.section1`…). Window ▸ Edit Panels lists them in Develop, in the
+    // key of their own: ⌘1–⌘9 go by position (`view.section1`…). Window ▸ Right Panels lists them in Develop, in the
     // panels' order (`menubar::expanded`)
     ("section.light", "Basic", None, ""),
     ("section.color", "Color", None, ""),
@@ -1096,9 +1100,10 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
     if id == "notifications.testFire" {
         return Some(crate::notifications::test_fire(app, p));
     }
-    if let Some(language) = language_from_command(id) {
+    let chosen = language_from_command(id);
+    if chosen.is_some() || id == SYSTEM_LANGUAGE_COMMAND {
         // a language this build left out is English, as `set_language` shows it
-        app.ui.language = language.or_english();
+        app.ui.choose_language(chosen);
         // Immediately, not on the next frame: the reply and anything else run this frame
         // (menus rebuilt from it, toasts) are already in the new language.
         crate::i18n::set_language(app.ui.language);
@@ -1741,7 +1746,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(json!({"show": app.ui.frame_rate}))
         }
         "view.leftPanel" => {
-            app.ui.left_panel = !app.ui.left_panel;
+            crate::module::toggle_left(app);
             Ok(Value::Null)
         }
         "view.rightPanel" => {
@@ -1758,13 +1763,16 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 }
             } else {
                 crate::module::toggle_right(app);
-                if app.ui.right_collapsed && app.ui.right.is_edit_tool() && !matches!(app.ui.tool.as_str(), "wbPicker" | "fringe") {
+                if !crate::module::edge_shown(app, crate::module::Edge::Right)
+                    && app.ui.right.is_edit_tool()
+                    && !matches!(app.ui.tool.as_str(), "wbPicker" | "fringe")
+                {
                     // hiding a tool ends it, as closing its panel does
                     app.ui.tool.clear();
                     let _ = app.session.end_interaction();
                 }
             }
-            Ok(json!({"open": !app.ui.right_collapsed}))
+            Ok(json!({"open": crate::module::edge_shown(app, crate::module::Edge::Right)}))
         }
         "view.beforeAfter" => {
             app.ui.before_after = if app.ui.before_after == BeforeAfter::SideBySide { BeforeAfter::Off } else { BeforeAfter::SideBySide };
@@ -2047,7 +2055,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             if crate::modern::on(app) {
                 crate::modern::toggle_histogram(app);
             } else {
-                app.ui.histogram = !app.ui.histogram;
+                app.ui.set_histogram_open(app.ui.module, !app.ui.histogram);
             }
             Ok(Value::Null)
         }
@@ -2067,7 +2075,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 None => cur.next(),
             };
             app.ui.histogram_mode = next.name().into();
-            app.ui.histogram = true;
+            app.ui.set_histogram_open(app.ui.module, true);
             Ok(json!({"mode": next.name()}))
         }
         "view.histogram.second" => {
@@ -2088,7 +2096,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             };
             app.ui.histogram_second = next.map(|m| m.name().to_string()).unwrap_or_default();
             if next.is_some() {
-                app.ui.histogram = true;
+                app.ui.set_histogram_open(app.ui.module, true);
             }
             Ok(json!({"mode": next.map(|m| m.name())}))
         }
@@ -2101,6 +2109,11 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             };
             app.ui.histogram_floating = on;
             if on {
+                // (one window for every module: it stays when the module changes)
+                for module in [crate::module::ModuleId::Library, crate::module::ModuleId::Develop] {
+                    app.ui.set_histogram_open(module, true);
+                }
+                // (in Map or Print, the state they carry too)
                 app.ui.histogram = true;
             }
             Ok(json!({"on": on}))
@@ -2120,7 +2133,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 None => cur.next(),
             };
             app.ui.histogram_scale = next.name().into();
-            app.ui.histogram = true;
+            app.ui.set_histogram_open(app.ui.module, true);
             Ok(json!({"scale": next.name()}))
         }
         "view.maskOverlay" => {
@@ -2385,8 +2398,9 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Some(other) => Err(format!("mask.solo: unknown section {other} (one of {})", crate::state::MASK_SECTIONS.join(", "))),
         },
         "view.soloSections" => bool_param(id, p, "on").map(|on| {
-            app.ui.set_single_panel(on.unwrap_or(!app.ui.single_panel));
-            json!({"soloSections": app.ui.single_panel})
+            let column = crate::module::DEVELOP_RIGHT_COLUMN;
+            app.ui.set_solo(column, on.unwrap_or(!app.ui.solo(column)));
+            json!({"soloSections": app.ui.solo(column)})
         }),
         "view.filterBar" => {
             // Develop's loupe has its own bar above the photo (#1317): the photo stays

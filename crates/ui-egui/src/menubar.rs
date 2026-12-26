@@ -90,7 +90,7 @@ pub fn native_item_presentation<'a>(
     let label = display_item_label(id, params, label);
     // a Window row also shows the key of its section's position (`section_key_of`): that key runs `view.section<n>`,
     // never the row's own click, so the menu must not take it
-    let hinted = matches!(id, "view.photoGrid" | "view.squareGrid" | "panel.show") || id.starts_with("section.");
+    let hinted = matches!(id, "view.photoGrid" | "view.squareGrid" | "panel.show");
     let borrowed = hinted && shortcut != crate::shortcuts::shortcut_of(keymap, id);
     // a tool's row, clicked, shows its panel (`run_item`) and its key does not, so AppKit must not take the key
     let borrowed = borrowed || is_tool_command(id);
@@ -289,24 +289,6 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
             "view.thumbSmaller",
         ],
     ),
-    ("Window", "Edit Panels", &["panel.edit", "panel.profiles", "panel.crop", "panel.remove", "panel.masking", "panel.redeye"]),
-    (
-        "Window",
-        "Panels",
-        &[
-            "view.leftPanel",
-            "view.photoCounts",
-            "panel.bottom",
-            "panel.toolbar",
-            "view.navigator",
-            "view.histogram",
-            "view.histogram.mode",
-            "view.histogram.scale",
-            "view.histogram.float",
-            "---",
-        ],
-    ),
-    ("Window", "Screen Mode", &["view.fullScreenPreview", "view.enterFullScreen", "---"]),
 ];
 
 /// Items that always end their menu in their own separator group, after the entries appended
@@ -409,7 +391,10 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
     let panel = |p: RightPanel| Some(u.right == p);
     match id {
         // Every language's command is checked when it is the active one.
-        _ if crate::menus::language_from_command(id).is_some() => Some(crate::menus::language_from_command(id) == Some(u.language)),
+        crate::menus::SYSTEM_LANGUAGE_COMMAND => Some(u.language_system),
+        _ if crate::menus::language_from_command(id).is_some() => {
+            Some(!u.language_system && crate::menus::language_from_command(id) == Some(u.language))
+        }
         "develop.autoSync" => Some(app.session.auto_sync),
         "webui.guides" => Some(u.web.show_guides),
         "view.photoCounts" => Some(u.show_counts),
@@ -425,7 +410,7 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.survey" => Some(u.view == ViewMode::Survey),
         "view.people" => Some(u.view == ViewMode::People),
         "view.reference" => Some(u.view == ViewMode::Reference),
-        "view.leftPanel" => Some(u.left_panel),
+        "view.leftPanel" => Some(crate::module::edge_shown(app, crate::module::Edge::Left)),
         "view.faceBoxes" => Some(u.face_boxes),
         crate::face_menu::DRAW_REGIONS => Some(u.draw_faces),
         "view.hdrPreview" => Some(u.hdr_preview),
@@ -433,6 +418,11 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "metadata.targetOnly" => Some(u.settings.metadata_target_only),
         "view.zoomToFocus" => Some(u.settings.zoom_to_focus),
         "view.filmstrip" | "panel.bottom" => Some(u.filmstrip),
+        "panel.top" => Some(crate::module::edge_shown(app, crate::module::Edge::Top)),
+        // a module with one panel has it on the right, and the left item acts on it
+        "panel.left" if crate::module::get(u.module).single_panel() => Some(crate::module::edge_shown(app, crate::module::Edge::Right)),
+        "panel.left" => Some(crate::module::edge_shown(app, crate::module::Edge::Left)),
+        "panel.right" => Some(crate::module::edge_shown(app, crate::module::Edge::Right)),
         "view.shotInfo" => Some(u.shot_info),
         "view.lockZoomPosition" => Some(u.settings.lock_zoom),
         "view.scrollByRow" => Some(u.settings.scroll_by_row),
@@ -460,7 +450,8 @@ pub fn checked(app: &LccApp, id: &str) -> Option<bool> {
         "view.autoAdvance" => Some(u.auto_advance),
         "view.filterBar" => Some(u.filter_bar_shown()),
         "library.toggleFilters" => Some(!app.session.filters_off()),
-        "view.soloSections" => Some(u.single_panel),
+        "view.soloSections" => Some(u.solo(crate::module::DEVELOP_RIGHT_COLUMN)),
+        "panel.solo" => Some(crate::module::solo_here(app)),
         "mask.solo" => Some(u.mask_solo),
         "view.navigator" => Some(u.navigator),
         "view.layoutImage" => Some(u.layout_image.show && !u.layout_image.path.trim().is_empty()),
@@ -526,6 +517,88 @@ fn live_label(app: &LccApp, id: &str, label: &str) -> String {
 fn section_key_of(app: &LccApp, p: crate::module::PanelId) -> Option<&str> {
     let n = crate::module::numbered_sections(app).iter().position(|q| *q == p)?.checked_add(1)?;
     crate::shortcuts::shortcut_of(&app.ui.settings.keymap, &format!("view.section{n}"))
+}
+
+/// One row per panel that has something to show now, in the user's order, ticked while shown. It is the same
+/// `panel.show` the panels' header menu runs, so the two agree.
+fn panel_rows(app: &LccApp, panels: &'static [crate::module::PanelId]) -> Vec<MenuNode> {
+    crate::panels::classic::ordered_all(app, panels)
+        .into_iter()
+        .filter(|p| crate::module::panel_applies(app, *p) && (!p.is_edit_section() || crate::panels::edit::section_applies(app, *p)))
+        .map(|p| {
+            // a key the user gave the section itself, else the one of its position: it folds the panel, the click
+            // shows or hides it
+            let own = format!("section.{}", p.key());
+            let key = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, &own).or_else(|| section_key_of(app, p));
+            let label = if p.is_edit_section() { crate::panels::edit::section_title(p) } else { crate::panels::classic::title(p) };
+            item("panel.show", json!({"panel": p.key()}), label, key, true, Some(!app.ui.hidden_panels.contains(&p)))
+        })
+        .collect()
+}
+
+/// A command's row outside the registry pass: its id, the name the menu gives it, its key and state.
+fn command_row(app: &LccApp, id: &str, label: &str) -> MenuNode {
+    let key = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, id);
+    item(id, Value::Null, label, key, crate::menus::ui_enabled(app, id), checked(app, id))
+}
+
+/// Window ▸ Left Panels: the left column of the module on screen (none while the Import tab covers it).
+fn left_panel_rows(app: &LccApp) -> Vec<MenuNode> {
+    use crate::module::PanelId;
+    if crate::import_tab::showing(app) {
+        return Vec::new();
+    }
+    let left = crate::module::get(app.ui.module).left_panels();
+    let mut v = panel_rows(app, left);
+    // the counts are the ones beside the catalog's sources
+    if left.contains(&PanelId::Catalog) {
+        v.push(MenuNode::Separator);
+        v.push(command_row(app, "view.photoCounts", "Show Photo Counts"));
+    }
+    // the older layout is read only by My Photos' column: its reset is offered where that is drawn
+    if left.contains(&PanelId::Sources) && !app.ui.hidden_panels.contains(&PanelId::Sources) {
+        v.push(MenuNode::Separator);
+        v.push(item("view.sidebarReset", Value::Null, "Reset Sidebar Sections", None, !app.ui.sidebar.is_default(), None));
+    }
+    v
+}
+
+/// Window ▸ Right Panels: the right column of the module on screen. Develop's is the Edit panel and the Profile
+/// Browser, then a row per Edit section.
+fn right_panel_rows(app: &LccApp) -> Vec<MenuNode> {
+    if crate::import_tab::showing(app) {
+        return Vec::new();
+    }
+    if app.ui.module != crate::module::ModuleId::Develop {
+        return panel_rows(app, crate::module::get(app.ui.module).right_panels());
+    }
+    let mut v = vec![
+        command_row(app, "panel.edit", "Edit"),
+        command_row(app, "panel.profiles", "Profile Browser"),
+        command_row(app, "mask.solo", "Solo Mode in Masks"),
+        MenuNode::Separator,
+    ];
+    v.extend(panel_rows(app, crate::module::DEVELOP_EDIT));
+    v
+}
+
+/// Window ▸ Histogram, in the modules that draw one: its switches, then the second histogram's modes under
+/// their own title (menus stay two levels deep).
+fn histogram_rows(app: &LccApp) -> Vec<MenuNode> {
+    use crate::module::ModuleId;
+    if !matches!(app.ui.module, ModuleId::Library | ModuleId::Develop) || crate::import_tab::showing(app) {
+        return Vec::new();
+    }
+    let mut v = vec![
+        command_row(app, "view.histogram", "Histogram"),
+        command_row(app, "view.histogram.mode", "Histogram Mode"),
+        command_row(app, "view.histogram.scale", "Histogram Scale"),
+        command_row(app, "view.histogram.float", "Float Histogram"),
+        MenuNode::Separator,
+        item("view.histogram.second", Value::Null, "Second Histogram", None, false, None),
+    ];
+    v.extend(crate::menu_choices::expanded(app, "Second Histogram").unwrap_or_default());
+    v
 }
 
 /// The parameterized submenus.
@@ -686,62 +759,9 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
             v.push(item("dialog.labelNames", Value::Null, "Edit Label Names…", None, true, None));
             v
         }
-        // Develop's Edit section panels, in their order: each folds or unfolds its section (checked while open) and
-        // shows a hidden one again; no other module has them
-        "Edit Panels" if app.ui.module != crate::module::ModuleId::Develop => Vec::new(),
-        "Edit Panels" => crate::panels::classic::ordered_all(app, crate::module::DEVELOP_EDIT)
-            .into_iter()
-            .filter(|p| crate::panels::edit::section_applies(app, *p))
-            .map(|p| {
-                let id = format!("section.{}", p.key());
-                let open = app.ui.section_open(&p.key()) && !app.ui.hidden_panels.contains(&p);
-                // a key the user gave the section itself, else the one of its position
-                let key = crate::shortcuts::shortcut_of(&app.ui.settings.keymap, &id).or_else(|| section_key_of(app, p));
-                item(&id, Value::Null, crate::panels::edit::section_title(p), key, has, Some(open))
-            })
-            .collect(),
-        "Sidebar Sections" => {
-            // the left panels of the module on screen, in the user's order, each checked while shown: the same
-            // `panel.show` the panels' header menu runs, so the two agree
-            let left = crate::module::get(app.ui.module).left_panels();
-            let mut v: Vec<MenuNode> = crate::panels::classic::ordered_all(app, left)
-                .into_iter()
-                .filter(|p| crate::module::panel_applies(app, *p))
-                .map(|p| {
-                    item(
-                        "panel.show",
-                        json!({"panel": p.key()}),
-                        crate::panels::classic::title(p),
-                        None,
-                        true,
-                        Some(!app.ui.hidden_panels.contains(&p)),
-                    )
-                })
-                .collect();
-            // Book, Print, Slideshow, Web and Map have right columns of panels too: their entries follow the left ones
-            if !matches!(app.ui.module, crate::module::ModuleId::Library | crate::module::ModuleId::Develop) {
-                let right = crate::module::get(app.ui.module).right_panels();
-                if !left.is_empty() && !right.is_empty() {
-                    v.push(MenuNode::Separator);
-                }
-                v.extend(crate::panels::classic::ordered_all(app, right).into_iter().filter(|p| crate::module::panel_applies(app, *p)).map(|p| {
-                    item(
-                        "panel.show",
-                        json!({"panel": p.key()}),
-                        crate::panels::classic::title(p),
-                        section_key_of(app, p),
-                        true,
-                        Some(!app.ui.hidden_panels.contains(&p)),
-                    )
-                }));
-            }
-            // the older layout is read only by My Photos' column: its reset is offered where that is drawn
-            if left.contains(&crate::module::PanelId::Sources) && !app.ui.hidden_panels.contains(&crate::module::PanelId::Sources) {
-                v.push(MenuNode::Separator);
-                v.push(item("view.sidebarReset", Value::Null, "Reset Sidebar Sections", None, !app.ui.sidebar.is_default(), None));
-            }
-            v
-        }
+        "Left Panels" => left_panel_rows(app),
+        "Right Panels" => right_panel_rows(app),
+        "Histogram" => histogram_rows(app),
         "Appearance" => {
             use crate::state::AppearanceMode;
             use crate::theme::ThemeKind;
@@ -1230,9 +1250,8 @@ impl Build<'_> {
 
     /// The items of a submenu shown as `label` in menu `title`, gathering path `menu>path`.
     fn submenu(&mut self, title: &str, label: &str, menu: &str, path: &str) -> Vec<MenuNode> {
-        // Zoom's generated choices (Space Zooms To), the saved Edit In presets and Develop's Edit section panels
-        // follow their submenu's commands
-        let after = matches!(path, "Zoom" | "Edit In" | "Edit Panels");
+        // Zoom's generated choices (Space Zooms To) and the saved Edit In presets follow their submenu's commands
+        let after = matches!(path, "Zoom" | "Edit In");
         let generated = expanded(self.app, path).unwrap_or_default();
         let mut children = if after { Vec::new() } else { generated.clone() };
         children.push(MenuNode::Separator);
@@ -1265,7 +1284,9 @@ impl Build<'_> {
             }
         }
         let mut dialogs = Vec::new();
-        for (l, used) in self.listed.iter().zip(self.used.iter_mut()) {
+        // Window's submenus hold what their layout names, the same in every module: nothing from the registry
+        let rest = if title == "Window" { 0 } else { self.listed.len() };
+        for (l, used) in self.listed.iter().zip(self.used.iter_mut()).take(rest) {
             let Some(e) = self.all.get(*l) else { continue };
             if !*used && here(e) {
                 *used = true;
@@ -1319,6 +1340,11 @@ pub fn menu_bar(app: &LccApp) -> Vec<(String, Vec<MenuNode>)> {
             match crate::lrc_menus::parse(slot) {
                 crate::lrc_menus::Slot::Separator => items.push(MenuNode::Separator),
                 crate::lrc_menus::Slot::Submenu(label, menu, path) => {
+                    // Develop alone picks a grading mode here
+                    if label == "Grading Mode" && module != crate::module::ModuleId::Develop {
+                        continue;
+                    }
+                    // (`tidy` leaves out a submenu with nothing for the module)
                     let children = b.submenu(title, label, menu.unwrap_or(title), path);
                     items.push(MenuNode::Submenu { label: label.to_string(), children });
                 }
@@ -1443,6 +1469,15 @@ pub fn run_item(app: &mut LccApp, id: &str, params: Value) -> Result<Value, Stri
     {
         return Ok(Value::Null);
     }
+    // the Right Panels item does what its key (F8) does: in Library and Develop, `view.rightPanel`
+    let id = if id == "panel.right"
+        && params.get("show").is_none()
+        && matches!(app.ui.module, crate::module::ModuleId::Library | crate::module::ModuleId::Develop)
+    {
+        "view.rightPanel"
+    } else {
+        id
+    };
     let was = app.session.active();
     let r = app.run(id, params);
     if culling_cmd && r.is_ok() && app.auto_advance_on() {

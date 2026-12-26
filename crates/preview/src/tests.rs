@@ -1321,3 +1321,46 @@ fn truncated_cache_files_are_misses_that_go() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Jobs given a rank go first among jobs of their priority and pass no other; without one the order is what it always
+/// was: highest priority, newest first, also beside ranked jobs and after priorities change.
+#[test]
+fn a_rank_orders_only_the_jobs_of_one_priority_that_have_one() {
+    let jobs: [(u8, u32); 9] = [(1, 98), (2, 8), (3, 98), (4, 99), (5, 98), (6, 111), (7, 98), (8, 8), (9, 97)];
+    let run = |change: &dyn Fn(&JobPool<u8, u8>)| {
+        let mut p: JobPool<u8, u8> = JobPool::new(0);
+        for (slot, priority) in jobs {
+            p.submit(slot, 0, priority, Box::new(move || slot));
+        }
+        change(&p);
+        p.run_inline(100);
+        std::iter::from_fn(|| p.try_recv().map(|d| d.slot)).collect::<Vec<u8>>()
+    };
+    let untouched = [6, 4, 7, 5, 3, 1, 9, 8, 2];
+    assert_eq!(run(&|_| ()), untouched);
+    // looked at and left alone, both ways
+    assert_eq!(run(&|p| drop(p.reprioritize(|_, pr| Some(pr)))), untouched);
+    assert_eq!(run(&|p| drop(p.reorder(|_, pr, rank| Some((pr, rank))))), untouched);
+    // 1 and 3 get a rank: first among the 98s, in rank order; every other job where it was
+    let ranked = |p: &JobPool<u8, u8>| {
+        drop(p.reorder(|s, pr, rank| {
+            Some((
+                pr,
+                match s {
+                    1 => 2,
+                    3 => 1,
+                    _ => rank,
+                },
+            ))
+        }))
+    };
+    assert_eq!(run(&ranked), [6, 4, 1, 3, 7, 5, 9, 8, 2]);
+    // a job moved to another priority leaves its rank behind; one that stays keeps it
+    let moved = |p: &JobPool<u8, u8>| {
+        ranked(p);
+        p.reprioritize(|s, pr| Some(if *s == 1 { 8 } else { pr }));
+    };
+    assert_eq!(run(&moved), [6, 4, 3, 7, 5, 9, 8, 2, 1]);
+    // dropped jobs don't run
+    assert_eq!(run(&|p| assert_eq!(p.reorder(|s, pr, rank| (*s != 5).then_some((pr, rank))), [5])), [6, 4, 7, 3, 1, 9, 8, 2]);
+}

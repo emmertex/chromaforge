@@ -2216,3 +2216,17 @@ fn hdr_panorama_orders_its_photos_and_explains_an_unknown_bracket() {
     assert!(e.contains(crate::merge::BRACKET_NOT_DETECTED), "{e}");
     assert!(e.contains("Photos per bracket"), "{e}");
 }
+
+/// A focus stack reads its small versions [`lcc_merge::focus::PARALLEL_LOADS`] at a time, each perhaps a whole
+/// decode: the memory estimate holds that many decoders, for a full-size merge and a preview.
+#[test]
+fn the_focus_stack_estimate_holds_its_parallel_decodes() {
+    use crate::merge::{DECODE_WORKING_BYTES_PER_PIXEL, MergeKind, PREVIEW_EDGE, estimate_merge_working_bytes};
+    let kind = MergeKind::FocusStack { focus: lcc_merge::FocusOptions::default() };
+    let photo = (6000u32, 4000u32);
+    let decodes = lcc_merge::focus::PARALLEL_LOADS * DECODE_WORKING_BYTES_PER_PIXEL * (6000 * 4000);
+    assert!(estimate_merge_working_bytes(&kind, &[photo; 12], None).unwrap() >= decodes);
+    let threads = lcc_merge::focus::PARALLEL_LOADS.min(rayon::current_num_threads());
+    let decodes = threads * DECODE_WORKING_BYTES_PER_PIXEL * (6000 * 4000);
+    assert!(estimate_merge_working_bytes(&kind, &[photo; 12], Some(PREVIEW_EDGE)).unwrap() >= decodes);
+}

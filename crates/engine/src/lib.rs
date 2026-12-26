@@ -396,6 +396,9 @@ impl FolderMove {
 /// An in-progress slider drag / brush stroke: one undo step when it ends.
 #[derive(Clone, Debug)]
 pub struct Interaction {
+    /// Which interaction this is: each one begun gets its own number, so whoever began it can tell it from another
+    /// of the same name on the same photo.
+    pub serial: u64,
     pub label: String,
     pub photo: PhotoId,
     pub original: Arc<DevelopSettings>,
@@ -451,6 +454,7 @@ fn albums_depend_on_clock(catalog: &Catalog, albums: Vec<lcc_catalog::AlbumId>) 
 
 /// Source of [`Session::visible_shared`] generations (process-wide, so two sessions never share one).
 static VISIBLE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static INTERACTION_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static LIBRARY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 pub struct Session {
@@ -2605,6 +2609,13 @@ impl Session {
         ))
     }
 
+    /// The adjustments of the selected mask on the active photo. None with no mask selected, or a selection that names no
+    /// mask any more (after an undo): the masking sliders and `mask.adjust` then mean [`mask_next`](Self::mask_next).
+    pub fn selected_mask_adjust(&self) -> Option<lcc_develop::LocalAdjustments> {
+        let mask = self.active_mask?;
+        self.develop_of(self.active()?)?.masks.iter().find(|m| m.id == mask).map(|m| m.adjust)
+    }
+
     pub fn begin_interaction(&mut self, label: &str) -> Result<()> {
         self.begin_interaction_with(label, &[])
     }
@@ -2635,7 +2646,8 @@ impl Session {
         } else {
             Vec::new()
         };
-        self.interaction = Some(Interaction { label: label.into(), photo: id, original, crop_edited: false, others, along });
+        let serial = INTERACTION_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.interaction = Some(Interaction { serial, label: label.into(), photo: id, original, crop_edited: false, others, along });
         Ok(())
     }
 
@@ -3668,6 +3680,8 @@ mod tests_export_new_files;
 #[cfg(test)]
 mod tests_export_privacy;
 #[cfg(test)]
+mod tests_export_small_source;
+#[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_export_video;
 #[cfg(test)]
@@ -3795,6 +3809,8 @@ mod tests_move_to_share;
 mod tests_naming;
 #[cfg(test)]
 mod tests_organize;
+#[cfg(test)]
+mod tests_parity_ids;
 #[cfg(test)]
 #[cfg(feature = "sam")]
 mod tests_people_corpus;
@@ -3952,6 +3968,8 @@ pub(crate) fn orientation_change(from: lcc_geom::Orientation, to: lcc_geom::Orie
     })
 }
 
+#[cfg(test)]
+mod tests_read_originals_sidecars;
 #[cfg(test)]
 mod tests_view_filter;
 #[cfg(test)]

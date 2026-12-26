@@ -806,6 +806,18 @@ const GOLDEN: &[(&str, [u128; 7])] = &[
         ],
     ),
     (
+        "profile_tone",
+        [
+            0x7ada_67a6_0ca1_105b,
+            0x07e1_ab67_fb8c_b4c2_1bd0_2bb7_abeb_1868,
+            0x4677_0fab_7fc0_69f6_2079_296a_f67d_7dae,
+            0x33a6_95e6_1777_5b4d_532d_19cf_187c_2fe7,
+            0x0508_1800_e38c_e875_493b_b84a_28dd_ca58,
+            0xfc8c_d272_d824_8f32_b9a0_0644_fe9d_d22d,
+            0x8f84_3704_26bc_f60a_0f19_e17f_783e_4f5f,
+        ],
+    ),
+    (
         "none",
         [
             0x0000_0000_0000_0000,
@@ -830,7 +842,7 @@ const GOLDEN: &[(&str, [u128; 7])] = &[
         ],
     ),
     (
-        "all",
+        "all but profile_tone",
         [
             0x4688_044a_1cb2_b827,
             0x9a6b_380f_c15b_3e0e_b9ba_8aad_c1fc_40f4,
@@ -839,6 +851,18 @@ const GOLDEN: &[(&str, [u128; 7])] = &[
             0x3181_9a81_d118_5b77_fbb4_053f_369c_1b05,
             0x28ec_49ed_8437_e6b8_d050_2dad_4641_0fa2,
             0x2902_9643_ee59_273b_647b_add7_f9bc_02b2,
+        ],
+    ),
+    (
+        "all",
+        [
+            0x4be7_af5e_12b6_beb3,
+            0xe59e_591a_50a6_3d40_276a_ded5_df7a_4437,
+            0x5edd_7cc8_25cc_036c_6932_a929_6d7f_0f5c,
+            0x804e_0b73_c924_108e_f36a_bbd2_9f59_addb,
+            0x9093_e0a4_57ec_ea42_386c_6e0e_9989_5f1a,
+            0x68fc_13ff_982f_a679_e7fb_9f98_56b4_3c53,
+            0x4bc9_5422_790e_1c00_617d_5ffa_3123_f918,
         ],
     ),
 ];
@@ -851,13 +875,16 @@ fn the_kept_keys_layout_is_pinned_by_golden_keys_of_the_renderer_version() {
         "RENDER_CACHE_VERSION moved: regenerate GOLDEN at the new version (and set GOLDEN_VERSION) from golden_of"
     );
     let golden = |name: &str| GOLDEN.iter().find(|(n, _)| *n == name).map(|(_, keys)| *keys);
-    let (mut all, mut all_but_stand_in) = (KeyTerms::default(), KeyTerms::default());
+    let (mut all, mut all_but_stand_in, mut all_but_profile_tone) = (KeyTerms::default(), KeyTerms::default(), KeyTerms::default());
     for (name, set) in stable() {
         let alone = with(set, GOLDEN_VALUE);
         assert_eq!(Some(golden_of(alone)), golden(name), "{name} alone: the layout of a kept key changed without a version bump");
         set(&mut all, GOLDEN_VALUE);
-        if name != "stand_in" && name != "stand_in_file" {
-            set(&mut all_but_stand_in, GOLDEN_VALUE);
+        if name != "profile_tone" {
+            set(&mut all_but_profile_tone, GOLDEN_VALUE);
+            if name != "stand_in" && name != "stand_in_file" {
+                set(&mut all_but_stand_in, GOLDEN_VALUE);
+            }
         }
     }
     assert_eq!(Some(golden_of(KeyTerms::default())), golden("none"), "no term");
@@ -866,13 +893,20 @@ fn the_kept_keys_layout_is_pinned_by_golden_keys_of_the_renderer_version() {
     // photo's own file), so the keys of a photo whose original is there are those of the layout before the term existed.
     // These literals were taken before it was added and have moved only with the renderer version since.
     assert_eq!(Some(golden_of(all_but_stand_in)), golden("all but stand_in"), "the terms there were before the stand-in's");
-    assert_eq!(golden_of(KeyTerms { stand_in: 0, stand_in_file: 0, ..all }), golden_of(all_but_stand_in), "a stand-in of 0 is no term");
+    assert_eq!(
+        golden_of(KeyTerms { stand_in: 0, stand_in_file: 0, ..all_but_profile_tone }),
+        golden_of(all_but_stand_in),
+        "a stand-in of 0 is no term"
+    );
+    // (the same for the profile's tone: these are the numbers "all" had before that term existed)
+    assert_eq!(Some(golden_of(all_but_profile_tone)), golden("all but profile_tone"), "the terms there were before the profile's tone");
+    assert_eq!(golden_of(KeyTerms { profile_tone: 0, ..all }), golden_of(all_but_profile_tone), "a profile tone of 0 is no term");
     // (a thumbnail from the thumbnail-level source never has it: grid thumbnails are what they were)
     for name in ["stand_in", "stand_in_file"] {
         assert_eq!(golden(name).map(|k| k[4]), golden("none").map(|k| k[4]), "a grid thumbnail from the thumbnail level has no {name}");
     }
     // (a row for each term and no other: a term is added with its golden keys)
-    assert_eq!(GOLDEN.len(), stable().len() + 3, "a row for every stable term, none, all, and all but the stand-in's");
+    assert_eq!(GOLDEN.len(), stable().len() + 4, "a row for every stable term, none, all, all but the stand-in's and all but the profile tone's");
     // (a counter is no part of a kept key)
     let counted = KeyTerms { model_generation: 9, arrival: 4, ..all };
     assert_eq!(golden_of(counted), golden_of(all), "a per-process counter reached a kept key");

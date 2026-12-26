@@ -1,7 +1,7 @@
 //! `cargo xtask parity [--write]`: check `docs/parity-checklist.md` (`cmd:`/`ctl:`/paths) and `docs/gaps.md` uniqueness.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const DOC: &str = "docs/parity-checklist.md";
 pub const GAPS: &str = "docs/gaps.md";
@@ -304,6 +304,80 @@ pub fn check_gaps(md: &str) -> Vec<String> {
     problems
 }
 
+/// With this env var (after the brand's prefix) set to a file, the test [`IDS_TEST`] writes the ids there.
+const IDS_ENV: &str = "PARITY_IDS";
+/// The test, in lcc-engine and in lcc-ui-egui, that lists the command and control ids.
+const IDS_TEST: &str = "tests_parity_ids::parity_ids";
+
+/// A test binary with [`IDS_TEST`] in it, and its package's folder.
+pub struct IdsBinary {
+    pub exe: PathBuf,
+    pub package: PathBuf,
+}
+
+/// The command and control ids the tracker's `cmd:` and `ctl:` references are checked against.
+#[derive(Debug)]
+struct Ids {
+    commands: BTreeSet<String>,
+    controls: BTreeSet<String>,
+}
+
+/// The file [`IDS_TEST`] writes: `{"commands": [id, …], "controls": [id, …]}`. A missing or empty list
+/// is an error: checked against it, every reference would look broken.
+fn parse_ids(json: &str) -> Result<Ids, String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("bad JSON: {e}"))?;
+    let list = |key: &str| -> Result<BTreeSet<String>, String> {
+        let items = v[key].as_array().filter(|a| !a.is_empty()).ok_or_else(|| format!("no {key} listed"))?;
+        items.iter().map(|id| id.as_str().map(str::to_string).ok_or_else(|| format!("{key}: an id that is no string"))).collect()
+    };
+    Ok(Ids { commands: list("commands")?, controls: list("controls")? })
+}
+
+/// The ids from a test binary the gate's test step has just built. Running it takes seconds; building the
+/// CLI to print them takes minutes. They are the engine's commands only, so none the CLI would not list.
+fn ids_from_tests(root: &Path, tests: &IdsBinary) -> Result<Ids, String> {
+    let dir = crate::ci_report::dir(root);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let file = dir.join("parity-ids.json");
+    // a file left by an earlier run must not stand in for this one
+    match std::fs::remove_file(&file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", file.display())),
+        _ => {}
+    }
+    let status = std::process::Command::new(&tests.exe)
+        .args(["--exact", IDS_TEST, "--quiet"])
+        .current_dir(&tests.package)
+        .env("CARGO_MANIFEST_DIR", &tests.package)
+        .env(crate::env_name(IDS_ENV), &file)
+        .status()
+        .map_err(|e| format!("{}: {e}", tests.exe.display()))?;
+    if !status.success() {
+        return Err(format!("{IDS_TEST}: exited with {status}"));
+    }
+    // (a test binary with no such test exits well and writes nothing)
+    parse_ids(&std::fs::read_to_string(&file).map_err(|e| format!("{IDS_TEST} wrote nothing: {}: {e}", file.display()))?)
+}
+
+/// The problems to report: none when the test build's lists have everything cited. Otherwise, or
+/// without those lists, what checking against the CLI's own finds.
+fn confirmed(from_tests: Option<Vec<String>>, from_cli: impl FnOnce() -> Result<Vec<String>, String>) -> Result<Vec<String>, String> {
+    match from_tests {
+        Some(found) if found.is_empty() => Ok(found),
+        found => {
+            if found.is_some() {
+                eprintln!("note: parity found problems in the test build's lists, so it checks them against the CLI's own");
+            }
+            from_cli()
+        }
+    }
+}
+
+/// The ids as the CLI lists them, building it first.
+fn ids_from_cli() -> Result<Ids, String> {
+    let cli = cli_as_tests_build_it();
+    Ok(Ids { commands: registry(cli.as_deref(), "commands")?, controls: registry(cli.as_deref(), "controls")? })
+}
+
 /// Reuse SIL test binary if available to avoid a duplicate build.
 fn cli_as_tests_build_it() -> Option<std::path::PathBuf> {
     let out = crate::cargo()
@@ -333,32 +407,43 @@ fn registry(cli: Option<&Path>, what: &str) -> Result<BTreeSet<String>, String> 
     Ok(v.as_array().into_iter().flatten().filter_map(|c| c["id"].as_str().map(str::to_string)).collect())
 }
 
-pub fn run(root: &Path, write: bool) -> Result<(), String> {
+/// `tests`: a test binary this run has just built, to take the ids from. A reference not found in them
+/// is checked against the CLI's own lists before anything is reported.
+pub fn run(root: &Path, write: bool, tests: Option<&IdsBinary>) -> Result<(), String> {
     let path = root.join(DOC);
     let md = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let doc = parse(&md);
     let menus = std::fs::read_to_string(root.join("crates/ui-egui/src/menus.rs")).map_err(|e| format!("menus.rs: {e}"))?;
-    let cli = cli_as_tests_build_it();
-    let mut commands = registry(cli.as_deref(), "commands")?;
-    commands.extend(ui_command_ids(&menus));
+    // UI commands are read from the source: the CLI lists only the headless ones
+    let mut parsed = ui_command_ids(&menus);
     // the module shell's commands (crates/ui-egui/src/module.rs)
     let shell = std::fs::read_to_string(root.join("crates/ui-egui/src/module.rs")).map_err(|e| format!("module.rs: {e}"))?;
-    commands.extend(ui_command_ids(&shell));
+    parsed.extend(ui_command_ids(&shell));
     // the Map module's commands (crates/ui-egui/src/map/mod.rs)
     let map = std::fs::read_to_string(root.join("crates/ui-egui/src/map/mod.rs")).map_err(|e| format!("map/mod.rs: {e}"))?;
-    commands.extend(ui_command_ids(&map));
+    parsed.extend(ui_command_ids(&map));
     // the fork's module command tables (Print, saved creations)
     for f in ["crates/ui-egui/src/print_ui.rs", "crates/ui-egui/src/creations_ui.rs"] {
-        commands.extend(ui_command_ids(&std::fs::read_to_string(root.join(f)).map_err(|e| format!("{f}: {e}"))?));
+        parsed.extend(ui_command_ids(&std::fs::read_to_string(root.join(f)).map_err(|e| format!("{f}: {e}"))?));
     }
     // the fork's own UI commands (grading modes, its Edit sections)
     let fork = std::fs::read_to_string(root.join("crates/ui-egui/src/menus_fork.rs")).map_err(|e| format!("menus_fork.rs: {e}"))?;
-    commands.extend(ui_command_ids(&fork));
-    let controls = registry(cli.as_deref(), "controls")?;
-    let mut problems = check(&doc, &commands, &controls, |p| {
-        let full = root.join(p);
-        if full.is_dir() { Some(0) } else { std::fs::read_to_string(full).ok().map(|s| s.lines().count()) }
+    parsed.extend(ui_command_ids(&fork));
+    let check_against = |mut ids: Ids| {
+        ids.commands.extend(parsed.iter().cloned());
+        check(&doc, &ids.commands, &ids.controls, |p| {
+            let full = root.join(p);
+            if full.is_dir() { Some(0) } else { std::fs::read_to_string(full).ok().map(|s| s.lines().count()) }
+        })
+    };
+    let from_tests = tests.and_then(|tests| match ids_from_tests(root, tests) {
+        Ok(ids) => Some(ids),
+        Err(e) => {
+            eprintln!("note: parity can't take the ids from the test build, so it builds the CLI for them: {e}");
+            None
+        }
     });
+    let mut problems = confirmed(from_tests.map(check_against), || ids_from_cli().map(check_against))?;
     let gaps = std::fs::read_to_string(root.join(GAPS)).map_err(|e| format!("{GAPS}: {e}"))?;
     problems.extend(check_gaps(&gaps));
 
@@ -402,6 +487,55 @@ pub fn run(root: &Path, write: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_listed_ids_are_read() {
+        let ids = parse_ids(r#"{"commands": ["a.b", "c.d", "a.b"], "controls": ["light.exposure"]}"#).unwrap();
+        assert_eq!(ids.commands.iter().collect::<Vec<_>>(), ["a.b", "c.d"]);
+        assert_eq!(ids.controls.iter().collect::<Vec<_>>(), ["light.exposure"]);
+    }
+
+    #[test]
+    fn only_a_clean_check_against_the_test_build_skips_the_cli() {
+        let found = |p: &str| vec![p.to_owned()];
+        assert_eq!(confirmed(Some(Vec::new()), || Err("built the CLI".to_owned())), Ok(Vec::new()));
+        // what the test build's lists lack is not reported unless the CLI's lack it too
+        assert_eq!(confirmed(Some(found("cmd:app.export")), || Ok(Vec::new())), Ok(Vec::new()));
+        assert_eq!(confirmed(Some(found("a")), || Ok(found("b"))), Ok(found("b")));
+        assert_eq!(confirmed(None, || Ok(found("b"))), Ok(found("b")));
+        assert_eq!(confirmed(None, || Err("no CLI".to_owned())), Err("no CLI".to_owned()));
+    }
+
+    #[test]
+    fn a_binary_without_the_test_gives_no_ids() {
+        let root = std::env::temp_dir().join(format!("xtask-parity-ids-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        // this test binary has no such test: it exits well and writes nothing, as after a rename
+        let this = IdsBinary { exe: std::env::current_exe().unwrap(), package: root.clone() };
+        let e = ids_from_tests(&root, &this).map(drop).unwrap_err();
+        assert!(e.contains("wrote nothing"), "{e}");
+        // nor may the file an earlier run left stand in
+        std::fs::write(crate::ci_report::dir(&root).join("parity-ids.json"), r#"{"commands": ["a"], "controls": ["b"]}"#).unwrap();
+        assert!(ids_from_tests(&root, &this).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_list_that_would_break_every_reference_is_an_error() {
+        for bad in [
+            "",
+            "[]",
+            "not json",
+            r#"{"controls": ["x"]}"#,
+            r#"{"commands": ["x"]}"#,
+            r#"{"commands": [], "controls": ["x"]}"#,
+            r#"{"commands": ["x"], "controls": []}"#,
+            r#"{"commands": "x", "controls": ["x"]}"#,
+            r#"{"commands": ["x", 1], "controls": ["x"]}"#,
+        ] {
+            assert!(parse_ids(bad).is_err(), "{bad}");
+        }
+    }
 
     const SAMPLE: &str = "\
 # Tracker

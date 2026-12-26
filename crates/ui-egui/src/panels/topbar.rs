@@ -88,9 +88,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             }
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if icon_button(ui, "sidebar", Icon::Sidebar, vec2(30.0, 30.0), app.ui.left_panel, true, crate::i18n::tr("Show/hide My Photos panel"))
-                    .clicked()
-                {
+                let on = crate::module::edge_shown(app, crate::module::Edge::Left);
+                if icon_button(ui, "sidebar", Icon::Sidebar, vec2(30.0, 30.0), on, true, crate::i18n::tr("Show/hide My Photos panel")).clicked() {
                     let _ = app.run("view.leftPanel", json!({}));
                 }
                 if !app.native_menu {

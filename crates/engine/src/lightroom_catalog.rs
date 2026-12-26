@@ -6661,6 +6661,90 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Importing a catalog and reading its originals later ends with the same metadata status for each photo as an
+    /// import that reads them at once: in step where the sidecar agrees, a conflict where it says something else,
+    /// none where there is no sidecar, changed in the catalog where it can't be read.
+    #[test]
+    fn originals_read_later_end_with_the_metadata_status_of_an_import_that_reads_first() {
+        use SqlValue::{Integer as I, Null as N, Text as T};
+        let dir = std::env::temp_dir().join(format!("lcc-lrcat-read-later-status-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Photos")).unwrap();
+        let packet = |rating: u8| {
+            format!(
+                r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="{rating}"/></rdf:RDF></x:xmpmeta>"#
+            )
+        };
+        // (the catalog says rating 5 for each)
+        let cases: [(&str, Option<String>); 4] = [
+            ("same.ARW", Some(packet(5))),
+            ("other.ARW", Some(packet(2))),
+            ("bare.ARW", None),
+            ("cut.ARW", Some("<x:xmpmeta><rdf:RDF><rdf:Description xmp:Rat".to_string())),
+        ];
+        let mut tables: Vec<(&str, &str, Vec<Vec<SqlValue>>)> =
+            photo_tables((dir.to_str().unwrap(), "")).into_iter().map(|(n, c, row)| (n, c, vec![row])).collect();
+        for (i, (name, sidecar)) in cases.iter().enumerate() {
+            std::fs::write(dir.join("Photos").join(name), format!("original {name}")).unwrap();
+            if let Some(x) = sidecar {
+                std::fs::write(dir.join("Photos").join(name).with_extension("xmp"), x).unwrap();
+            }
+            if i == 0 {
+                // (the first row of the fixture is this photo's)
+                tables.iter_mut().find(|t| t.0 == "AgLibraryFile").unwrap().2[0][2] = T(name.to_string());
+                continue;
+            }
+            let file = i as i64 + 1;
+            tables.iter_mut().find(|t| t.0 == "AgLibraryFile").unwrap().2.push(vec![N, I(1), T(name.to_string())]);
+            tables.iter_mut().find(|t| t.0 == "Adobe_images").unwrap().2.push(vec![
+                N,
+                T(format!("image-{file}")),
+                I(file),
+                T("ARW".into()),
+                I(20),
+                I(10),
+                I(5),
+                I(1),
+            ]);
+        }
+        let source = dir.join("source.lrcat");
+        std::fs::write(&source, native_catalog_rows(&tables, None)).unwrap();
+        let session = || {
+            let mut s = crate::Session::new();
+            s.media.file_probe = Some(Arc::new(|path: &str| {
+                Ok(crate::media::ProbeInfo {
+                    format: "ARW".into(),
+                    width: 20,
+                    height: 10,
+                    content_hash: Some(format!("hash {path}")),
+                    ..Default::default()
+                })
+            }));
+            s
+        };
+        let statuses = |s: &crate::Session| {
+            let mut v: Vec<(String, lcc_catalog::XmpStatus, bool)> =
+                s.catalog.photos().map(|p| (p.file_name.clone(), s.xmp_status(p.id), p.xmp.is_some())).collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        };
+        let mut first = session();
+        let eager = first.execute("library.importLightroom", &json!({"path": source})).unwrap();
+        assert_eq!(eager["imported"], 4, "{eager}");
+        let mut later = session();
+        later.execute("library.importLightroom", &json!({"path": source, "readOriginalsLater": true})).unwrap();
+        assert!(later.catalog.photos().all(|p| p.xmp.is_none()), "nothing is compared before the originals are read");
+        let read = later.execute("library.readOriginals", &json!({})).unwrap();
+        assert_eq!(read["remaining"], 0, "{read}");
+        assert_eq!(statuses(&later), statuses(&first));
+        assert_eq!(read["sidecarsDisagree"], eager["sidecarsDisagree"], "{read} {eager}");
+        let status = |name: &str| statuses(&later).into_iter().find(|s| s.0 == name).map(|s| s.1).unwrap();
+        assert_eq!(status("same.ARW"), lcc_catalog::XmpStatus::InSync);
+        assert_eq!(status("other.ARW"), lcc_catalog::XmpStatus::Conflict);
+        assert_eq!(status("bare.ARW"), lcc_catalog::XmpStatus::Unknown);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// An image row whose file record is gone (Lightroom keeps such rows, and its integrity check passes them) is left
     /// out with a warning instead of failing the whole import (issue #1588).
     #[test]

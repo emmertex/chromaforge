@@ -215,3 +215,23 @@ fn bad_inputs_are_errors_not_panics() {
     let load = |i: usize, _: Load| -> Result<Frame, MergeError> { Ok(Frame::from_linear_rec2020(Rgb32f::new(32 + i, 24), None)) };
     assert!(matches!(stack_focus(2, &load, &FocusOptions { align: false }, &no_progress), Err(MergeError::Mismatch(_))));
 }
+
+/// The small versions are read at most four at a time, however many threads there are: a file that cannot be
+/// binned is decoded whole, and the engine budgets memory for four decoders.
+#[test]
+fn small_versions_are_read_four_at_a_time() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let load = |_: usize, what: Load| -> Result<Frame, MergeError> {
+        if what == Load::Align {
+            peak.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            now.fetch_sub(1, SeqCst);
+        }
+        Ok(Frame::from_linear_rec2020(Rgb32f::new(32, 24), None))
+    };
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(16).build().unwrap();
+    pool.install(|| stack_focus(10, &load, &FocusOptions { align: false }, &no_progress)).unwrap();
+    let peak = peak.load(SeqCst);
+    assert!((2..=4).contains(&peak), "{peak} small versions read at once");
+}

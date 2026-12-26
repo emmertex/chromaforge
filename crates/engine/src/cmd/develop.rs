@@ -740,12 +740,25 @@ pub fn specs() -> Vec<CommandSpec> {
             let c = str_param(p, "control").ok_or_else(|| bad("develop.resetControl", "missing control"))?.to_string();
             let spec = controls::find(&c).ok_or_else(|| bad("develop.resetControl", "unknown control"))?;
             let dims = crop_dims(s, active(s, "develop.resetControl")?);
-            edit(s, "develop.resetControl", spec.label, |d| {
+            let reset = |d: &mut DevelopSettings, dims| {
                 let before = d.crop.geometry;
                 controls::set(d, &c, spec.default);
                 refit_crop_angle(c == CROP_ANGLE, before, d, dims);
+            };
+            edit(s, "develop.resetControl", spec.label, |d| {
+                reset(d, dims);
                 Ok(())
-            })
+            })?;
+            // a multi-photo interaction: the other photos' value is reset along, as `develop.adjust` moves it
+            for other in s.interaction_others() {
+                let Some(d) = s.develop_of(other) else { continue };
+                let mut nd = (*d).clone();
+                reset(&mut nd, crop_dims(s, other));
+                if nd != *d {
+                    s.set_develop_silent(other, nd, spec.label)?;
+                }
+            }
+            ok()
         }),
         cmd!("develop.sectionEnabled", "Toggle Section", [], None, "{section: string, enabled: bool}", has_active, |s, p| {
             let sec = str_param(p, "section").ok_or_else(|| bad("develop.sectionEnabled", "missing section"))?.to_string();
