@@ -1,6 +1,6 @@
 # CI and landing changes
 
-> **Last updated:** 2026-12-24 (code-owner approval and the `release` PR, as the rulesets have them)
+> **Last updated:** 2026-12-26 (corpus tests, and skips of the `test` step)
 
 ## Branch & PR workflow (`staging` → `main` → `release`)
 
@@ -20,7 +20,7 @@
 | Push → `main` | skipped if batch PR marker `ci-tree-<tree>` exists; else full | same; else build + clippy + tests |
 | Push → `release` | none | none |
 
-- **`cargo xtask ci --fast`**: `fmt`, `brand`, `docs`, `notes` (`docs/whats-new/README.md`), `i18n` (sorted fork catalogs), `windows` (`crates/ui-egui/windows.json`, and its table in `docs/dialog-windows.md`), `toasts` (`crates/ui-egui/toasts.json` errors ≠ plain toast), `threads` (`crates/engine/threads.json`: every thread started outside test code is listed, with a row or a reason; a spawn made inside a macro or through a `Builder` kept in a variable is not seen, and a `row` entry is not checked), `clippy -D warnings` (incl. `heif`, denies `indexing_slicing` in `tiff`/`ui-egui`/`apps/*`, JSON via `json_ext::JsonExt::field`), `stamp` (`sdk/stamp` fmt + clippy on changes), `parity`, `layers`, `assets`, `deny`, `quarantine check`, `wasm` (single `cargo check`, per-crate fallback on failure; then `cargo clippy` of `lcc-web` for wasm32 with `ci/wasm-clippy/clippy.toml`, which refuses the std clocks: they compile there and panic in the browser, so use `web_time`), `android check` (arm64 in fast; arm64 + x86_64 in full, plus `clippy` on `lcc-android`).
+- **`cargo xtask ci --fast`**: `fmt`, `brand`, `docs`, `notes` (`docs/whats-new/README.md`), `i18n` (sorted fork catalogs), `windows` (`crates/ui-egui/windows.json`, and its table in `docs/dialog-windows.md`), `toasts` (`crates/ui-egui/toasts.json` errors ≠ plain toast), `threads` (`crates/engine/threads.json`: every thread started outside test code is listed, with a row or a reason; a spawn made inside a macro or through a `Builder` kept in a variable is not seen, and a `row` entry is not checked), `corpus` (`cargo xtask corpus lint`, below), `clippy -D warnings` (incl. `heif`, denies `indexing_slicing` in `tiff`/`ui-egui`/`apps/*`, JSON via `json_ext::JsonExt::field`), `stamp` (`sdk/stamp` fmt + clippy on changes), `parity`, `layers`, `assets`, `deny`, `quarantine check`, `wasm` (single `cargo check`, per-crate fallback on failure; then `cargo clippy` of `lcc-web` for wasm32 with `ci/wasm-clippy/clippy.toml`, which refuses the std clocks: they compile there and panic in the browser, so use `web_time`), `android check` (arm64 in fast; arm64 + x86_64 in full, plus `clippy` on `lcc-android`).
 - **SIL**: `cargo xtask sil` (incl. `lcc-sync` proptests). Engine roundtrip (`crates/engine/tests/it/roundtrip.rs`) runs in `cargo test -p lcc-engine`.
 - **Local pre-push**: `cargo xtask ci --quick` (static checks + affected crates' clippy/tests; compares with `origin/staging`, or `--base REF`). When `lcc-engine` or `lcc-ui-egui` was among the tested crates, `parity` takes the command and control ids from its test binary instead of building the CLI. Affected test helper: `cargo xtask affected-tests`. Post verified local full CI if runner offline: `tools/post-local-ci.sh`.
 - **Deduplication & other triggers**: green full-gate Linux PR uploads `ci-tree-<tree>` (14d) so `main` push skips; `main` runs `cancel-in-progress`. Brand test (`cargo xtask brand test`) runs on `main`-targeted PRs; Windows ARM64 weekly/dispatch; Manual/Nix/Packaging on `main` push.
@@ -56,6 +56,22 @@
   - The caps are provisional until a green nightly has recorded the real numbers: then `skips write` from its report.
   - **No CI run covers the People masks on real photos** (`crates/engine/src/tests_people_corpus.rs`): the nightly has the photos but not the models (`CHROMAFORGE_MEDIAPIPE_ROOT`). Their `model` skips are in the report. Run them by hand after a change to People masks or face recognition.
 - **LAN tests**: default `Reach::Loopback` avoids OS firewall prompts; multicast tests require `CHROMAFORGE_LAN_TESTS` (`lcc_testkit::lan_tests`); `CHROMAFORGE_SKIP_LAN_TESTS` skips all device-sync tests; macOS CI skips LAN discovery (`two_devices_find_each_other_over_the_network`) due to runner timeout.
+
+## Corpus tests
+
+The corpus is 545 pinned files, about 15 GB: `raw/` (533 CC0 raws, nearly all of it), `video/` (6 clips, 36 MB), `people/` (6 portraits, 11 MB). It is git-ignored and never committed; a test without its files skips.
+
+- **Who needs it:** whoever changes raw decoding, lens corrections, camera colour, or the codec, video or DNG code. Nobody else has to download it. PR CI and the batch PR's CI don't have it, so a decoder change is tested on real files on your machine or in the nightly.
+- **CI runs with it:** the nightly's *Corpus + fonts* job (every test) and the nightly fuzz (as extra seeds). No other run.
+- **Get it:** `cargo xtask corpus --download` fetches the missing files and checks each sha256. A file with another hash is deleted and fails the command (the next run fetches it again). Run it again after merging `staging` when files were added to the list.
+- **One copy for several checkouts:** set `CHROMAFORGE_CORPUS` to the folder (`CHROMAFORGE_CORPUS=/path/to/corpus cargo xtask corpus test`). The tests and every `cargo xtask corpus` command use it.
+- **Compare it with the pins:** `cargo xtask corpus --check` lists per folder what is missing, extra, has another hash or can't be read, and exits non-zero on any. It changes nothing. Folders outside the list (`nikon-he/`, your own) are named, not checked.
+- **Run its tests:** `cargo xtask corpus test`, every test that reads the corpus and no other (`#[ignore]`d ones, run by hand, aside), on the files that are there. The end lists the tests that went without a file and the pinned files that are missing; those don't fail it (the nightly's download does). Cargo features a corpus test is compiled behind (`sam` for the People tests) are turned on.
+  - `--scope fast` runs on the files `ci/corpus-tests.toml` lists, each with what it stands for. Use it while working, and `full` (the default) before the pull request.
+- **Write one:** read the files through `lcc_testkit::corpus`, and put `corpus` in the test's name.
+  - Loop with `each_case`, `each_path` or `each_file`: every file is checked, and the test then fails once with each failing file and its reason. A test that can't is listed with the reason under `[[stops_at_first]]` in `ci/corpus-tests.toml`.
+  - A test without `corpus` in its name (module included) fails when it opens the corpus from its own thread. `cargo xtask corpus lint` (a step of `ci`) refuses a corpus path or variable spelled out in a source, except those listed with a reason under `[[literal]]`.
+- **Add a file:** `RAW_SAMPLES`, `VIDEO_SAMPLES` or `PEOPLE_SAMPLES` in `xtask/src/main.rs`, with its URL, sha256 and licence.
 
 ## Model reference job (`.github/workflows/models.yml`, Sun 04:41 UTC)
 
