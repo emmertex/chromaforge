@@ -3047,30 +3047,14 @@ fn encode_gain_map_file(
         ExportFormat::Jpeg => encode_gain_map_with_quality(sdr, hdr, o, meta, check),
         ExportFormat::Avif | ExportFormat::Jxl => {
             note_encode();
-            use lcc_codecs::gainmap;
             let mut t = lap_clock();
             let base = finish_8bit(sdr, o);
             let hdr = finish_deep(hdr, o);
             lap("gain map: output sharpening and watermark", &mut t);
-            check()?;
-            let DeepSamples::F32(hv) = &hdr.samples else {
-                return Err("HDR export needs a float HDR render".into());
-            };
-            let (w, h) = (base.width, base.height);
-            if (hdr.width, hdr.height) != (w, h) || hv.len() < w * h * 3 {
-                return Err("HDR and SDR renders differ in size".into());
-            }
-            let space = o.effective_space();
-            let sdr_lin = linear_of_8bit(&base, space.trc());
-            let hdr_lin: &[[f32; 3]] = hv.as_chunks::<3>().0;
-            lap("gain map: SDR to linear", &mut t);
-            check()?;
-            // the map is measured against the base as written (decoded from its 8-bit codes)
-            let (map, gm) =
-                gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &gainmap::GainMapOptions::default()).map_err(|e| e.to_string())?;
-            drop(sdr_lin);
+            let (map, gm) = gain_map_of(&base, &hdr, o, check)?;
             lap("gain map: compute", &mut t);
             check()?;
+            let space = o.effective_space();
             let embedded = Embedded::of_export(space, None, meta, o)?;
             let em = embedded.encode_meta();
             let e = EncodeImage::rgba8(&base);
@@ -3085,6 +3069,32 @@ fn encode_gain_map_file(
         }
         f => Err(format!("{f:?} cannot carry a gain map")),
     }
+}
+
+/// The gain map that turns `base` (the finished SDR picture, 8-bit in `o`'s output space) into `hdr` (the finished
+/// float HDR rendition, same space and size): what every gain map file holds, and what a preview of one rebuilds its
+/// HDR picture from. Every setting of the map is made here.
+pub(crate) fn gain_map_of(
+    base: &Rgba8,
+    hdr: &DeepImage,
+    o: &ExportOptions,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<(lcc_codecs::gainmap::GainImage, lcc_codecs::gainmap::GainMapMeta), String> {
+    use lcc_codecs::gainmap;
+    check()?;
+    let DeepSamples::F32(hv) = &hdr.samples else {
+        return Err("HDR export needs a float HDR render".into());
+    };
+    let (w, h) = (base.width, base.height);
+    if (hdr.width, hdr.height) != (w, h) || hv.len() < w * h * 3 {
+        return Err("HDR and SDR renders differ in size".into());
+    }
+    let space = o.effective_space();
+    // the map is measured against the base as written (decoded from its 8-bit codes)
+    let sdr_lin = linear_of_8bit(base, space.trc());
+    let hdr_lin: &[[f32; 3]] = hv.as_chunks::<3>().0;
+    check()?;
+    gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &gainmap::GainMapOptions::default()).map_err(|e| e.to_string())
 }
 
 /// Encode an ISO 21496-1 gain map JPEG from the SDR rendition `sdr` (8-bit, in the output space)
@@ -3108,23 +3118,10 @@ fn encode_gain_map_with_quality(
     let base = finish_8bit(sdr, o);
     let hdr = finish_deep(hdr, o);
     lap("gain map: output sharpening and watermark", &mut t);
-    check()?;
-    let DeepSamples::F32(hv) = &hdr.samples else {
-        return Err("HDR export needs a float HDR render".into());
-    };
-    let (w, h) = (base.width, base.height);
-    if (hdr.width, hdr.height) != (w, h) || hv.len() < w * h * 3 {
-        return Err("HDR and SDR renders differ in size".into());
-    }
-    let space = o.effective_space();
-    let sdr_lin = linear_of_8bit(&base, space.trc());
-    let hdr_lin: &[[f32; 3]] = hv.as_chunks::<3>().0;
-    lap("gain map: SDR to linear", &mut t);
-    check()?;
-    let (map, gm) = gainmap::compute(&sdr_lin, hdr_lin, w, h, space.luma(), &gainmap::GainMapOptions::default()).map_err(|e| e.to_string())?;
-    drop(sdr_lin);
+    let (map, gm) = gain_map_of(&base, &hdr, o, check)?;
     lap("gain map: compute", &mut t);
     check()?;
+    let space = o.effective_space();
     let embedded = Embedded::of_export(space, None, meta, o)?;
     let em = embedded.encode_meta();
     let sub = if o.limit_kb.is_some() { ChromaSubsampling::S420 } else { ChromaSubsampling::S444 };
