@@ -3,7 +3,8 @@ use lcc_raw::profile::HsvTable;
 
 pub const HUES: usize = 90;
 pub const SATS: usize = 30;
-/// Full weight when [`SUPPORT_REACH`] neighbours hold > [`SUPPORT_SHARE`] of total weight; fades to 0 otherwise.
+/// A cell keeps half its correction when the cells within [`SUPPORT_REACH`] of it hold [`SUPPORT_SHARE`] of the
+/// total weight, nearly all with much more, and none with nothing near it.
 const SUPPORT_REACH: usize = 2;
 const SUPPORT_SHARE: f64 = 0.002;
 

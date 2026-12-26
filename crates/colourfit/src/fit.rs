@@ -139,10 +139,7 @@ fn ordered_tags(illuminants: [u16; 2], cm: &[Option<Mat3>; 2], fm: &[Option<Mat3
         }
     };
     let cm = ordered(cm).filter(|m| m.iter().all(matrix_ok))?;
-    let fm = match fm {
-        [Some(_), Some(_)] => ordered(fm).filter(|m| m.iter().all(matrix_ok)),
-        _ => None,
-    };
+    let fm = ordered(fm).filter(|m| m.iter().all(matrix_ok));
     Some((cm, fm))
 }
 
@@ -207,10 +204,14 @@ fn fit_white(photos: &[&PhotoSamples], prior: &[Mat3; 2]) -> ([Mat3; 2], u32) {
     if seen.is_empty() {
         return (*prior, 0);
     }
-    let Some(x) = linalg::solve(a, b) else { return (*prior, 0) };
+    let unused = |photos: usize| {
+        eprintln!("note: the white points of {photos} photo(s) gave no usable colour matrices: the starting ones (the file's or the camera database's) are kept");
+        (*prior, 0)
+    };
+    let Some(x) = linalg::solve(a, b) else { return unused(seen.len()) };
     let m = |o: usize| Mat3(std::array::from_fn(|i| std::array::from_fn(|j| x.get(o + i * 3 + j).copied().unwrap_or(0.0))));
     let cm = [m(0), m(9)];
-    if cm.iter().all(matrix_ok) { (cm, seen.len() as u32) } else { (*prior, 0) }
+    if cm.iter().all(matrix_ok) { (cm, seen.len() as u32) } else { unused(seen.len()) }
 }
 
 /// One colour pair ready for fitting.
@@ -524,6 +525,45 @@ struct FittedLook {
     lut: pipe::Lut,
 }
 
+/// Stage 5: one look's own tone curve and look table on the camera model, from the training photos of that look.
+/// `None`, with a note why, when they can't carry one.
+fn fit_look(model: &Model, name: &str, train: &[&PhotoSamples], rounds: usize) -> Option<FittedLook> {
+    let set: Vec<&PhotoSamples> = train.iter().copied().filter(|p| p.look.trim() == name).collect();
+    let lp = pairs(&set, TABLE_SAMPLES);
+    if lp.len() < 50 {
+        eprintln!("note: look {name:?} left out: only {} usable colour samples in its training photos", lp.len());
+        return None;
+    }
+    let fitted = fit_tone(&tone_pairs(model, &LookModel::default(), &set, &lp)).and_then(|tone| Ok((lut_for(&tone)?, tone)));
+    let (lut, tone) = match fitted {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("note: look {name:?} left out: {e}");
+            return None;
+        }
+    };
+    let mut look = LookModel::default();
+    for _ in 0..rounds {
+        table_round(&mut model.clone(), &mut look, Which::Look, &set, &lp, &lut);
+    }
+    if look.table.as_ref().is_some_and(table::is_identity) {
+        look.table = None;
+    }
+    Some(FittedLook { name: name.to_string(), look, tone, lut })
+}
+
+/// ΔE00 of `pairs` in real renders of their raws, before (with `before`; `None`: the app's own colour) and after
+/// (with `after`).
+fn real_errors(set: &[&PhotoSamples], pairs: &[Pair], before: Option<lcc_raw::dcp::Dcp>, after: lcc_raw::dcp::Dcp) -> Result<(Vec<f64>, Vec<f64>)> {
+    let (rb, ra) = (real_outputs(set, pairs, before)?, real_outputs(set, pairs, Some(after))?);
+    Ok(pairs
+        .iter()
+        .zip(&rb)
+        .zip(&ra)
+        .filter_map(|((s, b), a)| Some((deltae::de2000(deltae::lab((*b)?), s.lab), deltae::de2000(deltae::lab((*a)?), s.lab))))
+        .unzip())
+}
+
 /// Fit the calibration from the collected photos (all of one camera model). The result passes
 /// `Calibration::validate` and carries held-out ΔE00 before/after per look in `evidence`.
 /// A look's name for `editor`: Lightroom's profile names as they are; another editor's look (an export folder's
@@ -671,23 +711,7 @@ pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
     let mut looks = vec![FittedLook { name: base.clone(), look: base_look, tone, lut }];
 
     // 5. the other looks
-    for (name, _) in names.iter().filter(|(n, _)| *n != base) {
-        let set: Vec<&PhotoSamples> = train.iter().copied().filter(|p| p.look.trim() == name).collect();
-        let lp = pairs(&set, TABLE_SAMPLES);
-        if lp.len() < 50 {
-            continue;
-        }
-        let tone = fit_tone(&tone_pairs(&model, &no_look, &set, &lp))?;
-        let lut = lut_for(&tone)?;
-        let mut look = LookModel::default();
-        for _ in 0..rounds {
-            table_round(&mut model.clone(), &mut look, Which::Look, &set, &lp, &lut);
-        }
-        if look.table.as_ref().is_some_and(table::is_identity) {
-            look.table = None;
-        }
-        looks.push(FittedLook { name: name.clone(), look, tone, lut });
-    }
+    looks.extend(names.iter().filter(|(n, _)| *n != base).filter_map(|(name, _)| fit_look(&model, name, &train, rounds)));
     // default order: Adobe Color first when fitted, else the base
     if let Some(i) = looks.iter().position(|l| l.name == "Adobe Color") {
         let l = looks.remove(i);
@@ -714,26 +738,20 @@ pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
             .iter()
             .find(|c| c.name == l.name)
             .ok_or_else(|| Error("look missing from the candidate".into()))
-            .and_then(|cl| Ok((real_outputs(set, &ps, None)?, real_outputs(set, &ps, Some(candidate.look_dcp(cl)))?)));
-        let (mut before, mut after) = (Vec::new(), Vec::new());
-        match real {
-            Ok((rb, ra)) => {
-                for ((s, b), a) in ps.iter().zip(&rb).zip(&ra) {
-                    if let (Some(b), Some(a)) = (b, a) {
-                        before.push(deltae::de2000(deltae::lab(*b), s.lab));
-                        after.push(deltae::de2000(deltae::lab(*a), s.lab));
-                    }
-                }
-            }
-            Err(e) => eprintln!("note: {}: ΔE00 from the analytic model, a raw could not be rendered ({e})", l.name),
-        }
+            .and_then(|cl| real_errors(set, &ps, None, candidate.look_dcp(cl)));
+        let (before, after) = real.unwrap_or_else(|e| {
+            eprintln!("note: {}: ΔE00 from the analytic model, a raw could not be rendered ({e})", l.name);
+            Default::default()
+        });
         // the analytic model: the prior matrices without any per-photo look (what a file with its own matrices and
         // no JPEG fit starts from) against the candidate
         let plain = (
             deltae::summary(&errors(&before_model, &LookModel::default(), &before_lut, set, &ps)),
             deltae::summary(&errors(&model, &l.look, &l.lut, set, &ps)),
         );
-        let (b, a) = if before.is_empty() { plain } else { (deltae::summary(&before), deltae::summary(&after)) };
+        // `None` when no render could be read: nothing was compared with the app's colour
+        let current = (!before.is_empty()).then(|| (deltae::summary(&before), deltae::summary(&after)));
+        let (b, a) = current.unwrap_or(plain);
         let evidence = LookEvidence {
             name: l.name.clone(),
             photos: count_photos(&trained),
@@ -745,15 +763,23 @@ pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
         if held.is_empty() {
             eprintln!("note: look {:?}: no held-out photo of it, so it is kept without a check", evidence.name);
         }
-        rows.push((evidence, plain, !held.is_empty()));
+        rows.push((evidence, current, plain, !held.is_empty()));
     }
-    // the base look decides the calibration's reach: beating the app's current colour serves every file; losing to
-    // it (on raws that is the look fitted to each one's camera JPEG) but beating the plain colour serves only files
-    // with matrices of their own, which get no such fit (issue #1119); losing to both is refused
+    // the base look decides the calibration's reach: beating the app's colour serves every file; losing to it (on
+    // raws that is the look fitted to each one's camera JPEG) but beating the plain colour serves only files with
+    // matrices of their own, which get no such fit (issue #1119); losing to both is refused
     let mut own_matrix_only = false;
-    if let Some((e, plain, true)) = rows.iter().find(|r| r.0.name == base) {
-        match gate_verdict((e.before, e.after), *plain) {
+    if let Some((e, current, plain, true)) = rows.iter().find(|r| r.0.name == base) {
+        match gate_verdict(*current, *plain) {
             Verdict::Beats => {}
+            Verdict::OwnMatrixOnly if current.is_none() => {
+                own_matrix_only = true;
+                eprintln!(
+                    "note: {}: the held-out raws could not be rendered, so the fit was checked against the plain colour only (ΔE00 median \
+                     {:.2} vs {:.2}): kept as the default only for files with colour matrices of their own (converted DNGs)",
+                    e.name, plain.1.median, plain.0.median
+                );
+            }
             Verdict::OwnMatrixOnly if opts.editor == Editor::Lightroom => {
                 own_matrix_only = true;
                 eprintln!(
@@ -765,27 +791,37 @@ pub fn fit(photos: &[PhotoSamples], opts: &FitOptions) -> Result<Calibration> {
             }
             _ => {
                 return Err(Error(format!(
-                    "{}: on the held-out photos the fitted colour (ΔE00 median {:.2}, p95 {:.2}) does not beat the app's current colour \
-                     (median {:.2}, p95 {:.2}). Add more photos with varied colours and light (daylight, shade and tungsten), and check \
-                     the exports used the baseline preset",
+                    "{}: on the held-out photos the fitted colour (ΔE00 median {:.2}, p95 {:.2}) does not beat the app's colour without a \
+                     calibration (median {:.2}, p95 {:.2}). Add more photos with varied colours and light (daylight, shade and tungsten), \
+                     and check the exports used the baseline preset",
                     e.name, e.after.median, e.after.p95, e.before.median, e.before.p95
                 )));
             }
         }
     }
+    if lcc_camdb::calibration::find(Some(&make), &model_name, opts.lens.as_deref()).is_some() {
+        eprintln!(
+            "note: {make} {model_name} already has a bundled calibration, which this check does not compare with: compare the two before \
+             replacing it"
+        );
+    }
     let mut look_evidence = Vec::new();
     let mut dropped: Vec<String> = Vec::new();
-    for (e, plain, held) in rows {
+    for (e, current, plain, held) in rows {
         if held && e.name != base {
-            let verdict = gate_verdict((e.before, e.after), plain);
+            let verdict = gate_verdict(current, plain);
             let kept = verdict == Verdict::Beats || (own_matrix_only && verdict == Verdict::OwnMatrixOnly);
             if !kept {
-                // another look that a fixed look can't match (an adaptive profile changes with each photo) is left out
-                eprintln!(
-                    "note: look {:?} left out: on the held-out photos it does not beat the app's current colour \
-                     (ΔE00 median {:.2} vs {:.2}, p95 {:.2} vs {:.2}); adaptive profiles change with each photo and can't be matched",
-                    e.name, e.after.median, e.before.median, e.after.p95, e.before.p95
-                );
+                if current.is_none() {
+                    eprintln!("note: look {:?} left out: its held-out raws could not be rendered to check it", e.name);
+                } else {
+                    // another look that a fixed look can't match (an adaptive profile changes with each photo) is left out
+                    eprintln!(
+                        "note: look {:?} left out: on the held-out photos it does not beat the app's colour without a calibration \
+                         (ΔE00 median {:.2} vs {:.2}, p95 {:.2} vs {:.2}); adaptive profiles change with each photo and can't be matched",
+                        e.name, e.after.median, e.before.median, e.after.p95, e.before.p95
+                    );
+                }
                 dropped.push(e.name.clone());
                 continue;
             }
@@ -896,26 +932,7 @@ pub fn fit_on_base(photos: &[PhotoSamples], base: &Calibration, replace: bool, o
         raw_baseline: cam.raw_baseline_exposure.unwrap_or(0.0),
         dng_baseline: cam.dng_baseline_exposure,
     };
-    let no_look = LookModel::default();
-    let mut looks = Vec::new();
-    for name in &names {
-        let set: Vec<&PhotoSamples> = train.iter().copied().filter(|p| p.look.trim() == name).collect();
-        let lp = pairs(&set, TABLE_SAMPLES);
-        if lp.len() < 50 {
-            eprintln!("note: look {name:?} left out: only {} usable colour samples in its training photos", lp.len());
-            continue;
-        }
-        let tone = fit_tone(&tone_pairs(&model, &no_look, &set, &lp))?;
-        let lut = lut_for(&tone)?;
-        let mut look = LookModel::default();
-        for _ in 0..rounds {
-            table_round(&mut model.clone(), &mut look, Which::Look, &set, &lp, &lut);
-        }
-        if look.table.as_ref().is_some_and(table::is_identity) {
-            look.table = None;
-        }
-        looks.push(FittedLook { name: name.clone(), look, tone, lut });
-    }
+    let mut looks: Vec<FittedLook> = names.iter().filter_map(|name| fit_look(&model, name, &train, rounds)).collect();
     if looks.is_empty() {
         return Err(Error("no look had enough training samples: add photos or hold out fewer".into()));
     }
@@ -943,21 +960,16 @@ pub fn fit_on_base(photos: &[PhotoSamples], base: &Calibration, replace: bool, o
         let ps = pairs(&held, usize::MAX);
         // what the base file renders the look with today, at the process the new entry is for
         let before_look = base.look_at(&look_id(&l.name), since.unwrap_or(0)).or_else(|| base.default_look());
-        let real = candidate.looks.iter().find(|c| c.name == l.name).ok_or_else(|| Error("look missing from the candidate".into())).and_then(|cl| {
-            Ok((real_outputs(&held, &ps, before_look.map(|b| base.look_dcp(b)))?, real_outputs(&held, &ps, Some(candidate.look_dcp(cl)))?))
+        let real = candidate
+            .looks
+            .iter()
+            .find(|c| c.name == l.name)
+            .ok_or_else(|| Error("look missing from the candidate".into()))
+            .and_then(|cl| real_errors(&held, &ps, before_look.map(|b| base.look_dcp(b)), candidate.look_dcp(cl)));
+        let (mut before, mut after) = real.unwrap_or_else(|e| {
+            eprintln!("note: {}: ΔE00 from the analytic model, a raw could not be rendered ({e})", l.name);
+            Default::default()
         });
-        let (mut before, mut after) = (Vec::new(), Vec::new());
-        match real {
-            Ok((rb, ra)) => {
-                for ((s, b), a) in ps.iter().zip(&rb).zip(&ra) {
-                    if let (Some(b), Some(a)) = (b, a) {
-                        before.push(deltae::de2000(deltae::lab(*b), s.lab));
-                        after.push(deltae::de2000(deltae::lab(*a), s.lab));
-                    }
-                }
-            }
-            Err(e) => eprintln!("note: {}: ΔE00 from the analytic model, a raw could not be rendered ({e})", l.name),
-        }
         if before.is_empty() {
             let (bl, btone) = match before_look {
                 Some(b) => (LookModel { offset: b.baseline_exposure_offset, table: b.look_table.clone() }, b.tone_curve.clone()),
@@ -968,7 +980,7 @@ pub fn fit_on_base(photos: &[PhotoSamples], base: &Calibration, replace: bool, o
             after = errors(&model, &l.look, &l.lut, &held, &ps);
         }
         let (b, a) = (deltae::summary(&before), deltae::summary(&after));
-        if !(a.median < b.median && a.p95 < b.p95) {
+        if !beats(&(b, a)) {
             eprintln!(
                 "note: look {:?} left out: on the held-out photos it does not beat the base file's colour (ΔE00 median {:.2} vs {:.2}, p95 {:.2} vs {:.2})",
                 l.name, a.median, b.median, a.p95, b.p95
@@ -1020,20 +1032,24 @@ pub fn fit_on_base(photos: &[PhotoSamples], base: &Calibration, replace: bool, o
 /// What a look's held-out gate says ([`gate_verdict`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verdict {
-    /// It beats the app's current colour (median and p95): it serves every file.
+    /// It beats the app's colour without a calibration (median and p95): it serves every file.
     Beats,
-    /// It loses to the current colour but beats the plain colour (the prior matrices without a per-photo look): it
+    /// It loses to that colour, or could not be compared with it, but beats the plain colour (the prior matrices without a per-photo look): it
     /// serves only files with matrices of their own, which get no per-photo JPEG fit (issue #1119).
     OwnMatrixOnly,
     /// It beats neither.
     Fails,
 }
 
-/// The held-out gate on `(before, after)` ΔE00 against the app's current colour (`current`) and against the plain
-/// colour (`plain`, analytic): after must be below before at both the median and p95.
-fn gate_verdict(current: (DeltaE, DeltaE), plain: (DeltaE, DeltaE)) -> Verdict {
-    let beats = |(b, a): &(DeltaE, DeltaE)| a.median < b.median && a.p95 < b.p95;
-    if beats(&current) {
+/// Whether `(before, after)` ΔE00 improves: after below before at both the median and p95.
+fn beats((before, after): &(DeltaE, DeltaE)) -> bool {
+    after.median < before.median && after.p95 < before.p95
+}
+
+/// The held-out gate on `(before, after)` ΔE00 against the app's colour without a calibration (`current`; `None`
+/// when no render could be read) and against the plain colour (`plain`, analytic).
+fn gate_verdict(current: Option<(DeltaE, DeltaE)>, plain: (DeltaE, DeltaE)) -> Verdict {
+    if current.as_ref().is_some_and(beats) {
         Verdict::Beats
     } else if beats(&plain) {
         Verdict::OwnMatrixOnly
@@ -1142,12 +1158,31 @@ fn real_outputs(set: &[&PhotoSamples], pairs: &[Pair], candidate: Option<lcc_raw
         .collect())
 }
 
+/// A closed-loop round: its real renders' median ΔE00, and the model and looks that made them.
+type Round = (f64, Model, Vec<FittedLook>);
+
+/// Take a round that reads `median`: `true`, and it is the best so far, when it improves on the best; otherwise
+/// `false`, with the best round's model and looks put back.
+fn keep_if_better(best: &mut Option<Round>, median: f64, model: &mut Model, looks: &mut [FittedLook]) -> bool {
+    match best {
+        Some((b, m, l)) if !median.is_finite() || median >= *b => {
+            *model = m.clone();
+            looks.clone_from_slice(l);
+            false
+        }
+        _ => {
+            *best = Some((median, model.clone(), looks.to_vec()));
+            true
+        }
+    }
+}
+
 /// Step 6: render the training raws with the candidate, fold the gap between the real render and the analytic model
 /// into the targets and refit tone curves and tables; a round that makes the real training error worse is undone.
 /// A raw that can't be rendered stops the loop (the analytic fit stands, with a note).
 fn closed_loop(model: &mut Model, looks: &mut [FittedLook], train: &[&PhotoSamples], base: &str, who: &Who, prior_fm: [Mat3; 2]) {
     let no_look = LookModel::default();
-    let mut best: Option<(f64, Model, Vec<FittedLook>)> = None;
+    let mut best: Option<Round> = None;
     for round in 0..=LOOP_ROUNDS {
         let cal = assemble(who, model, looks, prior_fm, Evidence::default());
         let mut errs = Vec::new();
@@ -1180,20 +1215,13 @@ fn closed_loop(model: &mut Model, looks: &mut [FittedLook], train: &[&PhotoSampl
             }
             refits.push((li, set, adj));
         }
-        let median = deltae::median(&errs);
-        if errs.is_empty() || !median.is_finite() {
+        let median = if errs.is_empty() { f64::NAN } else { deltae::median(&errs) };
+        if median.is_finite() {
+            eprintln!("closed loop round {round}: real-render training ΔE00 median {median:.2}");
+        } else if best.is_none() {
             return;
         }
-        eprintln!("closed loop round {round}: real-render training ΔE00 median {median:.2}");
-        if let Some((b, m, l)) = &best
-            && median >= *b
-        {
-            *model = m.clone();
-            looks.clone_from_slice(l);
-            return;
-        }
-        best = Some((median, model.clone(), looks.to_vec()));
-        if round == LOOP_ROUNDS {
+        if !keep_if_better(&mut best, median, model, looks) || round == LOOP_ROUNDS {
             return;
         }
         // the base look first: its hue/saturation map is shared by the others

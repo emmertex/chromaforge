@@ -223,13 +223,13 @@ fn fit_on_base_with_a_process_adds_an_entry_and_keeps_the_look_for_older_process
 fn gate_verdict_scopes_a_fit_that_loses_to_the_per_photo_fit() {
     let d = |median: f32, p95: f32| DeltaE { median, p95 };
     // the issue's numbers: fitted 1.84 / 6.11 against the CR2s' JPEG fit 1.63 / 4.31; far better than plain colour
-    assert_eq!(gate_verdict((d(1.63, 4.31), d(1.84, 6.11)), (d(4.0, 10.0), d(1.9, 6.0))), Verdict::OwnMatrixOnly);
-    assert_eq!(gate_verdict((d(3.0, 8.0), d(1.5, 4.0)), (d(4.0, 10.0), d(1.9, 6.0))), Verdict::Beats);
-    assert_eq!(gate_verdict((d(1.63, 4.31), d(1.84, 6.11)), (d(1.5, 4.0), d(1.9, 6.0))), Verdict::Fails);
+    assert_eq!(gate_verdict(Some((d(1.63, 4.31), d(1.84, 6.11))), (d(4.0, 10.0), d(1.9, 6.0))), Verdict::OwnMatrixOnly);
+    assert_eq!(gate_verdict(Some((d(3.0, 8.0), d(1.5, 4.0))), (d(4.0, 10.0), d(1.9, 6.0))), Verdict::Beats);
+    assert_eq!(gate_verdict(Some((d(1.63, 4.31), d(1.84, 6.11))), (d(1.5, 4.0), d(1.9, 6.0))), Verdict::Fails);
     // both the median and p95 must improve
-    assert_eq!(gate_verdict((d(2.0, 4.0), d(1.0, 5.0)), (d(2.0, 4.0), d(1.0, 5.0))), Verdict::Fails);
+    assert_eq!(gate_verdict(Some((d(2.0, 4.0), d(1.0, 5.0))), (d(2.0, 4.0), d(1.0, 5.0))), Verdict::Fails);
     // hostile numbers never pass
-    assert_eq!(gate_verdict((d(f32::NAN, 4.0), d(1.0, 1.0)), (d(f32::NAN, f32::NAN), d(1.0, 1.0))), Verdict::Fails);
+    assert_eq!(gate_verdict(Some((d(f32::NAN, 4.0), d(1.0, 1.0))), (d(f32::NAN, f32::NAN), d(1.0, 1.0))), Verdict::Fails);
 }
 
 /// Makes and models are matched without case, as `dataset::collect` matches them: probes written with
@@ -462,4 +462,102 @@ fn the_candidate_renders_whatever_model_the_base_file_calls_the_camera() {
     let flat = read(crate::testraw::MODEL, 0.0);
     assert!(named[1] < flat[1] * 0.9, "the offset shows: {named:?} vs {flat:?}");
     assert!((named[1] - other[1]).abs() < 1e-6, "{named:?} vs {other:?}");
+}
+
+#[test]
+fn matrices_that_explode_or_collapse_are_refused() {
+    let diag = |a: f64| Mat3([[a, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+    assert!(matrix_ok(&diag(7.99)) && matrix_ok(&diag(-7.99)));
+    assert!(!matrix_ok(&diag(8.0)) && !matrix_ok(&diag(-8.0)));
+    assert!(matrix_ok(&diag(2e-5)));
+    assert!(!matrix_ok(&diag(1e-5)) && !matrix_ok(&diag(0.0)));
+    assert!(!matrix_ok(&diag(f64::NAN)) && !matrix_ok(&diag(f64::INFINITY)));
+}
+
+#[test]
+fn a_closed_loop_round_that_does_not_improve_is_undone() {
+    let (mut model, tone) = truth();
+    let mut looks = vec![FittedLook { name: "a".into(), look: LookModel::default(), lut: lut_for(&tone).unwrap(), tone }];
+    let mut best = None;
+    assert!(keep_if_better(&mut best, 2.0, &mut model, &mut looks));
+    for worse in [3.0, 2.0, f64::NAN] {
+        model.raw_baseline = 1.0;
+        looks[0].look.offset = 1.0;
+        assert!(!keep_if_better(&mut best, worse, &mut model, &mut looks), "{worse}");
+        assert_eq!((model.raw_baseline, looks[0].look.offset), (0.0, 0.0), "{worse}");
+    }
+    model.raw_baseline = 0.5;
+    assert!(keep_if_better(&mut best, 1.0, &mut model, &mut looks));
+    assert_eq!(model.raw_baseline, 0.5);
+}
+
+#[test]
+fn the_raw_baseline_needs_three_photos_of_each_kind() {
+    let (model, tone) = truth();
+    let photos = synthetic(&model, &lut_for(&tone).unwrap());
+    let estimate = |dngs: usize, raws: usize| {
+        let set: Vec<PhotoSamples> = photos
+            .iter()
+            .take(dngs + raws)
+            .enumerate()
+            .map(|(i, p)| PhotoSamples { photo: i, ..if i < dngs { converted(p, &model) } else { p.clone() } })
+            .collect();
+        let refs: Vec<&PhotoSamples> = set.iter().collect();
+        fit_raw_baseline(&model, &refs, &pairs(&refs, LM_SAMPLES)).unwrap()
+    };
+    assert!(estimate(3, 3).is_some());
+    assert_eq!(estimate(2, 8), None);
+    assert_eq!(estimate(8, 2), None);
+}
+
+/// The synthetic photos have no raw to render, so the fit is never compared with the app's colour and must not claim
+/// to beat it.
+#[test]
+fn a_fit_that_was_never_compared_with_the_apps_colour_is_kept_for_dngs_only() {
+    let d = |median: f32, p95: f32| DeltaE { median, p95 };
+    assert_eq!(gate_verdict(None, (d(4.0, 10.0), d(1.9, 6.0))), Verdict::OwnMatrixOnly);
+    assert_eq!(gate_verdict(None, (d(1.0, 1.0), d(1.9, 6.0))), Verdict::Fails);
+    let (model, tone) = truth();
+    let cal = fit(&synthetic(&model, &lut_for(&tone).unwrap()), &FitOptions { rounds: 1, ..Default::default() }).unwrap();
+    assert!(cal.own_matrix_only);
+}
+
+/// A second look whose photos don't spread over brightness is left out; it doesn't stop the fit of the others.
+#[test]
+fn a_look_without_a_brightness_range_is_left_out() {
+    let (model, tone) = truth();
+    let mut photos = synthetic(&model, &lut_for(&tone).unwrap());
+    let flat = other_look(&model, "Adobe Color").into_iter().map(|mut p| {
+        let one = p.samples[0];
+        p.samples.iter_mut().for_each(|s| *s = one);
+        p.white.neutral = photos[0].white.neutral;
+        p.white.lightroom_temp_tint = photos[0].white.lightroom_temp_tint;
+        p.samples = vec![photos[0].samples[0]; p.samples.len()];
+        p.photo += 100;
+        p
+    });
+    let flat: Vec<PhotoSamples> = flat.collect();
+    let base = fit(&photos, &FitOptions { rounds: 1, ..Default::default() }).unwrap();
+    let err = fit_on_base(&flat, &base, false, &FitOptions { rounds: 1, ..Default::default() }).unwrap_err();
+    assert!(err.0.contains("no look"), "{err}");
+    photos.extend(flat);
+    let cal = fit(&photos, &FitOptions { rounds: 1, ..Default::default() }).unwrap();
+    assert_eq!(cal.looks.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["Adobe Standard"]);
+}
+
+#[test]
+fn a_prior_with_one_forward_matrix_uses_it_for_both_as_with_one_colour_matrix() {
+    let (model, _) = truth();
+    let fm = model.fm.unwrap();
+    let (_, got) = ordered_tags([17, 21], &[Some(model.cm[0]), None], &[None, Some(fm[1])]).unwrap();
+    assert_eq!(got, Some([fm[1], fm[1]]));
+}
+
+#[test]
+fn the_fits_illuminant_blend_is_the_apps() {
+    let color = lcc_raw::ColorData { illuminant: ILLUMINANTS, ..Default::default() };
+    for t in [2000.0, 2856.0, 3500.0, 4500.0, 5500.0, 6504.0, 9000.0] {
+        let app = lcc_raw::color::illuminant_weight(&color, lcc_color::cct::temp_tint_to_xy(t, 0.0));
+        assert!((g_of_temp(t) - app).abs() < 0.01, "{t}: {} vs {app}", g_of_temp(t));
+    }
 }
