@@ -480,6 +480,7 @@
   "{n} backups there can't be used: {why}": "{n} bản sao lưu ở đó không dùng được: {why}",
   "{n} change{} saved in memory but not written to disk: {e}\n{app} retries automatically; quitting now would lose {}.": "{n} thay đổi{:.0} đã lưu trong bộ nhớ nhưng chưa ghi ra đĩa: {e}\n{app} tự động thử lại; thoát bây giờ sẽ mất các thay đổi này{:.0}.",
   "{n} change{} saved in memory but not written to disk: {e}. {app} will retry": "{n} thay đổi{:.0} đã lưu trong bộ nhớ nhưng chưa ghi ra đĩa: {e}. {app} sẽ thử lại",
+  "{n} chart patches are too bright to read and were left out. For the best profile, photograph the chart about one stop darker.": "{n} ô của bảng quá sáng và đã được bỏ qua. Để có hồ sơ tốt nhất, hãy chụp bảng tối hơn khoảng một stop.",
   "{n} collections": "{n} bộ sưu tập",
   "{n} earlier template files were left out (the first ones were read)": "Đã bỏ qua {n} tệp mẫu cũ (các tệp đầu tiên đã được đọc)",
   "{n} earlier templates were left out: there is no room for more user templates": "Đã bỏ qua {n} mẫu cũ: không còn chỗ cho thêm mẫu của người dùng",

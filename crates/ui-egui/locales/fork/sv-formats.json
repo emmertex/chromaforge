@@ -450,6 +450,7 @@
   "{n} backups there can't be used: {why}": "Säkerhetskopior där som inte kan användas: {n}. {why}",
   "{n} change{} saved in memory but not written to disk: {e}\n{app} retries automatically; quitting now would lose {}.": "Ändringar sparade i minnet men inte skrivna till disk: {n}{:.0} ({e})\n{app} försöker igen automatiskt; om du avslutar nu går ändringarna förlorade{:.0}.",
   "{n} change{} saved in memory but not written to disk: {e}. {app} will retry": "Ändringar sparade i minnet men inte skrivna till disk: {n}{:.0} ({e}) – {app} försöker igen",
+  "{n} chart patches are too bright to read and were left out. For the best profile, photograph the chart about one stop darker.": "{n} rutor på kortet är för ljusa och har utelämnats. Fotografera kortet ungefär ett steg mörkare för bästa profil.",
   "{n} collections": "{n} samlingar",
   "{n} earlier template files were left out (the first ones were read)": "{n} tidigare mallfiler hoppades över (de första lästes)",
   "{n} earlier templates were left out: there is no room for more user templates": "{n} tidigare mallar hoppades över: det finns inte plats för fler egna mallar",

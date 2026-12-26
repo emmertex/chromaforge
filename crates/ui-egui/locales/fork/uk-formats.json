@@ -415,6 +415,7 @@
   "{n} backups there can't be used: {why}": "Резервних копій там, які не можна використати: {n}. {why}",
   "{n} change{} saved in memory but not written to disk: {e}\n{app} retries automatically; quitting now would lose {}.": "Змін збережено в пам’яті, але не записано на диск: {n}{:.0}: {e}\n{app} повторює спроби автоматично; вихід зараз призведе до їхньої втрати.{:.0}",
   "{n} change{} saved in memory but not written to disk: {e}. {app} will retry": "Змін збережено в пам’яті, але не записано на диск: {n}{:.0}: {e}. {app} повторить спробу",
+  "{n} chart patches are too bright to read and were left out. For the best profile, photograph the chart about one stop darker.": "Пропущено надто яскравих полів мішені: {n}. Для найкращого профілю зніміть мішень приблизно на один ступінь темніше.",
   "{n} collections": "Колекції: {n}",
   "{n} earlier template files were left out (the first ones were read)": "Пропущено файлів попередніх шаблонів: {n} (перші прочитано)",
   "{n} earlier templates were left out: there is no room for more user templates": "Пропущено попередніх шаблонів: {n}; місця для нових користувацьких шаблонів немає",

@@ -4040,6 +4040,7 @@ impl Session {
             draft: None,
             want: None,
             kept: None,
+            kept_stands_in: false,
         })
     }
 

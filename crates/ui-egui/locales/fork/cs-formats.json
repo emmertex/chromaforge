@@ -431,6 +431,7 @@
   "{n} Stars": "Hvězdičky: {n}",
   "{n} alternatives in the catalog": "Alternativ v katalogu: {n}",
   "{n} backups there can't be used: {why}": "Nepoužitelné zálohy v tomto umístění: {n}. {why}",
+  "{n} chart patches are too bright to read and were left out. For the best profile, photograph the chart about one stop darker.": "Vynechaná pole tabulky, která jsou příliš světlá: {n}. Nejlepší profil získáte, když tabulku vyfotíte asi o jeden stupeň tmavší.",
   "{n} collections": "Kolekce: {n}",
   "{n} earlier template files were left out (the first ones were read)": "Vynecháno dřívějších souborů šablon: {n} (přečteny byly první)",
   "{n} earlier templates were left out: there is no room for more user templates": "Vynecháno dřívějších šablon: {n}; pro další vlastní šablony není místo",

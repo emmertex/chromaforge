@@ -3668,6 +3668,8 @@ mod tests_export_new_files;
 #[cfg(test)]
 mod tests_export_privacy;
 #[cfg(test)]
+mod tests_export_small_source;
+#[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_export_video;
 #[cfg(test)]

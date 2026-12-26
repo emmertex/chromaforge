@@ -171,3 +171,58 @@ fn a_spydercheckr_24_is_found_as_itself_and_profiled() {
         assert!(built.patches.iter().all(|p| p.id.ends_with(['E', 'F', 'G', 'H'])), "the SpyderCHECKR's own patch ids");
     }
 }
+
+/// The chart of [`frame`] with the white patch's pixels replaced: every `one_in`th by `value`, the others left alone.
+fn with_white(value: f32, one_in: usize) -> (RawFrame, lcc_camprof::Located) {
+    let (plain, corners) = frame(0);
+    let chart = lcc_camprof::chart();
+    let white = chart.patches.iter().enumerate().max_by(|a, b| a.1.lab[0].total_cmp(&b.1.lab[0])).unwrap().0;
+    let (centre, half) = (corners.patch_centre(chart.layout, white), corners.patch_extent(chart.layout, 0.84));
+    let mut data = plain.pixels().to_vec();
+    let mut n = 0usize;
+    for y in (centre[1] - half[1]).ceil() as usize..(centre[1] + half[1]) as usize {
+        for x in (centre[0] - half[0]).ceil() as usize..(centre[0] + half[0]) as usize {
+            n += 1;
+            if n.is_multiple_of(one_in) {
+                data[y * plain.width + x] = [value; 3];
+            }
+        }
+    }
+    let located = lcc_camprof::Located { corners, turns: 0, score: None, chart };
+    (RawFrame::from_rgb(plain.width, plain.height, data).unwrap(), located)
+}
+
+fn built_from((frame, located): &(RawFrame, lcc_camprof::Located)) -> lcc_camprof::Built {
+    build(frame, located, &BuildOptions { camera_model: "the app Test Camera".into(), ..Default::default() }).unwrap()
+}
+
+#[test]
+fn a_blown_white_patch_is_left_out_of_the_profile() {
+    let blown = built_from(&with_white(1.08, 1));
+    assert_eq!((blown.patches_read, blown.patches_used, blown.patches_clipped), (24, 23, 1));
+    let out: Vec<&str> = blown.patches.iter().filter(|p| p.left_out).map(|p| p.name.as_str()).collect();
+    assert_eq!(out.len(), 1, "{out:?}");
+    // whatever the blown patch reads, the profile and its figures are the same
+    let other = built_from(&with_white(3.0, 1));
+    assert_eq!(blown.dcp.color.forward_matrix, other.dcp.color.forward_matrix);
+    assert_eq!(blown.dcp.color.color_matrix, other.dcp.color.color_matrix);
+    assert_eq!(blown.neutral, other.neutral);
+    assert_eq!((blown.mean_delta_e, blown.max_delta_e), (other.mean_delta_e, other.max_delta_e));
+    assert!(blown.mean_delta_e < 1.0, "mean ΔE {}", blown.mean_delta_e);
+
+    let clean = built_from(&frame_located());
+    assert_eq!((clean.patches_used, clean.patches_clipped), (24, 0));
+    assert!(clean.patches.iter().all(|p| !p.left_out));
+}
+
+fn frame_located() -> (RawFrame, lcc_camprof::Located) {
+    let (frame, corners) = frame(0);
+    (frame, lcc_camprof::Located { corners, turns: 0, score: None, chart: lcc_camprof::chart() })
+}
+
+#[test]
+fn a_patch_with_a_few_blown_pixels_counts_as_blown_from_two_percent() {
+    // the average stays far below the clip level in both
+    assert_eq!(built_from(&with_white(1.08, 20)).patches_clipped, 1, "5 % of the pixels");
+    assert_eq!(built_from(&with_white(1.08, 200)).patches_clipped, 0, "0.5 % of the pixels");
+}

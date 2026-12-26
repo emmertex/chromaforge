@@ -121,6 +121,34 @@ fn two_lights_make_a_dual_illuminant_profile() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A blown chart photo (its white reads 1.08 of the stated white level) is profiled without the blown patch, and says so.
+#[test]
+fn a_blown_chart_is_profiled_with_a_warning() {
+    let dir = temp_dir("blown");
+    let built = |name: &str, exposure: f64| {
+        let path = dir.join(name);
+        std::fs::write(&path, cp::demo_chart_dng_exposed(W, H, &truth(), "D55", true, None, exposure).unwrap()).unwrap();
+        let prep = cp::prepare_path(&path.to_string_lossy()).unwrap();
+        let out = cp::build((&prep, &cp::Request::default()), None, &Default::default()).unwrap();
+        cp::report_json(&[&prep], &out)
+    };
+    let blown = built("BLOWN.dng", 1.2);
+    let cal = &blown["calibrations"][0];
+    let n = cal["patchesLeftOut"].as_u64().unwrap();
+    assert!(n >= 1, "{blown}");
+    assert_eq!(cal["patchesUsed"].as_u64().unwrap(), 24 - n);
+    assert_eq!(cal["patches"].as_array().unwrap().iter().filter(|p| p["leftOut"] == true).count() as u64, n);
+    assert_eq!(blown["warnings"], json!([cp::clipped_warning(n as usize).unwrap()]));
+    assert!(blown["meanDeltaE"].as_f64().unwrap() < 1.0, "{blown}");
+    let clean = built("CLEAN.dng", 0.5);
+    assert_eq!(clean["warnings"], json!([]));
+    assert_eq!(clean["patchesUsed"], 24);
+    assert_eq!(cp::clipped_warning(0), None);
+    assert!(cp::clipped_warning(1).unwrap().starts_with("1 chart patch is "));
+    assert!(cp::clipped_warning(3).unwrap().starts_with("3 chart patches are "));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn hostile_chart_requests_are_errors() {
     let dir = temp_dir("hostile");

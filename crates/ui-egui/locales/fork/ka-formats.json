@@ -493,6 +493,7 @@
   "{n} Stars": "{n} ვარსკვლავი",
   "{n} alternatives in the catalog": "{n} ალტერნატივა კატალოგში",
   "{n} backups there can't be used: {why}": "იქ არსებული სარეზერვო ასლები, რომელთა გამოყენება შეუძლებელია: {n}. {why}",
+  "{n} chart patches are too bright to read and were left out. For the best profile, photograph the chart about one stop darker.": "სამიზნის {n} უჯრა ზედმეტად ნათელია და გამოტოვებულია. საუკეთესო პროფილისთვის გადაიღეთ სამიზნე დაახლოებით ერთი საფეხურით უფრო მუქად.",
   "{n} collections": "კოლექციები: {n}",
   "{n} earlier template files were left out (the first ones were read)": "ძველი შაბლონის {n} ფაილი გამოტოვებულია (პირველები წაკითხულია)",
   "{n} earlier templates were left out: there is no room for more user templates": "ძველი შაბლონიდან {n} გამოტოვებულია: მომხმარებლის შაბლონებისთვის ადგილი აღარ არის",
