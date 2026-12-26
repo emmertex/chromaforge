@@ -125,7 +125,9 @@ pub fn build(prof: &Profile, camera_model: &str, name: &str) -> Result<Dcp, DcpB
     // When writing HueSatMap, use gamut-safe `dcp_forward_matrix` as base so the map carries the full rendering.
     let writes_map = prof.lut.as_ref().is_some_and(|t| !t.is_noop(1.0e-4) || prof.free.is_some());
     let (base, color_matrix) = match prof.dcp_forward_matrix {
-        Some(base) if writes_map => (base, prof.color_matrix_for(&base)),
+        Some(base) if writes_map => {
+            (base, prof.color_matrix_for(&base).ok_or_else(|| DcpBuildError::Degenerate("the forward matrix is singular".into()))?)
+        }
         _ => (prof.forward_matrix, prof.color_matrix),
     };
     // White-lock ForwardMatrix to DNG SDK D50 chromaticity.
